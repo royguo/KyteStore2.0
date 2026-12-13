@@ -76,7 +76,11 @@ int main(int argc, char** argv) {
   if (mode == "timed") o.publish_interval_ms = 400;
   if (std::string_view(argv[4]) == "follower") {
     o.run_as_read_follower = true;
-    o.follower = FollowerOptions{300, 3000, 8, mode == "fallback"};
+    o.follower.refresh_interval_ms = 300;
+    o.follower.max_staleness_ms = 3000;
+    o.follower.fallback_to_writer = mode == "fallback";
+    if (const char* limit = std::getenv("KITECACHE_TEST_MAX_OPEN_BUCKETS"))
+      o.follower.max_open_buckets = std::stoul(limit);
     if (o.follower.fallback_to_writer) {
       // Fail the first background open. Leave time to authenticate the forwarded hop before the next check.
       o.follower.refresh_interval_ms = 1500;

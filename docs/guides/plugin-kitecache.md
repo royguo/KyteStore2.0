@@ -62,7 +62,8 @@ Call `Join` with shard 0 on one host and shard 1 on the other. Use the same pre-
 | `replica_type`, `replica_count` and `ec` | Immutable protection of Data SST and separated value files. The default is one copy. For replicated data, set `replica_count` to 1–64. For `EcAw` or `EcUaw` leave the count at zero and set the EC geometry. |
 | `run_as_read_follower` | Defaults to `false` for a writer. Set to `true` for a read-only follower serving published data. |
 | `shard_ids` | Required for both roles. Specify at least one distinct zero-based ID below `shard_count`. To subscribe to every shard, list each ID explicitly. |
-| `follower` | Local read view cache, refresh interval, staleness bound and optional writer fallback. |
+| `follower.max_open_buckets` | Local reader startup limit, default 64. Must be positive and cover every bucket in the requested shards, including empty buckets. Writers ignore it. |
+| Other `follower` options | Background refresh interval, staleness bound and optional writer fallback. |
 | `publish_interval_ms` | Optional writer timer for dirty buckets. Default 0 disables the timer. Native publication and explicit `Flush()` still work. |
 | `peer.max_message_bytes` | Default 1 MiB, maximum 16 MiB. Use the same limit everywhere. A remote request needs 30 bytes plus the key and any Put value. A Get reply must fit the entire value. |
 | `peer.lease_ms` | Default 9 seconds. The writer renews each MS grant separately from the one RS membership. Its local admission window closes before expiry. |
@@ -89,6 +90,7 @@ The writer serves shards 0 and 2. The reader subscribes to 1 and 3. To accept wr
 
 | Event | Result |
 |---|---|
+| Reader requires more buckets than `follower.max_open_buckets` | Initialization returns `INVALID_ARGUMENT` with the required and configured counts before any MS lookup or RS registration. |
 | Any requested shard already has a writer | The whole writer registration fails with `CONFLICT`. No subset becomes active. |
 | No live writer for a shard | Mutations return `UNAVAILABLE` once cached routes expire. Subscribed readers can still use published views. |
 | Writer exits | Start a replacement with explicit IDs after shutdown or lease expiry. No other process changes its list. |
@@ -152,11 +154,15 @@ options.shard_ids = {0, 1};
 auto& read = options.follower;
 read.refresh_interval_ms = 1000;
 read.max_staleness_ms = 5000;
-read.max_open_buckets = 64;
+read.max_open_buckets = 128;  // Both shards in Join, each with 64 buckets.
 read.fallback_to_writer = false;
 ```
 
-These are the reader defaults. Keep clocks synchronized for TTL. Readers join an existing instance, reject mutations and never run compaction, eviction or cleanup. Restart a writer explicitly to restore writes. `GetBucketUsage` still queries the owner.
+The example subscribes to both shards of a 128-bucket instance. With the default limit of 64, this reader would fail at startup. A reader subscribing to just one of those shards can keep the default. Include empty buckets in the count because the writer can publish to them later. If the split is uneven, the lowest shard IDs receive one extra bucket each. For example, 10 buckets across 3 shards give 4, 3 and 3 buckets. A reader on shards 0 and 2 needs a limit of at least 7.
+
+If `Initialize` fails, inspect `Status::message`. Increase the limit to cover the requested shards or select fewer shards for that reader. This setting is local to each SDK and can change on restart without changing the instance descriptor.
+
+Keep clocks synchronized for TTL. Readers join an existing instance, reject mutations and never run compaction, eviction or cleanup. Restart a writer explicitly to restore writes. `GetBucketUsage` still queries the owner.
 
 ```mermaid
 sequenceDiagram
@@ -167,23 +173,25 @@ sequenceDiagram
     W->>CS: Sync immutable files and bucket directory
     W->>MS: Publish directory ID under live fence
     MS-->>W: Head committed
-    F->>MS: Check opened buckets in batches
+    F->>MS: Check all assigned bucket heads in batches
     MS-->>F: Published IDs, including empty slots
     alt Head changed
         F->>CS: Open new directory and Data files
-        F->>F: Replace complete read view
+        F->>F: Switch to the new read-only RocksDB instance
     else Same head
         F->>F: Refresh confirmation time
     end
-    F->>F: Get or Exist checks view age and TTL
+    F->>F: Get or Exist checks head confirmation age and TTL
     opt Block absent locally
         F->>CS: Fetch immutable block
     end
 ```
 
-The background worker warms subscribed buckets up to `max_open_buckets`, checks resident heads on its timer and replaces a view only after opening the new directory. A cold call records demand for a later refresh and returns `UNAVAILABLE`. A hot Get or Exist checks the local view deadline and TTL. It never inspects a head or waits for an open. A single bucket uses the lease head. Multiple buckets use [read-only head batches](../design/plugin-runtime.md#multiple-independent-heads-on-one-lease) of up to 1,024 IDs. A local LRU limits the number of resident views. A reader can observe different publications across buckets.
+The reader builds its complete bucket list once at startup. A background worker checks every assigned head and opens the Data CF of each published bucket with RocksDB `OpenForReadOnly`. Empty buckets require only confirmation of their head. A single bucket uses the lease head. Multiple buckets use [read-only head batches](../design/plugin-runtime.md#multiple-independent-heads-on-one-lease) of up to 1,024 IDs.
 
-For a scan across many buckets, size `max_open_buckets` for the active buckets in the reader's subscribed shards and allow memory for their RocksDB views. If the working set exceeds this limit, each pass can evict views needed by the next pass. Even a fully published key can then return `UNAVAILABLE`. A caller can retry a read after the next refresh. Treating that response as a cache miss can trigger unnecessary computation.
+A successful `Initialize` starts background loading. Until the first successful confirmation and open for a bucket, a local read can return `UNAVAILABLE`. Normal `Get` and `Exist` calls check the local confirmation deadline and TTL. They never fetch heads, wait for RocksDB to open or evict another bucket. The `views` field returned through `GetFollowerStats(stats)` counts buckets with a successful confirmation, including empty ones. Check `oldest_check_age_ms` and `errors` as well to detect stale confirmations or open failures.
+
+Each published bucket keeps a read-only RocksDB instance. Plan for the per-database memory and file handles in addition to the shared block cache. While a replacement opens or reads finish against the previous publication, both versions can coexist. The bucket limit constrains the assignment at startup and does not cap memory usage.
 
 **Visibility.** Small writes may stay in a writer MemTable indefinitely with the timer off. For a training epoch boundary, flush every owner and wait for readers to observe the new sample versions. Shorter timers can create more small SSTs. Publication time, refresh delay and storage I/O all contribute to lag. The staleness limit measures time since confirmation of the published pointer. It cannot bound the age of an unflushed write. An updated or deleted key can still appear in an earlier view. A writer crash can discard unpublished changes.
 

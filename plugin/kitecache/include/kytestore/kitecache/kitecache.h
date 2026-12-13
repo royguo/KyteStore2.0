@@ -56,12 +56,14 @@ struct HouseCleanerStats {
 struct FollowerOptions {
   uint32_t refresh_interval_ms = 1000;  // Period between background checks of opened buckets, at least 1 ms.
   uint32_t max_staleness_ms = 5000;     // Fail closed after this long without confirmation, at least one interval.
-  uint32_t max_open_buckets = 64;       // LRU limit for resident views. Concurrent readers can pin replaced views.
-  bool fallback_to_writer = false;      // On view failure only, allow a peer read that may see unpublished data.
+  // Positive per-reader startup limit for all buckets assigned to shard_ids, including empty ones.
+  // Initialize rejects a larger assignment. An active reader keeps all assigned buckets.
+  uint32_t max_open_buckets = 64;
+  bool fallback_to_writer = false;  // On view failure only, allow a peer read that may see unpublished data.
 };
 
 struct FollowerStats {
-  uint64_t views = 0;                // Resident bucket snapshots, including confirmed empty slots.
+  uint64_t views = 0;                // Confirmed buckets, including empty ones. Zero before the first refresh.
   uint64_t oldest_check_age_ms = 0;  // Oldest last-confirmed head lookup, zero when there are no views.
   uint64_t changed = 0;              // Opened snapshots, including the first observation of an empty slot.
   uint64_t unchanged = 0;            // Head checks that reused the same local snapshot.
@@ -137,6 +139,8 @@ class KiteCache {
   // The caller owns sdk through Close. Serialize Initialize/Close with all uses of this instance.
   // A writer must register and acquire every requested shard. A conflict leaves no partial serving set.
   // Readers may overlap each other and a writer. Only run_as_read_follower selects the reader role.
+  // A reader exceeding follower.max_open_buckets gets INVALID_ARGUMENT before registration.
+  // Status::message includes both counts. Successful initialization starts background loading.
   Status Initialize(const Sdk& sdk, const KiteCacheOptions&);
   void Close();
   PeerInfo Info() const;
@@ -154,7 +158,7 @@ class KiteCache {
   // Process-local counters. Readers own no eviction worker.
   Status GetEvictionStats(EvictionStats& stats) const;
   Status GetHouseCleanerStats(HouseCleanerStats& stats) const;
-  Status GetFollowerStats(FollowerStats& stats) const;  // Zero on writers and forwarding readers.
+  Status GetFollowerStats(FollowerStats& stats) const;  // Local reader counters. Zero on writers.
   // One process-local OpenMetrics document. No metadata or storage RPC is issued while collecting it.
   Status GetMetricsText(std::string& text) const;
   // Zero-based ID. Queries the active owner, forwarding once for a nonlocal bucket. Errors preserve usage.
@@ -162,7 +166,7 @@ class KiteCache {
   // published directory and its live files, excluding temporary outputs and objects awaiting reclamation.
   Status GetBucketUsage(uint32_t bucket_id, BucketUsage& usage) const;
   // An active writer accepts any binary key. Local calls run directly. Other calls go one peer hop
-  // to an eligible endpoint. Each remote request uses 38 bytes plus the key and Put value. The Get
+  // to an eligible endpoint. Each remote request uses 30 bytes plus the key and Put value. The Get
   // reply is the raw value. Configure peer.max_message_bytes consistently across the instance.
   // TTL starts at the owner in milliseconds, zero means no expiration. Get returns NOT_FOUND on miss.
   // Output arguments change only on success.

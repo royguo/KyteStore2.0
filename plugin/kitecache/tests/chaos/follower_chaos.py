@@ -161,7 +161,7 @@ def exercise_lru(start, ns):
 
 
 def exercise_refresh(start, ns, cluster):
-    # Visit more buckets than fit in the follower's eight view slots. No explicit Flush.
+    # Publish all nine buckets on the writer timer, without an explicit Flush.
     buckets = 9
     keys = [key_for(i, buckets) for i in range(buckets)]
     writer = member(start, ns, "writer", "timed", buckets)
@@ -170,7 +170,7 @@ def exercise_refresh(start, ns, cluster):
         assert writer.ask(f"put {key} {i + 10}") == OK
     for i, key in enumerate(keys):
         visible(follower, key, ("get", 0, i + 10), MISS)
-    assert follower.ask("follower")[1] == 8
+    assert follower.ask("follower")[1] == buckets
     visible(follower, keys[0], ("get", 0, 10))
     inputs = set(writer.ask("sst-ids")[1:])
     assert len(inputs) == 2
@@ -188,7 +188,7 @@ def exercise_refresh(start, ns, cluster):
     assert follower.ask("peer-calls") == ("calls", 0)
     follower.close()
     writer.close()
-    print("PASS timed publication, bounded view count and follower refresh across compacted input GC", flush=True)
+    print("PASS timed publication and follower refresh across compacted input GC", flush=True)
 
     # Start with no live writer. Pause MS after a fresh confirmation and a warm block read.
     follower = member(start, ns, "follower", buckets=buckets)
@@ -214,18 +214,54 @@ def exercise_refresh(start, ns, cluster):
     assert follower.ask("follower")[5] > 0 and follower.ask("peer-calls") == ("calls", 0)
     assert follower.ask(f"get {keys[1]}") == MISS
     assert follower.ask(f"get {keys[2]}") == ("get", 0, 12)
-    # The first eight slots are resident. A published ninth bucket must report an unavailable
-    # view, never a false miss. Its demand is serviced in the background without a live writer.
-    assert follower.ask(f"get {keys[8]}") == ("get", 11, 0)
-    assert follower.ask("io") == ("io", 0, 0, 0, 0, 0, 0)
-    visible(follower, keys[8], ("get", 0, 18))
-    assert follower.ask("follower")[1] == 8
+    assert follower.ask(f"get {keys[8]}") == ("get", 0, 18)
+    assert follower.ask("follower")[1] == buckets
     assert follower.ask("peer-calls") == ("calls", 0)
     follower.close()
     print("PASS writerless cold open, bounded reads during MS outage and confirmation after recovery", flush=True)
 
 
+def exercise_reader_limit(start, ns):
+    # Every bucket counts at startup, including empty ones. A rejected reader consumes no SDK ID.
+    settings = dict(ns=ns, shards=2, buckets=16, mode="training")
+    assert start(**settings, role="follower", max_open_buckets=8).line() == ("error", 1)
+    writer = start(**settings)
+    opened = writer.line()
+    assert opened[0] == "open" and opened[3] == 1
+    assert start(**settings, role="follower", max_open_buckets=15).line() == ("error", 1)
+    partial = start(**settings, ids=[1], role="follower", max_open_buckets=8)
+    opened = partial.line()
+    assert opened[0] == "open" and opened[3] == 2
+    wait_for(partial, "follower", lambda v: v[1] == 8)
+    assert partial.ask("head-io")[2] >= 8
+    partial.close()
+    keys = [key_for(bucket, 16) for bucket in range(16)]
+    for i, key in enumerate(keys):
+        assert writer.ask(f"put {key} {i + 10}") == OK
+    assert writer.ask("flush") == OK
+    writer.close()
+
+    # Every published bucket opens before the first Get. No demand misses, retries or writer fallback.
+    assert start(**settings, role="follower", max_open_buckets=8).line() == ("error", 1)
+    reader = start(**settings, role="follower", max_open_buckets=16)
+    assert reader.line()[0] == "open"
+    wait_for(reader, "follower", lambda v: v[1] == 16)
+    for turn in range(8):
+        if turn:
+            first = reader.ask("head-io")[1]
+            wait_for(reader, "head-io", lambda row: row[1] > first)
+        for i, key in enumerate(keys):
+            assert reader.ask(f"get {key}") == ("get", 0, i + 10)
+            assert reader.ask(f"exist {key}") == ("exist", 0, 1)
+    stats = reader.ask("follower")
+    assert stats[1] == stats[3] == 16 and stats[5:] == (0, 0), stats
+    assert reader.ask("peer-calls") == ("calls", 0)
+    reader.close()
+    print("PASS reader bucket limit before registration, partial subscription and 128 writerless reads", flush=True)
+
+
 def exercise_followers(start, new_namespace, cluster):
+    exercise_reader_limit(start, new_namespace())
     exercise_publication(start, new_namespace())
     exercise_lru(start, new_namespace())
     exercise_refresh(start, new_namespace(), cluster)

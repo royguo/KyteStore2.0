@@ -21,10 +21,16 @@ void Plan::Install(const TopologySnapshot& members, uint16_t shards) {
   }
 }
 
+uint32_t Plan::StripeSize(uint16_t role, uint16_t shards, uint32_t buckets) {
+  if (role >= shards || role >= buckets) return 0;
+  return 1 + (buckets - 1 - role) / shards;
+}
+
 std::vector<uint32_t> Plan::Stripe(uint16_t role, uint16_t shards, uint32_t buckets) {
   std::vector<uint32_t> stripe;
-  if (role >= shards || role >= buckets) return stripe;
-  stripe.reserve(1 + (buckets - 1 - role) / shards);
+  const auto count = StripeSize(role, shards, buckets);
+  if (!count) return stripe;
+  stripe.reserve(count);
   for (uint64_t id = role; id < buckets; id += shards) stripe.push_back(static_cast<uint32_t>(id));
   return stripe;
 }

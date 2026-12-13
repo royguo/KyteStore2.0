@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "protection.h"
+#include "shard/plan.h"
 
 namespace kytestore::kitecache {
 static constexpr size_t kDescriptorBytes = 512;
@@ -48,8 +49,17 @@ Status Descriptor::Prepare(KiteCacheOptions& o, TopologyScope& out) {
   if (o.peer.read_only) return {KYTESTORE_INVALID_ARGUMENT, "select readers with run_as_read_follower only"};
   if (o.run_as_read_follower) {
     const auto& f = o.follower;
-    if (!f.max_open_buckets || !f.refresh_interval_ms || f.max_staleness_ms < f.refresh_interval_ms)
-      return {KYTESTORE_INVALID_ARGUMENT, "invalid follower refresh or capacity"};
+    if (!f.refresh_interval_ms || f.max_staleness_ms < f.refresh_interval_ms)
+      return {KYTESTORE_INVALID_ARGUMENT, "invalid follower refresh interval or staleness limit"};
+    // Check the full fixed subscription before touching MS or joining RS. Empty buckets can
+    // receive their first publication at any time and must fit the same startup budget.
+    uint64_t required = 0;
+    for (auto role : o.shard_ids) required += Plan::StripeSize(role, o.shard_count, o.bucket_count);
+    if (!f.max_open_buckets || required > f.max_open_buckets)
+      return {KYTESTORE_INVALID_ARGUMENT,
+              "reader shard_ids require " + std::to_string(required) + " buckets, follower.max_open_buckets=" +
+                  std::to_string(f.max_open_buckets) + ". Set follower.max_open_buckets to at least " +
+                  std::to_string(std::max<uint64_t>(1, required)) + " or select fewer shards"};
     o.peer.read_only = true;
   }
   if (o.recovery_policy != RecoveryPolicy::kBestEffort && o.recovery_policy != RecoveryPolicy::kCleanStart)

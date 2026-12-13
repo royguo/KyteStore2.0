@@ -75,13 +75,17 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         log = stack.enter_context((work / "clients.log").open("a"))
 
         def start(cap=1048576, ns=1, role="writer", mode="open", shards=2, buckets=128,
-                  copies=0, layout="replica", memtable=128 << 20, memory=512 << 20, threshold=16 << 10, eviction=(), ids=None):
+                  copies=0, layout="replica", memtable=128 << 20, memory=512 << 20, threshold=16 << 10, eviction=(), ids=None,
+                  max_open_buckets=None):
             # Each test deployment supplies its exact shard list, including single-process fixtures.
             placement = range(shards) if ids is None else ids
+            config = {**env, "KITECACHE_TEST_SHARD_IDS": ",".join(map(str, placement))}
+            if max_open_buckets is not None:
+                config["KITECACHE_TEST_MAX_OPEN_BUCKETS"] = str(max_open_buckets)
             child = Child([probe, cluster.address, str(ns), str(cap), role, mode, str(shards), str(buckets),
                            str(copies), layout, str(memtable), str(memory), str(threshold), *map(str, eviction)],
                           # Only the services have storage. Even temporary DB directories must be unnecessary.
-                          {**env, "KITECACHE_TEST_SHARD_IDS": ",".join(map(str, placement)), "TMPDIR": "/proc/kitecache-no-local-storage"}, log)
+                          {**config, "TMPDIR": "/proc/kitecache-no-local-storage"}, log)
             if not training:
                 stack.callback(child.close)
             return child
@@ -117,7 +121,7 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         if forwarding or recovery:
             return
 
-        assert start(role="follower").line() == ("error", 2)
+        assert start(role="follower", max_open_buckets=128).line() == ("error", 2)
         clients = [start(ns=ns, ids=[i % 2]) for i, ns in enumerate((0, 1, 1, 0))]
         replies = [client.line() for client in clients]
         winners = [r for r in replies if r[0] == "open"]
@@ -127,7 +131,7 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         print("PASS concurrent writers on namespace IDs 0 and 1 share one descriptor and one writer per shard", flush=True)
         for wrong in ({"cap": 1}, {"shards": 3}, {"buckets": 129}, {"copies": 2}, {"layout": "aw"}):
             assert start(**wrong).line() == ("error", 4)
-        reader = start(ns=0, role="follower", copies=1)
+        reader = start(ns=0, role="follower", copies=1, max_open_buckets=128)
         r = reader.line()
         assert r[0] == "open" and r[1:3] in ids
         assert reader.ask("snapshot")[1] == 3
@@ -152,7 +156,7 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         assert reopened.line()[1:3] in ids
         holder = start(mode="hold-published")
         assert holder.line()[0] == "holding"
-        assert start(role="follower").line()[1:3] in ids
+        assert start(role="follower", max_open_buckets=128).line()[1:3] in ids
         holder.crash()
 
         other = new_namespace()
@@ -169,7 +173,7 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
             malformed = start(ns=broken, mode=mode)
             assert malformed.p.wait(timeout=10) == 0
             assert start(ns=broken).line() == ("error", code)
-            assert start(ns=broken, role="follower").line() == ("error", code)
+            assert start(ns=broken, role="follower", max_open_buckets=128).line() == ("error", code)
         interrupted_ns = new_namespace()
         interrupted = start(ns=interrupted_ns, mode="hold-grant")
         assert interrupted.line() == ("holding", 1)

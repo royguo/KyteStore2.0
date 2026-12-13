@@ -4,12 +4,17 @@
 #include <utility>
 
 namespace kytestore::kitecache {
-Follower::Follower(const FollowerOptions& options, Metrics& metrics, Inspect inspect, Open open, Clock now)
+Follower::Follower(const FollowerOptions& options, std::vector<uint32_t> buckets, Metrics& metrics, Inspect inspect,
+                   Open open, Clock now)
     : options_(options),
       metrics_(metrics),
       inspect_(std::move(inspect)),
       open_(std::move(open)),
-      now_(std::move(now)) {}
+      now_(std::move(now)),
+      slots_(buckets.size()) {
+  std::sort(buckets.begin(), buckets.end());
+  for (size_t i = 0; i < buckets.size(); ++i) slots_[i].bucket = buckets[i];
+}
 
 bool Follower::Fresh(uint64_t checked) const {
   const auto now = now_();
@@ -40,16 +45,16 @@ kytestore_status_t Follower::OpenCurrent(uint32_t bucket, BlobId& head, uint64_t
 
 // A slow backend must not turn a directory check, an open or a block read into an unbounded stale hit.
 // The old DB can serve concurrent callers only up to its own deadline. Swap a complete replacement at once.
-void Follower::Install(uint32_t bucket, const Entry& slot, BlobId head, uint64_t started, kytestore_status_t code) {
+void Follower::Install(Slot& slot, BlobId head, uint64_t started, kytestore_status_t code) {
   std::shared_ptr<const View> next, retired;
   if (code == KYTESTORE_OK && (head.low == 0) != (head.high == 0)) code = KYTESTORE_CORRUPTION;
   std::unique_lock lock(mutex_);
   const bool changed =
-      code == KYTESTORE_OK && (!slot->ready || slot->head.high != head.high || slot->head.low != head.low);
+      code == KYTESTORE_OK && (!slot.ready || slot.head.high != head.high || slot.head.low != head.low);
   if (changed && head.low) {
     lock.unlock();
     try {
-      code = OpenCurrent(bucket, head, started, next);
+      code = OpenCurrent(slot.bucket, head, started, next);
       if (code == KYTESTORE_OK && !next) code = KYTESTORE_PROTOCOL_ERROR;
     } catch (const std::bad_alloc&) {
       code = KYTESTORE_OUT_OF_MEMORY;
@@ -60,20 +65,19 @@ void Follower::Install(uint32_t bucket, const Entry& slot, BlobId head, uint64_t
   }
   if (code == KYTESTORE_OK && !Fresh(started)) code = KYTESTORE_DEADLINE_EXCEEDED;
   if (code == KYTESTORE_OK) {
-    if (changed) slot->view.swap(next);
-    slot->head = head;
-    slot->checked = started;
-    slot->ready = true;
-
+    if (changed) slot.view.swap(next);
+    slot.head = head;
+    slot.checked = started;
+    slot.ready = true;
   } else {
     // A failed lookup leaves the previous confirmation intact. If the head actually changed,
     // do not fall back to the superseded files when the new view cannot be opened.
     if (changed) {
-      slot->ready = false;
-      retired.swap(slot->view);
+      slot.ready = false;
+      retired.swap(slot.view);
     }
   }
-  ++slot->revision;
+  ++slot.revision;
 
   lock.unlock();
 
@@ -93,15 +97,11 @@ kytestore_status_t Follower::Lookup(const std::vector<uint64_t>& ids, std::vecto
 }
 
 Status Follower::Acquire(uint32_t id, Pin& pin) {
+  const auto it = std::lower_bound(slots_.begin(), slots_.end(), id,
+                                   [](const Slot& slot, uint32_t bucket) { return slot.bucket < bucket; });
+  if (it == slots_.end() || it->bucket != id) return {KYTESTORE_UNAVAILABLE, "bucket outside reader shard_ids"};
   std::lock_guard lock(mutex_);
-  const auto it = slots_.find(id);
-  if (it == slots_.end()) {
-    // Admission is a hint only. No lookup, open, peer RPC, or wait for the maintenance thread.
-    if (wanted_.size() < options_.max_open_buckets) wanted_.insert(id);
-    return {KYTESTORE_UNAVAILABLE, "follower bucket not resident"};
-  }
-  pin.slot = it->second;
-  pin.slot->used = ++use_;
+  pin.slot = &*it;
   if (!pin.slot->ready || !Fresh(pin.slot->checked)) return {KYTESTORE_UNAVAILABLE, "no confirmed follower view"};
   pin.view = pin.slot->view;
   pin.checked = pin.slot->checked;
@@ -139,77 +139,23 @@ Status Follower::Read(uint32_t id, const Request& request, std::string& result) 
   return {KYTESTORE_OUT_OF_MEMORY};
 }
 
-void Follower::Schedule(const std::atomic<bool>& stopping, uint32_t count, const Subscription& subscribed) {
-  const auto limit = options_.max_open_buckets;
-  std::vector<Entry> retired;  // Close old RocksDB instances after releasing the catalog lock.
-  {
-    std::lock_guard lock(mutex_);
-    for (auto it = slots_.begin(); it != slots_.end();) {
-      if (!subscribed || subscribed(it->first)) {
-        ++it;
-        continue;
-      }
-      retired.push_back(std::move(it->second));
-      it = slots_.erase(it);
-    }
-    for (auto id : wanted_) {
-      if ((subscribed && !subscribed(id)) || slots_.contains(id)) continue;
-      if (slots_.size() >= limit) {
-        auto oldest = slots_.end();
-        for (auto it = slots_.begin(); it != slots_.end(); ++it) {
-          if (it->second.use_count() == 1 && (oldest == slots_.end() || it->second->used < oldest->second->used))
-            oldest = it;
-        }
-        if (oldest == slots_.end()) break;
-        retired.push_back(std::move(oldest->second));
-        slots_.erase(oldest);
-      }
-      auto slot = std::make_shared<Slot>();
-      slot->used = ++use_;
-      slots_.emplace(id, std::move(slot));
-    }
-    wanted_.clear();
-    if (slots_.size() >= limit) return;
-  }
-  // Walk the assignment without holding the reader lock. A sparse subscription may span many buckets.
-  for (uint32_t id = 0; id < count && !stopping; ++id) {
-    if (subscribed && !subscribed(id)) continue;
-    std::lock_guard lock(mutex_);
-    if (!slots_.contains(id)) slots_.emplace(id, std::make_shared<Slot>());
-    if (slots_.size() >= limit) break;
-  }
-}
-
-void Follower::Refresh(const std::atomic<bool>& stopping, uint32_t count, const Subscription& subscribed) {
-  if (stopping) return;
-  Schedule(stopping, count, subscribed);
-  struct Check {
-    Entry slot;         // Resident throughout this maintenance pass.
-    uint64_t revision;  // The response is usable only if this slot has not advanced during the lookup.
-  };
-  std::vector<uint64_t> ids;
-  std::vector<Check> checks;
-  const auto limit = std::min<uint32_t>(options_.max_open_buckets, KYTESTORE_LEASE_HEAD_BATCH_MAX);
+void Follower::Refresh(const std::atomic<bool>& stopping) {
+  if (stopping || slots_.empty()) return;
+  const size_t limit = std::min<size_t>(slots_.size(), KYTESTORE_LEASE_HEAD_BATCH_MAX);
+  std::vector<uint64_t> ids, revisions;
   ids.reserve(limit);
-  checks.reserve(limit);
-  bool more = true;
-  uint32_t after = 0;
-  while (more && !stopping) {
+  revisions.reserve(limit);
+  for (size_t first = 0; first < slots_.size() && !stopping; first += limit) {
+    const size_t count = std::min(limit, slots_.size() - first);
     ids.clear();
-    checks.clear();
+    revisions.clear();
     {
       std::lock_guard lock(mutex_);
-      auto it = slots_.lower_bound(after);
-      for (; it != slots_.end() && ids.size() < limit; ++it) {
-        const auto& slot = it->second;
-
-        ids.push_back(it->first);
-        checks.push_back({slot, slot->revision});
+      for (size_t i = first; i < first + count; ++i) {
+        ids.push_back(slots_[i].bucket);
+        revisions.push_back(slots_[i].revision);
       }
-      more = it != slots_.end();
-      if (more) after = it->first;
     }
-    if (ids.empty()) continue;
     const auto started = now_();
     std::vector<BlobId> heads;
     auto code = Lookup(ids, heads, started);
@@ -218,16 +164,16 @@ void Follower::Refresh(const std::atomic<bool>& stopping, uint32_t count, const 
       for (size_t i = 0; i < ids.size(); ++i) {
         if (stopping) return;
         const auto head = code == KYTESTORE_OK ? heads[i] : BlobId{};
-        const auto& slot = checks[i].slot;
+        auto& slot = slots_[first + i];
         {
           std::lock_guard lock(mutex_);
-          if (slot->revision != checks[i].revision) continue;
-          const bool needs_open =
-              head.low && (!slot->ready || slot->head.high != head.high || slot->head.low != head.low);
+          // A foreground read can invalidate a file while the head lookup is in flight.
+          if (slot.revision != revisions[i]) continue;
+          const bool needs_open = head.low && (!slot.ready || slot.head.high != head.high || slot.head.low != head.low);
           if (open != needs_open) continue;
         }
         const auto status = open && !Fresh(started) ? KYTESTORE_DEADLINE_EXCEEDED : code;
-        Install(static_cast<uint32_t>(ids[i]), slot, head, started, status);
+        Install(slot, head, started, status);
       }
     }
   }
@@ -238,10 +184,10 @@ FollowerStats Follower::Stats() const {
   metrics_.FollowerCounters(stats.changed, stats.unchanged, stats.errors, stats.fallbacks);
   std::lock_guard lock(mutex_);
   const auto now = now_();
-  for (const auto& [id, slot] : slots_) {
-    if (!slot->ready) continue;
+  for (const auto& slot : slots_) {
+    if (!slot.ready) continue;
     ++stats.views;
-    if (now >= slot->checked) stats.oldest_check_age_ms = std::max(stats.oldest_check_age_ms, now - slot->checked);
+    if (now >= slot.checked) stats.oldest_check_age_ms = std::max(stats.oldest_check_age_ms, now - slot.checked);
   }
   return stats;
 }

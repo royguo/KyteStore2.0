@@ -83,7 +83,25 @@ static void DescriptorLimits() {
   assert(Descriptor::Prepare(local, scope).code == KYTESTORE_INVALID_ARGUMENT);
 }
 
+static void StripeSizes() {
+  // Count before allocating the reader's fixed list. Match the independent modulo used for routing.
+  for (uint16_t shards = 1; shards <= 19; ++shards) {
+    for (uint32_t buckets = 1; buckets < 65; ++buckets) {
+      std::vector<std::vector<uint32_t>> expected(shards);
+      for (uint32_t id = 0; id < buckets; ++id) expected[id % shards].push_back(id);
+      for (uint16_t role = 0; role < shards; ++role) {
+        assert(Plan::StripeSize(role, shards, buckets) == expected[role].size());
+        assert(Plan::Stripe(role, shards, buckets) == expected[role]);
+      }
+    }
+  }
+  assert(!Plan::StripeSize(0, 0, 1) && !Plan::StripeSize(3, 3, 5));
+  assert(Plan::StripeSize(0, 1, UINT32_MAX) == UINT32_MAX);
+  assert(Plan::StripeSize(UINT16_MAX - 1, UINT16_MAX, UINT32_MAX) == 65537);
+}
+
 void PlacementTests() {
+  StripeSizes();
   ReaderPlacement();
   StableHash();
   DescriptorLimits();

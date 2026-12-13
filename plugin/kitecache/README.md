@@ -32,7 +32,7 @@ Writers and readers use `KiteCache::Initialize` and must specify `options.shard_
 
 A writer accepts `Put`, `Get`, `Delete`, `Exist` and `Touch`. A read follower accepts `Get` and `Exist`. Remote mutations go to the effective writer. Remote reads rotate across that writer and serving followers using cached topology. Requests carry a one-hop budget. A writer can see unpublished data, so two targets can return different versions. The writer applies TTL, LRU and capacity checks. `Flush` covers local buckets only.
 
-Follower views refresh on a background timer. Configure `publish_interval_ms` on writers or call `Flush()` on each owner to publish small writes. A cold view may initially return `UNAVAILABLE`. See [read modes and visibility](../../docs/guides/plugin-kitecache.md#choose-a-read-path) and [process monitoring](../../docs/guides/plugin-kitecache.md#monitor-a-process).
+Set `options.follower.max_open_buckets` (default 64) to cover every bucket assigned to the reader, including empty ones. An oversized subscription fails at initialization with `INVALID_ARGUMENT` and the required and configured counts in `Status::message`. The reader keeps all assigned buckets and opens each published bucket with RocksDB in read-only mode on the background thread. Configure `publish_interval_ms` on writers or call `Flush()` on each owner to publish small writes. Reads can return `UNAVAILABLE` during the initial background load. See [read modes and visibility](../../docs/guides/plugin-kitecache.md#choose-a-read-path) and [process monitoring](../../docs/guides/plugin-kitecache.md#monitor-a-process).
 
 Use the same `peer.max_message_bytes` on all members. The default is 1 MiB and the limit is 16 MiB. Allow 30 bytes plus the binary key and Put value for requests, and the entire value for Get replies. Rebuild all members together for the KCV3 peer format. A restart can return `BUSY`, `CONFLICT` or `UNAVAILABLE`. A lost write reply returns `OUTCOME_UNKNOWN`. Reconcile that key before issuing a new mutation.
 
@@ -47,7 +47,7 @@ Active writers start both maintenance workers automatically. The Eviction Worker
 | Directory | Responsibility |
 |---|---|
 | [Public C++ header](include/kytestore/kitecache/kitecache.h) and [entry point](src/kitecache.cc) | API, lifecycle, validated settings, descriptor and peer initialization |
-| [Follower](src/follower/) | Bounded local views, head checks and read-only bucket access |
+| [Follower](src/follower/) | Fixed reader bucket list, head checks and read-only RocksDB access |
 | [Monitoring](src/monitoring/) | Local counters, structured logs and optional HTTP metrics |
 | [Shard](src/shard/) | Key placement, lease renewal, ownership changes and single-hop forwarding |
 | [Bucket](src/bucket/) | Data and Policy column families, capacity, publication and bucket recovery |

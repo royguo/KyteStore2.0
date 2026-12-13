@@ -53,7 +53,7 @@ static void PublishedHeads() {
   bool offline = false;
   unsigned checks = 0, opens = 0;
   Follower follower(
-      {10, 50, 1}, metrics,
+      {10, 50, 1}, {4}, metrics,
       [&](const auto& ids, auto& heads) -> Status {
         assert(ids.size() == 1 && ids.front() == 4);
         ++checks;
@@ -126,7 +126,7 @@ static void ReadDeadline() {
     Metrics metrics(nullptr);
     uint64_t now = 100;
     Follower follower(
-        {1, 10, 1}, metrics,
+        {1, 10, 1}, {0}, metrics,
         [&](const auto&, auto& heads) -> Status {
           heads = {{7, 9}};
           if (delay == Delay::Inspection) now += 10;
@@ -142,7 +142,7 @@ static void ReadDeadline() {
         },
         [&] { return now; });
     for (const auto request : {kGet, kMiss, Request{Operation::Exist, "missing"}}) {
-      follower.Refresh(false, 1);
+      follower.Refresh(false);
       ExpectRead(follower, 0, request, KYTESTORE_UNAVAILABLE);
       ++now;
     }
@@ -155,7 +155,7 @@ static void LostFiles() {
   unsigned opens = 0;
   bool lost = false;
   Follower follower(
-      {5, 20, 1}, metrics,
+      {5, 20, 1}, {0}, metrics,
       [](const auto&, auto& heads) -> Status {
         heads = {{7, 9}};
         return {};
@@ -168,7 +168,7 @@ static void LostFiles() {
       },
       [&] { return now; });
   // A failed file read invalidates the slot without reopening it on the application thread.
-  follower.Refresh(false, 1);
+  follower.Refresh(false);
   ExpectRead(follower, 0, kGet, KYTESTORE_UNAVAILABLE);
   ExpectRead(follower, 0, kGet, KYTESTORE_UNAVAILABLE);
   assert(opens == 1 && !follower.Stats().views);
@@ -190,7 +190,7 @@ static void RetiredDuringOpen() {
     Metrics metrics(nullptr);
     unsigned checks = 0, opens = 0;
     Follower follower(
-        {10, 50, 1}, metrics,
+        {10, 50, 1}, {17}, metrics,
         [&](const auto& ids, auto& heads) -> Status {
           assert(ids.size() == 1 && ids[0] == 17);
           heads = {{7, ++checks == 1 ? 9U : next}};
@@ -206,7 +206,7 @@ static void RetiredDuringOpen() {
         [] { return 100; });
     // Re-open a different valid head, even if its ID is smaller. A second loss,
     // a broken pointer or a failed file on an unchanged head is never a cache miss.
-    follower.Refresh(false, 18, [](uint32_t id) { return id == 17; });
+    follower.Refresh(false);
     if (next == 4) {
       ExpectRead(follower, 17, kGet, KYTESTORE_OK, "4");
       ExpectRead(follower, 17, kGet, KYTESTORE_OK, "4");
@@ -226,7 +226,7 @@ static void ConcurrentReads() {
   std::atomic<unsigned> opens{0}, checks{0};
   std::atomic<bool> hold_read{false};
   Follower follower(
-      {100, 10000, 1}, metrics,
+      {100, 10000, 1}, {1}, metrics,
       [&](const auto&, auto& heads) -> Status {
         heads = {{7, ++checks}};
         return {};
@@ -245,8 +245,7 @@ static void ConcurrentReads() {
         return {};
       },
       [] { return 100; });
-  auto first =
-      std::async(std::launch::async, [&] { follower.Refresh(false, 2, [](uint32_t bucket) { return bucket == 1; }); });
+  auto first = std::async(std::launch::async, [&] { follower.Refresh(false); });
   assert(opening.get_future().wait_for(10s) == std::future_status::ready);
   // An application read must return before the blocked background opener can complete.
   for (int i = 0; i < 20; ++i) ExpectRead(follower, 1, kGet, KYTESTORE_UNAVAILABLE);
@@ -275,7 +274,7 @@ static void SlowOpenIsolation() {
   std::promise<void> opening, resume;
   std::array<BlobId, 4> heads{{{7, 10}, {7, 20}, {}, {7, 30}}};
   Follower follower(
-      {10, 50, 3}, metrics,
+      {10, 50, 3}, {0, 1, 2}, metrics,
       [&](const auto& ids, auto& out) -> Status {
         ++checks;
         for (auto id : ids) out.push_back(heads.at(id));
@@ -290,7 +289,7 @@ static void SlowOpenIsolation() {
         return {};
       },
       [&] { return now.load(); });
-  follower.Refresh(stopping, 3);
+  follower.Refresh(stopping);
   ExpectRead(follower, 2, kGet, KYTESTORE_NOT_FOUND);
   ExpectRead(follower, 0, kGet, KYTESTORE_OK, "10");
   ExpectRead(follower, 1, kGet, KYTESTORE_OK, "20");
@@ -308,7 +307,7 @@ static void SlowOpenIsolation() {
   refresh.get();
   ExpectRead(follower, 0, kGet, KYTESTORE_OK, "11");
   follower.Refresh(stopping);
-  ExpectRead(follower, 3, kGet, KYTESTORE_OK, "30");
+  ExpectRead(follower, 3, kGet, KYTESTORE_UNAVAILABLE);
   ExpectRead(follower, 1, kGet, KYTESTORE_OK, "20");
   assert(checks == 3 && follower.Stats().views == 3);
 }
@@ -320,7 +319,7 @@ static void LateInspection() {
   std::atomic<bool> stopping{false};
   std::promise<void> inspected, resume;
   Follower follower(
-      {10, 50, 1}, metrics,
+      {10, 50, 1}, {0}, metrics,
       [&](const auto&, auto& heads) -> Status {
         const auto attempt = ++checks;
         if (attempt == 2) {
@@ -337,7 +336,7 @@ static void LateInspection() {
         return {};
       },
       [&] { return now.load(); });
-  follower.Refresh(stopping, 1);
+  follower.Refresh(stopping);
   ExpectRead(follower, 0, kGet, KYTESTORE_OK, "10");
   now = 140;
   auto refresh = std::async(std::launch::async, [&] { follower.Refresh(stopping); });
@@ -359,57 +358,74 @@ static void LateInspection() {
 static void RefreshBatches() {
   Metrics metrics(nullptr);
   constexpr uint32_t limit = KYTESTORE_LEASE_HEAD_BATCH_MAX;
+  std::vector<uint32_t> buckets;
+  for (uint32_t i = 0; i <= limit; ++i) buckets.push_back(i);
   std::vector<std::vector<uint64_t>> batches;
   Follower follower(
-      {10, 50, limit + 1}, metrics,
+      {10, 50, limit + 1}, std::move(buckets), metrics,
       [&](const auto& ids, auto& heads) -> Status {
         batches.push_back(ids);
         heads.resize(ids.size());
         return {};
       },
       {}, [] { return 100; });
-  follower.Refresh(false, limit + 1);
+  follower.Refresh(false);
   assert(batches.size() == 2);
   for (uint32_t i = 0; i <= limit; ++i) ExpectRead(follower, i, kGet, KYTESTORE_NOT_FOUND);
   ExpectRead(follower, 0, kGet, KYTESTORE_NOT_FOUND);
   ExpectRead(follower, UINT32_MAX, kGet, KYTESTORE_UNAVAILABLE);
-  // The hit on bucket zero protects it from eviction. Bucket one is now the oldest.
+  // An out-of-scope read must never add a bucket to the next inspection or drop an existing one.
   assert(batches.size() == 2 && follower.Stats().views == limit + 1);
   batches.clear();
   std::atomic<bool> stopping{false};
   follower.Refresh(stopping);
   assert(batches.size() == 2 && batches[0].size() == limit && batches[0].front() == 0);
-  for (uint32_t i = 1; i < limit; ++i) assert(batches[0][i] == i + 1);
-  assert(batches[1] == std::vector<uint64_t>{UINT32_MAX} && follower.Stats().unchanged == limit);
+  for (uint32_t i = 1; i < limit; ++i) assert(batches[0][i] == i);
+  assert(batches[1] == std::vector<uint64_t>{limit} && follower.Stats().unchanged == limit + 1);
   stopping = true;
   follower.Refresh(stopping);
   assert(batches.size() == 2);
 }
 
-static void SubscriptionChanges() {
+static void FixedBuckets() {
   Metrics metrics(nullptr);
-  std::vector<std::vector<uint64_t>> batches;
+  unsigned checks = 0, opens = 0;
   Follower follower(
-      {10, 50, 4}, metrics,
+      {10, 50, 4}, {1, 5, 3, 7}, metrics,
       [&](const auto& ids, auto& heads) -> Status {
-        batches.push_back(ids);
-        heads.resize(ids.size());
+        assert((ids == std::vector<uint64_t>{1, 3, 5, 7}));
+        ++checks;
+        for (auto id : ids) heads.push_back(BlobId{1, id});
         return {};
       },
-      {}, [] { return 100; });
-  follower.Refresh(false, 8, [](uint32_t id) { return id % 2 == 1; });
-  assert((batches == std::vector<std::vector<uint64_t>>{{1, 3, 5, 7}}));
-  // Reads for a recently moved bucket must not readmit it under the old subscription.
-  ExpectRead(follower, 0, kGet, KYTESTORE_UNAVAILABLE);
-  follower.Refresh(false, 8, [](uint32_t id) { return id == 2 || id == 3; });
-  assert((batches.back() == std::vector<uint64_t>{2, 3}) && follower.Stats().views == 2);
-  ExpectRead(follower, 2, kGet, KYTESTORE_NOT_FOUND);
-  ExpectRead(follower, 1, kGet, KYTESTORE_UNAVAILABLE);
-  assert(batches.size() == 2);
+      [&](uint32_t id, BlobId head, ViewPtr& out) -> Status {
+        assert(id == head.low);
+        ++opens;
+        out = std::make_shared<Snapshot>(head);
+        return {};
+      },
+      [] { return 100; });
+  // No foreground request is needed to discover a bucket. Extra reads cannot rotate the set.
+  for (unsigned round = 1; round <= 8; ++round) {
+    follower.Refresh(false);
+    for (uint32_t id = 0; id < 8; ++id) {
+      if (id % 2)
+        ExpectRead(follower, id, kGet, KYTESTORE_OK, std::to_string(id));
+      else
+        ExpectRead(follower, id, kGet, KYTESTORE_UNAVAILABLE);
+    }
+    assert(checks == round && opens == 4 && follower.Stats().views == 4);
+  }
+
+  // A valid shard can have no buckets when shard_count exceeds bucket_count.
+  Follower empty({10, 50, 1}, {}, metrics, {}, {}, [] { return 100; });
+  empty.Refresh(false);
+  ExpectRead(empty, 0, kGet, KYTESTORE_UNAVAILABLE);
+  assert(!empty.Stats().views);
 }
 
 void FollowerTests() {
-  SubscriptionChanges();
+  FixedBuckets();
   PublishedHeads();
   ReadDeadline();
   LostFiles();

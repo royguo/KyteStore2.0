@@ -25,8 +25,14 @@ Status Shard::Start(PeerInfo self) {
   resources_ = std::make_unique<BucketResources>(options_.max_memory_bytes, options_.compaction_threads);
   if (options_.run_as_read_follower) {
     // Readers inspect published heads only. They never bind slots or acquire writer grants.
+    std::vector<uint32_t> buckets;
+    for (auto role : roles_) {
+      const auto stripe = Plan::Stripe(role, options_.shard_count, options_.bucket_count);
+      buckets.insert(buckets.end(), stripe.begin(), stripe.end());
+    }
     follower_ = std::make_unique<Follower>(
-        options_.follower, metrics_, [this](const auto& ids, auto& heads) { return ownership_.Inspect(ids, heads); },
+        options_.follower, std::move(buckets), metrics_,
+        [this](const auto& ids, auto& heads) { return ownership_.Inspect(ids, heads); },
         [this](uint32_t id, BlobId head, std::shared_ptr<const Follower::View>& out) {
           auto view = std::make_shared<PublishedView>(sdk_, options_, identity_, id, *resources_);
           auto status = view->Open(head);
@@ -238,9 +244,7 @@ void Shard::Maintain() {
       }
       const bool periodic = interval.count() && now >= next_io;
       if (periodic) next_io = now + interval;
-      if (follower_ && periodic) {
-        follower_->Refresh(stopping_, options_.bucket_count, [&](uint32_t bucket) { return Subscribed(bucket); });
-      }
+      if (follower_ && periodic) follower_->Refresh(stopping_);
       if (active_ && live_grants_) {
         const size_t live = std::count_if(installed_.begin(), installed_.end(),
                                           [&](const auto& entry) { return ownership_.LiveShard(entry.first); });

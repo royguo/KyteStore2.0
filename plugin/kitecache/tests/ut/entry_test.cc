@@ -5,7 +5,52 @@
 #include "suites.h"
 
 namespace kytestore::kitecache::tests {
+static void ReaderBucketLimit() {
+  Sdk sdk;
+  KiteCache cache;
+  KiteCacheOptions o;
+  o.peer.advertise_ipv4 = 0x7f000001;
+  o.run_as_read_follower = true;
+  o.capacity_bytes = 1u << 20;
+  // The default covers 64 buckets per reader, including the exact boundary across multiple shards.
+  o.shard_count = 4;
+  o.shard_ids = {0, 3};
+  o.bucket_count = 128;
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_CLOSED);
+  o.bucket_count = 129;
+  const auto over = cache.Initialize(sdk, o);
+  assert(over.code == KYTESTORE_INVALID_ARGUMENT && over.message.find("65 buckets") != std::string::npos &&
+         over.message.find("follower.max_open_buckets=64") != std::string::npos);
+
+  o.shard_count = 3;
+  o.bucket_count = 10;
+  o.shard_ids = {2, 0};
+  o.follower.max_open_buckets = 6;
+  // Shard 0 owns four buckets, 1 and 2 own three each. Reject before any SDK access.
+  auto s = cache.Initialize(sdk, o);
+  assert(s.code == KYTESTORE_INVALID_ARGUMENT && s.message.find("7 buckets") != std::string::npos &&
+         s.message.find("follower.max_open_buckets=6") != std::string::npos);
+  assert(!cache.Info().sdk_id && !cache.DescriptorId().low);
+  o.follower.fallback_to_writer = true;
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_INVALID_ARGUMENT);
+  o.shard_ids = {1, 2};
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_CLOSED);
+  o.shard_ids = {2, 0};
+  o.follower.max_open_buckets = 7;
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_CLOSED);
+
+  // Count huge assignments without constructing their bucket lists. Writers ignore reader limits.
+  o.shard_count = 1;
+  o.shard_ids = {0};
+  o.bucket_count = UINT32_MAX;
+  s = cache.Initialize(sdk, o);
+  assert(s.code == KYTESTORE_INVALID_ARGUMENT && s.message.find("4294967295 buckets") != std::string::npos);
+  o.run_as_read_follower = false;
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_CLOSED);
+}
+
 void EntryTests() {
+  ReaderBucketLimit();
   Sdk blob;
   KiteCache cache;
   KiteCacheOptions options;
