@@ -110,7 +110,7 @@ func TestOccupiedMonitoringPort(t *testing.T) {
 	c := defaults()
 	c.PublicURL = "https://console.example"
 	c.PromPort = l.Addr().(*net.TCPAddr).Port
-	if _, err = monitorPlan(c, home, state); err == nil || !strings.Contains(err.Error(), "port") {
+	if err = checkMonitoring(c, home, state); err == nil || !strings.Contains(err.Error(), "port") {
 		t.Fatalf("occupied port accepted: %v", err)
 	}
 	graf, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -136,6 +136,10 @@ func TestOccupiedMonitoringPort(t *testing.T) {
 	raw, err := os.ReadFile(pluginTargetsPath(state))
 	if err != nil || !bytes.Contains(raw, []byte("10.0.0.12:9108")) {
 		t.Fatal("plugin targets lost on restart", err)
+	}
+	ini, err := os.ReadFile(filepath.Join(state, "grafana.ini"))
+	if err != nil || !bytes.Contains(ini, []byte("allow_embedding = true")) || !bytes.Contains(ini, []byte("http_addr = 127.0.0.1")) {
+		t.Fatal("expected embedded loopback Grafana", err)
 	}
 	cfg, err := os.ReadFile(filepath.Join(state, "prometheus.yml"))
 	if err != nil {
@@ -174,6 +178,9 @@ func TestConsoleWithGrafanaMounted(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(method, "/grafana/api/ds/query", nil))
+		if response.Header().Get("X-Frame-Options") != "SAMEORIGIN" || response.Header().Get("Content-Security-Policy") != "frame-ancestors 'self'" {
+			t.Fatal("external framing was not blocked")
+		}
 		if response.Code != 200 || response.Body.String() != method+" /grafana/api/ds/query" {
 			t.Fatal(method, response.Code, response.Body.String())
 		}
@@ -263,7 +270,8 @@ func TestSamplingUsesTheOwnerClockAndCoverage(t *testing.T) {
 	for _, fresh := range []bool{false, true} {
 		server := sample(fresh)
 		target := Target{Role: "cs", Node: boot, Disk: boot, Route: strings.TrimPrefix(server.URL, "http://") + "/" + boot, Expires: time.Now().Add(time.Minute)}
-		rows := c.collect(context.Background(), Catalog{Targets: []Target{target}})
+		c.install(Catalog{Cluster: "7", At: time.Now(), Targets: []Target{target}}, true)
+		rows := c.collect(context.Background(), c.catalog, c.samples)
 		if _, ok := rows[target.key()]; ok != fresh {
 			t.Fatalf("owner freshness=%t, sampled=%t", fresh, ok)
 		}
@@ -271,12 +279,12 @@ func TestSamplingUsesTheOwnerClockAndCoverage(t *testing.T) {
 			last := rows[target.key()]
 			last.received = time.Now().Add(-time.Hour)
 			c.samples = map[string]Sample{target.key(): last}
-			repeated := c.collect(context.Background(), Catalog{Targets: []Target{target}})[target.key()]
+			repeated := c.collect(context.Background(), c.catalog, c.samples)[target.key()]
 			if repeated.At != last.At || repeated.freshCapacity(time.Now(), c.freshnessWindow()) {
 				t.Fatal("re-reading the same stalled owner sample renewed its capacity coverage")
 			}
 			ownerTime.Store(2)
-			next := c.collect(context.Background(), Catalog{Targets: []Target{target}})[target.key()]
+			next := c.collect(context.Background(), c.catalog, c.samples)[target.key()]
 			if !next.freshCapacity(time.Now(), c.freshnessWindow()) {
 				t.Fatal("an advanced owner timestamp did not restore capacity coverage")
 			}

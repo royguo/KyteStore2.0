@@ -1,16 +1,25 @@
 import { parseSamples, summarize } from "./kitecache_metrics.mjs";
-const byId = (id) => document.getElementById(id);
+import { by as byId, shell, showSummary } from "./shell.mjs";
+import { metricsLink } from "./grafana.mjs";
+
+shell("plugins");
 const namespace = byId("namespace");
 let processes = [];
 let observed = new Map();
 const number = (n) => Number.isFinite(n) ? n.toLocaleString() : "—";
 const age = (seconds) => Number.isFinite(seconds) ? number(seconds) + " s" : "—";
 
-function row(values, badgeClass) {
+function row(values, badgeClass, sdk) {
   const tr = byId("rows").insertRow();
   values.forEach((text, index) => {
     const cell = tr.insertCell();
-    if (index === 3) {
+    if (index === 0 && sdk) {
+      const a = document.createElement("a");
+      a.href = metricsLink("kitecache", { cache_host: sdk.host, namespace: sdk.namespace, shard: sdk.shard, sdk: sdk.sdk });
+      a.textContent = text;
+      a.title = "Open metrics for this SDK";
+      cell.append(a);
+    } else if (index === 3) {
       const badge = document.createElement("span");
       badge.className = "badge " + badgeClass;
       badge.textContent = text;
@@ -20,6 +29,7 @@ function row(values, badgeClass) {
 }
 
 function render() {
+  byId("history").href = metricsLink("kitecache", namespace.value ? { namespace: namespace.value } : {});
   const stats = summarize(processes, namespace.value);
   const { visible } = stats;
   const followers = visible.filter((p) => p.follower === 1);
@@ -46,7 +56,7 @@ function render() {
     const { role } = p;
     row([p.host, p.namespace, p.shard + " / " + p.sdk, role, number(p.owned_buckets), number(p.follower_views),
       p.follower_views ? age(p.follower_oldest_check_age_seconds) : "—",
-      number(p.follower_fallbacks_total), number(p.grant_losses_total)], role === "Writer" ? "ok" : role === "Follower" ? "follower" : "");
+      number(p.follower_fallbacks_total), number(p.grant_losses_total)], role === "Writer" ? "ok" : role === "Follower" ? "follower" : "", p);
   }
   const reporting = new Set(processes.map((p) => p.host));
   for (const [host, healthy] of observed) {
@@ -71,6 +81,9 @@ async function refresh() {
   const button = byId("refresh");
   if (button.disabled) return;
   button.disabled = true;
+  fetch("/api/v1/cluster?view=summary", { signal: AbortSignal.timeout(8000) })
+    .then((r) => r.json()).then(showSummary)
+    .catch(() => { byId("summary").textContent = "Cluster directory unavailable"; });
   const notice = byId("notice");
   try {
     const r = await fetch("/api/v1/plugins/kitecache", { cache: "no-store", signal: AbortSignal.timeout(8000) });
@@ -96,4 +109,4 @@ async function refresh() {
 namespace.onchange = render;
 byId("refresh").onclick = refresh;
 refresh();
-setInterval(refresh, 15000);
+setInterval(() => { if (!document.hidden) refresh(); }, 15000);

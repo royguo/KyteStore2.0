@@ -19,7 +19,7 @@ type Config struct {
 	Roots      []string `json:"rootservers"`          // Operator-supplied RPC seeds in failover order.
 	Postgres   string   `json:"postgres"`             // PostgreSQL URI for this console's catalog.
 	Listen     string   `json:"listen"`               // Management HTTP bind address.
-	Refresh    int      `json:"refresh_seconds"`      // Seconds between complete discovery and sampling rounds.
+	Refresh    int      `json:"refresh_seconds"`      // Seconds between sampling rounds and maximum discovery delay.
 	Workers    int      `json:"sample_workers"`       // Concurrent process status requests per round.
 	Monitoring bool     `json:"monitoring"`           // Launch the packaged Prometheus and Grafana processes.
 	PublicURL  string   `json:"public_url,omitempty"` // External origin used for Grafana links.
@@ -88,20 +88,30 @@ func configure(args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("configure", flag.ContinueOnError)
 	file := fs.String("config", "admin.json", "output configuration file")
 	roots := fs.String("rs", "", "comma-separated RootServer RPC addresses")
-	fs.StringVar(&c.Postgres, "pg", os.Getenv("KYTE_ADMIN_PG"), "PostgreSQL URI (or KYTE_ADMIN_PG)")
+	// The flag package includes defaults in both help and parse errors.
+	// Keep credentials out of the FlagSet even when parsing fails.
+	fs.StringVar(&c.Postgres, "pg", "", "PostgreSQL URI (or KYTE_ADMIN_PG)")
 	fs.StringVar(&c.Listen, "listen", c.Listen, "management HTTP address")
 	fs.StringVar(&c.PublicURL, "public-url", "", "external console origin")
-	fs.IntVar(&c.Refresh, "refresh", c.Refresh, "seconds between discovery rounds")
+	fs.IntVar(&c.Refresh, "refresh", c.Refresh, "sampling interval and maximum discovery delay in seconds")
 	fs.IntVar(&c.Workers, "workers", c.Workers, "number of background status collectors")
 	fs.IntVar(&c.PromPort, "prometheus-port", c.PromPort, "internal Prometheus port")
 	fs.IntVar(&c.GrafPort, "grafana-port", c.GrafPort, "internal Grafana port")
 	fs.BoolVar(&c.Monitoring, "monitoring", false, "enable the packaged monitoring stack")
+	start := fs.Bool("start", false, "check local dependencies and start the configured console")
+	state := fs.String("state", "admin-data", "persistent monitoring directory when starting")
 	interactive := fs.Bool("interactive", len(args) == 0, "prompt for settings")
 	if e := fs.Parse(args); e != nil {
 		return e
 	}
 	if fs.NArg() != 0 {
 		return errors.New("unexpected configure argument")
+	}
+	if *start && c.Postgres != "" {
+		return errors.New("use KYTE_ADMIN_PG or deploy.sh to keep credentials out of the running process arguments")
+	}
+	if c.Postgres == "" {
+		c.Postgres = os.Getenv("KYTE_ADMIN_PG")
 	}
 	if *interactive {
 		r := bufio.NewReader(in)
@@ -159,12 +169,21 @@ func configure(args []string, in io.Reader, out io.Writer) error {
 	if err := c.validate(); err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(c, "", "  ")
-	if e := atomicFile(*file, append(b, '\n')); e != nil {
-		return e
+	save := func() error {
+		b, err := json.MarshalIndent(c, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err = atomicFile(*file, append(b, '\n')); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Configuration saved to %s.\n", *file)
+		return nil
 	}
-	fmt.Fprintf(out, "Configuration saved to %s.\n", *file)
-	return nil
+	if *start {
+		return runConsole(c, *state, save)
+	}
+	return save()
 }
 func atomicFile(path string, b []byte) error {
 	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {

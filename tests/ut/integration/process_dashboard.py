@@ -146,6 +146,9 @@ def main(rs, ms, cs, console):
             assert rows["read-mib-per-second"][1:] == ["75", "runtime", True]
             assert rows["dashboard-bound-port"][1] == str(disk.http) and rows["admin-bound-port"][1] == str(admin)
         assert len(ids) == 2 and len(node_ids) == 1 and all(ids) and all(node_ids)
+        if browser := os.environ.get("KYTE_TEST_DASHBOARD_BROWSER"):
+            from process_dashboard_browser import verify_browser
+            verify_browser(browser, root, meta, disks[0], history)
         from cluster_admin import verify_console
         verify_console(path, console, root, port, disks, ids, until, Path(cs).with_name("kyte_chunk_demo"))
 

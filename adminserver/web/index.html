@@ -3,88 +3,111 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>KyteStore · Cluster console</title>
+    <title>KyteStore · AdminServer</title>
     <link rel="stylesheet" href="/style.css" />
-    <script defer src="/app.js"></script>
+    <script type="module" src="/app.js"></script>
   </head>
   <body>
     <header>
-      <div class="brand">
-        <span class="mark" aria-hidden="true">K</span>KyteStore <span class="slash">/</span>
-        <span class="muted">AdminServer</span>
-      </div>
-      <nav>
-        <a href="/" aria-current="page">Topology</a><a href="/plugins/kitecache">Plugins</a>
-        <a id="history" hidden href="/grafana/d/kytestore-cluster/">Metrics history</a>
+      <a class="brand" href="/"><b aria-hidden="true">K</b>KyteStore <span>/ AdminServer</span></a>
+      <nav aria-label="Console">
+        <a href="/" data-page="cluster">Cluster</a>
+        <a href="/?page=topology" data-page="topology">Topology</a>
+        <a href="/?page=ms" data-page="ms">MetaServer</a>
+        <a href="/?page=rs" data-page="rs">RootServer</a>
+        <a href="/plugins/kitecache" data-page="plugins">Plugins</a>
+        <a href="/?page=metrics" data-page="metrics">Metrics</a>
       </nav>
+      <div id="theme" role="group" aria-label="Theme">
+        <button data-theme="dark">Dark</button><button data-theme="light">Light</button>
+      </div>
+      <time id="clock"></time>
     </header>
+    <div id="summary" class="summary" aria-label="Global cluster status"></div>
     <main>
-      <section class="heading">
-        <div>
-          <h1>Cluster overview</h1>
-          <div id="stamp" class="muted" aria-live="polite">Connecting to AdminServer…</div>
-        </div>
-        <button id="refresh">Refresh view</button>
-      </section>
       <p id="notice" role="status" hidden></p>
-      <section class="cards" aria-label="Cluster statistics">
-        <article><small>Storage nodes</small><strong id="nodes">—</strong></article>
-        <article><small>Disk leases</small><strong id="disks">—</strong><span id="disknote"></span></article>
-        <article><small>Physical space used</small><strong id="space">—</strong><span id="coverage"></span></article>
-        <article><small>Control services</small><strong id="control">—</strong></article>
-      </section>
-      <section class="panel">
-        <div class="bar">
-          <h2>Process directory</h2>
-          <div class="filters">
-            <select id="role" aria-label="Filter by role">
-              <option value="">All roles</option>
-              <option value="cs">ChunkServer</option>
-              <option value="ms">MetaServer</option>
-              <option value="rs">RootServer</option></select
-            ><input
-              id="search"
-              placeholder="Node, disk or endpoint"
-              aria-label="Filter by node, disk or endpoint"
-            />
-          </div>
+      <section id="cluster" hidden aria-label="Cluster overview">
+        <div id="capacity" class="facts"></div>
+        <div class="split">
+          <section>
+            <div class="bar"><h2>Needs attention</h2><a id="affected" class="push"></a></div>
+            <div id="alerts" class="scroll"></div>
+          </section>
+          <section>
+            <div class="bar"><h2>Process status</h2><small class="push">Latest valid samples</small></div>
+            <div id="roles" class="scroll"></div>
+          </section>
         </div>
-        <div class="scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Process / Disk</th>
-                <th>Node / RPC endpoint</th>
-                <th>Lease</th>
-                <th>Placement</th>
-                <th>Used / Usable</th>
-                <th>Last heartbeat</th>
-              </tr>
-            </thead>
-            <tbody id="rows"></tbody>
-          </table>
-        </div>
-        <p id="empty">Waiting for inventory…</p>
         <div class="bar">
-          <small id="range"></small>
-          <div><button id="prev" disabled>Previous</button> <button id="next" disabled>Next</button></div>
+          <h2>ChunkServer RPCs</h2><small>Last 5 min</small><small id="scrapes"></small>
+          <small id="prom-time" class="push"></small><a href="/?page=metrics" id="trends">Metrics →</a>
+        </div>
+        <div id="performance" class="scroll"></div>
+        <div class="notes">
+          <small>* Capacity covers measured disks only. CS traffic includes replicas.</small>
+          <small>Unknown means a live lease without a fresh process sample.</small>
         </div>
       </section>
-      <section id="detail" class="panel" hidden>
+      <section id="directory" hidden>
         <div class="bar">
-          <div>
-            <small id="detail-role"></small>
-            <h2 id="detail-title">Process</h2>
-          </div>
-          <button id="close">Close</button>
+          <nav id="views" aria-label="Topology view">
+            <a href="/?page=topology" id="node-view">Node</a>
+            <a href="/?page=topology&amp;view=disks" id="disk-view">Disk (CS)</a>
+          </nav>
+          <h1 id="service"></h1>
+          <input type="search" aria-label="Filter directory" id="search" maxlength="128" placeholder="Node ID, disk ID or endpoint" />
+          <select id="state" aria-label="Filter by state">
+            <option value="">All states</option>
+            <option value="issues">Needs attention</option>
+            <option value="expired">Expired</option>
+            <option value="pending">Awaiting RS</option>
+            <option value="unavailable">Not serving or unknown</option>
+            <option value="missing" data-disk>Capacity missing</option>
+            <option value="paused" data-disk>Placement paused</option>
+            <option value="offline" data-disk>Offline policy</option>
+          </select>
+          <a class="push" id="scope-metrics">Metrics →</a>
         </div>
-        <nav id="tabs">
-          <button data-kind="status">Queues</button><button data-kind="config">Configuration</button
-          ><button data-kind="metrics">Metrics</button><button data-kind="logs">Logs</button>
+        <div id="node-scope" class="bar" hidden></div>
+        <div id="list" class="scroll"></div>
+        <p id="selection-lost" class="warn" role="status" hidden>Selected entry left this page. Choose another row with ↑ or ↓.</p>
+        <p id="empty" class="muted" hidden></p>
+        <div class="bar">
+          <small id="range" aria-live="polite"></small><small id="filtered"></small>
+          <button id="prev" class="push" disabled>Previous</button><button id="next" disabled>Next</button>
+        </div>
+      </section>
+      <section id="detail" hidden>
+        <div class="bar"><a id="back">← Directory</a><h1 id="detail-title"></h1><span class="muted" id="detail-key"></span></div>
+        <nav id="tabs" aria-label="Process details">
+          <a data-kind="status">Queues</a><a data-kind="config">Configuration</a>
+          <a data-kind="metrics">Metrics</a><a data-kind="raw">OpenMetrics</a><a data-kind="logs">Logs</a>
         </nav>
-        <div id="detail-body"></div>
-        <div id="log-actions" hidden><button id="tail">Latest logs</button> <button id="older">Older logs</button></div>
+        <p id="source-status" role="status" hidden></p>
+        <div id="log-actions" class="bar" hidden><button id="older">Earlier entries</button><button id="tail">Refresh to latest</button></div>
       </section>
+      <section id="metrics" hidden aria-label="Metrics">
+        <div class="bar" id="chart-controls">
+          <h1>Metrics</h1>
+          <select id="board" aria-label="Dashboard"></select>
+          <select id="window" aria-label="Time range">
+            <option value="15m">Last 15 min</option><option value="1h" selected>Last hour</option>
+            <option value="6h">Last 6 hours</option><option value="24h">Last day</option>
+            <option value="7d">Last 7 days</option>
+          </select>
+          <span id="scope" class="muted"></span><a id="clear-scope" hidden>Clear filters</a>
+          <a id="full" class="push" target="_blank" rel="noopener" hidden>Open Grafana ↗</a>
+        </div>
+        <div id="chart-message" role="status"></div>
+        <div id="chart"></div>
+      </section>
+      <div id="detail-body" class="scroll"></div>
     </main>
+    <footer>
+      <span id="move" hidden><kbd>↑↓</kbd> Move　 <kbd>Enter</kbd> Open　 <kbd>/</kbd> Find</span>
+      <button id="refresh"><kbd>R</kbd> Refresh</button>
+      <button id="switch-theme"><kbd>T</kbd> Theme</button>
+      <strong class="push">READ ONLY</strong>
+    </footer>
   </body>
 </html>

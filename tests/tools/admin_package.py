@@ -32,16 +32,53 @@ def verify(source):
         assert subprocess.check_output([binary, "version"], text=True).strip() == version
         assert all((home / name).is_file() for name in ("licenses/lib-pq.txt", "licenses/Go.txt", "LICENSE"))
         cfg = home / "admin.json"
-        uri = "postgres://test@127.0.0.1:5432/expected"
+        password = "test-credential-must-stay-private"
+        uri = f"postgres://test:{password}@127.0.0.1:5432/expected"
         env = os.environ.copy()
         env.pop("KYTE_ADMIN_PG", None)
         subprocess.run([home / "deploy.sh", "--configure-only"], text=True,
                        input="127.0.0.1:9700\n" + uri + "\n\nno\n", env=env, check=True)
         assert json.loads(cfg.read_text())["postgres"] == uri
         env["KYTE_ADMIN_PG"] = uri
+        previous = cfg.read_bytes()
+
+        def check_deploy(*options, succeeds=False):
+            result = subprocess.run([home / "deploy.sh", *options], text=True, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8)
+            assert password not in result.stdout, "deployment printed the PostgreSQL credential"
+            assert (result.returncode == 0) == succeeds
+            assert cfg.read_bytes() == previous, "failed deployment replaced the working configuration"
+            return result.stdout
+
+        assert "KYTE_ADMIN_PG" in check_deploy("--help", succeeds=True)
+        assert "not defined" in check_deploy("--unknown-option")
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
+            probe.listen()
             listen = f"127.0.0.1:{probe.getsockname()[1]}"
+            assert "address already in use" in check_deploy("--rs", "rs-a:9700", "--listen", listen)
+        assert "--with-monitoring" in check_deploy("--rs", "rs-a:9700", "--listen", listen, "--monitoring")
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            invalid = uri.replace("5432", str(closed.getsockname()[1]))
+            assert "catalog unavailable" in check_deploy("--rs", "rs-a:9700", "--listen", listen, "--pg", invalid)
+        # Pause the deployment at PostgreSQL preflight, after the shell
+        # has exec'd the long-lived server, then reject the connection.
+        with socket.socket() as pg:
+            pg.bind(("127.0.0.1", 0))
+            pg.listen()
+            pg.settimeout(8)
+            dsn = uri.replace("5432", str(pg.getsockname()[1]))
+            for option in (["--pg", dsn], ["--pg=" + dsn]):
+                command = [home / "deploy.sh", "--rs", "rs-a:9700", "--listen", listen, *option]
+                with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+                    conn, _ = pg.accept()
+                    with conn:
+                        argv = Path(f"/proc/{child.pid}/cmdline").read_bytes()
+                    output, _ = child.communicate(timeout=8)
+                    assert child.returncode and cfg.read_bytes() == previous
+                    assert password.encode() not in argv + output, "credential retained by the server command"
+        # Offline configuration can target a different machine with the full bundle.
         subprocess.run([home / "deploy.sh", "--rs", "rs-a:9700,rs-b:9700", "--listen", listen,
                         "--configure-only", "--monitoring"],
                        env=env, check=True)

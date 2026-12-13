@@ -5,9 +5,31 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"syscall"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
+
+// Driver errors can quote connection options. Only expose known causes and
+// PostgreSQL error codes to the operator log and public inventory response.
+func catalogError(action string, err error) error {
+	var pg *pq.Error
+	switch {
+	case errors.As(err, &pg):
+		return fmt.Errorf("%s: PostgreSQL %s (%s)", action, pg.Code, pg.Code.Name())
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%s: PostgreSQL timeout", action)
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return fmt.Errorf("%s: PostgreSQL connection refused", action)
+	case errors.Is(err, errClusterMismatch):
+		return fmt.Errorf("%s: %w", action, errClusterMismatch)
+	default:
+		return fmt.Errorf("%s: check PostgreSQL connectivity, database permissions and settings", action)
+	}
+}
+
+var errClusterMismatch = errors.New("admin database is bound to another cluster")
 
 // The console owns one last-complete catalog and never reads the RS/MS business tables.
 type Store struct {
@@ -54,7 +76,7 @@ func (s Store) save(ctx context.Context, c Catalog) error {
 	}
 	n, e := r.RowsAffected()
 	if e == nil && n != 1 {
-		return errors.New("admin database is bound to another cluster")
+		return errClusterMismatch
 	}
 	return e
 }

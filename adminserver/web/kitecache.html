@@ -9,15 +9,21 @@
   </head>
   <body>
     <header>
-      <div class="brand">
-        <span class="mark" aria-hidden="true">K</span>KyteStore <span class="slash">/</span>
-        <span class="muted">AdminServer</span>
-      </div>
-      <nav>
-        <a href="/">Topology</a><a href="/plugins/kitecache" aria-current="page">Plugins</a>
-        <a id="history" hidden href="/grafana/d/kytestore-kitecache/">KiteCache history</a>
+      <a class="brand" href="/"><b aria-hidden="true">K</b>KyteStore <span>/ AdminServer</span></a>
+      <nav aria-label="Console">
+        <a href="/" data-page="cluster">Cluster</a>
+        <a href="/?page=topology" data-page="topology">Topology</a>
+        <a href="/?page=ms" data-page="ms">MetaServer</a>
+        <a href="/?page=rs" data-page="rs">RootServer</a>
+        <a href="/plugins/kitecache" data-page="plugins">Plugins</a>
+        <a href="/?page=metrics" data-page="metrics">Metrics</a>
       </nav>
+      <div id="theme" role="group" aria-label="Theme">
+        <button data-theme="dark">Dark</button><button data-theme="light">Light</button>
+      </div>
+      <time id="clock"></time>
     </header>
+    <div id="summary" class="summary" aria-label="Global cluster status"></div>
     <main>
       <section class="heading">
         <div>
@@ -27,6 +33,7 @@
         </div>
         <div class="filters">
           <label>Namespace <select id="namespace"><option value="">All</option></select></label>
+          <a id="history" href="/?page=metrics&amp;board=kitecache">KiteCache metrics →</a>
           <button id="refresh">Refresh view</button>
         </div>
       </section>
@@ -71,9 +78,10 @@
         </ol>
         <pre>./bin/kytestore-admin plugin-targets --plugin kitecache 10.0.0.8:9108 10.0.0.9:9108</pre>
         <p>The command replaces the target list. Use <code>--clear</code> in place of addresses to remove them.
-          Allow two 15-second scrape intervals, then refresh. Open KiteCache history for request rates, P99 latency,
+          Allow two 15-second scrape intervals, then refresh. Open KiteCache metrics for request rates, P99 latency,
           follower refreshes, ownership changes and cleanup.</p>
       </details>
     </main>
+    <footer><button id="switch-theme"><kbd>T</kbd> Theme</button><strong class="push">READ ONLY</strong></footer>
   </body>
 </html>

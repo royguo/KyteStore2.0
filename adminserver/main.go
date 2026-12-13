@@ -40,7 +40,12 @@ func (c *Console) handler() http.Handler {
 	if c.config.Monitoring {
 		mux.HandleFunc("GET /api/v1/plugins/kitecache", c.kiteCacheSamples)
 		u, _ := url.Parse("http://" + loopback(c.config.GrafPort))
-		proxy := &httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(u); p.Out.Host = p.In.Host; p.SetXForwarded() }, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		proxy := &httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(u); p.Out.Host = p.In.Host; p.SetXForwarded() }, ModifyResponse: func(resp *http.Response) error {
+			// Limit embedding to the console origin, including for the direct Grafana UI.
+			resp.Header.Set("X-Frame-Options", "SAMEORIGIN")
+			resp.Header.Add("Content-Security-Policy", "frame-ancestors 'self'")
+			return nil
+		}, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "Grafana is starting or unavailable", 503)
 		}}
 		mux.Handle("/grafana/", proxy)
@@ -58,6 +63,10 @@ func (c *Console) handler() http.Handler {
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if !strings.HasPrefix(r.URL.Path, "/grafana/") {
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+			w.Header().Set("X-Frame-Options", "DENY")
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/metrics" {
 			w.Header().Set("Cache-Control", "no-store")
 		}
@@ -78,6 +87,16 @@ func serve(args []string) error {
 	if e != nil {
 		return e
 	}
+	return runConsole(c, *state, nil)
+}
+
+// A live deployment keeps the listener open from preflight through Serve.
+// A restart reads an existing config and can tolerate an unavailable catalog.
+func runConsole(c Config, state string, save func() error) error {
+	// Neither monitoring child needs the deployment environment variable.
+	if err := os.Unsetenv("KYTE_ADMIN_PG"); err != nil {
+		return err
+	}
 	db, e := sql.Open("postgres", c.Postgres)
 	if e != nil {
 		return errors.New("invalid PostgreSQL settings")
@@ -96,6 +115,7 @@ func serve(args []string) error {
 		return e
 	}
 	defer listener.Close()
+	var home, dir string
 	if c.Monitoring {
 		exe, e := os.Executable()
 		if e != nil {
@@ -105,17 +125,40 @@ func serve(args []string) error {
 		if e != nil {
 			return e
 		}
-		dir, e := filepath.Abs(*state)
+		dir, e = filepath.Abs(state)
 		if e != nil {
 			return e
 		}
-		children, e := monitorPlan(c, filepath.Dir(filepath.Dir(exe)), dir)
-		if e != nil {
+		home = filepath.Dir(filepath.Dir(exe))
+		if e = checkMonitoring(c, home, dir); e != nil {
 			return e
 		}
-		supervise(ctx, children, &wg)
 	}
-	wg.Add(1)
+	if save != nil {
+		if e := console.bootstrap(ctx); e != nil {
+			return e
+		}
+	}
+	var children []child
+	if c.Monitoring {
+		children, e = monitorPlan(c, home, dir)
+		if e != nil {
+			return e
+		}
+	}
+	if save != nil {
+		if e := save(); e != nil {
+			return e
+		}
+	}
+	if c.Monitoring {
+		supervise(ctx, children, &wg)
+		wg.Add(1)
+		go func() { defer wg.Done(); console.collectPerformance(ctx) }()
+	}
+	wg.Add(3)
+	go func() { defer wg.Done(); console.runSampler(ctx) }()
+	go func() { defer wg.Done(); console.expireViews(ctx) }()
 	go func() { defer wg.Done(); console.run(ctx) }()
 	server := &http.Server{Handler: console.handler(), ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
 	done := make(chan error, 1)

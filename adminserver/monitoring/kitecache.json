@@ -4,15 +4,15 @@
   "description": "Application-side grants, follower views, request performance and remote file cleanup. Configure scrape targets under Plugins in AdminServer. Target health uses the endpoint filter only.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "timezone": "browser",
   "editable": false,
   "refresh": "15s",
   "time": {"from": "now-1h", "to": "now"},
   "links": [
     {"type": "dashboards", "title": "Monitoring", "tags": ["kytestore-ops"], "asDropdown": false, "includeVars": true, "keepTime": true},
-    {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": false},
-    {"type": "link", "title": "Live SDKs and target setup", "url": "${KYTE_ADMIN_ORIGIN}/plugins/kitecache", "targetBlank": false}
+    {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": true},
+    {"type": "link", "title": "Live SDKs and target setup", "url": "${KYTE_ADMIN_ORIGIN}/plugins/kitecache", "targetBlank": true}
   ],
   "templating": {
     "list": [
@@ -36,8 +36,8 @@
         "label": "Namespace",
         "type": "query",
         "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-        "query": {"query": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"}, namespace_id)", "refId": "KyteStore-namespace"},
-        "definition": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"}, namespace_id)",
+        "query": {"query": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\"}, namespace_id)", "refId": "KyteStore-namespace"},
+        "definition": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\"}, namespace_id)",
         "multi": true,
         "includeAll": true,
         "allValue": ".*",
@@ -51,8 +51,8 @@
         "label": "Shard",
         "type": "query",
         "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-        "query": {"query": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\"}, shard_id)", "refId": "KyteStore-shard"},
-        "definition": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\"}, shard_id)",
+        "query": {"query": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\"}, shard_id)", "refId": "KyteStore-shard"},
+        "definition": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\"}, shard_id)",
         "multi": true,
         "includeAll": true,
         "allValue": ".*",
@@ -66,8 +66,8 @@
         "label": "SDK",
         "type": "query",
         "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-        "query": {"query": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\"}, sdk_id)", "refId": "KyteStore-sdk"},
-        "definition": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\"}, sdk_id)",
+        "query": {"query": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\"}, sdk_id)", "refId": "KyteStore-sdk"},
+        "definition": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\"}, sdk_id)",
         "multi": true,
         "includeAll": true,
         "allValue": ".*",
@@ -86,10 +86,10 @@
       "description": "Percentage of observed application endpoints that Prometheus scraped successfully. Only the endpoint filter applies. Use Plugins in AdminServer to configure targets.",
       "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-      "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "max": 100}, "overrides": []},
-      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
+      "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "max": 100, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "orange", "value": null}, {"color": "green", "value": 100}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "100 * avg(up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"})", "legendFormat": "Up", "instant": true, "range": false}
+        {"refId": "A", "expr": "100 * avg(up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\"})", "legendFormat": "Up", "instant": true, "range": false}
       ]
     },
     {
@@ -102,7 +102,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "sum(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1))", "legendFormat": "Writers", "instant": true, "range": false}
+        {"refId": "A", "expr": "sum(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\"} == 1))", "legendFormat": "Writers", "instant": true, "range": false}
       ]
     },
     {
@@ -115,7 +115,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "sum(kytestore_kitecache_follower{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1))", "legendFormat": "Followers", "instant": true, "range": false}
+        {"refId": "A", "expr": "sum(kytestore_kitecache_follower{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\"} == 1))", "legendFormat": "Followers", "instant": true, "range": false}
       ]
     },
     {
@@ -128,7 +128,7 @@
       "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "max((kytestore_kitecache_follower_oldest_check_age_seconds{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1)) and (kytestore_kitecache_follower_views{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} > 0))", "legendFormat": "Oldest check", "instant": true, "range": false}
+        {"refId": "A", "expr": "max((kytestore_kitecache_follower_oldest_check_age_seconds{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\"} == 1)) and (kytestore_kitecache_follower_views{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} > 0))", "legendFormat": "Oldest check", "instant": true, "range": false}
       ]
     },
     {
@@ -141,7 +141,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "kytestore_kitecache_follower_views{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and (kytestore_kitecache_follower{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} == 1) and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1)", "legendFormat": "NS {{namespace_id}} · shard {{shard_id}} · SDK {{sdk_id}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "kytestore_kitecache_follower_views{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and (kytestore_kitecache_follower{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} == 1) and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\"} == 1)", "legendFormat": "NS {{namespace_id}} · shard {{shard_id}} · SDK {{sdk_id}}", "instant": false, "range": true}
       ]
     },
     {
@@ -154,8 +154,8 @@
       "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "sum by (result)(rate(kytestore_kitecache_follower_refreshes_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Refresh · {{result}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_follower_fallbacks_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Fallbacks", "instant": false, "range": true}
+        {"refId": "A", "expr": "sum by (result)(rate(kytestore_kitecache_follower_refreshes_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Refresh · {{result}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_follower_fallbacks_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Fallbacks", "instant": false, "range": true}
       ]
     },
     {
@@ -168,7 +168,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "kytestore_kitecache_owned_buckets{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and (kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} == 1) and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1)", "legendFormat": "NS {{namespace_id}} · shard {{shard_id}} · SDK {{sdk_id}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "kytestore_kitecache_owned_buckets{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and (kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} == 1) and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\"} == 1)", "legendFormat": "NS {{namespace_id}} · shard {{shard_id}} · SDK {{sdk_id}}", "instant": false, "range": true}
       ]
     },
     {
@@ -181,8 +181,8 @@
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "60 * sum by (namespace_id,shard_id)(rate(kytestore_kitecache_grant_acquisitions_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Acquired · NS {{namespace_id}} · shard {{shard_id}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "60 * sum by (namespace_id,shard_id)(rate(kytestore_kitecache_grant_losses_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Lost · NS {{namespace_id}} · shard {{shard_id}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "60 * sum by (namespace_id,shard_id)(rate(kytestore_kitecache_grant_acquisitions_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Acquired · NS {{namespace_id}} · shard {{shard_id}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "60 * sum by (namespace_id,shard_id)(rate(kytestore_kitecache_grant_losses_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Lost · NS {{namespace_id}} · shard {{shard_id}}", "instant": false, "range": true}
       ]
     },
     {
@@ -195,7 +195,7 @@
       "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "sum by (op)(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "{{op}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "sum by (op)(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "{{op}}", "instant": false, "range": true}
       ]
     },
     {
@@ -208,7 +208,7 @@
       "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "histogram_quantile(0.99, sum by (op,le)(rate(kytestore_kitecache_request_duration_seconds_bucket{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval])))", "legendFormat": "{{op}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "histogram_quantile(0.99, sum by (op,le)(rate(kytestore_kitecache_request_duration_seconds_bucket{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval])))", "legendFormat": "{{op}}", "instant": false, "range": true}
       ]
     },
     {
@@ -221,7 +221,7 @@
       "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "max": 100}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "100 * sum(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",op=\"get\",result=\"ok\"}[$__rate_interval])) / (sum(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",op=\"get\",result=~\"ok|miss\"}[$__rate_interval])) > 0)", "legendFormat": "Hit rate", "instant": false, "range": true}
+        {"refId": "A", "expr": "100 * sum(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",op=\"get\",result=\"ok\"}[$__rate_interval])) / (sum(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",op=\"get\",result=~\"ok|miss\"}[$__rate_interval])) > 0)", "legendFormat": "Hit rate", "instant": false, "range": true}
       ]
     },
     {
@@ -234,8 +234,34 @@
       "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "sum by (op)(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",result=\"error\"}[$__rate_interval]))", "legendFormat": "Errors · {{op}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_forwarded_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Forwarded", "instant": false, "range": true}
+        {"refId": "A", "expr": "sum by (op)(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",result=\"error\"}[$__rate_interval]))", "legendFormat": "Errors · {{op}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_forwarded_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Forwarded", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Get outcomes",
+      "type": "timeseries",
+      "description": "Get completions per second by result. Misses are valid cache responses. Compare against errors separately.",
+      "gridPos": {"x": 0, "y": 36, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (result)(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",op=\"get\"}[$__rate_interval]))", "legendFormat": "{{result}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 18,
+      "title": "KiteCache error percentage",
+      "type": "timeseries",
+      "description": "Failed calls divided by all completed calls of each operation. Idle operations have no percentage.",
+      "gridPos": {"x": 12, "y": 36, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 2, "min": 0, "max": 100}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "expr": "100 * sum by (op)(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",result=\"error\"}[$__rate_interval])) / (sum by (op)(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval])) > 0)", "legendFormat": "{{op}}", "instant": false, "range": true}
       ]
     },
     {
@@ -243,13 +269,13 @@
       "title": "Key removal",
       "type": "timeseries",
       "description": "Expired keys removed and live keys evicted under LRU pressure per second.",
-      "gridPos": {"x": 0, "y": 36, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 44, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "sum(rate(kytestore_kitecache_expired_keys_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "TTL", "instant": false, "range": true},
-        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_evicted_keys_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "LRU", "instant": false, "range": true}
+        {"refId": "A", "expr": "sum(rate(kytestore_kitecache_expired_keys_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "TTL", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_evicted_keys_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "LRU", "instant": false, "range": true}
       ]
     },
     {
@@ -257,13 +283,13 @@
       "title": "Bucket maintenance",
       "type": "timeseries",
       "description": "Successful RocksDB compactions and automatic bucket rebuilds for confirmed file loss per minute.",
-      "gridPos": {"x": 12, "y": 36, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 44, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "60 * sum(rate(kytestore_kitecache_compactions_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Compactions", "instant": false, "range": true},
-        {"refId": "B", "expr": "60 * sum(rate(kytestore_kitecache_bucket_rebuilds_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Rebuilds", "instant": false, "range": true}
+        {"refId": "A", "expr": "60 * sum(rate(kytestore_kitecache_compactions_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Compactions", "instant": false, "range": true},
+        {"refId": "B", "expr": "60 * sum(rate(kytestore_kitecache_bucket_rebuilds_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Rebuilds", "instant": false, "range": true}
       ]
     },
     {
@@ -271,13 +297,13 @@
       "title": "House Cleaner activity",
       "type": "timeseries",
       "description": "Scans started and confirmed name removals per second. Physical reclamation follows asynchronously.",
-      "gridPos": {"x": 0, "y": 44, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 52, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "sum(rate(kytestore_kitecache_cleaner_scans_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Scans", "instant": false, "range": true},
-        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_cleaner_unlinked_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Unlinks", "instant": false, "range": true}
+        {"refId": "A", "expr": "sum(rate(kytestore_kitecache_cleaner_scans_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Scans", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_cleaner_unlinked_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Unlinks", "instant": false, "range": true}
       ]
     },
     {
@@ -285,12 +311,12 @@
       "title": "House Cleaner interruptions",
       "type": "timeseries",
       "description": "Failed cleanup attempts per minute by namespace and shard. A retry may revisit a previously scanned range.",
-      "gridPos": {"x": 12, "y": 44, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 52, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "60 * sum by (namespace_id,shard_id)(rate(kytestore_kitecache_cleaner_failures_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "NS {{namespace_id}} · shard {{shard_id}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "60 * sum by (namespace_id,shard_id)(rate(kytestore_kitecache_cleaner_failures_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "NS {{namespace_id}} · shard {{shard_id}}", "instant": false, "range": true}
       ]
     }
   ]

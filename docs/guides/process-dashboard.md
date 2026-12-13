@@ -22,21 +22,36 @@ Open `http://HOST:MANAGEMENT_PORT/dashboard` to inspect **one running KyteStore 
 
 The dashboard is read-only and uses a separate HTTP listener from the service RPC port. If you bind it to a management interface, restrict access to operators who may read process settings and logs.
 
+## Navigate the dashboard
+
+The header shows the process type and the management address used by your browser. With an SSH tunnel, the address is the local end of the tunnel. Use **Dark** or **Light** to switch colors. If browser storage is available, the selection persists for that origin, including its port.
+
+| Key | Action |
+| --- | --- |
+| `1` to `4` | Open Overview, Configuration, Metrics or Logs. With a tab focused, use the left and right arrows to switch tabs. |
+| `/` | Focus the filter on Configuration or Metrics. Type normally in the filter and press `Esc` to return to the tab. |
+| `R` | Refresh the current tab. In Logs, return to the latest entries. |
+| `T` | Switch between dark and light colors. |
+
+To share a specific tab, copy its URL, for example `/dashboard#metrics`. On narrow screens, scroll the queues table horizontally to see the remaining columns.
+
 ## Read the overview
 
-Check the process identity and **Sampled** time first. The overview refreshes every five seconds and keeps up to ten minutes of queue-depth samples. **Depth** is the value at the latest sample. **Peak** is the highest value the queue has recorded since its tracker started. A dash means the source does not supply that measurement. A CPU value of 1.00 represents one fully occupied core over the sample interval.
+Check the process identity and **Sampled** time first. When visible, Overview refreshes every five seconds. **Stale sample** means the process is reporting an outdated sample. Its last measurements can remain visible even when the disk owner has stalled. A CPU value of 1.00 represents one fully occupied core over the sample interval.
+
+**Depth** is the value at the latest sample. **Peak** is the highest value the queue has recorded since its tracker started. The chart shows up to ten minutes of queue depth. Hover over it to see the peak within that window and the sample count. A dash means the source does not supply that measurement. The table omits **Bytes** and **Oldest** when no queue reports those measurements.
 
 ### ChunkServer
 
-Match the **Node** and **Disk** IDs to the disk you are investigating. Follow a request through admission, Chunk write ownership, DMA buffers, I/O submission and coroutine resumption. In this capture, **I/O outstanding** has drained to zero after a peak of five, with a limit of 32. The SPDK blobstore has allocated 20 MiB, while live Chunk lengths total 16 MiB. Physical usage and logical data answer different capacity questions.
+Match the **Node** and **Disk** IDs to the disk you are investigating. Follow a request through admission, Chunk write ownership, DMA buffers, I/O submission and coroutine resumption. Compare **I/O outstanding** with its limit to see how many submitted requests are awaiting completion.
 
 ![ChunkServer overview showing disk identity, capacity and the depth, limit and peak of each I/O queue](images/chunk-overview.png)
 
-Free and usable capacity come from the last storage report. For an SPDK blobstore, their difference gives physical use. The experimental file backend reports capacity for the shared mount and leaves per-process physical use blank. The dashboard reads cached counters. If the disk owner stalls, the **Sampled** time can lag.
+Free and usable capacity come from the last storage report. For an SPDK blobstore, their difference gives physical use. **Logical data** sums the live Chunk lengths on this disk. In the example, the blobstore has allocated 16 MiB for 68 KiB of logical data. The experimental file backend reports capacity for the shared mount and leaves per-process physical use blank.
 
 ### MetaServer
 
-Compare busy RPC workers and the TCP accept backlog with background physical RPCs and the three PostgreSQL pools. A pool's **connections** row counts slots in use. Its **waiters** row counts callers waiting for a slot. In this sample, one caller previously waited for the catalog pool and none are waiting now.
+Compare busy RPC workers and the TCP accept backlog with background physical RPCs and the three PostgreSQL pools. A pool's **connections** row counts slots in use. Its **waiters** row counts callers waiting for a slot. Check both rows to distinguish a busy pool from one where callers are already waiting.
 
 ![MetaServer overview showing foreground, physical and catalog PostgreSQL pool occupancy and waiters](images/meta-overview.png)
 

@@ -8,7 +8,7 @@ import subprocess
 
 def expand(expr, **filters):
     expr = expr.replace("$__rate_interval", "2m")
-    return re.sub(r"\$\{(node|disk|service|endpoint|cache_host|namespace|shard|sdk):regex\}", lambda m: filters.get(m[1], ".*"), expr)
+    return re.sub(r"\$\{(node|disk|service|endpoint|cache_host|namespace|shard|sdk)(?::regex)?\}", lambda m: filters.get(m[1], ".*"), expr)
 
 
 def verify_queries(promtool, work):
@@ -34,10 +34,10 @@ def verify_queries(promtool, work):
         fields = ",".join(f'{k}="{v}"' for k, v in labels.items())
         fixtures.append({"series": name + "{" + fields + "}", "values": values})
 
-    def check(title, index, expected, **filters):
+    def check(title, index, expected, at="1m", **filters):
         expr = expand(panels[title][index]["expr"], **filters)
         samples = [{"labels": labels, "value": value} for labels, value in expected]
-        checks.append({"expr": expr, "eval_time": "1m", "exp_samples": samples})
+        checks.append({"expr": expr, "eval_time": at, "exp_samples": samples})
 
     def value(n):
         return [("{}", n)]
@@ -50,6 +50,7 @@ def verify_queries(promtool, work):
         series("kytestore_admin_disk_capacity_sampled", labels, f"{int(idx < 7)}+0x4")
         policy = dict(labels, policy="active" if idx in (0, 1, 2, 7) else "offline")
         series("kytestore_admin_disk_lease_live", policy, f"{int(idx < 7)}+0x4")
+        series("kytestore_admin_disk_lease_pending", policy, "0 0 0 1 0" if idx == 7 else "0+0x4")
         if idx < 7:
             cap, used = disks[idx]
             series("kytestore_admin_disk_usable_bytes", labels, f"{cap}+0x4")
@@ -58,6 +59,14 @@ def verify_queries(promtool, work):
         check("Disk utilization distribution", idx, value(count))
     for idx, count in enumerate([4, 1, 1, 1]):
         check("Usable capacity distribution", idx, value(count))
+    check("Measured disks", 0, value(7))
+    check("Physical bytes used", 0, value(sum(u for _, u in disks)))
+    check("Free physical space", 0, value(sum(c-u for c, u in disks)))
+    check("Live disks without capacity", 0, value(0))
+    # Disk 7 passes its local deadline first. Only a subsequent RS observation confirms expiry.
+    check("Awaiting RS confirmation", 0, value(1), at="45s")
+    check("Expired disk leases", 0, value(0), at="45s")
+    check("Awaiting RS confirmation", 0, value(0))
     check("Capacity sample coverage", 0, value(87.5))
     check("Expired disk leases", 0, value(25))
     check("Weighted disk utilization", 0, value(100 * sum(u for _, u in disks) / sum(c for c, _ in disks)))
@@ -73,6 +82,8 @@ def verify_queries(promtool, work):
         errors = 15 if idx == 0 else 0
         series("kytestore_chunkserver_failed_total", dict(labels, operation="read"), f"0+{errors}x4")
         series("kytestore_chunkserver_errors_total", dict(labels, code="io_timeout"), f"0+{errors}x4")
+    # The two-minute rate window includes one minute of data starting at zero.
+    check("CS completions per second", 0, [('{operation="read"}', 5)])
     check("Read and append error rate", 0, [('{operation="read"}', 10)])
     check("Read and append error rate", 0, [], disk="2")
     check("Active disks returning I/O errors", 0, value(50))
@@ -82,6 +93,18 @@ def verify_queries(promtool, work):
     series("kytestore_admin_disk_observed_live_seconds_total", dict(admin, kyte_node="n", kyte_disk="0"), "0+15x4")
     series("kytestore_admin_disk_lease_losses_total", dict(admin, kyte_node="n", kyte_disk="0"), "0 0 0 1 1")
     check("Lease losses per 100 observed disk-hours", 0, value(6000))
+
+    for role, name, port, workers in (("ms", "metaserver", "9800", 1), ("rs", "rootserver", "9700", 3)):
+        labels = {"job": "kytestore", "kyte_role": role, "instance": "127.0.0.1:" + port}
+        for metric, amount in (("ready", 1), ("rpc_workers", 4), ("rpc_workers_busy", workers),
+                               ("metastore_pool_capacity", 8), ("metastore_pool_in_use", 3),
+                               ("metastore_pool_waiters", 2)):
+            series(f"kytestore_{name}_{metric}", labels, f"{amount}+0x4")
+    check("Busiest RPC workers", 0, value(75))
+    check("Busiest RPC workers", 0, value(25), endpoint="127.0.0.1:9800")
+    check("Busiest metadata pool", 0, value(37.5))
+    check("Waiting for a connection", 0, value(4))
+    check("Ready endpoints", 0, value(100), service="rs")
 
     # A down writer or follower can still have older samples. Exclude both from live gauges.
     for idx, (up, writer, views, age) in enumerate(((1, 1, 0, 0), (1, 0, 7, 42), (0, 1, 0, 0), (0, 0, 8, 99))):
@@ -109,6 +132,8 @@ def verify_queries(promtool, work):
     check("Buckets held by active writers", 0, [], sdk="2")
     check("KiteCache Get hit rate", 0, value(75))
     check("KiteCache Get hit rate", 0, [], sdk="1")
+    check("Get outcomes", 0, [('{result="ok"}', 1), ('{result="miss"}', 1/3), ('{result="error"}', 1/6)])
+    check("KiteCache error percentage", 0, [('{op="get"}', 100*(1/3)/3)])
     check("KiteCache P99 latency", 0, [('{op="get"}', 0.99)])
     check("Writer grant changes", 1, [('{namespace_id="42",shard_id="3"}', 2)])
     check("House Cleaner interruptions", 0, [('{namespace_id="42",shard_id="3"}', 4)])
