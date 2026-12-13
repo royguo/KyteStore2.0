@@ -48,7 +48,7 @@ static std::map<std::string, std::string> Samples(std::string_view text) {
     key += line.substr(labels, value - labels);
     assert(samples.emplace(key, line.substr(value + 2)).second);
   }
-  assert(types.size() == 20);
+  assert(types.size() == 24);
   return samples;
 }
 
@@ -91,6 +91,46 @@ static void RequestHistogram() {
   assert(values.at("request_duration_seconds_bucket,op=\"get\",le=\"+Inf\"") == "4");
   assert(values.at("request_duration_seconds_count,op=\"get\"") == "4");
   assert(values.at("request_duration_seconds_sum,op=\"get\"") == "11.000013002");
+}
+
+static void Placement() {
+  Metrics m(nullptr);
+  m.Identify(8, 42, 0);
+  std::vector<uint16_t> ids{0, 1, 2, 4, 7, 8, 65534};
+  Metrics::Gauges g;
+  g.active_writer = true;
+  g.shard_count = UINT16_MAX;
+  g.bucket_count = UINT32_MAX;
+  g.shard_ids = ids;
+  const std::string labels = "{namespace_id=\"8\",sdk_id=\"42\",shard_id=\"0\"";
+  const auto check = [&](std::string_view assignment) {
+    g.shard_ids = ids;
+    std::string text;
+    assert(m.Render(g, {}, {}, text).ok());
+    assert(text.find("shard_count" + labels + "} 65535\n") != text.npos);
+    assert(text.find("bucket_count" + labels + "} 4294967295\n") != text.npos);
+    assert(text.find("assigned_shards" + labels + "} " + std::to_string(ids.size()) + "\n") != text.npos);
+    if (!assignment.empty())
+      assert(text.find("shard_assignment" + labels + ",shard_ids=\"" + std::string(assignment) + "\"} " +
+                       std::to_string(ids.size()) + "\n") != text.npos);
+    assert(text.find("active_writer" + labels + (g.active_writer ? "} 1\n" : "} 0\n")) != text.npos);
+    return text;
+  };
+  check("0-2,4,7-8,65534");
+  g.active_writer = false;
+  check("0-2,4,7-8,65534");
+  g.follower = true;
+  check("0-2,4,7-8,65534");
+  ids.clear();
+  for (uint32_t i = 0; i < UINT16_MAX; ++i) ids.push_back(i);
+  check("0-65534");
+  ids.clear();
+  for (uint32_t i = 0; i < UINT16_MAX; i += 2) ids.push_back(i);
+  const auto sparse = check({});
+  size_t blocks = 0;
+  for (size_t at = 0; (at = sparse.find("shard_assignment{", at)) != sparse.npos; ++at) ++blocks;
+  assert(blocks == 256 && sparse.size() < 512 * 1024);
+  assert(sparse.find(",65534\"} 128\n") != sparse.npos);
 }
 
 static void GrantTransitions() {
@@ -194,6 +234,7 @@ static void EventThrottle() {
 
 void MonitoringTests() {
   RequestHistogram();
+  Placement();
   GrantTransitions();
   ConcurrentScrapes();
   EventThrottle();

@@ -118,6 +118,28 @@ class KiteCacheDocument {
     Type(name, "counter");
     Sample(name + "_total", {}, std::to_string(value));
   }
+  void Placement(const Metrics::Gauges& g) {
+    Gauge("shard_count", g.shard_count);
+    Gauge("bucket_count", g.bucket_count);
+    Gauge("assigned_shards", g.shard_ids.size());
+    Type("shard_assignment", "gauge");
+    // One series per shard can exceed the collector's 20,000-sample limit. Encode inclusive ranges,
+    // up to 128 per label. Even alternating IDs across all 65,535 shards need only 256 samples.
+    const auto ids = g.shard_ids;
+    for (size_t i = 0; i < ids.size();) {
+      const size_t start = i;
+      std::string label = ",shard_ids=\"";
+      for (size_t ranges = 0; ranges < 128 && i < ids.size(); ++ranges) {
+        if (i != start) label += ',';
+        const auto first = ids[i++];
+        label += std::to_string(first);
+        while (i < ids.size() && ids[i] == ids[i - 1] + 1) ++i;
+        if (ids[i - 1] != first) label += "-" + std::to_string(ids[i - 1]);
+      }
+      label += '"';
+      Sample("shard_assignment", label, std::to_string(i - start));
+    }
+  }
 
  private:
   static constexpr std::string_view kPrefix = "kytestore_kitecache_";
@@ -130,6 +152,7 @@ Status Metrics::Render(Gauges g, const EvictionStats& eviction, const HouseClean
   out.clear();
   out.reserve(24000);
   KiteCacheDocument doc(out, ns_, sdk_, shard_);
+  doc.Placement(g);
   doc.Gauge("active_writer", g.active_writer);
   doc.Gauge("owned_buckets", g.active_writer ? g.owned_buckets : 0);
   doc.Gauge("follower", g.follower);

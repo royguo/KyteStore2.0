@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { parseSamples, summarize } from "./web/kitecache_metrics.mjs";
+import { selectShards, shardCoverage } from "./web/kitecache_shards.mjs";
 
 const samples = [];
 function add(metric, n) {
@@ -62,3 +63,111 @@ const partial = samples.filter((s) => s.metric.result !== "miss" && !s.metric.__
 const incomplete = summarize(parseSamples(partial).processes, "15");
 assert(Number.isNaN(incomplete.hitRate));
 assert(Number.isNaN(incomplete.failures));
+
+// The first shard remains the process label. Assignment blocks can arrive in any
+// order and cannot contribute additional SDK counters or substitute for a grant.
+function assignment(host, ns, sdk, first, writer, follower, blocks, total = 8, buckets = 19) {
+  const key = { instance: host, namespace_id: ns, sdk_id: sdk, shard_id: String(first) };
+  const emit = (field, n, extra = {}) => add({ ...key, ...extra, __name__: "kytestore_kitecache_" + field }, n);
+  emit("active_writer", writer);
+  emit("follower", follower);
+  emit("shard_count", total);
+  emit("bucket_count", buckets);
+  emit("assigned_shards", blocks.reduce((n, [, size]) => n + size, 0));
+  for (const [ids, count] of blocks) emit("shard_assignment", count, { shard_ids: ids });
+  emit("requests_total", 4, { op: "get", result: "ok" });
+  emit("requests_total", 1, { op: "get", result: "miss" });
+}
+
+function scrape(at, prior, source = samples) {
+  return shardCoverage(parseSamples(source), at, prior);
+}
+
+samples.length = 0;
+assignment("writer", "1", "18446744073709551615", 0, 1, 0, [["5,7", 2], ["0-2", 3]]);
+assignment("reader", "1", "2", 1, 0, 1, [["1-4,6", 5]]);
+assignment("stopped", "1", "3", 3, 0, 0, [["3-4,6", 3]]);
+assignment("second", "2", "2", 0, 1, 0, [["0-1", 2]], 2, 1);
+for (const host of ["writer", "reader", "stopped", "second"]) endpoint(host, 1);
+const live = parseSamples(samples);
+assert.equal(live.processes.length, 4);
+assert.equal(summarize(live.processes, "1").hits, 12);
+const first = shardCoverage(live, 100);
+const coverage = selectShards(first, "1", "", "");
+assert.deepEqual(coverage.counts, { Active: 5, "No writer seen": 3, Overlap: 0, Unknown: 0 });
+assert.equal(coverage.rows.reduce((n, r) => n + r.buckets, 0), 19);
+assert.equal(coverage.rows[0].state, "No writer seen");
+assert.equal(coverage.rows[0].inactive[0].sdk, "3");
+assert.equal(selectShards(first, "", "", "").total, 10);
+assert.equal(selectShards(first, "2", "", "1").rows[0].buckets, 0);
+const exact = selectShards(first, "1", "Active", "2").rows;
+assert.equal(exact.length, 1);
+assert.deepEqual([exact[0].first, exact[0].last, exact[0].buckets], [2, 2, 3]);
+assert.equal(exact[0].writers[0].sdk, "18446744073709551615");
+assert.equal(exact[0].followers[0].sdk, "2");
+assert.equal(selectShards(first, "1", "Active", "3").rows.length, 0);
+assert.equal(selectShards(first, "1", "", "8").rows.length, 0);
+assert.equal(selectShards(first, "1", "", "-1").rows.length, 0);
+
+const next = scrape(15100, first);
+assert.equal(selectShards(next, "1", "", "4").rows[0].since, 100);
+assert.equal(selectShards(scrape(70100, next), "1", "", "4").rows[0].since, 70100);
+const lost = samples.filter((s) => s.metric.shard_ids !== "5,7");
+assert.equal(selectShards(scrape(30100, next, lost), "1", "", "").counts.Unknown, 8);
+assert.equal(selectShards(scrape(30100, next, partial), "15", "", "").total, 0);
+
+endpoint("writer", 0);
+const down = scrape(30100, next);
+assert.equal(selectShards(down, "1", "", "").counts.Unknown, 8);
+assert.equal(selectShards(down, "2", "", "").counts.Active, 2);
+assert.equal(selectShards(down, "1", "", "2").rows[0].followers[0].sdk, "2");
+endpoint("second", 0);
+const allDown = selectShards(scrape(30100), "2", "", "");
+assert.equal(allDown.counts.Unknown, 2);
+assert.equal(allDown.rows[0].writers.length, 0);
+assert(Number.isNaN(allDown.rows[0].buckets));
+endpoint("writer", 1);
+const back = scrape(45100, down);
+assert.equal(selectShards(back, "1", "", "3").rows[0].since, 45100);
+assignment("replacement", "1", "77", 1, 1, 0, [["1-4", 4]]);
+endpoint("replacement", 1);
+const overlap = selectShards(scrape(60100, back), "1", "Overlap", "");
+assert.equal(overlap.counts.Overlap, 2);
+assert.equal(overlap.rows[0].writers.length, 2);
+assert.equal(overlap.counts.Active, 5);
+
+samples.length = 0;
+assignment("max", "42", "1", 0, 1, 0, [["0-65534", 65535]], 65535, 4294967295);
+endpoint("max", 1);
+const wide = selectShards(scrape(0), "42", "", "");
+assert.equal(wide.total, 65535);
+assert.equal(wide.rows.length, 1);
+assert.equal(wide.rows[0].buckets, 4294967295);
+assert.equal(selectShards(scrape(0), "42", "", "65534").rows[0].buckets, 65537);
+assignment("wrong", "42", "2", 0, 0, 1, [["0", 1]]);
+endpoint("wrong", 1);
+assert.deepEqual(selectShards(scrape(0), "42", "", "").unavailable, ["42"]);
+
+for (const blocks of [[["0-8", 9]], [["0-1,1", 3]], [["2-0", 1]], [["1", 1]], [["bad", 1]], [["0-2", 1]]]) {
+  samples.length = 0;
+  assignment("partial", "1", "42", 0, 1, 0, blocks);
+  endpoint("partial", 1);
+  assert.equal(selectShards(scrape(0), "1", "", "").counts.Unknown, 8);
+}
+
+// Worst-case sparse placement stays bounded both at export and on a table page.
+samples.length = 0;
+const stripes = [];
+for (let i = 0; i < 65535; i += 256) {
+  stripes.push([Array.from({ length: 128 }, (_, j) => i + 2 * j).join(","), 128]);
+}
+assignment("even", "1", "42", 0, 1, 0, stripes.reverse(), 65535, 65535);
+endpoint("even", 1);
+const striped = scrape(0);
+const last = selectShards(striped, "1", "", "", 10000);
+assert.equal(last.counts.Active, 32768);
+assert.equal(last.counts["No writer seen"], 32767);
+assert.equal(last.pages, 8192);
+assert.equal(last.rows.length, 7);
+assert.equal(last.rows.at(-1).last, 65534);
+assert.equal(selectShards(striped, "1", "Active", "65534").rows[0].writers[0].sdk, "42");
