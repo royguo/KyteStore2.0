@@ -2,6 +2,13 @@
 
 #include <sys/socket.h>
 namespace kytestore::blob::peer {
+void Pool::Stop() noexcept {
+  std::lock_guard lock(mutex_);
+  stopped_ = true;
+  // An RPC already in flight owns its channel until it resolves or times out. Dropping
+  // the pool's references cannot close a socket while its caller is still using it.
+  channels_.clear();
+}
 void Pool::Sweep() {
   std::lock_guard lock(mutex_);
   auto now = SystemUtil::MonotonicMillis();
@@ -15,6 +22,7 @@ void Pool::Inspect(kytestore_peer_info_t& info) {
 std::shared_ptr<Pool::Channel> Pool::Checkout(const Member& m) {
   std::lock_guard lock(mutex_);
   auto now = SystemUtil::MonotonicMillis();
+  if (stopped_) return {};
   size_t same = 0;
   auto victim = channels_.end();
   for (auto it = channels_.begin(); it != channels_.end(); ++it) {

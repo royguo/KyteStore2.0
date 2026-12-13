@@ -28,16 +28,19 @@ Status Listener::Start(const Options& options, Handler handler) {
   for (unsigned i = 0; i < options.workers; ++i) workers_.emplace_back(&Listener::Serve, this);
   return {};
 }
+void Listener::Interrupt() noexcept {
+  std::lock_guard lock(mutex_);
+  if (stop_.exchange(true)) return;
+  if (socket_.fd >= 0) shutdown(socket_.fd, SHUT_RDWR);
+  for (auto& [key, s] : sessions_) shutdown(s->socket.fd, SHUT_RDWR);
+  sessions_.clear();  // Active handlers own their session until Ready returns.
+}
+
 void Listener::Stop() noexcept {
-  stop_ = true;
-  {
-    std::lock_guard lock(mutex_);
-    for (auto& [key, s] : sessions_) shutdown(s->socket.fd, SHUT_RDWR);
-  }
+  Interrupt();
   for (auto& worker : workers_)
     if (worker.joinable()) worker.join();
   workers_.clear();
-  sessions_.clear();
 }
 void Listener::Sweep() {
   auto now = SystemUtil::MonotonicMillis();

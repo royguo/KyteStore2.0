@@ -61,6 +61,10 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_topology(k
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_call(kytestore_peer_t*, uint64_t destination_sdk_id,
                                                                     kytestore_blob_string_view_t request,
                                                                     kytestore_peer_bytes_t* response);
+// Irreversibly stop heartbeats, route refresh and peer traffic without waiting for callbacks.
+// An in-flight renewal can still commit. The registration expires naturally unless closed first.
+// Safe from a handler. The owner must still close the handle after draining its callers.
+KYTESTORE_BLOB_API void kytestore_blob_peer_stop_heartbeat(kytestore_peer_t*);
 KYTESTORE_BLOB_API kytestore_peer_info_t kytestore_blob_peer_info(kytestore_peer_t*);
 KYTESTORE_BLOB_API void kytestore_blob_peer_bytes_free(kytestore_peer_bytes_t*);
 // Stop admitting calls and wait for all application calls to return before closing. Call outside handlers.

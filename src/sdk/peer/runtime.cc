@@ -38,12 +38,18 @@ Status Runtime::Start(bool background, kytestore_shard_placement_t placement) {
   }
   return {};
 }
-void Runtime::Stop() noexcept {
+void Runtime::StopHeartbeat() noexcept {
   {
     std::lock_guard lock(mutex_);
     stopping_ = true;
   }
   changed_.notify_all();
+  listener_.Interrupt();
+  pool_.Stop();
+}
+
+void Runtime::Stop() noexcept {
+  StopHeartbeat();
   listener_.Stop();
   if (heartbeat_.joinable()) heartbeat_.join();
   if (watcher_.joinable()) watcher_.join();
@@ -59,7 +65,7 @@ void Runtime::Heartbeat() noexcept {
     lock.unlock();
     pool_.Sweep();
     auto start = SystemUtil::MonotonicMillis();
-    if (start < next) continue;
+    if (start < next || stopping_) continue;
     auto s = kytestore_blob_topology_renew(&client_, scope_.Native(), &ticket_);
     if (!s.code)
       expires_ = start + ticket_.remaining_ms;

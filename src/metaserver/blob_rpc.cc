@@ -166,6 +166,13 @@ void BlobRpc::Serve(int fd, const protocol::ControlFrame::Frame& request, Servic
           s = InvokeBlobMethod<BlobState, BlobId>(r, output,
                                                   [&](auto id, auto& out) { return service->StatBlob(call, id, out); });
           break;
+        case Wire::Op::BatchRenewLeases:
+          s = InvokeBlobMethod<std::vector<kytestore_lease_renewal_result_t>, uint16_t, uint32_t,
+                               std::vector<kytestore_lease_renewal_t>>(
+              r, output, [&](auto ns, auto ttl, const auto& requests, auto& results) {
+                return service->BatchRenewLeases(m, ns, requests, ttl, results);
+              });
+          break;
         case Wire::Op::RenewNamedLease:
           s = InvokeBlobMethod<kytestore_lease_state_t, uint16_t, std::string_view, uint64_t, uint64_t, uint32_t>(
               r, output, [&](auto ns, auto name, auto owner, auto fence, auto ttl, auto& state) {

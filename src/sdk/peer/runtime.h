@@ -29,6 +29,7 @@ class Runtime {
   Status CachedTopology(kytestore_topology_snapshot_t*);
   Status CachedWriters(uint16_t first, uint64_t* ids, Member* members, size_t count);
   Status Call(uint64_t destination, std::string_view request, std::string& reply);
+  void StopHeartbeat() noexcept;
   kytestore_peer_info_t Info();
 
  private:

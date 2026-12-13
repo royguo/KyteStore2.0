@@ -199,6 +199,28 @@ static void NamedLeaseRenewal() {
   }
 }
 
+static void BatchRenewalWire() {
+  Fixture f;
+  ForegroundRpcMetrics metrics;
+  constexpr auto op = Wire::Op::BatchRenewLeases;
+  constexpr uint16_t ns = 1;
+  constexpr uint32_t ttl = 200;
+  kytestore_lease_state_t grant{};
+  assert(f.a->ChangeLease(f.Mut(), ns, "b", KYTESTORE_LEASE_ACQUIRE, 8, 0, 10, {}, grant).ok());
+  const std::vector<kytestore_lease_renewal_t> requests{{{"b", 1}, 8, grant.fence}, {{"a", 1}, 9, 1}};
+  const auto body = Body(ns, ttl, requests);
+  for (const auto& malformed : {body + "!", body.substr(0, body.size() - 1), Body(ns, ttl, UINT32_MAX)})
+    assert(Dispatch(f.a.get(), metrics, op, {4, 1}, malformed).status.code == KYTESTORE_CORRUPTION);
+  grant.expires_us = f.store.now + ttl * 1000;
+  const std::vector<kytestore_lease_renewal_result_t> expected{{KYTESTORE_OK, grant}, {KYTESTORE_CONFLICT, {}}};
+  for (auto* service : {f.a.get(), f.b.get()}) {
+    const auto reply = Dispatch(service, metrics, op, {4, 1}, body);
+    assert(reply.status.ok() && reply.hint.execution == kyte::control::Execution::OperationDecided);
+    assert(reply.body == Body(expected));
+    f.store.now += 1000;
+  }
+}
+
 static void SessionReplay(bool last) {
   Fixture f;
   ForegroundRpcMetrics metrics;
@@ -256,6 +278,7 @@ static void SessionReplay(bool last) {
 int Entry(int, char**) {
   SessionReplay(false);
   SessionReplay(true);
+  BatchRenewalWire();
   NamedLeaseRenewal();
   InspectLeaseHeads();
   NamespaceListing();

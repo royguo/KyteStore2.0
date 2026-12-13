@@ -91,6 +91,36 @@ kytestore_blob_status_t kytestore_blob_change_lease(kytestore_blob_client_t* cli
         std::string_view(resource.data, resource.size), uint32_t(action), owner, fence, ttl_ms, head));
   });
 }
+kytestore_blob_status_t kytestore_blob_batch_renew_leases(kytestore_blob_client_t* client, uint16_t ns,
+                                                          const kytestore_lease_renewal_t* requests, size_t count,
+                                                          uint32_t ttl_ms, uint32_t timeout_ms,
+                                                          kytestore_lease_renewal_result_t* results) {
+  if (!client) return BlobClient::Closed;
+  if (!requests || !results || !count || count > KYTESTORE_LEASE_RENEW_BATCH_MAX || !ttl_ms ||
+      ttl_ms > KYTESTORE_LEASE_MAX_TTL_MS || !timeout_ms)
+    return BlobClient::Invalid;
+  for (const auto& item : std::span(requests, count))
+    if (!BlobValidation::ValidName(item.resource) || !item.owner || !item.fence) return BlobClient::Invalid;
+  return BlobClient::Guard([&]() -> kytestore_blob_status_t {
+    using kytestore::blob::BlobDeadline;
+    BlobDeadline limit(BlobDeadline::Current().Capped(uint64_t{timeout_ms} * 1000));
+    std::vector<kytestore_lease_renewal_result_t> out;
+    auto s = client->runtime->directory.Request(kyte::protocol::MetaIoWire::Op::BatchRenewLeases, {}, out,
+                                                kytestore::ResolveNamespaceId(ns), ttl_ms,
+                                                std::vector<kytestore_lease_renewal_t>(requests, requests + count));
+    if (!s.ok()) return BlobClient::Public(s);
+    if (out.size() != count) return {KYTESTORE_PROTOCOL_ERROR, 0};
+    for (size_t i = 0; i < count; ++i) {
+      if (out[i].code == KYTESTORE_CONFLICT) continue;
+      const auto& state = out[i].state;
+      if (out[i].code || state.owner != requests[i].owner || state.fence != requests[i].fence || !state.expires_us)
+        return {KYTESTORE_PROTOCOL_ERROR, 0};
+    }
+    std::copy(out.begin(), out.end(), results);
+    return BlobClient::Ok;
+  });
+}
+
 kytestore_blob_status_t kytestore_blob_inspect_lease_heads(kytestore_blob_client_t* client, uint16_t ns,
                                                            kytestore_blob_string_view_t directory, const uint64_t* ids,
                                                            size_t count, kytestore_blob_id_t* results) {

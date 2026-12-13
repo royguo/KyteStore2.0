@@ -4,7 +4,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum { KYTESTORE_LEASE_MAX_TTL_MS = 86400000, KYTESTORE_LEASE_HEAD_BATCH_MAX = 1024 };
+enum {
+  KYTESTORE_LEASE_MAX_TTL_MS = 86400000,
+  KYTESTORE_LEASE_HEAD_BATCH_MAX = 1024,
+  KYTESTORE_LEASE_RENEW_BATCH_MAX = 256
+};
 
 typedef enum {
   KYTESTORE_LEASE_ACQUIRE = 1,
@@ -19,6 +23,25 @@ typedef struct {
   uint64_t expires_us;       // Absolute expiry on the metastore clock, in microseconds.
   kytestore_blob_id_t head;  // Last Blob pointer published under this lock, zero before first publication.
 } kytestore_lease_state_t;
+
+typedef struct {
+  kytestore_blob_string_view_t resource;  // Distinct resource name borrowed through the call.
+  uint64_t owner;                         // Nonzero identity recorded by acquisition.
+  uint64_t fence;                         // Live generation of this resource.
+} kytestore_lease_renewal_t;
+
+typedef struct {
+  kytestore_status_t code;        // OK or CONFLICT for this resource, independent of other entries.
+  kytestore_lease_state_t state;  // Confirmed lease on success, zero on conflict.
+} kytestore_lease_renewal_result_t;
+
+// Renew 1..KYTESTORE_LEASE_RENEW_BATCH_MAX distinct resources in one namespace with a common TTL.
+// timeout_ms caps all RPC attempts combined and must be positive. On overall success check each
+// result in input order. On RPC failure results are untouched and the caller must retain old deadlines.
+// Serialize renewals per resource, including single and batch calls through the same SDK.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_batch_renew_leases(
+    kytestore_blob_client_t* client, uint16_t namespace_id, const kytestore_lease_renewal_t* requests, size_t count,
+    uint32_t ttl_ms, uint32_t timeout_ms, kytestore_lease_renewal_result_t* results);
 
 // Acquire with fence zero. Renew, release and publish require the exact live owner and fence.
 // Acquire and renew take a TTL in milliseconds (1..86400000). Publish only changes the guarded head.

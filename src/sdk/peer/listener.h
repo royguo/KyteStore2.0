@@ -16,6 +16,8 @@ class Listener {
   using Handler = std::function<bool(int)>;
   ~Listener() { Stop(); }
   Status Start(const Options&, Handler);
+  // Refuse new connections and interrupt I/O, including when called by a handler.
+  void Interrupt() noexcept;
   void Stop() noexcept;
   uint16_t Port() const { return port_; }
 

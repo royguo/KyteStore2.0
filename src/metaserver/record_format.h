@@ -39,6 +39,8 @@ class RecordFormat {
       if (!v.fence || !BlobValidation::ValidName({v.parent.data(), v.parent.size()})) Invalid();
     } else if constexpr (std::is_same_v<U, kytestore_lease_state_t>)
       io(v.owner, v.fence, v.expires_us, v.head);
+    else if constexpr (std::is_same_v<U, kytestore_lease_renewal_result_t>)
+      io(v.code, v.state);
     else if constexpr (std::is_same_v<U, kytestore::BlobNamespace>) {
       io(v.id, v.name, v.description, v.soft_deleted);
       if (!v.id || !BlobValidation::ValidNamespaceName(v.name) ||
@@ -311,6 +313,9 @@ class RowWriter {
   }
 
  private:
+  void Write(const kytestore_lease_renewal_t& item) {
+    (*this)(std::string_view(item.resource.data, item.resource.size), item.owner, item.fence);
+  }
   void Write(const GroupGrant& grant) {
     if (!grant.WithinLimits()) RecordFormat::Invalid();
     const auto start = data.size();
@@ -540,6 +545,17 @@ class RowReader {
     Charge(size_t(n) * sizeof(T));
     v.resize(n);
     for (auto& item : v) Read(item);
+  }
+  void Read(kytestore_lease_renewal_t& item) {
+    std::string_view name;
+    (*this)(name, item.owner, item.fence);
+    item.resource = {name.data(), name.size()};
+  }
+  void Read(std::vector<kytestore_lease_renewal_t>& requests) {
+    ReadBounded(requests, KYTESTORE_LEASE_RENEW_BATCH_MAX);
+  }
+  void Read(std::vector<kytestore_lease_renewal_result_t>& results) {
+    ReadBounded(results, KYTESTORE_LEASE_RENEW_BATCH_MAX);
   }
   void Read(std::vector<DetachedUnit>& units) { ReadBounded(units, RangeRelease::kUnits); }
   void Read(std::vector<ReplicaSlot>& slots) { ReadBounded(slots, ReadMapInfo::kMaxSlots); }

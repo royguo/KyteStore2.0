@@ -198,6 +198,47 @@ static void CheckLeaseRows(Fixture& f, size_t operations, size_t grants, size_t 
   }));
 }
 
+static void BatchRenewalContract() {
+  Fixture f;
+  kytestore_lease_state_t grant{};
+  for (auto name : {"queue/2", "queue/10"})
+    assert(f.a->ChangeLease(f.Mut(), 1, name, KYTESTORE_LEASE_ACQUIRE, 5, 0, 10, {}, grant).ok());
+  std::vector<kytestore_lease_renewal_result_t> results;
+  const kytestore_lease_renewal_t a{{"queue/2", 7}, 5, 1}, b{{"queue/10", 8}, 5, 1}, vacant{{"empty", 5}, 5, 1};
+  const auto renew = [&](std::vector<kytestore_lease_renewal_t> requests, uint64_t sn, uint32_t ttl = 40) {
+    return f.b->BatchRenewLeases({f.call, {77, sn}}, 1, requests, ttl, results).code;
+  };
+  assert(renew({}, 1) == KYTESTORE_INVALID_ARGUMENT);
+  assert(renew({a, b, a}, 1) == KYTESTORE_INVALID_ARGUMENT);
+  assert(renew({a, {}}, 1) == KYTESTORE_INVALID_ARGUMENT);
+  assert(renew({a}, 1, 0) == KYTESTORE_INVALID_ARGUMENT);
+  assert(renew({a}, 1, KYTESTORE_LEASE_MAX_TTL_MS + 1) == KYTESTORE_INVALID_ARGUMENT);
+  assert(renew(std::vector<kytestore_lease_renewal_t>(KYTESTORE_LEASE_RENEW_BATCH_MAX + 1), 1) ==
+         KYTESTORE_INVALID_ARGUMENT);
+  // Preserve request order even though the SQL lock order puts queue/10 first.
+  f.faults.Once("ms.store.before_commit", KYTESTORE_UNAVAILABLE);
+  assert(renew({a, vacant, b}, 1) == KYTESTORE_UNAVAILABLE && results.empty());
+  CheckLeaseRows(f, 2, 2, 0);
+  const auto expiry = f.store.now + 40000;
+  f.faults.Once("ms.store.after_commit", KYTESTORE_OUTCOME_UNKNOWN);
+  assert(renew({a, vacant, b}, 1) == KYTESTORE_OUTCOME_UNKNOWN && results.empty());
+  f.Restart();
+  f.store.now += 1000;
+  assert(renew({a, vacant, b}, 1) == KYTESTORE_OK && results.size() == 3);
+  assert(!results[0].code && results[0].state.expires_us == expiry);
+  assert(results[1].code == KYTESTORE_CONFLICT && !results[1].state.owner);
+  assert(!results[2].code && results[2].state.expires_us == expiry);
+  // A single renewal can advance one resource past an otherwise valid batch replay.
+  assert(f.a->ChangeLease({f.call, {77, 3}}, 1, "queue/2", KYTESTORE_LEASE_RENEW, 5, 1, 50, {}, grant).ok());
+  assert(renew({b, a}, 2) == KYTESTORE_OK);
+  assert(!results[0].code && results[0].state.expires_us == expiry + 1000);
+  assert(results[1].code == KYTESTORE_CONFLICT && !results[1].state.expires_us);
+  CheckLeaseRows(f, 2, 2, 2);
+  f.store.now = expiry + 1000;
+  assert(renew({b, a}, 4) == KYTESTORE_OK);
+  assert(results[0].code == KYTESTORE_CONFLICT && !results[1].code);
+}
+
 static void NamedRenewalReplay() {
   Fixture f;
   kytestore_lease_state_t state{}, reply{};
@@ -274,6 +315,7 @@ static void NamedRenewalScope() {
 }
 
 void NamedLeaseContract() {
+  BatchRenewalContract();
   NamedRenewalReplay();
   NamedRenewalScope();
   ReadOnlyLeaseHeads();
