@@ -77,7 +77,7 @@ struct KiteCacheOptions {
   uint32_t bucket_count = 0;    // Required immutable number of independently managed buckets.
   uint16_t namespace_id = KYTESTORE_DEFAULT_NAMESPACE_ID;  // One cache per namespace. Zero selects ID 1.
   // Leave peer.read_only at zero. Only run_as_read_follower selects the role.
-  // peer.lease_ms also sets the shard lease (default 9 s, local cutoff at 8 s).
+  // peer.lease_ms sets the MS lease duration too (default 9 s, writer admission closes after 8 s).
   PeerOptions peer{};
   uint32_t wait_ms = 30000;  // Budget for waiting for a concurrent initializer, in milliseconds.
   RecoveryPolicy recovery_policy = RecoveryPolicy::kBestEffort;  // Per opener, independent of the shared geometry.
@@ -153,7 +153,8 @@ class KiteCache {
   Status BucketOwner(uint32_t bucket_id, uint64_t& sdk_id) const;
   // Stable FNV-1a over binary key bytes, modulo bucket_count. Zero count returns UINT32_MAX.
   static uint32_t BucketForKey(std::string_view key, uint32_t bucket_count);
-  // Local snapshot only. Each writable shard has its own grant.
+  // All writer grants become inactive together. A stopped writer keeps its configured IDs
+  // for diagnosis and reports empty grants and buckets until Close and a fresh Initialize.
   Status LocalShard(ShardSnapshot&) const;
   // Process-local counters. Readers own no eviction worker.
   Status GetEvictionStats(EvictionStats& stats) const;
@@ -184,10 +185,9 @@ class KiteCache {
   Status Delete(std::string_view key) const;
   Status Exist(std::string_view key, bool& found) const;
   Status Touch(std::string_view key, uint64_t ttl_ms) const;
-  // Publish healthy local buckets even if another grant has expired. An incomplete barrier returns
-  // CONFLICT unless an earlier publish failed with another error. Each head commits
-  // independently. Forwarded writes must be flushed on their owner. Close attempts a final local flush
-  // without reporting errors.
+  // Each local head commits independently. Forwarded writes must be flushed on their owner.
+  // Loss of any grant stops the entire writer, including forwarding, and Flush returns CONFLICT
+  // unless a prior error interrupted publication. Close attempts a final flush only while live.
   Status Flush() const;
 
  private:

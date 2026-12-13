@@ -79,6 +79,7 @@ Status Shard::Handle(uint64_t source, std::string_view request, std::string& res
   }
   auto it = buckets_.find(call.bucket);
   if (!active_ || it == buckets_.end()) return Forwarded::Moved();
+  if (!ownership_.AllLive()) return {KYTESTORE_CONFLICT};
   // Validate the origin against the same peer directory used for dispatch. This is a local
   // lookup, so a new writer need not wait for a second routing table refresh at the receiver.
   if (!call.request.ReadOnly()) {
@@ -133,6 +134,7 @@ Status Shard::Route(const Request& request, std::string& result) try {
     if (!active_) return {KYTESTORE_BUSY};
     auto local = buckets_.find(id);
     if (local != buckets_.end()) return Execute(*local->second, request, result);
+    if (!ownership_.AllLive()) return {KYTESTORE_CONFLICT};
   }
 
   const auto writer = routes_.Writer(assigned);

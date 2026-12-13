@@ -222,6 +222,11 @@ def exercise_eviction(start, new_namespace):
     wait_for(left, "local", lambda v: v == ("local", 0, 0))
     assert left.ask("pressure-stop")[1] > 0
     assert left.ask("put item-1 7") == ("status", 4)
+    # A stopped SDK cannot act as a client of the healthy writer either.
+    before = left.ask("peer-calls")
+    assert left.ask("put item-0 99") == ("status", 4)
+    assert left.ask("get item-0") == ("get", 4, 0)
+    assert left.ask("peer-calls") == before
     assert right.ask("put item-0 9") == ok
     left.close()
     left = member(ns, 16, slow, 2, 2, ids=[0])

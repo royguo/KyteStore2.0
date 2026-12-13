@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "kytestore/c/blob.h"
 #include "kytestore/c/lease.h"
@@ -40,6 +41,7 @@ enum class Fault {
   FailRenew,
   LoseSecond,
   RevokeZero,
+  BlockRenewal,
   BusySecond,
   Full,
   Unavailable,
@@ -117,6 +119,8 @@ bool ArmFileFault(std::string_view name) {
     fault = Fault::LostPeer;
   else if (name == "revoke-zero")
     fault = Fault::RevokeZero;
+  else if (name == "block-renewal")
+    fault = Fault::BlockRenewal;
   else if (name == "busy-second")
     fault = Fault::BusySecond;
   else if (name == "lose-second")
@@ -381,6 +385,26 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_change_lease_heads(
   if (bindings.load() == 2 && fault.compare_exchange_strong(mode, Fault::None)) return {KYTESTORE_OUTCOME_UNKNOWN, 0};
   return s;
 }
+extern "C" decltype(kytestore_blob_batch_renew_leases) __real_kytestore_blob_batch_renew_leases;
+extern "C" kytestore_blob_status_t __wrap_kytestore_blob_batch_renew_leases(
+    kytestore_blob_client_t* client, uint16_t ns, const kytestore_lease_renewal_t* requests, size_t count, uint32_t ttl,
+    uint32_t timeout, kytestore_lease_renewal_result_t* results) {
+  ++io.mutations;
+  ++renewals;
+  Fault mode = Fault::FailRenew;
+  if (fault.compare_exchange_strong(mode, Fault::None)) return {KYTESTORE_UNAVAILABLE, 0};
+  mode = Fault::RevokeZero;
+  if (fault.compare_exchange_strong(mode, Fault::None)) {
+    // Ask MS to reject one actual fence while renewing every other resource in the same transaction.
+    std::vector<kytestore_lease_renewal_t> stale(requests, requests + count);
+    ++stale.front().fence;
+    return __real_kytestore_blob_batch_renew_leases(client, ns, stale.data(), count, ttl, timeout, results);
+  }
+  auto s = __real_kytestore_blob_batch_renew_leases(client, ns, requests, count, ttl, timeout, results);
+  mode = Fault::BlockRenewal;
+  if (!s.code && fault.compare_exchange_strong(mode, Fault::None)) WaitForResume();
+  return s;
+}
 extern "C" decltype(kytestore_blob_change_lease) __real_kytestore_blob_change_lease;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_change_lease(kytestore_blob_client_t* client, uint16_t ns,
                                                                       kytestore_blob_string_view_t resource,
@@ -396,17 +420,10 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_change_lease(kytestore_
     if (action == KYTESTORE_LEASE_RENEW) ++renewals;
     if (action == KYTESTORE_LEASE_RELEASE) ++releases;
   }
-  Fault mode = Fault::RevokeZero;
-  if (shard && name.ends_with("/0") && action == KYTESTORE_LEASE_RENEW &&
-      fault.compare_exchange_strong(mode, Fault::None))
-    return {KYTESTORE_CONFLICT, 0};
-  mode = Fault::BusySecond;
+  Fault mode = Fault::BusySecond;
   if (shard && name.ends_with("/1") && action == KYTESTORE_LEASE_ACQUIRE &&
       fault.compare_exchange_strong(mode, Fault::None))
     return {KYTESTORE_BUSY, 0};
-  mode = Fault::FailRenew;
-  if (action == KYTESTORE_LEASE_RENEW && fault.compare_exchange_strong(mode, Fault::None))
-    return {KYTESTORE_UNAVAILABLE, 0};
   mode = Fault::None;
   if (action == KYTESTORE_LEASE_PUBLISH && shard) mode = fault.exchange(Fault::None);
   if (mode == Fault::CrashBefore) std::_Exit(74);

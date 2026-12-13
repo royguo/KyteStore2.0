@@ -44,21 +44,31 @@ void Metrics::Acquired() noexcept {
   Log(Event::kGrantAcquired);
 }
 
-void Metrics::Lost() noexcept {
-  losses_.fetch_add(1, std::memory_order_relaxed);
-  Log(Event::kGrantLost);
+void Metrics::WriterStopped(uint16_t shard, uint64_t fence, size_t grants, const char* reason, const Status& s,
+                            uint32_t ttl_ms, uint64_t elapsed_ms, const char* step) noexcept {
+  losses_.fetch_add(grants, std::memory_order_relaxed);
+  if (!log_) return;
+  std::fprintf(log_,
+               "event=kitecache_writer_stopped namespace_id=%u sdk_id=%" PRIu64 " shard_id=%u fence=%" PRIu64
+               " shard_count=%zu reason=%s code=%" PRId32 " status=%s cause=%" PRId32
+               " cause_status=%s"
+               " lease_ms=%u last_confirmed_send_age_ms=%" PRIu64
+               " last_step=%s rs_heartbeat=stopped action=restart_writer\n",
+               unsigned(ns_), sdk_, unsigned(shard), fence, grants, reason, s.code, kytestore_status_label(s.code),
+               s.cause_code, kytestore_status_label(s.cause_code), ttl_ms, elapsed_ms, step);
+  std::fflush(log_);
 }
 
 void Metrics::Log(Event event, kytestore_status_t code, Clock::time_point now, uint32_t bucket) noexcept {
   static constexpr std::array names{
-      "started",        "stopped",        "grant_acquired", "grant_released", "grant_lost",         "refresh_failed",
-      "forward_failed", "cleanup_failed", "publish_failed", "grant_failed",   "maintenance_failed", "eviction_failed",
-      "head_replaced",  "quarantined",    "rebuilt"};
+      "started",         "stopped",        "grant_acquired", "grant_released", "refresh_failed",
+      "forward_failed",  "cleanup_failed", "publish_failed", "grant_failed",   "maintenance_failed",
+      "eviction_failed", "head_replaced",  "quarantined",    "rebuilt",        "renew_failed"};
   static_assert(names.size() == kEvents);
   const size_t i = static_cast<size_t>(event);
   if (!log_ || i >= names.size()) return;
   // One line per failure class per 30 seconds, across all buckets. Never throttle the counters.
-  if (event >= Event::kGrantLost) {
+  if (event >= Event::kRefreshFailed) {
     const uint64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
     auto next = next_log_[i].load(std::memory_order_relaxed);
     if (ms < next || !next_log_[i].compare_exchange_strong(next, ms + 30000, std::memory_order_relaxed)) return;

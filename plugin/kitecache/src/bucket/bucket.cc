@@ -77,7 +77,7 @@ Status Bucket::Apply(Operation op, std::string_view key, std::string_view value,
       dirty_.store(true, std::memory_order_relaxed);
     return CheckData(std::move(s));
   } catch (const std::bad_alloc&) {
-    ownership_.Revoke(Id());
+    ownership_.Revoke(Id(), KYTESTORE_OUT_OF_MEMORY);
     return {KYTESTORE_OUT_OF_MEMORY};
   }
 }
@@ -97,7 +97,7 @@ Status Bucket::Maintain(std::atomic<bool>& canceled, EvictionVisit& visit) try {
   }
   return {};
 } catch (const std::bad_alloc&) {
-  ownership_.Revoke(Id());
+  ownership_.Revoke(Id(), KYTESTORE_OUT_OF_MEMORY);
   return {KYTESTORE_OUT_OF_MEMORY};
 }
 
@@ -172,7 +172,7 @@ Status Bucket::Flush(bool manual, bool periodic) try {
   }
   return db ? publisher_.Publish(*db, local_, manual) : Status{};
 } catch (const std::bad_alloc&) {
-  ownership_.Revoke(Id());
+  ownership_.Revoke(Id(), KYTESTORE_OUT_OF_MEMORY);
   return {KYTESTORE_OUT_OF_MEMORY};
 }
 }  // namespace kytestore::kitecache

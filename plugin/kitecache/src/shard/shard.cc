@@ -13,7 +13,7 @@ Shard::Shard(const Sdk& sdk, const PeerConnection& peer, KiteCacheOptions option
       roles_(std::exchange(options.shard_ids, {})),
       options_(std::move(options)),
       identity_(std::move(identity)),
-      ownership_(sdk, peer, options_, identity_),
+      ownership_(sdk, peer, options_, identity_, metrics_),
       turns_(options_.shard_count),
       cleaner_(options_.house_cleaner),
       eviction_(options_.eviction, metrics_) {}
@@ -67,10 +67,9 @@ Status Shard::Describe(std::string& out) const {
   Metrics::Gauges gauges;
   {
     std::shared_lock lock(gate_);
-    for (const auto& [shard, ids] : installed_) {
-      if (!ownership_.LiveShard(shard)) continue;
+    if (active_ && ownership_.AllLive()) {
       gauges.active_writer = true;
-      gauges.owned_buckets += ids.size();
+      gauges.owned_buckets = buckets_.size();
     }
   }
   if (follower_) {
@@ -88,12 +87,10 @@ Status Shard::Snapshot(ShardSnapshot& result) const try {
   next.sdk_id = self_.sdk_id;
   next.shard_id = self_.shard_id;
   next.shard_ids = roles_;
-  for (const auto& [role, ids] : installed_) {
-    if (!ownership_.LiveShard(role)) continue;
-    next.grants.push_back({role, ownership_.Fence(role)});
-    next.buckets.insert(next.buckets.end(), ids.begin(), ids.end());
+  if (active_ && ownership_.AllLive()) {
+    for (const auto& [role, ids] : installed_) next.grants.push_back({role, ownership_.Fence(role)});
+    for (const auto& [id, bucket] : buckets_) next.buckets.push_back(id);
   }
-  std::sort(next.buckets.begin(), next.buckets.end());
   if (!next.grants.empty()) next.fence = next.grants.front().fence;
   result = std::move(next);
   return {};
@@ -164,11 +161,10 @@ Status Shard::Activate(bool clean) {
   cleaner_.Start(HouseCleaner::Clock::now());
   eviction_.Start(std::move(rotation));
   installed_ = std::move(holdings);
-  live_grants_ = installed_.size();
   buckets_.swap(ready);
   active_ = true;
   rollback.committed = true;
-  for (size_t i = 0; i < live_grants_; ++i) metrics_.Acquired();
+  for (size_t i = 0; i < installed_.size(); ++i) metrics_.Acquired();
   return {};
 }
 
@@ -184,10 +180,12 @@ void Shard::Retire() {
     old.swap(buckets_);
   }
   eviction_.Stop();  // Drain all logical deletions before the last explicit barrier.
-  auto s = Publish(old, true);
-  if (!s.ok()) metrics_.Log(Metrics::Event::kPublishFailed, s.code);
-  for (auto& [id, b] : old)
-    if (ownership_.Live(id)) b->Drain(cleaner_);
+  if (ownership_.AllLive()) {
+    auto s = Publish(old, true);
+    if (!s.ok()) metrics_.Log(Metrics::Event::kPublishFailed, s.code);
+    for (auto& [id, b] : old)
+      if (ownership_.Live(id)) b->Drain(cleaner_);
+  }
   old.clear();  // Join RocksDB flush and compaction jobs before releasing the grants.
   cleaner_.Retire();
   metrics_.Log(Metrics::Event::kGrantReleased);
@@ -198,11 +196,11 @@ Status Shard::Publish(Buckets& buckets, bool manual, bool periodic) {
   // A damaged bucket must not starve later buckets of their publication or recovery pass.
   Status first;
   for (auto& [id, b] : buckets) {
-    if (!ownership_.Live(id)) continue;
+    if (!ownership_.AllLive()) break;
     auto s = b->Flush(manual, periodic);
     if (!s.ok() && first.ok()) first = std::move(s);
   }
-  // A manual barrier represents the whole requested set. Still publish every healthy shard.
+  // Report loss even if a concurrent revocation stopped publication before the first bucket.
   if (manual && first.ok() && !ownership_.AllLive()) return {KYTESTORE_CONFLICT};
   return first;
 }
@@ -211,6 +209,7 @@ Status Shard::Flush() {
   if (options_.peer.read_only) return {KYTESTORE_UNSUPPORTED};
   std::lock_guard lock(control_);
   if (!active_ || stopping_) return {KYTESTORE_BUSY};
+  if (!ownership_.AllLive()) return {KYTESTORE_CONFLICT};
   auto s = Publish(buckets_, true);
   Wake();
   return s;
@@ -245,14 +244,11 @@ void Shard::Maintain() {
       const bool periodic = interval.count() && now >= next_io;
       if (periodic) next_io = now + interval;
       if (follower_ && periodic) follower_->Refresh(stopping_);
-      if (active_ && live_grants_) {
-        const size_t live = std::count_if(installed_.begin(), installed_.end(),
-                                          [&](const auto& entry) { return ownership_.LiveShard(entry.first); });
-        while (live_grants_ > live) {
-          --live_grants_;
-          metrics_.Lost();
+      if (active_) {
+        if (!ownership_.AllLive()) {
+          eviction_.Cancel();
+          return;  // Keep diagnostics and the handle alive until the application closes it.
         }
-        if (!live_grants_) continue;
         auto s = Publish(buckets_, false, periodic);
         if (!s.ok()) metrics_.Log(Metrics::Event::kPublishFailed, s.code);
         const auto failures = CleaningStats().failures;

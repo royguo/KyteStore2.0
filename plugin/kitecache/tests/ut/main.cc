@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
   run("metrics_endpoint", MetricsEndpointTests);
   run("house_cleaner", HouseCleanerTests);
   run("wire", WireTests);
+  run("ownership", OwnershipTests);
   run("placement", PlacementTests);
   run("encoding", EncodingTests);
   run("bucket", BucketTests);

@@ -108,7 +108,7 @@ static void GrantTransitions() {
   assert(writer.at("compactions_total") == "8" && writer.at("bucket_rebuilds_total") == "3");
   assert(writer.at("cleaner_scans_total") == "6" && writer.at("cleaner_unlinked_total") == "13");
   assert(writer.at("cleaner_failures_total") == "5");
-  m.Lost();
+  m.WriterStopped(3, 5, 1, "ms_renewal", {KYTESTORE_CONFLICT}, 9000, 50, "ms_renewal");
   const auto retired = Scrape(m, {false, 11});
   assert(retired.at("active_writer") == "0" && retired.at("owned_buckets") == "0");
   m.Acquired();
