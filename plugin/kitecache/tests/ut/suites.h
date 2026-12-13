@@ -8,6 +8,7 @@ void MetricsEndpointTests();
 void HouseCleanerTests();
 void BucketTests();
 void WireTests();
+void OwnershipTests();
 void PlacementTests();
 void EncodingTests();
 void RecoveryTests();

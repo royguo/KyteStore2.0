@@ -233,6 +233,16 @@ class Sdk {
     if (s.ok()) state = next;
     return s;
   }
+  // The overall status covers the RPC. Inspect each result for its own fence in request order.
+  Status BatchRenewLeases(uint16_t ns, const std::vector<kytestore_lease_renewal_t>& requests, uint32_t ttl_ms,
+                          uint32_t timeout_ms, std::vector<kytestore_lease_renewal_result_t>& results) const {
+    if (requests.empty() || requests.size() > KYTESTORE_LEASE_RENEW_BATCH_MAX) return {KYTESTORE_INVALID_ARGUMENT, {}};
+    std::vector<kytestore_lease_renewal_result_t> next(requests.size());
+    auto s = detail::BlobStatus(kytestore_blob_batch_renew_leases(client_, ns, requests.data(), requests.size(), ttl_ms,
+                                                                  timeout_ms, next.data()));
+    if (s.ok()) results.swap(next);
+    return s;
+  }
   Status ReleaseLease(uint16_t ns, std::string_view name, const kytestore_lease_state_t& state) const {
     kytestore_lease_state_t out{};
     return detail::BlobStatus(kytestore_blob_change_lease(client_, ns, detail::BlobView(name), KYTESTORE_LEASE_RELEASE,

@@ -254,6 +254,18 @@ static void CatalogContract(uint16_t root_port) {
   assert(sdk.AcquireLease(1, "catalog/head", 92, 30000, lease).ok());
   assert(sdk.RenewLease(1, "catalog/head", 30000, lease).ok());
   assert(sdk.PublishLeaseHead(1, "catalog/head", lease, id).ok());
+  const kytestore_lease_renewal_t live{{"catalog/head", 12}, lease.owner, lease.fence};
+  const kytestore_lease_renewal_t stale{{"other", 5}, 88, 9};
+  std::vector<kytestore_lease_renewal_result_t> renewed;
+  assert(sdk.BatchRenewLeases(0, {stale, live}, 30000, 2000, renewed).ok() && renewed.size() == 2);
+  assert(renewed.front().code == KYTESTORE_CONFLICT && !renewed.back().code &&
+         renewed.back().state.head.low == id.low && renewed.back().state.expires_us >= lease.expires_us);
+  assert(sdk.BatchRenewLeases(1, {}, 1234, 99, renewed).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(sdk.BatchRenewLeases(1, {live}, 1234, 0, renewed).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(sdk.BatchRenewLeases(1, {{}}, 1234, 99, renewed).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(sdk.BatchRenewLeases(1, {live, live}, 1234, 500, renewed).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(renewed.size() == 2 && renewed.back().state.head.low == id.low);
+  assert(kytestore_blob_batch_renew_leases(nullptr, 1, &live, 1, 1, 1, renewed.data()).code == KYTESTORE_CLOSED);
   std::vector<BlobId> heads{id};
   assert(sdk.BindLeaseHeads(1, "catalog/head", lease, "records", {}, heads).code == KYTESTORE_INVALID_ARGUMENT);
   assert(sdk.BindLeaseHeads(1, "catalog/head", lease, "", {0}, heads).code == KYTESTORE_INVALID_ARGUMENT);

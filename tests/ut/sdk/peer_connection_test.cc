@@ -133,13 +133,23 @@ static void BackgroundRoutes(Sdk& sdk, PeerOptions o, std::atomic<bool>& fail_li
   assert(reader.Call(id, "resumed", out).ok() && out == "resumed" && handled == 2);
 
   assert(successor.OpenWithBackgroundRoutes(sdk, scope, o, echo, {{0}}).code == KYTESTORE_CONFLICT);
-  writer.Close();
+  // The peer handle stays open for diagnostics, but RS must eventually free its registration.
+  assert(writer.Call(reader.Info().sdk_id, "outbound", out).ok() && handled == 3);
+  assert(writer.Info().pooled_outbound == 1);
+  writer.StopHeartbeat();
+  writer.StopHeartbeat();
+  assert(!writer.Info().pooled_outbound);
+  assert(writer.CachedWriter(0, owner).code == KYTESTORE_CLOSED);
+  assert(writer.Call(reader.Info().sdk_id, "late", out).code == KYTESTORE_CLOSED);
+  assert(!reader.Call(id, "late", out).ok() && handled == 3);
   Until([&] { return reader.CachedWriter(0, owner).code == KYTESTORE_NOT_FOUND; });
   assert(successor.OpenWithBackgroundRoutes(sdk, scope, o, echo, {{0}}).ok());
   Until([&] { return reader.CachedWriter(0, owner).ok() && owner == successor.Info().sdk_id; });
   assert(reader.CachedWriterMembers(0, &member, 1).ok());
   assert(member.sdk_id == owner && !member.read_only);
-  assert(reader.Call(owner, "moved", out).ok() && out == "moved" && handled == 3);
+  writer.Close();  // A late leave from the retired peer cannot release its replacement.
+  writer.StopHeartbeat();
+  assert(reader.Call(owner, "moved", out).ok() && out == "moved" && handled == 4);
 
   // Independent work queues leave a shard unserved until its own writer registers.
   TopologyScope queues{1, "queues", 3};

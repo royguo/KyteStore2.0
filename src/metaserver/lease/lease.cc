@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <map>
 
@@ -17,8 +18,16 @@ Status Service::ChangeLease(const Mutation& m, uint16_t ns, std::string_view nam
       (action == KYTESTORE_LEASE_PUBLISH ? head.high != m.call.cluster_id || !BlobValidation::InNamespace(head, ns)
                                          : head.high || head.low))
     return {KYTESTORE_INVALID_ARGUMENT, "invalid named lease request"};
+  if (action == KYTESTORE_LEASE_RENEW) {
+    std::vector<kytestore_lease_renewal_result_t> results;
+    const kytestore_lease_renewal_t item{{name.data(), name.size()}, owner, fence};
+    auto s = BatchRenewLeases(m, ns, std::array{item}, ttl_ms, results);
+    if (!s.ok()) return s;
+    if (results.front().code) return {results.front().code, "resource lease is stale"};
+    out = results.front().state;
+    return {};
+  }
   const StoreKey key{Table::NamedLease, ns, 0, std::string(name)};
-  if (action == KYTESTORE_LEASE_RENEW) return RenewNamedLease(m, key, owner, fence, ttl_ms, out);
   auto args = Arguments().Add(ns).Add(name).Add(action).Add(owner).Add(fence).Add(ttl_ms).Add(head);
   // The receipt, owner, generation and optional publication commit in one store transaction.
   // Retaining the record after release prevents generation reuse after restart or takeover.
@@ -61,41 +70,72 @@ Status Service::ChangeLease(const Mutation& m, uint16_t ns, std::string_view nam
   return status;
 }
 
-// Heartbeat identity is scoped to a live (namespace, resource, fence). Serialize against
-// publish, release and takeover on the parent first. The receipt and new expiry must commit
-// together. No heartbeat, including a rejection, creates a catalog operation record.
-Status Service::RenewNamedLease(const Mutation& m, const StoreKey& key, uint64_t owner, uint64_t fence, uint32_t ttl_ms,
-                                kytestore_lease_state_t& out) {
-  const auto id = m.operation_id;
-  if (!id.high || !id.low) return {KYTESTORE_INVALID_ARGUMENT, "missing named lease heartbeat identity"};
-  const StoreKey receipt{Table::LeaseRenewal, key.owner, 0, key.name};
-  kytestore_lease_state_t next{};
-  auto status = Transact(m.call, Access::Write, [&](Transaction& tx) -> Status {
-    tx.PrefetchLeaseRows(std::array{key, receipt});
-    const auto* lease = tx.Get<kytestore_lease_state_t>(key);
-    const auto now = tx.NowMicros();
-    if (!lease || lease->owner != owner || lease->fence != fence || lease->expires_us <= now)
-      return {KYTESTORE_CONFLICT, "resource lease is stale"};
-    next = *lease;
-    const auto* last = tx.Get<LeaseRenewalRecord>(receipt);
-    if (last && last->fence > fence) return {KYTESTORE_CORRUPTION, "heartbeat exceeds lease generation"};
-    if (last && last->fence == fence) {
-      // Issuers are allocated in ranges and cannot be ordered by age. Gaps in the SDK
-      // sequence are normal because the SDK issues operations on other resources too.
-      if (id.high != last->heartbeat.high || id.low < last->heartbeat.low)
-        return {KYTESTORE_CONFLICT, "foreign or stale named lease heartbeat"};
-      if (id.low == last->heartbeat.low) {
-        if (last->ttl_ms != ttl_ms) return {KYTESTORE_CONFLICT, "named lease heartbeat duration changed"};
-        next.head = last->head;
-        return {};
+// The heartbeat ID is scoped to each live resource and fence. A replay in a different batch
+// still returns the original head and expiry, without adding a catalog operation record.
+static Status RenewOne(Transaction& tx, const StoreKey& key, const StoreKey& receipt,
+                       const kytestore_lease_renewal_t& request, OperationId id, uint64_t now, uint32_t ttl_ms,
+                       StorePage& writes, kytestore_lease_renewal_result_t& result) {
+  result = {KYTESTORE_CONFLICT, {}};
+  const auto* lease = tx.Get<kytestore_lease_state_t>(key);
+  if (!lease || lease->owner != request.owner || lease->fence != request.fence || lease->expires_us <= now) return {};
+  const auto* last = tx.Get<LeaseRenewalRecord>(receipt);
+  if (last && last->fence > request.fence) return {KYTESTORE_CORRUPTION, "heartbeat exceeds lease generation"};
+  if (last && last->fence == request.fence) {
+    // Issuers are allocated in ranges. Only the sequence within a single issuer is ordered.
+    if (id.high != last->heartbeat.high || id.low < last->heartbeat.low) return {};
+    if (id.low == last->heartbeat.low) {
+      if (last->ttl_ms == ttl_ms) {
+        result = {KYTESTORE_OK, *lease};
+        result.state.head = last->head;
       }
+      return {};
     }
-    next.expires_us = kytestore::SystemUtil::DeadlineAfter(now, uint64_t{ttl_ms} * 1000);
-    tx.SaveLeaseRows({}, {{key, next}, {receipt, LeaseRenewalRecord{fence, id, ttl_ms, next.head}}});
+  }
+  result = {KYTESTORE_OK, *lease};
+  result.state.expires_us = kytestore::SystemUtil::DeadlineAfter(now, uint64_t{ttl_ms} * 1000);
+  writes.emplace_back(key, result.state);
+  writes.emplace_back(receipt, LeaseRenewalRecord{request.fence, id, ttl_ms, result.state.head});
+  return {};
+}
+
+Status Service::BatchRenewLeases(const Mutation& m, uint16_t ns, std::span<const kytestore_lease_renewal_t> requests,
+                                 uint32_t ttl_ms, std::vector<kytestore_lease_renewal_result_t>& out) {
+  out.clear();
+  const auto id = m.operation_id;
+  const size_t count = requests.size();
+  if (!ns || !id.high || !id.low || !ttl_ms || ttl_ms > KYTESTORE_LEASE_MAX_TTL_MS || !count ||
+      count > KYTESTORE_LEASE_RENEW_BATCH_MAX)
+    return {KYTESTORE_INVALID_ARGUMENT};
+  std::map<std::string, size_t> order;
+  for (size_t i = 0; i < count; ++i) {
+    const auto& item = requests[i];
+    if (!item.owner || !item.fence || !BlobValidation::ValidName(item.resource) ||
+        !order.emplace(std::string(item.resource.data, item.resource.size), i).second)
+      return {KYTESTORE_INVALID_ARGUMENT, "invalid or duplicate lease renewal"};
+  }
+  // Match the SQL record key order, including for requests with overlapping resource sets.
+  // Lock all parents before their receipts and sample the store clock after those locks.
+  std::vector<StoreKey> keys;
+  keys.reserve(2 * count);
+  for (auto table : {Table::NamedLease, Table::LeaseRenewal})
+    for (const auto& entry : order) keys.push_back({table, ns, 0, entry.first});
+  std::vector<kytestore_lease_renewal_result_t> results(count);
+  auto status = Transact(m.call, Access::Write, [&](Transaction& tx) -> Status {
+    tx.PrefetchLeaseRows(keys);
+    const auto now = tx.NowMicros();
+    StorePage writes;
+    writes.reserve(keys.size());
+    size_t i = 0;
+    for (const auto& [name, index] : order) {
+      auto s = RenewOne(tx, keys[i], keys[i + count], requests[index], id, now, ttl_ms, writes, results[index]);
+      if (!s.ok()) return s;
+      ++i;
+    }
+    if (!writes.empty()) tx.SaveLeaseRows({}, std::move(writes));
     return {};
   });
   if (status.ok()) {
-    out = next;
+    out.swap(results);
     if (m.call.reply_hint) m.call.reply_hint->execution = control::Execution::OperationDecided;
   }
   return status;

@@ -8,16 +8,20 @@ add_executable(kitecache_ut
   ut/house_cleaner_test.cc
   ut/bucket_test.cc
   ut/wire_test.cc
+  ut/ownership_test.cc
   ut/placement_test.cc
   ut/encoding_test.cc
   ut/recovery_test.cc)
 target_link_libraries(kitecache_ut PRIVATE KyteStore::kitecache)
+target_link_options(kitecache_ut PRIVATE
+    -Wl,--wrap=kytestore_blob_peer_cached_writers -Wl,--wrap=kytestore_blob_peer_stop_heartbeat
+    -Wl,--wrap=kytestore_blob_change_lease -Wl,--wrap=kytestore_blob_batch_renew_leases)
 target_include_directories(kitecache_ut PRIVATE ../src ../third_party/rocksdb/include)
 target_compile_definitions(kitecache_ut PRIVATE ROCKSDB_NAMESPACE=kitecache_engine)
 target_compile_features(kitecache_ut PRIVATE cxx_std_20)
 target_compile_options(kitecache_ut PRIVATE -UNDEBUG -fno-rtti)
 set_target_properties(kitecache_ut PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
-foreach(suite entry follower monitoring metrics_endpoint bucket wire placement encoding recovery house_cleaner)
+foreach(suite entry follower monitoring metrics_endpoint bucket wire ownership placement encoding recovery house_cleaner)
   add_test(NAME kitecache_${suite} COMMAND kitecache_ut ${suite})
   set_tests_properties(kitecache_${suite} PROPERTIES TIMEOUT 90 LABELS "kitecache;ut")
 endforeach()
@@ -25,6 +29,7 @@ endforeach()
 # The process harness exercises only installed headers and public ABI entry points.
 add_executable(kitecache_chaos_client chaos/client.cc chaos/file_faults.cc)
 target_link_options(kitecache_chaos_client PRIVATE
+    -Wl,--wrap=kytestore_blob_batch_renew_leases
     -Wl,--wrap=kytestore_blob_change_lease -Wl,--wrap=kytestore_blob_change_lease_heads
     -Wl,--wrap=kytestore_blob_unlink_by_prefix
     -Wl,--wrap=kytestore_blob_sync -Wl,--wrap=kytestore_blob_stat

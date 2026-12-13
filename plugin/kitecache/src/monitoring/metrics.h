@@ -28,7 +28,6 @@ class Metrics {
     kStopped,
     kGrantAcquired,
     kGrantReleased,
-    kGrantLost,
     kRefreshFailed,
     kForwardFailed,
     kCleanupFailed,
@@ -38,7 +37,8 @@ class Metrics {
     kEvictionFailed,
     kHeadReplaced,
     kQuarantined,
-    kRebuilt
+    kRebuilt,
+    kRenewFailed
   };
 
   explicit Metrics(std::FILE* log = stderr) noexcept : log_(log) {}
@@ -51,7 +51,9 @@ class Metrics {
   void Refreshed(bool changed, kytestore_status_t code) noexcept;
   void FollowerCounters(uint64_t& changed, uint64_t& unchanged, uint64_t& errors, uint64_t& fallbacks) const noexcept;
   void Acquired() noexcept;
-  void Lost() noexcept;
+  // One terminal event per writer, including the actual failed grant even on multi-shard instances.
+  void WriterStopped(uint16_t shard, uint64_t fence, size_t grants, const char* reason, const Status&, uint32_t ttl_ms,
+                     uint64_t elapsed_ms, const char* step) noexcept;
   // Fixed event names and numeric codes only. Never accept application data or status text.
   void Log(Event, kytestore_status_t code = KYTESTORE_OK, Clock::time_point now = Clock::now(),
            uint32_t bucket = UINT32_MAX) noexcept;
@@ -61,7 +63,7 @@ class Metrics {
   using Counter = std::atomic<uint64_t>;
   static_assert(Counter::is_always_lock_free);
   static constexpr size_t kOperations = static_cast<size_t>(Operation::Touch);
-  static constexpr size_t kEvents = static_cast<size_t>(Event::kRebuilt) + 1;
+  static constexpr size_t kEvents = static_cast<size_t>(Event::kRenewFailed) + 1;
   // Upper bounds in microseconds. The trailing, implicit overflow bucket is +Inf.
   static constexpr std::array<uint64_t, 20> kBoundsUs{1,      5,      10,     25,      50,      100,     250,
                                                       500,    1000,   2500,   5000,    10000,   25000,   50000,

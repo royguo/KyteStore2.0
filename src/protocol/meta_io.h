@@ -51,7 +51,8 @@ class MetaIoWire {
     NamespaceUsage,     // Namespace ID and exclusive sequence cursor. Read-only aggregate over a bounded ID range.
     RenewNamedLease,    // Header ID is a heartbeat issuer and sequence scoped to the live grant.
     InspectLeaseHeads,  // Read a consistent batch of published pointers without acquiring or binding a grant.
-    Last = InspectLeaseHeads
+    BatchRenewLeases,   // One heartbeat identity, independent decisions in request order.
+    Last = BatchRenewLeases
   };
   struct Header {
     Op op{};                  // Metadata data-path opcode.
@@ -67,7 +68,7 @@ class MetaIoWire {
     return op == Op::ListBlobs || op == Op::CreateNamespace || op == Op::RenameNamespace ||
            op == Op::SoftDeleteNamespace || op == Op::ListNamespaces || op == Op::ChangeLease ||
            op == Op::InspectLease || op == Op::ChangeLeaseHeads || op == Op::NamespaceUsage ||
-           op == Op::RenewNamedLease || op == Op::InspectLeaseHeads;
+           op == Op::RenewNamedLease || op == Op::InspectLeaseHeads || op == Op::BatchRenewLeases;
   }
   static bool Mutation(Op op) {
     return op != Op::InspectLeaseHeads && op != Op::NamespaceUsage && op != Op::InspectLease &&
@@ -87,7 +88,7 @@ class MetaIoWire {
                                                   kytestore::memory::InstanceBudget::Lease* retained = nullptr);
 
  private:
-  // Version 23 separates scoped named lease heartbeats from catalog mutations and adds read-only head batches.
+  // Version 23 uses scoped lease heartbeats. Batch renewal appends an opcode without changing prior frames.
   static constexpr std::string_view kMagic = "KBI23";
 };
 }  // namespace kyte::protocol

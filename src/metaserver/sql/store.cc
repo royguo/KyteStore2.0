@@ -251,11 +251,9 @@ class SqlTransaction final : public Transaction {
     if (keys.size() < 2) return;
     std::vector<std::string> encoded;
     std::vector<metastore::SqlParam> params;
-    // A renewal needs the grant and its single overwriteable receipt. The table tags sort
-    // the parent before its receipt. Acquire both locks in that order in one SQL round trip.
-    const bool heartbeat = keys.size() == 2 && keys[0].table == Table::NamedLease &&
-                           keys[1].table == Table::LeaseRenewal && keys[0].owner == keys[1].owner &&
-                           keys[0].name == keys[1].name;
+    // Lease slot IDs and batched renewals are both supplied in ascending record-key order.
+    // A renewal loads all parent locks first, then their corresponding overwriteable receipts.
+    const bool heartbeat = keys.front().table == Table::NamedLease;
     const auto table = heartbeat ? std::nullopt : std::optional{Table::LeaseHead};
     auto sql = "SELECT record_key,body FROM ms_records WHERE " + KeyList(table, keys, encoded, params) +
                " ORDER BY record_key";

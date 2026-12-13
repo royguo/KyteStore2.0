@@ -95,7 +95,8 @@ static void SparseRecoverOrphans() {
   assert(!one.MayHaveFiles(page) && ten.MayHaveFiles(page) && !later.MayHaveFiles(page));
   page.has_more = true;
   assert(!one.MayHaveFiles(page) && ten.MayHaveFiles(page) && later.MayHaveFiles(page));
-  Ownership owner(sdk, peer, options, "cache");
+  Metrics metrics(nullptr);
+  Ownership owner(sdk, peer, options, "cache", metrics);
   HouseCleaner cleaner(options.house_cleaner);
   std::atomic<bool> stopping{false};
   assert(cleaner.RecoverOrphans(one, owner, stopping, &page).ok());

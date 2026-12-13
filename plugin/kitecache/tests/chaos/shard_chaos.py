@@ -1,4 +1,4 @@
-"""Exercise the public KiteCache contract across independently renewing shard writers."""
+"""Exercise fixed assignments, batch renewal and terminal writer failure."""
 import time
 
 
@@ -30,6 +30,19 @@ def read(client, key, expected):
             return
         assert result[1] in (4, 8, 11) and time.monotonic() < deadline, (key, result, expected)
         time.sleep(0.03)
+
+
+def restart(start, ns, ids):
+    """Only the application retries startup while RS membership and MS leases expire independently."""
+    deadline = time.monotonic() + 5
+    while True:
+        child = start(ns=ns, cap=16 << 20, shards=2, buckets=8, ids=ids)
+        reply = child.line()
+        if reply[0] == "open":
+            return child
+        child.close()
+        assert reply in (("error", 4), ("error", 8)) and time.monotonic() < deadline, reply
+        time.sleep(0.05)
 
 
 def exercise_shards(start, new_namespace):
@@ -77,21 +90,50 @@ def exercise_shards(start, new_namespace):
     for key in keys:
         assert owner.ask(f"put {key} 41") == ok
     assert owner.ask("flush") == ok
+    # A covering reader can observe this writer disappear without closing it or restarting RS.
+    reader = start(ns=ns, cap=16 << 20, shards=2, buckets=8, ids=[1], role="follower")
+    assert reader.line()[0] == "open"
+    read(reader, keys[1], 41)
+    wait_for(reader, "owner 0", lambda r: r == ("owner", 0, owner.sdk_id))
     assert owner.ask("fault revoke-zero") == ("armed", 1)
-    wait_for(owner, "roles", lambda r: r == ("roles", 2, 0, 1, 1, 1))
-    for version in range(42, 50):
-        assert owner.ask(f"put {keys[0]} 77") == ("status", 4)
-        assert owner.ask(f"put {keys[1]} {version}") == ok
-        assert owner.ask(f"get {keys[1]}") == ("get", 0, version)
-        time.sleep(0.1)
-    assert owner.ask("counters")[1] == 2  # No reacquisition while RS membership is still live.
+    wait_for(owner, "roles", lambda r: r == ("roles", 2, 0, 1, 0))
+    counters = owner.ask("counters")
+    assert counters[1] == 2 and counters[2] > 0
+    for key in keys:
+        assert owner.ask(f"put {key} 77") == ("status", 4)
+        assert owner.ask(f"get {key}") == ("get", 4, 0)
     assert owner.ask("flush") == ("status", 4)
+    wait_for(reader, "owner 0", lambda r: r[1] == 11)
+    read(reader, keys[1], 41)
+    assert reader.ask(f"get {keys[0]}")[1] == 11
+    assert owner.ask("counters") == counters
+    # The second MS grant was renewed just before the rejection, so it can outlive RS.
+    replacement = restart(start, ns, [0, 1])
+    assert owner.p.poll() is None
+    assert replacement.ask(f"put {keys[1]} 49") == replacement.ask("flush") == ok
+    # A follower can serve the previous publication until its next background refresh.
+    wait_for(reader, f"get {keys[1]}", lambda r: r == ("get", 0, 49))
+    read(reader, keys[0], 41)
     owner.close()
-    replacement = member(ns, ids=[0, 1])
-    read(replacement, keys[0], 41)
-    read(replacement, keys[1], 49)
+    assert replacement.ask(f"put {keys[0]} 50") == replacement.ask("flush") == ok
     replacement.close()
-    print("PASS partial startup rollback, independent shard fencing, healthy publication and explicit restart", flush=True)
+    reader.close()
+    print("PASS one rejected MS fence stops all writer shards, RS expires and the reader follows a new writer",
+          flush=True)
+
+    # Lose a successful renewal response until the old admission window has already closed.
+    ns = new_namespace()
+    old = member(ns, ids=[0, 1])
+    assert old.ask("fault block-renewal") == ("armed", 1)
+    assert old.ask("wait-sync") == ("blocked",)
+    wait_for(old, "roles", lambda r: r == ("roles", 2, 0, 1, 0))
+    assert old.ask("resume-sync") == ("resumed",)
+    replacement = restart(start, ns, [0, 1])
+    assert old.ask("put late 88") == ("status", 4)
+    assert replacement.ask("put late 99") == ok
+    old.close()
+    replacement.close()
+    print("PASS late successful batch response cannot revive a stopped writer", flush=True)
 
     # Concurrent partial overlaps must not reserve the loser's non-overlapping shard.
     ns = new_namespace()

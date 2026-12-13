@@ -111,7 +111,7 @@ The Primary and each Secondary open the same directory in the same business name
 
 ### KiteCache Plugin
 
-[KiteCache](docs/guides/plugin-kitecache.md) is a distributed key-value cache for data that applications can regenerate. Each business namespace has its own cache. Writers and read followers share one SDK and must each [specify their shards](docs/guides/plugin-kitecache.md#choose-shard-placement). Nonlocal reads rotate among serving writers and followers. Mutations take at most one peer hop to the owner, which enforces TTL, LRU and the bucket's share of the user byte limit.
+[KiteCache](docs/guides/plugin-kitecache.md) is a distributed key-value cache for data that applications can regenerate. Each business namespace has its own cache. Writers and read followers share one SDK and must each [specify their shards](docs/guides/plugin-kitecache.md#choose-shard-placement). Nonlocal reads rotate among serving writers and followers. Mutations take at most one peer hop to the owner, which enforces TTL, LRU and the bucket's share of the user byte limit. Loss of any shard lease stops the writer and its RS heartbeat. [Restart it explicitly](docs/guides/plugin-kitecache.md#restart-a-stopped-writer).
 
 ![SDK A serves even buckets through Shard 0. SDK B serves odd buckets through Shard 1. SDK A forwards a read for Bucket 3 to SDK B over TCP and receives the result.](docs/guides/images/kitecache-plugin-architecture.png)
 

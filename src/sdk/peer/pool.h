@@ -10,6 +10,7 @@ class Pool {
  public:
   explicit Pool(const Options& options) : options_(options) {}
   Status Call(const Member&, Message, std::string_view, const Deadline&, std::string&);
+  void Stop() noexcept;
   void Sweep();
   void Inspect(kytestore_peer_info_t&);
 
@@ -24,6 +25,7 @@ class Pool {
   Status Exchange(Channel&, Message, std::string_view, const Deadline&, std::string&, bool& keep);
   const Options options_;  // Independent peer connection and payload limits.
   std::mutex mutex_;
+  bool stopped_ = false;  // Protected by mutex_. Withdrawn peers cannot dial or retain idle sockets.
   std::vector<std::shared_ptr<Channel>> channels_;  // All reserved slots, including sockets being opened.
   std::atomic<uint64_t> opened_{0};                 // Number of successful TCP connects.
   std::atomic<uint64_t> sequence_{1};               // Request IDs used to match responses.

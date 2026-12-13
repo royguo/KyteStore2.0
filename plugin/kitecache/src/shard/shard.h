@@ -52,9 +52,9 @@ class Shard {
   const std::vector<uint16_t> roles_;           // Kept once per SDK, separate from copied bucket options.
   const KiteCacheOptions options_;              // Immutable geometry and local engine settings.
   const std::string identity_;                  // Formatted descriptor ID, immutable for this instance.
+  Metrics metrics_;                             // Outlives the renewal thread and the writer failure log.
   Ownership ownership_;                         // Separate parent grants for the installed writer roles.
   std::unique_ptr<BucketResources> resources_;  // Shared across the SDK's local RocksDB instances.
-  Metrics metrics_;                             // Local counters, independent of writer grant turnover.
   std::unique_ptr<Follower> follower_;          // Published views only. Destroy before the shared block cache.
   PeerInfo self_{};                             // Stable RS member and role after registration.
   std::mutex control_;              // Serializes acquire, release, publication and GC. Never acquired by KV calls.
@@ -65,8 +65,7 @@ class Shard {
   HouseCleaner cleaner_;               // Runs on the controller, serialized with head publication and grant changes.
   EvictionWorker eviction_;            // Joins before any bucket from the current serving set is released.
   Ownership::Holdings installed_;      // Fixed writer scope, including shards with no buckets.
-  bool active_ = false;                // Local stores installed. Admission also needs a live per-shard grant.
-  size_t live_grants_ = 0;             // Decreases only, used to report losses on the controller.
+  bool active_ = false;                // Local stores installed. All configured grants must be live.
   std::atomic<bool> stopping_{false};  // Reject peers before the final barrier.
   std::mutex wake_mutex_;              // Protects wakeups independent of remote I/O.
   std::condition_variable wake_;       // Periodic maintenance, explicit invalidation and shutdown.

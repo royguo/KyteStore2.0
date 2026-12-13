@@ -47,6 +47,8 @@ class PeerConnection {
   Status CachedWriterMembers(uint16_t first_shard, TopologyMember* writers, size_t count) const {
     return detail::BlobStatus(kytestore_blob_peer_cached_writer_members(peer_, first_shard, writers, count));
   }
+  // Terminal, nonblocking withdrawal. Close still owns callback teardown and explicit RS leave.
+  void StopHeartbeat() const noexcept { kytestore_blob_peer_stop_heartbeat(peer_); }
   PeerInfo Info() const { return kytestore_blob_peer_info(peer_); }
   Status Call(uint64_t sdk_id, std::string_view request, std::string& response) const {
     kytestore_peer_bytes_t raw{};

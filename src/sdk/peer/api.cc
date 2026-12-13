@@ -89,6 +89,9 @@ kytestore_blob_status_t kytestore_blob_peer_call(kytestore_peer_t* peer, uint64_
     return s;
   });
 }
+void kytestore_blob_peer_stop_heartbeat(kytestore_peer_t* peer) {
+  if (peer) peer->runtime.StopHeartbeat();
+}
 kytestore_peer_info_t kytestore_blob_peer_info(kytestore_peer_t* peer) {
   return peer ? peer->runtime.Info() : kytestore_peer_info_t{};
 }
