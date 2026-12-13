@@ -58,7 +58,7 @@ BucketResources::BucketResources(uint64_t bytes, uint32_t compaction_threads)
   buffers = std::make_shared<engine::WriteBufferManager>(bytes / 2, blocks);
 }
 
-static engine::BlockBasedTableOptions BlockTable(const BucketResources& shared) {
+engine::BlockBasedTableOptions BucketStore::BlockTable(const BucketResources& shared) {
   engine::BlockBasedTableOptions table;
   table.block_cache = shared.blocks;
   table.cache_index_and_filter_blocks = true;
@@ -141,52 +141,6 @@ Status BucketStore::Open(std::shared_ptr<engine::EventListener> listener, bool r
   auto recovered = RecoverPolicy();
   if (!recovered.ok()) return recovered;
   return EngineStatus(db_->EnableAutoCompaction(handles_));
-}
-
-// A retired input can disappear after the reader sampled its head. Only a successful iterator
-// seek can prove absence. Never translate a missing file into a negative cache result.
-static Status ViewError(const engine::Status& status) {
-  if (status.ok()) return {KYTESTORE_CORRUPTION, "missing cache value"};
-  if (status.IsNotFound()) return {KYTESTORE_IO_ERROR, status.ToString(), KYTESTORE_NOT_FOUND};
-  return EngineStatus(status);
-}
-
-Status BucketStore::OpenReadOnly(const BucketResources& shared) {
-  // The caller has already restored CURRENT, MANIFEST and immutable native inputs in a private Env.
-  // Explicitly open only the data CF. Recovery must never create a DB or touch a writer's policy.
-  if (!env_ || db_) return {KYTESTORE_INVALID_ARGUMENT, "expected a prepared cache view"};
-  // A writer may use more levels than this process's local settings. Readers never compact.
-  options_.num_levels = kMaxLevels;
-  options_.paranoid_checks = true;
-  options_.enable_blob_files = true;
-  options_.blob_cache = shared.blocks;
-  options_.table_factory.reset(engine::NewBlockBasedTableFactory(BlockTable(shared)));
-  std::vector<engine::ColumnFamilyDescriptor> columns{{engine::kDefaultColumnFamilyName, options_}};
-  auto s = engine::DB::OpenForReadOnly(options_, Path(), columns, &handles_, &db_);
-  return s.ok() ? Status{} : ViewError(s);
-}
-
-Status BucketStore::ReadOnly(std::string_view key, std::string* value) const {
-  if (!db_) return {KYTESTORE_CLOSED};
-  if (key.size() >= BucketKey::kWithDeadline) return {KYTESTORE_NOT_FOUND};
-  engine::ReadOptions options;
-  options.allow_unprepared_value = true;
-  std::unique_ptr<engine::Iterator> cursor(db_->NewIterator(options, handles_[kData]));
-  const auto target = BucketKey::SeekKey(key);
-  cursor->Seek(target);
-  if (!cursor->Valid()) {
-    auto s = cursor->status();
-    return s.ok() ? Status{KYTESTORE_NOT_FOUND} : ViewError(s);
-  }
-  uint64_t deadline;
-  auto s = Match(cursor->key().ToStringView(), target, key.size(), deadline);
-  if (!s.ok() || !value) return s;
-  if (!cursor->PrepareValue()) return ViewError(cursor->status());
-  // A cold separated value can take a network round trip. Sample the deadline again before delivery.
-  auto next = cursor->value().ToString();
-  if (deadline && clock_() >= deadline) return {KYTESTORE_NOT_FOUND};
-  value->swap(next);
-  return {};
 }
 
 Status BucketStore::VerifyInputs() const {

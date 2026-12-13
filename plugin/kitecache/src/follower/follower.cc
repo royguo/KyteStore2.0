@@ -24,8 +24,12 @@ bool Follower::Fresh(uint64_t checked) const {
 // The head check is not a pin. A concurrent publication can retire this directory
 // before RocksDB opens it. Retry once only if the pointer has actually moved.
 kytestore_status_t Follower::OpenCurrent(uint32_t bucket, BlobId& head, uint64_t& started,
-                                         std::shared_ptr<const View>& next) {
-  auto code = open_(bucket, head, next).code;
+                                         std::shared_ptr<View>& next) {
+  auto code = next ? next->CatchUp(head).code : KYTESTORE_OK;
+  if (!next || code == KYTESTORE_CONFLICT) {
+    next.reset();
+    code = open_(bucket, head, next).code;
+  }
   if (code != KYTESTORE_IO_ERROR && code != KYTESTORE_NOT_FOUND) return code;
   if (!Fresh(started)) return KYTESTORE_DEADLINE_EXCEEDED;
   const auto rechecked = now_();
@@ -44,14 +48,16 @@ kytestore_status_t Follower::OpenCurrent(uint32_t bucket, BlobId& head, uint64_t
 }
 
 // A slow backend must not turn a directory check, an open or a block read into an unbounded stale hit.
-// The old DB can serve concurrent callers only up to its own deadline. Swap a complete replacement at once.
+// A reader can still invalidate a file while the worker fetches a new directory. Never reinstall that DB.
 void Follower::Install(Slot& slot, BlobId head, uint64_t started, kytestore_status_t code) {
-  std::shared_ptr<const View> next, retired;
+  std::shared_ptr<View> next, retired;
   if (code == KYTESTORE_OK && (head.low == 0) != (head.high == 0)) code = KYTESTORE_CORRUPTION;
   std::unique_lock lock(mutex_);
   const bool changed =
       code == KYTESTORE_OK && (!slot.ready || slot.head.high != head.high || slot.head.low != head.low);
   if (changed && head.low) {
+    const auto revision = slot.revision;
+    next = slot.view;
     lock.unlock();
     try {
       code = OpenCurrent(slot.bucket, head, started, next);
@@ -62,6 +68,7 @@ void Follower::Install(Slot& slot, BlobId head, uint64_t started, kytestore_stat
       code = KYTESTORE_UNAVAILABLE;
     }
     lock.lock();
+    if (revision != slot.revision) code = KYTESTORE_UNAVAILABLE;
   }
   if (code == KYTESTORE_OK && !Fresh(started)) code = KYTESTORE_DEADLINE_EXCEEDED;
   if (code == KYTESTORE_OK) {
@@ -104,6 +111,7 @@ Status Follower::Acquire(uint32_t id, Pin& pin) {
   pin.slot = &*it;
   if (!pin.slot->ready || !Fresh(pin.slot->checked)) return {KYTESTORE_UNAVAILABLE, "no confirmed follower view"};
   pin.view = pin.slot->view;
+  pin.head = pin.slot->head;
   pin.checked = pin.slot->checked;
   return {};
 }
@@ -126,10 +134,10 @@ Status Follower::Read(uint32_t id, const Request& request, std::string& result) 
     if (s.ok()) result.swap(value);
     return s;
   }
-  if (s.code == KYTESTORE_INVALID_ARGUMENT || s.code == KYTESTORE_OUT_OF_MEMORY) return s;
+  if (s.code == KYTESTORE_INVALID_ARGUMENT || s.code == KYTESTORE_OUT_OF_MEMORY || s.code == KYTESTORE_BUSY) return s;
   // Reclaimed files invalidate only this view. A racing replacement must stay readable.
   std::lock_guard lock(mutex_);
-  if (pin.slot->view == pin.view) {
+  if (pin.slot->view == pin.view && pin.head.high == pin.slot->head.high && pin.head.low == pin.slot->head.low) {
     pin.slot->view.reset();
     ++pin.slot->revision;
     pin.slot->ready = false;

@@ -274,9 +274,22 @@ void FailBlobReads(uint64_t blob_low, BlobReadFault mode) {
 }
 uint64_t BlobReadErrors() { return read_errors.load(); }
 
+static std::atomic<uint64_t> lookups{0}, stats{0}, opens{0};
+ReaderIo ReaderCounters() { return {lookups.load(), stats.load(), opens.load()}; }
+
+extern "C" decltype(kytestore_blob_lookup_id_in_namespace) __real_kytestore_blob_lookup_id_in_namespace;
+extern "C" kytestore_blob_status_t __wrap_kytestore_blob_lookup_id_in_namespace(kytestore_blob_client_t* client,
+                                                                                uint16_t ns,
+                                                                                kytestore_blob_string_view_t name,
+                                                                                kytestore_blob_id_t* id) {
+  ++lookups;
+  return __real_kytestore_blob_lookup_id_in_namespace(client, ns, name, id);
+}
+
 extern "C" decltype(kytestore_blob_open) __real_kytestore_blob_open;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_open(kytestore_blob_client_t* client, kytestore_blob_id_t id,
                                                               uint32_t mode, kytestore_blob_handle_t** out) {
+  if (mode == KYTESTORE_BLOB_READ_ONLY) ++opens;
   auto s = __real_kytestore_blob_open(client, id, mode, out);
   if (!s.code && mode == KYTESTORE_BLOB_READ_ONLY && id.low == failed_blob) fault_reader = *out;
   return s;
@@ -420,6 +433,7 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_sync(kytestore_blob_han
 extern "C" decltype(kytestore_blob_stat) __real_kytestore_blob_stat;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_stat(kytestore_blob_client_t* client, kytestore_blob_id_t id,
                                                               kytestore_blob_stat_t* stat) {
+  ++stats;
   Fault mode = Fault::Unavailable;
   if (fault.compare_exchange_strong(mode, Fault::None)) return {KYTESTORE_UNAVAILABLE, 0};
   auto result = __real_kytestore_blob_stat(client, id, stat);

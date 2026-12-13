@@ -168,7 +168,8 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         assert renamed.line()[1:3] == iso[1:3]
         print("PASS durable reopen, held grant, independent topology and stable identity after rename", flush=True)
 
-        for mode, code in (("incomplete-head", 6), ("invalid-layout", 6), ("legacy-head", 29)):
+        for mode, code in (("incomplete-head", 6), ("invalid-layout", 6), ("legacy-head", 29),
+                           ("legacy-files", 29)):
             broken = new_namespace()
             malformed = start(ns=broken, mode=mode)
             assert malformed.p.wait(timeout=10) == 0

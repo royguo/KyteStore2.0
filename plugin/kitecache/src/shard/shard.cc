@@ -33,7 +33,7 @@ Status Shard::Start(PeerInfo self) {
     follower_ = std::make_unique<Follower>(
         options_.follower, std::move(buckets), metrics_,
         [this](const auto& ids, auto& heads) { return ownership_.Inspect(ids, heads); },
-        [this](uint32_t id, BlobId head, std::shared_ptr<const Follower::View>& out) {
+        [this](uint32_t id, BlobId head, std::shared_ptr<Follower::View>& out) {
           auto view = std::make_shared<PublishedView>(sdk_, options_, identity_, id, *resources_);
           auto status = view->Open(head);
           if (status.ok()) out = std::move(view);

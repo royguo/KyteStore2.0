@@ -14,7 +14,7 @@
 namespace kytestore::kitecache {
 static constexpr size_t kDescriptorBytes = 512;
 static constexpr uint32_t kGrantMs = 15000;
-static constexpr std::string_view kMagic = "KiteCache/5\n";
+static constexpr std::string_view kMagic = "KiteCache/6\n";
 
 // Normalize omitted SDK defaults before comparing configurations or competing for an initialization grant.
 static bool NormalizeProtection(KiteCacheOptions& o) {
@@ -127,6 +127,9 @@ Status Descriptor::Verify(BlobId id) const {
   if (bytes == descriptor_) return {};
   if (bytes.starts_with("KiteCache/2\n") || bytes.starts_with("KiteCache/3\n"))
     return {KYTESTORE_UNSUPPORTED, "cache policy requires v4 byte accounting, use a new namespace"};
+  // Refuse a mixed fleet before a writer can mistake a different file directory format for damage.
+  if (bytes.starts_with("KiteCache/5\n"))
+    return {KYTESTORE_UNSUPPORTED, "cache file directories require Blob IDs, use a new namespace"};
   // Earlier descriptors may have persistent bucket overrides that a fixed layout cannot interpret.
   if (bytes.starts_with("KiteCache/4\n"))
     return {KYTESTORE_UNSUPPORTED, "legacy cache layout requires a new namespace"};

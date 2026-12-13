@@ -73,6 +73,7 @@ add_library(kitecache STATIC
   src/shard/read_routes.cc
   src/bucket/publisher.cc
   src/bucket/policy.cc
+  src/bucket/secondary.cc
   src/bucket/store.cc
   src/bucket/ttl.cc)
 add_library(KyteStore::kitecache ALIAS kitecache)

@@ -2,6 +2,7 @@
 #include <rocksdb/file_system.h>
 
 #include <mutex>
+#include <optional>
 #include <unordered_set>
 
 #include "bucket/files.h"
@@ -21,8 +22,8 @@ struct NativeFile {
   std::shared_ptr<ObjectPins> pins;  // Assigned after reserving the unique remote name.
   std::string path;                  // Full name including bucket scope and random token.
   FileDirectory::Entry ref;          // Immutable once installed in the engine's file map.
-  BlobId id{};                       // Resolved once at create or recovery.
-  BlobHandle reader;                 // Shared read-only handle for bounded positional reads.
+  std::mutex open_mutex;             // Serializes the first open of this file independently of all other files.
+  std::optional<BlobHandle> reader;  // Set once before exposing any native reader. Remains pinned until its last read.
 };
 
 Status NewFileToken(uint64_t& token);
@@ -40,6 +41,8 @@ class BlobFileSystem final : public engine::FileSystemWrapper {
     return pins_->failed;
   }
   Status Restore(const std::string& name, FileDirectory::Entry ref, const FailedRead& check);
+  // Bind only the Data CF inputs. RocksDB opens them on demand through NewRandomAccessFile.
+  Status BindSecondary(const FileDirectory&);
   Status Describe(const std::string& name, uint64_t bytes, FileDirectory::Entry& ref);
   std::string ObjectPath(std::string_view name, const FileDirectory::Entry& ref) const;
   BlobCreateOptions Layout(bool policy) const;
@@ -72,6 +75,7 @@ class BlobFileSystem final : public engine::FileSystemWrapper {
   static std::string NameOf(const std::string& path);
   std::shared_ptr<NativeFile> Find(const std::string& name);
   Status Reserve(const std::string& name, NativeFile& file);
+  Status OpenReader(NativeFile&);
   Status Install(const std::string& name, const std::shared_ptr<NativeFile>& file);
 
   const Sdk& sdk_;                  // Used by RocksDB background writers and open-time binding.

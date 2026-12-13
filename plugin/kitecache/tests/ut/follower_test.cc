@@ -9,7 +9,7 @@
 
 namespace kytestore::kitecache::tests {
 using namespace std::chrono_literals;
-using ViewPtr = std::shared_ptr<const Follower::View>;
+using ViewPtr = std::shared_ptr<Follower::View>;
 static constexpr Request kGet{Operation::Get, "key"};
 static constexpr Request kMiss{Operation::Get, "missing"};
 
@@ -17,6 +17,7 @@ class Snapshot final : public Follower::View {
  public:
   explicit Snapshot(BlobId head, std::function<Status()> read = {})
       : value_(std::to_string(head.low)), read_(std::move(read)) {}
+  Status CatchUp(BlobId) override { return {KYTESTORE_CONFLICT}; }
   Status Get(std::string_view key, std::string& value) const override {
     bool found = false;
     auto status = Exist(key, found);
@@ -266,6 +267,92 @@ static void ConcurrentReads() {
   assert(opens == 2 && checks == 2);
 }
 
+// Exercise the same View pointer across different head IDs. A late error must invalidate only the
+// exact head it read. A failure before the worker completes forces a fresh DB on the next check.
+static void ConcurrentCatchUp() {
+  class Secondary final : public Follower::View {
+   public:
+    Status Get(std::string_view, std::string& value) const override {
+      if (read_fault) return read_fault();
+      value = std::to_string(version.load());
+      return {};
+    }
+    Status Exist(std::string_view, bool& found) const override {
+      found = true;
+      return {};
+    }
+    Status CatchUp(BlobId head) override {
+      if (advance) advance();
+      version = head.low;
+      return {};
+    }
+    std::atomic<uint64_t> version{1};    // Current test head.
+    std::function<Status()> read_fault;  // Optional blocked or failed foreground read.
+    std::function<void()> advance;       // Pauses the worker after it sampled the new head.
+  };
+
+  for (bool fail_before_install : {true, false}) {
+    Metrics metrics(nullptr);
+    auto secondary = std::make_shared<Secondary>();
+    unsigned opens = 0;
+    BlobId head{7, 1};
+    Follower follower(
+        {1, 50, 1}, {0}, metrics,
+        [&](const auto&, auto& heads) -> Status {
+          heads = {head};
+          return {};
+        },
+        [&](uint32_t, BlobId id, ViewPtr& out) -> Status {
+          if (++opens == 1)
+            out = secondary;
+          else
+            out = std::make_shared<Snapshot>(id);
+          return {};
+        },
+        [] { return 100; });
+    follower.Refresh(false);
+    ExpectRead(follower, 0, kGet, KYTESTORE_OK, "1");
+    secondary->read_fault = [] { return Status{KYTESTORE_BUSY}; };
+    ExpectRead(follower, 0, kGet, KYTESTORE_BUSY);
+    assert(follower.Stats().views == 1);
+    std::promise<void> entered, release;
+    auto resume = release.get_future().share();
+    auto pause = [&] {
+      entered.set_value();
+      assert(resume.wait_for(10s) == std::future_status::ready);
+    };
+    head.low = 2;
+    secondary->read_fault = [&] {
+      if (!fail_before_install) pause();
+      return Status{KYTESTORE_IO_ERROR};
+    };
+    if (fail_before_install) secondary->advance = pause;
+    auto read = [&] { ExpectRead(follower, 0, kGet, KYTESTORE_UNAVAILABLE); };
+    auto check = [&] { follower.Refresh(false); };
+    auto blocked = std::async(std::launch::async, [&] {
+      if (fail_before_install)
+        check();
+      else
+        read();
+    });
+    assert(entered.get_future().wait_for(10s) == std::future_status::ready);
+    if (fail_before_install)
+      read();
+    else
+      check();
+    release.set_value();
+    blocked.get();
+    secondary->read_fault = {};
+    assert(opens == 1);
+    if (fail_before_install) {
+      ExpectRead(follower, 0, kGet, KYTESTORE_UNAVAILABLE);
+      check();
+      assert(opens == 2);
+    }
+    ExpectRead(follower, 0, kGet, KYTESTORE_OK, "2");
+  }
+}
+
 static void SlowOpenIsolation() {
   Metrics metrics(nullptr);
   std::atomic<uint64_t> now{100};
@@ -431,6 +518,7 @@ void FollowerTests() {
   LostFiles();
   RetiredDuringOpen();
   ConcurrentReads();
+  ConcurrentCatchUp();
   SlowOpenIsolation();
   LateInspection();
   RefreshBatches();

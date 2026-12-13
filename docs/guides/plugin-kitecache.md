@@ -52,7 +52,7 @@ kytestore::Status Join(const kytestore::Sdk& sdk, uint32_t local_ipv4, uint16_t 
 
 Call `Join` with shard 0 on one host and shard 1 on the other. Use the same pre-created namespace and a reachable host-order IPv4 address on each host. The default port is ephemeral. RS assigns the SDK IDs. Each writer serves 64 buckets with 512 MiB of user capacity each.
 
-**Upgrade** — Use SDK ABI 18, RS topology protocol 4 and KiteCache peer format `KCV3` together. The fixed layout requires a version 5 descriptor. Version 4 may contain bucket overrides. Opening it returns `UNSUPPORTED` and leaves the old data intact. Start in a fresh namespace and warm the cache from the application source.
+**Upgrade** — Use SDK ABI 18, RS topology protocol 4 and KiteCache peer format `KCV3` together. Upgrade all KiteCache clients together. The `KiteCache/6` descriptor selects `KiteCacheFiles/5` directories with immutable Blob IDs. Opening a version 4 or 5 descriptor returns `UNSUPPORTED` and leaves the old data intact. Start in a fresh namespace and warm the cache from the application source.
 
 | Setting | Contract |
 |---|---|
@@ -142,7 +142,7 @@ Routing uses a local snapshot. Background membership refresh can lag behind a ch
 | Client | Where Get and Exist run | During a writer outage |
 |---|---|---|
 | Writer | Locally owned bucket or one hop to the registered writer or a subscribed reader. | Other writers keep their own shards. Readers can serve published data. |
-| Read follower | Local published view on subscribed shards. Otherwise one hop to a writer or serving follower. | Published views remain usable until the local confirmation deadline. |
+| Read follower | Local published view on subscribed shards. Otherwise one hop to a writer or serving follower. | The reader can keep serving published data while MS confirms the bucket heads. If confirmation stops, the local deadline applies. |
 
 For each nonlocal read, writers and followers rotate across the effective writer and the readers covering the assigned shard. Each origin keeps an independent round-robin cursor per logical shard. A departed reader can still be selected until its membership expires and the local routes refresh. That request can return `UNAVAILABLE` even when the writer is healthy. A route failure does not establish whether the key exists. Different peers may return different versions. A writer can see pending writes while a follower reads only a published version. Repeated reads can go backwards. Use immutable versioned keys when this matters.
 
@@ -175,11 +175,17 @@ sequenceDiagram
     MS-->>W: Head committed
     F->>MS: Check all assigned bucket heads in batches
     MS-->>F: Published IDs, including empty slots
-    alt Head changed
-        F->>CS: Open new directory and Data files
-        F->>F: Switch to the new read-only RocksDB instance
-    else Same head
+    alt Same head or empty bucket
         F->>F: Refresh confirmation time
+    else First publication or replaced MANIFEST
+        F->>CS: Read published directory and open Data inputs
+        F->>F: OpenAsSecondary and verify live files
+    else Same MANIFEST with new edits
+        F->>CS: Read published directory
+        F->>F: Reuse file bindings and append the MANIFEST suffix in memory
+        F->>F: TryCatchUpWithPrimary
+        F->>CS: Open newly referenced Data files
+        F->>F: Verify live files and confirm head
     end
     F->>F: Get or Exist checks head confirmation age and TTL
     opt Block absent locally
@@ -187,15 +193,17 @@ sequenceDiagram
     end
 ```
 
-The reader builds its complete bucket list once at startup. A background worker checks every assigned head and opens the Data CF of each published bucket with RocksDB `OpenForReadOnly`. Empty buckets require only confirmation of their head. A single bucket uses the lease head. Multiple buckets use [read-only head batches](../design/plugin-runtime.md#multiple-independent-heads-on-one-lease) of up to 1,024 IDs.
+The reader builds its bucket list once at startup. The existing maintenance thread checks all assigned heads every `follower.refresh_interval_ms` (default 1,000 ms). A single bucket uses the lease head. Multiple buckets use [read-only head batches](../design/plugin-runtime.md#multiple-independent-heads-on-one-lease) of up to 1,024 IDs. Empty buckets need only a confirmed head. An unchanged head skips directory and file reads.
 
-A successful `Initialize` starts background loading. Until the first successful confirmation and open for a bucket, a local read can return `UNAVAILABLE`. Normal `Get` and `Exist` calls check the local confirmation deadline and TTL. They never fetch heads, wait for RocksDB to open or evict another bucket. The `views` field returned through `GetFollowerStats(stats)` counts buckets with a successful confirmation, including empty ones. Check `oldest_check_age_ms` and `errors` as well to detect stale confirmations or open failures.
+Each published bucket keeps a RocksDB secondary for the Data CF. On a changed head, the reader fetches the complete directory and MANIFEST. It can open files by Blob ID without looking up each name or issuing a separate stat per file. Normal catch-up reuses unchanged inputs. The first open, MANIFEST replacement or file number reuse can require opening all current Data files. RocksDB may read table metadata and verify BlobDB files before the first application read.
 
-Each published bucket keeps a read-only RocksDB instance. Plan for the per-database memory and file handles in addition to the shared block cache. While a replacement opens or reads finish against the previous publication, both versions can coexist. The bucket limit constrains the assignment at startup and does not cap memory usage.
+A successful `Initialize` starts background loading. A read can return `UNAVAILABLE` before the first confirmation or `BUSY` while the secondary applies an update to that bucket. `Get` and `Exist` check the local confirmation deadline and TTL. They never initiate catch-up or fetch heads. `GetFollowerStats(stats).views` counts confirmed buckets, including empty ones. Check `oldest_check_age_ms` and `errors` for stale confirmations or failed updates.
+
+Budget for per-database memory, open file handles and one internal RocksDB reclamation thread per open secondary in the bundled version. A replacement can temporarily coexist with the previous secondary. The bucket limit constrains the assignment at startup and does not cap memory usage.
 
 **Visibility.** Small writes may stay in a writer MemTable indefinitely with the timer off. For a training epoch boundary, flush every owner and wait for readers to observe the new sample versions. Shorter timers can create more small SSTs. Publication time, refresh delay and storage I/O all contribute to lag. The staleness limit measures time since confirmation of the published pointer. It cannot bound the age of an unflushed write. An updated or deleted key can still appear in an earlier view. A writer crash can discard unpublished changes.
 
-**Failure handling.** During an MS outage, the reader can use a previously confirmed view until its staleness deadline. A lost input invalidates that view and the background worker retries the open. A missing or expired key returns `NOT_FOUND` for Get or false for Exist. Optional writer fallback applies only to unavailable or busy local views at the origin. An incoming peer request always terminates locally, even with fallback enabled.
+**Failure handling.** During an MS outage, the reader can use a previously confirmed view until its staleness deadline. A missing input or an incomplete file set prevents the reader from confirming the new head. The background worker retries the open. A file read failure invalidates the affected bucket and returns `UNAVAILABLE`. A missing or expired key returns `NOT_FOUND` for Get or false for Exist. Optional writer fallback applies only to unavailable or busy local views at the origin. An incoming peer request always terminates locally, even with fallback enabled.
 
 ## Monitor a process
 
@@ -309,9 +317,9 @@ The plugin driver builds and runs `kitecache_ut` separately from core UT. With t
 ./plugin/kitecache/test-chaos.sh --large-files
 ```
 
-The first command starts a private cluster and exercises forwarding, writer conflicts, explicit restarts, eviction, file cleanup and recovery. The second uses four 2 GiB disk images for 160 MiB flush and reopen cases. Select `--forwarding`, `--house-cleaner` or `--recovery` for a focused run. With custom directories, pass the core UT build and KiteCache build as the first two arguments. See the [test catalog](../../tests/README.md) and [shared SDK, RS and MS interfaces](../design/plugin-runtime.md).
+The first command starts a private cluster and exercises forwarding, writer conflicts, explicit restarts, eviction, file cleanup and recovery. The second uses four 2 GiB disk images to exercise a 160 MiB flush, cold reopen and secondary reads after deletion. On a shared filesystem, include those 8 GiB when checking free space. Run this case separately if concurrent ChunkServer tests would reach their 90% disk write watermark. Select `--forwarding`, `--house-cleaner` or `--recovery` for a focused run. With custom directories, pass the core UT build and KiteCache build as the first two arguments. See the [test catalog](../../tests/README.md) and [shared SDK, RS and MS interfaces](../design/plugin-runtime.md).
 
-For a focused reader check, run `./plugin/kitecache/test-chaos.sh --follower`. For repeated training worker failures, select a new report path and run the following on one development host.
+Run `./plugin/kitecache/test-chaos.sh --follower` to check incremental opens, deleted keys, writer restarts and read availability after file reclamation. For repeated training worker failures, select a new report path and run the following on one development host.
 
 ```sh
 ./plugin/kitecache/test-chaos.sh --training --followers 8 --samples 256 --seconds 60 --seed 17001 --report /tmp/kitecache-training.json

@@ -81,17 +81,17 @@ class BlobFileSystem::Writer final : public engine::FSWritableFile {
     if (options.replica_type == ReplicaType::EcAw) limit -= limit % options.ec.stripe_size_bytes;
     options.capacity_bytes = last ? pending_.size() : limit;
     if (last) options.expected_blob_size_bytes = pending_.size();
-    s = fs_.sdk_.CreateBlob(options, file_->id);
+    s = fs_.sdk_.CreateBlob(options, file_->ref.id);
     if (!s.ok()) return s;
-    return fs_.sdk_.OpenBlob(file_->id, BlobOpenMode::Append, writer_);
+    return fs_.sdk_.OpenBlob(file_->ref.id, BlobOpenMode::Append, writer_);
   }
 
   void Abandon() {
     if (!file_) return;
-    if (file_->id.low) {
+    if (file_->ref.id.low) {
       writer_.Close();
       writer_ = {};
-      fs_.sdk_.UnlinkBlob(file_->id, file_->path);
+      fs_.sdk_.UnlinkBlob(file_->ref.id, file_->path);
     }
     file_.reset();
   }

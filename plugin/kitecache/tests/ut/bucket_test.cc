@@ -25,7 +25,9 @@ namespace kytestore::kitecache {
 struct BucketStoreTest {
   static engine::DB& Native(BucketStore& store) { return *store.db_; }
   // Reopen a copy containing only the native files that the remote directory carries.
-  static void CopyFiles(BucketStore& from, BucketStore& to, bool data_only, std::string_view corrupt_value) {
+  static FileDirectory CopyFiles(BucketStore& from, BucketStore& to, bool data_only, std::string_view corrupt_value,
+                                 bool append = false) {
+    FileDirectory directory;
     assert(from.Flush().ok() && to.Prepare().ok());
     bool injected = false;
     auto& native = Native(from);
@@ -38,7 +40,7 @@ struct BucketStoreTest {
       if (data_only && file.directory == kPolicyPath) continue;
       const auto dest = file.directory + "/" + file.relative_filename;
       if (file.file_type == engine::kCurrentFile) {
-        assert(engine::WriteStringToFile(to.env_.get(), file.replacement_contents, dest).ok());
+        if (!append) assert(engine::WriteStringToFile(to.env_.get(), file.replacement_contents, dest).ok());
       } else if (file.file_type == engine::kTableFile || file.file_type == engine::kBlobFile ||
                  file.file_type == engine::kDescriptorFile) {
         std::string contents;
@@ -46,6 +48,12 @@ struct BucketStoreTest {
             engine::ReadFileToString(from.env_.get(), file.directory + "/" + file.relative_filename, &contents).ok());
         assert(contents.size() >= file.size);
         contents.resize(file.size);
+        if (file.file_type == engine::kDescriptorFile) {
+          directory.current = file.relative_filename;
+          directory.manifest = contents;
+        } else {
+          directory.entries[file.relative_filename].bytes = file.size;
+        }
         // Damage only payload bytes. File lengths, footer and directory must stay valid.
         if (!corrupt_value.empty()) {
           auto at = contents.find(corrupt_value);
@@ -55,11 +63,14 @@ struct BucketStoreTest {
             injected = true;
           }
         }
-        assert(engine::WriteStringToFile(to.env_.get(), contents, dest).ok());
+        // The sequential MANIFEST reader is already open. Only BucketStore::CatchUp can advance its EOF.
+        if (!append || !to.env_->FileExists(dest).ok())
+          assert(engine::WriteStringToFile(to.env_.get(), contents, dest).ok());
       }
     }
     assert(native.EnableFileDeletions().ok());
     assert(injected == !corrupt_value.empty());
+    return directory;
   }
   static Status Reopen(BucketStore& from, BucketStore& to, const KiteCacheOptions& local = {},
                        bool verify_inputs = false, std::string_view corrupt_value = {}) {
@@ -68,19 +79,23 @@ struct BucketStoreTest {
   }
   static Status OpenView(BucketStore& from, BucketStore& to, const BucketResources& shared,
                          std::string_view corrupt_value = {}) {
-    CopyFiles(from, to, /*data_only=*/true, corrupt_value);
-    auto s = to.OpenReadOnly(shared);
+    const auto directory = CopyFiles(from, to, /*data_only=*/true, corrupt_value);
+    auto s = to.OpenSecondary(shared, directory);
     if (s.ok()) assert(to.handles_.size() == 1);
     return s;
   }
   static Status OpenRetiredView(BucketStore& from, BucketStore& to, const BucketResources& shared) {
-    CopyFiles(from, to, /*data_only=*/true, {});
+    const auto directory = CopyFiles(from, to, /*data_only=*/true, {});
     std::vector<std::string> names;
     assert(to.env_->GetChildren(to.Path(), &names).ok());
     auto table = std::find_if(names.begin(), names.end(), [](const auto& name) { return name.ends_with(".sst"); });
     assert(table != names.end() && to.env_->DeleteFile(to.Path() + "/" + *table).ok());
-    return to.OpenReadOnly(shared);
+    return to.OpenSecondary(shared, directory);
   }
+  static void RemoveInput(BucketStore& store, const std::string& name) {
+    assert(store.env_->DeleteFile(store.Path() + "/" + name).ok());
+  }
+  static Status CatchUp(BucketStore& to, const FileDirectory& next) { return to.CatchUp(next); }
   static Status ReadView(const BucketStore& view, std::string_view key, std::string* value = nullptr) {
     return view.ReadOnly(key, value);
   }
@@ -146,7 +161,9 @@ static uint64_t NowMs() { return now_ms.load(); }
 static void TestFileDirectory() {
   using kytestore::kitecache::FileDirectory;
   FileDirectory dir, decoded;
-  dir.entries = {{"000009.sst", {1, 400}}, {"000011.sst", {2, 500, true}}, {"000012.blob", {3, 8192}}};
+  dir.entries = {{"000009.sst", {1, 400, false, {7, 8}}},
+                 {"000011.sst", {2, 500, true, {7, 9}}},
+                 {"000012.blob", {3, 8192, false, {7, 10}}}};
   dir.current = "MANIFEST-000004";
   dir.manifest = std::string("m\0n", 3);
   std::string bytes;
@@ -168,7 +185,7 @@ static void TestFileDirectory() {
   duplicate[bytes.find("000011.sst") + 10 + 7] = 1;
   assert(decoded.Decode("id/0", duplicate).code == KYTESTORE_CORRUPTION);
   for (const auto* file : {"../table.sst", "../1.blob", ".blob", "1.blob.sst", "123.db", "00.blob/"}) {
-    dir.entries.emplace(file, FileDirectory::Entry{4, 500});
+    dir.entries.emplace(file, FileDirectory::Entry{4, 500, false, {7, 11}});
     assert(dir.Encode("id/0", bytes).code == KYTESTORE_CORRUPTION);
     dir.entries.erase(file);
   }
@@ -367,6 +384,70 @@ static void TestReadOnlyViews() {
   assert(writer.Put("a", "new", 0).ok() && BucketStoreTest::OpenView(writer, replaced, shared).ok());
   assert(BucketStoreTest::ReadView(replaced, "a", &out).ok() && out == "new");
   assert(BucketStoreTest::ReadView(view, "a", &out).ok() && out == "inline");
+}
+
+static void TestSecondaryCatchUp() {
+  using kytestore::kitecache::BucketResources;
+  using kytestore::kitecache::KiteCacheOptions;
+  BucketResources shared(8u << 20);
+  KiteCacheOptions options;
+  options.l0_file_trigger = 32;
+  options.blob_threshold_bytes = 1024;
+  BucketStore writer(1u << 20, NowMs), reader(0, NowMs);
+  now_ms = 100;
+  const std::string binary("a\0", 2), separated(8192, 'z');
+  assert(writer.Open({}, false, options).ok());
+  assert(writer.Put("a", "old", 100).ok() && writer.Put(binary, separated, 0).ok());
+  // The largest key also appears in the MANIFEST. Exercise a prefix spanning several reads.
+  const std::string long_key(24u << 10, 'z');
+  assert(writer.Put(long_key, "edge", 0).ok());
+  assert(BucketStoreTest::OpenView(writer, reader, shared).ok());
+  auto& native = BucketStoreTest::Native(reader);
+  const auto before = native.GetLatestSequenceNumber();
+  assert(writer.Delete(binary).ok() && writer.Put("a", "new", 0).ok());
+  assert(writer.Put("another", separated, 50).ok());
+  auto next = BucketStoreTest::CopyFiles(writer, reader, true, {}, true);
+  std::string out;
+  assert(BucketStoreTest::ReadView(reader, "a", &out).ok() && out == "old");
+  assert(BucketStoreTest::CatchUp(reader, next).ok() && native.GetLatestSequenceNumber() > before);
+  assert(BucketStoreTest::ReadView(reader, long_key, &out).ok() && out == "edge");
+  assert(BucketStoreTest::ReadView(reader, "a", &out).ok() && out == "new");
+  assert(BucketStoreTest::ReadView(reader, binary, &out).code == KYTESTORE_NOT_FOUND && out == "new");
+  assert(BucketStoreTest::ReadView(reader, "another", &out).ok() && out == separated);
+  assert(BucketStoreTest::CatchUp(reader, next).ok());
+  now_ms = 150;
+  assert(BucketStoreTest::ReadView(reader, "another").code == KYTESTORE_NOT_FOUND);
+
+  // A reused filename with a truncated or rewritten prefix must take the independent reopen path.
+  auto wrong = next;
+  wrong.manifest.pop_back();
+  assert(BucketStoreTest::CatchUp(reader, wrong).code == KYTESTORE_CONFLICT);
+  wrong = next;
+  wrong.manifest.front() ^= 1;
+  assert(BucketStoreTest::CatchUp(reader, wrong).code == KYTESTORE_CONFLICT);
+
+  // A successful engine status alone must never confirm a partial or different publication.
+  wrong = next;
+  ++wrong.entries.begin()->second.bytes;
+  assert(BucketStoreTest::CatchUp(reader, wrong).code == KYTESTORE_IO_ERROR);
+  wrong = next;
+  wrong.entries.erase(wrong.entries.begin());
+  assert(BucketStoreTest::CatchUp(reader, wrong).code == KYTESTORE_IO_ERROR);
+  wrong = next;
+  wrong.entries["001999.sst"].bytes = 1234;
+  assert(BucketStoreTest::CatchUp(reader, wrong).code == KYTESTORE_IO_ERROR);
+
+  // Lose a real incoming SST while the previous version is still readable. A partial recovery
+  // must fail the refresh even if RocksDB can serve the older value from a different SST.
+  assert(writer.Put("a", "latest", 0).ok());
+  auto advanced = BucketStoreTest::CopyFiles(writer, reader, true, {}, true);
+  const auto incoming = std::find_if(advanced.entries.begin(), advanced.entries.end(), [&](const auto& entry) {
+    return entry.first.ends_with(".sst") && !next.entries.contains(entry.first);
+  });
+  assert(incoming != advanced.entries.end());
+  BucketStoreTest::RemoveInput(reader, incoming->first);
+  const auto lost = BucketStoreTest::CatchUp(reader, advanced);
+  assert(lost.code == KYTESTORE_IO_ERROR || lost.code == KYTESTORE_CORRUPTION);
 }
 
 static void TestSeparatedValues() {
@@ -1038,6 +1119,7 @@ void kytestore::kitecache::tests::BucketTests() {
   TestTtlCompaction();
   TestExpiryDuringRead();
   TestReadOnlyViews();
+  TestSecondaryCatchUp();
   TestSeparatedValues();
   TestBinarySeek();
   TestPolicyRecovery();

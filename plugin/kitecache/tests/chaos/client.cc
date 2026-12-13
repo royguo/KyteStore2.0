@@ -98,7 +98,8 @@ int main(int argc, char** argv) {
   if (mode == "clean") o.recovery_policy = RecoveryPolicy::kCleanStart;
   const std::string group = "kitecache";
   const std::string prefix = "__kitecache/descriptor/";
-  const bool bad_head = mode == "incomplete-head" || mode == "legacy-head" || mode == "invalid-layout";
+  const bool bad_head =
+      mode == "incomplete-head" || mode == "legacy-head" || mode == "legacy-files" || mode == "invalid-layout";
   if (mode == "hold-grant" || mode == "hold-published" || bad_head) {
     kytestore_lease_state_t grant{};
     assert(sdk.AcquireLease(o.namespace_id, group, 5701, mode == "hold-published" ? 15000 : 900, grant).ok());
@@ -112,8 +113,10 @@ int main(int argc, char** argv) {
       assert(sdk.CreateBlob(opts, partial).ok());
       if (bad_head) {
         if (mode != "incomplete-head") {
-          // A v5 descriptor must persist an explicit copy count, even if the creator requested defaults.
-          std::string bytes = mode == "legacy-head" ? "KiteCache/4\n" : "KiteCache/5\n";
+          // A v6 descriptor must persist an explicit copy count, even if the creator requested defaults.
+          std::string bytes = "KiteCache/6\n";
+          if (mode == "legacy-head") bytes = "KiteCache/4\n";
+          if (mode == "legacy-files") bytes = "KiteCache/5\n";
           bytes += std::to_string(o.namespace_id) + "\n1048576\n2\n128\n";
           if (mode == "invalid-layout") bytes += "1\n0\n0\n0\n0\n";
           BlobHandle writer;
@@ -377,6 +380,11 @@ int main(int argc, char** argv) {
     if (verb == "counters") {
       auto c = ShardCounters();
       std::cout << "counters " << c.grants << " " << c.renewals << " " << c.bindings << " " << c.releases << std::endl;
+      continue;
+    }
+    if (verb == "reader-io") {
+      const auto counts = ReaderCounters();
+      std::cout << "reader-io " << counts.lookups << " " << counts.stats << " " << counts.opens << std::endl;
       continue;
     }
     if (verb == "head-io") {

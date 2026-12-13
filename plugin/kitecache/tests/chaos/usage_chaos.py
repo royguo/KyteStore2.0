@@ -106,6 +106,11 @@ def exercise_large_files(start, new_namespace):
         if not copies:
             assert published[4] < 2 * published[3], published
         owner.close()
+        # Verify a writerless secondary against both 16 MiB inline values and BlobDB references.
+        reader = start(**opts, role="follower")
+        assert reader.line()[0] == "open"
+        wait_for(reader, "follower", lambda v: v[1] == 1)
+        assert reader.ask(f"bulk-get k0 {size}") == ("bulk", 0, 1)
         owner = start(**opts)
         assert owner.line()[0] == "open"
         state(owner, 0, (0,))
@@ -113,5 +118,11 @@ def exercise_large_files(start, new_namespace):
         for key in ("k0", "k4", "k8", "k9"):
             reply = owner.ask(f"bulk-get {key} {size}")
             assert reply == ("bulk", 0, 1), (threshold, key, reply)
+        assert owner.ask("del k0") == owner.ask("flush") == ("status", 0)
+        wait_for(reader, "exist k0", lambda v: v == ("exist", 0, 0))
+        assert reader.ask(f"bulk-get k9 {size}") == ("bulk", 0, 1)
+        assert reader.ask("peer-calls") == ("calls", 0)
+        reader.close()
         owner.close()
-        print(f"PASS 160 MiB automatic flush and cold reopen copies={copies or 1} threshold={threshold} bytes={published[2:]}", flush=True)
+        print(f"PASS 160 MiB automatic flush, cold reopen and secondary refresh copies={copies or 1} "
+              f"threshold={threshold} bytes={published[2:]}", flush=True)

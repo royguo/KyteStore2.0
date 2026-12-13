@@ -2,6 +2,7 @@
 
 #include <rocksdb/db.h>
 #include <rocksdb/env.h>
+#include <rocksdb/table.h>
 
 #include <atomic>
 #include <memory>
@@ -13,6 +14,7 @@
 #include "kytestore/kitecache/kitecache.h"
 
 namespace kytestore::kitecache {
+struct FileDirectory;
 Status EngineStatus(const engine::Status&);
 std::shared_ptr<engine::FileSystem> MemoryFiles();
 inline constexpr size_t kFragmentBytes = 1u << 20;
@@ -82,7 +84,10 @@ class BucketStore {
     uint64_t deadline = 0;  // Unix milliseconds, zero for permanent keys.
     uint32_t bytes = 0;     // Original key and value length combined, excluding TTL and engine overhead.
   };
-  Status OpenReadOnly(const BucketResources& shared);
+  static engine::BlockBasedTableOptions BlockTable(const BucketResources&);
+  Status OpenSecondary(const BucketResources& shared, const FileDirectory&);
+  Status CatchUp(const FileDirectory&);
+  Status VerifySecondary(const FileDirectory&) const;
   // A null value asks only for existence. Only absent or expired keys return NOT_FOUND.
   Status ReadOnly(std::string_view key, std::string* value) const;
   Status Match(std::string_view row, std::string_view target, size_t key_size, uint64_t& deadline) const;

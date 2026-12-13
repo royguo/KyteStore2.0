@@ -146,6 +146,53 @@ def exercise_publication(start, ns):
     print("PASS manual publication, parallel followers and opt-in fallback, read-only TTL, deletion and OpenMetrics", flush=True)
 
 
+def exercise_secondary(start, ns):
+    # Stay below the L0 trigger. Each explicit flush adds exactly one Data SST and one Policy SST.
+    writer = member(start, ns, "writer")
+    for i in range(4):
+        assert writer.ask(f"put k{i} {i + 10}") == writer.ask("flush") == OK
+    reader = member(start, ns, "follower")
+    visible(reader, "k0", ("get", 0, 10))
+    before = reader.ask("reader-io")
+    assert writer.ask("put k4 14") == writer.ask("flush") == OK
+    visible(reader, "k4", ("get", 0, 14), MISS)
+    # The sole Stat belongs to the new directory. Open only that directory and the added Data SST.
+    after = reader.ask("reader-io")
+    assert tuple(b - a for a, b in zip(before[1:], after[1:])) == (0, 1, 2), (before, after)
+    for i in range(5):
+        assert reader.ask(f"get k{i}") == ("get", 0, i + 10)
+    assert reader.ask("reader-io") == after
+
+    # Secondary verifies the new BlobDB file during catch-up. Neither Exist nor the first cold Get
+    # should open another handle or perform name/length lookups on the application thread.
+    assert writer.ask("sample-put big 19 65536") == ("sample", 0, 19, 1)
+    assert writer.ask("flush") == OK
+    wait_for(reader, "exist big", lambda v: v == ("exist", 0, 1))
+    bound = reader.ask("reader-io")
+    assert tuple(b - a for a, b in zip(after[1:], bound[1:])) == (0, 1, 3), (after, bound)
+    assert reader.ask("sample-get big 65536") == ("sample", 0, 19, 1)
+    assert reader.ask("reader-io") == bound
+    assert reader.ask("follower")[5:] == (0, 0)
+
+    # Keep the same reader across a writer restart, then deliberately reuse native file numbers.
+    writer.close()
+    writer = member(start, ns, "writer")
+    assert writer.ask("del k0") == writer.ask("put k4 77") == writer.ask("flush") == OK
+    visible(reader, "k4", ("get", 0, 77), ("get", 0, 14))
+    assert reader.ask("get k0") == MISS
+    assert reader.ask("sample-get big 65536") == ("sample", 0, 19, 1)
+    writer.close()
+    writer = member(start, ns, "writer", mode="clean")
+    visible(reader, "k4", MISS, ("get", 0, 77))
+    assert writer.ask("put k4 88") == writer.ask("flush") == OK
+    visible(reader, "k4", ("get", 0, 88), MISS)
+    assert reader.ask("get k1") == reader.ask("get big") == MISS
+    assert reader.ask("peer-calls") == ("calls", 0)
+    reader.close()
+    writer.close()
+    print("PASS secondary incremental open, BlobDB handle reuse, writer restart and clean start", flush=True)
+
+
 def exercise_lru(start, ns):
     writer = member(start, ns, "writer", cap=8)
     assert writer.ask("put a 11") == writer.ask("put b 22") == writer.ask("flush") == OK
@@ -263,6 +310,7 @@ def exercise_reader_limit(start, ns):
 def exercise_followers(start, new_namespace, cluster):
     exercise_reader_limit(start, new_namespace())
     exercise_publication(start, new_namespace())
+    exercise_secondary(start, new_namespace())
     exercise_lru(start, new_namespace())
     exercise_refresh(start, new_namespace(), cluster)
     ns = new_namespace()

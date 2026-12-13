@@ -15,10 +15,14 @@ class BlobFileSystem;
 // Each live SST or BlobDB value file has one immutable Blob binding. The MANIFEST bytes are stored inline.
 struct FileDirectory {
   struct Entry {
-    bool operator==(const Entry&) const = default;
+    bool operator==(const Entry& rhs) const {
+      return token == rhs.token && bytes == rhs.bytes && policy == rhs.policy && id.high == rhs.id.high &&
+             id.low == rhs.id.low;
+    }
     uint64_t token = 0;   // Random immutable object name within this bucket, unrelated to the access order.
     uint64_t bytes = 0;   // Native file size before any EC stripe padding.
     bool policy = false;  // Policy CF table on the fixed three-replica layout. Never set on a value file.
+    BlobId id{};          // Immutable Blob for this exact output. A restarted writer may reuse a RocksDB file number.
   };
   std::map<std::string, Entry> entries;  // Native .sst or .blob basename to its remote file.
   std::string current;                   // Native MANIFEST basename without the newline in CURRENT.
@@ -45,7 +49,8 @@ class RemoteFiles {
   uint32_t BucketId() const { return bucket_; }
   FailedRead LastFailure() const;
   Status Prepare(BucketStore& store, BlobId head = {}, const FailedRead& check = {});
-  Status PrepareReadOnly(BucketStore& store, BlobId head);
+  Status ReadPublished(BlobId head, FileDirectory&) const;
+  Status BindSecondary(BucketStore&, const FileDirectory&);
   Status Publish(BucketStore& store, Ownership& ownership, bool replace = false);
   NamespaceUsage Usage() const;
   bool Retired() const;
@@ -55,8 +60,7 @@ class RemoteFiles {
   Status ConfirmEmpty() const;
 
  private:
-  enum class Mode { kWriter, kReadOnly };
-  Status Restore(BucketStore&, BlobId, const FailedRead&, Mode);
+  static Status WriteControlFiles(BucketStore&, const FileDirectory&);
   Status ReadDirectory(BlobId head, FileDirectory& files, uint64_t& bytes) const;
   Status Measure(const FileDirectory&, uint64_t directory_bytes, NamespaceUsage&) const;
   void Install(FileDirectory&, NamespaceUsage);

@@ -12,6 +12,12 @@ struct ForegroundIo {
   uint64_t lists = 0;        // RS membership and assignment queries from this thread.
 };
 ForegroundIo TakeForegroundIo();
+struct ReaderIo {
+  uint64_t lookups;  // Name resolutions across all threads since process start.
+  uint64_t stats;    // Blob length requests, including directory metadata.
+  uint64_t opens;    // Read-only Blob opens, including each fetched directory.
+};
+ReaderIo ReaderCounters();
 struct Transfers {
   uint64_t read_bytes;  // PRead request bytes across all threads, including recovery and engine jobs.
   uint64_t appends;     // Append calls across all threads.

@@ -54,10 +54,10 @@ struct HouseCleanerStats {
 // Opting in makes this SDK a read-only RS member. It can never take a writer grant.
 // Refresh age is measured from the last confirmed head lookup, not from the user's last Put.
 struct FollowerOptions {
-  uint32_t refresh_interval_ms = 1000;  // Period between background checks of opened buckets, at least 1 ms.
+  uint32_t refresh_interval_ms = 1000;  // Period between background head checks and secondary catch-ups.
   uint32_t max_staleness_ms = 5000;     // Fail closed after this long without confirmation, at least one interval.
   // Positive per-reader startup limit for all buckets assigned to shard_ids, including empty ones.
-  // Initialize rejects a larger assignment. An active reader keeps all assigned buckets.
+  // Each published bucket keeps a RocksDB secondary with its own internal reclamation thread.
   uint32_t max_open_buckets = 64;
   bool fallback_to_writer = false;  // On view failure only, allow a peer read that may see unpublished data.
 };
@@ -65,9 +65,9 @@ struct FollowerOptions {
 struct FollowerStats {
   uint64_t views = 0;                // Confirmed buckets, including empty ones. Zero before the first refresh.
   uint64_t oldest_check_age_ms = 0;  // Oldest last-confirmed head lookup, zero when there are no views.
-  uint64_t changed = 0;              // Opened snapshots, including the first observation of an empty slot.
+  uint64_t changed = 0;              // Confirmed head changes, including the first observation of each slot.
   uint64_t unchanged = 0;            // Head checks that reused the same local snapshot.
-  uint64_t errors = 0;               // Failed checks or opens, counted per bucket.
+  uint64_t errors = 0;               // Failed head checks, opens or catch-ups, counted per bucket.
   uint64_t fallbacks = 0;            // Requests sent to writer routing after a local failure.
 };
 
@@ -174,7 +174,8 @@ class KiteCache {
   // Owner calls check the local grant. Cold reads fetch remote blocks. A successful mutation can be lost before Flush.
   // Followers check TTL locally and leave writer LRU order unchanged. Until refresh, reads can return
   // an older published value.
-  // With no usable snapshot and no fallback, a follower reports UNAVAILABLE.
+  // Without fallback, expect UNAVAILABLE before the first confirmation and BUSY while the secondary
+  // applies a new MANIFEST. Neither Get nor Exist initiates a refresh.
   // Nonlocal reads rotate among the registered writer and serving followers. Mutations go to the writer only.
   // Each request has a one-hop budget. Stale routes and expired grants can return BUSY, CONFLICT
   // or UNAVAILABLE. A lost mutation reply returns OUTCOME_UNKNOWN and is never replayed.
