@@ -70,18 +70,19 @@ def verify_directory_refresh(browser, origin, errors):
         route.fulfill(response=fetched, json=view)
 
     pattern = "**/api/v1/cluster?*"
-    page.route(pattern, reorder)
+    # Only intercept the single directory tick. The next navigation loads
+    # a summary of its own and must not race a second intercepted request.
+    page.route(pattern, reorder, times=1)
     page.clock.fast_forward(11000)
     first = rows.first.locator("a").first
     expect(first).to_have_attribute("title", key)
     expect(first).to_be_focused()
     page.keyboard.press("Enter")
     expect(page.locator("#detail-key")).to_have_text(key)
-    page.unroute(pattern)
     page.goto(origin + "/?page=topology&view=disks")
     expect(rows).to_have_count(2)
     second.focus()
-    page.route(pattern, remove)
+    page.route(pattern, remove, times=1)
     page.clock.fast_forward(11000)
     expect(rows).to_have_count(1)
     expect(page.locator("#selection-lost")).to_be_visible()
@@ -116,12 +117,11 @@ def verify_manual_snapshots(browser, origin, disk, monitoring, errors):
         expect(source).to_contain_text("Manual snapshot received")
         expect(body).not_to_be_empty()
         count = len(requests)
-        page.route(pattern, expire)
+        page.route(pattern, expire, times=1)
         page.clock.fast_forward(11000)
         expect(source).to_contain_text("lease expired")
         expect(body).to_be_empty()
         assert len(requests) == count, "directory refresh reloaded a manual snapshot"
-        page.unroute(pattern)
         page.keyboard.press("r")
         expect(source).to_contain_text(boot)
         expect(body).not_to_be_empty()
