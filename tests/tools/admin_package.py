@@ -62,6 +62,22 @@ def verify(source):
             closed.bind(("127.0.0.1", 0))
             invalid = uri.replace("5432", str(closed.getsockname()[1]))
             assert "catalog unavailable" in check_deploy("--rs", "rs-a:9700", "--listen", listen, "--pg", invalid)
+        # Pause the deployment at PostgreSQL preflight, after the shell
+        # has exec'd the long-lived server, then reject the connection.
+        with socket.socket() as pg:
+            pg.bind(("127.0.0.1", 0))
+            pg.listen()
+            pg.settimeout(8)
+            dsn = uri.replace("5432", str(pg.getsockname()[1]))
+            for option in (["--pg", dsn], ["--pg=" + dsn]):
+                command = [home / "deploy.sh", "--rs", "rs-a:9700", "--listen", listen, *option]
+                with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+                    conn, _ = pg.accept()
+                    with conn:
+                        argv = Path(f"/proc/{child.pid}/cmdline").read_bytes()
+                    output, _ = child.communicate(timeout=8)
+                    assert child.returncode and cfg.read_bytes() == previous
+                    assert password.encode() not in argv + output, "credential retained by the server command"
         # Offline configuration can target a different machine with the full bundle.
         subprocess.run([home / "deploy.sh", "--rs", "rs-a:9700,rs-b:9700", "--listen", listen,
                         "--configure-only", "--monitoring"],

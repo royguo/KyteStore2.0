@@ -10,6 +10,9 @@ while (($#)); do
   case $1 in
     --config) config=${2:?missing config path}; shift 2 ;;
     --state) state=${2:?missing state directory}; shift 2 ;;
+    # The console stays in the foreground. Keep the URI out of its argv.
+    --pg|-pg) export KYTE_ADMIN_PG=${2:?missing PostgreSQL URI}; shift 2 ;;
+    --pg=*|-pg=*) export KYTE_ADMIN_PG=${1#*=}; shift ;;
     --configure-only) configure_only=true; shift ;;
     --help|-h) echo 'Usage: ./deploy.sh [--config PATH] [--state DIR] [--configure-only] [configure options]'
       "$tool" configure --help; exit ;;

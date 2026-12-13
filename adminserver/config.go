@@ -107,6 +107,9 @@ func configure(args []string, in io.Reader, out io.Writer) error {
 	if fs.NArg() != 0 {
 		return errors.New("unexpected configure argument")
 	}
+	if *start && c.Postgres != "" {
+		return errors.New("use KYTE_ADMIN_PG or deploy.sh to keep credentials out of the running process arguments")
+	}
 	if c.Postgres == "" {
 		c.Postgres = os.Getenv("KYTE_ADMIN_PG")
 	}

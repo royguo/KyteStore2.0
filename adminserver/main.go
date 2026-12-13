@@ -93,6 +93,10 @@ func serve(args []string) error {
 // A live deployment keeps the listener open from preflight through Serve.
 // A restart reads an existing config and can tolerate an unavailable catalog.
 func runConsole(c Config, state string, save func() error) error {
+	// Neither monitoring child needs the deployment environment variable.
+	if err := os.Unsetenv("KYTE_ADMIN_PG"); err != nil {
+		return err
+	}
 	db, e := sql.Open("postgres", c.Postgres)
 	if e != nil {
 		return errors.New("invalid PostgreSQL settings")
