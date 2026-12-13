@@ -83,10 +83,10 @@ bash scripts/ci/build-linux.sh bundle "$deps" "$PWD/build-release-$runtime" "$PW
 
 Add `--bindings=java` with a Linux JDK 17 or later to include Java in the SDK archive. The flag accepts a comma-separated list of implemented languages. Java is currently available. Selecting Python, including `--bindings=java,python`, reports an error before CMake starts. Unknown names also fail before building. Omitting the flag builds the C and C++ SDK without requiring a JDK. [Java SDK guide](../guides/java-sdk.md)
 
-| Distribution | Release archive for v2.1.0 on x86-64 | Installed contents |
+| Distribution | Release archive for v2.2.0 on x86-64 | Installed contents |
 | --- | --- | --- |
-| Server | `output/release/server/kytestore-server-rel-v2.1.0-x86_64-libcxx.tar.gz` | `bin/` with CS, MS and RS, `libs/` with their runtime dependencies, `tools/` with native workloads in `tools/bench_tool/`, the agent guide in `aiops/skills.md`, the architecture overview in `README.md` and the `docs/` and `releases/` directories |
-| SDK | `output/release/sdk/kytestore-sdk-rel-v2.1.0-x86_64-libcxx.tar.gz` | Public C and C++ Blob headers under `include/`, SDK runtime under `libs/`, the CMake package under `share/KyteStoreClient/cmake/`, examples and notices. With Java selected, `bindings/java/` contains the JAR, POM, guide and example, and `libs/libkytestore_java.so` provides JNI. |
+| Server | `output/release/server/kytestore-server-rel-v2.2.0-x86_64-libcxx.tar.gz` | `bin/` with CS, MS and RS, `libs/` with their runtime dependencies, `tools/` with native workloads in `tools/bench_tool/`, the agent guide in `aiops/skills.md`, the architecture overview in `README.md` and the `docs/` and `releases/` directories |
+| SDK | `output/release/sdk/kytestore-sdk-rel-v2.2.0-x86_64-libcxx.tar.gz` | Public C and C++ Blob headers under `include/`, SDK runtime under `libs/`, the CMake package under `share/KyteStoreClient/cmake/`, examples and notices. With Java selected, `bindings/java/` contains the JAR, POM, guide and example, and `libs/libkytestore_java.so` provides JNI. |
 
 For `libstdcxx`, both filenames end in `-libstdcxx.tar.gz`. The output profile points to the latest successful pair. Choose a second `--output` directory to keep both variants directly accessible. Debug uses `output/debug/{server,sdk}/`, the `dbg` filename marker and retains debug symbols. Each build stages and checks both packages before switching the profile to the new pair. Each role directory also contains its unpacked files. The adjacent `.tar.gz.sha256` verifies the transfer. Inside each archive, `SHA256SUMS` covers its files and `manifest.json` records the release, role, C++ runtime and source revision. Service binaries accept `--version`. The SDK exposes `KYTESTORE_VERSION_STRING` in `<kytestore/version.h>`. Library SONAMEs and protocol versions follow their own ABI rules.
 
@@ -95,7 +95,7 @@ For `libstdcxx`, both filenames end in `-libstdcxx.tar.gz`. The output profile p
 Download the archive and its adjacent checksum to the same directory. To install the libc++ SDK into a user-owned prefix, run
 
 ```sh
-name=kytestore-sdk-rel-v2.1.0-x86_64-libcxx
+name=kytestore-sdk-rel-v2.2.0-x86_64-libcxx
 sha256sum -c "$name.tar.gz.sha256"
 tar -xzf "$name.tar.gz"
 "$name/install.sh" --check

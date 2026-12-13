@@ -5,7 +5,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR
    AND "$ENV{CC}" STREQUAL "" AND "$ENV{CXX}" STREQUAL "")
   set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ClangLibcxx.cmake" CACHE FILEPATH "KyteStore native toolchain")
 endif()
-project(KyteStore2 VERSION 2.1.0 LANGUAGES C CXX)
+project(KyteStore2 VERSION 2.2.0 LANGUAGES C CXX)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   set(kyte_default_stdlib libstdcxx)
 else()
