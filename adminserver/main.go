@@ -152,7 +152,8 @@ func runConsole(c Config, state string, save func() error) error {
 		wg.Add(1)
 		go func() { defer wg.Done(); console.collectPerformance(ctx) }()
 	}
-	wg.Add(2)
+	wg.Add(3)
+	go func() { defer wg.Done(); console.runSampler(ctx) }()
 	go func() { defer wg.Done(); console.expireViews(ctx) }()
 	go func() { defer wg.Done(); console.run(ctx) }()
 	server := &http.Server{Handler: console.handler(), ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}

@@ -61,7 +61,7 @@ def verify_console(path, binary, root, rpc_port, disks, ids, until, chunk_demo):
            ":" + os.environ["KYTE_PG_PORT"] + "/" + os.environ["KYTE_PG_DATABASE"] + "?sslmode=disable")
     config = path / "admin.json"
     args = ["--rs", f"127.0.0.1:{free_port()},127.0.0.1:{rpc_port}", "--listen", f"127.0.0.1:{port}",
-            "--config", config, "--refresh", "1"]
+            "--config", config]
     env = dict(os.environ, KYTE_ADMIN_PG=uri)
     if bundle := os.environ.get("KYTE_TEST_ADMIN_BUNDLE"):
         binary = Path(bundle) / "bin/kytestore-admin"
@@ -102,6 +102,11 @@ def verify_console(path, binary, root, rpc_port, disks, ids, until, chunk_demo):
         assert response(origin + "/api/v1/cluster?offset=-1")[0] == 400
         assert {json.loads(response(origin + "/api/v1/process/cs/" + disk + "/status")[1])["disk_id"]
                 for disk in ids} == ids
+        # The real MS and CS heartbeat every second. Even the default 30 s
+        # sampling interval must keep their short management leases reachable.
+        renewed = until(lambda: overview(lambda v: v["catalog"]["at"] != view["catalog"]["at"]), 8)
+        assert renewed["live"] and renewed["counts"]["sampled_disks"] == 2
+        assert len(json.loads(response(origin + "/api/v1/prometheus/targets")[1])) == 4
         source = origin + f"/api/v1/process/rs/127.0.0.1:{rpc_port}"
         assert "cluster-id" in response(source + "/config")[1]
         assert "kytestore_rootserver_ready" in response(source + "/metrics")[1]

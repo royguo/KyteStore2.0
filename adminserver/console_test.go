@@ -270,7 +270,8 @@ func TestSamplingUsesTheOwnerClockAndCoverage(t *testing.T) {
 	for _, fresh := range []bool{false, true} {
 		server := sample(fresh)
 		target := Target{Role: "cs", Node: boot, Disk: boot, Route: strings.TrimPrefix(server.URL, "http://") + "/" + boot, Expires: time.Now().Add(time.Minute)}
-		rows := c.collect(context.Background(), Catalog{Targets: []Target{target}})
+		c.install(Catalog{Cluster: "7", At: time.Now(), Targets: []Target{target}}, true)
+		rows := c.collect(context.Background(), c.catalog, c.samples)
 		if _, ok := rows[target.key()]; ok != fresh {
 			t.Fatalf("owner freshness=%t, sampled=%t", fresh, ok)
 		}
@@ -278,12 +279,12 @@ func TestSamplingUsesTheOwnerClockAndCoverage(t *testing.T) {
 			last := rows[target.key()]
 			last.received = time.Now().Add(-time.Hour)
 			c.samples = map[string]Sample{target.key(): last}
-			repeated := c.collect(context.Background(), Catalog{Targets: []Target{target}})[target.key()]
+			repeated := c.collect(context.Background(), c.catalog, c.samples)[target.key()]
 			if repeated.At != last.At || repeated.freshCapacity(time.Now(), c.freshnessWindow()) {
 				t.Fatal("re-reading the same stalled owner sample renewed its capacity coverage")
 			}
 			ownerTime.Store(2)
-			next := c.collect(context.Background(), Catalog{Targets: []Target{target}})[target.key()]
+			next := c.collect(context.Background(), c.catalog, c.samples)[target.key()]
 			if !next.freshCapacity(time.Now(), c.freshnessWindow()) {
 				t.Fatal("an advanced owner timestamp did not restore capacity coverage")
 			}

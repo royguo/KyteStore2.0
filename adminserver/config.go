@@ -19,7 +19,7 @@ type Config struct {
 	Roots      []string `json:"rootservers"`          // Operator-supplied RPC seeds in failover order.
 	Postgres   string   `json:"postgres"`             // PostgreSQL URI for this console's catalog.
 	Listen     string   `json:"listen"`               // Management HTTP bind address.
-	Refresh    int      `json:"refresh_seconds"`      // Seconds between complete discovery and sampling rounds.
+	Refresh    int      `json:"refresh_seconds"`      // Seconds between sampling rounds and maximum discovery delay.
 	Workers    int      `json:"sample_workers"`       // Concurrent process status requests per round.
 	Monitoring bool     `json:"monitoring"`           // Launch the packaged Prometheus and Grafana processes.
 	PublicURL  string   `json:"public_url,omitempty"` // External origin used for Grafana links.
@@ -93,7 +93,7 @@ func configure(args []string, in io.Reader, out io.Writer) error {
 	fs.StringVar(&c.Postgres, "pg", "", "PostgreSQL URI (or KYTE_ADMIN_PG)")
 	fs.StringVar(&c.Listen, "listen", c.Listen, "management HTTP address")
 	fs.StringVar(&c.PublicURL, "public-url", "", "external console origin")
-	fs.IntVar(&c.Refresh, "refresh", c.Refresh, "seconds between discovery rounds")
+	fs.IntVar(&c.Refresh, "refresh", c.Refresh, "sampling interval and maximum discovery delay in seconds")
 	fs.IntVar(&c.Workers, "workers", c.Workers, "number of background status collectors")
 	fs.IntVar(&c.PromPort, "prometheus-port", c.PromPort, "internal Prometheus port")
 	fs.IntVar(&c.GrafPort, "grafana-port", c.GrafPort, "internal Grafana port")
