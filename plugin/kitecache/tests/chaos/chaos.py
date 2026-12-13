@@ -1,6 +1,7 @@
 """Exercise independent KiteCache SDK processes on a disposable RS, MS and four real ChunkServers."""
 import argparse
 from contextlib import ExitStack
+from http.client import HTTPConnection
 from pathlib import Path
 from itertools import count
 import selectors
@@ -48,6 +49,34 @@ class Child:
             self.p.stdin.write(command + "\n")
             self.p.stdin.flush()
             return self.line()
+
+    def metrics(self, labels):
+        name, port = self.ask("metrics")
+        assert name == "metrics" and port
+        conn = HTTPConnection("127.0.0.1", port, timeout=4)
+        try:
+            conn.request("GET", "/metrics")
+            response = conn.getresponse()
+            assert response.status == 200, response.status
+            assert response.headers.get_content_type() == "application/openmetrics-text"
+            assert response.headers.get_param("version") == "1.0.0"
+            text = response.read().decode()
+        finally:
+            conn.close()
+        prefix = "kytestore_kitecache_"
+        assert text.endswith("# EOF\n") and f"# TYPE {prefix}request_duration_seconds histogram\n" in text
+        samples = {}
+        for line in text.splitlines():
+            if line.startswith("#"):
+                continue
+            series, value = line.rsplit(" ", 1)
+            assert series.startswith(prefix) and series not in samples, line
+            samples[series] = value
+
+        def count(metric, extra=""):
+            return int(samples[f"{prefix}{metric}{{{labels}{extra}}}"])
+
+        return count
 
     def close(self):
         if self.p.poll() is None:

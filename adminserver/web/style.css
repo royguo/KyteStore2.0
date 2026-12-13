@@ -160,6 +160,21 @@ kbd { border: 1px solid var(--rule); padding: .13rem .56rem; margin-right: .45re
 .cards strong { margin-bottom: .3rem; }
 .heading p { margin: .45rem 0 0; }
 .panel { margin-top: .8rem; }
+#shard-id { width: 8rem; }
+.shard-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .55rem 2rem;
+  color: var(--muted);
+  padding: .75rem .45rem;
+  border-top: 1px solid var(--line);
+}
+.shard-totals strong { margin-left: .3rem; }
+#shard-warning, #shard-empty { padding-inline: .45rem; }
+#shard-rows td { padding-block: .62rem; }
+.shard-list { max-width: 27rem; white-space: normal; overflow-wrap: anywhere; }
+.shard-list a { display: block; }
+.shard-list details { border: 0; padding: 0; max-height: 10rem; overflow: auto; }
 details { padding: .8rem 0; border-top: 1px solid var(--line); }
 details li { margin-bottom: .6rem; }
 summary { color: var(--accent); }

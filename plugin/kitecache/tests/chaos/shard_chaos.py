@@ -83,7 +83,14 @@ def exercise_shards(start, new_namespace):
     partial = start(ns=ns, shards=2, buckets=8, cap=16 << 20, ids=[1, 0], mode="busy-second")
     assert partial.line() == ("error", 8)
     partial.close()
+    def check_grants(child, active):
+        count = child.metrics(f'namespace_id="{ns}",sdk_id="{child.sdk_id}",shard_id="0"')
+        assert count("shard_count") == count("assigned_shards") == 2
+        assert count("bucket_count") == 8 and count("shard_assignment", ',shard_ids="0-1"') == 2
+        assert count("active_writer") == active and count("owned_buckets") == 8 * active
+
     owner = member(ns, ids=[0, 1])
+    check_grants(owner, True)
     state(owner, 0, tuple(range(8)))
     assert owner.ask("roles") == ("roles", 2, 0, 1, 2, 0, 1)
     keys = [key_for(i, 8) for i in (0, 1)]
@@ -97,6 +104,7 @@ def exercise_shards(start, new_namespace):
     wait_for(reader, "owner 0", lambda r: r == ("owner", 0, owner.sdk_id))
     assert owner.ask("fault revoke-zero") == ("armed", 1)
     wait_for(owner, "roles", lambda r: r == ("roles", 2, 0, 1, 0))
+    check_grants(owner, False)
     counters = owner.ask("counters")
     assert counters[1] == 2 and counters[2] > 0
     for key in keys:

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -74,6 +75,7 @@ func TestKiteCachePageWithoutMonitoring(t *testing.T) {
 		"/plugins/kitecache":     "plugin-targets --plugin kitecache",
 		"/kitecache.js":          "/api/v1/plugins/kitecache",
 		"/kitecache_metrics.mjs": "export function parseSamples",
+		"/kitecache_shards.mjs":  "export function shardCoverage",
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
@@ -140,5 +142,45 @@ func TestKiteCacheSamples(t *testing.T) {
 				t.Fatal("unexpected Prometheus response accepted", resp.Code)
 			}
 		})
+	}
+}
+
+// Down endpoints can supply the last immutable namespace size, never a stale assignment or grant.
+func TestKiteCacheCoverageQuery(t *testing.T) {
+	tool, err := exec.LookPath("promtool")
+	if err != nil {
+		t.Skip("promtool is required to verify the live PromQL query")
+	}
+	spec := fmt.Sprintf(`evaluation_interval: 15s
+tests:
+- interval: 15s
+  input_series:
+  - series: 'up{instance="app",job="kytestore-plugin",kyte_plugin="kitecache"}'
+    values: '1 0 0'
+  - series: 'kytestore_kitecache_shard_count{instance="app",job="kytestore-plugin",kyte_plugin="kitecache",namespace_id="7",shard_id="0",sdk_id="2"}'
+    values: '8 stale _'
+  - series: 'kytestore_kitecache_shard_assignment{instance="app",job="kytestore-plugin",kyte_plugin="kitecache",namespace_id="7",shard_id="0",sdk_id="2",shard_ids="0-2,4"}'
+    values: '4 stale _'
+  - series: 'kytestore_kitecache_active_writer{instance="app",job="kytestore-plugin",kyte_plugin="kitecache",namespace_id="7",shard_id="0",sdk_id="2"}'
+    values: '1 stale _'
+  promql_expr_test:
+  - expr: 'count(%s)'
+    eval_time: 0s
+    exp_samples:
+    - {labels: '{}', value: 4}
+  - expr: '%s'
+    eval_time: 30s
+    exp_samples:
+    - labels: 'up{instance="app",job="kytestore-plugin",kyte_plugin="kitecache"}'
+      value: 0
+    - labels: 'kytestore_kitecache_shard_count{instance="app",job="kytestore-plugin",kyte_plugin="kitecache",namespace_id="7",shard_id="0",sdk_id="2"}'
+      value: 8
+`, kiteCacheQuery, kiteCacheQuery)
+	path := filepath.Join(t.TempDir(), "coverage.yml")
+	if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(tool, "test", "rules", path).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
 	}
 }

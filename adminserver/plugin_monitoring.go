@@ -12,10 +12,14 @@ import (
 // reach application scrape endpoints.
 const kiteCacheLabels = `job="kytestore-plugin",kyte_plugin="kitecache"`
 const kiteCacheQuery = `{` + kiteCacheLabels + `,__name__=~"up|kytestore_kitecache_(` +
-	`active_writer|owned_buckets|read_only|follower|follower_views|follower_oldest_check_age_seconds|` +
+	`shard_count|bucket_count|assigned_shards|shard_assignment|active_writer|owned_buckets|read_only|follower|follower_views|follower_oldest_check_age_seconds|` +
 	`follower_fallbacks_total|grant_losses_total|expired_keys_total|evicted_keys_total|cleaner_unlinked_total|cleaner_failures_total)"}` +
 	` or kytestore_kitecache_requests_total{` + kiteCacheLabels + `,op="get",result=~"ok|miss"}` +
-	` or kytestore_kitecache_requests_total{` + kiteCacheLabels + `,result="error"}`
+	` or kytestore_kitecache_requests_total{` + kiteCacheLabels + `,result="error"}` +
+	// Keep only the immutable size for a recently lost target. An old assignment or grant
+	// must never be used to count writers, even if every application has disappeared.
+	` or (last_over_time(kytestore_kitecache_shard_count{` + kiteCacheLabels + `}[15m])` +
+	` and on(instance) (up{` + kiteCacheLabels + `} == 0))`
 
 func (c *Console) kiteCacheSamples(w http.ResponseWriter, r *http.Request) {
 	select {

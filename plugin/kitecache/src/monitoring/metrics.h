@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <span>
 #include <string>
 
 #include "kytestore/kitecache/kitecache.h"
@@ -16,11 +17,14 @@ class Metrics {
  public:
   using Clock = std::chrono::steady_clock;
   struct Gauges {
-    bool active_writer = false;        // The shard currently serves under a live writer grant.
-    uint64_t owned_buckets = 0;        // Number installed under that grant, ignored without a live grant.
-    bool follower = false;             // Opened as a read-only follower.
-    uint64_t follower_views = 0;       // Local snapshots, including confirmed empty heads.
-    uint64_t oldest_check_age_ms = 0;  // Age of the oldest local check in ms. Ignored without views.
+    bool active_writer = false;             // All of this SDK's writer grants are live together.
+    uint64_t owned_buckets = 0;             // Number installed across the grants, zero for inactive writers.
+    bool follower = false;                  // Opened as a read-only follower.
+    uint64_t follower_views = 0;            // Local snapshots, including confirmed empty heads.
+    uint64_t oldest_check_age_ms = 0;       // Age of the oldest local check in ms. Ignored without views.
+    uint16_t shard_count = 0;               // Total shards configured for the namespace.
+    uint32_t bucket_count = 0;              // Total buckets striped across the namespace's shards.
+    std::span<const uint16_t> shard_ids{};  // Sorted, distinct configured IDs, borrowed for this scrape only.
   };
 
   enum class Event : uint8_t {
@@ -81,7 +85,7 @@ class Metrics {
   Counter losses_{0};                             // Involuntary losses of previously installed grants.
   uint16_t ns_ = 0;                               // Business namespace from the open configuration.
   uint64_t sdk_ = 0;                              // Peer ID assigned at registration.
-  uint16_t shard_ = 0;                            // Shard assigned at registration.
+  uint16_t shard_ = 0;                            // First configured ID, retained as the process series label.
   std::FILE* const log_;                          // Borrowed stream for events, null disables emission.
   std::array<Counter, kEvents> next_log_{};       // Earliest steady-clock millisecond per throttled event.
 };

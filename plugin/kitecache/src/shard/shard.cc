@@ -65,6 +65,10 @@ void Shard::Stop() {
 
 Status Shard::Describe(std::string& out) const {
   Metrics::Gauges gauges;
+  // Placement survives grant loss. Borrow the immutable IDs without copying buckets or consulting RS or MS.
+  gauges.shard_count = options_.shard_count;
+  gauges.bucket_count = options_.bucket_count;
+  gauges.shard_ids = roles_;
   {
     std::shared_lock lock(gate_);
     if (active_ && ownership_.AllLive()) {

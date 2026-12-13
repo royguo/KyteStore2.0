@@ -243,6 +243,10 @@ Budget for per-database memory, open file handles and one internal RocksDB recla
 
 `GetFollowerStats` and `GetMetricsText` read local state without issuing an RPC. To serve the metrics over HTTP, include `<kytestore/kitecache/metrics_endpoint.h>` and retain a `kytestore::kitecache::MetricsEndpoint` for the life of the cache. After successful initialization check the status of `endpoint.Start(cache, 0x7f000001u, 9108)`. Call `endpoint.Stop()` before `cache.Close()`. The listener is off by default. Use a private host-order IPv4 address for a remote collector. The endpoint has no TLS or authentication.
 
+The exporter reports `kytestore_kitecache_shard_count` and `kytestore_kitecache_bucket_count` for the Namespace. Each process also reports its `assigned_shards` count and `shard_assignment` samples with the same metric prefix. The `shard_ids` label lists up to 128 comma-separated IDs or inclusive ranges per sample, such as `0-2,5`. Each value counts the IDs in that sample. The complete set describes the fixed subscription. A Writer serves that set only while `active_writer` is 1. Request counters and histograms are per SDK, including on a multi-Shard Writer.
+
+Blob SDK metrics are available separately through `Sdk::GetMetricsText`, `kytestore_blob_metrics_text` or Java `BlobClient.metrics()`. An application can expose that OpenMetrics document on its own management route. The KiteCache listener and AdminServer plugin scrape job cover only the plugin.
+
 Follow [Monitor KiteCache applications](cluster-admin.md#monitor-kitecache-applications) to register the endpoints and inspect the plugin dashboard. Compare the oldest head check age with your staleness limit. Correlate refresh failures, writer changes and cleanup events with stderr logs using `namespace_id`, `shard_id` and `sdk_id`.
 
 ## Bucket storage and eviction

@@ -143,7 +143,18 @@ To withdraw all targets without restarting the console, run
 
 ### Investigate a writer outage or stale follower
 
-The `shard_id` metric label identifies the first shard registered by this SDK. A writer serves all its configured shards together. If MS rejects one grant, the writer stops serving all of them. The `shard_id` in the rejection log identifies the rejected shard and can differ from the metric label. Use [the local SDK snapshot](plugin-kitecache.md#routing-and-ownership) to inspect the full assignment.
+In **Plugins → KiteCache**, select a Namespace and check **Shard coverage**. The totals count Shard IDs. Adjacent IDs with the same Writer and Followers share one row. Enter an ID to see just that Shard and its share of the namespace's Buckets. The State filter narrows the table without changing the totals. Click an SDK to inspect its process metrics.
+
+| State | What the registered scrape targets reported |
+|---|---|
+| Active | Exactly one SDK reported live Writer grants for the Shard. |
+| No writer seen | The reporting SDKs supplied their assignments and none reported an active Writer for this Shard. Check that all application endpoints are registered before starting a replacement. |
+| Overlap | More than one SDK reported active grants. Scrapes can straddle a restart. Check the current MS grants before intervening. |
+| Unknown | Monitoring cannot confirm a Writer because a scrape or assignment is incomplete. Check the target and SDK version. |
+
+**Observed gap** measures how long this page has continuously seen the same range without a Writer. A reload, failed query or long gap between updates resets the timer. After a target goes down, Prometheus can supply the last Shard count for up to 15 minutes. Old grants and counters never contribute to live totals. Namespaces with missing or contradictory geometry are flagged and excluded.
+
+The process metric label `shard_id` and Grafana's **First shard** identify the lowest ID registered by the SDK. **Configured shards** lists every assigned ID, even on a stopped Writer. If MS rejects one grant, the Writer stops serving all of them. The rejection log identifies the failed Shard. Use [the local SDK snapshot](plugin-kitecache.md#routing-and-ownership) to compare assignments with live grants.
 
 **Targets up** covers the whole deployment. The other live cards show only online SDKs in the selected Namespace. Each SDK counts events since its cache opened. Totals can drop if an application restarts or a scrape fails. Use **KiteCache metrics** to compare rates over time.
 

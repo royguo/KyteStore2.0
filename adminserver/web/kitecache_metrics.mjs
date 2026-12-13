@@ -1,6 +1,9 @@
+import { assignment } from "./kitecache_shards.mjs";
+
 // The native exporter emits every bounded operation and result, including zeros.
 // Missing counters stay unknown so an incomplete scrape cannot inflate hit rate.
 const fields = [
+  "shard_count", "bucket_count", "assigned_shards",
   "active_writer", "read_only", "owned_buckets", "follower", "follower_views",
   "follower_oldest_check_age_seconds", "follower_fallbacks_total", "grant_losses_total",
   "expired_keys_total", "evicted_keys_total", "cleaner_unlinked_total", "cleaner_failures_total",
@@ -29,6 +32,7 @@ export function parseSamples(samples) {
     const p = rows.get(key);
     const field = m.__name__.slice("kytestore_kitecache_".length);
     if (fields.includes(field)) p[field] = n;
+    if (field === "shard_assignment") (p.blocks ??= []).push({ ids: m.shard_ids, count: n });
     if (field !== "requests_total") continue;
     if (m.op === "get" && m.result === "ok") p.hits = n;
     if (m.op === "get" && m.result === "miss") p.misses = n;
@@ -36,10 +40,15 @@ export function parseSamples(samples) {
   }
   // A down endpoint can still have older values in Prometheus's lookback window.
   const processes = [...rows.values()].filter((p) => observed.get(p.host) && Number.isFinite(p.active_writer));
-  for (const p of processes) p.role = role(p);
+  for (const p of processes) {
+    p.role = role(p);
+    p.ranges = assignment(p);
+  }
   processes.sort((a, b) => a.namespace - b.namespace || a.shard - b.shard ||
     b.active_writer - a.active_writer || a.host.localeCompare(b.host));
-  return { processes, observed };
+  const offline = [...rows.values()].filter((p) => observed.get(p.host) === false && p.shard_count)
+    .map(({ host, namespace, shard_count }) => ({ host, namespace, shard_count }));
+  return { processes, observed, offline };
 }
 
 export function summarize(processes, namespace) {

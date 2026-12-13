@@ -1,5 +1,4 @@
 """Test background published reads, writer publication and bounded staleness on real storage."""
-from http.client import HTTPConnection
 import signal
 import time
 
@@ -38,31 +37,9 @@ def visible(client, key, expected, previous=None):
 
 
 def scrape(client, role):
-    name, port = client.ask("metrics")
-    assert name == "metrics" and port
-    conn = HTTPConnection("127.0.0.1", port, timeout=4)
-    try:
-        conn.request("GET", "/metrics")
-        response = conn.getresponse()
-        assert response.status == 200, response.status
-        assert response.headers.get_content_type() == "application/openmetrics-text"
-        assert response.headers.get_param("version") == "1.0.0"
-        text = response.read().decode()
-    finally:
-        conn.close()
-    prefix = "kytestore_kitecache_"
-    assert text.endswith("# EOF\n") and f"# TYPE {prefix}request_duration_seconds histogram\n" in text
-    samples = {}
-    for line in text.splitlines():
-        if line.startswith("#"):
-            continue
-        series, value = line.rsplit(" ", 1)
-        assert series.startswith(prefix) and series not in samples, line
-        samples[series] = value
-
-    def count(metric, extra=""):
-        return int(samples[f"{prefix}{metric}{{{client.labels}{extra}}}"])
-
+    count = client.metrics(client.labels)
+    assert count("shard_count") == count("bucket_count") == count("assigned_shards") == 1
+    assert count("shard_assignment", ',shard_ids="0"') == 1
     assert count("active_writer") == count("owned_buckets") == int(role == "writer")
     assert count("follower") == count("follower_views") == int(role == "follower")
     assert count("read_only") == int(role != "writer")

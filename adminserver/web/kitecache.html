@@ -49,6 +49,45 @@
         <article><small>Remote names unlinked</small><strong id="unlinked">—</strong><span id="cleaner-failures"></span></article>
       </section>
       <small>Totals include only online SDKs in the selected namespace. Each SDK counts events since its cache opened. Get hit rate excludes errors.</small>
+      <section class="panel" aria-labelledby="coverage-title">
+        <div class="bar">
+          <h2 id="coverage-title">Shard coverage</h2>
+          <div class="filters push">
+            <label>Shard <input type="search" inputmode="numeric" id="shard-id" placeholder="Any ID" /></label>
+            <label>State
+              <select id="shard-state">
+                <option value="">All</option><option>Active</option><option>No writer seen</option>
+                <option>Overlap</option><option>Unknown</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="shard-totals" aria-live="polite">
+          <span>Active <strong id="shard-active">—</strong></span>
+          <span>No writer seen <strong id="shard-missing">—</strong></span>
+          <span>Overlap <strong id="shard-overlap">—</strong></span>
+          <span>Unknown <strong id="shard-unknown">—</strong></span>
+        </div>
+        <p id="shard-warning" class="warn" hidden></p>
+        <div class="scroll">
+          <table aria-label="Shard assignments">
+            <thead>
+              <tr>
+                <th>Namespace</th><th>Shard IDs</th><th>State</th><th>Buckets</th>
+                <th>Writer SDK · endpoint</th><th>Follower SDKs</th><th>Observed gap</th>
+              </tr>
+            </thead>
+            <tbody id="shard-rows"></tbody>
+          </table>
+        </div>
+        <p id="shard-empty">Waiting for assignment data…</p>
+        <div class="notes">
+          <small>Adjacent IDs with the same SDKs share a row. Gap time starts when this page first sees no writer.</small>
+          <div class="filters" id="shard-pages" hidden>
+            <button id="shard-prev">Previous</button><span id="shard-page"></span><button id="shard-next">Next</button>
+          </div>
+        </div>
+      </section>
       <section class="panel">
         <div class="bar">
           <h2>Application processes</h2>
@@ -57,7 +96,7 @@
           <table>
             <thead>
               <tr>
-                <th>Endpoint</th><th>Namespace</th><th>Shard / SDK</th><th>Role</th>
+                <th>Endpoint</th><th>Namespace</th><th>SDK ID</th><th>Role</th><th>Configured shards</th>
                 <th>Owned buckets</th><th>Views</th><th>Oldest check</th><th>Fallbacks</th><th>Grant losses</th>
               </tr>
             </thead>

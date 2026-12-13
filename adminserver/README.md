@@ -74,6 +74,8 @@ Open **Plugins → KiteCache** at `/plugins/kitecache`. The page shows setup ins
 
 3. Allow two 15-second intervals for discovery and scraping. Check **Targets up** and select a Namespace. **Down** means the scrape failed. **No samples** means the endpoint responded without recognizable KiteCache metrics. Select **KiteCache metrics** for the current Namespace or an endpoint in the table for that SDK. The oldest check measures time since a follower last confirmed a local view. It cannot tell how far that view trails the writer.
 
+[Shard coverage](../docs/guides/cluster-admin.md#investigate-a-writer-outage-or-stale-follower) groups adjacent IDs by Writer and Followers. Enter a Shard ID to find its SDKs and Bucket count. Check incomplete scrapes before acting on a missing Writer. The Grafana **First shard** filter selects processes by their lowest configured ID. Upgrade both the application plugin and AdminServer to display complete assignments.
+
 The live totals include online SDKs in the selected Namespace. Each SDK counts events since the cache opened. Restarting an application or losing its scrape can lower the totals. Get hit rate excludes errors. The error card breaks down failed calls by operation. **Keys removed** separates expired keys from LRU evictions. **Remote names unlinked** counts House Cleaner removals. Physical space returns asynchronously.
 
 The command atomically replaces `admin-data/plugin-targets/kitecache.json`. The `kytestore-plugin` job watches that file independently of RS discovery. It sends no credentials, follows no redirects and retains only `kytestore_kitecache_*` application metrics alongside scrape health. Only the local operator can change the list. To withdraw all targets without restarting AdminServer, run
