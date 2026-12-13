@@ -5,8 +5,8 @@ The console discovers RootServer, MetaServer and each disk's ChunkServer from a 
 ```sh
 ./build_admin_server.sh --with-monitoring
 cd output/release/adminserver
-tar -xzf kytestore-adminserver-monitoring-v2.1.0-linux-amd64.tar.gz
-cd kytestore-adminserver-monitoring-v2.1.0-linux-amd64
+tar -xzf kytestore-adminserver-monitoring-v2.2.0-linux-amd64.tar.gz
+cd kytestore-adminserver-monitoring-v2.2.0-linux-amd64
 ./deploy.sh
 ```
 
@@ -110,7 +110,7 @@ sequenceDiagram
     G->>Prom: Query the selected range and scope
 ```
 
-The inventory uses RS schema version 6 and membership protocol KRS9. Deploy matching RS, MS, CS, SDK and operator tools that speak to RS. Provision a fresh catalog for this version. For local diagnostics independent of AdminServer, see the [process dashboard guide](process-dashboard.md).
+The SQL RootServer catalog requires schema version 7. Disk membership uses protocol KRS9. Before starting RootServer on a version 6 catalog, run `schema apply` to install the plugin topology table. See the [RootServer upgrade instructions](../design/rootserver.md). Deploy matching RS, MS, CS, SDK and operator tools. For local diagnostics independent of AdminServer, see the [process dashboard guide](process-dashboard.md).
 
 ## Monitor KiteCache applications
 

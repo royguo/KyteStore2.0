@@ -158,7 +158,7 @@ Put the JAR on your application's classpath and point `java.library.path` at the
 For Maven, install the supplied JAR and POM in your local repository and depend on `io.kytestore:kytestore-blob` at the SDK version. Configure the native library path when launching the JVM.
 
 ```sh
-version=2.1.0
+version=2.2.0
 mvn install:install-file -Dfile="$sdk/bindings/java/kytestore-blob-$version.jar" \
   -DpomFile="$sdk/bindings/java/kytestore-blob-$version.pom"
 ```
