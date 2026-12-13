@@ -5,7 +5,7 @@ public final class BlobException extends RuntimeException {
     private static final long serialVersionUID = 1L;
     private final BlobStatus status;
 
-    BlobException(int code, int causeCode) { this(new BlobStatus(code, causeCode)); }
+    public BlobException(int code, int causeCode) { this(new BlobStatus(code, causeCode)); }
 
     private BlobException(BlobStatus status) {
         super(status.toString());

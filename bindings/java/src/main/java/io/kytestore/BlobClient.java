@@ -18,11 +18,34 @@ public final class BlobClient implements AutoCloseable {
         TransportProtocol(int code) { this.code = code; }
     }
 
+    /** Local SSD cache shared by this client's handles. Zero capacity disables the cache. */
+    public record ChunkCache(Path directory, long capacityBytes, int blockBytes, Policy policy) {
+        public enum Policy {
+            LRU(0);
+            final int code;
+            Policy(int code) { this.code = code; }
+        }
+        public static final ChunkCache DISABLED = new ChunkCache(Path.of(""), 0, 0, Policy.LRU);
+        public ChunkCache {
+            Objects.requireNonNull(directory);
+            Objects.requireNonNull(policy);
+            if (capacityBytes < 0 || blockBytes < 0) throw new IllegalArgumentException("Negative cache size");
+        }
+    }
+
     /** Timeouts and cooldown are milliseconds. Zero selects each native default. */
     public record Options(int requestTimeoutMs, int readSourceTimeoutMs, int readSourceCooldownMs, long maxMemoryBytes,
                           int ioThreads, int maxInflightRpcs, int readTimeoutMs, int writeTimeoutMs,
                           int connectionsPerDisk, int maxEcAppendBatchBytes, TransportProtocol transportProtocol,
-                          int rdmaMaxSge, int rdmaDirectDepth) {
+                          int rdmaMaxSge, int rdmaDirectDepth, ChunkCache chunkCache) {
+        public Options(int requestTimeoutMs, int readSourceTimeoutMs, int readSourceCooldownMs, long maxMemoryBytes,
+                       int ioThreads, int maxInflightRpcs, int readTimeoutMs, int writeTimeoutMs,
+                       int connectionsPerDisk, int maxEcAppendBatchBytes, TransportProtocol transportProtocol,
+                       int rdmaMaxSge, int rdmaDirectDepth) {
+            this(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, maxMemoryBytes, ioThreads, maxInflightRpcs,
+                 readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes, transportProtocol,
+                 rdmaMaxSge, rdmaDirectDepth, ChunkCache.DISABLED);
+        }
         public Options(int requestTimeoutMs, int readSourceTimeoutMs, int readSourceCooldownMs, long maxMemoryBytes,
                        int ioThreads, int maxInflightRpcs, int readTimeoutMs, int writeTimeoutMs,
                        int connectionsPerDisk, int maxEcAppendBatchBytes, TransportProtocol transportProtocol) {
@@ -38,17 +61,23 @@ public final class BlobClient implements AutoCloseable {
         public Options withTransportProtocol(TransportProtocol transportProtocol) {
             return new Options(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, maxMemoryBytes, ioThreads,
                                maxInflightRpcs, readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes,
-                               transportProtocol, rdmaMaxSge, rdmaDirectDepth);
+                               transportProtocol, rdmaMaxSge, rdmaDirectDepth, chunkCache);
         }
         /** Request scatter width and in-flight depth for this client. Each zero selects automatic sizing. */
         public Options withRdmaParams(int maxSge, int directDepth) {
             return new Options(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, maxMemoryBytes, ioThreads,
                                maxInflightRpcs, readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes,
-                               transportProtocol, maxSge, directDepth);
+                               transportProtocol, maxSge, directDepth, chunkCache);
+        }
+        public Options withChunkCache(ChunkCache cache) {
+            return new Options(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, maxMemoryBytes, ioThreads,
+                               maxInflightRpcs, readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes,
+                               transportProtocol, rdmaMaxSge, rdmaDirectDepth, cache);
         }
         public static final Options DEFAULT = new Options(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         public Options {
             Objects.requireNonNull(transportProtocol);
+            Objects.requireNonNull(chunkCache);
             if (requestTimeoutMs < 0 || readSourceTimeoutMs < 0 || readSourceCooldownMs < 0 || maxMemoryBytes < 0 ||
                 ioThreads < 0 || maxInflightRpcs < 0 || readTimeoutMs < 0 || writeTimeoutMs < 0 ||
                 connectionsPerDisk < 0 || maxEcAppendBatchBytes < 0 || rdmaMaxSge < 0 || rdmaDirectDepth < 0)
@@ -84,8 +113,12 @@ public final class BlobClient implements AutoCloseable {
     /** Published EOF and first retained offset are absolute byte offsets. */
     public record Stat(long capacity, long publishedEnd, long firstValidOffset, long linkCount, Protection protection,
                        int replicas, int dataUnits, int parityUnits, int stripeSize) {}
+    /** Retained logical bytes and estimated storage bytes including protection and allocation overhead. */
+    public record NamespaceUsage(long logicalBytes, long physicalBytes) {}
     public static final int DEFAULT_NAMESPACE_ID = 1;
     public record Namespace(int id, String name, String description, boolean softDeleted) {}
+    /** Registry entry preserving the exact bytes supplied by any SDK, including non-UTF-8 names. */
+    public record NamespaceBytes(int id, BlobName name, BlobName description, boolean softDeleted) {}
     public record Binding(BlobName name, BlobId id) {}
     /** Effective CS-initiated RDMA READ (Blob append) and WRITE (Blob read) settings for one disk connection. */
     public record RdmaQpInfo(int readSge, int writeSge, int readDepth, int writeDepth) {}
@@ -110,6 +143,10 @@ public final class BlobClient implements AutoCloseable {
      */
     public record UnlinkResult(BlobStatus status, long unlinked, long missing, long failed,
                                BlobName nextAfter, boolean hasMore) {}
+    /** Called synchronously after listing each nonempty page, before its first unlink. */
+    @FunctionalInterface public interface PageCheck {
+        BlobStatus check();
+    }
     public enum Mode { READ_ONLY, APPEND }
     public enum RenameMode { NO_REPLACE, REPLACE_EXISTING }
 
@@ -123,10 +160,12 @@ public final class BlobClient implements AutoCloseable {
     }
     public static BlobClient connect(String rootServerEndpoints, Options options) {
         var client = new BlobClient();
-        client.peer = Native.connectWithRdmaParams(rootServerEndpoints.getBytes(StandardCharsets.UTF_8), options.requestTimeoutMs,
+        var cache = options.chunkCache;
+        client.peer = Native.connectWithOptions(rootServerEndpoints.getBytes(StandardCharsets.UTF_8), options.requestTimeoutMs,
                 options.readSourceTimeoutMs, options.readSourceCooldownMs, options.maxMemoryBytes, options.ioThreads,
                 options.maxInflightRpcs, options.readTimeoutMs, options.writeTimeoutMs, options.connectionsPerDisk,
-                options.maxEcAppendBatchBytes, options.transportProtocol.code, options.rdmaMaxSge, options.rdmaDirectDepth);
+                options.maxEcAppendBatchBytes, options.transportProtocol.code, options.rdmaMaxSge, options.rdmaDirectDepth,
+                BlobName.of(cache.directory.toString()).nativeBytes(), cache.capacityBytes, cache.blockBytes, cache.policy.code);
         return client;
     }
     public static BlobClient fromFile(Path yaml) {
@@ -135,7 +174,7 @@ public final class BlobClient implements AutoCloseable {
         return client;
     }
 
-    private <T> T use(LongFunction<T> action) {
+    <T> T use(LongFunction<T> action) {
         var lock = lifecycle.readLock();
         lock.lock();
         try {
@@ -144,6 +183,10 @@ public final class BlobClient implements AutoCloseable {
         } finally { lock.unlock(); }
     }
 
+    /** Resolve the C and C++ default sentinel on operations that allow an omitted namespace. */
+    public static int resolveNamespaceId(int id) {
+        return id == 0 ? DEFAULT_NAMESPACE_ID : namespaceId(id);
+    }
     private static int namespaceId(int id) {
         if (id < 1 || id > 65535) throw new IllegalArgumentException("Namespace ID must be 1 through 65535");
         return id;
@@ -158,28 +201,37 @@ public final class BlobClient implements AutoCloseable {
     }
     public void createNamespace(int id, String name) { createNamespace(id, name, ""); }
     public void createNamespace(int id, String name, String description) {
+        createNamespace(id, BlobName.of(name), BlobName.of(description));
+    }
+    public void createNamespace(int id, BlobName name, BlobName description) {
         use(p -> {
-            Native.createNamespace(p, namespaceId(id), BlobName.of(name).nativeBytes(), BlobName.of(description).nativeBytes());
+            Native.createNamespace(p, namespaceId(id), name.nativeBytes(), description.nativeBytes());
             return null;
         });
     }
-    public void renameNamespace(int id, String name) {
-        use(p -> { Native.renameNamespace(p, namespaceId(id), BlobName.of(name).nativeBytes()); return null; });
+    public void renameNamespace(int id, String name) { renameNamespace(id, BlobName.of(name)); }
+    public void renameNamespace(int id, BlobName name) {
+        use(p -> { Native.renameNamespace(p, namespaceId(id), name.nativeBytes()); return null; });
     }
     public void softDeleteNamespace(int id) {
         use(p -> { Native.softDeleteNamespace(p, namespaceId(id)); return null; });
     }
     public Page<Namespace> listNamespaces(int afterId, int limit) {
+        var page = listNamespaceBytes(afterId, limit);
+        return new Page<>(page.entries.stream().map(e -> new Namespace(e.id, e.name.toString(),
+            e.description.toString(), e.softDeleted)).toList(), page.hasMore);
+    }
+    public Page<NamespaceBytes> listNamespaceBytes(int afterId, int limit) {
         if (afterId < 0 || afterId > 65535 || limit < 1 || limit > 64)
             throw new IllegalArgumentException("Invalid namespace cursor or page size");
         int[] ids = new int[limit];
         byte[][] names = new byte[limit][], descriptions = new byte[limit][];
         boolean[] deleted = new boolean[limit];
         boolean more = use(p -> Native.listNamespaces(p, afterId, ids, names, descriptions, deleted));
-        var entries = new ArrayList<Namespace>();
+        var entries = new ArrayList<NamespaceBytes>();
         for (int i = 0; i < limit && names[i] != null; i++)
-            entries.add(new Namespace(ids[i], new String(names[i], StandardCharsets.UTF_8),
-                                      new String(descriptions[i], StandardCharsets.UTF_8), deleted[i]));
+            entries.add(new NamespaceBytes(ids[i], BlobName.ofBytes(names[i]),
+                                           BlobName.ofBytes(descriptions[i]), deleted[i]));
         return new Page<>(entries, more);
     }
 
@@ -188,7 +240,7 @@ public final class BlobClient implements AutoCloseable {
         long[] id = new long[2];
         return use(p -> {
             Native.create(p, name.nativeBytes(), options.capacity, options.protection.code, options.replicas,
-                          options.dataUnits, options.parityUnits, options.stripeSize, options.expectedSize, namespaceId(namespaceId), id);
+                          options.dataUnits, options.parityUnits, options.stripeSize, options.expectedSize, resolveNamespaceId(namespaceId), id);
             return new BlobId(id[0], id[1]);
         });
     }
@@ -197,7 +249,7 @@ public final class BlobClient implements AutoCloseable {
     public BlobId lookup(BlobName name, int namespaceId) {
         long[] id = new long[2];
         return use(p -> {
-            Native.lookup(p, name.nativeBytes(), namespaceId(namespaceId), id);
+            Native.lookup(p, name.nativeBytes(), resolveNamespaceId(namespaceId), id);
             return new BlobId(id[0], id[1]);
         });
     }
@@ -225,10 +277,18 @@ public final class BlobClient implements AutoCloseable {
      * progress in the result. To resume, pass nextAfter as afterName with the same namespace and prefix.
      */
     public UnlinkResult unlinkByPrefix(int namespaceId, BlobName prefix, UnlinkOptions options) {
+        return unlinkByPrefix(namespaceId, prefix, options, null);
+    }
+    /** A non-OK check stops before that page and preserves partial progress. It is not atomic with deletion. */
+    public UnlinkResult unlinkByPrefix(int namespaceId, BlobName prefix, UnlinkOptions options, PageCheck check) {
+        java.util.function.LongSupplier guard = check == null ? null : () -> {
+            try { return check.check().packed(); }
+            catch (BlobException e) { return e.status().packed(); }
+        };
         long[] fields = new long[5];
         byte[][] next = new byte[1][];
-        boolean more = use(p -> Native.unlinkByPrefix(p, namespaceId(namespaceId), prefix.nativeBytes(),
-            options.pageSize, options.concurrency, options.maxPages, options.afterName.nativeBytes(), fields, next));
+        boolean more = use(p -> Native.checkedUnlinkByPrefix(p, namespaceId(namespaceId), prefix.nativeBytes(),
+            options.pageSize, options.concurrency, options.maxPages, options.afterName.nativeBytes(), fields, next, guard));
         return new UnlinkResult(new BlobStatus((int)fields[0], (int)fields[1]), fields[2], fields[3], fields[4],
                                 BlobName.ofBytes(next[0]), more);
     }
@@ -240,7 +300,7 @@ public final class BlobClient implements AutoCloseable {
         return list(prefix, after, limit, DEFAULT_NAMESPACE_ID);
     }
     public Page<Binding> list(BlobName prefix, BlobName after, int limit, int namespaceId) {
-        return page(null, prefix, after, limit, namespaceId(namespaceId));
+        return page(null, prefix, after, limit, resolveNamespaceId(namespaceId));
     }
     public Page<BlobName> listNames(BlobId id, BlobName after, int limit) {
         var page = page(Objects.requireNonNull(id), BlobName.EMPTY, after, limit, id.namespaceId());
@@ -267,6 +327,27 @@ public final class BlobClient implements AutoCloseable {
         return new Stat(v[0], v[1], v[2], v[3], Protection.fromCode(v[4]), (int)v[5],
                         (int)v[6], (int)v[7], (int)v[8]);
     }
+    /** Estimate one Blob without contacting the cluster. */
+    public static NamespaceUsage estimateBlobUsage(Stat stat) {
+        if (stat.capacity < 0 || stat.firstValidOffset < 0 || stat.publishedEnd < 0 || stat.linkCount < 0 ||
+            stat.linkCount > 0xffff_ffffL || stat.replicas < 0 || stat.replicas > 65535 ||
+            stat.dataUnits < 0 || stat.dataUnits > 65535 || stat.parityUnits < 0 || stat.parityUnits > 65535 ||
+            stat.stripeSize < 0) throw new IllegalArgumentException("Invalid Blob stat");
+        long[] bytes = new long[2];
+        Native.estimateBlobUsage(stat.capacity, stat.publishedEnd, stat.firstValidOffset, stat.linkCount,
+                                 stat.protection.code, stat.replicas, stat.dataUnits, stat.parityUnits,
+                                 stat.stripeSize, bytes);
+        return new NamespaceUsage(bytes[0], bytes[1]);
+    }
+    public NamespaceUsage getNamespaceUsage() { return getNamespaceUsage(DEFAULT_NAMESPACE_ID); }
+    /** Scan the namespace, counting hard links once. Concurrent changes may span multiple pages. */
+    public NamespaceUsage getNamespaceUsage(int namespaceId) {
+        long[] bytes = new long[2];
+        return use(p -> {
+            Native.namespaceUsage(p, resolveNamespaceId(namespaceId), bytes);
+            return new NamespaceUsage(bytes[0], bytes[1]);
+        });
+    }
     public void truncate(BlobId id, long length) {
         nonnegative(length);
         use(p -> { Native.truncate(p, id.high(), id.low(), length); return null; });
@@ -276,6 +357,38 @@ public final class BlobClient implements AutoCloseable {
         return use(p -> Native.ftruncate(p, id.high(), id.low(), beforeOffset));
     }
     public String metrics() { return use(Native::metrics); }
+
+    /** A namespace-scoped facade. It borrows this client and starts no renewal thread. */
+    public LeaseClient leases(int namespaceId) { return new LeaseClient(this, resolveNamespaceId(namespaceId)); }
+
+    public ResourceTopology resourceTopology(int namespaceId) {
+        return resourceTopology(namespaceId, BlobName.EMPTY);
+    }
+    public ResourceTopology resourceTopology(int namespaceId, BlobName directory) {
+        return new ResourceTopology(this, resolveNamespaceId(namespaceId), Objects.requireNonNull(directory));
+    }
+
+    /** A directory of SDK endpoints. No sockets are opened until a peer is explicitly requested. */
+    public PluginTopology topology(int namespaceId, BlobName group, int shardCount) {
+        return new PluginTopology(this, resolveNamespaceId(namespaceId), Objects.requireNonNull(group), shardCount);
+    }
+
+    PeerConnection openPeer(LongFunction<PeerConnection> start) {
+        // Reserve the client before starting the listener. A worker may call back into this client during open.
+        long p;
+        var lock = lifecycle.readLock();
+        lock.lock();
+        try {
+            if (peer == 0) throw new BlobException(BlobStatus.CLOSED, 0);
+            handles.incrementAndGet();
+            p = peer;
+        } finally { lock.unlock(); }
+        try { return start.apply(p); }
+        catch (RuntimeException | Error e) {
+            handleReleased();
+            throw e;
+        }
+    }
 
     public BlobHandle open(BlobId id, Mode mode) {
         Objects.requireNonNull(mode);
@@ -292,6 +405,8 @@ public final class BlobClient implements AutoCloseable {
     void handleReleased() { handles.decrementAndGet(); }
 
     @Override public void close() {
+        // A page check can re-enter this client. Never upgrade its read lock on the callback thread.
+        if (lifecycle.getReadHoldCount() != 0) throw new BlobException(BlobStatus.BUSY, 0);
         var lock = lifecycle.writeLock();
         lock.lock();
         try {
