@@ -93,7 +93,7 @@ export function charts(params, process) {
     if (!enabled) {
       ++revision;
       checking = false;
-      unavailable(process ? "Monitoring is disabled. Showing the process OpenMetrics snapshot." :
+      unavailable(process ? "Monitoring is disabled. Use R to request the current OpenMetrics snapshot." :
         "Monitoring is disabled. Deploy the monitoring package with --monitoring to view Grafana.");
       return;
     }

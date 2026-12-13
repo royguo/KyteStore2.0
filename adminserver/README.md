@@ -39,7 +39,9 @@ Live deployment checks the console port, the selected monitoring binaries and po
 | Plugins → KiteCache | Scrape health, SDK roles, Shard grants, follower views, Get hit rate, operation errors, key removal and House Cleaner activity. |
 | Metrics | Select one of five embedded Grafana dashboards and a time range. **Open Grafana** opens the selected dashboard in a new tab with its filters. |
 
-Use **T** to switch between dark and light themes and **R** to refresh. In a directory, press **/** to search, move with the arrow keys and press **Enter** to open a row. Filtering a list changes its footer totals. The top strip always covers the cluster.
+Use **T** to switch between dark and light themes and **R** to refresh. In a directory, press **/** to search, move with the arrow keys and press **Enter** to open a row. Automatic refresh follows the selected entry when rows move. If that entry leaves the page, use an arrow key to select a new row. Filtering a list changes its footer totals. The top strip always covers the cluster.
+
+Process snapshots show their receipt time and instance ID. The console checks the selected route on every directory update and clears stale content on loss of authority or a process restart. **R** reloads the selected snapshot. Periodic checks on an unchanged process leave the log cursor in place.
 
 **Metrics** at `/?page=metrics` loads a single Grafana dashboard from `/grafana/`. A process's **Metrics** tab fixes its disk ID or service and RPC endpoint. **OpenMetrics** fetches the process snapshot directly. When monitoring is disabled, the process's **Metrics** tab also shows this snapshot. The console's `/metrics` endpoint exports Prometheus samples.
 

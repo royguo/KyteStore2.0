@@ -70,6 +70,7 @@
         </div>
         <div id="node-scope" class="bar" hidden></div>
         <div id="list" class="scroll"></div>
+        <p id="selection-lost" class="warn" role="status" hidden>Selected entry left this page. Choose another row with ↑ or ↓.</p>
         <p id="empty" class="muted" hidden></p>
         <div class="bar">
           <small id="range" aria-live="polite"></small><small id="filtered"></small>
@@ -82,6 +83,7 @@
           <a data-kind="status">Queues</a><a data-kind="config">Configuration</a>
           <a data-kind="metrics">Metrics</a><a data-kind="raw">OpenMetrics</a><a data-kind="logs">Logs</a>
         </nav>
+        <p id="source-status" role="status" hidden></p>
         <div id="log-actions" class="bar" hidden><button id="older">Earlier entries</button><button id="tail">Refresh to latest</button></div>
       </section>
       <section id="metrics" hidden aria-label="Metrics">

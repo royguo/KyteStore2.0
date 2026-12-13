@@ -16,11 +16,39 @@ export function processDetails(params, target, tab) {
     if (a.dataset.kind === tab) a.setAttribute("aria-current", "page");
   }
   const body = by("detail-body");
+  const source = by("source-status");
   let cursor = "", boot = "", serial = 0;
   by("log-actions").hidden = tab !== "logs";
   by("tail").onclick = () => load();
   by("older").onclick = () => load(cursor);
+  function clear(reason = "") {
+    ++serial;
+    boot = cursor = "";
+    body.replaceChildren();
+    by("older").disabled = by("tail").disabled = true;
+    source.hidden = !reason;
+    source.className = "warn";
+    source.textContent = reason;
+  }
+
+  // A routine directory refresh validates the source without advancing the
+  // log cursor or repeatedly downloading large manual snapshots.
+  function update(route, manual, historical) {
+    if (!route?.instance) {
+      clear(route?.problem || "No confirmed process.");
+      return;
+    }
+    if (historical) { clear(); return; }
+    const changed = boot !== route.instance;
+    if (changed) {
+      clear();
+      boot = route.instance;
+    }
+    if (changed || manual || tab === "status") load();
+  }
+
   async function load(before = "") {
+    if (!boot) return;
     const current = ++serial;
     by("older").disabled = true;
     by("tail").disabled = true;
@@ -36,11 +64,18 @@ export function processDetails(params, target, tab) {
         try { reason = JSON.parse(text).text || reason; } catch {}
         throw Error(reason);
       }
+      if (res.headers.get("X-Kyte-Dashboard-Instance") !== boot) {
+        throw Error("Process changed. Refresh the directory.");
+      }
+      const received = res.headers.get("X-Kyte-Received-At");
+      const label = kind === "status" ? "Received" : "Manual snapshot received";
+      source.hidden = false;
+      source.className = "muted";
+      source.textContent = label + " " + new Date(received).toLocaleString() + " · Instance " + boot;
       if (kind === "metrics") { body.replaceChildren(make("pre", text)); return; }
       const data = JSON.parse(text);
       if (kind === "logs") {
         cursor = data.before;
-        boot = res.headers.get("X-Kyte-Dashboard-Instance");
         const log = make("pre", data.text || "No entries.");
         body.replaceChildren(make("p", data.source + (data.clipped ? " · long entry clipped" : "")), log);
         if (!before) log.scrollTop = log.scrollHeight;
@@ -59,10 +94,16 @@ export function processDetails(params, target, tab) {
         body.replaceChildren(state, table(columns, rows));
       }
     } catch (e) {
-      if (current === serial) body.replaceChildren(make("p", e.message, "warn"));
+      if (current === serial) {
+        cursor = "";
+        body.replaceChildren();
+        source.hidden = false;
+        source.className = "warn";
+        source.textContent = e.message + " · Press R to retry.";
+      }
     } finally {
       if (current === serial) by("tail").disabled = false;
     }
   }
-  return { load, clear() { ++serial; body.replaceChildren(); } };
+  return { update, clear };
 }

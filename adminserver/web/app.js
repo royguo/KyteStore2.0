@@ -28,8 +28,8 @@ by("refresh").onclick = () => refresh(true);
 
 async function refresh(manual = false) {
   const current = ++request;
-  const query = listing ? listing.query() : "view=summary";
-  if (detail && !chartMode && (manual || !last || tab === "status")) detail.load();
+  const query = listing ? listing.query() : new URLSearchParams({ view: "summary" });
+  if (target) query.set("process", target.role + "/" + target.key);
   try {
     const r = await fetch("/api/v1/cluster?" + query, { cache: "no-store", signal: AbortSignal.timeout(8000) });
     if (!r.ok) throw Error(r.status === 400 ? "Invalid directory filter." : "Console unavailable.");
@@ -39,15 +39,15 @@ async function refresh(manual = false) {
     showSummary(view);
     by("notice").hidden = !view.problem;
     by("notice").textContent = view.problem || "";
+    if (detail) detail.update(view.process, manual, chartMode && view.monitoring);
     if (listing) listing.render(view);
     else if (showCharts) {
       by("chart-controls").hidden = !view.monitoring;
       showCharts(view.monitoring, manual);
-      if (target && !view.monitoring && (manual || !by("detail-body").childElementCount)) detail.load();
-      if (target && view.monitoring) detail.clear();
     } else if (!target) cluster(view);
   } catch (e) {
     if (current !== request) return;
+    detail?.clear("Cannot verify the current process. Check the console connection.");
     by("notice").hidden = false;
     by("notice").textContent = e.message + (last ? " · Showing the last successful update." : "");
   }

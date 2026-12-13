@@ -237,61 +237,6 @@ func (c *Console) run(ctx context.Context) {
 	}
 }
 
-func (c *Console) process(w http.ResponseWriter, r *http.Request) {
-	role, key, kind := r.PathValue("role"), r.PathValue("key"), r.PathValue("kind")
-	paths := map[string]string{"status": "/api/status", "config": "/api/config", "metrics": "/metrics", "logs": "/api/logs"}
-	path, ok := paths[kind]
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	after := r.URL.Query().Get("before")
-	if after != "" {
-		if kind != "logs" || len(after) > 2048 || strings.Trim(after, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-=_;:") != "" {
-			http.Error(w, "invalid log cursor", 400)
-			return
-		}
-		path += "?before=" + after
-	}
-	c.mu.RLock()
-	t, ok := c.indexed[role+"/"+key]
-	live := c.confirmed(c.catalog, c.live, time.Now())
-	c.mu.RUnlock()
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	if !live || !t.Expires.After(time.Now()) || t.Route == "" {
-		http.Error(w, "No current management route", 503)
-		return
-	}
-	if kind == "logs" && after != "" {
-		_, boot := t.address()
-		if r.URL.Query().Get("instance") != boot {
-			http.Error(w, "Log source restarted. Refresh the tail.", 409)
-			return
-		}
-	}
-	select {
-	case c.slots <- struct{}{}:
-		defer func() { <-c.slots }()
-	default:
-		http.Error(w, "Diagnostic requests busy", 429)
-		return
-	}
-	b, code, typ, e := c.remote(r.Context(), t, path, 2<<20)
-	if e != nil {
-		http.Error(w, e.Error(), 502)
-		return
-	}
-	if kind == "logs" {
-		_, boot := t.address()
-		w.Header().Set("X-Kyte-Dashboard-Instance", boot)
-	}
-	w.Header().Set("Content-Type", typ)
-	w.WriteHeader(code)
-	w.Write(b)
-}
 func sendJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v)

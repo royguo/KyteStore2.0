@@ -390,7 +390,12 @@ func (c *Console) summary(w http.ResponseWriter, r *http.Request) {
 	cs := v.totals["cs"]
 	counts := map[string]int{"nodes": len(v.nodes), "cs": cs.Registered, "rs": v.totals["rs"].Registered, "ms": v.totals["ms"].Registered,
 		"live_disks": cs.Live, "sampled_disks": cs.Sampled, "affected_nodes": v.affected}
-	sendJSON(w, map[string]any{"catalog": page.Catalog, "samples": page.Samples, "nodes": page.Nodes, "filtered": page.Filtered,
+	var route *routeStatus
+	if key := q.Get("process"); key != "" && f.mode == "summary" {
+		_, current := c.managementRoute(key)
+		route = &current
+	}
+	sendJSON(w, map[string]any{"process": route, "catalog": page.Catalog, "samples": page.Samples, "nodes": page.Nodes, "filtered": page.Filtered,
 		"counts": counts, "used_bytes": cs.Used, "usable_bytes": cs.Usable, "roles": v.totals, "matches": page.Matches,
 		"page_size": pageSize, "problem": problem, "live": v.live, "monitoring": c.config.Monitoring, "now": time.Now().UTC(),
 		"as_of": v.at, "performance_unavailable": failed, "performance": performance.current(v.cat.Cluster, time.Now())})

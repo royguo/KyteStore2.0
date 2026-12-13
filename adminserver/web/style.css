@@ -109,7 +109,7 @@ h1, h2 {
 h1 { font-size: 1.18rem; }
 .push { margin-left: auto; }
 #notice { padding: .4rem .85rem; border-left: .18rem solid; }
-#detail-key, #node-scope, #scope, #notice { overflow-wrap: anywhere; }
+#source-status, #detail-key, #node-scope, #scope, #notice { overflow-wrap: anywhere; }
 .scroll { overflow: auto; scrollbar-width: thin; }
 table { width: 100%; border-collapse: collapse; border-top: 1px solid var(--rule); font: inherit; font-size: .97rem; }
 th, td { padding: .82rem .88rem; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }

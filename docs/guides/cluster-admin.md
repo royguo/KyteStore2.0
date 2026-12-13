@@ -29,9 +29,11 @@ Start on **Cluster**. The header covers the whole cluster, even when a directory
 - Under **Needs attention**, select an observation to list the matching disks. A single disk can match more than one observation. Each affected node contributes once to the node count.
 - **Topology** starts in **Node** view. Select a node to see its disks, then select a disk for the CS process. **Disk (CS)** lists disks across all nodes. **MetaServer** and **RootServer** have separate endpoint lists.
 - Filter by ID, endpoint or state. AdminServer groups disks by persistent node ID before paginating. The footer covers all matches, including rows on later pages. Each page contains up to 100 entries.
-- In a list, press **/** to search, **↑** or **↓** to select a row and **Enter** to open it. Use **T** to switch themes and **R** to refresh when focus is in the console. The console remembers the theme in this browser.
+- In a list, press **/** to search, **↑** or **↓** to select a row and **Enter** to open it. Use **T** to switch themes and **R** to refresh when focus is in the console. The console remembers the theme in this browser. A directory refresh follows the selected node, disk or service endpoint even when rows move. If the entry leaves the page, use an arrow key to select another row before pressing **Enter**.
 
-AdminServer samples the control services first and rotates through the disks within its collection budget. Reading the overview or paging through a directory reuses those measurements. The process tabs fetch queues, configuration, raw OpenMetrics or logs on demand. Opening a log tail checks the process identity. Refresh the tail after a restart or log rotation.
+The default sampling interval is 30 seconds. AdminServer samples the control services first and rotates through the disks within its collection budget. Reading the overview or paging through a directory reuses those measurements. A separate task checks RS before the shortest live lease expires, even during a long sampling round. A short lease does not cause extra process probes or PostgreSQL writes.
+
+**Queues** refreshes automatically. Configuration, raw OpenMetrics and logs show when AdminServer received the snapshot and which process instance produced it. Press **R** for a new snapshot. Every ten seconds, a visible page checks the selected process against the cached directory. If its lease or identity becomes invalid, the page clears the previous data and log cursor. A replacement process starts with a fresh snapshot. Refresh the tail after log rotation.
 
 | Observation | Interpretation |
 | --- | --- |
@@ -88,9 +90,15 @@ sequenceDiagram
     participant P as Process dashboard
     participant Prom as Prometheus
     participant G as Grafana
-    Admin->>RS: Page RS, MS and disk registrations
-    Admin->>DB: Save complete cluster inventory
-    Admin->>P: Sample current status with bounded concurrency
+    par Directory discovery
+        Admin->>RS: Page registrations before the earliest live deadline
+        opt First complete discovery or checkpoint due
+            Admin->>DB: Save complete cluster inventory
+        end
+    and Independent status sampling
+        Admin->>P: Sample with bounded concurrency
+        Admin->>Admin: Check the current lease and boot ID before publication
+    end
     Operator->>Admin: Open a process or refresh its log tail
     Admin->>P: Read selected resource and verify boot identity
     Prom->>Admin: Discover live scrape targets

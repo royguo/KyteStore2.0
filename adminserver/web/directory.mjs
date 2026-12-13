@@ -62,7 +62,7 @@ export function directory(page, params, refresh) {
   const node = cs && !nodes ? params.get("node") : "";
   const role = cs ? "cs" : page;
   let offset = Math.max(0, Number.parseInt(params.get("offset"), 10) || 0);
-  let pageSize = 100, focused = 0, timer;
+  let pageSize = 100, focused = 0, selected = null, timer;
   by("directory").hidden = by("move").hidden = false;
   by("views").hidden = !cs;
   by("service").hidden = cs;
@@ -81,9 +81,9 @@ export function directory(page, params, refresh) {
   by("state").value = params.get("state") || "";
   const query = () => new URLSearchParams({ role, offset, view: nodes ? "nodes" : "", node: node || "",
     q: by("search").value.trim(), state: by("state").value });
-  function change(next = 0) {
+  function change(next = 0, reset = true) {
     offset = Math.max(0, next);
-    focused = 0;
+    if (reset) selected = null;
     const url = new URL(location.href);
     for (const k of ["offset", "q", "state"]) {
       const val = query().get(k);
@@ -100,7 +100,9 @@ export function directory(page, params, refresh) {
 
   function highlight(i, move) {
     const rows = by("list").querySelectorAll("tbody tr");
-    focused = Math.max(0, Math.min(rows.length - 1, i));
+    focused = rows.length ? Math.max(0, Math.min(rows.length - 1, i)) : -1;
+    selected = rows[focused]?.dataset.key ?? null;
+    by("selection-lost").hidden = true;
     rows.forEach((r, j) => r.classList.toggle("focus", j === focused));
     if (move) rows[focused]?.scrollIntoView({ block: "nearest" });
   }
@@ -116,7 +118,7 @@ export function directory(page, params, refresh) {
   });
   function render(v) {
     pageSize = v.page_size;
-    if (offset && offset >= v.matches) { change(); return; }
+    if (offset && offset >= v.matches) { change(0, false); return; }
     const last = ["Heartbeat", "Sampled", "History"];
     const cols = nodes ? ["Node ID", "Host IP", "Live disks", "Samples", "Status / placement", "Physical use *", "Last seen", "History"] :
       cs ? ["Disk ID", "Node ID", "RPC endpoint", "Lease", "Process", "Placement", "Physical use *", ...last] :
@@ -124,7 +126,13 @@ export function directory(page, params, refresh) {
     const back = location.search;
     const rows = nodes ? v.nodes.map((n) => nodeRow(n, v.live)) : v.catalog.targets.map((t) => processRow(t, v, back));
     const list = table(cols, rows);
+    // Reconcile keyboard selection and DOM focus by identity. A page offset
+    // can now refer to a different disk, and a row may have several links.
+    const active = by("list").contains(document.activeElement) ? document.activeElement.href : null;
+    const keys = nodes ? v.nodes.map((n) => n.node) : v.catalog.targets.map((t) => cs ? t.disk : t.rpc);
     for (const [i, row] of [...list.tBodies[0].rows].entries()) {
+      row.dataset.key = keys[i];
+      row.addEventListener("focusin", () => highlight(i, false));
       row.onclick = (e) => {
         if (!e.target.closest("a") && !window.getSelection().toString()) {
           highlight(i, false);
@@ -133,7 +141,17 @@ export function directory(page, params, refresh) {
       };
     }
     by("list").replaceChildren(list);
-    highlight(focused, false);
+    const index = selected === null ? 0 : keys.indexOf(selected);
+    const links = list.tBodies[0].rows[index]?.querySelectorAll("a") || [];
+    const restore = active && [...links].find((a) => a.href === active);
+    if (index < 0 || (active && !restore)) {
+      focused = -1;
+      selected = "";
+      by("selection-lost").hidden = false;
+    } else {
+      highlight(index, false);
+      if (restore) restore.focus({ preventScroll: true });
+    }
     by("empty").hidden = rows.length > 0;
     by("empty").textContent = v.catalog.cluster ? "No matching entries." : "Waiting for the first directory.";
     const range = v.matches ? number(offset + 1) + "–" + number(offset + rows.length) + " of " : "";

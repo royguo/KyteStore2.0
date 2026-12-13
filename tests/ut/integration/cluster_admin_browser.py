@@ -12,6 +12,8 @@ def verify_admin_browser(executable, origin, targets, monitoring):
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
+        verify_directory_refresh(browser, origin, errors)
+        verify_manual_snapshots(browser, origin, disk, monitoring, errors)
         page.goto(origin)
         expect(page.locator("#summary")).to_contain_text("7411")
         expect(page.locator("#roles tbody tr")).to_have_count(3)
@@ -39,6 +41,91 @@ def verify_admin_browser(executable, origin, targets, monitoring):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert not errors, errors
         browser.close()
+
+
+def verify_directory_refresh(browser, origin, errors):
+    page = browser.new_page()
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.clock.install()
+    page.goto(origin + "/?page=topology&view=disks")
+    rows = page.locator("#list tbody tr")
+    expect(rows).to_have_count(2)
+    second = rows.nth(1).locator("a").first
+    key = second.get_attribute("title")
+    second.focus()
+    expect(second).to_be_focused()
+
+    # Change row order under a focused link at the next automatic tick.
+    def reorder(route):
+        fetched = route.fetch()
+        view = fetched.json()
+        view["catalog"]["targets"].reverse()
+        route.fulfill(response=fetched, json=view)
+
+    def remove(route):
+        fetched = route.fetch()
+        view = fetched.json()
+        view["catalog"]["targets"] = [t for t in view["catalog"]["targets"] if t["disk"] != key]
+        view["matches"] = 1
+        route.fulfill(response=fetched, json=view)
+
+    pattern = "**/api/v1/cluster?*"
+    page.route(pattern, reorder)
+    page.clock.fast_forward(11000)
+    first = rows.first.locator("a").first
+    expect(first).to_have_attribute("title", key)
+    expect(first).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator("#detail-key")).to_have_text(key)
+    page.unroute(pattern)
+    page.goto(origin + "/?page=topology&view=disks")
+    expect(rows).to_have_count(2)
+    second.focus()
+    page.route(pattern, remove)
+    page.clock.fast_forward(11000)
+    expect(rows).to_have_count(1)
+    expect(page.locator("#selection-lost")).to_be_visible()
+    expect(page.locator("#list tr.focus")).to_have_count(0)
+    page.keyboard.press("Enter")
+    page.keyboard.press("ArrowDown")
+    expect(page.locator("#list tr.focus")).to_have_count(1)
+    expect(page.locator("#selection-lost")).to_be_hidden()
+    page.close()
+
+
+def verify_manual_snapshots(browser, origin, disk, monitoring, errors):
+    page = browser.new_page()
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.clock.install()
+    boot = disk["route"].split("/")[1]
+    source = page.locator("#source-status")
+    body = page.locator("#detail-body")
+    requests = []
+    page.on("request", lambda r: requests.append(r.url) if "/api/v1/process/" in r.url else None)
+
+    def expire(route):
+        fetched = route.fetch()
+        view = fetched.json()
+        view["process"] = {"problem": "No current management route: process lease expired"}
+        route.fulfill(response=fetched, json=view)
+
+    pattern = "**/api/v1/cluster?*"
+    for tab in ["config", "logs", "raw"] + ([] if monitoring else ["metrics"]):
+        page.goto(origin + "/?disk=" + disk["disk"] + "&tab=" + tab)
+        expect(source).to_contain_text(boot)
+        expect(source).to_contain_text("Manual snapshot received")
+        expect(body).not_to_be_empty()
+        count = len(requests)
+        page.route(pattern, expire)
+        page.clock.fast_forward(11000)
+        expect(source).to_contain_text("lease expired")
+        expect(body).to_be_empty()
+        assert len(requests) == count, "directory refresh reloaded a manual snapshot"
+        page.unroute(pattern)
+        page.keyboard.press("r")
+        expect(source).to_contain_text(boot)
+        expect(body).not_to_be_empty()
+    page.close()
 
 
 def verify_grafana(page, origin, targets, disk, errors):
