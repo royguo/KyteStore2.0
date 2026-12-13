@@ -66,7 +66,7 @@ class Catalog {
 };
 static void MisplacedMember(Catalog& db, SqlRootStore& first, SqlRootStore& second) {
   using namespace kyte::root::topology;
-  Request member{Op::Join, 42, 1, "misplaced-member", 2, std::string(32, 'a'), {0, 1, 8123, 0, 0}, 100};
+  Request member{Op::Join, 42, 1, "misplaced-member", 2, std::string(32, 'a'), {0, 1, 8123, 0, 0, 0, 0}, 100};
   topology::Reply out;
   assert(first.PluginTopology(member, out).ok() && out.member.sdk_id == 1);
   member.incarnation.assign(32, 'b');
@@ -119,7 +119,33 @@ static void ResourceFaults(Catalog& db, SqlRootStore& first, SqlRootStore& secon
   db.Damage(scope + "v", "V1/invalid");
   assert(first.ResourceTopology(read, reply).code == Code::kCorruption);
 }
+static void PlacementRecords() {
+  using namespace kyte::root::topology;
+  Record writer{{1, 1, 8123, 0, 0, 1, 1}, std::string(32, 'b'), 2, 6000, 0};
+  Record decoded{};
+  const auto pinned = RecordCodec::Store(writer);
+  assert(RecordCodec::Load(pinned, decoded) && decoded.member.pinned && decoded.member.shard_only);
+  writer.member.pinned = writer.member.shard_only = 0;
+  assert(RecordCodec::Load(RecordCodec::Store(writer), decoded));
+  assert(!decoded.member.pinned && !decoded.member.shard_only);
+  auto truncated = pinned.substr(0, pinned.rfind('\t'));
+  assert(!RecordCodec::Load(truncated, decoded));
+  truncated.back() = 'x';
+  assert(!RecordCodec::Load(truncated + "\t1", decoded));
+  auto corrupt = pinned;
+  corrupt.back() = 'x';
+  assert(!RecordCodec::Load(corrupt, decoded));
+  writer.member.shard_only = 2;
+  assert(!RecordCodec::Load(RecordCodec::Store(writer), decoded));
+  writer.member.shard_only = writer.member.read_only = 1;
+  writer.member.capabilities = 255;
+  assert(RecordCodec::Load(RecordCodec::Store(writer), decoded));
+  assert(decoded.member.read_only && decoded.member.shard_only && decoded.member.capabilities == 255);
+  writer.member.read_only = 2;
+  assert(!RecordCodec::Load(RecordCodec::Store(writer), decoded));
+}
 void Run() {
+  PlacementRecords();
   Catalog db;
   postgres_peer::Peer peer([&](auto q, const auto& p) { return db.Answer(q, p); }, 2);
   SqlRootStore a(peer.Options(), 42), b(peer.Options(), 42);
@@ -135,7 +161,7 @@ void Run() {
   r.shards = 2;
   r.incarnation.assign(32, 'a');
   r.ttl_ms = 2;
-  r.member = {0, 1, 8123, 0, 0};
+  r.member = {0, 1, 8123, 0, 0, 0, 0};
   topology::Reply out;
   assert(a.PluginTopology(r, out).ok() && out.member.sdk_id == 1);
   auto moved = r;
@@ -153,7 +179,7 @@ void Run() {
   assert(a.PluginTopology(list, out).code == Code::kCorruption);
   const auto prefix = topology::Directory::Prefix(r);
   const auto member_key = prefix + "m00000000000000000002";
-  topology::Record malformed{{2, 1, 8123, 0, 0}, "damaged-incarnation", 2, 6000, 0};
+  topology::Record malformed{{2, 1, 8123, 0, 0, 0, 0}, "damaged-incarnation", 2, 6000, 0};
   db.Damage(member_key, topology::RecordCodec::Store(malformed));
   assert(b.PluginTopology(list, out).code == Code::kCorruption);
   malformed.incarnation = moved.incarnation;

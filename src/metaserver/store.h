@@ -45,7 +45,8 @@ enum class Table : uint8_t {
   NamespaceName = 24,  // Unique human-readable name to namespace ID.
   NamedLease = 25,     // Named resource lease and fenced pointer, scoped by business namespace.
   LeaseHead = 26,      // (namespace, slot ID, directory) -> parent grant and persistent pointer.
-  Last = LeaseHead     // Highest durable catalog table tag.
+  LeaseRenewal = 27,   // (namespace, resource) -> last accepted heartbeat for one named lease.
+  Last = LeaseRenewal  // Highest durable catalog table tag.
 };
 struct StoreKey {
   Table table;         // Logical MS table determining key interpretation.
@@ -262,6 +263,14 @@ class MetadataRemovalLog {
   std::vector<Entry> entries_;
   size_t dropped_ = 0;
 };
+// One overwriteable receipt per named lease. Its owner and expiry are in the lease row;
+// only publishing can change the head between a renewal and its replay.
+struct LeaseRenewalRecord {
+  uint64_t fence = 0;     // Parent generation. A successor can start a fresh issuer and sequence.
+  OperationId heartbeat;  // SDK issuer and increasing sequence, scoped to this grant.
+  uint32_t ttl_ms = 0;    // Reusing a sequence must also repeat the original duration.
+  BlobId head{};          // Pointer returned at the time this heartbeat was accepted.
+};
 struct LeaseHeadRecord {
   std::string parent;  // Namespace-local named lease protecting this slot.
   uint64_t fence = 0;  // Exact parent generation. A new grant must explicitly bind the slot.
@@ -269,7 +278,7 @@ struct LeaseHeadRecord {
 };
 using StoreRow = std::variant<uint64_t, SessionRecord, BlobRecord, GroupRecord, OperationRecord, TaskRecord, DiskRecord,
                               GcStateRecord, DiskInventoryRecord, CreationKeyRecord, OfflineScanRecord,
-                              kytestore::BlobNamespace, kytestore_lease_state_t, LeaseHeadRecord>;
+                              kytestore::BlobNamespace, kytestore_lease_state_t, LeaseHeadRecord, LeaseRenewalRecord>;
 using StorePage = std::vector<std::pair<StoreKey, StoreRow>>;
 
 struct BlobCreateRows {
@@ -337,10 +346,11 @@ class Transaction {
     for (auto id : ids) groups.push_back(Required<GroupRecord>({Table::Group, id}));
     return groups;
   }
-  // Bind operations access independent slots in increasing order under the same parent grant.
-  // An unseen row may race a different parent. It must be inserted exclusively, never overwritten.
-  virtual void PrefetchLeaseHeads(std::span<const StoreKey>) const {}
-  virtual void SaveLeaseHeads(StorePage fresh, StorePage existing) {
+  // Prefetch either ordered head slots or a named grant followed by its heartbeat receipt.
+  // Fresh bindings must win an exclusive insert. A locked grant also serializes updates to its
+  // receipt, so both can be upserted together even on the first heartbeat.
+  virtual void PrefetchLeaseRows(std::span<const StoreKey>) const {}
+  virtual void SaveLeaseRows(StorePage fresh, StorePage existing) {
     for (const auto& [key, row] : fresh)
       if (!InsertIfAbsent(key, row)) throw StoreFailure{{KYTESTORE_BUSY, "concurrent lease head claim"}};
     for (auto& [key, row] : existing) Put(std::move(key), std::move(row));

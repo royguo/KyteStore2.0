@@ -1,5 +1,6 @@
 #include <cstring>
 
+#include "protocol/topology/types.h"
 #include "sdk/peer/runtime.h"
 
 struct kytestore_peer {
@@ -23,11 +24,15 @@ using namespace kytestore::blob::peer;
 kytestore_blob_status_t kytestore_blob_peer_validate_options(Options options) {
   return {Runtime::Configure(options) ? KYTESTORE_OK : KYTESTORE_INVALID_ARGUMENT, 0};
 }
-static Status OpenPeer(bool background, kytestore_blob_client_t* client, kytestore_topology_scope_t scope,
-                       Options options, kytestore_peer_handler_t handler, void* context, kytestore_peer_t** out) {
+Status kytestore_blob_peer_open_with_placement(kytestore_blob_client_t* client, kytestore_topology_scope_t scope,
+                                               Options options, kytestore_shard_placement_t placement,
+                                               uint8_t background, kytestore_peer_handler_t handler, void* context,
+                                               kytestore_peer_t** out) {
   if (!client) return {KYTESTORE_CLOSED, 0};
   if (!handler || !out || *out || !scope.shard_count || !scope.group.data || !scope.group.size ||
-      scope.group.size > 128 || !Runtime::Configure(options))
+      scope.group.size > 128 || background > 1 ||
+      !kyte::root::topology::ValidPlacement(scope.shard_count, options.read_only, placement) ||
+      !Runtime::Configure(options))
     return {KYTESTORE_INVALID_ARGUMENT, 0};
   return Guard([&]() -> Status {
     kytestore::TopologyScope group{scope.namespace_id ? scope.namespace_id : uint16_t(KYTESTORE_DEFAULT_NAMESPACE_ID),
@@ -36,7 +41,7 @@ static Status OpenPeer(bool background, kytestore_blob_client_t* client, kytesto
     // an explicit rejection of an automatically selected endpoint, never an ambiguous registration.
     for (unsigned attempt = 1;; ++attempt) {
       std::unique_ptr<kytestore_peer> peer(new kytestore_peer{{*client, group, options, handler, context}});
-      auto s = peer->runtime.Start(background);
+      auto s = peer->runtime.Start(background, placement);
       if (!s.code) {
         *out = peer.release();
         return s;
@@ -47,17 +52,28 @@ static Status OpenPeer(bool background, kytestore_blob_client_t* client, kytesto
 }
 Status kytestore_blob_peer_open(kytestore_blob_client_t* client, kytestore_topology_scope_t scope, Options options,
                                 kytestore_peer_handler_t handler, void* context, kytestore_peer_t** out) {
-  return OpenPeer(false, client, scope, options, handler, context, out);
+  return kytestore_blob_peer_open_with_placement(client, scope, options, {}, false, handler, context, out);
 }
 Status kytestore_blob_peer_open_background(kytestore_blob_client_t* client, kytestore_topology_scope_t scope,
                                            Options options, kytestore_peer_handler_t handler, void* context,
                                            kytestore_peer_t** out) {
-  return OpenPeer(true, client, scope, options, handler, context, out);
+  return kytestore_blob_peer_open_with_placement(client, scope, options, {}, true, handler, context, out);
+}
+Status kytestore_blob_peer_cached_topology(kytestore_peer_t* peer, kytestore_topology_snapshot_t* output) {
+  if (!peer) return {KYTESTORE_CLOSED, 0};
+  if (!output || output->count || output->members || output->shard_masks) return {KYTESTORE_INVALID_ARGUMENT, 0};
+  return Guard([&] { return peer->runtime.CachedTopology(output); });
 }
 Status kytestore_blob_peer_cached_writers(kytestore_peer_t* peer, uint16_t first, uint64_t* ids, size_t count) {
   if (!peer) return {KYTESTORE_CLOSED, 0};
   if (!ids || !count) return {KYTESTORE_INVALID_ARGUMENT, 0};
-  return peer->runtime.CachedWriters(first, ids, count);
+  return peer->runtime.CachedWriters(first, ids, nullptr, count);
+}
+Status kytestore_blob_peer_cached_writer_members(kytestore_peer_t* peer, uint16_t first, Member* writers,
+                                                 size_t count) {
+  if (!peer) return {KYTESTORE_CLOSED, 0};
+  if (!writers || !count) return {KYTESTORE_INVALID_ARGUMENT, 0};
+  return peer->runtime.CachedWriters(first, nullptr, writers, count);
 }
 kytestore_blob_status_t kytestore_blob_peer_reply_set(kytestore_peer_reply_t* reply,
                                                       kytestore_blob_string_view_t bytes) {

@@ -29,7 +29,7 @@ class ForegroundRpcMetrics {
 
  private:
   enum Outcome : size_t { Ok, BusyConflict, Busy, Timeout, Unavailable, Unknown, Error, OutcomeCount };
-  static constexpr size_t kCreate = static_cast<size_t>(protocol::MetaIoWire::Op::NamespaceUsage) + 1;
+  static constexpr size_t kCreate = static_cast<size_t>(protocol::MetaIoWire::Op::Last) + 1;
   static constexpr size_t kLookup = kCreate + 1;
   static constexpr size_t kResolveCreate = kLookup + 1;
   struct alignas(64) Operation {

@@ -14,12 +14,14 @@ class PeerConnection {
   PeerConnection(const PeerConnection&) = delete;
   PeerConnection& operator=(const PeerConnection&) = delete;
   ~PeerConnection() { Close(); }
-  Status Open(const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler) {
-    return Start(kytestore_blob_peer_open, sdk, scope, options, std::move(handler));
+  Status Open(const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler,
+              const ShardPlacement& placement = {}) {
+    return Start(false, sdk, scope, options, std::move(handler), placement);
   }
   // Load routes during Open, then refresh in the background. Both sides of a call use local snapshots.
-  Status OpenWithBackgroundRoutes(const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler) {
-    return Start(kytestore_blob_peer_open_background, sdk, scope, options, std::move(handler));
+  Status OpenWithBackgroundRoutes(const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler,
+                                  const ShardPlacement& placement = {}) {
+    return Start(true, sdk, scope, options, std::move(handler), placement);
   }
   // Exact, zero-based shard lookup. A fresh snapshot with no writer returns NOT_FOUND. Errors
   // preserve the caller's ID. Neither this method nor CachedWriters waits for RS.
@@ -27,13 +29,23 @@ class PeerConnection {
     uint64_t id = 0;
     auto s = detail::BlobStatus(kytestore_blob_peer_cached_writers(peer_, shard, &id, 1));
     if (!s.ok()) return s;
-    if (!id) return {KYTESTORE_NOT_FOUND};
+    if (!id) return {KYTESTORE_NOT_FOUND, {}};
     sdk_id = id;
     return {};
   }
   // Copy a contiguous range from one snapshot. A zero SDK ID denotes a vacant shard.
   Status CachedWriters(uint16_t first_shard, uint64_t* sdk_ids, size_t count) const {
     return detail::BlobStatus(kytestore_blob_peer_cached_writers(peer_, first_shard, sdk_ids, count));
+  }
+  // A single local view of every member, shard election and advertised capability.
+  Status CachedTopology(TopologySnapshot& snapshot) const {
+    kytestore_topology_snapshot_t raw{};
+    auto status = detail::BlobStatus(kytestore_blob_peer_cached_topology(peer_, &raw));
+    return status.ok() ? snapshot.Import(shards_, raw) : status;
+  }
+  // As CachedWriters, including the placement of each elected writer. Zeroed entries denote vacancies.
+  Status CachedWriterMembers(uint16_t first_shard, TopologyMember* writers, size_t count) const {
+    return detail::BlobStatus(kytestore_blob_peer_cached_writer_members(peer_, first_shard, writers, count));
   }
   PeerInfo Info() const { return kytestore_blob_peer_info(peer_); }
   Status Call(uint64_t sdk_id, std::string_view request, std::string& response) const {
@@ -55,11 +67,13 @@ class PeerConnection {
   }
 
  private:
-  Status Start(decltype(&kytestore_blob_peer_open) open, const Sdk& sdk, const TopologyScope& scope,
-               PeerOptions options, Handler handler) {
+  Status Start(bool background, const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler,
+               const ShardPlacement& placement) {
     if (peer_ || !handler) return detail::BlobStatus({KYTESTORE_INVALID_ARGUMENT, 0});
+    shards_ = scope.shard_count;
     handler_ = std::move(handler);
-    auto status = detail::BlobStatus(open(sdk.NativeHandle(), scope.Native(), options, Dispatch, this, &peer_));
+    auto status = detail::BlobStatus(kytestore_blob_peer_open_with_placement(
+        sdk.NativeHandle(), scope.Native(), options, placement.Native(), background, Dispatch, this, &peer_));
     if (!status.ok()) handler_ = {};
     return status;
   }
@@ -76,6 +90,7 @@ class PeerConnection {
       return {KYTESTORE_INTERNAL, 0};
     }
   }
+  uint16_t shards_ = 0;               // Immutable geometry used when importing cached membership.
   Handler handler_;                   // Plugin callback retained until all listener workers have stopped.
   kytestore_peer_t* peer_ = nullptr;  // Owned opt-in runtime.
 };

@@ -30,7 +30,11 @@ class RecordFormat {
       io(v.creation_tag);
     else if constexpr (std::is_same_v<U, StoreKey>)
       io(v.table, v.owner, v.index, v.name);
-    else if constexpr (std::is_same_v<U, LeaseHeadRecord>) {
+    else if constexpr (std::is_same_v<U, LeaseRenewalRecord>) {
+      io(v.fence, v.heartbeat.high, v.heartbeat.low, v.ttl_ms, v.head);
+      if (!v.fence || !v.heartbeat.high || !v.heartbeat.low || !v.ttl_ms || v.ttl_ms > KYTESTORE_LEASE_MAX_TTL_MS)
+        Invalid();
+    } else if constexpr (std::is_same_v<U, LeaseHeadRecord>) {
       io(v.parent, v.fence, v.head);
       if (!v.fence || !BlobValidation::ValidName({v.parent.data(), v.parent.size()})) Invalid();
     } else if constexpr (std::is_same_v<U, kytestore_lease_state_t>)
@@ -280,6 +284,8 @@ class RecordFormat {
         return 8;
       case Table::LeaseHead:
         return 13;
+      case Table::LeaseRenewal:
+        return 14;
       case Table::NamedLease:
         return 12;
       case Table::Namespace:

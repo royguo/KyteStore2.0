@@ -20,13 +20,14 @@ bool Runtime::Configure(Options& o) {
          o.workers <= std::min<uint32_t>(32, o.max_inbound) && o.max_message_bytes <= (16u << 20);
 }
 bool Runtime::Live() const { return !stopping_ && SystemUtil::MonotonicMillis() < expires_.load(); }
-Status Runtime::Start(bool background) {
+Status Runtime::Start(bool background, kytestore_shard_placement_t placement) {
   background_ = background;
   // Bind before publishing an address. Workers refuse traffic until the grant is visible locally.
   if (auto s = listener_.Start(options_, [this](int fd) { return Receive(fd); }); s.code) return s;
   auto start = SystemUtil::MonotonicMillis();
-  auto status = kytestore_blob_topology_join(&client_, scope_.Native(), options_.advertise_ipv4, listener_.Port(),
-                                             options_.read_only, options_.lease_ms, &ticket_);
+  auto status =
+      kytestore_blob_topology_join_with_placement(&client_, scope_.Native(), options_.advertise_ipv4, listener_.Port(),
+                                                  options_.read_only, options_.lease_ms, placement, &ticket_);
   if (status.code) return status;
   expires_ = start + ticket_.remaining_ms;
   if (!Live()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};

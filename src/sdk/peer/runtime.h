@@ -1,5 +1,6 @@
 #pragma once
 #include <condition_variable>
+#include <memory>
 
 #include "kytestore/cpp/topology.h"
 #include "sdk/c_api/client_handle.h"
@@ -24,8 +25,9 @@ class Runtime {
         pool_(options) {}
   ~Runtime() { Stop(); }
   static bool Configure(Options&);
-  Status Start(bool background);
-  Status CachedWriters(uint16_t first, uint64_t* ids, size_t count);
+  Status Start(bool background, kytestore_shard_placement_t placement);
+  Status CachedTopology(kytestore_topology_snapshot_t*);
+  Status CachedWriters(uint16_t first, uint64_t* ids, Member* members, size_t count);
   Status Call(uint64_t destination, std::string_view request, std::string& reply);
   kytestore_peer_info_t Info();
 
@@ -51,8 +53,9 @@ class Runtime {
   std::condition_variable changed_;
   std::atomic<bool> stopping_{false};
   std::thread heartbeat_;
-  std::timed_mutex refresh_;     // Single in-flight RS snapshot refresh.
-  TopologySnapshot routes_;      // Cached endpoints and the matching shard election, replaced together.
+  std::timed_mutex refresh_;  // Single in-flight RS snapshot refresh.
+  std::shared_ptr<const TopologySnapshot>
+      routes_;                   // Cached endpoints and the matching shard election, replaced together.
   bool background_ = false;      // Fixed before listener startup. Disables synchronous discovery on both ends.
   std::thread watcher_;          // Independent of renewal, even when an RS lookup times out.
   bool requested_ = false;       // A routing miss woke the watcher. Coalesced under mutex_.

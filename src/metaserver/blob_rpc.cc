@@ -166,11 +166,19 @@ void BlobRpc::Serve(int fd, const protocol::ControlFrame::Frame& request, Servic
           s = InvokeBlobMethod<BlobState, BlobId>(r, output,
                                                   [&](auto id, auto& out) { return service->StatBlob(call, id, out); });
           break;
+        case Wire::Op::RenewNamedLease:
+          s = InvokeBlobMethod<kytestore_lease_state_t, uint16_t, std::string_view, uint64_t, uint64_t, uint32_t>(
+              r, output, [&](auto ns, auto name, auto owner, auto fence, auto ttl, auto& state) {
+                return service->ChangeLease(m, ns, name, KYTESTORE_LEASE_RENEW, owner, fence, ttl, {}, state);
+              });
+          break;
         case Wire::Op::ChangeLease:
           s = InvokeBlobMethod<kytestore_lease_state_t, uint16_t, std::string_view, uint32_t, uint64_t, uint64_t,
                                uint32_t, BlobId>(
               r, output,
               [&](auto ns, auto name, auto action, auto owner, auto fence, auto ttl, auto head, auto& state) {
+                if (action == KYTESTORE_LEASE_RENEW)
+                  return Status{KYTESTORE_INVALID_ARGUMENT, "use a scoped heartbeat to renew a named lease"};
                 return service->ChangeLease(m, ns, name, action, owner, fence, ttl, head, state);
               });
           break;
@@ -181,6 +189,12 @@ void BlobRpc::Serve(int fd, const protocol::ControlFrame::Frame& request, Servic
               [&](auto ns, auto name, auto owner, auto fence, auto directory, const auto& ids, auto head,
                   auto& result) {
                 return service->ChangeLeaseHeads(m, ns, name, owner, fence, directory, ids, head, result);
+              });
+          break;
+        case Wire::Op::InspectLeaseHeads:
+          s = InvokeBlobMethod<std::vector<BlobId>, uint16_t, std::string_view, std::vector<uint64_t>>(
+              r, output, [&](auto ns, auto directory, const auto& ids, auto& heads) {
+                return service->InspectLeaseHeads(call, ns, directory, ids, heads);
               });
           break;
         case Wire::Op::InspectLease:

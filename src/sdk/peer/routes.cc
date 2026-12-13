@@ -1,6 +1,7 @@
 #include "protocol/topology/types.h"
 #include "sdk/core/blob_runtime.h"
 #include "sdk/peer/runtime.h"
+#include "sdk/topology/snapshot.h"
 
 namespace kytestore::blob::peer {
 Status Runtime::LoadRoutes(const Deadline& d) {
@@ -14,12 +15,15 @@ Status Runtime::LoadRoutes(const Deadline& d) {
   const auto start = SystemUtil::MonotonicMillis();
   auto s = client_.runtime->directory.Roots().PluginTopology(request, reply, d.Remaining());
   if (!s.ok()) return {static_cast<kytestore_status_t>(s.code), static_cast<kytestore_status_t>(s.cause)};
-  TopologySnapshot next;
-  next.Assign(scope_.shard_count, {reply.members.size(), reply.members.data()});
+  auto next = std::make_shared<TopologySnapshot>();
+  next->members_ = std::move(reply.members);
+  next->masks_ = std::move(reply.masks);
+  next->Elect(scope_.shard_count);
+  std::shared_ptr<const TopologySnapshot> ready = std::move(next);
   // Never hold the lookup lock across network I/O, allocation or destruction of the old snapshot.
   {
     std::lock_guard lock(mutex_);
-    std::swap(routes_, next);
+    routes_.swap(ready);
     cached_until_ = start + options_.route_cache_ms;
     negative_until_ = 0;
   }
@@ -56,7 +60,24 @@ void Runtime::WatchRoutes() noexcept {
   }
 }
 
-Status Runtime::CachedWriters(uint16_t first, uint64_t* ids, size_t count) {
+Status Runtime::CachedTopology(kytestore_topology_snapshot_t* output) {
+  if (!background_) return {KYTESTORE_UNSUPPORTED, 0};
+  if (!Live()) return {KYTESTORE_CLOSED, 0};
+  std::shared_ptr<const TopologySnapshot> view;
+  {
+    std::lock_guard lock(mutex_);
+    if (SystemUtil::MonotonicMillis() < cached_until_) view = routes_;
+  }
+  if (!view) {
+    RequestRefresh();
+    return {KYTESTORE_UNAVAILABLE, 0};
+  }
+  // Copies of large memberships must never delay a foreground endpoint lookup.
+  topology_api::Export(view->members_, view->masks_, output);
+  return {};
+}
+
+Status Runtime::CachedWriters(uint16_t first, uint64_t* ids, Member* members, size_t count) {
   if (!background_) return {KYTESTORE_UNSUPPORTED, 0};
   if (!Live()) return {KYTESTORE_CLOSED, 0};
   if (first >= scope_.shard_count || count > size_t(scope_.shard_count - first)) return {KYTESTORE_OUT_OF_RANGE, 0};
@@ -65,8 +86,11 @@ Status Runtime::CachedWriters(uint16_t first, uint64_t* ids, size_t count) {
     if (SystemUtil::MonotonicMillis() < cached_until_) {
       // Preserve holes and a single election view across the range. Placement belongs to the caller.
       for (size_t i = 0; i < count; ++i) {
-        const auto* writer = routes_.Writer(static_cast<uint16_t>(first + i));
-        ids[i] = writer ? writer->sdk_id : 0;
+        const auto* writer = routes_->Writer(static_cast<uint16_t>(first + i));
+        if (members)
+          members[i] = writer ? *writer : Member{};
+        else
+          ids[i] = writer ? writer->sdk_id : 0;
       }
       return {};
     }
@@ -80,7 +104,7 @@ Status Runtime::Resolve(uint64_t id, const Deadline& d, Member& result) {
     std::lock_guard lock(mutex_);
     const auto now = SystemUtil::MonotonicMillis();
     if (loaded || now < cached_until_) {
-      if (const auto* member = routes_.Find(id)) {
+      if (const auto* member = routes_->Find(id)) {
         result = *member;
         return {};
       }

@@ -243,6 +243,19 @@ class Sdk {
     return detail::BlobStatus(kytestore_blob_change_lease(client_, ns, detail::BlobView(name), KYTESTORE_LEASE_PUBLISH,
                                                           state.owner, state.fence, 0, head, &out));
   }
+  // Read published heads in one snapshot without a grant. Pass strictly increasing IDs.
+  // A zero pointer denotes an unpublished slot. Files remain subject to reclamation by the publisher.
+  Status InspectLeaseHeads(uint16_t ns, std::string_view directory, const std::vector<uint64_t>& ids,
+                           std::vector<BlobId>& heads) const try {
+    if (ids.empty() || ids.size() > KYTESTORE_LEASE_HEAD_BATCH_MAX) return {KYTESTORE_INVALID_ARGUMENT, {}};
+    std::vector<BlobId> next(ids.size());
+    auto s = detail::BlobStatus(kytestore_blob_inspect_lease_heads(client_, ns, detail::BlobView(directory), ids.data(),
+                                                                   ids.size(), next.data()));
+    if (s.ok()) heads.swap(next);
+    return s;
+  } catch (const std::bad_alloc&) {
+    return {KYTESTORE_OUT_OF_MEMORY, {}};
+  }
   // Bind all IDs or none. The ordered heads survive grant changes and are independent of the lease's own head.
   Status BindLeaseHeads(uint16_t ns, std::string_view name, const kytestore_lease_state_t& grant,
                         std::string_view directory, const std::vector<uint64_t>& ids, std::vector<BlobId>& heads) const

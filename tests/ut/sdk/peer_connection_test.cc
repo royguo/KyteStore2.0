@@ -52,10 +52,38 @@ static void LostReply(PeerConnection& peer, PluginTopology& directory) {
   assert(unreachable.code == KYTESTORE_UNAVAILABLE && calls == 1 && out == "previous");
   assert(directory.Leave(ticket).ok());
 }
+static void DefaultPlacement(Sdk& sdk, PeerOptions options) {
+  const TopologyScope scope{1, "default-c-placement", 3};
+  const auto handler = [](void*, uint64_t, kytestore_blob_string_view_t body, kytestore_peer_reply_t* reply) {
+    return kytestore_blob_peer_reply_set(reply, body);
+  };
+  options.route_cache_ms = 1000;
+  kytestore_peer_t *direct = nullptr, *background = nullptr;
+  auto* client = sdk.NativeHandle();
+  assert(!kytestore_blob_peer_open(client, scope.Native(), options, handler, nullptr, &direct).code);
+  assert(!kytestore_blob_peer_open_background(client, scope.Native(), options, handler, nullptr, &background).code);
+  kytestore_topology_snapshot_t cached{};
+  assert(kytestore_blob_peer_cached_topology(direct, &cached).code == KYTESTORE_UNSUPPORTED);
+  assert(kytestore_blob_peer_cached_topology(background, nullptr).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(!kytestore_blob_peer_cached_topology(background, &cached).code && cached.count == 2);
+  assert(kytestore_blob_peer_cached_topology(background, &cached).code == KYTESTORE_INVALID_ARGUMENT);
+  kytestore_blob_topology_snapshot_free(&cached);
+  TopologyMember writers[3]{};
+  assert(kytestore_blob_peer_cached_writer_members(direct, 0, writers, 3).code == KYTESTORE_UNSUPPORTED);
+  assert(!kytestore_blob_peer_cached_writer_members(background, 0, writers, 3).code);
+  assert(writers[0].sdk_id == kytestore_blob_peer_info(direct).sdk_id && writers[0].sdk_id);
+  assert(writers[1].sdk_id == kytestore_blob_peer_info(background).sdk_id && writers[1].sdk_id);
+  assert(!writers[2].sdk_id);
+  for (const auto& writer : writers) assert(!writer.pinned && !writer.shard_only);
+  kytestore_blob_peer_close(background);
+  kytestore_blob_peer_close(direct);
+}
 static void BackgroundRoutes(Sdk& sdk, PeerOptions o, std::atomic<bool>& fail_list) {
   TopologyScope scope{1, "background-routes", 1};
   PeerConnection writer, reader, successor;
   uint64_t owner = 999;
+  TopologySnapshot view;
+  assert(reader.CachedTopology(view).code == KYTESTORE_CLOSED);
   assert(reader.CachedWriter(0, owner).code == KYTESTORE_CLOSED);
   std::atomic<unsigned> handled{0};
   auto echo = [&](uint64_t, std::string_view req, std::string& reply) -> Status {
@@ -65,24 +93,36 @@ static void BackgroundRoutes(Sdk& sdk, PeerOptions o, std::atomic<bool>& fail_li
   };
   o.read_only = 1;
   o.route_cache_ms = 100;
-  assert(reader.OpenWithBackgroundRoutes(sdk, scope, o, echo).ok());
+  TopologyMember member{};
+  assert(reader.CachedWriterMembers(0, &member, 1).code == KYTESTORE_CLOSED);
+  assert(reader.OpenWithBackgroundRoutes(sdk, scope, o, echo, {{0, 0}, true}).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(reader.OpenWithBackgroundRoutes(sdk, scope, o, echo, {{0}, true, 42}).ok());
+  assert(reader.CachedTopology(view).ok() && !view.Writer(0));
+  assert(view.Find(reader.Info().sdk_id)->capabilities == 42 && view.Find(reader.Info().sdk_id)->shard_only);
+  assert(reader.CachedWriterMembers(0, &member, 0).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(reader.CachedWriterMembers(0, nullptr, 1).code == KYTESTORE_INVALID_ARGUMENT);
   assert(reader.CachedWriter(0, owner).code == KYTESTORE_NOT_FOUND && owner == 999);
   assert(reader.CachedWriters(0, nullptr, 1).code == KYTESTORE_INVALID_ARGUMENT);
   assert(reader.CachedWriters(0, &owner, 0).code == KYTESTORE_INVALID_ARGUMENT && owner == 999);
   assert(reader.CachedWriters(0, &owner, SIZE_MAX).code == KYTESTORE_OUT_OF_RANGE && owner == 999);
   o.read_only = 0;
-  assert(writer.OpenWithBackgroundRoutes(sdk, scope, o, echo).ok());
+  assert(writer.OpenWithBackgroundRoutes(sdk, scope, o, echo, {{1}}).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(writer.OpenWithBackgroundRoutes(sdk, scope, o, echo, {{0}, true}).ok());
   const auto id = writer.Info().sdk_id;
   assert(writer.CachedWriter(17, owner).code == KYTESTORE_OUT_OF_RANGE && owner == 999);
   assert(writer.CachedWriter(0, owner).ok() && owner == id);
   Until([&] { return reader.CachedWriter(0, owner).ok() && owner == id; });
+  assert(reader.CachedWriterMembers(0, &member, 1).ok());
+  assert(member.sdk_id == id && member.shard_only && member.pinned && !member.shard_id);
   std::string out = "untouched";
   assert(reader.Call(999, "missing", out).code == KYTESTORE_UNAVAILABLE && out == "untouched");
   assert(reader.Call(id, "active", out).ok() && out == "active" && handled == 1);
 
   fail_list = true;
   Until([&] { return reader.CachedWriter(0, owner).code == KYTESTORE_UNAVAILABLE; });
+  assert(reader.CachedTopology(view).code == KYTESTORE_UNAVAILABLE && !view.Writer(0));
   assert(reader.CachedWriters(0, &owner, 1).code == KYTESTORE_UNAVAILABLE && owner == id);
+  assert(reader.CachedWriterMembers(0, &member, 1).code == KYTESTORE_UNAVAILABLE && member.sdk_id == id);
   assert(reader.Call(id, "expired", out).code == KYTESTORE_UNAVAILABLE && handled == 1 && out == "active");
   fail_list = false;
   Until([&] { return reader.CachedWriter(0, owner).ok() && writer.CachedWriter(0, owner).ok(); });
@@ -92,6 +132,8 @@ static void BackgroundRoutes(Sdk& sdk, PeerOptions o, std::atomic<bool>& fail_li
   assert(successor.CachedWriter(0, owner).ok() && owner == id);
   writer.Close();
   Until([&] { return reader.CachedWriter(0, owner).ok() && owner == successor.Info().sdk_id; });
+  assert(reader.CachedWriterMembers(0, &member, 1).ok());
+  assert(member.sdk_id == owner && !member.shard_only && !member.pinned);
   assert(reader.Call(owner, "moved", out).ok() && out == "moved" && handled == 3);
 
   // Independent work queues leave a shard unserved until its own writer registers.
@@ -107,8 +149,17 @@ static void BackgroundRoutes(Sdk& sdk, PeerOptions o, std::atomic<bool>& fail_li
   assert(b.CachedWriters(1, ids, 2).ok() && ids[0] == second && !ids[1]);
   a.Close();
   Until([&] { return b.CachedWriters(0, ids, 3).ok() && !ids[0] && ids[1] == second && !ids[2]; });
+  TopologyMember batch[3]{member, member, member};
+  assert(b.CachedWriterMembers(1, batch, 3).code == KYTESTORE_OUT_OF_RANGE && batch[0].sdk_id == member.sdk_id);
+  assert(b.CachedWriterMembers(0, batch, 3).ok() && !batch[0].sdk_id && batch[1].sdk_id == second && !batch[2].sdk_id);
   assert(b.CachedWriter(0, owner).code == KYTESTORE_NOT_FOUND);
   assert(b.CachedWriter(1, owner).ok() && owner == second);
+  assert(a.OpenWithBackgroundRoutes(sdk, queues, o, echo, {{2, 0}, true}).ok());
+  Until([&] { return b.CachedWriterMembers(0, batch, 3).ok() && batch[2].sdk_id == a.Info().sdk_id; });
+  assert(batch[0].sdk_id == batch[2].sdk_id && batch[1].sdk_id == second);
+  assert(b.CachedTopology(view).ok() && view.Writer(0)->sdk_id == view.Writer(2)->sdk_id);
+  assert(view.Shards(a.Info().sdk_id) == std::vector<uint16_t>({0, 2}));
+  assert(batch[0].shard_only && batch[2].shard_only && batch[2].shard_id == 2);
 }
 static void EndpointReuse(Sdk& sdk, PeerOptions o, std::atomic<unsigned>& collisions) {
   const TopologyScope group{1, "recycled-endpoints", 1};
@@ -152,6 +203,7 @@ void Run(uint16_t root, std::function<void()> expire, std::atomic<bool>& fail_li
   o.timeout_ms = 600;
   o.lease_ms = 1200;
   EndpointReuse(first, o, collisions);
+  DefaultPlacement(first, o);
   PeerConnection a, b, c;
   const auto echo = [](uint64_t sender, std::string_view req, std::string& out) -> Status {
     assert(sender);

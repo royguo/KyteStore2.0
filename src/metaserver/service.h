@@ -54,6 +54,8 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
                      uint64_t fence, uint32_t ttl_ms, BlobId head, kytestore_lease_state_t&);
   Status ChangeLeaseHeads(const Mutation&, uint16_t ns, std::string_view parent, uint64_t owner, uint64_t fence,
                           std::string_view directory, std::span<const uint64_t> ids, BlobId next, std::vector<BlobId>&);
+  Status InspectLeaseHeads(const Call&, uint16_t ns, std::string_view directory, std::span<const uint64_t> ids,
+                           std::vector<BlobId>&);
   Status InspectLease(const Call&, uint16_t ns, std::string_view name, kytestore_lease_state_t&);
   Status ListNamespaces(const Call&, uint16_t after_id, uint32_t limit, kytestore::NamespacePage&) override;
   Status ReadNamespaceUsage(const Call&, uint16_t ns, uint64_t after, NamespaceUsagePage&) override;
@@ -160,6 +162,8 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   using Access = MetadataStore::Access;
   using Targets = std::vector<root::LiveDisk>;
   Status ValidateCall(const Call&) const;
+  Status RenewNamedLease(const Mutation&, const StoreKey&, uint64_t owner, uint64_t fence, uint32_t ttl_ms,
+                         kytestore_lease_state_t&);
   static Status StoreResult(const Call&, Status);
   Status Transact(const Call&, Access, const std::function<Status(Transaction&)>&);
   Status ChangeState(const Mutation&, MutationMethod, uint64_t scope, const Arguments&, Change&, const Action&,

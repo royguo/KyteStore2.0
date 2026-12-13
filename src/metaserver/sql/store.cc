@@ -247,11 +247,17 @@ class SqlTransaction final : public Transaction {
     for (const auto& key : encoded) found.push_back(present.contains(key));
     return found;
   }
-  void PrefetchLeaseHeads(std::span<const StoreKey> keys) const override {
+  void PrefetchLeaseRows(std::span<const StoreKey> keys) const override {
     if (keys.size() < 2) return;
     std::vector<std::string> encoded;
     std::vector<metastore::SqlParam> params;
-    auto sql = "SELECT record_key,body FROM ms_records WHERE " + KeyList(Table::LeaseHead, keys, encoded, params) +
+    // A renewal needs the grant and its single overwriteable receipt. The table tags sort
+    // the parent before its receipt. Acquire both locks in that order in one SQL round trip.
+    const bool heartbeat = keys.size() == 2 && keys[0].table == Table::NamedLease &&
+                           keys[1].table == Table::LeaseRenewal && keys[0].owner == keys[1].owner &&
+                           keys[0].name == keys[1].name;
+    const auto table = heartbeat ? std::nullopt : std::optional{Table::LeaseHead};
+    auto sql = "SELECT record_key,body FROM ms_records WHERE " + KeyList(table, keys, encoded, params) +
                " ORDER BY record_key";
     sql += RowLock();
     SqlRows rows;
@@ -268,7 +274,7 @@ class SqlTransaction final : public Transaction {
     }
     while (i < keys.size()) cache_.insert_or_assign(keys[i++], std::nullopt);
   }
-  void SaveLeaseHeads(StorePage fresh, StorePage existing) override {
+  void SaveLeaseRows(StorePage fresh, StorePage existing) override {
     WriteRows(std::move(fresh), false, true);
     WriteRows(std::move(existing), true);
   }
@@ -521,14 +527,14 @@ class SqlTransaction final : public Transaction {
   }
 
  private:
-  std::string KeyList(Table table, std::span<const StoreKey> keys, std::vector<std::string>& encoded,
+  std::string KeyList(std::optional<Table> table, std::span<const StoreKey> keys, std::vector<std::string>& encoded,
                       std::vector<metastore::SqlParam>& params) const {
     std::string predicate = "cluster_id=? AND record_key IN (";
     encoded.reserve(keys.size());
     params.reserve(keys.size() + 1);
     params.emplace_back(cluster_id_);
     for (const auto& key : keys) {
-      if (key.table != table) RecordFormat::Invalid();
+      if (table && key.table != *table) RecordFormat::Invalid();
       params.emplace_back(SqlBytes{encoded.emplace_back(RowCodec::Key(key))});
       predicate += "?,";
     }

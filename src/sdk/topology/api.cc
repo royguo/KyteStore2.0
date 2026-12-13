@@ -1,9 +1,11 @@
+#include <algorithm>
 #include <cstring>
 
 #include "common/system_util.h"
 #include "protocol/topology/types.h"
 #include "sdk/c_api/client_handle.h"
 #include "sdk/core/blob_runtime.h"
+#include "sdk/topology/snapshot.h"
 
 namespace kytestore::blob::topology_api {
 using namespace kyte::root::topology;
@@ -45,8 +47,13 @@ using namespace kytestore::blob::topology_api;
 
 Status kytestore_blob_topology_join(kytestore_blob_client_t* client, Scope scope, uint32_t ip, uint16_t port,
                                     uint8_t read_only, uint32_t ttl, Ticket* t) {
+  return kytestore_blob_topology_join_with_placement(client, scope, ip, port, read_only, ttl, {}, t);
+}
+Status kytestore_blob_topology_join_with_placement(kytestore_blob_client_t* client, Scope scope, uint32_t ip,
+                                                   uint16_t port, uint8_t read_only, uint32_t ttl,
+                                                   kytestore_shard_placement_t placement, Ticket* t) {
   return WithScope(client, scope, Op::Join, [&](Request& r, Reply& out, auto send) {
-    if (!t) return invalid;
+    if (!t || !ValidPlacement(scope.shard_count, read_only, placement)) return invalid;
     if (!t->incarnation[0]) {
       if (t->sdk_id || t->sequence) return invalid;
       std::string nonce;
@@ -54,7 +61,13 @@ Status kytestore_blob_topology_join(kytestore_blob_client_t* client, Scope scope
       std::memcpy(t->incarnation, nonce.c_str(), 33);
     }
     if (!Identity(r, t)) return invalid;
-    r.member = {0, ip, port, 0, read_only};
+    const auto* ids = placement.shard_ids;
+    uint16_t first = placement.count ? *std::min_element(ids, ids + placement.count) : 0;
+    r.member = {0, ip, port, first, read_only, placement.count != 0, placement.shard_only, placement.capabilities};
+    if (placement.count > 1) {
+      r.mask.assign(MaskBytes(scope.shard_count), 0);
+      for (size_t i = 0; i < placement.count; ++i) r.mask[ids[i] / 8] |= 1u << (ids[i] % 8);
+    }
     r.ttl_ms = ttl;
     auto s = send();
     if (!s.code) {
@@ -87,18 +100,18 @@ Status kytestore_blob_topology_leave(kytestore_blob_client_t* client, Scope scop
 }
 Status kytestore_blob_topology_list(kytestore_blob_client_t* client, Scope scope,
                                     kytestore_topology_snapshot_t* snapshot) {
-  if (!snapshot || snapshot->members || snapshot->count) return invalid;
+  if (!snapshot || snapshot->members || snapshot->shard_masks || snapshot->count) return invalid;
   return WithScope(client, scope, Op::List, [&](Request&, Reply& out, auto send) {
     auto s = send();
-    if (s.code || out.members.empty()) return s;
-    auto members = std::make_unique<Member[]>(out.members.size());
-    std::copy(out.members.begin(), out.members.end(), members.get());
-    *snapshot = {out.members.size(), members.release()};
+    if (s.code) return s;
+    Export(out.members, out.masks, snapshot);
     return s;
   });
 }
 void kytestore_blob_topology_snapshot_free(kytestore_topology_snapshot_t* s) {
   if (s) {
+    if (s->shard_masks) delete[] s->shard_masks[0].data;
+    delete[] s->shard_masks;
     delete[] s->members;
     *s = {};
   }

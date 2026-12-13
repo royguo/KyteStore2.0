@@ -123,7 +123,53 @@ static void Inventory(uint16_t port, const InventoryPage& q, uint64_t cluster_id
   assert(::recv(fd.value, &extra, 1, 0) == 0);
 }
 
+static void PlacementWire() {
+  topology::Request request{topology::Op::Join,
+                            UINT64_MAX,
+                            UINT16_MAX,
+                            std::string(128, 'a'),
+                            UINT16_MAX,
+                            std::string(32, 'c'),
+                            {0, UINT32_MAX, UINT16_MAX, UINT16_MAX - 1, 0, 1, 1},
+                            topology::kMaxLeaseMs};
+  topology::Wire::Frame frame{};
+  topology::Request decoded;
+  request.member.capabilities = UINT8_MAX;
+  topology::Wire::Encode(request, frame);
+  assert(topology::Wire::Decode(frame, decoded) && decoded.Validate().ok());
+  assert(decoded.member.capabilities == UINT8_MAX);
+  assert(decoded.member.pinned && decoded.member.shard_id == UINT16_MAX - 1 && decoded.member.shard_only);
+  // A one-based shard number uses every value of uint16_t, including 65535.
+  request.member.shard_id = UINT16_MAX;
+  topology::Wire::Encode(request, frame);
+  assert(!topology::Wire::Decode(frame, decoded));
+  request.member.shard_id = request.member.pinned = request.member.shard_only = 0;
+  topology::Wire::Encode(request, frame);
+  assert(topology::Wire::Decode(frame, decoded) && !decoded.member.pinned && !decoded.member.shard_only);
+  size_t bytes = 0;
+  auto member = request.member;
+  member.sdk_id = 11;
+  member.pinned = 1;
+  topology::Wire::EncodeMember(member, frame);
+  assert(topology::Wire::DecodeMember(frame, decoded.member, bytes) && decoded.member.pinned &&
+         !decoded.member.shard_id);
+  member.read_only = 1;
+  topology::Wire::EncodeMember(member, frame);
+  assert(topology::Wire::DecodeMember(frame, decoded.member, bytes) && decoded.member.read_only);
+  member.shard_only = 1;
+  topology::Wire::EncodeMember(member, frame);
+  assert(topology::Wire::DecodeMember(frame, decoded.member, bytes) && decoded.member.capabilities == UINT8_MAX);
+  member.read_only = 2;
+  topology::Wire::EncodeMember(member, frame);
+  assert(!topology::Wire::DecodeMember(frame, decoded.member, bytes));
+  member.read_only = 0;
+  member.shard_only = 2;
+  topology::Wire::EncodeMember(member, frame);
+  assert(!topology::Wire::DecodeMember(frame, decoded.member, bytes));
+}
+
 static void TopologyBeforeReady(uint16_t port) {
+  PlacementWire();
   topology::Request request{};
   request.op = topology::Op::List;
   request.cluster = 42;
@@ -150,7 +196,7 @@ static void TopologyBeforeReady(uint16_t port) {
   assert(call(frame).code == Code::kClusterMismatch);
   request.cluster = 42;
   frame.fill(0);
-  std::string_view("KPT1\tbad").copy(frame.data(), frame.size());
+  std::string_view("KPT3\tbad").copy(frame.data(), frame.size());
   assert(call(frame).code == Code::kProtocolError);
 }
 class Registry {
@@ -224,6 +270,13 @@ static void CatalogContract(uint16_t root_port) {
   assert(sdk.PublishBoundHead(1, "catalog/head", lease, "records", UINT64_MAX, id).ok());
   assert(sdk.ReleaseLease(1, "catalog/head", lease).ok());
   assert(sdk.PublishBoundHead(1, "catalog/head", lease, "records", 0, id).code == KYTESTORE_CONFLICT);
+  assert(sdk.InspectLeaseHeads(0, "records", {0, 1, UINT64_MAX}, heads).ok());
+  assert(heads.size() == 3 && !heads[0].high && !heads[0].low && !heads[1].high && !heads[1].low &&
+         heads[2].high == id.high && heads[2].low == id.low);
+  assert(sdk.InspectLeaseHeads(1, "records", {}, heads).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(sdk.InspectLeaseHeads(1, "records", {1, 1}, heads).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(sdk.InspectLeaseHeads(81, "records", {UINT64_MAX}, heads).code == KYTESTORE_NAMESPACE_NOT_FOUND);
+  assert(heads.size() == 3 && heads.back().high == id.high && heads.back().low == id.low);
   kytestore_lease_state_t successor{};
   assert(sdk.AcquireLease(1, "next", 93, 30000, successor).ok());
   assert(sdk.BindLeaseHeads(1, "next", successor, "records", {0, UINT64_MAX}, heads).ok());
@@ -237,6 +290,8 @@ static void CatalogContract(uint16_t root_port) {
   assert(estimate.logical_bytes == 11 && estimate.physical_bytes == 12);
   assert(sdk.GetNamespaceUsage(0, estimate).ok() && !estimate.logical_bytes && !estimate.physical_bytes);
   assert(sdk.CreateNamespace(81, "retail", "order history").ok());
+  assert(sdk.InspectLeaseHeads(81, "records", {UINT64_MAX}, heads).ok());
+  assert(heads.size() == 1 && !heads[0].high && !heads[0].low);
   assert(sdk.CreateNamespace(81, "name-collision").code == KYTESTORE_ALREADY_EXISTS);
   assert(sdk.RenameNamespace(81, "sales").ok());
   assert(sdk.SoftDeleteNamespace(81).ok());

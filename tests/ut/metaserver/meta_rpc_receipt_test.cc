@@ -164,6 +164,41 @@ static void RejectedRequests(Fixture& f, BlobId blob) {
   const auto total = metrics.Totals();
   assert(total.requests == 27 && total.failures == total.requests);
 }
+
+static void InspectLeaseHeads() {
+  Fixture f;
+  ForegroundRpcMetrics metrics;
+  constexpr auto op = Wire::Op::InspectLeaseHeads;
+  const auto request = Body(uint16_t{1}, std::string_view{"slots"}, std::vector<uint64_t>{0, UINT64_MAX});
+  assert(Dispatch(f.a.get(), metrics, op, {}, request + "!").status.code == KYTESTORE_CORRUPTION);
+  const auto reply = Dispatch(f.b.get(), metrics, op, {}, request);
+  assert(reply.status.ok() && reply.body == Body(std::vector<BlobId>(2)));
+}
+
+static void NamedLeaseRenewal() {
+  Fixture f;
+  ForegroundRpcMetrics metrics;
+  constexpr uint16_t ns = 1;
+  constexpr std::string_view name = "manifest";
+  constexpr uint32_t ttl = 30;
+  kytestore_lease_state_t grant{};
+  assert(f.a->ChangeLease(f.Mut(), ns, name, KYTESTORE_LEASE_ACQUIRE, 11, 0, 10, {}, grant).ok());
+
+  // Neither the catalog mutation opcode nor a malformed heartbeat may bind the grant's issuer.
+  const auto wrong = Body(ns, name, uint32_t{KYTESTORE_LEASE_RENEW}, grant.owner, grant.fence, ttl, BlobId{});
+  assert(Dispatch(f.a.get(), metrics, Wire::Op::ChangeLease, {2, 1}, wrong).status.code == KYTESTORE_INVALID_ARGUMENT);
+  constexpr auto op = Wire::Op::RenewNamedLease;
+  const auto body = Body(ns, name, grant.owner, grant.fence, ttl);
+  assert(Dispatch(f.b.get(), metrics, op, {2, 1}, body + "!").status.code == KYTESTORE_CORRUPTION);
+  grant.expires_us = f.store.now + ttl * 1000;
+  for (auto* service : {f.a.get(), f.b.get()}) {
+    const auto reply = Dispatch(service, metrics, op, {3, 1}, body);
+    assert(reply.status.ok() && reply.hint.execution == kyte::control::Execution::OperationDecided);
+    assert(reply.body == Body(grant));
+    f.store.now += 1000;
+  }
+}
+
 static void SessionReplay(bool last) {
   Fixture f;
   ForegroundRpcMetrics metrics;
@@ -221,6 +256,8 @@ static void SessionReplay(bool last) {
 int Entry(int, char**) {
   SessionReplay(false);
   SessionReplay(true);
+  NamedLeaseRenewal();
+  InspectLeaseHeads();
   NamespaceListing();
   return 0;
 }

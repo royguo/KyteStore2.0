@@ -52,11 +52,22 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open_background(k
                                                                                kytestore_peer_options_t,
                                                                                kytestore_peer_handler_t, void* context,
                                                                                kytestore_peer_t**);
+// Same lifetime as peer_open. Set background to 1 for a warmed, periodically refreshed directory.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open_with_placement(
+    kytestore_blob_client_t*, kytestore_topology_scope_t, kytestore_peer_options_t, kytestore_shard_placement_t,
+    uint8_t background, kytestore_peer_handler_t, void* context, kytestore_peer_t**);
 // Read a nonempty range of shard writers from one local background snapshot without an RPC.
 // sdk_ids[i] receives the writer of first_shard + i, or zero for a vacant shard. No failover is implied.
 // On-demand peers return UNSUPPORTED. Errors, including expired snapshots, leave all outputs unchanged.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_writers(kytestore_peer_t*, uint16_t first_shard,
                                                                               uint64_t* sdk_ids, size_t count);
+// As above, with the elected writer and placement flags from the same snapshot. Vacancies return zeroed members.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_writer_members(
+    kytestore_peer_t*, uint16_t first_shard, kytestore_topology_member_t* writers, size_t count);
+// Copy the complete background snapshot, including readers and shard masks, without contacting RS.
+// Pass a zeroed output and release it with kytestore_blob_topology_snapshot_free.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_topology(kytestore_peer_t*,
+                                                                               kytestore_topology_snapshot_t*);
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_call(kytestore_peer_t*, uint64_t destination_sdk_id,
                                                                     kytestore_blob_string_view_t request,
                                                                     kytestore_peer_bytes_t* response);
