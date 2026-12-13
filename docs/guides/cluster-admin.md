@@ -107,16 +107,16 @@ To withdraw all targets without restarting the console, run
 
 ### Investigate a writer outage or stale follower
 
-The `shard_id` label identifies the first registered shard of the process. A multi-shard writer can be active only on a different shard. To inspect each fence or the full follower subscription, use [the local SDK snapshot](plugin-kitecache.md#routing-and-ownership).
+The `shard_id` metric label identifies the first shard registered by this SDK. A writer serves all its configured shards together. If MS rejects one grant, the writer stops serving all of them. The `shard_id` in the rejection log identifies the rejected shard and can differ from the metric label. Use [the local SDK snapshot](plugin-kitecache.md#routing-and-ownership) to inspect the full assignment.
 
 **Targets up** covers the whole deployment. The other live cards show only online SDKs in the selected Namespace. Each SDK counts events since its cache opened. Totals can drop if an application restarts or a scrape fails. Use **KiteCache history** to compare rates over time.
 
 | Signal | Interpretation |
 | --- | --- |
 | Writer and owned buckets | Counts only buckets served under live grants. Compare the `grants` and `shard_ids` fields returned by `LocalShard` when bucket counts drop. |
-| Follower and inactive writer | A Follower serves published views. A writer without a live grant needs an explicit restart. Close its old registration first. |
+| Follower and inactive writer | A Follower serves published views. Losing any grant stops the entire writer and its RS heartbeat. Check `kitecache_writer_stopped` and [restart explicitly](plugin-kitecache.md#restart-a-stopped-writer). |
 | Views and oldest check | Views include confirmed empty heads. Age measures time since confirmation of the least recently checked view. A dash indicates no view. Compare age with refresh errors and fallbacks to assess follower health. Age alone cannot measure data lag. |
-| Fallbacks and grant losses | The live counters start when each cache opens. A fallback sends a read to a writer. A loss records involuntary revocation. Open **KiteCache history** to compare acquisitions and losses over the selected time range. |
+| Fallbacks and grant losses | A fallback sends a read to a writer. Grant losses count the grants withdrawn from service. A writer holding four shards records four losses and emits one `kitecache_writer_stopped` event when a single grant fails. Use **KiteCache history** to compare acquisitions and losses. |
 | Get hit rate and request errors | The hit rate divides total hits by hits plus misses across the selected SDKs. With no hits or misses the rate is undefined. Errors appear separately by operation. Compare P99 application latency and forwarded requests around the same time. |
 | Keys removed | TTL counts expired keys removed. LRU counts live keys evicted under capacity pressure. |
 | Remote names unlinked | House Cleaner counts confirmed removal of file names and reports interrupted scans separately. Physical storage reclamation is asynchronous. |

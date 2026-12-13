@@ -8,5 +8,5 @@
 | [Run the cluster console](cluster-admin.md) | Inspect service and disk topology, compare disk utilization and failure rates in Grafana, and open the corresponding process log. |
 | [Open a server dashboard](process-dashboard.md) | Connect to one ChunkServer, MetaServer or RootServer and inspect its queues, capacity, settings, metrics and recent logs. |
 | [Use the Java Blob SDK](java-sdk.md) | Build the Java 17 binding, run the packaged example and handle synchronous and asynchronous I/O. |
-| [Use the KiteCache Plugin](plugin-kitecache.md) | Choose writer and follower shards, trace a forwarded key, configure TTL and LRU, and recover a damaged bucket. |
+| [Use the KiteCache Plugin](plugin-kitecache.md) | Choose writer and follower shards, trace a forwarded key, configure TTL and LRU, recover a damaged bucket and [restart a stopped writer](plugin-kitecache.md#restart-a-stopped-writer). |
 | [Use the RocksDB plugin](plugin-rocksdb.md) | Write a key with a Primary, read it from a Secondary and inspect a live database with the packaged RocksDB tools. [Explore a 2,048-shard service](plugin-rocksdb.md#example-deployment-with-2048-shards) |

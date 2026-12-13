@@ -52,7 +52,7 @@ kytestore::Status Join(const kytestore::Sdk& sdk, uint32_t local_ipv4, uint16_t 
 
 Call `Join` with shard 0 on one host and shard 1 on the other. Use the same pre-created namespace and a reachable host-order IPv4 address on each host. The default port is ephemeral. RS assigns the SDK IDs. Each writer serves 64 buckets with 512 MiB of user capacity each.
 
-**Upgrade** — Use SDK ABI 18, RS topology protocol 4 and KiteCache peer format `KCV3` together. Upgrade all KiteCache clients together. The `KiteCache/6` descriptor selects `KiteCacheFiles/5` directories with immutable Blob IDs. Opening a version 4 or 5 descriptor returns `UNSUPPORTED` and leaves the old data intact. Start in a fresh namespace and warm the cache from the application source.
+**Upgrade** — Deploy MS and the Blob SDK with batch renewal support first. Use SDK ABI 18, RS topology protocol 4 and KiteCache peer format `KCV3` together. Upgrade all KiteCache clients together. The `KiteCache/6` descriptor selects `KiteCacheFiles/5` directories with immutable Blob IDs. Opening a version 4 or 5 descriptor returns `UNSUPPORTED` and leaves the old data intact. Start in a fresh namespace and warm the cache from the application source.
 
 | Setting | Contract |
 |---|---|
@@ -66,7 +66,7 @@ Call `Join` with shard 0 on one host and shard 1 on the other. Use the same pre-
 | Other `follower` options | Background refresh interval, staleness bound and optional writer fallback. |
 | `publish_interval_ms` | Optional writer timer for dirty buckets. Default 0 disables the timer. Native publication and explicit `Flush()` still work. |
 | `peer.max_message_bytes` | Default 1 MiB, maximum 16 MiB. Use the same limit everywhere. A remote request needs 30 bytes plus the key and any Put value. A Get reply must fit the entire value. |
-| `peer.lease_ms` | Default 9 seconds. The writer renews each MS grant separately from the one RS membership. Its local admission window closes before expiry. |
+| `peer.lease_ms` | Default 9 seconds. One worker renews MS grants in batches every 3 seconds by default. The whole writer stops if it cannot confirm all grants within its 8-second local window. |
 
 A writable opener uses a named lease to publish the instance descriptor. Concurrent initializers reuse the winning descriptor. A capacity, count or protection mismatch returns `CONFLICT` before peer registration. A reader cannot create the instance. If the listener fails after publication, fix its endpoint and reopen with the same configuration. Use a fresh namespace for KiteCache when moving from the earlier experimental Cache plugin. Build all participants against matching SDK and plugin versions.
 
@@ -94,11 +94,11 @@ The writer serves shards 0 and 2. The reader subscribes to 1 and 3. To accept wr
 | Any requested shard already has a writer | The whole writer registration fails with `CONFLICT`. No subset becomes active. |
 | No live writer for a shard | Mutations return `UNAVAILABLE` once cached routes expire. Subscribed readers can still use published views. |
 | Writer exits | Start a replacement with explicit IDs after shutdown or lease expiry. No other process changes its list. |
-| One writer grant is lost | That shard stops serving locally. Healthy grants continue. Close the affected SDK before restarting it because its RS registration can remain live. |
+| One writer grant is lost | All shards on that writer stop serving. The peer stops renewing its RS registration. [Diagnose and restart the writer](#restart-a-stopped-writer). |
 
 ## Routing and ownership
 
-See [KiteCache routing and writer authority](../design/kitecache.md) for the relationship between registration, effective placement and MS grants. An SDK can be registered for several shards but hold only some of their grants.
+See [KiteCache routing and writer authority](../design/kitecache.md) for the relationship between registration, effective placement and MS grants. A writer serves only while it holds every configured grant. A cached RS entry can briefly outlive that authority.
 
 `KiteCache::BucketForKey` hashes the binary key with FNV-1a and reduces it modulo `bucket_count`. Bucket `i` always belongs to shard `i % shard_count`. Only a writer that holds the MS grant and the bucket binding can publish data.
 
@@ -135,7 +135,41 @@ Routing uses a local snapshot. Background membership refresh can lag behind a ch
 
 - `Info()` returns the SDK ID and first registered shard. `Topology()` copies the cached peer membership. `TopologySnapshot::Shards(id)` lists RS roles. `BucketOwner()` reports a writer endpoint only when the peer snapshot and local routing table agree. This hint cannot guarantee remote readiness.
 - `LocalShard()` reports configured `shard_ids`, active writer `grants` and writable `buckets`. Readers have no grants. Compare each grant with its own shard ID and fence.
-- One thread renews each writer grant separately. A failed initialization releases partial grants and leaves the group. During operation a definitive loss closes that shard's local admission. `Flush()` still visits healthy buckets and reports incomplete coverage.
+- A temporary timeout keeps the old deadline and triggers a retry. A stale fence or an expired deadline stops all local KV calls, forwarding and publication on this writer. Other writers and readers keep their roles.
+
+## Restart a stopped writer
+
+The writer retries a temporary failure only while the previous lease is still valid locally. A `kitecache_renew_failed` warning can be followed by a successful retry. Look for `event=kitecache_writer_stopped` on the application's standard error stream to confirm that the writer has stopped. The application and its Blob SDK stay alive for diagnosis. Unpublished writes can be lost.
+
+For example, a writer with 257 shards sends two MS requests per round, covering up to 256 grants each. If the first reply arrives after the local deadline, the writer stops all 257 shards. The following event is shown on several lines for readability.
+
+```text
+event=kitecache_writer_stopped namespace_id=2 sdk_id=1 shard_id=0 fence=1 shard_count=257
+reason=lease_expired code=10 status=deadline_exceeded cause=0 cause_status=ok
+lease_ms=9000 last_confirmed_send_age_ms=8154 last_step=ms_renewal
+rs_heartbeat=stopped action=restart_writer
+```
+
+Here 8,154 ms have elapsed since the start of the last fully confirmed round. That exceeds the default 8,000 ms local limit. An explicit rejection identifies the failing shard. On a timeout during an MS request, `shard_id` identifies the first shard in that batch. Check the whole assignment.
+
+Use the terminal event's `reason` to choose the first check.
+
+| Reason | First check |
+|---|---|
+| `ms_renewal` or `ms_inspection` | Compare the logged owner and fence with the current MS grant. Look for a rejected heartbeat or a changed publication. |
+| `lease_expired` | Compare `last_confirmed_send_age_ms` with the local cutoff. Use `last_step` to distinguish an RS membership check, MS renewal or waiting for the next round. Check process pauses, MS latency and RS route freshness. A timeout can occur before a failed reply arrives, so `cause_status=ok` can accompany `status=deadline_exceeded`. |
+| `rs_membership` | Check the registered endpoint, SDK ID and shard list from another live SDK. |
+| `ms_publication` | Verify the published bucket after restart. A lost publication reply can hide a committed update. |
+| `bucket_failure` | Check application memory pressure and the logged status before restarting. |
+
+### Restore service
+
+1. Inspect `LocalShard()` and `GetMetricsText()` on the stopped writer. The configured `shard_ids` remain visible, `grants` and `buckets` are empty, and `kytestore_kitecache_active_writer` is zero. New KV calls and `Flush()` return `CONFLICT`.
+2. Stop new application calls and let in-flight calls finish. Call `Close()` and then `Initialize(sdk, options)` with the same namespace and intended `shard_ids`. To keep the old process for diagnosis, start a separate writer after the old registrations and grants expire.
+3. If startup returns `CONFLICT` or `BUSY`, check the [KiteCache dashboard](cluster-admin.md#investigate-a-writer-outage-or-stale-follower) and the topology on another live SDK. RS membership and MS grants expire independently. If another writer already serves the shards, use it. Otherwise retry initialization with backoff.
+4. Before resuming traffic, verify that `LocalShard()` reports a grant for every requested shard and the active writer gauge is one. Other SDKs learn the new endpoint during background refresh. A request using an old route can still fail during that interval.
+
+There is no automatic restart or reader promotion. A delayed successful heartbeat cannot restore the old instance. To limit the number of shards affected by a single process failure, distribute fixed shard sets across more writer instances.
 
 ## Choose a read path
 
@@ -274,7 +308,7 @@ These settings can change at reopen. All sizes are bytes in the [public options]
 
 ## Recovery and retries
 
-`RecoveryPolicy::kBestEffort` reopens the last usable remote state by default. WAL is disabled. A crash can lose an acknowledged Put or Delete before publication. `RecoveryPolicy::kCleanStart` clears a one-shard, one-bucket cache once during exclusive writer initialization. `Close` attempts a final local publication. Call `Flush` explicitly to check its result.
+`RecoveryPolicy::kBestEffort` reopens the last usable remote state by default. WAL is disabled. A crash can lose an acknowledged Put or Delete before publication. `RecoveryPolicy::kCleanStart` clears a one-shard, one-bucket cache once during exclusive writer initialization. `Close` attempts a final local publication while the writer still holds all its grants. Call `Flush` explicitly to check its result.
 
 ```mermaid
 sequenceDiagram
@@ -295,7 +329,7 @@ sequenceDiagram
             MS-->>W: New head committed
             W->>W: Reopen bucket and reclaim old files
         else Lease expired or outcome unknown
-            W->>MS: Reacquire and inspect committed heads
+            W->>W: Stop writer and wait for an explicit restart
         end
     end
 ```

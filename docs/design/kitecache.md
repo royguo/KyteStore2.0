@@ -55,13 +55,34 @@ Admission requires the complete set of grants and matching RS membership. A fail
 
 | Event | Behavior |
 |---|---|
-| Renewal succeeds | Only the matching [lease window](../../plugin/kitecache/src/shard/ownership.h) advances from its RPC start. A 9-second lease uses an 8-second local window and a 3-second renewal interval. |
-| Renewal fails transiently | The worker visits the remaining shards and retries within the old deadline. An ambiguous response cannot extend the window. |
-| A grant expires, MS rejects its fence, or publication has an uncertain outcome | The shard stops admitting local reads and writes. Other valid shards continue. A manual `Flush` visits healthy buckets and reports a conflict for incomplete coverage. |
+| Renewal succeeds | All batches must succeed before the [writer deadline](../../plugin/kitecache/src/shard/ownership.h) advances. It starts at the first send of the round. A 9-second lease uses an 8-second local window and a 3-second renewal interval. |
+| Renewal fails transiently | Keep the previous deadline. Retry the round after at most 250 ms. Bound each RPC by the smaller of the renewal interval and the remaining window. |
+| A grant expires, MS rejects a fence, RS confirms the registration is gone, or publication has an uncertain outcome | Stop the entire writer. Reject local work and forwarding, stop MS and RS renewals, and retain local diagnostics. A delayed success cannot reactivate this instance. |
 | One published input is permanently lost | The writer can rebuild that bucket under a valid grant. [Recovery](../guides/plugin-kitecache.md) keeps the other buckets available. |
-| The process exits or its membership expires | The registered set becomes vacant. Readers may continue using published heads. Replacement requires a new process configured for the desired shards. |
+| The process exits or its membership expires | The registered set becomes vacant. Readers may continue using published heads. Replacement requires explicit initialization with the desired shards. |
 
-RS membership and MS publication authority have different lifetimes. A running process can retain its registration after losing an MS grant. Close that instance before replacing it. The controller never reacquires lost grants or promotes readers. If the entire RS lease expires, renewal can no longer confirm any writer in the process.
+The worker submits up to 256 distinct resource names per [MS heartbeat](plugin-runtime.md#named-resource-leases). There is one independent MS fence per shard and one local deadline for the writer. A partial success at MS leaves the local deadline unchanged. Foreground calls check the shared deadline in constant time without calling MS. Bucket publication still validates the individual fence at MS. A slow or failed bucket restore can be retried independently while all grants remain valid.
+
+```mermaid
+sequenceDiagram
+    participant W as Writer SDK
+    participant MS as MetaServer
+    participant RS as RootServer
+    participant P as Other SDKs
+    W->>MS: BatchRenewLeases for all assigned shards
+    alt All grants renewed in time
+        MS-->>W: OK for each fence
+        W->>W: Advance the common deadline
+    else One fence rejected or old deadline reached
+        W->>W: Close admission and stop all renewals
+        W->>W: Log the cause and keep diagnostics available
+        RS->>RS: Expire the last registration
+        P->>RS: Refresh membership in the background
+        RS-->>P: No route to the old writer
+    end
+```
+
+The first observer of a terminal failure calls `PeerConnection::StopHeartbeat()` once. RS needs no knowledge of MS leases. Its last membership deadline and each MS lease can expire at different times. Old routes can still fail while snapshots refresh. An application can explicitly restart the writer after expiry, even if the previous process stays alive for diagnosis. An old instance never reacquires grants or promotes readers. See the [multi-batch unit test](../../plugin/kitecache/tests/ut/ownership_test.cc) and [restart scenarios](../../plugin/kitecache/tests/chaos/shard_chaos.py).
 
 ## Follower visibility and diagnostics
 
