@@ -24,10 +24,9 @@ using namespace kytestore::blob::peer;
 kytestore_blob_status_t kytestore_blob_peer_validate_options(Options options) {
   return {Runtime::Configure(options) ? KYTESTORE_OK : KYTESTORE_INVALID_ARGUMENT, 0};
 }
-Status kytestore_blob_peer_open_with_placement(kytestore_blob_client_t* client, kytestore_topology_scope_t scope,
-                                               Options options, kytestore_shard_placement_t placement,
-                                               uint8_t background, kytestore_peer_handler_t handler, void* context,
-                                               kytestore_peer_t** out) {
+Status kytestore_blob_peer_open(kytestore_blob_client_t* client, kytestore_topology_scope_t scope, Options options,
+                                kytestore_shard_placement_t placement, uint8_t background,
+                                kytestore_peer_handler_t handler, void* context, kytestore_peer_t** out) {
   if (!client) return {KYTESTORE_CLOSED, 0};
   if (!handler || !out || *out || !scope.shard_count || !scope.group.data || !scope.group.size ||
       scope.group.size > 128 || background > 1 ||
@@ -49,15 +48,6 @@ Status kytestore_blob_peer_open_with_placement(kytestore_blob_client_t* client, 
       if (s.code != KYTESTORE_ALREADY_EXISTS || options.port || attempt == 3 || peer->runtime.Info().sdk_id) return s;
     }
   });
-}
-Status kytestore_blob_peer_open(kytestore_blob_client_t* client, kytestore_topology_scope_t scope, Options options,
-                                kytestore_peer_handler_t handler, void* context, kytestore_peer_t** out) {
-  return kytestore_blob_peer_open_with_placement(client, scope, options, {}, false, handler, context, out);
-}
-Status kytestore_blob_peer_open_background(kytestore_blob_client_t* client, kytestore_topology_scope_t scope,
-                                           Options options, kytestore_peer_handler_t handler, void* context,
-                                           kytestore_peer_t** out) {
-  return kytestore_blob_peer_open_with_placement(client, scope, options, {}, true, handler, context, out);
 }
 Status kytestore_blob_peer_cached_topology(kytestore_peer_t* peer, kytestore_topology_snapshot_t* output) {
   if (!peer) return {KYTESTORE_CLOSED, 0};

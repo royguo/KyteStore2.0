@@ -12,7 +12,6 @@
 #include "kytestore/c/blob.h"
 #include "kytestore/c/lease.h"
 #include "kytestore/c/peer.h"
-#include "kytestore/c/resource_topology.h"
 #include "kytestore/c/topology.h"
 
 enum class Fault {
@@ -39,10 +38,9 @@ enum class Fault {
   BadAge,
   LostPeer,
   FailRenew,
-  BlockBind,
-  LoseBind,
   LoseSecond,
-  StalePlan,
+  RevokeZero,
+  BusySecond,
   Full,
   Unavailable,
   ArmDirectoryRead,
@@ -117,14 +115,12 @@ bool ArmFileFault(std::string_view name) {
     fault = Fault::ReaderDelete;
   else if (name == "lost-peer")
     fault = Fault::LostPeer;
-  else if (name == "block-bind")
-    fault = Fault::BlockBind;
-  else if (name == "stale-map")
-    fault = Fault::StalePlan;
+  else if (name == "revoke-zero")
+    fault = Fault::RevokeZero;
+  else if (name == "busy-second")
+    fault = Fault::BusySecond;
   else if (name == "lose-second")
     fault = Fault::LoseSecond;
-  else if (name == "lost-bind")
-    fault = Fault::LoseBind;
   else if (name == "fail-renew")
     fault = Fault::FailRenew;
   else if (name == "block")
@@ -170,15 +166,15 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_peer_call(kytestore_pee
   mode = Fault::BadAge;
   if (fault.compare_exchange_strong(mode, Fault::None)) {
     changed.assign(req.data, req.size);
-    if (!changed.starts_with("KCV2") || changed.size() < 38 || changed[5] != 1) return {KYTESTORE_INTERNAL, 0};
+    if (!changed.starts_with("KCV3") || changed.size() < 30 || changed[5] != 1) return {KYTESTORE_INTERNAL, 0};
     changed[5] = 2;
     req = {changed.data(), changed.size()};
   }
   mode = Fault::ReaderDelete;
   if (fault.compare_exchange_strong(mode, Fault::None)) {
-    // Send a structurally valid KCV2 Delete from a reader. The owner must check the source role.
+    // Send a structurally valid KCV3 Delete from a reader. The owner must check the source role.
     changed.assign(req.data, req.size);
-    if (!changed.starts_with("KCV2") || changed.size() < 38 || changed[4] != 2) return {KYTESTORE_PROTOCOL_ERROR, 0};
+    if (!changed.starts_with("KCV3") || changed.size() < 30 || changed[4] != 2) return {KYTESTORE_PROTOCOL_ERROR, 0};
     changed[4] = 3;
     req = {changed.data(), changed.size()};
   }
@@ -199,19 +195,6 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_peer_reply_set(kytestor
   return __real_kytestore_blob_peer_reply_set(reply, bytes);
 }
 
-extern "C" decltype(kytestore_blob_read_assignments) __real_kytestore_blob_read_assignments;
-extern "C" kytestore_blob_status_t __wrap_kytestore_blob_read_assignments(kytestore_blob_client_t* client,
-                                                                          kytestore_resource_scope_t scope,
-                                                                          kytestore_resource_snapshot_t* snapshot) {
-  ++io.lists;
-  auto s = __real_kytestore_blob_read_assignments(client, scope, snapshot);
-  Fault mode = Fault::StalePlan;
-  if (!s.code && fault.compare_exchange_strong(mode, Fault::None)) {
-    kytestore_blob_resource_snapshot_free(snapshot);
-    return {KYTESTORE_CONFLICT, 0};
-  }
-  return s;
-}
 extern "C" decltype(kytestore_blob_topology_list) __real_kytestore_blob_topology_list;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_topology_list(kytestore_blob_client_t* client,
                                                                        kytestore_topology_scope_t scope,
@@ -235,6 +218,8 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_unlink_by_prefix(
   return s;
 }
 
+static std::atomic<uint64_t> head_batches{0}, inspected_slots{0};
+HeadIo HeadCounters() { return {head_batches.load(), inspected_slots.load()}; }
 extern "C" decltype(kytestore_blob_inspect_lease_heads) __real_kytestore_blob_inspect_lease_heads;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_inspect_lease_heads(kytestore_blob_client_t* client,
                                                                              uint16_t ns,
@@ -242,6 +227,8 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_inspect_lease_heads(kyt
                                                                              const uint64_t* ids, size_t count,
                                                                              kytestore_blob_id_t* result) {
   ++io.inspections;
+  ++head_batches;
+  inspected_slots += count;
   return __real_kytestore_blob_inspect_lease_heads(client, ns, directory, ids, count, result);
 }
 extern "C" decltype(kytestore_blob_inspect_lease) __real_kytestore_blob_inspect_lease;
@@ -379,12 +366,6 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_change_lease_heads(
   if (s.code || head.low) return s;
   Fault mode = Fault::LoseSecond;
   if (bindings.load() == 2 && fault.compare_exchange_strong(mode, Fault::None)) return {KYTESTORE_OUTCOME_UNKNOWN, 0};
-  mode = Fault::LoseBind;
-  if (fault.compare_exchange_strong(mode, Fault::None)) return {KYTESTORE_OUTCOME_UNKNOWN, 0};
-  mode = Fault::BlockBind;
-  if (fault.compare_exchange_strong(mode, Fault::None)) {
-    if (!WaitForResume()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
-  }
   return s;
 }
 extern "C" decltype(kytestore_blob_change_lease) __real_kytestore_blob_change_lease;
@@ -402,7 +383,15 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_change_lease(kytestore_
     if (action == KYTESTORE_LEASE_RENEW) ++renewals;
     if (action == KYTESTORE_LEASE_RELEASE) ++releases;
   }
-  Fault mode = Fault::FailRenew;
+  Fault mode = Fault::RevokeZero;
+  if (shard && name.ends_with("/0") && action == KYTESTORE_LEASE_RENEW &&
+      fault.compare_exchange_strong(mode, Fault::None))
+    return {KYTESTORE_CONFLICT, 0};
+  mode = Fault::BusySecond;
+  if (shard && name.ends_with("/1") && action == KYTESTORE_LEASE_ACQUIRE &&
+      fault.compare_exchange_strong(mode, Fault::None))
+    return {KYTESTORE_BUSY, 0};
+  mode = Fault::FailRenew;
   if (action == KYTESTORE_LEASE_RENEW && fault.compare_exchange_strong(mode, Fault::None))
     return {KYTESTORE_UNAVAILABLE, 0};
   mode = Fault::None;

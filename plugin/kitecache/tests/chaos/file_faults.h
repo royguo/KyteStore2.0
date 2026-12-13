@@ -22,9 +22,14 @@ struct ShardIo {
   uint64_t grants;    // Named shard acquisitions since process start.
   uint64_t renewals;  // Background renewals, independent of the number of local buckets.
   uint64_t bindings;  // Calls to bind a batch of persistent slots.
-  uint64_t releases;  // Shard releases, including aborted handoffs.
+  uint64_t releases;  // Shard releases, including failed opens.
 };
 ShardIo ShardCounters();
+struct HeadIo {
+  uint64_t batches;  // Batch inspection calls from any thread.
+  uint64_t slots;    // Total requested heads, including unchanged ones.
+};
+HeadIo HeadCounters();
 
 // Count outbound attempts, including failed calls, independently of TCP connection reuse.
 uint64_t PeerCalls();

@@ -234,7 +234,7 @@ Status RemoteFiles::ConfirmEmpty() const {
   BlobListPage page;
   auto s = sdk_.ListBlobs(prefix_, {}, 1, page, native_.namespace_id);
   if (!s.ok()) return s;
-  return page.entries.empty() ? Status{} : Status{KYTESTORE_BUSY, "late file during bucket takeover"};
+  return page.entries.empty() ? Status{} : Status{KYTESTORE_BUSY, "late file during bucket recovery"};
 }
 
 Status RemoteFiles::CollectPage(const Ownership& ownership, bool unopened, const UnlinkOptions& options,
@@ -266,7 +266,7 @@ Status RemoteFiles::CollectPage(const Ownership& ownership, bool unopened, const
       if (!s.ok()) return s;
       checked = true;
     }
-    if (!ownership.Live()) return {KYTESTORE_CONFLICT};
+    if (!ownership.Live(bucket_)) return {KYTESTORE_CONFLICT};
     s = sdk_.UnlinkBlob(entry.id, entry.name);
     if (s.ok())
       ++result.unlinked;

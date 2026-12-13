@@ -37,15 +37,15 @@ struct EvictionStats {
 
 // Local writer settings. The shard controller runs the House Cleaner independently of KV eviction.
 struct HouseCleanerOptions {
-  uint32_t interval_ms = 300000;       // Target delay between periodic file scans of a bucket, in ms. At least one.
-  uint32_t takeover_delay_ms = 10000;  // First follow-up after activation, in ms. At least one.
-  uint32_t buckets_per_round = 4;      // Maximum background bucket pages per controller round. At least one.
-  uint32_t page_size = 64;             // Name bindings per page, 1..256.
+  uint32_t interval_ms = 300000;      // Target delay between periodic file scans of a bucket, in ms. At least one.
+  uint32_t startup_delay_ms = 10000;  // First follow-up after activation, in ms. At least one.
+  uint32_t buckets_per_round = 4;     // Maximum background bucket pages per controller round. At least one.
+  uint32_t page_size = 64;            // Name bindings per page, 1..256.
   uint32_t unlink_concurrency = KYTESTORE_BLOB_DEFAULT_UNLINK_CONCURRENCY;  // Unopened bucket unlinks, 1..64.
 };
 
 struct HouseCleanerStats {
-  uint64_t scans = 0;     // Bucket scans started, including takeover scans and retries from the beginning.
+  uint64_t scans = 0;     // Bucket scans started, including startup scans and retries from the beginning.
   uint64_t pages = 0;     // Successfully processed pages, including empty checks.
   uint64_t unlinked = 0;  // Confirmed name removals, even on partially failed pages. Physical GC is asynchronous.
   uint64_t failures = 0;  // Interrupted bucket scans. A retry never reuses the failed page's snapshot.
@@ -74,7 +74,8 @@ struct KiteCacheOptions {
   uint16_t shard_count = 0;     // Required immutable shard count, 1 through 65,535.
   uint32_t bucket_count = 0;    // Required immutable number of independently managed buckets.
   uint16_t namespace_id = KYTESTORE_DEFAULT_NAMESPACE_ID;  // One cache per namespace. Zero selects ID 1.
-  // Membership and peer limits. lease_ms also sets the shard lease (default 9 s, local cutoff at 8 s).
+  // Leave peer.read_only at zero. Only run_as_read_follower selects the role.
+  // peer.lease_ms also sets the shard lease (default 9 s, local cutoff at 8 s).
   PeerOptions peer{};
   uint32_t wait_ms = 30000;  // Budget for waiting for a concurrent initializer, in milliseconds.
   RecoveryPolicy recovery_policy = RecoveryPolicy::kBestEffort;  // Per opener, independent of the shared geometry.
@@ -103,10 +104,9 @@ struct KiteCacheOptions {
   uint32_t publish_interval_ms = 0;
   bool run_as_read_follower = false;  // True joins as read-only and consumes published views on this SDK.
   FollowerOptions follower{};         // Used only when run_as_read_follower is true.
-  // Distinct logical IDs in [0, shard_count). Empty requests one automatic writer role or all reads.
+  // Required for writers and readers. Nonempty, distinct IDs in [0, shard_count).
+  // Bucket i always belongs to shard i % shard_count. Membership never changes this mapping.
   std::vector<uint16_t> shard_ids;
-  bool takeover_vacant_shards =
-      true;  // Allow temporary coverage of gaps in this role. Readers never take a write lease.
 };
 // Estimated current occupancy of a single bucket. All sizes are in bytes.
 struct BucketUsage {
@@ -115,25 +115,17 @@ struct BucketUsage {
   uint64_t physical_bytes = 0;      // Occupied storage for those Blobs, including redundancy and allocation overhead.
 };
 
-struct BucketMove {
-  uint32_t bucket_id;   // Zero-based ID within this namespace.
-  uint16_t from_shard;  // Expected assigned role, independent of temporary failover.
-  uint16_t to_shard;    // Desired role. The original modulo role removes an override.
-};
-
 struct ShardGrant {
-  uint16_t shard_id = 0;  // An elected logical writer role in this namespace.
+  uint16_t shard_id = 0;  // An exclusive writer shard in this namespace.
   uint64_t fence = 0;     // Current MS fencing token for this role only.
 };
 struct ShardSnapshot {
-  uint64_t sdk_id = 0;            // This SDK's RS identity.
-  uint16_t shard_id = 0;          // First registered role, matching Info(). See shard_ids for the full set.
-  uint64_t revision = 0;          // Last locally installed RS assignment revision. Membership can change independently.
-  uint64_t fence = 0;             // First active fence, or zero without a grant. Use grants for individual roles.
-  std::vector<uint32_t> buckets;  // Sorted locally writable buckets, including delegated vacancies.
-  std::vector<uint16_t> shard_ids;       // Configured roles, including standbys. Empty on readers denotes all shards.
-  std::vector<uint16_t> read_shard_ids;  // Effective follower subscriptions, including temporary coverage.
-  std::vector<ShardGrant> grants;        // Active writer roles and tokens, sorted by shard ID. Empty on readers.
+  uint64_t sdk_id = 0;              // This SDK's RS identity.
+  uint16_t shard_id = 0;            // First registered role, matching Info(). See shard_ids for the full set.
+  uint64_t fence = 0;               // First active fence, or zero without a grant. Use grants for individual roles.
+  std::vector<uint32_t> buckets;    // Sorted local buckets with an active grant.
+  std::vector<uint16_t> shard_ids;  // Complete registered set, sorted for either role.
+  std::vector<ShardGrant> grants;   // Active writer roles and tokens, sorted by shard ID. Empty on readers.
 };
 
 class KiteCache {
@@ -143,28 +135,23 @@ class KiteCache {
   KiteCache(const KiteCache&) = delete;
   KiteCache& operator=(const KiteCache&) = delete;
   // The caller owns sdk through Close. Serialize Initialize/Close with all uses of this instance.
-  // Initialize registers the peer and loads routes. An elected writer restores its private store here.
-  // Standby writers can forward to another owner. During grant changes an operation can return BUSY.
+  // A writer must register and acquire every requested shard. A conflict leaves no partial serving set.
+  // Readers may overlap each other and a writer. Only run_as_read_follower selects the reader role.
   Status Initialize(const Sdk& sdk, const KiteCacheOptions&);
   void Close();
   PeerInfo Info() const;
   BlobId DescriptorId() const;
-  // Cached peer membership, refreshed asynchronously. Reports shard writers independently of KiteCache placement.
+  // Cached peer membership, refreshed asynchronously. Reports registered writers independently of MS grants.
   // Use LocalShard for the effective set on this SDK. Normal reads use the background snapshot.
   Status Topology(TopologySnapshot&) const;
-  // Local routing hint including placement overrides and temporary takeover. It grants no write access.
+  // Local routing hint for the fixed shard. It grants no write access.
   // A missing route returns UNAVAILABLE. Errors preserve sdk_id. No synchronous RS or MS lookup.
   Status BucketOwner(uint32_t bucket_id, uint64_t& sdk_id) const;
   // Stable FNV-1a over binary key bytes, modulo bucket_count. Zero count returns UINT32_MAX.
   static uint32_t BucketForKey(std::string_view key, uint32_t bucket_count);
-  // Local snapshot only. Each elected shard has its own grant.
+  // Local snapshot only. Each writable shard has its own grant.
   Status LocalShard(ShardSnapshot&) const;
-  // Change up to 1024 assignments atomically. Initially bucket i is assigned to shard i % shard_count.
-  // Retry with the same request ID, revision and set of moves after an ambiguous reply. Successful
-  // submission advances the desired RS revision. SDKs converge asynchronously and may return BUSY.
-  Status ReassignBuckets(uint64_t expected_revision, std::string_view request_id,
-                         const std::vector<BucketMove>& changes, uint64_t& committed_revision) const;
-  // Process-local counters. Readers and standbys that have never owned a bucket report zero.
+  // Process-local counters. Readers own no eviction worker.
   Status GetEvictionStats(EvictionStats& stats) const;
   Status GetHouseCleanerStats(HouseCleanerStats& stats) const;
   Status GetFollowerStats(FollowerStats& stats) const;  // Zero on writers and forwarding readers.
@@ -181,18 +168,19 @@ class KiteCache {
   // Output arguments change only on success.
   // A Put that may exceed capacity waits for the owner's worker to reclaim space before committing.
   // Owner calls check the local grant. Cold reads fetch remote blocks. A successful mutation can be lost before Flush.
-  // Read-only peers forward to the elected owner unless run_as_read_follower is set. A follower checks TTL locally,
-  // does not promote LRU entries and can return a previous published value until it refreshes.
-  // With no usable snapshot and no fallback, a follower reports UNAVAILABLE, not a cache miss.
-  // Nonlocal reads rotate among the effective writer and serving followers. Mutations go to the writer only.
-  // Each request has a one-hop budget. Stale routes and handoffs can
-  // return BUSY or CONFLICT. A lost mutation reply returns OUTCOME_UNKNOWN and is never replayed.
+  // Followers check TTL locally and leave writer LRU order unchanged. Until refresh, reads can return
+  // an older published value.
+  // With no usable snapshot and no fallback, a follower reports UNAVAILABLE.
+  // Nonlocal reads rotate among the registered writer and serving followers. Mutations go to the writer only.
+  // Each request has a one-hop budget. Stale routes and expired grants can return BUSY, CONFLICT
+  // or UNAVAILABLE. A lost mutation reply returns OUTCOME_UNKNOWN and is never replayed.
   Status Put(std::string_view key, std::string_view value, uint64_t ttl_ms = 0) const;
   Status Get(std::string_view key, std::string& value) const;
   Status Delete(std::string_view key) const;
   Status Exist(std::string_view key, bool& found) const;
   Status Touch(std::string_view key, uint64_t ttl_ms) const;
-  // Wait for remote publication of preceding local batches across all owned buckets. Each head commits
+  // Publish healthy local buckets even if another grant has expired. An incomplete barrier returns
+  // CONFLICT unless an earlier publish failed with another error. Each head commits
   // independently. Forwarded writes must be flushed on their owner. Close attempts a final local flush
   // without reporting errors.
   Status Flush() const;

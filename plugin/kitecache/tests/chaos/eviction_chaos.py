@@ -56,7 +56,7 @@ def exercise_eviction(start, new_namespace):
     wait_for(owner, "files", lambda v: v == ("files", 0, 0, 1))
     owner.crash()
     replacement = member(ns, 1 << 20, slow, threshold=1)
-    state(replacement, 0, 0, (0,))
+    state(replacement, 0, (0,))
     assert replacement.ask("get dead") == ("get", 2, 0)
     replacement.close()
     print("PASS idle TTL cleanup retries failed publication and releases remote SST and BlobDB files",
@@ -71,7 +71,7 @@ def exercise_eviction(start, new_namespace):
     assert stats[1:6] == (0, 0, 0, 0, 0) and not stats[7]
     owner.close()
     successor = member(ns, 1 << 20, (100, 1, 1, 95, 90, 100, 0), threshold=1)
-    state(successor, 0, 0, (0,))
+    state(successor, 0, (0,))
     assert successor.ask("get lone") == ("get", 2, 0)
     wait_for(successor, "files", lambda v: v == ("files", 0, 0, 1))
     successor.close()
@@ -93,7 +93,7 @@ def exercise_eviction(start, new_namespace):
     wait_for(owner, "files", lambda v: v == ("files", 2, 0, 1))
     owner.crash()
     owner = member(ns, 15, slow)
-    state(owner, 0, 0, (0,))
+    state(owner, 0, (0,))
     for key in "abcd":
         assert owner.ask(f"exist {key}") == ("exist", 0, int(key in "ad"))
     owner.close()
@@ -127,7 +127,7 @@ def exercise_eviction(start, new_namespace):
     assert owner.ask("eviction") == ("eviction", 0, 0, 0, 0, 0, 1, 0)
     owner.crash()
     restored = member(ns, 1 << 20, slow)
-    state(restored, 0, 0, (0,))
+    state(restored, 0, (0,))
     assert restored.ask("get a") == ("get", 0, 11) and restored.ask("get b") == ("get", 0, 22)
     restored.close()
     print("PASS policy-only compaction keeps the data SST and retries a failed remote Sync while idle", flush=True)
@@ -143,8 +143,9 @@ def exercise_eviction(start, new_namespace):
     assert stale.ask("wait-sync") == ("blocked",)
     pause(stale.p)
     try:
+        time.sleep(0.75)
         owner = member(ns, 1 << 20, slow)
-        state(owner, 0, 0, (0,))
+        state(owner, 0, (0,))
         assert owner.ask("get k") == ("get", 0, 2)
         assert owner.ask("put k 99") == owner.ask("flush") == ok
         confirmed = owner.ask("head")[3:]
@@ -158,7 +159,7 @@ def exercise_eviction(start, new_namespace):
     restored = member(ns, 1 << 20, slow)
     assert restored.ask("get k") == ("get", 0, 99)
     restored.close()
-    print("PASS takeover fences an automatic compaction blocked in remote Sync", flush=True)
+    print("PASS an explicit replacement fences an automatic compaction blocked in remote Sync", flush=True)
 
     # Force three overlapping, multi-fragment SSTs with different versions of one inline value.
     # Reopen with a cold block cache. Only native compaction can read the inputs before the first Get.
@@ -172,7 +173,7 @@ def exercise_eviction(start, new_namespace):
     assert len(inputs) == 6
     owner.close()
     owner = member(ns, 16 << 20, (60000, 1, 1, 95, 90, 3, 30000), threshold=0)
-    state(owner, 0, 0, (0,))
+    state(owner, 0, (0,))
     stats = wait_for(owner, "eviction", lambda v: v[6] >= 2)
     assert stats[1:6] == (0, 0, 0, 0, 0) and not stats[7], stats
     wait_for(owner, "files", lambda v: v == ("files", 2, 0, 1))
@@ -180,7 +181,7 @@ def exercise_eviction(start, new_namespace):
     assert owner.ask("transfers")[1] >= 3 * size
     owner.crash()
     restored = member(ns, 16 << 20, slow, threshold=0)
-    state(restored, 0, 0, (0,))
+    state(restored, 0, (0,))
     assert restored.ask("transfers")[1] < 128 << 10
     assert restored.ask(f"bulk-get value {size + 2}") == ("bulk", 0, 1)
     assert restored.ask("get seq") == ("get", 0, 2)
@@ -191,8 +192,7 @@ def exercise_eviction(start, new_namespace):
     ns = new_namespace()
     fast = (100, 1, 8, 80, 45, 8, 0)
     owner = member(ns, 34, fast, buckets=2)
-    follower = member(ns, 34, fast, buckets=2)
-    reader = member(ns, 34, fast, buckets=2, role="reader")
+    reader = member(ns, 34, fast, buckets=2, role="follower")
     for key in ("item-0", "item-1", "item-3"):
         assert owner.ask(f"put {key} 1") == ok
     assert key_for(0, 2) == "item-1"
@@ -200,36 +200,33 @@ def exercise_eviction(start, new_namespace):
     assert result[2] <= result[1] and not result[7]
     assert owner.ask("exist item-1") == ("exist", 0, 0)
     assert owner.ask("exist item-0") == ("exist", 0, 1) and owner.ask("exist item-3") == ("exist", 0, 1)
-    assert follower.ask("eviction") == reader.ask("eviction") == idle
-    owner.close()
-    state(follower, 0, 0, (0, 1))
-    wait_for(follower, "eviction", lambda v: v[2] >= 2)
     assert reader.ask("eviction") == idle
-    follower.close()
+    owner.close()
+    replacement = member(ns, 34, fast, buckets=2)
+    state(replacement, 0, (0, 1))
+    wait_for(replacement, "eviction", lambda v: v[2] >= 2)
+    assert reader.ask("eviction") == idle
+    replacement.close()
     reader.close()
-    print("PASS per-bucket isolation, round-robin maintenance, inactive readers and standby promotion", flush=True)
+    print("PASS per-bucket isolation, round-robin maintenance and inactive readers across restart", flush=True)
 
-    # Race queued pressure writes against transfer, then admit requests under a fresh grant.
+    # Fence the shard while pressure writes are queued. A different writer remains operational.
     ns = new_namespace()
-    left = member(ns, 16, slow, 2, 2)
-    state(left, 0, 0, (0, 1))
-    right = member(ns, 16, slow, 2, 2)
-    state(left, 0, 0, (0,), (0, (0, 1)))
-    state(right, 1, 0, (1,))
+    left = member(ns, 16, slow, 2, 2, ids=[0])
+    right = member(ns, 16, slow, 2, 2, ids=[1])
+    state(left, 0, (0,))
+    state(right, 1, (1,))
     assert left.ask("pressure-start") == ("started",)
     wait_for(left, "eviction", lambda v: v[5] >= 100)
-    assert right.ask("move 0 drain 0 0 1") == ("move", 0, 1)
-    state(left, 0, 1, (), (0, (0,)))
-    state(right, 1, 1, (0, 1), (0, (1,)))
-    assert left.ask("pressure-stop")[1] > 0 and left.ask("eviction")[7] == 0
-    # The empty writer must route to the new owner without restarting its own eviction worker.
-    stopped = left.ask("eviction")
-    assert left.ask("put item-1 7") == ok and right.ask("get item-1") == ("get", 0, 7)
-    assert left.ask("eviction") == stopped
-    assert right.ask("move 1 return 0 1 0") == ("move", 0, 2)
-    state(left, 0, 2, (0,), (1, ()))
-    assert left.ask("get item-1") == ("get", 0, 7)
+    assert left.ask("fault revoke-zero") == ("armed", 1)
+    wait_for(left, "local", lambda v: v == ("local", 0, 0))
+    assert left.ask("pressure-stop")[1] > 0
+    assert left.ask("put item-1 7") == ("status", 4)
+    assert right.ask("put item-0 9") == ok
+    left.close()
+    left = member(ns, 16, slow, 2, 2, ids=[0])
+    state(left, 0, (0,))
     assert left.ask("put item-3 9") == ok and left.ask("get item-3") == ("get", 0, 9)
     right.close()
     left.close()
-    print("PASS concurrent pressured writes drain on shard transfer and restart without stale jobs", flush=True)
+    print("PASS concurrent pressured writes stop on lease loss and restart without stale jobs", flush=True)

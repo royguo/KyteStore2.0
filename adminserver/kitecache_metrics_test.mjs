@@ -29,20 +29,20 @@ function cache(instance, ns, sdk, active, readOnly, follower, hits, misses, erro
 
 // SDK IDs can repeat across namespaces. A failed host may still have old samples.
 // Shuffle metric order to exercise discovery before and after the "up" series.
-endpoint("proxy", 1);
+endpoint("other-reader", 1);
 cache("writer", "15", "1", 1, 0, 0, 90, 0, { put: 3 });
 cache("follower", "15", "2", 0, 1, 1, 0, 10, { get: 5 });
-cache("proxy", "15", "3", 0, 1, 0, 0, 0, { delete: 2, touch: 4, exist: 1 });
-cache("standby", "15", "4", 0, 0, 0, 0, 0, {});
+cache("other-reader", "15", "3", 0, 1, 0, 0, 0, { delete: 2, touch: 4, exist: 1 });
+cache("inactive", "15", "4", 0, 0, 0, 0, 0, {});
 cache("offline", "15", "5", 1, 0, 0, 0, 999, { put: 1000 });
 cache("writer", "88", "1", 1, 0, 0, 0, 0, { get: 1 });
 endpoint("offline", 0);
-for (const host of ["writer", "follower", "standby"]) endpoint(host, 1);
+for (const host of ["writer", "follower", "inactive"]) endpoint(host, 1);
 
 const { processes, observed } = parseSamples(samples);
 assert.equal(observed.get("offline"), false);
 const ns = summarize(processes, "15");
-assert.deepEqual(ns.visible.map((p) => p.role), ["Writer", "Follower", "Proxy", "Standby"]);
+assert.deepEqual(ns.visible.map((p) => p.role), ["Writer", "Follower", "Writer (inactive)", "Follower"]);
 assert.equal(ns.hitRate, 0.9); // Sum hits and misses before dividing. Ignore errors.
 assert.equal(ns.totalErrors, 15);
 assert.deepEqual(Object.fromEntries(ns.errors), { get: 5, put: 3, delete: 2, exist: 1, touch: 4 });

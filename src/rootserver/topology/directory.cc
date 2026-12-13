@@ -1,4 +1,4 @@
-#include <algorithm>
+#include <bitset>
 
 #include "common/system_util.h"
 #include "rootserver/topology/record.h"
@@ -47,9 +47,8 @@ Result Directory::Apply(Rows& rows, uint64_t now, const Request& r, Reply& out) 
       if (record.expires_us <= now) return {Code::kClosed, "membership expired"};
       if (r.op == Op::Join &&
           (record.ttl_ms != r.ttl_ms || record.member.port != r.member.port || record.member.ipv4 != r.member.ipv4 ||
-           record.member.read_only != r.member.read_only || record.member.pinned != r.member.pinned ||
-           record.member.shard_only != r.member.shard_only || record.member.capabilities != r.member.capabilities ||
-           record.mask != r.mask || (r.member.pinned && record.member.shard_id != r.member.shard_id)))
+           record.member.read_only != r.member.read_only || record.member.capabilities != r.member.capabilities ||
+           record.mask != r.mask || record.member.shard_id != r.member.shard_id))
         return {Code::kConflict, "registration replay has different arguments"};
       if (r.op == Op::Renew && r.sequence != record.sequence) {
         if (record.sequence == UINT64_MAX || r.sequence != record.sequence + 1)
@@ -67,7 +66,9 @@ Result Directory::Apply(Rows& rows, uint64_t now, const Request& r, Reply& out) 
 
   // Only joins and snapshots enumerate members. A renewal reads its own receipt and member row.
   // Concurrent first joins serialize on the group high-water mark in both providers.
-  std::vector<std::pair<unsigned, unsigned>> counts(r.op == Op::Join && !r.member.pinned ? r.shards : 0);
+  // Check the entire requested set before assigning an ID or publishing any shard.
+  std::bitset<UINT16_MAX> requested;
+  if (r.op == Op::Join && !r.member.read_only) EachShard(r.member, r.mask, [&](uint16_t id) { requested.set(id); });
   size_t live = 0;
   const auto members = rows.Scan("m", "n", kMaxMembers + 1);
   if (members.size() > kMaxMembers) return {Code::kCorruption, "too many member rows"};
@@ -80,27 +81,21 @@ Result Directory::Apply(Rows& rows, uint64_t now, const Request& r, Reply& out) 
       continue;
     }
     ++live;
-    if (!counts.empty()) {
-      EachShard(record.member, record.mask, [&](uint16_t id) {
-        auto& count = counts[id];
-        count.first += !r.member.read_only && !record.member.read_only;
-        ++count.second;
-      });
-    }
     if (r.op == Op::List) {
       out.members.push_back(record.member);
       out.masks.push_back(std::move(record.mask));
     } else if (record.member.ipv4 == r.member.ipv4 && record.member.port == r.member.port)
       return {Code::kAlreadyExists, "endpoint already registered"};
+    else if (!r.member.read_only && !record.member.read_only) {
+      bool overlaps = false;
+      EachShard(record.member, record.mask, [&](uint16_t id) { overlaps |= requested[id]; });
+      if (overlaps) return {Code::kConflict, "shard already has a writer"};
+    }
   }
   if (r.op == Op::List) return {};
   if (live >= kMaxMembers || last == UINT64_MAX) return {Code::kMetadataLimitExceeded, "group member limit"};
   record = {r.member, r.incarnation, r.ttl_ms, SystemUtil::DeadlineAfter(now, uint64_t(r.ttl_ms) * 1000), 0, r.mask};
   record.member.sdk_id = ++last;
-  // A requested role may already have a writer. Keep registration order, so its incumbent
-  // remains elected and the newcomer can wait on the same shard as a standby.
-  if (!r.member.pinned)
-    record.member.shard_id = static_cast<uint16_t>(std::min_element(counts.begin(), counts.end()) - counts.begin());
   rows.Put("h", "KTG1/" + std::to_string(r.shards) + "/" + std::to_string(last));
   rows.Put(attempt, std::to_string(last));
   rows.Put(MemberKey(last), RecordCodec::Store(record));

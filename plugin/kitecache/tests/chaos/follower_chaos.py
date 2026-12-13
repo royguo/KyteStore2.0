@@ -22,9 +22,9 @@ def member(start, ns, role, mode="manual", buckets=1, cap=1 << 20):
     client.sdk_id = opened[3]
     client.labels = f'namespace_id="{ns}",sdk_id="{opened[3]}",shard_id="{opened[4]}"'
     if role == "writer":
-        state(client, 0, 0, tuple(range(buckets)))
+        state(client, 0, tuple(range(buckets)))
     else:
-        assert client.ask("local") == ("local", opened[4], 0, 0)
+        assert client.ask("local") == ("local", opened[4], 0)
     return client
 
 
@@ -83,16 +83,16 @@ def exercise_publication(start, ns):
     missing.close()
     writer = member(start, ns, "writer")
     follower = member(start, ns, "follower")
-    proxy = member(start, ns, "reader")
+    second = member(start, ns, "follower")
+    visible(second, "k", MISS)
     wait_for(follower, "follower", lambda stats: stats[1] == 1)
     assert follower.ask("get k") == MISS and follower.ask("exist k") == ("exist", 0, 0)
     assert follower.ask("io")[1] == 0
-    for reader in (follower, proxy):
+    for reader in (follower, second):
         for command in ("put k 99", "touch k 900", "del k", "flush"):
             assert reader.ask(command) == ("status", 29), command
 
     assert writer.ask("put k 11") == OK
-    read(proxy, "k", 11)
     # Wait for a real head check while the writer still holds only a MemTable.
     checks = follower.ask("follower")[4]
     wait_for(follower, "follower", lambda s: s[4] > checks)
@@ -101,15 +101,15 @@ def exercise_publication(start, ns):
     visible(follower, "k", ("get", 0, 11), MISS)
     assert follower.ask("exist k") == ("exist", 0, 1)
     assert writer.ask("put k 22") == writer.ask("put private 88") == OK
-    read(proxy, "k", 22)
-    assert proxy.ask("peer-calls")[1] >= 2
+    visible(second, "k", ("get", 0, 11), MISS)
+    assert second.ask("peer-calls")[1] == 0
 
     # Force a directory Stat failure on the first open. A confirmed miss must never
     # trigger the same fallback, even when the owner can serve the unflushed key.
     fallback = member(start, ns, "follower", mode="fallback")
     wait_for(fallback, "owner 0", lambda v: v == ("owner", 0, writer.sdk_id))
     # Warm both directions of the membership check while the failed open awaits its next scheduled retry.
-    # The proxy may see the owner before the owner can authenticate this new SDK.
+    # The follower may see the owner before the owner can authenticate this new SDK.
     wait_for(fallback, "usage 0", lambda row: row[:2] == ("usage", 0))
     attempts = fallback.ask("peer-calls")[1]
     wait_for(fallback, "follower", lambda stats: stats[5] == 1 and not stats[1])
@@ -122,9 +122,9 @@ def exercise_publication(start, ns):
     assert follower.ask("get k") == ("get", 0, 11)
     assert follower.ask("exist private") == ("exist", 0, 0)
     scrape(writer, "writer")
-    scrape(proxy, "reader")
+    scrape(second, "follower")
     scrape(follower, "follower")
-    proxy.close()
+    second.close()
 
     # No eviction pass or later Flush can hide a failure to evaluate TTL on the pinned view.
     before = time.monotonic()
@@ -143,7 +143,7 @@ def exercise_publication(start, ns):
     assert follower.ask("peer-calls") == ("calls", 0)
     follower.close()
     writer.close()
-    print("PASS manual publication, proxy and opt-in fallback, read-only TTL, deletion and OpenMetrics", flush=True)
+    print("PASS manual publication, parallel followers and opt-in fallback, read-only TTL, deletion and OpenMetrics", flush=True)
 
 
 def exercise_lru(start, ns):
@@ -214,6 +214,13 @@ def exercise_refresh(start, ns, cluster):
     assert follower.ask("follower")[5] > 0 and follower.ask("peer-calls") == ("calls", 0)
     assert follower.ask(f"get {keys[1]}") == MISS
     assert follower.ask(f"get {keys[2]}") == ("get", 0, 12)
+    # The first eight slots are resident. A published ninth bucket must report an unavailable
+    # view, never a false miss. Its demand is serviced in the background without a live writer.
+    assert follower.ask(f"get {keys[8]}") == ("get", 11, 0)
+    assert follower.ask("io") == ("io", 0, 0, 0, 0, 0, 0)
+    visible(follower, keys[8], ("get", 0, 18))
+    assert follower.ask("follower")[1] == 8
+    assert follower.ask("peer-calls") == ("calls", 0)
     follower.close()
     print("PASS writerless cold open, bounded reads during MS outage and confirmation after recovery", flush=True)
 
@@ -222,3 +229,20 @@ def exercise_followers(start, new_namespace, cluster):
     exercise_publication(start, new_namespace())
     exercise_lru(start, new_namespace())
     exercise_refresh(start, new_namespace(), cluster)
+    ns = new_namespace()
+    writer = member(start, ns, "writer", buckets=8)
+    reader = member(start, ns, "follower", buckets=8)
+    wait_for(reader, "follower", lambda v: v[1] == 8)
+    first = reader.ask("head-io")
+    last = wait_for(reader, "head-io", lambda v: v[1] >= first[1] + 4)
+    assert last[2] - first[2] == 8 * (last[1] - first[1])
+    key = key_for(1, 8)
+    assert writer.ask(f"put {key} 42") == writer.ask("flush") == OK
+    visible(reader, key, ("get", 0, 42), MISS)
+    assert reader.ask(f"get {key}") == ("get", 0, 42)
+    for _ in range(128):
+        assert reader.ask(f"get {key}") == ("get", 0, 42)
+        assert reader.ask("io") == ("io", 0, 0, 0, 0, 0, 0)
+    print(f"PASS unchanged follower batches={last[1]-first[1]} inspected_slots={last[2]-first[2]} warm_hits=128", flush=True)
+    reader.close()
+    writer.close()

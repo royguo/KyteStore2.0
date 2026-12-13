@@ -10,7 +10,7 @@ typedef struct {
   uint32_t advertise_ipv4;     // Required host-order IPv4 address reachable by other SDKs.
   uint32_t bind_ipv4;          // Local host-order address. Zero listens on all IPv4 interfaces.
   uint16_t port;               // Local TCP port. Zero asks the OS for a free port.
-  uint8_t read_only;           // One excludes this SDK from shard writer election.
+  uint8_t read_only;           // One registers a shared reader, zero an exclusive writer.
   uint32_t lease_ms;           // RS membership lifetime. Default 9000 ms, minimum 150 ms.
   uint32_t idle_ms;            // Inbound and outbound idle socket retention. Default 30000 ms.
   uint32_t timeout_ms;         // Per-call budget including discovery, connection and response. Default 1000 ms.
@@ -23,7 +23,7 @@ typedef struct {
 } kytestore_peer_options_t;
 typedef struct {
   uint64_t sdk_id;              // RS-assigned identity within the group. Zero for a closed instance.
-  uint16_t shard_id;            // RS-assigned shard.
+  uint16_t shard_id;            // Lowest configured shard.
   uint16_t port;                // Actual bound TCP port.
   uint32_t pooled_outbound;     // Idle and in-use sockets reserved against the outbound cap.
   uint64_t connections_opened;  // Successful outbound TCP connects since opening this instance.
@@ -41,19 +41,9 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_reply_set(kytesto
                                                                          kytestore_blob_string_view_t);
 // Validate local settings before committing a plugin's durable configuration.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_validate_options(kytestore_peer_options_t);
-KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open(kytestore_blob_client_t*,
-                                                                    kytestore_topology_scope_t,
-                                                                    kytestore_peer_options_t, kytestore_peer_handler_t,
-                                                                    void* context, kytestore_peer_t**);
-// Join and warm the directory before returning. Refresh on a dedicated thread. Neither sending nor
-// accepting a peer request waits for RS. A missing or expired route signals refresh and returns UNAVAILABLE.
-KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open_background(kytestore_blob_client_t*,
-                                                                               kytestore_topology_scope_t,
-                                                                               kytestore_peer_options_t,
-                                                                               kytestore_peer_handler_t, void* context,
-                                                                               kytestore_peer_t**);
-// Same lifetime as peer_open. Set background to 1 for a warmed, periodically refreshed directory.
-KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open_with_placement(
+// Pass a nonempty shard set. Set background to 1 to warm the directory on open and refresh
+// on a dedicated thread. In that mode missing or expired routes return UNAVAILABLE without waiting on RS.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open(
     kytestore_blob_client_t*, kytestore_topology_scope_t, kytestore_peer_options_t, kytestore_shard_placement_t,
     uint8_t background, kytestore_peer_handler_t, void* context, kytestore_peer_t**);
 // Read a nonempty range of shard writers from one local background snapshot without an RPC.
@@ -61,7 +51,7 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open_with_placeme
 // On-demand peers return UNSUPPORTED. Errors, including expired snapshots, leave all outputs unchanged.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_writers(kytestore_peer_t*, uint16_t first_shard,
                                                                               uint64_t* sdk_ids, size_t count);
-// As above, with the elected writer and placement flags from the same snapshot. Vacancies return zeroed members.
+// As above, with the registered writer and placement flags from the same snapshot. Vacancies return zeroed members.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_writer_members(
     kytestore_peer_t*, uint16_t first_shard, kytestore_topology_member_t* writers, size_t count);
 // Copy the complete background snapshot, including readers and shard masks, without contacting RS.

@@ -31,7 +31,7 @@ class HouseCleaner {
   HouseCleanerStats Stats() const { return {scans_.load(), pages_.load(), unlinked_.load(), failures_.load()}; }
   void Start(Time now) {
     next_ = 0;
-    follow_up_ = now + std::chrono::milliseconds(options_.takeover_delay_ms);
+    follow_up_ = now + std::chrono::milliseconds(options_.startup_delay_ms);
   }
   // No previous grant's due time may be adopted by a pre-admission directory drain.
   void Retire() { follow_up_ = Time::max(); }
@@ -41,14 +41,14 @@ class HouseCleaner {
     return true;
   }
   // Before a new grant admits any writes, only unpublished slots may purge a whole prefix.
-  Status Takeover(RemoteFiles&, const Ownership&, const std::atomic<bool>& stopping, const BlobListPage* initial);
+  Status RecoverOrphans(RemoteFiles&, const Ownership&, const std::atomic<bool>& stopping, const BlobListPage* initial);
   bool Visit(Sweep&, RemoteFiles&, const Ownership&, bool unopened, Time now);
   void Round(const std::map<uint32_t, std::unique_ptr<Bucket>>&, const Ownership&, const std::atomic<bool>& stopping);
 
  private:
   Time follow_up_ = Time::max();       // Earliest idle check under this grant. Round limits stagger large sets.
   const HouseCleanerOptions options_;  // Local limits shared by all bucket scans.
-  uint32_t next_ = 0;                  // Round-robin starting bucket ID. Missing IDs are skipped after reassignment.
+  uint32_t next_ = 0;                  // Round-robin starting bucket ID.
   std::atomic<uint64_t> scans_{0};     // Started scans since this cache was opened.
   std::atomic<uint64_t> pages_{0};     // Completed pages across the local writer's grants.
   std::atomic<uint64_t> unlinked_{0};  // Logical name removals, independent of physical space reclamation.

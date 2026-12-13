@@ -1,3 +1,5 @@
+#include <bitset>
+
 #include "client/root_client.h"
 #include "protocol/control_socket.h"
 #include "protocol/native_control.h"
@@ -30,6 +32,7 @@ Result RootServerClient::PluginTopology(topology::Request& r, topology::Reply& o
           if (!topology::Wire::Decode(frame, r.cluster, business, reply, count) ||
               (count && (r.op != topology::Op::List || !business.ok())))
             return {Code::kProtocolError};
+          std::bitset<UINT16_MAX> writers;
           reply.members.reserve(count);
           reply.masks.reserve(count);
           for (size_t i = 0; i < count; ++i) {
@@ -43,11 +46,19 @@ Result RootServerClient::PluginTopology(topology::Request& r, topology::Reply& o
             auto& mask = reply.masks.emplace_back(bytes, 0);
             if (bytes && !protocol::ControlSocket::Transfer(fd, mask, false, limit)) return {Code::kUnavailable};
             if (!topology::ValidMask(member, r.shards, mask)) return {Code::kProtocolError};
+            if (!member.read_only) {
+              bool duplicate = false;
+              topology::EachShard(member, mask, [&](uint16_t id) {
+                duplicate |= writers[id];
+                writers.set(id);
+              });
+              if (duplicate) return {Code::kProtocolError};
+            }
             reply.members.push_back(member);
           }
           if (business.ok() && (r.op == topology::Op::Join || r.op == topology::Op::Renew) &&
               (!reply.member.sdk_id || reply.member.shard_id >= r.shards ||
-               (r.op == topology::Op::Join && r.member.pinned && reply.member.shard_id != r.member.shard_id) ||
+               (r.op == topology::Op::Join && reply.member.shard_id != r.member.shard_id) ||
                (r.op == topology::Op::Renew && reply.member.sdk_id != r.member.sdk_id)))
             return {Code::kProtocolError};
           return {};

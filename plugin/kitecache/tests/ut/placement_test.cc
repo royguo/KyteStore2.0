@@ -8,85 +8,29 @@
 #include "suites.h"
 
 namespace kytestore::kitecache::tests {
-static void ElectionMatrix() {
-  // Exhaustively exercise vacant, shard-only and takeover-enabled elections, including a missing shard zero.
-  Plan plan;
-  unsigned combinations = 1;
-  for (unsigned shards = 1; shards <= 9; ++shards) {
-    KiteCacheOptions options;
-    options.shard_count = shards;
-    options.bucket_count = shards * 9 + 2;
-    std::vector<TopologyMember> writers(shards);
-    combinations *= 3;
-    for (unsigned pattern = 0; pattern < combinations; ++pattern) {
-      std::vector<unsigned> eligible;
-      for (unsigned i = 0, code = pattern; i < shards; ++i, code /= 3) {
-        writers[i].sdk_id = code % 3 ? 731 + i : 0;
-        writers[i].shard_only = code % 3 == 1;
-        if (code % 3 == 2) eligible.push_back(i);
-      }
-      plan.Place(writers);
-      std::vector<uint32_t> visits(options.bucket_count);
-      for (unsigned shard = 0; shard < shards; ++shard) {
-        const auto held = plan.Select(options, shard);
-        assert(std::is_sorted(held.begin(), held.end()));
-        if (!writers[shard].sdk_id) assert(held.empty());
-        for (uint32_t id : held) {
-          assert(id < options.bucket_count && plan.Route(id, shards) == shard);
-          if (writers[id % shards].sdk_id || writers[shard].shard_only) assert(id % shards == shard);
-          ++visits[id];
-        }
-      }
-      size_t next = 0;
-      for (uint32_t id = 0; id < options.bucket_count; ++id) {
-        unsigned owner = id % shards;
-        if (!writers[owner].sdk_id && !eligible.empty()) owner = eligible[next++ % eligible.size()];
-        assert(plan.Route(id, shards) == owner);
-        assert(visits[id] == (writers[owner].sdk_id ? 1u : 0u));
-      }
-      assert(plan.Select(options, shards).empty());
-    }
-  }
-}
-
 static void ReaderPlacement() {
-  const auto reader = [](uint64_t id, bool limit) {
-    TopologyMember member{};
-    member.sdk_id = id;
-    member.shard_only = limit;
-    member.read_only = member.pinned = 1;
-    member.capabilities = kPublishedReader;
-    return member;
-  };
-  ReadRoutes empty(1);
-  empty.Finish(9);
-  assert(!empty.Local(0) && !empty.Choose(0, 0, 1) && !empty.Choose(1, 42, 0));
-  assert(empty.Choose(0, 42, UINT64_MAX) == 42);
-  ReadRoutes partial(6);
-  auto proxy = reader(1, false);
-  proxy.capabilities = 0;
-  partial.Add(proxy, {0, 1, 2, 3, 4, 5});
-  auto writer = reader(2, false);
-  writer.read_only = 0;
-  partial.Add(writer, {0, 1, 2, 3, 4, 5});
-  partial.Add(reader(3, true), {0, 2});
-  partial.Add(reader(4, false), {0, 2});
-  partial.Add(reader(5, false), {1});
-  partial.Finish(4);
-  for (unsigned i = 0; i < 6; ++i) assert(partial.Local(i) == (i != 1 && i != 4));
-  for (uint64_t turn = 0; turn < 150; ++turn) {
-    assert(partial.Choose(0, 2, turn) == std::vector<uint64_t>({3, 4, 2})[turn % 3]);
-    assert(partial.Choose(2, 0, turn) == 3 + turn % 2);
-    assert(partial.Choose(3, 0, turn) == 4 && partial.Choose(4, 0, turn) == 5);
+  ReadRoutes routes(UINT16_MAX);
+  TopologyMember m{};
+  m.read_only = 1;
+  for (uint64_t id = 1; id <= 7; ++id) {
+    m.sdk_id = id;
+    routes.Add(m, {0, static_cast<uint16_t>(id), UINT16_MAX - 1});
   }
-  ReadRoutes all(3);
-  auto every = reader(6, false);
-  every.pinned = 0;
-  all.Add(reader(4, false), {1});
-  all.Add(every, {0});
-  all.Finish(6);
-  assert(all.Local(0) && all.Local(1) && all.Local(2));
-  assert(all.Choose(1, 0, 0) == 4 && all.Choose(1, 0, 1) == 6 && all.Choose(2, 0, 0) == 6);
+  // Every complete round covers each subscribed reader once, with or without a writer.
+  for (uint64_t turn = 0; turn < 560; ++turn) {
+    assert(routes.Choose(0, 8, turn) == turn % 8 + 1);
+    assert(routes.Choose(UINT16_MAX - 1, 0, turn) == turn % 7 + 1);
+    assert(routes.Choose(5, 0, turn) == 5);
+    assert(!routes.Choose(8, 0, turn));
+    assert(routes.Choose(8, 99, turn) == 99);
+  }
+  assert(!routes.Choose(UINT16_MAX, 42, 0));
+  LeaseWindow first(900), second(900);
+  first.Begin(100);
+  second.Begin(100);
+  first.Revoke();
+  assert(!first.Extend(200, 201) && !first.Live(202));
+  assert(second.Extend(200, 201) && second.Live(900));
 }
 
 static void StableHash() {
@@ -107,6 +51,7 @@ static void DescriptorLimits() {
   KiteCacheOptions base;
   base.capacity_bytes = UINT64_MAX;
   base.shard_count = UINT16_MAX;
+  base.shard_ids = {0};
   base.bucket_count = UINT32_MAX;
   base.peer.advertise_ipv4 = 0x7f000001;
   base.namespace_id = 0;
@@ -139,7 +84,6 @@ static void DescriptorLimits() {
 }
 
 void PlacementTests() {
-  ElectionMatrix();
   ReaderPlacement();
   StableHash();
   DescriptorLimits();

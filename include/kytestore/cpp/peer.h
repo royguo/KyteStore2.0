@@ -15,12 +15,12 @@ class PeerConnection {
   PeerConnection& operator=(const PeerConnection&) = delete;
   ~PeerConnection() { Close(); }
   Status Open(const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler,
-              const ShardPlacement& placement = {}) {
+              const ShardPlacement& placement) {
     return Start(false, sdk, scope, options, std::move(handler), placement);
   }
   // Load routes during Open, then refresh in the background. Both sides of a call use local snapshots.
   Status OpenWithBackgroundRoutes(const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler,
-                                  const ShardPlacement& placement = {}) {
+                                  const ShardPlacement& placement) {
     return Start(true, sdk, scope, options, std::move(handler), placement);
   }
   // Exact, zero-based shard lookup. A fresh snapshot with no writer returns NOT_FOUND. Errors
@@ -37,13 +37,13 @@ class PeerConnection {
   Status CachedWriters(uint16_t first_shard, uint64_t* sdk_ids, size_t count) const {
     return detail::BlobStatus(kytestore_blob_peer_cached_writers(peer_, first_shard, sdk_ids, count));
   }
-  // A single local view of every member, shard election and advertised capability.
+  // A single local view of every member, writer index and advertised capability.
   Status CachedTopology(TopologySnapshot& snapshot) const {
     kytestore_topology_snapshot_t raw{};
     auto status = detail::BlobStatus(kytestore_blob_peer_cached_topology(peer_, &raw));
     return status.ok() ? snapshot.Import(shards_, raw) : status;
   }
-  // As CachedWriters, including the placement of each elected writer. Zeroed entries denote vacancies.
+  // As CachedWriters, including the placement of each registered writer. Zeroed entries denote vacancies.
   Status CachedWriterMembers(uint16_t first_shard, TopologyMember* writers, size_t count) const {
     return detail::BlobStatus(kytestore_blob_peer_cached_writer_members(peer_, first_shard, writers, count));
   }
@@ -72,8 +72,8 @@ class PeerConnection {
     if (peer_ || !handler) return detail::BlobStatus({KYTESTORE_INVALID_ARGUMENT, 0});
     shards_ = scope.shard_count;
     handler_ = std::move(handler);
-    auto status = detail::BlobStatus(kytestore_blob_peer_open_with_placement(
-        sdk.NativeHandle(), scope.Native(), options, placement.Native(), background, Dispatch, this, &peer_));
+    auto status = detail::BlobStatus(kytestore_blob_peer_open(sdk.NativeHandle(), scope.Native(), options,
+                                                              placement.Native(), background, Dispatch, this, &peer_));
     if (!status.ok()) handler_ = {};
     return status;
   }

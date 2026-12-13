@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
   }
   options.capacity_bytes = 1ULL << 30;
   options.shard_count = 1;
+  options.shard_ids = {0};
   options.bucket_count = 8;
   options.peer.bind_ipv4 = options.peer.advertise_ipv4 = 0x7f000001;  // One host for this example.
 

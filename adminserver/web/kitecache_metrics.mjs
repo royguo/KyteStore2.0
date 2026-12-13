@@ -8,9 +8,8 @@ const fields = [
 const operations = ["get", "put", "delete", "exist", "touch"];
 
 function role(p) {
-  if (p.follower === 1) return "Follower";
-  if (p.read_only === 1) return "Proxy";
-  return p.active_writer === 1 ? "Writer" : "Standby";
+  if (p.follower === 1 || p.read_only === 1) return "Follower";
+  return p.active_writer === 1 ? "Writer" : "Writer (inactive)";
 }
 
 export function parseSamples(samples) {

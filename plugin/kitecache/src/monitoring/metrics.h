@@ -21,7 +21,6 @@ class Metrics {
     bool follower = false;             // Opened as a read-only follower.
     uint64_t follower_views = 0;       // Local snapshots, including confirmed empty heads.
     uint64_t oldest_check_age_ms = 0;  // Age of the oldest local check in ms. Ignored without views.
-    bool read_only = false;            // Includes both forwarding proxies and local followers.
   };
 
   enum class Event : uint8_t {

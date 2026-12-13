@@ -11,8 +11,7 @@ typedef struct {
 } kytestore_topology_scope_t;
 typedef struct {
   const uint16_t* shard_ids;  // Borrowed for join only. Distinct zero-based roles, in any order.
-  size_t count;               // Number of IDs. Zero requests one automatic assignment from RS.
-  uint8_t shard_only;         // One restricts this member to its own roles.
+  size_t count;               // Required number of IDs, 1..shard_count.
   uint8_t capabilities;       // Opaque plugin-defined service flags. Zero advertises no extra capabilities.
 } kytestore_shard_placement_t;
 typedef struct {
@@ -20,16 +19,14 @@ typedef struct {
   uint32_t ipv4;         // Advertised IPv4 address as a host-order integer.
   uint16_t port;         // Advertised TCP listener port.
   uint16_t shard_id;     // Lowest registered shard, or the exact shard in a writer lookup.
-  uint8_t read_only;     // One excludes this member from writer election.
-  uint8_t pinned;        // One if the member explicitly requested this shard on join.
-  uint8_t shard_only;    // Member declines work for vacant shards.
+  uint8_t read_only;     // One for a shared reader, zero for the exclusive writer.
   uint8_t capabilities;  // Advertised by the plugin. RS never interprets these bits.
 } kytestore_topology_member_t;
 typedef struct {
   char incarnation[33];   // Opaque registration attempt, initialized by the SDK. Start with a zeroed ticket.
   uint64_t sdk_id;        // Assigned by RS on the first successful join.
   uint64_t sequence;      // Last acknowledged renewal. Serialize calls on this ticket.
-  uint16_t shard_id;      // Lowest assigned shard for this membership.
+  uint16_t shard_id;      // Lowest configured shard for this membership.
   uint32_t remaining_ms;  // Remaining lease at RS when the reply was produced, rounded down.
 } kytestore_topology_ticket_t;
 typedef struct {
@@ -39,13 +36,9 @@ typedef struct {
   const kytestore_blob_string_view_t* shard_masks;  // Otherwise bit (i % 8) of byte (i / 8) selects shard i.
 } kytestore_topology_snapshot_t;
 
-KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_topology_join(kytestore_blob_client_t*,
-                                                                        kytestore_topology_scope_t, uint32_t ipv4,
-                                                                        uint16_t port, uint8_t read_only,
-                                                                        uint32_t ttl_ms, kytestore_topology_ticket_t*);
-// Placement is immutable for the lifetime of the ticket and included in registration replay checks.
-// A zero placement is equivalent to topology_join. A reader can select shards but never participates in elections.
-KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_topology_join_with_placement(
+// Registration is all-or-nothing. A live writer on any requested shard rejects the entire writer set.
+// Placement is immutable for the lifetime of the ticket and included in replay checks.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_topology_join(
     kytestore_blob_client_t*, kytestore_topology_scope_t, uint32_t ipv4, uint16_t port, uint8_t read_only,
     uint32_t ttl_ms, kytestore_shard_placement_t placement, kytestore_topology_ticket_t*);
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_topology_renew(kytestore_blob_client_t*,

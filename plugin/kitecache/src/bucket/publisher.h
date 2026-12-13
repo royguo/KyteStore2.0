@@ -13,11 +13,12 @@ class Publisher {
             const BucketResources&, Metrics&);
   Status Open(const KiteCacheOptions&, const BucketResources&, bool clean, std::unique_ptr<BucketStore>&);
   Status Publish(BucketStore&, std::mutex& local, bool manual);
-  Status Takeover(HouseCleaner& cleaner, const std::atomic<bool>& stopping, const BlobListPage* initial) {
-    return cleaner.Takeover(files_, ownership_, stopping, initial);
+  Status RecoverOrphans(HouseCleaner& cleaner, const std::atomic<bool>& stopping, const BlobListPage* initial) {
+    return cleaner.RecoverOrphans(files_, ownership_, stopping, initial);
   }
   void Drain(HouseCleaner&);
   bool Collect(HouseCleaner&, HouseCleaner::Time now, bool unopened);
+  uint32_t BucketId() const { return files_.BucketId(); }
   NamespaceUsage Usage() const { return files_.Usage(); }
   bool Pending();
   bool RecoveryPending() const;
@@ -33,7 +34,7 @@ class Publisher {
   const uint32_t bucket_;                 // Persistent head slot, independent of the current shard.
   Ownership& ownership_;                  // Current grant. Renewals run independently of transfers.
   Metrics& metrics_;                      // Process-local events shared by all buckets in this shard.
-  HouseCleaner::Sweep sweep_;             // Per-grant cursor for event, takeover and idle file scans.
+  HouseCleaner::Sweep sweep_;             // Per-grant cursor for event, startup and idle file scans.
   FailedRead check_;                      // Failed immutable range retained across retries of the same published head.
   RemoteFiles files_;                     // Last confirmed directory and immutable objects.
 };

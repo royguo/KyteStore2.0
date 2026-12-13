@@ -130,7 +130,7 @@ static void PlacementWire() {
                             std::string(128, 'a'),
                             UINT16_MAX,
                             std::string(32, 'c'),
-                            {0, UINT32_MAX, UINT16_MAX, UINT16_MAX - 1, 0, 1, 1},
+                            {0, UINT32_MAX, UINT16_MAX, UINT16_MAX - 1, 0, 1},
                             topology::kMaxLeaseMs};
   topology::Wire::Frame frame{};
   topology::Request decoded;
@@ -138,33 +138,28 @@ static void PlacementWire() {
   topology::Wire::Encode(request, frame);
   assert(topology::Wire::Decode(frame, decoded) && decoded.Validate().ok());
   assert(decoded.member.capabilities == UINT8_MAX);
-  assert(decoded.member.pinned && decoded.member.shard_id == UINT16_MAX - 1 && decoded.member.shard_only);
+  assert(decoded.member.shard_id == UINT16_MAX - 1);
   // A one-based shard number uses every value of uint16_t, including 65535.
   request.member.shard_id = UINT16_MAX;
   topology::Wire::Encode(request, frame);
   assert(!topology::Wire::Decode(frame, decoded));
-  request.member.shard_id = request.member.pinned = request.member.shard_only = 0;
+  request.member.shard_id = 0;
   topology::Wire::Encode(request, frame);
-  assert(topology::Wire::Decode(frame, decoded) && !decoded.member.pinned && !decoded.member.shard_only);
+  assert(topology::Wire::Decode(frame, decoded) && !decoded.member.shard_id);
   size_t bytes = 0;
   auto member = request.member;
   member.sdk_id = 11;
-  member.pinned = 1;
   topology::Wire::EncodeMember(member, frame);
-  assert(topology::Wire::DecodeMember(frame, decoded.member, bytes) && decoded.member.pinned &&
-         !decoded.member.shard_id);
+  assert(topology::Wire::DecodeMember(frame, decoded.member, bytes) && !decoded.member.shard_id && !bytes);
   member.read_only = 1;
-  topology::Wire::EncodeMember(member, frame);
-  assert(topology::Wire::DecodeMember(frame, decoded.member, bytes) && decoded.member.read_only);
-  member.shard_only = 1;
-  topology::Wire::EncodeMember(member, frame);
-  assert(topology::Wire::DecodeMember(frame, decoded.member, bytes) && decoded.member.capabilities == UINT8_MAX);
+  topology::Wire::EncodeMember(member, frame, 12);
+  assert(topology::Wire::DecodeMember(frame, decoded.member, bytes) && decoded.member.read_only && bytes == 12 &&
+         decoded.member.capabilities == UINT8_MAX);
   member.read_only = 2;
   topology::Wire::EncodeMember(member, frame);
   assert(!topology::Wire::DecodeMember(frame, decoded.member, bytes));
   member.read_only = 0;
-  member.shard_only = 2;
-  topology::Wire::EncodeMember(member, frame);
+  topology::Wire::EncodeMember(member, frame, topology::MaskBytes(UINT16_MAX) + 1);
   assert(!topology::Wire::DecodeMember(frame, decoded.member, bytes));
 }
 
@@ -196,7 +191,7 @@ static void TopologyBeforeReady(uint16_t port) {
   assert(call(frame).code == Code::kClusterMismatch);
   request.cluster = 42;
   frame.fill(0);
-  std::string_view("KPT3\tbad").copy(frame.data(), frame.size());
+  std::string_view("KPT4\tbad").copy(frame.data(), frame.size());
   assert(call(frame).code == Code::kProtocolError);
 }
 class Registry {

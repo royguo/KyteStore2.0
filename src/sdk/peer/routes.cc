@@ -18,7 +18,7 @@ Status Runtime::LoadRoutes(const Deadline& d) {
   auto next = std::make_shared<TopologySnapshot>();
   next->members_ = std::move(reply.members);
   next->masks_ = std::move(reply.masks);
-  next->Elect(scope_.shard_count);
+  next->IndexWriters(scope_.shard_count);
   std::shared_ptr<const TopologySnapshot> ready = std::move(next);
   // Never hold the lookup lock across network I/O, allocation or destruction of the old snapshot.
   {
@@ -84,7 +84,7 @@ Status Runtime::CachedWriters(uint16_t first, uint64_t* ids, Member* members, si
   {
     std::lock_guard lock(mutex_);
     if (SystemUtil::MonotonicMillis() < cached_until_) {
-      // Preserve holes and a single election view across the range. Placement belongs to the caller.
+      // Preserve holes and a single membership view across the range. Placement belongs to the caller.
       for (size_t i = 0; i < count; ++i) {
         const auto* writer = routes_->Writer(static_cast<uint16_t>(first + i));
         if (members)

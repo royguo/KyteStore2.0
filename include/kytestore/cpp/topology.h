@@ -7,10 +7,9 @@
 
 namespace kytestore {
 struct ShardPlacement {
-  std::vector<uint16_t> shard_ids;  // Distinct zero-based roles. Empty selects automatic assignment.
-  bool shard_only = false;          // Decline work outside the registered roles.
+  std::vector<uint16_t> shard_ids;  // Required distinct zero-based shards.
   uint8_t capabilities = 0;         // Application-defined bits, immutable for this registration.
-  kytestore_shard_placement_t Native() const { return {shard_ids.data(), shard_ids.size(), shard_only, capabilities}; }
+  kytestore_shard_placement_t Native() const { return {shard_ids.data(), shard_ids.size(), capabilities}; }
 };
 using TopologyTicket = kytestore_topology_ticket_t;
 using TopologyMember = kytestore_topology_member_t;
@@ -34,7 +33,7 @@ class TopologySnapshot {
   const TopologyMember* Writer(uint16_t shard) const {
     return shard < writers_.size() && writers_[shard].sdk_id ? &writers_[shard] : nullptr;
   }
-  // One SDK ID identifies one endpoint even when it participates in several independent elections.
+  // One SDK ID identifies one endpoint even when it serves multiple shards.
   std::vector<uint16_t> Shards(uint64_t sdk_id) const {
     std::vector<uint16_t> result;
     if (const auto* m = Find(sdk_id)) ForEachShard(m - members_.data(), [&](uint16_t id) { result.push_back(id); });
@@ -68,16 +67,14 @@ class TopologySnapshot {
         if (static_cast<uint8_t>(mask[i]) & (1u << bit)) emit(static_cast<uint16_t>(8 * i + bit));
     }
   }
-  void Elect(uint16_t shards) {
-    writers_.resize(shards);
+  void IndexWriters(uint16_t shards) {
+    writers_.assign(shards, {});
     for (size_t i = 0; i < members_.size(); ++i) {
       const auto& m = members_[i];
       if (m.read_only) continue;
       ForEachShard(i, [&](uint16_t id) {
-        if (!writers_[id].sdk_id) {
-          writers_[id] = m;
-          writers_[id].shard_id = id;
-        }
+        writers_[id] = m;
+        writers_[id].shard_id = id;
       });
     }
   }
@@ -86,19 +83,19 @@ class TopologySnapshot {
     masks_.resize(raw.count);
     for (size_t i = 0; i < raw.count; ++i)
       if (raw.shard_masks[i].size) masks_[i].assign(raw.shard_masks[i].data, raw.shard_masks[i].size);
-    Elect(shards);
+    IndexWriters(shards);
   }
   std::vector<TopologyMember> members_;  // One row per live SDK, in registration order.
   std::vector<std::string> masks_;       // Optional shard bitmap for each member, in the same order.
-  std::vector<TopologyMember> writers_;  // Elected member per shard, zero SDK ID for a vacancy.
+  std::vector<TopologyMember> writers_;  // Exclusive writer per shard, zero SDK ID for a vacancy.
 };
 class PluginTopology {
  public:
   PluginTopology(const Sdk& sdk, TopologyScope scope) : client_(sdk.NativeHandle()), scope_(std::move(scope)) {}
   Status Join(uint32_t ipv4, uint16_t port, bool read_only, uint32_t ttl_ms, TopologyTicket& ticket,
-              const ShardPlacement& placement = {}) const {
-    return detail::BlobStatus(kytestore_blob_topology_join_with_placement(
-        client_, scope_.Native(), ipv4, port, read_only, ttl_ms, placement.Native(), &ticket));
+              const ShardPlacement& placement) const {
+    return detail::BlobStatus(kytestore_blob_topology_join(client_, scope_.Native(), ipv4, port, read_only, ttl_ms,
+                                                           placement.Native(), &ticket));
   }
   Status Renew(TopologyTicket& t) const {
     return detail::BlobStatus(kytestore_blob_topology_renew(client_, scope_.Native(), &t));

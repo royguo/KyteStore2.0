@@ -13,7 +13,7 @@
 namespace kytestore::kitecache {
 static constexpr size_t kDescriptorBytes = 512;
 static constexpr uint32_t kGrantMs = 15000;
-static constexpr std::string_view kMagic = "KiteCache/4\n";
+static constexpr std::string_view kMagic = "KiteCache/5\n";
 
 // Normalize omitted SDK defaults before comparing configurations or competing for an initialization grant.
 static bool NormalizeProtection(KiteCacheOptions& o) {
@@ -42,9 +42,10 @@ Status Descriptor::Prepare(KiteCacheOptions& o, TopologyScope& out) {
             "capacity, shard count, bucket count, wait budget and advertised address are required"};
   // Validate before the descriptor or membership is created. Retry order has no semantic meaning.
   std::sort(o.shard_ids.begin(), o.shard_ids.end());
-  if ((!o.shard_ids.empty() && o.shard_ids.back() >= o.shard_count) ||
+  if (o.shard_ids.empty() || o.shard_ids.back() >= o.shard_count ||
       std::adjacent_find(o.shard_ids.begin(), o.shard_ids.end()) != o.shard_ids.end())
-    return {KYTESTORE_INVALID_ARGUMENT, "shard IDs must be distinct and smaller than shard_count"};
+    return {KYTESTORE_INVALID_ARGUMENT, "provide at least one distinct shard ID below shard_count"};
+  if (o.peer.read_only) return {KYTESTORE_INVALID_ARGUMENT, "select readers with run_as_read_follower only"};
   if (o.run_as_read_follower) {
     const auto& f = o.follower;
     if (!f.max_open_buckets || !f.refresh_interval_ms || f.max_staleness_ms < f.refresh_interval_ms)
@@ -67,7 +68,7 @@ Status Descriptor::Prepare(KiteCacheOptions& o, TopologyScope& out) {
       (o.compression != Compression::kNone && o.compression != Compression::kSnappy))
     return {KYTESTORE_INVALID_ARGUMENT, "invalid cache compaction settings"};
   const auto& cleaner = o.house_cleaner;
-  if (!cleaner.interval_ms || !cleaner.takeover_delay_ms || !cleaner.buckets_per_round || !cleaner.page_size ||
+  if (!cleaner.interval_ms || !cleaner.startup_delay_ms || !cleaner.buckets_per_round || !cleaner.page_size ||
       cleaner.page_size > KYTESTORE_BLOB_NAME_PAGE_MAX || !cleaner.unlink_concurrency ||
       cleaner.unlink_concurrency > KYTESTORE_BLOB_MAX_UNLINK_CONCURRENCY)
     return {KYTESTORE_INVALID_ARGUMENT, "invalid house cleaner settings"};
@@ -116,6 +117,9 @@ Status Descriptor::Verify(BlobId id) const {
   if (bytes == descriptor_) return {};
   if (bytes.starts_with("KiteCache/2\n") || bytes.starts_with("KiteCache/3\n"))
     return {KYTESTORE_UNSUPPORTED, "cache policy requires v4 byte accounting, use a new namespace"};
+  // Earlier descriptors may have persistent bucket overrides that a fixed layout cannot interpret.
+  if (bytes.starts_with("KiteCache/4\n"))
+    return {KYTESTORE_UNSUPPORTED, "legacy cache layout requires a new namespace"};
   if (read > kDescriptorBytes || !bytes.starts_with(kMagic)) return {KYTESTORE_CORRUPTION, "invalid cache descriptor"};
   bytes.remove_prefix(kMagic.size());
   KiteCacheOptions stored;

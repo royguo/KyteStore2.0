@@ -29,7 +29,8 @@ from temporary_postgres import TemporaryPostgres
 
 class Child:
     def __init__(self, command, environment, log):
-        self.commands = Lock()  # One request and its matching response, even during training handoff probes.
+        self.wait_expiry = command[4] == "writer" and command[5] != "training"
+        self.commands = Lock()  # One request and its matching response, even during training restart probes.
         self.p = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=log, text=True)
 
@@ -57,6 +58,9 @@ class Child:
     def crash(self):
         self.p.kill()
         self.p.wait(timeout=5)
+        if self.wait_expiry:
+            # The test launcher, never the SDK, waits out the 600 ms registration before a restart.
+            time.sleep(0.75)
 
 
 def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner=False, training=None, follower=False):
@@ -71,11 +75,13 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         log = stack.enter_context((work / "clients.log").open("a"))
 
         def start(cap=1048576, ns=1, role="writer", mode="open", shards=2, buckets=128,
-                  copies=0, layout="replica", memtable=128 << 20, memory=512 << 20, threshold=16 << 10, eviction=()):
+                  copies=0, layout="replica", memtable=128 << 20, memory=512 << 20, threshold=16 << 10, eviction=(), ids=None):
+            # Each test deployment supplies its exact shard list, including single-process fixtures.
+            placement = range(shards) if ids is None else ids
             child = Child([probe, cluster.address, str(ns), str(cap), role, mode, str(shards), str(buckets),
                            str(copies), layout, str(memtable), str(memory), str(threshold), *map(str, eviction)],
                           # Only the services have storage. Even temporary DB directories must be unnecessary.
-                          {**env, "TMPDIR": "/proc/kitecache-no-local-storage"}, log)
+                          {**env, "KITECACHE_TEST_SHARD_IDS": ",".join(map(str, placement)), "TMPDIR": "/proc/kitecache-no-local-storage"}, log)
             if not training:
                 stack.callback(child.close)
             return child
@@ -111,35 +117,34 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         if forwarding or recovery:
             return
 
-        assert start(role="reader").line() == ("error", 2)
-        clients = [start(ns=ns) for ns in (0, 1, 1, 0)]
+        assert start(role="follower").line() == ("error", 2)
+        clients = [start(ns=ns, ids=[i % 2]) for i, ns in enumerate((0, 1, 1, 0))]
         replies = [client.line() for client in clients]
-        assert all(r[0] == "open" for r in replies), replies
-        ids = {r[1:3] for r in replies}
-        assert len(ids) == 1 and sorted(r[3] for r in replies) == [1, 2, 3, 4], replies
-        assert sorted(r[4] for r in replies) == [0, 0, 1, 1]
-        print("PASS namespace IDs 0 and 1 share one descriptor under concurrent opens", flush=True)
+        winners = [r for r in replies if r[0] == "open"]
+        ids = {r[1:3] for r in winners}
+        assert len(ids) == 1 and sorted(r[4] for r in winners) == [0, 1], replies
+        assert sorted(r[3] for r in winners) == [1, 2] and replies.count(("error", 4)) == 2, replies
+        print("PASS concurrent writers on namespace IDs 0 and 1 share one descriptor and one writer per shard", flush=True)
         for wrong in ({"cap": 1}, {"shards": 3}, {"buckets": 129}, {"copies": 2}, {"layout": "aw"}):
             assert start(**wrong).line() == ("error", 4)
-        reader = start(ns=0, role="reader", copies=1)
+        reader = start(ns=0, role="follower", copies=1)
         r = reader.line()
         assert r[0] == "open" and r[1:3] in ids
-        assert reader.ask("snapshot")[1] == 5
+        assert reader.ask("snapshot")[1] == 3
 
         for client, reply in zip(clients, replies):
-            if reply[4] == 0:
+            if reply[0] == "open" and reply[4] == 0:
                 client.crash()
-        writer = min(r[3] for r in replies if r[4] == 1)
+        writer = min(r[3] for r in winners if r[4] == 1)
         until = time.monotonic() + 10
-        # The SDK reports the vacant shard even after the plugin has reassigned its work.
-        while reader.ask("snapshot") != ("members", 3, 0, writer):
+        while reader.ask("snapshot") != ("members", 2, 0, writer):
             assert time.monotonic() < until
             time.sleep(0.05)
-        new = start()
+        new = start(ids=[0])
         r = new.line()
         assert r[0] == "open" and r[1:3] in ids and r[4] == 0
-        wait_for(reader, "snapshot", lambda v: v == ("members", 4, r[3], writer))
-        print("PASS SIGKILL, lease expiry, bucket takeover and shard refill", flush=True)
+        wait_for(reader, "snapshot", lambda v: v == ("members", 3, r[3], writer))
+        print("PASS SIGKILL, lease expiry, fixed vacancy and explicit restart", flush=True)
 
         for client in clients + [reader, new]:
             client.close()
@@ -147,13 +152,14 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         assert reopened.line()[1:3] in ids
         holder = start(mode="hold-published")
         assert holder.line()[0] == "holding"
-        assert start(role="reader").line()[1:3] in ids
+        assert start(role="follower").line()[1:3] in ids
         holder.crash()
 
         other = new_namespace()
         isolated = start(ns=other, cap=999)
         iso = isolated.line()
         assert iso[0] == "open" and iso[1:3] not in ids and iso[3:] == (1, 0)
+        isolated.close()
         renamed = start(ns=other, cap=999, mode="rename")
         assert renamed.line()[1:3] == iso[1:3]
         print("PASS durable reopen, held grant, independent topology and stable identity after rename", flush=True)
@@ -163,7 +169,7 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
             malformed = start(ns=broken, mode=mode)
             assert malformed.p.wait(timeout=10) == 0
             assert start(ns=broken).line() == ("error", code)
-            assert start(ns=broken, role="reader").line() == ("error", code)
+            assert start(ns=broken, role="follower").line() == ("error", code)
         interrupted_ns = new_namespace()
         interrupted = start(ns=interrupted_ns, mode="hold-grant")
         assert interrupted.line() == ("holding", 1)
@@ -176,7 +182,8 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         outcomes = [(cap, client.line()) for cap, client in contestants]
         winners = {cap for cap, reply in outcomes if reply[0] == "open"}
         assert len(winners) == 1, outcomes
-        assert all(reply[0] == "open" if cap in winners else reply == ("error", 4) for cap, reply in outcomes)
+        assert sum(reply[0] == "open" for _, reply in outcomes) == 1, outcomes
+        assert all(reply[0] == "open" or reply == ("error", 4) for _, reply in outcomes)
         assert len({reply[1:3] for _, reply in outcomes if reply[0] == "open"}) == 1
         print("PASS corrupt descriptor, interrupted initialization, candidate cleanup and incompatible creators", flush=True)
         exercise_shards(start, new_namespace)
@@ -191,7 +198,7 @@ if __name__ == "__main__":
     parser.add_argument("--probe", type=Path, required=True, help="Built kitecache_chaos_client executable")
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument("--follower", action="store_true", help="Run only published follower views and OpenMetrics")
-    suite.add_argument("--house-cleaner", action="store_true", help="Run only takeover and orphan cleanup tests")
+    suite.add_argument("--house-cleaner", action="store_true", help="Run only startup and orphan cleanup tests")
     suite.add_argument("--recovery", action="store_true", help="Run only fault classification and recovery tests")
     suite.add_argument("--forwarding", action="store_true", help="Run only multi-writer forwarding regressions")
     suite.add_argument("--large-files", action="store_true",

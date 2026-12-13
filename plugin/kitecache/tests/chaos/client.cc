@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <sstream>
@@ -64,14 +65,12 @@ int main(int argc, char** argv) {
   }
   o.peer.bind_ipv4 = o.peer.advertise_ipv4 = 0x7f000001;
   o.peer.lease_ms = 600;
-  o.peer.read_only = std::string_view(argv[4]) == "reader";
   const std::string mode = argv[5];
-  if (mode.starts_with("pin-") || mode.starts_with("local-")) {
-    std::istringstream roles(mode.substr(mode.find('-') + 1));
-    std::string id;
-    while (std::getline(roles, id, ',')) o.shard_ids.push_back(std::stoul(id));
-  }
-  if (mode == "local" || mode.starts_with("local-")) o.takeover_vacant_shards = false;
+  const auto* ids = std::getenv("KITECACHE_TEST_SHARD_IDS");
+  assert(ids && (std::string_view(argv[4]) == "writer" || std::string_view(argv[4]) == "follower"));
+  std::istringstream roles(ids);
+  std::string shard_id;
+  while (std::getline(roles, shard_id, ',')) o.shard_ids.push_back(std::stoul(shard_id));
   if (mode == "training") o.peer.lease_ms = 1500;
   if (mode == "training" || mode == "manual") o.publish_interval_ms = 0;
   if (mode == "timed") o.publish_interval_ms = 400;
@@ -79,7 +78,7 @@ int main(int argc, char** argv) {
     o.run_as_read_follower = true;
     o.follower = FollowerOptions{300, 3000, 8, mode == "fallback"};
     if (o.follower.fallback_to_writer) {
-      // Fail the first background open. Leave time to authenticate the proxy hop before the next check.
+      // Fail the first background open. Leave time to authenticate the forwarded hop before the next check.
       o.follower.refresh_interval_ms = 1500;
       assert(ArmFileFault("unavailable"));
     }
@@ -87,7 +86,7 @@ int main(int argc, char** argv) {
   if (mode == "lost-cleanup") assert(ArmFileFault(mode));
   if (mode == "house-cleaner" || mode == "lost-cleanup") {
     o.house_cleaner.interval_ms = 300;
-    o.house_cleaner.takeover_delay_ms = 300;
+    o.house_cleaner.startup_delay_ms = 300;
     o.house_cleaner.page_size = 1;  // A single Flush spans several listing pages.
     o.house_cleaner.buckets_per_round = 1;
   }
@@ -109,8 +108,8 @@ int main(int argc, char** argv) {
       assert(sdk.CreateBlob(opts, partial).ok());
       if (bad_head) {
         if (mode != "incomplete-head") {
-          // A v4 descriptor must persist an explicit copy count, even if the creator requested defaults.
-          std::string bytes = mode == "legacy-head" ? "KiteCache/3\n" : "KiteCache/4\n";
+          // A v5 descriptor must persist an explicit copy count, even if the creator requested defaults.
+          std::string bytes = mode == "legacy-head" ? "KiteCache/4\n" : "KiteCache/5\n";
           bytes += std::to_string(o.namespace_id) + "\n1048576\n2\n128\n";
           if (mode == "invalid-layout") bytes += "1\n0\n0\n0\n0\n";
           BlobHandle writer;
@@ -137,7 +136,7 @@ int main(int argc, char** argv) {
     return s.ok() ? 0 : 1;
   }
   if (mode == "rename") assert(sdk.RenameNamespace(o.namespace_id, "renamed-kitecache").ok());
-  if (mode == "stale-map") assert(ArmFileFault("stale-map"));
+  if (mode == "busy-second") assert(ArmFileFault(mode));
   if (mode == "lose-second") assert(ArmFileFault("lose-second"));
   if (mode.starts_with("input-crc-")) FailBlobReads(std::stoull(mode.substr(10)), BlobReadFault::kInputCrc);
   if (mode.starts_with("mixed-directory-")) FailBlobReads(std::stoull(mode.substr(16)), BlobReadFault::kMixedDirectory);
@@ -349,7 +348,7 @@ int main(int argc, char** argv) {
       ShardSnapshot snapshot;
       assert(cache.LocalShard(snapshot).ok());
       std::cout << "subscriptions";
-      for (auto shard : snapshot.read_shard_ids) std::cout << " " << shard;
+      for (auto shard : snapshot.shard_ids) std::cout << " " << shard;
       std::cout << std::endl;
       continue;
     }
@@ -366,7 +365,7 @@ int main(int argc, char** argv) {
     if (verb == "local") {
       ShardSnapshot snapshot;
       assert(cache.LocalShard(snapshot).ok());
-      std::cout << "local " << snapshot.shard_id << " " << snapshot.revision << " " << snapshot.fence;
+      std::cout << "local " << snapshot.shard_id << " " << snapshot.fence;
       for (auto b : snapshot.buckets) std::cout << " " << b;
       std::cout << std::endl;
       continue;
@@ -376,15 +375,9 @@ int main(int argc, char** argv) {
       std::cout << "counters " << c.grants << " " << c.renewals << " " << c.bindings << " " << c.releases << std::endl;
       continue;
     }
-    if (verb == "move") {
-      uint64_t expected = std::stoull(key), revision = UINT64_MAX;
-      args >> value;
-      std::vector<BucketMove> moves;
-      BucketMove move{};
-      while (args >> move.bucket_id >> move.from_shard >> move.to_shard) moves.push_back(move);
-      s = cache.ReassignBuckets(expected, value, moves, revision);
-      if (!s.ok()) assert(revision == UINT64_MAX);
-      std::cout << "move " << s.code << " " << (s.ok() ? revision : 0) << std::endl;
+    if (verb == "head-io") {
+      const auto stats = HeadCounters();
+      std::cout << "inspected " << stats.batches << " " << stats.slots << std::endl;
       continue;
     }
     if (verb == "transfers") {

@@ -13,14 +13,15 @@ static void CleanerAdmission() {
   KiteCacheOptions options;
   options.capacity_bytes = 1024;
   options.shard_count = options.bucket_count = 1;
+  options.shard_ids = {0};
   options.peer.advertise_ipv4 = 0x7f000001;
   auto& c = options.house_cleaner;
-  assert(c.interval_ms == 300000 && c.takeover_delay_ms == 10000 && c.buckets_per_round == 4 && c.page_size == 64 &&
+  assert(c.interval_ms == 300000 && c.startup_delay_ms == 10000 && c.buckets_per_round == 4 && c.page_size == 64 &&
          c.unlink_concurrency == 8);
   HouseCleanerStats stats{1, 2, 3, 4};
   assert(cache.GetHouseCleanerStats(stats).code == KYTESTORE_CLOSED);
   assert(stats.scans == 1 && stats.pages == 2 && stats.unlinked == 3 && stats.failures == 4);
-  for (auto member : {&HouseCleanerOptions::interval_ms, &HouseCleanerOptions::takeover_delay_ms,
+  for (auto member : {&HouseCleanerOptions::interval_ms, &HouseCleanerOptions::startup_delay_ms,
                       &HouseCleanerOptions::buckets_per_round, &HouseCleanerOptions::page_size,
                       &HouseCleanerOptions::unlink_concurrency}) {
     c = {};
@@ -82,7 +83,7 @@ static void NewGrantAfterIdle() {
   assert(cleaner.Stats().scans == 2);
 }
 
-static void SparseTakeover() {
+static void SparseRecoverOrphans() {
   Sdk sdk;
   PeerConnection peer;
   KiteCacheOptions options;
@@ -97,10 +98,10 @@ static void SparseTakeover() {
   Ownership owner(sdk, peer, options, "cache");
   HouseCleaner cleaner(options.house_cleaner);
   std::atomic<bool> stopping{false};
-  assert(cleaner.Takeover(one, owner, stopping, &page).ok());
+  assert(cleaner.RecoverOrphans(one, owner, stopping, &page).ok());
   assert(!cleaner.Stats().scans);
   // A stale grant cannot start even the first List. A closed SDK would instead return CLOSED.
-  assert(cleaner.Takeover(ten, owner, stopping, &page).code == KYTESTORE_CONFLICT);
+  assert(cleaner.RecoverOrphans(ten, owner, stopping, &page).code == KYTESTORE_CONFLICT);
   assert(!cleaner.Stats().pages && !cleaner.Stats().unlinked);
   assert(owner.CheckGrant(0).code == KYTESTORE_CONFLICT);
 }
@@ -109,6 +110,6 @@ void HouseCleanerTests() {
   CleanerAdmission();
   ScanSchedule();
   NewGrantAfterIdle();
-  SparseTakeover();
+  SparseRecoverOrphans();
 }
 }  // namespace kytestore::kitecache::tests

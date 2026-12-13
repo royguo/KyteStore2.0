@@ -59,7 +59,7 @@
         </div>
         <p id="empty">Waiting for scrape data…</p>
         <div class="bar">
-          <small>A Proxy forwards reads to the writer. A Standby can acquire a writer grant. Check age measures
+          <small>An inactive writer has no live grant. Restart it explicitly after checking its shard configuration. Check age measures
             time since confirmation of the oldest view. It does not measure how far the data trails the writer.</small>
         </div>
       </section>

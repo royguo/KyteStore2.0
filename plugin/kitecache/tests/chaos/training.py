@@ -17,7 +17,7 @@ from shard_chaos import key_for
 # Each allowed corpus size is divisible by four. Spread all four payload sizes across every bucket.
 SIZES = (4096, 8192, 32768, 65536)
 WRITERS = ("w0", "w1")
-FAULTS = ("writer", "proxy", "follower", "all-writers", "worker-wave")
+FAULTS = ("writer", "scoped", "follower", "all-writers", "worker-wave")
 TRANSIENT = (4, 8, 10, 11)  # Conflict, busy, deadline, unavailable during ownership transitions.
 
 
@@ -44,7 +44,7 @@ class Training:
         self.pool, self.clients = pool, {}
         self.samples = [(key_for(i, args.samples), SIZES[(i // 4) % len(SIZES)]) for i in range(args.samples)]
         self.followers = tuple(f"f{i}" for i in range(args.followers))
-        self.roles = {"w0": "writer", "w1": "writer", "proxy": "reader", **dict.fromkeys(self.followers, "follower")}
+        self.roles = {"w0": "writer", "w1": "writer", "scoped": "follower", **dict.fromkeys(self.followers, "follower")}
         self.descriptor = None
         # A slow machine can finish fewer batches. Keep victim selection independent of throughput.
         self.fault_rng = random.Random(args.seed)
@@ -94,7 +94,8 @@ class Training:
 
     def launch(self, name):
         assert name not in self.clients
-        child = self.start(mode="training", role=self.roles[name], shards=2, buckets=4, cap=32 << 20,
+        ids = [WRITERS.index(name)] if name in WRITERS else ([0] if name == "scoped" else [0, 1])
+        child = self.start(ids=ids, mode="training", role=self.roles[name], shards=2, buckets=4, cap=32 << 20,
                            memtable=8 << 20, memory=96 << 20)
         self.clients[name] = child
         hello = child.line()
@@ -103,6 +104,7 @@ class Training:
             self.descriptor = hello[1:3]
         assert hello[1:3] == self.descriptor, (name, hello, self.descriptor)
         child.sdk_id, child.shard = hello[3:]
+        child.head_totals = (0, 0)
         child.refresh_totals = (0, 0, 0, 0)
         self.counts["started_" + self.roles[name]] += 1
 
@@ -123,25 +125,23 @@ class Training:
         assert len({w.shard for w in writers}) == len(writers)
         all_ids = (0, 1, 2, 3)
         owners = {bucket: w.sdk_id for w in writers for bucket in all_ids
-                  if len(writers) == 1 or bucket % 2 == w.shard}
+                  if bucket % 2 == w.shard}
         deadline = time.monotonic() + 15
         while True:
             waiting = []
             for w in writers:
                 row = w.ask("local")
-                assert row[:3] == ("local", w.shard, 0), row
-                held = tuple(range(w.shard, 4, 2))
-                # The old and new sets may both be observed. Partial grants must never be exposed.
-                assert row[4:] in ((held, all_ids) if row[3] else ((),)), row
-                if row[4:] != (all_ids if len(writers) == 1 else held):
-                    waiting.append(row)
-            for name in (*WRITERS, "proxy"):
+                assert row[:2] == ("local", w.shard) and row[2], row
+                assert row[3:] == tuple(range(w.shard, 4, 2)), row
+            for name in (*WRITERS, "scoped"):
                 if name not in self.clients:
                     continue
-                for bucket, owner in owners.items():
+                for bucket in all_ids:
+                    owner = owners.get(bucket)
                     row = self.clients[name].ask(f"owner {bucket}")
                     assert row[1] in (0, 11), row
-                    if row != ("owner", 0, owner):
+                    matches = row == ("owner", 0, owner) if owner else row[1] == 11
+                    if not matches:
                         waiting.append((name, bucket, row, owner))
             if not waiting:
                 return
@@ -149,7 +149,7 @@ class Training:
             time.sleep(0.04)
 
     def wait_read_routes(self):
-        # Writer election can already be stable while a killed reader still has an unexpired RS
+        # Writer registration can already be stable while a killed reader still has an unexpired RS
         # membership. Probe the actual rotation instead of sleeping for a guessed number of leases.
         # The steady-state checks below still reject every writer error, including UNAVAILABLE.
         since = time.monotonic()
@@ -159,6 +159,8 @@ class Training:
             remote = next(w for w in WRITERS if w != name)
             targets = readers | {self.clients[remote].sdk_id}
             i = 1 - origin.shard
+            if not i:
+                targets.add(self.clients["scoped"].sdk_id)
             key, size = self.samples[i]
             while True:
                 seen = []
@@ -184,30 +186,30 @@ class Training:
                 time.sleep(0.03)
         self.record("read_routes_converged", since)
 
-    def verified_read(self, name, i, expected, prior, handoff, retries):
+    def verified_read(self, name, i, expected, prior, transition, retries):
         key, size = self.samples[i]
         deadline = time.monotonic() + 12
         while True:
             reply = self.clients[name].ask(f"sample-get {key} {size}")
             if reply == ("sample", 0, expected, 1):
                 return
-            # Even during a takeover, a committed sample may never go missing or be silently corrupted.
+            # Even during a writer vacancy, a committed sample may never go missing or be silently corrupted.
             if prior and reply == ("sample", 0, prior, 1):
                 retries["old_view_reads"] += 1
             else:
-                allowed = (8, 11) if name in self.followers else TRANSIENT if handoff else ()
+                allowed = TRANSIENT if transition else (8, 11) if name in self.followers or name == "scoped" else ()
                 assert reply[1] in allowed and reply[2:] == (0, 0), (name, key, reply, expected, prior)
                 retries["read_retry_" + str(reply[1])] += 1
             assert time.monotonic() < deadline, (name, key, reply, expected)
             time.sleep(0.03)
 
-    def verify(self, names, indices, prior=None, handoff=False, expected=None):
+    def verify(self, names, indices, prior=None, transition=False, expected=None):
         # One in-flight command per process. Each process checks every payload byte against key and version.
         def run(name):
             retries = Counter()
             for i in indices:
                 want = expected[i] if expected else self.versions[i]
-                self.verified_read(name, i, want, prior.get(i, 0) if prior else 0, handoff, retries)
+                self.verified_read(name, i, want, prior.get(i, 0) if prior else 0, transition, retries)
             return retries
 
         for retries in self.pool.map(run, names):
@@ -223,24 +225,26 @@ class Training:
         for i in indices:
             key, size = self.samples[i]
             version = (self.counts["publications"] + 1) * 1000 + i
-            # Normally write via the remote shard. During a vacancy the survivor must also accept these keys.
-            writer = self.clients[owners[1 - i % 2] if len(writers) == 2 else writers[0]]
+            # Publish through a remote writer only when both shards are served.
+            writer = self.clients[owners[1 - i % 2]]
             reply = writer.ask(f"sample-put {key} {version} {size}")
             assert reply == ("sample", 0, version, 1), (key, reply)
             self.counts["sample_puts"] += 1
             self.counts["written_bytes"] += size
             self.versions[i] = version
-        if "proxy" in self.clients:
-            self.verify(("proxy",), indices)
+        if "scoped" in self.clients:
+            for i in indices:
+                self.verify((owners[i % 2],), (i,))
             # No disk pressure, TTL or MemTable rollover. The new values are private until Flush.
             self.verify(self.followers, indices, expected=previous)
             self.counts["private_updates_hidden"] += len(indices) * len(self.followers)
         results = list(self.pool.map(lambda name: self.clients[name].ask("flush"), writers))
         assert results == [("status", 0)] * len(writers), results
         self.counts["publications"] += 1
-        if "proxy" in self.clients:
+        if "scoped" in self.clients:
             since = time.monotonic()
             self.verify(self.followers, indices, previous)
+            self.verify(("scoped",), indices, previous)
             self.record("follower_visible_after_flush", since)
 
     def follower_stats(self, name):
@@ -252,9 +256,14 @@ class Training:
             assert value >= old
             self.counts["follower_" + field] += value - old
         child.refresh_totals = status[3:]
+        counts = child.ask("head-io")[1:]
+        for field, value, old in zip(("head_batches", "head_slots"), counts, child.head_totals):
+            self.counts["follower_" + field] += value - old
+        assert counts[1] >= counts[0] and counts[1] <= 4 * counts[0], counts
+        child.head_totals = counts
 
     def fault(self, kind):
-        # Keep a data loader active throughout failure detection, recovery and rebalancing.
+        # Keep a data loader active throughout failure detection, recovery and explicit restart.
         # Faults can touch indices 0 and 1. Probe the rest of the already committed corpus.
         observer = self.fault_rng.choice(self.followers)
         done = Event()
@@ -297,32 +306,34 @@ class Training:
             since = time.monotonic()
             self.kill(victim)
             self.wait_routes()
-            self.verify((survivor, "proxy", *self.followers), check, handoff=True)
-            self.record("takeover", since)
-            interrupted = self.clients[survivor].ask(f"sample-get {scratch} 4096")
-            assert interrupted in (("sample", 2, 0, 0), ("sample", 0, seq, 1)), interrupted
-            self.counts["interrupted_" + ("lost" if interrupted[1] else "retained")] += 1
-            self.publish([lost_shard])
+            self.verify((survivor, "scoped", *self.followers), check, transition=True)
+            self.record("writer_vacancy", since)
+            rejected = self.clients[survivor].ask(f"sample-put {scratch} 777 4096")
+            assert rejected == ("sample", 11, 0, 0), rejected
+            self.counts["vacant_writes_rejected"] += 1
             since = time.monotonic()
             self.launch(victim)
+            interrupted = self.clients[victim].ask(f"sample-get {scratch} 4096")
+            assert interrupted in (("sample", 2, 0, 0), ("sample", 0, seq, 1)), interrupted
+            self.counts["interrupted_" + ("lost" if interrupted[1] else "retained")] += 1
         elif kind == "worker-wave":
-            # One lost training host can take out its cache writer, a proxy and several data loaders.
-            # Keep the other loaders reading while the surviving writer inherits the vacant shard.
+            # Lose a writer, a reader with one subscription and several training workers together.
+            # The surviving writer retains its exact stripe. Readers continue to use published data.
             victim = self.fault_rng.choice(WRITERS)
             loaders = self.fault_rng.sample(candidates, len(self.followers) // 2)
-            group = [victim, "proxy", *loaders]
+            group = [victim, "scoped", *loaders]
             old_ids = {name: self.clients[name].sdk_id for name in group}
             for name in group:
                 self.kill(name)
             self.wait_routes()
-            self.verify(tuple(self.clients), check, handoff=True)
-            self.record("wave_takeover", since)
+            self.verify(tuple(self.clients), check, transition=True)
+            self.record("wave_vacancy", since)
             since = time.monotonic()
             # Cold replacements first read every bucket while just one writer is present.
             for name in loaders:
                 self.launch(name)
             self.verify(loaders, check)
-            self.launch("proxy")
+            self.launch("scoped")
             self.launch(victim)
             for name in group:
                 assert self.clients[name].sdk_id > old_ids[name], (name, old_ids[name])
@@ -330,10 +341,10 @@ class Training:
             for name in WRITERS:
                 self.kill(name)
             deadline = time.monotonic() + 15
-            while self.clients["proxy"].ask("snapshot")[2:] != (0, 0):
+            while self.clients["scoped"].ask("snapshot")[2:] != (0, 0):
                 assert time.monotonic() < deadline, "dead writers still registered"
                 time.sleep(0.05)
-            assert self.clients["proxy"].ask("sample-get %s %s" % self.samples[0])[1] in TRANSIENT
+            self.verify(("scoped",), check, transition=True)
             # Start cold only after RS no longer has a writer. A forwarded read cannot serve this view.
             cold = self.fault_rng.choice(candidates)
             self.kill(cold)
@@ -346,12 +357,12 @@ class Training:
             for name in WRITERS:
                 self.launch(name)
         else:
-            victim = self.fault_rng.choice(candidates) if kind == "follower" else "proxy"
-            self.last_event = kind + "-" + victim
+            victim = self.fault_rng.choice(candidates) if kind == "follower" else "scoped"
+            self.last_event = "scoped-reader" if kind == "scoped" else kind + "-" + victim
             self.kill(victim)
             self.launch(victim)
         self.wait_routes()
-        self.verify(tuple(self.clients), check, handoff=True)
+        self.verify(tuple(self.clients), check, transition=True)
         self.wait_read_routes()
         self.record("restart_" + kind, since)
         self.faults[kind] += 1
@@ -362,16 +373,16 @@ class Training:
             self.launch(name)
         self.wait_routes()
         self.publish(range(len(self.samples)))
-        for name in ("proxy", *self.followers):
+        for name in ("scoped", *self.followers):
             self.launch(name)
         self.wait_routes()
-        # A new proxy may know its owner before that owner has learned the proxy's identity.
+        # New members can observe one another at different times.
         # Use the bounded transition window only during registration, never for stable reads.
-        self.verify(tuple(self.clients), range(len(self.samples)), handoff=True)
-        for name in ("proxy", *self.followers):
+        self.verify(tuple(self.clients), range(len(self.samples)), transition=True)
+        self.wait_read_routes()
+        for name in ("scoped", *self.followers):
             assert self.clients[name].ask("sample-put forbidden 1 128") == ("sample", 29, 0, 0)
             assert self.clients[name].ask("sample-get forbidden 128") == ("sample", 2, 0, 0)
-        self.wait_read_routes()
         self.checkpoint("ready")
         deadline = self.begin + self.args.seconds
         fault_interval = min(30, self.args.seconds / 6)

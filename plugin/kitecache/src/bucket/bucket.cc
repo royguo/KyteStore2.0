@@ -9,7 +9,7 @@ Bucket::Bucket(const Sdk& sdk, const KiteCacheOptions& o, const std::string& ide
       ownership_(ownership),
       resources_(resources),
       publisher_(sdk, o, identity, id, ownership, resources, metrics) {
-  // Remainder bytes belong to the lowest IDs. Capacity never changes on reassignment.
+  // Remainder bytes belong to the lowest IDs.
   options_.capacity_bytes = o.capacity_bytes / o.bucket_count + (id < o.capacity_bytes % o.bucket_count);
 }
 
@@ -18,7 +18,7 @@ Status Bucket::Prepare(bool clean, HouseCleaner& cleaner) {
   if (s.ok()) Drain(cleaner);
   // An unavailable input during multi-bucket activation must not prevent unrelated buckets from
   // serving. Keep this slot bound and retry the authoritative head without bootstrapping a new DB.
-  if (!clean && options_.bucket_count > 1 && RetryRestore(s) && ownership_.Live()) {
+  if (!clean && options_.bucket_count > 1 && RetryRestore(s) && ownership_.Live(Id())) {
     retry_restore_ = true;
     return {};
   }
@@ -38,7 +38,7 @@ Status Bucket::CheckData(Status s) {
 Status Bucket::Apply(Operation op, std::string_view key, std::string_view value, uint64_t ttl, std::string& result,
                      Reclaimed* victims) {
   std::lock_guard lock(local_);
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   if (retry_restore_ || publisher_.RecoveryPending()) return {KYTESTORE_UNAVAILABLE, "bucket recovery pending"};
   try {
     Status s;
@@ -77,14 +77,14 @@ Status Bucket::Apply(Operation op, std::string_view key, std::string_view value,
       dirty_.store(true, std::memory_order_relaxed);
     return CheckData(std::move(s));
   } catch (const std::bad_alloc&) {
-    ownership_.Revoke();
+    ownership_.Revoke(Id());
     return {KYTESTORE_OUT_OF_MEMORY};
   }
 }
 
 Status Bucket::Maintain(std::atomic<bool>& canceled, EvictionVisit& visit) try {
   std::lock_guard lock(local_);
-  if (!store_ || canceled || !ownership_.Live() || publisher_.RecoveryPending()) return {};
+  if (!store_ || canceled || !ownership_.Live(Id()) || publisher_.RecoveryPending()) return {};
   visit.visited = true;
   auto s = store_->Sweep(options_.eviction, visit.removed);
   if (!s.ok()) return CheckData(std::move(s));
@@ -97,13 +97,13 @@ Status Bucket::Maintain(std::atomic<bool>& canceled, EvictionVisit& visit) try {
   }
   return {};
 } catch (const std::bad_alloc&) {
-  ownership_.Revoke();
+  ownership_.Revoke(Id());
   return {KYTESTORE_OUT_OF_MEMORY};
 }
 
 Status Bucket::Usage(BucketUsage& result) {
   std::lock_guard lock(local_);
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   if (retry_restore_ || publisher_.RecoveryPending()) return {KYTESTORE_UNAVAILABLE, "bucket recovery pending"};
   BucketUsage next;
   if (store_) {
@@ -113,7 +113,7 @@ Status Bucket::Usage(BucketUsage& result) {
     next.logical_bytes = published.logical_bytes;
     next.physical_bytes = published.physical_bytes;
   }
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   result = next;
   return {};
 }
@@ -137,13 +137,13 @@ Status Bucket::Reopen() {
     old = std::move(store_);
   }
   old.reset();  // Join compaction and release file readers outside the foreground mutex.
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   const bool replace = publisher_.BeginRecovery();
   std::unique_ptr<BucketStore> next;
   auto s = publisher_.Open(options_, resources_, replace, next);
   if (!s.ok()) return s;
   std::lock_guard lock(local_);
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   store_ = std::move(next);
   next_delete_flush_ = {};
   if (replace) ++resources_.rebuilds;
@@ -172,7 +172,7 @@ Status Bucket::Flush(bool manual, bool periodic) try {
   }
   return db ? publisher_.Publish(*db, local_, manual) : Status{};
 } catch (const std::bad_alloc&) {
-  ownership_.Revoke();
+  ownership_.Revoke(Id());
   return {KYTESTORE_OUT_OF_MEMORY};
 }
 }  // namespace kytestore::kitecache

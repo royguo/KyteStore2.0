@@ -23,7 +23,7 @@ class SqlRootStore final : public RootStore {
 
  private:
   template <class Action>
-  Result TopologyTransaction(const std::string& prefix, Action action);
+  Result TopologyTransaction(const std::string& prefix, metastore::SqlSession::Isolation isolation, Action action);
   RootHeartbeatReply ReportTransaction(const ChunkServerReport&, uint64_t session);
   RootHeartbeatReply Register(metastore::SqlSession&, const ChunkServerReport&);
   RootHeartbeatReply Renew(metastore::SqlSession&, const ChunkServerReport&, uint64_t session);

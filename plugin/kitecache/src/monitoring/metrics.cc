@@ -123,7 +123,7 @@ Status Metrics::Render(Gauges g, const EvictionStats& eviction, const HouseClean
   doc.Gauge("active_writer", g.active_writer);
   doc.Gauge("owned_buckets", g.active_writer ? g.owned_buckets : 0);
   doc.Gauge("follower", g.follower);
-  doc.Gauge("read_only", g.read_only || g.follower);
+  doc.Gauge("read_only", g.follower);
   doc.Gauge("follower_views", g.follower ? g.follower_views : 0);
   doc.Type("follower_oldest_check_age_seconds", "gauge");
   doc.Sample("follower_oldest_check_age_seconds", {},

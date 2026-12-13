@@ -780,31 +780,26 @@ static void TestPolicyModel(uint64_t threshold) {
 }
 
 static void TestBucketPlacement() {
-  using kytestore::kitecache::KiteCacheOptions;
   using kytestore::kitecache::Plan;
-  KiteCacheOptions options;
-  options.bucket_count = 15;
-  options.shard_count = 5;
-  Plan plan;
-  std::vector<kytestore::TopologyMember> writers(5);
-  plan.Place(writers);
-  assert(plan.Select(options, 0).empty());
-  // Shards 1 and 4 independently serve their own buckets. Vacant shards 0, 2 and 3 are striped
-  // across them in bucket order. This is a KiteCache policy and must also work for a missing shard 0.
-  writers[1].sdk_id = 17;
-  writers[4].sdk_id = 9;
-  plan.Place(writers);
-  assert(plan.Select(options, 0).empty());
-  assert(plan.Select(options, 1) == std::vector<uint32_t>({0, 1, 3, 6, 7, 10, 11, 13}));
-  assert(plan.Select(options, 4) == std::vector<uint32_t>({2, 4, 5, 8, 9, 12, 14}));
-  for (auto& writer : writers) writer.sdk_id = 1;
-  plan.Place(writers);
-  for (uint32_t i = 0; i < options.bucket_count; ++i) assert(plan.Route(i, 5) == i % 5);
-  // The highest valid shard ID must stay distinct from the vacant-rank sentinel.
-  writers.assign(UINT16_MAX, {});
-  writers.back().sdk_id = 42;
-  plan.Place(writers);
-  assert(plan.Route(0, UINT16_MAX) == UINT16_MAX - 1 && plan.Route(UINT32_MAX, UINT16_MAX) == UINT16_MAX - 1);
+  assert(Plan::Stripe(0, 0, 7).empty());
+  assert(Plan::Stripe(5, 5, 30).empty());
+  assert(Plan::Stripe(4, 5, 4).empty());
+  for (uint16_t shards = 1; shards <= 32; ++shards) {
+    for (uint32_t buckets : {1u, 8u, 31u, 128u, 1025u}) {
+      std::vector<unsigned> visits(buckets);
+      for (uint16_t role = 0; role < shards; ++role) {
+        auto ids = Plan::Stripe(role, shards, buckets);
+        assert(ids.size() == buckets / shards + (role < buckets % shards));
+        for (auto id : ids) {
+          assert(id < buckets && id % shards == role);
+          assert(++visits[id] == 1);
+        }
+      }
+      for (auto count : visits) assert(count == 1);
+    }
+  }
+  auto last = Plan::Stripe(UINT16_MAX - 1, UINT16_MAX, UINT32_MAX);
+  assert(last.size() == 65537 && last.front() == UINT16_MAX - 1 && last.back() == UINT32_MAX - 1);
 }
 
 static void TestEvictionBatches() {

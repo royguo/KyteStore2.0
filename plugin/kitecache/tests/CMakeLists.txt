@@ -32,7 +32,6 @@ target_link_options(kitecache_chaos_client PRIVATE
     -Wl,--wrap=kytestore_blob_inspect_lease -Wl,--wrap=kytestore_blob_inspect_lease_heads
     -Wl,--wrap=kytestore_blob_append_with_timeout
     -Wl,--wrap=kytestore_blob_pread_with_timeout -Wl,--wrap=kytestore_blob_topology_list
-    -Wl,--wrap=kytestore_blob_read_assignments
     -Wl,--wrap=kytestore_blob_peer_call -Wl,--wrap=kytestore_blob_peer_reply_set)
 target_compile_features(kitecache_chaos_client PRIVATE cxx_std_20)
 target_link_libraries(kitecache_chaos_client PRIVATE KyteStore::kitecache)

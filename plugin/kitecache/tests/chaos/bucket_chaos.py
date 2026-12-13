@@ -164,28 +164,22 @@ def exercise_data_plane(start, cluster, new_namespace):
     print("PASS blocked remote Sync leaves foreground reads and writes live and preserves the next barrier", flush=True)
 
     # A single transient renewal failure must preserve the same grant and its unflushed writes.
-    standby_ns = new_namespace()
-    active = client(ns=standby_ns)
+    renew_ns = new_namespace()
+    active = client(ns=renew_ns)
     assert active.ask("put keep 41") == ok
     token = active.ask("head")[2]
     assert active.ask("fault fail-renew") == ("armed", 1)
     time.sleep(0.8)  # Longer than the 600 ms grant, so at least one subsequent renewal has to succeed.
     assert active.ask("head")[2] == token and active.ask("get keep") == ("get", 0, 41)
-    standby = client(ns=standby_ns)
-    # A standby can submit to the active writer but cannot execute or publish locally.
-    eventually(standby, "put early 1", ok)
-    assert active.ask("get early") == ("get", 0, 1)
-    assert standby.ask("flush") == ("status", 8) and standby.ask("io") == local
+    conflict = start(ns=renew_ns, shards=1, buckets=1)
+    assert conflict.line() == ("error", 4)
     active.close()
-    # Only the probe's explicit admin query runs here. The background worker must acquire without a KV trigger.
-    deadline = time.monotonic() + 8
-    while standby.ask("head")[2] <= token:
-        assert time.monotonic() < deadline
-        time.sleep(0.04)
-    eventually(standby, "get keep", ("get", 0, 41))
-    reads_only(standby.ask("io"))
-    standby.close()
-    print("PASS transient renewal retry retains the fence and standby recovery needs no KV trigger", flush=True)
+    reopened = client(ns=renew_ns)
+    assert reopened.ask("head")[2] > token
+    eventually(reopened, "get keep", ("get", 0, 41))
+    reads_only(reopened.ask("io"))
+    reopened.close()
+    print("PASS transient renewal retry retains the fence and overlapping writer fails fast", flush=True)
 
     # Resume a stale publisher after its successor has switched the head. The previous grant can
     # finish private uploads but must neither switch the directory nor collect the successor's files.
@@ -195,6 +189,7 @@ def exercise_data_plane(start, cluster, new_namespace):
     assert stale.ask("block-flush") == ("blocked",)
     pause(stale.p)
     try:
+        time.sleep(0.75)
         replacement = client(ns=fence_ns)
         eventually(replacement, "get k", ("get", 0, 1))
         assert replacement.ask("put k 3") == replacement.ask("flush") == ok
@@ -209,13 +204,13 @@ def exercise_data_plane(start, cluster, new_namespace):
     latest = client(ns=fence_ns)
     assert latest.ask("get k") == ("get", 0, 3)
     latest.close()
-    print("PASS takeover during a blocked upload fences the old publisher and preserves the newer files", flush=True)
+    print("PASS replacement during a blocked upload fences the old publisher and preserves the newer files", flush=True)
 
     writer = client()
     assert writer.ask("put keep 81") == writer.ask("put k 11") == writer.ask("flush") == ok
-    reader = client(role="reader")
+    reader = client(role="follower")
     eventually(reader, "get k", ("get", 0, 11))
-    assert reader.ask("io") == local
+    reads_only(reader.ask("io"))
     assert reader.ask("exist k") == ("exist", 0, 1)
     assert reader.ask("io") == local
     rs = cluster.live["rs"]
@@ -226,14 +221,14 @@ def exercise_data_plane(start, cluster, new_namespace):
         assert writer.ask("get k") == ("get", 0, 11)
     finally:
         rs.send_signal(signal.SIGCONT)
-    print("PASS local owner and peer calls complete with RS paused", flush=True)
+    print("PASS local writer and follower reads complete with RS paused", flush=True)
     assert reader.ask("put k 99") == ("status", 29)
     writer.crash()
     owner = client()
     eventually(owner, "get k", ("get", 0, 11))
     assert owner.ask("get keep") == ("get", 0, 81)
     assert owner.ask("put k 22") == ok
-    eventually(reader, "get k", ("get", 0, 22))
+    assert reader.ask("get k") == ("get", 0, 11)
     owner.crash()
     owner = client()
     # The acknowledged overwrite lived only in the previous writer's MemTable.
@@ -244,7 +239,7 @@ def exercise_data_plane(start, cluster, new_namespace):
     owner = client()
     eventually(owner, "get k", ("get", 0, 22))
     assert owner.ask("del k") == ok
-    eventually(reader, "exist k", ("exist", 0, 0))
+    assert reader.ask("exist k") == ("exist", 0, 1)
     owner.crash()  # An unflushed delete can also be lost.
     owner = client()
     eventually(owner, "get k", ("get", 0, 22))
@@ -259,18 +254,20 @@ def exercise_data_plane(start, cluster, new_namespace):
     assert owner.ask("put k 44") == owner.ask("flush") == ok
     pause(owner.p)
     try:
-        takeover = client()
-        eventually(takeover, "get k", ("get", 0, 44))
-        assert takeover.ask("put k 55") == takeover.ask("del keep") == takeover.ask("flush") == ok
+        time.sleep(0.75)
+        replacement = client()
+        eventually(replacement, "get k", ("get", 0, 44))
+        assert replacement.ask("put k 55") == replacement.ask("del keep") == replacement.ask("flush") == ok
     finally:
         owner.p.send_signal(signal.SIGCONT)
     stale = owner.ask("get k")
     assert stale[1] in (4, 8, 11), stale
     assert owner.ask("flush")[1] in (4, 8, 11)
-    eventually(reader, "get k", ("get", 0, 55))
+    from eviction_chaos import wait_for
+    wait_for(reader, "get k", lambda v: v == ("get", 0, 55))
     assert reader.ask("get keep") == ("get", 2, 0)
     owner.close()
-    takeover.crash()
+    replacement.crash()
     another = client()
     eventually(another, "get k", ("get", 0, 55))
     assert another.ask("get keep") == ("get", 2, 0)
@@ -278,7 +275,8 @@ def exercise_data_plane(start, cluster, new_namespace):
 
     assert another.ask("put ttl 7") == another.ask("put swap 8") == another.ask("flush") == ok
     assert another.ask("touch ttl 50000") == another.ask("put swap 9 50000") == ok
-    eventually(reader, "get swap", ("get", 0, 9))
+    assert another.ask("flush") == ok
+    wait_for(reader, "get swap", lambda v: v == ("get", 0, 9))
     assert another.ask("put saved 10 50000") == another.ask("touch saved 0") == ok
     assert another.ask("put short 11 1") == ok
     time.sleep(0.01)
@@ -302,7 +300,7 @@ def exercise_data_plane(start, cluster, new_namespace):
           f"Put p50/p99={timings[1:3]}, Get p50/p99={timings[3:5]}, full Flush={timings[5]}", flush=True)
     print("PASS live TTL reuse, expiration across downtime, Touch and flush on close", flush=True)
     descriptor = final.descriptor
-    for role, code in (("reader", 1), ("writer", 8)):
+    for role, code in (("follower", 1), ("writer", 4)):
         contender = start(ns=primary_ns, role=role, mode="clean", shards=1, buckets=1)
         assert contender.line() == ("error", code)
         contender.close()
@@ -323,8 +321,9 @@ def exercise_data_plane(start, cluster, new_namespace):
     assert fresh.ask("get k") == ("get", 2, 0)
     assert fresh.ask("put k 69") == ok
     assert fresh.ask("fault lost") == ("armed", 1) and fresh.ask("flush") == ("status", 12)
-    # Reacquiring within a clean opener must reuse its successful publication.
-    eventually(fresh, "get k", ("get", 0, 69))
+    # A lost publication response revokes the grant even when MS committed the head.
+    assert fresh.ask("get k") == ("get", 4, 0)
+    assert fresh.ask("counters")[1] == 1
     fresh.close()
     broken = start(ns=primary_ns, mode="fail-restore", shards=1, buckets=1)
     assert broken.line() == ("error", 11)
@@ -373,6 +372,7 @@ def exercise_data_plane(start, cluster, new_namespace):
         c.p.stdin.write("flush\n")
         c.p.stdin.flush()
         assert c.p.wait(timeout=12) == exit_code
+        time.sleep(0.75)
         survivor = client(ns=publish_ns)
         eventually(survivor, "get k", recovered)
         assert len(survivor.ask("sst-ids")[1:]) == (4 if mode == "after" else 2)
@@ -381,6 +381,9 @@ def exercise_data_plane(start, cluster, new_namespace):
     c = client(ns=uncertain_ns)
     assert c.ask("put k 91") == c.ask("flush") == c.ask("del k") == ok
     assert c.ask("fault lost") == ("armed", 1) and c.ask("flush") == ("status", 12)
+    assert c.ask("get k") == ("get", 4, 0)
+    c.close()
+    c = client(ns=uncertain_ns)
     eventually(c, "get k", ("get", 2, 0))
     assert c.ask("bulk-put big") == ("bulk", 0, 1)
     assert c.ask("fault slow") == ("armed", 1) and c.ask("flush") == ok
@@ -398,8 +401,7 @@ def exercise_data_plane(start, cluster, new_namespace):
     before = ranked.ask("head")[3:]
     original = set(ranked.ask("sst-ids")[1:])
     assert len(original) == 2
-    peer = client(ns=ranked_ns, cap=8, role="reader")
-    eventually(peer, "get a", ("get", 0, 11))  # Only the policy CF changes.
+    eventually(ranked, "get a", ("get", 0, 11))  # Only the policy CF changes.
     assert ranked.ask("flush") == ok and ranked.ask("head")[3:] != before
     updated = set(ranked.ask("sst-ids")[1:])
     assert original < updated and len(updated - original) == 1
@@ -408,9 +410,8 @@ def exercise_data_plane(start, cluster, new_namespace):
     eventually(ranked, "exist b", ("exist", 0, 1))  # Exist must not change the restored order.
     assert ranked.ask("put c 33") == ok
     assert ranked.ask("get b") == ("get", 2, 0) and ranked.ask("get a") == ("get", 0, 11)
-    peer.close()
     ranked.close()
-    print("PASS policy-only flush uploads just one new SST and preserves the reader's LRU promotion", flush=True)
+    print("PASS policy-only flush uploads just one new SST and preserves the writer's LRU promotion", flush=True)
 
     tiny_ns = new_namespace()
     tiny = client(ns=tiny_ns, cap=8)
@@ -457,6 +458,10 @@ def exercise_data_plane(start, cluster, new_namespace):
         assert recovered.ask("io") == local
     finally:
         ms.send_signal(signal.SIGCONT)
+    assert recovered.ask("get k") == ("get", 4, 0)
+    assert recovered.ask("counters")[1] == 1
+    recovered.close()
+    recovered = client(ns=damaged_ns)
     eventually(recovered, "get k", ("get", 2, 0))
     assert recovered.ask("put after 54") == ok and recovered.ask("flush") == ok
     recovered.close()

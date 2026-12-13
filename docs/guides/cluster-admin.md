@@ -105,7 +105,7 @@ To withdraw all targets without restarting the console, run
 ./bin/kytestore-admin plugin-targets --plugin kitecache --clear
 ```
 
-### Investigate a takeover or stale follower
+### Investigate a writer outage or stale follower
 
 The `shard_id` label identifies the first registered shard of the process. A multi-shard writer can be active only on a different shard. To inspect each fence or the full follower subscription, use [the local SDK snapshot](plugin-kitecache.md#routing-and-ownership).
 
@@ -113,8 +113,8 @@ The `shard_id` label identifies the first registered shard of the process. A mul
 
 | Signal | Interpretation |
 | --- | --- |
-| Writer and owned buckets | The SDK reports a live local grant set. Owned buckets include temporary takeover. A failed scrape gives no evidence about who owns a grant. |
-| Follower, Proxy and Standby | A Follower serves published views. A Proxy forwards reads to the writer. Both are read-only. A Standby can acquire a writer grant. |
+| Writer and owned buckets | Counts only buckets served under live grants. Compare the `grants` and `shard_ids` fields returned by `LocalShard` when bucket counts drop. |
+| Follower and inactive writer | A Follower serves published views. A writer without a live grant needs an explicit restart. Close its old registration first. |
 | Views and oldest check | Views include confirmed empty heads. Age measures time since confirmation of the least recently checked view. A dash indicates no view. Compare age with refresh errors and fallbacks to assess follower health. Age alone cannot measure data lag. |
 | Fallbacks and grant losses | The live counters start when each cache opens. A fallback sends a read to a writer. A loss records involuntary revocation. Open **KiteCache history** to compare acquisitions and losses over the selected time range. |
 | Get hit rate and request errors | The hit rate divides total hits by hits plus misses across the selected SDKs. With no hits or misses the rate is undefined. Errors appear separately by operation. Compare P99 application latency and forwarded requests around the same time. |

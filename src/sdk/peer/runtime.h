@@ -55,7 +55,7 @@ class Runtime {
   std::thread heartbeat_;
   std::timed_mutex refresh_;  // Single in-flight RS snapshot refresh.
   std::shared_ptr<const TopologySnapshot>
-      routes_;                   // Cached endpoints and the matching shard election, replaced together.
+      routes_;                   // Cached endpoints and the matching writer index, replaced together.
   bool background_ = false;      // Fixed before listener startup. Disables synchronous discovery on both ends.
   std::thread watcher_;          // Independent of renewal, even when an RS lookup times out.
   bool requested_ = false;       // A routing miss woke the watcher. Coalesced under mutex_.

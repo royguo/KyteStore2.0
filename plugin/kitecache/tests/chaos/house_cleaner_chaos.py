@@ -1,5 +1,6 @@
 """Exercise orphan collection with live leases, actual Blob objects and interrupted RocksDB transfers."""
 import signal
+import time
 
 from bucket_chaos import pause
 from eviction_chaos import wait_for
@@ -14,7 +15,7 @@ def exercise_house_cleaner(start, new_namespace):
         client = start(ns=ns, mode=mode, shards=1, buckets=buckets, **kwargs)
         hello = client.line()
         assert hello[0] == "open", hello
-        client.fence = state(client, 0, 0, tuple(range(buckets)))
+        client.fence = state(client, 0, tuple(range(buckets)))
         return client
 
     def collect_late(client):
@@ -25,7 +26,7 @@ def exercise_house_cleaner(start, new_namespace):
         stats = wait_for(client, "cleaner", lambda value: value[3] > before[3])
         assert stats[2] > before[2] and stats[4] == 0, (before, stats)
         wait_for(client, "sst-ids", lambda ids: orphan not in ids[1:])
-        assert client.ask("local")[3] == client.fence
+        assert client.ask("local")[2] == client.fence
 
     # Crash after both SSTs and the directory have reached storage, before MS commits the first head.
     # A one-name page forces continuation. The replacement must finish before admitting any KV request.
@@ -35,6 +36,7 @@ def exercise_house_cleaner(start, new_namespace):
     old.p.stdin.write("flush\n")
     old.p.stdin.flush()
     assert old.p.wait(timeout=12) == 74
+    time.sleep(0.75)
     owner = member(ns)
     assert owner.fence > old.fence
     assert owner.ask("head")[3:] == (0, 0) and owner.ask("files") == empty
@@ -77,15 +79,16 @@ def exercise_house_cleaner(start, new_namespace):
     old.p.stdin.write("flush\n")
     old.p.stdin.flush()
     assert old.p.wait(timeout=12) == 74
+    time.sleep(0.75)
     owner = member(ns, mode="lost-cleanup")
     assert owner.fence == old.fence + 1, (old.fence, owner.fence)
     assert owner.ask("files") == empty and owner.ask("get k") == ("get", 2, 0)
     stats = owner.ask("cleaner")
     assert stats[1] >= 2 and stats[3] == 2, stats
     owner.close()
-    print("PASS lost first unlink reply resumes a multi-page takeover under a verified grant", flush=True)
+    print("PASS lost first unlink reply resumes a multi-page replacement under a verified grant", flush=True)
 
-    # Bucket 0 stays lazy on takeover. Bucket 1 has a committed directory under the same parent grant.
+    # Bucket 0 stays lazy on replacement. Bucket 1 has a committed directory under the same parent grant.
     ns = new_namespace()
     key, neighbor = key_for(0, 2), key_for(1, 2)
     old = member(ns, 2)
@@ -105,7 +108,7 @@ def exercise_house_cleaner(start, new_namespace):
     owner = member(ns, 2)
     assert owner.ask(f"get {key}") == ("get", 0, 72) and owner.ask(f"get {neighbor}") == ("get", 0, 77)
     owner.close()
-    print("PASS lazy bucket takeover and idle cleanup preserve the neighbor through cold reopen", flush=True)
+    print("PASS lazy bucket replacement and idle cleanup preserve the neighbor through cold reopen", flush=True)
 
     # Resume a stale writer only after its first private upload has been collected by the successor.
     ns = new_namespace()
@@ -114,6 +117,7 @@ def exercise_house_cleaner(start, new_namespace):
     assert old.ask("sst-ids")[1:]
     pause(old.p)
     try:
+        time.sleep(0.75)
         owner = member(ns)
         assert owner.fence > old.fence and owner.ask("files") == empty
     finally:

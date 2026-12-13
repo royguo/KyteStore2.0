@@ -40,9 +40,9 @@ class EvictionWorker {
   const EvictionOptions options_;     // Immutable local settings for this SDK.
   mutable std::mutex mutex_;          // Serializes request ownership, completion and statistics only.
   std::condition_variable wake_;      // Interrupts the interval for admission or retirement.
-  std::deque<Request*> queue_;        // FIFO of blocked callers, never retained across a handoff.
+  std::deque<Request*> queue_;        // FIFO of blocked callers, drained on shutdown.
   EvictionStats stats_;               // Accumulated over successive local writer grants.
   std::atomic<bool> canceled_{true};  // Stops new sweeps and queued admissions during retirement.
-  std::thread thread_;                // Absent while the SDK is a reader, standby or empty owner.
+  std::thread thread_;                // Absent while the SDK is a reader or empty owner.
 };
 }  // namespace kytestore::kitecache

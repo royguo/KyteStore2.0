@@ -3,9 +3,9 @@
 #include "bucket/encoding.h"
 
 namespace kytestore::kitecache {
-// Big endian: magic, opcode, age, namespace, source shard, bucket, revision, TTL, key and value lengths.
-static constexpr std::string_view kVersion = "KCV2";
-static constexpr size_t kHeaderBytes = kVersion.size() + 1 + 1 + 2 + 2 + 4 + 8 + 8 + 4 + 4;
+// Big endian: magic, opcode, age, namespace, source shard, bucket, TTL, key and value lengths.
+static constexpr std::string_view kVersion = "KCV3";
+static constexpr size_t kHeaderBytes = kVersion.size() + 1 + 1 + 2 + 2 + 4 + 8 + 4 + 4;
 
 Status Forwarded::Encode(const KiteCacheOptions& o, std::string& bytes) const {
   if (age) return {KYTESTORE_PROTOCOL_ERROR, "request already forwarded"};
@@ -20,7 +20,6 @@ Status Forwarded::Encode(const KiteCacheOptions& o, std::string& bytes) const {
   encoding::Append(bytes, ResolveNamespaceId(o.namespace_id), 2);
   encoding::Append(bytes, source_shard, 2);
   encoding::Append(bytes, bucket, 4);
-  encoding::Append(bytes, revision, 8);
   encoding::Append(bytes, ttl, 8);
   encoding::Append(bytes, key.size(), 4);
   encoding::Append(bytes, value.size(), 4);
@@ -42,7 +41,6 @@ Status Forwarded::Decode(const KiteCacheOptions& o, std::string_view bytes, Forw
   const auto ns = take(2);
   const auto shard = static_cast<uint16_t>(take(2));
   const auto bucket = static_cast<uint32_t>(take(4));
-  const auto revision = take(8);
   const auto ttl = take(8);
   const size_t key_size = take(4), value_size = take(4);
   if (ns != ResolveNamespaceId(o.namespace_id) || shard >= o.shard_count || bucket >= o.bucket_count ||
@@ -52,7 +50,7 @@ Status Forwarded::Decode(const KiteCacheOptions& o, std::string_view bytes, Forw
     return {KYTESTORE_PROTOCOL_ERROR};
   auto key = bytes.substr(0, key_size);
   if (KiteCache::BucketForKey(key, o.bucket_count) != bucket) return {KYTESTORE_PROTOCOL_ERROR};
-  result = {shard, bucket, revision, {op, key, bytes.substr(key_size), ttl}, hops};
+  result = {shard, bucket, {op, key, bytes.substr(key_size), ttl}, hops};
   return {};
 }
 

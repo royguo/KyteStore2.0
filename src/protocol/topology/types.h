@@ -11,9 +11,6 @@ using kytestore::client::Code;
 using kytestore::client::Result;
 using Member = kytestore_topology_member_t;
 // A placement is an attribute of this live membership. Consumers choose how to assign their own resources.
-inline bool ValidRole(uint8_t read_only, uint8_t pinned, uint8_t shard_only) {
-  return read_only <= 1 && pinned <= 1 && shard_only <= 1;
-}
 inline size_t MaskBytes(uint16_t shards) { return (size_t(shards) + 7) / 8; }
 bool ValidPlacement(uint16_t shards, uint8_t read_only, kytestore_shard_placement_t placement);
 bool ValidMask(const Member&, uint16_t shards, std::string_view mask);

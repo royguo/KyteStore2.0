@@ -34,7 +34,7 @@ def exercise_failed_output(start, ns, fault):
                        eviction=(60000, 1, 1, 95, 90, trigger, 30000))
         reply = client.line()
         assert reply[0] == "open", reply
-        state(client, 0, 0, (0,))
+        state(client, 0, (0,))
         return client
 
     # Two promotions produce three overlapping Policy SSTs while Data still has one. Lowering
@@ -86,7 +86,7 @@ def exercise_failed_input(start, ns):
                        eviction=(60000, 1, 1, 95, 90, trigger, 30000))
         reply = client.line()
         assert reply[0] == "open", reply
-        state(client, 0, 0, (0,))
+        state(client, 0, (0,))
         return client
 
     # Only compaction reads the cold data blocks before the first Get. Their sizes distinguish the
@@ -127,7 +127,7 @@ def exercise_recovery(start, new_namespace, cluster):
                   eviction=(60000, 1, 64, 95, 90, 8, 30000))
         reply = c.line()
         assert reply[0] == "open", reply
-        state(c, 0, 0, whole)
+        state(c, 0, whole)
         return c
 
     def populate(ns):

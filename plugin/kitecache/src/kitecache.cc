@@ -57,13 +57,12 @@ Status KiteCache::Initialize(const Sdk& sdk, const KiteCacheOptions& requested) 
   s = FormatBlobId(next->descriptor, identity);
   if (!s.ok()) return s;
   next->shard = std::make_unique<Shard>(sdk, next->peer, o, std::move(identity));
-  const uint8_t capabilities = o.run_as_read_follower ? kPublishedReader : 0;
   s = next->peer.OpenWithBackgroundRoutes(
       sdk, scope, o.peer,
       [shard = next->shard.get()](uint64_t source, std::string_view req, std::string& out) {
         return shard->Handle(source, req, out);
       },
-      ShardPlacement{std::move(o.shard_ids), !o.takeover_vacant_shards, capabilities});
+      ShardPlacement{std::move(o.shard_ids)});
   if (s.ok()) s = next->shard->Start(next->peer.Info());
   if (s.ok()) instance_ = std::move(next);
   return s;
@@ -74,10 +73,6 @@ Status KiteCache::Initialize(const Sdk& sdk, const KiteCacheOptions& requested) 
 }
 Status KiteCache::LocalShard(ShardSnapshot& snapshot) const {
   return instance_ ? instance_->shard->Snapshot(snapshot) : Status{KYTESTORE_CLOSED};
-}
-Status KiteCache::ReassignBuckets(uint64_t expected, std::string_view id, const std::vector<BucketMove>& changes,
-                                  uint64_t& revision) const {
-  return instance_ ? instance_->shard->Move(expected, id, changes, revision) : Status{KYTESTORE_CLOSED};
 }
 Status KiteCache::Put(std::string_view key, std::string_view value, uint64_t ttl) const {
   if (!instance_) return {KYTESTORE_CLOSED};

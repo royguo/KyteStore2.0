@@ -81,7 +81,6 @@ static void RandomWire() {
     for (auto& v : value) v = static_cast<char>(rng());
     Forwarded original{static_cast<uint16_t>(rng() % 32),
                        KiteCache::BucketForKey(key, o.bucket_count),
-                       rng(),
                        {Operation::Put, key, value, rng()}};
     std::string bytes;
     assert(original.Encode(o, bytes).ok());
@@ -89,7 +88,7 @@ static void RandomWire() {
     assert(Forwarded::Decode(o, bytes, result).ok());
     assert(result.request.key == key && result.request.value == value &&
            result.request.ttl_ms == original.request.ttl_ms);
-    assert(result.bucket == original.bucket && result.revision == original.revision);
+    assert(result.bucket == original.bucket && result.source_shard == original.source_shard);
     auto different = o;
     different.namespace_id = o.namespace_id == 1 ? 2 : 1;
     assert(Forwarded::Decode(different, bytes, result).code == KYTESTORE_PROTOCOL_ERROR);

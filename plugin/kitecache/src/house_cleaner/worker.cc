@@ -36,14 +36,14 @@ static UnlinkOptions PageOptions(const HouseCleanerOptions& settings, const Owne
   return options;
 }
 
-Status HouseCleaner::Takeover(RemoteFiles& files, const Ownership& ownership, const std::atomic<bool>& stopping,
-                              const BlobListPage* initial) {
+Status HouseCleaner::RecoverOrphans(RemoteFiles& files, const Ownership& ownership, const std::atomic<bool>& stopping,
+                                    const BlobListPage* initial) {
   if (initial && !files.MayHaveFiles(*initial)) return {};
   ++scans_;
   std::string after;
   bool restarted = false;
   for (;;) {
-    if (stopping || !ownership.Live()) return {KYTESTORE_CONFLICT};
+    if (stopping || !ownership.Live(files.BucketId())) return {KYTESTORE_CONFLICT};
     UnlinkResult result;
     auto s = files.CollectPage(ownership, true, PageOptions(options_, ownership, files.BucketId(), after), result);
     unlinked_ += result.unlinked;
@@ -56,7 +56,7 @@ Status HouseCleaner::Takeover(RemoteFiles& files, const Ownership& ownership, co
       // A fresh empty listing needs no extra RPC. Recheck the beginning after any real purge.
       if (!after.empty() || result.unlinked || result.missing) s = files.ConfirmEmpty();
     }
-    if (s.code == KYTESTORE_OUTCOME_UNKNOWN && ownership.Live()) {
+    if (s.code == KYTESTORE_OUTCOME_UNKNOWN && ownership.Live(files.BucketId())) {
       // The last name can already be gone while MS is still fencing the crashed Blob writer.
       // Resolve only this unlink by relisting under the grant. Never infer a head change from it.
       s = ownership.CheckGrant(files.BucketId());
@@ -64,7 +64,7 @@ Status HouseCleaner::Takeover(RemoteFiles& files, const Ownership& ownership, co
         s = files.ConfirmEmpty();
         if (s.code == KYTESTORE_BUSY && !restarted) {
           // Other names still exist. Discard the uncertain page and take one fresh pass on
-          // this fence. Repeated ambiguity yields BUSY to the usual acquisition backoff.
+          // this fence. Repeated ambiguity yields BUSY to the caller.
           restarted = true;
           after.clear();
           ++scans_;
@@ -101,9 +101,9 @@ void HouseCleaner::Round(const std::map<uint32_t, std::unique_ptr<Bucket>>& buck
   auto it = buckets.lower_bound(next_);
   auto budget = options_.buckets_per_round;
   const auto now = Clock::now();
-  for (size_t left = buckets.size(); left && budget && !stopping && ownership.Live(); --left) {
+  for (size_t left = buckets.size(); left && budget && !stopping; --left) {
     if (it == buckets.end()) it = buckets.begin();
-    if (it->second->Collect(*this, now)) --budget;
+    if (ownership.Live(it->first) && it->second->Collect(*this, now)) --budget;
     next_ = it->first + 1;
     ++it;
   }

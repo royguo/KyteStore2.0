@@ -4,11 +4,10 @@
 
 namespace kytestore::kitecache {
 // PeerConnection scopes the frame by cluster, namespace, group and SDK IDs. The owner also checks
-// the placement revision and recomputes the bucket from the binary key before accessing local data.
+// the target shard and recomputes the bucket from the binary key before accessing local data.
 struct Forwarded {
-  uint16_t source_shard;  // First registered role of the sending SDK, including standby writers.
+  uint16_t source_shard;  // First registered role of the sending SDK.
   uint32_t bucket;        // Zero-based bucket selected at the origin.
-  uint64_t revision;      // RS assignment revision paired with the origin's route.
   Request request;        // Views into the request body, valid through dispatch only.
 
   uint8_t age = 0;  // Hop count. Only the origin (zero) can emit a request and the receiver must see one.

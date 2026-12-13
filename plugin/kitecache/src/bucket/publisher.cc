@@ -120,7 +120,7 @@ Status Publisher::Open(const KiteCacheOptions& options, const BucketResources& r
     if (s.ok() && (clean || head.low)) s = files_.Publish(*fresh, ownership_, true);
   }
   if (!s.ok()) return s;
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(files_.BucketId())) return {KYTESTORE_CONFLICT};
   if (head.low || clean) sweep_.requested = true;
   if (!restore && !clean && head.low) {
     ++resources.rebuilds;
@@ -139,7 +139,7 @@ Status Publisher::Publish(BucketStore& store, std::mutex& local, bool manual) {
   uint64_t revision = 0;
   {
     std::lock_guard lock(local);
-    if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+    if (!ownership_.Live(files_.BucketId())) return {KYTESTORE_CONFLICT};
     barrier = requested || (manual && store.Changed());
     if (!barrier && !changed) return {};
     if (barrier)
@@ -156,7 +156,7 @@ Status Publisher::Publish(BucketStore& store, std::mutex& local, bool manual) {
   }
   if (RecoveryPending()) return {KYTESTORE_UNAVAILABLE, "bucket recovery pending"};
   auto s = files_.Publish(store, ownership_);
-  if (!ownership_.Live()) return s.ok() ? Status{KYTESTORE_CONFLICT} : s;
+  if (!ownership_.Live(files_.BucketId())) return s.ok() ? Status{KYTESTORE_CONFLICT} : s;
   if (!s.ok()) events_->Schedule();
   if (s.ok() && barrier) {
     std::lock_guard lock(local);
@@ -172,13 +172,14 @@ void Publisher::Drain(HouseCleaner& cleaner) {
   if (files_.Retired()) sweep_.requested = true;
   if (!sweep_.requested && sweep_.after.empty()) return;
   const auto now = HouseCleaner::Clock::now();
-  while (ownership_.Live() && !RecoveryPending() && cleaner.Visit(sweep_, files_, ownership_, false, now)) {
+  while (ownership_.Live(files_.BucketId()) && !RecoveryPending() &&
+         cleaner.Visit(sweep_, files_, ownership_, false, now)) {
     if (sweep_.after.empty() && !sweep_.requested) break;
   }
 }
 
 bool Publisher::Collect(HouseCleaner& cleaner, HouseCleaner::Time now, bool unopened) {
-  if (RecoveryPending() || !ownership_.Live()) return false;
+  if (RecoveryPending() || !ownership_.Live(files_.BucketId())) return false;
   if (files_.Retired()) sweep_.requested = true;
   return cleaner.Visit(sweep_, files_, ownership_, unopened, now);
 }

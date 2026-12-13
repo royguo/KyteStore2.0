@@ -18,6 +18,7 @@ class Bucket {
  public:
   Bucket(const Sdk&, const KiteCacheOptions&, const std::string& identity, uint32_t id, Ownership&,
          const BucketResources&, Metrics&);
+  uint32_t Id() const { return publisher_.BucketId(); }
   Status Prepare(bool clean, HouseCleaner&);
   // The controller calls this outside admission, after restore or after all foreground operations have drained.
   void Drain(HouseCleaner& cleaner) {
@@ -30,8 +31,8 @@ class Bucket {
   Status Maintain(std::atomic<bool>& canceled, EvictionVisit& visit);
   Status Flush(bool manual, bool periodic = false);
   Status Usage(BucketUsage&);
-  Status Takeover(HouseCleaner& cleaner, const std::atomic<bool>& stopping, const BlobListPage* initial) {
-    return publisher_.Takeover(cleaner, stopping, initial);
+  Status RecoverOrphans(HouseCleaner& cleaner, const std::atomic<bool>& stopping, const BlobListPage* initial) {
+    return publisher_.RecoverOrphans(cleaner, stopping, initial);
   }
   bool Collect(HouseCleaner&, HouseCleaner::Time);
 

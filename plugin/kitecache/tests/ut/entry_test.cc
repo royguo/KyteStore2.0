@@ -17,9 +17,8 @@ void EntryTests() {
   assert(cache.GetFollowerStats(follower_stats).code == KYTESTORE_CLOSED && follower_stats.views == 73);
   assert(!options.run_as_read_follower && !options.peer.read_only);
   ShardSnapshot state;
-  uint64_t revision = 7;
   assert(cache.LocalShard(state).code == KYTESTORE_CLOSED);
-  assert(cache.ReassignBuckets(0, "move", {{0, 0, 1}}, revision).code == KYTESTORE_CLOSED && revision == 7);
+
   assert(KiteCache::BucketForKey("", 0) == UINT32_MAX && KiteCache::BucketForKey("hello", 128) == 11);
   assert(KiteCache::BucketForKey(std::string_view("a\0b", 3), 128) != KiteCache::BucketForKey("a", 128));
   assert(options.recovery_policy == RecoveryPolicy::kBestEffort);
@@ -42,6 +41,7 @@ void EntryTests() {
   options.bucket_count = 1;
   assert(cache.Initialize(blob, options).code == KYTESTORE_INVALID_ARGUMENT);
   options.shard_count = UINT16_MAX;
+  options.shard_ids = {0};
   options.bucket_count = 0;
   assert(cache.Initialize(blob, options).code == KYTESTORE_INVALID_ARGUMENT);
   options.bucket_count = 1;
@@ -52,16 +52,16 @@ void EntryTests() {
   assert(cache.Initialize(blob, options).code == KYTESTORE_INVALID_ARGUMENT);
   options.peer.workers = 0;
   assert(cache.Initialize(blob, options).code == KYTESTORE_CLOSED);
-  assert(options.shard_ids.empty() && options.takeover_vacant_shards);
   for (bool follower : {false, true}) {
     auto local = options;
     local.run_as_read_follower = follower;
+    local.shard_ids.clear();
+    assert(cache.Initialize(blob, local).code == KYTESTORE_INVALID_ARGUMENT);
     local.shard_ids = {0, UINT16_MAX};
     assert(cache.Initialize(blob, local).code == KYTESTORE_INVALID_ARGUMENT);
     local.shard_ids = {1, 0, 1};
     assert(cache.Initialize(blob, local).code == KYTESTORE_INVALID_ARGUMENT);
     local.shard_ids = {UINT16_MAX - 1, 0, 7};
-    local.takeover_vacant_shards = false;
     assert(cache.Initialize(blob, local).code == KYTESTORE_CLOSED);
     assert(local.shard_ids.front() == UINT16_MAX - 1);
     TopologyScope scope{};
