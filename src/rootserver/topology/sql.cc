@@ -58,11 +58,11 @@ class SqlTopologyRows final : public topology::Rows {
   std::string prefix_;  // Namespace and group prefix in the primary key.
 };
 template <class Action>
-Result SqlRootStore::TopologyTransaction(const std::string& prefix, Action action) {
+Result SqlRootStore::TopologyTransaction(const std::string& prefix, SqlSession::Isolation isolation, Action action) {
   for (unsigned attempt = 1;; ++attempt) {
     std::unique_ptr<SqlSession> db;
     auto s = pool_.Acquire(db);
-    if (s.ok()) s = db->Begin(SqlSession::Isolation::Serializable);
+    if (s.ok()) s = db->Begin(isolation);
     if (s.ok()) s = db->CheckAuthority();
     if (s.ok()) {
       SqlTopologyRows rows(*db, cluster_id_, prefix);
@@ -81,7 +81,12 @@ Result SqlRootStore::TopologyTransaction(const std::string& prefix, Action actio
 Result SqlRootStore::PluginTopology(const topology::Request& r, topology::Reply& out) {
   if (r.cluster != cluster_id_) return {Code::kClusterMismatch};
   topology::Reply reply;
-  auto s = TopologyTransaction(topology::Directory::Prefix(r), [&](SqlSession& db, topology::Rows& rows) {
+  // A list reads one consistent group snapshot and never authorizes a write. Avoid serializable
+  // range dependencies on every membership heartbeat. Joins still check overlaps and publish
+  // the entire registration in a single serializable transaction.
+  auto isolation =
+      r.op == topology::Op::List ? SqlSession::Isolation::RepeatableRead : SqlSession::Isolation::Serializable;
+  auto s = TopologyTransaction(topology::Directory::Prefix(r), isolation, [&](SqlSession& db, topology::Rows& rows) {
     uint64_t now = 0;
     auto clock = ReadClock(db, now);
     return clock.ok() ? topology::Directory::Apply(rows, now, r, reply) : clock;
@@ -92,9 +97,9 @@ Result SqlRootStore::PluginTopology(const topology::Request& r, topology::Reply&
 Result SqlRootStore::ResourceTopology(const resources::Request& r, resources::Reply& out) {
   if (r.cluster != cluster_id_) return {Code::kClusterMismatch};
   resources::Reply reply;
-  auto s = TopologyTransaction(resources::Directory::Prefix(r), [&](SqlSession&, topology::Rows& rows) {
-    return resources::Directory::Apply(rows, r, reply);
-  });
+  auto s = TopologyTransaction(
+      resources::Directory::Prefix(r), SqlSession::Isolation::Serializable,
+      [&](SqlSession&, topology::Rows& rows) { return resources::Directory::Apply(rows, r, reply); });
   if (!s.ok()) return s;
   out = std::move(reply);
   return out.Outcome();

@@ -1,6 +1,9 @@
 # Plugin tests are opt-in with KiteCache. The core UT binary never links RocksDB or this plugin.
 add_executable(kitecache_ut
   ut/main.cc
+  ut/follower_test.cc
+  ut/monitoring_test.cc
+  ut/metrics_endpoint_test.cc
   ut/entry_test.cc
   ut/house_cleaner_test.cc
   ut/bucket_test.cc
@@ -14,7 +17,7 @@ target_compile_definitions(kitecache_ut PRIVATE ROCKSDB_NAMESPACE=kitecache_engi
 target_compile_features(kitecache_ut PRIVATE cxx_std_20)
 target_compile_options(kitecache_ut PRIVATE -UNDEBUG -fno-rtti)
 set_target_properties(kitecache_ut PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
-foreach(suite entry bucket wire placement encoding recovery house_cleaner)
+foreach(suite entry follower monitoring metrics_endpoint bucket wire placement encoding recovery house_cleaner)
   add_test(NAME kitecache_${suite} COMMAND kitecache_ut ${suite})
   set_tests_properties(kitecache_${suite} PROPERTIES TIMEOUT 90 LABELS "kitecache;ut")
 endforeach()
@@ -25,10 +28,11 @@ target_link_options(kitecache_chaos_client PRIVATE
     -Wl,--wrap=kytestore_blob_change_lease -Wl,--wrap=kytestore_blob_change_lease_heads
     -Wl,--wrap=kytestore_blob_unlink_by_prefix
     -Wl,--wrap=kytestore_blob_sync -Wl,--wrap=kytestore_blob_stat
+    -Wl,--wrap=kytestore_blob_lookup_id_in_namespace
     -Wl,--wrap=kytestore_blob_open -Wl,--wrap=kytestore_blob_handle_release
-    -Wl,--wrap=kytestore_blob_inspect_lease -Wl,--wrap=kytestore_blob_append_with_timeout
+    -Wl,--wrap=kytestore_blob_inspect_lease -Wl,--wrap=kytestore_blob_inspect_lease_heads
+    -Wl,--wrap=kytestore_blob_append_with_timeout
     -Wl,--wrap=kytestore_blob_pread_with_timeout -Wl,--wrap=kytestore_blob_topology_list
-    -Wl,--wrap=kytestore_blob_read_assignments
     -Wl,--wrap=kytestore_blob_peer_call -Wl,--wrap=kytestore_blob_peer_reply_set)
 target_compile_features(kitecache_chaos_client PRIVATE cxx_std_20)
 target_link_libraries(kitecache_chaos_client PRIVATE KyteStore::kitecache)

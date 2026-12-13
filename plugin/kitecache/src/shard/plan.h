@@ -1,27 +1,23 @@
 #pragma once
-#include <map>
 
-#include "kytestore/cpp/resource_topology.h"
 #include "kytestore/kitecache/kitecache.h"
+#include "shard/read_routes.h"
 
 namespace kytestore::kitecache {
-// RS stores only exceptions to the immutable modulo assignment. Unassigned IDs retain their original role.
-// The plugin alone chooses a temporary owner when a logical shard has no writer.
+// A read-only index over a single SDK membership snapshot. No bucket state lives in RS.
 class Plan {
  public:
-  static Status Move(const KiteCacheOptions&, const ResourceTopology&, uint64_t expected, std::string_view request_id,
-                     const std::vector<BucketMove>&, uint64_t& committed);
-  Status Load(const KiteCacheOptions&, const ResourceTopology&);
-  uint64_t Revision() const { return revision_; }
-  // Build the fallback table from a single election snapshot. A zero ID means a vacant shard.
-  void Place(const std::vector<uint64_t>& writers);
-  uint16_t Route(uint32_t bucket, uint16_t shards) const;
-  std::vector<uint32_t> Select(const KiteCacheOptions&, uint16_t shard) const;
+  void Install(const TopologySnapshot&, uint16_t shards);
+  bool Ready() const { return !writers_.empty(); }
+  // Number of buckets assigned to a shard, including the remainder of an uneven split.
+  static uint32_t StripeSize(uint16_t role, uint16_t shards, uint32_t buckets);
+  // Enumerate only this stripe. The final increment can exceed the 32-bit bucket range.
+  static std::vector<uint32_t> Stripe(uint16_t role, uint16_t shards, uint32_t buckets);
+  uint64_t Writer(uint16_t role) const { return role < writers_.size() ? writers_[role] : 0; }
+  const ReadRoutes& Readers() const { return readers_; }
 
  private:
-  uint64_t revision_ = 0;                   // Committed override map revision, zero before the first change.
-  std::map<uint32_t, uint16_t> overrides_;  // Sparse logical bucket to assigned shard, excluding temporary fallback.
-  std::vector<uint16_t> active_;            // Shards with an eligible writer, sorted by shard ID.
-  std::vector<uint16_t> vacant_;            // Rank among vacant shards by shard ID. UINT16_MAX denotes an active shard.
+  ReadRoutes readers_;             // Shared read subscriptions by shard.
+  std::vector<uint64_t> writers_;  // Exclusive writer SDK per shard, zero when vacant.
 };
 }  // namespace kytestore::kitecache

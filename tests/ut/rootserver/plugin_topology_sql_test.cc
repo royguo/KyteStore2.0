@@ -17,6 +17,8 @@ class Catalog {
   Reply Answer(std::string_view sql, const Parameters& p) {
     std::lock_guard guard(mutex_);
     if (sql.starts_with("BEGIN ")) {
+      snapshot = sql == "BEGIN ISOLATION LEVEL REPEATABLE READ";
+      assert(snapshot || sql == "BEGIN ISOLATION LEVEL SERIALIZABLE");
       work_ = rows_;
       return {"BEGIN"};
     }
@@ -30,6 +32,7 @@ class Catalog {
     if (sql.starts_with("SELECT CAST")) return {"SELECT 1", {{std::to_string(now.load())}}};
     assert(sql.find("rs_plugin_topology") != sql.npos && p.size() >= 2 && p[0] == "42");
     const auto& key = *p[1];
+    if (sql.starts_with("INSERT") || sql.starts_with("DELETE")) assert(!snapshot);
     if (sql.starts_with("INSERT")) {
       if (fail_write_after && --fail_write_after == 0) return {"", {}, "XX000"};
       work_[key] = *p.at(2);
@@ -56,6 +59,7 @@ class Catalog {
     std::lock_guard lock(mutex_);
     rows_[key] = value;
   }
+  std::atomic<bool> snapshot{false};          // The last transaction used one repeatable-read membership snapshot.
   std::atomic<bool> abort_commit{true};       // Force a serialization abort on the first join.
   std::atomic<bool> null_cell{false};         // Simulate a corrupt returned record.
   std::atomic<unsigned> fail_write_after{0};  // Reject the Nth INSERT within a batch once.
@@ -66,11 +70,12 @@ class Catalog {
 };
 static void MisplacedMember(Catalog& db, SqlRootStore& first, SqlRootStore& second) {
   using namespace kyte::root::topology;
-  Request member{Op::Join, 42, 1, "misplaced-member", 2, std::string(32, 'a'), {0, 1, 8123, 0, 0}, 100};
+  Request member{Op::Join, 42, 1, "misplaced-member", 2, std::string(32, 'a'), {0, 1, 8123, 0, 0, 0}, 100};
   topology::Reply out;
   assert(first.PluginTopology(member, out).ok() && out.member.sdk_id == 1);
   member.incarnation.assign(32, 'b');
   ++member.member.port;
+  member.member.shard_id = 1;
   assert(second.PluginTopology(member, out).ok() && out.member.sdk_id == 2);
 
   // A valid but misplaced expired value in row 1 must never authorize deletion of live row 2.
@@ -119,7 +124,26 @@ static void ResourceFaults(Catalog& db, SqlRootStore& first, SqlRootStore& secon
   db.Damage(scope + "v", "V1/invalid");
   assert(first.ResourceTopology(read, reply).code == Code::kCorruption);
 }
+static void PlacementRecords() {
+  using namespace kyte::root::topology;
+  Record writer{{1, 1, 8123, 0, 0, 255}, std::string(32, 'b'), 2, 6000, 0};
+  Record decoded{};
+  writer.mask = std::string("\1\0\1", 3);
+  const auto multi = RecordCodec::Store(writer);
+  assert(RecordCodec::Load(multi, decoded) && decoded.mask == writer.mask && decoded.member.capabilities == 255);
+  writer.mask.clear();
+  writer.member.capabilities = 0;
+  const auto single = RecordCodec::Store(writer);
+  assert(RecordCodec::Load(single, decoded) && decoded.mask.empty() && !decoded.member.capabilities);
+  assert(!RecordCodec::Load(single.substr(0, single.rfind('\t')), decoded));
+  assert(!RecordCodec::Load(single + 'x', decoded));
+  assert(!RecordCodec::Load(single + char{0}, decoded));
+  assert(!RecordCodec::Load(single + std::string(MaskBytes(UINT16_MAX) + 2, 0), decoded));
+  writer.member.read_only = 2;
+  assert(!RecordCodec::Load(RecordCodec::Store(writer), decoded));
+}
 void Run() {
+  PlacementRecords();
   Catalog db;
   postgres_peer::Peer peer([&](auto q, const auto& p) { return db.Answer(q, p); }, 2);
   SqlRootStore a(peer.Options(), 42), b(peer.Options(), 42);
@@ -135,7 +159,7 @@ void Run() {
   r.shards = 2;
   r.incarnation.assign(32, 'a');
   r.ttl_ms = 2;
-  r.member = {0, 1, 8123, 0, 0};
+  r.member = {0, 1, 8123, 0, 0, 0};
   topology::Reply out;
   assert(a.PluginTopology(r, out).ok() && out.member.sdk_id == 1);
   auto moved = r;
@@ -149,11 +173,13 @@ void Run() {
   assert(b.PluginTopology(moved, out).ok() && out.member.sdk_id == 2);
   auto list = r;
   list.op = topology::Op::List;
+  assert(a.PluginTopology(list, out).ok() && db.snapshot && out.members.size() == 1);
+  assert(b.PluginTopology(moved, out).ok() && !db.snapshot && out.member.sdk_id == 2);
   db.null_cell = true;
   assert(a.PluginTopology(list, out).code == Code::kCorruption);
   const auto prefix = topology::Directory::Prefix(r);
   const auto member_key = prefix + "m00000000000000000002";
-  topology::Record malformed{{2, 1, 8123, 0, 0}, "damaged-incarnation", 2, 6000, 0};
+  topology::Record malformed{{2, 1, 8123, 0, 0, 0}, "damaged-incarnation", 2, 6000, 0};
   db.Damage(member_key, topology::RecordCodec::Store(malformed));
   assert(b.PluginTopology(list, out).code == Code::kCorruption);
   malformed.incarnation = moved.incarnation;

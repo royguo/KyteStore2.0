@@ -10,6 +10,7 @@ struct Record {
   uint32_t ttl_ms = 0;      // Granted lifetime.
   uint64_t expires_us = 0;  // Deadline on the authoritative metastore clock.
   uint64_t sequence = 0;    // Last accepted renewal, for idempotent transport retries.
+  std::string mask{};       // Stable optional multi-shard registration, same lifetime as the ticket.
 };
 // All operations see one serializable scope transaction. Provider failures abort the entire operation.
 class Rows {

@@ -50,6 +50,10 @@ target_compile_definitions(rocksdb-kitecache PRIVATE ROCKSDB_NAMESPACE=kitecache
 
 add_library(kitecache STATIC
   src/kitecache.cc
+  src/follower/follower.cc
+  src/follower/view.cc
+  src/monitoring/metrics.cc
+  src/monitoring/metrics_endpoint.cc
   src/descriptor.cc
   src/bucket/admission.cc
   src/bucket/bucket.cc
@@ -66,8 +70,10 @@ add_library(kitecache STATIC
   src/shard/ownership.cc
   src/shard/shard.cc
   src/shard/plan.cc
+  src/shard/read_routes.cc
   src/bucket/publisher.cc
   src/bucket/policy.cc
+  src/bucket/secondary.cc
   src/bucket/store.cc
   src/bucket/ttl.cc)
 add_library(KyteStore::kitecache ALIAS kitecache)

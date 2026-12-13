@@ -8,14 +8,14 @@ import subprocess
 
 def expand(expr, **filters):
     expr = expr.replace("$__rate_interval", "2m")
-    return re.sub(r"\$\{(node|disk|service|endpoint):regex\}", lambda m: filters.get(m[1], ".*"), expr)
+    return re.sub(r"\$\{(node|disk|service|endpoint|cache_host|namespace|shard|sdk):regex\}", lambda m: filters.get(m[1], ".*"), expr)
 
 
 def verify_queries(promtool, work):
     folder = Path(__file__).resolve().parents[3] / "adminserver" / "monitoring"
     panels = {}
     rules = []
-    for name in ("cluster", "disks", "health", "control"):
+    for name in ("cluster", "disks", "health", "control", "kitecache"):
         board = json.loads((folder / (name + ".json")).read_text())
         assert board["uid"] == "kytestore-" + name and "kytestore-ops" in board["tags"]
         for panel in board["panels"]:
@@ -82,6 +82,36 @@ def verify_queries(promtool, work):
     series("kytestore_admin_disk_observed_live_seconds_total", dict(admin, kyte_node="n", kyte_disk="0"), "0+15x4")
     series("kytestore_admin_disk_lease_losses_total", dict(admin, kyte_node="n", kyte_disk="0"), "0 0 0 1 1")
     check("Lease losses per 100 observed disk-hours", 0, value(6000))
+
+    # A down writer or follower can still have older samples. Exclude both from live gauges.
+    for idx, (up, writer, views, age) in enumerate(((1, 1, 0, 0), (1, 0, 7, 42), (0, 1, 0, 0), (0, 0, 8, 99))):
+        target = {"job": "kytestore-plugin", "kyte_plugin": "kitecache", "instance": f"host-{idx}"}
+        series("up", target, f"{up}+0x4")
+        cache = dict(target, namespace_id="42", shard_id="3", sdk_id=str(idx))
+        for metric, gauge in (("active_writer", writer), ("owned_buckets", 64 * writer), ("follower", 1 - writer),
+                              ("follower_views", views), ("follower_oldest_check_age_seconds", age)):
+            series("kytestore_kitecache_" + metric, cache, f"{gauge}+0x4")
+        if idx:
+            continue
+        for result, step in (("ok", 30), ("miss", 10), ("error", 5)):
+            series("kytestore_kitecache_requests_total", dict(cache, op="get", result=result), f"0+{step}x4")
+        for le in ("1", "+Inf"):
+            series("kytestore_kitecache_request_duration_seconds_bucket", dict(cache, op="get", le=le), "0+15x4")
+        series("kytestore_kitecache_grant_losses_total", cache, "0+1x4")
+        series("kytestore_kitecache_cleaner_failures_total", cache, "0+2x4")
+    check("KiteCache scrape health", 0, value(100), cache_host="host-1")
+    check("Active cache writers", 0, value(1))
+    check("Active cache writers", 0, [], namespace="7")
+    check("KiteCache followers", 0, value(1), shard="3")
+    check("Oldest follower check", 0, value(42))
+    check("Oldest follower check", 0, [], sdk="0")
+    check("Local follower views", 0, [], sdk="3")
+    check("Buckets held by active writers", 0, [], sdk="2")
+    check("KiteCache Get hit rate", 0, value(75))
+    check("KiteCache Get hit rate", 0, [], sdk="1")
+    check("KiteCache P99 latency", 0, [('{op="get"}', 0.99)])
+    check("Writer grant changes", 1, [('{namespace_id="42",shard_id="3"}', 2)])
+    check("House Cleaner interruptions", 0, [('{namespace_id="42",shard_id="3"}', 4)])
 
     spec = work / "dashboard-values.json"
     spec.write_text(json.dumps({"tests": [{"interval": "15s", "input_series": fixtures, "promql_expr_test": checks}]}))

@@ -8,33 +8,29 @@
 #include "suites.h"
 
 namespace kytestore::kitecache::tests {
-static void ElectionMatrix() {
-  // Enumerate every live/vacant combination. Every bucket must have exactly one holder when any
-  // writer remains. A non-vacant modulo role retains its own keys during a neighbor's failure.
-  Plan plan;
-  for (unsigned shards = 1; shards <= 9; ++shards) {
-    KiteCacheOptions options;
-    options.shard_count = shards;
-    options.bucket_count = shards * 9 + 2;
-    std::vector<uint64_t> writers(shards);
-    for (unsigned mask = 0; mask < 1u << shards; ++mask) {
-      for (unsigned i = 0; i < shards; ++i) writers[i] = mask & (1u << i) ? 731 + i : 0;
-      plan.Place(writers);
-      std::vector<uint32_t> visits(options.bucket_count);
-      for (unsigned shard = 0; shard < shards; ++shard) {
-        const auto held = plan.Select(options, shard);
-        assert(std::is_sorted(held.begin(), held.end()));
-        if (!writers[shard]) assert(held.empty());
-        for (uint32_t id : held) {
-          assert(id < options.bucket_count && plan.Route(id, shards) == shard);
-          if (writers[id % shards]) assert(id % shards == shard);
-          ++visits[id];
-        }
-      }
-      for (auto n : visits) assert(n == (mask ? 1u : 0u));
-      assert(plan.Select(options, shards).empty());
-    }
+static void ReaderPlacement() {
+  ReadRoutes routes(UINT16_MAX);
+  TopologyMember m{};
+  m.read_only = 1;
+  for (uint64_t id = 1; id <= 7; ++id) {
+    m.sdk_id = id;
+    routes.Add(m, {0, static_cast<uint16_t>(id), UINT16_MAX - 1});
   }
+  // Every complete round covers each subscribed reader once, with or without a writer.
+  for (uint64_t turn = 0; turn < 560; ++turn) {
+    assert(routes.Choose(0, 8, turn) == turn % 8 + 1);
+    assert(routes.Choose(UINT16_MAX - 1, 0, turn) == turn % 7 + 1);
+    assert(routes.Choose(5, 0, turn) == 5);
+    assert(!routes.Choose(8, 0, turn));
+    assert(routes.Choose(8, 99, turn) == 99);
+  }
+  assert(!routes.Choose(UINT16_MAX, 42, 0));
+  LeaseWindow first(900), second(900);
+  first.Begin(100);
+  second.Begin(100);
+  first.Revoke();
+  assert(!first.Extend(200, 201) && !first.Live(202));
+  assert(second.Extend(200, 201) && second.Live(900));
 }
 
 static void StableHash() {
@@ -55,6 +51,7 @@ static void DescriptorLimits() {
   KiteCacheOptions base;
   base.capacity_bytes = UINT64_MAX;
   base.shard_count = UINT16_MAX;
+  base.shard_ids = {0};
   base.bucket_count = UINT32_MAX;
   base.peer.advertise_ipv4 = 0x7f000001;
   base.namespace_id = 0;
@@ -86,8 +83,26 @@ static void DescriptorLimits() {
   assert(Descriptor::Prepare(local, scope).code == KYTESTORE_INVALID_ARGUMENT);
 }
 
+static void StripeSizes() {
+  // Count before allocating the reader's fixed list. Match the independent modulo used for routing.
+  for (uint16_t shards = 1; shards <= 19; ++shards) {
+    for (uint32_t buckets = 1; buckets < 65; ++buckets) {
+      std::vector<std::vector<uint32_t>> expected(shards);
+      for (uint32_t id = 0; id < buckets; ++id) expected[id % shards].push_back(id);
+      for (uint16_t role = 0; role < shards; ++role) {
+        assert(Plan::StripeSize(role, shards, buckets) == expected[role].size());
+        assert(Plan::Stripe(role, shards, buckets) == expected[role]);
+      }
+    }
+  }
+  assert(!Plan::StripeSize(0, 0, 1) && !Plan::StripeSize(3, 3, 5));
+  assert(Plan::StripeSize(0, 1, UINT32_MAX) == UINT32_MAX);
+  assert(Plan::StripeSize(UINT16_MAX - 1, UINT16_MAX, UINT32_MAX) == 65537);
+}
+
 void PlacementTests() {
-  ElectionMatrix();
+  StripeSizes();
+  ReaderPlacement();
   StableHash();
   DescriptorLimits();
   LeaseWindow lease(900);

@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <sstream>
@@ -9,8 +10,26 @@
 
 #include "file_faults.h"
 #include "kytestore/kitecache/kitecache.h"
+#include "kytestore/kitecache/metrics_endpoint.h"
 using namespace kytestore;
 using namespace kytestore::kitecache;
+
+// The first eight bytes identify the version. The remaining deterministic bytes bind that
+// version to a binary sample, so swapping equal-sized values or tearing one block fails verification.
+static std::string Sample(std::string_view key, uint64_t version, size_t size) {
+  assert(size >= 8 && size <= (1U << 24));
+  std::string data(size, 0);
+  for (size_t i = 0; i < 8; ++i) data[i] = static_cast<char>(version >> (i * 8));
+  uint64_t bits = version ^ 14695981039346656037ULL;
+  for (unsigned char c : key) bits = (bits ^ c) * 1099511628211ULL;
+  for (size_t i = 8; i < size; ++i) {
+    bits ^= bits >> 12;
+    bits ^= bits << 25;
+    bits ^= bits >> 27;
+    data[i] = static_cast<char>((bits * 2685821657736338717ULL) >> 56);
+  }
+  return data;
+}
 
 int main(int argc, char** argv) {
   if (argc != 8 && argc != 13 && argc != 20) return 2;
@@ -46,12 +65,32 @@ int main(int argc, char** argv) {
   }
   o.peer.bind_ipv4 = o.peer.advertise_ipv4 = 0x7f000001;
   o.peer.lease_ms = 600;
-  o.peer.read_only = std::string_view(argv[4]) == "reader";
   const std::string mode = argv[5];
+  const auto* ids = std::getenv("KITECACHE_TEST_SHARD_IDS");
+  assert(ids && (std::string_view(argv[4]) == "writer" || std::string_view(argv[4]) == "follower"));
+  std::istringstream roles(ids);
+  std::string shard_id;
+  while (std::getline(roles, shard_id, ',')) o.shard_ids.push_back(std::stoul(shard_id));
+  if (mode == "training") o.peer.lease_ms = 1500;
+  if (mode == "training" || mode == "manual") o.publish_interval_ms = 0;
+  if (mode == "timed") o.publish_interval_ms = 400;
+  if (std::string_view(argv[4]) == "follower") {
+    o.run_as_read_follower = true;
+    o.follower.refresh_interval_ms = 300;
+    o.follower.max_staleness_ms = 3000;
+    o.follower.fallback_to_writer = mode == "fallback";
+    if (const char* limit = std::getenv("KITECACHE_TEST_MAX_OPEN_BUCKETS"))
+      o.follower.max_open_buckets = std::stoul(limit);
+    if (o.follower.fallback_to_writer) {
+      // Fail the first background open. Leave time to authenticate the forwarded hop before the next check.
+      o.follower.refresh_interval_ms = 1500;
+      assert(ArmFileFault("unavailable"));
+    }
+  }
   if (mode == "lost-cleanup") assert(ArmFileFault(mode));
   if (mode == "house-cleaner" || mode == "lost-cleanup") {
     o.house_cleaner.interval_ms = 300;
-    o.house_cleaner.takeover_delay_ms = 300;
+    o.house_cleaner.startup_delay_ms = 300;
     o.house_cleaner.page_size = 1;  // A single Flush spans several listing pages.
     o.house_cleaner.buckets_per_round = 1;
   }
@@ -59,7 +98,8 @@ int main(int argc, char** argv) {
   if (mode == "clean") o.recovery_policy = RecoveryPolicy::kCleanStart;
   const std::string group = "kitecache";
   const std::string prefix = "__kitecache/descriptor/";
-  const bool bad_head = mode == "incomplete-head" || mode == "legacy-head" || mode == "invalid-layout";
+  const bool bad_head =
+      mode == "incomplete-head" || mode == "legacy-head" || mode == "legacy-files" || mode == "invalid-layout";
   if (mode == "hold-grant" || mode == "hold-published" || bad_head) {
     kytestore_lease_state_t grant{};
     assert(sdk.AcquireLease(o.namespace_id, group, 5701, mode == "hold-published" ? 15000 : 900, grant).ok());
@@ -73,8 +113,10 @@ int main(int argc, char** argv) {
       assert(sdk.CreateBlob(opts, partial).ok());
       if (bad_head) {
         if (mode != "incomplete-head") {
-          // A v4 descriptor must persist an explicit copy count, even if the creator requested defaults.
-          std::string bytes = mode == "legacy-head" ? "KiteCache/3\n" : "KiteCache/4\n";
+          // A v6 descriptor must persist an explicit copy count, even if the creator requested defaults.
+          std::string bytes = "KiteCache/6\n";
+          if (mode == "legacy-head") bytes = "KiteCache/4\n";
+          if (mode == "legacy-files") bytes = "KiteCache/5\n";
           bytes += std::to_string(o.namespace_id) + "\n1048576\n2\n128\n";
           if (mode == "invalid-layout") bytes += "1\n0\n0\n0\n0\n";
           BlobHandle writer;
@@ -101,7 +143,7 @@ int main(int argc, char** argv) {
     return s.ok() ? 0 : 1;
   }
   if (mode == "rename") assert(sdk.RenameNamespace(o.namespace_id, "renamed-kitecache").ok());
-  if (mode == "stale-map") assert(ArmFileFault("stale-map"));
+  if (mode == "busy-second") assert(ArmFileFault(mode));
   if (mode == "lose-second") assert(ArmFileFault("lose-second"));
   if (mode.starts_with("input-crc-")) FailBlobReads(std::stoull(mode.substr(10)), BlobReadFault::kInputCrc);
   if (mode.starts_with("mixed-directory-")) FailBlobReads(std::stoull(mode.substr(16)), BlobReadFault::kMixedDirectory);
@@ -115,6 +157,7 @@ int main(int argc, char** argv) {
     std::cout << "error " << s.code << std::endl;
     return 0;
   }
+  MetricsEndpoint endpoint;
   BucketUsage usage{11, 22, 66};
   assert(cache.GetBucketUsage(o.bucket_count, usage).code == KYTESTORE_OUT_OF_RANGE);
   uint64_t route = 29;
@@ -144,6 +187,42 @@ int main(int argc, char** argv) {
     uint64_t ttl = 0;
     args >> verb >> key;
     auto io = TakeForegroundIo();
+    if (verb == "metrics") {
+      if (!endpoint.Port()) assert(endpoint.Start(cache, 0x7f000001, 0).ok());
+      std::cout << "metrics " << endpoint.Port() << std::endl;
+      continue;
+    }
+    if (verb == "follower") {
+      FollowerStats stats;
+      assert(cache.GetFollowerStats(stats).ok());
+      std::cout << "follower " << stats.views << " " << stats.oldest_check_age_ms << " " << stats.changed << " "
+                << stats.unchanged << " " << stats.errors << " " << stats.fallbacks << std::endl;
+      continue;
+    }
+    if (verb == "sample-put" || verb == "sample-get" || verb == "sample-route") {
+      const auto calls = PeerCalls();
+      uint64_t version = 0;
+      size_t size = 0;
+      Status status;
+      bool verified = false;
+      if (verb == "sample-put") {
+        assert(args >> version >> size);
+        assert(version);
+        status = cache.Put(key, Sample(key, version, size));
+        verified = status.ok();
+      } else {
+        assert(args >> size);
+        status = cache.Get(key, value);
+        if (status.ok() && value.size() == size && size >= 8) {
+          for (size_t i = 0; i < 8; ++i) version |= uint64_t(static_cast<unsigned char>(value[i])) << (8 * i);
+          verified = version && Sample(key, version, size) == value;
+        }
+      }
+      std::cout << "sample " << status.code << " " << (status.ok() ? version : 0) << " " << verified;
+      if (verb == "sample-route") std::cout << " " << PeerCalls() - calls << " " << LastPeer();
+      std::cout << std::endl;
+      continue;
+    }
     if (verb == "usage") {
       auto status = cache.GetBucketUsage(std::stoul(key), usage);
       std::cout << "usage " << status.code << " " << usage.user_written_bytes << " " << usage.logical_bytes << " "
@@ -272,10 +351,28 @@ int main(int argc, char** argv) {
       std::cout << "owner " << status.code << " " << owner << std::endl;
       continue;
     }
+    if (verb == "subscriptions") {
+      ShardSnapshot snapshot;
+      assert(cache.LocalShard(snapshot).ok());
+      std::cout << "subscriptions";
+      for (auto shard : snapshot.shard_ids) std::cout << " " << shard;
+      std::cout << std::endl;
+      continue;
+    }
+    if (verb == "roles") {
+      ShardSnapshot snapshot;
+      assert(cache.LocalShard(snapshot).ok());
+      std::cout << "roles " << snapshot.shard_ids.size();
+      for (auto shard : snapshot.shard_ids) std::cout << " " << shard;
+      std::cout << " " << snapshot.grants.size();
+      for (auto grant : snapshot.grants) std::cout << " " << grant.shard_id;
+      std::cout << std::endl;
+      continue;
+    }
     if (verb == "local") {
       ShardSnapshot snapshot;
       assert(cache.LocalShard(snapshot).ok());
-      std::cout << "local " << snapshot.shard_id << " " << snapshot.revision << " " << snapshot.fence;
+      std::cout << "local " << snapshot.shard_id << " " << snapshot.fence;
       for (auto b : snapshot.buckets) std::cout << " " << b;
       std::cout << std::endl;
       continue;
@@ -285,15 +382,14 @@ int main(int argc, char** argv) {
       std::cout << "counters " << c.grants << " " << c.renewals << " " << c.bindings << " " << c.releases << std::endl;
       continue;
     }
-    if (verb == "move") {
-      uint64_t expected = std::stoull(key), revision = UINT64_MAX;
-      args >> value;
-      std::vector<BucketMove> moves;
-      BucketMove move{};
-      while (args >> move.bucket_id >> move.from_shard >> move.to_shard) moves.push_back(move);
-      s = cache.ReassignBuckets(expected, value, moves, revision);
-      if (!s.ok()) assert(revision == UINT64_MAX);
-      std::cout << "move " << s.code << " " << (s.ok() ? revision : 0) << std::endl;
+    if (verb == "reader-io") {
+      const auto counts = ReaderCounters();
+      std::cout << "reader-io " << counts.lookups << " " << counts.stats << " " << counts.opens << std::endl;
+      continue;
+    }
+    if (verb == "head-io") {
+      const auto stats = HeadCounters();
+      std::cout << "inspected " << stats.batches << " " << stats.slots << std::endl;
       continue;
     }
     if (verb == "transfers") {
@@ -496,6 +592,7 @@ int main(int argc, char** argv) {
       break;
   }
   stop_writers();
+  endpoint.Stop();
   cache.Close();
   return 0;
 }

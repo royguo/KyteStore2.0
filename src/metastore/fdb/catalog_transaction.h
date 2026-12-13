@@ -134,7 +134,7 @@ class FdbBatch final : public Transaction {
     return row ? &*row : nullptr;
   }
 
-  void PrefetchLeaseHeads(std::span<const StoreKey> keys) const override { Prefetch(keys); }
+  void PrefetchLeaseRows(std::span<const StoreKey> keys) const override { Prefetch(keys); }
   std::vector<bool> ExistingKeys(std::span<const StoreKey> keys) const override {
     Prefetch(keys);
     return Transaction::ExistingKeys(keys);

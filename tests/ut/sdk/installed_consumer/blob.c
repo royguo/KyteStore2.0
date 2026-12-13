@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <kytestore/c/blob.h>
+#include <kytestore/c/lease.h>
 
 _Static_assert(sizeof(kytestore_blob_append_result_t) == 2 * sizeof(uint64_t), "Append returns offset and length");
 
@@ -37,6 +38,13 @@ int main(void) {
   assert(kytestore_blob_estimate_usage(&stat, &usage).code == KYTESTORE_OK);
   assert(usage.logical_bytes == 19 && usage.physical_bytes == 3 * 4096);
   const kytestore_blob_string_view_t name = {"logs/current", 12};
+  const uint64_t slot = 0;
+  kytestore_blob_id_t head = object;
+  assert(kytestore_blob_inspect_lease_heads(NULL, 1, name, &slot, 1, &head).code == KYTESTORE_CLOSED);
+  assert(kytestore_blob_inspect_lease_heads(client, 1, name, NULL, 1, &head).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(kytestore_blob_inspect_lease_heads(client, 1, name, &slot, 1, NULL).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(kytestore_blob_inspect_lease_heads(client, 1, name, &slot, 1, &head).code == KYTESTORE_UNAVAILABLE);
+  assert(head.high == object.high && head.low == object.low);
   kytestore_blob_create_options_t options = {4096, KYTESTORE_REPLICA, name, {0}, 6, 4096, 0};
   kytestore_blob_id_t id = {3, 4};
   assert(kytestore_blob_create(client, options, &id).code == KYTESTORE_UNAVAILABLE);

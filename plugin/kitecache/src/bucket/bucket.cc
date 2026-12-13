@@ -1,17 +1,15 @@
 #include "bucket/bucket.h"
 
-#include <cstdio>
-
 #include "bucket/recovery.h"
 
 namespace kytestore::kitecache {
 Bucket::Bucket(const Sdk& sdk, const KiteCacheOptions& o, const std::string& identity, uint32_t id,
-               Ownership& ownership, const BucketResources& resources)
+               Ownership& ownership, const BucketResources& resources, Metrics& metrics)
     : options_(o),
       ownership_(ownership),
       resources_(resources),
-      publisher_(sdk, o, identity, id, ownership, resources) {
-  // Remainder bytes belong to the lowest IDs. Capacity never changes on reassignment.
+      publisher_(sdk, o, identity, id, ownership, resources, metrics) {
+  // Remainder bytes belong to the lowest IDs.
   options_.capacity_bytes = o.capacity_bytes / o.bucket_count + (id < o.capacity_bytes % o.bucket_count);
 }
 
@@ -20,7 +18,7 @@ Status Bucket::Prepare(bool clean, HouseCleaner& cleaner) {
   if (s.ok()) Drain(cleaner);
   // An unavailable input during multi-bucket activation must not prevent unrelated buckets from
   // serving. Keep this slot bound and retry the authoritative head without bootstrapping a new DB.
-  if (!clean && options_.bucket_count > 1 && RetryRestore(s) && ownership_.Live()) {
+  if (!clean && options_.bucket_count > 1 && RetryRestore(s) && ownership_.Live(Id())) {
     retry_restore_ = true;
     return {};
   }
@@ -31,8 +29,7 @@ Status Bucket::CheckData(Status s) {
   if (!s.ok() && s.code != KYTESTORE_NOT_FOUND && store_) store_->ReleaseCursor();
   // Only native data errors qualify. NOT_FOUND on this path is an ordinary cache miss.
   if (s.code == KYTESTORE_CORRUPTION || s.code == KYTESTORE_CRC_FAILED) {
-    std::fprintf(stderr, "kitecache quarantine lease=%s reason=%s\n", ownership_.Resource().c_str(), s.message.c_str());
-    publisher_.Quarantine();
+    publisher_.Quarantine(s.code);
   }
   if (publisher_.RecoveryPending()) return {KYTESTORE_UNAVAILABLE, "bucket recovery pending", s.code};
   return s;
@@ -41,7 +38,7 @@ Status Bucket::CheckData(Status s) {
 Status Bucket::Apply(Operation op, std::string_view key, std::string_view value, uint64_t ttl, std::string& result,
                      Reclaimed* victims) {
   std::lock_guard lock(local_);
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   if (retry_restore_ || publisher_.RecoveryPending()) return {KYTESTORE_UNAVAILABLE, "bucket recovery pending"};
   try {
     Status s;
@@ -76,19 +73,22 @@ Status Bucket::Apply(Operation op, std::string_view key, std::string_view value,
         s = store_->Touch(key, ttl);
         break;
     }
+    if (options_.publish_interval_ms && s.ok() && op != Operation::Get && op != Operation::Exist)
+      dirty_.store(true, std::memory_order_relaxed);
     return CheckData(std::move(s));
   } catch (const std::bad_alloc&) {
-    ownership_.Revoke();
+    ownership_.Revoke(Id());
     return {KYTESTORE_OUT_OF_MEMORY};
   }
 }
 
 Status Bucket::Maintain(std::atomic<bool>& canceled, EvictionVisit& visit) try {
   std::lock_guard lock(local_);
-  if (!store_ || canceled || !ownership_.Live() || publisher_.RecoveryPending()) return {};
+  if (!store_ || canceled || !ownership_.Live(Id()) || publisher_.RecoveryPending()) return {};
   visit.visited = true;
   auto s = store_->Sweep(options_.eviction, visit.removed);
   if (!s.ok()) return CheckData(std::move(s));
+  if (options_.publish_interval_ms && visit.removed.Count()) dirty_.store(true, std::memory_order_relaxed);
   // A cold bucket may never fill a MemTable after losing its last key. Ask the publisher to
   // flush both CFs together. The engine owns all physical merges, including delete-heavy files.
   if (store_->HasDeletes() && Clock::now() >= next_delete_flush_) {
@@ -97,13 +97,13 @@ Status Bucket::Maintain(std::atomic<bool>& canceled, EvictionVisit& visit) try {
   }
   return {};
 } catch (const std::bad_alloc&) {
-  ownership_.Revoke();
+  ownership_.Revoke(Id());
   return {KYTESTORE_OUT_OF_MEMORY};
 }
 
 Status Bucket::Usage(BucketUsage& result) {
   std::lock_guard lock(local_);
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   if (retry_restore_ || publisher_.RecoveryPending()) return {KYTESTORE_UNAVAILABLE, "bucket recovery pending"};
   BucketUsage next;
   if (store_) {
@@ -113,7 +113,7 @@ Status Bucket::Usage(BucketUsage& result) {
     next.logical_bytes = published.logical_bytes;
     next.physical_bytes = published.physical_bytes;
   }
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   result = next;
   return {};
 }
@@ -137,13 +137,13 @@ Status Bucket::Reopen() {
     old = std::move(store_);
   }
   old.reset();  // Join compaction and release file readers outside the foreground mutex.
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   const bool replace = publisher_.BeginRecovery();
   std::unique_ptr<BucketStore> next;
   auto s = publisher_.Open(options_, resources_, replace, next);
   if (!s.ok()) return s;
   std::lock_guard lock(local_);
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(Id())) return {KYTESTORE_CONFLICT};
   store_ = std::move(next);
   next_delete_flush_ = {};
   if (replace) ++resources_.rebuilds;
@@ -152,8 +152,12 @@ Status Bucket::Reopen() {
   return {};
 }
 
-Status Bucket::Flush(bool manual) try {
+Status Bucket::Flush(bool manual, bool periodic) try {
   if (retry_restore_) return Reopen();
+  // A timer observes visible mutations only. A Get promotion alone never forces out a tiny policy SST.
+  // Clear before sampling the write revision so a concurrent mutation remains pending for the next tick.
+  if (options_.publish_interval_ms && (manual || periodic) && dirty_.exchange(false, std::memory_order_relaxed))
+    manual = true;
   if (!manual && !publisher_.Pending()) return {};
   if (publisher_.RecoveryPending()) {
     auto s = Reopen();
@@ -168,7 +172,7 @@ Status Bucket::Flush(bool manual) try {
   }
   return db ? publisher_.Publish(*db, local_, manual) : Status{};
 } catch (const std::bad_alloc&) {
-  ownership_.Revoke();
+  ownership_.Revoke(Id());
   return {KYTESTORE_OUT_OF_MEMORY};
 }
 }  // namespace kytestore::kitecache

@@ -3,7 +3,6 @@
 #include <rocksdb/listener.h>
 
 #include <atomic>
-#include <cstdio>
 
 #include "bucket/recovery.h"
 
@@ -54,17 +53,21 @@ class Publisher::Events final : public engine::EventListener {
 };
 
 Publisher::Publisher(const Sdk& sdk, const KiteCacheOptions& o, const std::string& identity, uint32_t bucket,
-                     Ownership& ownership, const BucketResources& resources)
+                     Ownership& ownership, const BucketResources& resources, Metrics& metrics)
     : events_(std::make_shared<Events>(resources)),
       bucket_(bucket),
       ownership_(ownership),
+      metrics_(metrics),
       files_(sdk, o, identity + "/" + std::to_string(bucket), bucket) {}
 
 void Publisher::RequestFlush() { events_->RequestFlush(); }
 
 bool Publisher::Pending() { return events_->Pending(); }
 bool Publisher::RecoveryPending() const { return events_->recovery.Pending(); }
-void Publisher::Quarantine() { events_->recovery.Quarantine(); }
+void Publisher::Quarantine(kytestore_status_t code) {
+  events_->recovery.Quarantine();
+  metrics_.Log(Metrics::Event::kQuarantined, code, Metrics::Clock::now(), bucket_);
+}
 
 bool Publisher::BeginRecovery() {
   // The old DB is gone. Discard only its notifications, before any new jobs can run.
@@ -106,8 +109,7 @@ Status Publisher::Open(const KiteCacheOptions& options, const BucketResources& r
     }
     if (ConfirmedFileLoss(s)) {
       // A transient IO failure must never erase a remote DB.
-      std::fprintf(stderr, "kitecache bucket=%u lease=%s unusable remote files, opening empty: %s\n", bucket_,
-                   ownership_.Resource().c_str(), s.message.c_str());
+      metrics_.Log(Metrics::Event::kQuarantined, s.code, Metrics::Clock::now(), bucket_);
       fresh = std::make_unique<BucketStore>(options.capacity_bytes);
       restore = false;
     }
@@ -118,9 +120,12 @@ Status Publisher::Open(const KiteCacheOptions& options, const BucketResources& r
     if (s.ok() && (clean || head.low)) s = files_.Publish(*fresh, ownership_, true);
   }
   if (!s.ok()) return s;
-  if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (!ownership_.Live(files_.BucketId())) return {KYTESTORE_CONFLICT};
   if (head.low || clean) sweep_.requested = true;
-  if (!restore && !clean && head.low) ++resources.rebuilds;
+  if (!restore && !clean && head.low) {
+    ++resources.rebuilds;
+    metrics_.Log(Metrics::Event::kRebuilt, KYTESTORE_OK, Metrics::Clock::now(), bucket_);
+  }
   out = std::move(fresh);
   return {};
 }
@@ -134,7 +139,7 @@ Status Publisher::Publish(BucketStore& store, std::mutex& local, bool manual) {
   uint64_t revision = 0;
   {
     std::lock_guard lock(local);
-    if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
+    if (!ownership_.Live(files_.BucketId())) return {KYTESTORE_CONFLICT};
     barrier = requested || (manual && store.Changed());
     if (!barrier && !changed) return {};
     if (barrier)
@@ -151,7 +156,7 @@ Status Publisher::Publish(BucketStore& store, std::mutex& local, bool manual) {
   }
   if (RecoveryPending()) return {KYTESTORE_UNAVAILABLE, "bucket recovery pending"};
   auto s = files_.Publish(store, ownership_);
-  if (!ownership_.Live()) return s.ok() ? Status{KYTESTORE_CONFLICT} : s;
+  if (!ownership_.Live(files_.BucketId())) return s.ok() ? Status{KYTESTORE_CONFLICT} : s;
   if (!s.ok()) events_->Schedule();
   if (s.ok() && barrier) {
     std::lock_guard lock(local);
@@ -167,13 +172,14 @@ void Publisher::Drain(HouseCleaner& cleaner) {
   if (files_.Retired()) sweep_.requested = true;
   if (!sweep_.requested && sweep_.after.empty()) return;
   const auto now = HouseCleaner::Clock::now();
-  while (ownership_.Live() && !RecoveryPending() && cleaner.Visit(sweep_, files_, ownership_, false, now)) {
+  while (ownership_.Live(files_.BucketId()) && !RecoveryPending() &&
+         cleaner.Visit(sweep_, files_, ownership_, false, now)) {
     if (sweep_.after.empty() && !sweep_.requested) break;
   }
 }
 
 bool Publisher::Collect(HouseCleaner& cleaner, HouseCleaner::Time now, bool unopened) {
-  if (RecoveryPending() || !ownership_.Live()) return false;
+  if (RecoveryPending() || !ownership_.Live(files_.BucketId())) return false;
   if (files_.Retired()) sweep_.requested = true;
   return cleaner.Visit(sweep_, files_, ownership_, unopened, now);
 }

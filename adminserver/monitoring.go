@@ -59,7 +59,7 @@ func monitorPlan(c Config, root, state string) ([]child, error) {
 	}
 	// Provision a named data source and a versioned dashboard before starting either child.
 	configDir := filepath.Join(state, "provisioning")
-	for _, sub := range []string{"prometheus", "grafana", "plugins", "dashboard-files", "provisioning/plugins", "provisioning/alerting"} {
+	for _, sub := range []string{"prometheus", "grafana", "plugins", "plugin-targets", "dashboard-files", "provisioning/plugins", "provisioning/alerting"} {
 		if e := os.MkdirAll(filepath.Join(state, sub), 0700); e != nil {
 			return nil, e
 		}
@@ -94,6 +94,9 @@ func monitorPlan(c Config, root, state string) ([]child, error) {
 			return nil, e
 		}
 	}
+	if e = ensurePluginTargets(state); e != nil {
+		return nil, e
+	}
 	promCfg := filepath.Join(state, "prometheus.yml")
 	adminOrigin := localConsole(c.Listen)
 	content := fmt.Sprintf(`global:
@@ -104,10 +107,26 @@ scrape_configs:
     http_sd_configs:
       - url: %q
         refresh_interval: 15s
+  - job_name: kytestore-plugin
+    follow_redirects: false
+    honor_timestamps: false
+    body_size_limit: 4MB
+    sample_limit: 20000
+    target_limit: %d
+    file_sd_configs:
+      - files: [%q]
+        refresh_interval: 15s
+    relabel_configs:
+      - target_label: kyte_plugin
+        replacement: kitecache
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: kytestore_kitecache_.+
+        action: keep
   - job_name: kytestore-admin
     static_configs:
       - targets: [%q]
-`, adminOrigin+"/api/v1/prometheus/targets", strings.TrimPrefix(adminOrigin, "http://"))
+`, adminOrigin+"/api/v1/prometheus/targets", maxPluginTargets, pluginTargetsPath(state), strings.TrimPrefix(adminOrigin, "http://"))
 	if e = atomicFile(promCfg, []byte(content)); e != nil {
 		return nil, e
 	}

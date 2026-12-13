@@ -47,8 +47,11 @@ class MetaIoWire {
     ListNamespaces,
     ChangeLease,
     InspectLease,
-    ChangeLeaseHeads,  // Bind an ordered batch of slots or publish one under a named lease.
-    NamespaceUsage     // Namespace ID and exclusive sequence cursor. Read-only aggregate over a bounded ID range.
+    ChangeLeaseHeads,   // Bind an ordered batch of slots or publish one under a named lease.
+    NamespaceUsage,     // Namespace ID and exclusive sequence cursor. Read-only aggregate over a bounded ID range.
+    RenewNamedLease,    // Header ID is a heartbeat issuer and sequence scoped to the live grant.
+    InspectLeaseHeads,  // Read a consistent batch of published pointers without acquiring or binding a grant.
+    Last = InspectLeaseHeads
   };
   struct Header {
     Op op{};                  // Metadata data-path opcode.
@@ -63,14 +66,15 @@ class MetaIoWire {
   static bool CatalogWithoutBlobId(Op op) {
     return op == Op::ListBlobs || op == Op::CreateNamespace || op == Op::RenameNamespace ||
            op == Op::SoftDeleteNamespace || op == Op::ListNamespaces || op == Op::ChangeLease ||
-           op == Op::InspectLease || op == Op::ChangeLeaseHeads || op == Op::NamespaceUsage;
+           op == Op::InspectLease || op == Op::ChangeLeaseHeads || op == Op::NamespaceUsage ||
+           op == Op::RenewNamedLease || op == Op::InspectLeaseHeads;
   }
   static bool Mutation(Op op) {
-    return op != Op::NamespaceUsage && op != Op::InspectLease && op != Op::AcquireOperationIssuer &&
-           op != Op::ListNamespaces && op != Op::GetTailCutGuard && op != Op::MaintenanceMetrics &&
-           op != Op::RepairTopology && op != Op::Checkin && op != Op::Renew && op != Op::OpenRead &&
-           op != Op::GetChunks && op != Op::Stat && op != Op::ListNames && op != Op::QueryOperation &&
-           op != Op::ConfirmSync && op != Op::RefreshReadMap && op != Op::ListBlobs;
+    return op != Op::InspectLeaseHeads && op != Op::NamespaceUsage && op != Op::InspectLease &&
+           op != Op::AcquireOperationIssuer && op != Op::ListNamespaces && op != Op::GetTailCutGuard &&
+           op != Op::MaintenanceMetrics && op != Op::RepairTopology && op != Op::Checkin && op != Op::Renew &&
+           op != Op::OpenRead && op != Op::GetChunks && op != Op::Stat && op != Op::ListNames &&
+           op != Op::QueryOperation && op != Op::ConfirmSync && op != Op::RefreshReadMap && op != Op::ListBlobs;
   }
   static bool Matches(const ControlFrame::Frame& frame);
   static void Encode(Header, std::string_view, ControlFrame::Frame&);
@@ -83,7 +87,7 @@ class MetaIoWire {
                                                   kytestore::memory::InstanceBudget::Lease* retained = nullptr);
 
  private:
-  // Version 22 carries TCP and RDMA disk ports in placement and read maps.
-  static constexpr std::string_view kMagic = "KBI22";
+  // Version 23 separates scoped named lease heartbeats from catalog mutations and adds read-only head batches.
+  static constexpr std::string_view kMagic = "KBI23";
 };
 }  // namespace kyte::protocol

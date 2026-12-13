@@ -31,10 +31,14 @@ var version string
 func (c *Console) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/cluster", c.summary)
+	mux.HandleFunc("GET /plugins/kitecache", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, assets, "web/kitecache.html")
+	})
 	mux.HandleFunc("GET /metrics", c.inventoryMetrics)
 	mux.HandleFunc("GET /api/v1/prometheus/targets", c.targets)
 	mux.HandleFunc("GET /api/v1/process/{role}/{key}/{kind}", c.process)
 	if c.config.Monitoring {
+		mux.HandleFunc("GET /api/v1/plugins/kitecache", c.kiteCacheSamples)
 		u, _ := url.Parse("http://" + loopback(c.config.GrafPort))
 		proxy := &httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(u); p.Out.Host = p.In.Host; p.SetXForwarded() }, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "Grafana is starting or unavailable", 503)
@@ -128,7 +132,7 @@ func serve(args []string) error {
 }
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "Usage: kytestore-admin configure|serve|version")
+		fmt.Fprintln(os.Stderr, "Usage: kytestore-admin configure|serve|plugin-targets|version")
 		os.Exit(2)
 	}
 	var e error
@@ -137,12 +141,14 @@ func main() {
 		e = configure(os.Args[2:], os.Stdin, os.Stdout)
 	case "serve":
 		e = serve(os.Args[2:])
+	case "plugin-targets":
+		e = pluginTargets(os.Args[2:], os.Stdout)
 	case "version":
 		fmt.Print(version)
 	case "--help", "help":
-		fmt.Println("kytestore-admin configure [--interactive | --rs HOST:PORT --pg URI] [--monitoring]\nkytestore-admin serve --config admin.json [--state DIR]")
+		fmt.Println("kytestore-admin configure [--interactive | --rs HOST:PORT --pg URI] [--monitoring]\nkytestore-admin serve --config admin.json [--state DIR]\nkytestore-admin plugin-targets --plugin kitecache [--state DIR] IP:PORT ... | --clear")
 	default:
-		e = errors.New("unknown command; use configure, serve, or version")
+		e = errors.New("unknown command; use configure, serve, plugin-targets, or version")
 	}
 	if e != nil {
 		if errors.Is(e, flag.ErrHelp) {

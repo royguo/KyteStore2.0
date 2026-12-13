@@ -9,11 +9,12 @@
 #include <thread>
 
 #include "protection.h"
+#include "shard/plan.h"
 
 namespace kytestore::kitecache {
 static constexpr size_t kDescriptorBytes = 512;
 static constexpr uint32_t kGrantMs = 15000;
-static constexpr std::string_view kMagic = "KiteCache/4\n";
+static constexpr std::string_view kMagic = "KiteCache/6\n";
 
 // Normalize omitted SDK defaults before comparing configurations or competing for an initialization grant.
 static bool NormalizeProtection(KiteCacheOptions& o) {
@@ -40,6 +41,27 @@ Status Descriptor::Prepare(KiteCacheOptions& o, TopologyScope& out) {
   if (!o.capacity_bytes || !o.shard_count || !o.bucket_count || !o.wait_ms || !o.peer.advertise_ipv4)
     return {KYTESTORE_INVALID_ARGUMENT,
             "capacity, shard count, bucket count, wait budget and advertised address are required"};
+  // Validate before the descriptor or membership is created. Retry order has no semantic meaning.
+  std::sort(o.shard_ids.begin(), o.shard_ids.end());
+  if (o.shard_ids.empty() || o.shard_ids.back() >= o.shard_count ||
+      std::adjacent_find(o.shard_ids.begin(), o.shard_ids.end()) != o.shard_ids.end())
+    return {KYTESTORE_INVALID_ARGUMENT, "provide at least one distinct shard ID below shard_count"};
+  if (o.peer.read_only) return {KYTESTORE_INVALID_ARGUMENT, "select readers with run_as_read_follower only"};
+  if (o.run_as_read_follower) {
+    const auto& f = o.follower;
+    if (!f.refresh_interval_ms || f.max_staleness_ms < f.refresh_interval_ms)
+      return {KYTESTORE_INVALID_ARGUMENT, "invalid follower refresh interval or staleness limit"};
+    // Check the full fixed subscription before touching MS or joining RS. Empty buckets can
+    // receive their first publication at any time and must fit the same startup budget.
+    uint64_t required = 0;
+    for (auto role : o.shard_ids) required += Plan::StripeSize(role, o.shard_count, o.bucket_count);
+    if (!f.max_open_buckets || required > f.max_open_buckets)
+      return {KYTESTORE_INVALID_ARGUMENT,
+              "reader shard_ids require " + std::to_string(required) + " buckets, follower.max_open_buckets=" +
+                  std::to_string(f.max_open_buckets) + ". Set follower.max_open_buckets to at least " +
+                  std::to_string(std::max<uint64_t>(1, required)) + " or select fewer shards"};
+    o.peer.read_only = true;
+  }
   if (o.recovery_policy != RecoveryPolicy::kBestEffort && o.recovery_policy != RecoveryPolicy::kCleanStart)
     return {KYTESTORE_INVALID_ARGUMENT, "invalid recovery policy"};
   if (o.recovery_policy == RecoveryPolicy::kCleanStart) {
@@ -52,11 +74,11 @@ Status Descriptor::Prepare(KiteCacheOptions& o, TopologyScope& out) {
       o.blob_threshold_bytes > UINT32_MAX)
     return {KYTESTORE_INVALID_ARGUMENT, "invalid cache memory or value separation settings"};
   if (!o.l0_file_trigger || o.l0_file_trigger > UINT16_MAX || !o.compaction_threads || o.compaction_threads > 128 ||
-      o.num_levels < 2 || o.num_levels > 16 || o.sst_bytes < (64U << 10) || o.sst_bytes > (64ULL << 30) ||
+      o.num_levels < 2 || o.num_levels > kMaxLevels || o.sst_bytes < (64U << 10) || o.sst_bytes > (64ULL << 30) ||
       (o.compression != Compression::kNone && o.compression != Compression::kSnappy))
     return {KYTESTORE_INVALID_ARGUMENT, "invalid cache compaction settings"};
   const auto& cleaner = o.house_cleaner;
-  if (!cleaner.interval_ms || !cleaner.takeover_delay_ms || !cleaner.buckets_per_round || !cleaner.page_size ||
+  if (!cleaner.interval_ms || !cleaner.startup_delay_ms || !cleaner.buckets_per_round || !cleaner.page_size ||
       cleaner.page_size > KYTESTORE_BLOB_NAME_PAGE_MAX || !cleaner.unlink_concurrency ||
       cleaner.unlink_concurrency > KYTESTORE_BLOB_MAX_UNLINK_CONCURRENCY)
     return {KYTESTORE_INVALID_ARGUMENT, "invalid house cleaner settings"};
@@ -105,6 +127,12 @@ Status Descriptor::Verify(BlobId id) const {
   if (bytes == descriptor_) return {};
   if (bytes.starts_with("KiteCache/2\n") || bytes.starts_with("KiteCache/3\n"))
     return {KYTESTORE_UNSUPPORTED, "cache policy requires v4 byte accounting, use a new namespace"};
+  // Refuse a mixed fleet before a writer can mistake a different file directory format for damage.
+  if (bytes.starts_with("KiteCache/5\n"))
+    return {KYTESTORE_UNSUPPORTED, "cache file directories require Blob IDs, use a new namespace"};
+  // Earlier descriptors may have persistent bucket overrides that a fixed layout cannot interpret.
+  if (bytes.starts_with("KiteCache/4\n"))
+    return {KYTESTORE_UNSUPPORTED, "legacy cache layout requires a new namespace"};
   if (read > kDescriptorBytes || !bytes.starts_with(kMagic)) return {KYTESTORE_CORRUPTION, "invalid cache descriptor"};
   bytes.remove_prefix(kMagic.size());
   KiteCacheOptions stored;

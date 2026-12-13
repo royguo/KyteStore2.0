@@ -22,6 +22,9 @@ typedef struct {
 
 // Acquire with fence zero. Renew, release and publish require the exact live owner and fence.
 // Acquire and renew take a TTL in milliseconds (1..86400000). Publish only changes the guarded head.
+// Serialize renewals through one SDK instance per grant. The first renewal binds its SDK issuer.
+// Transport retries replay the same heartbeat without extending the lease again. Each new public call
+// starts a new heartbeat. Release and reacquire to switch issuers.
 KYTESTORE_BLOB_API kytestore_blob_status_t
 kytestore_blob_change_lease(kytestore_blob_client_t* client, uint16_t namespace_id,
                             kytestore_blob_string_view_t resource, kytestore_lease_action_t action, uint64_t owner,
@@ -30,6 +33,14 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_inspect_lease(kytestor
                                                                         uint16_t namespace_id,
                                                                         kytestore_blob_string_view_t resource,
                                                                         kytestore_lease_state_t* result);
+// Read one snapshot of 1..KYTESTORE_LEASE_HEAD_BATCH_MAX strictly increasing IDs, without binding them.
+// Unbound and unpublished slots return zero. Published pointers survive grant expiry. On failure results are unchanged.
+// No file referenced by a returned pointer is pinned by this call.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_inspect_lease_heads(kytestore_blob_client_t* client,
+                                                                              uint16_t namespace_id,
+                                                                              kytestore_blob_string_view_t directory,
+                                                                              const uint64_t* ids, size_t count,
+                                                                              kytestore_blob_id_t* results);
 // A directory contains independent persistent head IDs. Bind a sorted, unique batch to one live grant
 // by passing a zero next_head. A conflicting live grant makes the entire batch BUSY. A binding lasts
 // until the parent expires or is released. Rebinding preserves the last published pointer for each ID.

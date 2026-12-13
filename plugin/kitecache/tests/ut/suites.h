@@ -2,6 +2,9 @@
 
 namespace kytestore::kitecache::tests {
 void EntryTests();
+void FollowerTests();
+void MonitoringTests();
+void MetricsEndpointTests();
 void HouseCleanerTests();
 void BucketTests();
 void WireTests();

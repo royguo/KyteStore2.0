@@ -1,0 +1,297 @@
+{
+  "uid": "kytestore-kitecache",
+  "title": "KiteCache",
+  "description": "Application-side grants, follower views, request performance and remote file cleanup. Configure scrape targets under Plugins in AdminServer. Target health uses the endpoint filter only.",
+  "tags": ["kytestore-ops"],
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "browser",
+  "editable": false,
+  "refresh": "15s",
+  "time": {"from": "now-1h", "to": "now"},
+  "links": [
+    {"type": "dashboards", "title": "Monitoring", "tags": ["kytestore-ops"], "asDropdown": false, "includeVars": true, "keepTime": true},
+    {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": false},
+    {"type": "link", "title": "Live SDKs and target setup", "url": "${KYTE_ADMIN_ORIGIN}/plugins/kitecache", "targetBlank": false}
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "cache_host",
+        "label": "Endpoint",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+        "query": {"query": "label_values(up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\"}, instance)", "refId": "KyteStore-cache_host"},
+        "definition": "label_values(up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\"}, instance)",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"},
+        "options": [],
+        "refresh": 1,
+        "sort": 3
+      },
+      {
+        "name": "namespace",
+        "label": "Namespace",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+        "query": {"query": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"}, namespace_id)", "refId": "KyteStore-namespace"},
+        "definition": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"}, namespace_id)",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"},
+        "options": [],
+        "refresh": 1,
+        "sort": 3
+      },
+      {
+        "name": "shard",
+        "label": "Shard",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+        "query": {"query": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\"}, shard_id)", "refId": "KyteStore-shard"},
+        "definition": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\"}, shard_id)",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"},
+        "options": [],
+        "refresh": 1,
+        "sort": 3
+      },
+      {
+        "name": "sdk",
+        "label": "SDK",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+        "query": {"query": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\"}, sdk_id)", "refId": "KyteStore-sdk"},
+        "definition": "label_values(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\"}, sdk_id)",
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"text": "All", "value": "$__all"},
+        "options": [],
+        "refresh": 1,
+        "sort": 3
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "KiteCache scrape health",
+      "type": "stat",
+      "description": "Percentage of observed application endpoints that Prometheus scraped successfully. Only the endpoint filter applies. Use Plugins in AdminServer to configure targets.",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "max": 100}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "100 * avg(up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"})", "legendFormat": "Up", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Active cache writers",
+      "type": "stat",
+      "description": "Local SDKs with an active writer grant. Filters select the SDKs and shards to count.",
+      "gridPos": {"x": 6, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "sum(kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1))", "legendFormat": "Writers", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 3,
+      "title": "KiteCache followers",
+      "type": "stat",
+      "description": "SDKs running in follower mode among reachable hosts.",
+      "gridPos": {"x": 12, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "sum(kytestore_kitecache_follower{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1))", "legendFormat": "Followers", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Oldest follower check",
+      "type": "stat",
+      "description": "Seconds since the oldest local view was last confirmed, including confirmed empty heads. An empty view set has no age. This measures time since a check and does not quantify data lag.",
+      "gridPos": {"x": 18, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "max((kytestore_kitecache_follower_oldest_check_age_seconds{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1)) and (kytestore_kitecache_follower_views{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} > 0))", "legendFormat": "Oldest check", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Local follower views",
+      "type": "timeseries",
+      "description": "Snapshots held by each follower, including confirmed empty heads. Multiple followers may cover the same bucket.",
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "kytestore_kitecache_follower_views{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and (kytestore_kitecache_follower{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} == 1) and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1)", "legendFormat": "NS {{namespace_id}} · shard {{shard_id}} · SDK {{sdk_id}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Follower refreshes and fallback reads",
+      "type": "timeseries",
+      "description": "Completed refresh outcomes and reads served through a fallback to the writer, per second.",
+      "gridPos": {"x": 12, "y": 4, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (result)(rate(kytestore_kitecache_follower_refreshes_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Refresh · {{result}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_follower_fallbacks_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Fallbacks", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Buckets held by active writers",
+      "type": "timeseries",
+      "description": "Effective local ownership includes failover and explicit assignments. Inspect changes together with grant events.",
+      "gridPos": {"x": 0, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "kytestore_kitecache_owned_buckets{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} and (kytestore_kitecache_active_writer{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"} == 1) and on (instance) (up{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\"} == 1)", "legendFormat": "NS {{namespace_id}} · shard {{shard_id}} · SDK {{sdk_id}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Writer grant changes",
+      "type": "timeseries",
+      "description": "Successful acquisitions and involuntary grant losses per minute. Voluntary handoffs do not count as losses.",
+      "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "60 * sum by (namespace_id,shard_id)(rate(kytestore_kitecache_grant_acquisitions_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Acquired · NS {{namespace_id}} · shard {{shard_id}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "60 * sum by (namespace_id,shard_id)(rate(kytestore_kitecache_grant_losses_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Lost · NS {{namespace_id}} · shard {{shard_id}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 9,
+      "title": "KiteCache request rate",
+      "type": "timeseries",
+      "description": "Completed application calls per second by operation, including errors. Forwarding and internal retries do not add application calls.",
+      "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (op)(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "{{op}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 10,
+      "title": "KiteCache P99 latency",
+      "type": "timeseries",
+      "description": "End-to-end application latency estimated from the combined histogram across selected SDKs, by operation.",
+      "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.99, sum by (op,le)(rate(kytestore_kitecache_request_duration_seconds_bucket{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval])))", "legendFormat": "{{op}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 11,
+      "title": "KiteCache Get hit rate",
+      "type": "timeseries",
+      "description": "Hits divided by successful and missed Get calls. Errors are excluded. Intervals without hits or misses show no percentage.",
+      "gridPos": {"x": 0, "y": 28, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "max": 100}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "100 * sum(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",op=\"get\",result=\"ok\"}[$__rate_interval])) / (sum(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",op=\"get\",result=~\"ok|miss\"}[$__rate_interval])) > 0)", "legendFormat": "Hit rate", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 12,
+      "title": "KiteCache errors and forwarding",
+      "type": "timeseries",
+      "description": "Completed application calls ending in error and outgoing peer attempts per second. A retry can produce several attempts for one call.",
+      "gridPos": {"x": 12, "y": 28, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (op)(rate(kytestore_kitecache_requests_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\",result=\"error\"}[$__rate_interval]))", "legendFormat": "Errors · {{op}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_forwarded_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Forwarded", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Key removal",
+      "type": "timeseries",
+      "description": "Expired keys removed and live keys evicted under LRU pressure per second.",
+      "gridPos": {"x": 0, "y": 36, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(kytestore_kitecache_expired_keys_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "TTL", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_evicted_keys_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "LRU", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Bucket maintenance",
+      "type": "timeseries",
+      "description": "Successful RocksDB compactions and automatic bucket rebuilds for confirmed file loss per minute.",
+      "gridPos": {"x": 12, "y": 36, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "60 * sum(rate(kytestore_kitecache_compactions_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Compactions", "instant": false, "range": true},
+        {"refId": "B", "expr": "60 * sum(rate(kytestore_kitecache_bucket_rebuilds_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Rebuilds", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 15,
+      "title": "House Cleaner activity",
+      "type": "timeseries",
+      "description": "Scans started and confirmed name removals per second. Physical reclamation follows asynchronously.",
+      "gridPos": {"x": 0, "y": 44, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(kytestore_kitecache_cleaner_scans_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Scans", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_kitecache_cleaner_unlinked_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "Unlinks", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 16,
+      "title": "House Cleaner interruptions",
+      "type": "timeseries",
+      "description": "Failed cleanup attempts per minute by namespace and shard. A retry may revisit a previously scanned range.",
+      "gridPos": {"x": 12, "y": 44, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "60 * sum by (namespace_id,shard_id)(rate(kytestore_kitecache_cleaner_failures_total{job=\"kytestore-plugin\",kyte_plugin=\"kitecache\",instance=~\"${cache_host:regex}\",namespace_id=~\"${namespace:regex}\",shard_id=~\"${shard:regex}\",sdk_id=~\"${sdk:regex}\"}[$__rate_interval]))", "legendFormat": "NS {{namespace_id}} · shard {{shard_id}}", "instant": false, "range": true}
+      ]
+    }
+  ]
+}

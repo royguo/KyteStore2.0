@@ -1,20 +1,69 @@
 #include <cassert>
 
+#include "descriptor.h"
 #include "kytestore/kitecache/kitecache.h"
 #include "suites.h"
 
 namespace kytestore::kitecache::tests {
+static void ReaderBucketLimit() {
+  Sdk sdk;
+  KiteCache cache;
+  KiteCacheOptions o;
+  o.peer.advertise_ipv4 = 0x7f000001;
+  o.run_as_read_follower = true;
+  o.capacity_bytes = 1u << 20;
+  // The default covers 64 buckets per reader, including the exact boundary across multiple shards.
+  o.shard_count = 4;
+  o.shard_ids = {0, 3};
+  o.bucket_count = 128;
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_CLOSED);
+  o.bucket_count = 129;
+  const auto over = cache.Initialize(sdk, o);
+  assert(over.code == KYTESTORE_INVALID_ARGUMENT && over.message.find("65 buckets") != std::string::npos &&
+         over.message.find("follower.max_open_buckets=64") != std::string::npos);
+
+  o.shard_count = 3;
+  o.bucket_count = 10;
+  o.shard_ids = {2, 0};
+  o.follower.max_open_buckets = 6;
+  // Shard 0 owns four buckets, 1 and 2 own three each. Reject before any SDK access.
+  auto s = cache.Initialize(sdk, o);
+  assert(s.code == KYTESTORE_INVALID_ARGUMENT && s.message.find("7 buckets") != std::string::npos &&
+         s.message.find("follower.max_open_buckets=6") != std::string::npos);
+  assert(!cache.Info().sdk_id && !cache.DescriptorId().low);
+  o.follower.fallback_to_writer = true;
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_INVALID_ARGUMENT);
+  o.shard_ids = {1, 2};
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_CLOSED);
+  o.shard_ids = {2, 0};
+  o.follower.max_open_buckets = 7;
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_CLOSED);
+
+  // Count huge assignments without constructing their bucket lists. Writers ignore reader limits.
+  o.shard_count = 1;
+  o.shard_ids = {0};
+  o.bucket_count = UINT32_MAX;
+  s = cache.Initialize(sdk, o);
+  assert(s.code == KYTESTORE_INVALID_ARGUMENT && s.message.find("4294967295 buckets") != std::string::npos);
+  o.run_as_read_follower = false;
+  assert(cache.Initialize(sdk, o).code == KYTESTORE_CLOSED);
+}
+
 void EntryTests() {
+  ReaderBucketLimit();
   Sdk blob;
   KiteCache cache;
   KiteCacheOptions options;
   EvictionStats stats;
   stats.rounds = 73;
   assert(cache.GetEvictionStats(stats).code == KYTESTORE_CLOSED && stats.rounds == 73);
+  FollowerStats follower_stats;
+  follower_stats.views = 73;
+  assert(cache.GetFollowerStats(follower_stats).code == KYTESTORE_CLOSED && follower_stats.views == 73);
+  assert(!options.run_as_read_follower && !options.peer.read_only);
   ShardSnapshot state;
-  uint64_t revision = 7;
   assert(cache.LocalShard(state).code == KYTESTORE_CLOSED);
-  assert(cache.ReassignBuckets(0, "move", {{0, 0, 1}}, revision).code == KYTESTORE_CLOSED && revision == 7);
+
   assert(KiteCache::BucketForKey("", 0) == UINT32_MAX && KiteCache::BucketForKey("hello", 128) == 11);
   assert(KiteCache::BucketForKey(std::string_view("a\0b", 3), 128) != KiteCache::BucketForKey("a", 128));
   assert(options.recovery_policy == RecoveryPolicy::kBestEffort);
@@ -37,6 +86,7 @@ void EntryTests() {
   options.bucket_count = 1;
   assert(cache.Initialize(blob, options).code == KYTESTORE_INVALID_ARGUMENT);
   options.shard_count = UINT16_MAX;
+  options.shard_ids = {0};
   options.bucket_count = 0;
   assert(cache.Initialize(blob, options).code == KYTESTORE_INVALID_ARGUMENT);
   options.bucket_count = 1;
@@ -47,6 +97,22 @@ void EntryTests() {
   assert(cache.Initialize(blob, options).code == KYTESTORE_INVALID_ARGUMENT);
   options.peer.workers = 0;
   assert(cache.Initialize(blob, options).code == KYTESTORE_CLOSED);
+  for (bool follower : {false, true}) {
+    auto local = options;
+    local.run_as_read_follower = follower;
+    local.shard_ids.clear();
+    assert(cache.Initialize(blob, local).code == KYTESTORE_INVALID_ARGUMENT);
+    local.shard_ids = {0, UINT16_MAX};
+    assert(cache.Initialize(blob, local).code == KYTESTORE_INVALID_ARGUMENT);
+    local.shard_ids = {1, 0, 1};
+    assert(cache.Initialize(blob, local).code == KYTESTORE_INVALID_ARGUMENT);
+    local.shard_ids = {UINT16_MAX - 1, 0, 7};
+    assert(cache.Initialize(blob, local).code == KYTESTORE_CLOSED);
+    assert(local.shard_ids.front() == UINT16_MAX - 1);
+    TopologyScope scope{};
+    assert(Descriptor::Prepare(local, scope).ok());
+    assert(local.shard_ids == std::vector<uint16_t>({0, 7, UINT16_MAX - 1}) && bool(local.peer.read_only) == follower);
+  }
   options.recovery_policy = static_cast<RecoveryPolicy>(77);
   assert(cache.Initialize(blob, options).code == KYTESTORE_INVALID_ARGUMENT);
   options.recovery_policy = RecoveryPolicy::kCleanStart;
@@ -63,6 +129,27 @@ void EntryTests() {
   auto invalid = [&](const KiteCacheOptions& candidate) {
     assert(cache.Initialize(blob, candidate).code == KYTESTORE_INVALID_ARGUMENT && !cache.DescriptorId().low);
   };
+  {
+    KiteCacheOptions reader = options;
+    reader.run_as_read_follower = true;
+    auto& follower = reader.follower;
+    assert(follower.refresh_interval_ms == 1000 && follower.max_staleness_ms == 5000 &&
+           follower.max_open_buckets == 64 && !follower.fallback_to_writer);
+    invalid(reader);  // Follower mode implies read-only even when the caller did not set the peer flag.
+    reader.recovery_policy = RecoveryPolicy::kBestEffort;
+    follower.refresh_interval_ms = 0;
+    invalid(reader);
+    follower.refresh_interval_ms = follower.max_staleness_ms + 1;
+    invalid(reader);
+    follower.refresh_interval_ms = follower.max_staleness_ms;
+    follower.max_open_buckets = 0;
+    invalid(reader);
+    follower.max_open_buckets = 1;
+    follower.fallback_to_writer = true;
+    assert(cache.Initialize(blob, reader).code == KYTESTORE_CLOSED && !reader.peer.read_only);
+    TopologyScope scope{};
+    assert(Descriptor::Prepare(reader, scope).ok() && reader.peer.read_only);
+  }
   KiteCacheOptions local = options;
   for (auto field : {&EvictionOptions::interval_ms, &EvictionOptions::buckets_per_round,
                      &EvictionOptions::keys_per_batch, &EvictionOptions::low_watermark_percent}) {

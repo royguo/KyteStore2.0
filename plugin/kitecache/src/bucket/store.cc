@@ -58,6 +58,13 @@ BucketResources::BucketResources(uint64_t bytes, uint32_t compaction_threads)
   buffers = std::make_shared<engine::WriteBufferManager>(bytes / 2, blocks);
 }
 
+engine::BlockBasedTableOptions BucketStore::BlockTable(const BucketResources& shared) {
+  engine::BlockBasedTableOptions table;
+  table.block_cache = shared.blocks;
+  table.cache_index_and_filter_blocks = true;
+  return table;
+}
+
 Status BucketStore::Open(std::shared_ptr<engine::EventListener> listener, bool restored, const KiteCacheOptions& local,
                          const BucketResources* shared, bool verify_inputs) {
   auto ready = Prepare();
@@ -96,14 +103,11 @@ Status BucketStore::Open(std::shared_ptr<engine::EventListener> listener, bool r
     single = std::make_unique<BucketResources>(local.max_memory_bytes, local.compaction_threads);
     shared = single.get();
   }
-  const auto& cache = shared->blocks;
   // Backpressure comes from the per-CF buffer limit. Waiting here for all pinned MemTables to be freed
   // can deadlock a policy promotion while its data iterator still owns the row being returned.
   options_.max_write_buffer_number = 2;
   options_.write_buffer_manager = shared->buffers;
-  engine::BlockBasedTableOptions table;
-  table.block_cache = cache;
-  table.cache_index_and_filter_blocks = true;
+  auto table = BlockTable(*shared);
   options_.table_factory.reset(engine::NewBlockBasedTableFactory(table));
   engine::ColumnFamilyOptions data(options_);
   data.compaction_filter_factory = MakeTtlFilterFactory(clock_);
@@ -115,7 +119,7 @@ Status BucketStore::Open(std::shared_ptr<engine::EventListener> listener, bool r
   // Limit relocation of still-live values on overlapping L0 compactions. Revisit old files with heavy garbage.
   data.blob_garbage_collection_age_cutoff = 0.10;
   data.blob_garbage_collection_force_threshold = 0.75;
-  data.blob_cache = cache;
+  data.blob_cache = shared->blocks;
 
   // Policy has exact K/ point lookups and small ordered records. Keep these inline even at a one-byte threshold.
   engine::ColumnFamilyOptions policy(options_);
@@ -230,10 +234,13 @@ Status BucketStore::Seek(std::string_view key, uint64_t& deadline) {
     auto s = cursor_->status();
     return s.ok() ? Status{KYTESTORE_NOT_FOUND} : EngineStatus(s);
   }
-  auto row = cursor_->key().ToStringView();
+  return Match(cursor_->key().ToStringView(), target, key.size(), deadline);
+}
+
+Status BucketStore::Match(std::string_view row, std::string_view target, size_t key_size, uint64_t& deadline) const {
   if (!row.starts_with(target)) return {KYTESTORE_NOT_FOUND};
   uint32_t length;
-  if (!BucketKey::Parse(row, length, deadline) || length != key.size() ||
+  if (!BucketKey::Parse(row, length, deadline) || length != key_size ||
       row.size() != target.size() + (deadline ? 12 : 4))
     return {KYTESTORE_CORRUPTION, "invalid cache key footer"};
   if (deadline && clock_() >= deadline) return {KYTESTORE_NOT_FOUND};

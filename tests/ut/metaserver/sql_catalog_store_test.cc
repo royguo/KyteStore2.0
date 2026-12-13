@@ -218,14 +218,14 @@ static void LeaseHeadBatches(SqlMetadataStore& store, const Call& call, Records&
   const std::array keys{first, gap, last, tail};
   const LeaseHeadRecord original{"left", 7, {7, (uint64_t{1} << 48) | 9}}, next{"right", 5, original.head};
   auto seed = [&](Transaction& tx) -> Status {
-    tx.PrefetchLeaseHeads(keys);
+    tx.PrefetchLeaseRows(keys);
     for (const auto& key : keys) assert(!tx.Find(key));
-    tx.SaveLeaseHeads({{first, original}, {last, original}}, {});
+    tx.SaveLeaseRows({{first, original}, {last, original}}, {});
     return {};
   };
   assert(store.Run(call, true, seed).ok());
   auto load = [&](Transaction& tx) -> Status {
-    tx.PrefetchLeaseHeads(keys);
+    tx.PrefetchLeaseRows(keys);
     assert(tx.Get<LeaseHeadRecord>(first)->fence == 7 && !tx.Find(gap));
     assert(tx.Get<LeaseHeadRecord>(last)->parent == "left" && !tx.Find(tail));
     return {};
@@ -237,18 +237,18 @@ static void LeaseHeadBatches(SqlMetadataStore& store, const Call& call, Records&
   db.fault = Fault::None;
   // Simulate a concurrent insert in the middle of a batch. Roll back even the free prefix.
   auto collide = [&](Transaction& tx) -> Status {
-    tx.SaveLeaseHeads({{gap, next}, {last, next}}, {});
+    tx.SaveLeaseRows({{gap, next}, {last, next}}, {});
     return {};
   };
   assert(store.Run(call, true, collide).code == KYTESTORE_BUSY);
   auto transfer = [&](Transaction& tx) -> Status {
     assert(load(tx).ok());
-    tx.SaveLeaseHeads({{gap, next}}, {{first, next}});
+    tx.SaveLeaseRows({{gap, next}}, {{first, next}});
     return {};
   };
   assert(store.Run(call, true, transfer).ok());
   auto verify = [&](Transaction& tx) -> Status {
-    tx.PrefetchLeaseHeads(keys);
+    tx.PrefetchLeaseRows(keys);
     assert(tx.Get<LeaseHeadRecord>(first)->parent == "right");
     assert(tx.Get<LeaseHeadRecord>(gap)->head.low == original.head.low);
     assert(tx.Get<LeaseHeadRecord>(last)->parent == "left" && !tx.Find(tail));

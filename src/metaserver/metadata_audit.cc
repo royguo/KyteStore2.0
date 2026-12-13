@@ -67,7 +67,7 @@ void MetadataRemovalLog::Write(const Call& call, bool collection) const noexcept
       "sequence",       "session",       "blob",      "name",           "alias",       "owner_blob", "group",
       "mapping",        "physical",      "operation", "work",           "ready",       "disk",       "reclaim",
       "session_expiry", "removal_lease", "gc_due",    "gc_member",      "gc_state",    "detached",   "inventory",
-      "creation_key",   "offline_scan",  "namespace", "namespace_name", "named_lease", "lease_head"};
+      "creation_key",   "offline_scan",  "namespace", "namespace_name", "named_lease", "lease_head", "lease_renewal"};
   static_assert(names.size() == size_t(Table::Last) + 1);
   // Hex preserves arbitrary key bytes. Bound each fragment so the common logger can fit even a maximum-length name.
   constexpr char hex[] = "0123456789abcdef";

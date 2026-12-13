@@ -23,12 +23,12 @@ static IOStatus ReadRange(const NativeFile& file, uint64_t offset, size_t length
     // A stale source can disappear while the SDK refreshes placement. Confirm a hard loss once
     // on the refreshed map. Any inconclusive failure preserves the DB for retry.
     for (unsigned attempt = 0;; ++attempt) {
-      const auto s = file.reader.PRead(offset + done, scratch + done, part, read);
+      const auto s = file.reader->PRead(offset + done, scratch + done, part, read);
       if (s.ok() && read == part) break;
       if (!s.ok() && !ConfirmedFileLoss(s)) return FileStatus(s);
       if (attempt) {
         std::lock_guard lock(file.pins->mutex);
-        if (!file.pins->failed.length) file.pins->failed = {file.id, offset + done, part};
+        if (!file.pins->failed.length) file.pins->failed = {file.ref.id, offset + done, part};
         return IOStatus::Corruption("lost or truncated immutable KiteCache input");
       }
     }
@@ -77,6 +77,8 @@ IOStatus BlobFileSystem::NewRandomAccessFile(const std::string& path, const File
   if (!Native(path)) return target()->NewRandomAccessFile(path, opts, out, dbg);
   auto file = Find(NameOf(path));
   if (!file) return IOStatus::PathNotFound(path);
+  auto s = OpenReader(*file);
+  if (!s.ok()) return FileStatus(s);
   *out = std::make_unique<RandomFile>(std::move(file));
   return IOStatus::OK();
 }
@@ -86,6 +88,8 @@ IOStatus BlobFileSystem::NewSequentialFile(const std::string& path, const FileOp
   if (!Native(path)) return target()->NewSequentialFile(path, opts, out, dbg);
   auto file = Find(NameOf(path));
   if (!file) return IOStatus::PathNotFound(path);
+  auto s = OpenReader(*file);
+  if (!s.ok()) return FileStatus(s);
   *out = std::make_unique<SequentialFile>(std::move(file));
   return IOStatus::OK();
 }

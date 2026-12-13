@@ -32,7 +32,7 @@ def exercise_usage(start, new_namespace):
         assert client.ask("ns-usage") == ("ns-usage", 0, baseline[2] + snapshot[3], baseline[3] + snapshot[4])
         client.crash()
         client = member(ns, n + 1, threshold=threshold)
-        state(client, 0, 0, (0,))
+        state(client, 0, (0,))
         assert client.ask("usage 0") == snapshot
         assert client.ask("put k 77") == ok
         assert client.ask("usage 0") == ("usage", 0, 3, *snapshot[3:])
@@ -60,10 +60,10 @@ def exercise_usage(start, new_namespace):
 
     # An uneven split gives one remainder byte to bucket zero. Both writers can query both IDs.
     ns = new_namespace()
-    left = member(ns, 15, 2, 2)
-    right = member(ns, 15, 2, 2)
-    state(left, 0, 0, (0,), (0, (0, 1)))
-    state(right, 1, 0, (1,))
+    left = member(ns, 15, 2, 2, ids=[0])
+    right = member(ns, 15, 2, 2, ids=[1])
+    state(left, 0, (0,))
+    state(right, 1, (1,))
     assert left.ask(f"put {key_for(0, 2)} 99") == ok
     assert right.ask(f"put {key_for(1, 2)} 99") == ("status", 25)
     assert right.ask(f"put {key_for(1, 2)} 9") == ok
@@ -72,13 +72,14 @@ def exercise_usage(start, new_namespace):
         usage = owner.ask(f"usage {bucket}")
         assert usage[:3] == ("usage", 0, size) and usage[3] > size, usage
         wait_for(peer, f"usage {bucket}", lambda v: v == usage)
-    assert right.ask("move 0 take 0 0 1") == ("move", 0, 1)
-    state(right, 1, 1, (0, 1), (0, (1,)))
-    wait_for(left, "usage 0", lambda v: v[:3] == ("usage", 0, 8))
+    left.close()
+    wait_for(right, "usage 0", lambda v: v[1] == 11)
+    left = member(ns, 15, 2, 2, ids=[0])
+    wait_for(right, "usage 0", lambda v: v[:3] == ("usage", 0, 8))
     assert right.ask("usage 1")[2] == 7
     left.close()
     right.close()
-    print("PASS exact remainder allocation, cross-writer usage queries and recovery on bucket reassignment", flush=True)
+    print("PASS exact remainder allocation, cross-writer usage queries and recovery on fixed writer restart", flush=True)
 
 
 def exercise_large_files(start, new_namespace):
@@ -105,12 +106,23 @@ def exercise_large_files(start, new_namespace):
         if not copies:
             assert published[4] < 2 * published[3], published
         owner.close()
+        # Verify a writerless secondary against both 16 MiB inline values and BlobDB references.
+        reader = start(**opts, role="follower")
+        assert reader.line()[0] == "open"
+        wait_for(reader, "follower", lambda v: v[1] == 1)
+        assert reader.ask(f"bulk-get k0 {size}") == ("bulk", 0, 1)
         owner = start(**opts)
         assert owner.line()[0] == "open"
-        state(owner, 0, 0, (0,))
+        state(owner, 0, (0,))
         assert owner.ask("usage 0") == published
         for key in ("k0", "k4", "k8", "k9"):
             reply = owner.ask(f"bulk-get {key} {size}")
             assert reply == ("bulk", 0, 1), (threshold, key, reply)
+        assert owner.ask("del k0") == owner.ask("flush") == ("status", 0)
+        wait_for(reader, "exist k0", lambda v: v == ("exist", 0, 0))
+        assert reader.ask(f"bulk-get k9 {size}") == ("bulk", 0, 1)
+        assert reader.ask("peer-calls") == ("calls", 0)
+        reader.close()
         owner.close()
-        print(f"PASS 160 MiB automatic flush and cold reopen copies={copies or 1} threshold={threshold} bytes={published[2:]}", flush=True)
+        print(f"PASS 160 MiB automatic flush, cold reopen and secondary refresh copies={copies or 1} "
+              f"threshold={threshold} bytes={published[2:]}", flush=True)

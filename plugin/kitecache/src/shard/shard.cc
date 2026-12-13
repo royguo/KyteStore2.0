@@ -2,29 +2,49 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
 #include <optional>
 
+#include "follower/view.h"
+
 namespace kytestore::kitecache {
-Shard::Shard(const Sdk& sdk, const PeerConnection& peer, const PluginTopology& topology,
-             const KiteCacheOptions& options, std::string identity)
+Shard::Shard(const Sdk& sdk, const PeerConnection& peer, KiteCacheOptions options, std::string identity)
     : sdk_(sdk),
       peer_(peer),
-      topology_(topology),
-      options_(options),
+      roles_(std::exchange(options.shard_ids, {})),
+      options_(std::move(options)),
       identity_(std::move(identity)),
-      assignments_(sdk, ResolveNamespaceId(options.namespace_id), "kitecache-buckets/" + identity_),
-      ownership_(sdk, peer, options, identity_),
-      cleaner_(options.house_cleaner),
-      eviction_(options.eviction) {}
+      ownership_(sdk, peer, options_, identity_),
+      turns_(options_.shard_count),
+      cleaner_(options_.house_cleaner),
+      eviction_(options_.eviction, metrics_) {}
 
 Status Shard::Start(PeerInfo self) {
   self_ = self;
-  if (!options_.peer.read_only)
-    resources_ = std::make_unique<BucketResources>(options_.max_memory_bytes, options_.compaction_threads);
-  auto s = Reconcile(true);
-  if (!s.ok() && (options_.recovery_policy == RecoveryPolicy::kCleanStart || s.code != KYTESTORE_BUSY)) return s;
-  if (!options_.peer.read_only || options_.shard_count > 1) worker_ = std::thread(&Shard::Maintain, this);
+  for (auto& turn : turns_) turn.store(self.sdk_id, std::memory_order_relaxed);
+  metrics_.Identify(ResolveNamespaceId(options_.namespace_id), self.sdk_id, self.shard_id);
+  resources_ = std::make_unique<BucketResources>(options_.max_memory_bytes, options_.compaction_threads);
+  if (options_.run_as_read_follower) {
+    // Readers inspect published heads only. They never bind slots or acquire writer grants.
+    std::vector<uint32_t> buckets;
+    for (auto role : roles_) {
+      const auto stripe = Plan::Stripe(role, options_.shard_count, options_.bucket_count);
+      buckets.insert(buckets.end(), stripe.begin(), stripe.end());
+    }
+    follower_ = std::make_unique<Follower>(
+        options_.follower, std::move(buckets), metrics_,
+        [this](const auto& ids, auto& heads) { return ownership_.Inspect(ids, heads); },
+        [this](uint32_t id, BlobId head, std::shared_ptr<Follower::View>& out) {
+          auto view = std::make_shared<PublishedView>(sdk_, options_, identity_, id, *resources_);
+          auto status = view->Open(head);
+          if (status.ok()) out = std::move(view);
+          return status;
+        },
+        Ownership::Now);
+  }
+  auto s = follower_ ? RefreshRoutes() : Activate(options_.recovery_policy == RecoveryPolicy::kCleanStart);
+  if (!s.ok()) return s;
+  worker_ = std::thread(&Shard::Maintain, this);
+  metrics_.Log(Metrics::Event::kStarted);
   return {};
 }
 
@@ -39,101 +59,71 @@ void Shard::Stop() {
   Wake();
   if (worker_.joinable()) worker_.join();
   std::lock_guard lock(control_);
-  Retire(true);
+  Retire();
+  if (self_.sdk_id) metrics_.Log(Metrics::Event::kStopped);
+}
+
+Status Shard::Describe(std::string& out) const {
+  Metrics::Gauges gauges;
+  {
+    std::shared_lock lock(gate_);
+    for (const auto& [shard, ids] : installed_) {
+      if (!ownership_.LiveShard(shard)) continue;
+      gauges.active_writer = true;
+      gauges.owned_buckets += ids.size();
+    }
+  }
+  if (follower_) {
+    const auto stats = Following();
+    gauges.follower = true;
+    gauges.follower_views = stats.views;
+    gauges.oldest_check_age_ms = stats.oldest_check_age_ms;
+  }
+  return metrics_.Render(gauges, Stats(), CleaningStats(), out);
 }
 
 Status Shard::Snapshot(ShardSnapshot& result) const try {
   std::shared_lock lock(gate_);
-  ShardSnapshot next{self_.sdk_id, self_.shard_id, routes_.Revision(), 0, {}};
-  if (active_ && ownership_.Live()) {
-    next.buckets = installed_;
-    if (ownership_.Live())
-      next.fence = ownership_.Grant().fence;
-    else
-      next.buckets.clear();
+  ShardSnapshot next;
+  next.sdk_id = self_.sdk_id;
+  next.shard_id = self_.shard_id;
+  next.shard_ids = roles_;
+  for (const auto& [role, ids] : installed_) {
+    if (!ownership_.LiveShard(role)) continue;
+    next.grants.push_back({role, ownership_.Fence(role)});
+    next.buckets.insert(next.buckets.end(), ids.begin(), ids.end());
   }
+  std::sort(next.buckets.begin(), next.buckets.end());
+  if (!next.grants.empty()) next.fence = next.grants.front().fence;
   result = std::move(next);
   return {};
 } catch (const std::bad_alloc&) {
   return {KYTESTORE_OUT_OF_MEMORY};
 }
 
-Status Shard::Move(uint64_t expected, std::string_view id, const std::vector<BucketMove>& changes, uint64_t& revision) {
-  auto s = Plan::Move(options_, assignments_, expected, id, changes, revision);
-  if (s.ok()) {
-    stale_ = true;
-    Wake();
-  }
-  return s;
-}
-
-Status Shard::Observe(Target& next) const {
-  if (options_.shard_count == 1) {
-    if (options_.peer.read_only) return {};
-    uint64_t owner = 0;
-    auto s = peer_.CachedWriter(0, owner);
-    if (s.code == KYTESTORE_NOT_FOUND) return {};
-    if (!s.ok()) return s;
-    next.elected = owner == self_.sdk_id;
-    if (next.elected)
-      for (uint32_t i = 0; i < options_.bucket_count; ++i) next.ids.push_back(i);
-    return {};
-  }
-  auto s = next.plan.Load(options_, assignments_);
+Status Shard::RefreshRoutes() {
+  TopologySnapshot members;
+  auto s = peer_.CachedTopology(members);
   if (!s.ok()) return s;
-  std::vector<uint64_t> writers(options_.shard_count);
-  if (options_.peer.read_only) {
-    // A reader only needs routing hints. Reuse the peer snapshot without another RS round trip.
-    s = peer_.CachedWriters(0, writers.data(), writers.size());
-    if (!s.ok()) return s;
-  } else {
-    // A writer needs a fresh, single snapshot before admitting a new grant after recovery.
-    TopologySnapshot members;
-    s = topology_.List(members);
-    if (!s.ok()) return s;
-    for (size_t i = 0; i < writers.size(); ++i) {
-      if (const auto* member = members.Writer(static_cast<uint16_t>(i))) writers[i] = member->sdk_id;
-    }
-    next.elected = writers[self_.shard_id] == self_.sdk_id;
-  }
-  next.plan.Place(writers);
-  if (next.elected) next.ids = next.plan.Select(options_, self_.shard_id);
+  const auto* self = members.Find(self_.sdk_id);
+  if (!self || bool(self->read_only) != options_.run_as_read_follower || members.Shards(self_.sdk_id) != roles_)
+    return {KYTESTORE_CLOSED};
+  Plan next;
+  next.Install(members, options_.shard_count);
+  std::unique_lock lock(gate_);
+  routes_ = std::move(next);
   return {};
 }
 
-Status Shard::Reconcile(bool initial) {
-  if (active_ && !ownership_.Live()) Retire(false);
-  // A single role has no alternative assignment. Renewal already checks its election.
-  if (active_ && options_.shard_count == 1) return {};
-  Target next;
-  auto s = Observe(next);
-  if (!s.ok()) {
-    pending_valid_ = false;
-    return s;
+Status Shard::Activate(bool clean) {
+  Ownership::Holdings holdings;
+  std::vector<uint32_t> ids;
+  for (auto role : roles_) {
+    auto& stripe = holdings[role];
+    stripe = Plan::Stripe(role, options_.shard_count, options_.bucket_count);
+    ids.insert(ids.end(), stripe.begin(), stripe.end());
   }
-  if (next.plan.Revision() < routes_.Revision()) return {KYTESTORE_CONFLICT};
-  if (active_ && next.elected && installed_ != next.ids) {
-    // Membership is normally stable. Ignore a single transient observation while MS still guards all
-    // existing slots. A prospective writer cannot bind any of those slots during this grace period.
-    if (!pending_valid_ || pending_ != next.ids) {
-      pending_ = std::move(next.ids);
-      pending_valid_ = true;
-      return {};
-    }
-  }
-  pending_valid_ = false;
-  if (active_ && (!next.elected || installed_ != next.ids)) Retire(true);
-  if (active_ || !next.elected) {
-    std::unique_lock lock(gate_);
-    routes_ = std::move(next.plan);
-    if (initial && options_.recovery_policy == RecoveryPolicy::kCleanStart && !active_) return {KYTESTORE_BUSY};
-    return {};
-  }
-  return Activate(next, initial && options_.recovery_policy == RecoveryPolicy::kCleanStart);
-}
-
-Status Shard::Activate(Target& next, bool clean) {
-  auto s = ownership_.Acquire(self_, next.ids);
+  auto s = ownership_.Acquire(self_.sdk_id, holdings);
   if (!s.ok()) return s;
   struct Rollback {
     Ownership& lease;        // Releases even partially restored sets on every failure or exception.
@@ -144,21 +134,20 @@ Status Shard::Activate(Target& next, bool clean) {
   } rollback{ownership_};
   Buckets ready;
   std::vector<Bucket*> rotation;
-  rotation.reserve(next.ids.size());
+  rotation.reserve(ids.size());
   // One ordered page can rule out many empty buckets. Never unlink at the descriptor scope.
   // Each purge is restricted to a bound, unpublished bucket, including slots with no local DB.
   std::optional<BlobListPage> initial;
-  if (next.ids.size() > 1 &&
-      std::any_of(next.ids.begin(), next.ids.end(), [&](uint32_t id) { return !ownership_.Head(id).low; })) {
+  if (ids.size() > 1 && std::any_of(ids.begin(), ids.end(), [&](uint32_t id) { return !ownership_.Head(id).low; })) {
     s = sdk_.ListBlobs(RemoteFiles::RootPrefix(identity_), {}, options_.house_cleaner.page_size, initial.emplace(),
                        ResolveNamespaceId(options_.namespace_id));
     if (!s.ok()) return s;
   }
-  for (auto id : next.ids) {
-    if (!ownership_.Live() || stopping_) return {KYTESTORE_CONFLICT};
-    auto b = std::make_unique<Bucket>(sdk_, options_, identity_, id, ownership_, *resources_);
+  for (auto id : ids) {
+    if (!ownership_.Live(id) || stopping_) return {KYTESTORE_CONFLICT};
+    auto b = std::make_unique<Bucket>(sdk_, options_, identity_, id, ownership_, *resources_, metrics_);
     if (!ownership_.Head(id).low) {
-      s = b->Takeover(cleaner_, stopping_, initial ? &*initial : nullptr);
+      s = b->RecoverOrphans(cleaner_, stopping_, initial ? &*initial : nullptr);
       if (!s.ok()) return s;
     }
     if (clean || ownership_.Head(id).low || options_.bucket_count == 1) {
@@ -168,58 +157,54 @@ Status Shard::Activate(Target& next, bool clean) {
     rotation.push_back(b.get());
     ready.emplace(id, std::move(b));
   }
-  // Recovery can span several refresh periods. Discard a superseded target before admitting a caller.
-  if (options_.shard_count > 1) {
-    Target latest;
-    s = Observe(latest);
-    if (!s.ok()) return s;
-    if (!latest.elected || latest.ids != next.ids || latest.plan.Revision() < next.plan.Revision())
-      return {KYTESTORE_BUSY};
-    next.plan = std::move(latest.plan);
-  }
+  // Recheck the registration after potentially slow restoration. No partial set may serve.
+  if (auto status = RefreshRoutes(); !status.ok()) return status;
   std::unique_lock lock(gate_);
-  if (stopping_ || !ownership_.Live()) return {KYTESTORE_CONFLICT};
+  if (stopping_ || !ownership_.AllLive()) return {KYTESTORE_CONFLICT};
   cleaner_.Start(HouseCleaner::Clock::now());
   eviction_.Start(std::move(rotation));
-  routes_ = std::move(next.plan);
-  installed_ = std::move(next.ids);
+  installed_ = std::move(holdings);
+  live_grants_ = installed_.size();
   buckets_.swap(ready);
   active_ = true;
   rollback.committed = true;
+  for (size_t i = 0; i < live_grants_; ++i) metrics_.Acquired();
   return {};
 }
 
-void Shard::Retire(bool drain) {
+void Shard::Retire() {
   if (!active_) return;
   Buckets old;
   eviction_.Cancel();  // Wake queued Puts before waiting on their shared gate.
   {
-    // Drain in-flight calls before the last barrier. New calls see BUSY throughout the transfer.
+    // Drain in-flight calls before the last barrier. New calls fail during shutdown.
     std::unique_lock lock(gate_);
     active_ = false;
     installed_.clear();
     old.swap(buckets_);
   }
   eviction_.Stop();  // Drain all logical deletions before the last explicit barrier.
-  if (drain && ownership_.Live()) {
-    auto s = Publish(old, true);
-    if (!s.ok()) std::fprintf(stderr, "kitecache drain shard=%u status=%d\n", self_.shard_id, s.code);
-    for (auto& [id, b] : old) b->Drain(cleaner_);
-  }
-  old.clear();  // Join RocksDB flush and compaction jobs before releasing the grant or installing its successor.
+  auto s = Publish(old, true);
+  if (!s.ok()) metrics_.Log(Metrics::Event::kPublishFailed, s.code);
+  for (auto& [id, b] : old)
+    if (ownership_.Live(id)) b->Drain(cleaner_);
+  old.clear();  // Join RocksDB flush and compaction jobs before releasing the grants.
   cleaner_.Retire();
+  metrics_.Log(Metrics::Event::kGrantReleased);
   ownership_.Release();
 }
 
-Status Shard::Publish(Buckets& buckets, bool manual) {
+Status Shard::Publish(Buckets& buckets, bool manual, bool periodic) {
   // A damaged bucket must not starve later buckets of their publication or recovery pass.
   Status first;
   for (auto& [id, b] : buckets) {
-    if (!ownership_.Live()) return first.ok() ? Status{KYTESTORE_CONFLICT} : first;
-    auto s = b->Flush(manual);
+    if (!ownership_.Live(id)) continue;
+    auto s = b->Flush(manual, periodic);
     if (!s.ok() && first.ok()) first = std::move(s);
   }
-  return !first.ok() || ownership_.Live() ? first : Status{KYTESTORE_CONFLICT};
+  // A manual barrier represents the whole requested set. Still publish every healthy shard.
+  if (manual && first.ok() && !ownership_.AllLive()) return {KYTESTORE_CONFLICT};
+  return first;
 }
 
 Status Shard::Flush() {
@@ -233,9 +218,13 @@ Status Shard::Flush() {
 
 void Shard::Maintain() {
   const auto stable = std::chrono::milliseconds(ownership_.RenewalPeriodMs());
-  const auto tick = std::min(std::chrono::milliseconds(250), stable);
-  auto earliest = std::chrono::steady_clock::now() + tick;
-  auto due = earliest;
+  using Millis = std::chrono::milliseconds;
+  const auto interval = Millis(follower_ ? options_.follower.refresh_interval_ms : options_.publish_interval_ms);
+  const auto route_tick = std::min(Millis(250), stable);
+  const auto tick = interval.count() ? std::min(route_tick, interval) : route_tick;
+  auto next_io = std::chrono::steady_clock::now() + (follower_ ? Millis(0) : interval);
+  if (follower_) Wake();  // First publication check also runs on the worker, never on Initialize or a reader.
+  auto due = std::chrono::steady_clock::now() + route_tick;
   while (!stopping_) {
     {
       std::unique_lock lock(wake_mutex_);
@@ -246,24 +235,32 @@ void Shard::Maintain() {
     if (stopping_) return;
     try {
       const auto now = std::chrono::steady_clock::now();
-      // Route rejections only set a hint. Even sustained peer traffic cannot force an RS query per call.
-      if (now >= due || (stale_ && now >= earliest) || (active_ && !ownership_.Live())) {
-        stale_ = false;
-        earliest = now + tick;
-        auto s = Reconcile(false);
-        if (!s.ok() && s.code != KYTESTORE_BUSY && s.code != KYTESTORE_CLOSED && s.code != KYTESTORE_UNAVAILABLE)
-          std::fprintf(stderr, "kitecache acquire shard=%u status=%d %s\n", self_.shard_id, s.code, s.message.c_str());
-        // Stable writers, readers and standbys check the map once per renewal period. Verify a
-        // changed set sooner and retry outstanding transfers without waiting an entire period.
-        due = now + (s.ok() && !pending_valid_ ? stable : tick);
+      if (now >= due) {
+        due = now + route_tick;
+        // Membership can change the forwarding targets only. Never acquire a grant from this loop.
+        auto s = RefreshRoutes();
+        if (!s.ok() && s.code != KYTESTORE_CLOSED && s.code != KYTESTORE_UNAVAILABLE)
+          metrics_.Log(Metrics::Event::kMaintenanceFailed, s.code);
       }
-      if (active_ && ownership_.Live()) {
-        auto s = Publish(buckets_, false);
-        if (!s.ok()) std::fprintf(stderr, "kitecache native flush shard=%u status=%d\n", self_.shard_id, s.code);
+      const bool periodic = interval.count() && now >= next_io;
+      if (periodic) next_io = now + interval;
+      if (follower_ && periodic) follower_->Refresh(stopping_);
+      if (active_ && live_grants_) {
+        const size_t live = std::count_if(installed_.begin(), installed_.end(),
+                                          [&](const auto& entry) { return ownership_.LiveShard(entry.first); });
+        while (live_grants_ > live) {
+          --live_grants_;
+          metrics_.Lost();
+        }
+        if (!live_grants_) continue;
+        auto s = Publish(buckets_, false, periodic);
+        if (!s.ok()) metrics_.Log(Metrics::Event::kPublishFailed, s.code);
+        const auto failures = CleaningStats().failures;
         cleaner_.Round(buckets_, ownership_, stopping_);
+        if (CleaningStats().failures != failures) metrics_.Log(Metrics::Event::kCleanupFailed);
       }
-    } catch (const std::exception& e) {
-      std::fprintf(stderr, "kitecache shard=%u %s\n", self_.shard_id, e.what());
+    } catch (const std::exception&) {
+      metrics_.Log(Metrics::Event::kMaintenanceFailed, KYTESTORE_UNAVAILABLE);
     }
   }
 }

@@ -15,13 +15,16 @@ static void RoundTrip() {
   for (auto op : {Operation::Get, Operation::Exist, Operation::Put, Operation::Delete, Operation::Touch}) {
     const auto ttl = op == Operation::Touch || op == Operation::Put ? UINT64_MAX : 0;
     Request original{op, key, op == Operation::Put ? std::string_view(value) : std::string_view{}, ttl};
-    Forwarded call{65534, KiteCache::BucketForKey(key, o.bucket_count), UINT64_MAX, original};
+    Forwarded call{65534, KiteCache::BucketForKey(key, o.bucket_count), original};
     std::string bytes;
     assert(call.Encode(o, bytes).ok());
-    assert(bytes.size() == 37 + key.size() + original.value.size());
+    assert(bytes.size() == 30 + key.size() + original.value.size());
     Forwarded decoded{};
     assert(Forwarded::Decode(o, bytes, decoded).ok());
-    assert(decoded.bucket == call.bucket && decoded.source_shard == 65534 && decoded.revision == UINT64_MAX);
+    assert(decoded.bucket == call.bucket && decoded.source_shard == 65534);
+    assert(!call.age && decoded.age == 1);
+    std::string again("untouched");
+    assert(decoded.Encode(o, again).code == KYTESTORE_PROTOCOL_ERROR && again == "untouched");
     const auto& body = decoded.request;
     assert(body.op == op && body.key == key && body.value == original.value && body.ttl_ms == ttl);
     // No truncated prefix can be accepted, including a cut within a binary value.
@@ -36,14 +39,14 @@ static void RoundTrip() {
   o.namespace_id = 0;
   o.bucket_count = 2;
   o.shard_count = 2;
-  Forwarded empty{1, KiteCache::BucketForKey("", 2), 0, {Operation::Put, ""}};
+  Forwarded empty{1, KiteCache::BucketForKey("", 2), {Operation::Put, ""}};
   std::string bytes("unchanged");
-  for (auto limit : {1u, 36u}) {
+  for (auto limit : {1u, 28u, 29u}) {
     o.peer.max_message_bytes = limit;
     assert(empty.Encode(o, bytes).code == KYTESTORE_REQUEST_TOO_LARGE && bytes == "unchanged");
   }
-  o.peer.max_message_bytes = 37;
-  assert(empty.Encode(o, bytes).ok() && bytes.size() == 37);
+  o.peer.max_message_bytes = 30;
+  assert(empty.Encode(o, bytes).ok() && bytes.size() == 30);
   o.namespace_id = 1;
   Forwarded decoded{};
   assert(Forwarded::Decode(o, bytes, decoded).ok());
@@ -59,7 +62,7 @@ static void RejectInvalid() {
   o.namespace_id = 3;
   o.bucket_count = 8;
   o.shard_count = 2;
-  Forwarded call{1, KiteCache::BucketForKey("hello", 8), 29, {Operation::Put, "hello", "v", 1}};
+  Forwarded call{1, KiteCache::BucketForKey("hello", 8), {Operation::Put, "hello", "v", 1}};
   std::string bytes;
   assert(call.Encode(o, bytes).ok());
   const auto reject = [&](size_t index, unsigned char replacement) {
@@ -72,12 +75,15 @@ static void RejectInvalid() {
   reject(4, 0);
   reject(4, 6);
   reject(4, static_cast<uint8_t>(Operation::Touch));  // Unexpected value.
-  reject(6, 4);                                       // Namespace mismatch.
-  reject(8, 2);                                       // Source shard outside the instance.
-  reject(12, 8);                                      // Bucket out of range.
-  reject(12, call.bucket ^ 1);                        // In range, but does not hash to this key.
-  reject(29, 255);                                    // Key length exceeds body.
-  reject(33, 255);                                    // Value length exceeds remaining bytes.
+  reject(5, 0);                                       // A network request must have used exactly one hop.
+  reject(5, 2);
+  reject(5, 255);
+  reject(7, 4);                 // Namespace mismatch.
+  reject(9, 2);                 // Source shard outside the instance.
+  reject(13, 8);                // Bucket out of range.
+  reject(13, call.bucket ^ 1);  // In range, but does not hash to this key.
+  reject(22, 255);              // Key length exceeds body.
+  reject(26, 255);              // Value length exceeds remaining bytes.
   for (auto op : {Operation::Get, Operation::Delete, Operation::Exist}) {
     call.request = {op, "hello", {}, 1};
     assert(call.Encode(o, bytes).ok());

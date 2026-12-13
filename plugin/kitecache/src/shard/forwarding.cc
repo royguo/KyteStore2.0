@@ -3,22 +3,21 @@
 #include "shard/wire.h"
 
 namespace kytestore::kitecache {
-static constexpr std::string_view kPeerUsage = "KCU1";  // Big-endian bucket ID, reply is three uint64 byte counts.
+static constexpr std::string_view kPeerUsage =
+    "KCU2";  // Age and big-endian bucket ID, reply is three uint64 byte counts.
 
 Status Shard::BucketOwner(uint32_t bucket, uint64_t& sdk_id) const {
   if (bucket >= options_.bucket_count) return {KYTESTORE_OUT_OF_RANGE};
-  uint16_t route;
-  {
-    std::shared_lock lock(gate_);
-    route = routes_.Route(bucket, options_.shard_count);
-  }
-  return ResolveWriter(route, sdk_id);
-}
-
-Status Shard::ResolveWriter(uint16_t route, uint64_t& sdk_id) const {
-  auto s = peer_.CachedWriter(route, sdk_id);
-  // A vacant writer is a routing failure. Only the owner's KV reply may report a missing key.
-  return s.code == KYTESTORE_NOT_FOUND ? Status{KYTESTORE_UNAVAILABLE} : s;
+  std::shared_lock lock(gate_);
+  if (stopping_ || !routes_.Ready()) return {KYTESTORE_UNAVAILABLE};
+  const auto role = static_cast<uint16_t>(bucket % options_.shard_count);
+  uint64_t owner = 0;
+  // The peer watcher can learn a new writer before this SDK installs its forwarding table.
+  // A route hint is usable only when both local views agree, including after a restart.
+  if (!peer_.CachedWriter(role, owner).ok() || owner != routes_.Writer(role)) return {KYTESTORE_UNAVAILABLE};
+  if (owner == self_.sdk_id && (!active_ || !ownership_.Live(bucket))) return {KYTESTORE_UNAVAILABLE};
+  sdk_id = owner;
+  return {};
 }
 
 Status Shard::LocalUsage(uint32_t bucket, BucketUsage& result) const {
@@ -38,6 +37,7 @@ Status Shard::Usage(uint32_t bucket, BucketUsage& result) const try {
   if (!s.ok()) return s;
   if (owner == self_.sdk_id) return {KYTESTORE_BUSY};
   std::string request(kPeerUsage), reply;
+  request.push_back(1);  // One hop. Usage is always evaluated by the local writer.
   encoding::Append(request, bucket, 4);
   s = peer_.Call(owner, request, reply);
   if (s.code == KYTESTORE_OUTCOME_UNKNOWN) return {KYTESTORE_UNAVAILABLE, "peer usage interrupted", s.cause_code};
@@ -53,7 +53,8 @@ Status Shard::Usage(uint32_t bucket, BucketUsage& result) const try {
 Status Shard::Handle(uint64_t source, std::string_view request, std::string& result) {
   if (request.starts_with(kPeerUsage)) {
     request.remove_prefix(kPeerUsage.size());
-    if (request.size() != 4) return {KYTESTORE_PROTOCOL_ERROR};
+    if (request.size() != 5 || request.front() != 1) return {KYTESTORE_PROTOCOL_ERROR};
+    request.remove_prefix(1);
     BucketUsage usage;
     auto s = LocalUsage(static_cast<uint32_t>(encoding::Read(request)), usage);
     if (!s.ok()) return s;
@@ -69,18 +70,22 @@ Status Shard::Handle(uint64_t source, std::string_view request, std::string& res
 
   // This is a terminal handler. Never send an incoming request back into routing, even during a swap.
   std::shared_lock lock(gate_);
-  if (stopping_ || !active_) return Forwarded::Moved();
-  auto it = buckets_.find(call.bucket);
-  if (it == buckets_.end() || routes_.Revision() != call.revision) {
-    if (call.revision > routes_.Revision() || it == buckets_.end()) stale_ = true;
-    return Forwarded::Moved();
+  if (stopping_ || !routes_.Ready()) return Forwarded::Moved();
+  if (options_.peer.read_only) {
+    if (!call.request.ReadOnly()) return {KYTESTORE_UNSUPPORTED};
+    if (!follower_ || !Subscribed(call.bucket)) return Forwarded::Moved();
+    // Even an SDK with fallback enabled must not forward an inbound read a second time.
+    return follower_->Read(call.bucket, call.request, result);
   }
+  auto it = buckets_.find(call.bucket);
+  if (!active_ || it == buckets_.end()) return Forwarded::Moved();
+  // Validate the origin against the same peer directory used for dispatch. This is a local
+  // lookup, so a new writer need not wait for a second routing table refresh at the receiver.
   if (!call.request.ReadOnly()) {
-    // The peer transport checks membership. Only the elected sender of a writable shard may mutate.
-    uint64_t writer = 0;
-    s = ResolveWriter(call.source_shard, writer);
-    if (!s.ok()) return s;
-    if (writer != source || writer == self_.sdk_id) return {KYTESTORE_CONFLICT};
+    uint64_t registered = 0;
+    auto status = peer_.CachedWriter(call.source_shard, registered);
+    if (!status.ok() && status.code != KYTESTORE_NOT_FOUND) return status;
+    if (source == self_.sdk_id || source != registered) return {KYTESTORE_CONFLICT};
   }
   s = Execute(*it->second, call.request, result);
   // Reserve the route rejection signal strictly for the checks above, even if a backend uses the same codes.
@@ -95,7 +100,7 @@ Status Shard::Execute(Bucket& bucket, const Request& request, std::string& resul
   std::string output;
   auto s = bucket.Apply(op, key, value, ttl, output);
   if (op == Operation::Put && s.code == KYTESTORE_BUSY) s = eviction_.Admit(bucket, key, value, ttl);
-  if (!ownership_.Live()) {
+  if (!ownership_.Live(bucket.Id())) {
     Wake();
     // A pause can invalidate either a hit or a miss. Preserve a storage error that revoked the grant.
     if (s.ok() || s.code == KYTESTORE_NOT_FOUND) return {KYTESTORE_CONFLICT};
@@ -104,41 +109,47 @@ Status Shard::Execute(Bucket& bucket, const Request& request, std::string& resul
   return s;
 }
 
-Status Shard::Apply(const Request& request, std::string& result) try {
+Status Shard::Apply(const Request& request, std::string& result) {
+  const auto started = Metrics::Clock::now();
+  auto s = Route(request, result);
+  metrics_.Complete(request.op, s.code, started, s.ok() && request.op == Operation::Exist && result == "0");
+  return s;
+}
+
+Status Shard::Route(const Request& request, std::string& result) try {
   if (options_.peer.read_only && !request.ReadOnly()) return {KYTESTORE_UNSUPPORTED};
   const auto id = KiteCache::BucketForKey(request.key, options_.bucket_count);
-  uint64_t previous_owner = 0, previous_revision = 0;
-  for (;;) {
-    std::shared_lock lock(gate_);
-    if (stopping_) return {KYTESTORE_UNAVAILABLE};
-    if (!options_.peer.read_only) {
-      if (!active_) return {KYTESTORE_BUSY};
-      auto local = buckets_.find(id);
-      if (local != buckets_.end()) return Execute(*local->second, request, result);
-      if (!ownership_.Live()) return {KYTESTORE_CONFLICT};
-    }
-
-    const auto revision = routes_.Revision();
-    const auto route = routes_.Route(id, options_.shard_count);
-    lock.unlock();  // An outbound call must never delay retirement or block an incoming peer.
-    uint64_t owner = 0;
-    auto s = ResolveWriter(route, owner);
-    if (!s.ok()) return s;
-    if (owner == self_.sdk_id || (owner == previous_owner && revision == previous_revision)) return {KYTESTORE_BUSY};
-
-    std::string bytes, reply;
-    s = Forwarded{self_.shard_id, id, revision, request}.Encode(options_, bytes);
-    if (!s.ok()) return s;
-    s = peer_.Call(owner, bytes, reply);
-    if (!Forwarded::IsMoved(s)) return Forwarded::Complete(request, std::move(s), reply, result);
-
-    // Only an explicit refusal before execution permits one more lookup. A different route must
-    // already be visible locally. Topology refresh and lease acquisition stay off the request path.
-    stale_ = true;
-    if (previous_owner) return s;
-    previous_owner = owner;
-    previous_revision = revision;
+  std::shared_lock lock(gate_);
+  if (stopping_ || !routes_.Ready()) return {KYTESTORE_UNAVAILABLE};
+  const auto assigned = static_cast<uint16_t>(id % options_.shard_count);
+  bool writer_only = !request.ReadOnly();
+  if (follower_ && Subscribed(id)) {
+    auto s = follower_->Read(id, request, result);
+    if (!options_.follower.fallback_to_writer || (s.code != KYTESTORE_UNAVAILABLE && s.code != KYTESTORE_BUSY))
+      return s;
+    writer_only = true;
+    metrics_.Fallback();
+  } else if (!options_.peer.read_only) {
+    if (!active_) return {KYTESTORE_BUSY};
+    auto local = buckets_.find(id);
+    if (local != buckets_.end()) return Execute(*local->second, request, result);
   }
+
+  const auto writer = routes_.Writer(assigned);
+  const auto owner = writer_only ? writer
+                                 : routes_.Readers().Choose(assigned, writer,
+                                                            turns_[assigned].fetch_add(1, std::memory_order_relaxed));
+  if (!owner) return {KYTESTORE_UNAVAILABLE, "no eligible peer in the cached topology"};
+  if (owner == self_.sdk_id) return {KYTESTORE_BUSY};
+  lock.unlock();  // No outbound RPC can delay a swap or block an incoming peer.
+
+  std::string bytes, reply;
+  auto s = Forwarded{self_.shard_id, id, request}.Encode(options_, bytes);
+  if (!s.ok()) return s;
+  metrics_.Forwarded();
+  s = peer_.Call(owner, bytes, reply);
+  if (!s.ok() && s.code != KYTESTORE_NOT_FOUND) metrics_.Log(Metrics::Event::kForwardFailed, s.code);
+  return Forwarded::Complete(request, std::move(s), reply, result);
 } catch (const std::bad_alloc&) {
   return {KYTESTORE_OUT_OF_MEMORY};
 }

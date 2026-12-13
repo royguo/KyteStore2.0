@@ -80,8 +80,37 @@ bool BlobFileSystem::Pinned(const std::string& path) const {
   return pins_->names.contains(path);
 }
 
+Status BlobFileSystem::OpenReader(NativeFile& file) {
+  std::lock_guard lock(file.open_mutex);
+  if (file.reader) return {};
+  BlobHandle handle;
+  auto s = sdk_.OpenBlob(file.ref.id, BlobOpenMode::ReadOnly, handle);
+  if (s.ok()) file.reader.emplace(std::move(handle));
+  return s;
+}
+
+Status BlobFileSystem::BindSecondary(const FileDirectory& directory) {
+  // Build the replacement off-lock. Old iterators retain their NativeFile until their final read.
+  decltype(files_) next;
+  for (const auto& [name, ref] : directory.entries) {
+    if (ref.policy) continue;
+    auto file = Find(name);
+    if (file && file->ref != ref) return {KYTESTORE_CONFLICT, "a RocksDB file number was reused"};
+    if (!file) {
+      file = std::make_shared<NativeFile>();
+      file->ref = ref;
+      auto s = Reserve(name, *file);
+      if (!s.ok()) return s;
+    }
+    next.emplace(name, std::move(file));
+  }
+  std::lock_guard lock(mutex_);
+  files_.swap(next);
+  return {};
+}
+
 Status BlobFileSystem::Install(const std::string& name, const std::shared_ptr<NativeFile>& file) {
-  auto s = sdk_.OpenBlob(file->id, BlobOpenMode::ReadOnly, file->reader);
+  auto s = OpenReader(*file);
   if (!s.ok()) return s;
   std::lock_guard lock(mutex_);
   if (!files_.emplace(name, file).second) return {KYTESTORE_CORRUPTION, "duplicate native file"};
@@ -92,20 +121,19 @@ Status BlobFileSystem::Restore(const std::string& name, FileDirectory::Entry ref
   auto file = std::make_shared<NativeFile>();
   file->ref = ref;
   auto s = Reserve(name, *file);
-  if (s.ok()) s = sdk_.LookupBlobId(file->path, file->id, native_.namespace_id);
   BlobStat stat;
-  if (s.ok()) s = sdk_.StatBlob(file->id, stat);
+  if (s.ok()) s = sdk_.StatBlob(file->ref.id, stat);
   if (!s.ok()) return s;
   // Streaming creation reserves an upper bound. Only the published EOF includes aligned EC padding.
   if (stat.first_valid_offset || stat.used_size_bytes != StoredLength(ref.bytes, ref.policy))
     return {KYTESTORE_CORRUPTION, "invalid remote file length"};
   s = Install(name, file);
-  if (!s.ok() || !check.length || check.id.high != file->id.high || check.id.low != file->id.low) return s;
+  if (!s.ok() || !check.length || check.id.high != file->ref.id.high || check.id.low != file->ref.id.low) return s;
   // Stat cannot detect a missing chunk behind a healthy binding. Re-read just the failing fragment
   // on a fresh handle. Publisher confirms permanent loss with a second independent restore.
   std::string scratch(check.length, '\0');
   size_t read = 0;
-  s = file->reader.PRead(check.offset, scratch.data(), scratch.size(), read);
+  s = file->reader->PRead(check.offset, scratch.data(), scratch.size(), read);
   if (s.ok() && read != check.length) return {KYTESTORE_CORRUPTION, "truncated published input"};
   return s;
 }
