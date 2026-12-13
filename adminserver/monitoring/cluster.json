@@ -4,14 +4,14 @@
   "description": "Fleet availability, observed capacity and client-facing Chunk RPCs. Storage filters apply to disk and data panels. Directory and service panels always describe the whole cluster.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "timezone": "browser",
   "editable": false,
   "refresh": "30s",
   "time": {"from": "now-1h", "to": "now"},
   "links": [
     {"type": "dashboards", "title": "Monitoring", "tags": ["kytestore-ops"], "asDropdown": false, "includeVars": true, "keepTime": true},
-    {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": false}
+    {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": true}
   ],
   "templating": {
     "list": [
@@ -56,7 +56,7 @@
       "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short", "mappings": [{"type": "value", "options": {"0": {"text": "Unconfirmed", "color": "orange"}, "1": {"text": "Live", "color": "green"}}}]}, "overrides": []},
-      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
       "targets": [
         {"refId": "A", "expr": "kytestore_admin_inventory_live{job=\"kytestore-admin\"}", "legendFormat": "Directory", "instant": true, "range": false}
       ]
@@ -78,24 +78,24 @@
       "id": 3,
       "title": "Expired disk leases",
       "type": "stat",
-      "description": "Expired leases divided by registered disks with active or no-allocate policy in the last live directory. Both numerator and denominator exclude administratively offline disks.",
+      "description": "Confirmed expiries divided by registered disks outside administrative offline periods. A locally elapsed lease awaiting RS confirmation does not count as a loss.",
       "gridPos": {"x": 12, "y": 0, "w": 6, "h": 4},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1}, "overrides": []},
-      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
+      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1e-06}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "100 * (1 - avg(kytestore_admin_disk_lease_live{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",policy!=\"offline\"}))", "legendFormat": "Expired", "instant": true, "range": false}
+        {"refId": "A", "expr": "100 * avg(1 - kytestore_admin_disk_lease_live{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",policy!=\"offline\"} - kytestore_admin_disk_lease_pending{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",policy!=\"offline\"})", "legendFormat": "Expired", "instant": true, "range": false}
       ]
     },
     {
       "id": 4,
       "title": "Capacity sample coverage",
       "type": "stat",
-      "description": "Fraction of selected registered disks with a recent valid physical-capacity sample. Expired disks and disabled dashboards remain in the denominator.",
+      "description": "Measured physical capacities as a share of all registered disks in scope, including expired bindings. Cluster also shows samples per live disk.",
       "gridPos": {"x": 18, "y": 0, "w": 6, "h": 4},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1}, "overrides": []},
-      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
+      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "orange", "value": null}, {"color": "green", "value": 100}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
       "targets": [
         {"refId": "A", "expr": "100 * avg(kytestore_admin_disk_capacity_sampled{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Measured", "instant": true, "range": false}
       ]
@@ -149,10 +149,36 @@
       "description": "Failed final statuses divided by all completed RPCs of the same operation. An idle interval has no percentage.",
       "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1}, "overrides": []},
+      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 3}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "100 * sum by (operation)(rate(kytestore_chunkserver_failed_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",operation=~\"read|append\"}[$__rate_interval])) / (sum by (operation)(rate(kytestore_chunkserver_completed_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",operation=~\"read|append\"}[$__rate_interval])) > 0)", "legendFormat": "{{operation}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 11,
+      "title": "CS completions per second",
+      "type": "timeseries",
+      "description": "Read and append completions including failed RPCs. These are disk RPCs, including replica traffic.",
+      "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (operation)(rate(kytestore_chunkserver_completed_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",operation=~\"read|append\"}[$__rate_interval]))", "legendFormat": "{{operation}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 12,
+      "title": "CS P99 latency",
+      "type": "timeseries",
+      "description": "Merge the duration histograms of the selected disks by operation before computing P99. Idle intervals have no percentile.",
+      "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.99, sum by (le,operation)(rate(kytestore_chunkserver_request_duration_seconds_bucket{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",operation=~\"read|append\"}[$__rate_interval])))", "legendFormat": "{{operation}} P99", "instant": false, "range": true}
       ]
     },
     {
@@ -160,7 +186,7 @@
       "title": "Prometheus scrape coverage",
       "type": "timeseries",
       "description": "Successful scrapes versus currently advertised routes by role. Compare with registered and live processes to find a withdrawn route.",
-      "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 28, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -174,7 +200,7 @@
       "title": "Weighted disk utilization",
       "type": "timeseries",
       "description": "Total used bytes divided by total usable bytes on the measured disks. Larger disks carry proportionally more weight.",
-      "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 28, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},

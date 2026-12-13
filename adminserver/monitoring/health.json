@@ -4,14 +4,14 @@
   "description": "Disk lease incidents, service errors, data integrity and repair. Lease loss is observed by RS; network partitions, process stops and hardware faults can produce the same symptom.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "timezone": "browser",
   "editable": false,
   "refresh": "30s",
   "time": {"from": "now-1h", "to": "now"},
   "links": [
     {"type": "dashboards", "title": "Monitoring", "tags": ["kytestore-ops"], "asDropdown": false, "includeVars": true, "keepTime": true},
-    {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": false}
+    {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": true}
   ],
   "templating": {
     "list": [
@@ -49,17 +49,70 @@
   },
   "panels": [
     {
+      "id": 13,
+      "title": "Awaiting RS confirmation",
+      "type": "stat",
+      "description": "The last RS walk saw a live lease, but the local deadline has passed. Its management route is closed.",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "sum(kytestore_admin_disk_lease_pending{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Awaiting RS confirmation", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Live disks without capacity",
+      "type": "stat",
+      "description": "A missing sample does not imply an empty disk. Check the management listener and freshness.",
+      "gridPos": {"x": 6, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "sum(kytestore_admin_disk_lease_live{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}) - sum(kytestore_admin_disk_capacity_sampled{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Live disks without capacity", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Pending recovery",
+      "type": "stat",
+      "description": "Chunks still waiting for recovery across reporting disk processes.",
+      "gridPos": {"x": 12, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "sum(kytestore_chunkserver_recovery_pending_chunks{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Pending recovery", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Pending reclaim",
+      "type": "stat",
+      "description": "Chunks waiting for background space reclamation.",
+      "gridPos": {"x": 18, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "none", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "sum(kytestore_chunkserver_reclaim_pending_chunks{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Pending reclaim", "instant": true, "range": false}
+      ]
+    },
+    {
       "id": 1,
       "title": "Disk leases by policy",
       "type": "timeseries",
-      "description": "Registered disks and expired leases by RS policy, including planned offline disks. Lease state comes from the latest confirmed directory.",
-      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "description": "RS registrations, confirmed expiries and locally elapsed deadlines pending confirmation, grouped by disk policy.",
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "sum by (policy)(kytestore_admin_disk_registered{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "{{policy}} registered", "instant": false, "range": true},
-        {"refId": "B", "expr": "sum by (policy)((1 - kytestore_admin_disk_lease_live{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}))", "legendFormat": "{{policy}} expired", "instant": false, "range": true}
+        {"refId": "B", "expr": "sum by (policy)(1 - kytestore_admin_disk_lease_live{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"} - kytestore_admin_disk_lease_pending{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "{{policy}} expired", "instant": false, "range": true},
+        {"refId": "C", "expr": "sum by (policy)(kytestore_admin_disk_lease_pending{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "{{policy}} pending", "instant": false, "range": true}
       ]
     },
     {
@@ -67,7 +120,7 @@
       "title": "Lease losses per 100 observed disk-hours",
       "type": "timeseries",
       "description": "Trailing hour. Observed live-to-expired transitions divided by accumulated live disk-hours, scaled to 100. Planned offline intervals, discovery gaps and first observations are excluded. Prometheus estimates counter increases at window edges.",
-      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 4, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -80,7 +133,7 @@
       "title": "Disk lease losses in the last hour",
       "type": "timeseries",
       "description": "Estimated count of newly observed losses. A disk staying expired contributes one transition, and can contribute another after recovery.",
-      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 12, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -93,7 +146,7 @@
       "title": "Active disks returning I/O errors",
       "type": "timeseries",
       "description": "Share of disks with at least one completed RPC in the rate window that returned io_error or io_timeout. Measures service symptoms, including transport or backend timeouts.",
-      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -106,9 +159,9 @@
       "title": "Highest per-disk I/O error rate",
       "type": "bargauge",
       "description": "Up to ten disks returning io_error or io_timeout, ranked by those responses divided by all their completed Chunk RPCs. A quiet or error-free disk is omitted.",
-      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-      "fieldConfig": {"defaults": {"unit": "percent", "links": [{"title": "Open disk log tail", "url": "${KYTE_ADMIN_ORIGIN}/?disk=${__field.labels.kyte_disk}&tab=logs", "targetBlank": false}], "decimals": 1, "min": 0, "max": 100, "color": {"mode": "continuous-GrYlRd"}}, "overrides": []},
+      "fieldConfig": {"defaults": {"unit": "percent", "links": [{"title": "Open disk log tail", "url": "${KYTE_ADMIN_ORIGIN}/?disk=${__field.labels.kyte_disk}&tab=logs", "targetBlank": true}], "decimals": 1, "min": 0, "max": 100, "color": {"mode": "continuous-GrYlRd"}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "orientation": "horizontal", "displayMode": "basic", "showUnfilled": false, "text": {"titleSize": 13, "valueSize": 20}},
       "targets": [
         {"refId": "A", "expr": "topk(10, (100 * sum by (kyte_node,kyte_disk)(rate(kytestore_chunkserver_errors_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",code=~\"io_error|io_timeout\"}[$__rate_interval])) / (sum by (kyte_node,kyte_disk)(rate(kytestore_chunkserver_completed_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[$__rate_interval])) > 0)) > 0)", "legendFormat": "{{kyte_disk}}", "instant": true, "range": false}
@@ -119,7 +172,7 @@
       "title": "Error responses by status",
       "type": "timeseries",
       "description": "Up to ten most frequent non-OK Chunk RPC return codes. Counts requests per second across the selected disks.",
-      "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -132,7 +185,7 @@
       "title": "CRC and scrub detections",
       "type": "timeseries",
       "description": "Events per second. RPC payload CRC failures, CRC-failed response statuses and defects found by background scrub have different scopes and can overlap.",
-      "gridPos": {"x": 0, "y": 24, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 28, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -147,7 +200,7 @@
       "title": "Chunk health states",
       "type": "timeseries",
       "description": "Current records by local CS state, including broken_readonly and broken_not_available. Each stored replica has its own record.",
-      "gridPos": {"x": 12, "y": 24, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 28, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -160,7 +213,7 @@
       "title": "Recovery and reclaim backlog",
       "type": "timeseries",
       "description": "Local metadata records pending repair or physical reclaim across selected disks.",
-      "gridPos": {"x": 0, "y": 32, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 36, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -174,7 +227,7 @@
       "title": "Repair and reclaim outcomes",
       "type": "timeseries",
       "description": "Outcomes and attempts per second by maintenance action. An attempt and its completion may fall in different time windows.",
-      "gridPos": {"x": 12, "y": 32, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 36, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -189,7 +242,7 @@
       "title": "Repair bandwidth",
       "type": "timeseries",
       "description": "Charged repair traffic per second by operation. Compare this with foreground throughput on the cluster overview.",
-      "gridPos": {"x": 0, "y": 40, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 44, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "Bps"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
@@ -202,7 +255,7 @@
       "title": "Scrub activity",
       "type": "timeseries",
       "description": "Pages and Chunks inspected per second in background scrub. Check CRC and scrub detections to see whether this inspection found defects.",
-      "gridPos": {"x": 12, "y": 40, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 44, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},

@@ -33,10 +33,17 @@ Use `--configure-only` to write a mode-0600 configuration for a service manager.
 
 | View | What it shows |
 | --- | --- |
-| Cluster overview | Last complete RS directory, lease coverage, physical usage and the count of disks that supplied a sample. Expired disks remain visible. |
-| Process directory | One row per control-service endpoint or CS disk. Select a process for its queue measurements, effective configuration, OpenMetrics text and paginated log tail. A log rotation or process replacement requires refreshing the tail. |
+| Cluster | Last complete RS directory, current leases, serving processes and measured disk usage. With monitoring enabled it also shows five-minute CS Read and Append throughput, completions, error rates and P99 latency. |
+| Topology | Start with one row per storage node. Select a node to see its disks, or choose **Disk (CS)** to list all registered disks. Expired registrations stay visible. |
+| MetaServer and RootServer | Each has its own endpoint list. Select any process for its queues, effective settings, historical metrics, raw OpenMetrics and log tail. Refresh the tail after log rotation or process replacement. |
 | Plugins → KiteCache | Scrape health, SDK roles, Shard grants, follower views, Get hit rate, operation errors, key removal and House Cleaner activity. |
-| Metrics history | Opens the five provisioned Grafana dashboards through the console origin. Use their navigation links to keep the time range and shared storage filters. |
+| Metrics | Select one of five embedded Grafana dashboards and a time range. **Open Grafana** opens the selected dashboard in a new tab with its filters. |
+
+Use **T** to switch between dark and light themes and **R** to refresh. In a directory, press **/** to search, move with the arrow keys and press **Enter** to open a row. Filtering a list changes its footer totals. The top strip always covers the cluster.
+
+**Metrics** at `/?page=metrics` loads a single Grafana dashboard from `/grafana/`. A process's **Metrics** tab fixes its disk ID or service and RPC endpoint. **OpenMetrics** fetches the process snapshot directly. When monitoring is disabled, the process's **Metrics** tab also shows this snapshot. The console's `/metrics` endpoint exports Prometheus samples.
+
+If you use a reverse proxy, serve the console and `/grafana/` on the same origin. Set `--public-url` to that origin. Preserve the path prefix, host, query parameters and Grafana's data-source POST requests. Allow same-origin frames under `/grafana/`. Keep access restricted to the management network. The bundled anonymous Viewer can query the provisioned data source.
 
 | Grafana dashboard | Questions it answers |
 | --- | --- |
@@ -50,7 +57,7 @@ Filter storage views by node and disk, or control services by role and RPC endpo
 
 AdminServer keeps the last complete directory in `kyte_admin.catalog_v1` in its own database. After restart or discovery failure the console labels that view as historical and suspends process forwarding until live discovery succeeds. A package installation binds to one cluster per admin database. Both the database contents and `--state` belong to the deployment. Configure the number of background status collectors (`--workers`, default 8) and refresh interval (`--refresh`, seconds, default 30) at deployment time.
 
-Prometheus scrapes each process directly using the boot-scoped target list at `/api/v1/prometheus/targets` (job `kytestore`). It also scrapes AdminServer's cached RS inventory and disk observations at `/metrics` (job `kytestore-admin`). External Prometheus installations can configure the same two jobs for core services. Prometheus stores time series under `admin-data/prometheus` with seven-day and 5 GB retention limits. Grafana stores its settings in the admin PostgreSQL database. Both monitoring processes bind loopback; the default ports are 19090 and 13000. Use `--prometheus-port` and `--grafana-port` to change them. Set `--public-url` to the browser-facing origin for remote deployment. The console withdraws process scrape targets when discovery fails. A service that has never registered is visible through its own process dashboard until its first successful heartbeat.
+Prometheus scrapes each process directly using the boot-scoped target list at `/api/v1/prometheus/targets` (job `kytestore`). It also scrapes AdminServer's cached RS inventory and disk observations at `/metrics` (job `kytestore-admin`). External Prometheus installations can configure the same two jobs for core services. Prometheus stores time series under `admin-data/prometheus` with seven-day and 5 GB retention limits. Grafana stores its settings in the admin PostgreSQL database. Both monitoring processes bind loopback; the default ports are 19090 and 13000. Use `--prometheus-port` and `--grafana-port` to change them. Set `--public-url` to the browser-facing origin for remote deployment. One background Prometheus query updates the Cluster page every 15 seconds. Multiple open consoles reuse the result. Missing rates and idle quantiles appear as dashes. A failed query clears those readings while the inventory remains available. The console withdraws process scrape targets when discovery fails. A service that has never registered is visible through its own process dashboard until its first successful heartbeat.
 
 ## Monitor KiteCache applications
 
@@ -63,7 +70,7 @@ Open **Plugins → KiteCache** at `/plugins/kitecache`. The page shows setup ins
    ./bin/kytestore-admin plugin-targets --plugin kitecache 10.0.0.8:9108 10.0.0.9:9108
    ```
 
-3. Allow two 15-second intervals for discovery and scraping. Check **Targets up** and select a Namespace. **Down** means the scrape failed. **No samples** means the endpoint responded without recognizable KiteCache metrics. Open **KiteCache history** to filter by endpoint, Namespace, Shard and SDK. The oldest check measures time since a follower last confirmed a local view. It cannot tell how far that view trails the writer.
+3. Allow two 15-second intervals for discovery and scraping. Check **Targets up** and select a Namespace. **Down** means the scrape failed. **No samples** means the endpoint responded without recognizable KiteCache metrics. Select **KiteCache metrics** for the current Namespace or an endpoint in the table for that SDK. The oldest check measures time since a follower last confirmed a local view. It cannot tell how far that view trails the writer.
 
 The live totals include online SDKs in the selected Namespace. Each SDK counts events since the cache opened. Restarting an application or losing its scrape can lower the totals. Get hit rate excludes errors. The error card breaks down failed calls by operation. **Keys removed** separates expired keys from LRU evictions. **Remote names unlinked** counts House Cleaner removals. Physical space returns asynchronously.
 

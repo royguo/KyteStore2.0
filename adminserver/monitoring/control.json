@@ -4,14 +4,14 @@
   "description": "RPC processing, worker and PostgreSQL saturation, and background work. Filter by service and its advertised RPC endpoint.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "timezone": "browser",
   "editable": false,
   "refresh": "30s",
   "time": {"from": "now-1h", "to": "now"},
   "links": [
     {"type": "dashboards", "title": "Monitoring", "tags": ["kytestore-ops"], "asDropdown": false, "includeVars": true, "keepTime": true},
-    {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": false}
+    {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": true}
   ],
   "templating": {
     "list": [
@@ -35,8 +35,8 @@
         "label": "RPC endpoint",
         "type": "query",
         "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-        "query": {"query": "label_values(up{job=\"kytestore\",kyte_role=~\"${service:regex}\"}, instance)", "refId": "KyteStore-endpoint"},
-        "definition": "label_values(up{job=\"kytestore\",kyte_role=~\"${service:regex}\"}, instance)",
+        "query": {"query": "label_values(up{job=\"kytestore\",kyte_role=~\"ms|rs\",kyte_role=~\"${service:regex}\"}, instance)", "refId": "KyteStore-endpoint"},
+        "definition": "label_values(up{job=\"kytestore\",kyte_role=~\"ms|rs\",kyte_role=~\"${service:regex}\"}, instance)",
         "multi": true,
         "includeAll": true,
         "allValue": ".*",
@@ -49,17 +49,69 @@
   },
   "panels": [
     {
+      "id": 13,
+      "title": "Ready endpoints",
+      "type": "stat",
+      "description": "Serving readiness among the selected reporting MS and RS endpoints.",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 2, "min": 0, "max": 100, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "orange", "value": null}, {"color": "green", "value": 100}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "100 * avg((kytestore_metaserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}) or (kytestore_rootserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}))", "legendFormat": "Ready endpoints", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Busiest RPC workers",
+      "type": "stat",
+      "description": "Maximum busy fraction across selected control services.",
+      "gridPos": {"x": 6, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 2, "min": 0, "max": 100, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 85}, {"color": "red", "value": 100}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "max((100 * kytestore_metaserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)) or (100 * kytestore_rootserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_rootserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)))", "legendFormat": "Busiest RPC workers", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Busiest metadata pool",
+      "type": "stat",
+      "description": "Maximum occupancy among selected SQL pools.",
+      "gridPos": {"x": 12, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percent", "decimals": 2, "min": 0, "max": 100, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 85}, {"color": "red", "value": 100}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "max((100 * kytestore_metaserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)) or (100 * kytestore_rootserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_rootserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)))", "legendFormat": "Busiest metadata pool", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Waiting for a connection",
+      "type": "stat",
+      "description": "Current callers waiting for a metadata pool slot.",
+      "gridPos": {"x": 18, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
+      "targets": [
+        {"refId": "A", "expr": "sum((kytestore_metaserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}) or (kytestore_rootserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}))", "legendFormat": "Waiting for a connection", "instant": true, "range": false}
+      ]
+    },
+    {
       "id": 1,
       "title": "Serving readiness",
       "type": "timeseries",
       "description": "Per-process readiness: 1 is serving and 0 means the process has not reached ready state. An absent series indicates missing observation.",
-      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "kytestore_metaserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "kytestore_rootserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "kytestore_metaserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "kytestore_rootserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -67,13 +119,13 @@
       "title": "RPC worker occupancy",
       "type": "timeseries",
       "description": "Fraction of configured control RPC workers currently busy on each process.",
-      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 4, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "100 * kytestore_metaserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"} / (kytestore_metaserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"} > 0)", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "100 * kytestore_rootserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"} / (kytestore_rootserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"} > 0)", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "100 * kytestore_metaserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "100 * kytestore_rootserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_rootserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -81,15 +133,15 @@
       "title": "TCP accept backlog",
       "type": "timeseries",
       "description": "Pending connections and the configured socket backlog where the kernel exposes them. Each series is from one RPC listener.",
-      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 12, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "kytestore_metaserver_rpc_accept_backlog{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "Pending {{kyte_role}} {{instance}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "kytestore_metaserver_rpc_accept_backlog_limit{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "Limit {{kyte_role}} {{instance}}", "instant": false, "range": true},
-        {"refId": "C", "expr": "kytestore_rootserver_rpc_accept_backlog{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "Pending {{kyte_role}} {{instance}}", "instant": false, "range": true},
-        {"refId": "D", "expr": "kytestore_rootserver_rpc_accept_backlog_limit{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "Limit {{kyte_role}} {{instance}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "kytestore_metaserver_rpc_accept_backlog{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Pending {{kyte_role}} {{instance}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "kytestore_metaserver_rpc_accept_backlog_limit{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Limit {{kyte_role}} {{instance}}", "instant": false, "range": true},
+        {"refId": "C", "expr": "kytestore_rootserver_rpc_accept_backlog{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Pending {{kyte_role}} {{instance}}", "instant": false, "range": true},
+        {"refId": "D", "expr": "kytestore_rootserver_rpc_accept_backlog_limit{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Limit {{kyte_role}} {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -97,13 +149,13 @@
       "title": "Busiest control RPCs",
       "type": "timeseries",
       "description": "Up to ten operations per service ranked by completed calls per second in the selected endpoint scope.",
-      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 12, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "topk(10, sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval])) > 0)", "legendFormat": "MS {{operation}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "topk(10, sum by (operation)(rate(kytestore_rootserver_rpc_decisions_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval])) > 0)", "legendFormat": "RS {{operation}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "topk(10, sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0)", "legendFormat": "MS {{operation}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "topk(10, sum by (operation)(rate(kytestore_rootserver_rpc_decisions_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0)", "legendFormat": "RS {{operation}}", "instant": false, "range": true}
       ]
     },
     {
@@ -111,13 +163,13 @@
       "title": "Control RPC error rate",
       "type": "timeseries",
       "description": "Failed decisions divided by completed decisions per operation and service. Includes expected caller-visible outcomes such as conflicts. Idle operations are omitted.",
-      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 20, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "topk(10, 100 * sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\",outcome!=\"ok\"}[$__rate_interval])) / (sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval])) > 0))", "legendFormat": "MS {{operation}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "topk(10, 100 * sum by (operation)(rate(kytestore_rootserver_rpc_errors_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval])) / (sum by (operation)(rate(kytestore_rootserver_rpc_decisions_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval])) > 0))", "legendFormat": "RS {{operation}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "topk(10, 100 * sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\",outcome!=\"ok\"}[$__rate_interval])) / (sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0))", "legendFormat": "MS {{operation}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "topk(10, 100 * sum by (operation)(rate(kytestore_rootserver_rpc_errors_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) / (sum by (operation)(rate(kytestore_rootserver_rpc_decisions_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0))", "legendFormat": "RS {{operation}}", "instant": false, "range": true}
       ]
     },
     {
@@ -125,12 +177,12 @@
       "title": "MS mean processing time",
       "type": "timeseries",
       "description": "Mean measured foreground request handling time for the slowest ten active MS operations. Derived from cumulative processing time and completed RPC counts.",
-      "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 20, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "topk(10, (sum by (operation)(rate(kytestore_metaserver_rpc_processing_microseconds_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval])) / 1e6) / (sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval])) > 0))", "legendFormat": "{{operation}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "topk(10, (sum by (operation)(rate(kytestore_metaserver_rpc_processing_microseconds_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) / 1e6) / (sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0))", "legendFormat": "{{operation}}", "instant": false, "range": true}
       ]
     },
     {
@@ -138,13 +190,13 @@
       "title": "Metadata pool utilization",
       "type": "timeseries",
       "description": "In-use connections divided by pool capacity on each process. MS reports each pool separately.",
-      "gridPos": {"x": 0, "y": 24, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 28, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "percent", "decimals": 1}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "100 * kytestore_metaserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"} / (kytestore_metaserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"} > 0)", "legendFormat": "MS {{instance}} / {{pool}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "100 * kytestore_rootserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"} / (kytestore_rootserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"} > 0)", "legendFormat": "RS {{instance}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "100 * kytestore_metaserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "MS {{instance}} / {{pool}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "100 * kytestore_rootserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_rootserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "RS {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -152,13 +204,13 @@
       "title": "Metadata pool waiters",
       "type": "timeseries",
       "description": "Current callers waiting for a connection. MS separates foreground and background pools.",
-      "gridPos": {"x": 12, "y": 24, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 28, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "kytestore_metaserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "MS {{instance}} / {{pool}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "kytestore_rootserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "RS {{instance}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "kytestore_metaserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "MS {{instance}} / {{pool}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "kytestore_rootserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "RS {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -166,13 +218,13 @@
       "title": "Metadata pool checkout timeouts",
       "type": "timeseries",
       "description": "Timed-out pool acquisitions per second, by process and pool.",
-      "gridPos": {"x": 0, "y": 32, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 36, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "rate(kytestore_metaserver_metastore_pool_timeouts_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval])", "legendFormat": "MS {{instance}} / {{pool}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "rate(kytestore_rootserver_metastore_pool_timeouts_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval])", "legendFormat": "RS {{instance}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "rate(kytestore_metaserver_metastore_pool_timeouts_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])", "legendFormat": "MS {{instance}} / {{pool}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "rate(kytestore_rootserver_metastore_pool_timeouts_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])", "legendFormat": "RS {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -180,13 +232,13 @@
       "title": "MS background RPC depth",
       "type": "timeseries",
       "description": "Current in-flight physical work packets versus the configured concurrency limit on each MetaServer.",
-      "gridPos": {"x": 12, "y": 32, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 36, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "kytestore_metaserver_physical_inflight_packets{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "In flight {{instance}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "kytestore_metaserver_physical_inflight_limit{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}", "legendFormat": "Limit {{instance}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "kytestore_metaserver_physical_inflight_packets{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "In flight {{instance}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "kytestore_metaserver_physical_inflight_limit{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Limit {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -194,12 +246,12 @@
       "title": "MS physical work outcomes",
       "type": "timeseries",
       "description": "Attempt results per second, grouped by outcome across operations. Includes retry and awaiting reconciliation.",
-      "gridPos": {"x": 0, "y": 40, "w": 12, "h": 8},
+      "gridPos": {"x": 0, "y": 44, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "sum by (outcome)(rate(kytestore_metaserver_physical_work_attempts_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"}[$__rate_interval]))", "legendFormat": "{{outcome}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "sum by (outcome)(rate(kytestore_metaserver_physical_work_attempts_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval]))", "legendFormat": "{{outcome}}", "instant": false, "range": true}
       ]
     },
     {
@@ -207,12 +259,12 @@
       "title": "MS last claimed due-page age",
       "type": "timeseries",
       "description": "Age reported for the last observed due task page on each MS. A retained value can outlive the batch that produced it.",
-      "gridPos": {"x": 12, "y": 40, "w": 12, "h": 8},
+      "gridPos": {"x": 12, "y": 44, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "expr": "kytestore_metaserver_last_due_page_age_microseconds{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint:regex}\"} / 1e6", "legendFormat": "{{instance}}", "instant": false, "range": true}
+        {"refId": "A", "expr": "kytestore_metaserver_last_due_page_age_microseconds{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / 1e6", "legendFormat": "{{instance}}", "instant": false, "range": true}
       ]
     }
   ]

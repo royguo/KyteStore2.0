@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +31,11 @@ type Console struct {
 	store        Store                   // Private PostgreSQL catalog for this deployment.
 	http         *http.Client            // Bounded transport for read-only process requests.
 	mu           sync.RWMutex            // Protects replacement of the advertised directory and samples.
+	viewMu       sync.Mutex              // Only one request or timer rebuilds expired aggregates.
+	view         *inventoryView          // Published page indexes and counts for one directory and sample set.
+	revision     uint64                  // Reject a build overtaken by a new sample or discovery publication.
+	performance  *performanceSample      // Optional, independent of inventory and on-demand diagnostics.
+	promFailed   bool                    // A failed query withdraws old rates but leaves the directory available.
 	catalog      Catalog                 // Last complete directory published to readers.
 	indexed      map[string]Target       // Registry lookup by role and stable disk ID or service address.
 	samples      map[string]Sample       // Immutable measurements from a bounded sampling round.
@@ -71,7 +75,6 @@ func (c *Console) install(cat Catalog, live bool) {
 		}
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.catalog = cat
 	c.indexed = index
 	c.leases = leases
@@ -82,6 +85,9 @@ func (c *Console) install(cat Catalog, live bool) {
 	} else {
 		c.problem = "Showing saved inventory while waiting for RootServer"
 	}
+	c.invalidateLocked()
+	c.mu.Unlock()
+	c.snapshot()
 }
 func (c *Console) remote(ctx context.Context, t Target, path string, limit int64) ([]byte, int, string, error) {
 	if !t.Expires.After(time.Now()) || t.Route == "" {
@@ -111,6 +117,14 @@ func (c *Console) collect(ctx context.Context, cat Catalog) map[string]Sample {
 	c.mu.RLock()
 	previous := c.samples // install retained only matching process incarnations.
 	c.mu.RUnlock()
+	// A bounded round may not visit every disk. Retain unvisited samples
+	// only until their original freshness deadline. A failed probe invalidates
+	// its own sample immediately.
+	for key, sample := range previous {
+		if time.Since(sample.received) < c.freshnessWindow() {
+			samples[key] = sample
+		}
+	}
 	jobs := make(chan Target)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -121,20 +135,38 @@ func (c *Console) collect(ctx context.Context, cat Catalog) map[string]Sample {
 			for t := range jobs {
 				b, code, _, err := c.remote(ctx, t, "/api/status", 128<<10)
 				var s Sample
+				key := t.key()
 				if err == nil && code == 200 && json.Unmarshal(b, &s) == nil && s.At != 0 && s.Current && s.Role == roleName(t.Role) && (t.Role != "cs" || (t.Disk == s.Disk && t.Node == s.Node)) {
-					key := t.key()
 					s.received = time.Now()
 					// A reachable HTTP listener can keep serving a stalled owner's last publication.
 					// Measure its age locally without comparing wall clocks on different machines.
 					if last, ok := previous[key]; ok && last.At == s.At {
 						s.received = last.received
 					}
-					mu.Lock()
-					samples[key] = s
-					mu.Unlock()
 				}
+				mu.Lock()
+				if s.received.IsZero() {
+					delete(samples, key)
+				} else {
+					samples[key] = s
+				}
+				mu.Unlock()
 			}
 		}()
+	}
+	// Prioritize the small control plane on every round. Resume the
+	// potentially much larger CS sweep at the first unvisited binding.
+	for _, t := range cat.Targets {
+		if t.Role == "cs" || t.Route == "" || !t.Expires.After(time.Now()) {
+			continue
+		}
+		select {
+		case jobs <- t:
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return samples
+		}
 	}
 	start := c.nextSample
 send:
@@ -142,7 +174,7 @@ send:
 		pos := (start + i) % len(cat.Targets)
 		t := cat.Targets[pos]
 		c.nextSample = pos
-		if t.Route == "" || !t.Expires.After(time.Now()) {
+		if t.Role != "cs" || t.Route == "" || !t.Expires.After(time.Now()) {
 			continue
 		}
 		select {
@@ -206,7 +238,9 @@ func (c *Console) refresh(ctx context.Context) error {
 	cancel()
 	c.mu.Lock()
 	c.samples = samples
+	c.invalidateLocked()
 	c.mu.Unlock()
+	c.snapshot()
 	return nil
 }
 func (c *Console) run(ctx context.Context) {
@@ -218,7 +252,9 @@ func (c *Console) run(ctx context.Context) {
 			c.mu.Lock()
 			c.problem = e.Error()
 			c.live = false
+			c.invalidateLocked()
 			c.mu.Unlock()
+			c.snapshot()
 			if last != e.Error() {
 				log.Printf("inventory refresh: %v", e)
 				last = e.Error()
@@ -315,65 +351,13 @@ func (c *Console) targets(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		a, boot := t.address()
-		groups = append(groups, group{[]string{a}, map[string]string{"kyte_cluster": cat.Cluster, "kyte_role": t.Role, "kyte_node": t.Node, "kyte_disk": t.Disk, "instance": t.RPC, "__param_instance": boot}})
+		endpoint := t.RPC
+		if endpoint == "" {
+			endpoint = t.RDMA
+		}
+		groups = append(groups, group{[]string{a}, map[string]string{"kyte_cluster": cat.Cluster, "kyte_role": t.Role, "kyte_node": t.Node, "kyte_disk": t.Disk, "instance": endpoint, "__param_instance": boot}})
 	}
 	sendJSON(w, groups)
-}
-func (c *Console) summary(w http.ResponseWriter, r *http.Request) {
-	c.mu.RLock()
-	cat, samples, problem, live := c.catalog, c.samples, c.problem, c.live
-	c.mu.RUnlock()
-	query := r.URL.Query()
-	offset, err := strconv.Atoi(query.Get("offset"))
-	if query.Get("offset") == "" {
-		offset = 0
-		err = nil
-	}
-	const pageSize = 100
-	role, q := query.Get("role"), strings.ToLower(query.Get("q"))
-	if err != nil || offset < 0 || len(q) > 128 || (role != "" && roleName(role) == "") {
-		http.Error(w, "invalid directory filter", 400)
-		return
-	}
-	page := Catalog{Cluster: cat.Cluster, At: cat.At, Targets: make([]Target, 0, pageSize)}
-	shown := make(map[string]Sample)
-	nodes := make(map[string]struct{})
-	counts := map[string]int{"cs": 0, "rs": 0, "ms": 0, "live_disks": 0, "sampled_disks": 0}
-	var used uint64
-	matches := 0
-	now := time.Now().UTC()
-	maxAge := c.freshnessWindow()
-	live = c.confirmed(cat, live, now)
-	if !live && problem == "" {
-		problem = "Waiting for a current RootServer directory"
-	}
-	for _, t := range cat.Targets {
-		counts[t.Role]++
-		sample, ok := samples[t.key()]
-		if t.Role == "cs" {
-			nodes[t.Node] = struct{}{}
-			if live && t.Expires.After(now) {
-				counts["live_disks"]++
-				if ok && sample.freshCapacity(now, maxAge) {
-					used += *sample.Used
-					counts["sampled_disks"]++
-				}
-			}
-		}
-		if (role != "" && t.Role != role) || (q != "" && !strings.Contains(t.Node, q) && !strings.Contains(t.Disk, q) && !strings.Contains(t.RPC, q) && !strings.Contains(strings.ToLower(roleName(t.Role)), q)) {
-			continue
-		}
-		if matches >= offset && len(page.Targets) < pageSize {
-			page.Targets = append(page.Targets, t)
-			if live && ok && t.Expires.After(now) && now.Sub(sample.received) <= maxAge {
-				shown[t.key()] = sample
-			}
-		}
-		matches++
-	}
-	counts["nodes"] = len(nodes)
-	sendJSON(w, map[string]any{"catalog": page, "samples": shown, "counts": counts, "used_bytes": used, "matches": matches,
-		"page_size": pageSize, "problem": problem, "live": live, "monitoring": c.config.Monitoring, "now": now})
 }
 func origin(c Config) string {
 	if c.PublicURL != "" {

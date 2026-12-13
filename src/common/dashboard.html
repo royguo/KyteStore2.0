@@ -6,378 +6,543 @@
     <title>KyteStore | Process dashboard</title>
     <style>
       :root {
-        font-family: Inter, "Segoe UI", system-ui, sans-serif;
-        color: #1e3336;
-        background: #f5f7f6;
-        font-size: 15px;
-        --line: #dce4e1;
-        --muted: #526a69;
-        --teal: #075e55;
+        color-scheme: dark;
+        --bg: #0d101b;
+        --panel: #181e2d;
+        --text: #eceff9;
+        --muted: #a5b0c8;
+        --line: #30394f;
+        --rule: #586885;
+        --accent: #bba7ff;
+        --good: #70e6b6;
+        --trend: #9ad3ff;
+        --warn: #fac55e;
+        --error: #ff969e;
+        font: clamp(14px, 1.06vw, 17px) / 1.45 ui-monospace, "Noto Sans Mono", "SFMono-Regular", Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+        color: var(--text);
+        background: var(--bg);
+      }
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --bg: #fbf9f2;
+        --panel: #e4eaf1;
+        --text: #102038;
+        --muted: #536178;
+        --line: #ced6df;
+        --rule: #8292ad;
+        --accent: #1649d4;
+        --good: #087149;
+        --trend: #225b91;
+        --warn: #975105;
+        --error: #b72c36;
       }
       * {
         box-sizing: border-box;
       }
+      [hidden] {
+        display: none !important;
+      }
       body {
-        margin: 0;
-      }
-      header {
-        background: #123533;
-        color: #fff;
-      }
-      header > div,
-      main {
-        max-width: 1160px;
+        max-width: 1800px;
+        min-height: 100dvh;
         margin: auto;
-        padding: 0 28px;
+        padding: 0 clamp(14px, 2vw, 36px);
+        display: flex;
+        flex-direction: column;
       }
-      header > div {
-        min-height: 62px;
+      header, .bar, .identity, nav, footer, .actions {
         display: flex;
         align-items: center;
-        gap: 16px;
+        flex-wrap: wrap;
+        gap: .65rem 1.5rem;
+      }
+      header, footer {
+        padding: .8rem 0;
+        gap: .7rem 1.25rem;
+      }
+      header {
+        border-bottom: 1px solid var(--rule);
       }
       .brand {
-        font-size: 20px;
-        letter-spacing: -0.7px;
-        font-weight: 650;
+        font-size: 1.16rem;
+        font-weight: 700;
       }
-      .subtitle {
-        color: #c3d9d4;
-        border-left: 1px solid #50716c;
-        padding-left: 16px;
-        font-size: 13px;
+      .brand b {
+        color: var(--accent);
+        border: 1px solid;
+        padding: .05rem .44rem;
+        margin-right: .6rem;
       }
-      main {
-        padding-bottom: 40px;
+      .spacer, .theme, #sample, .readonly {
+        margin-left: auto;
       }
-      h1 {
-        font-size: clamp(24px, 4vw, 34px);
-        letter-spacing: -1px;
-        margin: 26px 0 5px;
-        font-weight: 550;
-      }
-      h2 {
-        font-size: 18px;
-        font-weight: 580;
-        margin: 0;
-      }
-      p {
-        margin: 6px 0;
-        color: var(--muted);
-      }
-      nav {
+      .theme {
         display: flex;
-        gap: 20px;
-        border-bottom: 1px solid var(--line);
-        margin: 16px 0 22px;
-        overflow: auto;
+        border: 1px solid var(--rule);
       }
-      button,
-      input {
+      button, input, pre, kbd {
         font: inherit;
+        color: inherit;
+      }
+      a {
+        color: var(--accent);
+        text-underline-offset: .2em;
+      }
+      input, button {
+        background: transparent;
+        border: 1px solid var(--rule);
+        border-radius: 0;
+        padding: .34rem .75rem;
       }
       button {
         cursor: pointer;
-        color: var(--teal);
-        background: white;
-        border: 1px solid #a8c3bc;
-        border-radius: 5px;
-        padding: 6px 12px;
       }
-      button:hover {
-        background: #eaf3f0;
+      button:hover:enabled, tbody tr:hover {
+        background: var(--panel);
       }
       button:disabled {
-        opacity: 0.55;
+        opacity: .55;
         cursor: default;
       }
-      button:focus-visible,
-      input:focus-visible {
-        outline: 2px solid var(--teal);
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: -2px;
+      }
+      .theme button, nav button, footer button {
+        border: 0;
+      }
+      .theme button {
+        padding: .22rem .85rem;
+      }
+      .theme [aria-pressed="true"], .theme [aria-pressed="true"]:hover {
+        background: var(--accent);
+        color: var(--bg);
+        font-weight: bold;
         outline-offset: 2px;
       }
-      nav button {
-        border: 0;
-        border-radius: 0;
-        padding: 12px 2px;
-        background: transparent;
+      .bar, .identity {
+        border-bottom: 1px solid var(--line);
+        padding: .85rem .45rem;
+      }
+      h1, h2 {
+        margin: 0;
+        font-size: 1.1rem;
+        line-height: 1.25;
+      }
+      h1 {
+        font-size: 1.2rem;
+        border-left: .23rem solid var(--accent);
+        padding-left: .8rem;
+      }
+      small, .muted, time, .note, .identity span, .facts dt {
         color: var(--muted);
       }
-      nav [aria-selected="true"] {
-        color: var(--teal);
-        box-shadow: inset 0 -3px var(--teal);
-        font-weight: 650;
+      small, .identity, .note {
+        font-size: .92rem;
       }
-      article {
-        border: 1px solid var(--line);
-        border-radius: 8px;
-        background: white;
-        margin: 16px 0;
-        overflow: hidden;
+      .identity {
+        overflow-wrap: anywhere;
       }
-      .bar {
+      .identity:empty, .note:empty {
+        display: none;
+      }
+      #phase, #sample.stale {
+        color: var(--warn);
+        font-weight: bold;
+      }
+      #phase.serving {
+        color: var(--good);
+      }
+      .facts {
         display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
         flex-wrap: wrap;
-        padding: 16px 18px;
+        padding: .9rem .45rem;
         border-bottom: 1px solid var(--line);
+        gap: 1rem 2rem;
       }
-      .bar small,
-      .muted {
+      dl, dd {
+        margin: 0;
+      }
+      .facts div {
+        flex: 1 0 auto;
+      }
+      .facts dt {
+        font-size: .9rem;
+        margin-bottom: .25rem;
+      }
+      .facts dd {
+        font-weight: bold;
+      }
+      meter {
+        width: min(12vw, 12rem);
+        height: .58rem;
+        margin-left: 1em;
+        vertical-align: middle;
+        background: var(--line);
+        border: 0;
+        appearance: none;
+      }
+      meter::-webkit-meter-bar {
+        background: var(--line);
+        border: 0;
+        border-radius: 0;
+      }
+      meter::-webkit-meter-optimum-value {
+        background: var(--good);
+      }
+      meter::-moz-meter-bar {
+        background: var(--good);
+      }
+      nav {
+        flex-wrap: nowrap;
+        overflow: auto;
+        border-bottom: 1px solid var(--rule);
+        gap: 1rem;
+      }
+      nav button {
+        padding: 1rem .85rem;
+      }
+      nav [aria-selected="true"] {
+        color: var(--accent);
+        box-shadow: inset 0 -3px var(--accent);
+        font-weight: bold;
+      }
+      main {
+        flex: 1;
+        padding-bottom: 1.4rem;
+      }
+      .toolbar {
+        padding: 1.25rem .45rem;
+        border-color: var(--rule);
+      }
+      #notice {
+        color: var(--error);
+        border-left: .18rem solid;
+        margin-top: 1rem;
+        padding-left: .8rem;
+        overflow-wrap: anywhere;
+      }
+      input {
+        max-width: 100%;
+        width: 23rem;
+        background: var(--panel);
+      }
+      input::placeholder {
         color: var(--muted);
       }
       .scroll {
-        overflow: auto;
+        overflow-x: auto;
       }
       table {
         border-collapse: collapse;
         width: 100%;
-        font-size: 13px;
-        font-variant-numeric: tabular-nums;
+        font-size: .97rem;
       }
-      th,
-      td {
+      th, td {
         text-align: left;
-        padding: 10px 14px;
-        border-bottom: 1px solid #e7edeb;
-        vertical-align: middle;
-      }
-      tbody tr:last-child td {
-        border-bottom: 0;
-      }
-      th {
-        background: #f3f7f5;
-        color: #47605e;
-        font-weight: 550;
-        font-size: 12px;
-        white-space: nowrap;
-      }
-      td.num {
-        text-align: right;
-        white-space: nowrap;
-      }
-      td.mono,
-      .mono,
-      pre {
-        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      }
-      .right {
-        text-align: right;
-      }
-      .identity {
-        font:
-          13px ui-monospace,
-          monospace;
-        color: var(--muted);
+        padding: .73rem .86rem;
+        border-bottom: 1px solid var(--line);
         overflow-wrap: anywhere;
       }
-      .fact-row {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-        gap: 1px;
-        background: #fff;
+      th {
+        background: var(--panel);
+        border-bottom-color: var(--rule);
+        font-size: .94em;
       }
-      .fact-row + .fact-row {
-        border-top: 1px solid var(--line);
+      th, td.num, #queues td:first-child {
+        white-space: nowrap;
       }
-      .cell {
-        background: white;
-        padding: 15px 18px;
+      .num {
+        text-align: right;
       }
-      .cell span {
-        display: block;
-        color: var(--muted);
-        font-size: 12px;
+      #metrics th:first-child {
+        width: 32%;
+        min-width: 14rem;
       }
-      .cell strong {
-        display: block;
-        font-size: 20px;
-        font-weight: 540;
-        margin-top: 5px;
+      #metrics th:nth-child(2) {
+        min-width: 16rem;
       }
-      input {
-        padding: 7px 10px;
-        border: 1px solid var(--line);
-        border-radius: 5px;
-        max-width: 100%;
+      #metricRows td {
+        vertical-align: top;
+        padding-block: .55rem;
       }
-      pre {
-        height: min(60vh, 580px);
-        min-height: 200px;
-        overflow: auto;
-        margin: 0;
-        padding: 16px;
-        line-height: 1.55;
-        background: #142b2c;
-        color: #e2edeb;
-        font-size: 12px;
-        tab-size: 4;
+      #queues td:nth-child(7) {
+        font-size: .92em;
+        min-width: 12em;
+      }
+      #queues tr[data-busy] td:first-child {
+        box-shadow: inset 3px 0 var(--warn);
+        font-weight: bold;
+      }
+      #queues tr[data-busy] td:nth-child(2) {
+        color: var(--warn);
+        font-weight: bold;
       }
       canvas {
-        width: 84px;
-        height: 20px;
+        width: clamp(110px, 14vw, 245px);
+        height: 1.65rem;
         vertical-align: middle;
+        color: var(--accent);
       }
-      .notice {
-        font-size: 13px;
-        margin: 8px 0;
-        min-height: 1em;
+      tr:nth-child(even) canvas {
+        color: var(--trend);
       }
-      [hidden] {
-        display: none !important;
+      tr[data-busy] canvas {
+        color: var(--warn);
       }
-      @media (max-width: 600px) {
-        header > div,
-        main {
-          padding-left: 14px;
-          padding-right: 14px;
+      .actions {
+        gap: .65rem;
+      }
+      pre {
+        height: max(17rem, 60vh);
+        overflow: auto;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        margin: 0;
+        padding: 1rem .6rem;
+        line-height: 1.55;
+        tab-size: 4;
+        font-size: .9rem;
+      }
+      footer {
+        position: sticky;
+        bottom: 0;
+        background: var(--bg);
+        border-top: 1px solid var(--rule);
+        font-size: .9rem;
+        gap: .55rem 1.15rem;
+      }
+      footer button {
+        padding: .25rem .1rem;
+      }
+      kbd {
+        border: 1px solid var(--rule);
+        padding: .14rem .55rem;
+        margin-right: .5rem;
+      }
+      .readonly {
+        color: var(--accent);
+      }
+      @media (min-width: 901px) and (max-height: 860px) {
+        :root {
+          font-size: 14px;
         }
-        td,
-        th {
-          padding: 8px;
+        .bar, .identity, .facts, header, footer {
+          padding-block: .55rem;
         }
-        .bar {
-          padding: 12px;
+        nav button {
+          padding-block: .8rem;
+        }
+        th, td {
+          padding-block: .48rem;
+        }
+      }
+      @media (max-width: 900px) {
+        .facts {
+          display: grid;
+          grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+          gap: .8rem 1rem;
+        }
+        meter, footer, header time {
+          display: none;
+        }
+        th, td {
+          padding: .7rem .55rem;
+        }
+        .scroll {
+          scrollbar-width: thin;
+        }
+        #overview tr > :first-child {
+          position: sticky;
+          left: 0;
+          background: var(--bg);
+          border-right: 1px solid var(--rule);
+          white-space: normal;
+          min-width: 8.25rem;
+        }
+        #overview th:first-child {
+          background: var(--panel);
+        }
+      }
+      @media (max-width: 620px) {
+        header, .bar, .identity {
+          gap: .55rem 1rem;
+        }
+        .subtitle {
+          display: none;
+        }
+        #sample, .spacer {
+          margin-left: 0;
+        }
+        nav {
+          justify-content: space-between;
+          gap: 0;
+        }
+        nav button {
+          font-size: .9rem;
+          padding: .9rem .25rem;
+        }
+        input {
+          width: 100%;
+        }
+        .toolbar {
+          padding-block: .85rem;
+        }
+        .toolbar > small {
+          order: 1;
+          flex-basis: 100%;
+        }
+        .toolbar button:only-of-type {
+          margin-left: auto;
         }
       }
     </style>
   </head>
   <body>
     <header>
-      <div><span class="brand">KyteStore</span><span class="subtitle">Process dashboard</span></div>
+      <span class="brand"><b aria-hidden="true">K</b>KyteStore</span>
+      <span class="subtitle">/ Process dashboard</span>
+      <div class="theme" role="group" aria-label="Theme">
+        <button data-theme="dark" aria-pressed="true">Dark</button>
+        <button data-theme="light" aria-pressed="false">Light</button>
+      </div>
+      <time id="clock" aria-label="Local time"></time>
     </header>
     <main>
-      <h1 id="role">Process dashboard</h1>
-      <p class="identity" id="identity"></p>
+      <div class="bar">
+        <h1 id="role">Process dashboard</h1>
+        <span id="endpoint"></span>
+        <span id="phase"></span>
+        <small id="sample"></small>
+      </div>
+      <div class="identity" id="identity"></div>
       <nav aria-label="Dashboard sections" role="tablist">
-        <button role="tab" aria-selected="true" data-page="overview">Overview</button
-        ><button role="tab" aria-selected="false" data-page="config">Configuration</button
-        ><button role="tab" aria-selected="false" data-page="metrics">Metrics</button
-        ><button role="tab" aria-selected="false" data-page="logs">Logs</button>
+        <button role="tab" id="tab-overview" aria-controls="overview">Overview</button>
+        <button role="tab" id="tab-config" aria-controls="config">Configuration</button>
+        <button role="tab" id="tab-metrics" aria-controls="metrics">Metrics</button>
+        <button role="tab" id="tab-logs" aria-controls="logs">Logs</button>
       </nav>
-      <div id="notice" class="notice muted" role="status" aria-live="polite"></div>
-      <section id="overview">
-        <article>
-          <div class="bar">
-            <h2>Process overview</h2>
-            <small id="sample"></small>
-          </div>
-          <div class="grid" id="facts"></div>
-        </article>
-        <article>
-          <div class="bar">
-            <h2>Queues</h2>
-            <small>Depth in entries · peak since startup</small>
-          </div>
-          <div class="scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Queue</th>
-                  <th>Source</th>
-                  <th class="right">Depth</th>
-                  <th class="right">Limit</th>
-                  <th class="right">Peak</th>
-                  <th class="right">Bytes</th>
-                  <th class="right">Oldest</th>
-                  <th>Last 10 min</th>
-                </tr>
-              </thead>
-              <tbody id="queues"></tbody>
-            </table>
-          </div>
-        </article>
+      <div id="notice" class="note" role="status"></div>
+      <section id="overview" role="tabpanel" aria-labelledby="tab-overview">
+        <dl class="facts" id="facts"></dl>
+        <div class="bar toolbar">
+          <h2>Queues</h2>
+          <small class="spacer">Depth in entries · peak since startup</small>
+          <button data-refresh id="refreshOverview">Refresh</button>
+        </div>
+        <div class="scroll" tabindex="0" role="region" aria-label="Queue measurements">
+          <table>
+            <thead>
+              <tr>
+                <th>Queue</th>
+                <th class="num">Depth</th>
+                <th class="num">Limit</th>
+                <th class="num">Peak</th>
+                <th class="num">Bytes</th>
+                <th class="num">Oldest</th>
+                <th>Source</th>
+                <th>Last 10 min</th>
+              </tr>
+            </thead>
+            <tbody id="queues"></tbody>
+          </table>
+        </div>
+        <p id="queueNote" class="note"></p>
       </section>
-      <section id="config" hidden>
-        <article>
-          <div class="bar">
-            <h2>Effective configuration</h2>
-            <input id="cfgFilter" type="search" placeholder="Filter settings" aria-label="Filter settings" />
-          </div>
-          <div class="scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Setting</th>
-                  <th>Effective value</th>
-                  <th>Source</th>
-                  <th>Applies</th>
-                </tr>
-              </thead>
-              <tbody id="cfgRows"></tbody>
-            </table>
-          </div>
-        </article>
+      <section id="config" role="tabpanel" aria-labelledby="tab-config" hidden>
+        <div class="bar toolbar">
+          <h2>Effective configuration</h2>
+          <small id="cfgCount"></small>
+          <input id="cfgFilter" class="spacer" type="search" placeholder="Filter settings" aria-label="Filter settings" />
+          <button data-refresh id="refreshConfig">Refresh</button>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Setting</th>
+                <th>Effective value</th>
+                <th>Source</th>
+                <th>Applies</th>
+              </tr>
+            </thead>
+            <tbody id="cfgRows"></tbody>
+          </table>
+        </div>
       </section>
-      <section id="metrics" hidden>
-        <article>
-          <div class="bar">
-            <h2>Process metrics</h2>
-            <input
-              id="metricFilter"
-              type="search"
-              placeholder="Filter metrics or labels"
-              aria-label="Filter metrics or labels"
-            /><button id="refreshMetrics">Refresh</button><a href="/metrics">OpenMetrics</a>
-          </div>
-          <div class="scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Metric</th>
-                  <th>Series labels</th>
-                  <th class="right">Value</th>
-                </tr>
-              </thead>
-              <tbody id="metricRows"></tbody>
-            </table>
-          </div>
-        </article>
+      <section id="metrics" role="tabpanel" aria-labelledby="tab-metrics" hidden>
+        <div class="bar toolbar">
+          <h2>Process metrics</h2>
+          <small id="metricCount"></small>
+          <input id="metricFilter" class="spacer" type="search" placeholder="Filter metrics or labels" aria-label="Filter metrics or labels" />
+          <button data-refresh id="refreshMetrics">Refresh</button>
+          <a href="/metrics">OpenMetrics</a>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>Series labels</th>
+                <th class="num">Value</th>
+              </tr>
+            </thead>
+            <tbody id="metricRows"></tbody>
+          </table>
+        </div>
       </section>
-      <section id="logs" hidden>
-        <article>
-          <div class="bar">
-            <h2>Process log</h2>
-            <small id="logSource"></small>
-            <div>
-              <button id="older" disabled>Earlier entries</button>
-              <button id="latest">Refresh to latest</button>
-            </div>
+      <section id="logs" role="tabpanel" aria-labelledby="tab-logs" hidden>
+        <div class="bar toolbar">
+          <h2>Process log</h2>
+          <small id="logSource"></small>
+          <div class="actions spacer">
+            <button id="older" disabled>Earlier entries</button>
+            <button id="latest">Refresh to latest</button>
           </div>
-          <pre id="log" tabindex="0" aria-label="Process log entries"></pre>
-        </article>
+        </div>
+        <pre id="log" tabindex="0" aria-label="Process log entries"></pre>
       </section>
     </main>
+    <footer aria-label="Keyboard shortcuts">
+      <button data-key="1"><kbd>1</kbd>Overview</button>
+      <button data-key="2"><kbd>2</kbd>Configuration</button>
+      <button data-key="3"><kbd>3</kbd>Metrics</button>
+      <button data-key="4"><kbd>4</kbd>Logs</button>
+      <button data-key="/" hidden><kbd>/</kbd>Find</button>
+      <button data-key="r"><kbd>R</kbd>Refresh</button>
+      <button data-key="t"><kbd>T</kbd>Theme</button>
+      <strong class="readonly">READ ONLY</strong>
+    </footer>
     <script>
       "use strict";
-      const by = (id) => document.getElementById(id),
-        tabs = [...document.querySelectorAll("[role=tab]")],
-        pages = tabs.map((x) => x.dataset.page);
-      let active = "",
-        seq = 0,
-        older = "",
-        config = [],
-        metrics = [],
-        busy = false;
+      const by = (id) => document.getElementById(id);
+      const tabs = [...document.querySelectorAll("[role=tab]")];
+      const pages = tabs.map((tab) => tab.getAttribute("aria-controls"));
+      const themes = document.querySelectorAll("[data-theme]");
+      const shortcuts = document.querySelectorAll("[data-key]");
+      const filters = { config: by("cfgFilter"), metrics: by("metricFilter") };
+      const clock = new Intl.DateTimeFormat("en-GB", { timeStyle: "medium" });
+      let active, lastStatus, busy = false, seq = 0, older = "";
+      let config = [], metrics = [];
+
       const elem = (tag, text, cls) => {
         const e = document.createElement(tag);
         if (text !== undefined) e.textContent = text;
         if (cls) e.className = cls;
         return e;
       };
-      const n = (v) => (v == null ? "—" : Number(v).toLocaleString("en-US")),
-        size = (v) => {
-          if (v == null) return "—";
-          const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-          let i = 0;
-          while (v >= 1024 && i < units.length - 1) {
-            v /= 1024;
-            i++;
-          }
-          return Number(v.toFixed(2)) + " " + units[i];
-        };
+      const n = (v) => (v == null ? "—" : Number(v).toLocaleString("en-US"));
+      function size(v) {
+        if (v == null) return "—";
+        const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+        let i = 0;
+        while (v >= 1024 && i < units.length - 1) {
+          v /= 1024;
+          i++;
+        }
+        return Number(v.toFixed(2)) + " " + units[i];
+      }
       function rows(id, data) {
         const f = document.createDocumentFragment();
         for (const cols of data) {
@@ -387,9 +552,147 @@
         }
         by(id).replaceChildren(f);
       }
-      const notice = (t) => {
-        by("notice").textContent = t;
-      };
+
+      function setTheme(value) {
+        document.documentElement.dataset.theme = value;
+        for (const button of themes) button.setAttribute("aria-pressed", button.dataset.theme === value);
+        if (lastStatus) drawTrends(lastStatus);
+      }
+      function chooseTheme(value) {
+        setTheme(value);
+        try {
+          localStorage.setItem("kytestore.theme", value);
+        } catch {
+          // Storage can be disabled on a management origin. The current tab still switches.
+        }
+      }
+      for (const button of themes) button.onclick = () => chooseTheme(button.dataset.theme);
+      let initialTheme = "dark";
+      try {
+        if (localStorage.getItem("kytestore.theme") === "light") initialTheme = "light";
+      } catch {}
+      setTheme(initialTheme);
+
+      function drawTrends(v) {
+        const end = v.sample_ms;
+        for (const [i, row] of [...by("queues").rows].entries()) {
+          const points = v.history.filter((p) => p[i + 1] != null);
+          const cell = row.cells[7];
+          if (!points.length) {
+            cell.textContent = "—";
+            continue;
+          }
+          const graph = elem("canvas");
+          cell.replaceChildren(graph);
+          graph.width = 440;
+          graph.height = 54;
+          const peak = Math.max(...points.map((p) => p[i + 1]));
+          const label = v.queues[i][0] + " · recent peak " + n(peak) + " · " + points.length + " samples";
+          graph.setAttribute("aria-label", label);
+          graph.title = label;
+          const ctx = graph.getContext("2d");
+          ctx.strokeStyle = ctx.fillStyle = getComputedStyle(graph).color;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          let previous = 0, x, y;
+          for (const p of points) {
+            x = 5 + 430 * Math.max(0, 1 - (end - p[0]) / 600000);
+            y = 48 - (p[i + 1] * 42) / Math.max(1, peak);
+            // Keep gaps in the ten-minute window visible if the owner stopped publishing.
+            if (!previous || p[0] - previous > 15000) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+            previous = p[0];
+          }
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(x, y, 4, 0, 2 * Math.PI);
+          ctx.fill();
+        }
+      }
+      function overview(v) {
+        lastStatus = v;
+        by("role").textContent = v.role;
+        document.title = v.role + " | KyteStore";
+        by("identity").replaceChildren();
+        for (const [key, id] of [["Node", v.node_id], ["Disk", v.disk_id]]) {
+          if (id) {
+            const item = elem("div");
+            item.append(elem("span", key + " "), id);
+            by("identity").append(item);
+          }
+        }
+        by("phase").textContent = v.phase;
+        by("phase").classList.toggle("serving", v.phase === "serving" && v.sample_current);
+        by("sample").classList.toggle("stale", !v.sample_current);
+        by("sample").textContent = v.sample_ms
+          ? (v.sample_current ? "Sampled " : "Stale sample · ") + clock.format(v.sample_ms)
+          : "Awaiting first sample";
+
+        const facts = by("facts");
+        facts.replaceChildren();
+        const add = (label, value) => {
+          const item = elem("div"), dd = elem("dd", value);
+          item.append(elem("dt", label), dd);
+          facts.append(item);
+          return dd;
+        };
+        add("PID", v.pid);
+        add("Monitoring since", clock.format(v.started_ms));
+        add("CPU cores", v.cpu_millicores == null ? "—" : (v.cpu_millicores / 1000).toFixed(2));
+        add("RSS", size(v.rss_bytes));
+        add("Threads", n(v.threads));
+        if (v.role === "ChunkServer") {
+          const used = add("Physical / Usable", size(v.used_bytes) + " / " + size(v.usable_bytes));
+          if (v.used_bytes != null && v.usable_bytes > 0 && v.used_bytes <= v.usable_bytes) {
+            const meter = elem("meter");
+            meter.setAttribute("aria-label", "Physical disk utilization");
+            meter.value = v.used_bytes / v.usable_bytes;
+            meter.title = (meter.value * 100).toFixed(1) + "%";
+            used.append(meter);
+          }
+          add("Free", size(v.free_bytes));
+          add("Logical data", size(v.logical_bytes));
+        }
+        rows("queues", v.queues.map(([name, source, depth, limit, peak, bytes, age]) => [
+          [name], [n(depth), "num"], [n(limit), "num"], [n(peak), "num"],
+          [size(bytes), "num"], [age == null ? "—" : age < 1000 ? n(age) + " µs" : n(age / 1000) + " ms", "num"],
+          [source, "muted"], [],
+        ]));
+        // MS and RS publish counts. Only show byte and age columns when the process supplies them.
+        const table = by("queues").closest("table");
+        for (const column of [4, 5]) {
+          const measured = v.queues.some((q) => q[column + 1] != null);
+          for (const row of table.rows) row.cells[column].hidden = !measured;
+        }
+        for (const [i, row] of [...by("queues").rows].entries()) {
+          const [, , depth, limit] = v.queues[i];
+          if (limit > 0 && depth >= limit) row.dataset.busy = "";
+        }
+        by("queueNote").textContent = v.queues.length ? "" : "No queue measurements yet.";
+        drawTrends(v);
+      }
+
+      function filterConfig() {
+        const f = filters.config.value.trim().toLowerCase();
+        const found = config.filter((a) => a.slice(0, 3).join(" ").toLowerCase().includes(f));
+        rows("cfgRows", found.map(([k, v, s, d]) => [[k], [v], [s, "muted"], [d ? "Runtime" : "Startup"]]));
+        by("cfgCount").textContent = found.length + " / " + config.length + " settings";
+      }
+      function filterMetrics() {
+        const f = filters.metrics.value.trim().toLowerCase();
+        const found = metrics.filter(([name, labels]) => (name + " " + labels).toLowerCase().includes(f));
+        rows("metricRows", found.slice(0, 200).map(([k, l, v]) => [[k], [l, "muted"], [v, "num"]]));
+        by("metricCount").textContent = found.length > 200
+          ? "Showing 200 of " + found.length + " series. Filter to narrow the list."
+          : found.length + " / " + metrics.length + " series";
+      }
+      function parseMetrics(raw) {
+        return raw.split("\n").filter((s) => s && !s.startsWith("#")).map((s) => {
+          const i = s.lastIndexOf(" "), tag = s.slice(0, i), start = tag.indexOf("{");
+          return [start < 0 ? tag : tag.slice(0, start), start < 0 ? "" : tag.slice(start + 1, -1), s.slice(i + 1)];
+        });
+      }
+
       async function load(path, json = true) {
         const r = await fetch(path, { cache: "no-store" });
         if (!r.ok) {
@@ -398,119 +701,11 @@
         }
         return json ? r.json() : r.text();
       }
-      function overview(v) {
-        by("role").textContent = v.role;
-        document.title = v.role + " | KyteStore";
-        by("identity").textContent = [
-          v.node_id && "Node " + v.node_id,
-          v.disk_id && "Disk " + v.disk_id,
-          "PID " + v.pid,
-        ]
-          .filter(Boolean)
-          .join("   ·   ");
-        by("sample").textContent = v.sample_ms
-          ? "Sampled " + new Date(v.sample_ms).toLocaleTimeString()
-          : "Awaiting first sample";
-        const facts = [
-          ["State", v.phase],
-          ["Monitoring since", new Date(v.started_ms).toLocaleTimeString()],
-          ["Resident memory", size(v.rss_bytes)],
-          ["CPU cores used", v.cpu_millicores == null ? "—" : (v.cpu_millicores / 1000).toFixed(2)],
-          ["OS threads", n(v.threads)],
-        ];
-        const tiles = (values) => {
-          const group = elem("div", undefined, "fact-row");
-          for (const [k, val] of values) {
-            const e = elem("div", undefined, "cell");
-            e.append(elem("span", k), elem("strong", val));
-            group.append(e);
-          }
-          return group;
-        };
-        const groups = [tiles(facts)];
-        if (v.role === "ChunkServer")
-          groups.push(
-            tiles([
-              ["Usable capacity", size(v.usable_bytes)],
-              ["Physical use", size(v.used_bytes)],
-              ["Free capacity", size(v.free_bytes)],
-              ["Live logical data", size(v.logical_bytes)],
-            ]),
-          );
-        by("facts").replaceChildren(...groups);
-        rows(
-          "queues",
-          v.queues.map(([k, s, d, l, p, b, a]) => [
-            [k],
-            [s, "muted"],
-            [n(d), "num"],
-            [n(l), "num"],
-            [n(p), "num"],
-            [size(b), "num"],
-            [a == null ? "—" : a < 1000 ? n(a) + " µs" : n(a / 1000) + " ms", "num"],
-          ]),
-        );
-        [...by("queues").rows].forEach((r, j) => {
-          const cell = r.insertCell(),
-            c = elem("canvas");
-          c.width = 168;
-          c.height = 40;
-          c.setAttribute("aria-label", "Recent depth");
-          cell.append(c);
-          const x = c.getContext("2d");
-          const samples = v.history.filter((row) => row[j + 1] != null);
-          if (!samples.length) return;
-          const peak = Math.max(1, ...samples.map((row) => row[j + 1]));
-          x.strokeStyle = x.fillStyle = "#18786b";
-          x.lineWidth = 2;
-          x.beginPath();
-          let previous = 0,
-            lastX = 0,
-            lastY = 0;
-          for (const row of samples) {
-            lastX = 2 + 164 * Math.max(0, 1 - (v.sample_ms - row[0]) / 600000);
-            lastY = 37 - (row[j + 1] * 33) / peak;
-            if (!previous || row[0] - previous > 15000) x.moveTo(lastX, lastY);
-            else x.lineTo(lastX, lastY);
-            previous = row[0];
-          }
-          x.stroke();
-          x.beginPath();
-          x.arc(lastX, lastY, 2, 0, 2 * Math.PI);
-          x.fill();
-        });
-      }
-      function cfg() {
-        const f = by("cfgFilter").value.toLowerCase();
-        rows(
-          "cfgRows",
-          config
-            .filter((a) => a.slice(0, 3).join(" ").toLowerCase().includes(f))
-            .map(([k, v, s, d]) => [[k, "mono"], [v], [s], [d ? "Runtime" : "Startup"]]),
-        );
-      }
-      function met() {
-        const f = by("metricFilter").value.toLowerCase(),
-          found = metrics.filter((a) => (a[0] + a[1]).toLowerCase().includes(f));
-        rows(
-          "metricRows",
-          found.slice(0, 200).map(([k, l, v]) => [
-            [k, "mono"],
-            [l, "muted"],
-            [v, "num"],
-          ]),
-        );
-        notice(
-          found.length > 200
-            ? "Showing 200 of " + found.length + " series. Filter to narrow the list."
-            : found.length + " series",
-        );
-      }
       async function refresh(before = "") {
-        const current = ++seq,
-          page = active;
+        const current = ++seq, page = active;
         busy = true;
-        notice("");
+        by(page).setAttribute("aria-busy", "true");
+        by("notice").textContent = "";
         if (page === "logs") {
           by("older").disabled = true;
           by("latest").disabled = true;
@@ -518,80 +713,110 @@
         try {
           if (page === "overview") {
             const v = await load("/api/status");
-            if (current === seq) overview(v);
+            if (current === seq || !lastStatus) overview(v);
           } else if (page === "config") {
             const v = await load("/api/config");
-            if (current === seq) {
-              config = v;
-              cfg();
-            }
+            if (current !== seq) return;
+            config = v;
+            filterConfig();
           } else if (page === "metrics") {
             const raw = await load("/metrics", false);
-            if (current === seq) {
-              metrics = raw
-                .split("\n")
-                .filter((s) => s && !s.startsWith("#"))
-                .map((s) => {
-                  const i = s.lastIndexOf(" "),
-                    tag = s.slice(0, i),
-                    start = tag.indexOf("{");
-                  return [
-                    start < 0 ? tag : tag.slice(0, start),
-                    start < 0 ? "" : tag.slice(start + 1, -1),
-                    s.slice(i + 1),
-                  ];
-                });
-              met();
-            }
+            if (current !== seq) return;
+            metrics = parseMetrics(raw);
+            filterMetrics();
           } else {
             const p = await load("/api/logs" + (before ? "?before=" + before : ""));
-            if (current === seq) {
-              older = p.before;
-              by("log").textContent = p.text;
-              by("logSource").textContent = p.source + (p.clipped ? " · long entry clipped" : "");
-              by("log").scrollTop = before ? 0 : by("log").scrollHeight;
-              if (!p.text) notice("No entries for this process.");
-            }
+            if (current !== seq) return;
+            older = p.before;
+            by("log").textContent = p.text;
+            by("logSource").textContent = p.source + (p.clipped ? " · long entry clipped" : "");
+            by("log").scrollTop = before ? 0 : by("log").scrollHeight;
+            if (!p.text) by("notice").textContent = "No entries for this process.";
           }
         } catch (e) {
-          if (current === seq) {
-            notice(e.message);
-            if (page === "logs" && e.status === 409) older = "";
+          if (current !== seq) return;
+          by("notice").textContent = "Refresh failed · " + e.message;
+          if (page === "logs" && e.status === 409) older = "";
+          if (page === "overview") {
+            by("phase").textContent = "Status unavailable";
+            by("phase").classList.remove("serving");
+            by("sample").classList.add("stale");
           }
         } finally {
           if (current === seq) {
             busy = false;
+            by(page).setAttribute("aria-busy", "false");
             by("latest").disabled = false;
             by("older").disabled = !older;
           }
         }
       }
-      function select(page) {
-        active = pages.includes(page) ? page : "overview";
-        for (const t of tabs) {
-          const on = t.dataset.page === active;
-          t.setAttribute("aria-selected", on);
-          by(t.dataset.page).hidden = !on;
-        }
+      function selectPage() {
+        const hash = location.hash.slice(1);
+        active = pages.includes(hash) ? hash : "overview";
+        tabs.forEach((tab, i) => {
+          const on = pages[i] === active;
+          tab.setAttribute("aria-selected", on);
+          tab.tabIndex = on ? 0 : -1;
+          by(pages[i]).hidden = !on;
+          if (!on) by(pages[i]).removeAttribute("aria-busy");
+        });
+        by("phase").hidden = by("sample").hidden = active !== "overview";
+        document.querySelector('[data-key="/"]').hidden = !filters[active];
         refresh();
       }
-      tabs.forEach(
-        (t) =>
-          (t.onclick = () => {
-            location.hash = t.dataset.page;
-          }),
-      );
-      onhashchange = () => select(location.hash.slice(1));
+      function openPage(i) {
+        // Hash navigation alone moves focus into the panel and breaks the next arrow key.
+        if (pages[i] !== active) {
+          history.pushState(null, "", "#" + pages[i]);
+          selectPage();
+          window.scrollTo(0, 0);
+        }
+        tabs[i].focus();
+      }
+      tabs.forEach((tab, i) => {
+        tab.onclick = () => openPage(i);
+        tab.onkeydown = (e) => {
+          const next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[e.key];
+          if (next === undefined || e.altKey || e.ctrlKey || e.metaKey) return;
+          e.preventDefault();
+          openPage((next + tabs.length) % tabs.length);
+        };
+      });
+      function shortcut(key) {
+        if (key === "t") chooseTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+        else if (key === "r" && !busy) refresh();
+        else if (key === "/") filters[active]?.focus();
+        else if (/^[1-4]$/.test(key)) openPage(Number(key) - 1);
+      }
+      for (const button of shortcuts) button.onclick = () => shortcut(button.dataset.key);
+      document.addEventListener("keydown", (e) => {
+        if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.repeat || e.isComposing) return;
+        if (e.target instanceof HTMLInputElement) {
+          if (e.key === "Escape") by("tab-" + active).focus();
+          return;
+        }
+        if (e.target.isContentEditable) return;
+        const key = e.key.toLowerCase();
+        if (key === "/" && filters[active]) e.preventDefault();
+        shortcut(key);
+      });
       by("latest").onclick = () => refresh();
       by("older").onclick = () => refresh(older);
-      by("cfgFilter").oninput = cfg;
-      by("metricFilter").oninput = met;
-      by("refreshMetrics").onclick = () => refresh();
-      select(location.hash.slice(1));
-      if (active !== "overview")
-        load("/api/status")
-          .then(overview)
-          .catch(() => {});
+      by("cfgFilter").oninput = filterConfig;
+      by("metricFilter").oninput = filterMetrics;
+      for (const button of document.querySelectorAll("[data-refresh]")) button.onclick = () => shortcut("r");
+      by("endpoint").textContent = "Management " + location.host;
+      const tick = () => (by("clock").textContent = clock.format(Date.now()));
+      tick();
+      setInterval(tick, 1000);
+      onhashchange = selectPage;
+      selectPage();
+      if (active !== "overview") {
+        load("/api/status").then((v) => {
+          if (!lastStatus) overview(v);
+        }).catch(() => {});
+      }
       setInterval(() => {
         if (active === "overview" && !document.hidden && !busy) refresh();
       }, 5000);

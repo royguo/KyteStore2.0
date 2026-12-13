@@ -137,6 +137,10 @@ func TestOccupiedMonitoringPort(t *testing.T) {
 	if err != nil || !bytes.Contains(raw, []byte("10.0.0.12:9108")) {
 		t.Fatal("plugin targets lost on restart", err)
 	}
+	ini, err := os.ReadFile(filepath.Join(state, "grafana.ini"))
+	if err != nil || !bytes.Contains(ini, []byte("allow_embedding = true")) || !bytes.Contains(ini, []byte("http_addr = 127.0.0.1")) {
+		t.Fatal("expected embedded loopback Grafana", err)
+	}
 	cfg, err := os.ReadFile(filepath.Join(state, "prometheus.yml"))
 	if err != nil {
 		t.Fatal(err)
@@ -174,6 +178,9 @@ func TestConsoleWithGrafanaMounted(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(method, "/grafana/api/ds/query", nil))
+		if response.Header().Get("X-Frame-Options") != "SAMEORIGIN" || response.Header().Get("Content-Security-Policy") != "frame-ancestors 'self'" {
+			t.Fatal("external framing was not blocked")
+		}
 		if response.Code != 200 || response.Body.String() != method+" /grafana/api/ds/query" {
 			t.Fatal(method, response.Code, response.Body.String())
 		}

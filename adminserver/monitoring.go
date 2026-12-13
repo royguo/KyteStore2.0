@@ -141,6 +141,8 @@ http_addr = 127.0.0.1
 http_port = %d
 root_url = %s/grafana/
 serve_from_sub_path = true
+[security]
+allow_embedding = true
 [database]
 max_open_conn = 5
 max_idle_conn = 2

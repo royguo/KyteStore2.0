@@ -40,7 +40,12 @@ func (c *Console) handler() http.Handler {
 	if c.config.Monitoring {
 		mux.HandleFunc("GET /api/v1/plugins/kitecache", c.kiteCacheSamples)
 		u, _ := url.Parse("http://" + loopback(c.config.GrafPort))
-		proxy := &httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(u); p.Out.Host = p.In.Host; p.SetXForwarded() }, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		proxy := &httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(u); p.Out.Host = p.In.Host; p.SetXForwarded() }, ModifyResponse: func(resp *http.Response) error {
+			// Limit embedding to the console origin, including for the direct Grafana UI.
+			resp.Header.Set("X-Frame-Options", "SAMEORIGIN")
+			resp.Header.Add("Content-Security-Policy", "frame-ancestors 'self'")
+			return nil
+		}, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "Grafana is starting or unavailable", 503)
 		}}
 		mux.Handle("/grafana/", proxy)
@@ -58,6 +63,10 @@ func (c *Console) handler() http.Handler {
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if !strings.HasPrefix(r.URL.Path, "/grafana/") {
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+			w.Header().Set("X-Frame-Options", "DENY")
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/metrics" {
 			w.Header().Set("Cache-Control", "no-store")
 		}
@@ -114,8 +123,11 @@ func serve(args []string) error {
 			return e
 		}
 		supervise(ctx, children, &wg)
+		wg.Add(1)
+		go func() { defer wg.Done(); console.collectPerformance(ctx) }()
 	}
-	wg.Add(1)
+	wg.Add(2)
+	go func() { defer wg.Done(); console.expireViews(ctx) }()
 	go func() { defer wg.Done(); console.run(ctx) }()
 	server := &http.Server{Handler: console.handler(), ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
 	done := make(chan error, 1)

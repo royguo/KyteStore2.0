@@ -1,0 +1,92 @@
+"""Check the AdminServer navigation and real embedded Grafana on demand."""
+
+from urllib.parse import parse_qs, urlparse
+
+from playwright.sync_api import expect, sync_playwright
+
+
+def verify_admin_browser(executable, origin, targets, monitoring):
+    disk = next(t for t in targets if t["role"] == "cs")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=executable)
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(origin)
+        expect(page.locator("#summary")).to_contain_text("7411")
+        expect(page.locator("#roles tbody tr")).to_have_count(3)
+        page.locator('[data-page="topology"]').click()
+        expect(page.locator("#list tbody tr")).to_have_count(1)
+        page.keyboard.press("Enter")
+        expect(page.locator("#node-scope")).to_contain_text(disk["node"])
+        expect(page.locator("#list tbody tr")).to_have_count(2)
+        page.locator("#search").fill(disk["disk"])
+        expect(page.locator("#list tbody tr")).to_have_count(1)
+        page.locator("#list tbody a").first.click()
+        expect(page.locator("#detail-body")).to_contain_text("I/O outstanding")
+        page.locator('[data-kind="metrics"]').click()
+        if monitoring:
+            verify_grafana(page, origin, targets, disk, errors)
+        else:
+            expect(page.locator("#chart-message")).to_contain_text("Monitoring is disabled")
+            expect(page.locator("#detail-body")).to_contain_text("kytestore_chunkserver")
+            expect(page.locator("iframe")).to_have_count(0)
+        page.goto(origin + "/?disk=" + disk["disk"] + "&tab=logs")
+        expect(page.locator("#detail-body pre")).to_be_visible()
+        page.set_viewport_size({"width": 375, "height": 760})
+        page.goto(origin)
+        expect(page.locator("#summary")).to_contain_text("7411")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert not errors, errors
+        browser.close()
+
+
+def verify_grafana(page, origin, targets, disk, errors):
+    def inspect(response):
+        if "/api/ds/query" in response.url and not response.ok:
+            errors.append(f"Grafana datasource query failed with {response.status}")
+
+    def frame(board, title, **filters):
+        expect(page.locator("iframe")).to_have_count(1, timeout=15000)
+        panel = page.frame_locator("iframe")
+        expect(panel.get_by_text(title, exact=True).first).to_be_visible(timeout=30000)
+        path = urlparse(page.locator("iframe").get_attribute("src"))
+        query = parse_qs(path.query)
+        assert not path.netloc and path.path == f"/grafana/d/kytestore-{board}/"
+        for k, v in filters.items():
+            assert query[k] == [v], query
+        return panel
+
+    page.on("response", inspect)
+    disk_scope = {"var-disk": disk["disk"], "_dash.hideVariables": "true"}
+    frame("disks", "Measured disks", **disk_scope)
+    direct = urlparse(page.locator("#full").get_attribute("href"))
+    assert direct.path == "/grafana/d/kytestore-disks/"
+    assert parse_qs(direct.query)["var-disk"] == [disk["disk"]] and "kiosk" not in direct.query
+    page.select_option("#window", "15m")
+    frame("disks", "Measured disks", **disk_scope, **{"from": "now-15m"})
+    page.locator('button[data-theme="light"]').click()
+    frame("disks", "Measured disks", theme="light", **disk_scope)
+    page.select_option("#board", "health")
+    frame("health", "Awaiting RS confirmation", **disk_scope)
+    for role in ["ms", "rs"]:
+        endpoint = next(t["rpc"] for t in targets if t["role"] == role)
+        page.goto(origin + f"/?page={role}&key={endpoint}&tab=metrics")
+        panel = frame("control", "Ready endpoints", **{"var-endpoint": endpoint, "var-service": role})
+        expect(panel.get_by_text("100.00%", exact=True).first).to_be_visible(timeout=20000)
+    page.goto(origin + "/?page=metrics&node=" + disk["node"])
+    frame("cluster", "RS directory", **{"var-node": disk["node"]})
+    page.select_option("#board", "disks")
+    frame("disks", "Measured disks", **{"var-node": disk["node"]})
+    page.select_option("#board", "kitecache")
+    frame("kitecache", "KiteCache scrape health")
+    page.route("**/grafana/api/dashboards/uid/*", lambda route: route.fulfill(status=503))
+    page.locator("#refresh").click()
+    expect(page.locator("#chart-message")).to_contain_text("unavailable")
+    expect(page.locator("iframe")).to_have_count(0)
+    assert "7411" in page.locator("#summary").inner_text()
+    raw = page.request.get(origin + "/api/v1/process/cs/" + disk["disk"] + "/metrics")
+    assert raw.ok and "kytestore_chunkserver" in raw.text()
+    page.unroute("**/grafana/api/dashboards/uid/*")
+    page.locator("#refresh").click()
+    frame("kitecache", "KiteCache scrape health")

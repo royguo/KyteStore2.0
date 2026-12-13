@@ -17,7 +17,7 @@ func (c *Console) freshnessWindow() time.Duration {
 }
 
 func (c *Console) confirmed(cat Catalog, live bool, now time.Time) bool {
-	return live && !cat.At.IsZero() && now.Sub(cat.At) <= c.freshnessWindow()
+	return live && !cat.At.IsZero() && now.Before(cat.At.Add(c.freshnessWindow()))
 }
 
 // Charge an interval to disks that began it live. A directory gap, a new registration or either
@@ -43,7 +43,7 @@ func nextLeaseHistory(old Catalog, index map[string]Target, history map[string]l
 }
 
 func (s Sample) freshCapacity(now time.Time, maxAge time.Duration) bool {
-	return now.Sub(s.received) <= maxAge && s.Used != nil && s.Capacity != nil && *s.Capacity > 0 && *s.Used <= *s.Capacity
+	return now.Before(s.received.Add(maxAge)) && s.Used != nil && s.Capacity != nil && *s.Capacity > 0 && *s.Used <= *s.Capacity
 }
 
 func indicator(value bool) int {
@@ -74,9 +74,10 @@ func (c *Console) inventoryMetrics(w http.ResponseWriter, _ *http.Request) {
 		{"inventory_live", "gauge", "Whether AdminServer has a recent confirmed RS directory."},
 		{"inventory_timestamp_seconds", "gauge", "Unix timestamp of the last complete RS directory walk."},
 		{"registered_targets", "gauge", "Registered processes in the last complete directory, by role."},
-		{"live_targets", "gauge", "Processes with a live lease at the last confirmed directory walk, by role."},
+		{"live_targets", "gauge", "Processes with a currently valid lease in the latest confirmed directory, by role."},
 		{"disk_registered", "gauge", "One per registered disk with its last RS access policy."},
-		{"disk_lease_live", "gauge", "Whether the disk lease was live at the last confirmed directory walk."},
+		{"disk_lease_live", "gauge", "Whether the disk lease is currently valid in the latest confirmed directory."},
+		{"disk_lease_pending", "gauge", "Local deadline passed after the last confirmed directory walk, awaiting RS confirmation."},
 		{"disk_lease_losses_total", "counter", "Observed live-to-expired transitions outside administrative offline periods."},
 		{"disk_observed_live_seconds_total", "counter", "Time between consecutive confirmed observations starting with a live disk, excluding offline policies."},
 		{"disk_capacity_sampled", "gauge", "Whether a current lease has a recent valid physical capacity sample."},
@@ -94,7 +95,7 @@ func (c *Console) inventoryMetrics(w http.ResponseWriter, _ *http.Request) {
 	var registered, active [3]int
 	roles := [...]string{"cs", "ms", "rs"}
 	for _, t := range cat.Targets {
-		lease := t.Expires.After(cat.At)
+		lease := t.Expires.After(now)
 		for i, role := range roles {
 			if t.Role == role {
 				registered[i]++
@@ -111,6 +112,7 @@ func (c *Console) inventoryMetrics(w http.ResponseWriter, _ *http.Request) {
 			continue
 		}
 		fmt.Fprintf(b, "%sdisk_lease_live{%s,policy=%q} %d\n", prefix, disk, t.Policy, indicator(lease))
+		fmt.Fprintf(b, "%sdisk_lease_pending{%s,policy=%q} %d\n", prefix, disk, t.Policy, indicator(!lease && t.Expires.After(cat.At)))
 		h := history[t.Disk]
 		fmt.Fprintf(b, "%sdisk_lease_losses_total{%s} %d\n%sdisk_observed_live_seconds_total{%s} %g\n", prefix, disk, h.losses, prefix, disk, h.seconds)
 		s := samples[t.key()]
