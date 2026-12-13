@@ -12,28 +12,28 @@ using kytestore::SystemUtil;
 Status PlacementDirectory::Fetch(uint64_t deadline, std::shared_ptr<const PlacementPolicy>& view,
                                  uint64_t& valid_until) {
   const auto as_of = SystemUtil::MonotonicMicros();
-  root::DiskPage page;
-  page.view = root::DiskPage::View::WithOffline;
-  page.limit = root::DiskPage::kMaxEntries;
-  std::vector<root::LiveDisk> disks;
+  coordinator::DiskPage page;
+  page.view = coordinator::DiskPage::View::WithOffline;
+  page.limit = coordinator::DiskPage::kMaxEntries;
+  std::vector<coordinator::LiveDisk> disks;
   for (;;) {
     const auto start = SystemUtil::MonotonicMicros();
     if (deadline <= start) return {KYTESTORE_DEADLINE_EXCEEDED, "disk directory refresh timed out"};
-    std::vector<root::LiveDisk> batch;
-    auto result = roots_.ListDisks(page, batch, deadline - start);
+    std::vector<coordinator::LiveDisk> batch;
+    auto result = coordinators_.ListDisks(page, batch, deadline - start);
     if (!result.ok()) {
-      if (result.code == root::Code::kClusterMismatch)
-        return {KYTESTORE_UNAVAILABLE, "RS cluster mismatch during placement discovery"};
+      if (result.code == coordinator::Code::kClusterMismatch)
+        return {KYTESTORE_UNAVAILABLE, "Coordinator cluster mismatch during placement discovery"};
       return {static_cast<kytestore_status_t>(result.code), result.message};
     }
-    if (batch.size() > page.limit) return {KYTESTORE_PROTOCOL_ERROR, "oversized RS disk directory page"};
+    if (batch.size() > page.limit) return {KYTESTORE_PROTOCOL_ERROR, "oversized Coordinator disk directory page"};
     for (auto& disk : batch) {
       if (disk.disk_id <= page.after_disk_id || disk.node_id.empty() ||
-          (disk.access != root::DiskAccess::Offline &&
-           (!disk.session || !root::MembershipPolicy::ValidEndpoint(disk.endpoint))))
-        return {KYTESTORE_PROTOCOL_ERROR, "invalid RS disk identity, endpoint or page order"};
+          (disk.access != coordinator::DiskAccess::Offline &&
+           (!disk.session || !coordinator::MembershipPolicy::ValidEndpoint(disk.endpoint))))
+        return {KYTESTORE_PROTOCOL_ERROR, "invalid Coordinator disk identity, endpoint or page order"};
       page.after_disk_id = disk.disk_id;
-      if (disk.access == root::DiskAccess::Offline || (disk.accepts_new_groups && disk.remaining_lease_us))
+      if (disk.access == coordinator::DiskAccess::Offline || (disk.accepts_new_groups && disk.remaining_lease_us))
         disks.push_back(std::move(disk));
     }
     if (batch.size() < page.limit) break;
@@ -41,11 +41,11 @@ Status PlacementDirectory::Fetch(uint64_t deadline, std::shared_ptr<const Placem
   const uint64_t now = SystemUtil::MonotonicMicros();
   if (deadline <= now) return {KYTESTORE_DEADLINE_EXCEEDED, "disk directory refresh timed out"};
   valid_until = now + 2 * refresh_us_;
-  // Charge the whole directory walk against each lease. RS and MS clocks need
+  // Charge the whole directory walk against each lease. Coordinator and MS clocks need
   // no synchronization and a slow final page cannot extend an earlier lease.
   const auto elapsed = now - as_of;
   std::erase_if(disks, [&](const auto& d) {
-    if (d.access == root::DiskAccess::Offline) return false;
+    if (d.access == coordinator::DiskAccess::Offline) return false;
     if (d.remaining_lease_us <= elapsed) return true;
     valid_until = std::min(valid_until, as_of + std::min(d.remaining_lease_us, UINT64_MAX - as_of));
     return false;

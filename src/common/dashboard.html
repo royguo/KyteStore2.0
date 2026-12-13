@@ -658,7 +658,7 @@
           [size(bytes), "num"], [age == null ? "—" : age < 1000 ? n(age) + " µs" : n(age / 1000) + " ms", "num"],
           [source, "muted"], [],
         ]));
-        // MS and RS publish counts. Only show byte and age columns when the process supplies them.
+        // MS and Coordinator publish counts. Only show byte and age columns when the process supplies them.
         const table = by("queues").closest("table");
         for (const column of [4, 5]) {
           const measured = v.queues.some((q) => q[column + 1] != null);

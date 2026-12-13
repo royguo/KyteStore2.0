@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if (( $# != 2 )); then
-    echo "Usage: $0 RS_HOST:PORT NAMESPACE_ID" >&2
+    echo "Usage: $0 COORDINATOR_HOST:PORT NAMESPACE_ID" >&2
     exit 2
 fi
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

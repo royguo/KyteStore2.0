@@ -20,7 +20,7 @@ extern "C" {
 typedef struct kytestore_blob_client kytestore_blob_client_t;
 typedef struct kytestore_blob_handle kytestore_blob_handle_t;
 typedef struct {
-  uint64_t high;  // Physical cluster ID returned by the RootServer.
+  uint64_t high;  // Physical cluster ID returned by the Coordinator.
   uint64_t low;   // Business namespace (upper 16 bits) and cluster-allocated sequence (lower 48 bits).
 } kytestore_blob_id_t;
 typedef struct {
@@ -67,8 +67,8 @@ enum { KYTESTORE_BLOB_READ_ONLY = 0, KYTESTORE_BLOB_APPEND = 1 };
 #define KYTESTORE_BLOB_MAX_CAPACITY_BYTES (UINT64_C(128) << 30)
 
 typedef struct {
-  kytestore_blob_string_view_t rootserver_endpoints;  // Comma-separated RootServer seeds for discovery.
-  uint32_t request_timeout_ms;                        // Zero selects the default for a control-plane call.
+  kytestore_blob_string_view_t coordinator_endpoints;  // Comma-separated Coordinator seeds for discovery.
+  uint32_t request_timeout_ms;                         // Zero selects the default for a control-plane call.
   uint32_t read_source_timeout_ms;   // Maximum time for one physical read attempt, including connection setup.
   uint32_t read_source_cooldown_ms;  // Read-source and disk retry interval in ms across handles. Zero uses the default.
   uint64_t max_memory_bytes;         // Managed bytes excluding data stacks and sockets. Zero uses the default.
@@ -196,12 +196,12 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_rdma_
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_probe_and_set_params(kytestore_blob_client_t* client,
                                                                                kytestore_rdma_qp_info_t* applied);
 
-// Initialize an empty client slot. The client owns its copy of the RootServer seeds
+// Initialize an empty client slot. The client owns its copy of the Coordinator seeds
 // and attempts to reserve its operation-ID range. An offline SDK retries before mutation.
 // The client must outlive its handles. Initialize each output handle slot to NULL.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init(kytestore_blob_sdk_options_t options,
                                                                       kytestore_blob_client_t** client);
-// Read one YAML file. Only rootserver-endpoints is required. The path is borrowed for this call.
+// Read one YAML file. Only coordinator-endpoints is required. The path is borrowed for this call.
 // A missing file returns NOT_FOUND and invalid configuration returns INVALID_ARGUMENT.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_from_file(kytestore_blob_string_view_t path,
                                                                                 kytestore_blob_client_t** client);

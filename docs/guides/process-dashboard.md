@@ -1,6 +1,6 @@
 # Open a server dashboard
 
-Open `http://HOST:MANAGEMENT_PORT/dashboard` to inspect **one running KyteStore process**. A ChunkServer (CS) owns one disk. A MetaServer (MS) or RootServer (RS) shows its own workers and PostgreSQL connections. The page is available during startup, including while a disk recovers or a service waits for its dependencies.
+Open `http://HOST:MANAGEMENT_PORT/dashboard` to inspect **one running KyteStore process**. A ChunkServer (CS) owns one disk. A MetaServer (MS) or Coordinator shows its own workers and PostgreSQL connections. The page is available during startup, including while a disk recovers or a service waits for its dependencies.
 
 ## Enable and open the dashboard
 
@@ -11,7 +11,7 @@ Open `http://HOST:MANAGEMENT_PORT/dashboard` to inspect **one running KyteStore 
    | ChunkServer, first disk | `dashboard-port: 19101` | `http://127.0.0.1:19101/dashboard` |
    | ChunkServer, second disk on the same host | `dashboard-port: 19102` | `http://127.0.0.1:19102/dashboard` |
    | MetaServer | `dashboard-port: 19800` | `http://127.0.0.1:19800/dashboard` |
-   | RootServer | `dashboard-port: 19700` | `http://127.0.0.1:19700/dashboard` |
+   | Coordinator | `dashboard-port: 19700` | `http://127.0.0.1:19700/dashboard` |
 
 2. Restart that process with its usual configuration. You can also pass the setting as a startup flag, for example `--dashboard-port=19101`. The listener is disabled when the port is omitted. With `dashboard-port: 0`, look up the assigned port in the `dashboard_ready` startup log entry.
 3. Open the URL from the table. For a remote process using the default `dashboard-address: 127.0.0.1`, run the following on your workstation, substituting your SSH login and host. Leave the tunnel open and visit `http://127.0.0.1:19101/dashboard` in your browser.
@@ -55,18 +55,20 @@ Compare busy RPC workers and the TCP accept backlog with background physical RPC
 
 ![MetaServer overview showing foreground, physical and catalog PostgreSQL pool occupancy and waiters](images/meta-overview.png)
 
-### RootServer
+### Coordinator
 
-Check the service state, busy workers, TCP accept backlog and membership store's PostgreSQL pool. In this capture the RS has verified its schema, the accept backlog is zero and all four RPC workers are idle. Use the Metrics tab to check RPC errors and pool timeouts if requests later start failing.
+Check `kytestore_coordinator_ready` on the process metrics page. A value of `1` means the membership schema is ready. Compare `kytestore_coordinator_rpc_errors_total` with `kytestore_coordinator_rpc_decisions_total` by operation to identify failing requests. In AdminServer, filter the control dashboard by `coordinator` and the advertised RPC endpoint.
 
-![RootServer overview showing serving state, RPC workers, accept backlog and PostgreSQL pool](images/root-overview.png)
+Check the service state, busy workers, TCP accept backlog and membership store's PostgreSQL pool. In this capture the Coordinator has verified its schema, the accept backlog is zero and all four RPC workers are idle. Use the Metrics tab to check RPC errors and pool timeouts if requests later start failing.
+
+![Coordinator overview showing serving state, RPC workers, accept backlog and PostgreSQL pool](images/coordinator-overview.png)
 
 ## Inspect settings, metrics and logs
 
 | Tab | How to use it |
 | --- | --- |
 | **Configuration** | Filter by setting name. Read the effective value, where it came from, and whether it applies at startup or can change at runtime. Credential values are redacted. [Example showing the port setting and its source](images/configuration.png) |
-| **Metrics** | Filter by metric name or series label. Select **Refresh** for the latest published snapshot or **OpenMetrics** for the full text at `/metrics`. MS and RS sample counters every five seconds. CS reuses its metrics report, published every 30 seconds by default. Check `kytestore_metrics_snapshot_timestamp_seconds` for freshness and `disk_id` to identify the disk. [Example showing queue depths by disk](images/metrics.png) |
+| **Metrics** | Filter by metric name or series label. Select **Refresh** for the latest published snapshot or **OpenMetrics** for the full text at `/metrics`. MS and Coordinator sample counters every five seconds. CS reuses its metrics report, published every 30 seconds by default. Check `kytestore_metrics_snapshot_timestamp_seconds` for freshness and `disk_id` to identify the disk. [Example showing queue depths by disk](images/metrics.png) |
 | **Logs** | Open the tab for the latest entries. Select **Earlier entries** to walk backward and **Refresh to latest** to return to the tail. Each page contains up to 100 entries and 64 KiB of log text. |
 
 ![ChunkServer Logs tab showing timestamped entries and the Earlier entries and Refresh to latest controls](images/logs.png)

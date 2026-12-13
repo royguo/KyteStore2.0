@@ -59,7 +59,7 @@ def display(profile, tuning, zone):
         disk = f"1 × {role.local_nvme_gib} GiB local NVMe" if role.local_nvme_gib else "cloud boot only"
         print(f"  {role.count} x {role.name:7s} {role.sku:18s} {role.vcpu:2d} vCPU  {role.memory_gib:3d} GiB"
               f"  {role.network_gbps:2d} Gbit/s sustained per host  {disk}")
-    placement = "Dedicated control, storage and client hosts" if profile.network else "RS, MS, PG, CS and SDK on one host"
+    placement = "Dedicated control, storage and client hosts" if profile.network else "Coordinator, MS, PG, CS and SDK on one host"
     protection = "1 replica" if profile.replica_count else "EC_UAW 4+2, 2 redo"
     print(f"{placement}. PostgreSQL on tmpfs. One {profile.image_gib} GiB SPDK AIO image per CS.")
     print(f"{protection}; 64 MiB Chunks, 4 GiB Blobs. Load: {tuning.lanes_per_client} concurrent application lanes "

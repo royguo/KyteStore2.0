@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    echo 'Usage: run.sh --stable-writes [--namespace-id ID [--namespace-name NAME]] RS_SEEDS DEMO_DATABASE'
+    echo 'Usage: run.sh --stable-writes [--namespace-id ID [--namespace-name NAME]] COORDINATOR_SEEDS DEMO_DATABASE'
     echo 'Write order-42=paid with a Primary, close it, and read the value with a Secondary.'
     echo 'Use a demo database on storage where acknowledged writes survive power loss.'
 }

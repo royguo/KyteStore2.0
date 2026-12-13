@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
   if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 1;
   if (argc == 2 && std::string_view(argv[1]) == "--help") {
     std::cout << "Usage: kytestore_metaserver [serve | schema {apply|check}] [--config FILE.yml] "
-                 "--rootserver-endpoints=host:port[,..] "
+                 "--coordinator-endpoints=host:port[,..] "
                  "[--listen=IPv4] [--advertise-address=IPv4] [--port=N] [--heartbeat-interval-seconds=N] "
                  "[--dashboard-port=N] [--dashboard-address=IPv4] [--dashboard-log-file=PATH] [--metastore-OP=value] "
                  "[--rpc-workers=N] [--metrics-log-interval-seconds=N] "
@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
                  "[--physical-claim-lease-ms=N] [--creation-probe-max-attempts=N] "
                  "[--id-batch-size=N] [--id-low-watermark=N] "
                  "[--metadata-gc-interval-seconds=N] [--inventory-interval-seconds=N]\n       "
-                 "kytestore_metaserver metrics --rootserver-endpoints=IPv4:port [--endpoint=IPv4:port]\n"
+                 "kytestore_metaserver metrics --coordinator-endpoints=IPv4:port [--endpoint=IPv4:port]\n"
                  "Physical depth is in RPC packets per MS (default "
               << meta::ServiceOptions::kDefaultPhysicalInflight << ", range 1.."
               << meta::ServiceOptions::kMaxPhysicalInflight << "). Physical SQL claim workers default to "
@@ -53,10 +53,11 @@ int main(int argc, char** argv) {
   if (command != "serve" && command != "schema" && command != "metrics") return 2;
   MetaServerNetworkOptions network;
   meta::ServiceOptions options;
-  auto root_seeds = args.settings.Find("rootserver-endpoints", "KYTE_ROOTSERVER_ENDPOINTS");
-  if (!root_seeds || !root::MembershipPolicy::ParseEndpoints(*root_seeds, network.rootserver_endpoints).ok() ||
-      network.rootserver_endpoints.empty()) {
-    std::cerr << "metaserver requires valid rootserver-endpoints\n";
+  auto coordinator_seeds = args.settings.Find("coordinator-endpoints", "KYTE_COORDINATOR_ENDPOINTS");
+  if (!coordinator_seeds ||
+      !coordinator::MembershipPolicy::ParseEndpoints(*coordinator_seeds, network.coordinator_endpoints).ok() ||
+      network.coordinator_endpoints.empty()) {
+    std::cerr << "metaserver requires valid coordinator-endpoints\n";
     return 2;
   }
   // Resolve the historical alias within its source before command-line values override YAML.
@@ -69,7 +70,7 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  std::vector<root::ChunkServerEndpoint> metric_targets;
+  std::vector<coordinator::ChunkServerEndpoint> metric_targets;
   for (const auto& [key, value] : args.Options()) {
     if (dashboard::Options::Owns(key)) {
       if (!network.dashboard.Assign(key, value)) {
@@ -79,9 +80,9 @@ int main(int argc, char** argv) {
       continue;
     }
     uint64_t n = 0;
-    if (key == "rootserver-endpoints" || key.starts_with("metastore-")) continue;
+    if (key == "coordinator-endpoints" || key.starts_with("metastore-")) continue;
     if (command == "metrics" && key == "endpoint" &&
-        root::MembershipPolicy::ParseEndpoints(value, metric_targets).ok() && metric_targets.size() == 1)
+        coordinator::MembershipPolicy::ParseEndpoints(value, metric_targets).ok() && metric_targets.size() == 1)
       continue;
     if (key == "listen")
       network.address = value;
@@ -92,7 +93,7 @@ int main(int argc, char** argv) {
       return 2;
     } else if (key == "port" && n <= UINT16_MAX)
       network.port = n;
-    else if (key == "heartbeat-interval-seconds" && n && n <= root::LeasePolicy::kMaxIntervalSeconds)
+    else if (key == "heartbeat-interval-seconds" && n && n <= coordinator::LeasePolicy::kMaxIntervalSeconds)
       network.heartbeat_interval_seconds = n;
     else if (key == "rpc-workers") {
       if (!MetaServerNetworkOptions::ValidRpcWorkers(n)) {
@@ -155,10 +156,10 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  root::RootServerClient roots(network.rootserver_endpoints);
+  coordinator::CoordinatorClient coordinators(network.coordinator_endpoints);
   if (command == "metrics") {
-    root::ServiceDirectory view;
-    auto discovery = roots.Discover(view);
+    coordinator::ServiceDirectory view;
+    auto discovery = coordinators.Discover(view);
     if (!discovery.ok()) {
       std::cerr << discovery.message << '\n';
       return 1;
@@ -185,8 +186,8 @@ int main(int argc, char** argv) {
   }
   if (command == "schema") {
     const auto action = args.action;
-    root::ServiceDirectory view;
-    auto r = roots.Discover(view);
+    coordinator::ServiceDirectory view;
+    auto r = coordinators.Discover(view);
     if (!r.ok()) {
       std::cerr << r.message << '\n';
       return 1;
@@ -206,7 +207,7 @@ int main(int argc, char** argv) {
   sigaddset(&signals, SIGINT);
   sigaddset(&signals, SIGTERM);
   if (pthread_sigmask(SIG_BLOCK, &signals, nullptr)) return 1;
-  meta::ChunkControl chunks(roots, std::string(*root_seeds), options.PhysicalDepth());
+  meta::ChunkControl chunks(coordinators, std::string(*coordinator_seeds), options.PhysicalDepth());
   v2::MetaServer server;
   auto s = server.Initialize(db, network, chunks, options);
   if (s.ok()) s = server.Start();
@@ -217,7 +218,7 @@ int main(int argc, char** argv) {
   dashboard::ProcessDashboard monitor;
   if (network.dashboard.port) {
     kytestore::tools::DashboardSettings rows(args.settings, db, network.dashboard, server.port());
-    rows.Add("rootserver-endpoints", *root_seeds, "KYTE_ROOTSERVER_ENDPOINTS");
+    rows.Add("coordinator-endpoints", *coordinator_seeds, "KYTE_COORDINATOR_ENDPOINTS");
     rows.Add("port", network.port);
     rows.Add("listen", network.address);
     rows.Add("advertise-address", network.advertise_address.empty() ? network.address : network.advertise_address);

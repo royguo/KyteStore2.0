@@ -62,22 +62,22 @@ def run(args):
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kyte-map-rpc-")))
         manifest = tmp / "writer.map"
         log = stack.enter_context(args.output.with_suffix(".log").open("x"))
-        root = build / "kytestore_rootserver"
-        subprocess.run([root, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}"], env=env, stdout=log, stderr=log,
+        coordinator = build / "kytestore_coordinator"
+        subprocess.run([coordinator, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}"], env=env, stdout=log, stderr=log,
                        check=True)
         stack.enter_context(patch.dict(os.environ, env))
-        root_port = stack.enter_context(running(root))
-        seeds = f"127.0.0.1:{root_port}"
+        coordinator_port = stack.enter_context(running(coordinator))
+        seeds = f"127.0.0.1:{coordinator_port}"
         for i in range(128):
             disk = Report(f"{1 + i // 16:032x}", f"{256 + i:032x}", 23000 + i, f"{1024 + i:032x}", period=3600)
-            expect(root_port, disk.fields())
+            expect(coordinator_port, disk.fields())
         # Seed full Groups through the writer protocol and wait for every physical slot receipt. The seeding
         # process exits before the measured daemon starts. The load reaches only the new process on its own port.
         seed = [build / "metaserver_node_bench", seeds, "mixed", "8", "32", "512", "128", "64", str(args.groups * 256)]
         subprocess.run(seed, env=dict(env, KYTE_BENCH_GROUPS_PER_BLOB=str(args.groups),
                                       KYTE_BENCH_MAP_MANIFEST=str(manifest), KYTE_BENCH_MS_RPC_WORKERS="16"),
                        stdout=log, stderr=log, check=True)
-        command = [build / "kytestore_metaserver", "serve", "--port=0", f"--rootserver-endpoints={seeds}",
+        command = [build / "kytestore_metaserver", "serve", "--port=0", f"--coordinator-endpoints={seeds}",
                    f"--rpc-workers={args.workers}", "--metrics-log-interval-seconds=2"]
         with launch_affinity(args.ms_cpus):
             ms = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=log, text=True)

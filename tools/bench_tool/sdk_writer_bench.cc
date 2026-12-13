@@ -48,7 +48,7 @@ static uint32_t Gauge(std::string_view metrics, std::string_view name) {
 }
 
 static int Run(int argc, char** argv) {
-  if (argc != 8) throw std::runtime_error("RS WRITERS BLOBS BLOB_MIB APPEND_KIB IO_THREADS LANES");
+  if (argc != 8) throw std::runtime_error("Coordinator WRITERS BLOBS BLOB_MIB APPEND_KIB IO_THREADS LANES");
   const unsigned writers = std::stoul(argv[2]), count = std::stoul(argv[3]), threads = std::stoul(argv[6]);
   const uint64_t size = std::stoull(argv[4]) << 20, block = std::stoull(argv[5]) << 10;
   if (!writers || writers > count || count % writers || block < 4096 || !count || !block || size % block ||

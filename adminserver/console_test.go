@@ -33,7 +33,7 @@ func TestConfigurationModes(t *testing.T) {
 	if e != nil || c.Postgres != uri || c.Monitoring {
 		t.Fatal(c, e)
 	}
-	e = configure([]string{"--config", path, "--rs", "bad", "--pg", uri}, nil, io.Discard)
+	e = configure([]string{"--config", path, "--coordinator", "bad", "--pg", uri}, nil, io.Discard)
 	if e == nil {
 		t.Fatal("invalid settings replaced previous config")
 	}
@@ -41,7 +41,7 @@ func TestConfigurationModes(t *testing.T) {
 		t.Fatal(e)
 	}
 	t.Setenv("KYTE_ADMIN_PG", uri)
-	if e = configure([]string{"--config", path, "--monitoring", "--rs", "localhost:9700"}, nil, io.Discard); e != nil {
+	if e = configure([]string{"--config", path, "--monitoring", "--coordinator", "localhost:9700"}, nil, io.Discard); e != nil {
 		t.Fatal(e)
 	}
 	c, e = readConfig(path)
@@ -50,10 +50,10 @@ func TestConfigurationModes(t *testing.T) {
 	}
 	// Grafana uses an absolute external URL. A wildcard bind must not redirect remote users to their own machine.
 	const listen = "0.0.0.0:9900"
-	if e = configure([]string{"--config", path, "--monitoring", "--rs", "rs:9700", "--listen", listen}, nil, io.Discard); e == nil {
+	if e = configure([]string{"--config", path, "--monitoring", "--coordinator", "coordinator:9700", "--listen", listen}, nil, io.Discard); e == nil {
 		t.Fatal("accepted wildcard monitoring without a browser-facing origin")
 	}
-	input := strings.NewReader("rs:9700\n" + listen + "\nyes\nhttps://console.example\n")
+	input := strings.NewReader("coordinator:9700\n" + listen + "\nyes\nhttps://console.example\n")
 	if e = configure([]string{"--interactive", "--config", path}, input, io.Discard); e != nil {
 		t.Fatal(e)
 	}
@@ -140,6 +140,9 @@ func TestOccupiedMonitoringPort(t *testing.T) {
 	ini, err := os.ReadFile(filepath.Join(state, "grafana.ini"))
 	if err != nil || !bytes.Contains(ini, []byte("allow_embedding = true")) || !bytes.Contains(ini, []byte("http_addr = 127.0.0.1")) {
 		t.Fatal("expected embedded loopback Grafana", err)
+	}
+	if !bytes.Contains(ini, []byte("\nroot_url = "+origin(c)+"/grafana/\n")) {
+		t.Fatal("Grafana must serve the embedded dashboards at the public /grafana/ path")
 	}
 	cfg, err := os.ReadFile(filepath.Join(state, "prometheus.yml"))
 	if err != nil {

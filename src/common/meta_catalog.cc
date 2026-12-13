@@ -9,8 +9,8 @@
 #include "metaserver/blob_validation.h"
 
 namespace kyte::protocol {
-using root::Code;
-using root::Result;
+using coordinator::Code;
+using coordinator::Result;
 
 bool MetaCatalogWire::Matches(const Frame& frame) { return std::string_view(frame.data(), kMagic.size()) == kMagic; }
 std::span<char> MetaCatalogWire::NameBody(const Frame& frame, NameBuffer& buffer) {

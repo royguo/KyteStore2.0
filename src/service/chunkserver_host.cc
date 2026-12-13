@@ -9,7 +9,7 @@
 #include "chunkserver/chunk_recovery.h"
 #include "chunkserver/chunk_scrubber.h"
 #include "chunkserver/photon_chunk_meta_checkpoint.h"
-#include "client/root_client.h"
+#include "client/coordinator_client.h"
 #include "common/log.h"
 #include "common/memory_budget.h"
 #include "common/photon_log.h"
@@ -126,15 +126,16 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
     PhotonRuntime photon_runtime;
     result = photon_runtime.Start(config.io_engine);
     if (!result.ok()) return Report(result);
-    MockRootServerClient root;
+    MockCoordinatorClient coordinator;
     MockMetaServerClient meta;
-    root::RootServerClient network(config.membership.rootserver_endpoints, root::PhotonRootTransport);
-    const bool standalone = config.membership.rootserver_endpoints.empty();
+    coordinator::CoordinatorClient network(config.membership.coordinator_endpoints,
+                                           coordinator::PhotonCoordinatorTransport);
+    const bool standalone = config.membership.coordinator_endpoints.empty();
     NetworkMetaServerClient network_meta(network);
-    MembershipClients local_clients{standalone ? static_cast<root::Membership&>(root) : network,
+    MembershipClients local_clients{standalone ? static_cast<coordinator::Membership&>(coordinator) : network,
                                     standalone ? static_cast<MetaServerClient&>(meta) : network_meta};
     if (!membership)
-      LOG(INFO, "membership_root=%s membership_meta=%s", standalone ? "standalone" : "network",
+      LOG(INFO, "membership_coordinator=%s membership_meta=%s", standalone ? "standalone" : "network",
           standalone ? "in_process_mock" : "discovered");
     dashboard::ProcessDashboard dashboard;
     if (config.dashboard.port) {
@@ -248,11 +249,11 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
   rpc.node_id = node_id;
   rpc.disk_id = disk_id;
   std::optional<MetaRepairTopologyClient> ms_topology;
-  if (!topology && !config.membership.rootserver_endpoints.empty()) {
-    if (auto* roots = dynamic_cast<root::RootService*>(&clients.root))
-      topology = &ms_topology.emplace(*roots, kytestore::ChunkServerTarget{node_id, disk_id});
+  if (!topology && !config.membership.coordinator_endpoints.empty()) {
+    if (auto* coordinators = dynamic_cast<coordinator::CoordinatorService*>(&clients.coordinator))
+      topology = &ms_topology.emplace(*coordinators, kytestore::ChunkServerTarget{node_id, disk_id});
   }
-  TcpReplicaClient repair_peers(&clients.root);
+  TcpReplicaClient repair_peers(&clients.coordinator);
   std::optional<ChunkRepairer> repairer;
   ChunkServerReport report{
       node_id, {config.membership.advertise_address, 0}, {disk_id}, config.membership.interval_seconds};
@@ -302,7 +303,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
       [&](const ChunkServerConfig& old, const ChunkServerConfig& next) -> Result {
         using Task = MaintenanceTask;
         const auto before = old.Maintenance(), after = next.Maintenance();
-        constexpr std::array editable = {Task::ChunkMetaCheckpoint, Task::RepairScrub, Task::RootHeartbeat,
+        constexpr std::array editable = {Task::ChunkMetaCheckpoint, Task::RepairScrub, Task::CoordinatorHeartbeat,
                                          Task::MetaHeartbeat};
         for (size_t i = 0; i < editable.size(); ++i) {
           const auto task = editable[i];
@@ -316,7 +317,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
         }
         if (old.membership.interval_seconds != next.membership.interval_seconds) {
           membership.SetInterval(next.membership.interval_seconds);
-          scheduler.Notify(Task::RootHeartbeat);
+          scheduler.Notify(Task::CoordinatorHeartbeat);
           scheduler.Notify(Task::MetaHeartbeat);
         }
         batch_records = next.chunk_meta_checkpoint.batch_records;
@@ -327,7 +328,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
         if (old.spdk.idle_poll_us != next.spdk.idle_poll_us) fs.SetIdlePollUs(next.spdk.idle_poll_us);
         store.SetStopWritingCapacityRate(next.store.stop_writing_capacity_rate);
         if (old.store.stop_writing_capacity_rate != next.store.stop_writing_capacity_rate)
-          scheduler.Notify(Task::RootHeartbeat);
+          scheduler.Notify(Task::CoordinatorHeartbeat);
         store.ConfigureRepair(next.repair);
         return {};
       },
@@ -362,13 +363,13 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
         }},
        {Task::Metrics, periods[Task::Metrics], [&](const auto&) { return metrics.Collect(); }},
        {Task::RpcWatchdog, periods[Task::RpcWatchdog], [&](const auto&) { return server.InspectRequests(); }},
-       {Task::RootHeartbeat, periods[Task::RootHeartbeat],
+       {Task::CoordinatorHeartbeat, periods[Task::CoordinatorHeartbeat],
         [&](const auto&) {
           const bool registered = membership.HasLease(kytestore::SystemUtil::MonotonicMicros());
-          auto r = membership.RootHeartbeat(store.AcceptsNewGroups());
-          const auto delay = membership.NextRootDelayUs();
-          if (delay != scheduler.Stats().tasks[size_t(Task::RootHeartbeat)].interval_us) {
-            auto reset = scheduler.SetInterval(Task::RootHeartbeat, delay);
+          auto r = membership.CoordinatorHeartbeat(store.AcceptsNewGroups());
+          const auto delay = membership.NextCoordinatorDelayUs();
+          if (delay != scheduler.Stats().tasks[size_t(Task::CoordinatorHeartbeat)].interval_us) {
+            auto reset = scheduler.SetInterval(Task::CoordinatorHeartbeat, delay);
             if (!reset.ok()) return reset;
           }
           if (r.ok() && !registered) scheduler.Notify(Task::MetaHeartbeat);
@@ -399,7 +400,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
         },
         true}});
   if (!result.ok()) return result;
-  scheduler.Notify(Task::RootHeartbeat);
+  scheduler.Notify(Task::CoordinatorHeartbeat);
   if (repairer) repairer->OnInstall([&] { scheduler.Notify(Task::RepairScrub); });
   store.OnRepairGarbage([&] { scheduler.Notify(Task::Recovery); });
   if (!fs.repair_garbage.empty()) scheduler.Notify(Task::Recovery);

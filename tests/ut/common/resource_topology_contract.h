@@ -1,11 +1,12 @@
 #pragma once
 #include <cassert>
 
-#include "rootserver/store.h"
+#include "coordinator/store.h"
 
 namespace kytestore::tests {
-inline void ResourceTopologyContract(kyte::root::RootStore& first, kyte::root::RootStore& second) {
-  using namespace kyte::root::resources;
+inline void ResourceTopologyContract(kyte::coordinator::CoordinatorStore& first,
+                                     kyte::coordinator::CoordinatorStore& second) {
+  using namespace kyte::coordinator::resources;
   Request read{first.cluster_id(), 6, "resource-contract"};
   Reply result;
   const auto snapshot = [&](uint64_t rev, std::string_view owner) {

@@ -44,7 +44,7 @@ func newConsole(c Config, s Store) *Console {
 	tr.Proxy = nil
 	tr.MaxConnsPerHost = 4
 	return &Console{
-		config: c, store: s, problem: "Waiting for PostgreSQL and RootServer",
+		config: c, store: s, problem: "Waiting for PostgreSQL and Coordinator",
 		http: &http.Client{
 			Timeout: 2 * time.Second, Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -54,8 +54,14 @@ func newConsole(c Config, s Store) *Console {
 }
 func (c *Console) install(cat Catalog, live bool) {
 	index := make(map[string]Target, len(cat.Targets))
-	for _, t := range cat.Targets {
-		index[t.key()] = t
+	// Both the inventory RPC and the stored snapshot use the two-byte role.
+	// Publish its public name only when installing the completed directory.
+	for i := range cat.Targets {
+		t := &cat.Targets[i]
+		if t.Role == coordinatorWireRole {
+			t.Role = "coordinator"
+		}
+		index[t.key()] = *t
 	}
 	// Reconcile immutable maps without holding the HTTP readers' lock.
 	c.publishMu.Lock()
@@ -81,7 +87,7 @@ func (c *Console) install(cat Catalog, live bool) {
 	if live {
 		c.problem = ""
 	} else {
-		c.problem = "Showing saved inventory while waiting for RootServer"
+		c.problem = "Showing saved inventory while waiting for Coordinator"
 	}
 	c.invalidateLocked()
 	c.mu.Unlock()
@@ -123,8 +129,8 @@ func (c *Console) remote(ctx context.Context, t Target, path string, limit int64
 }
 func roleName(s string) string {
 	switch s {
-	case "rs":
-		return "RootServer"
+	case "coordinator":
+		return "Coordinator"
 	case "ms":
 		return "MetaServer"
 	case "cs":
@@ -158,17 +164,17 @@ func (c *Console) refresh(ctx context.Context) error {
 	c.mu.RUnlock()
 	var cat Catalog
 	var e error
-	for _, seed := range c.config.Roots {
+	for _, seed := range c.config.Coordinators {
 		cat, e = discover(ctx, seed, scope)
 		if e == nil {
 			break
 		}
 	}
 	if e != nil {
-		return fmt.Errorf("RootServer inventory unavailable: %w", e)
+		return fmt.Errorf("Coordinator inventory unavailable: %w", e)
 	}
 	// The first complete discovery binds the database to this cluster.
-	// Short leases may require more RS walks, but need no extra PG writes.
+	// Short leases may require more Coordinator walks, but need no extra PG writes.
 	if time.Since(c.lastSaved) >= c.interval() {
 		deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 		e = c.store.save(deadline, cat)

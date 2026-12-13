@@ -5,7 +5,7 @@ description: Use the installed KyteStore Linux tools to inspect cluster health, 
 
 # Operate a KyteStore cluster
 
-Read this file with your own agent on a Linux management host. Give the agent the Server installation prefix and the RootServer (RS) seeds for the target cluster. The native tools discover the registered MetaServers (MS) and ChunkServers (CS) through RS. The host needs network routes to those endpoints. An agent with local command execution can call the tools directly.
+Read this file with your own agent on a Linux management host. Give the agent the Server installation prefix and the Coordinator seeds for the target cluster. The native tools discover the registered MetaServers (MS) and ChunkServers (CS) through Coordinator. The host needs network routes to those endpoints. An agent with local command execution can call the tools directly.
 
 For one process, open its configured management port at `/dashboard`. The queues, raw metrics and paginated logs are also available through read-only HTTP. Use `docs/guides/process-dashboard.md` for access examples, screenshots and sampling intervals.
 
@@ -21,14 +21,14 @@ Use the deployment's existing settings. For a new shell, replace these example v
 
 ```sh
 export KYTESTORE_PREFIX=/opt/kytestore-server
-export KYTE_ROOTSERVER_ENDPOINTS='rs-a.example:9700,rs-b.example:9700'
+export KYTE_COORDINATOR_ENDPOINTS='coordinator-a.example:9700,coordinator-b.example:9700'
 export PATH="$KYTESTORE_PREFIX/tools:$KYTESTORE_PREFIX/bin:$PATH"
 chunk_tools --version
 ```
 
-`admin_tool` and `blob_tool` also accept `--rs HOST:PORT,...` for one command. Use the requested business namespace ID for Blob name queries. Omitting it selects ID 1. The command `blob_tool namespace-list` includes the ID, name, description and soft-deletion flag. Start with the narrowest query that answers the request. Keep the physical cluster ID and the returned IDs with each result. For a follow-up such as “check the second disk”, reuse the node and disk IDs from the displayed row. Bind names to IDs before performing changes. Pass names and paths as individual arguments, including when they contain spaces.
+`admin_tool` and `blob_tool` also accept `--coordinator HOST:PORT,...` for one command. Use the requested business namespace ID for Blob name queries. Omitting it selects ID 1. The command `blob_tool namespace-list` includes the ID, name, description and soft-deletion flag. Start with the narrowest query that answers the request. Keep the physical cluster ID and the returned IDs with each result. For a follow-up such as “check the second disk”, reuse the node and disk IDs from the displayed row. Bind names to IDs before performing changes. Pass names and paths as individual arguments, including when they contain spaces.
 
-An agent that already produces structured plans can list the optional Python helper's diagnostic actions with `"$KYTESTORE_PREFIX/aiops/aiops" capabilities`. For example, `"$KYTESTORE_PREFIX/aiops/aiops" run '{"version":1,"action":"health","args":{}}'` uses the configured RS seeds.
+An agent that already produces structured plans can list the optional Python helper's diagnostic actions with `"$KYTESTORE_PREFIX/aiops/aiops" capabilities`. For example, `"$KYTESTORE_PREFIX/aiops/aiops" run '{"version":1,"action":"health","args":{}}'` uses the configured Coordinator seeds.
 
 ## Choose the tool
 
@@ -45,7 +45,7 @@ An agent that already produces structured plans can list the optional Python hel
 
 ## Inspect and repair a physical replica
 
-For a question about one copy, use the node ID, disk ID and numeric Chunk ID from the incident or the disk inventory. Keep the logical Blob ID separate. The following commands resolve the disk through RS and check its identity in the CS handshake.
+For a question about one copy, use the node ID, disk ID and numeric Chunk ID from the incident or the disk inventory. Keep the logical Blob ID separate. The following commands resolve the disk through Coordinator and check its identity in the CS handshake.
 
 ```sh
 admin_tool chunk-info --node-id "$NODE" --disk-id "$DISK" --chunk "$CHUNK"
@@ -68,7 +68,7 @@ Other repair kinds are `missing-tail` for a missing suffix, `whole` for replacem
 
 - For a requested Blob name change, resolve the name, then use the returned ID. `blob_tool rename --id "$BLOB_ID" --name "$OLD_NAME" --new-name "$NEW_NAME"` renames one binding. `link` adds a name and `unlink` removes one. Removing the last binding retires the Blob. `blob_tool delete --id "$BLOB_ID"` requires one remaining name. After an ambiguous result, check the original ID and the affected names before retrying.
 - For a **stopped** local disk, run `chunk_tools meta check --disk-data-dir "$DATA_DIR" --disk-meta-dir "$META_DIR" --json` or `chunk_tools journal inspect --disk-data-dir "$DATA_DIR" --disk-meta-dir "$META_DIR" --from-sn 1 --limit 20 --json`. Both take shared inspection locks. Report `busy` if CS still owns the disk. A metadata check covers checkpoint and journal recovery. An online Chunk verification covers payload bytes.
-- For a routine performance test use `tools/bench_tool/{chunk,ms,rs,blob}_bench`. Check the selected driver's `--help` for the workload and target. Use `chunk_fio` or `blob_fio` for fio job files, I/O-depth sweeps and fio verification. Choose an unused Chunk ID or a dedicated pre-created Blob for writes.
+- For a routine performance test use `tools/bench_tool/{chunk,ms,coordinator,blob}_bench`. Check the selected driver's `--help` for the workload and target. Use `chunk_fio` or `blob_fio` for fio job files, I/O-depth sweeps and fio verification. Choose an unused Chunk ID or a dedicated pre-created Blob for writes.
 
 Keep the command, target, exit status and relevant result fields with the conclusion. `chunk_tools` supports `--json`. Its exits are 0 for success, 1 for an operation failure, 2 for usage, 3 for detected damage and 4 for an unavailable or inconclusive result. Inspect `code`, `cause` and `message` when present. `blob_tool` reports SDK failures on stderr. Bound a large investigation to the requested pages, bytes or objects and identify any remaining coverage.
 
@@ -78,7 +78,7 @@ The following paths are relative to the Server package root or the source checko
 
 | Question | Local reference |
 |---|---|
-| How do services find one another? Who owns leases, placement and Blob mappings? | `docs/design/service-discovery.md`, `docs/design/rootserver.md`, `docs/design/metaserver.md` |
+| How do services find one another? Who owns leases, placement and Blob mappings? | `docs/design/service-discovery.md`, `docs/design/coordinator.md`, `docs/design/metaserver.md` |
 | What does the SDK promise? What can a local replica repair? | `docs/design/sdk.md`, `docs/design/chunk-layout.md`, `docs/design/chunk-tools.md`, `docs/design/replica-repair.md` |
 | Where do metrics, traces and configuration come from? | `docs/design/observability.md`, `docs/design/build.md`, `docs/design/metastore.md` |
 | Which tool parameters and workloads can I run? | `tools/README.md` for the operator tools and fio engines, `tools/bench_tool/README.md` for the native benchmark drivers |

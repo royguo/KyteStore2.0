@@ -11,7 +11,7 @@ typedef struct {
   uint32_t bind_ipv4;          // Local host-order address. Zero listens on all IPv4 interfaces.
   uint16_t port;               // Local TCP port. Zero asks the OS for a free port.
   uint8_t read_only;           // One registers a shared reader, zero an exclusive writer.
-  uint32_t lease_ms;           // RS membership lifetime. Default 9000 ms, minimum 150 ms.
+  uint32_t lease_ms;           // Coordinator membership lifetime. Default 9000 ms, minimum 150 ms.
   uint32_t idle_ms;            // Inbound and outbound idle socket retention. Default 30000 ms.
   uint32_t timeout_ms;         // Per-call budget including discovery, connection and response. Default 1000 ms.
   uint32_t route_cache_ms;     // Maximum reuse time for a route snapshot. Default 1000 ms, capped by the lease.
@@ -22,7 +22,7 @@ typedef struct {
   uint32_t max_message_bytes;  // Maximum request or response size. Default 1 MiB, hard limit 16 MiB.
 } kytestore_peer_options_t;
 typedef struct {
-  uint64_t sdk_id;              // RS-assigned identity within the group. Zero for a closed instance.
+  uint64_t sdk_id;              // Coordinator-assigned identity within the group. Zero for a closed instance.
   uint16_t shard_id;            // Lowest configured shard.
   uint16_t port;                // Actual bound TCP port.
   uint32_t pooled_outbound;     // Idle and in-use sockets reserved against the outbound cap.
@@ -42,7 +42,7 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_reply_set(kytesto
 // Validate local settings before committing a plugin's durable configuration.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_validate_options(kytestore_peer_options_t);
 // Pass a nonempty shard set. Set background to 1 to warm the directory on open and refresh
-// on a dedicated thread. In that mode missing or expired routes return UNAVAILABLE without waiting on RS.
+// on a dedicated thread. In that mode missing or expired routes return UNAVAILABLE without waiting on Coordinator.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open(
     kytestore_blob_client_t*, kytestore_topology_scope_t, kytestore_peer_options_t, kytestore_shard_placement_t,
     uint8_t background, kytestore_peer_handler_t, void* context, kytestore_peer_t**);
@@ -54,7 +54,7 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_writers(ky
 // As above, with the registered writer and placement flags from the same snapshot. Vacancies return zeroed members.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_writer_members(
     kytestore_peer_t*, uint16_t first_shard, kytestore_topology_member_t* writers, size_t count);
-// Copy the complete background snapshot, including readers and shard masks, without contacting RS.
+// Copy the complete background snapshot, including readers and shard masks, without contacting Coordinator.
 // Pass a zeroed output and release it with kytestore_blob_topology_snapshot_free.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_topology(kytestore_peer_t*,
                                                                                kytestore_topology_snapshot_t*);

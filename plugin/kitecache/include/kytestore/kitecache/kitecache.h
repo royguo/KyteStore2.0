@@ -51,7 +51,7 @@ struct HouseCleanerStats {
   uint64_t failures = 0;  // Interrupted bucket scans. A retry never reuses the failed page's snapshot.
 };
 
-// Opting in makes this SDK a read-only RS member. It can never take a writer grant.
+// Opting in makes this SDK a read-only Coordinator member. It can never take a writer grant.
 // Refresh age is measured from the last confirmed head lookup, not from the user's last Put.
 struct FollowerOptions {
   uint32_t refresh_interval_ms = 1000;  // Period between background head checks and secondary catch-ups.
@@ -122,7 +122,7 @@ struct ShardGrant {
   uint64_t fence = 0;     // Current MS fencing token for this role only.
 };
 struct ShardSnapshot {
-  uint64_t sdk_id = 0;              // This SDK's RS identity.
+  uint64_t sdk_id = 0;              // This SDK's Coordinator identity.
   uint16_t shard_id = 0;            // First registered role, matching Info(). See shard_ids for the full set.
   uint64_t fence = 0;               // First active fence, or zero without a grant. Use grants for individual roles.
   std::vector<uint32_t> buckets;    // Sorted local buckets with an active grant.
@@ -149,7 +149,7 @@ class KiteCache {
   // Use LocalShard for the effective set on this SDK. Normal reads use the background snapshot.
   Status Topology(TopologySnapshot&) const;
   // Local routing hint for the fixed shard. It grants no write access.
-  // A missing route returns UNAVAILABLE. Errors preserve sdk_id. No synchronous RS or MS lookup.
+  // A missing route returns UNAVAILABLE. Errors preserve sdk_id. No synchronous Coordinator or MS lookup.
   Status BucketOwner(uint32_t bucket_id, uint64_t& sdk_id) const;
   // Stable FNV-1a over binary key bytes, modulo bucket_count. Zero count returns UINT32_MAX.
   static uint32_t BucketForKey(std::string_view key, uint32_t bucket_count);

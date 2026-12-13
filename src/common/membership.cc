@@ -1,4 +1,4 @@
-#include "rootserver/membership.h"
+#include "coordinator/membership.h"
 
 #include <arpa/inet.h>
 
@@ -7,8 +7,8 @@
 #include "client/control_endpoint_pool.h"
 #include "common/system_util.h"
 
-namespace kyte::root {
-Result RootService::Discover(ServiceDirectory& view, control::RetryBudget& budget) const {
+namespace kyte::coordinator {
+Result CoordinatorService::Discover(ServiceDirectory& view, control::RetryBudget& budget) const {
   return Discover(view, budget.deadline.Remaining());
 }
 Result MembershipPolicy::CheckHeartbeat(const ChunkServerReport& report, uint64_t previous_sn, uint64_t previous_period,
@@ -38,7 +38,7 @@ Result MembershipPolicy::Validate(const InventoryPage& p) {
   if (p.limit && p.limit <= 256) {
     if (p.role == "cs" && !p.after_port && (p.after.empty() || kytestore::SystemUtil::ValidStorageId(p.after)))
       return {};
-    if ((p.role == "ms" || p.role == "rs") &&
+    if ((p.role == "ms" || p.role == kCoordinatorRole) &&
         ((p.after.empty() && !p.after_port) || ValidEndpoint({p.after, p.after_port})))
       return {};
   }
@@ -136,4 +136,4 @@ Result MembershipPolicy::ParseEndpoints(std::string_view list, std::vector<Chunk
   if (valid.ok()) out = std::move(parsed);
   return valid;
 }
-}  // namespace kyte::root
+}  // namespace kyte::coordinator

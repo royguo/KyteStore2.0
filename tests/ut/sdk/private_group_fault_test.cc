@@ -87,7 +87,7 @@ static void Exercise(bool stale) {
       }};
   BlobPeers peers(blob_peer::Fault::Healthy, data, {}, {}, std::move(script));
   Sdk sdk;
-  const auto endpoint = peers.RootAddress();
+  const auto endpoint = peers.CoordinatorAddress();
   SdkOptions options{endpoint};
   options.request_timeout_ms = options.write_timeout_ms = 3000;
   assert(sdk.Initialize(options).ok());

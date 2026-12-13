@@ -56,7 +56,7 @@ class MetaIoWire {
   };
   struct Header {
     Op op{};                  // Metadata data-path opcode.
-    uint64_t cluster_id = 0;  // Physical cluster ID from RS discovery.
+    uint64_t cluster_id = 0;  // Physical cluster ID from Coordinator discovery.
     uint64_t timeout_us = 0;  // Remaining RPC budget in microseconds.
     meta::OperationId id{};   // Stable control operation ID.
     uint32_t size = 0;        // Serialized body size in bytes.

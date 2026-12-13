@@ -20,7 +20,7 @@ int main(void) {
   assert(kytestore_blob_id_format(object, NULL).code == KYTESTORE_INVALID_ARGUMENT);
   unsigned count = 0;
   kytestore_blob_stat_t stat = {0};
-  const kytestore_blob_sdk_options_t sdk_options = {.rootserver_endpoints = {"localhost:1", 11},
+  const kytestore_blob_sdk_options_t sdk_options = {.coordinator_endpoints = {"localhost:1", 11},
                                                     .read_source_timeout_ms = 125,
                                                     .read_source_cooldown_ms = 2000,
                                                     .max_memory_bytes = 64U << 20};

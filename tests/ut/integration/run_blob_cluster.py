@@ -1,4 +1,4 @@
-"""Run the public SDK against real RS, MS, a SQL primary and 16 private SPDK AIO disks across 15 node identities."""
+"""Run the public SDK against real Coordinator, MS, a SQL primary and 16 private SPDK AIO disks across 15 node identities."""
 from contextlib import ExitStack
 from pathlib import Path
 import os
@@ -13,10 +13,10 @@ import tempfile
 import time
 
 from aio_image import create_image
-from run_rootserver import TEST_CLUSTER_ID, call, wait_placement_disks, wait_ready
+from run_coordinator import TEST_CLUSTER_ID, call, wait_placement_disks, wait_ready
 
 
-def main(ut, rs, ms, cs, scenario="full"):
+def main(ut, coordinator, ms, cs, scenario="full"):
     disk_policy = scenario == "disk-policy"
     # The unified runner gives single-node cases a shared identity path. Here each simulated node owns its YAML path.
     os.environ.pop("KYTE_NODE_CONFIG_DIR", None)
@@ -50,15 +50,15 @@ def main(ut, rs, ms, cs, scenario="full"):
                 time.sleep(0.05)
             raise TimeoutError(f"{name}: {log[-4000:]}")
 
-        subprocess.run([rs, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}"], check=True)
+        subprocess.run([coordinator, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}"], check=True)
         admin_token = path / "disk-admin"
         admin_token.write_text(secrets.token_hex(16) + "\n")
-        root = start("rs", [rs, "serve", "--port=0", f"--cluster-id={TEST_CLUSTER_ID}",
+        coordinator_process = start("coordinator", [coordinator, "serve", "--port=0", f"--cluster-id={TEST_CLUSTER_ID}",
                             f"--disk-admin-token-file={admin_token}"])
-        port = int(watch("rs", root, r"listening (?:127\.0\.0\.1|0\.0\.0\.0) (\d+)"))
+        port = int(watch("coordinator", coordinator_process, r"listening (?:127\.0\.0\.1|0\.0\.0\.0) (\d+)"))
         wait_ready(port)
         addr = f"127.0.0.1:{port}"
-        seeds = "--rootserver-endpoints=" + addr
+        seeds = "--coordinator-endpoints=" + addr
         # A disconnected stderr collector must preserve the ordinary missing-schema status.
         read_end, write_end = os.pipe()
         os.close(read_end)
@@ -69,10 +69,10 @@ def main(ut, rs, ms, cs, scenario="full"):
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))
             offline = unused.getsockname()[1]
-        seed_yaml = f"rootserver-endpoints:\n  - 127.0.0.1:{offline}\n  - {addr}\n"
+        seed_yaml = f"coordinator-endpoints:\n  - 127.0.0.1:{offline}\n  - {addr}\n"
         ms_config = path / "ms.yml"
-        ms_config.write_text(f"rootserver-endpoints: [{addr}]\nlisten: 0.0.0.0\nadvertise-address: 127.0.0.1\nport: 0\n")
-        subprocess.run([ms, "schema", "apply", "--config", ms_config, f"--rootserver-endpoints=127.0.0.1:{offline},{addr}"], check=True)
+        ms_config.write_text(f"coordinator-endpoints: [{addr}]\nlisten: 0.0.0.0\nadvertise-address: 127.0.0.1\nport: 0\n")
+        subprocess.run([ms, "schema", "apply", "--config", ms_config, f"--coordinator-endpoints=127.0.0.1:{offline},{addr}"], check=True)
         for value in ("0", "257"):
             invalid = subprocess.run([ms, "serve", seeds, "--physical-max-inflight=" + value],
                                      capture_output=True, text=True, timeout=5)
@@ -127,7 +127,7 @@ def main(ut, rs, ms, cs, scenario="full"):
         disk_names = {}
 
         def check_live():
-            for proc in (root, meta, *disks.values()):
+            for proc in (coordinator_process, meta, *disks.values()):
                 if proc.poll() is not None:
                     raise RuntimeError(f"service {proc.args[0]} exited with {proc.returncode}")
 
@@ -139,7 +139,7 @@ def main(ut, rs, ms, cs, scenario="full"):
                 if code:
                     log = (path/"sdk.log").read_text()
                     lines = [line for line in log.splitlines() if "photon:0" not in line]
-                    for role in ("ms", "successor-ms", "rs"):
+                    for role in ("ms", "successor-ms", "coordinator"):
                         service_log = path / (role + ".log")
                         if service_log.exists():
                             lines.extend([role, *[msg for msg in service_log.read_text().splitlines()
@@ -165,7 +165,7 @@ def main(ut, rs, ms, cs, scenario="full"):
                     create_image(data, 64)
                     name = f"cs{i}"
                     config = path / f"{name}.yml"
-                    config.write_text(f"rootserver-endpoints: [{addr}]\nport: 0\ndisk-data-dir: {data}\n"
+                    config.write_text(f"coordinator-endpoints: [{addr}]\nport: 0\ndisk-data-dir: {data}\n"
                                       f"disk-meta-dir: {data.parent / 'data.meta'}\nnode-config-dir: {node / 'identity'}\n"
                                       f"spdk-memory-mib: 128\nheartbeat-interval-seconds: {1 if disk_policy else 10}\n")
                     proc = start(name, [cs, "--config", config, "--format-spdk"])
@@ -178,7 +178,7 @@ def main(ut, rs, ms, cs, scenario="full"):
                 wait_placement_disks(port, expected, check_live)
             elif line.startswith("POLICY "):
                 _, disk, mode = line.split()
-                args = [str(Path(rs).with_name("admin_tool")), "disk-policy", "--rs", addr, "--disk", disk,
+                args = [str(Path(coordinator).with_name("admin_tool")), "disk-policy", "--coordinator", addr, "--disk", disk,
                         "--ip", "127.0.0.1", "--token-file", str(admin_token)]
                 get = subprocess.check_output([*args, "--mode", mode], text=True, timeout=10)
                 rev = re.search(r"revision=(\d+)", get)[1]
@@ -186,7 +186,7 @@ def main(ut, rs, ms, cs, scenario="full"):
                 watch(disk_names[disk], disks[disk], rf"(event=disk_policy_applied disk={disk} mode={mode} revision={rev}\b)")
             elif line in ("PAUSE_CONTROL", "RESUME_CONTROL"):
                 sig = signal.SIGSTOP if line == "PAUSE_CONTROL" else signal.SIGCONT
-                for proc in (meta, root):
+                for proc in (meta, coordinator_process):
                     proc.send_signal(sig)
             elif line == "STOP_ALL_UNITS" or line.startswith(("STOP_UNIT ", "STOP_UNITS ")):
                 damaged = list(disks.values()) if line == "STOP_ALL_UNITS" else [disks[disk] for disk in line.split()[1:]]
@@ -246,7 +246,7 @@ def main(ut, rs, ms, cs, scenario="full"):
             driver.stdin.flush()
 
         # Exercise the default adaptive-grant path on the same real disks and PostgreSQL catalog. Fix the MS endpoint so
-        # an existing RS membership entry leads to the new process immediately.
+        # an existing Coordinator membership entry leads to the new process immediately.
         meta.terminate()
         meta.wait(10)
         private_args = [arg for arg in ms_args if not arg.startswith("--writer-group-window=")] + [f"--port={meta_port}"]

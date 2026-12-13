@@ -49,7 +49,7 @@ def prepare(env, role, me, peer):
     if role == "server" and not shutil.which("pg_lsclusters"):
         hw.install_packages("postgresql", "libpq5", "libcurl4t64", "libyaml-0-2", "libnuma1")
     # Use the guest's OpenSSL, libc and kernel. The archive contains the matching verbs provider and runtime.
-    for binary in ("kytestore_chunkserver", "kytestore_rootserver", "kytestore_metaserver") if role == "server" else ("blob_tool", "kytestore-fio"):
+    for binary in ("kytestore_chunkserver", "kytestore_coordinator", "kytestore_metaserver") if role == "server" else ("blob_tool", "kytestore-fio"):
         deps = run("ldd", hw.TOOLS / "bin" / binary)
         if "not found" in deps:
             hw.install_packages("libcurl4t64", "libyaml-0-2", "libpq5", "libnuma1")
@@ -122,17 +122,17 @@ def services(host, variant="candidate"):
         run("runuser", "-u", "postgres", "--", "createuser", "--superuser", "root")
     os.environ.update(KYTE_METASTORE_BACKEND="postgres", KYTE_PG_HOST="/var/run/postgresql",
                       KYTE_PG_PORT="5432", KYTE_PG_USER="root", KYTE_PG_DATABASE="postgres")
-    roots = f"--rootserver-endpoints={host}:9700"
+    coordinators = f"--coordinator-endpoints={host}:9700"
     binary = hw.TOOLS / "bin"
     subprocess.run(["systemctl", "stop", "kyte-dev-cs"], capture_output=True)
     cs_log = Path("cs.log")
     if cs_log.exists():
         cs_log.rename("cs-previous.log")
     if not Path("control.ready").exists():
-        run("kytestore_rootserver", "schema", "apply", "--cluster-id=17")
-        start_unit("rs", binary / "kytestore_rootserver", "serve", "--listen=" + host, "--port=9700", "--cluster-id=17")
-        wait_ready(lambda: run("kytestore_metaserver", "schema", "apply", roots, timeout=8))
-        start_unit("ms", binary / "kytestore_metaserver", "serve", "--listen=" + host, "--port=9800", roots,
+        run("kytestore_coordinator", "schema", "apply", "--cluster-id=17")
+        start_unit("coordinator", binary / "kytestore_coordinator", "serve", "--listen=" + host, "--port=9700", "--cluster-id=17")
+        wait_ready(lambda: run("kytestore_metaserver", "schema", "apply", coordinators, timeout=8))
+        start_unit("ms", binary / "kytestore_metaserver", "serve", "--listen=" + host, "--port=9800", coordinators,
                    "--unit-capacity-bytes=67108864")
         Path("control.ready").touch()
     params = json.loads(os.environ["KYTE_LAB_PARAMS"])
@@ -149,7 +149,7 @@ def services(host, variant="candidate"):
         run("fallocate", "-l", f"{gib}G", image)
     cs = (hw.TOOLS / "baseline/bin" if variant == "baseline" else binary) / "kytestore_chunkserver"
     start_unit("cs", cs, "19000", "--listen-address=" + host, "--advertise-address=" + host,
-               "--listen-transports=tcp,rdma", "--rdma-port=19001", "--admin-port=19002", roots,
+               "--listen-transports=tcp,rdma", "--rdma-port=19001", "--admin-port=19002", coordinators,
                "--disk-data-dir=" + str(data), "--disk-meta-dir=" + str(data.parent / "meta"),
                "--node-config-dir=" + str(data.parent / "node"), "--spdk-memory-mib=512", "--memory-limit-mib=2048",
                "--heartbeat-interval-seconds=1",
@@ -205,7 +205,7 @@ def fio_sample(name, block, size, op, protocol, env, *, trace=False, jobs=1, pre
 
 
 def measure(host, params):
-    env = dict(os.environ, KYTE_ROOTSERVER_ENDPOINTS=f"{host}:9700")
+    env = dict(os.environ, KYTE_COORDINATOR_ENDPOINTS=f"{host}:9700")
     results, excluded = [], []
     attempt = str(time.time_ns())
     # Finish every single-lane trial before starting the eight-lane workloads. Balance the transport measured first
@@ -237,7 +237,7 @@ def measure(host, params):
 
 
 def diagnose(host):
-    env = dict(os.environ, KYTE_ROOTSERVER_ENDPOINTS=f"{host}:9700")
+    env = dict(os.environ, KYTE_COORDINATOR_ENDPOINTS=f"{host}:9700")
     block = 1 << 20
     traces = []
     for protocol in ("TCP", "RDMA"):
@@ -285,7 +285,7 @@ def cpu_profile(action, kind, host):
     if action == "cpuend":
         (folder / "stop").touch()
         return wait_ready(lambda: json.loads((folder / "result.json").read_text()), 5)
-    env = dict(os.environ, KYTE_ROOTSERVER_ENDPOINTS=f"{host}:9700")
+    env = dict(os.environ, KYTE_COORDINATOR_ENDPOINTS=f"{host}:9700")
     block, size = 1 << 20, 128 << 20
     name = f"profile-{kind}-{time.time_ns()}"
     run("blob_tool", "create", "--name", name, "--capacity", str(size), "--copies", "1", env=env)

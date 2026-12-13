@@ -9,7 +9,7 @@ import time
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rs", required=True)
+    parser.add_argument("--coordinator", required=True)
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -43,7 +43,7 @@ def main():
                     start = time.monotonic()
                     with (args.output / (key + ".csv")).open("w") as out, (args.output / (key + ".log")).open("w") as err:
                         try:
-                            result = subprocess.run([build / executable, args.rs, *argv], env=env, stdout=out,
+                            result = subprocess.run([build / executable, args.coordinator, *argv], env=env, stdout=out,
                                                     stderr=err, timeout=120).returncode
                         except subprocess.TimeoutExpired:
                             result = 124

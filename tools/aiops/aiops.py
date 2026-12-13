@@ -64,7 +64,7 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("json", help="one versioned JSON object, or - for stdin")
         if name == "run":
-            p.add_argument("--rs", default=os.environ.get("KYTE_ROOTSERVER_ENDPOINTS"))
+            p.add_argument("--coordinator", default=os.environ.get("KYTE_COORDINATOR_ENDPOINTS"))
             p.add_argument("--tools-dir", type=Path)
             p.add_argument("--timeout", type=int, default=15)
     opts = parser.parse_args()
@@ -87,11 +87,11 @@ def main():
     if opts.mode != "run":
         print(json.dumps(plan, sort_keys=True))
         return 0
-    if not opts.rs or not 1 <= opts.timeout <= 300:
-        raise ValueError("specify RS seeds and a 1..300 second timeout")
+    if not opts.coordinator or not 1 <= opts.timeout <= 300:
+        raise ValueError("specify Coordinator seeds and a 1..300 second timeout")
     prefix = Path(__file__).resolve().parent.parent
     tool_dir = opts.tools_dir or (prefix / "tools" if (prefix / "tools" / argv[0]).is_file() else prefix / "bin")
-    return subprocess.run([tool_dir.resolve() / argv[0], *argv[1:], "--rs", opts.rs], timeout=opts.timeout).returncode
+    return subprocess.run([tool_dir.resolve() / argv[0], *argv[1:], "--coordinator", opts.coordinator], timeout=opts.timeout).returncode
 
 
 if __name__ == "__main__":

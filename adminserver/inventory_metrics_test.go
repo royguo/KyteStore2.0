@@ -22,7 +22,7 @@ func TestObservedLeaseHistory(t *testing.T) {
 	for _, step := range []struct {
 		at        int     // Seconds since first observation.
 		live      bool    // Observed lease at the current step.
-		policy    string  // RS policy in the current directory.
+		policy    string  // Coordinator policy in the current directory.
 		directory bool    // True for a confirmed inventory publication.
 		losses    uint64  // Expected live-to-expired events.
 		seconds   float64 // Expected cumulative observable exposure.

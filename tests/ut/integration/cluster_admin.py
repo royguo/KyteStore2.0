@@ -54,13 +54,13 @@ def running(binary, config, path):
                 raise AssertionError((path / "console.log").read_text()[-1500:])
 
 
-def verify_console(path, binary, root, rpc_port, disks, ids, until, chunk_demo):
+def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, until, chunk_demo):
     port = free_port()
     uri = ("postgres://" + quote(os.environ["KYTE_PG_USER"], safe="") + ":" +
            quote(os.environ["KYTE_PG_PASSWORD"], safe="") + "@" + os.environ["KYTE_PG_HOST"] +
            ":" + os.environ["KYTE_PG_PORT"] + "/" + os.environ["KYTE_PG_DATABASE"] + "?sslmode=disable")
     config = path / "admin.json"
-    args = ["--rs", f"127.0.0.1:{free_port()},127.0.0.1:{rpc_port}", "--listen", f"127.0.0.1:{port}",
+    args = ["--coordinator", f"127.0.0.1:{free_port()},127.0.0.1:{rpc_port}", "--listen", f"127.0.0.1:{port}",
             "--config", config]
     env = dict(os.environ, KYTE_ADMIN_PG=uri)
     if bundle := os.environ.get("KYTE_TEST_ADMIN_BUNDLE"):
@@ -88,13 +88,14 @@ def verify_console(path, binary, root, rpc_port, disks, ids, until, chunk_demo):
         assert view["catalog"]["cluster"] == "7411"
         rows = view["catalog"]["targets"]
         assert {r["disk"] for r in rows if r["role"] == "cs"} == ids
-        assert sorted(r["role"] for r in rows) == ["cs", "cs", "ms", "rs"]
+        assert sorted(r["role"] for r in rows) == ["coordinator", "cs", "cs", "ms"]
         summary = json.loads(response(origin + "/api/v1/cluster?view=summary")[1])
         assert not summary["catalog"]["targets"] and summary["counts"]["nodes"] == 1
         nodes = json.loads(response(origin + "/api/v1/cluster?view=nodes")[1])
         assert nodes["matches"] == 1 and nodes["nodes"][0]["registered"] == 2
         admin_metrics = response(origin + "/metrics")[1]
         assert 'kytestore_admin_registered_targets{kyte_cluster="7411",kyte_role="cs"} 2' in admin_metrics
+        assert 'kytestore_admin_registered_targets{kyte_cluster="7411",kyte_role="coordinator"} 1' in admin_metrics
         assert admin_metrics.count("kytestore_admin_disk_used_bytes{") == 2
         assert "Cluster overview" in response(origin + "/")[1]
         page = json.loads(response(origin + "/api/v1/cluster?role=cs&offset=1")[1])
@@ -107,14 +108,14 @@ def verify_console(path, binary, root, rpc_port, disks, ids, until, chunk_demo):
         renewed = until(lambda: overview(lambda v: v["catalog"]["at"] != view["catalog"]["at"]), 8)
         assert renewed["live"] and renewed["counts"]["sampled_disks"] == 2
         assert len(json.loads(response(origin + "/api/v1/prometheus/targets")[1])) == 4
-        source = origin + f"/api/v1/process/rs/127.0.0.1:{rpc_port}"
+        source = origin + f"/api/v1/process/coordinator/127.0.0.1:{rpc_port}"
         assert "cluster-id" in response(source + "/config")[1]
-        assert "kytestore_rootserver_ready" in response(source + "/metrics")[1]
+        assert "kytestore_coordinator_ready" in response(source + "/metrics")[1]
         assert "replacement" in response(source + "/logs")[1]
         assert response(source + "/logs?before=cursor&instance=old")[0] == 409
         assert response(source + "/delete")[0] == 404
         sd = json.loads(response(origin + "/api/v1/prometheus/targets")[1])
-        assert len(sd) == 4
+        assert sorted(group["labels"]["kyte_role"] for group in sd) == ["coordinator", "cs", "cs", "ms"]
         for group in sd:
             target = "http://" + group["targets"][0] + "/metrics?"
             assert response(target + urlencode({"instance": group["labels"]["__param_instance"]}))[0] == 200
@@ -211,10 +212,12 @@ def verify_console(path, binary, root, rpc_port, disks, ids, until, chunk_demo):
         assert sql(os.environ, "SELECT count(*) FROM kyte_admin.catalog_v1") == "1"
 
     # Restart on a saved catalog with its only live discovery seed offline.
-    root.stop()
+    coordinator_process.stop()
+    # The public name must not change the role code persisted in the directory.
+    assert sql(os.environ, "SELECT snapshot #>> '{targets,0,role}' FROM kyte_admin.catalog_v1") == "rs"
     with running(binary, config, path):
         view = until(lambda: overview(lambda v: v["catalog"]["cluster"] == "7411" and not v["live"]))
-        assert len(view["catalog"]["targets"]) == 4
+        assert sorted(t["role"] for t in view["catalog"]["targets"]) == ["coordinator", "cs", "cs", "ms"]
         admin_metrics = response(origin + "/metrics")[1]
         assert 'kytestore_admin_inventory_live{kyte_cluster="7411"} 0' in admin_metrics
         assert 'kytestore_admin_registered_targets{kyte_cluster="7411",kyte_role="cs"} 2' in admin_metrics

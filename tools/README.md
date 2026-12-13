@@ -4,18 +4,18 @@
 |---|---|---|
 | `blob_tool` | Manage names and inspect published Blob data | Installed public C++ Blob SDK |
 | `chunk_tools` | Inspect a disk, verify a physical Chunk, request repair, inspect an offline journal | CS RPC, admin endpoint and disk metadata |
-| `admin_tool` | Check cluster health, inspect disks and Chunks, verify data, request repair and tail a local service log | RS directory, MS metrics and identity-bound CS RPC |
+| `admin_tool` | Check cluster health, inspect disks and Chunks, verify data, request repair and tail a local service log | Coordinator directory, MS metrics and identity-bound CS RPC |
 | `chunk_fio` | Single-disk sequential Append and random/sequential read | Direct C Chunk client |
 | `blob_fio` | Cluster sequential Append and random/sequential PRead | Asynchronous public C Blob SDK |
 | `aiops/skills.md` | Give an operator's own agent the commands and evidence needed to investigate a cluster | Native tools and the documentation shipped with the Server |
 | `aiops/aiops` | Run a versioned, single-action diagnostic plan | Optional Python helper with a model-adapter interface |
 
-Point your agent at `$KYTESTORE_PREFIX/aiops/skills.md` in the Server installation and give it the RS seeds for your cluster. In a source checkout, use `tools/aiops/skills.md`. For example, ask it to list the first 20 Blob names under a prefix or verify a byte range of a particular Chunk on one disk. [Architecture and documentation](../docs/README.md)
+Point your agent at `$KYTESTORE_PREFIX/aiops/skills.md` in the Server installation and give it the Coordinator seeds for your cluster. In a source checkout, use `tools/aiops/skills.md`. For example, ask it to list the first 20 Blob names under a prefix or verify a byte range of a particular Chunk on one disk. [Architecture and documentation](../docs/README.md)
 
 ## Choosing a workload
 
 Use `bench_tool/` for routine performance tests, deployment sizing and comparisons between revisions.
-The Chunk, Blob, MetaServer and RootServer drivers prepare their workloads and report throughput and latency for the selected KyteStore operation.
+The Chunk, Blob, MetaServer and Coordinator drivers prepare their workloads and report throughput and latency for the selected KyteStore operation.
 The Alibaba Cloud lab builds the same directory's `mini_cluster_bench` and runs its Append and PRead phases.
 [Workload examples](bench_tool/README.md) · [Alibaba Cloud lab](../docs/design/aliyun-lab.md)
 
@@ -28,7 +28,7 @@ Run `./build.sh` to build and package the SDK, tools, services and their runtime
 ```sh
 cmake --build "$BUILD" --target blob_tool admin_tool chunk_tools chunk_fio blob_fio
 export PATH="$BUILD:$PATH"
-export KYTE_ROOTSERVER_ENDPOINTS=127.0.0.1:17000
+export KYTE_COORDINATOR_ENDPOINTS=127.0.0.1:17000
 ```
 
 ## Blob namespaces
@@ -70,9 +70,9 @@ chunk_tools --help
 chunk_tools status --admin 127.0.0.1:19000
 ```
 
-Topology streams all live disk pages. It distinguishes configured RS seeds from discovered MS and CS addresses. Each disk carries its node, lease, session and placement eligibility. A full disk page supplies an exclusive continuation cursor. Metrics targets must be registered MS endpoints. Logs read up to 1 MiB from an explicitly named local file. Cluster-wide log aggregation, rack inventory and operator-driven drain or removal require additional service APIs. [Chunk tool commands and exit codes](../docs/design/chunk-tools.md)
+Topology streams all live disk pages. It distinguishes configured Coordinator seeds from discovered MS and CS addresses. Each disk carries its node, lease, session and placement eligibility. A full disk page supplies an exclusive continuation cursor. Metrics targets must be registered MS endpoints. Logs read up to 1 MiB from an explicitly named local file. Cluster-wide log aggregation, rack inventory and operator-driven drain or removal require additional service APIs. [Chunk tool commands and exit codes](../docs/design/chunk-tools.md)
 
-For a diagnosed replica with an authoritative source, use `admin_tool chunk-repair --node-id "$NODE" --disk-id "$DISK" --chunk 42 --kind pages --first-page 12 --page-count 2`. Inventory reads at most 128 physical directory slots per request. Continue with the returned incarnation, position and ceiling, including after an empty page, until done. After a CS restart a stale cursor returns conflict. Restart from the first page. Both route resolution and the CS handshake bind the physical operation to the node and disk. Inspect the report and verify the affected bytes afterwards. Health reports MS reachability and RS lease eligibility. A recent lease alone cannot confirm a CS read succeeds.
+For a diagnosed replica with an authoritative source, use `admin_tool chunk-repair --node-id "$NODE" --disk-id "$DISK" --chunk 42 --kind pages --first-page 12 --page-count 2`. Inventory reads at most 128 physical directory slots per request. Continue with the returned incarnation, position and ceiling, including after an empty page, until done. After a CS restart a stale cursor returns conflict. Restart from the first page. Both route resolution and the CS handshake bind the physical operation to the node and disk. Inspect the report and verify the affected bytes afterwards. Health reports MS reachability and Coordinator lease eligibility. A recent lease alone cannot confirm a CS read succeeds.
 
 ## Single-disk fio
 
@@ -95,15 +95,15 @@ blob_fio --name=check --filename=bench/run --rw=randread --size=64m --bs=64k --i
   --verify=crc32c --verify_state_load=0 --output-format=json
 ```
 
-Set `KYTE_TRANSPORT_PROTOCOL=RDMA` or `TCP` before starting `blob_fio`. The client logs the transport selected for each data connection. The launcher selects the packaged SDK plugin. Leave the fio job's `ioengine` unset. The reported latency includes the SDK and cluster path. Hardware queue depth and physical bytes can differ with replication, EC or SDK batching. Run the operator regression against native PostgreSQL and real RS, MS and SPDK AIO CS processes with `python3 tests/ut/with_postgres.py "$BUILD/kytestore_ut" --case operator_tools`. [fio job options](https://fio.readthedocs.io/en/latest/fio_doc.html)
+Set `KYTE_TRANSPORT_PROTOCOL=RDMA` or `TCP` before starting `blob_fio`. The client logs the transport selected for each data connection. The launcher selects the packaged SDK plugin. Leave the fio job's `ioengine` unset. The reported latency includes the SDK and cluster path. Hardware queue depth and physical bytes can differ with replication, EC or SDK batching. Run the operator regression against native PostgreSQL and real Coordinator, MS and SPDK AIO CS processes with `python3 tests/ut/with_postgres.py "$BUILD/kytestore_ut" --case operator_tools`. [fio job options](https://fio.readthedocs.io/en/latest/fio_doc.html)
 
 ### Disk admission
 
-Use the remote `admin_tool disk-policy` command with a stable disk ID and its expected IP or node ID. It queries the same cluster-scoped policy on any RS. The RS operator configures the credential file on each RS process. [Modes, deployment and recovery](../docs/design/disk-placement.md)
+Use the remote `admin_tool disk-policy` command with a stable disk ID and its expected IP or node ID. It queries the same cluster-scoped policy on any Coordinator. The Coordinator operator configures the credential file on each Coordinator process. [Modes, deployment and recovery](../docs/design/disk-placement.md)
 
 ```sh
-admin_tool disk-policy --rs "$RS" --ip "$IP" --disk "$DISK" --token-file "$TOKEN"
-admin_tool disk-policy --rs "$RS" --ip "$IP" --disk "$DISK" --token-file "$TOKEN" --mode no-allocate
-admin_tool disk-policy --rs "$RS" --node "$NODE" --disk "$DISK" --token-file "$TOKEN" --mode offline
-admin_tool disk-policy --rs "$RS" --ip "$IP" --disk "$DISK" --token-file "$TOKEN" --mode active
+admin_tool disk-policy --coordinator "$Coordinator" --ip "$IP" --disk "$DISK" --token-file "$TOKEN"
+admin_tool disk-policy --coordinator "$Coordinator" --ip "$IP" --disk "$DISK" --token-file "$TOKEN" --mode no-allocate
+admin_tool disk-policy --coordinator "$Coordinator" --node "$NODE" --disk "$DISK" --token-file "$TOKEN" --mode offline
+admin_tool disk-policy --coordinator "$Coordinator" --ip "$IP" --disk "$DISK" --token-file "$TOKEN" --mode active
 ```

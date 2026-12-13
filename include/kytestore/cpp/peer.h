@@ -24,7 +24,7 @@ class PeerConnection {
     return Start(true, sdk, scope, options, std::move(handler), placement);
   }
   // Exact, zero-based shard lookup. A fresh snapshot with no writer returns NOT_FOUND. Errors
-  // preserve the caller's ID. Neither this method nor CachedWriters waits for RS.
+  // preserve the caller's ID. Neither this method nor CachedWriters waits for Coordinator.
   Status CachedWriter(uint16_t shard, uint64_t& sdk_id) const {
     uint64_t id = 0;
     auto s = detail::BlobStatus(kytestore_blob_peer_cached_writers(peer_, shard, &id, 1));
@@ -47,7 +47,7 @@ class PeerConnection {
   Status CachedWriterMembers(uint16_t first_shard, TopologyMember* writers, size_t count) const {
     return detail::BlobStatus(kytestore_blob_peer_cached_writer_members(peer_, first_shard, writers, count));
   }
-  // Terminal, nonblocking withdrawal. Close still owns callback teardown and explicit RS leave.
+  // Terminal, nonblocking withdrawal. Close still owns callback teardown and explicit Coordinator leave.
   void StopHeartbeat() const noexcept { kytestore_blob_peer_stop_heartbeat(peer_); }
   PeerInfo Info() const { return kytestore_blob_peer_info(peer_); }
   Status Call(uint64_t sdk_id, std::string_view request, std::string& response) const {

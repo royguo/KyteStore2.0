@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
       !Parse(argv[3], threads) || !Parse(argv[4], calls) || !Parse(argv[5], occupied_pct) || !threads ||
       threads > 512 || calls < threads || calls > 1000000 || occupied_pct > 100) {
     std::fprintf(stderr,
-                 "Usage: metaserver_create_rpc_bench RS_HOST:PORT FRESH_PREFIX THREADS CALLS OCCUPIED_PCT "
+                 "Usage: metaserver_create_rpc_bench COORDINATOR_HOST:PORT FRESH_PREFIX THREADS CALLS OCCUPIED_PCT "
                  "[ordered|scattered]\n");
     return 2;
   }

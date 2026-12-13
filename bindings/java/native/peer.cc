@@ -33,7 +33,7 @@ struct Peer {
   JavaVM* vm = nullptr;                 // JVM that owns the handler.
   jobject dispatcher = nullptr;         // Global reference kept until the last native handler has returned.
   jmethodID dispatch = nullptr;         // Dispatcher.dispatch(long, byte[], byte[][]).
-  kytestore_peer_t* runtime = nullptr;  // Owned listener, connections and RS membership.
+  kytestore_peer_t* runtime = nullptr;  // Owned listener, connections and Coordinator membership.
 
   kytestore_blob_status_t Invoke(JNIEnv* env, uint64_t source, kytestore_blob_string_view_t request,
                                  kytestore_peer_reply_t* reply) const {

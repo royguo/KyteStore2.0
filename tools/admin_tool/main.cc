@@ -8,10 +8,10 @@
 
 #include "../../src/metaserver/blob_rpc.h"
 #include "../arguments.h"
-#include "client/root_client.h"
+#include "client/coordinator_client.h"
 
 namespace kytestore::tools {
-static constexpr std::string_view kUsage = R"(admin_tool COMMAND [--rs HOST:PORT,...] [options]
+static constexpr std::string_view kUsage = R"(admin_tool COMMAND [--coordinator HOST:PORT,...] [options]
   health [--min-writable N]        Probe registered MS endpoints and count placement-eligible disk leases.
   disk --node-id NODE --disk-id ID Resolve the current CS address and registration session.
   inventory --node-id NODE --disk-id ID [--limit 1..128] [--incarnation N --position N --ceiling N]
@@ -46,11 +46,11 @@ static void Check(const auto& s) {
 }
 // Bind the physical command to both registered identities. The CS handshake checks them again
 // after resolution, including when a different process has taken over the network address.
-static int OnDisk(std::string_view cmd, const Arguments& args, kyte::root::RootServerClient& root) {
+static int OnDisk(std::string_view cmd, const Arguments& args, kyte::coordinator::CoordinatorClient& coordinator) {
   const auto node = args.Required("--node-id"), disk = args.Required("--disk-id");
-  kyte::root::ChunkServerEndpoint endpoint;
+  kyte::coordinator::ChunkServerEndpoint endpoint;
   uint64_t session = 0;
-  Check(root.Resolve(node, disk, endpoint, UINT64_MAX, &session));
+  Check(coordinator.Resolve(node, disk, endpoint, UINT64_MAX, &session));
   const std::string address = endpoint.ip + ":" + std::to_string(endpoint.port);
   if (cmd == "disk") {
     std::cout << "disk=" << disk << " node=" << node << " cs=" << (endpoint.port ? address : "-");
@@ -90,8 +90,8 @@ static int OnDisk(std::string_view cmd, const Arguments& args, kyte::root::RootS
   execv(path.c_str(), argv.data());
   throw std::system_error(errno, std::generic_category(), path.string());
 }
-static void ManageDiskPolicy(kyte::root::RootServerClient& root, const Arguments& args) {
-  using namespace kyte::root;
+static void ManageDiskPolicy(kyte::coordinator::CoordinatorClient& coordinator, const Arguments& args) {
+  using namespace kyte::coordinator;
   DiskPolicyRequest request;
   request.disk_id = args.Required("--disk");
   request.ip = args.Get("--ip");
@@ -102,14 +102,14 @@ static void ManageDiskPolicy(kyte::root::RootServerClient& root, const Arguments
   if ((!mode.empty() && !desired) || (wait_ms && desired == DiskAccess::Active))
     throw std::invalid_argument("expected active, no-allocate or offline; only restrictive modes accept --wait-ms");
   if (!desired && !args.Get("--revision").empty()) throw std::invalid_argument("--revision requires --mode");
-  const auto* env = std::getenv("KYTE_RS_DISK_ADMIN_TOKEN_FILE");
+  const auto* env = std::getenv("KYTE_COORDINATOR_DISK_ADMIN_TOKEN_FILE");
   Check(DiskPolicy::ReadToken(args.Get("--token-file", env ? env : ""), request.token));
-  auto state = root.ManageDisk(request);
+  auto state = coordinator.ManageDisk(request);
   Check(state.status);
   if (desired) {
     request.desired = desired;
     request.expected_revision = args.Number<uint64_t>("--revision", state.policy.revision);
-    state = root.ManageDisk(request);
+    state = coordinator.ManageDisk(request);
     Check(state.status);
   }
   if (wait_ms) {
@@ -128,7 +128,7 @@ static void ManageDiskPolicy(kyte::root::RootServerClient& root, const Arguments
       const auto remaining =
           std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
       if (remaining <= 0) throw std::runtime_error("disk policy committed, wait deadline expired");
-      state = root.ManageDisk(request, remaining);
+      state = coordinator.ManageDisk(request, remaining);
       Check(state.status);
       if (state.policy.revision != revision) throw std::runtime_error("disk policy changed while waiting");
     }
@@ -137,7 +137,7 @@ static void ManageDiskPolicy(kyte::root::RootServerClient& root, const Arguments
             << " revision=" << state.policy.revision << " prior_lease_remaining_us=" << state.retry_after_us << '\n';
 }
 static int Run(std::string_view cmd, const Arguments& args) {
-  using namespace kyte::root;
+  using namespace kyte::coordinator;
   if (cmd == "logs") {
     Tail(args);
     return 0;
@@ -165,18 +165,18 @@ static int Run(std::string_view cmd, const Arguments& args) {
   else
     throw std::invalid_argument("unknown command");
   std::vector<ChunkServerEndpoint> seeds;
-  if (!MembershipPolicy::ParseEndpoints(args.Roots(), seeds).ok())
-    throw std::invalid_argument("invalid RootServer seeds");
-  RootServerClient root(seeds);
-  if (cmd == "disk" || cmd == "inventory" || cmd.starts_with("chunk-")) return OnDisk(cmd, args, root);
+  if (!MembershipPolicy::ParseEndpoints(args.Coordinators(), seeds).ok())
+    throw std::invalid_argument("invalid Coordinator seeds");
+  CoordinatorClient coordinator(seeds);
+  if (cmd == "disk" || cmd == "inventory" || cmd.starts_with("chunk-")) return OnDisk(cmd, args, coordinator);
   size_t writable = 0, total = 0, responsive = 0, registered = 0;
   if (cmd == "disk-policy") {
-    ManageDiskPolicy(root, args);
+    ManageDiskPolicy(coordinator, args);
     return 0;
   }
   if (cmd != "disks") {
     ServiceDirectory view;
-    Check(root.Discover(view));
+    Check(coordinator.Discover(view));
     if (cmd == "metrics") {
       std::vector<ChunkServerEndpoint> target;
       if (!MembershipPolicy::ParseEndpoints(args.Required("--endpoint"), target).ok() || target.size() != 1)
@@ -191,7 +191,7 @@ static int Run(std::string_view cmd, const Arguments& args) {
       return 0;
     }
     std::cout << "cluster_id=" << view.cluster_id << '\n';
-    for (const auto& s : seeds) std::cout << "rs_seed=" << s.ip << ':' << s.port << '\n';
+    for (const auto& s : seeds) std::cout << "coordinator_seed=" << s.ip << ':' << s.port << '\n';
     registered = view.metaservers.size();
     for (const auto& m : view.metaservers) {
       std::cout << "ms=" << m.ip << ':' << m.port;
@@ -213,7 +213,7 @@ static int Run(std::string_view cmd, const Arguments& args) {
   if (!MembershipPolicy::Validate(page).ok()) throw std::invalid_argument("invalid disk cursor or limit");
   for (;;) {
     std::vector<LiveDisk> disks;
-    Check(root.ListDisks(page, disks));
+    Check(coordinator.ListDisks(page, disks));
     for (const auto& d : disks) {
       ++total;
       writable += d.accepts_new_groups;

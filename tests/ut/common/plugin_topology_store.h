@@ -2,35 +2,35 @@
 #include <map>
 #include <mutex>
 
-#include "rootserver/topology/assignments.h"
+#include "coordinator/topology/assignments.h"
 
 namespace kytestore::tests {
 class TopologyFixture {
  public:
-  using Request = kyte::root::topology::Request;
-  using Reply = kyte::root::topology::Reply;
-  client::Result Apply(const kyte::root::resources::Request& req, kyte::root::resources::Reply& reply) {
+  using Request = kyte::coordinator::topology::Request;
+  using Reply = kyte::coordinator::topology::Reply;
+  client::Result Apply(const kyte::coordinator::resources::Request& req, kyte::coordinator::resources::Reply& reply) {
     std::lock_guard lock(mutex_);
-    auto& table = tables_[kyte::root::resources::Directory::Prefix(req)];
+    auto& table = tables_[kyte::coordinator::resources::Directory::Prefix(req)];
     Transaction rows(table);
-    auto status = kyte::root::resources::Directory::Apply(rows, req, reply);
+    auto status = kyte::coordinator::resources::Directory::Apply(rows, req, reply);
     if (!status.ok()) return status;
     table = std::move(rows.records);
     return reply.Outcome();
   }
   client::Result Apply(const Request& req, Reply& reply, uint64_t now) {
     std::lock_guard lock(mutex_);
-    auto key = kyte::root::topology::Directory::Prefix(req);
+    auto key = kyte::coordinator::topology::Directory::Prefix(req);
     auto& table = tables_[key];
     Transaction rows(table);
-    auto result = kyte::root::topology::Directory::Apply(rows, now, req, reply);
+    auto result = kyte::coordinator::topology::Directory::Apply(rows, now, req, reply);
     if (result.ok()) table = std::move(rows.records);
     return result;
   }
 
  private:
   using Table = std::map<std::string, std::string, std::less<>>;
-  struct Transaction final : kyte::root::topology::Rows {
+  struct Transaction final : kyte::coordinator::topology::Rows {
     explicit Transaction(const Table& input) : records(input) {}
     std::optional<std::string> Get(std::string_view key) override {
       auto it = records.find(key);

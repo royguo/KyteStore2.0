@@ -60,7 +60,7 @@ Settings::Result Settings::ReadYaml(std::string_view path, Values& values, bool 
     auto& text = it->second;
     if (node->type == YAML_SCALAR_NODE) {
       text = Scalar(node);
-    } else if (node->type == YAML_SEQUENCE_NODE && it->first == "rootserver-endpoints") {
+    } else if (node->type == YAML_SEQUENCE_NODE && it->first == "coordinator-endpoints") {
       for (auto item = node->data.sequence.items.start; item != node->data.sequence.items.top; ++item) {
         auto* endpoint = yaml_document_get_node(&doc, *item);
         if (endpoint->type != YAML_SCALAR_NODE || Scalar(endpoint).empty() || Scalar(endpoint).find(',') != text.npos)
@@ -68,7 +68,7 @@ Settings::Result Settings::ReadYaml(std::string_view path, Values& values, bool 
         if (!text.empty()) text += ',';
         text += Scalar(endpoint);
       }
-      if (text.empty()) return syntax("empty RootServer seed list", node->start_mark.line);
+      if (text.empty()) return syntax("empty Coordinator seed list", node->start_mark.line);
     } else {
       return syntax("expected a scalar value for " + it->first, node->start_mark.line);
     }

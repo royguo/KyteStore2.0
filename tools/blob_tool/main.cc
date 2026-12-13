@@ -5,7 +5,7 @@
 #include "kytestore/cpp/sdk.h"
 
 namespace kytestore::tools {
-static constexpr std::string_view kUsage = R"(blob_tool COMMAND [--rs HOST:PORT,...] [options]
+static constexpr std::string_view kUsage = R"(blob_tool COMMAND [--coordinator HOST:PORT,...] [options]
   namespace-create --namespace-id ID --name NAME [--description TEXT]
   namespace-rename --namespace-id ID --name NEW
   namespace-delete --namespace-id ID
@@ -78,7 +78,7 @@ static int Inspect(Sdk& sdk, BlobId id, bool read) {
 }
 static int Run(std::string_view cmd, const Arguments& args) {
   Sdk sdk;
-  auto s = sdk.Initialize({args.Roots()});
+  auto s = sdk.Initialize({args.Coordinators()});
   if (!s.ok()) return Failed(s);
   if (cmd == "namespace-list") {
     args.Only({"--after-id", "--limit"});

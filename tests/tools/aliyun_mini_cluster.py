@@ -70,12 +70,12 @@ class MiniClusterTest(unittest.TestCase):
 pkg=/example
 systemctl() { :; }
 unit cs root /mnt/test 4096 /example/cs-start
-unit rs test /example 0 /example/bin/rootserver serve
+unit coordinator test /example 0 /example/bin/coordinator serve
 """], check=True)
             self.assertIn("MemoryMax=4096M\n", (Path(tmp)/"kyte-lab-cs.service").read_text())
-            rs = (Path(tmp)/"kyte-lab-rs.service").read_text()
-            self.assertNotIn("MemoryMax=", rs)
-            self.assertIn("ExecStart=/example/bin/rootserver serve", rs)
+            coordinator = (Path(tmp)/"kyte-lab-coordinator.service").read_text()
+            self.assertNotIn("MemoryMax=", coordinator)
+            self.assertIn("ExecStart=/example/bin/coordinator serve", coordinator)
 
     def test_two_pinned_profiles_share_the_read_workload(self):
         cmd = [sys.executable, str(ROOT / "deploy/aliyun/lab.py"), "bench", "--describe"]
@@ -290,7 +290,7 @@ unit rs test /example 0 /example/bin/rootserver serve
                     self.assertIn("4 client host(s) × 4 SDK(s)", body)
                     self.assertIn("| 0.00 / 32.00 | 0.00 / 64.00 | 8.00 / 0.00 | 8.00 / 0.00 |", body)
                 else:
-                    self.assertIn("| RS + MS + PG + CS + SDK | 1 ×", body)
+                    self.assertIn("| Coordinator + MS + PG + CS + SDK | 1 ×", body)
                     self.assertIn("| — | — | 1.00 / 0.00 |", body)
                     gib_s = 2 * 524288 / 2**30 / profile.phases[0].seconds
                     self.assertIn(f"| {4/gib_s:.2f} |", body)  # 25% * 16 vCPU counted once.
@@ -415,7 +415,7 @@ unit rs test /example 0 /example/bin/rootserver serve
                 {"InvocationStatus": "Success", "ExitCode": 0, "Output": ""}]}}}
         c.api = api
         for phase in (t.SINGLE.phases[1], t.SINGLE.phases[1], t.SINGLE.phases[2]):
-            c.guest({"id": "test"}, "pread", "rs", "prefix", phase.start, phase.seconds, 16, 1,
+            c.guest({"id": "test"}, "pread", "coordinator", "prefix", phase.start, phase.seconds, 16, 1,
                     phase.io_bytes, "replica1")
         self.assertEqual(len(calls), 2)
 
@@ -600,7 +600,7 @@ class GpuMiniClusterTest(unittest.TestCase):
         self.assertEqual(outputs["StoragePrivateIps"]["Value"], {"Fn::GetAtt": ["StorageNodes", "PrivateIps"]})
         metadata_ip = {"Fn::Select": [0, {"Fn::GetAtt": ["MetadataNode", "PrivateIps"]}]}
         self.assertEqual(outputs["MetadataPrivateIp"]["Value"], metadata_ip)
-        self.assertEqual(outputs["RootServerEndpoint"]["Value"], {"Fn::Join": [":", [metadata_ip, "9700"]]})
+        self.assertEqual(outputs["CoordinatorEndpoint"]["Value"], {"Fn::Join": [":", [metadata_ip, "9700"]]})
         self.assertEqual(outputs["CacheReplicaCount"]["Value"], 2)
         self.assertEqual(self.metadata.get("DiskMappings", []), [])
 

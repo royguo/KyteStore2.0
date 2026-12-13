@@ -2,11 +2,11 @@
 #include <filesystem>
 #include <source_location>
 
+#include "coordinator/coordinator.h"
 #include "kytestore/cpp/sdk.h"
 #include "metaserver/blob_rpc.h"
 #include "metaserver/chunk_control.h"
 #include "metaserver/metaserver.h"
-#include "rootserver/rootserver.h"
 #include "ut/common/embedded_chunk.h"
 #include "ut/common/metaserver_fixture.h"
 
@@ -14,19 +14,19 @@ namespace kytestore::tests::blob_queue_contract {
 void Run(Sdk&);
 }
 namespace kytestore::tests::physical_disk_contract {
-void Run(kyte::meta::ChunkControl&, const kyte::root::LiveDisk&);
+void Run(kyte::meta::ChunkControl&, const kyte::coordinator::LiveDisk&);
 }
 namespace kytestore::tests::blob_publication {
 using namespace std::chrono_literals;
-namespace root = kyte::root;
+namespace coordinator = kyte::coordinator;
 namespace meta = kyte::meta;
 // Only membership and transactional state live in these fixtures. The SDK must discover disk routes,
 // receive the actual unit receipts, and publish through the ordinary metadata protocol.
-class Directory final : public root::RootStore {
+class Directory final : public coordinator::CoordinatorStore {
  public:
-  explicit Directory(meta_fixture::RootClient& placements) : RootStore(7), placements_(placements) {}
-  root::Result Schema(SchemaAction) override { return {}; }
-  root::Result PublishService(std::string_view role, const root::ControlServiceReport& report) override {
+  explicit Directory(meta_fixture::CoordinatorClient& placements) : CoordinatorStore(7), placements_(placements) {}
+  coordinator::Result Schema(SchemaAction) override { return {}; }
+  coordinator::Result PublishService(std::string_view role, const coordinator::ControlServiceReport& report) override {
     if (role == "ms") {
       std::lock_guard lock(mutex_);
       meta_ = report.endpoint;
@@ -38,29 +38,32 @@ class Directory final : public root::RootStore {
     std::unique_lock lock(mutex_);
     assert(published_.wait_for(lock, 5s, [&] { return meta_.port != 0; }));
   }
-  root::Result ListMeta(const ChunkServerEndpoint& after, uint64_t limit,
-                        std::vector<ChunkServerEndpoint>& out) const override {
+  coordinator::Result ListMeta(const ChunkServerEndpoint& after, uint64_t limit,
+                               std::vector<ChunkServerEndpoint>& out) const override {
     std::lock_guard lock(mutex_);
     out.clear();
     if (limit && after.ip.empty() && meta_.port) out = {meta_};
     return {};
   }
-  root::Result ListDisks(const root::DiskPage& page, std::vector<root::LiveDisk>& out,
-                         uint64_t timeout) const override {
+  coordinator::Result ListDisks(const coordinator::DiskPage& page, std::vector<coordinator::LiveDisk>& out,
+                                uint64_t timeout) const override {
     return placements_.ListDisks(page, out, timeout);
   }
-  root::Result Resolve(std::string_view node, std::string_view disk, ChunkServerEndpoint& endpoint, uint64_t timeout,
-                       uint64_t* session) const override {
+  coordinator::Result Resolve(std::string_view node, std::string_view disk, ChunkServerEndpoint& endpoint,
+                              uint64_t timeout, uint64_t* session) const override {
     return placements_.Resolve(node, disk, endpoint, timeout, session);
   }
-  root::RootHeartbeatReply Report(const root::ChunkServerReport&, uint64_t) override { std::abort(); }
-  root::RootHeartbeatReply ManageDisk(const root::DiskPolicyRequest&) override { std::abort(); }
-  root::Result Inventory(const root::InventoryPage&, std::vector<root::InventoryEntry>&) const override {
+  coordinator::CoordinatorHeartbeatReply Report(const coordinator::ChunkServerReport&, uint64_t) override {
+    std::abort();
+  }
+  coordinator::CoordinatorHeartbeatReply ManageDisk(const coordinator::DiskPolicyRequest&) override { std::abort(); }
+  coordinator::Result Inventory(const coordinator::InventoryPage&,
+                                std::vector<coordinator::InventoryEntry>&) const override {
     std::abort();
   }
 
  private:
-  meta_fixture::RootClient& placements_;
+  meta_fixture::CoordinatorClient& placements_;
   mutable std::mutex mutex_;
   std::condition_variable published_;
   ChunkServerEndpoint meta_;
@@ -155,7 +158,7 @@ int Entry(int argc, char** argv) {
   assert(argc == 2);
   meta_fixture::Faults faults;
   meta_fixture::MemoryStore catalog(faults);
-  meta_fixture::RootClient placements(faults);
+  meta_fixture::CoordinatorClient placements(faults);
   placements.disks.clear();
   std::vector<std::unique_ptr<EmbeddedChunk>> disks;
   for (unsigned i = 0; i < 4; ++i) {
@@ -164,44 +167,44 @@ int Entry(int argc, char** argv) {
     auto& disk = disks.emplace_back(std::make_unique<EmbeddedChunk>(path, std::string(32, char('a' + i))));
     placements.disks.push_back({disk->target().node_id, disk->target().disk_id, {"127.0.0.1", disk->port()}, i + 1});
   }
-  std::ranges::sort(placements.disks, {}, &root::LiveDisk::disk_id);
-  kyte::v2::RootServerOptions rs;
-  rs.metastore.cluster_file = "mock.cluster";
-  rs.cluster_id = 7;
-  rs.port = 0;
-  rs.dashboard.port = 0;
-  kyte::v2::RootServer root_host;
-  Ok(root_host.Initialize(rs));
+  std::ranges::sort(placements.disks, {}, &coordinator::LiveDisk::disk_id);
+  kyte::v2::CoordinatorOptions coordinator;
+  coordinator.metastore.cluster_file = "mock.cluster";
+  coordinator.cluster_id = 7;
+  coordinator.port = 0;
+  coordinator.dashboard.port = 0;
+  kyte::v2::Coordinator coordinator_host;
+  Ok(coordinator_host.Initialize(coordinator));
   auto store = std::make_unique<Directory>(placements);
   auto& directory = *store;
-  Ok(root_host.Start(std::move(store)));
+  Ok(coordinator_host.Start(std::move(store)));
   kyte::v2::MetaServerNetworkOptions net;
   net.port = 0;
   net.workers = 4;
-  net.rootserver_endpoints = {{"127.0.0.1", root_host.port()}};
-  const auto address = "127.0.0.1:" + std::to_string(root_host.port());
-  root::RootServerClient roots(net.rootserver_endpoints);
-  meta::ChunkControl chunks(roots, address, 8);
+  net.coordinator_endpoints = {{"127.0.0.1", coordinator_host.port()}};
+  const auto address = "127.0.0.1:" + std::to_string(coordinator_host.port());
+  coordinator::CoordinatorClient coordinators(net.coordinator_endpoints);
+  meta::ChunkControl chunks(coordinators, address, 8);
   kyte::v2::MetaServer host;
   auto policy = meta_fixture::Fixture::Options();
   policy.inventory_interval_seconds = 1;
   policy.physical_max_inflight = 4;
   physical_disk_contract::Run(chunks, placements.disks.front());
-  std::vector<root::LiveDisk> live;
+  std::vector<coordinator::LiveDisk> live;
   assert(host.ListLiveDisks({}, live).code == client::Code::kUnavailable);
   for (const auto& invalid : {0U, kyte::v2::MetaServerNetworkOptions::kMaxRpcWorkers + 1}) {
     auto bad = net;
     bad.workers = invalid;
-    assert(!host.Initialize(rs.metastore, bad, chunks, policy, &catalog).ok());
+    assert(!host.Initialize(coordinator.metastore, bad, chunks, policy, &catalog).ok());
   }
   auto bad = net;
   bad.metrics_log_interval_seconds = kyte::v2::MetaServerNetworkOptions::kMaxMetricsLogIntervalSeconds + 1;
-  assert(!host.Initialize(rs.metastore, bad, chunks, policy, &catalog).ok());
-  Ok(host.Initialize(rs.metastore, net, chunks, policy, &catalog));
+  assert(!host.Initialize(coordinator.metastore, bad, chunks, policy, &catalog).ok());
+  Ok(host.Initialize(coordinator.metastore, net, chunks, policy, &catalog));
   kyte::dashboard::Sample counters;
   std::string phase, snapshot;
   host.Observe(counters, phase, snapshot);
-  assert(phase == "waiting for RootServer or metastore schema" &&
+  assert(phase == "waiting for Coordinator or metastore schema" &&
          snapshot.find("kytestore_metaserver_ready 0") != snapshot.npos);
   Ok(host.Start());
   directory.WaitForMeta();
@@ -235,7 +238,7 @@ int Entry(int argc, char** argv) {
   assert(pages && counters.queues[2].name && counters.queues[2].limit);
   host.Close();
   assert(!host.Api() && host.ListLiveDisks({}, live).code == client::Code::kUnavailable);
-  root_host.Close();
+  coordinator_host.Close();
   return 0;
 }
 }  // namespace kytestore::tests::blob_publication

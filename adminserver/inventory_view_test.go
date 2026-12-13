@@ -24,7 +24,7 @@ func testInventory(nodes, disks int, now time.Time) (Catalog, map[string]Sample)
 		cat.Targets = append(cat.Targets, t)
 		samples[t.key()] = Sample{Current: true, At: now.UnixMilli(), Role: "ChunkServer", Phase: "serving", Node: t.Node, Disk: t.Disk, Used: &used, Capacity: &usable, received: now}
 	}
-	for _, role := range []string{"rs", "ms"} {
+	for _, role := range []string{"coordinator", "ms"} {
 		for i := 0; i < 3; i++ {
 			cat.Targets = append(cat.Targets, Target{Role: role, RPC: fmt.Sprintf("127.0.0.1:%d", 8700+i), Seen: now, Expires: now.Add(time.Minute)})
 		}
@@ -90,7 +90,7 @@ func TestClusterGroupsBeforePagingAndFiltering(t *testing.T) {
 	if c.snapshot() != published {
 		t.Fatal("reads rebuilt the published inventory")
 	}
-	for _, q := range []string{"node=bad", "view=all", "view=nodes&role=rs", "state=other", "role=ms&state=missing", "role=rs&state=paused", "view=summary&offset=1", "offset=-1"} {
+	for _, q := range []string{"node=bad", "view=all", "view=nodes&role=coordinator", "state=other", "role=ms&state=missing", "role=coordinator&state=paused", "view=summary&offset=1", "offset=-1"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/cluster?"+q, nil))
 		if w.Code != 400 {

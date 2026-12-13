@@ -5,16 +5,16 @@
 
 namespace kyte::meta {
 Status ControlDisks::Dial(const Call& call, const ReplicaSlot& slot, const v2::local::IoDeadline& limit, Entry& entry) {
-  root::ChunkServerEndpoint endpoint;
-  // RS uses a blocking transport. Dial on a native worker so unrelated warm disks keep issuing RPCs.
+  coordinator::ChunkServerEndpoint endpoint;
+  // Coordinator uses a blocking transport. Dial on a native worker so unrelated warm disks keep issuing RPCs.
   // Include any wait for that worker in the original attempt deadline.
   entry.dependency = true;
   auto found = kytestore::client::NativeControl::Call([&]() -> Status {
-    if (limit.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "discovery deadline before RS lookup"};
-    auto r = roots_.Resolve(slot.target.node_id, slot.target.disk_id, endpoint, limit.Remaining());
+    if (limit.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "discovery deadline before Coordinator lookup"};
+    auto r = coordinators_.Resolve(slot.target.node_id, slot.target.disk_id, endpoint, limit.Remaining());
     if (!r.ok()) {
       entry.dependency = r.control_hint.scope != control::FailureScope::Request || r.transport_failure ||
-                         (r.code != root::Code::kUnavailable && r.code != root::Code::kNotFound);
+                         (r.code != coordinator::Code::kUnavailable && r.code != coordinator::Code::kNotFound);
       return {static_cast<kytestore_status_t>(r.code), std::move(r.message)};
     }
     try {

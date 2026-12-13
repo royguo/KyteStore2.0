@@ -1,7 +1,7 @@
 {
   "uid": "kytestore-health",
   "title": "Data health and repair",
-  "description": "Disk lease incidents, service errors, data integrity and repair. Lease loss is observed by RS; network partitions, process stops and hardware faults can produce the same symptom.",
+  "description": "Disk lease incidents, service errors, data integrity and repair. Lease loss is observed by Coordinator; network partitions, process stops and hardware faults can produce the same symptom.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
   "version": 3,
@@ -50,15 +50,15 @@
   "panels": [
     {
       "id": 13,
-      "title": "Awaiting RS confirmation",
+      "title": "Awaiting Coordinator confirmation",
       "type": "stat",
-      "description": "The last RS walk saw a live lease, but the local deadline has passed. Its management route is closed.",
+      "description": "The last Coordinator walk saw a live lease, but the local deadline has passed. Its management route is closed.",
       "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short", "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "sum(kytestore_admin_disk_lease_pending{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Awaiting RS confirmation", "instant": true, "range": false}
+        {"refId": "A", "expr": "sum(kytestore_admin_disk_lease_pending{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Awaiting Coordinator confirmation", "instant": true, "range": false}
       ]
     },
     {
@@ -104,7 +104,7 @@
       "id": 1,
       "title": "Disk leases by policy",
       "type": "timeseries",
-      "description": "RS registrations, confirmed expiries and locally elapsed deadlines pending confirmation, grouped by disk policy.",
+      "description": "Coordinator registrations, confirmed expiries and locally elapsed deadlines pending confirmation, grouped by disk policy.",
       "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},

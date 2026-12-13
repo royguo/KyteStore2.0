@@ -8,7 +8,7 @@
 #include "sdk/topology/snapshot.h"
 
 namespace kytestore::blob::topology_api {
-using namespace kyte::root::topology;
+using namespace kyte::coordinator::topology;
 using Scope = kytestore_topology_scope_t;
 using Ticket = kytestore_topology_ticket_t;
 using Status = kytestore_blob_status_t;
@@ -27,7 +27,7 @@ Status WithScope(kytestore_blob_client_t* client, Scope scope, Op op, Action act
     Reply reply;
     const auto send = [&] {
       auto& directory = client->runtime->directory;
-      auto s = directory.Roots().PluginTopology(req, reply, directory.TimeoutUs());
+      auto s = directory.Coordinators().PluginTopology(req, reply, directory.TimeoutUs());
       return Status{static_cast<kytestore_status_t>(s.code), static_cast<kytestore_status_t>(s.cause)};
     };
     return action(req, reply, send);

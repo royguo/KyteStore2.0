@@ -7,28 +7,28 @@
 
 #include "blob_condition.h"
 #include "blob_deadline.h"
-#include "client/root_client.h"
+#include "client/coordinator_client.h"
 #include "protocol/meta_catalog.h"
 #include "protocol/meta_io.h"
 
 namespace kytestore::blob {
 class BlobDirectory {
  public:
-  BlobDirectory(memory::InstanceBudget& memory, std::vector<ChunkServerEndpoint> roots, uint32_t timeout_ms,
+  BlobDirectory(memory::InstanceBudget& memory, std::vector<ChunkServerEndpoint> coordinators, uint32_t timeout_ms,
                 kyte::control::RetryOptions retries = {})
       : memory_(memory),
-        roots_(roots, kyte::root::NativeRootTransport, retries),
+        coordinators_(coordinators, kyte::coordinator::NativeCoordinatorTransport, retries),
         timeout_us_(uint64_t(timeout_ms) * 1000),
         metas_(kyte::control::Service::Meta, retries),
         refresh_backoff_us_(retries.initial_cooldown_us) {
-    for (const auto& ep : roots) {
-      if (!root_seeds_.empty()) root_seeds_ += ',';
-      root_seeds_ += ep.ip + ":" + std::to_string(ep.port);
+    for (const auto& ep : coordinators) {
+      if (!coordinator_seeds_.empty()) coordinator_seeds_ += ',';
+      coordinator_seeds_ += ep.ip + ":" + std::to_string(ep.port);
     }
   }
   // Attempt discovery and range reservation at startup. A disconnected SDK can acquire its range on reconnection.
   void PrimeOperationIds();
-  const char* RootSeeds() const { return root_seeds_.c_str(); }
+  const char* CoordinatorSeeds() const { return coordinator_seeds_.c_str(); }
   client::Result Catalog(kyte::protocol::MetaCatalogWire::Op, BlobCreateOptions, BlobId&);
   using Wire = kyte::protocol::MetaIoWire;
   using Lease = memory::InstanceBudget::Lease;
@@ -107,11 +107,11 @@ class BlobDirectory {
   Status Resolve(const ChunkServerTarget& target, ChunkServerEndpoint& endpoint, uint64_t timeout = 0) {
     const auto remaining = BlobDeadline::Current().Capped(timeout ? timeout : timeout_us_).Remaining();
     if (!remaining) return {KYTESTORE_DEADLINE_EXCEEDED, "expired before disk lookup"};
-    auto r = roots_.Resolve(target.node_id, target.disk_id, endpoint, remaining);
+    auto r = coordinators_.Resolve(target.node_id, target.disk_id, endpoint, remaining);
     return {static_cast<kytestore_status_t>(r.code), std::move(r.message), static_cast<kytestore_status_t>(r.cause)};
   }
   uint64_t TimeoutUs() const { return timeout_us_; }
-  const kyte::root::RootServerClient& Roots() const { return roots_; }
+  const kyte::coordinator::CoordinatorClient& Coordinators() const { return coordinators_; }
   kyte::control::RetryStats Stats() const { return metas_.Stats(); }
   bool Matches(BlobId id) const {
     auto view = std::atomic_load(&cached_);
@@ -140,9 +140,9 @@ class BlobDirectory {
   Status Exchange(Wire::Op, BlobId, kyte::meta::OperationId&, std::string&, std::string&, Lease&,
                   kyte::meta::BlobReadMap* map = nullptr, Lease* retained = nullptr, bool* unchanged = nullptr);
   struct Snapshot {
-    Lease charge;                            // Memory reservation for the directory snapshot.
-    kyte::root::ServiceDirectory directory;  // Discovered cluster and MetaServer routes.
-    uint64_t expires_us = 0;                 // Monotonic expiry time in microseconds.
+    Lease charge;                                   // Memory reservation for the directory snapshot.
+    kyte::coordinator::ServiceDirectory directory;  // Discovered cluster and MetaServer routes.
+    uint64_t expires_us = 0;                        // Monotonic expiry time in microseconds.
   };
   using SnapshotPtr = std::shared_ptr<const Snapshot>;
   client::Result Discover(SnapshotPtr&, kyte::control::RetryBudget&);
@@ -153,8 +153,8 @@ class BlobDirectory {
   std::atomic<uint64_t> issuer_{0}, sequence_{0};
   client::Result Refresh(SnapshotPtr&, kyte::control::RetryBudget&, bool forced);
   memory::InstanceBudget& memory_;
-  kyte::root::RootServerClient roots_;
-  std::string root_seeds_;
+  kyte::coordinator::CoordinatorClient coordinators_;
+  std::string coordinator_seeds_;
   const uint64_t timeout_us_;
   SnapshotPtr cached_;
   kyte::control::ControlEndpointPool metas_;

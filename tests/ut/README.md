@@ -6,7 +6,7 @@ Find a test by the production module that owns the behavior. Use `kytestore_ut -
 | --- | --- |
 | `chunkserver/storage`, `chunkserver/journal`, `chunkserver/spdk` | Chunk data and repair, durable metadata and replay, and the SPDK backend. |
 | `client`, `sdk` | Internal Chunk transport clients and the public Blob interface. Standalone C, C++ and Java consumers live under `sdk`. |
-| `rootserver`, `metaserver`, `metastore` | Membership and discovery, Blob metadata decisions, and transactional database adapters. |
+| `coordinator`, `metaserver`, `metastore` | Membership and discovery, Blob metadata decisions, and transactional database adapters. |
 | `protocol`, `transport` | Wire formats and coding rules, and the listeners and I/O paths that carry them. |
 | `runtime`, `service` | Shared production utilities, and service configuration, admission, scheduling and metrics. |
 | `common` | Reusable test components such as scripted Blob and PostgreSQL peers, the in-memory ChunkFS and metadata fixtures, repair donors, an independent EC parity encoder, deterministic test data and loopback sockets. |

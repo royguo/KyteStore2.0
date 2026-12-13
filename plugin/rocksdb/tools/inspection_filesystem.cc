@@ -60,7 +60,7 @@ static rocksdb::FileSystem* OpenInspection(const std::string&, std::unique_ptr<r
   const char* ns = std::getenv(kInspectionNamespaceId);
   const char* owner = std::getenv(kInspectionOwner);
   if (!seeds || !directory || !owner || !std::string_view(owner).starts_with("members/secondary-")) {
-    *error = "Start online tools with kyte-rocksdb-admin RS_SEEDS DB_DIRECTORY inspect";
+    *error = "Start online tools with kyte-rocksdb-admin COORDINATOR_SEEDS DB_DIRECTORY inspect";
     return nullptr;
   }
   Connection connection{seeds, directory};

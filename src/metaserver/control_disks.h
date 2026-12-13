@@ -8,34 +8,34 @@
 #include "../client/cooperative_condition.h"
 #include "../client/pooled_chunk_client.h"
 #include "common/io_deadline.h"
+#include "coordinator/membership.h"
 #include "metaserver/maintenance.h"
 #include "metaserver/service_options.h"
 #include "protocol/openmetrics_counters.h"
-#include "rootserver/membership.h"
 
 namespace kyte::meta {
 // Each live entry owns the bound CS client for one disk. Cold discovery and dialing run outside the cache mutex.
 class ControlDisks {
  public:
-  ControlDisks(root::Membership& roots, std::string seeds, unsigned depth,
+  ControlDisks(coordinator::Membership& coordinators, std::string seeds, unsigned depth,
                size_t cache_capacity = ServiceOptions::kMaxCachedDisks)
-      : roots_(roots), seeds_(std::move(seeds)), depth_(depth), cache_capacity_(cache_capacity) {}
+      : coordinators_(coordinators), seeds_(std::move(seeds)), depth_(depth), cache_capacity_(cache_capacity) {}
   Status Get(const Call&, const ReplicaSlot&, const v2::local::IoDeadline&, std::shared_ptr<kytestore::ChunkSdk>&);
   void Metrics(protocol::OpenMetricsCounters&) const;
 
  private:
   struct Entry {
-    kytestore_resolver_config_t resolver{};         // RS seeds and cluster retained for identity-checked reconnects.
+    kytestore_resolver_config_t resolver{};  // Coordinator seeds and cluster retained for identity-checked reconnects.
     kytestore::client::PooledChunkClient client;    // Closed before its resolver and the containing runtime.
     kytestore::client::CooperativeCondition ready;  // Wakes concurrent callers after the first dial finishes.
     Status status;                                  // Shared outcome of the current opening attempt.
-    bool opening = true;                            // Entry exists before the potentially blocking RS lookup.
+    bool opening = true;                            // Entry exists before the potentially blocking Coordinator lookup.
     bool dependency = false;                        // Discovery failed before contacting the physical target.
     uint64_t used = 0;                              // Monotonic access order for bounded idle eviction.
   };
   Status Dial(const Call&, const ReplicaSlot&, const v2::local::IoDeadline&, Entry&);
   static constexpr unsigned kNetworkThreads = 2;
-  root::Membership& roots_;
+  coordinator::Membership& coordinators_;
   const std::string seeds_;
   const unsigned depth_;
   const size_t cache_capacity_;

@@ -15,15 +15,15 @@ enum class MaintenanceTask : size_t {
   Retention,
   BlobAudit,
   RepairScrub,
-  RootHeartbeat,
+  CoordinatorHeartbeat,
   MetaHeartbeat,
   Count
 };
 struct MaintenanceSchedule {
   static constexpr uint64_t kWatchdogUs = 100000, kRetryUs = 5000000;
   static constexpr std::array<const char*, size_t(MaintenanceTask::Count)> kNames = {
-      "chunk_meta_checkpoint", "recovery",       "metrics",       "rpc_watchdog", "retention", "blob_audit",
-      "repair_scrub",          "root_heartbeat", "meta_heartbeat"};
+      "chunk_meta_checkpoint", "recovery",      "metrics", "rpc_watchdog", "retention", "blob_audit", "repair_scrub",
+      "coordinator_heartbeat", "meta_heartbeat"};
   std::array<uint64_t, kNames.size()> intervals;  // Periods in microseconds indexed by maintenance task.
   static constexpr MaintenanceSchedule Host(uint64_t chunk_meta_checkpoint_us, uint64_t metrics_seconds, bool spdk,
                                             uint64_t scrub_us = ChunkRepairOptions{}.scrub_interval_us,

@@ -1,21 +1,21 @@
 #pragma once
 #include "common/crc32c.h"
+#include "coordinator/membership.h"
 #include "metastore/fdb/database.h"
-#include "rootserver/membership.h"
 
 namespace kyte::metastore::fdb {
 // The key owns the role and identity. Disk ownership survives the retirement of its endpoint.
 struct RegistryRecord {
-  std::string owner;                // Disk's node ID or control endpoint's process instance ID.
-  root::ChunkServerEndpoint route;  // Last advertised address. An empty route is a retired disk binding.
-  std::string dashboard;            // Optional diagnostic endpoint and boot identity.
-  uint64_t session = 0;             // Monotonic registration token. Zero is a retired disk or control endpoint.
-  uint64_t heartbeat = 0;           // Last accepted request sequence for this registration.
-  uint64_t period = 0;              // Advertised heartbeat period in seconds.
-  uint64_t expiry = 0;              // Lease end on the shared catalog clock in microseconds.
-  uint64_t fence = 0;               // End of the last lease issued before an operator isolation decision.
-  root::DiskPolicy policy;          // Durable admission mode and revision, belonging to the disk ID.
-  bool accepts = true;              // Whether the disk advertises capacity for new Groups.
+  std::string owner;                       // Disk's node ID or control endpoint's process instance ID.
+  coordinator::ChunkServerEndpoint route;  // Last advertised address. An empty route is a retired disk binding.
+  std::string dashboard;                   // Optional diagnostic endpoint and boot identity.
+  uint64_t session = 0;                    // Monotonic registration token. Zero is a retired disk or control endpoint.
+  uint64_t heartbeat = 0;                  // Last accepted request sequence for this registration.
+  uint64_t period = 0;                     // Advertised heartbeat period in seconds.
+  uint64_t expiry = 0;                     // Lease end on the shared catalog clock in microseconds.
+  uint64_t fence = 0;                      // End of the last lease issued before an operator isolation decision.
+  coordinator::DiskPolicy policy;          // Durable admission mode and revision, belonging to the disk ID.
+  bool accepts = true;                     // Whether the disk advertises capacity for new Groups.
 
   std::string Encode(std::string_view key) const;
   static RegistryRecord Decode(std::string_view key, std::string_view bytes);
@@ -72,13 +72,13 @@ inline RegistryRecord RegistryRecord::Decode(std::string_view key, std::string_v
   auto mode = number();
   row.policy.revision = number();
   auto yes = number();
-  if (row.owner.empty() || !row.period || row.period > root::LeasePolicy::kMaxIntervalSeconds ||
-      row.expiry < root::LeasePolicy::LeaseMicros(row.period) || port > UINT16_MAX || rdma > UINT16_MAX ||
-      mode > unsigned(root::DiskAccess::Offline) || yes > 1 || !bytes.empty())
+  if (row.owner.empty() || !row.period || row.period > coordinator::LeasePolicy::kMaxIntervalSeconds ||
+      row.expiry < coordinator::LeasePolicy::LeaseMicros(row.period) || port > UINT16_MAX || rdma > UINT16_MAX ||
+      mode > unsigned(coordinator::DiskAccess::Offline) || yes > 1 || !bytes.empty())
     corrupt();
   row.route.port = port;
   row.route.rdma_port = rdma;
-  row.policy.access = static_cast<root::DiskAccess>(mode);
+  row.policy.access = static_cast<coordinator::DiskAccess>(mode);
   row.accepts = yes;
   return row;
 }

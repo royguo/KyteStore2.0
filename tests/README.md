@@ -16,10 +16,10 @@ Set `KYTE_TEST_DATA` to an existing writable directory on the test disk. SPDK AI
 | [KiteCache large files](../plugin/kitecache/tests/chaos/usage_chaos.py) | Automatic flush of 160 MiB, cold reopen and secondary reads of inline and separated values after a delete. Uses four 2 GiB CS images. | `./plugin/kitecache/test-chaos.sh CORE_BUILD_DIR KITECACHE_BUILD_DIR --large-files` |
 | [ut/](ut/README.md) | Deterministic unit and integration tests | `kytestore_ut` |
 | `chaos/` | Injected faults, process crashes and recovery | The five independent targets below |
-| [../tools/bench_tool/](../tools/bench_tool/README.md) | Independent performance drivers | `chunk_bench`, `ms_bench`, `rs_bench`, `blob_bench` |
+| [../tools/bench_tool/](../tools/bench_tool/README.md) | Independent performance drivers | `chunk_bench`, `ms_bench`, `coordinator_bench`, `blob_bench` |
 | `tools/` | Operator commands, AIOps plans, both fio engines and all four benchmark entry points on a real loopback cluster | `kytestore_ut --case operator_tools` through the PostgreSQL fixture |
 
-Run `./build.sh` for a daily build. It compiles the full local unit suite in a sibling `<build-dir>-ut` tree, runs it with native PostgreSQL, and packages the production build after all tests pass. Install the test dependencies and run as a regular user. The local suite includes real RS/MS/CS, the mini-cluster workload, the installed tools, Photon, SPDK and the I/O engines. Use `--skip-tests` when packaging an already tested revision. [Build prerequisites](../docs/design/build.md#prepare-a-linux-build)
+Run `./build.sh` for a daily build. It compiles the full local unit suite in a sibling `<build-dir>-ut` tree, runs it with native PostgreSQL, and packages the production build after all tests pass. Install the test dependencies and run as a regular user. The local suite includes real Coordinator/MS/CS, the mini-cluster workload, the installed tools, Photon, SPDK and the I/O engines. Use `--skip-tests` when packaging an already tested revision. [Build prerequisites](../docs/design/build.md#prepare-a-linux-build)
 
 ## Hosted coverage
 
@@ -39,9 +39,9 @@ python3 tests/ut/with_postgres.py ctest --test-dir build --output-on-failure
 
 The fixture runs native `initdb` and `pg_ctl` on a private loopback port and removes its directory when the command exits. Its default data directory is on `/dev/shm`. Give tmpfs enough capacity for the catalog and WAL, or set `KYTE_TEST_PG_DATA_ROOT` to a writable disk directory. Concurrent runs have independent directories, port numbers and credentials. The normal WAL and sync settings remain enabled. This covers a database process crash while the host is up. Use a disk-backed primary for storage latency or persistence across a host restart. CS data images stay on the direct-I/O test disk. [Metastore](../docs/design/metastore.md)
 
-The `rootserver_process` integration case formats a 128 MiB SPDK AIO image under `KYTE_TEST_DATA` or the system temporary directory. First boot gets the shared 60-second disk startup budget. Registration and heartbeat checks start after the CS listener opens and have their own deadlines.
+The `coordinator_process` integration case formats a 128 MiB SPDK AIO image under `KYTE_TEST_DATA` or the system temporary directory. First boot gets the shared 60-second disk startup budget. Registration and heartbeat checks start after the CS listener opens and have their own deadlines.
 
-The `process_dashboard` case builds and tests the independent Go AdminServer. It verifies discovery through one RootServer, two CS disk identities, short-lease renewal during slow sampling, lease expiry, capacity coverage, blocked replies across process changes, bounded log access and PostgreSQL snapshot reuse across restart. With `KYTESTORE_TEST_PROMETHEUS` set as in CI, the adjacent `promtool` validates the shipped Grafana expressions and evaluates capacity boundaries, weighted error rates and observed lease incidence on deterministic samples. Set `KYTE_TEST_ADMIN_BUNDLE` to an extracted monitoring distribution to query all five provisioned dashboards against actual process scrapes and check the health panels after stopping a disk. The `operator_tools` case also builds the lightweight release in a directory containing only the standalone source and build script, then checks credential handling, offline configuration and preservation of the previous settings on failed live deployment.
+The `process_dashboard` case builds and tests the independent Go AdminServer. It verifies discovery through one Coordinator, two CS disk identities, short-lease renewal during slow sampling, lease expiry, capacity coverage, blocked replies across process changes, bounded log access and PostgreSQL snapshot reuse across restart. With `KYTESTORE_TEST_PROMETHEUS` set as in CI, the adjacent `promtool` validates the shipped Grafana expressions and evaluates capacity boundaries, weighted error rates and observed lease incidence on deterministic samples. Set `KYTE_TEST_ADMIN_BUNDLE` to an extracted monitoring distribution to query all five provisioned dashboards against actual process scrapes and check the health panels after stopping a disk. The `operator_tools` case also builds the lightweight release in a directory containing only the standalone source and build script, then checks credential handling, offline configuration and preservation of the previous settings on failed live deployment.
 
 To check the rendered process pages, install the Python Playwright package in the build's Python environment. Set `KYTE_TEST_DASHBOARD_BROWSER` to the absolute path of a Chromium executable when running the `process_dashboard` case. The browser checks all three process types, theme persistence, keyboard navigation, filters, narrow screens and log rotation. The same run checks AdminServer's node and disk navigation, process details, focus after row reordering, removal of invalid snapshots and narrow-screen layout. With `KYTE_TEST_ADMIN_BUNDLE` also set, it exercises the embedded Grafana dashboards, scope and time selection, theme changes and recovery from a simulated Grafana outage. Without the monitoring bundle it checks the raw process metrics fallback. The default suite requires no browser.
 
@@ -53,14 +53,14 @@ Build any target by name with `KYTE_ENABLE_FAULT_INJECTION=ON`. All five can be 
 
 | Target | Exercised component and dependencies | Failure or recovery evidence |
 |---|---|---|
-| `sdk_chaos` | Public SDK, real transports, scripted loopback RS/MS/CS peers | Discovery loss, dropped Create, Append, Sync and resize receipts, truncated read map, CRC corruption on one or both sources, per-SDK memory exhaustion and recovery, pending removal deadlines, invalid paginated names, and healthy-disk progress at RPC depth one and two while another disk stalls |
-| `metaserver_chaos` | MS instances, transactional memory store and injected RS/CS Clients | Metadata decisions, operation receipts, lease takeover and UAW repair under dependency failures |
-| `rootserver_chaos` | Three real RS processes on a private PostgreSQL database | Concurrent membership histories, endpoint failover, database outages and recovery |
+| `sdk_chaos` | Public SDK, real transports, scripted loopback Coordinator/MS/CS peers | Discovery loss, dropped Create, Append, Sync and resize receipts, truncated read map, CRC corruption on one or both sources, per-SDK memory exhaustion and recovery, pending removal deadlines, invalid paginated names, and healthy-disk progress at RPC depth one and two while another disk stalls |
+| `metaserver_chaos` | MS instances, transactional memory store and injected Coordinator/CS Clients | Metadata decisions, operation receipts, lease takeover and UAW repair under dependency failures |
+| `coordinator_chaos` | Three real Coordinator processes on a private PostgreSQL database | Concurrent membership histories, endpoint failover, database outages and recovery |
 | `chunkserver_chaos` | One or more CS processes with private SPDK AIO images | Disk, memory and journal failures, process interruption, preserved healthy data and page repair |
-| `cluster_chaos` | Separate public SDK clients, one RS, two MS processes sharing PostgreSQL by default and seven CS processes with private SPDK AIO images | Failover on the connected read disk, full data-path outage, independent and cold restarts, writer death during Append and after acknowledgement, an Append that times out with disk connections open, takeover while an original disk stays offline, and range publication, physical cleanup and offset reuse during disk delay, loss and return |
+| `cluster_chaos` | Separate public SDK clients, one Coordinator, two MS processes sharing PostgreSQL by default and seven CS processes with private SPDK AIO images | Failover on the connected read disk, full data-path outage, independent and cold restarts, writer death during Append and after acknowledgement, an Append that times out with disk connections open, takeover while an original disk stays offline, and range publication, physical cleanup and offset reuse during disk delay, loss and return |
 
 For a long mixed-API campaign, run the same target with a wall-clock duration. This mode creates
-its own native PostgreSQL primary, one RS, two MS processes and nine CS processes. Allow space for
+its own native PostgreSQL primary, one Coordinator, two MS processes and nine CS processes. Allow space for
 nine 1 GiB SPDK AIO images on the scratch filesystem. The PostgreSQL data directory uses tmpfs.
 
 Add `--soak-overlap` to hold one MS offline during a disk return, hold a disk offline during an MS
@@ -89,7 +89,7 @@ per-API counts and statuses, fault timing, binary digests, model files and proce
 runs retain their private AIO images at the scratch path in the manifest. [Cluster soak runner](chaos/cluster_soak.py)
 
 ```sh
-cmake --build build-chaos --target sdk_chaos metaserver_chaos rootserver_chaos chunkserver_chaos cluster_chaos
+cmake --build build-chaos --target sdk_chaos metaserver_chaos coordinator_chaos chunkserver_chaos cluster_chaos
 build-chaos/sdk_chaos --output /tmp/kyte-sdk-run --seed 17001 --rounds 2 --trials 21 --require-fault-coverage
 build-chaos/chunkserver_chaos --data-dir "$KYTE_TEST_DATA" \
   --output /tmp/kyte-cs-run --seed 17001 --rounds 1 --trials 3 --smoke-only
@@ -111,7 +111,7 @@ exercise all three protection modes.
 
 The transient-disk trial keeps the original writer open, stops a disk, requests an MS inspection over the wire, waits for the public mask to withdraw that slot and reads the acknowledged bytes. It restarts the same disk, verifies the original UID, then appends with the same handle. The takeover trial instead kills the writer and requires the old unit to disappear on disk after a successor acquires the lease. To exercise a return near the default grace boundary, use `--fault transient_disk --rounds 1 --trials 1 --return-delay-seconds 52`. Small test images use explicit MS unit reservations. With `--default-chunk-boundary`, the first cluster boots with production MS capacity defaults and 256 MiB images. A public SDK Append crosses the 64 MiB boundary, a fresh reader checks the entire Blob and MS must publish distinct groups for the two adjacent offsets.
 
-The optional `--scale-directory` check populates a private database with 8,192 nodes and 131,072 disk rows. Three fresh instances of the production MS placement reader load all rows through a real RS and place a 14-unit group. One run disconnects the transport after the first page, requires an error with no published snapshot, then loads the entire directory using the same client. The manifest records the number of attempts and the wall time from restored access to publication. These counts correspond to 1 EiB of raw capacity at 16 disks of 8 TiB per host.
+The optional `--scale-directory` check populates a private database with 8,192 nodes and 131,072 disk rows. Three fresh instances of the production MS placement reader load all rows through a real Coordinator and place a 14-unit group. One run disconnects the transport after the first page, requires an error with no published snapshot, then loads the entire directory using the same client. The manifest records the number of attempts and the wall time from restored access to publication. These counts correspond to 1 EiB of raw capacity at 16 disks of 8 TiB per host.
 
 Run `--fault business_namespace_restart --rounds 1 --trials 3` to exercise each storage layout. The client creates the same Blob name in two business namespaces, renames and soft-deletes the business catalog, then opens a late writer. The runner kills both MS processes simultaneously. A cached reader must return the original bytes and an established writer must append at the expected offset before either MS restarts. After recovery, a fresh SDK verifies the tombstone, the late writes and both independent name bindings.
 
@@ -119,24 +119,24 @@ The namespace-reuse trial lists and renames aliases while a writer appends. It s
 
 With `KYTE_ENABLE_FDB=ON`, the core suite runs `fdb_blob_guard` in a separate process. Its in-memory FDB test double checks reservation limits, cached read versions, exact owner conflicts and alternating namespaces without a server. Run `ctest --test-dir BUILD -R '^fdb_blob_guard$' --output-on-failure` after building `kytestore_ut`.
 
-With the FDB driver and native test server configured, CTest also runs `fdb_catalog`, `fdb_control_process` and `fdb_quorum_process`. They create private loopback databases. The process test exercises two RS and MS instances, lost registration replies, endpoint conflicts, an interrupted database, an MS crash and name reuse through the public SDK. The quorum case keeps one of three FDB processes offline until the surviving two confirm a fresh Blob. Pass `--seed` and `--rounds` to `tests/chaos/fdb_control.py` for an extended run.
+With the FDB driver and native test server configured, CTest also runs `fdb_catalog`, `fdb_control_process` and `fdb_quorum_process`. They create private loopback databases. The process test exercises two Coordinator and MS instances, lost registration replies, endpoint conflicts, an interrupted database, an MS crash and name reuse through the public SDK. The quorum case keeps one of three FDB processes offline until the surviving two confirm a fresh Blob. Pass `--seed` and `--rounds` to `tests/chaos/fdb_control.py` for an extended run.
 
-## RootServer chaos
+## Coordinator chaos
 
-Configure with Clang, libc++, `-DKYTE_ENABLE_POSTGRES=ON` and `-DKYTE_ENABLE_FAULT_INJECTION=ON`. By default the runner starts a private PostgreSQL instance for all three RS processes.
+Configure with Clang, libc++, `-DKYTE_ENABLE_POSTGRES=ON` and `-DKYTE_ENABLE_FAULT_INJECTION=ON`. By default the runner starts a private PostgreSQL instance for all three Coordinator processes.
 
 ```sh
-cmake --build build-chaos --target rootserver_chaos
-build-chaos/rootserver_chaos --output /tmp/kyte-rs-run --seed 17001 --rounds 8
+cmake --build build-chaos --target coordinator_chaos
+build-chaos/coordinator_chaos --output /tmp/kyte-coordinator-run --seed 17001 --rounds 8
 ```
 
 The runner disables connections to its test database, terminates its sessions and checks visibility of an uncommitted disk edit. With its own PG instance it also exercises a read-only database, stops the primary in immediate mode, restarts it and verifies acknowledged registrations. When pointed at an existing test primary with `KYTE_TEST_PG_USER`, it confines faults to its randomly named database.
 
-The runner snapshots its executables and checks operation histories against real-time precedence, reordered heartbeats, unique endpoint ownership and durable receipts. A native Client probe reports read and renewal counts per RS. Each run writes `summary.json`, `operations.jsonl` and per-process logs. The seed reproduces the generated inputs and fault choices. Thread interleavings may vary. [RootServer contract](../docs/design/rootserver.md) · Multi-instance acceptance record (historical, `02ffad2:tests/chaos/results/2026-11-23-rootserver-membership/acceptance.json`)
+The runner snapshots its executables and checks operation histories against real-time precedence, reordered heartbeats, unique endpoint ownership and durable receipts. A native Client probe reports read and renewal counts per Coordinator. Each run writes `summary.json`, `operations.jsonl` and per-process logs. The seed reproduces the generated inputs and fault choices. Thread interleavings may vary. [Coordinator contract](../docs/design/coordinator.md) · Multi-instance acceptance record (historical, `02ffad2:tests/chaos/results/2026-11-23-coordinator-membership/acceptance.json`)
 
 ## MetaServer chaos
 
-The in-process suite runs two MS instances over a serializable mock store and injectable RS and CS Clients. Each round alternates default and business Blob IDs, including creates after rename and soft deletion. It races name bindings and switches MS instances during replicated (1, 2, 3, 4, 5 and 8 copies) and aligned EC writes, UAW group rotation, writer takeover, durable barriers and garbage collection. The oracle reconstructs bytes using the published mappings and independent mock disks. The runner saves the seed, executable hash, per-site calls and hits, retries, recreated service pairs and checked bytes. A fixed seed replays the workload and fault streams. The two racing threads can acquire the store in either order. A separate policy oracle draws placements from the target-size directory and injects individual disk, node and correlated node-group losses. It checks the original voter count, recoverable stripe rank and eligibility masks against independently counted observations.
+The in-process suite runs two MS instances over a serializable mock store and injectable Coordinator and CS Clients. Each round alternates default and business Blob IDs, including creates after rename and soft deletion. It races name bindings and switches MS instances during replicated (1, 2, 3, 4, 5 and 8 copies) and aligned EC writes, UAW group rotation, writer takeover, durable barriers and garbage collection. The oracle reconstructs bytes using the published mappings and independent mock disks. The runner saves the seed, executable hash, per-site calls and hits, retries, recreated service pairs and checked bytes. A fixed seed replays the workload and fault streams. The two racing threads can acquire the store in either order. A separate policy oracle draws placements from the target-size directory and injects individual disk, node and correlated node-group losses. It checks the original voter count, recoverable stripe rank and eligibility masks against independently counted observations.
 
 ```sh
 cmake --build build-chaos --target kytestore_ut metaserver_chaos
@@ -377,7 +377,7 @@ Run `kytestore_ut --filter metaserver_placement` to test selection independently
 
 ### Local MetaServer performance
 
-Use a dedicated disk-backed PostgreSQL primary and set `KYTE_TEST_PG_USER` and its connection parameters. Each trial creates its own database. Two MS instances have separate connection pools and use fixture RS and CS Clients. Choose `create`, `open_read`, `work`, `poll` or `mixed`. The runner records PostgreSQL settings, logical operation latency, throughput, retries, range starts and the run-wide WAL bytes across the primary. Use the two-revision RPC benchmark for comparisons through the public SDK. MS measurements (historical, `v2.0.2:docs/benchmarks/metaserver.md`)
+Use a dedicated disk-backed PostgreSQL primary and set `KYTE_TEST_PG_USER` and its connection parameters. Each trial creates its own database. Two MS instances have separate connection pools and use fixture Coordinator and CS Clients. Choose `create`, `open_read`, `work`, `poll` or `mixed`. The runner records PostgreSQL settings, logical operation latency, throughput, retries, range starts and the run-wide WAL bytes across the primary. Use the two-revision RPC benchmark for comparisons through the public SDK. MS measurements (historical, `v2.0.2:docs/benchmarks/metaserver.md`)
 
 ```sh
 cmake --build build --target metaserver_postgres_bench
@@ -389,7 +389,7 @@ build/metaserver_bench --build-dir build --workload mixed --threads 32 \
 
 The unified runner creates per-case directories under `<build>/ut-results-<pid>`. Some process fixtures use `TMPDIR` or `KYTE_TEST_DATA`. Keep these directories on a filesystem with enough space below the CS stop-writing watermark.
 
-With Photon, SPDK and PostgreSQL integration enabled, run `python3 tests/ut/with_postgres.py build/kytestore_ut --case postgres_blob_cluster`. The fixture starts RS, MS and 16 CS processes on 15 distinct node identities. It exercises 64-bit allocation, replica and EC layouts, read recovery, interrupted group creation, writer takeover and replacement of a quarantined unit. [Cluster fixture](ut/integration/run_blob_cluster.py) · [SDK workload](ut/integration/blob_cluster_test.cc)
+With Photon, SPDK and PostgreSQL integration enabled, run `python3 tests/ut/with_postgres.py build/kytestore_ut --case postgres_blob_cluster`. The fixture starts Coordinator, MS and 16 CS processes on 15 distinct node identities. It exercises 64-bit allocation, replica and EC layouts, read recovery, interrupted group creation, writer takeover and replacement of a quarantined unit. [Cluster fixture](ut/integration/run_blob_cluster.py) · [SDK workload](ut/integration/blob_cluster_test.cc)
 
 To measure ordinary physical Seal receipts on PostgreSQL, run the benchmark below with the benchmark targets enabled. It times batches of up to 32 receipts separately for a first donor confirmation, an already confirmed donor with a pending ticket, and a replay after completion. Setup and simulated CS work run outside the timed interval. Each trial verifies that every slot is durable and the Ready queue is empty.
 
@@ -400,7 +400,7 @@ python3 tests/ut/with_postgres.py python3 tools/bench_tool/run.py metaserver \
 
 The native PostgreSQL test also forces a serialization failure during predecessor Seal. It verifies complete rollback, same-ID publication on the peer and exactly one set of work indexes. The group benchmark reproduces the contention under load. Group benchmark (historical, `v2.0.2:docs/benchmarks/metaserver.md#postgres-group-operations`)
 
-The PostgreSQL metastore case checks concurrent catalog operations across two MS instances, the exact command count of a fresh CreateBlob, one-connection pool reuse and the caller-visible outcome when the acknowledgement is lost. It also counts foreground SQL exchanges for namespace-scoped lookups, listings, Stat and reader opens with warm and cold MS caches. The SDK wire test counts discovery and every MS frame during catalog calls and cached reads. The mock MS unit suite checks that concurrent cold callers share one complete registry scan, a failed page publishes no partial cache, and a slow scan cannot start a name query past the caller's deadline. The separate RS chaos suite covers actual database process recovery. [Metastore cases](ut/metastore/postgres_metastore_test.cc) · [RootServer chaos](#rootserver-chaos)
+The PostgreSQL metastore case checks concurrent catalog operations across two MS instances, the exact command count of a fresh CreateBlob, one-connection pool reuse and the caller-visible outcome when the acknowledgement is lost. It also counts foreground SQL exchanges for namespace-scoped lookups, listings, Stat and reader opens with warm and cold MS caches. The SDK wire test counts discovery and every MS frame during catalog calls and cached reads. The mock MS unit suite checks that concurrent cold callers share one complete registry scan, a failed page publishes no partial cache, and a slow scan cannot start a name query past the caller's deadline. The separate Coordinator chaos suite covers actual database process recovery. [Metastore cases](ut/metastore/postgres_metastore_test.cc) · [Coordinator chaos](#coordinator-chaos)
 
 
 ### Fault and recovery coverage by module
@@ -408,7 +408,7 @@ The PostgreSQL metastore case checks concurrent catalog operations across two MS
 | Suite | Additional recovery oracle |
 | --- | --- |
 | SDK | After four malformed alias pages, retry the same exclusive cursor and recover both live names in order. |
-| RS | Lose the reply to a full-disk heartbeat. Replay on another RS, verify reads still resolve, confirm every RS excludes the disk from placement, then re-enable it. |
+| Coordinator | Lose the reply to a full-disk heartbeat. Replay on another Coordinator, verify reads still resolve, confirm every Coordinator excludes the disk from placement, then re-enable it. |
 | MS | Two MS instances hand off a disk scan after claim expiry. Exercise a delayed physical Create, lost deletion acknowledgement and fenced old sessions. Check an independently recreated unit survives. |
 | CS | Crash the process between inventory pages. Reject the stale cursor, enumerate each recovered UID once and compare all acknowledged data byte for byte. Runs in both smoke and full SPDK AIO campaigns. |
 | Cluster | During ongoing Blob traffic, lose one disk and restart one of two MS nodes before returning the disk. The soak also exercises long-tail writes, name mutation, resize and multi-range reads. After a full cold start compare external models and wait for physical space and catalog work to converge. |

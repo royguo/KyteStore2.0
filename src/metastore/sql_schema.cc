@@ -70,7 +70,7 @@ Result SqlSchemaBackend::Lock(std::string_view component) {
   std::string name(component);
   Result result;
   if (session_.Postgres()) {
-    // RS and MS share this lock while publishing into the same version table.
+    // Coordinator and MS share this lock while publishing into the same version table.
     result = session_.Query("SELECT pg_try_advisory_lock(hashtextextended('kytestore:public:schema',0))", {}, rows);
   } else {
     result = session_.Query("SELECT SHA2(CONCAT(DATABASE(),CHAR(0),?),256)", {component}, rows);

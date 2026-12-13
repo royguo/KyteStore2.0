@@ -56,7 +56,7 @@ class Shard {
   Ownership ownership_;                         // Separate parent grants for the installed writer roles.
   std::unique_ptr<BucketResources> resources_;  // Shared across the SDK's local RocksDB instances.
   std::unique_ptr<Follower> follower_;          // Published views only. Destroy before the shared block cache.
-  PeerInfo self_{};                             // Stable RS member and role after registration.
+  PeerInfo self_{};                             // Stable Coordinator member and role after registration.
   std::mutex control_;              // Serializes acquire, release, publication and GC. Never acquired by KV calls.
   mutable std::shared_mutex gate_;  // Pins the installed set until a foreground call completes. No RPC during swaps.
   std::vector<std::atomic<uint64_t>> turns_;  // Per-shard round robin survives periodic routing table replacements.

@@ -16,13 +16,13 @@ The archive and its SHA-256 checksum are in `output/release/adminserver/`. Extra
 ## Deploy
 
 1. Provision a PostgreSQL database for the console. Give its role permission to create a schema and tables. When using Grafana, grant this role permission to create objects in the database's public schema as well. The same PostgreSQL instance can host cluster metadata in a separate database.
-2. Enable the process dashboard on the RS, MS and CS instances to inspect, for example with `--dashboard-address=0.0.0.0 --dashboard-port=9810`. Supply a reachable RPC advertise address when binding a wildcard. Give each CS disk process on a shared host its own management port, or choose port 0 for ephemeral ports. RS discovers the actual bound port. Loopback process listeners work for a single-host cluster.
-3. Run `./deploy.sh` to enter the RootServer **RPC** addresses, PostgreSQL URI, console bind address and monitoring choice. When monitoring is enabled, also enter the browser-facing console origin for Grafana links, such as `https://admin.example.com`. This starts the selected services in the foreground. The default address is `http://127.0.0.1:9900/`.
+2. Enable the process dashboard on the Coordinator, MS and CS instances to inspect, for example with `--dashboard-address=0.0.0.0 --dashboard-port=9810`. Supply a reachable RPC advertise address when binding a wildcard. Give each CS disk process on a shared host its own management port, or choose port 0 for ephemeral ports. Coordinator discovers the actual bound port. Loopback process listeners work for a single-host cluster.
+3. Run `./deploy.sh` to enter the Coordinator **RPC** addresses, PostgreSQL URI, console bind address and monitoring choice. When monitoring is enabled, also enter the browser-facing console origin for Grafana links, such as `https://admin.example.com`. This starts the selected services in the foreground. The default address is `http://127.0.0.1:9900/`.
 
 For noninteractive deployment, supply flags. A PostgreSQL password can come from a private `.pgpass` file or an environment-provided URI. Use the TLS settings required by your PostgreSQL deployment.
 
 ```sh
-./deploy.sh --rs 10.0.0.11:9700,10.0.0.12:9700 \
+./deploy.sh --coordinator 10.0.0.11:9700,10.0.0.12:9700 \
   --pg 'postgres://kyte_admin@pg.internal:5432/kyte_admin?sslmode=verify-full' \
   --listen 0.0.0.0:9900 --public-url http://admin.internal:9900 --monitoring
 ```
@@ -33,9 +33,9 @@ Live deployment checks the console port, the selected monitoring binaries and po
 
 | View | What it shows |
 | --- | --- |
-| Cluster | Last complete RS directory, current leases, serving processes and measured disk usage. With monitoring enabled it also shows five-minute CS Read and Append throughput, completions, error rates and P99 latency. |
+| Cluster | Last complete Coordinator directory, current leases, serving processes and measured disk usage. With monitoring enabled it also shows five-minute CS Read and Append throughput, completions, error rates and P99 latency. |
 | Topology | Start with one row per storage node. Select a node to see its disks, or choose **Disk (CS)** to list all registered disks. Expired registrations stay visible. |
-| MetaServer and RootServer | Each has its own endpoint list. Select any process for its queues, effective settings, historical metrics, raw OpenMetrics and log tail. Refresh the tail after log rotation or process replacement. |
+| MetaServer and Coordinator | Each has its own endpoint list. Select any process for its queues, effective settings, historical metrics, raw OpenMetrics and log tail. Refresh the tail after log rotation or process replacement. |
 | Plugins → KiteCache | Scrape health, SDK roles, Shard grants, follower views, Get hit rate, operation errors, key removal and House Cleaner activity. |
 | Metrics | Select one of five embedded Grafana dashboards and a time range. **Open Grafana** opens the selected dashboard in a new tab with its filters. |
 
@@ -52,14 +52,14 @@ If you use a reverse proxy, serve the console and `/grafana/` on the same origin
 | KyteStore cluster | How many services are registered, leased and scraped? How much physical space is sampled? What throughput and error rate do reads and appends see? |
 | ChunkServer I/O and capacity | How many disks fall in each capacity or utilization band? Which nodes hold the bytes? Which disk is closest to its configured write stop, and which queues have the longest wait? |
 | Data health and repair | Which disks returned I/O errors? How often were leases lost per 100 observed disk-hours? Are CRC errors, damaged Chunks or a growing repair backlog visible? |
-| MetaServer and RootServer | Is an endpoint saturated in RPC workers, the TCP accept queue, the metadata connection pool or background work? Which operations are slow or failing? |
+| MetaServer and Coordinator | Is an endpoint saturated in RPC workers, the TCP accept queue, the metadata connection pool or background work? Which operations are slow or failing? |
 | KiteCache | Which Shards have writers? Are followers refreshing, falling back or losing access? How do ownership changes affect Get hit rate, P99 latency, eviction and cleanup? |
 
-Filter storage views by node and disk, or control services by role and RPC endpoint. Ranked disk panels link to the selected process log. Read error percentages use completed RPCs. Lease loss is an availability signal observed through RS. Hardware diagnosis requires device telemetry. Capacity bands count only fresh samples; capacity coverage uses all selected registrations as its denominator.
+Filter storage views by node and disk, or control services by role and RPC endpoint. Ranked disk panels link to the selected process log. Read error percentages use completed RPCs. Lease loss is an availability signal observed through Coordinator. Hardware diagnosis requires device telemetry. Capacity bands count only fresh samples; capacity coverage uses all selected registrations as its denominator.
 
-AdminServer periodically saves a complete directory in `kyte_admin.catalog_v1` in its own database. After restart or discovery failure the console labels that view as historical and suspends process forwarding until live discovery succeeds. A package installation binds to one cluster per admin database. Both the database contents and `--state` belong to the deployment. Set the number of background status collectors with `--workers` (default 8). The `--refresh` interval (default 30 seconds) controls process sampling and limits how often PostgreSQL snapshots are written. Directory discovery runs independently, at most once per 250 ms. It runs earlier than the configured interval when needed to recheck short leases. A local deadline immediately withdraws its route until RS confirms the next lease.
+AdminServer periodically saves a complete directory in `kyte_admin.catalog_v1` in its own database. After restart or discovery failure the console labels that view as historical and suspends process forwarding until live discovery succeeds. A package installation binds to one cluster per admin database. Both the database contents and `--state` belong to the deployment. Set the number of background status collectors with `--workers` (default 8). The `--refresh` interval (default 30 seconds) controls process sampling and limits how often PostgreSQL snapshots are written. Directory discovery runs independently, at most once per 250 ms. It runs earlier than the configured interval when needed to recheck short leases. A local deadline immediately withdraws its route until Coordinator confirms the next lease.
 
-Prometheus scrapes each process directly using the boot-scoped target list at `/api/v1/prometheus/targets` (job `kytestore`). It also scrapes AdminServer's cached RS inventory and disk observations at `/metrics` (job `kytestore-admin`). External Prometheus installations can configure the same two jobs for core services. Prometheus stores time series under `admin-data/prometheus` with seven-day and 5 GB retention limits. Grafana stores its settings in the admin PostgreSQL database. Both monitoring processes bind loopback; the default ports are 19090 and 13000. Use `--prometheus-port` and `--grafana-port` to change them. Set `--public-url` to the browser-facing origin for remote deployment. One background Prometheus query updates the Cluster page every 15 seconds. Multiple open consoles reuse the result. Missing rates and idle quantiles appear as dashes. A failed query clears those readings while the inventory remains available. The console withdraws process scrape targets when discovery fails. A service that has never registered is visible through its own process dashboard until its first successful heartbeat.
+Prometheus scrapes each process directly using the boot-scoped target list at `/api/v1/prometheus/targets` (job `kytestore`). It also scrapes AdminServer's cached Coordinator inventory and disk observations at `/metrics` (job `kytestore-admin`). External Prometheus installations can configure the same two jobs for core services. Prometheus stores time series under `admin-data/prometheus` with seven-day and 5 GB retention limits. Grafana stores its settings in the admin PostgreSQL database. Both monitoring processes bind loopback; the default ports are 19090 and 13000. Use `--prometheus-port` and `--grafana-port` to change them. Set `--public-url` to the browser-facing origin for remote deployment. One background Prometheus query updates the Cluster page every 15 seconds. Multiple open consoles reuse the result. Missing rates and idle quantiles appear as dashes. A failed query clears those readings while the inventory remains available. The console withdraws process scrape targets when discovery fails. A service that has never registered is visible through its own process dashboard until its first successful heartbeat.
 
 ## Monitor KiteCache applications
 
@@ -78,7 +78,7 @@ Open **Plugins → KiteCache** at `/plugins/kitecache`. The page shows setup ins
 
 The live totals include online SDKs in the selected Namespace. Each SDK counts events since the cache opened. Restarting an application or losing its scrape can lower the totals. Get hit rate excludes errors. The error card breaks down failed calls by operation. **Keys removed** separates expired keys from LRU evictions. **Remote names unlinked** counts House Cleaner removals. Physical space returns asynchronously.
 
-The command atomically replaces `admin-data/plugin-targets/kitecache.json`. The `kytestore-plugin` job watches that file independently of RS discovery. It sends no credentials, follows no redirects and retains only `kytestore_kitecache_*` application metrics alongside scrape health. Only the local operator can change the list. To withdraw all targets without restarting AdminServer, run
+The command atomically replaces `admin-data/plugin-targets/kitecache.json`. The `kytestore-plugin` job watches that file independently of Coordinator discovery. It sends no credentials, follows no redirects and retains only `kytestore_kitecache_*` application metrics alongside scrape health. Only the local operator can change the list. To withdraw all targets without restarting AdminServer, run
 
 ```sh
 ./bin/kytestore-admin plugin-targets --plugin kitecache --clear

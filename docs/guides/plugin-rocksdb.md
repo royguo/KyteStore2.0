@@ -21,14 +21,14 @@ The remaining commands run from the extracted directory. Its `share/kytestore-ro
 
 ## Write a key and read it from a Secondary
 
-Use a dedicated demo directory on a cluster with at least three distinct ChunkServer nodes for the default three data replicas. Set `RS_SEEDS` to your cluster's comma-separated RootServer **RPC** endpoints. The loopback address below is an example for a client running on the RootServer host.
+Use a dedicated demo directory on a cluster with at least three distinct ChunkServer nodes for the default three data replicas. Set `COORDINATOR_SEEDS` to your cluster's comma-separated Coordinator **RPC** endpoints. The loopback address below is an example for a client running on the Coordinator host.
 
 `--stable-writes` confirms that acknowledged writes survive power loss on the backing storage and that catalog commits are durable. Check that prerequisite before opening a Primary. Blob Sync publishes the acknowledged file length. Power-loss protection depends on the storage stack. [Primary storage requirements](../../plugin/rocksdb/README.md#open-a-database)
 
 ```sh
-export RS_SEEDS=127.0.0.1:9700
+export COORDINATOR_SEEDS=127.0.0.1:9700
 export DB_DIRECTORY=examples/orders
-./share/kytestore-rocksdb/examples/run.sh --stable-writes "$RS_SEEDS" "$DB_DIRECTORY"
+./share/kytestore-rocksdb/examples/run.sh --stable-writes "$COORDINATOR_SEEDS" "$DB_DIRECTORY"
 ```
 
 The script creates the database if needed, writes the key with a synchronous `Put` and closes the Primary. A separate Secondary process then catches up and reads the value. The last line confirms the read.
@@ -44,15 +44,15 @@ The database stays in KyteStore. Each run replaces the same example key. From a 
 The preceding example uses `default` (ID 1). The following commands open the same logical directory in namespace 42 and inspect that database.
 
 ```sh
-./share/kytestore-rocksdb/examples/run.sh --stable-writes --namespace-id 42 --namespace-name orders "$RS_SEEDS" "$DB_DIRECTORY"
-bin/kyte-rocksdb-admin --namespace-id 42 "$RS_SEEDS" "$DB_DIRECTORY" inspect ldb get order-42
+./share/kytestore-rocksdb/examples/run.sh --stable-writes --namespace-id 42 --namespace-name orders "$COORDINATOR_SEEDS" "$DB_DIRECTORY"
+bin/kyte-rocksdb-admin --namespace-id 42 "$COORDINATOR_SEEDS" "$DB_DIRECTORY" inspect ldb get order-42
 ```
 
 A DB open checks the numeric ID and creates the namespace with the supplied name when missing. Existing IDs can be opened by ID alone. An explicitly supplied name must match the registry. Renaming a namespace preserves its ID and all database contents. Soft-deleted IDs remain addressable. The Primary and every Secondary share the same namespace and directory and have separate local logs. In the 2,048-shard example, all shard directories can share the orders namespace. [Blob namespaces](blob-namespaces.md)
 
 ## How a Secondary sees a write
 
-The plugin runs inside each client. A RocksDB FileSystem adapter maps files under the engine's virtual `/db` to named KyteStore Blobs. RootServer supplies service discovery, MetaServer resolves names and Chunk Group routes, and the SDK reads and writes file bytes directly on ChunkServers. Each application keeps its diagnostic `LOG` in its own local directory. The database's write-ahead log (WAL) is shared through KyteStore.
+The plugin runs inside each client. A RocksDB FileSystem adapter maps files under the engine's virtual `/db` to named KyteStore Blobs. Coordinator supplies service discovery, MetaServer resolves names and Chunk Group routes, and the SDK reads and writes file bytes directly on ChunkServers. Each application keeps its diagnostic `LOG` in its own local directory. The database's write-ahead log (WAL) is shared through KyteStore.
 
 ![The Primary, Secondary and inspection tools share a RocksDB FileSystem adapter. Blue arrows show discovery and metadata lookups. Green arrows connect the Blob SDK directly to the storage replicas.](images/rocksdb-plugin-architecture.png)
 
@@ -81,10 +81,10 @@ The application maintains each shard's endpoints. Its router uses `CRC32(UTF-8(k
 - **Write.** The router sends `Put("order-42", "paid")` to the Primary for shard `1758`. All keys in a RocksDB `WriteBatch` must belong to that shard for the service to commit the batch atomically.
 - **Read.** The router sends `Get("order-42")` to one Secondary for shard `1758`. Each Secondary calls `TryCatchUpWithPrimary()` independently against the shared files in `orders/shard-1758`. One reader can see `paid` while another still sees its previous view. For immediate read-after-write, the service can route that read to the same shard's Primary.
 
-To exercise this shard on a test cluster, run the packaged example from the extracted plugin directory with the RootServer seeds and stable-storage prerequisite described above. It writes the key, then opens one Secondary and prints `Secondary read order-42 = paid`.
+To exercise this shard on a test cluster, run the packaged example from the extracted plugin directory with the Coordinator seeds and stable-storage prerequisite described above. It writes the key, then opens one Secondary and prints `Secondary read order-42 = paid`.
 
 ```sh
-./share/kytestore-rocksdb/examples/run.sh --stable-writes "$RS_SEEDS" orders/shard-1758
+./share/kytestore-rocksdb/examples/run.sh --stable-writes "$COORDINATOR_SEEDS" orders/shard-1758
 ```
 
 ## Inspect a running database
@@ -92,7 +92,7 @@ To exercise this shard on a test cluster, run the packaged example from the extr
 Run this command against the demo database to print `paid`. It also works while the Primary is serving writes. The admin command holds a read-only Secondary registration until the tool exits.
 
 ```sh
-bin/kyte-rocksdb-admin "$RS_SEEDS" "$DB_DIRECTORY" inspect ldb get order-42
+bin/kyte-rocksdb-admin "$COORDINATOR_SEEDS" "$DB_DIRECTORY" inspect ldb get order-42
 ```
 
 | Arguments after `inspect` | What to expect |
@@ -110,10 +110,10 @@ The Primary uses RocksDB's default point-in-time WAL recovery. A checksum error 
 
 ## Handle a busy directory and reclaim retired files
 
-Run `bin/kyte-rocksdb-admin "$RS_SEEDS" "$DB_DIRECTORY" owners` to list registration names and their exact Blob IDs. After the example and all inspections close, an empty listing is expected. If a new Primary receives `Busy`, check for an existing Primary or an offline collector. A crashed process can leave its registration behind. Stop or fence the original process before using `release-fenced` with the recorded name and ID. [Fenced recovery procedure](../../plugin/rocksdb/README.md#file-lifetime-and-recovery)
+Run `bin/kyte-rocksdb-admin "$COORDINATOR_SEEDS" "$DB_DIRECTORY" owners` to list registration names and their exact Blob IDs. After the example and all inspections close, an empty listing is expected. If a new Primary receives `Busy`, check for an existing Primary or an offline collector. A crashed process can leave its registration behind. Stop or fence the original process before using `release-fenced` with the recorded name and ID. [Fenced recovery procedure](../../plugin/rocksdb/README.md#file-lifetime-and-recovery)
 
 To reclaim retired files, schedule an offline window, close the Primary and every Secondary, and let inspections finish. The collector takes a maintenance registration and returns `Busy` if a database instance is still registered.
 
 ```sh
-bin/kyte-rocksdb-admin "$RS_SEEDS" "$DB_DIRECTORY" collect
+bin/kyte-rocksdb-admin "$COORDINATOR_SEEDS" "$DB_DIRECTORY" collect
 ```

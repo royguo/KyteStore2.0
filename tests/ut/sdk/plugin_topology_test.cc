@@ -4,7 +4,7 @@
 #include "ut/common/plugin_topology_store.h"
 
 namespace kytestore::tests::plugin_topology {
-namespace topology = kyte::root::topology;
+namespace topology = kyte::coordinator::topology;
 using client::Code;
 static void InvalidTickets(Sdk& sdk) {
   const TopologyScope group{1, "invalid-tickets", 1};
@@ -117,8 +117,8 @@ static void TopologyContract(Sdk& sdk) {
   assert(PluginTopology(sdk, {1, "unused", 0}).List(snapshot).code == KYTESTORE_INVALID_ARGUMENT);
 }
 
-void Run(uint16_t root_port) {
-  const auto address = "127.0.0.1:" + std::to_string(root_port);
+void Run(uint16_t coordinator_port) {
+  const auto address = "127.0.0.1:" + std::to_string(coordinator_port);
   Sdk sdk;
   assert(sdk.Initialize({address}).ok());
   TopologyFixture clocked;

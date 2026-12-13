@@ -56,7 +56,7 @@ verify_tree() (
         set -- ./libs/libkytestore_sdk.so
         if [ -f ./libs/libkytestore_java.so ]; then set -- "$@" ./libs/libkytestore_java.so; fi
     else
-        set -- ./bin/kytestore_chunkserver ./bin/kytestore_metaserver ./bin/kytestore_rootserver
+        set -- ./bin/kytestore_chunkserver ./bin/kytestore_metaserver ./bin/kytestore_coordinator
     fi
     for elf do "$loader" --list "$elf" >/dev/null || fail "cannot load $elf"; done
 )
@@ -132,5 +132,5 @@ echo "Installed $package in $prefix"
 if [ "$role" = sdk ]; then
     echo "Use this prefix as CMAKE_PREFIX_PATH for find_package(KyteStoreClient)."
 else
-    echo "Add $prefix/bin and $prefix/tools to PATH. Configure RS and MS with the same FoundationDB cluster connection file or an explicit SQL backend."
+    echo "Add $prefix/bin and $prefix/tools to PATH. Configure Coordinator and MS with the same FoundationDB cluster connection file or an explicit SQL backend."
 fi

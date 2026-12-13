@@ -1,10 +1,10 @@
-#include "client/root_client.h"
+#include "client/coordinator_client.h"
 #include "protocol/control_socket.h"
 #include "protocol/native_control.h"
 #include "protocol/topology/resource_wire.h"
 
-namespace kyte::root {
-Result RootServerClient::ResourceTopology(resources::Request& r, resources::Reply& out, uint64_t timeout) const {
+namespace kyte::coordinator {
+Result CoordinatorClient::ResourceTopology(resources::Request& r, resources::Reply& out, uint64_t timeout) const {
   if (!configuration_.ok()) return configuration_;
   auto budget = peers_.Budget(timeout);
   if (!cluster_id()) {
@@ -44,4 +44,4 @@ Result RootServerClient::ResourceTopology(resources::Request& r, resources::Repl
                        return {std::move(status)};
                      });
 }
-}  // namespace kyte::root
+}  // namespace kyte::coordinator

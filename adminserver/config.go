@@ -16,15 +16,15 @@ import (
 )
 
 type Config struct {
-	Roots      []string `json:"rootservers"`          // Operator-supplied RPC seeds in failover order.
-	Postgres   string   `json:"postgres"`             // PostgreSQL URI for this console's catalog.
-	Listen     string   `json:"listen"`               // Management HTTP bind address.
-	Refresh    int      `json:"refresh_seconds"`      // Seconds between sampling rounds and maximum discovery delay.
-	Workers    int      `json:"sample_workers"`       // Concurrent process status requests per round.
-	Monitoring bool     `json:"monitoring"`           // Launch the packaged Prometheus and Grafana processes.
-	PublicURL  string   `json:"public_url,omitempty"` // External origin used for Grafana links.
-	PromPort   int      `json:"prometheus_port"`      // Loopback port reserved for Prometheus.
-	GrafPort   int      `json:"grafana_port"`         // Loopback port reserved for Grafana.
+	Coordinators []string `json:"coordinators"`         // Operator-supplied RPC seeds in failover order.
+	Postgres     string   `json:"postgres"`             // PostgreSQL URI for this console's catalog.
+	Listen       string   `json:"listen"`               // Management HTTP bind address.
+	Refresh      int      `json:"refresh_seconds"`      // Seconds between sampling rounds and maximum discovery delay.
+	Workers      int      `json:"sample_workers"`       // Concurrent process status requests per round.
+	Monitoring   bool     `json:"monitoring"`           // Launch the packaged Prometheus and Grafana processes.
+	PublicURL    string   `json:"public_url,omitempty"` // External origin used for Grafana links.
+	PromPort     int      `json:"prometheus_port"`      // Loopback port reserved for Prometheus.
+	GrafPort     int      `json:"grafana_port"`         // Loopback port reserved for Grafana.
 }
 
 func defaults() Config {
@@ -36,12 +36,12 @@ func addr(s string) bool {
 	return e == nil && h != "" && !strings.ContainsAny(h, "/ \t\r\n") && err == nil && n != 0
 }
 func (c Config) validate() error {
-	if len(c.Roots) == 0 || len(c.Roots) > 32 {
-		return errors.New("provide 1–32 RootServer RPC addresses")
+	if len(c.Coordinators) == 0 || len(c.Coordinators) > 32 {
+		return errors.New("provide 1–32 Coordinator RPC addresses")
 	}
-	for _, s := range c.Roots {
+	for _, s := range c.Coordinators {
 		if !addr(s) {
-			return fmt.Errorf("invalid RootServer address %q", s)
+			return fmt.Errorf("invalid Coordinator address %q", s)
 		}
 	}
 	u, e := url.Parse(c.Postgres)
@@ -87,7 +87,7 @@ func configure(args []string, in io.Reader, out io.Writer) error {
 	c := defaults()
 	fs := flag.NewFlagSet("configure", flag.ContinueOnError)
 	file := fs.String("config", "admin.json", "output configuration file")
-	roots := fs.String("rs", "", "comma-separated RootServer RPC addresses")
+	coordinators := fs.String("coordinator", "", "comma-separated Coordinator RPC addresses")
 	// The flag package includes defaults in both help and parse errors.
 	// Keep credentials out of the FlagSet even when parsing fails.
 	fs.StringVar(&c.Postgres, "pg", "", "PostgreSQL URI (or KYTE_ADMIN_PG)")
@@ -128,7 +128,7 @@ func configure(args []string, in io.Reader, out io.Writer) error {
 			return s, nil
 		}
 		var e error
-		if *roots, e = ask("RootServer RPC seeds, comma-separated", *roots); e != nil {
+		if *coordinators, e = ask("Coordinator RPC seeds, comma-separated", *coordinators); e != nil {
 			return e
 		}
 		if c.Postgres == "" {
@@ -163,8 +163,8 @@ func configure(args []string, in io.Reader, out io.Writer) error {
 			}
 		}
 	}
-	for _, r := range strings.Split(*roots, ",") {
-		c.Roots = append(c.Roots, strings.TrimSpace(r))
+	for _, r := range strings.Split(*coordinators, ",") {
+		c.Coordinators = append(c.Coordinators, strings.TrimSpace(r))
 	}
 	if err := c.validate(); err != nil {
 		return err

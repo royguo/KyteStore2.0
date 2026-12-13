@@ -89,7 +89,7 @@ Status Service::ReportWork(const Call& c, const WorkTicket& ticket, const Replic
 Status Service::RecordWork(const Call& c, const WorkTicket& ticket, const ReplicaWorkTarget& target,
                            const Status& execution, const WorkEvidence& evidence, WorkOutcome* outcome) {
   std::shared_ptr<const PlacementPolicy> directory;
-  // RS access must finish before taking any catalog locks.
+  // Coordinator access must finish before taking any catalog locks.
   if (auto* probe = std::get_if<ChunkProbe>(&evidence); execution.ok() && probe && probe->consider_spare)
     placement_.Get(c, 1, directory);
   RouteChange transition = RouteChangeCount;

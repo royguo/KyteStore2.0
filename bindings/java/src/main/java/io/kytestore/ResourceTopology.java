@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-/** Atomic RootServer resource assignments within one namespace and directory. */
+/** Atomic Coordinator resource assignments within one namespace and directory. */
 public final class ResourceTopology {
     /** Empty fromGroup claims an unassigned ID. Empty toGroup releases it. All 64 resource bits are significant. */
     public record Change(long resourceId, BlobName fromGroup, BlobName toGroup) {}

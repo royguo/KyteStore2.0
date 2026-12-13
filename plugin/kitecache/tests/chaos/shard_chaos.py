@@ -33,7 +33,7 @@ def read(client, key, expected):
 
 
 def restart(start, ns, ids):
-    """Only the application retries startup while RS membership and MS leases expire independently."""
+    """Only the application retries startup while Coordinator membership and MS leases expire independently."""
     deadline = time.monotonic() + 5
     while True:
         child = start(ns=ns, cap=16 << 20, shards=2, buckets=8, ids=ids)
@@ -78,7 +78,7 @@ def exercise_shards(start, new_namespace):
     wide.close()
     print("PASS second batch reply loss, 1025 buckets on one lease and one renewal stream", flush=True)
 
-    # The second MS acquire fails after the first succeeded. No leaked RS membership or first fence.
+    # The second MS acquire fails after the first succeeded. No leaked Coordinator membership or first fence.
     ns = new_namespace()
     partial = start(ns=ns, shards=2, buckets=8, cap=16 << 20, ids=[1, 0], mode="busy-second")
     assert partial.line() == ("error", 8)
@@ -97,7 +97,7 @@ def exercise_shards(start, new_namespace):
     for key in keys:
         assert owner.ask(f"put {key} 41") == ok
     assert owner.ask("flush") == ok
-    # A covering reader can observe this writer disappear without closing it or restarting RS.
+    # A covering reader can observe this writer disappear without closing it or restarting Coordinator.
     reader = start(ns=ns, cap=16 << 20, shards=2, buckets=8, ids=[1], role="follower")
     assert reader.line()[0] == "open"
     read(reader, keys[1], 41)
@@ -115,7 +115,7 @@ def exercise_shards(start, new_namespace):
     read(reader, keys[1], 41)
     assert reader.ask(f"get {keys[0]}")[1] == 11
     assert owner.ask("counters") == counters
-    # The second MS grant was renewed just before the rejection, so it can outlive RS.
+    # The second MS grant was renewed just before the rejection, so it can outlive Coordinator.
     replacement = restart(start, ns, [0, 1])
     assert owner.p.poll() is None
     assert replacement.ask(f"put {keys[1]} 49") == replacement.ask("flush") == ok
@@ -126,7 +126,7 @@ def exercise_shards(start, new_namespace):
     assert replacement.ask(f"put {keys[0]} 50") == replacement.ask("flush") == ok
     replacement.close()
     reader.close()
-    print("PASS one rejected MS fence stops all writer shards, RS expires and the reader follows a new writer",
+    print("PASS one rejected MS fence stops all writer shards, Coordinator expires and the reader follows a new writer",
           flush=True)
 
     # Lose a successful renewal response until the old admission window has already closed.

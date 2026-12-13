@@ -181,7 +181,8 @@ void PrintArray(const std::array<uint64_t, N>& items) {
 
 int Run(int argc, char** argv) {
   if (argc < 10 || argc > 15) {
-    std::cerr << "usage: mini_cluster_bench append|pread RS WRITER_PREFIX START_EPOCH SECONDS LANES SDK_COUNT IO_BYTES "
+    std::cerr << "usage: mini_cluster_bench append|pread Coordinator WRITER_PREFIX START_EPOCH SECONDS LANES SDK_COUNT "
+                 "IO_BYTES "
                  "replica1|ec-uaw-4-2 [MAX_APPENDS_PER_LANE [SDK_IO_THREADS [CONNECTIONS_PER_DISK [SDK_RPC_DEPTH "
                  "[SDK_MEMORY_MIB]]]]]\n";
     return 2;

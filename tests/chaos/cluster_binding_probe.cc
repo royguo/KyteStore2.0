@@ -10,10 +10,11 @@ class BindingProbe {
   static void Routes(char** argv, std::string_view action) {
     using namespace kyte::meta;
     using Wire = kyte::protocol::MetaIoWire;
-    std::vector<ChunkServerEndpoint> roots;
-    Require(kyte::root::MembershipPolicy::ParseEndpoints(argv[2], roots).ok(), "invalid RS endpoint");
+    std::vector<ChunkServerEndpoint> coordinators;
+    Require(kyte::coordinator::MembershipPolicy::ParseEndpoints(argv[2], coordinators).ok(),
+            "invalid Coordinator endpoint");
     memory::InstanceBudget memory(8U << 20);
-    blob::BlobDirectory ms(memory, std::move(roots), 2500);
+    blob::BlobDirectory ms(memory, std::move(coordinators), 2500);
     BlobId id{};
     Check(ParseBlobId(argv[3], id), "parse Blob ID");
     const auto at = std::stoull(argv[4]);

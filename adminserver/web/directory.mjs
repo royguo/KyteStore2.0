@@ -66,7 +66,7 @@ export function directory(page, params, refresh) {
   by("directory").hidden = by("move").hidden = false;
   by("views").hidden = !cs;
   by("service").hidden = cs;
-  by("service").textContent = role === "ms" ? "MetaServer" : "RootServer";
+  by("service").textContent = role === "ms" ? "MetaServer" : "Coordinator";
   by(nodes ? "node-view" : "disk-view").setAttribute("aria-current", "page");
   by("scope-metrics").href = cs ? metricsLink("disks", node ? { node } : {}) : metricsLink("control", { service: role });
   if (!cs) {

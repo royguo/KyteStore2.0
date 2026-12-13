@@ -16,8 +16,8 @@
 | [Alibaba Cloud benchmark](aliyun-lab.md) | Quote, run, measure and release the single-host and EC mini-cluster benchmarks |
 | [Common utilities](common.md) | Shared logging, bounded text formatting and clock conventions for service and SDK code |
 | [Control-plane metastore](metastore.md) | Connection pool, transaction outcomes and schema deployment |
-| [RootServer](rootserver.md) | Cluster provisioning, SDK bootstrap, service discovery, disk leases and address resolution |
+| [Coordinator](coordinator.md) | Cluster provisioning, SDK bootstrap, service discovery, disk leases and address resolution |
 | [MetaServer](metaserver.md) | Network catalog, cluster binding, embedded metadata API, writer recovery and replicated or erasure-coded group publication |
-| [Service discovery and startup configuration](service-discovery.md) | SDK and server YAML, RootServer seeds and Consul registration |
+| [Service discovery and startup configuration](service-discovery.md) | SDK and server YAML, Coordinator seeds and Consul registration |
 
 [Disk placement and administrative isolation](disk-placement.md) covers operator admission, placement preferences and repair after disk isolation.

@@ -89,7 +89,7 @@ def render(p, result):
              "| Deployment | Hosts × SKU | vCPU / GiB per host | NIC Gbit/s | Local NVMe per host |",
              "|---|---|---:|---:|---|"]
     for role in profile.roles:
-        purpose = {"cs": "CS", "client": "SDK", "control": "RS + MS + PG", "single": "RS + MS + PG + CS + SDK"}[role.name]
+        purpose = {"cs": "CS", "client": "SDK", "control": "Coordinator + MS + PG", "single": "Coordinator + MS + PG + CS + SDK"}[role.name]
         disk = f"1 × {role.local_nvme_gib} GiB" if role.local_nvme_gib else "—"
         lines.append(f"| {purpose} | {role.count} × `{role.sku}` | {role.vcpu} / {role.memory_gib} | {role.network_gbps} | {disk} |")
     lines += ["", "## SDK results", "",

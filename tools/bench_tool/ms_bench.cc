@@ -5,7 +5,7 @@ int main(int argc, char** argv) try {
   using namespace kytestore;
   using namespace kytestore::bench;
   if (argc < 2 || std::string_view(argv[1]) == "--help") {
-    std::cout << "ms_bench create|lookup|stat --rs IP:PORT [--prefix NAME] " << kLoadUsage << '\n';
+    std::cout << "ms_bench create|lookup|stat --coordinator IP:PORT [--prefix NAME] " << kLoadUsage << '\n';
 #ifdef KYTE_BENCH_GROUPS
     std::cout << "ms_bench groups LAYOUT CALLERS BLOBS [--drain-seals] (standalone MS and disposable PostgreSQL)\n";
 #endif
@@ -20,7 +20,7 @@ int main(int argc, char** argv) try {
   Load load(a);
   a.Only({"--workers", "--operations", "--fault-ppm", "--delay-ppm", "--delay-us", "--seed", "--prefix"});
   Sdk sdk;
-  Check(sdk.Initialize({a.Roots()}));
+  Check(sdk.Initialize({a.Coordinators()}));
   const auto prefix = RunName(a);
   std::vector<std::vector<BlobId>> owned(load.workers);
   std::vector<std::string> names;

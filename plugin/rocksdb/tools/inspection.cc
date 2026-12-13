@@ -106,7 +106,7 @@ static bool WaitForTool(pid_t pid, const sigset_t& signals, int* result) {
 int Inspect(const Connection& connection, int argc, char** argv) {
   auto args = ToolArguments(argc, argv);
   if (args.empty()) {
-    std::cerr << "Usage: kyte-rocksdb-admin RS_SEEDS DB_DIRECTORY inspect\n"
+    std::cerr << "Usage: kyte-rocksdb-admin COORDINATOR_SEEDS DB_DIRECTORY inspect\n"
                  "  ldb [--hex] get KEY | ldb [--hex] scan [LIMIT] | sst_dump [NUMBER.sst]\n"
                  "  db_bench readseq|readreverse|readrandom [READS]\n";
     return 2;

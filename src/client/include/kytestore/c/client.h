@@ -54,10 +54,10 @@ typedef struct kytestore_target_endpoint {
 typedef kytestore_status_t (*kytestore_resolve_target_fn)(void* context, const char* node_id, const char* disk_id,
                                                           uint64_t timeout_us, kytestore_target_endpoint_t* endpoint,
                                                           kytestore_error_t* error);
-// Configuration borrowed by the standard RS resolver for the lifetime of a bound Chunk Client.
+// Configuration borrowed by the standard Coordinator resolver for the lifetime of a bound Chunk Client.
 typedef struct {
-  const char* rootserver_seeds;  // Comma-separated RootServer seeds for resolution.
-  uint64_t cluster_id;           // Expected service cluster.
+  const char* coordinator_seeds;  // Comma-separated Coordinator seeds for resolution.
+  uint64_t cluster_id;            // Expected service cluster.
 } kytestore_resolver_config_t;
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_client_resolve_disk(void*, const char*, const char*, uint64_t,
                                                                       kytestore_target_endpoint_t*, kytestore_error_t*);

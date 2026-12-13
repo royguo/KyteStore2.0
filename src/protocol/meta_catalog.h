@@ -2,9 +2,9 @@
 
 #include <span>
 
+#include "coordinator/membership.h"
 #include "kytestore/cpp/blob_types.h"
 #include "protocol/control_frame.h"
-#include "rootserver/membership.h"
 
 namespace kyte::protocol {
 // Catalog names are byte strings, so only the reply uses delimited text fields.
@@ -13,25 +13,25 @@ class MetaCatalogWire : public ControlFrame {
   enum class Op : uint64_t { Create = 1, Lookup = 2, ResolveCreate = 3 };
   struct Request {
     Op op{};                            // Catalog method selector.
-    uint64_t cluster_id = 0;            // Physical cluster ID learned from RootServer.
+    uint64_t cluster_id = 0;            // Physical cluster ID learned from Coordinator.
     uint64_t timeout_us = 0;            // Remaining request budget in microseconds.
     uint64_t operation_high = 0;        // SDK issuer for Create or ResolveCreate.
     uint64_t operation_low = 0;         // Local sequence shared by the original Create and all retries.
     kytestore::BlobCreateOptions blob;  // Blob on which the method operates.
   };
   struct Reply {
-    uint64_t cluster_id = 0;  // Physical cluster ID echoed by MS.
-    root::Result status;      // Final catalog result.
-    kytestore::BlobId id{};   // Blob ID returned by the catalog operation.
+    uint64_t cluster_id = 0;     // Physical cluster ID echoed by MS.
+    coordinator::Result status;  // Final catalog result.
+    kytestore::BlobId id{};      // Blob ID returned by the catalog operation.
   };
   static bool Matches(const Frame&);
   // Short names fit in the control frame. A longer name travels as one bounded body.
   using NameBuffer = std::array<char, KYTESTORE_BLOB_NAME_MAX_BYTES>;
   static std::span<char> NameBody(const Frame&, NameBuffer&);
-  static root::Result Encode(const Request&, Frame&, NameBuffer&);
-  static root::Result Decode(const Frame&, std::span<const char> body, Request&);
+  static coordinator::Result Encode(const Request&, Frame&, NameBuffer&);
+  static coordinator::Result Decode(const Frame&, std::span<const char> body, Request&);
   static void Encode(const Reply&, Frame&);
-  static root::Result Decode(const Frame&, Reply&);
+  static coordinator::Result Decode(const Frame&, Reply&);
 
  private:
   struct Header {

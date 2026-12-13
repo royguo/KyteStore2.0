@@ -24,13 +24,13 @@ kytestore::Status OpenOrders(const kytestore::Sdk& blobs, kytestore::kitecache::
 
 ## Initialize and route requests
 
-See [routing and writer authority](../../docs/design/kitecache.md) for the division of work between RS membership, SDK routing and MS leases.
+See [routing and writer authority](../../docs/design/kitecache.md) for the division of work between Coordinator membership, SDK routing and MS leases.
 
 Create the business namespace beforehand. A writable opener can create the instance. Only Data SSTs and separated BlobDB values use the selected data layout. They default to one replica. Policy SSTs, bucket directories and the descriptor always use three replicas, including when the user selects EC. Provide at least three writable placements. Capacity, shard count, bucket count and redundancy must match on every open. Capacity limits the live, uncompressed key and value bytes, divided evenly among buckets. Lower bucket IDs receive the remainder bytes. Conflicting configurations return CONFLICT before registration. Use `DescriptorId()` for the descriptor Blob ID, `Info()` for the SDK ID and first registered shard, and `LocalShard()` for the effective grants, buckets and reader subscriptions.
 
 Writers and readers use `KiteCache::Initialize` and must specify `options.shard_ids`, for example `{0, 2}` in a four-shard namespace. Set `options.run_as_read_follower = true` for a reader. Each shard admits one writer and many readers. A conflicting writer fails the entire registration. A vacant shard waits for an explicit writer restart. See [shard placement](../../docs/guides/plugin-kitecache.md#choose-shard-placement). Use a fresh namespace for the version 6 descriptor and the bucket directories with immutable Blob IDs.
 
-Writers renew up to 256 MS grants per RPC. Loss of one grant stops all shards on that writer, including forwarding and the RS heartbeat. The process stays available for diagnostics. See [restart a stopped writer](../../docs/guides/plugin-kitecache.md#restart-a-stopped-writer) for the log fields and recovery steps.
+Writers renew up to 256 MS grants per RPC. Loss of one grant stops all shards on that writer, including forwarding and the Coordinator heartbeat. The process stays available for diagnostics. See [restart a stopped writer](../../docs/guides/plugin-kitecache.md#restart-a-stopped-writer) for the log fields and recovery steps.
 
 A writer accepts `Put`, `Get`, `Delete`, `Exist` and `Touch`. A read follower accepts `Get` and `Exist`. Remote mutations go to the effective writer. Remote reads rotate across that writer and serving followers using cached topology. Requests carry a one-hop budget. A writer can see unpublished data, so two targets can return different versions. The writer applies TTL, LRU and capacity checks. `Flush` covers local buckets only.
 

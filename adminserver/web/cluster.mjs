@@ -29,8 +29,8 @@ export function cluster(view) {
   by("affected").textContent = amount(counts.affected_nodes) + " nodes →";
   by("affected").href = "/?page=topology&state=issues";
   const alerts = [
-    ["Lease expired", cs.expired, "expired", "Confirmed by RS"],
-    ["Lease unconfirmed", cs.pending, "pending", "Awaiting RS refresh"],
+    ["Lease expired", cs.expired, "expired", "Confirmed by Coordinator"],
+    ["Lease unconfirmed", cs.pending, "pending", "Awaiting Coordinator refresh"],
     ["Capacity missing", cs.live - cs.sampled, "missing", "Live CS only"],
     ["Not serving or unknown", cs.live - cs.serving, "unavailable", "Live CS only"],
   ];
@@ -39,10 +39,10 @@ export function cluster(view) {
       link(title, diskFilter(state), count ? (state === "expired" ? "bad" : "warn") : ""), amount(count), note,
     ])));
   by("roles").replaceChildren(table(["Role", "Registered", "Live lease", "Serving", "Unknown"],
-    ["cs", "ms", "rs"].map((role) => {
+    ["cs", "ms", "coordinator"].map((role) => {
       const s = roles[role];
       const page = role === "cs" ? "topology&view=disks" : role;
-      return [link(role.toUpperCase(), "/?page=" + page), number(s.registered), amount(s.live), amount(s.serving), amount(s.unknown)];
+      return [link(role === "coordinator" ? "Coordinator" : role.toUpperCase(), "/?page=" + page), number(s.registered), amount(s.live), amount(s.serving), amount(s.unknown)];
     })));
 
   by("trends").hidden = !view.monitoring;

@@ -15,7 +15,7 @@ bool Runtime::Configure(Options& o) {
   if (!o.max_inbound) o.max_inbound = 64;
   if (!o.workers) o.workers = std::min<uint32_t>(4, o.max_inbound);
   if (!o.max_message_bytes) o.max_message_bytes = 1u << 20;
-  return o.lease_ms >= 150 && o.lease_ms <= kyte::root::topology::kMaxLeaseMs && o.timeout_ms <= 60000 &&
+  return o.lease_ms >= 150 && o.lease_ms <= kyte::coordinator::topology::kMaxLeaseMs && o.timeout_ms <= 60000 &&
          o.idle_ms <= 86400000 && o.max_outbound <= 4096 && o.max_per_peer <= o.max_outbound && o.max_inbound <= 4096 &&
          o.workers <= std::min<uint32_t>(32, o.max_inbound) && o.max_message_bytes <= (16u << 20);
 }
@@ -72,7 +72,7 @@ void Runtime::Heartbeat() noexcept {
     else if (s.code == KYTESTORE_CLOSED || s.code == KYTESTORE_CONFLICT) {
       expires_ = 0;
       next = UINT64_MAX;
-      continue;  // Keep retiring idle sockets after RS has permanently closed this membership.
+      continue;  // Keep retiring idle sockets after Coordinator has permanently closed this membership.
     }
     next = start + (s.code ? std::min(period, uint32_t(250)) : period);
   }
@@ -90,7 +90,7 @@ Status Runtime::Call(uint64_t dest, std::string_view req, std::string& out) {
   Member m{};
   if (auto s = Resolve(dest, deadline, m); s.code) return s;
   if (!Live()) return {KYTESTORE_CLOSED, 0};
-  Message msg{client_.runtime->directory.Roots().cluster_id(),
+  Message msg{client_.runtime->directory.Coordinators().cluster_id(),
               scope_.namespace_id,
               scope_.group,
               ticket_.sdk_id,
@@ -109,7 +109,7 @@ bool Runtime::Receive(int fd) {
   Wire::Frame header;
   Message msg;
   if (!Live() || !Transfer::Transfer(fd, header, false, d) || !Wire::DecodeRequest(header, msg) ||
-      msg.cluster != client_.runtime->directory.Roots().cluster_id() || msg.ns != scope_.namespace_id ||
+      msg.cluster != client_.runtime->directory.Coordinators().cluster_id() || msg.ns != scope_.namespace_id ||
       msg.group != scope_.group || msg.destination != ticket_.sdk_id || msg.size > options_.max_message_bytes)
     return false;
   Member sender{};

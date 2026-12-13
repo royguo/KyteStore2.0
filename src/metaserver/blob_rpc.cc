@@ -18,10 +18,10 @@ protocol::MetaCatalogWire::Reply BlobRpc::Catalog(const protocol::MetaCatalogWir
   protocol::MetaCatalogWire::Reply reply{cluster_id};
   const uint64_t started = kytestore::SystemUtil::MonotonicMicros();
   if (!service) {
-    reply.status = {root::Code::kUnavailable, "MetaServer is waiting for discovery or storage"};
+    reply.status = {coordinator::Code::kUnavailable, "MetaServer is waiting for discovery or storage"};
     reply.status.control_hint.scope = control::FailureScope::Endpoint;
   } else if (cluster_id != req.cluster_id)
-    reply.status = {root::Code::kClusterMismatch, "wrong metadata cluster"};
+    reply.status = {coordinator::Code::kClusterMismatch, "wrong metadata cluster"};
   else {
     Call call{cluster_id, std::min(deadline.Remaining(), req.timeout_us), 0, &reply.status.control_hint};
     const Mutation mutation{call, {req.operation_high, req.operation_low}};
@@ -37,8 +37,8 @@ protocol::MetaCatalogWire::Reply BlobRpc::Catalog(const protocol::MetaCatalogWir
         status = service->LookupBlobId(call, req.blob.blob_name, reply.id, req.blob.namespace_id);
         break;
     }
-    reply.status.code = static_cast<root::Code>(status.code);
-    reply.status.cause = static_cast<root::Code>(status.cause_code);
+    reply.status.code = static_cast<coordinator::Code>(status.code);
+    reply.status.cause = static_cast<coordinator::Code>(status.cause_code);
   }
   metrics.Record(req.op, static_cast<kytestore_status_t>(reply.status.code),
                  static_cast<kytestore_status_t>(reply.status.cause),
@@ -46,33 +46,34 @@ protocol::MetaCatalogWire::Reply BlobRpc::Catalog(const protocol::MetaCatalogWir
   return reply;
 }
 
-Status BlobRpc::ReadWorkMetrics(uint64_t cluster_id, const root::ChunkServerEndpoint& endpoint, std::string& text) {
+Status BlobRpc::ReadWorkMetrics(uint64_t cluster_id, const coordinator::ChunkServerEndpoint& endpoint,
+                                std::string& text) {
   text.clear();
-  v2::local::IoDeadline deadline(root::LeasePolicy::kRpcTimeoutUs);
+  v2::local::IoDeadline deadline(coordinator::LeasePolicy::kRpcTimeoutUs);
   Wire::Header request{Wire::Op::MaintenanceMetrics, cluster_id, deadline.Remaining()};
   protocol::ControlFrame::Frame frame;
   Wire::Encode(request, {}, frame);
   bool sent = false;
-  auto r = protocol::NativeControl::Send(endpoint, frame, deadline, sent, [&](int fd) -> root::Result {
+  auto r = protocol::NativeControl::Send(endpoint, frame, deadline, sent, [&](int fd) -> coordinator::Result {
     Wire::Header reply;
     std::string data;
     // Decode enforces the shared maximum body size before Receive allocates the metrics snapshot.
     if (!protocol::ControlSocket::Transfer(fd, frame, false, deadline) || !Wire::Decode(frame, reply) ||
         reply.op != request.op || reply.cluster_id != cluster_id || reply.id != request.id ||
         !Wire::Receive(fd, reply, data, deadline))
-      return {root::Code::kUnavailable, "incomplete MS metrics response"};
+      return {coordinator::Code::kUnavailable, "incomplete MS metrics response"};
     try {
       RowReader in(data);
       Status status;
       uint32_t hint;
       in(status, hint);
-      if (!status.ok()) return {static_cast<root::Code>(status.code), std::move(status.message)};
+      if (!status.ok()) return {static_cast<coordinator::Code>(status.code), std::move(status.message)};
       in(text);
       if (!in.bytes.empty()) RecordFormat::Invalid();
       return {};
     } catch (const StoreFailure&) {
       text.clear();
-      return {root::Code::kProtocolError, "invalid MS metrics response"};
+      return {coordinator::Code::kProtocolError, "invalid MS metrics response"};
     }
   });
   return {static_cast<kytestore_status_t>(r.code), std::move(r.message)};

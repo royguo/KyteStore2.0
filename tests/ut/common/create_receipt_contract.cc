@@ -5,7 +5,7 @@
 #include "metaserver/blob_rpc.h"
 #include "metaserver/foreground_rpc_metrics.h"
 #include "protocol/control_listener.h"
-#include "protocol/root_rpc.h"
+#include "protocol/coordinator_rpc.h"
 #include "ut/common/metaserver_fixture.h"
 
 namespace kytestore::tests::metaserver_service {
@@ -21,12 +21,12 @@ void SdkCreateReceiptContract(Fixture& f) {
   RequireCatalogSuccess(f.a->CreateNamespace(f.Mut(), ns, "sdk-receipts", {}));
   using Catalog = kyte::protocol::MetaCatalogWire;
   using Binary = kyte::protocol::MetaIoWire;
-  using Root = kyte::root::RootWire;
+  using Coordinator = kyte::coordinator::CoordinatorWire;
   using Socket = kyte::protocol::ControlSocket;
   using Deadline = kyte::v2::local::IoDeadline;
   std::atomic<unsigned> creates{0}, queries{0}, ranges{0};
   ForegroundRpcMetrics metrics;
-  kyte::protocol::ControlListener meta, root;
+  kyte::protocol::ControlListener meta, coordinator;
   assert(meta.Start("127.0.0.1", 0, 1,
                     [&](int fd, unsigned) {
                       Deadline deadline(f.call.timeout_us);
@@ -62,23 +62,24 @@ void SdkCreateReceiptContract(Fixture& f) {
                       Socket::Transfer(fd, frame, true, deadline);
                     })
              .ok());
-  assert(root.Start("127.0.0.1", 0, 1,
+  assert(coordinator
+             .Start("127.0.0.1", 0, 1,
                     [&](int fd, unsigned) {
                       Deadline deadline(f.call.timeout_us);
-                      Root::Request request;
-                      Root::Frame frame;
+                      Coordinator::Request request;
+                      Coordinator::Frame frame;
                       if (!Socket::Transfer(fd, frame, false, deadline)) return;
-                      assert(Root::Decode(frame, request).ok() && request.op == Root::Request::Discover);
-                      Root::Reply reply{};
+                      assert(Coordinator::Decode(frame, request).ok() && request.op == Coordinator::Request::Discover);
+                      Coordinator::Reply reply{};
                       reply.count = 1;
                       reply.cluster_id = f.call.cluster_id;
-                      Root::Encode(reply, frame);
+                      Coordinator::Encode(reply, frame);
                       if (!Socket::Transfer(fd, frame, true, deadline)) return;
-                      Root::Encode(ChunkServerEndpoint{"127.0.0.1", meta.port()}, frame);
+                      Coordinator::Encode(ChunkServerEndpoint{"127.0.0.1", meta.port()}, frame);
                       Socket::Transfer(fd, frame, true, deadline);
                     })
              .ok());
-  const auto address = "127.0.0.1:" + std::to_string(root.port());
+  const auto address = "127.0.0.1:" + std::to_string(coordinator.port());
   Sdk sdk;
   assert(sdk.Initialize({address, 3000}).ok() && ranges == 1);
   BlobId first, duplicate, recovered, bound;

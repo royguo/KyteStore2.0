@@ -17,11 +17,11 @@ import traceback
 
 from cluster_chaos import Cluster, LAYOUTS
 from postgres_fixture import private_database, sql
-from run_rootserver import wait_placement_disks
+from run_coordinator import wait_placement_disks
 from temporary_postgres import TemporaryPostgres
 
 
-FAULTS = ("restart_rs", "restart_ms", "restart_disk", "slow_disk", "return_disk", "restart_postgres", "disk_and_ms_failover")
+FAULTS = ("restart_coordinator", "restart_ms", "restart_disk", "slow_disk", "return_disk", "restart_postgres", "disk_and_ms_failover")
 SPACE = re.compile(rb"disk_space seq=(\d+) logical_used_bytes=(\d+) logical_capacity_bytes=\d+ physical_used_bytes=(\d+) "
                    rb"physical_known=(\d+) reclaim_pending=(\d+) usable_bytes=(\d+) free_bytes=(\d+)")
 INVENTORY = re.compile(rb"metrics_metadata seq=(\d+) records=(\d+) preparing=(\d+) locators=(\d+)")
@@ -170,10 +170,10 @@ def run(args, build, output):
     actors = []
     m = dict(suite="cluster-soak", seed=args.seed, requested_seconds=args.soak_seconds, started_utc=utc(),
              overlapping_faults=args.soak_overlap, cache_mib_per_reader=args.soak_cache_mib,
-             topology=dict(rootservers=1, metaservers=2, chunkservers=9, backend="private PostgreSQL",
+             topology=dict(coordinators=1, metaservers=2, chunkservers=9, backend="private PostgreSQL",
                            layouts=["Replica 3", "EC_AW 4+2", "EC_UAW 4+2"], disk="SPDK AIO"),
              binary_sha256={name: hashlib.sha256((build / name).read_bytes()).hexdigest() for name in
-                            ("kytestore_rootserver", "kytestore_metaserver", "kytestore_chunkserver",
+                            ("kytestore_coordinator", "kytestore_metaserver", "kytestore_chunkserver",
                              "cluster_soak_client", "libkytestore_sdk.so", "libkytestore_client.so")},
              events=[], passed=False, scratch=str(disks))
     save(evidence, m)
@@ -215,7 +215,7 @@ def run(args, build, output):
                 if not order:
                     order = rng.sample(FAULTS, len(FAULTS))
                 fault = order.pop()
-                victim = {"restart_rs": "rs", "restart_ms": rng.choice(("ms", "ms2")),
+                victim = {"restart_coordinator": "coordinator", "restart_ms": rng.choice(("ms", "ms2")),
                           "restart_postgres": "postgres"}.get(fault, rng.choice(c.disks))
                 hold = rng.uniform(.25, 1.4) if fault == "slow_disk" else rng.uniform(1.0, 3.4)
                 if fault in ("return_disk", "disk_and_ms_failover"):
@@ -299,7 +299,7 @@ def run(args, build, output):
                 c.start(role)
             for role in c.roles:
                 c.ready(role)
-            wait_placement_disks(c.ports["rs"], set(c.ids.values()), c.check_live)
+            wait_placement_disks(c.ports["coordinator"], set(c.ids.values()), c.check_live)
             m["cold_reads"] = [a.cold() for a in actors]
             reclaim_start = time.monotonic()
             m["final_space"], m["unbound_work_after_reclamation"] = space_barrier(c, m["initial_space"])

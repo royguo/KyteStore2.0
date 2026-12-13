@@ -160,28 +160,29 @@ Status MemoryStore::Execute(const Call& call, bool write, bool gc, const std::fu
   if (s.ok()) tx.TakeRemovalLog().Write(call, gc);
   return s;
 }
-RootClient::RootClient(Faults& faults) : faults_(faults) {
+CoordinatorClient::CoordinatorClient(Faults& faults) : faults_(faults) {
   for (unsigned i = 0; i < 15; ++i) {
     auto suffix = std::to_string(10 + i);
     disks.push_back({"node" + suffix, "disk" + suffix, {"127.0.0.1", static_cast<uint16_t>(2000 + i)}, i + 1});
   }
 }
-DiskSession RootClient::SessionFor(const ChunkServerTarget& target) const {
+DiskSession CoordinatorClient::SessionFor(const ChunkServerTarget& target) const {
   auto it = std::find_if(disks.begin(), disks.end(),
                          [&](const auto& d) { return d.node_id == target.node_id && d.disk_id == target.disk_id; });
   assert(it != disks.end());
   return {target, it->session};
 }
-kyte::root::RootHeartbeatReply RootClient::Report(const kyte::root::ChunkServerReport&, uint64_t) {
+kyte::coordinator::CoordinatorHeartbeatReply CoordinatorClient::Report(const kyte::coordinator::ChunkServerReport&,
+                                                                       uint64_t) {
   return {{client::Code::kUnsupported, "MS does not register disks"}};
 }
-kyte::root::Result RootClient::Resolve(std::string_view node, std::string_view disk, ChunkServerEndpoint& ep, uint64_t,
-                                       uint64_t* session) const {
-  auto result = faults_.Check("ms.rs.resolve");
+kyte::coordinator::Result CoordinatorClient::Resolve(std::string_view node, std::string_view disk,
+                                                     ChunkServerEndpoint& ep, uint64_t, uint64_t* session) const {
+  auto result = faults_.Check("ms.coordinator.resolve");
   if (!result.ok()) return {static_cast<client::Code>(result.code), result.message};
   for (const auto& d : disks)
     if (d.node_id == node && d.disk_id == disk) {
-      if (d.access == kyte::root::DiskAccess::Offline)
+      if (d.access == kyte::coordinator::DiskAccess::Offline)
         return {client::Code::kUnavailable, "disk is administratively offline"};
       if (session) *session = d.session;
       ep = d.endpoint;
@@ -189,17 +190,18 @@ kyte::root::Result RootClient::Resolve(std::string_view node, std::string_view d
     }
   return {client::Code::kNotFound, "unknown disk"};
 }
-kyte::root::Result RootClient::ListDisks(const kyte::root::DiskPage& page, std::vector<kyte::root::LiveDisk>& out,
-                                         uint64_t) const {
+kyte::coordinator::Result CoordinatorClient::ListDisks(const kyte::coordinator::DiskPage& page,
+                                                       std::vector<kyte::coordinator::LiveDisk>& out, uint64_t) const {
   ++list_calls;
-  auto s = faults_.Check("ms.rs.list");
-  if (s.ok() && !page.after_disk_id.empty()) s = faults_.Check("ms.rs.list_next");
+  auto s = faults_.Check("ms.coordinator.list");
+  if (s.ok() && !page.after_disk_id.empty()) s = faults_.Check("ms.coordinator.list_next");
   if (!s.ok()) return {static_cast<client::Code>(s.code), s.message};
   out.clear();
   for (const auto& d : disks)
     if (d.disk_id > page.after_disk_id && out.size() < page.limit &&
-        (page.view != kyte::root::DiskPage::View::Restricted || d.access != kyte::root::DiskAccess::Active) &&
-        (d.session || page.view != kyte::root::DiskPage::View::Live))
+        (page.view != kyte::coordinator::DiskPage::View::Restricted ||
+         d.access != kyte::coordinator::DiskAccess::Active) &&
+        (d.session || page.view != kyte::coordinator::DiskPage::View::Live))
       out.push_back(d);
   return {};
 }
@@ -490,18 +492,18 @@ ServiceOptions Fixture::Options() {
   options.enable_uaw = true;
   return options;
 }
-Fixture::Fixture() : store(faults), root(faults), chunks(faults), options(Options()) { Restart(); }
+Fixture::Fixture() : store(faults), coordinator(faults), chunks(faults), options(Options()) { Restart(); }
 Fixture::Fixture(MetadataStore& primary, MetadataStore& peer, uint64_t cluster_id) : Fixture() {
   primary_ = &primary;
   peer_ = &peer;
-  root.cluster_id = call.cluster_id = cluster_id;
+  coordinator.cluster_id = call.cluster_id = cluster_id;
   call.timeout_us = 30000000;
   options.claim_lease_us = 20000;
   Restart();
 }
 void Fixture::Restart() {
-  a = std::make_unique<Service>(call.cluster_id, primary_ ? *primary_ : store, root, chunks, options);
-  b = std::make_unique<Service>(call.cluster_id, peer_ ? *peer_ : store, root, chunks, options);
+  a = std::make_unique<Service>(call.cluster_id, primary_ ? *primary_ : store, coordinator, chunks, options);
+  b = std::make_unique<Service>(call.cluster_id, peer_ ? *peer_ : store, coordinator, chunks, options);
 }
 Mutation Fixture::Mut() { return {call, {1, ++sequence}}; }
 TailCutGuard Fixture::Guard(BlobId id) {

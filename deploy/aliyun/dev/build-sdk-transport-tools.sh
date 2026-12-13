@@ -10,7 +10,7 @@ if [[ $# -ge 4 ]]; then baseline=$(realpath "$4"); fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 tar -xzf "$verbs" -C "$work" bin/ibv_devinfo lib
-for name in kytestore_rootserver kytestore_metaserver kytestore_chunkserver blob_tool admin_tool kytestore-fio blob_fio; do
+for name in kytestore_coordinator kytestore_metaserver kytestore_chunkserver blob_tool admin_tool kytestore-fio blob_fio; do
     install -m755 "$build/$name" "$work/bin/$name"
 done
 install -m755 "$build/fio_kytestore_blob.so" "$work/bin/"

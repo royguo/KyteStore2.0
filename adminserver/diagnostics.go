@@ -24,13 +24,13 @@ func (c *Console) managementRoute(key string) (Target, routeStatus) {
 	var problem string
 	switch {
 	case !confirmed:
-		problem = "RootServer directory unconfirmed"
+		problem = "Coordinator directory unconfirmed"
 	case !ok:
 		return Target{}, routeStatus{Problem: "Process no longer registered", code: http.StatusNotFound}
 	case !t.Expires.After(now):
 		problem = "process lease expired"
 		if t.Expires.After(observed) {
-			problem = "awaiting lease confirmation from RootServer"
+			problem = "awaiting lease confirmation from Coordinator"
 		}
 	case t.Route == "":
 		problem = "process dashboard disabled"

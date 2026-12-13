@@ -86,7 +86,7 @@ void ConcurrentNamedLeaseContract(Fixture& f) {
          observed[1].low == published.low && !observed[2].low);
 }
 
-// No Cache or RS dependency. Two distinct leases contend for a set of persistent heads.
+// No Cache or Coordinator dependency. Two distinct leases contend for a set of persistent heads.
 static void BoundHeads() {
   Fixture f;
   kytestore_lease_state_t a{}, b{};

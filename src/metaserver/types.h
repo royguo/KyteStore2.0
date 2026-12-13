@@ -20,7 +20,7 @@ using kytestore::Status;
 using kytestore::protocol::DiscardedPages;
 
 struct Call {
-  uint64_t cluster_id = 0;                   // Obtained from RootServer discovery and required on every MS call.
+  uint64_t cluster_id = 0;                   // Obtained from Coordinator discovery and required on every MS call.
   uint64_t timeout_us = 0;                   // Remaining budget for this attempt. Zero is expired.
   uint64_t trace_id = 0;                     // Optional correlation ID carried across the call.
   control::ReplyHint* reply_hint = nullptr;  // Optional evidence for the current control RPC only.

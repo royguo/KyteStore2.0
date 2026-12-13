@@ -56,12 +56,12 @@ def verify(source):
             probe.bind(("127.0.0.1", 0))
             probe.listen()
             listen = f"127.0.0.1:{probe.getsockname()[1]}"
-            assert "address already in use" in check_deploy("--rs", "rs-a:9700", "--listen", listen)
-        assert "--with-monitoring" in check_deploy("--rs", "rs-a:9700", "--listen", listen, "--monitoring")
+            assert "address already in use" in check_deploy("--coordinator", "coordinator-a:9700", "--listen", listen)
+        assert "--with-monitoring" in check_deploy("--coordinator", "coordinator-a:9700", "--listen", listen, "--monitoring")
         with socket.socket() as closed:
             closed.bind(("127.0.0.1", 0))
             invalid = uri.replace("5432", str(closed.getsockname()[1]))
-            assert "catalog unavailable" in check_deploy("--rs", "rs-a:9700", "--listen", listen, "--pg", invalid)
+            assert "catalog unavailable" in check_deploy("--coordinator", "coordinator-a:9700", "--listen", listen, "--pg", invalid)
         # Pause the deployment at PostgreSQL preflight, after the shell
         # has exec'd the long-lived server, then reject the connection.
         with socket.socket() as pg:
@@ -70,7 +70,7 @@ def verify(source):
             pg.settimeout(8)
             dsn = uri.replace("5432", str(pg.getsockname()[1]))
             for option in (["--pg", dsn], ["--pg=" + dsn]):
-                command = [home / "deploy.sh", "--rs", "rs-a:9700", "--listen", listen, *option]
+                command = [home / "deploy.sh", "--coordinator", "coordinator-a:9700", "--listen", listen, *option]
                 with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
                     conn, _ = pg.accept()
                     with conn:
@@ -79,11 +79,11 @@ def verify(source):
                     assert child.returncode and cfg.read_bytes() == previous
                     assert password.encode() not in argv + output, "credential retained by the server command"
         # Offline configuration can target a different machine with the full bundle.
-        subprocess.run([home / "deploy.sh", "--rs", "rs-a:9700,rs-b:9700", "--listen", listen,
+        subprocess.run([home / "deploy.sh", "--coordinator", "coordinator-a:9700,coordinator-b:9700", "--listen", listen,
                         "--configure-only", "--monitoring"],
                        env=env, check=True)
         value = json.loads(cfg.read_text())
-        assert value["monitoring"] and value["rootservers"] == ["rs-a:9700", "rs-b:9700"]
+        assert value["monitoring"] and value["coordinators"] == ["coordinator-a:9700", "coordinator-b:9700"]
         assert cfg.stat().st_mode & 0o777 == 0o600
         result = subprocess.run([binary, "serve", "--config", cfg, "--state", root / "state"], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5)

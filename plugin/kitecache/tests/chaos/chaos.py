@@ -1,4 +1,4 @@
-"""Exercise independent KiteCache SDK processes on a disposable RS, MS and four real ChunkServers."""
+"""Exercise independent KiteCache SDK processes on a disposable Coordinator, MS and four real ChunkServers."""
 import argparse
 from contextlib import ExitStack
 from http.client import HTTPConnection

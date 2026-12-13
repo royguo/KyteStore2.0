@@ -1,6 +1,6 @@
 import { by, clock, make, size, table } from "./shell.mjs";
 
-const names = { cs: "ChunkServer", ms: "MetaServer", rs: "RootServer" };
+const names = { cs: "ChunkServer", ms: "MetaServer", coordinator: "Coordinator" };
 
 export function processDetails(params, target, tab) {
   const { role, key } = target;

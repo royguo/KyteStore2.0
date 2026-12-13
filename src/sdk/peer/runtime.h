@@ -54,11 +54,11 @@ class Runtime {
   std::condition_variable changed_;
   std::atomic<bool> stopping_{false};
   std::thread heartbeat_;
-  std::timed_mutex refresh_;  // Single in-flight RS snapshot refresh.
+  std::timed_mutex refresh_;  // Single in-flight Coordinator snapshot refresh.
   std::shared_ptr<const TopologySnapshot>
       routes_;                   // Cached endpoints and the matching writer index, replaced together.
   bool background_ = false;      // Fixed before listener startup. Disables synchronous discovery on both ends.
-  std::thread watcher_;          // Independent of renewal, even when an RS lookup times out.
+  std::thread watcher_;          // Independent of renewal, even when a Coordinator lookup times out.
   bool requested_ = false;       // A routing miss woke the watcher. Coalesced under mutex_.
   uint64_t cached_until_ = 0;    // Freshness cutoff for positive lookups.
   uint64_t negative_until_ = 0;  // Short cooldown for repeated directory misses.

@@ -1,0 +1,10 @@
+cluster-id: 7401
+# Read-only process dashboard on loopback. Set a management-network IP for remote operators.
+# dashboard-port: 19700
+listen: "127.0.0.1"
+port: 9700
+metastore-cluster-file: /etc/foundationdb/fdb.cluster
+# To publish a ready Coordinator to Consul, enable the agent origin and use a reachable IPv4 address.
+# discovery-consul-url: "http://127.0.0.1:8500"
+# discovery-service-name: kytestore-coordinator-7401
+# advertise-address: "127.0.0.1"

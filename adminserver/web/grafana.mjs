@@ -7,7 +7,7 @@ const boards = {
   cluster: ["Cluster", storage],
   disks: ["ChunkServer I/O", storage],
   health: ["Disk health", storage],
-  control: ["MetaServer / RootServer", ["service", "endpoint"]],
+  control: ["MetaServer / Coordinator", ["service", "endpoint"]],
   kitecache: ["KiteCache", ["cache_host", "namespace", "shard", "sdk"]],
 };
 const ranges = ["15m", "1h", "6h", "24h", "7d"];

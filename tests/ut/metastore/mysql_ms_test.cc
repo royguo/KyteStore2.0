@@ -6,6 +6,8 @@
 #include <thread>
 #include <utility>
 
+#include "client/coordinator_client.h"
+#include "coordinator/coordinator.h"
 #include "kytestore/cpp/sdk.h"
 #include "metaserver/metaserver.h"
 #include "metaserver/sql_store.h"
@@ -14,7 +16,6 @@
 #include "protocol/control_socket.h"
 #include "protocol/meta_heartbeat.h"
 #include "protocol/native_control.h"
-#include "rootserver/rootserver.h"
 #include "ut/common/metaserver_fixture.h"
 #include "ut/common/sql_transactions.h"
 
@@ -32,7 +33,7 @@ class Driver {
  public:
   static inline thread_local bool stop_at_commit = false;
   static inline thread_local std::barrier<>* hold_commit = nullptr;
-  static inline thread_local std::barrier<>* after_discard = nullptr;
+  static inline thread_local std::barrier<>* before_receipt = nullptr;
   static void Pause(const char* stage) {
     std::cout << stage << std::endl;
     std::string acknowledgement;
@@ -276,13 +277,14 @@ class Driver {
     std::barrier gate(2);
     Status rejected;
     std::thread losing([&] {
-      after_discard = &gate;
+      before_receipt = &gate;
       CommittedChunkGroup out;
       rejected = f.a->CommitChunkGroup(op, invalid, out);
+      assert(!before_receipt && "the rejected operation never reached its receipt write");
     });
     gate.arrive_and_wait();
-    // Let another connection claim the same key as the rejection is being recorded. InnoDB can
-    // retain a gap lock after the rollback. Either lock order must leave exactly one durable decision.
+    // The missing lease rejects the request without writing anything. The first savepoint precedes
+    // the receipt write. Race a peer at that point while InnoDB can still hold the gap lock.
     std::barrier contest(2);
     bool inserted = false;
     const auto claim = [&](bool synchronize) {
@@ -318,7 +320,7 @@ class Driver {
   }
   static void Contracts(const MetaStoreOptions& config) {
     {
-      constexpr uint64_t scope = kNamespace + 41;
+      constexpr uint64_t scope = kClusterId + 41;
       SqlMetadataStore primary(config, scope), peer(config, scope);
       Fixture sdk(primary, peer, scope);
       metaserver_service::SdkCreateReceiptContract(sdk);
@@ -343,7 +345,7 @@ class Driver {
     // Exercise the store-owning host entry point and cross-pool resolution.
     Fixture f(a, b, kClusterId);
     kyte::v2::MetaServer server;
-    Ok(server.Initialize(config, f.root, f.chunks, f.options));
+    Ok(server.Initialize(config, f.coordinator, f.chunks, f.options));
     Ok(server.Start());
     BlobId id{}, found{};
     Ok(server.Api()->CreateBlob(f.Mut(), {32768, ReplicaType::Replica, "owned", {}, 1}, id));
@@ -433,7 +435,7 @@ class Driver {
     }
     kytestore_blob_client_t* client = nullptr;
     kytestore_blob_sdk_options_t opts{};
-    opts.rootserver_endpoints = {address.data(), address.size()};
+    opts.coordinator_endpoints = {address.data(), address.size()};
     assert(kytestore_blob_client_init(opts, &client).code == KYTESTORE_OK);
     std::vector<kytestore_blob_name_entry_t> slots(aliases.size());
     uint32_t count = 0;
@@ -477,25 +479,25 @@ class Driver {
 
   static void Discovery(const MetaStoreOptions& db) {
     using namespace kyte;
-    using namespace kyte::root;
+    using namespace kyte::coordinator;
     constexpr uint64_t a = 7401, b = 7402;
-    std::unique_ptr<RootStore> registry;
+    std::unique_ptr<CoordinatorStore> registry;
     for (auto cluster : {a, b}) {
       Ok(kyte::metastore::Provider::Open(db, cluster, registry));
-      Ok(registry->Schema(RootStore::SchemaAction::Apply));
+      Ok(registry->Schema(CoordinatorStore::SchemaAction::Apply));
     }
-    v2::RootServerOptions opts;
+    v2::CoordinatorOptions opts;
     opts.cluster_id = a;
     opts.port = 0;
     opts.metastore = db;
-    v2::RootServer rsa, rsb;
-    Ok(rsa.Initialize(opts));
-    Ok(rsa.Start());
+    v2::Coordinator coordinator_a, coordinator_b;
+    Ok(coordinator_a.Initialize(opts));
+    Ok(coordinator_a.Start());
     opts.cluster_id = b;
-    Ok(rsb.Initialize(opts));
-    Ok(rsb.Start());
-    const ChunkServerEndpoint ep_a{"127.0.0.1", rsa.port()}, ep_b{"127.0.0.1", rsb.port()};
-    RootServerClient roots_a({ep_a}), roots_b({ep_b});
+    Ok(coordinator_b.Initialize(opts));
+    Ok(coordinator_b.Start());
+    const ChunkServerEndpoint ep_a{"127.0.0.1", coordinator_a.port()}, ep_b{"127.0.0.1", coordinator_b.port()};
+    kyte::coordinator::CoordinatorClient client_a({ep_a}), client_b({ep_b});
     ServiceDirectory da, dbview;
     const auto wait = [](auto&& predicate) {
       const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -504,37 +506,37 @@ class Driver {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
       }
     };
-    wait([&] { return roots_a.Discover(da).ok() && roots_b.Discover(dbview).ok(); });
+    wait([&] { return client_a.Discover(da).ok() && client_b.Discover(dbview).ok(); });
     assert(da.cluster_id == a && dbview.cluster_id == b && da.metaservers.empty() && dbview.metaservers.empty());
     ChunkServerReport report{
         std::string(32, 'a'), {"127.0.0.1", 32122}, {std::string(32, 'b')}, 60, std::string(32, 'c')};
-    auto first = roots_a.Report(report, 0);
+    auto first = client_a.Report(report, 0);
     Ok(first.status);
     ChunkServerEndpoint route;
-    assert(roots_b.Resolve(report.node_id, report.disk_ids.front(), route).code == Code::kNotFound);
-    auto other = roots_b.Report(report, 0);
+    assert(client_b.Resolve(report.node_id, report.disk_ids.front(), route).code == Code::kNotFound);
+    auto other = client_b.Report(report, 0);
     Ok(other.status);
     assert(first.session != other.session);
     ++report.heartbeat_sn;
-    assert(roots_b.Report(report, first.session).status.code == Code::kConflict);
-    Ok(roots_a.Report(report, first.session).status);
+    assert(client_b.Report(report, first.session).status.code == Code::kConflict);
+    Ok(client_a.Report(report, first.session).status);
 
     Faults faults;
     ChunkClient chunks(faults);
     v2::MetaServerNetworkOptions net;
-    net.rootserver_endpoints = {ep_a};
+    net.coordinator_endpoints = {ep_a};
     net.port = 0;
     net.heartbeat_interval_seconds = 1;
     v2::MetaServer msa, peer, msb;
     Ok(msa.Initialize(db, net, chunks));
     Ok(peer.Initialize(db, net, chunks));
-    net.rootserver_endpoints = {ep_b};
+    net.coordinator_endpoints = {ep_b};
     Ok(msb.Initialize(db, net, chunks));
     Ok(msa.Start());
     Ok(peer.Start());
     Ok(msb.Start());
     wait([&] {
-      return roots_a.Discover(da).ok() && da.metaservers.size() == 2 && roots_b.Discover(dbview).ok() &&
+      return client_a.Discover(da).ok() && da.metaservers.size() == 2 && client_b.Discover(dbview).ok() &&
              dbview.metaservers.size() == 1;
     });
     const auto beat = [&](uint64_t cluster_id, uint64_t token) {
@@ -587,26 +589,26 @@ class Driver {
     assert(msa.Api()->CreateSession({{0, 1000000}, {42, 1}}, "client", lease).code == KYTESTORE_CLUSTER_MISMATCH);
     assert(msa.Api()->CreateBlob({{b, 1000000}, {42, 2}}, spec, found).code == KYTESTORE_CLUSTER_MISMATCH);
     msa.Stop();
-    wait([&] { return roots_a.Discover(da).ok() && da.metaservers.size() == 1; });
+    wait([&] { return client_a.Discover(da).ok() && da.metaservers.size() == 1; });
     Ok(sdk_a.LookupBlobId(name, found));
     assert(found.high == left.high && found.low == left.low);
-    // The warm catalog still works through the peer MS when RS is down.
-    rsa.Stop();
+    // The warm catalog still works through the peer MS when Coordinator is down.
+    coordinator_a.Stop();
     Ok(sdk_a.LookupBlobId(name, found));
     assert(found.high == left.high);
     v2::MetaServer late;
-    net.rootserver_endpoints = {ep_a};
+    net.coordinator_endpoints = {ep_a};
     Ok(late.Initialize(db, net, chunks));
     Ok(late.Start());
     assert(!late.Api());
     opts.port = ep_a.port;
-    v2::RootServer moved;
+    v2::Coordinator moved;
     Ok(moved.Initialize(opts));
     Ok(moved.Start());
-    wait([&] { return roots_a.Discover(da).code == Code::kClusterMismatch; });
-    assert(roots_a.Report(report, 0).status.code == Code::kClusterMismatch);
+    wait([&] { return client_a.Discover(da).code == Code::kClusterMismatch; });
+    assert(client_a.Report(report, 0).status.code == Code::kClusterMismatch);
     wait([&] { return late.Api() != nullptr; });
-    net.rootserver_endpoints = {ep_b};
+    net.coordinator_endpoints = {ep_b};
     // A stale directory may lead to a live address now serving another cluster.
     auto old_ms_port = peer.port();
     peer.Stop();
@@ -763,12 +765,12 @@ class Driver {
 int Entry(int argc, char** argv) { return argc == 2 ? Driver::Run(argv[1]) : 2; }
 }  // namespace kytestore::tests::mysql_ms_driver
 
-// Synchronize the test executable at the real connector's rollback and COMMIT boundaries.
+// Synchronize the test executable at the real connector's savepoint and COMMIT boundaries.
 extern "C" int __wrap_mysql_query(st_mysql* db, const char* sql) {
   using kytestore::tests::mysql_ms_driver::Driver;
-  if (Driver::after_discard && std::strcmp(sql, "ROLLBACK TO SAVEPOINT kyte_changes") == 0) {
+  if (Driver::before_receipt && std::strcmp(sql, "SAVEPOINT kyte_changes") == 0) {
     const int result = __real_mysql_query(db, sql);
-    auto* gate = std::exchange(Driver::after_discard, nullptr);
+    auto* gate = std::exchange(Driver::before_receipt, nullptr);
     gate->arrive_and_wait();
     gate->arrive_and_wait();
     return result;

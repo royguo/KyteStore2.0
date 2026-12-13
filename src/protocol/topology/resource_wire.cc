@@ -2,7 +2,7 @@
 
 #include "protocol/frame_number.h"
 
-namespace kyte::root::resources {
+namespace kyte::coordinator::resources {
 using protocol::ParseFrameNumber;
 void Wire::Encode(const Request& r, size_t bytes, Frame& f) {
   EncodeFields(f, "KTR1", {r.cluster, uint64_t(r.ns), r.directory, r.revision, r.after, r.id, uint64_t(bytes)});
@@ -85,4 +85,4 @@ bool Wire::Decode(const Frame& f, uint64_t cluster, Result& s, Reply& r, size_t&
   s.cause = Code(cause);
   return (cluster == got || s.code == Code::kClusterMismatch) && DecodeHint(a[3], s);
 }
-}  // namespace kyte::root::resources
+}  // namespace kyte::coordinator::resources

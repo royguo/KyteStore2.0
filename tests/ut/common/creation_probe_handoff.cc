@@ -73,7 +73,7 @@ void CreationProbeHandoff(Fixture& f, MetadataStore& store) {
   }));
 
   const auto& slot = plan.plan.replicas.at(last.target.replica.slot);
-  auto disk = f.root.SessionFor(slot.target);
+  auto disk = f.coordinator.SessionFor(slot.target);
   const StoreKey progress{Table::Inventory, 0, 0, disk.target.disk_id};
   // Release a durable timer explicitly so PostgreSQL exercises the exact same schedule as the controlled clock.
   auto due = [&](const DiskSession& target) {
@@ -112,7 +112,7 @@ void CreationProbeHandoff(Fixture& f, MetadataStore& store) {
   f.Restart();
   RequireCatalogSuccess(f.b->ReconcileDisk(f.call, disk, more));
   assert(!more);
-  RequireCatalogSuccess(f.b->ReconcileDisk(f.call, f.root.SessionFor(parked[1].target.replica.target), more));
+  RequireCatalogSuccess(f.b->ReconcileDisk(f.call, f.coordinator.SessionFor(parked[1].target.replica.target), more));
   RequireCatalogSuccess(store.Run(f.call, true, [&](Transaction& tx) -> Status {
     // Put one complete page of stale due entries ahead of this group. A collector must yield before reaching it
     // even when the test runs on an idle database.
@@ -138,7 +138,7 @@ void CreationProbeHandoff(Fixture& f, MetadataStore& store) {
     }
     return {};
   }));
-  RequireCatalogSuccess(f.b->ReconcileDisk(f.call, f.root.SessionFor(parked[2].target.replica.target), more));
+  RequireCatalogSuccess(f.b->ReconcileDisk(f.call, f.coordinator.SessionFor(parked[2].target.replica.target), more));
   for (unsigned i = 0; i < 6; ++i) {
     RequireCatalogSuccess(f.a->Maintain(f.call, 16));
     RequireCatalogSuccess(store.Run(f.call, true, [&](Transaction& tx) -> Status {
@@ -168,7 +168,7 @@ void CreationProbeHandoff(Fixture& f, MetadataStore& store) {
   // The late Create reached all three disks. Each independent inventory retires only its own local UID.
   for (const auto& w : std::span(parked).subspan(1)) {
     const auto& replica = w.target.replica;
-    const auto peer = f.root.SessionFor(replica.target);
+    const auto peer = f.coordinator.SessionFor(replica.target);
     due(peer);
     RequireCatalogSuccess(f.b->ReconcileDisk(f.call, peer, more));
     assert(!f.chunks.units.contains({replica.unit_chunk_id, replica.slot}));

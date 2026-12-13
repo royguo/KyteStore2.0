@@ -62,7 +62,7 @@ static void Sample(Sdk& sdk, const std::string& name, size_t sample) {
 
 int main(int argc, char** argv) {
   if (argc != 4) {
-    std::cerr << "Usage: blob_resize_bench RS_HOST:PORT NEW_NAME_PREFIX SAMPLES\n";
+    std::cerr << "Usage: blob_resize_bench COORDINATOR_HOST:PORT NEW_NAME_PREFIX SAMPLES\n";
     return 2;
   }
   size_t samples = 0;

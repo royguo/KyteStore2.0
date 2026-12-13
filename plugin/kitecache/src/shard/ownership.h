@@ -85,7 +85,7 @@ class Ownership {
     Stage stage = Stage::Waiting;             // Last check attempted since complete confirmation.
     kytestore_status_t cause = KYTESTORE_OK;  // Most recent transient failure, if any.
     const char* Name() const {
-      if (stage == Stage::Membership) return "rs_membership";
+      if (stage == Stage::Membership) return "coordinator_membership";
       return stage == Stage::Renewal ? "ms_renewal" : "waiting";
     }
   };
@@ -95,7 +95,7 @@ class Ownership {
   Status Bind(uint64_t sdk_id, const Holdings& holdings);
   uint16_t Parent(uint32_t bucket) const { return direct_ ? 0 : slots_.at(bucket).shard; }
   const Sdk& sdk_;                  // Borrowed through the final ReleaseLease.
-  const PeerConnection& peer_;      // Supplies the RS membership without synchronous discovery.
+  const PeerConnection& peer_;      // Supplies the Coordinator membership without synchronous discovery.
   const uint16_t ns_;               // Business namespace of the writer lock.
   const bool direct_;               // A singleton publishes through its sole grant, with no slot indirection.
   const std::string directory_;     // Shared slot directory for all shards of this descriptor.

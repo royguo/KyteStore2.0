@@ -24,16 +24,16 @@ bool ServiceOptions::Valid() const {
          page_size <= 256 && id_batch_size && id_low_watermark < id_batch_size && placement_refresh_us &&
          placement_refresh_us <= kMaxPlacementRefreshUs && creation_probe_max_attempts;
 }
-Service::Service(uint64_t cluster_id, MetadataStore& store, root::Membership& roots, ChunkControlClient& chunks,
-                 ServiceOptions options)
+Service::Service(uint64_t cluster_id, MetadataStore& store, coordinator::Membership& coordinators,
+                 ChunkControlClient& chunks, ServiceOptions options)
     : store_(store),
       gc_(store),
-      roots_(roots),
+      coordinators_(coordinators),
       chunks_(chunks),
       executor_(chunks),
       cluster_id_(cluster_id),
       options_(options),
-      placement_(roots, options.placement_refresh_us),
+      placement_(coordinators, options.placement_refresh_us),
       ids_(store, cluster_id, options.id_batch_size, options.id_low_watermark) {}
 
 Status Service::ValidateCall(const Call& call) const {

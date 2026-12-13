@@ -11,8 +11,8 @@
 #include <span>
 #include <thread>
 
+#include "client/coordinator_client.h"
 #include "client/internal_chunk_client.h"
-#include "client/root_client.h"
 #include "common/system_util.h"
 #include "kytestore/c/io_limits.h"
 #include "kytestore/chunk_sdk.h"
@@ -103,10 +103,10 @@ class Cluster {
     kyte::metastore::MetaStoreOptions config;
     Ok(kyte::metastore::MetaStoreOptions::FromEnvironment(config));
     std::vector<ChunkServerEndpoint> seeds;
-    Ok(kyte::root::MembershipPolicy::ParseEndpoints(address_, seeds));
-    kyte::root::RootServerClient roots(seeds);
-    kyte::root::ServiceDirectory view;
-    Ok(roots.Discover(view));
+    Ok(kyte::coordinator::MembershipPolicy::ParseEndpoints(address_, seeds));
+    kyte::coordinator::CoordinatorClient coordinators(seeds);
+    kyte::coordinator::ServiceDirectory view;
+    Ok(coordinators.Discover(view));
     SqlMetadataStore store(config, view.cluster_id);
     for (auto kind : {IdKind::Blob, IdKind::Chunk}) {
       IdRange skipped;
@@ -359,7 +359,7 @@ class Cluster {
     Read(writer, 0, bytes, __LINE__, std::chrono::steady_clock::now() + std::chrono::seconds(15));
     Pause("RECOVERED_PRIVATE");
     // With exactly eight targets the old prefix is readable before a new 4+2 UAW placement is possible.
-    // The caller can retry a rejected allocation once the returning disk has renewed its RS membership.
+    // The caller can retry a rejected allocation once the returning disk has renewed its Coordinator membership.
     const auto placement_deadline = SystemUtil::MonotonicMicros() + 15'000'000;
     BlobAppendResult appended{};
     for (;;) {
@@ -382,12 +382,12 @@ class Cluster {
     Write(writer, payload.substr(0, 4096), 0);
     const auto original = Groups(id).front().plan;
     std::vector<ChunkServerEndpoint> seeds;
-    Ok(kyte::root::MembershipPolicy::ParseEndpoints(address_, seeds));
-    kyte::root::RootServerClient root(seeds);
-    std::vector<kyte::root::LiveDisk> disks;
-    Ok(root.ListDisks({}, disks));
+    Ok(kyte::coordinator::MembershipPolicy::ParseEndpoints(address_, seeds));
+    kyte::coordinator::CoordinatorClient coordinator(seeds);
+    std::vector<kyte::coordinator::LiveDisk> disks;
+    Ok(coordinator.ListDisks({}, disks));
     const auto slot = std::ranges::find_if(original.replicas, [&](const auto& unit) {
-      return std::ranges::count(disks, unit.target.node_id, &kyte::root::LiveDisk::node_id) == 2;
+      return std::ranges::count(disks, unit.target.node_id, &kyte::coordinator::LiveDisk::node_id) == 2;
     });
     assert(slot != original.replicas.end());
     const auto old = *slot;
@@ -1114,14 +1114,14 @@ class Cluster {
     // Submit the authoritative decision through the catalog. Only the standalone MS drives its physical tickets.
     auto group = Groups(id).at(0);
     std::vector<ChunkServerEndpoint> seeds;
-    Ok(kyte::root::MembershipPolicy::ParseEndpoints(address_, seeds));
-    kyte::root::RootServerClient roots(seeds);
+    Ok(kyte::coordinator::MembershipPolicy::ParseEndpoints(address_, seeds));
+    kyte::coordinator::CoordinatorClient coordinators(seeds);
     const ServiceOptions options{.physical_max_inflight = 1};
-    ChunkControl disks(roots, address_, options.PhysicalDepth());
+    ChunkControl disks(coordinators, address_, options.PhysicalDepth());
     kyte::metastore::MetaStoreOptions config;
     Ok(kyte::metastore::MetaStoreOptions::FromEnvironment(config));
     SqlMetadataStore store(config, id.high);
-    Service catalog(id.high, store, roots, disks, options);
+    Service catalog(id.high, store, coordinators, disks, options);
     const Call call{id.high, 2'000'000};
     VerifyDelayedTruncate(catalog, call);
     const auto key = group.plan.key.chunk_id;
@@ -1889,12 +1889,12 @@ class Cluster {
     const auto k = p.ec.data_units, m = p.ec.parity_units;
     assert(p.replicas.size() == size_t(k + (p.replica_type == ReplicaType::EcUaw ? 2 : 1) * m));
     std::vector<ChunkServerEndpoint> seeds;
-    Ok(kyte::root::MembershipPolicy::ParseEndpoints(address_, seeds));
-    kyte::root::RootServerClient roots(seeds);
+    Ok(kyte::coordinator::MembershipPolicy::ParseEndpoints(address_, seeds));
+    kyte::coordinator::CoordinatorClient coordinators(seeds);
     for (size_t row = 0; row < m; ++row) {
       auto& slot = p.replicas[k + row];
       ChunkServerEndpoint ep;
-      Ok(roots.Resolve(slot.target.node_id, slot.target.disk_id, ep));
+      Ok(coordinators.Resolve(slot.target.node_id, slot.target.disk_id, ep));
       ChunkSdk cs;
       ChunkSdkOptions options;
       options.host = ep.ip;
@@ -1920,14 +1920,14 @@ class Cluster {
     auto groups = Groups(id);
     assert(groups.size() == 2);
     std::vector<ChunkServerEndpoint> seeds;
-    Ok(kyte::root::MembershipPolicy::ParseEndpoints(address_, seeds));
-    kyte::root::RootServerClient roots(seeds);
+    Ok(kyte::coordinator::MembershipPolicy::ParseEndpoints(address_, seeds));
+    kyte::coordinator::CoordinatorClient coordinators(seeds);
     using Redo = kyte::protocol::UawRedo;
     for (auto& g : groups)
       for (auto& slot : g.plan.replicas) {
         if (slot.role != UnitRole::Redo) continue;
         ChunkServerEndpoint ep;
-        Ok(roots.Resolve(slot.target.node_id, slot.target.disk_id, ep));
+        Ok(coordinators.Resolve(slot.target.node_id, slot.target.disk_id, ep));
         ChunkSdk cs;
         ChunkSdkOptions options;
         options.host = ep.ip;

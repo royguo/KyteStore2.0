@@ -13,9 +13,9 @@
 #include "../common/metaserver_open_fixture.h"
 #include "metastore/fdb/receipt_layout.h"
 #ifdef KYTE_TEST_FDB_PROVIDER
+#include "coordinator/store.h"
 #include "metastore/fdb/database.h"
 #include "metastore/provider.h"
-#include "rootserver/store.h"
 #include "ut/common/plugin_topology_contract.h"
 #include "ut/common/resource_topology_contract.h"
 #endif
@@ -220,13 +220,14 @@ static void IssuedCreateContract(Fixture& f) {
 
 #ifdef KYTE_TEST_FDB_PROVIDER
 static void RenewalContract(NativeProbe& probe, const kyte::metastore::MetaStoreOptions& options) {
-  using namespace kyte::root;
+  using namespace kyte::coordinator;
   using kyte::metastore::Provider;
   using kyte::metastore::fdb::Database;
   constexpr uint64_t cluster = 918;
-  std::unique_ptr<RootStore> a, b;
+  std::unique_ptr<CoordinatorStore> a, b;
   assert(Provider::Open(options, cluster, a).ok() && Provider::Open(options, cluster, b).ok());
-  assert(a->Schema(RootStore::SchemaAction::Apply).ok() && b->Schema(RootStore::SchemaAction::Check).ok());
+  assert(a->Schema(CoordinatorStore::SchemaAction::Apply).ok() &&
+         b->Schema(CoordinatorStore::SchemaAction::Check).ok());
   kytestore::tests::PluginTopologyContract(*a, *b);
   kytestore::tests::ResourceTopologyContract(*a, *b);
   ChunkServerReport r;
@@ -243,7 +244,7 @@ static void RenewalContract(NativeProbe& probe, const kyte::metastore::MetaStore
   assert(b->Resolve(r.node_id, r.disk_ids.front(), resolved, 1'000'000).ok() && resolved == r.endpoint);
   ++r.heartbeat_sn;
   assert(a->Report(r, token).status.ok());
-  // Another RS changes policy between two new sequence numbers. A delayed renewal must retain that
+  // Another Coordinator changes policy between two new sequence numbers. A delayed renewal must retain that
   // policy, while duplicate and out-of-order requests must not change a byte of the disk record.
   auto changed = b->ManageDisk({r.disk_ids.front(), {}, r.node_id, DiskAccess::NoAllocate, 0, std::string(32, '5')});
   assert(changed.status.ok());

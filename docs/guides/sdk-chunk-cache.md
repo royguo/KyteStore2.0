@@ -4,10 +4,10 @@ Enable the Chunk cache for a Linux SDK that repeatedly reads the same published 
 
 ## Enable the cache
 
-Choose a writable directory on a local SSD filesystem with direct I/O support, such as ext4 or XFS. Add the following to the same SDK YAML file that contains your RootServer seeds. This example gives one SDK a 10 GiB disk budget.
+Choose a writable directory on a local SSD filesystem with direct I/O support, such as ext4 or XFS. Add the following to the same SDK YAML file that contains your Coordinator seeds. This example gives one SDK a 10 GiB disk budget.
 
 ```yaml
-rootserver-endpoints:
+coordinator-endpoints:
   - "127.0.0.1:9700"
 chunk-cache-dir: /mnt/local-ssd/kytestore
 chunk-cache-capacity-bytes: 10737418240

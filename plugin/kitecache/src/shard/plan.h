@@ -4,7 +4,7 @@
 #include "shard/read_routes.h"
 
 namespace kytestore::kitecache {
-// A read-only index over a single SDK membership snapshot. No bucket state lives in RS.
+// A read-only index over a single SDK membership snapshot. No bucket state lives in Coordinator.
 class Plan {
  public:
   void Install(const TopologySnapshot&, uint16_t shards);

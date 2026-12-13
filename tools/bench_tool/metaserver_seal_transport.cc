@@ -19,15 +19,15 @@ static void Check(const auto& status) {
 static int Run(std::string seeds, std::string_view route, bool freeze, unsigned count, unsigned callers,
                uint64_t base) {
   std::vector<ChunkServerEndpoint> endpoints;
-  Check(kyte::root::MembershipPolicy::ParseEndpoints(seeds, endpoints));
-  kyte::root::RootServerClient rs(endpoints);
-  kyte::root::ServiceDirectory directory;
-  Check(rs.Discover(directory));
-  std::vector<kyte::root::LiveDisk> disks;
-  Check(rs.ListDisks({{}, 128}, disks));
+  Check(kyte::coordinator::MembershipPolicy::ParseEndpoints(seeds, endpoints));
+  kyte::coordinator::CoordinatorClient coordinator(endpoints);
+  kyte::coordinator::ServiceDirectory directory;
+  Check(coordinator.Discover(directory));
+  std::vector<kyte::coordinator::LiveDisk> disks;
+  Check(coordinator.ListDisks({{}, 128}, disks));
   if (disks.empty()) throw std::runtime_error("empty benchmark topology");
   const Call call{directory.cluster_id, 3'000'000};
-  kyte::meta::ChunkControl ms(rs, seeds, callers);
+  kyte::meta::ChunkControl ms(coordinator, seeds, callers);
   kytestore_io_pool* runtime = nullptr;
   if (kytestore_io_pool_create(2, callers, &runtime)) throw std::runtime_error("client runtime failed");
   std::unique_ptr<kytestore_io_pool, decltype(&kytestore_io_pool_destroy)> owner(runtime, kytestore_io_pool_destroy);
@@ -90,8 +90,8 @@ static int Run(std::string seeds, std::string_view route, bool freeze, unsigned 
             ChunkSdk cold;
             ChunkSdk* disk = writers[d].get();
             if (route == "cold") {
-              kyte::root::ChunkServerEndpoint ep;
-              Check(rs.Resolve(slot.target.node_id, slot.target.disk_id, ep, call.timeout_us));
+              kyte::coordinator::ChunkServerEndpoint ep;
+              Check(coordinator.Resolve(slot.target.node_id, slot.target.disk_id, ep, call.timeout_us));
               auto o = options(d);
               o.max_connections = 1;
               o.host = ep.ip;
@@ -152,7 +152,8 @@ int main(int argc, char** argv) try {
       !kytestore::SystemUtil::ParseUnsigned(argv[4], count) || !count || count > 4096 ||
       !kytestore::SystemUtil::ParseUnsigned(argv[5], callers) || !callers || callers > 32 ||
       !kytestore::SystemUtil::ParseUnsigned(argv[6], base) || !base || base > UINT64_MAX - count)
-    throw std::invalid_argument("expected private RS_ENDPOINT cold|ms|writer seal|freeze COUNT CALLERS FIRST_CHUNK_ID");
+    throw std::invalid_argument(
+        "expected private COORDINATOR_ENDPOINT cold|ms|writer seal|freeze COUNT CALLERS FIRST_CHUNK_ID");
   return kytestore::benchmarks::seal::Run(argv[1], argv[2], std::string_view(argv[3]) == "freeze", count, callers,
                                           base);
 } catch (const std::exception& e) {

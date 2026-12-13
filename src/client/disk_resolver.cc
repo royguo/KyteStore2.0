@@ -1,4 +1,4 @@
-#include "client/root_client.h"
+#include "client/coordinator_client.h"
 #include "common/text.h"
 #include "kytestore/c/client.h"
 
@@ -6,14 +6,14 @@ kytestore_status_t kytestore_client_resolve_disk(void* context, const char* node
                                                  kytestore_target_endpoint_t* out, kytestore_error_t* error) {
   if (!context || !node || !disk || !out || !timeout) return KYTESTORE_INVALID_ARGUMENT;
   const auto& config = *static_cast<const kytestore_resolver_config_t*>(context);
-  if (!config.rootserver_seeds || !config.cluster_id) return KYTESTORE_INVALID_ARGUMENT;
+  if (!config.coordinator_seeds || !config.cluster_id) return KYTESTORE_INVALID_ARGUMENT;
   try {
-    using namespace kyte::root;
+    using namespace kyte::coordinator;
     kyte::v2::local::IoDeadline deadline(timeout);
     std::vector<ChunkServerEndpoint> seeds;
-    auto s = MembershipPolicy::ParseEndpoints(config.rootserver_seeds, seeds);
+    auto s = MembershipPolicy::ParseEndpoints(config.coordinator_seeds, seeds);
     if (!s.ok()) return KYTESTORE_INVALID_ARGUMENT;
-    RootServerClient client(std::move(seeds), PhotonRootTransport);
+    CoordinatorClient client(std::move(seeds), PhotonCoordinatorTransport);
     ServiceDirectory view;
     s = client.Discover(view, deadline.Remaining());
     if (s.ok() && view.cluster_id != config.cluster_id) return KYTESTORE_CLUSTER_MISMATCH;

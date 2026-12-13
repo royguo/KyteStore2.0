@@ -149,7 +149,7 @@ class Training:
             time.sleep(0.04)
 
     def wait_read_routes(self):
-        # Writer registration can already be stable while a killed reader still has an unexpired RS
+        # Writer registration can already be stable while a killed reader still has an unexpired Coordinator
         # membership. Probe the actual rotation instead of sleeping for a guessed number of leases.
         # The steady-state checks below still reject every writer error, including UNAVAILABLE.
         since = time.monotonic()
@@ -345,7 +345,7 @@ class Training:
                 assert time.monotonic() < deadline, "dead writers still registered"
                 time.sleep(0.05)
             self.verify(("scoped",), check, transition=True)
-            # Start cold only after RS no longer has a writer. A forwarded read cannot serve this view.
+            # Start cold only after Coordinator no longer has a writer. A forwarded read cannot serve this view.
             cold = self.fault_rng.choice(candidates)
             self.kill(cold)
             self.launch(cold)

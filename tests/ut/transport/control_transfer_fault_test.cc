@@ -67,13 +67,13 @@ static void NativeDeadlines() {
                       assert(ControlSocket::Transfer(fd, packet, true, IoDeadline(1'000'000)));
                     })
              .ok());
-  const kyte::root::ChunkServerEndpoint endpoint{"127.0.0.1", listener.port()};
+  const kyte::coordinator::ChunkServerEndpoint endpoint{"127.0.0.1", listener.port()};
   ControlFrame::Frame request{};
   request[0] = 'q';
   for (auto deadline : {IoDeadline(0), IoDeadline{}, IoDeadline(1'000'000)}) {
     const bool expired = deadline.Expired();
     bool submitted = false, received = false;
-    auto reply = NativeControl::Send(endpoint, request, deadline, submitted, [&](int fd) -> kyte::root::Result {
+    auto reply = NativeControl::Send(endpoint, request, deadline, submitted, [&](int fd) -> kyte::coordinator::Result {
       ControlFrame::Frame packet;
       assert(ControlSocket::Transfer(fd, packet, false, deadline) && packet[0] == 'a');
       received = true;

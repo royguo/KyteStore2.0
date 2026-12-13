@@ -78,12 +78,12 @@ static kytestore_blob_status_t transfer_async(kytestore_blob_handle_t *writer, k
 
 int main(int argc, char **argv) {
   if (argc != 4 || (strcmp(argv[3], "sync") && strcmp(argv[3], "async"))) {
-    fprintf(stderr, "Usage: %s RS_HOST:PORT NEW_BLOB_NAME sync|async\n", argv[0]);
+    fprintf(stderr, "Usage: %s COORDINATOR_HOST:PORT NEW_BLOB_NAME sync|async\n", argv[0]);
     return 2;
   }
   kytestore_blob_client_t *sdk = NULL;
   kytestore_blob_handle_t *writer = NULL, *reader = NULL;
-  kytestore_blob_sdk_options_t config = {.rootserver_endpoints = {argv[1], strlen(argv[1])}};
+  kytestore_blob_sdk_options_t config = {.coordinator_endpoints = {argv[1], strlen(argv[1])}};
   kytestore_blob_create_options_t spec = {.capacity_bytes = 1U << 20,
                                           .replica_type = KYTESTORE_REPLICA,
                                           .blob_name = {argv[2], strlen(argv[2])},
@@ -187,7 +187,7 @@ kytestore::Status transfer_async(kytestore::BlobHandle& writer, kytestore::BlobH
 
 int main(int argc, char **argv) {
   if (argc != 4 || (std::string_view(argv[3]) != "sync" && std::string_view(argv[3]) != "async")) {
-    std::cerr << "Usage: blob_cpp RS_HOST:PORT NEW_BLOB_NAME sync|async\n";
+    std::cerr << "Usage: blob_cpp COORDINATOR_HOST:PORT NEW_BLOB_NAME sync|async\n";
     return 2;
   }
   kytestore::Sdk sdk;
@@ -251,9 +251,9 @@ Build and run against a cluster with at least one registered ChunkServer. Each w
 ```sh
 cmake -S . -B build -DCMAKE_PREFIX_PATH="$KYTESTORE_PREFIX"
 cmake --build build
-./build/blob_c "$KYTE_RS_ENDPOINT" examples/c-sync-001 sync
-./build/blob_c "$KYTE_RS_ENDPOINT" examples/c-async-001 async
-./build/blob_cpp "$KYTE_RS_ENDPOINT" examples/cpp-sync-001 sync
-./build/blob_cpp "$KYTE_RS_ENDPOINT" examples/cpp-async-001 async
-./build/random_read "$KYTE_RS_ENDPOINT" examples/cpp-async-001
+./build/blob_c "$KYTE_COORDINATOR_ENDPOINTS" examples/c-sync-001 sync
+./build/blob_c "$KYTE_COORDINATOR_ENDPOINTS" examples/c-async-001 async
+./build/blob_cpp "$KYTE_COORDINATOR_ENDPOINTS" examples/cpp-sync-001 sync
+./build/blob_cpp "$KYTE_COORDINATOR_ENDPOINTS" examples/cpp-async-001 async
+./build/random_read "$KYTE_COORDINATOR_ENDPOINTS" examples/cpp-async-001
 ```

@@ -5,7 +5,7 @@
 
 #include "common/system_util.h"
 
-namespace kyte::root::topology {
+namespace kyte::coordinator::topology {
 using kytestore::SystemUtil;
 bool ValidPlacement(uint16_t shards, uint8_t read_only, kytestore_shard_placement_t p) {
   if (read_only > 1 || !p.count || p.count > shards || !p.shard_ids) return false;
@@ -50,4 +50,4 @@ Result Request::Validate() const {
   return {};
 }
 
-}  // namespace kyte::root::topology
+}  // namespace kyte::coordinator::topology

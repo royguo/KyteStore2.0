@@ -12,7 +12,7 @@ class Fixture {
   static inline std::atomic<uint64_t> now{1'000'000};
   static uint64_t Clock() { return now.load(); }
   const std::vector<Endpoint> peers{{"127.0.0.1", 1}, {"127.0.0.1", 2}, {"127.0.0.1", 3}};
-  ControlEndpointPool pool{Service::Root, {}, Clock};
+  ControlEndpointPool pool{Service::Coordinator, {}, Clock};
 
   static AttemptResult Disconnect(bool submitted = false) {
     return AttemptResult::Transport({Code::kUnavailable, "lost connection"}, submitted);

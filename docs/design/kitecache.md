@@ -10,7 +10,7 @@
 | Which SDK can take the request? | Cached member roles, exclusive writers and explicit follower subscriptions | [Blob SDK peer routes](../../src/sdk/peer/routes.cc) and [KiteCache read routes](../../plugin/kitecache/src/shard/read_routes.cc) |
 | Which writer can publish the bucket? | A live MS parent lease with a matching owner, fence and bucket binding | [KiteCache ownership](../../plugin/kitecache/src/shard/ownership.cc) and [MS lease decisions](../../src/metaserver/lease/lease.cc) |
 
-A process registers one endpoint and a fixed, nonempty set of shards in the namespace's `kitecache` group. RS assigns one SDK ID. Registration is atomic across the entire list. KiteCache uses the [generic directory](plugin-runtime.md) for membership only. It keeps no bucket assignments in RS. The independent resource group API remains available to other plugins.
+A process registers one endpoint and a fixed, nonempty set of shards in the namespace's `kitecache` group. Coordinator assigns one SDK ID. Registration is atomic across the entire list. KiteCache uses the [generic directory](plugin-runtime.md) for membership only. It keeps no bucket assignments in Coordinator. The independent resource group API remains available to other plugins.
 
 With four shards, writer A on {0, 2} and writer B on {1}, bucket 7 belongs to shard 3. Until a writer starts on shard 3, writes to bucket 7 fail. A reader on {1, 3} can still open the last published head for bucket 7. A new writer requesting {2, 3} conflicts with A and reserves neither shard.
 
@@ -23,7 +23,7 @@ sequenceDiagram
     participant App as Application
     participant A as Origin SDK
     participant B as Selected peer
-    participant RS as RootServer
+    participant Coordinator
     App->>A: Get a nonlocal key
     A->>A: Select a destination from the installed plan
     alt No eligible destination
@@ -39,8 +39,8 @@ sequenceDiagram
             A-->>App: Return the result
         end
     end
-    A->>RS: Background refresh on its own schedule
-    RS-->>A: Membership snapshot for later calls
+    A->>Coordinator: Background refresh on its own schedule
+    Coordinator-->>A: Membership snapshot for later calls
 ```
 
 Each origin rotates nonlocal reads across the effective writer and covering followers. Its cursor is per logical shard and survives plan replacement. A follower with a usable local view reads locally. The optional fallback to the writer applies only to a locally originated read with an unavailable or busy view. A mutation always targets the effective writer. [The handler](../../plugin/kitecache/src/shard/forwarding.cc) never calls the router on an incoming request. [The codec](../../plugin/kitecache/src/shard/wire.cc) accepts exactly one hop.
@@ -51,13 +51,13 @@ A killed follower can remain selectable until membership expiry and propagation 
 
 The [controller](../../plugin/kitecache/src/shard/shard.cc) enumerates each configured stripe, starting at the shard ID and incrementing by `shard_count`. It acquires one named MS grant per shard, including shards without buckets. For one shard with one bucket the grant holds the head directly. Other configurations bind persistent bucket slots in batches of up to 1,024. The controller starts one renewal thread before opening local stores.
 
-Admission requires the complete set of grants and matching RS membership. A failed acquire or bind releases the acquired grants, closes the peer and returns an error. A transient file error during multi-bucket recovery can leave that bucket temporarily unavailable while its restoration retries. Closing the SDK drains work and attempts to publish healthy buckets before releasing grants and leaving RS. Each bucket publishes independently. A crash can lose private updates.
+Admission requires the complete set of grants and matching Coordinator membership. A failed acquire or bind releases the acquired grants, closes the peer and returns an error. A transient file error during multi-bucket recovery can leave that bucket temporarily unavailable while its restoration retries. Closing the SDK drains work and attempts to publish healthy buckets before releasing grants and leaving Coordinator. Each bucket publishes independently. A crash can lose private updates.
 
 | Event | Behavior |
 |---|---|
 | Renewal succeeds | All batches must succeed before the [writer deadline](../../plugin/kitecache/src/shard/ownership.h) advances. It starts at the first send of the round. A 9-second lease uses an 8-second local window and a 3-second renewal interval. |
 | Renewal fails transiently | Keep the previous deadline. Retry the round after at most 250 ms. Bound each RPC by the smaller of the renewal interval and the remaining window. |
-| A grant expires, MS rejects a fence, RS confirms the registration is gone, or publication has an uncertain outcome | Stop the entire writer. Reject local work and forwarding, stop MS and RS renewals, and retain local diagnostics. A delayed success cannot reactivate this instance. |
+| A grant expires, MS rejects a fence, Coordinator confirms the registration is gone, or publication has an uncertain outcome | Stop the entire writer. Reject local work and forwarding, stop MS and Coordinator renewals, and retain local diagnostics. A delayed success cannot reactivate this instance. |
 | One published input is permanently lost | The writer can rebuild that bucket under a valid grant. [Recovery](../guides/plugin-kitecache.md) keeps the other buckets available. |
 | The process exits or its membership expires | The registered set becomes vacant. Readers may continue using published heads. Replacement requires explicit initialization with the desired shards. |
 
@@ -67,7 +67,7 @@ The worker submits up to 256 distinct resource names per [MS heartbeat](plugin-r
 sequenceDiagram
     participant W as Writer SDK
     participant MS as MetaServer
-    participant RS as RootServer
+    participant Coordinator
     participant P as Other SDKs
     W->>MS: BatchRenewLeases for all assigned shards
     alt All grants renewed in time
@@ -76,17 +76,17 @@ sequenceDiagram
     else One fence rejected or old deadline reached
         W->>W: Close admission and stop all renewals
         W->>W: Log the cause and keep diagnostics available
-        RS->>RS: Expire the last registration
-        P->>RS: Refresh membership in the background
-        RS-->>P: No route to the old writer
+        Coordinator->>Coordinator: Expire the last registration
+        P->>Coordinator: Refresh membership in the background
+        Coordinator-->>P: No route to the old writer
     end
 ```
 
-The first observer of a terminal failure calls `PeerConnection::StopHeartbeat()` once. RS needs no knowledge of MS leases. Its last membership deadline and each MS lease can expire at different times. Old routes can still fail while snapshots refresh. An application can explicitly restart the writer after expiry, even if the previous process stays alive for diagnosis. An old instance never reacquires grants or promotes readers. See the [multi-batch unit test](../../plugin/kitecache/tests/ut/ownership_test.cc) and [restart scenarios](../../plugin/kitecache/tests/chaos/shard_chaos.py).
+The first observer of a terminal failure calls `PeerConnection::StopHeartbeat()` once. Coordinator needs no knowledge of MS leases. Its last membership deadline and each MS lease can expire at different times. Old routes can still fail while snapshots refresh. An application can explicitly restart the writer after expiry, even if the previous process stays alive for diagnosis. An old instance never reacquires grants or promotes readers. See the [multi-batch unit test](../../plugin/kitecache/tests/ut/ownership_test.cc) and [restart scenarios](../../plugin/kitecache/tests/chaos/shard_chaos.py).
 
 ## Follower visibility and diagnostics
 
-Before opening the descriptor or joining RS, a reader checks the total number of buckets in its selected shards against `follower.max_open_buckets` (default 64). [Plan::StripeSize](../../plugin/kitecache/src/shard/plan.cc) counts the fixed assignment, including empty buckets, without enumerating the global bucket range. An oversized request fails with `INVALID_ARGUMENT`. A reader never drops part of its assignment.
+Before opening the descriptor or joining Coordinator, a reader checks the total number of buckets in its selected shards against `follower.max_open_buckets` (default 64). [Plan::StripeSize](../../plugin/kitecache/src/shard/plan.cc) counts the fixed assignment, including empty buckets, without enumerating the global bucket range. An oversized request fails with `INVALID_ARGUMENT`. A reader never drops part of its assignment.
 
 The [follower](../../plugin/kitecache/src/follower/follower.cc) checks the heads of all assigned buckets in batches on the shard maintenance thread. An empty bucket needs no database. On the first publication, the reader restores CURRENT and MANIFEST in a private memory filesystem and opens the Data CF with [RocksDB OpenAsSecondary](../../plugin/kitecache/src/bucket/secondary.cc). The writer runs without a WAL. Only data in the published files is visible to readers.
 

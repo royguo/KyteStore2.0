@@ -4,7 +4,7 @@
 
 #include "common/system_util.h"
 
-namespace kyte::root::resources {
+namespace kyte::coordinator::resources {
 bool ValidName(std::string_view s, size_t max_bytes) {
   return s.size() <= max_bytes && std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 32 || c == 127; });
 }
@@ -45,4 +45,4 @@ std::string Request::EncodeChanges() const {
     body.append(std::to_string(c.resource)).append("\t").append(c.from).append("\t").append(c.to).append("\n");
   return body;
 }
-}  // namespace kyte::root::resources
+}  // namespace kyte::coordinator::resources

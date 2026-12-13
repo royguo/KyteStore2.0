@@ -27,9 +27,9 @@ Result TcpReplicaClient::Open(const ReplicaLocation& source, std::unique_ptr<Rep
   options.port = source.port;
   options.rdma_port = source.rdma_port;
   options.target = source.target;
-  if (root_) {
+  if (coordinator_) {
     options.resolve_target = ChunkServerMembership::ResolveTarget;
-    options.resolve_context = root_;
+    options.resolve_context = coordinator_;
   }
   kytestore::client::ChunkServerRoute route(options);
   uint64_t bound = 0;

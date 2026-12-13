@@ -9,7 +9,7 @@ Status Service::ReconcileDisk(const Call& call, const DiskSession& disk, bool& m
   if (auto s = ValidateCall(call); !s.ok()) return s;
   if (!disk.session_id || !disk.target.Valid()) return {KYTESTORE_INVALID_ARGUMENT, "invalid inventory target"};
   if (auto s = creation_.Load(store_, call); !s.ok()) return s;
-  root::ChunkServerEndpoint route;
+  coordinator::ChunkServerEndpoint route;
   if (auto s = ValidateDiskSession(call, disk, &route); !s.ok()) return s;
   const StoreKey key{Table::Inventory, 0, 0, disk.target.disk_id};
   const uint64_t period = uint64_t(options_.inventory_interval_seconds) * 1'000'000;
@@ -60,7 +60,7 @@ Status Service::ReconcileDisk(const Call& call, const DiskSession& disk, bool& m
   const v2::local::IoDeadline budget(call.timeout_us);
   Call attempt = call;
   s = ReadInventoryPage(attempt, disk, route, claim.cursor, ChunkInventoryPage::kMaxSlots, page);
-  const bool changed = s.code == KYTESTORE_CONFLICT;  // New CS directory incarnation or RS session.
+  const bool changed = s.code == KYTESTORE_CONFLICT;  // New CS directory incarnation or Coordinator session.
   std::vector<StoreKey> keys;
   std::vector<const InventoryUnit*> candidates;
   if (s.ok()) {

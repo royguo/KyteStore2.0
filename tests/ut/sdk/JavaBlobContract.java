@@ -95,7 +95,7 @@ public class JavaBlobContract {
         }
         Path config = Files.createTempFile("kytestore-java", ".yml");
         try {
-            Files.writeString(config, "rootserver-endpoints:\n  - \"127.0.0.1:1\"\n");
+            Files.writeString(config, "coordinator-endpoints:\n  - \"127.0.0.1:1\"\n");
             var client = BlobClient.fromFile(config);
             check(client.metrics().contains("# TYPE"));
             var invalid = client.unlinkByPrefix(BlobClient.DEFAULT_NAMESPACE_ID, BlobName.EMPTY);

@@ -1,6 +1,6 @@
 #pragma once
 
-namespace kyte::root {
+namespace kyte::coordinator {
 class Membership;
 }
 #include <sys/uio.h>
@@ -103,11 +103,11 @@ class ReplicaClient {
 };
 class TcpReplicaClient final : public ReplicaClient {
  public:
-  explicit TcpReplicaClient(root::Membership* root = nullptr) : root_(root) {}
+  explicit TcpReplicaClient(coordinator::Membership* coordinator = nullptr) : coordinator_(coordinator) {}
   Result Open(const ReplicaLocation&, std::unique_ptr<ReplicaReader>&, IoDeadline) override;
 
  private:
-  root::Membership* root_;
+  coordinator::Membership* coordinator_;
 };
 
 }  // namespace kyte::v2::local

@@ -6,13 +6,13 @@
 
 namespace kytestore::blob {
 struct BlobRuntime : std::enable_shared_from_this<BlobRuntime> {
-  BlobRuntime(std::vector<ChunkServerEndpoint> roots, const kytestore_blob_sdk_options_t& options,
+  BlobRuntime(std::vector<ChunkServerEndpoint> coordinators, const kytestore_blob_sdk_options_t& options,
               kytestore_blob_io_options_t io = {}, TransportProtocol transport_protocol = TransportProtocol::kTCP,
               kytestore_rdma_params_t rdma = {})
       : memory(options.max_memory_bytes ? options.max_memory_bytes : KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES),
         base(memory),
         directory(
-            memory, std::move(roots),
+            memory, std::move(coordinators),
             options.request_timeout_ms ? options.request_timeout_ms : uint32_t{KYTESTORE_BLOB_DEFAULT_TIMEOUT_MS}),
         read_timeout_ms(io.read_timeout_ms ? io.read_timeout_ms : uint32_t{KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS}),
         write_timeout_ms(io.write_timeout_ms ? io.write_timeout_ms : uint32_t{KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS}),
@@ -29,7 +29,7 @@ struct BlobRuntime : std::enable_shared_from_this<BlobRuntime> {
               options.max_inflight_rpcs ? options.max_inflight_rpcs : uint32_t{KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS},
               io.connections_per_disk, transport_protocol, rdma),
         sessions(directory, memory) {
-    base.Grow(sizeof(BlobRuntime) + 1024 + 8 * options.rootserver_endpoints.size);
+    base.Grow(sizeof(BlobRuntime) + 1024 + 8 * options.coordinator_endpoints.size);
   }
   Status UnlinkByPrefix(uint16_t ns, std::string_view prefix, const kytestore_blob_unlink_options_t& options,
                         kytestore_blob_unlink_result_t& result);
@@ -39,7 +39,7 @@ struct BlobRuntime : std::enable_shared_from_this<BlobRuntime> {
   memory::InstanceBudget memory;             // Budget shared by all handles of this SDK.
   memory::InstanceBudget::Lease base;        // Base memory charged to the runtime.
   BlobMetrics metrics;                       // SDK-local counters.
-  BlobDirectory directory;                   // RootServer discovery and MS calls.
+  BlobDirectory directory;                   // Coordinator discovery and MS calls.
   const uint32_t read_timeout_ms;            // Default end-to-end budget per read.
   const uint32_t write_timeout_ms;           // Default send budget per append.
   const uint32_t max_ec_append_batch_bytes;  // Logical byte ceiling across complete stripes per dispatch.

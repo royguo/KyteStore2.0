@@ -16,8 +16,8 @@ def verify(condition, message):
 
 
 class Client:
-    def __init__(self, binary, rs, directory, mode, log, *, namespace=(), expect_busy=False):
-        self.proc = subprocess.Popen([binary, *namespace, rs, directory, mode, str(log)], stdin=subprocess.PIPE,
+    def __init__(self, binary, coordinator, directory, mode, log, *, namespace=(), expect_busy=False):
+        self.proc = subprocess.Popen([binary, *namespace, coordinator, directory, mode, str(log)], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, text=True, bufsize=1)
         try:
             initial = self.line()
@@ -56,26 +56,26 @@ class Client:
         self.proc.wait(15)
 
 
-def run(build, rs, logs, tools):
+def run(build, coordinator, logs, tools):
     directory = "test/rocksdb-" + uuid.uuid4().hex
     print(f"Database {directory}", flush=True)
     runtime = os.environ.copy()
     if tools != build:
         runtime.pop("LD_LIBRARY_PATH", None)
-    subprocess.run([build / "kyte-rocksdb-secondary-test", rs, directory + "/wal-timeout", logs / "wal-timeout"],
+    subprocess.run([build / "kyte-rocksdb-secondary-test", coordinator, directory + "/wal-timeout", logs / "wal-timeout"],
                    check=True, timeout=90)
     print("PASS Secondary WAL timeout retry, reader isolation and recovery after Flush", flush=True)
     fixture = logs / "local-table"
     subprocess.run([tools / "db_bench", f"--db={fixture}", "--benchmarks=fillseq,flush", "--num=16",
                     "--compression_type=none"], env=runtime, check=True, timeout=60, stdout=subprocess.DEVNULL)
     file_directory = directory + "/file-contract"
-    subprocess.run([build / "kyte-rocksdb-namespace-test", rs, file_directory, fixture],
+    subprocess.run([build / "kyte-rocksdb-namespace-test", coordinator, file_directory, fixture],
                    check=True, timeout=90)
     published = next(fixture.glob("*.sst")).name
-    healthy = subprocess.check_output([tools / "kyte-rocksdb-admin", rs, file_directory + "/healthy", "inspect",
+    healthy = subprocess.check_output([tools / "kyte-rocksdb-admin", coordinator, file_directory + "/healthy", "inspect",
                                        "sst_dump"], env=runtime, text=True, timeout=60)
     verify(f"/db/{published} OK" in healthy and "99999999.sst" not in healthy, "verified an unpublished SST")
-    damaged = subprocess.run([tools / "kyte-rocksdb-admin", rs, file_directory + "/damaged", "inspect", "sst_dump"],
+    damaged = subprocess.run([tools / "kyte-rocksdb-admin", coordinator, file_directory + "/damaged", "inspect", "sst_dump"],
                              env=runtime, capture_output=True, text=True, timeout=60)
     verify(damaged.returncode == 1 and published in damaged.stderr
            and "checksum" in damaged.stderr.lower(), f"missed a damaged SST: {damaged.stdout} {damaged.stderr}")
@@ -86,12 +86,12 @@ def run(build, rs, logs, tools):
     clients = []
     def start(mode, label, *, scope=namespace, **kwargs):
         name = "/" + directory + "/" if mode == "secondary" else directory
-        c = Client(build / "kyte-rocksdb-test", rs, name, mode, logs / label, namespace=scope, **kwargs)
+        c = Client(build / "kyte-rocksdb-test", coordinator, name, mode, logs / label, namespace=scope, **kwargs)
         clients.append(c)
         return c
 
     def admin(*args, scope=namespace, ok=True):
-        p = subprocess.run([tools / "kyte-rocksdb-admin", *scope, rs, directory, *args], env=runtime, text=True,
+        p = subprocess.run([tools / "kyte-rocksdb-admin", *scope, coordinator, directory, *args], env=runtime, text=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
         verify((p.returncode == 0) == ok, f"admin {args}: {p.stdout} {p.stderr}")
         return dict(line.split() for line in p.stdout.splitlines()) if args == ("owners",) else p.stdout
@@ -142,7 +142,7 @@ def run(build, rs, logs, tools):
         verify("readseq" in bench and " 8 operations;" in bench, f"remote benchmark did not read eight keys: {bench}")
         for workload in ("readreverse", "readrandom"):
             verify(" 8 operations;" in admin("inspect", "db_bench", workload, "8"), f"{workload} did not execute")
-        with subprocess.Popen([tools / "kyte-rocksdb-admin", *namespace, rs, directory, "inspect", "db_bench", "readrandom",
+        with subprocess.Popen([tools / "kyte-rocksdb-admin", *namespace, coordinator, directory, "inspect", "db_bench", "readrandom",
                                "99999999"], env=runtime, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               start_new_session=True) as running:
             try:
@@ -207,8 +207,8 @@ def run(build, rs, logs, tools):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
-    parser.add_argument("--rs", required=True, help="test cluster RootServer RPC seeds")
+    parser.add_argument("--coordinator", required=True, help="test cluster Coordinator RPC seeds")
     parser.add_argument("--tools-dir", type=Path, help="operator binaries from an extracted distribution")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="rocksdb-integration-") as tmp:
-        run(args.build_dir.resolve(), args.rs, Path(tmp), (args.tools_dir or args.build_dir).resolve())
+        run(args.build_dir.resolve(), args.coordinator, Path(tmp), (args.tools_dir or args.build_dir).resolve())

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests/ut/integration"))
 from postgres_fixture import private_database, sql
-from run_rootserver import TEST_CLUSTER_ID, Report, expect, running
+from run_coordinator import TEST_CLUSTER_ID, Report, expect, running
 from temporary_postgres import TemporaryPostgres
 
 
@@ -141,9 +141,9 @@ def register_storage_nodes(port, nodes):
 
 
 def run_trial(build, env, options, pg_pid):
-    root = build / "kytestore_rootserver"
-    subprocess.run([root, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}"], env=env, check=True)
-    with patch.dict(os.environ, env), running(root) as port, ExitStack() as fixtures:
+    coordinator = build / "kytestore_coordinator"
+    subprocess.run([coordinator, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}"], env=env, check=True)
+    with patch.dict(os.environ, env), running(coordinator) as port, ExitStack() as fixtures:
         register_storage_nodes(port, options.storage_nodes)
         command = [build / "metaserver_node_bench", f"127.0.0.1:{port}", options.workload,
                    str(options.clients), str(options.blobs), str(options.stripe_kib)]
@@ -153,7 +153,7 @@ def run_trial(build, env, options, pg_pid):
             command.append(str(options.group_window))
         if options.expected_mib is not None:
             command.append(str(options.expected_mib))
-        # Vary only the MS. The independently started RS retains its normal database pool.
+        # Vary only the MS. The independently started Coordinator retains its normal database pool.
         benchmark_env = env.copy()
         if options.workload.startswith("reclaim-"):
             benchmark_env.update(KYTE_BENCH_RECLAIM_BLOBS=str(options.reclaim_blobs),
@@ -187,7 +187,7 @@ def run_trial(build, env, options, pg_pid):
         if options.arrival_blobs_per_second is not None:
             benchmark_env["KYTE_BENCH_BLOB_ARRIVALS_PER_SECOND"] = str(options.arrival_blobs_per_second)
         benchmark_env["KYTE_BENCH_DISK_DELAY_US"] = str(options.disk_delay_us)
-        # This private primary also serves the RS. Capture the entire trial including MS startup and verification.
+        # This private primary also serves the Coordinator. Capture the entire trial including MS startup and verification.
         wal_position = "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')"
         wal_before = int(sql(env, wal_position))
         with launch_affinity(options.ms_cpus):

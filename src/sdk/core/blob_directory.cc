@@ -36,11 +36,12 @@ Result BlobDirectory::Refresh(SnapshotPtr& view, control::RetryBudget& budget, b
   Result result;
   try {
     fresh->charge = Lease(memory_);
-    result = roots_.Discover(fresh->directory, budget);
+    result = coordinators_.Discover(fresh->directory, budget);
     if (result.ok()) {
       for (const auto& endpoint : fresh->directory.metaservers)
         fresh->charge.Grow(3 * (sizeof(endpoint) + endpoint.ip.capacity() + 64));
-      fresh->expires_us = SystemUtil::MonotonicMicros() + kyte::root::LeasePolicy::kDefaultIntervalSeconds * 1000000;
+      fresh->expires_us =
+          SystemUtil::MonotonicMicros() + kyte::coordinator::LeasePolicy::kDefaultIntervalSeconds * 1000000;
       metas_.ReplaceEndpoints(fresh->directory.metaservers);
     }
   } catch (const std::bad_alloc&) {
@@ -91,8 +92,9 @@ Result BlobDirectory::EnsureIssuer(uint64_t scope, const control::Deadline& dead
 }
 void BlobDirectory::PrimeOperationIds() {
   BlobControlExecutor::Call([&] {
-    auto budget = metas_.Budget(
-        BlobDeadline::Current().Capped(std::min(timeout_us_, kyte::root::LeasePolicy::kRpcTimeoutUs)).Remaining());
+    auto budget = metas_.Budget(BlobDeadline::Current()
+                                    .Capped(std::min(timeout_us_, kyte::coordinator::LeasePolicy::kRpcTimeoutUs))
+                                    .Remaining());
     SnapshotPtr view;
     auto status = Discover(view, budget);
     return status.ok() ? EnsureIssuer(view->directory.cluster_id, budget.deadline) : status;
@@ -161,7 +163,7 @@ Result BlobDirectory::Catalog(CatalogWire::Op op, BlobCreateOptions blob, BlobId
   auto result = metas_.Call(
       budget, mutation ? control::Replay::IdempotentMutation : control::Replay::ReadOnly,
       [&](const ChunkServerEndpoint& endpoint, const control::Deadline& limit) -> control::AttemptResult {
-        const auto deadline = limit.Capped(kyte::root::LeasePolicy::kRpcTimeoutUs);
+        const auto deadline = limit.Capped(kyte::coordinator::LeasePolicy::kRpcTimeoutUs);
         if (resolve_before_replay) {
           auto resolved = send(CatalogWire::Op::ResolveCreate, endpoint, deadline);
           if (resolved.status.code != Code::kNotFound || resolved.source != control::AttemptSource::Reply)
@@ -233,7 +235,7 @@ Status BlobDirectory::Exchange(Wire::Op op, BlobId blob, kyte::meta::OperationId
     return metas_.Call(
         budget, mutation ? control::Replay::IdempotentMutation : control::Replay::ReadOnly,
         [&](const ChunkServerEndpoint& endpoint, const control::Deadline& limit) -> control::AttemptResult {
-          auto deadline = map ? limit : limit.Capped(kyte::root::LeasePolicy::kRpcTimeoutUs);
+          auto deadline = map ? limit : limit.Capped(kyte::coordinator::LeasePolicy::kRpcTimeoutUs);
           h.timeout_us = deadline.Remaining();
           if (!h.timeout_us)
             return {{Code::kDeadlineExceeded, "metadata attempt expired"}, control::AttemptSource::Local};

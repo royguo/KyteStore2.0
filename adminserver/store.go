@@ -31,7 +31,7 @@ func catalogError(action string, err error) error {
 
 var errClusterMismatch = errors.New("admin database is bound to another cluster")
 
-// The console owns one last-complete catalog and never reads the RS/MS business tables.
+// The console owns one last-complete catalog and never reads the Coordinator/MS business tables.
 type Store struct {
 	db *sql.DB // Small connection pool to the operator-configured admin database.
 }

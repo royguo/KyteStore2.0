@@ -162,8 +162,8 @@ def exercise_forwarding(start, new_namespace, cluster):
           flush=True)
 
     # Cached foreground routing and ownership checks work in the valid lease window.
-    rs, ms = cluster.live["rs"], cluster.live["ms"]
-    pause(rs)
+    coordinator, ms = cluster.live["coordinator"], cluster.live["ms"]
+    pause(coordinator)
     try:
         pause(ms)
         try:
@@ -172,7 +172,7 @@ def exercise_forwarding(start, new_namespace, cluster):
         finally:
             ms.send_signal(signal.SIGCONT)
     finally:
-        rs.send_signal(signal.SIGCONT)
+        coordinator.send_signal(signal.SIGCONT)
     reader = member(ns, role="follower", ids=[1])
     read(reader, x, 48)
     for command in (f"put {x} 86", f"del {x}", f"touch {x} 500"):
@@ -182,7 +182,7 @@ def exercise_forwarding(start, new_namespace, cluster):
     assert a.ask(f"get {x}") == ("get", 0, 48)
     reader.close()
     time.sleep(0.5)
-    print("PASS hot writer traffic with RS and MS paused and owner rejection of a reader mutation", flush=True)
+    print("PASS hot writer traffic with Coordinator and MS paused and owner rejection of a reader mutation", flush=True)
 
     # Both bytes after the key NUL and zero-length values must survive forwarding.
     count = calls(a)

@@ -209,7 +209,7 @@ void IdAllocatorContract() {
   assert(options.Valid());
   options.id_low_watermark = 2;
   ReservationGate gate(f.store);
-  Service service(f.call.cluster_id, gate, f.root, f.chunks, options);
+  Service service(f.call.cluster_id, gate, f.coordinator, f.chunks, options);
   const auto create = [&](Service& ms, Mutation m, const std::string& name, BlobId& out) {
     return ms.CreateBlob(m, {4096, ReplicaType::Replica, name, {}, 1}, out);
   };
@@ -255,7 +255,7 @@ void IdAllocatorContract() {
   gate.Allow(UINT32_MAX);
   assert(pending.get() == 13);
   assert(service.WorkMetricsText().find("id_refills_total{kind=\"blob\",outcome=\"failed\"} 2") != std::string::npos);
-  Service peer(f.call.cluster_id, gate, f.root, f.chunks, options);
+  Service peer(f.call.cluster_id, gate, f.coordinator, f.chunks, options);
   assert(create(peer, f.Mut(), "peer", id).ok() && (id.low & kMaxBlobSequence) == 19);
   assert(create(service, f.Mut(), "older-range", id).ok() && (id.low & kMaxBlobSequence) == 14);
   service.StopIdAllocator();
@@ -263,7 +263,7 @@ void IdAllocatorContract() {
   // A cold burst shares one in-flight reservation. Stop wakes every waiter before waiting for the store to return.
   ReservationGate stopped(f.store);
   stopped.Allow(0);
-  Service stopping(f.call.cluster_id, stopped, f.root, f.chunks, options);
+  Service stopping(f.call.cluster_id, stopped, f.coordinator, f.chunks, options);
   std::vector<std::future<Status>> callers;
   for (unsigned i = 0; i < 8; ++i) {
     callers.push_back(std::async(std::launch::async, [&, i, m = f.Mut()] {
@@ -282,7 +282,7 @@ void IdAllocatorContract() {
   auto c = end.call;
   IdRange padding;
   assert(end.store.ReserveIds(c, IdKind::Blob, kMaxBlobSequence - 1, padding).ok());
-  Service last(c.cluster_id, end.store, end.root, end.chunks, options);
+  Service last(c.cluster_id, end.store, end.coordinator, end.chunks, options);
   first.call = c;
   assert(create(last, first, "last", id).ok() && (id.low & kMaxBlobSequence) == kMaxBlobSequence);
   auto beyond = first;

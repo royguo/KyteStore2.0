@@ -6,7 +6,7 @@
 namespace kytestore::tests::physical_disk_contract {
 using namespace kyte::meta;
 // A private tagged unit has to prove ownership before maintenance can bind or delete its UID.
-void Run(ChunkControl& control, const kyte::root::LiveDisk& member) {
+void Run(ChunkControl& control, const kyte::coordinator::LiveDisk& member) {
   const Call call{7, 3'000'000};
   const ChunkServerTarget target{member.node_id, member.disk_id};
   ChunkSdkOptions opts;

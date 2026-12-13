@@ -5,10 +5,10 @@
 #include <functional>
 #include <mutex>
 
+#include "coordinator/membership.h"
 #include "kytestore/cpp/sdk.h"
 #include "protocol/control_listener.h"
 #include "protocol/meta_io.h"
-#include "rootserver/membership.h"
 
 namespace kytestore::tests::blob_peer {
 enum class Fault {
@@ -78,13 +78,13 @@ class BlobPeers {
     alternate_reply_ = alternate;
     reply_offset_ = offset;
   }
-  std::string RootAddress() const { return "127.0.0.1:" + std::to_string(root_.port()); }
-  // Direct the mock read map to an external single-replica CS and independently control RS enumeration.
-  void SetReadDisk(kyte::root::LiveDisk disk, uint64_t uid) {
+  std::string CoordinatorAddress() const { return "127.0.0.1:" + std::to_string(coordinator_.port()); }
+  // Direct the mock read map to an external single-replica CS and independently control Coordinator enumeration.
+  void SetReadDisk(kyte::coordinator::LiveDisk disk, uint64_t uid) {
     std::lock_guard lock(routes_mutex_);
     read_disk_.emplace(std::move(disk), uid);
   }
-  void SetDiskListing(std::vector<kyte::root::LiveDisk> disks) {
+  void SetDiskListing(std::vector<kyte::coordinator::LiveDisk> disks) {
     std::lock_guard lock(routes_mutex_);
     listing_ = std::move(disks);
   }
@@ -93,7 +93,7 @@ class BlobPeers {
   unsigned RemovalCalls() const { return removals_.load(); }
   unsigned AppendCalls(size_t disk) const { return append_calls_.at(disk).load(); }
   unsigned MetaRequests() const { return meta_requests_.load(); }
-  unsigned RootRequests() const { return root_requests_.load(); }
+  unsigned CoordinatorRequests() const { return coordinator_requests_.load(); }
   unsigned ReadMapRequests() const { return map_reads_.load(); }
   void Recover() { enabled_ = false; }
   static constexpr BlobId kId{7, (uint64_t{KYTESTORE_DEFAULT_NAMESPACE_ID} << KYTESTORE_BLOB_SEQUENCE_BITS) | 41};
@@ -111,9 +111,9 @@ class BlobPeers {
   void NamespaceReply(int, const Header&, std::string_view, const Deadline&);
   void WriterReply(int, const Header&, std::string_view, const Deadline&);
   void Disk(int, size_t);
-  const BlobId blob_id_;                    // Fixture Blob in the selected business catalog.
-  std::atomic<unsigned> meta_requests_{0};  // All received MS frames, including failed attempts.
-  std::atomic<unsigned> root_requests_{0};  // RS discovery and disk resolution calls.
+  const BlobId blob_id_;                           // Fixture Blob in the selected business catalog.
+  std::atomic<unsigned> meta_requests_{0};         // All received MS frames, including failed attempts.
+  std::atomic<unsigned> coordinator_requests_{0};  // Coordinator discovery and disk resolution calls.
   const Acknowledge acknowledge_;
   const std::optional<CodedImage> image_;
   const std::optional<PrivateGroups> groups_;
@@ -147,8 +147,8 @@ class BlobPeers {
   std::atomic<unsigned> issued_{0}, catalog_creates_{0}, receipt_queries_{0};
   std::mutex observation_mutex_;
   std::mutex routes_mutex_;
-  std::vector<kyte::root::LiveDisk> listing_;
-  std::optional<std::pair<kyte::root::LiveDisk, uint64_t>> read_disk_;
+  std::vector<kyte::coordinator::LiveDisk> listing_;
+  std::optional<std::pair<kyte::coordinator::LiveDisk, uint64_t>> read_disk_;
   std::vector<kyte::meta::OperationId> catalog_ids_;
   bool created_ = false;
   kyte::protocol::MetaIoWire::Op removal_op_ = kyte::protocol::MetaIoWire::Op::DeleteBlob;
@@ -156,6 +156,6 @@ class BlobPeers {
   std::atomic<unsigned> removals_{0};
   std::pair<uint64_t, uint64_t> operation_{};
   std::vector<kyte::protocol::ControlListener> disks_;
-  kyte::protocol::ControlListener meta_, root_;
+  kyte::protocol::ControlListener meta_, coordinator_;
 };
 }  // namespace kytestore::tests::blob_peer

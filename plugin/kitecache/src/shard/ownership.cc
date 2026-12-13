@@ -100,7 +100,7 @@ void Ownership::Expire() const {
 }
 
 void Ownership::Fail(uint16_t shard, const char* reason, const Status& status, const char* step) const noexcept {
-  // Any thread may notice loss first. Stop admission before withdrawing the RS heartbeat.
+  // Any thread may notice loss first. Stop admission before withdrawing the Coordinator heartbeat.
   // Do not join peer workers here: this can run inside an incoming request or under a bucket lock.
   {
     std::lock_guard lock(mutex_);

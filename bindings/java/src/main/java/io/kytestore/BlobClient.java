@@ -155,13 +155,13 @@ public final class BlobClient implements AutoCloseable {
     private long peer;
 
     private BlobClient() {}
-    public static BlobClient connect(String rootServerEndpoints) {
-        return connect(rootServerEndpoints, Options.DEFAULT);
+    public static BlobClient connect(String coordinatorEndpoints) {
+        return connect(coordinatorEndpoints, Options.DEFAULT);
     }
-    public static BlobClient connect(String rootServerEndpoints, Options options) {
+    public static BlobClient connect(String coordinatorEndpoints, Options options) {
         var client = new BlobClient();
         var cache = options.chunkCache;
-        client.peer = Native.connectWithOptions(rootServerEndpoints.getBytes(StandardCharsets.UTF_8), options.requestTimeoutMs,
+        client.peer = Native.connectWithOptions(coordinatorEndpoints.getBytes(StandardCharsets.UTF_8), options.requestTimeoutMs,
                 options.readSourceTimeoutMs, options.readSourceCooldownMs, options.maxMemoryBytes, options.ioThreads,
                 options.maxInflightRpcs, options.readTimeoutMs, options.writeTimeoutMs, options.connectionsPerDisk,
                 options.maxEcAppendBatchBytes, options.transportProtocol.code, options.rdmaMaxSge, options.rdmaDirectDepth,

@@ -1,4 +1,4 @@
-"""Exercise Java and JNI against real RS, MS and CS processes in a private PostgreSQL database."""
+"""Exercise Java and JNI against real Coordinator, MS and CS processes in a private PostgreSQL database."""
 from pathlib import Path
 import subprocess
 import sys

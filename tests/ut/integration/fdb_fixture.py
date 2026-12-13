@@ -12,7 +12,7 @@ from metastore_ms_compare import fdb_server
 
 @contextmanager
 def private_database(scratch, server, cli):
-    """Start an isolated native backend for unmodified RS and MS executables."""
+    """Start an isolated native backend for unmodified Coordinator and MS executables."""
     with fdb_server(scratch, server, cli) as (env, _):
         yield dict(env, KYTE_METASTORE_BACKEND="fdb", KYTE_FDB_CLUSTER_FILE=env["KYTE_BENCH_FDB_CLUSTER_FILE"])
 

@@ -40,7 +40,7 @@ export function showSummary(view) {
     ["Nodes", number(counts.nodes), "/?page=topology"],
     ["CS leases", leases(roles.cs), "/?page=topology&view=disks"],
     ["Physical *", ratio(roles.cs.used_bytes, roles.cs.usable_bytes), "/?page=metrics&board=disks"],
-    ["MS", leases(roles.ms), "/?page=ms"], ["RS", leases(roles.rs), "/?page=rs"],
+    ["MS", leases(roles.ms), "/?page=ms"], ["Coordinator", leases(roles.coordinator), "/?page=coordinator"],
     [live ? "Directory" : "Saved", catalog.cluster ? clock(catalog.at) : "—", "/"],
   ];
   by("summary").replaceChildren(...fields.map(([title, value, href]) => {

@@ -33,7 +33,7 @@ class Callback final : public BlobCompletion {
 };
 
 static BlobHandle Open(Sdk& sdk, BlobPeers& peers, BlobOpenMode mode) {
-  const auto address = peers.RootAddress();
+  const auto address = peers.CoordinatorAddress();
   SdkOptions options{address};
   options.request_timeout_ms = 2000;
   // Map refresh and quorum recovery must finish on instrumented builds before checking their exact outcome.
@@ -298,7 +298,7 @@ static void InstanceBudgetIsolation() {
   const std::string payload(8192, 'i');
   BlobPeers peers(Fault::Healthy, payload);
   Sdk small, other;
-  const auto address = peers.RootAddress();
+  const auto address = peers.CoordinatorAddress();
   SdkOptions options{address};
   options.max_memory_bytes = 256U << 10;
   assert(small.Initialize(options).ok());
@@ -427,7 +427,7 @@ static void ReplicaBindingFailures() {
         // The new UIDs on both disks are independent of the old CRC error and timeout.
         assert(s.ok() && count == 1 && byte == (image[0] ^ 0x55));
       } else {
-        // The missing RS entry says nothing about the bytes on the first disk.
+        // The missing Coordinator entry says nothing about the bytes on the first disk.
         assert(peers.Hits() && peers.ReadSlots() == 2 && !count);
         assert(s.code == KYTESTORE_UNAVAILABLE && s.cause_code == KYTESTORE_UNAVAILABLE);
       }
@@ -440,22 +440,22 @@ static void DiskFaultIsolation() {
   const std::string bytes(8192, 'd');
   {
     blob_peer::DiskContract peers(Fault::DiskRetryStorm, bytes);
-    const auto address = peers.RootAddress();
+    const auto address = peers.CoordinatorAddress();
     Sdk sdk;
     SdkOptions options{address, 2000, 500, peers.CooldownMs()};
     assert(sdk.Initialize(options).ok());
     peers.DiskRetryStorm(sdk);
   }
   blob_peer::DiskContract slow(Fault::SlowDisk, bytes);
-  slow.SlowDiskTrial(slow.RootAddress(), 2);
-  slow.SlowDiskTrial(slow.RootAddress(), 1);
+  slow.SlowDiskTrial(slow.CoordinatorAddress(), 2);
+  slow.SlowDiskTrial(slow.CoordinatorAddress(), 1);
 }
 static void StartupIssuersAndCreateReplay() {
   const BlobCreateOptions spec{65536, ReplicaType::Replica, "create-replay", {}, 2};
   for (const auto fault : {Fault::Healthy, Fault::CreateReply, Fault::CreateBeforeCommit, Fault::NameCollision,
                            Fault::CreateAndReceiptUnavailable, Fault::IssuerReplyLost, Fault::UnknownCreateCommit}) {
     BlobPeers peers(fault, "data");
-    const auto address = peers.RootAddress();
+    const auto address = peers.CoordinatorAddress();
     Sdk sdk, peer;
     SdkOptions options{address, 1500};
     assert(sdk.Initialize(options).ok() && peers.Issuers() == (fault == Fault::IssuerReplyLost ? 2 : 1));
@@ -506,10 +506,10 @@ static void CatalogIdentity() {
   for (const uint16_t ns : {uint16_t{KYTESTORE_DEFAULT_NAMESPACE_ID}, uint16_t{42}}) {
     BlobPeers peers(Fault::Healthy, bytes, {}, {}, {}, ns);
     Sdk sdk;
-    const auto roots = peers.RootAddress();
-    assert(sdk.Initialize({roots}).ok());
+    const auto coordinators = peers.CoordinatorAddress();
+    assert(sdk.Initialize({coordinators}).ok());
     const auto startup = peers.MetaRequests();
-    assert(startup == 1 && peers.Issuers() == 1 && peers.RootRequests() == 1);
+    assert(startup == 1 && peers.Issuers() == 1 && peers.CoordinatorRequests() == 1);
     BlobId id{};
     assert(sdk.LookupBlobId("seeded", id, ns).code == KYTESTORE_NOT_FOUND && !id.low);
     assert(sdk.CreateBlob({65536, ReplicaType::Replica, "seeded", {}, 2, 0, ns}, id).ok());
@@ -517,14 +517,14 @@ static void CatalogIdentity() {
     assert(id.high == BlobPeers::kId.high && kytestore_blob_namespace_id(id) == ns);
     assert(sdk.LookupBlobId("seeded", id, ns).ok() && id.low == created.low);
     assert(sdk.LookupBlobId("seeded", id, 8).code == KYTESTORE_NAMESPACE_NOT_FOUND && !id.low);
-    assert(peers.MetaRequests() == startup + 4 && peers.RootRequests() == 1);
+    assert(peers.MetaRequests() == startup + 4 && peers.CoordinatorRequests() == 1);
     BlobHandle reader;
     assert(sdk.OpenBlob(created, BlobOpenMode::ReadOnly, reader).ok());
     assert(peers.MetaRequests() == startup + 5 && peers.ReadMapRequests() == 1);
     char byte{};
     size_t got = 0;
     for (size_t i = 0; i < 64; ++i) assert(reader.PRead(i, &byte, 1, got).ok() && got == 1 && byte == 'k');
-    assert(peers.MetaRequests() == startup + 5 && peers.RootRequests() == 1);
+    assert(peers.MetaRequests() == startup + 5 && peers.CoordinatorRequests() == 1);
     assert(reader.Close().ok());
   }
 }
@@ -532,8 +532,8 @@ static void MixedNamespacePage() {
   constexpr uint16_t tenant = 42;
   BlobPeers peers(Fault::NamePage, {}, {}, {}, {}, tenant);
   Sdk sdk;
-  const auto roots = peers.RootAddress();
-  assert(sdk.Initialize({roots}).ok());
+  const auto coordinators = peers.CoordinatorAddress();
+  assert(sdk.Initialize({coordinators}).ok());
   BlobListPage page{{{"stale", BlobPeers::kId}}, true};
   assert(sdk.ListBlobs({}, {}, 2, page, tenant).code == KYTESTORE_PROTOCOL_ERROR);
   assert(page.entries.empty() && !page.has_more && peers.Hits() == 1);
@@ -570,9 +570,9 @@ static void PrefixUnlinkDeadline() {
   BlobPeers peers(Fault::NamePage, {}, {}, {}, {}, tenant);
   peers.Recover();
   Sdk sdk;
-  const auto roots = peers.RootAddress();
+  const auto coordinators = peers.CoordinatorAddress();
   constexpr uint32_t timeout_ms = 250;
-  assert(sdk.Initialize({roots, timeout_ms}).ok());
+  assert(sdk.Initialize({coordinators, timeout_ms}).ok());
   UnlinkOptions options;
   options.page_size = 2;
   bool admitted = false;
@@ -591,8 +591,8 @@ static void PrefixUnlinkRace() {
   constexpr uint16_t tenant = 42;
   BlobPeers peers(Fault::UnlinkRace, {}, {}, {}, {}, tenant);
   Sdk sdk;
-  const auto roots = peers.RootAddress();
-  assert(sdk.Initialize({roots}).ok());
+  const auto coordinators = peers.CoordinatorAddress();
+  assert(sdk.Initialize({coordinators}).ok());
   UnlinkOptions options;
   options.page_size = 4;
   options.concurrency = 2;
@@ -639,7 +639,7 @@ int Entry(int, char**) {
   for (auto fault : {Fault::PendingRemoval, Fault::NamePage}) {
     BlobPeers peers(fault, "payload");
     Sdk sdk;
-    const auto address = peers.RootAddress();
+    const auto address = peers.CoordinatorAddress();
     SdkOptions options{address, 300};
     assert(sdk.Initialize(options).ok());
     if (fault == Fault::PendingRemoval)

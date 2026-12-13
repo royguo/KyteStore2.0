@@ -6,29 +6,29 @@ build="$root/build"
 output="$root/output"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-4}
 sdk=
-rs=
+coordinator=
 package=true
 
 usage() {
     cat <<'USAGE'
 Usage: ./build.sh --sdk SDK_PREFIX [--build-dir DIR] [--output DIR] [--jobs N]
-                  [--rs TEST_CLUSTER_SEEDS] [--build-only]
+                  [--coordinator TEST_CLUSTER_SEEDS] [--build-only]
 The default builds, tests and packages a relocatable KyteStore SDK distribution with RocksDB.
---build-only also accepts a host-linked SDK installation. --rs runs the live multi-process suite.
+--build-only also accepts a host-linked SDK installation. --coordinator runs the live multi-process suite.
 USAGE
 }
 while (($#)); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --build-only) package=false; shift ;;
-        --sdk|--build-dir|--output|--jobs|--rs)
+        --sdk|--build-dir|--output|--jobs|--coordinator)
             (($# >= 2)) || { usage >&2; exit 2; }
             case "$1" in
                 --sdk) sdk=$2 ;;
                 --build-dir) build=$2 ;;
                 --output) output=$2 ;;
                 --jobs) jobs=$2 ;;
-                --rs) rs=$2 ;;
+                --coordinator) coordinator=$2 ;;
             esac
             shift 2 ;;
         *) usage >&2; exit 2 ;;
@@ -65,8 +65,8 @@ cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING
 cmake --build "$build" --parallel "$jobs"
 ctest --test-dir "$build" --output-on-failure --no-tests=error
 live=()
-if [[ -n "$rs" ]]; then
-    live=(--build-dir "$build" --rs "$rs")
+if [[ -n "$coordinator" ]]; then
+    live=(--build-dir "$build" --coordinator "$coordinator")
     if ! "$package"; then python3 "$root/tests/integration.py" "${live[@]}"; fi
 fi
 if "$package"; then

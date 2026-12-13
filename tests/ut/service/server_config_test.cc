@@ -218,6 +218,28 @@ class ConfigTest {
       }
       assert(c.disk_data_dir == before);  // Rejected parse cannot partially publish configuration.
     }
+    {
+      ChunkServerConfig disk;
+      const Variables old{{"KYTE_ROOTSERVER_ENDPOINTS", "127.0.0.1:9700"}};
+      const auto rejected = Parse({"0"}, disk, old);
+      assert(rejected.code == Code::kInvalidArgument &&
+             rejected.message.find("KYTE_COORDINATOR_ENDPOINTS") != std::string::npos);
+      assert(Parse({"0"}, disk, {{"KYTE_COORDINATOR_ENDPOINTS", "127.0.0.1:9701"}}).ok());
+      assert(disk.membership.coordinator_endpoints.size() == 1 &&
+             disk.membership.coordinator_endpoints[0].port == 9701);
+      assert(Parse({"0", "--coordinator-endpoints=127.0.0.1:9702"}, disk,
+                   {{"KYTE_COORDINATOR_ENDPOINTS", "127.0.0.1:9701"}})
+                 .ok());
+      assert(disk.membership.coordinator_endpoints.size() == 1 &&
+             disk.membership.coordinator_endpoints[0].port == 9702);
+      assert(Parse({"0", "--coordinator-endpoints=127.0.0.1:9703"}, disk, old).ok());
+      assert(disk.membership.coordinator_endpoints.size() == 1 &&
+             disk.membership.coordinator_endpoints[0].port == 9703);
+      assert(Parse({"0"}, disk, old).code == Code::kInvalidArgument);
+      assert(disk.membership.coordinator_endpoints.size() == 1 &&
+             disk.membership.coordinator_endpoints[0].port == 9703);
+      assert(Parse({"0"}, disk).ok() && disk.membership.coordinator_endpoints.empty());
+    }
     assert(!Parse({"0"}, c, {{"KYTE_BACKEND", "file"}}).ok());
     assert(!Parse({"0"}, c, {{"KYTE_NAMESPACE", "2"}}).ok());
     assert(Parse({"0"}, c, {{"KYTE_DISK_DATA_DIR", "nvme://0000:01:00.0/1"}}).code == Code::kUnsupported);
