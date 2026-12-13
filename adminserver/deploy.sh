@@ -17,9 +17,9 @@ while (($#)); do
   esac
 done
 if ((${#options[@]} == 0)); then options=(--interactive); fi
-"$tool" configure --config "$config" "${options[@]}"
 if $configure_only; then
+  "$tool" configure --config "$config" "${options[@]}"
   printf 'Start the console with:\n  %q serve --config %q --state %q\n' "$tool" "$config" "$state"
   exit 0
 fi
-exec "$tool" serve --config "$config" --state "$state"
+exec "$tool" configure --start --config "$config" --state "$state" "${options[@]}"

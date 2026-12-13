@@ -27,7 +27,7 @@ For noninteractive deployment, supply flags. A PostgreSQL password can come from
   --listen 0.0.0.0:9900 --public-url http://admin.internal:9900 --monitoring
 ```
 
-Use `--configure-only` to write a mode-0600 configuration for a service manager. Restart the same deployment with `./bin/kytestore-admin serve --config admin.json --state admin-data`. The process forwards shutdown to its children. The PostgreSQL URI can also be supplied through `KYTE_ADMIN_PG`. The foreground logs report recovery and dependency failures.
+Live deployment checks the console port, the selected monitoring binaries and ports, and access to the PostgreSQL catalog before replacing `admin.json`. A failed check leaves the previous configuration in place. Use `--configure-only` to write a mode-0600 configuration for a service manager without binding ports or contacting PostgreSQL. Restart the same deployment with `./bin/kytestore-admin serve --config admin.json --state admin-data`. The process forwards shutdown to its children. The PostgreSQL URI can also be supplied through `KYTE_ADMIN_PG`. The foreground logs report recovery and dependency failures.
 
 ## Read the console
 

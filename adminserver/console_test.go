@@ -110,7 +110,7 @@ func TestOccupiedMonitoringPort(t *testing.T) {
 	c := defaults()
 	c.PublicURL = "https://console.example"
 	c.PromPort = l.Addr().(*net.TCPAddr).Port
-	if _, err = monitorPlan(c, home, state); err == nil || !strings.Contains(err.Error(), "port") {
+	if err = checkMonitoring(c, home, state); err == nil || !strings.Contains(err.Error(), "port") {
 		t.Fatalf("occupied port accepted: %v", err)
 	}
 	graf, err := net.Listen("tcp4", "127.0.0.1:0")

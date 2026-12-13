@@ -87,6 +87,12 @@ func serve(args []string) error {
 	if e != nil {
 		return e
 	}
+	return runConsole(c, *state, nil)
+}
+
+// A live deployment keeps the listener open from preflight through Serve.
+// A restart reads an existing config and can tolerate an unavailable catalog.
+func runConsole(c Config, state string, save func() error) error {
 	db, e := sql.Open("postgres", c.Postgres)
 	if e != nil {
 		return errors.New("invalid PostgreSQL settings")
@@ -105,6 +111,7 @@ func serve(args []string) error {
 		return e
 	}
 	defer listener.Close()
+	var home, dir string
 	if c.Monitoring {
 		exe, e := os.Executable()
 		if e != nil {
@@ -114,14 +121,33 @@ func serve(args []string) error {
 		if e != nil {
 			return e
 		}
-		dir, e := filepath.Abs(*state)
+		dir, e = filepath.Abs(state)
 		if e != nil {
 			return e
 		}
-		children, e := monitorPlan(c, filepath.Dir(filepath.Dir(exe)), dir)
+		home = filepath.Dir(filepath.Dir(exe))
+		if e = checkMonitoring(c, home, dir); e != nil {
+			return e
+		}
+	}
+	if save != nil {
+		if e := console.bootstrap(ctx); e != nil {
+			return e
+		}
+	}
+	var children []child
+	if c.Monitoring {
+		children, e = monitorPlan(c, home, dir)
 		if e != nil {
 			return e
 		}
+	}
+	if save != nil {
+		if e := save(); e != nil {
+			return e
+		}
+	}
+	if c.Monitoring {
 		supervise(ctx, children, &wg)
 		wg.Add(1)
 		go func() { defer wg.Done(); console.collectPerformance(ctx) }()

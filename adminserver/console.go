@@ -199,18 +199,26 @@ func roleName(s string) string {
 	}
 	return ""
 }
+func (c *Console) bootstrap(ctx context.Context) error {
+	if c.bootstrapped {
+		return nil
+	}
+	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cat, e := c.store.load(deadline)
+	if e != nil {
+		return catalogError("admin catalog unavailable", e)
+	}
+	if cat.Cluster != "" {
+		c.install(cat, false)
+	}
+	c.bootstrapped = true
+	return nil
+}
+
 func (c *Console) refresh(ctx context.Context) error {
-	if !c.bootstrapped {
-		deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
-		cat, e := c.store.load(deadline)
-		cancel()
-		if e != nil {
-			return fmt.Errorf("admin catalog unavailable: %w", e)
-		}
-		if cat.Cluster != "" {
-			c.install(cat, false)
-		}
-		c.bootstrapped = true
+	if err := c.bootstrap(ctx); err != nil {
+		return err
 	}
 	c.mu.RLock()
 	scope := c.catalog.Cluster
@@ -230,7 +238,7 @@ func (c *Console) refresh(ctx context.Context) error {
 	e = c.store.save(deadline, cat)
 	cancel()
 	if e != nil {
-		return fmt.Errorf("cannot save complete inventory: %w", e)
+		return catalogError("cannot save complete inventory", e)
 	}
 	c.install(cat, true)
 	sampling, cancel := context.WithTimeout(ctx, time.Duration(c.config.Refresh)*time.Second)

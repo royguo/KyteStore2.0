@@ -39,24 +39,39 @@ type child struct {
 	args   []string // Static command arguments; secrets are held in the private configuration file.
 }
 
-func monitorPlan(c Config, root, state string) ([]child, error) {
-	prom := filepath.Join(root, "monitoring", "prometheus", "prometheus")
-	grafHome := filepath.Join(root, "monitoring", "grafana")
-	graf := filepath.Join(grafHome, "bin", "grafana")
+func monitorPaths(root string) (prom, grafHome, graf string) {
+	prom = filepath.Join(root, "monitoring", "prometheus", "prometheus")
+	grafHome = filepath.Join(root, "monitoring", "grafana")
+	graf = filepath.Join(grafHome, "bin", "grafana")
+	return
+}
+
+func checkMonitoring(c Config, root, state string) error {
+	prom, _, graf := monitorPaths(root)
 	for _, file := range []string{prom, graf} {
 		s, e := os.Stat(file)
 		if e != nil || !s.Mode().IsRegular() || s.Mode()&0111 == 0 {
-			return nil, errors.New("monitoring binaries missing; install the --with-monitoring package")
+			return errors.New("monitoring binaries missing; install the --with-monitoring package")
 		}
 	}
 	// Check the configured ports before exposing the proxy or launching children that would repeatedly fail to bind.
 	for _, port := range []int{c.PromPort, c.GrafPort} {
 		listener, err := net.Listen("tcp4", loopback(port))
 		if err != nil {
-			return nil, fmt.Errorf("monitoring port %d is unavailable: %w", port, err)
+			return fmt.Errorf("monitoring port %d is unavailable: %w", port, err)
 		}
 		listener.Close()
 	}
+	for _, s := range []string{c.Postgres, state, origin(c)} {
+		if strings.ContainsAny(s, "\r\n") || strings.Contains(s, "\"\"\"") {
+			return errors.New("invalid monitoring setting")
+		}
+	}
+	return nil
+}
+
+func monitorPlan(c Config, root, state string) ([]child, error) {
+	prom, grafHome, graf := monitorPaths(root)
 	// Provision a named data source and a versioned dashboard before starting either child.
 	configDir := filepath.Join(state, "provisioning")
 	for _, sub := range []string{"prometheus", "grafana", "plugins", "plugin-targets", "dashboard-files", "provisioning/plugins", "provisioning/alerting"} {
@@ -131,11 +146,6 @@ scrape_configs:
 		return nil, e
 	}
 	grafCfg := filepath.Join(state, "grafana.ini")
-	for _, s := range []string{c.Postgres, state, origin(c)} {
-		if strings.ContainsAny(s, "\r\n") || strings.Contains(s, "\"\"\"") {
-			return nil, errors.New("invalid monitoring setting")
-		}
-	}
 	ini := fmt.Sprintf(`[server]
 http_addr = 127.0.0.1
 http_port = %d

@@ -10,7 +10,7 @@ cd kytestore-adminserver-monitoring-v2.1.0-linux-amd64
 ./deploy.sh
 ```
 
-Use a trusted management network. Enable each process dashboard with a reachable management address and port. Provision a dedicated PostgreSQL database for the console and grant its role permission to create schemas and tables. Enter the seeds, database URI and HTTP bind address when prompted. Choose **yes** to enable historical monitoring, then enter the console origin your browser uses for Grafana links. The default console listens on `http://127.0.0.1:9900/`. For unattended deployment, specify the same settings on the command line. Use `--configure-only` to prepare a service manager configuration.
+Use a trusted management network. Enable each process dashboard with a reachable management address and port. Provision a dedicated PostgreSQL database for the console and grant its role permission to create schemas and tables. Enter the seeds, database URI and HTTP bind address when prompted. Choose **yes** to enable historical monitoring, then enter the console origin your browser uses for Grafana links. The default console listens on `http://127.0.0.1:9900/`. For unattended deployment, specify the same settings on the command line. The script checks the selected binaries, ports and PostgreSQL catalog before replacing the configuration. Use `--configure-only` to prepare a service manager configuration offline.
 
 ```sh
 ./deploy.sh --rs 10.0.0.11:9700,10.0.0.12:9700 \
