@@ -34,7 +34,8 @@ struct Reclaimed {
   uint64_t Count() const { return expired + lru; }
 };
 
-// One caller serializes KV operations. Each grant owns a private in-memory control directory.
+// Each writer grant or published view owns a private in-memory control directory. Writers serialize
+// foreground calls. Published views open just the immutable data CF and keep their iterators per call.
 class BucketStore {
  public:
   static constexpr size_t kData = 0;
@@ -73,6 +74,7 @@ class BucketStore {
 
  private:
   friend class RemoteFiles;
+  friend class PublishedView;
   friend struct BucketStoreTest;
   // Transient state for a single operation. Only RocksDB retains per-key metadata.
   struct Policy {
@@ -80,6 +82,10 @@ class BucketStore {
     uint64_t deadline = 0;  // Unix milliseconds, zero for permanent keys.
     uint32_t bytes = 0;     // Original key and value length combined, excluding TTL and engine overhead.
   };
+  Status OpenReadOnly(const BucketResources& shared);
+  // A null value asks only for existence. Only absent or expired keys return NOT_FOUND.
+  Status ReadOnly(std::string_view key, std::string* value) const;
+  Status Match(std::string_view row, std::string_view target, size_t key_size, uint64_t& deadline) const;
   Status RecoverCharge(uint32_t minimum);
   static void ConfigureCompaction(const KiteCacheOptions&, const BucketResources&, engine::ColumnFamilyOptions& data,
                                   engine::ColumnFamilyOptions& policy);
@@ -105,9 +111,9 @@ class BucketStore {
   const uint64_t capacity_;           // Local admission limit for key and value bytes without metadata.
   std::unique_ptr<engine::Env> env_;  // Private virtual filesystem. Outlives the DB and all its file handles.
   engine::WriteOptions writes_;       // The local WAL is disabled. Recovery reads published native files.
-  engine::Options options_;           // Atomic flush covers the two column families.
-  std::unique_ptr<engine::DB> db_;    // Owns the two column families until their handles are destroyed.
-  std::vector<engine::ColumnFamilyHandle*> handles_;  // Default data CF first, then policy.
+  engine::Options options_;           // Writer atomic flush covers both column families.
+  std::unique_ptr<engine::DB> db_;    // Owns the opened column families through handle destruction.
+  std::vector<engine::ColumnFamilyHandle*> handles_;  // Data CF first. Only writers open the policy CF.
   std::unique_ptr<engine::Iterator> cursor_;          // Valid only until the next data mutation or flush.
   bool cursor_mru_ = false;  // The pinned data row was promoted by the last successful read at this position.
   uint64_t latest_ = 0;      // Largest rank allocated in this open DB. Recovered with one ordered seek.

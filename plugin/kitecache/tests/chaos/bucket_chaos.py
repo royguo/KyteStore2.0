@@ -172,7 +172,10 @@ def exercise_data_plane(start, cluster, new_namespace):
     time.sleep(0.8)  # Longer than the 600 ms grant, so at least one subsequent renewal has to succeed.
     assert active.ask("head")[2] == token and active.ask("get keep") == ("get", 0, 41)
     standby = client(ns=standby_ns)
-    assert standby.ask("put early 1") == ("status", 8) and standby.ask("io") == local
+    # A standby can submit to the active writer but cannot execute or publish locally.
+    eventually(standby, "put early 1", ok)
+    assert active.ask("get early") == ("get", 0, 1)
+    assert standby.ask("flush") == ("status", 8) and standby.ask("io") == local
     active.close()
     # Only the probe's explicit admin query runs here. The background worker must acquire without a KV trigger.
     deadline = time.monotonic() + 8

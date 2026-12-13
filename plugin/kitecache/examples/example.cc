@@ -2,8 +2,10 @@
 #include <kytestore/kitecache/kitecache.h>
 
 #include <charconv>
+#include <chrono>
 #include <iostream>
 #include <string>
+#include <thread>
 
 static bool Check(const char* op, const kytestore::Status& s) {
   if (s.ok()) return true;
@@ -40,11 +42,30 @@ int main(int argc, char** argv) {
   kytestore::kitecache::BucketUsage usage;
   if (!Check("Put", cache.Put(key, "hello", 60000)) || !Check("Get", cache.Get(key, value)) || value != "hello" ||
       !Check("Touch", cache.Touch(key, 120000)) || !Check("Flush", cache.Flush()) ||
-      !Check("GetBucketUsage", cache.GetBucketUsage(bucket, usage)) || !Check("Delete", cache.Delete(key)) ||
-      !Check("Exist", cache.Exist(key, found)) || found || !Check("Flush", cache.Flush()))
+      !Check("GetBucketUsage", cache.GetBucketUsage(bucket, usage)))
+    return 1;
+
+  // A separate registration reads the published value without asking the writer to serve it.
+  kytestore::kitecache::KiteCache follower;
+  auto reader = options;
+  reader.run_as_read_follower = true;
+  std::string published;
+  if (!Check("Follower initialization", follower.Initialize(sdk, reader))) return 1;
+  // The initial view is prepared asynchronously. No foreground Get checks the published head.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  auto status = follower.Get(key, published);
+  while (status.code == KYTESTORE_UNAVAILABLE && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    status = follower.Get(key, published);
+  }
+  if (!Check("Follower Get", status) || published != value) return 1;
+  follower.Close();
+
+  if (!Check("Delete", cache.Delete(key)) || !Check("Exist", cache.Exist(key, found)) || found ||
+      !Check("Flush", cache.Flush()))
     return 1;
 
   std::cout << "bucket=" << bucket << " value=" << value << " user_bytes_before_delete=" << usage.user_written_bytes
-            << " exists_after_delete=" << std::boolalpha << found << '\n';
+            << " follower=" << published << " exists_after_delete=" << std::boolalpha << found << '\n';
   cache.Close();
 }

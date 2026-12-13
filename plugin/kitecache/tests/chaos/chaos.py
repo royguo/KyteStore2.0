@@ -4,26 +4,32 @@ from contextlib import ExitStack
 from pathlib import Path
 from itertools import count
 import selectors
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from threading import Lock
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path[:0] = [str(ROOT / "tests/chaos"), str(ROOT / "tests/ut/integration")]
 from bucket_chaos import exercise_data_plane
 from shard_chaos import exercise_shards
-from eviction_chaos import exercise_eviction
+from eviction_chaos import exercise_eviction, wait_for
+from follower_chaos import exercise_followers
 from forwarding_chaos import exercise_forwarding
 from house_cleaner_chaos import exercise_house_cleaner
 from recovery_chaos import exercise_recovery
 from usage_chaos import exercise_large_files, exercise_usage
+from training import exercise_training
 from cluster_chaos import Cluster
 from postgres_fixture import private_database
+from temporary_postgres import TemporaryPostgres
 
 
 class Child:
     def __init__(self, command, environment, log):
+        self.commands = Lock()  # One request and its matching response, even during training handoff probes.
         self.p = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=log, text=True)
 
@@ -37,9 +43,10 @@ class Child:
         return (text[0], *map(int, text[1:]))
 
     def ask(self, command):
-        self.p.stdin.write(command + "\n")
-        self.p.stdin.flush()
-        return self.line()
+        with self.commands:
+            self.p.stdin.write(command + "\n")
+            self.p.stdin.flush()
+            return self.line()
 
     def close(self):
         if self.p.poll() is None:
@@ -52,14 +59,16 @@ class Child:
         self.p.wait(timeout=5)
 
 
-def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner=False):
-    with private_database() as env, ExitStack() as stack:
+def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner=False, training=None, follower=False):
+    with ExitStack() as stack:
+        pg = stack.enter_context(TemporaryPostgres()) if training else None
+        env = stack.enter_context(private_database(pg.env if pg else None))
         # A 2+1 unaligned EC writer needs four placements, including the redo unit.
         cluster = Cluster(core, env, work, work, disk_count=4, second_metaserver=False,
                           default_chunks=large_files, image_mib=2048 if large_files else 512)
         stack.callback(cluster.close)
         cluster.bootstrap()
-        log = stack.enter_context((work / "clients.log").open("w"))
+        log = stack.enter_context((work / "clients.log").open("a"))
 
         def start(cap=1048576, ns=1, role="writer", mode="open", shards=2, buckets=128,
                   copies=0, layout="replica", memtable=128 << 20, memory=512 << 20, threshold=16 << 10, eviction=()):
@@ -67,8 +76,13 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
                            str(copies), layout, str(memtable), str(memory), str(threshold), *map(str, eviction)],
                           # Only the services have storage. Even temporary DB directories must be unnecessary.
                           {**env, "TMPDIR": "/proc/kitecache-no-local-storage"}, log)
-            stack.callback(child.close)
+            if not training:
+                stack.callback(child.close)
             return child
+
+        if training:
+            exercise_training(start, cluster, pg.root, training)
+            return
 
         namespace_ids = count(2)
 
@@ -82,6 +96,10 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
             exercise_large_files(start, new_namespace)
             return
 
+        if not forwarding and not recovery and not house_cleaner:
+            exercise_followers(start, new_namespace, cluster)
+        if follower:
+            return
         if not forwarding and not recovery:
             exercise_house_cleaner(start, new_namespace)
         if house_cleaner:
@@ -120,7 +138,7 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         new = start()
         r = new.line()
         assert r[0] == "open" and r[1:3] in ids and r[4] == 0
-        assert reader.ask("snapshot") == ("members", 4, r[3], writer)
+        wait_for(reader, "snapshot", lambda v: v == ("members", 4, r[3], writer))
         print("PASS SIGKILL, lease expiry, bucket takeover and shard refill", flush=True)
 
         for client in clients + [reader, new]:
@@ -172,20 +190,54 @@ if __name__ == "__main__":
     parser.add_argument("--core", type=Path, required=True, help="Directory containing the core server binaries")
     parser.add_argument("--probe", type=Path, required=True, help="Built kitecache_chaos_client executable")
     suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--follower", action="store_true", help="Run only published follower views and OpenMetrics")
     suite.add_argument("--house-cleaner", action="store_true", help="Run only takeover and orphan cleanup tests")
     suite.add_argument("--recovery", action="store_true", help="Run only fault classification and recovery tests")
     suite.add_argument("--forwarding", action="store_true", help="Run only multi-writer forwarding regressions")
     suite.add_argument("--large-files", action="store_true",
                        help="Run the 160 MiB default buffer regression with four 2 GiB CS disks")
+    suite.add_argument("--training", action="store_true", help="Run the seeded multi-SDK sample loading campaign")
+    parser.add_argument("--followers", type=int, help="Number of independent follower SDKs, 2 through 32 (default 2)")
+    parser.add_argument("--samples", type=int, choices=(64, 128, 256, 512), help="Training corpus size (default 64)")
+    parser.add_argument("--seconds", type=int, help="Training duration in seconds, default 60. Finish one fault cycle.")
+    parser.add_argument("--seed", type=int, help="Training random seed, default 17001")
+    parser.add_argument("--report", type=Path, help="New JSON path for training progress and final results")
     args = parser.parse_args()
+    if args.training:
+        # Let ExitStack reap the SDKs, servers, private PG primary and disk images on a timed stop.
+        signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
+        if not __debug__:
+            parser.error("training checks require Python assertions")
+        if args.followers is None:
+            args.followers = 2
+        if not 2 <= args.followers <= 32:
+            parser.error("--followers must be between 2 and 32")
+        if args.samples is None:
+            args.samples = 64
+        if args.seconds is None:
+            args.seconds = 60
+        if args.seconds < 1:
+            parser.error("--seconds must be positive")
+        if args.seed is None:
+            args.seed = 17001
+        if args.report:
+            try:
+                args.report.parent.mkdir(parents=True, exist_ok=True)
+                args.report.touch(exist_ok=False)
+            except OSError as exc:
+                parser.error(f"cannot create report: {exc}")
+    elif any(value is not None for value in (args.seconds, args.seed, args.report, args.followers, args.samples)):
+        parser.error("--seconds, --seed, --report, --followers and --samples require --training")
     with tempfile.TemporaryDirectory(prefix="kitecache-chaos-") as tmp:
         work = Path(tmp)
         try:
             exercise(args.core.resolve(), args.probe.resolve(), work, args.large_files, args.forwarding,
-                     args.recovery, args.house_cleaner)
+                     args.recovery, args.house_cleaner, args if args.training else None, args.follower)
         except Exception:
             for log in sorted(work.glob("*.log")):
-                contents = log.read_text(errors="replace")
+                with log.open("rb") as stream:
+                    stream.seek(max(0, log.stat().st_size - (1 << 20)))
+                    contents = stream.read().decode(errors="replace")
                 print(f"{log.name}\n{contents[-2500:]}", file=sys.stderr)
                 if log.name == "clients.log":
                     # Worker teardown can push the failing operation out of the tail.

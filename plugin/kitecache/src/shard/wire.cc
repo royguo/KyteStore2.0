@@ -3,11 +3,12 @@
 #include "bucket/encoding.h"
 
 namespace kytestore::kitecache {
-// Big endian: magic, opcode, namespace, source shard, bucket, revision, TTL, key and value lengths.
-static constexpr std::string_view kVersion = "KCV1";
-static constexpr size_t kHeaderBytes = kVersion.size() + 1 + 2 + 2 + 4 + 8 + 8 + 4 + 4;
+// Big endian: magic, opcode, age, namespace, source shard, bucket, revision, TTL, key and value lengths.
+static constexpr std::string_view kVersion = "KCV2";
+static constexpr size_t kHeaderBytes = kVersion.size() + 1 + 1 + 2 + 2 + 4 + 8 + 8 + 4 + 4;
 
 Status Forwarded::Encode(const KiteCacheOptions& o, std::string& bytes) const {
+  if (age) return {KYTESTORE_PROTOCOL_ERROR, "request already forwarded"};
   const size_t limit = o.peer.max_message_bytes ? o.peer.max_message_bytes : 1U << 20;
   const auto& [op, key, value, ttl] = request;
   if (limit < kHeaderBytes || key.size() > limit - kHeaderBytes || value.size() > limit - kHeaderBytes - key.size())
@@ -15,6 +16,7 @@ Status Forwarded::Encode(const KiteCacheOptions& o, std::string& bytes) const {
   bytes.reserve(kHeaderBytes + key.size() + value.size());
   bytes.assign(kVersion);
   bytes.push_back(static_cast<char>(op));
+  bytes.push_back(static_cast<char>(age + 1));
   encoding::Append(bytes, ResolveNamespaceId(o.namespace_id), 2);
   encoding::Append(bytes, source_shard, 2);
   encoding::Append(bytes, bucket, 4);
@@ -35,6 +37,8 @@ Status Forwarded::Decode(const KiteCacheOptions& o, std::string_view bytes, Forw
     return n;
   };
   auto op = static_cast<Operation>(take(1));
+  const auto hops = static_cast<uint8_t>(take(1));
+  if (hops != 1) return {KYTESTORE_PROTOCOL_ERROR};
   const auto ns = take(2);
   const auto shard = static_cast<uint16_t>(take(2));
   const auto bucket = static_cast<uint32_t>(take(4));
@@ -48,7 +52,7 @@ Status Forwarded::Decode(const KiteCacheOptions& o, std::string_view bytes, Forw
     return {KYTESTORE_PROTOCOL_ERROR};
   auto key = bytes.substr(0, key_size);
   if (KiteCache::BucketForKey(key, o.bucket_count) != bucket) return {KYTESTORE_PROTOCOL_ERROR};
-  result = {shard, bucket, revision, {op, key, bytes.substr(key_size), ttl}};
+  result = {shard, bucket, revision, {op, key, bytes.substr(key_size), ttl}, hops};
   return {};
 }
 

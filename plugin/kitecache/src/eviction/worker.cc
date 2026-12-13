@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
 
 #include "bucket/bucket.h"
 
@@ -92,7 +91,7 @@ void EvictionWorker::Run(std::vector<Bucket*> buckets) {
     auto s = buckets[cursor]->Maintain(canceled_, visit);
     cursor = (cursor + 1) % buckets.size();
     if (!--remaining) due = Clock::now() + interval;
-    if (!s.ok()) std::fprintf(stderr, "kitecache eviction status=%d %s\n", s.code, s.message.c_str());
+    if (!s.ok()) metrics_.Log(Metrics::Event::kEvictionFailed, s.code);
     std::lock_guard lock(mutex_);
     stats_.buckets_visited += visit.visited;
     stats_.expired_keys += visit.removed.expired;

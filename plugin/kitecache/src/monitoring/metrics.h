@@ -1,0 +1,87 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <string>
+
+#include "kytestore/kitecache/kitecache.h"
+#include "operation.h"
+
+namespace kytestore::kitecache {
+// One instance belongs to one open cache. Grant changes never reset its counters.
+// Only the scraper formats strings. Request completion records one bin and one duration.
+class Metrics {
+ public:
+  using Clock = std::chrono::steady_clock;
+  struct Gauges {
+    bool active_writer = false;        // The shard currently serves under a live writer grant.
+    uint64_t owned_buckets = 0;        // Number installed under that grant, ignored without a live grant.
+    bool follower = false;             // Opened as a read-only follower.
+    uint64_t follower_views = 0;       // Local snapshots, including confirmed empty heads.
+    uint64_t oldest_check_age_ms = 0;  // Age of the oldest local check in ms. Ignored without views.
+    bool read_only = false;            // Includes both forwarding proxies and local followers.
+  };
+
+  enum class Event : uint8_t {
+    kStarted,
+    kStopped,
+    kGrantAcquired,
+    kGrantReleased,
+    kGrantLost,
+    kRefreshFailed,
+    kForwardFailed,
+    kCleanupFailed,
+    kPublishFailed,
+    kGrantFailed,
+    kMaintenanceFailed,
+    kEvictionFailed,
+    kHeadReplaced,
+    kQuarantined,
+    kRebuilt
+  };
+
+  explicit Metrics(std::FILE* log = stderr) noexcept : log_(log) {}
+  // Set once during Start before publishing this instance or launching any worker.
+  void Identify(uint16_t ns, uint64_t sdk_id, uint16_t shard_id) noexcept;
+  void Complete(Operation op, kytestore_status_t code, Clock::time_point started, bool miss = false,
+                Clock::time_point finished = Clock::now()) noexcept;
+  void Forwarded() noexcept { forwarded_.fetch_add(1, std::memory_order_relaxed); }
+  void Fallback() noexcept { fallbacks_.fetch_add(1, std::memory_order_relaxed); }
+  void Refreshed(bool changed, kytestore_status_t code) noexcept;
+  void FollowerCounters(uint64_t& changed, uint64_t& unchanged, uint64_t& errors, uint64_t& fallbacks) const noexcept;
+  void Acquired() noexcept;
+  void Lost() noexcept;
+  // Fixed event names and numeric codes only. Never accept application data or status text.
+  void Log(Event, kytestore_status_t code = KYTESTORE_OK, Clock::time_point now = Clock::now(),
+           uint32_t bucket = UINT32_MAX) noexcept;
+  Status Render(Gauges, const EvictionStats&, const HouseCleanerStats&, std::string& out) const noexcept;
+
+ private:
+  using Counter = std::atomic<uint64_t>;
+  static_assert(Counter::is_always_lock_free);
+  static constexpr size_t kOperations = static_cast<size_t>(Operation::Touch);
+  static constexpr size_t kEvents = static_cast<size_t>(Event::kRebuilt) + 1;
+  // Upper bounds in microseconds. The trailing, implicit overflow bucket is +Inf.
+  static constexpr std::array<uint64_t, 20> kBoundsUs{1,      5,      10,     25,      50,      100,     250,
+                                                      500,    1000,   2500,   5000,    10000,   25000,   50000,
+                                                      100000, 250000, 500000, 1000000, 5000000, 10000000};
+  struct alignas(64) Requests {
+    // Each completion increments just one noncumulative bin, indexed by latency and then ok/miss/error.
+    std::array<std::array<Counter, 3>, kBoundsUs.size() + 1> bins{};
+    Counter nanos{0};  // Cumulative duration of this operation in nanoseconds.
+  };
+  std::array<Requests, kOperations> requests_{};  // Operation numbers start at one.
+  std::array<Counter, 3> refreshes_{};            // Changed, unchanged and failed refreshes, respectively.
+  Counter fallbacks_{0};                          // Follower reads routed to the writer.
+  Counter forwarded_{0};                          // All outbound KV forwarding attempts, including retries.
+  Counter acquisitions_{0};                       // Grants installed for service.
+  Counter losses_{0};                             // Involuntary losses of previously installed grants.
+  uint16_t ns_ = 0;                               // Business namespace from the open configuration.
+  uint64_t sdk_ = 0;                              // Peer ID assigned at registration.
+  uint16_t shard_ = 0;                            // Shard assigned at registration.
+  std::FILE* const log_;                          // Borrowed stream for events, null disables emission.
+  std::array<Counter, kEvents> next_log_{};       // Earliest steady-clock millisecond per throttled event.
+};
+}  // namespace kytestore::kitecache

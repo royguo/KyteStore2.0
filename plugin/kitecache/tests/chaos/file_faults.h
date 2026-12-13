@@ -28,6 +28,8 @@ ShardIo ShardCounters();
 
 // Count outbound attempts, including failed calls, independently of TCP connection reuse.
 uint64_t PeerCalls();
+// Last destination selected by this test thread. A local operation leaves it unchanged.
+uint64_t LastPeer();
 // Target one immutable Blob across fresh read handles in this single-writer test process.
 enum class BlobReadFault { kOutputCrc, kOutputBytes, kInputCrc, kMixedDirectory };
 void FailBlobReads(uint64_t blob_low, BlobReadFault mode);

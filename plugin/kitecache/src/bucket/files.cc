@@ -116,6 +116,19 @@ Status RemoteFiles::WriteDirectory(std::string_view bytes, BlobId& next) const {
 FailedRead RemoteFiles::LastFailure() const { return fs_ ? fs_->LastFailure() : FailedRead{}; }
 
 Status RemoteFiles::Prepare(BucketStore& store, BlobId head, const FailedRead& check) {
+  return Restore(store, head, check, Mode::kWriter);
+}
+
+Status RemoteFiles::PrepareReadOnly(BucketStore& store, BlobId head) {
+  if (!head.high || !head.low || kytestore_blob_namespace_id(head) != native_.namespace_id)
+    return {KYTESTORE_INVALID_ARGUMENT, "expected a published cache directory in this namespace"};
+  auto s = Restore(store, head, {}, Mode::kReadOnly);
+  // A concurrent cleaner may retire this directory or its files. This is never a KV miss.
+  if (s.code == KYTESTORE_NOT_FOUND) return {KYTESTORE_IO_ERROR, std::move(s.message), KYTESTORE_NOT_FOUND};
+  return s;
+}
+
+Status RemoteFiles::Restore(BucketStore& store, BlobId head, const FailedRead& check, Mode mode) {
   fs_ = std::make_shared<BlobFileSystem>(sdk_, native_, prefix_);
   auto s = store.Prepare(fs_);
   if (!s.ok() || !head.low) return s;
@@ -124,6 +137,8 @@ Status RemoteFiles::Prepare(BucketStore& store, BlobId head, const FailedRead& c
   s = ReadDirectory(head, files, directory_bytes);
   if (!s.ok()) return s;
   for (const auto& [name, table] : files.entries) {
+    // Data keys carry their own deadlines. A reader never binds policy inputs or reconstructs LRU.
+    if (mode == Mode::kReadOnly && table.policy) continue;
     s = fs_->Restore(name, table, check);
     if (!s.ok()) return s;
   }
@@ -132,6 +147,7 @@ Status RemoteFiles::Prepare(BucketStore& store, BlobId head, const FailedRead& c
   auto status = engine::WriteStringToFile(store.env_.get(), files.manifest, base + files.current);
   if (status.ok()) status = engine::WriteStringToFile(store.env_.get(), files.current + "\n", base + "CURRENT");
   if (!status.ok()) return EngineStatus(status);
+  if (mode == Mode::kReadOnly) return {};
   NamespaceUsage usage;
   s = Measure(files, directory_bytes, usage);
   if (s.ok()) Install(files, usage);

@@ -5,6 +5,7 @@
 | [Single-node quickstart](quickstart.md) | Start the services with PostgreSQL and read back a Blob |
 | [Build and installation](build.md) | Linux prerequisites, Photon build options and the exported CMake targets |
 | [Plugin runtime](plugin-runtime.md) | Public coordination contracts, implementation and acceptance tests |
+| [KiteCache routing and writer authority](kitecache.md) | Multi-shard registration, local admission, forwarding, takeover and failure boundaries |
 | [SDK](sdk.md) | Chunk and Blob interfaces, append receipts, read buffers, seal decisions and slow RPC traces |
 | [Blob SDK examples](sdk-examples.md) | Build and run C11 and C++17 readers and writers against a local cluster |
 | [Chunk layout](chunk-layout.md) | Permanent header, data pages, checksums, write sequence and restart scanning |

@@ -4,11 +4,9 @@
 #include "shard/shard.h"
 namespace kytestore::kitecache {
 struct KiteCache::Instance {
-  Instance(const Sdk& sdk, const TopologyScope& scope) : topology(sdk, scope) {}
   ~Instance() {
     if (shard) shard->Stop();  // Reject new peer requests and flush before leaving the RS membership.
   }
-  PluginTopology topology;       // Provides namespace- and instance-scoped snapshots to the owner.
   std::unique_ptr<Shard> shard;  // Owns the local serving set and lease.
   PeerConnection peer;           // Destroyed before the shard, after its last callback returns.
   BlobId descriptor{};           // Immutable MS-published cache configuration.
@@ -19,7 +17,7 @@ void KiteCache::Close() { instance_.reset(); }
 PeerInfo KiteCache::Info() const { return instance_ ? instance_->peer.Info() : PeerInfo{}; }
 BlobId KiteCache::DescriptorId() const { return instance_ ? instance_->descriptor : BlobId{}; }
 Status KiteCache::Topology(TopologySnapshot& snapshot) const {
-  return instance_ ? instance_->topology.List(snapshot) : Status{KYTESTORE_CLOSED};
+  return instance_ ? instance_->peer.CachedTopology(snapshot) : Status{KYTESTORE_CLOSED};
 }
 Status KiteCache::BucketOwner(uint32_t id, uint64_t& sdk_id) const {
   return instance_ ? instance_->shard->BucketOwner(id, sdk_id) : Status{KYTESTORE_CLOSED};
@@ -34,6 +32,14 @@ Status KiteCache::GetHouseCleanerStats(HouseCleanerStats& stats) const {
   stats = instance_->shard->CleaningStats();
   return {};
 }
+Status KiteCache::GetFollowerStats(FollowerStats& stats) const {
+  if (!instance_) return {KYTESTORE_CLOSED};
+  stats = instance_->shard->Following();
+  return {};
+}
+Status KiteCache::GetMetricsText(std::string& text) const {
+  return instance_ ? instance_->shard->Describe(text) : Status{KYTESTORE_CLOSED};
+}
 Status KiteCache::GetBucketUsage(uint32_t bucket_id, BucketUsage& usage) const {
   return instance_ ? instance_->shard->Usage(bucket_id, usage) : Status{KYTESTORE_CLOSED};
 }
@@ -43,18 +49,21 @@ Status KiteCache::Initialize(const Sdk& sdk, const KiteCacheOptions& requested) 
   TopologyScope scope{};
   auto s = Descriptor::Prepare(o, scope);
   if (!s.ok()) return s;
-  auto next = std::make_unique<Instance>(sdk, scope);
+  auto next = std::make_unique<Instance>();
   s = Descriptor(sdk, scope, o).Open(next->descriptor);
   if (!s.ok()) return s;
   // Only peers that agree on the namespace configuration may join this instance.
   std::string identity;
   s = FormatBlobId(next->descriptor, identity);
   if (!s.ok()) return s;
-  next->shard = std::make_unique<Shard>(sdk, next->peer, next->topology, o, std::move(identity));
+  next->shard = std::make_unique<Shard>(sdk, next->peer, o, std::move(identity));
+  const uint8_t capabilities = o.run_as_read_follower ? kPublishedReader : 0;
   s = next->peer.OpenWithBackgroundRoutes(
-      sdk, scope, o.peer, [shard = next->shard.get()](uint64_t source, std::string_view req, std::string& out) {
+      sdk, scope, o.peer,
+      [shard = next->shard.get()](uint64_t source, std::string_view req, std::string& out) {
         return shard->Handle(source, req, out);
-      });
+      },
+      ShardPlacement{std::move(o.shard_ids), !o.takeover_vacant_shards, capabilities});
   if (s.ok()) s = next->shard->Start(next->peer.Info());
   if (s.ok()) instance_ = std::move(next);
   return s;

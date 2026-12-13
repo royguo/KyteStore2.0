@@ -102,7 +102,7 @@ static void SparseTakeover() {
   // A stale grant cannot start even the first List. A closed SDK would instead return CLOSED.
   assert(cleaner.Takeover(ten, owner, stopping, &page).code == KYTESTORE_CONFLICT);
   assert(!cleaner.Stats().pages && !cleaner.Stats().unlinked);
-  assert(owner.CheckGrant().code == KYTESTORE_CONFLICT);
+  assert(owner.CheckGrant(0).code == KYTESTORE_CONFLICT);
 }
 
 void HouseCleanerTests() {

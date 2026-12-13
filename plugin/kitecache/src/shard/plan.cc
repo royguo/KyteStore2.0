@@ -1,5 +1,6 @@
 #include "shard/plan.h"
 
+#include <algorithm>
 #include <charconv>
 #include <set>
 
@@ -63,27 +64,57 @@ Status Plan::Load(const KiteCacheOptions& o, const ResourceTopology& map) {
   return {};
 }
 
-void Plan::Place(const std::vector<uint64_t>& writers) {
-  active_.clear();
+void Plan::Place(const std::vector<TopologyMember>& writers) {
+  takeover_.clear();
   vacant_.assign(writers.size(), UINT16_MAX);
-  uint16_t rank = 0;
+  vacancy_count_ = 0;
   for (size_t i = 0; i < writers.size(); ++i) {
-    if (writers[i])
-      active_.push_back(static_cast<uint16_t>(i));
-    else
-      vacant_[i] = rank++;
+    if (!writers[i].sdk_id)
+      vacant_[i] = vacancy_count_++;
+    else if (!writers[i].shard_only)
+      takeover_.push_back(static_cast<uint16_t>(i));
   }
 }
 
-uint16_t Plan::Route(uint32_t bucket, uint16_t shards) const {
+void Plan::Install(const TopologySnapshot& members, uint16_t shards, uint64_t self) {
+  std::vector<TopologyMember> elected(shards);
+  writers_.assign(shards, 0);
+  for (size_t i = 0; i < shards; ++i) {
+    if (const auto* m = members.Writer(static_cast<uint16_t>(i))) {
+      elected[i] = *m;
+      writers_[i] = m->sdk_id;
+    }
+  }
+  Place(elected);
+  readers_ = ReadRoutes(shards);
+  senders_.clear();
+  for (const auto& m : members.Members()) {
+    if (!m.read_only)
+      senders_.emplace(m.sdk_id, m.shard_id);
+    else if (m.capabilities & kPublishedReader)
+      readers_.Add(m, members.Shards(m.sdk_id));
+  }
+  readers_.Finish(self);
+}
+
+bool Plan::CanSendWrites(uint64_t sdk, uint16_t primary) const {
+  auto member = senders_.find(sdk);
+  return member != senders_.end() && member->second == primary;
+}
+
+uint16_t Plan::Assigned(uint32_t bucket, uint16_t shards) const {
   const auto found = overrides_.find(bucket);
-  const auto assigned = found == overrides_.end() ? static_cast<uint16_t>(bucket % shards) : found->second;
-  // The single-shard path needs no table. If all writers have left, a direct lookup reports unavailable.
-  if (active_.empty() || vacant_[assigned] == UINT16_MAX) return assigned;
+  return found == overrides_.end() ? static_cast<uint16_t>(bucket % shards) : found->second;
+}
+
+uint16_t Plan::Route(uint32_t bucket, uint16_t shards) const {
+  const auto assigned = Assigned(bucket, shards);
+  // The single-shard path needs no table. Without a volunteer, the vacant shard lookup reports unavailable.
+  if (takeover_.empty() || vacant_[assigned] == UINT16_MAX) return assigned;
   // Stripe only the vacant positions in each modulo cycle. An override changes the assigned role,
   // never the original bucket's cycle. Every reader and writer uses this same policy.
-  const uint64_t rank = uint64_t(bucket / shards) * (shards - active_.size()) + vacant_[assigned];
-  return active_[rank % active_.size()];
+  const uint64_t rank = uint64_t(bucket / shards) * vacancy_count_ + vacant_[assigned];
+  return takeover_[rank % takeover_.size()];
 }
 
 std::vector<uint32_t> Plan::Select(const KiteCacheOptions& o, uint16_t shard) const {

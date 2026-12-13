@@ -5,7 +5,7 @@
 #include <mutex>
 #include <thread>
 
-#include "kytestore/kitecache/kitecache.h"
+#include "monitoring/metrics.h"
 
 namespace kytestore::kitecache {
 class Bucket;
@@ -14,7 +14,7 @@ class Bucket;
 // No worker operation takes the shard gate, publishes remote files or waits on the control thread.
 class EvictionWorker {
  public:
-  explicit EvictionWorker(EvictionOptions options) : options_(options) {}
+  EvictionWorker(EvictionOptions options, Metrics& metrics) : metrics_(metrics), options_(options) {}
   ~EvictionWorker() { Stop(); }
   void Start(std::vector<Bucket*> buckets);
   void Cancel();
@@ -36,6 +36,7 @@ class EvictionWorker {
   };
   void Run(std::vector<Bucket*> buckets);
   void Execute(Request&);
+  Metrics& metrics_;                  // Events are limited per instance, independent of the number of buckets.
   const EvictionOptions options_;     // Immutable local settings for this SDK.
   mutable std::mutex mutex_;          // Serializes request ownership, completion and statistics only.
   std::condition_variable wake_;      // Interrupts the interval for admission or retirement.

@@ -1,5 +1,6 @@
 #include <cassert>
 
+#include "descriptor.h"
 #include "kytestore/kitecache/kitecache.h"
 #include "suites.h"
 
@@ -11,6 +12,10 @@ void EntryTests() {
   EvictionStats stats;
   stats.rounds = 73;
   assert(cache.GetEvictionStats(stats).code == KYTESTORE_CLOSED && stats.rounds == 73);
+  FollowerStats follower_stats;
+  follower_stats.views = 73;
+  assert(cache.GetFollowerStats(follower_stats).code == KYTESTORE_CLOSED && follower_stats.views == 73);
+  assert(!options.run_as_read_follower && !options.peer.read_only);
   ShardSnapshot state;
   uint64_t revision = 7;
   assert(cache.LocalShard(state).code == KYTESTORE_CLOSED);
@@ -47,6 +52,22 @@ void EntryTests() {
   assert(cache.Initialize(blob, options).code == KYTESTORE_INVALID_ARGUMENT);
   options.peer.workers = 0;
   assert(cache.Initialize(blob, options).code == KYTESTORE_CLOSED);
+  assert(options.shard_ids.empty() && options.takeover_vacant_shards);
+  for (bool follower : {false, true}) {
+    auto local = options;
+    local.run_as_read_follower = follower;
+    local.shard_ids = {0, UINT16_MAX};
+    assert(cache.Initialize(blob, local).code == KYTESTORE_INVALID_ARGUMENT);
+    local.shard_ids = {1, 0, 1};
+    assert(cache.Initialize(blob, local).code == KYTESTORE_INVALID_ARGUMENT);
+    local.shard_ids = {UINT16_MAX - 1, 0, 7};
+    local.takeover_vacant_shards = false;
+    assert(cache.Initialize(blob, local).code == KYTESTORE_CLOSED);
+    assert(local.shard_ids.front() == UINT16_MAX - 1);
+    TopologyScope scope{};
+    assert(Descriptor::Prepare(local, scope).ok());
+    assert(local.shard_ids == std::vector<uint16_t>({0, 7, UINT16_MAX - 1}) && bool(local.peer.read_only) == follower);
+  }
   options.recovery_policy = static_cast<RecoveryPolicy>(77);
   assert(cache.Initialize(blob, options).code == KYTESTORE_INVALID_ARGUMENT);
   options.recovery_policy = RecoveryPolicy::kCleanStart;
@@ -63,6 +84,27 @@ void EntryTests() {
   auto invalid = [&](const KiteCacheOptions& candidate) {
     assert(cache.Initialize(blob, candidate).code == KYTESTORE_INVALID_ARGUMENT && !cache.DescriptorId().low);
   };
+  {
+    KiteCacheOptions reader = options;
+    reader.run_as_read_follower = true;
+    auto& follower = reader.follower;
+    assert(follower.refresh_interval_ms == 1000 && follower.max_staleness_ms == 5000 &&
+           follower.max_open_buckets == 64 && !follower.fallback_to_writer);
+    invalid(reader);  // Follower mode implies read-only even when the caller did not set the peer flag.
+    reader.recovery_policy = RecoveryPolicy::kBestEffort;
+    follower.refresh_interval_ms = 0;
+    invalid(reader);
+    follower.refresh_interval_ms = follower.max_staleness_ms + 1;
+    invalid(reader);
+    follower.refresh_interval_ms = follower.max_staleness_ms;
+    follower.max_open_buckets = 0;
+    invalid(reader);
+    follower.max_open_buckets = 1;
+    follower.fallback_to_writer = true;
+    assert(cache.Initialize(blob, reader).code == KYTESTORE_CLOSED && !reader.peer.read_only);
+    TopologyScope scope{};
+    assert(Descriptor::Prepare(reader, scope).ok() && reader.peer.read_only);
+  }
   KiteCacheOptions local = options;
   for (auto field : {&EvictionOptions::interval_ms, &EvictionOptions::buckets_per_round,
                      &EvictionOptions::keys_per_batch, &EvictionOptions::low_watermark_percent}) {

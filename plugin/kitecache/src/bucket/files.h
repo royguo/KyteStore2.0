@@ -37,12 +37,15 @@ struct FailedRead {
   size_t length = 0;    // Zero if RocksDB reported corruption without a failed Blob read.
 };
 
-// Only the shard controller reads or replaces the published directory. The filesystem serves engine threads.
+// Readers can restore a sampled immutable head. Only the shard controller can publish or reclaim files.
+// The filesystem serves engine threads independently for each open DB.
 class RemoteFiles {
  public:
   RemoteFiles(const Sdk& sdk, const KiteCacheOptions& options, std::string identity, uint32_t bucket);
+  uint32_t BucketId() const { return bucket_; }
   FailedRead LastFailure() const;
   Status Prepare(BucketStore& store, BlobId head = {}, const FailedRead& check = {});
+  Status PrepareReadOnly(BucketStore& store, BlobId head);
   Status Publish(BucketStore& store, Ownership& ownership, bool replace = false);
   NamespaceUsage Usage() const;
   bool Retired() const;
@@ -52,6 +55,8 @@ class RemoteFiles {
   Status ConfirmEmpty() const;
 
  private:
+  enum class Mode { kWriter, kReadOnly };
+  Status Restore(BucketStore&, BlobId, const FailedRead&, Mode);
   Status ReadDirectory(BlobId head, FileDirectory& files, uint64_t& bytes) const;
   Status Measure(const FileDirectory&, uint64_t directory_bytes, NamespaceUsage&) const;
   void Install(FileDirectory&, NamespaceUsage);

@@ -36,6 +36,7 @@ enum class Fault {
   BlockPeer,
   BlockPeerReply,
   ReaderDelete,
+  BadAge,
   LostPeer,
   FailRenew,
   BlockBind,
@@ -110,6 +111,8 @@ bool ArmFileFault(std::string_view name) {
     fault = Fault::BlockPeer;
   else if (name == "block-peer-reply")
     fault = Fault::BlockPeerReply;
+  else if (name == "bad-age")
+    fault = Fault::BadAge;
   else if (name == "reader-delete")
     fault = Fault::ReaderDelete;
   else if (name == "lost-peer")
@@ -152,20 +155,30 @@ ForegroundIo TakeForegroundIo() { return std::exchange(io, {}); }
 
 static std::atomic<uint64_t> peer_calls{0};
 uint64_t PeerCalls() { return peer_calls.load(); }
+static thread_local uint64_t last_peer = 0;
+uint64_t LastPeer() { return last_peer; }
 
 extern "C" decltype(kytestore_blob_peer_call) __real_kytestore_blob_peer_call;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_peer_call(kytestore_peer_t* client, uint64_t dest,
                                                                    kytestore_blob_string_view_t req,
                                                                    kytestore_peer_bytes_t* reply) {
+  last_peer = dest;
   ++peer_calls;
   Fault mode = Fault::BlockPeer;
   if (fault.compare_exchange_strong(mode, Fault::None) && !WaitForResume()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
   std::string changed;
+  mode = Fault::BadAge;
+  if (fault.compare_exchange_strong(mode, Fault::None)) {
+    changed.assign(req.data, req.size);
+    if (!changed.starts_with("KCV2") || changed.size() < 38 || changed[5] != 1) return {KYTESTORE_INTERNAL, 0};
+    changed[5] = 2;
+    req = {changed.data(), changed.size()};
+  }
   mode = Fault::ReaderDelete;
   if (fault.compare_exchange_strong(mode, Fault::None)) {
-    // Send a structurally valid KCV1 Delete from a reader. The owner must check the source election.
+    // Send a structurally valid KCV2 Delete from a reader. The owner must check the source role.
     changed.assign(req.data, req.size);
-    if (!changed.starts_with("KCV1") || changed.size() < 37 || changed[4] != 2) return {KYTESTORE_PROTOCOL_ERROR, 0};
+    if (!changed.starts_with("KCV2") || changed.size() < 38 || changed[4] != 2) return {KYTESTORE_PROTOCOL_ERROR, 0};
     changed[4] = 3;
     req = {changed.data(), changed.size()};
   }
@@ -222,6 +235,15 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_unlink_by_prefix(
   return s;
 }
 
+extern "C" decltype(kytestore_blob_inspect_lease_heads) __real_kytestore_blob_inspect_lease_heads;
+extern "C" kytestore_blob_status_t __wrap_kytestore_blob_inspect_lease_heads(kytestore_blob_client_t* client,
+                                                                             uint16_t ns,
+                                                                             kytestore_blob_string_view_t directory,
+                                                                             const uint64_t* ids, size_t count,
+                                                                             kytestore_blob_id_t* result) {
+  ++io.inspections;
+  return __real_kytestore_blob_inspect_lease_heads(client, ns, directory, ids, count, result);
+}
 extern "C" decltype(kytestore_blob_inspect_lease) __real_kytestore_blob_inspect_lease;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_inspect_lease(kytestore_blob_client_t* client, uint16_t ns,
                                                                        kytestore_blob_string_view_t resource,

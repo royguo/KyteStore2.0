@@ -25,14 +25,14 @@ void HouseCleaner::Sweep::Finish(Time now, uint32_t interval_ms, bool success, s
   if (after.empty() && now >= due) due = now + Milliseconds(interval_ms);
 }
 
-static UnlinkOptions PageOptions(const HouseCleanerOptions& settings, const Ownership& ownership,
+static UnlinkOptions PageOptions(const HouseCleanerOptions& settings, const Ownership& ownership, uint32_t bucket,
                                  std::string_view after) {
   UnlinkOptions options;
   options.page_size = settings.page_size;
   options.concurrency = settings.unlink_concurrency;
   options.max_pages = 1;
   options.after_name = after;
-  options.check_page = [&ownership] { return ownership.CheckGrant(); };
+  options.check_page = [&ownership, bucket] { return ownership.CheckGrant(bucket); };
   return options;
 }
 
@@ -45,7 +45,7 @@ Status HouseCleaner::Takeover(RemoteFiles& files, const Ownership& ownership, co
   for (;;) {
     if (stopping || !ownership.Live()) return {KYTESTORE_CONFLICT};
     UnlinkResult result;
-    auto s = files.CollectPage(ownership, true, PageOptions(options_, ownership, after), result);
+    auto s = files.CollectPage(ownership, true, PageOptions(options_, ownership, files.BucketId(), after), result);
     unlinked_ += result.unlinked;
     if (s.ok()) {
       ++pages_;
@@ -59,7 +59,7 @@ Status HouseCleaner::Takeover(RemoteFiles& files, const Ownership& ownership, co
     if (s.code == KYTESTORE_OUTCOME_UNKNOWN && ownership.Live()) {
       // The last name can already be gone while MS is still fencing the crashed Blob writer.
       // Resolve only this unlink by relisting under the grant. Never infer a head change from it.
-      s = ownership.CheckGrant();
+      s = ownership.CheckGrant(files.BucketId());
       if (s.ok()) {
         s = files.ConfirmEmpty();
         if (s.code == KYTESTORE_BUSY && !restarted) {
@@ -82,7 +82,8 @@ bool HouseCleaner::Visit(Sweep& sweep, RemoteFiles& files, const Ownership& owne
   UnlinkResult result;
   Status status;
   try {
-    status = files.CollectPage(ownership, unopened, PageOptions(options_, ownership, sweep.after), result);
+    status =
+        files.CollectPage(ownership, unopened, PageOptions(options_, ownership, files.BucketId(), sweep.after), result);
   } catch (const std::bad_alloc&) {
     status.code = KYTESTORE_OUT_OF_MEMORY;
   }

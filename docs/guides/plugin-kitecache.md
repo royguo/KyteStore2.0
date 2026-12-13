@@ -26,7 +26,7 @@ Install the [build prerequisites](../design/build.md) including the Snappy devel
 ./plugin/kitecache/examples/run.sh 127.0.0.1:9700 7
 ```
 
-Replace the last two arguments with the RS endpoint and test namespace ID. The [example](../../plugin/kitecache/examples/example.cc) links against the installed packages, inserts a key with a 60-second TTL, reads it, extends its lifetime, flushes, inspects usage, deletes it and flushes again. Look for `value=hello` and `exists_after_delete=false`. Run the same command again to reopen the instance. Its descriptor and empty bucket directory can outlive the process.
+Replace the last two arguments with the RS endpoint and test namespace ID. The [example](../../plugin/kitecache/examples/example.cc) links against the installed packages, inserts a key with a 60-second TTL, reads it, extends its lifetime, flushes, inspects usage, reads the published value through a separate Follower registration, deletes the key and flushes again. Look for `value=hello`, `follower=hello` and `exists_after_delete=false`. Run the same command again to reopen the instance. Its descriptor and empty bucket directory can outlive the process.
 
 The driver installs the header, static archives and CMake package under `output/kitecache/`. For a custom installation set `KYTESTORE_SDK_ROOT` and `KITECACHE_ROOT` to the matching prefixes when running the example. An external application can use [the example CMake project](../../plugin/kitecache/examples/CMakeLists.txt) as a starting point.
 
@@ -57,52 +57,144 @@ Run this configuration on two application hosts using the same pre-created names
 | `capacity_bytes` | Required positive limit on live, uncompressed user key plus value bytes. Remainder bytes go to the lowest bucket IDs. Each bucket evicts independently. |
 | `shard_count` and `bucket_count` | Required positive counts. The shard limit is 65,535. Assignment changes can move buckets between shards without changing either count. |
 | `replica_type`, `replica_count` and `ec` | Immutable protection of Data SST and separated value files. The default is one copy. For replicated data, set `replica_count` to 1–64. For `EcAw` or `EcUaw` leave the count at zero and set the EC geometry. |
-| `peer.read_only` | Set to 1 to join an existing instance for `Get` and `Exist`. Readers never acquire a writer grant. |
-| `peer.max_message_bytes` | Default 1 MiB, maximum 16 MiB. Use the same limit everywhere. A remote request needs 37 bytes plus the key and any Put value. A Get reply must fit the entire value. |
+| `run_as_read_follower` | Defaults to `false` for a writer. Set to `true` for a read-only follower serving published data. |
+| `shard_ids` | Optional distinct IDs in `[0, shard_count)` for either role. An empty vector requests one automatic writer shard or subscribes a follower to all shards. |
+| `takeover_vacant_shards` | Defaults to `true`. Allow this process to cover gaps in its own role. Set to `false` for strictly fixed local coverage. |
+| `follower` | Local read view cache, refresh interval, staleness bound and optional writer fallback. |
+| `peer.read_only` | With follower mode off, setting this to 1 selects a forwarding-only proxy for reads from the current writer. |
+| `publish_interval_ms` | Optional writer timer for dirty buckets. Default 0 disables the timer. Native publication and explicit `Flush()` still work. |
+| `peer.max_message_bytes` | Default 1 MiB, maximum 16 MiB. Use the same limit everywhere. A remote request needs 38 bytes plus the key and any Put value. A Get reply must fit the entire value. |
 | `peer.lease_ms` | Default 9 seconds. The writer renews its MS grant separately from RS membership. Its local admission window closes before expiry. |
 
 A writable opener uses a named lease to publish the instance descriptor. Concurrent initializers reuse the winning descriptor. A capacity, count or protection mismatch returns `CONFLICT` before peer registration. A reader cannot create the instance. If the listener fails after publication, fix its endpoint and reopen with the same configuration. Use a fresh namespace for KiteCache when moving from the earlier experimental Cache plugin. Build all participants against matching SDK and plugin versions.
 
+### Choose shard placement
+
+Use the same `KiteCache::Initialize` entry point on all hosts. For example, in a four-shard instance, configure one writer and one reader on separate hosts as follows. Each host also needs its own advertised address and the same instance settings.
+
+```cpp
+options.shard_count = 4;
+options.shard_ids = {0, 2};
+options.run_as_read_follower = false;
+options.takeover_vacant_shards = false;
+```
+
+```cpp
+options.shard_count = 4;
+options.shard_ids = {1, 3};
+options.run_as_read_follower = true;
+options.takeover_vacant_shards = true;
+```
+
+The writer serves Shards 0 and 2 locally. To accept mutations for 1 and 3, start another writer covering those shards. Without one, those mutations return `UNAVAILABLE` even when a reader covers both. With 128 buckets and no overrides, the writer owns 64 buckets. The reader subscribes to 1 and 3. It can temporarily cover 0 or 2 when those shards have no reader. The reader still needs previously published data to return a hit. Set `takeover_vacant_shards = false` on the reader as well to restrict it to 1 and 3. Duplicate and out-of-range IDs fail before descriptor creation. One SDK uses one RS registration, one TCP endpoint and one connection pool across its roles.
+
+| Gap in the cached topology | Temporary coverage | When a fixed member returns |
+|---|---|---|
+| No writer on a shard | Elected writers allowing takeover share the vacant buckets. The new owners need live MS grants. | Writers transfer the buckets back under fencing. |
+| No reader subscribed to a shard | One willing reader takes its subscription. Empty shards rotate across willing SDK IDs. | The temporary reader drops that subscription and retires unused views. |
+| No writer or reader available for the request | Return `UNAVAILABLE` without sending a packet. | A later background refresh can make new requests routable. |
+
+Read coverage and write ownership change independently. A reader never acquires a write lease, publishes data or runs cleanup. Multiple readers may subscribe to the same shard. One all-shard reader already covers every read subscription.
+
 ## Routing and ownership
 
-`KiteCache::BucketForKey` hashes the binary key with FNV-1a and reduces it modulo `bucket_count`. Bucket `i` initially belongs to shard `i % shard_count`. RS elects the oldest live writable member of a shard. Only an elected writer with a valid MS lease can serve that shard. Other writable members return `BUSY` until promotion.
+See [KiteCache routing and writer authority](../design/kitecache.md) for the relationship between registration, effective placement and MS grants. An SDK can be registered for several shards but hold only some of their grants.
+
+`KiteCache::BucketForKey` hashes the binary key with FNV-1a and reduces it modulo `bucket_count`. Bucket `i` initially belongs to shard `i % shard_count`. Committed bucket moves change this logical assignment. The oldest live writable SDK on each shard wins that election. A writer can be active on one shard and on standby on another. Standbys may submit forwarded requests. Only the destination with the bucket and a valid MS grant can execute mutations.
 
 ```mermaid
 sequenceDiagram
     participant App as Application
-    participant A as KiteCache SDK A
-    participant B as KiteCache SDK B
-    participant DB as Bucket on B
-    participant CS as ChunkServers
-    App->>A: Put or Get
-    A->>A: Hash key and consult local routes
-    alt A owns the bucket
-        A->>A: Check grant and execute locally
-    else B owns the bucket
-        A->>B: One TCP request with bucket and revision
-        B->>B: Validate sender, assignment and grant
-        alt Current owner
-            B->>DB: Apply TTL, LRU and quota
-            opt Cold input
-                DB->>CS: Read immutable file blocks
-                CS-->>DB: Return requested bytes
-            end
-            DB-->>B: Operation result
-            B-->>A: Reply after grant check
-        else Stale assignment
-            B-->>A: Refuse before execution
-            A->>A: Retry once only if the route changed
+    participant A as Origin SDK
+    participant B as Selected peer
+    participant RS as RootServer
+    loop Background refresh
+        A->>RS: Load membership and bucket assignments
+        A->>A: Build and install local routes
+    end
+    App->>A: KV operation, age 0
+    A->>A: Hash the key and look up the cached assignment
+    alt Local writer or subscribed reader
+        A->>A: Apply locally under a grant or read a published view
+    else No eligible peer
+        A->>A: Set UNAVAILABLE
+    else Forward once
+        A->>A: Choose writer for mutations or rotate read targets
+        A->>B: TCP request with bucket, revision and age 1
+        B->>B: Validate age, role and local coverage
+        alt Accepted
+            B-->>A: Local result
+        else Stale or unavailable
+            B-->>A: Error without another hop
         end
     end
-    A-->>App: Value, acknowledgement or error
+    A-->>App: Result or error
 ```
 
-Members refresh routing in the background. A hot operation with cached data and routes needs no synchronous RS or MS lookup. Cold file access, lease renewal, publication and topology changes can still use the control plane. A recipient never forwards the same request again.
+Routing uses a local snapshot. Background membership refresh and periodic assignment reconciliation can lag behind a change. A forwarding origin sends one `KCV2` request at most. A peer rejects an age other than 1. Stale assignments, unavailable views and interrupted requests return directly to the caller. A lost mutation response can mean `OUTCOME_UNKNOWN`. Cold file reads can still fetch Blob data.
 
-- `Info()` returns the local registration. `Topology` asks RS for membership. `BucketOwner` reads the local routing hint, including temporary takeover.
-- `LocalShard` returns the local serving set, revision and fence. A zero fence means the SDK has no active grant. The fence changes after reacquisition.
-- `ReassignBuckets` submits up to 1,024 changes in one atomic RS transaction. Supply the expected revision, a unique request ID and each bucket's old and new assigned shard. Repeat the identical request after an ambiguous response. The new revision describes the desired assignment. Each SDK switches its serving set asynchronously.
-- If a shard has no writer, active shards divide its buckets. New members preferentially fill vacancies. On handoff, the new owner restores the last published directory for each bound bucket. The old grant cannot publish over it.
+- `Info()` returns the SDK ID and first registered shard. `Topology()` copies the cached peer membership. `TopologySnapshot::Shards(id)` lists RS roles. `BucketOwner()` reports the effective writer for a bucket.
+- `LocalShard()` reports configured `shard_ids`, active writer `grants`, writable `buckets`, effective follower `read_shard_ids` and the assignment revision. Empty configured IDs on a follower mean all shards. Use the per-role grant list for fences.
+- `ReassignBuckets()` atomically changes up to 1,024 logical assignments using the expected revision and a unique request ID. Replay the identical assignment request after an ambiguous response. Each process adopts the revision asynchronously.
+- The writer renews a separate MS grant per elected shard on one thread. Admission covers the complete local set. A changed set or revoked grant can temporarily pause all local buckets while the SDK drains, binds and restores them. Each bucket publishes independently under its parent grant. A previous grant cannot publish over its successor.
+
+## Choose a read path
+
+| Client | Where Get and Exist run | During a writer outage |
+|---|---|---|
+| Writer | Locally owned bucket or one hop to an elected writer or serving follower. | Another writer may take over. A follower can serve published data. |
+| Read-only proxy | One hop to the effective writer, including unflushed values and normal LRU behavior. | Returns an error if no writer is available. |
+| Read follower | Local published view on subscribed shards. Otherwise one hop to a writer or serving follower. | Published views remain usable until the local confirmation deadline. |
+
+For each nonlocal read, writers and followers rotate across the effective writer and the readers covering the assigned shard. Each origin keeps an independent round-robin cursor per logical shard. A departed reader can still be selected until its membership expires and the local routes refresh. That request can return `UNAVAILABLE` even when the writer is healthy. A route failure does not establish whether the key exists. Different peers may return different versions. A writer can see pending writes while a follower reads only a published version. Repeated reads can go backwards. Use immutable versioned keys when this matters.
+
+For training workers that can tolerate delay, use two processes with the same instance settings as in `Join`. Configure each process's own advertised address. On **each writer**, insert `options.publish_interval_ms = 2000;` before initialization to publish small batches periodically. In **each reader**, insert the following before initialization.
+
+```cpp
+options.run_as_read_follower = true;
+auto& read = options.follower;
+read.refresh_interval_ms = 1000;
+read.max_staleness_ms = 5000;
+read.max_open_buckets = 64;
+read.fallback_to_writer = false;
+```
+
+These are the reader defaults. Keep clocks synchronized for TTL. Readers join an existing instance, reject mutations and never run compaction, eviction or cleanup. Use a writable standby if you need a replacement writer. `GetBucketUsage` still queries the owner.
+
+```mermaid
+sequenceDiagram
+    participant W as Writer
+    participant MS as MetaServer
+    participant F as Follower
+    participant CS as ChunkServers
+    W->>CS: Sync immutable files and bucket directory
+    W->>MS: Publish directory ID under live fence
+    MS-->>W: Head committed
+    F->>MS: Check opened buckets in batches
+    MS-->>F: Published IDs, including empty slots
+    alt Head changed
+        F->>CS: Open new directory and Data files
+        F->>F: Replace complete read view
+    else Same head
+        F->>F: Refresh confirmation time
+    end
+    F->>F: Get or Exist checks view age and TTL
+    opt Block absent locally
+        F->>CS: Fetch immutable block
+    end
+```
+
+The background worker warms subscribed buckets up to `max_open_buckets`, checks resident heads on its timer and replaces a view only after opening the new directory. A cold call records demand for a later refresh and returns `UNAVAILABLE`. A hot Get or Exist checks the local view deadline and TTL. It never inspects a head or waits for an open. A single bucket uses the lease head. Multiple buckets use [read-only head batches](../design/plugin-runtime.md#multiple-independent-heads-on-one-lease) of up to 1,024 IDs. A local LRU limits the number of resident views. A reader can observe different publications across buckets.
+
+**Visibility.** Small writes may stay in a writer MemTable indefinitely with the timer off. For a training epoch boundary, flush every owner and wait for readers to observe the new sample versions. Shorter timers can create more small SSTs. Publication time, refresh delay and storage I/O all contribute to lag. The staleness limit measures time since confirmation of the published pointer. It cannot bound the age of an unflushed write. An updated or deleted key can still appear in an earlier view. A writer crash can discard unpublished changes.
+
+**Failure handling.** During an MS outage, the reader can use a previously confirmed view until its staleness deadline. A lost input invalidates that view and the background worker retries the open. A missing or expired key returns `NOT_FOUND` for Get or false for Exist. Optional writer fallback applies only to unavailable or busy local views at the origin. An incoming peer request always terminates locally, even with fallback enabled.
+
+## Monitor a process
+
+`GetFollowerStats` and `GetMetricsText` read local state without issuing an RPC. To serve the metrics over HTTP, include `<kytestore/kitecache/metrics_endpoint.h>` and retain a `kytestore::kitecache::MetricsEndpoint` for the life of the cache. After successful initialization check the status of `endpoint.Start(cache, 0x7f000001u, 9108)`. Call `endpoint.Stop()` before `cache.Close()`. The listener is off by default. Use a private host-order IPv4 address for a remote collector. The endpoint has no TLS or authentication.
+
+Follow [Monitor KiteCache applications](cluster-admin.md#monitor-kitecache-applications) to register the endpoints and inspect the plugin dashboard. Compare the oldest head check age with your staleness limit. Correlate refresh failures, writer changes and cleanup events with stderr logs using `namespace_id`, `shard_id` and `sdk_id`.
 
 ## Bucket storage and eviction
 
@@ -211,3 +303,21 @@ The plugin driver builds and runs `kitecache_ut` separately from core UT. With t
 ```
 
 The first command starts a private cluster and exercises forwarding, reassignments, eviction, file cleanup and recovery. The second uses four 2 GiB disk images for 160 MiB flush and reopen cases. Select `--forwarding`, `--house-cleaner` or `--recovery` for a focused run. With custom directories, pass the core UT build and KiteCache build as the first two arguments. See the [test catalog](../../tests/README.md) and [shared SDK, RS and MS interfaces](../design/plugin-runtime.md).
+
+For a focused reader check, run `./plugin/kitecache/test-chaos.sh --follower`. For repeated training worker failures, select a new report path and run the following on one development host.
+
+```sh
+./plugin/kitecache/test-chaos.sh --training --followers 8 --samples 256 --seconds 60 --seed 17001 --report /tmp/kitecache-training.json
+```
+
+The [training driver](../../plugin/kitecache/tests/chaos/training.py) launches independent SDK processes and checks deterministic sample bytes through writer, proxy and Follower failures. It interrupts a writer during publication, replaces readers, takes all writers offline, cold-opens a Follower and restores writers. A correlated failure also removes one writer, the proxy and half the Followers before starting replacement SDKs. It finishes a complete fault cycle even if the time target has passed. After each replacement the driver verifies two full read rotations from each writer. It checks the exact destination IDs, one outbound call per probe and the sample bytes. Steady-state checks begin after both rotations converge.
+
+| JSON field | Interpretation |
+|---|---|
+| `status` and `faults` | A successful run reports `passed` after exercising all five failure types. |
+| `counts.verified_route_cycles` | Complete rotations across the other writer and all current followers. |
+| `counts.departed_read_targets` | Transition probes that still selected a departed SDK and failed. The field can be absent when zero. |
+| `latency_ms.read_routes_converged` | Time spent probing until both writer rotations passed. It excludes the earlier wait for writer ownership. |
+| `counts.interrupted_lost` | Loss of the private test key whose upload was interrupted before acknowledgement. The published corpus is checked separately. |
+
+These are local fault simulations. Validate throughput and skew separately on the intended training network.

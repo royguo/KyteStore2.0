@@ -1,16 +1,14 @@
 #include "bucket/bucket.h"
 
-#include <cstdio>
-
 #include "bucket/recovery.h"
 
 namespace kytestore::kitecache {
 Bucket::Bucket(const Sdk& sdk, const KiteCacheOptions& o, const std::string& identity, uint32_t id,
-               Ownership& ownership, const BucketResources& resources)
+               Ownership& ownership, const BucketResources& resources, Metrics& metrics)
     : options_(o),
       ownership_(ownership),
       resources_(resources),
-      publisher_(sdk, o, identity, id, ownership, resources) {
+      publisher_(sdk, o, identity, id, ownership, resources, metrics) {
   // Remainder bytes belong to the lowest IDs. Capacity never changes on reassignment.
   options_.capacity_bytes = o.capacity_bytes / o.bucket_count + (id < o.capacity_bytes % o.bucket_count);
 }
@@ -31,8 +29,7 @@ Status Bucket::CheckData(Status s) {
   if (!s.ok() && s.code != KYTESTORE_NOT_FOUND && store_) store_->ReleaseCursor();
   // Only native data errors qualify. NOT_FOUND on this path is an ordinary cache miss.
   if (s.code == KYTESTORE_CORRUPTION || s.code == KYTESTORE_CRC_FAILED) {
-    std::fprintf(stderr, "kitecache quarantine lease=%s reason=%s\n", ownership_.Resource().c_str(), s.message.c_str());
-    publisher_.Quarantine();
+    publisher_.Quarantine(s.code);
   }
   if (publisher_.RecoveryPending()) return {KYTESTORE_UNAVAILABLE, "bucket recovery pending", s.code};
   return s;
@@ -76,6 +73,8 @@ Status Bucket::Apply(Operation op, std::string_view key, std::string_view value,
         s = store_->Touch(key, ttl);
         break;
     }
+    if (options_.publish_interval_ms && s.ok() && op != Operation::Get && op != Operation::Exist)
+      dirty_.store(true, std::memory_order_relaxed);
     return CheckData(std::move(s));
   } catch (const std::bad_alloc&) {
     ownership_.Revoke();
@@ -89,6 +88,7 @@ Status Bucket::Maintain(std::atomic<bool>& canceled, EvictionVisit& visit) try {
   visit.visited = true;
   auto s = store_->Sweep(options_.eviction, visit.removed);
   if (!s.ok()) return CheckData(std::move(s));
+  if (options_.publish_interval_ms && visit.removed.Count()) dirty_.store(true, std::memory_order_relaxed);
   // A cold bucket may never fill a MemTable after losing its last key. Ask the publisher to
   // flush both CFs together. The engine owns all physical merges, including delete-heavy files.
   if (store_->HasDeletes() && Clock::now() >= next_delete_flush_) {
@@ -152,8 +152,12 @@ Status Bucket::Reopen() {
   return {};
 }
 
-Status Bucket::Flush(bool manual) try {
+Status Bucket::Flush(bool manual, bool periodic) try {
   if (retry_restore_) return Reopen();
+  // A timer observes visible mutations only. A Get promotion alone never forces out a tiny policy SST.
+  // Clear before sampling the write revision so a concurrent mutation remains pending for the next tick.
+  if (options_.publish_interval_ms && (manual || periodic) && dirty_.exchange(false, std::memory_order_relaxed))
+    manual = true;
   if (!manual && !publisher_.Pending()) return {};
   if (publisher_.RecoveryPending()) {
     auto s = Reopen();

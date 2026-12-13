@@ -17,7 +17,7 @@ struct EvictionVisit {
 class Bucket {
  public:
   Bucket(const Sdk&, const KiteCacheOptions&, const std::string& identity, uint32_t id, Ownership&,
-         const BucketResources&);
+         const BucketResources&, Metrics&);
   Status Prepare(bool clean, HouseCleaner&);
   // The controller calls this outside admission, after restore or after all foreground operations have drained.
   void Drain(HouseCleaner& cleaner) {
@@ -28,7 +28,7 @@ class Bucket {
   Status Apply(Operation, std::string_view key, std::string_view value, uint64_t ttl_ms, std::string& result,
                Reclaimed* victims = nullptr);
   Status Maintain(std::atomic<bool>& canceled, EvictionVisit& visit);
-  Status Flush(bool manual);
+  Status Flush(bool manual, bool periodic = false);
   Status Usage(BucketUsage&);
   Status Takeover(HouseCleaner& cleaner, const std::atomic<bool>& stopping, const BlobListPage* initial) {
     return publisher_.Takeover(cleaner, stopping, initial);
@@ -44,6 +44,7 @@ class Bucket {
   Ownership& ownership_;              // One shard grant covers the entire lifetime of this bucket.
   const BucketResources& resources_;  // Shard-wide RocksDB budget, shared across private stores.
   Publisher publisher_;               // Bound to this bucket's persistent slot.
+  std::atomic<bool> dirty_{false};    // An application mutation may need publication on the next timer tick.
   std::atomic<bool> retry_restore_{false};  // Keep an unreachable head closed while the controller retries it.
   std::mutex local_;  // Serializes KV operations and protects lazy creation and revision sampling.
   std::unique_ptr<BucketStore>

@@ -1,9 +1,11 @@
 #pragma once
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "kytestore/cpp/peer.h"
 namespace kytestore::kitecache {
+inline constexpr uint32_t kMaxLevels = 16;
 enum class Compression { kNone, kSnappy };
 
 enum class RecoveryPolicy {
@@ -49,6 +51,24 @@ struct HouseCleanerStats {
   uint64_t failures = 0;  // Interrupted bucket scans. A retry never reuses the failed page's snapshot.
 };
 
+// Opting in makes this SDK a read-only RS member. It can never take a writer grant.
+// Refresh age is measured from the last confirmed head lookup, not from the user's last Put.
+struct FollowerOptions {
+  uint32_t refresh_interval_ms = 1000;  // Period between background checks of opened buckets, at least 1 ms.
+  uint32_t max_staleness_ms = 5000;     // Fail closed after this long without confirmation, at least one interval.
+  uint32_t max_open_buckets = 64;       // LRU limit for resident views. Concurrent readers can pin replaced views.
+  bool fallback_to_writer = false;      // On view failure only, allow a peer read that may see unpublished data.
+};
+
+struct FollowerStats {
+  uint64_t views = 0;                // Resident bucket snapshots, including confirmed empty slots.
+  uint64_t oldest_check_age_ms = 0;  // Oldest last-confirmed head lookup, zero when there are no views.
+  uint64_t changed = 0;              // Opened snapshots, including the first observation of an empty slot.
+  uint64_t unchanged = 0;            // Head checks that reused the same local snapshot.
+  uint64_t errors = 0;               // Failed checks or opens, counted per bucket.
+  uint64_t fallbacks = 0;            // Requests sent to writer routing after a local failure.
+};
+
 struct KiteCacheOptions {
   uint64_t capacity_bytes = 0;  // Maximum live key + value bytes. Split evenly, remainder to lowest bucket IDs.
   uint16_t shard_count = 0;     // Required immutable shard count, 1 through 65,535.
@@ -72,12 +92,21 @@ struct KiteCacheOptions {
   Compression compression = Compression::kSnappy;  // Codec for new SST blocks and separated values.
   // Separate values at or above this size in bytes on flush. Zero keeps new values inline.
   uint64_t blob_threshold_bytes = 16ULL << 10;
-  // Only the active writer runs RocksDB. Compaction uses the writer's CPU and streams directly
+  // Only the active writer runs compaction. It uses the writer's CPU and streams directly
   // between Blobs without a local database directory. Deletion-heavy SSTs can trigger earlier.
   uint32_t l0_file_trigger = 8;         // RocksDB L0 compaction threshold per column family, 1..65535 files.
   uint32_t compaction_threads = 2;      // Concurrent compaction jobs across all buckets on this writer, 1..128.
   EvictionOptions eviction{};           // Local writer maintenance, independent of the namespace descriptor.
   HouseCleanerOptions house_cleaner{};  // Reclaim unreachable remote files, independent of TTL and capacity.
+  // Periodically publish small writes for followers even if the MemTable never fills. Zero disables this timer.
+  // Flush and native publication still work. This is a target interval, not a durability deadline.
+  uint32_t publish_interval_ms = 0;
+  bool run_as_read_follower = false;  // True joins as read-only and consumes published views on this SDK.
+  FollowerOptions follower{};         // Used only when run_as_read_follower is true.
+  // Distinct logical IDs in [0, shard_count). Empty requests one automatic writer role or all reads.
+  std::vector<uint16_t> shard_ids;
+  bool takeover_vacant_shards =
+      true;  // Allow temporary coverage of gaps in this role. Readers never take a write lease.
 };
 // Estimated current occupancy of a single bucket. All sizes are in bytes.
 struct BucketUsage {
@@ -92,12 +121,19 @@ struct BucketMove {
   uint16_t to_shard;    // Desired role. The original modulo role removes an override.
 };
 
+struct ShardGrant {
+  uint16_t shard_id = 0;  // An elected logical writer role in this namespace.
+  uint64_t fence = 0;     // Current MS fencing token for this role only.
+};
 struct ShardSnapshot {
   uint64_t sdk_id = 0;            // This SDK's RS identity.
-  uint16_t shard_id = 0;          // RS-assigned shard, including readers and standby writers.
+  uint16_t shard_id = 0;          // First registered role, matching Info(). See shard_ids for the full set.
   uint64_t revision = 0;          // Last locally installed RS assignment revision. Membership can change independently.
-  uint64_t fence = 0;             // Nonzero only for an active local shard grant. Changes on reactivation.
-  std::vector<uint32_t> buckets;  // Entire sorted local serving set. Empty while a handoff is in progress.
+  uint64_t fence = 0;             // First active fence, or zero without a grant. Use grants for individual roles.
+  std::vector<uint32_t> buckets;  // Sorted locally writable buckets, including delegated vacancies.
+  std::vector<uint16_t> shard_ids;       // Configured roles, including standbys. Empty on readers denotes all shards.
+  std::vector<uint16_t> read_shard_ids;  // Effective follower subscriptions, including temporary coverage.
+  std::vector<ShardGrant> grants;        // Active writer roles and tokens, sorted by shard ID. Empty on readers.
 };
 
 class KiteCache {
@@ -108,12 +144,12 @@ class KiteCache {
   KiteCache& operator=(const KiteCache&) = delete;
   // The caller owns sdk through Close. Serialize Initialize/Close with all uses of this instance.
   // Initialize registers the peer and loads routes. An elected writer restores its private store here.
-  // Standby writers join successfully and return BUSY for KV requests until background takeover completes.
+  // Standby writers can forward to another owner. During grant changes an operation can return BUSY.
   Status Initialize(const Sdk& sdk, const KiteCacheOptions&);
   void Close();
   PeerInfo Info() const;
   BlobId DescriptorId() const;
-  // Explicit membership query to RS. Reports shard writers independently of KiteCache placement.
+  // Cached peer membership, refreshed asynchronously. Reports shard writers independently of KiteCache placement.
   // Use LocalShard for the effective set on this SDK. Normal reads use the background snapshot.
   Status Topology(TopologySnapshot&) const;
   // Local routing hint including placement overrides and temporary takeover. It grants no write access.
@@ -121,7 +157,7 @@ class KiteCache {
   Status BucketOwner(uint32_t bucket_id, uint64_t& sdk_id) const;
   // Stable FNV-1a over binary key bytes, modulo bucket_count. Zero count returns UINT32_MAX.
   static uint32_t BucketForKey(std::string_view key, uint32_t bucket_count);
-  // Local snapshot only. The same grant protects every listed bucket.
+  // Local snapshot only. Each elected shard has its own grant.
   Status LocalShard(ShardSnapshot&) const;
   // Change up to 1024 assignments atomically. Initially bucket i is assigned to shard i % shard_count.
   // Retry with the same request ID, revision and set of moves after an ambiguous reply. Successful
@@ -131,19 +167,25 @@ class KiteCache {
   // Process-local counters. Readers and standbys that have never owned a bucket report zero.
   Status GetEvictionStats(EvictionStats& stats) const;
   Status GetHouseCleanerStats(HouseCleanerStats& stats) const;
+  Status GetFollowerStats(FollowerStats& stats) const;  // Zero on writers and forwarding readers.
+  // One process-local OpenMetrics document. No metadata or storage RPC is issued while collecting it.
+  Status GetMetricsText(std::string& text) const;
   // Zero-based ID. Queries the active owner, forwarding once for a nonlocal bucket. Errors preserve usage.
   // User bytes include unflushed writes and exclude expired entries. Storage estimates cover the last
   // published directory and its live files, excluding temporary outputs and objects awaiting reclamation.
   Status GetBucketUsage(uint32_t bucket_id, BucketUsage& usage) const;
   // An active writer accepts any binary key. Local calls run directly. Other calls go one peer hop
-  // to the bucket owner. Each remote request uses 37 bytes plus the key and Put value. The Get
+  // to an eligible endpoint. Each remote request uses 38 bytes plus the key and Put value. The Get
   // reply is the raw value. Configure peer.max_message_bytes consistently across the instance.
   // TTL starts at the owner in milliseconds, zero means no expiration. Get returns NOT_FOUND on miss.
   // Output arguments change only on success.
   // A Put that may exceed capacity waits for the owner's worker to reclaim space before committing.
   // Owner calls check the local grant. Cold reads fetch remote blocks. A successful mutation can be lost before Flush.
-  // Read-only Get and Exist forward to the elected owner. A stale route can return UNAVAILABLE.
-  // A route rejection before execution permits one retry on a changed route. Handoffs may still
+  // Read-only peers forward to the elected owner unless run_as_read_follower is set. A follower checks TTL locally,
+  // does not promote LRU entries and can return a previous published value until it refreshes.
+  // With no usable snapshot and no fallback, a follower reports UNAVAILABLE, not a cache miss.
+  // Nonlocal reads rotate among the effective writer and serving followers. Mutations go to the writer only.
+  // Each request has a one-hop budget. Stale routes and handoffs can
   // return BUSY or CONFLICT. A lost mutation reply returns OUTCOME_UNKNOWN and is never replayed.
   Status Put(std::string_view key, std::string_view value, uint64_t ttl_ms = 0) const;
   Status Get(std::string_view key, std::string& value) const;

@@ -3,7 +3,7 @@
 #include <string_view>
 
 namespace kytestore::kitecache {
-// Operation numbers are stable in the KCV1 peer protocol.
+// Operation numbers are stable in the KCV2 peer protocol.
 enum class Operation : uint8_t { Put = 1, Get = 2, Delete = 3, Exist = 4, Touch = 5 };
 
 // Views borrow the caller's arguments or the peer receive buffer through synchronous execution.

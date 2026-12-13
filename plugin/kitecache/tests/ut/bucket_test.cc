@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <thread>
 
 #include "bucket/files.h"
 #include "shard/ownership.h"
@@ -23,8 +25,7 @@ namespace kytestore::kitecache {
 struct BucketStoreTest {
   static engine::DB& Native(BucketStore& store) { return *store.db_; }
   // Reopen a copy containing only the native files that the remote directory carries.
-  static Status Reopen(BucketStore& from, BucketStore& to, const KiteCacheOptions& local = {},
-                       bool verify_inputs = false, std::string_view corrupt_value = {}) {
+  static void CopyFiles(BucketStore& from, BucketStore& to, bool data_only, std::string_view corrupt_value) {
     assert(from.Flush().ok() && to.Prepare().ok());
     bool injected = false;
     auto& native = Native(from);
@@ -34,6 +35,7 @@ struct BucketStoreTest {
     std::vector<engine::LiveFileStorageInfo> live;
     assert(native.GetLiveFilesStorageInfo(options, &live).ok());
     for (const auto& file : live) {
+      if (data_only && file.directory == kPolicyPath) continue;
       const auto dest = file.directory + "/" + file.relative_filename;
       if (file.file_type == engine::kCurrentFile) {
         assert(engine::WriteStringToFile(to.env_.get(), file.replacement_contents, dest).ok());
@@ -58,7 +60,29 @@ struct BucketStoreTest {
     }
     assert(native.EnableFileDeletions().ok());
     assert(injected == !corrupt_value.empty());
+  }
+  static Status Reopen(BucketStore& from, BucketStore& to, const KiteCacheOptions& local = {},
+                       bool verify_inputs = false, std::string_view corrupt_value = {}) {
+    CopyFiles(from, to, /*data_only=*/false, corrupt_value);
     return to.Open({}, true, local, nullptr, verify_inputs);
+  }
+  static Status OpenView(BucketStore& from, BucketStore& to, const BucketResources& shared,
+                         std::string_view corrupt_value = {}) {
+    CopyFiles(from, to, /*data_only=*/true, corrupt_value);
+    auto s = to.OpenReadOnly(shared);
+    if (s.ok()) assert(to.handles_.size() == 1);
+    return s;
+  }
+  static Status OpenRetiredView(BucketStore& from, BucketStore& to, const BucketResources& shared) {
+    CopyFiles(from, to, /*data_only=*/true, {});
+    std::vector<std::string> names;
+    assert(to.env_->GetChildren(to.Path(), &names).ok());
+    auto table = std::find_if(names.begin(), names.end(), [](const auto& name) { return name.ends_with(".sst"); });
+    assert(table != names.end() && to.env_->DeleteFile(to.Path() + "/" + *table).ok());
+    return to.OpenReadOnly(shared);
+  }
+  static Status ReadView(const BucketStore& view, std::string_view key, std::string* value = nullptr) {
+    return view.ReadOnly(key, value);
   }
   static engine::ColumnFamilyHandle* PolicyCF(BucketStore& store) { return store.handles_[BucketStore::kPolicy]; }
   static void CheckFamilies(BucketStore& store, bool flushed) {
@@ -270,6 +294,79 @@ static void TestExpiryDuringRead() {
   assert(db.Get("k", result).code == KYTESTORE_NOT_FOUND && result == "untouched");
   assert(db.Put("k", "other", 2).ok());
   assert(db.Touch("k", 0).code == KYTESTORE_NOT_FOUND && !Exists(db, "k"));
+}
+
+static void TestReadOnlyViews() {
+  using kytestore::kitecache::BucketResources;
+  using kytestore::kitecache::KiteCacheOptions;
+  KiteCacheOptions options;
+  options.compression = kytestore::kitecache::Compression::kNone;
+  options.blob_threshold_bytes = 1024;
+  BucketResources shared(4u << 20);
+  BucketStore writer(1u << 20, NowMs), view(0, NowMs), crossing(0, AdvancingClock);
+  const std::string binary("a\0", 2), large(8192, 'z');
+  now_ms = 100;
+  assert(writer.Open({}, false, options).ok());
+  assert(writer.Put("", "", 0).ok() && writer.Put("a", "inline", 0).ok() && writer.Put(binary, large, 10).ok());
+  std::string out = "untouched";
+  assert(BucketStoreTest::ReadView(view, binary, &out).code == KYTESTORE_CLOSED && out == "untouched");
+  assert(BucketStoreTest::OpenView(writer, view, shared).ok());
+  auto& native = BucketStoreTest::Native(view);
+  const auto sequence = native.GetLatestSequenceNumber();
+  const auto data = native.GetOptions();
+  assert(data.num_levels == kytestore::kitecache::kMaxLevels && data.blob_cache == shared.blocks);
+  engine::ColumnFamilyMetaData meta;
+  native.GetColumnFamilyMetaData(&meta);
+  assert(meta.blob_file_count == 1);
+  assert(native.Put({}, "a", "rejected").IsNotSupported());
+
+  // No policy files are present. All readers share one immutable DB, but never a mutable cursor.
+  std::barrier start(4);
+  std::vector<std::thread> readers;
+  for (int i = 0; i < 4; ++i) {
+    readers.emplace_back([&] {
+      std::string result;
+      start.arrive_and_wait();
+      for (int j = 0; j < 32; ++j) {
+        assert(BucketStoreTest::ReadView(view, binary).ok());
+        assert(BucketStoreTest::ReadView(view, binary, &result).ok() && result == large);
+        assert(BucketStoreTest::ReadView(view, "a", &result).ok() && result == "inline");
+        assert(BucketStoreTest::ReadView(view, "absent", &result).code == KYTESTORE_NOT_FOUND && result == "inline");
+        assert(BucketStoreTest::ReadView(view, "", &result).ok() && result.empty());
+      }
+    });
+  }
+  for (auto& reader : readers) reader.join();
+  assert(!view.Changed() && native.GetLatestSequenceNumber() == sequence);
+
+  // The index still proves existence without fetching a separated value. A bad value must
+  // surface as an input error, never a KV miss. Use a cold cache to force a checksum check.
+  BucketResources cold(4u << 20);
+  BucketStore damaged(0, NowMs);
+  assert(BucketStoreTest::OpenView(writer, damaged, cold, large).ok());
+  assert(BucketStoreTest::ReadView(damaged, binary).ok());
+  assert(BucketStoreTest::ReadView(damaged, binary, &out).code == KYTESTORE_CORRUPTION && out == "untouched");
+
+  // A retired SST may be discovered at open or at the first seek, depending on native file preloading.
+  BucketStore retired(0, NowMs);
+  auto missing = BucketStoreTest::OpenRetiredView(writer, retired, cold);
+  if (missing.ok()) missing = BucketStoreTest::ReadView(retired, "a", &out);
+  assert(!missing.ok() && missing.code != KYTESTORE_NOT_FOUND && out == "untouched");
+
+  assert(BucketStoreTest::OpenView(writer, crossing, shared).ok());
+  now_ms = 109;
+  assert(BucketStoreTest::ReadView(view, binary).ok());
+  assert(BucketStoreTest::ReadView(crossing, binary, &out).code == KYTESTORE_NOT_FOUND && out == "untouched");
+  now_ms = 110;
+  assert(BucketStoreTest::ReadView(view, binary).code == KYTESTORE_NOT_FOUND);
+  assert(BucketStoreTest::ReadView(view, binary, &out).code == KYTESTORE_NOT_FOUND && out == "untouched");
+  assert(BucketStoreTest::ReadView(view, "a", &out).ok() && out == "inline");
+
+  // A new publication installs an independent view. Calls holding the old one can still finish.
+  BucketStore replaced(0, NowMs);
+  assert(writer.Put("a", "new", 0).ok() && BucketStoreTest::OpenView(writer, replaced, shared).ok());
+  assert(BucketStoreTest::ReadView(replaced, "a", &out).ok() && out == "new");
+  assert(BucketStoreTest::ReadView(view, "a", &out).ok() && out == "inline");
 }
 
 static void TestSeparatedValues() {
@@ -689,19 +786,23 @@ static void TestBucketPlacement() {
   options.bucket_count = 15;
   options.shard_count = 5;
   Plan plan;
-  plan.Place({0, 0, 0, 0, 0});
+  std::vector<kytestore::TopologyMember> writers(5);
+  plan.Place(writers);
   assert(plan.Select(options, 0).empty());
   // Shards 1 and 4 independently serve their own buckets. Vacant shards 0, 2 and 3 are striped
   // across them in bucket order. This is a KiteCache policy and must also work for a missing shard 0.
-  plan.Place({0, 17, 0, 0, 9});
+  writers[1].sdk_id = 17;
+  writers[4].sdk_id = 9;
+  plan.Place(writers);
   assert(plan.Select(options, 0).empty());
   assert(plan.Select(options, 1) == std::vector<uint32_t>({0, 1, 3, 6, 7, 10, 11, 13}));
   assert(plan.Select(options, 4) == std::vector<uint32_t>({2, 4, 5, 8, 9, 12, 14}));
-  plan.Place({33, 17, 20, 21, 9});
+  for (auto& writer : writers) writer.sdk_id = 1;
+  plan.Place(writers);
   for (uint32_t i = 0; i < options.bucket_count; ++i) assert(plan.Route(i, 5) == i % 5);
   // The highest valid shard ID must stay distinct from the vacant-rank sentinel.
-  std::vector<uint64_t> writers(UINT16_MAX);
-  writers.back() = 42;
+  writers.assign(UINT16_MAX, {});
+  writers.back().sdk_id = 42;
   plan.Place(writers);
   assert(plan.Route(0, UINT16_MAX) == UINT16_MAX - 1 && plan.Route(UINT32_MAX, UINT16_MAX) == UINT16_MAX - 1);
 }
@@ -941,6 +1042,7 @@ void kytestore::kitecache::tests::BucketTests() {
   TestEvictionAndRecovery();
   TestTtlCompaction();
   TestExpiryDuringRead();
+  TestReadOnlyViews();
   TestSeparatedValues();
   TestBinarySeek();
   TestPolicyRecovery();
