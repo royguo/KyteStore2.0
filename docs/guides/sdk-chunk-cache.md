@@ -15,7 +15,7 @@ chunk-cache-block-bytes: 8388608
 chunk-cache-policy: lru
 ```
 
-Load the file with C++ `sdk.InitializeFromFile("sdk.yml")` or C `kytestore_blob_client_init_from_file`. Open the Blob read-only and use the usual synchronous or asynchronous `PRead` and `MultiPRead` calls. C++ applications using code-based configuration can set the same fields on `kytestore::SdkOptions`. C applications pass a `kytestore_blob_cache_options_t` to `kytestore_blob_client_init_with_cache_options`. [C++ API](../../include/kytestore/cpp/sdk.h) · [C API](../../include/kytestore/c/blob.h)
+Java applications can use `BlobClient.fromFile(Path)` or [configure the cache in code](java-sdk.md#estimate-storage-and-enable-the-local-chunk-cache). Load the file with C++ `sdk.InitializeFromFile("sdk.yml")` or C `kytestore_blob_client_init_from_file`. Open the Blob read-only and use the usual synchronous or asynchronous `PRead` and `MultiPRead` calls. C++ applications using code-based configuration can set the same fields on `kytestore::SdkOptions`. C applications pass a `kytestore_blob_cache_options_t` to `kytestore_blob_client_init_with_cache_options`. [C++ API](../../include/kytestore/cpp/sdk.h) · [C API](../../include/kytestore/c/blob.h)
 
 | Setting | Meaning |
 | --- | --- |

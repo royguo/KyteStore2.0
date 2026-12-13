@@ -1,7 +1,12 @@
 package io.kytestore;
 
 /** Primary and underlying public C ABI status codes. Zero means success. */
-public record BlobStatus(int code, int causeCode) {
+public record BlobStatus(int code, int causeCode) implements java.io.Serializable {
+    private static final long serialVersionUID = 1L;
+
+    // JNI callbacks return both 32-bit status words without allocating another Java object.
+    long packed() { return ((long)causeCode << 32) | Integer.toUnsignedLong(code); }
+
 @java_status_codes@
     void check() {
         if (code != OK) throw new BlobException(code, causeCode);

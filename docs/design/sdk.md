@@ -1,7 +1,7 @@
 # SDK interfaces
 
 The [C entry points](../../src/sdk/c_api/) delegate to the [native Blob implementation](../../src/sdk/core/).
-The optional Java 17 binding uses JNI to call that ABI. It exposes Blob metadata, names and synchronous and asynchronous I/O. [Java SDK guide](../guides/java-sdk.md)
+The optional Java 17 binding uses JNI to call that ABI. It exposes Blob metadata, names, synchronous and asynchronous I/O, Chunk cache configuration, usage estimates, leases, resource assignments, SDK membership and opt-in TCP Peer connections. [Java SDK guide](../guides/java-sdk.md)
 
 ## Blob interface
 

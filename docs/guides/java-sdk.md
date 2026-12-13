@@ -29,6 +29,25 @@ var id = client.create(name, BlobClient.CreateOptions.replicated(1 << 20, 1), 42
 var same = client.lookup(name, 42);
 ```
 
+For byte-exact namespace names and descriptions, pass `BlobName` to `createNamespace` and `renameNamespace` and use `listNamespaceBytes`. The string methods decode UTF-8. Namespace IDs range from 1 to 65535. As in C++, `0` selects namespace 1 for Blob creation, lookup, listing, usage estimates, leases and topology. Namespace mutations and prefix deletion require an explicit positive ID.
+
+## Estimate storage and enable the local Chunk cache
+
+`BlobClient.estimateBlobUsage(client.stat(id))` computes a single Blob estimate from a stat. The calculation itself performs no RPC. `client.getNamespaceUsage(42)` scans the namespace through MetaServer and counts each Blob once, even with hard links. Concurrent changes may span pages. Both return retained `logicalBytes()` and estimated `physicalBytes()` including replicas or parity and allocation overhead. Poll namespace totals outside the I/O path.
+
+The [local Chunk cache](sdk-chunk-cache.md) is off by default. This example shares a 10 GiB LRU budget across one client's handles on a writable filesystem with direct I/O. A zero block size selects the 8 MiB default.
+
+```java
+var cache = new BlobClient.ChunkCache(java.nio.file.Path.of("/mnt/local-ssd/kytestore"),
+    10L << 30, 0, BlobClient.ChunkCache.Policy.LRU);
+try (var client = BlobClient.connect(endpoints, BlobClient.Options.DEFAULT.withChunkCache(cache))) {
+    System.out.println(client.getNamespaceUsage(42));
+    System.out.println(client.metrics());
+}
+```
+
+Look for `kytestore_sdk_chunk_cache_used_bytes` in the metrics. Closing the client ends that cache session.
+
 ## Unlink names by prefix
 
 `unlinkByPrefix` requires an explicit namespace ID (1 through 65535) and a nonempty byte prefix. It unlinks each listed name from its observed Blob ID. Names outside the prefix stay bound to the same Blob. Removing the last name retires the Blob. Each page reads a separate snapshot, so pause writers and other name changes when you need to remove every match.
@@ -47,6 +66,76 @@ Inspect `result.status().code()` and `causeCode()` even when `failed()` is zero.
 When `hasMore()` is true, verify that the prefix still belongs to the intended workload before resuming. Reuse the same namespace and prefix and pass `result.nextAfter()` as the fourth option. This exclusive cursor stops before the first failure. Keep it as a `BlobName` to preserve the bytes. A completed scan returns an empty cursor.
 
 The two-argument call `client.unlinkByPrefix(42, prefix)` uses the native defaults of 256 names per page, eight concurrent unlinks and unlimited pages. All pages share one control request timeout. Set a numeric option to zero to use its default. A page can contain up to 256 names and the concurrency limit is 64.
+
+Pass a fourth argument of type `BlobClient.PageCheck` to check authority after listing each nonempty page and before unlinking any name on that page. Return a `BlobStatus` or throw `BlobException`. A non-OK status preserves progress and stops before the page. The check and deletion are separate operations. A different unchecked exception escapes the call. Keep the callback short and leave the client open.
+
+## Use the plugin APIs
+
+These APIs are part of the Blob JAR. They share the client's C ABI implementation. A plain `BlobClient` starts no Peer listener, heartbeat or connection pool. The Java interfaces keep native pointers private.
+
+| C++ interface | Java entry point | What the caller manages |
+| --- | --- | --- |
+| `Sdk` lease methods | `client.leases(42)` | Named MetaServer grants, renewal deadlines and fenced Blob publication |
+| `ResourceTopology` | `client.resourceTopology(42, directory)` | RootServer ownership of resources by named groups in one assignment map |
+| `PluginTopology` | `client.topology(42, group, shardCount)` | RootServer registrations of SDK endpoints and their shard placements |
+| `PeerConnection` | `topology.openPeer(...)` or `topology.openPeerWithBackgroundRoutes(...)` | An independent TCP pool, registration, automatic heartbeats and a concurrent binary handler |
+
+Use `BlobName.of(...)` for UTF-8 identifiers or `BlobName.ofBytes(...)` for exact bytes. Java `long` carries all 64 bits of owner IDs, resource IDs, revisions and fences. Compare unsigned values with `Long.compareUnsigned`.
+
+### Leases and published heads
+
+Use a distinct nonzero owner ID for each holder. TTL is in milliseconds, up to 86,400,000. A successful acquisition returns the owner, fence, expiry on the metastore clock in microseconds and an optional Blob head. The example publishes an existing Blob in namespace 42.
+
+```java
+var leases = client.leases(42);
+var resource = BlobName.of("catalog/writer");
+var grant = leases.acquire(resource, ownerId, 30_000);
+try {
+    leases.publishHead(resource, grant, id);
+} finally {
+    leases.release(resource, grant);
+}
+System.out.println(leases.inspect(resource).head());
+```
+
+The published pointer survives release. A stale owner or fence cannot publish. Renew before expiry and serialize renewals for each grant through one client. Use the returned state from `renew`. For `batchRenew`, pass 1 to 256 distinct renewals, a common TTL and a positive RPC timeout. Check each result in input order. A conflict has no renewed state. An RPC failure throws and does not confirm any new deadlines.
+
+Use `bindHeads` to bind 1 to 1024 strictly increasing unsigned slot IDs to a live grant, then `publishBoundHead` to replace a single pointer. `inspectHeads` reads a snapshot without acquiring a grant. Empty slots return `Optional.empty()`. Readers must tolerate reclamation of the referenced files.
+
+### Resource assignments
+
+Read `map.readAssignments()` to obtain the revision, owner groups, `resourcesOf(group)` and `ownerOf(id)`. To move resources 5, 6 and 7 together, use the observed revision and a unique request ID of up to 32 bytes.
+
+```java
+var map = client.resourceTopology(42, BlobName.of("training"));
+var snapshot = map.readAssignments();
+long committed = map.transferResources(snapshot.revision(), requestId, BlobName.of("B"), BlobName.of("A"), 5, 6, 7);
+```
+
+Use `BlobName.EMPTY` as the source to claim unassigned IDs or as the destination to release them. `applyAssignments` accepts different source and destination groups in one batch. A stale revision or wrong owner rejects the entire change. Retry an uncertain result with the same request ID, revision and changes.
+
+### Membership and Peer calls
+
+Fix the group's shard count at 1 to 65535. Each endpoint serves a nonempty set of distinct zero-based shards, with one writer and any number of readers per shard. For manual membership, create a `topology.ticket(ipv4, port, readOnly, ttlMs, placement)`, call `join()`, periodically `renew()`, and `leave()` or close it before closing the client. Retry an uncertain join using that same ticket. `topology.list()` returns a snapshot with `members()`, `find(sdkId)`, `shards(sdkId)` and `writer(shard)`.
+
+A managed Peer registers itself. The following loopback example starts a writer and a reader with separate registrations on the same host. The handler echoes binary payloads. Use a reachable host-order IPv4 address when running on multiple machines. The full `PeerConnection.Options` constructor controls the bind address, port, lease, idle retention, timeout, route refresh, socket limits, worker count and maximum message size.
+
+```java
+var topology = client.topology(42, BlobName.of("echo"), 4);
+var placement = new PluginTopology.Placement(java.util.List.of(0, 2), 0);
+int loopback = 0x7f000001;
+PeerConnection.Handler echo = (source, request) -> request;
+try (var writer = topology.openPeer(new PeerConnection.Options(loopback, false), placement, echo);
+     var reader = topology.openPeerWithBackgroundRoutes(new PeerConnection.Options(loopback, true), placement, echo)) {
+    long destination = reader.cachedWriter(2);
+    byte[] reply = reader.call(destination, new byte[]{1, 2, 3});
+    System.out.println(writer.info().sdkId() + " replied with " + reply.length + " bytes");
+}
+```
+
+`openPeer` resolves routes on demand. The background variant loads routes before returning and refreshes them on a worker. Its `cachedTopology`, `cachedWriter`, `cachedWriters` and `cachedWriterMembers` use local snapshots. A vacant shard returns `NOT_FOUND` for a single lookup or a zero SDK ID in a range. Expired routes return `UNAVAILABLE`.
+
+Handlers can run concurrently. Throw `BlobException` to send a status and cause. Unexpected handler exceptions return `INTERNAL`. Use `stopHeartbeat()` for terminal withdrawal, including from a handler. Close outside handlers to drain calls, leave the group and release worker references. An open peer keeps its client busy.
 
 ## Run the installed example
 
