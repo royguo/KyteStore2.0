@@ -55,6 +55,10 @@ header a {
   text-decoration: none;
   color: #c4e2db;
 }
+header a[aria-current="page"] {
+  color: #fff;
+  border-bottom: 2px solid #8edccc;
+}
 header a:hover {
   text-decoration: underline;
 }
@@ -202,6 +206,10 @@ td small {
   color: #076249;
   background: #e1f4e9;
 }
+.badge.follower {
+  color: #235b7d;
+  background: #e3f1fa;
+}
 .warn {
   background: #fff0d6;
   color: #78501d;
@@ -255,4 +263,16 @@ pre {
   main {
     padding-top: 18px;
   }
+}
+.plugin-setup summary {
+  cursor: pointer;
+  padding: 14px 18px;
+  font-weight: 600;
+}
+.plugin-setup ol {
+  padding: 0 32px;
+  margin: 0 0 14px;
+}
+.plugin-setup p {
+  padding: 14px 18px;
 }

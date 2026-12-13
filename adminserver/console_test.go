@@ -123,7 +123,30 @@ func TestOccupiedMonitoringPort(t *testing.T) {
 	if _, err = monitorPlan(c, home, state); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"cluster", "disks", "health", "control"} {
+	if raw, err := os.ReadFile(pluginTargetsPath(state)); err != nil || string(raw) != "[]\n" {
+		t.Fatal("first boot requires empty plugin discovery", err)
+	}
+	if err = pluginTargets([]string{"--plugin", "kitecache", "--state", state, "10.0.0.12:9108"}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = monitorPlan(c, home, state); err != nil {
+		t.Fatal(err)
+	}
+	// A restart reprovisions dashboards and scrape jobs but preserves the operator's target set.
+	raw, err := os.ReadFile(pluginTargetsPath(state))
+	if err != nil || !bytes.Contains(raw, []byte("10.0.0.12:9108")) {
+		t.Fatal("plugin targets lost on restart", err)
+	}
+	cfg, err := os.ReadFile(filepath.Join(state, "prometheus.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{"job_name: kytestore-plugin", "follow_redirects: false", "honor_timestamps: false", "file_sd_configs:", pluginTargetsPath(state), "regex: kytestore_kitecache_.+"} {
+		if !bytes.Contains(cfg, []byte(required)) {
+			t.Fatalf("missing %s from plugin scrape policy", required)
+		}
+	}
+	for _, name := range []string{"cluster", "disks", "health", "control", "kitecache"} {
 		raw, err := os.ReadFile(filepath.Join(state, "dashboard-files", name+".json"))
 		if err != nil || !bytes.Contains(raw, []byte(`"url": "https://console.example/"`)) {
 			t.Fatal("dashboard omitted the configured public console origin", name, err)

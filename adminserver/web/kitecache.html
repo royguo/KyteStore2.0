@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>KiteCache · KyteStore plugins</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/kitecache.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="mark" aria-hidden="true">K</span>KyteStore <span class="slash">/</span>
+        <span class="muted">AdminServer</span>
+      </div>
+      <nav>
+        <a href="/">Topology</a><a href="/plugins/kitecache" aria-current="page">Plugins</a>
+        <a id="history" hidden href="/grafana/d/kytestore-kitecache/">KiteCache history</a>
+      </nav>
+    </header>
+    <main>
+      <section class="heading">
+        <div>
+          <small>Plugins</small>
+          <h1>KiteCache</h1>
+          <p id="stamp" class="muted" aria-live="polite">Checking monitoring…</p>
+        </div>
+        <div class="filters">
+          <label>Namespace <select id="namespace"><option value="">All</option></select></label>
+          <button id="refresh">Refresh view</button>
+        </div>
+      </section>
+      <p id="notice" role="status" hidden></p>
+      <section class="cards" aria-label="KiteCache summary">
+        <article><small>Targets up</small><strong id="targets">—</strong><span>Across all namespaces</span></article>
+        <article><small>Active writers</small><strong id="writers">—</strong><span>Live local grants</span></article>
+        <article><small>Followers</small><strong id="followers">—</strong><span id="views"></span></article>
+        <article><small>Oldest check</small><strong id="age">—</strong><span>Across follower views</span></article>
+        <article><small>Get hit rate</small><strong id="hit-rate">—</strong><span id="get-counts"></span></article>
+        <article><small>Request errors</small><strong id="errors">—</strong><span id="error-counts"></span></article>
+        <article><small>Keys removed</small><strong id="removals">—</strong><span id="key-counts"></span></article>
+        <article><small>Remote names unlinked</small><strong id="unlinked">—</strong><span id="cleaner-failures"></span></article>
+      </section>
+      <small>Totals include only online SDKs in the selected namespace. Each SDK counts events since its cache opened. Get hit rate excludes errors.</small>
+      <section class="panel">
+        <div class="bar">
+          <h2>Application processes</h2>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Endpoint</th><th>Namespace</th><th>Shard / SDK</th><th>Role</th>
+                <th>Owned buckets</th><th>Views</th><th>Oldest check</th><th>Fallbacks</th><th>Grant losses</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p id="empty">Waiting for scrape data…</p>
+        <div class="bar">
+          <small>A Proxy forwards reads to the writer. A Standby can acquire a writer grant. Check age measures
+            time since confirmation of the oldest view. It does not measure how far the data trails the writer.</small>
+        </div>
+      </section>
+      <details id="setup" class="panel plugin-setup">
+        <summary>Connect KiteCache applications</summary>
+        <ol>
+          <li>Enable bundled monitoring when deploying AdminServer. In your application, start <code>MetricsEndpoint</code> on a trusted loopback or private IPv4 address. You can also serve <code>KiteCache::GetMetricsText</code> at <code>GET /metrics</code> through an existing HTTP server. Keep metrics and peer traffic on separate ports.</li>
+          <li>In the installed AdminServer directory, replace these examples with all management addresses for this cluster. Use the same <code>--state</code> directory as <code>serve</code>.</li>
+        </ol>
+        <pre>./bin/kytestore-admin plugin-targets --plugin kitecache 10.0.0.8:9108 10.0.0.9:9108</pre>
+        <p>The command replaces the target list. Use <code>--clear</code> in place of addresses to remove them.
+          Allow two 15-second scrape intervals, then refresh. Open KiteCache history for request rates, P99 latency,
+          follower refreshes, ownership changes and cleanup.</p>
+      </details>
+    </main>
+  </body>
+</html>
