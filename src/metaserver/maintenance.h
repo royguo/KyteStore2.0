@@ -10,7 +10,7 @@
 namespace kyte::meta {
 struct DiskSession {
   kytestore::ChunkServerTarget target;  // Stable node and disk identity.
-  uint64_t session_id = 0;              // Current RS registration of this disk.
+  uint64_t session_id = 0;              // Current Coordinator registration of this disk.
 };
 
 struct ReplicaObservation {
@@ -135,7 +135,7 @@ struct CleanupWork {
   uint64_t creation_tag = 0;           // Require this private tag when the detached incarnation UID is unknown.
 };
 struct ResolutionFailed {};          // The control plane could not resolve the target.
-struct InstallTargetUnavailable {};  // Direct target failure, distinct from a source or an RS outage.
+struct InstallTargetUnavailable {};  // Direct target failure, distinct from a source or a Coordinator outage.
 struct ChunkProbe {
   // An empty observation means the named binding could not be reached or was absent.
   std::optional<ReplicaObservation>

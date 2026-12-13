@@ -3,15 +3,15 @@
 #include "common/system_util.h"
 
 namespace kyte::protocol {
+using coordinator::Code;
 using kytestore::SystemUtil;
-using root::Code;
-root::Result MetaHeartbeatWire::Encode(const MetaHeartbeat& r, Frame& frame) {
+coordinator::Result MetaHeartbeatWire::Encode(const MetaHeartbeat& r, Frame& frame) {
   if (!r.cluster_id || !r.session || !SystemUtil::ValidStorageId(r.node_id) || !SystemUtil::ValidStorageId(r.disk_id))
     return {Code::kInvalidArgument, "invalid MetaServer heartbeat"};
   EncodeFields(frame, kPrefix, {"HEARTBEAT", r.node_id, r.disk_id, r.session, r.cluster_id});
   return {};
 }
-root::Result MetaHeartbeatWire::Decode(const Frame& frame, MetaHeartbeat& out) {
+coordinator::Result MetaHeartbeatWire::Decode(const Frame& frame, MetaHeartbeat& out) {
   Fields f{};
   uint64_t session, cluster_id;
   if (Split(frame, f) != 6 || f[0] != kPrefix || f[1] != "HEARTBEAT" || !SystemUtil::ValidStorageId(f[2]) ||
@@ -21,12 +21,13 @@ root::Result MetaHeartbeatWire::Decode(const Frame& frame, MetaHeartbeat& out) {
   out = {std::string(f[2]), std::string(f[3]), session, cluster_id};
   return {};
 }
-void MetaHeartbeatWire::Reply(uint64_t cluster_id, uint64_t session, const root::Result& status, Frame& frame) {
+void MetaHeartbeatWire::Reply(uint64_t cluster_id, uint64_t session, const coordinator::Result& status, Frame& frame) {
   EncodeFields(frame, kPrefix,
                {"ACK", session, static_cast<unsigned>(status.code), cluster_id, EncodeHint(status),
                 static_cast<unsigned>(status.cause)});
 }
-root::Result MetaHeartbeatWire::CheckReply(uint64_t cluster_id, uint64_t session, const Frame& frame, bool* verified) {
+coordinator::Result MetaHeartbeatWire::CheckReply(uint64_t cluster_id, uint64_t session, const Frame& frame,
+                                                  bool* verified) {
   if (verified) *verified = false;
   Fields f{};
   uint64_t confirmed, code, reply_cluster_id, cause;
@@ -35,7 +36,7 @@ root::Result MetaHeartbeatWire::CheckReply(uint64_t cluster_id, uint64_t session
       !SystemUtil::ParseUnsigned(f[4], reply_cluster_id) || !SystemUtil::ParseUnsigned(f[6], cause) ||
       !kytestore::client::IsValidCode(cause))
     return {Code::kProtocolError, "invalid MetaServer heartbeat acknowledgement"};
-  root::Result result{static_cast<Code>(code), code ? "MetaServer rejected heartbeat" : ""};
+  coordinator::Result result{static_cast<Code>(code), code ? "MetaServer rejected heartbeat" : ""};
   result.cause = static_cast<Code>(cause);
   if (!DecodeHint(f[5], result)) return {Code::kProtocolError, "invalid heartbeat reply evidence"};
   if (reply_cluster_id != cluster_id && result.code != Code::kClusterMismatch &&

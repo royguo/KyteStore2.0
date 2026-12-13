@@ -30,13 +30,13 @@ Status kytestore_blob_peer_open(kytestore_blob_client_t* client, kytestore_topol
   if (!client) return {KYTESTORE_CLOSED, 0};
   if (!handler || !out || *out || !scope.shard_count || !scope.group.data || !scope.group.size ||
       scope.group.size > 128 || background > 1 ||
-      !kyte::root::topology::ValidPlacement(scope.shard_count, options.read_only, placement) ||
+      !kyte::coordinator::topology::ValidPlacement(scope.shard_count, options.read_only, placement) ||
       !Runtime::Configure(options))
     return {KYTESTORE_INVALID_ARGUMENT, 0};
   return Guard([&]() -> Status {
     kytestore::TopologyScope group{scope.namespace_id ? scope.namespace_id : uint16_t(KYTESTORE_DEFAULT_NAMESPACE_ID),
                                    std::string(scope.group.data, scope.group.size), scope.shard_count};
-    // After a crash the OS may recycle a port while its old RS ticket is still live. Retry only
+    // After a crash the OS may recycle a port while its old Coordinator ticket is still live. Retry only
     // an explicit rejection of an automatically selected endpoint, never an ambiguous registration.
     for (unsigned attempt = 1;; ++attempt) {
       std::unique_ptr<kytestore_peer> peer(new kytestore_peer{{*client, group, options, handler, context}});

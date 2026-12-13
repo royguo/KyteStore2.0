@@ -1,5 +1,7 @@
 # Release notes
 
+The cluster directory service is now called [Coordinator](../docs/design/coordinator.md). Notes through v2.2.0 keep the service name and commands shipped with each release. See [Coordinator deployment settings](../docs/design/service-discovery.md#coordinator-deployment-settings) when upgrading.
+
 | Version | Highlights |
 | --- | --- |
 | [v2.2.0](v2.2.0.md) | Adds KiteCache, opt-in RDMA, Java coordination and peer APIs, and shard monitoring in AdminServer. |

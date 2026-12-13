@@ -56,7 +56,7 @@ if(BUILD_TESTING)
   if(KYTE_ENABLE_SPDK AND KYTE_TEST_POSTGRES_INTEGRATION)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME blob_java_cluster COMMAND "${Python3_EXECUTABLE}"
-      "${PROJECT_SOURCE_DIR}/tests/ut/integration/run_java_cluster.py" "$<TARGET_FILE_DIR:kytestore_rootserver>"
+      "${PROJECT_SOURCE_DIR}/tests/ut/integration/run_java_cluster.py" "$<TARGET_FILE_DIR:kytestore_coordinator>"
       ${java_contract})
     set_tests_properties(blob_java_cluster PROPERTIES TIMEOUT 120 LABELS "ut;integration"
                          FAIL_REGULAR_EXPRESSION "WARNING in native method")

@@ -77,17 +77,17 @@ int Entry(int, char**) {
 }  // namespace mini_cluster_io
 #endif
 #ifdef KYTE_TEST_POSTGRES_INTEGRATION
-namespace rootserver_process {
+namespace coordinator_process {
 int Entry(int, char**) {
   const auto path = std::string(KYTE_TEST_SOURCE_DIR) + "/tests/ut/integration/";
   std::vector<std::string> args{KYTE_TEST_PYTHON, path + "postgres_fixture.py", KYTE_TEST_PYTHON,
-                                path + "run_rootserver.py", KYTE_TEST_ROOTSERVER};
+                                path + "run_coordinator.py", KYTE_TEST_COORDINATOR};
 #ifdef KYTE_HAS_SPDK
   args.insert(args.end(), {KYTE_TEST_SERVER, self});
 #endif
   return Command(std::move(args));
 }
-}  // namespace rootserver_process
+}  // namespace coordinator_process
 namespace postgres_metastore {
 int Entry(int, char**) {
   return Command({KYTE_TEST_PYTHON, std::string(KYTE_TEST_SOURCE_DIR) + "/tests/ut/integration/postgres_fixture.py",
@@ -99,16 +99,16 @@ namespace process_dashboard {
 int Entry(int, char**) {
   const auto path = std::string(KYTE_TEST_SOURCE_DIR) + "/tests/ut/integration/";
   return Command({KYTE_TEST_PYTHON, path + "postgres_fixture.py", KYTE_TEST_PYTHON, path + "process_dashboard.py",
-                  KYTE_TEST_ROOTSERVER, KYTE_TEST_METASERVER, KYTE_TEST_SERVER, KYTE_TEST_CLUSTER_ADMIN});
+                  KYTE_TEST_COORDINATOR, KYTE_TEST_METASERVER, KYTE_TEST_SERVER, KYTE_TEST_CLUSTER_ADMIN});
 }
 }  // namespace process_dashboard
 namespace operator_tools {
 int Entry(int, char**) {
   const auto path = std::string(KYTE_TEST_SOURCE_DIR) + "/tests/";
-  std::vector<std::string> args{KYTE_TEST_PYTHON,     path + "ut/integration/postgres_fixture.py",
-                                KYTE_TEST_PYTHON,     path + "tools/run_tools.py",
-                                KYTE_TEST_ROOTSERVER, KYTE_TEST_METASERVER,
-                                KYTE_TEST_SERVER,     KYTE_TEST_BLOB_TOOL,
+  std::vector<std::string> args{KYTE_TEST_PYTHON,      path + "ut/integration/postgres_fixture.py",
+                                KYTE_TEST_PYTHON,      path + "tools/run_tools.py",
+                                KYTE_TEST_COORDINATOR, KYTE_TEST_METASERVER,
+                                KYTE_TEST_SERVER,      KYTE_TEST_BLOB_TOOL,
                                 KYTE_TEST_ADMIN_TOOL};
 #ifdef KYTE_TEST_FIO_TOOL
   args.emplace_back(KYTE_TEST_FIO_TOOL);
@@ -121,14 +121,14 @@ namespace postgres_disk_policy {
 int Entry(int, char**) {
   const auto path = std::string(KYTE_TEST_SOURCE_DIR) + "/tests/ut/integration/";
   return Command({KYTE_TEST_PYTHON, path + "postgres_fixture.py", KYTE_TEST_PYTHON, path + "run_blob_cluster.py", self,
-                  KYTE_TEST_ROOTSERVER, KYTE_TEST_METASERVER, KYTE_TEST_SERVER, "disk-policy"});
+                  KYTE_TEST_COORDINATOR, KYTE_TEST_METASERVER, KYTE_TEST_SERVER, "disk-policy"});
 }
 }  // namespace postgres_disk_policy
 namespace postgres_blob_cluster {
 int Entry(int, char**) {
   const auto path = std::string(KYTE_TEST_SOURCE_DIR) + "/tests/ut/integration/";
   return Command({KYTE_TEST_PYTHON, path + "postgres_fixture.py", KYTE_TEST_PYTHON, path + "run_blob_cluster.py", self,
-                  KYTE_TEST_ROOTSERVER, KYTE_TEST_METASERVER, KYTE_TEST_SERVER});
+                  KYTE_TEST_COORDINATOR, KYTE_TEST_METASERVER, KYTE_TEST_SERVER});
 }
 }  // namespace postgres_blob_cluster
 #endif
@@ -139,7 +139,7 @@ namespace blob_cluster {
 int Entry(int, char**) {
   const auto path = std::string(KYTE_TEST_SOURCE_DIR) + "/tests/ut/integration/";
   return Command({KYTE_TEST_PYTHON, path + "mysql_fixture.py", KYTE_TEST_PYTHON, path + "run_blob_cluster.py", self,
-                  KYTE_TEST_ROOTSERVER, KYTE_TEST_METASERVER, KYTE_TEST_SERVER});
+                  KYTE_TEST_COORDINATOR, KYTE_TEST_METASERVER, KYTE_TEST_SERVER});
 }
 }  // namespace blob_cluster
 #endif
@@ -203,8 +203,8 @@ int Entry(int, char**) {
 #ifdef KYTE_TEST_METASERVER
   args.emplace_back("-DMETASERVER=" KYTE_TEST_METASERVER);
 #endif
-#ifdef KYTE_TEST_ROOTSERVER
-  args.emplace_back("-DROOTSERVER=" KYTE_TEST_ROOTSERVER);
+#ifdef KYTE_TEST_COORDINATOR
+  args.emplace_back("-DCOORDINATOR=" KYTE_TEST_COORDINATOR);
 #endif
   args.insert(args.end(), {"-P", std::string(KYTE_TEST_SOURCE_DIR) + "/scripts/check-client-modules.cmake"});
   return Command(std::move(args));
@@ -235,9 +235,9 @@ int Entry(int argc, char** argv) {
 }  // namespace replica_repair_process
 namespace spdk_recovery_process {
 int Entry(int argc, char** argv) {
-  const auto root = argc == 2 ? argv[1] : KYTE_TEST_BUILD_DIR;
+  const auto coordinator = argc == 2 ? argv[1] : KYTE_TEST_BUILD_DIR;
   return Command({KYTE_TEST_PYTHON, std::string(KYTE_TEST_SOURCE_DIR) + "/tests/ut/integration/run_spdk_recovery.py",
-                  self, root, file_io_mock::enabled ? "--case-mock-io" : "--case"});
+                  self, coordinator, file_io_mock::enabled ? "--case-mock-io" : "--case"});
 }
 }  // namespace spdk_recovery_process
 #endif
@@ -327,10 +327,10 @@ int main(int argc, char** argv) {
                  "[--filter substring]]\n";
     return 2;
   }
-  const auto root = fs::path(KYTE_TEST_BUILD_DIR) / ("ut-results-" + std::to_string(getpid()));
-  fs::create_directories(root);
+  const auto coordinator = fs::path(KYTE_TEST_BUILD_DIR) / ("ut-results-" + std::to_string(getpid()));
+  fs::create_directories(coordinator);
   unsigned passed = 0, failed = 0;
-  std::ofstream report(root / "results.csv");
+  std::ofstream report(coordinator / "results.csv");
   report << "case,status,seconds\n";
   for (const auto& test : cases) {
     if (test.kind == Kind::Helper || test.kind == Kind::FileIoHelper || (basic_only && !test.basic) ||
@@ -338,18 +338,18 @@ int main(int argc, char** argv) {
         std::string(test.name).find(filter) == std::string::npos)
       continue;
     const auto start = std::chrono::steady_clock::now();
-    const auto code = Run(test, root / test.name, basic_only);
+    const auto code = Run(test, coordinator / test.name, basic_only);
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     report << test.name << ',' << code << ',' << seconds << '\n';
     report.flush();
     std::cout << (code ? "FAIL " : "PASS ") << test.name << " (" << seconds << "s)" << std::endl;
     if (code) {
       ++failed;
-      std::ifstream log(root / test.name / "output.log");
+      std::ifstream log(coordinator / test.name / "output.log");
       std::cerr << log.rdbuf();
     } else
       ++passed;
   }
-  std::cout << passed << " passed, " << failed << " failed; evidence=" << root << '\n';
+  std::cout << passed << " passed, " << failed << " failed; evidence=" << coordinator << '\n';
   return (failed || !passed) ? 1 : 0;
 }

@@ -135,11 +135,11 @@ int Entry(int, char**) {
                     })
              .ok());
   meta_fixture::Faults failures;
-  meta_fixture::RootClient roots(failures);
-  roots.metaservers = {{"127.0.0.1", meta.port()}};
+  meta_fixture::CoordinatorClient coordinators(failures);
+  coordinators.metaservers = {{"127.0.0.1", meta.port()}};
   assert(photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE) == 0);
   {
-    MetaRepairTopologyClient client(roots, target);
+    MetaRepairTopologyClient client(coordinators, target);
     RepairTopology plan;
     const auto resolve = [&] { return client.Resolve(42, plan, IoDeadline(700'000)); };
     assert(resolve().ok() && plan.target_uid == 50 && plan.length == 170 && plan.sources.size() == 2 &&

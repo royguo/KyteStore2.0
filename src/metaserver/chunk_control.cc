@@ -228,13 +228,13 @@ Status ChunkControl::InspectBinding(const Call& call, const ReplicaWork& work, c
   const auto kind = work.Operation();
   if (limit.Expired()) {
     if (call.reply_hint) call.reply_hint->scope = control::FailureScope::Dependency;
-    return {KYTESTORE_DEADLINE_EXCEEDED, "inspection deadline before RS lookup"};
+    return {KYTESTORE_DEADLINE_EXCEEDED, "inspection deadline before Coordinator lookup"};
   }
   auto status = [](const kytestore::client::Result& r) -> Status {
     return {static_cast<kytestore_status_t>(r.code), r.message, static_cast<kytestore_status_t>(r.cause)};
   };
-  root::ChunkServerEndpoint endpoint;
-  auto r = roots_.Resolve(slot.target.node_id, slot.target.disk_id, endpoint, limit.Remaining());
+  coordinator::ChunkServerEndpoint endpoint;
+  auto r = coordinators_.Resolve(slot.target.node_id, slot.target.disk_id, endpoint, limit.Remaining());
   if (!r.ok()) {
     if (r.control_hint.scope == control::FailureScope::Request && !r.transport_failure &&
         (r.code == Code::kNotFound || r.code == Code::kUnavailable)) {
@@ -448,10 +448,10 @@ Status ChunkControl::FenceTail(const Call& call, const FenceRequest& request, Fe
   return {};
 }
 // Discovery and disk binding take place on the control thread. Only a reply from the named disk can
-// retire an observed incarnation. A missing RS route or a dropped reply leaves the page unacknowledged.
+// retire an observed incarnation. A missing Coordinator route or a dropped reply leaves the page unacknowledged.
 template <class Action>
 static Status OnInventoryDisk(const v2::local::IoDeadline& budget, const kytestore::ChunkServerTarget& target,
-                              const root::ChunkServerEndpoint& endpoint, Action action) {
+                              const coordinator::ChunkServerEndpoint& endpoint, Action action) {
   return kytestore::client::NativeControl::Call([&]() -> Status {
     DiskControlRuntime runtime;
     if (!runtime.Ready()) return {KYTESTORE_INTERNAL, "cannot start inventory runtime"};
@@ -466,7 +466,7 @@ static Status OnInventoryDisk(const v2::local::IoDeadline& budget, const kytesto
   });
 }
 Status ChunkControl::ListReplicaInventory(const Call& call, const DiskSession& target,
-                                          const root::ChunkServerEndpoint& route, const InventoryCursor& cursor,
+                                          const coordinator::ChunkServerEndpoint& route, const InventoryCursor& cursor,
                                           uint32_t limit, ChunkInventoryPage& page) {
   return OnInventoryDisk(v2::local::IoDeadline(call.timeout_us), target.target, route,
                          [&](auto& disk, const auto& budget) {
@@ -478,9 +478,10 @@ Status ChunkControl::RemoveInventoryUnit(const Call& call, const DiskSession& ta
   using namespace kytestore::client;
   if (!unit.id || !unit.uid || !unit.creation_tag) return {KYTESTORE_INVALID_ARGUMENT, "unbound inventory deletion"};
   v2::local::IoDeadline deadline(call.timeout_us);
-  root::ChunkServerEndpoint endpoint;
+  coordinator::ChunkServerEndpoint endpoint;
   uint64_t session = 0;
-  auto route = roots_.Resolve(target.target.node_id, target.target.disk_id, endpoint, deadline.Remaining(), &session);
+  auto route =
+      coordinators_.Resolve(target.target.node_id, target.target.disk_id, endpoint, deadline.Remaining(), &session);
   if (!route.ok()) return {static_cast<kytestore_status_t>(route.code), route.message};
   if (session != target.session_id) return {KYTESTORE_CONFLICT, "inventory delete disk registration changed"};
   return OnInventoryDisk(deadline, target.target, endpoint, [&](auto& disk, const auto& budget) -> Result {

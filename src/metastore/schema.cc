@@ -21,8 +21,8 @@ Result SchemaManager::Run(SchemaBackend& backend, const SchemaPlan& plan, bool m
   auto result = backend.Version(plan.component, version);
   if (result.ok() &&
       ((version && version < plan.first_version) || version > latest || (!migrate && version != latest))) {
-    result = {Code::kConflict, "schema " + std::string(plan.component) + " found version " + std::to_string(version) +
-                                   ", expected " + std::to_string(latest)};
+    result = {Code::kConflict, "schema " + std::string(plan.display_name) + " found version " +
+                                   std::to_string(version) + ", expected " + std::to_string(latest)};
   } else if (result.ok() && version == latest) {
     result = plan.steps.back().verify();
   } else {

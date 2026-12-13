@@ -1,29 +1,47 @@
 # Service discovery and startup configuration
 
-The SDK, MetaServer and ChunkServer bootstrap from the RootServer addresses for one cluster. A seed is a hostname or IPv4 address and a nonzero TCP port. Supply up to 32 seeds as a YAML sequence or a comma-separated string. The first successful RS discovery binds the client to the physical cluster ID. RS supplies the live MS directory and disk locations. The SDK uses its existing endpoint pool for retries and failover. [RootServer membership and failover](rootserver.md)
+The SDK, MetaServer and ChunkServer bootstrap from the Coordinator addresses for one cluster. A seed is a hostname or IPv4 address and a nonzero TCP port. Supply up to 32 seeds as a YAML sequence or a comma-separated string. The first successful Coordinator discovery binds the client to the physical cluster ID. Coordinator supplies the live MS directory and disk locations. The SDK uses its existing endpoint pool for retries and failover. [Coordinator membership and failover](coordinator.md)
+
+## Coordinator deployment settings
+
+Keep the existing cluster ID, metadata backend, disk identities and network addresses during an upgrade. The service name changed after v2.2.0. The Coordinator and MetaServer still start independently. Renaming the service requires no catalog migration, disk formatting or change to the membership protocol.
+
+| Consumer | Setting |
+| --- | --- |
+| Coordinator process | Start `kytestore_coordinator` with [coordinator.yml](../../config/coordinator.yml). Set `cluster-id` or `KYTE_COORDINATOR_CLUSTER_ID`. Set the disk policy token path with `disk-admin-token-file` or `KYTE_COORDINATOR_DISK_ADMIN_TOKEN_FILE`. The default RPC port is 9700. |
+| MetaServer and ChunkServer | Set `coordinator-endpoints` in YAML, `--coordinator-endpoints` on the command line or `KYTE_COORDINATOR_ENDPOINTS` in the environment. MS requires a valid seed list. CS uses standalone mode when no seeds are configured. |
+| Blob SDK and plugins | Use `coordinator-endpoints` in YAML. Recompile C and C++ callers that set the public `coordinator_endpoints` field. The Java connection methods take the same endpoint string. |
+| Operator tools | Pass `--coordinator HOST:PORT` or set `KYTE_COORDINATOR_ENDPOINTS` for `admin_tool`, `blob_tool` and `coordinator_bench`. The fio engine reads the environment variable. |
+| AdminServer | Run [deploy.sh](../../adminserver/deploy.sh) with `--coordinator` and the management settings for this installation to update the `coordinators` list in `admin.json`. |
+| Monitoring | Update custom alerts and queries to use `kytestore_coordinator_*` metrics and the `kyte_role="coordinator"` label on AdminServer discovery targets. The ChunkServer maintenance task label for membership renewals is `task="coordinator_heartbeat"`. The bundled [Grafana control dashboard](../../adminserver/monitoring/control.json) uses both. |
+
+Replace `KYTE_ROOTSERVER_ENDPOINTS` with `KYTE_COORDINATOR_ENDPOINTS` before restarting a clustered CS. If only the old variable supplies seeds, CS rejects startup to prevent a disk from serving standalone. Verify that each clustered CS registers its disk.
+
+For a rolling deployment, keep at least one reachable seed available for every client. Update Consul consumers if they rely on the default service name. Check [Coordinator readiness](../guides/process-dashboard.md#coordinator) and the [cluster directory](../guides/cluster-admin.md) before retiring a seed.
 
 ## Configure the SDK
 
-Each SDK instance can use a separate YAML file. Only `rootserver-endpoints` is required. Both public language interfaces initialize locally and first contact the cluster when an operation needs it.
+Each SDK instance can use a separate YAML file. Only `coordinator-endpoints` is required. The C, C++ and Java interfaces initialize locally and first contact the cluster when an operation needs it.
 
 ```yaml
-rootserver-endpoints:
-  - "rs-a.example.net:9700"
-  - "rs-b.example.net:9700"
+coordinator-endpoints:
+  - "coordinator-a.example.net:9700"
+  - "coordinator-b.example.net:9700"
 io-threads: 2
 max-inflight-rpcs: 128
 ```
 
 | Language | From a file | From code |
 | --- | --- | --- |
-| C++17 | `sdk.InitializeFromFile("sdk.yml")` | Set `kytestore::SdkOptions::rootserver_endpoints` to `"rs-a.example.net:9700,rs-b.example.net:9700"` and call `sdk.Initialize(options)` |
-| C11 | `kytestore_blob_client_init_from_file(path, &client)` with a borrowed string view and an initially null client | Set `kytestore_blob_sdk_options_t.rootserver_endpoints` and call `kytestore_blob_client_init`. Use `kytestore_blob_client_init_with_io_options` to supply I/O options too |
+| C++17 | `sdk.InitializeFromFile("sdk.yml")` | Set `kytestore::SdkOptions::coordinator_endpoints` to `"coordinator-a.example.net:9700,coordinator-b.example.net:9700"` and call `sdk.Initialize(options)` |
+| C11 | `kytestore_blob_client_init_from_file(path, &client)` with a borrowed string view and an initially null client | Set `kytestore_blob_sdk_options_t.coordinator_endpoints` and call `kytestore_blob_client_init`. Use `kytestore_blob_client_init_with_io_options` to supply I/O options too |
+| Java 17 | `BlobClient.fromFile(Path.of("sdk.yml"))` | Call `BlobClient.connect("coordinator-a.example.net:9700,coordinator-b.example.net:9700")`. See the [Java SDK guide](../guides/java-sdk.md). |
 
 Every public SDK startup option is available in YAML. Use the public field name with hyphens in place of underscores. In addition to the fields above, the keys are `request-timeout-ms`, `read-source-timeout-ms`, `read-source-cooldown-ms`, `max-memory-bytes`, `read-timeout-ms`, `write-timeout-ms`, `connections-per-disk`, `max-ec-append-batch-bytes` and `transport-protocol`. Both entry points use the same validation, units and defaults. An explicit missing file returns `NotFound`. Invalid YAML, unknown keys or invalid option values return `InvalidArgument`. [SDK contract](sdk.md)
 
 ### ChunkServer data transports
 
-The default ChunkServer listens on TCP. Set `listen-transports` to `tcp`, `rdma` or `tcp,rdma` in its YAML or use `--listen-transports=...`. Each disk registers one identity, one service IP and the ports of its active listeners. RS and MS control RPCs use TCP in every mode.
+The default ChunkServer listens on TCP. Set `listen-transports` to `tcp`, `rdma` or `tcp,rdma` in its YAML or use `--listen-transports=...`. Each disk registers one identity, one service IP and the ports of its active listeners. Coordinator and MS control RPCs use TCP in every mode.
 
 | CS setting | Port assignment |
 | --- | --- |
@@ -58,43 +76,43 @@ Each role reads one flat YAML mapping. The option names match the long command-l
 
 | Process | Implicit file when present | Explicit file and example override |
 | --- | --- | --- |
-| RS | `/etc/kytestore/rootserver.yml` | `kytestore_rootserver serve --config rootserver.yml --port=9700` |
+| Coordinator | `/etc/kytestore/coordinator.yml` | `kytestore_coordinator serve --config coordinator.yml --port=9700` |
 | MS | `/etc/kytestore/metaserver.yml` | `kytestore_metaserver serve --config metaserver.yml --rpc-workers=8` |
 | CS | `/etc/kytestore/chunkserver.yml` | `kytestore_chunkserver --config chunkserver.yml --port=19000` |
 
-An explicit path must exist. For each option, precedence is command line, its supported environment variable, YAML, then the built-in default. CS also accepts its positional port. RS and MS accept the same file for `schema apply`, `schema check` and `serve`. The package installs sample files under `share/kytestore/examples/`. The `chunkserver.conf` in the node identity directory is managed by CS separately.
+An explicit path must exist. For each option, precedence is command line, its supported environment variable, YAML, then the built-in default. CS also accepts its positional port. Coordinator and MS accept the same file for `schema apply`, `schema check` and `serve`. The package installs sample files under `share/kytestore/examples/`. The `chunkserver.conf` in the node identity directory is managed by CS separately.
 
-RS takes `cluster-id`. MS and CS take `rootserver-endpoints`. RS and MS accept the same backend settings. The default FoundationDB provider requires `metastore-cluster-file`. Select SQL with `metastore-backend` and configure its connection with `metastore-host`, `metastore-port`, `metastore-database`, `metastore-user`, `metastore-password`, `metastore-tls-ca`, `metastore-pool-size`, `metastore-pool-wait-ms` and `metastore-io-timeout-seconds`. Operators can supply credentials via the existing backend environment variables such as `KYTE_PG_PASSWORD`. MS and CS can bind all interfaces and use `advertise-address` to select the IPv4 address they publish to RS. [Database configuration](metastore.md) · [ChunkServer storage](build.md#chunkserver-storage-target)
+Coordinator takes `cluster-id`. MS and CS take `coordinator-endpoints`. Coordinator and MS accept the same backend settings. The default FoundationDB provider requires `metastore-cluster-file`. Select SQL with `metastore-backend` and configure its connection with `metastore-host`, `metastore-port`, `metastore-database`, `metastore-user`, `metastore-password`, `metastore-tls-ca`, `metastore-pool-size`, `metastore-pool-wait-ms` and `metastore-io-timeout-seconds`. Operators can supply credentials via the existing backend environment variables such as `KYTE_PG_PASSWORD`. MS and CS can bind all interfaces and use `advertise-address` to select the IPv4 address they publish to Coordinator. [Database configuration](metastore.md) · [ChunkServer storage](build.md#chunkserver-storage-target)
 
-## Publish RootServer to Consul
+## Publish Coordinator to Consul
 
-External registration is off by default. Set the agent HTTP(S) origin on each RS to enable it. For example, add these options to `rootserver.yml`:
+External registration is off by default. Set the agent HTTP(S) origin on each Coordinator to enable it. For example, add these options to `coordinator.yml`:
 
 ```yaml
 listen: "0.0.0.0"
 advertise-address: "10.0.0.11"
 discovery-consul-url: "http://127.0.0.1:8500"
-discovery-service-name: "kytestore-rs-7401"
+discovery-service-name: "kytestore-coordinator-7401"
 discovery-refresh-seconds: 30
 ```
 
-The default service name is `kytestore-rs-<cluster-id>`. When overriding it in a shared Consul catalog, choose a distinct name per cluster. With a wildcard listener, set a reachable IPv4 `advertise-address`. RS publishes the actual bound port, including when the configured port is zero. Its instance ID includes the cluster, advertised IP and port so multiple RS instances can share one name. Use `discovery-token-file` for a Consul ACL token and `discovery-ca-file` for a private HTTPS CA. Consult the agent through its configured origin. The token file is reread on each registry call.
+The default service name is `kytestore-coordinator-<cluster-id>`. When overriding it in a shared Consul catalog, choose a distinct name per cluster. With a wildcard listener, set a reachable IPv4 `advertise-address`. Coordinator publishes the actual bound port, including when the configured port is zero. Its instance ID includes the cluster, advertised IP and port so multiple Coordinator instances can share one name. Use `discovery-token-file` for a Consul ACL token and `discovery-ca-file` for a private HTTPS CA. Consult the agent through its configured origin. The token file is reread on each registry call.
 
 ```mermaid
 sequenceDiagram
-    participant RS as RootServer
+    participant Coordinator
     participant DB as Metastore
     participant Agent as Consul agent
     participant App as SDK, MS or CS
-    RS->>DB: Verify cluster schema
-    DB-->>RS: Ready
+    Coordinator->>DB: Verify cluster schema
+    DB-->>Coordinator: Ready
     par Independent direct discovery
-        App->>RS: Discover through configured seeds
-        RS-->>App: Physical cluster ID and service endpoints
+        App->>Coordinator: Discover through configured seeds
+        Coordinator-->>App: Physical cluster ID and service endpoints
     and Background publication
-        RS->>Agent: Register service name, instance ID, address and TCP check
-        Agent->>RS: Probe the advertised RPC port
+        Coordinator->>Agent: Register service name, instance ID, address and TCP check
+        Agent->>Coordinator: Probe the advertised RPC port
     end
 ```
 
-RS re-registers every 30 seconds by default, including after an agent outage. The existing readiness thread performs the bounded HTTP calls independently of RPC workers. The Consul agent checks TCP every 10 seconds with a two-second timeout. A clean shutdown sends a bounded deregistration while RS still owns its port. If a process dies, Consul marks the failed check critical and schedules removal after it has remained critical for two minutes. Consumers of the registry should request passing instances, for example with `/v1/health/service/kytestore-rs-7401?passing=true`. The SDK, MS and CS can also use explicitly configured RS seeds throughout a registry outage. [Consul agent service API](https://developer.hashicorp.com/consul/api-docs/agent/service) · [Consul health API](https://developer.hashicorp.com/consul/api-docs/health)
+Coordinator re-registers every 30 seconds by default, including after an agent outage. The existing readiness thread performs the bounded HTTP calls independently of RPC workers. The Consul agent checks TCP every 10 seconds with a two-second timeout. A clean shutdown sends a bounded deregistration while Coordinator still owns its port. If a process dies, Consul marks the failed check critical and schedules removal after it has remained critical for two minutes. Consumers of the registry should request passing instances, for example with `/v1/health/service/kytestore-coordinator-7401?passing=true`. The SDK, MS and CS can also use explicitly configured Coordinator seeds throughout a registry outage. [Consul agent service API](https://developer.hashicorp.com/consul/api-docs/agent/service) · [Consul health API](https://developer.hashicorp.com/consul/api-docs/health)

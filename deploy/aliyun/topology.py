@@ -63,7 +63,7 @@ class Profile:
     mode: str           # Stable name quoted and recorded in receipts.
     baseline_zone: str  # Default zone for this preset in the baseline region.
     storage: Role       # Physical machines that host a ChunkServer and local NVMe.
-    control: Role       # Physical machine that hosts RS, MS and temporary PostgreSQL.
+    control: Role       # Physical machine that hosts Coordinator, MS and temporary PostgreSQL.
     load: Role          # Physical machines on which application lanes run.
     sdks: int           # Independent SDK instances per load host.
     image_gib: int      # Preallocated SPDK AIO image size per storage host in GiB.

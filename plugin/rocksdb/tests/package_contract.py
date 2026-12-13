@@ -37,7 +37,7 @@ def verify_tools(prefix, work, runtime):
             raise RuntimeError(f"Unexpected online arguments accepted: {tool} {args}")
 
 
-def verify(archive, build_dir, rs):
+def verify(archive, build_dir, coordinator):
     executables = ("/bin/kyte-rocksdb-admin", "/bin/kyte-rocksdb-example", "/bin/db_bench",
                    "/bin/ldb", "/bin/sst_dump", "/examples/run.sh")
     with tarfile.open(archive, "r:gz") as bundle:
@@ -77,9 +77,9 @@ def verify(archive, build_dir, rs):
             result = subprocess.run([binary], env=runtime, capture_output=True, text=True)
             if result.returncode != 2 or "Usage:" not in result.stderr:
                 raise RuntimeError(f"{binary.name} did not reach its command interface: {result.stderr}")
-        if rs:
+        if coordinator:
             subprocess.run([sys.executable, Path(__file__).with_name("integration.py"), "--build-dir", build_dir,
-                            "--tools-dir", prefix / "bin", "--rs", rs], check=True)
+                            "--tools-dir", prefix / "bin", "--coordinator", coordinator], check=True)
     print("PASS archive, metadata, permissions, installed CMake consumer, db_bench workloads, ldb read/write and SST checksum")
 
 
@@ -87,8 +87,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--build-dir", type=Path)
-    parser.add_argument("--rs", help="test cluster RootServer RPC seeds")
+    parser.add_argument("--coordinator", help="test cluster Coordinator RPC seeds")
     args = parser.parse_args()
-    if args.rs and not args.build_dir:
-        parser.error("--rs requires --build-dir for the test clients")
-    verify(args.archive.resolve(), args.build_dir, args.rs)
+    if args.coordinator and not args.build_dir:
+        parser.error("--coordinator requires --build-dir for the test clients")
+    verify(args.archive.resolve(), args.build_dir, args.coordinator)

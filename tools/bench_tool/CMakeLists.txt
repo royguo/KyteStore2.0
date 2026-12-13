@@ -14,7 +14,7 @@ function(kyte_benchmark name source)
 endfunction()
 
 # The four operator entry points are also available when a developer omits specialist workloads.
-kyte_benchmark(rs_bench rs_bench.cc kyte_root_client Threads::Threads)
+kyte_benchmark(coordinator_bench coordinator_bench.cc kyte_coordinator_client Threads::Threads)
 kyte_benchmark(blob_bench blob_bench.cc KyteStore::sdk Threads::Threads)
 kyte_benchmark(ms_bench ms_bench.cc KyteStore::sdk Threads::Threads)
 if(KYTE_ENABLE_POSTGRES)

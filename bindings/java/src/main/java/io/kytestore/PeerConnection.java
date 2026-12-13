@@ -104,7 +104,7 @@ public final class PeerConnection implements AutoCloseable {
         if (id == 0) throw new BlobException(BlobStatus.NOT_FOUND, 0);
         return id;
     }
-    /** Zero denotes a vacancy. All cached queries require background routes and never wait for RootServer. */
+    /** Zero denotes a vacancy. All cached queries require background routes and never wait for Coordinator. */
     public long[] cachedWriters(int first, int count) {
         range(first, count);
         long[] ids = new long[count];
@@ -125,7 +125,7 @@ public final class PeerConnection implements AutoCloseable {
         use(p -> { Native.cachedTopology(p, members); return null; });
         return new PluginTopology.Snapshot(shardCount, members);
     }
-    /** Terminal and safe from a handler. Close is still required to drain workers and leave RootServer. */
+    /** Terminal and safe from a handler. Close is still required to drain workers and leave Coordinator. */
     public void stopHeartbeat() { use(p -> { Native.stopHeartbeat(p); return null; }); }
 
     /** Stop admission, drain outgoing calls, then join native workers before releasing the handler and client. */

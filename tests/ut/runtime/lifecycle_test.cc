@@ -2,8 +2,8 @@
 #include <stdexcept>
 
 #include "chunkserver/chunkserver.h"
+#include "coordinator/coordinator.h"
 #include "metaserver/metaserver.h"
-#include "rootserver/rootserver.h"
 namespace kytestore::tests::lifecycle {
 using namespace kyte::v2;
 void Require(bool value) {
@@ -39,18 +39,18 @@ int Entry(int, char**) {
     meta.backend = "postgres";
     meta.database = "control";
     meta.user = "tester";
-    RootServerOptions root;
-    root.metastore = meta;
-    root.port = 0;
-    root.cluster_id = 7;
+    CoordinatorOptions coordinator;
+    coordinator.metastore = meta;
+    coordinator.port = 0;
+    coordinator.cluster_id = 7;
     ChunkServerOptions chunk{"node1", {{"disk1", "/unused/disk1"}}, 4096};
     CheckLifecycle<MetaServer>(meta);
     CheckLifecycle<ChunkServer>(chunk);
-    RootServer retry;
+    Coordinator retry;
     Require(!retry.Initialize({}).ok());
     Require(retry.state() == ModuleState::kCreated);
-    Require(retry.Initialize(root).ok());
-    Require(!retry.Initialize(root).ok());
+    Require(retry.Initialize(coordinator).ok());
+    Require(!retry.Initialize(coordinator).ok());
     retry.Close();
     Require(!retry.Start().ok());
     auto invalid = meta;

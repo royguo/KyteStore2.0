@@ -24,21 +24,21 @@ KyteStore is a plugin-first, general-purpose distributed BLOB storage system tha
 
 ## Architecture
 
-![Applications access the Blob SDK through C11, C++17 or JNI. The SDK extension points are RocksDB, KV Cache API and FS. RootServer and MetaServer share a MetaStore. Its backends are labeled PostgreSQL, MySQL and FoundationDB. The SDK sends data directly to one ChunkServer process per disk.](assets/kytestore-architecture.png)
+![Applications access the Blob SDK through C11, C++17 or JNI. The SDK extension points are RocksDB, KV Cache API and FS. Coordinator and MetaServer share a MetaStore. Its backends are labeled PostgreSQL, MySQL and FoundationDB. The SDK sends data directly to one ChunkServer process per disk.](assets/kytestore-architecture.png)
 
 C applications call the public ABI in `libkytestore_sdk`. The C++17 wrapper and Java 17 JNI binding use the same ABI. [SDK interface](docs/design/sdk.md#blob-interface) · [Java SDK guide](docs/guides/java-sdk.md)
 
 The RocksDB plugin opens the same logical database directory from one Primary and multiple read-only Secondary processes. It builds separately against an installed KyteStore SDK. The [KiteCache Plugin](docs/guides/plugin-kitecache.md) provides the key-value cache API over the same Blob SDK. [RocksDB user guide](docs/guides/plugin-rocksdb.md)
 
-The SDK discovers services through RootServer and caches Chunk Group routes from MetaServer. With a cached route, the SDK sends Append and PRead directly to the ChunkServer process that owns the target disk. Each process runs Photon and ChunkFS and submits I/O through SPDK. ChunkServer can serve TCP, native RDMA or both on the same disk. The SDK tries TCP first by default. Set `SdkOptions::transport_protocol` to `TransportProtocol::kRDMA` to try RDMA first. If the selected protocol cannot connect, the SDK tries the other advertised port on the same disk and logs the reason and outcome. RDMA connections choose their scatter width and in-flight depth automatically. An SDK can override either setting or probe a live disk before issuing I/O. [Data transport configuration](docs/design/service-discovery.md#chunkserver-data-transports) · [SDK probe example](docs/design/sdk.md#rdma-payload-placement) · [System design and guides](docs/design/README.md)
+The SDK discovers services through Coordinator and caches Chunk Group routes from MetaServer. With a cached route, the SDK sends Append and PRead directly to the ChunkServer process that owns the target disk. Each process runs Photon and ChunkFS and submits I/O through SPDK. ChunkServer can serve TCP, native RDMA or both on the same disk. The SDK tries TCP first by default. Set `SdkOptions::transport_protocol` to `TransportProtocol::kRDMA` to try RDMA first. If the selected protocol cannot connect, the SDK tries the other advertised port on the same disk and logs the reason and outcome. RDMA connections choose their scatter width and in-flight depth automatically. An SDK can override either setting or probe a live disk before issuing I/O. [Data transport configuration](docs/design/service-discovery.md#chunkserver-data-transports) · [SDK probe example](docs/design/sdk.md#rdma-payload-placement) · [System design and guides](docs/design/README.md)
 
-Each physical cluster has one stable 64-bit `cluster_id`. RootServer publishes it to MetaServer, ChunkServer and the SDK. Within that cluster, applications choose a business namespace by numeric ID. A Blob ID encodes the cluster ID (64 bits), namespace ID (16 bits) and a sequence reserved by MetaServer (48 bits).
+Each physical cluster has one stable 64-bit `cluster_id`. Coordinator publishes it to MetaServer, ChunkServer and the SDK. Within that cluster, applications choose a business namespace by numeric ID. A Blob ID encodes the cluster ID (64 bits), namespace ID (16 bits) and a sequence reserved by MetaServer (48 bits).
 
-RootServer keeps membership and MetaServer keeps the Blob catalog in MetaStore. See the [MetaStore configuration](docs/design/metastore.md) for server backend selection.
+[Coordinator](docs/design/coordinator.md) and [MetaServer](docs/design/metaserver.md) run as separate processes. Coordinator manages disk sessions, service discovery and SDK topology on TCP port 9700 by default. MetaServer manages the Blob catalog on port 9800. Both persist their state in [MetaStore](docs/design/metastore.md). See [Coordinator configuration](docs/design/service-discovery.md#coordinator-deployment-settings) for the executable, seed addresses and monitoring labels.
 
 ## Blob namespaces
 
-Every cluster starts with namespace `default` (ID `1`). Omitting the namespace ID selects it. Two applications can use the same Blob name in different namespaces. With `blob_tool` on your path and `KYTE_ROOTSERVER_ENDPOINTS` set, create a namespace before using its ID.
+Every cluster starts with namespace `default` (ID `1`). Omitting the namespace ID selects it. Two applications can use the same Blob name in different namespaces. With `blob_tool` on your path and `KYTE_COORDINATOR_ENDPOINTS` set, create a namespace before using its ID.
 
 ```sh
 blob_tool namespace-create --namespace-id 42 --name orders --description "Order events"
@@ -63,7 +63,7 @@ The local MetaStore comparison runs the same MetaServer operations on PostgreSQL
 |---|---|---|
 | Storage | 8 × `ecs.i5.2xlarge` (8 vCPU, 64 GiB each) | One ChunkServer per local NVMe SSD, 20 Gbit/s per host |
 | Clients | 4 × `ecs.c9ae.24xlarge` (96 vCPU, 192 GiB each) | 4 clients × 4 SDKs, 50 Gbit/s per host |
-| Control | 1 × `ecs.g8i.4xlarge` (16 vCPU, 64 GiB) | RootServer, MetaServer and PostgreSQL on tmpfs |
+| Control | 1 × `ecs.g8i.4xlarge` (16 vCPU, 64 GiB) | Coordinator, MetaServer and PostgreSQL on tmpfs |
 
 With EC_UAW 4+2 and 512 KiB I/O, the four clients sustained **8.631 GiB/s sequential append** and **15.919 GiB/s random read** over separate five-minute windows. A fresh-SDK read replay reached **15.779 GiB/s**. [Full report (2026-12-05)](docs/benchmarks/mini-cluster/2026-12-05-013753-CST.md) · [Reproduce the benchmark](docs/design/aliyun-lab.md) · [Local workloads](tests/README.md#benchmarks) · [Packaged workload examples](tools/bench_tool/README.md)
 
@@ -99,7 +99,7 @@ Build the SDK once with `./build.sh`. Use `--list-plugins` to discover independe
 ./build.sh --plugin kitecache
 ```
 
-The original `./build_plugins.sh --plugin NAME` entry point uses the same driver. The launcher prefers `output/release/sdk/` and falls back to `output/debug/sdk/`. Select one explicitly with `--release` or `--debug`, or use `--sdk PREFIX` for another installation. `--output DIR` selects the final plugin directory. Run `./build.sh --plugin NAME --help` for driver options. [Shared SDK, MS and RS capabilities](docs/design/plugin-runtime.md)
+The original `./build_plugins.sh --plugin NAME` entry point uses the same driver. The launcher prefers `output/release/sdk/` and falls back to `output/debug/sdk/`. Select one explicitly with `--release` or `--debug`, or use `--sdk PREFIX` for another installation. `--output DIR` selects the final plugin directory. Run `./build.sh --plugin NAME --help` for driver options. [Shared SDK, MS and Coordinator capabilities](docs/design/plugin-runtime.md)
 
 ### RocksDB Plugin
 
@@ -107,11 +107,11 @@ RocksDB produces a versioned archive and SHA-256 file in `output/rocksdb/`. Its 
 
 The Primary and each Secondary open the same directory in the same business namespace. An open can register a missing namespace from its numeric ID and display name. Omitting the namespace selects `default` (ID 1). The SDKs resolve file locations through the control plane and read or write file bytes directly on the ChunkServers. [Open a database in a business namespace](docs/guides/plugin-rocksdb.md#choose-a-business-namespace)
 
-![RocksDB clients use the Blob SDK for RootServer discovery, MetaServer routing and direct I/O on three KyteStore storage nodes.](docs/guides/images/rocksdb-plugin-architecture.png)
+![RocksDB clients use the Blob SDK for Coordinator discovery, MetaServer routing and direct I/O on three KyteStore storage nodes.](docs/guides/images/rocksdb-plugin-architecture.png)
 
 ### KiteCache Plugin
 
-[KiteCache](docs/guides/plugin-kitecache.md) is a distributed key-value cache for data that applications can regenerate. Each business namespace has its own cache. Writers and read followers share one SDK and must each [specify their shards](docs/guides/plugin-kitecache.md#choose-shard-placement). Nonlocal reads rotate among serving writers and followers. Mutations take at most one peer hop to the owner, which enforces TTL, LRU and the bucket's share of the user byte limit. Loss of any shard lease stops the writer and its RS heartbeat. [Restart it explicitly](docs/guides/plugin-kitecache.md#restart-a-stopped-writer).
+[KiteCache](docs/guides/plugin-kitecache.md) is a distributed key-value cache for data that applications can regenerate. Each business namespace has its own cache. Writers and read followers share one SDK and must each [specify their shards](docs/guides/plugin-kitecache.md#choose-shard-placement). Nonlocal reads rotate among serving writers and followers. Mutations take at most one peer hop to the owner, which enforces TTL, LRU and the bucket's share of the user byte limit. Loss of any shard lease stops the writer and its Coordinator heartbeat. [Restart it explicitly](docs/guides/plugin-kitecache.md#restart-a-stopped-writer).
 
 ![SDK A serves even buckets through Shard 0. SDK B serves odd buckets through Shard 1. SDK A forwards a read for Bucket 3 to SDK B over TCP and receives the result.](docs/guides/images/kitecache-plugin-architecture.png)
 
@@ -121,7 +121,7 @@ RocksDB compaction runs on the writer and streams files directly between KyteSto
 
 ## Deploy a single-node cluster
 
-Point RS and MS at an existing FoundationDB cluster and use a filesystem that supports direct I/O for CS. PostgreSQL is available through an explicit backend setting. The quickstart creates the service schemas, starts all three servers and reads back a single-replica Blob. [Single-node quickstart](docs/design/quickstart.md)
+Point Coordinator and MS at an existing FoundationDB cluster and use a filesystem that supports direct I/O for CS. PostgreSQL is available through an explicit backend setting. The quickstart creates the service schemas, starts all three servers and reads back a single-replica Blob. [Single-node quickstart](docs/design/quickstart.md)
 
 Inspect a running service's queues, settings and logs through its management port. [Open a server dashboard](docs/guides/process-dashboard.md) · [Deploy the cluster console](docs/guides/cluster-admin.md)
 
@@ -129,7 +129,7 @@ For an Alibaba Cloud benchmark, run `python3 deploy/aliyun/lab.py init` once, th
 
 For a custom node count or instance type, use `python3 deploy/aliyun/lab.py dev --preview` to check inventory and cost. Use `rdma-link` to measure the network or `sdk-transport` to compare verified 4 KiB and 1 MiB Blob reads and appends over TCP and native RDMA on the same ECS pair. [Network benchmark](docs/guides/aliyun-dev-lab.md#verify-the-basic-rdma-link-and-tune-send-depth) · [SDK benchmark](docs/guides/aliyun-dev-lab.md#compare-small-and-large-blob-io-on-the-gpu-free-erdma-pair) Native RDMA uses RC SEND/RECV for control and small I/O. On eligible large SDK reads and appends, the CS transfers payloads directly between its storage pages and the SDK buffers using RDMA WRITE or READ. The SDK transport experiment supports independent concurrent Blob handles. [Transport configuration](docs/design/service-discovery.md#chunkserver-data-transports)
 
-Give the SDK, MS and CS the RootServer seeds for one cluster. The SDK accepts C or C++ options or a YAML file. All three servers accept startup flags and per-role YAML files. RS can optionally register itself with a Consul agent after its metastore is ready. The packages include configuration examples under `share/kytestore/examples/`. [Service discovery and startup configuration](docs/design/service-discovery.md)
+Give the SDK, MS and CS the Coordinator seeds for one cluster. The SDK accepts C or C++ options or a YAML file. All three servers accept startup flags and per-role YAML files. Coordinator can optionally register itself with a Consul agent after its metastore is ready. The packages include configuration examples under `share/kytestore/examples/`. [Service discovery and startup configuration](docs/design/service-discovery.md)
 
 ```sh
 export PATH="$KYTESTORE_PREFIX/bin:$KYTESTORE_PREFIX/tools:$PATH"
@@ -137,7 +137,7 @@ export PATH="$KYTESTORE_PREFIX/bin:$KYTESTORE_PREFIX/tools:$PATH"
 
 ### Asynchronous random read
 
-This example reads two random bytes from an existing Blob with one `MultiPReadAsync` call. Link `KyteStore::sdk` and pass a RootServer address and Blob name. [Build and run the C and C++ examples](docs/design/sdk-examples.md#build-and-run)
+This example reads two random bytes from an existing Blob with one `MultiPReadAsync` call. Link `KyteStore::sdk` and pass a Coordinator address and Blob name. [Build and run the C and C++ examples](docs/design/sdk-examples.md#build-and-run)
 
 <details>
 <summary>Complete C++17 example</summary>

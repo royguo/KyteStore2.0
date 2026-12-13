@@ -53,7 +53,7 @@ void Metrics::WriterStopped(uint16_t shard, uint64_t fence, size_t grants, const
                " shard_count=%zu reason=%s code=%" PRId32 " status=%s cause=%" PRId32
                " cause_status=%s"
                " lease_ms=%u last_confirmed_send_age_ms=%" PRIu64
-               " last_step=%s rs_heartbeat=stopped action=restart_writer\n",
+               " last_step=%s coordinator_heartbeat=stopped action=restart_writer\n",
                unsigned(ns_), sdk_, unsigned(shard), fence, grants, reason, s.code, kytestore_status_label(s.code),
                s.cause_code, kytestore_status_label(s.cause_code), ttl_ms, elapsed_ms, step);
   std::fflush(log_);

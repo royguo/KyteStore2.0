@@ -5,19 +5,19 @@
 #include "metaserver/service.h"
 
 namespace kyte::meta {
-Status Service::ValidateDiskSession(const Call& c, const DiskSession& disk, root::ChunkServerEndpoint* route) {
+Status Service::ValidateDiskSession(const Call& c, const DiskSession& disk, coordinator::ChunkServerEndpoint* route) {
   if (c.cluster_id != cluster_id_) return {KYTESTORE_CLUSTER_MISMATCH, "wrong metadata cluster"};
   if (!options_.Valid() || !disk.target.Valid() || !disk.session_id)
     return {KYTESTORE_INVALID_ARGUMENT, "invalid cluster or disk identity"};
-  root::ChunkServerEndpoint endpoint;
+  coordinator::ChunkServerEndpoint endpoint;
   uint64_t session = 0;
-  auto result = roots_.Resolve(disk.target.node_id, disk.target.disk_id, endpoint, c.timeout_us, &session);
+  auto result = coordinators_.Resolve(disk.target.node_id, disk.target.disk_id, endpoint, c.timeout_us, &session);
   if (!result.ok()) {
     if (c.reply_hint && result.control_hint.scope != control::FailureScope::Request)
       c.reply_hint->scope = control::FailureScope::Dependency;
-    if (result.code == root::Code::kClusterMismatch) {
+    if (result.code == coordinator::Code::kClusterMismatch) {
       if (c.reply_hint) c.reply_hint->scope = control::FailureScope::Dependency;
-      return {KYTESTORE_UNAVAILABLE, "RS cluster mismatch during disk resolution"};
+      return {KYTESTORE_UNAVAILABLE, "Coordinator cluster mismatch during disk resolution"};
     }
     return {static_cast<kytestore_status_t>(result.code), result.message};
   }
@@ -129,11 +129,11 @@ Status Service::InspectInventory(const Call& c, const DiskSession& disk, const I
   out = {};
   if (!cursor.Valid() || !limit || limit > ChunkInventoryPage::kMaxSlots)
     return {KYTESTORE_INVALID_ARGUMENT, "invalid inventory cursor"};
-  root::ChunkServerEndpoint route;
+  coordinator::ChunkServerEndpoint route;
   auto s = ValidateDiskSession(c, disk, &route);
   return s.ok() ? ReadInventoryPage(c, disk, route, cursor, limit, out) : s;
 }
-Status Service::ReadInventoryPage(const Call& c, const DiskSession& disk, const root::ChunkServerEndpoint& route,
+Status Service::ReadInventoryPage(const Call& c, const DiskSession& disk, const coordinator::ChunkServerEndpoint& route,
                                   const InventoryCursor& cursor, uint32_t limit, ChunkInventoryPage& out) {
   ChunkInventoryPage page;
   auto s = chunks_.ListReplicaInventory(c, disk, route, cursor, limit, page);

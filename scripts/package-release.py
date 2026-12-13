@@ -19,7 +19,7 @@ HOST_LIBS = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.s
              "libresolv.so.2", "libutil.so.1", "libanl.so.1", "libmvec.so.1"}
 CLEAN_ENV = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT")}
 CLEAN_ENV["LC_ALL"] = "C"
-SERVERS = ("kytestore_chunkserver", "kytestore_metaserver", "kytestore_rootserver")
+SERVERS = ("kytestore_chunkserver", "kytestore_metaserver", "kytestore_coordinator")
 ROLES = ("server", "sdk")
 AGENT_GUIDE = "aiops/skills.md"
 DOCS_INDEX = "docs/README.md"
@@ -157,11 +157,11 @@ def verify(stage, role, version, stdlib):
     for name in ("chunk_fio", "blob_fio"):
         subprocess.run([stage / "tools" / name, "--parse-only", "--name=engine-load", "--filename=check",
                         "--size=4k", "--rw=read"], env=CLEAN_ENV, check=True)
-    for name in ("chunk_bench", "ms_bench", "rs_bench", "blob_bench"):
+    for name in ("chunk_bench", "ms_bench", "coordinator_bench", "blob_bench"):
         subprocess.run([stage / "tools/bench_tool" / name, "--help"], env=CLEAN_ENV, check=True)
     subprocess.run([stage / "aiops/aiops", "capabilities"], env=CLEAN_ENV, check=True)
-    if (stage / "bin/kytestore_rootserver").is_file():
-        subprocess.run([stage / "bin/kytestore_rootserver", "--help"], env=CLEAN_ENV, check=True)
+    if (stage / "bin/kytestore_coordinator").is_file():
+        subprocess.run([stage / "bin/kytestore_coordinator", "--help"], env=CLEAN_ENV, check=True)
     return minimum
 
 

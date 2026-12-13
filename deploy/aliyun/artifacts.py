@@ -68,7 +68,7 @@ def inspect_bundle(path, sha, lib):
                 raise ValueError("unsupported release archive entry")
             if entry.isfile():
                 files[str(p.relative_to(prefix))] = entry
-        if not all(f"bin/kytestore_{s}" in files for s in ("rootserver", "metaserver", "chunkserver")):
+        if not all(f"bin/kytestore_{s}" in files for s in ("coordinator", "metaserver", "chunkserver")):
             raise ValueError("server binaries missing in bundle")
         if not any(x in files for x in ("tools/admin_tool", "bin/admin_tool")):
             raise ValueError("admin_tool missing in bundle")

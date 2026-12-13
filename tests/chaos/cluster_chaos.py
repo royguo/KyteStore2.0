@@ -23,9 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ut/integration"))
 from aio_image import create_image, disk_args
 import mysql_fixture
 import postgres_fixture
-from run_rootserver import TEST_CLUSTER_ID, call, wait_placement_disks, wait_ready
+from run_coordinator import TEST_CLUSTER_ID, call, wait_placement_disks, wait_ready
 
-FAULTS = ("restart_rs", "restart_ms", "restart_disk", "pause_all_disks",
+FAULTS = ("restart_coordinator", "restart_ms", "restart_disk", "pause_all_disks",
           "kill_acknowledged_writer", "kill_submitted_writer", "stall_append", "cold_restart", "takeover_missing_disk",
           "transient_disk", "namespace_reuse", "namespace_replace", "resize_restart", "sync_missing_disk", "single_disk_append_retry",
           "lose_writer_after_close", "restart_after_close", "range_disk_return", "range_slow_disk", "range_restart",
@@ -49,7 +49,7 @@ class Cluster:
                  disk_start_timeout_s=40, disk_count=7, second_metaserver=True, ms_options=()):
         self.build, self.env, self.scratch, self.output = build, env, scratch, output
         self.disks = [f"cs{i}" for i in range(disk_count)]
-        self.roles = ["rs", "ms", *(["ms2"] if second_metaserver else []), *self.disks]
+        self.roles = ["coordinator", "ms", *(["ms2"] if second_metaserver else []), *self.disks]
         self.live, self.ids, self.generations = {}, {}, {}
         self.reservations = {}
         self.ports = {}
@@ -92,11 +92,11 @@ class Cluster:
             else:
                 raise RuntimeError("no free test listening ports below the ephemeral range")
             self.ports[role] = sock.getsockname()[1]
-        self.address = f"127.0.0.1:{self.ports['rs']}"
-        self.seeds = "--rootserver-endpoints=" + self.address
-        for role in ("rs", "ms"):
-            program = "kytestore_" + ("rootserver" if role == "rs" else "metaserver")
-            option = f"--cluster-id={TEST_CLUSTER_ID}" if role == "rs" else self.seeds
+        self.address = f"127.0.0.1:{self.ports['coordinator']}"
+        self.seeds = "--coordinator-endpoints=" + self.address
+        for role in ("coordinator", "ms"):
+            program = "kytestore_" + ("coordinator" if role == "coordinator" else "metaserver")
+            option = f"--cluster-id={TEST_CLUSTER_ID}" if role == "coordinator" else self.seeds
             with (self.output / f"{role}-schema.log").open("w") as log:
                 subprocess.run([self.build / program, "schema", "apply", option], env=self.env,
                                stdout=log, stderr=log, check=True, timeout=20)
@@ -112,14 +112,14 @@ class Cluster:
             self.ready(role)
         if len(set(self.ids.values())) != len(self.disks):
             raise RuntimeError("two disks advertised the same identity")
-        wait_placement_disks(self.ports["rs"], set(self.ids.values()), self.check_live)
+        wait_placement_disks(self.ports["coordinator"], set(self.ids.values()), self.check_live)
 
     def start(self, role):
         gen = self.generations.get(role, 0) + 1
         self.generations[role] = gen
         port = self.ports[role]
-        if role == "rs":
-            args = ["kytestore_rootserver", "serve", f"--port={port}", f"--cluster-id={TEST_CLUSTER_ID}"]
+        if role == "coordinator":
+            args = ["kytestore_coordinator", "serve", f"--port={port}", f"--cluster-id={TEST_CLUSTER_ID}"]
         elif role in ("ms", "ms2"):
             # Crash trials can lose several generations before disks return. Fit their linearly growing grants
             # within the 45 s physical convergence check, including time for discovery and CS verification.
@@ -147,7 +147,7 @@ class Cluster:
         return self.output / f"{role}-{self.generations[role]}.log"
 
     def ready(self, role):
-        expression = (r"listening 127\.0\.0\.1" if role == "rs" else r"MetaServer bound cluster_id=\d+"
+        expression = (r"listening 127\.0\.0\.1" if role == "coordinator" else r"MetaServer bound cluster_id=\d+"
                       if role in ("ms", "ms2") else r"registered node=([0-9a-f]{32}) disk=([0-9a-f]{32})")
         # Reopening a busy AIO image can take as long as formatting it. Readers and writers keep their own
         # deadlines and progress watchdog while this process rejoins.
@@ -156,10 +156,10 @@ class Cluster:
             self.check_live()
             match = re.search(expression, self.log_path(role).read_text(errors="replace"))
             if match:
-                if role == "rs":
+                if role == "coordinator":
                     wait_ready(self.ports[role])
                 elif role in ("ms", "ms2"):
-                    if ("127.0.0.1", self.ports[role]) not in call(self.ports["rs"], ["DISCOVER", "", 0, 64])[7]:
+                    if ("127.0.0.1", self.ports[role]) not in call(self.ports["coordinator"], ["DISCOVER", "", 0, 64])[7]:
                         time.sleep(.05)
                         continue
                     # Discovery can still list the previous process at this address. The new MS binds
@@ -740,7 +740,7 @@ class Workload:
                 c.check_live()
                 return
         else:
-            role = {"restart_rs": "rs", "restart_ms": "ms"}.get(fault)
+            role = {"restart_coordinator": "coordinator", "restart_ms": "ms"}.get(fault)
             with ExitStack() as stack:
                 outage = fault == "pause_all_disks"
                 action = "routed-read" if fault == "restart_disk" else ("unreadable" if outage else "readable")
@@ -755,7 +755,7 @@ class Workload:
                     row["victims"] = [role]
                     c.crash(role)
                 reader.stdin.write(b"continue\n")
-                if role == "rs":
+                if role == "coordinator":
                     self.run("control-outage")
                 elif role == "ms":
                     self.run("control-alive")
@@ -816,7 +816,7 @@ def main():
     parser.add_argument("--seed", type=int, default=17001)
     parser.add_argument("--rounds", type=int, default=1, help="number of independently bootstrapped clusters")
     parser.add_argument("--trials", type=int, default=len(FAULTS), help="fault trials per cluster")
-    parser.add_argument("--scale-directory", action="store_true", help="also verify cold MS placement over 131072 real RS database rows")
+    parser.add_argument("--scale-directory", action="store_true", help="also verify cold MS placement over 131072 real Coordinator database rows")
     parser.add_argument("--default-chunk-boundary", action="store_true", help="also append and read across a full default-size replicated group")
     parser.add_argument("--require-fault-coverage", action="store_true")
     parser.add_argument("--soak-seconds", type=int, default=0,
@@ -861,17 +861,17 @@ def main():
         database = postgres_fixture if args.backend == "postgres" else mysql_fixture
         private_backend = database.private_database
     output.mkdir(parents=True, exist_ok=False)
-    manifest = dict(suite="cluster", backend=f"external {args.backend}, one RS, two MS processes, public SDK and seven SPDK AIO disks",
+    manifest = dict(suite="cluster", backend=f"external {args.backend}, one Coordinator, two MS processes, public SDK and seven SPDK AIO disks",
                     seed=args.seed, faults=list(faults), trials=[], passed=False)
     evidence = output / "manifest.json"
     try:
-        binaries = ("kytestore_rootserver", "kytestore_metaserver", "kytestore_chunkserver",
+        binaries = ("kytestore_coordinator", "kytestore_metaserver", "kytestore_chunkserver",
                     "cluster_chaos_client", "cluster_binding_probe", "libkytestore_sdk.so", "libkytestore_client.so")
         manifest["binary_sha256"] = {name: hashlib.sha256((build / name).read_bytes()).hexdigest() for name in binaries}
         # Rotate each fault across the three layouts over successive fault cycles.
         if args.scale_directory:
             from cluster_directory import check_directory
-            manifest["binary_sha256"]["root_client_probe"] = hashlib.sha256((build / "root_client_probe").read_bytes()).hexdigest()
+            manifest["binary_sha256"]["coordinator_client_probe"] = hashlib.sha256((build / "coordinator_client_probe").read_bytes()).hexdigest()
             manifest["directory_scale"] = check_directory(build, output, database, args.backend)
         initial = dict(zip(FAULTS, shuffled_cycles(LAYOUTS, random.Random(args.seed), len(FAULTS))))
         occurrences = dict.fromkeys(FAULTS, 0)

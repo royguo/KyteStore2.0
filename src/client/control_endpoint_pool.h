@@ -31,7 +31,7 @@ struct RetryBudget {
   explicit RetryBudget(uint64_t timeout_us, RetryOptions options = {})
       : deadline(timeout_us), extra_attempts_left(options.max_extra_attempts) {}
 };
-enum class Service { Root, Meta };
+enum class Service { Coordinator, Meta };
 enum class AttemptSource { Reply, Transport, Local };
 enum class Replay { ConfirmedNoEffectOnly, ReadOnly, IdempotentMutation };
 struct AttemptResult {
@@ -41,7 +41,7 @@ struct AttemptResult {
 };
 struct EndpointPreference {
   size_t affinity = 0;               // Seed for the first endpoint index when no observer is preferred.
-  std::optional<Endpoint> observer;  // RootServer that observed a conflicting registration, preferred on retry.
+  std::optional<Endpoint> observer;  // Coordinator that observed a conflicting registration, preferred on retry.
 };
 struct RetryStats {
   uint64_t retries = 0;    // Additional attempts issued.

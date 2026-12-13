@@ -2,8 +2,8 @@
 #include <filesystem>
 #include <fstream>
 
+#include "coordinator/consul.h"
 #include "kytestore/cpp/sdk.h"
-#include "rootserver/consul.h"
 #include "service/chunkserver_config.h"
 
 namespace kytestore::tests::startup_settings {
@@ -13,23 +13,24 @@ int Entry(int argc, char** argv) {
   std::filesystem::create_directories(argv[1]);
   Sdk sdk;
   assert(sdk.InitializeFromFile(path).code == KYTESTORE_NOT_FOUND);
-  for (const auto invalid :
-       {"unknown: 3", "rootserver-endpoints: []", "rootserver-endpoints: [bad-address]",
-        "rootserver-endpoints: rs:9\nio-threads: 999", "io-threads: 1\nio-threads: 2",
-        "rootserver-endpoints: rs:9\n---\n{}", "io-threads: [1]", "- not-a-mapping",
-        "rootserver-endpoints: 'rs:9'\nconnections-per-disk: -1",
-        "rootserver-endpoints: 'rs:9'\ntransport-protocol: UDP",
-        "rootserver-endpoints: 'rs:9'\nread-timeout-ms: 4294967296", "rootserver-endpoints: 'rs:9'\nrdma-max-sge: -1",
-        "rootserver-endpoints: 'rs:9'\nrdma-direct-depth: 4294967296",
-        "rootserver-endpoints: 'rs:9'\nrdma-direct-depth: many"}) {
+  for (const auto invalid : {"unknown: 3", "coordinator-endpoints: []", "coordinator-endpoints: [bad-address]",
+                             "coordinator-endpoints: coordinator:9\nio-threads: 999", "io-threads: 1\nio-threads: 2",
+                             "coordinator-endpoints: coordinator:9\n---\n{}", "io-threads: [1]", "- not-a-mapping",
+                             "coordinator-endpoints: 'coordinator:9'\nconnections-per-disk: -1",
+                             "coordinator-endpoints: 'coordinator:9'\ntransport-protocol: UDP",
+                             "coordinator-endpoints: 'coordinator:9'\nread-timeout-ms: 4294967296",
+                             "coordinator-endpoints: 'coordinator:9'\nrdma-max-sge: -1",
+                             "coordinator-endpoints: 'coordinator:9'\nrdma-direct-depth: 4294967296",
+                             "coordinator-endpoints: 'coordinator:9'\nrdma-direct-depth: many"}) {
     std::ofstream(path) << invalid;
     assert(sdk.InitializeFromFile(path).code == KYTESTORE_INVALID_ARGUMENT);
   }
-  std::ofstream(path) << "rootserver-endpoints: [rs-a:9700, 'rs-b:9700']\nmax-memory-bytes: 16777216\n"
-                         "request-timeout-ms: 444\nread-timeout-ms: 120\nwrite-timeout-ms: 231\n"
-                         "transport-protocol: RDMA\nrdma-max-sge: auto\nrdma-direct-depth: 8\n"
-                         "read-source-timeout-ms: 150\nread-source-cooldown-ms: 300\nio-threads: 2\n"
-                         "max-inflight-rpcs: 8\nconnections-per-disk: 256\nmax-ec-append-batch-bytes: 131072\n";
+  std::ofstream(path)
+      << "coordinator-endpoints: [coordinator-a:9700, 'coordinator-b:9700']\nmax-memory-bytes: 16777216\n"
+         "request-timeout-ms: 444\nread-timeout-ms: 120\nwrite-timeout-ms: 231\n"
+         "transport-protocol: RDMA\nrdma-max-sge: auto\nrdma-direct-depth: 8\n"
+         "read-source-timeout-ms: 150\nread-source-cooldown-ms: 300\nio-threads: 2\n"
+         "max-inflight-rpcs: 8\nconnections-per-disk: 256\nmax-ec-append-batch-bytes: 131072\n";
   assert(sdk.InitializeFromFile(path).ok());
   std::string metrics;
   assert(sdk.GetMetricsText(metrics).ok() &&
@@ -39,7 +40,7 @@ int Entry(int argc, char** argv) {
   assert(kytestore_blob_client_init_from_file({path.data(), path.size()}, &c).code == KYTESTORE_INVALID_ARGUMENT);
   kytestore_blob_client_release(c);
 
-  std::ofstream(path) << "rootserver-endpoints: '127.0.0.1:1'\ntransport-protocol: TCP\n";
+  std::ofstream(path) << "coordinator-endpoints: '127.0.0.1:1'\ntransport-protocol: TCP\n";
   Sdk tcp;
   assert(tcp.InitializeFromFile(path).ok());
   RdmaQpInfo effective{1, 1, 1, 1};
@@ -53,9 +54,10 @@ int Entry(int argc, char** argv) {
   assert(!effective.read_sge && !effective.write_sge && !effective.read_depth && !effective.write_depth);
 
   using namespace kyte::v2::local;
-  std::ofstream(path) << "port: 19000\ndisk-data-dir: /data\ndisk-meta-dir: /meta\nnode-config-dir: /node\n"
-                         "rootserver-endpoints:\n  - \"rs-a:9700\"\n  - rs-b:9701\nadmin-port: 9132\n"
-                         "rdma-max-sge: auto\nrdma-direct-depth: 8\n";
+  std::ofstream(path)
+      << "port: 19000\ndisk-data-dir: /data\ndisk-meta-dir: /meta\nnode-config-dir: /node\n"
+         "coordinator-endpoints:\n  - \"coordinator-a:9700\"\n  - coordinator-b:9701\nadmin-port: 9132\n"
+         "rdma-max-sge: auto\nrdma-direct-depth: 8\n";
   ChunkServerConfig config;
   auto environment = [](std::string_view key) -> std::optional<std::string> {
     if (key == "KYTE_ADMIN_PORT") return "9133";
@@ -67,7 +69,8 @@ int Entry(int argc, char** argv) {
   assert(parse({"--config", path}).ok() && config.port == 19000 && config.admin_port == 9133);
   assert(!config.rpc.rdma_qp.max_sge && config.rpc.rdma_qp.direct_depth == 8);
   assert(config.origins.at("rdma-direct-depth") == ConfigOrigin::File);
-  assert(config.membership.rootserver_endpoints.size() == 2 && config.membership.rootserver_endpoints[1].port == 9701);
+  assert(config.membership.coordinator_endpoints.size() == 2 &&
+         config.membership.coordinator_endpoints[1].port == 9701);
   assert(config.origins.at("port") == ConfigOrigin::File &&
          config.origins.at("admin-port") == ConfigOrigin::Environment);
   assert(parse({"123", "--admin-port=9134", "--config", path}).ok() && config.port == 123 && config.admin_port == 9134);
@@ -75,9 +78,9 @@ int Entry(int argc, char** argv) {
   std::ofstream(path) << "unknown-option: 7\n";
   assert(!parse({"--config", path}).ok() && config.port == 123);
 
-  kyte::root::ConsulRegistration registration;
+  kyte::coordinator::ConsulRegistration registration;
   assert(registration.url.empty() && registration.Validate("0.0.0.0").ok());
-  assert(registration.ServiceName(7401) == "kytestore-rs-7401" &&
+  assert(registration.ServiceName(7401) == "kytestore-coordinator-7401" &&
          registration.ServiceName(7402) != registration.ServiceName(7401));
   registration.url = "http://127.0.0.1:8500";
   assert(!registration.Validate("0.0.0.0").ok());

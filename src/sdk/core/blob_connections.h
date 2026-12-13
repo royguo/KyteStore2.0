@@ -117,7 +117,7 @@ class BlobConnections {
   };
   void RequestCheck(BlobId, const Unit&, uint64_t read_end) noexcept;
   std::shared_ptr<Entry> RetireIdle();  // Caller holds mutex_; destroy the result outside the lock.
-  Status ProbeDisk(const kyte::root::LiveDisk&, kytestore_rdma_qp_info_t&);
+  Status ProbeDisk(const kyte::coordinator::LiveDisk&, kytestore_rdma_qp_info_t&);
   Status Connect(const ChunkServerTarget&, ChunkServerEndpoint, BlobId, std::shared_ptr<ChunkSdk>&, bool*,
                  kytestore_rdma_qp_info_t* applied = nullptr);
   static constexpr uint64_t kIdleStreamUs = 1'000'000;

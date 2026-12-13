@@ -51,7 +51,7 @@ Status Descriptor::Prepare(KiteCacheOptions& o, TopologyScope& out) {
     const auto& f = o.follower;
     if (!f.refresh_interval_ms || f.max_staleness_ms < f.refresh_interval_ms)
       return {KYTESTORE_INVALID_ARGUMENT, "invalid follower refresh interval or staleness limit"};
-    // Check the full fixed subscription before touching MS or joining RS. Empty buckets can
+    // Check the full fixed subscription before touching MS or joining Coordinator. Empty buckets can
     // receive their first publication at any time and must fit the same startup budget.
     uint64_t required = 0;
     for (auto role : o.shard_ids) required += Plan::StripeSize(role, o.shard_count, o.bucket_count);
@@ -88,7 +88,7 @@ Status Descriptor::Prepare(KiteCacheOptions& o, TopologyScope& out) {
     return {KYTESTORE_INVALID_ARGUMENT, "invalid cache eviction settings"};
   auto peer = kytestore_blob_peer_validate_options(o.peer);
   if (peer.code) return {peer.code, "invalid peer options"};
-  // MS leases, RS topology and the peer network all scope this fixed group by namespace ID.
+  // MS leases, Coordinator topology and the peer network all scope this fixed group by namespace ID.
   out = {ResolveNamespaceId(o.namespace_id), "kitecache", o.shard_count};
   return {};
 }

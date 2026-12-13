@@ -19,7 +19,7 @@ struct Cases {
     config.user = "test";
     kyte::v2::MetaServer server;
     assert(!server.Api());
-    assert(server.Initialize(config, f.store, f.root, f.chunks, f.options).ok());
+    assert(server.Initialize(config, f.store, f.coordinator, f.chunks, f.options).ok());
     assert(server.Start().ok() && server.Api());
     BlobId created{}, read{};
     Ok(server.Api()->CreateBlob(f.Mut(), {10, ReplicaType::Replica, "host", {}, 1}, created));
@@ -84,9 +84,9 @@ struct Cases {
     assert(private_group.creation_tag);
     // A fresh MS can replay the receipt and return the candidate under a new
     // operation ID while the entire placement directory is unavailable.
-    const auto calls = f.root.list_calls.load();
-    auto directory = std::move(f.root.disks);
-    f.root.disks.clear();
+    const auto calls = f.coordinator.list_calls.load();
+    auto directory = std::move(f.coordinator.disks);
+    f.coordinator.disks.clear();
     Decision<WriteView> replay;
     Ok(f.b->OpenWrite(open, id, lease.session_id, replay));
     assert(std::get<WriteView>(replay).candidate->creation_tag == private_group.creation_tag);
@@ -96,8 +96,8 @@ struct Cases {
     assert(stored.plan.replicas.size() == private_group.plan.replicas.size());
     for (size_t i = 0; i < stored.plan.replicas.size(); ++i)
       assert(stored.plan.replicas[i].target == private_group.plan.replicas[i].target);
-    assert(f.root.list_calls == calls);
-    f.root.disks = std::move(directory);
+    assert(f.coordinator.list_calls == calls);
+    f.coordinator.disks = std::move(directory);
     f.chunks.CreateUnits(private_group);
     PreparedChunkGroup next;
     Ok(f.b->PrepareChunkGroup(f.Mut(), {Position(writer), {}, private_group.plan.key}, next));
@@ -149,7 +149,7 @@ struct Cases {
   static void Catalog() {
     Fixture f;
     auto m = f.Mut();
-    f.root.disks.clear();
+    f.coordinator.disks.clear();
     auto options = BlobCreateOptions{200000, ReplicaType::Replica, "alpha"};
     BlobId id{};
     f.faults.Once("ms.store.before_commit", KYTESTORE_UNAVAILABLE);
@@ -281,7 +281,7 @@ struct Cases {
     assert(view.chunks.size() == 1 && view.state.published_end == 12302 &&
            view.state.open_tail->plan.key == rotation.active.key);
     const auto& disk = first.replicas[0].target;
-    auto d = f.root.SessionFor(disk);
+    auto d = f.coordinator.SessionFor(disk);
     Ok(f.a->Heartbeat(f.call, d));
     ChunkInventoryPage inventory;
     Ok(f.a->InspectInventory(f.call, d, {}, 1, inventory));
@@ -961,7 +961,7 @@ struct Cases {
     Ok(f.chunks.ApplyWork(f.call, again, observation));
     uint64_t sn = 0;
     const auto healthy = *std::get<ChunkProbe>(observation).observation;
-    Ok(f.a->ReportReplicaState(f.call, f.root.SessionFor(old.target), 1, {&healthy, 1}, sn));
+    Ok(f.a->ReportReplicaState(f.call, f.coordinator.SessionFor(old.target), 1, {&healthy, 1}, sn));
     assert(read().info.map_version == isolated.info.map_version);
     Ok(f.a->ReportWork(f.call, again.ticket, again.target, {}, observation));
     assert(read().info.map_version == isolated.info.map_version + 1);
@@ -1066,20 +1066,20 @@ struct Cases {
 
   static void ReplicaWidths(uint16_t count, bool tie) {
     Fixture f;
-    f.root.disks.clear();
+    f.coordinator.disks.clear();
     for (unsigned i = 0; i < count; ++i) {
       const auto suffix = std::to_string(100 + i);
-      f.root.disks.push_back({"node" + suffix, "disk" + suffix, {"127.0.0.1", uint16_t(2000 + i)}, i + 1});
+      f.coordinator.disks.push_back({"node" + suffix, "disk" + suffix, {"127.0.0.1", uint16_t(2000 + i)}, i + 1});
     }
     BlobId id{};
     Ok(f.a->CreateBlob(f.Mut(), {1024, ReplicaType::Replica, "copies", {}, count}, id));
     auto session = Session(f);
-    auto last_node = f.root.disks.back().node_id;
-    f.root.disks.back().node_id = f.root.disks.front().node_id;
+    auto last_node = f.coordinator.disks.back().node_id;
+    f.coordinator.disks.back().node_id = f.coordinator.disks.front().node_id;
     Decision<WriteView> blocked;
     assert(f.a->OpenWrite(f.Mut(), id, session.session_id, blocked).code == KYTESTORE_UNAVAILABLE);
     assert(f.chunks.units.empty());
-    f.root.disks.back().node_id = last_node;
+    f.coordinator.disks.back().node_id = last_node;
     // A different MS has a cold view of the restored node.
     f.a.swap(f.b);
     auto w = Open(f, id, session.session_id);
@@ -1114,7 +1114,7 @@ struct Cases {
         assert(bool(range.eligible_slots & (UINT64_C(1) << i)) == (i == 0 || i > short_units));
       assert(range.Source(count - 1).target == plan.replicas.back().target);
       const auto& short_unit = plan.replicas[1];
-      const auto disk = f.root.SessionFor(short_unit.target);
+      const auto disk = f.coordinator.SessionFor(short_unit.target);
       ChunkInventoryPage inventory;
       Ok(f.b->InspectInventory(f.call, disk, {}, 1, inventory));
       assert(inventory.units.size() == 1 && inventory.units[0].id == short_unit.unit_chunk_id);
@@ -1178,7 +1178,7 @@ struct Cases {
     const auto progress = f.chunks.Write(plan, "checked in");
     uint64_t end = 0;
     Ok(f.a->CheckinChunk(f.call, Position(writer), progress, end));
-    const auto disk = f.root.SessionFor(plan.replicas[0].target);
+    const auto disk = f.coordinator.SessionFor(plan.replicas[0].target);
     ChunkInventoryPage inventory;
     Ok(f.a->InspectInventory(f.call, disk, {}, 1, inventory));
     assert(inventory.units.at(0).id == plan.replicas[0].unit_chunk_id);

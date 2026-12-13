@@ -79,9 +79,9 @@ Result MetaRepairTopologyClient::AuthorizeInstall(uint64_t id, const RepairTopol
 Result MetaRepairTopologyClient::Request(uint64_t id, RepairTopology* out, const RepairTopology* expected,
                                          IoDeadline limit, uint64_t staged_uid) {
   using Wire = protocol::MetaIoWire;
-  auto budget = peers_.Budget(std::min(limit.Remaining(), root::LeasePolicy::kRpcTimeoutUs));
-  root::ServiceDirectory directory;
-  auto status = roots_.Discover(directory, budget);
+  auto budget = peers_.Budget(std::min(limit.Remaining(), coordinator::LeasePolicy::kRpcTimeoutUs));
+  coordinator::ServiceDirectory directory;
+  auto status = coordinators_.Discover(directory, budget);
   if (!status.ok()) return status;
   if (expected && expected->cluster_id != directory.cluster_id)
     return {Code::kClusterMismatch, "repair decision belongs to a different MS cluster"};

@@ -5,7 +5,7 @@
 namespace kytestore::kitecache {
 struct KiteCache::Instance {
   ~Instance() {
-    if (shard) shard->Stop();  // Reject new peer requests and flush before leaving the RS membership.
+    if (shard) shard->Stop();  // Reject new peer requests and flush before leaving the Coordinator membership.
   }
   std::unique_ptr<Shard> shard;  // Owns the local serving set and lease.
   PeerConnection peer;           // Destroyed before the shard, after its last callback returns.

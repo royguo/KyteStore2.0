@@ -26,8 +26,8 @@ struct blob_request {
 static int blob_init(struct thread_data* td) {
   if (td_trim(td) || td_rw(td) || (td_write(td) && td_random(td)) || td->o.unlink)
     return job_error(td, EINVAL, "supported workloads: read, randread, sequential write");
-  const char* seeds = getenv("KYTE_ROOTSERVER_ENDPOINTS");
-  if (!seeds || !*seeds) return job_error(td, EINVAL, "set KYTE_ROOTSERVER_ENDPOINTS");
+  const char* seeds = getenv("KYTE_COORDINATOR_ENDPOINTS");
+  if (!seeds || !*seeds) return job_error(td, EINVAL, "set KYTE_COORDINATOR_ENDPOINTS");
   kytestore_transport_protocol_t transport_protocol = KYTESTORE_TRANSPORT_TCP;
   const char* value = getenv("KYTE_TRANSPORT_PROTOCOL");
   if (value) {
@@ -43,7 +43,7 @@ static int blob_init(struct thread_data* td) {
   j->events = calloc(j->depth, sizeof(*j->events));
   int error = ENOMEM;
   if (j->ready && j->events) {
-    kytestore_blob_sdk_options_t opts = {.rootserver_endpoints = {seeds, strlen(seeds)}};
+    kytestore_blob_sdk_options_t opts = {.coordinator_endpoints = {seeds, strlen(seeds)}};
     kytestore_blob_io_options_t io = {0};
     kytestore_blob_cache_options_t cache = {0};
     error = fio_status_errno(

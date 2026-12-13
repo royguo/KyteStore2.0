@@ -25,7 +25,7 @@ using RdmaQpInfo = kytestore_rdma_qp_info_t;
 enum class ChunkCachePolicy { Lru = KYTESTORE_BLOB_CACHE_LRU };
 
 struct SdkOptions {
-  std::string_view rootserver_endpoints{};  // Comma-separated RootServer seed addresses used for discovery.
+  std::string_view coordinator_endpoints{};  // Comma-separated Coordinator seed addresses used for discovery.
   uint32_t request_timeout_ms =
       KYTESTORE_BLOB_DEFAULT_TIMEOUT_MS;  // Deadline for a control-plane call in milliseconds.
   uint32_t read_source_timeout_ms =
@@ -192,7 +192,7 @@ class Sdk {
   // Attempts to reserve the SDK operation-ID range at startup. An unreachable cluster allows offline initialization.
   Status Initialize(const SdkOptions& options) {
     return detail::BlobStatus(kytestore_blob_client_init_with_rdma_params(
-        {detail::BlobView(options.rootserver_endpoints), options.request_timeout_ms, options.read_source_timeout_ms,
+        {detail::BlobView(options.coordinator_endpoints), options.request_timeout_ms, options.read_source_timeout_ms,
          options.read_source_cooldown_ms, options.max_memory_bytes, options.io_threads, options.max_inflight_rpcs},
         {options.read_timeout_ms, options.write_timeout_ms, options.connections_per_disk,
          options.max_ec_append_batch_bytes},

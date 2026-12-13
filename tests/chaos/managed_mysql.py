@@ -16,7 +16,7 @@ class ManagedMysql:
         self.temp = None
 
     def __enter__(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="kyte-rs-mysql-")
+        self.temp = tempfile.TemporaryDirectory(prefix="kyte-coordinator-mysql-")
         try:
             directory = Path(self.temp.name)
             base = self.binary.parent.parent
@@ -38,15 +38,16 @@ class ManagedMysql:
             self.command = [*self.common,"--bind-address=127.0.0.1",f"--port={port}","--mysqlx=OFF","--skip-name-resolve",
                             "--transaction-isolation=READ-UNCOMMITTED",
                             f"--socket={directory/'mysql.sock'}",f"--pid-file={directory/'mysql.pid'}"]
+            user = "coordinator_chaos"
             secret = secrets.token_hex(24)
             self.env = dict(os.environ,KYTE_TEST_MYSQL_HOST="127.0.0.1",KYTE_TEST_MYSQL_PORT=str(port),
-                            KYTE_TEST_MYSQL_USER="rs_chaos",KYTE_TEST_MYSQL_PASSWORD=secret)
+                            KYTE_TEST_MYSQL_USER=user,KYTE_TEST_MYSQL_PASSWORD=secret)
             self.env.pop("KYTE_TEST_MYSQL_TLS_CA",None)
-            self.ping = ["mysql","--no-defaults","--protocol=TCP","-h127.0.0.1",f"-P{port}","-urs_chaos","-e","SELECT 1"]
+            self.ping = ["mysql","--no-defaults","--protocol=TCP","-h127.0.0.1",f"-P{port}",f"-u{user}","-e","SELECT 1"]
             setup = directory / "initialize.sql"
             setup.write_text(f"ALTER USER 'root'@'localhost' IDENTIFIED BY '{secret}';\n"
-                             f"CREATE USER 'rs_chaos'@'127.0.0.1' IDENTIFIED BY '{secret}';\n"
-                             "GRANT ALL PRIVILEGES ON *.* TO 'rs_chaos'@'127.0.0.1';\n")
+                             f"CREATE USER '{user}'@'127.0.0.1' IDENTIFIED BY '{secret}';\n"
+                             f"GRANT ALL PRIVILEGES ON *.* TO '{user}'@'127.0.0.1';\n")
             self.start([f"--init-file={setup}"])
             setup.unlink()
             return self

@@ -189,7 +189,7 @@ func main() {
 	case "version":
 		fmt.Print(version)
 	case "--help", "help":
-		fmt.Println("kytestore-admin configure [--interactive | --rs HOST:PORT --pg URI] [--monitoring]\nkytestore-admin serve --config admin.json [--state DIR]\nkytestore-admin plugin-targets --plugin kitecache [--state DIR] IP:PORT ... | --clear")
+		fmt.Println("kytestore-admin configure [--interactive | --coordinator HOST:PORT --pg URI] [--monitoring]\nkytestore-admin serve --config admin.json [--state DIR]\nkytestore-admin plugin-targets --plugin kitecache [--state DIR] IP:PORT ... | --clear")
 	default:
 		e = errors.New("unknown command; use configure, serve, plugin-targets, or version")
 	}

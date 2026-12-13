@@ -110,6 +110,6 @@ void OwnershipTests() {
   assert(text.find("status=conflict cause=0 cause_status=ok lease_ms=1200") != std::string::npos);
   assert(text.find("last_confirmed_send_age_ms=") != std::string::npos);
   assert(text.find("last_step=ms_renewal") != std::string::npos);
-  assert(text.find("rs_heartbeat=stopped action=restart_writer") != std::string::npos);
+  assert(text.find("coordinator_heartbeat=stopped action=restart_writer") != std::string::npos);
 }
 }  // namespace kytestore::kitecache::tests

@@ -1,4 +1,4 @@
-rootserver-endpoints:
+coordinator-endpoints:
   - "127.0.0.1:9700"
 port: 19000
 # Enable native RDMA in the build before selecting rdma or tcp,rdma.

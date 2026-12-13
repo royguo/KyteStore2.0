@@ -79,7 +79,7 @@ static int Run(std::string seeds) {
 }
 }  // namespace kytestore::benchmarks::seal
 int main(int argc, char** argv) try {
-  if (argc != 2) throw std::invalid_argument("expected private RS endpoint");
+  if (argc != 2) throw std::invalid_argument("expected private Coordinator endpoint");
   return kytestore::benchmarks::seal::Run(argv[1]);
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';

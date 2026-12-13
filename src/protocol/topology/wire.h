@@ -1,7 +1,7 @@
 #pragma once
 #include "protocol/control_frame.h"
 #include "protocol/topology/types.h"
-namespace kyte::root::topology {
+namespace kyte::coordinator::topology {
 class Wire : public protocol::ControlFrame {
  public:
   static bool Matches(const Frame& f) { return std::string_view(f.data(), 4) == "KPT4"; }
@@ -12,4 +12,4 @@ class Wire : public protocol::ControlFrame {
   static void EncodeMember(const Member&, Frame&, size_t mask_bytes = 0);
   static bool DecodeMember(const Frame&, Member&, size_t& mask_bytes);
 };
-}  // namespace kyte::root::topology
+}  // namespace kyte::coordinator::topology

@@ -1,7 +1,7 @@
 add_executable(blob_tool blob_tool/main.cc)
 target_link_libraries(blob_tool PRIVATE KyteStore::sdk)
 add_executable(admin_tool admin_tool/main.cc)
-target_link_libraries(admin_tool PRIVATE kyte_metaserver kyte_root_client)
+target_link_libraries(admin_tool PRIVATE kyte_metaserver kyte_coordinator_client)
 if(TARGET chunk_tools)
   add_dependencies(admin_tool chunk_tools)
 endif()

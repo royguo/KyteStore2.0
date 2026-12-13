@@ -12,12 +12,12 @@ namespace kytestore::chaos {
 
 class SoakClient {
  public:
-  SoakClient(std::string_view root, std::string_view layout, uint64_t seed, std::filesystem::path path,
+  SoakClient(std::string_view coordinator, std::string_view layout, uint64_t seed, std::filesystem::path path,
              uint64_t cache_mib)
       : random_(seed), prefix_("soak/" + std::to_string(seed) + "/"), path_(std::move(path)), cached_(cache_mib != 0) {
     type_ = layout == "replica" ? ReplicaType::Replica : layout == "aw" ? ReplicaType::EcAw : ReplicaType::EcUaw;
     Require(layout == "replica" || layout == "aw" || layout == "uaw", "unknown layout");
-    SdkOptions options{root};
+    SdkOptions options{coordinator};
     options.request_timeout_ms = 4500;
     options.read_timeout_ms = options.write_timeout_ms = 1800;
     Check(sdk_.Initialize(options), "initialize writer SDK");

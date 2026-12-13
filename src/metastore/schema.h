@@ -18,9 +18,10 @@ struct SchemaStep {
   std::function<Result()> verify;  // Verify the resulting schema before advancing the version.
 };
 struct SchemaPlan {
-  std::string_view component;         // Owning metadata component.
+  std::string_view component;         // Stable key for the schema version and migration lock.
   std::span<const SchemaStep> steps;  // Initial schema followed by its supported revisions, in order.
   uint32_t first_version = 1;         // Version installed on an empty store. Older published versions are rejected.
+  std::string_view display_name = component;  // Operator-facing name for diagnostics, independent of the stored key.
 };
 
 class SchemaBackend {

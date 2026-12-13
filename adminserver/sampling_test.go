@@ -73,7 +73,7 @@ func TestRefreshDuringBlockedSample(t *testing.T) {
 			case "expired":
 				next.Targets[0].Expires = next.At
 			case "withdraw":
-				c.withdraw("RootServer unavailable")
+				c.withdraw("Coordinator unavailable")
 			}
 			c.install(next, true)
 			if got := c.snapshot().cat.At; got != next.At {

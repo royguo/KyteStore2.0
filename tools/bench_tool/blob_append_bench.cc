@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
   if ((argc != 3 && argc != 5) || (argc == 5 && (!number(argv[3], block) || !number(argv[4], stripes))) || !block ||
       stripes < 2 || stripes > (64U << 20) / stripe || (stripe % block && block % stripe) || stripes * stripe % block ||
       stripes * stripe / block < 2) {
-    std::fprintf(stderr, "Usage: blob_append_bench RS_HOST:PORT NEW_BLOB_NAME [APPEND_BYTES STRIPES]\n");
+    std::fprintf(stderr, "Usage: blob_append_bench COORDINATOR_HOST:PORT NEW_BLOB_NAME [APPEND_BYTES STRIPES]\n");
     return 2;
   }
   const size_t calls = stripes * stripe / block;

@@ -213,15 +213,15 @@ def exercise_data_plane(start, cluster, new_namespace):
     reads_only(reader.ask("io"))
     assert reader.ask("exist k") == ("exist", 0, 1)
     assert reader.ask("io") == local
-    rs = cluster.live["rs"]
-    pause(rs)
+    coordinator = cluster.live["coordinator"]
+    pause(coordinator)
     try:
         assert reader.ask("get k") == ("get", 0, 11)
         assert reader.ask("exist k") == ("exist", 0, 1)
         assert writer.ask("get k") == ("get", 0, 11)
     finally:
-        rs.send_signal(signal.SIGCONT)
-    print("PASS local writer and follower reads complete with RS paused", flush=True)
+        coordinator.send_signal(signal.SIGCONT)
+    print("PASS local writer and follower reads complete with Coordinator paused", flush=True)
     assert reader.ask("put k 99") == ("status", 29)
     writer.crash()
     owner = client()

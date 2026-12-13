@@ -6,8 +6,8 @@ namespace kyte::v2::local {
 Result NetworkMetaServerClient::Heartbeat(std::string_view node, std::string_view disk, uint64_t session) {
   protocol::MetaHeartbeatWire::Frame request{}, reply{};
   auto budget = peers_.Budget(MembershipOptions::kRpcTimeoutUs);
-  root::ServiceDirectory view;
-  auto result = roots_.Discover(view, budget);
+  coordinator::ServiceDirectory view;
+  auto result = coordinators_.Discover(view, budget);
   if (!result.ok()) return result;
   result =
       protocol::MetaHeartbeatWire::Encode({std::string(node), std::string(disk), session, view.cluster_id}, request);

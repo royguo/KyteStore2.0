@@ -15,17 +15,17 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools/bench_tool"), str(ROOT / "tests/ut/integration")]
 from metastore_ms_compare import PrivateFdbProcess, fdb_server
-from run_rootserver import (Report, TEST_CLUSTER_ID, call, competing, delayed_heartbeat, disk_policy_contract, expect,
+from run_coordinator import (Report, TEST_CLUSTER_ID, call, competing, delayed_heartbeat, disk_policy_contract, expect,
                             identity, running, same_attempt_and_fencing, siblings)
 
 
-def await_ms(rs, count):
+def await_ms(coordinator, count):
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
-        if len(expect(rs, ["DISCOVER", "", 0, 64])[7]) == count:
+        if len(expect(coordinator, ["DISCOVER", "", 0, 64])[7]) == count:
             return
         time.sleep(0.05)
-    raise AssertionError("RootServer did not discover every live MetaServer")
+    raise AssertionError("Coordinator did not discover every live MetaServer")
 
 
 def exercise(args, native, members, log):
@@ -39,14 +39,14 @@ def exercise(args, native, members, log):
             assert (r.returncode == 0) == ok, (argv, r.returncode, r.stdout)
             return r.stdout.strip()
 
-        command(args.rs, "schema", "check", f"--cluster-id={TEST_CLUSTER_ID}", ok=False)
-        command(args.rs, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}")
+        command(args.coordinator, "schema", "check", f"--cluster-id={TEST_CLUSTER_ID}", ok=False)
+        command(args.coordinator, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}")
         admin = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "token"
         token = identity()
         admin.write_text(token)
         arguments = ["serve", "--port=0", f"--cluster-id={TEST_CLUSTER_ID}", f"--disk-admin-token-file={admin}"]
-        a = stack.enter_context(running(args.rs, arguments=arguments))
-        b = stack.enter_context(running(args.rs, arguments=arguments))
+        a = stack.enter_context(running(args.coordinator, arguments=arguments))
+        b = stack.enter_context(running(args.coordinator, arguments=arguments))
         expect(a, ["LIST", "", 1], 33, cluster_id=TEST_CLUSTER_ID + 1)
         disk_policy_contract(a, b, token)
         same_attempt_and_fencing(a, b)
@@ -55,7 +55,7 @@ def exercise(args, native, members, log):
         siblings(a, b)
         pinned = Report(identity(), identity(), 31119, identity(), period=60)
         session = expect(a, pinned.fields())[1]
-        seeds = f"--rootserver-endpoints=127.0.0.1:{a},127.0.0.1:{b}"
+        seeds = f"--coordinator-endpoints=127.0.0.1:{a},127.0.0.1:{b}"
         command(args.ms, "schema", "check", seeds, ok=False)
         command(args.ms, "schema", "apply", seeds)
 
@@ -72,7 +72,7 @@ def exercise(args, native, members, log):
         peers = [start_ms(), start_ms()]
         await_ms(a, 2)
         def blob(verb, *options, ok=True):
-            return command(args.tool, verb, "--rs", f"127.0.0.1:{rng.choice([a, b])}", *options, ok=ok)
+            return command(args.tool, verb, "--coordinator", f"127.0.0.1:{rng.choice([a, b])}", *options, ok=ok)
         names = {}
         for i in range(args.rounds):
             name = f"control/verify-{i:04d}"
@@ -137,13 +137,13 @@ def exercise(args, native, members, log):
                 blob("delete", "--id", stored)
                 blob("lookup", "--name", name, ok=False)
                 assert blob("create", "--name", name, "--capacity", "1048576", "--copies", "1") != stored
-        with running(args.rs) as restarted:
+        with running(args.coordinator) as restarted:
             assert expect(restarted, pinned.fields())[1] == session
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("server", "cli", "rs", "ms", "tool"):
+    for key in ("server", "cli", "coordinator", "ms", "tool"):
         parser.add_argument(key, type=Path)
     parser.add_argument("--seed", type=int, default=7237)
     parser.add_argument("--rounds", type=int, default=4)

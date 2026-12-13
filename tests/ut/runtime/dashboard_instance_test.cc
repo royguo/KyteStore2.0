@@ -1,8 +1,8 @@
 #include <cstdio>
 
 #include "common/dashboard.h"
+#include "coordinator/membership.h"
 #include "protocol/control_socket.h"
-#include "rootserver/membership.h"
 #include "ut/common/loopback_socket.h"
 
 namespace kytestore::tests::dashboard_instance {
@@ -42,7 +42,7 @@ static void QuotedLogBytes() {
 int Entry(int, char**) {
   QuotedLogBytes();
   ProcessDashboard dashboard;
-  assert(dashboard.Start({}, "rootserver", {}).ok() && dashboard.Advertisement("127.0.0.1").empty());
+  assert(dashboard.Start({}, "coordinator", {}).ok() && dashboard.Advertisement("127.0.0.1").empty());
   Options options;
   assert(options.Assign(Options::kAddress, "0.0.0.0") && options.Assign(Options::kPort, "0"));
   assert(!options.Assign(Options::kAddress, "127.0.0.256") && options.address == "0.0.0.0");
@@ -54,7 +54,7 @@ int Entry(int, char**) {
   assert(dashboard.Start(options, "chunkserver", {{"node", "quoted\"value", "file", false}}).ok());
   assert(dashboard.Advertisement("").empty() && dashboard.Advertisement("0.0.0.0").empty());
   const auto route = dashboard.Advertisement("127.0.0.1");
-  assert(kyte::root::MembershipPolicy::ValidDashboard(route));
+  assert(kyte::coordinator::MembershipPolicy::ValidDashboard(route));
   const auto port = static_cast<uint16_t>(std::stoul(route.substr(route.find(':') + 1)));
   const auto old_id = route.substr(route.find('/') + 1);
   const auto expect = [&](std::string path, int code, std::string_view id) {
@@ -86,7 +86,7 @@ int Entry(int, char**) {
   options.address = "127.0.0.1";
   options.port = port;
   assert(dashboard
-             .Start(options, "rootserver", {},
+             .Start(options, "coordinator", {},
                     [](Sample& s, std::string& phase, std::string& metrics) {
                       s.queues[0] = {"store", "pool", 2};
                       phase = "serving";
@@ -95,7 +95,7 @@ int Entry(int, char**) {
              .ok());
   const auto next_route = dashboard.Advertisement("127.0.0.2");
   const auto next = next_route.substr(next_route.find('/') + 1);
-  assert(next_route.starts_with("127.0.0.1:") && kyte::root::MembershipPolicy::ValidDashboard(next_route) &&
+  assert(next_route.starts_with("127.0.0.1:") && kyte::coordinator::MembershipPolicy::ValidDashboard(next_route) &&
          next != old_id);
   assert(expect("GET /metrics?instance=" + old_id, 409, next).find("new_metric") == std::string::npos);
   assert(expect("GET /metrics?instance=" + next, 200, next) == "new_metric 2\n# EOF\n");

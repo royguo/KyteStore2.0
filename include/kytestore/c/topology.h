@@ -15,22 +15,22 @@ typedef struct {
   uint8_t capabilities;       // Opaque plugin-defined service flags. Zero advertises no extra capabilities.
 } kytestore_shard_placement_t;
 typedef struct {
-  uint64_t sdk_id;       // RS-assigned identity within this namespace and group.
+  uint64_t sdk_id;       // Coordinator-assigned identity within this namespace and group.
   uint32_t ipv4;         // Advertised IPv4 address as a host-order integer.
   uint16_t port;         // Advertised TCP listener port.
   uint16_t shard_id;     // Lowest registered shard, or the exact shard in a writer lookup.
   uint8_t read_only;     // One for a shared reader, zero for the exclusive writer.
-  uint8_t capabilities;  // Advertised by the plugin. RS never interprets these bits.
+  uint8_t capabilities;  // Advertised by the plugin. Coordinator never interprets these bits.
 } kytestore_topology_member_t;
 typedef struct {
   char incarnation[33];   // Opaque registration attempt, initialized by the SDK. Start with a zeroed ticket.
-  uint64_t sdk_id;        // Assigned by RS on the first successful join.
+  uint64_t sdk_id;        // Assigned by Coordinator on the first successful join.
   uint64_t sequence;      // Last acknowledged renewal. Serialize calls on this ticket.
   uint16_t shard_id;      // Lowest configured shard for this membership.
-  uint32_t remaining_ms;  // Remaining lease at RS when the reply was produced, rounded down.
+  uint32_t remaining_ms;  // Remaining lease at Coordinator when the reply was produced, rounded down.
 } kytestore_topology_ticket_t;
 typedef struct {
-  size_t count;                                // Number of live members in this single RS snapshot.
+  size_t count;                                // Number of live members in this single Coordinator snapshot.
   const kytestore_topology_member_t* members;  // Borrowed until snapshot_free. Entries are ordered by SDK ID.
   // Parallel to members, borrowed until snapshot_free. An empty mask means only member.shard_id.
   const kytestore_blob_string_view_t* shard_masks;  // Otherwise bit (i % 8) of byte (i / 8) selects shard i.

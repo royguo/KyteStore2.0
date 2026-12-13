@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
   }
   if (argc == 5 && std::string_view(argv[3]) == "--compare") return kytestore::bench::Run(argv[1], argv[2], argv[4]);
   std::fprintf(stderr,
-               "Usage: blob_read_bench RS_HOST:PORT BLOB_NAME_PREFIX "
+               "Usage: blob_read_bench COORDINATOR_HOST:PORT BLOB_NAME_PREFIX "
                "[--sweep [D P STRIPE_KIB] | --mixed | --compare replica3|aw8+3|uaw8+3]\n");
   return 2;
 }

@@ -288,11 +288,11 @@ static void PublicReads(const fs::path& root) {
   std::string data(8 * page, 'a');
   for (size_t i = 0; i < data.size(); ++i) data[i] = char((i * 31 + i / page) % 239);
   blob_peer::BlobPeers peers(blob_peer::Fault::Healthy, data);
-  std::string seeds = peers.RootAddress();
+  std::string seeds = peers.CoordinatorAddress();
   auto file = root / "sdk.yml";
   fs::create_directories(root);
   std::ofstream(file)
-      << "rootserver-endpoints: " << seeds << "\nchunk-cache-dir: " << root.string()
+      << "coordinator-endpoints: " << seeds << "\nchunk-cache-dir: " << root.string()
       << "\nchunk-cache-policy: lru\nchunk-cache-capacity-bytes: 262144\nchunk-cache-block-bytes: 8192\n";
   Sdk sdk;
   assert(sdk.InitializeFromFile(file.string()).ok());
@@ -333,7 +333,7 @@ static void PublicReads(const fs::path& root) {
   assert(!handle.PRead(data.size() + 1, out.data(), 1, got).ok() && !got && peers.DiskReads() == requests);
   Sdk invalid;
   SdkOptions options;
-  options.rootserver_endpoints = seeds;
+  options.coordinator_endpoints = seeds;
   options.chunk_cache_dir = root.native();
   options.chunk_cache_capacity_bytes = 1U << 20;
   options.chunk_cache_block_bytes = 4097;
@@ -346,7 +346,7 @@ static void RefreshCachedView(const fs::path& root) {
   std::string data(2 * page, 'a');
   for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i % 119);
   blob_peer::BlobPeers peers(blob_peer::Fault::MultiReadNewMap, data);
-  const auto seeds = peers.RootAddress();
+  const auto seeds = peers.CoordinatorAddress();
   SdkOptions options{seeds};
   options.chunk_cache_dir = root.native();
   options.chunk_cache_capacity_bytes = 1U << 20;

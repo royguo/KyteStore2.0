@@ -218,7 +218,7 @@ struct GcStateRecord {
   uint64_t expires_us = 0;  // Metastore time at which another worker may take over.
 };
 struct DiskInventoryRecord {
-  uint64_t session = 0;      // RS registration whose disk directory is being inspected.
+  uint64_t session = 0;      // Coordinator registration whose disk directory is being inspected.
   uint64_t generation = 0;   // Fences a late page reply after another MS acquired the disk.
   uint64_t lease_until = 0;  // Page claim expiry in metastore microseconds, zero between pages.
   uint64_t next_due = 0;     // Earliest next pass or failed-page retry in metastore microseconds.

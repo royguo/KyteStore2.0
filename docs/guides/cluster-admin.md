@@ -1,6 +1,6 @@
 # Run the cluster console
 
-The console discovers RootServer, MetaServer and each disk's ChunkServer from a list of RootServer **RPC** seeds. Operators use one browser origin to inspect the current topology, disk state, queues, configuration, metrics and log tail. The optional monitoring package embeds Grafana in **Metrics** and adds recent ChunkServer performance to **Cluster**.
+The console discovers Coordinator, MetaServer and each disk's ChunkServer from a list of Coordinator **RPC** seeds. Operators use one browser origin to inspect the current topology, disk state, queues, configuration, metrics and log tail. The optional monitoring package embeds Grafana in **Metrics** and adds recent ChunkServer performance to **Cluster**.
 
 ```sh
 ./build_admin_server.sh --with-monitoring
@@ -13,7 +13,7 @@ cd kytestore-adminserver-monitoring-v2.2.0-linux-amd64
 Use a trusted management network. Enable each process dashboard with a reachable management address and port. Provision a dedicated PostgreSQL database for the console and grant its role permission to create schemas and tables. Enter the seeds, database URI and HTTP bind address when prompted. Choose **yes** to enable historical monitoring, then enter the console origin your browser uses for Grafana links. The default console listens on `http://127.0.0.1:9900/`. For unattended deployment, specify the same settings on the command line. The script checks the selected binaries, ports and PostgreSQL catalog before replacing the configuration. Use `--configure-only` to prepare a service manager configuration offline.
 
 ```sh
-./deploy.sh --rs 10.0.0.11:9700,10.0.0.12:9700 \
+./deploy.sh --coordinator 10.0.0.11:9700,10.0.0.12:9700 \
   --pg 'postgres://kyte_admin@pg.internal:5432/kyte_admin?sslmode=verify-full' \
   --listen 0.0.0.0:9900 --public-url http://admin.internal:9900 --monitoring
 ```
@@ -24,24 +24,24 @@ The archive includes a standalone deployment reference in `README.md`.
 
 Start on **Cluster**. The header covers the whole cluster, even when a directory filter matches one disk. The two CS processes in this example share a storage node. Both have live leases, serve requests and contribute a recent capacity sample.
 
-![Cluster overview with one storage node, two disks, one MS, one RS and the last five minutes of Read and Append RPCs](images/cluster-overview.png)
+![Cluster overview with one storage node, two disks, one MS, one Coordinator and the last five minutes of Read and Append RPCs](images/cluster-overview.png)
 
 - Under **Needs attention**, select an observation to list the matching disks. A single disk can match more than one observation. Each affected node contributes once to the node count.
-- **Topology** starts in **Node** view. Select a node to see its disks, then select a disk for the CS process. **Disk (CS)** lists disks across all nodes. **MetaServer** and **RootServer** have separate endpoint lists.
+- **Topology** starts in **Node** view. Select a node to see its disks, then select a disk for the CS process. **Disk (CS)** lists disks across all nodes. **MetaServer** and **Coordinator** have separate endpoint lists.
 - Filter by ID, endpoint or state. AdminServer groups disks by persistent node ID before paginating. The footer covers all matches, including rows on later pages. Each page contains up to 100 entries.
 - In a list, press **/** to search, **↑** or **↓** to select a row and **Enter** to open it. Use **T** to switch themes and **R** to refresh when focus is in the console. The console remembers the theme in this browser. A directory refresh follows the selected node, disk or service endpoint even when rows move. If the entry leaves the page, use an arrow key to select another row before pressing **Enter**.
 
-The default sampling interval is 30 seconds. AdminServer samples the control services first and rotates through the disks within its collection budget. Reading the overview or paging through a directory reuses those measurements. A separate task checks RS before the shortest live lease expires, even during a long sampling round. A short lease does not cause extra process probes or PostgreSQL writes.
+The default sampling interval is 30 seconds. AdminServer samples the control services first and rotates through the disks within its collection budget. Reading the overview or paging through a directory reuses those measurements. A separate task checks Coordinator before the shortest live lease expires, even during a long sampling round. A short lease does not cause extra process probes or PostgreSQL writes.
 
 **Queues** refreshes automatically. Configuration, raw OpenMetrics and logs show when AdminServer received the snapshot and which process instance produced it. Press **R** for a new snapshot. Every ten seconds, a visible page checks the selected process against the cached directory. If its lease or identity becomes invalid, the page clears the previous data and log cursor. A replacement process starts with a fresh snapshot. Refresh the tail after log rotation.
 
 | Observation | Interpretation |
 | --- | --- |
-| Live disk with placement paused | RS still has a live lease. The disk reported that it cannot take new groups. Check its free capacity and journal state in the process view. |
-| Lease unconfirmed | The locally known deadline has passed since the last complete RS directory walk. The console suspends forwarding and removes the sample while awaiting RS confirmation. |
-| Expired disk | RS retains the durable binding. Its process stops receiving log requests and Prometheus scrapes. |
+| Live disk with placement paused | Coordinator still has a live lease. The disk reported that it cannot take new groups. Check its free capacity and journal state in the process view. |
+| Lease unconfirmed | The locally known deadline has passed since the last complete Coordinator directory walk. The console suspends forwarding and removes the sample while awaiting Coordinator confirmation. |
+| Expired disk | Coordinator retains the durable binding. Its process stops receiving log requests and Prometheus scrapes. |
 | Partial capacity coverage | Physical totals cover the same measured disks. **Capacity samples / live** compares measured disks with live CS leases. **Unknown** in Process status means a live lease without a recent process sample. |
-| Saved directory | The console can show its last PostgreSQL snapshot while discovery recovers. Live process reads resume after a complete RS directory walk. |
+| Saved directory | The console can show its last PostgreSQL snapshot while discovery recovers. Live process reads resume after a complete Coordinator directory walk. |
 | Missing throughput or latency | Check the Prometheus sample time and the number of successful scrapes. A rate needs at least two samples. Idle operations have no error percentage or P99. |
 
 With monitoring enabled, one background query runs every 15 seconds for all open consoles. It computes each process's five-minute counter rates before summing them. The error rate divides failures by completions per operation. P99 comes from the combined histogram buckets for each operation. CS traffic includes replica work. A failed query clears these readings while discovery and process diagnostics continue.
@@ -61,7 +61,7 @@ The monitoring package runs Prometheus and Grafana on loopback. The console prox
 | KyteStore cluster | Registered processes, live leases and successful scrapes. Check inventory age and capacity coverage alongside weighted utilization, throughput, completions, error rates and P99 by operation. |
 | ChunkServer I/O and capacity | Disk counts by utilization and usable capacity, used and free space by node, logical Chunk allocation and headroom to each disk's write stop. For slow I/O, compare per-disk throughput, request P50/P99, sampled stage means, queue depth and oldest queue entries. |
 | Data health and repair | Unconfirmed leases, missing live samples, lease loss and administrative offline policy, disks returning I/O errors, individual RPC status codes, wire CRC errors, scrub findings, damaged Chunk states, repair bandwidth and pending repair or reclaim work. |
-| MetaServer and RootServer | Ready endpoints, busiest worker and metadata pools, RPC worker occupancy, accept backlog, requests and failures by operation, MS mean handling latency, Metadata pool utilization, waiters and timeouts, and MS physical work depth and outcomes. |
+| MetaServer and Coordinator | Ready endpoints, busiest worker and metadata pools, RPC worker occupancy, accept backlog, requests and failures by operation, MS mean handling latency, Metadata pool utilization, waiters and timeouts, and MS physical work depth and outcomes. |
 | KiteCache | Follower refreshes, reads sent to writers, grant changes, application request rates, P99 latency, Get outcomes, per-operation error percentages, eviction and cleanup. Filter by application endpoint, Namespace, Shard or SDK. |
 
 Select **Metrics** on a node to compare its disks. In this example both disks fall in the lowest utilization band. The cards show the measured disk count, used and free space, and the smallest margin to the configured write stop.
@@ -72,12 +72,12 @@ Select **Metrics** on a node to compare its disks. In this example both disks fa
 | --- | --- |
 | Physical utilization | Total used backend bytes divided by total usable backend bytes across the **same measured disks**. The utilization and capacity distributions count each measured disk once. Band lower limits are inclusive. An empty measured disk contributes zero used bytes. An unmeasured disk contributes no capacity. |
 | Write headroom | The disk's configured stop-writing percentage minus its measured utilization, in percentage points. A disk at 87% with a 90% write stop has 3 points of headroom. In-flight reservations and the size of a new allocation can trigger a rejection earlier. |
-| Expired disk leases | Confirmed expired leases divided by registered disks in the latest confirmed directory, excluding administratively offline disks. Leases awaiting RS confirmation stay out of the numerator. A no-allocate disk still serves requests and stays in scope. The health dashboard also breaks out registrations and expired leases for each policy. |
+| Expired disk leases | Confirmed expired leases divided by registered disks in the latest confirmed directory, excluding administratively offline disks. Leases awaiting Coordinator confirmation stay out of the numerator. A no-allocate disk still serves requests and stays in scope. The health dashboard also breaks out registrations and expired leases for each policy. |
 | Lease losses per 100 observed disk-hours | Observed live-to-expired transitions in the trailing hour divided by observed live disk-hours, multiplied by 100. An interval contributes time when its disk began live and neither end is administratively offline. First observations, restarts and directory gaps establish a new baseline. A sustained outage counts once. Outages between observations can go undetected. |
 | RPC error rate | Failed completions divided by all completions of the same operation. The affected-disk percentage counts disks with an `io_error` or `io_timeout` among disks that completed RPCs in the window. Idle scopes have no percentage. These measure service outcomes. Confirm suspected hardware faults with device telemetry. |
 | Coverage and freshness | The registered binding persists across lease expiry. A failed discovery or directory older than the greater of 15 seconds and three refresh intervals withdraws current inventory health and capacity series. The acquisition time of the last complete directory remains visible. Prometheus scrape success measures the HTTP route. |
 
-For example, stopping one of two registered disk processes leaves two registrations. After the next confirmed directory observes lease expiry, the unavailability panel shows 50% if both disks have active policy. Grafana measures capacity coverage against all registered disks. If only the survivor supplies capacity, Grafana shows 50% coverage and **Cluster** shows one sample for one live disk. If RS discovery subsequently fails, the console retains the registered count and current lease percentages show no data.
+For example, stopping one of two registered disk processes leaves two registrations. After the next confirmed directory observes lease expiry, the unavailability panel shows 50% if both disks have active policy. Grafana measures capacity coverage against all registered disks. If only the survivor supplies capacity, Grafana shows 50% coverage and **Cluster** shows one sample for one live disk. If Coordinator discovery subsequently fails, the console retains the registered count and current lease percentages show no data.
 
 ![One expired disk and one measured disk out of two registrations](images/grafana-lease-coverage.png)
 
@@ -85,13 +85,13 @@ For example, stopping one of two registered disk processes leaves two registrati
 sequenceDiagram
     participant Operator
     participant Admin
-    participant RS as RootServer
+    participant Coordinator
     participant DB as Admin PostgreSQL
     participant P as Process dashboard
     participant Prom as Prometheus
     participant G as Grafana
     par Directory discovery
-        Admin->>RS: Page registrations before the earliest live deadline
+        Admin->>Coordinator: Page registrations before the earliest live deadline
         opt First complete discovery or checkpoint due
             Admin->>DB: Save complete cluster inventory
         end
@@ -110,7 +110,7 @@ sequenceDiagram
     G->>Prom: Query the selected range and scope
 ```
 
-The SQL RootServer catalog requires schema version 7. Disk membership uses protocol KRS9. Before starting RootServer on a version 6 catalog, run `schema apply` to install the plugin topology table. See the [RootServer upgrade instructions](../design/rootserver.md). Deploy matching RS, MS, CS, SDK and operator tools. For local diagnostics independent of AdminServer, see the [process dashboard guide](process-dashboard.md).
+The SQL Coordinator catalog requires schema version 7. Disk membership uses protocol KRS9. Before starting Coordinator on a version 6 catalog, run `schema apply` to install the plugin topology table. See the [Coordinator upgrade instructions](../design/coordinator.md). Deploy matching Coordinator, MS, CS, SDK and operator tools. For local diagnostics independent of AdminServer, see the [process dashboard guide](process-dashboard.md).
 
 ## Monitor KiteCache applications
 
@@ -133,7 +133,7 @@ Select **KiteCache metrics** for the chosen Namespace or click an application en
 
 3. Allow two 15-second intervals for discovery and scraping. Check **Targets up** across the deployment, then select a Namespace to inspect individual SDKs. **Down** indicates a failed scrape. **No samples** indicates an HTTP response without recognizable KiteCache metrics. Verify the port, the exported metric names and the `namespace_id`, `shard_id` and `sdk_id` labels.
 
-The command accepts up to 1,024 distinct private or loopback IP and port pairs. Only an operator with local write access can replace the target list. An invalid update leaves the previous list intact. The `kytestore-plugin` job watches `admin-data/plugin-targets/kitecache.json` independently of RS. It sends no credentials, follows no redirects and keeps only `kytestore_kitecache_*` application samples and scrape diagnostics. Limit access to this unauthenticated HTTP route to the monitoring network.
+The command accepts up to 1,024 distinct private or loopback IP and port pairs. Only an operator with local write access can replace the target list. An invalid update leaves the previous list intact. The `kytestore-plugin` job watches `admin-data/plugin-targets/kitecache.json` independently of Coordinator. It sends no credentials, follows no redirects and keeps only `kytestore_kitecache_*` application samples and scrape diagnostics. Limit access to this unauthenticated HTTP route to the monitoring network.
 
 To withdraw all targets without restarting the console, run
 
@@ -161,7 +161,7 @@ The process metric label `shard_id` and Grafana's **First shard** identify the l
 | Signal | Interpretation |
 | --- | --- |
 | Writer and owned buckets | Counts only buckets served under live grants. Compare the `grants` and `shard_ids` fields returned by `LocalShard` when bucket counts drop. |
-| Follower and inactive writer | A Follower serves published views. Losing any grant stops the entire writer and its RS heartbeat. Check `kitecache_writer_stopped` and [restart explicitly](plugin-kitecache.md#restart-a-stopped-writer). |
+| Follower and inactive writer | A Follower serves published views. Losing any grant stops the entire writer and its Coordinator heartbeat. Check `kitecache_writer_stopped` and [restart explicitly](plugin-kitecache.md#restart-a-stopped-writer). |
 | Views and oldest check | Views include confirmed empty heads. Age measures time since confirmation of the least recently checked view. A dash indicates no view. Compare age with refresh errors and fallbacks to assess follower health. Age alone cannot measure data lag. |
 | Fallbacks and grant losses | A fallback sends a read to a writer. Grant losses count the grants withdrawn from service. A writer holding four shards records four losses and emits one `kitecache_writer_stopped` event when a single grant fails. Use **KiteCache metrics** to compare acquisitions and losses. |
 | Get hit rate and request errors | The hit rate divides total hits by hits plus misses across the selected SDKs. With no hits or misses the rate is undefined. Errors appear separately by operation. Compare P99 application latency and forwarded requests around the same time. |

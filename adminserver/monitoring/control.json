@@ -1,6 +1,6 @@
 {
   "uid": "kytestore-control",
-  "title": "MetaServer and RootServer",
+  "title": "MetaServer and Coordinator",
   "description": "RPC processing, worker and PostgreSQL saturation, and background work. Filter by service and its advertised RPC endpoint.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
@@ -20,8 +20,8 @@
         "label": "Service",
         "type": "query",
         "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-        "query": {"query": "label_values(kytestore_admin_registered_targets{job=\"kytestore-admin\",kyte_role=~\"ms|rs\"}, kyte_role)", "refId": "KyteStore-service"},
-        "definition": "label_values(kytestore_admin_registered_targets{job=\"kytestore-admin\",kyte_role=~\"ms|rs\"}, kyte_role)",
+        "query": {"query": "label_values(kytestore_admin_registered_targets{job=\"kytestore-admin\",kyte_role=~\"ms|coordinator\"}, kyte_role)", "refId": "KyteStore-service"},
+        "definition": "label_values(kytestore_admin_registered_targets{job=\"kytestore-admin\",kyte_role=~\"ms|coordinator\"}, kyte_role)",
         "multi": true,
         "includeAll": true,
         "allValue": ".*",
@@ -35,8 +35,8 @@
         "label": "RPC endpoint",
         "type": "query",
         "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
-        "query": {"query": "label_values(up{job=\"kytestore\",kyte_role=~\"ms|rs\",kyte_role=~\"${service:regex}\"}, instance)", "refId": "KyteStore-endpoint"},
-        "definition": "label_values(up{job=\"kytestore\",kyte_role=~\"ms|rs\",kyte_role=~\"${service:regex}\"}, instance)",
+        "query": {"query": "label_values(up{job=\"kytestore\",kyte_role=~\"ms|coordinator\",kyte_role=~\"${service:regex}\"}, instance)", "refId": "KyteStore-endpoint"},
+        "definition": "label_values(up{job=\"kytestore\",kyte_role=~\"ms|coordinator\",kyte_role=~\"${service:regex}\"}, instance)",
         "multi": true,
         "includeAll": true,
         "allValue": ".*",
@@ -52,13 +52,13 @@
       "id": 13,
       "title": "Ready endpoints",
       "type": "stat",
-      "description": "Serving readiness among the selected reporting MS and RS endpoints.",
+      "description": "Serving readiness among the selected reporting MS and Coordinator endpoints.",
       "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
       "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
       "fieldConfig": {"defaults": {"unit": "percent", "decimals": 2, "min": 0, "max": 100, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "orange", "value": null}, {"color": "green", "value": 100}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "100 * avg((kytestore_metaserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}) or (kytestore_rootserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}))", "legendFormat": "Ready endpoints", "instant": true, "range": false}
+        {"refId": "A", "expr": "100 * avg((kytestore_metaserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}) or (kytestore_coordinator_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}))", "legendFormat": "Ready endpoints", "instant": true, "range": false}
       ]
     },
     {
@@ -71,7 +71,7 @@
       "fieldConfig": {"defaults": {"unit": "percent", "decimals": 2, "min": 0, "max": 100, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 85}, {"color": "red", "value": 100}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "max((100 * kytestore_metaserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)) or (100 * kytestore_rootserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_rootserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)))", "legendFormat": "Busiest RPC workers", "instant": true, "range": false}
+        {"refId": "A", "expr": "max((100 * kytestore_metaserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)) or (100 * kytestore_coordinator_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_coordinator_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)))", "legendFormat": "Busiest RPC workers", "instant": true, "range": false}
       ]
     },
     {
@@ -84,7 +84,7 @@
       "fieldConfig": {"defaults": {"unit": "percent", "decimals": 2, "min": 0, "max": 100, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 85}, {"color": "red", "value": 100}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "max((100 * kytestore_metaserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)) or (100 * kytestore_rootserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_rootserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)))", "legendFormat": "Busiest metadata pool", "instant": true, "range": false}
+        {"refId": "A", "expr": "max((100 * kytestore_metaserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)) or (100 * kytestore_coordinator_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_coordinator_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)))", "legendFormat": "Busiest metadata pool", "instant": true, "range": false}
       ]
     },
     {
@@ -97,7 +97,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "graphMode": "none", "colorMode": "value", "textMode": "value"},
       "targets": [
-        {"refId": "A", "expr": "sum((kytestore_metaserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}) or (kytestore_rootserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}))", "legendFormat": "Waiting for a connection", "instant": true, "range": false}
+        {"refId": "A", "expr": "sum((kytestore_metaserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}) or (kytestore_coordinator_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}))", "legendFormat": "Waiting for a connection", "instant": true, "range": false}
       ]
     },
     {
@@ -111,7 +111,7 @@
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "kytestore_metaserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "kytestore_rootserver_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true}
+        {"refId": "B", "expr": "kytestore_coordinator_ready{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -125,7 +125,7 @@
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "100 * kytestore_metaserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "100 * kytestore_rootserver_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_rootserver_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true}
+        {"refId": "B", "expr": "100 * kytestore_coordinator_rpc_workers_busy{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_coordinator_rpc_workers{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "{{kyte_role}} {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -140,8 +140,8 @@
       "targets": [
         {"refId": "A", "expr": "kytestore_metaserver_rpc_accept_backlog{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Pending {{kyte_role}} {{instance}}", "instant": false, "range": true},
         {"refId": "B", "expr": "kytestore_metaserver_rpc_accept_backlog_limit{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Limit {{kyte_role}} {{instance}}", "instant": false, "range": true},
-        {"refId": "C", "expr": "kytestore_rootserver_rpc_accept_backlog{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Pending {{kyte_role}} {{instance}}", "instant": false, "range": true},
-        {"refId": "D", "expr": "kytestore_rootserver_rpc_accept_backlog_limit{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Limit {{kyte_role}} {{instance}}", "instant": false, "range": true}
+        {"refId": "C", "expr": "kytestore_coordinator_rpc_accept_backlog{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Pending {{kyte_role}} {{instance}}", "instant": false, "range": true},
+        {"refId": "D", "expr": "kytestore_coordinator_rpc_accept_backlog_limit{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Limit {{kyte_role}} {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -155,7 +155,7 @@
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "topk(10, sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0)", "legendFormat": "MS {{operation}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "topk(10, sum by (operation)(rate(kytestore_rootserver_rpc_decisions_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0)", "legendFormat": "RS {{operation}}", "instant": false, "range": true}
+        {"refId": "B", "expr": "topk(10, sum by (operation)(rate(kytestore_coordinator_rpc_decisions_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0)", "legendFormat": "Coordinator {{operation}}", "instant": false, "range": true}
       ]
     },
     {
@@ -169,7 +169,7 @@
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "topk(10, 100 * sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\",outcome!=\"ok\"}[$__rate_interval])) / (sum by (operation)(rate(kytestore_metaserver_rpc_requests_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0))", "legendFormat": "MS {{operation}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "topk(10, 100 * sum by (operation)(rate(kytestore_rootserver_rpc_errors_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) / (sum by (operation)(rate(kytestore_rootserver_rpc_decisions_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0))", "legendFormat": "RS {{operation}}", "instant": false, "range": true}
+        {"refId": "B", "expr": "topk(10, 100 * sum by (operation)(rate(kytestore_coordinator_rpc_errors_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) / (sum by (operation)(rate(kytestore_coordinator_rpc_decisions_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])) > 0))", "legendFormat": "Coordinator {{operation}}", "instant": false, "range": true}
       ]
     },
     {
@@ -196,7 +196,7 @@
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "100 * kytestore_metaserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_metaserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "MS {{instance}} / {{pool}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "100 * kytestore_rootserver_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_rootserver_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "RS {{instance}}", "instant": false, "range": true}
+        {"refId": "B", "expr": "100 * kytestore_coordinator_metastore_pool_in_use{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / (kytestore_coordinator_metastore_pool_capacity{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} > 0)", "legendFormat": "Coordinator {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -210,7 +210,7 @@
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "kytestore_metaserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "MS {{instance}} / {{pool}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "kytestore_rootserver_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "RS {{instance}}", "instant": false, "range": true}
+        {"refId": "B", "expr": "kytestore_coordinator_metastore_pool_waiters{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}", "legendFormat": "Coordinator {{instance}}", "instant": false, "range": true}
       ]
     },
     {
@@ -224,7 +224,7 @@
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "rate(kytestore_metaserver_metastore_pool_timeouts_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])", "legendFormat": "MS {{instance}} / {{pool}}", "instant": false, "range": true},
-        {"refId": "B", "expr": "rate(kytestore_rootserver_metastore_pool_timeouts_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])", "legendFormat": "RS {{instance}}", "instant": false, "range": true}
+        {"refId": "B", "expr": "rate(kytestore_coordinator_metastore_pool_timeouts_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval])", "legendFormat": "Coordinator {{instance}}", "instant": false, "range": true}
       ]
     },
     {

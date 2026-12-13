@@ -9,7 +9,7 @@ struct ForegroundIo {
   uint64_t appends = 0;      // Blob Append calls, before replica fan-out.
   uint64_t syncs = 0;        // Explicit Blob Sync calls.
   uint64_t mutations = 0;    // MS lease grant, renewal, release or publication.
-  uint64_t lists = 0;        // RS membership and assignment queries from this thread.
+  uint64_t lists = 0;        // Coordinator membership and assignment queries from this thread.
 };
 ForegroundIo TakeForegroundIo();
 struct ReaderIo {

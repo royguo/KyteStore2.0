@@ -1,12 +1,12 @@
 #include <bitset>
 
-#include "client/root_client.h"
+#include "client/coordinator_client.h"
 #include "protocol/control_socket.h"
 #include "protocol/native_control.h"
 #include "protocol/topology/wire.h"
 
-namespace kyte::root {
-Result RootServerClient::PluginTopology(topology::Request& r, topology::Reply& out, uint64_t timeout) const {
+namespace kyte::coordinator {
+Result CoordinatorClient::PluginTopology(topology::Request& r, topology::Reply& out, uint64_t timeout) const {
   if (!configuration_.ok()) return configuration_;
   auto budget = peers_.Budget(timeout);
   if (!cluster_id()) {
@@ -68,4 +68,4 @@ Result RootServerClient::PluginTopology(topology::Request& r, topology::Reply& o
         return {std::move(business)};
       });
 }
-}  // namespace kyte::root
+}  // namespace kyte::coordinator

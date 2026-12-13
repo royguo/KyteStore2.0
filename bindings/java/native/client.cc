@@ -42,7 +42,7 @@ JNIEXPORT jlong JNICALL Java_io_kytestore_Native_connectWithOptions(
   if (!bytes) return 0;
   kytestore_blob_client_t* client = nullptr;
   kytestore_blob_sdk_options_t options{};
-  options.rootserver_endpoints = bytes.view();
+  options.coordinator_endpoints = bytes.view();
   options.request_timeout_ms = control;
   options.read_source_timeout_ms = source_timeout;
   options.read_source_cooldown_ms = cooldown;

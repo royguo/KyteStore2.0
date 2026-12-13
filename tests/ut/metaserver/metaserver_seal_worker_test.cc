@@ -364,7 +364,7 @@ void DeleteReceiptContract(Fixture& f, MetadataStore& store, const std::function
 static void PartialBatchContract() {
   Fixture f;
   f.options.claim_lease_us = 1000000;
-  f.root.disks.resize(3);
+  f.coordinator.disks.resize(3);
   f.Restart();
   std::vector<uint64_t> groups;
   PartialSeals disks(f.chunks);
@@ -376,7 +376,7 @@ static void PartialBatchContract() {
     groups.push_back(plan.key.chunk_id);
     disks.missing_uid = plan.replicas.front().unique_id;
   }
-  Service service(f.call.cluster_id, f.store, f.root, disks, f.options);
+  Service service(f.call.cluster_id, f.store, f.coordinator, disks, f.options);
   const auto run = [&](unsigned expected) {
     // One lane must drain multiple disks from the same bounded page, across a worker restart.
     auto options = f.options;
@@ -662,7 +662,7 @@ void SealWorkerContract() {
     return mask;
   };
   DelayedSeals disks;
-  Service service(f.call.cluster_id, f.store, f.root, disks, f.options);
+  Service service(f.call.cluster_id, f.store, f.coordinator, disks, f.options);
   auto options = f.options;
   options.physical_max_inflight = 3;
   PhysicalWorker worker(service, service.Executor(), f.call, "slow-ms", options);

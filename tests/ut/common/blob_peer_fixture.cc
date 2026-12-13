@@ -7,13 +7,13 @@
 #include "metaserver/arguments.h"
 #include "metaserver/blob_validation.h"
 #include "protocol/chunk_rpc.h"
+#include "protocol/coordinator_rpc.h"
 #include "protocol/meta_catalog.h"
-#include "protocol/root_rpc.h"
 
 namespace kytestore::tests::blob_peer {
 using Catalog = kyte::protocol::MetaCatalogWire;
 using MapWire = kyte::protocol::MetaIoWire;
-using Root = kyte::root::RootWire;
+using Coordinator = kyte::coordinator::CoordinatorWire;
 using Socket = kyte::protocol::ControlSocket;
 
 BlobPeers::BlobPeers(Fault fault, std::string data, Acknowledge acknowledge, std::optional<CodedImage> image,
@@ -32,7 +32,7 @@ BlobPeers::BlobPeers(Fault fault, std::string data, Acknowledge acknowledge, std
       throw std::runtime_error("start mock disk");
   }
   if (!meta_.Start("127.0.0.1", 0, 1, [this](int fd, unsigned) { Meta(fd); }).ok() ||
-      !root_.Start("127.0.0.1", 0, 1, [this](int fd, unsigned) { Discover(fd); }).ok())
+      !coordinator_.Start("127.0.0.1", 0, 1, [this](int fd, unsigned) { Discover(fd); }).ok())
     throw std::runtime_error("start mock metadata peer");
 }
 ChunkServerTarget BlobPeers::Target(size_t i) const {
@@ -44,56 +44,56 @@ ChunkServerTarget BlobPeers::Target(size_t i) const {
 
 void BlobPeers::Discover(int fd) {
   Deadline deadline(1'000'000);
-  Root::Frame frame;
-  Root::Request request;
-  if (!Socket::Transfer(fd, frame, false, deadline) || !Root::Decode(frame, request).ok()) return;
-  ++root_requests_;
-  if (request.op == Root::Request::List) {
-    Root::Reply reply{};
+  Coordinator::Frame frame;
+  Coordinator::Request request;
+  if (!Socket::Transfer(fd, frame, false, deadline) || !Coordinator::Decode(frame, request).ok()) return;
+  ++coordinator_requests_;
+  if (request.op == Coordinator::Request::List) {
+    Coordinator::Reply reply{};
     reply.cluster_id = kId.high;
-    std::vector<Root::Frame> records;
+    std::vector<Coordinator::Frame> records;
     {
       std::lock_guard lock(routes_mutex_);
       for (const auto& disk : listing_) {
         if (disk.disk_id > request.page.after_disk_id && records.size() < request.page.limit)
-          Root::Encode(disk, records.emplace_back());
+          Coordinator::Encode(disk, records.emplace_back());
       }
     }
     reply.count = records.size();
-    Root::Encode(reply, frame);
+    Coordinator::Encode(reply, frame);
     if (Socket::Transfer(fd, frame, true, deadline) && !records.empty())
-      Socket::Transfer(fd, Root::PageBytes(records), true, deadline);
+      Socket::Transfer(fd, Coordinator::PageBytes(records), true, deadline);
     return;
   }
-  if (request.op == Root::Request::Resolve) {
+  if (request.op == Coordinator::Request::Resolve) {
     for (size_t i = 0; i < disks_.size(); ++i) {
       const auto target = Target(i);
       if (request.report.node_id != target.node_id || request.report.disk_ids[0] != target.disk_id) continue;
-      Root::Reply reply{};
+      Coordinator::Reply reply{};
       reply.cluster_id = kId.high;
       reply.heartbeat.session = 1;
       reply.endpoint = {"127.0.0.1", disks_[i].port()};
       if (fault_ == Fault::MissingDiskRoute && i == 0) {
         ++hits_;
-        reply.heartbeat.status = {kyte::root::Code::kNotFound, "missing disk route"};
+        reply.heartbeat.status = {kyte::coordinator::Code::kNotFound, "missing disk route"};
       }
-      Root::Encode(reply, frame);
+      Coordinator::Encode(reply, frame);
       Socket::Transfer(fd, frame, true, deadline);
       break;
     }
     return;
   }
-  if (request.op != Root::Request::Discover) return;
+  if (request.op != Coordinator::Request::Discover) return;
   if (enabled_ && fault_ == Fault::Discovery) {
     ++hits_;
     return;
   }
-  Root::Reply reply{};
+  Coordinator::Reply reply{};
   reply.count = 1;
   reply.cluster_id = kId.high;
-  Root::Encode(reply, frame);
+  Coordinator::Encode(reply, frame);
   if (!Socket::Transfer(fd, frame, true, deadline)) return;
-  Root::Encode(ChunkServerEndpoint{"127.0.0.1", meta_.port()}, frame);
+  Coordinator::Encode(ChunkServerEndpoint{"127.0.0.1", meta_.port()}, frame);
   Socket::Transfer(fd, frame, true, deadline);
 }
 

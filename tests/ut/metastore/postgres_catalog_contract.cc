@@ -1,7 +1,7 @@
 #include <fstream>
 
+#include "coordinator/sql/store.h"
 #include "metaserver/sql_store.h"
-#include "rootserver/sql/store.h"
 #include "ut/common/postgres_peer.h"
 
 namespace kytestore::tests::postgres_catalog_contract {
@@ -91,32 +91,35 @@ class Catalog {
 void Run() {
   Catalog catalog;
   postgres_peer::Peer peer([&](auto q, const auto& p) { return catalog.Answer(q, p); }, 2);
-  kyte::root::SqlRootStore rs(peer.Options(), 42);
+  kyte::coordinator::SqlCoordinatorStore coordinator(peer.Options(), 42);
   kyte::meta::SqlMetadataStore ms(peer.Options(), 42);
-  using Action = kyte::root::RootStore::SchemaAction;
-  assert(ms.CheckSchema().code == KYTESTORE_CONFLICT && rs.Schema(Action::Check).code == Code::kConflict);
-  kyte::root::SqlRootStore unconfigured(peer.Options(), 0);
+  using Action = kyte::coordinator::CoordinatorStore::SchemaAction;
+  assert(ms.CheckSchema().code == KYTESTORE_CONFLICT && coordinator.Schema(Action::Check).code == Code::kConflict);
+  kyte::coordinator::SqlCoordinatorStore unconfigured(peer.Options(), 0);
   assert(unconfigured.Schema(Action::Apply).code == Code::kInvalidArgument);
   catalog.error = Catalog::Error::Occupied;
-  assert(ms.ApplySchema().code == KYTESTORE_CONFLICT && rs.Schema(Action::Apply).code == Code::kConflict &&
+  assert(ms.ApplySchema().code == KYTESTORE_CONFLICT && coordinator.Schema(Action::Apply).code == Code::kConflict &&
          !catalog.publications);
   catalog.error = Catalog::Error::None;
-  assert(rs.Schema(Action::Apply).ok() && rs.cluster_id() == 42 && ms.ApplySchema().ok() && catalog.publications == 2);
+  assert(coordinator.Schema(Action::Apply).ok() && coordinator.cluster_id() == 42 && ms.ApplySchema().ok() &&
+         catalog.publications == 2);
   auto ddl = catalog.ddl.load();
-  assert(ms.ApplySchema().ok() && rs.Schema(Action::Apply).ok() && catalog.publications == 2 && catalog.ddl == ddl);
+  assert(ms.ApplySchema().ok() && coordinator.Schema(Action::Apply).ok() && catalog.publications == 2 &&
+         catalog.ddl == ddl);
   catalog.error = Catalog::Error::DamagedIndex;
   assert(ms.CheckSchema().code == KYTESTORE_CONFLICT);
   catalog.error = Catalog::Error::Procedure;
   assert(ms.CheckSchema().code == KYTESTORE_CONFLICT);
   catalog.error = Catalog::Error::VersionShape;
-  assert(ms.CheckSchema().code == KYTESTORE_CORRUPTION && rs.Schema(Action::Check).code == Code::kCorruption);
+  assert(ms.CheckSchema().code == KYTESTORE_CORRUPTION && coordinator.Schema(Action::Check).code == Code::kCorruption);
   catalog.error = Catalog::Error::NoScope;
-  assert(rs.Schema(Action::Check).code == Code::kNotFound && rs.cluster_id() == 42);
+  assert(coordinator.Schema(Action::Check).code == Code::kNotFound && coordinator.cluster_id() == 42);
   catalog.error = Catalog::Error::WrongCluster;
-  assert(rs.Schema(Action::Check).code == Code::kCorruption);
+  assert(coordinator.Schema(Action::Check).code == Code::kCorruption);
   catalog.error = Catalog::Error::ScopeShape;
-  assert(rs.Schema(Action::Check).code == Code::kCorruption && rs.cluster_id() == 42);
+  assert(coordinator.Schema(Action::Check).code == Code::kCorruption && coordinator.cluster_id() == 42);
   catalog.error = Catalog::Error::None;
-  assert(ms.CheckSchema().ok() && rs.Schema(Action::Check).ok() && rs.cluster_id() == 42 && catalog.publications == 2);
+  assert(ms.CheckSchema().ok() && coordinator.Schema(Action::Check).ok() && coordinator.cluster_id() == 42 &&
+         catalog.publications == 2);
 }
 }  // namespace kytestore::tests::postgres_catalog_contract

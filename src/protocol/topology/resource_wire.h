@@ -2,7 +2,7 @@
 #include "protocol/control_frame.h"
 #include "protocol/topology/resources.h"
 
-namespace kyte::root::resources {
+namespace kyte::coordinator::resources {
 class Wire : public protocol::ControlFrame {
  public:
   static bool Matches(const Frame& f) { return std::string_view(f.data(), 4) == "KTR1"; }
@@ -14,4 +14,4 @@ class Wire : public protocol::ControlFrame {
   static void Encode(const Result&, uint64_t cluster, const Reply&, size_t bytes, Frame&);
   static bool Decode(const Frame&, uint64_t cluster, Result&, Reply&, size_t& bytes);
 };
-}  // namespace kyte::root::resources
+}  // namespace kyte::coordinator::resources

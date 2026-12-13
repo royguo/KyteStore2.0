@@ -6,7 +6,7 @@
 #include "sdk/core/blob_runtime.h"
 
 namespace kytestore::blob::resource_api {
-using namespace kyte::root::resources;
+using namespace kyte::coordinator::resources;
 using Status = kytestore_blob_status_t;
 constexpr Status invalid{KYTESTORE_INVALID_ARGUMENT, 0};
 static bool Copy(kytestore_blob_string_view_t view, std::string& value, size_t max = KYTESTORE_RESOURCE_NAME_MAX) {
@@ -25,7 +25,7 @@ Status WithMap(kytestore_blob_client_t* client, kytestore_resource_scope_t scope
     kyte::v2::local::IoDeadline deadline(directory.TimeoutUs());
     return op(r, [&](Reply& out) -> Status {
       if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
-      auto s = directory.Roots().ResourceTopology(r, out, deadline.Remaining());
+      auto s = directory.Coordinators().ResourceTopology(r, out, deadline.Remaining());
       return {static_cast<kytestore_status_t>(s.code), static_cast<kytestore_status_t>(s.cause)};
     });
   } catch (const std::bad_alloc&) {

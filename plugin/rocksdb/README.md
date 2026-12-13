@@ -36,14 +36,14 @@ From the extracted directory, run `cat share/kytestore-rocksdb/manifest.json` to
 
 ## Operator tools
 
-For an online KyteStore database, run `bin/kyte-rocksdb-admin` from the extracted package. Supply the RootServer seeds and logical directory used by the application. Each inspection opens a read-only Secondary registration for the command's lifetime. The Primary can keep writing. The command returns the tool's exit status and releases the registration after the tool exits.
+For an online KyteStore database, run `bin/kyte-rocksdb-admin` from the extracted package. Supply the Coordinator seeds and logical directory used by the application. Each inspection opens a read-only Secondary registration for the command's lifetime. The Primary can keep writing. The command returns the tool's exit status and releases the registration after the tool exits.
 
 | Command from the extracted directory | Result |
 | --- | --- |
-| `bin/kyte-rocksdb-admin "$RS_SEEDS" "$DB_DIRECTORY" inspect ldb get order-42` | Print the value visible at open, including published WAL writes |
-| `bin/kyte-rocksdb-admin "$RS_SEEDS" "$DB_DIRECTORY" inspect ldb scan 20` | Print up to 20 key/value pairs in key order. The default limit is 100. |
-| `bin/kyte-rocksdb-admin "$RS_SEEDS" "$DB_DIRECTORY" inspect sst_dump` | Check the SSTs published in the Secondary's MANIFEST view. Each verified file prints its name and `OK`. An empty set, unreadable file or checksum error returns a failure. Append a basename such as `000009.sst` to check one file. |
-| `bin/kyte-rocksdb-admin "$RS_SEEDS" "$DB_DIRECTORY" inspect db_bench readseq 1000` | Measure up to 1,000 sequential reads. Also accepts `readreverse` and `readrandom`. Random reads use upstream db_bench's generated key format and may miss application keys. |
+| `bin/kyte-rocksdb-admin "$COORDINATOR_SEEDS" "$DB_DIRECTORY" inspect ldb get order-42` | Print the value visible at open, including published WAL writes |
+| `bin/kyte-rocksdb-admin "$COORDINATOR_SEEDS" "$DB_DIRECTORY" inspect ldb scan 20` | Print up to 20 key/value pairs in key order. The default limit is 100. |
+| `bin/kyte-rocksdb-admin "$COORDINATOR_SEEDS" "$DB_DIRECTORY" inspect sst_dump` | Check the SSTs published in the Secondary's MANIFEST view. Each verified file prints its name and `OK`. An empty set, unreadable file or checksum error returns a failure. Append a basename such as `000009.sst` to check one file. |
+| `bin/kyte-rocksdb-admin "$COORDINATOR_SEEDS" "$DB_DIRECTORY" inspect db_bench readseq 1000` | Measure up to 1,000 sequential reads. Also accepts `readreverse` and `readrandom`. Random reads use upstream db_bench's generated key format and may miss application keys. |
 
 For binary keys or values, use `inspect ldb --hex get 0x6F726465722D3432` or `inspect ldb --hex scan 20`. The hexadecimal forms preserve embedded zero bytes.
 
@@ -63,12 +63,12 @@ DB open checks the ID before acquiring a database registration. A missing ID and
 
 Pass `--namespace-id 42` before the seeds in `kyte-rocksdb-admin` to select the same database for owners, collection, fenced release and online inspection. Administrative commands require an existing namespace. The optional `--namespace-name orders` checks the current display name.
 
-Link `KyteStoreRocksDB::kytestore_rocksdb` and include `<kytestore_rocksdb/database.h>`. `Database::Open` accepts the RootServer seeds, logical database directory, mode and local log directory. The normalized directory accepts 1–192 bytes. Leading and trailing slashes refer to the same logical database. Three data replicas are the default. Choose the replica count in `Connection` when deploying to a smaller test cluster. Destroy iterators and other DB-owned resources before calling `Database::Close` and check its status.
+Link `KyteStoreRocksDB::kytestore_rocksdb` and include `<kytestore_rocksdb/database.h>`. `Database::Open` accepts the Coordinator seeds, logical database directory, mode and local log directory. The normalized directory accepts 1–192 bytes. Leading and trailing slashes refer to the same logical database. Three data replicas are the default. Choose the replica count in `Connection` when deploying to a smaller test cluster. Destroy iterators and other DB-owned resources before calling `Database::Close` and check its status.
 
 The stable-storage prerequisite for a Primary applies to WAL, MANIFEST and SST files. KyteStore confirms direct I/O on the required replicas and publishes EOF at MetaServer. Blob Sync issues no extra device flush. Set `OpenOptions::stable_writes` only on a deployment where acknowledged writes throughout the backing storage path survive power loss and catalog commits are durable. Write-through storage or verified power-loss protection can satisfy this condition. Opening a Primary without this acknowledgement returns `NotSupported`. The process-crash tests below exercise recovery of acknowledged writes on a running storage cluster. [Blob publication and durability](https://github.com/royguo/KyteStore2.0/blob/main/docs/design/sdk.md#blob-interface)
 
 ```sh
-"$prefix/share/kytestore-rocksdb/examples/run.sh" --stable-writes "$RS_SEEDS" examples/orders
+"$prefix/share/kytestore-rocksdb/examples/run.sh" --stable-writes "$COORDINATOR_SEEDS" examples/orders
 ```
 
 A long-lived Primary calls `db().Put`, `Write`, `Flush` and `CompactRange` normally. A Secondary calls `db().TryCatchUpWithPrimary()` before reading a newer published view. Catch-up replays the MANIFEST and WAL independently on each Secondary. For read-after-write across clients, put a commit marker in the same WriteBatch as the data and wait for that marker on the reader. Manual WAL buffering delays visibility until the writer flushes the WAL. Writes with WAL disabled become visible after memtable flush and MANIFEST publication. [Upstream Secondary semantics](https://github.com/meta/rocksdb/blob/v11.14.0/include/rocksdb/db.h#L319-L364)
@@ -84,15 +84,15 @@ Before removing a live name the Primary adds a protective hard link. Obsolete nu
 The Primary acquires a single exclusive registration before opening RocksDB. Clean close releases that exact registration after all upstream file handles close. A crash leaves a registration for inspection. Fence the original process or host externally before releasing its registration. Supplying an old registration ID cannot release a new owner. This release uses explicit failover.
 
 ```sh
-"$prefix/bin/kyte-rocksdb-admin" "$RS_SEEDS" tenant/orders owners
+"$prefix/bin/kyte-rocksdb-admin" "$COORDINATOR_SEEDS" tenant/orders owners
 # After fencing the original owner, use the exact name and ID printed above.
-"$prefix/bin/kyte-rocksdb-admin" "$RS_SEEDS" tenant/orders release-fenced members/primary "$OLD_BLOB_ID"
+"$prefix/bin/kyte-rocksdb-admin" "$COORDINATOR_SEEDS" tenant/orders release-fenced members/primary "$OLD_BLOB_ID"
 ```
 
 Schedule an offline window to reclaim retired generations. Close the Primary and every Secondary, then run the command below. A maintenance registration excludes new opens during collection. Any existing member makes it return Busy. A crashed reader or collector can be recovered with the same inspect, fence and conditional release procedure. Collection is safe to repeat after interruption.
 
 ```sh
-"$prefix/bin/kyte-rocksdb-admin" "$RS_SEEDS" tenant/orders collect
+"$prefix/bin/kyte-rocksdb-admin" "$COORDINATOR_SEEDS" tenant/orders collect
 ```
 
 ## Tests and upstream upgrades
@@ -100,7 +100,7 @@ Schedule an offline window to reclaim retired generations. Close the Primary and
 To run the multi-process suite from the repository root, supply the seeds of a writable test cluster with three independent ChunkServer nodes. The suite uses the default namespace and test namespace 65495 (`kytestore-rocksdb-integration`). Each run creates unique database directories. It verifies namespace isolation, active WAL catch-up, transient and repeated WAL timeouts, recovery after a flush, a lagging iterator after compaction, competing Primary opens, Primary and Secondary process crashes, restart and offline collection.
 
 ```sh
-./build_plugins.sh --plugin rocksdb --rs "$TEST_RS_SEEDS"
+./build_plugins.sh --plugin rocksdb --coordinator "$TEST_COORDINATOR_SEEDS"
 ```
 
 | Directory | Purpose |

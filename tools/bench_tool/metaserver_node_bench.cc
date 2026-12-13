@@ -541,12 +541,12 @@ static void MeasureReclamation(Workload& writers, SqlMetadataStore& store, Servi
 
 // Drive only the Session RPCs against an independently launched MS so the same client can compare
 // two server revisions without physical Seal traffic. Check that every acknowledged lease is distinct.
-static int RunSessions(std::string_view root, unsigned clients, unsigned count, unsigned rate) {
+static int RunSessions(std::string_view coordinator_endpoints, unsigned clients, unsigned count, unsigned rate) {
   std::vector<ChunkServerEndpoint> seeds;
-  Check(kyte::root::MembershipPolicy::ParseEndpoints(root, seeds));
-  kyte::root::RootServerClient rs(seeds);
-  kyte::root::ServiceDirectory membership;
-  Check(rs.Discover(membership));
+  Check(kyte::coordinator::MembershipPolicy::ParseEndpoints(coordinator_endpoints, seeds));
+  kyte::coordinator::CoordinatorClient coordinator(seeds);
+  kyte::coordinator::ServiceDirectory membership;
+  Check(coordinator.Discover(membership));
   Require(membership.metaservers.size() == 1, "Session benchmark requires one live MS");
   memory::InstanceBudget memory(256u << 20);
   blob::BlobDirectory directory(memory, seeds, 5000);
@@ -574,10 +574,10 @@ static int RunSessions(std::string_view root, unsigned clients, unsigned count, 
   return 0;
 }
 
-// Bind each MS to the same empty catalog and wait for RS discovery before starting the clock. Mixed workloads drive
-// complete Blobs, including all MS-owned physical Seal completions.
-static int Run(std::string_view root, std::string_view workload, unsigned clients, unsigned count, unsigned stripe_kib,
-               unsigned workers, unsigned window, uint64_t expected) {
+// Bind each MS to the same empty catalog and wait for Coordinator discovery before starting the clock. Mixed workloads
+// drive complete Blobs, including all MS-owned physical Seal completions.
+static int Run(std::string_view coordinator_endpoints, std::string_view workload, unsigned clients, unsigned count,
+               unsigned stripe_kib, unsigned workers, unsigned window, uint64_t expected) {
   const bool publication = workload == "publish";
   const bool parallel_writers = workload != "phases";
   uint64_t tail_syncs = 1;
@@ -600,10 +600,10 @@ static int Run(std::string_view root, std::string_view workload, unsigned client
   Check(kyte::metastore::MetaStoreOptions::FromEnvironment(options));
   Require(options.backend == "postgres", "requires a private PostgreSQL database");
   std::vector<ChunkServerEndpoint> seeds;
-  Check(kyte::root::MembershipPolicy::ParseEndpoints(root, seeds));
-  kyte::root::RootServerClient rs(seeds);
-  kyte::root::ServiceDirectory membership;
-  Check(rs.Discover(membership));
+  Check(kyte::coordinator::MembershipPolicy::ParseEndpoints(coordinator_endpoints, seeds));
+  kyte::coordinator::CoordinatorClient coordinator(seeds);
+  kyte::coordinator::ServiceDirectory membership;
+  Check(coordinator.Discover(membership));
   Require(membership.metaservers.empty(), "benchmark cluster already has a MetaServer");
   const Call call{membership.cluster_id, 3000000};
   ServiceOptions service;
@@ -648,7 +648,7 @@ static int Run(std::string_view root, std::string_view workload, unsigned client
             "MS needs between 1 and 128 RPC workers");
     network.workers = static_cast<unsigned>(parsed);
   }
-  network.rootserver_endpoints = seeds;
+  network.coordinator_endpoints = seeds;
   network.port = 0;
   // The publication-only fixture opens all writers before timing and verifies them before Close.
   if (publication) service.session_lease_us = 600'000'000;
@@ -662,7 +662,7 @@ static int Run(std::string_view root, std::string_view workload, unsigned client
   do {
     if (Clock::now() >= startup) throw std::runtime_error("MS failed to register");
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    Check(rs.Discover(membership));
+    Check(coordinator.Discover(membership));
   } while (membership.metaservers.size() < hosts.size());
   Require(membership.metaservers.size() == hosts.size(), "unexpected MS in benchmark cluster");
   for (const auto& host : hosts)
@@ -962,7 +962,7 @@ int main(int argc, char** argv) try {
     if (!kytestore::SystemUtil::ParseUnsigned(argv[3], clients) || !clients || clients > 128 ||
         !kytestore::SystemUtil::ParseUnsigned(argv[4], count) || count < clients || count > 1'000'000 ||
         !kytestore::SystemUtil::ParseUnsigned(argv[5], rate) || !rate || rate > UINT32_MAX)
-      throw std::invalid_argument("expected RS_ENDPOINT session-clients CLIENTS COUNT RATE");
+      throw std::invalid_argument("expected COORDINATOR_ENDPOINT session-clients CLIENTS COUNT RATE");
     return kytestore::benchmarks::ms_node::RunSessions(argv[1], clients, count, rate);
   }
   const kyte::meta::ServiceOptions defaults;
@@ -981,7 +981,8 @@ int main(int argc, char** argv) try {
        (!kytestore::SystemUtil::ParseUnsigned(argv[7], window) || window > kyte::meta::GroupGrant::kMaxWindow)) ||
       (argc == 9 && (!kytestore::SystemUtil::ParseUnsigned(argv[8], expected_mib) || expected_mib > (128U << 10))))
     throw std::invalid_argument(
-        "expected RS_ENDPOINT phases|mixed|publish|reclaim-prefix|reclaim-suffix CALLERS BLOBS STRIPE_KIB(256|512) "
+        "expected COORDINATOR_ENDPOINT phases|mixed|publish|reclaim-prefix|reclaim-suffix CALLERS BLOBS "
+        "STRIPE_KIB(256|512) "
         "[PHYSICAL_MAX_INFLIGHT "
         "[GROUP_WINDOW "
         "[EXPECTED_MIB]]]");

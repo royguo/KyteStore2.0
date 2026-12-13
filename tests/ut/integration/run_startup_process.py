@@ -234,7 +234,7 @@ class StartupTest:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             metrics = self.admin_request(path="/metrics")
-            count = dict(re.findall(r'^kytestore_chunkserver_maintenance_completed_total\{[^\n}]*task="(root_heartbeat|meta_heartbeat)"\} (\d+)$',
+            count = dict(re.findall(r'^kytestore_chunkserver_maintenance_completed_total\{[^\n}]*task="(coordinator_heartbeat|meta_heartbeat)"\} (\d+)$',
                                     metrics, re.M))
             if len(count) == 2 and min(map(int, count.values())) >= 3:
                 break

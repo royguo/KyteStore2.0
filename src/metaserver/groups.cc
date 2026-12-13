@@ -243,7 +243,7 @@ bool Service::CanGrantFirstWriter(Transaction&, const BlobRecord& b) {
          b.state.map_version == BlobState::kInitialMapVersion;
 }
 // Grant an epoch only after resolving the previous owner. A private writer can take over an existing
-// prefix even when RS has too few targets for the next allocation. Its next Append must obtain a full plan.
+// prefix even when Coordinator has too few targets for the next allocation. Its next Append must obtain a full plan.
 Status Service::OpenWrite(const Mutation& m, BlobId id, uint64_t session, Decision<WriteView>& out) {
   if (auto status = ValidateCall(m.call); !status.ok()) return status;
   if (auto status = creation_.Load(store_, m.call); !status.ok()) return status;
@@ -394,7 +394,7 @@ Status Service::PrepareChunkGroup(const Mutation& m, const PrepareChunkGroupRequ
   auto s = Decide(m, MutationMethod::PrepareChunkGroup, id.low, args, out, prepare);
   if (!deferred.slots || s.code != KYTESTORE_CANCELLED) return s;
   snapshot.reset();
-  // The local cancellation rolled back the tentative changes. Refill or contact RS with no catalog
+  // The local cancellation rolled back the tentative changes. Refill or contact Coordinator with no catalog
   // locks, then replay the same operation and recheck the writer, predecessor and replacement within the original
   // budget.
   s = Place(m, id, deferred, deadline, placement);

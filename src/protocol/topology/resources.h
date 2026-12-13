@@ -5,7 +5,7 @@
 #include "client/result.h"
 #include "kytestore/c/resource_topology.h"
 
-namespace kyte::root::resources {
+namespace kyte::coordinator::resources {
 using kytestore::client::Code;
 using kytestore::client::Result;
 constexpr size_t kPageSize = 128;
@@ -24,7 +24,7 @@ struct Assignment {
   std::string group;  // Single nonempty owner.
 };
 struct Request {
-  uint64_t cluster = 0;   // Physical cluster discovered from RS.
+  uint64_t cluster = 0;   // Physical cluster discovered from Coordinator.
   uint16_t ns = 0;        // Resolved business namespace.
   std::string directory;  // Optional map name, independent of plugin membership.
   uint64_t revision = 0;  // Expected version for mutation or a continuation; zero starts a snapshot.
@@ -44,4 +44,4 @@ struct Reply {
   std::string Cursor() const;
   Result Outcome() const { return conflict ? Result{Code::kConflict} : Result{}; }
 };
-}  // namespace kyte::root::resources
+}  // namespace kyte::coordinator::resources

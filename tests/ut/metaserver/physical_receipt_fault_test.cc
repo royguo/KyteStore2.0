@@ -2,7 +2,7 @@
 #include <cassert>
 #include <mutex>
 
-#include "client/root_call.h"
+#include "client/coordinator_call.h"
 #include "metaserver/chunk_control.h"
 #include "protocol/chunk_rpc.h"
 #include "protocol/control_listener.h"
@@ -14,11 +14,12 @@ using kyte::protocol::ControlSocket;
 using kyte::v2::local::IoDeadline;
 static const ChunkServerTarget target{std::string(32, 'b'), std::string(32, 'a')};
 
-static kyte::root::Result Resolve(const ChunkServerEndpoint& endpoint, kyte::root::RootCall& call) {
+static kyte::coordinator::Result Resolve(const ChunkServerEndpoint& endpoint,
+                                         kyte::coordinator::CoordinatorCall& call) {
   call.submitted = true;
   call.reply.cluster_id = 7;
-  if (call.request.op == kyte::root::RootWire::Request::Discover) return {};
-  assert(call.request.op == kyte::root::RootWire::Request::Resolve);
+  if (call.request.op == kyte::coordinator::CoordinatorWire::Request::Discover) return {};
+  assert(call.request.op == kyte::coordinator::CoordinatorWire::Request::Resolve);
   if (call.request.report.disk_ids.front() != target.disk_id) {
     call.reply.heartbeat.status = {client::Code::kNotFound, "disk absent from directory"};
   } else {
@@ -201,8 +202,8 @@ static void FreezeAcrossRead(Disk& disk, ChunkControl& control, const Call& call
 
 int Entry(int, char**) {
   Disk peer;
-  kyte::root::RootServerClient roots({peer.Address()}, Resolve);
-  ChunkControl control(roots, "", 2);
+  kyte::coordinator::CoordinatorClient coordinators({peer.Address()}, Resolve);
+  ChunkControl control(coordinators, "", 2);
   const Call call{7, 2'000'000};
   ReplicaWork work;
   work.target = {{21, 0, 9}, {0, target, 31, UnitRole::Replica, 0, 1}};

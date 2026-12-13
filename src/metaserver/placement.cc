@@ -7,9 +7,9 @@
 #include "metaserver/arguments.h"
 
 namespace kyte::meta {
-PlacementPolicy::PlacementPolicy(std::vector<root::LiveDisk> disks) : disks_(std::move(disks)) {
+PlacementPolicy::PlacementPolicy(std::vector<coordinator::LiveDisk> disks) : disks_(std::move(disks)) {
   for (const auto& d : disks_)
-    if (d.access == root::DiskAccess::Offline) offline_.emplace_back(d.disk_id, d.policy_revision);
+    if (d.access == coordinator::DiskAccess::Offline) offline_.emplace_back(d.disk_id, d.policy_revision);
   if (!offline_.empty()) {
     std::sort(offline_.begin(), offline_.end());
     Arguments args;
@@ -17,7 +17,7 @@ PlacementPolicy::PlacementPolicy(std::vector<root::LiveDisk> disks) : disks_(std
     offline_generation_ = args.Hash();
   }
   std::erase_if(disks_, [](const auto& d) {
-    return d.access != root::DiskAccess::Active || !d.accepts_new_groups || !d.session || !d.remaining_lease_us;
+    return d.access != coordinator::DiskAccess::Active || !d.accepts_new_groups || !d.session || !d.remaining_lease_us;
   });
   std::sort(disks_.begin(), disks_.end(), [](const auto& a, const auto& b) {
     return std::tie(a.node_id, a.disk_id) < std::tie(b.node_id, b.disk_id);
@@ -36,7 +36,7 @@ uint64_t PlacementPolicy::Seed(BlobId blob, OperationId operation) noexcept {
   return Rng::Mix(Rng::Mix(Rng::Mix(Rng::Mix(blob.high) ^ blob.low) ^ operation.high) ^ operation.low);
 }
 
-Status PlacementPolicy::Select(size_t width, uint64_t seed, std::vector<root::LiveDisk>& out,
+Status PlacementPolicy::Select(size_t width, uint64_t seed, std::vector<coordinator::LiveDisk>& out,
                                std::span<const kytestore::ChunkServerTarget> avoid,
                                std::span<const kytestore::ChunkServerTarget> failed) const {
   out.clear();
@@ -81,7 +81,7 @@ Status PlacementPolicy::SelectWindow(size_t width, BlobId blob, OperationId oper
   if (!options.Valid() || !width || width > ReadMapInfo::kMaxSlots)
     return {KYTESTORE_INVALID_ARGUMENT, "invalid placement width or grant preference"};
   constexpr size_t kMinimumNodesPerSlot = 2;
-  std::vector<root::LiveDisk> pool;
+  std::vector<coordinator::LiveDisk> pool;
   const size_t preferred = options.PreferredSlots(width);
   const size_t available = std::min<size_t>(NodeCount(), ReadMapInfo::kMaxSlots);
   if (options.reuse_disks && avoid.empty() && failed.empty() && preferred &&
@@ -106,8 +106,8 @@ Status PlacementPolicy::SelectWindow(size_t width, BlobId blob, OperationId oper
   return {};
 }
 
-void PlacementPolicy::CompleteFromPool(std::vector<root::LiveDisk>& group, size_t width,
-                                       std::span<const root::LiveDisk> pool, size_t& next, uint64_t seed) {
+void PlacementPolicy::CompleteFromPool(std::vector<coordinator::LiveDisk>& group, size_t width,
+                                       std::span<const coordinator::LiveDisk> pool, size_t& next, uint64_t seed) {
   // The grant sampled these distinct nodes in random order. Continue where the last Group stopped so a busy
   // disk does not accumulate extra preferred slots by chance. Even with every global node in the sample,
   // we visit at most width candidates per Group, less than one full cycle.
@@ -124,11 +124,11 @@ void PlacementPolicy::CompleteFromPool(std::vector<root::LiveDisk>& group, size_
   for (size_t end = group.size(); end > 1; --end) std::swap(group[end - 1], group[random.Below(end)]);
 }
 
-void PlacementPolicy::PreferAvailable(std::vector<root::LiveDisk>& out,
+void PlacementPolicy::PreferAvailable(std::vector<coordinator::LiveDisk>& out,
                                       std::span<const kytestore::ChunkServerTarget> avoid, uint64_t seed) const {
   kytestore::SplitMix64 random(seed);
   const size_t width = out.size();
-  // This group may have outlived an RS disk lease. Prefer a sibling SSD or a spare
+  // This group may have outlived a Coordinator disk lease. Prefer a sibling SSD or a spare
   // node before retrying a target absent from the predecessor's read route.
   auto avoided = [&](const auto& disk) {
     return std::ranges::any_of(avoid,
@@ -140,7 +140,7 @@ void PlacementPolicy::PreferAvailable(std::vector<root::LiveDisk>& out,
   for (const auto& d : avoid) occupied.push_back(d.node_id);
   for (size_t i = 0; i < out.size(); ++i) {
     if (!avoided(out[i])) continue;
-    const auto siblings = std::ranges::equal_range(disks_, out[i].node_id, {}, &root::LiveDisk::node_id);
+    const auto siblings = std::ranges::equal_range(disks_, out[i].node_id, {}, &coordinator::LiveDisk::node_id);
     const auto sibling = std::ranges::find_if_not(siblings, avoided);
     if (sibling != siblings.end())
       out[i] = *sibling;
@@ -149,7 +149,7 @@ void PlacementPolicy::PreferAvailable(std::vector<root::LiveDisk>& out,
     occupied[i] = out[i].node_id;
   }
 }
-const root::LiveDisk* PlacementPolicy::Spare(std::span<const std::string_view> occupied, uint64_t seed) const {
+const coordinator::LiveDisk* PlacementPolicy::Spare(std::span<const std::string_view> occupied, uint64_t seed) const {
   if (disks_.empty()) return nullptr;
   kytestore::SplitMix64 random(seed);
   size_t index = random.Below(disks_.size());

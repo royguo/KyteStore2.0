@@ -10,19 +10,20 @@
 
 namespace kyte::v2 {
 MetaServer::~MetaServer() { Close(); }
-Status MetaServer::Initialize(const ControlPlaneOptions& options, std::vector<root::ChunkServerEndpoint> roots) {
+Status MetaServer::Initialize(const ControlPlaneOptions& options,
+                              std::vector<coordinator::ChunkServerEndpoint> coordinators) {
   auto status = lifecycle_.CheckCanInitialize();
   if (!status.ok()) return status;
   status = Validate(options);
   if (!status.ok()) return status;
-  auto valid = root::MembershipPolicy::ValidateEndpoints(roots);
+  auto valid = coordinator::MembershipPolicy::ValidateEndpoints(coordinators);
   if (!valid.ok()) return Status::InvalidConfig(std::move(valid.message));
-  root_ = std::make_unique<root::RootServerClient>(std::move(roots));
-  membership_ = root_.get();
+  coordinator_ = std::make_unique<coordinator::CoordinatorClient>(std::move(coordinators));
+  membership_ = coordinator_.get();
   lifecycle_.MarkInitialized();
   return {};
 }
-Status MetaServer::Configure(const ControlPlaneOptions& options, root::RootService& roots,
+Status MetaServer::Configure(const ControlPlaneOptions& options, coordinator::CoordinatorService& coordinators,
                              meta::ChunkControlClient& chunks, meta::ServiceOptions settings,
                              meta::MetadataStore* store) {
   auto status = lifecycle_.CheckCanInitialize();
@@ -34,49 +35,50 @@ Status MetaServer::Configure(const ControlPlaneOptions& options, root::RootServi
       settings.physical_max_inflight, settings.PhysicalDepth(), settings.ClaimWorkers(),
       meta::ServiceOptions::kPhysicalPerDisk);
   config_ = options;
-  membership_ = &roots;
+  membership_ = &coordinators;
   chunks_ = &chunks;
   settings_ = settings;
   storage_ = store;
   return {};
 }
-root::Result MetaServer::Bind() {
-  root::ServiceDirectory view;
+coordinator::Result MetaServer::Bind() {
+  coordinator::ServiceDirectory view;
   auto result = membership_->Discover(view);
   if (!result.ok()) return result;
-  if (!view.cluster_id) return {root::Code::kProtocolError, "RootServer returned a zero cluster ID"};
+  if (!view.cluster_id) return {coordinator::Code::kProtocolError, "Coordinator returned a zero cluster ID"};
   if (cluster_id_ && cluster_id_ != view.cluster_id)
-    return {root::Code::kClusterMismatch, "discovered RootServer changed physical cluster"};
+    return {coordinator::Code::kClusterMismatch, "discovered Coordinator changed physical cluster"};
   cluster_id_ = view.cluster_id;
   if (!storage_) {
     std::unique_ptr<meta::MetadataStore> store;
     auto opened = metastore::Provider::Open(config_, view.cluster_id, settings_.ClaimWorkers(), store);
     if (!opened.ok()) return opened;
     auto schema = store->CheckSchema();
-    if (!schema.ok()) return {static_cast<root::Code>(schema.code), std::move(schema.message)};
+    if (!schema.ok()) return {static_cast<coordinator::Code>(schema.code), std::move(schema.message)};
     store_ = std::move(store);
     storage_ = store_.get();
   }
 
   auto candidate = std::make_unique<meta::Service>(cluster_id_, *storage_, *membership_, *chunks_, settings_);
   auto authority = candidate->LoadCreationAuthority({cluster_id_, 1'500'000});
-  if (!authority.ok()) return {static_cast<root::Code>(authority.code), authority.message};
+  if (!authority.ok()) return {static_cast<coordinator::Code>(authority.code), authority.message};
   api_ = std::move(candidate);
   LOG(INFO, "MetaServer bound cluster_id=%llu", static_cast<unsigned long long>(cluster_id_));
   return {};
 }
-Status MetaServer::Initialize(const ControlPlaneOptions& options, meta::MetadataStore& store, root::RootService& roots,
-                              meta::ChunkControlClient& chunks, meta::ServiceOptions settings) {
-  auto status = Configure(options, roots, chunks, settings, &store);
+Status MetaServer::Initialize(const ControlPlaneOptions& options, meta::MetadataStore& store,
+                              coordinator::CoordinatorService& coordinators, meta::ChunkControlClient& chunks,
+                              meta::ServiceOptions settings) {
+  auto status = Configure(options, coordinators, chunks, settings, &store);
   if (!status.ok()) return status;
   auto bound = Bind();
   if (!bound.ok()) return {ErrorCode::kStartupFailed, std::move(bound.message)};
   lifecycle_.MarkInitialized();
   return {};
 }
-Status MetaServer::Initialize(const ControlPlaneOptions& options, root::RootService& roots,
+Status MetaServer::Initialize(const ControlPlaneOptions& options, coordinator::CoordinatorService& coordinators,
                               meta::ChunkControlClient& chunks, meta::ServiceOptions settings) {
-  auto status = Configure(options, roots, chunks, settings, nullptr);
+  auto status = Configure(options, coordinators, chunks, settings, nullptr);
   if (!status.ok()) return status;
   auto bound = Bind();
   if (!bound.ok()) return {ErrorCode::kStartupFailed, std::move(bound.message)};
@@ -86,24 +88,24 @@ Status MetaServer::Initialize(const ControlPlaneOptions& options, root::RootServ
 Status MetaServer::Initialize(const ControlPlaneOptions& options, const MetaServerNetworkOptions& network,
                               meta::ChunkControlClient& chunks, meta::ServiceOptions settings,
                               meta::MetadataStore* store) {
-  auto valid = root::MembershipPolicy::ValidateEndpoints(network.rootserver_endpoints);
-  if (!valid.ok() || network.rootserver_endpoints.empty() ||
+  auto valid = coordinator::MembershipPolicy::ValidateEndpoints(network.coordinator_endpoints);
+  if (!valid.ok() || network.coordinator_endpoints.empty() ||
       !MetaServerNetworkOptions::ValidRpcWorkers(network.workers) || !network.heartbeat_interval_seconds ||
-      network.heartbeat_interval_seconds > root::LeasePolicy::kMaxIntervalSeconds ||
-      (network.address != "0.0.0.0" && !root::MembershipPolicy::ValidEndpoint({network.address, 1})) ||
-      !root::MembershipPolicy::ValidEndpoint(
+      network.heartbeat_interval_seconds > coordinator::LeasePolicy::kMaxIntervalSeconds ||
+      (network.address != "0.0.0.0" && !coordinator::MembershipPolicy::ValidEndpoint({network.address, 1})) ||
+      !coordinator::MembershipPolicy::ValidEndpoint(
           {network.advertise_address.empty() ? network.address : network.advertise_address, 1}))
     return Status::InvalidConfig("invalid MetaServer discovery or listener settings");
   if (network.metrics_log_interval_seconds > MetaServerNetworkOptions::kMaxMetricsLogIntervalSeconds)
     return Status::InvalidConfig("invalid MetaServer metrics log interval");
   if (!store && !options.DriverAvailable()) return Status::InvalidConfig("configured metastore driver is not built");
-  auto roots = std::make_unique<root::RootServerClient>(network.rootserver_endpoints);
-  auto status = Configure(options, *roots, chunks, settings, store);
+  auto coordinators = std::make_unique<coordinator::CoordinatorClient>(network.coordinator_endpoints);
+  auto status = Configure(options, *coordinators, chunks, settings, store);
   if (!status.ok()) return status;
   if (!network.metadata_gc_interval_seconds ||
       network.metadata_gc_interval_seconds > meta::MetadataGc::kMaxIntervalSeconds)
     return Status::InvalidConfig("invalid metadata GC settings");
-  root_ = std::move(roots);
+  coordinator_ = std::move(coordinators);
   network_ = network;
   lifecycle_.MarkInitialized();
   return {};
@@ -142,14 +144,14 @@ void MetaServer::RunMembershipLoop() {
       std::lock_guard lock(stop_mutex_);
       report_.dashboard = dashboard_route_;
     }
-    root::Result status;
+    coordinator::Result status;
     try {
       if (!api_) status = Bind();
       if (status.ok()) {
         // Only announce an endpoint whose cluster and store are available.
-        const auto health = storage_->Run({cluster_id_, root::LeasePolicy::kRpcTimeoutUs}, false,
+        const auto health = storage_->Run({cluster_id_, coordinator::LeasePolicy::kRpcTimeoutUs}, false,
                                           [](meta::Transaction&) -> meta::Status { return {}; });
-        status = {static_cast<root::Code>(health.code), health.message};
+        status = {static_cast<coordinator::Code>(health.code), health.message};
         if (status.ok()) {
           ready_.store(api_.get());
           ++report_.heartbeat_sn;
@@ -159,7 +161,7 @@ void MetaServer::RunMembershipLoop() {
         }
       }
     } catch (const std::exception& e) {
-      status = {root::Code::kInternal, e.what()};
+      status = {coordinator::Code::kInternal, e.what()};
     }
     if (!status.ok())
       LOG_EVERY_N_SECONDS(WARNING, 5, "MetaServer discovery or lease failed code=%s detail=%s",
@@ -174,7 +176,7 @@ void MetaServer::RunMembershipLoop() {
           std::chrono::duration_cast<std::chrono::microseconds>(next_heartbeat - std::chrono::steady_clock::now())
               .count();
       if (auto* service = Api(); service && remaining > 0) {
-        // A directory walk can span many independently bounded RS calls. Leave
+        // A directory walk can span many independently bounded Coordinator calls. Leave
         // the next heartbeat on schedule even if a large cluster is slow.
         const auto budget = std::min<uint64_t>(remaining, settings_.PlacementWalkBudgetUs());
         const auto s = service->RefreshPlacement({cluster_id_, budget});
@@ -284,19 +286,19 @@ void MetaServer::RunPhysicalLoop() {
 }
 void MetaServer::RunInventoryLoop() {
   using namespace std::chrono_literals;
-  // Walk the RS directory in bounded pages, including full disks that decline new placements.
+  // Walk the Coordinator directory in bounded pages, including full disks that decline new placements.
   // A disk gets at most one network request in flight. Yield between pages and advance past outages.
-  root::DiskPage listing;
+  coordinator::DiskPage listing;
   using Clock = std::chrono::steady_clock;
   auto next_due = Clock::time_point::max();
   while (!stopping_) {
     auto wait = 50ms;
     if (auto* service = Api()) {
-      std::vector<root::LiveDisk> disks;
+      std::vector<coordinator::LiveDisk> disks;
       auto listed = membership_->ListDisks(listing, disks, 1'500'000);
       if (listed.ok()) {
         for (const auto& disk : disks) {
-          if (disk.access == root::DiskAccess::Offline) continue;
+          if (disk.access == coordinator::DiskAccess::Offline) continue;
           bool more = true;
           while (more && !stopping_) {
             if (!service->YieldToForeground()) {
@@ -368,7 +370,7 @@ void MetaServer::SetDashboardRoute(std::string route) {
 }
 void MetaServer::Observe(dashboard::Sample& s, std::string& phase, std::string& metrics) const {
   auto* service = ready_.load(std::memory_order_acquire);
-  phase = service ? "serving" : "waiting for RootServer or metastore schema";
+  phase = service ? "serving" : "waiting for Coordinator or metastore schema";
   protocol::OpenMetricsCounters out;
   const auto port = std::to_string(listener_.port());
   out.GaugeFamily("kytestore_metaserver_identity_info");
@@ -392,9 +394,9 @@ void MetaServer::Observe(dashboard::Sample& s, std::string& phase, std::string& 
   metrics = out.Finish();
 }
 meta::Service* MetaServer::Api() noexcept { return ready_.load(); }
-root::Result MetaServer::ListLiveDisks(const root::DiskPage& page, std::vector<root::LiveDisk>& disks,
-                                       uint64_t timeout_us) const {
-  if (state() != ModuleState::kRunning) return {root::Code::kUnavailable, "MetaServer is not running"};
+coordinator::Result MetaServer::ListLiveDisks(const coordinator::DiskPage& page,
+                                              std::vector<coordinator::LiveDisk>& disks, uint64_t timeout_us) const {
+  if (state() != ModuleState::kRunning) return {coordinator::Code::kUnavailable, "MetaServer is not running"};
   return membership_->ListDisks(page, disks, timeout_us);
 }
 void MetaServer::Stop() noexcept {

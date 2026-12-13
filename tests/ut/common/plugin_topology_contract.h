@@ -1,10 +1,11 @@
 #pragma once
 #include <cassert>
 
-#include "rootserver/store.h"
+#include "coordinator/store.h"
 namespace kytestore::tests {
-inline void PluginTopologyContract(kyte::root::RootStore& first, kyte::root::RootStore& second) {
-  using namespace kyte::root::topology;
+inline void PluginTopologyContract(kyte::coordinator::CoordinatorStore& first,
+                                   kyte::coordinator::CoordinatorStore& second) {
+  using namespace kyte::coordinator::topology;
   Request r{};
   r.cluster = first.cluster_id();
   r.ns = 6;

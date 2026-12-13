@@ -7,10 +7,10 @@ namespace kytestore::tests::meta_control_disks {
 using namespace kyte;
 using namespace kyte::meta;
 
-class SlowDiscovery final : public root::Membership {
+class SlowDiscovery final : public coordinator::Membership {
  public:
-  root::Result Resolve(std::string_view, std::string_view disk, root::ChunkServerEndpoint&, uint64_t,
-                       uint64_t*) const override {
+  coordinator::Result Resolve(std::string_view, std::string_view disk, coordinator::ChunkServerEndpoint&, uint64_t,
+                              uint64_t*) const override {
     assert(!kytestore_io_current());
     std::unique_lock lock(mutex);
     if (disk == "slow") {
@@ -18,10 +18,15 @@ class SlowDiscovery final : public root::Membership {
       progress.notify_all();
       assert(progress.wait_for(lock, std::chrono::seconds(5), [&] { return release; }));
     }
-    return {root::Code::kNotFound};
+    return {coordinator::Code::kNotFound};
   }
-  root::RootHeartbeatReply Report(const root::ChunkServerReport&, uint64_t) override { std::abort(); }
-  root::Result ListDisks(const root::DiskPage&, std::vector<root::LiveDisk>&, uint64_t) const override { std::abort(); }
+  coordinator::CoordinatorHeartbeatReply Report(const coordinator::ChunkServerReport&, uint64_t) override {
+    std::abort();
+  }
+  coordinator::Result ListDisks(const coordinator::DiskPage&, std::vector<coordinator::LiveDisk>&,
+                                uint64_t) const override {
+    std::abort();
+  }
   mutable std::mutex mutex;
   mutable std::condition_variable progress;
   mutable unsigned slow_lookups = 0;
@@ -37,7 +42,7 @@ static void CheckColdDisks(bool one_cached_disk) {
     std::string_view disk;        // Disk identity used as the cache key.
     uint64_t timeout_us;          // Total attempt budget, including time waiting for an existing dial.
     kytestore_status_t result{};  // Status observed by this caller.
-    control::ReplyHint hint{};    // Distinguishes a local wait from a confirmed negative RS reply.
+    control::ReplyHint hint{};    // Distinguishes a local wait from a confirmed negative Coordinator reply.
     bool done = false;            // Result is available under the directory mutex.
   };
   std::array<Lookup, 3> calls{
@@ -80,7 +85,7 @@ static void CheckColdDisks(bool one_cached_disk) {
   kytestore_io_pool_destroy(pool);
   assert(directory.slow_lookups == 1 && calls[0].done && calls[0].result == KYTESTORE_NOT_FOUND);
   if (one_cached_disk) {
-    // After the unsuccessful first dial releases its entry, another disk reaches RS normally.
+    // After the unsuccessful first dial releases its entry, another disk reaches Coordinator normally.
     ReplicaSlot slot{};
     slot.target = {"node", "other"};
     std::shared_ptr<kytestore::ChunkSdk> disk;

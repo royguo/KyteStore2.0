@@ -31,7 +31,7 @@ case "$mode" in
     tests)
         cmake -S . -B "$build" "${options[@]}" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
             -DKYTE_ENABLE_FAULT_INJECTION=ON -DKYTE_ENABLE_IO_ENGINE_EXPERIMENTS=ON -DKYTE_BUILD_BENCHMARKS=OFF
-        cmake --build "$build" --parallel "$jobs" --target sdk_chaos metaserver_chaos rootserver_chaos chunkserver_chaos cluster_chaos
+        cmake --build "$build" --parallel "$jobs" --target sdk_chaos metaserver_chaos coordinator_chaos chunkserver_chaos cluster_chaos
         # The full UT runs the Blob workload driver against local services to verify both read sizes.
         # Building the UT target pulls in this driver through its target dependency.
         cmake -S . -B "$build" -DBUILD_TESTING=ON -DKYTE_BUILD_BENCHMARKS=ON "-DKYTE_BINDINGS=${bindings//,/;}" \

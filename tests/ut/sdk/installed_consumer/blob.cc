@@ -18,7 +18,7 @@ int main() {
   kytestore::SdkOptions options;
   assert(options.transport_protocol == kytestore::TransportProtocol::kTCP);
   options.transport_protocol = kytestore::TransportProtocol::kRDMA;
-  options.rootserver_endpoints = "127.0.0.1:1";
+  options.coordinator_endpoints = "127.0.0.1:1";
   kytestore::Sdk sdk;
   kytestore::BlobId id{};
   std::string text;

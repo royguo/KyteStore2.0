@@ -461,7 +461,7 @@ void MetadataGcRecoveryAndFaults() {
     ReplicaSlot unit;
     unit.unit_chunk_id = group;
     unit.unique_id = 191;
-    unit.target = {f.root.disks.front().node_id, f.root.disks.front().disk_id};
+    unit.target = {f.coordinator.disks.front().node_id, f.coordinator.disks.front().disk_id};
     g.chunk.plan.replicas.push_back(unit);
     g.last_decision_revision = 7;
     g.delete_revisions = {g.last_decision_revision};

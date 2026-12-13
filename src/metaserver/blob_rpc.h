@@ -11,7 +11,7 @@ class BlobRpc {
   static protocol::MetaCatalogWire::Reply Catalog(const protocol::MetaCatalogWire::Request&, BlobCatalog*,
                                                   uint64_t cluster_id, const v2::local::IoDeadline&,
                                                   ForegroundRpcMetrics&);
-  static Status ReadWorkMetrics(uint64_t cluster_id, const root::ChunkServerEndpoint&, std::string&);
+  static Status ReadWorkMetrics(uint64_t cluster_id, const coordinator::ChunkServerEndpoint&, std::string&);
   static void Serve(int fd, const protocol::ControlFrame::Frame&, Service*, uint64_t cluster_id,
                     const v2::local::IoDeadline&, ForegroundRpcMetrics&);
 };

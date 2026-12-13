@@ -124,12 +124,12 @@ static int Run(std::string_view layout, unsigned callers, size_t count, bool dra
   Fixture f(first, second, 7);
   if (layout == "uaw4_2") {
     // Each of the eight UAW slots must select a different host even when each host advertises 16 disks.
-    f.root.disks.clear();
+    f.coordinator.disks.clear();
     for (unsigned i = 0; i < 128; ++i)
-      f.root.disks.push_back({"node" + std::to_string(i / 16),
-                              "disk" + std::to_string(100 + i),
-                              {"127.0.0.1", static_cast<uint16_t>(2000 + i)},
-                              i + 1});
+      f.coordinator.disks.push_back({"node" + std::to_string(i / 16),
+                                     "disk" + std::to_string(100 + i),
+                                     {"127.0.0.1", static_cast<uint16_t>(2000 + i)},
+                                     i + 1});
   }
   Check(first.Run(f.call, false, [](Transaction& tx) -> Status {
     Require(tx.Keys({Table::Blob}, {Table::Blob, UINT64_MAX}, 1).empty(), "benchmark cluster already contains Blobs");

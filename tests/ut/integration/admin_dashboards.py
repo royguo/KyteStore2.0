@@ -63,10 +63,10 @@ def verify_queries(promtool, work):
     check("Physical bytes used", 0, value(sum(u for _, u in disks)))
     check("Free physical space", 0, value(sum(c-u for c, u in disks)))
     check("Live disks without capacity", 0, value(0))
-    # Disk 7 passes its local deadline first. Only a subsequent RS observation confirms expiry.
-    check("Awaiting RS confirmation", 0, value(1), at="45s")
+    # Disk 7 passes its local deadline first. Only a subsequent Coordinator observation confirms expiry.
+    check("Awaiting Coordinator confirmation", 0, value(1), at="45s")
     check("Expired disk leases", 0, value(0), at="45s")
-    check("Awaiting RS confirmation", 0, value(0))
+    check("Awaiting Coordinator confirmation", 0, value(0))
     check("Capacity sample coverage", 0, value(87.5))
     check("Expired disk leases", 0, value(25))
     check("Weighted disk utilization", 0, value(100 * sum(u for _, u in disks) / sum(c for c, _ in disks)))
@@ -94,7 +94,7 @@ def verify_queries(promtool, work):
     series("kytestore_admin_disk_lease_losses_total", dict(admin, kyte_node="n", kyte_disk="0"), "0 0 0 1 1")
     check("Lease losses per 100 observed disk-hours", 0, value(6000))
 
-    for role, name, port, workers in (("ms", "metaserver", "9800", 1), ("rs", "rootserver", "9700", 3)):
+    for role, name, port, workers in (("ms", "metaserver", "9800", 1), ("coordinator", "coordinator", "9700", 3)):
         labels = {"job": "kytestore", "kyte_role": role, "instance": "127.0.0.1:" + port}
         for metric, amount in (("ready", 1), ("rpc_workers", 4), ("rpc_workers_busy", workers),
                                ("metastore_pool_capacity", 8), ("metastore_pool_in_use", 3),
@@ -104,7 +104,7 @@ def verify_queries(promtool, work):
     check("Busiest RPC workers", 0, value(25), endpoint="127.0.0.1:9800")
     check("Busiest metadata pool", 0, value(37.5))
     check("Waiting for a connection", 0, value(4))
-    check("Ready endpoints", 0, value(100), service="rs")
+    check("Ready endpoints", 0, value(100), service="coordinator")
 
     # A down writer or follower can still have older samples. Exclude both from live gauges.
     for idx, (up, writer, views, age) in enumerate(((1, 1, 0, 0), (1, 0, 7, 42), (0, 1, 0, 0), (0, 0, 8, 99))):

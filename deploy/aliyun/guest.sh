@@ -152,10 +152,10 @@ SQL
             runuser -u kyte_lab -- env KYTE_METASTORE_BACKEND=postgres KYTE_PG_HOST=/var/run/postgresql \
                 KYTE_PG_PORT=55432 KYTE_PG_DATABASE=kyte_lab KYTE_PG_USER=kyte_lab LD_LIBRARY_PATH="$LD_LIBRARY_PATH" "$@"
         }
-        schema "$pkg/bin/kytestore_rootserver" schema apply "--cluster-id=$cluster" >>schema.log 2>&1
-        unit rs kyte_lab "$pkg" 0 "$pkg/bin/kytestore_rootserver" serve "--listen=$ip" --port=9700 "--cluster-id=$cluster"
-        retry 90 schema "$pkg/bin/kytestore_metaserver" schema apply "--rootserver-endpoints=$ip:9700" >>schema.log 2>&1
-        unit ms kyte_lab "$pkg" 0 "$pkg/bin/kytestore_metaserver" serve "--listen=$ip" --port=9800 "--rootserver-endpoints=$ip:9700" --unit-capacity-bytes=67108864
+        schema "$pkg/bin/kytestore_coordinator" schema apply "--cluster-id=$cluster" >>schema.log 2>&1
+        unit coordinator kyte_lab "$pkg" 0 "$pkg/bin/kytestore_coordinator" serve "--listen=$ip" --port=9700 "--cluster-id=$cluster"
+        retry 90 schema "$pkg/bin/kytestore_metaserver" schema apply "--coordinator-endpoints=$ip:9700" >>schema.log 2>&1
+        unit ms kyte_lab "$pkg" 0 "$pkg/bin/kytestore_metaserver" serve "--listen=$ip" --port=9800 "--coordinator-endpoints=$ip:9700" --unit-capacity-bytes=67108864
         ;;
     storage)
         ip=$1 control=$2 image_gib=$4 io_depth=$5
@@ -181,7 +181,7 @@ format=()
 if mv $mount_dir/initial-format $mount_dir/consumed 2>/dev/null; then format=(--format-spdk); fi
 exec "$pkg/bin/kytestore_chunkserver" 19000 --listen-address=$ip --advertise-address=$ip --admin-port=19001 \
  --disk-data-dir=$mount_dir/data --disk-meta-dir=$mount_dir/meta --node-config-dir=$mount_dir/node \
- --rootserver-endpoints=$control:9700 --read-mib-per-second=0 --write-mib-per-second=0 \
+ --coordinator-endpoints=$control:9700 --read-mib-per-second=0 --write-mib-per-second=0 \
  --memory-limit-mib=$managed_mib --deployment-memory-mib=$envelope_mib --rss-headroom-mib=$((envelope_mib-managed_mib)) --fiber-stack-kib=1024 --io-depth=$io_depth --spdk-aio-interrupts=$aio_interrupts \
  --metrics-sample-every=64 --max-inflight=128 "\${format[@]}"
 EOF
@@ -189,12 +189,12 @@ EOF
         unit cs root "$mount_dir" "$envelope_mib" "$work/cs-start"
         ;;
     ready)
-        rs=$1 ready_seconds=$2
+        coordinator=$1 ready_seconds=$2
         shift 2
         [[ $ready_seconds =~ ^[1-9][0-9]*$ ]]
         ready() {
-            admin_tool topology --rs "$rs" >topology.log || return 1
-            grep -Fqx "ms=${rs%:*}:9800" topology.log || return 1
+            admin_tool topology --coordinator "$coordinator" >topology.log || return 1
+            grep -Fqx "ms=${coordinator%:*}:9800" topology.log || return 1
             [[ $(awk '$1 ~ /^disk=/ && / placement=1( |$)/ {print $2}' topology.log | sort -u | wc -l) -eq $# ]] || return 1
             for ip in "$@"; do grep -F "cs=$ip:19000 " topology.log | grep -q ' placement=1' || return 1; done
         }
@@ -227,7 +227,7 @@ EOF
         ;;
     sample-result) cat telemetry.json ;;
     diagnostics)
-        for name in rs ms cs; do journalctl -u "kyte-lab-$name" -n 5 --no-pager -o cat; done | tail -c 2200
+        for name in coordinator ms cs; do journalctl -u "kyte-lab-$name" -n 5 --no-pager -o cat; done | tail -c 2200
         ;;
     *) exit 2 ;;
 esac

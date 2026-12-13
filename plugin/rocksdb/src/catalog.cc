@@ -61,7 +61,7 @@ IOStatus Catalog::Connect(const Connection& c, bool create_missing_namespace) {
   if (c.namespace_name.size() > KYTESTORE_NAMESPACE_NAME_MAX || c.namespace_name.find('\0') != std::string::npos)
     return IOStatus::InvalidArgument("invalid namespace name");
   kytestore::SdkOptions options;
-  options.rootserver_endpoints = c.endpoints;
+  options.coordinator_endpoints = c.endpoints;
   auto s = ToIO(sdk_.Initialize(options), "initialize SDK");
   return s.ok() ? OpenNamespace(c.namespace_name, create_missing_namespace) : s;
 }

@@ -71,7 +71,7 @@ func TestDiagnosticRouteAndProxyAgree(t *testing.T) {
 	}
 	install()
 	check(200, "")
-	c.withdraw("RS unavailable")
+	c.withdraw("Coordinator unavailable")
 	check(503, "directory unconfirmed")
 	install()
 	check(200, "")

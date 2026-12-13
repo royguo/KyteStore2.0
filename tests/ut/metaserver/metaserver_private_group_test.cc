@@ -82,7 +82,7 @@ static void DiskReuseGrantReplay() {
   assert(f.a->CreateSession(f.Mut(), "owner", session).ok());
   const auto request = f.Mut();
   std::array<GroupPlacement, 16> expected;
-  const PlacementPolicy policy(f.root.disks);
+  const PlacementPolicy policy(f.coordinator.disks);
   assert(policy.SelectWindow(3, id, request.operation_id, expected, {.reuse_disks = true}).ok());
   auto verify = [&](const Decision<WriteView>& decision) {
     const auto& grant = std::get<WriteView>(decision).grant;
@@ -98,7 +98,7 @@ static void DiskReuseGrantReplay() {
   verify(open);
   // The peer has a different placement setting and directory. The committed decision owns all targets.
   f.options.grant_placement.reuse_disks = false;
-  f.root.disks.front().accepts_new_groups = false;
+  f.coordinator.disks.front().accepts_new_groups = false;
   f.Restart();
   assert(f.b->OpenWrite(request, id, session.session_id, open).ok());
   verify(open);
@@ -306,7 +306,7 @@ static void LargeHintReservesNumbersAcrossFailover() {
 static void OpenWithoutSparePlacement() {
   Fixture f;
   auto id = f.SeedSealedGroup("private-no-spares");
-  auto disks = std::move(f.root.disks);
+  auto disks = std::move(f.coordinator.disks);
   f.options.writer_group_window = 4;
   f.Restart();
   SessionLease lease;
@@ -319,7 +319,7 @@ static void OpenWithoutSparePlacement() {
   w.unpublished.emplace();
   GroupGrant next;
   assert(f.a->RefillGroups(f.Mut(), w, {}, next).code == KYTESTORE_UNAVAILABLE);
-  f.root.disks = std::move(disks);
+  f.coordinator.disks = std::move(disks);
   f.Restart();
   assert(f.b->RefillGroups(f.Mut(), w, {}, next).ok() && !next.groups.empty());
 }
@@ -354,7 +354,7 @@ static void PrivateTakeover() {
   const auto& lost = grants[1].plan.replicas.back();
   f.chunks.offline_disks.insert(lost.target.disk_id);
   f.store.now += f.options.session_lease_us + 1;
-  auto targets = std::move(f.root.disks);
+  auto targets = std::move(f.coordinator.disks);
   f.Restart();
   SessionLease successor;
   assert(f.b->CreateSession(f.Mut(), "next", successor).ok());
@@ -362,7 +362,7 @@ static void PrivateTakeover() {
   BlobReadMap recovering;
   assert(f.a->OpenRead(f.call, id, recovering).ok() && recovering.Valid(id));
   assert(recovering.info.eof == 2 && recovering.info.map_version > old_map_version);
-  f.root.disks = std::move(targets);
+  f.coordinator.disks = std::move(targets);
   bool closed = false;
   for (unsigned round = 0; round < 100 && !closed; ++round) {
     f.Pump();

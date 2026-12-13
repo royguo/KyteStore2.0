@@ -70,7 +70,7 @@ func (v *inventoryView) expire(at time.Time) {
 }
 
 // An expired local deadline withdraws the route immediately. Only a complete
-// RS observation can confirm the expiry. A saved directory supplies no health.
+// Coordinator observation can confirm the expiry. A saved directory supplies no health.
 func measure(t Target, sample Sample, live bool, now, observed time.Time, maxAge time.Duration) totals {
 	s := totals{Registered: 1}
 	if t.Policy == "offline" {
@@ -110,7 +110,7 @@ func measure(t Target, sample Sample, live bool, now, observed time.Time, maxAge
 func (c *Console) buildView(cat Catalog, samples map[string]Sample, live bool, now time.Time) *inventoryView {
 	v := &inventoryView{
 		cat: cat, samples: samples, live: c.confirmed(cat, live, now), at: now,
-		totals: map[string]totals{"cs": {}, "ms": {}, "rs": {}}, byRole: make(map[string][]int), byNode: make(map[string]*nodeSummary),
+		totals: map[string]totals{"cs": {}, "ms": {}, "coordinator": {}}, byRole: make(map[string][]int), byNode: make(map[string]*nodeSummary),
 	}
 	age := c.freshnessWindow()
 	if v.live {
@@ -385,10 +385,10 @@ func (c *Console) summary(w http.ResponseWriter, r *http.Request) {
 	problem, performance, failed := c.problem, c.performance, c.promFailed
 	c.mu.RUnlock()
 	if !v.live && problem == "" {
-		problem = "Waiting for a current RootServer directory"
+		problem = "Waiting for a current Coordinator directory"
 	}
 	cs := v.totals["cs"]
-	counts := map[string]int{"nodes": len(v.nodes), "cs": cs.Registered, "rs": v.totals["rs"].Registered, "ms": v.totals["ms"].Registered,
+	counts := map[string]int{"nodes": len(v.nodes), "cs": cs.Registered, "coordinator": v.totals["coordinator"].Registered, "ms": v.totals["ms"].Registered,
 		"live_disks": cs.Live, "sampled_disks": cs.Sampled, "affected_nodes": v.affected}
 	var route *routeStatus
 	if key := q.Get("process"); key != "" && f.mode == "summary" {

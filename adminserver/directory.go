@@ -13,18 +13,19 @@ import (
 )
 
 const wire = "KRS9"
+const coordinatorWireRole = "rs"
 const frameSize = 384
 const pageLimit = 128
 
 type Target struct {
-	Role    string    `json:"role"`             // rs, ms or cs.
+	Role    string    `json:"role"`             // Inventory role code before publication, public role name in the console.
 	Node    string    `json:"node,omitempty"`   // Persistent CS node identity.
 	Disk    string    `json:"disk,omitempty"`   // Persistent physical disk identity.
 	RDMA    string    `json:"rdma,omitempty"`   // Optional native RDMA data endpoint of a disk.
 	RPC     string    `json:"rpc,omitempty"`    // Advertised business endpoint.
 	Route   string    `json:"route,omitempty"`  // Dashboard IPv4:port/boot-id, scoped to this lease.
 	Expires time.Time `json:"expires"`          // Conservative local expiry from the start of the page request.
-	Seen    time.Time `json:"seen"`             // Time of the accepted heartbeat according to the RS database.
+	Seen    time.Time `json:"seen"`             // Time of the accepted heartbeat according to the Coordinator database.
 	Policy  string    `json:"policy,omitempty"` // Durable disk access policy.
 	Accepts bool      `json:"accepts"`          // Disk-reported readiness for new placement.
 }
@@ -51,11 +52,11 @@ func readFrame(r io.Reader) ([]string, error) {
 	}
 	end := bytes.IndexByte(frame[:], 0)
 	if end < 0 || len(bytes.Trim(frame[end:], "\x00")) != 0 {
-		return nil, errors.New("invalid RS frame padding")
+		return nil, errors.New("invalid Coordinator frame padding")
 	}
 	f := strings.Split(string(frame[:end]), "\t")
 	if len(f) < 2 || f[0] != wire {
-		return nil, errors.New("unsupported RS inventory protocol")
+		return nil, errors.New("unsupported Coordinator inventory protocol")
 	}
 	return f, nil
 }
@@ -73,7 +74,7 @@ func readPage(ctx context.Context, seed, clusterID, role, after string, port uin
 	line := fmt.Sprintf("%s\tINVENTORY\t%s\t%s\t%d\t%d\t%s", wire, role, after, port, pageLimit, clusterID)
 	var frame [frameSize]byte
 	if len(line) >= len(frame) {
-		return nil, "", errors.New("RS cursor exceeds frame")
+		return nil, "", errors.New("Coordinator cursor exceeds frame")
 	}
 	copy(frame[:], line)
 	if _, e = io.Copy(conn, bytes.NewReader(frame[:])); e != nil {
@@ -84,10 +85,10 @@ func readPage(ctx context.Context, seed, clusterID, role, after string, port uin
 		return nil, "", e
 	}
 	if len(f) != 6 || f[1] != "INVENTORY_REPLY" {
-		return nil, "", errors.New("invalid RS inventory reply")
+		return nil, "", errors.New("invalid Coordinator inventory reply")
 	}
 	if f[2] != "0" {
-		return nil, "", fmt.Errorf("RootServer status %s: %s", f[2], f[5])
+		return nil, "", fmt.Errorf("Coordinator status %s: %s", f[2], f[5])
 	}
 	replyClusterID, e := strconv.ParseUint(f[3], 10, 64)
 	n, en := strconv.Atoi(f[4])
@@ -152,7 +153,7 @@ func discover(ctx context.Context, seed, clusterID string) (Catalog, error) {
 	}
 	c := Catalog{Targets: []Target{}}
 	seen := map[string]bool{}
-	for _, role := range []string{"rs", "ms", "cs"} {
+	for _, role := range []string{coordinatorWireRole, "ms", "cs"} {
 		after := ""
 		var port uint16
 		for {

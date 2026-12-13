@@ -64,7 +64,7 @@ class Database {
   std::string prefix_;          // Versioned component and cluster key prefix.
   std::string marker_;          // Schema version key inside this component's prefix.
   std::string schema_version_;  // Expected marker value for this role.
-  std::string clock_;           // Committed lease clock, shared by RS and MS using this cluster scope.
+  std::string clock_;           // Committed lease clock, shared by Coordinator and MS using this cluster scope.
   uint64_t timeout_us_;         // Maximum native operation duration in microseconds.
   std::mutex mutex_;
   std::condition_variable wake_;

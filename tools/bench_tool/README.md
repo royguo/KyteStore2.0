@@ -6,17 +6,17 @@ Run from an unpacked KyteStore package, or build the four named CMake targets an
 | --- | --- |
 | `chunk_bench local` | Starts the single-disk data path against an **empty** scratch directory on a direct-I/O filesystem. Exercises SPDK AIO, queue depth and owner CPU. Uses the adjacent `chunkserver_bench` driver. |
 | `chunk_bench append\|pread` | Direct C client to one running CS. Each worker creates its own numeric Chunk starting at `--first-id`. A collision fails. Cleanup only targets acknowledged local UIDs. |
-| `rs_bench discover\|disks\|resolve\|heartbeat` | Native RPC to one or more RS seeds. Resolve requires the observed node and disk IDs. Heartbeat requires `--test-endpoint IP:FIRST_PORT` on a **disposable RS**. It registers one synthetic ineligible disk per worker. The short leases expire and their normal registration history remains. |
+| `coordinator_bench discover\|disks\|resolve\|heartbeat` | Native RPC to one or more Coordinator seeds. Resolve requires the observed node and disk IDs. Heartbeat requires `--test-endpoint IP:FIRST_PORT` on a **disposable Coordinator**. It registers one synthetic ineligible disk per worker. The short leases expire and their normal registration history remains. |
 | `ms_bench create\|lookup\|stat` | Public SDK catalog RPC through discovered MS endpoints. Uses fresh names and cleans up acknowledged objects. |
-| `ms_bench groups` | Isolated Group preparation/publication and optional Seal drain, using two service instances inside one process, real PostgreSQL and scripted RS/CS. Set `KYTE_PG_HOST`, `KYTE_PG_PORT`, `KYTE_PG_USER`, `KYTE_PG_DATABASE` for a disposable empty database. The driver applies the MS schema. |
+| `ms_bench groups` | Isolated Group preparation/publication and optional Seal drain, using two service instances inside one process, real PostgreSQL and scripted Coordinator/CS. Set `KYTE_PG_HOST`, `KYTE_PG_PORT`, `KYTE_PG_USER`, `KYTE_PG_DATABASE` for a disposable empty database. The driver applies the MS schema. |
 | `blob_bench append\|pread` | End-to-end public SDK over a running cluster, one fresh Blob per worker. Accepts replica count or EC data/parity and logical stripe size in bytes. EC_AW Append uses full stripes. |
 
 ```sh
 p=output/release/server
 mkdir -p /data00/kyte-calibration-empty
 "$p/tools/bench_tool/chunk_bench" local --directory /data00/kyte-calibration-empty --threads 4 --io-depth 32 --iterations 64 --bytes 65536
-export KYTE_ROOTSERVER_ENDPOINTS=10.0.0.1:17000
-"$p/tools/bench_tool/rs_bench" discover --workers 16 --operations 1000
+export KYTE_COORDINATOR_ENDPOINTS=10.0.0.1:17000
+"$p/tools/bench_tool/coordinator_bench" discover --workers 16 --operations 1000
 "$p/tools/bench_tool/ms_bench" create --workers 16 --operations 100
 "$p/tools/bench_tool/ms_bench" groups uaw4_2 8 32 --drain-seals
 "$p/tools/bench_tool/chunk_bench" append --endpoint 10.0.0.2:19000 --first-id 9000000000 --bytes 4096 --workers 4 --operations 128
@@ -31,7 +31,7 @@ The complete package also installs the specialized native benchmarks built for i
 
 ### Single-SDK Blob creation throughput
 
-Start one RS and one MS. Initialize one public SDK with the RS address. The SDK sends Create calls directly to its discovered MS. Count successful `CreateBlob` acknowledgements per wall-clock second. Sweep **32, 64 and 128 concurrent callers** on that same SDK. Record the MS RPC worker count separately. Use three short runs per point, then confirm the best operating point with at least 262,144 calls per name distribution. Report sustained throughput, sample size, failure counts and P99. A capacity run requires every requested new name to succeed.
+Start one Coordinator and one MS. Initialize one public SDK with the Coordinator address. The SDK sends Create calls directly to its discovered MS. Count successful `CreateBlob` acknowledgements per wall-clock second. Sweep **32, 64 and 128 concurrent callers** on that same SDK. Record the MS RPC worker count separately. Use three short runs per point, then confirm the best operating point with at least 262,144 calls per name distribution. Report sustained throughput, sample size, failure counts and P99. A capacity run requires every requested new name to succeed.
 
 ```sh
 # Use a fresh prefix for each invocation on a disposable catalog.
@@ -47,7 +47,7 @@ Use the source-tree writer fixture to distinguish EC fan-out, target-disk queuei
 
 ```sh
 cmake --build build --target sdk_writer_bench sdk_writer_mock_cs append_dispatch_probe \
-    kytestore_rootserver kytestore_metaserver kytestore_chunkserver
+    kytestore_coordinator kytestore_metaserver kytestore_chunkserver
 python3 tools/bench_tool/sdk_writers_postgres.py --build build --output /tmp/writers.csv \
     --writers 8 --waves 1 --total-mib 256 --rounds 3 --append-kib 512 --io-threads 2 \
     --lanes 2 --max-inflight-rpcs 256 --trace-dir /tmp/append-traces --verify-data ends
@@ -55,7 +55,7 @@ python3 tools/bench_tool/analyze_append_dispatch.py /tmp/append-traces/r1-w8.csv
     --groups 512 --slots 6 --lanes 2 --depth 256 --skip-first-bytes 2097152
 ```
 
-- The fixture needs local PostgreSQL server and client tools. It starts independent RS, MS and eight CS processes. Use fresh output paths. Set `TMPDIR` on the filesystem under test.
+- The fixture needs local PostgreSQL server and client tools. It starts independent Coordinator, MS and eight CS processes. Use fresh output paths. Set `TMPDIR` on the filesystem under test.
 - The volatile CS retains witnesses at both ends of each Chunk. Add `--spdk-aio-disk-mib 3072 --verify-data all` to check every published byte on real SPDK AIO. Positional verification holds the expected input in application memory and runs after timing.
 - For each aligned 512 KiB 4+2 Append, six 128 KiB unit writes must return valid receipts. The analyzer rejects incomplete or duplicate traces. It validates cold stripes before excluding them from timing. Each stage on the critical path follows the last unit to return. Send spread measures the interval between the first and last local TCP send completions.
 - Disk occupancy counts physical lanes assigned to requests. Global waiting measures a dispatcher's permit waits that started at the limit. Both durations are intersected with each unit's queue residence. Time from a completed local send to the response header includes CS execution, transport and client rescheduling. Use CS stage metrics to inspect this interval.

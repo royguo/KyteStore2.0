@@ -25,7 +25,7 @@ class Arguments {
   }
   void Only(std::initializer_list<std::string_view> keys) const {
     for (const auto& [key, value] : values_) {
-      if (key == "--rs" || std::find(keys.begin(), keys.end(), key) != keys.end()) continue;
+      if (key == "--coordinator" || std::find(keys.begin(), keys.end(), key) != keys.end()) continue;
       throw std::invalid_argument("unexpected option " + std::string(key));
     }
   }
@@ -38,11 +38,11 @@ class Arguments {
     if (value.empty()) throw std::invalid_argument("missing " + std::string(key));
     return value;
   }
-  std::string_view Roots() const {
-    auto fallback = std::getenv("KYTE_ROOTSERVER_ENDPOINTS");
-    auto roots = Get("--rs", fallback ? fallback : "");
-    if (roots.empty()) throw std::invalid_argument("set --rs or KYTE_ROOTSERVER_ENDPOINTS");
-    return roots;
+  std::string_view Coordinators() const {
+    auto fallback = std::getenv("KYTE_COORDINATOR_ENDPOINTS");
+    auto coordinators = Get("--coordinator", fallback ? fallback : "");
+    if (coordinators.empty()) throw std::invalid_argument("set --coordinator or KYTE_COORDINATOR_ENDPOINTS");
+    return coordinators;
   }
   template <class T>
   T Number(std::string_view key, T fallback) const {

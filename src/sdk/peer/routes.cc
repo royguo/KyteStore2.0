@@ -6,14 +6,14 @@
 namespace kytestore::blob::peer {
 Status Runtime::LoadRoutes(const Deadline& d) {
   if (d.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
-  kyte::root::topology::Request request{};
-  request.op = kyte::root::topology::Op::List;
+  kyte::coordinator::topology::Request request{};
+  request.op = kyte::coordinator::topology::Op::List;
   request.ns = scope_.namespace_id;
   request.shards = scope_.shard_count;
   request.group = scope_.group;
-  kyte::root::topology::Reply reply;
+  kyte::coordinator::topology::Reply reply;
   const auto start = SystemUtil::MonotonicMillis();
-  auto s = client_.runtime->directory.Roots().PluginTopology(request, reply, d.Remaining());
+  auto s = client_.runtime->directory.Coordinators().PluginTopology(request, reply, d.Remaining());
   if (!s.ok()) return {static_cast<kytestore_status_t>(s.code), static_cast<kytestore_status_t>(s.cause)};
   auto next = std::make_shared<TopologySnapshot>();
   next->members_ = std::move(reply.members);

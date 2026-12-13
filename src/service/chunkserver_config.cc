@@ -18,7 +18,7 @@ namespace kyte::v2::local {
 enum class ChunkServerConfigLoader::Key {
   NodeConfigDir,
   AdvertiseAddress,
-  RootEndpoints,
+  CoordinatorEndpoints,
   Heartbeat,
   RepairWindow,
   RepairRate,
@@ -171,7 +171,7 @@ std::span<const ChunkServerConfigLoader::Option> ChunkServerConfigLoader::Option
                                        {Key::MetricsCa, "metrics-ca-file"},
                                        {Key::MetricsTimeout, "metrics-timeout-ms"},
                                        {Key::MetricsSample, "metrics-sample-every"},
-                                       {Key::RootEndpoints, "rootserver-endpoints"},
+                                       {Key::CoordinatorEndpoints, "coordinator-endpoints"},
                                        {Key::NodeConfigDir, "node-config-dir"},
                                        {Key::AdvertiseAddress, "advertise-address"},
                                        {Key::Heartbeat, "heartbeat-interval-seconds"}};
@@ -197,7 +197,8 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
     }
     return {Code::kInvalidArgument, "io-engine must be auto, spdk-aio, spdk-uring or photon-uring"};
   }
-  if (key == Key::RootEndpoints) return root::MembershipPolicy::ParseEndpoints(text, c.membership.rootserver_endpoints);
+  if (key == Key::CoordinatorEndpoints)
+    return coordinator::MembershipPolicy::ParseEndpoints(text, c.membership.coordinator_endpoints);
   using kytestore::SystemUtil;
   if (key == Key::RdmaMaxSge || key == Key::RdmaDirectDepth) {
     uint64_t value = 0;
@@ -542,6 +543,9 @@ Result ChunkServerConfigLoader::Parse(std::span<const std::string_view> args, Ch
       c.origins[option.name] = origin;
     }
   }
+  // Without seeds a disk serves standalone. Reject an obsolete cluster setting before mounting it.
+  if (c.membership.coordinator_endpoints.empty() && !environment("KYTE_ROOTSERVER_ENDPOINTS").value_or("").empty())
+    return {Code::kInvalidArgument, "replace KYTE_ROOTSERVER_ENDPOINTS with KYTE_COORDINATOR_ENDPOINTS"};
   if (environment("KYTE_BACKEND") || environment("KYTE_NAMESPACE") || environment("KYTE_META_DIR"))
     return {Code::kInvalidArgument, "use KYTE_DISK_DATA_DIR and KYTE_DISK_META_DIR for disk storage"};
   auto result = Validate(c);
@@ -792,9 +796,9 @@ std::string_view ChunkServerConfigLoader::BackendName(const ChunkServerConfig& c
 std::string ChunkServerConfigLoader::Value(const ChunkServerConfig& c, Key k) {
   const auto number = [](uint64_t n) { return std::to_string(n); };
   switch (k) {
-    case Key::RootEndpoints: {
+    case Key::CoordinatorEndpoints: {
       std::string value;
-      for (const auto& e : c.membership.rootserver_endpoints) {
+      for (const auto& e : c.membership.coordinator_endpoints) {
         if (!value.empty()) value += ',';
         value += e.ip + ':' + std::to_string(e.port);
       }

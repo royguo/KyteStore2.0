@@ -47,7 +47,7 @@ class Peers final : public DiskContract {
 
   void Trial(uint64_t seed) {
     Sdk sdk;
-    auto addr = "127.0.0.1:" + std::to_string(root_.port());
+    auto addr = "127.0.0.1:" + std::to_string(coordinator_.port());
     if (fault_ == Fault::SlowDisk) {
       SlowDiskTrial(addr, 2);
       SlowDiskTrial(addr, 1);

@@ -1,4 +1,4 @@
-# PostgreSQL catalog projection for the installed RootServer and MetaServer schema.
+# PostgreSQL catalog projection for the installed Coordinator and MetaServer schema.
 # C rows are columns in ordinal order. I rows are indexes. Boolean cells use the driver text representation.
 kyte_schema_versions|C|component|bytea|1||octet_length(component) <= 64|1|
 kyte_schema_versions|C|version|bigint|1||version >= 0 AND version <= '4294967295'::bigint|1|

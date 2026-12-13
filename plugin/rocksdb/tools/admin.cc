@@ -9,7 +9,7 @@ int main(int argc, char** argv) {
   const int first = kytestore_rocksdb::ReadNamespaceArgs(argc, argv, connection);
   if (first < 0 || argc - first < 3) {
     std::cerr << "Usage: kyte-rocksdb-admin [--namespace-id ID [--namespace-name NAME]] "
-                 "RS_SEEDS DB_DIRECTORY owners|collect|release-fenced|inspect [ARGS]\n";
+                 "COORDINATOR_SEEDS DB_DIRECTORY owners|collect|release-fenced|inspect [ARGS]\n";
     return 2;
   }
   connection.endpoints = argv[first];

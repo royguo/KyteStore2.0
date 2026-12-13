@@ -358,7 +358,7 @@ void Scenario::Trial(unsigned trial) {
   CheckRead(id, bytes);
 
   const auto& original_slot = original.replicas.front();
-  const auto disk = f_.root.SessionFor(original_slot.target);
+  const auto disk = f_.coordinator.SessionFor(original_slot.target);
   Run("disk heartbeat", [&](Service& ms) { return ms.Heartbeat(f_.call, disk); });
   InventoryCursor cursor;
   bool observed = false;
@@ -580,8 +580,8 @@ int Run(int argc, char** argv) {
                                        {"ms.store.after_commit", ppm, 0, UINT64_MAX, client::Code::kOutcomeUnknown},
                                        {"ms.ids.before_commit", ppm, 0, UINT64_MAX, client::Code::kUnavailable},
                                        {"ms.ids.after_commit", ppm, 0, UINT64_MAX, client::Code::kOutcomeUnknown},
-                                       {"ms.rs.resolve", ppm, 0, UINT64_MAX, client::Code::kUnavailable},
-                                       {"ms.rs.list", ppm, 0, UINT64_MAX, client::Code::kDeadlineExceeded},
+                                       {"ms.coordinator.resolve", ppm, 0, UINT64_MAX, client::Code::kUnavailable},
+                                       {"ms.coordinator.list", ppm, 0, UINT64_MAX, client::Code::kDeadlineExceeded},
                                        {"ms.cs.inspect", ppm, 0, UINT64_MAX, client::Code::kIoTimeout},
                                        {"ms.cs.inventory", ppm, 0, UINT64_MAX, client::Code::kUnavailable},
                                        {"ms.cs.apply", ppm, 0, UINT64_MAX, client::Code::kIoError},

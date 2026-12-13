@@ -29,8 +29,8 @@ kytestore_blob_status_t kytestore_blob_client_init_from_file(kytestore_blob_stri
       {"connections-per-disk", &io.connections_per_disk},
       {"max-ec-append-batch-bytes", &io.max_ec_append_batch_bytes}};
   for (const auto& [key, value] : file) {
-    if (key == "rootserver-endpoints") {
-      options.rootserver_endpoints = {value.data(), value.size()};
+    if (key == "coordinator-endpoints") {
+      options.coordinator_endpoints = {value.data(), value.size()};
     } else if (key == "transport-protocol") {
       if (value == "RDMA")
         transport_protocol = KYTESTORE_TRANSPORT_RDMA;

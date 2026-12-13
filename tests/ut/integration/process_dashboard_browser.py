@@ -3,7 +3,7 @@
 from playwright.sync_api import expect, sync_playwright
 
 
-def verify_browser(executable, root, meta, disk, history):
+def verify_browser(executable, coordinator_process, meta, disk, history):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=executable)
         page = browser.new_page(viewport={"width": 1280, "height": 800})
@@ -67,7 +67,7 @@ def verify_browser(executable, root, meta, disk, history):
         expect(page.locator("#overview meter")).to_be_visible()
 
         history.write_text("".join(f"entry {i}\n" for i in range(250)))
-        visit(root, "RootServer", "logs")
+        visit(coordinator_process, "Coordinator", "logs")
         expect(page.locator("#log")).to_contain_text("entry 249")
         page.locator("#older").click()
         expect(page.locator("#log")).to_contain_text("entry 149")

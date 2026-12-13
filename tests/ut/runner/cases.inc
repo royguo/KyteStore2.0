@@ -25,10 +25,10 @@ UT_BASIC_CASE(sql_task_response, Basic)
 UT_BASIC_CASE(sql_transaction_fault, Basic)
 UT_BASIC_CASE(schema_response, Basic)
 UT_BASIC_CASE(postgres_commit_fault, Basic)
-UT_BASIC_CASE(root_membership_fault, Basic)
+UT_BASIC_CASE(coordinator_membership_fault, Basic)
 UT_BASIC_CASE(inventory_store, Basic)
 #endif
-UT_BASIC_CASE(root_wire, Basic)
+UT_BASIC_CASE(coordinator_wire, Basic)
 UT_BASIC_CASE(resource_topology, Basic)
 UT_BASIC_CASE(inventory_page_fault, Basic)
 UT_BASIC_CASE(directory_host, Basic)
@@ -46,7 +46,7 @@ UT_ACCEPTANCE_CASE(blob_cluster, Basic, false)
 #endif
 #endif
 #ifdef KYTE_TEST_POSTGRES_INTEGRATION
-UT_ACCEPTANCE_CASE(rootserver_process, Basic, false)
+UT_ACCEPTANCE_CASE(coordinator_process, Basic, false)
 UT_CASE(postgres_metastore, Basic)
 UT_CASE(postgres_metastore_driver, Helper)
 #ifdef KYTE_HAS_SPDK

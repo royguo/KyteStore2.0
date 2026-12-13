@@ -15,7 +15,7 @@ using kyte::meta::ReadSlice;
 
 struct BlobDiskConnection : client::PooledChunkClient {
   memory::InstanceBudget::Lease charge;    // SDK memory reservation retained with this disk connection.
-  kytestore_resolver_config_t resolver{};  // RootServer resolver configuration used on reconnect.
+  kytestore_resolver_config_t resolver{};  // Coordinator resolver configuration used on reconnect.
   BlobRpcSlots notification_sends{1,
                                   {}};  // Serialize one-way packets to this disk within the SDK's bounded job budget.
   ~BlobDiskConnection() { Close(); }
@@ -165,7 +165,7 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
   if (!started.ok()) return started;
   auto client = std::make_shared<BlobDiskConnection>();
   client->charge = memory::InstanceBudget::Lease(memory_);
-  client->resolver = {directory_.RootSeeds(), blob.high};
+  client->resolver = {directory_.CoordinatorSeeds(), blob.high};
   opts.resolve_context = &client->resolver;
   opts.resolve_target = kytestore_client_resolve_disk;
   // Disk routing state and its dispatcher live in the SDK cache. Data stream stacks are reported separately.
@@ -188,7 +188,7 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
 }
 
 #ifdef KYTE_ENABLE_RDMA
-Status BlobConnections::ProbeDisk(const kyte::root::LiveDisk& disk, kytestore_rdma_qp_info_t& qp) {
+Status BlobConnections::ProbeDisk(const kyte::coordinator::LiveDisk& disk, kytestore_rdma_qp_info_t& qp) {
   const ChunkServerTarget target{disk.node_id, disk.disk_id};
   memory::InstanceBudget::Lease charge(memory_);
   if (!charge.TryGrow(Entry::Reservation(target)))
@@ -202,7 +202,8 @@ Status BlobConnections::ProbeDisk(const kyte::root::LiveDisk& disk, kytestore_rd
   }
   // The initial bind borrows this deadline. Subsequent I/O on the retained client uses its normal timeout.
   BlobDeadline attempt(BlobDeadline::Current().Capped(timeout_us_));
-  auto result = Connect(target, disk.endpoint, {directory_.Roots().cluster_id(), 0}, replacement->client, nullptr, &qp);
+  auto result =
+      Connect(target, disk.endpoint, {directory_.Coordinators().cluster_id(), 0}, replacement->client, nullptr, &qp);
   if (!result.ok()) return result;
   replacement->connecting = false;
   {
@@ -220,13 +221,13 @@ Status BlobConnections::ProbeAndSetParams(kytestore_rdma_qp_info_t* applied) {
   if (transport_protocol_ != TransportProtocol::kRDMA) return {KYTESTORE_INVALID_ARGUMENT, "RDMA probe requires RDMA"};
   const auto deadline = BlobDeadline::Current().Capped(directory_.TimeoutUs());
   BlobDeadline scope(deadline);
-  const auto& roots = directory_.Roots();
-  kyte::root::DiskPage page;
+  const auto& coordinators = directory_.Coordinators();
+  kyte::coordinator::DiskPage page;
   Status last{KYTESTORE_UNAVAILABLE, "no reachable live RDMA disk"};
   for (;;) {
     if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "RDMA probe deadline"};
-    std::vector<kyte::root::LiveDisk> disks;
-    auto listed = BlobControlExecutor::Call([&] { return roots.ListDisks(page, disks, deadline.Remaining()); });
+    std::vector<kyte::coordinator::LiveDisk> disks;
+    auto listed = BlobControlExecutor::Call([&] { return coordinators.ListDisks(page, disks, deadline.Remaining()); });
     if (!listed.ok())
       return {static_cast<kytestore_status_t>(listed.code), std::move(listed.message),
               static_cast<kytestore_status_t>(listed.cause)};
@@ -234,7 +235,7 @@ Status BlobConnections::ProbeAndSetParams(kytestore_rdma_qp_info_t* applied) {
       if (disk.disk_id <= page.after_disk_id) return {KYTESTORE_PROTOCOL_ERROR, "invalid RDMA disk directory cursor"};
       page.after_disk_id = disk.disk_id;
       if (!disk.endpoint.rdma_port || !disk.session || !disk.remaining_lease_us ||
-          disk.access == kyte::root::DiskAccess::Offline)
+          disk.access == kyte::coordinator::DiskAccess::Offline)
         continue;
       if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "RDMA probe deadline"};
       kytestore_rdma_qp_info_t qp{};
@@ -395,7 +396,7 @@ Status BlobConnections::ReadRemote(BlobId blob, const ReadSlice::Unit& source, u
       }
     }
     // A disconnected read can be replayed safely. Local queue deadlines and
-    // a failed RS lookup do not provide disk-health evidence.
+    // a failed Coordinator lookup do not provide disk-health evidence.
     if (status.code == KYTESTORE_OUTCOME_UNKNOWN) {
       const auto cause = status.cause_code;
       status.code = cause == KYTESTORE_IO_ERROR || cause == KYTESTORE_CLOSED || cause == KYTESTORE_OK ||

@@ -16,7 +16,7 @@ def run_module(args):
         raise ValueError("module chaos requires KYTE_ENABLE_FAULT_INJECTION=ON")
     meta = args.suite == "metaserver"
     binary = build / (args.suite + "_chaos_driver")
-    manifest = {"suite": args.suite, "backend": "transactional memory store and mock RS/CS" if meta else "SDK and scripted wire peers",
+    manifest = {"suite": args.suite, "backend": "transactional memory store and mock Coordinator/CS" if meta else "SDK and scripted wire peers",
                 "seed": args.seed, "trials_per_round": args.trials,
                 "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "runs": []}
     manifest["passed"] = False
@@ -79,7 +79,7 @@ def main():
         module.add_argument("--require-fault-coverage", action="store_true", help="require every module fault site to fire")
         if suite == "metaserver":
             module.add_argument("--fault-ppm", type=int, default=50000, help="fault probability per call, in millionths")
-    for suite in ("rootserver", "cluster"):
+    for suite in ("coordinator", "cluster"):
         suites.add_parser(suite, help=f"run {suite} --help for process and database options")
     chunk = suites.add_parser("chunkserver", parents=[common])
     chunk.add_argument("--backend", choices=("spdk-aio", "file"), default="spdk-aio")
@@ -185,8 +185,8 @@ if __name__ == "__main__":
         del sys.argv[1]
         from cluster_chaos import main as cluster_main
         raise SystemExit(cluster_main())
-    if sys.argv[1:2] == ["rootserver"]:
+    if sys.argv[1:2] == ["coordinator"]:
         del sys.argv[1]
-        from rootserver_chaos import main as rootserver_main
-        raise SystemExit(rootserver_main())
+        from coordinator_chaos import main as coordinator_main
+        raise SystemExit(coordinator_main())
     raise SystemExit(main())

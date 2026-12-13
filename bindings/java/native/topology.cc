@@ -57,7 +57,7 @@ JNIEXPORT void JNICALL Java_io_kytestore_Native_join(JNIEnv* env, jclass, jlong 
   if (!placement || !LoadTicket(env, incarnation, fields, ticket)) return;
   auto status = kytestore_blob_topology_join(Client(client), Scope(ns, name, shards), ipv4, port, read_only, ttl,
                                              placement.Native(capabilities), &ticket);
-  // RS may have accepted a join whose reply was lost. Keep the nonce on failure for an idempotent retry.
+  // Coordinator may have accepted a join whose reply was lost. Keep the nonce on failure for an idempotent retry.
   env->SetByteArrayRegion(incarnation, 0, sizeof(ticket.incarnation) - 1,
                           reinterpret_cast<const jbyte*>(ticket.incarnation));
   if (!env->ExceptionCheck() && Check(env, status)) StoreTicket(env, fields, ticket);

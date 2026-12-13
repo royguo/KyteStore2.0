@@ -1,6 +1,6 @@
 # KyteStore documentation
 
-RootServer keeps the service and disk directory. MetaServer manages Blob names, writer leases and Chunk Group mappings. An SDK with a cached mapping reads or appends directly to ChunkServers. [Architecture diagram](../README.md#architecture)
+Coordinator keeps the service and disk directory. MetaServer manages Blob names, writer leases and Chunk Group mappings. An SDK with a cached mapping reads or appends directly to ChunkServers. [Architecture diagram](../README.md#architecture)
 
 The Server package keeps this directory tree intact. From the installation root, give an operator agent `aiops/skills.md` for terminal workflows. The source checkout keeps the same guide at `tools/aiops/skills.md`.
 
@@ -21,7 +21,7 @@ The Server package keeps this directory tree intact. From the installation root,
 | When can other readers see a new group? | [Publishing a UAW group](design/metaserver.md#publishing-a-group) |
 | Which SDK processes a KiteCache key? | [Bucket ownership and forwarding](guides/plugin-kitecache.md#routing-and-ownership) |
 | When can another RocksDB process read a Primary's write? | [WAL publication and Secondary catch-up](guides/plugin-rocksdb.md#how-a-secondary-sees-a-write) |
-| How does a disk join the cluster and recover its local data? | [Disk registration](design/rootserver.md#how-a-disk-joins-the-cluster) · [Restart inspection](design/chunk-layout.md#seal-and-restart) |
+| How does a disk join the cluster and recover its local data? | [Disk registration](design/coordinator.md#how-a-disk-joins-the-cluster) · [Restart inspection](design/chunk-layout.md#seal-and-restart) |
 | When does a repaired replica become visible? | [Repair and verified publication](design/replica-repair.md#repairing-a-sealed-local-replica) |
 
 The public Blob SDK reference covers creation, handles, append receipts and reads. [Blob API](design/sdk.md#blob-interface)

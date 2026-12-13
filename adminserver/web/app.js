@@ -6,16 +6,16 @@ import { processDetails } from "./process.mjs";
 
 const params = new URLSearchParams(location.search);
 const requested = params.get("page");
-const page = ["topology", "ms", "rs", "metrics"].includes(requested) ? requested : "cluster";
+const page = ["topology", "ms", "coordinator", "metrics"].includes(requested) ? requested : "cluster";
 // Keep existing Grafana links to /?disk=...&tab=logs working.
 const disk = !requested && /^[0-9a-f]{32}$/.test(params.get("disk")) ? params.get("disk") : null;
 const role = disk || page === "topology" ? "cs" : page;
 const key = disk || params.get("key");
-const target = key && ["cs", "rs", "ms"].includes(role) ? { role, key } : null;
+const target = key && ["cs", "coordinator", "ms"].includes(role) ? { role, key } : null;
 const tab = ["config", "metrics", "raw", "logs"].includes(params.get("tab")) ? params.get("tab") : "status";
 const chartMode = page === "metrics" || (target && tab === "metrics");
 const detail = target && processDetails(params, target, tab);
-const listing = !target && ["topology", "ms", "rs"].includes(page) && directory(page, params, refresh);
+const listing = !target && ["topology", "ms", "coordinator"].includes(page) && directory(page, params, refresh);
 const showCharts = chartMode && charts(params, target);
 let last, request = 0;
 

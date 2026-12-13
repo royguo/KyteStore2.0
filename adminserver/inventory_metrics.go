@@ -9,7 +9,7 @@ import (
 
 type leaseHistory struct {
 	losses  uint64  // Observed live-to-expired transitions outside administrative offline periods.
-	seconds float64 // Observed seconds at risk, measured between consecutive RS directory snapshots.
+	seconds float64 // Observed seconds at risk, measured between consecutive Coordinator directory snapshots.
 }
 
 func (c *Console) freshnessWindow() time.Duration {
@@ -71,13 +71,13 @@ func (c *Console) inventoryMetrics(w http.ResponseWriter, _ *http.Request) {
 		kind string // Prometheus exposition type.
 		help string // Meaning of one sample.
 	}{
-		{"inventory_live", "gauge", "Whether AdminServer has a recent confirmed RS directory."},
-		{"inventory_timestamp_seconds", "gauge", "Unix timestamp of the last complete RS directory walk."},
+		{"inventory_live", "gauge", "Whether AdminServer has a recent confirmed Coordinator directory."},
+		{"inventory_timestamp_seconds", "gauge", "Unix timestamp of the last complete Coordinator directory walk."},
 		{"registered_targets", "gauge", "Registered processes in the last complete directory, by role."},
 		{"live_targets", "gauge", "Processes with a currently valid lease in the latest confirmed directory, by role."},
-		{"disk_registered", "gauge", "One per registered disk with its last RS access policy."},
+		{"disk_registered", "gauge", "One per registered disk with its last Coordinator access policy."},
 		{"disk_lease_live", "gauge", "Whether the disk lease is currently valid in the latest confirmed directory."},
-		{"disk_lease_pending", "gauge", "Local deadline passed after the last confirmed directory walk, awaiting RS confirmation."},
+		{"disk_lease_pending", "gauge", "Local deadline passed after the last confirmed directory walk, awaiting Coordinator confirmation."},
 		{"disk_lease_losses_total", "counter", "Observed live-to-expired transitions outside administrative offline periods."},
 		{"disk_observed_live_seconds_total", "counter", "Time between consecutive confirmed observations starting with a live disk, excluding offline policies."},
 		{"disk_capacity_sampled", "gauge", "Whether a current lease has a recent valid physical capacity sample."},
@@ -93,7 +93,7 @@ func (c *Console) inventoryMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	fmt.Fprintf(b, "%sinventory_timestamp_seconds{%s} %d\n", prefix, scope, cat.At.Unix())
 	var registered, active [3]int
-	roles := [...]string{"cs", "ms", "rs"}
+	roles := [...]string{"cs", "ms", "coordinator"}
 	for _, t := range cat.Targets {
 		lease := t.Expires.After(now)
 		for i, role := range roles {

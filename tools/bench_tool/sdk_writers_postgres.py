@@ -1,4 +1,4 @@
-"""Measure a public SDK against RS, MS, PostgreSQL and eight SPDK AIO or volatile ChunkServers over TCP."""
+"""Measure a public SDK against Coordinator, MS, PostgreSQL and eight SPDK AIO or volatile ChunkServers over TCP."""
 import argparse
 import csv
 import os
@@ -15,19 +15,19 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests/ut/integration"))
 from aio_image import create_image
 from postgres_fixture import private_database, sql
-from run_rootserver import TEST_CLUSTER_ID, running, wait_placement_disks
+from run_coordinator import TEST_CLUSTER_ID, running, wait_placement_disks
 from temporary_postgres import TemporaryPostgres
 
 
 def trial(build, args, writers, size, env, tmp, trace_path=None):
     cpus = sorted(os.sched_getaffinity(0))
     with patch.dict(os.environ, env), ExitStack() as stack:
-        rs, ms = build / "kytestore_rootserver", build / "kytestore_metaserver"
+        coordinator, ms = build / "kytestore_coordinator", build / "kytestore_metaserver"
         cs = build / ("kytestore_chunkserver" if args.spdk_aio_disk_mib else "sdk_writer_mock_cs")
-        subprocess.run([rs, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}"], check=True, stdout=sys.stderr)
-        port = stack.enter_context(running(rs))
-        rs_addr = f"127.0.0.1:{port}"
-        seed = f"--rootserver-endpoints={rs_addr}"
+        subprocess.run([coordinator, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}"], check=True, stdout=sys.stderr)
+        port = stack.enter_context(running(coordinator))
+        coordinator_addr = f"127.0.0.1:{port}"
+        seed = f"--coordinator-endpoints={coordinator_addr}"
         subprocess.run([ms, "schema", "apply", seed], check=True, stdout=sys.stderr)
         procs = []
 
@@ -77,7 +77,7 @@ def trial(build, args, writers, size, env, tmp, trace_path=None):
                 raise RuntimeError("test server exited")
         wait_placement_disks(port, expected, healthy)
         count = writers * args.waves
-        cmd = [build / "sdk_writer_bench", rs_addr, writers, count, size, args.append_kib, args.io_threads, args.lanes]
+        cmd = [build / "sdk_writer_bench", coordinator_addr, writers, count, size, args.append_kib, args.io_threads, args.lanes]
         sdk_env = dict(env, KYTE_BENCH_VERIFY_READ_RETRY_MS=str(args.verify_read_retry_ms))
         if args.max_inflight_rpcs is not None:
             sdk_env["KYTE_BENCH_MAX_INFLIGHT_RPCS"] = str(args.max_inflight_rpcs)

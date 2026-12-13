@@ -9,7 +9,7 @@
 
 namespace kytestore::tests::metaserver_placement {
 using namespace meta_fixture;
-using kyte::root::LiveDisk;
+using kyte::coordinator::LiveDisk;
 using Disks = std::vector<LiveDisk>;
 
 Disks Directory(unsigned nodes, unsigned per_node) {
@@ -144,12 +144,12 @@ static void GrantLocality() {
 
 void DirectoryRefresh() {
   Faults faults;
-  RootClient root(faults);
-  constexpr auto nodes = kyte::root::DiskPage::kMaxEntries + 6;
-  root.disks = Directory(nodes, 2);
-  PlacementDirectory cache(root, 5'000'000);
+  CoordinatorClient coordinator(faults);
+  constexpr auto nodes = kyte::coordinator::DiskPage::kMaxEntries + 6;
+  coordinator.disks = Directory(nodes, 2);
+  PlacementDirectory cache(coordinator, 5'000'000);
   const Call call{7, 1'000'000};
-  assert(!cache.Cached(1) && !root.list_calls);
+  assert(!cache.Cached(1) && !coordinator.list_calls);
   std::barrier gate(8);
   std::vector<std::thread> threads;
   for (unsigned i = 0; i < 8; ++i) {
@@ -160,38 +160,38 @@ void DirectoryRefresh() {
     });
   }
   for (auto& t : threads) t.join();
-  assert(root.list_calls == 3);
+  assert(coordinator.list_calls == 3);
   std::shared_ptr<const PlacementPolicy> view;
-  assert(cache.Refresh(call).ok() && cache.Get(call, 14, view).ok() && root.list_calls == 3);
-  assert(cache.Cached(nodes) == view && !cache.Cached(nodes + 1) && root.list_calls == 3);
+  assert(cache.Refresh(call).ok() && cache.Get(call, 14, view).ok() && coordinator.list_calls == 3);
+  assert(cache.Cached(nodes) == view && !cache.Cached(nodes + 1) && coordinator.list_calls == 3);
   Disks plan;
   assert(view->Select(14, 42, plan).ok());
   const auto stable = view;
-  faults.Once("ms.rs.list_next", KYTESTORE_UNAVAILABLE);
-  PlacementDirectory cold(root, 5'000'000);
+  faults.Once("ms.coordinator.list_next", KYTESTORE_UNAVAILABLE);
+  PlacementDirectory cold(coordinator, 5'000'000);
   assert(cold.Get(call, 2, view).code == KYTESTORE_UNAVAILABLE && !view);
-  assert(cold.Get(call, 2, view).code == KYTESTORE_UNAVAILABLE && root.list_calls == 5);
-  assert(cache.Get(call, 5, view).ok() && view == stable && root.list_calls == 5);
+  assert(cold.Get(call, 2, view).code == KYTESTORE_UNAVAILABLE && coordinator.list_calls == 5);
+  assert(cache.Get(call, 5, view).ok() && view == stable && coordinator.list_calls == 5);
 
-  root.disks = Directory(2, 1);
-  root.disks[0].remaining_lease_us = 20'000;
-  PlacementDirectory expiring(root, 5'000'000);
+  coordinator.disks = Directory(2, 1);
+  coordinator.disks[0].remaining_lease_us = 20'000;
+  PlacementDirectory expiring(coordinator, 5'000'000);
   assert(expiring.Get(call, 2, view).ok() && view->NodeCount() == 2);
   const auto pinned = view;
-  const auto fetches = root.list_calls.load();
-  root.disks[0].accepts_new_groups = false;
+  const auto fetches = coordinator.list_calls.load();
+  coordinator.disks[0].accepts_new_groups = false;
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
-  assert(!expiring.Cached(1) && root.list_calls == fetches);
+  assert(!expiring.Cached(1) && coordinator.list_calls == fetches);
   assert(expiring.Get(call, 2, view).ok());
   assert(pinned != view && pinned->NodeCount() == 2 && expiring.Cached(1) == view && !expiring.Cached(2));
   assert(view->Select(2, 1, plan).code == KYTESTORE_UNAVAILABLE);
-  assert(view->Select(1, 1, plan).ok() && plan.front().disk_id == root.disks.back().disk_id);
+  assert(view->Select(1, 1, plan).ok() && plan.front().disk_id == coordinator.disks.back().disk_id);
 }
 
 static void AdminPlacement() {
   auto disks = Directory(10, 2);
-  disks[0].access = kyte::root::DiskAccess::NoAllocate;
-  disks[1].access = kyte::root::DiskAccess::Offline;
+  disks[0].access = kyte::coordinator::DiskAccess::NoAllocate;
+  disks[1].access = kyte::coordinator::DiskAccess::Offline;
   disks[1].policy_revision = 2;
   PlacementPolicy policy(disks);
   assert(policy.DiskCount() == 18 && policy.NodeCount() == 9 && policy.IsOffline(disks[1].disk_id));
@@ -230,16 +230,16 @@ static void OfflineScanReplay() {
                     return {};
                   })
              .ok());
-  auto d = std::ranges::find(f.root.disks, target.disk_id, &LiveDisk::disk_id);
-  assert(d != f.root.disks.end());
-  d->access = kyte::root::DiskAccess::NoAllocate;
+  auto d = std::ranges::find(f.coordinator.disks, target.disk_id, &LiveDisk::disk_id);
+  assert(d != f.coordinator.disks.end());
+  d->access = kyte::coordinator::DiskAccess::NoAllocate;
   f.Restart();
   assert(f.a->RefreshPlacement(f.call).ok());
   OfflineScanPoll poll;
   bool more = true;
   f.faults.Once("ms.store.gc_admission", KYTESTORE_BUSY);
   assert(f.a->ReconcileOffline(f.call, poll, more).ok() && !more);  // Healthy or drained disks require no SQL.
-  d->access = kyte::root::DiskAccess::Offline;
+  d->access = kyte::coordinator::DiskAccess::Offline;
   ++d->policy_revision;
   f.Restart();
   assert(f.a->RefreshPlacement(f.call).ok() && f.b->RefreshPlacement(f.call).ok());

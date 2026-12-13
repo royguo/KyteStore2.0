@@ -13,7 +13,7 @@ The build links external libraries according to the enabled targets. The version
 | jemalloc | 5.3.0, built with its C allocation interface for the pinned distribution | BSD-2-Clause, subject to upstream per-file notices. [Upstream license](https://github.com/jemalloc/jemalloc/blob/5.3.0/COPYING) |
 | Protocol Buffers | Metrics serialization, tested with 3.21.12 | BSD-3-Clause for protobuf, with separate notices for bundled components. [Upstream license](https://github.com/protocolbuffers/protobuf/blob/v3.21.12/LICENSE) |
 | Snappy | Metrics compression and KiteCache SST and value file compression, tested with 1.1.9 | BSD-3-Clause for Snappy, with separate notices for bundled components. [Upstream license](https://github.com/google/snappy/blob/1.1.9/COPYING) |
-| LibYAML | Startup configuration in the SDK, RS, MS and CS | MIT. [Upstream license](https://github.com/yaml/libyaml/blob/master/License) |
+| LibYAML | Startup configuration in the SDK, Coordinator, MS and CS | MIT. [Upstream license](https://github.com/yaml/libyaml/blob/master/License) |
 | libcurl | Control transport, optional Consul publication and metrics transport, version 7.85 or newer | curl license. [Upstream license](https://curl.se/docs/copyright.html) |
 | libsystemd | Native systemd journal reader for the process dashboard | LGPL-2.1-or-later. See the installed systemd copyright notice. |
 | FoundationDB C client | Default control-plane metadata driver, dynamically linked | Apache License 2.0. [Upstream notices](https://github.com/apple/foundationdb/blob/7.4.8/LICENSE) |

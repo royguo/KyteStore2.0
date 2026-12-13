@@ -14,7 +14,7 @@ using namespace kyte::meta;
 void ExerciseFrozenPlacement(uint64_t seed, uint32_t cases) {
   constexpr size_t hosts = 8192, per_host = 16;
   static_assert(hosts * per_host * (UINT64_C(8) << 40) == UINT64_C(1) << 60);
-  std::vector<kyte::root::LiveDisk> disks;
+  std::vector<kyte::coordinator::LiveDisk> disks;
   disks.reserve(hosts * per_host);
   for (size_t i = 0; i < hosts * per_host; ++i)
     disks.push_back({std::to_string(i / per_host), std::to_string(i), {"127.0.0.1", 8000}, i + 1});
@@ -33,7 +33,7 @@ void ExerciseFrozenPlacement(uint64_t seed, uint32_t cases) {
     p.replica_count = kind ? 0 : width;
     p.packet_bytes = 4096;
     p.capacity_bytes = p.unit_capacity_bytes = UINT64_C(128) << 20;
-    std::vector<kyte::root::LiveDisk> plan;
+    std::vector<kyte::coordinator::LiveDisk> plan;
     const auto placement_seed = rng.Below(UINT64_MAX);
     if (trial % 4 == 0) {
       // Exercise disk and correlated host losses on the same grant layout that a private writer receives.
@@ -139,7 +139,7 @@ void ExerciseFrozenPlacement(uint64_t seed, uint32_t cases) {
       g.confirmed = acknowledged + 1;
       assert(FrozenQuorum::Uaw(g).step == Step::Wait);
     }
-    std::vector<kyte::root::LiveDisk> next;
+    std::vector<kyte::coordinator::LiveDisk> next;
     assert(policy.Select(width, placement_seed, next, avoid).ok());
     nodes.clear();
     for (const auto& d : next) {

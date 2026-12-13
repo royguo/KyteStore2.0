@@ -54,24 +54,24 @@ class MemoryStore final : public MetadataStore {
   std::mutex mutex_;
   std::map<StoreKey, StoreRow> rows_;
 };
-class RootClient final : public kyte::root::RootService {
+class CoordinatorClient final : public kyte::coordinator::CoordinatorService {
  public:
-  explicit RootClient(Faults&);
+  explicit CoordinatorClient(Faults&);
   uint64_t cluster_id = 7;
-  std::vector<kyte::root::ChunkServerEndpoint> metaservers;  // Discovered metadata peers in this mock cluster.
-  kyte::root::Result Discover(kyte::root::ServiceDirectory& out, uint64_t) const override {
+  std::vector<kyte::coordinator::ChunkServerEndpoint> metaservers;  // Discovered metadata peers in this mock cluster.
+  kyte::coordinator::Result Discover(kyte::coordinator::ServiceDirectory& out, uint64_t) const override {
     out = {cluster_id, metaservers};
     return {};
   }
-  kyte::root::Result PublishMeta(const kyte::root::ControlServiceReport&) override { return {}; }
-  kyte::root::RootHeartbeatReply Report(const kyte::root::ChunkServerReport&, uint64_t) override;
-  kyte::root::Result Resolve(std::string_view, std::string_view, ChunkServerEndpoint&, uint64_t,
-                             uint64_t* session = nullptr) const override;
-  kyte::root::Result ListDisks(const kyte::root::DiskPage&, std::vector<kyte::root::LiveDisk>&,
-                               uint64_t) const override;
+  kyte::coordinator::Result PublishMeta(const kyte::coordinator::ControlServiceReport&) override { return {}; }
+  kyte::coordinator::CoordinatorHeartbeatReply Report(const kyte::coordinator::ChunkServerReport&, uint64_t) override;
+  kyte::coordinator::Result Resolve(std::string_view, std::string_view, ChunkServerEndpoint&, uint64_t,
+                                    uint64_t* session = nullptr) const override;
+  kyte::coordinator::Result ListDisks(const kyte::coordinator::DiskPage&, std::vector<kyte::coordinator::LiveDisk>&,
+                                      uint64_t) const override;
   DiskSession SessionFor(const ChunkServerTarget&) const;
   mutable std::atomic<unsigned> list_calls{0};
-  std::vector<kyte::root::LiveDisk> disks;
+  std::vector<kyte::coordinator::LiveDisk> disks;
 
  private:
   Faults& faults_;
@@ -137,15 +137,15 @@ struct Fixture {
   TailCutGuard Guard(BlobId id);
   BlobId SeedSealedGroup(const std::string& name);
   Status Pump();
-  Faults faults;               // Injected errors shared by the service dependencies.
-  MemoryStore store;           // In-memory transactional metadata backend.
-  RootClient root;             // RootServer placement mock.
-  ChunkClient chunks;          // Physical Chunk control mock.
-  ServiceOptions options;      // Settings for both MS instances.
-  std::unique_ptr<Service> a;  // First independently constructed service instance.
-  std::unique_ptr<Service> b;  // Second service sharing the authoritative backend.
-  Call call{7, 1000000};       // Default cluster and call budget for tests.
-  uint64_t sequence = 0;       // Sequence for unique test mutations.
+  Faults faults;                  // Injected errors shared by the service dependencies.
+  MemoryStore store;              // In-memory transactional metadata backend.
+  CoordinatorClient coordinator;  // Coordinator placement mock.
+  ChunkClient chunks;             // Physical Chunk control mock.
+  ServiceOptions options;         // Settings for both MS instances.
+  std::unique_ptr<Service> a;     // First independently constructed service instance.
+  std::unique_ptr<Service> b;     // Second service sharing the authoritative backend.
+  Call call{7, 1000000};          // Default cluster and call budget for tests.
+  uint64_t sequence = 0;          // Sequence for unique test mutations.
   void Restart();
 
  private:

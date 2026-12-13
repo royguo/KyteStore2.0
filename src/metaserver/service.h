@@ -5,6 +5,7 @@
 #include <bitset>
 #include <shared_mutex>
 
+#include "coordinator/membership.h"
 #include "metaserver/arguments.h"
 #include "metaserver/client.h"
 #include "metaserver/creation_authority.h"
@@ -15,7 +16,6 @@
 #include "metaserver/placement_directory.h"
 #include "metaserver/service_options.h"
 #include "metaserver/store.h"
-#include "rootserver/membership.h"
 
 namespace kyte::meta {
 // One catalog worker owns this volatile cursor. Restarting at zero rediscovers all durable work.
@@ -26,7 +26,7 @@ struct ReclaimSweep {
 
 // Each catalog worker uses the durable cursor in the shared store. This hint suppresses idle SQL polls.
 struct OfflineScanPoll {
-  Digest generation{};         // Last published RS restriction set seen by this worker.
+  Digest generation{};         // Last published Coordinator restriction set seen by this worker.
   uint64_t next_check_us = 0;  // Local monotonic time when this worker should check the shared cursor again.
 };
 struct ReclaimTurn {
@@ -38,7 +38,7 @@ struct ReclaimTurn {
 // The three injected dependencies outlive the service. All authoritative state belongs to the store.
 class Service final : public BlobMetadataClient, public MaintenanceClient, public PhysicalWorkQueue {
  public:
-  Service(uint64_t cluster_id, MetadataStore&, root::Membership&, ChunkControlClient&, ServiceOptions);
+  Service(uint64_t cluster_id, MetadataStore&, coordinator::Membership&, ChunkControlClient&, ServiceOptions);
   std::string WorkMetricsText() const;
   PhysicalWorkSnapshot PhysicalSnapshot() const noexcept;
   void WorkMetrics(protocol::OpenMetricsCounters&) const;
@@ -162,7 +162,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   // A guard locks the existing rows that protect its decision. Declining rolls back the operation reservation.
   using WriterGuard = bool (*)(Transaction&, const BlobRecord&);
   using Access = MetadataStore::Access;
-  using Targets = std::vector<root::LiveDisk>;
+  using Targets = std::vector<coordinator::LiveDisk>;
   Status ValidateCall(const Call&) const;
   static Status StoreResult(const Call&, Status);
   Status Transact(const Call&, Access, const std::function<Status(Transaction&)>&);
@@ -199,9 +199,9 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   static bool Live(Transaction&, uint64_t session);
   Status WriterCheck(Transaction&, const WriterPosition&, BlobRecord&) const;
   Status ReadMap(Transaction&, const BlobRecord&, const ChunkRange&, ReadView&) const;
-  Status ValidateDiskSession(const Call&, const DiskSession&, root::ChunkServerEndpoint* route = nullptr);
-  Status ReadInventoryPage(const Call&, const DiskSession&, const root::ChunkServerEndpoint&, const InventoryCursor&,
-                           uint32_t limit, ChunkInventoryPage&);
+  Status ValidateDiskSession(const Call&, const DiskSession&, coordinator::ChunkServerEndpoint* route = nullptr);
+  Status ReadInventoryPage(const Call&, const DiskSession&, const coordinator::ChunkServerEndpoint&,
+                           const InventoryCursor&, uint32_t limit, ChunkInventoryPage&);
   struct PlacementWindow {
     GroupGrantPolicy::Size size{1, 1};  // The per-Group protocol needs exactly one placement and its identifiers.
     IdRange ids;  // Numeric range copied from the current owner. Placement consumes its leading IDs.
@@ -311,7 +311,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   CreationAuthority creation_;
   std::atomic<uint64_t> offline_pages_{}, offline_checks_{};
   std::atomic<uint64_t> inventory_pages_{}, inventory_units_{}, inventory_orphans_{}, inventory_failures_{};
-  root::Membership& roots_;
+  coordinator::Membership& coordinators_;
   ChunkControlClient& chunks_;
   PhysicalExecutor executor_;
   // On a cache miss, deduct the wait and registry I/O from the remaining catalog call budget.

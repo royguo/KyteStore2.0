@@ -7,7 +7,7 @@ import java.util.Arrays;
 
 public class BlobExample {
     public static void main(String[] args) {
-        if (args.length != 2) throw new IllegalArgumentException("Expected RootServer endpoints and a new Blob name");
+        if (args.length != 2) throw new IllegalArgumentException("Expected Coordinator endpoints and a new Blob name");
         byte[] message = "hello from Java".getBytes(StandardCharsets.UTF_8);
         try (var client = BlobClient.connect(args[0])) {
             BlobId id = client.create(BlobName.of(args[1]), BlobClient.CreateOptions.replicated(1L << 20, 1));

@@ -31,9 +31,9 @@ add_executable(kytestore_ut
   metastore/metastore_test.cc
   protocol/ec_repair_test.cc
   protocol/inventory_page_fault_test.cc
-  protocol/root_wire_test.cc
-  rootserver/directory_host_test.cc
-  rootserver/resource_topology_test.cc
+  protocol/coordinator_wire_test.cc
+  coordinator/directory_host_test.cc
+  coordinator/resource_topology_test.cc
   runner/main.cc
   runtime/common_util_test.cc
   runtime/crc32c_test.cc
@@ -64,7 +64,7 @@ target_compile_definitions(kytestore_ut PRIVATE
   KYTE_TEST_BLOB_SDK="$<TARGET_FILE:kytestore_sdk>"
   KYTE_TEST_IO_ENGINES="$<BOOL:${KYTE_ENABLE_IO_ENGINE_EXPERIMENTS}>"
   KYTE_TEST_PYTHON="${Python3_EXECUTABLE}" KYTE_TEST_NM="${CMAKE_NM}")
-target_link_libraries(kytestore_ut PRIVATE kytestore_sdk kyte_metastore kyte_rootserver kyte_metaserver kyte_chunkserver
+target_link_libraries(kytestore_ut PRIVATE kytestore_sdk kyte_metastore kyte_coordinator kyte_metaserver kyte_chunkserver
   kyte_local_chunk kyte_admission kyte_server_config kytestore_process_allocator ${CMAKE_DL_LIBS})
 if(KYTE_ENABLE_PHOTON)
   target_sources(kytestore_ut PRIVATE
@@ -182,9 +182,9 @@ if(KYTE_TEST_BASIC_ONLY)
 endif()
 add_test(NAME kytestore_ut COMMAND kytestore_ut --core ${unit_profile})
 set_tests_properties(kytestore_ut PROPERTIES TIMEOUT 600 LABELS "ut;core")
-add_test(NAME root_lease_probes COMMAND "${Python3_EXECUTABLE}"
-  "${PROJECT_SOURCE_DIR}/tests/ut/integration/run_rootserver.py" --test-lease-probes)
-set_tests_properties(root_lease_probes PROPERTIES LABELS "ut;core")
+add_test(NAME coordinator_lease_probes COMMAND "${Python3_EXECUTABLE}"
+  "${PROJECT_SOURCE_DIR}/tests/ut/integration/run_coordinator.py" --test-lease-probes)
+set_tests_properties(coordinator_lease_probes PROPERTIES LABELS "ut;core")
 add_test(NAME kytestore_acceptance COMMAND kytestore_ut --acceptance ${unit_profile})
 set_tests_properties(kytestore_acceptance PROPERTIES TIMEOUT 600 LABELS "ut;acceptance")
 add_test(NAME changed_coverage COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/tools/changed_coverage_test.py")
@@ -216,19 +216,24 @@ if(KYTE_TEST_POSTGRES_INTEGRATION OR KYTE_TEST_MYSQL_INTEGRATION)
     add_dependencies(kytestore_ut kytestore_metaserver)
     target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_METASERVER="$<TARGET_FILE:kytestore_metaserver>")
   endif()
-  add_dependencies(kytestore_ut kytestore_rootserver)
-  target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_ROOTSERVER="$<TARGET_FILE:kytestore_rootserver>")
+  add_dependencies(kytestore_ut kytestore_coordinator)
+  target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_COORDINATOR="$<TARGET_FILE:kytestore_coordinator>")
 endif()
 set(KYTE_TEST_FDB_SERVER "" CACHE FILEPATH "Private fdbserver executable for native control-plane tests")
 if(KYTE_ENABLE_FDB)
   # Keep the mock C symbols out of the process used by native FoundationDB integration tests.
-  add_executable(kyte_fdb_blob_guard_test metastore/fdb_blob_guard_test.cc)
-  target_include_directories(kyte_fdb_blob_guard_test SYSTEM PRIVATE "${KYTE_FDB_INCLUDE}")
-  target_link_libraries(kyte_fdb_blob_guard_test PRIVATE kyte_metaserver "${KYTE_FDB_CLIENT}")
-  target_compile_options(kyte_fdb_blob_guard_test PRIVATE -UNDEBUG)
-  add_dependencies(kytestore_ut kyte_fdb_blob_guard_test)
-  add_test(NAME fdb_blob_guard COMMAND kyte_fdb_blob_guard_test)
-  set_tests_properties(fdb_blob_guard PROPERTIES TIMEOUT 15 LABELS "ut;core")
+  function(kyte_fdb_mock_test name source library)
+    set(target "kyte_${name}_test")
+    add_executable(${target} ${source} common/fdb_peer.cc)
+    target_include_directories(${target} SYSTEM PRIVATE "${KYTE_FDB_INCLUDE}")
+    target_link_libraries(${target} PRIVATE ${library} "${KYTE_FDB_CLIENT}")
+    target_compile_options(${target} PRIVATE -UNDEBUG)
+    add_dependencies(kytestore_ut ${target})
+    add_test(NAME ${name} COMMAND ${target})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 15 LABELS "ut;core")
+  endfunction()
+  kyte_fdb_mock_test(fdb_blob_guard metastore/fdb_blob_guard_test.cc kyte_metaserver)
+  kyte_fdb_mock_test(fdb_coordinator coordinator/fdb_registry_test.cc kyte_coordinator)
 endif()
 if(KYTE_ENABLE_POSTGRES OR (KYTE_ENABLE_FDB AND KYTE_TEST_FDB_SERVER))
   target_sources(kytestore_ut PRIVATE common/metaserver_open_fixture.cc
@@ -244,18 +249,18 @@ if(KYTE_ENABLE_POSTGRES)
     metastore/postgres_commit_fault_test.cc
     metastore/postgres_catalog_contract.cc
     metastore/schema_response_test.cc
-    rootserver/inventory_store_test.cc
-    rootserver/plugin_topology_sql_test.cc
-    rootserver/sql_directory_contract.cc
-    rootserver/root_membership_fault_test.cc)
+    coordinator/inventory_store_test.cc
+    coordinator/plugin_topology_sql_test.cc
+    coordinator/sql_directory_contract.cc
+    coordinator/coordinator_membership_fault_test.cc)
   target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_POSTGRES_DRIVER=1)
 endif()
 if(KYTE_TEST_FDB_SERVER)
   find_program(KYTE_TEST_FDB_CLI fdbcli HINTS "${KYTE_FDB_ROOT}/bin" "${KYTE_BENCH_FDB_ROOT}/bin" REQUIRED)
   if(KYTE_ENABLE_FDB)
-    add_dependencies(kytestore_ut kytestore_rootserver kytestore_metaserver blob_tool)
+    add_dependencies(kytestore_ut kytestore_coordinator kytestore_metaserver blob_tool)
     set(fdb_control_command "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/chaos/fdb_control.py"
-      "${KYTE_TEST_FDB_SERVER}" "${KYTE_TEST_FDB_CLI}" "$<TARGET_FILE:kytestore_rootserver>"
+      "${KYTE_TEST_FDB_SERVER}" "${KYTE_TEST_FDB_CLI}" "$<TARGET_FILE:kytestore_coordinator>"
       "$<TARGET_FILE:kytestore_metaserver>" "$<TARGET_FILE:blob_tool>")
     add_test(NAME fdb_control_process COMMAND ${fdb_control_command})
     add_test(NAME fdb_quorum_process COMMAND ${fdb_control_command} --members 3)
@@ -302,7 +307,7 @@ if(KYTE_TEST_POSTGRES_INTEGRATION)
     add_custom_target(adminserver_ut_binary DEPENDS "${admin_bin}")
     add_dependencies(kytestore_ut adminserver_ut_binary)
     target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_CLUSTER_ADMIN="${admin_bin}")
-    add_dependencies(kytestore_ut blob_tool admin_tool chunk_tools blob_bench rs_bench ms_bench chunk_bench)
+    add_dependencies(kytestore_ut blob_tool admin_tool chunk_tools blob_bench coordinator_bench ms_bench chunk_bench)
     target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_BLOB_TOOL="$<TARGET_FILE:blob_tool>"
       KYTE_TEST_ADMIN_TOOL="$<TARGET_FILE:admin_tool>")
     if(TARGET fio_tool_runner)

@@ -4,7 +4,7 @@
 #include "client/result.h"
 #include "kytestore/c/topology.h"
 
-namespace kyte::root::topology {
+namespace kyte::coordinator::topology {
 inline constexpr size_t kMaxMembers = UINT16_MAX;
 inline constexpr uint32_t kMaxLeaseMs = 86400000;
 using kytestore::client::Code;
@@ -27,7 +27,7 @@ enum class Op : uint8_t { Join, Renew, Leave, List };
 struct Request {
   Result Validate() const;
   Op op{};                  // Directory operation.
-  uint64_t cluster = 0;     // Expected physical cluster obtained through RS discovery.
+  uint64_t cluster = 0;     // Expected physical cluster obtained through Coordinator discovery.
   uint16_t ns = 0;          // Business namespace within the cluster.
   std::string group;        // Plugin-selected, byte-exact instance scope.
   uint16_t shards = 0;      // Required immutable shard count.
@@ -43,4 +43,4 @@ struct Reply {
   std::vector<std::string> masks;  // One optional shard bitmap for each member returned by List.
   std::vector<Member> members;     // Ordered live membership for a single snapshot.
 };
-}  // namespace kyte::root::topology
+}  // namespace kyte::coordinator::topology

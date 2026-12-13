@@ -10,7 +10,7 @@
 namespace kytestore::tests::chunk_transport {
 using namespace kyte::v2::local;
 using blob_peer::BlobPeers;
-using kyte::root::LiveDisk;
+using kyte::coordinator::LiveDisk;
 
 static void ExpectQp(const RdmaQpInfo& qp, unsigned read_sge, unsigned write_sge, unsigned read_depth,
                      unsigned write_depth) {
@@ -61,15 +61,15 @@ void SdkQueuePairCases() {
   BlobPeers peers(blob_peer::Fault::Healthy, std::string(payload.size(), 'm'));
   peers.SetReadDisk(disk, uid);
   auto users = std::async(std::launch::async, [&] {
-    // A full first RS page has only TCP endpoints. The probe must continue the exclusive cursor.
+    // A full first Coordinator page has only TCP endpoints. The probe must continue the exclusive cursor.
     std::vector<LiveDisk> directory;
-    for (unsigned i = 0; i < kyte::root::DiskPage::kDefaultEntries; ++i) {
+    for (unsigned i = 0; i < kyte::coordinator::DiskPage::kDefaultEntries; ++i) {
       const auto suffix = std::to_string(i + 100);
       directory.push_back({disk.node_id, std::string(32 - suffix.size(), '0') + suffix, {"127.0.0.1", 1}, 1});
     }
     directory.push_back(disk);
     peers.SetDiskListing(std::move(directory));
-    const auto seeds = peers.RootAddress();
+    const auto seeds = peers.CoordinatorAddress();
     SdkOptions options{seeds};
     options.request_timeout_ms = 3000;
     options.read_source_timeout_ms = 500;
@@ -135,9 +135,9 @@ void SdkQueuePairCases() {
     Sdk lazy;
     options.rdma_params = {0, 3};
     assert(lazy.Initialize(options).ok());
-    const auto root_calls = peers.RootRequests();
+    const auto coordinator_calls = peers.CoordinatorRequests();
     ReadPublished(lazy, payload);
-    assert(peers.RootRequests() == root_calls);
+    assert(peers.CoordinatorRequests() == coordinator_calls);
     assert(lazy.ProbeAndSetParams(&effective).ok());
     ExpectQp(effective, 8, 32, 3, 3);
     assert(automatic.ProbeAndSetParams(&effective).ok());

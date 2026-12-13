@@ -13,7 +13,7 @@ import time
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ut/integration"))
-from run_rootserver import TEST_CLUSTER_ID, call, membership_cs, running, wait_placement_disks
+from run_coordinator import TEST_CLUSTER_ID, call, membership_cs, running, wait_placement_disks
 
 
 def run(*args, ok=True):
@@ -40,19 +40,19 @@ def verify_fdb_trace_directory(repo):
         assert not list(Path(disk).iterdir()), "failed launch left a private FDB cluster behind"
 
 
-def main(rs, ms, cs, blob, admin, *fio):
+def main(coordinator, ms, cs, blob, admin, *fio):
     from admin_package import verify
     repo = Path(__file__).resolve().parents[2]
     verify_fdb_trace_directory(repo)
     verify(repo)
-    run(rs, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}")
+    run(coordinator, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}")
     with ExitStack() as stack:
         token = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "admin"
         token.write_text(secrets.token_hex(16))
-        stack.enter_context(patch.dict(os.environ, KYTE_RS_DISK_ADMIN_TOKEN_FILE=str(token)))
-        port = stack.enter_context(running(rs))
-        seeds = os.environ["KYTE_ROOTSERVER_ENDPOINTS"] = f"127.0.0.1:{port}"
-        arg = "--rootserver-endpoints=" + seeds
+        stack.enter_context(patch.dict(os.environ, KYTE_COORDINATOR_DISK_ADMIN_TOKEN_FILE=str(token)))
+        port = stack.enter_context(running(coordinator))
+        seeds = os.environ["KYTE_COORDINATOR_ENDPOINTS"] = f"127.0.0.1:{port}"
+        arg = "--coordinator-endpoints=" + seeds
         run(ms, "schema", "apply", arg)
         meta = subprocess.Popen([ms, "serve", "--port=0", arg], stdout=subprocess.DEVNULL)
         def stop_ms():
@@ -80,9 +80,9 @@ def main(rs, ms, cs, blob, admin, *fio):
         health = json.dumps(dict(version=1, action="health", args={}))
         assert "health" in json.loads(run(aiops, "capabilities"))["actions"]
         assert run(aiops, "plan", health).strip() == json.dumps(json.loads(health), sort_keys=True)
-        assert "health=ok" in run(aiops, "run", health, "--tools-dir", tools, "--rs", seeds)
+        assert "health=ok" in run(aiops, "run", health, "--tools-dir", tools, "--coordinator", seeds)
         run(aiops, "plan", '{"version":1,"action":"chunk-repair","args":{}}', ok=False)
-        run(aiops, "plan", '{"version":1,"action":"health","args":{"--rs":"injected"}}', ok=False)
+        run(aiops, "plan", '{"version":1,"action":"health","args":{"--coordinator":"injected"}}', ok=False)
         with tempfile.TemporaryDirectory() as tmp:
             adapter = Path(tmp) / "adapter"
             adapter.write_text("#!/usr/bin/env python3\nimport json,sys\nassert 'health' in json.load(sys.stdin)['capabilities']['actions']\nprint(" + repr(health) + ")\n")
@@ -99,7 +99,7 @@ def main(rs, ms, cs, blob, admin, *fio):
         assert "prior_lease_remaining_us=0" in run(*policy, "--wait-ms", "5000")
         run(*policy, "--mode", "offline", "--revision", "0", ok=False)
         assert "mode=active revision=2" in run(*policy, "--mode", "active", "--revision", "1")
-        # RS commits the desired revision before the next CS heartbeat opens local Create admission.
+        # Coordinator commits the desired revision before the next CS heartbeat opens local Create admission.
         wait(rf"event=disk_policy_applied disk={disk} mode=active revision=2\b")
         wait_placement_disks(port, {(node, disk)}, lambda: None)
         assert f"after={disk}" in run(admin, "disks", "--limit", "1")
@@ -199,12 +199,12 @@ def main(rs, ms, cs, blob, admin, *fio):
             run(admin,"inventory",*target,"--limit","129",ok=False)
         opts = ["--workers","2","--operations","3","--delay-us","25"]
         for name, mode, flags in (
-                ("rs", "discover", []), ("rs", "heartbeat", ["--test-endpoint", "127.0.0.1:61000"]), ("ms", "create", []),
+                ("coordinator", "discover", []), ("coordinator", "heartbeat", ["--test-endpoint", "127.0.0.1:61000"]), ("ms", "create", []),
                 ("chunk", "append", ["--endpoint", endpoint, "--first-id", "8800000200", "--bytes", "4096"]),
                 ("blob", "pread", ["--working-set", "3", "--copies", "1", "--bytes", "4096", "--verify", "after", "--io-threads", "2"])):
             row = json.loads(run(field / (name + "_bench"), mode, *flags, *opts))
             assert row["successful"] == row["delayed"] == 6 and row["errors"] == 0, row
-        row = json.loads(run(field / "rs_bench", "disks", "--fault-ppm", "1000000", *opts))
+        row = json.loads(run(field / "coordinator_bench", "disks", "--fault-ppm", "1000000", *opts))
         assert row["successful"] == 0 and row["injected"] == 6
         run(blob,"unlink","--id",first,"--name","new-name")
         run(blob,"delete","--id",first)

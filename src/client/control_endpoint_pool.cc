@@ -120,12 +120,13 @@ void ControlEndpointPool::Complete(const Ticket& ticket, const AttemptResult& at
   guard.unlock();
   if (opened) {
     LOG_EVERY_N_SECONDS(WARNING, 5, "control_endpoint_cooling service=%s endpoint=%s:%u code=%s until_us=%llu probe=%u",
-                        service_ == Service::Root ? "RS" : "MS", peer.address.ip.c_str(), peer.address.port,
-                        kytestore::client::CodeName(result.code), static_cast<unsigned long long>(until),
-                        unsigned(was_probe));
+                        service_ == Service::Coordinator ? "Coordinator" : "MS", peer.address.ip.c_str(),
+                        peer.address.port, kytestore::client::CodeName(result.code),
+                        static_cast<unsigned long long>(until), unsigned(was_probe));
   } else {
     LOG_EVERY_N_SECONDS(INFO, 5, "control_endpoint_recovered service=%s endpoint=%s:%u",
-                        service_ == Service::Root ? "RS" : "MS", peer.address.ip.c_str(), peer.address.port);
+                        service_ == Service::Coordinator ? "Coordinator" : "MS", peer.address.ip.c_str(),
+                        peer.address.port);
   }
 }
 Result ControlEndpointPool::Run(RetryBudget& budget, Replay replay, const Send& send,

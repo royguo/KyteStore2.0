@@ -133,7 +133,7 @@ static void BackgroundRoutes(Sdk& sdk, PeerOptions o, std::atomic<bool>& fail_li
   assert(reader.Call(id, "resumed", out).ok() && out == "resumed" && handled == 2);
 
   assert(successor.OpenWithBackgroundRoutes(sdk, scope, o, echo, {{0}}).code == KYTESTORE_CONFLICT);
-  // The peer handle stays open for diagnostics, but RS must eventually free its registration.
+  // The peer handle stays open for diagnostics, but Coordinator must eventually free its registration.
   assert(writer.Call(reader.Info().sdk_id, "outbound", out).ok() && handled == 3);
   assert(writer.Info().pooled_outbound == 1);
   writer.StopHeartbeat();
@@ -195,13 +195,14 @@ static void EndpointReuse(Sdk& sdk, PeerOptions o, std::atomic<unsigned>& collis
   assert(peer.Open(sdk, group, o, handler, {{0}}).ok() && peer.Info().port == port && peer.Info().sdk_id == 2);
 }
 
-void Run(uint16_t root, std::function<void()> expire, std::atomic<bool>& fail_list, std::atomic<unsigned>& collisions) {
+void Run(uint16_t coordinator, std::function<void()> expire, std::atomic<bool>& fail_list,
+         std::atomic<unsigned>& collisions) {
   kytestore_peer_bytes_t invalid{};
   assert(kytestore_blob_peer_call(nullptr, 0, {}, &invalid).code == KYTESTORE_CLOSED);
   assert(kytestore_blob_peer_reply_set(nullptr, {}).code == KYTESTORE_INVALID_ARGUMENT);
   kytestore_blob_peer_bytes_free(nullptr);
   kytestore_blob_peer_close(nullptr);
-  std::string address = "127.0.0.1:" + std::to_string(root);
+  std::string address = "127.0.0.1:" + std::to_string(coordinator);
   Sdk first, second;
   assert(first.Initialize({address, 2000}).ok() && second.Initialize({address, 2000}).ok());
   TopologyScope scope{0, "generic-peer-test", 2};

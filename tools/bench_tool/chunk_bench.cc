@@ -1,14 +1,14 @@
+#include "coordinator/membership.h"
 #include "data_workload.h"
 #include "kytestore/c/client.h"
-#include "rootserver/membership.h"
 
 namespace kytestore::bench {
 class ChunkTarget {
  public:
   ChunkTarget(const Arguments& a, unsigned workers) : base_(a.Number<uint64_t>("--first-id", 0)), uids_(workers) {
     if (!base_ || base_ > UINT64_MAX - workers) throw std::invalid_argument("supply a fresh numeric --first-id range");
-    std::vector<kyte::root::ChunkServerEndpoint> endpoints;
-    Check(kyte::root::MembershipPolicy::ParseEndpoints(a.Required("--endpoint"), endpoints));
+    std::vector<kyte::coordinator::ChunkServerEndpoint> endpoints;
+    Check(kyte::coordinator::MembershipPolicy::ParseEndpoints(a.Required("--endpoint"), endpoints));
     if (endpoints.size() != 1) throw std::invalid_argument("expected one CS endpoint");
     kytestore_client_options_v2_t o;
     kytestore_client_options_v2_init(&o);

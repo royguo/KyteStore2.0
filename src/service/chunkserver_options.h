@@ -5,9 +5,9 @@
 #include <vector>
 
 #include "client/chunk_profile.h"
+#include "coordinator/membership.h"
 #include "kytestore/c/io_limits.h"
 #include "kytestore/chunk_options.h"
-#include "rootserver/membership.h"
 #include "service/admission.h"
 #include "transport/rdma/queue_pair.h"
 
@@ -42,9 +42,9 @@ struct ServerPlacementOptions {
   int numa_node = -1;                 // Requested NUMA node.
   std::vector<unsigned> helper_cpus;  // CPUs available for auxiliary work.
 };
-struct MembershipOptions : root::LeasePolicy {
+struct MembershipOptions : coordinator::LeasePolicy {
   static constexpr uint64_t kDependencyRetryUs = 1000000;
-  std::vector<kytestore::ChunkServerEndpoint> rootserver_endpoints;  // Discovery seeds for RootServer.
+  std::vector<kytestore::ChunkServerEndpoint> coordinator_endpoints;  // Discovery seeds for Coordinator.
   std::string node_config_dir = "/var/lib/kytestore";   // Node-wide directory shared by the disk processes.
   std::string advertise_address;                        // Network address advertised to peers.
   uint64_t interval_seconds = kDefaultIntervalSeconds;  // Registration heartbeat period in seconds.

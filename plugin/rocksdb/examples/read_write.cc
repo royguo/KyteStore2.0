@@ -9,7 +9,7 @@ int main(int argc, char** argv) {
   if (first < 0 || argc - first < 5) {
     std::cerr << "Usage: " << argv[0]
               << " [--namespace-id ID [--namespace-name NAME]] "
-                 "RS_SEEDS DB_DIRECTORY LOCAL_LOG_DIR get KEY | put-stable KEY VALUE\n";
+                 "COORDINATOR_SEEDS DB_DIRECTORY LOCAL_LOG_DIR get KEY | put-stable KEY VALUE\n";
     return 2;
   }
   options.connection.endpoints = argv[first];

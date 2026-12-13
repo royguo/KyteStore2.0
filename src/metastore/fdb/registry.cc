@@ -1,17 +1,18 @@
 #include "common/io_deadline.h"
 #include "common/log.h"
 #include "common/system_util.h"
+#include "coordinator/store.h"
+#include "coordinator/topology/fdb_rows.h"
 #include "metastore/fdb/provider.h"
 #include "metastore/fdb/registry_record.h"
-#include "rootserver/store.h"
-#include "rootserver/topology/fdb_rows.h"
 
 namespace kyte::metastore::fdb {
-using namespace kyte::root;
-class Registry final : public RootStore {
+using namespace kyte::coordinator;
+class Registry final : public CoordinatorStore {
  public:
+  // The FDB subspace is part of the on-disk layout, independent of the executable name.
   Registry(const MetaStoreOptions& o, uint64_t cluster)
-      : RootStore(cluster), db_(o.cluster_file, Database::Scope(cluster), "rs", "2", o.io_timeout_seconds) {}
+      : CoordinatorStore(cluster), db_(o.cluster_file, Database::Scope(cluster), "rs", "2", o.io_timeout_seconds) {}
   Result Schema(SchemaAction a) override { return db_.Schema(a == SchemaAction::Apply); }
   Result PluginTopology(const topology::Request& r, topology::Reply& out) override {
     if (r.cluster != cluster_id_) return {Code::kClusterMismatch};
@@ -36,8 +37,8 @@ class Registry final : public RootStore {
     }
     return s;
   }
-  RootHeartbeatReply Report(const ChunkServerReport&, uint64_t) override;
-  RootHeartbeatReply ManageDisk(const DiskPolicyRequest&) override;
+  CoordinatorHeartbeatReply Report(const ChunkServerReport&, uint64_t) override;
+  CoordinatorHeartbeatReply ManageDisk(const DiskPolicyRequest&) override;
   Result Resolve(std::string_view, std::string_view, ChunkServerEndpoint&, uint64_t, uint64_t*) const override;
   Result ListDisks(const DiskPage&, std::vector<LiveDisk>&, uint64_t) const override;
   Result PublishService(std::string_view, const ControlServiceReport&) override;
@@ -91,10 +92,11 @@ class Registry final : public RootStore {
   static void Save(FDBTransaction* t, const std::string& k, const RegistryRecord& r) {
     Database::Set(t, k, r.Encode(k));
   }
-  RootHeartbeatReply Renew(const ChunkServerReport&, uint64_t session);
-  static RootHeartbeatReply UpdateLease(const ChunkServerReport&, uint64_t session, uint64_t now, RegistryRecord&);
+  CoordinatorHeartbeatReply Renew(const ChunkServerReport&, uint64_t session);
+  static CoordinatorHeartbeatReply UpdateLease(const ChunkServerReport&, uint64_t session, uint64_t now,
+                                               RegistryRecord&);
   void Retire(FDBTransaction*, const std::string&, RegistryRecord);
-  RootHeartbeatReply Register(FDBTransaction*, uint64_t, const ChunkServerReport&);
+  CoordinatorHeartbeatReply Register(FDBTransaction*, uint64_t, const ChunkServerReport&);
   template <class Accept>
   void Scan(FDBTransaction* t, const std::string& prefix, std::string_view after, size_t limit, Accept accept) const {
     auto cursor = prefix;
@@ -122,7 +124,7 @@ void Registry::Retire(FDBTransaction* t, const std::string& disk, RegistryRecord
   r.route = {};
   Save(t, Key("disk", disk), r);
 }
-RootHeartbeatReply Registry::Register(FDBTransaction* t, uint64_t now, const ChunkServerReport& r) {
+CoordinatorHeartbeatReply Registry::Register(FDBTransaction* t, uint64_t now, const ChunkServerReport& r) {
   const auto& disk = r.disk_ids.front();
   const auto dk = Key("disk", disk), ak = Key("attempt", r.attempt_id);
   auto binding = Read(t, dk);
@@ -165,7 +167,7 @@ RootHeartbeatReply Registry::Register(FDBTransaction* t, uint64_t now, const Chu
   const auto seq = Key("next");
   auto high = Database::Get(t, seq);
   auto last = high ? Database::DecodeNumber(*high) : 0;
-  if (last == UINT64_MAX) return {{Code::kOutOfRange, "RS session IDs exhausted"}};
+  if (last == UINT64_MAX) return {{Code::kOutOfRange, "Coordinator session IDs exhausted"}};
   const auto session = last + 1;
   Database::Set(t, seq, Database::Number(session));
   Database::Set(t, ak, disk + Database::Number(session));
@@ -184,8 +186,8 @@ RootHeartbeatReply Registry::Register(FDBTransaction* t, uint64_t now, const Chu
   Save(t, dk, row);
   return {{}, session, 0, duration, {}, row.policy};
 }
-RootHeartbeatReply Registry::UpdateLease(const ChunkServerReport& r, uint64_t session, uint64_t now,
-                                         RegistryRecord& row) {
+CoordinatorHeartbeatReply Registry::UpdateLease(const ChunkServerReport& r, uint64_t session, uint64_t now,
+                                                RegistryRecord& row) {
   if (row.owner.empty()) return {{Code::kNotFound, "unregistered disk"}};
   if (row.owner != r.node_id) return {{Code::kConflict, "disk belongs to another node"}};
   auto s = MembershipPolicy::CheckSession(session, row.session, row.route == r.endpoint);
@@ -202,7 +204,7 @@ RootHeartbeatReply Registry::UpdateLease(const ChunkServerReport& r, uint64_t se
   return {{}, session, 0, row.expiry - now, {}, row.policy};
 }
 
-RootHeartbeatReply Registry::Renew(const ChunkServerReport& r, uint64_t session) {
+CoordinatorHeartbeatReply Registry::Renew(const ChunkServerReport& r, uint64_t session) {
   const auto key = Key("disk", r.disk_ids.front());
   const kyte::v2::local::IoDeadline deadline(LeasePolicy::kRpcTimeoutUs);
   for (unsigned attempt = 1;; ++attempt) try {
@@ -232,12 +234,12 @@ RootHeartbeatReply Registry::Renew(const ChunkServerReport& r, uint64_t session)
     }
 }
 
-RootHeartbeatReply Registry::Report(const ChunkServerReport& r, uint64_t session) {
+CoordinatorHeartbeatReply Registry::Report(const ChunkServerReport& r, uint64_t session) {
   if (auto s = MembershipPolicy::Validate(r); !s.ok()) return {s};
   if (session) return Renew(r, session);
   if (r.attempt_id.empty()) return {{Code::kInvalidArgument, "registration requires attempt_id"}};
-  return Run<RootHeartbeatReply>(true, LeasePolicy::kRpcTimeoutUs,
-                                 [&](auto* t, auto now) { return Register(t, now, r); });
+  return Run<CoordinatorHeartbeatReply>(true, LeasePolicy::kRpcTimeoutUs,
+                                        [&](auto* t, auto now) { return Register(t, now, r); });
 }
 Result Registry::Resolve(std::string_view node, std::string_view disk, ChunkServerEndpoint& ep, uint64_t timeout,
                          uint64_t* session) const {
@@ -273,31 +275,32 @@ Result Registry::ListDisks(const DiskPage& p, std::vector<LiveDisk>& out, uint64
     return {};
   });
 }
-RootHeartbeatReply Registry::ManageDisk(const DiskPolicyRequest& req) {
+CoordinatorHeartbeatReply Registry::ManageDisk(const DiskPolicyRequest& req) {
   if (auto s = MembershipPolicy::Validate(req); !s.ok()) return {s};
   bool changed = false;
   std::string owner;
-  auto result = Run<RootHeartbeatReply>(true, LeasePolicy::kRpcTimeoutUs, [&](auto* t, auto now) -> RootHeartbeatReply {
-    changed = false;
-    auto key = Key("disk", req.disk_id);
-    auto row = Read(t, key);
-    if (!row) return {{Code::kNotFound, "unknown disk ID"}};
-    if ((!req.node_id.empty() && req.node_id != row->owner) || (!req.ip.empty() && req.ip != row->route.ip))
-      return {{Code::kConflict, "disk identity mismatch"}};
-    auto& policy = row->policy;
-    changed = req.desired && *req.desired != policy.access;
-    if (req.desired && req.expected_revision != policy.revision &&
-        (changed || !policy.revision || req.expected_revision != policy.revision - 1))
-      return {{Code::kConflict, "disk policy revision changed"}};
-    if (changed) {
-      if (policy.revision >= INT64_MAX) return {{Code::kOutOfRange, "disk policy revision exhausted"}};
-      policy = {*req.desired, policy.revision + 1};
-      row->fence = policy.access == DiskAccess::Active ? 0 : row->expiry;
-      Save(t, key, *row);
-      owner = row->owner;
-    }
-    return {{}, 0, row->fence > now ? row->fence - now : 0, 0, {}, policy};
-  });
+  auto result = Run<CoordinatorHeartbeatReply>(
+      true, LeasePolicy::kRpcTimeoutUs, [&](auto* t, auto now) -> CoordinatorHeartbeatReply {
+        changed = false;
+        auto key = Key("disk", req.disk_id);
+        auto row = Read(t, key);
+        if (!row) return {{Code::kNotFound, "unknown disk ID"}};
+        if ((!req.node_id.empty() && req.node_id != row->owner) || (!req.ip.empty() && req.ip != row->route.ip))
+          return {{Code::kConflict, "disk identity mismatch"}};
+        auto& policy = row->policy;
+        changed = req.desired && *req.desired != policy.access;
+        if (req.desired && req.expected_revision != policy.revision &&
+            (changed || !policy.revision || req.expected_revision != policy.revision - 1))
+          return {{Code::kConflict, "disk policy revision changed"}};
+        if (changed) {
+          if (policy.revision >= INT64_MAX) return {{Code::kOutOfRange, "disk policy revision exhausted"}};
+          policy = {*req.desired, policy.revision + 1};
+          row->fence = policy.access == DiskAccess::Active ? 0 : row->expiry;
+          Save(t, key, *row);
+          owner = row->owner;
+        }
+        return {{}, 0, row->fence > now ? row->fence - now : 0, 0, {}, policy};
+      });
   if (result.status.ok() && changed)
     LOG(INFO, (kytestore::logging::Fields{0, owner, req.disk_id}),
         "event=disk_policy cluster_id=%llu access=%s revision=%llu", (unsigned long long)cluster_id_,
@@ -305,7 +308,7 @@ RootHeartbeatReply Registry::ManageDisk(const DiskPolicyRequest& req) {
   return result;
 }
 Result Registry::PublishService(std::string_view role, const ControlServiceReport& m) {
-  if (role != "rs" && role != "ms") return {Code::kInvalidArgument, "unknown service role"};
+  if (role != kCoordinatorRole && role != "ms") return {Code::kInvalidArgument, "unknown service role"};
   if (auto s = MembershipPolicy::Validate(m); !s.ok()) return s;
   return Run<Result>(true, LeasePolicy::kRpcTimeoutUs, [&](auto* t, auto now) -> Result {
     auto key = Key(role, Endpoint(m.endpoint));
@@ -368,7 +371,7 @@ Result Registry::Inventory(const InventoryPage& p, std::vector<InventoryEntry>& 
     return {};
   });
 }
-Result OpenRoot(const MetaStoreOptions& o, uint64_t cluster, std::unique_ptr<RootStore>& out) try {
+Result OpenCoordinator(const MetaStoreOptions& o, uint64_t cluster, std::unique_ptr<CoordinatorStore>& out) try {
   out = std::make_unique<Registry>(o, cluster);
   return {};
 } catch (const Failure& e) {

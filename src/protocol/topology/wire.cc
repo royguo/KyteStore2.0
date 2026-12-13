@@ -2,7 +2,7 @@
 
 #include "protocol/frame_number.h"
 
-namespace kyte::root::topology {
+namespace kyte::coordinator::topology {
 void Wire::Encode(const Request& r, Frame& f) {
   // Reserve zero for non-join requests, so omission cannot silently claim shard zero.
   const uint64_t requested = r.op == Op::Join ? uint64_t(r.member.shard_id) + 1 : 0;
@@ -70,4 +70,4 @@ bool Wire::DecodeMember(const Frame& f, Member& m, size_t& mask_bytes) {
          kyte::protocol::ParseFrameNumber(a[6], mask_bytes) && mask_bytes <= MaskBytes(UINT16_MAX) &&
          kyte::protocol::ParseFrameNumber(a[7], m.capabilities);
 }
-}  // namespace kyte::root::topology
+}  // namespace kyte::coordinator::topology

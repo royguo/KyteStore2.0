@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-/** RootServer SDK membership within one namespace, group and fixed shard count. */
+/** Coordinator SDK membership within one namespace, group and fixed shard count. */
 public final class PluginTopology {
     /** Required zero-based shard IDs and an opaque unsigned capability byte. */
     public record Placement(List<Integer> shardIds, int capabilities) {

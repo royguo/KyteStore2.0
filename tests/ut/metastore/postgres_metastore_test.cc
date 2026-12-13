@@ -10,13 +10,13 @@
 #include <map>
 #include <thread>
 
+#include "coordinator/store.h"
 #include "metaserver/background/work_claim.h"
 #include "metaserver/metadata_gc.h"
 #include "metaserver/row_codec.h"
 #include "metaserver/sql/physical_tasks.h"
 #include "metastore/provider.h"
 #include "metastore/sql.h"
-#include "rootserver/store.h"
 #include "ut/common/metaserver_fixture.h"
 #include "ut/common/plugin_topology_contract.h"
 #include "ut/common/postgres_test_hooks.h"
@@ -671,7 +671,7 @@ static void SuccessorPrepareRetry(Fixture& f, const Writer& owner, const Committ
   const PrepareChunkGroupRequest request{pos, current.active.key};
   const auto op = f.Mut();
   PreparedChunkGroup next;
-  // The previous receipt replay left an RS failure armed. A cold peer must release its connection
+  // The previous receipt replay left a Coordinator failure armed. A cold peer must release its connection
   // before discovery and leave neither a decision nor a candidate on a failed refresh.
   auto status = f.b->PrepareChunkGroup(op, request, next);
   assert(status.code == KYTESTORE_UNAVAILABLE && !next.plan.key.chunk_id);
@@ -718,9 +718,9 @@ static void SuccessorPrepareRetry(Fixture& f, const Writer& owner, const Committ
   begin_count = nullptr;
   assert(!lose_commit_reply && transactions == 1 && status.code == KYTESTORE_OUTCOME_UNKNOWN &&
          !next.plan.key.chunk_id);
-  const auto lists = f.root.list_calls.load();
+  const auto lists = f.coordinator.list_calls.load();
   Ok(f.a->PrepareChunkGroup(lost, successor, next));
-  assert(f.root.list_calls == lists && next.creation_tag && next.predecessor == successor.predecessor);
+  assert(f.coordinator.list_calls == lists && next.creation_tag && next.predecessor == successor.predecessor);
   Ok(store.Run(f.call, false, [&](Transaction& tx) -> Status {
     const auto group_id = next.plan.key.chunk_id;
     assert(tx.Required<BlobRecord>({Table::Blob, owner.blob.low}).prepared == group_id);
@@ -734,7 +734,7 @@ static void SuccessorPrepareRetry(Fixture& f, const Writer& owner, const Committ
   auto stale = successor;
   ++stale.position.owner.epoch;
   assert(f.a->PrepareChunkGroup(f.Mut(), stale, next).code == KYTESTORE_CONFLICT && !next.plan.key.chunk_id &&
-         f.root.list_calls == lists);
+         f.coordinator.list_calls == lists);
   FenceDuringPlacement(f, replacement, admin, store);
 }
 
@@ -773,15 +773,15 @@ static void GroupPublicationRetry(MetaStoreOptions config) {
   Ok(prepared);
   assert(transactions == 1);  // A healthy successor uses the cached directory and Chunk ID range.
 
-  // A peer with no cached placement must return durable receipts even when its RS is unavailable.
-  const auto list_calls = f.root.list_calls.load();
-  f.faults.Once("ms.rs.list", KYTESTORE_UNAVAILABLE);
+  // A peer with no cached placement must return durable receipts even when its Coordinator is unavailable.
+  const auto list_calls = f.coordinator.list_calls.load();
+  f.faults.Once("ms.coordinator.list", KYTESTORE_UNAVAILABLE);
   Decision<WriteView> prior;
   Ok(f.b->OpenWrite(open_op, id, lease.session_id, prior));
   PreparedChunkGroup repeated;
   Ok(f.b->PrepareChunkGroup(prepare_op, {pos, active.active.key}, repeated));
   assert(std::get<WriteView>(prior).candidate->plan.key == initial.plan.key && repeated.plan.key == next.plan.key &&
-         f.root.list_calls == list_calls);
+         f.coordinator.list_calls == list_calls);
   const auto op = f.Mut();
   const CommitChunkGroupRequest request{
       {pos, f.chunks.Write(active.active, "hello")}, next.plan.key, active.active.key, f.chunks.CreateUnits(next)};
@@ -925,7 +925,7 @@ static void ClosePublishedTail(const MetaStoreOptions& config, TailInspection in
 
   // A peer's committed observation changes the same Group that Close will lock. The serializable
   // path must retain the bad slot and create its repair work alongside the physical Seals.
-  const auto disk = f.root.SessionFor(grant.plan.replicas[0].target);
+  const auto disk = f.coordinator.SessionFor(grant.plan.replicas[0].target);
   ReplicaObservation observation;
   if (damaged) {
     ChunkInventoryPage inventory;
@@ -1554,17 +1554,17 @@ static void DriverContract(MetaStoreOptions config) {
   assert(rows.size() == 2 && rows.back()[0] == "2");
 }
 static void MembershipContract(const MetaStoreOptions& config, uint64_t scope) {
-  using namespace kyte::root;
-  std::unique_ptr<RootStore> first, second;
+  using namespace kyte::coordinator;
+  std::unique_ptr<CoordinatorStore> first, second;
   Ok(kyte::metastore::Provider::Open(config, scope, first));
-  Ok(first->Schema(RootStore::SchemaAction::Apply));
+  Ok(first->Schema(CoordinatorStore::SchemaAction::Apply));
   Ok(kyte::metastore::Provider::Open(config, scope, second));
-  Ok(second->Schema(RootStore::SchemaAction::Check));
+  Ok(second->Schema(CoordinatorStore::SchemaAction::Check));
   kytestore::tests::PluginTopologyContract(*first, *second);
   kytestore::tests::ResourceTopologyContract(*first, *second);
   ChunkServerReport report{std::string(32, '1'), {"127.0.0.1", 6001}, {std::string(32, '2')}, 60, std::string(32, '3')};
   std::barrier start(2);
-  RootHeartbeatReply a, b;
+  CoordinatorHeartbeatReply a, b;
   std::thread peer([&] {
     start.arrive_and_wait();
     b = second->Report(report, 0);

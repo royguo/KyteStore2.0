@@ -8,7 +8,7 @@
 #include "kytestore/c/topology.h"
 
 namespace kytestore::blob::topology_api {
-// Keep one ownership contract for direct RS lists and copies of immutable peer routes.
+// Keep one ownership contract for direct Coordinator lists and copies of immutable peer routes.
 inline void Export(const std::vector<kytestore_topology_member_t>& rows, const std::vector<std::string>& bitmaps,
                    kytestore_topology_snapshot_t* snapshot) {
   if (rows.empty()) return;

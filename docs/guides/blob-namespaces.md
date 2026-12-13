@@ -9,7 +9,7 @@ flowchart LR
   A["Orders application · namespace 42"] --> SDK["Blob SDK"]
   B["Analytics application · namespace 73"] --> SDK
   subgraph cluster["Physical KyteStore cluster · one cluster_id"]
-    RS["RootServer · cluster ID and service discovery"]
+    Coordinator["Coordinator · cluster ID and service discovery"]
     MS1["MetaServer A · registered IDs in memory"]
     MS2["MetaServer B · registered IDs in memory"]
     M["Shared MetaStore · namespace registry and per-namespace names"]
@@ -19,13 +19,13 @@ flowchart LR
     MS1 -->|Placement| CS
     MS2 -->|Placement| CS
   end
-  SDK -->|Discover cluster and MS endpoints| RS
+  SDK -->|Discover cluster and MS endpoints| Coordinator
   SDK -->|Create or look up by name and namespace ID| MS1
   SDK -->|Failover| MS2
   SDK -->|Read and append Blob data| CS
 ```
 
-Operators configure `cluster-id` on RootServer. SDKs discover that physical ID from the RootServer seeds. MetaServer and ChunkServer use the discovered ID for cluster membership. Business namespaces share these services and disks. They isolate Blob names and catalog listings. Callers that know a registered ID can use it. [Service discovery and configuration](../design/service-discovery.md)
+Operators configure `cluster-id` on Coordinator. SDKs discover that physical ID from the Coordinator seeds. MetaServer and ChunkServer use the discovered ID for cluster membership. Business namespaces share these services and disks. They isolate Blob names and catalog listings. Callers that know a registered ID can use it. [Service discovery and configuration](../design/service-discovery.md)
 
 | Field | Scope | Example |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ Operators configure `cluster-id` on RootServer. SDKs discover that physical ID f
 
 ## Create and use a namespace
 
-Use the packaged `blob_tool` from `output/release/server/tools/`. Set `KYTE_ROOTSERVER_ENDPOINTS` to the RootServer RPC seeds for the target cluster, or pass `--rs HOST:PORT` to each command. These examples assume namespace 42 and the sample names are free. [Build and run the tools](../../tools/README.md)
+Use the packaged `blob_tool` from `output/release/server/tools/`. Set `KYTE_COORDINATOR_ENDPOINTS` to the Coordinator RPC seeds for the target cluster, or pass `--coordinator HOST:PORT` to each command. These examples assume namespace 42 and the sample names are free. [Build and run the tools](../../tools/README.md)
 
 ```sh
 blob_tool namespace-create --namespace-id 42 --name orders --description "Order events"

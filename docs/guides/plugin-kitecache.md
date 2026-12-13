@@ -16,7 +16,7 @@ Below the Blob SDK, blue lines show metadata RPCs and green lines show Blob I/O.
 
 ## Run the example
 
-Use a KyteStore cluster with RootServer (RS), MetaServer (MS) and at least three writable ChunkServer placements. Create a dedicated [business namespace](../../README.md#blob-namespaces) first. The example below assumes that its ID is 7. It creates a persistent cache configuration with 1 GiB of user capacity, one shard and eight buckets. The peer endpoint uses loopback for this single-host example.
+Use a KyteStore cluster with Coordinator, MetaServer (MS) and at least three writable ChunkServer placements. Create a dedicated [business namespace](../../README.md#blob-namespaces) first. The example below assumes that its ID is 7. It creates a persistent cache configuration with 1 GiB of user capacity, one shard and eight buckets. The peer endpoint uses loopback for this single-host example.
 
 Install the [build prerequisites](../design/build.md) including the Snappy development package with CMake support. From the checkout root, build the SDK once, then build KiteCache separately.
 
@@ -26,7 +26,7 @@ Install the [build prerequisites](../design/build.md) including the Snappy devel
 ./plugin/kitecache/examples/run.sh 127.0.0.1:9700 7
 ```
 
-Replace the last two arguments with the RS endpoint and test namespace ID. The [example](../../plugin/kitecache/examples/example.cc) links against the installed packages, inserts a key with a 60-second TTL, reads it, extends its lifetime, flushes, inspects usage, reads the published value through a separate Follower registration, deletes the key and flushes again. Look for `value=hello`, `follower=hello` and `exists_after_delete=false`. Run the same command again to reopen the instance. Its descriptor and empty bucket directory can outlive the process.
+Replace the last two arguments with the Coordinator endpoint and test namespace ID. The [example](../../plugin/kitecache/examples/example.cc) links against the installed packages, inserts a key with a 60-second TTL, reads it, extends its lifetime, flushes, inspects usage, reads the published value through a separate Follower registration, deletes the key and flushes again. Look for `value=hello`, `follower=hello` and `exists_after_delete=false`. Run the same command again to reopen the instance. Its descriptor and empty bucket directory can outlive the process.
 
 The driver installs the header, static archives and CMake package under `output/kitecache/`. For a custom installation set `KYTESTORE_SDK_ROOT` and `KITECACHE_ROOT` to the matching prefixes when running the example. An external application can use [the example CMake project](../../plugin/kitecache/examples/CMakeLists.txt) as a starting point.
 
@@ -50,9 +50,9 @@ kytestore::Status Join(const kytestore::Sdk& sdk, uint32_t local_ipv4, uint16_t 
 }
 ```
 
-Call `Join` with shard 0 on one host and shard 1 on the other. Use the same pre-created namespace and a reachable host-order IPv4 address on each host. The default port is ephemeral. RS assigns the SDK IDs. Each writer serves 64 buckets with 512 MiB of user capacity each.
+Call `Join` with shard 0 on one host and shard 1 on the other. Use the same pre-created namespace and a reachable host-order IPv4 address on each host. The default port is ephemeral. Coordinator assigns the SDK IDs. Each writer serves 64 buckets with 512 MiB of user capacity each.
 
-**Upgrade** — Deploy MS and the Blob SDK with batch renewal support first. Use SDK ABI 18, RS topology protocol 4 and KiteCache peer format `KCV3` together. Upgrade all KiteCache clients together. The `KiteCache/6` descriptor selects `KiteCacheFiles/5` directories with immutable Blob IDs. Opening a version 4 or 5 descriptor returns `UNSUPPORTED` and leaves the old data intact. Start in a fresh namespace and warm the cache from the application source.
+**Upgrade** — Deploy MS and the Blob SDK with batch renewal support first. Use SDK ABI 18, Coordinator topology protocol 4 and KiteCache peer format `KCV3` together. Upgrade all KiteCache clients together. The `KiteCache/6` descriptor selects `KiteCacheFiles/5` directories with immutable Blob IDs. Opening a version 4 or 5 descriptor returns `UNSUPPORTED` and leaves the old data intact. Start in a fresh namespace and warm the cache from the application source.
 
 | Setting | Contract |
 |---|---|
@@ -90,15 +90,15 @@ The writer serves shards 0 and 2. The reader subscribes to 1 and 3. To accept wr
 
 | Event | Result |
 |---|---|
-| Reader requires more buckets than `follower.max_open_buckets` | Initialization returns `INVALID_ARGUMENT` with the required and configured counts before any MS lookup or RS registration. |
+| Reader requires more buckets than `follower.max_open_buckets` | Initialization returns `INVALID_ARGUMENT` with the required and configured counts before any MS lookup or Coordinator registration. |
 | Any requested shard already has a writer | The whole writer registration fails with `CONFLICT`. No subset becomes active. |
 | No live writer for a shard | Mutations return `UNAVAILABLE` once cached routes expire. Subscribed readers can still use published views. |
 | Writer exits | Start a replacement with explicit IDs after shutdown or lease expiry. No other process changes its list. |
-| One writer grant is lost | All shards on that writer stop serving. The peer stops renewing its RS registration. [Diagnose and restart the writer](#restart-a-stopped-writer). |
+| One writer grant is lost | All shards on that writer stop serving. The peer stops renewing its Coordinator registration. [Diagnose and restart the writer](#restart-a-stopped-writer). |
 
 ## Routing and ownership
 
-See [KiteCache routing and writer authority](../design/kitecache.md) for the relationship between registration, effective placement and MS grants. A writer serves only while it holds every configured grant. A cached RS entry can briefly outlive that authority.
+See [KiteCache routing and writer authority](../design/kitecache.md) for the relationship between registration, effective placement and MS grants. A writer serves only while it holds every configured grant. A cached Coordinator entry can briefly outlive that authority.
 
 `KiteCache::BucketForKey` hashes the binary key with FNV-1a and reduces it modulo `bucket_count`. Bucket `i` always belongs to shard `i % shard_count`. Only a writer that holds the MS grant and the bucket binding can publish data.
 
@@ -107,9 +107,9 @@ sequenceDiagram
     participant App as Application
     participant A as Origin SDK
     participant B as Selected peer
-    participant RS as RootServer
+    participant Coordinator
     loop Background refresh
-        A->>RS: Load registered endpoints and shard lists
+        A->>Coordinator: Load registered endpoints and shard lists
         A->>A: Build and install local routes
     end
     App->>A: KV operation, age 0
@@ -133,7 +133,7 @@ sequenceDiagram
 
 Routing uses a local snapshot. Background membership refresh can lag behind a change. A forwarding origin sends one `KCV3` request at most. A peer rejects an age other than 1. Stale routes, unavailable views and interrupted requests return directly to the caller. A lost mutation response can mean `OUTCOME_UNKNOWN`. Cold file reads can still fetch Blob data.
 
-- `Info()` returns the SDK ID and first registered shard. `Topology()` copies the cached peer membership. `TopologySnapshot::Shards(id)` lists RS roles. `BucketOwner()` reports a writer endpoint only when the peer snapshot and local routing table agree. This hint cannot guarantee remote readiness.
+- `Info()` returns the SDK ID and first registered shard. `Topology()` copies the cached peer membership. `TopologySnapshot::Shards(id)` lists Coordinator roles. `BucketOwner()` reports a writer endpoint only when the peer snapshot and local routing table agree. This hint cannot guarantee remote readiness.
 - `LocalShard()` reports configured `shard_ids`, active writer `grants` and writable `buckets`. Readers have no grants. Compare each grant with its own shard ID and fence.
 - A temporary timeout keeps the old deadline and triggers a retry. A stale fence or an expired deadline stops all local KV calls, forwarding and publication on this writer. Other writers and readers keep their roles.
 
@@ -147,7 +147,7 @@ For example, a writer with 257 shards sends two MS requests per round, covering 
 event=kitecache_writer_stopped namespace_id=2 sdk_id=1 shard_id=0 fence=1 shard_count=257
 reason=lease_expired code=10 status=deadline_exceeded cause=0 cause_status=ok
 lease_ms=9000 last_confirmed_send_age_ms=8154 last_step=ms_renewal
-rs_heartbeat=stopped action=restart_writer
+coordinator_heartbeat=stopped action=restart_writer
 ```
 
 Here 8,154 ms have elapsed since the start of the last fully confirmed round. That exceeds the default 8,000 ms local limit. An explicit rejection identifies the failing shard. On a timeout during an MS request, `shard_id` identifies the first shard in that batch. Check the whole assignment.
@@ -157,8 +157,8 @@ Use the terminal event's `reason` to choose the first check.
 | Reason | First check |
 |---|---|
 | `ms_renewal` or `ms_inspection` | Compare the logged owner and fence with the current MS grant. Look for a rejected heartbeat or a changed publication. |
-| `lease_expired` | Compare `last_confirmed_send_age_ms` with the local cutoff. Use `last_step` to distinguish an RS membership check, MS renewal or waiting for the next round. Check process pauses, MS latency and RS route freshness. A timeout can occur before a failed reply arrives, so `cause_status=ok` can accompany `status=deadline_exceeded`. |
-| `rs_membership` | Check the registered endpoint, SDK ID and shard list from another live SDK. |
+| `lease_expired` | Compare `last_confirmed_send_age_ms` with the local cutoff. Use `last_step` to distinguish a Coordinator membership check, MS renewal or waiting for the next round. Check process pauses, MS latency and Coordinator route freshness. A timeout can occur before a failed reply arrives, so `cause_status=ok` can accompany `status=deadline_exceeded`. |
+| `coordinator_membership` | Check the registered endpoint, SDK ID and shard list from another live SDK. |
 | `ms_publication` | Verify the published bucket after restart. A lost publication reply can hide a committed update. |
 | `bucket_failure` | Check application memory pressure and the logged status before restarting. |
 
@@ -166,7 +166,7 @@ Use the terminal event's `reason` to choose the first check.
 
 1. Inspect `LocalShard()` and `GetMetricsText()` on the stopped writer. The configured `shard_ids` remain visible, `grants` and `buckets` are empty, and `kytestore_kitecache_active_writer` is zero. New KV calls and `Flush()` return `CONFLICT`.
 2. Stop new application calls and let in-flight calls finish. Call `Close()` and then `Initialize(sdk, options)` with the same namespace and intended `shard_ids`. To keep the old process for diagnosis, start a separate writer after the old registrations and grants expire.
-3. If startup returns `CONFLICT` or `BUSY`, check the [KiteCache dashboard](cluster-admin.md#investigate-a-writer-outage-or-stale-follower) and the topology on another live SDK. RS membership and MS grants expire independently. If another writer already serves the shards, use it. Otherwise retry initialization with backoff.
+3. If startup returns `CONFLICT` or `BUSY`, check the [KiteCache dashboard](cluster-admin.md#investigate-a-writer-outage-or-stale-follower) and the topology on another live SDK. Coordinator membership and MS grants expire independently. If another writer already serves the shards, use it. Otherwise retry initialization with backoff.
 4. Before resuming traffic, verify that `LocalShard()` reports a grant for every requested shard and the active writer gauge is one. Other SDKs learn the new endpoint during background refresh. A request using an old route can still fail during that interval.
 
 There is no automatic restart or reader promotion. A delayed successful heartbeat cannot restore the old instance. To limit the number of shards affected by a single process failure, distribute fixed shard sets across more writer instances.
@@ -355,7 +355,7 @@ The plugin driver builds and runs `kitecache_ut` separately from core UT. With t
 ./plugin/kitecache/test-chaos.sh --large-files
 ```
 
-The first command starts a private cluster and exercises forwarding, writer conflicts, explicit restarts, eviction, file cleanup and recovery. The second uses four 2 GiB disk images to exercise a 160 MiB flush, cold reopen and secondary reads after deletion. On a shared filesystem, include those 8 GiB when checking free space. Run this case separately if concurrent ChunkServer tests would reach their 90% disk write watermark. Select `--forwarding`, `--house-cleaner` or `--recovery` for a focused run. With custom directories, pass the core UT build and KiteCache build as the first two arguments. See the [test catalog](../../tests/README.md) and [shared SDK, RS and MS interfaces](../design/plugin-runtime.md).
+The first command starts a private cluster and exercises forwarding, writer conflicts, explicit restarts, eviction, file cleanup and recovery. The second uses four 2 GiB disk images to exercise a 160 MiB flush, cold reopen and secondary reads after deletion. On a shared filesystem, include those 8 GiB when checking free space. Run this case separately if concurrent ChunkServer tests would reach their 90% disk write watermark. Select `--forwarding`, `--house-cleaner` or `--recovery` for a focused run. With custom directories, pass the core UT build and KiteCache build as the first two arguments. See the [test catalog](../../tests/README.md) and [shared SDK, Coordinator and MS interfaces](../design/plugin-runtime.md).
 
 Run `./plugin/kitecache/test-chaos.sh --follower` to check incremental opens, deleted keys, writer restarts and read availability after file reclamation. For repeated training worker failures, select a new report path and run the following on one development host.
 

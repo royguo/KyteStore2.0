@@ -2,10 +2,10 @@
 #include <algorithm>
 
 #include "client/chunk_profile.h"
+#include "coordinator/membership.h"
 #include "metaserver/group_claim_policy.h"
 #include "metaserver/placement_options.h"
 #include "metaserver/types.h"
-#include "rootserver/membership.h"
 
 namespace kyte::meta {
 struct ServiceOptions {
@@ -47,7 +47,7 @@ struct ServiceOptions {
       86400;  // Seconds between disk walks. Zero pauses automatic inventory for catalog recovery.
   uint32_t creation_probe_max_attempts = 10;  // Failed executions before a retired unbound unit awaits inventory.
   constexpr uint64_t PlacementWalkBudgetUs() const noexcept {
-    return std::max(root::LeasePolicy::kRpcTimeoutUs, 2 * placement_refresh_us);
+    return std::max(coordinator::LeasePolicy::kRpcTimeoutUs, 2 * placement_refresh_us);
   }
   // Embedded builds without Photon use at most 32 native workers.
   unsigned PhysicalDepth() const noexcept;

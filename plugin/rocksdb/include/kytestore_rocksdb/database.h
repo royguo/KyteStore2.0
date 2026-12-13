@@ -11,7 +11,7 @@ namespace kytestore_rocksdb {
 enum class Mode { Primary, Secondary };
 
 struct Connection {
-  std::string endpoints;         // Comma-separated KyteStore RootServer RPC seeds.
+  std::string endpoints;         // Comma-separated KyteStore Coordinator RPC seeds.
   std::string directory;         // Logical database directory shared by all clients of this database.
   uint16_t replicas = 3;         // Copies for newly created Blobs, on distinct ChunkServer nodes.
   uint16_t namespace_id = 0;     // Registered business ID. Zero selects the built-in default (1).

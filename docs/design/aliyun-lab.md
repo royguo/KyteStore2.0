@@ -16,8 +16,8 @@ python3 deploy/aliyun/lab.py bench --approve RUN_ID
 |---|---|---:|---:|---|
 | mini-cluster | 8 × `ecs.i5.2xlarge` | 8 / 64 | 20 Gbit/s | One CS per host, 1,788 GiB local NVMe, 1 TiB image |
 | mini-cluster | 4 × `ecs.c9ae.24xlarge` | 96 / 192 | 50 Gbit/s | Four SDKs per host |
-| mini-cluster | 1 × `ecs.g8i.4xlarge` | 16 / 64 | 12 Gbit/s | RS, MS and PostgreSQL |
-| single | 1 × `ecs.i4r.4xlarge` | 16 / 128 | 8 Gbit/s | One RS, MS, PostgreSQL, CS and SDK on the same host, 894 GiB local NVMe, 768 GiB image |
+| mini-cluster | 1 × `ecs.g8i.4xlarge` | 16 / 64 | 12 Gbit/s | Coordinator, MS and PostgreSQL |
+| single | 1 × `ecs.i4r.4xlarge` | 16 / 128 | 8 Gbit/s | One Coordinator, MS, PostgreSQL, CS and SDK on the same host, 894 GiB local NVMe, 768 GiB image |
 
 - Both presets use one preallocated `device.img` on ext4 per CS, the default SPDK AIO engine and a 40 GiB PL1 boot disk per host. PostgreSQL and its WAL use a 16 GiB tmpfs.
 - Mini-cluster uses EC_UAW 4+2 with two redo Chunks and 512 KiB stripes. Single uses one replica and local TCP. Both use 64 MiB Chunks and 4 GiB Blobs.
@@ -36,14 +36,14 @@ The default is Hangzhou zone J. All four `ecs.gn8is.4xlarge` instances share a p
 | GPU hosts | Inference processes on each host | KyteStore services | Storage |
 |---|---|---|---|
 | GPU 1–3 (`StorageNodes`) | vLLM, LMCache and the KyteStore adapter | One ChunkServer per host with a distinct node ID | One separately billed 1 TiB premium elastic ephemeral disk per host for KV data |
-| GPU 4 (`MetadataNode`) | vLLM, LMCache and the same adapter | RootServer, MetaServer and PostgreSQL | PostgreSQL data and WAL on the boot ESSD during the lab |
+| GPU 4 (`MetadataNode`) | vLLM, LMCache and the same adapter | Coordinator, MetaServer and PostgreSQL | PostgreSQL data and WAL on the boot ESSD during the lab |
 
-The ROS stack exports `InstanceIds` and `PrivateIps` for all four inference hosts, `StoragePrivateIps` for the three ChunkServers, and `MetadataPrivateIp` for the control services. Give every adapter the same `RootServerEndpoint` and cache namespace. At Blob creation set `replica_type = KYTESTORE_REPLICA` and set `replica_count` to the exported `CacheReplicaCount` (2). The SDK default is three. MS places each Chunk Group on two distinct eligible nodes. The SDK writes directly to both ChunkServers and needs both acknowledgements. A published range can be read from either eligible copy. The third CS provides a further placement candidate. Losing GPU 4 takes down discovery, the metadata service and its database together. [Blob SDK](sdk.md#redundancy-at-blob-creation) · [Elastic ephemeral disks](https://help.aliyun.com/zh/ecs/user-guide/elastic-ephemeral-disks)
+The ROS stack exports `InstanceIds` and `PrivateIps` for all four inference hosts, `StoragePrivateIps` for the three ChunkServers, and `MetadataPrivateIp` for the control services. Give every adapter the same `CoordinatorEndpoint` and cache namespace. At Blob creation set `replica_type = KYTESTORE_REPLICA` and set `replica_count` to the exported `CacheReplicaCount` (2). The SDK default is three. MS places each Chunk Group on two distinct eligible nodes. The SDK writes directly to both ChunkServers and needs both acknowledgements. A published range can be read from either eligible copy. The third CS provides a further placement candidate. Losing GPU 4 takes down discovery, the metadata service and its database together. [Blob SDK](sdk.md#redundancy-at-blob-creation) · [Elastic ephemeral disks](https://help.aliyun.com/zh/ecs/user-guide/elastic-ephemeral-disks)
 
-Before loading the model, check the storage registrations from GPU 4 using the exported `RootServerEndpoint` as `RS`. Expect one MS and three placement-eligible disks with distinct node IDs.
+Before loading the model, check the storage registrations from GPU 4 using the exported `CoordinatorEndpoint` as `Coordinator`. Expect one MS and three placement-eligible disks with distinct node IDs.
 
 ```sh
-admin_tool topology --rs "$RS"
+admin_tool topology --coordinator "$Coordinator"
 ```
 
 For a cross-host trial use the same model revision, KV format and tensor-parallel layout (one GPU per inference instance). Publish a prefix from GPU 1, then request it with empty GPU and host caches on GPU 4. Every shared-cache payload read on GPU 4 must come from a remote CS. Repeat on the other workers and compare cold prefill, local reuse and shared reuse. Record P50/P95 time to first token, reused tokens, private NIC bytes and cache-disk throughput.

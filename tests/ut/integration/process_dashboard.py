@@ -71,50 +71,50 @@ class Process:
         return until(check)
 
 
-def main(rs, ms, cs, console):
+def main(coordinator, ms, cs, console):
     subprocess.run(["go", "test", "-mod=readonly", "./..."],
                    cwd=Path(__file__).resolve().parents[3] / "adminserver", check=True)
     with tempfile.TemporaryDirectory(dir=os.environ.get("KYTE_TEST_DATA")) as tmp, ExitStack() as stack:
         path = Path(tmp)
         history = path / "operator.log"
         history.write_text("".join(f"line {i}\n" for i in range(250)))
-        root = Process(stack, path / "rs.log", rs,
+        coordinator_process = Process(stack, path / "coordinator.log", coordinator,
                        ["serve", "--port=0", "--cluster-id=7411", f"--dashboard-log-file={history}"])
-        port = root.match(r"listening 127\.0\.0\.1 (\d+)")
-        seed = f"--rootserver-endpoints=127.0.0.1:{port}"
+        port = coordinator_process.match(r"listening 127\.0\.0\.1 (\d+)")
+        seed = f"--coordinator-endpoints=127.0.0.1:{port}"
         meta = Process(stack, path / "ms.log", ms,
                        ["serve", "--port=0", seed, "--heartbeat-interval-seconds=1", "--physical-workers=4"])
-        assert root.get("/api/status")["phase"] == "waiting for metastore schema"
+        assert coordinator_process.get("/api/status")["phase"] == "waiting for metastore schema"
         assert meta.get("/api/status")["phase"].startswith("waiting")
-        for p in (root, meta):
+        for p in (coordinator_process, meta):
             assert "Earlier entries" in p.get("/dashboard")
             p.get("/api/config", 405, "POST")
             p.get("/absent", 404)
             assert p.get("/metrics").endswith("# EOF\n")
-        page = root.get("/api/logs")
+        page = coordinator_process.get("/api/logs")
         assert page["text"].splitlines() == [f"line {i}" for i in range(150, 250)]
         before = page["before"]
         with history.open("a") as log:
             log.write("new tail\n")
-        second = root.get("/api/logs?before=" + before)
+        second = coordinator_process.get("/api/logs?before=" + before)
         assert second["text"].splitlines() == [f"line {i}" for i in range(50, 150)]
-        assert root.get("/api/logs?before=" + second["before"])["text"].splitlines() == [f"line {i}" for i in range(50)]
-        assert root.get("/api/logs")["text"].endswith("new tail\n")
+        assert coordinator_process.get("/api/logs?before=" + second["before"])["text"].splitlines() == [f"line {i}" for i in range(50)]
+        assert coordinator_process.get("/api/logs")["text"].endswith("new tail\n")
         history.rename(path / "old.log")
         history.write_text("replacement\n")
-        assert root.get("/api/logs?before=" + before, 409)
-        assert root.get("/api/logs")["text"] == "replacement\n"
+        assert coordinator_process.get("/api/logs?before=" + before, 409)
+        assert coordinator_process.get("/api/logs")["text"] == "replacement\n"
         assert meta.get("/api/logs")["source"] == "file"
-        subprocess.run([rs, "schema", "apply", "--cluster-id=7411"], check=True, timeout=15)
-        rs_view = root.serving()
-        assert rs_view["queues"][0][0:2] == ["Busy RPC workers", "Control RPC listener threads"]
+        subprocess.run([coordinator, "schema", "apply", "--cluster-id=7411"], check=True, timeout=15)
+        coordinator_view = coordinator_process.serving()
+        assert coordinator_view["queues"][0][0:2] == ["Busy RPC workers", "Control RPC listener threads"]
         subprocess.run([ms, "schema", "apply", seed], check=True, timeout=25)
         ms_view = meta.serving()
         assert any(q[0] == "Physical RPC" and q[3] == 4 for q in ms_view["queues"])
         physical = {r[0]: r for r in meta.get("/api/config")}["physical-max-inflight"]
         assert physical[1:3] == ["4", "command-line"]
         assert ms_view["rss_bytes"] > 0 and ms_view["threads"] > 1
-        rows = {r[0]: r for r in root.get("/api/config")}
+        rows = {r[0]: r for r in coordinator_process.get("/api/config")}
         assert rows["cluster-id"][1:] == ["7411", "command-line", False]
         assert rows["metastore-password"][1] in ("unset", "configured (redacted)")
         assert rows["metastore-host"][2] == "environment"
@@ -148,9 +148,9 @@ def main(rs, ms, cs, console):
         assert len(ids) == 2 and len(node_ids) == 1 and all(ids) and all(node_ids)
         if browser := os.environ.get("KYTE_TEST_DASHBOARD_BROWSER"):
             from process_dashboard_browser import verify_browser
-            verify_browser(browser, root, meta, disks[0], history)
+            verify_browser(browser, coordinator_process, meta, disks[0], history)
         from cluster_admin import verify_console
-        verify_console(path, console, root, port, disks, ids, until, Path(cs).with_name("kyte_chunk_demo"))
+        verify_console(path, console, coordinator_process, port, disks, ids, until, Path(cs).with_name("kyte_chunk_demo"))
 
 
 if __name__ == "__main__":

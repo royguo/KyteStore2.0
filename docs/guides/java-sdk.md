@@ -76,8 +76,8 @@ These APIs are part of the Blob JAR. They share the client's C ABI implementatio
 | C++ interface | Java entry point | What the caller manages |
 | --- | --- | --- |
 | `Sdk` lease methods | `client.leases(42)` | Named MetaServer grants, renewal deadlines and fenced Blob publication |
-| `ResourceTopology` | `client.resourceTopology(42, directory)` | RootServer ownership of resources by named groups in one assignment map |
-| `PluginTopology` | `client.topology(42, group, shardCount)` | RootServer registrations of SDK endpoints and their shard placements |
+| `ResourceTopology` | `client.resourceTopology(42, directory)` | Coordinator ownership of resources by named groups in one assignment map |
+| `PluginTopology` | `client.topology(42, group, shardCount)` | Coordinator registrations of SDK endpoints and their shard placements |
 | `PeerConnection` | `topology.openPeer(...)` or `topology.openPeerWithBackgroundRoutes(...)` | An independent TCP pool, registration, automatic heartbeats and a concurrent binary handler |
 
 Use `BlobName.of(...)` for UTF-8 identifiers or `BlobName.ofBytes(...)` for exact bytes. Java `long` carries all 64 bits of owner IDs, resource IDs, revisions and fences. Compare unsigned values with `Long.compareUnsigned`.
@@ -146,11 +146,11 @@ Build from the source checkout and point `sdk` at the unpacked SDK, or at the pr
 sdk="$PWD/output/release/sdk"
 ```
 
-Set `KYTE_RS_ENDPOINT` to a reachable RootServer, and choose a new Blob name for each run. The source-file launcher below requires a JDK. It creates a single-replica Blob, waits for an asynchronous append, publishes its size and reads the bytes through a new handle. On success it prints `hello from Java`. The Blob remains available under the supplied name.
+Set `KYTE_COORDINATOR_ENDPOINTS` to a reachable Coordinator, and choose a new Blob name for each run. The source-file launcher below requires a JDK. It creates a single-replica Blob, waits for an asynchronous append, publishes its size and reads the bytes through a new handle. On success it prints `hello from Java`. The Blob remains available under the supplied name.
 
 ```sh
 java -Djava.library.path="$sdk/libs" -cp "$sdk/bindings/java/*" \
-  "$sdk/bindings/java/examples/BlobExample.java" "$KYTE_RS_ENDPOINT" examples/java-001
+  "$sdk/bindings/java/examples/BlobExample.java" "$KYTE_COORDINATOR_ENDPOINTS" examples/java-001
 ```
 
 Put the JAR on your application's classpath and point `java.library.path` at the native libraries from the same SDK. A compiled application needs a Java 17+ runtime. The JNI library finds `libkytestore_sdk` and its dependencies beside it. A host-linked `--install-only` build uses `$sdk/lib` and the build host's dependency paths.

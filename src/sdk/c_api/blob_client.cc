@@ -5,10 +5,10 @@
 #include <stdexcept>
 
 #include "common/system_util.h"
+#include "coordinator/membership.h"
 #include "kytestore/c/blob.h"
 #include "kytestore/c/io_limits.h"
 #include "metaserver/blob_usage.h"
-#include "rootserver/membership.h"
 #include "sdk/c_api/client_handle.h"
 #include "sdk/core/blob_directory.h"
 #include "sdk/core/blob_handle.h"
@@ -237,11 +237,11 @@ kytestore_blob_status_t kytestore_blob_client_init_with_rdma_params(kytestore_bl
   if (options.io_threads > KYTESTORE_BLOB_MAX_IO_THREADS ||
       options.max_inflight_rpcs > KYTESTORE_BLOB_MAX_INFLIGHT_RPCS)
     return BlobClient::Invalid;
-  auto endpoints = options.rootserver_endpoints;
+  auto endpoints = options.coordinator_endpoints;
   if (!client || *client || !endpoints.data || !endpoints.size) return BlobClient::Invalid;
   try {
     std::vector<kytestore::ChunkServerEndpoint> parsed;
-    if (!kyte::root::MembershipPolicy::ParseEndpoints({endpoints.data, endpoints.size}, parsed).ok())
+    if (!kyte::coordinator::MembershipPolicy::ParseEndpoints({endpoints.data, endpoints.size}, parsed).ok())
       return BlobClient::Invalid;
     auto runtime = std::make_shared<kytestore::blob::BlobRuntime>(
         std::move(parsed), options, io, static_cast<kytestore::TransportProtocol>(transport_protocol), params);

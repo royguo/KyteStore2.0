@@ -1,5 +1,5 @@
-# Add the reachable RootServer seeds for one cluster. Other settings use the SDK defaults.
-rootserver-endpoints:
+# Add the reachable Coordinator seeds for one cluster. Other settings use the SDK defaults.
+coordinator-endpoints:
   - "127.0.0.1:9700"
 
 # TCP (default) or RDMA. If the first protocol cannot bind, the SDK tries the other advertised port on the same disk.
