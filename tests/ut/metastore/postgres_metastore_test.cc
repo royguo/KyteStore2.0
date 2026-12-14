@@ -1399,8 +1399,8 @@ static void NamespaceExchangeContract(Fixture& f) {
     assert(state.blob.low == ids[i].low && map.info.blob.low == ids[i].low);
     assert(std::get<WriteView>(writer).owner.blob.low == ids[i].low);
   }
-  // The original catalog uses at most six exchanges for each of these read transactions.
-  assert(stat[0] && stat[0] <= 6 && stat[0] == stat[1]);
+  // The primary and schema guards share one statement with Stat, followed by session cleanup.
+  assert(stat[0] == 2 && stat[0] == stat[1]);
   assert(open[0] && open[0] <= 6 && open[0] == open[1]);
   assert(open_write[0] && open_write[0] <= 23 && open_write[0] == open_write[1]);
   BlobId found{};
@@ -1421,6 +1421,35 @@ static void NamespaceExchangeContract(Fixture& f) {
   std::cout << "namespace SQL exchanges: create=1 lookup=" << lookup[1] << " list=" << listing[1] << " stat=" << stat[1]
             << " open_empty_reader=" << open[1] << " open_writer=" << open_write[1] << " cold_lookup=" << cold
             << " unknown_lookup=" << unknown << '\n';
+}
+
+static void ReadMapExchangeContract(const MetaStoreOptions& config) {
+  constexpr uint64_t scope = 7478;
+  SqlMetadataStore writer(config, scope), peer(config, scope);
+  Fixture f(writer, peer, scope);
+  const auto id = f.SeedSealedGroup("read-map-budget");
+  BlobReadMap map;
+  bool same = false;
+  const auto read = [&](ReadMapStamp stamp, bool bypass = false, uint64_t eof = 4096) {
+    unsigned commands = 0;
+    command_count = &commands;
+    auto status = f.b->ReadMapIfChanged(f.call, stamp, map, same, bypass);
+    command_count = nullptr;
+    Ok(status);
+    assert(map.Valid(id) && map.info.eof == eof);
+    return commands;
+  };
+  const auto cold = read({id});
+  assert(!same && cold == 8);
+  const ReadMapStamp stamp{id, map.info.first, map.info.eof, map.info.map_version};
+  assert(read({id}) == 6 && !same);
+  assert(read(stamp) == 2 && same);
+  // A source failure must fetch both Mapping and Group even with a matching candidate.
+  assert(read(stamp, true) == cold && !same);
+  Decision<AdoptedEnd> end;
+  Ok(f.a->TruncateBlob(f.Mut(), id, 1024, f.Guard(id), end));
+  // A stale stamp and stale server cache pay for a point read and one complete transaction.
+  assert(read(stamp, false, 1024) == cold + 2 && !same && map.info.map_version > stamp.map_version);
 }
 
 static void NameLookupContract(const MetaStoreOptions& config) {
@@ -1693,6 +1722,7 @@ int Entry(int, char**) {
   }
   SessionGcContract(config);
   NameLookupContract(config);
+  ReadMapExchangeContract(config);
   {
     constexpr uint64_t scope = 7403;
     SqlMetadataStore writer(config, scope), peer(config, scope);

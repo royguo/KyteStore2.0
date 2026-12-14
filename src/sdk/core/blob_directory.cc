@@ -193,10 +193,11 @@ Result BlobDirectory::Catalog(CatalogWire::Op op, BlobCreateOptions blob, BlobId
   return result;
 }
 
-Status BlobDirectory::OpenRead(BlobId id, kyte::meta::BlobReadMap& map, Lease& retained) {
+Status BlobDirectory::OpenRead(BlobId id, kyte::meta::BlobReadMap& map, Lease& retained, bool bypass_cache) {
   Lease encoded(memory_);
   kyte::meta::RowWriter input;
   input(id);
+  if (bypass_cache) input(true);
   kyte::meta::OperationId request{};
   std::string output;
   return Exchange(Wire::Op::OpenRead, id, request, input.data, output, encoded, &map, &retained);

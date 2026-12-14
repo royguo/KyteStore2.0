@@ -31,6 +31,7 @@ class SqlMetadataStore final : public MetadataStore {
   Status RunCatalogMaintenance(const Call&, const std::function<Status(Transaction&)>&) override;
   Status RunWorkResult(const Call&, const std::function<Status(Transaction&)>&) override;
   Status RunWorkClaim(const Call&, const std::function<Status(Transaction&)>&) override;
+  bool PreferPointReads() const override { return postgres_; }
   Status ReadOne(const Call&, const StoreKey&, std::optional<StoreRow>&) override;
   Status ReadMapSnapshot(const Call&, const std::function<Status(Transaction&)>&) override;
 

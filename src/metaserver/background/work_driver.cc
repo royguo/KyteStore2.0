@@ -70,6 +70,7 @@ std::string Service::WorkMetricsText() const {
   return out.Finish();
 }
 void Service::WorkMetrics(protocol::OpenMetricsCounters& out) const {
+  read_maps_.Metrics(out);
   out.Family("kytestore_metaserver_offline_disk_scan_pages");
   out.Sample(offline_pages_.load(std::memory_order_relaxed));
   out.Family("kytestore_metaserver_offline_disk_checks");

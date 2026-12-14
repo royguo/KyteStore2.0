@@ -938,6 +938,9 @@ struct Cases {
     Decision<AdoptedEnd> end;
     Ok(f.a->CloseWriter(f.Mut(), {Position(writer), proof}, end));
     Ok(f.Pump());
+    BlobReadMap visible;
+    Ok(f.b->OpenRead(f.call, id, visible));
+    assert(visible.Locate(0, bytes.size()).eligible_slots == 1);
     Ok(f.a->RequestChunkCheck(f.call,
                               {id, plan.key.chunk_id, slot.slot, slot.target, slot.unit_chunk_id, slot.unique_id}));
     for (unsigned i = 0; i < 2; ++i) {
@@ -950,6 +953,7 @@ struct Cases {
     BlobReadMap isolated, recovered;
     Ok(f.b->OpenRead(f.call, id, isolated));
     assert(isolated.info.eof == bytes.size() && !isolated.Locate(0, bytes.size()).eligible_slots);
+    assert(isolated.info.map_version > visible.info.map_version);
     // The inspection, original binding and acknowledged EOF must survive loss of the MS that hid the only route.
     f.Restart();
     for (unsigned i = 0; i < 8; ++i) {

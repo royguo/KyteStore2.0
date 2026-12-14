@@ -32,7 +32,7 @@ class BlobDirectory {
   client::Result Catalog(kyte::protocol::MetaCatalogWire::Op, BlobCreateOptions, BlobId&);
   using Wire = kyte::protocol::MetaIoWire;
   using Lease = memory::InstanceBudget::Lease;
-  Status OpenRead(BlobId id, kyte::meta::BlobReadMap& map, Lease& retained);
+  Status OpenRead(BlobId id, kyte::meta::BlobReadMap& map, Lease& retained, bool bypass_cache = false);
   Status RefreshReadMap(const kyte::meta::ReadMapStamp&, kyte::meta::BlobReadMap&, Lease&, bool& unchanged);
   Status Rename(BlobId, std::string_view from, std::string_view to, RenameMode);
   Status ListBindings(uint16_t ns, std::string_view prefix, std::string_view after, uint32_t limit, BlobListPage& page,

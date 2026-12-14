@@ -349,7 +349,7 @@ static void ConditionalEof() {
   assert(reader.PRead(3, data.data(), 2, count).ok() && count == 1 && data[0] == 'd');
   BlobReadRange mixed[] = {{4, &data[0], 1}, {1, &data[1], 1}};
   assert(reader.MultiPRead(mixed, 2).ok() && !mixed[0].bytes_read && mixed[1].bytes_read == 1 && data[1] == 'b');
-  assert(peers.ReadMapRequests() == 6 && peers.ConditionalMapRequests() == 3);
+  assert(peers.ReadMapRequests() == 6 && peers.ConditionalMapRequests() == 3 && !peers.ForcedMapRequests());
   assert(reader.Close().ok());
 
   // A failed comparison cannot acknowledge EOF. The last verified map is still usable for its prefix.
@@ -376,6 +376,7 @@ static void ExhaustedReadRoutes() {
     auto result = complete.Wait();
     assert(!count && complete.calls == 1 && peers.Hits() >= 2);
     assert(!peers.ConditionalMapRequests());
+    assert(peers.ForcedMapRequests() == (fault == Fault::AllReadCrc ? 1U : 0U));
     if (fault == Fault::AllReadCrc) {
       assert(result.code == KYTESTORE_CRC_FAILED && peers.ReadMapRequests() == before + 1);
     } else {

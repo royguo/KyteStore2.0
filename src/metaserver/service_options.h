@@ -49,6 +49,7 @@ struct ServiceOptions {
   constexpr uint64_t PlacementWalkBudgetUs() const noexcept {
     return std::max(coordinator::LeasePolicy::kRpcTimeoutUs, 2 * placement_refresh_us);
   }
+  uint64_t read_map_cache_bytes = 16ULL << 20;  // Per-MS sealed map budget in bytes. Zero disables caching.
   // Embedded builds without Photon use at most 32 native workers.
   unsigned PhysicalDepth() const noexcept;
   bool Valid() const;

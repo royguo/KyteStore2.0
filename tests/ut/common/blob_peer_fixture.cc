@@ -174,7 +174,19 @@ void BlobPeers::Meta(int fd) {
     return;
   }
   ++map_reads_;
-  if (compare) ++conditional_reads_;
+  if (compare) {
+    ++conditional_reads_;
+  } else {
+    kyte::meta::BlobId id;
+    kyte::meta::RowReader input(body);
+    input(id);
+    if (!input.bytes.empty()) {
+      bool reload = false;
+      input(reload);
+      assert(reload && input.bytes.empty());
+      ++forced_reads_;
+    }
+  }
   if (fault_ == Fault::BadMapRefresh && map_reads_ > 1) {
     kyte::meta::RowWriter reply;
     reply(kyte::meta::Status{KYTESTORE_CORRUPTION, "damaged map"}, uint32_t{0});

@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
                  "[--listen=IPv4] [--advertise-address=IPv4] [--port=N] [--heartbeat-interval-seconds=N] "
                  "[--dashboard-port=N] [--dashboard-address=IPv4] [--dashboard-log-file=PATH] [--metastore-OP=value] "
                  "[--rpc-workers=N] [--metrics-log-interval-seconds=N] "
-                 "[--unit-capacity-bytes=N] [--redo-capacity-bytes=N] "
+                 "[--read-map-cache-bytes=N] [--unit-capacity-bytes=N] [--redo-capacity-bytes=N] "
                  "[--session-lease-ms=N] [--placement-refresh-ms=N] [--missing-chunk-grace-ms=N] "
                  "[--writer-group-window=0..64] [--writer-group-disk-reuse=0|1] [--placement-preferred-percent=1..75] "
                  "[--placement-candidates-per-slot=2..16] "
@@ -116,6 +116,8 @@ int main(int argc, char** argv) {
       options.inventory_interval_seconds = n;
     else if (key == "creation-probe-max-attempts" && n && n <= UINT32_MAX)
       options.creation_probe_max_attempts = n;
+    else if (key == "read-map-cache-bytes")
+      options.read_map_cache_bytes = n;
     else if (key == "writer-group-window" && n <= meta::GroupGrant::kMaxWindow)
       options.writer_group_window = n;
     else if (key == "writer-group-disk-reuse" && n <= 1)
@@ -229,6 +231,7 @@ int main(int argc, char** argv) {
     rows.Add("physical-claim-lease-ms", options.claim_lease_us / 1000);
     rows.Add("inventory-interval-seconds", options.inventory_interval_seconds);
     rows.Add("creation-probe-max-attempts", options.creation_probe_max_attempts);
+    rows.Add("read-map-cache-bytes", options.read_map_cache_bytes);
     rows.Add("writer-group-window", options.writer_group_window);
     rows.Add("writer-group-disk-reuse", options.grant_placement.reuse_disks);
     rows.Add("placement-preferred-percent", options.grant_placement.preferred_percent);

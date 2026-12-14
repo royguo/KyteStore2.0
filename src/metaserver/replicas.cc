@@ -102,11 +102,13 @@ Status Service::ReportReplicaState(const Call& c, const DiskSession& disk, uint6
       if (o.slot < g.chunk.plan.replicas.size() && !g.chunk.plan.replicas[o.slot].unique_id &&
           (g.state == GroupState::Prepared || g.state == GroupState::Retired))
         continue;
+      // Even an excluded slot carries its disk-local incarnation in a published map.
+      const bool first_binding = o.slot < g.chunk.plan.replicas.size() && !g.chunk.plan.replicas[o.slot].unique_id;
       const bool was_readable = ReplicaHealthPolicy::CanReadSlot(g, o.slot);
       auto status = BindObservation(g, disk.target, o);
       if (!status.ok()) return status;
       if ((g.state == GroupState::Active || g.state == GroupState::Sealed) &&
-          was_readable != ReplicaHealthPolicy::CanReadSlot(g, o.slot)) {
+          (first_binding || was_readable != ReplicaHealthPolicy::CanReadSlot(g, o.slot))) {
         auto b = tx.Required<BlobRecord>({Table::Blob, g.blob.low});
         PublishReplicaRoutes(tx, b, g);
       }

@@ -372,7 +372,7 @@ sequenceDiagram
             SDK->>CS: Read the primary, then use cached alternatives on failure
             CS-->>SDK: Verified bytes or an error
             opt Eligible sources exhausted and refresh allowance available
-                SDK->>MS: OpenRead once, shared with matching fault-driven refreshes
+                SDK->>MS: OpenRead with cache bypass, shared by matching fault-driven refreshes
                 MS-->>SDK: Updated map or lookup error
                 opt Replacement available within caller deadline
                     SDK->>CS: Read using the updated binding
@@ -390,7 +390,7 @@ sequenceDiagram
 
 A successful writer `Sync` publishes bytes through `published_end`. A successful writer `Close` publishes the final EOF. A subsequent `PRead` on an existing read handle can read across its old EOF in the same call. Reads fully covered by the cached map go directly to CS. The SDK installs a refreshed snapshot after validating the last frame. A failed EOF lookup returns its error and zero valid bytes. The previous map can still serve later in-range reads.
 
-Even a single mapped Group qualifies for a conditional EOF check. For `MultiPRead`, every range must start at or beyond the cached EOF. MS checks the active tail because its confirmed length can grow at the same map revision. If the stamp has changed, MS returns the replacement map in the same RPC. A refresh after a source failure always requests the full map. [SDK refresh](../../src/sdk/core/blob_read_maps.cc) · [MS validation](../../src/metaserver/read_map.cc)
+Even a single mapped Group qualifies for a conditional EOF check. For `MultiPRead`, every range must start at or beyond the cached EOF. MS checks the active tail because its confirmed length can grow at the same map revision. If the stamp has changed, MS returns the replacement map in the same RPC. A refresh after a source failure adds a trailing true byte to the internal `OpenRead` request. MS then rebuilds the full map from the catalog even if it holds a matching sealed map. Ordinary opens still send just the Blob ID. Deploy an MS that understands this extension before upgrading SDKs that send it. [SDK refresh](../../src/sdk/core/blob_read_maps.cc) · [MS validation](../../src/metaserver/read_map.cc)
 
 Cache size follows the number of readable groups and their shard counts. A group stores its 64-bit start and group ID. Each slot stores a 64-bit physical Chunk ID and a 16-bit index into a per-block target dictionary. Slots are ordered by role, and up to 128 groups share disk identities and addresses in one block. At the same Blob size, many short sealed groups take more space than a few full groups. During refresh, the old and incoming snapshots coexist until the swap. [Read map structures](../../src/metaserver/types.h) · 128 GiB measurement (historical, `v2.0.2:docs/benchmarks/metaserver.md#blob-read-map`)
 

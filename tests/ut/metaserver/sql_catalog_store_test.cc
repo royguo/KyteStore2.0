@@ -6,6 +6,7 @@
 #include "metaserver/sql/postgres_create.h"
 #include "metaserver/sql_store.h"
 #include "protocol/openmetrics_counters.h"
+#include "ut/common/metaserver_fixture.h"
 #include "ut/common/postgres_peer.h"
 #include "ut/common/scripted_sql.h"
 
@@ -257,7 +258,106 @@ static void LeaseHeadBatches(SqlMetadataStore& store, const Call& call, Records&
   assert(store.Run(call, true, verify).ok());
 }
 
+static void BlobPointReads() {
+  Records db;
+  enum class Guard { Healthy, Standby, WrongSchema, LostTail };
+  std::atomic<Guard> guard{Guard::Healthy};
+  std::atomic<unsigned> probes{}, begins{};
+  postgres_peer::Peer peer(
+      [&](std::string_view sql, const Parameters& args) {
+        auto reply = db.Execute(sql, args);
+        if (sql.starts_with("BEGIN ")) ++begins;
+        if (sql.find("SELECT body FROM public.ms_records") == sql.npos) return reply;
+        ++probes;
+        if (guard == Guard::Standby) reply.rows[0][0] = "read_only";
+        if (guard == Guard::WrongSchema) reply.rows[0][1] = "0";
+        if (guard == Guard::LostTail) {
+          // The writer closed before the fallback transaction started. Never join this old row to a new Group.
+          auto prior = std::get<BlobRecord>(RowCodec::Decode(7, *args[1], *reply.rows[0][2]));
+          prior.active = 800;
+          prior.state.capacity_bytes = 8192;
+          reply.rows[0][2] = RowCodec::Encode(7, *args[1], prior);
+        }
+        return reply;
+      },
+      4);
+  SqlMetadataStore store(peer.Options(), 7);
+  meta_fixture::Fixture f(store, store, 7);
+  const BlobId id{7, 101};
+  const StoreKey key{Table::Blob, id.low};
+  BlobRecord b;
+  b.state.blob = id;
+  b.state.capacity_bytes = 4096;
+  b.state.map_version = 5;
+  b.state.replica_count = 3;
+  auto put = [&] {
+    assert(store
+               .Run(f.call, true,
+                    [&](Transaction& tx) -> Status {
+                      tx.Put(key, b);
+                      if (b.active) {
+                        GroupRecord g;
+                        g.state = GroupState::Active;
+                        g.chunk.plan.key.chunk_id = b.active;
+                        g.confirmed = 37;
+                        tx.Put({Table::Group, b.active}, g);
+                      }
+                      return {};
+                    })
+               .ok());
+  };
+  BlobState state;
+  assert(f.a->StatBlob({7, 0}, id, state).code == KYTESTORE_DEADLINE_EXCEEDED);
+  assert(f.a->StatBlob({8, 1000}, id, state).code == KYTESTORE_CLUSTER_MISMATCH);
+  assert(f.a->StatBlob(f.call, {8, id.low}, state).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(!begins && !probes);
+  assert(f.a->StatBlob(f.call, id, state).code == KYTESTORE_NOT_FOUND);
+  put();
+  begins = probes = 0;
+  assert(f.a->StatBlob(f.call, id, state).ok() && state.capacity_bytes == 4096 && !state.open_tail);
+  bool same = false;
+  BlobReadMap map;
+  assert(f.a->ReadMapIfChanged(f.call, {id, 0, 0, 5}, map, same).ok() && same);
+  assert(probes == 2 && !begins);
+  for (auto fault : {Guard::Standby, Guard::WrongSchema}) {
+    guard = fault;
+    kyte::control::ReplyHint hint;
+    auto call = f.call;
+    call.reply_hint = &hint;
+    assert(f.a->StatBlob(call, id, state).code == KYTESTORE_UNAVAILABLE && !state.blob.low);
+    assert(hint.scope == kyte::control::FailureScope::Dependency);
+    assert(f.a->ReadMapIfChanged(call, {id, 0, 0, 5}, map, same).code == KYTESTORE_UNAVAILABLE && !same);
+  }
+  guard = Guard::Healthy;
+  db.fault = Fault::BadBody;
+  assert(f.a->StatBlob(f.call, id, state).code == KYTESTORE_CORRUPTION && !begins);
+  db.fault = Fault::None;
+  guard = Guard::LostTail;
+  assert(f.a->StatBlob(f.call, id, state).ok() && !state.open_tail && state.capacity_bytes == 4096 && begins == 1);
+  guard = Guard::Healthy;
+  b.active = 801;
+  put();
+  probes = begins = 0;
+  for (int i = 0; i < 2; ++i) {
+    assert(f.a->StatBlob(f.call, id, state).ok() && state.open_tail && state.open_tail->checkin_length == 37);
+  }
+  // The first active lookup falls back, subsequent ones go straight to the authoritative transaction.
+  assert(probes == 1 && begins == 2);
+  b.active = 0;
+  put();
+  assert(f.a->StatBlob(f.call, id, state).ok() && !state.open_tail && probes == 1);
+  assert(f.a->StatBlob(f.call, id, state).ok() && probes == 2);
+  b.deleted = true;
+  put();
+  assert(f.a->StatBlob(f.call, id, state).code == KYTESTORE_NOT_FOUND && !state.blob.low);
+  b.deleted = false;
+  ++b.state.blob.low;
+  put();
+  assert(f.a->StatBlob(f.call, id, state).code == KYTESTORE_CORRUPTION);
+}
+
 int Entry(int, char**) {
+  BlobPointReads();
   AtomicCreation();
   Records db;
   postgres_peer::Peer peer([&](auto q, const auto& p) { return db.Execute(q, p); }, 4);

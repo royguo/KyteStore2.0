@@ -406,20 +406,28 @@ Status Service::GetChunks(const Call& c, BlobId id, const ChunkRange& r, ReadVie
 }
 Status Service::StatBlob(const Call& c, BlobId id, BlobState& out) {
   out = {};
-  BlobState state;
-  auto s = Transact(c, Access::Read, [&](Transaction& tx) {
-    BlobRecord b;
-    auto status = Load(tx, id, b);
-    if (status.ok()) {
-      state = b.state;
-      if (b.active) {
-        auto g = Group(tx, b.active);
-        state.open_tail = OpenTail{g.chunk.plan, g.confirmed, g.chunk.uaw, ReplicaHealthPolicy::ReadableSlots(g)};
-      }
+  const v2::local::IoDeadline deadline(c.timeout_us);
+  BlobRecord blob;
+  if (auto point = TryReadBlob(c, id, blob)) {
+    if (!point->ok()) return *point;
+    if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "StatBlob point read expired"};
+    out = std::move(blob.state);
+    return {};
+  }
+  auto call = c;
+  call.timeout_us = deadline.Remaining();
+  auto s = Transact(call, Access::Read, [&](Transaction& tx) -> Status {
+    if (auto status = Load(tx, id, blob); !status.ok()) return status;
+    if (blob.active) {
+      auto g = Group(tx, blob.active);
+      blob.state.open_tail = OpenTail{g.chunk.plan, g.confirmed, g.chunk.uaw, ReplicaHealthPolicy::ReadableSlots(g)};
     }
-    return status;
+    return {};
   });
-  if (s.ok()) out = std::move(state);
+  if (s.ok()) {
+    RememberTail(id, blob.active != 0);
+    out = std::move(blob.state);
+  }
   return s;
 }
 }  // namespace kyte::meta

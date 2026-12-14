@@ -3,16 +3,16 @@
 #include <chrono>
 
 namespace kytestore::blob {
-Status BlobReadMaps::Open(BlobId id, View& out, bool compare) try {
+Status BlobReadMaps::Fetch(BlobId id, View& out, Request request) try {
   BlobDirectory::Lease retained(memory_);
   kyte::meta::BlobReadMap fresh;
   bool unchanged = false;
   Status status;
-  if (compare) {
+  if (request == Request::Compare) {
     const auto& old = out->map.info;
     status = directory_.RefreshReadMap({id, old.first, old.eof, old.map_version}, fresh, retained, unchanged);
   } else {
-    status = directory_.OpenRead(id, fresh, retained);
+    status = directory_.OpenRead(id, fresh, retained, request == Request::Reload);
   }
   if (status.ok() && !unchanged) {
     retained.Grow(sizeof(Snapshot) + 64);
@@ -31,7 +31,7 @@ Status BlobReadMaps::Refresh(BlobId id, BlobMetrics::Refresh reason, View& view,
     metrics_.Refreshed(reason);
     // Even one mapped Group can avoid a full reload. MS still checks the active tail at the same
     // snapshot. Reads that can serve cached bytes always refresh their routes in full.
-    return Open(id, view, empty_suffix && view && !view->map.blocks.empty());
+    return Fetch(id, view, empty_suffix && view && !view->map.blocks.empty() ? Request::Compare : Request::Open);
   }
   const Key key{id.high, id.low, view ? view->map.info.map_version : 0, view ? view->map.info.eof : 0};
   std::shared_ptr<Pending> request;
@@ -55,7 +55,7 @@ Status BlobReadMaps::Refresh(BlobId id, BlobMetrics::Refresh reason, View& view,
     pending_.emplace(key, request);
   }
   metrics_.Refreshed(reason);
-  auto status = Open(id, request->snapshot);
+  auto status = Fetch(id, request->snapshot, Request::Reload);
   {
     std::lock_guard lock(mutex_);
     request->status = std::move(status);
