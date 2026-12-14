@@ -109,6 +109,16 @@ def exercise(args, native, members, log):
                     pass
                 assert time.monotonic() < deadline, "quorum did not recover with a single FDB process offline"
                 time.sleep(0.1)
+            # A replayed disk report can succeed while MS is still waiting for its next
+            # successful store probe. Require live MS RPCs within the original recovery
+            # deadline. The Create below is still issued exactly once with FDB offline.
+            while True:
+                assert time.monotonic() < deadline, "MS did not become ready on the surviving quorum"
+                probe = subprocess.run([args.admin, "health", "--coordinator", f"127.0.0.1:{b}"],
+                                       stdout=subprocess.PIPE, stderr=log, text=True, timeout=10)
+                if probe.returncode == 0 and f"responsive_ms={len(peers)} " in probe.stdout:
+                    break
+                time.sleep(0.1)
             name = "control/created-on-quorum"
             names[name] = blob("create", "--name", name, "--capacity", "1048576", "--copies", "1")
             assert blob("lookup", "--name", name) == names[name]
@@ -145,10 +155,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("server", "cli", "coordinator", "ms", "tool"):
         parser.add_argument(key, type=Path)
+    parser.add_argument("--admin", type=Path, help="admin_tool installed next to blob_tool by default")
     parser.add_argument("--seed", type=int, default=7237)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--members", type=int, choices=(1, 3), default=1)
     args = parser.parse_args()
+    args.admin = args.admin or args.tool.with_name("admin_tool")
     members = [PrivateFdbProcess() for _ in range(args.members)]
     with fdb_server(Path.cwd(), args.server, args.cli, processes=members) as (native, _), tempfile.TemporaryFile(mode="w+") as log:
         try:
