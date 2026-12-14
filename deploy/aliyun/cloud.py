@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 from cli_setup import INSTALL_HELP, cli_environment, find_cli
-from topology import BOOT_GIB, CIDR, IMAGE_ID, PROFILES, TAG, labels, money, network_template, price_summary, stamp
+from topology import BOOT_GIB, CIDR, IMAGE_ID, TAG, from_layout, labels, money, network_template, price_summary, stamp
 
 
 class CloudError(RuntimeError):
@@ -87,6 +87,23 @@ class AliyunApi:
         return money(row["TradePrice"])
 
 
+def interface_options(network, erdma):
+    if erdma:
+        # The primary ERI carries TCP and RDMA. ECS forbids mixing these with top-level network fields.
+        return {"NetworkInterface.1.InstanceType": "Primary",
+                "NetworkInterface.1.NetworkInterfaceTrafficMode": "HighPerformance",
+                "NetworkInterface.1.VSwitchId": network["Subnet"],
+                "NetworkInterface.1.SecurityGroupId": network["Group"]}
+    return dict(VSwitchId=network["Subnet"], SecurityGroupId=network["Group"])
+
+
+def fdb_disk(role):
+    if not role.fdb_gib:
+        return {}
+    return {"DataDisk.1.Category": "cloud_essd", "DataDisk.1.Size": role.fdb_gib,
+            "DataDisk.1.PerformanceLevel": "PL2"}
+
+
 class Cloud(AliyunApi):
     def __init__(self, plan):
         super().__init__(plan["settings"], plan["profile"])
@@ -94,10 +111,10 @@ class Cloud(AliyunApi):
 
     @property
     def profile(self):
-        return PROFILES[self.p["layout"]["mode"]]
+        return from_layout(self.p["layout"])
 
     def network_template(self):
-        return network_template(self.p["run"], self.s)
+        return network_template(self.p["run"], self.s, self.profile)
 
     def discover(self):
         self.p["account"] = str(self.api("sts", "GetCallerIdentity")["AccountId"])
@@ -116,6 +133,16 @@ class Cloud(AliyunApi):
         for role in self.profile.roles:
             opts = {"SpotStrategy": "SpotAsPriceGo"} if role.spot_bid else {}
             self.require_available("InstanceType", role.sku, InstanceType=role.sku, **opts)
+            if self.profile.metadata:
+                rows = self.api("ecs", "DescribeInstanceTypes", **{"InstanceTypes.1": role.sku})["InstanceTypes"]["InstanceType"]
+                spec = next((v for v in rows if v["InstanceTypeId"] == role.sku), {})
+                if (not spec or spec.get("LocalStorageAmount", 0) != role.nvme_count
+                        or spec.get("LocalStorageCapacity", 0) != role.local_nvme_gib):
+                    raise CloudError("unexpected NVMe specifications for " + role.sku)
+                if self.profile.needs_eri(role) and not spec.get("EriQuantity", 0):
+                    raise CloudError("missing eRDMA capability on " + role.sku)
+                if role.fdb_gib:
+                    self.require_available("DataDisk", "cloud_essd", InstanceType=role.sku, NetworkCategory="vpc")
 
     def quote(self, limit):
         boot = self.hourly_price(ResourceType="disk", **{"DataDisk.1.Category": "cloud_essd", "DataDisk.1.Size": BOOT_GIB,
@@ -123,16 +150,18 @@ class Cloud(AliyunApi):
         rows = []
         for r in self.profile.roles:
             options = {"SpotStrategy": "SpotAsPriceGo", "SpotDuration": 1} if r.spot_bid else {}
-            actual = self.hourly_price(InstanceType=r.sku, ImageId=self.s["image_id"], InternetMaxBandwidthOut=0,
+            amount = r.count if self.profile.metadata else 1
+            actual = self.hourly_price(amount=amount, InstanceType=r.sku, ImageId=self.s["image_id"],
+                                       InternetMaxBandwidthOut=0, **fdb_disk(r),
                                        **{"SystemDisk.Category": "cloud_essd", "SystemDisk.Size": BOOT_GIB,
-                                          "SystemDisk.PerformanceLevel": "PL1"}, **options)
+                                          "SystemDisk.PerformanceLevel": "PL1"}, **options) / amount
             if actual <= 0:
                 raise CloudError("missing ECS price for " + r.sku)
             ceiling = money(r.spot_bid) + boot if r.spot_bid else actual
             if actual > ceiling:
                 raise CloudError("spot price exceeds bid for " + r.sku)
             rows.append(dict(role=r.name, sku=r.sku, count=r.count, hourly=str(actual), ceiling=str(ceiling)))
-        return price_summary(rows, limit, self.profile.roles)
+        return price_summary(rows, limit, self.profile.roles, self.profile.limits[0])
 
     def net(self, create=False):
         if self.p.get("stack_id"):
@@ -181,10 +210,14 @@ class Cloud(AliyunApi):
         token = hashlib.sha256(f"{self.p['run']}-{r.name}-{dry_run}".encode()).hexdigest()
         args = {"SystemDisk.Category": "cloud_essd", "SystemDisk.Size": BOOT_GIB, "SystemDisk.PerformanceLevel": "PL1",
                 "Tag.1.Key": TAG, "Tag.1.Value": self.p["run"], "Tag.2.Key": "kytestore-role", "Tag.2.Value": r.name}
+        args.update(interface_options(network, self.profile.needs_eri(r)))
+        if r.fdb_gib:
+            args.update(fdb_disk(r))
+            args["DataDisk.1.DeleteWithInstance"] = "true"
         try:
             reply = self.api("ecs", "RunInstances", DryRun=str(dry_run).lower(), InstanceType=r.sku,
                 Amount=1 if dry_run else r.count, MinAmount=1 if dry_run else r.count, ImageId=self.s["image_id"], InstanceChargeType="PostPaid",
-                ZoneId=self.s["zone"], VSwitchId=network["Subnet"], SecurityGroupId=network["Group"],
+                ZoneId=self.s["zone"],
                 InstanceName=f"kyte-{r.name}-{self.p['run'][:10]}", InternetMaxBandwidthOut=0,
                 ResourceGroupId=self.s["resource_group"], AutoReleaseTime=stamp(release_at), ClientToken=token, **args, **options)
         except CloudError as e:
@@ -221,12 +254,14 @@ class Cloud(AliyunApi):
         if (len(boots) != 1 or boots[0]["Category"] != "cloud_essd" or boots[0]["Size"] != BOOT_GIB
                 or boots[0].get("PerformanceLevel") != "PL1" or boots[0].get("DeleteWithInstance") is not True):
             raise CloudError("unexpected cloud boot disk or release policy")
-        if role.local_nvme_gib:
-            if (len(data) != 1 or data[0]["Category"] != "local_ssd_pro"
-                    or data[0]["Size"] != role.local_nvme_gib):
-                raise CloudError("storage instance lacks the selected included NVMe")
-        elif data:
-            raise CloudError("unexpected data disk on a compute-only role")
+        nvme = [d for d in data if d["Category"] == "local_ssd_pro" and d["Size"] == role.local_nvme_gib]
+        extra = [d for d in data if d["Category"] == "cloud_essd"]
+        if (len(nvme) != role.nvme_count or len(extra) != bool(role.fdb_gib) or len(data) != len(nvme) + len(extra)
+                or len(disks) != len(data) + 1):
+            raise CloudError("unexpected data disk count, category or size for " + role.name)
+        if extra and (extra[0]["Size"] != role.fdb_gib or extra[0].get("PerformanceLevel") != "PL2"
+                      or extra[0].get("DeleteWithInstance") is not True):
+            raise CloudError("unexpected FDB disk size, performance level or release policy")
         return boots[0]["DiskId"]
 
     def inventory(self):
@@ -248,12 +283,15 @@ class Cloud(AliyunApi):
                     raise CloudError("instance auto-release time differs from the approved deadline")
                 disks = self.api("ecs", "DescribeDisks", InstanceId=row["InstanceId"])["Disks"]["Disk"]
                 boot = self.check_disks(role, disks)
-                groups[role.name].append(dict(id=row["InstanceId"], ip=ip, boot=boot))
+                if self.p.get("requested") and row["InstanceId"] not in self.p["requested"][role.name]:
+                    raise CloudError("instance was not allocated for this role")
+                attached = [d["DiskId"] for d in disks if d["Category"] == "cloud_essd"]
+                groups[role.name].append(dict(id=row["InstanceId"], ip=ip, boot=boot, attached=attached))
             if any(len(groups[r.name]) != r.count for r in self.profile.roles):
                 raise CloudError("wrong number of hosts per role")
             return {name: v for r in self.profile.roles for name, v in zip(labels(r), sorted(groups[r.name], key=lambda h: h["ip"]))}
         hosts = wait(ready, 240, "running instances")
-        self.p["disk_ids"] = [h["boot"] for h in hosts.values()]
+        self.p["disk_ids"] = [disk for h in hosts.values() for disk in h["attached"]]
         ids = {h["id"] for h in hosts.values()}
         def online():
             args = {f"InstanceId.{i}": v for i, v in enumerate(ids, 1)}
@@ -341,7 +379,7 @@ class Cloud(AliyunApi):
             for row in rows:
                 iid = row["InstanceId"]
                 for d in self.api("ecs", "DescribeDisks", InstanceId=iid)["Disks"]["Disk"]:
-                    if d.get("Type") == "system":
+                    if d.get("Type") == "system" or d.get("Category") == "cloud_essd":
                         seen.add(d["DiskId"])
                 if row["Status"] == "Running" or row["Status"] == "Stopped":
                     try:
@@ -357,7 +395,7 @@ class Cloud(AliyunApi):
             for start in range(0, len(disks), 100):
                 batch = json.dumps(disks[start:start + 100])
                 wait(lambda: True if not self.api("ecs", "DescribeDisks", DiskIds=batch)["TotalCount"] else None,
-                     150, "release of boot disks")
+                     150, "release of system and FDB disks")
         obj = self.net()
         if obj and obj["Status"] != "DELETE_COMPLETE":
             self.api("ros", "DeleteStack", StackId=obj["StackId"], RetainAllResources="false")

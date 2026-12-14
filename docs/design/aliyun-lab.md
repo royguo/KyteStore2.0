@@ -10,6 +10,8 @@ python3 deploy/aliyun/lab.py bench --mode single --preview --campaign single-reg
 python3 deploy/aliyun/lab.py bench --approve RUN_ID
 ```
 
+For multiple disks per host, three Coordinators, three MetaServers and FoundationDB, use [the standard and full cluster presets](../guides/aliyun-cluster-lab.md). The full preset can scale to nine client hosts for bandwidth tests.
+
 ## Deployment
 
 | Preset | Hosts × SKU | vCPU / GiB per host | Sustained NIC | Services and data disk |
@@ -52,6 +54,8 @@ For infrastructure deployment, supply the quoted region, zone, image and a UTC E
 
 ## Measurement
 
+The following workload and tuning tables cover the two PostgreSQL presets.
+
 | Preset | Lanes per client host | I/O workers per SDK | RPC depth / memory per SDK | Connections per SDK/disk | SPDK AIO completion | I/O depth per CS |
 |---|---:|---:|---|---|---|---:|
 | single | 16 | 2 | 32 / 512 MiB | 8 | eventfd | 32 |
@@ -77,5 +81,5 @@ Each lane issues one synchronous call at a time. The mini-cluster uses 128 appli
 
 - The controller needs Git, Python 3.10+, the Alibaba Cloud CLI with ossutil and the build dependencies for the selected KyteStore revision. Use `--bundle PATH --ref REVISION` for a clean prebuilt server package. Keep the controller running through teardown.
 - `--describe` works offline. Approval binds the account, preset, benchmark and price ceiling for 15 minutes. All phases fit in a 15-minute measurement budget. Each ECS instance also gets a 45-minute auto-release deadline. First-format registration can use the remaining setup time after reserving the measurement windows and collection margin. The controller releases instances after collecting the result and verifies the boot disks and private network have gone.
-- Manage a run with `bench --status RUN_ID` or `bench --release RUN_ID`. Use the same profile, state directory and campaign key on retries. The defaults cap a round at CNY 52 and a campaign at CNY 100. An uncertain release retains the full reservation in the locked ledger.
+- Manage a run with `bench --status RUN_ID` or `bench --release RUN_ID`. Use the same profile, state directory and campaign key on retries. The single and mini-cluster presets cap a round at CNY 52 and a campaign at CNY 100. The [FDB presets](../guides/aliyun-cluster-lab.md#preview-and-run) have separate limits. An uncertain release retains the full reservation in the locked ledger.
 - The CLI profile needs STS caller identity, resource-group access, ECS image/pricing/lifecycle calls, Cloud Assistant, ROS private networking and read/write access to an unversioned same-region OSS bucket. Set a private bucket with `init --bucket NAME` or let the controller create one. There is no public IP or NAT gateway.

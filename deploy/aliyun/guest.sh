@@ -21,6 +21,10 @@ unit() {
     local name=$1 user=$2 mounts=$3 memory_mib=$4 memory_line=
     shift 4
     if (( memory_mib > 0 )); then memory_line="MemoryMax=${memory_mib}M"; fi
+    local backend="KYTE_PG_PORT=55432 KYTE_PG_HOST=/var/run/postgresql KYTE_PG_DATABASE=kyte_lab KYTE_PG_USER=kyte_lab KYTE_METASTORE_BACKEND=postgres"
+    if [[ -n ${KYTE_FDB_CLUSTER_FILE:-} ]]; then
+        backend="KYTE_METASTORE_BACKEND=fdb KYTE_FDB_CLUSTER_FILE=$KYTE_FDB_CLUSTER_FILE"
+    fi
     # These arguments are paths, ports or IPs from the validated plan.
     cat > "/etc/systemd/system/kyte-lab-$name.service" <<EOF
 [Unit]
@@ -29,9 +33,11 @@ RequiresMountsFor=$mounts
 [Service]
 User=$user
 Environment=LD_LIBRARY_PATH=$pkg/libs:$pkg/lib
-Environment=KYTE_PG_PORT=55432 KYTE_PG_HOST=/var/run/postgresql KYTE_PG_DATABASE=kyte_lab KYTE_PG_USER=kyte_lab KYTE_METASTORE_BACKEND=postgres
+Environment=$backend
 ExecStart=$*
 LimitNOFILE=65536
+LimitMEMLOCK=infinity
+${KYTE_LAB_CPUS:+CPUAffinity=$KYTE_LAB_CPUS}
 $memory_line
 [Install]
 WantedBy=multi-user.target
@@ -70,13 +76,17 @@ local_nvme_device() {
 }
 
 mount_test_disk() {
-    local id=$1 serial dev label fs uuid mount_unit candidates
+    local id=$1 dev
     udevadm settle
     [[ $id =~ ^local-nvme-([1-9][0-9]*)$ ]]
     dev=$(local_nvme_device "${BASH_REMATCH[1]}")
+    mount_device "$dev" "kyte${run:0:12}"
+}
+
+mount_device() {
+    local dev=$1 label=$2 fs uuid mount_unit
     [[ $(lsblk -nrpo NAME "$dev" | wc -l) -eq 1 ]]
     [[ -z $(ls -A "/sys/class/block/${dev##*/}/holders") ]]
-    label="kyte${run:0:12}"
     fs=$(blkid -o value -s TYPE "$dev" || :)
     if [[ $fs == ext4 && $(blkid -o value -s LABEL "$dev") == "$label" ]]; then
         : # A retry can only reuse the filesystem initialized by this run.
@@ -112,7 +122,31 @@ case "$stage" in
         download observe.py "$3" "$6"
         install -d -m 0755 "$pkg"
         (umask 022; tar -xzf server.tar.gz --no-same-owner --strip-components=1 -C "$pkg")
+        # A private build umask can leave release directories at 0700. CO and MS run
+        # as kyte_lab and need to traverse bin and load the packaged shared libraries.
+        chmod 755 "$pkg"
+        for runtime in "$pkg/bin" "$pkg/libs" "$pkg/lib"; do
+            if [[ -d $runtime ]]; then chmod -R a+rX "$runtime"; fi
+        done
         chmod 755 mini_cluster_bench
+        if (( $# == 8 )); then
+            download cluster.tar.gz "$7" "$8"
+            tar -xzf cluster.tar.gz --no-same-owner
+            install -m 755 fdbserver fdbcli "$pkg/bin/"
+            rm -f fdbserver fdbcli cluster.tar.gz
+        fi
+        ;;
+    cluster)
+        exec python3 cluster_guest.py "$run" "$pkg" "$@"
+        ;;
+    cluster-unit)
+        unit "$@"
+        ;;
+    cluster-disk)
+        # cluster_guest has already checked the entire inventory, including the boot ancestors.
+        [[ $1 =~ ^/dev/(nvme[0-9]+n[0-9]+|vd[a-z]+|sd[a-z]+)$ && $2 =~ ^(fdb|data-[0-3])$ ]]
+        mount_dir="/mnt/kyte-lab-$2"
+        mount_device "$1" "kyte${run:0:10}${2: -1}"
         ;;
     control)
         ip=$1 cluster=$2 pg_gib=$3
@@ -165,28 +199,39 @@ SQL
             eventfd) aio_interrupts=true ;;
             *) exit 2 ;;
         esac
-        read -r managed_mib envelope_mib < <(/usr/bin/python3 "$work/observe.py" cs-memory "$7")
-        mount_test_disk "$3"
-        mkdir -p "$mount_dir/data" "$mount_dir/meta" "$mount_dir/node"
+        read -r managed_mib envelope_mib < <(/usr/bin/python3 "$work/observe.py" cs-memory "$7" "${11:-1}")
+        name=cs port=19000 node=$mount_dir/node seeds=$control:9700 transport=
+        if (( $# == 7 )); then
+            mount_test_disk "$3"
+        else
+            # One shared node identity, separate images and per-disk service endpoints.
+            name=cs-$8 port=$9 node=$work/node seeds=$control
+            mount_dir=/mnt/kyte-lab-data-$8
+            mountpoint -q "$mount_dir"
+            if [[ ${10} != 0 ]]; then
+                transport="--listen-transports=tcp,rdma --rdma-port=${10} --rdma-buffer-budget-mib=${12}"
+            fi
+        fi
+        mkdir -p "$mount_dir/data" "$mount_dir/meta" "$node"
         image=$mount_dir/data/device.img
         if [[ ! -e $image ]]; then
             fallocate -l "${image_gib}G" "$image"
             touch "$mount_dir/initial-format"
         fi
-        cat >cs-start <<EOF
+        cat >"$name-start" <<EOF
 #!/bin/bash
 set -eu
 mountpoint -q $mount_dir
 format=()
 if mv $mount_dir/initial-format $mount_dir/consumed 2>/dev/null; then format=(--format-spdk); fi
-exec "$pkg/bin/kytestore_chunkserver" 19000 --listen-address=$ip --advertise-address=$ip --admin-port=19001 \
- --disk-data-dir=$mount_dir/data --disk-meta-dir=$mount_dir/meta --node-config-dir=$mount_dir/node \
- --coordinator-endpoints=$control:9700 --read-mib-per-second=0 --write-mib-per-second=0 \
+exec "$pkg/bin/kytestore_chunkserver" $port --listen-address=$ip --advertise-address=$ip --admin-port=$((port+1)) $transport \
+ --disk-data-dir=$mount_dir/data --disk-meta-dir=$mount_dir/meta --node-config-dir=$node \
+ --coordinator-endpoints=$seeds --read-mib-per-second=0 --write-mib-per-second=0 \
  --memory-limit-mib=$managed_mib --deployment-memory-mib=$envelope_mib --rss-headroom-mib=$((envelope_mib-managed_mib)) --fiber-stack-kib=1024 --io-depth=$io_depth --spdk-aio-interrupts=$aio_interrupts \
  --metrics-sample-every=64 --max-inflight=128 "\${format[@]}"
 EOF
-        chmod 700 cs-start
-        unit cs root "$mount_dir" "$envelope_mib" "$work/cs-start"
+        chmod 700 "$name-start"
+        unit "$name" root "$mount_dir" "$envelope_mib" "$work/$name-start"
         ;;
     ready)
         coordinator=$1 ready_seconds=$2
@@ -217,17 +262,28 @@ EOF
     append|pread)
         [[ $7 =~ ^[0-9]+$ ]]
         receipt="$stage-$7"
+        if [[ ${14:-tcp} == rdma ]]; then ulimit -l unlimited; fi
         set +e
         ./mini_cluster_bench "$stage" "$@" >"$receipt.json" 2>"$receipt.log"
         rc=$?
         set -e
         if [[ ! -s $receipt.json ]]; then tail -c 1200 "$receipt.log" >&2; exit 1; fi
+        if [[ -f cluster_guest.py ]]; then
+            python3 cluster_guest.py "$run" "$pkg" verify-transport "$receipt" "${14}"
+        fi
         cat "$receipt.json"
         exit "$((rc > 1 ? rc : 0))"
         ;;
-    sample-result) cat telemetry.json ;;
+    sample-result)
+        if [[ -f cluster_guest.py ]]; then
+            # Cloud Assistant truncates large replies. The per-device histories compress well.
+            gzip -c telemetry.json | base64 -w0
+        else
+            cat telemetry.json
+        fi
+        ;;
     diagnostics)
-        for name in coordinator ms cs; do journalctl -u "kyte-lab-$name" -n 5 --no-pager -o cat; done | tail -c 2200
+        for name in fdb coordinator ms cs cs-{0..3}; do journalctl -u "kyte-lab-$name" -n 5 --no-pager -o cat; done | tail -c 2200
         ;;
     *) exit 2 ;;
 esac

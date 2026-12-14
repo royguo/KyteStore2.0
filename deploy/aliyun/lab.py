@@ -21,8 +21,8 @@ import report
 from cli_setup import DEFAULT_PROFILE, cli_profile_name, configure_profile
 from cloud import Cloud
 from lifecycle import execute, load, lock, save
-from topology import (CAMPAIGN_LIMIT, IMAGE_ID, MODE, PROFILES, REGION, REGIONS, ROUND_BUDGET, RUN_FORMAT_VERSION,
-                      Tuning, ZONE, layout, money, selected_zone, stamp, validate_settings)
+from topology import (IMAGE_ID, MODE, PROFILES, REGION, REGIONS, RUN_FORMAT_VERSION,
+                      Tuning, ZONE, layout, money, rdma_budget_mib, select, selected_zone, stamp, validate_settings)
 
 
 def state_root():
@@ -56,16 +56,29 @@ def display(profile, tuning, zone):
     print(f"{profile.mode} | up to 15 minutes of measurement | 45-minute ECS auto-release | private VPC")
     print(f"Selected zone: {zone}; guest image: {IMAGE_ID}")
     for role in profile.roles:
-        disk = f"1 × {role.local_nvme_gib} GiB local NVMe" if role.local_nvme_gib else "cloud boot only"
+        disk = f"{role.nvme_count} × {role.local_nvme_gib} GiB local NVMe" if role.local_nvme_gib else "cloud boot only"
+        if role.fdb_gib:
+            disk += f" + {role.fdb_gib} GiB PL2 for FDB"
+        if profile.metadata and role == profile.load:
+            disk += " (unused)"
         print(f"  {role.count} x {role.name:7s} {role.sku:18s} {role.vcpu:2d} vCPU  {role.memory_gib:3d} GiB"
               f"  {role.network_gbps:2d} Gbit/s sustained per host  {disk}")
-    placement = "Dedicated control, storage and client hosts" if profile.network else "Coordinator, MS, PG, CS and SDK on one host"
-    protection = "1 replica" if profile.replica_count else "EC_UAW 4+2, 2 redo"
-    print(f"{placement}. PostgreSQL on tmpfs. One {profile.image_gib} GiB SPDK AIO image per CS.")
+    if profile.metadata:
+        if profile.transport == "rdma":
+            print(f"  RDMA registration budget per CS: {rdma_budget_mib(profile, tuning)} MiB")
+        n = len(profile.storage_hosts)
+        print(f"  {sum(r.count for r in profile.roles)} ECS | {n} storage hosts × {profile.storage.nvme_count} CS "
+              f"| {profile.control.count} mixed hosts run Coordinator + FDB + CS | {profile.metadata.count} separate MS")
+        print(f"  Shared FoundationDB double ssd. SDK data over {profile.transport.upper()}. "
+              f"One {profile.image_gib} GiB SPDK AIO image per disk.")
+    else:
+        placement = "Dedicated control, storage and client hosts" if profile.network else "Coordinator, MS, PG, CS and SDK on one host"
+        print(f"{placement}. PostgreSQL on tmpfs. One {profile.image_gib} GiB SPDK AIO image per CS.")
+    protection = f"{profile.replica_count} replica(s)" if profile.replica_count else "EC_UAW 4+2, 2 redo"
     print(f"{protection}; 64 MiB Chunks, 4 GiB Blobs. Load: {tuning.lanes_per_client} concurrent application lanes "
           f"across {profile.sdks} SDK(s) per client.")
     print(f"  Per SDK: {tuning.sdk_workers} I/O workers, {tuning.connections_per_disk} connections per disk. "
-          f"Per CS: SPDK AIO {tuning.aio_completion}, depth {tuning.io_depth}, CS memory envelope {tuning.cs_memory_percent}% of effective RAM.")
+          f"Per CS: SPDK AIO {tuning.aio_completion}, depth {tuning.io_depth}, CS host budget {tuning.cs_memory_percent}% of effective RAM split across {profile.storage.nvme_count} disk(s).")
     print(f"  SDK budget: {tuning.sdk_rpc_depth} in-flight RPCs, {tuning.sdk_memory_mib} MiB per SDK.")
     for phase in profile.phases:
         print(f"  {phase.name:10s} {phase.io_bytes >> 10:3d} KiB per call, {phase.seconds} s")
@@ -73,6 +86,7 @@ def display(profile, tuning, zone):
 
 def fingerprint():
     paths = [*sorted(artifacts.HERE.glob("*.py")), artifacts.HERE / "guest.sh",
+             artifacts.HERE / "dev/rdma_guest.py", artifacts.HERE / "dev/fio_network.py",
              artifacts.ROOT / "tools/bench_tool/mini_cluster_bench.cc"]
     return hashlib.sha256("".join(artifacts.sha256(p) for p in paths).encode()).hexdigest()
 
@@ -85,7 +99,12 @@ def run_dir(root, run):
 
 def bench(args):
     root = args.state_dir.expanduser().resolve()
-    profile = PROFILES[args.mode]
+    profile = select(args.mode, args.clients, args.transport, args.protection)
+    _, max_round, max_campaign = profile.limits
+    if args.budget is None:
+        args.budget = str(max_round)
+    if args.campaign_budget is None:
+        args.campaign_budget = str(max_campaign)
     defaults = profile.tuning
     tuning = Tuning(lanes_per_client=args.lanes_per_client or defaults.lanes_per_client,
                     sdk_workers=args.sdk_workers or defaults.sdk_workers,
@@ -97,6 +116,8 @@ def bench(args):
                     io_depth=args.io_depth or defaults.io_depth)
     if not (args.release or args.status or args.approve) and tuning.lanes_per_client < profile.sdks:
         raise ValueError(f"{profile.mode} needs at least {profile.sdks} lanes for its SDK instances")
+    if profile.metadata and tuning.cs_memory_percent > 75:
+        raise ValueError("mixed hosts reserve at least 25% of RAM for FDB, Coordinator and the OS")
     if args.describe:
         settings = load(args.settings) if args.settings.is_file() else dict(region=REGION, zone=ZONE)
         settings["zone"] = selected_zone(profile, settings, args.zone)
@@ -130,8 +151,8 @@ def bench(args):
         display(profile, tuning, settings["zone"])
         if not re.fullmatch("[A-Za-z0-9_-]{1,64}", args.campaign):
             raise ValueError("invalid campaign identifier")
-        if not 0 < money(args.budget) <= ROUND_BUDGET or not 0 < money(args.campaign_budget) <= CAMPAIGN_LIMIT:
-            raise ValueError("choose a positive round budget up to CNY 52 and campaign budget up to CNY 100")
+        if not 0 < money(args.budget) <= max_round or not 0 < money(args.campaign_budget) <= max_campaign:
+            raise ValueError(f"choose a positive round budget up to CNY {max_round} and campaign budget up to CNY {max_campaign}")
         run = uuid.uuid4().hex
         folder = run_dir(root, run)
         p = dict(version=RUN_FORMAT_VERSION, run=run, stack="kyte-lab-" + run, layout=layout(profile, tuning),
@@ -146,7 +167,7 @@ def bench(args):
         for row in p["quote"]["roles"]:
             print(f"  {row['role']:7s} {row['count']} x CNY {row['hourly']}/hour")
         print(f"CNY {p['quote']['hourly']}/hour now; round ceiling CNY {p['quote']['round_ceiling']}. Run ID: {run}")
-        if args.preview or not sys.stdin.isatty():
+        if profile.metadata or args.preview or not sys.stdin.isatty():
             print(f"Approve within 15 minutes with: python3 deploy/aliyun/lab.py bench --approve {run}")
             return
         if input("Submit this benchmark and release after completion? [y/N] ").strip().lower() not in ("y", "yes"):
@@ -206,18 +227,21 @@ def main():
                 raise argparse.ArgumentTypeError(f"choose a value from {minimum} to {limit}")
             return count
         return parse
+    run.add_argument("--clients", type=positive_count(9, 2), help="pressure hosts, 2–4 on standard or 2–9 on full")
+    run.add_argument("--transport", choices=("tcp", "rdma"), default="tcp", help="data protocol on FDB clusters")
+    run.add_argument("--protection", choices=("replica3", "ec-uaw-4-2"), help="Blob layout on FDB clusters")
     run.add_argument("--lanes-per-client", type=positive_count(128), help="concurrent workload lanes per client")
     run.add_argument("--sdk-workers", type=positive_count(64), help="network I/O threads per SDK")
     run.add_argument("--connections-per-disk", type=positive_count(65536, 0), help="optional per-disk SDK ceiling, 0 for the preset default")
     run.add_argument("--aio-completion", choices=("poll", "eventfd"), help="completion delivery on the CS owner")
     run.add_argument("--sdk-rpc-depth", type=positive_count(65536), help="physical RPCs in flight across one SDK")
     run.add_argument("--sdk-memory-mib", type=positive_count(1048576), help="managed memory per SDK in MiB")
-    run.add_argument("--cs-memory-percent", type=positive_count(90), help="CS share of effective host RAM, including RSS allowance (default 50)")
+    run.add_argument("--cs-memory-percent", type=positive_count(90), help="total CS share of effective host RAM, including RSS allowance")
     run.add_argument("--io-depth", type=positive_count(256), help="maximum outstanding backend data I/Os per CS")
     run.add_argument("--ref", default="HEAD", help="server/SDK revision")
     run.add_argument("--bundle", type=Path, help="prebuilt clean archive of the selected revision")
-    run.add_argument("--budget", default=str(ROUND_BUDGET))
-    run.add_argument("--campaign-budget", default=str(CAMPAIGN_LIMIT))
+    run.add_argument("--budget", help="per-round CNY ceiling, bounded by the selected preset")
+    run.add_argument("--campaign-budget", help="cumulative CNY ceiling for this campaign")
     run.add_argument("--campaign", default=date.today().isoformat(), help="shared local accounting key for all retries")
     run.add_argument("--report-dir", type=Path, help="default: docs/benchmarks/<approved mode>")
     run.add_argument("--state-dir", type=Path, default=state_root())

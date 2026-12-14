@@ -180,11 +180,12 @@ void PrintArray(const std::array<uint64_t, N>& items) {
 }
 
 int Run(int argc, char** argv) {
-  if (argc < 10 || argc > 15) {
-    std::cerr << "usage: mini_cluster_bench append|pread Coordinator WRITER_PREFIX START_EPOCH SECONDS LANES SDK_COUNT "
-                 "IO_BYTES "
-                 "replica1|ec-uaw-4-2 [MAX_APPENDS_PER_LANE [SDK_IO_THREADS [CONNECTIONS_PER_DISK [SDK_RPC_DEPTH "
-                 "[SDK_MEMORY_MIB]]]]]\n";
+  if (argc < 10 || argc > 16) {
+    std::cerr
+        << "usage: mini_cluster_bench append|pread Coordinator WRITER_PREFIX START_EPOCH SECONDS LANES SDK_COUNT "
+           "IO_BYTES "
+           "replica1|replica3|ec-uaw-4-2 [MAX_APPENDS_PER_LANE [SDK_IO_THREADS [CONNECTIONS_PER_DISK [SDK_RPC_DEPTH "
+           "[SDK_MEMORY_MIB [tcp|rdma]]]]]]\n";
     return 2;
   }
   const std::string operation = argv[1], prefix = argv[3];
@@ -198,18 +199,21 @@ int Run(int argc, char** argv) {
   const int connections = argc >= 13 ? std::stoi(argv[12]) : KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK;
   const int rpc_depth = argc >= 14 ? std::stoi(argv[13]) : KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS;
   const auto memory_mib = argc >= 15 ? std::stoll(argv[14]) : int64_t(KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES >> 20);
+  const std::string_view transport = argc >= 16 ? argv[15] : "tcp";
+  if (transport != "tcp" && transport != "rdma") return 2;
   if (rpc_depth < 1 || rpc_depth > KYTESTORE_BLOB_MAX_INFLIGHT_RPCS || memory_mib < 1 || memory_mib > (1 << 20))
     return 2;
   if (connections < 0 || connections > KYTESTORE_BLOB_MAX_CONNECTIONS_PER_DISK) return 2;
   if (io_threads < 1 || io_threads > KYTESTORE_BLOB_MAX_IO_THREADS) return 2;
   if ((operation == "append" && io_bytes != kAppendBytes) ||
-      (operation == "pread" && io_bytes != kPage && io_bytes != (32 << 10)) ||
-      (protection != "replica1" && protection != "ec-uaw-4-2"))
+      (operation == "pread" && io_bytes != kPage && io_bytes != (32 << 10) && io_bytes != kAppendBytes) ||
+      (protection != "replica1" && protection != "replica3" && protection != "ec-uaw-4-2"))
     return 2;
+  const uint16_t copies = protection == "replica3" ? 3 : 1;
   const BlobCreateOptions creation =
-      protection == "replica1"
-          ? BlobCreateOptions{kCapacity, ReplicaType::Replica, {}, {}, 1, kCapacity}
-          : BlobCreateOptions{kCapacity, ReplicaType::EcUaw, {}, {4, 2, kAppendBytes}, 0, kCapacity};
+      protection == "ec-uaw-4-2"
+          ? BlobCreateOptions{kCapacity, ReplicaType::EcUaw, {}, {4, 2, kAppendBytes}, 0, kCapacity}
+          : BlobCreateOptions{kCapacity, ReplicaType::Replica, {}, {}, copies, kCapacity};
   if ((operation != "append" && operation != "pread") || seconds < 1 || seconds > 900 || clients < 1 ||
       clients > lanes || lanes > 128 || prefix.empty())
     return 2;
@@ -224,6 +228,7 @@ int Run(int argc, char** argv) {
   for (int i = 0; i < clients; ++i) {
     auto sdk = std::make_unique<Sdk>();
     SdkOptions options{argv[2]};
+    options.transport_protocol = transport == "rdma" ? TransportProtocol::kRDMA : TransportProtocol::kTCP;
     options.io_threads = io_threads;
     options.connections_per_disk = connections;
     options.max_inflight_rpcs = rpc_depth;

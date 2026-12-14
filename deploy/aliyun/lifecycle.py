@@ -1,6 +1,8 @@
 """Run one isolated, budgeted benchmark and preserve receipts across failures."""
 
+import base64
 import contextlib
+import gzip
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import json
@@ -10,8 +12,8 @@ import tempfile
 import time
 
 from cloud import Cloud, CloudError
-from topology import (ALLOWANCE, CAMPAIGN_LIMIT, NET_START, NET_END, PG_TMPFS_GIB, PROFILES, RUN_FORMAT_VERSION,
-                      cents, labels, money, release_deadline, stamp)
+from topology import (ALLOWANCE, CAMPAIGN_LIMIT, NET_START, NET_END, PG_TMPFS_GIB, RUN_FORMAT_VERSION,
+                      calibration_targets, cents, from_layout, labels, money, release_deadline, stamp)
 
 
 def save(path, data):
@@ -45,13 +47,13 @@ def lock(path):
         yield
 
 
-def reserve(path, run, amount, limit, settle=False):
+def reserve(path, run, amount, limit, settle=False, ceiling=CAMPAIGN_LIMIT):
     with lock(path.with_suffix(".lock")):
         entries = load(path) if path.exists() else {}
         value = money(amount)
         if (not settle and run in entries) or (settle and (run not in entries or money(entries[run]) < value)):
             raise ValueError("invalid campaign reservation transition")
-        if sum(money(n) for k, n in entries.items() if k != run) + value > min(money(limit), CAMPAIGN_LIMIT):
+        if sum(money(n) for k, n in entries.items() if k != run) + value > min(money(limit), ceiling):
             raise ValueError("cumulative campaign budget exhausted")
         entries[run] = str(value)
         save(path, entries)
@@ -89,21 +91,47 @@ def check_published(append, reads, clients):
             raise CloudError("published EOFs differ from acknowledged appends for " + client)
 
 
+def start_cluster(c, p, hosts, profile, note):
+    # Only the first control host initializes FDB and each schema. Barriers prevent a racing
+    # MS from observing half-configured catalogs. Failure at any barrier releases the same fleet.
+    co = labels(profile.control)
+    ms = labels(profile.metadata)
+    storage = profile.storage_hosts
+    def ips(names):
+        return [hosts[name]["ip"] for name in names]
+    spec = dict(layout=p["layout"], co=ips(co), ms=ips(ms), storage=ips(storage), cluster=int(p["run"][:7], 16) or 1)
+
+    def prepare(name):
+        guest = dict(spec, ip=hosts[name]["ip"])
+        c.guest(hosts[name], "cluster", "prepare", json.dumps(guest, separators=(",", ":")), seconds=480)
+
+    note("prepare disks and network")
+    parallel(hosts, prepare)
+    for action, group in (("fdb", co), ("configure", co[:1]), ("schema-coordinator", co[:1]),
+                          ("coordinator", co), ("schema-ms", ms[:1]), ("ms", ms), ("storage", storage)):
+        note("cluster " + action)
+        parallel(group, lambda n: c.guest(hosts[n], "cluster", action, seconds=240))
+
+
 def measure(c, p, directory, hosts, expiry, out):
-    profile = PROFILES[p["layout"]["mode"]]
+    profile = from_layout(p["layout"])
     tuning = p["layout"]["tuning"]
     control_host = labels(profile.control)[0]
-    control = hosts[control_host]["ip"]
-    cs, clients = labels(profile.storage), labels(profile.load)
+    cs, clients = profile.storage_hosts, labels(profile.load)
+    seeds = ",".join(hosts[n]["ip"] + ":9700" for n in labels(profile.control))
     windows = {phase.name: [phase.start, phase.start + phase.seconds] for phase in profile.phases}
     end_of_run = windows[profile.phases[-1].name][1]
     # First format clears the image. Leave enough of this already-paid lease for the complete
     # workload and collection, including the shared-clock start margin, before admitting it.
     ready_seconds = min(1800, int(expiry - time.time()) - end_of_run - 150)
-    if ready_seconds < 15:
+    if ready_seconds < (60 if profile.metadata else 15):
         raise CloudError("insufficient resource lifetime for disk registration and measurement")
-    c.guest(hosts[control_host], "ready", control + ":9700", ready_seconds-5, *[hosts[n]["ip"] for n in cs],
-            seconds=ready_seconds)
+    if profile.metadata:
+        out["registered_nodes"] = json.loads(c.guest(hosts[control_host], "cluster", "ready", ready_seconds-40,
+                                                       seconds=ready_seconds))
+    else:
+        c.guest(hosts[control_host], "ready", seeds, ready_seconds-5, *[hosts[n]["ip"] for n in cs],
+                seconds=ready_seconds)
     if profile.network:
         parallel(cs, lambda n: c.guest(hosts[n], "net-server", hosts[n]["ip"]))
     epoch = int(time.time()) + 45
@@ -117,12 +145,16 @@ def measure(c, p, directory, hosts, expiry, out):
     save(directory / "state.json", p)
     print(stamp(), p["stage"], flush=True)
     # Each observer runs on its target host. The CS admin listener binds exclusively to loopback.
-    parallel(hosts, lambda n: c.guest(hosts[n], "observe", epoch, json.dumps(windows, separators=(",", ":")),
-                                      *(["127.0.0.1"] if n in (cs[0], cs[-1]) else [])))
+    def observe(name):
+        targets = ["127.0.0.1"] if name in (cs[0], cs[-1]) else []
+        if profile.metadata and name in cs:
+            targets = ["127.0.0.1", profile.storage.nvme_count]
+        c.guest(hosts[name], "observe", epoch, json.dumps(windows, separators=(",", ":")), *targets)
+    parallel(hosts, observe)
     if profile.network:
         try:
             out["network"] = parallel(clients, lambda n: json.loads(c.guest(hosts[n], "net", epoch + NET_START,
-                NET_END - NET_START, *[hosts[x]["ip"] for x in cs[2*clients.index(n):2*clients.index(n)+2]], seconds=150)))
+                NET_END - NET_START, *[hosts[x]["ip"] for x in calibration_targets(cs, clients, n)], seconds=150)))
         except CloudError as e:
             out["network_error"] = str(e)
     save(directory / "result.json", out)
@@ -133,11 +165,13 @@ def measure(c, p, directory, hosts, expiry, out):
         time.sleep(max(0, epoch + start - 20 - time.time()))
         def run_phase(n):
             owner = n if name == "append" else clients[(clients.index(n) + 1) % len(clients)]
-            row = receipt(c.guest(hosts[n], phase.operation, control + ":9700", p["run"] + "-" + owner, epoch + start,
+            row = receipt(c.guest(hosts[n], phase.operation, seeds, p["run"] + "-" + owner, epoch + start,
                                    phase.seconds, tuning["lanes_per_client"], p["layout"]["sdks_per_client"],
                                    phase.io_bytes, profile.protection, 0, tuning["sdk_workers"], tuning["connections_per_disk"],
                                    tuning["sdk_rpc_depth"], tuning["sdk_memory_mib"],
-                                   seconds=phase.seconds + 145))
+                                   *([profile.transport] if profile.metadata else []), seconds=phase.seconds + 145))
+            if profile.metadata and row.get("transport") != profile.transport:
+                raise CloudError(f"{n} did not confirm the requested transport")
             if (row["phase"], row["io_bytes"], row["seconds"], row["epoch"]) != (
                     phase.operation, phase.io_bytes, phase.seconds, epoch + start):
                 raise CloudError(f"{n} returned a receipt for a different workload")
@@ -153,7 +187,15 @@ def measure(c, p, directory, hosts, expiry, out):
         if not any(r["ops"] for r in replies):
             raise CloudError("no successful SDK operations during " + name)
     time.sleep(max(0, epoch + end_of_run + 2 - time.time()))
-    out["telemetry"] = parallel(hosts, lambda n: json.loads(c.guest(hosts[n], "sample-result")))
+    def samples(name):
+        raw = c.guest(hosts[name], "sample-result")
+        if profile.metadata:
+            raw = gzip.decompress(base64.b64decode(raw.strip(), validate=True))
+        result = json.loads(raw)
+        if profile.metadata and set(result) != set(windows):
+            raise CloudError("incomplete host telemetry")
+        return result
+    out["telemetry"] = parallel(hosts, samples)
     if not valid:
         raise CloudError("SDK availability errors in one or more phases")
 
@@ -161,12 +203,12 @@ def measure(c, p, directory, hosts, expiry, out):
 def execute(p, directory, ledger, cloud=None):
     c = cloud or Cloud(p)
     state = directory / "state.json"
-    profile = PROFILES[p["layout"]["mode"]]
+    profile = from_layout(p["layout"])
     tuning = p["layout"]["tuning"]
     out = dict(version=RUN_FORMAT_VERSION, run=p["run"], commit=p["commit"], workload=p["layout"], quote=p["quote"],
                digests=p["digests"], phases={}, started=stamp(),
                environment=dict(region=p["settings"]["region"], zone=p["settings"]["zone"], image=p["settings"]["image_id"]))
-    names = ["server.tar.gz", "mini_cluster_bench", "observe.py"]
+    names = ["server.tar.gz", "mini_cluster_bench", "observe.py"] + (["cluster.tar.gz"] if profile.metadata else [])
     network_touched = reserved = bucket_ready = False
     requested = False
     launch_unconfirmed = False
@@ -192,7 +234,7 @@ def execute(p, directory, ledger, cloud=None):
         quote = c.quote(p["budget"])
         if money(quote["round_ceiling"]) > money(p["quote"]["round_ceiling"]):
             raise CloudError("live quote rose above the reviewed ceiling")
-        reserve(ledger, p["run"], p["quote"]["round_ceiling"], p["campaign_budget"])
+        reserve(ledger, p["run"], p["quote"]["round_ceiling"], p["campaign_budget"], ceiling=profile.limits[2])
         reserved = True
         p["alloc_start"] = int(time.time())
         expiry = release_deadline(p["alloc_start"])
@@ -209,7 +251,12 @@ def execute(p, directory, ledger, cloud=None):
         hosts = c.inventory()
         p["hosts"] = hosts
         note("install")
-        parallel(hosts, lambda n: c.guest(hosts[n], "install", *[p["digests"][i] for i in names], *urls))
+        def install(name):
+            args = [*(p["digests"][i] for i in names[:3]), *urls[:3]]
+            if profile.metadata:
+                args.extend([p["digests"]["cluster.tar.gz"], urls[3]])
+            c.guest(hosts[name], "install", *args, seconds=420)
+        parallel(hosts, install)
         control_host = labels(profile.control)[0]
         control = hosts[control_host]["ip"]
         cs = labels(profile.storage)
@@ -221,7 +268,10 @@ def execute(p, directory, ledger, cloud=None):
                 c.guest(hosts[host], "storage", hosts[host]["ip"], control,
                         "local-nvme-" + str(profile.storage.local_nvme_gib), profile.image_gib,
                         tuning["io_depth"], tuning["aio_completion"], tuning["cs_memory_percent"], seconds=240)
-        parallel(list(dict.fromkeys([control_host, *cs])), start)
+        if profile.metadata:
+            start_cluster(c, p, hosts, profile, note)
+        else:
+            parallel(list(dict.fromkeys([control_host, *cs])), start)
         measure(c, p, directory, hosts, expiry, out)
         out["status"] = "complete"
     except BaseException as exc:
@@ -234,19 +284,22 @@ def execute(p, directory, ledger, cloud=None):
                     out.setdefault("diagnostics", {})[host] = str(diag)
         raise
     finally:
-        save(directory / "result.json", out)
         try:
             if network_touched:
-                note("release and verify")
-                c.release()
-                p["verified_gone"] = stamp()
+                # A full local state directory must never delay teardown of a paid fleet.
+                try:
+                    save(directory / "result.json", out)
+                    note("release and verify")
+                finally:
+                    c.release()
+                    p["verified_gone"] = stamp()
             if reserved and not launch_unconfirmed:
                 # Charge conservatively from the first request until verified cleanup, plus the minimum billing
                 # interval and object allowance. Keep the entire reservation if cleanup could not be confirmed.
                 seconds = max(120, int(time.time()) - p["alloc_start"] + 120) if requested else 0
                 bound = min(money(p["quote"]["round_ceiling"]),
                             cents(money(p["quote"]["hourly_ceiling"]) * seconds / 3600 + ALLOWANCE))
-                reserve(ledger, p["run"], bound, p["campaign_budget"], settle=True)
+                reserve(ledger, p["run"], bound, p["campaign_budget"], settle=True, ceiling=profile.limits[2])
                 out["spend_upper_estimate_cny"] = str(bound)
             if reserved and launch_unconfirmed:
                 out["spend_upper_estimate_cny"] = str(p["quote"]["round_ceiling"])
@@ -254,10 +307,11 @@ def execute(p, directory, ledger, cloud=None):
         finally:
             out["finished"] = stamp()
             out["release_verified"] = "verified_gone" in p
-            save(directory / "result.json", out)
-            if bucket_ready:
-                try:
+            try:
+                save(directory / "result.json", out)
+                if bucket_ready:
                     c.upload(directory / "result.json", "result.json")
-                finally:
+            finally:
+                if bucket_ready:
                     c.remove_inputs(names)
     return out
