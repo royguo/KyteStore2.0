@@ -7,6 +7,8 @@
 
 #include "coordinator/membership.h"
 #include "metaserver/arguments.h"
+#include "metaserver/cache/active_group_cache.h"
+#include "metaserver/cache/read_map_cache.h"
 #include "metaserver/client.h"
 #include "metaserver/creation_authority.h"
 #include "metaserver/group_grant_policy.h"
@@ -14,7 +16,6 @@
 #include "metaserver/metadata_gc.h"
 #include "metaserver/physical_work.h"
 #include "metaserver/placement_directory.h"
-#include "metaserver/read_map_cache.h"
 #include "metaserver/service_options.h"
 #include "metaserver/store.h"
 
@@ -196,7 +197,6 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   Status CheckBlobId(BlobId) const;
   Status Load(Transaction&, BlobId, BlobRecord&) const;
   std::optional<Status> TryReadBlob(const Call&, BlobId, BlobRecord&) const;
-  void RememberTail(BlobId, bool active);
   static void Save(Transaction&, const BlobRecord&);
   static void Save(Transaction&, const GroupRecord&);
   static GroupRecord Group(Transaction&, uint64_t);
@@ -328,7 +328,6 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   PlacementDirectory placement_;
   IdAllocator ids_;
   ReadMapCache read_maps_;
-  // Direct-mapped hints suppress extra single-row probes for active tails. Never used for a response.
-  std::array<std::atomic<uint64_t>, 256> active_tails_{};
+  ActiveGroupCache active_groups_;  // Read hints shared by Stat and map requests on this MS.
 };
 }  // namespace kyte::meta

@@ -280,9 +280,6 @@ Status Service::Load(Transaction& tx, BlobId id, BlobRecord& b) const {
 // A guarded point read can answer only questions settled by the Blob alone. On an active tail the
 // caller discards this snapshot and reads both Blob and Group again in one transaction.
 std::optional<Status> Service::TryReadBlob(const Call& c, BlobId id, BlobRecord& blob) const try {
-  if (!store_.PreferPointReads() ||
-      active_tails_[id.low % active_tails_.size()].load(std::memory_order_relaxed) == id.low)
-    return std::nullopt;
   if (auto s = ValidateCall(c); !s.ok()) return s;
   if (auto s = CheckBlobId(id); !s.ok()) return s;
   std::optional<StoreRow> row;
@@ -300,14 +297,6 @@ std::optional<Status> Service::TryReadBlob(const Call& c, BlobId id, BlobRecord&
   return Status{KYTESTORE_OUT_OF_MEMORY, "metadata point read allocation failed"};
 }
 
-void Service::RememberTail(BlobId id, bool active) {
-  if (!store_.PreferPointReads()) return;
-  auto& slot = active_tails_[id.low % active_tails_.size()];
-  if (active)
-    slot.store(id.low, std::memory_order_relaxed);
-  else if (slot.load(std::memory_order_relaxed) == id.low)
-    slot.compare_exchange_strong(id.low, 0, std::memory_order_relaxed);
-}
 void Service::Save(Transaction& tx, const BlobRecord& b) { tx.Put({Table::Blob, b.state.blob.low}, b); }
 void Service::Save(Transaction& tx, const GroupRecord& g) { tx.Put({Table::Group, g.chunk.plan.key.chunk_id}, g); }
 GroupRecord Service::Group(Transaction& tx, uint64_t id) { return tx.Required<GroupRecord>({Table::Group, id}); }

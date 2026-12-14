@@ -10,6 +10,7 @@
 
 #include "../../../tools/bench_tool/metastore_bench_backend.h"
 #include "../../../tools/bench_tool/metastore_profile.h"
+#include "../common/active_group_fixture.h"
 #include "../common/metaserver_open_fixture.h"
 #include "metastore/fdb/receipt_layout.h"
 #ifdef KYTE_TEST_FDB_PROVIDER
@@ -537,6 +538,63 @@ static void WriterHintConflicts(MetadataStore& primary, MetadataStore& peer, con
   }
 }
 
+static void ActiveReadContract(NativeProbe& probe, const kyte::metastore::MetaStoreOptions& options) {
+  namespace storage = kyte::metastore;
+  constexpr uint64_t cluster = 927;
+  std::unique_ptr<MetadataStore> first, second;
+  assert(storage::Provider::Open(options, cluster, 1, first).ok());
+  assert(storage::Provider::Open(options, cluster, 1, second).ok());
+  RequireCatalogSuccess(first->ApplySchema());
+  RequireCatalogSuccess(second->CheckSchema());
+  Fixture f(*first, *second, cluster);
+  const auto id = f.SeedSealedGroup("read-ahead");
+  ActiveGroupFixture writer(f, id);
+  writer.Checkin(128);
+  const auto observe = [&](auto fn, unsigned hints, unsigned gets, unsigned scans) {
+    storage::fdb::IoCounters counters;
+    storage::fdb::current_stage = &counters;
+    auto status = fn();
+    storage::fdb::current_stage = nullptr;
+    RequireCatalogSuccess(status);
+    assert(counters.transactions == 1 && counters.read_group_hints == hints);
+    assert(counters.gets == gets && counters.ranges == scans && !counters.commits);
+  };
+  BlobState state;
+  const auto stat = [&] { return f.b->StatBlob(f.call, id, state); };
+  observe(stat, 0, 2, 0);
+  observe(stat, 1, 2, 0);
+  BlobReadMap map;
+  const auto open = [&] { return f.b->OpenRead(f.call, id, map); };
+  observe(open, 1, 3, 1);
+  assert(map.Valid(id) && map.info.eof == 4224);
+  writer.Checkin(256);
+  observe(open, 1, 2, 0);
+  assert(map.info.eof == 4352);
+  const auto previous = writer.Active().key.chunk_id;
+  writer.Rotate();
+  writer.Checkin(32);
+  // The old hint now refers to a sealed Group. Stat needs only the new active row.
+  // Even a corrupt speculative result must remain unobserved until actually requested.
+  const auto key = ReceiptLayout::ClusterPrefix(storage::fdb::Database::Scope(cluster) + "/ms/", cluster) + char(1) +
+                   RowCodec::Key({Table::Group, previous});
+  const auto saved = probe.Get(key);
+  assert(saved && !saved->empty());
+  probe.Replace(key, "malformed");
+  observe(stat, 1, 3, 0);
+  assert(state.open_tail && state.open_tail->plan.key.chunk_id == writer.Active().key.chunk_id);
+  assert(open().code == KYTESTORE_CORRUPTION && map.info.eof == 4352);
+  probe.Replace(key, saved);
+  observe(open, 1, 4, 1);
+  assert(map.Valid(id) && map.info.eof == 4384);
+  bool same = true;
+  observe([&] { return f.b->ReadMapIfChanged(f.call, {id}, map, same, true); }, 0, 4, 1);
+  assert(!same && map.Valid(id));
+  writer.Close();
+  observe(stat, 1, 2, 0);
+  assert(!state.open_tail && state.sealed_prefix_end == 4384);
+  observe(stat, 0, 1, 0);
+}
+
 static void LiveProviderContract(NativeProbe& probe) {
   namespace storage = kyte::metastore;
   constexpr uint64_t cluster = 915;
@@ -545,6 +603,7 @@ static void LiveProviderContract(NativeProbe& probe) {
   options.cluster_file = std::getenv("KYTE_BENCH_FDB_CLUSTER_FILE");
   RenewalContract(probe, options);
   BlobReservationContract(probe, options);
+  ActiveReadContract(probe, options);
   std::unique_ptr<MetadataStore> first, second, other;
   assert(storage::Provider::Open(options, cluster, 1, first).ok());
   assert(storage::Provider::Open(options, cluster, 1, second).ok());

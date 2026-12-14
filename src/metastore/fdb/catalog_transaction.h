@@ -144,17 +144,14 @@ class FdbBatch final : public Transaction {
                         const std::optional<ChunkKey>& candidate) const override {
     if (blob.high != cluster_id_ || !blob.low || !session) return;
     if (clock_ && !now_ && !clock_hint_) clock_hint_ = clock_->ReadClock(tx_, true);
-    const auto hint = [&](Table table, uint64_t id) {
-      StoreKey key{table, id};
-      if (id && !reads_.contains(key) && !pending_.contains(key) && !hints_.contains(key)) {
-        const auto physical = prefix_ + char(1) + RowCodec::Key(key);
-        hints_.emplace(std::move(key), Get(physical, true));
-      }
-    };
-    hint(Table::Blob, blob.low);
-    hint(Table::Session, session);
-    if (previous) hint(Table::Group, previous->chunk_id);
-    if (candidate) hint(Table::Group, candidate->chunk_id);
+    Hint(Table::Blob, blob.low);
+    Hint(Table::Session, session);
+    if (previous) Hint(Table::Group, previous->chunk_id);
+    if (candidate) Hint(Table::Group, candidate->chunk_id);
+  }
+
+  void HintReadGroup(uint64_t group) const override {
+    if (Hint(Table::Group, group) && current_stage) ++current_stage->read_group_hints;
   }
 
   struct BlobGap {
@@ -586,6 +583,15 @@ class FdbBatch final : public Transaction {
     if (current_stage) ++current_stage->gets;
     return Database::Read(tx_, key, snapshot);
   }
+  bool Hint(Table table, uint64_t id) const {
+    StoreKey key{table, id};
+    if (id && !reads_.contains(key) && !pending_.contains(key) && !hints_.contains(key)) {
+      const auto physical = prefix_ + char(1) + RowCodec::Key(key);
+      hints_.emplace(std::move(key), Get(physical, true));
+      return true;
+    }
+    return false;
+  }
   void Prefetch(std::span<const StoreKey> keys) const {
     std::vector<std::pair<StoreKey, Future>> batch;
     std::map<StoreKey, Future> evidence;
@@ -598,7 +604,7 @@ class FdbBatch final : public Transaction {
           batch.emplace_back(key, Get(prefix_ + char(1) + encoded));
         } else {
           // The speculative get was a snapshot read. Fence only a key the business logic actually uses.
-          Protect(encoded);
+          if (MetadataStore::Writable(access_)) Protect(encoded);
           batch.emplace_back(key, std::move(hint.mapped()));
         }
         if (SplitGroup(key)) evidence.try_emplace(key, Get(prefix_ + char(3) + encoded));
@@ -636,7 +642,7 @@ class FdbBatch final : public Transaction {
   FdbModel& model_;               // Physical design and advisory scan rotation owned by this MS adapter.
   MetadataStore::Access access_;  // Service transaction purpose used to limit speculative reads.
   const Database* clock_;         // Shared lease clock for live storage. Synthetic trials can supply a host clock.
-  mutable std::map<StoreKey, Future> hints_;                // At most four pending snapshot reads per Group transition.
+  mutable std::map<StoreKey, Future> hints_;                // Snapshot reads consumed only on exact-key lookup.
   mutable Future clock_hint_{nullptr, fdb_future_destroy};  // Lease clock read at the same transaction version.
   mutable uint64_t now_ = 0;  // One clock sample per transaction, read only when a lease needs it.
   mutable std::map<StoreKey, std::optional<StoreRow>> reads_;  // Stable decoded snapshot rows, including misses.

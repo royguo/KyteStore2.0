@@ -10,15 +10,22 @@
 #include "metaserver/store.h"
 
 namespace kyte::meta {
-// The owning Service validates a Blob in its catalog snapshot before every lookup.
+// Only the sealed prefix is reusable. The MS validates its Blob in the authoritative snapshot.
 // No map, including one being copied or evicted, can outlive that Service.
 class ReadMapCache {
+  struct Entry;
+
  public:
+  enum class Mode { Normal, Probe, Force };
+  using Pending = std::shared_ptr<const Entry>;  // An unpublished prefix owned by one read attempt.
   explicit ReadMapCache(uint64_t limit) : budget_(limit) {}
   bool Enabled() const { return budget_.Limit() != 0; }
   static bool Eligible(const BlobRecord&);
-  bool Lookup(const BlobRecord&, BlobReadMap&, bool bypass);
-  void Publish(const BlobReadMap&, uint64_t elapsed_us) noexcept;
+  bool HasCandidate(BlobId) const;
+  bool Lookup(const BlobRecord&, BlobReadMap&, Mode mode = Mode::Normal);
+  Pending Prepare(const BlobReadMap&, uint64_t elapsed_us) noexcept;
+  void Publish(Pending) noexcept;
+  void Publish(const BlobReadMap& map, uint64_t elapsed_us) noexcept { Publish(Prepare(map, elapsed_us)); }
   void Metrics(protocol::OpenMetricsCounters&) const;
   uint64_t Used() const { return budget_.Used(); }
 

@@ -17,6 +17,7 @@
 #include "metaserver/sql/physical_tasks.h"
 #include "metastore/provider.h"
 #include "metastore/sql.h"
+#include "ut/common/active_group_fixture.h"
 #include "ut/common/metaserver_fixture.h"
 #include "ut/common/plugin_topology_contract.h"
 #include "ut/common/postgres_test_hooks.h"
@@ -1442,7 +1443,8 @@ static void ReadMapExchangeContract(const MetaStoreOptions& config) {
   const auto cold = read({id});
   assert(!same && cold == 8);
   const ReadMapStamp stamp{id, map.info.first, map.info.eof, map.info.map_version};
-  assert(read({id}) == 6 && !same);
+  assert(read({id}) == 2 && !same);
+  assert(read({id, stamp.first, stamp.eof - 1, stamp.map_version}) == 2 && !same);
   assert(read(stamp) == 2 && same);
   // A source failure must fetch both Mapping and Group even with a matching candidate.
   assert(read(stamp, true) == cold && !same);
@@ -1450,6 +1452,28 @@ static void ReadMapExchangeContract(const MetaStoreOptions& config) {
   Ok(f.a->TruncateBlob(f.Mut(), id, 1024, f.Guard(id), end));
   // A stale stamp and stale server cache pay for a point read and one complete transaction.
   assert(read(stamp, false, 1024) == cold + 2 && !same && map.info.map_version > stamp.map_version);
+  assert(read(stamp, false, 1024) == 2 && !same);
+  // The first open after a writer resumes must discard the speculative point result.
+  ActiveGroupFixture active(f, id);
+  active.Checkin(128);
+  assert(read({id}, false, 1152) == cold + 3 && !same);
+  active.Checkin(256);
+  assert(read({id}, false, 1280) == 7 && !same);
+  assert(read({id}, true, 1280) == cold + 1 && !same);
+  active.Close();
+  assert(read({id}, false, 1280) == cold && !same);
+  assert(read({id}, false, 1280) == 2 && !same);
+  // Guard and existence errors on a warm hit must never be hidden by the candidate.
+  SqlPool admin(config);
+  std::unique_ptr<SqlSession> db;
+  Ok(admin.Acquire(db));
+  Ok(db->Write("UPDATE kyte_schema_versions SET version=0 WHERE component='metaserver'"));
+  assert(f.b->OpenRead(f.call, id, map).code == KYTESTORE_UNAVAILABLE && map.info.eof == 1280);
+  Ok(db->Write("UPDATE kyte_schema_versions SET version=? WHERE component='metaserver'",
+               {uint64_t(SqlMetadataStore::kPostgresSchemaVersion)}));
+  Decision<std::monostate> deleted;
+  Ok(f.a->DeleteBlob(f.Mut(), id, deleted));
+  assert(f.b->OpenRead(f.call, id, map).code == KYTESTORE_NOT_FOUND && map.info.eof == 1280);
 }
 
 static void NameLookupContract(const MetaStoreOptions& config) {

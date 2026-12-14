@@ -408,15 +408,19 @@ Status Service::StatBlob(const Call& c, BlobId id, BlobState& out) {
   out = {};
   const v2::local::IoDeadline deadline(c.timeout_us);
   BlobRecord blob;
-  if (auto point = TryReadBlob(c, id, blob)) {
-    if (!point->ok()) return *point;
-    if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "StatBlob point read expired"};
-    out = std::move(blob.state);
-    return {};
+  const auto hint = active_groups_.Lookup(id);
+  if (!hint && store_.PreferPointReads()) {
+    if (auto point = TryReadBlob(c, id, blob)) {
+      if (!point->ok()) return *point;
+      if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "StatBlob point read expired"};
+      out = std::move(blob.state);
+      return {};
+    }
   }
   auto call = c;
   call.timeout_us = deadline.Remaining();
   auto s = Transact(call, Access::Read, [&](Transaction& tx) -> Status {
+    if (hint) tx.HintReadGroup(hint);
     if (auto status = Load(tx, id, blob); !status.ok()) return status;
     if (blob.active) {
       auto g = Group(tx, blob.active);
@@ -425,7 +429,7 @@ Status Service::StatBlob(const Call& c, BlobId id, BlobState& out) {
     return {};
   });
   if (s.ok()) {
-    RememberTail(id, blob.active != 0);
+    if (hint || blob.active) active_groups_.Remember(id, blob.active);
     out = std::move(blob.state);
   }
   return s;

@@ -24,6 +24,12 @@ class ReadMapBuilder {
       disks_.clear();
     }
     auto& block = out_.blocks.back();
+    // When a cached prefix ends mid-block, its targets already occupy the first dictionary
+    // indices. Restore them before appending the freshly read tail, including disk/node checks.
+    if (disks_.empty() && !block.targets.empty()) {
+      for (size_t i = 0; i < block.targets.size(); ++i)
+        disks_.emplace(block.targets[i].target.disk_id, static_cast<uint16_t>(i));
+    }
     if ((p.replica_type == ReplicaType::EcUaw) != group.chunk.uaw.has_value())
       return {KYTESTORE_CORRUPTION, "protection policy differs from published progress"};
     if (group.chunk.uaw) {
@@ -71,16 +77,19 @@ static Status StartMap(const BlobState& b, BlobReadMap& snapshot) {
 }
 
 Status Service::ReadMapIfChanged(const Call& c, const ReadMapStamp& cached, BlobReadMap& out, bool& unchanged,
-                                 bool bypass_cache) {
+                                 bool bypass_cache) try {
   const auto id = cached.blob;
   unchanged = false;
   BlobReadMap snapshot;
   const v2::local::IoDeadline deadline(c.timeout_us);
-  // Only a conditional reader can be answered by a matching stamp alone. Cold opens and cache
-  // misses stay in one snapshot, without a speculative extra point query.
-  if (cached.map_version && !bypass_cache) {
+  const auto hint = bypass_cache ? 0 : active_groups_.Lookup(id);
+  // A guarded SQL statement can validate a caller's stamp or a local sealed map. A cold
+  // ordinary open uses a single transaction. No cache lock spans a database call.
+  if (!bypass_cache && !hint && store_.PreferPointReads() && (cached.map_version || read_maps_.HasCandidate(id))) {
     BlobRecord point;
-    if (auto result = TryReadBlob(c, id, point)) {
+    auto probe = c;
+    probe.timeout_us = deadline.Remaining();
+    if (auto result = TryReadBlob(probe, id, point)) {
       if (!result->ok()) return *result;
       if (auto check = StartMap(point.state, snapshot); !check.ok()) return check;
       if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "checking Blob read map"};
@@ -89,18 +98,26 @@ Status Service::ReadMapIfChanged(const Call& c, const ReadMapStamp& cached, Blob
         unchanged = true;
         return {};
       }
+      if (read_maps_.Lookup(point, snapshot, ReadMapCache::Mode::Probe)) {
+        if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "copying Blob read map"};
+        out = std::move(snapshot);
+        return {};
+      }
     }
   }
+  // Discard the probe. Never combine a point read and Group rows from different snapshots.
   auto call = c;
   call.timeout_us = deadline.Remaining();
-  bool active = false, same = false, publish = false;
-  uint64_t started = 0;
+  bool same = false, publish = false;
+  uint64_t started = 0, active = 0;
+  ReadMapCache::Pending prefix;
   auto status = Transact(call, Access::ReadMap, [&](Transaction& tx) -> Status {
+    if (hint) tx.HintReadGroup(hint);
     BlobRecord blob;
     auto s = Load(tx, id, blob);
     if (!s.ok()) return s;
     const auto& b = blob.state;
-    active = blob.active != 0;
+    active = blob.active;
     if (auto check = StartMap(b, snapshot); !check.ok()) return check;
     // An active tail can grow without a new routing revision. Test its confirmed length in the same
     // repeatable-read snapshot used below so growth, Close or truncation can return the new map in this RPC.
@@ -114,8 +131,9 @@ Status Service::ReadMapIfChanged(const Call& c, const ReadMapStamp& cached, Blob
     }
     // A cache entry can substitute for Mapping and Group reads only after validating the
     // authoritative Blob. A stale entry falls through using this same transaction.
-    if (read_maps_.Lookup(blob, snapshot, bypass_cache)) return {};
-    publish = read_maps_.Enabled() && ReadMapCache::Eligible(blob);
+    const auto mode = bypass_cache ? ReadMapCache::Mode::Force : ReadMapCache::Mode::Normal;
+    const bool hit = read_maps_.Lookup(blob, snapshot, mode);
+    publish = !hit && read_maps_.Enabled() && ReadMapCache::Eligible(blob);
     if (publish) started = kytestore::SystemUtil::MonotonicMicros();
     ReadMapBuilder builder(snapshot);
     while (snapshot.info.eof < b.sealed_prefix_end) {
@@ -134,18 +152,28 @@ Status Service::ReadMapIfChanged(const Call& c, const ReadMapStamp& cached, Blob
         if (!s.ok()) return s;
       }
     }
-    if (blob.active) {
-      const auto& tail = tx.Required<GroupRecord>({Table::Group, blob.active});
-      return builder.Append(tail, blob.active, tail.confirmed, GroupState::Active, b.CapacityEnd());
+    if (active) {
+      const auto& tail = tx.Required<GroupRecord>({Table::Group, active});
+      // The active Group can grow without a new version. Keep only the prefix in the
+      // candidate and append the active Group to this caller's response alone.
+      if (publish) prefix = read_maps_.Prepare(snapshot, kytestore::SystemUtil::MonotonicMicros() - started);
+      return builder.Append(tail, active, tail.confirmed, GroupState::Active, b.CapacityEnd());
     }
     return {};
   });
   if (!status.ok()) return status;
-  RememberTail(id, active);
-  // Publish only after the store has accepted the snapshot. Failed attempts never populate the cache.
-  if (publish) read_maps_.Publish(snapshot, kytestore::SystemUtil::MonotonicMicros() - started);
+  if (hint || active || bypass_cache) active_groups_.Remember(id, active);
+  // The store can reject a successful callback. Publish neither its prefix nor its hint on failure.
+  if (publish) {
+    if (active)
+      read_maps_.Publish(std::move(prefix));
+    else
+      read_maps_.Publish(snapshot, kytestore::SystemUtil::MonotonicMicros() - started);
+  }
   unchanged = same;
   if (!same) out = std::move(snapshot);
   return {};
+} catch (const std::bad_alloc&) {
+  return {KYTESTORE_OUT_OF_MEMORY, "copying Blob read map"};
 }
 }  // namespace kyte::meta
