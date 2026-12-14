@@ -331,6 +331,37 @@ static void InstanceBudgetIsolation() {
   assert(recovered.Close().ok() && independent.Close().ok() && reader.Close().ok());
 }
 
+static void ConditionalEof() {
+  BlobPeers peers(Fault::Healthy, "abcd");
+  Sdk sdk;
+  auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+  std::array<char, 2> data{'#', '#'};
+  size_t count = 99;
+  assert(reader.PRead(4, data.data(), 1, count).ok() && !count);
+  assert(reader.PRead(5, data.data(), 1, count).code == KYTESTORE_OUT_OF_RANGE && !count);
+  BlobReadRange past[] = {{4, &data[0], 1}, {5, &data[1], 1}};
+  assert(reader.MultiPRead(past, 2).code == KYTESTORE_OUT_OF_RANGE);
+  assert(past[0].status.code == KYTESTORE_OK && !past[0].bytes_read && past[1].status.code == KYTESTORE_OUT_OF_RANGE);
+  assert(!peers.DiskReads() && data[0] == '#' && data[1] == '#');
+  assert(peers.ReadMapRequests() == 4 && peers.ConditionalMapRequests() == 3);
+
+  // A partial read and a batch containing even one readable byte still reload all routes.
+  assert(reader.PRead(3, data.data(), 2, count).ok() && count == 1 && data[0] == 'd');
+  BlobReadRange mixed[] = {{4, &data[0], 1}, {1, &data[1], 1}};
+  assert(reader.MultiPRead(mixed, 2).ok() && !mixed[0].bytes_read && mixed[1].bytes_read == 1 && data[1] == 'b');
+  assert(peers.ReadMapRequests() == 6 && peers.ConditionalMapRequests() == 3);
+  assert(reader.Close().ok());
+
+  // A failed comparison cannot acknowledge EOF. The last verified map is still usable for its prefix.
+  BlobPeers bad(Fault::BadMapRefresh, "abcd");
+  Sdk other;
+  auto stale = Open(other, bad, BlobOpenMode::ReadOnly);
+  assert(stale.PRead(4, data.data(), 1, count).code == KYTESTORE_CORRUPTION && !count);
+  assert(bad.ConditionalMapRequests() == 1 && !bad.DiskReads());
+  assert(stale.PRead(0, data.data(), 1, count).ok() && count == 1 && data[0] == 'a');
+  assert(stale.Close().ok());
+}
+
 static void ExhaustedReadRoutes() {
   const std::string image = "0123456789abcdef";
   for (auto fault : {Fault::AllReadCrc, Fault::CrcAndBusy}) {
@@ -344,6 +375,7 @@ static void ExhaustedReadRoutes() {
     assert(reader.PReadAsync(4, data.data(), data.size(), count, complete).ok());
     auto result = complete.Wait();
     assert(!count && complete.calls == 1 && peers.Hits() >= 2);
+    assert(!peers.ConditionalMapRequests());
     if (fault == Fault::AllReadCrc) {
       assert(result.code == KYTESTORE_CRC_FAILED && peers.ReadMapRequests() == before + 1);
     } else {
@@ -626,6 +658,7 @@ int Entry(int, char**) {
   ConfirmedCutRetiresWriter();
   RetryMetadataReceipt();
   InstanceBudgetIsolation();
+  ConditionalEof();
   ExhaustedReadRoutes();
   for (const auto temporary : {KYTESTORE_BUSY, KYTESTORE_IO_TIMEOUT, KYTESTORE_CONFLICT}) {
     ReplicaReadPair(KYTESTORE_CRC_FAILED, temporary);

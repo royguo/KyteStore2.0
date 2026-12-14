@@ -69,6 +69,72 @@ struct Cases {
     Ok(f.a->OpenWrite(f.Mut(), id, session, w));
     return BindFirst(f, std::get<WriteView>(w));
   }
+  static void WriterLeaseDuringPlacement() {
+    Fixture f;
+    f.options.writer_group_window = ServiceOptions{}.writer_group_window;
+    f.Restart();
+    const auto id = Create(f, "writer-lease");
+    const auto session = Session(f).session_id;
+    bool placement = false, publication = false;
+    f.store.on_writer_hint = [&](BlobId blob, uint64_t owner, bool write) {
+      assert(blob.high == id.high && blob.low == id.low && owner == session);
+      if (write) {
+        assert(placement);
+        publication = true;
+      } else {
+        // The preflight already owns its clock snapshot. At publication the lease has just expired.
+        placement = true;
+        f.store.now += f.options.session_lease_us;
+      }
+    };
+    Decision<WriteView> result;
+    const auto attempt = f.Mut();
+    assert(f.a->OpenWrite(attempt, id, session, result).code == KYTESTORE_CONFLICT);
+    assert(placement && publication);
+    f.store.on_writer_hint = {};
+    Ok(f.b->OpenWrite(f.Mut(), id, Session(f).session_id, result));
+    assert(std::get<WriteView>(result).owner.epoch == 1);
+    assert(f.b->OpenWrite(attempt, id, session, result).code == KYTESTORE_CONFLICT);
+  }
+  static void MappingStart() {
+    Fixture f;
+    const auto id = f.SeedSealedGroup("mapping-start");
+    ReadView view;
+    const auto before = f.store.mapping_scans.load();
+    Ok(f.a->GetChunks(f.call, id, {0, 4096}, view));
+    assert(view.chunks.size() == 1 && !view.next && f.store.mapping_scans == before + 1);
+    const auto key = view.chunks.front().plan.key.chunk_id;
+    Ok(f.b->GetChunks(f.call, id, {4095, 1}, view));
+    assert(view.chunks.size() == 1 && view.chunks.front().plan.key.chunk_id == key &&
+           f.store.mapping_scans == before + 3);
+
+    // Both an empty range and a later row without the head must fail before resolving Group IDs.
+    const auto batches = f.store.group_read_batches.load();
+    for (bool gap : {false, true}) {
+      Ok(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+        if (gap)
+          tx.Put({Table::Mapping, id.low, 1}, key);
+        else
+          tx.Erase({Table::Mapping, id.low, 0});
+        return {};
+      }));
+      assert(f.b->GetChunks(f.call, id, {0, 4096}, view).code == KYTESTORE_CORRUPTION);
+      assert(view.chunks.empty() && !view.next && f.store.group_read_batches == batches);
+    }
+    const auto owner = Session(f).session_id;
+    Decision<WriteView> opened;
+    assert(f.a->OpenWrite(f.Mut(), id, owner, opened).code == KYTESTORE_CORRUPTION);
+    Ok(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+      tx.Erase({Table::Mapping, id.low, 1});
+      tx.Put({Table::Mapping, id.low}, key);
+      return {};
+    }));
+    Ok(f.a->GetChunks(f.call, id, {0, 1}, view));
+    assert(view.chunks.size() == 1 && view.chunks.front().plan.key.chunk_id == key);
+    // The failed open rolled back its provisional owner and epoch.
+    Ok(f.b->OpenWrite(f.Mut(), id, owner, opened));
+    assert(std::get<WriteView>(opened).owner.epoch == 2);
+  }
   static void PrivateCreation() {
     Fixture f;
     auto id = Create(f, "interrupted");
@@ -1796,6 +1862,8 @@ int Entry(int, char**) {
   Cases::ReplaceActiveWriter(false);
   Cases::ReplaceActiveWriter(true);
   Cases::NamePrefixPages();
+  Cases::WriterLeaseDuringPlacement();
+  Cases::MappingStart();
   Cases::PrivateCreation();
   PrivateGroupContract();
   Fixture replicated;

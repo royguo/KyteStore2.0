@@ -251,11 +251,17 @@ Status Service::OpenWrite(const Mutation& m, BlobId id, uint64_t session, Decisi
   PlacementInputs inputs;
   PlacementWindow window;
   bool readable_prefix = false, defer_placement = false;
+  // Placement and publication run in separate transactions. Start the independent reads in each
+  // snapshot and recheck the lease at publication even when placement succeeded.
+  const auto load_writer = [&](Transaction& tx, BlobRecord& b) {
+    tx.HintWriterInputs(id, session);
+    return Load(tx, id, b);
+  };
   return Decide(
       m, MutationMethod::OpenWrite, id.low, Arguments().Add(id).Add(session), out,
       [&](Transaction& tx, Change& change) -> Status {
         BlobRecord b;
-        auto s = Load(tx, id, b);
+        auto s = load_writer(tx, b);
         if (!s.ok()) return s;
         if (!Live(tx, session)) return {KYTESTORE_CONFLICT, "writer session is inactive"};
         if (b.pending) return {KYTESTORE_BUSY, "blob has a pending control decision"};
@@ -297,7 +303,7 @@ Status Service::OpenWrite(const Mutation& m, BlobId id, uint64_t session, Decisi
       },
       [&](Transaction& tx) -> Status {
         BlobRecord b;
-        auto s = Load(tx, id, b);
+        auto s = load_writer(tx, b);
         if (!s.ok()) return s;
         if (!Live(tx, session) || b.pending || (b.owner && (b.active || !b.grants.empty() || Live(tx, b.owner))) ||
             b.state.sealed_prefix_end == b.state.CapacityEnd())
@@ -349,7 +355,7 @@ Status Service::PrepareChunkGroup(const Mutation& m, const PrepareChunkGroupRequ
   // A completed transition and its receipt commit together. A replay discards tentative changes.
   // The same transaction validates the authoritative predecessor and registers at most one private successor.
   const Action prepare = [&](Transaction& tx, Change& change) -> Status {
-    tx.HintGroupInputs(r.position, r.predecessor, r.replace_candidate ? r.replace_candidate->chunk_id : 0);
+    tx.HintWriterInputs(id, r.position.owner.session_id, r.predecessor, r.replace_candidate);
     BlobRecord b;
     auto s = WriterCheck(tx, r.position, b);
     if (!s.ok()) return s;

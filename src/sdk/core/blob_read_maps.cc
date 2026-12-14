@@ -29,12 +29,9 @@ Status BlobReadMaps::Refresh(BlobId id, BlobMetrics::Refresh reason, View& view,
   if (reason == BlobMetrics::EndOfFile) {
     // A reader crossing EOF must observe a Sync or writer Close that finished before this read.
     metrics_.Refreshed(reason);
-    // Compare only when the entire read is at or past the cached EOF. A response that serves bytes uses
-    // normal routing validation. Small maps take the existing full-snapshot path.
-    constexpr size_t kCompareGroups = 32;
-    return Open(
-        id, view,
-        empty_suffix && view && !view->map.blocks.empty() && view->map.blocks.front().groups.size() >= kCompareGroups);
+    // Even one mapped Group can avoid a full reload. MS still checks the active tail at the same
+    // snapshot. Reads that can serve cached bytes always refresh their routes in full.
+    return Open(id, view, empty_suffix && view && !view->map.blocks.empty());
   }
   const Key key{id.high, id.low, view ? view->map.info.map_version : 0, view ? view->map.info.eof : 0};
   std::shared_ptr<Pending> request;
