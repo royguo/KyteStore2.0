@@ -95,7 +95,7 @@ void BlobRpc::Serve(int fd, const protocol::ControlFrame::Frame& request, Servic
   Wire::Header h;
   if (!Wire::Decode(request, h)) return;
   std::string input;
-  if ((h.op == Wire::Op::OpenRead && h.size != 2 * sizeof(uint64_t)) ||
+  if ((h.op == Wire::Op::OpenRead && h.size != 2 * sizeof(uint64_t) && h.size != 2 * sizeof(uint64_t) + 1) ||
       (h.op == Wire::Op::RefreshReadMap && h.size != 5 * sizeof(uint64_t)) ||
       !Wire::Receive(fd, h, input, header_deadline))
     return;
@@ -135,16 +135,21 @@ void BlobRpc::Serve(int fd, const protocol::ControlFrame::Frame& request, Servic
         case Wire::Op::RefreshReadMap:
         case Wire::Op::OpenRead: {
           ReadMapStamp cached{};
+          bool bypass_cache = false;
           if (h.op == Wire::Op::RefreshReadMap) {
             r(cached);
             if (!cached.map_version || cached.first > cached.eof) RecordFormat::Invalid();
           } else {
             r(cached.blob);
+            if (!r.bytes.empty()) {
+              r(bypass_cache);
+              if (!bypass_cache) RecordFormat::Invalid();
+            }
           }
           if (!r.bytes.empty()) RecordFormat::Invalid();
           BlobReadMap map;
           bool unchanged = false;
-          s = service->ReadMapIfChanged(call, cached, map, unchanged);
+          s = service->ReadMapIfChanged(call, cached, map, unchanged, bypass_cache);
           if (s.ok() && unchanged) {
             output(true, cached);
           } else if (s.ok()) {

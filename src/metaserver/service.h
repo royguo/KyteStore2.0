@@ -14,6 +14,7 @@
 #include "metaserver/metadata_gc.h"
 #include "metaserver/physical_work.h"
 #include "metaserver/placement_directory.h"
+#include "metaserver/read_map_cache.h"
 #include "metaserver/service_options.h"
 #include "metaserver/store.h"
 
@@ -74,7 +75,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   Status RenewSession(const Call&, BlobId, uint64_t session_id, uint64_t renew_sn, SessionLease&) override;
   Status CloseSession(const Mutation&, uint64_t session_id) override;
   Status OpenRead(const Call&, BlobId, BlobReadMap&) override;
-  Status ReadMapIfChanged(const Call&, const ReadMapStamp&, BlobReadMap&, bool& unchanged);
+  Status ReadMapIfChanged(const Call&, const ReadMapStamp&, BlobReadMap&, bool& unchanged, bool bypass_cache = false);
   Status StatBlob(const Call&, BlobId, BlobState&) override;
   Status GetChunks(const Call&, BlobId, const ChunkRange&, ReadView& view) override;
   Status OpenWrite(const Mutation&, BlobId, uint64_t session_id, Decision<WriteView>&) override;
@@ -192,7 +193,10 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
     return s;
   }
   // Revisions order authoritative decisions and advance atomically with the catalog mutation.
+  Status CheckBlobId(BlobId) const;
   Status Load(Transaction&, BlobId, BlobRecord&) const;
+  std::optional<Status> TryReadBlob(const Call&, BlobId, BlobRecord&) const;
+  void RememberTail(BlobId, bool active);
   static void Save(Transaction&, const BlobRecord&);
   static void Save(Transaction&, const GroupRecord&);
   static GroupRecord Group(Transaction&, uint64_t);
@@ -323,5 +327,8 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   const ServiceOptions options_;
   PlacementDirectory placement_;
   IdAllocator ids_;
+  ReadMapCache read_maps_;
+  // Direct-mapped hints suppress extra single-row probes for active tails. Never used for a response.
+  std::array<std::atomic<uint64_t>, 256> active_tails_{};
 };
 }  // namespace kyte::meta

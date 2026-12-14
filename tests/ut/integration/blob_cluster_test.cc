@@ -1500,6 +1500,12 @@ class Cluster {
         // local UID and CRC checks. The sealed logical digest is authoritative.
         record.chunk.plan.replicas[1] = source;
         record.chunk.eligible_slots = eligible;
+        // Publish the injected route exactly as an MS would. A second OpenRead must see the
+        // changed source set even if the prior sealed map is still cached.
+        auto owner = tx.Required<BlobRecord>({Table::Blob, id.low});
+        ++owner.state.map_version;
+        record.source_revision = record.NextDecision();
+        tx.Put({Table::Blob, id.low}, std::move(owner));
         tx.Put(key, std::move(record));
         return {};
       }));

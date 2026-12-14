@@ -34,7 +34,8 @@ Service::Service(uint64_t cluster_id, MetadataStore& store, coordinator::Members
       cluster_id_(cluster_id),
       options_(options),
       placement_(coordinators, options.placement_refresh_us),
-      ids_(store, cluster_id, options.id_batch_size, options.id_low_watermark) {}
+      ids_(store, cluster_id, options.id_batch_size, options.id_low_watermark),
+      read_maps_(options.read_map_cache_bytes) {}
 
 Status Service::ValidateCall(const Call& call) const {
   if (!cluster_id_ || !options_.Valid()) return {KYTESTORE_INVALID_ARGUMENT, "invalid service options"};
@@ -256,12 +257,56 @@ Status Service::QueryOperation(const Call& c, const OperationQuery& q, Operation
   if (s.ok()) out = std::move(result);
   return s;
 }
-Status Service::Load(Transaction& tx, BlobId id, BlobRecord& b) const {
+Status Service::CheckBlobId(BlobId id) const {
   if (id.high != cluster_id_ || !id.low) return {KYTESTORE_INVALID_ARGUMENT, "invalid BlobId"};
-  auto* row = tx.Get<BlobRecord>({Table::Blob, id.low});
+  return {};
+}
+
+static Status CheckBlobRow(BlobId id, const BlobRecord* row) {
   if (!row || row->deleted) return {KYTESTORE_NOT_FOUND, "blob does not exist"};
+  if (row->state.blob.high != id.high || row->state.blob.low != id.low)
+    return {KYTESTORE_CORRUPTION, "Blob record belongs to a different identity"};
+  return {};
+}
+
+Status Service::Load(Transaction& tx, BlobId id, BlobRecord& b) const {
+  if (auto s = CheckBlobId(id); !s.ok()) return s;
+  auto* row = tx.Get<BlobRecord>({Table::Blob, id.low});
+  if (auto s = CheckBlobRow(id, row); !s.ok()) return s;
   b = *row;
   return {};
+}
+
+// A guarded point read can answer only questions settled by the Blob alone. On an active tail the
+// caller discards this snapshot and reads both Blob and Group again in one transaction.
+std::optional<Status> Service::TryReadBlob(const Call& c, BlobId id, BlobRecord& blob) const try {
+  if (!store_.PreferPointReads() ||
+      active_tails_[id.low % active_tails_.size()].load(std::memory_order_relaxed) == id.low)
+    return std::nullopt;
+  if (auto s = ValidateCall(c); !s.ok()) return s;
+  if (auto s = CheckBlobId(id); !s.ok()) return s;
+  std::optional<StoreRow> row;
+  auto s = store_.ReadOne(c, {Table::Blob, id.low}, row);
+  if (!s.ok()) return StoreResult(c, std::move(s));
+  auto* record = row ? std::get_if<BlobRecord>(&*row) : nullptr;
+  if (row && !record) return Status{KYTESTORE_CORRUPTION, "unexpected Blob record type"};
+  if (auto check = CheckBlobRow(id, record); !check.ok()) return check;
+  if (record->active) return std::nullopt;
+  blob = std::move(*record);
+  return Status{};
+} catch (const StoreFailure& failure) {
+  return StoreResult(c, failure.status);
+} catch (const std::bad_alloc&) {
+  return Status{KYTESTORE_OUT_OF_MEMORY, "metadata point read allocation failed"};
+}
+
+void Service::RememberTail(BlobId id, bool active) {
+  if (!store_.PreferPointReads()) return;
+  auto& slot = active_tails_[id.low % active_tails_.size()];
+  if (active)
+    slot.store(id.low, std::memory_order_relaxed);
+  else if (slot.load(std::memory_order_relaxed) == id.low)
+    slot.compare_exchange_strong(id.low, 0, std::memory_order_relaxed);
 }
 void Service::Save(Transaction& tx, const BlobRecord& b) { tx.Put({Table::Blob, b.state.blob.low}, b); }
 void Service::Save(Transaction& tx, const GroupRecord& g) { tx.Put({Table::Group, g.chunk.plan.key.chunk_id}, g); }

@@ -493,6 +493,8 @@ class MetadataStore {
   // One store belongs to one cluster. Invoke the callback at most once per call.
   // Failed callbacks and pre-commit failures roll back. A lost commit reply is OutcomeUnknown.
   virtual Status Run(const Call&, bool writable, const std::function<Status(Transaction&)>&) = 0;
+  // True when ReadOne checks the primary and schema more cheaply than opening a full read transaction.
+  virtual bool PreferPointReads() const { return false; }
   // Read one catalog key from a single authoritative snapshot. Absence is valid only after the read succeeds.
   virtual Status ReadOne(const Call& c, const StoreKey& key, std::optional<StoreRow>& out) {
     out.reset();

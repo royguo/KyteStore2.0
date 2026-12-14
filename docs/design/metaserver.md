@@ -53,6 +53,36 @@ OpenRead and GetChunks use a repeatable-read transaction. The Blob, ordered mapp
 
 Workers select due tickets with `FOR UPDATE SKIP LOCKED`. PostgreSQL and the usual row-logged MySQL configuration use read committed for this claim, which allows inserts past an empty queue. A primary configured for statement-only binary logging uses serializable isolation for the claim. On that configuration, even an empty range can hold an index gap until the worker commits. A worker may receive an empty batch while another worker holds eligible tickets. A selected ticket has an exclusive lock, and the associated group revision is protected by a shared lock through commit. After commit the worker can call CS. The result transaction rechecks the generation, decision and target. Successful ordinary Seals and UID-bound Deletes lock their existing tickets and Groups at read committed. Other results use the general write transaction. [Work claims](../../src/metaserver/background/work_claim.cc) · [Seal results](../../src/metaserver/unit_receipts.cc) · [SQL adapter](../../src/metaserver/sql/store.cc)
 
+### Reading sealed Blob maps
+
+Each MS keeps a byte-bounded LRU of immutable, fully sealed read maps. `--read-map-cache-bytes=N` sets its startup budget in bytes (default 16 MiB per process, zero disables it). The charge includes the blocks, arrays, target strings, indexing and allocation allowances. An in-progress copy or a reader holding an evicted entry retains its charge. Request and response buffers have separate lifetimes. Oversize entries and cache allocation failures skip admission. A cold MS can serve all requests from the catalog.
+
+```mermaid
+sequenceDiagram
+    participant SDK
+    participant MS
+    participant DB as MetaStore
+    SDK->>MS: OpenRead(Blob ID)
+    MS->>DB: Read Blob in a consistent snapshot
+    DB-->>MS: Identity, state, range, revision and layout
+    alt Missing, deleted or invalid Blob
+        MS-->>SDK: Error
+    else Sealed and local map matches
+        MS->>MS: Reuse physical routes
+    else Cold, stale, active, recovering, pending or forced reload
+        MS->>DB: Read mappings and Groups in the same snapshot
+        DB-->>MS: Published routes and any confirmed active tail
+    end
+    opt Successful snapshot
+        MS->>MS: Admit eligible rebuilt map after store success
+        MS-->>SDK: Complete read map
+    end
+```
+
+The cache key includes the physical cluster and the entire Blob ID, including its namespace. Each hit must match the first retained offset, sealed end, capacity, map version and replication or EC geometry. Route changes such as isolation, replacement and first binding of an excluded slot advance the version in the same transaction. An older read cannot displace a newer resident map. A forced `OpenRead` from an SDK recovering from a data-source error bypasses local reuse. This path can detect mapping or Group corruption even when the Blob revision is unchanged. [Map construction](../../src/metaserver/read_map.cc) · [Cache ownership](../../src/metaserver/read_map_cache.cc) · [Tests](../../tests/ut/metaserver/read_map_cache_test.cc)
+
+PostgreSQL can answer `StatBlob` for a Blob without an active Group, or confirm an unchanged EOF stamp, using one statement that checks primary authority, schema and the Blob together. An absent or deleted Blob still returns `NotFound`. If a Group is needed or the stamp changed, MS discards the point snapshot and reopens a full transaction under the remaining deadline. A bounded per-process hint remembers recently observed active Blob IDs so repeated reads can go directly to that transaction. Hash collisions only change query selection. FoundationDB and MySQL retain their original transaction selection. [Point read](../../src/metaserver/sql/store.cc) · [StatBlob](../../src/metaserver/catalog.cc)
+
 ### Publishing a group
 
 The default writer receives a private placement window from MS. Within that window the SDK can create the physical units on CS and start writing without a per-Group Prepare or Commit RPC. A refill can submit progress for the previous window and return the next grant in one call. Sync or Close publishes the acknowledged bindings and logical EOF. [Private Group grants](../../src/metaserver/private_groups.cc)
@@ -300,6 +330,7 @@ kytestore_metaserver metrics --coordinator-endpoints=127.0.0.1:9700 --endpoint=1
 | Question | What to measure |
 |---|---|
 | Which foreground operations are slow or failing? | Group `rpc_requests_total` by `operation` and `outcome`. Divide the change in `rpc_processing_microseconds_total` by completed attempts for the same operation to get mean server processing time. Retries count as separate dispatches. The time excludes socket admission and reply delivery. Heartbeats and scrapes have separate paths. |
+| Are sealed read maps reused? | Compare `read_map_cache_lookups_total` by `result` (hit, miss, stale, bypass, ineligible). Check `read_map_cache_used_bytes` against `read_map_cache_limit_bytes`, plus `read_map_cache_evictions_total` and `read_map_cache_skipped_total`. For eligible rebuilds, divide changes in `read_map_build_bytes_total` and `read_map_build_microseconds_total` by `read_map_builds_total` for average memory charge and elapsed build time. |
 | Is foreground SQL waiting or retrying? | `postgres_pool_waits_total`, `postgres_pool_wait_microseconds_total` and `postgres_pool_timeouts_total` count waits for a free connection in each pool. `postgres_rejections_total` distinguishes serialization failures (40001) and deadlocks (40P01) by pool. An RPC that returns Busy with Conflict also increments its `busy_conflict` outcome. An internal retry can consume a SQL rejection and still return OK. |
 | Where is physical work spending time? | Compare changes in `physical_stage_microseconds_total` and `physical_stage_calls_total` by claim, execute and report. `physical_claimed_tickets_total` includes regrants. `physical_foreground_yields_total` counts observations of foreground pool saturation. `last_due_page_age_microseconds` retains the most recent nonempty page sample, including when the queue subsequently empties. |
 | How well does Seal batching work? | Divide the change in `physical_seal_batched_slots_total` by the change in `physical_seal_rpc_batches_total` for the mean number of items per multi-item RPC. Single-item RPCs are excluded. `batched_seal_receipts_total` counts newly completed ordinary Seal tickets confirmed in bulk SQL transactions. The receipt batch may include results from different disks. |

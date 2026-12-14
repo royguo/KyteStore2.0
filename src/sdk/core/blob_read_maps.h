@@ -22,7 +22,7 @@ class BlobReadMaps {
 
   BlobReadMaps(BlobDirectory& directory, BlobMetrics& metrics, memory::InstanceBudget& memory)
       : directory_(directory), metrics_(metrics), memory_(memory) {}
-  Status Open(BlobId, View&, bool compare = false);
+  Status Open(BlobId id, View& out) { return Fetch(id, out, Request::Open); }
   Status Refresh(BlobId, BlobMetrics::Refresh, View&, bool empty_suffix = false);
   static bool RetryAfterRefresh(BlobMetrics::Refresh reason, const kyte::meta::ReadMapInfo& old, const View& current) {
     const auto& now = current->map.info;
@@ -31,6 +31,8 @@ class BlobReadMaps {
   }
 
  private:
+  enum class Request { Open, Compare, Reload };
+  Status Fetch(BlobId, View&, Request);
   struct Pending {
     explicit Pending(BlobDirectory::Lease reservation) : charge(std::move(reservation)) {}
     BlobDirectory::Lease charge;  // Memory held by this shared refresh.

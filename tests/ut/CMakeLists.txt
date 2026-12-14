@@ -28,6 +28,7 @@ add_executable(kytestore_ut
   metaserver/metaserver_replica_health_test.cc
   metaserver/metaserver_seal_worker_test.cc
   metaserver/metaserver_service_test.cc
+  metaserver/read_map_cache_test.cc
   metastore/metastore_test.cc
   protocol/ec_repair_test.cc
   protocol/inventory_page_fault_test.cc

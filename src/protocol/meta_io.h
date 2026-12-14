@@ -12,7 +12,7 @@ class MetaIoWire {
     Session,
     Renew,
     EndSession,
-    OpenRead,
+    OpenRead,  // Blob ID. A trailing true byte forces an authoritative reload after a data-source failure.
     GetChunks,
     Stat,
     OpenWrite,
