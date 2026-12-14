@@ -9,8 +9,8 @@ from itertools import islice
 import re
 import time
 
-from cloud import Cloud, CloudError, wait
-from topology import TAG, cents, money, stamp
+from cloud import Cloud, CloudError, interface_options, wait
+from topology import TAG, cents, money, network_template, stamp
 
 DEV_SUBNET = "172.27.0.0/20"
 
@@ -44,7 +44,7 @@ class DevCloud(Cloud):
                 list(pool.map(send, group))
 
     def network_template(self):
-        template = super().network_template()
+        template = network_template(self.p['run'], self.s)
         resources = template["Resources"]
         resources["Subnet"]["Properties"]["CidrBlock"] = DEV_SUBNET
         resources["Group"]["Properties"]["SecurityGroupIngress"] = [
@@ -99,14 +99,7 @@ class DevCloud(Cloud):
         options = {"SystemDisk.Category": "cloud_essd", "SystemDisk.Size": spec["boot_gib"],
                    "SystemDisk.PerformanceLevel": "PL1", "Tag.1.Key": TAG, "Tag.1.Value": self.p["run"],
                    "Tag.2.Key": "kytestore-role", "Tag.2.Value": role}
-        if group["erdma"]:
-            # The primary ERI carries both private TCP and RDMA. ECS forbids mixing its network fields with top-level ones.
-            options.update({"NetworkInterface.1.InstanceType": "Primary",
-                            "NetworkInterface.1.NetworkInterfaceTrafficMode": "HighPerformance",
-                            "NetworkInterface.1.VSwitchId": network["Subnet"],
-                            "NetworkInterface.1.SecurityGroupId": network["Group"]})
-        else:
-            options.update(VSwitchId=network["Subnet"], SecurityGroupId=network["Group"])
+        options.update(interface_options(network, group["erdma"]))
         token = hashlib.sha256(f"{self.p['run']}/{role}/{offset}/{dry_run}".encode()).hexdigest()
         try:
             result = self.api("ecs", "RunInstances", ImageId=spec["image_id"], ZoneId=self.s["zone"],

@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -43,7 +44,7 @@ def local_release(commit, output=None):
     return packages[0] if len(packages) == 1 else None
 
 
-def inspect_bundle(path, sha, lib):
+def inspect_bundle(path, sha, lib, *, fdb=False, rdma=False):
     with tarfile.open(path, "r:gz") as tar:
         entries = tar.getmembers()
         manifests = [m for m in entries if m.isfile() and len(PurePosixPath(m.name).parts) == 2
@@ -72,6 +73,12 @@ def inspect_bundle(path, sha, lib):
             raise ValueError("server binaries missing in bundle")
         if not any(x in files for x in ("tools/admin_tool", "bin/admin_tool")):
             raise ValueError("admin_tool missing in bundle")
+        if fdb and not any(x in files for x in ("tools/blob_tool", "bin/blob_tool")):
+            raise ValueError("blob_tool missing in FDB benchmark bundle")
+        required = (["libfdb_c.so"] if fdb else []) + (["librdmacm.so", "libibverbs.so"] if rdma else [])
+        for soname in required:
+            if not any(name.startswith(("lib/" + soname, "libs/" + soname)) for name in files):
+                raise ValueError(f"missing {soname} in the selected server archive")
         sdk_names = ("libs/libkytestore_sdk.so", "lib/libkytestore_sdk.so")
         libs = [entry for name, entry in files.items() if name.startswith(sdk_names)]
         if len(libs) != 1:
@@ -94,17 +101,56 @@ def build_command(args, cwd=None, env=None):
         raise
 
 
+# Pinned Linux x86_64 standalone releases. Verify binary contents before any paid allocation.
+FDB_VERSION = "7.4.8"
+FDB_TOOLS = {"fdbserver": "ab61eba47af65c960ccf1aa0f317af1790bf1c601cbd3d6659237bdce8c69120",
+             "fdbcli": "420e20b63c9137aa7df715c3751570b793fbac44383fb98a4bbd0604d48fee69"}
+
+
+def fdb_tool(name, directory):
+    root = os.environ.get("KYTE_FDB_ROOT")
+    source = os.environ.get("KYTE_FDB_SERVER" if name == "fdbserver" else "KYTE_FDB_CLI")
+    if not source and root and (Path(root) / "bin" / name).is_file():
+        source = Path(root) / "bin" / name
+    if not source:
+        source = shutil.which(name)
+    if not source:
+        source = directory / name
+        url = f"https://github.com/apple/foundationdb/releases/download/{FDB_VERSION}/{name}.x86_64"
+        build_command(["curl", "-fsSL", "--retry", "2", "--max-time", "180", "-o", source, url])
+        if sha256(source) != FDB_TOOLS[name]:
+            raise ValueError(f"{name} checksum mismatch")
+        source.chmod(0o755)
+    version = subprocess.check_output([source, "--version"], text=True, timeout=15)
+    if not re.search(r"\bv" + re.escape(FDB_VERSION) + r"\b", version):
+        raise ValueError(f"expected {name} {FDB_VERSION}, got {version.splitlines()[0]}")
+    return Path(source).resolve()
+
+
+def cluster_payload(out, rdma):
+    # The isolated guests need no public downloads or installed FDB service.
+    with tempfile.TemporaryDirectory(prefix="kyte-fdb-tools-") as tmp:
+        with tarfile.open(out / "cluster.tar.gz", "w:gz", compresslevel=1) as tar:
+            for name in FDB_TOOLS:
+                tar.add(fdb_tool(name, Path(tmp)), arcname=name)
+            for name in ["topology.py", "cluster_guest.py"] + (["dev/rdma_guest.py", "dev/fio_network.py"] if rdma else []):
+                tar.add(HERE / name, arcname=Path(name).name)
+
+
 def prepare(plan, out, bundle=None):
     """Build and verify everything before paid allocation. The workload always uses the packaged server's SDK."""
+    fdb = plan["layout"].get("metastore") == "fdb"
+    rdma = plan["layout"].get("transport") == "rdma"
     with tempfile.TemporaryDirectory(prefix="kyte-lab-build-") as scratch, contextlib.ExitStack() as cleanup:
         work = Path(scratch)
         src = work / "source"
         subprocess.run(["git", "-C", ROOT, "worktree", "add", "--quiet", "--detach", src, plan["commit"]], check=True)
         cleanup.callback(subprocess.run, ["git", "-C", ROOT, "worktree", "remove", "--force", src], check=True)
-        if bundle is None:
+        if bundle is None and not rdma:
             bundle = local_release(plan["commit"])
         if bundle is None:
-            build_command([src / "build.sh", "--output", work / "output", "--build-dir", work / "build"],
+            build_command([src / "build.sh", "--output", work / "output", "--build-dir", work / "build",
+                           *(["--rdma"] if rdma else [])],
                           cwd=src, env=dict(os.environ, KYTE_SKIP_TESTS="1"))
             bundle = local_release(plan["commit"], work / "output")
             if bundle is None:
@@ -112,7 +158,7 @@ def prepare(plan, out, bundle=None):
         server = out / "server.tar.gz"
         if bundle.resolve() != server.resolve():
             shutil.copyfile(bundle, server)
-        runtime = inspect_bundle(server, plan["commit"], work / "libkytestore_sdk.so")
+        runtime = inspect_bundle(server, plan["commit"], work / "libkytestore_sdk.so", fdb=fdb, rdma=rdma)
         if runtime not in ("libcxx", "libstdcxx"):
             raise ValueError("unknown release C++ runtime")
         compiler = os.environ.get("CXX") or shutil.which("clang++-16") or "clang++"
@@ -120,4 +166,8 @@ def prepare(plan, out, bundle=None):
                        "-pthread", "-O2", "-I", src / "include", ROOT / "tools/bench_tool/mini_cluster_bench.cc",
                        "-L", work, "-Wl,--allow-shlib-undefined", "-lkytestore_sdk", "-o", out / "mini_cluster_bench"])
     shutil.copyfile(HERE / "observe.py", out / "observe.py")
-    return {name: sha256(out / name) for name in ("server.tar.gz", "mini_cluster_bench", "observe.py")}
+    files = ["server.tar.gz", "mini_cluster_bench", "observe.py"]
+    if fdb:
+        cluster_payload(out, rdma)
+        files.append("cluster.tar.gz")
+    return {name: sha256(out / name) for name in files}

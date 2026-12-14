@@ -11,7 +11,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/ut/integration"))
 sys.path.insert(0, str(ROOT / "deploy/aliyun"))
-from topology import MINI, SINGLE
+from topology import MINI, SINGLE, STANDARD
 from run_coordinator import TEST_CLUSTER_ID, membership_cs, running, wait_placement_disks
 
 
@@ -32,8 +32,8 @@ def main(build, packaged_driver=None):
         disks = set()
         env = dict(os.environ, LD_LIBRARY_PATH=str(build) + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
         # Run the one-copy path with exactly one registered CS before expanding to eight for UAW.
-        for profile in (SINGLE, MINI):
-            while len(disks) < profile.storage.count:
+        for profile in (SINGLE, STANDARD, MINI):
+            while len(disks) < len(profile.storage_hosts):
                 _, logged = stack.enter_context(membership_cs(str(cs), addr))
                 disks.add(logged(r"registered node=([0-9a-f]{32}) disk=([0-9a-f]{32})"))
             wait_placement_disks(port, disks, lambda: None)
@@ -45,7 +45,7 @@ def main(build, packaged_driver=None):
                 limits += list(map(str, (tuning.sdk_workers, tuning.connections_per_disk, tuning.sdk_rpc_depth,
                                          tuning.sdk_memory_mib)))
                 proc = subprocess.run([driver, phase.operation, addr, profile.mode, str(epoch), "2", "1", "1",
-                                       str(phase.io_bytes), profile.protection, *limits],
+                                       str(phase.io_bytes), profile.protection, *limits, profile.transport],
                                       env=env, capture_output=True, text=True, timeout=45)
                 assert proc.returncode == 0, (proc.stdout, proc.stderr)
                 receipt = json.loads(proc.stdout)

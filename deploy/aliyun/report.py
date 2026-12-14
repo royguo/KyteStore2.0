@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from statistics import mean
 
-from topology import NET_END, NET_START, PROFILES, labels
+from topology import NET_END, NET_START, from_layout, labels
 
 
 def percentile(bins, pct):
@@ -47,9 +47,16 @@ def rate_pair(rows, keys, scale):
 
 
 def stage_table(telemetry, profile):
-    storage = labels(profile.storage)
-    hosts = tuple(dict.fromkeys((storage[0], storage[-1])))
-    if not any(telemetry[h][phase.name].get("stages") for h in hosts for phase in profile.phases):
+    storage = profile.storage_hosts
+    hosts = storage if profile.metadata else tuple(dict.fromkeys((storage[0], storage[-1])))
+    def samples_for(phase):
+        for h in hosts:
+            row = telemetry[h][phase.name]
+            if profile.metadata:
+                yield from (d.get("stages", {}) for k, d in row["disks"].items() if k != "fdb")
+            else:
+                yield row.get("stages", {})
+    if not any(sample for phase in profile.phases for sample in samples_for(phase)):
         return ["## ChunkServer stages", "", "No CS stage samples were available from the selected storage hosts."]
     columns = [f"{scenario(phase)} {phase.io_bytes >> 10} KiB" for phase in profile.phases]
     lines = ["## ChunkServer stages", "",
@@ -60,7 +67,7 @@ def stage_table(telemetry, profile):
                       ("response_crc", "Response CRC"), ("send", "Send response")):
         cells = []
         for phase in profile.phases:
-            samples = [telemetry[h][phase.name].get("stages", {}).get(key, {}) for h in hosts]
+            samples = [row.get(key, {}) for row in samples_for(phase)]
             count = sum(s.get("samples", 0) for s in samples)
             cells.append(f"{sum(s['mean_us']*s['samples'] for s in samples if s)/count:.2f}" if count else "—")
         if any(cell != "—" for cell in cells):
@@ -71,32 +78,40 @@ def stage_table(telemetry, profile):
 
 def render(p, result):
     workload = result["workload"]
-    profile = PROFILES[workload["mode"]]
+    profile = from_layout(workload)
     tuning = workload["tuning"]
     started = datetime.fromisoformat(result["started"].replace("Z", "+00:00")).astimezone(timezone(timedelta(hours=8)))
     env, telemetry = result["environment"], result["telemetry"]
-    clients, storage = labels(profile.load), labels(profile.storage)
+    clients, storage = labels(profile.load), profile.storage_hosts
+    backend = ("Three FDB hosts with double SSD redundancy and a dedicated PL2 disk per host."
+               if profile.metadata else "PostgreSQL and WAL on tmpfs.")
     cs_memory = (f"{tuning['cs_memory_percent']}% host/cgroup memory envelope"
                  if "cs_memory_percent" in tuning else "2 GiB managed memory")
     lines = [f"# {profile.mode} benchmark · {started:%Y-%m-%d %H:%M:%S UTC+8}", "",
              f"- Revision `{p['commit']}` · {env['zone']} · `{env['image']}` · Clang/libc++.",
-             f"- {profile.protection}, 64 MiB Chunks, 4 GiB Blobs. "
+             f"- {profile.protection}, {profile.transport.upper()} data, 64 MiB Chunks, 4 GiB Blobs. "
              f"{len(clients)} client host(s) × {workload['sdks_per_client']} SDK(s), {tuning['lanes_per_client']} lanes per host.",
              f"- {tuning['sdk_workers']} I/O workers per SDK, {tuning['connections_per_disk'] or 'automatic'} connections per SDK/disk. "
              f"SPDK AIO {tuning['aio_completion']}, depth {tuning['io_depth']} per CS, {cs_memory}. "
              f"Each SDK has {tuning.get('sdk_rpc_depth', 64)} RPC permits and {tuning.get('sdk_memory_mib', 512)} MiB.",
-             f"- ext4 + {profile.image_gib} GiB SPDK AIO image per disk. PostgreSQL and WAL on tmpfs.", "",
+             f"- ext4 + {profile.image_gib} GiB SPDK AIO image per disk. {backend}", "",
              "| Deployment | Hosts × SKU | vCPU / GiB per host | NIC Gbit/s | Local NVMe per host |",
              "|---|---|---:|---:|---|"]
     for role in profile.roles:
-        purpose = {"cs": "CS", "client": "SDK", "control": "Coordinator + MS + PG", "single": "Coordinator + MS + PG + CS + SDK"}[role.name]
-        disk = f"1 × {role.local_nvme_gib} GiB" if role.local_nvme_gib else "—"
+        purpose = {"cs": "CS", "client": "SDK", "control": "Coordinator + MS + PG",
+                   "mixed": f"CS × {role.nvme_count} + Coordinator + FDB ({role.fdb_gib} GiB PL2)", "ms": "MS",
+                   "single": "Coordinator + MS + PG + CS + SDK"}[role.name]
+        disk = f"{role.nvme_count} × {role.local_nvme_gib} GiB" if role.local_nvme_gib else "—"
+        if profile.metadata and role == profile.load:
+            disk += " (unused)"
         lines.append(f"| {purpose} | {role.count} × `{role.sku}` | {role.vcpu} / {role.memory_gib} | {role.network_gbps} | {disk} |")
     lines += ["", "## SDK results", "",
               "| Operation | I/O KiB | Seconds | Calls/s | Logical GiB/s | P50 / P99 (ms) | Late calls |",
               "|---|---:|---:|---:|---:|---:|---:|"]
     stats = {}
     for phase in profile.phases:
+        if profile.metadata and any(row.get("transport") != profile.transport for row in result["phases"][phase.name].values()):
+            raise ValueError("missing or inconsistent transport evidence")
         s = stats[phase.name] = summary(result["phases"][phase.name], clients, phase)
         lines.append(f"| {scenario(phase)} | {phase.io_bytes >> 10} | {phase.seconds} | {s['ops']/phase.seconds:,.0f} | "
                      f"{s['gib_s']:.3f} | {s['p50']/1000:.3f} / {s['p99']/1000:.3f} | {s['late']} |")
@@ -119,10 +134,16 @@ def render(p, result):
         disks = [telemetry[h][phase.name] for h in storage]
         load = [telemetry[h][phase.name] for h in clients]
         cores = sum(role.vcpu*telemetry[h][phase.name]["cpu_busy_pct"]/100 for role in profile.roles for h in labels(role))
-        owners = [r["rtc_owner"] for r in disks if r.get("rtc_owner")]
+        devices = [d for r in disks for k, d in r.get("disks", {}).items() if k != "fdb"] if profile.metadata else disks
+        if len(devices) != len(storage) * profile.storage.nvme_count:
+            raise ValueError("missing CS disk samples")
+        owners = [r["rtc_owner"] for r in devices if r.get("rtc_owner")]
         owner = " / ".join(f"{mean(r[k] for r in owners):.1f}" for k in ("thread_pct", "softirq_pct")) if owners else "—"
         def peak(rows, name):
-            values = [r["rss_peak_mib"][name] for r in rows if name in r.get("rss_peak_mib", {})]
+            if name == "kytestore_chunkserver" and profile.metadata:
+                values = [d["rss_peak_mib"] for d in devices if d.get("rss_peak_mib") is not None]
+            else:
+                values = [r["rss_peak_mib"][name] for r in rows if name in r.get("rss_peak_mib", {})]
             return str(max(values)) if values else "—"
         lines.append(f"| {scenario(phase)} / {phase.io_bytes >> 10} | "
                      f"{rate_pair(load, ('rx', 'tx'), 8e-9) if profile.network else '—'} | "
@@ -132,12 +153,23 @@ def render(p, result):
                      f"{owner} | {cores/stats[phase.name]['gib_s']:.2f} | {peak(load, 'mini_cluster_bench')} / {peak(disks, 'kytestore_chunkserver')} |")
     lines += ["", "- Disk rates sum local data disks. Busy and queue are averages per disk. RTC columns average owner-thread CPU and softirq time on its pinned core. CPU counts each physical host once.",
               "- Peak RSS is the highest sampled process RSS on any participating host in the window.", ""]
+    if profile.metadata:
+        lines += ["## Storage detail", "", "Rates below are per device. Host NIC counters include control traffic. "
+                  "Aggregate CS disk rates above exclude the dedicated FDB volumes.", "",
+                  "| Host | Device | Phase | Read / write MiB/s | Busy % | Queue |",
+                  "|---|---|---|---:|---:|---:|"]
+        for host in storage:
+            for phase in profile.phases:
+                for disk, row in sorted(telemetry[host][phase.name]["disks"].items()):
+                    rates = rate_pair([row], ("read_bytes", "write_bytes"), 2**-20)
+                    lines.append(f"| {host} | {disk} | {phase.name} | {rates} | {row['io_busy_pct']} | {row['avg_queue']} |")
+        lines.append("")
     lines += stage_table(telemetry, profile)
     return started.strftime("%Y-%m-%d-%H%M%S-CST.md"), "\n".join(lines) + "\n"
 
 
 def write(directory, p, result):
-    if result.get("status") != "complete" or (PROFILES[p["layout"]["mode"]].network and not result.get("network")):
+    if result.get("status") != "complete" or (from_layout(p["layout"]).network and not result.get("network")):
         return None
     name, body = render(p, result)
     path = Path(directory) / name
@@ -152,7 +184,7 @@ def compare(baseline, current):
             raise ValueError("different or missing benchmark " + key)
     if any(r.get("status") != "complete" for r in (baseline, current)):
         raise ValueError("compare two successfully verified complete rounds")
-    profile = PROFILES[current["workload"]["mode"]]
+    profile = from_layout(current["workload"])
     if baseline["workload"].get("phases") != [vars(p) for p in profile.phases]:
         raise ValueError("receipt uses a different workload schedule")
     lines = ["| Phase | Baseline GiB/s | Current GiB/s | Change | P99 before / after (µs) |", "|---|---:|---:|---:|---:|"]

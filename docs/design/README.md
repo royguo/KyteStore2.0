@@ -13,7 +13,7 @@
 | [Chunk operations toolkit](chunk-tools.md) | Online status, replica checks, manual repair and read-only offline metadata inspection |
 | [Per-process dashboards](../guides/process-dashboard.md) | Open one disk or service, inspect queues, browse process logs and check applied settings |
 | [Observability](observability.md) | Metrics collection and delivery, periodic log summaries and per-request timing |
-| [Alibaba Cloud benchmark](aliyun-lab.md) | Quote, run, measure and release the single-host and EC mini-cluster benchmarks |
+| [Alibaba Cloud benchmark](aliyun-lab.md) | Quote, run, measure and release the single-host, EC mini-cluster and multi-disk FDB benchmarks |
 | [Common utilities](common.md) | Shared logging, bounded text formatting and clock conventions for service and SDK code |
 | [Control-plane metastore](metastore.md) | Connection pool, transaction outcomes and schema deployment |
 | [Coordinator](coordinator.md) | Cluster provisioning, SDK bootstrap, service discovery, disk leases and address resolution |

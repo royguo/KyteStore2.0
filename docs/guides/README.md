@@ -2,6 +2,7 @@
 
 | Guide | What you can do |
 | --- | --- |
+| [Benchmark a multi-disk cluster](aliyun-cluster-lab.md) | Size a three-replica or EC_UAW cluster with FoundationDB, preview cost and compare TCP or RDMA throughput. |
 | [Run a private Alibaba Cloud experiment](aliyun-dev-lab.md) | Quote a custom topology, run a paired fio transport comparison and collect the results before releasing the nodes. |
 | [Cache Blob reads on a local SSD](sdk-chunk-cache.md) | Configure a per-SDK SSD budget and eviction granularity, and verify read hits and cache health. |
 | [Manage Blob namespaces](blob-namespaces.md) | Register and rename a namespace, inspect soft-deleted entries and trace the namespace and physical cluster IDs through the storage topology. |

@@ -259,10 +259,10 @@ endif()
 if(KYTE_TEST_FDB_SERVER)
   find_program(KYTE_TEST_FDB_CLI fdbcli HINTS "${KYTE_FDB_ROOT}/bin" "${KYTE_BENCH_FDB_ROOT}/bin" REQUIRED)
   if(KYTE_ENABLE_FDB)
-    add_dependencies(kytestore_ut kytestore_coordinator kytestore_metaserver blob_tool)
+    add_dependencies(kytestore_ut kytestore_coordinator kytestore_metaserver blob_tool admin_tool)
     set(fdb_control_command "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/chaos/fdb_control.py"
       "${KYTE_TEST_FDB_SERVER}" "${KYTE_TEST_FDB_CLI}" "$<TARGET_FILE:kytestore_coordinator>"
-      "$<TARGET_FILE:kytestore_metaserver>" "$<TARGET_FILE:blob_tool>")
+      "$<TARGET_FILE:kytestore_metaserver>" "$<TARGET_FILE:blob_tool>" --admin "$<TARGET_FILE:admin_tool>")
     add_test(NAME fdb_control_process COMMAND ${fdb_control_command})
     add_test(NAME fdb_quorum_process COMMAND ${fdb_control_command} --members 3)
     set_tests_properties(fdb_control_process fdb_quorum_process PROPERTIES TIMEOUT 180 LABELS "ut;integration;chaos")

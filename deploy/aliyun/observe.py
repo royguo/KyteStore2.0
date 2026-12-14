@@ -16,7 +16,7 @@ PORT = 19100
 BLOCK = b"x" * (256 << 10)
 
 
-def cs_memory_budget(percent, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup")):
+def cs_memory_budget(percent, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup"), disks=1):
     """Return managed and total deployment MiB for one CS on a disposable lab host."""
     if not 1 <= percent <= 90:
         raise ValueError("CS memory percent must be in [1, 90]")
@@ -42,7 +42,9 @@ def cs_memory_budget(percent, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup"))
             if current == base:
                 break
             current = current.parent
-    envelope = total * percent // (100 * 1024 * 1024)
+    if disks < 1:
+        raise ValueError("need a positive disk count")
+    envelope = total * percent // (100 * 1024 * 1024 * disks)
     rss_mib = 256
     if envelope <= rss_mib:
         raise ValueError(f"CS deployment envelope {envelope} MiB cannot cover {rss_mib} MiB RSS allowance")
@@ -80,7 +82,7 @@ def send(epoch, seconds, addresses):
         return sum(pool.map(stream, addresses * 4))
 
 
-def processes(proc=Path("/proc")):
+def processes(proc=Path("/proc"), owners=None):
     page_size = os.sysconf("SC_PAGE_SIZE")
     rss = {}
     owner = None
@@ -88,7 +90,7 @@ def processes(proc=Path("/proc")):
         try:
             # An RTC owner can rename its main thread. The executable stays stable across thread names.
             name = exe.resolve(strict=True).name
-            if name.startswith("kytestore_") or name in ("mini_cluster_bench", "postgres"):
+            if name.startswith("kytestore_") or name in ("mini_cluster_bench", "postgres", "fdbserver"):
                 rss[name] = rss.get(name, 0) + int((exe.parent / "statm").read_text().split()[1]) * page_size
             if name == "kytestore_chunkserver":
                 # The main RTC thread is pinned. Field 22 distinguishes a restarted service that reused a PID.
@@ -97,6 +99,13 @@ def processes(proc=Path("/proc")):
                 if stat[stat.index("(") + 1:name_end] == "kyte-owner":
                     fields = stat[name_end + 2:].split()
                     owner = (exe.parent.name, int(fields[19]), int(fields[36]), int(fields[11]) + int(fields[12]))
+                    if owners is not None:
+                        args = (exe.parent / "cmdline").read_bytes()
+                        match = re.search(rb"--disk-data-dir=/mnt/kyte-lab-(data-\d+)/data\x00", args)
+                        if match:
+                            label = match[1].decode()
+                            owners[label] = owner
+                            rss[label] = int((exe.parent / "statm").read_text().split()[1]) * page_size
         except (OSError, RuntimeError, ValueError, IndexError):
             continue
     return rss, owner
@@ -118,36 +127,53 @@ def owner_load(first, last, elapsed, ticks_per_second):
                 core_busy_pct=round(100*(b[1]-a[1])/total, 1), softirq_pct=round(100*(b[2]-a[2])/total, 1))
 
 
-def counters():
+IO_KEYS = ("reads", "writes", "read_bytes", "write_bytes", "io_ms", "weighted_ms")
+
+
+def disk_counters(devices, lines):
+    result = {}
+    for line in lines:
+        r = line.split()
+        if r[2] in devices:
+            result[devices[r[2]]] = dict(zip(IO_KEYS, (int(r[3]), int(r[7]), 512*int(r[5]), 512*int(r[9]),
+                                                        int(r[12]), int(r[13]))))
+    if len(result) != len(devices):
+        raise ValueError("missing disk counters for an active lab mount")
+    return result
+
+
+def mounted_devices():
+    # Never count a boot device or the client's unmounted local disks as CS IO.
+    devices = {}
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        row = line.split()
+        if re.fullmatch(r"/mnt/kyte-lab-(data(-\d+)?|fdb)", row[4]):
+            devices[(Path("/sys/dev/block") / row[2]).resolve().name] = row[4].removeprefix("/mnt/kyte-lab-")
+    return devices
+
+
+def counters(devices=None):
     cpus = [list(map(int, line.split()[1:9])) for line in Path("/proc/stat").read_text().splitlines()
             if line.startswith("cpu")]
     cpu = cpus[0]
     net = [row.split(":")[1].split() for row in Path("/proc/net/dev").read_text().splitlines()[2:]
            if row.split(":")[0].strip() != "lo"]
-    nvme = [r.split() for r in Path("/proc/diskstats").read_text().splitlines()
-            if r.split()[2] == disk_name()]
+    devices = mounted_devices() if devices is None else devices
+    disks = disk_counters(devices, Path("/proc/diskstats").read_text().splitlines())
+    data = [v for k, v in disks.items() if k != "fdb"]
     mem = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
-    rss, owner = processes()
+    owners = {}
+    rss, owner = processes(owners=owners)
     return dict(owner=owner, cores=[(sum(v), sum(v)-v[3]-v[4], v[6]) for v in cpus[1:]], cpu=sum(cpu), busy=sum(cpu) - cpu[3] - cpu[4], rx=sum(int(n[0]) for n in net),
                 tx=sum(int(n[8]) for n in net), available=int(mem["MemAvailable"].split()[0]) * 1024,
-                reads=sum(int(r[3]) for r in nvme), writes=sum(int(r[7]) for r in nvme),
-                read_bytes=512 * sum(int(r[5]) for r in nvme), write_bytes=512 * sum(int(r[9]) for r in nvme),
-                io_ms=sum(int(r[12]) for r in nvme), weighted_ms=sum(int(r[13]) for r in nvme), rss=rss)
+                disks=disks, owners=owners, rss=rss, **{k: sum(d[k] for d in data) for k in IO_KEYS})
 
 
-def disk_name():
-    # The mount check picked the exact run-owned disk. Exclude boot-device IO from CS measurements.
-    global _disk
-    if _disk is None:
-        _disk = ""
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
-            row = line.split()
-            if row[4] == "/mnt/kyte-lab-data":
-                _disk = (Path("/sys/dev/block") / row[2]).resolve().name
-    return _disk
-
-
-_disk = None
+def disk_rates(a, b, elapsed):
+    row = {k: round((b[k] - a[k]) / elapsed, 2) for k in IO_KEYS[:4]}
+    row.update(io_busy_pct=round((b["io_ms"]-a["io_ms"])/(10*elapsed), 2),
+               avg_queue=round((b["weighted_ms"]-a["weighted_ms"])/(1000*elapsed), 3))
+    return row
 
 
 def stage_counters(text, operation):
@@ -167,7 +193,8 @@ def stage_counters(text, operation):
 
 def scrape_stages(ip, operation):
     try:
-        with urlopen(f"http://{ip}:19001/metrics", timeout=1) as response:
+        endpoint = ip if ":" in ip else f"{ip}:19001"
+        with urlopen(f"http://{endpoint}/metrics", timeout=1) as response:
             return stage_counters(response.read().decode(), operation)
     except (OSError, ValueError):
         return {}
@@ -183,27 +210,39 @@ def stage_means(first, last):
     return means
 
 
-def sample(epoch, windows, cs_ip=None):
+def sample(epoch, windows, cs_ip=None, count=None):
     result = {}
+    targets = {"data": cs_ip} if cs_ip else {}
+    capture = counters
+    if count:
+        from topology import cs_ports
+        devices = mounted_devices()
+        targets = {f"data-{i}": f"{cs_ip}:{cs_ports(i)[1]}" for i in range(int(count))}
+        if set(devices.values()) - {"fdb"} != set(targets):
+            raise ValueError("CS mount inventory changed")
+        capture = lambda: counters(devices)
     for name, (start, end) in sorted(windows.items(), key=lambda kv: kv[1][0]):
         until(epoch + start)
         begin = time.monotonic()
-        first = counters()
+        first = capture()
         samples = [first]
-        snapshots = []
+        snapshots = {key: [] for key in targets}
         stage_times = [epoch + start + (end - start) * f for f in (0.1, 0.9)] if cs_ip and name != "network" else []
         while time.time() < epoch + end:
             until(min(time.time() + 5, epoch + end))
-            samples.append(counters())
-            if len(snapshots) < len(stage_times) and time.time() >= stage_times[len(snapshots)]:
+            samples.append(capture())
+            for key, address in targets.items():
+                history = snapshots[key]
+                if len(history) >= len(stage_times) or time.time() < stage_times[len(history)]:
+                    continue
                 # Zero-count histograms are omitted until the next metrics export. Keep seeking
                 # a usable baseline, or retry a missing end sample, within this same workload.
-                stages = scrape_stages(cs_ip, "append" if name == "append" else "read")
+                stages = scrape_stages(address, "append" if name == "append" else "read")
                 if stages:
-                    snapshots.append(stages)
+                    history.append(stages)
         elapsed = time.monotonic() - begin
         last = samples[-1]
-        delta = {k: last[k] - first[k] for k in first if k not in ("rss", "available", "cores", "owner")}
+        delta = {k: last[k] - first[k] for k in first if k not in ("rss", "available", "cores", "owner", "owners", "disks")}
         row = {k: round(delta[k] / elapsed, 2) for k in ("rx", "tx", "reads", "writes", "read_bytes", "write_bytes")}
         row.update(cpu_busy_pct=round(100 * delta["busy"] / max(1, delta["cpu"]), 2),
                    io_busy_pct=round(delta["io_ms"] / (10 * elapsed), 2), avg_queue=round(delta["weighted_ms"] / (1000 * elapsed), 3),
@@ -211,11 +250,22 @@ def sample(epoch, windows, cs_ip=None):
                    rss_peak_mib={k: max(x["rss"].get(k, 0) for x in samples) >> 20 for k in set().union(*(x["rss"] for x in samples))})
         row["busiest_core_pct"] = round(max(100*(b1-b0)/max(1, t1-t0)
             for (t0,b0,_),(t1,b1,_) in zip(first["cores"], last["cores"])), 2)
-        owner = owner_load(first, last, elapsed, os.sysconf("SC_CLK_TCK"))
-        if owner is not None:
-            row["rtc_owner"] = owner
-        if len(snapshots) == 2 and first["owner"] and last["owner"] and first["owner"][:2] == last["owner"][:2]:
-            row["stages"] = stage_means(*snapshots)
+        ticks = os.sysconf("SC_CLK_TCK")
+        if count:
+            row["disks"] = {k: disk_rates(d, last["disks"][k], elapsed) for k, d in first["disks"].items()}
+            row["avg_queue"] = round(row["avg_queue"]/int(count), 3)
+            row["io_busy_pct"] = round(row["io_busy_pct"]/int(count), 2)
+        for label in targets:
+            a, b, target = first, last, row
+            if count:
+                target = row["disks"][label]
+                a, b = (dict(x, owner=x["owners"].get(label)) for x in (first, last))
+                target["rss_peak_mib"] = row["rss_peak_mib"].get(label)
+            owner = owner_load(a, b, elapsed, ticks)
+            if owner is not None:
+                target["rtc_owner"] = owner
+            if len(snapshots[label]) == 2 and a["owner"] and b["owner"] and a["owner"][:2] == b["owner"][:2]:
+                target["stages"] = stage_means(*snapshots[label])
         result[name] = row
         # Keep completed windows available when the data workload fails later in the run.
         data = Path("telemetry.json.tmp")
@@ -226,7 +276,7 @@ def sample(epoch, windows, cs_ip=None):
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
     if mode == "cs-memory":
-        print(*cs_memory_budget(int(args[0])))
+        print(*cs_memory_budget(int(args[0]), disks=int(args[1]) if len(args) > 1 else 1))
     elif mode == "listen":
         with Server((args[0], PORT), Drain) as server:
             server.serve_forever()
