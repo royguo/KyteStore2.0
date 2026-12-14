@@ -140,9 +140,9 @@ class FdbBatch final : public Transaction {
     return Transaction::ExistingKeys(keys);
   }
 
-  void HintGroupInputs(const WriterPosition& p, const std::optional<ChunkKey>& previous,
-                       uint64_t candidate) const override {
-    if (p.owner.blob.high != cluster_id_ || !p.owner.session_id) return;
+  void HintWriterInputs(BlobId blob, uint64_t session, const std::optional<ChunkKey>& previous,
+                        const std::optional<ChunkKey>& candidate) const override {
+    if (blob.high != cluster_id_ || !blob.low || !session) return;
     if (clock_ && !now_ && !clock_hint_) clock_hint_ = clock_->ReadClock(tx_, true);
     const auto hint = [&](Table table, uint64_t id) {
       StoreKey key{table, id};
@@ -151,10 +151,10 @@ class FdbBatch final : public Transaction {
         hints_.emplace(std::move(key), Get(physical, true));
       }
     };
-    hint(Table::Blob, p.owner.blob.low);
-    hint(Table::Session, p.owner.session_id);
+    hint(Table::Blob, blob.low);
+    hint(Table::Session, session);
     if (previous) hint(Table::Group, previous->chunk_id);
-    hint(Table::Group, candidate);
+    if (candidate) hint(Table::Group, candidate->chunk_id);
   }
 
   struct BlobGap {

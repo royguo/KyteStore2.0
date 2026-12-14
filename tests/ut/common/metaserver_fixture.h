@@ -43,8 +43,10 @@ class MemoryStore final : public MetadataStore {
   std::atomic<uint64_t> receipt_fetches{0};      // Reads of the stored operation value, excluding conditional inserts.
   std::atomic<unsigned> namespace_key_pages{0};  // Registry pages requested, including failed reads.
   std::function<void(uint64_t)> before_namespace_page;  // Optional fault hook taking the inclusive starting ID.
-  std::atomic<uint64_t> group_read_batches{0};          // Calls to the ordered Group batch reader.
-  std::atomic<uint64_t> group_save_batches{0};          // Calls to the existing Group batch writer.
+  std::atomic<uint64_t> mapping_scans{0};  // Ordered Mapping range requests, including predecessor lookups.
+  std::function<void(BlobId, uint64_t, bool)> on_writer_hint;  // Observes Blob, Session and write mode after snapshot.
+  std::atomic<uint64_t> group_read_batches{0};                 // Calls to the ordered Group batch reader.
+  std::atomic<uint64_t> group_save_batches{0};                 // Calls to the existing Group batch writer.
 
  private:
   std::map<std::pair<uint64_t, IdKind>, uint64_t> id_high_;

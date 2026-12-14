@@ -95,6 +95,7 @@ class BlobPeers {
   unsigned MetaRequests() const { return meta_requests_.load(); }
   unsigned CoordinatorRequests() const { return coordinator_requests_.load(); }
   unsigned ReadMapRequests() const { return map_reads_.load(); }
+  unsigned ConditionalMapRequests() const { return conditional_reads_.load(); }
   void Recover() { enabled_ = false; }
   static constexpr BlobId kId{7, (uint64_t{KYTESTORE_DEFAULT_NAMESPACE_ID} << KYTESTORE_BLOB_SEQUENCE_BITS) | 41};
 
@@ -112,6 +113,7 @@ class BlobPeers {
   void WriterReply(int, const Header&, std::string_view, const Deadline&);
   void Disk(int, size_t);
   const BlobId blob_id_;                           // Fixture Blob in the selected business catalog.
+  std::atomic<unsigned> conditional_reads_{0};     // RefreshReadMap requests carrying the reader's cached stamp.
   std::atomic<unsigned> meta_requests_{0};         // All received MS frames, including failed attempts.
   std::atomic<unsigned> coordinator_requests_{0};  // Coordinator discovery and disk resolution calls.
   const Acknowledge acknowledge_;

@@ -357,9 +357,16 @@ Status Service::ReadMap(Transaction& tx, const BlobRecord& b, const ChunkRange& 
     return {KYTESTORE_OUT_OF_RANGE, "offset outside readable range"};
   if (start < r.offset || start > end) return {KYTESTORE_INVALID_ARGUMENT, "cursor outside requested range"};
   if (start == end || start >= b.state.sealed_prefix_end) return {};
-  auto previous = tx.Range({Table::Mapping, id}, {Table::Mapping, id, start}, 1, true);
-  if (previous.empty()) return {KYTESTORE_CORRUPTION, "missing mapping"};
-  const auto rows = tx.Range(previous.front().first, {Table::Mapping, id, end - 1}, options_.page_size + 1);
+  // Only a nonzero offset can fall inside an earlier Group. At zero the first forward row
+  // must cover the beginning of the Blob, even when later mappings are present.
+  StoreKey first{Table::Mapping, id};
+  if (start != 0) {
+    auto previous = tx.Range(first, {Table::Mapping, id, start}, 1, true);
+    if (previous.empty()) return {KYTESTORE_CORRUPTION, "missing mapping"};
+    first = previous.front().first;
+  }
+  const auto rows = tx.Range(first, {Table::Mapping, id, end - 1}, options_.page_size + 1);
+  if (rows.empty() || (start == 0 && rows.front().first.index != 0)) return {KYTESTORE_CORRUPTION, "missing mapping"};
   const auto count = std::min<size_t>(rows.size(), options_.page_size);
   std::vector<uint64_t> ids;
   ids.reserve(count);

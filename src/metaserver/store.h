@@ -397,9 +397,10 @@ class Transaction {
   // A fresh decision may overlap its exact-key uniqueness check with the business reads. The final
   // decision and every business mutation are published by the same transaction, or all are discarded.
   virtual void PrepareDecision(const StoreKey&) {}
-  // Optional read-ahead at one transaction version. Only keys subsequently consumed by the writer
-  // contribute conflicts or errors. The caller still validates ownership, lease, Group identities and CS evidence.
-  virtual void HintGroupInputs(const WriterPosition&, const std::optional<ChunkKey>&, uint64_t /*candidate*/) const {}
+  // Overlap Blob, Session and clock reads at this transaction's version. Group preparation also knows
+  // the predecessor and candidate. Only consumed rows contribute read conflicts or decoding errors.
+  virtual void HintWriterInputs(BlobId, uint64_t /*session*/, const std::optional<ChunkKey>& /*previous*/ = {},
+                                const std::optional<ChunkKey>& /*candidate*/ = {}) const {}
   virtual bool InsertDecision(const StoreKey& key, const OperationRecord& result) {
     return InsertIfAbsent(key, result);
   }

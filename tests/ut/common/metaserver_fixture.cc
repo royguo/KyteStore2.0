@@ -47,6 +47,10 @@ class MemoryStore::Batch final : public Transaction {
     return {};
   }
   uint64_t NowMicros() const override { return now_; }
+  void HintWriterInputs(BlobId id, uint64_t session, const std::optional<ChunkKey>&,
+                        const std::optional<ChunkKey>&) const override {
+    if (store_.on_writer_hint) store_.on_writer_hint(id, session, write_);
+  }
   std::vector<GroupRecord> ReadGroups(std::span<const uint64_t> ids) const override {
     ++store_.group_read_batches;
     return Transaction::ReadGroups(ids);
@@ -68,6 +72,7 @@ class MemoryStore::Batch final : public Transaction {
     return i == rows_.end() ? nullptr : &i->second;
   }
   StorePage Range(const StoreKey& first, const StoreKey& last, size_t limit, bool reverse) const override {
+    if (first.table == Table::Mapping) ++store_.mapping_scans;
     std::map<StoreKey, const StoreRow*> ordered;
     for (auto* source : {static_cast<const std::map<StoreKey, StoreRow>*>(&rows_), &updates_}) {
       for (auto i = source->lower_bound(first); i != source->end() && i->first <= last; ++i)

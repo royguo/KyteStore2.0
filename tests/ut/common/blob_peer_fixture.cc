@@ -168,11 +168,13 @@ void BlobPeers::Meta(int fd) {
     NamespaceReply(fd, request, body, deadline);
     return;
   }
-  if (request.op != MapWire::Op::OpenRead) {
+  const bool compare = request.op == MapWire::Op::RefreshReadMap;
+  if (!compare && request.op != MapWire::Op::OpenRead) {
     WriterReply(fd, request, body, deadline);
     return;
   }
   ++map_reads_;
+  if (compare) ++conditional_reads_;
   if (fault_ == Fault::BadMapRefresh && map_reads_ > 1) {
     kyte::meta::RowWriter reply;
     reply(kyte::meta::Status{KYTESTORE_CORRUPTION, "damaged map"}, uint32_t{0});
@@ -232,6 +234,19 @@ void BlobPeers::Meta(int fd) {
       block.unique_ids = {uid};
       block.chunk_ids = {1};
       block.target_indices = {0};
+    }
+  }
+  if (compare) {
+    kyte::meta::ReadMapStamp stamp;
+    kyte::meta::RowReader input(body);
+    input(stamp);
+    assert(input.bytes.empty() && stamp.blob.high == map.info.blob.high && stamp.blob.low == map.info.blob.low);
+    if (stamp.first == map.info.first && stamp.eof == map.info.eof && stamp.map_version == map.info.map_version) {
+      kyte::meta::RowWriter reply;
+      reply(kyte::meta::Status{}, uint32_t{0}, true, stamp);
+      MapWire::Encode(request, reply.data, frame);
+      if (Socket::Transfer(fd, frame, true, deadline)) Socket::Transfer(fd, reply.data, true, deadline);
+      return;
     }
   }
   MapWire::SendReadMap(fd, request, map, deadline);

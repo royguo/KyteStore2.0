@@ -1201,19 +1201,29 @@ class Cluster {
     Ok(reader.PRead(2, nullptr, 0, got));
     assert(!got && Metric(observer, refreshes) == 0);
 
+    // First confirm an unchanged one-Group map. Sync can grow its active tail without a routing revision.
+    BlobHandle tail;
+    Ok(observer.OpenBlob(id, BlobOpenMode::ReadOnly, tail));
+    char bytes[3]{};
+    Ok(tail.PRead(2, bytes, 1, got));
+    assert(!got && Metric(observer, refreshes) == 1);
     Write(writer, "cd", 2);
     Ok(writer.Sync(end));
     assert(end == 4);
-    char bytes[3];
+    Read(tail, 2, "cd");
+    assert(Metric(observer, refreshes) == 2);
+    Ok(tail.Close());
+
+    // A different handle crosses the same cached boundary and needs a complete map.
     Completion done;
     Ok(reader.PReadAsync(1, bytes, sizeof(bytes), got, done));
     Ok(done.promise.get_future().get());
-    assert(got == 3 && std::string_view(bytes, got) == "bcd" && Metric(observer, refreshes) == 1);
+    assert(got == 3 && std::string_view(bytes, got) == "bcd" && Metric(observer, refreshes) == 3);
 
     Write(writer, "ef", 4);
     Ok(writer.Close());
     Read(reader, 3, "def");
-    assert(Metric(observer, refreshes) == 2);
+    assert(Metric(observer, refreshes) == 4);
     char outputs[10]{};
     BlobReadRange mixed[] = {
         {8, nullptr, 0}, {5, outputs, 4}, {6, outputs + 4, 1}, {7, outputs + 5, 1}, {2, outputs + 6, 2}};
@@ -1223,7 +1233,7 @@ class Cluster {
     assert(!mixed[2].status.code && !mixed[2].bytes_read);
     assert(mixed[3].status.code == KYTESTORE_OUT_OF_RANGE && !mixed[3].bytes_read);
     assert(!mixed[4].status.code && mixed[4].bytes_read == 2 && std::string_view(outputs + 6, 2) == "cd");
-    assert(Metric(observer, refreshes) == 3);
+    assert(Metric(observer, refreshes) == 5);
     Ok(reader.Close());
   }
   class Gate final : public BlobCompletion {

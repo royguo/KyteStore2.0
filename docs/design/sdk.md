@@ -350,8 +350,15 @@ sequenceDiagram
     SDK-->>App: Ready with the published EOF
     App->>SDK: PRead(offset, length)
     opt Start at or above retained start and request end exceeds cached EOF
-        SDK->>MS: OpenRead(id) once
-        alt Refresh succeeds
+        alt Request starts at or past EOF and the cached map has Groups
+            SDK->>MS: RefreshReadMap(id, first, EOF, map_version)
+            MS->>DB: Check Blob and any active tail in one snapshot
+        else Request overlaps cached bytes or the map is empty
+            SDK->>MS: OpenRead(id)
+        end
+        alt MS confirms the cached stamp
+            MS-->>SDK: Unchanged with matching stamp
+        else MS returns a snapshot
             MS-->>SDK: Complete mapping and published EOF
             SDK->>SDK: Install the validated snapshot
         else Refresh fails
@@ -382,6 +389,8 @@ sequenceDiagram
 ```
 
 A successful writer `Sync` publishes bytes through `published_end`. A successful writer `Close` publishes the final EOF. A subsequent `PRead` on an existing read handle can read across its old EOF in the same call. Reads fully covered by the cached map go directly to CS. The SDK installs a refreshed snapshot after validating the last frame. A failed EOF lookup returns its error and zero valid bytes. The previous map can still serve later in-range reads.
+
+Even a single mapped Group qualifies for a conditional EOF check. For `MultiPRead`, every range must start at or beyond the cached EOF. MS checks the active tail because its confirmed length can grow at the same map revision. If the stamp has changed, MS returns the replacement map in the same RPC. A refresh after a source failure always requests the full map. [SDK refresh](../../src/sdk/core/blob_read_maps.cc) · [MS validation](../../src/metaserver/read_map.cc)
 
 Cache size follows the number of readable groups and their shard counts. A group stores its 64-bit start and group ID. Each slot stores a 64-bit physical Chunk ID and a 16-bit index into a per-block target dictionary. Slots are ordered by role, and up to 128 groups share disk identities and addresses in one block. At the same Blob size, many short sealed groups take more space than a few full groups. During refresh, the old and incoming snapshots coexist until the swap. [Read map structures](../../src/metaserver/types.h) · 128 GiB measurement (historical, `v2.0.2:docs/benchmarks/metaserver.md#blob-read-map`)
 

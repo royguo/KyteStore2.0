@@ -503,36 +503,37 @@ static void BlobReservationContract(NativeProbe& probe, const kyte::metastore::M
   BoundedRefill(f, *primary);
 }
 
-static void GroupHintConflicts(MetadataStore& primary, MetadataStore& peer, const Call& call, BlobId blob) {
-  const WriterPosition writer{{blob, 8001, 1}, 1, 0};
-  const StoreKey session{Table::Session, writer.owner.session_id}, touched{Table::Blob, blob.low};
-  for (const bool change_blob : {false, true}) {
-    const StoreKey effect{Table::Physical, 8002 + uint64_t(change_blob)};
+static void WriterHintConflicts(MetadataStore& primary, MetadataStore& peer, const Call& call, BlobId blob) {
+  const StoreKey session{Table::Session, 8001}, touched{Table::Blob, blob.low};
+  enum class Race { UnusedSession, Session, Blob };
+  for (const auto race : {Race::UnusedSession, Race::Session, Race::Blob}) {
+    const StoreKey effect{Table::Physical, 8002 + uint64_t(race)};
     auto result = primary.Run(call, true, [&](Transaction& tx) -> Status {
-      tx.HintGroupInputs(writer, {}, 0);
+      tx.HintWriterInputs(blob, session.owner);
       (void)tx.Required<BlobRecord>(touched);
+      if (race == Race::Session) assert(tx.Required<SessionRecord>(session).expires == 123);
       RequireCatalogSuccess(peer.Run(call, true, [&](Transaction& concurrent) -> Status {
-        if (change_blob) {
+        if (race == Race::Blob) {
           auto b = concurrent.Required<BlobRecord>(touched);
           ++b.state.map_version;
           concurrent.Put(touched, std::move(b));
         } else {
-          concurrent.Put(session, SessionRecord{123});
+          concurrent.Put(session, SessionRecord{race == Race::UnusedSession ? 123u : 456u});
         }
         return {};
       }));
       tx.Put(effect, uint64_t{42});
       return {};
     });
-    // An unused client-supplied hint creates no conflict. Once consumed, the Blob read fences a
-    // conflicting writer exactly like an ordinary transactional get, including rollback of other writes.
-    if (change_blob)
-      assert(result.code == KYTESTORE_BUSY && result.cause_code == KYTESTORE_CONFLICT);
-    else
+    // A consumed Session or Blob must fence a concurrent update. An unused hint leaves the
+    // transaction free to commit even when the other MS has just created that Session.
+    if (race == Race::UnusedSession)
       RequireCatalogSuccess(result);
+    else
+      assert(result.code == KYTESTORE_BUSY && result.cause_code == KYTESTORE_CONFLICT);
     std::optional<StoreRow> value;
     RequireCatalogSuccess(peer.ReadOne(call, effect, value));
-    assert(value.has_value() == !change_blob);
+    assert(value.has_value() == (race == Race::UnusedSession));
   }
 }
 
@@ -577,7 +578,7 @@ static void LiveProviderContract(NativeProbe& probe) {
   BlobId replacement;
   RequireCatalogSuccess(f.a->CreateBlob(f.Mut(), {65536, ReplicaType::Replica, "retire", {}, 3}, replacement));
   assert(replacement.high == cluster && replacement.low != id.low);
-  GroupHintConflicts(*first, *second, f.call, replacement);
+  WriterHintConflicts(*first, *second, f.call, replacement);
   Fixture foreign(*other, *other, cluster + 1);
   BlobId found;
   assert(foreign.a->LookupBlobId(f.call, "retire", found).code == KYTESTORE_CLUSTER_MISMATCH);

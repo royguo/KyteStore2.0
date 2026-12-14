@@ -96,6 +96,38 @@ static void AlternatingNamespaces() {
   current_stage = nullptr;
 }
 
+static void WriterReadAhead() {
+  Catalog store(call.cluster_id, "mock", "", 3, true);
+  const BlobId id{call.cluster_id, Id(1, 1)};
+  const auto created = Create(id.low, "hint");
+  assert(store.TryCreateBlob(call, created).value().ok());
+  IoCounters io;
+  current_stage = &io;
+  auto status = store.Run(call, false, [&](Transaction& tx) -> Status {
+    tx.HintWriterInputs({call.cluster_id + 1, id.low}, 9);
+    tx.HintWriterInputs(id, 0);
+    assert(!io.gets);
+    tx.HintWriterInputs(id, 9);
+    assert(io.gets == 2);  // Both catalog reads are in flight before the caller asks for either row.
+    tx.HintWriterInputs(id, 9);
+    assert(tx.Required<BlobRecord>(created.blob.first).state.blob.low == id.low);
+    assert(!tx.Find({Table::Session, 9}) && io.gets == 2);
+    tx.HintWriterInputs(id, 9, ChunkKey{10}, ChunkKey{11});
+    assert(io.gets == 4);
+    assert(!tx.Find({Table::Group, 10}) && !tx.Find({Table::Group, 11}) && io.gets == 4);
+    return {};
+  });
+  current_stage = nullptr;
+  assert(status.ok());
+  // This mock has no lease clock. Only a caller actually checking expiry should observe that error.
+  status = store.Run(call, false, [&](Transaction& tx) -> Status {
+    tx.HintWriterInputs(id, 9);
+    tx.NowMicros();
+    return {};
+  });
+  assert(status.code == KYTESTORE_CORRUPTION);
+}
+
 static void Reservations() {
   Catalog store(call.cluster_id, "mock", "", 3, true);
   IdRange ids;
@@ -132,5 +164,6 @@ static void Reservations() {
 int main() {
   kytestore::tests::fdb_blob_guard::Creation();
   kytestore::tests::fdb_blob_guard::AlternatingNamespaces();
+  kytestore::tests::fdb_blob_guard::WriterReadAhead();
   kytestore::tests::fdb_blob_guard::Reservations();
 }
