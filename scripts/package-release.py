@@ -175,7 +175,7 @@ def sdk_isal_archive(cache):
 
 
 def notices(stage, cache, libs, role):
-    dest = stage / "share/licenses"
+    dest = stage / ("licenses" if role == "adminserver" else "share/licenses")
     provided = Path(os.environ["KYTE_LICENSE_DIR"]) if os.environ.get("KYTE_LICENSE_DIR") else None
     def notice(name, *candidates):
         folder = dest / name
@@ -191,12 +191,13 @@ def notices(stage, cache, libs, role):
                 return
         raise RuntimeError(f"Supply upstream notices in KYTE_LICENSE_DIR/{name}/")
 
-    photon = Path(cache["PHOTON_ROOT"])
-    photon_src = Path(cache_values(photon)["CMAKE_HOME_DIRECTORY"]) if (photon / "CMakeCache.txt").exists() else photon
-    notice("PhotonLibOS", photon_src / "LICENSE", photon / "LICENSE")
     doc = Path("/usr/share/doc")
-    if cache["KYTE_YAML_LIBRARY"].endswith(".a"):
-        notice("LibYAML", doc / "libyaml-0-2/copyright")
+    if role != "adminserver":
+        photon = Path(cache["PHOTON_ROOT"])
+        photon_src = Path(cache_values(photon)["CMAKE_HOME_DIRECTORY"]) if (photon / "CMakeCache.txt").exists() else photon
+        notice("PhotonLibOS", photon_src / "LICENSE", photon / "LICENSE")
+        if cache["KYTE_YAML_LIBRARY"].endswith(".a"):
+            notice("LibYAML", doc / "libyaml-0-2/copyright")
     if role == "server":
         spdk = Path(cache["SPDK_ROOT"])
         notice("SPDK", spdk / "LICENSE")
@@ -210,7 +211,7 @@ def notices(stage, cache, libs, role):
     archive = sdk_isal_archive(cache)
     if archive and (role == "sdk" or archive.resolve() != (spdk / "isa-l/.libs/libisal.a").resolve()):
         notice("SDK-ISA-L", archive.parent.parent / "LICENSE", doc / "libisal-dev/copyright")
-    if cache["LIBAIO_LIBRARY"].endswith(".a"):
+    if role != "adminserver" and cache["LIBAIO_LIBRARY"].endswith(".a"):
         notice("libaio", Path(cache["LIBAIO_LIBRARY"]).parent.parent / "share/doc/libaio/COPYING",
                doc / "libaio1/copyright")
     packages = {}
@@ -404,6 +405,22 @@ def package(root, build, out):
         print(f"Archive: {out / profile / role / (archive_name(role, profile, version, arch, stdlib) + '.tar.gz')}")
 
 
+def package_adminserver(build, stage):
+    """Ship the console with the same relocatable runtime closure as the native distributions."""
+    binary = stage / "bin/kytestore-admin"
+    shutil.copy2(build / binary.name, binary)
+    (stage / "libs").mkdir()
+    linkage = output("readelf", "-d", binary, env=CLEAN_ENV)
+    stdlib = "libcxx" if STDLIB["libcxx"] in linkage else "libstdcxx"
+    verify_stdlib(binary, stdlib)
+    libs = bundle_libraries(build, stage, "release", stdlib)
+    notices(stage, {}, libs, "adminserver")
+    for name, path in dependencies(binary, CLEAN_ENV, stdlib):
+        if path.parent != stage / "libs":
+            raise RuntimeError(f"AdminServer resolves {name} outside its package: {path}")
+    subprocess.run([binary, "version"], env=CLEAN_ENV, check=True, stdout=subprocess.DEVNULL)
+
+
 def verify_host_install(build):
     stdlib = cache_values(build)["KYTE_CXX_STDLIB"]
     env = dict(os.environ, LC_ALL="C")
@@ -419,6 +436,8 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "--check-install":
             verify_host_install(Path(sys.argv[2]))
+        elif len(sys.argv) == 4 and sys.argv[1] == "--adminserver":
+            package_adminserver(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
         else:
             package(*(Path(arg).resolve() for arg in sys.argv[1:]))
     except (OSError, KeyError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

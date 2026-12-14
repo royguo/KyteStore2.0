@@ -7,7 +7,7 @@ packages=(ca-certificates curl git clang-16 libc++-16-dev libc++abi-16-dev cmake
     libpq-dev libsystemd-dev libyaml-dev libjemalloc-dev libcurl4-openssl-dev protobuf-compiler libsnappy-dev)
 for option in "$@"; do
     case "$option" in
-        --with-tests) packages+=(clang-format-16 golang-go openjdk-17-jdk-headless postgresql postgresql-client prometheus systemd-journal-remote) ;;
+        --with-tests) packages+=(clang-format-16 libboost-dev openjdk-17-jdk-headless postgresql postgresql-client prometheus systemd-journal-remote) ;;
         --rdma) packages+=(librdmacm-dev libibverbs-dev) ;;
         *) echo 'Usage: install-ubuntu-deps.sh [--with-tests] [--rdma]' >&2; exit 2 ;;
     esac

@@ -296,17 +296,9 @@ if(KYTE_TEST_POSTGRES_INTEGRATION)
       add_dependencies(kytestore_ut mini_cluster_bench)
       target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_MINI_CLUSTER_DRIVER="$<TARGET_FILE:mini_cluster_bench>")
     endif()
-    find_program(KYTE_TEST_GO go REQUIRED)
-    set(admin_src "${PROJECT_SOURCE_DIR}/adminserver")
-    file(GLOB admin_sources CONFIGURE_DEPENDS "${admin_src}/*.go" "${admin_src}/web/*" "${admin_src}/monitoring/*.json")
-    set(admin_bin "${PROJECT_BINARY_DIR}/kytestore-admin")
-    add_custom_command(OUTPUT "${admin_bin}"
-      COMMAND "${KYTE_TEST_GO}" build -mod=readonly -trimpath -o "${admin_bin}" .
-      DEPENDS ${admin_sources} "${admin_src}/go.mod" "${admin_src}/go.sum" "${admin_src}/VERSION"
-      WORKING_DIRECTORY "${admin_src}" VERBATIM)
-    add_custom_target(adminserver_ut_binary DEPENDS "${admin_bin}")
-    add_dependencies(kytestore_ut adminserver_ut_binary)
-    target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_CLUSTER_ADMIN="${admin_bin}")
+    add_subdirectory("${PROJECT_SOURCE_DIR}/adminserver" "${PROJECT_BINARY_DIR}/adminserver")
+    add_dependencies(kytestore_ut kytestore-admin kyte_admin_ut)
+    target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_CLUSTER_ADMIN="$<TARGET_FILE:kytestore-admin>")
     add_dependencies(kytestore_ut blob_tool admin_tool chunk_tools blob_bench coordinator_bench ms_bench chunk_bench)
     target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_BLOB_TOOL="$<TARGET_FILE:blob_tool>"
       KYTE_TEST_ADMIN_TOOL="$<TARGET_FILE:admin_tool>")

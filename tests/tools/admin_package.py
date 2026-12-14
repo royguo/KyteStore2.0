@@ -17,10 +17,28 @@ def verify(source):
     assert re.search(r"project\(KyteStore2 VERSION " + re.escape(version) + r" ", (source / "CMakeLists.txt").read_text())
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        shutil.copytree(source / "adminserver", root / "adminserver")
+        shutil.copytree(source / "adminserver", root / "adminserver",
+                        ignore=shutil.ignore_patterns("build*", "admin-data", "admin.json"))
         shutil.copy2(source / "build_admin_server.sh", root)
-        # Build in a directory with no C++ tree and no parent Git checkout.
-        subprocess.run([root / "build_admin_server.sh", "--output", root / "packages"], cwd=root, check=True)
+        # Supply only the shared wire sources and packaging helpers. No server build,
+        # third-party checkout, generated SDK or parent Git repository is available.
+        shared = ["cmake/ClangLibcxx.cmake", "scripts/package-release.py"]
+        shared += [f"src/common/{name}.cc" for name in ("control_frame", "control_socket", "coordinator_rpc", "membership")]
+        shared += [p.relative_to(source) for folder in ("src", "include") for p in (source / folder).rglob("*.h")]
+        for entry in shared:
+            (root / entry).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / entry, root / entry)
+        # A deployment watcher may consume the checksum immediately on creation.
+        # It must never see a zero-length file while a large archive is being hashed.
+        with subprocess.Popen([root / "build_admin_server.sh", "--output", root / "packages"], cwd=root) as build:
+            while build.poll() is None:
+                for ready in (root / "packages").glob("*.tar.gz.sha256"):
+                    assert len(ready.read_text().split()) == 2, "published an incomplete checksum"
+                try:
+                    build.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    pass
+            assert build.returncode == 0, "standalone AdminServer build failed"
         archive, = (root / "packages").glob("*.tar.gz")
         checksum = Path(str(archive) + ".sha256").read_text().split()
         assert checksum == [hashlib.sha256(archive.read_bytes()).hexdigest(), archive.name]
@@ -30,7 +48,13 @@ def verify(source):
         home, = destination.iterdir()
         binary = home / "bin/kytestore-admin"
         assert subprocess.check_output([binary, "version"], text=True).strip() == version
-        assert all((home / name).is_file() for name in ("licenses/lib-pq.txt", "licenses/Go.txt", "LICENSE"))
+        assert all((home / name).is_file() for name in ("licenses/Boost.txt", "libs/libpq.so.5", "libs/libcurl.so.4", "LICENSE"))
+        targets = root / "state/plugin-targets/kitecache.json"
+        command = [binary, "plugin-targets", "--state", root / "state", "--plugin", "kitecache"]
+        subprocess.run([*command, "10.0.0.8:9108"], check=True)
+        assert json.loads(targets.read_text()) == [{"targets": ["10.0.0.8:9108"]}]
+        subprocess.run([*command, "--clear"], check=True)
+        assert json.loads(targets.read_text()) == []
         cfg = home / "admin.json"
         password = "test-credential-must-stay-private"
         uri = f"postgres://test:{password}@127.0.0.1:5432/expected"

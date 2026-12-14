@@ -2,6 +2,8 @@
 
 The console discovers Coordinator, MetaServer and each disk's ChunkServer from a list of Coordinator **RPC** seeds. Operators use one browser origin to inspect the current topology, disk state, queues, configuration, metrics and log tail. The optional monitoring package embeds Grafana in **Metrics** and adds recent ChunkServer performance to **Cluster**.
 
+Build from the repository root with the [AdminServer build dependencies](../../adminserver/README.md#build). Keep the extracted `bin/` and `libs/` directories together.
+
 ```sh
 ./build_admin_server.sh --with-monitoring
 cd output/release/adminserver

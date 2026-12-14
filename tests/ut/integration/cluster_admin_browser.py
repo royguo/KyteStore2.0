@@ -206,6 +206,14 @@ def verify_grafana(page, origin, targets, disk, errors):
             assert query[k] == [v], query
         return panel
 
+    # A Grafana Live subscription needs a duplex upgrade, independent of HTTP panel queries.
+    assert page.evaluate("""() => new Promise(resolve => {
+      const ws = new WebSocket("ws://" + location.host + "/grafana/api/live/ws");
+      const timer = setTimeout(() => { ws.close(); resolve(false); }, 5000);
+      ws.onopen = () => ws.send(JSON.stringify({id: 1, connect: {}}));
+      ws.onmessage = e => { clearTimeout(timer); ws.close(); resolve(JSON.parse(e.data).id === 1); };
+      ws.onerror = () => { clearTimeout(timer); resolve(false); };
+    })"""), "Grafana Live upgrade or subscription failed"
     page.on("response", inspect)
     disk_scope = {"var-disk": disk["disk"], "_dash.hideVariables": "true"}
     frame("disks", "Measured disks", **disk_scope)

@@ -1,0 +1,24 @@
+evaluation_interval: 15s
+tests:
+- interval: 15s
+  input_series:
+  - series: 'up{instance="app",job="kytestore-plugin",kyte_plugin="kitecache"}'
+    values: '1 0 0'
+  - series: 'kytestore_kitecache_shard_count{instance="app",job="kytestore-plugin",kyte_plugin="kitecache",namespace_id="7",shard_id="0",sdk_id="2"}'
+    values: '8 stale _'
+  - series: 'kytestore_kitecache_shard_assignment{instance="app",job="kytestore-plugin",kyte_plugin="kitecache",namespace_id="7",shard_id="0",sdk_id="2",shard_ids="0-2,4"}'
+    values: '4 stale _'
+  - series: 'kytestore_kitecache_active_writer{instance="app",job="kytestore-plugin",kyte_plugin="kitecache",namespace_id="7",shard_id="0",sdk_id="2"}'
+    values: '1 stale _'
+  promql_expr_test:
+  - expr: 'count(@QUERY@)'
+    eval_time: 0s
+    exp_samples:
+    - {labels: '{}', value: 4}
+  - expr: '@QUERY@'
+    eval_time: 30s
+    exp_samples:
+    - labels: 'up{instance="app",job="kytestore-plugin",kyte_plugin="kitecache"}'
+      value: 0
+    - labels: 'kytestore_kitecache_shard_count{instance="app",job="kytestore-plugin",kyte_plugin="kitecache",namespace_id="7",shard_id="0",sdk_id="2"}'
+      value: 8

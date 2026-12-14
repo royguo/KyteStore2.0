@@ -72,8 +72,6 @@ class Process:
 
 
 def main(coordinator, ms, cs, console):
-    subprocess.run(["go", "test", "-mod=readonly", "./..."],
-                   cwd=Path(__file__).resolve().parents[3] / "adminserver", check=True)
     with tempfile.TemporaryDirectory(dir=os.environ.get("KYTE_TEST_DATA")) as tmp, ExitStack() as stack:
         path = Path(tmp)
         history = path / "operator.log"

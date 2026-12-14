@@ -32,7 +32,10 @@ class CoordinatorWire : public protocol::ControlFrame {
   static Result Encode(const Request&, Frame&);
   static Result Decode(const Frame&, Request&);
   static void EncodeInventoryReply(const Result&, uint64_t cluster_id, size_t count, Frame&);
+  // Bootstrap the cluster on the first page. Later pages must match the pinned ID.
+  static Result DecodeInventoryReply(const Frame&, uint64_t& cluster_id, size_t limit, size_t& count);
   static void Encode(const InventoryEntry&, Frame&);
+  static Result Decode(const Frame&, std::string_view role, InventoryEntry&);
   static void Encode(const LiveDisk&, Frame&);
   static Result Decode(const Frame&, LiveDisk&);
   static void Encode(const ChunkServerEndpoint&, Frame&);

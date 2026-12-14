@@ -10,7 +10,7 @@
 __pycache__/
 *.pyc
 /kytestore-ms-audit.log
-/adminserver/adminserver
+/adminserver/build*/
 /adminserver/admin.json
 /adminserver/admin-data/
 /data/
