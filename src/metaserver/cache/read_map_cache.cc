@@ -1,11 +1,11 @@
-#include "metaserver/read_map_cache.h"
+#include "metaserver/cache/read_map_cache.h"
 
 #include "metaserver/blob_validation.h"
 #include "protocol/openmetrics_counters.h"
 
 namespace kyte::meta {
 bool ReadMapCache::Eligible(const BlobRecord& blob) {
-  return !blob.deleted && !blob.active && !blob.recovering && !blob.pending && !blob.state.open_tail &&
+  return !blob.deleted && !blob.recovering && !blob.pending && !blob.state.open_tail &&
          blob.state.sealed_prefix_end > blob.state.first_valid_offset;
 }
 
@@ -36,10 +36,20 @@ void ReadMapCache::Erase(Lru::iterator it) {
   lru_.erase(it);
 }
 
-bool ReadMapCache::Lookup(const BlobRecord& blob, BlobReadMap& out, bool bypass) {
+bool ReadMapCache::HasCandidate(BlobId id) const {
   if (!Enabled()) return false;
+  std::lock_guard lock(mutex_);
+  return index_.contains({id.high, id.low});
+}
+
+bool ReadMapCache::Lookup(const BlobRecord& blob, BlobReadMap& out, Mode mode) {
+  if (!Enabled()) return false;
+  // A failed point probe falls through to a full snapshot. Classify misses and evict
+  // stale entries only in the snapshot that actually supplies the response.
+  const bool probe = mode == Mode::Probe;
+  const bool bypass = mode == Mode::Force;
   if (!Eligible(blob)) {
-    ++lookups_[Ineligible];
+    if (!probe) ++lookups_[Ineligible];
     return false;
   }
   const auto& b = blob.state;
@@ -48,12 +58,13 @@ bool ReadMapCache::Lookup(const BlobRecord& blob, BlobReadMap& out, bool bypass)
     std::lock_guard lock(mutex_);
     const auto found = index_.find({b.blob.high, b.blob.low});
     if (found == index_.end()) {
-      ++lookups_[bypass ? Bypass : Miss];
+      if (!probe) ++lookups_[bypass ? Bypass : Miss];
       return false;
     }
     auto it = found->second;
     const auto& info = (*it)->map.info;
     if (bypass || !Matches(info, b)) {
+      if (probe) return false;
       ++lookups_[bypass ? Bypass : Stale];
       // A reader may have started its database snapshot before a newer map was installed.
       if (info.map_version <= b.map_version) Erase(it);
@@ -67,8 +78,8 @@ bool ReadMapCache::Lookup(const BlobRecord& blob, BlobReadMap& out, bool bypass)
   return true;
 }
 
-void ReadMapCache::Publish(const BlobReadMap& map, uint64_t elapsed_us) noexcept try {
-  if (!Enabled() || map.blocks.empty()) return;
+ReadMapCache::Pending ReadMapCache::Prepare(const BlobReadMap& map, uint64_t elapsed_us) noexcept try {
+  if (!Enabled() || map.blocks.empty()) return {};
   const auto bytes = Charge(map);
   ++builds_;
   build_bytes_ += bytes;
@@ -77,26 +88,35 @@ void ReadMapCache::Publish(const BlobReadMap& map, uint64_t elapsed_us) noexcept
   const Key key{info.blob.high, info.blob.low};
   if (bytes > budget_.Limit() || !map.Valid(info.blob)) {
     ++skipped_;
-    return;
+    return {};
   }
   Budget::Lease reservation(budget_);
   {
     std::lock_guard lock(mutex_);
     if (auto existing = index_.find(key); existing != index_.end()) {
-      if ((*existing->second)->map.info.map_version >= info.map_version) return;
+      if ((*existing->second)->map.info.map_version >= info.map_version) return {};
       Erase(existing->second);
     }
     while (!reservation.TryGrow(bytes)) {
       if (lru_.empty()) {
         ++skipped_;
-        return;
+        return {};
       }
       Erase(std::prev(lru_.end()));
       ++evictions_;
     }
   }
   // The reservation bounds concurrent copies. Copy the map outside the LRU lock.
-  auto entry = std::make_shared<const Entry>(Entry{std::move(reservation), map});
+  return std::make_shared<const Entry>(Entry{std::move(reservation), map});
+} catch (const std::bad_alloc&) {
+  ++skipped_;
+  return {};
+}
+
+void ReadMapCache::Publish(Pending entry) noexcept try {
+  if (!entry) return;
+  const auto& info = entry->map.info;
+  const Key key{info.blob.high, info.blob.low};
   std::lock_guard lock(mutex_);
   if (auto existing = index_.find(key); existing != index_.end()) {
     if ((*existing->second)->map.info.map_version >= info.map_version) return;

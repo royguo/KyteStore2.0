@@ -2,7 +2,8 @@
 #include <cassert>
 #include <thread>
 
-#include "ut/common/metaserver_fixture.h"
+#include "ut/common/active_group_fixture.h"
+#include "ut/common/read_map_snapshot.h"
 
 namespace kytestore::tests::read_map_cache {
 using namespace meta_fixture;
@@ -107,31 +108,31 @@ static void BudgetAndRevision() {
   assert(charge > sizeof(BlobReadMap));
   ReadMapCache small(charge - 1);
   small.Publish(one, 1);
-  assert(!small.Used() && !small.Lookup(blob, out, false));
+  assert(!small.Used() && !small.Lookup(blob, out));
   ReadMapCache cache(charge * 2);
   cache.Publish(one, 1);
-  assert(cache.Lookup(blob, out, false));
+  assert(cache.Lookup(blob, out));
   auto two = one, three = one;
   two.info.blob.low ^= UINT64_C(1) << 48;
   ++three.info.blob.high;
   auto other = blob;
   other.state.blob = two.info.blob;
-  assert(!cache.Lookup(other, out, false));
+  assert(!cache.Lookup(other, out));
   cache.Publish(two, 1);
-  assert(cache.Lookup(blob, out, false));
+  assert(cache.Lookup(blob, out));
   cache.Publish(three, 1);
-  assert(cache.Used() <= charge * 2 && !cache.Lookup(other, out, false));
+  assert(cache.Used() <= charge * 2 && !cache.Lookup(other, out));
   other.state.blob = three.info.blob;
-  assert(cache.Lookup(other, out, false) && out.Valid(three.info.blob));
+  assert(cache.Lookup(other, out) && out.Valid(three.info.blob));
 
   // A late publication and a late lookup from an older snapshot cannot replace or evict a newer map.
   auto newer = one;
   ++newer.info.map_version;
   cache.Publish(newer, 1);
   cache.Publish(one, 1);
-  assert(!cache.Lookup(blob, out, false));
+  assert(!cache.Lookup(blob, out));
   blob.state.map_version = newer.info.map_version;
-  assert(cache.Lookup(blob, out, false) && out.info.map_version == newer.info.map_version);
+  assert(cache.Lookup(blob, out) && out.info.map_version == newer.info.map_version);
   for (int i = 0; i != 6; ++i) {
     auto changed = blob;
     if (i == 0) ++changed.state.capacity_bytes;
@@ -140,21 +141,21 @@ static void BudgetAndRevision() {
     if (i == 3) ++changed.state.replica_count;
     if (i == 4) changed.state.replica_type = ReplicaType::EcAw;
     if (i == 5) ++changed.state.ec.parity_units;
-    assert(!cache.Lookup(changed, out, false));
+    assert(!cache.Lookup(changed, out));
     cache.Publish(newer, 1);
   }
   auto blocked = blob;
   blocked.pending = StoreKey{Table::Operation, 42};
-  assert(!cache.Lookup(blocked, out, false));
+  assert(!cache.Lookup(blocked, out));
   blocked.pending.reset();
   blocked.recovering = true;
-  assert(!cache.Lookup(blocked, out, false));
+  assert(!cache.Lookup(blocked, out));
   blocked.recovering = false;
   blocked.active = 42;
-  assert(!cache.Lookup(blocked, out, false));
+  assert(cache.Lookup(blocked, out) && out.info.eof == blocked.state.sealed_prefix_end);
   blocked.active = 0;
   blocked.deleted = true;
-  assert(!cache.Lookup(blocked, out, false));
+  assert(!cache.Lookup(blocked, out));
 
   f.options.read_map_cache_bytes = 0;
   f.Restart();
@@ -215,6 +216,127 @@ static void LateSnapshot() {
   assert(old.info.eof == 4096);
 }
 
+static void GrowingPrefix() {
+  Fixture f;
+  const auto id = f.SeedSealedGroup("active-prefix");
+  ActiveGroupFixture writer(f, id);
+  SnapshotStore store(f.store);
+  Service reader(f.call.cluster_id, store, f.coordinator, f.chunks, f.options);
+  BlobReadMap first, hot, forced;
+  auto scans = f.store.mapping_scans.load();
+  store.after = [] { return Status{KYTESTORE_UNAVAILABLE, "lost primary after reading active tail"}; };
+  assert(reader.OpenRead(f.call, id, first).code == KYTESTORE_UNAVAILABLE && first.blocks.empty());
+  assert(reader.WorkMetricsText().find("read_map_cache_used_bytes 0") != std::string::npos);
+  RequireCatalogSuccess(reader.OpenRead(f.call, id, first));
+  assert(first.info.eof == 4096 && f.store.mapping_scans == scans + 2);
+  const ReadMapStamp initial{id, 0, first.info.eof, first.info.map_version};
+  writer.Checkin(64);
+  scans = f.store.mapping_scans.load();
+  bool same = true;
+  RequireCatalogSuccess(reader.ReadMapIfChanged(f.call, initial, hot, same));
+  assert(!same && hot.info.map_version == initial.map_version && hot.info.eof == 4160);
+  const ReadMapStamp current{id, 0, hot.info.eof, hot.info.map_version};
+  RequireCatalogSuccess(reader.ReadMapIfChanged(f.call, current, forced, same));
+  assert(same && forced.blocks.empty() && f.store.mapping_scans == scans);
+  hot.blocks.front().targets.front().target.node_id = "modified-by-caller";
+  RequireCatalogSuccess(reader.OpenRead(f.call, id, hot));
+  assert(f.store.mapping_scans == scans);
+  RequireCatalogSuccess(reader.ReadMapIfChanged(f.call, current, forced, same, true));
+  assert(!same && EncodeReadMap(hot) == EncodeReadMap(forced) && f.store.mapping_scans == scans + 1);
+
+  // A live prefix cannot hide a missing Group, even for an otherwise matching stamp.
+  const StoreKey key{Table::Group, writer.Active().key.chunk_id};
+  GroupRecord saved;
+  RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    saved = tx.Required<GroupRecord>(key);
+    tx.Erase(key);
+    return {};
+  }));
+  assert(reader.ReadMapIfChanged(f.call, current, hot, same).code == KYTESTORE_CORRUPTION && !same);
+  assert(reader.OpenRead(f.call, id, hot).code == KYTESTORE_CORRUPTION && EncodeReadMap(hot) == EncodeReadMap(forced));
+  RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    tx.Put(key, saved);
+    return {};
+  }));
+  writer.Rotate();
+  writer.Checkin(32);
+  RequireCatalogSuccess(reader.ReadMapIfChanged(f.call, current, hot, same));
+  assert(!same && hot.info.eof == 4192 && hot.info.map_version > current.map_version);
+  RequireCatalogSuccess(reader.ReadMapIfChanged(f.call, {id}, forced, same, true));
+  assert(EncodeReadMap(hot) == EncodeReadMap(forced));
+  writer.Close();
+  RequireCatalogSuccess(reader.OpenRead(f.call, id, hot));
+  assert(hot.Valid(id) && hot.info.eof == 4192 && hot.info.map_version > forced.info.map_version);
+}
+
+static void BlockBoundary(uint64_t count) {
+  Fixture f;
+  BlobId id{};
+  RequireCatalogSuccess(f.a->CreateBlob(f.Mut(), {65536, ReplicaType::Replica, "fragmented", {}, 1}, id));
+  constexpr uint64_t base = 1ULL << 58;
+  RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    auto b = tx.Required<BlobRecord>({Table::Blob, id.low});
+    b.state.sealed_prefix_end = count;
+    b.active = base + count;
+    ++b.state.map_version;
+    tx.Put({Table::Blob, id.low}, b);
+    for (uint64_t i = 0; i <= count; ++i) {
+      GroupRecord group;
+      group.blob = id;
+      auto& p = group.chunk.plan;
+      p.replica_type = ReplicaType::Replica;
+      p.replica_count = 1;
+      p.blob_start = i;
+      p.key = {base + i, i, 1};
+      p.writer_epoch = p.capacity_bytes = p.unit_capacity_bytes = 1;
+      auto& slot = p.replicas.emplace_back();
+      slot.target = {"node", "disk"};
+      slot.unit_chunk_id = p.key.chunk_id;
+      slot.unique_id = i + 1;
+      if (i == count) {
+        group.state = GroupState::Active;
+        group.confirmed = 1;
+      } else {
+        group.state = GroupState::Sealed;
+        group.chunk.seal_length = group.chunk.mapped_length = 1;
+        tx.Put({Table::Mapping, id.low, i}, base + i);
+      }
+      tx.Put({Table::Group, base + i}, std::move(group));
+    }
+    return {};
+  }));
+  BlobReadMap cold, hot;
+  RequireCatalogSuccess(f.b->OpenRead(f.call, id, cold));
+  const auto scans = f.store.mapping_scans.load();
+  RequireCatalogSuccess(f.b->OpenRead(f.call, id, hot));
+  assert(scans == f.store.mapping_scans && hot.Valid(id) && EncodeReadMap(hot) == EncodeReadMap(cold));
+  assert(hot.blocks.size() == count / ReadMapBlock::kMaxGroups + 1 && hot.blocks.back().targets.size() == 1);
+  if (count % ReadMapBlock::kMaxGroups == 0) return;
+  // Disk identities must agree within the last partial block on both paths.
+  RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    const StoreKey key{Table::Group, base + count};
+    auto tail = tx.Required<GroupRecord>(key);
+    tail.chunk.plan.replicas.front().target.node_id = "other";
+    tx.Put(key, tail);
+    return {};
+  }));
+  assert(f.b->OpenRead(f.call, id, hot).code == KYTESTORE_CORRUPTION);
+  assert(f.a->OpenRead(f.call, id, cold).code == KYTESTORE_CORRUPTION);
+}
+
+static void HintIdentity() {
+  ActiveGroupCache hints;
+  const BlobId a{7, 42}, b{8, 42};
+  hints.Remember(a, 101);
+  assert(hints.Lookup(a) == 101 && hints.Lookup(b) == 0);
+  hints.Remember(b, 0);
+  assert(hints.Lookup(a) == 101);
+  hints.Remember(b, 102);
+  assert(hints.Lookup(a) == 0 && hints.Lookup(b) == 102);
+  hints.Remember(b, 0);
+  assert(hints.Lookup(b) == 0);
+}
+
 static void ConcurrentReaders() {
   Fixture f;
   const auto id = f.SeedSealedGroup("shared");
@@ -240,6 +362,9 @@ int Entry(int, char**) {
   ExcludedBinding();
   BudgetAndRevision();
   LateSnapshot();
+  GrowingPrefix();
+  for (int delta : {-1, 0, 1}) BlockBoundary(ReadMapBlock::kMaxGroups + delta);
+  HintIdentity();
   ConcurrentReaders();
   return 0;
 }

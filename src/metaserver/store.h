@@ -397,6 +397,9 @@ class Transaction {
   // A fresh decision may overlap its exact-key uniqueness check with the business reads. The final
   // decision and every business mutation are published by the same transaction, or all are discarded.
   virtual void PrepareDecision(const StoreKey&) {}
+  // Start an optional Group read in this snapshot. A stale hint must never be decoded or
+  // treated as a dependency unless the authoritative lookup actually asks for that Group.
+  virtual void HintReadGroup(uint64_t /*group*/) const {}
   // Overlap Blob, Session and clock reads at this transaction's version. Group preparation also knows
   // the predecessor and candidate. Only consumed rows contribute read conflicts or decoding errors.
   virtual void HintWriterInputs(BlobId, uint64_t /*session*/, const std::optional<ChunkKey>& /*previous*/ = {},

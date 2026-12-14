@@ -6,6 +6,7 @@ struct IoCounters {
   uint64_t transactions = 0;       // Native foreground FDB transactions opened by this stage.
   uint64_t conflicts = 0;          // Definite FDB not_committed conflict responses.
   uint64_t gets = 0;               // Native FDB point reads issued, including misses.
+  uint64_t read_group_hints = 0;   // Speculative active Group reads started before resolving the Blob.
   uint64_t ranges = 0;             // Native FDB range requests, including short pages.
   uint64_t commits = 0;            // Native FDB commits submitted, including aborted attempts.
   uint64_t mutations = 0;          // FDB key writes and clears sent to a transaction.

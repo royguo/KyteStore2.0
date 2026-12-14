@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "../ut/common/metaserver_fixture.h"
+#include "../ut/common/read_map_snapshot.h"
 #include "frozen_placement_chaos.h"
 #include "metaserver/tail_verification.h"
 #include "protocol/read_sources.h"
@@ -347,6 +348,16 @@ void Scenario::Trial(unsigned trial) {
     pos.map_version = added.map_version;
     pos.sealed_prefix_end = bytes.size();
   }
+  ReadMapStamp prior{id};
+  Run("observe successor before growth", [&](Service& ms) {
+    BlobReadMap map;
+    auto status = ms.OpenRead(f_.call, id, map);
+    if (status.ok()) {
+      Check(map.Valid(id) && map.info.eof == bytes.size(), "successor changed the read boundary");
+      prior = {id, map.info.first, map.info.eof, map.info.map_version};
+    }
+    return status;
+  });
   std::string suffix(aw ? geometry.stripe_size_bytes : 1 + rng_() % 500, char(rng_()));
   auto next = f_.chunks.Write(active, carried + suffix, 2);
   bytes += suffix;
@@ -355,6 +366,21 @@ void Scenario::Trial(unsigned trial) {
     return ms.SyncWriter(sync, {pos, next}, bytes.size(), d);
   });
   Check(durable.published_end == bytes.size(), "Sync advanced to wrong byte");
+  // The same MS must agree with a fresh catalog snapshot after retries or a restart.
+  // No writer or repair runs between the three reads of a successful attempt.
+  Run("verify grown read map", [&](Service& ms) {
+    BlobReadMap refreshed, hot, forced;
+    bool same = true;
+    auto s = ms.ReadMapIfChanged(f_.call, prior, refreshed, same);
+    if (!s.ok()) return s;
+    Check(!same && refreshed.Valid(id) && refreshed.info.eof == bytes.size(), "old EOF survived Sync");
+    if (auto open = ms.OpenRead(f_.call, id, hot); !open.ok()) return open;
+    if (auto fresh = ms.ReadMapIfChanged(f_.call, prior, forced, same, true); !fresh.ok()) return fresh;
+    const auto expected = EncodeReadMap(forced);
+    Check(!same && EncodeReadMap(refreshed) == expected && EncodeReadMap(hot) == expected,
+          "cached routes differ from forced read after Sync");
+    return Status{};
+  });
   CheckRead(id, bytes);
 
   const auto& original_slot = original.replicas.front();
