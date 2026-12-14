@@ -38,7 +38,7 @@ The independently built RocksDB plugin pins RocksDB and gflags as Git submodules
 
 ## AdminServer distribution
 
-The standalone Go executable includes the Go runtime license and the MIT license for `github.com/lib/pq`. The monitoring distribution also includes unmodified upstream Prometheus and Grafana OSS releases with their notices. Exact archive versions, source URLs and SHA-256 checksums are pinned in the [bundle manifest](adminserver/monitoring.lock). [PostgreSQL driver license](adminserver/licenses/lib-pq.txt) · [Prometheus source](https://github.com/prometheus/prometheus/tree/v3.5.3) · [Grafana OSS source](https://github.com/grafana/grafana/tree/v13.3.2)
+AdminServer compiles Boost.Beast and Boost.JSON under the [Boost Software License](adminserver/licenses/Boost.txt). The package includes libcurl, PostgreSQL libpq, the C++ runtime and their non-glibc runtime dependencies. The packager collects corresponding notices under `licenses/`. The monitoring distribution also includes unmodified upstream Prometheus and Grafana OSS releases with their notices. Exact archive versions, source URLs and SHA-256 checksums are pinned in the [bundle manifest](adminserver/monitoring.lock). [PostgreSQL license](https://www.postgresql.org/about/licence/) · [Prometheus source](https://github.com/prometheus/prometheus/tree/v3.5.3) · [Grafana OSS source](https://github.com/grafana/grafana/tree/v13.3.2)
 
 ## ChunkServer SPDK dependency
 

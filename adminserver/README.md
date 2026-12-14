@@ -4,12 +4,16 @@ Open the console in a browser to inspect a KyteStore cluster. The cluster invent
 
 ## Build
 
-From a source checkout, run one of the following commands. The console builds independently of the storage services with Go 1.22 or later. Go verifies the PostgreSQL driver against `go.sum`. The monitoring build also uses curl, tar and sha256sum to fetch and verify pinned upstream Linux x86_64 distributions. The installed package requires no Go toolchain or Docker.
+Build the C++20 console from the KyteStore checkout. The script configures a separate CMake project and compiles the shared Coordinator protocol directly. It needs no storage service build, SDK package or running database.
+
+On Ubuntu 24.04 use Clang 16 with libc++, CMake 3.20+, Ninja, Boost headers including Beast and JSON (`libboost-dev`), `libpq-dev`, `libcurl4-openssl-dev` (7.85+), Python 3, binutils, patchelf, tar and sha256sum. The monitoring variant also uses curl to fetch the pinned Linux x86_64 archives. Choose one build command.
 
 ```sh
 ./build_admin_server.sh
 ./build_admin_server.sh --with-monitoring
 ```
+
+The archive includes the console executable with embedded web assets, private runtime libraries under `libs/`, license notices and `deploy.sh`. Keep these directories together when relocating the package. The deployment host needs a compatible Linux architecture and glibc. It needs no compiler or container runtime.
 
 The archive and its SHA-256 checksum are in `output/release/adminserver/`. Extract the chosen archive and run the commands below **inside the extracted directory**. The monitoring package can also run in console-only mode. The build accepts `--output DIR` and `--cache DIR`. Upstream archive names and hashes are in `monitoring.lock` in the source directory.
 

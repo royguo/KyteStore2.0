@@ -1,0 +1,36 @@
+[server]
+http_addr = 127.0.0.1
+http_port = @PORT@
+root_url = @ROOT@/grafana/
+serve_from_sub_path = true
+[security]
+allow_embedding = true
+[database]
+max_open_conn = 5
+max_idle_conn = 2
+type = postgres
+url = """@URI@"""
+[paths]
+data = """@DATA@"""
+logs = """@LOGS@"""
+plugins = """@PLUGINS@"""
+provisioning = """@PROVISIONING@"""
+[auth]
+disable_login_form = true
+disable_signout_menu = true
+[auth.basic]
+enabled = false
+[auth.anonymous]
+enabled = true
+org_role = Viewer
+[users]
+allow_sign_up = false
+[analytics]
+reporting_enabled = false
+check_for_updates = false
+check_for_plugin_updates = false
+[plugins]
+preinstall_disabled = true
+[log]
+mode = console
+level = warn

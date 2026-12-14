@@ -187,6 +187,47 @@ void CoordinatorWire::Encode(const InventoryEntry& e, Frame& frame) {
                {"TARGET", e.node, e.disk, e.rpc.ip, DiskPorts(e.rpc), e.dashboard, e.remaining_us, e.seen_us, e.access,
                 unsigned(e.accepts)});
 }
+Result CoordinatorWire::DecodeInventoryReply(const Frame& frame, uint64_t& cluster_id, size_t limit, size_t& count) {
+  Fields f{};
+  uint64_t status, cluster, rows;
+  if (Split(frame, f) != 6 || f[0] != kPrefix || f[1] != "INVENTORY_REPLY" ||
+      !kytestore::SystemUtil::ParseUnsigned(f[2], status) || !kytestore::client::IsValidCode(status) ||
+      !kytestore::SystemUtil::ParseUnsigned(f[3], cluster) || !kytestore::SystemUtil::ParseUnsigned(f[4], rows) ||
+      rows > limit)
+    return {Code::kProtocolError, "invalid inventory reply"};
+  if (status) return {Code(status), kytestore::client::CodeName(Code(status))};
+  if (!cluster || (cluster_id && cluster != cluster_id))
+    return {Code::kClusterMismatch, "unexpected inventory cluster"};
+  cluster_id = cluster;
+  count = rows;
+  return {};
+}
+Result CoordinatorWire::Decode(const Frame& frame, std::string_view role, InventoryEntry& out) {
+  Fields f{};
+  InventoryEntry entry;
+  if (Split(frame, f) != 11 || f[0] != kPrefix || f[1] != "TARGET" || !ReadDiskPorts(f[5], entry.rpc) ||
+      !MembershipPolicy::ValidDashboard(f[6]) || !kytestore::SystemUtil::ParseUnsigned(f[7], entry.remaining_us) ||
+      entry.remaining_us > 2ULL * 86400 * 1000000 || !kytestore::SystemUtil::ParseUnsigned(f[8], entry.seen_us) ||
+      entry.seen_us > INT64_MAX || (f[10] != "0" && f[10] != "1"))
+    return {Code::kProtocolError, "invalid inventory record"};
+  entry.rpc.ip = f[4];
+  if (role == "cs") {
+    // A superseded disk can remain in inventory without a routable endpoint.
+    if (!kytestore::SystemUtil::ValidStorageId(f[2]) || !kytestore::SystemUtil::ValidStorageId(f[3]) ||
+        ((!entry.rpc.ip.empty() || entry.rpc.HasPort()) && !MembershipPolicy::ValidEndpoint(entry.rpc)))
+      return {Code::kProtocolError, "invalid disk identity or endpoint"};
+  } else if ((role != kCoordinatorRole && role != "ms") || entry.rpc.rdma_port ||
+             !MembershipPolicy::ValidEndpoint(entry.rpc)) {
+    return {Code::kProtocolError, "invalid inventory service endpoint"};
+  }
+  entry.node = f[2];
+  entry.disk = f[3];
+  entry.dashboard = f[6];
+  entry.access = f[9];
+  entry.accepts = f[10] == "1";
+  out = std::move(entry);
+  return {};
+}
 void CoordinatorWire::Encode(const LiveDisk& d, Frame& frame) {
   EncodeFields(frame, kPrefix,
                {"DISK", d.node_id, d.disk_id, d.endpoint.ip, DiskPorts(d.endpoint), d.session,

@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends clang-16 clang-format-16 libc++-16-dev libc++abi-16-dev \
-            ninja-build libcurl4-openssl-dev libssl-dev libsystemd-dev libyaml-dev systemd-journal-remote
+            ninja-build libcurl4-openssl-dev libssl-dev libsystemd-dev libyaml-dev systemd-journal-remote libboost-dev libpq-dev
       - name: Check formatting
         run: python3 scripts/ci/check-format.py
       - name: Build and run the hosted unit suite
@@ -39,6 +39,11 @@ jobs:
             -DKYTE_ENABLE_FDB=OFF -DKYTE_ENABLE_POSTGRES=OFF -DKYTE_ENABLE_MYSQL=OFF -DKYTE_BUILD_BENCHMARKS=OFF -DKYTE_PROCESS_ALLOCATOR=system
           cmake --build build-ci --parallel 4 --target kytestore_ut
           ctest --test-dir build-ci --output-on-failure --no-tests=error --output-junit ut.xml
+      - name: Build and run standalone AdminServer unit tests
+        run: |
+          cmake -S adminserver -B build-admin-ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-admin-ci --parallel 4
+          ctest --test-dir build-admin-ci --output-on-failure --no-tests=error --output-junit ut.xml
       - name: Upload unit-test results
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -46,6 +51,7 @@ jobs:
           name: unit-test-results
           path: |
             build-ci/ut.xml
+            build-admin-ci/ut.xml
             build-ci/Testing/Temporary/LastTest.log
             build-ci/ut-results-*/results.csv
             build-ci/ut-results-*/**/output.log

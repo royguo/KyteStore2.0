@@ -7,7 +7,60 @@
 
 namespace kytestore::tests::coordinator_wire {
 using namespace kyte::coordinator;
+static void InventoryReplies() {
+  CoordinatorWire::Frame frame;
+  uint64_t scope = 0;
+  size_t rows = 0;
+  CoordinatorWire::EncodeInventoryReply({}, 7, 128, frame);
+  assert(CoordinatorWire::DecodeInventoryReply(frame, scope, 128, rows).ok());
+  assert(scope == 7 && rows == 128);
+  assert(!CoordinatorWire::DecodeInventoryReply(frame, scope, 127, rows).ok());
+  frame.back() = 'x';
+  assert(!CoordinatorWire::DecodeInventoryReply(frame, scope, 128, rows).ok());
+  for (uint64_t id : {0, 8}) {
+    CoordinatorWire::EncodeInventoryReply({}, id, 1, frame);
+    assert(CoordinatorWire::DecodeInventoryReply(frame, scope, 128, rows).code == Code::kClusterMismatch);
+  }
+  CoordinatorWire::EncodeInventoryReply({Code::kBusy, "busy"}, 7, 0, frame);
+  assert(CoordinatorWire::DecodeInventoryReply(frame, scope, 128, rows).code == Code::kBusy);
+  assert(scope == 7 && rows == 128);
+
+  InventoryEntry target{std::string(32, 'a'),
+                        std::string(32, 'b'),
+                        {"127.0.0.1", 0, 77},
+                        "127.0.0.1:9900/" + std::string(32, 'c'),
+                        2000,
+                        1234,
+                        "active",
+                        true};
+  InventoryEntry decoded;
+  CoordinatorWire::Encode(target, frame);
+  assert(CoordinatorWire::Decode(frame, "cs", decoded).ok());
+  assert(decoded.rpc == target.rpc && decoded.dashboard == target.dashboard && decoded.accepts);
+  assert(decoded.remaining_us == 2000 && decoded.seen_us == 1234 && decoded.access == "active");
+  assert(!CoordinatorWire::Decode(frame, "ms", decoded).ok());
+  target.rpc = {};
+  CoordinatorWire::Encode(target, frame);
+  assert(CoordinatorWire::Decode(frame, "cs", decoded).ok() && !decoded.rpc.HasPort());
+  target.rpc = {"127.0.0.1", 9700};
+  target.disk.clear();
+  CoordinatorWire::Encode(target, frame);
+  assert(!CoordinatorWire::Decode(frame, "cs", decoded).ok());
+  assert(CoordinatorWire::Decode(frame, kCoordinatorRole, decoded).ok());
+  assert(CoordinatorWire::Decode(frame, "ms", decoded).ok());
+  for (auto invalid : {"127.0.0.1:80/no-boot", "invalid"}) {
+    target.dashboard = invalid;
+    CoordinatorWire::Encode(target, frame);
+    assert(!CoordinatorWire::Decode(frame, "ms", decoded).ok());
+  }
+  target.dashboard.clear();
+  target.remaining_us = UINT64_MAX;
+  CoordinatorWire::Encode(target, frame);
+  assert(!CoordinatorWire::Decode(frame, "ms", decoded).ok());
+  assert(decoded.rpc.port == 9700 && decoded.remaining_us == 2000);
+}
 int Entry(int, char**) {
+  InventoryReplies();
   CoordinatorWire::Request request{
       CoordinatorWire::Request::Report,
       {std::string(32, 'a'), {"127.0.0.1", 12}, {std::string(32, 'b')}, 1, std::string(32, 'c')},
