@@ -160,11 +160,15 @@ class StoreModel:
     commit_window_us: int = 0   # Minimum and idle Commit Proxy batching intervals in microseconds. Zero uses FDB defaults.
     create_version: bool = False  # Check fresh writes against this MS's last confirmed commit version.
     create_check: str = "four"  # Fresh Create uniqueness checks: issuer boundary, ordinary points, or certified snapshot.
+    live_catalog: bool = False  # Use the production FDB catalog and its own policies in the trial keyspace.
 
     def environment(self):
         if self.engine != "fdb":
             return {}
-        return dict(KYTE_BENCH_FDB_READY=self.ready,
+        if self.live_catalog:
+            return dict(KYTE_BENCH_FDB_LIVE="1")
+        return dict(KYTE_BENCH_FDB_LIVE="0",
+                    KYTE_BENCH_FDB_READY=self.ready,
                     KYTE_BENCH_FDB_CREATE_VERSION=str(int(self.create_version)),
                     KYTE_BENCH_FDB_CREATE_CHECK=self.create_check,
                     KYTE_BENCH_FDB_PREFETCH=str(int(self.prefetch_receipt)),
@@ -179,6 +183,8 @@ PROVISIONERS = {"postgres": lambda args, disk: LocalPostgres(), "fdb": LocalFdb}
 MODELS = {
     "postgres": StoreModel("postgres"),
     "fdb": StoreModel("fdb", create_check="issuer"),
+    "fdb-live": StoreModel("fdb", "window", prefetch_receipt=True, bulk_window=True, create_check="issuer",
+                           live_catalog=True),
     "fdb-two-key": StoreModel("fdb", create_check="two"),
     "fdb-window": StoreModel("fdb", "window"),
     "fdb-sharded": StoreModel("fdb", "sharded"),
