@@ -103,5 +103,6 @@ struct BlockList {
   uint64_t block_size = 0;  // Logical split size in bytes. No host information is available.
   std::optional<BlockLocation> At(uint64_t index) const;
   static BlockList ForFile(const FileInfo& file, uint64_t start = 0, uint64_t length = UINT64_MAX);
+  static BlockList ForLength(uint64_t size, uint64_t block, uint64_t start, uint64_t length);
 };
 }  // namespace neofs::sdk

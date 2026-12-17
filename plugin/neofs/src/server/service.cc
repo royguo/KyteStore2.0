@@ -197,8 +197,20 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
       expected = ExpectedInode(edit.data);
       edit.data.clear();
     }
+    // Only a guarded CreateOrReplace may attach admission flags to an
+    // exact replace. Older coordinators reject nonzero edit.limit.
+    uint32_t admission = 0;
+    if (edit.op == Op::Replace && edit.limit) {
+      expected = local.request.destination;
+      if (!Sequence(expected) || !ValidDirectory(expected, count_) || IsStriped(expected) ||
+          (edit.limit != kOpenReplace && edit.limit != (kOpenReplace | kOpenSingleWriter)))
+        return Error(KYTESTORE_INVALID_ARGUMENT);
+      admission = edit.limit;
+      edit.limit = 0;
+    } else if (local.request.destination)
+      return Error(KYTESTORE_INVALID_ARGUMENT);
     if (!ValidNamespaceEdit(edit, count_)) return Error(KYTESTORE_INVALID_ARGUMENT);
-    auto result = Coordinate(&edit, expected);
+    auto result = Coordinate(&edit, expected, admission);
     response = EncodeReply({}, result.code);
     return {};
   }

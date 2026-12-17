@@ -1,6 +1,7 @@
 #include "../check.h"
 #include "sdk/io/exact_ranges.h"
 #include "sdk/io/lookup.h"
+#include "sdk/lease/open_file.h"
 #include "sdk/path/glob.h"
 #include "sdk/path/path.h"
 #include "sdk/path/temporary.h"
@@ -16,6 +17,26 @@ static_assert(HasLookup<sdk::internal::InodeClient> && HasLookupMany<sdk::intern
 static_assert(!std::is_constructible_v<DirectoryRef, Inode>);
 static_assert(!std::is_constructible_v<DirectoryHandle, Inode>);
 
+static void StreamFragments() {
+  std::string out = "unchanged";
+  unsigned calls = 0;
+  auto failed = [&](uint64_t pos, uint32_t count, std::string& part) {
+    CHECK(pos == 100 + calls * 5 && count == 5);
+    part.assign(count, 'x');
+    return ++calls == 2 ? Error(KYTESTORE_IO_ERROR) : Status{};
+  };
+  CHECK(sdk::internal::ReadStream(100, 15, out, 0, failed).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk::internal::ReadStream(UINT64_MAX, 15, out, 5, failed).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(!calls);
+  CHECK(sdk::internal::ReadStream(100, 15, out, 5, failed).code == KYTESTORE_IO_ERROR);
+  CHECK(calls == 2 && out == "unchanged");
+  OK(sdk::internal::ReadStream(0, UINT32_MAX, out, 4, [](uint64_t offset, uint32_t n, std::string& part) {
+    CHECK(n == 4 && offset <= 4);
+    part = offset ? "y" : "abcd";
+    return Status{};
+  }));
+  CHECK(out == "abcdy");
+}
 static void LogicalBlocks() {
   const auto n = kDefaultBlockSize;
   FileInfo file{"name", 65536, false, 2 * n + 3};
@@ -331,6 +352,7 @@ static void ReadRedirects() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::StreamFragments();
   neofs::test::LogicalBlocks();
   neofs::test::ExactRanges();
   neofs::test::Globs();

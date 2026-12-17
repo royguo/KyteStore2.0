@@ -43,6 +43,8 @@ neofs_status_t neofs_hdfs_get_status(neofs_client_t* c, neofs_hdfs_fs_status_t* 
 
 // Attributes, directory creation and enumeration. Passing -1 leaves a timestamp unchanged.
 // An explicit access-time update fails before any change to modification time.
+neofs_status_t neofs_hdfs_has_path_capability(neofs_client_t* c, const char* path, const char* capability,
+                                              uint8_t* supported);
 neofs_status_t neofs_hdfs_get_file_status(neofs_client_t* c, const char* path, neofs_hdfs_file_status_t* out);
 neofs_status_t neofs_hdfs_exists(neofs_client_t* c, const char* path, uint8_t* found);
 neofs_status_t neofs_hdfs_is_file(neofs_client_t* c, const char* path, uint8_t* found);
@@ -50,6 +52,11 @@ neofs_status_t neofs_hdfs_is_directory(neofs_client_t* c, const char* path, uint
 // Recursive deletion can partially succeed. Serialize tree edits. Root and striped directories are permanent.
 neofs_status_t neofs_hdfs_delete(neofs_client_t* c, const char* path, uint8_t recursive);
 neofs_status_t neofs_hdfs_rename(neofs_client_t* c, const char* source, const char* destination);
+// Exact destination. overwrite must be zero or one.
+neofs_status_t neofs_hdfs_rename_exact(neofs_client_t* c, const char* source, const char* destination,
+                                       uint8_t overwrite);
+neofs_status_t neofs_hdfs_get_file_block_locations_from_status(const neofs_hdfs_file_status_t* file, uint64_t start,
+                                                               uint64_t length, neofs_block_list_t* out);
 // Logical blocks only. Use neofs_block_at from neofs/c/sdk.h to read one block.
 neofs_status_t neofs_hdfs_get_file_block_locations(neofs_client_t* c, const char* path, uint64_t start, uint64_t length,
                                                    neofs_block_list_t* out);
@@ -68,9 +75,38 @@ neofs_status_t neofs_hdfs_list_status(neofs_client_t* c, const char* path, neofs
 neofs_status_t neofs_hdfs_list_files(neofs_client_t* c, const char* path, uint8_t recursive, neofs_hdfs_visitor_t visit,
                                      void* context);
 
+// Filter receives an absolute path. Return nonzero to include it. NULL includes all paths.
+typedef uint8_t (*neofs_hdfs_path_filter_t)(void* context, const char* path);
+neofs_status_t neofs_hdfs_list_status_filtered(neofs_client_t* c, const char* const* paths, size_t count,
+                                               neofs_hdfs_path_filter_t filter, neofs_hdfs_visitor_t visit,
+                                               void* context);
+neofs_status_t neofs_hdfs_glob_status_filtered(neofs_client_t* c, const char* pattern, neofs_hdfs_path_filter_t filter,
+                                               neofs_hdfs_visitor_t visit, void* context);
+neofs_status_t neofs_hdfs_list_located_status_filtered(neofs_client_t* c, const char* path,
+                                                       neofs_hdfs_path_filter_t filter,
+                                                       neofs_hdfs_located_visitor_t visit, void* context);
+neofs_status_t neofs_hdfs_list_files_located(neofs_client_t* c, const char* path, uint8_t recursive,
+                                             neofs_hdfs_located_visitor_t visit, void* context);
+
+// Initialize *out to NULL. Iterators retain the client. A successful next
+// returns present=0 at EOF. Pass NULL for blocks when only status is needed.
+typedef struct neofs_hdfs_iterator neofs_hdfs_iterator_t;
+neofs_status_t neofs_hdfs_list_status_iterator(neofs_client_t* c, const char* path, uint32_t page_size,
+                                               neofs_hdfs_iterator_t** out);
+neofs_status_t neofs_hdfs_list_files_iterator(neofs_client_t* c, const char* path, uint8_t recursive,
+                                              uint32_t page_size, neofs_hdfs_iterator_t** out);
+neofs_status_t neofs_hdfs_iterator_next(neofs_hdfs_iterator_t* it, neofs_hdfs_file_status_t* row,
+                                        neofs_block_list_t* blocks, uint8_t* present);
+void neofs_hdfs_iterator_free(neofs_hdfs_iterator_t* it);
+
 // Initialize each stream output to NULL. Open streams retain the native
 // client. Serialize use with close and free. Close returns the owner status.
 // Free releases the wrapper and makes a best-effort close if still open.
+neofs_status_t neofs_hdfs_input_has_capability(neofs_hdfs_input_stream_t* stream, const char* name, uint8_t* supported);
+neofs_status_t neofs_hdfs_output_has_capability(neofs_hdfs_output_stream_t* stream, const char* name,
+                                                uint8_t* supported);
+neofs_status_t neofs_hdfs_open_with_buffer(neofs_client_t* c, const char* path, uint32_t buffer_bytes,
+                                           neofs_hdfs_input_stream_t** out);
 neofs_status_t neofs_hdfs_open(neofs_client_t* c, const char* path, neofs_hdfs_input_stream_t** out);
 neofs_status_t neofs_hdfs_read(neofs_hdfs_input_stream_t* stream, void* buffer, uint32_t length, size_t* size);
 neofs_status_t neofs_hdfs_pread(neofs_hdfs_input_stream_t* stream, uint64_t offset, void* buffer, uint32_t length,
@@ -95,13 +131,18 @@ neofs_status_t neofs_hdfs_is_file_closed(neofs_client_t* c, const char* path, ui
 neofs_status_t neofs_hdfs_recover_lease(neofs_client_t* c, const char* path, uint8_t* recovered);
 // Output streams hold an exclusive writer lease until close or expiry.
 // Conflicting writers return KYTESTORE_BUSY. Readers may open the same inode.
-// Create requires a new name and an existing parent.
+// Create makes missing parents. Explicit non-recursive creation requires an existing parent.
+neofs_status_t neofs_hdfs_create_non_recursive(neofs_client_t* c, const char* path, uint8_t overwrite,
+                                               neofs_hdfs_output_stream_t** out);
+neofs_status_t neofs_hdfs_create_if_absent(neofs_client_t* c, const char* path, uint8_t* created);
 neofs_status_t neofs_hdfs_create(neofs_client_t* c, const char* path, neofs_hdfs_output_stream_t** out);
 // Pass one to replace a name with a fresh inode. Existing aliases and open readers keep their old data.
 neofs_status_t neofs_hdfs_create_with_overwrite(neofs_client_t* c, const char* path, uint8_t overwrite,
                                                 neofs_hdfs_output_stream_t** out);
 neofs_status_t neofs_hdfs_append(neofs_client_t* c, const char* path, neofs_hdfs_output_stream_t** out);
 neofs_status_t neofs_hdfs_write(neofs_hdfs_output_stream_t* stream, neofs_bytes_t data);
+// On error only the returned prefix is confirmed. Never replay an uncertain fragment blindly.
+neofs_status_t neofs_hdfs_write_progress(neofs_hdfs_output_stream_t* stream, neofs_bytes_t data, size_t* confirmed);
 neofs_status_t neofs_hdfs_hflush(neofs_hdfs_output_stream_t* stream);
 neofs_status_t neofs_hdfs_hsync(neofs_hdfs_output_stream_t* stream);
 neofs_status_t neofs_hdfs_output_get_pos(neofs_hdfs_output_stream_t* stream, uint64_t* offset);

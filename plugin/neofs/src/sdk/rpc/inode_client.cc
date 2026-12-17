@@ -5,6 +5,7 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <thread>
 #include <type_traits>
 
@@ -44,12 +45,12 @@ class InodeClient::Impl : public ReadTransport {
     return Error(KYTESTORE_BUSY);
   }
 
-  Status EditName(const Request& r) const {
+  Status EditName(const Request& r, Inode expected = 0) const {
     if (!ValidDirectory(r.parent, options.shard_count) || !ValidName(r.name) ||
         (HasTargetName(r.op) && (!ValidDirectory(r.destination, options.shard_count) || !ValidName(r.data))))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     Reply out;
-    return Send(0, Op::Coordinate, false, EncodeRequest({Op::Coordinate, kRoot, "", 0, EncodeRequest(r)}), out);
+    return Send(0, Op::Coordinate, false, EncodeRequest({Op::Coordinate, kRoot, "", expected, EncodeRequest(r)}), out);
   }
   size_t RpcItems(Op op) const {
     if (op == Op::Lookup) return resources.client.max_lookups_per_rpc;
@@ -608,6 +609,33 @@ Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out
   std::string data;
   auto flags = OpenFlags(options) | (replace ? kOpenReplace : 0) | (eof ? kOpenAtEnd : 0);
   auto s = impl_->Component({Op::OpenFile, parent, name, 0, {}, 0, flags}, nullptr, &data);
+  if (replace && s.code == KYTESTORE_UNSUPPORTED) {
+    // A moved name or hard link can point to another owner. Stage an empty
+    // file with a writer grant, then publish it using the existing atomic
+    // rename protocol. Never truncate the victim or copy its contents.
+    Entry old;
+    s = ResolveName(parent, name, old);
+    if (!s.ok()) return s;
+    if (old.directory || static_cast<uint16_t>(old.inode) == Route(parent, name, impl_->options.shard_count))
+      return Error(KYTESTORE_CONFLICT);
+    std::random_device random;
+    const auto temp = ".neofs-create-" + std::to_string(random()) + "-" + std::to_string(random());
+    options.exclusive = true;
+    OpenToken fresh;
+    s = OpenFile(parent, temp, fresh, options);
+    if (!s.ok()) return s;
+    // A staged name can be listed. Guard its identity at both publication
+    // and cleanup. Never remove the destination after an uncertain reply.
+    Request edit{Op::Replace, parent, temp, parent, std::string(name), kOpenReplace | (flags & kOpenSingleWriter)};
+    s = impl_->EditName(edit, fresh.inode);
+    if (!s.ok()) {
+      RemoveChecked(parent, Entry{temp, fresh.inode, false, 0});
+      CloseFile(fresh);
+      return s;
+    }
+    out = fresh;
+    return {};
+  }
   if (!s.ok()) return s;
   OpenToken h;
   if (!DecodeHandle(data, h, eof) || !ValidHandle(h, impl_->options.shard_count) ||

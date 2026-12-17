@@ -12,7 +12,10 @@ Status FileSystem::GetUri(std::string& uri) const { return client_.GetUri(uri); 
 Status FileSystem::GetWorkingDirectory(std::string& path) const { return client_.GetWorkingDirectory(path); }
 Status FileSystem::SetWorkingDirectory(std::string_view path) const { return client_.SetWorkingDirectory(path); }
 Status FileSystem::ResolvePath(std::string_view path, std::string& absolute) const {
-  return client_.ResolvePath(path, absolute);
+  return client_.ResolveExistingPath(path, absolute);
+}
+Status FileSystem::HasPathCapability(std::string_view path, std::string_view capability, bool& supported) const {
+  return client_.HasPathCapability(path, capability, supported);
 }
 Status FileSystem::MakeQualified(std::string_view path, std::string& uri) const {
   return client_.MakeQualified(path, uri);
@@ -45,15 +48,73 @@ Status FileSystem::Delete(std::string_view path, bool recursive) const {
 Status FileSystem::Rename(std::string_view source, std::string_view destination) const {
   return client_.Move(source, destination);
 }
+Status FileSystem::Rename(std::string_view source, std::string_view destination, RenameMode mode) const {
+  if (mode != RenameMode::kNoReplace && mode != RenameMode::kReplace) return {KYTESTORE_INVALID_ARGUMENT, {}};
+  return client_.Rename(source, destination, mode);
+}
+Status FileSystem::GetFileBlockLocations(const FileStatus& file, uint64_t start, uint64_t length,
+                                         BlockList& blocks) const {
+  if (!file.directory && !file.block_size) return {KYTESTORE_INVALID_ARGUMENT, {}};
+  blocks = BlockList::ForLength(file.length, file.directory ? 0 : file.block_size, start, length);
+  return {};
+}
 Status FileSystem::GetFileBlockLocations(std::string_view path, uint64_t start, uint64_t length,
                                          BlockList& blocks) const {
   return client_.GetFileBlocks(path, start, length, blocks);
 }
 Status FileSystem::ListLocatedStatus(std::string_view path, const LocatedVisitor& visit) const {
-  if (!visit) return {KYTESTORE_INVALID_ARGUMENT, {}};
-  return client_.ListStatus(path, [&](std::string_view name, const FileInfo& row) {
+  return ListLocatedStatus(path, {}, visit);
+}
+Status StatusIterator::Next(std::optional<LocatedFileStatus>& out) {
+  for (;;) {
+    std::optional<FileInfo> row;
+    std::string path;
+    auto s = cursor_.Next(path, row);
+    if (!s.ok()) return s;
+    if (!row) {
+      out.reset();
+      return {};
+    }
+    if (filter_ && !filter_(path)) continue;
+    out = LocatedFileStatus{Attributes(std::move(path), *row), BlockList::ForFile(*row)};
+    return {};
+  }
+}
+Status StatusIterator::Next(std::optional<FileStatus>& out) {
+  std::optional<LocatedFileStatus> row;
+  auto s = Next(row);
+  if (s.ok()) {
+    if (row)
+      out = std::move(row->status);
+    else
+      out.reset();
+  }
+  return s;
+}
+Status FileSystem::ListStatusIterator(std::string_view path, StatusIterator& out, uint32_t page_size,
+                                      PathFilter filter) const {
+  auto s = client_.ListStatusIterator(path, out.cursor_, page_size);
+  if (s.ok()) out.filter_ = std::move(filter);
+  return s;
+}
+Status FileSystem::ListFiles(std::string_view path, bool recursive, StatusIterator& out, uint32_t page_size) const {
+  auto s = client_.ListStatusIterator(path, out.cursor_, page_size, recursive, true);
+  if (s.ok()) out.filter_ = {};
+  return s;
+}
+static Client::Visitor Located(const FileSystem::LocatedVisitor& visit, const PathFilter& filter) {
+  if (!visit) return {};
+  return [&visit, &filter](std::string_view name, const FileInfo& row) {
+    if (filter && !filter(name)) return Status{};
     return visit({Attributes(std::string(name), row), BlockList::ForFile(row)});
-  });
+  };
+}
+Status FileSystem::ListLocatedStatus(std::string_view path, const PathFilter& filter,
+                                     const LocatedVisitor& visit) const {
+  return client_.ListStatus(path, Located(visit, filter));
+}
+Status FileSystem::ListFilesLocated(std::string_view path, bool recursive, const LocatedVisitor& visit) const {
+  return client_.ListFiles(path, recursive, Located(visit, {}));
 }
 Status FileSystem::SetTimes(std::string_view path, int64_t mtime_ms, int64_t atime_ms) const {
   return client_.SetTimes(path, mtime_ms, atime_ms);
@@ -65,9 +126,27 @@ Status FileSystem::GetContentSummary(std::string_view path, ContentSummary& summ
 
 // Reuse the attributes already returned in each native listing page.
 // Preserve the native visitor validation and cancellation status.
-static Client::Visitor Forward(const FileSystem::Visitor& visit) {
+static Client::Visitor Forward(const FileSystem::Visitor& visit, const PathFilter& filter = {}) {
   if (!visit) return {};
-  return [&visit](std::string_view path, const FileInfo& row) { return visit(Attributes(std::string(path), row)); };
+  return [&visit, &filter](std::string_view path, const FileInfo& row) {
+    if (filter && !filter(path)) return Status{};
+    return visit(Attributes(std::string(path), row));
+  };
+}
+Status FileSystem::ListStatus(std::string_view path, const PathFilter& filter, const Visitor& visit) const {
+  return client_.ListStatus(path, Forward(visit, filter));
+}
+Status FileSystem::ListStatus(std::span<const std::string_view> paths, const PathFilter& filter,
+                              const Visitor& visit) const {
+  if (!visit) return {KYTESTORE_INVALID_ARGUMENT, {}};
+  for (auto path : paths) {
+    auto s = ListStatus(path, filter, visit);
+    if (!s.ok()) return s;
+  }
+  return {};
+}
+Status FileSystem::GlobStatus(std::string_view pattern, const PathFilter& filter, const Visitor& visit) const {
+  return client_.GlobStatus(pattern, Forward(visit, filter));
 }
 Status FileSystem::ListStatus(std::string_view path, const Visitor& visit) const {
   return client_.ListStatus(path, Forward(visit));
@@ -79,8 +158,12 @@ Status FileSystem::ListFiles(std::string_view path, bool recursive, const Visito
   return client_.ListFiles(path, recursive, Forward(visit));
 }
 Status FileSystem::CreateNewFile(std::string_view path) const {
-  Entry entry;
-  return client_.CreateFile(path, entry);
+  bool created;
+  auto s = client_.CreateEmptyFile(path, created);
+  return s.ok() && !created ? Status{KYTESTORE_ALREADY_EXISTS, {}} : s;
+}
+Status FileSystem::CreateNewFile(std::string_view path, bool& created) const {
+  return client_.CreateEmptyFile(path, created);
 }
 Status FileSystem::RecoverLease(std::string_view path, bool& recovered) const {
   return client_.RecoverLease(path, recovered);
@@ -89,11 +172,18 @@ Status FileSystem::IsFileClosed(std::string_view path, bool& closed) const {
   return client_.IsFileClosed(path, closed);
 }
 Status FileSystem::Truncate(std::string_view path, uint64_t length) const { return client_.Shrink(path, length); }
-Status FileSystem::Open(std::string_view path, InputStream& stream) const {
-  return stream.Bind(client_, path, Stream::Mode::Read);
+Status FileSystem::Open(std::string_view path, InputStream& stream) const { return Open(path, kMaxRangeBytes, stream); }
+Status FileSystem::Open(std::string_view path, uint32_t buffer_bytes, InputStream& stream) const {
+  if (!buffer_bytes) return {KYTESTORE_INVALID_ARGUMENT, {}};
+  auto s = stream.Bind(client_, path, Stream::Mode::Read);
+  if (s.ok()) stream.buffer_bytes_ = buffer_bytes;
+  return s;
 }
 Status FileSystem::Create(std::string_view path, OutputStream& stream) const { return Create(path, false, stream); }
 Status FileSystem::Create(std::string_view path, bool overwrite, OutputStream& stream) const {
+  return stream.Bind(client_, path, overwrite ? Stream::Mode::Replace : Stream::Mode::Create, true);
+}
+Status FileSystem::CreateNonRecursive(std::string_view path, bool overwrite, OutputStream& stream) const {
   return stream.Bind(client_, path, overwrite ? Stream::Mode::Replace : Stream::Mode::Create);
 }
 Status FileSystem::Append(std::string_view path, OutputStream& stream) const {

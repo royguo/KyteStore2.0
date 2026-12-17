@@ -31,6 +31,27 @@ Status Client::ResolvePath(std::string_view path, std::string& out) const {
   out.assign(path);
   return {};
 }
+Status Client::ResolveExistingPath(std::string_view path, std::string& out) const {
+  std::string absolute;
+  auto s = ResolvePath(path, absolute);
+  if (!s.ok()) return s;
+  FileInfo info;
+  s = Stat(absolute, info);
+  if (s.ok()) out = std::move(absolute);
+  return s;
+}
+Status Client::HasPathCapability(std::string_view path, std::string_view capability, bool& supported) const {
+  if (capability.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string absolute;
+  auto s = ResolvePath(path, absolute);
+  if (!s.ok()) return s;
+  std::string key(capability);
+  for (char& c : key)
+    if ('A' <= c && c <= 'Z') c += 'a' - 'A';
+  supported = key == "fs.capability.paths.append" || key == "fs.capability.paths.truncate" ||
+              key == "fs.capability.lease.recoverable" || key == "fs.capability.virtual.block.locations";
+  return {};
+}
 Status Client::MakeQualified(std::string_view path, std::string& out) const {
   std::string absolute;
   auto s = ResolvePath(path, absolute);

@@ -43,7 +43,7 @@ struct WriterLeaseInfo {
   WriterLeaseId lease_id;     // Conditional recovery target, also bound for closed files.
 };
 
-enum class SeekWhence { kSet, kCurrent, kEnd, kData, kHole };
+enum class SeekWhence { kSet, kCurrent, kEnd, kData, kHole, kWithinFile };
 
 // Status flags of one open file description. Creation and truncation
 // are one-shot operations and never appear in these flags.

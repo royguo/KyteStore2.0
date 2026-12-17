@@ -39,7 +39,7 @@ Status Service::Finish(NamespaceEdit& m) {
   m.state = Decision::Idle;
   return Save(m);
 }
-Status Service::Coordinate(const Request* edit, Inode expected) {
+Status Service::Coordinate(const Request* edit, Inode expected, uint32_t admission) {
   if (shard_) return Error(KYTESTORE_INVALID_ARGUMENT);
   std::unique_lock guard(moves_, std::try_to_lock);
   if (!guard) return Error(KYTESTORE_BUSY);
@@ -87,7 +87,7 @@ Status Service::Coordinate(const Request* edit, Inode expected) {
   if (!s.ok()) return s;
   for (auto owner : m.Participants(count_)) {
     Reply reply;
-    s = Exchange(owner, Command(Phase::Prepare, m.Encode()), reply);
+    s = Exchange(owner, Command(Phase::Prepare, m.Encode(), admission), reply);
     if (!s.ok()) break;
   }
   // Only this coordinator changes a directory's parent. Prepared destination

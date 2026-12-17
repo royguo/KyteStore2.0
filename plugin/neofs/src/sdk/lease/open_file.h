@@ -8,6 +8,27 @@
 #include "sdk/rpc/inode_client.h"
 
 namespace neofs::sdk {
+namespace internal {
+// Publish once, including at short EOF. A failed fragment leaves the caller's
+// buffer and sequential cursor unchanged. Never reserve an untrusted EOF hint.
+template <typename Read>
+Status ReadStream(uint64_t start, uint32_t length, std::string& out, uint32_t limit, Read read) {
+  if (!limit) return Error(KYTESTORE_INVALID_ARGUMENT);
+  limit = std::min(limit, kMaxRangeBytes);
+  if (length <= limit) return read(start, length, out);
+  if (start > uint64_t(INT64_MAX) - length) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string result, part;
+  while (result.size() < length) {
+    const auto n = std::min<uint32_t>(length - result.size(), limit);
+    auto s = read(start + result.size(), n, part);
+    if (!s.ok()) return s;
+    result.append(part);
+    if (part.size() < n) break;
+  }
+  out = std::move(result);
+  return {};
+}
+}  // namespace internal
 // One State per descriptor. Copies of FileHandle alias the same descriptor.
 // Dup allocates another State referencing the same open file description.
 struct FileHandle::State {
@@ -50,22 +71,32 @@ struct FileHandle::State {
     }
   }
 
-  Status Read(const internal::InodeClient& ops, uint32_t length, std::string& out) {
+  Status Read(const internal::InodeClient& ops, uint32_t length, std::string& out, uint32_t limit) {
     std::lock_guard lock(file->mutex);
     if (closed) return Error(KYTESTORE_CLOSED);
-    auto s = ops.PRead(file->key, file->position, length, out);
+    auto s = internal::ReadStream(file->position, length, out, limit, [&](uint64_t pos, uint32_t n, std::string& part) {
+      return ops.PRead(file->key, pos, n, part);
+    });
     if (s.ok()) file->position += out.size();
     return s;
   }
-  Status Write(const internal::InodeClient& ops, std::string_view bytes) {
+  Status Write(const internal::InodeClient& ops, std::string_view bytes, size_t& confirmed) {
     std::lock_guard lock(file->mutex);
     if (closed) return Error(KYTESTORE_CLOSED);
     // The owner assigns an append's offset. Never guess a new position
     // when the reply is lost, even if another duplicate is still live.
-    auto start = file->position;
-    auto s = file->append ? ops.Append(file->key, bytes, start) : ops.PWrite(file->key, start, bytes);
-    if (s.ok() && !bytes.empty()) file->position = start + bytes.size();
-    return s;
+    if (bytes.size() > uint64_t(INT64_MAX) || (!file->append && file->position > INT64_MAX - bytes.size()))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    do {
+      auto start = file->position;
+      auto part = bytes.substr(0, kMaxRangeBytes);
+      auto s = file->append ? ops.Append(file->key, part, start) : ops.PWrite(file->key, start, part);
+      if (!s.ok()) return s;
+      if (!part.empty()) file->position = start + part.size();
+      confirmed += part.size();
+      bytes.remove_prefix(part.size());
+    } while (!bytes.empty());
+    return {};
   }
   Status Seek(const internal::InodeClient& ops, int64_t displacement, SeekWhence whence, uint64_t& out) {
     std::lock_guard lock(file->mutex);
@@ -74,6 +105,15 @@ struct FileHandle::State {
     switch (whence) {
       case SeekWhence::kSet:
         break;
+      case SeekWhence::kWithinFile: {
+        if (displacement < 0) return Error(KYTESTORE_INVALID_ARGUMENT);
+        if (!displacement) break;
+        FileInfo info;
+        auto s = ops.FStat(file->key, info);
+        if (!s.ok()) return s;
+        if (static_cast<uint64_t>(displacement) > info.size) return Error(KYTESTORE_READ_PAST_END);
+        break;
+      }
       case SeekWhence::kCurrent:
         base = file->position;
         break;

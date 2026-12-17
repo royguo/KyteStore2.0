@@ -6,9 +6,11 @@ namespace neofs::sdk::hdfs {
 class OutputStream final : public Stream {
  public:
   OutputStream() = default;
-  // One native sequential write, up to kMaxRangeBytes. A lost response
+  bool HasCapability(std::string_view name) const;
+  // Confirmed excludes an uncertain final fragment. A lost response
   // can mean OUTCOME_UNKNOWN. Do not replay a write without reconciliation.
   Status Write(std::string_view data);
+  Status Write(std::string_view data, size_t& confirmed);
   // Native writes already publish both data and metadata. Both barriers
   // verify the lease and order after completed writes on this descriptor.
   Status HFlush() const;

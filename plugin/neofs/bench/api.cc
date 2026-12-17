@@ -151,6 +151,28 @@ void Workload::Paths(const std::string& prefix) {
     Verify(s.IsDirectory(dirs[i], directory), "directory type");
     Require(directory, "directory");
   });
+  Phase("ResolveExistingPath", n, [&](Client& s, size_t i) {
+    std::string absolute;
+    Verify(s.ResolveExistingPath(paths[i], absolute), "resolve existing");
+  });
+  Phase("HasPathCapability", local, [&](Client& s, size_t) {
+    bool supported;
+    Verify(s.HasPathCapability("/", "fs.capability.paths.append", supported), "feature probe");
+    Require(supported, "append");
+  });
+  Phase("ListStatusIterator", n, [&](Client& s, size_t i) {
+    StatusIterator it;
+    Verify(s.ListStatusIterator(dirs[i], it), "paged listing");
+    std::string path;
+    std::optional<FileInfo> info;
+    Verify(it.Next(path, info), "first entry");
+    Require(info.has_value(), "nonempty directory");
+  });
+  Phase("CreateEmptyFile", n, [&](Client& s, size_t i) {
+    bool created;
+    Verify(s.CreateEmptyFile(paths[i], created), "existing empty create");
+    Require(!created, "existing name");
+  });
   Phase("GetFileBlocks", n, [&](Client& s, size_t i) {
     BlockList blocks;
     Verify(s.GetFileBlocks(paths[i], 0, UINT64_MAX, blocks), "logical blocks");
@@ -161,6 +183,15 @@ void Workload::Paths(const std::string& prefix) {
   Phase("CreateOrReplace", n,
         [&](Client& s, size_t i) { Verify(s.CreateOrReplace(paths[i], temporary[i]), "replace existing file"); });
   for (const auto& handle : temporary) Verify(clients_.front()->CloseFile(handle), "close replacement");
+  Phase("CreateStream", n, [&](Client& s, size_t i) {
+    Verify(s.CreateStream(paths[i], temporary[i], true, true), "exclusive replacement");
+  });
+  Phase("Write.confirmed", n, [&](Client& s, size_t i) {
+    size_t bytes;
+    Verify(s.Write(temporary[i], {}, bytes), "confirmed empty write");
+    Require(!bytes, "empty write");
+  });
+  for (const auto& handle : temporary) Verify(clients_.front()->CloseFile(handle), "close stream");
   std::vector<WriterLeaseInfo> leases(n);
   auto open_exclusive = [&] {
     for (size_t i = 0; i < n; ++i)
@@ -406,6 +437,16 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     std::string data;
     Verify(s.Read(handles[i], expected.size() + 1, data), "sequential read");
     Require(data == expected, "sequential bytes");
+  });
+  Phase("ReadStream", count_, [&](Client& s, size_t i) {
+    std::string bytes;
+    Verify(s.ReadStream(handles[i], kMaxRangeBytes + 1, bytes), "stream EOF");
+    Require(bytes.empty(), "expected EOF");
+  });
+  Phase("PReadStream", count_, [&](Client& s, size_t i) {
+    std::string bytes;
+    Verify(s.PReadStream(handles[i], 0, kMaxRangeBytes + 1, bytes), "positioned stream");
+    Require(bytes == expected, "stream payload");
   });
   Phase("Tell", count_, [&](Client& s, size_t i) {
     uint64_t pos;
