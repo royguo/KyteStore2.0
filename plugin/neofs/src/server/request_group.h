@@ -9,7 +9,7 @@
 namespace neofs {
 // Coalesce only a contiguous, homogeneous run. Never reorder jobs or span a different
 // parent. Each caller retains its own wire limit, even when reading across adjacent batches.
-inline size_t CompatiblePrefix(std::span<Job*> jobs) {
+inline size_t CompatiblePrefix(std::span<Job*> jobs, uint32_t read_group_items = kDefaultReadGroupItems) {
   const auto& first = jobs.front()->request;
   if (first.op == Op::PRead || first.op == Op::ReadRanges) {
     size_t bytes = 0, count = 0, items = 0;
@@ -31,8 +31,8 @@ inline size_t CompatiblePrefix(std::span<Job*> jobs) {
   if (first.op != Op::Read && first.op != Op::Lookup && first.op != Op::Create && first.op != Op::Write &&
       first.op != Op::Unlink && !IsRename(first.op))
     return 1;
-  const size_t limit = Mutates(first.op) ? kMaxBatch : Directory::kMaxReadItems;
-  // A wide lookup or ingest runs alone. It cannot absorb another queued request
+  const size_t limit = Mutates(first.op) ? kMaxBatch : Directory::GroupLimit(first.op, read_group_items);
+  // A wide request runs alone. It cannot absorb another queued request
   // or become part of a smaller prefix immediately ahead of it.
   if (first.batch.size() > limit) return 1;
   size_t items = 0, count = 0, payload = 0;

@@ -23,6 +23,14 @@ static void Plans() {
     CHECK(sdk.Open(bad).code == KYTESTORE_INVALID_ARGUMENT);
     CHECK(!sdk.GetClientStats().peer_rpcs);
   }
+  for (auto count : {0u, kMaxReadRpcItems + 1}) {
+    Sdk sdk;
+    Options bad;
+    bad.coordinator_endpoints = "127.0.0.1:1";
+    bad.max_reads_per_rpc = count;
+    CHECK(sdk.Open(bad).code == KYTESTORE_INVALID_ARGUMENT);
+    CHECK(!sdk.GetClientStats().peer_rpcs);
+  }
   Resources r;
   ResourceLimits host{8, 4ull << 30};
   OK(SizeResources(o, host, false, r));

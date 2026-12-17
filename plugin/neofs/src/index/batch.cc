@@ -6,9 +6,8 @@ Status Directory::ReadGroup(std::span<const Request* const> requests, Reply& rep
   if (requests.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
   const auto& first = *requests.front();
   if (first.op != Op::Read && first.op != Op::Lookup && first.op != Op::PRead) return Error(KYTESTORE_INVALID_ARGUMENT);
-  // One metadata-only RPC can be wider than the FIFO coalescing budget. Never expand a group of
-  // independent callers to that width. Journal::Visit still limits each physical gather separately.
-  const size_t limit = requests.size() == 1 ? BatchLimit(first.op) : kMaxReadItems;
+  // One valid RPC may exceed the queue's grouping target. Only limit combinations of callers here.
+  const size_t limit = requests.size() == 1 ? BatchLimit(first.op) : GroupLimit(first.op, config_.read_group_items);
   size_t count = 0;
   for (const auto* r : requests) {
     auto valid = Validate(*r, config_.shard, config_.options.shard_count);

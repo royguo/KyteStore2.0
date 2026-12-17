@@ -33,6 +33,12 @@ class Test {
       : shards_(shards), bytes_(bytes), ids_(count) {
     Options options;
     options.shard_count = shards;
+    if (auto* limit = std::getenv("NEOFS_BENCH_READ_RPC_ITEMS")) {
+      std::string_view value(limit);
+      auto end = limit + value.size();
+      auto parsed = std::from_chars(limit, end, options.max_reads_per_rpc);
+      Require(parsed.ec == std::errc{} && parsed.ptr == end, "read RPC limit");
+    }
     options.coordinator_endpoints = std::move(endpoint);
     Check(client_.Open(options), "open");
   }
@@ -221,7 +227,7 @@ class Test {
     return value;
   }
   Stats Snapshot() {
-    create_rpcs_ = client_.GetClientStats().create_rpcs;
+    client_stats_ = client_.GetClientStats();
     Stats total;
     for (unsigned i = 0; i < shards_; ++i) {
       Stats s;
@@ -254,11 +260,11 @@ class Test {
   }
   void Report(const char* phase, size_t count, const Stats& before, Clock::time_point start) {
     auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
-    const auto previous = create_rpcs_;
+    const auto previous = client_stats_;
     auto b = Snapshot();
     std::printf(
         "{\"phase\":\"%s\",\"seconds\":%.6f,\"operations\":%zu,\"entries_s\":%.1f,\"ranges\":%lu,\"gap_bytes\":%lu,"
-        "\"read_calls\":%lu,"
+        "\"read_calls\":%lu,\"read_rpcs\":%lu,"
         "\"page_reads\":%lu,\"page_hits\":%lu,\"syncs\":%lu,\"pages\":%lu,\"segments\":%lu,\"live\":%lu,\"storage\":%"
         "lu,"
         "\"recovery_us\":%lu,\"collections\":%lu,\"appended\":%lu,\"gc_bytes\":%lu,\"relocated\":%lu,\"replay\":%lu,"
@@ -266,11 +272,12 @@ class Test {
         "\"checkpoint\":%lu,\"deltas\":%lu,\"create_rpcs\":%lu,\"file_bytes\":%u,\"append_us\":%lu,\"sync_us\":%lu%s}"
         "\n",
         phase, elapsed, count, count / elapsed, b.read_ranges - before.read_ranges, b.gap_bytes - before.gap_bytes,
-        b.read_calls - before.read_calls, b.page_reads - before.page_reads, b.page_hits - before.page_hits,
-        b.syncs - before.syncs, b.pages, b.segments, b.live_bytes, b.storage_bytes, b.recovery_us, b.collections,
-        b.appended_bytes - before.appended_bytes, b.copied_bytes - before.copied_bytes, b.relocated_bytes,
-        b.replay_bytes, b.recovery_page_bytes, b.relocation_read_bytes, b.checkpoint_bytes,
-        b.delta_records - before.delta_records, create_rpcs_ - previous, bytes_, b.append_us - before.append_us,
+        b.read_calls - before.read_calls, client_stats_.read_rpcs - previous.read_rpcs,
+        b.page_reads - before.page_reads, b.page_hits - before.page_hits, b.syncs - before.syncs, b.pages, b.segments,
+        b.live_bytes, b.storage_bytes, b.recovery_us, b.collections, b.appended_bytes - before.appended_bytes,
+        b.copied_bytes - before.copied_bytes, b.relocated_bytes, b.replay_bytes, b.recovery_page_bytes,
+        b.relocation_read_bytes, b.checkpoint_bytes, b.delta_records - before.delta_records,
+        client_stats_.create_rpcs - previous.create_rpcs, bytes_, b.append_us - before.append_us,
         b.sync_us - before.sync_us, bench::DataFields(b, before).c_str());
     std::fflush(stdout);
     bench::Boundary(false);
@@ -278,7 +285,7 @@ class Test {
   Sdk client_;                    // Native SDK using the public package, shared across concurrent callers.
   uint16_t shards_;               // Number of distinct owners.
   unsigned bytes_;                // Payload bytes per file, independent of the name order.
-  uint64_t create_rpcs_ = 0;      // Cumulative SDK sends at the last phase boundary.
+  ClientStats client_stats_;      // Cumulative SDK sends at the last phase boundary.
   DirectoryHandle dir_;           // Ordinary or explicitly striped test directory.
   std::vector<Inode> ids_;        // Index by numeric filename suffix, populated independently of enumeration.
   std::vector<uint16_t> owners_;  // Actual participants for this directory, in cursor order.

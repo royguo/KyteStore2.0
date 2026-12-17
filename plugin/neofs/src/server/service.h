@@ -17,7 +17,8 @@ class Service {
         config_(c),
         directory_(std::make_unique<FileSystem>(c, backend)),
         // A small experimental segment may have insufficient room for a second batch.
-        policy_(c.commit_wait_us, c.capacity < 2 * kStripeBytes ? kMaxBatch : c.commit_items, c.commit_bytes) {}
+        policy_(c.commit_wait_us, c.capacity < 2 * kStripeBytes ? kMaxBatch : c.commit_items, c.commit_bytes,
+                c.read_group_items) {}
   using ConfirmRemote = std::function<Status(Inode)>;
   using SendCommand = std::function<Status(uint16_t, const Request&, Reply&)>;
   Status Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchange = {});

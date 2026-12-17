@@ -18,9 +18,11 @@ class Directory {
   void Remember(Inode id) { parents_.Remember(id); }
   // The service verifies both remote anchors before enqueueing a request.
   void Attach(const Request& r) { parents_.Attach(r.parent, r.destination); }
-  // The sequencer may share a gather across two full read batches, at most 512 KiB of
-  // file data. Keep each original request intact for validation and independent retry.
+  // Only whole-file reads have a tunable group size. Lookup and range gathers keep their own bounds.
   static constexpr size_t kMaxReadItems = 2 * kMaxBatch;
+  static constexpr size_t GroupLimit(Op op, uint32_t read_group_items) {
+    return op == Op::Read ? read_group_items : kMaxReadItems;
+  }
   Status ReadGroup(std::span<const Request* const> requests, Reply& reply);
   Status Commit(uint32_t mutations) { return journal_.Commit(mutations); }
   CacheUsage Usage() const { return journal_.Usage(); }

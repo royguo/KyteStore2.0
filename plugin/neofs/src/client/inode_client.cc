@@ -46,7 +46,11 @@ class InodeClient::Impl {
     Reply out;
     return Send(0, Op::Move, false, EncodeRequest({Op::Move, kRoot, "", 0, EncodeRequest(r)}), out);
   }
-  size_t RpcItems(Op op) const { return op == Op::Lookup ? options.max_lookups_per_rpc : kMaxBatch; }
+  size_t RpcItems(Op op) const {
+    if (op == Op::Lookup) return options.max_lookups_per_rpc;
+    if (op == Op::Read) return options.max_reads_per_rpc;
+    return kMaxBatch;
+  }
   Status Resolve(uint16_t shard, const Request& req, Reply& result) const {
     // Only a moved regular file requires another owner. A listing may have
     // many foreign files, so gather by inode home and preserve caller slots.
@@ -314,7 +318,7 @@ InodeClient::InodeClient() = default;
 InodeClient::~InodeClient() = default;
 Status InodeClient::Open(const Options& o) {
   if (impl_ || !o.namespace_id || !o.ipv4 || o.coordinator_endpoints.empty() || !o.max_lookups_per_rpc ||
-      o.max_lookups_per_rpc > kMaxLookupRpcItems)
+      o.max_lookups_per_rpc > kMaxLookupRpcItems || !o.max_reads_per_rpc || o.max_reads_per_rpc > kMaxReadRpcItems)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   Resources r;
   auto size = SizeResources(o, AvailableResources(), false, r);

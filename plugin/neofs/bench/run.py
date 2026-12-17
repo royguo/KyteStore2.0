@@ -42,6 +42,9 @@ def run(args, work):
         env.pop("NEOFS_BENCH_READ_BATCH", None)
         env.pop("NEOFS_BENCH_READ_HASH", None)
         env.pop("NEOFS_BENCH_LOOKUP_RPC_ITEMS", None)
+        env.pop("NEOFS_BENCH_READ_RPC_ITEMS", None)
+        if args.read_rpc_items is not None:
+            env["NEOFS_BENCH_READ_RPC_ITEMS"] = str(args.read_rpc_items)
         if args.read_batch:
             env["NEOFS_BENCH_READ_BATCH"] = str(args.read_batch)
             if args.read_order == "hash":
@@ -179,6 +182,8 @@ def parse_args(argv=None):
     parser.add_argument("--scale", choices=("input", "hash", "ingest"), help="single-directory ingest and external ID verification")
     parser.add_argument("--read-order", choices=("input", "hash"), default="input",
                         help="group shuffled StatMany and ReadFiles requests or scale verification reads")
+    parser.add_argument("--read-rpc-items", type=int,
+                        help="maximum files per ReadFiles RPC with --scale or --read-batch, 1..256")
     parser.add_argument("--lookup-rpc-items", type=int,
                         help="maximum names in one owner-local StatMany request with --read-batch, 1..256")
     parser.add_argument("--stripes", type=int, help="directory width for --scale, defaults to all formatted shards")
@@ -246,6 +251,8 @@ def parse_args(argv=None):
         parser.error("use --range-batch with --streams and choose 1..64")
     if args.read_order != "input" and not (args.scale or args.read_batch):
         parser.error("--read-order requires --scale or --read-batch")
+    if args.read_rpc_items is not None and (not (args.scale or args.read_batch) or not 1 <= args.read_rpc_items <= 256):
+        parser.error("use --read-rpc-items with --scale or --read-batch and choose 1..256")
     if args.lookup_rpc_items is not None and (not args.read_batch or not 1 <= args.lookup_rpc_items <= 256):
         parser.error("use --lookup-rpc-items with --read-batch and choose 1..256")
     if args.stripes is not None and (not args.scale or not 1 <= args.stripes <= args.shards):

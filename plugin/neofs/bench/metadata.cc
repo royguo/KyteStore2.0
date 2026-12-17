@@ -291,6 +291,8 @@ int main(int argc, char** argv) {
   auto passes = Number(argv[7], 1, 100);
   auto rounds = Number(argv[8], 1, 100000);
   if (argc >= 11) options.batch_parallelism = Number(argv[10], 1, 16);
+  if (auto* limit = std::getenv("NEOFS_BENCH_READ_RPC_ITEMS"))
+    options.max_reads_per_rpc = Number(limit, 1, neofs::kMaxReadRpcItems);
   if (auto* limit = std::getenv("NEOFS_BENCH_LOOKUP_RPC_ITEMS"))
     options.max_lookups_per_rpc = Number(limit, 1, neofs::kMaxLookupRpcItems);
   auto batch = argc >= 10 ? Number(argv[9], 1, neofs::kMaxBatch) : 1;

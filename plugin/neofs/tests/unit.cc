@@ -890,7 +890,8 @@ static void FullQueuedReads() {
   auto id = Run(db, {Op::Create, kRoot, "file", 0, payload}).entries.front().inode;
   Job first, second, third;
   first.request.op = second.request.op = third.request.op = Op::Read;
-  first.request.batch.resize(kMaxBatch, FileInput{"file"});
+  constexpr size_t files = kDefaultReadGroupItems / 2;
+  first.request.batch.resize(files, FileInput{"file"});
   second.request.batch = first.request.batch;
   second.request.batch[0].name = "absent";
   third.request.name = "file";
@@ -910,9 +911,9 @@ static void FullQueuedReads() {
   CHECK(!mutations && disk.faults.reads == 2);
   for (auto* job : {&first, &second}) {
     Reply decoded;
-    OK(DecodeReply(EncodeReply(job->reply, job->code), decoded));
-    CHECK(decoded.results.size() == kMaxBatch);
-    for (size_t i = 0; i < kMaxBatch; ++i) {
+    OK(DecodeReply(EncodeReply(job->reply, job->code), decoded, BatchLimit(Op::Read)));
+    CHECK(decoded.results.size() == files);
+    for (size_t i = 0; i < files; ++i) {
       const auto& value = decoded.results[i];
       if (job == &second && i == 0)
         CHECK(value.status.code == KYTESTORE_NOT_FOUND && value.data.empty());
@@ -922,6 +923,9 @@ static void FullQueuedReads() {
               job->request.batch[i].name == "file");
     }
   }
+  first.request.batch.resize(kMaxReadRpcItems, {"file"});
+  OK(db.Apply(first.request, unused));
+  CHECK(unused.results.size() == kMaxReadRpcItems);
   first.request.batch.push_back({"file"});
   CHECK(db.Apply(first.request, unused).code == KYTESTORE_INVALID_ARGUMENT);
   Request decoded;

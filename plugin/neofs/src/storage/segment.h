@@ -12,6 +12,8 @@ inline constexpr uint32_t kMaxSegments = 64;
 inline constexpr uint32_t kMaxInlinedFileSize = 1024;                    // On-disk inode format limit in bytes.
 inline constexpr uint32_t kDefaultCommitItems = 2 * kMaxIngestRpcFiles;  // Two full queued create requests.
 inline constexpr uint32_t kMaxCommitItems = 4 * kMaxIngestRpcFiles;      // Also bounded by commit_bytes.
+inline constexpr uint32_t kDefaultReadGroupItems = kMaxReadRpcItems;     // Up to 1 MiB of whole-file results.
+inline constexpr uint32_t kMaxReadGroupItems = 2 * kMaxReadRpcItems;     // Two full replies, never one larger frame.
 struct Config {
   Options options{.coordinator_endpoints = {}, .shard_count = 1};  // Filesystem identity and membership scope.
   uint16_t shard = 0;                                              // Single immutable partition served by this process.
@@ -20,11 +22,12 @@ struct Config {
       kDefaultRpcMergeFileSizeUpperLimit;  // Per-file RPC merge limit in bytes, persisted at mkfs.
   uint32_t cache_pages = 1024;             // Cache budget in 8 KiB page units. Zero disables all read caching.
   uint32_t commit_wait_us = 250;           // Maximum delay to gather overlapping single writes, zero disables waiting.
-  uint32_t commit_bytes = kMaxIngestRpcBytes;   // Maximum payload for coalescing multiple queued writes.
-  uint32_t commit_items = kDefaultCommitItems;  // Queued batch creates. Other operations apply lower limits.
-  uint32_t lease_ms = 15000;                    // MS ownership lifetime in milliseconds.
-  uint32_t read_window = kMaxBatch;             // Page slots or coalesced content ranges per gather, 1..64.
-  uint32_t read_parallelism = 1;                // Independent segments gathered concurrently. Set at owner startup.
+  uint32_t commit_bytes = kMaxIngestRpcBytes;          // Maximum payload for coalescing multiple queued writes.
+  uint32_t commit_items = kDefaultCommitItems;         // Queued batch creates. Other operations apply lower limits.
+  uint32_t lease_ms = 15000;                           // MS ownership lifetime in milliseconds.
+  uint32_t read_window = kMaxBatch;                    // Page slots or coalesced content ranges per gather, 1..64.
+  uint32_t read_group_items = kDefaultReadGroupItems;  // Whole files across queued name reads, 1..512.
+  uint32_t read_parallelism = 1;  // Independent segments gathered concurrently. Set at owner startup.
   // Largest file in bytes to inline on write. Zero disables nonempty inline data.
   uint32_t inlined_filesize_upper_limit = kMaxInlinedFileSize;
   uint32_t gc_ms = 1000;        // Delay between background maintenance ticks. Zero disables periodic cleaning.

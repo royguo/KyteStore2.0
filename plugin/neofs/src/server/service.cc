@@ -110,7 +110,7 @@ void Service::Run(Job** jobs, size_t n) noexcept {
   try {
     if (!Healthy()) failure = KYTESTORE_UNAVAILABLE;
     for (size_t i = 0; i < n && !failure;) {
-      const auto count = CompatiblePrefix({jobs + i, n - i});
+      const auto count = CompatiblePrefix({jobs + i, n - i}, config_.read_group_items);
       if (count > 1) {
         auto s = ApplyGroup(*directory_, {jobs + i, count}, mutations);
         if (s.ok()) {

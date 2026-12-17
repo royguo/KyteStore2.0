@@ -594,7 +594,7 @@ static void Striped(client::InodeClient& a, const Options& options, std::string_
     std::vector<BatchResult> window;
     OK(b.ReadFiles(root.inode, wide, window, ReadOrder::kDirectoryHash));
     auto after = b.GetClientStats();
-    CHECK(after.read_rpcs - initial.read_rpcs == expected(kMaxBatch) &&
+    CHECK(after.read_rpcs - initial.read_rpcs == expected(options.max_reads_per_rpc) &&
           after.duplicates - initial.duplicates == wide.size() - 257);
     CHECK(window.size() == wide.size());
     for (unsigned i = 0; i < wide.size(); ++i) {
@@ -777,6 +777,7 @@ static void FixedWidth(const Options& options, client::InodeClient& a, std::stri
   client::InodeClient b;
   auto tuned = options;
   tuned.max_lookups_per_rpc = 127;  // Odd length exercises owner-local tails independently of ReadFiles.
+  tuned.max_reads_per_rpc = 191;
   OK(b.Open(tuned));
   Entry parent, dir;
   constexpr uint32_t kCount = 4096;
@@ -827,13 +828,24 @@ static void FixedWidth(const Options& options, client::InodeClient& a, std::stri
     OK(a.IngestFiles(dir.inode, Sources(inputs), results));
     for (auto& item : results) OK(item.status);
   }
-  OK(b.ReadFiles(dir.inode, names, results, ReadOrder::kDirectoryHash));
-  CHECK(results.size() == names.size());
-  for (size_t i = 0; i < names.size(); ++i) {
-    OK(results[i].status);
-    CHECK(results[i].data == inputs[i].data && results[i].entry.name == names[i]);
-    CHECK(static_cast<uint16_t>(results[i].entry.inode) == owners[DirectoryHash(names[i]) % kWidth]);
-  }
+  auto check_read = [&](ReadOrder order) {
+    const auto before = b.GetClientStats().read_rpcs;
+    OK(b.ReadFiles(dir.inode, names, results, order));
+    CHECK(results.size() == names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+      OK(results[i].status);
+      CHECK(results[i].data == inputs[i].data && results[i].entry.name == names[i]);
+      CHECK(static_cast<uint16_t>(results[i].entry.inode) == owners[DirectoryHash(names[i]) % kWidth]);
+    }
+    return b.GetClientStats().read_rpcs - before;
+  };
+  // First use after an owner change can retry before FIFO admission. Count exact frames on warm routes.
+  const auto initial = check_read(ReadOrder::kDirectoryHash);
+  const auto packed = check_read(ReadOrder::kInput);
+  size_t reads = 0;
+  for (auto n : counts) reads += (n + tuned.max_reads_per_rpc - 1) / tuned.max_reads_per_rpc;
+  std::fprintf(stderr, "ReadFiles first=%lu warm=%lu expected=%zu\n", initial, packed, reads);
+  CHECK(initial >= reads && packed == reads);
   std::vector<BatchResult> metadata;
   auto before_lookup = b.GetClientStats();
   OK(b.LookupMany(dir.inode, names, metadata, ReadOrder::kDirectoryHash));

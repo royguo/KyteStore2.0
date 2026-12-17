@@ -97,6 +97,8 @@ class Sdk {
   // Multiple requests can execute concurrently, without a cross-request snapshot. CreateFiles, WriteFiles
   // and UnlinkMany accept 1..kMaxBatch items. Results have input order. Always check individual statuses.
   // On a failed dispatch, other shards may succeed. Reconcile uncertain writes before retrying.
+  // Options::max_reads_per_rpc limits whole files per owner request. A single ReadFile sends its own RPC.
+  // Owners can combine already queued reads of either form under the same directory.
   // For a window created with IngestFiles, kDirectoryHash groups adjacent file extents together.
   Status ReadFiles(DirectoryRef parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
                    ReadOrder order = ReadOrder::kInput) const;

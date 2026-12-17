@@ -58,6 +58,7 @@ def exercise(core, build, work, shards, installed, limited=False):
         assert f"rpc_merge_filesize_upper_limit={expected}".encode() in ids[0]
         for flag in ("--rpc-merge-filesize-upper-limit=4095", "--rpc-merge-filesize-upper-limit=1048577",
                      "--inlined-filesize-upper-limit=1025", "--inlined_filesize_upper_limit=-1",
+                     "--read-group-items=0", "--read-group-items=513",
                      "--commit-bytes=262143", "--commit-bytes=4194305", "--commit-items=63", "--commit-items=1025"):
             result = subprocess.run([*base, flag], env=env, capture_output=True, timeout=10)
             assert result.returncode == 2, result
@@ -74,7 +75,9 @@ def exercise(core, build, work, shards, installed, limited=False):
             args = [server, "--coordinator=" + cluster.address,
                     f"--shard={shard}", "--lease-ms=4000", "--verify-on-open=on"]
             if shards == 2:
-                args += ["--inlined_filesize_upper_limit=512"]
+                args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512"]
+            if shards == 4:
+                args += ["--read-group-items=1" if restart else "--read-group-items=256"]
             if limited:
                 args += ["--cpus=2", "--memory-mib=1024"]
             if shards == 1:

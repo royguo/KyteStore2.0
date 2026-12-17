@@ -281,7 +281,7 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
   }
   r.data = d.String(kMaxRangeBytes);
   auto count = d.U16();
-  constexpr auto max_batch = std::max(BatchLimit(Op::Create), BatchLimit(Op::Lookup));
+  constexpr auto max_batch = std::max({BatchLimit(Op::Create), BatchLimit(Op::Lookup), BatchLimit(Op::Read)});
   if (count > std::min(max_batch, max_items) || (count && (status || n || !r.data.empty())))
     return Error(KYTESTORE_PROTOCOL_ERROR);
   r.results.reserve(count);
@@ -419,7 +419,7 @@ kytestore::PeerOptions PeerConfig(const Options& o, bool client, const Resources
   // enough channels to avoid a local BUSY triggering topology refreshes.
   p.max_per_peer = client ? resources.max_calls + resources.parallelism - 1 : 1;
   p.workers = resources.workers;
-  // Bound frame allocations. A maximal 64-file write or read reply fits with all names and headers.
+  // The wire limits include framing for a full create request and a full whole-file read reply.
   p.max_message_bytes = kMessageBytes;
   p.max_inbound = client ? 16 : std::max(64u, resources.workers * 8);
   p.max_outbound = std::clamp<uint32_t>(o.shard_count, std::max(32u, p.max_per_peer), 256);

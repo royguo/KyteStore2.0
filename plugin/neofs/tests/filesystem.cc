@@ -1,5 +1,6 @@
 #include "index/filesystem.h"
 
+#include <algorithm>
 #include <random>
 
 #include "memory.h"
@@ -79,6 +80,78 @@ static void MetadataOnlyLookup() {
       RequestFile(fs, {Op::Unlink, kRoot, name});
       RequestFile(fs, direct, KYTESTORE_NOT_FOUND);
       RequestFile(fs, {Op::Lookup, kRoot, name}, KYTESTORE_NOT_FOUND);
+    }
+  }
+}
+// Name-based point and batch requests share one physical gather when they meet in the owner FIFO.
+// Keep per-caller replies separate even for a duplicate, an absent name and a directory.
+static void GroupedWholeFiles() {
+  Config c;
+  c.cache_pages = 0;
+  c.read_group_items = kMaxReadGroupItems;
+  Memory disk;
+  FileSystem fs(c, disk);
+  OK(fs.Open());
+  Request create{Op::Create};
+  for (unsigned i = 0; i < kMaxReadRpcItems; ++i)
+    create.batch.push_back({std::to_string(i), std::string(kMaxFileBytes, static_cast<char>(i))});
+  auto made = RequestFile(fs, create);
+  for (const auto& row : made.results) OK(row.status);
+  RequestFile(fs, {Op::Mkdir, kRoot, "child"});
+
+  Job first, batch, missing, last, writer;
+  first.request = {Op::Read, kRoot, "0"};
+  batch.request = {Op::Read};
+  batch.request.batch = {{"1"}, {"child"}, {"0"}};
+  missing.request = {Op::Read, kRoot, "absent"};
+  last.request = {Op::Read, kRoot, "2"};
+  writer.request = {Op::Write, kRoot, "0", 0, "new"};
+  std::array<Job*, 6> jobs{&first, &batch, &missing, &last, &writer, &first};
+  std::deque<Job*> queue(jobs.begin(), jobs.end());
+  auto count = [&](uint32_t target, size_t expected) {
+    GroupPolicy group(250, kMaxBatch, kMaxIngestRpcBytes, target);
+    CHECK(!group.Wait(queue).count() && group.Count(queue) == expected);
+    CHECK(CompatiblePrefix(jobs, target) == expected);
+  };
+  count(1, 1);
+  count(3, 1);
+  count(4, 2);
+  count(6, 4);
+  count(kMaxReadGroupItems, 4);
+  uint32_t mutations = 0;
+  const auto before = fs.Counters().content_ranges;
+  OK(ApplyGroup(fs, std::span(jobs).first(4), mutations));
+  CHECK(!mutations && fs.Counters().content_ranges == before + 1);
+  CHECK(first.code == KYTESTORE_OK && first.reply.data == create.batch[0].data);
+  CHECK(last.code == KYTESTORE_OK && last.reply.data == create.batch[2].data);
+  CHECK(missing.code == KYTESTORE_NOT_FOUND && missing.reply.data.empty());
+  CHECK(batch.reply.results.size() == 3 && batch.reply.results[0].data == create.batch[1].data);
+  CHECK(batch.reply.results[1].status.code == KYTESTORE_INVALID_ARGUMENT && batch.reply.results[1].data.empty());
+  CHECK(batch.reply.results[2].data == first.reply.data);
+
+  // The queue may combine two full frames. A smaller target still admits a valid frame on its own.
+  Job left, right;
+  left.request.op = right.request.op = Op::Read;
+  for (const auto& file : create.batch) left.request.batch.push_back({file.name});
+  right.request.batch = left.request.batch;
+  std::reverse(right.request.batch.begin(), right.request.batch.end());
+  jobs = {&left, &right, &last, &writer, &first, &missing};
+  queue.assign(jobs.begin(), jobs.end());
+  count(1, 1);
+  count(kDefaultReadGroupItems, 1);
+  count(kMaxReadGroupItems, 2);
+  OK(ApplyGroup(fs, std::span(jobs).first(2), mutations));
+  for (auto* job : {&left, &right}) {
+    Reply decoded;
+    auto wire = EncodeReply(job->reply, job->code);
+    CHECK(wire.size() <= kMessageBytes);
+    OK(DecodeReply(wire, decoded, BatchLimit(Op::Read)));
+    CHECK(decoded.results.size() == kMaxReadRpcItems);
+    for (size_t i = 0; i < decoded.results.size(); ++i) {
+      const auto idx = job == &left ? i : kMaxReadRpcItems - 1 - i;
+      const auto& result = decoded.results[i];
+      OK(result.status);
+      CHECK(result.entry.inode == made.results[idx].entry.inode && result.data == create.batch[idx].data);
     }
   }
 }
@@ -1077,6 +1150,7 @@ int main() {
   neofs::test::Churn();
   neofs::test::Cleaning();
   neofs::test::GcFailure();
+  neofs::test::GroupedWholeFiles();
   neofs::test::HotDataReader();
   neofs::test::GroupedRanges();
   neofs::test::Ranges(1024);

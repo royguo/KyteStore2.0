@@ -154,7 +154,11 @@ plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --stripes 1 
 
 Add `--read-order hash` to compare `ReadOrder::kDirectoryHash` against the default input order during post-restart verification. The `verify-content-hash` phase submits the same 4,096-name windows and validates the same data. Compare `ranges`, `read_calls`, `cs.read.requests`, `cs.read.io_bytes` and wall time. Each invocation uses a fresh cluster.
 
-For a shorter run, use `--files 4096`.
+Compare `--read-rpc-items 64`, `128` and `256` with the same input order, import batch size and cache budget. This flag sets the SDK whole-file limit for `--scale` and `--read-batch`. In the scale verification rows, `read_rpcs` counts SDK read attempts, `read_calls` counts calls to Blob storage and `rpc.cs.read.requests` counts CS attempts with `--metrics`. The owner groups compatible queued reads separately. Use `--server-option=--read-group-items=1` for a control run without that grouping.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --threads 1 --files 4096 --bytes 4096 --batch 256 --read-order hash --read-rpc-items 128 --verify-windows 64 --reopen-cache-pages 128 --metrics
+```
 
 To compare both sequential and parallel walks after a directory has been reordered on storage, use
 

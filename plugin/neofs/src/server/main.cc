@@ -57,6 +57,9 @@ static bool Parse(int argc, char** argv, Config& c, bool mkfs, format::Overrides
       if (!Number(v, c.commit_wait_us) || c.commit_wait_us > 5000) return false;
     } else if (k == "--read-window") {
       if (!Number(v, c.read_window) || !c.read_window || c.read_window > kMaxBatch) return false;
+    } else if (k == "--read-group-items") {
+      if (mkfs || !Number(v, c.read_group_items) || !c.read_group_items || c.read_group_items > kMaxReadGroupItems)
+        return false;
     } else if (k == "--rpc-merge-filesize-upper-limit" || k == "--rpc_merge_filesize_upper_limit") {
       if (!Number(v, c.rpc_merge_filesize_upper_limit) ||
           !format::ValidRpcMergeFileSizeUpperLimit(c.rpc_merge_filesize_upper_limit))
@@ -138,10 +141,10 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested) {
                c.options.resources.cpu_cores, static_cast<unsigned long long>(c.options.resources.memory_bytes / kMiB));
   std::fprintf(stderr,
                "NeoFS resources cpus=%u managed_mib=%llu blob_mib=%llu cache_pages=%u peer_workers=%u "
-               "read_parallelism=%u read_window=%u\n",
+               "read_parallelism=%u read_window=%u read_group_items=%u\n",
                r.cores, static_cast<unsigned long long>(r.bytes / kMiB),
                static_cast<unsigned long long>(r.bytes / (4 * kMiB)), c.cache_pages, r.workers, c.read_parallelism,
-               c.read_window);
+               c.read_window, c.read_group_items);
   std::unique_ptr<kytestore::Sdk> client;
   kytestore::SdkOptions options;
   options.coordinator_endpoints = c.options.coordinator_endpoints;
@@ -231,7 +234,7 @@ int main(int argc, char** argv) {
   if (!neofs::Parse(argc, argv, config, mkfs, requested)) {
     std::fprintf(stderr,
                  "Usage: neofs_metaserver [mkfs] --coordinator=HOST:PORT [--namespace=1] [--ip=127.0.0.1] "
-                 "[--port=0] [--shards=1] [--shard=0] [--read-window=64] "
+                 "[--port=0] [--shards=1] [--shard=0] [--read-window=64] [--read-group-items=%u] "
                  "[--deltas=on] [--segments=8] "
                  "[--commit-wait-us=250] [--commit-items=%u] [--commit-bytes=4194304] [--pack-on-open=off] "
                  "[--segment-bytes=4294967296] "
@@ -239,7 +242,7 @@ int main(int argc, char** argv) {
                  "[--gc-ms=1000] [--verify-on-open=off] "
                  "[--cache-pages=1024] [--cpus=N] [--memory-mib=N] "
                  "[--lease-ms=15000]\n",
-                 neofs::kDefaultCommitItems);
+                 neofs::kDefaultReadGroupItems, neofs::kDefaultCommitItems);
     return argc == 2 && std::string_view(argv[1]) == "--help" ? 0 : 2;
   }
   std::signal(SIGINT, neofs::Stop);

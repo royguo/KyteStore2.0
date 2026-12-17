@@ -41,7 +41,8 @@ inline constexpr uint32_t kMaxRpcMergeFileSizeUpperLimit =
 inline constexpr uint32_t kMaxIngestRpcBytes = 4u << 20;  // Payload only, excludes routing and names.
 inline constexpr uint32_t kMaxIngestRpcFiles = 256;       // Also bounds a single transaction's directory edits.
 inline constexpr uint32_t kMaxList = 512;
-inline constexpr uint32_t kMaxBatch = 64;            // Per data read or ordinary mutation RPC.
+inline constexpr uint32_t kMaxBatch = 64;            // Per range read or ordinary mutation RPC.
+inline constexpr uint32_t kMaxReadRpcItems = 256;    // Whole files per owner RPC, up to 1 MiB of data.
 inline constexpr uint32_t kMaxLookupRpcItems = 256;  // Names or direct inode IDs per metadata-only lookup RPC.
 inline constexpr uint32_t kMaxRenameBatch = 65536;   // Name pairs per RenameMany call, split by the SDK.
 inline constexpr uint32_t kMaxReadBatch = 4096;      // Per client lookup or read window.
@@ -76,6 +77,7 @@ struct Options {
   uint16_t port = 0;                  // Local TCP peer port, zero lets the OS select it.
   ResourceLimits resources{};         // Per-instance sizing for helpers, queues and managed memory. No process changes.
   uint32_t max_lookups_per_rpc = kMaxLookupRpcItems;  // 1..256 per owner, including foreign inode lookups.
+  uint32_t max_reads_per_rpc = 128;  // 1..256 whole files per ReadFiles RPC, including redirected inode reads.
 };
 
 struct FilesystemInfo {

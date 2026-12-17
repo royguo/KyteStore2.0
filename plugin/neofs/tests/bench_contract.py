@@ -41,6 +41,16 @@ class ApiCoverageTest(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse_args(flags)
 
+    def test_read_rpc_items(self):
+        batch = ["--threads", "1", "--files", "4096", "--batch", "64", "--read-batch", "4096"]
+        for n in (1, 64, 128, 256):
+            for base in (batch, ["--scale", "ingest"]):
+                self.assertEqual(parse_args(base + ["--read-rpc-items", str(n)]).read_rpc_items, n)
+        for flags in (["--read-rpc-items", "64"], batch + ["--read-rpc-items", "0"],
+                      ["--scale", "ingest", "--read-rpc-items", "257"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(flags)
+
     def test_rename_windows(self):
         self.assertEqual(parse_args(["--batch-rename", "--batch", "32"]).rename_batch, 32)
         opts = parse_args(["--files", "65536", "--rename-batch", "65536"])

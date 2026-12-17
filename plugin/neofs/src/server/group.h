@@ -25,8 +25,9 @@ inline bool SameList(const Request& a, const Request& b) {
 // wait. A solo transaction disarms the timer after one miss. A queued read always ends a write group.
 class GroupPolicy {
  public:
-  explicit GroupPolicy(uint32_t wait_us, uint32_t commit_items = kMaxBatch, uint32_t commit_bytes = kMaxIngestRpcBytes)
-      : wait_(wait_us), commit_bytes_(commit_bytes), commit_items_(commit_items) {}
+  explicit GroupPolicy(uint32_t wait_us, uint32_t commit_items = kMaxBatch, uint32_t commit_bytes = kMaxIngestRpcBytes,
+                       uint32_t read_group_items = kDefaultReadGroupItems)
+      : wait_(wait_us), commit_bytes_(commit_bytes), commit_items_(commit_items), read_group_items_(read_group_items) {}
   std::chrono::microseconds Wait(const std::deque<Job*>& queue) const {
     if (queue.size() >= writers_) return {};
     for (auto* job : queue)
@@ -85,7 +86,7 @@ class GroupPolicy {
       items += std::max<size_t>(1, job->request.batch.size());
       size_t limit = kMaxBatch;
       if (reads || first.op == Op::ReadRanges)
-        limit = Directory::kMaxReadItems;
+        limit = Directory::GroupLimit(first.op, read_group_items_);
       else if (homogeneous)
         limit = creates ? commit_items_ : std::min<uint32_t>(commit_items_, 2 * kMaxBatch);
       if (items > limit) break;
@@ -112,6 +113,7 @@ class GroupPolicy {
   std::chrono::microseconds wait_;  // Maximum total gather time per leader.
   uint32_t commit_bytes_;           // Limit for coalescing already queued requests.
   uint32_t commit_items_;           // Upper bound on a homogeneous write group, independent of the RPC limit.
+  uint32_t read_group_items_;       // Target number of whole files across consecutive queued reads.
   size_t writers_ = 0;              // Last observed overlapping single writers, capped at kMaxJobs.
 };
 }  // namespace neofs

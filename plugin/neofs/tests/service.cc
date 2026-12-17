@@ -64,6 +64,15 @@ static void WideLookup() {
       else
         CHECK(item.status.ok() && item.entry.inode == made[i].entry.inode && item.entry.size == i);
     }
+    Request whole = *r;
+    whole.op = Op::Read;
+    auto contents = Call(service, whole);
+    CHECK(contents.results.size() == made.size());
+    for (size_t i = 0; i < made.size(); ++i) {
+      const auto& row = contents.results[i];
+      CHECK(row.status.code == result.results[i].status.code && row.entry.inode == result.results[i].entry.inode);
+      CHECK(row.data == (i == kMaxBatch ? "" : create.batch[i].data));
+    }
     Reply bad;
     CHECK(DecodeReply(EncodeReply(result, KYTESTORE_OK), bad, kMaxBatch).code == KYTESTORE_PROTOCOL_ERROR);
     // A late invalid item must be rejected before any page lookup.
@@ -76,7 +85,7 @@ static void WideLookup() {
     CHECK(Validate(*r, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
     CHECK(service.Handle(EncodeRequest(*r), reply).code == KYTESTORE_PROTOCOL_ERROR);
     r->op = Op::Read;
-    r->batch.resize(kMaxBatch + 1);
+    r->batch.resize(kMaxReadRpcItems + 1);
     CHECK(Validate(*r, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
     CHECK(service.Handle(EncodeRequest(*r), reply).code == KYTESTORE_PROTOCOL_ERROR);
     CHECK(reply.empty() && reads == disk.faults.reads);
