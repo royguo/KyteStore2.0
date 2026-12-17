@@ -7,7 +7,7 @@
 
 namespace neofs {
 // The sequencer owns local parent links and the current request. Peer workers
-// share only the bounded cache of immutable remote anchors under the service mutex.
+// share only the bounded cache of revocable remote confirmations under the service mutex.
 class Parents {
  public:
   explicit Parents(uint16_t shard, uint64_t bytes = 1u << 20) : shard_(shard), confirmed_(bytes) {}
@@ -16,6 +16,7 @@ class Parents {
   void Remember(Inode id) {
     if (Remote(id)) confirmed_.Put(id, true);
   }
+  void Forget(Inode id) { confirmed_.Erase(id); }
   // A positive entry may be evicted while a verified request is waiting in the FIFO.
   // Its source and destination remain valid for this group without pinning cache entries.
   void Attach(Inode source, Inode destination) {

@@ -13,7 +13,11 @@ Status Service::Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchang
   auto s = backend_.Acquire(owner);
   if (s.ok()) s = directory_->Open();
   if (s.ok() && !backend_.Live()) return Error(KYTESTORE_UNAVAILABLE);
-  if (s.ok()) reader_revision_ = directory_->Prefix();
+  if (s.ok()) {
+    reader_revision_ = directory_->Prefix();
+    if (!shard_)
+      for (size_t i = 0; i < kEditSlots; ++i) edits_[i].pending = directory_->PendingAtOpen(i);
+  }
   ready_ = s.ok();
   return s;
 }
@@ -22,29 +26,46 @@ void Service::Stop() {
   std::lock_guard lock(confirmation_);
   confirm_ = {};
 }
-Status Service::Confirm(Inode id) {
-  if (id == kRoot || !IsStriped(id) || static_cast<uint16_t>(id) == shard_) return {};
-  {
-    std::lock_guard lock(mutex_);
-    if (!directory_) return Error(KYTESTORE_UNAVAILABLE);
-    if (directory_->Confirmed(id)) return {};
-  }
-  // Never wait for another owner from inside a commit or while holding the queue lock.
-  // Competing first uses retry before dispatch, leaving workers free for reciprocal validations.
+// Hold the queue mutex from successful confirmation to enqueue. A cold RPC
+// releases it, leaving a revocable job visible until the response is checked.
+Status Service::Confirm(Inode id, Job& job, std::unique_lock<std::mutex>& lock) {
+  if (id == kRoot || !IsStriped(id) || static_cast<uint16_t>(id) == shard_ || directory_->Confirmed(id)) return {};
   std::unique_lock gate(confirmation_, std::try_to_lock);
   if (!gate || !confirm_ || !Healthy()) return Error(KYTESTORE_UNAVAILABLE);
-  // Another thread can finish the first lookup between our cache miss and the gate.
-  {
-    std::lock_guard lock(mutex_);
-    if (!directory_) return Error(KYTESTORE_UNAVAILABLE);
-    if (directory_->Confirmed(id)) return {};
+  checking_ = &job;
+  lock.unlock();
+  Status s;
+  try {
+    s = confirm_(id);
+  } catch (...) {
+    s = Error(KYTESTORE_INTERNAL);
   }
-  auto s = confirm_(id);
+  lock.lock();
+  checking_ = nullptr;
   if (!s.ok()) return s;
-  std::lock_guard lock(mutex_);
-  if (!directory_) return Error(KYTESTORE_UNAVAILABLE);
+  if (job.revoked || !directory_ || !Healthy()) return Error(KYTESTORE_UNAVAILABLE);
   directory_->Remember(id);
   return {};
+}
+void Service::Revoke(Inode id) {
+  if (!IsStriped(id) || static_cast<uint16_t>(id) == shard_) return;
+  std::lock_guard lock(mutex_);
+  directory_->Forget(id);
+  auto revoke = [&](Job* job) {
+    const auto& r = job->request;
+    if (r.parent == id || (HasTargetName(r.op) && r.destination == id)) job->revoked = true;
+  };
+  if (checking_) revoke(checking_);
+  // Transaction commands execute alone. Only the waiting suffix can
+  // contain validated names that have not reached their FIFO turn.
+  for (auto* job : queue_)
+    if (job != queue_.front()) revoke(job);
+}
+bool Service::UpdatesReadView(const Request& r) const {
+  if (r.op != Op::Transaction) return ChangesReadView(r.op, r.limit);
+  if (r.limit != static_cast<uint32_t>(Phase::Apply)) return false;
+  NamespaceEdit m;
+  return !m.Decode(r.data, count_) || !m.directory;
 }
 static bool Transient(kytestore_status_t code) {
   switch (code) {
@@ -105,6 +126,10 @@ bool Service::Recover(const Status& reason, PublishedPrefix expected) {
 }
 
 void Service::Run(Job** jobs, size_t n) noexcept {
+  if (jobs[0]->revoked) {
+    jobs[0]->code = KYTESTORE_BUSY;
+    return;
+  }
   uint32_t mutations = 0;
   kytestore_status_t failure = KYTESTORE_OK;
   bool recovered = false;
@@ -147,6 +172,10 @@ void Service::Run(Job** jobs, size_t n) noexcept {
       directory_->Attach(job.request);
       auto s = directory_->Apply(job.request, job.reply);
       job.code = s.code;
+      if (s.ok() && job.request.op == Op::Transaction && job.request.limit == static_cast<uint32_t>(Phase::Prepare)) {
+        NamespaceEdit m;
+        if (m.Decode(job.request.data, count_) && m.VictimDirectory()) Revoke(m.VictimDirectory());
+      }
       if (s.code == KYTESTORE_CORRUPTION || s.code == KYTESTORE_CRC_FAILED || s.code == KYTESTORE_INTERNAL)
         failure = s.code;
       if (s.ok() && Mutates(job.request.op)) {
@@ -173,7 +202,7 @@ void Service::Run(Job** jobs, size_t n) noexcept {
         if (prefix.head != expected.head || prefix.length != expected.length) {
           for (size_t i = 0; i < n; ++i) {
             const auto& r = jobs[i]->request;
-            if (!ChangesReadView(r.op, r.limit)) continue;
+            if (!UpdatesReadView(r)) continue;
             reader_revision_ = prefix;
             break;
           }
@@ -227,12 +256,11 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
     Request edit;
     if (!DecodeRequest(local.request.data, edit)) return Error(KYTESTORE_INVALID_ARGUMENT);
     Inode expected = 0;
-    if ((edit.op == Op::Unlink || edit.op == Op::Rmdir) && !edit.data.empty()) {
-      // The persistent decision already records the guarded source. Consume
-      // the optional request guard here so its durable encoding stays unchanged.
-      if (!ValidRemovalGuard(edit.data, count_)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (Removal(edit.op) && !edit.data.empty()) {
+      // Keep the guard in the decision. Every participant must distinguish
+      // a recursive cleanup from an unconditional deletion after restart.
+      if (!ValidRemovalGuard(edit.data, count_, edit.op != Op::Unlink)) return Error(KYTESTORE_INVALID_ARGUMENT);
       expected = ExpectedInode(edit.data);
-      edit.data.clear();
     }
     // Only a guarded CreateOrReplace may attach admission flags to an
     // exact replace. Older coordinators reject nonzero edit.limit.
@@ -249,9 +277,28 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
     if (!ValidNamespaceEdit(edit, count_)) return Error(KYTESTORE_INVALID_ARGUMENT);
     // Contention with maintenance or a different edit occurs before the
     // first command. Only this rejection is safe for transport retry.
-    std::unique_lock guard(moves_, std::try_to_lock);
-    if (!guard) return Error(KYTESTORE_UNAVAILABLE);
-    auto result = Coordinate(&edit, expected, admission);
+    const bool remove = Removal(edit.op);
+    std::unique_lock<std::mutex> selected;
+    size_t slot = 0;
+    for (size_t i = remove ? 1 : 0; i < (remove ? kEditSlots : 1); ++i) {
+      auto& candidate = edits_[i];
+      std::unique_lock guard(candidate.mutex, std::try_to_lock);
+      if (!guard) continue;
+      // Repeated retries against one offline stripe must not consume every
+      // slot. Only a retry on the same binding can inherit its recovery work.
+      if (remove && candidate.pending) {
+        if (candidate.pending->parent != edit.parent || candidate.pending->name != edit.name) continue;
+        slot = i;
+        selected = std::move(guard);
+        break;
+      }
+      if (!selected) {
+        slot = i;
+        selected = std::move(guard);
+      }
+    }
+    if (!selected) return Error(KYTESTORE_UNAVAILABLE);
+    auto result = Coordinate(slot, &edit, expected, admission);
     response = EncodeReply({}, result.code);
     return {};
   }
@@ -265,10 +312,7 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
   }
   auto valid = Validate(local.request, shard_, count_);
   if (!valid.ok()) return valid;
-  auto s = Confirm(local.request.parent);
-  if (s.ok() && HasTargetName(local.request.op)) s = Confirm(local.request.destination);
-  if (!s.ok()) return s;
-  s = Submit(local);
+  auto s = Submit(local);
   if (!s.ok()) return s;
   response = EncodeReply(local.reply, local.code, local.request.reusable);
   return {};
@@ -284,22 +328,36 @@ Status Service::Snapshot(Stats& out) {
 Status Service::Maintain(bool* more, bool* contended) {
   if (more) *more = false;
   if (contended) *contended = false;
+  Status recovery;
   if (!shard_) {
-    std::unique_lock guard(moves_, std::try_to_lock);
-    if (!guard) return Error(KYTESTORE_BUSY);
-    auto s = Coordinate(nullptr);
-    if (!s.ok()) return s;
+    for (size_t slot = 0; slot < kEditSlots; ++slot) {
+      std::unique_lock guard(edits_[slot].mutex, std::try_to_lock);
+      if (!guard) {
+        if (!slot) recovery = Error(KYTESTORE_BUSY);
+        continue;
+      }
+      if (!edits_[slot].pending) continue;
+      auto s = Coordinate(slot, nullptr);
+      if (!s.ok()) recovery = s;
+    }
   }
 
+  // An unavailable stripe must not prevent local token expiry or garbage collection.
   Job job;
   job.request.op = Op::Maintain;
   auto s = Submit(job, contended);
   if (more) *more = s.ok() && !job.code && job.reply.data == "more";
-  return s.ok() ? Error(job.code) : s;
+  if (!s.ok()) return s;
+  return job.code ? Error(job.code) : recovery;
 }
 Status Service::Submit(Job& local, bool* contended) {
   std::unique_lock lock(mutex_);
   if (!Healthy() || !directory_) return Error(KYTESTORE_UNAVAILABLE);
+  if (local.request.op != Op::Transaction) {
+    auto s = Confirm(local.request.parent, local, lock);
+    if (s.ok() && HasTargetName(local.request.op)) s = Confirm(local.request.destination, local, lock);
+    if (!s.ok()) return s;
+  }
   if (contended) *contended = !queue_.empty();
   queue_.push_back(&local);
   if (gathering_ && !policy_.Wait(queue_).count()) queue_.front()->wake.notify_one();

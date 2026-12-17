@@ -76,8 +76,9 @@ class Client {
   // Concurrent creators may win a component. A failure leaves completed parents in place.
   Status MkdirAll(std::string_view path, DirectoryOptions options = {}) const;
   Status Remove(std::string_view path) const;  // A regular file or an empty removable directory.
-  // Remove a file or an ordinary directory tree, children first. Reject root and permanent striped
-  // directories. Serialize tree edits with this operation. A failure can leave a partial deletion.
+  // Remove a file or a local or striped tree, children first. Root cannot be removed.
+  // Each directory freezes before enumeration. Failure can leave a partially deleted,
+  // frozen tree. Check the original inode before retrying the same path.
   Status RemoveTree(std::string_view path) const;
   // An initially absent path succeeds with removed=false. Walk failures remain errors.
   Status RemoveTree(std::string_view path, bool& removed) const;

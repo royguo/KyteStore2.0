@@ -105,8 +105,8 @@ def check_verified(row, mixed, rate, require_changes):
     if require_changes:
         if not progress({key: 0 for key in row}, row, [0, 1], mixed, rate):
             raise RuntimeError("one of the shards made no progress")
-        if mixed and not (row["walks"] and row["batch_calls"]):
-            raise RuntimeError("missing completed walk or batch")
+        if mixed and not (row["walks"] and row["batch_calls"] and row["trees"]):
+            raise RuntimeError("missing completed walk, batch or tree deletion")
         if mixed and rate >= 10:
             for field in ("create_batches", "ingest_batches", "overwrite_batches", "rename_batches", "unlink_batches"):
                 if not row[field]:

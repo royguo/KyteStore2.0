@@ -1,4 +1,6 @@
 #pragma once
+#include <folly/container/F14Set.h>
+
 #include <optional>
 
 #include "storage/journal.h"
@@ -32,6 +34,10 @@ class Tables {
   // copy each original leaf once even if several names map to it.
   Status Prefetch(Inode table, std::span<const Position> keys, std::span<const PageKey> extra = {});
   Status Stage(uint64_t capacity, bool preview = false);
+  void RevokeOnStage(folly::F14ValueSet<Inode>& writers, Inode id) {
+    writers_ = &writers;
+    revoked_.push_back(id);
+  }
 
  private:
   struct Leaf {
@@ -43,10 +49,12 @@ class Tables {
   }
   Status Select(Inode table, std::span<const Position> keys, std::span<const PageKey> extra);
   Status Load(Inode table, const Position& key, Leaf*& leaf);
-  CatalogDelta usage_;  // Discarded with the private edit on error or preview.
-  Journal& journal_;    // Borrowed for the duration of a sequential operation.
-  Access access_;       // Stable throughout the owner's read or edit.
-  uint64_t now_;        // One Unix millisecond sample per foreground edit, never taken during replay.
+  folly::F14ValueSet<Inode>* writers_ = nullptr;  // Borrowed exclusive membership hint for the current edit.
+  std::vector<Inode> revoked_;                    // Erased only after durable-row changes pass admission.
+  CatalogDelta usage_;                            // Discarded with the private edit on error or preview.
+  Journal& journal_;                              // Borrowed for the duration of a sequential operation.
+  Access access_;                                 // Stable throughout the owner's read or edit.
+  uint64_t now_;  // One Unix millisecond sample per foreground edit, never taken during replay.
   std::map<PageKey, std::optional<Record>> selected_;  // Exact point results, including holes.
   struct FloorRow {
     uint64_t start = 0;  // Matched block number. Zero denotes a miss, as block zero lives in the inode.

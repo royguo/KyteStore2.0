@@ -115,6 +115,24 @@ public final class Contract {
         Path renamed = new Path(BASE, "finished");
         assert fs.rename(root, renamed) && !reader.exists(root);
         assert reader.delete(renamed, true);
+        Path reused = new Path(renamed, "new");
+        FSDataOutputStream old = fs.create(reused, false);
+        old.writeInt(42);
+        old.hsync();
+        try (FSDataInputStream pin = reader.open(reused)) {
+            assert reader.delete(renamed, true);
+            try (FSDataOutputStream replacement = reader.create(reused, false)) {
+                replacement.writeInt(7);
+            }
+            old.writeInt(99);
+            expect(IOException.class, old::hsync);
+            expect(IOException.class, old::close);
+            assert pin.readInt() == 42 && pin.read() == -1;
+            try (FSDataInputStream current = fs.open(reused)) {
+                assert current.readInt() == 7 && current.read() == -1;
+            }
+        }
+        assert reader.delete(renamed, true);
     }
 
     private static int count(RemoteIterator<LocatedFileStatus> iterator) throws IOException {

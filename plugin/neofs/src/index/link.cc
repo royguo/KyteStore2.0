@@ -5,6 +5,7 @@ namespace neofs {
 // name in the same transaction. A stale ID cannot resurrect an upload or
 // a file retained solely by an open handle.
 Status FileSystem::AddLink(Tables& t, Inode id) {
+  if (intents_.Held(id)) return Error(KYTESTORE_BUSY);
   Files files(t, data_, config_.inlined_filesize_upper_limit);
   File file;
   auto s = files.Load(id, file);

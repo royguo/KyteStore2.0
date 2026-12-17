@@ -150,10 +150,10 @@ std::string RemovalGuard(Inode id) {
   return std::move(e.bytes);
 }
 Inode ExpectedInode(std::string_view bytes) { return Decoder(bytes).U64(); }
-bool ValidRemovalGuard(std::string_view bytes, uint16_t count) {
+bool ValidRemovalGuard(std::string_view bytes, uint16_t count, bool directory) {
   if (bytes.size() != sizeof(Inode)) return false;
   auto id = ExpectedInode(bytes);
-  return Sequence(id) && !IsStriped(id) && ValidDirectory(id, count);
+  return Sequence(id) && (directory || !IsStriped(id)) && ValidDirectory(id, count);
 }
 std::string WriteOffset(uint64_t offset) {
   Encoder e;
@@ -334,7 +334,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (Route(r.parent, r.name, count) != shard) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (HasTargetName(r.op)) return ValidateMoveTarget(r.destination, r.data, shard, count);
-  if ((r.op == Op::Unlink || r.op == Op::Rmdir) && ValidRemovalGuard(r.data, count)) return {};
+  if ((r.op == Op::Unlink || r.op == Op::Rmdir) && ValidRemovalGuard(r.data, count, r.op == Op::Rmdir)) return {};
   if (r.op != Op::Write && r.op != Op::Create && !r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
   return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
 }

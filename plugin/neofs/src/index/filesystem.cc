@@ -114,14 +114,30 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct, bool locate) {
   return s;
 }
 Status FileSystem::ReadGroup(std::span<const Request* const> requests, Reply& out) {
-  if (lock_ != Lock::Released) return Error(KYTESTORE_BUSY);
+  if (intents_.Global()) return Error(KYTESTORE_BUSY);
   if (!requests.empty() && requests.front()->op == Op::PRead) return ReadRanges(requests, out);
   if (!requests.empty() && requests.front()->op == Op::ReadRanges) return RangeBatch(requests, out);
   auto s = Directory::ReadGroup(requests, out);
-  if (!s.ok() || requests.front()->limit == kLookupIdentity) return s;
+  if (!s.ok()) return s;
+  if (requests.front()->op == Op::Lookup && intents_.Replacing(requests.front()->parent)) {
+    size_t i = 0;
+    auto check = [&](const std::string& name) {
+      if (intents_.Replacing(requests.front()->parent, &name)) out.results[i] = {Error(KYTESTORE_BUSY), {}, {}};
+      ++i;
+    };
+    for (auto* request : requests) {
+      if (request->batch.empty())
+        check(request->name);
+      else
+        for (const auto& row : request->batch) check(row.name);
+    }
+  }
+  if (requests.front()->limit == kLookupIdentity) return s;
   return Describe(out, requests.front()->op, false, requests.front()->locate);
 }
 Status FileSystem::Single(const Request& r, Reply& out) {
+  if (!r.direct && (r.op == Op::Lookup || r.op == Op::SetTimes) && intents_.Replacing(r.parent, &r.name))
+    return Error(KYTESTORE_BUSY);
   auto access = Mutates(r.op) ? Tables::Access::Edit : Tables::Access::Point;
   if (r.op == Op::PRead && r.limit > kMaxFileBytes) access = Tables::Access::Scan;
   Tables t(journal_, access, Mutates(r.op) ? Now() : 0);
@@ -195,7 +211,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     }
     auto check = CheckOpen(t, id, r.token);
     if (!check.ok()) return check;
-    // An open token pins the inode through unlink. Renewal edits just the
+    // A surviving token pins the inode through unlink. Renewal edits just the
     // lease. Close inspects the inode once, after removing this token.
     if (r.op == Op::RenewFile) return UpdateLease(t, id, r.token);
     if (r.op == Op::CloseFile) return ReleaseLease(t, id, r.token);
@@ -328,6 +344,10 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
   for (size_t i = 0; i < n; ++i) {
     auto& result = results[i];
     const auto bytes = many ? r.batch[i].Bytes() : std::string_view(r.data);
+    if (many && r.op != Op::Write && intents_.BlocksItem(r.op, r.parent, r.batch[i].name, bytes)) {
+      result.status = Error(KYTESTORE_BUSY);
+      continue;
+    }
     const Record* row;
     s = t.Fetch(r.parent, keys[i], row);
     if (!s.ok()) return s;
@@ -368,6 +388,10 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
       }
       if (r.op == Op::Unlink) {
         s = DropLink(t, id);
+        if (s.code == KYTESTORE_BUSY) {
+          result.status = s;
+          continue;
+        }
         if (s.ok()) s = t.Set(r.parent, keys[i], std::nullopt);
       } else {
         s = CheckWriters(t, id);
@@ -417,8 +441,8 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
     auto id = row->inode;
     if (!r.data.empty() && id != ExpectedInode(r.data)) return Error(KYTESTORE_CONFLICT);
     if (!row->directory) return Error(KYTESTORE_INVALID_ARGUMENT);
-    if (!Local(id) || IsStriped(id)) return Error(KYTESTORE_UNSUPPORTED);
-    if (!Empty(id)) return Error(KYTESTORE_BUSY);
+    if (!Local(id) || IsStriped(id) || intents_.Draining(id)) return Error(KYTESTORE_UNSUPPORTED);
+    if (intents_.ParentInUse(id) || !Empty(id)) return Error(KYTESTORE_BUSY);
     s = t.Drop(kDirectoryTimes, id);
     if (s.ok()) s = t.Set(r.parent, std::move(key), std::nullopt);
     if (s.ok()) s = t.Stage(config_.capacity);
@@ -447,7 +471,7 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
 }
 Status FileSystem::Apply(const Request& r, Reply& out) {
   if (r.op == Op::Transaction) return Participate(r, out);
-  if (lock_ != Lock::Released && r.op != Op::Stats) return Error(KYTESTORE_BUSY);
+  if (intents_.Global() && r.op != Op::Stats) return Error(KYTESTORE_BUSY);
   if (r.op == Op::Maintain) return Maintain(r.limit != 0, out);
   if (r.op == Op::ReadRanges) {
     const Request* one = &r;
@@ -455,6 +479,7 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
   }
   auto valid = Validate(r, config_.shard, config_.options.shard_count);
   if (!valid.ok()) return valid;
+  if ((Mutates(r.op) || r.op == Op::CheckDirectory) && intents_.Blocks(r)) return Error(KYTESTORE_BUSY);
   if (r.op == Op::SyncTokens) return {};  // The FIFO leader stamps the committed group.
   if (r.op == Op::RenewFile && !r.batch.empty()) return RenewBatch(r, out);
   if (r.direct && !r.batch.empty() && !r.WriteBatch()) {
@@ -469,6 +494,9 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
     return {};
   }
   if (r.op == Op::List) {
+    // An empty index is also the on-disk state of a removed directory.
+    if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
+    if (intents_.Replacing(r.parent)) return Error(KYTESTORE_BUSY);
     auto s = List(r, out);
     return s.ok() ? Describe(out, Op::Lookup) : s;
   }

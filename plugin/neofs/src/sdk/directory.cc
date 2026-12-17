@@ -187,10 +187,11 @@ Status Client::Remove(std::string_view path) const {
   std::string storage;
   if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return impl_->At(leaf.parent, [&](Inode parent) {
-    // Optimize regular files. Only a definitive type rejection can fall
-    // through to a second operation, which checks emptiness on the owner.
-    auto s = impl_->ops.Unlink(parent, leaf.name);
-    return s.code == KYTESTORE_INVALID_ARGUMENT ? impl_->ops.Rmdir(parent, leaf.name) : s;
+    // Resolve identity first. Do not invalidate file mappings for an empty
+    // directory or remove a replacement that raced this lookup.
+    Entry child;
+    auto s = impl_->ops.ResolveName(parent, leaf.name, child);
+    return s.ok() ? impl_->ops.RemoveChecked(parent, child) : s;
   });
 }
 

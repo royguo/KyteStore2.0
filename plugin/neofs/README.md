@@ -322,7 +322,7 @@ The inode owner orders recovery with writes, renewals and opens. Operations comm
 * `GlobStatus` accepts `*`, `?`, bracket expressions, escaped characters and nested brace alternatives within one path component. The [matcher](src/sdk/path/glob.h) bounds expansion to 256 alternatives per component. An unmatched pattern succeeds without callbacks. An absent literal returns `NOT_FOUND`. Each level reuses directory identities and returns results in absolute path byte order. For very broad matches the client returns `REQUEST_TOO_LARGE` when the estimated entries at one level exceed a quarter of its work budget. Use paginated `ListFiles` for larger walks.
 * `Rename(source, destination, mode)` always uses an exact target. Use `RenameMode::kReplace` for atomic replacement and `kNoReplace` for collision detection. C callers use `neofs_hdfs_rename_exact`.
 * `Rename(source, destination)` selects the original basename inside an existing destination directory. Otherwise it targets the exact new path. The [native move](src/sdk/directory.cc) captures the cwd once, resolves the destination and applies one no-replace rename, including across shards. The final name edit is atomic. Path traversal has no global snapshot. A collision returns `ALREADY_EXISTS`. Moving a file to its own path succeeds. Moving a directory into itself fails.
-* `Delete(path, false)` removes a regular file or an empty ordinary directory. A nonempty directory returns `BUSY`. `Delete(path, true)` rejects root and checks the tree for permanent striped directories before the first mutation. The [recursive walk](src/sdk/path/remove.cc) retains up to 64 entries per ancestor, removes files in guarded batches and removes directories after their children. Owners compare each name with the inode from the removal page. A changed binding returns `CONFLICT`. Cross-owner removal also verifies that identity during prepare. Serialize edits to the subtree with recursive deletion. The entire walk has no transaction or snapshot. Errors can follow successful deletions, so inspect the remaining names before retrying.
+* `Delete(path, false)` removes a regular file or an empty local or striped directory. Nonempty directories return `BUSY`. `Delete(path, true)` [removes a tree in pages](#deleting-a-directory). Both forms reject the filesystem root. A failure during recursion can leave partial progress. Before retrying by path, verify that the path still denotes the original tree.
 
 Use `Rename(source, destination, renamed)` and `Delete(path, recursive, removed)` for Hadoop-style boolean results. The C names end in `_with_result`. A missing source or parent and a destination collision return success with `renamed=false`. An initially missing delete target returns success with `removed=false`. The original status-only overloads retain the specific error codes. Both forms propagate invalid paths, a nonempty directory on nonrecursive deletion, failures during a tree walk and uncertain outcomes. Read the boolean only on success.
 
@@ -449,15 +449,15 @@ neofs::sdk::Status CreateTrainingSet(neofs::sdk::Client& sdk, std::vector<uint16
 ```
 
 * The default width of one keeps direct entries on the home shard. This works well for small directories and subtrees that need moves and removal. A new subdirectory starts with its own default unless the caller specifies a width.
-* Enter any width from one through the formatted shard count. Zero and oversized values fail before dispatch. A duplicate name returns `ALREADY_EXISTS` and keeps the original layout. Use `OpenDir` to reuse it. Wider directories are permanent, even when empty. The root and the explicit `DirectoryLayout::kStriped` option use every shard.
+* Enter any width from one through the formatted shard count. Zero and oversized values fail before dispatch. A duplicate name returns `ALREADY_EXISTS` and keeps the original layout. Use `OpenDir` to reuse it. Each directory retains its width until removal. The root and the explicit `DirectoryLayout::kStriped` option use every shard.
 * Each participating shard shares its existing append log across directories. Creating a directory does not reserve a set of private Blobs. Set the width for the expected peak live bytes, headroom for cleaning and concurrent workload. Index pages split locally as they grow. The set of owners stays fixed. There is no automatic migration.
 * Start one `neofs_metaserver` process per physical shard. Run the processes on separate hosts or colocate them as needed. An unserved shard remains unavailable. To use every owner for one hot directory, select full width. Uniform name hashing only balances the number of distinct names in expectation. A large file or repeatedly accessed key still has one owner. Several narrow directories can overlap.
 
-The low 16 bits of a non-root inode identify its home shard. The next 47 bits hold a monotonic local sequence. The high bit marks a permanent striped directory. [Placement](src/index/placement.h) encodes the immutable width in the sequence of a striped inode. With S ≥ 2 owners, width is `2 + (sequence - 1) % (S - 1)`. Allocation can skip up to S − 2 sequence numbers per striped directory. Files and local directories still use the next sequence. The format fixes S for the lifetime of this filesystem.
+The low 16 bits of a non-root inode identify its home shard. The next 47 bits hold a monotonic local sequence. The high bit marks a striped directory. [Placement](src/index/placement.h) encodes the immutable width in the sequence of a striped inode. With S ≥ 2 owners, width is `2 + (sequence - 1) % (S - 1)`. Allocation can skip up to S − 2 sequence numbers per striped directory. Files and local directories still use the next sequence. The format fixes S for the lifetime of this filesystem.
 
 A partial width selects a [contiguous run of shard IDs](src/components/shard_range.h) starting at a hash of the inode and wrapping at S. Full width starts at shard zero. The direct owner for a component is `owners[DirectoryHash(name) % owners.size()]`. The SDK computes the same order for point operations, batch grouping, and enumeration. With an open directory handle, `GetDirectoryShards` and `ShardFor` compute placement locally without checking existence. A path argument first resolves the directory through its owners.
 
-A participating owner checks the home shard on a miss in its [positive directory cache](src/index/parents.h). The home shard can be outside the stripe set. This separate 1 MiB cache is seeded during recovery from validated ranges belonging to permanent remote directories, without additional Blob reads. After eviction a new request needs the home shard to confirm the ID again. An already verified request retains its source and destination through queueing.
+A participating owner checks the home shard on a miss in its [positive directory cache](src/index/parents.h). The home can be outside the stripe set. Recovery seeds this separate 1 MiB cache from live remote ranges. Eviction requires a new home confirmation. Deletion revokes positive entries, queued admissions and outstanding confirmations for the affected inode. A late positive reply cannot reinsert a removed directory.
 
 `ListFiles` walks only the selected shards, in stripe order. `ListShard` rejects a nonmember and supports one independent scan per participating shard. Cursor checks bind the mode, namespace, shard count, directory, current shard and exclusive last name. Within a shard the order is reversed hash bits followed by the original bytes to break ties. Page splits preserve the position of stable names. Insertions and deletions may or may not appear during an ongoing walk. A rename can be observed under either or both names across requests. There is no snapshot or global lexical sort.
 
@@ -523,7 +523,7 @@ All entries must be nonempty. Later entries take precedence on overlap. The owne
 
 `CopyFileRange` reads and writes through the SDK in chunks of up to 256 KiB, stopping at EOF. Neither cursor moves. It rejects overlapping ranges on the same inode and append destinations. Chunks commit independently. On error, `copied` counts only acknowledged bytes. Concurrent source edits can affect later chunks.
 
-Use a handle to keep access across a rename, replacement or unlink. For example, this function retains access to an unlinked file and releases it after the read.
+Use a read pin or a shared native handle to retain access across a rename, replacement or unlink. For example, this function retains access to an unlinked file and releases it after the read.
 
 ```cpp
 neofs::sdk::Status ReadAfterUnlink(neofs::sdk::Client& sdk, neofs::sdk::DirectoryHandle parent,
@@ -556,11 +556,50 @@ The two names have the same `inode` and `nlink`. A write or truncate through eit
 
 The [local operation](src/index/link.cc) adds the target and increments the inode count in one journal edit. If the inode home or a name is remote, a [namespace edit](src/index/namespace_edit.cc) verifies the source binding, absence of the target and live inode under participant locks. The count change shares its commit with the participant's replay marker. The source name, extent index and Data Blobs stay in place. One-name files need no additional stored bytes. Counts above one use a variable-length integer. The maximum is `UINT32_MAX`, after which `Link` returns `METADATA_LIMIT_EXCEEDED`.
 
-`Unlink` drops exactly one name. An open handle can still access the inode after its last name disappears and `FStat` reports `nlink == 0`. Closing a handle or expiring a lease releases its pin without decrementing the count. The hidden upload token also pins its unnamed inode until publication or expiry. Directory counts are unspecified and reported as zero.
+`Unlink` drops exactly one name. A surviving hard link preserves the writer grant. The last unlink revokes the exclusive writer in the same edit, so renewals and further writes with that token return `CLOSED`. Read pins and shared native handles keep the old inode with `nlink == 0`. Recreating the path allocates a different inode. The last close or lease expiry releases the original mappings. The hidden upload token pins an unpublished inode until publication or expiry. Directory counts are unspecified and reported as zero.
+
+### Deleting a directory
+
+Local and striped directories have the same deletion contract. The root is permanent. An ordinary empty directory with a local name and home can be removed in one owner edit. For striped or moved directories, shard zero coordinates the name owner, parent home, directory home and all stripes. A home can lie outside the directory's placement. Each stripe checks its ordered page index for any child. Empty checks read no file contents.
+
+```mermaid
+sequenceDiagram
+    participant S as NeoFS SDK
+    participant C as NM shard 0
+    participant H as Directory home
+    participant P as Other participating NMs
+    S->>C: Remove the observed directory
+    C->>C: Save preparing decision
+    C->>H: Prepare and stop new confirmations
+    H-->>C: Durable reservation
+    C->>P: Reserve the name and check every stripe
+    alt Nonempty or conflicting
+        C->>H: Release without applying
+        C->>P: Release without applying
+        C-->>S: Busy or conflict
+    else All participants ready
+        C->>C: Persist commit
+        C->>P: Apply name removal first
+        C->>H: Retire directory metadata
+        C->>P: Release after all apply acknowledgements
+        C->>H: Release
+        C-->>S: Removed
+    end
+```
+
+When the name and directory are local to the same owner they change in one edit. [Scoped reservations](src/index/directory_transaction/intents.h) protect the affected names and inodes. Unrelated reads and sibling edits keep running on those shards. A pure directory removal preserves cached file extents. Shard zero has 16 concurrent removal slots and a separate slot for ordered moves and links. A completed participant retains a serial per slot to reject delayed messages. Recovery aborts undecided operations and finishes committed ones before reusing their slots. Upgrade all NMs together before enabling these operations.
+
+`RemoveTree` and recursive HDFS deletion use a [paged walk](src/sdk/path/remove.cc).
+
+1. Freeze the directory's inode and its exact name in its parent. Each participant journals this state. New children, incoming and outgoing moves, links, open-with-create and upload publication in that directory return `BUSY`. Existing file IO can continue until the corresponding link is removed. Descendants freeze as the walk reaches them.
+2. Keep one page of up to 64 entries per ancestor. Remove files in batches and descend into each child directory. Each removal checks the inode observed on that page. A changed binding returns `CONFLICT`.
+3. Remove empty directories from the bottom up. Each final removal clears its freeze. Data reclamation follows the usual open-handle and GC rules.
+
+Each name removal commits independently. A crashed SDK can leave a partially deleted tree. NMs recover pending transactions, while a new SDK must resume the walk with `RemoveTree` or recursive HDFS deletion. A freeze has no expiry. A fresh path call resolves the path again, so avoid reusing a job path until the original deletion is confirmed. If a path may have been reused, compare its inode with the saved identity and coordinate with its owner before retrying.
 
 ### Moving a directory or file
 
-`Rename` changes a name or moves it to a new parent. When both parents are paths, the SDK resolves their shared prefix once per call, including for `RenameMany`. The inode, its home, the width of a directory and the addresses of file data stay fixed. Children are keyed by their parent inode. An ordinary file move touches no child entries and rewrites no source Extents. Replacing a different existing file may release that victim's mappings. A striped directory can be moved but cannot be removed or replaced as the victim. Its permanent identity keeps positive anchor caches valid.
+`Rename` changes a name or moves it to a new parent. When both parents are paths, the SDK resolves their shared prefix once per call, including for `RenameMany`. The inode, its home, the width of a directory and the addresses of file data stay fixed. Children are keyed by their parent inode. An ordinary file move touches no child entries and rewrites no source Extents. Replacing a different existing file may release that victim's mappings. Replacing an empty striped directory includes the victim’s home and all its stripes. An occupied stripe aborts the replacement without moving the source.
 
 For a local batch of regular files with `kNoReplace`, the [owner](src/index/rename.cc) gathers both directories' index pages together. It copies each distinct leaf once, applies the name changes in order and stages the combined changes once. Missing files and existing destinations keep their individual errors. If a directory needs a new parent or the combined changes exceed capacity, the owner discards the private edit before processing pairs individually. This preserves directory cycle checks and lets individual moves that fit succeed.
 
@@ -580,7 +619,7 @@ SDK             NM shard 0                 participating NMs
  |<-- result -------| clear decision              |
 ```
 
-A [participant](src/index/participant.cc) blocks ordinary requests on the entire shard with `BUSY` during preparation. A coordinator restart aborts an undecided intent or replays a committed decision. An old prepare cannot overtake a recorded release. Until the necessary owners recover, affected requests can remain unavailable. The protocol favors simple recovery over concurrent move throughput. No transaction covers multiple rename pairs or a multi-RPC directory walk.
+A [participant](src/index/participant.cc) reserves individual names for removal and directory replacement. During replacement, lookups of the two affected names and listings of their parents can return `BUSY`. Other coordinated moves and links retain the original participant-wide lock for ancestry and link checks. A restart aborts undecided intents and replays committed decisions. A delayed Prepare cannot overtake a recorded release. No transaction spans multiple rename pairs or an entire directory walk.
 
 The directory's home shard keeps its [parent inode](src/index/parents.h) in memory. After staging an Apply, the home updates that one link if the parent changed. The home of a replaced empty directory removes its link. A same-parent rename can still move a name off its home shard, so the journal records the parent explicitly when needed. [Recovery](src/storage/journal.cc) reconstructs links from local names and these explicit records, then verifies that each local parent exists. A live move checks the affected links and the destination ancestry without scanning unrelated directories.
 
@@ -989,6 +1028,7 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 | The owner starts while MS is down or discovery is unavailable | `VerifyCatalog`, `cluster.py` with a 5.5 s outage | Retry transient failures within a bounded budget. Return format errors immediately. |
 | The coordinator dies before or after each of its six local durable writes | `CoordinatorBoundaries` | Only the durable commit decision permits moving either name. |
 | Eight callers append during cleaning | `ConcurrentAppends` | All 512 successful ranges agree with their returned offsets on replay. |
+| A striped directory is removed during a fault | [Directory transactions](tests/directory_transaction.cc) | Hold Prepare, lose replies, restart both owners, reject stale confirmations, resume frozen trees and check last-link writer revocation. |
 | A directory with a fixed stripe count moves to another name owner | `CrossStripedDirectory` | Preserve its layout, reject descendant cycles and reopen the original children. |
 | A link, unlink or replacement races a failover | `InterruptedLinks`, `LinkRaces`, `HardLinks` | Lose prepare, apply and release replies on either owner. Restart, reconcile counts, preserve aliases and reject a stale source or occupied target. |
 | GC moves a multiply linked file | `ColdRelocation`, `LastPin`, `CheckLocalDirectories` | Recheck counts and bytes across relocation, handle expiry, process failures and cold replay. |
@@ -1051,7 +1091,7 @@ The seeded schedule rotates through the following failures. Each injection requi
 
 The short MS outage tests lease expiry and recovery after the old registration has expired. In production, the default 60-second MS heartbeat can leave a dead endpoint registered for up to 120 seconds. Reusing its address sooner can leave a replacement temporarily unable to register. Check the MS log for `another control service instance holds this endpoint` and verify the new instance in CO before relying on it. An NM that loses its lease stops serving and needs a restart.
 
-Eight workers share two clients. Four use the open directory for shard-local operations. The other four also sample HDFS path lookups. A suspended parent directory owner can stall those path probes for the full 15-second Peer timeout. During an 11-second pause, the runner still requires independent progress on each healthy shard. The workers create, ingest, overwrite, rename, unlink and read files, including batches of up to 16 names on one shard. A concurrent cursor walk checks ordering and the immutable subset across page boundaries. A failed mutation is compared with its exact before and after states without issuing another write. The all-or-none assertion applies to the test's same-shard, single-commit batches with known valid preconditions. Other callers must handle per-item errors and independent shard outcomes.
+Eight workers share two clients. Four use the open directory for shard-local operations. The other four also sample HDFS path lookups. A suspended parent directory owner can stall those path probes for the full 15-second Peer timeout. During an 11-second pause, the runner still requires independent progress on each healthy shard. The workers create, ingest, overwrite, rename, unlink and read files, including batches of up to 16 names on one shard. A concurrent cursor walk checks ordering and the immutable subset across page boundaries. A separate worker repeatedly creates nested striped directories, ingests 133 files and uses another SDK for recursive cleanup. The runner checks the deleted path before reuse and after a cold restart. The report records completed trees and cleanup retries. A failed mutation is compared with its exact before and after states without issuing another write. The all-or-none assertion applies to the test's same-shard, single-commit batches with known valid preconditions. Other callers must handle per-item errors and independent shard outcomes.
 
 The runner samples HDFS file types and attributes during faults and checks the HDFS listing, logical blocks, exact range reads and stream positions after recovery and again after a cold restart. An independent client revokes a writer on each shard, opens a successor and checks that a stale recovery retry leaves it writable. The cold restart verifies the committed bytes and absence of writers. It compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient failures, including expected outages. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
 

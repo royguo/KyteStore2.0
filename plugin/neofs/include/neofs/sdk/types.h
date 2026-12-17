@@ -72,7 +72,7 @@ struct FileInfo {
   uint64_t BlockSize() const { return inode && !directory ? kDefaultBlockSize : 0; }
   uint16_t Replication() const { return inode && !directory ? kDefaultReplication : 0; }
 
-  bool IsStriped() const;  // Whether this directory has a permanent distributed layout.
+  bool IsStriped() const;  // Whether this directory has a fixed distributed layout.
   std::string name;        // Final component, "/" for root, or empty for FStat on an open handle.
   Inode inode = 0;         // Stable across moves, including cross-shard rename. Zero means unset.
   bool directory = false;  // True for directories, false for regular files.

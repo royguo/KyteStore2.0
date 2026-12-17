@@ -2,6 +2,7 @@
 
 namespace neofs {
 Status FileSystem::LocalMove(const Request& r, Tables& t, bool defer) {
+  if (intents_.Blocks(r)) return Error(KYTESTORE_BUSY);
   if (!parents_.Contains(r.parent) || !parents_.Contains(r.destination)) return Error(KYTESTORE_NOT_FOUND);
   if (defer && r.op != Op::Rename) return Error(KYTESTORE_INTERNAL);
   const Record *source, *dest;
@@ -31,7 +32,7 @@ Status FileSystem::LocalMove(const Request& r, Tables& t, bool defer) {
     if (!Local(dest->inode) || IsStriped(dest->inode)) return Error(KYTESTORE_UNSUPPORTED);
     removed = dest->inode;
     if (moved.directory) {
-      if (!Empty(removed)) return Error(KYTESTORE_BUSY);
+      if (intents_.ParentInUse(removed) || !Empty(removed)) return Error(KYTESTORE_BUSY);
       s = t.Drop(kDirectoryTimes, removed);
       if (!s.ok()) return s;
     } else {
@@ -74,7 +75,7 @@ Status FileSystem::Rename(const Request& r, Reply& out) {
     if (!s.ok()) return s;
     for (const auto& item : r.batch) {
       s = LocalMove({r.op, r.parent, item.name, r.destination, item.data}, t, true);
-      if (s.code == KYTESTORE_UNSUPPORTED) break;
+      if (s.code == KYTESTORE_UNSUPPORTED || s.code == KYTESTORE_BUSY) break;
       if (!s.ok() && s.code != KYTESTORE_NOT_FOUND && s.code != KYTESTORE_ALREADY_EXISTS) return s;
       out.results.push_back({s, {}, {}});
     }

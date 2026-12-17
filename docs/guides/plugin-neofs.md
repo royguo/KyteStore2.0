@@ -72,6 +72,16 @@ neofs::sdk::Status WritePart(neofs::sdk::Client& client, std::string_view data) 
 
 On success, `GetFileStatus` returns a path like `neofs://<cluster>-<namespace>-<filesystem>/job-42/part-00000`. `GetHomeDirectory` returns that filesystem's root. `GetVisibleLength` reports the open file's length even after rename. `GetUsed("/job-42", bytes)` sums file lengths by name. Use `GetStatus` to inspect physical usage including replicas. See the [HDFS path and stream contracts](../../plugin/neofs/README.md#paths-and-logical-usage) for URI escaping, C result buffers and retries.
 
+## Remove a job directory
+
+Use `fs.Delete("/job-42", false)` to remove an empty directory. A nonempty directory returns `BUSY`. Use `fs.Delete("/job-42", true)` for recursive cleanup. Both forms work with local and striped directories. The filesystem root is protected.
+
+* Stop publishing files into the job directory before cleanup. NeoFS freezes each directory as it reaches it. Attempts to create a child, move a name in or out, or publish an upload there return `BUSY`. Reads in other directories on the same shards continue.
+* Deleting the last name revokes an exclusive HDFS writer. Its next write or renewal fails. An existing reader can finish on the original inode while its pin is valid. A remaining hard link keeps the file and writer alive.
+* A failed recursive delete can leave frozen directories and completed deletions. Check that the path still refers to the original job. Retry the same recursive operation from any healthy SDK after the NMs recover. Leave the path unused until absence is confirmed. An NM restart alone does not resume the tree walk.
+
+See [directory deletion and recovery](../../plugin/neofs/README.md#deleting-a-directory) for the participant protocol and the limits of a retry by path.
+
 ## Use the Java SDK
 
 Build the optional Hadoop client on Linux with JDK 17 or newer. This uses the same installed Blob SDK as the native plugin. A normal NeoFS build skips Java. The first Java build downloads checksum-pinned Hadoop 3.4.2 build and test dependencies from Maven Central. For offline builds set `NEOFS_HADOOP_CLASSPATH` to a local Hadoop client classpath including its runtime and logging libraries.

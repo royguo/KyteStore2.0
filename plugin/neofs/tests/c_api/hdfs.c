@@ -252,6 +252,13 @@ static void operations(neofs_client_t* c) {
   OK(neofs_hdfs_delete(c, "test", 1));
   OK(neofs_hdfs_mkdirs(c, "test/sub"));
   OK(neofs_remove_tree(c, "test"));
+  neofs_file_info_t stripe;
+  OK(neofs_mkdir(c, "striped-c", 2, &stripe));
+  OK(neofs_hdfs_mkdirs(c, "striped-c/path"));
+  CHECK(neofs_hdfs_delete(c, "striped-c", 0) == KYTESTORE_BUSY);
+  OK(neofs_hdfs_delete(c, "striped-c", 1));
+  OK(neofs_mkdir(c, "striped-c", 2, &stripe));
+  OK(neofs_hdfs_delete(c, "striped-c", 0));
 }
 static void job_contracts(neofs_client_t* c, const char* uri) {
   size_t required;

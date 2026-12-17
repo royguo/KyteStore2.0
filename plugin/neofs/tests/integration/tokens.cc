@@ -58,8 +58,21 @@ static void CheckRestart(std::string endpoint, const std::filesystem::path& work
       return reader.GetClientStats().extent_cache_hits > count;
     });
   };
+  OK(b.Mkdir("/empty-striped", entry, DirectoryLayout::kStriped));
   warm(pin, 'A');
   warm(neighbor, 'A');
+  OK(reader.RemoveTree("/empty-striped"));
+  const auto warm_hits = reader.GetClientStats().extent_cache_hits;
+  for (auto& handle : {false, true}) {
+    std::string bytes;
+    if (handle) {
+      OK(reader.PRead(pin, kMaxFileBytes, 4096, bytes));
+    } else {
+      OK(reader.PRead(neighbor, kMaxFileBytes, 4096, bytes));
+    }
+    CHECK(bytes == std::string(4096, 'A'));
+  }
+  CHECK(reader.GetClientStats().extent_cache_hits == warm_hits + 2);
   auto before = reader.GetClientStats();
   std::string data;
   OK(reader.PRead(pin, 7 * kMaxFileBytes, 4096, data));

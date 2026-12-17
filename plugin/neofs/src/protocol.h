@@ -69,7 +69,8 @@ enum class Op : uint8_t {
   SeekExtent,
   GetWriterLease,
   RecoverLease,
-  SyncTokens
+  SyncTokens,
+  FreezeDirectory  // Guarded recursive delete, nested in Coordinate only.
 };
 // Lookup flags in the request limit field. Identity-only requests resolve
 // a path component without an inode fetch or an owner redirect.
@@ -97,7 +98,7 @@ inline bool Mutates(Op op) { return (op >= Op::Mkdir && op <= Op::Coordinate) ||
 // create no positive mappings and a close cannot leave a live local ticket.
 inline bool ChangesReadView(Op op, uint32_t flags) {
   if (op == Op::OpenFile) return flags & (kOpenReplace | kOpenTruncate);
-  return Mutates(op) && op != Op::RenewFile && op != Op::CloseFile;
+  return Mutates(op) && op != Op::Rmdir && op != Op::RenewFile && op != Op::CloseFile;
 }
 
 // The synchronous server borrows create batches and range write payloads
@@ -179,7 +180,7 @@ bool ValidLeaseReply(uint16_t shard, uint16_t count, const Request& request, con
 // payload. Ordinary Unlink and Rmdir continue to send no bytes.
 std::string RemovalGuard(Inode id);
 Inode ExpectedInode(std::string_view bytes);
-bool ValidRemovalGuard(std::string_view bytes, uint16_t count);
+bool ValidRemovalGuard(std::string_view bytes, uint16_t count, bool directory = false);
 bool ValidName(std::string_view name);
 uint16_t Route(Inode parent, std::string_view name, uint16_t shards);
 // The local rename command cannot edit another journal. The SDK routes those moves to shard zero.

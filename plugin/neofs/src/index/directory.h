@@ -13,8 +13,9 @@ class Directory {
   bool Local(Inode id) const { return static_cast<uint16_t>(id) == config_.shard; }
   Status Open(PublishedPrefix expected = {}) { return journal_.Recover(parents_, expected); }
   PublishedPrefix Prefix() const { return journal_.Prefix(); }
-  // Peer workers use only these two operations, serialized after recovery.
+  // The service mutex serializes confirmation, invalidation and cache insertion.
   bool Confirmed(Inode id) { return parents_.Confirmed(id); }
+  void Forget(Inode id) { parents_.Forget(id); }
   void Remember(Inode id) { parents_.Remember(id); }
   // The service verifies both remote anchors before enqueueing a request.
   void Attach(const Request& r) { parents_.Attach(r.parent, r.destination); }

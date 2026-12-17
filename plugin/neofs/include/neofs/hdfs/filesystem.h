@@ -58,8 +58,8 @@ class FileSystem {
   Status SetTimes(std::string_view path, int64_t mtime_ms, int64_t atime_ms = kTimeUnavailable) const;
   Status Mkdir(std::string_view path) const;  // One level. Existing directories succeed.
   Status Mkdirs(std::string_view path) const;
-  // Recursive deletion is paged and can partially succeed. Serialize structural
-  // edits. Root and permanent striped directories cannot be deleted.
+  // Local and striped directories support paged recursive deletion. A partial
+  // walk can be resumed on the same tree. The root cannot be removed.
   Status Delete(std::string_view path, bool recursive) const;
   // Only an initially missing target yields success with removed=false.
   Status Delete(std::string_view path, bool recursive, bool& removed) const;

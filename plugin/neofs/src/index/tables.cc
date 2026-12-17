@@ -247,7 +247,10 @@ Status Tables::Stage(uint64_t capacity, bool preview) {
   }
   if (out.empty()) return {};
   auto s = journal_.Stage(std::move(out), Journal::Edit::Ordinary, preview);
-  if (s.ok() && !preview) usage_.Apply(journal_.Metrics());
+  if (s.ok() && !preview) {
+    usage_.Apply(journal_.Metrics());
+    for (auto id : revoked_) writers_->erase(id);
+  }
   return s;
 }
 }  // namespace neofs

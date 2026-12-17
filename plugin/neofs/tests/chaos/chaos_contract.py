@@ -54,7 +54,7 @@ class Evidence(unittest.TestCase):
     def setUp(self):
         self.row = dict(ms=1000, reads0=3, reads1=4, writes0=2, writes1=3, confirmed=5,
                         unknown=2, unknown_resolved=2, reconciled_before=1, reconciled_after=1,
-                        walks=1, batch_calls=6, create_batches=1, ingest_batches=1, rename_batches=1,
+                        walks=1, trees=1, batch_calls=6, create_batches=1, ingest_batches=1, rename_batches=1,
                         unlink_batches=1, overwrite_batches=1)
         self.start = {key: 0 for key in self.row}
 
@@ -87,7 +87,7 @@ class Evidence(unittest.TestCase):
 
     def test_reconciliation_and_coverage(self):
         check_verified(self.row, True, 20, True)
-        for field in ("walks", "batch_calls", "create_batches", "ingest_batches", "overwrite_batches", "rename_batches",
+        for field in ("walks", "trees", "batch_calls", "create_batches", "ingest_batches", "overwrite_batches", "rename_batches",
                       "unlink_batches", "confirmed", "unknown_resolved", "reconciled_after", "reads1"):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 check_verified({**self.row, field: 0}, True, 20, True)

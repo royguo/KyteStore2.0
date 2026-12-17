@@ -187,7 +187,8 @@ Status Journal::RecoverParents(const StripeReader& reader, Parents& parents) {
       return Corrupt();
     if (key.directory == previous) continue;
     previous = key.directory;
-    // A committed range proves that this immutable remote anchor was verified on admission.
+    // Only a live range can seed a remote confirmation. Final deletion requires every
+    // participant to prove emptiness and removes cached confirmations before release.
     if (parents.Remote(key.directory))
       parents.Remember(key.directory);
     else if (!parents.Contains(key.directory))

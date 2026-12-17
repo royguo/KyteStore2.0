@@ -57,7 +57,8 @@ neofs_status_t neofs_hdfs_get_file_status(neofs_client_t* c, const char* path, n
 neofs_status_t neofs_hdfs_exists(neofs_client_t* c, const char* path, uint8_t* found);
 neofs_status_t neofs_hdfs_is_file(neofs_client_t* c, const char* path, uint8_t* found);
 neofs_status_t neofs_hdfs_is_directory(neofs_client_t* c, const char* path, uint8_t* found);
-// Recursive deletion can partially succeed. Serialize tree edits. Root and striped directories are permanent.
+// Recursive deletion freezes each directory before listing. An error can leave partial progress.
+// Retry against the same tree to finish cleanup. The filesystem root cannot be removed.
 // An initially missing target succeeds with removed=0. Errors leave the output untouched.
 neofs_status_t neofs_hdfs_delete_with_result(neofs_client_t* c, const char* path, uint8_t recursive, uint8_t* removed);
 neofs_status_t neofs_hdfs_delete(neofs_client_t* c, const char* path, uint8_t recursive);

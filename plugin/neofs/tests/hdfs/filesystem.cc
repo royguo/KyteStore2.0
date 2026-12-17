@@ -352,14 +352,24 @@ static void CrossOwner(Client& client, hdfs::FileSystem& fs) {
   OK(fs.Delete(dir, true));
   OK(fs.Delete("/move-from", false));
 
-  OK(fs.Mkdirs("/permanent-test/sub"));
-  OK(client.CreateFile("/permanent-test/keep", entry, "safe"));
-  OK(client.Mkdir("/permanent-test/sub/striped", entry, DirectoryLayout::kStriped));
-  CHECK(fs.Delete("/permanent-test", true).code == KYTESTORE_UNSUPPORTED);
-  CHECK(fs.Delete("/permanent-test/sub/striped", true).code == KYTESTORE_UNSUPPORTED);
-  OK(client.ReadFile("/permanent-test/keep", value));
-  CHECK(value == "safe");
-  OK(client.Unlink("/permanent-test/keep"));
+  OK(fs.Mkdirs("/tree/sub"));
+  OK(client.CreateFile("/tree/keep", entry, "safe"));
+  OK(client.Mkdir("/tree/sub/striped", entry, DirectoryLayout::kStriped));
+  OK(client.Mkdir("/tree/sub/striped/nested", entry, DirectoryLayout::kStriped));
+  OK(fs.Create("/tree/sub/striped/nested/file", output));
+  OK(output.Write("stream"));
+  OK(fs.Open("/tree/sub/striped/nested/file", reader));
+  CHECK(fs.Delete("/tree/sub/striped", false).code == KYTESTORE_BUSY);
+  OK(fs.Delete("/tree", true));
+  CHECK(output.Write("stale").code == KYTESTORE_CLOSED);
+  OK(reader.ReadFully(0, 6, value));
+  CHECK(value == "stream");
+  OK(reader.Close());
+  OK(fs.Mkdirs("/tree/sub/striped/nested"));
+  OK(client.CreateFile("/tree/sub/striped/nested/file", entry, "new"));
+  OK(client.ReadFile("/tree/sub/striped/nested/file", value));
+  CHECK(value == "new");
+  OK(fs.Delete("/tree", true));
 }
 
 static void PagingAndStreams(Client& client, hdfs::FileSystem& fs) {

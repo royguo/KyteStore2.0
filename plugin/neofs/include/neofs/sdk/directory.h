@@ -11,9 +11,9 @@ enum class RenameMode { kNoReplace, kReplace };
 enum class DirectoryLayout { kLocal, kStriped };
 
 struct DirectoryOptions {
-  // Explicit permanent layout across all shards, including on a single-shard filesystem.
+  // Explicit layout across all shards, including on a single-shard filesystem.
   static constexpr uint32_t kAllShards = UINT32_MAX;
-  // Fixed at creation. One local shard by default. Wider directories are permanent.
+  // Fixed for this directory inode. The default uses one local shard.
   uint32_t stripe_count = 1;
   bool Valid(uint16_t shards) const { return stripe_count == kAllShards || (stripe_count && stripe_count <= shards); }
 };

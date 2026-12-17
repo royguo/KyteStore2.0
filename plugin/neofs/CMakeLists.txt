@@ -84,7 +84,7 @@ endif()
 add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/index/delta.cc src/index/directory.cc
   src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
   src/index/write_ranges.cc
-  src/index/link.cc src/index/namespace_edit.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
+  src/index/link.cc src/index/namespace_edit.cc src/index/directory_transaction/intents.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/content.cc
   src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)
 target_include_directories(neofs_metadata PUBLIC src)
@@ -199,6 +199,10 @@ if(BUILD_TESTING)
   target_link_libraries(neofs_service_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_service_ut COMMAND neofs_service_ut)
   set_tests_properties(neofs_service_ut PROPERTIES TIMEOUT 30)
+  add_executable(neofs_directory_transaction_ut tests/directory_transaction.cc src/server/service.cc src/server/transaction.cc)
+  target_link_libraries(neofs_directory_transaction_ut PRIVATE neofs_metadata)
+  add_test(NAME neofs_directory_transaction_ut COMMAND neofs_directory_transaction_ut)
+  set_tests_properties(neofs_directory_transaction_ut PROPERTIES TIMEOUT 35)
   add_executable(neofs_format_contract_ut tests/format_contract.cc)
   target_include_directories(neofs_format_contract_ut PRIVATE src)
   target_link_libraries(neofs_format_contract_ut PRIVATE neofs_sdk)

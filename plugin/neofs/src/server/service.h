@@ -33,13 +33,23 @@ class Service {
   Status Exchange(uint16_t shard, const Request&, Reply&);
   Status Save(const NamespaceEdit&);
   Status Finish(NamespaceEdit&);
-  // Caller owns moves_ through decision recovery and participant release.
-  Status Coordinate(const Request*, Inode expected = 0, uint32_t admission = 0);
-  std::mutex moves_;      // Serializes rare cross-shard operations outside the FIFO.
-  SendCommand exchange_;  // Authenticated NM peer calls. Immutable after Start.
+  // Caller owns one coordinator slot through decision recovery and participant release.
+  Status Coordinate(size_t slot, const Request*, Inode expected = 0, uint32_t admission = 0);
+  Status Broadcast(const NamespaceEdit&, Phase, uint32_t admission = 0);
+  struct CoordinatorSlot {
+    std::mutex mutex;  // Never held by FIFO execution or ordinary reads.
+    // Source name of an unresolved decision, cleared only after durable release.
+    std::optional<directory_transaction::Binding> pending;
+  };
+  std::array<CoordinatorSlot, kEditSlots> edits_;  // Slot zero orders moves, the others serve concurrent removals.
+  components::Fanout participants_;                // Bounded helper pool shared by all directory transactions.
+  SendCommand exchange_;                           // Authenticated NM peer calls. Immutable after Start.
   bool Recover(const Status& reason, PublishedPrefix expected);
   void Run(Job** jobs, size_t n) noexcept;
-  Status Confirm(Inode id);
+  Status Confirm(Inode id, Job&, std::unique_lock<std::mutex>&);
+  void Revoke(Inode id);
+  Job* checking_ = nullptr;  // Single outstanding remote confirmation, protected by mutex_.
+  bool UpdatesReadView(const Request&) const;
   const uint16_t shard_;     // Local writer partition.
   const uint16_t count_;     // Fixed shard count for validation before contacting another owner.
   std::mutex confirmation_;  // At most one outgoing validation. Inbound peer workers must remain available.
