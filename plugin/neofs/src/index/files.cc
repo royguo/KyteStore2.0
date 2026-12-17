@@ -10,7 +10,14 @@ std::string BasicFile<Bytes>::Encode() const {
   e.VarUInt(size);
   // Keep the common one-name image and the zero-name marker compact.
   // Only a multiply linked inode pays for an explicit count.
-  e.U8((!nlink ? 4 : nlink > 1 ? 8 : 0) | (first.length ? 2 : !small.empty() ? 1 : 0));
+  e.U8((times.created != times.modified ? 16 : 0) |
+       (!nlink      ? 4
+        : nlink > 1 ? 8
+                    : 0) |
+       (first.length     ? 2
+        : !small.empty() ? 1
+                         : 0));
+  times.Encode(e);
   if (nlink > 1) e.VarUInt(nlink);
   if (first.length)
     e.bytes += first.Encode();
@@ -24,7 +31,7 @@ bool BasicFile<Bytes>::Decode(std::string_view bytes) {
   Decoder d(bytes);
   size = d.VarUInt();
   auto kind = d.U8();
-  if (size > INT64_MAX || kind > 10) return false;
+  if (size > INT64_MAX || kind > 31 || (kind & 15) > 10 || !times.Decode(d, kind & 16)) return false;
   if (kind & 8) {
     const auto count = d.VarUInt();
     if (count < 2 || count > UINT32_MAX) return false;
@@ -210,6 +217,7 @@ Status Files::Resize(Inode id, File& f, uint64_t size) {
     }
   }
   f.size = size;
+  f.times.modified = t_.EditTime();
   return Store(id, f);
 }
 // Whole-file creates and overwrites share one append plan. Each source
@@ -219,6 +227,7 @@ Status Files::Assign(std::span<const Contents> input, Op operation) {
   if (operation != Op::Create && operation != Op::Write) return Error(KYTESTORE_INTERNAL);
   std::vector<FileExtent> previous;
   std::vector<File> images(input.size());
+  for (auto& f : images) f.times = Times::New(t_.EditTime());
   if (operation == Op::Write) {
     previous.reserve(input.size());
     for (size_t i = 0; i < input.size(); ++i) {
@@ -229,6 +238,7 @@ Status Files::Assign(std::span<const Contents> input, Op operation) {
       if (!old.nlink) return Error(KYTESTORE_NOT_FOUND);
       // Replacing contents preserves all directory bindings of this inode.
       images[i].nlink = old.nlink;
+      images[i].times.created = old.times.created;
       if (item.bytes.size() > limit_ && item.bytes.size() == old.size && old.size <= kMaxFileBytes)
         images[i].first = old.first;
       if (old.size <= kMaxFileBytes) {
@@ -359,6 +369,7 @@ Status Files::Write(Inode id, File& f, uint64_t offset, std::string_view bytes) 
     if (!s.ok()) return s;
   }
   f.size = size;
+  f.times.modified = t_.EditTime();
   return Store(id, f);
 }
 Status Files::Reap(Inode id, File& f, size_t limit, bool& complete) {

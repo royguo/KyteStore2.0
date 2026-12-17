@@ -31,7 +31,8 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
   std::vector<Target> targets;
   targets.reserve(reply.results.size() + reply.entries.size());
   auto add = [&](Entry& e, std::string& bytes, Status* status) {
-    if (e.inode && !e.directory && Local(e.inode)) targets.push_back({{kInodes, NumberKey(e.inode)}, e, bytes, status});
+    if (e.inode && Local(e.inode))
+      targets.push_back({{e.directory ? kDirectoryTimes : kInodes, NumberKey(e.inode)}, e, bytes, status});
   };
   for (auto& item : reply.results)
     if (item.status.ok()) add(item.entry, item.data, &item.status);
@@ -41,6 +42,20 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
   auto describe = [&](size_t i, const RecordView* row) {
     auto& target = targets[i];
     auto& e = target.entry;
+    if (e.directory) {
+      if (!row && direct && target.status) {
+        *target.status = Error(KYTESTORE_NOT_FOUND);
+        e = {};
+        return;
+      }
+      Times times;
+      auto value = row ? std::get_if<std::string_view>(&row->data) : nullptr;
+      if (!value || !row->embedded || row->inode != kDirectoryTimes || !times.DecodeDirectory(*value))
+        failure = Error(KYTESTORE_CORRUPTION);
+      else
+        times.Describe(e);
+      return;
+    }
     FileView f;
     if (row && !DecodeInode(*row, f)) {
       failure = Error(KYTESTORE_CORRUPTION);
@@ -57,6 +72,7 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
     }
     e.size = f.size;
     e.nlink = f.nlink;
+    f.times.Describe(e);
     if (op != Op::Read) return;
     if (e.size > kMaxFileBytes) {
       e = {};
@@ -82,14 +98,28 @@ Status FileSystem::ReadGroup(std::span<const Request* const> requests, Reply& ou
   if (!requests.empty() && requests.front()->op == Op::PRead) return ReadRanges(requests, out);
   if (!requests.empty() && requests.front()->op == Op::ReadRanges) return RangeBatch(requests, out);
   auto s = Directory::ReadGroup(requests, out);
-  return s.ok() ? Describe(out, requests.front()->op) : s;
+  if (!s.ok() || requests.front()->limit == kLookupIdentity) return s;
+  return Describe(out, requests.front()->op);
 }
 Status FileSystem::Single(const Request& r, Reply& out) {
   auto access = Mutates(r.op) ? Tables::Access::Edit : Tables::Access::Point;
   if (r.op == Op::PRead && r.limit > kMaxFileBytes) access = Tables::Access::Scan;
-  Tables t(journal_, access);
+  Tables t(journal_, access, Mutates(r.op) ? Now() : 0);
   Files files(t, data_, config_.inlined_filesize_upper_limit);
   Inode id = r.parent;
+  auto directory = [&](Inode dir) -> Status {
+    if (r.op == Op::SetTimes && Local(dir)) {
+      if (IsStriped(dir)) return Error(KYTESTORE_UNSUPPORTED);
+      auto s = UpdateDirectoryTime(t, dir, r.destination);
+      return s.ok() ? t.Stage(config_.capacity) : s;
+    }
+    out.entries.push_back({r.name, dir, true, 0});
+    return Describe(out, Op::Lookup);
+  };
+  if (r.direct && r.limit && (r.op == Op::SetTimes || r.op == Op::Lookup)) {
+    if (!parents_.Contains(id)) return Error(KYTESTORE_NOT_FOUND);
+    return directory(id);
+  }
   if (!r.direct) {
     if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
     Record entry;
@@ -107,11 +137,14 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       auto s = t.Find(r.parent, Key(r.name), entry);
       if (!s.ok()) return s;
     }
-    if (entry.directory) {
-      if (r.op != Op::Lookup)
-        return Error(IsStriped(entry.inode) && r.op == Op::Write ? KYTESTORE_UNSUPPORTED : KYTESTORE_INVALID_ARGUMENT);
+    if (r.op == Op::Lookup && r.limit == kLookupIdentity) {
       out.entries.push_back(entry.Describe(r.name));
       return {};
+    }
+    if (entry.directory) {
+      if (r.op != Op::Lookup && r.op != Op::SetTimes)
+        return Error(IsStriped(entry.inode) && r.op == Op::Write ? KYTESTORE_UNSUPPORTED : KYTESTORE_INVALID_ARGUMENT);
+      return directory(entry.inode);
     }
     id = entry.inode;
     if (static_cast<uint16_t>(id) != config_.shard) {
@@ -151,6 +184,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       if (!DecodeInode(row, file)) return Error(KYTESTORE_CORRUPTION);
       if (!file.nlink) return Error(KYTESTORE_NOT_FOUND);
       out.entries.push_back({r.name, id, false, file.size, file.nlink});
+      file.times.Describe(out.entries.back());
       return Status{};
     });
   }
@@ -161,6 +195,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
   if (r.op == Op::Lookup) {
     // An open lease still pins this identity after replacement or unlink.
     out.entries.push_back({r.name, id, false, file.size, file.nlink});
+    file.times.Describe(out.entries.back());
     return {};
   }
   if (r.op == Op::OpenFile) {
@@ -201,6 +236,10 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       s = files.Write(id, file, file.size, r.Bytes());
       break;
     }
+    case Op::SetTimes:
+      file.times.modified = r.destination;
+      s = files.Store(id, file);
+      break;
     case Op::Truncate:
       s = files.Resize(id, file, r.destination);
       break;
@@ -218,7 +257,7 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
     for (auto& item : out.results) item.status = Error(KYTESTORE_NOT_FOUND);
     return {};
   }
-  Tables t(journal_);
+  Tables t(journal_, Tables::Access::Edit, Now());
   Files files(t, data_, config_.inlined_filesize_upper_limit);
   std::vector<Position> keys;
   keys.reserve(n);
@@ -264,6 +303,7 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
       writes.push_back({id, bytes});
       s = t.Set(r.parent, keys[i], Record{id, false, {}});
       result.entry = {keys[i].name, id, false, bytes.size(), 1};
+      Times::New(t.EditTime()).Describe(result.entry);
     } else {
       if (!row) {
         result.status = Error(KYTESTORE_NOT_FOUND);
@@ -316,7 +356,7 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
   if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
   if (r.op == Op::CheckDirectory) return {};
   if (r.op != Op::Rmdir && r.op != Op::Mkdir && r.op != Op::MkdirStriped) return Error(KYTESTORE_INVALID_ARGUMENT);
-  Tables t(journal_);
+  Tables t(journal_, Tables::Access::Edit, Now());
   const Record* row;
   auto key = Key(r.name);
   auto s = t.Fetch(r.parent, key, row);
@@ -327,7 +367,8 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
     if (!row->directory) return Error(KYTESTORE_INVALID_ARGUMENT);
     if (!Local(id) || IsStriped(id)) return Error(KYTESTORE_UNSUPPORTED);
     if (!Empty(id)) return Error(KYTESTORE_BUSY);
-    s = t.Set(r.parent, std::move(key), std::nullopt);
+    s = t.Drop(kDirectoryTimes, id);
+    if (s.ok()) s = t.Set(r.parent, std::move(key), std::nullopt);
     if (s.ok()) s = t.Stage(config_.capacity);
     if (s.ok()) parents_.Erase(id);
     return s;
@@ -341,12 +382,15 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
   }
   if (sequence >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
   auto id = (sequence << 16) | config_.shard | (striped ? kStriped : 0);
-  s = t.Set(r.parent, std::move(key), Record{id, true, {}});
+  const auto times = Times::New(t.EditTime());
+  s = t.Put(kDirectoryTimes, id, 0, times.EncodeDirectory());
+  if (s.ok()) s = t.Set(r.parent, std::move(key), Record{id, true, {}});
   if (s.ok()) s = t.Stage(config_.capacity);
   if (!s.ok()) return s;
   journal_.AdvanceTo(sequence + 1);
   if (!parents_.Insert(id, r.parent)) return Error(KYTESTORE_CORRUPTION);
   out.entries.push_back({r.name, id, true, 0});
+  times.Describe(out.entries.back());
   return {};
 }
 Status FileSystem::Apply(const Request& r, Reply& out) {
@@ -359,10 +403,11 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
   }
   auto valid = Validate(r, config_.shard, config_.options.shard_count);
   if (!valid.ok()) return valid;
+  if (r.op == Op::RenewFile && !r.batch.empty()) return RenewBatch(r, out);
   if (r.direct && !r.batch.empty() && !r.WriteBatch()) {
     for (auto& item : r.batch) {
       Decoder d(item.name);
-      out.results.push_back({{}, Entry{"", d.U64(), false, 0}, {}});
+      out.results.push_back({{}, Entry{"", d.U64(), item.name.size() == 9, 0}, {}});
     }
     return Describe(out, r.op, true);
   }

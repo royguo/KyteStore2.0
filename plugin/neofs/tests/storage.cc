@@ -29,7 +29,7 @@ static void Framing() {
     OK(stripe.Flush(segment, kind));
     OK(segment.Sync());
     CHECK(stripe.Contents(first).data() == address && stripe.Contents(second) == payload);
-    // Construct the v18 frame independently, including a nonzero append offset.
+    // Construct the v19 frame independently, including a nonzero append offset.
     Encoder body, header;
     body.U8(static_cast<uint8_t>(kind));
     body.U16(config.options.namespace_id);
@@ -40,7 +40,7 @@ static void Framing() {
       body.U8(static_cast<uint8_t>(Item::Payload));
       body.String(payload);
     }
-    header.U32(0x1253464e);
+    header.U32(0x1353464e);
     header.U32(kHeader + body.bytes.size());
     header.U64(start);
     CHECK(bytes->substr(start) == header.bytes + body.bytes);

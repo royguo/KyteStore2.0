@@ -17,7 +17,7 @@ Status FileSystem::AddLink(Tables& t, Inode id) {
 
 Status FileSystem::Link(const Request& r) {
   if (!parents_.Contains(r.parent) || !parents_.Contains(r.destination)) return Error(KYTESTORE_NOT_FOUND);
-  Tables t(journal_);
+  Tables t(journal_, Tables::Access::Edit, Now());
   // Both parent indexes are known. Read each distinct leaf once, including
   // the common case where the two names share a cold page.
   const auto from = Key(r.name);

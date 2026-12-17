@@ -18,6 +18,7 @@ inline Request Inodes(Op op, std::span<const size_t> slots, auto entry, auto ran
   for (auto i : slots) {
     Encoder e;
     e.U64(entry(i).inode);
+    if (entry(i).directory) e.U8(1);
     direct.batch.push_back({std::move(e.bytes), range(i)});
   }
   return direct;
@@ -28,8 +29,8 @@ inline Status CheckInodes(const Request& direct, std::span<const size_t> slots, 
   for (size_t i = 0; i < slots.size(); ++i) {
     const auto& item = reply.results[i];
     if (!item.status.ok()) continue;
-    if (item.entry.inode != entry(slots[i]).inode || item.entry.directory || (op == Op::Lookup && !item.data.empty()) ||
-        (op == Op::Read && item.entry.size != item.data.size()))
+    if (item.entry.inode != entry(slots[i]).inode || item.entry.directory != entry(slots[i]).directory ||
+        (op == Op::Lookup && !item.data.empty()) || (op == Op::Read && item.entry.size != item.data.size()))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     if (op == Op::ReadRanges) {
       uint64_t offset;
@@ -59,7 +60,7 @@ inline Status CompleteReads(Op op, Dispatcher& workers, std::span<const Plan::Pa
     for (auto i : group.indices) {
       const auto& row = rows[i];
       auto home = static_cast<uint16_t>(row.entry.inode);
-      if (row.status.ok() && !row.entry.directory && home != group.key) {
+      if (row.status.ok() && (!row.entry.directory || op == Op::Lookup) && home != group.key) {
         owners.Add(home, i);
         foreign = true;
       }
@@ -84,8 +85,7 @@ inline Status CompleteReads(Op op, Dispatcher& workers, std::span<const Plan::Pa
           else if (!reply.results[i].status.ok())
             target = std::move(reply.results[i]);
           else {
-            target.entry.size = reply.results[i].entry.size;
-            target.entry.nlink = reply.results[i].entry.nlink;
+            target.entry.CopyAttributes(reply.results[i].entry);
             target.data = std::move(reply.results[i].data);
           }
         }

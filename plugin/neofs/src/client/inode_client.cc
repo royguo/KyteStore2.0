@@ -71,8 +71,10 @@ class InodeClient::Impl : public ReadTransport {
       // Collect the second hop across the entire read window. A failed inode owner
       // must leave unrelated local results from the same name RPC intact.
       if (batch && (req.op == Op::Lookup || req.op == Op::Read || req.op == Op::ReadRanges)) continue;
+      if (req.op == Op::Lookup && req.limit == kLookupIdentity) continue;
       auto home = static_cast<uint16_t>(e.inode);
-      if (!e.directory && home != shard) remote[home].push_back(i);
+      if (home != shard && (!e.directory || req.op == Op::Lookup || req.op == Op::List || req.op == Op::SetTimes))
+        remote[home].push_back(i);
     }
     for (auto& [home, slots] : remote) {
       if (req.op == Op::List) {
@@ -88,8 +90,7 @@ class InodeClient::Impl : public ReadTransport {
             auto& x = resolved.results[i];
             auto j = chunk[i];
             if (!x.status.ok()) return x.status;
-            entry(j).size = x.entry.size;
-            entry(j).nlink = x.entry.nlink;
+            entry(j).CopyAttributes(x.entry);
           }
         }
       } else
@@ -102,6 +103,7 @@ class InodeClient::Impl : public ReadTransport {
                          batch ? req.batch[i].data : req.data,
                          req.limit};
           direct.direct = true;
+          if (entry(i).directory) direct.limit = kLookupDirectory;
           if (!batch) direct.frame = req.frame;
           // The name already exists. The inode owner only needs the
           // truncate intent. Creation and exclusivity belong to the name.
@@ -216,7 +218,8 @@ class InodeClient::Impl : public ReadTransport {
           reply.more || !reply.data.empty() || !reply.results.empty())
         return Error(KYTESTORE_PROTOCOL_ERROR);
       // A file may have been renamed, replaced or unlinked since open.
-      *stat = {"", h.inode, false, reply.entries.front().size, reply.entries.front().nlink};
+      *stat = reply.entries.front();
+      stat->name.clear();
     }
     if (s.ok() && data) *data = std::move(reply.data);
     return s;
@@ -518,8 +521,8 @@ Status InodeClient::GetDirectoryShards(Inode parent, std::vector<uint16_t>& out)
 }
 Status InodeClient::Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
-  if (!options.stripe_count || options.stripe_count > impl_->options.shard_count)
-    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (!options.Valid(impl_->options.shard_count)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (options.stripe_count == DirectoryOptions::kAllShards) return Mkdir(parent, name, out, DirectoryLayout::kStriped);
   if (options.stripe_count == 1) return impl_->Component({Op::Mkdir, parent, name}, &out);
   const auto width = static_cast<uint16_t>(options.stripe_count);
   return impl_->Component({Op::MkdirStriped, parent, name, 0, {}, width}, &out);
@@ -539,6 +542,10 @@ Status InodeClient::ShardFor(Inode parent, std::string_view name, uint16_t& shar
   if (!ValidDirectory(parent, impl_->options.shard_count) || !ValidName(name)) return Error(KYTESTORE_INVALID_ARGUMENT);
   shard = Route(parent, name, impl_->options.shard_count);
   return {};
+}
+Status InodeClient::ResolveName(Inode parent, std::string_view name, Entry& out) const {
+  return impl_ ? impl_->Component({Op::Lookup, parent, name, 0, {}, 0, kLookupIdentity}, &out)
+               : Error(KYTESTORE_CLOSED);
 }
 Status InodeClient::Lookup(Inode parent, std::string_view name, Entry& out) const {
   return impl_ ? impl_->Component({Op::Lookup, parent, name}, &out) : Error(KYTESTORE_CLOSED);
@@ -571,6 +578,9 @@ Status InodeClient::Append(Inode p, std::string_view n, std::string_view data, u
   offset = value;
   return {};
 }
+Status InodeClient::SetTimes(Inode p, std::string_view name, uint64_t time) const {
+  return impl_ ? impl_->Component({Op::SetTimes, p, name, time}) : Error(KYTESTORE_CLOSED);
+}
 Status InodeClient::Truncate(Inode p, std::string_view n, uint64_t size) const {
   return impl_ ? impl_->Component({Op::Truncate, p, n, size}) : Error(KYTESTORE_CLOSED);
 }
@@ -596,6 +606,22 @@ Status InodeClient::SeekExtent(OpenToken h, uint64_t offset, SeekWhence whence, 
 }
 Status InodeClient::FStat(OpenToken h, FileInfo& out) const {
   return impl_ ? impl_->Handle(h, {Op::Lookup}, nullptr, &out) : Error(KYTESTORE_CLOSED);
+}
+Status InodeClient::RenewFiles(std::span<const OpenToken> handles, std::span<kytestore_status_t> codes) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (handles.empty() || handles.size() > kMaxBatch || codes.size() != handles.size())
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  auto ticket = impl_->admission.Try(Impl::kCallBytes);
+  if (!ticket) return impl_->Reject();
+  Request req{Op::RenewFile, handles.front().inode};
+  req.direct = true;
+  for (auto h : handles) req.batch.emplace_back(EncodeHandle(h));
+  Reply reply;
+  auto s = impl_->Call(static_cast<uint16_t>(req.parent), req, reply);
+  if (!s.ok()) return s;
+  if (reply.results.size() != codes.size()) return Error(KYTESTORE_PROTOCOL_ERROR);
+  for (size_t i = 0; i < codes.size(); ++i) codes[i] = reply.results[i].status.code;
+  return {};
 }
 Status InodeClient::RenewFile(OpenToken h) const {
   return impl_ ? impl_->Handle(h, {Op::RenewFile}) : Error(KYTESTORE_CLOSED);

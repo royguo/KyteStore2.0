@@ -1,10 +1,10 @@
 # NeoFS plugin
 
-NeoFS is a native C++ filesystem prototype built on the public KyteStore Blob SDK. Its SDK accepts absolute paths and reusable directory handles for metadata operations, bulk ingest, sparse files and positioned IO. An NM is a NeoFS MetaServer process. The plugin has no mount daemon, VFS adapter or WEKA wire compatibility.
+NeoFS provides native C++ and C filesystem APIs on the public KyteStore Blob SDK. Both accept absolute paths, relative paths, qualified NeoFS URIs and reusable directory handles for metadata operations, bulk ingest, sparse files and positioned IO. An NM is a NeoFS MetaServer process. The plugin has no mount daemon, VFS adapter or WEKA wire compatibility.
 
 ## Build and run
 
-Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v6, segment format v18 and Peer protocol v23 with v24 frames for grouped handle reads and v25 frames for grouped handle writes. Earlier prototype data is incompatible. Upgrade clients and owners together. The Peer transport assumes a trusted private network.
+Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v7, segment format v19 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. Earlier prototype data is incompatible. Upgrade clients and owners together. The Peer transport assumes a trusted private network.
 
 From the repository root, with a matching SDK installed under `output/release/sdk`, run
 
@@ -12,16 +12,20 @@ From the repository root, with a matching SDK installed under `output/release/sd
 ./build.sh --plugin neofs
 ```
 
-The driver requires CMake 3.20+, Ninja, Python 3 and a C++20 compiler matching the Blob SDK runtime on Linux. It runs the component, resource, superblock, placement, directory, storage, owner service, Blob contract, chaos contract, benchmark counter and model tests before installation. These tests need no running cluster. The installed plugin contains
+The driver requires CMake 3.20+, Ninja, Python 3, a C11 compiler and a C++20 compiler matching the Blob SDK runtime on Linux. It runs the component, resource, superblock, placement, directory, storage, owner service, Blob contract, chaos contract, benchmark counter and model tests before installation. These tests need no running cluster. The installed plugin contains
 
 ```text
 output/neofs/
 ├── bin/neofs_metaserver
 ├── include/neofs/
 │   ├── sdk.h
-│   └── types.h
+│   ├── types.h
+│   └── c/
+│       ├── sdk.h
+│       └── types.h
 └── lib/
     ├── libneofs_sdk.a
+    ├── libneofs_c.so
     └── cmake/NeoFS/
 ```
 
@@ -144,11 +148,33 @@ neofs::Status CreateSample(neofs::Sdk& sdk) {
 }
 ```
 
+### Native interfaces for Hadoop workloads
+
+Use CMake with `find_package(NeoFS CONFIG REQUIRED)` and the installed KyteStore SDK on the prefix path. C++ applications link `NeoFS::neofs_sdk` and include [neofs/sdk.h](include/neofs/sdk.h). C11 applications link `NeoFS::neofs_c` and include [neofs/c/sdk.h](include/neofs/c/sdk.h). The [C binding](src/c_api) owns opaque handles over the same C++ client, with one implementation of routing, admission, leases and read scheduling. No JVM is required. The native libraries implement a subset of Hadoop filesystem semantics. They do not expose the HDFS service protocol or a Hadoop Java connector.
+
+| Purpose | C++ | C |
+| --- | --- | --- |
+| Filesystem and defaults | `GetFilesystemInfo`, `GetDefaultBlockSize`, `GetDefaultReplication`, `GetStatus` | `neofs_get_filesystem_info`, `neofs_get_default_block_size`, `neofs_get_default_replication`, `neofs_get_status` |
+| Paths | `GetUri`, `GetWorkingDirectory`, `SetWorkingDirectory`, `ResolvePath`, `MakeQualified` | `neofs_get_uri`, `neofs_get_working_directory`, `neofs_set_working_directory`, `neofs_resolve_path`, `neofs_make_qualified` |
+| Status and timestamps | `Stat`, `FStat`, `StatMany`, `SetTimes` | `neofs_stat`, `neofs_fstat`, `neofs_stat_many`, `neofs_set_times` |
+| Enumeration and summaries | `ListStatus`, `ListFiles`, `GetContentSummary` | `neofs_list_status`, `neofs_list_files`, `neofs_list_page`, `neofs_get_content_summary` |
+| Streams | `OpenFile`, `ReadFully`, `Seek`, `CloseFile` | `neofs_open_file`, `neofs_read_fully`, `neofs_seek`, `neofs_close_file` |
+| Batch and asynchronous reads | `MultiPReadAsync`, `PReadAsync` | `neofs_multi_pread_async`, `neofs_pread_async`, `neofs_future_get` |
+| Ingest | `IngestFiles` with local paths or callbacks | `neofs_ingest_paths`, `neofs_ingest_files` |
+
+In C, initialize options with `neofs_options_init`, then supply the Coordinator seeds and CPU and memory budgets. Set each output handle to `NULL` before use. Close files and free their wrappers. A successful async submission has a separate completion status. Call `neofs_future_get` once, inspect every returned row and release both the batch and future. Even a failed bulk call can return partial results. Byte views from `neofs_batch_get` live until `neofs_batch_free`. See the [pure C client test](tests/c_sdk.c) for a complete example.
+
+`ReadFully` reads an exact range across 256 KiB RPC boundaries without changing the sequential position. A short result returns `READ_PAST_END` and leaves the destination unchanged. Ordinary `Read` and `PRead` still return a successful short read. The 128 MiB default block size is a logical input split hint. The extent granularity remains 4 KiB and the filesystem uses three replicas. `GetStatus` returns the existing namespace usage estimate. Capacity and remaining bytes are unknown (empty optionals in C++, `UINT64_MAX` in C). The metadata segment limit cannot bound data usage.
+
+`ListStatus` calls the visitor for direct children, or once for a file. `ListFiles(path, recursive, visitor)` visits regular files only. The visitor gets an absolute path and can stop the walk by returning an error. `GetContentSummary` counts names, logical bytes and directories including the start directory. Each hard link counts as one file name. The [walker](src/client/filesystem_ops.cc) reuses the inode returned by each parent, keeps one bounded page per ancestor and never reads file contents. Concurrent mutations can affect later pages.
+
+File timestamps are Unix milliseconds. Creation time stays with the inode across writes, hard links, moves and GC. Modification time tracks logical writes, changed lengths and explicit `SetTimes`. A file stores equal timestamps once. Local directory times change with direct name edits. Striped directories report an unavailable modification time. The implicit root also lacks a creation time. No access times or POSIX change times are maintained. An unavailable timestamp is `-1`. For `SetTimes`, pass `-1` to leave a field unchanged. Explicit access-time changes return `UNSUPPORTED` without applying any other change.
+
 ### Paths and directory handles
 
 Use `sdk.Stat("/train/part-00", info)` to read the type, size and identity of one entry. When you need the contents, call `ReadFile`, `PRead` or `OpenFile` directly. The SDK passes the final name to that operation without a preliminary file lookup.
 
-Paths start at the filesystem root `/` and can contain up to 4,096 bytes including separators. Each component is 1–255 bytes. Empty components, NUL, `.`, `..` and a trailing slash outside the root are invalid. The SDK preserves the original bytes. A non-directory ancestor returns `INVALID_ARGUMENT`, a missing ancestor returns `NOT_FOUND`. A multi-component walk has no snapshot across requests.
+Each SDK starts in `/`. Working directory changes are local and can precede directory creation. A queued request captures the current directory before returning. The [path normalizer](src/client/paths.h) collapses internal repeated slashes, trailing slashes, `.` and `..`. It rejects traversal above the root, ambiguous leading `//`, embedded NUL and foreign authorities. A qualified URI uses `neofs://<cluster>-<namespace>-<filesystem>/path`. Raw paths preserve filename bytes. URI components use percent encoding. The absolute path limit is 4,096 bytes and each raw component is 1–255 bytes. Parent/name overloads always take one raw component. A non-directory ancestor returns `INVALID_ARGUMENT`, a missing ancestor returns `NOT_FOUND`. A multi-component walk has no snapshot across requests.
 
 For a single batch, pass the directory path once, for example `sdk.StatMany("/train", names, results)`. For repeated batches reuse a handle.
 
@@ -174,13 +200,13 @@ Check the call status and each item status. A handle identifies the resolved dir
 | `Stat(images, "a")` | 1 |
 | `StatMany(images, names, results)` | One per owner-local frame of up to `max_lookups_per_rpc` distinct names (256 at 128 MiB) |
 
-The installed [SDK](include/neofs/sdk.h) and [value types](include/neofs/types.h) are the application interface. The [path resolver](src/client/path.h) translates paths into directory identities. The [internal client](src/client/inode_client.h) implements `Lookup`, `LookupMany`, routing and peer calls. Its headers stay in the source tree. Recompile existing prototype callers and replace raw parent inode arguments with paths or `DirectoryHandle` values.
+The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/types.h) and [C ABI](include/neofs/c/sdk.h) form the application interface. The [path resolver](src/client/path.h) translates paths into directory identities. The [internal client](src/client/inode_client.h) implements `Lookup`, `LookupMany`, routing and peer calls. Its headers stay in the source tree. Recompile existing prototype callers and replace raw parent inode arguments with paths or `DirectoryHandle` values.
 
 ### Operation reference
 
 | Operation | Semantics |
 | --- | --- |
-| `OpenDir`, `Stat` | Resolve an absolute directory path to a handle or read the attributes of one entry. The returned inode is informational. |
+| `OpenDir`, `Stat` | Resolve a directory path to a handle or read the attributes of one entry. The returned inode is informational. |
 | `OpenDir`, `ReadDir`, `RewindDir`, `CloseDir` | Open a paged stream by path or directory handle. `ReadDir` returns an empty optional at EOF. |
 | `GetDirHandle`, `TellDir`, `SeekDir` | Get the resolved directory or save and restore a position within one open stream. |
 | `Exists`, `MkdirAll`, `Remove` | Check a path, create missing parents or remove a file or empty ordinary directory. |
@@ -218,15 +244,15 @@ For a temporary route cache miss or an explicit Peer rejection before dispatch, 
 
 ### POSIX compatibility
 
-The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes) exposes a mounted filesystem with selectable page cache modes. NeoFS applications call the [C++ SDK](include/neofs/sdk.h) directly. Applications that require an ordinary Linux mount cannot use this SDK unchanged.
+The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes) exposes a mounted filesystem with selectable page cache modes. NeoFS applications call the native C++ or C SDK directly. Applications that require an ordinary Linux mount cannot use this SDK unchanged.
 
 | POSIX area | SDK support | What full support requires |
 | --- | --- | --- |
-| Open, close and `fcntl` flags | Creation, exclusive open, truncation, access modes, append, `Dup`, `GetFileFlags` and `SetAppend`. The caller renews the lease. | Numeric file descriptors, `dup2`, `dup3` and close-on-exec need a process descriptor table. |
+| Open, close and `fcntl` flags | Creation, exclusive open, truncation, access modes, append, `Dup`, `GetFileFlags` and `SetAppend`. The opening SDK renews live handles by default. | Numeric file descriptors, `dup2`, `dup3` and close-on-exec need a process descriptor table. |
 | File IO and synchronization | Sequential, positioned, vectored and sparse IO. Writes wait for publication. File and directory barriers check the relevant owners. | Applications must order concurrent calls and reconcile ambiguous writes. There is no filesystem-wide snapshot or global write barrier. |
-| Name lookup and iteration | Absolute normalized paths, directory handles, opaque positions, named temporary objects and hash-ordered listings. Rename requires explicit `kReplace` for replacement. | Relative paths need a current directory model. Removing or replacing striped directories needs a distributed emptiness check and invalidation of cached directory identities. |
+| Name lookup and iteration | Qualified, relative and absolute paths, directory handles, opaque positions, named temporary objects and hash-ordered listings. Rename requires explicit `kReplace` for replacement. | Removing or replacing striped directories needs a distributed emptiness check and invalidation of cached directory identities. |
 | Links and special files | Regular files, directories and hard links to regular files, including across shards. | Symbolic links need a stored target and bounded path traversal including dangling links. FIFOs, devices and sockets need a host runtime. |
-| File attributes and `xattr` | `Stat` returns name, inode, directory flag, size and regular-file link count. `FStat` uses the open inode and leaves its name empty. | Timestamps and user attributes need durable records, atomic edits, replay and reclamation. Updating access time on each read would introduce writes. |
+| File attributes and `xattr` | `Stat` returns name, inode, type, length, link count, creation time and modification time. `FStat` uses the open inode and leaves its name empty. | Access time, change time, extended attributes and precise modification times on striped directories are unavailable. |
 | Permissions, ownership and [ACLs](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client) | The SDK checks handle access modes. `Exists` only checks presence. | `access`, `chmod`, `chown` and `umask` require trusted caller identities, persistent mode bits and checks by the owner on every access path. |
 | `flock` and `fcntl` locks | The open lease keeps an inode alive without excluding other opens. | Whole-file and byte-range locks need an owner identity, conflict rules, blocking and cancellation, expiration and failover behavior. |
 | Space accounting and allocation | Namespace usage estimates, sparse extension and data or hole discovery. | A guaranteed `posix_fallocate` requires capacity reservations that survive GC. Sparse extension alone reserves no space. |
@@ -346,7 +372,7 @@ neofs::Status ReadAfterUnlink(neofs::Sdk& sdk, neofs::DirectoryHandle parent,
 }
 ```
 
-The [open-file table](src/index/handles.cc) persists a token and deadline per open. Long-running users must call `RenewFile` before the 60 s deadline, for example every 20 s. An IO does not renew a handle. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. A new SDK process must acquire its own handles.
+The [open-file table](src/index/handles.cc) persists a token and deadline per open. By default the [renewal worker](src/client/file_renewal.h) starts on first open and renews live descriptions approximately every 20 seconds. It groups up to 64 tokens by home shard. Duplicates share one registration. Keep the opening SDK alive while using its handles, even when passing them to another SDK. With `auto_renew_files=false` the caller must use `RenewFile` before the 60-second deadline. Ordinary IO does not renew a handle. A long outage can expire a lease even with automatic renewal. The SDK never silently reopens a path. Set `NEOFS_TEST_IDLE_LEASE=1` when running `test-cluster.sh` to include an idle test longer than one lease. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. A new SDK process must acquire its own handles.
 
 ### Hard links
 
@@ -394,7 +420,7 @@ The directory's home shard keeps its [parent inode](src/index/parents.h) in memo
 
 ### Batches
 
-`StatMany` and `PRead` accept up to 4,096 names under one parent. The directory argument can be an absolute path or a handle. `StatMany` defaults to `ReadOrder::kDirectoryHash` for page reuse across large random windows. Pass `ReadOrder::kInput` to retain the original request packing. `PRead` defaults to input order and can use hash order for files from the same `IngestFiles` window.
+`StatMany` and `PRead` accept up to 4,096 names under one parent. The directory argument can be a path or a handle. `StatMany` defaults to `ReadOrder::kDirectoryHash` for page reuse across large random windows. Pass `ReadOrder::kInput` to retain the original request packing. `PRead` defaults to input order and can use hash order for files from the same `IngestFiles` window.
 
 ```cpp
 std::vector<neofs::StatResult> entries;
@@ -708,6 +734,8 @@ plugin/neofs/test-chaos.sh build-release-libcxx-ut --report /tmp/neofs-chaos.jso
 plugin/neofs/tests/sanitize.sh
 plugin/neofs/tests/sanitize.sh --thread
 ```
+
+The [native contract tests](tests/hdfs_contract.cc) cover time encoding, replay and batched renewal with a mix of expired, closed and live leases. The cluster script runs the [C11 client](tests/c_sdk.c) and [C++ checks](tests/hdfs_cluster.cc) on four owners. Set `NEOFS_TEST_IDLE_LEASE=1` for the full 60-second lease check. It compares 70 idle auto-renewed handles with a manual lease and a discarded duplicate.
 
 The [SDK tests](tests/sdk.cc) cover path validation and partial failures during attribute resolution. The [four-owner test](tests/sdk_cluster.cc) checks RPC counts, directory reuse, cross-SDK renames, competing exclusive opens, concurrent append positions and handle access after unlink using the public interface. The [internal ingest tests](tests/probe.cc) race two clients on 4,096 distinct names, check the winning values, fill only missing files after an owner outage and verify a renamed directory across owner restarts. The [storage tests](tests/storage.cc) check Blob error propagation, torn appends, missing dependencies, failed head switches and scattered overwrites across restarts. The integration test checks concurrent clients, forced rotation, forced shutdown, stale-owner fencing, duplicate owners, striped listing, partial batch results and installed package consumption. It also moves files between directories with a destination owner offline, checks both directories after restart and retries only the confirmed missing move. The [service tests](tests/service.cc) exercise the FIFO with the real wire codec and a controllable storage backend. They cover failed commits, lost replies, stale prefixes, concurrent remote checks and repeated same-name races. The sanitizer script uses GCC with AddressSanitizer and UndefinedBehaviorSanitizer on the service, components, storage and model tests. It requires the installed SDK headers. The separate `--thread` mode runs the component and service tests under ThreadSanitizer.
 

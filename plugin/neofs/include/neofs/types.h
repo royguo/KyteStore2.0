@@ -13,7 +13,7 @@
 namespace neofs {
 using Status = kytestore::Status;
 using Inode = uint64_t;
-// A lease survives NM process restarts. Renew explicitly before expiration.
+// A lease survives NM process restarts. The opening SDK renews live handles by default.
 // Treat the token as opaque and close the handle as soon as it is no longer needed.
 inline constexpr uint64_t kFileLeaseMs = 60000;
 class FileHandle {
@@ -50,9 +50,11 @@ enum class ReadOrder { kInput, kDirectoryHash };
 enum class DirectoryLayout { kLocal, kStriped };
 
 struct DirectoryOptions {
-  // Fixed at creation. One local shard by default, at most the formatted shard count.
-  // Wider directories are permanent. Their children choose their own layout.
+  // Explicit permanent layout across all shards, including on a single-shard filesystem.
+  static constexpr uint32_t kAllShards = UINT32_MAX;
+  // Fixed at creation. One local shard by default. Wider directories are permanent.
   uint32_t stripe_count = 1;
+  bool Valid(uint16_t shards) const { return stripe_count == kAllShards || (stripe_count && stripe_count <= shards); }
 };
 // An ordering hint for bulk ingest. Use ShardFor to determine placement for any directory.
 uint64_t DirectoryHash(std::string_view name);
@@ -122,8 +124,9 @@ struct Options {
   std::optional<uint32_t> max_reads_per_rpc =
       std::nullopt;  // 1..256 names or ranges per owner. Omit for automatic sizing.
   std::optional<uint32_t> async_read_depth =
-      std::nullopt;                                  // 1..4096 queued and running requests. Omit for automatic sizing.
-  uint16_t async_read_workers = 0;                   // Zero selects automatically. Bound by batch parallelism.
+      std::nullopt;                 // 1..4096 queued and running requests. Omit for automatic sizing.
+  uint16_t async_read_workers = 0;  // Zero selects automatically. Bound by batch parallelism.
+  bool auto_renew_files = true;     // One SDK worker renews active open descriptions, including idle files.
   std::optional<uint32_t> max_calls = std::nullopt;  // Foreground call slots, 1..32 within the work budget.
 };
 
@@ -147,13 +150,42 @@ struct FilesystemUsage {
   uint64_t physical_bytes = 0;  // Estimated allocated bytes including replicas and page rounding.
 };
 
+// Logical input split hint for data processing, independent of extent granularity.
+inline constexpr uint64_t kDefaultBlockSize = 128ull << 20;
+inline constexpr uint16_t kDefaultReplication = 3;
+inline constexpr int64_t kTimeUnavailable = -1;
+
+struct FilesystemStatus {
+  FilesystemUsage used;                     // Namespace consumption including space awaiting GC.
+  std::optional<uint64_t> capacity_bytes;   // Unknown without a namespace quota or backing pool size.
+  std::optional<uint64_t> remaining_bytes;  // Unknown when the allocator cannot report available space.
+};
+
+struct ContentSummary {
+  uint64_t file_count = 0;       // Visible file names, counting each hard link.
+  uint64_t directory_count = 0;  // Includes the starting directory.
+  uint64_t length = 0;           // Logical file bytes across these names, before replication.
+};
+
 struct FileInfo {
+  static constexpr int64_t access_time_ms = kTimeUnavailable;  // Reading never updates metadata.
+  uint64_t BlockSize() const { return inode && !directory ? kDefaultBlockSize : 0; }
+  uint16_t Replication() const { return inode && !directory ? kDefaultReplication : 0; }
+
   bool IsStriped() const;  // Whether this directory has a permanent distributed layout.
   std::string name;        // Final component, "/" for root, or empty for FStat on an open handle.
   Inode inode = 0;         // Stable across moves, including cross-shard rename. Zero means unset.
   bool directory = false;  // True for directories, false for regular files.
   uint64_t size = 0;       // File length in bytes, zero for directories.
   uint32_t nlink = 0;      // Regular-file names. Zero for directories and handles surviving the last unlink.
+  int64_t creation_time_ms = kTimeUnavailable;      // Unix milliseconds. Unavailable on the implicit root.
+  int64_t modification_time_ms = kTimeUnavailable;  // Unix milliseconds. Unavailable on striped directories.
+  void CopyAttributes(const FileInfo& other) {
+    size = other.size;
+    nlink = other.nlink;
+    creation_time_ms = other.creation_time_ms;
+    modification_time_ms = other.modification_time_ms;
+  }
 };
 
 using Entry = FileInfo;  // A directory listing returns the same attributes as Stat.

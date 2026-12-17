@@ -15,14 +15,21 @@ struct FileHandle::State {
     Description(const FilesystemInfo& info, OpenOptions options)
         : cluster(info.cluster_id), filesystem(info.filesystem_id), access(options.access), append(options.append) {}
 
-    OpenToken key;              // Immutable once the lease has been granted.
-    const uint64_t cluster;     // Cluster half of the superblock identity.
-    const uint64_t filesystem;  // Reject handles from a different or reformatted filesystem.
-    const FileAccess access;    // SDK access mode shared by duplicates.
-    std::atomic<bool> append;   // Also inspected outside the cursor lock by CopyFileRange.
-    std::mutex mutex;           // Serializes sequential IO, seeks, flag changes, Dup and Close.
-    uint64_t position = 0;      // Next sequential byte offset. Positioned IO bypasses this cursor.
-    size_t descriptors = 1;     // Live descriptor states, excluding closed aliases and plain C++ copies.
+    // Closed aliases can still retain this description. Drop the
+    // registration when the last live descriptor closes or is abandoned.
+    void ReleaseDescriptor() {
+      if (!--descriptors) renewal.reset();
+    }
+
+    std::shared_ptr<void> renewal;  // Shared registration released on final close or abandonment.
+    OpenToken key;                  // Immutable once the lease has been granted.
+    const uint64_t cluster;         // Cluster half of the superblock identity.
+    const uint64_t filesystem;      // Reject handles from a different or reformatted filesystem.
+    const FileAccess access;        // SDK access mode shared by duplicates.
+    std::atomic<bool> append;       // Also inspected outside the cursor lock by CopyFileRange.
+    std::mutex mutex;               // Serializes sequential IO, seeks, flag changes, Dup and Close.
+    uint64_t position = 0;          // Next sequential byte offset. Positioned IO bypasses this cursor.
+    size_t descriptors = 1;         // Live descriptor states, excluding closed aliases and plain C++ copies.
   };
   State(const FilesystemInfo& info, OpenOptions options) : file(std::make_shared<Description>(info, options)) {}
   explicit State(const std::shared_ptr<Description>& original) : file(original) {
@@ -34,7 +41,7 @@ struct FileHandle::State {
     // close. The last abandoned lease expires on the owner without SDK IO.
     if (!closed) {
       std::lock_guard lock(file->mutex);
-      --file->descriptors;
+      file->ReleaseDescriptor();
     }
   }
 
@@ -95,7 +102,7 @@ struct FileHandle::State {
     Status s;
     if (file->descriptors == 1) s = ops.CloseFile(file->key);
     if (s.ok() || s.code == KYTESTORE_CLOSED) {
-      --file->descriptors;
+      file->ReleaseDescriptor();
       closed = true;
     }
     return s;

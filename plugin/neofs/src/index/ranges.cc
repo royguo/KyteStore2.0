@@ -128,6 +128,7 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
     }
     item.entry.size = f.size;
     item.entry.nlink = f.nlink;
+    f.times.Describe(item.entry);
     if (r.destination >= f.size || !r.limit) continue;
     const uint64_t end = std::min<uint64_t>(r.destination + r.limit, f.size);
     // The first extent already arrived with the inode. Never prefetch

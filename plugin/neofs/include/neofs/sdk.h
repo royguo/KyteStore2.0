@@ -24,7 +24,7 @@ class DirectoryHandle {
   Inode directory_ = 0;      // Resolved directory, independent of its current path.
 };
 
-// Accept either an absolute path (borrowed for this call only) or an OpenDir result.
+// Accept either a path (borrowed for this call only) or an OpenDir result.
 using DirectoryRef = std::variant<std::string_view, DirectoryHandle>;
 
 // A bookmark from TellDir, valid only on its original open stream.
@@ -56,7 +56,8 @@ class DirectoryStream {
 };
 
 // Open once, then share among threads. Stop callers before destruction.
-// Use absolute paths without empty components, "." or "..". Each name is 1..255 bytes without NUL or slash.
+// Paths can be absolute, relative to this SDK, or qualified with GetUri().
+// Parent/name overloads always require one raw name, 1..255 bytes without NUL or slash.
 // A path walk observes each directory in turn. There is no snapshot across RPCs.
 // Transport failures after submission can return OUTCOME_UNKNOWN. Reconcile via Stat or ReadFile.
 class Sdk {
@@ -65,13 +66,25 @@ class Sdk {
   ~Sdk();
   Sdk(const Sdk&) = delete;
   Sdk& operator=(const Sdk&) = delete;
+  // Filesystem identity, path resolution and capacity.
   Status Open(const Options& options);
+  Status GetUri(std::string& out) const;
+  Status GetWorkingDirectory(std::string& out) const;
+  // Local only. The path can be selected before a directory exists.
+  Status SetWorkingDirectory(std::string_view path);
+  Status ResolvePath(std::string_view path, std::string& absolute) const;
+  Status MakeQualified(std::string_view path, std::string& uri) const;
+  uint64_t GetDefaultBlockSize() const { return kDefaultBlockSize; }
+  uint16_t GetDefaultReplication() const { return kDefaultReplication; }
+  Status GetStatus(FilesystemStatus& out) const;
+  Status GetContentSummary(std::string_view path, ContentSummary& out) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;  // Cached at Open.
 
   // Explicit paginated catalog query. Usage is approximate and may span concurrent commits.
   Status StatFS(FilesystemUsage& out) const;
   Status FStatFS(const FileHandle& handle, FilesystemUsage& out) const;  // Verify the lease before querying usage.
 
+  // Directory handles and streaming iteration.
   // "/" resolves locally. Reopen a path to follow its current binding after a rename or replacement.
   Status OpenDir(std::string_view path, DirectoryHandle& out) const;
   Status OpenDir(std::string_view path, DirectoryStream& out, uint32_t page_size = 128) const;
@@ -85,6 +98,10 @@ class Sdk {
   Status SeekDir(DirectoryStream& stream, const DirectoryPosition& position) const;
   Status RewindDir(DirectoryStream& stream) const;
   Status CloseDir(DirectoryStream& stream) const;
+
+  // File status and attributes. A time of -1 leaves that field unchanged.
+  // Access times are unsupported. A request to set both fails without changing either.
+  Status SetTimes(std::string_view path, int64_t mtime_ms, int64_t atime_ms = kTimeUnavailable) const;
   Status Stat(std::string_view path, FileInfo& out) const;
   Status Exists(std::string_view path, bool& found) const;  // Only NOT_FOUND means a confirmed absence.
   // Create local parents as needed. Options apply only to a newly created leaf.
@@ -97,6 +114,7 @@ class Sdk {
   Status StatMany(DirectoryRef parent, const std::vector<std::string>& names, std::vector<StatResult>& out,
                   ReadOrder order = ReadOrder::kDirectoryHash) const;
 
+  // Directory mutation, listing and shard placement.
   // The layout is immutable. kStriped selects all formatted shards even on a single-shard filesystem.
   Status Mkdir(std::string_view path, Entry& out, DirectoryOptions options = {}) const;
   Status Mkdir(std::string_view path, Entry& out, DirectoryLayout layout) const;
@@ -104,6 +122,12 @@ class Sdk {
   Status Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryLayout layout) const;
   Status Rmdir(std::string_view path) const;
   Status Rmdir(DirectoryRef parent, std::string_view name) const;
+  // ListStatus visits direct children (or the named file). The recursive
+  // overload of ListFiles visits only files. Paths are absolute. Returning
+  // an error stops the walk. References are valid only for this callback.
+  using Visitor = std::function<Status(std::string_view, const FileInfo&)>;
+  Status ListStatus(std::string_view path, const Visitor& visit) const;
+  Status ListFiles(std::string_view path, bool recursive, const Visitor& visit) const;
   // Pass an empty cursor initially, then the last successful next. Stop when next is empty.
   Status ListFiles(DirectoryRef directory, std::string_view cursor, uint32_t limit, Listing& out) const;
   // Independent cursors for parallel enumeration. Placement is computed locally for a handle.
@@ -136,7 +160,9 @@ class Sdk {
   Status Mkstemp(std::string& path_template, FileHandle& out) const;
   Status Mkdtemp(std::string& path_template) const;
 
-  // File handles carry a lease. Renew before kFileLeaseMs and close after the last use.
+  // Open file descriptions, renewal and synchronization.
+  // Automatic renewal lasts while the opening SDK and a descriptor are alive.
+  // With auto_renew_files=false call RenewFile before kFileLeaseMs.
   // Creation or truncation and lease acquisition share one owner edit. The default
   // opens an existing file for reading and writing. Each successful open starts at zero.
   Status OpenFile(std::string_view path, FileHandle& out, OpenOptions options = {}) const;
@@ -157,11 +183,15 @@ class Sdk {
   // Check the directory inode and every placement shard after completed edits.
   // This does not snapshot the directory or recursively flush open children.
   Status FSync(const DirectoryHandle& directory) const;
+  // Sequential and vectored IO.
   // Copies of a handle share one serialized position. Separate opens have
   // independent positions. A request transfers at most kMaxRangeBytes.
   // Read is short at EOF. Write accepts the entire buffer or reports an error.
   // On OUTCOME_UNKNOWN reconcile the write before proceeding or retrying.
   Status Read(const FileHandle& handle, uint32_t length, std::string& out) const;
+  // Positioned, exact-length read across RPC boundaries. READ_PAST_END
+  // leaves the result and sequential position unchanged.
+  Status ReadFully(const FileHandle& handle, uint64_t offset, size_t length, std::string& out) const;
   Status Write(const FileHandle& handle, std::string_view data) const;
   // kData and kHole take an absolute offset. NOT_FOUND means at/past EOF
   // or no later data. EOF is an implicit hole when starting before EOF.
@@ -192,7 +222,7 @@ class Sdk {
   Status PWrite(const FileHandle& handle, uint64_t offset, std::string_view data) const;
   // One atomic edit on a single open file. Supply 1..kMaxBatch nonempty ranges,
   // at most kMaxRangeBytes total. Later ranges win overlaps. No cursor movement.
-  // An uncertain reply applies to the whole edit. Requires an owner supporting v22.
+  // An uncertain reply applies to the whole edit.
   Status MultiPWrite(const FileHandle& handle, std::span<const WriteRange> ranges) const;
   Status Append(std::string_view path, std::string_view data, uint64_t& offset) const;
   Status Append(DirectoryRef parent, std::string_view name, std::string_view data, uint64_t& offset) const;
@@ -201,6 +231,7 @@ class Sdk {
   Status Truncate(DirectoryRef parent, std::string_view name, uint64_t size) const;
   Status Truncate(const FileHandle& handle, uint64_t size) const;
 
+  // Namespace changes and bulk operations.
   // Atomic per pair, including cross-owner moves. Replace accepts a regular file or an empty local
   // directory of matching type. Replacing another name of the same inode leaves both names intact.
   // A prepared participant can temporarily return BUSY.
@@ -241,10 +272,13 @@ class Sdk {
   // Atomic per pair. Check every status in input order and reconcile uncertain outcomes before retrying.
   Status RenameMany(DirectoryRef parent, DirectoryRef new_parent, const std::vector<RenameInput>& moves,
                     std::vector<BatchResult>& out, RenameMode mode = RenameMode::kNoReplace) const;
+  // Diagnostics.
   Status GetStats(uint16_t shard, Stats& out) const;
   ClientStats GetClientStats() const;  // Local snapshot, all zeros before Open. No network traffic.
 
  private:
+  Status Walk(std::string_view path, bool recursive, bool files_only, const Visitor& visit,
+              ContentSummary* counts) const;
   class Impl;
   std::unique_ptr<Impl> impl_;
 };

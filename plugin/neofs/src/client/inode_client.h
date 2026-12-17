@@ -33,6 +33,7 @@ class InodeClient {
   Status GetDirectoryShards(Inode parent, std::vector<uint16_t>& out) const;
   Status CreateFile(Inode parent, std::string_view name, Entry& out, std::string_view data = {}) const;
   Status ShardFor(Inode parent, std::string_view name, uint16_t& shard) const;
+  Status ResolveName(Inode parent, std::string_view name, Entry& out) const;
   Status Lookup(Inode parent, std::string_view name, Entry& out) const;
   Status ReadFile(Inode parent, std::string_view name, std::string& data) const;
   Status WriteFile(Inode parent, std::string_view name, std::string_view data) const;
@@ -40,11 +41,13 @@ class InodeClient {
   Status MultiPRead(Inode parent, const std::vector<RangeInput>& ranges, std::vector<BatchResult>& out) const;
   Status PWrite(Inode parent, std::string_view name, uint64_t offset, std::string_view bytes) const;
   Status Append(Inode parent, std::string_view name, std::string_view bytes, uint64_t& offset) const;
+  Status SetTimes(Inode parent, std::string_view name, uint64_t modified) const;
   Status Truncate(Inode parent, std::string_view name, uint64_t size) const;
   Status OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options = {}) const;
   Status SeekExtent(OpenToken handle, uint64_t offset, SeekWhence whence, uint64_t& result) const;
   Status FStat(OpenToken handle, FileInfo& out) const;
   Status RenewFile(OpenToken handle) const;
+  Status RenewFiles(std::span<const OpenToken> handles, std::span<kytestore_status_t> codes) const;
   Status CloseFile(OpenToken handle) const;
   Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;
   Status PWrite(OpenToken handle, uint64_t offset, std::string_view data) const;

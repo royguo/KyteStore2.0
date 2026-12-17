@@ -946,7 +946,7 @@ static void Exercise(const Options& options, std::string_view mode) {
   CHECK(a.GetFilesystemInfo(info).code == KYTESTORE_CLOSED);
   OK(a.Open(discover));
   OK(a.GetFilesystemInfo(info));
-  CHECK(info.shard_count == options.shard_count && info.version == 6 && info.filesystem_id);
+  CHECK(info.shard_count == options.shard_count && info.version == 7 && info.filesystem_id);
   if (mode.starts_with("fixed-")) return FixedWidth(options, a, mode);
   if (mode == "multi") {
     discover.shard_count = options.shard_count + 1;

@@ -1,0 +1,207 @@
+#include <future>
+
+#include "client/file_renewal.h"
+#include "client/paths.h"
+#include "owner.h"
+
+namespace neofs::test {
+static void TimesAndReplay() {
+  Owner owner;
+  constexpr int64_t created = 1750000000000;
+  owner.now = created;
+  auto dir = owner.Call({Op::Mkdir, kRoot, "dir"}).entries.at(0);
+  CHECK(dir.creation_time_ms == created && dir.modification_time_ms == created);
+  ++owner.now;
+  auto f = owner.Call({Op::Create, dir.inode, "file", 0, "abc"}).entries.at(0);
+  CHECK(f.creation_time_ms == created + 1 && f.modification_time_ms == created + 1);
+  CHECK(owner.Stat("dir").modification_time_ms == created + 1);
+  auto initial = owner.fs->Counters();
+  auto name = owner.Call({Op::Lookup, kRoot, "dir", 0, {}, kLookupIdentity});
+  CHECK(name.entries.at(0).inode == dir.inode && name.entries.at(0).creation_time_ms == -1);
+  CHECK(owner.fs->Counters().page_reads == initial.page_reads + 1);
+  ++owner.now;
+  owner.Call({Op::Append, dir.inode, "file", 0, "x"});
+  auto after = owner.fs->Counters();
+  CHECK(after.appends == initial.appends + 1 && after.syncs == initial.syncs + 1);
+  owner.Call({Op::Link, dir.inode, "file", kRoot, "alias"});
+  CHECK(owner.Stat("alias").creation_time_ms == created + 1);
+  CHECK(owner.Stat("alias").modification_time_ms == created + 2);
+  ++owner.now;
+  owner.Call({Op::SetTimes, kRoot, "alias", 0});
+  owner.Call({Op::Rename, dir.inode, "file", dir.inode, "renamed"});
+  owner.Call({Op::Unlink, dir.inode, "renamed"});
+  owner.Restart();
+  CHECK(owner.Stat("alias").modification_time_ms == 0);
+  CHECK(owner.Stat("dir").modification_time_ms == created + 3);
+  CHECK(owner.Stat("dir").creation_time_ms == created);
+  owner.Call({Op::SetTimes, kRoot, "alias", UINT64_MAX}, KYTESTORE_INVALID_ARGUMENT);
+  owner.Call({Op::SetTimes, kRoot, "dir", 42});
+  owner.Call({Op::Create, dir.inode, "bad", 0, "test"});
+  owner.Call({Op::SetTimes, kRoot, "dir", 52});
+  owner.Call({Op::Create, dir.inode, "bad"}, KYTESTORE_ALREADY_EXISTS);
+  CHECK(owner.Stat("dir").modification_time_ms == 52);
+  ++owner.now;
+  owner.Call({Op::Write, kRoot, "alias", 0, "changed"});
+  CHECK(owner.Stat("alias").modification_time_ms == created + 4);
+  ++owner.now;
+  owner.Call({Op::PWrite, kRoot, "alias", 0, "X"});
+  CHECK(owner.Stat("alias").modification_time_ms == created + 5);
+  ++owner.now;
+  owner.Call({Op::Truncate, kRoot, "alias", 1});
+  ++owner.now;
+  owner.Call({Op::Truncate, kRoot, "alias", 1});
+  owner.Call({Op::Append, kRoot, "alias"});
+  auto before = owner.fs->Counters();
+  CHECK(owner.Call({Op::Read, kRoot, "alias"}).data == "X");
+  CHECK(owner.Stat("alias").creation_time_ms == created + 1 && owner.Stat("alias").modification_time_ms == created + 6);
+  CHECK(owner.fs->Counters().appends == before.appends && owner.fs->Counters().syncs == before.syncs);
+  owner.Call({Op::Unlink, kRoot, "alias"});
+  owner.Call({Op::Create, kRoot, "alias"});
+  owner.Restart();
+  CHECK(owner.Stat("alias").creation_time_ms == created + 7);
+  Request upload{Op::Ingest, kRoot, "large", 0, std::string(kMaxRangeBytes, 'x')};
+  upload.input_size = kMaxRangeBytes + 1;
+  auto hidden = owner.Call(upload).entries.at(0);
+  owner.Call({Op::Lookup, kRoot, "large"}, KYTESTORE_NOT_FOUND);
+  upload.destination = kMaxRangeBytes;
+  upload.token = hidden.inode;
+  upload.data = "!";
+  ++owner.now;
+  owner.Call(upload);
+  owner.Restart();
+  auto published = owner.Stat("large");
+  CHECK(published.creation_time_ms == created + 7 && published.modification_time_ms == created + 8);
+  CHECK(owner.Stat("dir").modification_time_ms == 52);
+}
+
+static void TimeEncoding() {
+  File f;
+  f.times = Times::New(1750000000000);
+  auto single = f.Encode();
+  CHECK(single.size() == 8);
+  FileView view;
+  CHECK(view.Decode(single) && view.times.created == f.times.created && view.times.modified == f.times.modified);
+  f.times.modified = 0;
+  auto two = f.Encode();
+  CHECK(two.size() == 9 && view.Decode(two) && !view.times.modified);
+  for (size_t n = 0; n < two.size(); ++n) CHECK(!view.Decode(std::string_view(two).substr(0, n)));
+  f.times.created = UINT64_MAX;
+  CHECK(!view.Decode(f.Encode()));
+  Encoder e;
+  e.VarUInt(0);
+  e.U8(16);
+  e.VarUInt(9);
+  e.VarUInt(9);
+  CHECK(!view.Decode(e.bytes));
+  Reply reply, decoded;
+  reply.entries.push_back({"invalid", 65536, false, 0, 1, -2, 4});
+  CHECK(DecodeReply(EncodeReply(reply, KYTESTORE_OK), decoded).code == KYTESTORE_PROTOCOL_ERROR);
+  Request bad{Op::SetTimes, kRoot, "x", 1, "extra"};
+  CHECK(Validate(bad, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+}
+
+static void Paths() {
+  client::Paths paths;
+  paths.Open({3, 7, 7, 1, 4});
+  paths.Set("/a/b");
+  std::string storage;
+  auto expect = [&](std::string_view in, std::string_view result) {
+    CHECK(paths.Normalize(in, storage));
+    CHECK(in == result);
+  };
+  expect("./x", "/a/b/x");
+  expect("/x//y/./z/../", "/x/y");
+  expect("../..", "/");
+  expect("neofs://3-1-7", "/");
+  expect("neofs://3-1-7/root", "/root");
+  expect(paths.Qualified("/space %?/#/中文"), "/space %?/#/中文");
+  for (std::string_view invalid :
+       {"neofs://3-1-7/%", "neofs://3-1-7/%00", "neofs://3-1-7/%2F", "neofs://3-1-7/%2e%2E/a", "neofs://3-1-7/a#b"})
+    CHECK(!paths.Normalize(invalid, storage));
+  for (std::string_view in : {"", "//other/x", "hdfs://other/file", "neofs://3-2-7/a", "../../../above", "/../a"})
+    CHECK(!paths.Normalize(in, storage));
+  std::string long_name(256, 'x');
+  std::string_view path = long_name;
+  CHECK(!paths.Normalize(path, storage));
+}
+
+static void OwnerRenewal() {
+  Owner o;
+  Request open{Op::OpenFile, kRoot, "leases"};
+  open.limit = kOpenCreate;
+  OpenToken early, closed, live;
+  CHECK(DecodeHandle(o.Call(open).data, early));
+  o.now += 5000;
+  CHECK(DecodeHandle(o.Call(open).data, closed));
+  CHECK(DecodeHandle(o.Call(open).data, live));
+  Request close{Op::CloseFile, closed.inode, "_"};
+  close.direct = true;
+  close.token = closed.token;
+  o.Call(close);
+  o.now += kFileLeaseMs - 5000;
+  Request batch{Op::RenewFile, early.inode};
+  batch.direct = true;
+  batch.batch = {{EncodeHandle(early)}, {EncodeHandle(live)}, {EncodeHandle(closed)}};
+  auto invalid = batch;
+  invalid.batch[1].name.pop_back();
+  CHECK(Validate(invalid, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+  invalid = batch;
+  invalid.batch[1].name = EncodeHandle({live.inode + 1, live.token});
+  CHECK(Validate(invalid, 0, 2).code == KYTESTORE_INVALID_ARGUMENT);
+  const auto before = o.fs->Counters();
+  auto result = o.Call(batch);
+  CHECK(result.results.size() == 3 && result.results[0].status.code == KYTESTORE_CLOSED &&
+        result.results[1].status.ok() && result.results[2].status.code == KYTESTORE_CLOSED);
+  CHECK(o.fs->Counters().syncs == before.syncs + 1);
+  o.Restart();
+  o.now += 6000;
+  Request check{Op::Lookup, live.inode, "_"};
+  check.direct = true;
+  check.token = live.token;
+  o.Call(check);
+  check.token = early.token;
+  o.Call(check, KYTESTORE_CLOSED);
+  check.token = closed.token;
+  o.Call(check, KYTESTORE_CLOSED);
+}
+
+static void Renewal() {
+  using namespace std::chrono_literals;
+  std::promise<void> retried, release;
+  std::atomic<unsigned> calls = 0;
+  std::shared_ptr<void> abandoned;
+  {
+    client::FileRenewal keeper(
+        [&](auto keys, auto codes) {
+          CHECK(keys.size() == 1 && codes.size() == 1);
+          auto key = keys.front();
+          CHECK(key.inode == 65536 && key.token == 1);
+          if (++calls == 1) return Error(KYTESTORE_BUSY);
+          retried.set_value();
+          release.get_future().wait();
+          return Status{};
+        },
+        5ms);
+    OK(keeper.Start());
+    OK(keeper.Start());
+    auto active = keeper.Track({65536, 1});
+    auto duplicate = active;
+    active.reset();
+    CHECK(retried.get_future().wait_for(3s) == std::future_status::ready);
+    // Final close must not wait for an in-flight renewal or be re-added by its reply.
+    duplicate.reset();
+    release.set_value();
+    abandoned = keeper.Track({65536, 2});
+  }
+  abandoned.reset();
+  CHECK(calls == 2);
+}
+}  // namespace neofs::test
+
+int main() {
+  neofs::test::TimeEncoding();
+  neofs::test::TimesAndReplay();
+  neofs::test::Paths();
+  neofs::test::OwnerRenewal();
+  neofs::test::Renewal();
+}

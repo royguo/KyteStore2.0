@@ -109,6 +109,41 @@ void Workload::Paths(const std::string& prefix) {
         Require(usage.logical_bytes && usage.physical_bytes >= usage.logical_bytes, "retained bytes");
       },
       1, 1);
+  const auto local = std::max(65536u, count_);
+  Phase("GetUri", local, [&](Sdk& s, size_t) {
+    std::string x;
+    Verify(s.GetUri(x), "URI");
+  });
+  Phase("GetWorkingDirectory", local, [&](Sdk& s, size_t) {
+    std::string x;
+    Verify(s.GetWorkingDirectory(x), "cwd");
+  });
+  Phase("SetWorkingDirectory", local, [&](Sdk& s, size_t) { Verify(s.SetWorkingDirectory("/"), "use root"); });
+  Phase("ResolvePath", local, [&](Sdk& s, size_t) {
+    std::string x;
+    Verify(s.ResolvePath("./file", x), "resolve");
+  });
+  Phase("MakeQualified", local, [&](Sdk& s, size_t) {
+    std::string x;
+    Verify(s.MakeQualified("./file", x), "qualify");
+  });
+  Phase("GetDefaultBlockSize", local, [&](Sdk& s, size_t) { Require(s.GetDefaultBlockSize() > 0, "split size"); });
+  Phase("GetDefaultReplication", local, [&](Sdk& s, size_t) { Require(s.GetDefaultReplication() > 0, "replication"); });
+  Phase(
+      "GetStatus", 1,
+      [&](Sdk& s, size_t) {
+        FilesystemStatus x;
+        Verify(s.GetStatus(x), "usage");
+      },
+      1, 1);
+  Phase("SetTimes", n, [&](Sdk& s, size_t i) { Verify(s.SetTimes(paths[i], 1000), "mtime"); });
+  auto accept = [](std::string_view, const FileInfo&) { return Status{}; };
+  Phase("ListStatus", n, [&](Sdk& s, size_t i) { Verify(s.ListStatus(dirs[i], accept), "direct"); });
+  Phase("ListFiles.recursive", n, [&](Sdk& s, size_t i) { Verify(s.ListFiles(dirs[i], true, accept), "recursive"); });
+  Phase("GetContentSummary", n, [&](Sdk& s, size_t i) {
+    ContentSummary x;
+    Verify(s.GetContentSummary(dirs[i], x), "summary");
+  });
   Phase("Exists", n, [&](Sdk& s, size_t i) {
     bool exists;
     Verify(s.Exists(paths[i], exists), "exists");
@@ -255,9 +290,14 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     Verify(s.OpenFile(dir, names_[i], handles[i]), "open");
     Require(handles[i].inode == ids_[i] && handles[i].token, "open identity");
   });
-  Phase("RenewFile", count_, [&](Sdk& s, size_t i) { Verify(s.RenewFile(handles[i]), "renew"); });
   auto expected = value_;
   expected[value_.size() / 2] = 'p';
+  Phase("ReadFully", count_, [&](Sdk& s, size_t i) {
+    std::string bytes;
+    Verify(s.ReadFully(handles[i], 0, expected.size(), bytes), "read fully");
+    Require(bytes == expected, "read fully contents");
+  });
+  Phase("RenewFile", count_, [&](Sdk& s, size_t i) { Verify(s.RenewFile(handles[i]), "renew"); });
   Phase("FStat", count_, [&](Sdk& s, size_t i) {
     FileInfo info;
     Verify(s.FStat(handles[i], info), "handle stat");

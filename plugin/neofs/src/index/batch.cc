@@ -13,7 +13,9 @@ Status Directory::ReadGroup(std::span<const Request* const> requests, Reply& rep
     auto valid = Validate(*r, config_.shard, config_.options.shard_count);
     if (!valid.ok()) return valid;
     count += std::max<size_t>(1, r->batch.size());
-    if (r->op != first.op || r->parent != first.parent || count > limit) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (r->op != first.op || (r->op == Op::Lookup && r->limit != first.limit) || r->parent != first.parent ||
+        count > limit)
+      return Error(KYTESTORE_INVALID_ARGUMENT);
   }
   if (!parents_.Contains(first.parent)) return Error(KYTESTORE_NOT_FOUND);
   reply.results.resize(count);

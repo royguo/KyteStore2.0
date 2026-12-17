@@ -6,6 +6,8 @@
 #include "link_audit.h"
 
 namespace neofs::test {
+void HdfsOperations(Sdk& a, Sdk& b);
+void IdleLease(const Options& options, Sdk& a);
 static std::string Placed(Sdk& sdk, DirectoryRef parent, std::string prefix, uint16_t owner) {
   for (size_t i = 0;; ++i) {
     auto name = prefix + std::to_string(i);
@@ -25,7 +27,7 @@ static void HardLinks(Sdk& a, Sdk& b) {
   FileInfo original, info;
   OK(a.CreateFile(root, src, original, "training"));
   CHECK(original.nlink == 1);
-  CHECK(b.Link("/" + src, "/bad//name").code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(b.Link("/" + src, "/../name").code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(b.Link(root, src, DirectoryHandle{}, dst).code == KYTESTORE_INVALID_ARGUMENT);
   OK(b.Link("/" + src, "/" + dst));
   CHECK(a.Link(root, src, root, dst).code == KYTESTORE_ALREADY_EXISTS);
@@ -85,7 +87,7 @@ static void HardLinks(Sdk& a, Sdk& b) {
 static void AsyncPaths(Sdk& sdk, DirectoryHandle images) {
   auto attempts = sdk.GetClientStats().peer_rpcs;
   auto native = sdk.GetClientStats().async_peer_rpcs;
-  CHECK(sdk.ReadFileAsync("/a//b").get().status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.ReadFileAsync("/a/../../b").get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.PReadAsync(DirectoryHandle{}, "a", 0, 1).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.MultiPReadAsync(images, {{"a", 0, 1}, {"bad/name", 0, 2}}).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.GetClientStats().peer_rpcs == attempts);
@@ -334,7 +336,7 @@ static void DirectoryOperations(Sdk& a, Sdk& b) {
   CHECK(found);
   OK(a.MkdirAll("/"));
   auto before = a.GetClientStats().peer_rpcs;
-  CHECK(a.MkdirAll("/bad/suffix/..").code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.MkdirAll("/bad/suffix/../../../above-root").code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(a.MkdirAll("/bad/suffix", {5}).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(a.GetClientStats().peer_rpcs == before);
   OK(a.Exists("/bad", found));
@@ -540,7 +542,7 @@ static void Descriptors(Sdk& a, Sdk& b) {
   CHECK(a.GetClientStats().peer_rpcs == before + 1);
   OK(b.Unlink(concurrent));
   OK(b.Rmdir(dir));
-  for (std::string bad : {"bad-XXXXXX", "/tmp-XXXXX", "/tmp-XXXXXX.more", "/../XXXXXX"}) {
+  for (std::string bad : {"hdfs://bad/name-XXXXXX", "/tmp-XXXXX", "/tmp-XXXXXX.more", "/../XXXXXX"}) {
     CHECK(a.Mkstemp(bad, first).code == KYTESTORE_INVALID_ARGUMENT);
     CHECK(a.Mkdtemp(bad).code == KYTESTORE_INVALID_ARGUMENT);
   }
@@ -632,8 +634,8 @@ static void Paths(Sdk& a, Sdk& b) {
   OK(a.OpenDir("/", root));
   CHECK(a.Stat(DirectoryHandle{}, "file", info).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(a.OpenDir("//train", images).code == KYTESTORE_INVALID_ARGUMENT);
-  CHECK(a.Stat("/invalid/../file", info).code == KYTESTORE_INVALID_ARGUMENT);
-  CHECK(a.Rename("/valid/from", "/invalid//to").code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.Stat("/invalid/../../file", info).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.Rename("/valid/from", "neofs://foreign/invalid/to").code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(attempts() == initial);
 
   OK(a.Mkdir("/sdk", info));
@@ -837,6 +839,8 @@ int main(int argc, char** argv) {
       neofs::test::Descriptors(a, b);
       neofs::test::VectorIO(a);
       neofs::test::CompetingOpens(a, b);
+      neofs::test::HdfsOperations(a, b);
+      if (std::getenv("NEOFS_TEST_IDLE_LEASE")) neofs::test::IdleLease(options, a);
       for (unsigned i = 0; i < 128; ++i) pending.push_back(b.ReadFileAsync("/drain-read"));
     }
     for (auto& f : pending) {

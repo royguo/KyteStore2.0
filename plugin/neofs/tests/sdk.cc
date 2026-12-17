@@ -169,7 +169,7 @@ static void Redirects() {
   std::vector<StatResult> rows(7);
   for (unsigned i = 0; i < 3; ++i) rows[i].entry = {std::to_string(i), Inode{3 - i} << 16, false, 0};
   rows[3].entry = {"local", 65537, false, 42};
-  rows[4].entry = {"dir", 65536, true, 0};
+  rows[4].entry = {"dir", 65538, true, 0};  // Local to its name owner.
   rows[5].status = Error(KYTESTORE_NOT_FOUND);
   rows[6].entry = {"other", 65538, false, 0};
   unsigned calls = 0;

@@ -32,6 +32,8 @@ export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 "$build/rename"
 "$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/transaction.cc "${objects[@]}" -o "$build/service"
 timeout 60 "$build/service"
+"$compiler" "${flags[@]}" tests/hdfs_contract.cc "${objects[@]}" -o "$build/hdfs_contract"
+timeout 30 "$build/hdfs_contract"
 if [[ $sanitizers == thread ]]; then
     exit 0
 fi

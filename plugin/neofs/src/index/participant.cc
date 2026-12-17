@@ -25,7 +25,7 @@ Status FileSystem::Open(PublishedPrefix expected) {
   return {};
 }
 Status FileSystem::StageNamespaceEdit(const NamespaceEdit& m, bool preview) {
-  Tables t(journal_);
+  Tables t(journal_, Tables::Access::Edit, Now());
   auto& r = m.edit;
   auto count = config_.options.shard_count;
   const bool rename = IsRename(r.op);
@@ -67,6 +67,8 @@ Status FileSystem::StageNamespaceEdit(const NamespaceEdit& m, bool preview) {
       if (IsStriped(victim)) return Error(KYTESTORE_UNSUPPORTED);
       if (parents_.ParentOf(victim) != (rename ? r.destination : r.parent)) return Conflict();
       if (!Empty(victim)) return Error(KYTESTORE_BUSY);
+      auto drop = t.Drop(kDirectoryTimes, victim);
+      if (!drop.ok()) return drop;
       if (dst != config_.shard) {
         auto s = t.Drop(kParentLinks, victim);
         if (!s.ok()) return s;

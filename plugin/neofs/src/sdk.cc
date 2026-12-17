@@ -1,8 +1,10 @@
 #include "neofs/sdk.h"
 
+#include "client/file_renewal.h"
 #include "client/inode_client.h"
 #include "client/open_file.h"
 #include "client/path.h"
+#include "client/paths.h"
 #include "client/read_queue.h"
 
 namespace neofs {
@@ -13,14 +15,20 @@ class Sdk::Impl {
   client::InodeClient ops;  // Owns the peer, cached format and admission budget.
   FilesystemInfo info;      // Immutable identity, published only after a successful Open.
 
-  std::atomic<unsigned> readers{0};          // Concurrent synchronous point readers on this instance.
-  bool batch_handles = false;                // Respect explicit single-item or single-slot read configurations.
-  std::unique_ptr<client::ReadQueue> reads;  // Destroy and drain before releasing the peer or format.
+  client::Paths paths;                           // Local URI and working directory, isolated from other SDKs.
+  std::unique_ptr<client::FileRenewal> renewal;  // Stops after the read queue and before the peer.
+  std::atomic<unsigned> readers{0};              // Concurrent synchronous point readers on this instance.
+  bool batch_handles = false;                    // Respect explicit single-item or single-slot read configurations.
+  std::unique_ptr<client::ReadQueue> reads;      // Destroy and drain before releasing the peer or format.
 
   Status Open(const Options& options) {
     auto s = ops.Open(options);
     if (s.ok()) s = ops.GetFilesystemInfo(info);
     if (s.ok()) {
+      paths.Open(info);
+      if (options.auto_renew_files)
+        renewal = std::make_unique<client::FileRenewal>(
+            [this](auto keys, auto codes) { return ops.RenewFiles(keys, codes); });
       const auto limits = ops.GetClientStats();
       batch_handles = limits.settings.max_reads_per_rpc > 1 && limits.settings.async_read_depth > 1;
       reads = std::make_unique<client::ReadQueue>(ops, limits, info.shard_count,
@@ -42,10 +50,17 @@ class Sdk::Impl {
     return {};
   }
   auto LookupDirectory() const {
-    return [this](Inode id, std::string_view name, Entry& out) { return ops.Lookup(id, name, out); };
+    return [this](Inode id, std::string_view name, Entry& out) { return ops.ResolveName(id, name, out); };
   }
+  bool Normalize(DirectoryRef& ref, std::string& storage) const {
+    auto* path = std::get_if<std::string_view>(&ref);
+    return !path || paths.Normalize(*path, storage);
+  }
+
   Status Resolve(DirectoryRef ref, Inode& id) const {
     if (!info.filesystem_id) return Error(KYTESTORE_CLOSED);
+    std::string storage;
+    if (!Normalize(ref, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
     if (auto* path = std::get_if<std::string_view>(&ref))
       return client::PathResolver::Resolve(*path, id, LookupDirectory());
     const auto& handle = std::get<DirectoryHandle>(ref);
@@ -77,6 +92,8 @@ class Sdk::Impl {
 
   Status Point(DirectoryRef ref, std::string_view name, uint64_t offset, uint32_t length, bool whole,
                std::string& out) {
+    std::string storage;
+    if (!Normalize(ref, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
     return Concurrent(
         out,
         [&] {
@@ -102,6 +119,10 @@ class Sdk::Impl {
     auto* a = std::get_if<std::string_view>(&from);
     auto* b = std::get_if<std::string_view>(&to);
     if (a && b) {
+      std::string left, right;
+      const auto base = a->starts_with('/') && b->starts_with('/') ? std::string{} : paths.Get();
+      if (!paths.Normalize(*a, left, base) || !paths.Normalize(*b, right, base))
+        return Error(KYTESTORE_INVALID_ARGUMENT);
       s = client::PathResolver::Pair(*a, *b, first, second, LookupDirectory());
     } else {
       s = Resolve(from, first);
@@ -114,6 +135,52 @@ class Sdk::Impl {
 Sdk::Sdk() : impl_(std::make_unique<Impl>()) {}
 Sdk::~Sdk() = default;
 Status Sdk::Open(const Options& options) { return impl_->Open(options); }
+Status Sdk::GetUri(std::string& out) const {
+  if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+  out = impl_->paths.Uri();
+  return {};
+}
+Status Sdk::GetWorkingDirectory(std::string& out) const {
+  if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+  out = impl_->paths.Get();
+  return {};
+}
+Status Sdk::SetWorkingDirectory(std::string_view path) {
+  std::string absolute;
+  auto s = ResolvePath(path, absolute);
+  if (!s.ok()) return s;
+  // Hadoop permits selecting a path before mkdir. Existence and type
+  // belong to each subsequent operation, including after a rename.
+  impl_->paths.Set(std::move(absolute));
+  return {};
+}
+Status Sdk::ResolvePath(std::string_view path, std::string& out) const {
+  if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  out.assign(path);
+  return {};
+}
+Status Sdk::MakeQualified(std::string_view path, std::string& out) const {
+  std::string absolute;
+  auto s = ResolvePath(path, absolute);
+  if (s.ok()) out = impl_->paths.Qualified(absolute);
+  return s;
+}
+Status Sdk::SetTimes(std::string_view path, int64_t mtime, int64_t atime) const {
+  if (mtime < -1 || atime < -1) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (atime != kTimeUnavailable) return Error(KYTESTORE_UNSUPPORTED);
+  if (mtime == kTimeUnavailable) {
+    FileInfo info;
+    return Stat(path, info);
+  }
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (path == "/") return Error(KYTESTORE_UNSUPPORTED);
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->At(leaf.parent, [&](Inode parent) { return impl_->ops.SetTimes(parent, leaf.name, mtime); });
+}
 Status Sdk::GetFilesystemInfo(FilesystemInfo& out) const { return impl_->ops.GetFilesystemInfo(out); }
 Status Sdk::OpenDir(std::string_view path, DirectoryHandle& out) const {
   Inode id;
@@ -224,17 +291,18 @@ Status Sdk::Exists(std::string_view path, bool& found) const {
 }
 Status Sdk::MkdirAll(std::string_view path, DirectoryOptions options) const {
   if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
-  if (!client::ValidPath(path) || !options.stripe_count || options.stripe_count > impl_->info.shard_count)
+  std::string normalized;
+  if (!impl_->paths.Normalize(path, normalized) || !options.Valid(impl_->info.shard_count))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   Inode parent = kRoot;
   while (path.size() > 1) {
     auto name = client::NextName(path);
     FileInfo item;
-    auto s = impl_->ops.Lookup(parent, name, item);
+    auto s = impl_->ops.ResolveName(parent, name, item);
     if (s.code == KYTESTORE_NOT_FOUND) {
       s = impl_->ops.Mkdir(parent, name, item, path.empty() ? options : DirectoryOptions{});
       // The winner may have created a file. Verify its type and use its actual inode.
-      if (s.code == KYTESTORE_ALREADY_EXISTS) s = impl_->ops.Lookup(parent, name, item);
+      if (s.code == KYTESTORE_ALREADY_EXISTS) s = impl_->ops.ResolveName(parent, name, item);
     }
     if (!s.ok()) return s;
     if (!item.directory) return Error(KYTESTORE_ALREADY_EXISTS);
@@ -244,7 +312,8 @@ Status Sdk::MkdirAll(std::string_view path, DirectoryOptions options) const {
 }
 Status Sdk::Remove(std::string_view path) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return impl_->At(leaf.parent, [&](Inode parent) {
     // Optimize regular files. Only a definitive type rejection can fall
     // through to a second operation, which checks emptiness on the owner.
@@ -254,6 +323,8 @@ Status Sdk::Remove(std::string_view path) const {
 }
 
 Status Sdk::Stat(std::string_view path, FileInfo& out) const {
+  std::string root_storage;
+  if (!impl_->paths.Normalize(path, root_storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (path == "/") {
     if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
     out = {"/", kRoot, true, 0};
@@ -272,12 +343,14 @@ Status Sdk::StatMany(DirectoryRef parent, const std::vector<std::string>& names,
 }
 Status Sdk::Mkdir(std::string_view path, Entry& out, DirectoryOptions options) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return Mkdir(leaf.parent, leaf.name, out, options);
 }
 Status Sdk::Mkdir(std::string_view path, Entry& out, DirectoryLayout layout) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return Mkdir(leaf.parent, leaf.name, out, layout);
 }
 Status Sdk::Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryOptions options) const {
@@ -288,7 +361,8 @@ Status Sdk::Mkdir(DirectoryRef parent, std::string_view name, Entry& out, Direct
 }
 Status Sdk::Rmdir(std::string_view path) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return Rmdir(leaf.parent, leaf.name);
 }
 Status Sdk::Rmdir(DirectoryRef parent, std::string_view name) const {
@@ -309,7 +383,8 @@ Status Sdk::ShardFor(DirectoryRef parent, std::string_view name, uint16_t& shard
 }
 Status Sdk::CreateFile(std::string_view path, Entry& out, std::string_view data) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return CreateFile(leaf.parent, leaf.name, out, data);
 }
 Status Sdk::CreateFile(DirectoryRef parent, std::string_view name, Entry& out, std::string_view data) const {
@@ -317,7 +392,8 @@ Status Sdk::CreateFile(DirectoryRef parent, std::string_view name, Entry& out, s
 }
 Status Sdk::ReadFile(std::string_view path, std::string& data) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return ReadFile(leaf.parent, leaf.name, data);
 }
 Status Sdk::ReadFile(DirectoryRef parent, std::string_view name, std::string& data) const {
@@ -325,16 +401,21 @@ Status Sdk::ReadFile(DirectoryRef parent, std::string_view name, std::string& da
 }
 std::future<ReadResult> Sdk::ReadFileAsync(std::string_view path) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return client::ReadQueue::Failure(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path))
+    return client::ReadQueue::Failure(KYTESTORE_INVALID_ARGUMENT);
   return ReadFileAsync(leaf.parent, leaf.name);
 }
 std::future<ReadResult> Sdk::ReadFileAsync(DirectoryRef parent, std::string_view name) const {
+  std::string storage;
+  if (!impl_->Normalize(parent, storage)) return client::ReadQueue::Failure<ReadResult>(KYTESTORE_INVALID_ARGUMENT);
   return impl_->reads ? impl_->reads->Point(parent, name, 0, kMaxFileBytes, true)
                       : client::ReadQueue::Failure(KYTESTORE_CLOSED);
 }
 Status Sdk::WriteFile(std::string_view path, std::string_view data) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return WriteFile(leaf.parent, leaf.name, data);
 }
 Status Sdk::WriteFile(DirectoryRef parent, std::string_view name, std::string_view data) const {
@@ -342,7 +423,8 @@ Status Sdk::WriteFile(DirectoryRef parent, std::string_view name, std::string_vi
 }
 Status Sdk::Unlink(std::string_view path) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return Unlink(leaf.parent, leaf.name);
 }
 Status Sdk::Unlink(DirectoryRef parent, std::string_view name) const {
@@ -350,7 +432,8 @@ Status Sdk::Unlink(DirectoryRef parent, std::string_view name) const {
 }
 Status Sdk::OpenFile(std::string_view path, FileHandle& out, OpenOptions options) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return OpenFile(leaf.parent, leaf.name, out, options);
 }
 Status Sdk::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options) const {
@@ -358,9 +441,14 @@ Status Sdk::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out
   return impl_->At(parent, [&](Inode id) {
     // Allocate the cursor before the mutation. Publish it to the caller
     // only after the owner has durably granted a valid token.
+    if (impl_->renewal) {
+      auto s = impl_->renewal->Start();
+      if (!s.ok()) return s;
+    }
     auto state = std::make_shared<FileHandle::State>(impl_->info, options);
     auto s = impl_->ops.OpenFile(id, name, state->file->key, options);
     if (!s.ok()) return s;
+    if (impl_->renewal) state->file->renewal = impl_->renewal->Track(state->file->key);
     out.inode = state->file->key.inode;
     out.token = state->file->key.token;
     out.state_ = std::move(state);
@@ -463,7 +551,8 @@ Status Sdk::CopyFileRange(const FileHandle& source, uint64_t from, const FileHan
 
 Status Sdk::PRead(std::string_view path, uint64_t offset, uint32_t length, std::string& out) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return PRead(leaf.parent, leaf.name, offset, length, out);
 }
 Status Sdk::PRead(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
@@ -476,11 +565,15 @@ Status Sdk::PRead(const FileHandle& h, uint64_t offset, uint32_t length, std::st
 }
 std::future<ReadResult> Sdk::PReadAsync(std::string_view path, uint64_t offset, uint32_t length) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return client::ReadQueue::Failure(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path))
+    return client::ReadQueue::Failure(KYTESTORE_INVALID_ARGUMENT);
   return PReadAsync(leaf.parent, leaf.name, offset, length);
 }
 std::future<ReadResult> Sdk::PReadAsync(DirectoryRef parent, std::string_view name, uint64_t offset,
                                         uint32_t length) const {
+  std::string storage;
+  if (!impl_->Normalize(parent, storage)) return client::ReadQueue::Failure<ReadResult>(KYTESTORE_INVALID_ARGUMENT);
   return impl_->reads ? impl_->reads->Point(parent, name, offset, length, false)
                       : client::ReadQueue::Failure(KYTESTORE_CLOSED);
 }
@@ -490,7 +583,8 @@ std::future<ReadResult> Sdk::PReadAsync(const FileHandle& h, uint64_t offset, ui
 }
 Status Sdk::PWrite(std::string_view path, uint64_t offset, std::string_view data) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return PWrite(leaf.parent, leaf.name, offset, data);
 }
 Status Sdk::PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const {
@@ -506,7 +600,8 @@ Status Sdk::MultiPWrite(const FileHandle& h, std::span<const WriteRange> ranges)
 }
 Status Sdk::Append(std::string_view path, std::string_view data, uint64_t& offset) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return Append(leaf.parent, leaf.name, data, offset);
 }
 Status Sdk::Append(DirectoryRef parent, std::string_view name, std::string_view data, uint64_t& offset) const {
@@ -518,7 +613,8 @@ Status Sdk::Append(const FileHandle& h, std::string_view data, uint64_t& offset)
 }
 Status Sdk::Truncate(std::string_view path, uint64_t size) const {
   client::Leaf leaf;
-  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return Truncate(leaf.parent, leaf.name, size);
 }
 Status Sdk::Truncate(DirectoryRef parent, std::string_view name, uint64_t size) const {
@@ -530,7 +626,11 @@ Status Sdk::Truncate(const FileHandle& h, uint64_t size) const {
 }
 Status Sdk::Link(std::string_view existing_path, std::string_view new_path) const {
   client::Leaf from, to;
-  if (!from.Split(existing_path) || !to.Split(new_path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string left, right;
+  const auto base = impl_->paths.Get();
+  if (!impl_->paths.Normalize(existing_path, left, base) || !impl_->paths.Normalize(new_path, right, base) ||
+      !from.Split(existing_path) || !to.Split(new_path))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
   return Link(from.parent, from.name, to.parent, to.name);
 }
 Status Sdk::Link(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name) const {
@@ -539,7 +639,11 @@ Status Sdk::Link(DirectoryRef parent, std::string_view name, DirectoryRef new_pa
 }
 Status Sdk::Rename(std::string_view path, std::string_view target, RenameMode mode) const {
   client::Leaf from, to;
-  if (!from.Split(path) || !to.Split(target)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string left, right;
+  const auto base = impl_->paths.Get();
+  if (!impl_->paths.Normalize(path, left, base) || !impl_->paths.Normalize(target, right, base) || !from.Split(path) ||
+      !to.Split(target))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
   return Rename(from.parent, from.name, to.parent, to.name, mode);
 }
 Status Sdk::Rename(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name,
@@ -557,10 +661,16 @@ Status Sdk::MultiPRead(DirectoryRef parent, const std::vector<RangeInput>& range
 }
 std::future<ReadBatchResult> Sdk::PReadAsync(DirectoryRef parent, const std::vector<std::string>& names,
                                              ReadOrder order) const {
+  std::string storage;
+  if (!impl_->Normalize(parent, storage))
+    return client::ReadQueue::Failure<ReadBatchResult>(KYTESTORE_INVALID_ARGUMENT);
   return impl_->reads ? impl_->reads->Files(parent, names, order)
                       : client::ReadQueue::Failure<ReadBatchResult>(KYTESTORE_CLOSED);
 }
 std::future<ReadBatchResult> Sdk::MultiPReadAsync(DirectoryRef parent, const std::vector<RangeInput>& ranges) const {
+  std::string storage;
+  if (!impl_->Normalize(parent, storage))
+    return client::ReadQueue::Failure<ReadBatchResult>(KYTESTORE_INVALID_ARGUMENT);
   return impl_->reads ? impl_->reads->Ranges(parent, ranges)
                       : client::ReadQueue::Failure<ReadBatchResult>(KYTESTORE_CLOSED);
 }
