@@ -219,6 +219,23 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     Verify(read.status, "async handle read");
     Require(read.data == expected, "async handle bytes");
   });
+  // Queue independent handle reads before collecting any result, even with
+  // one caller. Keep the original one-at-a-time phase for comparison.
+  const auto windows = count_ / batch_;
+  Phase(
+      "PReadAsync.handle.window", windows * passes_,
+      [&](Sdk& s, size_t i) {
+        const auto first = (i % windows) * batch_;
+        std::vector<std::future<ReadResult>> pending;
+        pending.reserve(batch_);
+        for (size_t j = first; j < first + batch_; ++j) pending.push_back(s.PReadAsync(handles[j], 0, value_.size()));
+        for (auto& future : pending) {
+          auto result = future.get();
+          Verify(result.status, "queued handle read");
+          Require(result.data == expected, "queued handle bytes");
+        }
+      },
+      batch_);
   Phase("PWrite.handle", count_,
         [&](Sdk& s, size_t i) { Verify(s.PWrite(handles[i], 0, replacement_), "handle overwrite"); });
   Phase("Append.handle", count_, [&](Sdk& s, size_t i) {

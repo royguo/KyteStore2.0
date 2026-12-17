@@ -1,3 +1,4 @@
+#include "budget.h"
 #include "workload.h"
 
 namespace neofs::bench {
@@ -282,6 +283,7 @@ int main(int argc, char** argv) {
   }
   using neofs::bench::Number;
   neofs::Options options;
+  options.resources = neofs::bench::ClientBudget();
   options.coordinator_endpoints = argv[1];
   options.shard_count = Number(argv[2], 1, 64);
   auto threads = Number(argv[3], 1, 64);

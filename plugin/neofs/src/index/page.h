@@ -34,7 +34,7 @@ struct Position {
 };
 struct PageKey {
   Inode directory = 0;  // Parent of every record on the page.
-  Position low;         // Inclusive range boundary, stable if the splitting entry is deleted.
+  Position low;         // Inclusive lower bound. Extent leaves track their first surviving start.
   auto operator<=>(const PageKey&) const = default;
 };
 // An uncommitted field owns its bytes or borrows the input of a staged edit.

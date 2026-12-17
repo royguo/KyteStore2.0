@@ -33,7 +33,7 @@ timeout 60 "$build/service"
 if [[ $sanitizers == thread ]]; then
     exit 0
 fi
-for test in unit filesystem layout storage model ingest ranges stream_model extent_model; do
+for test in unit filesystem layout storage model ingest ranges stream_model extent_index extent_model; do
     "$compiler" "${flags[@]}" "tests/$test.cc" "${objects[@]}" -o "$build/$test"
 done
 "$build/unit"
@@ -43,5 +43,6 @@ done
 "$build/ingest"
 "$build/ranges"
 "$build/stream_model"
+"$build/extent_index"
 "$build/extent_model"
 "$build/model" "${1:-6}" "${2:-150}"

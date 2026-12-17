@@ -37,7 +37,8 @@ def exercise(args, work):
                           default_chunks=True, image_mib=args.disk_mib, ms_options=ms_options(args.plan))
         stack.callback(cluster.close)
         cluster.bootstrap()
-        subprocess.run([args.build.resolve() / "neofs_metaserver", "mkfs", "--coordinator=" + cluster.address,
+        budget = ["--cpus=2" if args.limited else "--cpus=4", "--memory-mib=1024"]
+        subprocess.run([args.build.resolve() / "neofs_metaserver", "mkfs", "--coordinator=" + cluster.address, *budget,
                         "--shards=2", f"--segment-bytes={args.segment_bytes}",
                         f"--segments={args.segments}"],
                        env=env, check=True, timeout=45, stdout=subprocess.DEVNULL)
@@ -54,11 +55,9 @@ def exercise(args, work):
         def start(shard):
             log = work / f"neofs-{shard}-{epoch[shard]}.log"
             epoch[shard] += 1
-            argv = [args.build.resolve() / "neofs_metaserver", "--coordinator=" + cluster.address,
+            argv = [args.build.resolve() / "neofs_metaserver", "--coordinator=" + cluster.address, *budget,
                     "--shards=2", f"--shard={shard}", "--lease-ms=5000", f"--cache-pages={args.cache_pages}",
                     f"--segment-bytes={args.segment_bytes}", f"--segments={args.segments}", f"--deltas={args.deltas}", "--verify-on-open=on"]
-            if args.limited:
-                argv += ["--memory-mib=1024", "--cpus=2"]
             before = time.monotonic()
             with log.open("w") as f:
                 p = subprocess.Popen(argv, env=env, stdout=f, stderr=f)

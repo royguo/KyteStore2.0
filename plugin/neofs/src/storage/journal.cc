@@ -247,6 +247,9 @@ Status Journal::CheckPage(const PageKey& key, const Location& ref, std::string_v
   return ValidRecords(key, out) ? Status{} : Corrupt();
 }
 bool Journal::ValidRecords(const PageKey& key, const Page& page) const {
+  // A stale fence can hide a run starting in the preceding leaf.
+  if (key.directory == kExtents && !page.empty() && !key.low.name.empty() && key.low != page.begin()->first)
+    return false;
   for (const auto& [pos, r] : page) {
     if (Internal(key.directory)) {
       if (!NumericKey(pos.name) || r.directory || !r.embedded || r.inode != key.directory) return false;

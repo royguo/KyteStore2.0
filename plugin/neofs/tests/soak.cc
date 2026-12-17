@@ -54,6 +54,7 @@ class Soak {
   Soak(const std::string& coordinator, unsigned seed, unsigned rate, bool batches)
       : seed_(seed), rate_(rate), batches_(batches) {
     Options o;
+    o.resources = {4, 128ull << 20};
     o.coordinator_endpoints = coordinator;
     o.shard_count = 2;
     for (auto& client : clients_) OK(client.Open(o));

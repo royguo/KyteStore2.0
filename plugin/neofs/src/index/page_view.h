@@ -16,6 +16,7 @@ class CompactPage {
   size_t size() const { return block_.size(); }
   size_t StorageBytes() const { return block_.StorageBytes(); }
   bool Find(const Position& key, RecordView& out) const;
+  bool NumericFloor(const Position& key, uint64_t& sub, RecordView& out) const;
   void Expand(Page& out) const;
   bool AppendAfter(const Position& after, size_t limit, std::vector<Entry>& out) const;
   // Visit the cached encoding for a streaming merge. All slices are borrowed.
@@ -45,6 +46,15 @@ class PageView {
     if (compact_) return compact_->Find(key, out);
     auto it = rows_->find(key);
     if (it == rows_->end()) return false;
+    out = Borrow(it->second);
+    return true;
+  }
+  // Greatest subkey at or below the request, scoped to one numeric owner.
+  bool NumericFloor(const Position& key, uint64_t& sub, RecordView& out) const {
+    if (compact_) return compact_->NumericFloor(key, sub, out);
+    auto it = rows_->upper_bound(key);
+    if (it == rows_->begin() || (--it)->first.rank != key.rank) return false;
+    sub = NumberAt(it->first.name, 9);
     out = Borrow(it->second);
     return true;
   }

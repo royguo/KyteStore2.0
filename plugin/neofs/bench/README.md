@@ -2,14 +2,32 @@
 
 Use the repository build that produced the installed KyteStore SDK and server programs. The examples assume the core test binaries are in `build-release-libcxx-ut`, with PostgreSQL available locally. The runner builds a C++ consumer of the installed NeoFS package. It uses a private PostgreSQL database, one Coordinator, one MS, four local AIO ChunkServers and one NeoFS process per requested shard. All fixtures are disposable. These are loopback tests on one host.
 
+The launcher gives each owner `--nm-cpus 4 --nm-memory-mib 1024` and each SDK instance `--sdk-cpus 4 --sdk-memory-mib 128` by default. Override these independently. The owner derives its retained page budget unless `--cache-pages` is supplied. Zero forces cold reads. The separate `--reopen-cache-pages` verification profile defaults to zero. For direct binary runs, set `NEOFS_BENCH_SDK_CPUS` and `NEOFS_BENCH_SDK_MEMORY_MIB` explicitly. These budgets apply to each instance, even when several share one host.
+
+## WEKA reference per dedicated core
+
+Use the following fixed references for NeoFS comparisons. Divide the [published multi-client totals](https://docs.weka.io/performance/testing-weka-system-performance) by the [dedicated cores across eight backends and eight clients](https://docs.weka.io/performance/testing-weka-system-performance/test-environment-details). These are aggregate rates per configured core. The examples use DPDK clients and 4+2 protection. They do not measure a single core in isolation.
+
+| WEKA deployment | Dedicated cores | 4 KiB random read IOPS | IOPS/core | Create/s/core | Stat/s/core | Delete/s/core |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AWS | 8 × (7 + 4) = 88 | 1,978,330 | 22,481.02 | 904.53 | 21,940.01 | 1,336.86 |
+| SuperMicro | 8 × (19 + 6) = 200 | 4,346,330 | 21,731.65 | 1,172.36 | 16,286.97 | 1,808.78 |
+
+WEKA uses fio `randread`, 4 KiB blocks, 2 GiB files, 64 jobs, queue depth 8, direct IO and libaio for 30 seconds. The metadata columns use MDTest. Keep these baselines separate from the single-client measurements in the same report.
+
+For NeoFS report verified reads per second divided by the total configured CPU budget. On a shared host, include the generator, SDK, NM, Blob services and database in the quota once. Report actual CPU use separately. For open-file random reads use `PReadAsync(FileHandle, ...)` with outstanding requests. Compare `max_reads_per_rpc=1` against the default on the same workload. Report file sizes, concurrency, cache limits, content hits, reads per Peer RPC, p99 latency and errors. Separate cache hits from reads that reach the ChunkServers. A loopback run in a shared vCPU quota and a distributed fio run measure different systems.
+
 ## Every public SDK method
 
 Run from the plugin root with the installed SDK and server from the same build. Use a fresh path for each report.
 
 ```bash
 ./bench.sh --all-apis --shards 2 --files 512 --threads 8 --clients 2 --batch 16 --passes 3 --rounds 3 --report api.jsonl
+./bench.sh --all-apis --shards 2 --files 512 --threads 8 --clients 2 --batch 16 --passes 3 --rounds 3 --read-rpc-items 1 --report single.jsonl
 ./bench.sh --all-apis --shards 2 --files 256 --batch 16 --passes 1 --cache-pages 0 --metrics --report cold.jsonl
 ```
+
+Compare `PReadAsync.handle.window` in `api.jsonl` and `single.jsonl` to isolate the effect of SDK grouping on concurrent small-file reads. Both runs use the same submission window. The second limits each read RPC to one item. This phase reads the first block of each file. Random offsets inside large files require a separate workload.
 
 The [API workload](api.cc) uses 4 KiB files by default. Use `--bytes 1024` for inline files. Each round verifies identities, offsets, contents, listing order and cleanup. A failure stops the run. Choose a file count divisible by the batch size with at least one batch per thread. Keep each handle sequence below the 60 s lease, including pauses for metrics. Use more rounds instead of a very large file count for this test.
 
@@ -19,7 +37,7 @@ The [API workload](api.cc) uses 4 KiB files by default. Use `--bytes 1024` for i
 * `ListFiles` and `ListShard` each time one full page with a previously checked cursor. The regular workload separately measures complete walks. The `entries_per_call` field carries the page or batch width.
 * `Rename` and `RenameMany` stay on one owner per pair. On a multi-shard filesystem `Rename.cross` measures one transaction at a time, followed by reads of the moved files. Every request still passes through the public SDK. `peer_rpcs` includes SDK retries and redirects during the timed operation. It excludes the two statistics snapshots, background renewals and participant RPCs between owners.
 * `IngestFiles.local` times local reads plus ingest. File preparation and cleanup are outside the timed phase. `IngestFiles.callback` uses an in-memory producer. Use the streaming test below to exercise multiple frames per file.
-* `ReadFileAsync` and `PReadAsync.name` submit `--batch` independent futures per worker before collecting the results. Each reported latency covers one complete window. `PReadAsync.files` and `MultiPReadAsync` submit one explicit window. The workload sizes the SDK queue to cover the outstanding requests from all its callers. `grouped_reads` and `read_groups` count individual reads grouped by the SDK and the resulting groups before routing. Compare `peer_rpcs` and `entries_s` for the network cost and throughput. `async_peer_rpcs` counts the subset of requests admitted by the native asynchronous Peer client.
+* `PReadAsync.handle` waits for each handle read. `PReadAsync.handle.window`, `ReadFileAsync` and `PReadAsync.name` submit `--batch` independent futures per worker before collecting the results. Each reported latency covers one complete window. `PReadAsync.files` and `MultiPReadAsync` submit one explicit window. The workload sizes the SDK queue to cover the outstanding requests from all its callers. `grouped_reads` and `read_groups` count individual reads grouped by the SDK and the resulting groups. Compare `peer_rpcs` and `entries_s` for the network cost and throughput. `async_peer_rpcs` counts the subset of requests admitted by the native asynchronous Peer client.
 * The timed phases form a sequence. For example, `PRead.name` follows `ReadFile` and an equal-size overwrite. `MultiPRead` follows `PRead.files` and `WriteFiles`. These reads can hit a refreshed content cache. Use `--cache-pages 0` for uncached owner reads. Both page and content hits count separately from Blob calls.
 * Compare several runs in alternating order. Batch results report both calls per second and files per second. To study IO amplification divide demand reads, metadata syncs, data syncs and CS operations separately by `operations * entries_per_call`. A gather can still issue multiple CS requests.
 
@@ -155,7 +173,7 @@ plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --stripes 1 
 
 Add `--read-order hash` to compare `ReadOrder::kDirectoryHash` against the default input order during post-restart verification. The `verify-content-hash` phase submits the same 4,096-name windows and validates the same data. Compare `ranges`, `read_calls`, `cs.read.requests`, `cs.read.io_bytes` and wall time. Each invocation uses a fresh cluster.
 
-Compare `--read-rpc-items 64`, `128` and `256` with the same input order, import batch size and cache budget. This flag sets the SDK whole-file limit for `--scale` and `--read-batch`. In the scale verification rows, `read_rpcs` counts SDK read attempts, `read_calls` counts calls to Blob storage and `rpc.cs.read.requests` counts CS attempts with `--metrics`. The owner groups compatible queued reads separately. Use `--server-option=--read-group-items=1` for a control run without that grouping.
+Compare `--read-rpc-items 64`, `128` and `256` with the same input order, import batch size and cache budget. This flag sets the SDK read limit for `--scale`, `--read-batch` and `--all-apis`. In the scale verification rows, `read_rpcs` counts SDK read attempts, `read_calls` counts calls to Blob storage and `rpc.cs.read.requests` counts CS attempts with `--metrics`. The owner groups compatible queued reads separately. Use `--server-option=--read-group-items=1` for a control run without that grouping.
 
 ```sh
 plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --threads 1 --files 4096 --bytes 4096 --batch 256 --read-order hash --read-rpc-items 128 --verify-windows 64 --reopen-cache-pages 128 --metrics

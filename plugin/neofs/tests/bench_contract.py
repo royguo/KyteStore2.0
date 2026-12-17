@@ -31,6 +31,17 @@ class ApiCoverageTest(unittest.TestCase):
         self.assertTrue(any(x.neighbor_stride for x in calls))
         self.assertEqual(parse_args(["--all-apis"]).core, root.parents[1] / "build-release-libcxx-ut")
 
+    def test_resource_profiles(self):
+        self.assertIsNone(parse_args([]).cache_pages)
+        opts = parse_args(["--nm-cpus", "3", "--nm-memory-mib", "512", "--sdk-cpus", "2",
+                           "--sdk-memory-mib", "64", "--cache-pages", "0"])
+        self.assertEqual((3, 512, 2, 64, 0), (opts.nm_cpus, opts.nm_memory_mib, opts.sdk_cpus,
+                                              opts.sdk_memory_mib, opts.cache_pages))
+        for flag, bad in (("nm-cpus", "0"), ("nm-memory-mib", "511"), ("sdk-cpus", "-1"),
+                          ("sdk-memory-mib", "63"), ("cache-pages", "-1")):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(["--" + flag, bad])
+
     def test_lookup_windows(self):
         base = ["--threads", "1", "--files", "4096", "--batch", "64", "--read-batch", "4096"]
         for n in (1, 64, 128, 256):
@@ -44,10 +55,11 @@ class ApiCoverageTest(unittest.TestCase):
     def test_read_rpc_items(self):
         batch = ["--threads", "1", "--files", "4096", "--batch", "64", "--read-batch", "4096"]
         for n in (1, 64, 128, 256):
-            for base in (batch, ["--scale", "ingest"]):
+            for base in (batch, ["--scale", "ingest"], ["--all-apis"]):
                 self.assertEqual(parse_args(base + ["--read-rpc-items", str(n)]).read_rpc_items, n)
         for flags in (["--read-rpc-items", "64"], batch + ["--read-rpc-items", "0"],
-                      ["--scale", "ingest", "--read-rpc-items", "257"]):
+                      ["--scale", "ingest", "--read-rpc-items", "257"],
+                      ["--all-apis", "--read-rpc-items", "0"], ["--all-apis", "--read-rpc-items", "257"]):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse_args(flags)
 

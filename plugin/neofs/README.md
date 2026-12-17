@@ -4,7 +4,7 @@ NeoFS is a native C++ filesystem prototype built on the public KyteStore Blob SD
 
 ## Build and run
 
-Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v4, segment format v16 and Peer protocol v20. Earlier prototype data is incompatible. Upgrade clients and owners together. The Peer transport assumes a trusted private network.
+Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v5, segment format v17 and Peer protocol v20. Earlier prototype data is incompatible. Upgrade clients and owners together. The Peer transport assumes a trusted private network.
 
 From the repository root, with a matching SDK installed under `output/release/sdk`, run
 
@@ -30,14 +30,14 @@ The owner requires a KyteStore SDK with `SyncBlobMetaAsync` and `CloseAsync` (AB
 With CO listening on the example loopback address and a fresh test namespace 1, format the filesystem once and start a single owner in one terminal
 
 ```sh
-output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000
-output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000
+output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000 --cpus=4 --memory-mib=1024
+output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --cpus=4 --memory-mib=1024
 ```
 
 Wait for `NeoFS ready`. In a second terminal, build the [external SDK example](examples/list.cc) and list the root
 
 ```sh
-plugin/neofs/examples/list.sh 127.0.0.1:9000 127.0.0.1 1
+plugin/neofs/examples/list.sh 127.0.0.1:9000 127.0.0.1 1 2 128
 ```
 
 The arguments select Coordinator, local peer IPv4 and namespace. An optional fourth argument checks the expected shard count. An empty filesystem prints no entries. The example uses `find_package(NeoFS CONFIG REQUIRED)` and links `NeoFS::neofs_sdk`. Set `NEOFS_ROOT` and `KYTESTORE_SDK_ROOT` for custom installations.
@@ -47,7 +47,7 @@ The arguments select Coordinator, local peer IPv4 and namespace. An optional fou
 Use `mkfs` to set immutable geometry. For example, to format an existing, unused namespace 10 with 16 physical shards and a 128 KiB RPC merge file size limit, run
 
 ```sh
-output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000 --namespace=10 --shards=16 --rpc-merge-filesize-upper-limit=131072
+output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000 --namespace=10 --shards=16 --rpc-merge-filesize-upper-limit=131072 --cpus=4 --memory-mib=1024
 ```
 
 Start an owner for each shard ID from 0 to 15. Each process only needs the Coordinator endpoints, namespace, its own `--shard` and a reachable local peer address. Keep process limits, socket settings, caches and queue sizes local to each instance.
@@ -62,19 +62,21 @@ An owner validates the superblock before registering with CO. During startup, th
 | `--namespace` | 1 | Existing namespace, one filesystem per namespace |
 | `--shards`, `--shard` | 1 at format, 0 at startup | Physical owner count and zero-based local owner ID. Startup discovers the count. |
 | `--ip`, `--port` | 127.0.0.1, 0 | Address to bind and advertise, port zero selects an available port. Use reachable addresses on all remote peers. |
-| `--cpus` | inherited | Restrict this process to at most N logical CPUs in its allowed Linux affinity mask. |
-| `--memory-mib` | inherited | Lower the process virtual address-space limit in MiB. Minimum 256. |
+| `--cpus` | required | Restrict this process to at most N logical CPUs in its allowed Linux affinity mask. |
+| `--memory-mib` | required | Lower the process virtual address-space limit in MiB. Minimum 512. |
 | `--segment-bytes` | 4294967296 | Per-segment Blob capacity in bytes, 32 KiB through the SDK maximum. Read from the superblock on takeover. |
 | `--segments` | 8 | Maximum number of active and retained Meta Blobs per shard, 1–64. Also bounds cached Data Blob readers between requests. Budget additional space for checkpoint outputs and temporary garbage. |
-| `--read-window` | 64 | Maximum pages or coalesced content ranges in one gather, 1–64. |
-| `--read-group-items` | 256 | Whole files across already queued name reads on one owner, 1–512. Set at server startup. A larger valid RPC runs alone. |
+| `--peer-workers` | automatic | Inbound workers, 1–16 with at least 32 MiB per worker. |
+| `--read-parallelism` | automatic | Parallel segment reads, 1–16 within the CPU budget. |
+| `--read-window` | automatic | Maximum pages or coalesced content ranges in one gather, 1–64. |
+| `--read-group-items` | automatic | Whole files across already queued name reads on one owner, 1–512. Set at server startup. A larger valid RPC runs alone. |
 | `--rpc-merge-filesize-upper-limit` | 262144 | Inclusive threshold for packing files into a shared create RPC. Set at `mkfs`, 4096–1048576. A supplied startup value must agree with the superblock. |
-| `--commit-bytes` | 4194304 | Payload target for combining queued mutations, 262144–4194304. One RPC remains indivisible even if larger than the target. |
-| `--commit-items` | 512 | Target for queued batch creates in one directory, 64–1024. Other homogeneous writes combine up to 128 items. Mixed groups and segments under 2 MiB combine up to 64. A single RPC can exceed a lower target. |
+| `--commit-bytes` | automatic | Payload target for combining queued mutations, 262144–4194304. One RPC remains indivisible even if larger than the target. |
+| `--commit-items` | automatic | Target for queued batch creates in one directory, 64–1024. Other homogeneous writes combine up to 128 items. Mixed groups and segments under 2 MiB combine up to 64. A single RPC can exceed a lower target. |
 | `--commit-wait-us` | 250 | Maximum total wait in microseconds to gather overlapping single writes, 0–5000. Zero still groups already queued writes. |
 | `--pack-on-open` | off | One-time maintenance at process startup. Reorder all live pages into one segment. Requires sufficient segment capacity. |
 | `--deltas` | on | Write entry changes for eligible resident pages. `off` forces complete images. Recovery always understands both. |
-| `--cache-pages` | 1024 | Retained cache budget in units of 8 KiB. Directory metadata takes priority over file contents. Zero disables caching and new deltas. See [memory accounting](#memory-accounting) for exclusions. |
+| `--cache-pages` | automatic | Retained cache budget in units of 8 KiB, at most one quarter of the memory budget. Directory metadata takes priority over file contents. Zero disables caching and new deltas. See [memory accounting](#memory-accounting) for exclusions. |
 | `--inlined-filesize-upper-limit` | 1024 | Store regular files up to this size in the inode page. Range 0–1024. Zero disables inline placement for nonempty writes. |
 | `--gc-ms` | 1000 | Idle interval in ms between Data GC checks. Zero disables background Data GC. Expiration and transaction recovery still run. |
 | `--verify-on-open` | off | Recompute live Data Blob bytes from inode and extent addresses and compare the catalog before publishing recovery. Adds a full scan of those metadata tables. |
@@ -88,7 +90,27 @@ Start one owner with two logical CPUs and a 1 GiB virtual address-space ceiling.
 output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --cpus=2 --memory-mib=1024
 ```
 
-The [resource policy](src/resources.cc) reads the inherited affinity mask, address-space limit and visible cgroup v2 limits. Without explicit flags the OS limits stay unchanged. Automatic tuning uses up to eight CPUs, 512 MiB of managed budget per owner and 128 MiB per SDK. An owner uses up to four concurrent segment reads, up to two Blob I/O threads and at most 16 inbound workers. The worker count is bounded by four per CPU and one per 32 MiB. This bounds the queue of decoded requests. Extra connections have a separate socket limit. One quarter of the budget goes to Blob managed allocations. When that share is below 24 MiB, the SDK uses one Blob I/O thread to leave room for reading the superblock and opening connections. Configure at most another quarter for the owner cache. Reserve room for the index, thread stacks, working buffers, replay and the allocator.
+Both the formatter and the running owner require `--cpus` and `--memory-mib`. Each `Sdk::Open` requires `Options::resources` in cores and **bytes**. The last two required arguments to `examples/list.sh` are cores and MiB. Provide a budget per instance when sharing a host. Missing, zero or undersized budgets fail before network discovery.
+
+Use at least 512 MiB per owner. This floor covers the virtual address space needed for connection and coroutine stacks during publication on the tested Linux build. Size larger deployments for the live index, connections and maximum concurrent I/O.
+
+The [resource policy](src/resources.cc) uses the smaller of each requested budget and the visible host limits (affinity, address space and cgroup v2). It computes the defaults once at startup. Set individual options to tune the result within the budget and protocol limits. Server logs report the effective values. For the SDK, inspect `GetClientStats().settings`, `parallelism` and `max_calls`. A per-call `IngestOptions` override affects only that call. Filesystem geometry, placement, replication, timeouts and maintenance policy remain independent of host sizing.
+
+| [Owner defaults](src/server/sizing.h) | 1 core, 512 MiB | 4 cores, 1 GiB |
+| --- | ---: | ---: |
+| Peer workers / parallel reads | 4 / 1 | 16 / 4 |
+| Retained cache budget | 64 MiB | 128 MiB |
+| Read window / group items | 32 / 128 | 64 / 256 |
+| Commit bytes / items | 2 MiB / 256 | 4 MiB / 512 |
+
+| SDK defaults | 1 core, 64 MiB | 4 cores, 128 MiB |
+| --- | ---: | ---: |
+| Batch lanes / foreground calls | 1 / 16 | 4 / 32 |
+| Async workers / submissions | 1 / 64 | 2 / 256 |
+| Reads / lookups per RPC | 64 / 128 | 128 / 256 |
+| Ingest payload / files per RPC | 2 MiB / 128 | 4 MiB / 256 |
+
+Each instance gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth by default for retained pages. It allows up to four parallel reads by default and up to 16 inbound workers, sized at four per CPU and one per 64 MiB by default. Blob uses up to two I/O threads, limited to one below a 24 MiB Blob share. Reserve room for the index, thread stacks, working buffers, replay and the allocator.
 
 For a dedicated SDK application, call `SetProcessLimits` once at the beginning of `main`, before creating any threads. The example uses a 1 GiB process limit and a smaller per-instance budget.
 
@@ -103,7 +125,7 @@ neofs::Status Start(neofs::Sdk& sdk) {
 }
 ```
 
-In a shared process, omit the process call and set only `Options::resources`. Opening an SDK never changes the host limits. Its CPU setting sizes managed concurrency. Application threads, returned vectors and other SDK instances remain under host control. The SDK requires at least 64 MiB of managed budget. Foreground calls share half of it through [weighted admission](src/components/admission.h). Ordinary calls reserve 1 MiB plus 1 KiB per batch item. A whole-file `PRead` window adds 4 KiB per requested file and `MultiPRead` adds the sum of requested lengths, including duplicates. Ingest reserves 768 bytes per file plus file information for local paths. Each participating thread reserves 1 MiB for callback scratch, framing and results, plus the largest actual payload in this window. Shared helpers only consume a reservation when they participate. If extra helpers would exceed the budget, the caller continues with less parallelism. These are admission charges. They do not include caller-owned memory or enforce a process-wide RSS limit. Synchronous calls borrow the inputs until return. Asynchronous reads retain copies under a separate queue budget. At most 16–32 calls can run at once, depending on CPU capacity. Local admission returns `BUSY` before dispatch and leaves the output unchanged. Reduce outstanding calls or window size when this happens.
+In a shared process, omit the process call and set only `Options::resources`. Opening an SDK never changes the host limits. Its CPU setting sizes managed concurrency. Application threads, returned vectors and other SDK instances remain under host control. The SDK requires at least 64 MiB of managed budget. Foreground calls share half of it through [weighted admission](src/components/admission.h). Ordinary calls reserve 1 MiB plus 1 KiB per batch item. A whole-file `PRead` window adds 4 KiB per requested file and `MultiPRead` adds the sum of requested lengths, including duplicates. Ingest reserves 768 bytes per file plus file information for local paths. Each participating thread reserves 1 MiB for callback scratch, framing and results, plus the largest actual payload in this window. Shared helpers only consume a reservation when they participate. If extra helpers would exceed the budget, the caller continues with less parallelism. These are admission charges. They do not include caller-owned memory or enforce a process-wide RSS limit. Synchronous calls borrow the inputs until return. Asynchronous reads retain copies under a separate queue budget. By default 16–32 calls can run at once, depending on CPU capacity. Set `Options::max_calls` to override this within 1–32. Local admission returns `BUSY` before dispatch and leaves the output unchanged. Reduce outstanding calls or window size when this happens.
 
 Linux enforces the explicit memory limit with both soft and hard `RLIMIT_AS`. On glibc, explicit process memory limits also cap arena count to reduce unused virtual reservations. A memory-limited MetaServer restricts default worker stacks to 2 MiB. The SDK leaves host thread stack sizes unchanged. The address-space ceiling includes mappings and stacks. It can reject allocations long before RSS reaches the limit. Raising the hard limit generally requires restarting under a different parent. A cap too close to the actual footprint can cause allocation failures or process termination. CPU affinity constrains all subsequently created threads to the selected logical CPUs. External affinity changes remain possible. Use cgroups for resident memory accounting and scheduling quotas. Use separate processes to enforce independent OS limits on SDK instances.
 
@@ -150,7 +172,7 @@ Check the call status and each item status. A handle identifies the resolved dir
 | `Stat("/train/images/a")` | 3, one per component |
 | `OpenDir("/train/images")` | 2, paid once |
 | `Stat(images, "a")` | 1 |
-| `StatMany(images, names, results)` | One per owner-local frame of up to 256 distinct names by default |
+| `StatMany(images, names, results)` | One per owner-local frame of up to `max_lookups_per_rpc` distinct names (256 at 128 MiB) |
 
 The installed [SDK](include/neofs/sdk.h) and [value types](include/neofs/types.h) are the application interface. The [path resolver](src/client/path.h) translates paths into directory identities. The [internal client](src/client/inode_client.h) implements `Lookup`, `LookupMany`, routing and peer calls. Its headers stay in the source tree. Recompile existing prototype callers and replace raw parent inode arguments with paths or `DirectoryHandle` values.
 
@@ -269,9 +291,9 @@ The SDK resolves a path once per batch and validates the complete input before d
 
 A moved file may keep its attributes on a different shard. After the name requests finish, [the SDK](src/client/lookup.h) groups all such files by inode owner across the entire `StatMany`, whole-file `PRead` or `MultiPRead` window. Three directory shards pointing to one other inode owner can therefore require just four requests. Each owner receives bounded requests in parallel. A failed frame marks its own items as failed. Check individual statuses even if another frame failed. A point `Stat` and a `StatMany` batch both decode inline bytes in place on the NM and read no external file contents.
 
-Set `Options::max_lookups_per_rpc` before `Sdk::Open` to limit metadata lookups per owner to 1–256 names or inode IDs. The default is 256. Try 64 or 128 if point lookup latency rises under concurrent batch traffic. A lookup larger than 128 items runs alone in the owner queue.
+Set `Options::max_lookups_per_rpc` before `Sdk::Open` to limit metadata lookups per owner to 1–256 names or inode IDs. At 128 MiB the default is 256. Try 64 or 128 if point lookup latency rises under concurrent batch traffic. A lookup larger than 128 items runs alone in the owner queue.
 
-Set `Options::max_reads_per_rpc` before `Sdk::Open` to send 1–256 whole files or ranges per owner request. The default of 128 bounds each whole-file reply to 512 KiB of file contents plus framing. A range request also has a separate 1 MiB limit on the sum of requested lengths. Try 256 for larger batches spanning several imports. A window of 256 consecutive 4 KiB files also contains record headers, so it can require two physical reads under the 1 MiB gather limit. For mixed workloads compare point latency as well as throughput. Upgrade owners first or set both SDK limits to 64 while older owners are serving.
+Set `Options::max_reads_per_rpc` before `Sdk::Open` to send 1–256 whole files or ranges per owner request. With a 128 MiB SDK budget, the default of 128 bounds each whole-file reply to 512 KiB of file contents plus framing. A range request also has a separate 1 MiB limit on the sum of requested lengths. Try 256 for larger batches spanning several imports. A window of 256 consecutive 4 KiB files also contains record headers, so it can require two physical reads under the 1 MiB gather limit. For mixed workloads compare point latency as well as throughput. Upgrade owners first or set both SDK limits to 64 while older owners are serving.
 
 When names are available together, pass them to `PRead` in one window. Concurrent `ReadFile` and positioned `PRead` calls on one SDK can also share requests automatically. Reuse an `OpenDir` handle across threads to avoid repeated path walks. The [owner queue](src/server/group.h) can combine up to 16 adjacent requests from either interface for the same parent, even across clients. It never waits for more reads and stops at a mutation, a different parent or an incompatible operation. Each caller receives a separate reply. Set `--read-group-items=1` to disable grouping across whole-file requests. The physical gather stays bounded by `--read-window`.
 
@@ -327,14 +349,18 @@ for (const auto& row : parts.rows) {
 
 Single reads return `std::future<ReadResult>` with `status` and `data`. Batch reads return `std::future<ReadBatchResult>` with `status` and `rows`. An invalid request, an unopened SDK or a full queue can return an already completed error. If dispatch fails, check successful rows before retrying the failed items. Inputs can be released after submission. Destroying the SDK drains admitted work. Results can outlive the SDK. Dropping a future does not cancel the operation.
 
-An isolated synchronous name read runs on its caller. The [SDK read queue](src/client/read_queue.cc) groups overlapping name reads that have the same parent, operation and scheduling key. The queue examines at most four times `max_reads_per_rpc` pending jobs for a group. It skips other scheduling keys while preserving selection order within each key. A group shares a path walk, if needed. A single slice of distinct names can go directly to one owner. Duplicate names and multi-slice requests use the full batch planner. A [batch index](src/components/batch_index.h) stores input positions and compares the original names on collisions. Range deduplication also compares the offset and length. Only pending jobs can join and there is no timer. A new group resolves paths again so it can observe replaced directories. A `FileHandle` read retains its token and goes directly to its inode owner. Keep the lease valid through completion. Wait for a dependent read before closing its handle or issuing a conflicting write. Requests can finish in any order.
+An isolated synchronous name read runs on its caller. The [SDK read queue](src/client/read_queue.cc) groups overlapping name reads that have the same parent, operation and scheduling key. The queue examines at most four times `max_reads_per_rpc` pending jobs for a group. It skips other scheduling keys while preserving selection order within each key. A group shares a path walk, if needed. A single slice of distinct names can go directly to one owner. Duplicate names and multi-slice requests use the full batch planner. A [batch index](src/components/batch_index.h) stores input positions and compares the original names on collisions. Range deduplication also compares the offset and length. Only pending jobs can join and there is no timer. A new group resolves paths again so it can observe replaced directories.
+
+`PReadAsync(FileHandle, offset, length)` goes directly to the inode owner. Submit multiple reads before waiting on their futures to allow [the queue](src/client/read_queue.cc) to group pending reads for the same shard. A group takes at most `max_reads_per_rpc` items (128 at 128 MiB, maximum 256) and 1 MiB of requested data. It adds no batching timer. Set the limit to 1 to send individual requests. Synchronous `PRead(FileHandle, ...)` and isolated reads still use a single request.
+
+The SDK checks the owner's advertised capability in its cached topology. It uses individual asynchronous reads with older owners, including after a route change. Invalid replies fail with `PROTOCOL_ERROR`. Each range carries its own inode and lease token. A closed or expired token fails only its own read, even if another token for the same inode succeeds. Keep the lease valid through completion. Wait for a dependent read before closing its handle or issuing a conflicting write. Requests can finish in any order.
 
 | SDK option | Default | Effect |
 | --- | --- | --- |
-| `async_read_depth` | 256 | 1–4,096 queued and running submissions, including overlapping synchronous point reads. Explicit windows consume one submission each. |
-| `async_read_workers` | 0 | Automatically use up to two lazily started workers. Explicit 1–16 is capped by effective batch parallelism. Workers resolve paths, plan groups and decode responses. |
+| `async_read_depth` | automatic | 1–4,096 queued and running submissions, including overlapping synchronous point reads. Explicit windows consume one submission each. |
+| `async_read_workers` | 0 | Automatically use up to two lazily started workers. Explicit 1–16 is bounded by batch parallelism, admission slots and queue depth. Workers resolve paths, plan groups and decode responses. |
 
-Overlapping blocking point reads join the same queue as asynchronous calls. The first caller in a group determines how the SDK receives a single reply. A blocking caller waits on its own stack and the worker receives the reply directly. This saves a thread handoff. When an asynchronous caller leads, an owner-local group can [suspend](src/components/batch_queue.h) while the Blob SDK receives the reply. The worker can dispatch another group or process a completed response. Queued and suspended reads retain their admission credits. The [read window](src/client/read_rpc.cc) overlaps independent slices of a larger request using native `PeerConnection::CallAsync`. The SDK hands each receive buffer to the decoder by ownership transfer. Responses can arrive in any order. Each submitted batch returns rows in input order, including partial failures. Synchronous single-slice calls, path walks and route retries can still occupy a caller or worker.
+Overlapping blocking reads by name join the same queue as asynchronous calls. The first caller in a group determines how the SDK receives a single reply. A blocking caller waits on its own stack and the worker receives the reply directly. This saves a thread handoff. When an asynchronous caller leads, an owner-local group can [suspend](src/components/batch_queue.h) while the Blob SDK receives the reply. The worker can dispatch another group or process a completed response. Queued and suspended reads retain their admission credits. The [read window](src/client/read_rpc.cc) overlaps independent slices of a larger request using native `PeerConnection::CallAsync`. The SDK hands each receive buffer to the decoder by ownership transfer. Responses can arrive in any order. Each submitted batch returns rows in input order, including partial failures. Synchronous single-slice calls, path walks and route retries can still occupy a caller or worker.
 
 The queue also caps estimated input memory at one eighth of the foreground budget. Saturation returns `BUSY`. Drain existing requests before retrying. Consume completed futures promptly because the application owns their results. The ordinary per-operation limits still apply during execution.
 
@@ -388,13 +414,13 @@ Each source declares a name and exact byte count. A nonempty source needs a read
 
 The two per-file limits are independent. Both include the boundary and take byte counts. The CLI accepts either the hyphenated flags below or `--rpc_merge_filesize_upper_limit` and `--inlined_filesize_upper_limit`. This naming change keeps the v4 superblock layout. Existing filesystems retain their RPC merge limit. Set the inline limit at owner startup.
 
-A 4 KiB file fits a merged request and uses one Data Blob record at the default limits. The 256-file limit caps one such request at 1 MiB of file contents, even with a 4 MiB payload budget. A file of exactly 1 KiB fits in its inode. The directory entry holds the inode ID in either case.
+A 4 KiB file fits a merged request and uses one Data Blob record at the default limits. With a 128 MiB SDK budget, the 256-file limit caps one such request at 1 MiB of file contents, even with a 4 MiB payload budget. A file of exactly 1 KiB fits in its inode. The directory entry holds the inode ID in either case.
 
 | Control | Default | Effect |
 | --- | --- | --- |
-| `mkfs --rpc-merge-filesize-upper-limit` | 256 KiB | Inclusive, persistent threshold. The SDK reads `FilesystemInfo::rpc_merge_filesize_upper_limit` at open. Up to 16 files of this size fit in the default payload. |
-| `IngestOptions::rpc_buffer_bytes` | 4 MiB | Per-call payload budget from 256 KiB through 4 MiB. Framing and names are extra. The SDK allocates for actual contents. |
-| `IngestOptions::max_files_per_rpc` | 256 | Per-call limit from 1 through 256. Bounds editing work even for tiny or empty files. |
+| `mkfs --rpc-merge-filesize-upper-limit` | 256 KiB | Inclusive, persistent threshold. The SDK reads `FilesystemInfo::rpc_merge_filesize_upper_limit` at open. At 128 MiB, up to 16 files of this size fit in the default payload. |
+| `IngestOptions::rpc_buffer_bytes` | automatic | Per-call payload budget from 256 KiB through 4 MiB. Framing and names are extra. The SDK allocates for actual contents. |
+| `IngestOptions::max_files_per_rpc` | automatic | Per-call limit from 1 through 256. Bounds editing work even for tiny or empty files. |
 | `Options::batch_parallelism` | Automatic | Up to eight participating threads by default, bounded by CPU and memory. Set 1–16 to tune a shared SDK. |
 | NM `--inlined-filesize-upper-limit` | 1 KiB | Controls inode placement independently of request packing. Set 0–1024. |
 | NM `--commit-items` and `--commit-bytes` | 512 and 4 MiB | Combine queued create batches for the same directory on one owner. A single request can exceed a lower target. |
@@ -434,8 +460,8 @@ One [filesystem instance](src/index/filesystem.cc) per NM owns the shard's FIFO,
 | Index | Ordered key | Contents |
 | --- | --- | --- |
 | Directory | parent inode, reversed name hash, complete name | Stable child inode and directory flag. Full-name comparison resolves hash collisions. Order is independent of locale. |
-| Inode | home inode ID | Logical size, unlink state and either inline bytes or block zero's address. |
-| Extent | inode ID, logical 4 KiB block number | Address and length. Missing blocks are holes. |
+| Inode | home inode ID | Logical size, unlink state and either inline bytes or the first extent if block zero is allocated. |
+| Extent | inode ID, first logical 4 KiB block | Data Blob ID, first payload offset and logical byte length. Unmapped bytes read as zero. |
 | Data catalog | Blob ID | Committed end and exact referenced bytes, including record headers. |
 | Parent links | directory inode | Parent when the name lives outside its home shard. |
 | Transactions and open files | role or inode and token | Last decision, participant marker and handle expiration. |
@@ -446,7 +472,19 @@ One [filesystem instance](src/index/filesystem.cc) per NM owns the shard's FIFO,
 
 Blob provides the storage CRC for the superblock, metadata and file contents. NeoFS writes no extra CRC fields. It still checks format versions, bounds, identities, references and lengths. A Blob `CRC_FAILED` is an error and cannot be treated as a missing file or a successful GC copy. Changes made before Blob computes its CRC, including a wrong source buffer, require application-level verification when end-to-end integrity matters.
 
-Files up to `--inlined-filesize-upper-limit` at creation live in their inode page. A larger file uses independent immutable [Data Blob records](src/storage/data.cc). Each record has a 24-byte header with format magic, inode, logical block and byte length. The 4 KiB block granularity bounds a partial overwrite to at most two boundary reads. A full-block replacement needs no old data read. The [file code](src/index/files.cc) removes truncated mappings synchronously. Very large deletes or truncates require memory and time proportional to the number of removed extents. The prototype has no asynchronous truncate queue.
+Files up to `--inlined-filesize-upper-limit` at creation live in their inode page. A larger file uses immutable [Data Blob records](src/storage/data.cc). Each record holds up to 4 KiB and has a 24-byte reverse pointer with format magic, inode, logical block and byte length. A partial overwrite reads at most two boundary blocks. A full-block replacement needs no old data read.
+
+The [extent index](src/index/extent_index.cc) stores one [mapping](src/index/extent.h) per contiguous range. The key supplies the first logical block. The value encodes the 16-byte Blob ID, an 8-byte offset to the first payload and a variable-length integer for logical bytes. Every block except the last must be full. The first range lives in the inode if it covers block zero. A contiguous 2 MiB file then needs one mapping for 512 blocks, including when it arrived in separate appends.
+
+On insert the owner checks both neighbors, including adjacent pages. A join requires the same inode and Blob, consecutive logical blocks, a full preceding block and consecutive physical records including their headers. Interleaved writes, holes and Blob rotation can leave separate ranges. An overwrite preserves references to untouched prefixes and suffixes. The owner publishes changed page boundaries, the inode and Blob usage together. Truncation releases the removed ranges synchronously. Its work depends on the number of affected mappings.
+
+For a random read at byte offset `x`, the owner computes `block = x / 4096`. It first checks the inode range. Otherwise it uses the resident page index to select one leaf and finds the greatest start at or below the block for this inode. It verifies coverage, including a short last block, before reading data. For a covered byte the Data Blob offset is
+
+```text
+first_payload_offset + (block - first_block) * (4096 + 24) + (x % 4096)
+```
+
+A read spanning multiple blocks reuses that mapping until the end of the range. Logical byte counts exclude reverse pointers. The Data catalog includes them. The [extent tests](tests/extent_index.cc) cover joins across page boundaries, interleaved files, partial overwrites, sparse reads, GC and restart.
 
 A [range gather](src/index/ranges.cc) shares the same FIFO and handle checks as a single read. The NM combines up to 16 adjacent queued requests of the same kind within 1 MiB of requested bytes. Multiple `MultiPRead` frames can share lookups for up to 256 ranges. Each caller still receives a separate reply. A writer, a different directory or a change of addressing mode ends the group. Each point lookup decodes only selected rows of a compact page. Long scans reuse whole decoded extent leaves. The [reader](src/storage/content.cc) merges adjacent physical ranges, checks the Blob status and returned length and delivers matching slices directly to each result. Reads of at least 64 KiB reuse existing hits without admitting the scanned contents into the cache. A gather can pin multiple Blob readers. The owner retains at most `segments` idle read handles in LRU order between gathers. The SDK retains no physical locations.
 
@@ -487,7 +525,7 @@ Whole-file overwrites of one inode in the same local write batch retain only the
 
 Both streams use three-replica Blobs under `neofs.shard.<id>.segment.<fence>.<serial>`. Data names end in `.data`. Only an NM with a live ownership lease can publish the shard head. Metadata [checkpointing](src/storage/cleaner.cc) keeps referenced page segments and materializes deltas before retiring old versions. The Data catalog participates in the same checkpoint. After confirmed publication the [Blob backend](src/storage/blob.cc) sweeps unreachable older objects in its own prefix. On an ambiguous publication the owner leaves the old objects in place. A failed unlink is retried by a later sweep.
 
-The [Data cleaner](src/gc/cleaner.cc) tracks exact live record bytes. Overwrites update addresses and accounting together. After the last handle closes, unlink releases files up to 1 MiB immediately. For a larger file the same edit that removes its name or last handle queues a [retired inode](src/index/unlink.cc). Each maintenance turn releases up to 256 additional block mappings. With automatic GC enabled, a sustained unlink backlog gives the Data cleaner one turn after 16 release edits. The next pending turn waits 2 ms on an idle owner or 20 ms after queue contention. A restart resumes from the surviving mappings, independent of reuse of the original name.
+The [Data cleaner](src/gc/cleaner.cc) tracks exact live record bytes. Overwrites update addresses and accounting together. After the last handle closes, unlink releases files up to 1 MiB immediately. For a larger file the same edit that removes its name or last handle queues a [retired inode](src/index/unlink.cc). Each maintenance turn releases up to 256 logical blocks, splitting a longer extent if necessary. With automatic GC enabled, a sustained unlink backlog gives the Data cleaner one turn after 16 release edits. The next pending turn waits 2 ms on an idle owner or 20 ms after queue contention. A restart resumes from the surviving mappings, independent of reuse of the original name.
 
 * A completely dead Blob needs no payload read. Up to 32 can be removed in one catalog edit. A partial candidate needs at least 25% garbage. Among candidates in a scan window, the owner favors the highest reclaimed bytes per byte of IO. An unchanged idle pass avoids further catalog scans until a new release.
 * A growing, partially live foreground Blob of at least 256 KiB gets three seconds after its last observed growth. New appends can defer it further until rotation. Fully dead Blobs and forced collection bypass this delay. Only one growing Blob per owner is eligible for deferral.

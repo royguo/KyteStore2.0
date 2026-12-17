@@ -6,7 +6,8 @@
 #include "neofs/sdk.h"
 
 namespace neofs::example {
-static bool Parse(std::string_view text, uint16_t& value) {
+template <typename T>
+static bool Parse(std::string_view text, T& value) {
   auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
   return ec == std::errc{} && end == text.data() + text.size() && value;
 }
@@ -31,12 +32,15 @@ static Status List(const Options& options) {
 int main(int argc, char** argv) {
   neofs::Options options;
   in_addr ip{};
-  if ((argc != 4 && argc != 5) || inet_pton(AF_INET, argv[2], &ip) != 1 ||
+  uint32_t memory_mib = 0;
+  if ((argc != 6 && argc != 7) || inet_pton(AF_INET, argv[2], &ip) != 1 ||
       !neofs::example::Parse(argv[3], options.namespace_id) ||
-      (argc == 5 && !neofs::example::Parse(argv[4], options.shard_count))) {
-    std::fprintf(stderr, "Usage: neofs_list COORDINATOR LOCAL_IPV4 NAMESPACE_ID [SHARD_COUNT]\n");
+      !neofs::example::Parse(argv[4], options.resources.cpu_cores) || !neofs::example::Parse(argv[5], memory_mib) ||
+      (argc == 7 && !neofs::example::Parse(argv[6], options.shard_count))) {
+    std::fprintf(stderr, "Usage: neofs_list COORDINATOR LOCAL_IPV4 NAMESPACE_ID CPUS MEMORY_MIB [SHARD_COUNT]\n");
     return 2;
   }
+  options.resources.memory_bytes = uint64_t{memory_mib} << 20;
   options.coordinator_endpoints = argv[1];
   options.ipv4 = ntohl(ip.s_addr);
   auto status = neofs::example::List(options);

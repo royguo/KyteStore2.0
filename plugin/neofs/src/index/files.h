@@ -3,16 +3,15 @@
 #include "storage/data.h"
 
 namespace neofs {
-bool DecodeAddress(std::string_view bytes, Payload& p);
-
 // The first mapping stays in the inode. Further records use (inode, block)
 // order, so a sparse write allocates no metadata for the intervening hole.
 template <class Bytes>
 struct BasicFile {
   uint64_t size = 0;      // Logical EOF in bytes, bounded by INT64_MAX.
   Bytes small;            // Inode-resident content when nonempty.
-  Payload first{};        // Block zero. A missing address denotes a hole.
+  FileExtent first{};     // Contiguous range starting at block zero. Empty for inline files or leading holes.
   bool unlinked = false;  // Name removed while an open file still exists.
+  uint64_t Blocks() const { return (size + kMaxFileBytes - 1) / kMaxFileBytes; }
   std::string Encode() const;
   bool Decode(std::string_view bytes);
 };
@@ -40,10 +39,9 @@ class Files {
   Status Relocate(std::span<const Payload> old, std::span<const DataLog::Pending> writes);
 
  private:
-  Status Place(std::span<const DataLog::Pending> blocks);
-  Status Change(Inode inode, File& f, uint64_t index, const Payload& old, std::string_view data);
+  Status Place(File& file, std::span<const DataLog::Pending> blocks);
+  Status Discard(Inode inode, File& file, uint64_t begin, uint64_t end);
   Status WriteBlocks(Inode inode, File& f, uint64_t offset, std::string_view bytes);
-  Status EraseTail(Inode inode, uint64_t from, size_t limit = SIZE_MAX, size_t* erased = nullptr);
   Tables& t_;       // One private edit across all affected page domains.
   DataLog& log_;    // Owner of uncommitted bytes.
   uint32_t limit_;  // Inline threshold, independent of the on-disk format limit.

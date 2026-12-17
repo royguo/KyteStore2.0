@@ -49,10 +49,7 @@ Status FileSystem::Handle(Tables& t, Inode id, const Request& r, Reply& out) {
   if (s.ok()) s = t.Stage(config_.capacity);
   if (s.ok() && r.op == Op::OpenFile) {
     journal_.AdvanceTo(token + 1);
-    Encoder e;
-    e.U64(id);
-    e.U64(token);
-    out.data = std::move(e.bytes);
+    out.data = EncodeHandle({id, token});
   }
   return s;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "components/segmented_cache.h"
+#include "index/extent.h"
 #include "index/tables.h"
 #include "storage/usage.h"
 
@@ -35,8 +36,7 @@ class DataLog {
   };
   Status AppendMany(Tables&, std::span<const Pending>, Stream = Stream::Foreground);
   Status Append(Tables& t, Inode id, uint64_t index, std::string_view bytes, Payload& ref);
-  Status Release(Tables& t, const Payload& ref) { return ReleaseMany(t, {&ref, 1}); }
-  Status ReleaseMany(Tables& t, std::span<const Payload> refs);
+  Status ReleaseMany(Tables& t, std::span<const FileExtent> refs);
   Status Read(std::span<ContentRead> requests);
   Status StartFlush(WriteGroup& writes);
   void Committed();

@@ -38,7 +38,16 @@ def exercise(core, build, work, shards, installed, limited=False):
         prefix = Path(os.environ.get("NEOFS_ROOT", ROOT / "output/neofs"))
         server = prefix / "bin/neofs_metaserver" if installed else build / "neofs_metaserver"
 
-        base = [server, "--coordinator=" + cluster.address]
+        endpoint = "--coordinator=" + cluster.address
+        budget = ["--cpus=2" if limited else "--cpus=4", "--memory-mib=1024"]
+        for partial in ([], budget[:1], budget[1:]):
+            invalid = subprocess.run([server, endpoint, *partial], env=env, capture_output=True, timeout=10)
+            assert invalid.returncode == 1 and b"specify both" in invalid.stderr, invalid
+        for command in ([], ["mkfs"]):
+            invalid = subprocess.run([server, *command, endpoint, "--cpus=1", "--memory-mib=256"],
+                                     env=env, capture_output=True, timeout=10)
+            assert invalid.returncode == 1 and b"512 MiB" in invalid.stderr, invalid
+        base = [server, endpoint, *budget]
         missing = subprocess.run(base, env=env, capture_output=True, timeout=25)
         assert missing.returncode == 1 and b"mkfs first" in missing.stderr, missing
         mkfs = [server, "mkfs", *base[1:], f"--shards={shards}"]
@@ -53,7 +62,7 @@ def exercise(core, build, work, shards, installed, limited=False):
             stdout, stderr = proc.communicate(timeout=45)
             assert proc.returncode == 0, (stdout, stderr)
             ids.append(next(line for line in stdout.splitlines() if b"NeoFS superblock" in line))
-        assert ids[0] == ids[1] and b"version=4 " in ids[0]
+        assert ids[0] == ids[1] and b"version=5 " in ids[0]
         expected = 131072 if shards == 2 else 262144
         assert f"rpc_merge_filesize_upper_limit={expected}".encode() in ids[0]
         for flag in ("--rpc-merge-filesize-upper-limit=4095", "--rpc-merge-filesize-upper-limit=1048577",
@@ -72,14 +81,12 @@ def exercise(core, build, work, shards, installed, limited=False):
 
         def start(shard=0, restart=0):
             log = work / f"neofs-{shard}-{restart}.log"
-            args = [server, "--coordinator=" + cluster.address,
+            args = [*base,
                     f"--shard={shard}", "--lease-ms=4000", "--verify-on-open=on"]
             if shards == 2:
-                args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512"]
+                args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512", "--peer-workers=6", "--read-parallelism=1"]
             if shards == 4:
                 args += ["--read-group-items=1" if restart else "--read-group-items=256"]
-            if limited:
-                args += ["--cpus=2", "--memory-mib=1024"]
             if shards == 1:
                 # Require cold reads and at least one rotation independent of queue timing.
                 # The 96 initial contents and 46 overwrites alone exceed this segment.
@@ -106,6 +113,9 @@ def exercise(core, build, work, shards, installed, limited=False):
                 messages = log.read_text(errors="replace")
                 if "NeoFS ready" in messages:
                     inline_limit = 512 if shards == 2 else 1024
+                    if shards == 2:
+                        assert "peer_workers=6 read_parallelism=1 " in messages
+                    assert f"cache_pages={0 if shards == 1 else 1} " in messages
                     assert f"inlined_filesize_upper_limit={inline_limit}" in messages
                     assert f"rpc_merge_filesize_upper_limit={expected}" in messages
                     if discovery_gap:
@@ -161,14 +171,14 @@ def exercise(core, build, work, shards, installed, limited=False):
             return
         if shards == 2:
             second = start(1)
-            duplicate = subprocess.run([server, "--coordinator=" + cluster.address, "--shards=2", "--shard=1"],
+            duplicate = subprocess.run([*base, "--shards=2", "--shard=1"],
                                        env=env, capture_output=True, timeout=10)
             if duplicate.returncode != 1 or b"NeoFS ready" in duplicate.stdout:
                 raise AssertionError("duplicate shard owner accepted")
             probe("multi")
             if installed:
                 names = subprocess.check_output([ROOT / "plugin/neofs/examples/list.sh", cluster.address,
-                                                 "127.0.0.1", "1"], env=env, timeout=35, text=True)
+                                                 "127.0.0.1", "1", "2", "128"], env=env, timeout=35, text=True)
                 if {line.split("\t")[-1] for line in names.splitlines()} != {f"sample-{i}" for i in range(8)}:
                     raise AssertionError("installed SDK missed a root entry")
                 print("installed CMake consumer listed all 8 root entries")

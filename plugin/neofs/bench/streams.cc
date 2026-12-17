@@ -13,6 +13,7 @@
 #include <tuple>
 
 #include "boundary.h"
+#include "budget.h"
 #include "data_metrics.h"
 #include "neofs/sdk.h"
 
@@ -142,11 +143,13 @@ struct Workload {
     data += ",\"append_us\":" + std::to_string(after.append_us - before.append_us) +
             ",\"sync_us\":" + std::to_string(after.sync_us - before.sync_us);
     if (std::string_view(phase).starts_with("ingest-files")) {
-      data += ",\"files\":" + std::to_string(files) + ",\"files_s\":" + std::to_string(files / elapsed) +
-              ",\"file_bytes\":" + std::to_string(size) + ",\"files_per_call\":" + std::to_string(batch) +
-              ",\"rpc_merge_filesize_upper_limit\":" + std::to_string(rpc_merge_filesize_upper_limit) +
-              ",\"rpc_buffer_bytes\":" + std::to_string(ingest.rpc_buffer_bytes) +
-              ",\"max_files_per_rpc\":" + std::to_string(ingest.max_files_per_rpc);
+      data +=
+          ",\"files\":" + std::to_string(files) + ",\"files_s\":" + std::to_string(files / elapsed) +
+          ",\"file_bytes\":" + std::to_string(size) + ",\"files_per_call\":" + std::to_string(batch) +
+          ",\"rpc_merge_filesize_upper_limit\":" + std::to_string(rpc_merge_filesize_upper_limit) +
+          ",\"rpc_buffer_bytes\":" + std::to_string(ingest.rpc_buffer_bytes.value_or(sends.settings.ingest_rpc_bytes)) +
+          ",\"max_files_per_rpc\":" +
+          std::to_string(ingest.max_files_per_rpc.value_or(sends.settings.ingest_rpc_files));
     }
     std::printf(
         "{\"phase\":\"%s\",\"threads\":%u,\"bytes\":%lu,\"operations\":%lu,\"seconds\":%.6f,"
@@ -278,6 +281,7 @@ int StreamMain(int argc, char** argv) {
               w.batch <= kMaxIngestBatch && w.passes && w.passes <= 100,
           "geometry");
   Options opts;
+  opts.resources = neofs::bench::ClientBudget();
   opts.coordinator_endpoints = argv[1];
   opts.shard_count = w.shards;
   Check(w.sdk.Open(opts), "open");

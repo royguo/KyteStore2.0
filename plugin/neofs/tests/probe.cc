@@ -19,26 +19,34 @@ static void Observe(const Options& options, const client::InodeClient& sdk) {
   OK(inspect.Initialize(connection));
   for (uint16_t i = 0; i < options.shard_count; ++i) {
     Stats stats;
-    OK(sdk.GetStats(i, stats));
-    kytestore_lease_state_t grant{};
-    OK(inspect.InspectLease(options.namespace_id, "neofs.shard." + std::to_string(i), grant));
-    kytestore::BlobListPage page;
-    OK(inspect.ListBlobs("neofs.shard." + std::to_string(i) + ".segment.", "", 128, page, options.namespace_id));
-    CHECK(!page.has_more && page.entries.size() == stats.segments + stats.data_segments);
-    bool present = false;
-    uint64_t used = 0;
-    for (const auto& item : page.entries) {
-      kytestore::BlobStat part;
-      OK(inspect.StatBlob(item.id, part));
-      CHECK(part.replica_count == 3);
-      used += part.used_size_bytes;
-      if (item.id.low == grant.head.low && item.id.high == grant.head.high) present = true;
-    }
-    CHECK(present && used == stats.storage_bytes + stats.data_storage_bytes &&
-          stats.data_live_bytes <= stats.data_storage_bytes);
-    kytestore::BlobStat stat;
-    OK(inspect.StatBlob(grant.head, stat));
-    CHECK(stat.replica_count == 3 && stat.used_size_bytes == stats.tail_bytes);
+    kytestore::BlobStat stat{};
+    const std::string name = "neofs.shard." + std::to_string(i);
+    auto sample = [&](Stats& result) { OK(sdk.GetStats(i, result)); };
+    auto inventory = [&]() {
+      kytestore_lease_state_t grant{};
+      OK(inspect.InspectLease(options.namespace_id, name, grant));
+      kytestore::BlobListPage page;
+      OK(inspect.ListBlobs(name + ".segment.", "", 128, page, options.namespace_id));
+      if (page.has_more || page.entries.size() != stats.segments + stats.data_segments) return false;
+      bool present = false;
+      uint64_t used = 0;
+      for (const auto& item : page.entries) {
+        kytestore::BlobStat part;
+        const auto status = inspect.StatBlob(item.id, part);
+        if (status.code == KYTESTORE_NOT_FOUND) return false;
+        OK(status);
+        CHECK(part.replica_count == 3);
+        used += part.used_size_bytes;
+        if (item.id.low == grant.head.low && item.id.high == grant.head.high) {
+          stat = part;
+          present = true;
+        }
+      }
+      return present && stat.used_size_bytes == stats.tail_bytes &&
+             used == stats.storage_bytes + stats.data_storage_bytes &&
+             stats.data_live_bytes <= stats.data_storage_bytes;
+    };
+    CHECK(CheckStableStorage(stats, sample, inventory));
     std::printf(
         "shard=%u replicas=%u capacity=%lu pages=%lu live=%lu tail=%lu misses=%lu hits=%lu "
         "mutations=%lu appends=%lu syncs=%lu gc=%lu copied=%lu replay=%lu segments=%lu storage=%lu checkpoint=%lu "
@@ -594,7 +602,7 @@ static void Striped(client::InodeClient& a, const Options& options, std::string_
     std::vector<BatchResult> window;
     OK(b.PRead(root.inode, wide, window, ReadOrder::kDirectoryHash));
     auto after = b.GetClientStats();
-    CHECK(after.read_rpcs - initial.read_rpcs == expected(options.max_reads_per_rpc) &&
+    CHECK(after.read_rpcs - initial.read_rpcs == expected(after.settings.max_reads_per_rpc) &&
           after.duplicates - initial.duplicates == wide.size() - 257);
     CHECK(window.size() == wide.size());
     for (unsigned i = 0; i < wide.size(); ++i) {
@@ -613,7 +621,7 @@ static void Striped(client::InodeClient& a, const Options& options, std::string_
       CHECK(info.entry.size == value.data.size() && info.entry.name == value.entry.name && info.data.empty());
     }
     auto lookups = b.GetClientStats();
-    CHECK(lookups.read_rpcs - after.read_rpcs == expected(options.max_lookups_per_rpc));
+    CHECK(lookups.read_rpcs - after.read_rpcs == expected(lookups.settings.max_lookups_per_rpc));
     CHECK(lookups.duplicates - after.duplicates == wide.size() - 257);
     const auto last = metadata.back().entry.inode;
     CHECK(b.LookupMany(root.inode, wide, metadata, static_cast<ReadOrder>(99)).code == KYTESTORE_INVALID_ARGUMENT);
@@ -843,14 +851,14 @@ static void FixedWidth(const Options& options, client::InodeClient& a, std::stri
   const auto initial = check_read(ReadOrder::kDirectoryHash);
   const auto packed = check_read(ReadOrder::kInput);
   size_t reads = 0;
-  for (auto n : counts) reads += (n + tuned.max_reads_per_rpc - 1) / tuned.max_reads_per_rpc;
+  for (auto n : counts) reads += (n + *tuned.max_reads_per_rpc - 1) / *tuned.max_reads_per_rpc;
   std::fprintf(stderr, "PRead first=%lu warm=%lu expected=%zu\n", initial, packed, reads);
   CHECK(initial >= reads && packed == reads);
   std::vector<BatchResult> metadata;
   auto before_lookup = b.GetClientStats();
   OK(b.LookupMany(dir.inode, names, metadata, ReadOrder::kDirectoryHash));
   size_t requests = 0;
-  for (auto n : counts) requests += (n + tuned.max_lookups_per_rpc - 1) / tuned.max_lookups_per_rpc;
+  for (auto n : counts) requests += (n + *tuned.max_lookups_per_rpc - 1) / *tuned.max_lookups_per_rpc;
   CHECK(b.GetClientStats().read_rpcs - before_lookup.read_rpcs == requests);
   CHECK(metadata.size() == names.size());
   for (size_t i = 0; i < names.size(); ++i) {
@@ -933,7 +941,7 @@ static void Exercise(const Options& options, std::string_view mode) {
   CHECK(a.GetFilesystemInfo(info).code == KYTESTORE_CLOSED);
   OK(a.Open(discover));
   OK(a.GetFilesystemInfo(info));
-  CHECK(info.shard_count == options.shard_count && info.version == 4 && info.filesystem_id);
+  CHECK(info.shard_count == options.shard_count && info.version == 5 && info.filesystem_id);
   if (mode.starts_with("fixed-")) return FixedWidth(options, a, mode);
   if (mode == "multi") {
     discover.shard_count = options.shard_count + 1;
@@ -1003,6 +1011,7 @@ int main(int argc, char** argv) {
   } else if (argc != 4)
     return 2;
   neofs::Options o;
+  o.resources = {4, 128ull << 20};
   o.coordinator_endpoints = argv[1];
   o.shard_count = std::atoi(argv[2]);
   neofs::test::Exercise(o, argv[3]);

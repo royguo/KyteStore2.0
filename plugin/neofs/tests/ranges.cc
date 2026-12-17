@@ -62,6 +62,68 @@ void RangeContract() {
   decoded = {};
   CHECK(!DecodeReply(EncodeReply(max, KYTESTORE_OK), decoded, kMaxBatch, true).ok());
 }
+void HandleContract() {
+  constexpr FileHandle a{1ull << 16, 17}, b{2ull << 16, 27};
+  Request r{Op::ReadRanges};
+  r.handle_ranges = r.direct = true;
+  r.batch = {{EncodeHandle(a), RangeSpec(3, 5)}, {EncodeHandle(b), RangeSpec(8, 1)}};
+  auto wire = EncodeRequest(r);
+  Request decoded;
+  CHECK(DecodePeerRequest(wire, decoded) && decoded.handle_ranges && decoded.direct);
+  OK(Validate(decoded, 0, 2));
+  CHECK(Validate(decoded, 1, 2).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(!DecodeRequest(std::string_view(wire).substr(0, wire.size() - 1), decoded));
+  auto legacy = r;
+  legacy.handle_ranges = false;
+  CHECK(DecodeRequest(EncodeRequest(legacy), decoded) && !decoded.handle_ranges);
+  CHECK(!Validate(decoded, 0, 2).ok());  // Never reinterpret an open token as a redirect.
+  for (auto invalid :
+       {FileHandle{a.inode, 0}, FileHandle{kRoot, 5}, FileHandle{b.inode | kStriped, 3}, FileHandle{a.inode + 1, 3}}) {
+    auto wrong = r;
+    wrong.batch.back().name = EncodeHandle(invalid);
+    CHECK(Validate(wrong, 0, 2).code == KYTESTORE_INVALID_ARGUMENT);
+  }
+  auto wrong = r;
+  wrong.batch.front().name.resize(8);
+  CHECK(!Validate(wrong, 0, 2).ok());
+  wrong = r;
+  wrong.direct = false;
+  CHECK(!DecodeRequest(EncodeRequest(wrong), decoded));
+  wrong = r;
+  wrong.op = Op::Write;
+  CHECK(!DecodeRequest(EncodeRequest(wrong), decoded));
+  wrong = r;
+  wrong.batch.assign(kMaxReadRpcItems, {EncodeHandle(a), RangeSpec(0, kMaxFileBytes)});
+  OK(Validate(wrong, 0, 2));
+  wrong.batch.back().data = RangeSpec(0, kMaxFileBytes + 1);
+  CHECK(Validate(wrong, 0, 2).code == KYTESTORE_REQUEST_TOO_LARGE);
+
+  Reply reply;
+  reply.results = {{{}, {"", a.inode, false, 5}, "xy"}, {{}, {"", b.inode, false, 8}, ""}};
+  OK(client::CheckHandleRanges(r, reply));  // Short read and EOF.
+  auto bad = [&](Reply& response) {
+    CHECK(client::CheckHandleRanges(r, response).code == KYTESTORE_PROTOCOL_ERROR);
+    response = reply;
+  };
+  auto broken = reply;
+  broken.results.pop_back();
+  bad(broken);
+  broken.results.front().entry.inode = b.inode;
+  bad(broken);
+  broken.results.back().data = "x";
+  bad(broken);
+  broken.results.front().data.pop_back();
+  bad(broken);
+  broken.results.front().entry.directory = true;
+  bad(broken);
+  broken.results.front() = {Error(KYTESTORE_CLOSED), {}, {}};
+  OK(client::CheckHandleRanges(r, broken));
+  broken.results.front().data = "invalid";
+  Reply invalid;
+  CHECK(DecodeReply(EncodeReply(broken, KYTESTORE_OK), invalid, kMaxReadRpcItems, true).code ==
+        KYTESTORE_PROTOCOL_ERROR);
+}
+
 void QueuedRanges() {
   Memory disk;
   Config config;
@@ -206,6 +268,7 @@ void GatherRanges(bool cold) {
 }  // namespace neofs::test
 int main() {
   neofs::test::RangeContract();
+  neofs::test::HandleContract();
   neofs::test::QueuedRanges();
   neofs::test::GatherRanges(false);
   neofs::test::GatherRanges(true);

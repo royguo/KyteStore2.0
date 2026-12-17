@@ -84,7 +84,7 @@ class Workload {
         replacement_(bytes, 'y'),
         ids_(count) {
     if (api) {
-      options_.async_read_depth = std::max(options_.async_read_depth, ((threads + clients - 1) / clients) * batch);
+      options_.async_read_depth = ((threads + clients - 1) / clients) * batch;
       Boundary(true);
     }
     auto start = Clock::now();

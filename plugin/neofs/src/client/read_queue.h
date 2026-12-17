@@ -19,8 +19,7 @@ namespace neofs::client {
 class ReadQueue {
  public:
   using Resolve = std::function<Status(DirectoryRef, Inode&)>;
-  ReadQueue(const InodeClient& ops, const Options& options, const ClientStats& limits, uint16_t shards,
-            Resolve resolve);
+  ReadQueue(const InodeClient& ops, const ClientStats& limits, uint16_t shards, Resolve resolve);
   void Statistics(ClientStats& out) const;
   std::future<ReadResult> Point(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
                                 bool whole);
@@ -48,7 +47,8 @@ class ReadQueue {
   };
   struct Job {
     explicit Job(Kind type) : kind(type) {}
-    Kind kind;  // The exact read contract. Only File and Range can combine with their own kind.
+    Kind kind;                                          // Combine only points of the same kind and owner.
+    bool single_only = false;                           // A handle retry for an owner without batch support.
     std::variant<std::string, DirectoryHandle> parent;  // Owned absolute directory or stable directory identity.
     RangeInput point;                                   // One named read or the extent of an open handle.
     FileHandle handle;                                  // Opaque lease, copied for Handle only.
@@ -76,12 +76,13 @@ class ReadQueue {
   void Run(Queue::Group& jobs);
   void Execute(Queue::Group& jobs);
   void Launch(Queue::Group& jobs, Request request, uint16_t shard, uint64_t bytes);
+  void LaunchHandles(Queue::Group& jobs);
   bool LaunchBatch(Queue::Group& jobs, Inode parent);
   static void Distribute(Queue::Group&, Status, std::vector<BatchResult>);
   const InodeClient& ops_;             // Outlives the queue and all worker RPCs.
   Resolve resolve_;                    // Checks handle identity and resolves a path once per compatible group.
   const uint16_t shards_;              // Formatted shard count, also the key for requests covering multiple shards.
-  uint32_t limit_;                     // Maximum named submissions to gather before owner routing.
+  uint32_t limit_;                     // Maximum point reads to gather for one RPC.
   std::atomic<uint64_t> grouped_{0};   // Point submissions sharing a group.
   std::atomic<uint64_t> groups_{0};    // Multi-submission groups dispatched.
   std::atomic<uint64_t> rejected_{0};  // Admission failures before any path lookup.

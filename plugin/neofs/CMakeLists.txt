@@ -29,7 +29,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_link_options(neofs_sdk PUBLIC "-stdlib=${stdlib}")
 endif()
 add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/index/delta.cc src/index/directory.cc
-  src/index/batch.cc src/index/tables.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
+  src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
   src/index/move.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/content.cc
   src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)
@@ -70,6 +70,9 @@ if(BUILD_TESTING)
   add_executable(neofs_filesystem_ut tests/filesystem.cc)
   target_link_libraries(neofs_filesystem_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_filesystem_ut COMMAND neofs_filesystem_ut)
+  add_executable(neofs_extent_index_ut tests/extent_index.cc)
+  target_link_libraries(neofs_extent_index_ut PRIVATE neofs_metadata)
+  add_test(NAME neofs_extent_index_ut COMMAND neofs_extent_index_ut)
   add_executable(neofs_extent_model tests/extent_model.cc)
   target_link_libraries(neofs_extent_model PRIVATE neofs_metadata)
   add_test(NAME neofs_extent_model COMMAND neofs_extent_model)

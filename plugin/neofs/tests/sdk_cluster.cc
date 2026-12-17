@@ -47,6 +47,30 @@ static void AsyncPaths(Sdk& sdk, DirectoryHandle images) {
   CHECK(whole.get().status.code == KYTESTORE_REQUEST_TOO_LARGE);
   CHECK(first.get().data == "abc" + std::string(4093, 0));
   CHECK(last.get().data == "tail" && by_path.get().data == "test" && named.get().data == "bb");
+  FileHandle closed;
+  OK(sdk.OpenFile(images, "large", closed));
+  OK(sdk.CloseFile(closed));
+  OK(sdk.Unlink(images, "large"));
+  OK(sdk.CreateFile(images, "large", info, "replacement"));
+  FileHandle replacement;
+  OK(sdk.OpenFile(images, "large", replacement));
+  std::vector<std::future<ReadResult>> pending;
+  for (unsigned i = 0; i < 32; ++i) {
+    pending.push_back(sdk.PReadAsync(closed, 0, 3));
+    pending.push_back(sdk.PReadAsync(handle, 0, 3));
+    pending.push_back(sdk.PReadAsync(replacement, 0, 3));
+    pending.push_back(sdk.PReadAsync(handle, 8192, 8));
+  }
+  for (size_t i = 0; i < pending.size(); ++i) {
+    auto row = pending[i].get();
+    if (i % 4 == 0) {
+      CHECK(row.status.code == KYTESTORE_CLOSED && row.data.empty());
+    } else {
+      OK(row.status);
+      CHECK(row.data == (i % 4 == 1 ? "abc" : i % 4 == 2 ? "rep" : "tail"));
+    }
+  }
+  OK(sdk.CloseFile(replacement));
   OK(sdk.Unlink(images, "large"));
   CHECK(sdk.PReadAsync(handle, 8192, 8).get().data == "tail");
   OK(sdk.CloseFile(handle));
@@ -217,10 +241,16 @@ int main(int argc, char** argv) {
   unsigned home = std::stoul(argv[3]);
   CHECK(home < 4);
   neofs::Options options;
+  options.resources = {4, 128ull << 20};
   options.coordinator_endpoints = argv[1];
   options.shard_count = 4;
   neofs::Sdk a;
+  options.async_read_depth = 256;
   OK(a.Open(options));
+  auto settings = a.GetClientStats().settings;
+  CHECK(settings.resources.cpu_cores && settings.resources.cpu_cores <= 4 &&
+        settings.resources.memory_bytes == (128ull << 20));
+  CHECK(settings.max_reads_per_rpc == 128 && settings.async_read_depth == 256);
   for (unsigned i = 0; i < 4; ++i) {
     if (i == home && mode == "offline") continue;
     neofs::Stats stats;

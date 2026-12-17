@@ -14,6 +14,7 @@ static void Closed() {
   CHECK(sdk.PReadAsync("/", {"a", "b"}).get().status.code == KYTESTORE_CLOSED);
   CHECK(sdk.MultiPReadAsync("/", {{"file", 0, 1}}).get().status.code == KYTESTORE_CLOSED);
   Options options;
+  options.resources = {2, 128ull << 20};
   options.coordinator_endpoints = "invalid";
   for (auto depth : {0u, kMaxReadBatch + 1}) {
     options.async_read_depth = depth;
@@ -24,21 +25,28 @@ static void Closed() {
   CHECK(sdk.Open(options).code == KYTESTORE_INVALID_ARGUMENT);
 }
 
+static ClientStats QueueLimits(uint32_t workers, uint64_t bytes) {
+  ClientStats limits;
+  limits.max_calls = 32;
+  limits.parallelism = limits.settings.async_read_workers = workers;
+  limits.work_bytes = bytes;
+  limits.settings.async_read_depth = 256;
+  limits.settings.max_reads_per_rpc = 128;
+  return limits;
+}
+
 // Hold the first path walk until every pending request is visible. No scheduling or timing assumptions.
 static void Groups() {
   client::InodeClient ops;
-  ClientStats limits;
-  limits.parallelism = 1;
-  limits.work_bytes = 64u << 20;
-  Options options;
-  options.async_read_depth = 14;
-  options.max_reads_per_rpc = 3;
+  auto limits = QueueLimits(1, 64u << 20);
+  limits.settings.async_read_depth = 14;
+  limits.settings.max_reads_per_rpc = 3;
   std::promise<void> arrived, resume;
   std::vector<std::string> visits;
   std::vector<std::future<ReadResult>> reads;
   std::future<ReadBatchResult> files;
   {
-    client::ReadQueue queue(ops, options, limits, 1, [&](DirectoryRef parent, Inode&) -> Status {
+    client::ReadQueue queue(ops, limits, 1, [&](DirectoryRef parent, Inode&) -> Status {
       visits.emplace_back(std::get<std::string_view>(parent));
       if (visits.size() == 1) {
         arrived.set_value();
@@ -83,13 +91,10 @@ static void Groups() {
 // that shard must not take the only worker that can service a healthy neighbor.
 static void ShardIsolation() {
   client::InodeClient ops;
-  ClientStats limits;
-  limits.parallelism = 2;
-  limits.work_bytes = 64u << 20;
-  Options options;
+  auto limits = QueueLimits(2, 64u << 20);
   std::promise<void> entered, unblock;
   std::atomic<unsigned> seen{0};
-  client::ReadQueue queue(ops, options, limits, 2, [&](DirectoryRef, Inode&) -> Status {
+  client::ReadQueue queue(ops, limits, 2, [&](DirectoryRef, Inode&) -> Status {
     if (seen++ == 0) {
       entered.set_value();
       unblock.get_future().wait();
@@ -115,14 +120,11 @@ static void ShardIsolation() {
 // per key fit together, then the per-RPC limit forces another pair.
 static void Interleaved() {
   client::InodeClient ops;
-  ClientStats limits;
-  limits.parallelism = 1;
-  limits.work_bytes = 64u << 20;
-  Options options;
-  options.max_reads_per_rpc = 2;
+  auto limits = QueueLimits(1, 64u << 20);
+  limits.settings.max_reads_per_rpc = 2;
   unsigned visits = 0;
   std::promise<void> entered, release;
-  client::ReadQueue queue(ops, options, limits, 2, [&](DirectoryRef, Inode&) -> Status {
+  client::ReadQueue queue(ops, limits, 2, [&](DirectoryRef, Inode&) -> Status {
     if (++visits == 1) {
       entered.set_value();
       release.get_future().wait();
@@ -147,14 +149,9 @@ static void Interleaved() {
 // A completed submission immediately frees its slot, even when a worker does not yield.
 static void DepthOne() {
   client::InodeClient ops;
-  ClientStats limits;
-  limits.parallelism = 2;
-  limits.work_bytes = 64u << 20;
-  Options options;
-  options.async_read_depth = 1;
-  client::ReadQueue queue(ops, options, limits, 2, [](DirectoryRef, Inode&) -> Status {
-    return {KYTESTORE_NOT_FOUND, {}};
-  });
+  auto limits = QueueLimits(2, 64u << 20);
+  limits.settings.async_read_depth = 1;
+  client::ReadQueue queue(ops, limits, 2, [](DirectoryRef, Inode&) -> Status { return {KYTESTORE_NOT_FOUND, {}}; });
   for (unsigned i = 0; i < 1000; ++i) {
     CHECK(queue.Point("/", "name", 0, 1, false).get().status.code == KYTESTORE_NOT_FOUND);
     CHECK(queue.WaitPoint("/", "name", 0, 1, false).status.code == KYTESTORE_NOT_FOUND);
@@ -262,13 +259,92 @@ static void Suspend() {
   second.get();
 }
 
+// Hold the only worker in name resolution until both owners have pending
+// handles. A closed transport makes each dispatch fail deterministically.
+static void HandleGroups() {
+  client::InodeClient ops;
+  auto limits = QueueLimits(1, 64u << 20);
+  limits.settings.max_reads_per_rpc = 5;
+  std::promise<void> arrived, resume;
+  client::ReadQueue queue(ops, limits, 2, [&](DirectoryRef, Inode&) -> Status {
+    arrived.set_value();
+    resume.get_future().wait();
+    return Error(KYTESTORE_NOT_FOUND);
+  });
+  auto gate = queue.Point("/gate", "blocked", 0, 1, false);
+  arrived.get_future().wait();
+  std::vector<std::future<ReadResult>> pending;
+  for (size_t i = 0; i < 7; ++i) {
+    // Shard 0 splits at the byte limit (4 + 3), shard 1 at the item limit (5 + 2).
+    pending.push_back(queue.Handle({65536, i + 1}, 0, kMaxRangeBytes));
+    pending.push_back(queue.Handle({65537, i + 1}, i, 1));
+  }
+  resume.set_value();
+  CHECK(gate.get().status.code == KYTESTORE_NOT_FOUND);
+  for (auto& f : pending) {
+    auto row = f.get();
+    CHECK(row.status.code == KYTESTORE_CLOSED && row.data.empty());
+  }
+  ClientStats stats;
+  queue.Statistics(stats);
+  CHECK(stats.read_groups == 4 && stats.grouped_reads == 14);
+  CHECK(queue.Handle({65536, 5}, 0, 0).get().status.code == KYTESTORE_CLOSED);
+  queue.Statistics(stats);
+  CHECK(stats.read_groups == 4 && stats.queue_rejected == 0);
+}
+
+static void LegacyOwner() {
+  client::ReadRpc rpc;
+  uint64_t owner = 0;
+  kytestore::TopologyMember member{};
+  CHECK(rpc.HandleOwner(member, owner).code == KYTESTORE_NOT_FOUND && !rpc.single_only);
+  member.sdk_id = 7;
+  member.capabilities = kHandleRangesV1 | 0x80;
+  OK(rpc.HandleOwner(member, owner));
+  CHECK(owner == 7 && !rpc.single_only);
+  member.sdk_id = 8;
+  member.capabilities = 0x80;
+  CHECK(rpc.HandleOwner(member, owner).code == KYTESTORE_UNSUPPORTED && rpc.single_only);
+
+  struct Task {
+    std::optional<uint32_t> key = 0;  // One owner.
+    uint64_t weight = 1;              // One unit in the synthetic budget.
+    bool single = false;              // The old owner accepts one read at a time.
+    std::promise<void> done;          // Completed only on the single attempt.
+    void Publish() { done.set_value(); }
+  };
+  using Queue = components::BatchQueue<Task>;
+  std::promise<void> entered, resume;
+  std::future<void> done;
+  unsigned calls = 0;
+  {
+    Queue q(
+        1, 1, 1, [](auto, auto) { return 1; },
+        [&](auto& group) {
+          ++calls;
+          if (!group.front().single) {
+            group.front().single = true;
+            return q.Requeue(group);
+          }
+          entered.set_value();
+          resume.get_future().wait();
+        });
+    Task task;
+    done = task.done.get_future();
+    CHECK(q.Push(std::move(task)));
+    entered.get_future().wait();
+    CHECK(!q.Push(Task{}));  // Retains the original admission until completion.
+    CHECK(done.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    resume.set_value();
+  }
+  done.get();
+  CHECK(calls == 2);
+}
+
 static void Validation() {
   client::InodeClient ops;
-  ClientStats limits;
-  limits.parallelism = 1;
-  limits.work_bytes = 8192;
-  Options options;
-  client::ReadQueue queue(ops, options, limits, 1, [](DirectoryRef, Inode&) -> Status { std::abort(); });
+  auto limits = QueueLimits(1, 8192);
+  client::ReadQueue queue(ops, limits, 1, [](DirectoryRef, Inode&) -> Status { std::abort(); });
   CHECK(queue.Files("/", {}, ReadOrder::kInput).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Files("/", {"valid", "bad/name"}, ReadOrder::kInput).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Files("/", {"a", "b", "c", "d"}, ReadOrder::kInput).get().status.code == KYTESTORE_BUSY);
@@ -279,6 +355,10 @@ static void Validation() {
   CHECK(queue.Point("/", "name", UINT64_MAX, 0, false).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Point("/", "name", 0, kMaxRangeBytes + 1, false).get().status.code == KYTESTORE_REQUEST_TOO_LARGE);
   CHECK(queue.Handle({}, 0, 1).get().status.code == KYTESTORE_INVALID_ARGUMENT);
+  for (auto bad : {FileHandle{kRoot, 1}, FileHandle{65536, 0}, FileHandle{65537, 1}, FileHandle{kStriped | 65536, 1}})
+    CHECK(queue.Handle(bad, 0, 1).get().status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(queue.Handle({65536, 1}, UINT64_MAX, 1).get().status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(queue.Handle({65536, 1}, 0, kMaxRangeBytes + 1).get().status.code == KYTESTORE_REQUEST_TOO_LARGE);
   CHECK(queue.Ranges("/", std::vector<RangeInput>(65, {"x", 0, kMaxRangeBytes})).get().status.code ==
         KYTESTORE_REQUEST_TOO_LARGE);
 }
@@ -286,6 +366,8 @@ static void Validation() {
 int main() {
   neofs::test::Window();
   neofs::test::Suspend();
+  neofs::test::HandleGroups();
+  neofs::test::LegacyOwner();
   neofs::test::Closed();
   neofs::test::Groups();
   neofs::test::Validation();

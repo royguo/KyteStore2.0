@@ -12,8 +12,9 @@ namespace neofs::client {
 // Each participating thread reserves its frame separately.
 inline constexpr size_t kIngestItemBytes = 768;
 inline bool ValidIngestOptions(IngestOptions o) {
-  return o.rpc_buffer_bytes >= kMaxRangeBytes && o.rpc_buffer_bytes <= kMaxIngestRpcBytes && o.max_files_per_rpc &&
-         o.max_files_per_rpc <= kMaxIngestRpcFiles;
+  return (!o.rpc_buffer_bytes ||
+          (*o.rpc_buffer_bytes >= kMaxRangeBytes && *o.rpc_buffer_bytes <= kMaxIngestRpcBytes)) &&
+         (!o.max_files_per_rpc || (*o.max_files_per_rpc && *o.max_files_per_rpc <= kMaxIngestRpcFiles));
 }
 static_assert(sizeof(BatchResult) + kNameLimit + sizeof(Plan::Part) + sizeof(Status) + 256 <= kIngestItemBytes);
 
@@ -115,13 +116,13 @@ class Dispatcher {
     Plan plan;
     auto s = PlanIngest(parent, shards, files, plan);
     if (!s.ok()) return s;
-    const auto budget = options.rpc_buffer_bytes;
+    const auto budget = options.rpc_buffer_bytes.value_or(kMaxIngestRpcBytes);
     const auto limit = std::min(budget, rpc_merge_filesize_upper_limit);
     const auto stride = std::min(max_stride, budget - budget % kMaxRangeBytes);
     auto small = [&](size_t i) { return Size(files[i]) <= limit; };
     // A large upload must not cut two adjacent runs of small files into separate RPCs.
     plan.Partition(small);
-    auto groups = plan.Split(options.max_files_per_rpc, budget,
+    auto groups = plan.Split(options.max_files_per_rpc.value_or(kMaxIngestRpcFiles), budget,
                              [&](size_t i) { return small(i) ? std::max<uint64_t>(Size(files[i]), 1) : budget; });
     if (groups.empty()) return Error(KYTESTORE_REQUEST_TOO_LARGE);
     // Reserve the largest actual frame for the calling thread, then only for

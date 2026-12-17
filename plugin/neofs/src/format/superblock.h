@@ -6,9 +6,9 @@ class Sdk;
 }
 
 namespace neofs::format {
-inline constexpr uint16_t kVersion = 4;
+inline constexpr uint16_t kVersion = 5;
 inline constexpr uint16_t kReplicas = 3;
-inline constexpr uint8_t kSegmentVersion = 16;
+inline constexpr uint8_t kSegmentVersion = 17;
 inline constexpr size_t kSuperblockBytes = 60;
 
 inline bool ValidRpcMergeFileSizeUpperLimit(uint32_t n) {

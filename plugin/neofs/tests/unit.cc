@@ -1059,8 +1059,7 @@ static void IngestPlan() {
     read.SortSplitGroups(kCreateItems,
                          client::ByHash(ranks, [&](size_t i) -> std::string_view { return inputs[i].name; }));
     auto windows = read.Split(kCreateItems);
-    auto parts =
-        plan.Split(kCreateItems, IngestOptions{}.rpc_buffer_bytes, [&](size_t i) { return inputs[i].data.size(); });
+    auto parts = plan.Split(kCreateItems, kMaxIngestRpcBytes, [&](size_t i) { return inputs[i].data.size(); });
     CHECK(windows.size() == parts.size());
     for (size_t i = 0; i < parts.size(); ++i) {
       CHECK(windows[i].key == parts[i].key);

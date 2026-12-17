@@ -126,7 +126,7 @@ Status DataLog::AppendMany(Tables& t, std::span<const Pending> pending, Stream s
   }
   return {};
 }
-Status DataLog::ReleaseMany(Tables& t, std::span<const Payload> refs) {
+Status DataLog::ReleaseMany(Tables& t, std::span<const FileExtent> refs) {
   if (!refs.empty()) ++invalidations_;
   // Sequential truncation and evacuation normally touch only one usage row.
   while (!refs.empty()) {
@@ -138,9 +138,10 @@ Status DataLog::ReleaseMany(Tables& t, std::span<const Payload> refs) {
     if (!usage.Decode(record)) return CorruptData();
     do {
       const auto& ref = refs.front();
-      auto n = kDataHeader + ref.length;
-      if (!ref.length || ref.offset < kDataHeader || usage.live < n || ref.offset > usage.end ||
-          ref.length > usage.end - ref.offset || !usage.gaps.Add(ref.offset - kDataHeader, ref.offset + ref.length))
+      const auto n = ref.Stored();
+      const auto start = ref.offset - kDataHeader;
+      if (!ref.length || ref.offset < kDataHeader || usage.live < n || start > usage.end || n > usage.end - start ||
+          !usage.gaps.Add(start, start + n))
         return CorruptData();
       usage.live -= n;
       refs = refs.subspan(1);

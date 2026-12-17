@@ -113,6 +113,73 @@ Status Tables::Get(Table table, uint64_t id, uint64_t offset, std::string& value
   value = std::get<std::string>(row->data);
   return {};
 }
+Status Tables::PrefetchFloors(std::span<const Position> keys) {
+  if (!Selective(kExtents)) return Prefetch(kExtents, keys);
+  std::vector<decltype(floors_)::iterator> pending;
+  pending.reserve(keys.size());
+  for (const auto& key : keys) {
+    auto [it, added] = floors_.try_emplace({kExtents, key});
+    if (added) pending.push_back(it);
+  }
+  Status decoded;
+  auto s = ProbePages(
+      journal_, pending.size(), [&](size_t i) -> const PageKey& { return pending[i]->first; },
+      [&](size_t i, PageView view) {
+        auto& [key, result] = *pending[i];
+        RecordView row;
+        if (!view || !view.NumericFloor(key.low, result.start, row)) return;
+        auto data = std::get_if<std::string_view>(&row.data);
+        if (!result.start || !data || !row.embedded || row.inode != kExtents)
+          decoded = Error(KYTESTORE_CORRUPTION);
+        else
+          result.value = *data;
+      });
+  return s.ok() ? decoded : s;
+}
+
+Status Tables::Floor(Inode id, uint64_t block, uint64_t& start, std::string& value) {
+  auto key = NumberKey(id, block);
+  if (Selective(kExtents)) {
+    auto it = floors_.find({kExtents, key});
+    if (it == floors_.end()) {
+      auto s = PrefetchFloors({&key, 1});
+      if (!s.ok()) return s;
+      it = floors_.find({kExtents, key});
+    }
+    if (!it->second.start) return Error(KYTESTORE_NOT_FOUND);
+    start = it->second.start;
+    value = it->second.value;
+    return {};
+  }
+
+  // An edit may have consumed the first row of a neighboring page. Only
+  // these private, dirty leaves can have a stale lower bound. Stage fixes
+  // all such bounds together, keeping subsequent reads on a single page.
+  auto page = journal_.Range(kExtents, key);
+  auto& pages = journal_.Pages();
+  for (;;) {
+    Leaf* leaf;
+    auto s = Load(kExtents, page == pages.end() ? Position{} : page->first.low, leaf);
+    if (!s.ok()) return s;
+    auto row = leaf->rows.upper_bound(key);
+    if (row != leaf->rows.begin()) {
+      --row;
+      if (row->first.rank != id) break;
+      if (!row->second.embedded || row->second.inode != kExtents) return Error(KYTESTORE_CORRUPTION);
+      start = NumberAt(row->first.name, 9);
+      value = std::get<std::string>(row->second.data);
+      return {};
+    }
+    if (!leaf->dirty || page == pages.end() || page->first.low.name.empty()) break;
+    if (page == pages.begin())
+      page = pages.end();
+    else {
+      --page;
+      if (page->first.directory != kExtents) page = pages.end();
+    }
+  }
+  return Error(KYTESTORE_NOT_FOUND);
+}
 Status Tables::Put(Table table, uint64_t id, uint64_t offset, std::string value) {
   if (value.size() > kMaxFileBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   return Set(table, NumberKey(id, offset), Record{table, false, std::move(value), true});
@@ -121,7 +188,7 @@ Status Tables::Drop(Table table, uint64_t id, uint64_t offset) {
   return Set(table, NumberKey(id, offset), std::nullopt);
 }
 Status Tables::Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pair<uint64_t, std::string>>& rows,
-                    size_t limit) {
+                    size_t limit, uint64_t through) {
   auto key = NumberKey(id, from);
   const auto& pages = journal_.Pages();
   auto it = pages.upper_bound({table, key});
@@ -129,9 +196,15 @@ Status Tables::Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pa
     Leaf* leaf;
     auto s = Load(table, key, leaf);
     if (!s.ok()) return s;
-    for (auto r = leaf->rows.lower_bound(key); r != leaf->rows.end() && r->first.rank == id && rows.size() < limit; ++r)
-      rows.emplace_back(NumberAt(r->first.name, 9), std::get<std::string>(r->second.data));
-    if (rows.size() >= limit || it == pages.end() || it->first.directory != table || it->first.low.rank != id) break;
+    for (auto r = leaf->rows.lower_bound(key); r != leaf->rows.end() && r->first.rank == id && rows.size() < limit;
+         ++r) {
+      auto sub = NumberAt(r->first.name, 9);
+      if (sub > through) return {};
+      rows.emplace_back(sub, std::get<std::string>(r->second.data));
+    }
+    if (rows.size() >= limit || it == pages.end() || it->first.directory != table || it->first.low.rank != id ||
+        NumberAt(it->first.low.name, 9) > through)
+      break;
     key = it->first.low;
     ++it;
   } while (true);
@@ -139,8 +212,18 @@ Status Tables::Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pa
 }
 Status Tables::Stage(uint64_t capacity, bool preview) {
   Changes out;
-  for (auto& [key, leaf] : leaves_)
-    if (leaf.dirty) Split(key, std::move(leaf.rows), out, PayloadLimit(capacity));
+  for (auto& [key, leaf] : leaves_) {
+    if (!leaf.dirty) continue;
+    auto boundary = key;
+    // Removing a leading start can extend its predecessor across the old
+    // fence. Retire that fence and publish the new one in the same edit.
+    if (key.directory == kExtents && !key.low.name.empty() && !leaf.rows.empty() &&
+        key.low != leaf.rows.begin()->first) {
+      out.try_emplace(key);
+      boundary.low = leaf.rows.begin()->first;
+    }
+    Split(std::move(boundary), std::move(leaf.rows), out, PayloadLimit(capacity));
+  }
   if (out.empty()) return {};
   auto s = journal_.Stage(std::move(out), Journal::Edit::Ordinary, preview);
   if (s.ok() && !preview) usage_.Apply(journal_.Metrics());

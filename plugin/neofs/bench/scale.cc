@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "boundary.h"
+#include "budget.h"
 #include "data_metrics.h"
 #include "neofs/sdk.h"
 
@@ -32,11 +33,12 @@ class Test {
   Test(std::string endpoint, uint16_t shards, unsigned count, unsigned bytes)
       : shards_(shards), bytes_(bytes), ids_(count) {
     Options options;
+    options.resources = neofs::bench::ClientBudget();
     options.shard_count = shards;
     if (auto* limit = std::getenv("NEOFS_BENCH_READ_RPC_ITEMS")) {
       std::string_view value(limit);
       auto end = limit + value.size();
-      auto parsed = std::from_chars(limit, end, options.max_reads_per_rpc);
+      auto parsed = std::from_chars(limit, end, options.max_reads_per_rpc.emplace());
       Require(parsed.ec == std::errc{} && parsed.ptr == end, "read RPC limit");
     }
     options.coordinator_endpoints = std::move(endpoint);

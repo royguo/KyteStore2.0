@@ -18,10 +18,14 @@ class Tables {
   Status Fetch(Inode table, const Position& key, const Record*& out);
   Status Set(Inode table, Position key, std::optional<Record> record);
   Status Get(Table table, uint64_t id, uint64_t offset, std::string& value);
+  // Extent leaves route by the first surviving subkey. Return the start
+  // alongside the value so that the caller can reject holes after a run.
+  Status Floor(Inode id, uint64_t block, uint64_t& start, std::string& value);
+  Status PrefetchFloors(std::span<const Position> keys);
   Status Put(Table table, uint64_t id, uint64_t offset, std::string value);
   Status Drop(Table table, uint64_t id, uint64_t offset = 0);
   Status Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pair<uint64_t, std::string>>& rows,
-              size_t limit = SIZE_MAX);
+              size_t limit = SIZE_MAX, uint64_t through = UINT64_MAX);
   // Gather the primary keys and any other tables' keys together. Edits
   // copy each original leaf once even if several names map to it.
   Status Prefetch(Inode table, std::span<const Position> keys, std::span<const PageKey> extra = {});
@@ -41,6 +45,11 @@ class Tables {
   Journal& journal_;                                   // Borrowed for the duration of a sequential operation.
   Access access_;                                      // Stable throughout the owner's read or edit.
   std::map<PageKey, std::optional<Record>> selected_;  // Exact point results, including holes.
-  std::map<PageKey, Leaf> leaves_;                     // Private images, indexed by original boundaries.
+  struct FloorRow {
+    uint64_t start = 0;  // Matched block number. Zero denotes a miss, as block zero lives in the inode.
+    std::string value;   // Encoded extent owned until the read finishes.
+  };
+  std::map<PageKey, FloorRow> floors_;  // Requested positions, scoped to a single point-read batch.
+  std::map<PageKey, Leaf> leaves_;      // Private images, indexed by original boundaries.
 };
 }  // namespace neofs

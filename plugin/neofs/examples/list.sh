@@ -5,8 +5,8 @@ out="$dir/../../../output"
 sdk=${KYTESTORE_SDK_ROOT:-$out/release/sdk}
 prefix=${NEOFS_ROOT:-$out/neofs}
 build="$dir/../build-example"
-if [[ $# != 4 && $# != 3 ]]; then
-    echo "Usage: $0 COORDINATOR LOCAL_IPV4 NAMESPACE_ID [SHARD_COUNT]" >&2
+if [[ $# != 6 && $# != 5 ]]; then
+    echo "Usage: $0 COORDINATOR LOCAL_IPV4 NAMESPACE_ID CPUS MEMORY_MIB [SHARD_COUNT]" >&2
     exit 2
 fi
 if [[ -z ${CXX:-} ]]; then

@@ -7,6 +7,9 @@
 
 namespace neofs {
 static constexpr uint32_t kWire = 0x144f454e;  // NEO, version 20.
+// Only the direct range request changes. Ordinary requests and the ordered
+// range reply keep their existing layout. Never infer a lease from key length.
+static constexpr uint32_t kHandleRangeWire = 0x154f454e;  // NEO, version 21.
 bool ValidName(std::string_view name) {
   return !name.empty() && name.size() <= kNameLimit && name != "." && name != ".." && name.find('/') == name.npos &&
          name.find('\0') == name.npos;
@@ -33,6 +36,17 @@ Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t o
   return {KYTESTORE_UNSUPPORTED,
           "NeoFS cannot rename across shards " + std::to_string(owner) + " and " + std::to_string(to)};
 }
+std::string EncodeHandle(FileHandle handle) {
+  Encoder e;
+  e.U64(handle.inode);
+  e.U64(handle.token);
+  return std::move(e.bytes);
+}
+bool DecodeHandle(std::string_view bytes, FileHandle& handle) {
+  Decoder d(bytes);
+  handle = {d.U64(), d.U64()};
+  return d.Done() && handle.token;
+}
 std::string RangeSpec(uint64_t offset, uint32_t length) {
   Encoder e;
   e.U64(offset);
@@ -51,7 +65,12 @@ static Status ValidateRanges(const Request& r, uint16_t shard, uint16_t count) {
     return Error(KYTESTORE_INVALID_ARGUMENT);
   uint64_t bytes = 0;
   for (const auto& item : r.batch) {
-    if (r.direct) {
+    if (r.handle_ranges) {
+      FileHandle handle;
+      if (!DecodeHandle(item.name, handle) || !ValidHandle(handle, count) ||
+          static_cast<uint16_t>(handle.inode) != shard)
+        return Error(KYTESTORE_INVALID_ARGUMENT);
+    } else if (r.direct) {
       Decoder d(item.name);
       auto id = d.U64();
       if (!d.Done() || !Sequence(id) || IsStriped(id) || static_cast<uint16_t>(id) != shard)
@@ -67,6 +86,8 @@ static Status ValidateRanges(const Request& r, uint16_t shard, uint16_t count) {
 }
 Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::Move)
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.op == Op::ReadRanges) return ValidateRanges(r, shard, count);
   if (r.op == Op::Ingest) {
@@ -161,7 +182,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
 }
 static void EncodePrefix(Encoder& e, const Request& r) {
-  e.U32(kWire);
+  e.U32(r.handle_ranges ? kHandleRangeWire : kWire);
   e.U8(static_cast<uint8_t>(r.op) | (r.direct ? 0x80 : 0));
   e.U64(r.parent);
   if (r.direct || r.op == Op::Ingest) e.U64(r.token);
@@ -211,11 +232,14 @@ bool IsParticipantCommand(std::string_view bytes) {
 static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_create) {
   if (bytes.size() > kMessageBytes) return false;
   Decoder d(bytes);
-  if (d.U32() != kWire) return false;
+  auto wire = d.U32();
+  r.handle_ranges = wire == kHandleRangeWire;
+  if (!r.handle_ranges && wire != kWire) return false;
   auto tag = d.U8();
   r.direct = tag & 0x80;
   r.op = static_cast<Op>(tag & 0x7f);
   r.parent = d.U64();
+  if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot)) return false;
   r.token = r.direct || r.op == Op::Ingest ? d.U64() : 0;
   r.input_size = r.op == Op::Ingest ? d.U64() : 0;
   r.stripe_count = r.op == Op::MkdirStriped ? d.U16() : 0;

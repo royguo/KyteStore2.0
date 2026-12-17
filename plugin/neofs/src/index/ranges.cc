@@ -2,8 +2,8 @@
 
 namespace neofs {
 // A wire batch and a group of individual queued reads use the same page,
-// handle and extent validation. A direct batch contains only inode IDs
-// resolved by the name owner, never caller-supplied open tokens.
+// handle and extent validation. Redirects carry inode IDs alone. Handle
+// reads retain their own tokens, even for two opens of the same inode.
 Status FileSystem::RangeBatch(std::span<const Request* const> batches, Reply& out) {
   // Enforce the original per-peer limit separately before sharing a page
   // lookup. The flattened rows never travel in a single wire reply.
@@ -24,8 +24,15 @@ Status FileSystem::RangeBatch(std::span<const Request* const> batches, Reply& ou
       auto& job = jobs.emplace_back(Request{Op::PRead, r->parent});
       if (!DecodeRangeSpec(item.data, job.destination, job.limit)) return Error(KYTESTORE_INVALID_ARGUMENT);
       if (r->direct) {
-        Decoder d(item.name);
-        job.parent = d.U64();
+        if (r->handle_ranges) {
+          FileHandle handle;
+          if (!DecodeHandle(item.name, handle)) return Error(KYTESTORE_INVALID_ARGUMENT);
+          job.parent = handle.inode;
+          job.token = handle.token;
+        } else {
+          Decoder d(item.name);
+          job.parent = d.U64();
+        }
         job.direct = true;
         job.name = "_";
       } else
@@ -101,10 +108,12 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
     item.entry.size = f.size;
     if (r.destination >= f.size || !r.limit) continue;
     const uint64_t end = std::min<uint64_t>(r.destination + r.limit, f.size);
-    for (auto j = std::max<uint64_t>(1, r.destination / kMaxFileBytes); j <= (end - 1) / kMaxFileBytes; ++j)
-      keys.push_back(NumberKey(id, j));
+    // The first extent already arrived with the inode. Never prefetch
+    // another inode's leaf for requests covered by that range.
+    const auto begin = std::max<uint64_t>({1, f.first.End(), r.destination / kMaxFileBytes});
+    for (auto j = begin; j <= (end - 1) / kMaxFileBytes; ++j) keys.push_back(NumberKey(id, j));
   }
-  s = tables.Prefetch(kExtents, keys);
+  s = tables.PrefetchFloors(keys);
   if (!s.ok()) return s;
   std::vector<ContentRead> reads;
   reads.reserve(total / kMaxFileBytes + requests.size() * 2);

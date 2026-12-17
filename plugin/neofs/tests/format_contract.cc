@@ -181,6 +181,13 @@ static void VerifyCatalog() {
   CHECK(info == good && state.creates == 1 && !state.unlinks);
   state.damaged = false;
   const auto prior = state.object;
+  // v4 and v5 have equal-sized superblocks but incompatible address encodings.
+  state.object[4] = 4;
+  state.object[6] = 16;
+  CHECK(format::Read(sdk, 1, info).code == KYTESTORE_UNSUPPORTED);
+  CHECK(format::Initialize(sdk, c, info).code == KYTESTORE_UNSUPPORTED);
+  CHECK(info == good && state.creates == 1 && state.publishes == 1 && !state.unlinks);
+  state.object = prior;
   state.object.resize(prior.size() + 8);
   CHECK(format::Read(sdk, 1, info).code == KYTESTORE_UNSUPPORTED);
   CHECK(format::Initialize(sdk, c, info).code == KYTESTORE_UNSUPPORTED);

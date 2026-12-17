@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,13 +50,24 @@ inline constexpr uint32_t kMaxReadBatch = 4096;      // Per client lookup or rea
 inline constexpr uint32_t kMaxIngestBatch = 4096;    // Per unordered, create-only ingest window.
 
 struct ResourceLimits {
-  uint32_t cpu_cores = 0;     // Logical CPUs. Zero inherits the available capacity.
-  uint64_t memory_bytes = 0;  // Bytes. Zero selects automatic sizing.
+  uint32_t cpu_cores = 0;     // Required CPU budget in logical cores for a server or SDK.
+  uint64_t memory_bytes = 0;  // Required total budget in bytes for a server or SDK.
 };
 
 // Opt in at single-threaded Linux process startup only. Restricts CPU affinity and lowers the
 // hard virtual address-space limit for the whole process. Never called implicitly by Sdk::Open.
 Status SetProcessLimits(ResourceLimits limits);
+
+// Resolved once at Open. Every queue and dispatcher uses this same plan.
+struct ClientSettings {
+  ResourceLimits resources{};        // Effective budget after host constraints.
+  uint32_t max_lookups_per_rpc = 0;  // Names per owner request.
+  uint32_t max_reads_per_rpc = 0;    // Whole files or ranges per owner request.
+  uint32_t async_read_depth = 0;     // Running and queued read submissions.
+  uint32_t async_read_workers = 0;   // Maximum lazy read queue workers.
+  uint32_t ingest_rpc_bytes = 0;     // Default payload limit in bytes before per-call overrides.
+  uint32_t ingest_rpc_files = 0;     // Default file count before per-call overrides.
+};
 
 struct ClientStats {
   uint64_t read_rpcs = 0;        // Peer sends for positioned reads, whole-file batches and StatMany, including retries.
@@ -66,9 +78,10 @@ struct ClientStats {
   uint64_t work_bytes = 0;       // Budget for in-flight foreground reservations.
   uint64_t create_rpcs = 0;      // Batched creates and stream frame sends, including retries.
   uint64_t peer_rpcs = 0;        // All foreground SDK-to-owner attempts, including redirects and retries.
-  uint64_t grouped_reads = 0;    // Named single reads dispatched in SDK groups of two or more.
+  uint64_t grouped_reads = 0;    // Point reads grouped by the SDK, including asynchronous handle reads.
   uint64_t read_groups = 0;      // Groups before per-shard routing and deduplication.
   uint64_t queue_rejected = 0;   // Reads refused before dispatch by the SDK queue.
+  ClientSettings settings{};     // Effective settings, empty before a successful Open.
   uint64_t async_peer_rpcs = 0;  // Subset of peer_rpcs accepted by the native asynchronous read transport.
 };
 
@@ -79,11 +92,14 @@ struct Options {
   uint32_t ipv4 = 0x7f000001;         // Bind and advertise this IPv4 address in host byte order.
   uint16_t batch_parallelism = 0;     // Zero sizes from the CPU budget. Explicit 1..16 is capped by resources.
   uint16_t port = 0;                  // Local TCP peer port, zero lets the OS select it.
-  ResourceLimits resources{};         // Per-instance sizing for helpers, queues and managed memory. No process changes.
-  uint32_t max_lookups_per_rpc = kMaxLookupRpcItems;  // 1..256 per owner, including foreign inode lookups.
-  uint32_t max_reads_per_rpc = 128;  // 1..256 names or ranges per owner RPC, including redirected reads.
-  uint32_t async_read_depth = 256;   // 1..4096 outstanding submissions, including running calls and queued point reads.
-  uint16_t async_read_workers = 0;   // Zero selects up to two workers. Explicit 1..16 is CPU-capped.
+  ResourceLimits resources{};         // Required per SDK. No process-wide changes.
+  std::optional<uint32_t> max_lookups_per_rpc = std::nullopt;  // 1..256 names per owner. Omit for automatic sizing.
+  std::optional<uint32_t> max_reads_per_rpc =
+      std::nullopt;  // 1..256 names or ranges per owner. Omit for automatic sizing.
+  std::optional<uint32_t> async_read_depth =
+      std::nullopt;                                  // 1..4096 queued and running requests. Omit for automatic sizing.
+  uint16_t async_read_workers = 0;                   // Zero selects automatically. Bound by batch parallelism.
+  std::optional<uint32_t> max_calls = std::nullopt;  // Foreground call slots, 1..32 within the work budget.
 };
 
 struct FilesystemInfo {
@@ -122,9 +138,8 @@ struct FileInput {
 };
 
 struct IngestOptions {
-  uint32_t rpc_buffer_bytes =
-      kMaxIngestRpcBytes;  // File payload per request, 256 KiB..4 MiB. Names and framing are extra.
-  uint32_t max_files_per_rpc = kMaxIngestRpcFiles;  // 1..256 small files per owner-local request.
+  std::optional<uint32_t> rpc_buffer_bytes = std::nullopt;   // 256 KiB..4 MiB. Omit to use the SDK budget.
+  std::optional<uint32_t> max_files_per_rpc = std::nullopt;  // 1..256 files. Omit to use the SDK budget.
 };
 
 // A synchronous pull source. Keep the data stable until IngestFiles returns.

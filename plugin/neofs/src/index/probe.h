@@ -21,8 +21,8 @@ inline Status ProbeRow(Journal& journal, Inode table, const Position& key, auto 
 
 // Resolve each contributing leaf once, even across different tables. During
 // the FIFO read the boundary addresses and caller keys are stable. A borrowed
-// result is valid only inside consume. Missing rows are reported as nullptr.
-inline Status ProbeRows(Journal& journal, size_t count, auto key_at, auto consume) {
+// result is valid only inside consume. Missing pages have an empty view.
+inline Status ProbePages(Journal& journal, size_t count, auto key_at, auto consume) {
   if (!count) return {};
   std::vector<size_t> next(count);
   std::unordered_map<const PageKey*, size_t> heads;
@@ -33,7 +33,7 @@ inline Status ProbeRows(Journal& journal, size_t count, auto key_at, auto consum
     const auto& key = key_at(i);
     auto it = journal.Range(key.directory, key.low);
     if (!journal.MayContain(it, key.low)) {
-      consume(i, nullptr);
+      consume(i, PageView{});
       continue;
     }
     auto [head, added] = heads.try_emplace(&it->first, count);
@@ -41,10 +41,13 @@ inline Status ProbeRows(Journal& journal, size_t count, auto key_at, auto consum
     next[i] = std::exchange(head->second, i);
   }
   return journal.VisitBatch(pages, [&](const PageKey& boundary, PageView page) {
-    for (auto i = heads.at(&boundary); i != count; i = next[i]) {
-      RecordView row;
-      consume(i, page.Find(key_at(i).low, row) ? &row : nullptr);
-    }
+    for (auto i = heads.at(&boundary); i != count; i = next[i]) consume(i, page);
+  });
+}
+inline Status ProbeRows(Journal& journal, size_t count, auto key_at, auto consume) {
+  return ProbePages(journal, count, key_at, [&](size_t i, PageView page) {
+    RecordView row;
+    consume(i, page && page.Find(key_at(i).low, row) ? &row : nullptr);
   });
 }
 }  // namespace neofs

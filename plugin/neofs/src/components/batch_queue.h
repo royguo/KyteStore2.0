@@ -84,6 +84,17 @@ class BatchQueue {
     }
   }
 
+  // Return an undispatched group to the front without releasing its admission
+  // credits. The consumer must change its grouping policy before retrying.
+  void Requeue(Group& group) {
+    {
+      std::lock_guard lock(mutex_);
+      active_.erase(std::find(active_.begin(), active_.end(), group.front().key));
+      pending_.splice(pending_.begin(), group);
+    }
+    wake_.notify_all();
+  }
+
  private:
   Iterator Next() const {
     if (active_.size() >= in_flight_) return pending_.end();
@@ -121,7 +132,7 @@ class BatchQueue {
         }
       }
       run_(group);
-      if (group.empty()) continue;  // Suspended. Completion may already be running on another worker.
+      if (group.empty()) continue;  // Suspended or requeued. Another worker can already own the jobs.
       for (const auto& job : group) weight += job.weight;
       // Return admission credits before publishing the futures. Even at depth one a
       // caller that observed completion can immediately submit its next request.

@@ -1,0 +1,294 @@
+// Exercise the durable index through the owner and inject exact physical
+// positions separately for cross-page joins that an append stream rarely sees.
+#include "index/extent_index.h"
+
+#include <random>
+
+#include "index/filesystem.h"
+#include "memory.h"
+
+namespace neofs::test {
+static constexpr uint64_t kBlock = kMaxFileBytes;
+static constexpr uint64_t kStride = kBlock + kDataHeader;
+
+static FileExtent RunAt(uint64_t block, uint64_t bytes) {
+  return {block, {1, 42}, kDataHeader + block * kStride, bytes};
+}
+
+static void Arithmetic() {
+  FileExtent e = RunAt(7, 3 * kBlock);
+  auto original = e;
+  auto next = RunAt(10, kBlock + 9);
+  ++next.segment.low;
+  CHECK(!e.Merge(next));
+  --next.segment.low;
+  ++next.offset;
+  CHECK(!e.Merge(next));
+  --next.offset;
+  ++next.block;
+  CHECK(!e.Merge(next));
+  --next.block;
+  CHECK(e == original && e.Merge(next));
+  CHECK(e.Blocks() == 5 && e.End() == 12 && e.Stored() == 4 * kStride + kDataHeader + 9);
+  CHECK(e.Slice(7, 10) == original && e.Slice(10, 12) == next && e.At(11).length == 9);
+  auto after = RunAt(12, 1);
+  after.offset = e.offset + e.Stored();
+  CHECK(!e.Merge(after));
+  FileExtent decoded;
+  auto large = RunAt(1, (uint64_t{5} << 30) + 13);
+  CHECK(decoded.Decode(1, large.Encode()) && decoded == large);
+  CHECK(decoded.At(decoded.End() - 1).offset == large.offset + (large.Blocks() - 1) * kStride);
+  CHECK(!decoded.Decode(1, large.Encode() + "x"));
+  CHECK(!decoded.Decode(UINT64_MAX, large.Encode()));
+  CHECK(!decoded.Decode(1, RunAt(1, 0).Encode()));
+  CHECK(!decoded.Decode(1, RunAt(1, UINT64_MAX).Encode()));
+  large.offset = KYTESTORE_BLOB_MAX_CAPACITY_BYTES - large.length;
+  CHECK(!decoded.Decode(1, large.Encode()));  // The record headers also consume space.
+}
+
+static Reply Execute(FileSystem& fs, const Request& request) {
+  Reply out;
+  fs.Attach(request);
+  OK(fs.Apply(request, out));
+  if (Mutates(request.op)) OK(fs.Commit(1));
+  return out;
+}
+
+static std::vector<FileExtent> Mappings(Config c, Memory& disk, Inode id) {
+  Journal journal(c, disk);
+  Parents parents(0);
+  OK(journal.Recover(parents, {}));
+  Tables tables(journal);
+  std::string bytes;
+  OK(tables.Get(kInodes, id, 0, bytes));
+  File file;
+  CHECK(file.Decode(bytes));
+  std::vector<FileExtent> ranges;
+  if (file.first.length) ranges.push_back(file.first);
+  std::vector<std::pair<uint64_t, std::string>> rows;
+  OK(tables.Scan(kExtents, id, 1, rows));
+  for (auto& [key, value] : rows) CHECK(ranges.emplace_back().Decode(key, value));
+  return ranges;
+}
+
+static void Contiguous(bool ingest) {
+  Config c;
+  c.verify_on_open = true;
+  c.deltas = false;
+  c.cache_pages = 0;
+  Memory disk;
+  std::string bytes;
+  for (unsigned i = 0; i < 512; ++i) bytes += std::string(kBlock, char(i % 251));
+  Inode id = 0;
+  {
+    FileSystem fs(c, disk);
+    OK(fs.Open());
+    if (ingest) {
+      for (size_t offset = 0; offset < bytes.size(); offset += kUploadBytes) {
+        Request chunk{Op::Ingest, kRoot, "f", offset, bytes.substr(offset, kUploadBytes)};
+        chunk.token = id;
+        chunk.input_size = bytes.size();
+        id = Execute(fs, chunk).entries.at(0).inode;
+      }
+    } else {
+      id = Execute(fs, {Op::Create, kRoot, "f"}).entries.at(0).inode;
+      for (size_t offset = 0; offset < bytes.size(); offset += kBlock)
+        Execute(fs, {Op::Append, kRoot, "f", 0, bytes.substr(offset, kBlock)});
+    }
+    CHECK(fs.Counters().data_live_bytes == 512 * kStride);
+  }
+  auto all = Mappings(c, disk, id);
+  CHECK(all.size() == 1 && all.front().block == 0 && all.front().length == bytes.size());
+  {
+    FileSystem fs(c, disk);
+    OK(fs.Open());
+    std::mt19937 random(42);
+    for (unsigned i = 0; i < 100; ++i) {
+      Request read{Op::PRead, id, "_", (random() % 512) * kBlock + 17, "", 30};
+      read.direct = true;
+      auto before = disk.faults.reads;
+      CHECK(Execute(fs, read).data == bytes.substr(read.destination, 30));
+      CHECK(disk.faults.reads == before + 2);  // One inode page and one data record with empty caches.
+    }
+    Execute(fs, {Op::PWrite, kRoot, "f", 100 * kBlock, std::string(kBlock, 'x')});
+    bytes.replace(100 * kBlock, kBlock, kBlock, 'x');
+    CHECK(fs.Counters().data_live_bytes == 512 * kStride);
+  }
+  auto split = Mappings(c, disk, id);
+  CHECK(split.size() == 3 && split[0] == all[0].Slice(0, 100) && split[2] == all[0].Slice(101, 512));
+  CHECK(split[1].block == 100 && split[1].length == kBlock && split[1].offset != all[0].At(100).offset);
+  {
+    FileSystem fs(c, disk);
+    OK(fs.Open());
+    CHECK(Execute(fs, {Op::PRead, kRoot, "f", 100 * kBlock - 13, "", 8192}).data ==
+          bytes.substr(100 * kBlock - 13, 8192));
+    Execute(fs, {Op::Truncate, kRoot, "f", 350 * kBlock + 9});
+    bytes.resize(350 * kBlock + 9);
+    Execute(fs, {Op::Truncate, kRoot, "f", 512 * kBlock});
+    bytes.resize(512 * kBlock, 0);
+    for (int i = 0; i < 10; ++i) Execute(fs, {Op::Maintain, kRoot, "", 0, "", 1});
+    CHECK(fs.Counters().data_gc_retired && fs.Counters().data_live_bytes == 350 * kStride + kDataHeader + 9);
+  }
+  FileSystem recovered(c, disk);
+  OK(recovered.Open());
+  for (size_t at = 0; at < bytes.size(); at += kMaxRangeBytes)
+    CHECK(Execute(recovered, {Op::PRead, kRoot, "f", at, "", kMaxRangeBytes}).data == bytes.substr(at, kMaxRangeBytes));
+}
+
+// Another file's payload always breaks physical adjacency. Consecutive
+// appends to the same file can still extend its last non-inode mapping.
+static void Interleaved() {
+  Config c;
+  c.verify_on_open = true;
+  c.capacity = 4u << 20;
+  c.cache_pages = 8;
+  Memory disk;
+  Inode id;
+  constexpr unsigned pairs = 285;
+  {
+    FileSystem fs(c, disk);
+    OK(fs.Open());
+    id = Execute(fs, {Op::Create, kRoot, "a"}).entries.front().inode;
+    Execute(fs, {Op::Create, kRoot, "b"});
+    for (unsigned i = 0; i < pairs; ++i) {
+      Execute(fs, {Op::Append, kRoot, "a", 0, std::string(kBlock, 'a')});
+      Execute(fs, {Op::Append, kRoot, "a", 0, std::string(kBlock, char(i + 1))});
+      Execute(fs, {Op::Append, kRoot, "b", 0, std::string(kBlock, 'b')});
+    }
+  }
+  auto runs = Mappings(c, disk, id);
+  CHECK(runs.size() == pairs);
+  for (unsigned i = 0; i < pairs; ++i) {
+    CHECK(runs[i].block == i * 2 && runs[i].Blocks() == 2);
+    CHECK(runs[i].offset == i * 3 * kStride + kDataHeader);
+  }
+  FileSystem fs(c, disk);
+  OK(fs.Open());
+  Request batch{Op::ReadRanges, kRoot};
+  for (unsigned i = 0; i < pairs; ++i) {
+    batch.batch.push_back({"a", RangeSpec((2 * i + 1) * kBlock, 19)});
+    if (batch.batch.size() < kMaxReadRpcItems && i + 1 < pairs) continue;
+    auto reply = Execute(fs, batch);
+    CHECK(reply.results.size() == batch.batch.size());
+    auto index = i + 1 - batch.batch.size();
+    for (const auto& result : reply.results) {
+      OK(result.status);
+      CHECK(result.data == std::string(19, char(++index)));
+    }
+    batch.batch.clear();
+  }
+  // Truncate removes starts across leaves. The unaligned tail is
+  // rewritten exactly once, and an extension must not revive the suffix.
+  Execute(fs, {Op::Truncate, kRoot, "a", kBlock + 5});
+  Execute(fs, {Op::Truncate, kRoot, "a", pairs * 2 * kBlock});
+  CHECK(Execute(fs, {Op::PRead, kRoot, "a", kBlock, "", 16}).data == std::string(5, 1) + std::string(11, 0));
+  CHECK(Execute(fs, {Op::PRead, kRoot, "a", 401 * kBlock, "", 16}).data == std::string(16, 0));
+  CHECK(Execute(fs, {Op::PRead, kRoot, "b", 243 * kBlock, "", 16}).data == std::string(16, 'b'));
+}
+
+// Reassigning the final mapping to a wrong block keeps total physical
+// usage correct. Verification must also check logical overlap and EOF.
+static void BadCoverage(uint64_t start) {
+  Config c;
+  c.verify_on_open = true;
+  Memory disk;
+  Inode id;
+  {
+    FileSystem fs(c, disk);
+    OK(fs.Open());
+    id = Execute(fs, {Op::Create, kRoot, "f"}).entries.front().inode;
+    Execute(fs, {Op::Append, kRoot, "f", 0, std::string(3 * kBlock, 'z')});
+  }
+  {
+    Journal journal(c, disk);
+    Parents parents(0);
+    OK(journal.Recover(parents, {}));
+    Tables edit(journal);
+    std::string bytes;
+    OK(edit.Get(kInodes, id, 0, bytes));
+    File file;
+    CHECK(file.Decode(bytes));
+    OK(edit.Put(kExtents, id, start, file.first.Slice(2, 3).Encode()));
+    file.first = file.first.Slice(0, 2);
+    OK(edit.Put(kInodes, id, 0, file.Encode()));
+    OK(edit.Stage(c.capacity));
+    OK(journal.Commit(1));
+  }
+  auto head = disk.active;
+  FileSystem fs(c, disk);
+  CHECK(fs.Open().code == KYTESTORE_CORRUPTION);
+  CHECK(disk.active == head && disk.objects.contains(disk.data_ids.at(0)));
+}
+
+// Join the last row on one leaf to the first on the next, then search in
+// the former right leaf's interval before and after a journal replay.
+static void AcrossLeaves(bool cache) {
+  Config c;
+  c.cache_pages = cache ? 256 : 0;
+  c.deltas = cache;
+  Memory disk;
+  constexpr Inode id = 19ULL << 16;
+  FileExtent first;
+  uint64_t fence = 0;
+  auto check = [&](Journal& journal) {
+    for (auto mode : {Tables::Access::Point, Tables::Access::Scan, Tables::Access::Edit}) {
+      Tables view(journal, mode);
+      std::vector<Position> keys;
+      for (uint64_t i = 1; i < 1601; ++i) keys.push_back(NumberKey(id, i));
+      std::shuffle(keys.begin(), keys.end(), std::mt19937(98));
+      keys.push_back(NumberKey(id + 65536, fence));
+      OK(view.PrefetchFloors(keys));
+      for (auto& key : keys) {
+        auto block = NumberAt(key.name, 9);
+        FileExtent result;
+        OK(ExtentIndex(view, key.rank).Find(first, block, result));
+        const bool bridge = block >= fence - 4 && block < fence + 2;
+        const bool present = key.rank == id && (bridge || (block - 1) % 4 < 2);
+        CHECK(bool(result.length) == present);
+        if (present) {
+          CHECK(result.At(block).offset == block * kStride + kDataHeader);
+          CHECK(result.Blocks() == (bridge ? 6 : 2));
+        }
+      }
+    }
+  };
+  {
+    Journal journal(c, disk);
+    Parents parents(0);
+    OK(journal.Recover(parents, {}));
+    journal.AdvanceTo(50);
+    Tables create(journal);
+    ExtentIndex index(create, id);
+    for (uint64_t i = 1; i < 1601; i += 4) OK(index.Insert(first, RunAt(i, 2 * kBlock), 0));
+    OK(create.Stage(c.capacity));
+    OK(journal.Commit(1));
+    auto it = journal.Pages().upper_bound({kExtents, {}});
+    CHECK(it != journal.Pages().end() && it->first.directory == kExtents);
+    fence = NumberAt(it->first.low.name, 9);
+    Tables edit(journal);
+    ExtentIndex join(edit, id);
+    OK(join.Insert(first, RunAt(fence - 2, 2 * kBlock), 1601));
+    FileExtent result;
+    OK(join.Find(first, fence + 1, result));
+    CHECK(result == RunAt(fence - 4, 6 * kBlock));
+    OK(edit.Stage(c.capacity));
+    OK(journal.Commit(1));
+    check(journal);
+  }
+  Journal replay(c, disk);
+  Parents parents(0);
+  OK(replay.Recover(parents, {}));
+  check(replay);
+}
+}  // namespace neofs::test
+
+int main() {
+  neofs::test::Arithmetic();
+  neofs::test::BadCoverage(1);
+  neofs::test::BadCoverage(3);
+  neofs::test::Interleaved();
+  for (bool flag : {false, true}) {
+    neofs::test::Contiguous(flag);
+    neofs::test::AcrossLeaves(flag);
+  }
+}

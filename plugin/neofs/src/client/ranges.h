@@ -6,6 +6,26 @@
 #include "components/batch_index.h"
 
 namespace neofs::client {
+// The response is positional, including failed and repeated opens. Check
+// the original request descriptors so that no name lookup or redirect can
+// accidentally substitute a new inode after unlink or replacement.
+inline Status CheckHandleRanges(const Request& request, const Reply& reply) {
+  if (reply.results.size() != request.batch.size() || !reply.entries.empty() || !reply.data.empty() || reply.more)
+    return Error(KYTESTORE_PROTOCOL_ERROR);
+  for (size_t i = 0; i < reply.results.size(); ++i) {
+    const auto& row = reply.results[i];
+    if (!row.status.ok()) continue;  // DecodeReply already requires an empty error row.
+    const auto& input = request.batch[i];
+    FileHandle handle;
+    uint64_t offset;
+    uint32_t length;
+    if (!DecodeHandle(input.name, handle) || handle.inode != row.entry.inode ||
+        !DecodeRangeSpec(input.data, offset, length) || !ValidRangeReply(row, offset, length))
+      return Error(KYTESTORE_PROTOCOL_ERROR);
+  }
+  return {};
+}
+
 // Repeated requests still consume separate caller-owned output slots.
 inline Status RangeBudget(std::span<const RangeInput> ranges, size_t& bytes) {
   bytes = 0;

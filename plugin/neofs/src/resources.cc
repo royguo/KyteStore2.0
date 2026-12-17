@@ -80,20 +80,48 @@ ResourceLimits AvailableResources() {
 }
 
 Status SizeResources(const Options& options, ResourceLimits available, bool server, Resources& out) {
-  auto limits = options.resources;
-  uint32_t cores = std::min(available.cpu_cores, limits.cpu_cores ? limits.cpu_cores : 8u);
-  uint64_t bytes =
-      std::min(available.memory_bytes, limits.memory_bytes ? limits.memory_bytes : (server ? 512 : 128) * kMiB);
-  if (!cores || bytes < (server ? 256 : 64) * kMiB || options.batch_parallelism > 16)
-    return {KYTESTORE_INVALID_ARGUMENT, "insufficient resources or invalid parallelism"};
-  // Threads waiting for I/O can outnumber cores. The helper pool and the caller gate are
-  // shared by all batches. Leave a separate quarter for Blob and headroom for runtime state.
-  // Account for helper stacks even when the process has many available CPUs.
-  uint32_t ceiling = std::min<uint64_t>({cores, 16, bytes / (16 * kMiB)});
-  uint32_t lanes =
-      std::min<uint32_t>(ceiling, server ? 4 : (options.batch_parallelism ? options.batch_parallelism : 8));
-  uint32_t workers = server ? std::min<uint64_t>({16, ceiling * 4, bytes / (32 * kMiB)}) : 1u;
-  out = {cores, bytes, lanes, workers, std::clamp(ceiling * 8, 16u, 32u), bytes / 2};
+  const auto limits = options.resources;
+  if (!limits.cpu_cores || !limits.memory_bytes)
+    return {KYTESTORE_INVALID_ARGUMENT, server ? "specify both --cpus and --memory-mib"
+                                               : "set both resources.cpu_cores and resources.memory_bytes"};
+  const auto cores = std::min(available.cpu_cores, limits.cpu_cores);
+  const auto bytes = std::min(available.memory_bytes, limits.memory_bytes);
+  // The owner must be able to publish after opening the cluster connections.
+  // With RLIMIT_AS at 256 MiB the initial discovery can succeed, then fail to
+  // reserve a Photon stack on the first replicated write.
+  if (!cores || bytes < (server ? 512 : 64) * kMiB)
+    return {KYTESTORE_INVALID_ARGUMENT,
+            server ? "NM requires one CPU and at least 512 MiB" : "SDK requires one CPU and at least 64 MiB"};
+  // Limit the shared pool by both CPU and native stack headroom. Calls can wait
+  // for I/O, so more callers than compute lanes may be active at a time.
+  const uint32_t ceiling = std::min<uint64_t>({cores, 16, bytes / (16 * kMiB)});
+  const uint32_t workers = server ? std::min<uint64_t>({16, ceiling * 4, bytes / (64 * kMiB)}) : 1u;
+  Resources plan{cores,    bytes, std::min(ceiling, server ? 4u : 8u), workers, std::clamp(ceiling * 8, 16u, 32u),
+                 bytes / 2};
+  if (!server) {
+    if (options.batch_parallelism > 16 || options.async_read_workers > 16)
+      return {KYTESTORE_INVALID_ARGUMENT, "SDK worker limits must be in 0..16"};
+    if (options.batch_parallelism) plan.parallelism = std::min<uint32_t>(ceiling, options.batch_parallelism);
+    plan.max_calls = options.max_calls.value_or(plan.max_calls);
+    if (!plan.max_calls || plan.max_calls > 32 || plan.max_calls > plan.work_bytes / kMiB)
+      return {KYTESTORE_INVALID_ARGUMENT, "max_calls exceeds the SDK budget or is outside 1..32"};
+    auto& c = plan.client;
+    c.resources = {cores, bytes};
+    // A 128 MiB, four-core SDK keeps the 128-range / 256-name defaults.
+    // Batch widths depend on buffer space. The depth also scales with CPU.
+    const uint32_t width = std::min<uint64_t>(bytes / kMiB, kMaxReadRpcItems);
+    c.max_reads_per_rpc = options.max_reads_per_rpc.value_or(width);
+    c.max_lookups_per_rpc = options.max_lookups_per_rpc.value_or(std::min(kMaxLookupRpcItems, 2 * width));
+    c.async_read_depth = options.async_read_depth.value_or(std::min<uint64_t>(ceiling * 64, bytes / (256 * 1024)));
+    c.async_read_workers = std::min<uint32_t>({plan.parallelism, plan.max_calls, c.async_read_depth,
+                                               options.async_read_workers ? options.async_read_workers : 2u});
+    if (!c.max_reads_per_rpc || c.max_reads_per_rpc > kMaxReadRpcItems || !c.max_lookups_per_rpc ||
+        c.max_lookups_per_rpc > kMaxLookupRpcItems || !c.async_read_depth || c.async_read_depth > kMaxReadBatch)
+      return {KYTESTORE_INVALID_ARGUMENT, "read and lookup RPC widths must be in 1..256 and read depth in 1..4096"};
+    c.ingest_rpc_bytes = std::min<uint64_t>(kMaxIngestRpcBytes, bytes / (32 * kMaxRangeBytes) * kMaxRangeBytes);
+    c.ingest_rpc_files = std::min(kMaxIngestRpcFiles, 2 * width);
+  }
+  out = plan;
   return {};
 }
 void Resources::ConfigureBlob(kytestore::SdkOptions& opts) const {

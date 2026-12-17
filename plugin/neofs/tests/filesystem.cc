@@ -7,6 +7,41 @@
 #include "server/request_group.h"
 
 namespace neofs::test {
+static void StorageObservation() {
+  Stats state, result;
+  unsigned calls = 0;
+  auto sample = [&](Stats& out) { out = state; };
+  auto rotate = [&]() {
+    switch (++calls) {
+      case 1:
+        ++state.collections;
+        break;
+      case 2:
+        ++state.appends;
+        break;
+      case 3:
+        ++state.data_appends;
+        break;
+      case 4:
+        ++state.data_gc_retired;
+        break;
+      default:
+        return true;
+    }
+    ++state.tail_bytes;
+    return false;
+  };
+  CHECK(CheckStableStorage(result, sample, rotate));
+  CHECK(calls == 5 && result.tail_bytes == 4);
+  // Do not hide a stable mismatch or loop forever under continuous rotation.
+  CHECK(!CheckStableStorage(result, sample, [&] { return ++calls > 6; }));
+  CHECK(calls == 6);
+  CHECK(!CheckStableStorage(result, sample, [&] {
+    ++state.collections;
+    return true;
+  }));
+  CHECK(state.collections == 9);
+}
 static Reply RequestFile(FileSystem& fs, Request request, kytestore_status_t code = KYTESTORE_OK) {
   Reply result;
   Request wire{};
@@ -717,6 +752,28 @@ static void Handles() {
   RequestFile(*fs, renew);
   now += 2;
   RequestFile(*fs, a, KYTESTORE_CLOSED);
+  {
+    // Same inode and range, different tokens. A replacement at the old path
+    // must never satisfy either open, including after owner recovery.
+    Request group{Op::ReadRanges};
+    group.direct = group.handle_ranges = true;
+    group.batch = {{EncodeHandle({id, a.token}), RangeSpec(0, 5)},
+                   {EncodeHandle({id, b.token}), RangeSpec(0, 5)},
+                   {EncodeHandle({id, b.token}), RangeSpec(2046, 5)},
+                   {EncodeHandle({id, b.token}), RangeSpec(2048, 5)}};
+    Request wire;
+    CHECK(DecodePeerRequest(EncodeRequest(group), wire));
+    Reply result, decoded;
+    fs->Attach(wire);
+    OK(fs->Apply(wire, result));
+    OK(DecodeReply(EncodeReply(result, KYTESTORE_OK), decoded, kMaxReadRpcItems, true));
+    CHECK(decoded.results.size() == 4);
+    const auto& rows = decoded.results;
+    CHECK(rows[0].status.code == KYTESTORE_CLOSED && rows[0].data.empty() && !rows[0].entry.inode);
+    CHECK(rows[1].status.ok() && rows[1].entry.inode == id && rows[1].data == "hello");
+    CHECK(rows[2].status.ok() && rows[2].data == "xx");
+    CHECK(rows[3].status.ok() && rows[3].data.empty());
+  }
   RequestFile(*fs, {Op::Maintain});
   CHECK(RequestFile(*fs, b).data.starts_with("hello"));
   fs = open();
@@ -1126,6 +1183,7 @@ static void GapBudget() {
 }
 }  // namespace neofs::test
 int main() {
+  neofs::test::StorageObservation();
   neofs::test::RecoverParentLinks();
   neofs::test::MetadataOnlyLookup();
   neofs::test::CachedOverwrite();

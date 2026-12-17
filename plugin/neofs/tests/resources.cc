@@ -11,6 +11,7 @@
 #include "client/batch.h"
 #include "client/rename.h"
 #include "protocol.h"
+#include "server/sizing.h"
 
 namespace neofs::test {
 static void Plans() {
@@ -18,6 +19,7 @@ static void Plans() {
   for (auto count : {0u, kMaxLookupRpcItems + 1}) {
     Sdk sdk;
     Options bad;
+    bad.resources = {2, 128 * kMiB};
     bad.coordinator_endpoints = "127.0.0.1:1";
     bad.max_lookups_per_rpc = count;
     CHECK(sdk.Open(bad).code == KYTESTORE_INVALID_ARGUMENT);
@@ -26,6 +28,7 @@ static void Plans() {
   for (auto count : {0u, kMaxReadRpcItems + 1}) {
     Sdk sdk;
     Options bad;
+    bad.resources = {2, 128 * kMiB};
     bad.coordinator_endpoints = "127.0.0.1:1";
     bad.max_reads_per_rpc = count;
     CHECK(sdk.Open(bad).code == KYTESTORE_INVALID_ARGUMENT);
@@ -33,7 +36,38 @@ static void Plans() {
   }
   Resources r;
   ResourceLimits host{8, 4ull << 30};
+  o.coordinator_endpoints = "127.0.0.1:1";
+  for (auto missing : {ResourceLimits{}, ResourceLimits{1, 0}, ResourceLimits{0, 256 * kMiB}}) {
+    o.resources = missing;
+    Sdk client;
+    auto invalid = client.Open(o);
+    CHECK(invalid.code == KYTESTORE_INVALID_ARGUMENT && invalid.message.find("resources") != std::string::npos);
+    CHECK(client.GetClientStats().settings.resources.memory_bytes == 0);
+    CHECK(SizeResources(o, host, true, r).code == KYTESTORE_INVALID_ARGUMENT);
+  }
+  o.resources = {8, 128 * kMiB};
   OK(SizeResources(o, host, false, r));
+  CHECK(r.client.max_reads_per_rpc == 128 && r.client.max_lookups_per_rpc == 256);
+  CHECK(r.client.async_read_depth == 512 && r.client.async_read_workers == 2);
+  CHECK(r.client.ingest_rpc_bytes == kMaxIngestRpcBytes && r.client.ingest_rpc_files == kMaxIngestRpcFiles);
+  auto manual = o;
+  manual.async_read_depth = 37;
+  manual.async_read_workers = 4;
+  manual.max_reads_per_rpc = 3;
+  manual.max_lookups_per_rpc = 77;
+  manual.max_calls = 7;
+  Resources overridden;
+  OK(SizeResources(manual, host, false, overridden));
+  CHECK(overridden.client.async_read_depth == 37 && overridden.client.async_read_workers == 4 &&
+        overridden.client.max_reads_per_rpc == 3 && overridden.client.max_lookups_per_rpc == 77 &&
+        overridden.max_calls == 7);
+  manual.max_calls = 1;
+  OK(SizeResources(manual, host, false, overridden));
+  CHECK(overridden.client.async_read_workers == 1);
+  manual.max_calls = 0;
+  CHECK(SizeResources(manual, host, false, overridden).code == KYTESTORE_INVALID_ARGUMENT);
+  manual.max_calls = 33;
+  CHECK(SizeResources(manual, host, false, overridden).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(r.parallelism == 8 && r.work_bytes == 64 * kMiB && r.workers == 1);
   CHECK(16 * (kMiB + client::kIngestItemBytes * kMaxIngestBatch) <= r.work_bytes);
   auto client = PeerConfig(o, true, r);
@@ -42,6 +76,9 @@ static void Plans() {
   o.resources = {1, 64 * kMiB};
   o.batch_parallelism = 16;
   OK(SizeResources(o, host, false, r));
+  CHECK(r.client.max_reads_per_rpc == 64 && r.client.max_lookups_per_rpc == 128 && r.client.async_read_workers == 1 &&
+        r.client.async_read_depth == 64);
+  CHECK(r.client.ingest_rpc_bytes == 2 * kMiB && r.client.ingest_rpc_files == 128);
   CHECK(r.parallelism == 1 && r.max_calls == 16 && r.work_bytes == 32 * kMiB);
   CHECK(kMiB + client::kRenameItemBytes * kMaxRenameBatch <= r.work_bytes);
   kytestore::SdkOptions b;
@@ -63,6 +100,43 @@ static void Plans() {
   CHECK(peer.workers == 8 && peer.max_inbound >= peer.workers && peer.max_outbound >= peer.max_per_peer);
   o.batch_parallelism = 17;
   CHECK(SizeResources(o, host, false, r).code == KYTESTORE_INVALID_ARGUMENT);
+}
+
+static void Owner() {
+  Config c;
+  const ResourceLimits host{8, 4096 * kMiB};
+  Resources r;
+  CHECK(!SizeServer(c, {}, host, r).ok());
+  for (auto mib : {256u, 511u}) {
+    c.options.resources = {1, mib * kMiB};
+    auto low = SizeServer(c, {}, host, r);
+    CHECK(low.code == KYTESTORE_INVALID_ARGUMENT && low.message.find("512 MiB") != std::string::npos);
+  }
+  c.options.resources = {1, 512 * kMiB};
+  OK(SizeServer(c, {}, host, r));
+  CHECK(r.workers == 4 && c.cache_pages == 8192 && c.read_window == 32 && c.read_parallelism == 1);
+  CHECK(c.read_group_items == 128 && c.commit_items == 256 && c.commit_bytes == 2 * kMiB);
+  c.options.resources = {32, 8192 * kMiB};
+  OK(SizeServer(c, {}, host, r));
+  CHECK(r.cores == 8 && r.bytes == 4096 * kMiB && c.cache_pages == 65536 && c.read_parallelism == 4);
+  CHECK(c.read_group_items == kMaxReadGroupItems && c.commit_bytes == kMaxIngestRpcBytes);
+  ServerTuning t{0, 7, 6, 3, 20, 128, 524288};
+  OK(SizeServer(c, t, host, r));
+  CHECK(r.workers == 7 && c.cache_pages == 0 && c.read_window == 3 && c.read_parallelism == 6);
+  CHECK(c.read_group_items == 20 && c.commit_items == 128 && c.commit_bytes == 524288);
+  t.cache_pages = 131073;
+  CHECK(!SizeServer(c, t, host, r).ok());
+  t.cache_pages = 131072;
+  OK(SizeServer(c, t, host, r));
+  t.peer_workers = 0;
+  CHECK(!SizeServer(c, t, host, r).ok());
+  t.peer_workers = 16;
+  t.read_parallelism = 9;
+  CHECK(!SizeServer(c, t, host, r).ok());
+  CHECK(!SizeServer(c, {}, {1, 511 * kMiB}, r).ok());
+  c.options.resources = {UINT32_MAX, UINT64_MAX};
+  OK(SizeServer(c, {}, {UINT32_MAX, UINT64_MAX}, r));
+  CHECK(c.cache_pages == UINT32_MAX && r.workers == 16);
 }
 
 static void Process() {
@@ -100,6 +174,7 @@ static void Process() {
 
 int main() {
   neofs::test::Plans();
+  neofs::test::Owner();
   neofs::test::Process();
   std::puts("Resource sizing, process limits and thread inheritance passed");
 }

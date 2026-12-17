@@ -1,6 +1,7 @@
 """Run a checked NeoFS workload in a disposable PostgreSQL + SPDK AIO cluster."""
 import argparse
 import json
+import re
 from contextlib import ExitStack
 from pathlib import Path
 import signal
@@ -37,6 +38,9 @@ def run(args, work):
         # Keep locally generated import files inside the disposable run directory on failures.
         env["TMPDIR"] = str(work)
         env.pop("NEOFS_BENCH_ALL_APIS", None)
+        env["NEOFS_BENCH_SDK_CPUS"] = str(args.sdk_cpus)
+        env["NEOFS_BENCH_SDK_MEMORY_MIB"] = str(args.sdk_memory_mib)
+        budget = [f"--cpus={args.nm_cpus}", f"--memory-mib={args.nm_memory_mib}"]
         if args.all_apis:
             env["NEOFS_BENCH_ALL_APIS"] = "1"
         env.pop("NEOFS_BENCH_READ_BATCH", None)
@@ -62,7 +66,7 @@ def run(args, work):
         geometry = [opt for opt in args.server_option
                     if opt.startswith(("--segments=", "--rpc-merge-filesize-upper-limit=",
                                        "--rpc_merge_filesize_upper_limit="))]
-        subprocess.run([args.server.resolve(), "mkfs", "--coordinator=" + cluster.address,
+        subprocess.run([args.server.resolve(), "mkfs", *budget, "--coordinator=" + cluster.address,
                         f"--shards={args.shards}", f"--segment-bytes={args.segment_bytes}", *geometry],
                        env=env, check=True, timeout=45, stdout=subprocess.DEVNULL)
         out = stack.enter_context(args.report.open("x")) if args.report else sys.stdout
@@ -74,9 +78,11 @@ def run(args, work):
             active = []
             for shard in range(args.shards):
                 log = work / f"neofs-{label}-{shard}.log"
-                arguments = [args.server.resolve(), "--coordinator=" + cluster.address,
+                arguments = [args.server.resolve(), *budget, "--coordinator=" + cluster.address,
                              f"--shard={shard}", f"--shards={args.shards}",
-                             f"--segment-bytes={args.segment_bytes}", f"--cache-pages={pages}", *args.server_option]
+                             f"--segment-bytes={args.segment_bytes}", *args.server_option]
+                if pages is not None:
+                    arguments.append(f"--cache-pages={pages}")
                 if window is not None:
                     arguments.append(f"--read-window={window}")
                 if label == "pack":
@@ -87,13 +93,16 @@ def run(args, work):
                 stack.callback(stop, owner)
                 active.append(owner)
                 while time.monotonic() < start + 90 and owner.poll() is None:
-                    if "NeoFS ready" in log.read_text(errors="replace"):
+                    text = log.read_text(errors="replace")
+                    if "NeoFS ready" in text:
                         break
                     time.sleep(0.02)
                 else:
                     raise RuntimeError(f"shard {shard} failed to start")
                 if args.scale or args.streams:
-                    print(json.dumps(dict(event="ready", stage=label, shard=shard, cache=pages, window=window,
+                    limits = {k: int(v) for k, v in re.findall(r"(cache_pages|read_window)=(\d+)", text)}
+                    print(json.dumps(dict(event="ready", stage=label, shard=shard, cache=limits["cache_pages"],
+                                          window=limits["read_window"],
                                           startup_ms=round(1000 * (time.monotonic()-start)))), file=out, flush=True)
             if recording:
                 after = recording.sample(False)
@@ -183,7 +192,7 @@ def parse_args(argv=None):
     parser.add_argument("--read-order", choices=("input", "hash"), default="input",
                         help="group shuffled StatMany and whole-file PRead requests or scale verification reads")
     parser.add_argument("--read-rpc-items", type=int,
-                        help="maximum files per whole-file PRead RPC with --scale or --read-batch, 1..256")
+                        help="maximum items per read RPC with --scale, --read-batch or --all-apis, 1..256")
     parser.add_argument("--lookup-rpc-items", type=int,
                         help="maximum names in one owner-local StatMany request with --read-batch, 1..256")
     parser.add_argument("--stripes", type=int, help="directory width for --scale, defaults to all formatted shards")
@@ -210,12 +219,23 @@ def parse_args(argv=None):
     parser.add_argument("--bytes", type=int)
     parser.add_argument("--passes", type=int, default=12)
     parser.add_argument("--rounds", type=int, default=1)
-    parser.add_argument("--cache-pages", type=int, default=1024)
+    parser.add_argument("--nm-cpus", type=int, default=4)
+    parser.add_argument("--nm-memory-mib", type=int, default=1024)
+    parser.add_argument("--sdk-cpus", type=int, default=4)
+    parser.add_argument("--sdk-memory-mib", type=int, default=128)
+    parser.add_argument("--cache-pages", type=int)
     parser.add_argument("--disk-mib", type=int, default=1024)
     parser.add_argument("--segment-bytes", type=int, default=4 << 30)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--server-option", action="append", default=[], help="extra --flag=value for the owner")
     args = parser.parse_args(argv)
+    for role, mib in (("nm", 512), ("sdk", 64)):
+        if not 1 <= getattr(args, role + "_cpus") < 2**32:
+            parser.error(f"--{role}-cpus must be a positive uint32")
+        if not mib <= getattr(args, role + "_memory_mib") < 2**32:
+            parser.error(f"--{role}-memory-mib requires at least {mib} MiB")
+    if args.cache_pages is not None and args.cache_pages < 0:
+        parser.error("--cache-pages cannot be negative")
     if args.batch_rename:
         if args.batch is None or args.batch <= 1:
             parser.error("--batch-rename requires --batch greater than 1")
@@ -251,8 +271,9 @@ def parse_args(argv=None):
         parser.error("use --range-batch with --streams and choose 1..64")
     if args.read_order != "input" and not (args.scale or args.read_batch):
         parser.error("--read-order requires --scale or --read-batch")
-    if args.read_rpc_items is not None and (not (args.scale or args.read_batch) or not 1 <= args.read_rpc_items <= 256):
-        parser.error("use --read-rpc-items with --scale or --read-batch and choose 1..256")
+    if args.read_rpc_items is not None and (
+            not (args.scale or args.read_batch or args.all_apis) or not 1 <= args.read_rpc_items <= 256):
+        parser.error("use --read-rpc-items with --scale, --read-batch or --all-apis and choose 1..256")
     if args.lookup_rpc_items is not None and (not args.read_batch or not 1 <= args.lookup_rpc_items <= 256):
         parser.error("use --lookup-rpc-items with --read-batch and choose 1..256")
     if args.stripes is not None and (not args.scale or not 1 <= args.stripes <= args.shards):

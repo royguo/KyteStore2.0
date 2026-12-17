@@ -9,6 +9,7 @@
 #include "format/bootstrap.h"
 #include "resources.h"
 #include "server/service.h"
+#include "server/sizing.h"
 #include "storage/blob.h"
 
 namespace neofs {
@@ -19,7 +20,7 @@ static bool Number(std::string_view str, T& dest) {
   auto [end, ec] = std::from_chars(str.data(), str.data() + str.size(), dest);
   return ec == std::errc{} && end == str.data() + str.size();
 }
-static bool Parse(int argc, char** argv, Config& c, bool mkfs, format::Overrides& requested) {
+static bool Parse(int argc, char** argv, Config& c, bool mkfs, format::Overrides& requested, ServerTuning& tuning) {
   for (int i = mkfs ? 2 : 1; i < argc; ++i) {
     std::string_view arg = argv[i];
     auto eq = arg.find('=');
@@ -46,19 +47,28 @@ static bool Parse(int argc, char** argv, Config& c, bool mkfs, format::Overrides
       uint32_t mib = 0;
       if (!Number(v, mib) || !mib) return false;
       c.options.resources.memory_bytes = mib * kMiB;
+    } else if (k == "--peer-workers") {
+      if (!Number(v, tuning.peer_workers.emplace())) return false;
+    } else if (k == "--read-parallelism") {
+      if (!Number(v, tuning.read_parallelism.emplace())) return false;
     } else if (k == "--cache-pages") {
-      if (!Number(v, c.cache_pages)) return false;
+      if (!Number(v, tuning.cache_pages.emplace())) return false;
     } else if (k == "--commit-bytes") {
-      if (!Number(v, c.commit_bytes) || c.commit_bytes < kMaxRangeBytes || c.commit_bytes > kMaxIngestRpcBytes)
+      if (!Number(v, tuning.commit_bytes.emplace()) || *tuning.commit_bytes < kMaxRangeBytes ||
+          *tuning.commit_bytes > kMaxIngestRpcBytes)
         return false;
     } else if (k == "--commit-items") {
-      if (!Number(v, c.commit_items) || c.commit_items < kMaxBatch || c.commit_items > kMaxCommitItems) return false;
+      if (!Number(v, tuning.commit_items.emplace()) || *tuning.commit_items < kMaxBatch ||
+          *tuning.commit_items > kMaxCommitItems)
+        return false;
     } else if (k == "--commit-wait-us") {
       if (!Number(v, c.commit_wait_us) || c.commit_wait_us > 5000) return false;
     } else if (k == "--read-window") {
-      if (!Number(v, c.read_window) || !c.read_window || c.read_window > kMaxBatch) return false;
+      if (!Number(v, tuning.read_window.emplace()) || !*tuning.read_window || *tuning.read_window > kMaxBatch)
+        return false;
     } else if (k == "--read-group-items") {
-      if (mkfs || !Number(v, c.read_group_items) || !c.read_group_items || c.read_group_items > kMaxReadGroupItems)
+      if (mkfs || !Number(v, tuning.read_group_items.emplace()) || !*tuning.read_group_items ||
+          *tuning.read_group_items > kMaxReadGroupItems)
         return false;
     } else if (k == "--rpc-merge-filesize-upper-limit" || k == "--rpc_merge_filesize_upper_limit") {
       if (!Number(v, c.rpc_merge_filesize_upper_limit) ||
@@ -124,27 +134,19 @@ static Status ConfirmDirectory(const kytestore::PeerConnection& peer, Inode id) 
   return DecodeReply(response, reply);
 }
 
-static Status Serve(Config& c, bool mkfs, const format::Overrides& requested) {
+static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, const ServerTuning& tuning) {
   Resources r;
-  auto plan = SizeResources(c.options, AvailableResources(), true, r);
-  if (!plan.ok()) return plan;
-  if (c.cache_pages * uint64_t{kPageBytes} > r.bytes / 4)
-    return {KYTESTORE_INVALID_ARGUMENT, "--cache-pages exceeds one quarter of the memory budget"};
-  auto applied = SetProcessLimits(c.options.resources);
-  if (!applied.ok()) return applied;
-  if (c.options.resources.memory_bytes) {
-    auto stacks = SizeWorkerStacks();
-    if (!stacks.ok()) return stacks;
-  }
-  c.read_parallelism = r.parallelism;
-  std::fprintf(stderr, "NeoFS requested process limits cpus=%u address_space_mib=%llu (0 = inherited)\n",
-               c.options.resources.cpu_cores, static_cast<unsigned long long>(c.options.resources.memory_bytes / kMiB));
+  if (auto plan = SizeServer(c, tuning, AvailableResources(), r); !plan.ok()) return plan;
+  if (auto applied = SetProcessLimits({r.cores, r.bytes}); !applied.ok()) return applied;
+  if (auto stacks = SizeWorkerStacks(); !stacks.ok()) return stacks;
+  std::fprintf(stderr, "NeoFS requested process limits cpus=%u address_space_mib=%llu\n", c.options.resources.cpu_cores,
+               static_cast<unsigned long long>(c.options.resources.memory_bytes / kMiB));
   std::fprintf(stderr,
                "NeoFS resources cpus=%u managed_mib=%llu blob_mib=%llu cache_pages=%u peer_workers=%u "
-               "read_parallelism=%u read_window=%u read_group_items=%u\n",
+               "read_parallelism=%u read_window=%u read_group_items=%u commit_items=%u commit_bytes=%u\n",
                r.cores, static_cast<unsigned long long>(r.bytes / kMiB),
                static_cast<unsigned long long>(r.bytes / (4 * kMiB)), c.cache_pages, r.workers, c.read_parallelism,
-               c.read_window, c.read_group_items);
+               c.read_window, c.read_group_items, c.commit_items, c.commit_bytes);
   std::unique_ptr<kytestore::Sdk> client;
   kytestore::SdkOptions options;
   options.coordinator_endpoints = c.options.coordinator_endpoints;
@@ -178,7 +180,7 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested) {
         bool trusted = IsParticipantCommand(req) && peer.CachedWriter(0, coordinator).ok() && sender == coordinator;
         return service.Handle(req, reply, trusted);
       },
-      kytestore::ShardPlacement{{c.shard}});
+      kytestore::ShardPlacement{{c.shard}, kHandleRangesV1});
   if (!s.ok()) return s;
   auto info = peer.Info();
   s = service.Start(
@@ -231,23 +233,24 @@ int main(int argc, char** argv) {
   neofs::Config config;
   const bool mkfs = argc >= 2 && std::string_view(argv[1]) == "mkfs";
   neofs::format::Overrides requested;
-  if (!neofs::Parse(argc, argv, config, mkfs, requested)) {
+  neofs::ServerTuning tuning;
+  if (!neofs::Parse(argc, argv, config, mkfs, requested, tuning)) {
     std::fprintf(stderr,
-                 "Usage: neofs_metaserver [mkfs] --coordinator=HOST:PORT [--namespace=1] [--ip=127.0.0.1] "
-                 "[--port=0] [--shards=1] [--shard=0] [--read-window=64] [--read-group-items=%u] "
+                 "Usage: neofs_metaserver [mkfs] --coordinator=HOST:PORT --cpus=N --memory-mib=N [--namespace=1] "
+                 "[--ip=127.0.0.1] "
+                 "[--port=0] [--shards=1] [--shard=0] [--read-window=N] [--read-group-items=N] "
                  "[--deltas=on] [--segments=8] "
-                 "[--commit-wait-us=250] [--commit-items=%u] [--commit-bytes=4194304] [--pack-on-open=off] "
+                 "[--commit-wait-us=250] [--commit-items=N] [--commit-bytes=N] [--pack-on-open=off] "
                  "[--segment-bytes=4294967296] "
                  "[--rpc-merge-filesize-upper-limit=262144] [--inlined-filesize-upper-limit=1024] "
                  "[--gc-ms=1000] [--verify-on-open=off] "
-                 "[--cache-pages=1024] [--cpus=N] [--memory-mib=N] "
-                 "[--lease-ms=15000]\n",
-                 neofs::kDefaultReadGroupItems, neofs::kDefaultCommitItems);
+                 "[--cache-pages=N] [--peer-workers=N] [--read-parallelism=N] "
+                 "[--lease-ms=15000]\n");
     return argc == 2 && std::string_view(argv[1]) == "--help" ? 0 : 2;
   }
   std::signal(SIGINT, neofs::Stop);
   std::signal(SIGTERM, neofs::Stop);
-  auto s = neofs::Serve(config, mkfs, requested);
+  auto s = neofs::Serve(config, mkfs, requested, tuning);
   if (!s.ok())
     std::fprintf(stderr, "NeoFS stopped shard=%u status=%d cause=%d %s\n", config.shard, s.code, s.cause_code,
                  s.message.c_str());

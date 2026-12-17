@@ -60,7 +60,7 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
       e = {};
       (target.status ? *target.status : failure) = Error(KYTESTORE_REQUEST_TOO_LARGE);
     } else if (f.first.length)
-      reads.push_back({f.first, &target.data});
+      reads.push_back({f.first.At(0), &target.data});
     else
       target.data = f.small;
   };

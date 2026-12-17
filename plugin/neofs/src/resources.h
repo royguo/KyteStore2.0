@@ -12,6 +12,7 @@ struct Resources {
   uint32_t max_calls;    // Concurrent SDK calls admitted across caller threads.
   uint64_t work_bytes;   // Capacity for active SDK reservations.
 
+  ClientSettings client{};  // Effective SDK settings. Empty for a server.
   void ConfigureBlob(kytestore::SdkOptions& opts) const;
 };
 ResourceLimits AvailableResources();

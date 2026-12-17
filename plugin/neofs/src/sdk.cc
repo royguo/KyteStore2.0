@@ -19,7 +19,7 @@ class Sdk::Impl {
     auto s = ops.Open(options);
     if (s.ok()) s = ops.GetFilesystemInfo(info);
     if (s.ok())
-      reads = std::make_unique<client::ReadQueue>(ops, options, ops.GetClientStats(), info.shard_count,
+      reads = std::make_unique<client::ReadQueue>(ops, ops.GetClientStats(), info.shard_count,
                                                   [this](DirectoryRef ref, Inode& id) { return Resolve(ref, id); });
     return s;
   }

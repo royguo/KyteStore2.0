@@ -10,13 +10,22 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
   std::map<SegmentId, UsageRecord> totals;
   auto bad = []() { return Error(KYTESTORE_CORRUPTION); };
   auto& pages = journal.Pages();
+  // Extents and inodes are in the same ID order. Keep only one inode
+  // leaf while checking that runs are disjoint and stop at or below EOF.
+  Page inodes;
+  auto owner = pages.end();
+  Inode previous = 0;
+  uint64_t end = 0, size = 0;
   for (auto table : {kDataCatalog, kInodes, kExtents}) {
     for (auto it = pages.lower_bound({table, {}}); it != pages.end() && it->first.directory == table; ++it) {
       Page scratch;
       PageView view;
       auto s = journal.View(it->first, scratch, view);
       if (!s.ok()) return s;
-      for (auto& [key, row] : view.Rows(scratch)) {
+      // Looking up an owner below may invalidate a borrowed extent page.
+      if (table == kExtents) view.CopyTo(scratch);
+      const auto& rows = table == kExtents ? scratch : view.Rows(scratch);
+      for (auto& [key, row] : rows) {
         if (!NumericKey(key.name) || !row.embedded) return bad();
         auto sub = NumberAt(key.name, 9);
         auto& bytes = std::get<std::string>(row.data);
@@ -30,21 +39,43 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
         if (!Sequence(key.rank) || Sequence(key.rank) >= journal.Next() || IsStriped(key.rank) ||
             static_cast<uint16_t>(key.rank) != config.shard)
           return bad();
-        Payload p;
+        FileExtent p;
         if (table == kInodes) {
           File f;
           if (sub || !f.Decode(bytes)) return bad();
           if (!f.first.length) continue;
           p = f.first;
-        } else if (!sub || sub > INT64_MAX / kMaxFileBytes || !DecodeAddress(bytes, p))
-          return bad();
+        } else {
+          if (previous != key.rank) {
+            auto pos = NumberKey(key.rank);
+            auto leaf = journal.Range(kInodes, pos);
+            if (leaf == pages.end()) return bad();
+            if (leaf != owner) {
+              owner = leaf;
+              inodes = {};
+              PageView image;
+              s = journal.View(owner->first, inodes, image);
+              if (!s.ok()) return s;
+              image.CopyTo(inodes);
+            }
+            auto inode = inodes.find(pos);
+            File f;
+            if (inode == inodes.end() || !f.Decode(std::get<std::string>(inode->second.data))) return bad();
+            previous = key.rank;
+            end = f.first.End();
+            size = f.size;
+          }
+          if (!sub || sub < end || !p.Decode(sub, bytes) || !p.Fits(size)) return bad();
+          end = p.End();
+        }
         auto found = totals.find(p.segment);
         if (found == totals.end()) return bad();
         auto& budget = found->second;
-        if (p.offset + p.length > budget.end || p.length + kDataHeader > budget.live ||
-            budget.gaps.Intersects(p.offset - kDataHeader, p.offset + p.length))
+        const auto start = p.offset - kDataHeader;
+        if (start + p.Stored() > budget.end || p.Stored() > budget.live ||
+            budget.gaps.Intersects(start, start + p.Stored()))
           return bad();
-        budget.live -= kDataHeader + p.length;
+        budget.live -= p.Stored();
       }
     }
   }

@@ -35,6 +35,29 @@ bool CompactPage::Find(const Position& key, RecordView& out) const {
   return true;
 }
 
+// Numeric rows have a fixed-width big-endian key. VisitFrom seeks to the
+// preceding restart, so only one group can contribute a match. Decode just
+// its winning value, even when a hot leaf holds hundreds of extents.
+bool CompactPage::NumericFloor(const Position& key, uint64_t& sub, RecordView& out) const {
+  std::string_view match;
+  block_.VisitFrom(key.rank, key.name, [&](auto prefix, auto suffix, auto value) {
+    char bytes[17];
+    if (prefix.size() + suffix.size() != sizeof(bytes)) throw std::logic_error("invalid cached numeric key");
+    prefix.copy(bytes, prefix.size());
+    suffix.copy(bytes + prefix.size(), suffix.size());
+    std::string_view name(bytes, sizeof(bytes));
+    if (name > key.name) return false;
+    if (NumberAt(name, 1) == key.rank) {
+      sub = NumberAt(name, 9);
+      match = value;
+    }
+    return name != key.name;
+  });
+  if (match.empty()) return false;
+  out = Decode(match);
+  return true;
+}
+
 void CompactPage::Expand(Page& out) const {
   out = Page{};
   out.reserve(block_.size());

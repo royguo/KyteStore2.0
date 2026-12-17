@@ -26,6 +26,8 @@ static_assert(kCreateHeaderBytes + (kNameLimit + 8) * kMaxLookupRpcItems <= kMes
 static_assert(19 + 25 * kMaxLookupRpcItems <= kMessageBytes);
 static_assert(kUploadBytes + kNameLimit + 51 <= kMessageBytes);
 inline constexpr uint32_t kTimeoutMs = 15000;
+// Owner capability in the NeoFS topology scope. Old owners advertise zero.
+inline constexpr uint8_t kHandleRangesV1 = 1u << 0;
 enum class Op : uint8_t {
   Lookup = 1,
   List,
@@ -95,7 +97,8 @@ struct Request {
   std::vector<BatchItem> batch{};  // One owner and operation. For rename, data carries the target component.
   uint16_t stripe_count = 0;       // MkdirStriped only. Zero selects all formatted shards.
   uint64_t token = 0;              // Open token for direct IO, or a hidden inode for a continued ingest.
-  bool direct = false;             // Address the identified inode after a cross-shard move.
+  bool direct = false;             // Address the inode owner for a handle or a moved file.
+  bool handle_ranges = false;      // Direct ReadRanges with one encoded FileHandle per row, never a name lookup.
   uint64_t input_size = 0;         // Ingest only. Total bytes promised across all chunks.
 };
 struct Reply {
@@ -123,6 +126,12 @@ bool DecodePeerRequest(std::string_view bytes, Request& req);
 bool IsParticipantCommand(std::string_view bytes);
 std::string EncodeReply(const Reply& reply, kytestore_status_t status);
 Status DecodeReply(std::string_view bytes, Reply& reply, size_t max_items = kMaxBatch, bool ranges = false);
+inline bool ValidHandle(FileHandle handle, uint16_t shards) {
+  return handle.token && Sequence(handle.inode) && !IsStriped(handle.inode) &&
+         static_cast<uint16_t>(handle.inode) < shards;
+}
+std::string EncodeHandle(FileHandle handle);
+bool DecodeHandle(std::string_view bytes, FileHandle& handle);
 std::string RangeSpec(uint64_t offset, uint32_t length);
 bool DecodeRangeSpec(std::string_view bytes, uint64_t& offset, uint32_t& length);
 std::string EncodeStats(const Stats& stats);

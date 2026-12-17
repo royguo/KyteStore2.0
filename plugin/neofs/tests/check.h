@@ -18,6 +18,22 @@ inline std::vector<FileSource> Sources(const std::vector<FileInput>& rows) {
   }
   return sources;
 }
+// Stats and the Blob inventory are separate calls. Repeat only when a
+// background append or collection crossed the inspection interval. A stable
+// mismatch must fail immediately, even if a later sample would pass.
+template <typename Sample, typename Inspect>
+bool CheckStableStorage(Stats& before, Sample sample, Inspect inspect) {
+  for (unsigned i = 0; i < 8; ++i) {
+    sample(before);
+    const bool valid = inspect();
+    Stats after;
+    sample(after);
+    if (before.appends == after.appends && before.collections == after.collections &&
+        before.data_appends == after.data_appends && before.data_gc_retired == after.data_gc_retired)
+      return valid;
+  }
+  return false;
+}
 inline void Check(bool condition, const char* expression, int line) {
   if (condition) return;
   std::fprintf(stderr, "check failed at line %d: %s\n", line, expression);

@@ -236,6 +236,7 @@ int Streams(int argc, char** argv) {
   if (std::string_view(argv[4]) == "limited") OK(SetProcessLimits({2, 1ull << 30}));
   Sdk sdk;
   Options opts;
+  opts.resources = {4, 128ull << 20};
   opts.coordinator_endpoints = argv[1];
   opts.shard_count = 2;
   OK(sdk.Open(opts));

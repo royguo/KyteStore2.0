@@ -5,16 +5,15 @@
 #include "components/batch_index.h"
 
 namespace neofs::client {
-ReadQueue::ReadQueue(const InodeClient& ops, const Options& options, const ClientStats& limits, uint16_t shards,
-                     Resolve resolve)
+ReadQueue::ReadQueue(const InodeClient& ops, const ClientStats& limits, uint16_t shards, Resolve resolve)
     : ops_(ops),
       resolve_(std::move(resolve)),
       shards_(shards),
-      limit_(options.max_reads_per_rpc),
+      limit_(limits.settings.max_reads_per_rpc),
       queue_(
-          std::min<uint32_t>(limits.parallelism, options.async_read_workers ? options.async_read_workers : 2u),
-          options.async_read_depth, limits.work_bytes / 8, [this](auto it, auto end) { return Select(it, end); },
-          [this](auto& jobs) { Run(jobs); }, std::min(2u, limits.parallelism)) {}
+          limits.settings.async_read_workers, limits.settings.async_read_depth, limits.work_bytes / 8,
+          [this](auto it, auto end) { return Select(it, end); }, [this](auto& jobs) { Run(jobs); },
+          std::min({2u, limits.parallelism, limits.max_calls})) {}
 
 void ReadQueue::Statistics(ClientStats& out) const {
   out.grouped_reads = grouped_.load();
@@ -111,7 +110,7 @@ std::future<ReadResult> ReadQueue::Point(DirectoryRef parent, std::string_view n
   return Submit<ReadResult>(std::move(job), parent, name.size());
 }
 std::future<ReadResult> ReadQueue::Handle(FileHandle handle, uint64_t offset, uint32_t length) {
-  if (!handle.token || offset > INT64_MAX) return Failure(KYTESTORE_INVALID_ARGUMENT);
+  if (!ValidHandle(handle, shards_) || offset > INT64_MAX) return Failure(KYTESTORE_INVALID_ARGUMENT);
   if (length > kMaxRangeBytes) return Failure(KYTESTORE_REQUEST_TOO_LARGE);
   Job job(Kind::Handle);
   job.handle = handle;
@@ -141,7 +140,7 @@ std::future<ReadBatchResult> ReadQueue::Ranges(DirectoryRef parent, const std::v
 
 size_t ReadQueue::Select(Queue::Iterator it, Queue::Iterator end) const {
   const auto& first = *it;
-  if (first.Batch() || first.kind == Kind::Handle) return 1;
+  if (first.Batch() || first.single_only || limit_ == 1) return 1;
   size_t bytes = 0, count = 0;
   // Interleaved owners should not turn a random read burst into one RPC
   // per file. Bound the scan under the queue lock and preserve per-key FIFO.
@@ -149,7 +148,7 @@ size_t ReadQueue::Select(Queue::Iterator it, Queue::Iterator end) const {
   for (; it != end && count < limit_ && scan; ++it, --scan) {
     const auto& job = *it;
     if (first.key != job.key) continue;
-    if (first.kind != job.kind || first.parent != job.parent) break;
+    if (job.single_only || first.kind != job.kind || first.parent != job.parent) break;
     if ((bytes += job.point.length) > kRangeReplyBytes) break;
     ++count;
   }
@@ -179,6 +178,28 @@ void ReadQueue::Launch(Queue::Group& jobs, Request request, uint16_t shard, uint
     if (!s.ok()) rpc->Done(std::move(s), {});
     // Success may have already resumed and destroyed the group.
   });
+}
+
+void ReadQueue::LaunchHandles(Queue::Group& jobs) {
+  auto& first = jobs.front();
+  auto shard = static_cast<uint16_t>(first.handle.inode);
+  if (jobs.size() == 1) {
+    Request req{Op::PRead, first.handle.inode, "_", first.point.offset, {}, first.point.length};
+    req.direct = true;
+    req.token = first.handle.token;
+    return Launch(jobs, std::move(req), shard, 0);
+  }
+  // No directory walk. Never deduplicate by inode, since two handles can
+  // have different deadlines, even for identical byte ranges.
+  Request req{Op::ReadRanges};
+  req.direct = req.handle_ranges = true;
+  req.batch.reserve(jobs.size());
+  uint64_t bytes = 0;
+  for (const auto& job : jobs) {
+    req.batch.emplace_back(EncodeHandle(job.handle), RangeSpec(job.point.offset, job.point.length));
+    bytes += job.point.length;
+  }
+  Launch(jobs, std::move(req), shard, bytes + 1024 * jobs.size());
 }
 
 bool ReadQueue::LaunchBatch(Queue::Group& jobs, Inode parent) {
@@ -218,15 +239,21 @@ void ReadQueue::Execute(Queue::Group& jobs) {
     auto rpc = std::move(first.rpc);
     Reply reply;
     auto s = ops_.FinishRead(*rpc, reply, first.ranges);
+    if (rpc->single_only) {
+      // An old owner was selected before dispatch, possibly during a retry.
+      // Return the group reservation before resubmitting independent calls.
+      rpc.reset();
+      for (auto& job : jobs) job.single_only = true;
+      return queue_.Requeue(jobs);
+    }
+    if (rpc->request.handle_ranges) {
+      ++groups_;
+      grouped_ += jobs.size();
+    }
     if (rpc->request.batch.empty()) return first.Finish(std::move(s), std::move(reply.data));
     return Distribute(jobs, std::move(s), std::move(reply.results));
   }
-  if (first.kind == Kind::Handle) {
-    Request req{Op::PRead, first.handle.inode, "_", point.offset, {}, point.length};
-    req.direct = true;
-    req.token = first.handle.token;
-    return Launch(jobs, std::move(req), static_cast<uint16_t>(first.handle.inode), 0);
-  }
+  if (first.kind == Kind::Handle) return LaunchHandles(jobs);
   Inode id;
   auto s = std::visit([&](const auto& parent) { return resolve_(parent, id); }, first.parent);
   if (!s.ok()) {

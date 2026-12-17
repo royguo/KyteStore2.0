@@ -18,9 +18,21 @@ struct ReadRpc final : kytestore::PeerCompletion {
   uint16_t shard = 0;                // Owner of this slice in the formatted filesystem.
   std::string wire;                  // Loan to Peer until Done.
   bool vacant = false;               // A cached vacancy has no owner to retry.
+  bool single_only = false;          // A cached owner lacks handle batches. No frame reached that owner.
   Status status;                     // Submission or transport result, before decoding the application status.
   kytestore::PeerResponse response;  // Original receive buffer, independent of connection lifetime.
   std::function<void()> ready;       // Posts the completed slot back to its sole consumer.
+  // Resolve both the capability and peer ID from one snapshot, including on
+  // a route retry. A malformed reply must never trigger a downgrade.
+  Status HandleOwner(const kytestore::TopologyMember& member, uint64_t& owner) {
+    if (!member.sdk_id) return Error(KYTESTORE_NOT_FOUND);
+    if (!(member.capabilities & kHandleRangesV1)) {
+      single_only = true;
+      return Error(KYTESTORE_UNSUPPORTED);
+    }
+    owner = member.sdk_id;
+    return {};
+  }
   void Done(Status s, kytestore::PeerResponse bytes) noexcept override {
     status = std::move(s);
     response = std::move(bytes);
