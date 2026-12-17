@@ -19,7 +19,7 @@ struct FileHandle {
   uint64_t token = 0;  // Never reused within the same formatted filesystem.
 };
 enum class RenameMode { kNoReplace, kReplace };
-// Select how StatMany and ReadFiles pack owner-local requests. Results always follow the input order.
+// Select how StatMany and whole-file PRead pack owner-local requests. Results always follow the input order.
 enum class ReadOrder { kInput, kDirectoryHash };
 enum class DirectoryLayout { kLocal, kStriped };
 
@@ -41,8 +41,8 @@ inline constexpr uint32_t kMaxRpcMergeFileSizeUpperLimit =
 inline constexpr uint32_t kMaxIngestRpcBytes = 4u << 20;  // Payload only, excludes routing and names.
 inline constexpr uint32_t kMaxIngestRpcFiles = 256;       // Also bounds a single transaction's directory edits.
 inline constexpr uint32_t kMaxList = 512;
-inline constexpr uint32_t kMaxBatch = 64;            // Per range read or ordinary mutation RPC.
-inline constexpr uint32_t kMaxReadRpcItems = 256;    // Whole files per owner RPC, up to 1 MiB of data.
+inline constexpr uint32_t kMaxBatch = 64;            // Per ordinary mutation RPC.
+inline constexpr uint32_t kMaxReadRpcItems = 256;    // Whole files or ranges per owner RPC, up to 1 MiB of data.
 inline constexpr uint32_t kMaxLookupRpcItems = 256;  // Names or direct inode IDs per metadata-only lookup RPC.
 inline constexpr uint32_t kMaxRenameBatch = 65536;   // Name pairs per RenameMany call, split by the SDK.
 inline constexpr uint32_t kMaxReadBatch = 4096;      // Per client lookup or read window.
@@ -58,14 +58,17 @@ struct ResourceLimits {
 Status SetProcessLimits(ResourceLimits limits);
 
 struct ClientStats {
-  uint64_t read_rpcs = 0;    // Peer sends for PRead, PReadMany, ReadFiles and StatMany, including retries.
-  uint64_t duplicates = 0;   // Repeated names answered from another slot of the same read window.
-  uint64_t rejected = 0;     // Calls rejected at local admission before sending any request.
-  uint32_t parallelism = 0;  // Maximum participating threads for one batch, including the caller.
-  uint32_t max_calls = 0;    // Maximum number of active foreground calls on this SDK.
-  uint64_t work_bytes = 0;   // Budget for in-flight foreground reservations.
-  uint64_t create_rpcs = 0;  // Batched creates and stream frame sends, including retries.
-  uint64_t peer_rpcs = 0;    // All foreground SDK-to-owner attempts, including redirects and retries.
+  uint64_t read_rpcs = 0;       // Peer sends for positioned reads, whole-file batches and StatMany, including retries.
+  uint64_t duplicates = 0;      // Repeated names answered from another slot of the same read window.
+  uint64_t rejected = 0;        // Calls rejected at local admission before sending any request.
+  uint32_t parallelism = 0;     // Maximum participating threads for one batch, including the caller.
+  uint32_t max_calls = 0;       // Maximum number of active foreground calls on this SDK.
+  uint64_t work_bytes = 0;      // Budget for in-flight foreground reservations.
+  uint64_t create_rpcs = 0;     // Batched creates and stream frame sends, including retries.
+  uint64_t peer_rpcs = 0;       // All foreground SDK-to-owner attempts, including redirects and retries.
+  uint64_t grouped_reads = 0;   // Named single reads dispatched in SDK groups of two or more.
+  uint64_t read_groups = 0;     // Groups before per-shard routing and deduplication.
+  uint64_t queue_rejected = 0;  // Reads refused before dispatch by the SDK queue.
 };
 
 struct Options {
@@ -77,7 +80,9 @@ struct Options {
   uint16_t port = 0;                  // Local TCP peer port, zero lets the OS select it.
   ResourceLimits resources{};         // Per-instance sizing for helpers, queues and managed memory. No process changes.
   uint32_t max_lookups_per_rpc = kMaxLookupRpcItems;  // 1..256 per owner, including foreign inode lookups.
-  uint32_t max_reads_per_rpc = 128;  // 1..256 whole files per ReadFiles RPC, including redirected inode reads.
+  uint32_t max_reads_per_rpc = 128;  // 1..256 names or ranges per owner RPC, including redirected reads.
+  uint32_t async_read_depth = 256;   // 1..4096 outstanding submissions, including running calls and queued point reads.
+  uint16_t async_read_workers = 0;   // Zero selects up to two. Explicit 1..16 is capped by batch parallelism.
 };
 
 struct FilesystemInfo {
@@ -136,9 +141,17 @@ struct RenameInput {
 struct BatchResult {
   Status status;       // Per-item outcome. A rejected name does not cancel its neighbors.
   Entry entry;         // Set for successful lookups, reads and creates (including ingests).
-  std::string data{};  // File bytes for successful ReadFiles and PReadMany items, including embedded NULs.
+  std::string data{};  // File bytes for successful PRead and MultiPRead items, including embedded NULs.
 };
 
+struct ReadResult {
+  Status status;     // Final status of one read, including admission and transport errors.
+  std::string data;  // Owned bytes, empty on failure or a successful read at EOF.
+};
+struct ReadBatchResult {
+  Status status;                  // Call status. Check each slot even when this is OK.
+  std::vector<BatchResult> rows;  // Owned results in input order. Empty if rejected before dispatch.
+};
 using StatResult = BatchResult;  // StatMany returns only status and entry. The data field stays empty.
 
 struct Listing {

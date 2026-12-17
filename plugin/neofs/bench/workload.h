@@ -42,6 +42,8 @@ inline void Verify(const Status& s, const char* op) {
 struct Counters {
   Stats data;                     // Data Blob gauges and counters across owners.
   uint64_t peer_reads = 0;        // Read and lookup wire attempts across SDK instances.
+  uint64_t grouped_reads = 0;     // Scalar submissions packed into shared SDK requests.
+  uint64_t read_groups = 0;       // Multi-submission SDK groups before shard routing.
   uint64_t read_us = 0;           // Combined demand read service times, in microseconds.
   uint64_t append_us = 0;         // Combined normal append times, in microseconds.
   uint64_t sync_us = 0;           // Combined foreground publication times, in microseconds.
@@ -80,7 +82,10 @@ class Workload {
         value_(bytes, 'x'),
         replacement_(bytes, 'y'),
         ids_(count) {
-    if (api) Boundary(true);
+    if (api) {
+      options_.async_read_depth = std::max(options_.async_read_depth, ((threads + clients - 1) / clients) * batch);
+      Boundary(true);
+    }
     auto start = Clock::now();
     for (uint32_t i = 0; i < clients; i++) {
       auto& s = clients_.emplace_back(std::make_unique<Sdk>());
@@ -133,7 +138,12 @@ class Workload {
   }
   Counters Snapshot() const {
     Counters c;
-    for (const auto& client : clients_) c.peer_reads += client->GetClientStats().read_rpcs;
+    for (const auto& client : clients_) {
+      const auto stats = client->GetClientStats();
+      c.peer_reads += stats.read_rpcs;
+      c.grouped_reads += stats.grouped_reads;
+      c.read_groups += stats.read_groups;
+    }
     for (uint16_t i = 0; i < options_.shard_count; i++) {
       Stats s;
       Verify(clients_.front()->GetStats(i, s), "GetStats");
@@ -197,6 +207,7 @@ class Workload {
         "zu,\"shards\":%u,"
         "\"entries_per_call\":%u,\"files\":%u,\"bytes\":%zu,\"operations\":%u,\"seconds\":%.6f,\"ops_s\":%.1f,"
         "\"entries_s\":%.1f,\"peer_rpcs\":%lu,\"peer_reads\":%lu,"
+        "\"grouped_reads\":%lu,\"read_groups\":%lu,"
         "\"p50_us\":%.2f,\"p95_us\":%.2f,\"p99_us\":%.2f,\"max_us\":%.2f,"
         "\"read_us\":%lu,\"append_us\":%lu,\"sync_us\":%lu,\"cleaning_us\":%lu,"
         "\"content_hits\":%lu,\"reclaimed_bytes\":%lu,\"sparse_segments\":%lu,\"relocation_read_bytes\":%lu,"
@@ -208,13 +219,14 @@ class Workload {
         "\"tail_before\":%lu,\"tail_after\":%lu,\"live\":%lu,\"pages\":%lu%s}\n",
         stride_ ? "true" : "false", stride_, round_, name, workers, clients_.size(), options_.shard_count, entries,
         count_, value_.size(), count, seconds, count / seconds, double(count) * entries / seconds, attempts,
-        b.peer_reads - a.peer_reads, percentile(50), percentile(95), percentile(99), percentile(100),
-        b.read_us - a.read_us, b.append_us - a.append_us, b.sync_us - a.sync_us, b.cleaning_us - a.cleaning_us,
-        b.content_hits - a.content_hits, b.reclaimed - a.reclaimed, b.sparse - a.sparse,
-        b.relocation_reads - a.relocation_reads, b.content - a.content, b.ranges - a.ranges, b.gap_bytes - a.gap_bytes,
-        b.read_calls - a.read_calls, b.reads - a.reads, b.hits - a.hits, b.writes - a.writes, b.syncs - a.syncs,
-        b.collections - a.collections, b.gc_bytes - a.gc_bytes, b.deltas - a.deltas, b.appended - a.appended,
-        b.relocated - a.relocated, b.storage, a.tail, b.tail, b.live, b.pages, DataFields(b.data, a.data).c_str());
+        b.peer_reads - a.peer_reads, b.grouped_reads - a.grouped_reads, b.read_groups - a.read_groups, percentile(50),
+        percentile(95), percentile(99), percentile(100), b.read_us - a.read_us, b.append_us - a.append_us,
+        b.sync_us - a.sync_us, b.cleaning_us - a.cleaning_us, b.content_hits - a.content_hits,
+        b.reclaimed - a.reclaimed, b.sparse - a.sparse, b.relocation_reads - a.relocation_reads, b.content - a.content,
+        b.ranges - a.ranges, b.gap_bytes - a.gap_bytes, b.read_calls - a.read_calls, b.reads - a.reads, b.hits - a.hits,
+        b.writes - a.writes, b.syncs - a.syncs, b.collections - a.collections, b.gc_bytes - a.gc_bytes,
+        b.deltas - a.deltas, b.appended - a.appended, b.relocated - a.relocated, b.storage, a.tail, b.tail, b.live,
+        b.pages, DataFields(b.data, a.data).c_str());
     std::fflush(stdout);
     bench::Boundary(false);
   }

@@ -156,7 +156,9 @@ class Soak {
         observed.side = side;
       }
       if (observed.inode) {
-        s = client.ReadFile(dir_, slot.names[observed.side], bytes);
+        auto read = client.ReadFileAsync(dir_, slot.names[observed.side]).get();
+        s = std::move(read.status);
+        bytes = std::move(read.data);
         if (Transient(s)) continue;
         OK(s);
       }
@@ -220,7 +222,13 @@ class Soak {
     const bool bulk = op == Operation::Create && (base / kWorkers) % 2;
     switch (op) {
       case Operation::Read:
-        s = client.ReadFiles(dir_, names, results);
+        if ((base / kWorkers) % 2) {
+          auto read = client.PReadAsync(dir_, names).get();
+          s = std::move(read.status);
+          results = std::move(read.rows);
+        } else {
+          s = client.PRead(dir_, names, results);
+        }
         break;
       case Operation::Write:
         s = client.WriteFiles(dir_, updates, results);
@@ -395,7 +403,7 @@ class Soak {
     for (unsigned i = 0; i < kMaxReadBatch; ++i) names.push_back(slots_[i % kFiles].names[(i / kFiles) % 2]);
     std::vector<BatchResult> results, metadata;
     OK(clients_[0].StatMany(dir_, names, metadata, ReadOrder::kDirectoryHash));
-    OK(clients_[1].ReadFiles(dir_, names, results));
+    OK(clients_[1].PRead(dir_, names, results));
     CHECK(names.size() == results.size() && metadata.size() == results.size());
     for (unsigned i = 0; i < names.size(); ++i) {
       const auto& v = slots_[i % kFiles].value;
@@ -484,7 +492,7 @@ class Soak {
         OK(clients_[1].ReadFile(first, names[0], original));
         CHECK(original == Payload(0, 5));
       }
-      OK(clients_[1].ReadFiles(local, names, results));
+      OK(clients_[1].PRead(local, names, results));
       CHECK(results.size() == rows.size());
       for (size_t i = 0; i < results.size(); ++i) {
         OK(results[i].status);

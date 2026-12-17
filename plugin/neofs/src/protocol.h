@@ -19,7 +19,7 @@ inline constexpr uint32_t kRangeReplyBytes = 4 * kMaxRangeBytes;
 inline constexpr size_t kCreateHeaderBytes = 35;  // Fixed prefix, empty name and data, limits and count.
 inline constexpr size_t kMessageBytes = kCreateBytes + kCreateItems * (kNameLimit + 8) + kCreateHeaderBytes;
 static_assert(kMessageBytes <= 16u << 20);  // Blob Peer transport limit.
-static_assert(kRangeReplyBytes + 25 * kMaxBatch + 19 <= kMessageBytes);
+static_assert(kRangeReplyBytes + 25 * kMaxReadRpcItems + 19 <= kMessageBytes);
 static_assert(19 + (kMaxFileBytes + 25) * kMaxReadRpcItems <= kMessageBytes);
 static_assert(kCreateHeaderBytes + (kNameLimit + 8) * kMaxReadRpcItems <= kMessageBytes);
 static_assert(kCreateHeaderBytes + (kNameLimit + 8) * kMaxLookupRpcItems <= kMessageBytes);
@@ -54,7 +54,7 @@ enum class Op : uint8_t {
   Move
 };
 inline constexpr size_t BatchLimit(Op op) {
-  if (op == Op::Read) return kMaxReadRpcItems;
+  if (op == Op::Read || op == Op::ReadRanges) return kMaxReadRpcItems;
   if (op == Op::Lookup) return kMaxLookupRpcItems;
   return op == Op::Create ? kCreateItems : kMaxBatch;
 }

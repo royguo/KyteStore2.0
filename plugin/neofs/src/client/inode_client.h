@@ -25,7 +25,7 @@ class InodeClient {
   Status ReadFile(Inode parent, std::string_view name, std::string& data) const;
   Status WriteFile(Inode parent, std::string_view name, std::string_view data) const;
   Status PRead(Inode parent, std::string_view name, uint64_t offset, uint32_t length, std::string& out) const;
-  Status PReadMany(Inode parent, const std::vector<RangeInput>& ranges, std::vector<BatchResult>& out) const;
+  Status MultiPRead(Inode parent, const std::vector<RangeInput>& ranges, std::vector<BatchResult>& out) const;
   Status PWrite(Inode parent, std::string_view name, uint64_t offset, std::string_view bytes) const;
   Status Append(Inode parent, std::string_view name, std::string_view bytes, uint64_t& offset) const;
   Status Truncate(Inode parent, std::string_view name, uint64_t size) const;
@@ -44,8 +44,8 @@ class InodeClient {
   Status ListShard(Inode directory, uint16_t shard, std::string_view cursor, uint32_t limit, Listing& out) const;
   Status LookupMany(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
                     ReadOrder order = ReadOrder::kInput) const;
-  Status ReadFiles(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
-                   ReadOrder order = ReadOrder::kInput) const;
+  Status PRead(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
+               ReadOrder order = ReadOrder::kInput) const;
   Status CreateFiles(Inode parent, const std::vector<FileInput>& files, std::vector<BatchResult>& out) const;
   Status IngestFiles(Inode parent, const std::vector<std::string>& paths, std::vector<BatchResult>& out,
                      IngestOptions options = {}) const;

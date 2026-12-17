@@ -46,7 +46,7 @@ bool DecodeRangeSpec(std::string_view bytes, uint64_t& offset, uint32_t& length)
   return d.Done() && offset <= INT64_MAX && length <= kMaxRangeBytes;
 }
 static Status ValidateRanges(const Request& r, uint16_t shard, uint16_t count) {
-  if (r.batch.empty() || r.batch.size() > kMaxBatch || !r.name.empty() || !r.data.empty() || r.limit ||
+  if (r.batch.empty() || r.batch.size() > BatchLimit(r.op) || !r.name.empty() || !r.data.empty() || r.limit ||
       r.stripe_count || r.destination || r.input_size || r.token || !ValidDirectory(r.parent, count))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   uint64_t bytes = 0;

@@ -15,7 +15,7 @@ inline size_t CompatiblePrefix(std::span<Job*> jobs, uint32_t read_group_items =
     size_t bytes = 0, count = 0, items = 0;
     for (auto* job : jobs) {
       items += std::max<size_t>(1, job->request.batch.size());
-      if (count == GroupPolicy::kMaxJobs || items > Directory::kMaxReadItems ||
+      if (count == GroupPolicy::kMaxJobs || items > Directory::kMaxRangeItems ||
           !GroupPolicy::JoinRange(first, job->request, bytes))
         break;
       ++count;

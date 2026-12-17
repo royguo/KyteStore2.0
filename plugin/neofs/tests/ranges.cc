@@ -23,6 +23,14 @@ void RangeContract() {
   CHECK(budget() == KYTESTORE_INVALID_ARGUMENT);
   input = {{"a", 0, 1}, {"bad/name", 0, 1}};
   CHECK(budget() == KYTESTORE_INVALID_ARGUMENT);
+  Request full{Op::ReadRanges};
+  full.batch.assign(kMaxReadRpcItems, {"x", RangeSpec(0, kMaxFileBytes)});
+  OK(Validate(full, 0, 1));
+  Request decoded_request;
+  CHECK(DecodeRequest(EncodeRequest(full), decoded_request));
+  CHECK(decoded_request.batch.size() == kMaxReadRpcItems);
+  full.batch.push_back({"x", RangeSpec(0, 0)});
+  CHECK(!Validate(full, 0, 1).ok() && !DecodeRequest(EncodeRequest(full), decoded_request));
   Request r{Op::ReadRanges};
   CHECK(!Mutates(r.op));
   CHECK(!Validate(r, 0, 1).ok());
@@ -82,7 +90,7 @@ void QueuedRanges() {
     CHECK(policy.Count({jobs.begin(), jobs.end()}) == expected);
     CHECK(CompatiblePrefix(jobs) == expected);
   };
-  prefix({&a, &b, &a}, 2);
+  prefix({&a, &b, &a}, 3);
   std::array<Job*, 3> q{&a, &b, &barrier};
   uint32_t mutations = 0;
   auto before = fs.Counters();
@@ -153,10 +161,10 @@ void GatherRanges(bool cold) {
     ++calls;
     Request wire{};
     CHECK(DecodeRequest(EncodeRequest(req), wire));
-    return DecodeReply(EncodeReply(run(wire), KYTESTORE_OK), reply, kMaxBatch, true);
+    return DecodeReply(EncodeReply(run(wire), KYTESTORE_OK), reply, kMaxReadRpcItems, true);
   };
   const auto before = fs.Counters();
-  OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, call));
+  OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, kMaxReadRpcItems, call));
   CHECK(calls == 1 && duplicates == 1 && out.size() == items.size());
   CHECK(out[0].data == "hello" && out[4].data == "hello");
   CHECK(out[1].data == "o" + std::string(8187, 0) + "abc");
@@ -173,15 +181,25 @@ void GatherRanges(bool cold) {
   items.clear();
   for (unsigned i = 0; i < 9; ++i) items.push_back({"x", i, kMaxRangeBytes});
   calls = 0;
-  OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, call));
+  OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, kMaxReadRpcItems, call));
   CHECK(calls == 3 && out.size() == 9);
   for (unsigned i = 0; i < 9; ++i) CHECK(out[i].data.size() == 8195 - i);
+  items.clear();
+  for (unsigned i = 0; i < 257; ++i) items.push_back({"x", i, 4096});
+  for (const auto limit : {63u, 128u, 256u}) {
+    calls = 0;
+    OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, limit, call));
+    CHECK(calls == (items.size() + limit - 1) / limit);
+    for (auto& item : out) CHECK(item.status.ok() && item.data.size() == 4096);
+  }
+  items.resize(4);
   auto truncated = [&](uint16_t shard, const Request& r, Reply& reply) {
     auto s = call(shard, r, reply);
     if (!r.batch.empty()) reply.results.front().data.pop_back();
     return s;
   };
-  CHECK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, truncated).code == KYTESTORE_PROTOCOL_ERROR);
+  CHECK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, kMaxReadRpcItems, truncated).code ==
+        KYTESTORE_PROTOCOL_ERROR);
   for (auto& item : out) CHECK(item.status.code == KYTESTORE_PROTOCOL_ERROR && item.data.empty());
 }
 }  // namespace

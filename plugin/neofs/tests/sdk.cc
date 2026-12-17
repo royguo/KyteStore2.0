@@ -101,7 +101,7 @@ static void Redirects() {
     }
     return Status{};
   };
-  CHECK(client::CompleteLookups(workers, groups, 2, rows, send).code == KYTESTORE_UNAVAILABLE);
+  CHECK(client::CompleteReads(Op::Lookup, workers, groups, 2, rows, send).code == KYTESTORE_UNAVAILABLE);
   CHECK(calls == 3 && rows[0].entry.name == "0" && rows[0].entry.size == rows[0].entry.inode + 1);
   CHECK(rows[1].status.code == KYTESTORE_NOT_FOUND && rows[1].entry.inode == 0);
   CHECK(rows[2].entry.name == "2" && rows[2].entry.size == 65537);
@@ -118,9 +118,64 @@ static void Redirects() {
       if (fault == 3) reply.results.back().data = "unexpected";
       return Status{};
     };
-    CHECK(client::CompleteLookups(workers, groups, 2, copy, invalid).code == KYTESTORE_PROTOCOL_ERROR);
+    CHECK(client::CompleteReads(Op::Lookup, workers, groups, 2, copy, invalid).code == KYTESTORE_PROTOCOL_ERROR);
     for (unsigned i : {0, 2}) CHECK(copy[i].status.code == KYTESTORE_PROTOCOL_ERROR && !copy[i].entry.inode);
     CHECK(copy[3].entry.size == 42);
+  }
+}
+
+// One inode owner receives a single second hop across directory shards when the
+// requests fit. Enforce both reply bounds again after joining the first-hop frames.
+static void ReadRedirects() {
+  client::Dispatcher workers(1);
+  client::Plan plan;
+  std::vector<RangeInput> ranges;
+  std::vector<BatchResult> initial(6);
+  for (size_t i = 0; i < initial.size(); ++i) {
+    plan.Add(1 + i % 3, i);
+    ranges.push_back({std::to_string(i), i, kMaxRangeBytes});
+    initial[i].entry = {ranges.back().name, (i + 1) << 16, false, 0};
+  }
+  const auto groups = plan.Split(1);
+  for (auto op : {Op::Read, Op::ReadRanges}) {
+    for (bool malformed : {false, true}) {
+      auto rows = initial;
+      size_t calls = 0;
+      auto send = [&](uint16_t owner, const Request& req, Reply& reply) {
+        CHECK(owner == 0 && req.direct && req.op == op);
+        OK(Validate(req, owner, 4));
+        ++calls;
+        for (const auto& input : req.batch) {
+          Decoder d(input.name);
+          auto id = d.U64();
+          CHECK(d.Done());
+          size_t offset = 0;
+          if (op == Op::ReadRanges) {
+            uint32_t length = 0;
+            CHECK(DecodeRangeSpec(input.data, offset, length) && length == kMaxRangeBytes &&
+                  offset + 1 == Sequence(id));
+          }
+          reply.results.push_back({{}, {"", id, false, 8}, std::string(8 - offset, 'x')});
+        }
+        if (malformed && calls == 1) reply.results.back().data.pop_back();
+        return Status{};
+      };
+      auto result = client::CompleteReads(op, workers, groups, kMaxReadRpcItems, rows, send, ranges);
+      CHECK(result.code == (malformed ? KYTESTORE_PROTOCOL_ERROR : KYTESTORE_OK));
+      CHECK(calls == (op == Op::Read ? 1u : 2u));
+      size_t failed = 0;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        if (!row.status.ok()) {
+          CHECK(row.status.code == KYTESTORE_PROTOCOL_ERROR && !row.entry.inode && row.data.empty());
+          ++failed;
+          continue;
+        }
+        CHECK(row.entry.name == ranges[i].name && row.entry.size == 8 && row.entry.inode == initial[i].entry.inode);
+        CHECK(row.data == std::string(op == Op::Read ? 8 : 8 - i, 'x'));
+      }
+      CHECK(failed == (malformed ? (op == Op::Read ? 6u : 4u) : 0u));
+    }
   }
 }
 }  // namespace neofs::test
@@ -129,4 +184,5 @@ int main() {
   neofs::test::BeforeOpen();
   neofs::test::Resolution();
   neofs::test::Redirects();
+  neofs::test::ReadRedirects();
 }

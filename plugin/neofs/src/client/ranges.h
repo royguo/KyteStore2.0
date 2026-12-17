@@ -1,15 +1,14 @@
 #pragma once
 #include <atomic>
-#include <tuple>
+#include <unordered_map>
 
-#include "client/batch.h"
+#include "client/lookup.h"
 
 namespace neofs::client {
 // Repeated requests still consume separate caller-owned output slots.
-inline Status RangeBudget(Inode parent, uint16_t shards, std::span<const RangeInput> ranges, size_t& bytes) {
+inline Status RangeBudget(std::span<const RangeInput> ranges, size_t& bytes) {
   bytes = 0;
-  if (!shards || !ValidDirectory(parent, shards) || ranges.empty() || ranges.size() > kMaxReadBatch)
-    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (ranges.empty() || ranges.size() > kMaxReadBatch) return Error(KYTESTORE_INVALID_ARGUMENT);
   for (const auto& r : ranges) {
     if (!ValidName(r.name) || r.offset > INT64_MAX) return Error(KYTESTORE_INVALID_ARGUMENT);
     if (r.length > kMaxRangeBytes || (bytes += r.length) > kMaxReadBatch * kMaxFileBytes)
@@ -17,23 +16,41 @@ inline Status RangeBudget(Inode parent, uint16_t shards, std::span<const RangeIn
   }
   return {};
 }
+inline Status RangeBudget(Inode parent, uint16_t shards, std::span<const RangeInput> ranges, size_t& bytes) {
+  if (!shards || !ValidDirectory(parent, shards)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return RangeBudget(ranges, bytes);
+}
 // The caller validates the complete window and acquires its budget first.
 // Duplicate requests share a result only when all three fields agree.
 inline Status ReadRanges(Dispatcher& batches, Inode parent, uint16_t shards, std::span<const RangeInput> ranges,
-                         std::vector<BatchResult>& out, std::atomic<uint64_t>& duplicates, auto call) {
+                         std::vector<BatchResult>& out, std::atomic<uint64_t>& duplicates, size_t limit, auto call) {
   Plan plan;
-  std::map<std::tuple<std::string_view, uint64_t, uint32_t>, size_t> unique;
+  struct Key {
+    std::string_view name;  // Borrowed from the immutable input window.
+    uint64_t offset;        // Byte start, including past EOF.
+    uint32_t length;        // Requested bytes before truncation at EOF.
+    bool operator==(const Key&) const = default;
+  };
+  struct Hash {
+    size_t operator()(const Key& key) const {
+      auto h = std::hash<std::string_view>{}(key.name);
+      h ^= key.offset + (h << 6) + (h >> 2);
+      return h ^ (key.length + (h << 6) + (h >> 2));
+    }
+  };
+  std::unordered_map<Key, size_t, Hash> unique;
+  unique.reserve(ranges.size());
   std::vector<std::pair<size_t, size_t>> copies;
   for (size_t i = 0; i < ranges.size(); ++i) {
     auto& r = ranges[i];
-    auto [row, added] = unique.try_emplace({r.name, r.offset, r.length}, i);
+    auto [row, added] = unique.try_emplace(Key{r.name, r.offset, r.length}, i);
     if (!added)
       copies.emplace_back(i, row->second);
     else
       plan.Add(Route(parent, r.name, shards), i);
   }
   duplicates += copies.size();
-  auto groups = plan.Split(kMaxBatch, kRangeReplyBytes, [&](size_t i) { return ranges[i].length; });
+  auto groups = plan.Split(limit, kRangeReplyBytes, [&](size_t i) { return ranges[i].length; });
   if (groups.empty()) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   std::vector<BatchResult> ordered(ranges.size());
   auto result = batches.Run(groups, [&](const auto& part) {
@@ -47,10 +64,7 @@ inline Status ReadRanges(Dispatcher& batches, Inode parent, uint16_t shards, std
       const auto& item = reply.results[i];
       if (!item.status.ok()) continue;
       const auto& spec = ranges[part.indices[i]];
-      auto size = item.entry.size;
-      auto expected = spec.offset >= size ? 0 : std::min<uint64_t>(spec.length, size - spec.offset);
-      if (!item.entry.inode || item.entry.directory || item.data.size() != expected)
-        s = Error(KYTESTORE_PROTOCOL_ERROR);
+      if (!ValidRangeReply(item, spec.offset, spec.length)) s = Error(KYTESTORE_PROTOCOL_ERROR);
     }
     for (size_t i = 0; i < part.indices.size(); ++i) {
       auto pos = part.indices[i];
@@ -63,6 +77,10 @@ inline Status ReadRanges(Dispatcher& batches, Inode parent, uint16_t shards, std
     }
     return s;
   });
+  if (shards > 1) {
+    auto done = CompleteReads(Op::ReadRanges, batches, groups, limit, ordered, call, ranges);
+    if (result.ok()) result = std::move(done);
+  }
   for (auto [to, from] : copies) ordered[to] = ordered[from];
   out = std::move(ordered);
   return result;

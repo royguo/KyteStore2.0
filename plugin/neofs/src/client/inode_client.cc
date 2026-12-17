@@ -48,7 +48,7 @@ class InodeClient::Impl {
   }
   size_t RpcItems(Op op) const {
     if (op == Op::Lookup) return options.max_lookups_per_rpc;
-    if (op == Op::Read) return options.max_reads_per_rpc;
+    if (op == Op::Read || op == Op::ReadRanges) return options.max_reads_per_rpc;
     return kMaxBatch;
   }
   Status Resolve(uint16_t shard, const Request& req, Reply& result) const {
@@ -64,31 +64,27 @@ class InodeClient::Impl {
       if (!e.inode) continue;
       if (!ValidDirectory(e.inode, options.shard_count) || !Sequence(e.inode) || (!e.directory && IsStriped(e.inode)))
         return Error(KYTESTORE_PROTOCOL_ERROR);
-      // LookupMany coalesces the second hop across all name frames after validation.
-      if (batch && req.op == Op::Lookup) continue;
+      // Collect the second hop across the entire read window. A failed inode owner
+      // must leave unrelated local results from the same name RPC intact.
+      if (batch && (req.op == Op::Lookup || req.op == Op::Read || req.op == Op::ReadRanges)) continue;
       auto home = static_cast<uint16_t>(e.inode);
       if (!e.directory && home != shard) remote[home].push_back(i);
     }
     for (auto& [home, slots] : remote) {
-      if (req.op == Op::List || (batch && (req.op == Op::Read || req.op == Op::ReadRanges))) {
-        const auto op = req.op == Op::List ? Op::Lookup : req.op;
-        const size_t limit = RpcItems(op);
+      if (req.op == Op::List) {
+        const size_t limit = RpcItems(Op::Lookup);
         for (size_t begin = 0; begin < slots.size(); begin += limit) {
           auto chunk = std::span(slots).subspan(begin, std::min(limit, slots.size() - begin));
           Reply resolved;
           auto s = FetchInodes(
-              op, chunk, entry, [&](size_t i) { return req.op == Op::ReadRanges ? req.batch[i].data : std::string{}; },
+              Op::Lookup, chunk, entry, [](size_t) { return std::string{}; },
               [&](const Request& direct, Reply& out) { return Call(home, direct, out); }, resolved);
           if (!s.ok()) return s;
           for (size_t i = 0; i < chunk.size(); ++i) {
             auto& x = resolved.results[i];
             auto j = chunk[i];
-            if (batch)
-              result.results[j] = std::move(x);
-            else if (!x.status.ok())
-              return x.status;
-            else
-              entry(j).size = x.entry.size;
+            if (!x.status.ok()) return x.status;
+            entry(j).size = x.entry.size;
           }
         }
       } else
@@ -267,9 +263,9 @@ class InodeClient::Impl {
       return client::Scatter(op, part, std::move(s), reply, ordered,
                              [&](size_t j) -> BatchItem&& { return std::move(req.batch[j]); });
     });
-    if (op == Op::Lookup && options.shard_count > 1) {
-      auto done = CompleteLookups(batches, groups, limit, ordered,
-                                  [&](uint16_t home, const Request& req, Reply& out) { return Call(home, req, out); });
+    if (read && options.shard_count > 1) {
+      auto done = CompleteReads(op, batches, groups, limit, ordered,
+                                [&](uint16_t home, const Request& req, Reply& out) { return Call(home, req, out); });
       if (status.ok()) status = std::move(done);
     }
     for (auto [to, from] : copies) ordered[to] = ordered[from];
@@ -317,7 +313,8 @@ class InodeClient::Impl {
 InodeClient::InodeClient() = default;
 InodeClient::~InodeClient() = default;
 Status InodeClient::Open(const Options& o) {
-  if (impl_ || !o.namespace_id || !o.ipv4 || o.coordinator_endpoints.empty() || !o.max_lookups_per_rpc ||
+  if (!o.async_read_depth || o.async_read_depth > kMaxReadBatch || o.async_read_workers > 16 || impl_ ||
+      !o.namespace_id || !o.ipv4 || o.coordinator_endpoints.empty() || !o.max_lookups_per_rpc ||
       o.max_lookups_per_rpc > kMaxLookupRpcItems || !o.max_reads_per_rpc || o.max_reads_per_rpc > kMaxReadRpcItems)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   Resources r;
@@ -530,8 +527,8 @@ Status InodeClient::Impl::Walk(Inode dir, std::optional<uint16_t> requested, std
   out = std::move(result);
   return {};
 }
-Status InodeClient::PReadMany(Inode parent, const std::vector<RangeInput>& ranges,
-                              std::vector<BatchResult>& out) const {
+Status InodeClient::MultiPRead(Inode parent, const std::vector<RangeInput>& ranges,
+                               std::vector<BatchResult>& out) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   size_t bytes = 0;
   auto shards = impl_->options.shard_count;
@@ -540,7 +537,7 @@ Status InodeClient::PReadMany(Inode parent, const std::vector<RangeInput>& range
   auto ticket = impl_->admission.Try(bytes + 1024 * ranges.size() + Impl::kCallBytes);
   if (!ticket) return impl_->Reject();
   return client::ReadRanges(
-      impl_->batches, parent, shards, ranges, out, impl_->duplicates,
+      impl_->batches, parent, shards, ranges, out, impl_->duplicates, impl_->options.max_reads_per_rpc,
       [&](uint16_t shard, const Request& req, Reply& reply) { return impl_->Call(shard, req, reply); });
 }
 Status InodeClient::LookupMany(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
@@ -548,8 +545,8 @@ Status InodeClient::LookupMany(Inode parent, const std::vector<std::string>& nam
   if (order != ReadOrder::kInput && order != ReadOrder::kDirectoryHash) return Error(KYTESTORE_INVALID_ARGUMENT);
   return impl_ ? impl_->Batch(Op::Lookup, parent, names, out, order) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::ReadFiles(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
-                              ReadOrder order) const {
+Status InodeClient::PRead(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
+                          ReadOrder order) const {
   if (order != ReadOrder::kInput && order != ReadOrder::kDirectoryHash) return Error(KYTESTORE_INVALID_ARGUMENT);
   return impl_ ? impl_->Batch(Op::Read, parent, names, out, order) : Error(KYTESTORE_CLOSED);
 }

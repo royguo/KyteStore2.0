@@ -134,7 +134,7 @@ static void Batch(client::InodeClient& sdk, Inode dir) {
     OK(results[i].status);
     CHECK(results[i].entry.name == names[i] && results[i].entry.inode == entries[i].entry.inode);
   }
-  OK(sdk.ReadFiles(dir, names, results));
+  OK(sdk.PRead(dir, names, results));
   for (size_t i = 0; i < names.size(); ++i) {
     OK(results[i].status);
     CHECK(results[i].entry.inode == entries[i].entry.inode && results[i].entry.name == names[i] &&
@@ -151,12 +151,12 @@ static void Batch(client::InodeClient& sdk, Inode dir) {
   CHECK(results[0].status.ok() && results[1].status.code == KYTESTORE_NOT_FOUND && results[2].status.ok());
   OK(sdk.ReadFile(dir, "duplicate", data));
   CHECK(data == "last-update");
-  OK(sdk.ReadFiles(dir, {"absent", "duplicate", "duplicate"}, results));
+  OK(sdk.PRead(dir, {"absent", "duplicate", "duplicate"}, results));
   CHECK(results[0].status.code == KYTESTORE_NOT_FOUND && results[1].data == data && results[2].data == data);
   std::string maximum(kMaxFileBytes, '\0');
   maximum.back() = 'z';
   OK(sdk.WriteFile(dir, "duplicate", maximum));
-  OK(sdk.ReadFiles(dir, std::vector<std::string>(kMaxBatch, "duplicate"), results));
+  OK(sdk.PRead(dir, std::vector<std::string>(kMaxBatch, "duplicate"), results));
   CHECK(results.size() == kMaxBatch);
   for (const auto& item : results) CHECK(item.status.ok() && item.data == maximum);
   OK(sdk.UnlinkMany(dir, {"duplicate", "duplicate"}, results));
@@ -231,9 +231,9 @@ static void ConcurrentIngest(client::InodeClient& a, client::InodeClient& b) {
   competing.join();
   CHECK(results.size() == names.size() && rival.size() == names.size());
   std::vector<BatchResult> read;
-  CHECK(b.ReadFiles(dir.inode, names, read, static_cast<ReadOrder>(99)).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(b.PRead(dir.inode, names, read, static_cast<ReadOrder>(99)).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(read.empty());
-  OK(b.ReadFiles(dir.inode, names, read, ReadOrder::kDirectoryHash));
+  OK(b.PRead(dir.inode, names, read, ReadOrder::kDirectoryHash));
   CHECK(read.size() == names.size());
   for (size_t i = 0; i < names.size(); ++i) {
     const auto& x = results[i];
@@ -259,7 +259,7 @@ static void PartialIngest(client::InodeClient& sdk, bool recovered) {
   if (!recovered)
     CHECK(!sdk.IngestFiles(kRoot, Sources(files), results).ok());
   else
-    OK(sdk.ReadFiles(kRoot, names, results));
+    OK(sdk.PRead(kRoot, names, results));
   CHECK(results.size() == files.size());
   for (size_t i = 0; i < files.size(); ++i) {
     auto& r = results[i];
@@ -295,7 +295,7 @@ static void PartialIngest(client::InodeClient& sdk, bool recovered) {
   OK(sdk.IngestFiles(kRoot, Sources(missing), results));
   CHECK(results.size() == missing.size());
   for (const auto& item : results) OK(item.status);
-  OK(sdk.ReadFiles(kRoot, names, results));
+  OK(sdk.PRead(kRoot, names, results));
   CHECK(results.size() == files.size());
   for (size_t i = 0; i < files.size(); ++i) {
     OK(results[i].status);
@@ -351,7 +351,7 @@ static void PublishDirectory(client::InodeClient& sdk, bool recovered) {
   CHECK(sdk.Lookup(parent.inode, "loading", current).code == KYTESTORE_NOT_FOUND);
   OK(sdk.Lookup(dst.inode, "training", current));
   CHECK(current.directory && (recovered || current.inode == tree.inode));
-  OK(sdk.ReadFiles(current.inode, names, results));
+  OK(sdk.PRead(current.inode, names, results));
   CHECK(results.size() == names.size());
   for (size_t i = 0; i < names.size(); ++i) {
     OK(results[i].status);
@@ -455,7 +455,7 @@ static void PartialMove(const client::InodeClient& sdk, bool recovered) {
     return;
   }
   OK(sdk.Lookup(kRoot, name, src));
-  OK(sdk.ReadFiles(kRoot, targets, out));
+  OK(sdk.PRead(kRoot, targets, out));
   CHECK(out.size() == moves.size() && out[gap].status.code == KYTESTORE_NOT_FOUND);
   for (size_t i = 0; i < out.size(); ++i)
     if (i != gap) CHECK(out[i].status.ok() && out[i].data == files[i].data);
@@ -592,7 +592,7 @@ static void Striped(client::InodeClient& a, const Options& options, std::string_
     auto expected = [&](size_t limit) { return (counts[0] + limit - 1) / limit + (counts[1] + limit - 1) / limit; };
     auto initial = b.GetClientStats();
     std::vector<BatchResult> window;
-    OK(b.ReadFiles(root.inode, wide, window, ReadOrder::kDirectoryHash));
+    OK(b.PRead(root.inode, wide, window, ReadOrder::kDirectoryHash));
     auto after = b.GetClientStats();
     CHECK(after.read_rpcs - initial.read_rpcs == expected(options.max_reads_per_rpc) &&
           after.duplicates - initial.duplicates == wide.size() - 257);
@@ -620,7 +620,7 @@ static void Striped(client::InodeClient& a, const Options& options, std::string_
     wide.back() = "bad/name";
     CHECK(b.LookupMany(root.inode, wide, metadata, ReadOrder::kDirectoryHash).code == KYTESTORE_INVALID_ARGUMENT);
     CHECK(metadata.size() == wide.size() && metadata.back().entry.inode == last && last);
-    CHECK(b.ReadFiles(root.inode, wide, window).code == KYTESTORE_INVALID_ARGUMENT);
+    CHECK(b.PRead(root.inode, wide, window).code == KYTESTORE_INVALID_ARGUMENT);
     CHECK(b.GetClientStats().read_rpcs == lookups.read_rpcs);
     CHECK(b.UnlinkMany(root.inode, wide, window).code == KYTESTORE_INVALID_ARGUMENT);
     OK(b.Unlink(root.inode, "race"));
@@ -653,7 +653,7 @@ static void Striped(client::InodeClient& a, const Options& options, std::string_
     std::string bytes;
     OK(b.ReadFile(root.inode, pairs[1].target, bytes));
     CHECK(bytes == baseline_data);
-    OK(b.ReadFiles(root.inode, {pairs[1].target, keys[1]}, moved));
+    OK(b.PRead(root.inode, {pairs[1].target, keys[1]}, moved));
     CHECK(moved.at(0).data == baseline_data);
     FileHandle handle;
     OK(b.OpenFile(root.inode, pairs[1].target, handle));
@@ -664,20 +664,20 @@ static void Striped(client::InodeClient& a, const Options& options, std::string_
     CHECK(bytes == std::string(2, 0) + "new");
     auto counters = a.GetClientStats();
     std::vector<BatchResult> spans;
-    OK(a.PReadMany(root.inode,
-                   {{pairs[1].target, 8190, 5},
-                    {keys[1], 0, 128},
-                    {pairs[1].target, 8192, 8},
-                    {keys[0], 0, 128},
-                    {pairs[1].target, 8190, 5}},
-                   spans));
+    OK(a.MultiPRead(root.inode,
+                    {{pairs[1].target, 8190, 5},
+                     {keys[1], 0, 128},
+                     {pairs[1].target, 8192, 8},
+                     {keys[0], 0, 128},
+                     {pairs[1].target, 8190, 5}},
+                    spans));
     CHECK(spans.size() == 5 && spans[0].data == bytes && spans[4].data == bytes);
     CHECK(spans[2].data == "new" && spans[2].entry.inode == original.inode && spans[2].entry.size == 8195);
     CHECK(spans[3].status.code == KYTESTORE_NOT_FOUND);
     OK(spans[1].status);
     CHECK(a.GetClientStats().duplicates == counters.duplicates + 1);
     auto issued = a.GetClientStats().read_rpcs;
-    CHECK(a.PReadMany(root.inode, {{pairs[1].target, 0, 1}, {"bad/name", 0, 1}}, spans).code ==
+    CHECK(a.MultiPRead(root.inode, {{pairs[1].target, 0, 1}, {"bad/name", 0, 1}}, spans).code ==
           KYTESTORE_INVALID_ARGUMENT);
     CHECK(a.GetClientStats().read_rpcs == issued && spans.size() == 5 && spans[0].data == bytes);
     OK(b.LookupMany(root.inode, {pairs[1].target, keys[0], keys[1], pairs[1].target}, moved,
@@ -776,7 +776,7 @@ static void FixedWidth(const Options& options, client::InodeClient& a, std::stri
   const bool create = mode == "fixed-write";
   client::InodeClient b;
   auto tuned = options;
-  tuned.max_lookups_per_rpc = 127;  // Odd length exercises owner-local tails independently of ReadFiles.
+  tuned.max_lookups_per_rpc = 127;  // Odd length exercises owner-local tails independently of PRead.
   tuned.max_reads_per_rpc = 191;
   OK(b.Open(tuned));
   Entry parent, dir;
@@ -830,7 +830,7 @@ static void FixedWidth(const Options& options, client::InodeClient& a, std::stri
   }
   auto check_read = [&](ReadOrder order) {
     const auto before = b.GetClientStats().read_rpcs;
-    OK(b.ReadFiles(dir.inode, names, results, order));
+    OK(b.PRead(dir.inode, names, results, order));
     CHECK(results.size() == names.size());
     for (size_t i = 0; i < names.size(); ++i) {
       OK(results[i].status);
@@ -844,7 +844,7 @@ static void FixedWidth(const Options& options, client::InodeClient& a, std::stri
   const auto packed = check_read(ReadOrder::kInput);
   size_t reads = 0;
   for (auto n : counts) reads += (n + tuned.max_reads_per_rpc - 1) / tuned.max_reads_per_rpc;
-  std::fprintf(stderr, "ReadFiles first=%lu warm=%lu expected=%zu\n", initial, packed, reads);
+  std::fprintf(stderr, "PRead first=%lu warm=%lu expected=%zu\n", initial, packed, reads);
   CHECK(initial >= reads && packed == reads);
   std::vector<BatchResult> metadata;
   auto before_lookup = b.GetClientStats();
@@ -886,7 +886,7 @@ static void FixedWidth(const Options& options, client::InodeClient& a, std::stri
     CHECK(invalid.size() == 1 && invalid[0].data == "preserved");
   }
   std::vector<BatchResult> checked;
-  OK(b.ReadFiles(dir.inode, {names[x], names[y], names[z]}, checked));
+  OK(b.PRead(dir.inode, {names[x], names[y], names[z]}, checked));
   CHECK(checked.size() == 3);
   size_t j = 0;
   for (auto i : {x, y, z}) {

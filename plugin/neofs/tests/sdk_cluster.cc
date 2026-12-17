@@ -11,6 +11,48 @@ static std::string Placed(Sdk& sdk, DirectoryRef parent, std::string prefix, uin
   }
 }
 
+static void AsyncPaths(Sdk& sdk, DirectoryHandle images) {
+  auto attempts = sdk.GetClientStats().peer_rpcs;
+  CHECK(sdk.ReadFileAsync("/a//b").get().status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.PReadAsync(DirectoryHandle{}, "a", 0, 1).get().status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.MultiPReadAsync(images, {{"a", 0, 1}, {"bad/name", 0, 2}}).get().status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.GetClientStats().peer_rpcs == attempts);
+  Entry info;
+  OK(sdk.CreateFile(images, "large", info, "abc"));
+  OK(sdk.PWrite(images, "large", 8192, "tail"));
+  FileHandle handle;
+  OK(sdk.OpenFile(images, "large", handle));
+  std::vector<std::string> names{"a", "b", "missing", "a", "large"};
+  auto files = sdk.PReadAsync(images, names, ReadOrder::kDirectoryHash);
+  names.clear();
+  auto ranges =
+      sdk.MultiPReadAsync(images, {{"large", 8191, 8}, {"absent", 2, 1}, {"b", 2, 3}, {"large", 8191, 8}, {"a", 0, 0}});
+  auto whole = sdk.ReadFileAsync(std::string("/sdk/images/large"));
+  auto first = sdk.PReadAsync(std::string("/sdk/images/large"), 0, 4096);
+  auto last = sdk.PReadAsync(images, std::string("large"), 8192, 12);
+  auto by_path = sdk.ReadFileAsync("/sdk/images/a");
+  auto named = sdk.ReadFileAsync(images, "b");
+  auto all = files.get();
+  OK(all.status);
+  CHECK(all.rows.size() == 5 && all.rows[0].data == "test" && all.rows[1].data == "bb");
+  CHECK(all.rows[2].status.code == KYTESTORE_NOT_FOUND && all.rows[3].data == "test");
+  CHECK(all.rows[4].status.code == KYTESTORE_REQUEST_TOO_LARGE && all.rows[4].data.empty());
+  auto spans = ranges.get();
+  OK(spans.status);
+  CHECK(spans.rows.size() == 5 && spans.rows[0].data == std::string("\0tail", 5));
+  CHECK(spans.rows[0].entry.size == 8196 && spans.rows[1].status.code == KYTESTORE_NOT_FOUND);
+  CHECK(spans.rows[2].status.ok() && spans.rows[2].data.empty() && spans.rows[3].data == spans.rows[0].data);
+  CHECK(spans.rows[4].status.ok() && spans.rows[4].data.empty());
+  CHECK(whole.get().status.code == KYTESTORE_REQUEST_TOO_LARGE);
+  CHECK(first.get().data == "abc" + std::string(4093, 0));
+  CHECK(last.get().data == "tail" && by_path.get().data == "test" && named.get().data == "bb");
+  OK(sdk.Unlink(images, "large"));
+  CHECK(sdk.PReadAsync(handle, 8192, 8).get().data == "tail");
+  OK(sdk.CloseFile(handle));
+  CHECK(sdk.PReadAsync(handle, 0, 1).get().status.code == KYTESTORE_CLOSED);
+  CHECK(sdk.ReadFileAsync(images, "large").get().status.code == KYTESTORE_NOT_FOUND);
+}
+
 static void Paths(Sdk& a, Sdk& b) {
   auto attempts = [&] { return a.GetClientStats().peer_rpcs; };
   FileInfo info;
@@ -53,12 +95,13 @@ static void Paths(Sdk& a, Sdk& b) {
   std::string bytes;
   OK(a.ReadFile("/sdk/images/a", bytes));
   CHECK(attempts() == before + 11 && bytes == "test");
-  OK(a.ReadFiles(images, {"a", "b"}, results));
+  OK(a.PRead(images, {"a", "b"}, results));
   CHECK(attempts() == before + 12 && results[0].data == "test" && results[1].data == "bb");
   OK(a.Rename("/sdk/images/a", "/sdk/images/child/a"));
   CHECK(attempts() == before + 16);
   OK(a.Rename("/sdk/images/child/a", "/sdk/images/a"));
   OK(a.Rmdir("/sdk/images/child"));
+  AsyncPaths(a, images);
 
   // A second SDK changes the namespace. A fresh path sees the replacement while
   // the original handle continues to address the moved directory, even on the second SDK.
@@ -72,6 +115,8 @@ static void Paths(Sdk& a, Sdk& b) {
   CHECK(info.inode == id);
   OK(a.ReadFile(images, "a", bytes));
   CHECK(bytes == "test");
+  CHECK(a.ReadFileAsync("/sdk/images/a").get().data == "different");
+  CHECK(a.ReadFileAsync(images, "a").get().data == "test");
   OK(a.Unlink("/sdk/images/a"));
   OK(a.Rmdir("/sdk/images"));
   OK(a.UnlinkMany(images, {"a", "b"}, results));
@@ -109,6 +154,28 @@ static void Foreign(Sdk& sdk, std::string_view mode, uint16_t home) {
   CHECK(out.size() == names.size() && after.duplicates == before.duplicates + 1);
   OK(out.back().status);
   CHECK(out.back().entry.name == names.back() && out.back().entry.size == 5);
+  // All three name owners redirect to one inode owner. Never propagate a failed
+  // redirect to the local neighbor served in the very same first-hop frame.
+  std::vector<RangeInput> ranges;
+  for (auto& name : names) ranges.push_back({name, 0, 2});
+  for (bool positioned : {false, true}) {
+    auto start = sdk.GetClientStats().peer_rpcs;
+    auto reply = positioned ? sdk.MultiPReadAsync("/", ranges).get() : sdk.PReadAsync("/", names).get();
+    CHECK(reply.rows.size() == names.size() && reply.status.ok() != offline);
+    OK(reply.rows.back().status);
+    CHECK(reply.rows.back().data == (positioned ? "lo" : "local"));
+    if (!offline) CHECK(sdk.GetClientStats().peer_rpcs - start == 4);
+    for (size_t i = 0; i < 4; ++i) {
+      const auto& row = reply.rows[i];
+      if (offline) {
+        CHECK(!row.status.ok() && row.status.code != KYTESTORE_NOT_FOUND && !row.entry.inode && row.data.empty());
+      } else {
+        OK(row.status);
+        CHECK(row.entry.name == names[i] && row.entry.size == i % 3 + 1);
+        CHECK(row.data == std::string(i % 3 + 1, 'x').substr(0, positioned ? 2 : 3));
+      }
+    }
+  }
   if (offline) {
     CHECK(!result.ok());
     for (size_t i = 0; i < 4; ++i) {
@@ -150,9 +217,20 @@ int main(int argc, char** argv) {
     OK(a.GetStats(i, stats));
   }
   if (mode == "prepare") {
-    neofs::Sdk b;
-    OK(b.Open(options));
-    neofs::test::Paths(a, b);
+    std::vector<std::future<neofs::ReadResult>> pending;
+    neofs::Entry file;
+    OK(a.CreateFile("/drain-read", file, "data"));
+    {
+      neofs::Sdk b;
+      OK(b.Open(options));
+      neofs::test::Paths(a, b);
+      for (unsigned i = 0; i < 128; ++i) pending.push_back(b.ReadFileAsync("/drain-read"));
+    }
+    for (auto& f : pending) {
+      CHECK(f.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+      CHECK(f.get().data == "data");
+    }
+    OK(a.Unlink("/drain-read"));
   }
   neofs::test::Foreign(a, mode, home);
 }

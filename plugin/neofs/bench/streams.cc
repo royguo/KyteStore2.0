@@ -217,7 +217,7 @@ struct Workload {
         inputs.push_back({Name(id), p, n});
       }
       std::vector<BatchResult> ranges;
-      Check(sdk.PReadMany("/", inputs, ranges), "pread many");
+      Check(sdk.MultiPRead("/", inputs, ranges), "pread many");
       Require(ranges.size() == inputs.size(), "range count");
       std::string expected;
       for (size_t i = 0; i < inputs.size(); ++i) {

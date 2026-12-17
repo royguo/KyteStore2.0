@@ -2,6 +2,7 @@
 
 #include "client/inode_client.h"
 #include "client/path.h"
+#include "client/read_queue.h"
 
 namespace neofs {
 bool FileInfo::IsStriped() const { return directory && neofs::IsStriped(inode); }
@@ -11,9 +12,16 @@ class Sdk::Impl {
   client::InodeClient ops;  // Owns the peer, cached format and admission budget.
   FilesystemInfo info;      // Immutable identity, published only after a successful Open.
 
+  std::atomic<unsigned> readers{0};          // Concurrent synchronous point readers on this instance.
+  std::unique_ptr<client::ReadQueue> reads;  // Destroy and drain before releasing the peer or format.
+
   Status Open(const Options& options) {
     auto s = ops.Open(options);
-    return s.ok() ? ops.GetFilesystemInfo(info) : s;
+    if (s.ok()) s = ops.GetFilesystemInfo(info);
+    if (s.ok())
+      reads = std::make_unique<client::ReadQueue>(ops, options, ops.GetClientStats(), info.shard_count,
+                                                  [this](DirectoryRef ref, Inode& id) { return Resolve(ref, id); });
+    return s;
   }
   auto LookupDirectory() const {
     return [this](Inode id, std::string_view name, Entry& out) { return ops.Lookup(id, name, out); };
@@ -33,6 +41,24 @@ class Sdk::Impl {
     Inode id;
     auto s = Resolve(ref, id);
     return s.ok() ? apply(id) : s;
+  }
+
+  // Avoid a thread hop for an isolated synchronous caller. Overlapping calls can share
+  // one path walk and one read per owner with other waiting sync and async readers.
+  Status Point(DirectoryRef ref, std::string_view name, uint64_t offset, uint32_t length, bool whole,
+               std::string& out) {
+    if (!reads) return Error(KYTESTORE_CLOSED);
+    struct Release {
+      std::atomic<unsigned>& count;  // Counts this reader until its result is returned.
+      ~Release() { count.fetch_sub(1, std::memory_order_relaxed); }
+    } release{readers};
+    if (!readers.fetch_add(1, std::memory_order_relaxed))
+      return At(ref, [&](Inode id) {
+        return whole ? ops.ReadFile(id, name, out) : ops.PRead(id, name, offset, length, out);
+      });
+    auto result = reads->Point(ref, name, offset, length, whole).get();
+    if (result.status.ok()) out = std::move(result.data);
+    return std::move(result.status);
   }
 
   Status Parents(DirectoryRef from, DirectoryRef to, auto apply) const {
@@ -133,7 +159,16 @@ Status Sdk::ReadFile(std::string_view path, std::string& data) const {
   return ReadFile(leaf.parent, leaf.name, data);
 }
 Status Sdk::ReadFile(DirectoryRef parent, std::string_view name, std::string& data) const {
-  return impl_->At(parent, [&](Inode id) { return impl_->ops.ReadFile(id, name, data); });
+  return impl_->Point(parent, name, 0, kMaxFileBytes, true, data);
+}
+std::future<ReadResult> Sdk::ReadFileAsync(std::string_view path) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return client::ReadQueue::Failure(KYTESTORE_INVALID_ARGUMENT);
+  return ReadFileAsync(leaf.parent, leaf.name);
+}
+std::future<ReadResult> Sdk::ReadFileAsync(DirectoryRef parent, std::string_view name) const {
+  return impl_->reads ? impl_->reads->Point(parent, name, 0, kMaxFileBytes, true)
+                      : client::ReadQueue::Failure(KYTESTORE_CLOSED);
 }
 Status Sdk::WriteFile(std::string_view path, std::string_view data) const {
   client::Leaf leaf;
@@ -168,10 +203,23 @@ Status Sdk::PRead(std::string_view path, uint64_t offset, uint32_t length, std::
 }
 Status Sdk::PRead(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
                   std::string& out) const {
-  return impl_->At(parent, [&](Inode id) { return impl_->ops.PRead(id, name, offset, length, out); });
+  return impl_->Point(parent, name, offset, length, false, out);
 }
 Status Sdk::PRead(FileHandle handle, uint64_t offset, uint32_t length, std::string& out) const {
   return impl_->ops.PRead(handle, offset, length, out);
+}
+std::future<ReadResult> Sdk::PReadAsync(std::string_view path, uint64_t offset, uint32_t length) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return client::ReadQueue::Failure(KYTESTORE_INVALID_ARGUMENT);
+  return PReadAsync(leaf.parent, leaf.name, offset, length);
+}
+std::future<ReadResult> Sdk::PReadAsync(DirectoryRef parent, std::string_view name, uint64_t offset,
+                                        uint32_t length) const {
+  return impl_->reads ? impl_->reads->Point(parent, name, offset, length, false)
+                      : client::ReadQueue::Failure(KYTESTORE_CLOSED);
+}
+std::future<ReadResult> Sdk::PReadAsync(FileHandle handle, uint64_t offset, uint32_t length) const {
+  return impl_->reads ? impl_->reads->Handle(handle, offset, length) : client::ReadQueue::Failure(KYTESTORE_CLOSED);
 }
 Status Sdk::PWrite(std::string_view path, uint64_t offset, std::string_view data) const {
   client::Leaf leaf;
@@ -214,12 +262,22 @@ Status Sdk::Rename(DirectoryRef parent, std::string_view name, DirectoryRef new_
   return impl_->Parents(parent, new_parent,
                         [&](Inode src, Inode dst) { return impl_->ops.Rename(src, name, dst, new_name, mode); });
 }
-Status Sdk::ReadFiles(DirectoryRef parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
-                      ReadOrder order) const {
-  return impl_->At(parent, [&](Inode id) { return impl_->ops.ReadFiles(id, names, out, order); });
+Status Sdk::PRead(DirectoryRef parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
+                  ReadOrder order) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.PRead(id, names, out, order); });
 }
-Status Sdk::PReadMany(DirectoryRef parent, const std::vector<RangeInput>& ranges, std::vector<BatchResult>& out) const {
-  return impl_->At(parent, [&](Inode id) { return impl_->ops.PReadMany(id, ranges, out); });
+Status Sdk::MultiPRead(DirectoryRef parent, const std::vector<RangeInput>& ranges,
+                       std::vector<BatchResult>& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.MultiPRead(id, ranges, out); });
+}
+std::future<ReadBatchResult> Sdk::PReadAsync(DirectoryRef parent, const std::vector<std::string>& names,
+                                             ReadOrder order) const {
+  return impl_->reads ? impl_->reads->Files(parent, names, order)
+                      : client::ReadQueue::Failure<ReadBatchResult>(KYTESTORE_CLOSED);
+}
+std::future<ReadBatchResult> Sdk::MultiPReadAsync(DirectoryRef parent, const std::vector<RangeInput>& ranges) const {
+  return impl_->reads ? impl_->reads->Ranges(parent, ranges)
+                      : client::ReadQueue::Failure<ReadBatchResult>(KYTESTORE_CLOSED);
 }
 Status Sdk::CreateFiles(DirectoryRef parent, const std::vector<FileInput>& files, std::vector<BatchResult>& out) const {
   return impl_->At(parent, [&](Inode id) { return impl_->ops.CreateFiles(id, files, out); });
@@ -245,5 +303,9 @@ Status Sdk::RenameMany(DirectoryRef parent, DirectoryRef new_parent, const std::
                         [&](Inode src, Inode dst) { return impl_->ops.RenameMany(src, dst, moves, out, mode); });
 }
 Status Sdk::GetStats(uint16_t shard, Stats& out) const { return impl_->ops.GetStats(shard, out); }
-ClientStats Sdk::GetClientStats() const { return impl_->ops.GetClientStats(); }
+ClientStats Sdk::GetClientStats() const {
+  auto stats = impl_->ops.GetClientStats();
+  if (impl_->reads) impl_->reads->Statistics(stats);
+  return stats;
+}
 }  // namespace neofs

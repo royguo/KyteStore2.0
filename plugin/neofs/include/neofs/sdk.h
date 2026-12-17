@@ -1,5 +1,6 @@
 #pragma once
 
+#include <future>
 #include <memory>
 #include <variant>
 
@@ -10,6 +11,7 @@ namespace neofs {
 // Follows renames. Does not pin a deleted directory, hold a lease or require a close operation.
 class DirectoryHandle {
  public:
+  bool operator==(const DirectoryHandle&) const = default;
   DirectoryHandle() = default;  // Invalid until OpenDir succeeds.
 
  private:
@@ -63,6 +65,11 @@ class Sdk {
   Status CreateFile(DirectoryRef parent, std::string_view name, Entry& out, std::string_view data = {}) const;
   Status ReadFile(std::string_view path, std::string& data) const;
   Status ReadFile(DirectoryRef parent, std::string_view name, std::string& data) const;
+  // Async reads own their inputs and results. Submission does no filesystem I/O.
+  // Inspect future.get().status, including BUSY on local saturation. Destruction drains accepted work.
+  // Wait for completion before issuing dependent writes, renames or CloseFile. Dropping a future never cancels work.
+  std::future<ReadResult> ReadFileAsync(std::string_view path) const;
+  std::future<ReadResult> ReadFileAsync(DirectoryRef parent, std::string_view name) const;
   Status WriteFile(std::string_view path, std::string_view data) const;
   Status WriteFile(DirectoryRef parent, std::string_view name, std::string_view data) const;
   Status Unlink(std::string_view path) const;
@@ -78,6 +85,10 @@ class Sdk {
   Status PRead(std::string_view path, uint64_t offset, uint32_t length, std::string& out) const;
   Status PRead(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length, std::string& out) const;
   Status PRead(FileHandle handle, uint64_t offset, uint32_t length, std::string& out) const;
+  std::future<ReadResult> PReadAsync(std::string_view path, uint64_t offset, uint32_t length) const;
+  std::future<ReadResult> PReadAsync(DirectoryRef parent, std::string_view name, uint64_t offset,
+                                     uint32_t length) const;
+  std::future<ReadResult> PReadAsync(FileHandle handle, uint64_t offset, uint32_t length) const;
   Status PWrite(std::string_view path, uint64_t offset, std::string_view data) const;
   Status PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const;
   Status PWrite(FileHandle handle, uint64_t offset, std::string_view data) const;
@@ -97,19 +108,21 @@ class Sdk {
   // Multiple requests can execute concurrently, without a cross-request snapshot. CreateFiles, WriteFiles
   // and UnlinkMany accept 1..kMaxBatch items. Results have input order. Always check individual statuses.
   // On a failed dispatch, other shards may succeed. Reconcile uncertain writes before retrying.
-  // Options::max_reads_per_rpc limits whole files per owner request. A single ReadFile sends its own RPC.
-  // Owners can combine already queued reads of either form under the same directory.
+  // The name-list overload reads complete files up to kMaxFileBytes, failing larger items without truncation.
   // For a window created with IngestFiles, kDirectoryHash groups adjacent file extents together.
-  Status ReadFiles(DirectoryRef parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
-                   ReadOrder order = ReadOrder::kInput) const;
-  // Up to kMaxReadBatch ranges, each <= kMaxRangeBytes, 16 MiB total. Misses are per item.
-  Status PReadMany(DirectoryRef parent, const std::vector<RangeInput>& ranges, std::vector<BatchResult>& out) const;
+  Status PRead(DirectoryRef parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
+               ReadOrder order = ReadOrder::kInput) const;
+  std::future<ReadBatchResult> PReadAsync(DirectoryRef parent, const std::vector<std::string>& names,
+                                          ReadOrder order = ReadOrder::kInput) const;
+  // Up to kMaxReadBatch named ranges, each <= kMaxRangeBytes, 16 MiB total. Misses are per item.
+  Status MultiPRead(DirectoryRef parent, const std::vector<RangeInput>& ranges, std::vector<BatchResult>& out) const;
+  std::future<ReadBatchResult> MultiPReadAsync(DirectoryRef parent, const std::vector<RangeInput>& ranges) const;
   Status CreateFiles(DirectoryRef parent, const std::vector<FileInput>& files, std::vector<BatchResult>& out) const;
   // Create 1..kMaxIngestBatch distinct files in one parent. Bad inputs (including duplicate names)
   // leave out unchanged and send no mutation. Existing names return ALREADY_EXISTS per item.
   // Requests commit independently, even on one shard. After dispatch, out has one slot per input in
   // input order. A call error does not roll back other requests. OK can still include item errors.
-  // Use a fresh out per call. Verify OUTCOME_UNKNOWN with ReadFiles or PReadMany before retrying missing names.
+  // Use a fresh out per call. Verify OUTCOME_UNKNOWN with PRead or MultiPRead before retrying missing names.
   // Local regular files use their basenames. Keep paths and contents stable until return.
   // A missing path, symlink or non-regular file fails preflight. Later I/O errors are per item.
   Status IngestFiles(DirectoryRef parent, const std::vector<std::string>& paths, std::vector<BatchResult>& out,

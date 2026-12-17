@@ -45,7 +45,7 @@ class GroupPolicy {
     }
     // The queue contains validated frames. Count requested lengths, not
     // encoded descriptor sizes or the number of files that happen to exist.
-    if (next.batch.empty() || next.batch.size() > kMaxBatch) return false;
+    if (next.batch.empty() || next.batch.size() > BatchLimit(next.op)) return false;
     for (const auto& item : next.batch) {
       uint64_t offset;
       uint32_t length;

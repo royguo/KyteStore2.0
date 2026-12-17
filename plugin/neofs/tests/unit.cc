@@ -942,13 +942,13 @@ static void QueuedLookups() {
   first.request = {Op::Lookup};
   second.request = {Op::Lookup, kRoot, "file"};
   third.request = {Op::Lookup, kRoot, "absent"};
-  first.request.batch.assign(Directory::kMaxReadItems - 1, {"file"});
+  first.request.batch.assign(Directory::kMaxLookupItems - 1, {"file"});
   std::array<Job*, 3> jobs{&first, &second, &third};
   std::deque<Job*> queue(jobs.begin(), jobs.end());
   CHECK(GroupPolicy(0).Count(queue) == 2 && CompatiblePrefix(jobs) == 2);
   uint32_t mutations = 0;
   OK(ApplyGroup(db, std::span(jobs).first(2), mutations));
-  CHECK(!mutations && first.reply.results.size() == Directory::kMaxReadItems - 1);
+  CHECK(!mutations && first.reply.results.size() == Directory::kMaxLookupItems - 1);
   CHECK(second.reply.entries.at(0).size == 5);
   first.request.batch.resize(kMaxLookupRpcItems, {"file"});
   CHECK(GroupPolicy(0).Count(queue) == 1 && CompatiblePrefix(jobs) == 1);

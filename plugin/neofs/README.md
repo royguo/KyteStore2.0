@@ -103,7 +103,7 @@ neofs::Status Start(neofs::Sdk& sdk) {
 }
 ```
 
-In a shared process, omit the process call and set only `Options::resources`. Opening an SDK never changes the host limits. Its CPU setting sizes managed concurrency. Application threads, returned vectors and other SDK instances remain under host control. The SDK requires at least 64 MiB of managed budget. Foreground calls share half of it through [weighted admission](src/components/admission.h). Ordinary calls reserve 1 MiB plus 1 KiB per batch item. `ReadFiles` adds 4 KiB per requested file and `PReadMany` adds the sum of requested lengths, including duplicates. Ingest reserves 768 bytes per file plus file information for local paths. Each participating thread reserves 1 MiB for callback scratch, framing and results, plus the largest actual payload in this window. Shared helpers only consume a reservation when they participate. If extra helpers would exceed the budget, the caller continues with less parallelism. These are admission charges. They do not include caller-owned memory or enforce a process-wide RSS limit. The caller owns its input buffers. At most 16–32 calls can run at once, depending on CPU capacity. Local admission returns `BUSY` before dispatch and leaves the output unchanged. Reduce outstanding calls or window size when this happens.
+In a shared process, omit the process call and set only `Options::resources`. Opening an SDK never changes the host limits. Its CPU setting sizes managed concurrency. Application threads, returned vectors and other SDK instances remain under host control. The SDK requires at least 64 MiB of managed budget. Foreground calls share half of it through [weighted admission](src/components/admission.h). Ordinary calls reserve 1 MiB plus 1 KiB per batch item. A whole-file `PRead` window adds 4 KiB per requested file and `MultiPRead` adds the sum of requested lengths, including duplicates. Ingest reserves 768 bytes per file plus file information for local paths. Each participating thread reserves 1 MiB for callback scratch, framing and results, plus the largest actual payload in this window. Shared helpers only consume a reservation when they participate. If extra helpers would exceed the budget, the caller continues with less parallelism. These are admission charges. They do not include caller-owned memory or enforce a process-wide RSS limit. Synchronous calls borrow the inputs until return. Asynchronous reads retain copies under a separate queue budget. At most 16–32 calls can run at once, depending on CPU capacity. Local admission returns `BUSY` before dispatch and leaves the output unchanged. Reduce outstanding calls or window size when this happens.
 
 Linux enforces the explicit memory limit with both soft and hard `RLIMIT_AS`. On glibc, explicit process memory limits also cap arena count to reduce unused virtual reservations. A memory-limited MetaServer restricts default worker stacks to 2 MiB. The SDK leaves host thread stack sizes unchanged. The address-space ceiling includes mappings and stacks. It can reject allocations long before RSS reaches the limit. Raising the hard limit generally requires restarting under a different parent. A cap too close to the actual footprint can cause allocation failures or process termination. CPU affinity constrains all subsequently created threads to the selected logical CPUs. External affinity changes remain possible. Use cgroups for resident memory accounting and scheduling quotas. Use separate processes to enforce independent OS limits on SDK instances.
 
@@ -124,7 +124,7 @@ neofs::Status CreateSample(neofs::Sdk& sdk) {
 
 ### Paths and directory handles
 
-Use `sdk.Stat("/train/part-00", info)` to read the type, size and identity of one entry. When you need the contents, call `ReadFile`, `ReadFiles` or `OpenFile` directly. The SDK passes the final name to that operation without a preliminary file lookup.
+Use `sdk.Stat("/train/part-00", info)` to read the type, size and identity of one entry. When you need the contents, call `ReadFile`, `PRead` or `OpenFile` directly. The SDK passes the final name to that operation without a preliminary file lookup.
 
 Paths start at the filesystem root `/` and can contain up to 4,096 bytes including separators. Each component is 1–255 bytes. Empty components, NUL, `.`, `..` and a trailing slash outside the root are invalid. The SDK preserves the original bytes. A non-directory ancestor returns `INVALID_ARGUMENT`, a missing ancestor returns `NOT_FOUND`. A multi-component walk has no snapshot across requests.
 
@@ -162,13 +162,15 @@ The installed [SDK](include/neofs/sdk.h) and [value types](include/neofs/types.h
 | `Mkdir`, `CreateFile` | Exclusive creation by path or by a directory and one name. |
 | `ReadFile`, `WriteFile` | Whole-file binary IO up to `kMaxFileBytes` (4 KiB). A write replaces the complete value. A larger read returns `REQUEST_TOO_LARGE`. |
 | `PRead`, `PWrite`, `Append`, `Truncate` | Sparse, 64-bit file offsets. Use successive requests of up to 256 KiB for large files. |
-| `PReadMany` | 1–4,096 named ranges for one parent, up to 256 KiB per range and 16 MiB per call. Results preserve input order. |
+| `PRead(parent, names, out)` | Complete files up to 4 KiB each. Individual larger files return `REQUEST_TOO_LARGE`. |
+| `ReadFileAsync`, `PReadAsync`, `MultiPReadAsync` | Submit the corresponding read and receive a future that owns the result. |
+| `MultiPRead` | 1–4,096 named ranges for one parent, up to 256 KiB per range and 16 MiB per call. Results preserve input order. |
 | `OpenFile`, `RenewFile`, `CloseFile` | A leased token keeps the inode accessible after unlink or replacement. |
 | `Unlink`, `Rmdir` | Unlink removes a regular file. Rmdir rejects a nonempty directory with `BUSY`. |
 | `Rename` | Atomic per name pair, including across shards. Default is exclusive. `RenameMode::kReplace` can replace a file or an empty ordinary directory of matching type. |
 | `RenameMany` | 1–65,536 name pairs with common source and destination parents. Atomic per pair. Check results in input order. |
 | `ListFiles`, `ListShard` | Direct children only. Request 1–512 entries. Start with an empty cursor, then pass back the last successful binary cursor. Empty `next` ends the walk. A failure preserves the caller's previous output. |
-| `StatMany`, `ReadFiles` | 1–4,096 names for one parent. Repeated names share one result. No snapshot across RPCs. |
+| `StatMany` | 1–4,096 names for one parent. Repeated names share one result. No snapshot across RPCs. |
 | `GetFilesystemInfo` | Cached identity, format version and immutable geometry. No network access. |
 | `GetDirectoryShards` | Compute physical shard IDs in listing order locally after resolving the directory. |
 | `GetClientStats` | Local total Peer attempts, read and create subsets, duplicate read names, admission rejections and effective queue limits. |
@@ -256,7 +258,7 @@ The directory's home shard keeps its [parent inode](src/index/parents.h) in memo
 
 ### Batches
 
-`StatMany` and `ReadFiles` accept up to 4,096 names under one parent. The directory argument can be an absolute path or a handle. `StatMany` defaults to `ReadOrder::kDirectoryHash` for page reuse across large random windows. Pass `ReadOrder::kInput` to retain the original request packing. `ReadFiles` defaults to input order and can use hash order for files from the same `IngestFiles` window.
+`StatMany` and `PRead` accept up to 4,096 names under one parent. The directory argument can be an absolute path or a handle. `StatMany` defaults to `ReadOrder::kDirectoryHash` for page reuse across large random windows. Pass `ReadOrder::kInput` to retain the original request packing. `PRead` defaults to input order and can use hash order for files from the same `IngestFiles` window.
 
 ```cpp
 std::vector<neofs::StatResult> entries;
@@ -265,19 +267,19 @@ auto status = sdk.StatMany("/train", names, entries);
 
 The SDK resolves a path once per batch and validates the complete input before dispatching its items. The [batch planner](src/components/batch_plan.h) partitions distinct names by owner, sorts only the positions of groups spanning multiple requests when requested, and schedules one slice per owner before the next slice for any owner. Results and per-item errors keep their original positions. Repeated names share a lookup and receive independent copies. Separate requests may observe different commits.
 
-A moved file may keep its attributes on a different shard. After the name requests finish, [the SDK](src/client/lookup.h) groups all such files by inode owner across the entire `StatMany` window. Each owner receives bounded requests in parallel. A failed frame marks its own items as failed. Check individual statuses even if another frame failed. A point `Stat` and a batch both decode inline bytes in place on the NM and read no external file contents.
+A moved file may keep its attributes on a different shard. After the name requests finish, [the SDK](src/client/lookup.h) groups all such files by inode owner across the entire `StatMany`, whole-file `PRead` or `MultiPRead` window. Three directory shards pointing to one other inode owner can therefore require just four requests. Each owner receives bounded requests in parallel. A failed frame marks its own items as failed. Check individual statuses even if another frame failed. A point `Stat` and a `StatMany` batch both decode inline bytes in place on the NM and read no external file contents.
 
 Set `Options::max_lookups_per_rpc` before `Sdk::Open` to limit metadata lookups per owner to 1–256 names or inode IDs. The default is 256. Try 64 or 128 if point lookup latency rises under concurrent batch traffic. A lookup larger than 128 items runs alone in the owner queue.
 
-Set `Options::max_reads_per_rpc` before `Sdk::Open` to send 1–256 whole files per owner request. The default of 128 bounds each reply to 512 KiB of file contents plus framing. Try 256 for larger batches spanning several imports. A window of 256 consecutive 4 KiB files also contains record headers, so it can require two physical reads under the 1 MiB gather limit. For mixed workloads compare point latency as well as throughput. Upgrade owners first or set both SDK limits to 64 while older owners are serving.
+Set `Options::max_reads_per_rpc` before `Sdk::Open` to send 1–256 whole files or ranges per owner request. The default of 128 bounds each whole-file reply to 512 KiB of file contents plus framing. A range request also has a separate 1 MiB limit on the sum of requested lengths. Try 256 for larger batches spanning several imports. A window of 256 consecutive 4 KiB files also contains record headers, so it can require two physical reads under the 1 MiB gather limit. For mixed workloads compare point latency as well as throughput. Upgrade owners first or set both SDK limits to 64 while older owners are serving.
 
-When names are available together, use `ReadFiles` to reduce network requests. Each `ReadFile` sends its own request after resolving the parent. Reuse an `OpenDir` handle across threads to avoid repeated path walks. The [owner queue](src/server/group.h) can combine up to 16 adjacent requests from either interface for the same parent, even across clients. It never waits for more reads and stops at a mutation, a different parent or an incompatible operation. Each caller receives a separate reply. Set `--read-group-items=1` to disable grouping across whole-file requests. The physical gather stays bounded by `--read-window`.
+When names are available together, pass them to `PRead` in one window. Concurrent `ReadFile` and positioned `PRead` calls on one SDK can also share requests automatically. Reuse an `OpenDir` handle across threads to avoid repeated path walks. The [owner queue](src/server/group.h) can combine up to 16 adjacent requests from either interface for the same parent, even across clients. It never waits for more reads and stops at a mutation, a different parent or an incompatible operation. Each caller receives a separate reply. Set `--read-group-items=1` to disable grouping across whole-file requests. The physical gather stays bounded by `--read-window`.
 
 `CreateFiles`, `WriteFiles` and `UnlinkMany` accept up to 64 items and execute in input order on each owner. Two exclusive creates of one name can return success followed by `ALREADY_EXISTS`. A conflicting item leaves independent successes intact.
 
 The [worker pool](src/components/fanout.cc) grows lazily and borrows only idle helpers. Every caller participates and joins all its tasks. With `Options::batch_parallelism = 0` the SDK automatically chooses up to eight lanes based on available CPUs and the memory budget. Use 1 for serial dispatch or request up to 16, subject to the same budgets. The Peer pool covers all admitted callers plus shared helpers. The periodic route refresh interval is approximately 1.5 seconds. The local snapshot expires after three seconds and misses can request an earlier refresh.
 
-`ReadFiles` returns the inode, name, size and contents for each successful file. A directory yields an individual `INVALID_ARGUMENT`. One wire response holds at most 256 × 4096 data bytes plus headers. A complete 4,096-file result can hold 16 MiB of data plus names and object storage. Both lookup and read batches deduplicate directory ranges. ReadFiles then gathers the missing file contents by Blob and physical offset. Mutations use one private copy per touched page, apply input items in order and split the changed ranges once. If a single RPC fails admission for lack of space, that request has changed no page or inode counter. Other requests in the same SDK call can still succeed. A whole-file read larger than 4 KiB returns an individual `REQUEST_TOO_LARGE`.
+`PRead` returns the inode, name, size and contents for each successful file. A directory yields an individual `INVALID_ARGUMENT`. One wire response holds at most 256 × 4096 data bytes plus headers. A complete 4,096-file result can hold 16 MiB of data plus names and object storage. Both lookup and read batches deduplicate directory ranges. The owner then gathers missing file contents by Blob and physical offset. Mutations use one private copy per touched page, apply input items in order and split the changed ranges once. If a single RPC fails admission for lack of space, that request has changed no page or inode counter. Other requests in the same SDK call can still succeed. A whole-file read larger than 4 KiB returns an individual `REQUEST_TOO_LARGE`.
 
 The [rename planner](src/client/rename.h) validates all names and both parents before sending any request. A `RenameMany` call accepts up to `kMaxRenameBatch` pairs (65,536). The SDK reserves 1 MiB plus 384 bytes per pair, or 25 MiB at the limit. The caller owns the input strings and the returned results. Requests to one owner carry up to 64 pairs.
 
@@ -290,15 +292,53 @@ A batch has independent outcomes across shards. A transport failure can leave su
 
 ### Reading multiple ranges
 
-Use `PReadMany` for shuffled training samples and sequential windows. Each result has its own status, inode, full file size and binary data. At EOF a successful read can be short or empty. Directories return `INVALID_ARGUMENT` and missing files return `NOT_FOUND`. Check the call status and the individual results.
+Use `MultiPRead` for shuffled training samples and sequential windows. Each result has its own status, inode, full file size and binary data. At EOF a successful read can be short or empty. Directories return `INVALID_ARGUMENT` and missing files return `NOT_FOUND`. Check the call status and the individual results.
 
 ```cpp
 std::vector<neofs::BatchResult> spans;
-auto status = sdk.PReadMany(parent, {{"part-00", 128, 4096}, {"part-01", 0, 8192},
+auto status = sdk.MultiPRead(parent, {{"part-00", 128, 4096}, {"part-01", 0, 8192},
                                      {"part-00", 128, 4096}}, spans);
 ```
 
-The [SDK](src/client/ranges.h) combines identical name, offset and length triples. It sends up to 64 ranges and 1 MiB of requested data per RPC. It groups reads of moved files by the original inode owner. A single window may observe different versions across RPCs. Use a leased file handle with `PRead` when a range must follow an opened inode across unlink or replacement.
+The [SDK](src/client/ranges.h) combines identical name, offset and length triples. It sends up to `max_reads_per_rpc` ranges and 1 MiB of requested data per RPC. It groups reads of moved files by the original inode owner. A single window may observe different versions across RPCs. Use a leased file handle with `PRead` when a range must follow an opened inode across unlink or replacement.
+
+### Asynchronous data reads
+
+Use the [WEKA native client](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes) as a reference for the POSIX file model. NeoFS exposes a C++ API. Positioned reads use a byte offset and return a short result at EOF. Whole-file windows, multi-file ranges and futures are NeoFS extensions.
+
+```cpp
+// images is a DirectoryHandle returned by OpenDir.
+auto sample = sdk.ReadFileAsync(images, "label");
+auto header = sdk.PReadAsync(images, "part-00", 0, 4096);
+auto files = sdk.PReadAsync(images, {"a", "b"}, neofs::ReadOrder::kDirectoryHash);
+auto slices = sdk.MultiPReadAsync(images, {{"part-00", 4096, 8192}, {"part-01", 0, 4096}});
+
+// Submit independent requests first. Inspect both the call and every item.
+auto label = sample.get();
+auto prefix = header.get();
+auto small = files.get();
+auto parts = slices.get();
+for (const auto& row : parts.rows) {
+  if (row.status.ok()) {
+    // row.data contains the requested bytes. row.entry.size is the full file size.
+  }
+}
+```
+
+Single reads return `std::future<ReadResult>` with `status` and `data`. Batch reads return `std::future<ReadBatchResult>` with `status` and `rows`. An invalid request, an unopened SDK or a full queue can return an already completed error. If dispatch fails, check successful rows before retrying the failed items. Inputs can be released after submission. Destroying the SDK drains admitted work. Results can outlive the SDK. Dropping a future does not cancel the operation.
+
+An isolated synchronous name read runs on its caller. The [SDK read queue](src/client/read_queue.cc) groups overlapping name reads that have the same parent, operation and scheduling key. A group shares a path walk, if needed, then uses the same planner as an explicit batch. Only pending jobs can join and there is no timer. A new group resolves paths again so it can observe replaced directories. A `FileHandle` read retains its token and goes directly to its inode owner. Keep the lease valid through completion. Wait for a dependent read before closing its handle or issuing a conflicting write. Requests can finish in any order.
+
+| SDK option | Default | Effect |
+| --- | --- | --- |
+| `async_read_depth` | 256 | 1–4,096 queued and running submissions, including overlapping synchronous point reads. Explicit windows consume one submission each. |
+| `async_read_workers` | 0 | Automatically use up to two lazily started workers. Explicit 1–16 is capped by effective batch parallelism. Each worker uses the existing synchronous Peer RPC. |
+
+The queue also caps estimated input memory at one eighth of the foreground budget. Saturation returns `BUSY`. Drain existing requests before retrying. Consume completed futures promptly because the application owns their results. The ordinary per-operation limits still apply during execution.
+
+On a multi-shard filesystem, the [scheduler](src/components/batch_queue.h) keeps the last available worker free for a different scheduling key when at least two workers are running. A directory handle or a name under the root lets the SDK compute the target shard locally. Unresolved paths and explicit windows spanning several shards share a separate key. An operation can still wait on a failed inode owner after a redirect. One worker provides no isolation. Use handles and independent requests for unrelated shards when progress during an outage matters.
+
+Inspect `GetClientStats().grouped_reads`, `read_groups` and `queue_rejected` to distinguish SDK aggregation from owner-side grouping. `peer_rpcs` counts actual calls, including path walks, redirects and retries.
 
 ### Ingesting files
 
@@ -359,7 +399,7 @@ A 4 KiB file fits a merged request and uses one Data Blob record at the default 
 
 For throughput, start with 1,024–4,096 file names per call. For example, 1,024 files of 4 KiB on one owner fit in four full requests. Each additional owner can have a partial final request. Reduce the byte budget if callers compete for memory or other clients need shorter queue waits. A lower file-count limit helps bound work for cold, scattered directory edits. Measure `create_rpcs`, data and metadata Syncs and latency with the [benchmark](bench/README.md).
 
-The [planner](src/client/batch.h) rejects duplicates before dispatch and sorts each owner's inputs by directory hash and full name. It separates large files before packing small files so a large input cannot fragment a run of small ones. The client builds one outgoing frame directly and removes a failed item before sending. The owner borrows file bytes from the Peer frame until staging copies the live data. It checks each name and stages the directory, inode and data addresses together. Inline files need no Data Blob append. Non-inline files share a packed Data Blob append when the active segment has room. The owner syncs data before publishing metadata. The 4 KiB whole-file limit still applies to `CreateFiles`, `ReadFiles` and `WriteFiles`.
+The [planner](src/client/batch.h) rejects duplicates before dispatch and sorts each owner's inputs by directory hash and full name. It separates large files before packing small files so a large input cannot fragment a run of small ones. The client builds one outgoing frame directly and removes a failed item before sending. The owner borrows file bytes from the Peer frame until staging copies the live data. It checks each name and stages the directory, inode and data addresses together. Inline files need no Data Blob append. Non-inline files share a packed Data Blob append when the active segment has room. The owner syncs data before publishing metadata. The 4 KiB whole-file limit still applies to `CreateFiles`, `PRead` and `WriteFiles`.
 
 Files above the smaller of the RPC merge file size limit and the call's byte budget use individual uploads. A frame carries up to 1 MiB, capped by the request budget rounded down to a multiple of 256 KiB. Test segments below 1 MiB use 256 KiB frames. Only the final frame may have a shorter last range.
 
@@ -373,7 +413,7 @@ Pass a fresh result vector. Validation and local admission failures leave it unc
 | --- | --- |
 | Fresh result vector is still empty | No dispatch. Fix the input or reduce concurrency on local `BUSY`. |
 | Item is `OK` | Keep its inode and skip it when resuming. |
-| Item is `OUTCOME_UNKNOWN` or the client exited before saving results | Check the original parent and verify contents with `ReadFiles` or `PReadMany` for larger files. An interrupted Sync can leave all or none of a request's successful creates visible. |
+| Item is `OUTCOME_UNKNOWN` or the client exited before saving results | Check the original parent and verify contents with `PRead` or `MultiPRead` for larger files. An interrupted Sync can leave all or none of a request's successful creates visible. |
 | Item is `ALREADY_EXISTS` | Verify the existing file against the expected contents and identity. Report conflicts. |
 | Confirmed missing file | Resubmit only the missing files after the owner recovers. A failed read or an unavailable parent cannot confirm absence. |
 
@@ -406,7 +446,7 @@ Blob provides the storage CRC for the superblock, metadata and file contents. Ne
 
 Files up to `--inlined-filesize-upper-limit` at creation live in their inode page. A larger file uses independent immutable [Data Blob records](src/storage/data.cc). Each record has a 24-byte header with format magic, inode, logical block and byte length. The 4 KiB block granularity bounds a partial overwrite to at most two boundary reads. A full-block replacement needs no old data read. The [file code](src/index/files.cc) removes truncated mappings synchronously. Very large deletes or truncates require memory and time proportional to the number of removed extents. The prototype has no asynchronous truncate queue.
 
-A [range gather](src/index/ranges.cc) shares the same FIFO and handle checks as a single read. The NM combines up to 16 adjacent queued requests of the same kind within 1 MiB of requested bytes. Multiple `PReadMany` frames can share lookups for up to 128 ranges. Each caller still receives a separate reply. A writer, a different directory or a change of addressing mode ends the group. Each point lookup decodes only selected rows of a compact page. Long scans reuse whole decoded extent leaves. The [reader](src/storage/content.cc) merges adjacent physical ranges, checks the Blob status and returned length and delivers matching slices directly to each result. Reads of at least 64 KiB reuse existing hits without admitting the scanned contents into the cache. A gather can pin multiple Blob readers. The owner retains at most `segments` idle read handles in LRU order between gathers. The SDK retains no physical locations.
+A [range gather](src/index/ranges.cc) shares the same FIFO and handle checks as a single read. The NM combines up to 16 adjacent queued requests of the same kind within 1 MiB of requested bytes. Multiple `MultiPRead` frames can share lookups for up to 256 ranges. Each caller still receives a separate reply. A writer, a different directory or a change of addressing mode ends the group. Each point lookup decodes only selected rows of a compact page. Long scans reuse whole decoded extent leaves. The [reader](src/storage/content.cc) merges adjacent physical ranges, checks the Blob status and returned length and delivers matching slices directly to each result. Reads of at least 64 KiB reuse existing hits without admitting the scanned contents into the cache. A gather can pin multiple Blob readers. The owner retains at most `segments` idle read handles in LRU order between gathers. The SDK retains no physical locations.
 
 ### Memory accounting
 

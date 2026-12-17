@@ -3,6 +3,12 @@
 #include "client/batch.h"
 
 namespace neofs::client {
+inline bool ValidRangeReply(const BatchResult& item, uint64_t offset, uint32_t length) {
+  const auto size = item.entry.size;
+  const auto expected = offset >= size ? 0 : std::min<uint64_t>(length, size - offset);
+  return item.entry.inode && !item.entry.directory && item.data.size() == expected;
+}
+
 // The namespace owner has resolved these regular files to stable IDs. Validate
 // every attribute before replacing a single slot with an inode owner's reply.
 inline Status FetchInodes(Op op, std::span<const size_t> slots, auto entry, auto range, auto send, Reply& reply) {
@@ -19,9 +25,16 @@ inline Status FetchInodes(Op op, std::span<const size_t> slots, auto entry, auto
   if (reply.results.size() != slots.size()) return Error(KYTESTORE_PROTOCOL_ERROR);
   for (size_t i = 0; i < slots.size(); ++i) {
     const auto& item = reply.results[i];
-    if (item.status.ok() &&
-        (item.entry.inode != entry(slots[i]).inode || item.entry.directory || (op == Op::Lookup && !item.data.empty())))
+    if (!item.status.ok()) continue;
+    if (item.entry.inode != entry(slots[i]).inode || item.entry.directory || (op == Op::Lookup && !item.data.empty()) ||
+        (op == Op::Read && item.entry.size != item.data.size()))
       return Error(KYTESTORE_PROTOCOL_ERROR);
+    if (op == Op::ReadRanges) {
+      uint64_t offset;
+      uint32_t length;
+      if (!DecodeRangeSpec(direct.batch[i].data, offset, length) || !ValidRangeReply(item, offset, length))
+        return Error(KYTESTORE_PROTOCOL_ERROR);
+    }
   }
   return {};
 }
@@ -29,8 +42,9 @@ inline Status FetchInodes(Op op, std::span<const size_t> slots, auto entry, auto
 // All name RPCs have drained. Gather moved files across the entire unique-name
 // window, including partial successes. A failed owner must never leave a zero-size
 // placeholder looking successful. Copy duplicate results only after this pass.
-inline Status CompleteLookups(Dispatcher& workers, std::span<const Plan::Part> groups, size_t limit,
-                              std::span<BatchResult> rows, auto send) {
+inline Status CompleteReads(Op op, Dispatcher& workers, std::span<const Plan::Part> groups, size_t limit,
+                            std::span<BatchResult> rows, auto send, std::span<const RangeInput> ranges = {}) {
+  if (op == Op::ReadRanges && ranges.size() != rows.size()) return Error(KYTESTORE_INVALID_ARGUMENT);
   Plan owners;
   bool foreign = false;
   for (const auto& group : groups) {
@@ -46,21 +60,25 @@ inline Status CompleteLookups(Dispatcher& workers, std::span<const Plan::Part> g
   if (!foreign) return {};
   // Inode table keys are ordered by number. Keep adjacent rows in one frame when possible.
   owners.SortSplitGroups(limit, [&](size_t a, size_t b) { return rows[a].entry.inode < rows[b].entry.inode; });
-  const auto parts = owners.Split(limit);
+  const bool positioned = op == Op::ReadRanges;
+  const auto parts = positioned ? owners.Split(limit, kRangeReplyBytes, [&](size_t i) { return ranges[i].length; })
+                                : owners.Split(limit);
   return workers.Run(parts, [&](const Plan::Part& part) {
     Reply reply;
     auto s = FetchInodes(
-        Op::Lookup, part.indices, [&](size_t i) -> const Entry& { return rows[i].entry; },
-        [](size_t) { return std::string{}; }, [&](const Request& req, Reply& out) { return send(part.key, req, out); },
-        reply);
+        op, part.indices, [&](size_t i) -> const Entry& { return rows[i].entry; },
+        [&](size_t i) { return positioned ? RangeSpec(ranges[i].offset, ranges[i].length) : std::string{}; },
+        [&](const Request& req, Reply& out) { return send(part.key, req, out); }, reply);
     for (size_t i = 0; i < part.indices.size(); ++i) {
       auto& target = rows[part.indices[i]];
       if (!s.ok())
         target = {s, {}, {}};
       else if (!reply.results[i].status.ok())
         target = std::move(reply.results[i]);
-      else
+      else {
         target.entry.size = reply.results[i].entry.size;
+        target.data = std::move(reply.results[i].data);
+      }
     }
     return s;
   });

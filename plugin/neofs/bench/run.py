@@ -181,9 +181,9 @@ def parse_args(argv=None):
                         help="append or ingest from callbacks (ingest) or local files (ingest-local), then reopen and verify")
     parser.add_argument("--scale", choices=("input", "hash", "ingest"), help="single-directory ingest and external ID verification")
     parser.add_argument("--read-order", choices=("input", "hash"), default="input",
-                        help="group shuffled StatMany and ReadFiles requests or scale verification reads")
+                        help="group shuffled StatMany and whole-file PRead requests or scale verification reads")
     parser.add_argument("--read-rpc-items", type=int,
-                        help="maximum files per ReadFiles RPC with --scale or --read-batch, 1..256")
+                        help="maximum files per whole-file PRead RPC with --scale or --read-batch, 1..256")
     parser.add_argument("--lookup-rpc-items", type=int,
                         help="maximum names in one owner-local StatMany request with --read-batch, 1..256")
     parser.add_argument("--stripes", type=int, help="directory width for --scale, defaults to all formatted shards")

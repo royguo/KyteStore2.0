@@ -95,12 +95,22 @@ void Workload::Paths(const std::string& prefix) {
     Verify(s.ReadFile(paths[i], data), "read by path");
     Require(data == value_, "path contents");
   });
+  Phase("ReadFileAsync.path", n, [&](Sdk& s, size_t i) {
+    auto result = s.ReadFileAsync(paths[i]).get();
+    Verify(result.status, "async read by path");
+    Require(result.data == value_, "async path contents");
+  });
   Phase("WriteFile.path", n, [&](Sdk& s, size_t i) { Verify(s.WriteFile(paths[i], replacement_), "write by path"); });
   Phase("PWrite.path", n, [&](Sdk& s, size_t i) { Verify(s.PWrite(paths[i], 0, value_), "positioned write"); });
   Phase("PRead.path", n, [&](Sdk& s, size_t i) {
     std::string data;
     Verify(s.PRead(paths[i], 0, value_.size(), data), "positioned read");
     Require(data == value_, "positioned contents");
+  });
+  Phase("PReadAsync.path", n, [&](Sdk& s, size_t i) {
+    auto result = s.PReadAsync(paths[i], 0, value_.size()).get();
+    Verify(result.status, "async read by path");
+    Require(result.data == value_, "async path contents");
   });
   Phase("Append.path", n, [&](Sdk& s, size_t i) {
     uint64_t offset;
@@ -203,6 +213,11 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     std::string data;
     Verify(s.PRead(handles[i], 0, value_.size() + 1, data), "handle read");
     Require(data == expected, "truncated bytes");
+  });
+  Phase("PReadAsync.handle", count_ * passes_, [&](Sdk& s, size_t i) {
+    auto read = s.PReadAsync(handles[i], 0, value_.size() + 1).get();
+    Verify(read.status, "async handle read");
+    Require(read.data == expected, "async handle bytes");
   });
   Phase("PWrite.handle", count_,
         [&](Sdk& s, size_t i) { Verify(s.PWrite(handles[i], 0, replacement_), "handle overwrite"); });
@@ -351,22 +366,61 @@ void Workload::Batches(DirectoryHandle dir) {
       },
       passes_);
   phase(
-      "ReadFiles",
+      "PRead.files",
       [&](Sdk& s, const Input& g, auto& out) {
-        auto status = s.ReadFiles(dir, g.names, out);
+        auto status = s.PRead(dir, g.names, out);
         if (status.ok()) verify(out, g, value_);
         return status;
+      },
+      passes_);
+  // Match the explicit read window with independent submissions. All futures must
+  // be outstanding before waiting on the first, including with a single caller.
+  auto points = [&](const char* label, bool ranged, const std::string& expected) {
+    Phase(
+        label, n * passes_,
+        [&](Sdk& s, size_t i) {
+          const auto& group = groups[i % n];
+          std::vector<std::future<ReadResult>> pending;
+          pending.reserve(group.names.size());
+          for (const auto& name : group.names)
+            pending.push_back(ranged ? s.PReadAsync(dir, name, 0, expected.size()) : s.ReadFileAsync(dir, name));
+          for (auto& future : pending) {
+            auto result = future.get();
+            Verify(result.status, label);
+            Require(result.data == expected, "async point data");
+          }
+        },
+        batch_);
+  };
+  points("ReadFileAsync", false, value_);
+  phase(
+      "PReadAsync.files",
+      [&](Sdk& s, const Input& g, auto& out) {
+        auto result = s.PReadAsync(dir, g.names).get();
+        out = std::move(result.rows);
+        if (result.status.ok()) verify(out, g, value_);
+        return result.status;
       },
       passes_);
   for (auto& group : groups)
     for (auto& file : group.files) file.data = replacement_;
   phase("WriteFiles", [&](Sdk& s, const Input& g, auto& out) { return s.WriteFiles(dir, g.files, out); });
   phase(
-      "PReadMany",
+      "MultiPRead",
       [&](Sdk& s, const Input& g, auto& out) {
-        auto status = s.PReadMany(dir, g.ranges, out);
+        auto status = s.MultiPRead(dir, g.ranges, out);
         if (status.ok()) verify(out, g, replacement_);
         return status;
+      },
+      passes_);
+  points("PReadAsync.name", true, replacement_);
+  phase(
+      "MultiPReadAsync",
+      [&](Sdk& s, const Input& g, auto& out) {
+        auto result = s.MultiPReadAsync(dir, g.ranges).get();
+        out = std::move(result.rows);
+        if (result.status.ok()) verify(out, g, replacement_);
+        return result.status;
       },
       passes_);
   phase("RenameMany", [&](Sdk& s, const Input& g, auto& out) { return s.RenameMany(dir, dir, g.moves, out); });
@@ -390,7 +444,7 @@ void Workload::Batches(DirectoryHandle dir) {
     auto& setup = *clients_.front();
     for (auto& g : groups) {
       std::vector<BatchResult> rows;
-      Verify(setup.ReadFiles(dir, g.names, rows), "ingest verification");
+      Verify(setup.PRead(dir, g.names, rows), "ingest verification");
       verify(rows, g, expected);
       auto status = setup.UnlinkMany(dir, g.names, rows);
       CheckBatch(status, rows, batch_, "cleanup");

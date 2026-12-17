@@ -10,7 +10,7 @@ Status FileSystem::RangeBatch(std::span<const Request* const> batches, Reply& ou
   size_t count = 0;
   for (auto* r : batches) {
     if (r->op != Op::ReadRanges || r->direct != batches.front()->direct || r->parent != batches.front()->parent ||
-        (count += r->batch.size()) > Directory::kMaxReadItems)
+        (count += r->batch.size()) > Directory::kMaxRangeItems)
       return Error(KYTESTORE_INVALID_ARGUMENT);
     auto s = Validate(*r, config_.shard, config_.options.shard_count);
     if (!s.ok()) return s;

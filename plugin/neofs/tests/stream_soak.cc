@@ -33,7 +33,9 @@ void Verify(Sdk& sdk, const std::string& name, unsigned id, uint64_t size, FileH
   std::string out;
   for (uint64_t p = 0; p <= size; p += kMaxRangeBytes) {
     if (handle) {
-      OK(sdk.PRead(*handle, p, kMaxRangeBytes, out));
+      auto read = sdk.PReadAsync(*handle, p, kMaxRangeBytes).get();
+      OK(read.status);
+      out = std::move(read.data);
     } else {
       OK(sdk.PRead("/", name, p, kMaxRangeBytes, out));
     }
@@ -132,8 +134,9 @@ void Mixed(Sdk& sdk, unsigned rounds) {
       for (unsigned i = 0; i < 31; ++i) input.push_back({kAnchor, rng() % kSize, 4096});
       input.push_back(input.front());
       input.push_back({kOrphan, 0, 4096});
-      std::vector<BatchResult> out;
-      OK(sdk.PReadMany("/", input, out));
+      auto read = sdk.MultiPReadAsync("/", input).get();
+      OK(read.status);
+      const auto& out = read.rows;
       CHECK(out.size() == input.size() && out.back().status.code == KYTESTORE_NOT_FOUND);
       for (unsigned i = 0; i < 32; ++i) {
         OK(out[i].status);

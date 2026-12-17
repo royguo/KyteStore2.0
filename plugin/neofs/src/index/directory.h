@@ -19,9 +19,11 @@ class Directory {
   // The service verifies both remote anchors before enqueueing a request.
   void Attach(const Request& r) { parents_.Attach(r.parent, r.destination); }
   // Only whole-file reads have a tunable group size. Lookup and range gathers keep their own bounds.
-  static constexpr size_t kMaxReadItems = 2 * kMaxBatch;
+  static constexpr size_t kMaxLookupItems = 2 * kMaxBatch;
+  static constexpr size_t kMaxRangeItems = kMaxReadRpcItems;
   static constexpr size_t GroupLimit(Op op, uint32_t read_group_items) {
-    return op == Op::Read ? read_group_items : kMaxReadItems;
+    if (op == Op::ReadRanges || op == Op::PRead) return kMaxRangeItems;
+    return op == Op::Read ? read_group_items : kMaxLookupItems;
   }
   Status ReadGroup(std::span<const Request* const> requests, Reply& reply);
   Status Commit(uint32_t mutations) { return journal_.Commit(mutations); }

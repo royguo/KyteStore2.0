@@ -154,7 +154,7 @@ void Workload::Round(uint32_t round) {
         if (batch_ > 1) {
           std::vector<BatchResult> out;
           i %= groups;
-          Verify(client.ReadFiles(dir, names[i], out), "ReadFiles");
+          Verify(client.PRead(dir, names[i], out), "PRead.files");
           Require(out.size() == batch_, "read count");
           for (size_t j = 0; j < batch_; ++j) {
             Verify(out[j].status, "read result");
@@ -185,8 +185,8 @@ void Workload::Round(uint32_t round) {
             [&](Sdk& client, size_t i) {
               i %= windows.size();
               std::vector<BatchResult> out;
-              auto status = data ? client.ReadFiles(dir, windows[i], out, packing)
-                                 : client.StatMany(dir, windows[i], out, packing);
+              auto status =
+                  data ? client.PRead(dir, windows[i], out, packing) : client.StatMany(dir, windows[i], out, packing);
               Verify(status, "random batch");
               Require(out.size() == width, "random result count");
               for (size_t j = 0; j < width; ++j) {

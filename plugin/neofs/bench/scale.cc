@@ -146,7 +146,7 @@ class Test {
       std::vector<std::string> names;
       for (size_t i = first; i < std::min(first + kMaxReadBatch, ids_.size()); ++i) names.push_back(Name(i));
       std::vector<BatchResult> results;
-      Check(client_.ReadFiles(dir_, names, results, order), "verify data");
+      Check(client_.PRead(dir_, names, results, order), "verify data");
       Require(results.size() == names.size(), "data count");
       for (size_t i = 0; i < names.size(); ++i) {
         const auto& r = results[i];
