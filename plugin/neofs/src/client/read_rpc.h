@@ -1,0 +1,56 @@
+#pragma once
+#include <atomic>
+#include <functional>
+#include <optional>
+
+#include "components/admission.h"
+#include "components/batch_plan.h"
+#include "protocol.h"
+
+namespace neofs::client {
+using Plan = components::BatchPlan<uint16_t>;
+
+// The reactor only hands off an owning buffer. Validation, redirects, retries
+// and any user work take place on the submitting SDK's processing threads.
+struct ReadRpc final : kytestore::PeerCompletion {
+  std::optional<components::Admission::Ticket> charge;  // Deferred point groups keep their own reservation.
+  Request request{};                 // Owned name or inode slice, retained for validation and scattering.
+  uint16_t shard = 0;                // Owner of this slice in the formatted filesystem.
+  std::string wire;                  // Loan to Peer until Done.
+  bool vacant = false;               // A cached vacancy has no owner to retry.
+  Status status;                     // Submission or transport result, before decoding the application status.
+  kytestore::PeerResponse response;  // Original receive buffer, independent of connection lifetime.
+  std::function<void()> ready;       // Posts the completed slot back to its sole consumer.
+  void Done(Status s, kytestore::PeerResponse bytes) noexcept override {
+    status = std::move(s);
+    response = std::move(bytes);
+    // The consumer may immediately recycle or destroy this slot.
+    auto signal = std::move(ready);
+    signal();
+  }
+};
+
+class ReadTransport {
+ public:
+  virtual ~ReadTransport() = default;
+  virtual Status Start(ReadRpc&) const = 0;
+  virtual Status Finish(ReadRpc&, Reply&) const = 0;
+};
+
+// Borrow at most parallelism - 1 extra RPCs across concurrent SDK calls. One
+// caller always has its own lane. Slots and completion storage never grow while
+// requests are in flight. Out-of-order replies return credits in completion order.
+class ReadWindow {
+ public:
+  explicit ReadWindow(size_t parallelism, const ReadTransport* transport)
+      : spare_(parallelism > 0 ? parallelism - 1 : 0), transport_(transport) {}
+
+  using Build = std::function<Request(const Plan::Part&)>;
+  using Apply = std::function<Status(const Plan::Part&, Request&, Status, Reply&)>;
+  Status Run(std::span<const Plan::Part> groups, const Build&, const Apply&);
+
+ private:
+  std::atomic<size_t> spare_;       // Shared extra concurrency, independent of caller count.
+  const ReadTransport* transport_;  // Borrowed from the SDK through the last reply.
+};
+}  // namespace neofs::client

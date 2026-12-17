@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "components/admission.h"
+#include "components/batch_index.h"
 #include "components/batch_plan.h"
 #include "components/block_map.h"
 #include "components/fanout.h"
@@ -141,6 +142,34 @@ static void Batches() {
         VERIFY(seen == count && actual == expected);
       }
     }
+  }
+}
+
+static void BatchPositions() {
+  // Force the same hash and wrap the probe through slot zero. Unequal
+  // keys must not alias. Repeated keys must still refer to their first row.
+  std::array<int, 8> keys{42, 17, 99, 42, 5, 17, 17, 5};
+  std::array<size_t, 8> expected{0, 1, 2, 0, 4, 1, 1, 4};
+  BatchIndex table(keys.size());
+  for (size_t i = 0; i < keys.size(); ++i)
+    VERIFY(table.First(15, [&](size_t j) { return keys[j] == keys[i]; }) == expected[i]);
+  auto reject = [](BatchIndex& index) {
+    try {
+      index.First(0, [](size_t) { return false; });
+      VERIFY(false);
+    } catch (const std::out_of_range&) {
+    }
+  };
+  reject(table);
+  BatchIndex empty(0);
+  reject(empty);
+  BatchIndex largest(UINT16_MAX);
+  for (size_t i = 0; i < UINT16_MAX; ++i) VERIFY(largest.First(i, [](size_t) { return false; }) == i);
+  reject(largest);
+  try {
+    BatchIndex too_large(1u + UINT16_MAX);
+    VERIFY(false);
+  } catch (const std::length_error&) {
   }
 }
 
@@ -423,6 +452,7 @@ int main() {
   CallerProgress();
   Limits();
   Batches();
+  BatchPositions();
   OrderSplitGroups();
   WeightedBatches();
   Edits();

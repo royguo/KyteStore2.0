@@ -56,7 +56,7 @@ class Sdk::Impl {
       return At(ref, [&](Inode id) {
         return whole ? ops.ReadFile(id, name, out) : ops.PRead(id, name, offset, length, out);
       });
-    auto result = reads->Point(ref, name, offset, length, whole).get();
+    auto result = reads->WaitPoint(ref, name, offset, length, whole);
     if (result.status.ok()) out = std::move(result.data);
     return std::move(result.status);
   }

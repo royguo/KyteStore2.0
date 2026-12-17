@@ -13,6 +13,7 @@ static std::string Placed(Sdk& sdk, DirectoryRef parent, std::string prefix, uin
 
 static void AsyncPaths(Sdk& sdk, DirectoryHandle images) {
   auto attempts = sdk.GetClientStats().peer_rpcs;
+  auto native = sdk.GetClientStats().async_peer_rpcs;
   CHECK(sdk.ReadFileAsync("/a//b").get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.PReadAsync(DirectoryHandle{}, "a", 0, 1).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.MultiPReadAsync(images, {{"a", 0, 1}, {"bad/name", 0, 2}}).get().status.code == KYTESTORE_INVALID_ARGUMENT);
@@ -51,6 +52,7 @@ static void AsyncPaths(Sdk& sdk, DirectoryHandle images) {
   OK(sdk.CloseFile(handle));
   CHECK(sdk.PReadAsync(handle, 0, 1).get().status.code == KYTESTORE_CLOSED);
   CHECK(sdk.ReadFileAsync(images, "large").get().status.code == KYTESTORE_NOT_FOUND);
+  CHECK(sdk.GetClientStats().async_peer_rpcs > native);
 }
 
 static void Paths(Sdk& a, Sdk& b) {
@@ -176,6 +178,14 @@ static void Foreign(Sdk& sdk, std::string_view mode, uint16_t home) {
       }
     }
   }
+  // A single owner-local request uses the suspended queue path. It must
+  // still resolve a moved inode and preserve a successful neighbor on failure.
+  auto start = sdk.GetClientStats().async_peer_rpcs;
+  auto pair = sdk.MultiPReadAsync("/", {ranges.front(), ranges.back()}).get();
+  CHECK(sdk.GetClientStats().async_peer_rpcs > start);
+  CHECK(pair.rows.size() == 2 && pair.status.ok() != offline);
+  CHECK(pair.rows[0].status.ok() != offline && pair.rows[0].data == (offline ? "" : "x"));
+  CHECK(pair.rows[1].status.ok() && pair.rows[1].data == "lo");
   if (offline) {
     CHECK(!result.ok());
     for (size_t i = 0; i < 4; ++i) {

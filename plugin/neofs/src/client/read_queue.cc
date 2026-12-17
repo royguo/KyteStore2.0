@@ -2,6 +2,7 @@
 
 #include "client/path.h"
 #include "client/ranges.h"
+#include "components/batch_index.h"
 
 namespace neofs::client {
 ReadQueue::ReadQueue(const InodeClient& ops, const Options& options, const ClientStats& limits, uint16_t shards,
@@ -11,9 +12,9 @@ ReadQueue::ReadQueue(const InodeClient& ops, const Options& options, const Clien
       shards_(shards),
       limit_(options.max_reads_per_rpc),
       queue_(
-          std::min<uint32_t>(limits.parallelism, options.async_read_workers ? options.async_read_workers : 2),
+          std::min<uint32_t>(limits.parallelism, options.async_read_workers ? options.async_read_workers : 2u),
           options.async_read_depth, limits.work_bytes / 8, [this](auto it, auto end) { return Select(it, end); },
-          [this](auto& jobs) { Run(jobs); }) {}
+          [this](auto& jobs) { Run(jobs); }, std::min(2u, limits.parallelism)) {}
 
 void ReadQueue::Statistics(ClientStats& out) const {
   out.grouped_reads = grouped_.load();
@@ -31,6 +32,12 @@ void ReadQueue::Job::Publish() {
     one->set_value({std::move(status), std::move(data)});
   else if (auto* many = std::get_if<std::promise<ReadBatchResult>>(&completion))
     many->set_value({std::move(status), std::move(rows)});
+  else {
+    auto* caller = std::get<Waiter*>(completion);
+    std::lock_guard lock(caller->mutex);
+    caller->row.emplace(ReadResult{std::move(status), std::move(data)});
+    caller->wake.notify_one();
+  }
 }
 
 // Routing hints are purely local. An unresolved path or an explicit mixed batch can
@@ -56,22 +63,43 @@ uint32_t ReadQueue::SchedulingKey(const Job& job, DirectoryRef parent) const {
 
 template <typename Result>
 std::future<Result> ReadQueue::Submit(Job&& job, DirectoryRef parent, uint64_t bytes) {
+  auto future = job.completion.emplace<std::promise<Result>>().get_future();
+  Enqueue(std::move(job), parent, bytes);
+  return future;
+}
+
+void ReadQueue::Enqueue(Job&& job, DirectoryRef parent, uint64_t bytes) {
   job.weight = sizeof(Job) + 256 + bytes;  // List node, shared completion and allocator overhead.
   if (auto path = std::get_if<std::string_view>(&parent)) {
-    if (!ValidPath(*path)) return Failure<Result>(KYTESTORE_INVALID_ARGUMENT);
+    if (!ValidPath(*path)) {
+      job.Finish(Error(KYTESTORE_INVALID_ARGUMENT));
+      return job.Publish();
+    }
     job.parent = std::string(*path);
     job.weight += path->size();
   } else {
     job.parent = std::get<DirectoryHandle>(parent);
   }
   if (shards_ > 1) job.key = SchedulingKey(job, parent);
-  auto future = job.completion.emplace<std::promise<Result>>().get_future();
   if (!queue_.Push(std::move(job))) {
     ++rejected_;
     job.Finish(Error(KYTESTORE_BUSY));
     job.Publish();
   }
-  return future;
+}
+
+ReadResult ReadQueue::WaitPoint(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
+                                bool whole) {
+  if (!ValidName(name) || offset > INT64_MAX) return {Error(KYTESTORE_INVALID_ARGUMENT), {}};
+  if (length > kMaxRangeBytes) return {Error(KYTESTORE_REQUEST_TOO_LARGE), {}};
+  Waiter caller;
+  Job job(whole ? Kind::File : Kind::Range);
+  job.point = {std::string(name), offset, length};
+  job.completion = &caller;
+  Enqueue(std::move(job), parent, name.size());
+  std::unique_lock lock(caller.mutex);
+  caller.wake.wait(lock, [&] { return caller.row.has_value(); });
+  return std::move(*caller.row);
 }
 
 std::future<ReadResult> ReadQueue::Point(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
@@ -115,9 +143,13 @@ size_t ReadQueue::Select(Queue::Iterator it, Queue::Iterator end) const {
   const auto& first = *it;
   if (first.Batch() || first.kind == Kind::Handle) return 1;
   size_t bytes = 0, count = 0;
-  for (; it != end; ++it) {
+  // Interleaved owners should not turn a random read burst into one RPC
+  // per file. Bound the scan under the queue lock and preserve per-key FIFO.
+  size_t scan = 4 * limit_;
+  for (; it != end && count < limit_ && scan; ++it, --scan) {
     const auto& job = *it;
-    if (first.key != job.key || count == limit_ || first.kind != job.kind || first.parent != job.parent) break;
+    if (first.key != job.key) continue;
+    if (first.kind != job.kind || first.parent != job.parent) break;
     if ((bytes += job.point.length) > kRangeReplyBytes) break;
     ++count;
   }
@@ -136,13 +168,64 @@ void ReadQueue::Run(Queue::Group& jobs) {
     for (auto& job : jobs) job.Finish({KYTESTORE_INTERNAL, {}});
   }
 }
+void ReadQueue::Launch(Queue::Group& jobs, Request request, uint16_t shard, uint64_t bytes) {
+  auto& rpc = jobs.front().rpc;
+  rpc = std::make_unique<ReadRpc>();
+  rpc->request = std::move(request);
+  rpc->shard = shard;
+  queue_.Suspend(jobs, [&](auto notify) {
+    rpc->ready = std::move(notify);
+    auto s = ops_.StartRead(*rpc, bytes);
+    if (!s.ok()) rpc->Done(std::move(s), {});
+    // Success may have already resumed and destroyed the group.
+  });
+}
+
+bool ReadQueue::LaunchBatch(Queue::Group& jobs, Inode parent) {
+  auto& first = jobs.front();
+  const bool positioned = first.names.empty();
+  size_t count = positioned ? first.ranges.size() : first.names.size();
+  if (count > limit_) return false;
+  auto name = [&](size_t i) -> std::string_view { return positioned ? first.ranges[i].name : first.names[i]; };
+  auto owner = Route(parent, name(0), shards_);
+  components::BatchIndex unique(count);
+  uint64_t bytes = 0;
+  // Only bypass the full planner for a single unique slice. A repeated name
+  // needs exact range deduplication and an independent copy for each caller.
+  for (size_t i = 0; i < count; ++i) {
+    bytes += positioned ? first.ranges[i].length : kMaxFileBytes;
+    auto key = name(i);
+    if (bytes > kRangeReplyBytes || (shards_ > 1 && Route(parent, key, shards_) != owner)) return false;
+    if (unique.First(std::hash<std::string_view>{}(key), [&](size_t j) { return key == name(j); }) != i) return false;
+  }
+  Request req{positioned ? Op::ReadRanges : Op::Read, parent};
+  req.batch.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (positioned) {
+      auto& range = first.ranges[i];
+      req.batch.emplace_back(std::move(range.name), RangeSpec(range.offset, range.length));
+    } else
+      req.batch.emplace_back(std::move(first.names[i]));
+  }
+  Launch(jobs, std::move(req), owner, bytes + 1024 * count);
+  return true;
+}
+
 void ReadQueue::Execute(Queue::Group& jobs) {
   auto& first = jobs.front();
   auto& point = first.point;
+  if (first.rpc) {
+    auto rpc = std::move(first.rpc);
+    Reply reply;
+    auto s = ops_.FinishRead(*rpc, reply, first.ranges);
+    if (rpc->request.batch.empty()) return first.Finish(std::move(s), std::move(reply.data));
+    return Distribute(jobs, std::move(s), std::move(reply.results));
+  }
   if (first.kind == Kind::Handle) {
-    std::string bytes;
-    auto s = ops_.PRead(first.handle, point.offset, point.length, bytes);
-    return first.Finish(std::move(s), std::move(bytes));
+    Request req{Op::PRead, first.handle.inode, "_", point.offset, {}, point.length};
+    req.direct = true;
+    req.token = first.handle.token;
+    return Launch(jobs, std::move(req), static_cast<uint16_t>(first.handle.inode), 0);
   }
   Inode id;
   auto s = std::visit([&](const auto& parent) { return resolve_(parent, id); }, first.parent);
@@ -150,11 +233,21 @@ void ReadQueue::Execute(Queue::Group& jobs) {
     for (auto& job : jobs) job.Finish(s);
     return;
   }
+  // A synchronous point caller is already waiting. Keep a group led by
+  // that caller on its worker instead of scheduling another return trip
+  // through the reactor. Multi-slice plans still run through ReadWindow.
+  const bool waiting = std::holds_alternative<Waiter*>(first.completion);
   if (!first.Batch() && jobs.size() == 1) {
-    std::string bytes;
-    s = first.kind == Kind::File ? ops_.ReadFile(id, point.name, bytes)
-                                 : ops_.PRead(id, point.name, point.offset, point.length, bytes);
-    return first.Finish(std::move(s), std::move(bytes));
+    if (waiting) {
+      std::string out;
+      auto status = first.kind == Kind::File ? ops_.ReadFile(id, point.name, out)
+                                             : ops_.PRead(id, point.name, point.offset, point.length, out);
+      return first.Finish(std::move(status), std::move(out));
+    }
+    auto owner = Route(id, point.name, shards_);
+    Request req{first.kind == Kind::File ? Op::Read : Op::PRead, id, std::move(point.name), point.offset, {},
+                first.kind == Kind::File ? 0u : point.length};
+    return Launch(jobs, std::move(req), owner, 0);
   }
   // The existing planner routes by shard and deduplicates only equivalent requests.
   // Already-dispatched requests are never joined, even if their names match.
@@ -169,8 +262,13 @@ void ReadQueue::Execute(Queue::Group& jobs) {
       for (auto& job : jobs) first.ranges.emplace_back(std::move(job.point));
     }
   }
+  if (!waiting && LaunchBatch(jobs, id)) return;
   std::vector<BatchResult> rows;
   s = first.names.empty() ? ops_.MultiPRead(id, first.ranges, rows) : ops_.PRead(id, first.names, rows, first.order);
+  Distribute(jobs, std::move(s), std::move(rows));
+}
+void ReadQueue::Distribute(Queue::Group& jobs, Status s, std::vector<BatchResult> rows) {
+  auto& first = jobs.front();
   if (first.Batch()) return first.Finish(std::move(s), {}, std::move(rows));
   // A failed shard can coexist with successful neighbors. Only a pre-dispatch failure
   // lacks a result vector and should affect every participant.

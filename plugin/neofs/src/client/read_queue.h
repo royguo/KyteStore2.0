@@ -1,12 +1,15 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <optional>
 #include <variant>
 
 #include "client/inode_client.h"
+#include "client/read_rpc.h"
 #include "components/batch_queue.h"
 #include "neofs/sdk.h"
 
@@ -21,6 +24,7 @@ class ReadQueue {
   void Statistics(ClientStats& out) const;
   std::future<ReadResult> Point(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
                                 bool whole);
+  ReadResult WaitPoint(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length, bool whole);
   std::future<ReadResult> Handle(FileHandle handle, uint64_t offset, uint32_t length);
   std::future<ReadBatchResult> Files(DirectoryRef parent, const std::vector<std::string>& names, ReadOrder order);
   std::future<ReadBatchResult> Ranges(DirectoryRef parent, const std::vector<RangeInput>& ranges);
@@ -35,6 +39,13 @@ class ReadQueue {
 
  private:
   enum class Kind { File, Range, Handle, Files, Ranges };
+  // Synchronous readers are already waiting. Publish to their stack without a
+  // separately allocated future, and release the mutex before they can return.
+  struct Waiter {
+    std::mutex mutex;               // Covers completion and destruction of the wait state.
+    std::condition_variable wake;   // One caller waits for its own result.
+    std::optional<ReadResult> row;  // Empty until Publish, including on admission failure.
+  };
   struct Job {
     explicit Job(Kind type) : kind(type) {}
     Kind kind;  // The exact read contract. Only File and Range can combine with their own kind.
@@ -45,9 +56,10 @@ class ReadQueue {
     std::vector<RangeInput> ranges;                     // Explicit extent window, in caller order.
     ReadOrder order = ReadOrder::kInput;                // Whole-file window packing.
     uint64_t weight = 0;                                // Input reservation including the request, path and promise.
-    std::variant<std::monostate, std::promise<ReadResult>, std::promise<ReadBatchResult>>
-        completion;                 // One future per submission.
+    std::variant<Waiter*, std::promise<ReadResult>, std::promise<ReadBatchResult>>
+        completion;                 // A blocking caller or an owned promise.
     std::optional<uint32_t> key;    // Single known shard, or the shared key for unresolved and multi-shard reads.
+    std::unique_ptr<ReadRpc> rpc;   // Only the first job owns a suspended group.
     Status status;                  // Final status staged until admission has been released.
     std::string data;               // Staged point result.
     std::vector<BatchResult> rows;  // Staged batch result.
@@ -56,12 +68,16 @@ class ReadQueue {
     void Finish(Status status, std::string data = {}, std::vector<BatchResult> rows = {});
   };
   using Queue = components::BatchQueue<Job>;
+  void Enqueue(Job&& job, DirectoryRef parent, uint64_t bytes);
   template <typename Result>
   std::future<Result> Submit(Job&& job, DirectoryRef parent, uint64_t bytes);
   uint32_t SchedulingKey(const Job& job, DirectoryRef parent) const;
   size_t Select(Queue::Iterator it, Queue::Iterator end) const;
   void Run(Queue::Group& jobs);
   void Execute(Queue::Group& jobs);
+  void Launch(Queue::Group& jobs, Request request, uint16_t shard, uint64_t bytes);
+  bool LaunchBatch(Queue::Group& jobs, Inode parent);
+  static void Distribute(Queue::Group&, Status, std::vector<BatchResult>);
   const InodeClient& ops_;             // Outlives the queue and all worker RPCs.
   Resolve resolve_;                    // Checks handle identity and resolves a path once per compatible group.
   const uint16_t shards_;              // Formatted shard count, also the key for requests covering multiple shards.

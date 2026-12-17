@@ -1,10 +1,15 @@
 #pragma once
 #include <memory>
+#include <span>
 
 #include "index/placement.h"
 #include "neofs/types.h"
 
+namespace neofs {
+struct Reply;
+}
 namespace neofs::client {
+struct ReadRpc;
 // RPC boundary. Each name is a single component under an already resolved parent.
 // The installed SDK resolves paths and checks filesystem identity before entering this layer.
 class InodeClient {
@@ -14,6 +19,10 @@ class InodeClient {
   InodeClient(const InodeClient&) = delete;
   InodeClient& operator=(const InodeClient&) = delete;
   Status Open(const Options& options);
+  // A single owner-local asynchronous group. The caller owns the request
+  // and consumes the response on a worker after the ready notification.
+  Status StartRead(ReadRpc& rpc, uint64_t bytes) const;
+  Status FinishRead(ReadRpc& rpc, Reply& reply, std::span<const RangeInput> ranges) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;
 
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;

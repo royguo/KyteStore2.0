@@ -11,7 +11,7 @@ inline bool ValidRangeReply(const BatchResult& item, uint64_t offset, uint32_t l
 
 // The namespace owner has resolved these regular files to stable IDs. Validate
 // every attribute before replacing a single slot with an inode owner's reply.
-inline Status FetchInodes(Op op, std::span<const size_t> slots, auto entry, auto range, auto send, Reply& reply) {
+inline Request Inodes(Op op, std::span<const size_t> slots, auto entry, auto range) {
   Request direct{op, entry(slots.front()).inode};
   direct.direct = true;
   direct.batch.reserve(slots.size());
@@ -20,8 +20,10 @@ inline Status FetchInodes(Op op, std::span<const size_t> slots, auto entry, auto
     e.U64(entry(i).inode);
     direct.batch.push_back({std::move(e.bytes), range(i)});
   }
-  auto s = send(direct, reply);
-  if (!s.ok()) return s;
+  return direct;
+}
+inline Status CheckInodes(const Request& direct, std::span<const size_t> slots, auto entry, const Reply& reply) {
+  const auto op = direct.op;
   if (reply.results.size() != slots.size()) return Error(KYTESTORE_PROTOCOL_ERROR);
   for (size_t i = 0; i < slots.size(); ++i) {
     const auto& item = reply.results[i];
@@ -37,6 +39,12 @@ inline Status FetchInodes(Op op, std::span<const size_t> slots, auto entry, auto
     }
   }
   return {};
+}
+
+inline Status FetchInodes(Op op, std::span<const size_t> slots, auto entry, auto range, auto send, Reply& reply) {
+  auto direct = Inodes(op, slots, entry, range);
+  auto s = send(direct, reply);
+  return s.ok() ? CheckInodes(direct, slots, entry, reply) : s;
 }
 
 // All name RPCs have drained. Gather moved files across the entire unique-name
@@ -63,24 +71,24 @@ inline Status CompleteReads(Op op, Dispatcher& workers, std::span<const Plan::Pa
   const bool positioned = op == Op::ReadRanges;
   const auto parts = positioned ? owners.Split(limit, kRangeReplyBytes, [&](size_t i) { return ranges[i].length; })
                                 : owners.Split(limit);
-  return workers.Run(parts, [&](const Plan::Part& part) {
-    Reply reply;
-    auto s = FetchInodes(
-        op, part.indices, [&](size_t i) -> const Entry& { return rows[i].entry; },
-        [&](size_t i) { return positioned ? RangeSpec(ranges[i].offset, ranges[i].length) : std::string{}; },
-        [&](const Request& req, Reply& out) { return send(part.key, req, out); }, reply);
-    for (size_t i = 0; i < part.indices.size(); ++i) {
-      auto& target = rows[part.indices[i]];
-      if (!s.ok())
-        target = {s, {}, {}};
-      else if (!reply.results[i].status.ok())
-        target = std::move(reply.results[i]);
-      else {
-        target.entry.size = reply.results[i].entry.size;
-        target.data = std::move(reply.results[i].data);
-      }
-    }
-    return s;
-  });
+  auto entry = [&](size_t i) -> const Entry& { return rows[i].entry; };
+  auto range = [&](size_t i) { return positioned ? RangeSpec(ranges[i].offset, ranges[i].length) : std::string{}; };
+  return workers.Read(
+      parts, [&](const auto& part) { return Inodes(op, part.indices, entry, range); }, send,
+      [&](const Plan::Part& part, Request& direct, Status s, Reply& reply) {
+        if (s.ok()) s = CheckInodes(direct, part.indices, entry, reply);
+        for (size_t i = 0; i < part.indices.size(); ++i) {
+          auto& target = rows[part.indices[i]];
+          if (!s.ok())
+            target = {s, {}, {}};
+          else if (!reply.results[i].status.ok())
+            target = std::move(reply.results[i]);
+          else {
+            target.entry.size = reply.results[i].entry.size;
+            target.data = std::move(reply.results[i].data);
+          }
+        }
+        return s;
+      });
 }
 }  // namespace neofs::client

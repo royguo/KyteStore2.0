@@ -241,6 +241,12 @@ bool DecodeRequest(std::string_view bytes, Request& r) { return DecodeFrame(byte
 bool DecodePeerRequest(std::string_view bytes, Request& r) { return DecodeFrame(bytes, r, true); }
 std::string EncodeReply(const Reply& r, kytestore_status_t status) {
   Encoder e;
+  // Reserve the exact frame once. Growing a string geometrically copies
+  // already packed file contents again for each reallocation.
+  size_t bytes = 19 + r.data.size() + 25 * r.results.size();
+  for (const auto& entry : r.entries) bytes += 21 + entry.name.size();
+  for (const auto& row : r.results) bytes += row.data.size();
+  e.bytes.reserve(bytes);
   e.U32(kWire);
   e.U32(status);
   e.U8(r.more);

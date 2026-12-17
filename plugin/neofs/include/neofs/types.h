@@ -58,17 +58,18 @@ struct ResourceLimits {
 Status SetProcessLimits(ResourceLimits limits);
 
 struct ClientStats {
-  uint64_t read_rpcs = 0;       // Peer sends for positioned reads, whole-file batches and StatMany, including retries.
-  uint64_t duplicates = 0;      // Repeated names answered from another slot of the same read window.
-  uint64_t rejected = 0;        // Calls rejected at local admission before sending any request.
-  uint32_t parallelism = 0;     // Maximum participating threads for one batch, including the caller.
-  uint32_t max_calls = 0;       // Maximum number of active foreground calls on this SDK.
-  uint64_t work_bytes = 0;      // Budget for in-flight foreground reservations.
-  uint64_t create_rpcs = 0;     // Batched creates and stream frame sends, including retries.
-  uint64_t peer_rpcs = 0;       // All foreground SDK-to-owner attempts, including redirects and retries.
-  uint64_t grouped_reads = 0;   // Named single reads dispatched in SDK groups of two or more.
-  uint64_t read_groups = 0;     // Groups before per-shard routing and deduplication.
-  uint64_t queue_rejected = 0;  // Reads refused before dispatch by the SDK queue.
+  uint64_t read_rpcs = 0;        // Peer sends for positioned reads, whole-file batches and StatMany, including retries.
+  uint64_t duplicates = 0;       // Repeated names answered from another slot of the same read window.
+  uint64_t rejected = 0;         // Calls rejected at local admission before sending any request.
+  uint32_t parallelism = 0;      // Maximum participating threads for one batch, including the caller.
+  uint32_t max_calls = 0;        // Maximum number of active foreground calls on this SDK.
+  uint64_t work_bytes = 0;       // Budget for in-flight foreground reservations.
+  uint64_t create_rpcs = 0;      // Batched creates and stream frame sends, including retries.
+  uint64_t peer_rpcs = 0;        // All foreground SDK-to-owner attempts, including redirects and retries.
+  uint64_t grouped_reads = 0;    // Named single reads dispatched in SDK groups of two or more.
+  uint64_t read_groups = 0;      // Groups before per-shard routing and deduplication.
+  uint64_t queue_rejected = 0;   // Reads refused before dispatch by the SDK queue.
+  uint64_t async_peer_rpcs = 0;  // Subset of peer_rpcs accepted by the native asynchronous read transport.
 };
 
 struct Options {
@@ -82,7 +83,7 @@ struct Options {
   uint32_t max_lookups_per_rpc = kMaxLookupRpcItems;  // 1..256 per owner, including foreign inode lookups.
   uint32_t max_reads_per_rpc = 128;  // 1..256 names or ranges per owner RPC, including redirected reads.
   uint32_t async_read_depth = 256;   // 1..4096 outstanding submissions, including running calls and queued point reads.
-  uint16_t async_read_workers = 0;   // Zero selects up to two. Explicit 1..16 is capped by batch parallelism.
+  uint16_t async_read_workers = 0;   // Zero selects up to two workers. Explicit 1..16 is CPU-capped.
 };
 
 struct FilesystemInfo {

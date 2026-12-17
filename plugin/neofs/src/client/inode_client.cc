@@ -2,10 +2,10 @@
 
 #include <atomic>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <thread>
 #include <type_traits>
-#include <unordered_map>
 
 #include "client/batch.h"
 #include "client/dispatch.h"
@@ -14,22 +14,25 @@
 #include "client/rename.h"
 #include "codec.h"
 #include "components/admission.h"
+#include "components/batch_index.h"
 #include "format/bootstrap.h"
 #include "protocol.h"
 #include "resources.h"
 
 namespace neofs::client {
-class InodeClient::Impl {
+class InodeClient::Impl : public ReadTransport {
  public:
-  explicit Impl(const Resources& r) : resources(r), admission(r.max_calls, r.work_bytes), batches(r.parallelism) {}
+  explicit Impl(const Resources& r)
+      : resources(r), admission(r.max_calls, r.work_bytes), batches(r.parallelism, this) {}
   const Resources resources;                // Immutable queue and concurrency limits.
   mutable components::Admission admission;  // One charge per inode operation, including all its redirects.
   mutable std::atomic<uint64_t> read_rpcs{0}, create_rpcs{0}, duplicates{0}, rejected{0};  // Local counters only.
-  mutable std::atomic<uint64_t> peer_rpcs{0};  // All foreground transport attempts.
-  Options options;                             // Copied once before registration.
-  FilesystemInfo filesystem;                   // Verified before opening the peer transport.
-  std::unique_ptr<kytestore::Sdk> blob;        // Outlives the peer transport.
-  kytestore::PeerConnection peer;              // Read-only membership excludes SDKs from the writer index.
+  mutable std::atomic<uint64_t> peer_rpcs{0};     // All foreground transport attempts.
+  mutable std::atomic<uint64_t> asynchronous{0};  // Accepted native asynchronous read and lookup RPCs.
+  Options options;                                // Copied once before registration.
+  FilesystemInfo filesystem;                      // Verified before opening the peer transport.
+  std::unique_ptr<kytestore::Sdk> blob;           // Outlives the peer transport.
+  kytestore::PeerConnection peer;                 // Read-only membership excludes SDKs from the writer index.
 
   mutable client::Dispatcher batches;  // Drains before peer teardown.
 
@@ -127,19 +130,48 @@ class InodeClient::Impl {
     if (req.op == Op::Create || req.op == Op::Mkdir || req.op == Op::MkdirStriped) return {};
     return Resolve(shard, req, result);
   }
-  Status Send(uint16_t shard, Op op, bool batch, const std::string& wire, Reply& result) const {
-    std::string response;
-    auto s = client::Dispatch(
-        [&](uint64_t& owner) { return peer.CachedWriter(shard, owner); },
-        [&](uint64_t owner) {
-          if (op == Op::PRead || (batch && (op == Op::Read || op == Op::Lookup || op == Op::ReadRanges))) ++read_rpcs;
-          if ((batch && op == Op::Create) || op == Op::Ingest) ++create_rpcs;
-          peer_rpcs.fetch_add(1, std::memory_order_relaxed);
-          return peer.Call(owner, wire, response);
-        },
-        [](auto delay) { std::this_thread::sleep_for(delay); });
+  void Count(Op op, bool batch) const {
+    if (op == Op::PRead || (batch && (op == Op::Read || op == Op::Lookup || op == Op::ReadRanges))) ++read_rpcs;
+    if ((batch && op == Op::Create) || op == Op::Ingest) ++create_rpcs;
+    peer_rpcs.fetch_add(1, std::memory_order_relaxed);
+  }
+  Status Start(ReadRpc& rpc) const override {
+    rpc.vacant = false;
+    const auto& req = rpc.request;
+    if (req.op != Op::Read && req.op != Op::Lookup && req.op != Op::PRead && req.op != Op::ReadRanges)
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (auto s = Validate(req, rpc.shard, options.shard_count); !s.ok()) return s;
+    rpc.wire = EncodeRequest(req);
+    uint64_t owner = 0;
+    auto s = peer.CachedWriter(rpc.shard, owner);
+    rpc.vacant = s.code == KYTESTORE_NOT_FOUND;
     if (!s.ok()) return s;
-    s = DecodeReply(response, result, batch ? BatchLimit(op) : 0, op == Op::ReadRanges);
+    Count(req.op, !req.batch.empty());
+    auto status = peer.CallAsync(owner, rpc.wire, rpc);
+    if (status.ok()) asynchronous.fetch_add(1, std::memory_order_relaxed);
+    return status;
+  }
+  Status Finish(ReadRpc& rpc, Reply& result) const override {
+    const auto& req = rpc.request;
+    auto s = std::move(rpc.status);
+    if (rpc.vacant) return Error(KYTESTORE_UNAVAILABLE);
+    if (s.code == KYTESTORE_UNAVAILABLE)
+      s = Send(rpc.shard, req.op, !req.batch.empty(), rpc.wire, result, true);
+    else if (s.ok())
+      s = DecodeReply(rpc.response.View(), result, req.batch.empty() ? 0 : BatchLimit(req.op),
+                      req.op == Op::ReadRanges);
+    return s.ok() && !req.direct ? Resolve(rpc.shard, req, result) : s;
+  }
+  Status Send(uint16_t shard, Op op, bool batch, const std::string& wire, Reply& result, bool retry = false) const {
+    kytestore::PeerResponse response;
+    auto s = client::Dispatch([&](uint64_t& owner) { return peer.CachedWriter(shard, owner); },
+                              [&](uint64_t owner) {
+                                Count(op, batch);
+                                return peer.Call(owner, wire, response);
+                              },
+                              [](auto delay) { std::this_thread::sleep_for(delay); }, retry);
+    if (!s.ok()) return s;
+    s = DecodeReply(response.View(), result, batch ? BatchLimit(op) : 0, op == Op::ReadRanges);
     if (s.code == KYTESTORE_PROTOCOL_ERROR && Mutates(op)) return Error(KYTESTORE_OUTCOME_UNKNOWN);
     return s;
   }
@@ -211,9 +243,8 @@ class InodeClient::Impl {
     auto ticket = admission.Try(kCallBytes + per_item * items.size());
     if (!ticket) return Reject();
     client::Plan plan;
-    std::unordered_map<std::string_view, size_t> unique;
+    components::BatchIndex unique(read ? items.size() : 0);
     std::vector<std::pair<size_t, size_t>> copies;
-    if (read) unique.reserve(items.size());
     // A single wire slice is already gathered by physical offset on the owner.
     // For larger windows reorder only unique positions, never the caller's data.
     const size_t limit = RpcItems(op);
@@ -227,11 +258,13 @@ class InodeClient::Impl {
       } else
         name = items[i];
       if (!ValidName(name)) return Error(KYTESTORE_INVALID_ARGUMENT);
-      if (read) {
-        auto [it, first] = unique.emplace(name, i);
-        if (!first) {
-          copies.emplace_back(i, it->second);
-          continue;
+      if constexpr (std::is_same_v<Input, std::string>) {
+        if (read) {
+          auto row = unique.First(std::hash<std::string_view>{}(name), [&](size_t j) { return items[j] == name; });
+          if (row != i) {
+            copies.emplace_back(i, row);
+            continue;
+          }
         }
       }
       if (!ranks.empty()) {
@@ -248,8 +281,8 @@ class InodeClient::Impl {
     const auto groups = plan.Split(limit);
     duplicates += copies.size();
     std::vector<BatchResult> ordered(items.size());
-    auto status = batches.Run(groups, [&](const auto& part) {
-      const auto& [shard, indices] = part;
+    auto build = [&](const auto& part) {
+      const auto& indices = part.indices;
       Request req{op, parent};
       req.batch.reserve(indices.size());
       for (auto i : indices) {
@@ -258,10 +291,18 @@ class InodeClient::Impl {
         else
           req.batch.push_back({items[i]});
       }
-      Reply reply;
-      auto s = Call(shard, req, reply);
+      return req;
+    };
+    auto call = [&](uint16_t shard, const Request& req, Reply& out) { return Call(shard, req, out); };
+    auto apply = [&](const auto& part, Request& req, Status s, Reply& reply) {
       return client::Scatter(op, part, std::move(s), reply, ordered,
                              [&](size_t j) -> BatchItem&& { return std::move(req.batch[j]); });
+    };
+    auto status = read ? batches.Read(groups, build, call, apply) : batches.Run(groups, [&](const auto& part) {
+      auto req = build(part);
+      Reply reply;
+      auto s = call(part.key, req, reply);
+      return apply(part, req, std::move(s), reply);
     });
     if (read && options.shard_count > 1) {
       auto done = CompleteReads(op, batches, groups, limit, ordered,
@@ -336,6 +377,43 @@ Status InodeClient::Open(const Options& o) {
       kytestore::ShardPlacement{{0}});
   if (s.ok()) impl_ = std::move(next);
   return s;
+}
+Status InodeClient::StartRead(ReadRpc& rpc, uint64_t bytes) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  rpc.charge.emplace(impl_->admission.Try(Impl::kCallBytes + bytes));
+  if (!*rpc.charge) return impl_->Reject();
+  return impl_->Start(rpc);
+}
+Status InodeClient::FinishRead(ReadRpc& rpc, Reply& reply, std::span<const RangeInput> ranges) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  Reply checked;
+  auto s = impl_->Finish(rpc, checked);
+  auto& req = rpc.request;
+  if (!s.ok()) return s;
+  if (req.batch.empty()) {
+    reply = std::move(checked);
+    return {};
+  }
+  if (checked.results.size() != req.batch.size() || (req.op == Op::ReadRanges && ranges.size() != req.batch.size()))
+    return Error(KYTESTORE_PROTOCOL_ERROR);
+  bool foreign = false;
+  for (size_t i = 0; i < checked.results.size(); ++i) {
+    auto& row = checked.results[i];
+    if (!row.status.ok()) continue;
+    if (req.op == Op::ReadRanges ? !ValidRangeReply(row, ranges[i].offset, ranges[i].length)
+                                 : !row.entry.inode || row.entry.directory || row.entry.size != row.data.size())
+      return Error(KYTESTORE_PROTOCOL_ERROR);
+    row.entry.name = std::move(req.batch[i].name);
+    foreign |= static_cast<uint16_t>(row.entry.inode) != rpc.shard;
+  }
+  reply = std::move(checked);
+  if (!foreign) return {};
+  std::vector<size_t> indices(reply.results.size());
+  std::iota(indices.begin(), indices.end(), 0);
+  Plan::Part first{rpc.shard, indices};
+  return CompleteReads(
+      req.op, impl_->batches, {&first, 1}, impl_->RpcItems(req.op), reply.results,
+      [&](uint16_t home, const Request& direct, Reply& out) { return impl_->Call(home, direct, out); }, ranges);
 }
 Status InodeClient::GetFilesystemInfo(FilesystemInfo& out) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
@@ -596,13 +674,14 @@ Status InodeClient::GetStats(uint16_t shard, Stats& out) const {
 ClientStats InodeClient::GetClientStats() const {
   if (!impl_) return {};
   const auto& r = impl_->resources;
-  return {impl_->read_rpcs.load(),
-          impl_->duplicates.load(),
-          impl_->rejected.load(),
-          r.parallelism,
-          r.max_calls,
-          r.work_bytes,
-          impl_->create_rpcs.load(),
-          impl_->peer_rpcs.load()};
+  return {.read_rpcs = impl_->read_rpcs.load(),
+          .duplicates = impl_->duplicates.load(),
+          .rejected = impl_->rejected.load(),
+          .parallelism = r.parallelism,
+          .max_calls = r.max_calls,
+          .work_bytes = r.work_bytes,
+          .create_rpcs = impl_->create_rpcs.load(),
+          .peer_rpcs = impl_->peer_rpcs.load(),
+          .async_peer_rpcs = impl_->asynchronous.load()};
 }
 }  // namespace neofs::client

@@ -1,12 +1,11 @@
 #pragma once
 
+#include "client/read_rpc.h"
 #include "client/source.h"
-#include "components/batch_plan.h"
 #include "components/fanout.h"
 #include "protocol.h"
 
 namespace neofs::client {
-using Plan = components::BatchPlan<uint16_t>;
 
 // Input names and bytes remain caller-owned. Budget for a result (including a copied
 // 255-byte name), its sort keys, index nodes, slice descriptor and error status.
@@ -81,7 +80,20 @@ inline Status Scatter(Op op, const Plan::Part& part, Status status, Reply& reply
 // The transport supplies one decoded reply or one failure for each submitted slice.
 class Dispatcher {
  public:
-  explicit Dispatcher(size_t parallelism) : parallelism_(parallelism) {}
+  explicit Dispatcher(size_t parallelism, const ReadTransport* transport = nullptr)
+      : parallelism_(parallelism), transport_(transport), window_(parallelism, transport) {}
+
+  Status Read(std::span<const Plan::Part> parts, auto build, auto call, auto apply) {
+    // Keep isolated synchronous calls on the caller. A wider plan can overlap
+    // TCP waits without borrowing helper threads from mutations.
+    if (transport_ && parts.size() > 1 && parallelism_ > 1) return window_.Run(parts, build, apply);
+    return Run(parts, [&](const auto& part) {
+      auto request = build(part);
+      Reply reply;
+      auto status = call(part.key, request, reply);
+      return apply(part, request, std::move(status), reply);
+    });
+  }
 
   // All active lanes own disjoint output slots. Report the first failed slice in
   // plan order after draining other owners, even when one of them is unreachable.
@@ -164,7 +176,9 @@ class Dispatcher {
   }
 
  private:
-  const size_t parallelism_;   // Maximum simultaneous lanes for one call, including the caller.
-  components::Fanout fanout_;  // Helpers shared by concurrent callers on one SDK.
+  const size_t parallelism_;        // Maximum simultaneous lanes for one call, including the caller.
+  const ReadTransport* transport_;  // Optional native peer transport for independent read slices.
+  ReadWindow window_;               // Shared async read credits for this SDK.
+  components::Fanout fanout_;       // Helpers shared by concurrent callers on one SDK.
 };
 }  // namespace neofs::client

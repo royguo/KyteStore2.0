@@ -17,7 +17,7 @@ elseif(runtime STREQUAL "libcxx")
   message(FATAL_ERROR "Use Clang for a libc++ SDK")
 endif()
 add_compile_options(-Wall -Wextra -Wpedantic)
-add_library(neofs_sdk STATIC src/sdk.cc src/client/read_queue.cc src/client/inode_client.cc src/client/local_file.cc
+add_library(neofs_sdk STATIC src/sdk.cc src/client/read_queue.cc src/client/read_rpc.cc src/client/inode_client.cc src/client/local_file.cc
   src/format/superblock.cc src/format/catalog.cc src/resources.cc src/protocol.cc src/components/fanout.cc)
 target_compile_features(neofs_sdk PUBLIC cxx_std_20)
 target_include_directories(neofs_sdk PRIVATE src PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"

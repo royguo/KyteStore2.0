@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <utility>
 
 namespace neofs::components {
 // Bound both the number and the total weight of concurrent borrowers. Never enqueue a caller
@@ -11,6 +12,7 @@ class Admission {
   class Ticket {
    public:
     Ticket(const Ticket&) = delete;
+    Ticket(Ticket&& other) noexcept : owner_(std::exchange(other.owner_, nullptr)), weight_(other.weight_) {}
     Ticket& operator=(const Ticket&) = delete;
     ~Ticket() {
       if (owner_) owner_->Release(weight_);

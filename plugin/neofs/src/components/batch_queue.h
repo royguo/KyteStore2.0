@@ -21,10 +21,15 @@ class BatchQueue {
   using Iterator = typename Group::const_iterator;
   using Select = std::function<size_t(Iterator, Iterator)>;
   using Run = std::function<void(Group&)>;
-  BatchQueue(unsigned workers, size_t depth, uint64_t bytes, Select select, Run run)
-      : limit_(workers), slots_(depth), bytes_(bytes), select_(std::move(select)), run_(std::move(run)) {
+  BatchQueue(unsigned workers, size_t depth, uint64_t bytes, Select select, Run run, unsigned in_flight = 0)
+      : limit_(workers),
+        in_flight_(std::max(workers, in_flight)),
+        slots_(depth),
+        bytes_(bytes),
+        select_(std::move(select)),
+        run_(std::move(run)) {
     workers_.reserve(workers);
-    active_.reserve(workers);
+    active_.reserve(in_flight_);
   }
   ~BatchQueue() {
     {
@@ -38,24 +43,51 @@ class BatchQueue {
   bool Push(T&& item) {
     std::unique_lock lock(mutex_);
     if (!limit_ || stopping_ || !slots_ || item.weight > bytes_) return false;
-    if (workers_.size() < limit_ && active_.size() + pending_.size() >= workers_.size()) {
+    // An unkeyed burst already has a wakeup outstanding. Let a single
+    // consumer gather the prefix. A different key can always wake a helper.
+    const bool wake = item.key || pending_.empty();
+    if (wake && workers_.size() < limit_ && active_.size() + pending_.size() >= workers_.size()) {
       try {
         workers_.emplace_back(&BatchQueue::Work, this);
       } catch (const std::system_error&) {
         if (workers_.empty()) return false;
       }
     }
+    const bool notify = wake && active_.size() < in_flight_;
     pending_.push_back(std::move(item));
     --slots_;
     bytes_ -= pending_.back().weight;
     lock.unlock();
-    wake_.notify_one();
+    if (notify) wake_.notify_one();
     return true;
+  }
+
+  // Suspend a running group without tying up a worker. submit must arrange exactly
+  // one resume (possibly inline), or throw before accepting. Keep its key and
+  // admission charged until the resumed consumer publishes every result.
+  void Suspend(Group& group, auto submit) {
+    std::unique_lock lock(mutex_);
+    auto it = suspended_.emplace(suspended_.end());
+    it->splice(it->end(), group);
+    lock.unlock();
+    try {
+      submit([this, it] {
+        std::lock_guard guard(mutex_);
+        ready_.splice(ready_.end(), suspended_, it);
+        wake_.notify_one();
+      });
+    } catch (...) {
+      lock.lock();
+      group.splice(group.end(), *it);
+      suspended_.erase(it);
+      throw;
+    }
   }
 
  private:
   Iterator Next() const {
-    if (active_.size() + 1 < workers_.size() || workers_.size() < 2) return pending_.begin();
+    if (active_.size() >= in_flight_) return pending_.end();
+    if (active_.size() + 1 < in_flight_ || in_flight_ < 2) return pending_.begin();
     return std::find_if(pending_.begin(), pending_.end(), [&](const T& item) {
       return !item.key || !std::all_of(active_.begin(), active_.end(), [&](auto key) { return key == item.key; });
     });
@@ -68,19 +100,29 @@ class BatchQueue {
         std::unique_lock lock(mutex_);
         Iterator it;
         wake_.wait(lock, [&] {
+          if (!ready_.empty()) return true;
           it = Next();
-          return it != pending_.end() || (stopping_ && pending_.empty());
+          return it != pending_.end() || (stopping_ && pending_.empty() && suspended_.empty());
         });
-        if (it == pending_.end()) return;
-        active_.push_back(it->key);
-        auto count = std::max<size_t>(1, select_(it, pending_.end()));
-        do {
-          weight += it->weight;
-          auto selected = it++;
-          group.splice(group.end(), pending_, selected);
-        } while (it != pending_.end() && --count);
+        if (!ready_.empty()) {
+          group.splice(group.end(), ready_.front());
+          ready_.pop_front();
+        } else {
+          if (it == pending_.end()) return;
+          auto key = it->key;
+          active_.push_back(key);
+          auto count = std::max<size_t>(1, select_(it, pending_.end()));
+          do {
+            auto selected = it++;
+            if (selected->key != key) continue;
+            group.splice(group.end(), pending_, selected);
+            --count;
+          } while (it != pending_.end() && count);
+        }
       }
       run_(group);
+      if (group.empty()) continue;  // Suspended. Completion may already be running on another worker.
+      for (const auto& job : group) weight += job.weight;
       // Return admission credits before publishing the futures. Even at depth one a
       // caller that observed completion can immediately submit its next request.
       bool signal;
@@ -97,13 +139,15 @@ class BatchQueue {
   }
 
   const unsigned limit_;                         // Hard cap on lazily started workers.
+  const unsigned in_flight_;                     // Running plus suspended groups. Never below the number of workers.
   size_t slots_;                                 // Free queued and running jobs, protected by mutex_.
   uint64_t bytes_;                               // Remaining input storage budget under the same lock.
-  Select select_;                                // Compatible prefix length, at least one, without I/O.
-  Run run_;                                      // Nonthrowing consumer. Stages each result without removing jobs.
+  Select select_;                                // Compatible prefix length within the chosen key. No I/O.
+  Run run_;                                      // Nonthrowing consumer. Stages results or suspends the entire group.
   std::mutex mutex_;                             // Serializes admission, dequeue and shutdown.
   std::condition_variable wake_;                 // Work available, a key became runnable or shutdown began.
   std::vector<std::thread> workers_;             // Joined before releasing the consumer or its dependencies.
+  std::list<Group> suspended_, ready_;           // Stable nodes moved to ready_ by their one-shot continuation.
   Group pending_;                                // Undispatched work in submission order.
   std::vector<std::optional<uint32_t>> active_;  // One key per active group. Null disables isolation.
   bool stopping_ = false;                        // Reject new jobs and finish all accepted jobs.

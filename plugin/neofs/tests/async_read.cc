@@ -65,6 +65,7 @@ static void Groups() {
     ClientStats stats;
     queue.Statistics(stats);
     CHECK(stats.queue_rejected == 1);
+    CHECK(queue.WaitPoint(path, "busy", 0, 1, false).status.code == KYTESTORE_BUSY);
     resume.set_value();
     // Destruction must join the worker before releasing the resolver and must drain the FIFO.
   }
@@ -110,6 +111,39 @@ static void ShardIsolation() {
   CHECK(seen == 3);
 }
 
+// A, B, A, B must gather by scheduling key. The first two requests
+// per key fit together, then the per-RPC limit forces another pair.
+static void Interleaved() {
+  client::InodeClient ops;
+  ClientStats limits;
+  limits.parallelism = 1;
+  limits.work_bytes = 64u << 20;
+  Options options;
+  options.max_reads_per_rpc = 2;
+  unsigned visits = 0;
+  std::promise<void> entered, release;
+  client::ReadQueue queue(ops, options, limits, 2, [&](DirectoryRef, Inode&) -> Status {
+    if (++visits == 1) {
+      entered.set_value();
+      release.get_future().wait();
+    }
+    return {KYTESTORE_NOT_FOUND, {}};
+  });
+  std::string a = "x", b = "y";
+  while (Route(kRoot, a, 2) == Route(kRoot, b, 2)) b += "y";
+  auto blocker = queue.Point("/", a, 0, 1, false);
+  entered.get_future().wait();
+  std::vector<std::future<ReadResult>> pending;
+  for (unsigned i = 0; i < 3; ++i) {
+    pending.push_back(queue.Point("/", a, i, 1, false));
+    pending.push_back(queue.Point("/", b, i, 1, false));
+  }
+  release.set_value();
+  CHECK(blocker.get().status.code == KYTESTORE_NOT_FOUND);
+  for (auto& future : pending) CHECK(future.get().status.code == KYTESTORE_NOT_FOUND);
+  CHECK(visits == 5);
+}
+
 // A completed submission immediately frees its slot, even when a worker does not yield.
 static void DepthOne() {
   client::InodeClient ops;
@@ -121,8 +155,111 @@ static void DepthOne() {
   client::ReadQueue queue(ops, options, limits, 2, [](DirectoryRef, Inode&) -> Status {
     return {KYTESTORE_NOT_FOUND, {}};
   });
-  for (unsigned i = 0; i < 1000; ++i)
+  for (unsigned i = 0; i < 1000; ++i) {
     CHECK(queue.Point("/", "name", 0, 1, false).get().status.code == KYTESTORE_NOT_FOUND);
+    CHECK(queue.WaitPoint("/", "name", 0, 1, false).status.code == KYTESTORE_NOT_FOUND);
+  }
+}
+
+// Model the peer with an immediate rejection, a response before Start returns,
+// and an older request that is still pending when its neighbor has completed.
+static void Window() {
+  class Transport final : public client::ReadTransport {
+   public:
+    mutable client::ReadRpc* held = nullptr;  // First outstanding RPC, borrowed until explicit completion.
+    mutable unsigned started = 0;             // Includes rejected submissions.
+    Status Start(client::ReadRpc& rpc) const override {
+      ++started;
+      if (rpc.shard == 0) {
+        held = &rpc;
+        return {};
+      }
+      if (rpc.shard == 1) return Error(KYTESTORE_BUSY);
+      CHECK(rpc.shard == 2 && held);
+      auto* delayed = std::exchange(held, nullptr);
+      delayed->Done(Error(KYTESTORE_OUTCOME_UNKNOWN), {});
+      rpc.Done({}, {});
+      return {};
+    }
+    Status Finish(client::ReadRpc& rpc, Reply&) const override { return rpc.status; }
+  } transport;
+  client::ReadWindow window(2, &transport);
+  client::Plan plan;
+  for (uint16_t s = 0; s < 3; ++s) plan.Add(s, s);
+  auto parts = plan.Split(1);
+  std::vector<uint16_t> order;
+  auto build = [](auto&) { return Request{Op::Read}; };
+  auto apply = [&](const auto& part, Request&, Status s, Reply&) {
+    order.push_back(part.key);
+    if (part.key == 1) CHECK(transport.started == 2 && s.code == KYTESTORE_BUSY);
+    if (part.key == 2) CHECK(s.ok());
+    return s;
+  };
+  auto status = window.Run(parts, build, apply);
+  CHECK(status.code == KYTESTORE_OUTCOME_UNKNOWN);
+  CHECK(order.size() == 3 && order.front() == 1 && !transport.held);
+  // A throwing producer must drain outstanding callbacks and release the
+  // borrowed lane. Reusing the window then reaches the same parallelism.
+  try {
+    window.Run(
+        parts,
+        [&](const auto& part) {
+          if (part.key == 1) {
+            CHECK(transport.held);
+            std::exchange(transport.held, nullptr)->Done({}, {});
+            throw std::runtime_error("encode");
+          }
+          return build(part);
+        },
+        apply);
+    CHECK(false);
+  } catch (const std::runtime_error&) {
+  }
+  transport.started = 0;
+  order.clear();
+  CHECK(window.Run(parts, build, apply).code == KYTESTORE_OUTCOME_UNKNOWN);
+  CHECK(order.size() == 3 && order.front() == 1);
+}
+
+// One worker must be able to dispatch a healthy shard while a sibling waits
+// on TCP. A suspended group retains its input credit and the last-key guard.
+static void Suspend() {
+  struct Task {
+    std::optional<uint32_t> key;  // Shard scheduling key.
+    uint64_t weight = 1;          // One byte in this synthetic budget.
+    std::promise<void> done;      // Observed once, after admission is returned.
+    bool paused = false;          // Only the first task suspends.
+    void Publish() { done.set_value(); }
+  };
+  using Queue = components::BatchQueue<Task>;
+  std::promise<std::function<void()>> resume;
+  std::future<void> first, second;
+  {
+    Queue q(
+        1, 3, 3, [](auto, auto) { return 1; },
+        [&](auto& group) {
+          auto& item = group.front();
+          if (!item.paused && item.key == 0) {
+            item.paused = true;
+            q.Suspend(group, [&](auto ready) { resume.set_value(ready); });
+          }
+        },
+        2);
+    Task a{0, 1, {}, false}, b{0, 1, {}, true}, c{1, 1, {}, true};
+    first = a.done.get_future();
+    second = b.done.get_future();
+    auto third = c.done.get_future();
+    CHECK(q.Push(std::move(a)));
+    auto release = resume.get_future().get();
+    CHECK(q.Push(std::move(b)));
+    CHECK(q.Push(std::move(c)));
+    CHECK(third.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    CHECK(second.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    CHECK(first.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    release();
+  }
+  first.get();
+  second.get();
 }
 
 static void Validation() {
@@ -135,6 +272,9 @@ static void Validation() {
   CHECK(queue.Files("/", {}, ReadOrder::kInput).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Files("/", {"valid", "bad/name"}, ReadOrder::kInput).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Files("/", {"a", "b", "c", "d"}, ReadOrder::kInput).get().status.code == KYTESTORE_BUSY);
+  CHECK(queue.WaitPoint("/../bad", "x", 0, 1, false).status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(queue.WaitPoint("/", "bad/name", 0, 1, true).status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(queue.WaitPoint("/", "name", 0, kMaxRangeBytes + 1, false).status.code == KYTESTORE_REQUEST_TOO_LARGE);
   CHECK(queue.Point("/../bad", "x", 0, 1, false).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Point("/", "name", UINT64_MAX, 0, false).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Point("/", "name", 0, kMaxRangeBytes + 1, false).get().status.code == KYTESTORE_REQUEST_TOO_LARGE);
@@ -144,9 +284,12 @@ static void Validation() {
 }
 }  // namespace neofs::test
 int main() {
+  neofs::test::Window();
+  neofs::test::Suspend();
   neofs::test::Closed();
   neofs::test::Groups();
   neofs::test::Validation();
   neofs::test::ShardIsolation();
+  neofs::test::Interleaved();
   neofs::test::DepthOne();
 }
