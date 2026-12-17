@@ -10,6 +10,7 @@
 #include "chunkserver/spdk_chunk.h"
 #include "common/fault_injection.h"
 #include "common/memory_budget.h"
+#include "protocol/multi_read_chunk.h"
 #include "transport/photon_wire.h"
 #include "ut/common/chunk_instance.h"
 
@@ -129,10 +130,38 @@ class DmaRequestTest {
     assert(state.length == data.size() && state.status == ChunkStatus::Writable);
     assert(server.GetAdmissionSnapshot().inflight_bytes == 0);
     assert(fs.GetIoResources().request_dma_bytes == before);
+    // Exactly one request DMA block remains. Sixty-four sparse one-page reads must fit together,
+    // keep all replies pinned until send completes, and avoid bouncing interior pages into staging.
+    std::array<kytestore_chunk_read_range_t, 64> items{};
+    std::array<iovec, 64> destinations;
+    std::array<char, 64> chars{};
+    for (size_t i = 0; i < items.size(); ++i) {
+      destinations[i] = {chars.data() + i, 1};
+      items[i] = {i * kPayloadBytes + 3, 1, &destinations[i], 1, 0};
+    }
+    const auto copies = server.GetMetricsSnapshot().io[1].counters[size_t(IoCounter::StagingCopyBytes)];
+    Check(client.MultiReadChunk(1, ObservedUid(client, 1), items));
+    for (size_t i = 0; i < items.size(); ++i) assert(!items[i].status && chars[i] == data[items[i].offset]);
+    assert(server.GetMetricsSnapshot().io[1].counters[size_t(IoCounter::StagingCopyBytes)] == copies);
+    assert(fs.GetIoResources().request_dma_bytes == before);
     first.Reset();
     second.Reset();
     Check(client.Read(1, 0, data.size(), out));
     assert(out == data);
+    // A run spanning more than one fixed block keeps the ordinary DMA path. Its neighbors borrow
+    // different parts of the same block, including a read that straddles a page boundary.
+    const auto start = 67 * kPayloadBytes - 1;
+    std::string large(65 * kPayloadBytes, '?');
+    char last[2]{};
+    iovec spans[] = {{chars.data(), 1}, {large.data(), large.size()}, {last, 2}};
+    kytestore_chunk_read_range_t mixed[] = {
+        {0, 1, spans, 1, 0}, {kPayloadBytes, large.size(), spans + 1, 1, 0}, {start, 2, spans + 2, 1, 0}};
+    Check(client.MultiReadChunk(1, ObservedUid(client, 1), mixed));
+    for (const auto& item : mixed) assert(!item.status);
+    assert(chars[0] == data[0] && large == data.substr(kPayloadBytes, large.size()) &&
+           std::string_view(last, 2) == data.substr(start, 2));
+    assert(!fs.GetIoResources().request_dma_bytes);
+    assert(server.GetMetricsSnapshot().io[1].counters[size_t(IoCounter::StagingCopyBytes)] == copies);
     assert(fs.GetIoResources().request_dma_rejected >= 3);
     assert(fs.GetIoResources().request_dma_peak_bytes <= fs.GetIoResources().request_dma_capacity_bytes);
   }
@@ -140,6 +169,26 @@ class DmaRequestTest {
                                const std::string& data) {
     Check(store.Create(3));
     const auto uid = ObservedUid(store, 3);
+    // Corrupt the table on the wire, then send a valid CRC over two overlapping intervals. Neither
+    // request may submit even the first interval to storage.
+    for (bool corrupt : {true, false}) {
+      auto socket = Connect(server.port());
+      const auto bound = ObservedUid(store, 1);
+      MultiReadFrame::Request table;
+      FrameCodec::Encode(table, 0, 0);
+      FrameCodec::Encode(table, 1, 2);
+      FrameCodec::Encode(table, 2, corrupt ? 5 : 1);
+      FrameCodec::Encode(table, 3, 1);
+      std::string_view body(reinterpret_cast<const char*>(table.data()), MultiReadFrame::RequestBytes(2));
+      const auto submissions = fs.stats().submissions;
+      Request(socket.get(), Operation::MultiReadChunk, 1, 2, 3, body, bound);
+      if (corrupt) table[0] ^= 1;
+      assert(socket->write(body.data(), body.size()) == ssize_t(body.size()));
+      assert(Response(socket.get()) == (corrupt ? Code::kCrcFailed : Code::kInvalidArgument));
+      socket.reset();
+      Idle(server, fs);
+      assert(fs.stats().submissions == submissions);
+    }
     for (bool corrupt : {true, false}) {
       auto socket = Connect(server.port());
       Request(socket.get(), Operation::Append, 3, 0, data.size(), data, uid);
@@ -206,6 +255,27 @@ class DmaRequestTest {
     assert(client.ReadInto(4, 0, data.size(), destination.data()).code == Code::kCrcFailed);
     assert(destination == std::string(data.size(), '?'));  // No success header/partial body before full validation.
     assert(fs.GetIoResources().request_dma_bytes == 0);
+  }
+  static void SparsePageError(PhotonSpdkChunkFS& fs, PhotonChunkClient& client, const std::string& data) {
+    // Corrupt the second range on disk. The first crosses a page and the third is a partial tail.
+    Check(client.Create(6));
+    const auto uid = ObservedUid(client, 6);
+    Check(client.Append(6, uid, 0, data));
+    Check(client.Append(6, uid, data.size(), "tail"));
+    Page page;
+    Check(fs.ReadPage(6, 65, page));
+    page[kHeaderBytes + 1] ^= std::byte{1};
+    Check(fs.WritePage(6, 65, page));
+    char good[5]{}, bad[2]{'?', '?'}, tail[4]{};
+    iovec buffers[] = {{good, sizeof(good)}, {bad, sizeof(bad)}, {tail, sizeof(tail)}};
+    kytestore_chunk_read_range_t items[] = {{kPayloadBytes - 1, sizeof(good), buffers, 1, 0},
+                                            {65 * kPayloadBytes, sizeof(bad), buffers + 1, 1, 0},
+                                            {data.size(), sizeof(tail), buffers + 2, 1, 0}};
+    Check(client.MultiReadChunk(6, uid, items));
+    assert(!items[0].status && std::string_view(good, sizeof(good)) == data.substr(kPayloadBytes - 1, sizeof(good)));
+    assert(items[1].status == KYTESTORE_CRC_FAILED && std::string_view(bad, sizeof(bad)) == "??");
+    assert(!items[2].status && std::string_view(tail, sizeof(tail)) == "tail");
+    assert(!fs.GetIoResources().request_dma_bytes);
   }
   static void SlowReadAndStop(PhotonSpdkChunkFS& fs, LocalChunkStore& store, PhotonChunkServer& server,
                               PhotonChunkClient& client) {
@@ -300,6 +370,7 @@ class DmaRequestTest {
       CrcAndDisconnect(fs, store, server, data);
       client.Close();
       Check(client.Connect("127.0.0.1", server.port()));
+      SparsePageError(fs, client, data);
       SnapshotAndReadError(fs, store, client, data);
 #ifdef KYTE_ENABLE_FAULT_INJECTION
       IoDepth(fs, store);

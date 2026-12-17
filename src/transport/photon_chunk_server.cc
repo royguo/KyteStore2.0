@@ -20,6 +20,7 @@
 #include "service/maintenance_scheduler.h"
 #include "service/store_identity.h"
 #include "transport/photon_chunk.h"
+#include "transport/photon_multi_read.h"
 #include "transport/photon_request_context.h"
 #include "transport/photon_wire.h"
 #include "transport/rdma/direct.h"
@@ -57,6 +58,7 @@ struct PhotonChunkServer::Impl {
   RpcMetricsSnapshot metrics;                        // Sampled RPC and I/O measurements.
   kytestore::metrics::QueueTracker writer_waiters;   // Queue waiting for per-Chunk writer access.
   kytestore::metrics::QueueTracker repair_requests;  // Internal repair request queue.
+  size_t read_helpers = 0;                           // Additional active sparse read fibers on this RTC owner.
   uint64_t sample_state = 0x6a09e667f3bcc909ULL;     // Pseudo-random state for request sampling.
   bool Sample() noexcept {
     if (!options.metrics_sample_every) return false;
@@ -330,7 +332,8 @@ struct PhotonChunkServer::Impl {
     // so the next request remains framed; slow/partial senders are disconnected.
     PhotonWireIO::Deadline deadline(options.rejected_drain_timeout_us);
     if (!FrameCodec::DirectCount(FrameCodec::Decode(request, HeaderSlot::OperationOrStatus)) &&
-        !Drain(stream, FrameCodec::BodyBytes(op, length), deadline, trace))
+        !Drain(stream, FrameCodec::BodyBytes(op, length, FrameCodec::Decode(request, HeaderSlot::Offset)), deadline,
+               trace))
       return false;
     if (message.empty())
       message = code == Code::kRequestTooLarge
@@ -471,11 +474,16 @@ struct PhotonChunkServer::Impl {
       const bool batch_seal =
           op == Operation::Seal && (seal_mode == SealMode::PhysicalBatch || seal_mode == SealMode::NotifyBatch);
       const bool freezing = op == Operation::Seal && seal_mode == SealMode::FreezeAtLocalEnd;
-      const bool sample_io = valid_operation && (op == Operation::Append || op == Operation::Read) && Sample();
-      RequestMetrics observed(metrics, valid_operation ? op : Operation{}, sample_io, first_byte_us,
+      const bool sparse = op == Operation::MultiReadChunk;
+      const bool reading = FrameCodec::IsRead(op);
+      const bool sample_io = valid_operation && (op == Operation::Append || reading) && Sample();
+      // Preserve one aggregate read request per frame in dashboards and expose the fan-in separately.
+      const auto metric_op = sparse ? Operation::Read : op;
+      RequestMetrics observed(metrics, valid_operation ? metric_op : Operation{}, sample_io, first_byte_us,
                               valid_operation && freezing);
       auto* trace = &observed.trace;
-      RequestTrace request_trace(context, *trace, request, RpcMetricsSnapshot::kOperations[observed.operation],
+      RequestTrace request_trace(context, *trace, request,
+                                 sparse ? "multi_read_chunk" : RpcMetricsSnapshot::kOperations[observed.operation],
                                  first_byte_us);
       ChunkWireTrace wire_trace(stream, context.trace, op, true, context.chunk_id,
                                 FrameCodec::Decode(request, HeaderSlot::Tag), first_byte_us,
@@ -493,6 +501,9 @@ struct PhotonChunkServer::Impl {
         Code invalid = Code::kOk;
         if (magic != kMagic || !valid_operation)
           invalid = Code::kProtocolError;
+        else if (sparse &&
+                 !MultiReadFrame::ValidHeader(FrameCodec::Decode(request, HeaderSlot::UniqueId), offset, length))
+          invalid = Code::kInvalidArgument;
         else if ((op == Operation::Append || op == Operation::Read || op == Operation::Trim) &&
                  !kytestore::client::ValidateRange(offset, length).ok())
           invalid = kytestore::client::ValidateRange(offset, length).code;
@@ -582,8 +593,9 @@ struct PhotonChunkServer::Impl {
           if (op != Operation::Inventory) repair_ticket.emplace().Enter(repair_requests, bytes);
         } else {
           const auto reserved =
-              kytestore::client::PayloadReservation(op == Operation::Append || op == Operation::Read ? length : 0);
-          const auto traffic = op == Operation::Read     ? kyte::AdmissionTraffic::Read
+              sparse ? PhotonMultiRead::Reservation(offset, length)
+                     : kytestore::client::PayloadReservation(op == Operation::Append || reading ? length : 0);
+          const auto traffic = reading                   ? kyte::AdmissionTraffic::Read
                                : op == Operation::Append ? kyte::AdmissionTraffic::Write
                                                          : kyte::AdmissionTraffic::Control;
           const auto decision =
@@ -695,6 +707,11 @@ struct PhotonChunkServer::Impl {
             ++admission_stats.transport_errors;
             break;
           }
+        }
+        std::unique_ptr<PhotonMultiRead> batch;
+        if (sparse) {
+          batch = std::make_unique<PhotonMultiRead>();
+          if (!batch->Receive(stream, offset, crc, deadline, trace)) break;
         }
         InstanceFields instance_fields{};
         if (FrameCodec::RequiresInstance(op) &&
@@ -810,6 +827,15 @@ struct PhotonChunkServer::Impl {
             output.assign(reinterpret_cast<const char*>(fields.data()), fields.size());
           }
           events.Record("chunk_complete");
+        } else if (sparse) {
+          context.unique_id = FrameCodec::Decode(request, HeaderSlot::UniqueId);
+          result = batch->Run(store, id, context.unique_id, length, deadline, trace, context, read_helpers);
+          if (result.ok()) {
+            ++metrics.multi_read_requests;
+            metrics.multi_read_ranges += offset;
+            metrics.multi_read_failed_ranges += batch->Failed();
+          }
+          events.Record("chunk_complete");
         } else if (op == Operation::Read) {
           // Reads do not wait for the writer mutex. LocalChunkStore pins the old
           // committed tail and hides any uncompleted append length.
@@ -889,9 +915,9 @@ struct PhotonChunkServer::Impl {
           events.Record("chunk_complete");
         }
         dispatch.Stop();
+        observed.code = sparse && result.ok() ? batch->Error() : result.code;
         const bool service_error =
-            kytestore::client::IsServiceError(result.cause == Code::kOk ? result.code : result.cause);
-        observed.code = result.code;
+            kytestore::client::IsServiceError(result.cause == Code::kOk ? observed.code : result.cause);
         if (result.code == Code::kOutcomeUnknown && result.cause != Code::kOk)
           result.message.insert(0, std::string(kytestore::client::CodeName(result.cause)) + ": ");
         if (!result.ok() && result.code != Code::kBusy)
@@ -900,24 +926,29 @@ struct PhotonChunkServer::Impl {
               (unsigned long long)op, (unsigned long long)id, (unsigned long long)offset, (unsigned long long)length,
               (unsigned long long)FrameCodec::Decode(request, HeaderSlot::Tag),
               kytestore::client::CodeName(result.code), result.message.c_str());
-        if (result.ok() && (op == Operation::Append || op == Operation::Read))
-          metrics.operations[observed.operation].bytes += length;
+        if (result.ok() && (op == Operation::Append || reading))
+          metrics.operations[observed.operation].bytes += sparse ? batch->Payload() : length;
         if (service_error)
           ++admission_stats.service_errors;
-        else if (!result.ok())
+        else if (observed.code != Code::kOk)
           ++admission_stats.business_errors;
         else
           ++admission_stats.successful;
         const std::string_view body = result.ok() ? std::string_view(output) : std::string_view(result.message);
-        const auto reply_deadline =
-            result.code == Code::kDeadlineExceeded && (op == Operation::Read || result.data_io_not_started)
-                ? PhotonWireIO::Deadline(options.rejected_drain_timeout_us)
-                : deadline;
-        const bool sent =
-            result.ok() && op == Operation::Read
-                ? RespondPages(stream, request, read_output, reply_deadline, trace, view.id.has_value(), descriptor)
-                : Respond(stream, result.code, request, body, reply_deadline, trace,
-                          op == Operation::Create ? created_uid : assigned_offset, append, result.cause);
+        const auto reply_deadline = observed.code == Code::kDeadlineExceeded && (reading || result.data_io_not_started)
+                                        ? PhotonWireIO::Deadline(options.rejected_drain_timeout_us)
+                                        : deadline;
+        bool sent;
+        if (result.ok() && sparse) {
+          sent = batch->Send(stream, request, reply_deadline, trace);
+          if (sent) ChunkWireTrace::ResponseComplete(stream);
+          RequestTrace::Finish(trace, sent, observed.code);
+        } else
+          sent =
+              result.ok() && op == Operation::Read
+                  ? RespondPages(stream, request, read_output, reply_deadline, trace, view.id.has_value(), descriptor)
+                  : Respond(stream, result.code, request, body, reply_deadline, trace,
+                            op == Operation::Create ? created_uid : assigned_offset, append, result.cause);
         if (!sent) {
           observed.code = kytestore::client::IoCode(errno);
           ++admission_stats.transport_errors;
@@ -925,9 +956,9 @@ struct PhotonChunkServer::Impl {
         }
         // Expected business errors are neutral: fast NotFound/Conflict/etc must
         // neither dilute successful IO latency nor trigger failure-rate backoff.
-        if (result.ok())
+        if (observed.code == Code::kOk)
           scope.outcome = kyte::AdmissionOutcome::Success;
-        else if (result.admission_neutral || (!service_error && result.code != Code::kBusy))
+        else if (result.admission_neutral || (!service_error && observed.code != Code::kBusy))
           scope.outcome = kyte::AdmissionOutcome::Neutral;
         events.Record("rpc_response");
         if (view.id && !result.ok()) break;

@@ -10,6 +10,7 @@
 #include "client/client_core.h"
 #include "common/fault_injection.h"
 #include "protocol/chunk_pages.h"
+#include "protocol/multi_read_chunk.h"
 #include "transport/chunk_wire_trace.h"
 #ifdef KYTE_ENABLE_RDMA
 #include "transport/rdma/direct.h"
@@ -87,6 +88,14 @@ static void TraceData(PhotonChunkClient& lane, bool loopback, const wire::rdma::
   assert(lane.Append(2, uid, bytes, std::string_view(payload).substr(0, 4096)).ok());
   tracing::Context::ExchangeCallerTrace({1006, 0, 1});
   assert(lane.ReadInto(2, bytes, 4096, read.data()).ok());
+  // The largest sparse reply requires multiple SendV windows, including a partial last page.
+  tracing::Context::ExchangeCallerTrace({1007, 0, 1});
+  read.assign(bytes, '?');
+  iovec targets[] = {{read.data(), bytes / 2}, {read.data() + bytes / 2, bytes / 2}};
+  kytestore_chunk_read_range_t runs[] = {{0, bytes / 2, targets, 1, 0},
+                                         {bytes / 2 + 4096, bytes / 2, targets + 1, 1, 0}};
+  assert(lane.MultiReadChunk(2, uid, runs).ok() && !runs[0].status && !runs[1].status);
+  assert(read == payload.substr(0, bytes / 2) + payload.substr(bytes / 2 + 4096) + payload.substr(0, 4096));
   tracing::Context::ExchangeCallerTrace(prior);
   const auto log = capture.Finish();
   if (loopback) {
@@ -96,6 +105,10 @@ static void TraceData(PhotonChunkClient& lane, bool loopback, const wire::rdma::
       assert(Number(row, " verbs_staged_tx_bytes=") + Number(row, " verbs_staged_rx_bytes=") >= 4096);
     }
     if (std::getenv("KYTE_TEST_REPORT_DIRECT")) std::fputs(log.c_str(), stdout);
+  }
+  for (auto key : {"rpc_wire wire_id=1007 side=cs ", "rpc_wire wire_id=1007 side=client "}) {
+    const auto row = WireRow(log, key);
+    assert(row.find(" operation=multi_read_chunk ") != row.npos && Number(row, " frame_complete=") == 1);
   }
   const auto write_cs = WireRow(log, "rpc_wire wire_id=1001 side=cs ");
   const auto read_cs = WireRow(log, "rpc_wire wire_id=1002 side=cs ");
@@ -292,6 +305,72 @@ static void QueuePairCases() {
   exercise({128, 128}, {1, 16, 64, 64}, {{"KYTE_TEST_READ_SGE", "1"}, {"KYTE_TEST_READ_DEPTH", "128"}});
 }
 #endif
+static void SparseWire() {
+  using Frame = wire::MultiReadFrame;
+  using Codec = wire::FrameCodec;
+  using Op = wire::Operation;
+  const auto op = Codec::OperationWord(Op::MultiReadChunk, client::RequestOrigin::Sdk);
+  assert(Codec::ValidOperation(op) && !Codec::ValidOperation(op | Codec::kGroupedAppend));
+  assert(!Codec::ValidOperation(Codec::OperationWord(Op::MultiReadChunk, client::RequestOrigin::Internal)));
+  assert(!Codec::ValidOperation(uint64_t(Op::BindTarget)));
+  assert(!Frame::ValidHeader(0, 2, 5) && !Frame::ValidHeader(1, 1, 5) && !Frame::ValidHeader(1, 65, 100));
+  assert(!Frame::ValidHeader(1, 2, 1) && !Frame::ValidHeader(1, 2, Frame::kMaxBytes + 1));
+  assert(Frame::ValidHeader(1, 64, Frame::kMaxBytes));
+  char data[5];
+  iovec buffers[] = {{data, 2}, {data + 2, 3}};
+  kytestore_chunk_read_range_t items[] = {{0, 2, buffers, 1, 0}, {4096, 3, buffers + 1, 1, 0}};
+  Frame::Request body;
+  Frame::Encode(body, items);
+  std::array<Frame::Range, 2> ranges;
+  assert(Frame::Decode(body, ranges, 5) && ranges[1].offset == 4096 && ranges[0].length == 2);
+  assert(!Frame::Decode(body, ranges, 4) && !Frame::Decode(body, {}, 0));
+  for (uint64_t offset : std::array<uint64_t, 3>{1, INT64_MAX, UINT64_MAX}) {
+    Codec::Encode(body, 2, offset);
+    assert(!Frame::Decode(body, ranges, 5));
+  }
+  size_t size;
+  auto valid = [&] { return Frame::Validate(1, items, size).ok(); };
+  assert(valid() && size == 5);
+  items[1].length = 0;
+  assert(!valid());
+  items[1].length = 4;
+  assert(!valid());
+  items[1].length = 2;
+  assert(!valid());
+  items[1].length = 3;
+  items[1].count = 64;
+  assert(!valid());
+  items[1].count = 1;
+  buffers[1].iov_base = nullptr;
+  assert(!valid());
+}
+
+static void SparseRead(PhotonChunkServer& server, PhotonChunkClient& reader, uint64_t uid) {
+  auto before = server.GetMetricsSnapshot();
+  char data[8]{};
+  iovec dst[] = {{data, 3}, {data + 3, 4}, {data + 7, 1}};
+  kytestore_chunk_read_range_t items[] = {{0, 3, dst, 1, 0}, {7, 4, dst + 1, 1, 0}, {15, 1, dst + 2, 1, 0}};
+  assert(reader.MultiReadChunk(1, uid, items).ok());
+  assert(std::string_view(data, 7) == "shadisk" && !data[7]);
+  assert(!items[0].status && !items[1].status && items[2].status == KYTESTORE_READ_PAST_END);
+  auto after = server.GetMetricsSnapshot();
+  const auto read = size_t(wire::Operation::Read);
+  assert(after.operations[read].requests == before.operations[read].requests + 1);
+  assert(after.operations[read].bytes == before.operations[read].bytes + 7);
+  assert(after.multi_read_requests == before.multi_read_requests + 1 &&
+         after.multi_read_ranges == before.multi_read_ranges + 3);
+  assert(after.multi_read_failed_ranges == before.multi_read_failed_ranges + 1);
+  // Refuse the entire table before IO and drain its exact wire size. The next frame must remain aligned.
+  auto config = server.GetAdmissionConfig();
+  auto limited = config;
+  limited.max_inflight_bytes = 8192;
+  assert(server.UpdateAdmissionConfig(limited).ok());
+  assert(reader.MultiReadChunk(1, uid, items).code == Code::kRequestTooLarge);
+  assert(server.UpdateAdmissionConfig(config).ok());
+  assert(reader.MultiReadChunk(1, uid == 1 ? 2 : 1, items).ok());
+  for (auto& item : items) assert(item.status == KYTESTORE_CONFLICT);
+  assert(reader.MultiReadChunk(1, uid, std::span(items).first(2)).ok() && !items[0].status && !items[1].status);
+}
 static void Exercise(bool loopback) {
   storage_fixture::MemoryFS fs;
   MemoryLocalKV kv;
@@ -326,6 +405,8 @@ static void Exercise(bool loopback) {
   assert(reader.Append(1, uid, 6, " disk").ok());
   assert(tcp.Read(1, 0, 11, output).ok() && output == "shared disk");
 
+  SparseWire();
+  SparseRead(server, reader, uid);
   // Hold an unused port without listening. Both an absent route and a failed advertised route must work.
   std::unique_ptr<photon::net::ISocketServer> reserved(photon::net::new_tcp_socket_server());
   assert(reserved->bind(0, photon::net::IPAddr("127.0.0.1")) == 0);

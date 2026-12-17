@@ -16,7 +16,7 @@ ChunkWireTrace::ChunkWireTrace(ChunkStream& stream, const kytestore_trace_option
                                uint64_t chunk, uint64_t tag, uint64_t started, logging::Fields target)
     : stream_(stream) {
   if (!policy.trace_id || (!policy.force_log && !policy.max_timeout_ms) ||
-      (op != Operation::Append && op != Operation::Read))
+      (op != Operation::Append && !FrameCodec::IsRead(op)))
     return;
   const int saved = errno;
   data_.emplace(Data{policy, op, server, chunk, tag, started, target, SocketBytes(stream, SO_SNDBUF),
@@ -94,8 +94,11 @@ ChunkWireTrace::~ChunkWireTrace() {
         "rpc_wire wire_id=%llu side=%s transport=%s operation=%s chunk=%llu tag=%llu elapsed_us=%llu "
         "sndbuf_bytes=%d rcvbuf_bytes=%d frame_complete=%u io_errno=%d%s",
         (unsigned long long)d.policy.trace_id, d.server ? "cs" : "client", ChunkSocket::Name(stream_.transport),
-        d.op == Operation::Append ? "append" : "read", (unsigned long long)d.chunk, (unsigned long long)d.tag,
-        (unsigned long long)elapsed, d.sndbuf, d.rcvbuf, unsigned(d.complete), d.io_error, buffer.data());
+        d.op == Operation::Append           ? "append"
+        : d.op == Operation::MultiReadChunk ? "multi_read_chunk"
+                                            : "read",
+        (unsigned long long)d.chunk, (unsigned long long)d.tag, (unsigned long long)elapsed, d.sndbuf, d.rcvbuf,
+        unsigned(d.complete), d.io_error, buffer.data());
   }
   errno = saved;
 }
@@ -107,7 +110,7 @@ ChunkWireTrace::Sampler::Sampler() {
 kytestore_trace_options_t ChunkWireTrace::Sampler::Select(kytestore_trace_options_t caller, Operation op,
                                                           client::RequestOrigin origin) {
   if (!every_ || caller.trace_id || origin != client::RequestOrigin::Sdk ||
-      (op != Operation::Append && op != Operation::Read))
+      (op != Operation::Append && !FrameCodec::IsRead(op)))
     return caller;
   if (skip_) {
     --skip_;

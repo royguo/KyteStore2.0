@@ -272,6 +272,19 @@ KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_read_into(kytestore_clie
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_read_unit(kytestore_client_t*, uint64_t id, uint64_t unique_id,
                                                                   uint64_t offset, void* buffer, uint64_t length,
                                                                   uint64_t* bytes_read, kytestore_error_t*);
+// Internal Blob-to-Chunk bridge. Ranges are ordered, non-overlapping physical reads of one bound incarnation.
+// OK verifies the batch CRC. Each range then reports its own storage result. Ignore all outputs on frame failure.
+typedef struct kytestore_chunk_read_range {
+  uint64_t offset;              // First logical byte in this physical Chunk.
+  size_t length;                // Total bytes requested across the destination vectors.
+  const struct iovec* buffers;  // Disjoint caller-owned segments retained through synchronous completion.
+  size_t count;                 // Number of nonempty segments in buffers.
+  kytestore_status_t status;    // Storage status for this range. Only OK publishes the full requested length.
+} kytestore_chunk_read_range_t;
+KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_multi_read(kytestore_client_t*, uint64_t id, uint64_t uid,
+                                                                   kytestore_chunk_read_range_t* ranges, size_t count,
+                                                                   kytestore_error_t* error);
+
 // Read consecutive bytes of one bound unit into ordered, caller-owned segments. On error discard every segment.
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_read_unitv(kytestore_client_t*, uint64_t id, uint64_t unique_id,
                                                                    uint64_t offset, const struct iovec* buffers,

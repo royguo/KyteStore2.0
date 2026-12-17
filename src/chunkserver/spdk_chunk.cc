@@ -645,7 +645,7 @@ struct PhotonSpdkChunkFS::Impl {
     return result.ok() ? Flush() : result;
   }
   Result Transfer(ChunkObjectKey id, uint64_t index, Page* data, size_t count, bool write, IoTrace* trace = nullptr,
-                  IoDeadline deadline = {}, bool user_pages = false) {
+                  IoDeadline deadline = {}, bool user_pages = false, size_t prefix_pages = 0) {
     if (write) {
       KYTE_FAULT_BEFORE_IO("spdk.write");
     } else {
@@ -664,7 +664,9 @@ struct PhotonSpdkChunkFS::Impl {
       return {Code::kOutOfRange, "reserved chunk capacity exceeded"};
     PageBuffer staging;
     Page* dma = data;
-    if (!pool->Owns(data, count * kPageBytes) && !request_pool->Owns(data, count * kPageBytes)) {
+    // The caller supplied a slice of one allocation. Validate its complete prefix before direct DMA.
+    if (!request_pool->Owns(data - prefix_pages, (prefix_pages + count) * kPageBytes) &&
+        !pool->Owns(data, count * kPageBytes)) {
       result = Acquire(count, staging, trace, deadline);
       if (!result.ok()) {
         result.data_io_not_started = true;
@@ -1369,6 +1371,11 @@ Result PhotonSpdkChunkFS::AcquireBuffer(uint64_t offset, size_t length, ChunkBuf
 Result PhotonSpdkChunkFS::ReadPages(ChunkObjectKey id, uint64_t index, std::span<Page> pages, IoTrace* trace,
                                     IoDeadline deadline) {
   return impl_->Transfer(id, index, pages.data(), pages.size(), false, trace, deadline, true);
+}
+Result PhotonSpdkChunkFS::ReadPageSlice(ChunkObjectKey id, uint64_t index, std::span<Page> block, size_t skip,
+                                        IoTrace* trace, IoDeadline deadline) {
+  if (skip >= block.size()) return {Code::kInvalidArgument, "empty DMA slice"};
+  return impl_->Transfer(id, index, block.data() + skip, block.size() - skip, false, trace, deadline, true, skip);
 }
 Result PhotonSpdkChunkFS::WritePages(ChunkObjectKey id, uint64_t index, std::span<const Page> pages, IoTrace* trace,
                                      IoDeadline deadline) {

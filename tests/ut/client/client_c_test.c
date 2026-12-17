@@ -96,6 +96,25 @@ int kytestore_test_client_c(int argc, char** argv) {
   assert(output[25] == 0xff && output[29] == 0xff && output[47] == 0xff);
   assert(kytestore_chunk_read_unitv(client, 101, observed_uid(client, 101) ^ 1, 13, scatter, 2, &error) ==
          KYTESTORE_CONFLICT);
+  // Scatter a cross-page interval and the mutable tail. A third interval fails at EOF without
+  // consuming any bytes or changing the framing of the next request.
+  const uint64_t read_uid = observed_uid(client, 101);
+  struct iovec suffix[] = {{output + 50, 11}, {output + 62, 3}};
+  kytestore_chunk_read_range_t items[] = {{page_payload - 16, 40, scatter, 2, 0},
+                                          {sizeof(data) - 11, 11, suffix, 1, 0},
+                                          {sizeof(data), 3, suffix + 1, 1, 0}};
+  memset(output, 0xff, sizeof(output));
+  check(kytestore_chunk_multi_read(client, 101, read_uid, items, 3, &error));
+  assert(!items[0].status && !items[1].status && items[2].status == KYTESTORE_READ_PAST_END);
+  assert(!memcmp(output + 30, data + page_payload - 16, 17) && !memcmp(output + 2, data + page_payload + 1, 23));
+  assert(!memcmp(output + 50, data + sizeof(data) - 11, 11) && output[62] == 0xff);
+  check(kytestore_chunk_multi_read(client, 101, read_uid == 1 ? 2 : 1, items, 3, &error));
+  assert(items[0].status == KYTESTORE_CONFLICT && items[1].status == KYTESTORE_CONFLICT &&
+         items[2].status == KYTESTORE_CONFLICT);
+  assert(kytestore_chunk_multi_read(client, 101, 0, items, 3, &error) == KYTESTORE_INVALID_ARGUMENT);
+  assert(kytestore_chunk_multi_read(client, 101, read_uid, NULL, 2, &error) == KYTESTORE_INVALID_ARGUMENT);
+  items[1].offset = items[0].offset + 1;
+  assert(kytestore_chunk_multi_read(client, 101, read_uid, items, 2, &error) == KYTESTORE_INVALID_ARGUMENT);
   assert(kytestore_chunk_read_unitv(client, 101, 0, 13, scatter, 2, &error) == KYTESTORE_INVALID_ARGUMENT);
   assert(kytestore_chunk_read_unit(client, 101, observed_uid(client, 101) ^ 1, 0, output, 1, &bytes, &error) ==
              KYTESTORE_CONFLICT &&

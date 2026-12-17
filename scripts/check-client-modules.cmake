@@ -78,9 +78,10 @@ foreach(entry IN ITEMS io_pool_create io_pool_create_elastic io_pool_destroy io_
     message(FATAL_ERROR "Missing private SDK runtime entry: ${entry}")
   endif()
 endforeach()
-if(NOT exports EQUAL 59 OR NOT symbols MATCHES "kytestore_client_open_target_rdma@@KYTESTORE_CLIENT_8" OR
+if(NOT exports EQUAL 60 OR NOT symbols MATCHES "kytestore_client_open_target_rdma@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_create_tagged@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_read_unitv@@KYTESTORE_CLIENT_8" OR
+   NOT symbols MATCHES "kytestore_chunk_multi_read@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_inspect_creation@@KYTESTORE_CLIENT_8" OR NOT symbols MATCHES "kytestore_chunk_read_unit@@KYTESTORE_CLIENT_8" OR NOT symbols MATCHES "kytestore_chunk_create_unit@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_client_resolve_disk@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_client_exchange_deadline@@KYTESTORE_CLIENT_8" OR

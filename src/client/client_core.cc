@@ -28,6 +28,7 @@
 #include "cooperative_condition.h"
 #include "kytestore/c/client.h"
 #include "protocol/chunk_pages.h"
+#include "protocol/multi_read_chunk.h"
 #include "sdk_io_slots.h"
 #include "transport/photon_request_context.h"
 
@@ -70,6 +71,8 @@ struct ClientCore::Impl : ClientCoreUtil {
   struct ReadDestination {
     ReadDestination(void* data = nullptr) : data(data) {}
     explicit ReadDestination(std::span<const iovec> buffers) : vectors(buffers) {}
+    explicit ReadDestination(std::span<kytestore_chunk_read_range_t> ranges) : sparse(ranges) {}
+    std::span<kytestore_chunk_read_range_t> sparse;  // Preplanned ranges borrowed until the lane completes.
     void* data = nullptr;            // Contiguous caller storage, including storage granted after admission.
     std::span<const iovec> vectors;  // Alternatively, ordered segments borrowed through synchronous completion.
   };
@@ -509,6 +512,10 @@ struct ClientCore::Impl : ClientCoreUtil {
         break;
       }
       case Operation::Read:
+        if (!first.read_output.sparse.empty()) {
+          result = Normalize(rpc.MultiReadChunk(first.id, first.unique_id, first.read_output.sparse, &group.trace));
+          break;
+        }
         if (group.count > 1) {
           std::array<iovec, ClientOptions::kMaxAppendBatch> segments;
           size_t count = 0;
@@ -671,7 +678,9 @@ struct ClientCore::Impl : ClientCoreUtil {
         return false;
       if (first.operation == Operation::Append)
         return first.append_parts.empty() && r.append_parts.empty() && (!pool || first.receipt_us == r.receipt_us);
-      if (first.operation != Operation::Read || !first.unique_id) return false;
+      if (first.operation != Operation::Read || !first.unique_id || !first.read_output.sparse.empty() ||
+          !r.read_output.sparse.empty())
+        return false;
       if (!segments) segments = std::max<size_t>(1, first.read_output.vectors.size());
       const auto extra = std::max<size_t>(1, r.read_output.vectors.size());
       if (extra > group.requests.size() || segments > group.requests.size() - extra) return false;
@@ -926,7 +935,7 @@ struct ClientCore::Impl : ClientCoreUtil {
       auto valid = ValidatePayload(length);
       if (!valid.ok()) return valid;
     }
-    if (op == Operation::Read && length && !output.data && output.vectors.empty() && !allocate)
+    if (op == Operation::Read && length && !output.data && output.vectors.empty() && output.sparse.empty() && !allocate)
       return {Code::kInvalidArgument, "null read buffer"};
     const auto begin = Clock::now();
     auto expires = begin + std::chrono::microseconds(options.timeout_us);
@@ -1137,6 +1146,12 @@ Result ClientCore::MarkReadOnly(uint64_t id, uint64_t unique_id, uint64_t observ
 }
 Result ClientCore::ReadInto(uint64_t id, uint64_t offset, size_t length, void* output, uint64_t uid) {
   return impl_->Submit(Operation::Read, id, offset, length, {}, uid, output);
+}
+Result ClientCore::MultiReadChunk(uint64_t id, uint64_t uid, std::span<kytestore_chunk_read_range_t> ranges) {
+  size_t bytes;
+  auto status = wire::MultiReadFrame::Validate(uid, ranges, bytes);
+  if (!status.ok()) return status;
+  return impl_->Submit(Operation::Read, id, ranges.front().offset, bytes, {}, uid, Impl::ReadDestination(ranges));
 }
 Result ClientCore::ReadUnitIntoV(uint64_t id, uint64_t uid, uint64_t offset, std::span<const iovec> output) {
   if (!uid) return {Code::kInvalidArgument, "unbound unit read"};

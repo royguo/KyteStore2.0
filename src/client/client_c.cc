@@ -8,6 +8,7 @@
 #include "common/text.h"
 #include "kytestore/c/client.h"
 #include "protocol/chunk_rpc.h"
+#include "protocol/multi_read_chunk.h"
 #include "sdk_runtime.h"
 
 using kytestore::client::ClientCore;
@@ -346,6 +347,14 @@ kytestore_status_t kytestore_chunk_read_unit(kytestore_client_t* client, uint64_
     auto result = client->core->ReadInto(id, offset, length, buffer, uid);
     if (result.ok()) *bytes_read = length;
     return result;
+  });
+}
+kytestore_status_t kytestore_chunk_multi_read(kytestore_client_t* client, uint64_t id, uint64_t uid,
+                                              kytestore_chunk_read_range_t* ranges, size_t count,
+                                              kytestore_error_t* error) {
+  return ClientCUtil::Guard(error, [&]() -> Result {
+    if (!client || !ranges || !kytestore::wire::MultiReadFrame::ValidCount(count)) return ClientCUtil::Invalid();
+    return client->core->MultiReadChunk(id, uid, {ranges, count});
   });
 }
 kytestore_status_t kytestore_chunk_read_unitv(kytestore_client_t* client, uint64_t id, uint64_t uid, uint64_t offset,

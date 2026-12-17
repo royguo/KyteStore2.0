@@ -85,6 +85,12 @@ class BlobConnections {
               bool& skipped, BlobRpcSlots* slots = nullptr, uint64_t revision = 0);
   Status Read(BlobId, const kyte::meta::ReadSlice::Unit&, uint64_t offset, std::span<const iovec> output, size_t length,
               bool probe, bool& skipped, BlobRpcSlots* slots, bool localize_range_fault = false, uint64_t revision = 0);
+#ifdef KYTE_BLOB_DATA_CLIENT
+  // Cached spans still use the cache's block planner. A sparse request must never skip a local hit.
+  bool CanMultiReadChunk() const { return !cache_; }
+  Status MultiReadChunk(BlobId, const kyte::meta::ReadSlice::Unit&, std::span<kytestore_chunk_read_range_t>,
+                        bool& skipped, BlobRpcSlots*);
+#endif
   bool HasCoolingDisks() const noexcept { return disk_health_.Cooling(); }
   using Unit = kyte::meta::ReadSlice::Unit;
   Status CheckDisk(BlobId, const Unit&, const std::shared_ptr<ChunkSdk>& bound = {}, bool last_read_source = false);
@@ -133,7 +139,8 @@ class BlobConnections {
   const kytestore_rdma_params_t rdma_;          // Immutable hints for this SDK, including later reconnects.
   memory::InstanceBudget::Lease pool_charge_;
 #ifdef KYTE_BLOB_DATA_CLIENT
-  Status ReadRemote(BlobId, const Unit&, uint64_t, std::span<const iovec>, size_t, bool, bool&, BlobRpcSlots*, bool);
+  Status ReadRemote(BlobId, const Unit&, uint64_t, std::span<const iovec>, size_t, bool, bool&, BlobRpcSlots*, bool,
+                    std::span<kytestore_chunk_read_range_t> sparse = {});
   std::unique_ptr<kytestore_chunk_cache, decltype(&kytestore_chunk_cache_destroy)> cache_{
       nullptr, kytestore_chunk_cache_destroy};
   Status EnsurePool();

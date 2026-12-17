@@ -281,13 +281,17 @@ class Peers final : public DiskContract {
       if (fault_ == Fault::MultiReadCrc || fault_ == Fault::MultiReadNewMap) {
         const uint64_t first = fault_ == Fault::MultiReadNewMap ? KYTESTORE_BLOB_MAX_CAPACITY_BYTES : 0;
         if (first) ReadExactly(h, first + 9, std::string_view(data_).substr(9, 16), false);
-        std::array<std::array<char, 16>, 3> buffers{};
+        // Include a disjoint interval alongside the corrupt or stale run so this exercises the
+        // MultiReadChunk reply and the original contiguous range localization in the same trial.
+        std::array<std::array<char, 16>, 4> buffers{};
         BlobReadRange ranges[] = {{first + 4112, buffers[0].data(), 16},
                                   {first + 4096, buffers[1].data(), 16},
-                                  {first + (fault_ == Fault::MultiReadCrc ? 4080U : 9U), buffers[2].data(), 16}};
+                                  {first + (fault_ == Fault::MultiReadCrc ? 4080U : 9U), buffers[2].data(), 16},
+                                  {first + 2017, buffers[3].data(), 16}};
         Completion done;
         Check(h.MultiPReadAsync(ranges, std::size(ranges), done), "submit multi-range read");
         const auto result = done.Wait();
+        Require(SparseReads() > 0, "disjoint reads never reached MultiReadChunk");
         Require(map_reads_ == before + 1, "batch did not share one metadata refresh");
         if (fault_ == Fault::MultiReadCrc) {
           Require(result.code == KYTESTORE_CRC_FAILED && ranges[1].status.code == result.code &&
