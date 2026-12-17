@@ -29,7 +29,7 @@ class Stream {
   friend class InputStream;
   friend class OutputStream;
   enum class Mode { Read, Create, Replace, Append };
-  Status Bind(Client& client, std::string_view path, Mode mode);
+  Status Bind(Client& client, std::string_view path, Mode mode, bool create_parents = false);
   Client* client_ = nullptr;  // Non-owning, null before Open and after Close.
   FileHandle file_;           // The only lease and cursor for this stream.
 };

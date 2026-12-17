@@ -136,11 +136,11 @@ static void Streams(Client& client, hdfs::FileSystem& fs) {
   CHECK(pos == 5);
   OK(reader.Available(pos));
   CHECK(pos == 0);
-  OK(reader.Seek(30));
+  CHECK(reader.Seek(30).code == KYTESTORE_READ_PAST_END);
   OK(reader.Skip(2, pos));
   CHECK(pos == 0);
   OK(reader.GetPos(pos));
-  CHECK(pos == 30);
+  CHECK(pos == 7);
 
   // Deleting the tree releases both names. Neither stream may start following
   // a different inode after its original name is reused.
@@ -280,7 +280,7 @@ static void CrossOwner(Client& client, hdfs::FileSystem& fs) {
   OK(fs.Rename("/move-from/file", dir));
   OK(fs.Rename("/move-from/nested", dir));
   hdfs::OutputStream output;
-  CHECK(fs.Create(dir + "/file", true, output).code == KYTESTORE_UNSUPPORTED);
+
   OK(client.Stat(dir + "/file", entry));
   CHECK(entry.inode == id && entry.size == 3);
   auto start = client.GetClientStats().peer_rpcs;
@@ -288,6 +288,8 @@ static void CrossOwner(Client& client, hdfs::FileSystem& fs) {
   OK(fs.IsFile(dir + "/file", regular));
   CHECK(regular && client.GetClientStats().peer_rpcs == start + 2);
   OK(fs.Append(dir + "/file", output));
+  hdfs::OutputStream competitor;
+  CHECK(fs.Create(dir + "/file", true, competitor).code == KYTESTORE_BUSY);
   FileHandle shared;
   CHECK(client.OpenFile(dir + "/file", shared).code == KYTESTORE_BUSY);
   CHECK(client.PWrite(dir + "/file", 0, "x").code == KYTESTORE_BUSY);
@@ -311,6 +313,25 @@ static void CrossOwner(Client& client, hdfs::FileSystem& fs) {
   OK(fs.Truncate(dir + "/file", 2));
   OK(client.ReadFile(dir + "/file", value));
   CHECK(value == "ol");
+  OK(client.Link(dir + "/file", "/move-from/alias"));
+  OK(fs.Open(dir + "/file", reader));
+  OK(fs.Create(dir + "/file", true, competitor));
+  OK(competitor.Write("fresh"));
+  OK(competitor.Close());
+  OK(client.Stat(dir + "/file", entry));
+  CHECK(entry.inode != id && entry.size == 5);
+  OK(reader.Read(10, value));
+  CHECK(value == "ol");
+  OK(reader.Close());
+  OK(client.ReadFile("/move-from/alias", value));
+  CHECK(value == "ol");
+  OK(fs.Rename("/move-from/alias", dir + "/file", RenameMode::kReplace));
+  OK(client.Stat(dir + "/file", entry));
+  CHECK(entry.inode == id && entry.size == 2);
+  OK(fs.ListStatus(dir, [](const auto& item) {
+    CHECK(item.path.find(".neofs-create-") == std::string::npos);
+    return Status{};
+  }));
   OK(fs.Delete(dir, true));
   OK(fs.Delete("/move-from", false));
 
@@ -322,6 +343,100 @@ static void CrossOwner(Client& client, hdfs::FileSystem& fs) {
   OK(client.ReadFile("/permanent-test/keep", value));
   CHECK(value == "safe");
   OK(client.Unlink("/permanent-test/keep"));
+}
+
+static void PagingAndStreams(Client& client, hdfs::FileSystem& fs) {
+  bool yes;
+  const auto rpc = client.GetClientStats().peer_rpcs;
+  for (auto cap : {"fs.capability.paths.append", "FS.CAPABILITY.PATHS.TRUNCATE", "fs.capability.lease.recoverable",
+                   "fs.capability.virtual.block.locations"}) {
+    OK(fs.HasPathCapability("future", cap, yes));
+    CHECK(yes);
+  }
+  OK(fs.HasPathCapability("future", "fs.capability.paths.acls", yes));
+  CHECK(!yes && client.GetClientStats().peer_rpcs == rpc);
+  CHECK(fs.HasPathCapability("future", "", yes).code == KYTESTORE_INVALID_ARGUMENT);
+  hdfs::OutputStream writer;
+  CHECK(fs.CreateNonRecursive("pages/sub/data", true, writer).code == KYTESTORE_NOT_FOUND);
+  OK(fs.Create("pages/sub/data", writer));
+  CHECK(writer.HasCapability("hsync") && writer.HasCapability("hflush") && !writer.HasCapability("abort"));
+  std::string data(2 * kMaxRangeBytes + 19, 'A'), result;
+  data[kMaxRangeBytes] = 'B';
+  data.back() = 'C';
+  size_t bytes;
+  OK(writer.Write(data, bytes));
+  CHECK(bytes == data.size());
+  OK(writer.Close());
+  CHECK(writer.Write("!", bytes).code == KYTESTORE_CLOSED && bytes == 0);
+  hdfs::InputStream reader;
+  OK(fs.Open("pages/sub/data", reader));
+  CHECK(reader.HasCapability("in:readvectored") && !reader.HasCapability("hsync"));
+  OK(reader.Read(1, data.size() + 10, result));
+  CHECK(result == data.substr(1));
+  uint64_t pos;
+  OK(reader.GetPos(pos));
+  CHECK(!pos);
+  OK(reader.Read(data.size() + 1, result));
+  CHECK(result == data);
+  OK(reader.Seek(data.size()));
+  OK(reader.Read(UINT32_MAX, result));
+  CHECK(result.empty());
+  OK(reader.Close());
+  OK(fs.CreateNewFile("pages/items/one", yes));
+  CHECK(yes);
+  OK(fs.CreateNewFile("pages/items/one", yes));
+  CHECK(!yes);
+  OK(fs.CreateNewFile("pages/items/two"));
+  CHECK(fs.Rename("pages/items/one", "pages/items/two", RenameMode::kNoReplace).code == KYTESTORE_ALREADY_EXISTS);
+  hdfs::StatusIterator it;
+  std::optional<hdfs::LocatedFileStatus> row;
+  CHECK(it.Next(row).code == KYTESTORE_CLOSED);
+  CHECK(fs.ListStatusIterator("pages", it, 0).code == KYTESTORE_INVALID_ARGUMENT);
+  auto only = [](std::string_view name) { return name.ends_with("/one"); };
+  OK(fs.ListStatusIterator("pages/items", it, 1, only));
+  std::optional<hdfs::FileStatus> item;
+  OK(it.Next(item));
+  CHECK(item && only(item->path));
+  OK(it.Next(item));
+  CHECK(!item);
+  OK(fs.ListFiles("pages", true, it, 1));
+  size_t count = 0, filled = 0;
+  while (true) {
+    OK(it.Next(row));
+    if (!row) break;
+    ++count;
+    CHECK(!row->status.directory);
+    BlockList blocks;
+    const auto before = client.GetClientStats().peer_rpcs;
+    OK(fs.GetFileBlockLocations(row->status, 0, UINT64_MAX, blocks));
+    CHECK(before == client.GetClientStats().peer_rpcs && blocks.count == row->blocks.count);
+    if (blocks.count) {
+      ++filled;
+      CHECK(blocks.At(0)->length == data.size());
+    }
+  }
+  CHECK(count == 3 && filled == 1);
+  OK(it.Next(row));
+  CHECK(!row);
+  OK(fs.ListStatusIterator("pages/sub/data", it));
+  OK(it.Next(row));
+  CHECK(row && row->status.length == data.size());
+  OK(it.Next(row));
+  CHECK(!row);
+  const std::string_view paths[]{"pages/items", "pages/sub"};
+  count = 0;
+  auto visit = [&](const auto&) {
+    ++count;
+    return Status{};
+  };
+  OK(fs.ListStatus(paths, only, visit));
+  OK(fs.GlobStatus("pages/*/*", only, visit));
+  OK(fs.ListLocatedStatus("pages/items", only, visit));
+  CHECK(count == 3);
+  CHECK(fs.GlobStatus("pages/missing", only, visit).code == KYTESTORE_NOT_FOUND);
+  OK(fs.GlobStatus("pages/missing*", only, visit));
+  CHECK(count == 3);
+  OK(fs.Delete("pages", true));
 }
 
 static void Mixed(const char* endpoint) {
@@ -338,10 +453,12 @@ static void Mixed(const char* endpoint) {
   OK(native.GetWorkingDirectory(path));
   CHECK(path == "/adapters-hdfs");
   OK(fs.MakeQualified("./x", name));
-  OK(fs.ResolvePath(name, path));
+  OK(native.ResolvePath(name, path));
   CHECK(name == uri + "/adapters-hdfs/x" && path == "/adapters-hdfs/x");
   CHECK(fs.ResolvePath("neofs://other/fs", path).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(native.GetClientStats().peer_rpcs == initial);
+  CHECK(fs.ResolvePath(name, path).code == KYTESTORE_NOT_FOUND);
+  PagingAndStreams(native, fs);
   OK(fs.Mkdirs("sub"));
   Streams(native, fs);
   Directories(native, fs);
@@ -352,8 +469,10 @@ static void Mixed(const char* endpoint) {
   CHECK(path == "/adapters-hdfs/sub");
 
   hdfs::OutputStream output{};
-  CHECK(fs.Create("missing/child", output).code == KYTESTORE_NOT_FOUND);
+  CHECK(fs.CreateNonRecursive("missing/child", output).code == KYTESTORE_NOT_FOUND);
   OK(fs.Create(name, output));
+  OK(fs.ResolvePath(name, path));
+  CHECK(path == "/adapters-hdfs/x");
   const auto before = native.GetClientStats().peer_rpcs;
   CHECK(fs.Create("ignored", output).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(native.GetClientStats().peer_rpcs == before);

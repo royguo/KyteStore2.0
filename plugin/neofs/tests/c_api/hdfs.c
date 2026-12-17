@@ -76,6 +76,62 @@ static void recovery(neofs_client_t* c, const char* name) {
   CHECK(n == 4 && !memcmp(buffer, "abc!", 4));
   OK(neofs_unlink(c, name));
 }
+static uint8_t keep(void* ctx, const char* path) {
+  (void)ctx;
+  return strstr(path, "/target") != NULL;
+}
+static void paging(neofs_client_t* c) {
+  uint8_t yes;
+  OK(neofs_hdfs_has_path_capability(c, "paged", "fs.capability.paths.append", &yes));
+  CHECK(yes);
+  neofs_hdfs_output_stream_t* w = NULL;
+  CHECK(neofs_hdfs_create_non_recursive(c, "paged/test", 0, &w) == KYTESTORE_NOT_FOUND && !w);
+  OK(neofs_hdfs_create_if_absent(c, "paged/target", &yes));
+  CHECK(yes);
+  OK(neofs_hdfs_create_non_recursive(c, "paged/test", 0, &w));
+  OK(neofs_hdfs_output_has_capability(w, "hflush", &yes));
+  CHECK(yes);
+  size_t size;
+  OK(neofs_hdfs_write_progress(w, (neofs_bytes_t){"test", 4}, &size));
+  CHECK(size == 4);
+  OK(neofs_hdfs_output_close(w));
+  neofs_hdfs_output_free(w);
+  OK(neofs_hdfs_rename_exact(c, "paged/test", "paged/target", 1));
+  neofs_hdfs_input_stream_t* in = NULL;
+  CHECK(neofs_hdfs_open_with_buffer(c, "paged/target", 0, &in) == KYTESTORE_INVALID_ARGUMENT);
+  OK(neofs_hdfs_open_with_buffer(c, "paged/target", 2, &in));
+  char buf[4];
+  OK(neofs_hdfs_read(in, buf, sizeof(buf), &size));
+  CHECK(size == 4 && !memcmp(buf, "test", 4));
+  OK(neofs_hdfs_input_has_capability(in, "in:readvectored", &yes));
+  CHECK(yes);
+  neofs_hdfs_input_free(in);
+  int n = 0;
+  const char* names[] = {"paged", "paged/target"};
+  OK(neofs_hdfs_list_status_filtered(c, names, 2, keep, count, &n));
+  OK(neofs_hdfs_glob_status_filtered(c, "paged/*", keep, count, &n));
+  OK(neofs_hdfs_list_located_status_filtered(c, "paged", keep, location, &n));
+  OK(neofs_hdfs_list_files_located(c, "paged", 1, location, &n));
+  CHECK(n == 5);
+  neofs_hdfs_iterator_t* it = NULL;
+  neofs_hdfs_file_status_t row;
+  neofs_block_list_t blocks;
+  CHECK(neofs_hdfs_list_status_iterator(c, "paged", 0, &it) == KYTESTORE_INVALID_ARGUMENT && !it);
+  OK(neofs_hdfs_list_status_iterator(c, "paged", 1, &it));
+  OK(neofs_hdfs_iterator_next(it, &row, NULL, &yes));
+  CHECK(yes && row.length == 4);
+  OK(neofs_hdfs_get_file_block_locations_from_status(&row, 0, UINT64_MAX, &blocks));
+  CHECK(blocks.count == 1);
+  OK(neofs_hdfs_iterator_next(it, &row, NULL, &yes));
+  CHECK(!yes);
+  neofs_hdfs_iterator_free(it);
+  it = NULL;
+  OK(neofs_hdfs_list_files_iterator(c, "paged", 1, 1, &it));
+  OK(neofs_hdfs_iterator_next(it, &row, &blocks, &yes));
+  CHECK(yes && blocks.count == 1);
+  neofs_hdfs_iterator_free(it);
+  OK(neofs_hdfs_delete(c, "paged", 1));
+}
 static void operations(neofs_client_t* c) {
   const char* name = "test/file";
   OK(neofs_hdfs_mkdirs(c, "test"));
@@ -244,8 +300,8 @@ static void mixed(const char* endpoint) {
   OK(neofs_hdfs_get_working_directory(c, text, sizeof(text), &required));
   CHECK(strcmp(text, "/c-hdfs/nested") == 0);
   operations(c);
-  OK(neofs_hdfs_resolve_path(c, "../file", text, sizeof(text), &required));
-  CHECK(strcmp(text, "/c-hdfs/file") == 0);
+  CHECK(neofs_hdfs_resolve_path(c, "../file", text, sizeof(text), &required) == KYTESTORE_NOT_FOUND);
+  paging(c);
   OK(neofs_hdfs_make_qualified(c, "../file", text, sizeof(text), &required));
   CHECK(strstr(text, "://") && strstr(text, "/c-hdfs/file"));
   neofs_hdfs_output_stream_t* output = NULL;

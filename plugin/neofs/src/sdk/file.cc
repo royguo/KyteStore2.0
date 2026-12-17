@@ -50,6 +50,40 @@ Status Client::OpenFile(std::string_view path, FileHandle& out, OpenOptions opti
 Status Client::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options) const {
   return OpenAt(parent, name, out, options, OpenMode::Standard);
 }
+// Capture cwd once. Keep parent creation off the fast path. Retry only a
+// definitive missing parent, never an uncertain result of a mutation.
+template <typename Create>
+static Status WithParents(const Client& client, std::string_view path, bool recursive, Create create) {
+  std::string absolute;
+  auto s = client.ResolvePath(path, absolute);
+  if (!s.ok()) return s;
+  internal::Leaf leaf;
+  if (!leaf.Split(absolute)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  s = create(absolute);
+  if (!recursive || s.code != KYTESTORE_NOT_FOUND || leaf.parent == "/") return s;
+  s = client.MkdirAll(leaf.parent);
+  return s.ok() ? create(absolute) : s;
+}
+Status Client::CreateStream(std::string_view path, FileHandle& out, bool overwrite, bool create_parents) const {
+  return WithParents(*this, path, create_parents, [&](std::string_view name) {
+    if (overwrite) return CreateOrReplace(name, out, WriterMode::kExclusive);
+    return OpenFile(
+        name, out,
+        {.access = FileAccess::kWriteOnly, .create = true, .exclusive = true, .writer_mode = WriterMode::kExclusive});
+  });
+}
+Status Client::CreateEmptyFile(std::string_view path, bool& created) const {
+  Entry entry;
+  auto s = WithParents(*this, path, true, [&](std::string_view name) {
+    auto status = CreateFile(name, entry);
+    if (status.ok() || status.code == KYTESTORE_ALREADY_EXISTS) {
+      created = status.ok();
+      return Status{};
+    }
+    return status;
+  });
+  return s;
+}
 Status Client::CreateOrReplace(std::string_view path, FileHandle& out, WriterMode mode) const {
   internal::Leaf leaf;
   std::string storage;
@@ -143,12 +177,22 @@ Status Client::FSync(const DirectoryHandle& directory) const {
   return impl_->At(directory, [&](Inode id) { return impl_->ops.SyncDir(id); });
 }
 Status Client::Read(const FileHandle& h, uint32_t length, std::string& out) const {
+  if (length > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+  return ReadStream(h, length, out);
+}
+Status Client::ReadStream(const FileHandle& h, uint32_t length, std::string& out, uint32_t buffer_bytes) const {
   auto s = impl_->Check(h, Impl::Use::Read);
-  return s.ok() ? h.state_->Read(impl_->ops, length, out) : s;
+  return s.ok() ? h.state_->Read(impl_->ops, length, out, buffer_bytes) : s;
 }
 Status Client::Write(const FileHandle& h, std::string_view data) const {
+  if (data.size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+  size_t confirmed;
+  return Write(h, data, confirmed);
+}
+Status Client::Write(const FileHandle& h, std::string_view data, size_t& confirmed) const {
+  confirmed = 0;
   auto s = impl_->Check(h, Impl::Use::Write);
-  return s.ok() ? h.state_->Write(impl_->ops, data) : s;
+  return s.ok() ? h.state_->Write(impl_->ops, data, confirmed) : s;
 }
 Status Client::Seek(const FileHandle& h, int64_t displacement, SeekWhence whence, uint64_t& position) const {
   auto s = impl_->Check(h);
@@ -202,6 +246,14 @@ Status Client::PRead(DirectoryRef parent, std::string_view name, uint64_t offset
 Status Client::PRead(const FileHandle& h, uint64_t offset, uint32_t length, std::string& out) const {
   auto s = impl_->Check(h, Impl::Use::Read);
   return s.ok() ? impl_->ReadAt(h.state_->file->key, offset, length, out) : s;
+}
+Status Client::PReadStream(const FileHandle& h, uint64_t offset, uint32_t length, std::string& out,
+                           uint32_t buffer_bytes) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  if (!s.ok()) return s;
+  return internal::ReadStream(offset, length, out, buffer_bytes, [&](uint64_t pos, uint32_t count, std::string& part) {
+    return impl_->ReadAt(h.state_->file->key, pos, count, part);
+  });
 }
 std::future<ReadResult> Client::PReadAsync(std::string_view path, uint64_t offset, uint32_t length) const {
   internal::Leaf leaf;

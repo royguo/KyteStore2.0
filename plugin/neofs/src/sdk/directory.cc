@@ -141,11 +141,13 @@ Status Client::IsFile(std::string_view path, bool& found) const { return HasType
 Status Client::IsDirectory(std::string_view path, bool& found) const { return HasType(path, true, found); }
 
 BlockList BlockList::ForFile(const FileInfo& file, uint64_t start, uint64_t length) {
-  const auto block = file.BlockSize();
-  if (!block || !length || start >= file.size) return {};
+  return ForLength(file.size, file.BlockSize(), start, length);
+}
+BlockList BlockList::ForLength(uint64_t size, uint64_t block, uint64_t start, uint64_t length) {
+  if (!block || !length || start >= size) return {};
   const auto first = start / block;
-  const auto last = (start + std::min(length, file.size - start) - 1) / block;
-  return {first * block, last - first + 1, file.size, block};
+  const auto last = (start + std::min(length, size - start) - 1) / block;
+  return {first * block, last - first + 1, size, block};
 }
 std::optional<BlockLocation> BlockList::At(uint64_t index) const {
   if (index >= count || !block_size || first >= file_size || index > (file_size - first - 1) / block_size)
@@ -324,64 +326,95 @@ Status Client::GetContentSummary(std::string_view path, ContentSummary& out) con
   return s;
 }
 
+void StatusIterator::Push(Inode id) {
+  DirectoryHandle dir;
+  dir.cluster_ = cluster_;
+  dir.filesystem_ = filesystem_;
+  dir.directory_ = id;
+  stack_.push_back({dir, path_.size(), {}});
+}
+Status Client::ListStatusIterator(std::string_view path, StatusIterator& out, uint32_t page_size, bool recursive,
+                                  bool files_only) const {
+  if (!page_size || page_size > kMaxList) return Error(KYTESTORE_INVALID_ARGUMENT);
+  StatusIterator it;
+  auto s = ResolvePath(path, it.path_);
+  if (!s.ok()) return s;
+  FileInfo start;
+  s = Stat(it.path_, start);
+  if (!s.ok()) return s;
+  it.client_ = this;
+  it.cluster_ = impl_->info.cluster_id;
+  it.filesystem_ = impl_->info.filesystem_id;
+  it.limit_ = page_size;
+  it.recursive_ = recursive;
+  it.files_only_ = files_only;
+  if (start.directory)
+    it.Push(start.inode);
+  else
+    it.single_ = std::move(start);
+  out = std::move(it);
+  return {};
+}
+Status StatusIterator::Next(std::string& absolute, std::optional<FileInfo>& entry) {
+  if (!client_) return Error(KYTESTORE_CLOSED);
+  if (single_) {
+    absolute = path_;
+    entry = std::move(single_);
+    single_.reset();
+    return {};
+  }
+  while (!stack_.empty()) {
+    auto& frame = stack_.back();
+    path_.resize(frame.prefix);
+    if (frame.slot == frame.page.entries.size()) {
+      if (frame.slot && frame.page.next.empty()) {
+        stack_.pop_back();
+        continue;
+      }
+      auto s = client_->ListFiles(frame.dir, frame.page.next, limit_, frame.page);
+      if (!s.ok()) return s;
+      frame.slot = 0;
+      if (frame.page.entries.empty()) {
+        stack_.pop_back();
+        continue;
+      }
+    }
+    auto& item = frame.page.entries[frame.slot];
+    if (path_.size() != 1) path_ += '/';
+    path_ += item.name;
+    if (path_.size() > kMaxPathBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+    ++frame.slot;
+    const bool skip = files_only_ && item.directory;
+    const auto child = recursive_ && item.directory ? item.inode : 0;
+    if (!skip) {
+      absolute = path_;
+      entry = std::move(item);
+    }
+    if (child) Push(child);
+    if (!skip) return {};
+  }
+  entry.reset();
+  return {};
+}
 Status Client::Walk(std::string_view path, bool recursive, bool files_only, const Visitor& visit,
                     ContentSummary* counts) const {
   if (!visit && !counts) return Error(KYTESTORE_INVALID_ARGUMENT);
+  StatusIterator it;
+  auto s = ListStatusIterator(path, it, 64, recursive, files_only);
+  if (!s.ok()) return s;
+  if (counts && !it.single_) counts->directory_count = 1;
   std::string absolute;
-  auto s = ResolvePath(path, absolute);
-  if (!s.ok()) return s;
-  FileInfo start;
-  s = Stat(absolute, start);
-  if (!s.ok()) return s;
-  auto emit = [&](const FileInfo& info) -> Status {
-    if (!counts) return files_only && info.directory ? Status{} : visit(absolute, info);
-    auto& number = info.directory ? counts->directory_count : counts->file_count;
-    if (number == UINT64_MAX || info.size > UINT64_MAX - counts->length) return Error(KYTESTORE_LENGTH_OVERFLOW);
-    ++number;
-    counts->length += info.size;
-    return {};
-  };
-  if (!start.directory) return emit(start);
-  if (counts) counts->directory_count = 1;
-  FilesystemInfo fs;
-  s = GetFilesystemInfo(fs);
-  if (!s.ok()) return s;
-  // One bounded page per ancestor. Descend using the identity already
-  // returned by the parent page, without looking up each child again.
-  struct Frame {
-    DirectoryHandle directory;  // Stable even if an ancestor moves.
-    size_t path_length;         // Prefix of the shared absolute path.
-    Listing page;               // Direct children and the next opaque cursor.
-    size_t slot = 0;            // Next child within the page.
-  };
-  std::vector<Frame> stack;
-  auto push = [&](Inode id) -> Status {
-    DirectoryHandle dir;
-    dir.cluster_ = fs.cluster_id;
-    dir.filesystem_ = fs.filesystem_id;
-    dir.directory_ = id;
-    stack.push_back({dir, absolute.size(), {}});
-    return ListFiles(dir, {}, 64, stack.back().page);
-  };
-  s = push(start.inode);
-  while (s.ok() && !stack.empty()) {
-    auto& current = stack.back();
-    absolute.resize(current.path_length);
-    if (current.slot == current.page.entries.size()) {
-      if (current.page.next.empty()) {
-        stack.pop_back();
-      } else {
-        s = ListFiles(current.directory, current.page.next, 64, current.page);
-        current.slot = 0;
-      }
+  std::optional<FileInfo> row;
+  while ((s = it.Next(absolute, row)).ok() && row) {
+    if (!counts) {
+      s = visit(absolute, *row);
+      if (!s.ok()) return s;
       continue;
     }
-    const auto& item = current.page.entries[current.slot++];
-    if (absolute.size() != 1) absolute += '/';
-    absolute += item.name;
-    if (absolute.size() > kMaxPathBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
-    s = emit(item);
-    if (s.ok() && recursive && item.directory) s = push(item.inode);
+    auto& number = row->directory ? counts->directory_count : counts->file_count;
+    if (number == UINT64_MAX || row->size > UINT64_MAX - counts->length) return Error(KYTESTORE_LENGTH_OVERFLOW);
+    ++number;
+    counts->length += row->size;
   }
   return s;
 }

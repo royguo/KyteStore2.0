@@ -28,6 +28,8 @@ struct Listing {
 // An immutable directory identity for repeated calls, including from other SDKs on this filesystem.
 // Follows renames. Does not pin a deleted directory, hold a lease or require a close operation.
 class DirectoryHandle {
+  friend class StatusIterator;
+
  public:
   bool operator==(const DirectoryHandle&) const = default;
   DirectoryHandle() = default;  // Invalid until OpenDir succeeds.
@@ -68,5 +70,32 @@ class DirectoryStream {
   Listing page_;               // Current page and opaque cursor to the next page.
   size_t offset_ = 0;          // Next unread entry in the current page.
   bool end_ = false;           // Last page fetched. Buffered entries may remain.
+};
+
+class Client;
+// Pull one file or directory entry at a time. The opening Client must outlive this cursor.
+// Each level retains at most one page. A failed fetch can be retried with Next.
+class StatusIterator {
+ public:
+  Status Next(std::string& absolute, std::optional<FileInfo>& entry);
+
+ private:
+  friend class Client;
+  struct Frame {
+    DirectoryHandle dir;  // Stable directory identity from Stat or the parent page.
+    size_t prefix;        // Parent path length, restored after descent.
+    Listing page;         // Empty before the first fetch.
+    size_t slot = 0;      // Next child in the page.
+  };
+  void Push(Inode id);
+  const Client* client_ = nullptr;  // Borrowed until iteration stops.
+  uint64_t cluster_ = 0;            // Cluster of the opening client.
+  uint64_t filesystem_ = 0;         // Validates handles across format changes.
+  uint32_t limit_ = 0;              // Maximum rows per page.
+  bool recursive_ = false;          // Descend into children.
+  bool files_only_ = false;         // Skip directories when listing files.
+  std::string path_;                // Current absolute path.
+  std::optional<FileInfo> single_;  // A file argument yields one row.
+  std::vector<Frame> stack_;        // Depth first traversal, no server-side cursor.
 };
 }  // namespace neofs::sdk

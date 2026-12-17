@@ -31,6 +31,9 @@ class Client {
   // Local only. The path can be selected before a directory exists.
   Status SetWorkingDirectory(std::string_view path);
   Status ResolvePath(std::string_view path, std::string& absolute) const;
+  Status ResolveExistingPath(std::string_view path, std::string& absolute) const;
+  // Local feature discovery, including for paths that do not exist yet.
+  Status HasPathCapability(std::string_view path, std::string_view capability, bool& supported) const;
   Status MakeQualified(std::string_view path, std::string& uri) const;
   uint64_t GetDefaultBlockSize() const { return kDefaultBlockSize; }
   uint16_t GetDefaultReplication() const { return kDefaultReplication; }
@@ -90,6 +93,9 @@ class Client {
   // overload of ListFiles visits only files. Paths are absolute. Returning
   // an error stops the walk. References are valid only for this callback.
   using Visitor = std::function<Status(std::string_view, const FileInfo&)>;
+
+  Status ListStatusIterator(std::string_view path, StatusIterator& out, uint32_t page_size = 64, bool recursive = false,
+                            bool files_only = false) const;
   Status ListStatus(std::string_view path, const Visitor& visit) const;
   // Match path components, returning absolute paths in byte order. No match for a pattern is OK.
   Status GlobStatus(std::string_view pattern, const Visitor& visit) const;
@@ -146,8 +152,10 @@ class Client {
   // Readers may coexist. The final duplicate close or owner-side expiry releases the lease.
   Status OpenFile(std::string_view path, FileHandle& out, OpenOptions options = {}) const;
   Status OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options = {}) const;
-  // Create a fresh writable inode and replace the binding in one owner edit. Existing handles
-  // and other links retain the old inode. A foreign victim returns UNSUPPORTED without mutation.
+  // Exclusive streams. Missing parents are optional. Empty creation returns false on an existing name.
+  Status CreateStream(std::string_view path, FileHandle& out, bool overwrite, bool create_parents) const;
+  Status CreateEmptyFile(std::string_view path, bool& created) const;
+  // Replace the binding with a fresh inode. Open readers and aliases retain the old one.
   Status CreateOrReplace(std::string_view path, FileHandle& out, WriterMode mode = WriterMode::kShared) const;
   // Open an existing file for sequential append. The initial position is the observed EOF.
   Status OpenAppend(std::string_view path, FileHandle& out, WriterMode mode = WriterMode::kShared) const;
@@ -169,7 +177,12 @@ class Client {
   Status FSync(const DirectoryHandle& directory) const;
   // Sequential and vectored IO.
   // Copies of a handle share one serialized position. Separate opens have
-  // independent positions. A request transfers at most kMaxRangeBytes.
+  // independent positions. Ordinary calls transfer up to kMaxRangeBytes.
+  // ReadStream and progress-reporting Write keep one lock across fragments.
+  Status ReadStream(const FileHandle& handle, uint32_t length, std::string& out,
+                    uint32_t buffer_bytes = kMaxRangeBytes) const;
+  Status PReadStream(const FileHandle& handle, uint64_t offset, uint32_t length, std::string& out,
+                     uint32_t buffer_bytes = kMaxRangeBytes) const;
   // Read is short at EOF. Write accepts the entire buffer or reports an error.
   // On OUTCOME_UNKNOWN reconcile the write before proceeding or retrying.
   Status Read(const FileHandle& handle, uint32_t length, std::string& out) const;
@@ -177,6 +190,8 @@ class Client {
   // leaves the result and sequential position unchanged.
   Status ReadFully(const FileHandle& handle, uint64_t offset, size_t length, std::string& out) const;
   Status Write(const FileHandle& handle, std::string_view data) const;
+  // Bytes confirmed before an error. A lost reply can leave one more fragment committed.
+  Status Write(const FileHandle& handle, std::string_view data, size_t& confirmed) const;
   // kData and kHole take an absolute offset. NOT_FOUND means at/past EOF
   // or no later data. EOF is an implicit hole when starting before EOF.
   Status Seek(const FileHandle& handle, int64_t displacement, SeekWhence whence, uint64_t& position) const;
@@ -198,7 +213,7 @@ class Client {
   Status CopyFileRange(const FileHandle& source, uint64_t from, const FileHandle& target, uint64_t to, uint64_t count,
                        uint64_t& copied) const;
   // Positioned IO, explicit Append and Truncate leave the sequential position unchanged.
-  // Offsets and lengths are bytes, at most kMaxRangeBytes per IO. Short reads at EOF succeed.
+  // Individual requests transfer at most kMaxRangeBytes. Short reads at EOF succeed.
   // Unwritten ranges read as zero. Append returns the offset assigned by the inode owner.
   Status PRead(std::string_view path, uint64_t offset, uint32_t length, std::string& out) const;
   Status PRead(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length, std::string& out) const;

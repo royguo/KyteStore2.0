@@ -33,7 +33,7 @@ class Service {
   Status Exchange(uint16_t shard, const Request&, Reply&);
   Status Save(const NamespaceEdit&);
   Status Finish(NamespaceEdit&);
-  Status Coordinate(const Request*, Inode expected = 0);
+  Status Coordinate(const Request*, Inode expected = 0, uint32_t admission = 0);
   std::mutex moves_;      // Serializes rare cross-shard operations outside the FIFO.
   SendCommand exchange_;  // Authenticated NM peer calls. Immutable after Start.
   bool Recover(const Status& reason, PublishedPrefix expected);

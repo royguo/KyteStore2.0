@@ -154,6 +154,17 @@ Status FileSystem::Participate(const Request& r, Reply& out) {
   if (phase == Phase::Prepare) {
     if (m.serial == serial_) return lock_ == Lock::Prepared ? Status{} : Conflict();
     if (lock_ != Lock::Released || m.state != Decision::Preparing) return Conflict();
+    // Prepare serializes the writer check with new grants on the victim
+    // owner. A committed decision must replay without rechecking the clock.
+    if (r.destination) {
+      if (m.directory || m.edit.op != Op::Replace ||
+          (r.destination != kOpenReplace && r.destination != (kOpenReplace | kOpenSingleWriter)))
+        return Error(KYTESTORE_INVALID_ARGUMENT);
+      if (m.target && Local(m.target)) {
+        auto s = CheckWriters(t, m.target, static_cast<uint32_t>(r.destination));
+        if (!s.ok()) return s;
+      }
+    }
     auto s = StageNamespaceEdit(m, true);
     return s.ok() ? persist(Lock::Prepared) : s;
   }

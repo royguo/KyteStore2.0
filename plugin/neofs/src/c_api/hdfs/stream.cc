@@ -44,6 +44,12 @@ struct neofs_hdfs_output_stream : neofs::c_api::OwnedStream<neofs::sdk::hdfs::Ou
 using namespace neofs::sdk;
 using namespace neofs::c_api;
 extern "C" {
+neofs_status_t neofs_hdfs_open_with_buffer(neofs_client_t* c, const char* path, uint32_t buffer_bytes,
+                                           neofs_hdfs_input_stream_t** out) {
+  return Bind(c, path, out, [buffer_bytes](const auto& fs, const char* name, auto& stream) {
+    return fs.Open(name, buffer_bytes, stream);
+  });
+}
 neofs_status_t neofs_hdfs_open(neofs_client_t* c, const char* path, neofs_hdfs_input_stream_t** out) {
   return Bind(c, path, out, [](const auto& fs, const char* name, auto& stream) { return fs.Open(name, stream); });
 }
@@ -55,6 +61,35 @@ neofs_status_t neofs_hdfs_create_with_overwrite(neofs_client_t* c, const char* p
   return Bind(c, path, out, [overwrite](const auto& fs, const char* name, auto& stream) {
     Require(overwrite <= 1);
     return fs.Create(name, overwrite, stream);
+  });
+}
+neofs_status_t neofs_hdfs_create_non_recursive(neofs_client_t* c, const char* path, uint8_t overwrite,
+                                               neofs_hdfs_output_stream_t** out) {
+  return Bind(c, path, out, [overwrite](const auto& fs, const char* name, auto& stream) {
+    Require(overwrite <= 1);
+    return fs.CreateNonRecursive(name, overwrite, stream);
+  });
+}
+neofs_status_t neofs_hdfs_write_progress(neofs_hdfs_output_stream_t* stream, neofs_bytes_t data, size_t* confirmed) {
+  return Call([&]() -> Status {
+    Require(stream && confirmed);
+    return stream->value.Write(Bytes(data), *confirmed);
+  });
+}
+neofs_status_t neofs_hdfs_input_has_capability(neofs_hdfs_input_stream_t* stream, const char* name,
+                                               uint8_t* supported) {
+  return Call([&]() -> Status {
+    Require(stream && name && supported);
+    *supported = stream->value.HasCapability(name);
+    return {};
+  });
+}
+neofs_status_t neofs_hdfs_output_has_capability(neofs_hdfs_output_stream_t* stream, const char* name,
+                                                uint8_t* supported) {
+  return Call([&]() -> Status {
+    Require(stream && name && supported);
+    *supported = stream->value.HasCapability(name);
+    return {};
   });
 }
 neofs_status_t neofs_hdfs_append(neofs_client_t* c, const char* path, neofs_hdfs_output_stream_t** out) {
