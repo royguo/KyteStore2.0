@@ -62,10 +62,16 @@ class Client {
   Status SetTimes(std::string_view path, int64_t mtime_ms, int64_t atime_ms = kTimeUnavailable) const;
   Status Stat(std::string_view path, FileInfo& out) const;
   Status Exists(std::string_view path, bool& found) const;  // Only NOT_FOUND means a confirmed absence.
+  // A missing entry or a different type yields false. Other failures preserve the output.
+  Status IsFile(std::string_view path, bool& found) const;
+  Status IsDirectory(std::string_view path, bool& found) const;
   // Create local parents as needed. Options apply only to a newly created leaf.
   // Concurrent creators may win a component. A failure leaves completed parents in place.
   Status MkdirAll(std::string_view path, DirectoryOptions options = {}) const;
   Status Remove(std::string_view path) const;  // A regular file or an empty removable directory.
+  // Remove a file or an ordinary directory tree, children first. Reject root and permanent striped
+  // directories. Serialize tree edits with this operation. A failure can leave a partial deletion.
+  Status RemoveTree(std::string_view path) const;
   Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const;
   // Resolve the parent once. Duplicate names share one result. Inspect each status in input order.
   // Hash ordering improves page reuse across large random windows without changing result order.
@@ -85,6 +91,10 @@ class Client {
   // an error stops the walk. References are valid only for this callback.
   using Visitor = std::function<Status(std::string_view, const FileInfo&)>;
   Status ListStatus(std::string_view path, const Visitor& visit) const;
+  // Match path components, returning absolute paths in byte order. No match for a pattern is OK.
+  Status GlobStatus(std::string_view pattern, const Visitor& visit) const;
+  // Logical splits only. No physical host or storage affinity is implied.
+  Status GetFileBlocks(std::string_view path, uint64_t start, uint64_t length, BlockList& blocks) const;
   Status ListFiles(std::string_view path, bool recursive, const Visitor& visit) const;
   // Pass an empty cursor initially, then the last successful next. Stop when next is empty.
   Status ListFiles(DirectoryRef directory, std::string_view cursor, uint32_t limit, Listing& out) const;
@@ -125,6 +135,11 @@ class Client {
   // opens an existing file for reading and writing. Each successful open starts at zero.
   Status OpenFile(std::string_view path, FileHandle& out, OpenOptions options = {}) const;
   Status OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options = {}) const;
+  // Create a fresh writable inode and replace the binding in one owner edit. Existing handles
+  // and other links retain the old inode. A foreign victim returns UNSUPPORTED without mutation.
+  Status CreateOrReplace(std::string_view path, FileHandle& out) const;
+  // Open an existing file for sequential append. The initial position is the observed EOF.
+  Status OpenAppend(std::string_view path, FileHandle& out) const;
   // Dup shares one lease, position and append flag but closes independently.
   // Supply an unopened or closed output. Ordinary C++ copies still close together.
   Status Dup(const FileHandle& source, FileHandle& out) const;
@@ -155,6 +170,12 @@ class Client {
   // or no later data. EOF is an implicit hole when starting before EOF.
   Status Seek(const FileHandle& handle, int64_t displacement, SeekWhence whence, uint64_t& position) const;
   Status Tell(const FileHandle& handle, uint64_t& position) const;
+  // Query bytes to EOF or advance by up to count bytes. Skip never moves a cursor back from past EOF.
+  Status Available(const FileHandle& handle, uint64_t& bytes) const;
+  Status Skip(const FileHandle& handle, int64_t count, uint64_t& skipped) const;
+  // Independent, non-overlapping exact reads against a single lease, in caller order.
+  // 1..4096 nonempty ranges, at most 16 MiB total. Failure leaves the output and cursor unchanged.
+  Status ReadRanges(const FileHandle& handle, std::span<const ReadRange> ranges, std::vector<std::string>& out) const;
   // One contiguous file range per vector, up to 1024 slices and kMaxRangeBytes total.
   // Reads return the byte count. Writes accept every byte on success. Empty slices are allowed.
   Status ReadV(const FileHandle& handle, std::span<const iovec> buffers, uint32_t& bytes_read) const;
@@ -185,11 +206,16 @@ class Client {
   Status Append(std::string_view path, std::string_view data, uint64_t& offset) const;
   Status Append(DirectoryRef parent, std::string_view name, std::string_view data, uint64_t& offset) const;
   Status Append(const FileHandle& handle, std::string_view data, uint64_t& offset) const;
+  // Like Truncate but never extend. The inode owner checks the live size in the same edit.
+  Status Shrink(std::string_view path, uint64_t size) const;
   Status Truncate(std::string_view path, uint64_t size) const;
   Status Truncate(DirectoryRef parent, std::string_view name, uint64_t size) const;
   Status Truncate(const FileHandle& handle, uint64_t size) const;
 
   // Namespace changes and bulk operations.
+  // An existing directory receives the original basename. Resolve both paths against one cwd.
+  // The final owner edit never replaces an existing name. The path walk has no snapshot.
+  Status Move(std::string_view path, std::string_view target) const;
   // Atomic per pair, including cross-owner moves. Replace accepts a regular file or an empty local
   // directory of matching type. Replacing another name of the same inode leaves both names intact.
   // A prepared participant can temporarily return BUSY.
@@ -235,6 +261,9 @@ class Client {
   ClientStats GetClientStats() const;  // Local snapshot, all zeros before Open. No network traffic.
 
  private:
+  Status HasType(std::string_view path, bool directory, bool& found) const;
+  enum class OpenMode { Standard, Replace, Append };
+  Status OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode) const;
   Status Walk(std::string_view path, bool recursive, bool files_only, const Visitor& visit,
               ContentSummary* counts) const;
   class Impl;

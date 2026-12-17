@@ -44,6 +44,16 @@ neofs_status_t neofs_stat(neofs_client_t* c, const char* path, neofs_file_info_t
 neofs_status_t neofs_stat_at(neofs_client_t* c, neofs_parent_t parent, const char* name, neofs_file_info_t* out);
 neofs_status_t neofs_set_times(neofs_client_t* c, const char* path, int64_t mtime_ms, int64_t atime_ms);
 neofs_status_t neofs_exists(neofs_client_t* c, const char* path, uint8_t* found);
+neofs_status_t neofs_is_file(neofs_client_t* c, const char* path, uint8_t* found);
+neofs_status_t neofs_is_directory(neofs_client_t* c, const char* path, uint8_t* found);
+neofs_status_t neofs_get_file_blocks(neofs_client_t* c, const char* path, uint64_t start, uint64_t length,
+                                     neofs_block_list_t* out);
+// Zero-based index in the returned list. Offsets and lengths describe whole logical blocks.
+neofs_status_t neofs_block_at(const neofs_block_list_t* blocks, uint64_t index, uint64_t* offset, uint64_t* length);
+// Remove ordinary descendants first. Partial success is possible. Serialize tree edits.
+neofs_status_t neofs_remove_tree(neofs_client_t* c, const char* path);
+// Move into an existing directory or to an unused name. Never replace a target.
+neofs_status_t neofs_move(neofs_client_t* c, const char* source, const char* destination);
 neofs_status_t neofs_remove(neofs_client_t* c, const char* path);
 
 // A stripe count of 1 selects a local directory. NEOFS_ALL_SHARDS explicitly selects the permanent layout.
@@ -82,6 +92,7 @@ neofs_status_t neofs_close_dir(neofs_client_t* c, neofs_stream_t* stream);
 void neofs_stream_free(neofs_stream_t* value);
 
 // Callbacks borrow their arguments for the invocation. A non-OK return stops iteration.
+neofs_status_t neofs_glob_status(neofs_client_t* c, const char* pattern, neofs_visitor_t visitor, void* context);
 neofs_status_t neofs_list_status(neofs_client_t* c, const char* path, neofs_visitor_t visitor, void* context);
 neofs_status_t neofs_list_files(neofs_client_t* c, const char* path, uint8_t recursive, neofs_visitor_t visitor,
                                 void* context);
@@ -113,6 +124,9 @@ neofs_status_t neofs_open_file(neofs_client_t* c, const char* path, const neofs_
                                neofs_file_t** out);
 neofs_status_t neofs_open_file_at(neofs_client_t* c, neofs_parent_t parent, const char* name,
                                   const neofs_open_options_t* options, neofs_file_t** out);
+// Replace a name with a fresh writable inode, or create it if absent. Foreign victims return UNSUPPORTED.
+neofs_status_t neofs_create_or_replace(neofs_client_t* c, const char* path, neofs_file_t** out);
+neofs_status_t neofs_open_append(neofs_client_t* c, const char* path, neofs_file_t** out);
 neofs_status_t neofs_mkstemp(neofs_client_t* c, char* path_template, neofs_file_t** out);
 neofs_status_t neofs_dup(neofs_client_t* c, const neofs_file_t* file, neofs_file_t** out);
 neofs_status_t neofs_fstat(neofs_client_t* c, const neofs_file_t* file, neofs_file_info_t* out);
@@ -129,6 +143,11 @@ void neofs_file_free(neofs_file_t* value);
 neofs_status_t neofs_seek(neofs_client_t* c, const neofs_file_t* file, int64_t displacement, uint8_t whence,
                           uint64_t* out);
 neofs_status_t neofs_tell(neofs_client_t* c, const neofs_file_t* file, uint64_t* out);
+neofs_status_t neofs_available(neofs_client_t* c, const neofs_file_t* file, uint64_t* bytes);
+neofs_status_t neofs_skip(neofs_client_t* c, const neofs_file_t* file, int64_t count, uint64_t* skipped);
+// Exact non-overlapping reads. 1..4096 ranges up to 16 MiB total. Errors preserve all buffers and the cursor.
+neofs_status_t neofs_read_ranges(neofs_client_t* c, const neofs_file_t* file, const neofs_read_range_t* ranges,
+                                 size_t count);
 neofs_status_t neofs_read(neofs_client_t* c, const neofs_file_t* file, void* buffer, uint32_t length, size_t* size);
 neofs_status_t neofs_write(neofs_client_t* c, const neofs_file_t* file, neofs_bytes_t bytes);
 neofs_status_t neofs_read_fully(neofs_client_t* c, const neofs_file_t* file, uint64_t offset, void* buffer,
@@ -149,6 +168,8 @@ neofs_status_t neofs_pread(neofs_client_t* c, const neofs_file_t* file, uint64_t
                            size_t* size);
 neofs_status_t neofs_pwrite(neofs_client_t* c, const neofs_file_t* file, uint64_t offset, neofs_bytes_t bytes);
 neofs_status_t neofs_append(neofs_client_t* c, const neofs_file_t* file, neofs_bytes_t bytes, uint64_t* offset);
+// Reject extension on the inode owner, including across a concurrent truncate.
+neofs_status_t neofs_shrink(neofs_client_t* c, const char* path, uint64_t length);
 neofs_status_t neofs_truncate(neofs_client_t* c, const neofs_file_t* file, uint64_t length);
 neofs_status_t neofs_pread_path(neofs_client_t* c, const char* path, uint64_t offset, void* buffer, uint32_t length,
                                 size_t* size);

@@ -5,6 +5,84 @@
 #include "sdk/path/paths.h"
 
 namespace neofs::test {
+static void AppendOpenAndShrink() {
+  Owner o;
+  o.Call({Op::Create, kRoot, "data", 0, "12345"});
+  Request open{Op::OpenFile, kRoot, "data", 0, {}, kOpenAtEnd};
+  auto bytes = o.Call(open).data;
+  OpenToken token;
+  uint64_t end;
+  CHECK(!DecodeHandle(bytes, token));
+  CHECK(DecodeHandle(bytes, token, &end) && end == 5);
+  CHECK(!DecodeHandle(EncodeHandle(token), token, &end));
+  CHECK(!DecodeHandle(EncodeHandle(token, UINT64_MAX), token, &end));
+  CHECK(!DecodeHandle(bytes + "x", token, &end));
+  for (auto extra : {kOpenCreate, kOpenReplace, kOpenExclusive, kOpenTruncate}) {
+    auto invalid = open;
+    invalid.limit |= extra;
+    o.Call(invalid, KYTESTORE_INVALID_ARGUMENT);
+  }
+  o.Call({Op::Truncate, kRoot, "data", 2, {}, kShrinkOnly});
+  o.Call({Op::Truncate, kRoot, "data", 3, {}, kShrinkOnly}, KYTESTORE_INVALID_ARGUMENT);
+  o.Call({Op::Truncate, kRoot, "data", 1, {}, 2}, KYTESTORE_INVALID_ARGUMENT);
+  o.Restart();
+  CHECK(o.Call({Op::Read, kRoot, "data"}).data == "12");
+  o.Call({Op::Truncate, kRoot, "data", 5});
+  CHECK(o.Stat("data").size == 5);
+}
+
+static void ReplacementAndGuards() {
+  Owner o;
+  auto old = o.Call({Op::Create, kRoot, "slot", 0, "original"}).entries.at(0);
+  o.Call({Op::Link, kRoot, "slot", kRoot, "other"});
+  OpenToken pinned, fresh;
+  CHECK(DecodeHandle(o.Call({Op::OpenFile, kRoot, "slot"}).data, pinned));
+  Request create{Op::OpenFile, kRoot, "slot", 0, {}, kOpenCreate | kOpenReplace};
+  for (auto bits :
+       {kOpenReplace, kOpenCreate | kOpenReplace | kOpenExclusive, kOpenCreate | kOpenReplace | kOpenTruncate}) {
+    auto invalid = create;
+    invalid.limit = bits;
+    o.Call(invalid, KYTESTORE_INVALID_ARGUMENT);
+  }
+  const auto before = o.fs->Counters();
+  CHECK(DecodeHandle(o.Call(create).data, fresh));
+  CHECK(fresh.inode != old.inode && o.fs->Counters().syncs == before.syncs + 1);
+  o.Restart();
+  CHECK(o.Stat("slot").size == 0 && o.Stat("slot").inode == fresh.inode);
+  CHECK(o.Stat("other").nlink == 1 && o.Stat("other").inode == old.inode);
+  o.Call({Op::Unlink, kRoot, "other"});
+  Request read{Op::PRead, pinned.inode, "_", 0, {}, 100};
+  read.direct = true;
+  read.token = pinned.token;
+  CHECK(o.Call(read).data == "original");
+  for (auto invalid : {std::string("x"), RemovalGuard(0), RemovalGuard(kRoot), RemovalGuard(65537),
+                       RemovalGuard(kStriped | old.inode)}) {
+    o.Call({Op::Unlink, kRoot, "slot", 0, invalid}, KYTESTORE_INVALID_ARGUMENT);
+  }
+  o.Call({Op::Unlink, kRoot, "slot", 0, RemovalGuard(old.inode)}, KYTESTORE_CONFLICT);
+  auto live = o.Call({Op::Create, kRoot, "live"}).entries.at(0);
+  Request batch{Op::Unlink};
+  batch.batch = {{"live", RemovalGuard(live.inode)}, {"slot", "bad"}};
+  o.Call(batch, KYTESTORE_INVALID_ARGUMENT);
+  CHECK(o.Stat("live").inode == live.inode);
+  batch.batch[1].data = RemovalGuard(old.inode);
+  const auto rows = o.Call(batch).results;
+  CHECK(rows.at(0).status.ok() && rows.at(1).status.code == KYTESTORE_CONFLICT);
+  o.Restart();
+  CHECK(o.Stat("slot").inode == fresh.inode);
+  o.Call({Op::Lookup, kRoot, "live"}, KYTESTORE_NOT_FOUND);
+  auto dir = o.Call({Op::Mkdir, kRoot, "dir"}).entries.at(0);
+  o.Call({Op::Rmdir, kRoot, "dir", 0, RemovalGuard(old.inode)}, KYTESTORE_CONFLICT);
+  create.name = "dir";
+  o.Call(create, KYTESTORE_INVALID_ARGUMENT);
+  o.Call({Op::Rmdir, kRoot, "dir", 0, RemovalGuard(dir.inode)});
+  o.Call({Op::Unlink, kRoot, "slot", 0, RemovalGuard(fresh.inode)});
+  o.Restart();
+  CHECK(o.Call(read).data == "original");
+  CHECK(DecodeHandle(o.Call(create).data, fresh));
+  CHECK(o.Stat("dir").inode == fresh.inode);
+}
+
 static void TimesAndReplay() {
   Owner owner;
   constexpr int64_t created = 1750000000000;
@@ -199,6 +277,8 @@ static void Renewal() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::AppendOpenAndShrink();
+  neofs::test::ReplacementAndGuards();
   neofs::test::TimeEncoding();
   neofs::test::TimesAndReplay();
   neofs::test::Paths();

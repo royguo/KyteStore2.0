@@ -94,6 +94,23 @@ struct FileHandle::State {
     out = file->position;
     return {};
   }
+  Status Remaining(const internal::InodeClient& ops, std::optional<int64_t> skip, uint64_t& out) {
+    std::lock_guard lock(file->mutex);
+    if (closed) return Error(KYTESTORE_CLOSED);
+    if (skip && *skip <= 0) {
+      out = 0;
+      return {};
+    }
+    // Hold the shared cursor through the EOF observation and update. A separate
+    // Tell followed by Seek would race a sequential read through a duplicate.
+    FileInfo info;
+    auto s = ops.FStat(file->key, info);
+    if (!s.ok()) return s;
+    const auto available = info.size > file->position ? info.size - file->position : 0;
+    out = skip ? std::min<uint64_t>(*skip, available) : available;
+    if (skip) file->position += out;
+    return {};
+  }
   Status Close(const internal::InodeClient& ops) {
     std::lock_guard lock(file->mutex);
     if (closed) return Error(KYTESTORE_CLOSED);

@@ -15,9 +15,15 @@ struct OpenToken {
 inline constexpr uint32_t kOpenCreate = 1u << 0;
 inline constexpr uint32_t kOpenExclusive = 1u << 1;
 inline constexpr uint32_t kOpenTruncate = 1u << 2;
-inline constexpr uint32_t kOpenMask = kOpenCreate | kOpenExclusive | kOpenTruncate;
+// Replace the name, never truncate the previous inode. Older owners reject this bit.
+inline constexpr uint32_t kOpenReplace = 1u << 3;
+// Open an existing inode and return the observed EOF with its token.
+inline constexpr uint32_t kOpenAtEnd = 1u << 4;
+inline constexpr uint32_t kOpenMask = kOpenCreate | kOpenExclusive | kOpenTruncate | kOpenReplace | kOpenAtEnd;
 
 inline bool ValidOpenFlags(uint32_t flags, bool direct) {
+  if (flags & kOpenAtEnd) return flags == kOpenAtEnd;
+  if (flags & kOpenReplace) return !direct && flags == (kOpenCreate | kOpenReplace);
   return !(flags & ~kOpenMask) && (!(flags & kOpenExclusive) || (flags & kOpenCreate)) &&
          (!direct || !(flags & kOpenCreate));
 }

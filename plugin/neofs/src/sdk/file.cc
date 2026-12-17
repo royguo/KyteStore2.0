@@ -48,6 +48,22 @@ Status Client::OpenFile(std::string_view path, FileHandle& out, OpenOptions opti
   return OpenFile(leaf.parent, leaf.name, out, options);
 }
 Status Client::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options) const {
+  return OpenAt(parent, name, out, options, OpenMode::Standard);
+}
+Status Client::CreateOrReplace(std::string_view path, FileHandle& out) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return OpenAt(leaf.parent, leaf.name, out, {.access = FileAccess::kWriteOnly, .create = true}, OpenMode::Replace);
+}
+Status Client::OpenAppend(std::string_view path, FileHandle& out) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return OpenAt(leaf.parent, leaf.name, out, {.access = FileAccess::kWriteOnly, .append = true}, OpenMode::Append);
+}
+Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options,
+                      OpenMode mode) const {
   if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return impl_->At(parent, [&](Inode id) {
     // Allocate the cursor before the mutation. Publish it to the caller
@@ -57,7 +73,8 @@ Status Client::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& 
       if (!s.ok()) return s;
     }
     auto state = std::make_shared<FileHandle::State>(impl_->info, options);
-    auto s = impl_->ops.OpenFile(id, name, state->file->key, options);
+    auto s = impl_->ops.OpenFile(id, name, state->file->key, options, mode == OpenMode::Replace,
+                                 mode == OpenMode::Append ? &state->file->position : nullptr);
     if (!s.ok()) return s;
     if (impl_->renewal) state->file->renewal = impl_->renewal->Track(state->file->key);
     out.inode = state->file->key.inode;
@@ -137,6 +154,14 @@ Status Client::Seek(const FileHandle& h, int64_t displacement, SeekWhence whence
 }
 Status Client::Tell(const FileHandle& h, uint64_t& position) const {
   return Seek(h, 0, SeekWhence::kCurrent, position);
+}
+Status Client::Available(const FileHandle& h, uint64_t& bytes) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  return s.ok() ? h.state_->Remaining(impl_->ops, std::nullopt, bytes) : s;
+}
+Status Client::Skip(const FileHandle& h, int64_t count, uint64_t& skipped) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  return s.ok() ? h.state_->Remaining(impl_->ops, count, skipped) : s;
 }
 Status Client::CopyFileRange(const FileHandle& source, uint64_t from, const FileHandle& target, uint64_t to,
                              uint64_t count, uint64_t& copied) const {
@@ -224,6 +249,13 @@ Status Client::Append(const FileHandle& h, std::string_view data, uint64_t& offs
   auto s = impl_->Check(h, Impl::Use::Write);
   return s.ok() ? impl_->ops.Append(h.state_->file->key, data, offset) : s;
 }
+Status Client::Shrink(std::string_view path, uint64_t size) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (size > INT64_MAX || !impl_->paths.Normalize(path, storage) || !leaf.Split(path))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->At(leaf.parent, [&](Inode parent) { return impl_->ops.Truncate(parent, leaf.name, size, true); });
+}
 Status Client::Truncate(std::string_view path, uint64_t size) const {
   internal::Leaf leaf;
   std::string storage;
@@ -236,6 +268,10 @@ Status Client::Truncate(DirectoryRef parent, std::string_view name, uint64_t siz
 Status Client::Truncate(const FileHandle& h, uint64_t size) const {
   auto s = impl_->Check(h, Impl::Use::Write);
   return s.ok() ? impl_->ops.Truncate(h.state_->file->key, size) : s;
+}
+Status Client::ReadRanges(const FileHandle& h, std::span<const ReadRange> ranges, std::vector<std::string>& out) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  return s.ok() ? impl_->ops.ReadRanges(h.state_->file->key, ranges, out) : s;
 }
 Status Client::ReadFully(const FileHandle& h, uint64_t offset, size_t length, std::string& out) const {
   if (offset > INT64_MAX || length > INT64_MAX - offset) return Error(KYTESTORE_INVALID_ARGUMENT);

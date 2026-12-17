@@ -17,9 +17,23 @@ Stream::~Stream() {
   }
 }
 
-Status Stream::Bind(Client& client, std::string_view path, OpenOptions options) {
+Status Stream::Bind(Client& client, std::string_view path, Mode mode) {
   if (client_) return {KYTESTORE_INVALID_ARGUMENT, "stream is already open"};
-  auto s = client.OpenFile(path, file_, options);
+  Status s;
+  switch (mode) {
+    case Mode::Read:
+      s = client.OpenFile(path, file_, {.access = FileAccess::kReadOnly});
+      break;
+    case Mode::Create:
+      s = client.OpenFile(path, file_, {.access = FileAccess::kWriteOnly, .create = true, .exclusive = true});
+      break;
+    case Mode::Replace:
+      s = client.CreateOrReplace(path, file_);
+      break;
+    case Mode::Append:
+      s = client.OpenAppend(path, file_);
+      break;
+  }
   if (s.ok()) client_ = &client;
   return s;
 }

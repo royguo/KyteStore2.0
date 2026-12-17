@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -69,6 +70,7 @@ inline constexpr uint32_t kLookupDirectory = 1;  // Direct directory attributes 
 inline constexpr uint32_t kLookupIdentity = 2;   // Name, inode and type only.
 inline constexpr uint32_t kSeekData = 1;
 inline constexpr uint32_t kSeekHole = 2;
+inline constexpr uint32_t kShrinkOnly = 1;  // Truncate rejects extension in the inode owner's edit.
 inline constexpr size_t BatchLimit(Op op) {
   if (op == Op::Read || op == Op::ReadRanges) return kMaxReadRpcItems;
   if (op == Op::Lookup) return kMaxLookupRpcItems;
@@ -126,6 +128,11 @@ struct Reply {
   std::vector<BatchResult> results;  // Exactly one outcome per batch input, owner-local order.
 };
 
+// A checked removal carries a single expected inode in the otherwise empty
+// payload. Ordinary Unlink and Rmdir continue to send no bytes.
+std::string RemovalGuard(Inode id);
+Inode ExpectedInode(std::string_view bytes);
+bool ValidRemovalGuard(std::string_view bytes, uint16_t count);
 bool ValidName(std::string_view name);
 uint16_t Route(Inode parent, std::string_view name, uint16_t shards);
 // The local rename command cannot edit another journal. The SDK routes those moves to shard zero.
@@ -148,8 +155,9 @@ inline bool ValidHandle(OpenToken handle, uint16_t shards) {
   return handle.token && Sequence(handle.inode) && !IsStriped(handle.inode) &&
          static_cast<uint16_t>(handle.inode) < shards;
 }
-std::string EncodeHandle(OpenToken handle);
-bool DecodeHandle(std::string_view bytes, OpenToken& handle);
+// Only kOpenAtEnd appends the size. All queued reads and renewals use the original token.
+std::string EncodeHandle(OpenToken handle, std::optional<uint64_t> eof = std::nullopt);
+bool DecodeHandle(std::string_view bytes, OpenToken& handle, uint64_t* eof = nullptr);
 std::string WriteOffset(uint64_t offset);
 uint64_t WriteOffset(const BatchItem& item);  // After Validate has checked the encoded key.
 std::string RangeSpec(uint64_t offset, uint32_t length);

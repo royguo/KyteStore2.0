@@ -122,6 +122,35 @@ Status Buffer(void* buffer, size_t size, size_t* n, Fn&& fn) {
   return {};
 }
 
+inline neofs_block_list_t Blocks(const sdk::BlockList& list) {
+  return {list.first, list.count, list.file_size, list.block_size};
+}
+
+template <typename Fn>
+Status ExactRanges(const neofs_read_range_t* ranges, size_t count, Fn&& read) {
+  Require(ranges && count && count <= sdk::kMaxReadBatch);
+  std::vector<sdk::ReadRange> requests;
+  requests.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    Require(ranges[i].buffer && ranges[i].length);
+    requests.push_back({ranges[i].offset, ranges[i].length});
+  }
+  std::vector<std::string> data;
+  auto s = read(requests, data);
+  if (!s.ok()) return s;
+  for (size_t i = 0; i < count; ++i) std::memcpy(ranges[i].buffer, data[i].data(), data[i].size());
+  return {};
+}
+
+template <typename Fn>
+Status Predicate(uint8_t* found, Fn&& query) {
+  Require(found);
+  bool value;
+  auto s = query(value);
+  if (s.ok()) *found = value;
+  return s;
+}
+
 template <typename Fn>
 Status Text(char* buffer, size_t capacity, size_t* required, Fn&& fn) {
   return Buffer(buffer, capacity, required, [&](std::string& text) {

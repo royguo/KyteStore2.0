@@ -125,6 +125,19 @@ typedef struct {
 } neofs_range_t;
 
 typedef struct {
+  uint64_t offset;  // Absolute file byte offset.
+  uint32_t length;  // Exact, positive number of bytes to copy.
+  void* buffer;     // Writable storage for length bytes. Use disjoint buffers, valid through return.
+} neofs_read_range_t;
+
+typedef struct {
+  uint64_t first;       // Byte offset of the first matching logical block.
+  uint64_t count;       // Number of matching blocks. No physical locations are implied.
+  uint64_t file_size;   // Observed logical file size in bytes, zero for an empty result.
+  uint64_t block_size;  // Logical split size in bytes, zero for an empty result.
+} neofs_block_list_t;
+
+typedef struct {
   uint64_t offset;      // Logical start in bytes.
   neofs_bytes_t bytes;  // Borrowed bytes for this range.
 } neofs_write_range_t;

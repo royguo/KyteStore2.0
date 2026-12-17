@@ -132,6 +132,14 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       if (!s.ok()) return s;
       if (!row) return CreateAndOpen(t, r, out);
       if (r.limit & kOpenExclusive) return Error(KYTESTORE_ALREADY_EXISTS);
+      if (r.limit & kOpenReplace) {
+        if (row->directory) return Error(KYTESTORE_INVALID_ARGUMENT);
+        // Dropping a foreign link would need a coordinated create transaction. Do not
+        // redirect this request to the old inode or fall back to in-place truncation.
+        if (!Local(row->inode)) return Error(KYTESTORE_UNSUPPORTED);
+        s = DropLink(t, row->inode);
+        return s.ok() ? CreateAndOpen(t, r, out) : s;
+      }
       entry = *row;
     } else {
       auto s = t.Find(r.parent, Key(r.name), entry);
@@ -203,7 +211,9 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       s = files.Resize(id, file, 0);
       if (!s.ok()) return s;
     }
-    return Grant(t, id, journal_.Next(), out);
+    // This edit already loaded the inode. Return its EOF without a second
+    // descriptor lookup or a race with another appender after lease creation.
+    return Grant(t, id, journal_.Next(), out, (r.limit & kOpenAtEnd) ? std::optional(file.size) : std::nullopt);
   }
   switch (r.op) {
     case Op::Read:
@@ -241,6 +251,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       s = files.Store(id, file);
       break;
     case Op::Truncate:
+      if (r.limit == kShrinkOnly && r.destination > file.size) return Error(KYTESTORE_INVALID_ARGUMENT);
       s = files.Resize(id, file, r.destination);
       break;
     default:
@@ -309,6 +320,10 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
         result.status = Error(KYTESTORE_NOT_FOUND);
         continue;
       }
+      if (r.op == Op::Unlink && !bytes.empty() && row->inode != ExpectedInode(bytes)) {
+        result.status = Error(KYTESTORE_CONFLICT);
+        continue;
+      }
       if (row->directory) {
         result.status = Error(IsStriped(row->inode) ? KYTESTORE_UNSUPPORTED : KYTESTORE_INVALID_ARGUMENT);
         continue;
@@ -364,6 +379,7 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
   if (r.op == Op::Rmdir) {
     if (!row) return Error(KYTESTORE_NOT_FOUND);
     auto id = row->inode;
+    if (!r.data.empty() && id != ExpectedInode(r.data)) return Error(KYTESTORE_CONFLICT);
     if (!row->directory) return Error(KYTESTORE_INVALID_ARGUMENT);
     if (!Local(id) || IsStriped(id)) return Error(KYTESTORE_UNSUPPORTED);
     if (!Empty(id)) return Error(KYTESTORE_BUSY);

@@ -37,6 +37,11 @@ struct OpenOptions {
   bool append = false;  // Sequential Write uses the owner's current EOF. PWrite stays positioned.
 };
 
+struct ReadRange {
+  uint64_t offset = 0;  // Absolute byte offset, independent of the sequential cursor.
+  uint32_t length = 0;  // Exact nonzero byte count, including any holes.
+};
+
 struct WriteRange {
   uint64_t offset = 0;    // Absolute byte offset in the open file.
   std::string_view data;  // Nonempty borrowed bytes. Keep the buffer stable through MultiPWrite.

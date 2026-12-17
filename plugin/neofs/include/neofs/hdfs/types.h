@@ -15,6 +15,13 @@ struct FileStatus {
   int64_t access_time_ms = kTimeUnavailable;        // NeoFS does not track reads.
 };
 
+using sdk::BlockList;
+using sdk::BlockLocation;
+struct LocatedFileStatus {
+  FileStatus status;  // Same attributes as ListStatus.
+  BlockList blocks;   // Constant-size logical layout computed from the listed length.
+};
+
 struct FsStatus {
   std::optional<uint64_t> capacity;   // Total backing space in bytes, if known.
   uint64_t used = 0;                  // Estimated physical bytes used by this filesystem, including replicas.

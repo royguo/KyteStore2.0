@@ -89,4 +89,19 @@ struct FileInfo {
 };
 
 using Entry = FileInfo;  // A directory listing returns the same attributes as Stat.
+
+// A compact description of whole logical blocks intersecting a byte interval.
+// Even an INT64_MAX sparse file has a constant-size description.
+struct BlockLocation {
+  uint64_t offset = 0;  // Absolute start of the split.
+  uint64_t length = 0;  // Bytes up to the next boundary or EOF.
+};
+struct BlockList {
+  uint64_t first = 0;       // Byte offset of the first matching block.
+  uint64_t count = 0;       // Matching block count. Zero for directories and empty intervals.
+  uint64_t file_size = 0;   // Observed logical EOF in bytes.
+  uint64_t block_size = 0;  // Logical split size in bytes. No host information is available.
+  std::optional<BlockLocation> At(uint64_t index) const;
+  static BlockList ForFile(const FileInfo& file, uint64_t start = 0, uint64_t length = UINT64_MAX);
+};
 }  // namespace neofs::sdk

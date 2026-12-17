@@ -15,6 +15,7 @@
 #include "protocol.h"
 #include "resources.h"
 #include "sdk/io/batch.h"
+#include "sdk/io/exact_ranges.h"
 #include "sdk/io/lookup.h"
 #include "sdk/io/ranges.h"
 #include "sdk/io/rename.h"
@@ -58,6 +59,8 @@ class InodeClient::Impl : public ReadTransport {
   Status Resolve(uint16_t shard, const Request& req, Reply& result) const {
     // Moved files and hard links can refer to a foreign inode. A listing may have
     // many foreign files, so gather by inode home and preserve caller slots.
+    if (req.op == Op::OpenFile && (req.limit & kOpenReplace) && !result.entries.empty())
+      return Error(KYTESTORE_OUTCOME_UNKNOWN);
     std::map<uint16_t, std::vector<size_t>> remote;
     bool batch = !req.batch.empty();
     if (batch && result.results.size() != req.batch.size()) return Error(KYTESTORE_PROTOCOL_ERROR);
@@ -106,8 +109,8 @@ class InodeClient::Impl : public ReadTransport {
           if (entry(i).directory) direct.limit = kLookupDirectory;
           if (!batch) direct.frame = req.frame;
           // The name already exists. The inode owner only needs the
-          // truncate intent. Creation and exclusivity belong to the name.
-          if (req.op == Op::OpenFile) direct.limit &= kOpenTruncate;
+          // size options. Creation and exclusivity belong to the name.
+          if (req.op == Op::OpenFile) direct.limit &= kOpenTruncate | kOpenAtEnd;
           Reply reply;
           auto s = Call(home, direct, reply);
           if (!batch) {
@@ -581,17 +584,21 @@ Status InodeClient::Append(Inode p, std::string_view n, std::string_view data, u
 Status InodeClient::SetTimes(Inode p, std::string_view name, uint64_t time) const {
   return impl_ ? impl_->Component({Op::SetTimes, p, name, time}) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::Truncate(Inode p, std::string_view n, uint64_t size) const {
-  return impl_ ? impl_->Component({Op::Truncate, p, n, size}) : Error(KYTESTORE_CLOSED);
+Status InodeClient::Truncate(Inode p, std::string_view n, uint64_t size, bool shrink_only) const {
+  return impl_ ? impl_->Component({Op::Truncate, p, n, size, {}, 0, shrink_only ? kShrinkOnly : 0})
+               : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options) const {
+Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options, bool replace,
+                             uint64_t* eof) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
   std::string data;
-  auto s = impl_->Component({Op::OpenFile, parent, name, 0, {}, 0, OpenFlags(options)}, nullptr, &data);
+  auto flags = OpenFlags(options) | (replace ? kOpenReplace : 0) | (eof ? kOpenAtEnd : 0);
+  auto s = impl_->Component({Op::OpenFile, parent, name, 0, {}, 0, flags}, nullptr, &data);
   if (!s.ok()) return s;
   OpenToken h;
-  if (!DecodeHandle(data, h) || !ValidHandle(h, impl_->options.shard_count)) return Error(KYTESTORE_OUTCOME_UNKNOWN);
+  if (!DecodeHandle(data, h, eof) || !ValidHandle(h, impl_->options.shard_count))
+    return Error(KYTESTORE_OUTCOME_UNKNOWN);
   out = h;
   return {};
 }
@@ -662,6 +669,24 @@ Status InodeClient::Append(OpenToken h, std::string_view bytes, uint64_t& offset
 }
 Status InodeClient::Truncate(OpenToken h, uint64_t size) const {
   return impl_ ? impl_->Handle(h, {Op::Truncate, h.inode, "", size}) : Error(KYTESTORE_CLOSED);
+}
+Status InodeClient::RemoveChecked(Inode parent, const Entry& child) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  return impl_->Component({child.directory ? Op::Rmdir : Op::Unlink, parent, child.name, 0, RemovalGuard(child.inode)});
+}
+Status InodeClient::UnlinkChecked(Inode parent, std::span<const Entry> entries) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  std::vector<FileInput> files;
+  for (const auto& item : entries) {
+    if (!item.directory) files.push_back({item.name, RemovalGuard(item.inode)});
+  }
+  if (files.empty()) return {};
+  std::vector<BatchResult> rows;
+  auto s = impl_->Batch(Op::Unlink, parent, files, rows);
+  if (!s.ok()) return s;
+  for (const auto& row : rows)
+    if (!row.status.ok()) return row.status;
+  return {};
 }
 Status InodeClient::Unlink(Inode parent, std::string_view name) const {
   return impl_ ? impl_->Component({Op::Unlink, parent, name}) : Error(KYTESTORE_CLOSED);
@@ -748,6 +773,62 @@ Status InodeClient::Impl::Walk(Inode dir, std::optional<uint16_t> requested, std
     }
   }
   out = std::move(result);
+  return {};
+}
+Status InodeClient::ReadRanges(OpenToken handle, std::span<const ReadRange> ranges,
+                               std::vector<std::string>& out) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  ExactReads reads;
+  auto s = ExactReads::Build(ranges, reads);
+  if (!s.ok()) return s;
+  // Reserve the entire window and the largest possible reassembly scratch.
+  // The client's normal dispatcher owns concurrency, queueing and retry.
+  const auto max_part = std::min<size_t>(reads.bytes, impl_->resources.parallelism * kRangeReplyBytes);
+  auto ticket = impl_->admission.Try(Impl::kCallBytes + reads.bytes + max_part + 1024 * reads.parts.size());
+  if (!ticket) return impl_->Reject();
+  const auto shard = static_cast<uint16_t>(handle.inode);
+  Plan plan;
+  for (size_t i = 0; i < reads.parts.size(); ++i) plan.Add(shard, i);
+  const auto groups =
+      plan.Split(impl_->RpcItems(Op::ReadRanges), kRangeReplyBytes, [&](size_t i) { return reads.parts[i].length; });
+  const auto token = EncodeHandle(handle);
+  auto build = [&](const Plan::Part& group) {
+    Request request{Op::ReadRanges};
+    request.direct = request.handle_ranges = true;
+    request.batch.reserve(group.indices.size());
+    for (auto i : group.indices) {
+      const auto& part = reads.parts[i];
+      request.batch.emplace_back(token, RangeSpec(part.offset, part.length));
+    }
+    return request;
+  };
+  std::vector<std::string> result(ranges.size());
+  for (size_t i = 0; i < ranges.size(); ++i)
+    if (ranges[i].length > kMaxRangeBytes) result[i].resize(ranges[i].length);
+  auto apply = [&](const Plan::Part& group, const Request& req, Status status, Reply& reply) -> Status {
+    if (!status.ok()) return status;
+    status = CheckHandleRanges(req, reply);
+    if (!status.ok()) return status;
+    for (size_t j = 0; j < group.indices.size(); ++j) {
+      auto& item = reply.results[j];
+      if (!item.status.ok()) return item.status;
+      const auto i = group.indices[j];
+      const auto& part = reads.parts[i];
+      if (item.data.size() != part.length) return Error(KYTESTORE_READ_PAST_END);
+      const auto& input = ranges[part.index];
+      auto& data = result[part.index];
+      if (input.length == part.length)
+        data = std::move(item.data);
+      else
+        item.data.copy(data.data() + (part.offset - input.offset), part.length);
+    }
+    return {};
+  };
+  s = impl_->batches.Read(
+      groups, build, [&](uint16_t owner, const Request& req, Reply& reply) { return impl_->Call(owner, req, reply); },
+      apply);
+  if (!s.ok()) return s;
+  out.swap(result);
   return {};
 }
 Status InodeClient::MultiPRead(Inode parent, const std::vector<RangeInput>& ranges,

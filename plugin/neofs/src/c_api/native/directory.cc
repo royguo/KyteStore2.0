@@ -254,4 +254,58 @@ neofs_bytes_t neofs_listing_next(const neofs_listing_t* x) {
 }
 void neofs_listing_free(neofs_listing_t* value) { delete value; }
 
+neofs_status_t neofs_is_file(neofs_client_t* c, const char* path, uint8_t* found) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(found, [&](bool& value) { return (*c->sdk).IsFile(path, value); });
+  });
+}
+neofs_status_t neofs_is_directory(neofs_client_t* c, const char* path, uint8_t* found) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(found, [&](bool& value) { return (*c->sdk).IsDirectory(path, value); });
+  });
+}
+neofs_status_t neofs_get_file_blocks(neofs_client_t* c, const char* path, uint64_t start, uint64_t length,
+                                     neofs_block_list_t* out) {
+  return Call([&]() -> Status {
+    Require(c && path && out);
+    BlockList list;
+    auto s = (*c->sdk).GetFileBlocks(path, start, length, list);
+    if (s.ok()) *out = Blocks(list);
+    return s;
+  });
+}
+neofs_status_t neofs_block_at(const neofs_block_list_t* blocks, uint64_t index, uint64_t* offset, uint64_t* length) {
+  return Call([&]() -> Status {
+    Require(blocks && offset && length);
+    BlockList list{blocks->first, blocks->count, blocks->file_size, blocks->block_size};
+    auto location = list.At(index);
+    if (!location) return Error(KYTESTORE_OUT_OF_RANGE);
+    *offset = location->offset;
+    *length = location->length;
+    return {};
+  });
+}
+neofs_status_t neofs_move(neofs_client_t* c, const char* source, const char* destination) {
+  return Call([&]() -> Status {
+    Require(c && source && destination);
+    return c->sdk->Move(source, destination);
+  });
+}
+neofs_status_t neofs_remove_tree(neofs_client_t* c, const char* path) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return c->sdk->RemoveTree(path);
+  });
+}
+neofs_status_t neofs_glob_status(neofs_client_t* c, const char* pattern, neofs_visitor_t visitor, void* context) {
+  return Call([&]() -> Status {
+    Require(c && pattern && visitor);
+    return c->sdk->GlobStatus(pattern, [&](std::string_view path, const FileInfo& row) {
+      auto entry = Info(row);
+      return Error(visitor(context, path.data(), &entry));
+    });
+  });
+}
 }  // extern "C"

@@ -277,4 +277,42 @@ neofs_status_t neofs_multi_pwrite(neofs_client_t* c, const neofs_file_t* file, c
   });
 }
 
+neofs_status_t neofs_create_or_replace(neofs_client_t* c, const char* path, neofs_file_t** out) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Make(out, [&](FileHandle& handle) { return c->sdk->CreateOrReplace(path, handle); });
+  });
+}
+neofs_status_t neofs_open_append(neofs_client_t* c, const char* path, neofs_file_t** out) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Make(out, [&](FileHandle& handle) { return c->sdk->OpenAppend(path, handle); });
+  });
+}
+neofs_status_t neofs_available(neofs_client_t* c, const neofs_file_t* file, uint64_t* bytes) {
+  return Call([&]() -> Status {
+    Require(c && file && bytes);
+    return c->sdk->Available(file->value, *bytes);
+  });
+}
+neofs_status_t neofs_skip(neofs_client_t* c, const neofs_file_t* file, int64_t count, uint64_t* skipped) {
+  return Call([&]() -> Status {
+    Require(c && file && skipped);
+    return c->sdk->Skip(file->value, count, *skipped);
+  });
+}
+neofs_status_t neofs_read_ranges(neofs_client_t* c, const neofs_file_t* file, const neofs_read_range_t* ranges,
+                                 size_t count) {
+  return Call([&]() -> Status {
+    Require(c && file);
+    return ExactRanges(ranges, count,
+                       [&](auto& inputs, auto& data) { return c->sdk->ReadRanges(file->value, inputs, data); });
+  });
+}
+neofs_status_t neofs_shrink(neofs_client_t* c, const char* path, uint64_t length) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return c->sdk->Shrink(path, length);
+  });
+}
 }  // extern "C"

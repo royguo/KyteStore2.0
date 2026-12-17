@@ -39,16 +39,21 @@ Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t o
   return {KYTESTORE_UNSUPPORTED, "NeoFS namespace edit requires coordination between shards " + std::to_string(owner) +
                                      " and " + std::to_string(to)};
 }
-std::string EncodeHandle(OpenToken handle) {
+std::string EncodeHandle(OpenToken handle, std::optional<uint64_t> eof) {
   Encoder e;
   e.U64(handle.inode);
   e.U64(handle.token);
+  if (eof) e.U64(*eof);
   return std::move(e.bytes);
 }
-bool DecodeHandle(std::string_view bytes, OpenToken& handle) {
+bool DecodeHandle(std::string_view bytes, OpenToken& handle, uint64_t* eof) {
   Decoder d(bytes);
-  handle = {d.U64(), d.U64()};
-  return d.Done() && handle.token;
+  const OpenToken value{d.U64(), d.U64()};
+  const auto size = eof ? d.U64() : 0;
+  if (!d.Done() || !value.token || size > INT64_MAX) return false;
+  handle = value;
+  if (eof) *eof = size;
+  return true;
 }
 std::string RangeSpec(uint64_t offset, uint32_t length) {
   Encoder e;
@@ -86,6 +91,17 @@ static Status ValidateRanges(const Request& r, uint16_t shard, uint16_t count) {
     if ((bytes += n) > kRangeReplyBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   }
   return {};
+}
+std::string RemovalGuard(Inode id) {
+  Encoder e;
+  e.U64(id);
+  return std::move(e.bytes);
+}
+Inode ExpectedInode(std::string_view bytes) { return Decoder(bytes).U64(); }
+bool ValidRemovalGuard(std::string_view bytes, uint16_t count) {
+  if (bytes.size() != sizeof(Inode)) return false;
+  auto id = ExpectedInode(bytes);
+  return Sequence(id) && !IsStriped(id) && ValidDirectory(id, count);
 }
 std::string WriteOffset(uint64_t offset) {
   Encoder e;
@@ -194,8 +210,8 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (RangeIO(r.op)) {
     if (!ValidDirectory(r.parent, count) || !ValidName(r.name) || !r.batch.empty() || r.stripe_count ||
         (!r.direct && Route(r.parent, r.name, count) != shard) || r.destination > INT64_MAX ||
-        (r.op != Op::PRead && r.limit) || (r.op == Op::Append && r.destination) ||
-        ((r.op == Op::Truncate || r.op == Op::PRead) && !r.data.empty()))
+        (r.op != Op::PRead && r.limit && !(r.op == Op::Truncate && r.limit == kShrinkOnly)) ||
+        (r.op == Op::Append && r.destination) || ((r.op == Op::Truncate || r.op == Op::PRead) && !r.data.empty()))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     if (r.limit > kMaxRangeBytes || r.Bytes().size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
     return {};
@@ -213,7 +229,8 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     size_t payload = 0;
     for (const auto& item : r.batch) {
       if (!ValidName(item.name) || Route(r.parent, item.name, count) != shard ||
-          ((r.op == Op::Lookup || r.op == Op::Read || r.op == Op::Unlink) && !item.data.empty()))
+          ((r.op == Op::Lookup || r.op == Op::Read) && !item.data.empty()) ||
+          (r.op == Op::Unlink && !item.data.empty() && !ValidRemovalGuard(item.data, count)))
         return Error(KYTESTORE_INVALID_ARGUMENT);
       if (IsRename(r.op)) {
         auto s = ValidateMoveTarget(r.destination, item.data, shard, count);
@@ -242,6 +259,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (Route(r.parent, r.name, count) != shard) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (HasTargetName(r.op)) return ValidateMoveTarget(r.destination, r.data, shard, count);
+  if ((r.op == Op::Unlink || r.op == Op::Rmdir) && ValidRemovalGuard(r.data, count)) return {};
   if (r.op != Op::Write && r.op != Op::Create && !r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
   return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
 }

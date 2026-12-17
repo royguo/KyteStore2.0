@@ -891,6 +891,44 @@ static void UncertainOpen() {
   }
 }
 
+static void UncertainReplacement() {
+  // A name switch and the previous inode's link count must recover together.
+  // The client cannot distinguish these two outcomes from the lost reply.
+  for (bool durable : {false, true}) {
+    Memory disk;
+    Service service({}, disk);
+    OK(service.Start(1, {}));
+    auto old = Call(service, File(Op::Create, "value")).entries.front().inode;
+    Call(service, {Op::Link, kRoot, "sample", kRoot, "alias"});
+    disk.faults.fail_sync = !durable;
+    disk.faults.lose_sync = durable;
+    disk.faults.before_replay = [&] {
+      disk.faults.fail_sync = false;
+      disk.faults.lose_sync = false;
+    };
+    Call(service, {Op::OpenFile, kRoot, "sample", 0, {}, kOpenCreate | kOpenReplace}, KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(service.Healthy());
+    service.Stop();
+    Service recovered({}, disk);
+    OK(recovered.Start(2, {}));
+    auto current = Call(recovered, File(Op::Lookup)).entries.front();
+    auto alias = Call(recovered, {Op::Lookup, kRoot, "alias"}).entries.front();
+    CHECK((current.inode != old) == durable && alias.inode == old);
+    CHECK(alias.nlink == (durable ? 1u : 2u));
+    CHECK(Call(recovered, File(Op::Read)).data == (durable ? "" : "value"));
+    CHECK(Call(recovered, {Op::Read, kRoot, "alias"}).data == "value");
+    // The coordinator must not turn a stale conditional unlink into a
+    // successful unconditional one, even when both names are local.
+    Request stale{Op::Unlink, kRoot, "sample", 0, RemovalGuard(current.inode + 65536)};
+    Call(recovered, {Op::Coordinate, kRoot, "", 0, EncodeRequest(stale)}, KYTESTORE_CONFLICT);
+    CHECK(Call(recovered, File(Op::Lookup)).entries.front().inode == current.inode);
+    stale.data = RemovalGuard(current.inode);
+    Call(recovered, {Op::Coordinate, kRoot, "", 0, EncodeRequest(stale)});
+    Call(recovered, File(Op::Lookup), KYTESTORE_NOT_FOUND);
+    CHECK(Call(recovered, {Op::Read, kRoot, "alias"}).data == "value");
+  }
+}
+
 static void SyncFailureAndLeaseLoss() {
   for (bool expire : {false, true}) {
     Memory disk;
@@ -1264,6 +1302,7 @@ int main() {
   DurableUnknownBatch();
   WriteBatchRecovery();
   UncertainOpen();
+  UncertainReplacement();
   SyncFailureAndLeaseLoss();
   FatalErrors();
   UncertainPublish();

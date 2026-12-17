@@ -86,14 +86,14 @@ Status FileSystem::UpdateLease(Tables& t, Inode id, uint64_t token) {
   return s.ok() ? t.Stage(config_.capacity) : s;
 }
 
-Status FileSystem::Grant(Tables& t, Inode id, uint64_t token, Reply& out) {
+Status FileSystem::Grant(Tables& t, Inode id, uint64_t token, Reply& out, std::optional<uint64_t> eof) {
   // Publish the inode changes and its first lease as one private edit.
   // No sequence is consumed if admission fails. The owner holds the
   // response until the commit covering the entire group is durable.
   auto s = UpdateLease(t, id, token);
   if (!s.ok()) return s;
   journal_.AdvanceTo(token + 1);
-  out.data = EncodeHandle({id, token});
+  out.data = EncodeHandle({id, token}, eof);
   return {};
 }
 

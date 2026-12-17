@@ -4,7 +4,7 @@ NeoFS provides [native and HDFS-style interfaces](#client-contract) in C++ and C
 
 ## Build and run
 
-Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v7, segment format v19 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. Earlier prototype data is incompatible. Upgrade clients and owners together. The Peer transport assumes a trusted private network.
+Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v7, segment format v19 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. Earlier prototype data is incompatible. Upgrade clients and owners together. The new operations use optional flags and conditional removal payloads in existing NeoFS frames. They require matching NeoFS binaries and keep the v7/v19 disk formats. The Peer transport assumes a trusted private network.
 
 From the repository root, with a matching SDK installed under `output/release/sdk`, run
 
@@ -177,7 +177,11 @@ Use the native client for batching, asynchronous reads, shard placement and diag
 | --- | --- | --- |
 | Filesystem and defaults | `GetFilesystemInfo`, `GetDefaultBlockSize`, `GetDefaultReplication`, `GetStatus` | `neofs_get_filesystem_info`, `neofs_get_default_block_size`, `neofs_get_default_replication`, `neofs_get_status` |
 | Paths | `GetUri`, `GetWorkingDirectory`, `SetWorkingDirectory`, `ResolvePath`, `MakeQualified` | `neofs_get_uri`, `neofs_get_working_directory`, `neofs_set_working_directory`, `neofs_resolve_path`, `neofs_make_qualified` |
-| Status and timestamps | `Stat`, `FStat`, `StatMany`, `SetTimes` | `neofs_stat`, `neofs_fstat`, `neofs_stat_many`, `neofs_set_times` |
+| Status and timestamps | `Stat`, `FStat`, `StatMany`, `SetTimes`, `IsFile`, `IsDirectory` | `neofs_stat`, `neofs_fstat`, `neofs_stat_many`, `neofs_set_times`, `neofs_is_file`, `neofs_is_directory` |
+| Directory mutations | `Move`, `RemoveTree` | `neofs_move`, `neofs_remove_tree` |
+| File mutations | `CreateOrReplace`, `OpenAppend`, `Shrink` | `neofs_create_or_replace`, `neofs_open_append`, `neofs_shrink` |
+| Logical splits and matching | `GetFileBlocks`, `BlockList::At`, `GlobStatus` | `neofs_get_file_blocks`, `neofs_block_at`, `neofs_glob_status` |
+| Stream positioning and exact reads | `Available`, `Skip`, `ReadRanges` | `neofs_available`, `neofs_skip`, `neofs_read_ranges` |
 | Enumeration and summaries | `ListStatus`, `ListFiles`, `GetContentSummary` | `neofs_list_status`, `neofs_list_files`, `neofs_list_page`, `neofs_get_content_summary` |
 | Streams | `OpenFile`, `ReadFully`, `Seek`, `CloseFile` | `neofs_open_file`, `neofs_read_fully`, `neofs_seek`, `neofs_close_file` |
 | Batch and asynchronous reads | `MultiPReadAsync`, `PReadAsync` | `neofs_multi_pread_async`, `neofs_pread_async`, `neofs_future_get` |
@@ -206,11 +210,13 @@ A view borrows its native client. All views of the same client share its working
 
 | Operation | HDFS C++ | Native implementation |
 | --- | --- | --- |
-| File attributes | `GetFileStatus`, `Exists`, `SetTimes` | Resolve the absolute path once, then use the native attribute operations |
-| Directory | `Mkdirs`, `ListStatus`, `ListFiles`, `GetContentSummary` | `MkdirAll` and the native paginated walk, including per-entry attributes |
-| Capacity | `GetStatus` | Physical namespace usage, including replicas. Unknown capacity and remaining space stay unknown |
-| Input | `Open`, `Read`, `ReadFully`, `Seek`, `GetPos`, `Close` | Read-only `OpenFile`, sequential or positioned reads and the native cursor |
-| Output | `Create`, `Write`, `HFlush`, `HSync`, `GetPos`, `Close` | Exclusive creation of a new name, sequential writes and native synchronization barriers |
+| Attributes | `GetFileStatus`, `Exists`, `SetTimes`, `IsFile`, `IsDirectory` | The two type checks use identity-only lookups and return false on a missing path |
+| Directories | `Mkdirs`, `ListStatus`, `ListFiles`, `GlobStatus`, `GetContentSummary` | `MkdirAll`, paginated walks and component matching |
+| Logical splits | `GetFileBlockLocations`, `ListLocatedStatus` | `GetFileBlocks` and `BlockList::ForFile` reuse file lengths |
+| Move and removal | `Rename`, `Delete` | `Move`, `Remove` and `RemoveTree` |
+| Capacity | `GetStatus` | Physical namespace usage including replicas. Unknown capacity and remaining space stay unknown |
+| Input | `Open`, `Read`, `ReadFully`, `ReadVectored`, `Seek`, `Available`, `Skip`, `GetPos`, `Close` | A read-only descriptor, the native cursor and exact positioned reads |
+| Output | `CreateNewFile`, `Create`, `Append`, `Truncate`, `Write`, `HFlush`, `HSync`, `GetPos`, `Close` | Native exclusive create, name replacement, append, shrink and synchronization barriers |
 
 Use both interfaces on the same client. This example opens a file that the application has already ingested.
 
@@ -245,9 +251,25 @@ neofs_status_t read_header(neofs_client_t* client, char header[4]) {
 }
 ```
 
-`Create` needs an existing parent and fails on a name collision. It does not lock the inode against independent native writes. `Write` and ordinary reads retain the 256 KiB native request bound. `ReadFully` spans requests. Each successful write has already published data and metadata. Both barriers validate the open lease. A barrier cannot settle an earlier `OUTCOME_UNKNOWN`. Inspect native state before retrying an uncertain write.
+#### Opening and changing files
 
-Recursive delete, overwrite creation, directory-target rename and single-writer lease recovery require additional native semantics. The adapter implements no existence-check loops, lock tables or storage calls to approximate those operations. Extend the [native client](src/sdk) first, verify the behavior there and reuse it from each protocol.
+Use `Mkdirs` first when a parent is missing. `CreateNewFile(path)` exclusively creates an empty file without a stream. `Create(path, stream)` and `Create(path, false, stream)` return `ALREADY_EXISTS` on collision. `Create(path, true, stream)` or `neofs_hdfs_create_with_overwrite` creates a fresh inode. The [name owner](src/index/filesystem.cc) publishes the replacement, its first lease and the old link count in one edit. Readers holding the old descriptor and other hard links keep their previous inode. When the victim lives on a different shard, this operation returns `UNSUPPORTED` before mutation. This case can arise after a move or a link across shards. An application that explicitly wants to modify all aliases can use native `OpenFile` with `truncate`.
+
+`Append` opens an existing writable file. The owner returns the initial EOF with the lease. Each sequential write takes its actual offset from the owner and advances the stream to the end of that write. Separate writers can interleave writes. `Truncate` checks for extension on the inode owner, permitting only a shorter or equal length. Native `Client::Truncate` also supports sparse extension. Truncation changes all hard links to the same file.
+
+`Write` and ordinary reads retain the 256 KiB native request limit. Successful writes publish data and metadata. Both synchronization calls check the open lease. A barrier cannot settle an earlier `OUTCOME_UNKNOWN`. Inspect native state before retrying an uncertain write or replacement. This implementation does not enforce a single writer, recover another client's lease or implement atomic multi-file concatenation.
+
+#### Reading ranges and planning work
+
+* `Available` reports the logical bytes remaining at the observed EOF. `Skip` stops at EOF. It returns zero without moving for nonpositive counts or a position beyond EOF. Positive skips share the native cursor lock with sequential IO.
+* `ReadFully` reads one exact range. `ReadVectored` and `neofs_hdfs_read_vectored` read 1–4,096 nonempty, non-overlapping ranges from one open file, up to 16 MiB total. The [planner](src/sdk/io/exact_ranges.h) splits large inputs into 256 KiB pieces. The existing handle RPC batches up to 1 MiB of replies within the configured item limit. All ranges use the open inode even after a rename. Each result occupies its input slot. A short read returns `READ_PAST_END`. Errors leave every destination and the sequential position unchanged. Multiple RPCs can see different concurrent writes.
+* `GetFileBlockLocations` returns whole logical blocks intersecting the requested interval, clipped at EOF. Empty intervals and directories have no blocks. `ListLocatedStatus` computes the same layout directly from each page. Use `blocks.count` and `blocks.At(i)` or `neofs_block_at`. The descriptor takes constant space even for a sparse file. It gives input splits for parallel processing. NeoFS does not expose CS hosts, rack affinity or physical extent locations.
+
+#### Matching, moving and deleting paths
+
+* `GlobStatus` accepts `*`, `?`, bracket expressions, escaped characters and nested brace alternatives within one path component. The [matcher](src/sdk/path/glob.h) bounds expansion to 256 alternatives per component. An unmatched pattern succeeds without callbacks. An absent literal returns `NOT_FOUND`. Each level reuses directory identities and returns results in absolute path byte order. For very broad matches the client returns `REQUEST_TOO_LARGE` when the estimated entries at one level exceed a quarter of its work budget. Use paginated `ListFiles` for larger walks.
+* `Rename(source, destination)` selects the original basename inside an existing destination directory. Otherwise it targets the exact new path. The [native move](src/sdk/directory.cc) captures the cwd once, resolves the destination and applies one no-replace rename, including across shards. The final name edit is atomic. Path traversal has no global snapshot. A collision returns `ALREADY_EXISTS`. Moving a file to its own path succeeds. Moving a directory into itself fails.
+* `Delete(path, false)` removes a regular file or an empty ordinary directory. A nonempty directory returns `BUSY`. `Delete(path, true)` rejects root and checks the tree for permanent striped directories before the first mutation. The [recursive walk](src/sdk/path/remove.cc) retains up to 64 entries per ancestor, removes files in guarded batches and removes directories after their children. Owners compare each name with the inode from the removal page. A changed binding returns `CONFLICT`. Cross-owner removal also verifies that identity during prepare. Serialize edits to the subtree with recursive deletion. The entire walk has no transaction or snapshot. Errors can follow successful deletions, so inspect the remaining names before retrying.
 
 ### Paths and directory handles
 
@@ -901,7 +923,7 @@ The short MS outage tests lease expiry and recovery after the old registration h
 
 Eight workers share two clients. They create, ingest, overwrite, rename, unlink and read files, including batches of up to 16 names on one shard. A concurrent cursor walk checks ordering and the immutable subset across page boundaries. A failed mutation is compared with its exact before and after states without issuing another write. The all-or-none assertion applies to the test's same-shard, single-commit batches with known valid preconditions. Other callers must handle per-item errors and independent shard outcomes.
 
-The runner samples HDFS file attributes during faults and checks the HDFS listing and file contents after recovery and again after a cold restart. It compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient failures, including expected outages. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
+The runner samples HDFS file types and attributes during faults and checks the HDFS listing, logical blocks, exact range reads and stream positions after recovery and again after a cold restart. It compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient failures, including expected outages. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
 
 Override the seed, duration, fault cycle or storage options through the script. For example, these shorter runs isolate replica availability and lease expiry. Use `--per-mille 0` for read-only traffic after population and `--interval 0` for a run without fault injection.
 

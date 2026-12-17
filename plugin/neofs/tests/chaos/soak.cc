@@ -390,6 +390,12 @@ class Soak {
         if (++reads % 32 == 0) {
           hdfs::FileStatus info;
           auto path = "/dataset/endurance/" + name;
+          bool exists = false;
+          auto type = hadoop.IsFile(path, exists);
+          if (!Transient(type)) {
+            OK(type);
+            CHECK(exists == bool(v.inode));
+          }
           auto status = hadoop.GetFileStatus(path, info);
           if (!Transient(status)) {
             if (!v.inode) {
@@ -571,6 +577,14 @@ class Soak {
       return Status{};
     }));
     CHECK(expected == listed);
+    listed.clear();
+    OK(hadoop.ListLocatedStatus("/dataset/endurance", [&](const hdfs::LocatedFileStatus& item) {
+      CHECK(item.status.path.starts_with(prefix) && listed.insert(item.status.path.substr(prefix.size())).second);
+      CHECK(item.blocks.count == (item.status.length ? 1u : 0u));
+      if (item.blocks.count) CHECK(item.blocks.At(0)->length == item.status.length);
+      return Status{};
+    }));
+    CHECK(expected == listed);
     if (!expected.empty()) {
       const auto& name = *expected.begin();
       std::string native, data;
@@ -579,6 +593,18 @@ class Soak {
       OK(hadoop.Open(std::string(prefix) + name, stream));
       OK(stream.ReadFully(0, native.size(), data));
       CHECK(data == native);
+      uint64_t remaining;
+      OK(stream.Available(remaining));
+      CHECK(remaining == native.size());
+      if (remaining > 1) {
+        const ReadRange parts[]{{remaining - 1, 1}, {0, 1}};
+        std::vector<std::string> values;
+        OK(stream.ReadVectored(parts, values));
+        CHECK(values.size() == 2 && values[0][0] == native.back() && values[1][0] == native.front());
+      }
+      uint64_t skipped;
+      OK(stream.Skip(INT64_MAX, skipped));
+      CHECK(skipped == remaining);
       OK(stream.Close());
     }
     for (unsigned i = 0; i < 2; ++i) {

@@ -141,6 +141,38 @@ void Workload::Paths(const std::string& prefix) {
       1, 1);
   Phase("SetTimes", n, [&](Client& s, size_t i) { Verify(s.SetTimes(paths[i], 1000), "mtime"); });
   auto accept = [](std::string_view, const FileInfo&) { return Status{}; };
+  Phase("IsFile", n, [&](Client& s, size_t i) {
+    bool file;
+    Verify(s.IsFile(paths[i], file), "file type");
+    Require(file, "regular file");
+  });
+  Phase("IsDirectory", n, [&](Client& s, size_t i) {
+    bool directory;
+    Verify(s.IsDirectory(dirs[i], directory), "directory type");
+    Require(directory, "directory");
+  });
+  Phase("GetFileBlocks", n, [&](Client& s, size_t i) {
+    BlockList blocks;
+    Verify(s.GetFileBlocks(paths[i], 0, UINT64_MAX, blocks), "logical blocks");
+    Require(blocks.count == 1 && blocks.At(0)->length == value_.size(), "block length");
+  });
+  Phase("GlobStatus", n, [&](Client& s, size_t i) { Verify(s.GlobStatus(dirs[i] + "/it*", accept), "glob"); });
+  Phase("Shrink", n, [&](Client& s, size_t i) { Verify(s.Shrink(paths[i], 1), "shrink"); });
+  Phase("CreateOrReplace", n,
+        [&](Client& s, size_t i) { Verify(s.CreateOrReplace(paths[i], temporary[i]), "replace existing file"); });
+  for (const auto& handle : temporary) Verify(clients_.front()->CloseFile(handle), "close replacement");
+  Phase("OpenAppend", n, [&](Client& s, size_t i) { Verify(s.OpenAppend(paths[i], temporary[i]), "open for append"); });
+  for (const auto& handle : temporary) {
+    Verify(clients_.front()->Write(handle, value_), "restore data");
+    Verify(clients_.front()->CloseFile(handle), "close appended file");
+  }
+  for (size_t i = 0; i < n; ++i) {
+    Entry file;
+    Verify(clients_.front()->MkdirAll(temp_dirs[i]), "make move destination");
+    Verify(clients_.front()->CreateFile(temp_names[i], file), "make move source");
+  }
+  Phase("Move", n, [&](Client& s, size_t i) { Verify(s.Move(temp_names[i], temp_dirs[i]), "move"); });
+  Phase("RemoveTree", n, [&](Client& s, size_t i) { Verify(s.RemoveTree(temp_dirs[i]), "delete temporary tree"); });
   Phase("ListStatus", n, [&](Client& s, size_t i) { Verify(s.ListStatus(dirs[i], accept), "direct"); });
   Phase("ListFiles.recursive", n,
         [&](Client& s, size_t i) { Verify(s.ListFiles(dirs[i], true, accept), "recursive"); });
@@ -356,6 +388,27 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     Verify(s.Seek(handles[i], 0, SeekWhence::kSet, pos), "rewind");
     Require(!pos, "rewound position");
   });
+  Phase("Available", count_, [&](Client& s, size_t i) {
+    uint64_t bytes;
+    Verify(s.Available(handles[i], bytes), "remaining");
+    Require(bytes == expected.size(), "remaining bytes");
+  });
+  Phase("ReadRanges", count_, [&](Client& s, size_t i) {
+    const auto split = static_cast<uint32_t>(expected.size() / 2);
+    const ReadRange ranges[]{{split, static_cast<uint32_t>(expected.size() - split)}, {0, split}};
+    std::vector<std::string> rows;
+    Verify(s.ReadRanges(handles[i], std::span(ranges, split ? 2 : 1), rows), "exact ranges");
+    Require(rows.front() == expected.substr(split), "range order");
+  });
+  Phase("Skip", count_, [&](Client& s, size_t i) {
+    uint64_t bytes;
+    Verify(s.Skip(handles[i], 1, bytes), "skip");
+    Require(bytes == 1, "skipped byte");
+  });
+  for (const auto& handle : handles) {
+    uint64_t pos;
+    Verify(clients_.front()->Seek(handle, 0, SeekWhence::kSet, pos), "restore cursor");
+  }
   Phase("Write", count_, [&](Client& s, size_t i) { Verify(s.Write(handles[i], expected), "sequential write"); });
   Phase("FDataSync", count_, [&](Client& s, size_t i) { Verify(s.FDataSync(handles[i]), "datasync"); });
   Phase("FSync", count_, [&](Client& s, size_t i) { Verify(s.FSync(handles[i]), "sync"); });

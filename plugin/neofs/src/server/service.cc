@@ -187,9 +187,17 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
   if (!DecodePeerRequest(bytes, local.request)) return Error(KYTESTORE_PROTOCOL_ERROR);
   if (local.request.op == Op::Coordinate) {
     Request edit;
-    if (!DecodeRequest(local.request.data, edit) || !ValidNamespaceEdit(edit, count_))
-      return Error(KYTESTORE_INVALID_ARGUMENT);
-    auto result = Coordinate(&edit);
+    if (!DecodeRequest(local.request.data, edit)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    Inode expected = 0;
+    if ((edit.op == Op::Unlink || edit.op == Op::Rmdir) && !edit.data.empty()) {
+      // The persistent decision already records the guarded source. Consume
+      // the optional request guard here so its durable encoding stays unchanged.
+      if (!ValidRemovalGuard(edit.data, count_)) return Error(KYTESTORE_INVALID_ARGUMENT);
+      expected = ExpectedInode(edit.data);
+      edit.data.clear();
+    }
+    if (!ValidNamespaceEdit(edit, count_)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    auto result = Coordinate(&edit, expected);
     response = EncodeReply({}, result.code);
     return {};
   }

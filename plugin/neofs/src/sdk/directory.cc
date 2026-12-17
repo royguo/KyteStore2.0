@@ -120,6 +120,45 @@ Status Client::Exists(std::string_view path, bool& found) const {
   found = s.ok();
   return {};
 }
+Status Client::HasType(std::string_view path, bool directory, bool& found) const {
+  std::string storage;
+  if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+  if (!impl_->paths.Normalize(path, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (path == "/") {
+    found = directory;
+    return {};
+  }
+  internal::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  // Identity-only lookup avoids fetching attributes from a moved inode's home.
+  Entry row;
+  auto s = impl_->At(leaf.parent, [&](Inode parent) { return impl_->ops.ResolveName(parent, leaf.name, row); });
+  if (!s.ok() && s.code != KYTESTORE_NOT_FOUND) return s;
+  found = s.ok() && row.directory == directory;
+  return {};
+}
+Status Client::IsFile(std::string_view path, bool& found) const { return HasType(path, false, found); }
+Status Client::IsDirectory(std::string_view path, bool& found) const { return HasType(path, true, found); }
+
+BlockList BlockList::ForFile(const FileInfo& file, uint64_t start, uint64_t length) {
+  const auto block = file.BlockSize();
+  if (!block || !length || start >= file.size) return {};
+  const auto first = start / block;
+  const auto last = (start + std::min(length, file.size - start) - 1) / block;
+  return {first * block, last - first + 1, file.size, block};
+}
+std::optional<BlockLocation> BlockList::At(uint64_t index) const {
+  if (index >= count || !block_size || first >= file_size || index > (file_size - first - 1) / block_size)
+    return std::nullopt;
+  const auto start = first + index * block_size;
+  return BlockLocation{start, std::min(block_size, file_size - start)};
+}
+Status Client::GetFileBlocks(std::string_view path, uint64_t start, uint64_t length, BlockList& blocks) const {
+  FileInfo file;
+  auto s = Stat(path, file);
+  if (s.ok()) blocks = BlockList::ForFile(file, start, length);
+  return s;
+}
 Status Client::MkdirAll(std::string_view path, DirectoryOptions options) const {
   if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
   std::string normalized;
@@ -230,6 +269,33 @@ Status Client::Link(DirectoryRef parent, std::string_view name, DirectoryRef new
                     std::string_view new_name) const {
   return impl_->Parents(parent, new_parent,
                         [&](Inode src, Inode dst) { return impl_->ops.Link(src, name, dst, new_name); });
+}
+Status Client::Move(std::string_view path, std::string_view target) const {
+  internal::Leaf from, to;
+  std::string left, right;
+  const auto base = impl_->paths.Get();
+  if (!impl_->paths.Normalize(path, left, base) || !impl_->paths.Normalize(target, right, base) || !from.Split(path) ||
+      (target != "/" && !to.Split(target)))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->Parents(from.parent, target == "/" ? "/" : to.parent, [&](Inode src, Inode dst) {
+    Entry dest;
+    if (target == "/") {
+      dest.directory = true;
+      dest.inode = kRoot;
+    } else {
+      auto s = impl_->ops.ResolveName(dst, to.name, dest);
+      // A missing destination can be created only by the final no-replace edit.
+      // In particular, a concurrent creator cannot lose its file.
+      if (s.code == KYTESTORE_NOT_FOUND) return impl_->ops.Rename(src, from.name, dst, to.name);
+      if (!s.ok()) return s;
+      if (path == target) return dest.directory ? Error(KYTESTORE_INVALID_ARGUMENT) : Status{};
+      if (!dest.directory) return Error(KYTESTORE_ALREADY_EXISTS);
+    }
+    if (target.size() + (target != "/") + from.name.size() > kMaxPathBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+    // Use the observed directory identity. Do not re-resolve the path if another
+    // client rebinds it between destination selection and the atomic edit.
+    return impl_->ops.Rename(src, from.name, dest.inode, from.name);
+  });
 }
 Status Client::Rename(std::string_view path, std::string_view target, RenameMode mode) const {
   internal::Leaf from, to;
