@@ -1,6 +1,6 @@
 # NeoFS plugin
 
-NeoFS provides native C++ and C filesystem APIs on the public KyteStore Blob SDK. Both accept absolute paths, relative paths, qualified NeoFS URIs and reusable directory handles for metadata operations, bulk ingest, sparse files and positioned IO. An NM is a NeoFS MetaServer process. The plugin has no mount daemon, VFS adapter or WEKA wire compatibility.
+NeoFS provides [native and HDFS-style interfaces](#client-contract) in C++ and C on the public KyteStore Blob SDK. Both accept absolute paths, relative paths and qualified NeoFS URIs. The native interface also provides reusable directory handles, bulk ingest, sparse files and asynchronous IO. An NM is a NeoFS MetaServer process. The plugin has no mount daemon, VFS adapter or WEKA wire compatibility.
 
 ## Build and run
 
@@ -19,10 +19,24 @@ output/neofs/
 ├── bin/neofs_metaserver
 ├── include/neofs/
 │   ├── sdk.h
-│   ├── types.h
+│   ├── sdk/
+│   │   ├── client.h
+│   │   ├── options.h
+│   │   ├── types.h
+│   │   ├── file.h
+│   │   ├── directory.h
+│   │   ├── batch.h
+│   │   └── statistics.h
+│   ├── hdfs/
+│   │   ├── filesystem.h
+│   │   ├── types.h
+│   │   ├── stream.h
+│   │   ├── input_stream.h
+│   │   └── output_stream.h
 │   └── c/
 │       ├── sdk.h
-│       └── types.h
+│       ├── types.h
+│       └── hdfs.h
 └── lib/
     ├── libneofs_sdk.a
     ├── libneofs_c.so
@@ -94,7 +108,7 @@ Start one owner with two logical CPUs and a 1 GiB virtual address-space ceiling.
 output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --cpus=2 --memory-mib=1024
 ```
 
-Both the formatter and the running owner require `--cpus` and `--memory-mib`. Each `Sdk::Open` requires `Options::resources` in cores and **bytes**. The last two required arguments to `examples/list.sh` are cores and MiB. Provide a budget per instance when sharing a host. Missing, zero or undersized budgets fail before network discovery.
+Both the formatter and the running owner require `--cpus` and `--memory-mib`. Each `Client::Open` requires `Options::resources` in cores and **bytes**. The last two required arguments to `examples/list.sh` are cores and MiB. Provide a budget per instance when sharing a host. Missing, zero or undersized budgets fail before network discovery.
 
 Use at least 512 MiB per owner. This floor covers the virtual address space needed for connection and coroutine stacks during publication on the tested Linux build. Size larger deployments for the live index, connections and maximum concurrent I/O.
 
@@ -119,10 +133,10 @@ Each instance gives one quarter of its budget to Blob managed allocations. The o
 For a dedicated SDK application, call `SetProcessLimits` once at the beginning of `main`, before creating any threads. The example uses a 1 GiB process limit and a smaller per-instance budget.
 
 ```cpp
-neofs::Status Start(neofs::Sdk& sdk) {
-  auto status = neofs::SetProcessLimits({2, 1024ull << 20});
+neofs::sdk::Status Start(neofs::sdk::Client& sdk) {
+  auto status = neofs::sdk::SetProcessLimits({2, 1024ull << 20});
   if (!status.ok()) return status;
-  neofs::Options options;
+  neofs::sdk::Options options;
   options.coordinator_endpoints = "127.0.0.1:9000";
   options.resources = {2, 128ull << 20};
   return sdk.Open(options);
@@ -135,22 +149,29 @@ Linux enforces the explicit memory limit with both soft and hard `RLIMIT_AS`. On
 
 ## Client contract
 
-Open one [Sdk](include/neofs/sdk.h) and share it across threads. Stop callers before destroying it. CO supplies the current writer route. The client joins as a non-owner peer and can issue writes to any owner. The following example assumes a fresh namespace.
+Use `find_package(NeoFS CONFIG REQUIRED)` with the NeoFS and KyteStore installation prefixes. Both API families ship in the same two libraries. C++ consumers of the earlier prototype must recompile with the new namespace. The native C symbols retain their `NEOFS_1` ABI.
+
+| API | C++20 with `NeoFS::neofs_sdk` | C11 with `NeoFS::neofs_c` |
+| --- | --- | --- |
+| Native | [neofs/sdk.h](include/neofs/sdk.h), `neofs::sdk::Client` | [neofs/c/sdk.h](include/neofs/c/sdk.h), `neofs_*` |
+| HDFS | [neofs/hdfs/filesystem.h](include/neofs/hdfs/filesystem.h), `neofs::sdk::hdfs::FileSystem` | [neofs/c/hdfs.h](include/neofs/c/hdfs.h), `neofs_hdfs_*` |
+
+Open one [Client](include/neofs/sdk/client.h) and share it across threads. Stop callers before destroying it. CO supplies the current writer route. The client joins as a non-owner peer and can issue writes to any owner. The following example assumes a fresh namespace.
 
 ```cpp
 #include <neofs/sdk.h>
 
-neofs::Status CreateSample(neofs::Sdk& sdk) {
-  neofs::Entry dir, file;
-  auto s = sdk.Mkdir("/train", dir, neofs::DirectoryLayout::kStriped);
+neofs::sdk::Status CreateSample(neofs::sdk::Client& sdk) {
+  neofs::sdk::Entry dir, file;
+  auto s = sdk.Mkdir("/train", dir, neofs::sdk::DirectoryLayout::kStriped);
   if (!s.ok()) return s;
   return sdk.CreateFile("/train/part-00", file, "sample");
 }
 ```
 
-### Native interfaces for Hadoop workloads
+### Native interface
 
-Use CMake with `find_package(NeoFS CONFIG REQUIRED)` and the installed KyteStore SDK on the prefix path. C++ applications link `NeoFS::neofs_sdk` and include [neofs/sdk.h](include/neofs/sdk.h). C11 applications link `NeoFS::neofs_c` and include [neofs/c/sdk.h](include/neofs/c/sdk.h). The [C binding](src/c_api) owns opaque handles over the same C++ client, with one implementation of routing, admission, leases and read scheduling. No JVM is required. The native libraries implement a subset of Hadoop filesystem semantics. They do not expose the HDFS service protocol or a Hadoop Java connector.
+Use the native client for batching, asynchronous reads, shard placement and diagnostics. The [C binding](src/c_api/native) converts opaque handles and buffers into calls on that same C++ client.
 
 | Purpose | C++ | C |
 | --- | --- | --- |
@@ -162,26 +183,84 @@ Use CMake with `find_package(NeoFS CONFIG REQUIRED)` and the installed KyteStore
 | Batch and asynchronous reads | `MultiPReadAsync`, `PReadAsync` | `neofs_multi_pread_async`, `neofs_pread_async`, `neofs_future_get` |
 | Ingest | `IngestFiles` with local paths or callbacks | `neofs_ingest_paths`, `neofs_ingest_files` |
 
-In C, initialize options with `neofs_options_init`, then supply the Coordinator seeds and CPU and memory budgets. Set each output handle to `NULL` before use. Close files and free their wrappers. A successful async submission has a separate completion status. Call `neofs_future_get` once, inspect every returned row and release both the batch and future. Even a failed bulk call can return partial results. Byte views from `neofs_batch_get` live until `neofs_batch_free`. See the [pure C client test](tests/c_sdk.c) for a complete example.
+In C, initialize options with `neofs_options_init`, then supply the Coordinator seeds and CPU and memory budgets. Set each output handle to `NULL` before use. Close files and free their wrappers. A successful async submission has a separate completion status. Call `neofs_future_get` once, inspect every returned row and release both the batch and future. Even a failed bulk call can return partial results. Byte views from `neofs_batch_get` live until `neofs_batch_free`. See the [pure C client test](tests/c_api/native.c) for a complete example.
 
 `ReadFully` reads an exact range across 256 KiB RPC boundaries without changing the sequential position. A short result returns `READ_PAST_END` and leaves the destination unchanged. Ordinary `Read` and `PRead` still return a successful short read. The 128 MiB default block size is a logical input split hint. The extent granularity remains 4 KiB and the filesystem uses three replicas. `GetStatus` returns the existing namespace usage estimate. Capacity and remaining bytes are unknown (empty optionals in C++, `UINT64_MAX` in C). The metadata segment limit cannot bound data usage.
 
-`ListStatus` calls the visitor for direct children, or once for a file. `ListFiles(path, recursive, visitor)` visits regular files only. The visitor gets an absolute path and can stop the walk by returning an error. `GetContentSummary` counts names, logical bytes and directories including the start directory. Each hard link counts as one file name. The [walker](src/client/filesystem_ops.cc) reuses the inode returned by each parent, keeps one bounded page per ancestor and never reads file contents. Concurrent mutations can affect later pages.
+`ListStatus` calls the visitor for direct children, or once for a file. `ListFiles(path, recursive, visitor)` visits regular files only. The visitor gets an absolute path and can stop the walk by returning an error. `GetContentSummary` counts names, logical bytes and directories including the start directory. Each hard link counts as one file name. The [walker](src/sdk/directory.cc) reuses the inode returned by each parent, keeps one bounded page per ancestor and never reads file contents. Concurrent mutations can affect later pages.
 
 File timestamps are Unix milliseconds. Creation time stays with the inode across writes, hard links, moves and GC. Modification time tracks logical writes, changed lengths and explicit `SetTimes`. A file stores equal timestamps once. Local directory times change with direct name edits. Striped directories report an unavailable modification time. The implicit root also lacks a creation time. No access times or POSIX change times are maintained. An unavailable timestamp is `-1`. For `SetTimes`, pass `-1` to leave a field unchanged. Explicit access-time changes return `UNSUPPORTED` without applying any other change.
+
+### HDFS adapter
+
+The [HDFS adapter](src/adapters/hdfs) provides a subset of Hadoop filesystem semantics. It runs in the application process. Paths use `neofs://` URIs. Deployment requires neither a NameNode nor a JVM. This release does not implement the HDFS wire protocol, a Hadoop Java connector or a POSIX adapter.
+
+```text
+C++ native calls  ──────────────────────────────────────┐
+C native calls    ── neofs_* ───────────────────────────┤
+C++ HDFS calls    ── hdfs::FileSystem ──────────────────┼── sdk::Client ── NeoFS MetaServer
+C HDFS calls      ── neofs_hdfs_* ── hdfs::FileSystem ──┘
+```
+
+A view borrows its native client. All views of the same client share its working directory, connection pool, quotas, queues and lease manager. Each open has its own cursor. An input stream remains bound to its inode across rename and unlink. It cannot be used for native writes. The view and streams may be destroyed independently as long as the C++ client outlives them. Serialize access to one stream with close and destruction.
+
+| Operation | HDFS C++ | Native implementation |
+| --- | --- | --- |
+| File attributes | `GetFileStatus`, `Exists`, `SetTimes` | Resolve the absolute path once, then use the native attribute operations |
+| Directory | `Mkdirs`, `ListStatus`, `ListFiles`, `GetContentSummary` | `MkdirAll` and the native paginated walk, including per-entry attributes |
+| Capacity | `GetStatus` | Physical namespace usage, including replicas. Unknown capacity and remaining space stay unknown |
+| Input | `Open`, `Read`, `ReadFully`, `Seek`, `GetPos`, `Close` | Read-only `OpenFile`, sequential or positioned reads and the native cursor |
+| Output | `Create`, `Write`, `HFlush`, `HSync`, `GetPos`, `Close` | Exclusive creation of a new name, sequential writes and native synchronization barriers |
+
+Use both interfaces on the same client. This example opens a file that the application has already ingested.
+
+```cpp
+#include <neofs/hdfs/filesystem.h>
+
+neofs::sdk::Status ReadHeader(neofs::sdk::Client& client, std::string& header) {
+  neofs::sdk::hdfs::FileSystem fs(client);
+  neofs::sdk::hdfs::InputStream stream{};
+  auto s = fs.Open("/train/part-00", stream);
+  if (!s.ok()) return s;
+  s = stream.ReadFully(0, 4, header);
+  auto closed = stream.Close();
+  return s.ok() ? closed : s;
+}
+```
+
+In C, call `neofs_open` once. Pass its `neofs_client_t*` to both families. Initialize each stream output to `NULL`. A C stream holds a client reference until close or free. Close explicitly to observe errors, then free the wrapper. See the [mixed C client](tests/c_api/hdfs.c) and [mixed C++ client](tests/hdfs/filesystem.cc).
+
+```c
+#include <neofs/c/sdk.h>
+#include <neofs/c/hdfs.h>
+
+neofs_status_t read_header(neofs_client_t* client, char header[4]) {
+  neofs_hdfs_input_stream_t* input = NULL;
+  neofs_status_t result = neofs_hdfs_open(client, "/train/part-00", &input);
+  if (result != KYTESTORE_OK) return result;
+  result = neofs_hdfs_read_fully(input, 0, header, 4);
+  neofs_status_t closed = neofs_hdfs_input_close(input);
+  neofs_hdfs_input_free(input);
+  return result == KYTESTORE_OK ? closed : result;
+}
+```
+
+`Create` needs an existing parent and fails on a name collision. It does not lock the inode against independent native writes. `Write` and ordinary reads retain the 256 KiB native request bound. `ReadFully` spans requests. Each successful write has already published data and metadata. Both barriers validate the open lease. A barrier cannot settle an earlier `OUTCOME_UNKNOWN`. Inspect native state before retrying an uncertain write.
+
+Recursive delete, overwrite creation, directory-target rename and single-writer lease recovery require additional native semantics. The adapter implements no existence-check loops, lock tables or storage calls to approximate those operations. Extend the [native client](src/sdk) first, verify the behavior there and reuse it from each protocol.
 
 ### Paths and directory handles
 
 Use `sdk.Stat("/train/part-00", info)` to read the type, size and identity of one entry. When you need the contents, call `ReadFile`, `PRead` or `OpenFile` directly. The SDK passes the final name to that operation without a preliminary file lookup.
 
-Each SDK starts in `/`. Working directory changes are local and can precede directory creation. A queued request captures the current directory before returning. The [path normalizer](src/client/paths.h) collapses internal repeated slashes, trailing slashes, `.` and `..`. It rejects traversal above the root, ambiguous leading `//`, embedded NUL and foreign authorities. A qualified URI uses `neofs://<cluster>-<namespace>-<filesystem>/path`. Raw paths preserve filename bytes. URI components use percent encoding. The absolute path limit is 4,096 bytes and each raw component is 1–255 bytes. Parent/name overloads always take one raw component. A non-directory ancestor returns `INVALID_ARGUMENT`, a missing ancestor returns `NOT_FOUND`. A multi-component walk has no snapshot across requests.
+Each SDK starts in `/`. Working directory changes are local and can precede directory creation. A queued request captures the current directory before returning. The [path normalizer](src/sdk/path/paths.h) collapses internal repeated slashes, trailing slashes, `.` and `..`. It rejects traversal above the root, ambiguous leading `//`, embedded NUL and foreign authorities. A qualified URI uses `neofs://<cluster>-<namespace>-<filesystem>/path`. Raw paths preserve filename bytes. URI components use percent encoding. The absolute path limit is 4,096 bytes and each raw component is 1–255 bytes. Parent/name overloads always take one raw component. A non-directory ancestor returns `INVALID_ARGUMENT`, a missing ancestor returns `NOT_FOUND`. A multi-component walk has no snapshot across requests.
 
 For a single batch, pass the directory path once, for example `sdk.StatMany("/train", names, results)`. For repeated batches reuse a handle.
 
 ```cpp
-neofs::Status InspectTrain(neofs::Sdk& sdk, neofs::FileInfo& first,
-                           std::vector<neofs::StatResult>& entries) {
-  neofs::DirectoryHandle train;
+neofs::sdk::Status InspectTrain(neofs::sdk::Client& sdk, neofs::sdk::FileInfo& first,
+                           std::vector<neofs::sdk::StatResult>& entries) {
+  neofs::sdk::DirectoryHandle train;
   auto s = sdk.OpenDir("/train", train);
   if (!s.ok()) return s;
   s = sdk.Stat(train, "part-00", first);
@@ -200,7 +279,7 @@ Check the call status and each item status. A handle identifies the resolved dir
 | `Stat(images, "a")` | 1 |
 | `StatMany(images, names, results)` | One per owner-local frame of up to `max_lookups_per_rpc` distinct names (256 at 128 MiB) |
 
-The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/types.h) and [C ABI](include/neofs/c/sdk.h) form the application interface. The [path resolver](src/client/path.h) translates paths into directory identities. The [internal client](src/client/inode_client.h) implements `Lookup`, `LookupMany`, routing and peer calls. Its headers stay in the source tree. Recompile existing prototype callers and replace raw parent inode arguments with paths or `DirectoryHandle` values.
+The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/sdk/types.h) and [C ABI](include/neofs/c/sdk.h) form the application interface. The [path resolver](src/sdk/path/path.h) translates paths into directory identities. The [internal client](src/sdk/rpc/inode_client.h) implements `Lookup`, `LookupMany`, routing and peer calls. Its headers stay in the source tree. Recompile existing prototype callers and replace raw parent inode arguments with paths or `DirectoryHandle` values.
 
 ### Operation reference
 
@@ -240,7 +319,7 @@ The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/types.
 | `DirectoryHash`, `ShardFor` | Compute the name hash or locate the physical owner after resolving the parent. |
 | `GetStats` | Live and retained bytes, cache hits, read groups, delta records, Append and Sync groups, cleaning, replay and timing. Counters reset on owner restart or journal reopen. |
 
-For a temporary route cache miss or an explicit Peer rejection before dispatch, the SDK retries against the local route snapshot while background refresh runs. The [dispatch loop](src/client/dispatch.h) permits at most 12 attempts and 1,515 ms of backoff in total, in addition to time spent inside transport calls. A known vacant shard returns `UNAVAILABLE` immediately. An application error, a timeout or an ambiguous send ends the attempt. Check the outcome of a mutation before deciding whether to retry it.
+For a temporary route cache miss or an explicit Peer rejection before dispatch, the SDK retries against the local route snapshot while background refresh runs. The [dispatch loop](src/sdk/rpc/dispatch.h) permits at most 12 attempts and 1,515 ms of backoff in total, in addition to time spent inside transport calls. A known vacant shard returns `UNAVAILABLE` immediately. An application error, a timeout or an ambiguous send ends the attempt. Check the outcome of a mutation before deciding whether to retry it.
 
 ### POSIX compatibility
 
@@ -260,7 +339,7 @@ The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-an
 
 ### Temporary objects
 
-Pass a mutable path such as `/scratch/part-XXXXXX` to `Mkstemp(path, handle)` or `Mkdtemp(path)`. The [SDK](src/client/temporary.cc) replaces the last six characters with random filename characters and tries exclusive creation directly. It retries only a confirmed name collision, up to 128 attempts. On success the path names the new object. On `OUTCOME_UNKNOWN` it names the candidate to inspect before retrying. Other errors preserve the template.
+Pass a mutable path such as `/scratch/part-XXXXXX` to `Mkstemp(path, handle)` or `Mkdtemp(path)`. The [SDK](src/sdk/path/temporary.cc) replaces the last six characters with random filename characters and tries exclusive creation directly. It retries only a confirmed name collision, up to 128 attempts. On success the path names the new object. On `OUTCOME_UNKNOWN` it names the candidate to inspect before retrying. Other errors preserve the template.
 
 Use a fresh file handle. Close and unlink the file or remove the empty directory when finished. These helpers provide unique names without user isolation. Anyone with access to the namespace may read or change the objects.
 
@@ -281,8 +360,8 @@ Use `GetDirHandle(stream, dir)` to open another independent stream via `OpenDir(
 Choose the width when creating each directory. For example, on a four-shard filesystem, distribute the entries in a nested training directory over three shards.
 
 ```cpp
-neofs::Status CreateTrainingSet(neofs::Sdk& sdk, std::vector<uint16_t>& owners) {
-  neofs::Entry project, train;
+neofs::sdk::Status CreateTrainingSet(neofs::sdk::Client& sdk, std::vector<uint16_t>& owners) {
+  neofs::sdk::Entry project, train;
   auto s = sdk.Mkdir("/project", project);
   if (!s.ok()) return s;
   s = sdk.Mkdir("/project/train", train, {.stripe_count = 3});
@@ -309,13 +388,13 @@ A participating owner checks the home shard on a miss in its [positive directory
 `OpenFile` defaults to read/write access to an existing file. Pass the same `OpenOptions` to either the path overload or the directory-and-name overload. For example, create a file only if its name is free, write a record and read it back using the shared position.
 
 ```cpp
-neofs::Status WriteRecord(neofs::Sdk& sdk, std::string_view path, std::string& bytes) {
-  neofs::FileHandle file;
+neofs::sdk::Status WriteRecord(neofs::sdk::Client& sdk, std::string_view path, std::string& bytes) {
+  neofs::sdk::FileHandle file;
   auto s = sdk.OpenFile(path, file, {.create = true, .exclusive = true});
   if (!s.ok()) return s;
   s = sdk.Write(file, "record");
   uint64_t position;
-  if (s.ok()) s = sdk.Seek(file, 0, neofs::SeekWhence::kSet, position);
+  if (s.ok()) s = sdk.Seek(file, 0, neofs::sdk::SeekWhence::kSet, position);
   if (s.ok()) s = sdk.Read(file, 64, bytes);
   auto closed = sdk.CloseFile(file);
   return s.ok() ? closed : s;
@@ -334,7 +413,7 @@ For a file created through a directory handle, one owner RPC commits the name, i
 
 Ordinary C++ copies of a `FileHandle` close together. To close independently, pass an unused handle to `Dup(original, duplicate)`. Both descriptors share one lease, position and append flag. Only the last close sends a release to the owner. An abandoned last descriptor leaves the lease to expire. `GetFileFlags` reports the access mode and current append flag. `SetAppend` changes the flag on a writable open. These local operations neither validate nor extend the remote lease.
 
-Each open starts at offset zero. The [SDK](src/client/open_file.h) serializes sequential operations across all copies and duplicates of that open. `Read` advances by the returned length, including a short read at EOF. `Write` advances to the end of the bytes written. Both transfer up to `kMaxRangeBytes` (256 KiB) per call. Empty writes, failed operations, positioned IO, explicit `Append` and `Truncate` leave the position unchanged. `Tell`, `SeekWhence::kSet` and `kCurrent` use only local state and do not check remote lease expiry. `kEnd` fetches the current size via `FStat`. A negative result or signed 64-bit overflow returns `INVALID_ARGUMENT`. Seeking past EOF does not change the file size.
+Each open starts at offset zero. The [SDK](src/sdk/lease/open_file.h) serializes sequential operations across all copies and duplicates of that open. `Read` advances by the returned length, including a short read at EOF. `Write` advances to the end of the bytes written. Both transfer up to `kMaxRangeBytes` (256 KiB) per call. Empty writes, failed operations, positioned IO, explicit `Append` and `Truncate` leave the position unchanged. `Tell`, `SeekWhence::kSet` and `kCurrent` use only local state and do not check remote lease expiry. `kEnd` fetches the current size via `FStat`. A negative result or signed 64-bit overflow returns `INVALID_ARGUMENT`. Seeking past EOF does not change the file size.
 
 `SeekWhence::kData` and `kHole` use an absolute nonnegative starting offset. The owner checks the lease and searches the [extent index](src/index/extent_index.cc) in one request. Allocated zero bytes count as data. Unmapped gaps count as holes. A search starting before EOF can return EOF as the final hole. Starting at or beyond EOF, or finding no later data, returns `NOT_FOUND` without changing the position. A hole search can cross many contiguous extents but never reads file payloads.
 
@@ -347,8 +426,8 @@ Each open starts at offset zero. The [SDK](src/client/open_file.h) serializes se
 For scattered writes within one file, pass a span of `WriteRange` entries. Each entry borrows its data through return. The following call overwrites two regions in a single commit.
 
 ```cpp
-neofs::Status Patch(neofs::Sdk& sdk, const neofs::FileHandle& file) {
-  const neofs::WriteRange edits[] = {{8192, "tail"}, {0, "header"}};
+neofs::sdk::Status Patch(neofs::sdk::Client& sdk, const neofs::sdk::FileHandle& file) {
+  const neofs::sdk::WriteRange edits[] = {{8192, "tail"}, {0, "header"}};
   return sdk.MultiPWrite(file, edits);
 }
 ```
@@ -360,26 +439,26 @@ All entries must be nonempty. Later entries take precedence on overlap. The owne
 Use a handle to keep access across a rename, replacement or unlink. For example, this function retains access to an unlinked file and releases it after the read.
 
 ```cpp
-neofs::Status ReadAfterUnlink(neofs::Sdk& sdk, neofs::DirectoryHandle parent,
+neofs::sdk::Status ReadAfterUnlink(neofs::sdk::Client& sdk, neofs::sdk::DirectoryHandle parent,
                               std::string_view name, std::string& data) {
-  neofs::FileHandle file;
+  neofs::sdk::FileHandle file;
   auto s = sdk.OpenFile(parent, name, file);
   if (!s.ok()) return s;
   s = sdk.Unlink(parent, name);
-  if (s.ok()) s = sdk.PRead(file, 0, neofs::kMaxRangeBytes, data);
+  if (s.ok()) s = sdk.PRead(file, 0, neofs::sdk::kMaxRangeBytes, data);
   auto closed = sdk.CloseFile(file);
   return s.ok() ? closed : s;
 }
 ```
 
-The [open-file table](src/index/handles.cc) persists a token and deadline per open. By default the [renewal worker](src/client/file_renewal.h) starts on first open and renews live descriptions approximately every 20 seconds. It groups up to 64 tokens by home shard. Duplicates share one registration. Keep the opening SDK alive while using its handles, even when passing them to another SDK. With `auto_renew_files=false` the caller must use `RenewFile` before the 60-second deadline. Ordinary IO does not renew a handle. A long outage can expire a lease even with automatic renewal. The SDK never silently reopens a path. Set `NEOFS_TEST_IDLE_LEASE=1` when running `test-cluster.sh` to include an idle test longer than one lease. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. A new SDK process must acquire its own handles.
+The [open-file table](src/index/handles.cc) persists a token and deadline per open. By default the [renewal worker](src/sdk/lease/file_renewal.h) starts on first open and renews live descriptions approximately every 20 seconds. It groups up to 64 tokens by home shard. Duplicates share one registration. Keep the opening SDK alive while using its handles, even when passing them to another SDK. With `auto_renew_files=false` the caller must use `RenewFile` before the 60-second deadline. Ordinary IO does not renew a handle. A long outage can expire a lease even with automatic renewal. The SDK never silently reopens a path. Set `NEOFS_TEST_IDLE_LEASE=1` when running `test-cluster.sh` to include an idle test longer than one lease. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. A new SDK process must acquire its own handles.
 
 ### Hard links
 
 Use `Link(existing_path, new_path)` to give a file another name. Both parent directories must already exist. Reuse open directory handles with `Link(source_parent, source_name, target_parent, target_name)`. The SDK checks that both handles belong to this filesystem. Directory links, cross-filesystem links and linking an unfinished upload are unavailable.
 
 ```cpp
-neofs::Status ShareSample(neofs::Sdk& sdk, neofs::FileInfo& info) {
+neofs::sdk::Status ShareSample(neofs::sdk::Client& sdk, neofs::sdk::FileInfo& info) {
   auto s = sdk.Link("/dataset/a.jpg", "/training/b.jpg");
   if (!s.ok()) return s;
   return sdk.Stat("/training/b.jpg", info);
@@ -423,17 +502,17 @@ The directory's home shard keeps its [parent inode](src/index/parents.h) in memo
 `StatMany` and `PRead` accept up to 4,096 names under one parent. The directory argument can be a path or a handle. `StatMany` defaults to `ReadOrder::kDirectoryHash` for page reuse across large random windows. Pass `ReadOrder::kInput` to retain the original request packing. `PRead` defaults to input order and can use hash order for files from the same `IngestFiles` window.
 
 ```cpp
-std::vector<neofs::StatResult> entries;
+std::vector<neofs::sdk::StatResult> entries;
 auto status = sdk.StatMany("/train", names, entries);
 ```
 
 The SDK resolves a path once per batch and validates the complete input before dispatching its items. The [batch planner](src/components/batch_plan.h) partitions distinct names by owner, sorts only the positions of groups spanning multiple requests when requested, and schedules one slice per owner before the next slice for any owner. Results and per-item errors keep their original positions. Repeated names share a lookup and receive independent copies. Separate requests may observe different commits.
 
-A moved file may keep its attributes on a different shard. After the name requests finish, [the SDK](src/client/lookup.h) groups all such files by inode owner across the entire `StatMany`, whole-file `PRead` or `MultiPRead` window. Three directory shards pointing to one other inode owner can therefore require just four requests. Each owner receives bounded requests in parallel. A failed frame marks its own items as failed. Check individual statuses even if another frame failed. A point `Stat` and a `StatMany` batch both decode inline bytes in place on the NM and read no external file contents.
+A moved file may keep its attributes on a different shard. After the name requests finish, [the SDK](src/sdk/io/lookup.h) groups all such files by inode owner across the entire `StatMany`, whole-file `PRead` or `MultiPRead` window. Three directory shards pointing to one other inode owner can therefore require just four requests. Each owner receives bounded requests in parallel. A failed frame marks its own items as failed. Check individual statuses even if another frame failed. A point `Stat` and a `StatMany` batch both decode inline bytes in place on the NM and read no external file contents.
 
-Set `Options::max_lookups_per_rpc` before `Sdk::Open` to limit metadata lookups per owner to 1–256 names or inode IDs. At 128 MiB the default is 256. Try 64 or 128 if point lookup latency rises under concurrent batch traffic. A lookup larger than 128 items runs alone in the owner queue.
+Set `Options::max_lookups_per_rpc` before `Client::Open` to limit metadata lookups per owner to 1–256 names or inode IDs. At 128 MiB the default is 256. Try 64 or 128 if point lookup latency rises under concurrent batch traffic. A lookup larger than 128 items runs alone in the owner queue.
 
-Set `Options::max_reads_per_rpc` before `Sdk::Open` to send 1–256 whole files or ranges per owner request. With a 128 MiB SDK budget, the default of 128 bounds each whole-file reply to 512 KiB of file contents plus framing. A range request also has a separate 1 MiB limit on the sum of requested lengths. Try 256 for larger batches spanning several imports. A window of 256 consecutive 4 KiB files also contains record headers, so it can require two physical reads under the 1 MiB gather limit. For mixed workloads compare point latency as well as throughput. Upgrade owners first or set both SDK limits to 64 while older owners are serving.
+Set `Options::max_reads_per_rpc` before `Client::Open` to send 1–256 whole files or ranges per owner request. With a 128 MiB SDK budget, the default of 128 bounds each whole-file reply to 512 KiB of file contents plus framing. A range request also has a separate 1 MiB limit on the sum of requested lengths. Try 256 for larger batches spanning several imports. A window of 256 consecutive 4 KiB files also contains record headers, so it can require two physical reads under the 1 MiB gather limit. For mixed workloads compare point latency as well as throughput. Upgrade owners first or set both SDK limits to 64 while older owners are serving.
 
 When names are available together, pass them to `PRead` in one window. Concurrent `ReadFile` and positioned `PRead` calls on one SDK can also share requests automatically. Reuse an `OpenDir` handle across threads to avoid repeated path walks. The [owner queue](src/server/group.h) can combine up to 16 adjacent requests from either interface for the same parent, even across clients. It never waits for more reads and stops at a mutation, a different parent or an incompatible operation. Each caller receives a separate reply. Set `--read-group-items=1` to disable grouping across whole-file requests. The physical gather stays bounded by `--read-window`.
 
@@ -443,7 +522,7 @@ The [worker pool](src/components/fanout.cc) grows lazily and borrows only idle h
 
 `PRead` returns the inode, name, size and contents for each successful file. A directory yields an individual `INVALID_ARGUMENT`. One wire response holds at most 256 × 4096 data bytes plus headers. A complete 4,096-file result can hold 16 MiB of data plus names and object storage. Both lookup and read batches deduplicate directory ranges. The owner then gathers missing file contents by Blob and physical offset. Mutations use one private copy per touched page, apply input items in order and split the changed ranges once. If a single RPC fails admission for lack of space, that request has changed no page or inode counter. Other requests in the same SDK call can still succeed. A whole-file read larger than 4 KiB returns an individual `REQUEST_TOO_LARGE`.
 
-The [rename planner](src/client/rename.h) validates all names and both parents before sending any request. A `RenameMany` call accepts up to `kMaxRenameBatch` pairs (65,536). The SDK reserves 1 MiB plus 384 bytes per pair, or 25 MiB at the limit. The caller owns the input strings and the returned results. Requests to one owner carry up to 64 pairs.
+The [rename planner](src/sdk/io/rename.h) validates all names and both parents before sending any request. A `RenameMany` call accepts up to `kMaxRenameBatch` pairs (65,536). The SDK reserves 1 MiB plus 384 bytes per pair, or 25 MiB at the limit. The caller owns the input strings and the returned results. Requests to one owner carry up to 64 pairs.
 
 * When each pair stays on its owner, different owners can run in parallel. Each owner processes its pairs in input order, including dependencies that span requests.
 * When any pair crosses owners, the SDK walks the input in order. With `kNoReplace`, it combines consecutive local pairs on the same owner, including moves between two directories. Each cross-owner pair runs separately through shard zero. In a mixed call, `kReplace` still submits one pair at a time.
@@ -457,12 +536,12 @@ A batch has independent outcomes across shards. A transport failure can leave su
 Use `MultiPRead` for shuffled training samples and sequential windows. Each result has its own status, inode, full file size and binary data. At EOF a successful read can be short or empty. Directories return `INVALID_ARGUMENT` and missing files return `NOT_FOUND`. Check the call status and the individual results.
 
 ```cpp
-std::vector<neofs::BatchResult> spans;
+std::vector<neofs::sdk::BatchResult> spans;
 auto status = sdk.MultiPRead(parent, {{"part-00", 128, 4096}, {"part-01", 0, 8192},
                                      {"part-00", 128, 4096}}, spans);
 ```
 
-The [SDK](src/client/ranges.h) combines identical name, offset and length triples. It sends up to `max_reads_per_rpc` ranges and 1 MiB of requested data per RPC. It groups reads of moved files by the original inode owner. A single window may observe different versions across RPCs. Use a leased file handle with `PRead` when a range must follow an opened inode across unlink or replacement.
+The [SDK](src/sdk/io/ranges.h) combines identical name, offset and length triples. It sends up to `max_reads_per_rpc` ranges and 1 MiB of requested data per RPC. It groups reads of moved files by the original inode owner. A single window may observe different versions across RPCs. Use a leased file handle with `PRead` when a range must follow an opened inode across unlink or replacement.
 
 ### Asynchronous data reads
 
@@ -472,7 +551,7 @@ Use the [WEKA native client](https://docs.weka.io/weka-system-overview/weka-clie
 // images is a DirectoryHandle returned by OpenDir.
 auto sample = sdk.ReadFileAsync(images, "label");
 auto header = sdk.PReadAsync(images, "part-00", 0, 4096);
-auto files = sdk.PReadAsync(images, {"a", "b"}, neofs::ReadOrder::kDirectoryHash);
+auto files = sdk.PReadAsync(images, {"a", "b"}, neofs::sdk::ReadOrder::kDirectoryHash);
 auto slices = sdk.MultiPReadAsync(images, {{"part-00", 4096, 8192}, {"part-01", 0, 4096}});
 
 // Submit independent requests first. Inspect both the call and every item.
@@ -489,9 +568,9 @@ for (const auto& row : parts.rows) {
 
 Single reads return `std::future<ReadResult>` with `status` and `data`. Batch reads return `std::future<ReadBatchResult>` with `status` and `rows`. An invalid request, an unopened SDK or a full queue can return an already completed error. If dispatch fails, check successful rows before retrying the failed items. Inputs can be released after submission. Destroying the SDK drains admitted work. Results can outlive the SDK. Dropping a future does not cancel the operation.
 
-An isolated synchronous name read runs on its caller. The [SDK read queue](src/client/read_queue.cc) groups overlapping name reads that have the same parent, operation and scheduling key. The queue examines at most four times `max_reads_per_rpc` pending jobs for a group. It skips other scheduling keys while preserving selection order within each key. A group shares a path walk, if needed. A single slice of distinct names can go directly to one owner. Duplicate names and multi-slice requests use the full batch planner. A [batch index](src/components/batch_index.h) stores input positions and compares the original names on collisions. Range deduplication also compares the offset and length. Only pending jobs can join and there is no timer. A new group resolves paths again so it can observe replaced directories.
+An isolated synchronous name read runs on its caller. The [SDK read queue](src/sdk/io/read_queue.cc) groups overlapping name reads that have the same parent, operation and scheduling key. The queue examines at most four times `max_reads_per_rpc` pending jobs for a group. It skips other scheduling keys while preserving selection order within each key. A group shares a path walk, if needed. A single slice of distinct names can go directly to one owner. Duplicate names and multi-slice requests use the full batch planner. A [batch index](src/components/batch_index.h) stores input positions and compares the original names on collisions. Range deduplication also compares the offset and length. Only pending jobs can join and there is no timer. A new group resolves paths again so it can observe replaced directories.
 
-`PReadAsync(FileHandle, offset, length)` goes directly to the inode owner. Submit multiple reads before waiting on their futures to allow [the queue](src/client/read_queue.cc) to group pending reads for the same shard. A group takes at most `max_reads_per_rpc` items (128 at 128 MiB, maximum 256) and 1 MiB of requested data. It adds no batching timer. Set the limit to 1 to send individual requests. An isolated `PRead(FileHandle, ...)` goes directly to the owner. Concurrent blocking reads up to 4 KiB can share a range request. Larger blocking reads and configurations with a single queue slot or one read per RPC bypass this grouping. The owner decodes the same inode once per group and checks every lease token independently.
+`PReadAsync(FileHandle, offset, length)` goes directly to the inode owner. Submit multiple reads before waiting on their futures to allow [the queue](src/sdk/io/read_queue.cc) to group pending reads for the same shard. A group takes at most `max_reads_per_rpc` items (128 at 128 MiB, maximum 256) and 1 MiB of requested data. It adds no batching timer. Set the limit to 1 to send individual requests. An isolated `PRead(FileHandle, ...)` goes directly to the owner. Concurrent blocking reads up to 4 KiB can share a range request. Larger blocking reads and configurations with a single queue slot or one read per RPC bypass this grouping. The owner decodes the same inode once per group and checks every lease token independently.
 
 The SDK checks the owner's advertised capability in its cached topology. It uses individual asynchronous reads with older owners, including after a route change. Invalid replies fail with `PROTOCOL_ERROR`. Each range carries its own inode and lease token. A closed or expired token fails only its own read, even if another token for the same inode succeeds. Keep the lease valid through completion. Wait for a dependent read before closing its handle or issuing a conflicting write. Requests can finish in any order.
 
@@ -500,7 +579,7 @@ The SDK checks the owner's advertised capability in its cached topology. It uses
 | `async_read_depth` | automatic | 1–4,096 queued and running submissions, including overlapping synchronous point reads. Explicit windows consume one submission each. |
 | `async_read_workers` | 0 | Automatically use up to two lazily started workers. Explicit 1–16 is bounded by batch parallelism, admission slots and queue depth. Workers resolve paths, plan groups and decode responses. |
 
-Concurrent blocking reads by name and eligible handle reads use the asynchronous read queue. Each blocking caller waits on its own stack. For named point reads led by a blocking caller, the worker receives a single reply directly. For queued handle reads and groups led by asynchronous callers, an owner-local group can [suspend](src/components/batch_queue.h) while the Blob SDK receives the reply. The worker can dispatch another group or process a completed response. Queued and suspended reads retain their admission credits. The [read window](src/client/read_rpc.cc) overlaps independent slices of a larger request using native `PeerConnection::CallAsync`. The SDK hands each receive buffer to the decoder by ownership transfer. Responses can arrive in any order. Each submitted batch returns rows in input order, including partial failures. Synchronous single-slice calls, path walks and route retries can still occupy a caller or worker.
+Concurrent blocking reads by name and eligible handle reads use the asynchronous read queue. Each blocking caller waits on its own stack. For named point reads led by a blocking caller, the worker receives a single reply directly. For queued handle reads and groups led by asynchronous callers, an owner-local group can [suspend](src/components/batch_queue.h) while the Blob SDK receives the reply. The worker can dispatch another group or process a completed response. Queued and suspended reads retain their admission credits. The [read window](src/sdk/rpc/read_rpc.cc) overlaps independent slices of a larger request using native `PeerConnection::CallAsync`. The SDK hands each receive buffer to the decoder by ownership transfer. Responses can arrive in any order. Each submitted batch returns rows in input order, including partial failures. Synchronous single-slice calls, path walks and route retries can still occupy a caller or worker.
 
 The queue also caps estimated input memory at one eighth of the foreground budget. Saturation returns `BUSY`. Drain existing requests before retrying. Consume completed futures promptly because the application owns their results. The ordinary per-operation limits still apply during execution.
 
@@ -516,8 +595,8 @@ Both `IngestFiles` overloads exclusively create files under one existing parent.
 
 ```cpp
 std::vector<std::string> paths{"/data/train/part-00", "/data/train/part-01"};
-std::vector<neofs::BatchResult> results;
-neofs::IngestOptions options;
+std::vector<neofs::sdk::BatchResult> results;
+neofs::sdk::IngestOptions options;
 options.rpc_buffer_bytes = 4u << 20;
 options.max_files_per_rpc = 256;
 auto status = sdk.IngestFiles(parent, paths, results, options);
@@ -532,23 +611,23 @@ for (size_t i = 0; i < results.size(); ++i) {
 if (!status.ok()) std::fprintf(stderr, "ingest status=%d\n", status.code);
 ```
 
-The [local reader](src/client/local_file.cc) takes the basename of each regular file. Paths can be relative or absolute. A missing file, directory, final symlink, invalid name or duplicate basename rejects the window before dispatch. Keep paths and contents stable until return. The reader checks identity, size and change times around reads, including the identity of empty files. It holds at most one descriptor per active thread. A detected change, open error or short read during dispatch fails that item. These checks cannot provide a snapshot of a concurrently changing local filesystem.
+The [local reader](src/sdk/io/local_file.cc) takes the basename of each regular file. Paths can be relative or absolute. A missing file, directory, final symlink, invalid name or duplicate basename rejects the window before dispatch. Keep paths and contents stable until return. The reader checks identity, size and change times around reads, including the identity of empty files. It holds at most one descriptor per active thread. A detected change, open error or short read during dispatch fails that item. These checks cannot provide a snapshot of a concurrently changing local filesystem.
 
 #### From callbacks
 
 ```cpp
-std::vector<neofs::FileSource> sources{
+std::vector<neofs::sdk::FileSource> sources{
     {"part-02", 8ull << 20,
-     [](uint64_t offset, uint32_t count, std::string& out) -> neofs::Status {
+     [](uint64_t offset, uint32_t count, std::string& out) -> neofs::sdk::Status {
        out.assign(count, static_cast<char>(offset >> 18));
        return {};
      }},
     {"empty", 0, {}}};
-std::vector<neofs::BatchResult> completed;
+std::vector<neofs::sdk::BatchResult> completed;
 auto status = sdk.IngestFiles(parent, sources, completed);
 ```
 
-Each source declares a name and exact byte count. A nonempty source needs a reader. The [sender](src/client/source.h) asks for at most 256 KiB per callback, in increasing offset order within each file. Different files can run concurrently. Fill the supplied reusable string with exactly the requested bytes and keep the source stable until return. An exception or wrong length yields `IO_ERROR` for that file. An explicit callback error reaches the corresponding result. Empty files require no callback.
+Each source declares a name and exact byte count. A nonempty source needs a reader. The [sender](src/sdk/io/source.h) asks for at most 256 KiB per callback, in increasing offset order within each file. Different files can run concurrently. Fill the supplied reusable string with exactly the requested bytes and keep the source stable until return. An exception or wrong length yields `IO_ERROR` for that file. An explicit callback error reaches the corresponding result. Empty files require no callback.
 
 #### Selecting batch sizes
 
@@ -567,7 +646,7 @@ A 4 KiB file fits a merged request and uses one Data Blob record at the default 
 
 For throughput, start with 1,024–4,096 file names per call. For example, 1,024 files of 4 KiB on one owner fit in four full requests. Each additional owner can have a partial final request. Reduce the byte budget if callers compete for memory or other clients need shorter queue waits. A lower file-count limit helps bound work for cold, scattered directory edits. Measure `create_rpcs`, data and metadata Syncs and latency with the [benchmark](bench/README.md).
 
-The [planner](src/client/batch.h) rejects duplicates before dispatch and sorts each owner's inputs by directory hash and full name. It separates large files before packing small files so a large input cannot fragment a run of small ones. The client builds one outgoing frame directly and removes a failed item before sending. The owner borrows file bytes from the Peer frame until staging copies the live data. It checks each name and stages the directory, inode and data addresses together. Inline files need no Data Blob append. Non-inline files share a packed Data Blob append when the active segment has room. The owner syncs data before publishing metadata. The 4 KiB whole-file limit still applies to `CreateFiles`, the complete-file overload of `PRead` and `WriteFiles`.
+The [planner](src/sdk/io/batch.h) rejects duplicates before dispatch and sorts each owner's inputs by directory hash and full name. It separates large files before packing small files so a large input cannot fragment a run of small ones. The client builds one outgoing frame directly and removes a failed item before sending. The owner borrows file bytes from the Peer frame until staging copies the live data. It checks each name and stages the directory, inode and data addresses together. Inline files need no Data Blob append. Non-inline files share a packed Data Blob append when the active segment has room. The owner syncs data before publishing metadata. The 4 KiB whole-file limit still applies to `CreateFiles`, the complete-file overload of `PRead` and `WriteFiles`.
 
 Files above the smaller of the RPC merge file size limit and the call's byte budget use individual uploads. The SDK gathers up to 16 consecutive 256 KiB callback reads into one frame. The limit is the request budget rounded down to a multiple of 256 KiB, up to 4 MiB. Only the final frame may have a shorter last range. Test segments below 1 MiB use 256 KiB frames. Segments below 4 MiB and owners without the large upload capability otherwise cap frames at 1 MiB. The SDK checks the cached owner again before sending a large frame. If ownership changes to an older server while a frame is being filled, an oversized frame returns `UNSUPPORTED` before dispatch.
 
@@ -735,9 +814,9 @@ plugin/neofs/tests/sanitize.sh
 plugin/neofs/tests/sanitize.sh --thread
 ```
 
-The [native contract tests](tests/hdfs_contract.cc) cover time encoding, replay and batched renewal with a mix of expired, closed and live leases. The cluster script runs the [C11 client](tests/c_sdk.c) and [C++ checks](tests/hdfs_cluster.cc) on four owners. Set `NEOFS_TEST_IDLE_LEASE=1` for the full 60-second lease check. It compares 70 idle auto-renewed handles with a manual lease and a discarded duplicate.
+The [native contract tests](tests/sdk/filesystem_contract.cc) cover time encoding, replay and batched renewal with a mix of expired, closed and live leases. The cluster script runs the [native C client](tests/c_api/native.c), [native C++ checks](tests/integration/filesystem.cc), [mixed C client](tests/c_api/hdfs.c) and [mixed C++ checks](tests/hdfs/filesystem.cc) on four owners. Set `NEOFS_TEST_IDLE_LEASE=1` for the full 60-second lease check. It compares 70 idle auto-renewed handles with a manual lease and a discarded duplicate.
 
-The [SDK tests](tests/sdk.cc) cover path validation and partial failures during attribute resolution. The [four-owner test](tests/sdk_cluster.cc) checks RPC counts, directory reuse, cross-SDK renames, competing exclusive opens, concurrent append positions and handle access after unlink using the public interface. The [internal ingest tests](tests/probe.cc) race two clients on 4,096 distinct names, check the winning values, fill only missing files after an owner outage and verify a renamed directory across owner restarts. The [storage tests](tests/storage.cc) check Blob error propagation, torn appends, missing dependencies, failed head switches and scattered overwrites across restarts. The integration test checks concurrent clients, forced rotation, forced shutdown, stale-owner fencing, duplicate owners, striped listing, partial batch results and installed package consumption. It also moves files between directories with a destination owner offline, checks both directories after restart and retries only the confirmed missing move. The [service tests](tests/service.cc) exercise the FIFO with the real wire codec and a controllable storage backend. They cover failed commits, lost replies, stale prefixes, concurrent remote checks and repeated same-name races. The sanitizer script uses GCC with AddressSanitizer and UndefinedBehaviorSanitizer on the service, components, storage and model tests. It requires the installed SDK headers. The separate `--thread` mode runs the component and service tests under ThreadSanitizer.
+The [SDK tests](tests/sdk/client.cc) cover path validation and partial failures during attribute resolution. The [four-owner test](tests/integration/sdk_cluster.cc) checks RPC counts, directory reuse, cross-SDK renames, competing exclusive opens, concurrent append positions and handle access after unlink using the public interface. The [internal ingest tests](tests/integration/probe.cc) race two clients on 4,096 distinct names, check the winning values, fill only missing files after an owner outage and verify a renamed directory across owner restarts. The [storage tests](tests/storage.cc) check Blob error propagation, torn appends, missing dependencies, failed head switches and scattered overwrites across restarts. The integration test checks concurrent clients, forced rotation, forced shutdown, stale-owner fencing, duplicate owners, striped listing, partial batch results and installed package consumption. It also moves files between directories with a destination owner offline, checks both directories after restart and retries only the confirmed missing move. The [service tests](tests/service.cc) exercise the FIFO with the real wire codec and a controllable storage backend. They cover failed commits, lost replies, stale prefixes, concurrent remote checks and repeated same-name races. The sanitizer script uses GCC with AddressSanitizer and UndefinedBehaviorSanitizer on the service, components, storage and model tests. It requires the installed SDK headers. The separate `--thread` mode runs the component and service tests under ThreadSanitizer.
 
 The [layout tests](tests/layout.cc) run format validation, truncation, failed Sync, lost Sync response, full-segment and mixed-size move cases in the standard suite. Run the optional 320,000-entry check after building the plugin
 
@@ -745,7 +824,7 @@ The [layout tests](tests/layout.cc) run format validation, truncation, failed Sy
 plugin/neofs/build/neofs_layout_ut --scale
 ```
 
-The optional scale test checks the raw page index with page caching disabled. The [cluster probe](tests/probe.cc) separately exercises real SDKs, three replicas, sparse IO, cross-shard directory moves and two clients reading a moved file. It validates a three-way directory on four shards before and after an unrelated owner goes offline, then after replay.
+The optional scale test checks the raw page index with page caching disabled. The [cluster probe](tests/integration/probe.cc) separately exercises real SDKs, three replicas, sparse IO, cross-shard directory moves and two clients reading a moved file. It validates a three-way directory on four shards before and after an unrelated owner goes offline, then after replay.
 
 ### Regression tests for observed failures
 
@@ -753,10 +832,10 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 
 | Failure | Repeatable tests | Required result |
 | --- | --- | --- |
-| Independent closes race after `Dup` | [`Descriptors`](tests/sdk_cluster.cc) | Plain copies close together. The last independent close issues exactly one owner release. |
-| A temporary object creation loses its reply | [`TemporaryNames`](tests/sdk.cc) | Expose the candidate path for reconciliation. Retry only confirmed collisions. |
-| A bookmark crosses a listing page or shard | [`DirectoryBookmarks`](tests/sdk_cluster.cc) | Resume at the saved entry. Reject bookmarks after reopening and across independent streams. |
-| A directory sync encounters an offline shard | [`DirectoryBarriers`](tests/sdk_cluster.cc), [`DirectoryBarrier`](tests/filesystem.cc) | Fail the root barrier. A directory whose inode and entries are on healthy shards remains usable. |
+| Independent closes race after `Dup` | [`Descriptors`](tests/integration/sdk_cluster.cc) | Plain copies close together. The last independent close issues exactly one owner release. |
+| A temporary object creation loses its reply | [`TemporaryNames`](tests/sdk/client.cc) | Expose the candidate path for reconciliation. Retry only confirmed collisions. |
+| A bookmark crosses a listing page or shard | [`DirectoryBookmarks`](tests/integration/sdk_cluster.cc) | Resume at the saved entry. Reject bookmarks after reopening and across independent streams. |
+| A directory sync encounters an offline shard | [`DirectoryBarriers`](tests/integration/sdk_cluster.cc), [`DirectoryBarrier`](tests/filesystem.cc) | Fail the root barrier. A directory whose inode and entries are on healthy shards remains usable. |
 | Sparse offsets approach the signed limit or a seek reply is malformed | [`SeekHoles`](tests/extent_index.cc), [`SeekContract`](tests/ranges.cc) | Discover allocated data without payload reads. Reject an invalid position before changing the cursor. |
 | Formatter borrows an expired name or loses a reply | `VerifyCatalog`, simultaneous `mkfs` in the cluster test | Match every byte of the fenced name. Never unlink a published or uncertain candidate. |
 | A replacement loses its Sync reply or ends in a torn frame | `FailedMove`, `LocalMoves` | Replay every truncated prefix. Only the complete frame changes both parent entries. Check both inode IDs and contents. |
@@ -802,7 +881,7 @@ Run all standalone tests again with `ctest --test-dir plugin/neofs/build --outpu
 ./test-chaos.sh --stream-rounds 24 --interrupt-ingest --segment-bytes 67108864 --cache-pages 64
 ```
 
-This separate [workload](tests/stream_chaos.py) kills a producer after 2 MiB, restarts an owner at an acknowledged boundary, interrupts an in-flight batch, verifies all names and retries only confirmed misses. It continuously checks unaligned single and grouped reads of a stable file during repeated mixed-size imports and deletes. It then waits for the abandoned lease to expire, checks the live record count and drains pending retirements. Both owners restart before a final listing and byte comparison. The space check uses reachable Data Blob bytes per copy. The separate timed matrix below checks faults in the storage services.
+This separate [workload](tests/chaos/stream_chaos.py) kills a producer after 2 MiB, restarts an owner at an acknowledged boundary, interrupts an in-flight batch, verifies all names and retries only confirmed misses. It continuously checks unaligned single and grouped reads of a stable file during repeated mixed-size imports and deletes. It then waits for the abandoned lease to expire, checks the live record count and drains pending retirements. Both owners restart before a final listing and byte comparison. The space check uses reachable Data Blob bytes per copy. The separate timed matrix below checks faults in the storage services.
 
 ### Extended chaos run
 
@@ -822,7 +901,7 @@ The short MS outage tests lease expiry and recovery after the old registration h
 
 Eight workers share two clients. They create, ingest, overwrite, rename, unlink and read files, including batches of up to 16 names on one shard. A concurrent cursor walk checks ordering and the immutable subset across page boundaries. A failed mutation is compared with its exact before and after states without issuing another write. The all-or-none assertion applies to the test's same-shard, single-commit batches with known valid preconditions. Other callers must handle per-item errors and independent shard outcomes.
 
-The runner compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient failures, including expected outages. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
+The runner samples HDFS file attributes during faults and checks the HDFS listing and file contents after recovery and again after a cold restart. It compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient failures, including expected outages. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
 
 Override the seed, duration, fault cycle or storage options through the script. For example, these shorter runs isolate replica availability and lease expiry. Use `--per-mille 0` for read-only traffic after population and `--interval 0` for a run without fault injection.
 

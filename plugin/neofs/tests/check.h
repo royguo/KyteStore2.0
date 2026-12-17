@@ -6,6 +6,7 @@
 #include "neofs/sdk.h"
 
 namespace neofs::test {
+using namespace neofs::sdk;
 // Adapt the same test rows used for verification to the public synchronous pull interface.
 inline std::vector<FileSource> Sources(const std::vector<FileInput>& rows) {
   std::vector<FileSource> sources;

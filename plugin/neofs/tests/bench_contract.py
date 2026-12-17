@@ -100,7 +100,7 @@ class ApiCoverageTest(unittest.TestCase):
     def test_named_sdk_operations(self):
         # A new public overload must also have a named benchmark phase.
         root = Path(__file__).resolve().parents[1]
-        header = (root / "include/neofs/sdk.h").read_text().split("class Sdk {", 1)[1].split(" private:", 1)[0]
+        header = (root / "include/neofs/sdk/client.h").read_text().split("class Client {", 1)[1].split(" private:", 1)[0]
         api = Counter(re.findall(r"^  (?:Status|ClientStats|std::future<\w+>) (\w+)\(", header, re.M))
         source = (root / "bench/api.cc").read_text()
         phases = re.findall(r'(?:Phase|phase|points)\(\s*"([a-zA-Z]+)', source)

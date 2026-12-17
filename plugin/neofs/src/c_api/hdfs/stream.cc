@@ -1,0 +1,108 @@
+#include "../bridge.h"
+#include "neofs/c/hdfs.h"
+#include "neofs/hdfs/filesystem.h"
+
+namespace neofs::c_api {
+namespace hdfs = sdk::hdfs;
+// The stream closes before the final client reference is released. This
+// also handles a C caller releasing its client before freeing all streams.
+template <class Stream>
+struct OwnedStream {
+  std::shared_ptr<sdk::Client> owner;  // Shared native client, retained until successful close.
+  Stream value;                        // Borrows owner, no second SDK or descriptor.
+};
+template <class Handle, class Fn>
+static neofs_status_t Bind(neofs_client_t* c, const char* path, Handle** out, Fn open) {
+  return Call([&]() -> Status {
+    Require(c && path && out && !*out);
+    auto stream = std::make_unique<Handle>();
+    stream->owner = c->sdk;
+    auto s = open(hdfs::FileSystem(*stream->owner), path, stream->value);
+    if (s.ok()) *out = stream.release();
+    return s;
+  });
+}
+static neofs_status_t Close(auto* stream) {
+  return Call([&]() -> Status {
+    Require(stream);
+    auto s = stream->value.Close();
+    if (s.ok() || s.code == KYTESTORE_CLOSED) stream->owner.reset();
+    return s;
+  });
+}
+static neofs_status_t Position(auto* stream, uint64_t* offset) {
+  return Call([&]() -> Status {
+    Require(stream && offset);
+    return stream->value.GetPos(*offset);
+  });
+}
+}  // namespace neofs::c_api
+
+struct neofs_hdfs_input_stream : neofs::c_api::OwnedStream<neofs::sdk::hdfs::InputStream> {};
+struct neofs_hdfs_output_stream : neofs::c_api::OwnedStream<neofs::sdk::hdfs::OutputStream> {};
+
+using namespace neofs::sdk;
+using namespace neofs::c_api;
+extern "C" {
+neofs_status_t neofs_hdfs_open(neofs_client_t* c, const char* path, neofs_hdfs_input_stream_t** out) {
+  return Bind(c, path, out, [](const auto& fs, const char* name, auto& stream) { return fs.Open(name, stream); });
+}
+neofs_status_t neofs_hdfs_create(neofs_client_t* c, const char* path, neofs_hdfs_output_stream_t** out) {
+  return Bind(c, path, out, [](const auto& fs, const char* name, auto& stream) { return fs.Create(name, stream); });
+}
+neofs_status_t neofs_hdfs_read(neofs_hdfs_input_stream_t* stream, void* buffer, uint32_t length, size_t* size) {
+  return Call([&]() -> Status {
+    Require(stream);
+    return Buffer(buffer, length, size, [&](std::string& data) { return stream->value.Read(length, data); });
+  });
+}
+neofs_status_t neofs_hdfs_pread(neofs_hdfs_input_stream_t* stream, uint64_t offset, void* buffer, uint32_t length,
+                                size_t* size) {
+  return Call([&]() -> Status {
+    Require(stream);
+    return Buffer(buffer, length, size, [&](std::string& data) { return stream->value.Read(offset, length, data); });
+  });
+}
+neofs_status_t neofs_hdfs_read_fully(neofs_hdfs_input_stream_t* stream, uint64_t offset, void* buffer, size_t length) {
+  return Call([&]() -> Status {
+    Require(stream);
+    size_t count;
+    return Buffer(buffer, length, &count,
+                  [&](std::string& data) { return stream->value.ReadFully(offset, length, data); });
+  });
+}
+neofs_status_t neofs_hdfs_seek(neofs_hdfs_input_stream_t* stream, int64_t offset) {
+  return Call([&]() -> Status {
+    Require(stream);
+    return stream->value.Seek(offset);
+  });
+}
+neofs_status_t neofs_hdfs_input_get_pos(neofs_hdfs_input_stream_t* stream, uint64_t* offset) {
+  return Position(stream, offset);
+}
+neofs_status_t neofs_hdfs_input_close(neofs_hdfs_input_stream_t* stream) { return Close(stream); }
+void neofs_hdfs_input_free(neofs_hdfs_input_stream_t* stream) { delete stream; }
+neofs_status_t neofs_hdfs_write(neofs_hdfs_output_stream_t* stream, neofs_bytes_t data) {
+  return Call([&]() -> Status {
+    Require(stream);
+    return stream->value.Write(Bytes(data));
+  });
+}
+neofs_status_t neofs_hdfs_hflush(neofs_hdfs_output_stream_t* stream) {
+  return Call([&]() -> Status {
+    Require(stream);
+    return stream->value.HFlush();
+  });
+}
+neofs_status_t neofs_hdfs_hsync(neofs_hdfs_output_stream_t* stream) {
+  return Call([&]() -> Status {
+    Require(stream);
+    return stream->value.HSync();
+  });
+}
+neofs_status_t neofs_hdfs_output_get_pos(neofs_hdfs_output_stream_t* stream, uint64_t* offset) {
+  return Position(stream, offset);
+}
+neofs_status_t neofs_hdfs_output_close(neofs_hdfs_output_stream_t* stream) { return Close(stream); }
+void neofs_hdfs_output_free(neofs_hdfs_output_stream_t* stream) { delete stream; }
+}  // extern "C"

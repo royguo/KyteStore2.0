@@ -4,9 +4,9 @@
 #include <cstdlib>
 #include <string_view>
 
-#include "neofs/types.h"
+#include "neofs/sdk/options.h"
 
-namespace neofs::bench {
+namespace neofs::sdk::bench {
 // The cluster launcher provides budgets per client, including reopen stages.
 // Missing or malformed values fail the same SDK validation as production.
 inline ResourceLimits ClientBudget() {
@@ -20,4 +20,4 @@ inline ResourceLimits ClientBudget() {
   };
   return {number("NEOFS_BENCH_SDK_CPUS"), uint64_t{number("NEOFS_BENCH_SDK_MEMORY_MIB")} << 20};
 }
-}  // namespace neofs::bench
+}  // namespace neofs::sdk::bench

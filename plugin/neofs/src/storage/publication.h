@@ -4,7 +4,7 @@
 #include <mutex>
 
 #include "kytestore/cpp/sdk.h"
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs {
 // One publication per writer. The sequencer owns the receipt until Wait, including inline completion.

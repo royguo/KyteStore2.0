@@ -18,7 +18,7 @@ bool ValidName(std::string_view name) {
          name.find('\0') == name.npos;
 }
 // Stable byte hash. Split on low hash bits by sorting the reversed bits, then the original name for ties.
-uint64_t DirectoryHash(std::string_view name) {
+uint64_t sdk::DirectoryHash(std::string_view name) {
   uint64_t x = 14695981039346656037ULL;
   for (unsigned char c : name) x = (x ^ c) * 1099511628211ULL;
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;

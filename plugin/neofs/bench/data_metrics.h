@@ -3,7 +3,7 @@
 
 #include "neofs/sdk.h"
 
-namespace neofs::bench {
+namespace neofs::sdk::bench {
 // Keep metadata and payload IO separate. Counters are phase differences,
 // while gauges describe the reachable set at the end of the phase.
 inline void AddData(Stats& total, const Stats& s) {
@@ -68,4 +68,4 @@ inline std::string DataFields(const Stats& after, const Stats& before) {
   field("data_gc_catalog_scans", after.data_gc_catalog_scans - before.data_gc_catalog_scans);
   return out;
 }
-}  // namespace neofs::bench
+}  // namespace neofs::sdk::bench

@@ -19,7 +19,7 @@ flags=(-std=c++20 -g -O1 "-fsanitize=$sanitizers" -fno-omit-frame-pointer -fno-p
 "$compiler" "${flags[@]}" tests/gc_policy.cc -o "$build/gc-policy"
 "$build/gc-policy"
 objects=()
-for source in tests/raw_index.cc src/client/local_file.cc src/format/superblock.cc src/protocol.cc src/components/fanout.cc src/index/*.cc src/gc/*.cc src/storage/{cleaner,content,data,gather,journal,stripe}.cc; do
+for source in tests/raw_index.cc src/sdk/io/local_file.cc src/format/superblock.cc src/protocol.cc src/components/fanout.cc src/index/*.cc src/gc/*.cc src/storage/{cleaner,content,data,gather,journal,stripe}.cc; do
     object="$build/${source//\//_}.o"
     "$compiler" "${flags[@]}" -c "$source" -o "$object"
     objects+=("$object")
@@ -28,11 +28,11 @@ export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1}
 export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 "$compiler" "${flags[@]}" tests/components.cc "$build/src_components_fanout.cc.o" -o "$build/components"
 "$build/components"
-"$compiler" "${flags[@]}" tests/rename.cc "$build/src_components_fanout.cc.o" "$build/src_protocol.cc.o" -o "$build/rename"
+"$compiler" "${flags[@]}" tests/sdk/rename.cc "$build/src_components_fanout.cc.o" "$build/src_protocol.cc.o" -o "$build/rename"
 "$build/rename"
 "$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/transaction.cc "${objects[@]}" -o "$build/service"
 timeout 60 "$build/service"
-"$compiler" "${flags[@]}" tests/hdfs_contract.cc "${objects[@]}" -o "$build/hdfs_contract"
+"$compiler" "${flags[@]}" tests/sdk/filesystem_contract.cc "${objects[@]}" -o "$build/hdfs_contract"
 timeout 30 "$build/hdfs_contract"
 if [[ $sanitizers == thread ]]; then
     exit 0

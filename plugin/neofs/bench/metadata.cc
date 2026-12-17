@@ -1,7 +1,7 @@
 #include "budget.h"
 #include "workload.h"
 
-namespace neofs::bench {
+namespace neofs::sdk::bench {
 // Reproduce the private-directory and neighbor access pattern of a file-only metadata run.
 // The callers are SDK threads in one process. There are no MPI or POSIX timings here.
 void Workload::WorkerDirectories(uint32_t round, uint32_t stride) {
@@ -38,26 +38,26 @@ void Workload::WorkerDirectories(uint32_t round, uint32_t stride) {
                  read.code, observed.inode);
     Verify(s, phase);
   };
-  Phase("create", count_, [&](Sdk& client, size_t i) {
+  Phase("create", count_, [&](Client& client, size_t i) {
     Entry entry;
     observe(client.CreateFile(directories[i % threads_], names_[i], entry, value_), i, "worker CreateFile");
     Require(!entry.directory && entry.size == value_.size(), "worker create result");
     ids_[i] = entry.inode;
   });
   Require(std::unordered_set<Inode>(ids_.begin(), ids_.end()).size() == count_, "distinct worker identities");
-  Phase("lookup", count_, [&](Sdk& client, size_t i) {
+  Phase("lookup", count_, [&](Client& client, size_t i) {
     Entry entry;
     i = index(i, 1);
     Verify(client.Stat(directories[i % threads_], names_[i], entry), "worker Stat");
     Require(entry.inode == ids_[i] && !entry.directory && entry.size == value_.size(), "worker lookup identity");
   });
-  Phase("read", count_, [&](Sdk& client, size_t i) {
+  Phase("read", count_, [&](Client& client, size_t i) {
     i = index(i, 2);
     std::string data;
     Verify(client.ReadFile(directories[i % threads_], names_[i], data), "worker ReadFile");
     Require(data == value_, "worker contents");
   });
-  Phase("unlink", count_, [&](Sdk& client, size_t i) {
+  Phase("unlink", count_, [&](Client& client, size_t i) {
     i = index(i, 3);
     observe(client.Unlink(directories[i % threads_], names_[i]), i, "worker Unlink");
   });
@@ -95,7 +95,7 @@ void Workload::Round(uint32_t round) {
     }
   Phase(
       "create", groups,
-      [&](Sdk& client, size_t i) {
+      [&](Client& client, size_t i) {
         if (batch_ > 1) {
           std::vector<BatchResult> out;
           Verify(client.CreateFiles(dir, initial[i], out), "CreateFiles");
@@ -117,7 +117,7 @@ void Workload::Round(uint32_t round) {
   Require(original.size() == count_, "unique identifiers");
   Phase(
       "lookup", groups * passes_,
-      [&](Sdk& client, size_t i) {
+      [&](Client& client, size_t i) {
         if (batch_ > 1) {
           i %= groups;
           std::vector<BatchResult> out;
@@ -136,7 +136,7 @@ void Workload::Round(uint32_t round) {
       batch_);
   Phase(
       "miss", groups * passes_,
-      [&](Sdk& client, size_t i) {
+      [&](Client& client, size_t i) {
         if (batch_ > 1) {
           std::vector<BatchResult> out;
           Verify(client.StatMany(dir, missing[i % groups], out), "StatMany missing");
@@ -151,7 +151,7 @@ void Workload::Round(uint32_t round) {
       batch_);
   Phase(
       "read", groups * passes_,
-      [&](Sdk& client, size_t i) {
+      [&](Client& client, size_t i) {
         if (batch_ > 1) {
           std::vector<BatchResult> out;
           i %= groups;
@@ -183,7 +183,7 @@ void Workload::Round(uint32_t round) {
       for (bool data : {false, true}) {
         Phase(
             data ? "random_read" : "random_lookup", windows.size() * passes_,
-            [&](Sdk& client, size_t i) {
+            [&](Client& client, size_t i) {
               i %= windows.size();
               std::vector<BatchResult> out;
               auto status =
@@ -207,7 +207,7 @@ void Workload::Round(uint32_t round) {
   // Report completed walks per second and returned entries separately. Every walk checks identities and duplicates.
   Phase(
       "list", passes_ * threads_,
-      [&](Sdk& client, size_t) {
+      [&](Client& client, size_t) {
         Listing batch;
         std::unordered_set<Inode> seen;
         do {
@@ -220,7 +220,7 @@ void Workload::Round(uint32_t round) {
       count_);
   Phase(
       "overwrite", groups,
-      [&](Sdk& client, size_t i) {
+      [&](Client& client, size_t i) {
         if (batch_ > 1) {
           std::vector<BatchResult> out;
           Verify(client.WriteFiles(dir, updated[i], out), "WriteFiles");
@@ -234,7 +234,7 @@ void Workload::Round(uint32_t round) {
   if (rename_batch) {
     Phase(
         "rename_many", rename_groups,
-        [&](Sdk& client, size_t i) {
+        [&](Client& client, size_t i) {
           std::vector<BatchResult> out;
           Verify(client.RenameMany(dir, dir, moves[i], out), "RenameMany");
           Require(out.size() == rename_batch, "rename count");
@@ -243,16 +243,16 @@ void Workload::Round(uint32_t round) {
         rename_batch, std::min(threads_, rename_groups));
   } else {
     Phase("rename", count_,
-          [&](Sdk& client, size_t i) { Verify(client.Rename(dir, names_[i], dir, renamed[i]), "Rename"); });
+          [&](Client& client, size_t i) { Verify(client.Rename(dir, names_[i], dir, renamed[i]), "Rename"); });
   }
-  Phase("verify", count_, [&](Sdk& client, size_t i) {
+  Phase("verify", count_, [&](Client& client, size_t i) {
     std::string data;
     Verify(client.ReadFile(dir, renamed[i], data), "ReadFile renamed");
     Require(data == replacement_, "verify updated contents");
   });
   Phase(
       "unlink", groups,
-      [&](Sdk& client, size_t i) {
+      [&](Client& client, size_t i) {
         if (batch_ > 1) {
           std::vector<BatchResult> out;
           Verify(client.UnlinkMany(dir, final_names[i], out), "UnlinkMany");
@@ -272,7 +272,7 @@ void Workload::Round(uint32_t round) {
   }
 }
 
-}  // namespace neofs::bench
+}  // namespace neofs::sdk::bench
 
 int main(int argc, char** argv) {
   if (argc < 9 || argc > 12) {
@@ -281,27 +281,27 @@ int main(int argc, char** argv) {
                  "[NEIGHBOR_STRIDE]]]\n");
     return 2;
   }
-  using neofs::bench::Number;
-  neofs::Options options;
-  options.resources = neofs::bench::ClientBudget();
+  using neofs::sdk::bench::Number;
+  neofs::sdk::Options options;
+  options.resources = neofs::sdk::bench::ClientBudget();
   options.coordinator_endpoints = argv[1];
   options.shard_count = Number(argv[2], 1, 64);
   auto threads = Number(argv[3], 1, 64);
   auto clients = Number(argv[4], 1, threads);
   auto count = Number(argv[5], threads, 1000000);
-  auto bytes = Number(argv[6], 0, neofs::kMaxFileBytes);
+  auto bytes = Number(argv[6], 0, neofs::sdk::kMaxFileBytes);
   auto passes = Number(argv[7], 1, 100);
   auto rounds = Number(argv[8], 1, 100000);
   if (argc >= 11) options.batch_parallelism = Number(argv[10], 1, 16);
   if (auto* limit = std::getenv("NEOFS_BENCH_READ_RPC_ITEMS"))
-    options.max_reads_per_rpc = Number(limit, 1, neofs::kMaxReadRpcItems);
+    options.max_reads_per_rpc = Number(limit, 1, neofs::sdk::kMaxReadRpcItems);
   if (auto* limit = std::getenv("NEOFS_BENCH_LOOKUP_RPC_ITEMS"))
-    options.max_lookups_per_rpc = Number(limit, 1, neofs::kMaxLookupRpcItems);
-  auto batch = argc >= 10 ? Number(argv[9], 1, neofs::kMaxBatch) : 1;
+    options.max_lookups_per_rpc = Number(limit, 1, neofs::sdk::kMaxLookupRpcItems);
+  auto batch = argc >= 10 ? Number(argv[9], 1, neofs::sdk::kMaxBatch) : 1;
   if (count % batch || count / batch < threads) return 2;
   bool api = std::getenv("NEOFS_BENCH_ALL_APIS") != nullptr;
   if (api && (!bytes || count > 65536 || argc == 12)) return 2;
-  neofs::bench::Workload load(options, threads, clients, count, bytes, passes, batch, api);
+  neofs::sdk::bench::Workload load(options, threads, clients, count, bytes, passes, batch, api);
   uint32_t stride = argc == 12 ? Number(argv[11], 1, threads - 1) : 0;
   if (stride && (count % threads || batch != 1 || passes != 1 || options.shard_count > threads)) return 2;
   for (uint32_t r = 0; r < rounds; r++) {

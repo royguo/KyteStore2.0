@@ -22,7 +22,7 @@ static bool SingleThreaded() {
   return count == 1;
 }
 
-Status SetProcessLimits(ResourceLimits limits) {
+Status sdk::SetProcessLimits(ResourceLimits limits) {
   if (!limits.cpu_cores && !limits.memory_bytes) return {};
   if (limits.memory_bytes && limits.memory_bytes < 256 * kMiB)
     return {KYTESTORE_INVALID_ARGUMENT, "NeoFS process limit needs at least 256 MiB of address space"};

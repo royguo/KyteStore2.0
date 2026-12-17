@@ -1,7 +1,7 @@
 #pragma once
 
 #include "components/shard_range.h"
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs {
 inline constexpr Inode kRoot = 1;

@@ -4,9 +4,9 @@
 #include <stdexcept>
 #include <thread>
 
-#include "client/batch.h"
 #include "index/filesystem.h"
 #include "memory.h"
+#include "sdk/io/batch.h"
 #include "server/request_group.h"
 
 namespace neofs::test {
@@ -135,7 +135,7 @@ void LostFinalReply() {
   }
 }
 void UploadLimits() {
-  client::Dispatcher dispatch(1);
+  sdk::internal::Dispatcher dispatch(1);
   for (bool wide : {false, true}) {
     kytestore::TopologyMember member{};
     member.sdk_id = 42;
@@ -151,7 +151,7 @@ void UploadLimits() {
     auto sender = [&](uint16_t, Op op, const std::string& frame, Reply& r) {
       ++calls;
       uint64_t owner = 0;
-      OK(client::UploadOwner(member, frame, owner));
+      OK(sdk::internal::UploadOwner(member, frame, owner));
       Request decoded{};
       CHECK(owner == 42 && op == Op::Ingest && DecodePeerRequest(frame, decoded));
       CHECK(decoded.data.empty() && decoded.destination == at &&
@@ -162,7 +162,7 @@ void UploadLimits() {
       if (decoded.Bytes().size() > kLegacyUploadBytes) {
         auto replacement = member;
         replacement.capabilities = kHandleRangesV1;
-        CHECK(client::UploadOwner(replacement, frame, owner).code == KYTESTORE_UNSUPPORTED);
+        CHECK(sdk::internal::UploadOwner(replacement, frame, owner).code == KYTESTORE_UNSUPPORTED);
       }
       CHECK(DecodeRequest(frame, decoded) && !decoded.frame.data() && !decoded.data.empty());
       r.entries.push_back({"wide", 65536, false, at});
@@ -193,7 +193,7 @@ void PackedTransfer() {
   for (uint32_t stride : {kChunk, 2 * kChunk, kLegacyUploadBytes, kUploadBytes}) {
     for (uint64_t size : {kChunk + 1u, kUploadBytes, 2 * kUploadBytes + 7u}) {
       Owner owner;
-      client::Dispatcher dispatch(1);
+      sdk::internal::Dispatcher dispatch(1);
       uint64_t seen = 0;
       std::vector<FileSource> sources{{"input", size, [&](uint64_t p, uint32_t n, std::string& data) {
                                          CHECK(seen == p && n <= kChunk && p + n <= size);
@@ -230,7 +230,7 @@ void PackedTransfer() {
 }
 void MixedDispatch() {
   Owner owner;
-  client::Dispatcher dispatch(1);
+  sdk::internal::Dispatcher dispatch(1);
   unsigned calls = 0;
   auto send = [&](uint16_t shard, Op op, const std::string& wire, Reply& response) {
     Request r{};
@@ -452,7 +452,7 @@ void GrowingVictim() {
   }
 }
 void PackingLimits() {
-  client::Dispatcher dispatch(1);
+  sdk::internal::Dispatcher dispatch(1);
   const auto generate = [](uint64_t at, uint32_t n, std::string& bytes) {
     CHECK(n && n <= kChunk);
     bytes.assign(n, static_cast<char>('a' + at / kChunk));
@@ -525,7 +525,7 @@ void FourKiBIngest() {
   Owner owner(8u << 20);
   CHECK(owner.config.rpc_merge_filesize_upper_limit == 256u << 10);
   CHECK(owner.config.inlined_filesize_upper_limit == 1024);
-  client::Dispatcher dispatcher(1);
+  sdk::internal::Dispatcher dispatcher(1);
   std::vector<FileInput> rows;
   for (size_t i = 0; i < 257; ++i) rows.push_back({std::to_string(i), std::string(4096, char(i))});
   std::vector<BatchResult> out;
@@ -563,7 +563,7 @@ void Thresholds() {
   // A low threshold can select one final upload below the 256 KiB continuation unit.
   // Conversely a large threshold must still obey a smaller caller-selected window.
   Owner owner;
-  client::Dispatcher dispatcher(1);
+  sdk::internal::Dispatcher dispatcher(1);
   std::vector<BatchResult> out;
   for (unsigned round = 0; round < 2; ++round) {
     auto limit = round ? kMaxRpcMergeFileSizeUpperLimit : kMaxFileBytes;
@@ -598,7 +598,7 @@ void Thresholds() {
 }
 
 void SharedAdmission() {
-  client::Dispatcher dispatcher(4);
+  sdk::internal::Dispatcher dispatcher(4);
   std::vector<FileInput> rows;
   for (unsigned i = 0; i < 20; ++i) rows.push_back({std::to_string(i), std::string(8192, char(i))});
   std::vector<BatchResult> out(1);
@@ -673,12 +673,12 @@ void LocalChanges() {
     file << "test";
     CHECK(file.good());
   }
-  std::vector<client::LocalFile> local;
-  OK(client::InspectLocal(paths, local));
+  std::vector<sdk::internal::LocalFile> local;
+  OK(sdk::internal::InspectLocal(paths, local));
   CHECK(truncate(paths[0].c_str(), 1) == 0);
   CHECK(rename(paths[2].c_str(), paths[1].c_str()) == 0);
   CHECK(mkfifo(paths[2].c_str(), 0600) == 0);
-  client::Dispatcher dispatcher(1);
+  sdk::internal::Dispatcher dispatcher(1);
   std::vector<BatchResult> out;
   auto reject = [](uint16_t, Op, const std::string&, Reply&) {
     CHECK(false);

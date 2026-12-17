@@ -17,7 +17,7 @@
 #include "data_metrics.h"
 #include "neofs/sdk.h"
 
-namespace neofs::bench {
+namespace neofs::sdk::bench {
 using Clock = std::chrono::steady_clock;
 inline uint32_t Number(std::string_view text, uint32_t min, uint32_t max) {
   uint32_t n = 0;
@@ -89,7 +89,7 @@ class Workload {
     }
     auto start = Clock::now();
     for (uint32_t i = 0; i < clients; i++) {
-      auto& s = clients_.emplace_back(std::make_unique<Sdk>());
+      auto& s = clients_.emplace_back(std::make_unique<Client>());
       Verify(s->Open(options_), "Open");
     }
     if (api) {
@@ -232,17 +232,17 @@ class Workload {
     std::fflush(stdout);
     bench::Boundary(false);
   }
-  Options options_;                            // Same topology passed to each independent client.
-  uint32_t threads_;                           // Concurrent callers using all clients.
-  uint32_t count_;                             // Total files in a round, shared or partitioned by worker.
-  uint32_t passes_;                            // Repetitions of each read-only operation.
-  uint32_t batch_;                             // Number of names per batch-capable call.
-  uint32_t stride_ = 0;                        // Positive neighbor distance in the independent-directory workload.
-  uint32_t round_ = 0;                         // Unique suffix for this run's directory.
-  std::string value_;                          // First expected file contents.
-  std::string replacement_;                    // Expected contents after overwrite.
-  std::vector<Inode> ids_;                     // One identifier per generated filename.
-  std::vector<std::string> names_;             // Immutable input names shared by callers.
-  std::vector<std::unique_ptr<Sdk>> clients_;  // Own independent peer pools.
+  Options options_;                               // Same topology passed to each independent client.
+  uint32_t threads_;                              // Concurrent callers using all clients.
+  uint32_t count_;                                // Total files in a round, shared or partitioned by worker.
+  uint32_t passes_;                               // Repetitions of each read-only operation.
+  uint32_t batch_;                                // Number of names per batch-capable call.
+  uint32_t stride_ = 0;                           // Positive neighbor distance in the independent-directory workload.
+  uint32_t round_ = 0;                            // Unique suffix for this run's directory.
+  std::string value_;                             // First expected file contents.
+  std::string replacement_;                       // Expected contents after overwrite.
+  std::vector<Inode> ids_;                        // One identifier per generated filename.
+  std::vector<std::string> names_;                // Immutable input names shared by callers.
+  std::vector<std::unique_ptr<Client>> clients_;  // Own independent peer pools.
 };
-}  // namespace neofs::bench
+}  // namespace neofs::sdk::bench

@@ -5,7 +5,7 @@
 #include <set>
 #include <span>
 
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs {
 inline constexpr uint32_t kMaxSegments = 64;

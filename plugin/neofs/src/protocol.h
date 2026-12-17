@@ -6,7 +6,7 @@
 #include "format/open.h"
 #include "index/placement.h"
 #include "kytestore/cpp/peer.h"
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs {
 inline constexpr uint32_t kNameLimit = 255;

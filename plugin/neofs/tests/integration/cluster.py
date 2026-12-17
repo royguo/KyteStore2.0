@@ -1,0 +1,228 @@
+"""Exercise two actual SDK instances and process failover on private PostgreSQL and SPDK AIO disks."""
+from contextlib import ExitStack
+from pathlib import Path
+import signal
+import os
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[4]
+sys.path[:0] = [str(ROOT / "tests/chaos"), str(ROOT / "tests/ut/integration")]
+from cluster_chaos import Cluster
+from postgres_fixture import private_database
+from temporary_postgres import TemporaryPostgres
+
+
+def exercise(core, build, work, shards, installed, limited=False):
+    with ExitStack() as stack:
+        pg = stack.enter_context(TemporaryPostgres())
+        env = stack.enter_context(private_database(pg.env))
+        cluster = Cluster(core, env, work, work, disk_count=4, second_metaserver=False,
+                          default_chunks=shards > 1, image_mib=512)
+        stack.callback(cluster.close)
+        cluster.bootstrap()
+
+        def stop(p):
+            if p.poll() is None:
+                p.send_signal(signal.SIGCONT)
+                p.terminate()
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+
+        prefix = Path(os.environ.get("NEOFS_ROOT", ROOT / "output/neofs"))
+        server = prefix / "bin/neofs_metaserver" if installed else build / "neofs_metaserver"
+
+        endpoint = "--coordinator=" + cluster.address
+        budget = ["--cpus=2" if limited else "--cpus=4", "--memory-mib=1024"]
+        for partial in ([], budget[:1], budget[1:]):
+            invalid = subprocess.run([server, endpoint, *partial], env=env, capture_output=True, timeout=10)
+            assert invalid.returncode == 1 and b"specify both" in invalid.stderr, invalid
+        for command in ([], ["mkfs"]):
+            invalid = subprocess.run([server, *command, endpoint, "--cpus=1", "--memory-mib=256"],
+                                     env=env, capture_output=True, timeout=10)
+            assert invalid.returncode == 1 and b"512 MiB" in invalid.stderr, invalid
+        base = [server, endpoint, *budget]
+        missing = subprocess.run(base, env=env, capture_output=True, timeout=25)
+        assert missing.returncode == 1 and b"mkfs first" in missing.stderr, missing
+        mkfs = [server, "mkfs", *base[1:], f"--shards={shards}"]
+        if shards == 1:
+            mkfs.append("--segment-bytes=65536")
+        if shards == 2:
+            mkfs.append("--rpc-merge-filesize-upper-limit=131072")
+        # A concurrent formatter may win between inspect and acquire. Both must see the same ID.
+        processes = [subprocess.Popen(mkfs, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+        ids = []
+        for proc in processes:
+            stdout, stderr = proc.communicate(timeout=45)
+            assert proc.returncode == 0, (stdout, stderr)
+            ids.append(next(line for line in stdout.splitlines() if b"NeoFS superblock" in line))
+        assert ids[0] == ids[1] and b"version=7 " in ids[0]
+        expected = 131072 if shards == 2 else 262144
+        assert f"rpc_merge_filesize_upper_limit={expected}".encode() in ids[0]
+        for flag in ("--rpc-merge-filesize-upper-limit=4095", "--rpc-merge-filesize-upper-limit=1048577",
+                     "--inlined-filesize-upper-limit=1025", "--inlined_filesize_upper_limit=-1",
+                     "--read-group-items=0", "--read-group-items=513",
+                     "--commit-bytes=262143", "--commit-bytes=4194305", "--commit-items=63", "--commit-items=1025"):
+            result = subprocess.run([*base, flag], env=env, capture_output=True, timeout=10)
+            assert result.returncode == 2, result
+        geometry = [x for x in mkfs if not str(x).startswith("--rpc-merge-filesize-upper-limit=")]
+        for wrong in ([*geometry, "--rpc-merge-filesize-upper-limit=65536"],
+                      [*base, "--rpc_merge_filesize_upper_limit=65536"],
+                      [server, "mkfs", *base[1:]], [*base, "--segment-bytes=131072"],
+                      [*base, "--segments=5"], [*base, f"--shards={shards + 1}"]):
+            result = subprocess.run(wrong, env=env, capture_output=True, timeout=25)
+            assert result.returncode == 1 and b"geometry" in result.stderr, result
+
+        def start(shard=0, restart=0):
+            log = work / f"neofs-{shard}-{restart}.log"
+            args = [*base,
+                    f"--shard={shard}", "--lease-ms=4000", "--verify-on-open=on"]
+            if shards == 2:
+                args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512", "--peer-workers=6", "--read-parallelism=1"]
+            if shards == 4:
+                args += ["--read-group-items=1" if restart else "--read-group-items=256"]
+            if shards == 1:
+                # Require cold reads and at least one rotation independent of queue timing.
+                # The 96 initial contents and 46 overwrites alone exceed this segment.
+                args += ["--cache-pages=0"]
+            else:
+                args += ["--cache-pages=1"]
+            # Start before MS recovery, independently of the random timing in soak.py.
+            # Exercise the same NM process beyond the old 3.15-second retry budget.
+            discovery_gap = shards == 1 and not restart
+            if discovery_gap:
+                cluster.crash("ms")
+            with log.open("w") as f:
+                p = subprocess.Popen(args, env=env, stdout=f, stderr=f)
+            stack.callback(stop, p)
+            if discovery_gap:
+                time.sleep(5.5)
+                messages = log.read_text(errors="replace")
+                if p.poll() is not None or "NeoFS ready" in messages:
+                    raise AssertionError("NM exited or became ready without MS")
+                cluster.start("ms")
+                cluster.ready("ms")
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline and p.poll() is None:
+                messages = log.read_text(errors="replace")
+                if "NeoFS ready" in messages:
+                    inline_limit = 512 if shards == 2 else 1024
+                    if shards == 2:
+                        assert "peer_workers=6 read_parallelism=1 " in messages
+                    assert f"cache_pages={0 if shards == 1 else 1} " in messages
+                    assert f"inlined_filesize_upper_limit={inline_limit}" in messages
+                    assert f"rpc_merge_filesize_upper_limit={expected}" in messages
+                    if discovery_gap:
+                        retries = [line for line in messages.splitlines() if line.startswith("NeoFS startup namespace=")]
+                        print(f"startup recovered after 5.5 s MS outage, transient attempts={len(retries)}")
+                        for line in messages.splitlines():
+                            if line.startswith(("NeoFS startup namespace=", "NeoFS superblock read namespace=")):
+                                print(line)
+                    if limited:
+                        mask = os.sched_getaffinity(p.pid)
+                        if len(mask) > 2:
+                            raise AssertionError("NeoFS CPU limit missing")
+                        for task in Path(f"/proc/{p.pid}/task").iterdir():
+                            try:
+                                if not os.sched_getaffinity(int(task.name)) <= mask:
+                                    raise AssertionError("NeoFS CPU restriction not inherited")
+                            except ProcessLookupError:
+                                pass  # A short-lived task has already exited.
+                        soft, hard = resource.prlimit(p.pid, resource.RLIMIT_AS)
+                        if soft == resource.RLIM_INFINITY or hard == resource.RLIM_INFINITY or max(soft, hard) > 1024 << 20:
+                            raise AssertionError("NeoFS address space limit missing")
+                    return p
+                time.sleep(0.1)
+            diagnostics = [line for line in log.read_text(errors="replace").splitlines() if "NeoFS" in line]
+            raise RuntimeError(f"startup failed {p.poll()} at shard {shard}: {diagnostics[-6:]}")
+
+        def probe(mode):
+            result = subprocess.run([build / "neofs_probe", cluster.address, str(shards), mode, *(["--limited"] if limited else [])],
+                           env=env, check=True, timeout=100, text=True, stdout=subprocess.PIPE)
+            print(result.stdout, end="")
+            return result.stdout
+
+        owner = start()
+        if shards == 4:
+            owners = [owner, *(start(i) for i in range(1, shards))]
+            report = probe("fixed-write")
+            layout = next(line for line in report.splitlines() if line.startswith("fixed_layout="))
+            inode, unused = map(int, layout.split()[0].split("=")[1].split(","))
+            def check_sdk(mode):
+                subprocess.run([build / "neofs_sdk_cluster", cluster.address, mode, str(unused)],
+                               env=env, check=True, timeout=140 if env.get("NEOFS_TEST_IDLE_LEASE") else 45)
+
+            check_sdk("prepare")
+            subprocess.run([build / "neofs_c_ut", cluster.address], env=env, check=True, timeout=60)
+            subprocess.run([build / "neofs_hdfs_ut", cluster.address], env=env, check=True, timeout=60)
+            subprocess.run([build / "neofs_hdfs_c_ut", cluster.address], env=env, check=True, timeout=60)
+            print("mixed native and HDFS C++ and C access verified")
+            stop(owners[unused])
+            assert layout in probe(f"fixed-partial-{inode}")
+            check_sdk("offline")
+            for proc in owners:
+                stop(proc)
+            for i in range(shards):
+                start(i, restart=1)
+            assert layout in probe("fixed-read")
+            check_sdk("recovered")
+            return
+        if shards == 2:
+            second = start(1)
+            duplicate = subprocess.run([*base, "--shards=2", "--shard=1"],
+                                       env=env, capture_output=True, timeout=10)
+            if duplicate.returncode != 1 or b"NeoFS ready" in duplicate.stdout:
+                raise AssertionError("duplicate shard owner accepted")
+            probe("multi")
+            if installed:
+                names = subprocess.check_output([ROOT / "plugin/neofs/examples/list.sh", cluster.address,
+                                                 "127.0.0.1", "1", "2", "128"], env=env, timeout=35, text=True)
+                if {line.split("\t")[-1] for line in names.splitlines()} != {f"sample-{i}" for i in range(8)}:
+                    raise AssertionError("installed SDK missed a root entry")
+                print("installed CMake consumer listed all 8 root entries")
+            report = probe("stripe-write")
+            anchor = next(int(line.split("=")[1]) for line in report.splitlines() if line.startswith("verified_parent="))
+            home = anchor & 0xffff
+            assert home in (0, 1)
+            stop(second)
+            probe("stripe-partial")
+            stop(owner)
+            start(1 - home, restart=1)
+            probe(f"stripe-recovered-{anchor}")
+            start(home, restart=1)
+            probe("stripe-read")
+            return
+        probe("write")
+        owner.kill()
+        owner.wait()
+        # The ungraceful owner leaves the Coordinator ticket and the MS lease to expire.
+        time.sleep(10)
+        replacement = start(restart=1)
+        probe("read")
+        # Resume a paused owner only after a different fence has published a new head.
+        replacement.send_signal(signal.SIGSTOP)
+        time.sleep(10)
+        start(restart=2)
+        probe("resume")
+        replacement.send_signal(signal.SIGCONT)
+        if replacement.wait(timeout=10) != 1:
+            raise AssertionError("expired process did not stop serving")
+        probe("check-resume")
+
+
+if __name__ == "__main__":
+    core, build = [Path(p).resolve() for p in sys.argv[1:3]]
+    for count in (1, 2, 4):
+        with tempfile.TemporaryDirectory(prefix="neofs-") as tmp:
+            try:
+                exercise(core, build, Path(tmp), count, "--installed" in sys.argv[3:], "--limited" in sys.argv[3:])
+            except BaseException:
+                for path in sorted(Path(tmp).glob("*.log")):
+                    print(path.name, path.read_text(errors="replace")[-1000:], file=sys.stderr)
+                raise

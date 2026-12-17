@@ -1,6 +1,6 @@
 // Validate the client planner, wire limits, FIFO execution and reply scatter
 // together with a durable in-process store. The cluster probe adds redirection.
-#include "client/ranges.h"
+#include "sdk/io/ranges.h"
 
 #include "index/filesystem.h"
 #include "memory.h"
@@ -60,7 +60,7 @@ void WriteContract() {
 void RangeContract() {
   size_t bytes = 0;
   std::vector<RangeInput> input;
-  auto budget = [&] { return client::RangeBudget(kRoot, 1, input, bytes).code; };
+  auto budget = [&] { return sdk::internal::RangeBudget(kRoot, 1, input, bytes).code; };
   CHECK(budget() == KYTESTORE_INVALID_ARGUMENT);
   input.assign(kMaxBatch, {"a", 0, kMaxRangeBytes});
   CHECK(budget() == KYTESTORE_OK && bytes == (16u << 20));
@@ -121,14 +121,14 @@ void SeekContract() {
   uint64_t pos = 11;
   for (const auto& invalid : {std::string{}, encode(5, 12).substr(1), encode(5, 12) + "x", encode(4, 12),
                               encode(12, 11), encode(5, 5), encode(6, UINT64_MAX)}) {
-    CHECK(client::DecodeSeekResult(invalid, 5, SeekWhence::kHole, pos).code == KYTESTORE_PROTOCOL_ERROR);
+    CHECK(sdk::internal::DecodeSeekResult(invalid, 5, SeekWhence::kHole, pos).code == KYTESTORE_PROTOCOL_ERROR);
     CHECK(pos == 11);
   }
-  CHECK(client::DecodeSeekResult(encode(9, 9), 5, SeekWhence::kData, pos).code == KYTESTORE_PROTOCOL_ERROR);
+  CHECK(sdk::internal::DecodeSeekResult(encode(9, 9), 5, SeekWhence::kData, pos).code == KYTESTORE_PROTOCOL_ERROR);
   CHECK(pos == 11);
-  OK(client::DecodeSeekResult(encode(9, 9), 5, SeekWhence::kHole, pos));
+  OK(sdk::internal::DecodeSeekResult(encode(9, 9), 5, SeekWhence::kHole, pos));
   CHECK(pos == 9);
-  OK(client::DecodeSeekResult(encode(5, 9), 5, SeekWhence::kData, pos));
+  OK(sdk::internal::DecodeSeekResult(encode(5, 9), 5, SeekWhence::kData, pos));
   CHECK(pos == 5);
 }
 
@@ -173,22 +173,22 @@ void HandleContract() {
   point.token = a.token;
   Reply single;
   single.data = "x";
-  CHECK(client::ValidHandleRead(point, single));
+  CHECK(sdk::internal::ValidHandleRead(point, single));
   single.data = "xyz";
-  CHECK(!client::ValidHandleRead(point, single));
+  CHECK(!sdk::internal::ValidHandleRead(point, single));
   single.data = "xy";
   point.destination = INT64_MAX - 1;
-  CHECK(!client::ValidHandleRead(point, single));
+  CHECK(!sdk::internal::ValidHandleRead(point, single));
   single.data.clear();
-  CHECK(client::ValidHandleRead(point, single));
+  CHECK(sdk::internal::ValidHandleRead(point, single));
   single.entries.push_back({"_", b.inode, false, 0});
-  CHECK(!client::ValidHandleRead(point, single));
+  CHECK(!sdk::internal::ValidHandleRead(point, single));
 
   Reply reply;
   reply.results = {{{}, {"", a.inode, false, 5}, "xy"}, {{}, {"", b.inode, false, 8}, ""}};
-  OK(client::CheckHandleRanges(r, reply));  // Short read and EOF.
+  OK(sdk::internal::CheckHandleRanges(r, reply));  // Short read and EOF.
   auto bad = [&](Reply& response) {
-    CHECK(client::CheckHandleRanges(r, response).code == KYTESTORE_PROTOCOL_ERROR);
+    CHECK(sdk::internal::CheckHandleRanges(r, response).code == KYTESTORE_PROTOCOL_ERROR);
     response = reply;
   };
   auto broken = reply;
@@ -203,7 +203,7 @@ void HandleContract() {
   broken.results.front().entry.directory = true;
   bad(broken);
   broken.results.front() = {Error(KYTESTORE_CLOSED), {}, {}};
-  OK(client::CheckHandleRanges(r, broken));
+  OK(sdk::internal::CheckHandleRanges(r, broken));
   broken.results.front().data = "invalid";
   Reply invalid;
   CHECK(DecodeReply(EncodeReply(broken, KYTESTORE_OK), invalid, kMaxReadRpcItems, true).code ==
@@ -346,7 +346,7 @@ void GatherRanges(bool cold) {
                                    {"x", 8195, 4096}, {"x", 8, 0},    {"dir", 0, 1}, {"x", 4094, 8}};
   std::vector<BatchResult> out;
   std::atomic<uint64_t> duplicates = 0;
-  client::Dispatcher dispatcher(1);
+  sdk::internal::Dispatcher dispatcher(1);
   size_t calls = 0;
   auto call = [&](uint16_t shard, const Request& req, Reply& reply) {
     CHECK(shard == 0);
@@ -356,7 +356,7 @@ void GatherRanges(bool cold) {
     return DecodeReply(EncodeReply(run(wire), KYTESTORE_OK), reply, kMaxReadRpcItems, true);
   };
   const auto before = fs.Counters();
-  OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, kMaxReadRpcItems, call));
+  OK(sdk::internal::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, kMaxReadRpcItems, call));
   CHECK(calls == 1 && duplicates == 1 && out.size() == items.size());
   CHECK(out[0].data == "hello" && out[4].data == "hello");
   CHECK(out[1].data == "o" + std::string(8187, 0) + "abc");
@@ -373,14 +373,14 @@ void GatherRanges(bool cold) {
   items.clear();
   for (unsigned i = 0; i < 9; ++i) items.push_back({"x", i, kMaxRangeBytes});
   calls = 0;
-  OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, kMaxReadRpcItems, call));
+  OK(sdk::internal::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, kMaxReadRpcItems, call));
   CHECK(calls == 3 && out.size() == 9);
   for (unsigned i = 0; i < 9; ++i) CHECK(out[i].data.size() == 8195 - i);
   items.clear();
   for (unsigned i = 0; i < 257; ++i) items.push_back({"x", i, 4096});
   for (const auto limit : {63u, 128u, 256u}) {
     calls = 0;
-    OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, limit, call));
+    OK(sdk::internal::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, limit, call));
     CHECK(calls == (items.size() + limit - 1) / limit);
     for (auto& item : out) CHECK(item.status.ok() && item.data.size() == 4096);
   }
@@ -390,7 +390,7 @@ void GatherRanges(bool cold) {
     if (!r.batch.empty()) reply.results.front().data.pop_back();
     return s;
   };
-  CHECK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, kMaxReadRpcItems, truncated).code ==
+  CHECK(sdk::internal::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, kMaxReadRpcItems, truncated).code ==
         KYTESTORE_PROTOCOL_ERROR);
   for (auto& item : out) CHECK(item.status.code == KYTESTORE_PROTOCOL_ERROR && item.data.empty());
 }

@@ -3,7 +3,7 @@
 #include <algorithm>
 
 #include "kytestore/c/lease.h"
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs {
 // A backend serialization abort is distinct from an active owner's BUSY.

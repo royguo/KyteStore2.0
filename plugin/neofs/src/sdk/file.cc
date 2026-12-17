@@ -1,0 +1,260 @@
+#include "sdk/client_impl.h"
+
+namespace neofs::sdk {
+Status Client::CreateFile(std::string_view path, Entry& out, std::string_view data) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return CreateFile(leaf.parent, leaf.name, out, data);
+}
+Status Client::CreateFile(DirectoryRef parent, std::string_view name, Entry& out, std::string_view data) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.CreateFile(id, name, out, data); });
+}
+Status Client::ReadFile(std::string_view path, std::string& data) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return ReadFile(leaf.parent, leaf.name, data);
+}
+Status Client::ReadFile(DirectoryRef parent, std::string_view name, std::string& data) const {
+  return impl_->Point(parent, name, 0, kMaxFileBytes, true, data);
+}
+std::future<ReadResult> Client::ReadFileAsync(std::string_view path) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path))
+    return internal::ReadQueue::Failure(KYTESTORE_INVALID_ARGUMENT);
+  return ReadFileAsync(leaf.parent, leaf.name);
+}
+std::future<ReadResult> Client::ReadFileAsync(DirectoryRef parent, std::string_view name) const {
+  std::string storage;
+  if (!impl_->Normalize(parent, storage)) return internal::ReadQueue::Failure<ReadResult>(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->reads ? impl_->reads->Point(parent, name, 0, kMaxFileBytes, true)
+                      : internal::ReadQueue::Failure(KYTESTORE_CLOSED);
+}
+Status Client::WriteFile(std::string_view path, std::string_view data) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return WriteFile(leaf.parent, leaf.name, data);
+}
+Status Client::WriteFile(DirectoryRef parent, std::string_view name, std::string_view data) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.WriteFile(id, name, data); });
+}
+Status Client::OpenFile(std::string_view path, FileHandle& out, OpenOptions options) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return OpenFile(leaf.parent, leaf.name, out, options);
+}
+Status Client::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options) const {
+  if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->At(parent, [&](Inode id) {
+    // Allocate the cursor before the mutation. Publish it to the caller
+    // only after the owner has durably granted a valid token.
+    if (impl_->renewal) {
+      auto s = impl_->renewal->Start();
+      if (!s.ok()) return s;
+    }
+    auto state = std::make_shared<FileHandle::State>(impl_->info, options);
+    auto s = impl_->ops.OpenFile(id, name, state->file->key, options);
+    if (!s.ok()) return s;
+    if (impl_->renewal) state->file->renewal = impl_->renewal->Track(state->file->key);
+    out.inode = state->file->key.inode;
+    out.token = state->file->key.token;
+    out.state_ = std::move(state);
+    return Status{};
+  });
+}
+Status Client::Dup(const FileHandle& source, FileHandle& out) const {
+  auto s = impl_->Check(source);
+  if (!s.ok()) return s;
+  if (out.state_ && !out.state_->closed) return Error(KYTESTORE_INVALID_ARGUMENT);
+  const auto& file = source.state_->file;
+  std::lock_guard lock(file->mutex);
+  if (source.state_->closed) return Error(KYTESTORE_CLOSED);
+  out.state_ = std::make_shared<FileHandle::State>(file);
+  out.inode = file->key.inode;
+  out.token = file->key.token;
+  return {};
+}
+Status Client::GetFileFlags(const FileHandle& h, FileFlags& out) const {
+  auto s = impl_->Check(h);
+  if (!s.ok()) return s;
+  out = {h.state_->file->access, h.state_->file->append.load()};
+  return {};
+}
+Status Client::SetAppend(const FileHandle& h, bool enabled) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  if (!s.ok()) return s;
+  std::lock_guard lock(h.state_->file->mutex);
+  if (h.state_->closed) return Error(KYTESTORE_CLOSED);
+  h.state_->file->append = enabled;
+  return {};
+}
+Status Client::RenewFile(const FileHandle& h) const {
+  auto s = impl_->Check(h);
+  return s.ok() ? impl_->ops.RenewFile(h.state_->file->key) : s;
+}
+Status Client::CloseFile(const FileHandle& h) const {
+  auto s = impl_->Check(h);
+  return s.ok() ? h.state_->Close(impl_->ops) : s;
+}
+Status Client::FStat(const FileHandle& h, FileInfo& out) const {
+  auto s = impl_->Check(h);
+  return s.ok() ? impl_->ops.FStat(h.state_->file->key, out) : s;
+}
+Status Client::FStatFS(const FileHandle& h, FilesystemUsage& out) const {
+  FileInfo info;
+  auto s = FStat(h, info);
+  return s.ok() ? StatFS(out) : s;
+}
+Status Client::FSync(const FileHandle& h) const {
+  // The SDK buffers no dirty bytes. The owner's FIFO runs a handle
+  // lookup after earlier commits have synced both Data and Meta Blobs.
+  // This does not resolve an earlier OUTCOME_UNKNOWN.
+  auto s = impl_->Check(h);
+  if (!s.ok()) return s;
+  std::lock_guard lock(h.state_->file->mutex);
+  FileInfo info;
+  return FStat(h, info);
+}
+Status Client::FDataSync(const FileHandle& h) const { return FSync(h); }
+Status Client::FSync(const DirectoryHandle& directory) const {
+  return impl_->At(directory, [&](Inode id) { return impl_->ops.SyncDir(id); });
+}
+Status Client::Read(const FileHandle& h, uint32_t length, std::string& out) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  return s.ok() ? h.state_->Read(impl_->ops, length, out) : s;
+}
+Status Client::Write(const FileHandle& h, std::string_view data) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? h.state_->Write(impl_->ops, data) : s;
+}
+Status Client::Seek(const FileHandle& h, int64_t displacement, SeekWhence whence, uint64_t& position) const {
+  auto s = impl_->Check(h);
+  return s.ok() ? h.state_->Seek(impl_->ops, displacement, whence, position) : s;
+}
+Status Client::Tell(const FileHandle& h, uint64_t& position) const {
+  return Seek(h, 0, SeekWhence::kCurrent, position);
+}
+Status Client::CopyFileRange(const FileHandle& source, uint64_t from, const FileHandle& target, uint64_t to,
+                             uint64_t count, uint64_t& copied) const {
+  copied = 0;
+  auto s = impl_->Check(source, Impl::Use::Read);
+  if (s.ok()) s = impl_->Check(target, Impl::Use::Write);
+  if (!s.ok()) return s;
+  if (target.state_->file->append || from > INT64_MAX || to > INT64_MAX || count > INT64_MAX - std::max(from, to) ||
+      (source.inode == target.inode && count > std::max(from, to) - std::min(from, to)))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  // Each successful destination write is visible independently. Never retry
+  // or count a write whose acknowledgement was lost.
+  std::string data;
+  while (copied < count) {
+    const auto n = std::min<uint64_t>(count - copied, kMaxRangeBytes);
+    s = PRead(source, from + copied, n, data);
+    if (!s.ok() || data.empty()) break;
+    s = PWrite(target, to + copied, data);
+    if (!s.ok()) break;
+    copied += data.size();
+    if (data.size() < n) break;
+  }
+  return s;
+}
+
+Status Client::PRead(std::string_view path, uint64_t offset, uint32_t length, std::string& out) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return PRead(leaf.parent, leaf.name, offset, length, out);
+}
+Status Client::PRead(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
+                     std::string& out) const {
+  return impl_->Point(parent, name, offset, length, false, out);
+}
+Status Client::PRead(const FileHandle& h, uint64_t offset, uint32_t length, std::string& out) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  return s.ok() ? impl_->ReadAt(h.state_->file->key, offset, length, out) : s;
+}
+std::future<ReadResult> Client::PReadAsync(std::string_view path, uint64_t offset, uint32_t length) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path))
+    return internal::ReadQueue::Failure(KYTESTORE_INVALID_ARGUMENT);
+  return PReadAsync(leaf.parent, leaf.name, offset, length);
+}
+std::future<ReadResult> Client::PReadAsync(DirectoryRef parent, std::string_view name, uint64_t offset,
+                                           uint32_t length) const {
+  std::string storage;
+  if (!impl_->Normalize(parent, storage)) return internal::ReadQueue::Failure<ReadResult>(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->reads ? impl_->reads->Point(parent, name, offset, length, false)
+                      : internal::ReadQueue::Failure(KYTESTORE_CLOSED);
+}
+std::future<ReadResult> Client::PReadAsync(const FileHandle& h, uint64_t offset, uint32_t length) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  return s.ok() ? impl_->reads->Handle(h.state_->file->key, offset, length) : internal::ReadQueue::Failure(s.code);
+}
+Status Client::PWrite(std::string_view path, uint64_t offset, std::string_view data) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return PWrite(leaf.parent, leaf.name, offset, data);
+}
+Status Client::PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.PWrite(id, name, offset, data); });
+}
+Status Client::PWrite(const FileHandle& h, uint64_t offset, std::string_view data) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? impl_->ops.PWrite(h.state_->file->key, offset, data) : s;
+}
+Status Client::MultiPWrite(const FileHandle& h, std::span<const WriteRange> ranges) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? impl_->ops.MultiPWrite(h.state_->file->key, ranges) : s;
+}
+Status Client::Append(std::string_view path, std::string_view data, uint64_t& offset) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Append(leaf.parent, leaf.name, data, offset);
+}
+Status Client::Append(DirectoryRef parent, std::string_view name, std::string_view data, uint64_t& offset) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Append(id, name, data, offset); });
+}
+Status Client::Append(const FileHandle& h, std::string_view data, uint64_t& offset) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? impl_->ops.Append(h.state_->file->key, data, offset) : s;
+}
+Status Client::Truncate(std::string_view path, uint64_t size) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Truncate(leaf.parent, leaf.name, size);
+}
+Status Client::Truncate(DirectoryRef parent, std::string_view name, uint64_t size) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Truncate(id, name, size); });
+}
+Status Client::Truncate(const FileHandle& h, uint64_t size) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? impl_->ops.Truncate(h.state_->file->key, size) : s;
+}
+Status Client::ReadFully(const FileHandle& h, uint64_t offset, size_t length, std::string& out) const {
+  if (offset > INT64_MAX || length > INT64_MAX - offset) return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string result;
+  if (length > result.max_size()) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+  // A single range can move directly into the caller's string. Never
+  // reserve an untrusted multi-range length before observing the file.
+  do {
+    const auto n = std::min<size_t>(length - result.size(), kMaxRangeBytes);
+    std::string part;
+    auto s = PRead(h, offset + result.size(), n, part);
+    if (!s.ok()) return s;
+    if (part.size() != n) return Error(KYTESTORE_READ_PAST_END);
+    if (result.empty())
+      result = std::move(part);
+    else
+      result += part;
+  } while (result.size() < length);
+  out.swap(result);
+  return {};
+}
+}  // namespace neofs::sdk

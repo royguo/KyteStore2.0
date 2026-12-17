@@ -7,31 +7,38 @@
 #include "neofs/sdk.h"
 
 struct neofs_client {
-  neofs::Sdk sdk;  // All state and scheduling belong to the native client.
+  // A C stream can retain the same client while its opaque wrapper is released.
+  std::shared_ptr<neofs::sdk::Client> sdk = std::make_shared<neofs::sdk::Client>();
 };
 struct neofs_file {
-  neofs::FileHandle value;  // A descriptor, explicitly closed before release.
+  neofs::sdk::FileHandle value;  // A descriptor, explicitly closed before release.
 };
 struct neofs_dir {
-  neofs::DirectoryHandle value;  // Resolved, immutable identity.
+  neofs::sdk::DirectoryHandle value;  // Resolved, immutable identity.
 };
 struct neofs_stream {
-  neofs::DirectoryStream value;  // Serialized by the caller.
+  neofs::sdk::DirectoryStream value;  // Serialized by the caller.
 };
 struct neofs_position {
-  neofs::DirectoryPosition value;  // Opaque, scoped to one directory stream.
+  neofs::sdk::DirectoryPosition value;  // Opaque, scoped to one directory stream.
 };
 struct neofs_listing {
-  neofs::Listing value;  // Owns the binary continuation cursor.
+  neofs::sdk::Listing value;  // Owns the binary continuation cursor.
 };
 struct neofs_batch {
-  std::vector<neofs::BatchResult> rows;  // Owns all returned payloads.
+  std::vector<neofs::sdk::BatchResult> rows;  // Owns all returned payloads.
 };
 struct neofs_future {
-  std::variant<std::future<neofs::ReadResult>, std::future<neofs::ReadBatchResult>> result;  // Single consumption.
+  std::variant<std::future<neofs::sdk::ReadResult>, std::future<neofs::sdk::ReadBatchResult>>
+      result;  // Single consumption.
 };
 
 namespace neofs::c_api {
+using sdk::DirectoryRef;
+using sdk::FileAccess;
+using sdk::FileInfo;
+using sdk::OpenOptions;
+using sdk::Status;
 // Convert exceptions at the ABI boundary, including allocation failures
 // while preparing input. Validate every output before a mutating call.
 struct Invalid {};
@@ -113,6 +120,15 @@ Status Buffer(void* buffer, size_t size, size_t* n, Fn&& fn) {
   if (size < data.size()) return Error(KYTESTORE_OUT_OF_RANGE);
   if (!data.empty()) std::memcpy(buffer, data.data(), data.size());
   return {};
+}
+
+template <typename Fn>
+Status Text(char* buffer, size_t capacity, size_t* required, Fn&& fn) {
+  return Buffer(buffer, capacity, required, [&](std::string& text) {
+    auto s = fn(text);
+    if (s.ok()) text.push_back(0);
+    return s;
+  });
 }
 
 template <typename Fn>
