@@ -1,5 +1,6 @@
 #include <map>
 
+#include "index/extent_index.h"
 #include "index/filesystem.h"
 
 namespace neofs {
@@ -21,6 +22,8 @@ Status Files::WriteAligned(Inode id, File& file, const components::WritePlan& pl
   }
   // Cut only covered runs. Gaps between positioned writes may contain
   // existing data, including an unaligned tail.
+  std::vector<FileExtent> retired;
+  ExtentIndex index(t_, id);
   for (size_t i = 0; i < count && pending[i].index < file.Blocks();) {
     const auto first = pending[i++].index;
     auto end = first + 1;
@@ -28,15 +31,52 @@ Status Files::WriteAligned(Inode id, File& file, const components::WritePlan& pl
       ++end;
       ++i;
     }
-    auto s = Discard(id, file, first, end);
+    auto s = index.Cut(file.first, first, std::min(end, file.Blocks()), retired);
     if (!s.ok()) return s;
   }
-  auto s = log_.AppendMany(t_, pending);
+  // Match the old addresses emitted by Cut without probing the index again.
+  // AppendMany retains only previously cached blocks, after a successful
+  // commit. An abandoned group may evict a hit but cannot publish new bytes.
+  size_t j = 0;
+  for (const auto& old : retired) {
+    while (j < pending.size() && pending[j].index < old.block) ++j;
+    for (auto block = old.block; block < old.End(); ++block, ++j) {
+      if (j == pending.size() || pending[j].index != block) return Error(KYTESTORE_CORRUPTION);
+      addresses[j] = old.At(block);
+      pending[j].replaces = true;
+    }
+  }
+  // One catalog edit per source Blob even for scattered replacements.
+  std::sort(retired.begin(), retired.end(),
+            [](const auto& a, const auto& b) { return std::tie(a.segment, a.offset) < std::tie(b.segment, b.offset); });
+  auto s = log_.ReleaseMany(t_, retired);
+  if (s.ok()) s = log_.AppendMany(t_, pending);
   if (!s.ok()) return s;
   s = Place(file, pending);
   if (!s.ok()) return s;
   file.size = plan.End();
   return Store(id, file);
+}
+
+Status Files::WriteMany(Inode id, File& file, std::span<const BatchItem> ranges) {
+  // All ranges share the lease and one private Tables edit. Fast-path
+  // full blocks. For partial overlaps, each read-modify-write must see
+  // all prior writes in this request, including bytes still in DataLog.
+  components::WritePlan plan(file.size, kMaxFileBytes);
+  bool aligned = file.small.empty();
+  for (const auto& item : ranges) {
+    uint64_t assigned;
+    if (!aligned || !plan.Add(WriteOffset(item), item.Bytes(), assigned)) {
+      aligned = false;
+      break;
+    }
+  }
+  if (aligned && plan.Order()) return WriteAligned(id, file, plan);
+  for (const auto& item : ranges) {
+    auto s = Write(id, file, WriteOffset(item), item.Bytes());
+    if (!s.ok()) return s;
+  }
+  return {};
 }
 
 Status FileSystem::TryWriteRanges(std::span<const Request* const> requests, std::span<uint64_t> offsets, bool& staged) {

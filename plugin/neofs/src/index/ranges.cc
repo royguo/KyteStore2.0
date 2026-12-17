@@ -1,3 +1,4 @@
+#include "components/batch_index.h"
 #include "index/filesystem.h"
 
 namespace neofs {
@@ -49,6 +50,7 @@ Status FileSystem::RangeBatch(std::span<const Request* const> batches, Reply& ou
 // All jobs precede the next writer in the same FIFO. Collect physical
 // addresses from one stable index state. No view or span survives the gather.
 Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& out) {
+  if (requests.empty() || requests.size() > Directory::kMaxRangeItems) return Error(KYTESTORE_INVALID_ARGUMENT);
   const auto& first = *requests.front();
   size_t total = 0;
   for (auto r : requests) {
@@ -83,12 +85,23 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
   auto s = tables.Prefetch(kInodes, keys, tokens);
   if (!s.ok()) return s;
   Files files(tables, data_, config_.inlined_filesize_upper_limit);
-  std::vector<File> images(requests.size());
+  // Reuse a decoded inode only inside this stable FIFO group. Each row
+  // must still pass its own lease and unlink checks, including the first
+  // row for an inode if its token already expired.
+  struct Image {
+    size_t slot;               // First row for this inode, regardless of token.
+    std::optional<File> file;  // Populated by the first authorized row.
+  };
+  std::vector<Image> images(requests.size());
+  components::BatchIndex unique(requests.size());
   keys.clear();
   for (size_t i = 0; i < requests.size(); ++i) {
     auto& r = *requests[i];
     auto& item = out.results[i];
     auto id = item.entry.inode;
+    // Low 16 bits are the shard number, common to all local files.
+    auto slot = unique.First(id >> 16, [&](size_t j) { return out.results[j].entry.inode == id; });
+    images[i].slot = slot;
     if (!item.status.ok() || !Local(id)) continue;
     if (r.token) {
       s = CheckOpen(tables, id, r.token);
@@ -98,13 +111,21 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
       }
       if (!s.ok()) return s;
     }
-    auto& f = images[i];
-    s = files.Load(id, f);
-    if (s.code == KYTESTORE_NOT_FOUND || (s.ok() && f.unlinked && !r.token)) {
+    auto& image = images[slot].file;
+    if (!image) {
+      s = files.Load(id, image.emplace());
+      if (!s.ok()) {
+        if (s.code != KYTESTORE_NOT_FOUND) return s;
+        image.reset();
+        item.status = s;
+        continue;
+      }
+    }
+    const auto& f = *image;
+    if (f.unlinked && !r.token) {
       item.status = Error(KYTESTORE_NOT_FOUND);
       continue;
     }
-    if (!s.ok()) return s;
     item.entry.size = f.size;
     if (r.destination >= f.size || !r.limit) continue;
     const uint64_t end = std::min<uint64_t>(r.destination + r.limit, f.size);
@@ -121,7 +142,7 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
     auto& item = out.results[i];
     if (!item.status.ok() || !Local(item.entry.inode)) continue;
     auto& r = *requests[i];
-    s = files.PlanRead(item.entry.inode, images[i], r.destination, r.limit, item.data, reads);
+    s = files.PlanRead(item.entry.inode, *images[images[i].slot].file, r.destination, r.limit, item.data, reads);
     if (!s.ok()) return s;
   }
   return data_.Read(reads);

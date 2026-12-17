@@ -123,7 +123,8 @@ def run(args, work):
                     stop(client)
 
         if args.streams:
-            for stage, pages in ((args.streams, args.cache_pages), ("verify", args.reopen_cache_pages)):
+            verify = "verify-random" if args.streams == "random" else "verify"
+            for stage, pages in ((args.streams, args.cache_pages), (verify, args.reopen_cache_pages)):
                 active = owners(stage, pages)
                 many = stage == "verify" and args.range_batch > 1
                 workload([args.client.resolve(), cluster.address, str(args.shards), str(args.threads),
@@ -186,13 +187,13 @@ def parse_args(argv=None):
                         help="read 1..64 logical ranges per SDK call in --streams verification")
     parser.add_argument("--ingest-rpc-bytes", type=int, help="payload per --streams ingest RPC, 256 KiB..4 MiB")
     parser.add_argument("--ingest-rpc-files", type=int, help="file count per --streams ingest RPC, 1..256")
-    parser.add_argument("--streams", choices=("append", *INGEST_MODES),
+    parser.add_argument("--streams", choices=("append", "random", *INGEST_MODES),
                         help="append or ingest from callbacks (ingest) or local files (ingest-local), then reopen and verify")
     parser.add_argument("--scale", choices=("input", "hash", "ingest"), help="single-directory ingest and external ID verification")
     parser.add_argument("--read-order", choices=("input", "hash"), default="input",
                         help="group shuffled StatMany and whole-file PRead requests or scale verification reads")
     parser.add_argument("--read-rpc-items", type=int,
-                        help="maximum items per read RPC with --scale, --read-batch or --all-apis, 1..256")
+                        help="maximum items per read RPC with --streams random, --scale, --read-batch or --all-apis, 1..256")
     parser.add_argument("--lookup-rpc-items", type=int,
                         help="maximum names in one owner-local StatMany request with --read-batch, 1..256")
     parser.add_argument("--stripes", type=int, help="directory width for --scale, defaults to all formatted shards")
@@ -263,6 +264,9 @@ def parse_args(argv=None):
         if not 1 <= args.bytes <= (2**63-1) // max(args.passes * args.files, 1):
             parser.error("use --bytes >= 1, with at most INT64_MAX total bytes across all passes")
         args.clients = 1
+        if args.streams == "random" and (args.bytes % 4096 or args.bytes * args.files > 16 << 30 or
+                                         args.files > 256 or args.range_batch != 1):
+            parser.error("random needs aligned 4 KiB blocks, 1..256 files, at most 16 GiB and --range-batch 1")
         if args.streams == "append" and args.batch not in (None, 1):
             parser.error("append uses one file per worker task")
         if args.client is None:
@@ -272,8 +276,9 @@ def parse_args(argv=None):
     if args.read_order != "input" and not (args.scale or args.read_batch):
         parser.error("--read-order requires --scale or --read-batch")
     if args.read_rpc_items is not None and (
-            not (args.scale or args.read_batch or args.all_apis) or not 1 <= args.read_rpc_items <= 256):
-        parser.error("use --read-rpc-items with --scale, --read-batch or --all-apis and choose 1..256")
+            not (args.scale or args.read_batch or args.all_apis or args.streams == "random") or
+            not 1 <= args.read_rpc_items <= 256):
+        parser.error("use --read-rpc-items with --streams random, --scale, --read-batch or --all-apis and choose 1..256")
     if args.lookup_rpc_items is not None and (not args.read_batch or not 1 <= args.lookup_rpc_items <= 256):
         parser.error("use --lookup-rpc-items with --read-batch and choose 1..256")
     if args.stripes is not None and (not args.scale or not 1 <= args.stripes <= args.shards):

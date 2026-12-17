@@ -1,7 +1,10 @@
 #pragma once
 
+#include <sys/uio.h>
+
 #include <future>
 #include <memory>
+#include <span>
 #include <variant>
 
 #include "neofs/types.h"
@@ -24,6 +27,23 @@ class DirectoryHandle {
 // Accept either an absolute path (borrowed for this call only) or an OpenDir result.
 using DirectoryRef = std::variant<std::string_view, DirectoryHandle>;
 
+// A caller-owned, paginated walk. Serialize use of one stream. Separate
+// streams can walk the same directory concurrently without server state.
+class DirectoryStream {
+ public:
+  DirectoryStream() = default;
+  DirectoryStream(const DirectoryStream&) = delete;
+  DirectoryStream& operator=(const DirectoryStream&) = delete;
+
+ private:
+  friend class Sdk;
+  DirectoryHandle directory_;  // Stable identity resolved by OpenDir.
+  uint32_t limit_ = 0;         // Maximum entries per fetch. Zero denotes a closed stream.
+  Listing page_;               // Current page and opaque cursor to the next page.
+  size_t offset_ = 0;          // Next unread entry in the current page.
+  bool end_ = false;           // Last page fetched. Buffered entries may remain.
+};
+
 // Open once, then share among threads. Stop callers before destruction.
 // Use absolute paths without empty components, "." or "..". Each name is 1..255 bytes without NUL or slash.
 // A path walk observes each directory in turn. There is no snapshot across RPCs.
@@ -37,9 +57,22 @@ class Sdk {
   Status Open(const Options& options);
   Status GetFilesystemInfo(FilesystemInfo& out) const;  // Cached at Open.
 
+  // Explicit paginated catalog query. Usage is approximate and may span concurrent commits.
+  Status StatFS(FilesystemUsage& out) const;
+
   // "/" resolves locally. Reopen a path to follow its current binding after a rename or replacement.
   Status OpenDir(std::string_view path, DirectoryHandle& out) const;
+  Status OpenDir(std::string_view path, DirectoryStream& out, uint32_t page_size = 128) const;
+  // Success with an empty entry denotes EOF. Failure preserves the cursor and output.
+  Status ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry) const;
+  Status RewindDir(DirectoryStream& stream) const;
+  Status CloseDir(DirectoryStream& stream) const;
   Status Stat(std::string_view path, FileInfo& out) const;
+  Status Exists(std::string_view path, bool& found) const;  // Only NOT_FOUND means a confirmed absence.
+  // Create local parents as needed. Options apply only to a newly created leaf.
+  // Concurrent creators may win a component. A failure leaves completed parents in place.
+  Status MkdirAll(std::string_view path, DirectoryOptions options = {}) const;
+  Status Remove(std::string_view path) const;  // A regular file or an empty removable directory.
   Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const;
   // Resolve the parent once. Duplicate names share one result. Inspect each status in input order.
   // Hash ordering improves page reuse across large random windows without changing result order.
@@ -96,6 +129,16 @@ class Sdk {
   Status Write(const FileHandle& handle, std::string_view data) const;
   Status Seek(const FileHandle& handle, int64_t displacement, SeekWhence whence, uint64_t& position) const;
   Status Tell(const FileHandle& handle, uint64_t& position) const;
+  // One contiguous file range per vector, up to 1024 slices and kMaxRangeBytes total.
+  // Reads return the byte count. Writes accept every byte on success. Empty slices are allowed.
+  Status ReadV(const FileHandle& handle, std::span<const iovec> buffers, uint32_t& bytes_read) const;
+  Status WriteV(const FileHandle& handle, std::span<const iovec> buffers) const;
+  Status PReadV(const FileHandle& handle, uint64_t offset, std::span<const iovec> buffers, uint32_t& bytes_read) const;
+  Status PWriteV(const FileHandle& handle, uint64_t offset, std::span<const iovec> buffers) const;
+  // Explicit offsets. Copies in bounded chunks until count or EOF. On error, copied
+  // counts acknowledged bytes only. Reconcile an ambiguous final write before retry.
+  Status CopyFileRange(const FileHandle& source, uint64_t from, const FileHandle& target, uint64_t to, uint64_t count,
+                       uint64_t& copied) const;
   // Positioned IO, explicit Append and Truncate leave the sequential position unchanged.
   // Offsets and lengths are bytes, at most kMaxRangeBytes per IO. Short reads at EOF succeed.
   // Unwritten ranges read as zero. Append returns the offset assigned by the inode owner.
@@ -109,6 +152,10 @@ class Sdk {
   Status PWrite(std::string_view path, uint64_t offset, std::string_view data) const;
   Status PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const;
   Status PWrite(const FileHandle& handle, uint64_t offset, std::string_view data) const;
+  // One atomic edit on a single open file. Supply 1..kMaxBatch nonempty ranges,
+  // at most kMaxRangeBytes total. Later ranges win overlaps. No cursor movement.
+  // An uncertain reply applies to the whole edit. Requires an owner supporting v22.
+  Status MultiPWrite(const FileHandle& handle, std::span<const WriteRange> ranges) const;
   Status Append(std::string_view path, std::string_view data, uint64_t& offset) const;
   Status Append(DirectoryRef parent, std::string_view name, std::string_view data, uint64_t& offset) const;
   Status Append(const FileHandle& handle, std::string_view data, uint64_t& offset) const;

@@ -100,6 +100,7 @@ class InodeClient::Impl : public ReadTransport {
                          batch ? req.batch[i].data : req.data,
                          req.limit};
           direct.direct = true;
+          if (!batch) direct.frame = req.frame;
           // The name already exists. The inode owner only needs the
           // truncate intent. Creation and exclusivity belong to the name.
           if (req.op == Op::OpenFile) direct.limit &= kOpenTruncate;
@@ -202,6 +203,9 @@ class InodeClient::Impl : public ReadTransport {
     request.name = "_";
     Reply reply;
     auto s = Call(static_cast<uint16_t>(h.inode), request, reply);
+    if (s.ok() && request.WriteBatch() &&
+        (!reply.entries.empty() || !reply.results.empty() || !reply.data.empty() || reply.more))
+      return Error(KYTESTORE_OUTCOME_UNKNOWN);
     if (s.ok() && request.op == Op::PRead && !ValidHandleRead(request, reply)) return Error(KYTESTORE_PROTOCOL_ERROR);
     if (s.ok() && stat) {
       if (reply.entries.size() != 1 || reply.entries.front().inode != h.inode || reply.entries.front().directory ||
@@ -360,7 +364,13 @@ class InodeClient::Impl : public ReadTransport {
     if (!ValidName(name) || (IsRename(op) && !ValidName(input))) return Error(KYTESTORE_INVALID_ARGUMENT);
     auto ticket = admission.Try(kCallBytes);
     if (!ticket) return Reject();
-    Request r{op, parent, std::string(name), dest, std::string(input)};
+    Request r{op, parent, std::string(name), dest};
+    // This synchronous call, including an inode redirect, finishes before
+    // the source buffer is released. Pack range writes directly into the wire.
+    if (op == Op::PWrite || op == Op::Append)
+      r.frame = input;
+    else
+      r.data = input;
     r.stripe_count = width;
     r.limit = length;
     Reply reply;
@@ -455,6 +465,15 @@ Status InodeClient::GetFilesystemInfo(FilesystemInfo& out) const {
   out = impl_->filesystem;
   return {};
 }
+Status InodeClient::StatFS(FilesystemUsage& out) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  auto ticket = impl_->admission.Try(Impl::kCallBytes);
+  if (!ticket) return impl_->Reject();
+  kytestore::NamespaceUsage usage{};
+  auto s = impl_->blob->GetNamespaceUsage(impl_->filesystem.namespace_id, usage);
+  if (s.ok()) out = {usage.logical_bytes, usage.physical_bytes};
+  return s;
+}
 Status InodeClient::GetDirectoryShards(Inode parent, std::vector<uint16_t>& out) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   const auto count = impl_->options.shard_count;
@@ -547,13 +566,25 @@ Status InodeClient::PRead(OpenToken h, uint64_t offset, uint32_t length, std::st
 }
 Status InodeClient::PWrite(OpenToken h, uint64_t offset, std::string_view bytes) const {
   if (bytes.size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
-  return impl_ ? impl_->Handle(h, {Op::PWrite, h.inode, "", offset, std::string(bytes)}) : Error(KYTESTORE_CLOSED);
+  Request r{Op::PWrite, h.inode, "", offset};
+  r.frame = bytes;
+  return impl_ ? impl_->Handle(h, std::move(r)) : Error(KYTESTORE_CLOSED);
+}
+Status InodeClient::MultiPWrite(OpenToken h, std::span<const WriteRange> ranges) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (ranges.empty() || ranges.size() > kMaxBatch) return Error(KYTESTORE_INVALID_ARGUMENT);
+  Request request{Op::PWrite, h.inode};
+  request.batch.reserve(ranges.size());
+  for (const auto& range : ranges) request.batch.push_back(BatchItem::Borrow(WriteOffset(range.offset), range.data));
+  return impl_->Handle(h, std::move(request));
 }
 Status InodeClient::Append(OpenToken h, std::string_view bytes, uint64_t& offset) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (bytes.size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   std::string data;
-  auto s = impl_->Handle(h, {Op::Append, h.inode, "", 0, std::string(bytes)}, &data);
+  Request r{Op::Append, h.inode};
+  r.frame = bytes;
+  auto s = impl_->Handle(h, std::move(r), &data);
   if (!s.ok()) return s;
   Decoder d(data);
   auto start = d.U64();

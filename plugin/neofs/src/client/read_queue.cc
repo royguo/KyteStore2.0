@@ -79,7 +79,11 @@ void ReadQueue::Enqueue(Job&& job, DirectoryRef parent, uint64_t bytes) {
   } else {
     job.parent = std::get<DirectoryHandle>(parent);
   }
-  if (shards_ > 1) job.key = SchedulingKey(job, parent);
+  // Even on one shard, label synchronous handle reads so that the last
+  // worker stays free for unrelated work. Pending callers then share
+  // the next range RPC instead of splitting the same burst across workers.
+  if (shards_ > 1 || (job.kind == Kind::Handle && std::holds_alternative<Waiter*>(job.completion)))
+    job.key = SchedulingKey(job, parent);
   if (!queue_.Push(std::move(job))) {
     ++rejected_;
     job.Finish(Error(KYTESTORE_BUSY));
@@ -91,11 +95,24 @@ ReadResult ReadQueue::WaitPoint(DirectoryRef parent, std::string_view name, uint
                                 bool whole) {
   if (!ValidName(name) || offset > INT64_MAX) return {Error(KYTESTORE_INVALID_ARGUMENT), {}};
   if (length > kMaxRangeBytes) return {Error(KYTESTORE_REQUEST_TOO_LARGE), {}};
-  Waiter caller;
   Job job(whole ? Kind::File : Kind::Range);
   job.point = {std::string(name), offset, length};
+  return Wait(std::move(job), parent, name.size());
+}
+
+ReadResult ReadQueue::WaitHandle(OpenToken handle, uint64_t offset, uint32_t length) {
+  if (!ValidHandle(handle, shards_) || offset > INT64_MAX) return {Error(KYTESTORE_INVALID_ARGUMENT), {}};
+  if (length > kMaxRangeBytes) return {Error(KYTESTORE_REQUEST_TOO_LARGE), {}};
+  Job job(Kind::Handle);
+  job.handle = handle;
+  job.point = {{}, offset, length};
+  return Wait(std::move(job), DirectoryHandle{}, 0);
+}
+
+ReadResult ReadQueue::Wait(Job&& job, DirectoryRef parent, uint64_t bytes) {
+  Waiter caller;
   job.completion = &caller;
-  Enqueue(std::move(job), parent, name.size());
+  Enqueue(std::move(job), parent, bytes);
   std::unique_lock lock(caller.mutex);
   caller.wake.wait(lock, [&] { return caller.row.has_value(); });
   return std::move(*caller.row);

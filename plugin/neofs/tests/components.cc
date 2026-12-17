@@ -55,6 +55,13 @@ static void WritePlans() {
   VERIFY(plan.Order() && plan.End() == 24 && plan.Slices().front().offset == 0);
   VERIFY(plan.Slices().back().offset == 16 && plan.Slices().back().bytes.data() == b.data());
   VERIFY(plan.Add(4, b, offset) && !plan.Order());
+  WritePlan repeated(0, 4);
+  VERIFY(repeated.Add(4, a, offset) && repeated.Add(0, a, offset));
+  VERIFY(repeated.Add(4, std::string_view(b).substr(0, 4), offset));
+  VERIFY(repeated.Order() && repeated.Slices().size() == 2 && repeated.End() == 8);
+  VERIFY(repeated.Slices().back().bytes.data() == b.data());
+  WritePlan append(0, 4);
+  VERIFY(append.Add(std::nullopt, a, offset) && append.Add(0, a, offset) && !append.Order());
   WritePlan invalid(3, 4);
   VERIFY(!invalid.Add(std::nullopt, a, offset) && !invalid.Add(0, "", offset));
   VERIFY(!invalid.Add(0, "a", offset) && !invalid.Add(1, a, offset));

@@ -45,7 +45,9 @@ class BatchQueue {
     if (!limit_ || stopping_ || !slots_ || item.weight > bytes_) return false;
     // An unkeyed burst already has a wakeup outstanding. Let a single
     // consumer gather the prefix. A different key can always wake a helper.
-    const bool wake = item.key || pending_.empty();
+    // A caller behind its own active shard cannot use the final lane.
+    // Completion already signals the pending jobs when that lane opens.
+    const bool wake = item.key ? Runnable(item) : pending_.empty();
     if (wake && workers_.size() < limit_ && active_.size() + pending_.size() >= workers_.size()) {
       try {
         workers_.emplace_back(&BatchQueue::Work, this);
@@ -96,12 +98,14 @@ class BatchQueue {
   }
 
  private:
+  bool Runnable(const T& item) const {
+    if (active_.size() >= in_flight_) return false;
+    return !item.key || active_.size() + 1 < in_flight_ || in_flight_ < 2 ||
+           !std::all_of(active_.begin(), active_.end(), [&](auto key) { return key == item.key; });
+  }
   Iterator Next() const {
     if (active_.size() >= in_flight_) return pending_.end();
-    if (active_.size() + 1 < in_flight_ || in_flight_ < 2) return pending_.begin();
-    return std::find_if(pending_.begin(), pending_.end(), [&](const T& item) {
-      return !item.key || !std::all_of(active_.begin(), active_.end(), [&](auto key) { return key == item.key; });
-    });
+    return std::find_if(pending_.begin(), pending_.end(), [&](const T& item) { return Runnable(item); });
   }
   void Work() {
     for (;;) {

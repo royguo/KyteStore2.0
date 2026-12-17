@@ -7,13 +7,14 @@
 #include <vector>
 
 namespace neofs::components {
-// Assign append offsets in submission order. Only disjoint, full-block
-// writes can be emitted in a different physical order without a read.
+// Assign append offsets in submission order. Collapse identical positioned
+// ranges inside one commit window before scheduling disjoint full blocks.
 class WritePlan {
  public:
   struct Slice {
     uint64_t offset;         // Logical byte position fixed before sorting.
     std::string_view bytes;  // Borrowed until the caller stages this group.
+    size_t order;            // One-based submission order for positioned IO. Zero preserves an append receipt.
   };
 
   WritePlan(uint64_t size, uint32_t block_bytes) : end_(size), block_(block_bytes) {}
@@ -23,16 +24,31 @@ class WritePlan {
     if (!block_ || bytes.empty() || start % block_ || bytes.size() % block_ || start > INT64_MAX ||
         bytes.size() > INT64_MAX - start)
       return false;
-    slices_.push_back({start, bytes});
+    slices_.push_back({start, bytes, offset ? slices_.size() + 1 : 0});
     assigned = start;
     end_ = std::max(end_, start + bytes.size());
     return true;
   }
 
   bool Order() {
-    std::sort(slices_.begin(), slices_.end(), [](const Slice& a, const Slice& b) { return a.offset < b.offset; });
-    for (size_t i = 1; i < slices_.size(); ++i)
-      if (slices_[i].offset < slices_[i - 1].offset + slices_[i - 1].bytes.size()) return false;
+    std::sort(slices_.begin(), slices_.end(), [](const Slice& a, const Slice& b) {
+      if (a.offset != b.offset) return a.offset < b.offset;
+      return a.order < b.order;
+    });
+    size_t kept = 0;
+    for (const auto& next : slices_) {
+      if (kept) {
+        auto& last = slices_[kept - 1];
+        if (last.offset == next.offset && last.order && next.order && last.bytes.size() == next.bytes.size()) {
+          // No reader, append or lease operation can observe the superseded bytes.
+          last = next;
+          continue;
+        }
+        if (next.offset < last.offset + last.bytes.size()) return false;
+      }
+      slices_[kept++] = next;
+    }
+    slices_.resize(kept);
     return true;
   }
 

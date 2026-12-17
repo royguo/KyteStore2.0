@@ -24,6 +24,7 @@ class ReadQueue {
   std::future<ReadResult> Point(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
                                 bool whole);
   ReadResult WaitPoint(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length, bool whole);
+  ReadResult WaitHandle(OpenToken handle, uint64_t offset, uint32_t length);
   std::future<ReadResult> Handle(OpenToken handle, uint64_t offset, uint32_t length);
   std::future<ReadBatchResult> Files(DirectoryRef parent, const std::vector<std::string>& names, ReadOrder order);
   std::future<ReadBatchResult> Ranges(DirectoryRef parent, const std::vector<RangeInput>& ranges);
@@ -68,6 +69,7 @@ class ReadQueue {
     void Finish(Status status, std::string data = {}, std::vector<BatchResult> rows = {});
   };
   using Queue = components::BatchQueue<Job>;
+  ReadResult Wait(Job&& job, DirectoryRef parent, uint64_t bytes);
   void Enqueue(Job&& job, DirectoryRef parent, uint64_t bytes);
   template <typename Result>
   std::future<Result> Submit(Job&& job, DirectoryRef parent, uint64_t bytes);

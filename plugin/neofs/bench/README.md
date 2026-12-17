@@ -33,6 +33,8 @@ The [API workload](api.cc) uses 4 KiB files by default. Use `--bytes 1024` for i
 
 * `Open` measures sequential SDK startup once per process. Use `mean_us` for that row. `GetClientStats`, `GetFilesystemInfo`, `GetDirectoryShards`, `ShardFor`, `DirectoryHash` and `IsStriped` run locally. For these small calls the clock, validation and scheduling cost can dominate. The runner does not change process limits.
 * `Read` requests one byte past EOF and checks the short result. `Tell` checks the resulting position and `Seek` rewinds to zero, both locally. `Write` overwrites the file through the sequential cursor. `FStat`, `FSync` and `FDataSync` each check the leased inode through a single owner request. Check `peer_rpcs`, `appends` and `syncs` separately to distinguish an owner barrier from a storage publication.
+* `ReadV`, `WriteV`, `PReadV` and `PWriteV` split a file buffer into two slices. `MultiPWrite` writes the second half first, then the first half in the same call. `CopyFileRange` copies to the adjacent range within the same file.
+* `StatFS` queries namespace usage once. `Exists`, `MkdirAll` and `Remove` operate on normalized paths. `OpenDir.stream` opens a walk. `ReadDir` fetches the first page and consumes one entry. `RewindDir` and `CloseDir` act locally.
 * `Stat.path` includes parent resolution. `Stat` and `Stat.miss` use a previously opened directory handle. `OpenDir` measures opening that directory. `StatMany` uses hash ordering for groups spanning more than one request. Compare `peer_rpcs` per operation for path and handle phases.
 * `.path`, `.name` and `.handle` select an absolute path, an open directory plus a name and an open file respectively for positioned IO, truncate and append. `PWrite.partial` changes one byte. `PWrite.128KiB` writes 32 full blocks. `PWrite.unaligned` preserves the first and last byte of that region. The `bytes` column is the initial file size.
 * `ListFiles` and `ListShard` each time one full page with a previously checked cursor. The regular workload separately measures complete walks. The `entries_per_call` field carries the page or batch width.
@@ -76,6 +78,19 @@ Run the following from the plugin root. The SDK and NM must be installed from th
 * With `--range-batch 1` each logical read is a `PRead`. Larger values use `MultiPRead`, with up to four sequential ranges or the requested number of random ranges per call. The same offsets and file identities are checked in both modes. `--reopen-cache-pages 0` disables the owner cache during verification.
 * Compare `mib_s`, `create_rpcs`, `read_rpcs`, `page_reads`, `content_ranges` and the MS and CS counters. `operations` and latency describe worker tasks. A task can contain multiple files or ranges. Compare 4 KiB throughput by dividing the total verified bytes by 4096 and elapsed seconds.
 * The run fails on any unexpected status or byte difference. The crash and recovery workload is separate. Use `./test-chaos.sh --stream-rounds 24 --interrupt-ingest` to check ambiguous writes.
+
+## Checked random overwrites and reads
+
+Run the same 4 KiB workload twice with different write group sizes. Choose new report paths for each run.
+
+```bash
+./bench.sh --streams random --shards 1 --threads 16 --files 2 --bytes 2097152 --passes 3 --batch 1 --cache-pages 512 --reopen-cache-pages 128 --report random-single.jsonl
+./bench.sh --streams random --shards 1 --threads 16 --files 2 --bytes 2097152 --passes 3 --batch 64 --cache-pages 512 --reopen-cache-pages 128 --report random-batch.jsonl
+```
+
+The client ingests generated files and opens them once. It checks every block in shuffled order before the first write, after each overwrite pass and after restarting the owners and SDK. Each pass overwrites every block exactly once with bytes derived from the pass, file and offset. Size each run so the open handles remain within their 60 s leases. Use 1–256 files, sizes divisible by 4 KiB, at most 16 GiB total and `--range-batch 1`.
+
+With `--batch 1` each block uses one `PWrite`. Values from 2 to 64 group the shuffled offsets per file for `MultiPWrite`. Reads use individual `PRead` calls. Set `--read-rpc-items 1` to disable automatic grouping and isolate owner cache effects. Compare `blocks_s` for throughput. Latency percentiles and `ops_s` describe SDK calls, so a batch latency covers all blocks in that call. Compare `peer_rpcs`, owner `read_calls`, `content_hits`, `syncs` and `data_syncs` per pass. The `reopen-random-4k` phase uses a fresh NeoFS cache. The underlying storage can still have cached data.
 
 ## Shuffled read windows
 

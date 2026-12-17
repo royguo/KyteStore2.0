@@ -10,6 +10,9 @@ static constexpr uint32_t kWire = 0x144f454e;  // NEO, version 20.
 // Only the direct range request changes. Ordinary requests and the ordered
 // range reply keep their existing layout. Never infer a lease from key length.
 static constexpr uint32_t kHandleRangeWire = 0x154f454e;  // NEO, version 21.
+// A single lease and one status cover all offsets. An older owner cannot
+// mistake this frame for a positioned write with an empty payload.
+static constexpr uint32_t kHandleWriteWire = 0x164f454e;  // NEO, version 22.
 bool ValidName(std::string_view name) {
   return !name.empty() && name.size() <= kNameLimit && name != "." && name != ".." && name.find('/') == name.npos &&
          name.find('\0') == name.npos;
@@ -84,6 +87,26 @@ static Status ValidateRanges(const Request& r, uint16_t shard, uint16_t count) {
   }
   return {};
 }
+std::string WriteOffset(uint64_t offset) {
+  Encoder e;
+  e.U64(offset);
+  return std::move(e.bytes);
+}
+uint64_t WriteOffset(const BatchItem& item) { return Decoder(item.name).U64(); }
+static Status ValidateWrites(const Request& r, uint16_t shard, uint16_t count) {
+  if (!r.direct || !ValidHandle({r.parent, r.token}, count) || static_cast<uint16_t>(r.parent) != shard ||
+      r.name != "_" || r.limit || r.destination || r.stripe_count || !r.Bytes().empty() || r.batch.size() > kMaxBatch)
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  size_t total = 0;
+  for (const auto& item : r.batch) {
+    const auto size = item.Bytes().size();
+    if (size > kMaxRangeBytes - total) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+    if (!size || item.name.size() != sizeof(uint64_t) || WriteOffset(item) > INT64_MAX - size)
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    total += size;
+  }
+  return {};
+}
 Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::Move)
     return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -103,6 +126,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return {};
   }
   if (r.input_size) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.WriteBatch()) return ValidateWrites(r, shard, count);
   if (r.token && (!r.direct || !r.batch.empty() ||
                   (!RangeIO(r.op) && r.op != Op::Lookup && r.op != Op::RenewFile && r.op != Op::CloseFile)))
     return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -184,7 +208,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
 }
 static void EncodePrefix(Encoder& e, const Request& r) {
-  e.U32(r.handle_ranges ? kHandleRangeWire : kWire);
+  e.U32(r.WriteBatch() ? kHandleWriteWire : r.handle_ranges ? kHandleRangeWire : kWire);
   e.U8(static_cast<uint8_t>(r.op) | (r.direct ? 0x80 : 0));
   e.U64(r.parent);
   if (r.direct || r.op == Op::Ingest) e.U64(r.token);
@@ -211,6 +235,11 @@ void EndUpload(Encoder& e) {
 }
 std::string EncodeRequest(const Request& r) {
   Encoder e;
+  if (r.op == Op::PWrite || r.op == Op::Append) {
+    size_t bytes = kCreateHeaderBytes + (r.direct ? sizeof(r.token) : 0) + r.name.size() + r.Bytes().size();
+    for (const auto& item : r.batch) bytes += 8 + item.name.size() + item.Bytes().size();
+    e.bytes.reserve(bytes);
+  }
   EncodeHeader(e, r, r.batch.size());
   for (const auto& item : r.batch) {
     e.String(item.name);
@@ -236,7 +265,8 @@ static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) 
   Decoder d(bytes);
   auto wire = d.U32();
   r.handle_ranges = wire == kHandleRangeWire;
-  if (!r.handle_ranges && wire != kWire) return false;
+  const bool writes = wire == kHandleWriteWire;
+  if (!r.handle_ranges && !writes && wire != kWire) return false;
   auto tag = d.U8();
   r.direct = tag & 0x80;
   r.op = static_cast<Op>(tag & 0x7f);
@@ -257,13 +287,13 @@ static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) 
   }
   r.limit = d.U32();
   auto count = d.U16();
-  if (count > BatchLimit(r.op)) return false;
+  if (count > BatchLimit(r.op) || writes != (r.op == Op::PWrite && count != 0) || (writes && !r.direct)) return false;
   r.batch.clear();
   r.batch.reserve(count);
   for (uint16_t i = 0; i < count; ++i) {
     std::string name(d.String(kNameLimit));
-    auto data = d.String(r.op == Op::Create ? kMaxRpcMergeFileSizeUpperLimit : kMaxFileBytes);
-    if (borrow_writes && r.op == Op::Create)
+    auto data = d.String(writes ? kMaxRangeBytes : r.op == Op::Create ? kMaxRpcMergeFileSizeUpperLimit : kMaxFileBytes);
+    if (borrow_writes && (writes || r.op == Op::Create))
       r.batch.push_back(BatchItem::Borrow(std::move(name), data));
     else
       r.batch.emplace_back(std::move(name), std::string(data));

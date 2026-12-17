@@ -63,11 +63,21 @@ Status Files::PlanRead(Inode id, const File& f, uint64_t offset, size_t n, std::
     out = f.small.substr(offset, n);
     return {};
   }
-  if (!offset && n <= kMaxFileBytes && n == f.first.length) {
-    reads.push_back({f.first.At(0), &out});
+  const auto first = offset / kMaxFileBytes, last = (offset + n - 1) / kMaxFileBytes;
+  // A complete record replaces the entire result, even at a nonzero
+  // offset in a fragmented file. Only holes and partial records need padding.
+  if (first == last && offset % kMaxFileBytes == 0) {
+    Payload p;
+    auto s = Block(id, f, first, p);
+    if (!s.ok()) return s;
+    if (p.length == n) {
+      reads.push_back({p, &out});
+    } else {
+      out.assign(n, 0);
+      if (p.length) reads.push_back({p, &out, 0, 0, static_cast<uint32_t>(std::min<size_t>(n, p.length))});
+    }
     return {};
   }
-  const auto first = offset / kMaxFileBytes, last = (offset + n - 1) / kMaxFileBytes;
   out.assign(n, 0);
   // Large reads are typically a scan. Existing cache hits are still reusable,
   // but a scan cannot replace the entire probationary queue on every call.

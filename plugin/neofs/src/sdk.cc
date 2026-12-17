@@ -14,14 +14,18 @@ class Sdk::Impl {
   FilesystemInfo info;      // Immutable identity, published only after a successful Open.
 
   std::atomic<unsigned> readers{0};          // Concurrent synchronous point readers on this instance.
+  bool batch_handles = false;                // Respect explicit single-item or single-slot read configurations.
   std::unique_ptr<client::ReadQueue> reads;  // Destroy and drain before releasing the peer or format.
 
   Status Open(const Options& options) {
     auto s = ops.Open(options);
     if (s.ok()) s = ops.GetFilesystemInfo(info);
-    if (s.ok())
-      reads = std::make_unique<client::ReadQueue>(ops, ops.GetClientStats(), info.shard_count,
+    if (s.ok()) {
+      const auto limits = ops.GetClientStats();
+      batch_handles = limits.settings.max_reads_per_rpc > 1 && limits.settings.async_read_depth > 1;
+      reads = std::make_unique<client::ReadQueue>(ops, limits, info.shard_count,
                                                   [this](DirectoryRef ref, Inode& id) { return Resolve(ref, id); });
+    }
     return s;
   }
   enum class Use { Metadata, Read, Write };
@@ -57,22 +61,38 @@ class Sdk::Impl {
     return s.ok() ? apply(id) : s;
   }
 
-  // Avoid a thread hop for an isolated synchronous caller. Overlapping calls can share
-  // one path walk and one read per owner with other waiting sync and async readers.
-  Status Point(DirectoryRef ref, std::string_view name, uint64_t offset, uint32_t length, bool whole,
-               std::string& out) {
+  // The first caller goes straight to the owner. Overlapping reads can
+  // reuse the existing async queue with no new timer or worker pool.
+  Status Concurrent(std::string& out, auto direct, auto queued) {
     if (!reads) return Error(KYTESTORE_CLOSED);
     struct Release {
       std::atomic<unsigned>& count;  // Counts this reader until its result is returned.
       ~Release() { count.fetch_sub(1, std::memory_order_relaxed); }
     } release{readers};
-    if (!readers.fetch_add(1, std::memory_order_relaxed))
-      return At(ref, [&](Inode id) {
-        return whole ? ops.ReadFile(id, name, out) : ops.PRead(id, name, offset, length, out);
-      });
-    auto result = reads->WaitPoint(ref, name, offset, length, whole);
+    if (!readers.fetch_add(1, std::memory_order_relaxed)) return direct();
+    auto result = queued();
     if (result.status.ok()) out = std::move(result.data);
     return std::move(result.status);
+  }
+
+  Status Point(DirectoryRef ref, std::string_view name, uint64_t offset, uint32_t length, bool whole,
+               std::string& out) {
+    return Concurrent(
+        out,
+        [&] {
+          return At(ref, [&](Inode id) {
+            return whole ? ops.ReadFile(id, name, out) : ops.PRead(id, name, offset, length, out);
+          });
+        },
+        [&] { return reads->WaitPoint(ref, name, offset, length, whole); });
+  }
+
+  Status ReadAt(OpenToken key, uint64_t offset, uint32_t length, std::string& out) {
+    auto direct = [&] { return ops.PRead(key, offset, length, out); };
+    // Keep large reads off the shared queue. One buffered response may
+    // otherwise fill an entire small-file window.
+    if (!batch_handles || length > kMaxFileBytes) return direct();
+    return Concurrent(out, direct, [&] { return reads->WaitHandle(key, offset, length); });
   }
 
   Status Parents(DirectoryRef from, DirectoryRef to, auto apply) const {
@@ -103,6 +123,90 @@ Status Sdk::OpenDir(std::string_view path, DirectoryHandle& out) const {
   out.filesystem_ = impl_->info.filesystem_id;
   out.directory_ = id;
   return {};
+}
+
+Status Sdk::StatFS(FilesystemUsage& out) const { return impl_->ops.StatFS(out); }
+Status Sdk::OpenDir(std::string_view path, DirectoryStream& out, uint32_t page_size) const {
+  if (!page_size || page_size > kMaxList) return Error(KYTESTORE_INVALID_ARGUMENT);
+  auto s = OpenDir(path, out.directory_);
+  if (!s.ok()) return s;
+  out.limit_ = page_size;
+  out.offset_ = 0;
+  out.page_ = {};
+  out.end_ = false;
+  return {};
+}
+Status Sdk::ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry) const {
+  if (!stream.limit_) return Error(KYTESTORE_CLOSED);
+  return impl_->At(stream.directory_, [&](Inode id) -> Status {
+    if (stream.offset_ == stream.page_.entries.size() && !stream.end_) {
+      // Walk publishes its page only after every contributing owner replies.
+      // A failed fetch leaves even a cross-shard cursor retryable.
+      auto s = impl_->ops.ListFiles(id, stream.page_.next, stream.limit_, stream.page_);
+      if (!s.ok()) return s;
+      stream.offset_ = 0;
+      stream.end_ = stream.page_.next.empty();
+    }
+    if (stream.offset_ < stream.page_.entries.size())
+      entry = std::move(stream.page_.entries[stream.offset_++]);
+    else
+      entry.reset();
+    return {};
+  });
+}
+Status Sdk::RewindDir(DirectoryStream& stream) const {
+  if (!stream.limit_) return Error(KYTESTORE_CLOSED);
+  return impl_->At(stream.directory_, [&](Inode) {
+    stream.page_ = {};
+    stream.offset_ = 0;
+    stream.end_ = false;
+    return Status{};
+  });
+}
+Status Sdk::CloseDir(DirectoryStream& stream) const {
+  auto s = RewindDir(stream);
+  if (s.ok()) {
+    stream.limit_ = 0;
+    stream.directory_ = {};
+  }
+  return s;
+}
+Status Sdk::Exists(std::string_view path, bool& found) const {
+  FileInfo file;
+  auto s = Stat(path, file);
+  if (!s.ok() && s.code != KYTESTORE_NOT_FOUND) return s;
+  found = s.ok();
+  return {};
+}
+Status Sdk::MkdirAll(std::string_view path, DirectoryOptions options) const {
+  if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+  if (!client::ValidPath(path) || !options.stripe_count || options.stripe_count > impl_->info.shard_count)
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  Inode parent = kRoot;
+  while (path.size() > 1) {
+    auto name = client::NextName(path);
+    FileInfo item;
+    auto s = impl_->ops.Lookup(parent, name, item);
+    if (s.code == KYTESTORE_NOT_FOUND) {
+      s = impl_->ops.Mkdir(parent, name, item, path.empty() ? options : DirectoryOptions{});
+      // The winner may have created a file. Verify its type and use its actual inode.
+      if (s.code == KYTESTORE_ALREADY_EXISTS) s = impl_->ops.Lookup(parent, name, item);
+    }
+    if (!s.ok()) return s;
+    if (!item.directory) return Error(KYTESTORE_ALREADY_EXISTS);
+    parent = item.inode;
+  }
+  return {};
+}
+Status Sdk::Remove(std::string_view path) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->At(leaf.parent, [&](Inode parent) {
+    // Optimize regular files. Only a definitive type rejection can fall
+    // through to a second operation, which checks emptiness on the owner.
+    auto s = impl_->ops.Unlink(parent, leaf.name);
+    return s.code == KYTESTORE_INVALID_ARGUMENT ? impl_->ops.Rmdir(parent, leaf.name) : s;
+  });
 }
 
 Status Sdk::Stat(std::string_view path, FileInfo& out) const {
@@ -255,6 +359,30 @@ Status Sdk::Seek(const FileHandle& h, int64_t displacement, SeekWhence whence, u
   return s.ok() ? h.state_->Seek(impl_->ops, displacement, whence, position) : s;
 }
 Status Sdk::Tell(const FileHandle& h, uint64_t& position) const { return Seek(h, 0, SeekWhence::kCurrent, position); }
+Status Sdk::CopyFileRange(const FileHandle& source, uint64_t from, const FileHandle& target, uint64_t to,
+                          uint64_t count, uint64_t& copied) const {
+  copied = 0;
+  auto s = impl_->Check(source, Impl::Use::Read);
+  if (s.ok()) s = impl_->Check(target, Impl::Use::Write);
+  if (!s.ok()) return s;
+  if (target.state_->append || from > INT64_MAX || to > INT64_MAX || count > INT64_MAX - std::max(from, to) ||
+      (source.inode == target.inode && count > std::max(from, to) - std::min(from, to)))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  // Each successful destination write is visible independently. Never retry
+  // or count a write whose acknowledgement was lost.
+  std::string data;
+  while (copied < count) {
+    const auto n = std::min<uint64_t>(count - copied, kMaxRangeBytes);
+    s = PRead(source, from + copied, n, data);
+    if (!s.ok() || data.empty()) break;
+    s = PWrite(target, to + copied, data);
+    if (!s.ok()) break;
+    copied += data.size();
+    if (data.size() < n) break;
+  }
+  return s;
+}
+
 Status Sdk::PRead(std::string_view path, uint64_t offset, uint32_t length, std::string& out) const {
   client::Leaf leaf;
   if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -266,7 +394,7 @@ Status Sdk::PRead(DirectoryRef parent, std::string_view name, uint64_t offset, u
 }
 Status Sdk::PRead(const FileHandle& h, uint64_t offset, uint32_t length, std::string& out) const {
   auto s = impl_->Check(h, Impl::Use::Read);
-  return s.ok() ? impl_->ops.PRead(h.state_->key, offset, length, out) : s;
+  return s.ok() ? impl_->ReadAt(h.state_->key, offset, length, out) : s;
 }
 std::future<ReadResult> Sdk::PReadAsync(std::string_view path, uint64_t offset, uint32_t length) const {
   client::Leaf leaf;
@@ -293,6 +421,10 @@ Status Sdk::PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, 
 Status Sdk::PWrite(const FileHandle& h, uint64_t offset, std::string_view data) const {
   auto s = impl_->Check(h, Impl::Use::Write);
   return s.ok() ? impl_->ops.PWrite(h.state_->key, offset, data) : s;
+}
+Status Sdk::MultiPWrite(const FileHandle& h, std::span<const WriteRange> ranges) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? impl_->ops.MultiPWrite(h.state_->key, ranges) : s;
 }
 Status Sdk::Append(std::string_view path, std::string_view data, uint64_t& offset) const {
   client::Leaf leaf;

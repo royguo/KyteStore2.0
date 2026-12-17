@@ -8,6 +8,55 @@
 
 namespace neofs::test {
 namespace {
+void WriteContract() {
+  Request r{Op::PWrite, 65536, "_"};
+  r.direct = true;
+  r.token = 11;
+  for (unsigned i = 0; i < kMaxBatch; ++i)
+    r.batch.emplace_back(WriteOffset(i * kMaxFileBytes), std::string(kMaxFileBytes, static_cast<char>(i)));
+  OK(Validate(r, 0, 2));
+  Job first, second, partial, barrier;
+  first.request = second.request = partial.request = r;
+  second.request.parent += 65536;
+  partial.request.batch.front().name = WriteOffset(1);
+  barrier.request = {Op::PRead, kRoot, "barrier"};
+  GroupPolicy policy(0, 2 * kMaxBatch);
+  CHECK(policy.Count({&first, &second, &first}) == 2);
+  CHECK(policy.Count({&first, &partial}) == 1);
+  CHECK(policy.Count({&partial, &first}) == 1);
+  CHECK(policy.Count({&first, &barrier, &second}) == 1);
+  CHECK(GroupPolicy(0, 2 * kMaxBatch, kMaxRangeBytes).Count({&first, &second}) == 1);
+  auto wire = EncodeRequest(r);
+  Request decoded;
+  CHECK(DecodePeerRequest(wire, decoded) && decoded.WriteBatch());
+  OK(Validate(decoded, 0, 2));
+  CHECK(decoded.batch.front().data.empty() && decoded.batch.back().Bytes() == r.batch.back().Bytes());
+  CHECK(EncodeRequest(decoded) == wire);
+  auto wrong_version = wire;
+  wrong_version[3] = EncodeRequest({Op::PWrite})[3];
+  CHECK(!DecodePeerRequest(wrong_version, decoded));
+  CHECK(!DecodePeerRequest(std::string_view(wire).substr(0, wire.size() - 1), decoded));
+  CHECK(Validate(r, 1, 2).code == KYTESTORE_INVALID_ARGUMENT);
+  auto reject = [](const Request& bad) { CHECK(Validate(bad, 0, 2).code == KYTESTORE_INVALID_ARGUMENT); };
+  auto bad = r;
+  bad.token = 0;
+  reject(bad);
+  bad = r;
+  bad.direct = false;
+  reject(bad);
+  bad = r;
+  bad.batch.emplace_back(WriteOffset(0), "x");
+  reject(bad);
+  r.batch.back().data += "x";
+  CHECK(Validate(r, 0, 2).code == KYTESTORE_REQUEST_TOO_LARGE);
+  r.batch.back().data.clear();
+  reject(r);
+  r.batch.back() = {WriteOffset(INT64_MAX), "x"};
+  reject(r);
+  r.batch.back().name.pop_back();
+  reject(r);
+}
+
 void RangeContract() {
   size_t bytes = 0;
   std::vector<RangeInput> input;
@@ -212,6 +261,50 @@ void QueuedRanges() {
   Reply reply;
   CHECK(!fs.ReadGroup(pair, reply).ok() && reply.results.empty());
 }
+// The first token for an inode may be stale. A live token must never
+// authorize a different open or a redirection after unlink.
+void SharedImage() {
+  Memory disk;
+  FileSystem fs({}, disk);
+  OK(fs.Open());
+  auto run = [&](Request r) {
+    Reply reply;
+    fs.Attach(r);
+    OK(fs.Apply(r, reply));
+    if (Mutates(r.op)) OK(fs.Commit(1));
+    return reply;
+  };
+  run({Op::Create, kRoot, "f", 0, "shared"});
+  OpenToken a, b;
+  CHECK(DecodeHandle(run({Op::OpenFile, kRoot, "f"}).data, a));
+  CHECK(DecodeHandle(run({Op::OpenFile, kRoot, "f"}).data, b));
+  CHECK(a.inode == b.inode && a.token != b.token);
+  Request close{Op::CloseFile, a.inode, "_"};
+  close.direct = true;
+  close.token = a.token;
+  run(close);
+  run({Op::Unlink, kRoot, "f"});
+  Request group{Op::ReadRanges, kRoot};
+  group.direct = group.handle_ranges = true;
+  for (auto handle : {a, b, a, b}) group.batch.emplace_back(EncodeHandle(handle), RangeSpec(1, 3));
+  auto reply = run(group);
+  CHECK(reply.results.size() == 4);
+  for (auto i : {0, 2}) {
+    CHECK(reply.results[i].status.code == KYTESTORE_CLOSED && reply.results[i].data.empty());
+    OK(reply.results[i + 1].status);
+    CHECK(reply.results[i + 1].data == "har");
+  }
+  Request valid{Op::PRead, b.inode, "_", 1, "", 3};
+  valid.direct = true;
+  valid.token = b.token;
+  auto redirect = valid;
+  redirect.token = 0;
+  const Request* pair[]{&valid, &redirect};
+  Reply out;
+  OK(fs.ReadGroup(pair, out));
+  CHECK(out.results[0].data == "har" && out.results[1].status.code == KYTESTORE_NOT_FOUND);
+}
+
 void GatherRanges(bool cold) {
   Memory disk;
   Config config;
@@ -283,9 +376,11 @@ void GatherRanges(bool cold) {
 }  // namespace
 }  // namespace neofs::test
 int main() {
+  neofs::test::WriteContract();
   neofs::test::RangeContract();
   neofs::test::HandleContract();
   neofs::test::QueuedRanges();
+  neofs::test::SharedImage();
   neofs::test::GatherRanges(false);
   neofs::test::GatherRanges(true);
 }

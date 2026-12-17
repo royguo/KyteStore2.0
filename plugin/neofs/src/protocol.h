@@ -85,7 +85,7 @@ struct BatchItem {
   }
   std::string_view Bytes() const { return frame_.data() ? frame_ : std::string_view(data); }
   std::string name;  // Owned component or encoded lookup key.
-  std::string data;  // Owned input for ordinary calls, empty for borrowed creates.
+  std::string data;  // Empty when an accepted create or write borrows its input.
  private:
   std::string_view frame_;  // Only valid until Service::Handle returns.
 };
@@ -103,7 +103,8 @@ struct Request {
   bool direct = false;             // Address the inode owner for a handle or a moved file.
   bool handle_ranges = false;      // Direct ReadRanges with one encoded OpenToken per row, never a name lookup.
   uint64_t input_size = 0;         // Ingest only. Total bytes promised across all chunks.
-  std::string_view frame{};        // Borrowed Ingest, Append or PWrite payload, valid until Submit returns.
+  bool WriteBatch() const { return op == Op::PWrite && !batch.empty(); }
+  std::string_view frame{};  // Borrowed Ingest, Append or PWrite payload, valid until Submit returns.
   std::string_view Bytes() const { return frame.data() ? frame : std::string_view(data); }
 };
 struct Reply {
@@ -137,6 +138,8 @@ inline bool ValidHandle(OpenToken handle, uint16_t shards) {
 }
 std::string EncodeHandle(OpenToken handle);
 bool DecodeHandle(std::string_view bytes, OpenToken& handle);
+std::string WriteOffset(uint64_t offset);
+uint64_t WriteOffset(const BatchItem& item);  // After Validate has checked the encoded key.
 std::string RangeSpec(uint64_t offset, uint32_t length);
 bool DecodeRangeSpec(std::string_view bytes, uint64_t& offset, uint32_t& length);
 std::string EncodeStats(const Stats& stats);

@@ -220,6 +220,55 @@ static void AllocationFailure() {
   CHECK(Execute(fs, {Op::PRead, kRoot, "b", 0, "", kMaxRangeBytes}).data == std::string(kMaxRangeBytes, 'y'));
 }
 
+// A single publication can cover multiple disjoint runs, a hole and an
+// exact overwrite. Check retained data by physical IO counts and by replay.
+static void RepeatedRanges() {
+  for (auto pages : {0u, 64u}) {
+    Memory disk;
+    Config c;
+    c.verify_on_open = true;
+    c.cache_pages = pages;
+    const std::string hot(kBlock, 'a'), second(kBlock, 'b'), last(kBlock, 'c'), cold(kBlock, 'd');
+    const auto read = [](FileSystem& fs, unsigned index) {
+      return Execute(fs, {Op::PRead, kRoot, "f", index * kBlock, {}, kBlock}).data;
+    };
+    {
+      FileSystem fs(c, disk);
+      OK(fs.Open());
+      Execute(fs, {Op::Create, kRoot, "f"});
+      Execute(fs, {Op::PWrite, kRoot, "f", 0, hot + hot + hot});
+      CHECK(read(fs, 0) == hot && read(fs, 2) == hot);
+      const auto before = fs.Counters();
+      Job a, b, x, y;
+      a.request = {Op::PWrite, kRoot, "f", 2 * kBlock, second};
+      b.request = {Op::PWrite, kRoot, "f", 0, second};
+      x.request = {Op::PWrite, kRoot, "f", 4 * kBlock, cold};
+      y.request = {Op::PWrite, kRoot, "f", 2 * kBlock, last};
+      std::array<Job*, 4> group{&a, &b, &x, &y};
+      bool staged = false;
+      OK(TryQueuedWrites(fs, group, staged));
+      CHECK(staged);
+      OK(fs.Commit(group.size()));
+      CHECK(fs.Counters().data_bytes == before.data_bytes + 3 * kStride);
+      CHECK(fs.Counters().data_live_bytes == 4 * kStride);
+      CHECK(fs.Counters().content_ranges == before.content_ranges);
+      CHECK(read(fs, 0) == second && read(fs, 2) == last);
+      CHECK(fs.Counters().content_ranges == before.content_ranges + (pages ? 0 : 2));
+      CHECK(read(fs, 1) == hot && read(fs, 3) == std::string(kBlock, 0) && read(fs, 4) == cold);
+      // A rejected second group must never populate the cache with its proposed contents.
+      y.request.data = hot;
+      OK(TryQueuedWrites(fs, group, staged));
+      CHECK(staged);
+      disk.faults.append_error = Error(KYTESTORE_IO_ERROR);
+      CHECK(!fs.Commit(group.size()).ok());
+    }
+    FileSystem replay(c, disk);
+    OK(replay.Open());
+    CHECK(read(replay, 0) == second && read(replay, 2) == last && read(replay, 4) == cold);
+    CHECK(read(replay, 1) == hot && read(replay, 3) == std::string(kBlock, 0));
+  }
+}
+
 static void QueueBarriers() {
   Config c;
   Memory disk;
@@ -517,6 +566,7 @@ int main() {
   neofs::test::Arithmetic();
   neofs::test::QueuedWrites();
   neofs::test::QueueBarriers();
+  neofs::test::RepeatedRanges();
   neofs::test::AcrossCommits();
   neofs::test::AllocationFailure();
   neofs::test::BadCoverage(1);

@@ -57,8 +57,9 @@ class GroupPolicy {
     size_t items = 0, count = 0, requested = 0, payload = 0;
     const auto& first = queue.front()->request;
     const bool reads = first.op == Op::Read || first.op == Op::Lookup;
-    // Only queued batch creates on the same parent can use the larger publication window.
-    // Each RPC is still validated and staged separately above the ordinary batch limit.
+    // Batch creates and full-block MultiPWrite calls can share a larger
+    // publication window. Each write still stages separately in FIFO order.
+    bool aligned_writes = first.WriteBatch();
     bool creates = first.op == Op::Create && !first.batch.empty();
     bool homogeneous = first.op == Op::Create || first.op == Op::Write || first.op == Op::Unlink || IsRename(first.op);
     for (auto* job : queue) {
@@ -80,13 +81,23 @@ class GroupPolicy {
       // can exceed a lower operator-selected group target.
       if (Mutates(next.op)) {
         payload += next.Bytes().size();
-        for (auto& item : next.batch) payload += item.Bytes().size();
+        aligned_writes &= next.WriteBatch();
+        for (const auto& item : next.batch) {
+          payload += item.Bytes().size();
+          // Partial updates can require reading and rewriting two full
+          // blocks even for a two-byte payload. Keep their original cap.
+          if (aligned_writes && (item.Bytes().size() % kMaxFileBytes || item.name.size() != sizeof(uint64_t) ||
+                                 WriteOffset(item) % kMaxFileBytes))
+            aligned_writes = false;
+        }
         if (payload > commit_bytes_) break;
       }
       items += std::max<size_t>(1, job->request.batch.size());
       size_t limit = kMaxBatch;
       if (reads || first.op == Op::ReadRanges)
         limit = Directory::GroupLimit(first.op, read_group_items_);
+      else if (aligned_writes)
+        limit = commit_items_;
       else if (homogeneous)
         limit = creates ? commit_items_ : std::min<uint32_t>(commit_items_, 2 * kMaxBatch);
       if (items > limit) break;

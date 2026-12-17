@@ -133,6 +133,13 @@ struct FilesystemInfo {
   bool operator==(const FilesystemInfo&) const = default;
 };
 
+// Estimated usage of the dedicated Blob namespace, including metadata,
+// obsolete versions pending GC and open, unlinked files.
+struct FilesystemUsage {
+  uint64_t logical_bytes = 0;   // Retained Blob bytes before replication.
+  uint64_t physical_bytes = 0;  // Estimated allocated bytes including replicas and page rounding.
+};
+
 struct FileInfo {
   bool IsStriped() const;  // Whether this directory has a permanent distributed layout.
   std::string name;        // Final component, "/" for root, or empty for FStat on an open handle.
@@ -149,6 +156,10 @@ struct RangeInput {
   std::string name;     // Single filename relative to the batch directory.
   uint64_t offset = 0;  // Start in bytes from the beginning of the file.
   uint32_t length = 0;  // Requested bytes before EOF truncation.
+};
+struct WriteRange {
+  uint64_t offset = 0;    // Absolute byte offset in the open file.
+  std::string_view data;  // Nonempty borrowed bytes. Keep the buffer stable through MultiPWrite.
 };
 struct FileInput {
   std::string name;    // One component in the batch's parent directory.

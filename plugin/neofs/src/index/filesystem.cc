@@ -175,7 +175,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     case Op::PRead:
       return files.Read(id, file, r.destination, r.limit, out.data);
     case Op::PWrite:
-      s = files.Write(id, file, r.destination, r.Bytes());
+      s = r.WriteBatch() ? files.WriteMany(id, file, r.batch) : files.Write(id, file, r.destination, r.Bytes());
       break;
     case Op::Append: {
       Encoder e;
@@ -342,7 +342,7 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
   }
   auto valid = Validate(r, config_.shard, config_.options.shard_count);
   if (!valid.ok()) return valid;
-  if (r.direct && !r.batch.empty()) {
+  if (r.direct && !r.batch.empty() && !r.WriteBatch()) {
     for (auto& item : r.batch) {
       Decoder d(item.name);
       out.results.push_back({{}, Entry{"", d.U64(), false, 0}, {}});

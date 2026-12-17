@@ -4,11 +4,14 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
+#include <random>
 #include <thread>
 #include <tuple>
 
@@ -69,7 +72,7 @@ struct Workload {
   uint64_t size;                                // Bytes in each generated file.
   uint32_t rpc_merge_filesize_upper_limit = 0;  // Per-file RPC merge limit in bytes from the superblock.
   IngestOptions ingest;                         // Per-call packing bounds for creation.
-  unsigned batch;                               // Files per SDK call, before per-shard RPC splitting.
+  unsigned batch;                               // Files per ingest call or blocks per random write.
   unsigned passes;                              // Full sequential passes and random read repetitions.
 
   // Prepare local files outside the timed interval. Include lookup, open, reads
@@ -130,6 +133,7 @@ struct Workload {
       });
     for (auto& worker : workers) worker.join();
     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+    const auto peer_calls = sdk.GetClientStats().peer_rpcs - sends.peer_rpcs;
     auto after = Snapshot();
     Histogram latency;
     for (auto& worker : samples) {
@@ -138,10 +142,16 @@ struct Workload {
     }
     Require(latency.count == operations, "sample-count");
     auto data = DataFields(after, before);
+    data += ",\"peer_rpcs\":" + std::to_string(peer_calls);
     // Time spent in Meta Blob operations, cumulative across owners. Do not add
     // this to elapsed time, or attribute the data stream to the same timers.
     data += ",\"append_us\":" + std::to_string(after.append_us - before.append_us) +
             ",\"sync_us\":" + std::to_string(after.sync_us - before.sync_us);
+    if (std::string_view(phase).ends_with("random-4k")) {
+      data += ",\"read_rpc_items\":" + std::to_string(sends.settings.max_reads_per_rpc);
+      data += ",\"blocks\":" + std::to_string(bytes / kMaxFileBytes) +
+              ",\"blocks_s\":" + std::to_string((bytes / kMaxFileBytes) / elapsed);
+    }
     if (std::string_view(phase).starts_with("ingest-files")) {
       data +=
           ",\"files\":" + std::to_string(files) + ",\"files_s\":" + std::to_string(files / elapsed) +
@@ -231,6 +241,67 @@ struct Workload {
       }
     });
   }
+  // Each pass visits every block exactly once. All concurrent writers own
+  // disjoint offsets. Expected contents depend on the pass and block only,
+  // including during the independent cold verification after NM restart.
+  void Random(bool reopen) {
+    const uint64_t blocks = size / kMaxFileBytes;
+    Require(batch <= kMaxBatch && size % kMaxFileBytes == 0 && blocks * files <= (1u << 22) && files <= 256,
+            "random geometry");
+    if (!reopen) Ingest(false);
+    std::vector<FileHandle> handles(files);
+    for (unsigned i = 0; i < files; ++i) Check(sdk.OpenFile("/", Name(i), handles[i]), "open random");
+    std::vector<uint32_t> order(files * blocks);
+    std::iota(order.begin(), order.end(), 0);
+    std::mt19937_64 rng(917);
+    auto sweep = [&](const char* phase, unsigned epoch, bool write) {
+      std::shuffle(order.begin(), order.end(), rng);
+      if (write && batch > 1) {
+        // Group each file's shuffled offsets before starting the clock.
+        // The file mix and number of overwritten blocks stay constant.
+        std::vector<std::vector<uint64_t>> positions(files);
+        for (auto block : order) positions[block / blocks].push_back(block % blocks * kMaxFileBytes);
+        Run("multi-pwrite-random-4k", files * ((blocks + batch - 1) / batch), size * files, [&](uint64_t i) {
+          const auto id = i % files;
+          const auto first = i / files * batch;
+          const auto n = std::min<uint64_t>(batch, blocks - first);
+          std::vector<std::string> contents(n);
+          std::vector<WriteRange> ranges(n);
+          for (size_t j = 0; j < n; ++j) {
+            const auto offset = positions[id][first + j];
+            Generate(files * uint64_t(epoch) + id, offset, kMaxFileBytes, contents[j]);
+            ranges[j] = {offset, contents[j]};
+          }
+          Check(sdk.MultiPWrite(handles[id], ranges), "grouped random overwrite");
+        });
+        return;
+      }
+      Run(phase, order.size(), size * files, [&](uint64_t i) {
+        const auto id = order[i] / blocks;
+        const auto offset = order[i] % blocks * kMaxFileBytes;
+        std::string expected;
+        Generate(files * uint64_t(epoch) + id, offset, kMaxFileBytes, expected);
+        if (write) {
+          Check(sdk.PWrite(handles[id], offset, expected), "random overwrite");
+        } else {
+          std::string actual;
+          Check(sdk.PRead(handles[id], offset, kMaxFileBytes, actual), "random read");
+          Require(actual == expected, "random block contents");
+        }
+      });
+    };
+    if (reopen) {
+      sweep("reopen-random-4k", passes, false);
+    } else {
+      sweep("initial-random-4k", 0, false);
+      for (unsigned pass = 1; pass <= passes; ++pass) {
+        sweep("pwrite-random-4k", pass, true);
+        sweep("pread-random-4k", pass, false);
+      }
+    }
+    for (auto& h : handles) Check(sdk.CloseFile(h), "close random");
+  }
+
   void VerifyMany() {
     Require(batch <= kMaxBatch, "range width");
     const auto chunks = (size + kMaxRangeBytes - 1) / kMaxRangeBytes;
@@ -284,6 +355,11 @@ int StreamMain(int argc, char** argv) {
   opts.resources = neofs::bench::ClientBudget();
   opts.coordinator_endpoints = argv[1];
   opts.shard_count = w.shards;
+  if (auto* value = std::getenv("NEOFS_BENCH_READ_RPC_ITEMS")) {
+    auto* end = value + std::string_view(value).size();
+    const auto parsed = std::from_chars(value, end, opts.max_reads_per_rpc.emplace());
+    Require(parsed.ec == std::errc{} && parsed.ptr == end, "read RPC limit");
+  }
   Check(w.sdk.Open(opts), "open");
   FilesystemInfo info;
   Check(w.sdk.GetFilesystemInfo(info), "superblock");
@@ -293,6 +369,8 @@ int StreamMain(int argc, char** argv) {
     w.AppendFiles();
   else if (mode == "ingest" || mode == "ingest-local")
     w.Ingest(mode == "ingest-local");
+  else if (mode == "random" || mode == "verify-random")
+    w.Random(mode == "verify-random");
   else if (mode == "verify-many")
     w.VerifyMany();
   else if (mode == "verify")

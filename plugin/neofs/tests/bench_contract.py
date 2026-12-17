@@ -73,6 +73,17 @@ class ApiCoverageTest(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse_args(flags)
 
+    def test_random_io(self):
+        flags = ["--streams", "random", "--files", "2", "--bytes", "2097152", "--threads", "16"]
+        self.assertEqual(parse_args(flags).streams, "random")
+        self.assertEqual(parse_args(flags + ["--read-rpc-items", "1"]).read_rpc_items, 1)
+        for limit in ("0", "257"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(flags + ["--read-rpc-items", limit])
+        for extra in (["--bytes", "4097"], ["--files", "257"], ["--bytes", str(9 << 30)], ["--range-batch", "4"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(flags + extra)
+
     def test_ingest_options(self):
         flags = ["--streams", "ingest", "--bytes", "1024"]
         for mode in ("ingest", "ingest-local"):

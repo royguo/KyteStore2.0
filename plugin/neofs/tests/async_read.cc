@@ -354,6 +354,9 @@ static void Validation() {
   CHECK(queue.Point("/../bad", "x", 0, 1, false).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Point("/", "name", UINT64_MAX, 0, false).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Point("/", "name", 0, kMaxRangeBytes + 1, false).get().status.code == KYTESTORE_REQUEST_TOO_LARGE);
+  CHECK(queue.WaitHandle({}, 0, 1).status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(queue.WaitHandle({65536, 1}, UINT64_MAX, 1).status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(queue.WaitHandle({65536, 1}, 0, kMaxRangeBytes + 1).status.code == KYTESTORE_REQUEST_TOO_LARGE);
   CHECK(queue.Handle({}, 0, 1).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   for (auto bad : {OpenToken{kRoot, 1}, OpenToken{65536, 0}, OpenToken{65537, 1}, OpenToken{kStriped | 65536, 1}})
     CHECK(queue.Handle(bad, 0, 1).get().status.code == KYTESTORE_INVALID_ARGUMENT);

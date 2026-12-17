@@ -750,6 +750,47 @@ static void DurableUnknownBatch() {
     CHECK(Call(reopened, {Op::Read, kRoot, "a"}).data == "text");
   }
 }
+static void WriteBatchRecovery() {
+  for (bool durable : {false, true}) {
+    Memory disk;
+    Service service({}, disk);
+    OK(service.Start(1, {}));
+    OpenToken handle;
+    Call(service, {Op::Create, kRoot, "batch", 0, "before"});
+    CHECK(DecodeHandle(Call(service, {Op::OpenFile, kRoot, "batch"}).data, handle));
+    Request r{Op::PWrite, handle.inode, "_"};
+    r.direct = true;
+    r.token = handle.token;
+    r.batch = {{WriteOffset(1), "ooo"}, {WriteOffset(2), "xy"}};
+    disk.faults.fail_sync = !durable;
+    disk.faults.lose_sync = durable;
+    disk.faults.before_replay = [&] {
+      disk.faults.fail_sync = false;
+      disk.faults.lose_sync = false;
+    };
+    Call(service, r, KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(service.Healthy());
+    CHECK(Call(service, {Op::Read, kRoot, "batch"}).data == (durable ? "boxyre" : "before"));
+
+    const std::string block(kMaxFileBytes, 'Y');
+    r.batch = {{WriteOffset(0), block}, {WriteOffset(kMaxFileBytes), block}};
+    Call(service, r);
+    r.batch = {{WriteOffset(kMaxFileBytes - 1), "ABCD"}, {WriteOffset(kMaxFileBytes), "xy"}};
+    Call(service, r);
+    service.Stop();
+    Service replay({}, disk);
+    OK(replay.Start(1, {}));
+    CHECK(Call(replay, {Op::PRead, kRoot, "batch", kMaxFileBytes - 2, {}, 6}).data == "YAxyDY");
+    Call(replay, {Op::Unlink, kRoot, "batch"});
+    Call(replay, r);
+    auto close = r;
+    close.batch.clear();
+    close.op = Op::CloseFile;
+    Call(replay, close);
+    Call(replay, r, KYTESTORE_CLOSED);
+  }
+}
+
 // A lost commit reply does not authorize an exclusive opener to truncate
 // the file on retry. A rejected commit must leave the previous bytes intact.
 static void UncertainOpen() {
@@ -1153,6 +1194,7 @@ int main() {
   InterruptedFileMoves();
   InterruptedIngest();
   DurableUnknownBatch();
+  WriteBatchRecovery();
   UncertainOpen();
   SyncFailureAndLeaseLoss();
   FatalErrors();

@@ -1,3 +1,4 @@
+#include <array>
 #include <filesystem>
 #include <fstream>
 
@@ -85,6 +86,30 @@ void Workload::Paths(const std::string& prefix) {
     Entry e;
     Verify(s.CreateFile(paths[i], e, value_), "create by path");
   });
+  Phase(
+      "StatFS", 1,
+      [&](Sdk& s, size_t) {
+        FilesystemUsage usage;
+        Verify(s.StatFS(usage), "namespace usage");
+        Require(usage.logical_bytes && usage.physical_bytes >= usage.logical_bytes, "retained bytes");
+      },
+      1, 1);
+  Phase("Exists", n, [&](Sdk& s, size_t i) {
+    bool exists;
+    Verify(s.Exists(paths[i], exists), "exists");
+    Require(exists, "file found");
+  });
+  Phase("MkdirAll", n, [&](Sdk& s, size_t i) { Verify(s.MkdirAll(dirs[i] + "/child/nested"), "create nested"); });
+  Phase("Remove", n, [&](Sdk& s, size_t i) { Verify(s.Remove(dirs[i] + "/child/nested"), "remove nested"); });
+  auto walks = std::make_unique<DirectoryStream[]>(n);
+  Phase("OpenDir.stream", n, [&](Sdk& s, size_t i) { Verify(s.OpenDir(dirs[i], walks[i]), "open walk"); });
+  Phase("ReadDir", n, [&](Sdk& s, size_t i) {
+    std::optional<FileInfo> entry;
+    Verify(s.ReadDir(walks[i], entry), "read directory");
+    Require(entry && (entry->name == "item" || entry->name == "child"), "directory entry");
+  });
+  Phase("RewindDir", n, [&](Sdk& s, size_t i) { Verify(s.RewindDir(walks[i]), "rewind"); });
+  Phase("CloseDir", n, [&](Sdk& s, size_t i) { Verify(s.CloseDir(walks[i]), "close walk"); });
   Phase("Stat.path", n, [&](Sdk& s, size_t i) {
     FileInfo info;
     Verify(s.Stat(paths[i], info), "stat by path");
@@ -232,6 +257,37 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
   Phase("Write", count_, [&](Sdk& s, size_t i) { Verify(s.Write(handles[i], expected), "sequential write"); });
   Phase("FDataSync", count_, [&](Sdk& s, size_t i) { Verify(s.FDataSync(handles[i]), "datasync"); });
   Phase("FSync", count_, [&](Sdk& s, size_t i) { Verify(s.FSync(handles[i]), "sync"); });
+  auto vectors = [](std::string& buffer) {
+    const auto split = buffer.size() / 2;
+    return std::array<iovec, 2>{{{buffer.data(), split}, {buffer.data() + split, buffer.size() - split}}};
+  };
+  Phase("PReadV", count_, [&](Sdk& s, size_t i) {
+    std::string bytes(expected.size(), 0);
+    uint32_t n;
+    Verify(s.PReadV(handles[i], 0, vectors(bytes), n), "scatter read");
+    Require(bytes == expected && n == bytes.size(), "scatter contents");
+  });
+  const auto parts = vectors(expected);
+  Phase("PWriteV", count_, [&](Sdk& s, size_t i) { Verify(s.PWriteV(handles[i], 0, parts), "gather write"); });
+  Phase("MultiPWrite", count_, [&](Sdk& s, size_t i) {
+    const auto view = std::string_view(expected);
+    const size_t split = view.size() / 2;
+    const WriteRange ranges[]{{split, view.substr(split)}, {0, view.substr(0, split)}};
+    Verify(s.MultiPWrite(handles[i], std::span(ranges, split ? 2 : 1)), "positioned writes");
+  });
+  Phase("CopyFileRange", count_, [&](Sdk& s, size_t i) {
+    uint64_t n;
+    Verify(s.CopyFileRange(handles[i], 0, handles[i], expected.size(), expected.size(), n), "copy range");
+    Require(n == expected.size(), "copied bytes");
+  });
+  Phase("ReadV", count_, [&](Sdk& s, size_t i) {
+    std::string bytes(expected.size(), 0);
+    uint32_t n;
+    Verify(s.ReadV(handles[i], vectors(bytes), n), "sequential scatter");
+    Require(bytes == expected && n == bytes.size(), "copied contents");
+  });
+  Phase("WriteV", count_, [&](Sdk& s, size_t i) { Verify(s.WriteV(handles[i], parts), "sequential gather"); });
+  for (const auto& h : handles) Verify(clients_.front()->Truncate(h, expected.size()), "restore after copy");
   Phase("PRead.handle", count_ * passes_, [&](Sdk& s, size_t i) {
     std::string data;
     Verify(s.PRead(handles[i], 0, value_.size() + 1, data), "handle read");

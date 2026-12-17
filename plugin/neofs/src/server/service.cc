@@ -148,7 +148,9 @@ void Service::Run(Job** jobs, size_t n) noexcept {
       if (s.code == KYTESTORE_CORRUPTION || s.code == KYTESTORE_CRC_FAILED || s.code == KYTESTORE_INTERNAL)
         failure = s.code;
       if (s.ok() && Mutates(job.request.op)) {
-        if (job.request.batch.empty())
+        // A positioned write batch has one lease, one stage and one
+        // acknowledgement. There are no per-item replies to count.
+        if (job.request.batch.empty() || job.request.WriteBatch())
           ++mutations;
         else
           for (const auto& item : job.reply.results) mutations += item.status.ok();

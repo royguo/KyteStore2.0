@@ -25,6 +25,7 @@ class InodeClient {
   Status StartRead(ReadRpc& rpc, uint64_t bytes) const;
   Status FinishRead(ReadRpc& rpc, Reply& reply, std::span<const RangeInput> ranges) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;
+  Status StatFS(FilesystemUsage& out) const;
 
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryLayout layout) const;
@@ -45,6 +46,7 @@ class InodeClient {
   Status CloseFile(OpenToken handle) const;
   Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;
   Status PWrite(OpenToken handle, uint64_t offset, std::string_view data) const;
+  Status MultiPWrite(OpenToken handle, std::span<const WriteRange> ranges) const;
   Status Append(OpenToken handle, std::string_view data, uint64_t& offset) const;
   Status Truncate(OpenToken handle, uint64_t size) const;
   Status Unlink(Inode parent, std::string_view name) const;

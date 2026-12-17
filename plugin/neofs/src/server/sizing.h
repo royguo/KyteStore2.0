@@ -15,8 +15,8 @@ struct ServerTuning {
   std::optional<uint32_t> read_parallelism;  // Concurrent segment reads in a single gather.
   std::optional<uint32_t> read_window;       // Physical ranges per segment gather.
   std::optional<uint32_t> read_group_items;  // Whole files per owner read group.
-  std::optional<uint32_t> commit_items;      // Queued creates per publication.
-  std::optional<uint32_t> commit_bytes;      // Maximum payload bytes combined across queued creates.
+  std::optional<uint32_t> commit_items;      // Queued creates or aligned write ranges per publication.
+  std::optional<uint32_t> commit_bytes;      // Maximum payload bytes combined across queued writes.
 };
 
 // Resolve explicit overrides only after applying inherited limits. Keep the

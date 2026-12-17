@@ -29,6 +29,7 @@ class ExtentModel {
       if (i % 9 == 0) VerifyRanges();
     }
     QueuedWrites();
+    HandleWrites();
     Restart();
     for (size_t i = 0; i < files_.size(); ++i) {
       Verify(i);
@@ -103,6 +104,39 @@ class ExtentModel {
       for (unsigned f = 0; f < 4; ++f) Verify(f);
     }
   }
+  // One file with overlapping writes, holes and repeated offsets. The
+  // oracle applies all rows in caller order across cleaning and restart.
+  void HandleWrites() {
+    constexpr size_t block = kMaxFileBytes;
+    auto& bytes = files_[0];
+    Execute({Op::Truncate, kRoot, Name(0), 0});
+    bytes.clear();
+    OpenToken handle;
+    CHECK(DecodeHandle(Execute({Op::OpenFile, kRoot, Name(0)}).data, handle));
+    for (unsigned pass = 0; pass < 12; ++pass) {
+      Request edits{Op::PWrite, handle.inode, "_"};
+      edits.direct = true;
+      edits.token = handle.token;
+      const bool aligned = pass % 2;
+      for (size_t i = 0; i < (aligned ? kMaxBatch : 8); ++i) {
+        const size_t offset = aligned ? random_() % 40 * block : random_() % (12 * block);
+        const size_t size = aligned ? block : 1 + random_() % (block + 1);
+        std::string data(size, char(random_()));
+        bytes.resize(std::max(bytes.size(), offset + size));
+        bytes.replace(offset, size, data);
+        edits.batch.emplace_back(WriteOffset(offset), std::move(data));
+      }
+      Execute(std::move(edits));
+      Execute({Op::Maintain, kRoot, "", 0, "", 1});
+      if (pass % 3 == 0) Restart();
+      Verify(0);
+    }
+    Request close{Op::CloseFile, handle.inode, "_"};
+    close.direct = true;
+    close.token = handle.token;
+    Execute(std::move(close));
+  }
+
   void VerifyRanges() {
     Request group{Op::ReadRanges};
     std::vector<std::string> expected;
