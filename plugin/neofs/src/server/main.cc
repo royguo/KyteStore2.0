@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "format/bootstrap.h"
+#include "gc/report.h"
 #include "resources.h"
 #include "server/service.h"
 #include "server/sizing.h"
@@ -200,7 +201,19 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
       c.options.namespace_id, c.shard, c.options.shard_count, static_cast<unsigned long long>(info.sdk_id), info.port,
       static_cast<unsigned long long>(c.capacity), c.inlined_filesize_upper_limit);
   std::fflush(stdout);
+  auto sample = [&] {
+    Stats stats;
+    auto s = service.Snapshot(stats);
+    if (s.ok())
+      std::fprintf(stderr, "%s\n", gc::Report(c.options.namespace_id, c.shard, stats).c_str());
+    else
+      std::fprintf(stderr, "NeoFS gc_snapshot namespace=%u shard=%u status=%d\n", c.options.namespace_id, c.shard,
+                   s.code);
+  };
+  sample();
   auto last = std::chrono::steady_clock::now();
+  auto report = last;
+  auto last_error = last - std::chrono::minutes(1);
   bool cleaning = false, contended = false;
   while (!stopped && service.Healthy()) {
     // The previous turn saw jobs ahead of or behind it. Preserve the
@@ -209,8 +222,17 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
     if (cleaning || std::chrono::steady_clock::now() - last >= std::chrono::milliseconds(c.gc_ms ? c.gc_ms : 1000)) {
       cleaning = false;
       auto step = service.Maintain(&cleaning, &contended);
-      if (!step.ok()) std::fprintf(stderr, "NeoFS maintenance shard=%u status=%d\n", c.shard, step.code);
       last = std::chrono::steady_clock::now();
+      if (!step.ok() && last - last_error >= std::chrono::seconds(5)) {
+        std::fprintf(stderr, "NeoFS maintenance namespace=%u shard=%u status=%d cause=%d\n", c.options.namespace_id,
+                     c.shard, step.code, step.cause_code);
+        last_error = last;
+      }
+    }
+    // One local sample per minute independent of the cleaning cadence.
+    if (std::chrono::steady_clock::now() - report >= std::chrono::minutes(1)) {
+      sample();
+      report = std::chrono::steady_clock::now();
     }
     uint64_t writer = 0;
     auto status = peer.CachedWriter(c.shard, writer);

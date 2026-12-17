@@ -1,19 +1,17 @@
 #include "index/filesystem.h"
 
 namespace neofs {
-namespace {
-constexpr uint64_t kParticipant = 1, kDecision = 2;
-Status Conflict() { return Error(KYTESTORE_CONFLICT); }
-std::string Marker(uint64_t id, uint8_t state) {
+static constexpr uint64_t kParticipant = 1, kDecision = 2;
+static Status Conflict() { return Error(KYTESTORE_CONFLICT); }
+static std::string Marker(uint64_t id, uint8_t state) {
   Encoder e;
   e.U64(id);
   e.U8(state);
   return std::move(e.bytes);
 }
-}  // namespace
 Status FileSystem::Open(PublishedPrefix expected) {
-  auto s = journal_.Recover(parents_, expected,
-                            [this] { return config_.verify_on_open ? VerifyCatalog(journal_, config_) : Status{}; });
+  auto s = journal_.Recover(
+      parents_, expected, [this] { return config_.verify_on_open ? gc::VerifyCatalog(journal_, config_) : Status{}; });
   if (!s.ok()) return s;
   Tables t(journal_);
   std::string bytes;
@@ -26,13 +24,17 @@ Status FileSystem::Open(PublishedPrefix expected) {
   if (!serial_ || lock_ > Lock::Applied || !d.Done()) return Error(KYTESTORE_CORRUPTION);
   return {};
 }
-Status FileSystem::EditMove(const Move& m, bool preview) {
+Status FileSystem::StageNamespaceEdit(const NamespaceEdit& m, bool preview) {
   Tables t(journal_);
   auto& r = m.edit;
   auto count = config_.options.shard_count;
-  bool rename = IsRename(r.op);
+  const bool rename = IsRename(r.op);
+  const bool link = r.op == Op::Link;
+  // The two inspection RPCs do not share a snapshot. Validate both names
+  // again under Prepare even when replace will leave two aliases untouched.
+  const bool aliases = r.op == Op::Replace && m.source == m.target;
   auto src = Route(r.parent, r.name, count);
-  auto dst = rename ? Route(r.destination, r.data, count) : src;
+  auto dst = HasTargetName(r.op) ? Route(r.destination, r.data, count) : src;
   // The parent may be an immutable striped anchor owned elsewhere. Its
   // own participant verifies existence before a decision can be recorded.
   for (auto id : {r.parent, r.destination})
@@ -42,19 +44,24 @@ Status FileSystem::EditMove(const Move& m, bool preview) {
     auto s = t.Fetch(parent, Key(name), row);
     if (!s.ok()) return s;
     if (!row) return expected ? Conflict() : Status{};
+    if (link && !expected) return Error(KYTESTORE_ALREADY_EXISTS);
     return row->inode == expected && row->directory == m.directory ? Status{} : Conflict();
   };
   if (src == config_.shard) {
     auto s = verify(r.parent, r.name, m.source);
-    if (s.ok()) s = t.Set(r.parent, Key(r.name), std::nullopt);
+    if (s.ok() && !link && !aliases) s = t.Set(r.parent, Key(r.name), std::nullopt);
     if (!s.ok()) return s;
   }
-  if (rename && dst == config_.shard) {
+  if (HasTargetName(r.op) && dst == config_.shard) {
     auto s = verify(r.destination, r.data, m.target);
-    if (s.ok()) s = t.Set(r.destination, Key(r.data), Record{m.source, m.directory, {}});
+    if (s.ok() && !aliases) s = t.Set(r.destination, Key(r.data), Record{m.source, m.directory, {}});
     if (!s.ok()) return s;
   }
-  const auto victim = rename ? m.target : m.source;
+  if (link && Local(m.source)) {
+    auto s = AddLink(t, m.source);
+    if (!s.ok()) return s;
+  }
+  const auto victim = link || aliases ? 0 : rename ? m.target : m.source;
   if (victim && Local(victim)) {
     if (m.directory) {
       if (IsStriped(victim)) return Error(KYTESTORE_UNSUPPORTED);
@@ -65,7 +72,7 @@ Status FileSystem::EditMove(const Move& m, bool preview) {
         if (!s.ok()) return s;
       }
     } else {
-      auto s = DeleteFile(t, victim);
+      auto s = DropLink(t, victim);
       if (!s.ok()) return s;
     }
   }
@@ -102,12 +109,12 @@ Status FileSystem::Participate(const Request& r, Reply& out) {
     if (phase == Phase::LoadDecision) {
       auto s = t.Get(kTransactions, kDecision, 0, out.data);
       if (s.code == KYTESTORE_NOT_FOUND) {
-        out.data = Move{}.Encode();
+        out.data = NamespaceEdit{}.Encode();
         return {};
       }
       return s;
     }
-    Move m;
+    NamespaceEdit m;
     if (!m.Decode(r.data, count)) return Error(KYTESTORE_INVALID_ARGUMENT);
     auto s = t.Put(kTransactions, kDecision, 0, r.data);
     return s.ok() ? t.Stage(config_.capacity) : s;
@@ -127,7 +134,7 @@ Status FileSystem::Participate(const Request& r, Reply& out) {
     out.data = std::move(e.bytes);
     return {};
   }
-  Move m;
+  NamespaceEdit m;
   if (!m.Decode(r.data, count) || m.state == Decision::Idle || !m.Participants(count).contains(config_.shard))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (m.serial < serial_) return Conflict();
@@ -143,14 +150,14 @@ Status FileSystem::Participate(const Request& r, Reply& out) {
   if (phase == Phase::Prepare) {
     if (m.serial == serial_) return lock_ == Lock::Prepared ? Status{} : Conflict();
     if (lock_ != Lock::Released || m.state != Decision::Preparing) return Conflict();
-    auto s = EditMove(m, true);
+    auto s = StageNamespaceEdit(m, true);
     return s.ok() ? persist(Lock::Prepared) : s;
   }
   if (phase == Phase::Apply) {
     if (m.serial != serial_ || m.state != Decision::Committed) return Conflict();
     // Release only follows a full set of acknowledged applies. Repeating
     // recovery after partial unlock cannot execute an old edit twice.
-    return lock_ == Lock::Prepared ? EditMove(m, false) : Status{};
+    return lock_ == Lock::Prepared ? StageNamespaceEdit(m, false) : Status{};
   }
   if (phase != Phase::Release) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (m.serial == serial_ && lock_ == Lock::Released) return {};

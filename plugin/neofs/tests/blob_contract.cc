@@ -1,4 +1,5 @@
 // Link-time C ABI stubs drive the real BlobBackend without opening a cluster.
+#include <cstring>
 #include <deque>
 #include <thread>
 
@@ -24,6 +25,9 @@ struct Calls {
   bool defer = false;                     // Return to the sequencer before delivering the scripted callback.
   kytestore_blob_completion_t pending{};  // Outstanding callback borrowed from BlobWrite.
   Result reply{};                         // Result for the outstanding callback.
+  Result head_status = kAmbiguous;        // Only acknowledged heads permit a sweep.
+  unsigned lists = 0;                     // First sweep fails to list.
+  unsigned unlinks = 0;                   // First unlink fails before reaching MS.
   unsigned publishes = 0;                 // Unconfirmed head changes must never be repeated here.
   unsigned opened = 0;                    // A fresh placement retry must reuse the original handle.
   unsigned closed = 0;                    // The old writer must be closed on retirement.
@@ -59,7 +63,37 @@ extern "C" Result __wrap_kytestore_blob_change_lease(kytestore_blob_client_t*, u
   if (op == KYTESTORE_LEASE_RELEASE) return Take(calls.release);
   CHECK(op == KYTESTORE_LEASE_PUBLISH && head.low == kId);
   ++calls.publishes;
-  return kAmbiguous;
+  return calls.head_status;
+}
+
+extern "C" Result __wrap_kytestore_blob_list_in_namespace(kytestore_blob_client_t*, uint16_t ns,
+                                                          kytestore_blob_string_view_t prefix,
+                                                          kytestore_blob_string_view_t after, uint32_t limit,
+                                                          kytestore_blob_binding_t* rows, uint32_t* count,
+                                                          uint8_t* more) {
+  CHECK(ns == 1 && std::string_view(prefix.data, prefix.size) == "neofs.shard.0.segment." && !after.size && limit >= 3);
+  CHECK(calls.publishes && !calls.head_status.code);
+  *more = *count = 0;
+  if (!calls.lists++) return {KYTESTORE_UNAVAILABLE, 0};
+  auto add = [&](std::string_view name, uint64_t id) {
+    auto& row = rows[(*count)++];
+    row.id = {1, id};
+    row.name.size = static_cast<uint16_t>(name.size());
+    std::memcpy(row.name.data, name.data(), name.size());
+    row.name.data[name.size()] = 0;
+  };
+  add("neofs.shard.0.segment.10.1.data", kId - 2);
+  add("neofs.shard.0.segment.10.2", kId - 1);
+  add("neofs.shard.0.segment.11.1", kId);
+  return {};
+}
+
+extern "C" Result __wrap_kytestore_blob_unlink(kytestore_blob_client_t*, kytestore_blob_id_t id,
+                                               kytestore_blob_string_view_t name) {
+  CHECK(id.high == 1 && id.low == kId - 2 &&
+        std::string_view(name.data, name.size) == "neofs.shard.0.segment.10.1.data");
+  if (!calls.unlinks++) return {KYTESTORE_UNAVAILABLE, 0};
+  return {};
 }
 
 extern "C" Result __wrap_kytestore_blob_create(kytestore_blob_client_t*, kytestore_blob_create_options_t options,
@@ -256,6 +290,26 @@ static void PublishedHead() {
   CHECK(!calls.opened && !calls.publishes);
 }
 
+// Replay a confirmed publication with a retained old Meta Blob. Cleanup
+// failures must keep the head authoritative and the stale name retryable.
+static void SweepRetry() {
+  kytestore::Sdk sdk;
+  calls = {};
+  calls.acquire = {{}};
+  calls.release = {{}};
+  calls.head_status = {};
+  BlobBackend backend(sdk, {});
+  OK(backend.Acquire(7));
+  std::unique_ptr<Segment> head;
+  OK(backend.Create(head));
+  for (unsigned i = 1; i <= 3; ++i) {
+    OK(backend.Publish(*head, {{1, kId - 1}}));
+    const auto stats = backend.Sweeps();
+    CHECK(backend.HeadConfirmed() && calls.lists == i && calls.unlinks == i - 1);
+    CHECK(stats.errors == (i == 1 ? 1 : 2) && stats.unlinks == (i == 3 ? 1 : 0));
+  }
+}
+
 static void FailedWriter() {
   kytestore::Sdk sdk;
   for (auto error :
@@ -305,7 +359,7 @@ static void BadReceipts() {
       } else {
         OK(segment->Sync());
         CHECK(backend.Publish(*segment, {}).code == KYTESTORE_OUTCOME_UNKNOWN);
-        CHECK(!backend.HeadConfirmed() && calls.publishes == 1);
+        CHECK(!backend.HeadConfirmed() && calls.publishes == 1 && !calls.lists && !calls.unlinks);
       }
     }
   }
@@ -315,6 +369,7 @@ static void BadReceipts() {
 int main() {
   neofs::test::LeaseAcquisition();
   neofs::test::PublishedHead();
+  neofs::test::SweepRetry();
   neofs::test::FailedWriter();
   neofs::test::BadReceipts();
   neofs::test::DataPublication();

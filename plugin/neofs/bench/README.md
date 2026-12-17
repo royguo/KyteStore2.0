@@ -242,3 +242,10 @@ plugin/neofs/bench.sh --core build-release-libcxx-ut --threads 8 --clients 8 --s
 This uses 18,382 empty files per worker, three rounds and one SDK per worker. Worker `t` creates files in its own directory. It then checks attributes in directory `t + stride`, reads files in `t + 2 × stride` and deletes files in `t + 3 × stride`, modulo the worker count. Independent directories are placed evenly on shards using `ShardFor`. Directory setup, checking global ID uniqueness and removing the empty directories run outside the timed file phases. Use at least two threads and give every worker the same number of files. This mode uses one name per call.
 
 In mixed mode, two of the eight workers keep 64 fixed names across both shards. A concurrent reader walks the directory in pages of seven. It checks the shard, hash and component order, the stable inode identities and the unchanged continuation token on a failed request. A completed pass must include every fixed name exactly once. Other workers continue mutating the rest of the directory. This checks progress across owner changes without imposing a snapshot contract on names being modified.
+
+
+### Hard links and GC counters
+
+The all-API workload includes `Link.path` for absolute paths, `Link` for names under an open directory and `Link.cross` for a remote target on a multi-shard filesystem. The cross-shard phase issues one transaction at a time. Setup and alias removal run outside the timing window.
+
+JSON results include the end-of-phase `data_obsolete_bytes`, `data_gc_pending_bytes`, `meta_physical_bytes`, `data_physical_bytes`, `reachable_logical_bytes` and `reachable_physical_bytes`. Cleaner work, gross retirement and sweep counts are phase differences. See [GC and space usage](../README.md#inspecting-gc-and-space-usage) for the distinction between publication and physical reclamation.

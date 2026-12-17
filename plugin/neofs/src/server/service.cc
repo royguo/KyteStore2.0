@@ -185,9 +185,10 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
   Job local;
   // Submit drains the queued job before the Peer handler releases its frame.
   if (!DecodePeerRequest(bytes, local.request)) return Error(KYTESTORE_PROTOCOL_ERROR);
-  if (local.request.op == Op::Move) {
+  if (local.request.op == Op::Coordinate) {
     Request edit;
-    if (!DecodeRequest(local.request.data, edit) || !ValidMove(edit, count_)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (!DecodeRequest(local.request.data, edit) || !ValidNamespaceEdit(edit, count_))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
     auto result = Coordinate(&edit);
     response = EncodeReply({}, result.code);
     return {};
@@ -203,12 +204,20 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
   auto valid = Validate(local.request, shard_, count_);
   if (!valid.ok()) return valid;
   auto s = Confirm(local.request.parent);
-  if (s.ok() && IsRename(local.request.op)) s = Confirm(local.request.destination);
+  if (s.ok() && HasTargetName(local.request.op)) s = Confirm(local.request.destination);
   if (!s.ok()) return s;
   s = Submit(local);
   if (!s.ok()) return s;
   response = EncodeReply(local.reply, local.code);
   return {};
+}
+Status Service::Snapshot(Stats& out) {
+  // Use the same FIFO boundary as SDK GetStats. Never inspect mutable
+  // journal counters from the background thread during an in-flight edit.
+  Reply reply;
+  auto s = Exchange(shard_, {Op::Stats}, reply);
+  if (!s.ok()) return s;
+  return DecodeStats(reply.data, out) ? Status{} : Error(KYTESTORE_PROTOCOL_ERROR);
 }
 Status Service::Maintain(bool* more, bool* contended) {
   if (more) *more = false;

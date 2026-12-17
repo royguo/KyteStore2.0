@@ -1,18 +1,12 @@
 #pragma once
 
 #include "components/segmented_cache.h"
+#include "format/back_pointer.h"
 #include "index/extent.h"
 #include "index/tables.h"
 #include "storage/usage.h"
 
 namespace neofs {
-struct BackPointer {
-  Inode inode = 0;      // Original file identity, independent of the current name.
-  uint64_t index = 0;   // Logical file block number.
-  uint32_t length = 0;  // Stored data bytes following the header.
-  void Append(Encoder& e) const;
-  bool Decode(std::string_view bytes);
-};
 class DataLog {
  public:
   DataLog(const Config& config, Backend& backend, Journal& journal)

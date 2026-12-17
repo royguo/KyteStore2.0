@@ -120,7 +120,7 @@ Status FileSystem::TryWriteRanges(std::span<const Request* const> requests, std:
       it = targets.try_emplace(id, std::move(image)).first;
     }
     auto& target = it->second;
-    if (target.file.unlinked && !r.token) return {};
+    if (!target.file.nlink && !r.token) return {};
     std::optional<uint64_t> offset;
     if (r.op == Op::PWrite) offset = r.destination;
     if (!target.plan.Add(offset, r.Bytes(), offsets[i])) return {};

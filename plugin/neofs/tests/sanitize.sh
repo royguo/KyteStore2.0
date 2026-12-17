@@ -16,6 +16,8 @@ mkdir -p "$build"
 compiler=${SANITIZER_CXX:-g++}
 flags=(-std=c++20 -g -O1 "-fsanitize=$sanitizers" -fno-omit-frame-pointer -fno-pie -no-pie -pthread
        -I"$sdk/include" -Isrc -Iinclude)
+"$compiler" "${flags[@]}" tests/gc_policy.cc -o "$build/gc-policy"
+"$build/gc-policy"
 objects=()
 for source in tests/raw_index.cc src/client/local_file.cc src/format/superblock.cc src/protocol.cc src/components/fanout.cc src/index/*.cc src/gc/*.cc src/storage/{cleaner,content,data,gather,journal,stripe}.cc; do
     object="$build/${source//\//_}.o"
@@ -33,11 +35,12 @@ timeout 60 "$build/service"
 if [[ $sanitizers == thread ]]; then
     exit 0
 fi
-for test in unit filesystem layout storage model ingest ranges stream_model extent_index extent_model; do
+for test in unit filesystem hardlink layout storage model ingest ranges stream_model extent_index extent_model; do
     "$compiler" "${flags[@]}" "tests/$test.cc" "${objects[@]}" -o "$build/$test"
 done
 "$build/unit"
 "$build/filesystem"
+"$build/hardlink"
 "$build/layout"
 "$build/storage"
 "$build/ingest"

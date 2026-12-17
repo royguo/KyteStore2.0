@@ -23,6 +23,7 @@ class Service {
   using SendCommand = std::function<Status(uint16_t, const Request&, Reply&)>;
   Status Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchange = {});
   void Stop();
+  Status Snapshot(Stats& out);
   Status Maintain(bool* more = nullptr, bool* contended = nullptr);
   bool Healthy() const { return ready_ && backend_.Live(); }
   Status Handle(std::string_view bytes, std::string& response, bool coordinator = false);
@@ -30,8 +31,8 @@ class Service {
  private:
   Status Submit(Job&, bool* contended = nullptr);
   Status Exchange(uint16_t shard, const Request&, Reply&);
-  Status Save(const Move&);
-  Status Finish(Move&);
+  Status Save(const NamespaceEdit&);
+  Status Finish(NamespaceEdit&);
   Status Coordinate(const Request*);
   std::mutex moves_;      // Serializes rare cross-shard operations outside the FIFO.
   SendCommand exchange_;  // Authenticated NM peer calls. Immutable after Start.

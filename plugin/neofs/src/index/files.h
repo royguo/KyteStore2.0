@@ -8,10 +8,10 @@ namespace neofs {
 // order, so a sparse write allocates no metadata for the intervening hole.
 template <class Bytes>
 struct BasicFile {
-  uint64_t size = 0;      // Logical EOF in bytes, bounded by INT64_MAX.
-  Bytes small;            // Inode-resident content when nonempty.
-  FileExtent first{};     // Contiguous range starting at block zero. Empty for inline files or leading holes.
-  bool unlinked = false;  // Name removed while an open file still exists.
+  uint64_t size = 0;   // Logical EOF in bytes, bounded by INT64_MAX.
+  Bytes small;         // Inode-resident content when nonempty.
+  FileExtent first{};  // Contiguous range starting at block zero. Empty for inline files or leading holes.
+  uint32_t nlink = 1;  // Visible names. Zero while uploading, open after unlink, or awaiting bounded deletion.
   uint64_t Blocks() const { return (size + kMaxFileBytes - 1) / kMaxFileBytes; }
   std::string Encode() const;
   bool Decode(std::string_view bytes);

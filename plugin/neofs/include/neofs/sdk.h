@@ -123,6 +123,10 @@ class Sdk {
   std::future<ReadResult> ReadFileAsync(DirectoryRef parent, std::string_view name) const;
   Status WriteFile(std::string_view path, std::string_view data) const;
   Status WriteFile(DirectoryRef parent, std::string_view name, std::string_view data) const;
+  // Atomically add a name for a regular file in this filesystem. Never replace a target.
+  // All names share writes. After OUTCOME_UNKNOWN compare source and target identities before retrying.
+  Status Link(std::string_view existing_path, std::string_view new_path) const;
+  Status Link(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name) const;
   Status Unlink(std::string_view path) const;
   Status Unlink(DirectoryRef parent, std::string_view name) const;
 
@@ -198,7 +202,8 @@ class Sdk {
   Status Truncate(const FileHandle& handle, uint64_t size) const;
 
   // Atomic per pair, including cross-owner moves. Replace accepts a regular file or an empty local
-  // directory of matching type. A prepared participant can temporarily return BUSY.
+  // directory of matching type. Replacing another name of the same inode leaves both names intact.
+  // A prepared participant can temporarily return BUSY.
   Status Rename(std::string_view path, std::string_view target, RenameMode mode = RenameMode::kNoReplace) const;
   Status Rename(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name,
                 RenameMode mode = RenameMode::kNoReplace) const;

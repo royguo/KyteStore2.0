@@ -15,7 +15,7 @@ Status FileSystem::Commit(uint32_t mutations) {
   if (s.ok()) s = journal_.Commit(mutations, &writes);
   if (!s.ok()) return s;
   data_.Committed();
-  return cleaner_.AfterCommit(journal_, journal_.Counters().collections != collections);
+  return gc::AfterCommit(gc_, journal_, journal_.Counters().collections != collections);
 }
 static bool DecodeInode(const RecordView& row, FileView& file) {
   auto* bytes = std::get_if<std::string_view>(&row.data);
@@ -46,7 +46,7 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
       failure = Error(KYTESTORE_CORRUPTION);
       return;
     }
-    if (!row || f.unlinked) {
+    if (!row || !f.nlink) {
       if (!direct || !target.status)
         failure = Error(KYTESTORE_CORRUPTION);
       else {
@@ -56,6 +56,7 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
       return;
     }
     e.size = f.size;
+    e.nlink = f.nlink;
     if (op != Op::Read) return;
     if (e.size > kMaxFileBytes) {
       e = {};
@@ -148,18 +149,18 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     return ProbeRow(journal_, kInodes, NumberKey(id), [&](const RecordView& row) {
       FileView file;
       if (!DecodeInode(row, file)) return Error(KYTESTORE_CORRUPTION);
-      if (file.unlinked) return Error(KYTESTORE_NOT_FOUND);
-      out.entries.push_back({r.name, id, false, file.size});
+      if (!file.nlink) return Error(KYTESTORE_NOT_FOUND);
+      out.entries.push_back({r.name, id, false, file.size, file.nlink});
       return Status{};
     });
   }
   File file;
   auto s = files.Load(id, file);
   if (!s.ok()) return s;
-  if (file.unlinked && !r.token) return Error(KYTESTORE_NOT_FOUND);
+  if (!file.nlink && !r.token) return Error(KYTESTORE_NOT_FOUND);
   if (r.op == Op::Lookup) {
     // An open lease still pins this identity after replacement or unlink.
-    out.entries.push_back({r.name, id, false, file.size});
+    out.entries.push_back({r.name, id, false, file.size, file.nlink});
     return {};
   }
   if (r.op == Op::OpenFile) {
@@ -262,7 +263,7 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
       auto id = (next++ << 16) | config_.shard;
       writes.push_back({id, bytes});
       s = t.Set(r.parent, keys[i], Record{id, false, {}});
-      result.entry = {keys[i].name, id, false, bytes.size()};
+      result.entry = {keys[i].name, id, false, bytes.size(), 1};
     } else {
       if (!row) {
         result.status = Error(KYTESTORE_NOT_FOUND);
@@ -281,7 +282,7 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
         continue;
       }
       if (r.op == Op::Unlink) {
-        s = DeleteFile(t, id);
+        s = DropLink(t, id);
         if (s.ok()) s = t.Set(r.parent, keys[i], std::nullopt);
       } else {
         // All rows in this edit are whole-file overwrites. A repeated
@@ -373,6 +374,7 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
     auto s = List(r, out);
     return s.ok() ? Describe(out, Op::Lookup) : s;
   }
+  if (r.op == Op::Link) return Link(r);
   if (IsRename(r.op)) return Rename(r, out);
   if (!r.batch.empty() && (r.op == Op::Lookup || r.op == Op::Read)) {
     const Request* req = &r;

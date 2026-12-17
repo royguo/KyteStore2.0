@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 
+#include "gc/policy.h"
 #include "storage/journal.h"
 #include "storage/usage.h"
 
@@ -10,17 +11,7 @@ bool Journal::Fits(uint64_t bytes) const {
   constexpr size_t payload = kStripeBytes - kFixed - kPageBytes - kItemHeader - kMaxPagePayload;
   return bytes + (bytes / payload + 1) * kFixed <= config_.capacity;
 }
-// Bound optional work on the sequencer, separately from the mandatory work needed to make progress.
-// Sparse segments are economical when copying one live byte releases at least seven dead bytes.
-static constexpr uint64_t kMinSavings = 1u << 20;
-static constexpr uint64_t kCopyBudget = 4u << 20;
-static constexpr size_t kPageBudget = 256;
-static constexpr unsigned kSparseRatio = 8;
-bool Journal::ShouldRotate() const {
-  // Bound replay of a hot, small working set in a large Blob without scanning the index on every write.
-  constexpr uint64_t kMinTail = 64u << 20;
-  return segment_->Size() >= kMinTail && stats_.live_bytes <= kCopyBudget && index_.size() <= kPageBudget;
-}
+bool Journal::ShouldRotate() const { return gc::Rotate(segment_->Size(), stats_.live_bytes, index_.size()); }
 // Most groups append directly. A conservative bound covers full images and tombstones.
 // Only an imminent rollover needs to inspect the reference table.
 bool Journal::CanKeepContents(const Changes& changes, uint64_t dirty) const {
@@ -64,13 +55,7 @@ bool Journal::CanKeepContents(const Changes& changes, uint64_t dirty) const {
 }
 
 std::set<SegmentId> Journal::Retain(uint64_t& sparse) const {
-  struct Usage {
-    uint64_t live = 0;  // Bytes stored in this segment that remain reachable.
-    uint64_t move = 0;  // Live bytes plus dependent metadata that must be rewritten.
-    size_t pages = 0;   // Upper bound on affected pages, counting staged references separately.
-    uint64_t size = 0;  // Logical length of the source Blob.
-  };
-  std::map<SegmentId, Usage> usage;
+  std::map<SegmentId, gc::MetaSegment> usage;
   uint64_t projected = dirty_bytes_;
   for (const auto& [key, loc] : index_) {
     if (auto staged = dirty_.find(key); staged != dirty_.end()) {
@@ -99,46 +84,11 @@ std::set<SegmentId> Journal::Retain(uint64_t& sparse) const {
       ++source.pages;
     }
   }
-  std::set<SegmentId> keep;
-  for (auto& [id, u] : usage) {
-    keep.insert(id);
-    u.size = Source(id).Size();
-  }
-  if (keep_contents_) return keep;
-  // Removing a content source can require updating pages in other segments. Charge those images
-  // when choosing the cheapest victim. Any shared rewrites only make this bound more conservative.
-  if (keep.size() >= config_.segments) {
-    auto victim = std::min_element(usage.begin(), usage.end(),
-                                   [](const auto& a, const auto& b) { return a.second.move < b.second.move; });
-    projected += victim->second.move;
-    keep.erase(victim->first);
-  }
-  // A dense rewrite can be smaller than a long list of references to tiny pages.
-  if (!Fits(projected)) return {};
-
-  std::vector<SegmentId> candidates;
-  for (auto id : keep) {
-    const auto& u = usage.at(id);
-    if (u.live <= u.size / kSparseRatio && u.size - u.live >= kMinSavings) candidates.push_back(id);
-  }
-  std::sort(candidates.begin(), candidates.end(), [&](SegmentId a, SegmentId b) {
-    const auto& x = usage.at(a);
-    const auto& y = usage.at(b);
-    return x.size - x.live > y.size - y.live;
-  });
-  uint64_t bytes = kCopyBudget;
-  size_t pages = kPageBudget;
-  for (auto id : candidates) {
-    const auto& u = usage.at(id);
-    const auto next = projected + u.move;
-    if (u.move > bytes || u.pages > pages || !Fits(next)) continue;
-    bytes -= u.move;
-    pages -= u.pages;
-    projected = next;
-    keep.erase(id);
-    ++sparse;
-  }
-  return keep;
+  for (auto& [id, u] : usage) u.size = Source(id).Size();
+  auto plan =
+      gc::Retain(usage, projected, config_.segments, keep_contents_, [this](uint64_t bytes) { return Fits(bytes); });
+  sparse = plan.sparse;
+  return std::move(plan.keep);
 }
 Status Journal::BuildCheckpoint(Segment& fresh, const std::set<SegmentId>& keep) {
   Stripe stripe(config_, next_, fresh);
@@ -316,7 +266,7 @@ Status Journal::Replace(bool startup) {
     auto status = View(it->first, scratch, view);
     if (!status.ok()) return status;
     for (const auto& [pos, rec] : view.Rows(scratch)) {
-      if (!NumericKey(pos.name) || !rec.embedded || (startup && !recovered.Account(rec, 1))) return Corrupt();
+      if (!NumericKey(pos.name) || !rec.embedded || (startup && !recovered.Account(rec, 1, backend_))) return Corrupt();
       auto id = SegmentId{NumberAt(pos.name, 9), pos.rank};
       if (!id.low || !id.high || !data.insert(id).second) return Corrupt();
     }
@@ -372,7 +322,14 @@ Status Journal::Replace(bool startup) {
   stats_.tail_bytes = stats_.checkpoint_bytes = segment_->Size();
   stats_.segments = 1 + sealed_.size();
   stats_.storage_bytes = segment_->Size();
-  for (const auto& [id, other] : sealed_) stats_.storage_bytes += other->Size();
+  stats_.meta_physical_bytes = PhysicalBytes(segment_->Size());
+  for (const auto& [id, other] : sealed_) {
+    stats_.storage_bytes += other->Size();
+    stats_.meta_physical_bytes += PhysicalBytes(other->Size());
+  }
+  const auto sweep = backend_.Sweeps();
+  stats_.gc_sweep_unlinks = sweep.unlinks;
+  stats_.gc_sweep_errors = sweep.errors;
   stats_.sparse_segments += sparse;
   if (previous > stats_.storage_bytes) stats_.reclaimed_bytes += previous - stats_.storage_bytes;
   if (!startup) {

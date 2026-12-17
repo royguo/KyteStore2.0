@@ -67,6 +67,7 @@ class Journal {
   Status ReadContents(std::span<ContentRead> requests, bool demand = true,
                       const std::map<SegmentId, Segment*>* data = nullptr);
   Status Checkpoint();
+  uint64_t PhysicalBytes(uint64_t length) const { return backend_.PhysicalBytes(length); }
   Stats& Metrics() { return stats_; }
   Index::const_iterator Range(Inode table, const Position& key) const {
     auto it = index_.upper_bound({table, key});

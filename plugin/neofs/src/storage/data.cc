@@ -41,22 +41,6 @@ bool UsageRecord::Decode(std::string_view bytes) {
   }
   return d.Done();
 }
-void BackPointer::Append(Encoder& e) const {
-  e.U32(kDataMagic);
-  e.U64(inode);
-  e.U64(index);
-  e.U32(length);
-}
-bool BackPointer::Decode(std::string_view bytes) {
-  if (bytes.size() != kDataHeader) return false;
-  Decoder d(bytes);
-  if (d.U32() != kDataMagic) return false;
-  inode = d.U64();
-  index = d.U64();
-  length = d.U32();
-  return d.Done() && Sequence(inode) && !IsStriped(inode) && length && length <= kMaxFileBytes &&
-         index <= INT64_MAX / kMaxFileBytes;
-}
 BackPointer DataLog::Tail(Stream stream) const {
   const auto& writers = streams_[static_cast<size_t>(stream)];
   return writers.empty() ? BackPointer{} : writers.back().tail;

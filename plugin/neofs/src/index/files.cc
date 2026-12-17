@@ -8,7 +8,10 @@ template <class Bytes>
 std::string BasicFile<Bytes>::Encode() const {
   Encoder e;
   e.VarUInt(size);
-  e.U8((unlinked ? 4 : 0) | (first.length ? 2 : !small.empty() ? 1 : 0));
+  // Keep the common one-name image and the zero-name marker compact.
+  // Only a multiply linked inode pays for an explicit count.
+  e.U8((!nlink ? 4 : nlink > 1 ? 8 : 0) | (first.length ? 2 : !small.empty() ? 1 : 0));
+  if (nlink > 1) e.VarUInt(nlink);
   if (first.length)
     e.bytes += first.Encode();
   else
@@ -21,8 +24,14 @@ bool BasicFile<Bytes>::Decode(std::string_view bytes) {
   Decoder d(bytes);
   size = d.VarUInt();
   auto kind = d.U8();
-  if (size > INT64_MAX || kind > 6) return false;
-  unlinked = kind & 4;
+  if (size > INT64_MAX || kind > 10) return false;
+  if (kind & 8) {
+    const auto count = d.VarUInt();
+    if (count < 2 || count > UINT32_MAX) return false;
+    nlink = static_cast<uint32_t>(count);
+  } else if (kind & 4) {
+    nlink = 0;
+  }
   if ((kind & 3) == 2) {
     if (!first.Decode(0, d.Take(d.Left())) || first.length > size) return false;
   } else if ((kind & 3) == 1) {
@@ -217,7 +226,9 @@ Status Files::Assign(std::span<const Contents> input, Op operation) {
       File old;
       auto s = Load(item.inode, old);
       if (!s.ok()) return s;
-      if (old.unlinked) return Error(KYTESTORE_NOT_FOUND);
+      if (!old.nlink) return Error(KYTESTORE_NOT_FOUND);
+      // Replacing contents preserves all directory bindings of this inode.
+      images[i].nlink = old.nlink;
       if (item.bytes.size() > limit_ && item.bytes.size() == old.size && old.size <= kMaxFileBytes)
         images[i].first = old.first;
       if (old.size <= kMaxFileBytes) {

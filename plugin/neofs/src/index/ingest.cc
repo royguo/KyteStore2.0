@@ -25,13 +25,13 @@ Status FileSystem::Ingest(const Request& r, Reply& out) {
       return Error(KYTESTORE_CONFLICT);
     s = files.Load(id, file);
     if (!s.ok()) return s;
-    if (!file.unlinked) return Error(KYTESTORE_CORRUPTION);
+    if (file.nlink) return Error(KYTESTORE_CORRUPTION);
     if (file.size != r.destination) return Error(KYTESTORE_OFFSET_MISMATCH);
   } else {
     auto seq = journal_.Next();
     if (seq >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
     id = (seq << 16) | config_.shard;
-    file.unlinked = true;
+    file.nlink = 0;
   }
   if (!r.token || last) {
     // Two producers can race. Only the final conditional insert decides.
@@ -40,7 +40,7 @@ Status FileSystem::Ingest(const Request& r, Reply& out) {
     if (!s.ok()) return s;
     if (existing) return Error(KYTESTORE_ALREADY_EXISTS);
   }
-  file.unlinked = !last;
+  file.nlink = last ? 1 : 0;
   auto s = files.Write(id, file, r.destination, r.Bytes());
   if (!s.ok()) return s;
   if (last) {
@@ -53,7 +53,7 @@ Status FileSystem::Ingest(const Request& r, Reply& out) {
   if (s.ok()) s = t.Stage(config_.capacity);
   if (!s.ok()) return s;
   if (!r.token) journal_.AdvanceTo(Sequence(id) + 1);
-  out.entries.push_back({r.name, id, false, file.size});
+  out.entries.push_back({r.name, id, false, file.size, file.nlink});
   return {};
 }
 }  // namespace neofs

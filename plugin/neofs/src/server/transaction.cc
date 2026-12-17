@@ -11,11 +11,11 @@ Status Service::Exchange(uint16_t shard, const Request& r, Reply& out) {
   out = std::move(job.reply);
   return Error(job.code);
 }
-Status Service::Save(const Move& m) {
+Status Service::Save(const NamespaceEdit& m) {
   Reply out;
   return Exchange(0, Command(Phase::SaveDecision, m.Encode()), out);
 }
-Status Service::Finish(Move& m) {
+Status Service::Finish(NamespaceEdit& m) {
   if (m.state == Decision::Idle) return {};
   auto owners = m.Participants(count_);
   auto send = [&](Phase phase) {
@@ -28,8 +28,8 @@ Status Service::Finish(Move& m) {
     }
     return result;
   };
-  // All homes stay locked until every journal contains the edit. After a
-  // crash an undecided move always aborts, a committed move always redoes.
+  // All homes stay locked until every journal contains the edit. Recovery
+  // aborts undecided edits and replays committed ones, including count updates.
   if (m.state == Decision::Committed) {
     auto s = send(Phase::Apply);
     if (!s.ok()) return s;
@@ -46,7 +46,7 @@ Status Service::Coordinate(const Request* edit) {
   Reply out;
   auto s = Exchange(0, Command(Phase::LoadDecision), out);
   if (!s.ok()) return s;
-  Move m;
+  NamespaceEdit m;
   if (!m.Decode(out.data, count_)) return Error(KYTESTORE_CORRUPTION);
   s = Finish(m);
   if (!s.ok() || !edit) return s;
@@ -63,7 +63,12 @@ Status Service::Coordinate(const Request* edit) {
   s = probe(edit->parent, edit->name, src);
   if (!s.ok()) return s;
   if (!src.inode) return Error(KYTESTORE_NOT_FOUND);
-  if (IsRename(edit->op)) {
+  if (edit->op == Op::Link) {
+    // A link never consumes the target. Check absence under its owner's
+    // Prepare lock, saving a separate destination lookup.
+    if (src.directory) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (edit->parent == edit->destination && edit->name == edit->data) return Error(KYTESTORE_ALREADY_EXISTS);
+  } else if (IsRename(edit->op)) {
     if (edit->parent == edit->destination && edit->name == edit->data) return {};
     s = probe(edit->destination, edit->data, dst);
     if (!s.ok()) return s;

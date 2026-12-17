@@ -168,6 +168,8 @@ void Workload::Paths(const std::string& prefix) {
   std::vector<FileHandle> handles(n);
   Phase("OpenFile.path", n, [&](Sdk& s, size_t i) { Verify(s.OpenFile(paths[i], handles[i]), "open by path"); });
   for (auto h : handles) Verify(clients_.front()->CloseFile(h), "release file");
+  Phase("Link.path", n, [&](Sdk& s, size_t i) { Verify(s.Link(paths[i], moved[i]), "link by path"); });
+  for (auto& link : moved) Verify(clients_.front()->Unlink(link), "remove alias");
   Phase("Rename.path", n, [&](Sdk& s, size_t i) { Verify(s.Rename(paths[i], moved[i]), "rename by path"); });
   Phase("Unlink.path", n, [&](Sdk& s, size_t i) { Verify(s.Unlink(moved[i]), "unlink by path"); });
   Phase("Rmdir.path", n, [&](Sdk& s, size_t i) { Verify(s.Rmdir(dirs[i] + "/child"), "remove child"); });
@@ -440,6 +442,9 @@ void Workload::Moves(DirectoryHandle dir) {
     std::vector<std::string> away;
     for (unsigned i = 0; i < n; ++i) away.push_back(Target(dir, names_[i], true));
     Phase(
+        "Link.cross", n, [&](Sdk& s, size_t i) { Verify(s.Link(dir, names_[i], dir, away[i]), "link out"); }, 1, 1);
+    for (auto& link : away) Verify(setup.Unlink(dir, link), "remove foreign alias");
+    Phase(
         "Rename.cross", n, [&](Sdk& s, size_t i) { Verify(s.Rename(dir, names_[i], dir, away[i]), "move out"); }, 1, 1);
     Phase("ReadFile.moved", n * passes_, [&](Sdk& s, size_t i) {
       std::string data;
@@ -450,6 +455,8 @@ void Workload::Moves(DirectoryHandle dir) {
   }
   std::vector<std::string> renamed;
   for (auto& name : names_) renamed.push_back(Target(dir, name));
+  Phase("Link", count_, [&](Sdk& s, size_t i) { Verify(s.Link(dir, names_[i], dir, renamed[i]), "local link"); });
+  for (auto& link : renamed) Verify(setup.Unlink(dir, link), "remove alias");
   Phase("Rename", count_, [&](Sdk& s, size_t i) { Verify(s.Rename(dir, names_[i], dir, renamed[i]), "local rename"); });
   for (unsigned i = 0; i < count_; ++i) {
     Entry e;
