@@ -69,8 +69,17 @@ using Changes = std::map<PageKey, Page>;
 
 // Sequence zero is never issued. These page domains cannot be addressed as user directories.
 // Internal keys start with a NUL (forbidden in names), followed by two big-endian integers.
-enum Table : Inode { kInodes = 2, kExtents, kDataCatalog, kTransactions, kParentLinks, kOpenFiles, kRetiredFiles };
-inline bool Internal(Inode id) { return id >= kInodes && id <= kRetiredFiles; }
+enum Table : Inode {
+  kInodes = 2,
+  kExtents,
+  kDataCatalog,
+  kTransactions,
+  kParentLinks,
+  kOpenFiles,
+  kRetiredFiles,
+  kDirectoryTimes
+};
+inline bool Internal(Inode id) { return id >= kInodes && id <= kDirectoryTimes; }
 inline bool NumericKey(std::string_view key) { return key.size() == 17 && !key.front(); }
 inline uint64_t NumberAt(std::string_view name, size_t start) {
   uint64_t n = 0;

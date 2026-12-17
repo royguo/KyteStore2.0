@@ -1,0 +1,4 @@
+NEOFS_1 {
+  global: neofs_*;
+  local: *;
+};

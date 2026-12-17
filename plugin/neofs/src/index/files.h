@@ -1,6 +1,7 @@
 #pragma once
 
 #include "components/write_plan.h"
+#include "index/times.h"
 #include "storage/data.h"
 
 namespace neofs {
@@ -9,6 +10,7 @@ namespace neofs {
 template <class Bytes>
 struct BasicFile {
   uint64_t size = 0;   // Logical EOF in bytes, bounded by INT64_MAX.
+  Times times{};       // Shared by all names of this inode.
   Bytes small;         // Inode-resident content when nonempty.
   FileExtent first{};  // Contiguous range starting at block zero. Empty for inline files or leading holes.
   uint32_t nlink = 1;  // Visible names. Zero while uploading, open after unlink, or awaiting bounded deletion.

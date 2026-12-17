@@ -73,7 +73,9 @@ inline size_t CompatiblePrefix(std::span<Job*> jobs, uint32_t read_group_items =
   size_t items = 0, count = 0, payload = 0;
   for (const auto* job : jobs) {
     const auto& r = job->request;
-    if (r.direct || r.op != first.op || r.parent != first.parent || r.destination != first.destination) break;
+    if (r.direct || r.op != first.op || r.limit != first.limit || r.parent != first.parent ||
+        r.destination != first.destination)
+      break;
     items += std::max<size_t>(r.batch.size(), 1);
     if (items > limit) break;
     if (first.op == Op::Create) {

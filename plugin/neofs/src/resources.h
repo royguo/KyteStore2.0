@@ -1,6 +1,6 @@
 #pragma once
 #include "kytestore/cpp/sdk.h"
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs {
 inline constexpr uint64_t kMiB = 1ull << 20;

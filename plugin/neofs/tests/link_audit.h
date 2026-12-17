@@ -9,7 +9,7 @@ namespace neofs::test {
 // Run only after writers have stopped and all participants have recovered.
 // ListFiles has no cross-shard snapshot. This test deliberately pays for an
 // independent whole-tree count outside the NM startup and GC paths.
-inline void CheckLinkCounts(const Sdk& sdk) {
+inline void CheckLinkCounts(const Client& sdk) {
   struct Names {
     uint32_t expected;  // Count reported by the first visible name.
     uint64_t seen;      // Entries found across all directories and shards.

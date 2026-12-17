@@ -32,6 +32,8 @@ Status FileSystem::LocalMove(const Request& r, Tables& t, bool defer) {
     removed = dest->inode;
     if (moved.directory) {
       if (!Empty(removed)) return Error(KYTESTORE_BUSY);
+      s = t.Drop(kDirectoryTimes, removed);
+      if (!s.ok()) return s;
     } else {
       s = DropLink(t, removed);
       if (!s.ok()) return s;
@@ -50,7 +52,7 @@ Status FileSystem::LocalMove(const Request& r, Tables& t, bool defer) {
 
 Status FileSystem::Rename(const Request& r, Reply& out) {
   if (r.batch.empty()) {
-    Tables t(journal_);
+    Tables t(journal_, Tables::Access::Edit, Now());
     return LocalMove(r, t);
   }
   out.results.reserve(r.batch.size());
@@ -59,7 +61,7 @@ Status FileSystem::Rename(const Request& r, Reply& out) {
   // caller order against a private edit. No parent links change here.
   if (r.op == Op::Rename && (r.parent == r.destination || r.batch.size() > 1) && parents_.Contains(r.parent) &&
       parents_.Contains(r.destination)) {
-    Tables t(journal_);
+    Tables t(journal_, Tables::Access::Edit, Now());
     std::vector<Position> keys;
     std::vector<PageKey> targets;
     keys.reserve(r.batch.size());
@@ -87,7 +89,7 @@ Status FileSystem::Rename(const Request& r, Reply& out) {
   // Replacements can retire an inode and a change of parent can affect
   // cycle checks. Finish each such edit before interpreting the next pair.
   for (const auto& item : r.batch) {
-    Tables t(journal_);
+    Tables t(journal_, Tables::Access::Edit, Now());
     auto s = LocalMove({r.op, r.parent, item.name, r.destination, item.data}, t);
     if (s.code == KYTESTORE_CORRUPTION || s.code == KYTESTORE_CRC_FAILED || s.code == KYTESTORE_INTERNAL) return s;
     out.results.push_back({s, {}, {}});

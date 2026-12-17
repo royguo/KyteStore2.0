@@ -42,6 +42,7 @@ class FileSystem final : public Directory {
   Status Expire(bool& changed);
   Status CreateAndOpen(Tables&, const Request&, Reply&);
   Status Grant(Tables&, Inode, uint64_t token, Reply&);
+  Status RenewBatch(const Request&, Reply&);
   Status UpdateLease(Tables&, Inode, uint64_t token);
   std::function<uint64_t()> clock_;  // Test clock in Unix milliseconds. Empty selects system time.
   Position expiration_cursor_;       // Next open-file leaf to visit. Recovery may safely reset it.

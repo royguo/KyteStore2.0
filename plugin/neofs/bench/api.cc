@@ -4,7 +4,7 @@
 
 #include "workload.h"
 
-namespace neofs::bench {
+namespace neofs::sdk::bench {
 void Workload::ApiRound(uint32_t round) {
   round_ = round;
   auto& setup = *clients_.front();
@@ -12,49 +12,51 @@ void Workload::ApiRound(uint32_t round) {
   auto local = std::max(65536u, count_);
   FilesystemInfo format;
   Verify(setup.GetFilesystemInfo(format), "format");
-  Phase("GetFilesystemInfo", local, [&](Sdk& s, size_t) {
+  Phase("GetFilesystemInfo", local, [&](Client& s, size_t) {
     FilesystemInfo info;
     Verify(s.GetFilesystemInfo(info), "format");
     Require(info == format, "filesystem identity");
   });
-  Phase("GetClientStats", local, [&](Sdk& s, size_t) { Require(s.GetClientStats().max_calls > 0, "client limits"); });
-  Phase("GetDirectoryShards", local, [&](Sdk& s, size_t) {
+  Phase("GetClientStats", local,
+        [&](Client& s, size_t) { Require(s.GetClientStats().max_calls > 0, "client limits"); });
+  Phase("GetDirectoryShards", local, [&](Client& s, size_t) {
     std::vector<uint16_t> result;
     Verify(s.GetDirectoryShards("/", result), "root shards");
     Require(result.size() == shards, "root width");
   });
-  Phase("ShardFor", local, [&](Sdk& s, size_t i) {
+  Phase("ShardFor", local, [&](Client& s, size_t i) {
     uint16_t shard = 0;
     Verify(s.ShardFor("/", names_[i], shard), "placement");
     Require(shard < shards, "placement bounds");
   });
   std::vector<uint64_t> hashes;
   for (const auto& name : names_) hashes.push_back(DirectoryHash(name));
-  Phase("DirectoryHash", local, [&](Sdk&, size_t i) { Require(DirectoryHash(names_[i]) == hashes[i], "stable hash"); });
-  Phase("Mkdir", count_, [&](Sdk& s, size_t i) {
+  Phase("DirectoryHash", local,
+        [&](Client&, size_t i) { Require(DirectoryHash(names_[i]) == hashes[i], "stable hash"); });
+  Phase("Mkdir", count_, [&](Client& s, size_t i) {
     Entry e;
     Verify(s.Mkdir("/", names_[i], e, DirectoryOptions{1}), "local directory");
     Require(e.directory && !e.IsStriped(), "local layout");
   });
-  Phase("Rmdir", count_, [&](Sdk& s, size_t i) { Verify(s.Rmdir("/", names_[i]), "local removal"); });
+  Phase("Rmdir", count_, [&](Client& s, size_t i) { Verify(s.Rmdir("/", names_[i]), "local removal"); });
   // A striped directory is permanent on this disposable filesystem.
   auto width = std::min(128u, count_);
   std::vector<Entry> dirs(width);
   const auto prefix = "api-" + std::to_string(round) + "-";
-  Phase("Mkdir.layout", width, [&](Sdk& s, size_t i) {
+  Phase("Mkdir.layout", width, [&](Client& s, size_t i) {
     Verify(s.Mkdir("/", prefix + names_[i], dirs[i], DirectoryLayout::kStriped), "striped directory");
     Require(dirs[i].directory && dirs[i].IsStriped(), "striped layout");
   });
-  Phase("IsStriped", local, [&](Sdk&, size_t i) { Require(dirs[i % width].IsStriped(), "striped bit"); });
+  Phase("IsStriped", local, [&](Client&, size_t i) { Require(dirs[i % width].IsStriped(), "striped bit"); });
   DirectoryHandle dir;
   const auto path = "/" + dirs.front().name;
   Verify(setup.OpenDir(path, dir), "open dataset");
-  Phase("OpenDir", count_, [&](Sdk& s, size_t) {
+  Phase("OpenDir", count_, [&](Client& s, size_t) {
     DirectoryHandle opened;
     Verify(s.OpenDir(path, opened), "open directory");
   });
   Phase(
-      "FSync.directory", 1, [&](Sdk& s, size_t) { Verify(s.FSync(dir), "directory barrier"); }, 1, 1);
+      "FSync.directory", 1, [&](Client& s, size_t) { Verify(s.FSync(dir), "directory barrier"); }, 1, 1);
   Paths(prefix);
   FilesByName(dir);
   Lists(dir);
@@ -76,7 +78,7 @@ void Workload::Paths(const std::string& prefix) {
     paths.push_back(dirs.back() + "/item");
     moved.push_back(dirs.back() + "/moved");
   }
-  Phase("Mkdir.path", n, [&](Sdk& s, size_t i) {
+  Phase("Mkdir.path", n, [&](Client& s, size_t i) {
     Entry e;
     Verify(s.Mkdir(dirs[i], e), "create parent");
   });
@@ -86,98 +88,137 @@ void Workload::Paths(const std::string& prefix) {
     temp_dirs.push_back(dir + "/temp-dir-XXXXXX");
     temp_names.push_back(dir + "/temp-file-XXXXXX");
   }
-  Phase("Mkdtemp", n, [&](Sdk& s, size_t i) { Verify(s.Mkdtemp(temp_dirs[i]), "temporary directory"); });
-  Phase("Mkstemp", n, [&](Sdk& s, size_t i) { Verify(s.Mkstemp(temp_names[i], temporary[i]), "temporary file"); });
+  Phase("Mkdtemp", n, [&](Client& s, size_t i) { Verify(s.Mkdtemp(temp_dirs[i]), "temporary directory"); });
+  Phase("Mkstemp", n, [&](Client& s, size_t i) { Verify(s.Mkstemp(temp_names[i], temporary[i]), "temporary file"); });
   for (unsigned i = 0; i < n; ++i) {
     Verify(clients_.front()->CloseFile(temporary[i]), "close temporary");
     Verify(clients_.front()->Unlink(temp_names[i]), "remove temporary");
     Verify(clients_.front()->Rmdir(temp_dirs[i]), "remove temporary directory");
   }
-  Phase("Mkdir.path.layout", n, [&](Sdk& s, size_t i) {
+  Phase("Mkdir.path.layout", n, [&](Client& s, size_t i) {
     Entry e;
     Verify(s.Mkdir(dirs[i] + "/child", e, DirectoryLayout::kLocal), "create child");
   });
-  Phase("CreateFile.path", n, [&](Sdk& s, size_t i) {
+  Phase("CreateFile.path", n, [&](Client& s, size_t i) {
     Entry e;
     Verify(s.CreateFile(paths[i], e, value_), "create by path");
   });
   Phase(
       "StatFS", 1,
-      [&](Sdk& s, size_t) {
+      [&](Client& s, size_t) {
         FilesystemUsage usage;
         Verify(s.StatFS(usage), "namespace usage");
         Require(usage.logical_bytes && usage.physical_bytes >= usage.logical_bytes, "retained bytes");
       },
       1, 1);
-  Phase("Exists", n, [&](Sdk& s, size_t i) {
+  const auto local = std::max(65536u, count_);
+  Phase("GetUri", local, [&](Client& s, size_t) {
+    std::string x;
+    Verify(s.GetUri(x), "URI");
+  });
+  Phase("GetWorkingDirectory", local, [&](Client& s, size_t) {
+    std::string x;
+    Verify(s.GetWorkingDirectory(x), "cwd");
+  });
+  Phase("SetWorkingDirectory", local, [&](Client& s, size_t) { Verify(s.SetWorkingDirectory("/"), "use root"); });
+  Phase("ResolvePath", local, [&](Client& s, size_t) {
+    std::string x;
+    Verify(s.ResolvePath("./file", x), "resolve");
+  });
+  Phase("MakeQualified", local, [&](Client& s, size_t) {
+    std::string x;
+    Verify(s.MakeQualified("./file", x), "qualify");
+  });
+  Phase("GetDefaultBlockSize", local, [&](Client& s, size_t) { Require(s.GetDefaultBlockSize() > 0, "split size"); });
+  Phase("GetDefaultReplication", local,
+        [&](Client& s, size_t) { Require(s.GetDefaultReplication() > 0, "replication"); });
+  Phase(
+      "GetStatus", 1,
+      [&](Client& s, size_t) {
+        FilesystemStatus x;
+        Verify(s.GetStatus(x), "usage");
+      },
+      1, 1);
+  Phase("SetTimes", n, [&](Client& s, size_t i) { Verify(s.SetTimes(paths[i], 1000), "mtime"); });
+  auto accept = [](std::string_view, const FileInfo&) { return Status{}; };
+  Phase("ListStatus", n, [&](Client& s, size_t i) { Verify(s.ListStatus(dirs[i], accept), "direct"); });
+  Phase("ListFiles.recursive", n,
+        [&](Client& s, size_t i) { Verify(s.ListFiles(dirs[i], true, accept), "recursive"); });
+  Phase("GetContentSummary", n, [&](Client& s, size_t i) {
+    ContentSummary x;
+    Verify(s.GetContentSummary(dirs[i], x), "summary");
+  });
+  Phase("Exists", n, [&](Client& s, size_t i) {
     bool exists;
     Verify(s.Exists(paths[i], exists), "exists");
     Require(exists, "file found");
   });
-  Phase("MkdirAll", n, [&](Sdk& s, size_t i) { Verify(s.MkdirAll(dirs[i] + "/child/nested"), "create nested"); });
-  Phase("Remove", n, [&](Sdk& s, size_t i) { Verify(s.Remove(dirs[i] + "/child/nested"), "remove nested"); });
+  Phase("MkdirAll", n, [&](Client& s, size_t i) { Verify(s.MkdirAll(dirs[i] + "/child/nested"), "create nested"); });
+  Phase("Remove", n, [&](Client& s, size_t i) { Verify(s.Remove(dirs[i] + "/child/nested"), "remove nested"); });
   auto walks = std::make_unique<DirectoryStream[]>(n);
-  Phase("OpenDir.stream", n, [&](Sdk& s, size_t i) { Verify(s.OpenDir(dirs[i], walks[i]), "open walk"); });
-  Phase("ReadDir", n, [&](Sdk& s, size_t i) {
+  Phase("OpenDir.stream", n, [&](Client& s, size_t i) { Verify(s.OpenDir(dirs[i], walks[i]), "open walk"); });
+  Phase("ReadDir", n, [&](Client& s, size_t i) {
     std::optional<FileInfo> entry;
     Verify(s.ReadDir(walks[i], entry), "read directory");
     Require(entry && (entry->name == "item" || entry->name == "child"), "directory entry");
   });
   std::vector<DirectoryHandle> resolved(n);
   std::vector<DirectoryPosition> positions(n);
-  Phase("GetDirHandle", n, [&](Sdk& s, size_t i) { Verify(s.GetDirHandle(walks[i], resolved[i]), "walk handle"); });
-  Phase("TellDir", n, [&](Sdk& s, size_t i) { Verify(s.TellDir(walks[i], positions[i]), "save cursor"); });
-  Phase("SeekDir", n, [&](Sdk& s, size_t i) { Verify(s.SeekDir(walks[i], positions[i]), "restore cursor"); });
-  Phase("RewindDir", n, [&](Sdk& s, size_t i) { Verify(s.RewindDir(walks[i]), "rewind"); });
-  Phase("CloseDir", n, [&](Sdk& s, size_t i) { Verify(s.CloseDir(walks[i]), "close walk"); });
-  Phase("OpenDir.handle", n, [&](Sdk& s, size_t i) { Verify(s.OpenDir(resolved[i], walks[i]), "walk from handle"); });
+  Phase("GetDirHandle", n, [&](Client& s, size_t i) { Verify(s.GetDirHandle(walks[i], resolved[i]), "walk handle"); });
+  Phase("TellDir", n, [&](Client& s, size_t i) { Verify(s.TellDir(walks[i], positions[i]), "save cursor"); });
+  Phase("SeekDir", n, [&](Client& s, size_t i) { Verify(s.SeekDir(walks[i], positions[i]), "restore cursor"); });
+  Phase("RewindDir", n, [&](Client& s, size_t i) { Verify(s.RewindDir(walks[i]), "rewind"); });
+  Phase("CloseDir", n, [&](Client& s, size_t i) { Verify(s.CloseDir(walks[i]), "close walk"); });
+  Phase("OpenDir.handle", n,
+        [&](Client& s, size_t i) { Verify(s.OpenDir(resolved[i], walks[i]), "walk from handle"); });
   for (unsigned i = 0; i < n; ++i) Verify(clients_.front()->CloseDir(walks[i]), "close second walk");
-  Phase("Stat.path", n, [&](Sdk& s, size_t i) {
+  Phase("Stat.path", n, [&](Client& s, size_t i) {
     FileInfo info;
     Verify(s.Stat(paths[i], info), "stat by path");
     Require(info.name == "item" && info.size == value_.size() && !info.directory, "stat attributes");
   });
-  Phase("ReadFile.path", n, [&](Sdk& s, size_t i) {
+  Phase("ReadFile.path", n, [&](Client& s, size_t i) {
     std::string data;
     Verify(s.ReadFile(paths[i], data), "read by path");
     Require(data == value_, "path contents");
   });
-  Phase("ReadFileAsync.path", n, [&](Sdk& s, size_t i) {
+  Phase("ReadFileAsync.path", n, [&](Client& s, size_t i) {
     auto result = s.ReadFileAsync(paths[i]).get();
     Verify(result.status, "async read by path");
     Require(result.data == value_, "async path contents");
   });
-  Phase("WriteFile.path", n, [&](Sdk& s, size_t i) { Verify(s.WriteFile(paths[i], replacement_), "write by path"); });
-  Phase("PWrite.path", n, [&](Sdk& s, size_t i) { Verify(s.PWrite(paths[i], 0, value_), "positioned write"); });
-  Phase("PRead.path", n, [&](Sdk& s, size_t i) {
+  Phase("WriteFile.path", n,
+        [&](Client& s, size_t i) { Verify(s.WriteFile(paths[i], replacement_), "write by path"); });
+  Phase("PWrite.path", n, [&](Client& s, size_t i) { Verify(s.PWrite(paths[i], 0, value_), "positioned write"); });
+  Phase("PRead.path", n, [&](Client& s, size_t i) {
     std::string data;
     Verify(s.PRead(paths[i], 0, value_.size(), data), "positioned read");
     Require(data == value_, "positioned contents");
   });
-  Phase("PReadAsync.path", n, [&](Sdk& s, size_t i) {
+  Phase("PReadAsync.path", n, [&](Client& s, size_t i) {
     auto result = s.PReadAsync(paths[i], 0, value_.size()).get();
     Verify(result.status, "async read by path");
     Require(result.data == value_, "async path contents");
   });
-  Phase("Append.path", n, [&](Sdk& s, size_t i) {
+  Phase("Append.path", n, [&](Client& s, size_t i) {
     uint64_t offset;
     Verify(s.Append(paths[i], "x", offset), "append by path");
     Require(offset == value_.size(), "path append offset");
   });
-  Phase("Truncate.path", n, [&](Sdk& s, size_t i) { Verify(s.Truncate(paths[i], 0), "truncate by path"); });
+  Phase("Truncate.path", n, [&](Client& s, size_t i) { Verify(s.Truncate(paths[i], 0), "truncate by path"); });
   std::vector<FileHandle> handles(n);
-  Phase("OpenFile.path", n, [&](Sdk& s, size_t i) { Verify(s.OpenFile(paths[i], handles[i]), "open by path"); });
+  Phase("OpenFile.path", n, [&](Client& s, size_t i) { Verify(s.OpenFile(paths[i], handles[i]), "open by path"); });
   for (auto h : handles) Verify(clients_.front()->CloseFile(h), "release file");
-  Phase("Link.path", n, [&](Sdk& s, size_t i) { Verify(s.Link(paths[i], moved[i]), "link by path"); });
+  Phase("Link.path", n, [&](Client& s, size_t i) { Verify(s.Link(paths[i], moved[i]), "link by path"); });
   for (auto& link : moved) Verify(clients_.front()->Unlink(link), "remove alias");
-  Phase("Rename.path", n, [&](Sdk& s, size_t i) { Verify(s.Rename(paths[i], moved[i]), "rename by path"); });
-  Phase("Unlink.path", n, [&](Sdk& s, size_t i) { Verify(s.Unlink(moved[i]), "unlink by path"); });
-  Phase("Rmdir.path", n, [&](Sdk& s, size_t i) { Verify(s.Rmdir(dirs[i] + "/child"), "remove child"); });
+  Phase("Rename.path", n, [&](Client& s, size_t i) { Verify(s.Rename(paths[i], moved[i]), "rename by path"); });
+  Phase("Unlink.path", n, [&](Client& s, size_t i) { Verify(s.Unlink(moved[i]), "unlink by path"); });
+  Phase("Rmdir.path", n, [&](Client& s, size_t i) { Verify(s.Rmdir(dirs[i] + "/child"), "remove child"); });
   for (auto& dir : dirs) Verify(clients_.front()->Rmdir(dir), "remove path parent");
 }
 
 void Workload::FilesByName(DirectoryHandle dir) {
-  Phase("CreateFile", count_, [&](Sdk& s, size_t i) {
+  Phase("CreateFile", count_, [&](Client& s, size_t i) {
     Entry e;
     Verify(s.CreateFile(dir, names_[i], e, value_), "create");
     Require(!e.directory && e.size == value_.size() && e.inode, "create attributes");
@@ -185,33 +226,34 @@ void Workload::FilesByName(DirectoryHandle dir) {
   });
   Require(std::unordered_set<Inode>(ids_.begin(), ids_.end()).size() == count_, "unique identities");
   auto reads = count_ * passes_;
-  Phase("Stat", reads, [&](Sdk& s, size_t i) {
+  Phase("Stat", reads, [&](Client& s, size_t i) {
     Entry e;
     Verify(s.Stat(dir, names_[i], e), "lookup");
     Require(e.inode == ids_[i] && e.size == value_.size(), "lookup identity");
   });
   std::vector<std::string> absent;
   for (const auto& name : names_) absent.push_back("no-" + name);
-  Phase("Stat.miss", reads, [&](Sdk& s, size_t i) {
+  Phase("Stat.miss", reads, [&](Client& s, size_t i) {
     Entry e;
     Require(s.Stat(dir, absent[i], e).code == KYTESTORE_NOT_FOUND, "absent lookup");
   });
-  Phase("ReadFile", reads, [&](Sdk& s, size_t i) {
+  Phase("ReadFile", reads, [&](Client& s, size_t i) {
     std::string bytes;
     Verify(s.ReadFile(dir, names_[i], bytes), "whole read");
     Require(bytes == value_, "whole read bytes");
   });
-  Phase("WriteFile", count_, [&](Sdk& s, size_t i) { Verify(s.WriteFile(dir, names_[i], replacement_), "replace"); });
-  Phase("PRead.name", reads, [&](Sdk& s, size_t i) {
+  Phase("WriteFile", count_,
+        [&](Client& s, size_t i) { Verify(s.WriteFile(dir, names_[i], replacement_), "replace"); });
+  Phase("PRead.name", reads, [&](Client& s, size_t i) {
     std::string bytes;
     Verify(s.PRead(dir, names_[i], 0, value_.size(), bytes), "positioned read");
     Require(bytes == replacement_, "replaced bytes");
   });
   Phase("PWrite.name", count_,
-        [&](Sdk& s, size_t i) { Verify(s.PWrite(dir, names_[i], 0, value_), "positioned overwrite"); });
+        [&](Client& s, size_t i) { Verify(s.PWrite(dir, names_[i], 0, value_), "positioned overwrite"); });
   Phase("PWrite.partial", count_,
-        [&](Sdk& s, size_t i) { Verify(s.PWrite(dir, names_[i], value_.size() / 2, "p"), "partial overwrite"); });
-  Phase("Append.name", count_, [&](Sdk& s, size_t i) {
+        [&](Client& s, size_t i) { Verify(s.PWrite(dir, names_[i], value_.size() / 2, "p"), "partial overwrite"); });
+  Phase("Append.name", count_, [&](Client& s, size_t i) {
     uint64_t offset;
     Verify(s.Append(dir, names_[i], replacement_, offset), "append");
     Require(offset == value_.size(), "append offset");
@@ -219,22 +261,23 @@ void Workload::FilesByName(DirectoryHandle dir) {
   auto expected = value_;
   expected[value_.size() / 2] = 'p';
   expected += replacement_;
-  Phase("PRead.extended", reads, [&](Sdk& s, size_t i) {
+  Phase("PRead.extended", reads, [&](Client& s, size_t i) {
     std::string data;
     Verify(s.PRead(dir, names_[i], 0, expected.size(), data), "two ranges");
     Require(data == expected, "append bytes");
   });
   Phase("Truncate.name", count_,
-        [&](Sdk& s, size_t i) { Verify(s.Truncate(dir, names_[i], value_.size()), "truncate"); });
+        [&](Client& s, size_t i) { Verify(s.Truncate(dir, names_[i], value_.size()), "truncate"); });
   // Cover both block-aligned replacement and two partial boundary blocks.
   const auto n = std::min(count_, 64u);
   std::string large(128u << 10, 'b');
-  Phase("PWrite.128KiB", n, [&](Sdk& s, size_t i) { Verify(s.PWrite(dir, names_[i], 0, large), "large overwrite"); });
+  Phase("PWrite.128KiB", n,
+        [&](Client& s, size_t i) { Verify(s.PWrite(dir, names_[i], 0, large), "large overwrite"); });
   std::string middle(large.size() - 2, 'c');
   Phase("PWrite.unaligned", n,
-        [&](Sdk& s, size_t i) { Verify(s.PWrite(dir, names_[i], 1, middle), "unaligned overwrite"); });
+        [&](Client& s, size_t i) { Verify(s.PWrite(dir, names_[i], 1, middle), "unaligned overwrite"); });
   large.replace(1, middle.size(), middle);
-  Phase("PRead.128KiB", n * passes_, [&](Sdk& s, size_t i) {
+  Phase("PRead.128KiB", n * passes_, [&](Client& s, size_t i) {
     std::string data;
     Verify(s.PRead(dir, names_[i % n], 0, large.size(), data), "large read");
     Require(data == large, "boundary contents");
@@ -242,7 +285,7 @@ void Workload::FilesByName(DirectoryHandle dir) {
   expected.resize(value_.size());
   for (unsigned i = 0; i < n; ++i)
     Verify(clients_.front()->WriteFile(dir, names_[i], expected), "restore small contents");
-  Phase("GetStats", count_, [&](Sdk& s, size_t i) {
+  Phase("GetStats", count_, [&](Client& s, size_t i) {
     Stats stats;
     Verify(s.GetStats(i % options_.shard_count, stats), "owner statistics");
     Require(stats.segments > 0, "active segment");
@@ -251,30 +294,35 @@ void Workload::FilesByName(DirectoryHandle dir) {
 
 void Workload::FilesByHandle(DirectoryHandle dir) {
   std::vector<FileHandle> handles(count_);
-  Phase("OpenFile", count_, [&](Sdk& s, size_t i) {
+  Phase("OpenFile", count_, [&](Client& s, size_t i) {
     Verify(s.OpenFile(dir, names_[i], handles[i]), "open");
     Require(handles[i].inode == ids_[i] && handles[i].token, "open identity");
   });
-  Phase("RenewFile", count_, [&](Sdk& s, size_t i) { Verify(s.RenewFile(handles[i]), "renew"); });
   auto expected = value_;
   expected[value_.size() / 2] = 'p';
-  Phase("FStat", count_, [&](Sdk& s, size_t i) {
+  Phase("ReadFully", count_, [&](Client& s, size_t i) {
+    std::string bytes;
+    Verify(s.ReadFully(handles[i], 0, expected.size(), bytes), "read fully");
+    Require(bytes == expected, "read fully contents");
+  });
+  Phase("RenewFile", count_, [&](Client& s, size_t i) { Verify(s.RenewFile(handles[i]), "renew"); });
+  Phase("FStat", count_, [&](Client& s, size_t i) {
     FileInfo info;
     Verify(s.FStat(handles[i], info), "handle stat");
     Require(info.inode == ids_[i] && info.size == expected.size(), "handle identity and size");
   });
   Phase(
       "FStatFS", 1,
-      [&](Sdk& s, size_t i) {
+      [&](Client& s, size_t i) {
         FilesystemUsage usage;
         Verify(s.FStatFS(handles[i], usage), "namespace usage by handle");
         Require(usage.logical_bytes && usage.physical_bytes >= usage.logical_bytes, "retained bytes");
       },
       1, 1);
   std::vector<FileHandle> duplicates(count_);
-  Phase("Dup", count_, [&](Sdk& s, size_t i) { Verify(s.Dup(handles[i], duplicates[i]), "duplicate handle"); });
-  Phase("SetAppend", count_, [&](Sdk& s, size_t i) { Verify(s.SetAppend(duplicates[i], true), "enable append"); });
-  Phase("GetFileFlags", count_, [&](Sdk& s, size_t i) {
+  Phase("Dup", count_, [&](Client& s, size_t i) { Verify(s.Dup(handles[i], duplicates[i]), "duplicate handle"); });
+  Phase("SetAppend", count_, [&](Client& s, size_t i) { Verify(s.SetAppend(duplicates[i], true), "enable append"); });
+  Phase("GetFileFlags", count_, [&](Client& s, size_t i) {
     FileFlags flags;
     Verify(s.GetFileFlags(handles[i], flags), "flags");
     Require(flags.append && flags.access == FileAccess::kReadWrite, "shared append");
@@ -283,71 +331,71 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     Verify(clients_.front()->SetAppend(h, false), "restore flags");
     Verify(clients_.front()->CloseFile(h), "close duplicate");
   }
-  Phase("Seek.hole", count_, [&](Sdk& s, size_t i) {
+  Phase("Seek.hole", count_, [&](Client& s, size_t i) {
     uint64_t pos;
     Verify(s.Seek(handles[i], 0, SeekWhence::kHole, pos), "seek implicit hole");
     Require(pos == expected.size(), "hole at eof");
   });
-  Phase("Seek.data", count_, [&](Sdk& s, size_t i) {
+  Phase("Seek.data", count_, [&](Client& s, size_t i) {
     uint64_t pos;
     Verify(s.Seek(handles[i], 0, SeekWhence::kData, pos), "seek data");
     Require(!pos, "data at zero");
   });
-  Phase("Read", count_, [&](Sdk& s, size_t i) {
+  Phase("Read", count_, [&](Client& s, size_t i) {
     std::string data;
     Verify(s.Read(handles[i], expected.size() + 1, data), "sequential read");
     Require(data == expected, "sequential bytes");
   });
-  Phase("Tell", count_, [&](Sdk& s, size_t i) {
+  Phase("Tell", count_, [&](Client& s, size_t i) {
     uint64_t pos;
     Verify(s.Tell(handles[i], pos), "tell");
     Require(pos == expected.size(), "short read position");
   });
-  Phase("Seek", count_, [&](Sdk& s, size_t i) {
+  Phase("Seek", count_, [&](Client& s, size_t i) {
     uint64_t pos;
     Verify(s.Seek(handles[i], 0, SeekWhence::kSet, pos), "rewind");
     Require(!pos, "rewound position");
   });
-  Phase("Write", count_, [&](Sdk& s, size_t i) { Verify(s.Write(handles[i], expected), "sequential write"); });
-  Phase("FDataSync", count_, [&](Sdk& s, size_t i) { Verify(s.FDataSync(handles[i]), "datasync"); });
-  Phase("FSync", count_, [&](Sdk& s, size_t i) { Verify(s.FSync(handles[i]), "sync"); });
+  Phase("Write", count_, [&](Client& s, size_t i) { Verify(s.Write(handles[i], expected), "sequential write"); });
+  Phase("FDataSync", count_, [&](Client& s, size_t i) { Verify(s.FDataSync(handles[i]), "datasync"); });
+  Phase("FSync", count_, [&](Client& s, size_t i) { Verify(s.FSync(handles[i]), "sync"); });
   auto vectors = [](std::string& buffer) {
     const auto split = buffer.size() / 2;
     return std::array<iovec, 2>{{{buffer.data(), split}, {buffer.data() + split, buffer.size() - split}}};
   };
-  Phase("PReadV", count_, [&](Sdk& s, size_t i) {
+  Phase("PReadV", count_, [&](Client& s, size_t i) {
     std::string bytes(expected.size(), 0);
     uint32_t n;
     Verify(s.PReadV(handles[i], 0, vectors(bytes), n), "scatter read");
     Require(bytes == expected && n == bytes.size(), "scatter contents");
   });
   const auto parts = vectors(expected);
-  Phase("PWriteV", count_, [&](Sdk& s, size_t i) { Verify(s.PWriteV(handles[i], 0, parts), "gather write"); });
-  Phase("MultiPWrite", count_, [&](Sdk& s, size_t i) {
+  Phase("PWriteV", count_, [&](Client& s, size_t i) { Verify(s.PWriteV(handles[i], 0, parts), "gather write"); });
+  Phase("MultiPWrite", count_, [&](Client& s, size_t i) {
     const auto view = std::string_view(expected);
     const size_t split = view.size() / 2;
     const WriteRange ranges[]{{split, view.substr(split)}, {0, view.substr(0, split)}};
     Verify(s.MultiPWrite(handles[i], std::span(ranges, split ? 2 : 1)), "positioned writes");
   });
-  Phase("CopyFileRange", count_, [&](Sdk& s, size_t i) {
+  Phase("CopyFileRange", count_, [&](Client& s, size_t i) {
     uint64_t n;
     Verify(s.CopyFileRange(handles[i], 0, handles[i], expected.size(), expected.size(), n), "copy range");
     Require(n == expected.size(), "copied bytes");
   });
-  Phase("ReadV", count_, [&](Sdk& s, size_t i) {
+  Phase("ReadV", count_, [&](Client& s, size_t i) {
     std::string bytes(expected.size(), 0);
     uint32_t n;
     Verify(s.ReadV(handles[i], vectors(bytes), n), "sequential scatter");
     Require(bytes == expected && n == bytes.size(), "copied contents");
   });
-  Phase("WriteV", count_, [&](Sdk& s, size_t i) { Verify(s.WriteV(handles[i], parts), "sequential gather"); });
+  Phase("WriteV", count_, [&](Client& s, size_t i) { Verify(s.WriteV(handles[i], parts), "sequential gather"); });
   for (const auto& h : handles) Verify(clients_.front()->Truncate(h, expected.size()), "restore after copy");
-  Phase("PRead.handle", count_ * passes_, [&](Sdk& s, size_t i) {
+  Phase("PRead.handle", count_ * passes_, [&](Client& s, size_t i) {
     std::string data;
     Verify(s.PRead(handles[i], 0, value_.size() + 1, data), "handle read");
     Require(data == expected, "truncated bytes");
   });
-  Phase("PReadAsync.handle", count_ * passes_, [&](Sdk& s, size_t i) {
+  Phase("PReadAsync.handle", count_ * passes_, [&](Client& s, size_t i) {
     auto read = s.PReadAsync(handles[i], 0, value_.size() + 1).get();
     Verify(read.status, "async handle read");
     Require(read.data == expected, "async handle bytes");
@@ -357,7 +405,7 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
   const auto windows = count_ / batch_;
   Phase(
       "PReadAsync.handle.window", windows * passes_,
-      [&](Sdk& s, size_t i) {
+      [&](Client& s, size_t i) {
         const auto first = (i % windows) * batch_;
         std::vector<std::future<ReadResult>> pending;
         pending.reserve(batch_);
@@ -370,21 +418,21 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
       },
       batch_);
   Phase("PWrite.handle", count_,
-        [&](Sdk& s, size_t i) { Verify(s.PWrite(handles[i], 0, replacement_), "handle overwrite"); });
-  Phase("Append.handle", count_, [&](Sdk& s, size_t i) {
+        [&](Client& s, size_t i) { Verify(s.PWrite(handles[i], 0, replacement_), "handle overwrite"); });
+  Phase("Append.handle", count_, [&](Client& s, size_t i) {
     uint64_t offset;
     Verify(s.Append(handles[i], value_, offset), "handle append");
     Require(offset == value_.size(), "handle append offset");
   });
   expected = replacement_ + value_;
-  Phase("PRead.handle.extended", count_, [&](Sdk& s, size_t i) {
+  Phase("PRead.handle.extended", count_, [&](Client& s, size_t i) {
     std::string data;
     Verify(s.PRead(handles[i], 0, expected.size(), data), "handle extended");
     Require(data == expected, "handle append bytes");
   });
   Phase("Truncate.handle", count_,
-        [&](Sdk& s, size_t i) { Verify(s.Truncate(handles[i], value_.size()), "handle truncate"); });
-  Phase("CloseFile", count_, [&](Sdk& s, size_t i) { Verify(s.CloseFile(handles[i]), "close"); });
+        [&](Client& s, size_t i) { Verify(s.Truncate(handles[i], value_.size()), "handle truncate"); });
+  Phase("CloseFile", count_, [&](Client& s, size_t i) { Verify(s.CloseFile(handles[i]), "close"); });
 }
 
 void Workload::Lists(DirectoryHandle dir) {
@@ -400,7 +448,7 @@ void Workload::Lists(DirectoryHandle dir) {
     std::vector<Page> pages;
     std::unordered_set<Inode> seen;
     const auto width = std::min<uint32_t>(64, std::max(1u, count_ / options_.shard_count));
-    auto list = [&](Sdk& s, const Page& page, Listing& out) {
+    auto list = [&](Client& s, const Page& page, Listing& out) {
       Verify(local ? s.ListShard(dir, page.owner, page.cursor, width, out) : s.ListFiles(dir, page.cursor, width, out),
              "list");
     };
@@ -422,7 +470,7 @@ void Workload::Lists(DirectoryHandle dir) {
     Require(!pages.empty() && seen == std::unordered_set<Inode>(ids_.begin(), ids_.end()), "complete listing");
     Phase(
         local ? "ListShard" : "ListFiles", count_ * passes_,
-        [&](Sdk& s, size_t i) {
+        [&](Client& s, size_t i) {
           auto& page = pages[i % pages.size()];
           Listing out;
           list(s, page, out);
@@ -442,11 +490,12 @@ void Workload::Moves(DirectoryHandle dir) {
     std::vector<std::string> away;
     for (unsigned i = 0; i < n; ++i) away.push_back(Target(dir, names_[i], true));
     Phase(
-        "Link.cross", n, [&](Sdk& s, size_t i) { Verify(s.Link(dir, names_[i], dir, away[i]), "link out"); }, 1, 1);
+        "Link.cross", n, [&](Client& s, size_t i) { Verify(s.Link(dir, names_[i], dir, away[i]), "link out"); }, 1, 1);
     for (auto& link : away) Verify(setup.Unlink(dir, link), "remove foreign alias");
     Phase(
-        "Rename.cross", n, [&](Sdk& s, size_t i) { Verify(s.Rename(dir, names_[i], dir, away[i]), "move out"); }, 1, 1);
-    Phase("ReadFile.moved", n * passes_, [&](Sdk& s, size_t i) {
+        "Rename.cross", n, [&](Client& s, size_t i) { Verify(s.Rename(dir, names_[i], dir, away[i]), "move out"); }, 1,
+        1);
+    Phase("ReadFile.moved", n * passes_, [&](Client& s, size_t i) {
       std::string data;
       Verify(s.ReadFile(dir, away[i % n], data), "read after move");
       Require(data == replacement_, "foreign contents");
@@ -455,15 +504,16 @@ void Workload::Moves(DirectoryHandle dir) {
   }
   std::vector<std::string> renamed;
   for (auto& name : names_) renamed.push_back(Target(dir, name));
-  Phase("Link", count_, [&](Sdk& s, size_t i) { Verify(s.Link(dir, names_[i], dir, renamed[i]), "local link"); });
+  Phase("Link", count_, [&](Client& s, size_t i) { Verify(s.Link(dir, names_[i], dir, renamed[i]), "local link"); });
   for (auto& link : renamed) Verify(setup.Unlink(dir, link), "remove alias");
-  Phase("Rename", count_, [&](Sdk& s, size_t i) { Verify(s.Rename(dir, names_[i], dir, renamed[i]), "local rename"); });
+  Phase("Rename", count_,
+        [&](Client& s, size_t i) { Verify(s.Rename(dir, names_[i], dir, renamed[i]), "local rename"); });
   for (unsigned i = 0; i < count_; ++i) {
     Entry e;
     Verify(setup.Stat(dir, renamed[i], e), "after rename");
     Require(e.inode == ids_[i] && e.size == value_.size(), "renamed identity");
   }
-  Phase("Unlink", count_, [&](Sdk& s, size_t i) { Verify(s.Unlink(dir, renamed[i]), "unlink"); });
+  Phase("Unlink", count_, [&](Client& s, size_t i) { Verify(s.Unlink(dir, renamed[i]), "unlink"); });
 }
 
 static void CheckBatch(const Status& s, const std::vector<BatchResult>& rows, unsigned width, const char* name) {
@@ -499,14 +549,14 @@ void Workload::Batches(DirectoryHandle dir) {
   auto phase = [&](const char* label, auto call, unsigned passes = 1) {
     Phase(
         label, n * passes,
-        [&](Sdk& s, size_t i) {
+        [&](Client& s, size_t i) {
           std::vector<BatchResult> rows;
           auto status = call(s, groups[i % n], rows);
           CheckBatch(status, rows, batch_, label);
         },
         batch_);
   };
-  phase("CreateFiles", [&](Sdk& s, const Input& g, auto& out) { return s.CreateFiles(dir, g.files, out); });
+  phase("CreateFiles", [&](Client& s, const Input& g, auto& out) { return s.CreateFiles(dir, g.files, out); });
   auto verify = [&](auto& rows, const auto& g, const auto& data) {
     Require(rows.size() == batch_, "read count");
     for (unsigned j = 0; j < batch_; ++j)
@@ -514,7 +564,7 @@ void Workload::Batches(DirectoryHandle dir) {
   };
   phase(
       "StatMany",
-      [&](Sdk& s, const Input& g, auto& out) {
+      [&](Client& s, const Input& g, auto& out) {
         auto status = s.StatMany(dir, g.names, out);
         if (status.ok()) verify(out, g, std::string{});
         return status;
@@ -522,7 +572,7 @@ void Workload::Batches(DirectoryHandle dir) {
       passes_);
   phase(
       "PRead.files",
-      [&](Sdk& s, const Input& g, auto& out) {
+      [&](Client& s, const Input& g, auto& out) {
         auto status = s.PRead(dir, g.names, out);
         if (status.ok()) verify(out, g, value_);
         return status;
@@ -533,7 +583,7 @@ void Workload::Batches(DirectoryHandle dir) {
   auto points = [&](const char* label, bool ranged, const std::string& expected) {
     Phase(
         label, n * passes_,
-        [&](Sdk& s, size_t i) {
+        [&](Client& s, size_t i) {
           const auto& group = groups[i % n];
           std::vector<std::future<ReadResult>> pending;
           pending.reserve(group.names.size());
@@ -550,7 +600,7 @@ void Workload::Batches(DirectoryHandle dir) {
   points("ReadFileAsync", false, value_);
   phase(
       "PReadAsync.files",
-      [&](Sdk& s, const Input& g, auto& out) {
+      [&](Client& s, const Input& g, auto& out) {
         auto result = s.PReadAsync(dir, g.names).get();
         out = std::move(result.rows);
         if (result.status.ok()) verify(out, g, value_);
@@ -559,10 +609,10 @@ void Workload::Batches(DirectoryHandle dir) {
       passes_);
   for (auto& group : groups)
     for (auto& file : group.files) file.data = replacement_;
-  phase("WriteFiles", [&](Sdk& s, const Input& g, auto& out) { return s.WriteFiles(dir, g.files, out); });
+  phase("WriteFiles", [&](Client& s, const Input& g, auto& out) { return s.WriteFiles(dir, g.files, out); });
   phase(
       "MultiPRead",
-      [&](Sdk& s, const Input& g, auto& out) {
+      [&](Client& s, const Input& g, auto& out) {
         auto status = s.MultiPRead(dir, g.ranges, out);
         if (status.ok()) verify(out, g, replacement_);
         return status;
@@ -571,15 +621,15 @@ void Workload::Batches(DirectoryHandle dir) {
   points("PReadAsync.name", true, replacement_);
   phase(
       "MultiPReadAsync",
-      [&](Sdk& s, const Input& g, auto& out) {
+      [&](Client& s, const Input& g, auto& out) {
         auto result = s.MultiPReadAsync(dir, g.ranges).get();
         out = std::move(result.rows);
         if (result.status.ok()) verify(out, g, replacement_);
         return result.status;
       },
       passes_);
-  phase("RenameMany", [&](Sdk& s, const Input& g, auto& out) { return s.RenameMany(dir, dir, g.moves, out); });
-  phase("UnlinkMany", [&](Sdk& s, const Input& g, auto& out) { return s.UnlinkMany(dir, g.moved, out); });
+  phase("RenameMany", [&](Client& s, const Input& g, auto& out) { return s.RenameMany(dir, dir, g.moves, out); });
+  phase("UnlinkMany", [&](Client& s, const Input& g, auto& out) { return s.UnlinkMany(dir, g.moved, out); });
   {
     auto prefix = (std::filesystem::temp_directory_path() / "neofs-ingest-XXXXXX").string();
     Require(mkdtemp(prefix.data()) != nullptr, "local input directory");
@@ -592,7 +642,7 @@ void Workload::Batches(DirectoryHandle dir) {
         Require(file.good(), "local input");
       }
     }
-    phase("IngestFiles.local", [&](Sdk& s, const Input& g, auto& out) { return s.IngestFiles(dir, g.paths, out); });
+    phase("IngestFiles.local", [&](Client& s, const Input& g, auto& out) { return s.IngestFiles(dir, g.paths, out); });
     std::filesystem::remove_all(prefix);
   }
   auto check_and_remove = [&](const std::string& expected) {
@@ -606,7 +656,8 @@ void Workload::Batches(DirectoryHandle dir) {
     }
   };
   check_and_remove(replacement_);
-  phase("IngestFiles.callback", [&](Sdk& s, const Input& g, auto& out) { return s.IngestFiles(dir, g.sources, out); });
+  phase("IngestFiles.callback",
+        [&](Client& s, const Input& g, auto& out) { return s.IngestFiles(dir, g.sources, out); });
   check_and_remove(value_);
 }
-}  // namespace neofs::bench
+}  // namespace neofs::sdk::bench

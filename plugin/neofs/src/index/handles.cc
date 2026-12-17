@@ -25,6 +25,45 @@ static std::string Deadline(uint64_t now) {
   e.U64(now + kFileLeaseMs);
   return std::move(e.bytes);
 }
+Status FileSystem::RenewBatch(const Request& request, Reply& reply) {
+  // The wire validator checked every key and its owner. Fetch the lease
+  // leaves together. A closed or expired slot cannot recreate its token
+  // or prevent renewal of a live neighbor in this same publication.
+  Tables t(journal_);
+  std::vector<Position> keys;
+  for (const auto& item : request.batch) {
+    OpenToken key;
+    if (!DecodeHandle(item.name, key)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    keys.push_back(NumberKey(key.inode, key.token));
+  }
+  auto s = t.Prefetch(kOpenFiles, keys);
+  if (!s.ok()) return s;
+  auto now = Now();
+  const auto deadline = Deadline(now);
+  std::vector<BatchResult> rows;
+  for (const auto& key : keys) {
+    const Record* row;
+    s = t.Fetch(kOpenFiles, key, row);
+    if (!s.ok()) return s;
+    uint64_t until = 0;
+    if (row) {
+      auto value = std::get_if<std::string>(&row->data);
+      if (!row->embedded || row->inode != kOpenFiles || !value) return Error(KYTESTORE_CORRUPTION);
+      s = Expiration(*value, until);
+      if (!s.ok()) return s;
+    }
+    if (now >= until)
+      rows.push_back({Error(KYTESTORE_CLOSED), {}});
+    else {
+      s = t.Set(kOpenFiles, key, Record{kOpenFiles, false, deadline, true});
+      if (!s.ok()) return s;
+      rows.emplace_back();
+    }
+  }
+  s = t.Stage(config_.capacity);
+  if (s.ok()) reply.results = std::move(rows);
+  return s;
+}
 Status FileSystem::CheckOpen(Tables& t, Inode id, uint64_t token) {
   std::string bytes;
   auto s = t.Get(kOpenFiles, id, token, bytes);
@@ -63,7 +102,9 @@ Status FileSystem::CreateAndOpen(Tables& t, const Request& r, Reply& out) {
   if (sequence >= kSequenceLimit - 1) return Error(KYTESTORE_NO_SPACE);
   const auto id = (sequence << 16) | config_.shard;
   auto s = t.Set(r.parent, Key(r.name), Record{id, false, {}});
-  if (s.ok()) s = t.Put(kInodes, id, 0, File{}.Encode());
+  File file;
+  file.times = Times::New(t.EditTime());
+  if (s.ok()) s = t.Put(kInodes, id, 0, file.Encode());
   return s.ok() ? Grant(t, id, sequence + 1, out) : s;
 }
 

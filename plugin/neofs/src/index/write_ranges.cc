@@ -55,6 +55,7 @@ Status Files::WriteAligned(Inode id, File& file, const components::WritePlan& pl
   s = Place(file, pending);
   if (!s.ok()) return s;
   file.size = plan.End();
+  file.times.modified = t_.EditTime();
   return Store(id, file);
 }
 
@@ -88,7 +89,7 @@ Status FileSystem::TryWriteRanges(std::span<const Request* const> requests, std:
     components::WritePlan plan;  // Shared by names, redirects and handles for the same inode.
     explicit Target(File image) : file(std::move(image)), plan(file.size, kMaxFileBytes) {}
   };
-  Tables tables(journal_);
+  Tables tables(journal_, Tables::Access::Edit, Now());
   Files files(tables, data_, config_.inlined_filesize_upper_limit);
   std::map<Inode, Target> targets;
   // Resolve names, validate each individual lease and assign every append

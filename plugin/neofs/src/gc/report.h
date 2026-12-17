@@ -2,7 +2,7 @@
 
 #include <string>
 
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs::gc {
 // Keep the units and the scope of each gauge explicit. Neither checkpoint

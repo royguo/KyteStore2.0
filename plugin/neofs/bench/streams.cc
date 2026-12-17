@@ -20,7 +20,7 @@
 #include "data_metrics.h"
 #include "neofs/sdk.h"
 
-namespace neofs::bench {
+namespace neofs::sdk::bench {
 namespace {
 using Clock = std::chrono::steady_clock;
 void Require(bool ok, const char* op, int code = 0) {
@@ -65,7 +65,7 @@ struct Histogram {
   }
 };
 struct Workload {
-  Sdk sdk;                                      // One shared SDK across all user threads.
+  Client sdk;                                   // One shared SDK across all user threads.
   uint16_t shards;                              // Fixed physical shard count.
   unsigned threads;                             // Concurrent callers in the timed loop.
   unsigned files;                               // Dataset cardinality.
@@ -352,7 +352,7 @@ int StreamMain(int argc, char** argv) {
               w.batch <= kMaxIngestBatch && w.passes && w.passes <= 100,
           "geometry");
   Options opts;
-  opts.resources = neofs::bench::ClientBudget();
+  opts.resources = neofs::sdk::bench::ClientBudget();
   opts.coordinator_endpoints = argv[1];
   opts.shard_count = w.shards;
   if (auto* value = std::getenv("NEOFS_BENCH_READ_RPC_ITEMS")) {
@@ -379,5 +379,5 @@ int StreamMain(int argc, char** argv) {
     Require(false, "mode");
   return 0;
 }
-}  // namespace neofs::bench
-int main(int argc, char** argv) { return neofs::bench::StreamMain(argc, argv); }
+}  // namespace neofs::sdk::bench
+int main(int argc, char** argv) { return neofs::sdk::bench::StreamMain(argc, argv); }

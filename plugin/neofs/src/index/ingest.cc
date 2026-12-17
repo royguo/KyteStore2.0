@@ -8,9 +8,9 @@ namespace neofs {
 // Every intermediate commit advances EOF and renews the binding together.
 Status FileSystem::Ingest(const Request& r, Reply& out) {
   if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
-  Tables t(journal_);
+  Tables t(journal_, Tables::Access::Edit, Now());
   Files files(t, data_, config_.inlined_filesize_upper_limit);
-  const auto now = Now();
+  const auto now = t.EditTime();
   const bool last = r.destination + r.Bytes().size() == r.input_size;
   auto id = r.token;
   File file;
@@ -32,6 +32,7 @@ Status FileSystem::Ingest(const Request& r, Reply& out) {
     if (seq >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
     id = (seq << 16) | config_.shard;
     file.nlink = 0;
+    file.times = Times::New(now);
   }
   if (!r.token || last) {
     // Two producers can race. Only the final conditional insert decides.
@@ -54,6 +55,7 @@ Status FileSystem::Ingest(const Request& r, Reply& out) {
   if (!s.ok()) return s;
   if (!r.token) journal_.AdvanceTo(Sequence(id) + 1);
   out.entries.push_back({r.name, id, false, file.size, file.nlink});
+  file.times.Describe(out.entries.back());
   return {};
 }
 }  // namespace neofs

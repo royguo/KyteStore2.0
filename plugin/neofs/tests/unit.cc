@@ -4,10 +4,10 @@
 #include <set>
 
 #include "check.h"
-#include "client/batch.h"
 #include "index/delta.h"
 #include "index/directory.h"
 #include "memory.h"
+#include "sdk/io/batch.h"
 #include "server/group.h"
 #include "server/request_group.h"
 
@@ -1048,16 +1048,16 @@ static void IngestPlan() {
   for (size_t i = 0; i < kMaxIngestBatch; ++i)
     inputs.push_back({"part-" + std::to_string(i), std::string(kMaxFileBytes, static_cast<char>(i))});
   for (Inode parent : {kRoot, Inode{65537}}) {
-    client::Plan plan;
-    OK(client::PlanIngest(parent, 4, Sources(inputs), plan));
-    client::Plan read;
+    sdk::internal::Plan plan;
+    OK(sdk::internal::PlanIngest(parent, 4, Sources(inputs), plan));
+    sdk::internal::Plan read;
     std::vector<uint64_t> ranks(inputs.size());
     for (size_t i = inputs.size(); i-- > 0;) {
       ranks[i] = DirectoryHash(inputs[i].name);
       read.Add(RouteRank(parent, ranks[i], 4), i);
     }
     read.SortSplitGroups(kCreateItems,
-                         client::ByHash(ranks, [&](size_t i) -> std::string_view { return inputs[i].name; }));
+                         sdk::internal::ByHash(ranks, [&](size_t i) -> std::string_view { return inputs[i].name; }));
     auto windows = read.Split(kCreateItems);
     auto parts = plan.Split(kCreateItems, kMaxIngestRpcBytes, [&](size_t i) { return inputs[i].data.size(); });
     CHECK(windows.size() == parts.size());
@@ -1084,10 +1084,10 @@ static void IngestPlan() {
     for (auto n : sizes) expected += (n + kCreateItems - 1) / kCreateItems;
     CHECK(parts.size() == expected);
   }
-  client::Plan bad;
-  CHECK(!client::PlanIngest(kRoot, 0, Sources(inputs), bad).ok());
+  sdk::internal::Plan bad;
+  CHECK(!sdk::internal::PlanIngest(kRoot, 0, Sources(inputs), bad).ok());
   inputs.back().name = inputs.front().name;
-  CHECK(!client::PlanIngest(kRoot, 4, Sources(inputs), bad).ok());
+  CHECK(!sdk::internal::PlanIngest(kRoot, 4, Sources(inputs), bad).ok());
 
   // A truncated or inconsistent reply must not leak success for any slot of
   // the affected slice. Another worker's completed slot must remain untouched.
@@ -1104,8 +1104,8 @@ static void IngestPlan() {
     if (fault == 5) reply.results.back().data = "unexpected";
     std::vector<BatchResult> ordered(3);
     ordered[1].data = "preserved";
-    auto status = client::Scatter(Op::Create, {1, slots}, {}, reply, ordered,
-                                  [&](size_t j) -> const FileInput& { return inputs[slots[j]]; });
+    auto status = sdk::internal::Scatter(Op::Create, {1, slots}, {}, reply, ordered,
+                                         [&](size_t j) -> const FileInput& { return inputs[slots[j]]; });
     CHECK(ordered[1].data == "preserved" && status.code == (fault ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_OK));
     for (auto i : slots) {
       CHECK(ordered[i].status.code == status.code);
@@ -1241,7 +1241,7 @@ int main() {
   neofs::test::DeltaRecovery();
   neofs::test::GatherAndValidate();
   neofs::test::PackedBatch();
-  neofs::test::BatchAdmission(neofs::kMaxBatch);
+  neofs::test::BatchAdmission(neofs::sdk::kMaxBatch);
   neofs::test::BatchAdmission(neofs::kCreateItems);
   neofs::test::OrderedRestart();
   neofs::test::LostSyncReply();

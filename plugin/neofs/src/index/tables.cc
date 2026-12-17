@@ -1,6 +1,7 @@
 #include "index/tables.h"
 
 #include "index/probe.h"
+#include "index/times.h"
 namespace neofs {
 Status Tables::Load(Inode table, const Position& key, Leaf*& leaf) {
   auto it = journal_.Range(table, key);
@@ -47,8 +48,18 @@ Status Tables::Prefetch(Inode table, std::span<const Position> keys, std::span<c
     auto it = journal_.Range(id, key);
     if (it != journal_.Pages().end() && leaves_.try_emplace(it->first).second) reads.push_back(it);
   };
+  // Read any affected local directory times in the same gather as the names.
+  auto parent = [&](Inode id) {
+    if (!Internal(id) && !IsStriped(id)) add(kDirectoryTimes, NumberKey(id));
+  };
+  parent(table);
   for (const auto& key : keys) add(table, key);
-  for (const auto& [id, key] : extra) add(id, key);
+  auto prior = table;
+  for (const auto& [id, key] : extra) {
+    if (id != prior) parent(id);
+    prior = id;
+    add(id, key);
+  }
   return journal_.VisitBatch(reads, [&](const PageKey& k, PageView v) { v.CopyTo(leaves_.at(k).rows); });
 }
 Status Tables::Find(Inode table, const Position& key, Record& row) {
@@ -211,6 +222,16 @@ Status Tables::Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pa
   return {};
 }
 Status Tables::Stage(uint64_t capacity, bool preview) {
+  // Only name changes touch a parent. Fold all its changed leaves into one
+  // timestamp edit. Striped parents would require a cross-owner write.
+  Inode previous = 0;
+  for (const auto& [key, leaf] : leaves_) {
+    const auto id = key.directory;
+    if (!leaf.dirty || id == previous || Internal(id) || IsStriped(id)) continue;
+    previous = id;
+    auto s = UpdateDirectoryTime(*this, id, now_);
+    if (!s.ok()) return s;
+  }
   Changes out;
   for (auto& [key, leaf] : leaves_) {
     if (!leaf.dirty) continue;

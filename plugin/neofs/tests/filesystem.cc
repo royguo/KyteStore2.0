@@ -508,7 +508,8 @@ static void MoveFilesBetweenDirectories() {
   // Both cold directory leaves reside in the same segment. One gather and
   // one commit suffice, including duplicate source and destination names.
   auto after = fs.Counters();
-  CHECK(after.read_calls == before.read_calls + 1 && after.page_reads == before.page_reads + 2);
+  // The two name pages and the shared directory timestamp page still fit one gather.
+  CHECK(after.read_calls == before.read_calls + 1 && after.page_reads == before.page_reads + 3);
   CHECK(after.syncs == before.syncs + 1 && after.appends == before.appends + 1);
   CHECK(after.data_appends == before.data_appends && after.content_ranges == before.content_ranges);
   FileSystem reopened(c, disk);

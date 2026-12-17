@@ -7,10 +7,10 @@
 #include <set>
 #include <thread>
 
-#include "client/batch.h"
-#include "client/dispatch.h"
 #include "codec.h"
 #include "memory.h"
+#include "sdk/io/batch.h"
+#include "sdk/rpc/dispatch.h"
 #include "storage/append.h"
 
 namespace neofs::test {
@@ -728,7 +728,7 @@ static void InterruptedIngest() {
     Memory disk;
     Service service({}, disk);
     OK(service.Start(1, {}));
-    client::Dispatcher batches(1);  // Pin the failure between the two successful commits.
+    sdk::internal::Dispatcher batches(1);  // Pin the failure between the two successful commits.
     std::set<std::string> uncertain;
     unsigned sent = 0;
     std::vector<BatchResult> results;
@@ -1154,7 +1154,7 @@ static void RetryBeforeDispatch() {
     return service.Handle(input, reply);
   };
   auto pause = [&](auto) { ++delays; };
-  OK(client::Dispatch(resolve, send, pause));
+  OK(sdk::internal::Dispatch(resolve, send, pause));
   Reply decoded;
   OK(DecodeReply(reply, decoded));
   CHECK(lookups == 9 && confirmations == 8 && delays == 8);
@@ -1162,7 +1162,7 @@ static void RetryBeforeDispatch() {
 
   // A successfully delivered application error is never a transport retry.
   reply.clear();
-  OK(client::Dispatch(resolve, send, pause));
+  OK(sdk::internal::Dispatch(resolve, send, pause));
   CHECK(DecodeReply(reply, decoded).code == KYTESTORE_ALREADY_EXISTS && delays == 8);
   auto ready = [](uint64_t& id) {
     id = 1;
@@ -1170,7 +1170,7 @@ static void RetryBeforeDispatch() {
   };
   for (auto code : {KYTESTORE_OUTCOME_UNKNOWN, KYTESTORE_DEADLINE_EXCEEDED, KYTESTORE_BUSY, KYTESTORE_CLOSED}) {
     int calls = 0;
-    auto status = client::Dispatch(
+    auto status = sdk::internal::Dispatch(
         ready,
         [&](uint64_t) {
           ++calls;
@@ -1182,7 +1182,7 @@ static void RetryBeforeDispatch() {
   for (auto code : {KYTESTORE_NOT_FOUND, KYTESTORE_UNAVAILABLE}) {
     auto missing = [code](uint64_t&) { return Error(code); };
     unsigned waited = 0;
-    auto status = client::Dispatch(
+    auto status = sdk::internal::Dispatch(
         missing,
         [](uint64_t) {
           CHECK(false);
@@ -1252,7 +1252,7 @@ int main() {
   InterruptedDirectoryReplace();
   DirectoryParentModel();
   ConcurrentAppends(257);
-  ConcurrentAppends(neofs::kMaxFileBytes);
+  ConcurrentAppends(neofs::sdk::kMaxFileBytes);
   AppendReceipts();
   FailedAppend();
   ClosedBatchWriter();

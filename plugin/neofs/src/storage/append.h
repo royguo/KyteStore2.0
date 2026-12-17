@@ -1,7 +1,7 @@
 #pragma once
 
 #include "kytestore/cpp/sdk.h"
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs {
 // A fresh, unpublished checkpoint may hit an unavailable placement before any

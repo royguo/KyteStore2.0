@@ -1,6 +1,6 @@
 #pragma once
 
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs {
 // Only the lease identity crosses the wire. In particular, a queued

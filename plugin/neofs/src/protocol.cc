@@ -6,19 +6,19 @@
 #include "resources.h"
 
 namespace neofs {
-static constexpr uint32_t kWire = 0x174f454e;  // NEO, version 23 includes the inode link count.
+static constexpr uint32_t kWire = 0x1a4f454e;  // NEO, version 26 includes inode timestamps.
 // Only the direct range request changes. Ordinary requests and the ordered
 // range reply keep their existing layout. Never infer a lease from key length.
-static constexpr uint32_t kHandleRangeWire = 0x184f454e;  // NEO, version 24.
+static constexpr uint32_t kHandleRangeWire = 0x1b4f454e;  // NEO, version 27.
 // A single lease and one status cover all offsets. An older owner cannot
 // mistake this frame for a positioned write with an empty payload.
-static constexpr uint32_t kHandleWriteWire = 0x194f454e;  // NEO, version 25.
+static constexpr uint32_t kHandleWriteWire = 0x1c4f454e;  // NEO, version 28.
 bool ValidName(std::string_view name) {
   return !name.empty() && name.size() <= kNameLimit && name != "." && name != ".." && name.find('/') == name.npos &&
          name.find('\0') == name.npos;
 }
 // Stable byte hash. Split on low hash bits by sorting the reversed bits, then the original name for ties.
-uint64_t DirectoryHash(std::string_view name) {
+uint64_t sdk::DirectoryHash(std::string_view name) {
   uint64_t x = 14695981039346656037ULL;
   for (unsigned char c : name) x = (x ^ c) * 1099511628211ULL;
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -126,11 +126,40 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return {};
   }
   if (r.input_size) return Error(KYTESTORE_INVALID_ARGUMENT);
+  // Forwarded directory attributes name an immutable directory identity.
+  if (r.op == Op::SetTimes || (r.direct && r.op == Op::Lookup && r.limit == kLookupDirectory)) {
+    if (!ValidDirectory(r.parent, count) || !ValidName(r.name) || r.destination > INT64_MAX ||
+        (r.op == Op::Lookup && r.destination) || !r.Bytes().empty() || r.stripe_count || r.token || !r.batch.empty() ||
+        r.limit > kLookupDirectory ||
+        (r.direct
+             ? (!Sequence(r.parent) || static_cast<uint16_t>(r.parent) != shard || (IsStriped(r.parent) && !r.limit))
+             : (r.limit || Route(r.parent, r.name, count) != shard)))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (r.op == Op::Lookup && r.limit == kLookupIdentity) {
+    if (r.direct || !ValidDirectory(r.parent, count) || !ValidName(r.name) || Route(r.parent, r.name, count) != shard ||
+        r.token || r.destination || r.stripe_count || !r.batch.empty() || !r.Bytes().empty())
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
   if (r.op == Op::SeekExtent) {
     if (!r.direct || !ValidHandle({r.parent, r.token}, count) || static_cast<uint16_t>(r.parent) != shard ||
         r.name != "_" || (r.limit != kSeekData && r.limit != kSeekHole) || r.destination > INT64_MAX ||
         !r.batch.empty() || r.stripe_count || !r.Bytes().empty())
       return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (r.op == Op::RenewFile && !r.batch.empty()) {
+    if (!r.direct || r.batch.size() > kMaxBatch || r.token || !r.name.empty() || r.destination || !r.Bytes().empty() ||
+        r.limit || r.stripe_count)
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    for (const auto& item : r.batch) {
+      OpenToken key;
+      if (!DecodeHandle(item.name, key) || !ValidHandle(key, count) || static_cast<uint16_t>(key.inode) != shard ||
+          (&item == &r.batch.front() && r.parent != key.inode) || !item.Bytes().empty())
+        return Error(KYTESTORE_INVALID_ARGUMENT);
+    }
     return {};
   }
   if (r.WriteBatch()) return ValidateWrites(r, shard, count);
@@ -144,7 +173,9 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     for (auto& item : r.batch) {
       Decoder d(item.name);
       auto id = d.U64();
-      if (!d.Done() || !item.data.empty() || !Sequence(id) || IsStriped(id) || static_cast<uint16_t>(id) != shard)
+      const bool directory = d.Left() && r.op == Op::Lookup && d.U8() == 1;
+      if (!d.Done() || (!directory && item.name.size() != 8) || !item.data.empty() || !Sequence(id) ||
+          (IsStriped(id) && !directory) || static_cast<uint16_t>(id) != shard)
         return Error(KYTESTORE_INVALID_ARGUMENT);
     }
     return {};
@@ -314,7 +345,7 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
   // Reserve the exact frame once. Growing a string geometrically copies
   // already packed file contents again for each reallocation.
   size_t bytes = 19 + r.data.size() + kResultHeaderBytes * r.results.size();
-  for (const auto& entry : r.entries) bytes += 25 + entry.name.size();
+  for (const auto& entry : r.entries) bytes += 41 + entry.name.size();
   for (const auto& row : r.results) bytes += row.data.size();
   e.bytes.reserve(bytes);
   e.U32(kWire);
@@ -327,6 +358,8 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
     e.U8(x.directory);
     e.U64(x.size);
     e.U32(x.nlink);
+    e.U64(x.creation_time_ms);
+    e.U64(x.modification_time_ms);
   }
   e.String(r.data);
   e.U16(r.results.size());
@@ -336,6 +369,8 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
     e.U8(result.entry.directory);
     e.U64(result.entry.size);
     e.U32(result.entry.nlink);
+    e.U64(result.entry.creation_time_ms);
+    e.U64(result.entry.modification_time_ms);
     e.String(result.data);
   }
   return std::move(e.bytes);
@@ -354,9 +389,12 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
     auto dir = d.U8();
     auto size = d.U64();
     auto nlink = d.U32();
+    auto created = static_cast<int64_t>(d.U64());
+    auto modified = static_cast<int64_t>(d.U64());
+    if (created < -1 || modified < -1) return Error(KYTESTORE_PROTOCOL_ERROR);
     if (!ValidName(name) || inode <= kRoot || dir > 1 || size > INT64_MAX || (dir && (size || nlink)))
       return Error(KYTESTORE_PROTOCOL_ERROR);
-    r.entries.push_back({std::string(name), inode, dir != 0, size, nlink});
+    r.entries.push_back({std::string(name), inode, dir != 0, size, nlink, created, modified});
   }
   r.data = d.String(kMaxRangeBytes);
   auto count = d.U16();
@@ -371,14 +409,19 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
     auto dir = d.U8();
     auto size = d.U64();
     auto nlink = d.U32();
+    auto created = static_cast<int64_t>(d.U64());
+    auto modified = static_cast<int64_t>(d.U64());
+    if (created < -1 || modified < -1) return Error(KYTESTORE_PROTOCOL_ERROR);
     if (std::string_view(kytestore_status_label(code)) == "unknown_status" || (code && id) || id == kRoot || dir > 1 ||
-        size > INT64_MAX || (dir && (size || nlink)) || (!id && (dir || size || nlink)))
+        size > INT64_MAX || (dir && (size || nlink)) ||
+        (!id && (dir || size || nlink || created != -1 || modified != -1)))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     auto contents = d.String(ranges ? kMaxRangeBytes : kMaxFileBytes);
     if (!contents.empty() && (!id || dir || (ranges ? size < contents.size() : size != contents.size())))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     if (ranges && (returned += contents.size()) > kRangeReplyBytes) return Error(KYTESTORE_PROTOCOL_ERROR);
-    r.results.push_back({code ? Error(code) : Status{}, {{}, id, dir != 0, size, nlink}, std::string(contents)});
+    r.results.push_back(
+        {code ? Error(code) : Status{}, {{}, id, dir != 0, size, nlink, created, modified}, std::string(contents)});
   }
   if (!d.Done() || (status && (n || !r.data.empty())) ||
       std::string_view(kytestore_status_label(status)) == "unknown_status")

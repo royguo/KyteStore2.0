@@ -6,7 +6,7 @@
 #include "format/open.h"
 #include "index/placement.h"
 #include "kytestore/cpp/peer.h"
-#include "neofs/types.h"
+#include "model.h"
 
 namespace neofs {
 inline constexpr uint32_t kNameLimit = 255;
@@ -20,8 +20,9 @@ inline constexpr uint32_t kUploadBytes = kMaxIngestRpcBytes;
 inline constexpr uint32_t kRangeReplyBytes = 4 * kMaxRangeBytes;
 inline constexpr size_t kCreateHeaderBytes = 35;  // Fixed prefix, empty name and data, limits and count.
 inline constexpr size_t kMessageBytes = kCreateBytes + kCreateItems * (kNameLimit + 8) + kCreateHeaderBytes;
-inline constexpr size_t kResultHeaderBytes = 29;  // Status, inode, type, size, link count and payload length.
-static_assert(kMessageBytes <= 16u << 20);        // Blob Peer transport limit.
+inline constexpr size_t kResultHeaderBytes =
+    45;                                     // Status, inode, type, size, links, two timestamps and payload length.
+static_assert(kMessageBytes <= 16u << 20);  // Blob Peer transport limit.
 static_assert(kRangeReplyBytes + kResultHeaderBytes * kMaxReadRpcItems + 19 <= kMessageBytes);
 static_assert(19 + (kMaxFileBytes + kResultHeaderBytes) * kMaxReadRpcItems <= kMessageBytes);
 static_assert(kCreateHeaderBytes + (kNameLimit + 8) * kMaxReadRpcItems <= kMessageBytes);
@@ -56,11 +57,16 @@ enum class Op : uint8_t {
   RenewFile,
   CloseFile,
   Ingest,
+  SetTimes,
   Maintain,
   Transaction,
   Coordinate,
   SeekExtent
 };
+// Lookup flags in the request limit field. Identity-only requests resolve
+// a path component without an inode fetch or an owner redirect.
+inline constexpr uint32_t kLookupDirectory = 1;  // Direct directory attributes at its home.
+inline constexpr uint32_t kLookupIdentity = 2;   // Name, inode and type only.
 inline constexpr uint32_t kSeekData = 1;
 inline constexpr uint32_t kSeekHole = 2;
 inline constexpr size_t BatchLimit(Op op) {
@@ -72,8 +78,8 @@ inline bool IsRename(Op op) { return op == Op::Rename || op == Op::Replace; }
 inline bool HasTargetName(Op op) { return op == Op::Link || IsRename(op); }
 inline bool RangeIO(Op op) { return op == Op::PRead || op == Op::Append || op == Op::PWrite || op == Op::Truncate; }
 inline bool Addressable(Op op) {
-  return op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile || op == Op::CloseFile || RangeIO(op) ||
-         op == Op::Lookup || op == Op::Read || op == Op::Write;
+  return op == Op::SetTimes || op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile ||
+         op == Op::CloseFile || RangeIO(op) || op == Op::Lookup || op == Op::Read || op == Op::Write;
 }
 inline bool Mutates(Op op) { return op >= Op::Mkdir && op <= Op::Coordinate; }
 

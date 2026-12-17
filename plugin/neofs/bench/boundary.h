@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace neofs::bench {
+namespace neofs::sdk::bench {
 // The optional fixture counter sampler reads MS and CS process totals between timed phases.
 // Its pipe handshake keeps the next operation outside the previous sample.
 inline void Boundary(bool start) {
@@ -12,4 +12,4 @@ inline void Boundary(bool start) {
   std::fflush(stdout);
   if (std::getchar() != '\n') std::exit(2);
 }
-}  // namespace neofs::bench
+}  // namespace neofs::sdk::bench

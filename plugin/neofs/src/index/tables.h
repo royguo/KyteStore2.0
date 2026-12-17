@@ -12,7 +12,9 @@ class Tables {
   // Short reads only need matching rows. Long scans reuse a decoded extent
   // leaf across consecutive blocks. Only an edit may publish a page.
   enum class Access { Edit, Point, Scan };
-  explicit Tables(Journal& j, Access access = Access::Edit) : journal_(j), access_(access) {}
+  explicit Tables(Journal& j, Access access = Access::Edit, uint64_t now = 0)
+      : journal_(j), access_(access), now_(now) {}
+  uint64_t EditTime() const { return now_; }
   // Decode a single row without expanding a cached leaf. No borrow escapes the call.
   Status Find(Inode table, const Position& key, Record& row);
   Status Fetch(Inode table, const Position& key, const Record*& out);
@@ -41,9 +43,10 @@ class Tables {
   }
   Status Select(Inode table, std::span<const Position> keys, std::span<const PageKey> extra);
   Status Load(Inode table, const Position& key, Leaf*& leaf);
-  CatalogDelta usage_;                                 // Discarded with the private edit on error or preview.
-  Journal& journal_;                                   // Borrowed for the duration of a sequential operation.
-  Access access_;                                      // Stable throughout the owner's read or edit.
+  CatalogDelta usage_;  // Discarded with the private edit on error or preview.
+  Journal& journal_;    // Borrowed for the duration of a sequential operation.
+  Access access_;       // Stable throughout the owner's read or edit.
+  uint64_t now_;        // One Unix millisecond sample per foreground edit, never taken during replay.
   std::map<PageKey, std::optional<Record>> selected_;  // Exact point results, including holes.
   struct FloorRow {
     uint64_t start = 0;  // Matched block number. Zero denotes a miss, as block zero lives in the inode.

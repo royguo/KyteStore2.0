@@ -15,7 +15,7 @@
 #include "data_metrics.h"
 #include "neofs/sdk.h"
 
-namespace neofs::scale {
+namespace neofs::sdk::scale {
 using Clock = std::chrono::steady_clock;
 static void Require(bool condition, const char* op, int code = 0) {
   if (condition) return;
@@ -33,7 +33,7 @@ class Test {
   Test(std::string endpoint, uint16_t shards, unsigned count, unsigned bytes)
       : shards_(shards), bytes_(bytes), ids_(count) {
     Options options;
-    options.resources = neofs::bench::ClientBudget();
+    options.resources = neofs::sdk::bench::ClientBudget();
     options.shard_count = shards;
     if (auto* limit = std::getenv("NEOFS_BENCH_READ_RPC_ITEMS")) {
       std::string_view value(limit);
@@ -283,7 +283,7 @@ class Test {
     std::fflush(stdout);
     bench::Boundary(false);
   }
-  Sdk client_;                    // Native SDK using the public package, shared across concurrent callers.
+  Client client_;                 // Native SDK using the public package, shared across concurrent callers.
   uint16_t shards_;               // Number of distinct owners.
   unsigned bytes_;                // Payload bytes per file, independent of the name order.
   ClientStats client_stats_;      // Cumulative SDK sends at the last phase boundary.
@@ -291,7 +291,7 @@ class Test {
   std::vector<Inode> ids_;        // Index by numeric filename suffix, populated independently of enumeration.
   std::vector<uint16_t> owners_;  // Actual participants for this directory, in cursor order.
 };
-}  // namespace neofs::scale
+}  // namespace neofs::sdk::scale
 
 int main(int argc, char** argv) {
   if (argc != 12) return 2;
@@ -308,10 +308,10 @@ int main(int argc, char** argv) {
   std::string_view mode = argv[6];
   auto bytes = std::stoul(argv[9]);
   if (!count || count > 10000000 || !shards || shards > 16 || !width || width > shards || !threads || threads > 16 ||
-      !batch || bytes > neofs::kMaxFileBytes ||
-      batch > (mode == "ingest" || mode == "verify" ? neofs::kMaxIngestBatch : neofs::kMaxBatch))
+      !batch || bytes > neofs::sdk::kMaxFileBytes ||
+      batch > (mode == "ingest" || mode == "verify" ? neofs::sdk::kMaxIngestBatch : neofs::sdk::kMaxBatch))
     return 2;
-  neofs::scale::Test test(argv[1], shards, count, bytes);
+  neofs::sdk::scale::Test test(argv[1], shards, count, bytes);
   if (mode == "verify")
     test.Recover(argv[7]);
   else if (mode == "input" || mode == "hash" || mode == "ingest")
@@ -324,5 +324,6 @@ int main(int argc, char** argv) {
     if (width > 1) test.Walk(true);
     test.Sample();
   }
-  if (mode == "verify") test.CheckContents(hash ? neofs::ReadOrder::kDirectoryHash : neofs::ReadOrder::kInput);
+  if (mode == "verify")
+    test.CheckContents(hash ? neofs::sdk::ReadOrder::kDirectoryHash : neofs::sdk::ReadOrder::kInput);
 }
