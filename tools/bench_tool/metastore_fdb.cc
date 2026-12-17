@@ -2,6 +2,7 @@
 
 #include "common/io_deadline.h"
 #include "metastore/fdb/catalog.h"
+#include "metastore/options.h"
 #include "metastore_bench_backend.h"
 #include "metastore_create_batch.h"
 #include "metastore_create_snapshot.h"
@@ -212,19 +213,31 @@ class FdbBenchStore final : public Catalog {
       0};  // Latest known committed Create version of this MS. Zero requests a fresh GRV.
 };
 
-static std::unique_ptr<MetadataStore> OpenBenchmarkFdb(uint64_t ns) {
+static std::unique_ptr<MetadataStore> OpenBenchmarkFdb(uint64_t cluster_id, bool primary) {
   const char* file = std::getenv("KYTE_BENCH_FDB_CLUSTER_FILE");
   const char* run = std::getenv("KYTE_BENCH_FDB_RUN_ID");
   if (!file || !*file || !run || std::string_view(run).size() != 32 ||
       std::string_view(run).find_first_not_of("0123456789abcdef") != std::string_view::npos)
     throw std::invalid_argument("run the local metastore comparison driver to provision a private FDB keyspace");
   try {
-    return std::make_unique<FdbBenchStore>(ns, std::string("kyte-benchmark/") + run + "/", file);
+    auto scope = std::string("kyte-benchmark/") + run;
+    const auto* live = std::getenv("KYTE_BENCH_FDB_LIVE");
+    if (!live || std::string_view(live) != "1") return std::make_unique<FdbBenchStore>(cluster_id, scope + "/", file);
+
+    // Use the production transactions and lease clock in a private scope. The first MS applies the
+    // schema, then its peer verifies the same catalog. Reopening after preload preserves this scope.
+    auto store = std::make_unique<Catalog>(cluster_id, scope, file,
+                                           kyte::metastore::MetaStoreOptions{}.io_timeout_seconds, true);
+    auto status = primary ? store->ApplySchema() : store->CheckSchema();
+    if (!status.ok()) throw std::runtime_error(status.message);
+    return store;
   } catch (const Failure& error) {
     throw std::runtime_error(error.status.message);
   } catch (const StoreFailure& error) {
     throw std::runtime_error(error.status.message);
   }
 }
-BenchStores OpenBenchStores(unsigned, uint64_t ns) { return {OpenBenchmarkFdb(ns), OpenBenchmarkFdb(ns), {}, true}; }
+BenchStores OpenBenchStores(unsigned, uint64_t cluster_id) {
+  return {OpenBenchmarkFdb(cluster_id, true), OpenBenchmarkFdb(cluster_id, false), {}, true};
+}
 }  // namespace kytestore::benchmarks::metaserver

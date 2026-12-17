@@ -71,7 +71,7 @@ python3 tools/bench_tool/run.py metastore compare-ms --build-dir build-release \
   --data-dir /mnt/ssd/bench --output build-release/ms-store-results
 ```
 
-For a private FoundationDB installation, pass `--fdb-root PREFIX --fdb-server /path/to/fdbserver`. The driver uses the production PostgreSQL adapter and a benchmark-only FoundationDB adapter. Two in-process MS instances exercise the same C++ transaction logic and catalog encodings. Placement and ChunkServer replies come from fixtures. Foreground service calls, their retries and synchronous metadata commits are timed. Database startup, data preparation and verification run outside the timed interval.
+For a private FoundationDB installation, pass `--fdb-root PREFIX --fdb-server /path/to/fdbserver`. The default comparison uses the production PostgreSQL adapter and an experimental FoundationDB adapter. Use `--models postgres fdb-live` to compare both production catalogs in private databases. Workloads still choose their own MS settings, including the writer grant window. Two in-process MS instances exercise the same C++ transaction logic and catalog encodings. Placement and ChunkServer replies come from fixtures. Foreground service calls, their retries and synchronous metadata commits are timed. Database startup, data preparation and verification run outside the timed interval.
 
 | Workload | Timed operation | Validation |
 | --- | --- | --- |
@@ -112,6 +112,7 @@ python3 tools/bench_tool/run.py metastore compare-ms --build-dir build-release \
 | Model | Change exercised by the shared MS driver |
 | --- | --- |
 | `postgres` | Production PostgreSQL catalog and worker tables. |
+| `fdb-live` | Run the production FDB catalog with schema verification, its lease clock and default transaction policies. Each trial creates a private keyspace shared by both MS instances. |
 | `fdb` | Fence an absent receipt and a name in a proven empty interval. Read other names by key. Commit the receipt, name, Blob and reverse alias together. Read the ordered ready index with native conflict protection. |
 | `fdb-two-key` | Read the name and receipt in parallel as the control for the issuer model. |
 | `fdb-window` | Read up to 16 due candidates on a snapshot, rotate the single-ticket selection and protect its exact ready key through commit. Task and Group validation remain serializable. |
@@ -130,7 +131,7 @@ The default `fdb` Create model samples the issuer’s last receipt key and the n
 
 All models retain the same request identities, lease fences, publication rules and receipt checks. Single-ticket window selection is advisory. The full, ordered coordinator pagination path retains its bounds. Each model runs additional checks for competing names, duplicate operations, changed arguments, stale generations, duplicate receipts, sparse queues and the durable Group source revision before timing. The two MS instances have independent adapter state.
 
-Use `claim` to time ticket acquisition with confirmation after measurement, `report` to time confirmation of already claimed tickets and `poll` to time an empty queue. The original `work` and `mixed` workloads retain the claim and confirmation in one logical result. `summary.md` reports median throughput and relative speed against PostgreSQL. With `--profile`, `stages.csv` also reports attempted service calls, Busy and empty results, and the native FDB point, range and commit waits, conflicts and physical bytes. Native wait totals exclude queueing before a grouped create is submitted. Shared physical work is charged to the submitting thread. Background allocation is outside the foreground counters. Run without profiling for headline throughput and inspect individual rounds in `results.csv`.
+Use `claim` to time ticket acquisition with confirmation after measurement, `report` to time confirmation of already claimed tickets and `poll` to time an empty queue. The original `work` and `mixed` workloads retain the claim and confirmation in one logical result. `summary.md` reports median throughput and relative speed against PostgreSQL. With `--profile`, `stages.csv` also reports attempted service calls, Busy and empty results, and the native FDB point, range and commit waits, conflicts and physical bytes. These counters describe instrumented catalog calls. Schema and clock reads in `fdb-live` can add client requests outside the counters. Native wait totals exclude queueing before a grouped create is submitted. Shared physical work is charged to the submitting thread. Background allocation is outside the foreground counters. Run without profiling for headline throughput and inspect individual rounds in `results.csv`.
 
 For a healthy worker backlog, use `--workloads work_batch --operations 64`. One logical call here completes 16 distinct Seal tickets through the real batch claim and `ReportResults` paths. Multiply calls/s by 16 for tickets/s. Each batch can take several service calls when other workers hold some tickets. The workload reports end-to-end P99 per completed batch and verifies every ticket and donor slot.
 
