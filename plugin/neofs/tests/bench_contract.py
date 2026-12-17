@@ -126,6 +126,18 @@ class ApiCoverageTest(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse_args(flags)
 
+    def test_scan_flags(self):
+        self.assertEqual(parse_args(["--streams", "random", "--files", "3", "--bytes", "8192",
+                                     "--random-rescans", "5"]).random_rescans, 5)
+        self.assertEqual(parse_args(["--streams", "ingest", "--files", "32", "--bytes", "4096",
+                                     "--stream-read-bytes", "1048576"]).stream_read_bytes, 1 << 20)
+        for args in (["--random-rescans", "1"], ["--stream-read-bytes", "1"],
+                     ["--streams", "random", "--random-rescans", "101"],
+                     ["--streams", "ingest", "--stream-read-bytes", "4194305"],
+                     ["--streams", "ingest", "--stream-read-bytes", "1", "--files", "257"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(args)
+
     def test_random_io(self):
         flags = ["--streams", "random", "--files", "2", "--bytes", "2097152", "--threads", "16"]
         self.assertEqual(parse_args(flags).streams, "random")
@@ -165,6 +177,18 @@ class ApiCoverageTest(unittest.TestCase):
 
 
 class CounterTest(unittest.TestCase):
+    def test_metrics_deadline(self):
+        flags = ["--all-apis", "--rounds", "2", "--files", "256"]
+        self.assertEqual(parse_args(flags).timeout, 600)
+        self.assertEqual(parse_args(flags + ["--metrics"]).timeout, 1200)
+        self.assertEqual(parse_args(flags + ["--metrics", "--timeout", "5"]).timeout, 5)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--timeout", "0"])
+        counters = Counters.__new__(Counters)
+        counters.env, counters.services = os.environ.copy(), {}
+        with self.assertRaisesRegex(TimeoutError, "--timeout"):
+            counters.measure([sys.executable, "-c", "import time; time.sleep(10)"], StringIO(), 0.05, [])
+
     def test_cpu_group(self):
         stat = "usage_usec 1000000\nnr_throttled 2\nnr_periods 10"
         with patch.object(Path, "read_text", side_effect=["0::/sdk", "400000 100000", stat]):

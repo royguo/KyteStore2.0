@@ -46,6 +46,8 @@ def run(args, work):
         env = stack.enter_context(private_database(stack.enter_context(TemporaryPostgres()).env))
         # Keep locally generated import files inside the disposable run directory on failures.
         env["TMPDIR"] = str(work)
+        env["NEOFS_BENCH_STREAM_READ_BYTES"] = str(args.stream_read_bytes)
+        env["NEOFS_BENCH_RANDOM_RESCANS"] = str(args.random_rescans)
         env.pop("NEOFS_BENCH_ALL_APIS", None)
         env.pop("NEOFS_BENCH_NAMESPACE_ID", None)
         env.pop("NEOFS_BENCH_STREAM_ID", None)
@@ -205,6 +207,10 @@ def parse_args(argv=None):
                         help="run checked 4 KiB handle reads after reopen, before the full scan")
     parser.add_argument("--async-read-windows", type=int, help="consecutive timed windows on the same owners and SDK")
     parser.add_argument("--async-read-workers", type=int, help="SDK async read workers, limited by client resources")
+    parser.add_argument("--stream-read-bytes", type=int, default=0,
+                        help="also verify positioned stream reads of up to 4 MiB after ingest")
+    parser.add_argument("--random-rescans", type=int, default=0,
+                        help="verify 256 KiB scans after reopening randomly overwritten files (0..100)")
     parser.add_argument("--range-batch", type=int, default=1,
                         help="read 1..64 logical ranges per SDK call in --streams verification")
     parser.add_argument("--ingest-rpc-bytes", type=int, help="payload per --streams ingest RPC, 256 KiB..4 MiB")
@@ -254,9 +260,16 @@ def parse_args(argv=None):
     parser.add_argument("--cache-pages", type=int)
     parser.add_argument("--disk-mib", type=int, default=1024)
     parser.add_argument("--segment-bytes", type=int, default=4 << 30)
-    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--timeout", type=int,
+                        help="wall seconds per client including metrics (default 600, per round for --all-apis --metrics)")
     parser.add_argument("--server-option", action="append", default=[], help="extra --flag=value for the owner")
     args = parser.parse_args(argv)
+    # Each measured API waits for two fresh CS metric snapshots. Even a
+    # fast client can spend several minutes per round outside timed work.
+    if args.timeout is None:
+        args.timeout = 600 * args.rounds if args.all_apis and args.metrics else 600
+    if args.timeout < 1:
+        parser.error("--timeout must be positive")
     for role, mib in (("nm", 512), ("sdk", 64)):
         if not 1 <= getattr(args, role + "_cpus") < 2**32:
             parser.error(f"--{role}-cpus must be a positive uint32")
@@ -298,6 +311,11 @@ def parse_args(argv=None):
             parser.error("use 262144..4194304 ingest RPC bytes")
         if args.ingest_rpc_files is not None and not 1 <= args.ingest_rpc_files <= 256:
             parser.error("use 1..256 files per ingest RPC")
+    if not 0 <= args.stream_read_bytes <= (4 << 20) or (
+            args.stream_read_bytes and (args.streams not in INGEST_MODES or args.files > 256)):
+        parser.error("use --stream-read-bytes with --streams ingest or ingest-local, up to 4 MiB and 256 files")
+    if not 0 <= args.random_rescans <= 100 or (args.random_rescans and args.streams != "random"):
+        parser.error("use --random-rescans 1..100 with --streams random")
     if args.streams:
         if (args.scale or args.pack or args.stripes or args.rename_batch is not None or args.neighbor_stride is not None or
                 args.parallelism is not None or args.read_batch or args.compare_commits is not None or
@@ -318,9 +336,10 @@ def parse_args(argv=None):
     if args.read_order != "input" and not (args.scale or args.read_batch):
         parser.error("--read-order requires --scale or --read-batch")
     if args.read_rpc_items is not None and (
-            not (args.scale or args.read_batch or args.all_apis or args.streams == "random" or args.async_read) or
+            not (args.scale or args.read_batch or args.all_apis or args.streams == "random" or
+                 args.async_read or args.stream_read_bytes) or
             not 1 <= args.read_rpc_items <= 256):
-        parser.error("use --read-rpc-items with --streams random, --async-read, --scale, --read-batch or --all-apis "
+        parser.error("use --read-rpc-items with --streams random, --async-read, --stream-read-bytes, --scale, --read-batch or --all-apis "
                      "and choose 1..256")
     if args.lookup_rpc_items is not None and (not args.read_batch or not 1 <= args.lookup_rpc_items <= 256):
         parser.error("use --lookup-rpc-items with --read-batch and choose 1..256")

@@ -8,27 +8,6 @@
 #include "sdk/rpc/inode_client.h"
 
 namespace neofs::sdk {
-namespace internal {
-// Publish once, including at short EOF. A failed fragment leaves the caller's
-// buffer and sequential cursor unchanged. Never reserve an untrusted EOF hint.
-template <typename Read>
-Status ReadStream(uint64_t start, uint32_t length, std::string& out, uint32_t limit, Read read) {
-  if (!limit) return Error(KYTESTORE_INVALID_ARGUMENT);
-  limit = std::min(limit, kMaxRangeBytes);
-  if (length <= limit) return read(start, length, out);
-  if (start > uint64_t(INT64_MAX) - length) return Error(KYTESTORE_INVALID_ARGUMENT);
-  std::string result, part;
-  while (result.size() < length) {
-    const auto n = std::min<uint32_t>(length - result.size(), limit);
-    auto s = read(start + result.size(), n, part);
-    if (!s.ok()) return s;
-    result.append(part);
-    if (part.size() < n) break;
-  }
-  out = std::move(result);
-  return {};
-}
-}  // namespace internal
 // One State per descriptor. Copies of FileHandle alias the same descriptor.
 // Dup allocates another State referencing the same open file description.
 struct FileHandle::State {
@@ -74,9 +53,7 @@ struct FileHandle::State {
   Status Read(const internal::InodeClient& ops, uint32_t length, std::string& out, uint32_t limit) {
     std::lock_guard lock(file->mutex);
     if (closed) return Error(KYTESTORE_CLOSED);
-    auto s = internal::ReadStream(file->position, length, out, limit, [&](uint64_t pos, uint32_t n, std::string& part) {
-      return ops.PRead(file->key, pos, n, part);
-    });
+    auto s = ops.ReadStream(file->key, file->position, length, out, limit);
     if (s.ok()) file->position += out.size();
     return s;
   }

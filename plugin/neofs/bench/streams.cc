@@ -384,6 +384,22 @@ struct Workload {
     };
     if (reopen) {
       sweep("reopen-random-4k", passes, false);
+      // Read across physical discontinuities on the same handles. Count the
+      // first scan separately so that a cold map cannot hide repeated misses.
+      const auto scans = EnvironmentNumber("NEOFS_BENCH_RANDOM_RESCANS", 0);
+      Require(scans <= 100, "random rescans");
+      const auto chunks = (size + kMaxRangeBytes - 1) / kMaxRangeBytes;
+      for (unsigned pass = 0; pass < scans; ++pass) {
+        Run(pass ? "fragmented-rescan" : "fragmented-scan", files * chunks, files * size, [&](uint64_t task) {
+          const auto id = task % files;
+          const auto pos = task / files * kMaxRangeBytes;
+          const auto n = std::min<uint64_t>(kMaxRangeBytes, size - pos);
+          std::string actual, expected;
+          Check(sdk.PRead(handles[id], pos, n, actual), "fragmented read");
+          Generate(files * uint64_t(passes) + id, pos, n, expected);
+          Require(actual == expected, "fragmented contents");
+        });
+      }
     } else {
       sweep("initial-random-4k", 0, false);
       for (unsigned pass = 1; pass <= passes; ++pass) {
@@ -394,6 +410,26 @@ struct Workload {
     for (auto& h : handles) Check(sdk.CloseFile(h), "close random");
   }
 
+  void VerifyStream() {
+    const auto length = EnvironmentNumber("NEOFS_BENCH_STREAM_READ_BYTES", 0);
+    if (!length) return;
+    Require(length <= (4u << 20) && files <= 256, "stream read geometry");
+    std::vector<FileHandle> handles(files);
+    for (unsigned i = 0; i < files; ++i) Check(sdk.OpenFile("/", Name(i), handles[i]), "open stream");
+    const auto chunks = (size + length - 1) / length;
+    for (unsigned pass = 0; pass < passes; ++pass) {
+      Run(pass ? "stream-rescan" : "stream-scan", files * chunks, files * size, [&](uint64_t task) {
+        const auto id = task % files;
+        const auto pos = task / files * length;
+        const auto n = std::min<uint64_t>(length, size - pos);
+        std::string actual, expected;
+        Check(sdk.PReadStream(handles[id], pos, length, actual), "positioned stream read");
+        Generate(id, pos, n, expected);
+        Require(actual == expected, "stream contents");
+      });
+    }
+    for (auto& h : handles) Check(sdk.CloseFile(h), "close stream");
+  }
   void VerifyMany() {
     Require(batch <= kMaxBatch, "range width");
     const auto chunks = (size + kMaxRangeBytes - 1) / kMaxRangeBytes;
@@ -472,6 +508,7 @@ int StreamMain(int argc, char** argv) {
   FilesystemInfo info;
   Check(w.sdk.GetFilesystemInfo(info), "superblock");
   w.rpc_merge_filesize_upper_limit = info.rpc_merge_filesize_upper_limit;
+  if (mode == "verify-many" || mode == "verify") w.VerifyStream();
   if (async)
     w.AsyncRandom(windows);
   else if (mode == "append")

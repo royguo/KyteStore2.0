@@ -179,6 +179,45 @@ static void DepthOne() {
   }
 }
 
+// A hot two-owner read must overlap Blob IO, including when one of
+// the owners fails. No callback may outlive the caller's plan.
+static void MappedWindow() {
+  class Transport final : public sdk::internal::ReadTransport {
+   public:
+    mutable std::promise<void> second;          // The second IO releases the first.
+    mutable std::atomic<unsigned> finished{0};  // Drained slots before the first result callback.
+    Status Start(sdk::internal::ReadRpc& rpc) const override {
+      rpc.ticket = {1, true};
+      rpc.Done({}, {});
+      return {};
+    }
+    Status Finish(sdk::internal::ReadRpc& rpc, Reply& reply) const override {
+      if (rpc.shard == 0)
+        CHECK(second.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+      else
+        second.set_value();
+      reply.data = std::to_string(rpc.shard);
+      ++finished;
+      return Error(rpc.shard == 0 ? KYTESTORE_CRC_FAILED : KYTESTORE_IO_TIMEOUT);
+    }
+  } transport;
+  components::Fanout helpers;
+  sdk::internal::ReadWindow window(2, &transport, helpers);
+  sdk::internal::Plan plan;
+  plan.Add(0, 0);
+  plan.Add(1, 1);
+  const auto caller = std::this_thread::get_id();
+  unsigned seen = 0;
+  auto result = window.Run(
+      plan.Split(1), [](auto&) { return Request{Op::ReadRanges}; },
+      [&](const auto& part, Request&, Status s, Reply& reply) {
+        CHECK(std::this_thread::get_id() == caller && transport.finished == 2);
+        CHECK(part.key == seen++ && reply.data == std::to_string(part.key));
+        return s;
+      });
+  CHECK(seen == 2 && result.code == KYTESTORE_CRC_FAILED);
+}
+
 // Model the peer with an immediate rejection, a response before Start returns,
 // and an older request that is still pending when its neighbor has completed.
 static void Window() {
@@ -201,7 +240,8 @@ static void Window() {
     }
     Status Finish(sdk::internal::ReadRpc& rpc, Reply&) const override { return rpc.status; }
   } transport;
-  sdk::internal::ReadWindow window(2, &transport);
+  components::Fanout helpers;
+  sdk::internal::ReadWindow window(2, &transport, helpers);
   sdk::internal::Plan plan;
   for (uint16_t s = 0; s < 3; ++s) plan.Add(s, s);
   auto parts = plan.Split(1);
@@ -390,6 +430,7 @@ static void Validation() {
 int main() {
   neofs::test::DispatchLimits();
   neofs::test::Window();
+  neofs::test::MappedWindow();
   neofs::test::Suspend();
   neofs::test::HandleGroups();
   neofs::test::LegacyOwner();

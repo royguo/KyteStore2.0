@@ -82,7 +82,7 @@ inline Status Scatter(Op op, const Plan::Part& part, Status status, Reply& reply
 class Dispatcher {
  public:
   explicit Dispatcher(size_t parallelism, const ReadTransport* transport = nullptr)
-      : parallelism_(parallelism), transport_(transport), window_(parallelism, transport) {}
+      : parallelism_(parallelism), transport_(transport), window_(parallelism, transport, fanout_) {}
 
   Status Read(std::span<const Plan::Part> parts, auto build, auto call, auto apply) {
     // Keep isolated synchronous calls on the caller. A wider plan can overlap
@@ -192,7 +192,7 @@ class Dispatcher {
  private:
   const size_t parallelism_;        // Maximum simultaneous lanes for one call, including the caller.
   const ReadTransport* transport_;  // Optional native peer transport for independent read slices.
-  ReadWindow window_;               // Shared async read credits for this SDK.
   components::Fanout fanout_;       // Helpers shared by concurrent callers on one SDK.
+  ReadWindow window_;               // Shared async read credits for this SDK.
 };
 }  // namespace neofs::sdk::internal

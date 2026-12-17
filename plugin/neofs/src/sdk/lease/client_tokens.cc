@@ -51,8 +51,9 @@ Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, st
 }
 ExtentTicket ClientTokens::Probe(uint16_t shard, uint64_t owner, const Request& r, Reply& reply) {
   if (!enabled_ || (r.op != Op::PRead && r.op != Op::ReadRanges)) return {};
-  renewal_.Observe(shard);
-  return cache_.Probe(shard, owner, r, renewal_, reply);
+  auto ticket = cache_.Probe(shard, owner, r, renewal_, reply);
+  renewal_.Observe(shard, !ticket.generation);
+  return ticket;
 }
 void ClientTokens::Edited(uint16_t shard, Op op, uint32_t flags) {
   if (!enabled_ || !ChangesReadView(op, flags)) return;

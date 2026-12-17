@@ -138,13 +138,24 @@ class Counters:
             def usage():
                 return {name: process_usage(pid) for name, pid in pids.items()}
 
-            timer = threading.Timer(timeout, process.kill)
+            expired = threading.Event()
+
+            def stop():
+                expired.set()
+                process.kill()
+
+            def check_timeout():
+                if expired.is_set():
+                    raise TimeoutError(f"benchmark exceeded --timeout {timeout}s including metrics collection")
+
+            timer = threading.Timer(timeout, stop)
             timer.start()
             try:
                 before = None
                 for line in process.stdout:
                     if line.strip() == "sample":
                         before = self.sample(True)
+                        check_timeout()
                         # Exclude waits for a new CS metrics snapshot at both boundaries.
                         start_usage = usage()
                         group = cpu_group()
@@ -154,6 +165,7 @@ class Counters:
                         cpu = group_delta(group, cpu_group())
                         resources = process_delta(start_usage, usage())
                         after = self.sample(False)
+                        check_timeout()
                         if any(after[key] < value for key, value in before.items()):
                             raise RuntimeError("a process counter reset during sampling")
                         row = json.loads(line)
@@ -163,10 +175,17 @@ class Counters:
                             row["cpu_group"] = cpu
                         print(json.dumps(row), file=out, flush=True)
                         before = None
-                    process.stdin.write("\n")
-                    process.stdin.flush()
-                if process.wait() or before is not None:
-                    raise RuntimeError(f"incomplete benchmark, exit {process.returncode}")
+                    # A buffered flush after a timeout can raise a second
+                    # BrokenPipeError during close and hide the actual cause.
+                    check_timeout()
+                    os.write(process.stdin.fileno(), b"\n")
+                code = process.wait()
+                check_timeout()
+                if code or before is not None:
+                    raise RuntimeError(f"incomplete benchmark, exit {code}")
+            except BrokenPipeError as error:
+                check_timeout()
+                raise RuntimeError("benchmark stopped during counter collection") from error
             finally:
                 timer.cancel()
                 if process.poll() is None:

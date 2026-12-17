@@ -71,7 +71,9 @@ void FilesystemOperations(Client& a, Client& b) {
   payload[31] = 0;
   OK(a.Write(handle, payload));
   OK(a.Write(handle, "tail"));
+  const auto reads = a.GetClientStats().read_rpcs;
   OK(a.ReadFully(handle, 0, payload.size() + 4, result));
+  CHECK(a.GetClientStats().read_rpcs == reads + 1);
   CHECK(result == payload + "tail");
   CHECK(a.ReadFully(handle, 1, payload.size() + 4, result).code == KYTESTORE_READ_PAST_END &&
         result == payload + "tail");
