@@ -1,6 +1,6 @@
 #include "index/filesystem.h"
 
-#include <unordered_map>
+#include <folly/container/F14Map.h>
 
 #include "index/extent_index.h"
 #include "index/probe.h"
@@ -311,7 +311,7 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
   auto next = journal_.Next();
   std::vector<BatchResult> results(n);
   std::vector<Files::Contents> writes;
-  std::unordered_map<Inode, size_t> replaced;
+  folly::F14ValueMap<Inode, size_t> replaced;
   if (r.op != Op::Unlink) writes.reserve(n);
   if (r.op != Op::Create && many) {
     std::vector<Position> ids;

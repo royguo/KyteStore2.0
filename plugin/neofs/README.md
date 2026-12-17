@@ -4,6 +4,8 @@ NeoFS provides [native and HDFS-style interfaces](#client-contract) in C++ and C
 
 ## Build and run
 
+[Deployment, reader cache diagnostics and writer recovery](../../docs/guides/plugin-neofs.md)
+
 Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v7, segment format v19 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. The optional direct read protocol uses v29 for ordinary requests and mapped replies, and v30 for grouped handle requests. Earlier prototype data is incompatible. Upgrade clients and owners together. The new operations use optional flags and conditional removal payloads in existing NeoFS frames. They keep the v7/v19 disk formats. Use matching binaries on every owner before enabling single-writer leases. Older owners cannot enforce the new lease modes. Drain live handles before a downgrade. The Peer transport assumes a trusted private network.
 
 From the repository root, with a matching SDK installed under `output/release/sdk`, run
@@ -12,11 +14,14 @@ From the repository root, with a matching SDK installed under `output/release/sd
 ./build.sh --plugin neofs
 ```
 
-The driver requires CMake 3.20+, Ninja, Python 3, a C11 compiler and a C++20 compiler matching the Blob SDK runtime on Linux. It runs the component, resource, superblock, placement, directory, storage, owner service, Blob contract, chaos contract, benchmark counter and model tests before installation. These tests need no running cluster. The installed plugin contains
+The driver requires Git, CMake 3.20+, Ninja, Python 3, Boost headers (`libboost-dev` on Ubuntu), a C11 compiler and a C++20 compiler matching the Blob SDK runtime on Linux. It initializes the pinned [Folly submodule](third_party/folly) on first use. The NM links only the [container support sources](third_party/folly.sources). Applications using the installed C or C++ SDK need neither Folly nor Boost headers.
+
+The build runs the component, resource, superblock, placement, directory, storage, owner service, Blob contract, chaos contract, benchmark counter and model tests before installation. These tests need no running cluster. The installed plugin contains
 
 ```text
 output/neofs/
 ├── bin/neofs_metaserver
+├── share/licenses/neofs/folly/LICENSE
 ├── include/neofs/
 │   ├── sdk.h
 │   ├── sdk/
@@ -43,6 +48,8 @@ output/neofs/
     └── cmake/NeoFS/
 ```
 
+For the optional [SDSL model](tests/sdsl_model.cc), run `./build.sh --plugin neofs --with-sdsl-test`. This initializes the pinned SDSL headers and checks predecessor searches on immutable numeric page boundaries against NeoFS key order. The model stays in the test build. The NM and SDK have no SDSL runtime dependency.
+
 The owner requires a KyteStore SDK with `SyncBlobMetaAsync` and `CloseAsync` (ABI 19). Keep the matching KyteStore SDK runtime alongside the plugin. For a custom SDK location use `--sdk PREFIX` during the build and provide its shared libraries on the loader search path at runtime.
 
 With CO listening on the example loopback address and a fresh test namespace 1, format the filesystem once and start a single owner in one terminal
@@ -58,7 +65,7 @@ Wait for `NeoFS ready`. In a second terminal, build the [external SDK example](e
 plugin/neofs/examples/list.sh 127.0.0.1:9000 127.0.0.1 1 2 128
 ```
 
-The arguments select Coordinator, local peer IPv4 and namespace. An optional fourth argument checks the expected shard count. An empty filesystem prints no entries. The example uses `find_package(NeoFS CONFIG REQUIRED)` and links `NeoFS::neofs_sdk`. Set `NEOFS_ROOT` and `KYTESTORE_SDK_ROOT` for custom installations.
+The arguments select Coordinator, local peer IPv4, namespace, SDK CPU cores and memory in MiB. An optional sixth argument checks the expected shard count. An empty filesystem prints no entries. The example uses `find_package(NeoFS CONFIG REQUIRED)` and links `NeoFS::neofs_sdk`. Set `NEOFS_ROOT` and `KYTESTORE_SDK_ROOT` for custom installations.
 
 ### Filesystem initialization
 
@@ -827,7 +834,7 @@ The SDK checks the locally cached CO owner on every lookup. A changed owner, a f
 
 Published Data Blob addresses are immutable. An overlapping overwrite or truncate can leave the original bytes readable and the read can finish against the mapping selected by the owner. Readers on a different SDK can still observe the previous version until their next successful refresh or local token expiry. Synchronize competing readers and writers explicitly if a workload requires immediate visibility. A Reader token cannot authorize a write. A successful Blob checksum alone says nothing about the current file version. There is no snapshot across separate RPCs or shards.
 
-If GC retires a Blob first or a range is short, the SDK drains pending reads, discards the entire owner reply and requests bytes from that owner once, with the original handle or name. This also rechecks an expired handle. The SDK and NM use the same 1,500 ms Blob read timeout per attempt. Transport timeouts and unavailability permit two retries at the same immutable address. A persistent integrity or protocol error fails the read. The ordinary [owner reader](src/storage/content.cc) remains available for older peers, internal operations and the one replay. It keeps at most `segments` idle readers in LRU order.
+If GC retires a Blob before open (`NOT_FOUND`) or after open (`CHUNK_DELETED`), or if a range is short, the SDK drains pending reads, discards the entire owner reply and requests bytes from that owner once, with the original handle or name. This also rechecks an expired handle. The SDK and NM use the same 1,500 ms Blob read timeout per attempt. Transport timeouts and unavailability permit two retries at the same immutable address. A persistent integrity or protocol error fails the read. The ordinary [owner reader](src/storage/content.cc) remains available for older peers, internal operations and the one replay. It keeps at most `segments` idle readers in LRU order.
 
 ### Memory accounting
 
@@ -838,6 +845,8 @@ New clean pages enter probation. Demand reuse promotes a page to the protected q
 The [content cache](src/storage/content_cache.h) borrows spare capacity for immutable file bytes, keyed by Blob, offset and length. It admits verified reads performed by the owner. Scans of at least 64 KiB can use existing hits without admitting the scanned bytes. When an equal-length single-block overwrite replaces a resident extent, the owner drops the old entry and caches the new immutable address only after Data Blob Sync. Metadata publication still controls visibility. A rejected edit can cause a cache miss. Cold full-block writes, large sequential writes and GC copies skip this admission path. Equal-size evictions can reuse the buffer and both bookkeeping nodes. A segment switch drops cached file data.
 
 The budget includes the requested allocations for tree and queue nodes, dynamic boundary names, compressed byte buffers, restart arrays and file buffers. Each pinned delta image also has a 512-byte minimum charge. Monitor process RSS separately. The always-resident directory index and parent links, in-flight request and commit buffers, recovery and cleaning scratch, SDK memory and allocator overhead are outside this budget. A tight budget may increase page reads. Check `page_reads`, `page_hits` and `content_ranges` with `GetStats` before reducing it.
+
+The NM uses Folly F14 for [local parent links](src/index/parents.h), the single-writer membership check, [batch page grouping](src/index/probe.h) and duplicate overwrite tracking. These lookups copy the result before the next insertion. The ordered page index still supports predecessor searches. The eviction queues keep stable nodes for promotion. During [checkpoint relocation](src/storage/cleaner.cc), the NM keeps up to 64 decoded page objects in a fixed inline vector. Their variable-size contents remain separately allocated.
 
 ### Ordered commits
 
@@ -986,6 +995,8 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 | A remote name changes parents or gets replaced | `DirectoryParentModel`, `StaleDirectoryVictim` | Compare current parents with a seeded model and cold replay. Reject a stale victim parent during Prepare. |
 | A directory replacement loses a Prepare, Apply or Release reply | `InterruptedDirectoryReplace` | Check abort or replay on both owners, removal of the victim and preservation of descendants and cycle checks. |
 | A directory link has no local parent record | `RecoverParentLinks` | Reject an orphan on recovery while accepting a parent owned by a different shard. |
+| An open reader lost its source chunk during GC | `Relocation`, `FaultsAndValidation`, `neofs_token_cluster` | Drop all stale slices and replay once at the owner. Keep integrity failures visible. |
+| A checkpoint spans several relocation batches | `MultiBatchCheckpoint` | Reopen, validate parent links, check repeated probes and misses, then read every relocated payload. |
 | A direct range timed out during concurrent unaligned reads | `TransientFailures`, `neofs_data_reader_ut` | Retry the same immutable location twice and never treat a checksum failure as relocation. |
 | A paused parent directory owner blocked all HDFS path probes | `test_paused_parent`, `pause` in the mixed workload | Keep checking healthy shards through the open directory while path lookups wait. |
 | Raw index moves 8,192 entries with page caching disabled | `LargeDirectoryRename` | Keep the child index and payloads in place. |

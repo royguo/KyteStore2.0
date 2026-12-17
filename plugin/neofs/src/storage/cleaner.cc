@@ -1,3 +1,5 @@
+#include <folly/container/small_vector.h>
+
 #include <algorithm>
 #include <array>
 
@@ -95,7 +97,9 @@ Status Journal::BuildCheckpoint(Segment& fresh, const std::set<SegmentId>& keep)
   // Adjacent payloads can belong to unrelated hash leaves. Plan these leaves together and
   // allocate all relocated contents before writing the corresponding page images. Staged
   // pages survive commit, while decoded victim pages are owned only until the next flush.
-  std::list<Page> decoded;
+  // space() drains before the next block member would exceed kMaxBatch. Each decoded page
+  // has one block entry, so the inline storage keeps borrowed Page pointers stable until drain.
+  folly::small_vector<Page, kMaxBatch, folly::small_vector_policy::policy_in_situ_only<true>> decoded;
   std::vector<std::pair<Index::iterator, Page*>> block;
   size_t deferred = 0;
   auto drain = [&]() -> Status {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the storage and service state machines without external services or a linked SDK.
+# Exercise storage and service state machines without external services.
 set -euo pipefail
 dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$dir"
@@ -18,10 +18,21 @@ flags=(-std=c++20 -g -O1 "-fsanitize=$sanitizers" -fno-omit-frame-pointer -fno-p
        -I"$sdk/include" -Isrc -Iinclude)
 "$compiler" "${flags[@]}" tests/gc_policy.cc -o "$build/gc-policy"
 "$build/gc-policy"
+if [[ ! -f third_party/folly/folly/container/F14Map.h ]]; then
+    git submodule update --init --depth 1 -- third_party/folly
+fi
+mapfile -t folly_sources <third_party/folly.sources
+flags+=(-isystem third_party/folly -DFOLLY_NO_CONFIG=1 -DFOLLY_HAVE_WEAK_SYMBOLS=1)
+if [[ $sanitizers == *address* ]]; then flags+=(-DFOLLY_LIBRARY_SANITIZE_ADDRESS=1); fi
 objects=()
-for source in tests/raw_index.cc src/sdk/io/local_file.cc src/format/superblock.cc src/protocol.cc src/components/fanout.cc src/index/*.cc src/gc/*.cc src/storage/{cleaner,content,data,gather,journal,stripe}.cc; do
+sources=("${folly_sources[@]/#/third_party/folly/}" tests/raw_index.cc src/sdk/io/local_file.cc
+         src/format/superblock.cc src/protocol.cc src/components/fanout.cc src/index/*.cc src/gc/*.cc
+         src/storage/{cleaner,content,data,gather,journal,stripe}.cc)
+for source in "${sources[@]}"; do
     object="$build/${source//\//_}.o"
-    "$compiler" "${flags[@]}" -c "$source" -o "$object"
+    extra=()
+    if [[ $source == third_party/folly/* ]]; then extra=(-include cstring); fi
+    "$compiler" "${flags[@]}" "${extra[@]}" -c "$source" -o "$object"
     objects+=("$object")
 done
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1}
@@ -32,12 +43,19 @@ export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 "$build/rename"
 "$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/transaction.cc "${objects[@]}" -o "$build/service"
 timeout 60 "$build/service"
-"$compiler" "${flags[@]}" tests/sdk/filesystem_contract.cc "${objects[@]}" -o "$build/hdfs_contract"
+"$compiler" "${flags[@]}" tests/sdk/filesystem_contract.cc src/sdk/lease/token_renewal.cc \
+    "${objects[@]}" -o "$build/hdfs_contract"
 timeout 30 "$build/hdfs_contract"
 if [[ $sanitizers == thread ]]; then
     exit 0
 fi
-for test in unit filesystem hardlink layout storage model ingest ranges stream_model extent_index extent_model; do
+# The range planner owns PeerResponse buffers even with an in-process dispatcher.
+# Link the SDK's C release function for this test, leaving the server tests independent.
+sdk_lib="$sdk/lib"
+if [[ -f "$sdk/libs/libkytestore_sdk.so" ]]; then sdk_lib="$sdk/libs"; fi
+"$compiler" "${flags[@]}" tests/ranges.cc src/sdk/rpc/read_rpc.cc "${objects[@]}" \
+    -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkytestore_sdk -o "$build/ranges"
+for test in unit filesystem hardlink layout storage model ingest stream_model extent_index extent_model; do
     "$compiler" "${flags[@]}" "tests/$test.cc" "${objects[@]}" -o "$build/$test"
 done
 "$build/unit"

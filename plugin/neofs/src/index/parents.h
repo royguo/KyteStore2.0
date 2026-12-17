@@ -1,6 +1,6 @@
 #pragma once
 
-#include <map>
+#include <folly/container/F14Map.h>
 
 #include "components/segmented_cache.h"
 #include "index/placement.h"
@@ -37,7 +37,8 @@ class Parents {
   const auto& Links() const { return links_; }
 
  private:
-  std::map<Inode, Inode> links_{{kRoot, kRoot}};  // Local directory inode to parent, reconstructed at replay.
+  // Recovery visits every link. No caller relies on order or retains an iterator across mutations.
+  folly::F14ValueMap<Inode, Inode> links_{{kRoot, kRoot}};  // Local directory inode to parent.
   struct Cost {
     size_t operator()(Inode, bool) const { return 0; }  // Both fields are inline. The cache charges its nodes.
   };
