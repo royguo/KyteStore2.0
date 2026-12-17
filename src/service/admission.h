@@ -23,11 +23,10 @@ struct AdmissionRate {
 struct AdmissionConfig {
   bool operator==(const AdmissionConfig&) const = default;
   // Observation window for successful RPC latency.
-  uint64_t sample_window_us = 10000000;  // Latency observation window in microseconds.
-  // 1.5 GiB/s of 4 KiB reads needs 393,216 requests/s.
-  AdmissionRate control{};                     // Rate limits for control requests.
-  AdmissionRate read{500000, 1536};            // Independent user read limits.
-  AdmissionRate write{.mib_per_second = 500};  // Independent user write limits.
+  uint64_t sample_window_us = 10000000;   // Latency observation window in microseconds.
+  AdmissionRate control{};                // Rate limits for control requests.
+  AdmissionRate read{.max_qps = 500000};  // Read QPS and optional logical byte limit.
+  AdmissionRate write{};                  // Append QPS and optional logical byte limit.
   const AdmissionRate& Rate(AdmissionTraffic traffic) const noexcept {
     if (traffic == AdmissionTraffic::Read) return read;
     if (traffic == AdmissionTraffic::Write) return write;
