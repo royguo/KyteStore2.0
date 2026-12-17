@@ -210,6 +210,43 @@ static void GroupedWholeFiles() {
     }
   }
 }
+static void ScanOverCachedBlocks() {
+  Config c;
+  Memory disk;
+  const size_t block = kMaxFileBytes;
+  std::string bytes;
+  for (unsigned i = 0; i < 64; ++i) bytes += std::string(block, char(i));
+  {
+    FileSystem fs(c, disk);
+    OK(fs.Open());
+    RequestFile(fs, {Op::Create, kRoot, "scan"});
+    RequestFile(fs, {Op::Append, kRoot, "scan", 0, bytes});
+  }
+  for (unsigned step : {8u, 2u, 1u}) {
+    FileSystem fs(c, disk);
+    OK(fs.Open());
+    auto read = [&](size_t pos, uint32_t n) {
+      auto response = RequestFile(fs, {Op::PRead, kRoot, "scan", pos, "", n});
+      CHECK(response.data == bytes.substr(pos, n));
+    };
+    for (unsigned i = 0; i < 64; i += step) read(i * block, block);
+    const auto before = fs.Counters();
+    read(13, bytes.size() - 32);
+    const auto after = fs.Counters();
+    // Sparse cache hits inside a scan are cheaper to re-read. A hot
+    // prefix, a mostly hot scan and a fully cached scan retain their hits.
+    CHECK(after.content_ranges - before.content_ranges == (step == 8 ? 1 : step == 2 ? 32 : 0));
+    CHECK(after.content_hits - before.content_hits == (step == 8 ? 1 : 64 / step));
+    // Scans must neither admit cold blocks nor evict existing random data.
+    read(8 * block, block);
+    CHECK(fs.Counters().content_ranges == after.content_ranges);
+    if (step > 1) {
+      read(7 * block, block);
+      CHECK(fs.Counters().content_ranges == after.content_ranges + 1);
+    }
+  }
+}
+
 static void HotDataReader() {
   Config c;
   c.capacity = 65536;
@@ -1296,6 +1333,7 @@ int main() {
   neofs::test::GcFailure();
   neofs::test::GroupedWholeFiles();
   neofs::test::HotDataReader();
+  neofs::test::ScanOverCachedBlocks();
   neofs::test::GroupedRanges();
   neofs::test::Ranges(1024);
   neofs::test::Ranges(0);

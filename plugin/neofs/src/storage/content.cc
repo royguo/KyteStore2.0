@@ -4,17 +4,64 @@
 #include "storage/reads.h"
 
 namespace neofs {
+// One large positioned read can overlap a few resident random blocks. Cutting
+// out every hit would replace a single contiguous range with many small ones.
+// Never bridge an unrequested record, a logical hole, or a different reply.
+static size_t ScanLength(std::span<const ContentRead> items) {
+  size_t n = 1;
+  for (; n < items.size(); ++n) {
+    const auto& prev = items[n - 1];
+    const auto& next = items[n];
+    if (next.admit || !next.count || next.out != prev.out || next.target != prev.target + prev.count ||
+        next.ref.segment != prev.ref.segment || next.ref.offset != prev.ref.offset + prev.ref.length + kDataHeader)
+      break;
+  }
+  return n;
+}
+
+// Retain the span between the first and last misses only when it costs at
+// most 20% more than their combined payload, including intervening headers.
+// Cache-only prefixes and suffixes never need IO. No cache ownership escapes.
+static auto ScanMisses(std::span<const ContentRead> items, const ContentCache& cache) {
+  size_t first = items.size(), end = 0;
+  uint64_t needed = 0;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (cache.Contains(items[i].ref)) continue;
+    first = std::min(first, i);
+    end = i + 1;
+    needed += items[i].ref.length;
+  }
+  if (end) {
+    const auto& last = items[end - 1].ref;
+    const auto bytes = last.offset - items[first].ref.offset + last.length;
+    if (bytes > needed + needed / 5) end = 0;
+  }
+  return std::pair{first, end};
+}
+
 // Descriptors are copied out of the page cache. A subsequent metadata miss may evict the page before the
 // batch reaches this point. Equal offsets are repeated input names, not additional physical reads.
 std::span<ContentRead> Journal::CacheMisses(std::span<ContentRead> requests) {
   // Compact misses in place. Each result slot belongs to the caller, including repeated keys.
+  if (!contents_.Bytes()) return requests;
   size_t misses = 0;
-  for (const auto& request : requests) {
-    if (auto hit = contents_.Find(request.ref)) {
-      request.Deliver(*hit);
-      ++stats_.content_hits;
-    } else
-      requests[misses++] = request;
+  for (size_t i = 0, scan_end = 0, first = 0, end = 0; i < requests.size(); ++i) {
+    const auto& request = requests[i];
+    if (i >= scan_end && !request.admit && request.count) {
+      const auto n = ScanLength(requests.subspan(i));
+      scan_end = i + n;
+      const auto [begin, limit] = ScanMisses(requests.subspan(i, n), contents_);
+      first = i + begin;
+      end = i + limit;
+    }
+    if (i < first || i >= end) {
+      if (auto hit = contents_.Find(request.ref)) {
+        request.Deliver(*hit);
+        ++stats_.content_hits;
+        continue;
+      }
+    }
+    requests[misses++] = request;
   }
   return requests.first(misses);
 }

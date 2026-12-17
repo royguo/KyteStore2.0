@@ -9,6 +9,7 @@ namespace neofs {
 class ContentCache {
  public:
   // Valid only until the next cache operation. Copy the requested slice immediately.
+  bool Contains(const Payload& ref) const { return entries_.Peek(ref) != nullptr; }
   const std::string* Find(const Payload& ref) { return entries_.Get(ref); }
   bool Get(const Payload& ref, std::string& out) {
     auto p = Find(ref);
