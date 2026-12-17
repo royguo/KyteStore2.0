@@ -289,6 +289,25 @@ public class JavaBlobContract {
                 fails(BlobStatus.REQUEST_TOO_LARGE, () -> reader.call(destination, new byte[4097]));
                 fails(BlobStatus.REQUEST_TOO_LARGE, () -> reader.call(destination, new byte[]{5}));
                 check(Arrays.equals(writer.call(sender, bytes), bytes));
+                var requests = new ArrayList<CompletableFuture<byte[]>>();
+                for (int i = 0; i < 8; ++i) {
+                    var input = bytes.clone();
+                    requests.add(reader.callAsync(destination, input));
+                    input[0] = 1;
+                }
+                for (var future : requests) check(Arrays.equals(future.get(3, TimeUnit.SECONDS), bytes));
+                check(reader.callAsync(destination, new byte[0]).get(3, TimeUnit.SECONDS).length == 0);
+                var largest = new byte[4096];
+                largest[4095] = 99;
+                check(Arrays.equals(reader.callAsync(destination, largest).get(3, TimeUnit.SECONDS), largest));
+                fails(BlobStatus.REQUEST_TOO_LARGE, () -> reader.callAsync(destination, new byte[4097]));
+                try {
+                    reader.callAsync(destination, new byte[]{1}).join();
+                    throw new AssertionError("Async handler error lost");
+                } catch (CompletionException completion) {
+                    check(completion.getCause() instanceof BlobException error &&
+                          error.status().equals(new BlobStatus(BlobStatus.CONFLICT, BlobStatus.IO_TIMEOUT)));
+                }
                 for (int i = 0; i < 64; ++i) check(Arrays.equals(reader.call(destination, bytes), bytes));
 
                 // A close racing a blocked request must stop admission and retain the native peer until completion.
@@ -313,6 +332,7 @@ public class JavaBlobContract {
                 closing.get(3, TimeUnit.SECONDS);
             }
             fails(BlobStatus.CLOSED, reader::info);
+            fails(BlobStatus.CLOSED, () -> reader.callAsync(destination, new byte[0]));
             writer.stopHeartbeat();
             writer.stopHeartbeat();
             fails(BlobStatus.CLOSED, () -> writer.call(destination, new byte[0]));

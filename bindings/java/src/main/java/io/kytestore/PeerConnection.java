@@ -2,6 +2,7 @@ package io.kytestore;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.LongFunction;
 
 /** Independently pooled TCP requests between SDKs in one topology group. Close before the owning BlobClient. */
@@ -93,6 +94,13 @@ public final class PeerConnection implements AutoCloseable {
     public byte[] call(long destinationSdkId, byte[] request) {
         Objects.requireNonNull(request);
         return use(p -> Native.peerCall(p, destinationSdkId, request));
+    }
+    /** Snapshots request before returning. Rejection throws immediately. An accepted call finishes on
+     * the returned future. Cancellation cannot retract a transmitted request. Closing the peer can
+     * fail an outstanding call with CLOSED or OUTCOME_UNKNOWN. */
+    public CompletableFuture<byte[]> callAsync(long destinationSdkId, byte[] request) {
+        Objects.requireNonNull(request);
+        return use(p -> IoRequest.peer(p, destinationSdkId, request));
     }
     private void range(int first, int count) {
         if (first < 0 || count < 1 || first > shardCount - count)

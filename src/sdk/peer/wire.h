@@ -32,6 +32,11 @@ class Socket {
   Socket(const Socket&) = delete;
   Socket& operator=(const Socket&) = delete;
   static void LowLatency(int fd);
+  // Start a nonblocking connect. Complete with SO_ERROR on writable readiness.
+  static Status Start(const Member&, Socket&, bool& connecting);
+  static bool Connected(int fd);
+  static bool Write(int fd, const Wire::Frame&, std::string_view, const Deadline&);
+  static bool Read(int fd, std::span<char>, const Deadline&);
   static Status Connect(const Member&, const Deadline&, Socket&);
   int fd;  // Owned Linux socket or epoll file descriptor.
 };

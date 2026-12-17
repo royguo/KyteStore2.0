@@ -4,12 +4,21 @@
 
 #include "kytestore/cpp/topology.h"
 #include "sdk/c_api/client_handle.h"
+#include "sdk/peer/async.h"
 #include "sdk/peer/listener.h"
-#include "sdk/peer/pool.h"
 
 struct kytestore_peer_reply {
-  std::string bytes;  // Owned response, copied while the plugin callback runs.
-  uint32_t limit;     // Negotiated local cap on callback output.
+  explicit kytestore_peer_reply(uint32_t cap) : limit(cap) {}
+  ~kytestore_peer_reply() { Reset(); }
+  void Reset() {
+    if (release) std::exchange(release, nullptr)(context);
+    bytes = {};
+  }
+  std::string owned;                 // Storage for copying C handlers.
+  std::string_view bytes;            // Active response borrowed through the last socket write.
+  void (*release)(void*) = nullptr;  // Handler-supplied destructor for an adopted response.
+  void* context = nullptr;           // Opaque owner passed to release.
+  uint32_t limit;                    // Negotiated local cap on callback output.
 };
 
 namespace kytestore::blob::peer {
@@ -28,17 +37,22 @@ class Runtime {
   Status Start(bool background, kytestore_shard_placement_t placement);
   Status CachedTopology(kytestore_topology_snapshot_t*);
   Status CachedWriters(uint16_t first, uint64_t* ids, Member* members, size_t count);
-  Status Call(uint64_t destination, std::string_view request, std::string& reply);
+  Status Call(uint64_t destination, std::string_view request, kytestore_peer_sink_t reply);
+  Status CallAsync(uint64_t destination, std::string_view request, kytestore_peer_completion_t);
   void StopHeartbeat() noexcept;
   kytestore_peer_info_t Info();
 
  private:
-  Status Resolve(uint64_t, const Deadline&, Member&);
+  friend class Async;
+  Status Resolve(uint64_t, const Deadline&, Member&, bool cached_only = false);
+  Status Prepare(uint64_t, std::string_view, Message&) const;
+  void Observe(Status);
   void Heartbeat() noexcept;
   void WatchRoutes() noexcept;
   void RequestRefresh();
   Status LoadRoutes(const Deadline& d);
   bool Receive(int fd);
+  bool Reply(int fd, Wire::Frame&, const Deadline&);
   void Stop() noexcept;
   bool Live() const;
   kytestore_blob_client client_;          // Shared reference keeps the underlying Blob SDK runtime alive.
@@ -47,6 +61,7 @@ class Runtime {
   kytestore_peer_handler_t handler_;      // Callback for a plugin's opaque messages.
   void* context_;                         // Borrowed until all handler threads join.
   Pool pool_;                             // Exclusive to this peer instance.
+  Async async_{*this};                    // Idle until the first async call. Shares the same pool.
   Listener listener_;                     // Starts only on explicit peer_open.
   kytestore_topology_ticket_t ticket_{};  // Private registration ticket, renewed by the heartbeat thread alone.
   std::atomic<uint64_t> expires_{0};      // Conservative lease cutoff in local monotonic milliseconds.

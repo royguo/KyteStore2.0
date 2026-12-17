@@ -128,10 +128,15 @@ PeerConnection.Handler echo = (source, request) -> request;
 try (var writer = topology.openPeer(new PeerConnection.Options(loopback, false), placement, echo);
      var reader = topology.openPeerWithBackgroundRoutes(new PeerConnection.Options(loopback, true), placement, echo)) {
     long destination = reader.cachedWriter(2);
-    byte[] reply = reader.call(destination, new byte[]{1, 2, 3});
+    var first = reader.callAsync(destination, new byte[]{1, 2, 3});
+    var second = reader.callAsync(destination, new byte[]{4, 5});
+    byte[] reply = first.join();
+    second.join();
     System.out.println(writer.info().sdkId() + " replied with " + reply.length + " bytes");
 }
 ```
+
+`callAsync` snapshots the input array and submits the request to the native TCP reactor. Rejected submissions throw immediately. Accepted requests return a `CompletableFuture<byte[]>` and report transport or handler failures through the future. Cancellation cannot retract bytes already sent. Await outstanding responses before closing if you need their results. A lost reply can leave the operation outcome unknown. The synchronous `call` remains available.
 
 `openPeer` resolves routes on demand. The background variant loads routes before returning and refreshes them on a worker. Its `cachedTopology`, `cachedWriter`, `cachedWriters` and `cachedWriterMembers` use local snapshots. A vacant shard returns `NOT_FOUND` for a single lookup or a zero SDK ID in a range. Expired routes return `UNAVAILABLE`.
 

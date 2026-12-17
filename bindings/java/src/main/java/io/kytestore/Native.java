@@ -61,6 +61,7 @@ final class Native {
     static native void cachedWriters(long peer, int first, long[] ids);
     static native void cachedWriterMembers(long peer, int first, int count, PluginTopology.Members members);
     static native void cachedTopology(long peer, PluginTopology.Members members);
+    static native void peerCallAsync(long peer, long destination, byte[] request, IoRequest.Peer owner);
     static native byte[] peerCall(long peer, long destination, byte[] request);
     static native void stopHeartbeat(long peer);
     static native void closePeer(long peer);
