@@ -203,16 +203,23 @@ void Mixed(Sdk& sdk, unsigned rounds) {
     // across a block boundary while other clients read and GC can run.
     const WriteRange edits[]{{4095, "abc"}, {4096, "xy"}, {sizes[3] - 1, "!"}};
     OK(sdk.MultiPWrite(h, edits));
+    FileHandle retained;
+    OK(sdk.Dup(h, retained));
+    OK(sdk.CloseFile(h));
+    OK(sdk.Seek(retained, 4095, SeekWhence::kData, pos));
+    CHECK(pos == 4095);
+    OK(sdk.Seek(retained, 0, SeekWhence::kHole, pos));
+    CHECK(pos == sizes[3]);
     std::array<char, 5> bytes{};
     const iovec parts[]{{bytes.data(), 1}, {bytes.data() + 1, 4}};
     uint32_t n;
-    OK(sdk.PReadV(h, 4094, parts, n));
+    OK(sdk.PReadV(retained, 4094, parts, n));
     CHECK(n == 5 && std::string(bytes.data(), n) == Pattern(id, 4094, 1) + "axy" + Pattern(id, 4098, 1));
-    OK(sdk.Seek(h, -2, SeekWhence::kEnd, pos));
-    OK(sdk.ReadV(h, parts, n));
+    OK(sdk.Seek(retained, -2, SeekWhence::kEnd, pos));
+    OK(sdk.ReadV(retained, parts, n));
     CHECK(n == 2 && std::string(bytes.data(), n) == Pattern(id, sizes[3] - 2, 1) + "!" && bytes[2] == 'x');
-    OK(sdk.FSync(h));
-    OK(sdk.CloseFile(h));
+    OK(sdk.FSync(retained));
+    OK(sdk.CloseFile(retained));
   }
   done = true;
   for (auto& t : readers) t.join();

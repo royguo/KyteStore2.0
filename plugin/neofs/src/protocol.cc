@@ -108,7 +108,7 @@ static Status ValidateWrites(const Request& r, uint16_t shard, uint16_t count) {
   return {};
 }
 Status Validate(const Request& r, uint16_t shard, uint16_t count) {
-  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::Move)
+  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::SeekExtent)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -126,6 +126,13 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return {};
   }
   if (r.input_size) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.op == Op::SeekExtent) {
+    if (!r.direct || !ValidHandle({r.parent, r.token}, count) || static_cast<uint16_t>(r.parent) != shard ||
+        r.name != "_" || (r.limit != kSeekData && r.limit != kSeekHole) || r.destination > INT64_MAX ||
+        !r.batch.empty() || r.stripe_count || !r.Bytes().empty())
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
   if (r.WriteBatch()) return ValidateWrites(r, shard, count);
   if (r.token && (!r.direct || !r.batch.empty() ||
                   (!RangeIO(r.op) && r.op != Op::Lookup && r.op != Op::RenewFile && r.op != Op::CloseFile)))
@@ -189,9 +196,9 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return {};
   }
   if (r.op == Op::Stats || r.op == Op::CheckDirectory) {
-    bool valid = r.op == Op::Stats
-                     ? r.parent == kRoot
-                     : (r.parent != kRoot && IsStriped(r.parent) && static_cast<uint16_t>(r.parent) == shard);
+    bool valid = r.op == Op::Stats ? r.parent == kRoot
+                                   : (Placement(r.parent, count).Contains(shard) ||
+                                      (r.parent != kRoot && static_cast<uint16_t>(r.parent) == shard));
     return valid && r.name.empty() && r.data.empty() ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
   }
   if (r.op == Op::List) {

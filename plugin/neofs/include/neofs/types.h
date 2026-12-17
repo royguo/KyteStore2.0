@@ -28,7 +28,14 @@ class FileHandle {
 };
 
 enum class FileAccess { kReadWrite, kReadOnly, kWriteOnly };
-enum class SeekWhence { kSet, kCurrent, kEnd };
+enum class SeekWhence { kSet, kCurrent, kEnd, kData, kHole };
+
+// Status flags of one open file description. Creation and truncation
+// are one-shot operations and never appear in these flags.
+struct FileFlags {
+  FileAccess access = FileAccess::kReadWrite;  // Immutable mode chosen at open.
+  bool append = false;                         // Shared by descriptors created through Dup.
+};
 
 struct OpenOptions {
   FileAccess access = FileAccess::kReadWrite;  // SDK access mode for this open, independent of other opens.

@@ -27,6 +27,16 @@ class DirectoryHandle {
 // Accept either an absolute path (borrowed for this call only) or an OpenDir result.
 using DirectoryRef = std::variant<std::string_view, DirectoryHandle>;
 
+// A bookmark from TellDir, valid only on its original open stream.
+// It retains a single listing cursor, independent of page size.
+class DirectoryPosition {
+ private:
+  friend class Sdk;
+  uint64_t stream_ = 0;  // Identity of the open stream. Zero is invalid.
+  std::string next_;     // Empty at the beginning and at EOF.
+  bool end_ = false;     // Distinguishes EOF from a rewind.
+};
+
 // A caller-owned, paginated walk. Serialize use of one stream. Separate
 // streams can walk the same directory concurrently without server state.
 class DirectoryStream {
@@ -37,6 +47,7 @@ class DirectoryStream {
 
  private:
   friend class Sdk;
+  uint64_t identity_ = 0;      // Changed by every successful OpenDir and cleared on close.
   DirectoryHandle directory_;  // Stable identity resolved by OpenDir.
   uint32_t limit_ = 0;         // Maximum entries per fetch. Zero denotes a closed stream.
   Listing page_;               // Current page and opaque cursor to the next page.
@@ -59,12 +70,19 @@ class Sdk {
 
   // Explicit paginated catalog query. Usage is approximate and may span concurrent commits.
   Status StatFS(FilesystemUsage& out) const;
+  Status FStatFS(const FileHandle& handle, FilesystemUsage& out) const;  // Verify the lease before querying usage.
 
   // "/" resolves locally. Reopen a path to follow its current binding after a rename or replacement.
   Status OpenDir(std::string_view path, DirectoryHandle& out) const;
   Status OpenDir(std::string_view path, DirectoryStream& out, uint32_t page_size = 128) const;
+  // Start an independent walk from a previously resolved directory.
+  Status OpenDir(const DirectoryHandle& directory, DirectoryStream& out, uint32_t page_size = 128) const;
+  Status GetDirHandle(const DirectoryStream& stream, DirectoryHandle& out) const;
   // Success with an empty entry denotes EOF. Failure preserves the cursor and output.
   Status ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry) const;
+  // Bookmarks survive rewind and pagination but not close or another open.
+  Status TellDir(const DirectoryStream& stream, DirectoryPosition& out) const;
+  Status SeekDir(DirectoryStream& stream, const DirectoryPosition& position) const;
   Status RewindDir(DirectoryStream& stream) const;
   Status CloseDir(DirectoryStream& stream) const;
   Status Stat(std::string_view path, FileInfo& out) const;
@@ -108,11 +126,22 @@ class Sdk {
   Status Unlink(std::string_view path) const;
   Status Unlink(DirectoryRef parent, std::string_view name) const;
 
+  // Replace the final XXXXXX with a random suffix and create exclusively.
+  // On OUTCOME_UNKNOWN inspect the returned candidate before retrying.
+  // NeoFS has no permission model. These names do not provide access control.
+  Status Mkstemp(std::string& path_template, FileHandle& out) const;
+  Status Mkdtemp(std::string& path_template) const;
+
   // File handles carry a lease. Renew before kFileLeaseMs and close after the last use.
   // Creation or truncation and lease acquisition share one owner edit. The default
   // opens an existing file for reading and writing. Each successful open starts at zero.
   Status OpenFile(std::string_view path, FileHandle& out, OpenOptions options = {}) const;
   Status OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options = {}) const;
+  // Dup shares one lease, position and append flag but closes independently.
+  // Supply an unopened or closed output. Ordinary C++ copies still close together.
+  Status Dup(const FileHandle& source, FileHandle& out) const;
+  Status GetFileFlags(const FileHandle& handle, FileFlags& out) const;
+  Status SetAppend(const FileHandle& handle, bool enabled) const;  // Writable opens only.
   Status RenewFile(const FileHandle& handle) const;
   Status CloseFile(const FileHandle& handle) const;
   // The open inode may no longer have a name. FStat leaves name empty.
@@ -121,12 +150,17 @@ class Sdk {
   // establish a barrier on the inode owner and verify that the lease is still live.
   Status FSync(const FileHandle& handle) const;
   Status FDataSync(const FileHandle& handle) const;
+  // Check the directory inode and every placement shard after completed edits.
+  // This does not snapshot the directory or recursively flush open children.
+  Status FSync(const DirectoryHandle& directory) const;
   // Copies of a handle share one serialized position. Separate opens have
   // independent positions. A request transfers at most kMaxRangeBytes.
   // Read is short at EOF. Write accepts the entire buffer or reports an error.
   // On OUTCOME_UNKNOWN reconcile the write before proceeding or retrying.
   Status Read(const FileHandle& handle, uint32_t length, std::string& out) const;
   Status Write(const FileHandle& handle, std::string_view data) const;
+  // kData and kHole take an absolute offset. NOT_FOUND means at/past EOF
+  // or no later data. EOF is an implicit hole when starting before EOF.
   Status Seek(const FileHandle& handle, int64_t displacement, SeekWhence whence, uint64_t& position) const;
   Status Tell(const FileHandle& handle, uint64_t& position) const;
   // One contiguous file range per vector, up to 1024 slices and kMaxRangeBytes total.

@@ -53,6 +53,8 @@ void Workload::ApiRound(uint32_t round) {
     DirectoryHandle opened;
     Verify(s.OpenDir(path, opened), "open directory");
   });
+  Phase(
+      "FSync.directory", 1, [&](Sdk& s, size_t) { Verify(s.FSync(dir), "directory barrier"); }, 1, 1);
   Paths(prefix);
   FilesByName(dir);
   Lists(dir);
@@ -78,6 +80,19 @@ void Workload::Paths(const std::string& prefix) {
     Entry e;
     Verify(s.Mkdir(dirs[i], e), "create parent");
   });
+  std::vector<std::string> temp_dirs, temp_names;
+  std::vector<FileHandle> temporary(n);
+  for (const auto& dir : dirs) {
+    temp_dirs.push_back(dir + "/temp-dir-XXXXXX");
+    temp_names.push_back(dir + "/temp-file-XXXXXX");
+  }
+  Phase("Mkdtemp", n, [&](Sdk& s, size_t i) { Verify(s.Mkdtemp(temp_dirs[i]), "temporary directory"); });
+  Phase("Mkstemp", n, [&](Sdk& s, size_t i) { Verify(s.Mkstemp(temp_names[i], temporary[i]), "temporary file"); });
+  for (unsigned i = 0; i < n; ++i) {
+    Verify(clients_.front()->CloseFile(temporary[i]), "close temporary");
+    Verify(clients_.front()->Unlink(temp_names[i]), "remove temporary");
+    Verify(clients_.front()->Rmdir(temp_dirs[i]), "remove temporary directory");
+  }
   Phase("Mkdir.path.layout", n, [&](Sdk& s, size_t i) {
     Entry e;
     Verify(s.Mkdir(dirs[i] + "/child", e, DirectoryLayout::kLocal), "create child");
@@ -108,8 +123,15 @@ void Workload::Paths(const std::string& prefix) {
     Verify(s.ReadDir(walks[i], entry), "read directory");
     Require(entry && (entry->name == "item" || entry->name == "child"), "directory entry");
   });
+  std::vector<DirectoryHandle> resolved(n);
+  std::vector<DirectoryPosition> positions(n);
+  Phase("GetDirHandle", n, [&](Sdk& s, size_t i) { Verify(s.GetDirHandle(walks[i], resolved[i]), "walk handle"); });
+  Phase("TellDir", n, [&](Sdk& s, size_t i) { Verify(s.TellDir(walks[i], positions[i]), "save cursor"); });
+  Phase("SeekDir", n, [&](Sdk& s, size_t i) { Verify(s.SeekDir(walks[i], positions[i]), "restore cursor"); });
   Phase("RewindDir", n, [&](Sdk& s, size_t i) { Verify(s.RewindDir(walks[i]), "rewind"); });
   Phase("CloseDir", n, [&](Sdk& s, size_t i) { Verify(s.CloseDir(walks[i]), "close walk"); });
+  Phase("OpenDir.handle", n, [&](Sdk& s, size_t i) { Verify(s.OpenDir(resolved[i], walks[i]), "walk from handle"); });
+  for (unsigned i = 0; i < n; ++i) Verify(clients_.front()->CloseDir(walks[i]), "close second walk");
   Phase("Stat.path", n, [&](Sdk& s, size_t i) {
     FileInfo info;
     Verify(s.Stat(paths[i], info), "stat by path");
@@ -238,6 +260,36 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     FileInfo info;
     Verify(s.FStat(handles[i], info), "handle stat");
     Require(info.inode == ids_[i] && info.size == expected.size(), "handle identity and size");
+  });
+  Phase(
+      "FStatFS", 1,
+      [&](Sdk& s, size_t i) {
+        FilesystemUsage usage;
+        Verify(s.FStatFS(handles[i], usage), "namespace usage by handle");
+        Require(usage.logical_bytes && usage.physical_bytes >= usage.logical_bytes, "retained bytes");
+      },
+      1, 1);
+  std::vector<FileHandle> duplicates(count_);
+  Phase("Dup", count_, [&](Sdk& s, size_t i) { Verify(s.Dup(handles[i], duplicates[i]), "duplicate handle"); });
+  Phase("SetAppend", count_, [&](Sdk& s, size_t i) { Verify(s.SetAppend(duplicates[i], true), "enable append"); });
+  Phase("GetFileFlags", count_, [&](Sdk& s, size_t i) {
+    FileFlags flags;
+    Verify(s.GetFileFlags(handles[i], flags), "flags");
+    Require(flags.append && flags.access == FileAccess::kReadWrite, "shared append");
+  });
+  for (const auto& h : duplicates) {
+    Verify(clients_.front()->SetAppend(h, false), "restore flags");
+    Verify(clients_.front()->CloseFile(h), "close duplicate");
+  }
+  Phase("Seek.hole", count_, [&](Sdk& s, size_t i) {
+    uint64_t pos;
+    Verify(s.Seek(handles[i], 0, SeekWhence::kHole, pos), "seek implicit hole");
+    Require(pos == expected.size(), "hole at eof");
+  });
+  Phase("Seek.data", count_, [&](Sdk& s, size_t i) {
+    uint64_t pos;
+    Verify(s.Seek(handles[i], 0, SeekWhence::kData, pos), "seek data");
+    Require(!pos, "data at zero");
   });
   Phase("Read", count_, [&](Sdk& s, size_t i) {
     std::string data;

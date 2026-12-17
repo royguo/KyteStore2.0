@@ -55,6 +55,104 @@ static Reply Execute(FileSystem& fs, const Request& request) {
   return out;
 }
 
+static void SeekHoles(bool cold) {
+  Config c;
+  c.cache_pages = cold ? 0 : 64;
+  c.verify_on_open = true;
+  Memory disk;
+  uint64_t now = 10;
+  Request query{Op::SeekExtent, kRoot, "_"};
+  query.direct = true;
+  auto probe = [&](FileSystem& fs, uint32_t mode, uint64_t offset, uint64_t expected, uint64_t size) {
+    query.destination = offset;
+    query.limit = mode;
+    const auto reads = fs.Counters().content_ranges;
+    const auto syncs = fs.Counters().syncs;
+    Reply reply;
+    auto status = fs.Apply(query, reply);
+    CHECK(fs.Counters().content_ranges == reads && fs.Counters().syncs == syncs);
+    if (expected == UINT64_MAX) {
+      CHECK(status.code == KYTESTORE_NOT_FOUND && reply.data.empty());
+    } else {
+      OK(status);
+      Decoder d(reply.data);
+      CHECK(d.U64() == expected && d.U64() == size && d.Done());
+    }
+  };
+  constexpr uint64_t gap = 1ULL << 40;
+  {
+    FileSystem fs(c, disk, [&] { return now; });
+    OK(fs.Open());
+    Execute(fs, {Op::Create, kRoot, "a", 0, "abc"});
+    Execute(fs, {Op::Create, kRoot, "b"});
+    OpenToken token;
+    CHECK(DecodeHandle(Execute(fs, {Op::OpenFile, kRoot, "a"}).data, token));
+    query.parent = token.inode;
+    query.token = token.token;
+    probe(fs, kSeekData, 1, 1, 3);
+    probe(fs, kSeekHole, 0, 3, 3);
+    probe(fs, kSeekHole, 3, UINT64_MAX, 3);
+    probe(fs, kSeekData, 4, UINT64_MAX, 3);
+    Execute(fs, {Op::Truncate, kRoot, "a", 0});
+    probe(fs, kSeekHole, 0, UINT64_MAX, 0);
+    // Materialize the last representable byte. The leading zero padding
+    // in its allocated block counts as data, and EOF still fits the cursor.
+    constexpr uint64_t last = (uint64_t{INT64_MAX} / kBlock) * kBlock;
+    Execute(fs, {Op::PWrite, kRoot, "a", INT64_MAX - 1, "!"});
+    probe(fs, kSeekData, 0, last, INT64_MAX);
+    probe(fs, kSeekHole, last - 1, last - 1, INT64_MAX);
+    probe(fs, kSeekHole, last, INT64_MAX, INT64_MAX);
+    probe(fs, kSeekData, INT64_MAX, UINT64_MAX, INT64_MAX);
+    Execute(fs, {Op::Truncate, kRoot, "a", gap + 31});
+    probe(fs, kSeekHole, 1, 1, gap + 31);
+    probe(fs, kSeekData, 0, UINT64_MAX, gap + 31);
+    Execute(fs, {Op::PWrite, kRoot, "a", gap, "xyz"});
+    probe(fs, kSeekData, 1, gap, gap + 31);
+    probe(fs, kSeekHole, gap, gap + 3, gap + 31);
+    probe(fs, kSeekData, gap + 4, UINT64_MAX, gap + 31);
+
+    // Force different physical runs and multiple leaves with no logical
+    // gap. Explicit zero bytes are still data. The last record is short.
+    constexpr uint64_t n = 196;
+    const std::string block(kBlock, 0);
+    for (unsigned i = 0; i < n; ++i) {
+      Execute(fs, {Op::PWrite, kRoot, "a", i * kBlock, block});
+      Execute(fs, {Op::PWrite, kRoot, "b", i * kBlock, "b"});
+    }
+    Execute(fs, {Op::PWrite, kRoot, "a", n * kBlock, "tail"});
+    for (auto i : {0u, 1u, 74u, 170u}) {
+      probe(fs, kSeekHole, i * kBlock + 1, n * kBlock + 4, gap + 31);
+      probe(fs, kSeekData, i * kBlock + 1, i * kBlock + 1, gap + 31);
+    }
+    probe(fs, kSeekData, n * kBlock + 4, gap, gap + 31);
+    probe(fs, kSeekHole, n * kBlock + 5, n * kBlock + 5, gap + 31);
+    Execute(fs, {Op::Unlink, kRoot, "a"});
+  }
+  FileSystem fs(c, disk, [&] { return now; });
+  OK(fs.Open());
+  probe(fs, kSeekData, gap - 1, gap, gap + 31);
+  probe(fs, kSeekHole, gap + 1, gap + 3, gap + 31);
+  // The token is mandatory and cannot be used for a different owner.
+  Request decoded;
+  CHECK(!Mutates(query.op) && DecodePeerRequest(EncodeRequest(query), decoded));
+  OK(Validate(decoded, 0, 2));
+  CHECK(Validate(decoded, 1, 2).code == KYTESTORE_INVALID_ARGUMENT);
+  for (unsigned i = 0; i < 7; ++i) {
+    auto bad = query;
+    if (i == 0) bad.direct = false;
+    if (i == 1) bad.token = 0;
+    if (i == 2) bad.destination = UINT64_MAX;
+    if (i == 3) bad.limit = 0;
+    if (i == 4) bad.name = "a";
+    if (i == 5) bad.data = "x";
+    if (i == 6) bad.batch.emplace_back("z");
+    CHECK(Validate(bad, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+  }
+  now += kFileLeaseMs;
+  Reply reply;
+  CHECK(fs.Apply(query, reply).code == KYTESTORE_CLOSED);
+}
+
 static std::vector<FileExtent> Mappings(Config c, Memory& disk, Inode id) {
   Journal journal(c, disk);
   Parents parents(0);
@@ -574,6 +672,7 @@ int main() {
   neofs::test::Interleaved();
   neofs::test::RepackSurvivors();
   for (bool flag : {false, true}) {
+    neofs::test::SeekHoles(flag);
     neofs::test::Contiguous(flag);
     neofs::test::AcrossLeaves(flag);
   }

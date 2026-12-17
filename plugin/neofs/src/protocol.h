@@ -56,8 +56,11 @@ enum class Op : uint8_t {
   Ingest,
   Maintain,
   Transaction,
-  Move
+  Move,
+  SeekExtent  // Read-only, appended to preserve every existing operation number.
 };
+inline constexpr uint32_t kSeekData = 1;
+inline constexpr uint32_t kSeekHole = 2;
 inline constexpr size_t BatchLimit(Op op) {
   if (op == Op::Read || op == Op::ReadRanges) return kMaxReadRpcItems;
   if (op == Op::Lookup) return kMaxLookupRpcItems;
@@ -66,10 +69,10 @@ inline constexpr size_t BatchLimit(Op op) {
 inline bool IsRename(Op op) { return op == Op::Rename || op == Op::Replace; }
 inline bool RangeIO(Op op) { return op == Op::PRead || op == Op::Append || op == Op::PWrite || op == Op::Truncate; }
 inline bool Addressable(Op op) {
-  return op == Op::OpenFile || op == Op::RenewFile || op == Op::CloseFile || RangeIO(op) || op == Op::Lookup ||
-         op == Op::Read || op == Op::Write;
+  return op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile || op == Op::CloseFile || RangeIO(op) ||
+         op == Op::Lookup || op == Op::Read || op == Op::Write;
 }
-inline bool Mutates(Op op) { return op >= Op::Mkdir; }
+inline bool Mutates(Op op) { return op >= Op::Mkdir && op <= Op::Move; }
 
 // The synchronous server borrows create batches and range write payloads
 // from incoming Peer frames. The owning decoder always copies data. Moving
@@ -94,9 +97,9 @@ struct Request {
   Op op;                           // Single metadata operation on the addressed shard.
   Inode parent = kRoot;            // Parent directory or the listing target.
   std::string name{};              // Component name, or the last name for List.
-  Inode destination = 0;           // Target directory for Rename.
+  Inode destination = 0;           // Target directory for Rename or a byte offset for positioned IO and SeekExtent.
   std::string data{};              // File bytes or Rename target component.
-  uint32_t limit = 0;              // List entries, read bytes or OpenFile flags.
+  uint32_t limit = 0;              // List entries, read bytes, OpenFile flags or SeekExtent kind.
   std::vector<BatchItem> batch{};  // One owner and operation. For rename, data carries the target component.
   uint16_t stripe_count = 0;       // MkdirStriped only. Zero selects all formatted shards.
   uint64_t token = 0;              // Open token for direct IO, or a hidden inode for a continued ingest.

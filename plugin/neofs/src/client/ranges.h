@@ -3,6 +3,7 @@
 #include <functional>
 
 #include "client/lookup.h"
+#include "codec.h"
 #include "components/batch_index.h"
 
 namespace neofs::client {
@@ -11,6 +12,18 @@ namespace neofs::client {
 inline bool ValidHandleRead(const Request& request, const Reply& reply) {
   return reply.entries.empty() && reply.results.empty() && !reply.more && reply.data.size() <= request.limit &&
          request.destination <= INT64_MAX - reply.data.size();
+}
+
+// The owner observed the position and EOF together. Check both before
+// changing the shared cursor. Only a hole can be located exactly at EOF.
+inline Status DecodeSeekResult(std::string_view bytes, uint64_t offset, SeekWhence whence, uint64_t& result) {
+  Decoder d(bytes);
+  const auto found = d.U64(), end = d.U64();
+  if (!d.Done() || found < offset || end > INT64_MAX || offset >= end || found > end ||
+      (found == end && whence == SeekWhence::kData))
+    return Error(KYTESTORE_PROTOCOL_ERROR);
+  result = found;
+  return {};
 }
 
 // The response is positional, including failed and repeated opens. Check

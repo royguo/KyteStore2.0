@@ -55,6 +55,26 @@ static Reply RequestFile(FileSystem& fs, Request request, kytestore_status_t cod
   OK(DecodeReply(EncodeReply(result, KYTESTORE_OK), actual, BatchLimit(request.op)));
   return actual;
 }
+static void DirectoryBarrier() {
+  Config c;
+  Memory disk;
+  FileSystem fs(c, disk);
+  OK(fs.Open());
+  RequestFile(fs, {Op::CheckDirectory, kRoot});
+  auto id = RequestFile(fs, {Op::Mkdir, kRoot, "sync"}).entries.front().inode;
+  auto before = fs.Counters();
+  RequestFile(fs, {Op::CheckDirectory, id});
+  CHECK(fs.Counters().syncs == before.syncs && fs.Counters().appends == before.appends);
+  RequestFile(fs, {Op::Rmdir, kRoot, "sync"});
+  RequestFile(fs, {Op::CheckDirectory, id}, KYTESTORE_NOT_FOUND);
+  OK(Validate({Op::CheckDirectory, kRoot}, 1, 2));
+  CHECK(!Validate({Op::CheckDirectory, id}, 1, 2).ok());
+  CHECK(!Validate({Op::CheckDirectory, kRoot, "name"}, 0, 2).ok());
+  CHECK(!Validate({Op::CheckDirectory, kRoot, {}, 0, "data"}, 0, 2).ok());
+  const Inode stripe = kStriped | (Inode{1} << 16);
+  for (uint16_t i = 0; i < 5; ++i)
+    CHECK(Validate({Op::CheckDirectory, stripe}, i, 5).ok() == (i == 0 || Placement(stripe, 5).Contains(i)));
+}
 // A remote name is persisted only as a parent link on this shard. A missing
 // local parent must still be detected even when the child owns no pages.
 static void RecoverParentLinks() {
@@ -1247,6 +1267,7 @@ static void GapBudget() {
 }  // namespace neofs::test
 int main() {
   neofs::test::StorageObservation();
+  neofs::test::DirectoryBarrier();
   neofs::test::RecoverParentLinks();
   neofs::test::MetadataOnlyLookup();
   neofs::test::CachedOverwrite();

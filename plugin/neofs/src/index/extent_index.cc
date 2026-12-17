@@ -1,7 +1,74 @@
 #include "index/extent_index.h"
 
+#include <iterator>
+
 namespace neofs {
 static Status InvalidExtent() { return Error(KYTESTORE_CORRUPTION); }
+
+Status ExtentIndex::Seek(Journal& journal, Inode id, const FileExtent& first, uint64_t size, uint64_t start, bool data,
+                         uint64_t& result) {
+  if (start >= size) return Error(KYTESTORE_NOT_FOUND);
+  if (first.block || !first.Fits(size)) return InvalidExtent();
+  // Data can start in the middle of an allocated run. For a hole we
+  // must continue across logically adjacent runs, even in different Blobs.
+  uint64_t cursor = start;
+  if (cursor < first.length) {
+    if (data) {
+      result = cursor;
+      return {};
+    }
+    cursor = first.length;
+  }
+  // Block zero is always described by the inode. The next indexed run
+  // can only start at a block boundary beyond that first extent.
+  const uint64_t earliest = std::max<uint64_t>(1, first.End()) * kMaxFileBytes;
+  if (!data && (cursor == size || cursor < earliest)) {
+    result = cursor;
+    return {};
+  }
+
+  // Seek straight to the leaf containing the predecessor of the requested
+  // block. Hold only one decoded leaf even for a highly fragmented file.
+  const auto key = NumberKey(id, cursor / kMaxFileBytes);
+  const auto& pages = journal.Pages();
+  auto page = pages.upper_bound({kExtents, key});
+  if (page != pages.begin() && std::prev(page)->first.directory == kExtents) --page;
+  uint64_t next = first.End();
+  for (; page != pages.end() && page->first.directory == kExtents && page->first.low.rank <= id; ++page) {
+    Page scratch;
+    PageView view;
+    auto s = journal.View(page->first, scratch, view);
+    if (!s.ok()) return s;
+    const auto& rows = view.Rows(scratch);
+    auto row = rows.upper_bound(key);
+    if (row != rows.begin() && std::prev(row)->first.rank == id) --row;
+    for (; row != rows.end() && row->first.rank == id; ++row) {
+      const auto& [pos, record] = *row;
+      const auto* bytes = std::get_if<std::string>(&record.data);
+      if (!NumericKey(pos.name) || !bytes || record.inode != kExtents || !record.embedded) return InvalidExtent();
+      const auto block = NumberAt(pos.name, 9);
+      FileExtent run;
+      if (!block || block < next || !run.Decode(block, *bytes) || !run.Fits(size)) return InvalidExtent();
+      next = run.End();
+      const uint64_t begin = block * kMaxFileBytes;
+      const uint64_t end = begin + run.length;
+      if (end <= cursor) continue;
+      if (data || begin > cursor) {
+        result = data ? std::max(cursor, begin) : cursor;
+        return {};
+      }
+      cursor = end;
+      // A short physical record cannot have a successor inside its block.
+      if (cursor == size || cursor % kMaxFileBytes) {
+        result = cursor;
+        return {};
+      }
+    }
+  }
+  if (data) return Error(KYTESTORE_NOT_FOUND);
+  result = cursor;
+  return {};
+}
 
 Status ExtentIndex::Find(const FileExtent& first, uint64_t block, FileExtent& result) {
   result = {};

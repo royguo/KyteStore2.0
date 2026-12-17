@@ -181,26 +181,30 @@ The installed [SDK](include/neofs/sdk.h) and [value types](include/neofs/types.h
 | Operation | Semantics |
 | --- | --- |
 | `OpenDir`, `Stat` | Resolve an absolute directory path to a handle or read the attributes of one entry. The returned inode is informational. |
-| `OpenDir`, `ReadDir`, `RewindDir`, `CloseDir` | Use a `DirectoryStream` for paged iteration. `ReadDir` returns an empty optional at EOF. |
+| `OpenDir`, `ReadDir`, `RewindDir`, `CloseDir` | Open a paged stream by path or directory handle. `ReadDir` returns an empty optional at EOF. |
+| `GetDirHandle`, `TellDir`, `SeekDir` | Get the resolved directory or save and restore a position within one open stream. |
 | `Exists`, `MkdirAll`, `Remove` | Check a path, create missing parents or remove a file or empty ordinary directory. |
 | `Mkdir`, `CreateFile` | Exclusive creation by path or by a directory and one name. |
+| `Mkstemp`, `Mkdtemp` | Exclusively create a named file or ordinary directory from a template ending in `XXXXXX`. |
 | `ReadFile`, `WriteFile` | Whole-file binary IO up to `kMaxFileBytes` (4 KiB). A write replaces the complete value. A larger read returns `REQUEST_TOO_LARGE`. |
 | `PRead`, `PWrite`, `Append`, `Truncate` | Sparse, 64-bit file offsets. Use successive requests of up to 256 KiB for large files. |
 | `PRead(parent, names, out)` | Complete files up to 4 KiB each. Individual larger files return `REQUEST_TOO_LARGE`. |
 | `ReadFileAsync`, `PReadAsync`, `MultiPReadAsync` | Submit the corresponding read and receive a future that owns the result. |
 | `MultiPRead` | 1–4,096 named ranges for one parent, up to 256 KiB per range and 16 MiB per call. Results preserve input order. |
 | `OpenFile`, `RenewFile`, `CloseFile` | Open, optionally create or truncate, and keep the inode accessible after unlink or replacement. |
-| `Read`, `Write`, `Seek`, `Tell` | Sequential IO using a position shared by copies of one handle. Independent opens start at zero. |
+| `Dup`, `GetFileFlags`, `SetAppend` | Duplicate a handle for independent close, inspect its access mode or change the shared append flag. |
+| `Read`, `Write`, `Seek`, `Tell` | Sequential IO with one position per open. Seek by offset, EOF, data or hole. |
 | `ReadV`, `WriteV`, `PReadV`, `PWriteV` | Transfer one continuous range using up to 1,024 memory regions and 256 KiB total. |
 | `MultiPWrite` | Atomically publish 1–64 positioned changes to one open file, up to 256 KiB total. |
 | `CopyFileRange` | Copy between open files using explicit offsets and bounded SDK memory. |
 | `FStat`, `FSync`, `FDataSync` | Query the open inode or wait for its owner to confirm the lease after preceding commits. |
+| `FSync(DirectoryHandle)` | Check the inode owner and all shards that hold the directory's entries. |
 | `Unlink`, `Rmdir` | Unlink removes a regular file. Rmdir rejects a nonempty directory with `BUSY`. |
 | `Rename` | Atomic per name pair, including across shards. Default is exclusive. `RenameMode::kReplace` can replace a file or an empty ordinary directory of matching type. |
 | `RenameMany` | 1–65,536 name pairs with common source and destination parents. Atomic per pair. Check results in input order. |
 | `ListFiles`, `ListShard` | Direct children only. Request 1–512 entries. Start with an empty cursor, then pass back the last successful binary cursor. Empty `next` ends the walk. A failure preserves the caller's previous output. |
 | `StatMany` | 1–4,096 names for one parent. Repeated names share one result. No snapshot across RPCs. |
-| `StatFS` | Query approximate logical and physical Blob usage across the dedicated namespace. |
+| `StatFS`, `FStatFS` | Query approximate logical and physical Blob usage across the dedicated namespace. `FStatFS` first verifies an open file. |
 | `GetFilesystemInfo` | Cached identity, format version and immutable geometry. No network access. |
 | `GetDirectoryShards` | Compute physical shard IDs in listing order locally after resolving the directory. |
 | `GetClientStats` | Local total Peer attempts, read and create subsets, duplicate read names, admission rejections and effective queue limits. |
@@ -215,12 +219,23 @@ For a temporary route cache miss or an explicit Peer rejection before dispatch, 
 
 The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes) exposes a mounted filesystem with selectable page cache modes. NeoFS applications call the [C++ SDK](include/neofs/sdk.h) directly. Applications that require an ordinary Linux mount cannot use this SDK unchanged.
 
-| Application requirement | Current NeoFS behavior |
-| --- | --- |
-| Open a file and use a descriptor | `OpenFile` accepts creation, exclusivity, truncation, access mode and append options. Copies share a position and close together. The caller manages lease renewal. |
-| Inspect a file or control access | `Stat` returns name, inode, directory flag and size. `FStat` returns the open inode and size with an empty name. Handle access modes are local SDK checks. There is no owner, group, mode, timestamp, server permission check or [POSIX ACL](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client). |
-| Walk and edit the namespace | Paths must be absolute and normalized. Listings use opaque cursors in shard and hash order. Regular files and directories are supported. Links and special files are unavailable. Empty striped directories cannot be removed or replaced. Use `kReplace` explicitly for replacement. |
-| Synchronize concurrent clients | Successful writes wait for the owner commit. `FSync` and `FDataSync` use the same file barrier. There is no directory `fsync`, descriptor lock, shared mapping or Linux page cache invalidation protocol. A transport failure can leave the outcome unknown. |
+| POSIX area | SDK support | What full support requires |
+| --- | --- | --- |
+| Open, close and `fcntl` flags | Creation, exclusive open, truncation, access modes, append, `Dup`, `GetFileFlags` and `SetAppend`. The caller renews the lease. | Numeric file descriptors, `dup2`, `dup3` and close-on-exec need a process descriptor table. |
+| File IO and synchronization | Sequential, positioned, vectored and sparse IO. Writes wait for publication. File and directory barriers check the relevant owners. | Applications must order concurrent calls and reconcile ambiguous writes. There is no filesystem-wide snapshot or global write barrier. |
+| Name lookup and iteration | Absolute normalized paths, directory handles, opaque positions, named temporary objects and hash-ordered listings. Rename requires explicit `kReplace` for replacement. | Relative paths need a current directory model. Removing or replacing striped directories needs a distributed emptiness check and invalidation of cached directory identities. |
+| Links and special files | Regular files and directories. | Symbolic links need a stored target and bounded path traversal including dangling links. Hard links need atomic link counts and last-link reclamation across shards. FIFOs, devices and sockets need a host runtime. |
+| File attributes and `xattr` | `Stat` returns name, inode, directory flag and size. `FStat` uses the open inode and leaves its name empty. | Timestamps and user attributes need durable records, atomic edits, replay and reclamation. Updating access time on each read would introduce writes. |
+| Permissions, ownership and [ACLs](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client) | The SDK checks handle access modes. `Exists` only checks presence. | `access`, `chmod`, `chown` and `umask` require trusted caller identities, persistent mode bits and checks by the owner on every access path. |
+| `flock` and `fcntl` locks | The open lease keeps an inode alive without excluding other opens. | Whole-file and byte-range locks need an owner identity, conflict rules, blocking and cancellation, expiration and failover behavior. |
+| Space accounting and allocation | Namespace usage estimates, sparse extension and data or hole discovery. | A guaranteed `posix_fallocate` requires capacity reservations that survive GC. Sparse extension alone reserves no space. |
+| `mmap` and `msync` | Explicit SDK reads and writes. | A mount or VM integration must handle page faults, dirty pages, invalidation across clients and concurrent truncation. |
+
+### Temporary objects
+
+Pass a mutable path such as `/scratch/part-XXXXXX` to `Mkstemp(path, handle)` or `Mkdtemp(path)`. The [SDK](src/client/temporary.cc) replaces the last six characters with random filename characters and tries exclusive creation directly. It retries only a confirmed name collision, up to 128 attempts. On success the path names the new object. On `OUTCOME_UNKNOWN` it names the candidate to inspect before retrying. Other errors preserve the template.
+
+Use a fresh file handle. Close and unlink the file or remove the empty directory when finished. These helpers provide unique names without user isolation. Anyone with access to the namespace may read or change the objects.
 
 ### Directory iteration and storage usage
 
@@ -228,7 +243,11 @@ The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-an
 
 Pass a `DirectoryStream` to `OpenDir(path, stream, page_size)` to read one entry at a time. The SDK fetches 128 entries per page by default, with a range of 1–512. Serialize access to the stream. `RewindDir` drops buffered rows and restarts the scan. `CloseDir` releases the page locally. Iteration has the same order and concurrency guarantees as `ListFiles`. Concurrent directory edits can affect later pages.
 
-`StatFS` explicitly queries the Blob catalog through `GetNamespaceUsage`. Logical bytes include file and metadata Blobs, including retained segments awaiting GC. Physical bytes estimate storage across replicas. The namespace can change during a scan. The SDK cannot report available space or reserve capacity from these counters. Avoid polling them on the IO path.
+Use `GetDirHandle(stream, dir)` to open another independent stream via `OpenDir(dir, other)`. The handle survives closing the stream. `TellDir(stream, position)` saves the next unread position, including the initial position or EOF. `SeekDir(stream, position)` discards the buffered page and resumes from that point on the next read. Both calls run locally. A bookmark survives a rewind. Closing or reopening the stream invalidates it. A different stream rejects it even when both walks refer to the same directory.
+
+`FSync(dir)` checks each participating owner through its normal request queue, including the directory inode owner when it falls outside the stripe. The root covers every shard. A missing owner or a removed directory fails the call. Completed directory edits are already durable. The check issues no extra storage flush, does not sync child files and does not prevent concurrent namespace changes.
+
+`StatFS` explicitly queries the Blob catalog through `GetNamespaceUsage`. `FStatFS(handle, usage)` first checks the file lease through its owner, then performs the same namespace query. Logical bytes include file and metadata Blobs, including retained segments awaiting GC. Physical bytes estimate storage across replicas. The namespace can change during a scan. The SDK cannot report available space or reserve capacity from these counters. Avoid polling them on the IO path.
 
 ### Fixed directory width
 
@@ -286,7 +305,11 @@ neofs::Status WriteRecord(neofs::Sdk& sdk, std::string_view path, std::string& b
 
 For a file created through a directory handle, one owner RPC commits the name, inode and lease together. When a previously moved file has a remote inode, the name owner checks exclusivity before redirecting the open to the inode owner. Opening does not issue a preliminary `Stat`. Use a fresh output handle for each open. Close the old handle before reusing it. A failed open leaves the supplied handle unchanged.
 
-Each open starts at offset zero. The [SDK](src/client/open_file.h) serializes sequential operations on copies of the same handle. `Read` advances by the returned length, including a short read at EOF. `Write` advances to the end of the bytes written. Both transfer up to `kMaxRangeBytes` (256 KiB) per call. Empty writes, failed operations, positioned IO, explicit `Append` and `Truncate` leave the position unchanged. `Tell`, `SeekWhence::kSet` and `kCurrent` use only local state and do not check remote lease expiry. `kEnd` fetches the current size via `FStat`. A negative result or signed 64-bit overflow returns `INVALID_ARGUMENT`. Seeking past EOF does not change the file size.
+Ordinary C++ copies of a `FileHandle` close together. To close independently, pass an unused handle to `Dup(original, duplicate)`. Both descriptors share one lease, position and append flag. Only the last close sends a release to the owner. An abandoned last descriptor leaves the lease to expire. `GetFileFlags` reports the access mode and current append flag. `SetAppend` changes the flag on a writable open. These local operations neither validate nor extend the remote lease.
+
+Each open starts at offset zero. The [SDK](src/client/open_file.h) serializes sequential operations across all copies and duplicates of that open. `Read` advances by the returned length, including a short read at EOF. `Write` advances to the end of the bytes written. Both transfer up to `kMaxRangeBytes` (256 KiB) per call. Empty writes, failed operations, positioned IO, explicit `Append` and `Truncate` leave the position unchanged. `Tell`, `SeekWhence::kSet` and `kCurrent` use only local state and do not check remote lease expiry. `kEnd` fetches the current size via `FStat`. A negative result or signed 64-bit overflow returns `INVALID_ARGUMENT`. Seeking past EOF does not change the file size.
+
+`SeekWhence::kData` and `kHole` use an absolute nonnegative starting offset. The owner checks the lease and searches the [extent index](src/index/extent_index.cc) in one request. Allocated zero bytes count as data. Unmapped gaps count as holes. A search starting before EOF can return EOF as the final hole. Starting at or beyond EOF, or finding no later data, returns `NOT_FOUND` without changing the position. A hole search can cross many contiguous extents but never reads file payloads.
 
 `FStat` checks the token directly on the inode owner. It returns an empty name since another client can change or remove the directory entry. `FSync` and `FDataSync` wait for any sequential IO on the same open and use this owner check as a barrier. The SDK has no dirty write buffer. Successful writes already wait for publication of the relevant Data and Meta Blobs. Both sync calls have the same guarantee, with no extra storage flush. Finish concurrent positioned writes before requesting the barrier. A barrier cannot resolve a previous `OUTCOME_UNKNOWN`. Reconcile the contents and position before retrying an ambiguous write.
 
@@ -322,7 +345,7 @@ neofs::Status ReadAfterUnlink(neofs::Sdk& sdk, neofs::DirectoryHandle parent,
 }
 ```
 
-The [open-file table](src/index/handles.cc) persists a token and deadline per open. Long-running users must call `RenewFile` before the 60 s deadline, for example every 20 s. An IO does not renew a handle. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing any copy closes the shared handle. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK because `FileHandle` now contains shared client state. The last close or background expiry releases an unlinked file's mappings. No hard links or persistent client reconnection protocol are provided.
+The [open-file table](src/index/handles.cc) persists a token and deadline per open. Long-running users must call `RenewFile` before the 60 s deadline, for example every 20 s. An IO does not renew a handle. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. No hard links or persistent client reconnection protocol are provided.
 
 ### Moving a directory or file
 
@@ -665,6 +688,11 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 
 | Failure | Repeatable tests | Required result |
 | --- | --- | --- |
+| Independent closes race after `Dup` | [`Descriptors`](tests/sdk_cluster.cc) | Plain copies close together. The last independent close issues exactly one owner release. |
+| A temporary object creation loses its reply | [`TemporaryNames`](tests/sdk.cc) | Expose the candidate path for reconciliation. Retry only confirmed collisions. |
+| A bookmark crosses a listing page or shard | [`DirectoryBookmarks`](tests/sdk_cluster.cc) | Resume at the saved entry. Reject bookmarks after reopening and across independent streams. |
+| A directory sync encounters an offline shard | [`DirectoryBarriers`](tests/sdk_cluster.cc), [`DirectoryBarrier`](tests/filesystem.cc) | Fail the root barrier. A directory whose inode and entries are on healthy shards remains usable. |
+| Sparse offsets approach the signed limit or a seek reply is malformed | [`SeekHoles`](tests/extent_index.cc), [`SeekContract`](tests/ranges.cc) | Discover allocated data without payload reads. Reject an invalid position before changing the cursor. |
 | Formatter borrows an expired name or loses a reply | `VerifyCatalog`, simultaneous `mkfs` in the cluster test | Match every byte of the fenced name. Never unlink a published or uncertain candidate. |
 | A replacement loses its Sync reply or ends in a torn frame | `FailedMove`, `LocalMoves` | Replay every truncated prefix. Only the complete frame changes both parent entries. Check both inode IDs and contents. |
 | The owner starts while MS is down or discovery is unavailable | `VerifyCatalog`, `cluster.py` with a 5.5 s outage | Retry transient failures within a bounded budget. Return format errors immediately. |

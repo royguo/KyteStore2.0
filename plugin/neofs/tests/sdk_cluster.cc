@@ -1,4 +1,5 @@
 // Installed-interface coverage. Run on four real owners after warming the peer routes.
+#include <algorithm>
 #include <barrier>
 
 #include "check.h"
@@ -289,7 +290,10 @@ static void DirectoryOperations(Sdk& a, Sdk& b) {
   CHECK(current.has_value());
   auto first = current->name;
   CHECK(a.OpenDir("/missing", stream).code == KYTESTORE_NOT_FOUND);
+  DirectoryHandle saved;
+  OK(a.GetDirHandle(stream, saved));
   OK(b.Rename("/scan/parts", "/scan/moved"));
+  OK(a.FSync(saved));
   before = a.GetClientStats().peer_rpcs;
   OK(a.ReadDir(stream, current));
   CHECK(current && current->name != first && a.GetClientStats().peer_rpcs == before);
@@ -312,12 +316,166 @@ static void DirectoryOperations(Sdk& a, Sdk& b) {
   CHECK(!current);
   OK(a.CloseDir(stream));
   OK(a.Remove("/scan/moved"));
+  CHECK(a.FSync(saved).code == KYTESTORE_NOT_FOUND);
   OK(a.Remove("/scan"));
   OK(a.Exists("/scan/moved/a", found));
   CHECK(!found);
   FilesystemUsage usage;
   OK(a.StatFS(usage));
   CHECK(usage.logical_bytes && usage.physical_bytes >= usage.logical_bytes);
+}
+
+static void DirectoryBookmarks(Sdk& a, Sdk& b) {
+  DirectoryHandle root;
+  OK(a.OpenDir("/", root));
+  std::vector<std::string> names;
+  for (uint16_t shard = 0; shard < 4; ++shard) {
+    names.push_back(Placed(a, root, "cookie-" + std::to_string(shard) + "-", shard));
+    FileInfo file;
+    OK(a.CreateFile(root, names.back(), file));
+  }
+  DirectoryStream stream, other;
+  OK(a.OpenDir(root, stream, 3));
+  DirectoryHandle handle;
+  OK(b.GetDirHandle(stream, handle));
+  CHECK(handle == root);
+  OK(b.OpenDir(handle, other, 1));
+  std::vector<DirectoryPosition> positions;
+  std::vector<std::string> seen;
+  std::optional<FileInfo> entry;
+  for (;;) {
+    positions.emplace_back();
+    const auto before = a.GetClientStats().peer_rpcs;
+    OK(a.TellDir(stream, positions.back()));
+    CHECK(a.GetClientStats().peer_rpcs == before);
+    OK(a.ReadDir(stream, entry));
+    if (!entry) break;
+    seen.push_back(entry->name);
+    CHECK(seen.size() <= 512);
+  }
+  CHECK(seen.size() >= 4);
+  for (const auto& name : names) CHECK(std::count(seen.begin(), seen.end(), name) == 1);
+  DirectoryPosition end;
+  OK(b.TellDir(stream, end));
+  CHECK(b.SeekDir(other, end).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(b.SeekDir(stream, DirectoryPosition{}).code == KYTESTORE_INVALID_ARGUMENT);
+  OK(a.RewindDir(stream));
+  OK(a.SeekDir(stream, end));
+  OK(a.ReadDir(stream, entry));
+  CHECK(!entry);
+  // Includes page boundaries, interior positions and shard transitions.
+  for (size_t i = positions.size(); i-- > 0;) {
+    const auto before = b.GetClientStats().peer_rpcs;
+    OK(b.SeekDir(stream, positions[i]));
+    CHECK(b.GetClientStats().peer_rpcs == before);
+    OK(b.ReadDir(stream, entry));
+    if (i == seen.size())
+      CHECK(!entry);
+    else
+      CHECK(entry && entry->name == seen[i]);
+  }
+  OK(a.CloseDir(stream));
+  CHECK(a.GetDirHandle(stream, handle).code == KYTESTORE_CLOSED);
+  OK(a.OpenDir(root, stream));
+  CHECK(a.SeekDir(stream, positions.front()).code == KYTESTORE_INVALID_ARGUMENT);
+  OK(a.CloseDir(stream));
+  OK(b.CloseDir(other));
+  for (const auto& name : names) OK(a.Unlink(root, name));
+}
+
+static void Descriptors(Sdk& a, Sdk& b) {
+  std::string dir = "/tmp-XXXXXX";
+  OK(a.Mkdtemp(dir));
+  std::string name = dir + "/checkpoint-XXXXXX";
+  FileHandle first, second, reader;
+  OK(b.Mkstemp(name, first));
+  CHECK(first.token);
+  auto alias = first;
+  OK(a.OpenFile(name, reader, {.access = FileAccess::kReadOnly}));
+  CHECK(a.SetAppend(reader, true).code == KYTESTORE_INVALID_ARGUMENT);
+  OK(a.Write(first, "abcdef"));
+  const auto attempts = a.GetClientStats().peer_rpcs;
+  CHECK(a.Dup(first, first).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.Dup(first, reader).code == KYTESTORE_INVALID_ARGUMENT);
+  OK(a.Dup(first, second));
+  CHECK(first.inode == second.inode && first.token == second.token);
+  uint64_t pos = 0;
+  OK(a.Seek(second, 1, SeekWhence::kSet, pos));
+  OK(a.Tell(first, pos));
+  CHECK(pos == 1);
+  FileFlags flags;
+  OK(a.SetAppend(first, true));
+  OK(a.GetFileFlags(second, flags));
+  CHECK(flags.append && flags.access == FileAccess::kReadWrite);
+  OK(a.GetFileFlags(reader, flags));
+  CHECK(!flags.append && flags.access == FileAccess::kReadOnly);
+  CHECK(a.GetClientStats().peer_rpcs == attempts);
+  OK(b.Write(second, "!"));
+  OK(a.Tell(first, pos));
+  CHECK(pos == 7);
+  OK(b.SetAppend(second, false));
+  OK(a.Seek(first, 1, SeekWhence::kSet, pos));
+  OK(a.Write(first, "x"));
+  OK(b.Tell(second, pos));
+  CHECK(pos == 2);
+  OK(b.CloseFile(reader));
+  OK(b.Unlink(name));
+  auto before = a.GetClientStats().peer_rpcs;
+  OK(a.CloseFile(first));
+  CHECK(a.GetClientStats().peer_rpcs == before);
+  CHECK(a.Tell(alias, pos).code == KYTESTORE_CLOSED);
+  CHECK(a.Dup(first, alias).code == KYTESTORE_CLOSED);
+  CHECK(a.GetFileFlags(first, flags).code == KYTESTORE_CLOSED);
+  OK(b.RenewFile(second));
+  FilesystemUsage usage;
+  OK(b.FStatFS(second, usage));
+  CHECK(usage.logical_bytes && usage.physical_bytes >= usage.logical_bytes);
+  std::string bytes;
+  OK(a.PRead(second, 0, 8, bytes));
+  CHECK(bytes == "axcdef!");
+  constexpr uint64_t distant = 1ULL << 32;
+  OK(a.PWrite(second, distant, "tail"));
+  before = a.GetClientStats().peer_rpcs;
+  OK(a.Seek(second, 0, SeekWhence::kHole, pos));
+  CHECK(pos == 7);
+  OK(a.Seek(second, pos, SeekWhence::kData, pos));
+  CHECK(pos == distant);
+  OK(a.Read(second, 8, bytes));
+  CHECK(bytes == "tail" && a.GetClientStats().peer_rpcs == before + 3);
+  pos = 99;
+  CHECK(a.Seek(second, -1, SeekWhence::kHole, pos).code == KYTESTORE_INVALID_ARGUMENT && pos == 99);
+  CHECK(a.Seek(second, distant + 4, SeekWhence::kData, pos).code == KYTESTORE_NOT_FOUND && pos == 99);
+  OK(a.Tell(second, pos));
+  CHECK(pos == distant + 4);
+  {
+    FileHandle dropped;
+    OK(a.Dup(second, dropped));
+  }
+  before = a.GetClientStats().peer_rpcs;
+  OK(a.CloseFile(second));
+  CHECK(a.GetClientStats().peer_rpcs == before + 1);
+  CHECK(a.FStatFS(second, usage).code == KYTESTORE_CLOSED);
+
+  // Both concurrent closes can succeed. Exactly one may release the owner lease.
+  std::string concurrent = dir + "/tmp-XXXXXX";
+  OK(a.Mkstemp(concurrent, first));
+  OK(a.Dup(first, second));
+  before = a.GetClientStats().peer_rpcs;
+  std::barrier start(2);
+  auto task = std::async(std::launch::async, [&] {
+    start.arrive_and_wait();
+    return a.CloseFile(first);
+  });
+  start.arrive_and_wait();
+  OK(a.CloseFile(second));
+  OK(task.get());
+  CHECK(a.GetClientStats().peer_rpcs == before + 1);
+  OK(b.Unlink(concurrent));
+  OK(b.Rmdir(dir));
+  for (std::string bad : {"bad-XXXXXX", "/tmp-XXXXX", "/tmp-XXXXXX.more", "/../XXXXXX"}) {
+    CHECK(a.Mkstemp(bad, first).code == KYTESTORE_INVALID_ARGUMENT);
+    CHECK(a.Mkdtemp(bad).code == KYTESTORE_INVALID_ARGUMENT);
+  }
 }
 
 static void VectorIO(Sdk& sdk) {
@@ -469,11 +627,34 @@ static void Paths(Sdk& a, Sdk& b) {
   OK(a.Rmdir(root, "sdk"));
 }
 
+// The fixed-layout probe creates a local parent and a striped directory
+// below it. Its omitted shard goes offline between the two healthy runs.
+static void DirectoryBarriers(Sdk& sdk, bool offline, uint16_t missing) {
+  DirectoryHandle root;
+  OK(sdk.OpenDir("/", root));
+  const auto barrier = sdk.FSync(root);
+  CHECK(offline ? !barrier.ok() : barrier.ok());
+
+  uint16_t anchor;
+  OK(sdk.ShardFor(root, "dataset", anchor));
+  if (offline && anchor == missing) return;
+  DirectoryHandle corpus;
+  OK(sdk.OpenDir("/dataset/corpus", corpus));
+  std::vector<uint16_t> shards;
+  OK(sdk.GetDirectoryShards(corpus, shards));
+  CHECK(shards.size() == 3 && std::find(shards.begin(), shards.end(), missing) == shards.end());
+  const auto before = sdk.GetClientStats().peer_rpcs;
+  OK(sdk.FSync(corpus));
+  const size_t expected = shards.size() + (std::find(shards.begin(), shards.end(), anchor) == shards.end());
+  CHECK(sdk.GetClientStats().peer_rpcs == before + expected);
+}
+
 // Three destination shards hold names for files still owned by one other shard.
 // Drop that owner, verify an unaffected neighbor, then reopen after all four restart.
 static void Foreign(Sdk& sdk, std::string_view mode, uint16_t home) {
   const bool prepare = mode == "prepare";
   const bool offline = mode == "offline";
+  DirectoryBarriers(sdk, offline, home);
   std::vector<std::string> names;
   std::vector<Inode> ids;
   FileInfo info;
@@ -583,6 +764,8 @@ int main(int argc, char** argv) {
       neofs::test::Paths(a, b);
       neofs::test::Positions(a, b);
       neofs::test::DirectoryOperations(a, b);
+      neofs::test::DirectoryBookmarks(a, b);
+      neofs::test::Descriptors(a, b);
       neofs::test::VectorIO(a);
       neofs::test::CompetingOpens(a, b);
       for (unsigned i = 0; i < 128; ++i) pending.push_back(b.ReadFileAsync("/drain-read"));

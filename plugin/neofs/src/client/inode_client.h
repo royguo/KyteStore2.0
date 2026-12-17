@@ -26,6 +26,7 @@ class InodeClient {
   Status FinishRead(ReadRpc& rpc, Reply& reply, std::span<const RangeInput> ranges) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;
   Status StatFS(FilesystemUsage& out) const;
+  Status SyncDir(Inode directory) const;
 
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryLayout layout) const;
@@ -41,6 +42,7 @@ class InodeClient {
   Status Append(Inode parent, std::string_view name, std::string_view bytes, uint64_t& offset) const;
   Status Truncate(Inode parent, std::string_view name, uint64_t size) const;
   Status OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options = {}) const;
+  Status SeekExtent(OpenToken handle, uint64_t offset, SeekWhence whence, uint64_t& result) const;
   Status FStat(OpenToken handle, FileInfo& out) const;
   Status RenewFile(OpenToken handle) const;
   Status CloseFile(OpenToken handle) const;
@@ -53,6 +55,7 @@ class InodeClient {
   Status Rmdir(Inode parent, std::string_view name) const;
   Status Rename(Inode parent, std::string_view name, Inode new_parent, std::string_view new_name,
                 RenameMode mode = RenameMode::kNoReplace) const;
+  std::string CursorAfter(Inode dir, std::string_view name) const;
   Status ListFiles(Inode directory, std::string_view cursor, uint32_t limit, Listing& out) const;
   Status ListShard(Inode directory, uint16_t shard, std::string_view cursor, uint32_t limit, Listing& out) const;
   Status LookupMany(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,

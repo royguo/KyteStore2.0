@@ -2,6 +2,7 @@
 
 #include <unordered_map>
 
+#include "index/extent_index.h"
 #include "index/probe.h"
 
 namespace neofs {
@@ -118,7 +119,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     }
   }
   if (r.token) {
-    if (r.op == Op::PRead || r.op == Op::Lookup) {
+    if (r.op == Op::PRead || r.op == Op::Lookup || r.op == Op::SeekExtent) {
       // Both keys are known before the first read. A gather still checks
       // the lease before using any address from the inode.
       auto inode = NumberKey(id);
@@ -174,6 +175,21 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       return files.Read(id, file, 0, file.size, out.data);
     case Op::PRead:
       return files.Read(id, file, r.destination, r.limit, out.data);
+    case Op::SeekExtent: {
+      if (r.destination >= file.size) return Error(KYTESTORE_NOT_FOUND);
+      const bool data = r.limit == kSeekData;
+      uint64_t found = data ? r.destination : file.size;
+      if (file.small.empty()) {
+        s = ExtentIndex::Seek(journal_, id, file.first, file.size, r.destination, data, found);
+        if (!s.ok()) return s;
+      }
+      // Return EOF from this same owner snapshot for client validation.
+      Encoder e;
+      e.U64(found);
+      e.U64(file.size);
+      out.data = std::move(e.bytes);
+      return {};
+    }
     case Op::PWrite:
       s = r.WriteBatch() ? files.WriteMany(id, file, r.batch) : files.Write(id, file, r.destination, r.Bytes());
       break;

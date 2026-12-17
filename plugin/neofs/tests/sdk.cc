@@ -2,6 +2,7 @@
 #include "client/inode_client.h"
 #include "client/lookup.h"
 #include "client/path.h"
+#include "client/temporary.h"
 
 namespace neofs::test {
 template <typename T>
@@ -12,6 +13,39 @@ static_assert(!HasLookup<Sdk> && !HasLookupMany<Sdk>);
 static_assert(HasLookup<client::InodeClient> && HasLookupMany<client::InodeClient>);
 static_assert(!std::is_constructible_v<DirectoryRef, Inode>);
 static_assert(!std::is_constructible_v<DirectoryHandle, Inode>);
+
+static void TemporaryNames() {
+  std::string path = "/stage/tmp-XXXXXX";
+  unsigned seed = 0, calls = 0;
+  auto random = [&](client::TempSuffix& bytes) {
+    bytes.fill(seed++);
+    return Status{};
+  };
+  OK(client::CreateTemporary(path, random, [&](std::string_view name) {
+    ++calls;
+    CHECK(name == (calls == 1 ? "/stage/tmp-aaaaaa" : "/stage/tmp-bbbbbb"));
+    return calls == 1 ? Error(KYTESTORE_ALREADY_EXISTS) : Status{};
+  }));
+  CHECK(path == "/stage/tmp-bbbbbb" && calls == 2);
+  path = "/stage/XXXXXX";
+  auto failed = client::CreateTemporary(path, random, [&](std::string_view) {
+    ++calls;
+    return Error(KYTESTORE_OUTCOME_UNKNOWN);
+  });
+  CHECK(failed.code == KYTESTORE_OUTCOME_UNKNOWN && calls == 3 && path == "/stage/cccccc");
+  path = "/stage/XXXXXX";
+  failed = client::CreateTemporary(path, random, [&](std::string_view) { return Error(KYTESTORE_NO_SPACE); });
+  CHECK(failed.code == KYTESTORE_NO_SPACE && path == "/stage/XXXXXX");
+  failed = client::CreateTemporary(path, random, [&](std::string_view) { return Error(KYTESTORE_ALREADY_EXISTS); });
+  CHECK(failed.code == KYTESTORE_ALREADY_EXISTS && seed == 132 && path == "/stage/XXXXXX");
+  failed = client::CreateTemporary(
+      path, [](auto&) { return Error(KYTESTORE_IO_ERROR); },
+      [&](auto) {
+        ++calls;
+        return Status{};
+      });
+  CHECK(failed.code == KYTESTORE_IO_ERROR && calls == 3);
+}
 
 static void BeforeOpen() {
   Sdk sdk;
@@ -35,6 +69,20 @@ static void BeforeOpen() {
   CHECK(sdk.Tell(h, position).code == KYTESTORE_CLOSED && position == 99);
   CHECK(sdk.FSync(h).code == KYTESTORE_CLOSED && sdk.FDataSync(h).code == KYTESTORE_CLOSED);
   DirectoryStream stream;
+  DirectoryPosition bookmark;
+  FileHandle duplicate;
+  FileFlags flags;
+  CHECK(sdk.Dup(h, duplicate).code == KYTESTORE_CLOSED && !duplicate.token);
+  CHECK(sdk.GetFileFlags(h, flags).code == KYTESTORE_CLOSED);
+  CHECK(sdk.SetAppend(h, true).code == KYTESTORE_CLOSED);
+  CHECK(sdk.GetDirHandle(stream, dir).code == KYTESTORE_CLOSED);
+  CHECK(sdk.OpenDir(dir, stream).code == KYTESTORE_CLOSED);
+  CHECK(sdk.FSync(dir).code == KYTESTORE_CLOSED);
+  CHECK(sdk.TellDir(stream, bookmark).code == KYTESTORE_CLOSED);
+  CHECK(sdk.SeekDir(stream, bookmark).code == KYTESTORE_CLOSED);
+  std::string temp = "/tmp/XXXXXX";
+  CHECK(sdk.Mkstemp(temp, h).code == KYTESTORE_CLOSED && temp == "/tmp/XXXXXX");
+  CHECK(sdk.Mkdtemp(temp).code == KYTESTORE_CLOSED && temp == "/tmp/XXXXXX");
   FilesystemUsage usage{11, 22};
   CHECK(sdk.StatFS(usage).code == KYTESTORE_CLOSED && usage.physical_bytes == 22);
   bool found = true;
@@ -222,6 +270,7 @@ static void ReadRedirects() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::TemporaryNames();
   neofs::test::BeforeOpen();
   neofs::test::Resolution();
   neofs::test::Redirects();

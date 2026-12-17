@@ -10,6 +10,10 @@ namespace neofs {
 class ExtentIndex {
  public:
   ExtentIndex(Tables& tables, Inode id) : tables_(tables), id_(id) {}
+  // Walk the committed mappings at a stable FIFO point. The start and
+  // result are logical byte offsets, independent of physical fragmentation.
+  static Status Seek(Journal& journal, Inode id, const FileExtent& first, uint64_t size, uint64_t start, bool data,
+                     uint64_t& result);
   // A hole returns an empty extent. No search is needed inside the first run.
   Status Find(const FileExtent& first, uint64_t block, FileExtent& result);
   // Remove [begin, end) in block units, preserving the untouched sides.

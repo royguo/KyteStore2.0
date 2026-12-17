@@ -111,6 +111,27 @@ void RangeContract() {
   decoded = {};
   CHECK(!DecodeReply(EncodeReply(max, KYTESTORE_OK), decoded, kMaxBatch, true).ok());
 }
+void SeekContract() {
+  auto encode = [](uint64_t found, uint64_t end) {
+    Encoder encoder;
+    encoder.U64(found);
+    encoder.U64(end);
+    return encoder.bytes;
+  };
+  uint64_t pos = 11;
+  for (const auto& invalid : {std::string{}, encode(5, 12).substr(1), encode(5, 12) + "x", encode(4, 12),
+                              encode(12, 11), encode(5, 5), encode(6, UINT64_MAX)}) {
+    CHECK(client::DecodeSeekResult(invalid, 5, SeekWhence::kHole, pos).code == KYTESTORE_PROTOCOL_ERROR);
+    CHECK(pos == 11);
+  }
+  CHECK(client::DecodeSeekResult(encode(9, 9), 5, SeekWhence::kData, pos).code == KYTESTORE_PROTOCOL_ERROR);
+  CHECK(pos == 11);
+  OK(client::DecodeSeekResult(encode(9, 9), 5, SeekWhence::kHole, pos));
+  CHECK(pos == 9);
+  OK(client::DecodeSeekResult(encode(5, 9), 5, SeekWhence::kData, pos));
+  CHECK(pos == 5);
+}
+
 void HandleContract() {
   constexpr OpenToken a{1ull << 16, 17}, b{2ull << 16, 27};
   Request r{Op::ReadRanges};
@@ -378,6 +399,7 @@ void GatherRanges(bool cold) {
 int main() {
   neofs::test::WriteContract();
   neofs::test::RangeContract();
+  neofs::test::SeekContract();
   neofs::test::HandleContract();
   neofs::test::QueuedRanges();
   neofs::test::SharedImage();

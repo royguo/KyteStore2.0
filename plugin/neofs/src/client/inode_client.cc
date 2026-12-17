@@ -1,5 +1,6 @@
 #include "client/inode_client.h"
 
+#include <array>
 #include <atomic>
 #include <map>
 #include <numeric>
@@ -203,6 +204,8 @@ class InodeClient::Impl : public ReadTransport {
     request.name = "_";
     Reply reply;
     auto s = Call(static_cast<uint16_t>(h.inode), request, reply);
+    if (s.ok() && request.op == Op::SeekExtent && (!reply.entries.empty() || !reply.results.empty() || reply.more))
+      return Error(KYTESTORE_PROTOCOL_ERROR);
     if (s.ok() && request.WriteBatch() &&
         (!reply.entries.empty() || !reply.results.empty() || !reply.data.empty() || reply.more))
       return Error(KYTESTORE_OUTCOME_UNKNOWN);
@@ -474,6 +477,35 @@ Status InodeClient::StatFS(FilesystemUsage& out) const {
   if (s.ok()) out = {usage.logical_bytes, usage.physical_bytes};
   return s;
 }
+Status InodeClient::SyncDir(Inode directory) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  const auto count = impl_->options.shard_count;
+  if (!ValidDirectory(directory, count)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  auto ticket = impl_->admission.Try(Impl::kCallBytes);
+  if (!ticket) return impl_->Reject();
+  // Directory mutations are durable on acknowledgement. Check each owner via
+  // its normal request queue. A narrow stripe can exclude the directory inode.
+  const auto range = Placement(directory, count);
+  const auto home = static_cast<uint16_t>(directory);
+  const size_t owners = range.Size() + (directory != kRoot && !range.Contains(home));
+  std::array<Plan::Part, kMaxBatch> window{};
+  for (size_t start = 0; start < owners; start += window.size()) {
+    const size_t n = std::min(window.size(), owners - start);
+    for (size_t j = 0; j < n; ++j) {
+      const size_t slot = start + j;
+      window[j].key = slot < range.Size() ? range.At(static_cast<uint16_t>(slot)) : home;
+    }
+    auto s = impl_->batches.Run({window.data(), n}, [&](const Plan::Part& part) {
+      Reply reply;
+      auto status = impl_->Call(part.key, {Op::CheckDirectory, directory}, reply);
+      if (status.ok() && (reply.more || !reply.entries.empty() || !reply.results.empty() || !reply.data.empty()))
+        return Error(KYTESTORE_PROTOCOL_ERROR);
+      return status;
+    });
+    if (!s.ok()) return s;
+  }
+  return {};
+}
 Status InodeClient::GetDirectoryShards(Inode parent, std::vector<uint16_t>& out) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   const auto count = impl_->options.shard_count;
@@ -552,6 +584,15 @@ Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out
   out = h;
   return {};
 }
+Status InodeClient::SeekExtent(OpenToken h, uint64_t offset, SeekWhence whence, uint64_t& result) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (whence != SeekWhence::kData && whence != SeekWhence::kHole) return Error(KYTESTORE_INVALID_ARGUMENT);
+  Request request{Op::SeekExtent, h.inode, "_", offset, {}, whence == SeekWhence::kData ? kSeekData : kSeekHole};
+  std::string bytes;
+  auto s = impl_->Handle(h, std::move(request), &bytes);
+  if (!s.ok()) return s;
+  return DecodeSeekResult(bytes, offset, whence, result);
+}
 Status InodeClient::FStat(OpenToken h, FileInfo& out) const {
   return impl_ ? impl_->Handle(h, {Op::Lookup}, nullptr, &out) : Error(KYTESTORE_CLOSED);
 }
@@ -614,6 +655,23 @@ Status InodeClient::ListFiles(Inode dir, std::string_view cursor, uint32_t limit
 Status InodeClient::ListShard(Inode dir, uint16_t shard, std::string_view cursor, uint32_t limit, Listing& out) const {
   return impl_ ? impl_->Walk(dir, shard, cursor, limit, out) : Error(KYTESTORE_CLOSED);
 }
+static constexpr uint8_t kCursorVersion = 4;
+static std::string EncodeCursor(const Options& o, Inode dir, uint16_t shard, bool single, std::string_view after) {
+  Encoder e;
+  e.U8(kCursorVersion);
+  e.U8(single);
+  e.U16(o.namespace_id);
+  e.U16(o.shard_count);
+  e.U64(dir);
+  e.U16(shard);
+  e.String(after);
+  e.U64(DirectoryHash(after));
+  return std::move(e.bytes);
+}
+std::string InodeClient::CursorAfter(Inode dir, std::string_view name) const {
+  const auto& o = impl_->options;
+  return EncodeCursor(o, dir, Route(dir, name, o.shard_count), false, name);
+}
 Status InodeClient::Impl::Walk(Inode dir, std::optional<uint16_t> requested, std::string_view cursor, uint32_t limit,
                                Listing& out) const {
   auto ticket = admission.Try(kCallBytes);
@@ -624,7 +682,6 @@ Status InodeClient::Impl::Walk(Inode dir, std::optional<uint16_t> requested, std
   if (requested && !range.Contains(*requested)) return Error(KYTESTORE_INVALID_ARGUMENT);
   uint16_t slot = requested ? range.Slot(*requested) : 0;
   uint16_t shard = range.At(slot);
-  static constexpr uint8_t kCursorVersion = 4;
   std::string after;
   if (!cursor.empty()) {
     if (cursor.size() < 4 || cursor.size() > kNameLimit + 32) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -656,16 +713,7 @@ Status InodeClient::Impl::Walk(Inode dir, std::optional<uint16_t> requested, std
     } else
       after = result.entries.back().name;
     if (result.entries.size() == limit) {
-      Encoder e;
-      e.U8(kCursorVersion);
-      e.U8(requested.has_value());
-      e.U16(o.namespace_id);
-      e.U16(o.shard_count);
-      e.U64(dir);
-      e.U16(shard);
-      e.String(after);
-      e.U64(DirectoryHash(after));
-      result.next = std::move(e.bytes);
+      result.next = EncodeCursor(o, dir, shard, requested.has_value(), after);
       break;
     }
   }

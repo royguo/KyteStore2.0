@@ -8,71 +8,100 @@
 #include "protocol.h"
 
 namespace neofs {
-// Only sequential IO and seeks share the position. Positioned IO holds
-// neither this mutex nor an SDK-wide lock, including during a Peer call.
+// One State per descriptor. Copies of FileHandle alias the same descriptor.
+// Dup allocates another State referencing the same open file description.
 struct FileHandle::State {
-  State(const FilesystemInfo& info, OpenOptions options)
-      : cluster(info.cluster_id), filesystem(info.filesystem_id), access(options.access), append(options.append) {}
+  struct Description {
+    Description(const FilesystemInfo& info, OpenOptions options)
+        : cluster(info.cluster_id), filesystem(info.filesystem_id), access(options.access), append(options.append) {}
+
+    OpenToken key;              // Immutable once the lease has been granted.
+    const uint64_t cluster;     // Cluster half of the superblock identity.
+    const uint64_t filesystem;  // Reject handles from a different or reformatted filesystem.
+    const FileAccess access;    // SDK access mode shared by duplicates.
+    std::atomic<bool> append;   // Also inspected outside the cursor lock by CopyFileRange.
+    std::mutex mutex;           // Serializes sequential IO, seeks, flag changes, Dup and Close.
+    uint64_t position = 0;      // Next sequential byte offset. Positioned IO bypasses this cursor.
+    size_t descriptors = 1;     // Live descriptor states, excluding closed aliases and plain C++ copies.
+  };
+  State(const FilesystemInfo& info, OpenOptions options) : file(std::make_shared<Description>(info, options)) {}
+  explicit State(const std::shared_ptr<Description>& original) : file(original) {
+    // Dup holds the description mutex and has checked that its source is open.
+    ++file->descriptors;
+  }
+  ~State() {
+    // Abandoning a descriptor must not prevent another duplicate's final
+    // close. The last abandoned lease expires on the owner without SDK IO.
+    if (!closed) {
+      std::lock_guard lock(file->mutex);
+      --file->descriptors;
+    }
+  }
 
   Status Read(const client::InodeClient& ops, uint32_t length, std::string& out) {
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(file->mutex);
     if (closed) return Error(KYTESTORE_CLOSED);
-    auto s = ops.PRead(key, position, length, out);
-    if (s.ok()) position += out.size();
+    auto s = ops.PRead(file->key, file->position, length, out);
+    if (s.ok()) file->position += out.size();
     return s;
   }
-
   Status Write(const client::InodeClient& ops, std::string_view bytes) {
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(file->mutex);
     if (closed) return Error(KYTESTORE_CLOSED);
-    // Append assigns EOF at the owner, including when other opens write
-    // concurrently. A failed or ambiguous write must not guess a new position.
-    auto start = position;
-    auto s = append ? ops.Append(key, bytes, start) : ops.PWrite(key, start, bytes);
-    if (s.ok() && !bytes.empty()) position = start + bytes.size();
+    // The owner assigns an append's offset. Never guess a new position
+    // when the reply is lost, even if another duplicate is still live.
+    auto start = file->position;
+    auto s = file->append ? ops.Append(file->key, bytes, start) : ops.PWrite(file->key, start, bytes);
+    if (s.ok() && !bytes.empty()) file->position = start + bytes.size();
     return s;
   }
-
   Status Seek(const client::InodeClient& ops, int64_t displacement, SeekWhence whence, uint64_t& out) {
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(file->mutex);
     if (closed) return Error(KYTESTORE_CLOSED);
     uint64_t base = 0;
     switch (whence) {
       case SeekWhence::kSet:
         break;
       case SeekWhence::kCurrent:
-        base = position;
+        base = file->position;
         break;
       case SeekWhence::kEnd: {
         FileInfo info;
-        auto s = ops.FStat(key, info);
+        auto s = ops.FStat(file->key, info);
         if (!s.ok()) return s;
         base = info.size;
+        break;
+      }
+      case SeekWhence::kData:
+      case SeekWhence::kHole: {
+        if (displacement < 0) return Error(KYTESTORE_INVALID_ARGUMENT);
+        auto s = ops.SeekExtent(file->key, displacement, whence, base);
+        if (!s.ok()) return s;
+        displacement = 0;
         break;
       }
       default:
         return Error(KYTESTORE_INVALID_ARGUMENT);
     }
-    if (!components::ShiftPosition(base, displacement, position)) return Error(KYTESTORE_INVALID_ARGUMENT);
-    out = position;
+    if (!components::ShiftPosition(base, displacement, file->position)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    out = file->position;
     return {};
   }
-
   Status Close(const client::InodeClient& ops) {
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(file->mutex);
     if (closed) return Error(KYTESTORE_CLOSED);
-    auto s = ops.CloseFile(key);
-    if (s.ok() || s.code == KYTESTORE_CLOSED) closed = true;
+    // Only the final descriptor may release the lease. Leave it usable
+    // for reconciliation if the owner cannot confirm the outcome.
+    Status s;
+    if (file->descriptors == 1) s = ops.CloseFile(file->key);
+    if (s.ok() || s.code == KYTESTORE_CLOSED) {
+      --file->descriptors;
+      closed = true;
+    }
     return s;
   }
 
-  OpenToken key;                    // Immutable once the lease has been granted.
-  const uint64_t cluster;           // Cluster half of the superblock identity.
-  const uint64_t filesystem;        // Prevent reuse on another or reformatted filesystem.
-  const FileAccess access;          // Local per-open access policy, independent of filesystem permissions.
-  const bool append;                // Route sequential writes through the owner's atomic Append.
-  std::atomic<bool> closed{false};  // An explicit close invalidates all local copies.
-  std::mutex mutex;                 // Serializes operations that consume the shared position.
-  uint64_t position = 0;            // Next sequential byte offset. Seeking past EOF allocates no storage.
+  const std::shared_ptr<Description> file;  // One shared lease and cursor per OpenFile.
+  std::atomic<bool> closed{false};          // A close invalidates this descriptor and all its plain copies.
 };
 }  // namespace neofs
