@@ -486,6 +486,8 @@ Status Journal::Commit(uint32_t mutations, WriteGroup* data) {
         stats_.delta_records += patches.size();
         stats_.delta_bytes += encoded;
         stats_.storage_bytes += stripe.Size();
+        // Two appends may share the last physical page of the active Blob.
+        stats_.meta_physical_bytes += PhysicalBytes(segment_->Size()) - PhysicalBytes(stats_.tail_bytes);
       }
     }
   }

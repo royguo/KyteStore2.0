@@ -85,6 +85,7 @@ inline Status CompleteReads(Op op, Dispatcher& workers, std::span<const Plan::Pa
             target = std::move(reply.results[i]);
           else {
             target.entry.size = reply.results[i].entry.size;
+            target.entry.nlink = reply.results[i].entry.nlink;
             target.data = std::move(reply.results[i].data);
           }
         }

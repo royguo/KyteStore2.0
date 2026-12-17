@@ -4,7 +4,7 @@ NeoFS is a native C++ filesystem prototype built on the public KyteStore Blob SD
 
 ## Build and run
 
-Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v5, segment format v17 and Peer protocol v20 with v21 frames for grouped handle reads and v22 frames for grouped handle writes. Earlier prototype data is incompatible. Upgrade clients and owners together. The Peer transport assumes a trusted private network.
+Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v6, segment format v18 and Peer protocol v23 with v24 frames for grouped handle reads and v25 frames for grouped handle writes. Earlier prototype data is incompatible. Upgrade clients and owners together. The Peer transport assumes a trusted private network.
 
 From the repository root, with a matching SDK installed under `output/release/sdk`, run
 
@@ -199,7 +199,8 @@ The installed [SDK](include/neofs/sdk.h) and [value types](include/neofs/types.h
 | `CopyFileRange` | Copy between open files using explicit offsets and bounded SDK memory. |
 | `FStat`, `FSync`, `FDataSync` | Query the open inode or wait for its owner to confirm the lease after preceding commits. |
 | `FSync(DirectoryHandle)` | Check the inode owner and all shards that hold the directory's entries. |
-| `Unlink`, `Rmdir` | Unlink removes a regular file. Rmdir rejects a nonempty directory with `BUSY`. |
+| `Link` | Add a hard link by path or parent and name. Only regular files within the same filesystem qualify. |
+| `Unlink`, `Rmdir` | Unlink removes one regular-file name. Rmdir rejects a nonempty directory with `BUSY`. |
 | `Rename` | Atomic per name pair, including across shards. Default is exclusive. `RenameMode::kReplace` can replace a file or an empty ordinary directory of matching type. |
 | `RenameMany` | 1–65,536 name pairs with common source and destination parents. Atomic per pair. Check results in input order. |
 | `ListFiles`, `ListShard` | Direct children only. Request 1–512 entries. Start with an empty cursor, then pass back the last successful binary cursor. Empty `next` ends the walk. A failure preserves the caller's previous output. |
@@ -224,8 +225,8 @@ The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-an
 | Open, close and `fcntl` flags | Creation, exclusive open, truncation, access modes, append, `Dup`, `GetFileFlags` and `SetAppend`. The caller renews the lease. | Numeric file descriptors, `dup2`, `dup3` and close-on-exec need a process descriptor table. |
 | File IO and synchronization | Sequential, positioned, vectored and sparse IO. Writes wait for publication. File and directory barriers check the relevant owners. | Applications must order concurrent calls and reconcile ambiguous writes. There is no filesystem-wide snapshot or global write barrier. |
 | Name lookup and iteration | Absolute normalized paths, directory handles, opaque positions, named temporary objects and hash-ordered listings. Rename requires explicit `kReplace` for replacement. | Relative paths need a current directory model. Removing or replacing striped directories needs a distributed emptiness check and invalidation of cached directory identities. |
-| Links and special files | Regular files and directories. | Symbolic links need a stored target and bounded path traversal including dangling links. Hard links need atomic link counts and last-link reclamation across shards. FIFOs, devices and sockets need a host runtime. |
-| File attributes and `xattr` | `Stat` returns name, inode, directory flag and size. `FStat` uses the open inode and leaves its name empty. | Timestamps and user attributes need durable records, atomic edits, replay and reclamation. Updating access time on each read would introduce writes. |
+| Links and special files | Regular files, directories and hard links to regular files, including across shards. | Symbolic links need a stored target and bounded path traversal including dangling links. FIFOs, devices and sockets need a host runtime. |
+| File attributes and `xattr` | `Stat` returns name, inode, directory flag, size and regular-file link count. `FStat` uses the open inode and leaves its name empty. | Timestamps and user attributes need durable records, atomic edits, replay and reclamation. Updating access time on each read would introduce writes. |
 | Permissions, ownership and [ACLs](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client) | The SDK checks handle access modes. `Exists` only checks presence. | `access`, `chmod`, `chown` and `umask` require trusted caller identities, persistent mode bits and checks by the owner on every access path. |
 | `flock` and `fcntl` locks | The open lease keeps an inode alive without excluding other opens. | Whole-file and byte-range locks need an owner identity, conflict rules, blocking and cancellation, expiration and failover behavior. |
 | Space accounting and allocation | Namespace usage estimates, sparse extension and data or hole discovery. | A guaranteed `posix_fallocate` requires capacity reservations that survive GC. Sparse extension alone reserves no space. |
@@ -345,7 +346,25 @@ neofs::Status ReadAfterUnlink(neofs::Sdk& sdk, neofs::DirectoryHandle parent,
 }
 ```
 
-The [open-file table](src/index/handles.cc) persists a token and deadline per open. Long-running users must call `RenewFile` before the 60 s deadline, for example every 20 s. An IO does not renew a handle. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. No hard links or persistent client reconnection protocol are provided.
+The [open-file table](src/index/handles.cc) persists a token and deadline per open. Long-running users must call `RenewFile` before the 60 s deadline, for example every 20 s. An IO does not renew a handle. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. A new SDK process must acquire its own handles.
+
+### Hard links
+
+Use `Link(existing_path, new_path)` to give a file another name. Both parent directories must already exist. Reuse open directory handles with `Link(source_parent, source_name, target_parent, target_name)`. The SDK checks that both handles belong to this filesystem. Directory links, cross-filesystem links and linking an unfinished upload are unavailable.
+
+```cpp
+neofs::Status ShareSample(neofs::Sdk& sdk, neofs::FileInfo& info) {
+  auto s = sdk.Link("/dataset/a.jpg", "/training/b.jpg");
+  if (!s.ok()) return s;
+  return sdk.Stat("/training/b.jpg", info);
+}
+```
+
+The two names have the same `inode` and `nlink`. A write or truncate through either name changes the shared file. Create a separate temporary file and use `RenameMode::kReplace` to replace just one name. Replacing one alias with another alias of the same inode succeeds and leaves both names intact. The default `kNoReplace` rejects an existing different name. `Link` always returns `ALREADY_EXISTS` for an occupied target, including a repeated request. After an uncertain response, compare both identities before deciding whether to retry. Coordinate with concurrent renames or name reuse when reconciling.
+
+The [local operation](src/index/link.cc) adds the target and increments the inode count in one journal edit. If the inode home or a name is remote, a [namespace edit](src/index/namespace_edit.cc) verifies the source binding, absence of the target and live inode under participant locks. The count change shares its commit with the participant's replay marker. The source name, extent index and Data Blobs stay in place. One-name files need no additional stored bytes. Counts above one use a variable-length integer. The maximum is `UINT32_MAX`, after which `Link` returns `METADATA_LIMIT_EXCEEDED`.
+
+`Unlink` drops exactly one name. An open handle can still access the inode after its last name disappears and `FStat` reports `nlink == 0`. Closing a handle or expiring a lease releases its pin without decrementing the count. The hidden upload token also pins its unnamed inode until publication or expiry. Directory counts are unspecified and reported as zero.
 
 ### Moving a directory or file
 
@@ -353,7 +372,7 @@ The [open-file table](src/index/handles.cc) persists a token and deadline per op
 
 For a local batch of regular files with `kNoReplace`, the [owner](src/index/rename.cc) gathers both directories' index pages together. It copies each distinct leaf once, applies the name changes in order and stages the combined changes once. Missing files and existing destinations keep their individual errors. If a directory needs a new parent or the combined changes exceed capacity, the owner discards the private edit before processing pairs individually. This preserves directory cycle checks and lets individual moves that fit succeed.
 
-A local file move uses one journal edit. A parent change for a directory in a multi-owner filesystem always goes through the [coordinator on shard zero](src/server/transaction.cc), including cases where both names share an owner. This serializes ancestry checks. Cross-owner moves, replacement of foreign victims and unlink of a foreign file follow the same protocol. Here the coordinator is a NeoFS owner. KyteStore CO only supplies peer routes.
+A local file move uses one journal edit. A parent change for a directory in a multi-owner filesystem always goes through the [coordinator on shard zero](src/server/transaction.cc), including cases where both names share an owner. This serializes ancestry checks. Cross-owner links and moves, replacement of foreign victims and unlink of a foreign file follow the same protocol. Here the coordinator is a NeoFS owner. KyteStore CO only supplies peer routes.
 
 ```text
 SDK             NM shard 0                 participating NMs
@@ -557,7 +576,7 @@ One [filesystem instance](src/index/filesystem.cc) per NM owns the shard's FIFO,
 | Index | Ordered key | Contents |
 | --- | --- | --- |
 | Directory | parent inode, reversed name hash, complete name | Stable child inode and directory flag. Full-name comparison resolves hash collisions. Order is independent of locale. |
-| Inode | home inode ID | Logical size, unlink state and either inline bytes or the first extent if block zero is allocated. |
+| Inode | home inode ID | Logical size, regular-file link count and either inline bytes or the first extent if block zero is allocated. |
 | Extent | inode ID, first logical 4 KiB block | Data Blob ID, first payload offset and logical byte length. Unmapped bytes read as zero. |
 | Data catalog | Blob ID | Committed end and exact referenced bytes, including record headers. |
 | Parent links | directory inode | Parent when the name lives outside its home shard. |
@@ -628,16 +647,34 @@ Whole-file overwrites of one inode in the same local write batch retain only the
 
 Both streams use three-replica Blobs under `neofs.shard.<id>.segment.<fence>.<serial>`. Data names end in `.data`. Only an NM with a live ownership lease can publish the shard head. Metadata [checkpointing](src/storage/cleaner.cc) keeps referenced page segments and materializes deltas before retiring old versions. The Data catalog participates in the same checkpoint. After confirmed publication the [Blob backend](src/storage/blob.cc) sweeps unreachable older objects in its own prefix. On an ambiguous publication the owner leaves the old objects in place. A failed unlink is retried by a later sweep.
 
-The [Data cleaner](src/gc/cleaner.cc) tracks exact live record bytes. Overwrites update addresses and accounting together. After the last handle closes, unlink releases files up to 1 MiB immediately. For a larger file the same edit that removes its name or last handle queues a [retired inode](src/index/unlink.cc). Each maintenance turn releases up to 256 logical blocks, splitting a longer extent if necessary. With automatic GC enabled, a sustained unlink backlog gives the Data cleaner one turn after 16 release edits. The next pending turn waits 2 ms on an idle owner or 20 ms after queue contention. A restart resumes from the surviving mappings, independent of reuse of the original name.
+The [Data cleaner](src/gc/cleaner.cc) tracks exact live record bytes. Overwrites update addresses and accounting together. Once the last name and all pins are gone, the owner releases mappings for files up to 1 MiB immediately. For a larger file the same edit that removes its last name or last pin queues a [retired inode](src/index/unlink.cc). Each maintenance turn releases up to 256 logical blocks, splitting a longer extent if necessary. With automatic GC enabled, a sustained unlink backlog gives the Data cleaner one turn after 16 release edits. The next pending turn waits 2 ms on an idle owner or 20 ms after queue contention. A restart resumes from the surviving mappings, independent of reuse of the original name.
 
 * A completely dead Blob needs no payload read. Up to 32 can be removed in one catalog edit. A partial candidate needs at least 25% garbage. Among candidates in a scan window, the owner favors the highest reclaimed bytes per byte of IO. An unchanged idle pass avoids further catalog scans until a new release.
 * A growing, partially live foreground Blob of at least 256 KiB gets three seconds after its last observed growth. New appends can defer it further until rotation. Fully dead Blobs and forced collection bypass this delay. Only one growing Blob per owner is eligible for deferral.
-* The usage row remembers up to 64 disjoint invalidated ranges. At most four of these can be smaller than 64 KiB, limiting the metadata cost of sparse overwrites. Clean segments have no range payload. The owner can skip these record-aligned gaps. Forgotten gaps still go through normal forward-address checks. Each FIFO turn handles at most 128 records with a read window of 527,360 bytes including headers. The scanner retains unused read-ahead and checks the forward address and length against each back pointer before relocation. A Blob read error aborts the move.
+* The usage row remembers up to 64 disjoint invalidated ranges. At most four of these can be smaller than 64 KiB, limiting the metadata cost of sparse overwrites. Clean segments have no range payload. The owner can skip these record-aligned gaps. Forgotten gaps still go through normal forward-address checks. Each FIFO turn handles at most 128 records with a read window of 527,360 bytes including headers. The [window decoder](src/gc/window.h) collects inode IDs so the owner can gather cold inode pages together. The scanner retains unused read-ahead and checks the forward address and length against each back pointer before relocation. A Blob read error aborts the move.
 * Within each scan window, the cleaner orders live descriptors by inode and logical block. It can put the previous output's continuation first. The bytes remain in the scan buffer until append. Before changing the index, the owner verifies each original address again. Fully live Blobs stay in place, so fragmentation alone triggers no extra data IO.
 * Relocated records use a separate append stream under the same ownership and publication rules. This can leave one additional partly filled Blob per shard. It keeps stable survivors away from new short-lived files. Adjacent victims can share a checkpoint. Pending retirements flush at the end of a pass, at the 16-victim threshold or when the journal rotates.
 * GC never zeroes records in place. A crash may repeat a scan. Physical space can remain occupied after logical deletion, and this mechanism provides no secure erase guarantee.
 
 The optional [startup audit](src/gc/audit.cc) derives referenced bytes and the furthest used offset from the Inode and Extent pages before publishing a new head. A missing row, invalid address, retired range intersecting a live extent or mismatched live count stops startup. This check reads metadata and does not scrub the entire payload. The Data reader limit and the number of live Data Blobs are independent. Recovery rebuilds the space counters during the existing catalog walk. Each admitted table edit updates them on the owner FIFO. `GetStats` performs no Blob reads and reports `data_live_bytes`, `data_storage_bytes`, `data_segments`, `data_gc_scanned`, `data_gc_bytes` and `data_gc_retired`. `pending_unlinks` counts the remaining large files and `data_gc_pending` counts retired Blobs awaiting a checkpoint. `data_gc_read_bytes` includes read-ahead. `data_gc_skipped` counts bytes jumped over via hints. `data_gc_catalog_scans` counts actual searches. Meta counters retain their original units. These are logical stored bytes per copy. A successful retirement records loss of reachability, independent of the timing of physical reclamation by CS.
+
+### Inspecting GC and space usage
+
+The [policy](src/gc/policy.h) selects Meta and Data victims, orders the copy window and decides when to publish. It receives the current inventory, budgets and time as inputs. The shard FIFO owns the [scan position](src/gc/cleaner.h) and one read buffer. Recovery may discard both. A durable catalog removal remains safe across a restart because only a confirmed head permits the [sweep](src/gc/sweep.h). A failed sweep leaves unreachable names for a later publication.
+
+Use `GetStats(shard, stats)` for a local sample. Each NeoFS MetaServer emits a `NeoFS gc` line at startup and once per minute. The sample uses its own FIFO and performs no Namespace scan. Use `StatFS` on demand to compare with all published Blob names in the dedicated namespace. The two calls have independent sampling times.
+
+| SDK metric | Interpretation |
+| --- | --- |
+| `stats.ReachableUsage().logical_bytes` | Meta and Data Blob lengths in this owner's current catalogs, counted once before replication. Includes framing, retained versions and open unlinked files. Two names of the same inode share data. Sparse holes do not allocate data. |
+| `stats.ReachableUsage().physical_bytes` | Sum of `meta_physical_bytes` and `data_physical_bytes`. The Blob SDK estimates allocation for each Blob after page rounding and three-way replication. CS repair copies and delayed device reclamation can differ. |
+| `stats.ObsoleteDataBytes()` | Data storage minus live records, including reverse headers. A partial victim needs space for its survivors. Meta deltas can encode a live page compactly, so subtracting live image sizes from stored Meta bytes is unreliable. |
+| `pending_unlinks`, `data_gc_pending_bytes` | File mappings queued for removal and dropped Data Blob lengths waiting for a checkpoint. A growing backlog can indicate delayed maintenance or publication. |
+| `data_gc_steps`, `data_gc_errors`, `data_gc_us` | Cleaner turns, failures and scan/staging time before the commit barrier. Compare deltas with bytes fetched, skipped and copied over the same interval. |
+| `data_gc_retired_bytes` | Cumulative source lengths excluded by confirmed checkpoints. This is gross retirement. Subtracting copied payload alone ignores headers and metadata. |
+| `gc_sweep_unlinks`, `gc_sweep_errors` | Acknowledged name removals and failed list or unlink operations since backend startup. Check `NeoFS gc_sweep` logs and the writer lease if errors rise. The namespace can also contain the superblock and unswept segments. |
+
+The [standalone GC tests](tests/gc_policy.cc) run without a database, network, SDK library or storage engine. After building the plugin, run `ctest --test-dir plugin/neofs/build -R 'neofs_(gc_policy|hardlink)_ut' --output-on-failure` from the repository root. The hard-link model reconciles every visible name with an independent inode count after each edit. A separate [cluster check](tests/link_audit.h) lists the tree after writers stop and reconciles every visible inode across shards. It is intentionally outside the recovery and GC paths.
 
 A process crash after Sync and a complete cluster power loss have different durability requirements. NeoFS inherits KyteStore's `SyncBlobMeta` and device-cache guarantees. The tests cover process and service failures on local disks. They cannot establish a power-loss durability guarantee.
 
@@ -699,6 +736,8 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 | The coordinator dies before or after each of its six local durable writes | `CoordinatorBoundaries` | Only the durable commit decision permits moving either name. |
 | Eight callers append during cleaning | `ConcurrentAppends` | All 512 successful ranges agree with their returned offsets on replay. |
 | A directory with a fixed stripe count moves to another name owner | `CrossStripedDirectory` | Preserve its layout, reject descendant cycles and reopen the original children. |
+| A link, unlink or replacement races a failover | `InterruptedLinks`, `LinkRaces`, `HardLinks` | Lose prepare, apply and release replies on either owner. Restart, reconcile counts, preserve aliases and reject a stale source or occupied target. |
+| GC moves a multiply linked file | `ColdRelocation`, `LastPin`, `CheckLocalDirectories` | Recheck counts and bytes across relocation, handle expiry, process failures and cold replay. |
 | A cross-shard participant reply is lost | `InterruptedCrossMove` | Prepare aborts without a decision. A durable commit is reapplied. Replay after release cannot delete or move the same inode twice. |
 | A moved ancestor would produce a cycle | `CrossDirectory`, `PublishDirectory` | Check each link at its home and reject the cycle. |
 | Two full create RPCs share a commit and repeat a name | `SharedIngestCommit` | One data and one metadata publication. Retain the earlier value after restart. |
@@ -708,6 +747,8 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 | Truncation races an interrupted Data GC scan | `Cleaning`, `GcFailure` | Recheck forward addresses after restart and preserve live data. |
 | Sustained name reuse and an open inode through restart | `Churn` | Ten rounds of 256 files. Cross the 32-Blob retirement boundary, retain the old handle until close and verify every retired data ID disappears from the test backend. |
 | Multiple dead Data Blobs | `BatchRetirement` | Retire ten objects with one checkpoint and no data reads. |
+| Relocation fails before the mapping changes | [`RetryRelocation`](tests/hardlink.cc) | Recheck the current address after writing through another name. Retain the new bytes on restart. |
+| A sweep cannot list or unlink | [`SweepRetry`](tests/blob_contract.cc) | Keep the confirmed head. Retry only obsolete names and report failed operations separately. |
 | Wrong live count in a valid metadata page | `AuditBeforeSweep` | Refuse recovery before a new publication when verification is enabled. |
 | A move encounters a full segment | `NoCopy`, `FullHead` | Retain old payload addresses through rotation or refuse before applying the move. |
 | Blob session closes or conflicts during a group | `FailedWriter`, `FailedAppend`, `ClosedBatchWriter` | No retry on an active tail. Preserve the confirmed files and discard uncommitted entries. |

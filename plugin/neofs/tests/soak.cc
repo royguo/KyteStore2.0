@@ -10,6 +10,7 @@
 #include <tuple>
 
 #include "check.h"
+#include "link_audit.h"
 
 namespace neofs::test {
 using Clock = std::chrono::steady_clock;
@@ -479,12 +480,22 @@ class Soak {
           OK(clients_[0].PRead(handle, 0, 128, previous));
           CHECK(previous == "replaced");
           OK(clients_[1].CloseFile(handle));
+          // Keep two names on different owners during every injected fault.
+          // All reads must still find the same sparse inode after cold replay.
+          OK(clients_[1].Link(first, "foreign", local, "alias"));
+          OK(clients_[0].Link(local, "alias", first, "temporary-link"));
+          OK(clients_[1].Unlink(first, "temporary-link"));
         }
         Entry moved;
         CHECK(clients_[0].Stat(local, "moving", moved).code == KYTESTORE_NOT_FOUND);
         OK(clients_[1].Stat(first, "foreign", moved));
         CHECK(static_cast<uint16_t>(moved.inode) == owner && moved.size == (1ULL << 33) + 4);
+        Entry alias;
+        OK(clients_[0].Stat(local, "alias", alias));
+        CHECK(alias.inode == moved.inode && alias.nlink == 2 && moved.nlink == 2 && alias.size == moved.size);
         std::string actual;
+        OK(clients_[0].PRead(local, "alias", 0, range.size(), actual));
+        CHECK(actual == range);
         OK(clients_[0].PRead(first, "foreign", 0, range.size(), actual));
         CHECK(actual == range);
         OK(clients_[1].PRead(first, "foreign", (1ULL << 33) - 32, 128, actual));
@@ -503,6 +514,7 @@ class Soak {
   }
   void Verify() {
     CheckLocalDirectories(false);
+    CheckLinkCounts(clients_[1]);
     VerifyWindow();
     std::set<std::string> expected, listed;
     std::set<Inode> identities;

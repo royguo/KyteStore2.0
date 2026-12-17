@@ -1,91 +1,73 @@
 #include "gc/cleaner.h"
 
-#include <algorithm>
-#include <tuple>
+#include "gc/window.h"
 
-namespace neofs {
-namespace {
-// Cap each FIFO visit independently of how much garbage accumulated.
-constexpr unsigned kMaxRecords = 128;
-constexpr size_t kScanBytes = kMaxRecords * (kMaxFileBytes + kDataHeader);
-Status BadRecord() { return Error(KYTESTORE_CORRUPTION); }
-Status Usage(Tables& t, SegmentId id, UsageRecord& usage) {
+namespace neofs::gc {
+static Status BadRecord() { return Error(KYTESTORE_CORRUPTION); }
+static Status Usage(Tables& t, SegmentId id, UsageRecord& usage) {
   std::string bytes;
   auto s = t.Get(kDataCatalog, id.low, id.high, bytes);
   if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? BadRecord() : s;
   return usage.Decode(bytes) ? Status{} : BadRecord();
 }
-}  // namespace
-// Avoid sealing a growing stream just to copy live files that the next
-// unlink may retire. At most one partially live Blob is deferred per owner.
-// No background spin while waiting. An unchanged end is eligible after 3s.
-bool Cleaner::Growing(SegmentId id, uint64_t end, uint64_t now_ms) {
-  if (id != growing_ || end != high_water_) {
-    growing_ = id;
-    high_water_ = end;
-    observed_ms_ = now_ms;
-  }
-  // A clock correction must not make space unreclaimable.
-  return now_ms >= observed_ms_ && now_ms - observed_ms_ < 3000;
-}
-Status Cleaner::Pick(Journal& journal, bool force, SegmentId active, uint64_t now_ms) {
+
+// Decode only a bounded catalog window. Commit its cursor after all page
+// reads succeed. The policy sees no Journal, tables, clock or cache.
+static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force, SegmentId active, uint64_t now_ms) {
   auto& pages = journal.Pages();
   ++journal.Metrics().data_gc_catalog_scans;
-  size_t partial = 0;
-  double best = 0;
-  SegmentId candidate;
-  dead_.clear();
-  auto it = pages.lower_bound({kDataCatalog, cursor_});
-  for (unsigned n = 0; n < 8 && it != pages.end() && it->first.directory == kDataCatalog; ++n, ++it) {
+  window.writer = scan.writer;
+  auto it = pages.lower_bound({kDataCatalog, scan.cursor});
+  for (unsigned n = 0; n < kCatalogPages && it != pages.end() && it->first.directory == kDataCatalog; ++n, ++it) {
     Page scratch;
-    PageView v;
-    auto s = journal.View(it->first, scratch, v);
+    PageView view;
+    auto s = journal.View(it->first, scratch, view);
     if (!s.ok()) return s;
-    for (auto& [key, r] : v.Rows(scratch)) {
+    for (const auto& [key, row] : view.Rows(scratch)) {
       UsageRecord usage;
-      if (!NumericKey(key.name) || !r.embedded || !usage.Decode(std::get<std::string>(r.data))) return BadRecord();
-      if (!usage.live) {
-        dead_.push_back({NumberAt(key.name, 9), key.rank});
-        if (dead_.size() == 32) break;
-        continue;
-      }
-      auto dead = usage.end - usage.live;
-      if (!dead || (!force && usage.live && dead * 4 < usage.end)) continue;
+      if (!NumericKey(key.name) || !row.embedded || !usage.Decode(std::get<std::string>(row.data))) return BadRecord();
       const SegmentId id{NumberAt(key.name, 9), key.rank};
-      if (!force && id == active && usage.end >= kMaxRangeBytes && Growing(id, usage.end, now_ms)) {
-        // Do not remember this pass as clean. Recheck at the next normal
-        // maintenance interval even if no further invalidation occurs.
-        found_ = true;
-        continue;
-      }
-      ++partial;
-      double score = double(dead) / double(usage.end + usage.live);
-      if (score > best) {
-        best = score;
-        candidate = id;
-      }
+      if (!id.high || !id.low) return BadRecord();
+      Consider(window, {id, usage.end, usage.live}, active, force, now_ms);
+      if (window.Full()) break;
     }
-    if (dead_.size() == 32) break;
+    if (window.Full()) break;
   }
-  cursor_ = (it != pages.end() && it->first.directory == kDataCatalog) ? it->first.low : Position{};
-  victim_ = dead_.empty() ? candidate : SegmentId{};
-  another_ = partial > (victim_.low ? 1u : 0u) || dead_.size() == 32;
-  offset_ = buffered_at_ = 0;
-  buffer_.clear();
+  scan.writer = window.writer;
+  scan.cursor = (it != pages.end() && it->first.directory == kDataCatalog) ? it->first.low : Position{};
+  scan.victim = window.Victim();
+  scan.another = window.More();
+  scan.found |= scan.victim.low || window.count || window.deferred;
+  scan.offset = scan.buffered_at = 0;
+  scan.buffer.clear();
   return {};
 }
-Status Cleaner::Move(const Config& config, Tables& t, DataLog& data, std::string_view chunk, uint64_t& scanned,
-                     uint64_t& copied) {
+
+static Status Move(const Scan& scan, const Config& config, Tables& t, DataLog& data, std::string_view chunk,
+                   uint64_t& scanned, uint64_t& copied) {
+  RecordWindow window;
+  if (!ParseWindow(chunk, config.shard, window)) return BadRecord();
+  // Gather each distinct inode leaf in one bounded batch. Retain those
+  // writable leaves through Relocate so the liveness check and the change
+  // see the same forward pointers. A single-inode run needs no gather.
+  if (window.runs > 1) {
+    std::vector<Position> keys;
+    keys.reserve(window.runs);
+    Inode last = 0;
+    for (const auto& p : window.Records()) {
+      if (p.inode != last) keys.push_back(NumberKey(p.inode));
+      last = p.inode;
+    }
+    auto s = t.Prefetch(kInodes, keys);
+    if (!s.ok()) return s;
+  }
   Files files(t, data, config.inlined_filesize_upper_limit);
   std::array<Payload, kMaxRecords> old, output;
   std::vector<DataLog::Pending> writes;
-  writes.reserve(kMaxRecords);
+  writes.reserve(window.count);
   Inode loaded = 0;
   File f;
-  for (unsigned i = 0; i < kMaxRecords && chunk.size() >= kDataHeader; ++i) {
-    BackPointer p;
-    if (!p.Decode(chunk.substr(0, kDataHeader)) || static_cast<uint16_t>(p.inode) != config.shard) return BadRecord();
-    if (kDataHeader + p.length > chunk.size()) break;
+  for (const auto& p : window.Records()) {
     if (loaded != p.inode) {
       auto s = files.Load(p.inode, f);
       if (!s.ok() && s.code != KYTESTORE_NOT_FOUND) return s;
@@ -96,7 +78,7 @@ Status Cleaner::Move(const Config& config, Tables& t, DataLog& data, std::string
       Payload current;
       auto s = files.Block(p.inode, f, p.index, current);
       if (!s.ok()) return s;
-      if (current.segment == victim_ && current.offset == offset_ + scanned + kDataHeader) {
+      if (current.segment == scan.victim && current.offset == scan.offset + scanned + kDataHeader) {
         auto bytes = chunk.substr(kDataHeader, p.length);
         if (current.length != p.length) return BadRecord();
         const auto n = writes.size();
@@ -108,62 +90,53 @@ Status Cleaner::Move(const Config& config, Tables& t, DataLog& data, std::string
     scanned += p.length + kDataHeader;
     chunk.remove_prefix(p.length + kDataHeader);
   }
-  if (!scanned) return BadRecord();
   if (writes.empty()) return {};
   // Reorder only live descriptors in this scan window. Each descriptor
   // carries its old address and borrows bytes from the immutable read buffer.
-  auto before = [](const auto& a, const auto& b) { return std::tie(a.inode, a.index) < std::tie(b.inode, b.index); };
-  if (!std::is_sorted(writes.begin(), writes.end(), before)) std::sort(writes.begin(), writes.end(), before);
-  const auto tail = data.Tail(DataLog::Stream::Relocation);
-  if (tail.length == kMaxFileBytes) {
-    // A late overwrite may sort before the continuation. Move only
-    // the contiguous run, never the intervening hole or its neighbors.
-    auto first = std::find_if(writes.begin(), writes.end(),
-                              [&](const auto& w) { return w.inode == tail.inode && w.index == tail.index + 1; });
-    if (first != writes.end() && first != writes.begin()) {
-      auto last = first + 1;
-      while (last != writes.end() && last->inode == tail.inode && last->index == (last - 1)->index + 1) ++last;
-      std::rotate(writes.begin(), first, last);
-    }
-  }
+  OrderRelocations(writes, data.Tail(DataLog::Stream::Relocation));
   // AppendMany overwrites the address slots. Preserve the exact old
   // mapping in the new order for Relocate's check before retiring it.
   for (size_t i = 0; i < writes.size(); ++i) old[i] = *writes[i].address;
   return files.Relocate(std::span(old).first(writes.size()), writes);
 }
-Status Cleaner::Step(const Config& config, Journal& journal, DataLog& data, bool force, uint64_t now_ms) {
-  if (!victim_.low) {
-    const bool first = !cursor_.rank && cursor_.name.empty();
-    // Only a release can increase the obsolete fraction. A new append
-    // alone cannot invalidate a completed, empty pass.
-    if (first) {
-      if (clean_ && !force && observed_ == data.Invalidations()) return {};
-      observed_ = data.Invalidations();
-      found_ = clean_ = false;
+
+static Status Stage(Progress& progress, const Config& config, Journal& journal, DataLog& data, bool force,
+                    uint64_t now_ms) {
+  auto& scan = progress.scan;
+  if (!scan.victim.low) {
+    if (!scan.cursor.rank && scan.cursor.name.empty()) {
+      // Appends cannot increase the obsolete fraction. Skip an unchanged
+      // empty pass until a release or a forced sweep.
+      if (scan.clean && !force && scan.observed == data.Invalidations()) return {};
+      scan.observed = data.Invalidations();
+      scan.found = scan.clean = false;
     }
-    auto s = Pick(journal, force, data.Active(), now_ms);
+    DataWindow window;
+    auto s = Pick(scan, window, journal, force, data.Active(), now_ms);
     if (!s.ok()) return s;
-    found_ |= victim_.low || !dead_.empty();
-    if (!More() && dead_.empty()) {
-      clean_ = !found_ && observed_ == data.Invalidations();
-      flush_ = true;
+    if (!scan.More() && !window.count) {
+      scan.clean = !scan.found && scan.observed == data.Invalidations();
+      progress.flush = true;
     }
-    if (!dead_.empty()) {
+    if (window.count) {
       Tables batch(journal);
-      for (auto id : dead_) {
-        data.Seal(id);
-        s = batch.Drop(kDataCatalog, id.low, id.high);
+      const auto dead = std::span(window.dead).first(window.count);
+      uint64_t bytes = 0;
+      for (const auto& row : dead) {
+        data.Seal(row.id);
+        s = batch.Drop(kDataCatalog, row.id.low, row.id.high);
         if (!s.ok()) return s;
+        bytes += row.end;
       }
       s = batch.Stage(config.capacity);
       if (!s.ok()) return s;
-      for (auto id : dead_) data.Evict(id);
-      retiring_ = dead_.size();
+      for (const auto& row : dead) data.Evict(row.id);
+      progress.staged = {window.count, bytes};
       return {};
     }
-    if (!victim_.low) return {};
+    if (!scan.victim.low) return {};
   }
-  data.Seal(victim_);
+  data.Seal(scan.victim);
   struct Pending {
     DataLog& data;        // Roll back only bytes appended after sealing the source.
     DataLog::Mark mark;   // Complete output boundary for this scan window.
@@ -174,80 +147,95 @@ Status Cleaner::Step(const Config& config, Journal& journal, DataLog& data, bool
   } pending{data, data.Save(DataLog::Stream::Relocation)};
   Tables t(journal);
   UsageRecord usage;
-  auto s = Usage(t, victim_, usage);
+  auto s = Usage(t, scan.victim, usage);
   if (!s.ok()) return s;
   uint64_t scanned = 0, copied = 0;
   if (usage.live) {
-    if (offset_ >= usage.end) return BadRecord();
-    const auto range = usage.gaps.Window(offset_, usage.end, kScanBytes, UsageRecord::kMinSeek);
+    if (scan.offset >= usage.end) return BadRecord();
+    const auto range = usage.gaps.Window(scan.offset, usage.end, kScanBytes, UsageRecord::kMinSeek);
     if (!range.Size()) return BadRecord();
-    journal.Metrics().data_gc_skipped += range.start - offset_;
-    offset_ = range.start;
+    journal.Metrics().data_gc_skipped += range.start - scan.offset;
+    scan.offset = range.start;
     // Small records can hit the edit limit long before the read limit.
     // Keep the unused tail and avoid fetching it repeatedly. Refill when
     // it is too short to contain even one complete maximum-sized record.
-    const auto remaining = buffered_at_ + buffer_.size();
-    if (remaining < offset_ + std::min<uint64_t>(kDataHeader + kMaxFileBytes, range.Size())) {
+    const auto remaining = scan.buffered_at + scan.buffer.size();
+    if (remaining < scan.offset + std::min<uint64_t>(kDataHeader + kMaxFileBytes, range.Size())) {
       Segment* source;
-      s = data.Reader(victim_, source);
+      s = data.Reader(scan.victim, source);
       if (!s.ok()) return s;
-      buffer_.clear();
-      s = source->Read(range.start, range.Size(), buffer_);
-      if (!s.ok() || buffer_.size() != range.Size()) {
-        buffer_.clear();
+      scan.buffer.clear();
+      s = source->Read(range.start, range.Size(), scan.buffer);
+      if (!s.ok() || scan.buffer.size() != range.Size()) {
+        scan.buffer.clear();
         return s.ok() ? BadRecord() : s;
       }
-      buffered_at_ = range.start;
-      journal.Metrics().data_gc_read_bytes += buffer_.size();
+      scan.buffered_at = range.start;
+      journal.Metrics().data_gc_read_bytes += scan.buffer.size();
     }
-    auto bytes = std::string_view(buffer_).substr(offset_ - buffered_at_, range.Size());
-    s = Move(config, t, data, bytes, scanned, copied);
+    auto bytes = std::string_view(scan.buffer).substr(scan.offset - scan.buffered_at, range.Size());
+    s = Move(scan, config, t, data, bytes, scanned, copied);
     if (!s.ok()) return s;
-    s = Usage(t, victim_, usage);
+    s = Usage(t, scan.victim, usage);
     if (!s.ok()) return s;
-    if (usage.live && offset_ + scanned >= usage.end) return BadRecord();
+    if (usage.live && scan.offset + scanned >= usage.end) return BadRecord();
   }
   // Live is exact, including each record header, and updated in the same
   // atomic edit as every extent. Dead segments require no payload reads.
   if (!usage.live) {
-    s = t.Drop(kDataCatalog, victim_.low, victim_.high);
+    s = t.Drop(kDataCatalog, scan.victim.low, scan.victim.high);
     if (!s.ok()) return s;
   }
   s = t.Stage(config.capacity);
   if (!s.ok()) return s;
   pending.staged = true;
-  offset_ += scanned;
+  scan.offset += scanned;
   journal.Metrics().data_gc_scanned += scanned;
   journal.Metrics().data_gc_bytes += copied;
   if (!usage.live) {
-    retiring_ = 1;
-    data.Evict(victim_);
+    progress.staged = {1, usage.end};
+    data.Evict(scan.victim);
   }
   return {};
 }
-// A committed catalog removal is recoverable before physical deletion.
-// Let adjacent victims share the expensive head switch and prefix sweep.
-// An independent journal rotation already did this work. A lost reply
-// always goes through the normal recovery path before another attempt.
-Status Cleaner::AfterCommit(Journal& journal, bool rotated) {
+
+Status Step(Progress& progress, const Config& config, Journal& journal, DataLog& data, bool force, uint64_t now_ms) {
+  auto s = Stage(progress, config, journal, data, force, now_ms);
+  if (!s.ok()) {
+    // A failed window must not advance the cursor past an uncommitted
+    // deletion. Preserve the durable retirement batch across a retry.
+    progress.scan = {};
+    progress.flush = progress.pending.blobs != 0;
+  }
+  return s;
+}
+
+Status AfterCommit(Progress& p, Journal& journal, bool rotated) {
   auto& metrics = journal.Metrics();
-  if (retiring_) {
-    metrics.data_gc_pending += retiring_;
-    flush_ |= !another_ || metrics.data_gc_pending >= 16;
-    retiring_ = 0;
-    victim_ = {};
-    dead_.clear();
-    buffer_.clear();
+  if (p.staged.blobs) {
+    p.pending.blobs += p.staged.blobs;
+    p.pending.bytes += p.staged.bytes;
+    p.staged = {};
+    p.flush |= !p.scan.another;
+    p.scan.victim = {};
+    p.scan.buffer.clear();
+    metrics.data_gc_pending = p.pending.blobs;
+    metrics.data_gc_pending_bytes = p.pending.bytes;
   }
-  if (metrics.data_gc_pending && (flush_ || rotated)) {
-    if (!rotated) {
-      auto s = journal.Checkpoint();
-      if (!s.ok()) return s;
-    }
-    metrics.data_gc_retired += metrics.data_gc_pending;
-    metrics.data_gc_pending = 0;
+  const auto action = Publish(p.pending.blobs, p.flush, rotated);
+  if (action == Publication::Checkpoint) {
+    auto s = journal.Checkpoint();
+    if (!s.ok()) return s;
   }
-  flush_ = false;
+  if (action != Publication::Wait) {
+    // The new head no longer references these Blobs. Physical cleanup
+    // can still lag, so report dropped lengths separately from unlink IO.
+    metrics.data_gc_retired += p.pending.blobs;
+    metrics.data_gc_retired_bytes += p.pending.bytes;
+    metrics.data_gc_pending = metrics.data_gc_pending_bytes = 0;
+    p.pending = {};
+  }
+  p.flush = false;
   return {};
 }
-}  // namespace neofs
+}  // namespace neofs::gc

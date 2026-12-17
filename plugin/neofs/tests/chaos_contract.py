@@ -2,7 +2,7 @@
 
 import unittest
 
-from chaos_checks import (ACTIONS, OUTAGE_SECONDS, check_fencing, check_ms_exit, check_quiet,
+from chaos_checks import (ACTIONS, OUTAGE_SECONDS, check_fencing, check_gc_sample, check_ms_exit, check_quiet,
                           check_verified, ms_options, progress, schedule)
 
 
@@ -17,6 +17,18 @@ class FaultPlan(unittest.TestCase):
         # Even the last heartbeat immediately before a crash must expire before reuse.
         self.assertLess(2 * int(interval), OUTAGE_SECONDS)
         self.assertGreater(OUTAGE_SECONDS, 9)
+
+    def test_gc_reconciles_one_shard(self):
+        sample = ("NeoFS gc namespace=1 shard=0 meta_bytes=170 data_bytes=300 data_live_bytes=260 "
+                  "data_obsolete_bytes=40 reachable_logical_bytes=470 estimated_physical_bytes=24576 "
+                  "meta_physical_bytes=12288 data_physical_bytes=12288")
+        check_gc_sample(sample, 0)
+        for shard, line in [(1, sample), (0, sample + " shard=0"), (0, sample[:-1]),
+                            (0, sample.replace("=470", "=300")), (0, sample.replace("=40", "=60")),
+                            (0, sample.replace("=12288", "=100").replace("=24576", "=200")),
+                            (0, sample.replace("data_bytes=300 ", ""))]:
+            with self.subTest(line=line), self.assertRaises(RuntimeError):
+                check_gc_sample(line, shard)
 
     def test_seeded_cycle(self):
         actions = ["disk", "kill", "pause", "ms", "restart", "both", "kill"]

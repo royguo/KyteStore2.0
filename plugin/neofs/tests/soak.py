@@ -14,7 +14,7 @@ sys.path[:0] = [str(ROOT / "tests/chaos"), str(ROOT / "tests/ut/integration")]
 from cluster_chaos import Cluster
 from postgres_fixture import private_database
 from temporary_postgres import TemporaryPostgres
-from chaos_checks import (OUTAGE_SECONDS, check_fencing, check_ms_exit, check_quiet, check_verified,
+from chaos_checks import (OUTAGE_SECONDS, check_fencing, check_gc_sample, check_ms_exit, check_quiet, check_verified,
                           ms_options, progress, schedule)
 
 
@@ -99,7 +99,10 @@ def exercise(args, work):
                         if not line.endswith("\n"):
                             break
                         positions[proc.pid] = log.tell()
-                        if line.startswith(("NeoFS recovered ", "NeoFS recovering ", "NeoFS lease lost ")):
+                        if line.startswith("NeoFS gc "):
+                            check_gc_sample(line, shard)
+                        if line.startswith(("NeoFS recovered ", "NeoFS recovering ", "NeoFS lease lost ",
+                                            "NeoFS gc ", "NeoFS gc_sweep ", "NeoFS gc_snapshot ")):
                             event("owner", shard=shard, epoch=epoch[shard], diagnostic=line.strip())
 
         read_offset = 0

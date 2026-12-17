@@ -528,6 +528,15 @@ Status Sdk::Truncate(const FileHandle& h, uint64_t size) const {
   auto s = impl_->Check(h, Impl::Use::Write);
   return s.ok() ? impl_->ops.Truncate(h.state_->file->key, size) : s;
 }
+Status Sdk::Link(std::string_view existing_path, std::string_view new_path) const {
+  client::Leaf from, to;
+  if (!from.Split(existing_path) || !to.Split(new_path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Link(from.parent, from.name, to.parent, to.name);
+}
+Status Sdk::Link(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name) const {
+  return impl_->Parents(parent, new_parent,
+                        [&](Inode src, Inode dst) { return impl_->ops.Link(src, name, dst, new_name); });
+}
 Status Sdk::Rename(std::string_view path, std::string_view target, RenameMode mode) const {
   client::Leaf from, to;
   if (!from.Split(path) || !to.Split(target)) return Error(KYTESTORE_INVALID_ARGUMENT);

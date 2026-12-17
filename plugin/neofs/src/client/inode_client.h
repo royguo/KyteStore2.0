@@ -53,6 +53,7 @@ class InodeClient {
   Status Truncate(OpenToken handle, uint64_t size) const;
   Status Unlink(Inode parent, std::string_view name) const;
   Status Rmdir(Inode parent, std::string_view name) const;
+  Status Link(Inode parent, std::string_view name, Inode new_parent, std::string_view new_name) const;
   Status Rename(Inode parent, std::string_view name, Inode new_parent, std::string_view new_name,
                 RenameMode mode = RenameMode::kNoReplace) const;
   std::string CursorAfter(Inode dir, std::string_view name) const;

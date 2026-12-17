@@ -62,7 +62,7 @@ def exercise(core, build, work, shards, installed, limited=False):
             stdout, stderr = proc.communicate(timeout=45)
             assert proc.returncode == 0, (stdout, stderr)
             ids.append(next(line for line in stdout.splitlines() if b"NeoFS superblock" in line))
-        assert ids[0] == ids[1] and b"version=5 " in ids[0]
+        assert ids[0] == ids[1] and b"version=6 " in ids[0]
         expected = 131072 if shards == 2 else 262144
         assert f"rpc_merge_filesize_upper_limit={expected}".encode() in ids[0]
         for flag in ("--rpc-merge-filesize-upper-limit=4095", "--rpc-merge-filesize-upper-limit=1048577",

@@ -36,7 +36,10 @@ Status FileSystem::CheckOpen(Tables& t, Inode id, uint64_t token) {
 }
 Status FileSystem::Close(Tables& t, Inode inode, uint64_t token) {
   auto s = t.Drop(kOpenFiles, inode, token);
-  return s.ok() ? DeleteFile(t, inode, /*only_if_unlinked=*/true) : s;
+  // Lease expiry (including the hidden upload token) releases a pin, never a name.
+  File f;
+  if (s.ok()) s = Files(t, data_, config_.inlined_filesize_upper_limit).Load(inode, f);
+  return s.ok() && !f.nlink ? TryRetire(t, inode, f) : s;
 }
 Status FileSystem::UpdateLease(Tables& t, Inode id, uint64_t token) {
   if (!token || token >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);

@@ -1,3 +1,5 @@
+#include <chrono>
+
 #include "index/filesystem.h"
 
 namespace neofs {
@@ -5,16 +7,24 @@ constexpr size_t kInlineUnlinkLimit = 1u << 20;
 constexpr size_t kReapLimit = 256;
 static Status InvalidRetirement() { return Error(KYTESTORE_CORRUPTION); }
 
-// A small file is released with its name. A large inode leaves one durable
-// queue row in the same atomic edit. Open handles delay both paths until the
-// last close. The row is keyed by inode, so a reused name is independent.
-Status FileSystem::DeleteFile(Tables& t, Inode id, bool only_if_unlinked) {
+// The caller removes exactly one directory entry in the same private edit.
+Status FileSystem::DropLink(Tables& t, Inode id) {
   File f;
   Files files(t, data_, config_.inlined_filesize_upper_limit);
   auto s = files.Load(id, f);
-  if (!s.ok() || (only_if_unlinked && !f.unlinked)) return s;
+  if (!s.ok()) return s;
+  if (!f.nlink) return InvalidRetirement();
+  if (--f.nlink) return files.Store(id, f);
+  return TryRetire(t, id, f);
+}
+
+// Only the last name or last lease can retire an inode. Keep the zero count
+// durable while pinned. Large files enter the queue with the same atomic edit.
+Status FileSystem::TryRetire(Tables& t, Inode id, File& f) {
+  if (f.nlink) return InvalidRetirement();
+  Files files(t, data_, config_.inlined_filesize_upper_limit);
   std::vector<std::pair<uint64_t, std::string>> handles;
-  s = t.Scan(kOpenFiles, id, 0, handles, 1);
+  auto s = t.Scan(kOpenFiles, id, 0, handles, 1);
   if (!s.ok()) return s;
   if (handles.empty()) {
     if (f.size <= kInlineUnlinkLimit) return files.Remove(id, f);
@@ -23,7 +33,6 @@ Status FileSystem::DeleteFile(Tables& t, Inode id, bool only_if_unlinked) {
     s = t.Put(kRetiredFiles, id, 0, std::move(e.bytes));
     if (!s.ok()) return s;
   }
-  f.unlinked = true;
   return files.Store(id, f);
 }
 
@@ -58,7 +67,7 @@ Status FileSystem::ReapFile(bool& changed) {
     File file;
     auto s = files.Load(id, file);
     if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? InvalidRetirement() : s;
-    if (!file.unlinked || file.size != size) return InvalidRetirement();
+    if (file.nlink || file.size != size) return InvalidRetirement();
     std::vector<std::pair<uint64_t, std::string>> handles;
     s = t.Scan(kOpenFiles, id, 0, handles, 1);
     if (!s.ok()) return s;
@@ -79,7 +88,7 @@ Status FileSystem::ReapFile(bool& changed) {
 // two private edits or their rollback boundaries in the same FIFO turn.
 Status FileSystem::Maintain(bool force, Reply& out) {
   const bool enabled = config_.gc_ms || force;
-  const bool yield = enabled && release_turns_ >= 16;
+  const bool yield = enabled && release_turns_ >= gc::kReleaseTurns;
   if (!yield) {
     bool changed = false;
     auto s = Expire(changed);
@@ -93,8 +102,14 @@ Status FileSystem::Maintain(bool force, Reply& out) {
     if (!enabled) return {};
   }
   release_turns_ = 0;
-  auto s = cleaner_.Step(config_, journal_, data_, force, Now());
-  if (s.ok() && (yield || cleaner_.More())) out.data = "more";
+  const auto start = std::chrono::steady_clock::now();
+  auto s = gc::Step(gc_, config_, journal_, data_, force, Now());
+  auto& stats = journal_.Metrics();
+  ++stats.data_gc_steps;
+  if (!s.ok()) ++stats.data_gc_errors;
+  stats.data_gc_us +=
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+  if (s.ok() && (yield || gc_.scan.More())) out.data = "more";
   return s;
 }
 }  // namespace neofs

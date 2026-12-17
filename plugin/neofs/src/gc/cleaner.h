@@ -1,35 +1,39 @@
 #pragma once
+
+#include "gc/policy.h"
 #include "index/files.h"
 
-namespace neofs {
+namespace neofs::gc {
 Status VerifyCatalog(Journal&, const Config&);
 
-// The cursor is only a hint. Reopening the shard may revisit old records.
-// Exact forward addresses protect against both replay and intervening writes.
-class Cleaner {
- public:
-  Status Step(const Config&, Journal&, DataLog&, bool force, uint64_t now_ms);
-  Status AfterCommit(Journal&, bool rotated);
-  bool More() const { return victim_.low || cursor_.rank || !cursor_.name.empty() || another_; }
-
- private:
-  Status Pick(Journal&, bool force, SegmentId active, uint64_t now_ms);
-  bool Growing(SegmentId id, uint64_t end, uint64_t now_ms);
-  Status Move(const Config&, Tables&, DataLog&, std::string_view, uint64_t& scanned, uint64_t& copied);
-  SegmentId growing_{};          // Only the current writer can grow, never a sealed victim.
-  uint64_t high_water_ = 0;      // Committed end when the growing Blob was last considered.
-  uint64_t observed_ms_ = 0;     // An unchanged end can be reclaimed on an idle tick.
-  SegmentId victim_{};           // Closed Data Blob, owned exclusively by this shard.
-  uint64_t offset_ = 0;          // First unchecked reverse record.
-  std::vector<SegmentId> dead_;  // Drop a bounded group of fully dead segments per publication.
-  Position cursor_;              // Resume catalog scans without pinning the directory.
-  uint64_t observed_ = 0;        // Invalidation count at the beginning of this catalog pass.
-  bool clean_ = false;           // Last full pass observed no candidates. Discarded on recovery.
-  bool found_ = false;           // An earlier window of the current catalog pass found a candidate.
-  bool another_ = false;         // Several eligible victims in this window can share a checkpoint.
-  bool flush_ = false;           // No work left in this pass, drain any pending retirements.
-  uint64_t buffered_at_ = 0;     // Offset of immutable read-ahead in the current sealed victim.
-  std::string buffer_;           // At most one GC read. Reverse addresses are revalidated on every visit.
-  uint32_t retiring_ = 0;        // Catalog removal awaits a fenced checkpoint.
+// Owned by the shard FIFO. All fields are disposable hints. A restart can
+// resume at zero because every relocation checks its exact forward address.
+struct Scan {
+  Observation writer{};      // Last observed growth of the foreground writer.
+  Position cursor;           // Next catalog window, empty at the start of a pass.
+  uint64_t observed = 0;     // Invalidation epoch at the start of this pass.
+  bool clean = false;        // Completed an empty pass in this epoch.
+  bool found = false;        // Any candidate or deferred writer in this pass.
+  bool another = false;      // Several eligible victims can share a checkpoint.
+  SegmentId victim{};        // One sealed Data Blob selected for relocation.
+  uint64_t offset = 0;       // Next reverse record to inspect.
+  uint64_t buffered_at = 0;  // Source offset of immutable read-ahead.
+  std::string buffer;        // At most one bounded window from this victim.
+  bool More() const { return victim.low || cursor.rank || !cursor.name.empty() || another; }
 };
-}  // namespace neofs
+struct Retirements {
+  uint64_t blobs = 0;  // Count of dropped catalog rows covered by the same barrier.
+  uint64_t bytes = 0;  // Original logical lengths including obsolete records.
+};
+struct Progress {
+  Scan scan;            // Replaceable position and read cache.
+  Retirements staged;   // In the private edit, awaiting journal durability.
+  Retirements pending;  // Durable, awaiting a fenced checkpoint. Recovery sweeps from the new head.
+  bool flush = false;   // End of a pass or the last candidate in a window.
+};
+
+// Step borrows the owner's storage for a single turn. AfterCommit must also
+// run on ordinary rotations, which can publish pending retirements for free.
+Status Step(Progress&, const Config&, Journal&, DataLog&, bool force, uint64_t now_ms);
+Status AfterCommit(Progress&, Journal&, bool rotated);
+}  // namespace neofs::gc

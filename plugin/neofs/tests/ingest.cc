@@ -371,12 +371,16 @@ void PartialVictims() {
     run({Op::Maintain});
     if (i == 0) {
       CHECK(fs->Counters().data_gc_pending == 1);
+      CHECK(fs->Counters().data_gc_pending_bytes == packed * 2 && !fs->Counters().data_gc_retired_bytes);
       CHECK(disk.objects.contains(disk.data_ids.front()));
     }
   }
   auto st = fs->Counters();
   CHECK(st.data_gc_skipped == n * packed && st.data_gc_read_bytes == n * packed);
   CHECK(st.data_gc_retired == n && !st.data_gc_pending && st.collections == checkpoints + 1);
+  CHECK(!st.data_gc_pending_bytes && st.data_gc_retired_bytes == n * 2 * packed);
+  CHECK(st.data_gc_steps == n && !st.data_gc_errors && st.ObsoleteDataBytes() == 0);
+  CHECK(st.data_physical_bytes == st.data_storage_bytes && st.meta_physical_bytes == st.storage_bytes);
   for (unsigned i = 0; i < n; ++i) CHECK(!disk.objects.contains(disk.data_ids[i]));
   run({Op::Maintain});
   auto scans = fs->Counters().data_gc_catalog_scans;

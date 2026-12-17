@@ -15,6 +15,8 @@ class BlobBackend final : public LeasedBackend {
   ~BlobBackend() override;
   Status Acquire(uint64_t owner) override;
   bool Live() const override;
+  uint64_t PhysicalBytes(uint64_t length) const override;
+  SweepStats Sweeps() const override { return sweeps_; }
   Status Previous(std::unique_ptr<Segment>& out) override;
   Status Open(SegmentId id, std::unique_ptr<Segment>& out) override;
   Status Create(std::unique_ptr<Segment>& out) override { return Allocate(false, out); }
@@ -26,6 +28,7 @@ class BlobBackend final : public LeasedBackend {
   void Heartbeat();
   void Sweep(const std::set<SegmentId>& retained);
   const kytestore::Sdk& sdk_;         // Outlives all segment handles and heartbeats.
+  SweepStats sweeps_;                 // Accessed only on the owner FIFO after a head switch.
   Config config_;                     // Namespace, partition, segment geometry and lease duration.
   std::string resource_;              // MS lease resource scoped by business namespace.
   std::string prefix_;                // Reserved segment names for this shard.

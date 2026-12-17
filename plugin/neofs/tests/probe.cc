@@ -29,7 +29,7 @@ static void Observe(const Options& options, const client::InodeClient& sdk) {
       OK(inspect.ListBlobs(name + ".segment.", "", 128, page, options.namespace_id));
       if (page.has_more || page.entries.size() != stats.segments + stats.data_segments) return false;
       bool present = false;
-      uint64_t used = 0;
+      uint64_t used = 0, meta_physical = 0, data_physical = 0;
       for (const auto& item : page.entries) {
         kytestore::BlobStat part;
         const auto status = inspect.StatBlob(item.id, part);
@@ -37,13 +37,17 @@ static void Observe(const Options& options, const client::InodeClient& sdk) {
         OK(status);
         CHECK(part.replica_count == 3);
         used += part.used_size_bytes;
+        kytestore::NamespaceUsage usage{};
+        OK(kytestore::Sdk::EstimateBlobUsage(part, usage));
+        (item.name.ends_with(".data") ? data_physical : meta_physical) += usage.physical_bytes;
         if (item.id.low == grant.head.low && item.id.high == grant.head.high) {
           stat = part;
           present = true;
         }
       }
-      return present && stat.used_size_bytes == stats.tail_bytes &&
-             used == stats.storage_bytes + stats.data_storage_bytes &&
+      return present && stat.used_size_bytes == stats.tail_bytes && used == stats.ReachableUsage().logical_bytes &&
+             stats.meta_physical_bytes == meta_physical && stats.data_physical_bytes == data_physical &&
+             stats.ReachableUsage().physical_bytes == meta_physical + data_physical &&
              stats.data_live_bytes <= stats.data_storage_bytes;
     };
     CHECK(CheckStableStorage(stats, sample, inventory));
@@ -942,7 +946,7 @@ static void Exercise(const Options& options, std::string_view mode) {
   CHECK(a.GetFilesystemInfo(info).code == KYTESTORE_CLOSED);
   OK(a.Open(discover));
   OK(a.GetFilesystemInfo(info));
-  CHECK(info.shard_count == options.shard_count && info.version == 5 && info.filesystem_id);
+  CHECK(info.shard_count == options.shard_count && info.version == 6 && info.filesystem_id);
   if (mode.starts_with("fixed-")) return FixedWidth(options, a, mode);
   if (mode == "multi") {
     discover.shard_count = options.shard_count + 1;

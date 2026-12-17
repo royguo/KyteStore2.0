@@ -43,12 +43,12 @@ class InodeClient::Impl : public ReadTransport {
     return Error(KYTESTORE_BUSY);
   }
 
-  Status MoveName(const Request& r) const {
+  Status EditName(const Request& r) const {
     if (!ValidDirectory(r.parent, options.shard_count) || !ValidName(r.name) ||
-        (IsRename(r.op) && (!ValidDirectory(r.destination, options.shard_count) || !ValidName(r.data))))
+        (HasTargetName(r.op) && (!ValidDirectory(r.destination, options.shard_count) || !ValidName(r.data))))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     Reply out;
-    return Send(0, Op::Move, false, EncodeRequest({Op::Move, kRoot, "", 0, EncodeRequest(r)}), out);
+    return Send(0, Op::Coordinate, false, EncodeRequest({Op::Coordinate, kRoot, "", 0, EncodeRequest(r)}), out);
   }
   size_t RpcItems(Op op) const {
     if (op == Op::Lookup) return resources.client.max_lookups_per_rpc;
@@ -56,7 +56,7 @@ class InodeClient::Impl : public ReadTransport {
     return kMaxBatch;
   }
   Status Resolve(uint16_t shard, const Request& req, Reply& result) const {
-    // Only a moved regular file requires another owner. A listing may have
+    // Moved files and hard links can refer to a foreign inode. A listing may have
     // many foreign files, so gather by inode home and preserve caller slots.
     std::map<uint16_t, std::vector<size_t>> remote;
     bool batch = !req.batch.empty();
@@ -89,6 +89,7 @@ class InodeClient::Impl : public ReadTransport {
             auto j = chunk[i];
             if (!x.status.ok()) return x.status;
             entry(j).size = x.entry.size;
+            entry(j).nlink = x.entry.nlink;
           }
         }
       } else
@@ -123,13 +124,13 @@ class InodeClient::Impl : public ReadTransport {
     auto s = Validate(req, shard, options.shard_count);
     if (s.ok()) s = Send(shard, req.op, !req.batch.empty(), EncodeRequest(req), result);
     if (req.direct) return s;
-    const bool move = IsRename(req.op) || req.op == Op::Unlink || req.op == Op::Rmdir;
-    if (!s.ok()) return s.code == KYTESTORE_UNSUPPORTED && move && req.batch.empty() ? MoveName(req) : s;
+    const bool move = HasTargetName(req.op) || req.op == Op::Unlink || req.op == Op::Rmdir;
+    if (!s.ok()) return s.code == KYTESTORE_UNSUPPORTED && move && req.batch.empty() ? EditName(req) : s;
     if (move && result.results.size() == req.batch.size()) {
       for (size_t i = 0; i < result.results.size(); i++) {
         auto& x = result.results[i];
         if (x.status.code == KYTESTORE_UNSUPPORTED)
-          x.status = MoveName({req.op, req.parent, req.batch[i].name, req.destination, req.batch[i].data});
+          x.status = EditName({req.op, req.parent, req.batch[i].name, req.destination, req.batch[i].data});
       }
     }
     if (req.op == Op::Create || req.op == Op::Mkdir || req.op == Op::MkdirStriped) return {};
@@ -215,7 +216,7 @@ class InodeClient::Impl : public ReadTransport {
           reply.more || !reply.data.empty() || !reply.results.empty())
         return Error(KYTESTORE_PROTOCOL_ERROR);
       // A file may have been renamed, replaced or unlinked since open.
-      *stat = {"", h.inode, false, reply.entries.front().size};
+      *stat = {"", h.inode, false, reply.entries.front().size, reply.entries.front().nlink};
     }
     if (s.ok() && data) *data = std::move(reply.data);
     return s;
@@ -364,7 +365,7 @@ class InodeClient::Impl : public ReadTransport {
   };
   Status Component(const ComponentArgs& args, Entry* entry = nullptr, std::string* data = nullptr) const {
     const auto& [op, parent, name, dest, input, width, length] = args;
-    if (!ValidName(name) || (IsRename(op) && !ValidName(input))) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (!ValidName(name) || (HasTargetName(op) && !ValidName(input))) return Error(KYTESTORE_INVALID_ARGUMENT);
     auto ticket = admission.Try(kCallBytes);
     if (!ticket) return Reject();
     Request r{op, parent, std::string(name), dest};
@@ -641,6 +642,9 @@ Status InodeClient::Unlink(Inode parent, std::string_view name) const {
 }
 Status InodeClient::Rmdir(Inode parent, std::string_view name) const {
   return impl_ ? impl_->Component({Op::Rmdir, parent, name}) : Error(KYTESTORE_CLOSED);
+}
+Status InodeClient::Link(Inode parent, std::string_view name, Inode dest, std::string_view target) const {
+  return impl_ ? impl_->Component({Op::Link, parent, name, dest, target}) : Error(KYTESTORE_CLOSED);
 }
 Status InodeClient::Rename(Inode parent, std::string_view name, Inode dest, std::string_view target,
                            RenameMode mode) const {

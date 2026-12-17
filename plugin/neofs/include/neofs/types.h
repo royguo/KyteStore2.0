@@ -153,6 +153,7 @@ struct FileInfo {
   Inode inode = 0;         // Stable across moves, including cross-shard rename. Zero means unset.
   bool directory = false;  // True for directories, false for regular files.
   uint64_t size = 0;       // File length in bytes, zero for directories.
+  uint32_t nlink = 0;      // Regular-file names. Zero for directories and handles surviving the last unlink.
 };
 
 using Entry = FileInfo;  // A directory listing returns the same attributes as Stat.
@@ -212,10 +213,16 @@ struct Listing {
 };
 
 struct Stats {
+  // Per-owner committed catalogs. StatFS also counts the superblock and
+  // orphaned or retired Blobs whose names have not been swept yet.
+  FilesystemUsage ReachableUsage() const {
+    return {storage_bytes + data_storage_bytes, meta_physical_bytes + data_physical_bytes};
+  }
+  uint64_t ObsoleteDataBytes() const { return data_storage_bytes - data_live_bytes; }
   uint64_t pages = 0;                  // Live metadata pages across all index types.
   uint64_t tail_bytes = 0;             // Published bytes in the current segment, including obsolete versions.
   uint64_t live_bytes = 0;             // Live metadata, including inline contents and headers.
-  uint64_t page_reads = 0;             // Demand reads that missed the page cache, excluding GC and recovery.
+  uint64_t page_reads = 0;             // Page lookup misses, including inode checks during Data GC.
   uint64_t read_ranges = 0;            // Number of physical extents submitted across demand read calls.
   uint64_t gap_bytes = 0;              // Extra bytes read to join adjacent extents.
   uint64_t read_calls = 0;             // Demand Blob SDK PRead and MultiPRead groups, excluding retries.
@@ -258,7 +265,16 @@ struct Stats {
   uint64_t data_gc_retired = 0;        // Data Blobs removed from the reachable set.
   uint64_t sparse_segments = 0;        // Additional low-utilization segments evacuated on confirmed head switches.
   uint64_t reclaimed_bytes = 0;        // Net decrease in reachable segment bytes during head switches.
-  uint64_t appended_bytes = 0;         // Cumulative normal foreground stripes, including frame envelopes.
+  uint64_t meta_physical_bytes = 0;    // Estimated bytes in reachable Meta Blobs after page rounding and replication.
+  uint64_t data_physical_bytes = 0;    // Estimated bytes in reachable Data Blobs after page rounding and replication.
+  uint64_t data_gc_pending_bytes = 0;  // Logical lengths dropped from the catalog, waiting for a fenced checkpoint.
+  uint64_t data_gc_retired_bytes = 0;  // Logical lengths retired at confirmed checkpoints before copy costs.
+  uint64_t data_gc_steps = 0;          // Data cleaner turns including empty checks since recovery.
+  uint64_t data_gc_errors = 0;         // Failed data cleaner turns since recovery.
+  uint64_t data_gc_us = 0;  // Time spent on data scan and staging in microseconds, excluding the durability barrier.
+  uint64_t gc_sweep_unlinks = 0;  // Segment names removed after publication, including old heads.
+  uint64_t gc_sweep_errors = 0;   // List or unlink failures during best-effort cleanup since backend startup.
+  uint64_t appended_bytes = 0;    // Cumulative normal foreground stripes, including frame envelopes.
 };
 
 }  // namespace neofs

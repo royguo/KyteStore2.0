@@ -242,7 +242,6 @@ class Test {
       total.pages += s.pages;
       total.segments += s.segments;
       total.live_bytes += s.live_bytes;
-      total.storage_bytes += s.storage_bytes;
       bench::AddData(total, s);
       total.syncs += s.syncs;
       total.append_us += s.append_us;

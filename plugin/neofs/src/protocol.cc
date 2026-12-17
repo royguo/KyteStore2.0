@@ -6,13 +6,13 @@
 #include "resources.h"
 
 namespace neofs {
-static constexpr uint32_t kWire = 0x144f454e;  // NEO, version 20.
+static constexpr uint32_t kWire = 0x174f454e;  // NEO, version 23 includes the inode link count.
 // Only the direct range request changes. Ordinary requests and the ordered
 // range reply keep their existing layout. Never infer a lease from key length.
-static constexpr uint32_t kHandleRangeWire = 0x154f454e;  // NEO, version 21.
+static constexpr uint32_t kHandleRangeWire = 0x184f454e;  // NEO, version 24.
 // A single lease and one status cover all offsets. An older owner cannot
 // mistake this frame for a positioned write with an empty payload.
-static constexpr uint32_t kHandleWriteWire = 0x164f454e;  // NEO, version 22.
+static constexpr uint32_t kHandleWriteWire = 0x194f454e;  // NEO, version 25.
 bool ValidName(std::string_view name) {
   return !name.empty() && name.size() <= kNameLimit && name != "." && name != ".." && name.find('/') == name.npos &&
          name.find('\0') == name.npos;
@@ -36,8 +36,8 @@ Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t o
   if (!ValidDirectory(destination, shards) || !ValidName(target)) return Error(KYTESTORE_INVALID_ARGUMENT);
   const auto to = Route(destination, target, shards);
   if (to == owner) return {};
-  return {KYTESTORE_UNSUPPORTED,
-          "NeoFS cannot rename across shards " + std::to_string(owner) + " and " + std::to_string(to)};
+  return {KYTESTORE_UNSUPPORTED, "NeoFS namespace edit requires coordination between shards " + std::to_string(owner) +
+                                     " and " + std::to_string(to)};
 }
 std::string EncodeHandle(OpenToken handle) {
   Encoder e;
@@ -172,7 +172,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (r.op > Op::Replace) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.stripe_count && (r.op != Op::MkdirStriped || r.stripe_count < 2 || r.stripe_count > count))
     return Error(KYTESTORE_INVALID_ARGUMENT);
-  if (!ValidDirectory(r.parent, count) || (r.op != Op::List && r.limit) || (!IsRename(r.op) && r.destination))
+  if (!ValidDirectory(r.parent, count) || (r.op != Op::List && r.limit) || (!HasTargetName(r.op) && r.destination))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (!r.batch.empty()) {
     if (r.batch.size() > BatchLimit(r.op) || !r.name.empty() || !r.data.empty() ||
@@ -210,7 +210,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   } else if (!ValidName(r.name))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (Route(r.parent, r.name, count) != shard) return Error(KYTESTORE_INVALID_ARGUMENT);
-  if (IsRename(r.op)) return ValidateMoveTarget(r.destination, r.data, shard, count);
+  if (HasTargetName(r.op)) return ValidateMoveTarget(r.destination, r.data, shard, count);
   if (r.op != Op::Write && r.op != Op::Create && !r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
   return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
 }
@@ -313,8 +313,8 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
   Encoder e;
   // Reserve the exact frame once. Growing a string geometrically copies
   // already packed file contents again for each reallocation.
-  size_t bytes = 19 + r.data.size() + 25 * r.results.size();
-  for (const auto& entry : r.entries) bytes += 21 + entry.name.size();
+  size_t bytes = 19 + r.data.size() + kResultHeaderBytes * r.results.size();
+  for (const auto& entry : r.entries) bytes += 25 + entry.name.size();
   for (const auto& row : r.results) bytes += row.data.size();
   e.bytes.reserve(bytes);
   e.U32(kWire);
@@ -326,6 +326,7 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
     e.U64(x.inode);
     e.U8(x.directory);
     e.U64(x.size);
+    e.U32(x.nlink);
   }
   e.String(r.data);
   e.U16(r.results.size());
@@ -334,6 +335,7 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
     e.U64(result.entry.inode);
     e.U8(result.entry.directory);
     e.U64(result.entry.size);
+    e.U32(result.entry.nlink);
     e.String(result.data);
   }
   return std::move(e.bytes);
@@ -351,9 +353,10 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
     auto inode = d.U64();
     auto dir = d.U8();
     auto size = d.U64();
-    if (!ValidName(name) || inode <= kRoot || dir > 1 || size > INT64_MAX || (dir && size))
+    auto nlink = d.U32();
+    if (!ValidName(name) || inode <= kRoot || dir > 1 || size > INT64_MAX || (dir && (size || nlink)))
       return Error(KYTESTORE_PROTOCOL_ERROR);
-    r.entries.push_back({std::string(name), inode, dir != 0, size});
+    r.entries.push_back({std::string(name), inode, dir != 0, size, nlink});
   }
   r.data = d.String(kMaxRangeBytes);
   auto count = d.U16();
@@ -367,14 +370,15 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
     auto id = d.U64();
     auto dir = d.U8();
     auto size = d.U64();
+    auto nlink = d.U32();
     if (std::string_view(kytestore_status_label(code)) == "unknown_status" || (code && id) || id == kRoot || dir > 1 ||
-        size > INT64_MAX || (dir && size) || (!id && (dir || size)))
+        size > INT64_MAX || (dir && (size || nlink)) || (!id && (dir || size || nlink)))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     auto contents = d.String(ranges ? kMaxRangeBytes : kMaxFileBytes);
     if (!contents.empty() && (!id || dir || (ranges ? size < contents.size() : size != contents.size())))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     if (ranges && (returned += contents.size()) > kRangeReplyBytes) return Error(KYTESTORE_PROTOCOL_ERROR);
-    r.results.push_back({code ? Error(code) : Status{}, {{}, id, dir != 0, size}, std::string(contents)});
+    r.results.push_back({code ? Error(code) : Status{}, {{}, id, dir != 0, size, nlink}, std::string(contents)});
   }
   if (!d.Done() || (status && (n || !r.data.empty())) ||
       std::string_view(kytestore_status_label(status)) == "unknown_status")
@@ -430,6 +434,15 @@ std::string EncodeStats(const Stats& s) {
   e.U64(s.data_gc_skipped);
   e.U64(s.data_gc_pending);
   e.U64(s.data_gc_catalog_scans);
+  e.U64(s.meta_physical_bytes);
+  e.U64(s.data_physical_bytes);
+  e.U64(s.data_gc_pending_bytes);
+  e.U64(s.data_gc_retired_bytes);
+  e.U64(s.data_gc_steps);
+  e.U64(s.data_gc_errors);
+  e.U64(s.data_gc_us);
+  e.U64(s.gc_sweep_unlinks);
+  e.U64(s.gc_sweep_errors);
 
   return std::move(e.bytes);
 }
@@ -482,8 +495,17 @@ bool DecodeStats(std::string_view bytes, Stats& s) {
   s.data_gc_skipped = d.U64();
   s.data_gc_pending = d.U64();
   s.data_gc_catalog_scans = d.U64();
+  s.meta_physical_bytes = d.U64();
+  s.data_physical_bytes = d.U64();
+  s.data_gc_pending_bytes = d.U64();
+  s.data_gc_retired_bytes = d.U64();
+  s.data_gc_steps = d.U64();
+  s.data_gc_errors = d.U64();
+  s.data_gc_us = d.U64();
+  s.gc_sweep_unlinks = d.U64();
+  s.gc_sweep_errors = d.U64();
 
-  return d.Done();
+  return d.Done() && s.data_live_bytes <= s.data_storage_bytes;
 }
 kytestore::PeerOptions PeerConfig(const Options& o, bool client, const Resources& resources) {
   kytestore::PeerOptions p{};

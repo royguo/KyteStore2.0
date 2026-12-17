@@ -1,11 +1,11 @@
 #include "storage/blob.h"
 
-#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <optional>
 
 #include "format/superblock.h"
+#include "gc/sweep.h"
 #include "protocol.h"
 #include "storage/append.h"
 #include "storage/publication.h"
@@ -242,6 +242,17 @@ Status BlobBackend::Open(SegmentId id, std::unique_ptr<Segment>& out) {
   out = std::make_unique<BlobSegment>(sdk_, blob, st.used_size_bytes);
   return {};
 }
+uint64_t BlobBackend::PhysicalBytes(uint64_t length) const {
+  // The public estimator is local arithmetic. Round each Blob separately,
+  // just as the namespace catalog does, without any Stat or list RPC.
+  kytestore::BlobStat layout;
+  layout.capacity_bytes = config_.capacity;
+  layout.used_size_bytes = length;
+  layout.replica_type = kytestore::ReplicaType::Replica;
+  layout.replica_count = kReplicas;
+  kytestore::NamespaceUsage usage{};
+  return kytestore::Sdk::EstimateBlobUsage(layout, usage).ok() ? usage.physical_bytes : 0;
+}
 Status BlobBackend::Allocate(bool data, std::unique_ptr<Segment>& out) {
   if (!Live()) return Error(KYTESTORE_UNAVAILABLE);
   auto name = prefix_ + std::to_string(grant_.fence) + "." + std::to_string(++serial_);
@@ -260,36 +271,33 @@ Status BlobBackend::Allocate(bool data, std::unique_ptr<Segment>& out) {
                  config_.shard, grant_.fence, serial_, s.code, s.cause_code);
   return s;
 }
-static bool ParseNumber(std::string_view s, uint64_t& n) {
-  if (s.empty()) return false;
-  auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
-  return ec == std::errc{} && end == s.data() + s.size() && n;
-}
 void BlobBackend::Sweep(const std::set<SegmentId>& retained) {
   // Only a confirmed publication can retire older fences. A timed-out publish may have become the live head.
+  const gc::Sweep plan{prefix_, {head_.high, head_.low}, grant_.fence, serial_, retained};
+  const auto previous = sweeps_.errors;
   std::string after;
   while (Live()) {
     kytestore::BlobListPage page;
     auto s = sdk_.ListBlobs(prefix_, after, 128, page, config_.options.namespace_id);
     if (!s.ok()) {
-      std::fprintf(stderr, "NeoFS cleanup list failed status=%d\n", s.code);
+      ++sweeps_.errors;
+      std::fprintf(stderr, "NeoFS gc_sweep namespace=%u shard=%u op=list status=%d\n", config_.options.namespace_id,
+                   config_.shard, s.code);
       return;
     }
     for (const auto& entry : page.entries) {
       if (!Live() || !entry.name.starts_with(prefix_)) return;
-      if (entry.id.low == head_.low && entry.id.high == head_.high) continue;
-      if (retained.contains({entry.id.high, entry.id.low})) continue;
-      auto suffix = std::string_view(entry.name).substr(prefix_.size());
-      if (suffix.ends_with(".data")) suffix.remove_suffix(5);
-      auto dot = suffix.find('.');
-      uint64_t fence = 0, serial = 0;
-      if (dot == suffix.npos || !ParseNumber(suffix.substr(0, dot), fence) ||
-          !ParseNumber(suffix.substr(dot + 1), serial))
-        continue;
-      if (fence > grant_.fence || (fence == grant_.fence && serial >= serial_)) continue;
+      if (!plan.CanUnlink({entry.id.high, entry.id.low}, entry.name)) continue;
       auto removed = sdk_.UnlinkBlob(entry.id, entry.name);
-      if (!removed.ok())
-        std::fprintf(stderr, "NeoFS cleanup failed name=%s status=%d\n", entry.name.c_str(), removed.code);
+      if (removed.ok()) {
+        ++sweeps_.unlinks;
+      } else {
+        ++sweeps_.errors;
+        // Bound failure reporting to the first unlink error per sweep.
+        if (sweeps_.errors != previous + 1) continue;
+        std::fprintf(stderr, "NeoFS gc_sweep namespace=%u shard=%u op=unlink blob=%lu status=%d\n",
+                     config_.options.namespace_id, config_.shard, entry.id.low, removed.code);
+      }
     }
     if (!page.has_more || page.entries.empty()) return;
     after = page.entries.back().name;

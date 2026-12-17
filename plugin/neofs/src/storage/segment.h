@@ -72,6 +72,13 @@ class Segment {
 class Backend {
  public:
   virtual ~Backend() = default;
+  // A pure layout calculation. In-memory test segments occupy their exact length.
+  virtual uint64_t PhysicalBytes(uint64_t length) const { return length; }
+  struct SweepStats {
+    uint64_t unlinks = 0;  // Confirmed segment name removals by this backend.
+    uint64_t errors = 0;   // Failed list or unlink operations by this backend.
+  };
+  virtual SweepStats Sweeps() const { return {}; }
   virtual Status Previous(std::unique_ptr<Segment>& out) = 0;
   virtual Status Open(SegmentId id, std::unique_ptr<Segment>& out) = 0;
   virtual Status Create(std::unique_ptr<Segment>& out) = 0;

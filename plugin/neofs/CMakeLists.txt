@@ -31,7 +31,7 @@ endif()
 add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/index/delta.cc src/index/directory.cc
   src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
   src/index/write_ranges.cc
-  src/index/move.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
+  src/index/link.cc src/index/namespace_edit.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/content.cc
   src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)
 target_include_directories(neofs_metadata PUBLIC src)
@@ -68,6 +68,18 @@ if(BUILD_TESTING)
   set_tests_properties(neofs_components_ut PROPERTIES TIMEOUT 60)
   add_library(neofs_raw_index STATIC tests/raw_index.cc)
   target_link_libraries(neofs_raw_index PUBLIC neofs_metadata)
+  # Exercise the decision layer without a storage engine or SDK runtime.
+  add_executable(neofs_gc_policy_ut tests/gc_policy.cc)
+  target_compile_features(neofs_gc_policy_ut PRIVATE cxx_std_20)
+  target_include_directories(neofs_gc_policy_ut PRIVATE src include "$<TARGET_PROPERTY:KyteStore::sdk,INTERFACE_INCLUDE_DIRECTORIES>")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(neofs_gc_policy_ut PRIVATE "-stdlib=${stdlib}")
+    target_link_options(neofs_gc_policy_ut PRIVATE "-stdlib=${stdlib}")
+  endif()
+  add_test(NAME neofs_gc_policy_ut COMMAND neofs_gc_policy_ut)
+  add_executable(neofs_hardlink_ut tests/hardlink.cc)
+  target_link_libraries(neofs_hardlink_ut PRIVATE neofs_metadata)
+  add_test(NAME neofs_hardlink_ut COMMAND neofs_hardlink_ut)
   add_executable(neofs_filesystem_ut tests/filesystem.cc)
   target_link_libraries(neofs_filesystem_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_filesystem_ut COMMAND neofs_filesystem_ut)
@@ -123,7 +135,7 @@ if(BUILD_TESTING)
   set_tests_properties(neofs_format_contract_ut PROPERTIES TIMEOUT 30)
   add_executable(neofs_blob_contract_ut tests/blob_contract.cc src/storage/blob.cc)
   target_link_libraries(neofs_blob_contract_ut PRIVATE neofs_metadata)
-  foreach(call change_lease create stat open close close_async handle_release append_with_timeout sync_meta sync_meta_async)
+  foreach(call change_lease create stat list_in_namespace unlink open close close_async handle_release append_with_timeout sync_meta sync_meta_async)
     target_link_options(neofs_blob_contract_ut PRIVATE "LINKER:--wrap=kytestore_blob_${call}")
   endforeach()
   add_test(NAME neofs_blob_contract_ut COMMAND neofs_blob_contract_ut)

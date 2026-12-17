@@ -77,6 +77,26 @@ def check_quiet(before, after, offline):
                 raise RuntimeError(f"{key} changed after expiry and before replacement")
 
 
+def check_gc_sample(line, shard):
+    """Reconcile the per-shard gauges in a single owner sample. No cross-shard snapshot is required."""
+    try:
+        fields = line.split()
+        if fields[:2] != ["NeoFS", "gc"]:
+            raise ValueError
+        data = {key: int(value) for key, value in (pair.split("=") for pair in fields[2:])}
+        if len(data) != len(fields) - 2 or min(data.values()) < 0:
+            raise ValueError
+        if (data["namespace"] != 1 or data["shard"] != shard or
+                data["reachable_logical_bytes"] != data["meta_bytes"] + data["data_bytes"] or
+                data["estimated_physical_bytes"] != data["meta_physical_bytes"] + data["data_physical_bytes"] or
+                data["data_live_bytes"] + data["data_obsolete_bytes"] != data["data_bytes"] or
+                data["data_physical_bytes"] < 3 * data["data_bytes"] or
+                data["meta_physical_bytes"] < 3 * data["meta_bytes"]):
+            raise ValueError
+    except (KeyError, ValueError) as error:
+        raise RuntimeError(f"inconsistent GC space sample for shard {shard}") from error
+
+
 def check_verified(row, mixed, rate, require_changes):
     if row["confirmed"] != row["writes0"] + row["writes1"]:
         raise RuntimeError("inconsistent mutation counters")

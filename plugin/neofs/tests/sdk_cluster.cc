@@ -3,6 +3,7 @@
 #include <barrier>
 
 #include "check.h"
+#include "link_audit.h"
 
 namespace neofs::test {
 static std::string Placed(Sdk& sdk, DirectoryRef parent, std::string prefix, uint16_t owner) {
@@ -12,6 +13,73 @@ static std::string Placed(Sdk& sdk, DirectoryRef parent, std::string prefix, uin
     OK(sdk.ShardFor(parent, name, shard));
     if (shard == owner) return name;
   }
+}
+
+static void HardLinks(Sdk& a, Sdk& b) {
+  DirectoryHandle root;
+  OK(a.OpenDir("/", root));
+  auto src = Placed(a, root, "link-src", 1);
+  auto dst = Placed(a, root, "link-dst", 2);
+  auto third = Placed(a, root, "link-3", 3);
+  auto fourth = Placed(a, root, "link-4", 2);
+  FileInfo original, info;
+  OK(a.CreateFile(root, src, original, "training"));
+  CHECK(original.nlink == 1);
+  CHECK(b.Link("/" + src, "/bad//name").code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(b.Link(root, src, DirectoryHandle{}, dst).code == KYTESTORE_INVALID_ARGUMENT);
+  OK(b.Link("/" + src, "/" + dst));
+  CHECK(a.Link(root, src, root, dst).code == KYTESTORE_ALREADY_EXISTS);
+  // Three distinct owners and then two local names with a remote inode.
+  OK(a.Link(root, dst, root, third));
+  OK(b.Link(root, dst, root, fourth));
+  OK(a.Rename(root, dst, root, third, RenameMode::kReplace));
+  std::vector<StatResult> rows;
+  OK(b.StatMany(root, {src, dst, third, fourth, dst}, rows));
+  CHECK(rows.size() == 5);
+  for (auto& row : rows) {
+    OK(row.status);
+    CHECK(row.entry.inode == original.inode && row.entry.nlink == 4 && row.entry.size == 8);
+  }
+  Listing page;
+  OK(a.ListShard(root, 2, "", 128, page));
+  unsigned aliases = 0;
+  for (auto& e : page.entries) {
+    if (e.inode != original.inode) continue;
+    CHECK(e.nlink == 4);
+    ++aliases;
+  }
+  CHECK(aliases == 2);
+  CheckLinkCounts(b);
+  FileHandle handle;
+  OK(a.OpenFile(root, third, handle));
+  OK(b.WriteFile(root, fourth, "shared"));
+  CHECK(a.ReadFileAsync("/" + src).get().data == "shared");
+  OK(a.Unlink(root, src));
+  OK(a.Unlink(root, dst));
+  OK(a.Unlink(root, fourth));
+  OK(b.Stat(root, third, info));
+  CHECK(info.nlink == 1 && info.inode == original.inode);
+  OK(b.Unlink(root, third));
+  OK(a.FStat(handle, info));
+  CHECK(!info.nlink && info.inode == original.inode);
+  CHECK(a.PReadAsync(handle, 0, 6).get().data == "shared");
+  OK(a.CloseFile(handle));
+  // An exclusive target can have only one winner even on concurrent clients.
+  OK(a.CreateFile(root, src, original, "one"));
+  auto local = Placed(a, root, "link-local", 1);
+  std::barrier start(2);
+  auto other = std::async(std::launch::async, [&] {
+    start.arrive_and_wait();
+    return b.Link(root, src, root, local);
+  });
+  start.arrive_and_wait();
+  auto left = a.Link(root, src, root, local);
+  auto right = other.get();
+  CHECK(left.ok() != right.ok() && (left.ok() ? right : left).code == KYTESTORE_ALREADY_EXISTS);
+  OK(b.Stat(root, local, info));
+  CHECK(info.nlink == 2);
+  OK(a.Unlink(root, src));
+  OK(b.Unlink(root, local));
 }
 
 static void AsyncPaths(Sdk& sdk, DirectoryHandle images) {
@@ -761,6 +829,7 @@ int main(int argc, char** argv) {
     {
       neofs::Sdk b;
       OK(b.Open(options));
+      neofs::test::HardLinks(a, b);
       neofs::test::Paths(a, b);
       neofs::test::Positions(a, b);
       neofs::test::DirectoryOperations(a, b);
@@ -777,4 +846,5 @@ int main(int argc, char** argv) {
     OK(a.Unlink("/drain-read"));
   }
   neofs::test::Foreign(a, mode, home);
+  if (mode == "recovered") neofs::test::CheckLinkCounts(a);
 }

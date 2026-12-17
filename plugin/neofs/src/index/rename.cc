@@ -26,12 +26,14 @@ Status FileSystem::LocalMove(const Request& r, Tables& t, bool defer) {
   if (dest) {
     if (r.op != Op::Replace) return Error(KYTESTORE_ALREADY_EXISTS);
     if (dest->directory != moved.directory) return Error(KYTESTORE_INVALID_ARGUMENT);
+    // POSIX replace between aliases succeeds without removing either name.
+    if (!moved.directory && moved.inode == dest->inode) return {};
     if (!Local(dest->inode) || IsStriped(dest->inode)) return Error(KYTESTORE_UNSUPPORTED);
     removed = dest->inode;
     if (moved.directory) {
       if (!Empty(removed)) return Error(KYTESTORE_BUSY);
     } else {
-      s = DeleteFile(t, removed);
+      s = DropLink(t, removed);
       if (!s.ok()) return s;
     }
   }

@@ -7,6 +7,16 @@ namespace neofs::bench {
 // Keep metadata and payload IO separate. Counters are phase differences,
 // while gauges describe the reachable set at the end of the phase.
 inline void AddData(Stats& total, const Stats& s) {
+  total.storage_bytes += s.storage_bytes;
+  total.meta_physical_bytes += s.meta_physical_bytes;
+  total.data_physical_bytes += s.data_physical_bytes;
+  total.data_gc_pending_bytes += s.data_gc_pending_bytes;
+  total.data_gc_retired_bytes += s.data_gc_retired_bytes;
+  total.data_gc_steps += s.data_gc_steps;
+  total.data_gc_errors += s.data_gc_errors;
+  total.data_gc_us += s.data_gc_us;
+  total.gc_sweep_unlinks += s.gc_sweep_unlinks;
+  total.gc_sweep_errors += s.gc_sweep_errors;
   total.pending_unlinks += s.pending_unlinks;
   total.data_gc_read_bytes += s.data_gc_read_bytes;
   total.data_gc_skipped += s.data_gc_skipped;
@@ -30,6 +40,18 @@ inline std::string DataFields(const Stats& after, const Stats& before) {
     out += "\":";
     out += std::to_string(value);
   };
+  field("meta_physical_bytes", after.meta_physical_bytes);
+  field("data_physical_bytes", after.data_physical_bytes);
+  field("data_gc_pending_bytes", after.data_gc_pending_bytes);
+  field("data_gc_retired_bytes", after.data_gc_retired_bytes - before.data_gc_retired_bytes);
+  field("data_gc_steps", after.data_gc_steps - before.data_gc_steps);
+  field("data_gc_errors", after.data_gc_errors - before.data_gc_errors);
+  field("data_gc_us", after.data_gc_us - before.data_gc_us);
+  field("gc_sweep_unlinks", after.gc_sweep_unlinks - before.gc_sweep_unlinks);
+  field("gc_sweep_errors", after.gc_sweep_errors - before.gc_sweep_errors);
+  field("data_obsolete_bytes", after.ObsoleteDataBytes());
+  field("reachable_logical_bytes", after.ReachableUsage().logical_bytes);
+  field("reachable_physical_bytes", after.ReachableUsage().physical_bytes);
   field("data_segments", after.data_segments);
   field("data_storage_bytes", after.data_storage_bytes);
   field("data_live_bytes", after.data_live_bytes);

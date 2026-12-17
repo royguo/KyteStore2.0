@@ -74,8 +74,8 @@ Status Tables::Set(Inode table, Position key, std::optional<Record> record) {
     auto before = leaf->rows.find(key);
     if (table == kRetiredFiles)
       usage_.retired += int(record.has_value()) - int(before != leaf->rows.end());
-    else if ((before != leaf->rows.end() && !usage_.Account(before->second, -1)) ||
-             (record && !usage_.Account(*record, 1)))
+    else if ((before != leaf->rows.end() && !usage_.Account(before->second, -1, journal_)) ||
+             (record && !usage_.Account(*record, 1, journal_)))
       return Error(KYTESTORE_CORRUPTION);
   }
   if (record)

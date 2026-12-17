@@ -3,7 +3,7 @@
 
 #include "gc/cleaner.h"
 #include "index/directory.h"
-#include "index/move.h"
+#include "index/namespace_edit.h"
 
 namespace neofs {
 // Directory is the underlying ordered name index. Only the filesystem layer
@@ -30,7 +30,10 @@ class FileSystem final : public Directory {
   Status EditDirectory(const Request&, Reply&);
   Status Rename(const Request&, Reply&);
   Status LocalMove(const Request&, Tables&, bool defer = false);
-  Status DeleteFile(Tables&, Inode, bool only_if_unlinked = false);
+  Status Link(const Request&);
+  Status AddLink(Tables&, Inode);
+  Status DropLink(Tables&, Inode);
+  Status TryRetire(Tables&, Inode, File&);
   Status ReapFile(bool& changed);
   Status Maintain(bool force, Reply& out);
   uint64_t Now() const;
@@ -43,12 +46,12 @@ class FileSystem final : public Directory {
   std::function<uint64_t()> clock_;  // Test clock in Unix milliseconds. Empty selects system time.
   Position expiration_cursor_;       // Next open-file leaf to visit. Recovery may safely reset it.
   Status Participate(const Request&, Reply&);
-  Status EditMove(const Move&, bool preview);
+  Status StageNamespaceEdit(const NamespaceEdit&, bool preview);
   enum class Lock : uint8_t { Released, Prepared, Applied };
   uint64_t serial_ = 0;         // Last participant transaction, including aborted ones.
   Lock lock_ = Lock::Released;  // Never expose a partly applied cross-owner move.
   unsigned release_turns_ = 0;  // Consecutive expiry and unlink edits since data GC last ran.
-  Cleaner cleaner_;             // Bounded maintenance on the owner FIFO.
+  gc::Progress gc_;             // Disposable scan hints and the commit boundary of this owner.
   DataLog data_;                // Immutable file ranges referenced by the metadata head.
 };
 }  // namespace neofs

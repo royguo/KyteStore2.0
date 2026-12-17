@@ -133,8 +133,8 @@ struct Pair {
       }));
     }
   }
-  void MoveName(Request edit, kytestore_status_t code = KYTESTORE_OK) {
-    Call(*owners[0], {Op::Move, kRoot, "", 0, EncodeRequest(edit)}, code);
+  void EditName(Request edit, kytestore_status_t code = KYTESTORE_OK) {
+    Call(*owners[0], {Op::Coordinate, kRoot, "", 0, EncodeRequest(edit)}, code);
   }
   // Read the same parent link used by the coordinator's distributed cycle check.
   Inode ParentOf(Inode id) {
@@ -152,6 +152,72 @@ struct Pair {
     return parent;
   }
 };
+static void InterruptedLinks() {
+  // Lose the response from either the count owner or the new-name owner.
+  for (bool reverse : {false, true}) {
+    for (auto phase : {Phase::Prepare, Phase::Apply, Phase::Release}) {
+      Pair p;
+      const auto& src = reverse ? p.b : p.a;
+      const auto& dst = reverse ? p.a : p.b;
+      const auto id = Call(*p.owners[reverse], {Op::Create, kRoot, src, 0, "data"}).entries.at(0).inode;
+      Request edit{Op::Link, kRoot, src, kRoot, dst};
+      auto stat = [&] { return Call(*p.owners[reverse], {Op::Lookup, kRoot, src}).entries.at(0); };
+      for (bool remove : {false, true}) {
+        if (remove) edit = {Op::Unlink, kRoot, dst};
+        p.fault = phase;
+        p.EditName(edit, phase == Phase::Prepare ? KYTESTORE_UNAVAILABLE : KYTESTORE_OUTCOME_UNKNOWN);
+        CHECK(p.offline);
+        p.Start();
+        for (int pass = 0; pass < 2; ++pass) OK(p.owners[0]->Maintain());
+        if (phase == Phase::Prepare) {
+          CHECK(stat().nlink == (remove ? 2u : 1u));
+          p.EditName(edit);
+        }
+        p.Start();
+        CHECK(stat().nlink == (remove ? 1u : 2u) && stat().inode == id);
+        p.EditName(edit, remove ? KYTESTORE_NOT_FOUND : KYTESTORE_ALREADY_EXISTS);
+        CHECK(stat().nlink == (remove ? 1u : 2u));
+        if (!remove) {
+          p.EditName({Op::Replace, kRoot, src, kRoot, dst});
+          CHECK(stat().nlink == 2);
+          CHECK(Call(*p.owners[!reverse], {Op::Lookup, kRoot, dst}).entries.at(0).inode == id);
+        } else {
+          Call(*p.owners[!reverse], {Op::Lookup, kRoot, dst}, KYTESTORE_NOT_FOUND);
+        }
+      }
+    }
+  }
+}
+
+static void LinkRaces() {
+  Pair p;
+  auto& owner = *p.owners[0];
+  const auto old = Call(owner, {Op::Create, kRoot, p.a, 0, "old"}).entries.at(0).inode;
+  Call(owner, {Op::Unlink, kRoot, p.a});
+  const auto fresh = Call(owner, {Op::Create, kRoot, p.a, 0, "new"}).entries.at(0).inode;
+  CHECK(old != fresh);
+  // A stale inspection must fail when Prepare sees the recreated name.
+  NamespaceEdit stale{1, Decision::Preparing, {Op::Link, kRoot, p.a, kRoot, p.b}, old};
+  std::string wire;
+  OK(owner.Handle(EncodeRequest(Command(Phase::Prepare, stale.Encode())), wire, true));
+  Reply reply;
+  CHECK(DecodeReply(wire, reply).code == KYTESTORE_CONFLICT);
+  auto stat = [&] { return Call(owner, {Op::Lookup, kRoot, p.a}).entries.at(0); };
+  CHECK(stat().nlink == 1 && stat().inode == fresh);
+  // Abort after the home has prepared an increment. No increment can leak.
+  Call(*p.owners[1], {Op::Create, kRoot, p.b, 0, "other"});
+  p.EditName(stale.edit, KYTESTORE_ALREADY_EXISTS);
+  CHECK(stat().nlink == 1);
+  CHECK(Call(*p.owners[1], {Op::Read, kRoot, p.b}).data == "other");
+  stale.source = fresh;
+  stale.target = old;
+  NamespaceEdit invalid;
+  CHECK(!invalid.Decode(stale.Encode(), 2));
+  stale.target = 0;
+  stale.directory = true;
+  CHECK(!invalid.Decode(stale.Encode(), 2));
+}
+
 static void InterruptedCrossMove() {
   for (auto phase : {Phase::Prepare, Phase::Apply, Phase::Release}) {
     Pair p;
@@ -162,7 +228,7 @@ static void InterruptedCrossMove() {
     auto internal = Command(Phase::LoadDecision);
     CHECK(p.owners[0]->Handle(EncodeRequest(internal), reply).code == KYTESTORE_INVALID_ARGUMENT);
     p.fault = phase;
-    p.MoveName({Op::Replace, kRoot, p.a, kRoot, p.b},
+    p.EditName({Op::Replace, kRoot, p.a, kRoot, p.b},
                phase == Phase::Prepare ? KYTESTORE_UNAVAILABLE : KYTESTORE_OUTCOME_UNKNOWN);
     CHECK(p.offline);
     p.Start();
@@ -172,7 +238,7 @@ static void InterruptedCrossMove() {
     if (phase == Phase::Prepare) {
       CHECK(Call(*p.owners[0], {Op::Read, kRoot, p.a}).data == data);
       CHECK(Call(*p.owners[1], {Op::Read, kRoot, p.b}).data == "old");
-      p.MoveName({Op::Replace, kRoot, p.a, kRoot, p.b});
+      p.EditName({Op::Replace, kRoot, p.a, kRoot, p.b});
     }
     p.Start();
     Call(*p.owners[0], {Op::Read, kRoot, p.a}, KYTESTORE_NOT_FOUND);
@@ -180,7 +246,7 @@ static void InterruptedCrossMove() {
     Request read{Op::Read, id, p.b};
     read.direct = true;
     CHECK(Call(*p.owners[0], read).data == data);
-    p.MoveName({Op::Unlink, kRoot, p.b});
+    p.EditName({Op::Unlink, kRoot, p.b});
     p.Start();
     Call(*p.owners[1], {Op::Lookup, kRoot, p.b}, KYTESTORE_NOT_FOUND);
     Call(*p.owners[0], read, KYTESTORE_NOT_FOUND);
@@ -206,7 +272,7 @@ static void CoordinatorBoundaries() {
         disk.faults.before_append = [&](SegmentId, uint64_t) { return crash(); };
       std::string reply;
       Request move{Op::Rename, kRoot, p.a, kRoot, p.b};
-      OK(p.owners[0]->Handle(EncodeRequest({Op::Move, kRoot, "", 0, EncodeRequest(move)}), reply));
+      OK(p.owners[0]->Handle(EncodeRequest({Op::Coordinate, kRoot, "", 0, EncodeRequest(move)}), reply));
       Reply result;
       CHECK(!DecodeReply(reply, result).ok() && !disk.live && round == fail);
       disk.faults = {};
@@ -232,18 +298,18 @@ static void CrossDirectory() {
   auto a = Call(*p.owners[0], {Op::Mkdir, kRoot, p.a}).entries[0].inode;
   auto b = Call(*p.owners[1], {Op::Mkdir, kRoot, p.b}).entries[0].inode;
   Call(*p.owners[0], {Op::Create, a, "child", 0, "hello"});
-  p.MoveName({Op::Rename, kRoot, p.a, b, "nested"});
+  p.EditName({Op::Rename, kRoot, p.a, b, "nested"});
   p.Start();
   CHECK(Call(*p.owners[1], {Op::Lookup, b, "nested"}).entries[0].inode == a);
   CHECK(Call(*p.owners[0], {Op::Read, a, "child"}).data == "hello");
-  p.MoveName({Op::Rename, kRoot, p.b, a, "loop"}, KYTESTORE_INVALID_ARGUMENT);
-  p.MoveName({Op::Rmdir, b, "nested"}, KYTESTORE_BUSY);
-  p.MoveName({Op::Rename, b, "nested", kRoot, p.a});
+  p.EditName({Op::Rename, kRoot, p.b, a, "loop"}, KYTESTORE_INVALID_ARGUMENT);
+  p.EditName({Op::Rmdir, b, "nested"}, KYTESTORE_BUSY);
+  p.EditName({Op::Rename, b, "nested", kRoot, p.a});
   p.Start();
   CHECK(Call(*p.owners[0], {Op::Read, a, "child"}).data == "hello");
-  p.MoveName({Op::Rename, kRoot, p.a, b, "nested"});
+  p.EditName({Op::Rename, kRoot, p.a, b, "nested"});
   Call(*p.owners[0], {Op::Unlink, a, "child"});
-  p.MoveName({Op::Rmdir, b, "nested"});
+  p.EditName({Op::Rmdir, b, "nested"});
   p.Start();
   Call(*p.owners[1], {Op::Lookup, b, "nested"}, KYTESTORE_NOT_FOUND);
   Call(*p.owners[0], {Op::Create, a, "orphan"}, KYTESTORE_NOT_FOUND);
@@ -260,15 +326,15 @@ static void CrossStripedDirectory() {
     return s;
   };
   auto before = stats();
-  p.MoveName({Op::Rename, kRoot, p.a, kRoot, p.b});
+  p.EditName({Op::Rename, kRoot, p.a, kRoot, p.b});
   CHECK(stats().data_appends == before.data_appends);
   p.Start();
   CHECK(Call(*p.owners[1], {Op::Lookup, kRoot, p.b}).entries[0].inode == anchor);
   CHECK(Call(*p.owners[0], {Op::Lookup, anchor, p.a}).entries[0].inode == child);
   CHECK(Call(*p.owners[0], {Op::Read, child, "record"}).data == std::string(4096, 's'));
-  p.MoveName({Op::Rename, kRoot, p.b, child, "cycle"}, KYTESTORE_INVALID_ARGUMENT);
-  p.MoveName({Op::Rmdir, kRoot, p.b}, KYTESTORE_UNSUPPORTED);
-  p.MoveName({Op::Rename, kRoot, p.b, kRoot, p.a});
+  p.EditName({Op::Rename, kRoot, p.b, child, "cycle"}, KYTESTORE_INVALID_ARGUMENT);
+  p.EditName({Op::Rmdir, kRoot, p.b}, KYTESTORE_UNSUPPORTED);
+  p.EditName({Op::Rename, kRoot, p.b, kRoot, p.a});
   p.Start();
   CHECK(Call(*p.owners[0], {Op::Lookup, kRoot, p.a}).entries[0].inode == anchor);
 }
@@ -281,16 +347,16 @@ static void StaleDirectoryVictim() {
   auto dest = Call(*p.owners[1], {Op::Mkdir, right, "dest"}).entries.at(0).inode;
   auto source = Call(*p.owners[1], {Op::Mkdir, right, "src"}).entries.at(0).inode;
   auto victim = Call(*p.owners[0], {Op::Mkdir, left, "empty"}).entries.at(0).inode;
-  p.MoveName({Op::Rename, left, "empty", right, "empty"});
-  p.MoveName({Op::Rename, right, "empty", dest, "empty"});
+  p.EditName({Op::Rename, left, "empty", right, "empty"});
+  p.EditName({Op::Rename, right, "empty", dest, "empty"});
   CHECK(p.ParentOf(victim) == dest);
-  Move stale{3, Decision::Preparing, {Op::Replace, right, "src", right, "empty"}, source, victim, true};
+  NamespaceEdit stale{3, Decision::Preparing, {Op::Replace, right, "src", right, "empty"}, source, victim, true};
   std::string wire;
   OK(p.owners[0]->Handle(EncodeRequest(Command(Phase::Prepare, stale.Encode())), wire, true));
   Reply reply;
   CHECK(DecodeReply(wire, reply).code == KYTESTORE_CONFLICT);
   CHECK(p.ParentOf(victim) == dest);
-  p.MoveName({Op::Replace, right, "src", dest, "empty"});
+  p.EditName({Op::Replace, right, "src", dest, "empty"});
   CHECK(!p.ParentOf(victim) && p.ParentOf(source) == dest);
   p.Start();
   CHECK(!p.ParentOf(victim) && p.ParentOf(source) == dest);
@@ -304,11 +370,11 @@ static void InterruptedDirectoryReplace() {
     auto tree = Call(*p.owners[1], {Op::Mkdir, right, "tree"}).entries.at(0).inode;
     auto child = Call(*p.owners[1], {Op::MkdirStriped, tree, "child"}).entries.at(0).inode;
     auto victim = Call(*p.owners[1], {Op::Mkdir, right, "empty"}).entries.at(0).inode;
-    p.MoveName({Op::Rename, right, "empty", left, "dst"});
+    p.EditName({Op::Rename, right, "empty", left, "dst"});
     // The same home must drop the victim's remote link and persist the tree's new link.
     Request replace{Op::Replace, right, "tree", left, "dst"};
     p.fault = phase;
-    p.MoveName(replace, phase == Phase::Prepare ? KYTESTORE_UNAVAILABLE : KYTESTORE_OUTCOME_UNKNOWN);
+    p.EditName(replace, phase == Phase::Prepare ? KYTESTORE_UNAVAILABLE : KYTESTORE_OUTCOME_UNKNOWN);
     CHECK(p.offline);
     p.Start();
     OK(p.owners[0]->Maintain());
@@ -316,13 +382,13 @@ static void InterruptedDirectoryReplace() {
     if (phase == Phase::Prepare) {
       CHECK(p.ParentOf(tree) == right && p.ParentOf(victim) == left);
       CHECK(Call(*p.owners[0], {Op::Lookup, left, "dst"}).entries.at(0).inode == victim);
-      p.MoveName(replace);
+      p.EditName(replace);
     }
     auto verify = [&] {
       CHECK(!p.ParentOf(victim) && p.ParentOf(tree) == left && p.ParentOf(child) == tree);
       CHECK(Call(*p.owners[0], {Op::Lookup, left, "dst"}).entries.at(0).inode == tree);
       Call(*p.owners[1], {Op::Lookup, right, "tree"}, KYTESTORE_NOT_FOUND);
-      p.MoveName({Op::Rename, kRoot, p.a, child, "cycle"}, KYTESTORE_INVALID_ARGUMENT);
+      p.EditName({Op::Rename, kRoot, p.a, child, "cycle"}, KYTESTORE_INVALID_ARGUMENT);
     };
     verify();
     p.Start();
@@ -363,11 +429,11 @@ static void DirectoryParentModel() {
     auto next = dirs[random() % dirs.size()];
     auto name = "next-" + std::to_string(i);
     if (random() % 4 == 0) {
-      p.MoveName({Op::Rmdir, item.parent, item.name});
+      p.EditName({Op::Rmdir, item.parent, item.name});
       removed.push_back(item.id);
       item = create(next, name);
     } else {
-      p.MoveName({Op::Rename, item.parent, item.name, next, name});
+      p.EditName({Op::Rename, item.parent, item.name, next, name});
       Call(owner(item.parent), {Op::Lookup, item.parent, item.name}, KYTESTORE_NOT_FOUND);
       item = {item.id, next, name};
     }
@@ -1176,6 +1242,8 @@ static void ConcurrentAdmission() {
 int main() {
   using namespace neofs::test;
   WideLookup();
+  InterruptedLinks();
+  LinkRaces();
   InterruptedCrossMove();
   CoordinatorBoundaries();
   CrossDirectory();

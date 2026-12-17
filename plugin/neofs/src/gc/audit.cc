@@ -1,6 +1,6 @@
 #include "gc/cleaner.h"
 
-namespace neofs {
+namespace neofs::gc {
 // An optional offline check during owner recovery. Derive liveness directly
 // from both address-bearing tables before publishing a head that allows GC.
 // The scratch map scales with Data Blobs, never with the number of files.
@@ -83,4 +83,4 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
     if (u.live) return bad();
   return {};
 }
-}  // namespace neofs
+}  // namespace neofs::gc

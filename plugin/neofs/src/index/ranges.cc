@@ -122,11 +122,12 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
       }
     }
     const auto& f = *image;
-    if (f.unlinked && !r.token) {
+    if (!f.nlink && !r.token) {
       item.status = Error(KYTESTORE_NOT_FOUND);
       continue;
     }
     item.entry.size = f.size;
+    item.entry.nlink = f.nlink;
     if (r.destination >= f.size || !r.limit) continue;
     const uint64_t end = std::min<uint64_t>(r.destination + r.limit, f.size);
     // The first extent already arrived with the inode. Never prefetch
