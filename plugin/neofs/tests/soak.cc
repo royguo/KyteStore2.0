@@ -1,0 +1,588 @@
+// Long-running black-box consumer. Each key has a single mutator and is checked from both SDKs.
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <fstream>
+#include <map>
+#include <random>
+#include <set>
+#include <thread>
+#include <tuple>
+
+#include "check.h"
+
+namespace neofs::test {
+using Clock = std::chrono::steady_clock;
+static constexpr unsigned kWorkers = 8;
+static constexpr unsigned kFiles = 256;
+struct Version {
+  Inode inode = 0;        // Zero means absent. A confirmed create pins the identity until deletion.
+  uint64_t revision = 0;  // Byte pattern selected at creation or overwrite.
+  unsigned side = 0;      // Which of the two same-shard names is bound.
+};
+struct Slot {
+  std::array<std::string, 2> names;  // Both route to the worker's shard.
+  Version value;                     // Last acknowledged or reconciled state, owned by one worker.
+};
+static std::string Payload(unsigned i, uint64_t revision) {
+  std::string value = std::to_string(i) + "/" + std::to_string(revision);
+  // Cross empty, small and maximum file sizes repeatedly. Consecutive revisions
+  // must remain distinguishable when reconciling an uncertain overwrite.
+  const auto selector = (revision + i) % 16;
+  constexpr unsigned edges[] = {0, 1, 127, 128, 129, 513, kMaxFileBytes - 1, kMaxFileBytes};
+  const auto size = selector < std::size(edges) ? edges[selector] : 40 + (revision * 37 + i * 13) % 350;
+  value.resize(size, static_cast<char>(revision + i));
+  return value;
+}
+static bool Transient(const Status& s) {
+  switch (s.code) {
+    case KYTESTORE_UNAVAILABLE:
+    case KYTESTORE_CLOSED:
+    case KYTESTORE_BUSY:
+    case KYTESTORE_IO_TIMEOUT:
+    case KYTESTORE_IO_ERROR:
+    case KYTESTORE_DEADLINE_EXCEEDED:
+    case KYTESTORE_OUTCOME_UNKNOWN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+class Soak {
+ public:
+  Soak(const std::string& coordinator, unsigned seed, unsigned rate, bool batches)
+      : seed_(seed), rate_(rate), batches_(batches) {
+    Options o;
+    o.coordinator_endpoints = coordinator;
+    o.shard_count = 2;
+    for (auto& client : clients_) OK(client.Open(o));
+  }
+  void Run(unsigned seconds, const std::string& oracle) {
+    Entry parent, root;
+    if (seconds) {
+      OK(clients_[0].Mkdir("/", "dataset", parent));
+      OK(clients_[0].Mkdir("/dataset/endurance", root, {.stripe_count = 2}));
+    } else {
+      OK(clients_[1].Stat("/", "dataset", parent));
+      OK(clients_[1].Stat("/dataset/endurance", root));
+    }
+    std::vector<uint16_t> owners;
+    OK(clients_[1].OpenDir("/dataset/endurance", dir_));
+    OK(clients_[1].GetDirectoryShards(dir_, owners));
+    CHECK(owners == std::vector<uint16_t>({0, 1}));
+    CHECK(root.IsStriped());
+
+    ChooseNames();
+    if (seconds) CheckLocalDirectories(true);
+    if (!seconds) {
+      std::ifstream in(oracle);
+      Inode expected = 0;
+      in >> expected;
+      CHECK(expected == root.inode);
+      for (auto& slot : slots_) {
+        auto& v = slot.value;
+        in >> v.inode >> v.revision >> v.side;
+        CHECK(in.good() && v.side < 2);
+      }
+      Verify();
+      Report("reopened");
+      return;
+    }
+    for (unsigned i = 0; i < kFiles; ++i) {
+      Entry e;
+      OK(clients_[i % 2].CreateFile(dir_, slots_[i].names[0], e, Payload(i, 1)));
+      slots_[i].value = {e.inode, 1, 0};
+    }
+    start_ = Clock::now();
+    deadline_ = start_ + std::chrono::seconds(seconds);
+    Report("ready");
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < kWorkers; t++) threads.emplace_back(&Soak::Work, this, t);
+    if (batches_) threads.emplace_back(&Soak::Walk, this);
+    while (Clock::now() < deadline_) {
+      std::this_thread::sleep_until(std::min(Clock::now() + std::chrono::seconds(1), deadline_));
+      Report("progress");
+    }
+    for (auto& th : threads) th.join();
+    CHECK(unknown_ == resolved_);
+    Verify();
+    std::ofstream out(oracle);
+    out << root.inode << "\n";
+    for (auto& slot : slots_) {
+      const auto& v = slot.value;
+      out << v.inode << ' ' << v.revision << ' ' << v.side << '\n';
+    }
+    out.close();
+    CHECK(out.good());
+    Report("verified");
+  }
+
+ private:
+  void ChooseNames() {
+    for (unsigned i = 0; i < kFiles; ++i) {
+      for (unsigned n = 0, side = 0; side < 2; ++n) {
+        std::string name = "part-" + std::to_string(i) + "-" + std::to_string(n);
+        uint16_t owner = 99;
+        OK(clients_[0].ShardFor(dir_, name, owner));
+        if (owner == i % 2) slots_[i].names[side++] = std::move(name);
+      }
+    }
+  }
+  // A mutation interrupted by a transport failure can have taken effect. Observe both possible names.
+  // Only its exact before or after state is legal. Never submit a second write to make the check pass.
+  bool Reconcile(unsigned i, const Version& proposed) {
+    auto& client = clients_[1];
+    auto& slot = slots_[i];
+    auto until = Clock::now() + std::chrono::seconds(60);
+    for (;;) {
+      CHECK(Clock::now() < until);
+      std::vector<BatchResult> results;
+      auto s = client.StatMany(dir_, {slot.names[0], slot.names[1]}, results);
+      if (Transient(s)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        continue;
+      }
+      OK(s);
+      CHECK(results.size() == 2);
+      Version observed;
+      std::string bytes;
+      for (unsigned side = 0; side < 2; ++side) {
+        const auto& r = results[side];
+        if (r.status.code == KYTESTORE_NOT_FOUND) continue;
+        OK(r.status);
+        CHECK(!observed.inode && !r.entry.directory);
+        observed.inode = r.entry.inode;
+        observed.side = side;
+      }
+      if (observed.inode) {
+        s = client.ReadFile(dir_, slot.names[observed.side], bytes);
+        if (Transient(s)) continue;
+        OK(s);
+      }
+      auto matches = [&](const Version& v) {
+        if (!v.inode) return !observed.inode;
+        return observed.inode && (v.inode == observed.inode || v.inode == UINT64_MAX) && observed.side == v.side &&
+               bytes == Payload(i, v.revision);
+      };
+      if (matches(slot.value)) {
+        ++before_;
+        return false;
+      } else {
+        if (!matches(proposed)) {
+          std::fprintf(stderr, "unreconciled slot=%u old=%lu/%lu/%u proposed=%lu/%lu/%u observed=%lu/%u bytes=%zu\n", i,
+                       slot.value.inode, slot.value.revision, slot.value.side, proposed.inode, proposed.revision,
+                       proposed.side, observed.inode, observed.side, bytes.size());
+          std::abort();
+        }
+        slot.value = proposed;
+        slot.value.inode = observed.inode;
+        ++after_;
+      }
+      return true;
+    }
+  }
+  enum class Operation { Read, Write, Create, Remove, Rename };
+  // Each worker owns disjoint names that route to a single shard. All selected
+  // items have known preconditions. One RPC fits one commit, including after GC.
+  void Batch(unsigned base, Sdk& client, Operation op) {
+    constexpr unsigned count = 16;
+    std::array<unsigned, count> indices{};
+    std::array<Version, count> proposals{};
+    std::vector<FileInput> updates;
+    std::vector<RenameInput> moves;
+    std::vector<std::string> names;
+    for (unsigned offset = 0; offset < count; ++offset) {
+      auto i = (base + offset * kWorkers) % kFiles;
+      const auto& slot = slots_[i];
+      const auto& v = slot.value;
+      if (op == Operation::Create ? v.inode != 0 : op != Operation::Read && !v.inode) continue;
+      indices[names.size()] = i;
+      auto& next = proposals[names.size()];
+      next = v;
+      names.push_back(slot.names[v.side]);
+      if (op == Operation::Rename) {
+        next.side = 1 - v.side;
+        moves.push_back({names.back(), slot.names[next.side]});
+      } else if (op == Operation::Remove) {
+        next.inode = 0;
+        ++next.revision;
+      } else if (op != Operation::Read) {
+        if (op == Operation::Create) next.inode = UINT64_MAX;
+        updates.push_back({names.back(), Payload(i, ++next.revision)});
+      }
+    }
+    if (names.empty()) return;
+    ++batch_calls_;
+    std::vector<BatchResult> results;
+    Status s;
+    // These names are unique and small enough for one RPC on either create path.
+    const bool bulk = op == Operation::Create && (base / kWorkers) % 2;
+    switch (op) {
+      case Operation::Read:
+        s = client.ReadFiles(dir_, names, results);
+        break;
+      case Operation::Write:
+        s = client.WriteFiles(dir_, updates, results);
+        break;
+      case Operation::Create:
+        s = bulk ? client.IngestFiles(dir_, Sources(updates), results) : client.CreateFiles(dir_, updates, results);
+        break;
+      case Operation::Remove:
+        s = client.UnlinkMany(dir_, names, results);
+        break;
+      case Operation::Rename:
+        s = client.RenameMany(dir_, dir_, moves, results);
+        break;
+    }
+    if (!s.ok()) {
+      if (!Transient(s)) OK(s);
+      if (op == Operation::Read) {
+        ++unavailable_;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        return;
+      }
+      if (s.code == KYTESTORE_OUTCOME_UNKNOWN) ++unknown_;
+      size_t applied = 0;
+      for (size_t j = 0; j < names.size(); ++j) applied += Reconcile(indices[j], proposals[j]);
+      CHECK(applied == 0 || applied == names.size());
+      if (s.code == KYTESTORE_OUTCOME_UNKNOWN) ++resolved_;
+      ++batch_reconciled_;
+      return;
+    }
+    CHECK(results.size() == names.size());
+    for (size_t j = 0; j < names.size(); ++j) {
+      auto i = indices[j];
+      auto& v = slots_[i].value;
+      auto& result = results[j];
+      if (op == Operation::Read) {
+        if (!v.inode)
+          CHECK(result.status.code == KYTESTORE_NOT_FOUND);
+        else {
+          OK(result.status);
+          CHECK(result.entry.inode == v.inode && result.entry.name == names[j]);
+          CHECK(result.data == Payload(i, v.revision) && result.entry.size == result.data.size());
+        }
+        ++reads_[i % 2];
+      } else {
+        OK(result.status);
+        v = proposals[j];
+        if (op == Operation::Create) {
+          CHECK(result.entry.inode != 0 && result.entry.name == names[j] && !result.entry.directory);
+          CHECK(result.entry.size == updates[j].data.size());
+          v.inode = result.entry.inode;
+        }
+        ++writes_[i % 2];
+      }
+    }
+    if (bulk)
+      ++ingests_;
+    else if (op == Operation::Create)
+      ++creates_;
+    if (op == Operation::Remove) ++removes_;
+    if (op == Operation::Rename) ++renames_;
+    if (op == Operation::Write) ++overwrites_;
+  }
+  // Workers zero and one keep a fixed population in both shards throughout mixed traffic.
+  // The rest may insert, rename or delete entries between pages. Every completed walk must
+  // still contain each fixed identity once and advance strictly in shard, hash and name order.
+  void Walk() {
+    std::map<std::string, Inode> fixed;
+    for (unsigned i = 0; i < kFiles; ++i)
+      if (i % kWorkers < 2) fixed.emplace(slots_[i].names[0], slots_[i].value.inode);
+    Sdk& reader = clients_[1];
+    while (Clock::now() < deadline_) {
+      size_t found = 0;
+      Listing page;
+      std::tuple<uint16_t, uint64_t, std::string> last{};
+      bool retrying = false;
+      do {
+        if (Clock::now() >= deadline_) return;
+        const auto cursor = page.next;
+        auto s = reader.ListFiles(dir_, cursor, 7, page);
+        if (Transient(s)) {
+          CHECK(page.next == cursor);
+          retrying = true;
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          continue;
+        }
+        OK(s);
+        if (retrying) ++resumed_;
+        retrying = false;
+        CHECK(page.entries.size() <= 7 && (!page.entries.empty() || page.next.empty()));
+        for (const auto& e : page.entries) {
+          uint16_t shard = 0;
+          OK(reader.ShardFor(dir_, e.name, shard));
+          auto current = std::make_tuple(shard, DirectoryHash(e.name), e.name);
+          CHECK(last < current);
+          last = std::move(current);
+          if (auto it = fixed.find(e.name); it != fixed.end()) {
+            CHECK(it->second == e.inode);
+            ++found;
+          }
+        }
+      } while (retrying || !page.next.empty());
+      CHECK(found == fixed.size());
+      ++walks_;
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+  void Work(unsigned t) {
+    auto& client = clients_[(t / 2) % 2];
+    std::mt19937 rng(seed_ + t);
+    while (Clock::now() < deadline_) {
+      auto i = static_cast<unsigned>(t + kWorkers * (rng() % (kFiles / kWorkers)));
+      auto& slot = slots_[i];
+      auto v = slot.value;
+      const auto& name = slot.names[v.side];
+      auto mutate = (!batches_ || t >= 2) && rng() % 1000 < rate_;
+      if (batches_ && rng() % 4 == 0) {
+        constexpr Operation operations[] = {Operation::Write,  Operation::Rename, Operation::Remove,
+                                            Operation::Create, Operation::Write,  Operation::Create};
+        auto op = mutate ? operations[rng() % std::size(operations)] : Operation::Read;
+        Batch(i, clients_[rng() % 2], op);
+        continue;
+      }
+      if (mutate) {
+        Status s;
+        auto next = v;
+        ++next.revision;
+        unsigned choice = rng() % 10;
+        if (!v.inode) {
+          Entry e;
+          s = client.CreateFile(dir_, name, e, Payload(i, next.revision));
+          next.inode = s.ok() ? e.inode : UINT64_MAX;
+        } else if (choice < 2) {
+          s = client.Unlink(dir_, name);
+          next.inode = 0;
+        } else if (choice < 4) {
+          next.side = 1 - v.side;
+          next.revision = v.revision;
+          s = client.Rename(dir_, name, dir_, slot.names[next.side]);
+        } else
+          s = client.WriteFile(dir_, name, Payload(i, next.revision));
+        if (s.ok()) {
+          ++writes_[i % 2];
+          slot.value = next;
+        } else {
+          if (!Transient(s)) OK(s);
+          if (s.code == KYTESTORE_OUTCOME_UNKNOWN) ++unknown_;
+          Reconcile(i, next);
+          if (s.code == KYTESTORE_OUTCOME_UNKNOWN) ++resolved_;
+        }
+      } else {
+        std::string value;
+        auto s = clients_[rng() % 2].ReadFile(dir_, name, value);
+        if (Transient(s)) {
+          ++unavailable_;
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+          continue;
+        }
+        if (!v.inode)
+          CHECK(s.code == KYTESTORE_NOT_FOUND);
+        else {
+          OK(s);
+          CHECK(Payload(i, v.revision) == value);
+        }
+        ++reads_[i % 2];
+      }
+    }
+  }
+  // Check the largest window across owners with duplicates, renamed entries and
+  // expected misses. Repeat on a fresh SDK after both owners restart.
+  void VerifyWindow() {
+    std::vector<std::string> names;
+    for (unsigned i = 0; i < kMaxReadBatch; ++i) names.push_back(slots_[i % kFiles].names[(i / kFiles) % 2]);
+    std::vector<BatchResult> results, metadata;
+    OK(clients_[0].StatMany(dir_, names, metadata, ReadOrder::kDirectoryHash));
+    OK(clients_[1].ReadFiles(dir_, names, results));
+    CHECK(names.size() == results.size() && metadata.size() == results.size());
+    for (unsigned i = 0; i < names.size(); ++i) {
+      const auto& v = slots_[i % kFiles].value;
+      const auto& result = results[i];
+      const auto& entry = metadata[i].entry;
+      CHECK(metadata[i].status.code == result.status.code && metadata[i].data.empty());
+      CHECK(entry.inode == result.entry.inode && entry.name == result.entry.name);
+      CHECK(entry.size == result.entry.size && !entry.directory);
+      if (!v.inode || v.side != (i / kFiles) % 2) {
+        CHECK(result.status.code == KYTESTORE_NOT_FOUND && result.data.empty());
+        continue;
+      }
+      OK(result.status);
+      CHECK(result.entry.inode == v.inode && result.entry.name == names[i]);
+      CHECK(result.data == Payload(i % kFiles, v.revision) && result.entry.size == result.data.size());
+    }
+  }
+  // Independently exercise ordinary directories on both owners alongside the striped workload.
+  // After faults and cold restart, compare every name and value without consulting old SDK state.
+  void CheckLocalDirectories(bool create) {
+    DirectoryHandle first;
+    for (uint16_t owner = 0; owner < 2; ++owner) {
+      std::string root = "local-" + std::to_string(owner);
+      uint16_t shard = 0;
+      for (;;) {
+        OK(clients_[0].ShardFor("/", root, shard));
+        if (shard == owner) break;
+        root += "x";
+      }
+      Entry dir;
+      if (create) {
+        OK(clients_[0].Mkdir("/", root, dir));
+      } else {
+        OK(clients_[1].Stat("/", root, dir));
+      }
+      DirectoryHandle local;
+      OK(clients_[0].OpenDir("/" + root, local));
+      std::vector<FileInput> rows;
+      std::vector<std::string> names;
+      for (unsigned i = 0; i < 65; ++i) {
+        names.push_back("leaf-" + std::to_string(i));
+        rows.push_back({names.back(), Payload(i + owner * 65, 5)});
+      }
+      std::vector<BatchResult> results;
+      if (create) {
+        OK(clients_[0].IngestFiles(local, Sources(rows), results));
+        for (const auto& result : results) OK(result.status);
+      }
+      std::vector<uint16_t> owners;
+      OK(clients_[1].GetDirectoryShards(local, owners));
+      CHECK(owners == std::vector<uint16_t>{owner});
+      if (!owner) {
+        first = local;
+      } else {
+        CHECK(clients_[0].Rename(local, names[0], first, names[0]).code == KYTESTORE_ALREADY_EXISTS);
+        // Keep a moved, sparse file live through all owner failures and full replay.
+        std::string range(65535, 'a');
+        range.replace(4094, 5, "patch");
+        if (create) {
+          Entry item;
+          OK(clients_[0].CreateFile(local, "moving", item));
+          uint64_t offset = 1;
+          OK(clients_[1].Append(local, "moving", std::string(range.size(), 'a'), offset));
+          CHECK(offset == 0);
+          OK(clients_[1].PWrite(local, "moving", 4094, "patch"));
+          OK(clients_[0].PWrite(local, "moving", 1ULL << 33, "tail"));
+          OK(clients_[1].CreateFile(first, "foreign", item, "replaced"));
+          FileHandle handle;
+          OK(clients_[1].OpenFile(first, "foreign", handle));
+          OK(clients_[0].Rename(local, "moving", first, "foreign", RenameMode::kReplace));
+          std::string previous;
+          OK(clients_[0].PRead(handle, 0, 128, previous));
+          CHECK(previous == "replaced");
+          OK(clients_[1].CloseFile(handle));
+        }
+        Entry moved;
+        CHECK(clients_[0].Stat(local, "moving", moved).code == KYTESTORE_NOT_FOUND);
+        OK(clients_[1].Stat(first, "foreign", moved));
+        CHECK(static_cast<uint16_t>(moved.inode) == owner && moved.size == (1ULL << 33) + 4);
+        std::string actual;
+        OK(clients_[0].PRead(first, "foreign", 0, range.size(), actual));
+        CHECK(actual == range);
+        OK(clients_[1].PRead(first, "foreign", (1ULL << 33) - 32, 128, actual));
+        CHECK(actual == std::string(32, 0) + "tail");
+        std::string original;
+        OK(clients_[1].ReadFile(first, names[0], original));
+        CHECK(original == Payload(0, 5));
+      }
+      OK(clients_[1].ReadFiles(local, names, results));
+      CHECK(results.size() == rows.size());
+      for (size_t i = 0; i < results.size(); ++i) {
+        OK(results[i].status);
+        CHECK(results[i].data == rows[i].data);
+      }
+    }
+  }
+  void Verify() {
+    CheckLocalDirectories(false);
+    VerifyWindow();
+    std::set<std::string> expected, listed;
+    std::set<Inode> identities;
+    for (unsigned i = 0; i < kFiles; ++i) {
+      const auto& slot = slots_[i];
+      for (unsigned side = 0; side < 2; ++side) {
+        Entry e;
+        auto s = clients_[1].Stat(dir_, slot.names[side], e);
+        if (!slot.value.inode || side != slot.value.side)
+          CHECK(s.code == KYTESTORE_NOT_FOUND);
+        else {
+          OK(s);
+          CHECK(e.inode == slot.value.inode && identities.insert(e.inode).second);
+          expected.insert(e.name);
+          std::string value;
+          OK(clients_[0].ReadFile(dir_, e.name, value));
+          CHECK(value == Payload(i, slot.value.revision) && e.size == value.size());
+        }
+      }
+    }
+    Listing batch;
+    do {
+      OK(clients_[0].ListFiles(dir_, batch.next, 13, batch));
+      for (const auto& e : batch.entries) CHECK(listed.insert(e.name).second);
+    } while (!batch.next.empty());
+    CHECK(expected == listed);
+    for (unsigned i = 0; i < 2; ++i) {
+      Stats s;
+      OK(clients_[1].GetStats(i, s));
+      CHECK(s.appends == s.syncs);
+      std::printf(
+          "{\"phase\":\"stats\",\"shard\":%u,\"files\":%zu,\"pages\":%lu,\"segments\":%lu,\"collections\":%lu,"
+          "\"tail\":%lu,\"live\":%lu,\"storage\":%lu,\"replay\":%lu,\"checkpoint\":%lu,\"relocated\":%lu,\"recovery_"
+          "reads\":%lu,\"relocation_read_bytes\":%lu,\"sparse_segments\":%lu,\"reclaimed_bytes\":%lu,\"content_"
+          "ranges\":%lu}\n",
+          i, listed.size(), s.pages, s.segments, s.collections, s.tail_bytes, s.live_bytes, s.storage_bytes,
+          s.replay_bytes, s.checkpoint_bytes, s.relocated_bytes, s.recovery_page_bytes, s.relocation_read_bytes,
+          s.sparse_segments, s.reclaimed_bytes, s.content_ranges);
+    }
+  }
+  void Report(const char* phase) {
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_).count();
+    auto a = writes_[0].load(), b = writes_[1].load();
+    std::printf(
+        "{\"phase\":\"%s\",\"ms\":%lld,\"reads0\":%lu,\"reads1\":%lu,\"confirmed\":%lu,\"writes0\":%lu,\"writes1\":%lu,"
+        "\"read_errors\":%lu,\"walks\":%lu,\"resumed\":%lu,\"unknown\":%lu,\"unknown_resolved\":%lu,\"reconciled_"
+        "before\":%lu,"
+        "\"reconciled_after\":%lu,\"batch_calls\":%lu,\"batch_reconciled\":%lu,\"create_batches\":%lu,"
+        "\"overwrite_batches\":%lu,\"rename_batches\":%lu,\"unlink_batches\":%lu,\"ingest_batches\":%lu}\n",
+        phase, static_cast<long long>(ms), reads_[0].load(), reads_[1].load(), a + b, a, b, unavailable_.load(),
+        walks_.load(), resumed_.load(), unknown_.load(), resolved_.load(), before_.load(), after_.load(),
+        batch_calls_.load(), batch_reconciled_.load(), creates_.load(), overwrites_.load(), renames_.load(),
+        removes_.load(), ingests_.load());
+    std::fflush(stdout);
+  }
+  unsigned seed_;                               // First per-worker random seed.
+  unsigned rate_;                               // Probability of attempting a mutation per thousand operations.
+  bool batches_;                                // Include batch operations and a concurrent directory walk.
+  Sdk clients_[2];                              // Connections survive repeated owner replacement.
+  DirectoryHandle dir_;                         // Shared striped directory under test.
+  Slot slots_[kFiles];                          // Disjoint mutable references per worker.
+  Clock::time_point start_ = Clock::now();      // Start of concurrent traffic.
+  Clock::time_point deadline_;                  // End of concurrent traffic.
+  std::atomic<uint64_t> reads_[2]{};            // Successful read checks per shard, including expected misses.
+  std::atomic<uint64_t> walks_ = 0;             // Full validated walks during concurrent mutations.
+  std::atomic<uint64_t> resumed_ = 0;           // Listings resumed successfully after a transient failure.
+  std::atomic<uint64_t> batch_calls_ = 0;       // Attempted same-shard batch RPCs.
+  std::atomic<uint64_t> batch_reconciled_ = 0;  // Failed batches checked against the reference.
+  std::atomic<uint64_t> writes_[2]{};           // Confirmed items for each shard.
+  std::atomic<uint64_t> ingests_ = 0;           // Confirmed IngestFiles calls.
+  std::atomic<uint64_t> creates_ = 0;           // Fully acknowledged CreateFiles calls.
+  std::atomic<uint64_t> overwrites_ = 0;        // Fully acknowledged WriteFiles calls.
+  std::atomic<uint64_t> renames_ = 0;           // Fully acknowledged RenameMany calls.
+  std::atomic<uint64_t> removes_ = 0;           // Fully acknowledged UnlinkMany calls.
+  std::atomic<uint64_t> unavailable_ = 0;       // Transient read failures during injected outages.
+  std::atomic<uint64_t> unknown_ = 0;           // Mutation responses reported as outcome unknown.
+  std::atomic<uint64_t> resolved_ = 0;          // Ambiguous RPCs reconciled in full, counted once per call.
+  std::atomic<uint64_t> before_ = 0;            // Unconfirmed operations resolved to their old state.
+  std::atomic<uint64_t> after_ = 0;             // Unconfirmed operations resolved to their new state.
+};
+}  // namespace neofs::test
+
+int main(int argc, char** argv) {
+  if (argc == 8 && std::string_view(argv[7]) == "--limited") {
+    OK(neofs::SetProcessLimits({2, 1024ull << 20}));
+    --argc;
+  }
+  if (argc != 6 && argc != 7) return 2;
+  neofs::test::Soak test(argv[1], std::stoul(argv[4]), std::stoul(argv[3]),
+                         argc == 7 && std::string_view(argv[6]) == "mixed");
+  test.Run(std::stoul(argv[2]), argv[5]);
+}

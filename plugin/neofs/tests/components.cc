@@ -1,0 +1,436 @@
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "components/admission.h"
+#include "components/batch_plan.h"
+#include "components/block_map.h"
+#include "components/fanout.h"
+#include "components/flat_map.h"
+#include "components/restart_block.h"
+#include "components/retired_ranges.h"
+#include "components/segmented_cache.h"
+#include "components/shard_range.h"
+
+namespace neofs::components::test {
+static void Check(bool ok, int line) {
+  if (!ok) {
+    std::fprintf(stderr, "component check failed at line %d\n", line);
+    std::abort();
+  }
+}
+#define VERIFY(condition) Check((condition), __LINE__)
+
+static void CallerProgress() {
+  Fanout pool;
+  std::barrier active(3);
+  std::promise<void> release;
+  auto wait = release.get_future().share();
+  std::thread first([&] {
+    pool.Run(2, 2, [&](size_t) {
+      active.arrive_and_wait();
+      wait.wait();
+    });
+  });
+  active.arrive_and_wait();
+  auto caller = std::this_thread::get_id();
+  unsigned local = 0;
+  unsigned reservations = 0;
+  pool.Run(
+      7, 2,
+      [&](size_t i) {
+        VERIFY(std::this_thread::get_id() == caller && i == local);
+        ++local;
+      },
+      [&] {
+        ++reservations;
+        return true;
+      });
+  VERIFY(local == 7 && !reservations);
+  release.set_value();
+  first.join();
+  std::array<std::atomic<unsigned>, 64> counts{};
+  std::vector<std::thread> callers;
+  for (unsigned i = 0; i < 12; i++)
+    callers.emplace_back([&] {
+      for (unsigned j = 0; j < 40; ++j) pool.Run(counts.size(), 4, [&](size_t n) { ++counts.at(n); });
+    });
+  for (auto& c : callers) c.join();
+  for (auto& count : counts) VERIFY(count == 480);
+  bool caught = false;
+  try {
+    pool.Run(6, 3, [](size_t i) {
+      if (i == 2) throw std::runtime_error("interrupted");
+    });
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  VERIFY(caught);
+  pool.Run(1, 1, [&](size_t) { ++local; });
+  VERIFY(local == 8);
+}
+
+static void Limits() {
+  Admission admission(2, 100);
+  VERIFY(!admission.Try(UINT64_MAX));
+  {
+    auto one = admission.Try(94);
+    VERIFY(bool(one) && !admission.Try(7));
+    auto two = admission.Try(6);
+    VERIFY(bool(two) && !admission.Try(0));
+  }
+  VERIFY(bool(admission.Try(100)));
+  {
+    auto ticket = admission.Try(60);
+    VERIFY(!ticket.TryGrow(UINT64_MAX) && ticket.TryGrow(40) && !ticket.TryGrow(1));
+    VERIFY(!admission.Try(1) && !admission.Try(1).TryGrow(0));
+  }
+  VERIFY(bool(admission.Try(100)));
+  // Match a 64 MiB SDK with 32 MiB reserved for in-flight work. A full
+  // read window consumes 21 MiB, a second one must fail before dispatch.
+  Admission shared(16, 32);
+  std::atomic<unsigned> granted{0};
+  std::barrier hold(8);
+  std::vector<std::thread> threads;
+  for (unsigned i = 0; i < 8; ++i)
+    threads.emplace_back([&] {
+      auto ticket = shared.Try(21);
+      if (ticket) ++granted;
+      hold.arrive_and_wait();
+    });
+  for (auto& t : threads) t.join();
+  VERIFY(granted == 1 && bool(shared.Try(32)));
+  Admission none(0, UINT64_MAX);
+  VERIFY(!none.Try(0));
+}
+
+static void Batches() {
+  std::mt19937 rng(37224);
+  for (unsigned count : {0u, 1u, 63u, 64u, 65u, 128u, 4096u}) {
+    for (unsigned groups : {1u, 4u, 64u, 1024u}) {
+      BatchPlan<unsigned> plan;
+      std::map<unsigned, std::vector<size_t>> expected;
+      for (unsigned i = 0; i < count; ++i) {
+        unsigned k = rng() % groups;
+        plan.Add(k, i);
+        expected[k].push_back(i);
+      }
+      VERIFY(plan.Split(0).empty());
+      for (unsigned limit : {1u, 13u, 64u}) {
+        auto parts = plan.Split(limit);
+        size_t seen = 0;
+        std::map<unsigned, std::vector<size_t>> actual;
+        size_t round = 0;
+        for (const auto& part : parts) {
+          auto& list = actual[part.key];
+          VERIFY(!part.indices.empty() && part.indices.size() <= limit);
+          VERIFY(list.size() % limit == 0 && list.size() / limit >= round);
+          round = list.size() / limit;
+          list.insert(list.end(), part.indices.begin(), part.indices.end());
+          seen += part.indices.size();
+        }
+        VERIFY(seen == count && actual == expected);
+      }
+    }
+  }
+}
+
+static void OrderSplitGroups() {
+  BatchPlan<unsigned> plan;
+  for (size_t i : {6, 4, 2, 0, 5, 3, 1}) plan.Add(i % 2, i);
+  // The even partition crosses the boundary. The odd partition already fits a single request.
+  plan.SortSplitGroups(3, [](size_t a, size_t b) { return a < b; });
+  auto parts = plan.Split(3);
+  VERIFY(parts.size() == 3);
+  VERIFY(parts[0].key == 0 && parts[1].key == 1 && parts[2].key == 0);
+  std::vector<size_t> indices;
+  for (const auto& part : parts) indices.insert(indices.end(), part.indices.begin(), part.indices.end());
+  VERIFY((indices == std::vector<size_t>{0, 2, 4, 5, 3, 1, 6}));
+}
+
+static void WeightedBatches() {
+  BatchPlan<unsigned> plan;
+  // Partition collisions are valid. Within a partition the secondary key
+  // disambiguates ranks, even when several adjacent slices share one rank.
+  std::vector<std::pair<unsigned, unsigned>> keys{{1, 2}, {1, 1}, {1, 0}, {0, 1}, {0, 2}, {1, 0}};
+  std::vector<size_t> costs{3, 0, 4, 2, 3, 4};
+  for (size_t i = 0; i < keys.size(); ++i) plan.Add(i % 2, i);
+  auto less = [&](size_t a, size_t b) { return keys[a] < keys[b]; };
+  VERIFY(plan.SortUnique(less));
+  auto weight = [&](size_t i) { return costs[i]; };
+  auto parts = plan.Split(3, 4, weight);
+  VERIFY(parts.size() == 5);
+  std::vector<size_t> order;
+  for (auto& p : parts) {
+    for (auto i : p.indices) VERIFY(i % 2 == p.key);
+    order.insert(order.end(), p.indices.begin(), p.indices.end());
+  }
+  VERIFY((order == std::vector<size_t>{4, 3, 2, 5, 1, 0}));
+  VERIFY(plan.Split(1, 4, weight).size() == keys.size());
+  VERIFY(plan.Split(3, 3, weight).empty());  // No partial dispatch for a late oversized value.
+  VERIFY(plan.Split(2, 0, [](size_t) { return 0u; }).size() == 4);
+  VERIFY(plan.Split(3, SIZE_MAX, [](size_t) { return SIZE_MAX; }).size() == keys.size());
+  plan.Add(0, 5);
+  VERIFY(!plan.SortUnique(less));
+}
+
+static void Edits() {
+  FlatMap<unsigned, std::string> actual;
+  std::map<unsigned, std::string> reference;
+  std::mt19937 rng(4571);
+  for (int step = 0; step < 5000; ++step) {
+    unsigned k = rng() % 256;
+    std::string text(rng() % 100, char(k));
+    switch (rng() % 3) {
+      case 0:
+        VERIFY(reference.emplace(k, text).second == actual.emplace(k, text).second);
+        break;
+      case 1:
+        VERIFY(reference.erase(k) == actual.erase(k));
+        break;
+      default:
+        reference[k] = actual[k] = text;
+    }
+    VERIFY(reference.size() == actual.size());
+    auto row = actual.begin();
+    for (const auto& [key, value] : reference) {
+      VERIFY(row->first == key && row->second == value);
+      ++row;
+    }
+    VERIFY(std::distance(reference.begin(), reference.upper_bound(k)) ==
+           std::distance(std::as_const(actual).begin(), actual.upper_bound(k)));
+  }
+  for (size_t i = 0; i <= actual.size(); ++i) {
+    auto left = actual;
+    auto right = left.SplitOff(left.begin() + i);
+    VERIFY(left.size() == i && right.size() + i == actual.size());
+    VERIFY(std::equal(right.begin(), right.end(), actual.begin() + i));
+  }
+}
+
+template <size_t Limit>
+static void Ranges() {
+  using Key = std::pair<unsigned, std::string>;
+  BlockMap<Key, std::unique_ptr<unsigned>, Limit> blocks;
+  std::map<Key, unsigned> reference;
+  std::mt19937 rng(7819);
+  auto key = [](unsigned i) { return Key{i / 16, std::string(64, 'x') + std::to_string(i)}; };
+  auto add = [&](unsigned i) {
+    auto k = key(i);
+    auto [it, fresh] = blocks.try_emplace(k);
+    VERIFY(fresh == reference.emplace(k, i).second);
+    if (fresh) it->second = std::make_unique<unsigned>(i);
+    VERIFY(*it->second == i && *blocks.at(k) == i);
+  };
+  auto check = [&]() {
+    VERIFY(reference.size() == blocks.size());
+    auto it = blocks.begin();
+    for (auto& [k, n] : reference) {
+      VERIFY(it != blocks.end() && it->first == k && *it->second == n);
+      ++it;
+    }
+    VERIFY(it == blocks.end());
+    for (auto r = reference.rbegin(); r != reference.rend(); ++r) VERIFY((--it)->first == r->first);
+    VERIFY(it == blocks.begin());
+  };
+  for (unsigned i = 0; i < 1024; ++i) add(i);
+  for (unsigned i = 2048; i-- > 1024;) add(i);
+  check();
+  for (unsigned i = 0; i < 20000; ++i) {
+    unsigned n = rng() % 2700;
+    auto k = key(n);
+    if (rng() % 3 == 0)
+      add(n);
+    else
+      VERIFY(blocks.erase(k) == reference.erase(k));
+    VERIFY(blocks.contains(k) == reference.contains(k));
+    auto same = [&](auto got, auto want) {
+      VERIFY((got == blocks.cend()) == (want == reference.end()));
+      if (want != reference.end()) VERIFY(got->first == want->first && *got->second == want->second);
+    };
+    same(blocks.lower_bound(k), reference.lower_bound(k));
+    same(blocks.upper_bound(k), reference.upper_bound(k));
+    if (i % 200 == 0) check();
+  }
+  while (!reference.empty()) {
+    auto it = rng() % 2 ? reference.begin() : std::prev(reference.end());
+    VERIFY(blocks.erase(it->first) == 1);
+    reference.erase(it);
+    if (reference.size() % 100 == 0) check();
+  }
+  VERIFY(blocks.empty() && blocks.upper_bound(key(5)) == blocks.cend());
+  add(1);
+  check();
+}
+
+template <size_t N>
+static void Blocks() {
+  RestartBlock<N> block;
+  std::string_view result;
+  VERIFY(!block.Find(0, "", result));
+  std::map<std::pair<uint64_t, std::string>, std::string> reference;
+  std::mt19937 rng(914);
+  for (unsigned i = 0; i < 512; ++i) {
+    std::string key(250, char(i % 5));
+    key += std::to_string(i);
+    reference[{i % 7, key}] = std::string(rng() % 127, char(i));
+  }
+  reference[{0, ""}] = "";
+  reference[{UINT64_MAX, std::string(255, 'x')}] = std::string(UINT16_MAX, 'y');
+  typename RestartBlock<N>::Layout plan;
+  for (const auto& [key, value] : reference) plan.Add(key.second, value.size());
+  block = plan.Reserve();
+  auto reserved = block.StorageBytes();
+  for (const auto& [key, value] : reference) block.Append(key.first, key.second, value);
+  VERIFY(block.StorageBytes() == reserved);
+  block.Compact();
+  VERIFY(block.size() == reference.size());
+  auto it = reference.begin();
+  block.Visit([&](auto prefix, auto suffix, auto bytes) {
+    VERIFY(it != reference.end());
+    auto& [key, value] = *it++;
+    VERIFY(std::string(prefix) + std::string(suffix) == key.second && bytes == value);
+    VERIFY(block.Find(key.first, key.second, result) && result == value);
+    VERIFY(!block.Find(key.first, key.second + "z", result));
+    size_t visited = 0;
+    VERIFY(!block.VisitFrom(key.first, key.second, [&](auto head, auto tail, auto data) {
+      ++visited;
+      if (std::string(head) + std::string(tail) != key.second) return true;
+      VERIFY(data == value);
+      return false;
+    }));
+    VERIFY(visited > 0 && visited <= N);
+  });
+  VERIFY(it == reference.end());
+  for (auto [ks, vs] : {std::pair{256, 0}, std::pair{0, 65536}}) {
+    bool rejected = false;
+    try {
+      block.Append(0, std::string(ks, 'x'), std::string(vs, 'y'));
+    } catch (const std::length_error&) {
+      rejected = true;
+    }
+    VERIFY(rejected && block.size() == reference.size());
+  }
+}
+
+struct Charge {
+  size_t operator()(const std::string& key, const std::string& value) const {
+    return StringBytes(key) + StringBytes(value);
+  }
+};
+static void Budget() {
+  SegmentedCache<std::string, std::string, Charge> cache(4096);
+  auto key = [](int id) { return std::string(128, char(id)); };
+  auto put = [&](int id) { return cache.Put(key(id), std::string(50, 'x')); };
+  VERIFY(put(1));
+  auto n = cache.Bytes();
+  VERIFY(n > 178);
+  cache.Resize(n * 4);
+  for (int i = 2; i <= 4; ++i) VERIFY(put(i));
+  VERIFY(cache.Get(key(1), false) && !cache.ProtectedBytes());
+  auto old = cache.Peek(key(1));
+  VERIFY(put(5) && !cache.Peek(key(1)) && old == cache.Peek(key(5)));
+  for (int i = 2; i <= 5; ++i) VERIFY(cache.Get(key(i)) != nullptr);
+  VERIFY(cache.ProtectedBytes() == 3 * n);
+  VERIFY(cache.Put(key(6), std::string(n, 'x')) && !cache.Peek(key(2)) && !cache.Peek(key(3)));
+  VERIFY(!cache.Put(key(6), std::string(n * 5, 'x')) && !cache.Peek(key(6)));
+  cache.Resize(n - 1);
+  VERIFY(!cache.Bytes() && !put(1));
+  cache.Resize(n);
+  VERIFY(put(1) && cache.Bytes() == n);
+  cache.TrimToEntries(0);
+  VERIFY(!cache.Peek(key(1)) && !cache.Bytes());
+  VERIFY(put(1));
+  cache.Clear();
+  VERIFY(!cache.Peek(key(1)) && !cache.Bytes());
+  SegmentedCache<std::string, std::string, Charge> tiny(1);
+  VERIFY(!tiny.Put("a", "") && !tiny.Bytes());
+}
+
+static void ShardRanges() {
+  for (unsigned n = 1; n <= 25; ++n)
+    for (unsigned first = 0; first < n; ++first)
+      for (unsigned width = 1; width <= n; ++width) {
+        ShardRange range(n, first, width);
+        VERIFY(range.Size() == width && !range.Contains(n));
+        for (unsigned slot = 0; slot < n; ++slot) {
+          auto id = (first + slot) % n;
+          VERIFY(range.Contains(id) == (slot < width));
+          if (slot < width) {
+            VERIFY(range.At(slot) == id && range.Slot(id) == slot);
+            VERIFY(range.ForHash(slot + 1000 * width) == id);
+          }
+        }
+      }
+  ShardRange full(65535, 65534, 65535);
+  VERIFY(full.At(65534) == 65533 && full.At(1) == 0 && full.ForHash(UINT64_MAX) == 65534);
+  VERIFY(full.Slot(65533) == 65534 && !full.Contains(65535));
+}
+static void Gaps() {
+  RetiredRanges<3> r;
+  VERIFY(r.Add(40, 100) && r.Add(0, 20) && r.Add(20, 40));
+  VERIFY(r.Entries().size() == 1 && r.Entries().front().end == 100);
+  VERIFY(!r.Add(10, 11) && !r.Add(60, 110) && !r.Add(110, 110));
+  VERIFY(r.Add(112, 150));
+  auto w = r.Window(5, 200, 120, 32);
+  VERIFY(w.start == 100 && w.end == 112);
+  w = r.Window(0, 200, 32, 64);
+  VERIFY(w.start == 100 && w.end == 132);
+  VERIFY(r.Window(200, 200, 64, 0).Size() == 0);
+  VERIFY(!r.Add(100, 113) && !r.Intersects(100, 112));
+  VERIFY(r.Intersects(99, 100) && r.Intersects(111, 113));
+  VERIFY(r.Add(100, 112) && r.Entries().size() == 1 && r.Entries().front().end == 150);
+  RetiredRanges<2> ties;
+  VERIFY(ties.Add(20, 30) && ties.Add(40, 50) && ties.Add(0, 10));
+  VERIFY(ties.Entries().size() == 2 && ties.Intersects(0, 1) && !ties.Intersects(20, 21));
+  VERIFY(ties.Add(35, 36) && !ties.Intersects(35, 36));
+  // Random deletion orders must never jump over a live byte. Losing a hint
+  // can only make the cursor visit more records.
+  std::mt19937 random(80486);
+  for (unsigned rep = 0; rep < 64; ++rep) {
+    std::array<unsigned, 128> order{};
+    for (unsigned i = 0; i < order.size(); ++i) order[i] = i;
+    std::shuffle(order.begin(), order.end(), random);
+    std::array<bool, 128> dead{};
+    RetiredRanges<4> gaps;
+    for (auto p : order) {
+      VERIFY(gaps.Add(p, p + 1));
+      dead[p] = true;
+      auto cursor = random() % order.size();
+      auto win = gaps.Window(cursor, order.size(), 7, 2);
+      VERIFY(win.start >= cursor && win.end <= order.size() && win.Size() <= 7);
+      for (; cursor < win.start; ++cursor) VERIFY(dead[cursor]);
+      for (auto gap : gaps.Entries())
+        for (auto x = gap.start; x < gap.end; ++x) VERIFY(dead[x]);
+    }
+  }
+}
+}  // namespace neofs::components::test
+
+int main() {
+  using namespace neofs::components::test;
+  Gaps();
+  ShardRanges();
+  CallerProgress();
+  Limits();
+  Batches();
+  OrderSplitGroups();
+  WeightedBatches();
+  Edits();
+  Ranges<8>();
+  Ranges<64>();
+  Blocks<1>();
+  Blocks<8>();
+  Blocks<32>();
+  Budget();
+  std::puts("component tests passed");
+}

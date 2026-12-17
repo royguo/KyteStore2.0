@@ -1,0 +1,45 @@
+#include <arpa/inet.h>
+
+#include <charconv>
+#include <cstdio>
+
+#include "neofs/sdk.h"
+
+namespace neofs::example {
+static bool Parse(std::string_view text, uint16_t& value) {
+  auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+  return ec == std::errc{} && end == text.data() + text.size() && value;
+}
+static Status List(const Options& options) {
+  Sdk sdk;
+  auto s = sdk.Open(options);
+  if (!s.ok()) return s;
+  // A page can end on a shard boundary, including just before an empty shard. Stop on the cursor.
+  Listing page;
+  do {
+    s = sdk.ListFiles("/", page.next, 128, page);
+    if (!s.ok()) return s;
+    for (const auto& e : page.entries) {
+      std::printf("%llu\t%s\t%llu\t%s\n", static_cast<unsigned long long>(e.inode), e.directory ? "dir" : "file",
+                  static_cast<unsigned long long>(e.size), e.name.c_str());
+    }
+  } while (!page.next.empty());
+  return {};
+}
+}  // namespace neofs::example
+
+int main(int argc, char** argv) {
+  neofs::Options options;
+  in_addr ip{};
+  if ((argc != 4 && argc != 5) || inet_pton(AF_INET, argv[2], &ip) != 1 ||
+      !neofs::example::Parse(argv[3], options.namespace_id) ||
+      (argc == 5 && !neofs::example::Parse(argv[4], options.shard_count))) {
+    std::fprintf(stderr, "Usage: neofs_list COORDINATOR LOCAL_IPV4 NAMESPACE_ID [SHARD_COUNT]\n");
+    return 2;
+  }
+  options.coordinator_endpoints = argv[1];
+  options.ipv4 = ntohl(ip.s_addr);
+  auto status = neofs::example::List(options);
+  if (!status.ok()) std::fprintf(stderr, "ListFiles failed status=%d %s\n", status.code, status.message.c_str());
+  return status.ok() ? 0 : 1;
+}

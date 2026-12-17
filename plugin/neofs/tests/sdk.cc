@@ -1,0 +1,132 @@
+#include "check.h"
+#include "client/inode_client.h"
+#include "client/lookup.h"
+#include "client/path.h"
+
+namespace neofs::test {
+template <typename T>
+concept HasLookup = requires(T sdk, Inode id, Entry entry) { sdk.Lookup(id, "name", entry); };
+template <typename T>
+concept HasLookupMany = requires(T sdk, Inode id, std::vector<BatchResult> out) { sdk.LookupMany(id, {"name"}, out); };
+static_assert(!HasLookup<Sdk> && !HasLookupMany<Sdk>);
+static_assert(HasLookup<client::InodeClient> && HasLookupMany<client::InodeClient>);
+static_assert(!std::is_constructible_v<DirectoryRef, Inode>);
+static_assert(!std::is_constructible_v<DirectoryHandle, Inode>);
+
+static void BeforeOpen() {
+  Sdk sdk;
+  DirectoryHandle dir;
+  FileInfo info{"unchanged"};
+  std::vector<StatResult> results(1);
+  CHECK(sdk.Stat("/", info).code == KYTESTORE_CLOSED);
+  CHECK(sdk.Stat("/file", info).code == KYTESTORE_CLOSED);
+  CHECK(sdk.Stat(dir, "file", info).code == KYTESTORE_CLOSED);
+  CHECK(sdk.OpenDir("/", dir).code == KYTESTORE_CLOSED);
+  CHECK(sdk.StatMany("/", {"a", "b"}, results).code == KYTESTORE_CLOSED);
+  CHECK(info.name == "unchanged" && results.size() == 1);
+  CHECK(sdk.GetClientStats().peer_rpcs == 0);
+}
+
+static void Resolution() {
+  using client::PathResolver;
+  client::Leaf leaf;
+  CHECK(!leaf.Split("/") && !leaf.Split("//file") && !leaf.Split("file"));
+  CHECK(leaf.Split("/file") && leaf.parent == "/" && leaf.name == "file");
+  CHECK(leaf.Split("/a/file") && leaf.parent == "/a" && leaf.name == "file");
+  Inode a, b;
+  std::vector<std::string> visited;
+  auto lookup = [&](Inode parent, std::string_view name, Entry& out) {
+    visited.push_back(std::to_string(parent) + "/" + std::string(name));
+    if (name == "missing") return Error(KYTESTORE_NOT_FOUND);
+    if (name == "offline") return Error(KYTESTORE_UNAVAILABLE);
+    out = {std::string(name), parent + name.size(), name != "file", 0};
+    return Status{};
+  };
+  OK(PathResolver::Resolve("/", a, lookup));
+  CHECK(a == kRoot && visited.empty());
+  const std::vector<std::string> invalid{
+      "", "x", "//", "/a/", "/a//b", "/a/.", "/a/../b", std::string("/a/\0b", 5), "/" + std::string(256, 'a')};
+  for (const auto& path : invalid) {
+    CHECK(PathResolver::Resolve(path, a, lookup).code == KYTESTORE_INVALID_ARGUMENT);
+    CHECK(PathResolver::Pair("/good", path, a, b, lookup).code == KYTESTORE_INVALID_ARGUMENT);
+    CHECK(visited.empty());
+  }
+  std::string longest;
+  for (unsigned i = 0; i < 16; ++i) longest += "/" + std::string(255, 'x');
+  CHECK(longest.size() == kMaxPathBytes && client::ValidPath(longest));
+  CHECK(!client::ValidPath(longest + "/x") && !leaf.Split(longest + "/x"));
+  OK(PathResolver::Pair("/train/images", "/train/images", a, b, lookup));
+  CHECK(a == b && visited == std::vector<std::string>({"1/train", "6/images"}));
+  visited.clear();
+  OK(PathResolver::Pair("/train/images", "/train/image", a, b, lookup));
+  CHECK(a != b && visited == std::vector<std::string>({"1/train", "6/images", "6/image"}));
+  visited.clear();
+  OK(PathResolver::Pair("/a/b", "/a", a, b, lookup));
+  CHECK(a == 3 && b == 2 && visited.size() == 2);
+  visited.clear();
+  CHECK(PathResolver::Resolve("/file/child", a, lookup).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(PathResolver::Pair("/missing/a", "/missing/b", a, b, lookup).code == KYTESTORE_NOT_FOUND);
+  CHECK(PathResolver::Resolve("/offline/child", a, lookup).code == KYTESTORE_UNAVAILABLE);
+  CHECK(visited == std::vector<std::string>({"1/file", "1/missing", "1/offline"}));
+}
+
+// Directory shards 1, 2 and 3 each contribute a file owned by 0. The fourth
+// name belongs to 1. A failure must stay scoped to its own direct frame.
+static void Redirects() {
+  client::Dispatcher workers(1);
+  client::Plan plan;
+  for (size_t i = 0; i < 7; ++i) plan.Add(1 + i % 3, i);
+  const auto groups = plan.Split(1);
+  std::vector<StatResult> rows(7);
+  for (unsigned i = 0; i < 3; ++i) rows[i].entry = {std::to_string(i), Inode{3 - i} << 16, false, 0};
+  rows[3].entry = {"local", 65537, false, 42};
+  rows[4].entry = {"dir", 65536, true, 0};
+  rows[5].status = Error(KYTESTORE_NOT_FOUND);
+  rows[6].entry = {"other", 65538, false, 0};
+  unsigned calls = 0;
+  auto send = [&](uint16_t owner, const Request& req, Reply& reply) {
+    ++calls;
+    CHECK(req.direct && req.op == Op::Lookup && req.batch.size() <= 2);
+    OK(Validate(req, owner, 4));
+    if (owner == 2) return Error(KYTESTORE_UNAVAILABLE);
+    CHECK(owner == 0);
+    for (const auto& item : req.batch) {
+      Decoder d(item.name);
+      auto id = d.U64();
+      CHECK(d.Done());
+      if (id == 131072)
+        reply.results.push_back({Error(KYTESTORE_NOT_FOUND), {}});
+      else
+        reply.results.push_back({{}, {"", id, false, id + 1}});
+    }
+    return Status{};
+  };
+  CHECK(client::CompleteLookups(workers, groups, 2, rows, send).code == KYTESTORE_UNAVAILABLE);
+  CHECK(calls == 3 && rows[0].entry.name == "0" && rows[0].entry.size == rows[0].entry.inode + 1);
+  CHECK(rows[1].status.code == KYTESTORE_NOT_FOUND && rows[1].entry.inode == 0);
+  CHECK(rows[2].entry.name == "2" && rows[2].entry.size == 65537);
+  CHECK(rows[3].entry.size == 42 && rows[4].entry.directory && rows[5].status.code == KYTESTORE_NOT_FOUND);
+  CHECK(rows[6].status.code == KYTESTORE_UNAVAILABLE && rows[6].entry.inode == 0);
+  for (unsigned fault = 0; fault < 4; ++fault) {
+    auto copy = rows;
+    auto invalid = [&](uint16_t owner, const Request& req, Reply& reply) {
+      OK(send(owner, req, reply));
+      CHECK(reply.results.size() == 2);
+      if (fault == 0) reply.results.pop_back();
+      if (fault == 1) ++reply.results.back().entry.inode;
+      if (fault == 2) reply.results.back().entry.directory = true;
+      if (fault == 3) reply.results.back().data = "unexpected";
+      return Status{};
+    };
+    CHECK(client::CompleteLookups(workers, groups, 2, copy, invalid).code == KYTESTORE_PROTOCOL_ERROR);
+    for (unsigned i : {0, 2}) CHECK(copy[i].status.code == KYTESTORE_PROTOCOL_ERROR && !copy[i].entry.inode);
+    CHECK(copy[3].entry.size == 42);
+  }
+}
+}  // namespace neofs::test
+
+int main() {
+  neofs::test::BeforeOpen();
+  neofs::test::Resolution();
+  neofs::test::Redirects();
+}

@@ -1,0 +1,65 @@
+#pragma once
+#include <memory>
+
+#include "index/placement.h"
+#include "neofs/types.h"
+
+namespace neofs::client {
+// RPC boundary. Each name is a single component under an already resolved parent.
+// The installed SDK resolves paths and checks filesystem identity before entering this layer.
+class InodeClient {
+ public:
+  InodeClient();
+  ~InodeClient();
+  InodeClient(const InodeClient&) = delete;
+  InodeClient& operator=(const InodeClient&) = delete;
+  Status Open(const Options& options);
+  Status GetFilesystemInfo(FilesystemInfo& out) const;
+
+  Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;
+  Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryLayout layout) const;
+  Status GetDirectoryShards(Inode parent, std::vector<uint16_t>& out) const;
+  Status CreateFile(Inode parent, std::string_view name, Entry& out, std::string_view data = {}) const;
+  Status ShardFor(Inode parent, std::string_view name, uint16_t& shard) const;
+  Status Lookup(Inode parent, std::string_view name, Entry& out) const;
+  Status ReadFile(Inode parent, std::string_view name, std::string& data) const;
+  Status WriteFile(Inode parent, std::string_view name, std::string_view data) const;
+  Status PRead(Inode parent, std::string_view name, uint64_t offset, uint32_t length, std::string& out) const;
+  Status PReadMany(Inode parent, const std::vector<RangeInput>& ranges, std::vector<BatchResult>& out) const;
+  Status PWrite(Inode parent, std::string_view name, uint64_t offset, std::string_view bytes) const;
+  Status Append(Inode parent, std::string_view name, std::string_view bytes, uint64_t& offset) const;
+  Status Truncate(Inode parent, std::string_view name, uint64_t size) const;
+  Status OpenFile(Inode parent, std::string_view name, FileHandle& out) const;
+  Status RenewFile(FileHandle handle) const;
+  Status CloseFile(FileHandle handle) const;
+  Status PRead(FileHandle handle, uint64_t offset, uint32_t length, std::string& out) const;
+  Status PWrite(FileHandle handle, uint64_t offset, std::string_view data) const;
+  Status Append(FileHandle handle, std::string_view data, uint64_t& offset) const;
+  Status Truncate(FileHandle handle, uint64_t size) const;
+  Status Unlink(Inode parent, std::string_view name) const;
+  Status Rmdir(Inode parent, std::string_view name) const;
+  Status Rename(Inode parent, std::string_view name, Inode new_parent, std::string_view new_name,
+                RenameMode mode = RenameMode::kNoReplace) const;
+  Status ListFiles(Inode directory, std::string_view cursor, uint32_t limit, Listing& out) const;
+  Status ListShard(Inode directory, uint16_t shard, std::string_view cursor, uint32_t limit, Listing& out) const;
+  Status LookupMany(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
+                    ReadOrder order = ReadOrder::kInput) const;
+  Status ReadFiles(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
+                   ReadOrder order = ReadOrder::kInput) const;
+  Status CreateFiles(Inode parent, const std::vector<FileInput>& files, std::vector<BatchResult>& out) const;
+  Status IngestFiles(Inode parent, const std::vector<std::string>& paths, std::vector<BatchResult>& out,
+                     IngestOptions options = {}) const;
+  Status IngestFiles(Inode parent, const std::vector<FileSource>& files, std::vector<BatchResult>& out,
+                     IngestOptions options = {}) const;
+  Status WriteFiles(Inode parent, const std::vector<FileInput>& files, std::vector<BatchResult>& out) const;
+  Status UnlinkMany(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out) const;
+  Status RenameMany(Inode parent, Inode new_parent, const std::vector<RenameInput>& moves,
+                    std::vector<BatchResult>& out, RenameMode mode = RenameMode::kNoReplace) const;
+  Status GetStats(uint16_t shard, Stats& out) const;
+  ClientStats GetClientStats() const;  // Local snapshot, all zeros before Open. No network traffic.
+
+ private:
+  class Impl;
+  std::unique_ptr<Impl> impl_;
+};
+}  // namespace neofs::client

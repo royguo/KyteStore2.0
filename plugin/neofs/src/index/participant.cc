@@ -1,0 +1,163 @@
+#include "index/filesystem.h"
+
+namespace neofs {
+namespace {
+constexpr uint64_t kParticipant = 1, kDecision = 2;
+Status Conflict() { return Error(KYTESTORE_CONFLICT); }
+std::string Marker(uint64_t id, uint8_t state) {
+  Encoder e;
+  e.U64(id);
+  e.U8(state);
+  return std::move(e.bytes);
+}
+}  // namespace
+Status FileSystem::Open(PublishedPrefix expected) {
+  auto s = journal_.Recover(parents_, expected,
+                            [this] { return config_.verify_on_open ? VerifyCatalog(journal_, config_) : Status{}; });
+  if (!s.ok()) return s;
+  Tables t(journal_);
+  std::string bytes;
+  s = t.Get(kTransactions, kParticipant, 0, bytes);
+  if (s.code == KYTESTORE_NOT_FOUND) return {};
+  if (!s.ok()) return s;
+  Decoder d(bytes);
+  serial_ = d.U64();
+  lock_ = static_cast<Lock>(d.U8());
+  if (!serial_ || lock_ > Lock::Applied || !d.Done()) return Error(KYTESTORE_CORRUPTION);
+  return {};
+}
+Status FileSystem::EditMove(const Move& m, bool preview) {
+  Tables t(journal_);
+  auto& r = m.edit;
+  auto count = config_.options.shard_count;
+  bool rename = IsRename(r.op);
+  auto src = Route(r.parent, r.name, count);
+  auto dst = rename ? Route(r.destination, r.data, count) : src;
+  // The parent may be an immutable striped anchor owned elsewhere. Its
+  // own participant verifies existence before a decision can be recorded.
+  for (auto id : {r.parent, r.destination})
+    if (id && id != kRoot && Local(id) && !parents_.Contains(id)) return Error(KYTESTORE_NOT_FOUND);
+  auto verify = [&](Inode parent, const std::string& name, Inode expected) -> Status {
+    const Record* row;
+    auto s = t.Fetch(parent, Key(name), row);
+    if (!s.ok()) return s;
+    if (!row) return expected ? Conflict() : Status{};
+    return row->inode == expected && row->directory == m.directory ? Status{} : Conflict();
+  };
+  if (src == config_.shard) {
+    auto s = verify(r.parent, r.name, m.source);
+    if (s.ok()) s = t.Set(r.parent, Key(r.name), std::nullopt);
+    if (!s.ok()) return s;
+  }
+  if (rename && dst == config_.shard) {
+    auto s = verify(r.destination, r.data, m.target);
+    if (s.ok()) s = t.Set(r.destination, Key(r.data), Record{m.source, m.directory, {}});
+    if (!s.ok()) return s;
+  }
+  const auto victim = rename ? m.target : m.source;
+  if (victim && Local(victim)) {
+    if (m.directory) {
+      if (IsStriped(victim)) return Error(KYTESTORE_UNSUPPORTED);
+      if (parents_.ParentOf(victim) != (rename ? r.destination : r.parent)) return Conflict();
+      if (!Empty(victim)) return Error(KYTESTORE_BUSY);
+      if (dst != config_.shard) {
+        auto s = t.Drop(kParentLinks, victim);
+        if (!s.ok()) return s;
+      }
+    } else {
+      auto s = DeleteFile(t, victim);
+      if (!s.ok()) return s;
+    }
+  }
+  // A local name already encodes its directory's parent. Only a foreign
+  // name needs an extra durable parent edge on the directory home.
+  const bool source_home = rename && m.directory && Local(m.source);
+  if (source_home) {
+    if (parents_.ParentOf(m.source) != r.parent) return Conflict();
+    Status s;
+    if (dst != config_.shard) {
+      Encoder e;
+      e.U64(r.destination);
+      s = t.Put(kParentLinks, m.source, 0, std::move(e.bytes));
+    } else if (src != config_.shard)
+      s = t.Drop(kParentLinks, m.source);
+    if (!s.ok()) return s;
+  }
+  auto s = t.Put(kTransactions, kParticipant, 0, Marker(m.serial, static_cast<uint8_t>(Lock::Applied)));
+  if (s.ok()) s = t.Stage(config_.capacity, preview);
+  if (!s.ok() || preview) return s;
+  // Only the inode homes change their links, after staging the edit and its Applied marker.
+  // A same-parent move can change the durable representation while keeping this link intact.
+  if (m.directory && victim && Local(victim)) parents_.Erase(victim);
+  if (source_home && r.parent != r.destination) parents_.Move(m.source, r.destination);
+  lock_ = Lock::Applied;
+  return {};
+}
+Status FileSystem::Participate(const Request& r, Reply& out) {
+  auto phase = static_cast<Phase>(r.limit);
+  auto count = config_.options.shard_count;
+  Tables t(journal_);
+  if (phase == Phase::LoadDecision || phase == Phase::SaveDecision) {
+    if (config_.shard) return Conflict();
+    if (phase == Phase::LoadDecision) {
+      auto s = t.Get(kTransactions, kDecision, 0, out.data);
+      if (s.code == KYTESTORE_NOT_FOUND) {
+        out.data = Move{}.Encode();
+        return {};
+      }
+      return s;
+    }
+    Move m;
+    if (!m.Decode(r.data, count)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    auto s = t.Put(kTransactions, kDecision, 0, r.data);
+    return s.ok() ? t.Stage(config_.capacity) : s;
+  }
+  if (phase == Phase::Inspect) {
+    if (lock_ != Lock::Released) return Error(KYTESTORE_BUSY);
+    const Record* row;
+    auto s = t.Fetch(r.parent, Key(r.name), row);
+    if (s.ok() && row) out.entries.push_back(row->Describe(r.name));
+    return s;
+  }
+  if (phase == Phase::Parent) {
+    auto parent = parents_.ParentOf(r.parent);
+    if (!parent) return Error(KYTESTORE_NOT_FOUND);
+    Encoder e;
+    e.U64(parent);
+    out.data = std::move(e.bytes);
+    return {};
+  }
+  Move m;
+  if (!m.Decode(r.data, count) || m.state == Decision::Idle || !m.Participants(count).contains(config_.shard))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (m.serial < serial_) return Conflict();
+  auto persist = [&](Lock lock) {
+    auto s = t.Put(kTransactions, kParticipant, 0, Marker(m.serial, static_cast<uint8_t>(lock)));
+    if (s.ok()) s = t.Stage(config_.capacity);
+    if (s.ok()) {
+      serial_ = m.serial;
+      lock_ = lock;
+    }
+    return s;
+  };
+  if (phase == Phase::Prepare) {
+    if (m.serial == serial_) return lock_ == Lock::Prepared ? Status{} : Conflict();
+    if (lock_ != Lock::Released || m.state != Decision::Preparing) return Conflict();
+    auto s = EditMove(m, true);
+    return s.ok() ? persist(Lock::Prepared) : s;
+  }
+  if (phase == Phase::Apply) {
+    if (m.serial != serial_ || m.state != Decision::Committed) return Conflict();
+    // Release only follows a full set of acknowledged applies. Repeating
+    // recovery after partial unlock cannot execute an old edit twice.
+    return lock_ == Lock::Prepared ? EditMove(m, false) : Status{};
+  }
+  if (phase != Phase::Release) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (m.serial == serial_ && lock_ == Lock::Released) return {};
+  if ((lock_ != Lock::Released && m.serial != serial_) ||
+      ((m.state == Decision::Committed) != (lock_ == Lock::Applied)))
+    return Conflict();
+  // Record even an abort that overtook a delayed prepare.
+  return persist(Lock::Released);
+}
+}  // namespace neofs

@@ -1,0 +1,197 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "kytestore/cpp/status.h"
+
+namespace neofs {
+using Status = kytestore::Status;
+using Inode = uint64_t;
+// A lease survives NM process restarts. Renew explicitly before expiration.
+// Treat the token as opaque and close the handle as soon as it is no longer needed.
+inline constexpr uint64_t kFileLeaseMs = 60000;
+struct FileHandle {
+  Inode inode = 0;     // Stable owner and file identity.
+  uint64_t token = 0;  // Never reused within the same formatted filesystem.
+};
+enum class RenameMode { kNoReplace, kReplace };
+// Select how StatMany and ReadFiles pack owner-local requests. Results always follow the input order.
+enum class ReadOrder { kInput, kDirectoryHash };
+enum class DirectoryLayout { kLocal, kStriped };
+
+struct DirectoryOptions {
+  // Fixed at creation. One local shard by default, at most the formatted shard count.
+  // Wider directories are permanent. Their children choose their own layout.
+  uint32_t stripe_count = 1;
+};
+// An ordering hint for bulk ingest. Use ShardFor to determine placement for any directory.
+uint64_t DirectoryHash(std::string_view name);
+inline constexpr size_t kMaxPathBytes = 4096;  // Including slashes, excluding any string terminator.
+inline constexpr uint32_t kMaxFileBytes =
+    4096;  // Whole-file IO bound and extent block size. Ingest supports larger inputs.
+inline constexpr uint32_t kMaxRangeBytes = 256u << 10;  // Max bytes in a single positioned or append request.
+inline constexpr uint32_t kDefaultRpcMergeFileSizeUpperLimit =
+    256u << 10;  // Maximum file size in bytes for RPC merging by default.
+inline constexpr uint32_t kMaxRpcMergeFileSizeUpperLimit =
+    1u << 20;                                             // Largest configurable per-file RPC merge limit in bytes.
+inline constexpr uint32_t kMaxIngestRpcBytes = 4u << 20;  // Payload only, excludes routing and names.
+inline constexpr uint32_t kMaxIngestRpcFiles = 256;       // Also bounds a single transaction's directory edits.
+inline constexpr uint32_t kMaxList = 512;
+inline constexpr uint32_t kMaxBatch = 64;            // Per data read or ordinary mutation RPC.
+inline constexpr uint32_t kMaxLookupRpcItems = 256;  // Names or direct inode IDs per metadata-only lookup RPC.
+inline constexpr uint32_t kMaxRenameBatch = 65536;   // Name pairs per RenameMany call, split by the SDK.
+inline constexpr uint32_t kMaxReadBatch = 4096;      // Per client lookup or read window.
+inline constexpr uint32_t kMaxIngestBatch = 4096;    // Per unordered, create-only ingest window.
+
+struct ResourceLimits {
+  uint32_t cpu_cores = 0;     // Logical CPUs. Zero inherits the available capacity.
+  uint64_t memory_bytes = 0;  // Bytes. Zero selects automatic sizing.
+};
+
+// Opt in at single-threaded Linux process startup only. Restricts CPU affinity and lowers the
+// hard virtual address-space limit for the whole process. Never called implicitly by Sdk::Open.
+Status SetProcessLimits(ResourceLimits limits);
+
+struct ClientStats {
+  uint64_t read_rpcs = 0;    // Peer sends for PRead, PReadMany, ReadFiles and StatMany, including retries.
+  uint64_t duplicates = 0;   // Repeated names answered from another slot of the same read window.
+  uint64_t rejected = 0;     // Calls rejected at local admission before sending any request.
+  uint32_t parallelism = 0;  // Maximum participating threads for one batch, including the caller.
+  uint32_t max_calls = 0;    // Maximum number of active foreground calls on this SDK.
+  uint64_t work_bytes = 0;   // Budget for in-flight foreground reservations.
+  uint64_t create_rpcs = 0;  // Batched creates and stream frame sends, including retries.
+  uint64_t peer_rpcs = 0;    // All foreground SDK-to-owner attempts, including redirects and retries.
+};
+
+struct Options {
+  std::string coordinator_endpoints;  // Comma-separated Coordinator seed addresses.
+  uint16_t namespace_id = 1;          // One filesystem per existing business namespace.
+  uint16_t shard_count = 0;           // Zero discovers the formatted count. Nonzero requires an exact match.
+  uint32_t ipv4 = 0x7f000001;         // Bind and advertise this IPv4 address in host byte order.
+  uint16_t batch_parallelism = 0;     // Zero sizes from the CPU budget. Explicit 1..16 is capped by resources.
+  uint16_t port = 0;                  // Local TCP peer port, zero lets the OS select it.
+  ResourceLimits resources{};         // Per-instance sizing for helpers, queues and managed memory. No process changes.
+  uint32_t max_lookups_per_rpc = kMaxLookupRpcItems;  // 1..256 per owner, including foreign inode lookups.
+};
+
+struct FilesystemInfo {
+  uint64_t cluster_id = 0;     // High half of the immutable superblock Blob ID.
+  uint64_t filesystem_id = 0;  // Low half, unique within the cluster.
+  uint16_t version = 0;        // On-disk format version.
+  uint16_t namespace_id = 0;   // Business namespace holding this filesystem.
+  uint16_t shard_count = 0;    // Physical metadata owners, numbered from zero.
+  uint32_t segments = 0;       // Maximum live segments per owner, excluding temporary GC output.
+  uint64_t segment_bytes = 0;  // Maximum bytes per segment including framing.
+  uint32_t rpc_merge_filesize_upper_limit =
+      kDefaultRpcMergeFileSizeUpperLimit;  // Largest file in bytes eligible for RPC merging, set at mkfs.
+  bool operator==(const FilesystemInfo&) const = default;
+};
+
+struct FileInfo {
+  bool IsStriped() const;  // Whether this directory has a permanent distributed layout.
+  std::string name;        // Final component bytes, or "/" for the root.
+  Inode inode = 0;         // Stable across moves, including cross-shard rename. Zero means unset.
+  bool directory = false;  // True for directories, false for regular files.
+  uint64_t size = 0;       // File length in bytes, zero for directories.
+};
+
+using Entry = FileInfo;  // A directory listing returns the same attributes as Stat.
+
+// Positioned reads are independent. Results include the full file size
+// and the returned bytes (possibly short at EOF) in caller order.
+struct RangeInput {
+  std::string name;     // Single filename relative to the batch directory.
+  uint64_t offset = 0;  // Start in bytes from the beginning of the file.
+  uint32_t length = 0;  // Requested bytes before EOF truncation.
+};
+struct FileInput {
+  std::string name;    // One component in the batch's parent directory.
+  std::string data{};  // Whole file contents, including embedded NULs.
+};
+
+struct IngestOptions {
+  uint32_t rpc_buffer_bytes =
+      kMaxIngestRpcBytes;  // File payload per request, 256 KiB..4 MiB. Names and framing are extra.
+  uint32_t max_files_per_rpc = kMaxIngestRpcFiles;  // 1..256 small files per owner-local request.
+};
+
+// A synchronous pull source. Keep the data stable until IngestFiles returns.
+// Each file is requested in order. Different files may run concurrently.
+struct FileSource {
+  std::string name;   // One component relative to the batch parent.
+  uint64_t size = 0;  // Exact byte count. A zero-size source needs no reader.
+  std::function<Status(uint64_t, uint32_t, std::string&)> read;  // Offset, exact requested length and output buffer.
+};
+
+struct RenameInput {
+  std::string name;    // Source component under the common source parent.
+  std::string target;  // Destination component under the common destination parent.
+};
+struct BatchResult {
+  Status status;       // Per-item outcome. A rejected name does not cancel its neighbors.
+  Entry entry;         // Set for successful lookups, reads and creates (including ingests).
+  std::string data{};  // File bytes for successful ReadFiles and PReadMany items, including embedded NULs.
+};
+
+using StatResult = BatchResult;  // StatMany returns only status and entry. The data field stays empty.
+
+struct Listing {
+  std::vector<Entry> entries;  // Direct children only, in stripe and hash order.
+  std::string next;            // Opaque binary continuation for this directory. Empty at end.
+};
+
+struct Stats {
+  uint64_t pages = 0;                  // Live metadata pages across all index types.
+  uint64_t tail_bytes = 0;             // Published bytes in the current segment, including obsolete versions.
+  uint64_t live_bytes = 0;             // Live metadata, including inline contents and headers.
+  uint64_t page_reads = 0;             // Demand reads that missed the page cache, excluding GC and recovery.
+  uint64_t read_ranges = 0;            // Number of physical extents submitted across demand read calls.
+  uint64_t gap_bytes = 0;              // Extra bytes read to join adjacent extents.
+  uint64_t read_calls = 0;             // Demand Blob SDK PRead and MultiPRead groups, excluding retries.
+  uint64_t page_hits = 0;              // Demand reads satisfied by the cache.
+  uint64_t appends = 0;                // Successful journal appends excluding checkpoint outputs.
+  uint64_t syncs = 0;                  // Successful journal Sync calls excluding checkpoint outputs.
+  uint64_t mutations = 0;              // Committed namespace or file changes, including those folded into a GC.
+  uint64_t collections = 0;            // Completed space-driven segment replacements since startup.
+  uint64_t copied_bytes = 0;           // Bytes written by space-driven GC, including the triggering change.
+  uint64_t replay_bytes = 0;           // Length of the previous head on startup.
+  uint64_t segments = 0;               // Published Meta Blob count including the active head.
+  uint64_t storage_bytes = 0;          // Bytes in reachable Meta Blobs, before replication.
+  uint64_t checkpoint_bytes = 0;       // Bytes written for the current checkpoint, including references.
+  uint64_t recovery_page_bytes = 0;    // Additional bytes for directory parents and delta base images.
+  uint64_t relocation_read_bytes = 0;  // Page and content read bytes for relocation, including coalescing gaps.
+  uint64_t relocated_bytes = 0;     // Previously committed page and content bytes copied during recovery or cleaning.
+  uint64_t delta_pages = 0;         // Pages with durable deltas, pinned inside the cache budget.
+  uint64_t delta_records = 0;       // Number of delta records in confirmed foreground stripes.
+  uint64_t delta_bytes = 0;         // Encoded delta records, including the tag and length.
+  uint64_t append_us = 0;           // Time in normal stripe serialization to Blob and Append, in microseconds.
+  uint64_t sync_us = 0;             // Normal foreground Blob Sync time, in microseconds.
+  uint64_t read_us = 0;             // Demand miss service time including page checks, in microseconds.
+  uint64_t recovery_us = 0;         // Startup through publication of a new lease head, in microseconds.
+  uint64_t cleaning_us = 0;         // Cumulative foreground rotation time, in microseconds.
+  uint64_t content_hits = 0;        // Individual contents returned by the immutable extent cache.
+  uint64_t content_ranges = 0;      // Demand extents for out-of-page contents, included in read_ranges.
+  uint64_t data_segments = 0;       // Reachable Data Blobs, separate from journal segments.
+  uint64_t data_storage_bytes = 0;  // Occupied bytes across reachable Data Blobs.
+  uint64_t data_live_bytes = 0;     // Live record bytes including reverse headers.
+  uint64_t data_appends = 0;        // Packed Data Blob append calls.
+  uint64_t data_syncs = 0;          // Published Data Blob prefixes.
+  uint64_t data_bytes = 0;          // Stored Data Blob bytes, including reverse records.
+  uint64_t data_gc_bytes = 0;       // Live file bytes relocated during data cleaning.
+  uint64_t data_gc_scanned = 0;     // Reverse record bytes inspected during data cleaning.
+  uint64_t pending_unlinks = 0;     // Unlinked large files waiting for bounded extent removal.
+  uint64_t data_gc_read_bytes = 0;  // Backend bytes fetched while scanning Data Blobs, including read-ahead.
+  uint64_t data_gc_skipped = 0;     // Retired bytes skipped via record-aligned ranges.
+  uint64_t data_gc_pending = 0;     // Data Blobs logically retired since the last checkpoint.
+  uint64_t data_gc_catalog_scans = 0;  // Calls that actually searched the Data Blob catalog.
+  uint64_t data_gc_retired = 0;        // Data Blobs removed from the reachable set.
+  uint64_t sparse_segments = 0;        // Additional low-utilization segments evacuated on confirmed head switches.
+  uint64_t reclaimed_bytes = 0;        // Net decrease in reachable segment bytes during head switches.
+  uint64_t appended_bytes = 0;         // Cumulative normal foreground stripes, including frame envelopes.
+};
+
+}  // namespace neofs

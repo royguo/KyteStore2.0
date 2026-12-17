@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(NeoFSExample LANGUAGES CXX)
+find_package(NeoFS CONFIG REQUIRED)
+add_executable(neofs_list list.cc)
+target_link_libraries(neofs_list PRIVATE NeoFS::neofs_sdk)

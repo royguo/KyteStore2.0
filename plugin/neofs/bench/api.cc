@@ -1,0 +1,403 @@
+#include <filesystem>
+#include <fstream>
+
+#include "workload.h"
+
+namespace neofs::bench {
+void Workload::ApiRound(uint32_t round) {
+  round_ = round;
+  auto& setup = *clients_.front();
+  const auto shards = options_.shard_count;
+  auto local = std::max(65536u, count_);
+  FilesystemInfo format;
+  Verify(setup.GetFilesystemInfo(format), "format");
+  Phase("GetFilesystemInfo", local, [&](Sdk& s, size_t) {
+    FilesystemInfo info;
+    Verify(s.GetFilesystemInfo(info), "format");
+    Require(info == format, "filesystem identity");
+  });
+  Phase("GetClientStats", local, [&](Sdk& s, size_t) { Require(s.GetClientStats().max_calls > 0, "client limits"); });
+  Phase("GetDirectoryShards", local, [&](Sdk& s, size_t) {
+    std::vector<uint16_t> result;
+    Verify(s.GetDirectoryShards("/", result), "root shards");
+    Require(result.size() == shards, "root width");
+  });
+  Phase("ShardFor", local, [&](Sdk& s, size_t i) {
+    uint16_t shard = 0;
+    Verify(s.ShardFor("/", names_[i], shard), "placement");
+    Require(shard < shards, "placement bounds");
+  });
+  std::vector<uint64_t> hashes;
+  for (const auto& name : names_) hashes.push_back(DirectoryHash(name));
+  Phase("DirectoryHash", local, [&](Sdk&, size_t i) { Require(DirectoryHash(names_[i]) == hashes[i], "stable hash"); });
+  Phase("Mkdir", count_, [&](Sdk& s, size_t i) {
+    Entry e;
+    Verify(s.Mkdir("/", names_[i], e, DirectoryOptions{1}), "local directory");
+    Require(e.directory && !e.IsStriped(), "local layout");
+  });
+  Phase("Rmdir", count_, [&](Sdk& s, size_t i) { Verify(s.Rmdir("/", names_[i]), "local removal"); });
+  // A striped directory is permanent on this disposable filesystem.
+  auto width = std::min(128u, count_);
+  std::vector<Entry> dirs(width);
+  const auto prefix = "api-" + std::to_string(round) + "-";
+  Phase("Mkdir.layout", width, [&](Sdk& s, size_t i) {
+    Verify(s.Mkdir("/", prefix + names_[i], dirs[i], DirectoryLayout::kStriped), "striped directory");
+    Require(dirs[i].directory && dirs[i].IsStriped(), "striped layout");
+  });
+  Phase("IsStriped", local, [&](Sdk&, size_t i) { Require(dirs[i % width].IsStriped(), "striped bit"); });
+  DirectoryHandle dir;
+  const auto path = "/" + dirs.front().name;
+  Verify(setup.OpenDir(path, dir), "open dataset");
+  Phase("OpenDir", count_, [&](Sdk& s, size_t) {
+    DirectoryHandle opened;
+    Verify(s.OpenDir(path, opened), "open directory");
+  });
+  Paths(prefix);
+  FilesByName(dir);
+  Lists(dir);
+  FilesByHandle(dir);
+  Moves(dir);
+  Batches(dir);
+  Listing empty;
+  Verify(setup.ListFiles(dir, "", 1, empty), "final listing");
+  Require(empty.entries.empty() && empty.next.empty(), "residual files");
+}
+
+// Use local directories to keep renames within one shard. Exclude file path
+// construction and setup from the timings, include ancestor resolution.
+void Workload::Paths(const std::string& prefix) {
+  const unsigned n = std::min(count_, 256u);
+  std::vector<std::string> dirs, paths, moved;
+  for (unsigned i = 0; i < n; ++i) {
+    dirs.push_back("/" + prefix + "path-" + names_[i]);
+    paths.push_back(dirs.back() + "/item");
+    moved.push_back(dirs.back() + "/moved");
+  }
+  Phase("Mkdir.path", n, [&](Sdk& s, size_t i) {
+    Entry e;
+    Verify(s.Mkdir(dirs[i], e), "create parent");
+  });
+  Phase("Mkdir.path.layout", n, [&](Sdk& s, size_t i) {
+    Entry e;
+    Verify(s.Mkdir(dirs[i] + "/child", e, DirectoryLayout::kLocal), "create child");
+  });
+  Phase("CreateFile.path", n, [&](Sdk& s, size_t i) {
+    Entry e;
+    Verify(s.CreateFile(paths[i], e, value_), "create by path");
+  });
+  Phase("Stat.path", n, [&](Sdk& s, size_t i) {
+    FileInfo info;
+    Verify(s.Stat(paths[i], info), "stat by path");
+    Require(info.name == "item" && info.size == value_.size() && !info.directory, "stat attributes");
+  });
+  Phase("ReadFile.path", n, [&](Sdk& s, size_t i) {
+    std::string data;
+    Verify(s.ReadFile(paths[i], data), "read by path");
+    Require(data == value_, "path contents");
+  });
+  Phase("WriteFile.path", n, [&](Sdk& s, size_t i) { Verify(s.WriteFile(paths[i], replacement_), "write by path"); });
+  Phase("PWrite.path", n, [&](Sdk& s, size_t i) { Verify(s.PWrite(paths[i], 0, value_), "positioned write"); });
+  Phase("PRead.path", n, [&](Sdk& s, size_t i) {
+    std::string data;
+    Verify(s.PRead(paths[i], 0, value_.size(), data), "positioned read");
+    Require(data == value_, "positioned contents");
+  });
+  Phase("Append.path", n, [&](Sdk& s, size_t i) {
+    uint64_t offset;
+    Verify(s.Append(paths[i], "x", offset), "append by path");
+    Require(offset == value_.size(), "path append offset");
+  });
+  Phase("Truncate.path", n, [&](Sdk& s, size_t i) { Verify(s.Truncate(paths[i], 0), "truncate by path"); });
+  std::vector<FileHandle> handles(n);
+  Phase("OpenFile.path", n, [&](Sdk& s, size_t i) { Verify(s.OpenFile(paths[i], handles[i]), "open by path"); });
+  for (auto h : handles) Verify(clients_.front()->CloseFile(h), "release file");
+  Phase("Rename.path", n, [&](Sdk& s, size_t i) { Verify(s.Rename(paths[i], moved[i]), "rename by path"); });
+  Phase("Unlink.path", n, [&](Sdk& s, size_t i) { Verify(s.Unlink(moved[i]), "unlink by path"); });
+  Phase("Rmdir.path", n, [&](Sdk& s, size_t i) { Verify(s.Rmdir(dirs[i] + "/child"), "remove child"); });
+  for (auto& dir : dirs) Verify(clients_.front()->Rmdir(dir), "remove path parent");
+}
+
+void Workload::FilesByName(DirectoryHandle dir) {
+  Phase("CreateFile", count_, [&](Sdk& s, size_t i) {
+    Entry e;
+    Verify(s.CreateFile(dir, names_[i], e, value_), "create");
+    Require(!e.directory && e.size == value_.size() && e.inode, "create attributes");
+    ids_[i] = e.inode;
+  });
+  Require(std::unordered_set<Inode>(ids_.begin(), ids_.end()).size() == count_, "unique identities");
+  auto reads = count_ * passes_;
+  Phase("Stat", reads, [&](Sdk& s, size_t i) {
+    Entry e;
+    Verify(s.Stat(dir, names_[i], e), "lookup");
+    Require(e.inode == ids_[i] && e.size == value_.size(), "lookup identity");
+  });
+  std::vector<std::string> absent;
+  for (const auto& name : names_) absent.push_back("no-" + name);
+  Phase("Stat.miss", reads, [&](Sdk& s, size_t i) {
+    Entry e;
+    Require(s.Stat(dir, absent[i], e).code == KYTESTORE_NOT_FOUND, "absent lookup");
+  });
+  Phase("ReadFile", reads, [&](Sdk& s, size_t i) {
+    std::string bytes;
+    Verify(s.ReadFile(dir, names_[i], bytes), "whole read");
+    Require(bytes == value_, "whole read bytes");
+  });
+  Phase("WriteFile", count_, [&](Sdk& s, size_t i) { Verify(s.WriteFile(dir, names_[i], replacement_), "replace"); });
+  Phase("PRead.name", reads, [&](Sdk& s, size_t i) {
+    std::string bytes;
+    Verify(s.PRead(dir, names_[i], 0, value_.size(), bytes), "positioned read");
+    Require(bytes == replacement_, "replaced bytes");
+  });
+  Phase("PWrite.name", count_,
+        [&](Sdk& s, size_t i) { Verify(s.PWrite(dir, names_[i], 0, value_), "positioned overwrite"); });
+  Phase("PWrite.partial", count_,
+        [&](Sdk& s, size_t i) { Verify(s.PWrite(dir, names_[i], value_.size() / 2, "p"), "partial overwrite"); });
+  Phase("Append.name", count_, [&](Sdk& s, size_t i) {
+    uint64_t offset;
+    Verify(s.Append(dir, names_[i], replacement_, offset), "append");
+    Require(offset == value_.size(), "append offset");
+  });
+  auto expected = value_;
+  expected[value_.size() / 2] = 'p';
+  expected += replacement_;
+  Phase("PRead.extended", reads, [&](Sdk& s, size_t i) {
+    std::string data;
+    Verify(s.PRead(dir, names_[i], 0, expected.size(), data), "two ranges");
+    Require(data == expected, "append bytes");
+  });
+  Phase("Truncate.name", count_,
+        [&](Sdk& s, size_t i) { Verify(s.Truncate(dir, names_[i], value_.size()), "truncate"); });
+  // Cover both block-aligned replacement and two partial boundary blocks.
+  const auto n = std::min(count_, 64u);
+  std::string large(128u << 10, 'b');
+  Phase("PWrite.128KiB", n, [&](Sdk& s, size_t i) { Verify(s.PWrite(dir, names_[i], 0, large), "large overwrite"); });
+  std::string middle(large.size() - 2, 'c');
+  Phase("PWrite.unaligned", n,
+        [&](Sdk& s, size_t i) { Verify(s.PWrite(dir, names_[i], 1, middle), "unaligned overwrite"); });
+  large.replace(1, middle.size(), middle);
+  Phase("PRead.128KiB", n * passes_, [&](Sdk& s, size_t i) {
+    std::string data;
+    Verify(s.PRead(dir, names_[i % n], 0, large.size(), data), "large read");
+    Require(data == large, "boundary contents");
+  });
+  expected.resize(value_.size());
+  for (unsigned i = 0; i < n; ++i)
+    Verify(clients_.front()->WriteFile(dir, names_[i], expected), "restore small contents");
+  Phase("GetStats", count_, [&](Sdk& s, size_t i) {
+    Stats stats;
+    Verify(s.GetStats(i % options_.shard_count, stats), "owner statistics");
+    Require(stats.segments > 0, "active segment");
+  });
+}
+
+void Workload::FilesByHandle(DirectoryHandle dir) {
+  std::vector<FileHandle> handles(count_);
+  Phase("OpenFile", count_, [&](Sdk& s, size_t i) {
+    Verify(s.OpenFile(dir, names_[i], handles[i]), "open");
+    Require(handles[i].inode == ids_[i] && handles[i].token, "open identity");
+  });
+  Phase("RenewFile", count_, [&](Sdk& s, size_t i) { Verify(s.RenewFile(handles[i]), "renew"); });
+  auto expected = value_;
+  expected[value_.size() / 2] = 'p';
+  Phase("PRead.handle", count_ * passes_, [&](Sdk& s, size_t i) {
+    std::string data;
+    Verify(s.PRead(handles[i], 0, value_.size() + 1, data), "handle read");
+    Require(data == expected, "truncated bytes");
+  });
+  Phase("PWrite.handle", count_,
+        [&](Sdk& s, size_t i) { Verify(s.PWrite(handles[i], 0, replacement_), "handle overwrite"); });
+  Phase("Append.handle", count_, [&](Sdk& s, size_t i) {
+    uint64_t offset;
+    Verify(s.Append(handles[i], value_, offset), "handle append");
+    Require(offset == value_.size(), "handle append offset");
+  });
+  expected = replacement_ + value_;
+  Phase("PRead.handle.extended", count_, [&](Sdk& s, size_t i) {
+    std::string data;
+    Verify(s.PRead(handles[i], 0, expected.size(), data), "handle extended");
+    Require(data == expected, "handle append bytes");
+  });
+  Phase("Truncate.handle", count_,
+        [&](Sdk& s, size_t i) { Verify(s.Truncate(handles[i], value_.size()), "handle truncate"); });
+  Phase("CloseFile", count_, [&](Sdk& s, size_t i) { Verify(s.CloseFile(handles[i]), "close"); });
+}
+
+void Workload::Lists(DirectoryHandle dir) {
+  auto& setup = *clients_.front();
+  // Collect real cursors in a stable directory. Time only full pages and
+  // verify every listing against its expected identities.
+  for (bool local : {false, true}) {
+    struct Page {
+      uint16_t owner;          // Shard for a local walk, ignored for a global walk.
+      std::string cursor;      // Exclusive start returned by the previous page.
+      std::vector<Inode> ids;  // Expected listing order before the next mutation.
+    };
+    std::vector<Page> pages;
+    std::unordered_set<Inode> seen;
+    const auto width = std::min<uint32_t>(64, std::max(1u, count_ / options_.shard_count));
+    auto list = [&](Sdk& s, const Page& page, Listing& out) {
+      Verify(local ? s.ListShard(dir, page.owner, page.cursor, width, out) : s.ListFiles(dir, page.cursor, width, out),
+             "list");
+    };
+    for (uint16_t shard = 0; shard < (local ? options_.shard_count : 1); ++shard) {
+      std::string cursor;
+      do {
+        Page page{shard, cursor, {}};
+        Listing out;
+        list(setup, page, out);
+        for (auto& entry : out.entries) {
+          Require(!entry.directory && entry.size == value_.size() && seen.insert(entry.inode).second,
+                  "listed identity");
+          page.ids.push_back(entry.inode);
+        }
+        if (page.ids.size() == width) pages.push_back(std::move(page));
+        cursor = std::move(out.next);
+      } while (!cursor.empty());
+    }
+    Require(!pages.empty() && seen == std::unordered_set<Inode>(ids_.begin(), ids_.end()), "complete listing");
+    Phase(
+        local ? "ListShard" : "ListFiles", count_ * passes_,
+        [&](Sdk& s, size_t i) {
+          auto& page = pages[i % pages.size()];
+          Listing out;
+          list(s, page, out);
+          Require(out.entries.size() == width, "page width");
+          for (size_t j = 0; j < width; ++j) Require(out.entries[j].inode == page.ids[j], "page order");
+        },
+        width);
+  }
+}
+
+void Workload::Moves(DirectoryHandle dir) {
+  auto& setup = *clients_.front();
+  // A cross-owner move reserves entire participating shards. Measure
+  // serialized transactions separately, without hiding BUSY behind retries.
+  if (options_.shard_count > 1) {
+    auto n = std::min(count_, 32u);
+    std::vector<std::string> away;
+    for (unsigned i = 0; i < n; ++i) away.push_back(Target(dir, names_[i], true));
+    Phase(
+        "Rename.cross", n, [&](Sdk& s, size_t i) { Verify(s.Rename(dir, names_[i], dir, away[i]), "move out"); }, 1, 1);
+    Phase("ReadFile.moved", n * passes_, [&](Sdk& s, size_t i) {
+      std::string data;
+      Verify(s.ReadFile(dir, away[i % n], data), "read after move");
+      Require(data == replacement_, "foreign contents");
+    });
+    for (unsigned i = 0; i < n; ++i) Verify(setup.Rename(dir, away[i], dir, names_[i]), "move back");
+  }
+  std::vector<std::string> renamed;
+  for (auto& name : names_) renamed.push_back(Target(dir, name));
+  Phase("Rename", count_, [&](Sdk& s, size_t i) { Verify(s.Rename(dir, names_[i], dir, renamed[i]), "local rename"); });
+  for (unsigned i = 0; i < count_; ++i) {
+    Entry e;
+    Verify(setup.Stat(dir, renamed[i], e), "after rename");
+    Require(e.inode == ids_[i] && e.size == value_.size(), "renamed identity");
+  }
+  Phase("Unlink", count_, [&](Sdk& s, size_t i) { Verify(s.Unlink(dir, renamed[i]), "unlink"); });
+}
+
+static void CheckBatch(const Status& s, const std::vector<BatchResult>& rows, unsigned width, const char* name) {
+  Verify(s, name);
+  Require(rows.size() == width, name);
+  for (const auto& row : rows) Verify(row.status, name);
+}
+void Workload::Batches(DirectoryHandle dir) {
+  struct Input {
+    std::vector<std::string> names;   // Original names in caller order.
+    std::vector<std::string> moved;   // Same-shard targets.
+    std::vector<FileInput> files;     // Owned inputs, reused after create for overwrite.
+    std::vector<std::string> paths;   // Prepared local inputs, excluded from the timed section.
+    std::vector<FileSource> sources;  // Callback sources used for the final ingest.
+    std::vector<RangeInput> ranges;   // Full first block of each file.
+    std::vector<RenameInput> moves;   // One distinct pair per file.
+  };
+  const auto n = count_ / batch_;
+  std::vector<Input> groups(n);
+  for (unsigned i = 0; i < count_; ++i) {
+    auto& g = groups[i / batch_];
+    auto& name = names_[i];
+    g.names.push_back(name);
+    g.files.push_back({name, value_});
+    g.sources.push_back({name, value_.size(), [this](uint64_t p, uint32_t count, std::string& data) {
+                           data.assign(value_, p, count);
+                           return Status{};
+                         }});
+    g.ranges.push_back({name, 0, static_cast<uint32_t>(value_.size())});
+    g.moved.push_back(Target(dir, name));
+    g.moves.push_back({name, g.moved.back()});
+  }
+  auto phase = [&](const char* label, auto call, unsigned passes = 1) {
+    Phase(
+        label, n * passes,
+        [&](Sdk& s, size_t i) {
+          std::vector<BatchResult> rows;
+          auto status = call(s, groups[i % n], rows);
+          CheckBatch(status, rows, batch_, label);
+        },
+        batch_);
+  };
+  phase("CreateFiles", [&](Sdk& s, const Input& g, auto& out) { return s.CreateFiles(dir, g.files, out); });
+  auto verify = [&](auto& rows, const auto& g, const auto& data) {
+    Require(rows.size() == batch_, "read count");
+    for (unsigned j = 0; j < batch_; ++j)
+      Require(rows[j].entry.name == g.names[j] && rows[j].data == data, "ordered data");
+  };
+  phase(
+      "StatMany",
+      [&](Sdk& s, const Input& g, auto& out) {
+        auto status = s.StatMany(dir, g.names, out);
+        if (status.ok()) verify(out, g, std::string{});
+        return status;
+      },
+      passes_);
+  phase(
+      "ReadFiles",
+      [&](Sdk& s, const Input& g, auto& out) {
+        auto status = s.ReadFiles(dir, g.names, out);
+        if (status.ok()) verify(out, g, value_);
+        return status;
+      },
+      passes_);
+  for (auto& group : groups)
+    for (auto& file : group.files) file.data = replacement_;
+  phase("WriteFiles", [&](Sdk& s, const Input& g, auto& out) { return s.WriteFiles(dir, g.files, out); });
+  phase(
+      "PReadMany",
+      [&](Sdk& s, const Input& g, auto& out) {
+        auto status = s.PReadMany(dir, g.ranges, out);
+        if (status.ok()) verify(out, g, replacement_);
+        return status;
+      },
+      passes_);
+  phase("RenameMany", [&](Sdk& s, const Input& g, auto& out) { return s.RenameMany(dir, dir, g.moves, out); });
+  phase("UnlinkMany", [&](Sdk& s, const Input& g, auto& out) { return s.UnlinkMany(dir, g.moved, out); });
+  {
+    auto prefix = (std::filesystem::temp_directory_path() / "neofs-ingest-XXXXXX").string();
+    Require(mkdtemp(prefix.data()) != nullptr, "local input directory");
+    for (auto& g : groups) {
+      for (const auto& f : g.files) {
+        g.paths.push_back(prefix + "/" + f.name);
+        std::ofstream file(g.paths.back(), std::ios::binary);
+        file.write(f.data.data(), f.data.size());
+        file.close();
+        Require(file.good(), "local input");
+      }
+    }
+    phase("IngestFiles.local", [&](Sdk& s, const Input& g, auto& out) { return s.IngestFiles(dir, g.paths, out); });
+    std::filesystem::remove_all(prefix);
+  }
+  auto check_and_remove = [&](const std::string& expected) {
+    auto& setup = *clients_.front();
+    for (auto& g : groups) {
+      std::vector<BatchResult> rows;
+      Verify(setup.ReadFiles(dir, g.names, rows), "ingest verification");
+      verify(rows, g, expected);
+      auto status = setup.UnlinkMany(dir, g.names, rows);
+      CheckBatch(status, rows, batch_, "cleanup");
+    }
+  };
+  check_and_remove(replacement_);
+  phase("IngestFiles.callback", [&](Sdk& s, const Input& g, auto& out) { return s.IngestFiles(dir, g.sources, out); });
+  check_and_remove(value_);
+}
+}  // namespace neofs::bench

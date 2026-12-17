@@ -1,0 +1,133 @@
+#pragma once
+
+#include <memory>
+#include <variant>
+
+#include "neofs/types.h"
+
+namespace neofs {
+// An immutable directory identity for repeated calls, including from other SDKs on this filesystem.
+// Follows renames. Does not pin a deleted directory, hold a lease or require a close operation.
+class DirectoryHandle {
+ public:
+  DirectoryHandle() = default;  // Invalid until OpenDir succeeds.
+
+ private:
+  friend class Sdk;
+  uint64_t cluster_ = 0;     // Cluster half of the superblock identity.
+  uint64_t filesystem_ = 0;  // Filesystem half. Reformatting invalidates old handles.
+  Inode directory_ = 0;      // Resolved directory, independent of its current path.
+};
+
+// Accept either an absolute path (borrowed for this call only) or an OpenDir result.
+using DirectoryRef = std::variant<std::string_view, DirectoryHandle>;
+
+// Open once, then share among threads. Stop callers before destruction.
+// Use absolute paths without empty components, "." or "..". Each name is 1..255 bytes without NUL or slash.
+// A path walk observes each directory in turn. There is no snapshot across RPCs.
+// Transport failures after submission can return OUTCOME_UNKNOWN. Reconcile via Stat or ReadFile.
+class Sdk {
+ public:
+  Sdk();
+  ~Sdk();
+  Sdk(const Sdk&) = delete;
+  Sdk& operator=(const Sdk&) = delete;
+  Status Open(const Options& options);
+  Status GetFilesystemInfo(FilesystemInfo& out) const;  // Cached at Open.
+
+  // "/" resolves locally. Reopen a path to follow its current binding after a rename or replacement.
+  Status OpenDir(std::string_view path, DirectoryHandle& out) const;
+  Status Stat(std::string_view path, FileInfo& out) const;
+  Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const;
+  // Resolve the parent once. Duplicate names share one result. Inspect each status in input order.
+  // Hash ordering improves page reuse across large random windows without changing result order.
+  Status StatMany(DirectoryRef parent, const std::vector<std::string>& names, std::vector<StatResult>& out,
+                  ReadOrder order = ReadOrder::kDirectoryHash) const;
+
+  // The layout is immutable. kStriped selects all formatted shards even on a single-shard filesystem.
+  Status Mkdir(std::string_view path, Entry& out, DirectoryOptions options = {}) const;
+  Status Mkdir(std::string_view path, Entry& out, DirectoryLayout layout) const;
+  Status Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;
+  Status Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryLayout layout) const;
+  Status Rmdir(std::string_view path) const;
+  Status Rmdir(DirectoryRef parent, std::string_view name) const;
+  // Pass an empty cursor initially, then the last successful next. Stop when next is empty.
+  Status ListFiles(DirectoryRef directory, std::string_view cursor, uint32_t limit, Listing& out) const;
+  // Independent cursors for parallel enumeration. Placement is computed locally for a handle.
+  Status ListShard(DirectoryRef directory, uint16_t shard, std::string_view cursor, uint32_t limit, Listing& out) const;
+  Status GetDirectoryShards(DirectoryRef directory, std::vector<uint16_t>& out) const;
+  Status ShardFor(DirectoryRef parent, std::string_view name, uint16_t& shard) const;
+
+  // Whole-file IO up to kMaxFileBytes. Create is exclusive. Write replaces an existing regular file.
+  Status CreateFile(std::string_view path, Entry& out, std::string_view data = {}) const;
+  Status CreateFile(DirectoryRef parent, std::string_view name, Entry& out, std::string_view data = {}) const;
+  Status ReadFile(std::string_view path, std::string& data) const;
+  Status ReadFile(DirectoryRef parent, std::string_view name, std::string& data) const;
+  Status WriteFile(std::string_view path, std::string_view data) const;
+  Status WriteFile(DirectoryRef parent, std::string_view name, std::string_view data) const;
+  Status Unlink(std::string_view path) const;
+  Status Unlink(DirectoryRef parent, std::string_view name) const;
+
+  // File handles carry a lease. Renew before kFileLeaseMs and close after the last use.
+  Status OpenFile(std::string_view path, FileHandle& out) const;
+  Status OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out) const;
+  Status RenewFile(FileHandle handle) const;
+  Status CloseFile(FileHandle handle) const;
+  // Offsets and lengths are bytes, at most kMaxRangeBytes per IO. Short reads at EOF succeed.
+  // Unwritten ranges read as zero. Append returns the offset assigned by the inode owner.
+  Status PRead(std::string_view path, uint64_t offset, uint32_t length, std::string& out) const;
+  Status PRead(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length, std::string& out) const;
+  Status PRead(FileHandle handle, uint64_t offset, uint32_t length, std::string& out) const;
+  Status PWrite(std::string_view path, uint64_t offset, std::string_view data) const;
+  Status PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const;
+  Status PWrite(FileHandle handle, uint64_t offset, std::string_view data) const;
+  Status Append(std::string_view path, std::string_view data, uint64_t& offset) const;
+  Status Append(DirectoryRef parent, std::string_view name, std::string_view data, uint64_t& offset) const;
+  Status Append(FileHandle handle, std::string_view data, uint64_t& offset) const;
+  Status Truncate(std::string_view path, uint64_t size) const;
+  Status Truncate(DirectoryRef parent, std::string_view name, uint64_t size) const;
+  Status Truncate(FileHandle handle, uint64_t size) const;
+
+  // Atomic per pair, including cross-owner moves. Replace accepts a regular file or an empty local
+  // directory of matching type. A prepared participant can temporarily return BUSY.
+  Status Rename(std::string_view path, std::string_view target, RenameMode mode = RenameMode::kNoReplace) const;
+  Status Rename(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name,
+                RenameMode mode = RenameMode::kNoReplace) const;
+  // Validate before dispatch. Reads accept 1..kMaxReadBatch names. Equal names share one result.
+  // Multiple requests can execute concurrently, without a cross-request snapshot. CreateFiles, WriteFiles
+  // and UnlinkMany accept 1..kMaxBatch items. Results have input order. Always check individual statuses.
+  // On a failed dispatch, other shards may succeed. Reconcile uncertain writes before retrying.
+  // For a window created with IngestFiles, kDirectoryHash groups adjacent file extents together.
+  Status ReadFiles(DirectoryRef parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
+                   ReadOrder order = ReadOrder::kInput) const;
+  // Up to kMaxReadBatch ranges, each <= kMaxRangeBytes, 16 MiB total. Misses are per item.
+  Status PReadMany(DirectoryRef parent, const std::vector<RangeInput>& ranges, std::vector<BatchResult>& out) const;
+  Status CreateFiles(DirectoryRef parent, const std::vector<FileInput>& files, std::vector<BatchResult>& out) const;
+  // Create 1..kMaxIngestBatch distinct files in one parent. Bad inputs (including duplicate names)
+  // leave out unchanged and send no mutation. Existing names return ALREADY_EXISTS per item.
+  // Requests commit independently, even on one shard. After dispatch, out has one slot per input in
+  // input order. A call error does not roll back other requests. OK can still include item errors.
+  // Use a fresh out per call. Verify OUTCOME_UNKNOWN with ReadFiles or PReadMany before retrying missing names.
+  // Local regular files use their basenames. Keep paths and contents stable until return.
+  // A missing path, symlink or non-regular file fails preflight. Later I/O errors are per item.
+  Status IngestFiles(DirectoryRef parent, const std::vector<std::string>& paths, std::vector<BatchResult>& out,
+                     IngestOptions options = {}) const;
+  // Each callback fills exactly the requested length (at most kMaxRangeBytes).
+  // A short read fails that item. Partial files have no directory entry and expire after inactivity.
+  Status IngestFiles(DirectoryRef parent, const std::vector<FileSource>& files, std::vector<BatchResult>& out,
+                     IngestOptions options = {}) const;
+  Status WriteFiles(DirectoryRef parent, const std::vector<FileInput>& files, std::vector<BatchResult>& out) const;
+  Status UnlinkMany(DirectoryRef parent, const std::vector<std::string>& names, std::vector<BatchResult>& out) const;
+  // Validate 1..kMaxRenameBatch pairs before dispatch. Owner-local requests run in order per shard.
+  // A mixed window preserves input order around each individually coordinated cross-shard pair.
+  // Atomic per pair. Check every status in input order and reconcile uncertain outcomes before retrying.
+  Status RenameMany(DirectoryRef parent, DirectoryRef new_parent, const std::vector<RenameInput>& moves,
+                    std::vector<BatchResult>& out, RenameMode mode = RenameMode::kNoReplace) const;
+  Status GetStats(uint16_t shard, Stats& out) const;
+  ClientStats GetClientStats() const;  // Local snapshot, all zeros before Open. No network traffic.
+
+ private:
+  class Impl;
+  std::unique_ptr<Impl> impl_;
+};
+}  // namespace neofs

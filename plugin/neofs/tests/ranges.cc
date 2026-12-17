@@ -1,0 +1,194 @@
+// Validate the client planner, wire limits, FIFO execution and reply scatter
+// together with a durable in-process store. The cluster probe adds redirection.
+#include "client/ranges.h"
+
+#include "index/filesystem.h"
+#include "memory.h"
+#include "server/request_group.h"
+
+namespace neofs::test {
+namespace {
+void RangeContract() {
+  size_t bytes = 0;
+  std::vector<RangeInput> input;
+  auto budget = [&] { return client::RangeBudget(kRoot, 1, input, bytes).code; };
+  CHECK(budget() == KYTESTORE_INVALID_ARGUMENT);
+  input.assign(kMaxBatch, {"a", 0, kMaxRangeBytes});
+  CHECK(budget() == KYTESTORE_OK && bytes == (16u << 20));
+  input.push_back({"b", 0, 1});
+  CHECK(budget() == KYTESTORE_REQUEST_TOO_LARGE);
+  input = {{"x", 0, kMaxRangeBytes + 1}};
+  CHECK(budget() == KYTESTORE_REQUEST_TOO_LARGE);
+  input = {{"x", UINT64_MAX, 0}};
+  CHECK(budget() == KYTESTORE_INVALID_ARGUMENT);
+  input = {{"a", 0, 1}, {"bad/name", 0, 1}};
+  CHECK(budget() == KYTESTORE_INVALID_ARGUMENT);
+  Request r{Op::ReadRanges};
+  CHECK(!Mutates(r.op));
+  CHECK(!Validate(r, 0, 1).ok());
+  r.batch.assign(4, {"x", RangeSpec(0, kMaxRangeBytes)});
+  OK(Validate(r, 0, 1));
+  r.batch.push_back({"b", RangeSpec(1, 1)});
+  CHECK(Validate(r, 0, 1).code == KYTESTORE_REQUEST_TOO_LARGE);
+  r.batch[0].data.pop_back();
+  CHECK(Validate(r, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+  r.batch = {{"x", RangeSpec(0, 1)}};
+  r.direct = true;
+  CHECK(!Validate(r, 0, 1).ok());
+  Encoder id;
+  id.U64(65536);
+  r.parent = 65536;
+  r.batch[0].name = id.bytes;
+  OK(Validate(r, 0, 1));
+  r.token = 5;
+  CHECK(!Validate(r, 0, 1).ok());
+  Reply max;
+  max.results.assign(4, {{}, {"", 65536, false, 1ull << 34}, std::string(kMaxRangeBytes, 'a')});
+  auto wire = EncodeReply(max, KYTESTORE_OK);
+  CHECK(wire.size() <= kMessageBytes);
+  Reply decoded;
+  OK(DecodeReply(wire, decoded, kMaxBatch, true));
+  decoded = {};
+  CHECK(!DecodeReply(wire, decoded, kMaxBatch).ok());
+  max.results.push_back({{}, {"", 65536, false, 1}, "b"});
+  decoded = {};
+  CHECK(!DecodeReply(EncodeReply(max, KYTESTORE_OK), decoded, kMaxBatch, true).ok());
+}
+void QueuedRanges() {
+  Memory disk;
+  Config config;
+  config.cache_pages = 0;
+  FileSystem fs(config, disk);
+  OK(fs.Open());
+  auto write = [&](Request r) {
+    Reply reply;
+    fs.Attach(r);
+    OK(fs.Apply(r, reply));
+    OK(fs.Commit(1));
+    return reply;
+  };
+  auto id = write({Op::Create, kRoot, "sample"}).entries.front().inode;
+  write({Op::PWrite, kRoot, "sample", 0, std::string(8192, 'x')});
+  Job a, b, barrier;
+  a.request = {Op::ReadRanges, kRoot};
+  a.request.batch.assign(kMaxBatch, {"sample", RangeSpec(0, 4096)});
+  b.request = a.request;
+  b.request.batch[0] = {"absent", RangeSpec(0, 100)};
+  b.request.batch[1] = {"sample", RangeSpec(8190, 4096)};
+  b.request.batch[2] = {"sample", RangeSpec(8192, 4096)};
+  barrier.request = {Op::PWrite, kRoot, "sample", 0, "new"};
+  GroupPolicy policy(0);
+  auto prefix = [&](std::array<Job*, 3> jobs, size_t expected) {
+    CHECK(policy.Count({jobs.begin(), jobs.end()}) == expected);
+    CHECK(CompatiblePrefix(jobs) == expected);
+  };
+  prefix({&a, &b, &a}, 2);
+  std::array<Job*, 3> q{&a, &b, &barrier};
+  uint32_t mutations = 0;
+  auto before = fs.Counters();
+  OK(ApplyGroup(fs, std::span(q).first(2), mutations));
+  CHECK(fs.Counters().content_ranges - before.content_ranges == 1);
+  CHECK(!mutations && a.reply.results.size() == kMaxBatch && b.reply.results.size() == kMaxBatch);
+  for (const auto& entry : a.reply.results) CHECK(entry.status.ok() && entry.data == std::string(4096, 'x'));
+  CHECK(b.reply.results[0].status.code == KYTESTORE_NOT_FOUND && !b.reply.results[0].entry.inode);
+  CHECK(b.reply.results[1].status.ok() && b.reply.results[1].data == "xx");
+  CHECK(b.reply.results[2].status.ok() && b.reply.results[2].data.empty());
+  a.reply.results.back().data[0] = 'a';
+  CHECK(b.reply.results.back().data[0] == 'x');
+  a.reply = {};
+  b.reply = {};
+  a.request.batch.resize(1);
+  b.request.batch.resize(1);
+  prefix({&a, &barrier, &b}, 1);
+  prefix({&a, &b, &barrier}, 2);
+  b.request.parent = id;
+  prefix({&a, &b, &barrier}, 1);
+  b.request.parent = kRoot;
+  Encoder key;
+  key.U64(id);
+  b.request.direct = true;
+  b.request.batch[0] = {key.bytes, RangeSpec(3, 5)};
+  prefix({&a, &b, &barrier}, 1);
+  a.request = b.request;
+  a.request.batch[0].data = RangeSpec(0, 8);
+  prefix({&a, &b, &barrier}, 2);
+  OK(ApplyGroup(fs, std::span(q).first(2), mutations));
+  CHECK(a.reply.results[0].data == "xxxxxxxx" && b.reply.results[0].data == "xxxxx");
+  b.request.batch[0].data.pop_back();
+  prefix({&a, &b, &barrier}, 1);
+  b.request = a.request;
+  a.request.batch.assign(3, {key.bytes, RangeSpec(0, kMaxRangeBytes)});
+  b.request.batch.assign(1, {key.bytes, RangeSpec(0, kMaxRangeBytes)});
+  prefix({&a, &b, &b}, 2);
+  b.request.batch.push_back({key.bytes, RangeSpec(0, 1)});
+  prefix({&a, &b, &barrier}, 1);
+  const Request* pair[]{&a.request, &b.request};
+  Reply reply;
+  CHECK(!fs.ReadGroup(pair, reply).ok() && reply.results.empty());
+}
+void GatherRanges(bool cold) {
+  Memory disk;
+  Config config;
+  config.cache_pages = cold ? 0 : 128;
+  FileSystem fs(config, disk);
+  OK(fs.Open());
+  auto run = [&](Request r) {
+    Reply reply;
+    fs.Attach(r);
+    OK(fs.Apply(r, reply));
+    if (Mutates(r.op)) OK(fs.Commit(1));
+    return reply;
+  };
+  auto id = run({Op::Create, kRoot, "x", 0, "hello"}).entries.at(0).inode;
+  run({Op::PWrite, kRoot, "x", 8192, "abc"});
+  run({Op::Mkdir, kRoot, "dir"});
+  std::vector<RangeInput> items = {{"x", 0, 5},       {"x", 4, 8191}, {"no", 0, 1},  {"x", 8190, 13}, {"x", 0, 5},
+                                   {"x", 8195, 4096}, {"x", 8, 0},    {"dir", 0, 1}, {"x", 4094, 8}};
+  std::vector<BatchResult> out;
+  std::atomic<uint64_t> duplicates = 0;
+  client::Dispatcher dispatcher(1);
+  size_t calls = 0;
+  auto call = [&](uint16_t shard, const Request& req, Reply& reply) {
+    CHECK(shard == 0);
+    ++calls;
+    Request wire{};
+    CHECK(DecodeRequest(EncodeRequest(req), wire));
+    return DecodeReply(EncodeReply(run(wire), KYTESTORE_OK), reply, kMaxBatch, true);
+  };
+  const auto before = fs.Counters();
+  OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, call));
+  CHECK(calls == 1 && duplicates == 1 && out.size() == items.size());
+  CHECK(out[0].data == "hello" && out[4].data == "hello");
+  CHECK(out[1].data == "o" + std::string(8187, 0) + "abc");
+  CHECK(out[2].status.code == KYTESTORE_NOT_FOUND);
+  CHECK(out[3].data == std::string(2, 0) + "abc");
+  CHECK(out[5].data.empty() && out[6].data.empty());
+  CHECK(out[7].status.code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(out[8].data == std::string(8, 0));
+  for (unsigned i : {0u, 1u, 3u, 4u, 5u, 6u, 8u}) {
+    OK(out[i].status);
+    CHECK(out[i].entry.name == "x" && out[i].entry.inode == id && out[i].entry.size == 8195);
+  }
+  CHECK(fs.Counters().syncs == before.syncs);
+  items.clear();
+  for (unsigned i = 0; i < 9; ++i) items.push_back({"x", i, kMaxRangeBytes});
+  calls = 0;
+  OK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, call));
+  CHECK(calls == 3 && out.size() == 9);
+  for (unsigned i = 0; i < 9; ++i) CHECK(out[i].data.size() == 8195 - i);
+  auto truncated = [&](uint16_t shard, const Request& r, Reply& reply) {
+    auto s = call(shard, r, reply);
+    if (!r.batch.empty()) reply.results.front().data.pop_back();
+    return s;
+  };
+  CHECK(client::ReadRanges(dispatcher, kRoot, 1, items, out, duplicates, truncated).code == KYTESTORE_PROTOCOL_ERROR);
+  for (auto& item : out) CHECK(item.status.code == KYTESTORE_PROTOCOL_ERROR && item.data.empty());
+}
+}  // namespace
+}  // namespace neofs::test
+int main() {
+  neofs::test::RangeContract();
+  neofs::test::QueuedRanges();
+  neofs::test::GatherRanges(false);
+  neofs::test::GatherRanges(true);
+}

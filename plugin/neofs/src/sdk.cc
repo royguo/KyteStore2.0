@@ -1,0 +1,249 @@
+#include "neofs/sdk.h"
+
+#include "client/inode_client.h"
+#include "client/path.h"
+
+namespace neofs {
+bool FileInfo::IsStriped() const { return directory && neofs::IsStriped(inode); }
+
+class Sdk::Impl {
+ public:
+  client::InodeClient ops;  // Owns the peer, cached format and admission budget.
+  FilesystemInfo info;      // Immutable identity, published only after a successful Open.
+
+  Status Open(const Options& options) {
+    auto s = ops.Open(options);
+    return s.ok() ? ops.GetFilesystemInfo(info) : s;
+  }
+  auto LookupDirectory() const {
+    return [this](Inode id, std::string_view name, Entry& out) { return ops.Lookup(id, name, out); };
+  }
+  Status Resolve(DirectoryRef ref, Inode& id) const {
+    if (!info.filesystem_id) return Error(KYTESTORE_CLOSED);
+    if (auto* path = std::get_if<std::string_view>(&ref))
+      return client::PathResolver::Resolve(*path, id, LookupDirectory());
+    const auto& handle = std::get<DirectoryHandle>(ref);
+    if (!handle.directory_ || handle.cluster_ != info.cluster_id || handle.filesystem_ != info.filesystem_id)
+      return {KYTESTORE_INVALID_ARGUMENT, "invalid directory handle for this filesystem"};
+    id = handle.directory_;
+    return {};
+  }
+
+  Status At(DirectoryRef ref, auto apply) const {
+    Inode id;
+    auto s = Resolve(ref, id);
+    return s.ok() ? apply(id) : s;
+  }
+
+  Status Parents(DirectoryRef from, DirectoryRef to, auto apply) const {
+    if (!info.filesystem_id) return Error(KYTESTORE_CLOSED);
+    Inode first, second;
+    Status s;
+    auto* a = std::get_if<std::string_view>(&from);
+    auto* b = std::get_if<std::string_view>(&to);
+    if (a && b) {
+      s = client::PathResolver::Pair(*a, *b, first, second, LookupDirectory());
+    } else {
+      s = Resolve(from, first);
+      if (s.ok()) s = Resolve(to, second);
+    }
+    return s.ok() ? apply(first, second) : s;
+  }
+};
+
+Sdk::Sdk() : impl_(std::make_unique<Impl>()) {}
+Sdk::~Sdk() = default;
+Status Sdk::Open(const Options& options) { return impl_->Open(options); }
+Status Sdk::GetFilesystemInfo(FilesystemInfo& out) const { return impl_->ops.GetFilesystemInfo(out); }
+Status Sdk::OpenDir(std::string_view path, DirectoryHandle& out) const {
+  Inode id;
+  auto s = impl_->Resolve(path, id);
+  if (!s.ok()) return s;
+  out.cluster_ = impl_->info.cluster_id;
+  out.filesystem_ = impl_->info.filesystem_id;
+  out.directory_ = id;
+  return {};
+}
+
+Status Sdk::Stat(std::string_view path, FileInfo& out) const {
+  if (path == "/") {
+    if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+    out = {"/", kRoot, true, 0};
+    return {};
+  }
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Stat(leaf.parent, leaf.name, out);
+}
+Status Sdk::Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Lookup(id, name, out); });
+}
+Status Sdk::StatMany(DirectoryRef parent, const std::vector<std::string>& names, std::vector<StatResult>& out,
+                     ReadOrder order) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.LookupMany(id, names, out, order); });
+}
+Status Sdk::Mkdir(std::string_view path, Entry& out, DirectoryOptions options) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Mkdir(leaf.parent, leaf.name, out, options);
+}
+Status Sdk::Mkdir(std::string_view path, Entry& out, DirectoryLayout layout) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Mkdir(leaf.parent, leaf.name, out, layout);
+}
+Status Sdk::Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryOptions options) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Mkdir(id, name, out, options); });
+}
+Status Sdk::Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryLayout layout) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Mkdir(id, name, out, layout); });
+}
+Status Sdk::Rmdir(std::string_view path) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Rmdir(leaf.parent, leaf.name);
+}
+Status Sdk::Rmdir(DirectoryRef parent, std::string_view name) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Rmdir(id, name); });
+}
+Status Sdk::ListFiles(DirectoryRef directory, std::string_view cursor, uint32_t limit, Listing& out) const {
+  return impl_->At(directory, [&](Inode id) { return impl_->ops.ListFiles(id, cursor, limit, out); });
+}
+Status Sdk::ListShard(DirectoryRef directory, uint16_t shard, std::string_view cursor, uint32_t limit,
+                      Listing& out) const {
+  return impl_->At(directory, [&](Inode id) { return impl_->ops.ListShard(id, shard, cursor, limit, out); });
+}
+Status Sdk::GetDirectoryShards(DirectoryRef directory, std::vector<uint16_t>& out) const {
+  return impl_->At(directory, [&](Inode id) { return impl_->ops.GetDirectoryShards(id, out); });
+}
+Status Sdk::ShardFor(DirectoryRef parent, std::string_view name, uint16_t& shard) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.ShardFor(id, name, shard); });
+}
+Status Sdk::CreateFile(std::string_view path, Entry& out, std::string_view data) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return CreateFile(leaf.parent, leaf.name, out, data);
+}
+Status Sdk::CreateFile(DirectoryRef parent, std::string_view name, Entry& out, std::string_view data) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.CreateFile(id, name, out, data); });
+}
+Status Sdk::ReadFile(std::string_view path, std::string& data) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return ReadFile(leaf.parent, leaf.name, data);
+}
+Status Sdk::ReadFile(DirectoryRef parent, std::string_view name, std::string& data) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.ReadFile(id, name, data); });
+}
+Status Sdk::WriteFile(std::string_view path, std::string_view data) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return WriteFile(leaf.parent, leaf.name, data);
+}
+Status Sdk::WriteFile(DirectoryRef parent, std::string_view name, std::string_view data) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.WriteFile(id, name, data); });
+}
+Status Sdk::Unlink(std::string_view path) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Unlink(leaf.parent, leaf.name);
+}
+Status Sdk::Unlink(DirectoryRef parent, std::string_view name) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Unlink(id, name); });
+}
+Status Sdk::OpenFile(std::string_view path, FileHandle& out) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return OpenFile(leaf.parent, leaf.name, out);
+}
+Status Sdk::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.OpenFile(id, name, out); });
+}
+Status Sdk::RenewFile(FileHandle handle) const { return impl_->ops.RenewFile(handle); }
+Status Sdk::CloseFile(FileHandle handle) const { return impl_->ops.CloseFile(handle); }
+Status Sdk::PRead(std::string_view path, uint64_t offset, uint32_t length, std::string& out) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return PRead(leaf.parent, leaf.name, offset, length, out);
+}
+Status Sdk::PRead(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
+                  std::string& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.PRead(id, name, offset, length, out); });
+}
+Status Sdk::PRead(FileHandle handle, uint64_t offset, uint32_t length, std::string& out) const {
+  return impl_->ops.PRead(handle, offset, length, out);
+}
+Status Sdk::PWrite(std::string_view path, uint64_t offset, std::string_view data) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return PWrite(leaf.parent, leaf.name, offset, data);
+}
+Status Sdk::PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.PWrite(id, name, offset, data); });
+}
+Status Sdk::PWrite(FileHandle handle, uint64_t offset, std::string_view data) const {
+  return impl_->ops.PWrite(handle, offset, data);
+}
+Status Sdk::Append(std::string_view path, std::string_view data, uint64_t& offset) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Append(leaf.parent, leaf.name, data, offset);
+}
+Status Sdk::Append(DirectoryRef parent, std::string_view name, std::string_view data, uint64_t& offset) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Append(id, name, data, offset); });
+}
+Status Sdk::Append(FileHandle handle, std::string_view data, uint64_t& offset) const {
+  return impl_->ops.Append(handle, data, offset);
+}
+Status Sdk::Truncate(std::string_view path, uint64_t size) const {
+  client::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Truncate(leaf.parent, leaf.name, size);
+}
+Status Sdk::Truncate(DirectoryRef parent, std::string_view name, uint64_t size) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Truncate(id, name, size); });
+}
+Status Sdk::Truncate(FileHandle handle, uint64_t size) const { return impl_->ops.Truncate(handle, size); }
+Status Sdk::Rename(std::string_view path, std::string_view target, RenameMode mode) const {
+  client::Leaf from, to;
+  if (!from.Split(path) || !to.Split(target)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Rename(from.parent, from.name, to.parent, to.name, mode);
+}
+Status Sdk::Rename(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name,
+                   RenameMode mode) const {
+  return impl_->Parents(parent, new_parent,
+                        [&](Inode src, Inode dst) { return impl_->ops.Rename(src, name, dst, new_name, mode); });
+}
+Status Sdk::ReadFiles(DirectoryRef parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
+                      ReadOrder order) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.ReadFiles(id, names, out, order); });
+}
+Status Sdk::PReadMany(DirectoryRef parent, const std::vector<RangeInput>& ranges, std::vector<BatchResult>& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.PReadMany(id, ranges, out); });
+}
+Status Sdk::CreateFiles(DirectoryRef parent, const std::vector<FileInput>& files, std::vector<BatchResult>& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.CreateFiles(id, files, out); });
+}
+Status Sdk::IngestFiles(DirectoryRef parent, const std::vector<std::string>& paths, std::vector<BatchResult>& out,
+                        IngestOptions options) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.IngestFiles(id, paths, out, options); });
+}
+Status Sdk::IngestFiles(DirectoryRef parent, const std::vector<FileSource>& files, std::vector<BatchResult>& out,
+                        IngestOptions options) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.IngestFiles(id, files, out, options); });
+}
+Status Sdk::WriteFiles(DirectoryRef parent, const std::vector<FileInput>& files, std::vector<BatchResult>& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.WriteFiles(id, files, out); });
+}
+Status Sdk::UnlinkMany(DirectoryRef parent, const std::vector<std::string>& names,
+                       std::vector<BatchResult>& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.UnlinkMany(id, names, out); });
+}
+Status Sdk::RenameMany(DirectoryRef parent, DirectoryRef new_parent, const std::vector<RenameInput>& moves,
+                       std::vector<BatchResult>& out, RenameMode mode) const {
+  return impl_->Parents(parent, new_parent,
+                        [&](Inode src, Inode dst) { return impl_->ops.RenameMany(src, dst, moves, out, mode); });
+}
+Status Sdk::GetStats(uint16_t shard, Stats& out) const { return impl_->ops.GetStats(shard, out); }
+ClientStats Sdk::GetClientStats() const { return impl_->ops.GetClientStats(); }
+}  // namespace neofs

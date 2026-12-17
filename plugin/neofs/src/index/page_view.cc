@@ -1,0 +1,78 @@
+#include "index/page_view.h"
+
+#include <stdexcept>
+
+namespace neofs {
+CompactPage::CompactPage(const Page& page) : CompactPage(Reserve(page)) { Fill(page); }
+CompactPage CompactPage::Reserve(const Page& page) {
+  Block::Layout plan;
+  for (const auto& [pos, row] : page) plan.Add(pos.name, RecordBytes(row));
+  return CompactPage(plan.Reserve());
+}
+void CompactPage::Fill(const Page& page) {
+  Encoder record;
+  for (const auto& [pos, r] : page) {
+    if (auto* ref = std::get_if<Payload>(&r.data)) cluster_ = ref->segment.high;
+    record.bytes.clear();
+    EncodeRecord(record, r);
+    block_.Append(pos.rank, pos.name, record.bytes);
+  }
+}
+
+RecordView CompactPage::Decode(std::string_view bytes) const {
+  Decoder d(bytes);
+  RecordView row{d.VarUInt(), false, {}};
+  // No outstanding local offsets exist in this in-memory representation. A zero
+  // segment ID cannot alias a committed extent. Disk input always goes through CheckPage.
+  if (!DecodeRecord(d, row, {cluster_, 0}, 0) || !d.Done()) throw std::logic_error("invalid cached record");
+  return row;
+}
+
+bool CompactPage::Find(const Position& key, RecordView& out) const {
+  std::string_view value;
+  if (!block_.Find(key.rank, key.name, value)) return false;
+  out = Decode(value);
+  return true;
+}
+
+void CompactPage::Expand(Page& out) const {
+  out = Page{};
+  out.reserve(block_.size());
+  block_.Visit([&](std::string_view prefix, std::string_view suffix, std::string_view value) {
+    std::string name;
+    name.reserve(prefix.size() + suffix.size());
+    name.append(prefix).append(suffix);
+    out.emplace(Key(std::move(name)), Own(Decode(value)));
+  });
+}
+
+bool CompactPage::AppendAfter(const Position& after, size_t limit, std::vector<Entry>& out) const {
+  // Only the first group can overlap the cursor. Once a name qualifies, all
+  // later names qualify regardless of hash collisions or deleted anchors.
+  bool past = after.name.empty();
+  return !block_.VisitFrom(after.rank, after.name, [&](auto prefix, auto tail, auto value) {
+    if (past && out.size() == limit) return false;
+    std::string name;
+    name.reserve(prefix.size() + tail.size());
+    name.append(prefix).append(tail);
+    if (!past) {
+      auto rank = DirectoryHash(name);
+      if (rank < after.rank || (rank == after.rank && name <= after.name)) return true;
+      past = true;
+      if (out.size() == limit) return false;
+    }
+    auto row = Decode(value);
+    out.push_back({std::move(name), row.inode, row.directory, row.Size()});
+    return true;
+  });
+}
+
+bool PageView::AppendAfter(const Position& after, size_t limit, std::vector<Entry>& out) const {
+  if (compact_) return compact_->AppendAfter(after, limit, out);
+  for (auto p = rows_->upper_bound(after); p != rows_->end(); ++p) {
+    if (out.size() == limit) return true;
+    out.push_back(p->second.Describe(p->first.name));
+  }
+  return false;
+}
+}  // namespace neofs

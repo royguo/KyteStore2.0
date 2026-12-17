@@ -1,0 +1,36 @@
+#pragma once
+
+#include <span>
+
+#include "storage/journal.h"
+
+namespace neofs {
+// The sequencer owns the index and journal. The service serializes access to remote confirmations.
+class Directory {
+ public:
+  Directory(const Config& config, Backend& backend)
+      : config_(config), journal_(config, backend), parents_(config.shard) {}
+  bool Local(Inode id) const { return static_cast<uint16_t>(id) == config_.shard; }
+  Status Open(PublishedPrefix expected = {}) { return journal_.Recover(parents_, expected); }
+  PublishedPrefix Prefix() const { return journal_.Prefix(); }
+  // Peer workers use only these two operations, serialized after recovery.
+  bool Confirmed(Inode id) { return parents_.Confirmed(id); }
+  void Remember(Inode id) { parents_.Remember(id); }
+  // The service verifies both remote anchors before enqueueing a request.
+  void Attach(const Request& r) { parents_.Attach(r.parent, r.destination); }
+  // The sequencer may share a gather across two full read batches, at most 512 KiB of
+  // file data. Keep each original request intact for validation and independent retry.
+  static constexpr size_t kMaxReadItems = 2 * kMaxBatch;
+  Status ReadGroup(std::span<const Request* const> requests, Reply& reply);
+  Status Commit(uint32_t mutations) { return journal_.Commit(mutations); }
+  CacheUsage Usage() const { return journal_.Usage(); }
+  const Stats& Counters() const { return journal_.Counters(); }
+
+ protected:
+  Status List(const Request& req, Reply& reply);
+  bool Empty(Inode dir) const;
+  Config config_;    // Shard and namespace identity used for admission and inode allocation.
+  Journal journal_;  // Dirty pages are private until Commit completes.
+  Parents parents_;  // Directory inode to parent for existence checks and rename cycle prevention.
+};
+}  // namespace neofs

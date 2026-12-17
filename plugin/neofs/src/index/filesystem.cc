@@ -1,0 +1,351 @@
+#include "index/filesystem.h"
+
+#include <unordered_map>
+
+#include "index/probe.h"
+
+namespace neofs {
+Status FileSystem::Commit(uint32_t mutations) {
+  // Keep the data buffers stable through the journal's publication barrier. On any error the group
+  // drains before the service can destroy this filesystem and reopen the previous confirmed prefix.
+  auto collections = journal_.Counters().collections;
+  WriteGroup writes;
+  auto s = data_.StartFlush(writes);
+  if (s.ok()) s = journal_.Commit(mutations, &writes);
+  if (!s.ok()) return s;
+  data_.Committed();
+  return cleaner_.AfterCommit(journal_, journal_.Counters().collections != collections);
+}
+static bool DecodeInode(const RecordView& row, FileView& file) {
+  auto* bytes = std::get_if<std::string_view>(&row.data);
+  return row.embedded && row.inode == kInodes && bytes && file.Decode(*bytes);
+}
+Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
+  struct Target {
+    PageKey key;        // Stable lookup key until every page has been visited.
+    Entry& entry;       // Caller-owned attribute slot.
+    std::string& data;  // Destination for a whole-file read.
+    Status* status;     // Null for a directory listing, which fails as a unit.
+  };
+  std::vector<Target> targets;
+  targets.reserve(reply.results.size() + reply.entries.size());
+  auto add = [&](Entry& e, std::string& bytes, Status* status) {
+    if (e.inode && !e.directory && Local(e.inode)) targets.push_back({{kInodes, NumberKey(e.inode)}, e, bytes, status});
+  };
+  for (auto& item : reply.results)
+    if (item.status.ok()) add(item.entry, item.data, &item.status);
+  for (auto& e : reply.entries) add(e, reply.data, nullptr);
+  std::vector<ContentRead> reads;
+  Status failure;
+  auto describe = [&](size_t i, const RecordView* row) {
+    auto& target = targets[i];
+    auto& e = target.entry;
+    FileView f;
+    if (row && !DecodeInode(*row, f)) {
+      failure = Error(KYTESTORE_CORRUPTION);
+      return;
+    }
+    if (!row || f.unlinked) {
+      if (!direct || !target.status)
+        failure = Error(KYTESTORE_CORRUPTION);
+      else {
+        e = {};
+        *target.status = Error(KYTESTORE_NOT_FOUND);
+      }
+      return;
+    }
+    e.size = f.size;
+    if (op != Op::Read) return;
+    if (e.size > kMaxFileBytes) {
+      e = {};
+      (target.status ? *target.status : failure) = Error(KYTESTORE_REQUEST_TOO_LARGE);
+    } else if (f.first.length)
+      reads.push_back({f.first, &target.data});
+    else
+      target.data = f.small;
+  };
+  auto s = ProbeRows(
+      journal_, targets.size(), [&](size_t i) -> const PageKey& { return targets[i].key; }, describe);
+  if (!s.ok()) return s;
+  if (!failure.ok()) return failure;
+  if (op != Op::Read) return {};
+  s = data_.Read(reads);
+  if (s.ok())
+    for (auto& item : reply.results)
+      if (item.status.ok()) item.data.resize(item.entry.size, 0);
+  return s;
+}
+Status FileSystem::ReadGroup(std::span<const Request* const> requests, Reply& out) {
+  if (lock_ != Lock::Released) return Error(KYTESTORE_BUSY);
+  if (!requests.empty() && requests.front()->op == Op::PRead) return ReadRanges(requests, out);
+  if (!requests.empty() && requests.front()->op == Op::ReadRanges) return RangeBatch(requests, out);
+  auto s = Directory::ReadGroup(requests, out);
+  return s.ok() ? Describe(out, requests.front()->op) : s;
+}
+Status FileSystem::Single(const Request& r, Reply& out) {
+  auto access = Mutates(r.op) ? Tables::Access::Edit : Tables::Access::Point;
+  if (r.op == Op::PRead && r.limit > kMaxFileBytes) access = Tables::Access::Scan;
+  Tables t(journal_, access);
+  Files files(t, data_, config_.inlined_filesize_upper_limit);
+  Inode id = r.parent;
+  if (!r.direct) {
+    if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
+    Record entry;
+    auto s = t.Find(r.parent, Key(r.name), entry);
+    if (!s.ok()) return s;
+    if (entry.directory) {
+      if (r.op != Op::Lookup)
+        return Error(IsStriped(entry.inode) && r.op == Op::Write ? KYTESTORE_UNSUPPORTED : KYTESTORE_INVALID_ARGUMENT);
+      out.entries.push_back(entry.Describe(r.name));
+      return {};
+    }
+    id = entry.inode;
+    if (static_cast<uint16_t>(id) != config_.shard) {
+      out.entries.push_back({r.name, id, false, 0});
+      return {};
+    }
+  }
+  if (r.token) {
+    if (r.op == Op::PRead) {
+      // Both keys are known before the first read. A gather still checks
+      // the lease before using any address from the inode.
+      auto inode = NumberKey(id);
+      PageKey token{kOpenFiles, NumberKey(id, r.token)};
+      auto s = t.Prefetch(kInodes, {&inode, 1}, {&token, 1});
+      if (!s.ok()) return s;
+    }
+    auto check = CheckOpen(t, id, r.token);
+    if (!check.ok()) return check;
+    // An open token pins the inode through unlink. Renewal edits just the
+    // lease. Close inspects the inode once, after removing this token.
+    if (r.op == Op::RenewFile || r.op == Op::CloseFile) return Handle(t, id, r, out);
+  }
+  if (r.op == Op::Write) {
+    const Files::Contents input{id, r.data};
+    auto s = files.Assign({&input, 1}, Op::Write);
+    return s.ok() ? t.Stage(config_.capacity) : s;
+  }
+  if (r.op == Op::Lookup) {
+    // A point Stat needs only EOF and link state. Decode inline bytes in place,
+    // just as for a batched lookup. Never copy them or open a Data Blob here.
+    return ProbeRow(journal_, kInodes, NumberKey(id), [&](const RecordView& row) {
+      FileView file;
+      if (!DecodeInode(row, file)) return Error(KYTESTORE_CORRUPTION);
+      if (file.unlinked) return Error(KYTESTORE_NOT_FOUND);
+      out.entries.push_back({r.name, id, false, file.size});
+      return Status{};
+    });
+  }
+  File file;
+  auto s = files.Load(id, file);
+  if (!s.ok()) return s;
+  if (file.unlinked && !r.token) return Error(KYTESTORE_NOT_FOUND);
+  if (r.op == Op::OpenFile) return Handle(t, id, r, out);
+  switch (r.op) {
+    case Op::Read:
+      if (file.size > kMaxFileBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+      return files.Read(id, file, 0, file.size, out.data);
+    case Op::PRead:
+      return files.Read(id, file, r.destination, r.limit, out.data);
+    case Op::PWrite:
+      s = files.Write(id, file, r.destination, r.data);
+      break;
+    case Op::Append: {
+      Encoder e;
+      e.U64(file.size);
+      out.data = std::move(e.bytes);
+      s = files.Write(id, file, file.size, r.data);
+      break;
+    }
+    case Op::Truncate:
+      s = files.Resize(id, file, r.destination);
+      break;
+    default:
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+  }
+  return s.ok() ? t.Stage(config_.capacity) : s;
+}
+Status FileSystem::Batch(const Request& r, Reply& out) {
+  const bool many = !r.batch.empty();
+  const auto n = many ? r.batch.size() : 1;
+  if (!parents_.Contains(r.parent)) {
+    if (!many) return Error(KYTESTORE_NOT_FOUND);
+    out.results.resize(n);
+    for (auto& item : out.results) item.status = Error(KYTESTORE_NOT_FOUND);
+    return {};
+  }
+  Tables t(journal_);
+  Files files(t, data_, config_.inlined_filesize_upper_limit);
+  std::vector<Position> keys;
+  keys.reserve(n);
+  if (many)
+    for (auto& item : r.batch) keys.push_back(Key(item.name));
+  else
+    keys.push_back(Key(r.name));
+  auto s = t.Prefetch(r.parent, keys);
+  if (!s.ok()) return s;
+  auto next = journal_.Next();
+  std::vector<BatchResult> results(n);
+  std::vector<Files::Contents> writes;
+  std::unordered_map<Inode, size_t> replaced;
+  if (r.op != Op::Unlink) writes.reserve(n);
+  if (r.op != Op::Create && many) {
+    std::vector<Position> ids;
+    ids.reserve(n);
+    for (auto& key : keys) {
+      const Record* row;
+      s = t.Fetch(r.parent, key, row);
+      if (!s.ok()) return s;
+      if (row && !row->directory && Local(row->inode)) ids.push_back(NumberKey(row->inode));
+    }
+    s = t.Prefetch(kInodes, ids);
+    if (!s.ok()) return s;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    auto& result = results[i];
+    const auto bytes = many ? r.batch[i].Bytes() : std::string_view(r.data);
+    const Record* row;
+    s = t.Fetch(r.parent, keys[i], row);
+    if (!s.ok()) return s;
+    if (r.op == Op::Create) {
+      if (row) {
+        result.status = Error(KYTESTORE_ALREADY_EXISTS);
+        continue;
+      }
+      if (next >= kSequenceLimit) {
+        result.status = Error(KYTESTORE_NO_SPACE);
+        continue;
+      }
+      auto id = (next++ << 16) | config_.shard;
+      writes.push_back({id, bytes});
+      s = t.Set(r.parent, keys[i], Record{id, false, {}});
+      result.entry = {keys[i].name, id, false, bytes.size()};
+    } else {
+      if (!row) {
+        result.status = Error(KYTESTORE_NOT_FOUND);
+        continue;
+      }
+      if (row->directory) {
+        result.status = Error(IsStriped(row->inode) ? KYTESTORE_UNSUPPORTED : KYTESTORE_INVALID_ARGUMENT);
+        continue;
+      }
+      auto id = row->inode;
+      if (static_cast<uint16_t>(id) != config_.shard) {
+        if (r.op == Op::Unlink)
+          result.status = Error(KYTESTORE_UNSUPPORTED);
+        else
+          result.entry = {keys[i].name, id, false, 0};
+        continue;
+      }
+      if (r.op == Op::Unlink) {
+        s = DeleteFile(t, id);
+        if (s.ok()) s = t.Set(r.parent, keys[i], std::nullopt);
+      } else {
+        // All rows in this edit are whole-file overwrites. A repeated
+        // destination has no intervening reader, so store only its last value.
+        auto [pos, added] = replaced.try_emplace(id, writes.size());
+        if (added)
+          writes.push_back({id, bytes});
+        else
+          writes[pos->second].bytes = bytes;
+      }
+    }
+    if (!s.ok()) return s;
+  }
+  if (!writes.empty()) {
+    s = files.Assign(writes, r.op);
+    if (!s.ok()) return s;
+  }
+  s = t.Stage(config_.capacity);
+  if (!s.ok()) return s;
+  journal_.AdvanceTo(next);
+  if (many)
+    out.results = std::move(results);
+  else {
+    auto& item = results.front();
+    if (item.entry.inode) out.entries.push_back(std::move(item.entry));
+    return item.status;
+  }
+  return {};
+}
+Status FileSystem::EditDirectory(const Request& r, Reply& out) {
+  if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
+  if (r.op == Op::CheckDirectory) return {};
+  if (r.op != Op::Rmdir && r.op != Op::Mkdir && r.op != Op::MkdirStriped) return Error(KYTESTORE_INVALID_ARGUMENT);
+  Tables t(journal_);
+  const Record* row;
+  auto key = Key(r.name);
+  auto s = t.Fetch(r.parent, key, row);
+  if (!s.ok()) return s;
+  if (r.op == Op::Rmdir) {
+    if (!row) return Error(KYTESTORE_NOT_FOUND);
+    auto id = row->inode;
+    if (!row->directory) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (!Local(id) || IsStriped(id)) return Error(KYTESTORE_UNSUPPORTED);
+    if (!Empty(id)) return Error(KYTESTORE_BUSY);
+    s = t.Set(r.parent, std::move(key), std::nullopt);
+    if (s.ok()) s = t.Stage(config_.capacity);
+    if (s.ok()) parents_.Erase(id);
+    return s;
+  }
+  if (row) return Error(KYTESTORE_ALREADY_EXISTS);
+  auto sequence = journal_.Next();
+  const bool striped = r.op == Op::MkdirStriped;
+  if (striped) {
+    auto count = config_.options.shard_count;
+    sequence = StripedSequence(sequence, count, r.stripe_count ? r.stripe_count : count);
+  }
+  if (sequence >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
+  auto id = (sequence << 16) | config_.shard | (striped ? kStriped : 0);
+  s = t.Set(r.parent, std::move(key), Record{id, true, {}});
+  if (s.ok()) s = t.Stage(config_.capacity);
+  if (!s.ok()) return s;
+  journal_.AdvanceTo(sequence + 1);
+  if (!parents_.Insert(id, r.parent)) return Error(KYTESTORE_CORRUPTION);
+  out.entries.push_back({r.name, id, true, 0});
+  return {};
+}
+Status FileSystem::Apply(const Request& r, Reply& out) {
+  if (r.op == Op::Transaction) return Participate(r, out);
+  if (lock_ != Lock::Released && r.op != Op::Stats) return Error(KYTESTORE_BUSY);
+  if (r.op == Op::Maintain) return Maintain(r.limit != 0, out);
+  if (r.op == Op::ReadRanges) {
+    const Request* one = &r;
+    return RangeBatch({&one, 1}, out);
+  }
+  auto valid = Validate(r, config_.shard, config_.options.shard_count);
+  if (!valid.ok()) return valid;
+  if (r.direct && !r.batch.empty()) {
+    for (auto& item : r.batch) {
+      Decoder d(item.name);
+      out.results.push_back({{}, Entry{"", d.U64(), false, 0}, {}});
+    }
+    return Describe(out, r.op, true);
+  }
+  if (r.op == Op::Stats) {
+    out.data = EncodeStats(journal_.Counters());
+    return {};
+  }
+  if (r.op == Op::List) {
+    auto s = List(r, out);
+    return s.ok() ? Describe(out, Op::Lookup) : s;
+  }
+  if (IsRename(r.op)) return Rename(r, out);
+  if (!r.batch.empty() && (r.op == Op::Lookup || r.op == Op::Read)) {
+    const Request* req = &r;
+    return ReadGroup({&req, 1}, out);
+  }
+  auto mark = data_.Save();
+  Status s;
+  if (r.op == Op::Create || r.op == Op::Unlink || (!r.batch.empty() && r.op == Op::Write))
+    s = Batch(r, out);
+  else if (r.op == Op::Ingest)
+    s = Ingest(r, out);
+  else if (Addressable(r.op))
+    s = Single(r, out);
+  else
+    return EditDirectory(r, out);
+  if (!s.ok()) data_.Rollback(mark);
+  return s;
+}
+}  // namespace neofs
