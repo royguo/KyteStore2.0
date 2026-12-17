@@ -1,6 +1,7 @@
 #include "neofs/sdk.h"
 
 #include "client/inode_client.h"
+#include "client/open_file.h"
 #include "client/path.h"
 #include "client/read_queue.h"
 
@@ -22,6 +23,19 @@ class Sdk::Impl {
       reads = std::make_unique<client::ReadQueue>(ops, ops.GetClientStats(), info.shard_count,
                                                   [this](DirectoryRef ref, Inode& id) { return Resolve(ref, id); });
     return s;
+  }
+  enum class Use { Metadata, Read, Write };
+  Status Check(const FileHandle& h, Use use = Use::Metadata) const {
+    if (!info.filesystem_id) return Error(KYTESTORE_CLOSED);
+    const auto& state = h.state_;
+    if (!state || state->cluster != info.cluster_id || state->filesystem != info.filesystem_id ||
+        state->key.inode != h.inode || state->key.token != h.token)
+      return {KYTESTORE_INVALID_ARGUMENT, "invalid file handle for this filesystem"};
+    if (state->closed) return Error(KYTESTORE_CLOSED);
+    if ((use == Use::Write && state->access == FileAccess::kReadOnly) ||
+        (use == Use::Read && state->access == FileAccess::kWriteOnly))
+      return {KYTESTORE_INVALID_ARGUMENT, "operation conflicts with file access mode"};
+    return {};
   }
   auto LookupDirectory() const {
     return [this](Inode id, std::string_view name, Entry& out) { return ops.Lookup(id, name, out); };
@@ -186,16 +200,61 @@ Status Sdk::Unlink(std::string_view path) const {
 Status Sdk::Unlink(DirectoryRef parent, std::string_view name) const {
   return impl_->At(parent, [&](Inode id) { return impl_->ops.Unlink(id, name); });
 }
-Status Sdk::OpenFile(std::string_view path, FileHandle& out) const {
+Status Sdk::OpenFile(std::string_view path, FileHandle& out, OpenOptions options) const {
   client::Leaf leaf;
   if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
-  return OpenFile(leaf.parent, leaf.name, out);
+  return OpenFile(leaf.parent, leaf.name, out, options);
 }
-Status Sdk::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out) const {
-  return impl_->At(parent, [&](Inode id) { return impl_->ops.OpenFile(id, name, out); });
+Status Sdk::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options) const {
+  if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->At(parent, [&](Inode id) {
+    // Allocate the cursor before the mutation. Publish it to the caller
+    // only after the owner has durably granted a valid token.
+    auto state = std::make_shared<FileHandle::State>(impl_->info, options);
+    auto s = impl_->ops.OpenFile(id, name, state->key, options);
+    if (!s.ok()) return s;
+    out.inode = state->key.inode;
+    out.token = state->key.token;
+    out.state_ = std::move(state);
+    return Status{};
+  });
 }
-Status Sdk::RenewFile(FileHandle handle) const { return impl_->ops.RenewFile(handle); }
-Status Sdk::CloseFile(FileHandle handle) const { return impl_->ops.CloseFile(handle); }
+Status Sdk::RenewFile(const FileHandle& h) const {
+  auto s = impl_->Check(h);
+  return s.ok() ? impl_->ops.RenewFile(h.state_->key) : s;
+}
+Status Sdk::CloseFile(const FileHandle& h) const {
+  auto s = impl_->Check(h);
+  return s.ok() ? h.state_->Close(impl_->ops) : s;
+}
+Status Sdk::FStat(const FileHandle& h, FileInfo& out) const {
+  auto s = impl_->Check(h);
+  return s.ok() ? impl_->ops.FStat(h.state_->key, out) : s;
+}
+Status Sdk::FSync(const FileHandle& h) const {
+  // The SDK buffers no dirty bytes. The owner's FIFO runs a handle
+  // lookup after earlier commits have synced both Data and Meta Blobs.
+  // This does not resolve an earlier OUTCOME_UNKNOWN.
+  auto s = impl_->Check(h);
+  if (!s.ok()) return s;
+  std::lock_guard lock(h.state_->mutex);
+  FileInfo info;
+  return FStat(h, info);
+}
+Status Sdk::FDataSync(const FileHandle& h) const { return FSync(h); }
+Status Sdk::Read(const FileHandle& h, uint32_t length, std::string& out) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  return s.ok() ? h.state_->Read(impl_->ops, length, out) : s;
+}
+Status Sdk::Write(const FileHandle& h, std::string_view data) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? h.state_->Write(impl_->ops, data) : s;
+}
+Status Sdk::Seek(const FileHandle& h, int64_t displacement, SeekWhence whence, uint64_t& position) const {
+  auto s = impl_->Check(h);
+  return s.ok() ? h.state_->Seek(impl_->ops, displacement, whence, position) : s;
+}
+Status Sdk::Tell(const FileHandle& h, uint64_t& position) const { return Seek(h, 0, SeekWhence::kCurrent, position); }
 Status Sdk::PRead(std::string_view path, uint64_t offset, uint32_t length, std::string& out) const {
   client::Leaf leaf;
   if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -205,8 +264,9 @@ Status Sdk::PRead(DirectoryRef parent, std::string_view name, uint64_t offset, u
                   std::string& out) const {
   return impl_->Point(parent, name, offset, length, false, out);
 }
-Status Sdk::PRead(FileHandle handle, uint64_t offset, uint32_t length, std::string& out) const {
-  return impl_->ops.PRead(handle, offset, length, out);
+Status Sdk::PRead(const FileHandle& h, uint64_t offset, uint32_t length, std::string& out) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  return s.ok() ? impl_->ops.PRead(h.state_->key, offset, length, out) : s;
 }
 std::future<ReadResult> Sdk::PReadAsync(std::string_view path, uint64_t offset, uint32_t length) const {
   client::Leaf leaf;
@@ -218,8 +278,9 @@ std::future<ReadResult> Sdk::PReadAsync(DirectoryRef parent, std::string_view na
   return impl_->reads ? impl_->reads->Point(parent, name, offset, length, false)
                       : client::ReadQueue::Failure(KYTESTORE_CLOSED);
 }
-std::future<ReadResult> Sdk::PReadAsync(FileHandle handle, uint64_t offset, uint32_t length) const {
-  return impl_->reads ? impl_->reads->Handle(handle, offset, length) : client::ReadQueue::Failure(KYTESTORE_CLOSED);
+std::future<ReadResult> Sdk::PReadAsync(const FileHandle& h, uint64_t offset, uint32_t length) const {
+  auto s = impl_->Check(h, Impl::Use::Read);
+  return s.ok() ? impl_->reads->Handle(h.state_->key, offset, length) : client::ReadQueue::Failure(s.code);
 }
 Status Sdk::PWrite(std::string_view path, uint64_t offset, std::string_view data) const {
   client::Leaf leaf;
@@ -229,8 +290,9 @@ Status Sdk::PWrite(std::string_view path, uint64_t offset, std::string_view data
 Status Sdk::PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const {
   return impl_->At(parent, [&](Inode id) { return impl_->ops.PWrite(id, name, offset, data); });
 }
-Status Sdk::PWrite(FileHandle handle, uint64_t offset, std::string_view data) const {
-  return impl_->ops.PWrite(handle, offset, data);
+Status Sdk::PWrite(const FileHandle& h, uint64_t offset, std::string_view data) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? impl_->ops.PWrite(h.state_->key, offset, data) : s;
 }
 Status Sdk::Append(std::string_view path, std::string_view data, uint64_t& offset) const {
   client::Leaf leaf;
@@ -240,8 +302,9 @@ Status Sdk::Append(std::string_view path, std::string_view data, uint64_t& offse
 Status Sdk::Append(DirectoryRef parent, std::string_view name, std::string_view data, uint64_t& offset) const {
   return impl_->At(parent, [&](Inode id) { return impl_->ops.Append(id, name, data, offset); });
 }
-Status Sdk::Append(FileHandle handle, std::string_view data, uint64_t& offset) const {
-  return impl_->ops.Append(handle, data, offset);
+Status Sdk::Append(const FileHandle& h, std::string_view data, uint64_t& offset) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? impl_->ops.Append(h.state_->key, data, offset) : s;
 }
 Status Sdk::Truncate(std::string_view path, uint64_t size) const {
   client::Leaf leaf;
@@ -251,7 +314,10 @@ Status Sdk::Truncate(std::string_view path, uint64_t size) const {
 Status Sdk::Truncate(DirectoryRef parent, std::string_view name, uint64_t size) const {
   return impl_->At(parent, [&](Inode id) { return impl_->ops.Truncate(id, name, size); });
 }
-Status Sdk::Truncate(FileHandle handle, uint64_t size) const { return impl_->ops.Truncate(handle, size); }
+Status Sdk::Truncate(const FileHandle& h, uint64_t size) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? impl_->ops.Truncate(h.state_->key, size) : s;
+}
 Status Sdk::Rename(std::string_view path, std::string_view target, RenameMode mode) const {
   client::Leaf from, to;
   if (!from.Split(path) || !to.Split(target)) return Error(KYTESTORE_INVALID_ARGUMENT);

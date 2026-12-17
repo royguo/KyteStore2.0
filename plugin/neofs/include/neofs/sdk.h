@@ -76,28 +76,45 @@ class Sdk {
   Status Unlink(DirectoryRef parent, std::string_view name) const;
 
   // File handles carry a lease. Renew before kFileLeaseMs and close after the last use.
-  Status OpenFile(std::string_view path, FileHandle& out) const;
-  Status OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out) const;
-  Status RenewFile(FileHandle handle) const;
-  Status CloseFile(FileHandle handle) const;
+  // Creation or truncation and lease acquisition share one owner edit. The default
+  // opens an existing file for reading and writing. Each successful open starts at zero.
+  Status OpenFile(std::string_view path, FileHandle& out, OpenOptions options = {}) const;
+  Status OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options = {}) const;
+  Status RenewFile(const FileHandle& handle) const;
+  Status CloseFile(const FileHandle& handle) const;
+  // The open inode may no longer have a name. FStat leaves name empty.
+  Status FStat(const FileHandle& handle, FileInfo& out) const;
+  // Successful writes already wait for data and metadata durability. Both calls
+  // establish a barrier on the inode owner and verify that the lease is still live.
+  Status FSync(const FileHandle& handle) const;
+  Status FDataSync(const FileHandle& handle) const;
+  // Copies of a handle share one serialized position. Separate opens have
+  // independent positions. A request transfers at most kMaxRangeBytes.
+  // Read is short at EOF. Write accepts the entire buffer or reports an error.
+  // On OUTCOME_UNKNOWN reconcile the write before proceeding or retrying.
+  Status Read(const FileHandle& handle, uint32_t length, std::string& out) const;
+  Status Write(const FileHandle& handle, std::string_view data) const;
+  Status Seek(const FileHandle& handle, int64_t displacement, SeekWhence whence, uint64_t& position) const;
+  Status Tell(const FileHandle& handle, uint64_t& position) const;
+  // Positioned IO, explicit Append and Truncate leave the sequential position unchanged.
   // Offsets and lengths are bytes, at most kMaxRangeBytes per IO. Short reads at EOF succeed.
   // Unwritten ranges read as zero. Append returns the offset assigned by the inode owner.
   Status PRead(std::string_view path, uint64_t offset, uint32_t length, std::string& out) const;
   Status PRead(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length, std::string& out) const;
-  Status PRead(FileHandle handle, uint64_t offset, uint32_t length, std::string& out) const;
+  Status PRead(const FileHandle& handle, uint64_t offset, uint32_t length, std::string& out) const;
   std::future<ReadResult> PReadAsync(std::string_view path, uint64_t offset, uint32_t length) const;
   std::future<ReadResult> PReadAsync(DirectoryRef parent, std::string_view name, uint64_t offset,
                                      uint32_t length) const;
-  std::future<ReadResult> PReadAsync(FileHandle handle, uint64_t offset, uint32_t length) const;
+  std::future<ReadResult> PReadAsync(const FileHandle& handle, uint64_t offset, uint32_t length) const;
   Status PWrite(std::string_view path, uint64_t offset, std::string_view data) const;
   Status PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const;
-  Status PWrite(FileHandle handle, uint64_t offset, std::string_view data) const;
+  Status PWrite(const FileHandle& handle, uint64_t offset, std::string_view data) const;
   Status Append(std::string_view path, std::string_view data, uint64_t& offset) const;
   Status Append(DirectoryRef parent, std::string_view name, std::string_view data, uint64_t& offset) const;
-  Status Append(FileHandle handle, std::string_view data, uint64_t& offset) const;
+  Status Append(const FileHandle& handle, std::string_view data, uint64_t& offset) const;
   Status Truncate(std::string_view path, uint64_t size) const;
   Status Truncate(DirectoryRef parent, std::string_view name, uint64_t size) const;
-  Status Truncate(FileHandle handle, uint64_t size) const;
+  Status Truncate(const FileHandle& handle, uint64_t size) const;
 
   // Atomic per pair, including cross-owner moves. Replace accepts a regular file or an empty local
   // directory of matching type. A prepared participant can temporarily return BUSY.

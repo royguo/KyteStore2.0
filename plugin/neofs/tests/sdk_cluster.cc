@@ -1,4 +1,6 @@
 // Installed-interface coverage. Run on four real owners after warming the peer routes.
+#include <barrier>
+
 #include "check.h"
 
 namespace neofs::test {
@@ -77,6 +79,174 @@ static void AsyncPaths(Sdk& sdk, DirectoryHandle images) {
   CHECK(sdk.PReadAsync(handle, 0, 1).get().status.code == KYTESTORE_CLOSED);
   CHECK(sdk.ReadFileAsync(images, "large").get().status.code == KYTESTORE_NOT_FOUND);
   CHECK(sdk.GetClientStats().async_peer_rpcs > native);
+}
+
+static void Positions(Sdk& a, Sdk& b) {
+  const auto src = Placed(a, "/", "cursor-", 0);
+  const auto dst = Placed(a, "/", "moved-cursor-", 1);
+  FileHandle file, reader;
+  DirectoryHandle root;
+  OK(a.OpenDir("/", root));
+  CHECK(a.OpenFile("/" + src, file).code == KYTESTORE_NOT_FOUND);
+  auto calls = [&] { return a.GetClientStats().peer_rpcs; };
+  auto before = calls();
+  OK(a.OpenFile(root, src, file, {.create = true, .exclusive = true}));
+  CHECK(calls() == before + 1);
+  auto copy = file;
+  OK(b.OpenFile("/" + src, reader, {.access = FileAccess::kReadOnly, .create = true}));
+  CHECK(file.inode == reader.inode && file.token != reader.token);
+  OK(a.Write(file, "abc"));
+  OK(a.Write(copy, "def"));
+  uint64_t pos = 99;
+  before = calls();
+  OK(a.Tell(file, pos));
+  CHECK(pos == 6);
+  OK(a.Seek(copy, -4, SeekWhence::kCurrent, pos));
+  CHECK(pos == 2);
+  CHECK(a.Seek(copy, -3, SeekWhence::kCurrent, pos).code == KYTESTORE_INVALID_ARGUMENT && pos == 2);
+  CHECK(a.Seek(file, INT64_MIN, SeekWhence::kCurrent, pos).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.Seek(file, 0, SeekWhence(42), pos).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.Write(file, std::string(kMaxRangeBytes + 1, 'x')).code == KYTESTORE_REQUEST_TOO_LARGE);
+  std::string bytes = "unchanged";
+  CHECK(a.Read(copy, kMaxRangeBytes + 1, bytes).code == KYTESTORE_REQUEST_TOO_LARGE && bytes == "unchanged");
+  CHECK(calls() == before);
+  OK(a.Read(file, 0, bytes));
+  CHECK(bytes.empty());
+  OK(a.Read(file, 9, bytes));
+  CHECK(bytes == "cdef");
+  OK(a.Read(copy, 2, bytes));
+  CHECK(bytes.empty());
+  OK(a.Tell(copy, pos));
+  CHECK(pos == 6);
+  OK(b.Read(reader, 1, bytes));
+  CHECK(bytes == "a");
+  before = calls();
+  CHECK(a.Write(reader, "x").code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.Truncate(reader, 0).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.PWrite(reader, 0, "x").code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.Append(reader, "x", pos).code == KYTESTORE_INVALID_ARGUMENT);
+  auto altered = file;
+  ++altered.token;
+  CHECK(a.Read(altered, 1, bytes).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(calls() == before);
+
+  OK(a.Seek(file, INT64_MAX, SeekWhence::kSet, pos));
+  CHECK(a.Write(file, "x").code == KYTESTORE_INVALID_ARGUMENT);
+  OK(a.Tell(file, pos));
+  CHECK(pos == INT64_MAX);
+  OK(a.Seek(file, 2, SeekWhence::kEnd, pos));
+  CHECK(pos == 8);
+  OK(a.Write(copy, "x"));
+  OK(a.PRead(file, 5, 9, bytes));
+  CHECK(bytes == std::string("f\0\0x", 4));
+  OK(a.PWrite(file, 0, "A"));
+  CHECK(a.PReadAsync(file, 0, 3).get().data == "Abc");
+  OK(a.Truncate(file, 3));
+  OK(a.Tell(copy, pos));
+  CHECK(pos == 9);
+  OK(a.FDataSync(file));
+  OK(a.FSync(copy));
+  OK(b.Rename("/", src, "/", dst));
+  before = calls();
+  CHECK(a.OpenFile(root, dst, file, {.create = true, .exclusive = true, .truncate = true}).code ==
+        KYTESTORE_ALREADY_EXISTS);
+  CHECK(calls() == before + 1 && file.token == copy.token);
+  FileInfo info;
+  OK(a.FStat(file, info));
+  CHECK(calls() == before + 2 && info.inode == file.inode && info.size == 3 && info.name.empty());
+  FileHandle moved;
+  OK(b.OpenFile("/", dst, moved, {.create = true, .truncate = true}));
+  CHECK(moved.inode == file.inode);
+  OK(a.FStat(file, info));
+  CHECK(!info.size);
+  OK(b.Write(moved, "old"));
+  OK(b.Unlink("/", dst));
+  OK(b.CreateFile("/", dst, info, "replacement"));
+  CHECK(info.inode != file.inode);
+  OK(a.FStat(reader, info));
+  CHECK(info.inode == file.inode && info.size == 3);
+  OK(b.Read(reader, 8, bytes));
+  CHECK(bytes == "ld");
+  OK(b.CloseFile(reader));
+  OK(b.CloseFile(moved));
+  OK(a.CloseFile(copy));
+  CHECK(a.Tell(file, pos).code == KYTESTORE_CLOSED);
+  CHECK(a.FSync(file).code == KYTESTORE_CLOSED);
+  CHECK(a.Write(file, "lost").code == KYTESTORE_CLOSED);
+  CHECK(a.CloseFile(file).code == KYTESTORE_CLOSED);
+  OK(a.ReadFile("/", dst, bytes));
+  CHECK(bytes == "replacement");
+  OK(a.Unlink("/", dst));
+}
+
+// Independent client opens must use the owner's EOF, regardless of the local cursor.
+static void CompetingOpens(Sdk& a, Sdk& b) {
+  constexpr auto path = "/competing-opens";
+  OpenOptions options{.access = FileAccess::kWriteOnly, .create = true, .exclusive = true, .append = true};
+  FileHandle first, second;
+  std::barrier start(2);
+  auto opened = std::async(std::launch::async, [&] {
+    start.arrive_and_wait();
+    return b.OpenFile(path, second, options);
+  });
+  start.arrive_and_wait();
+  auto left = a.OpenFile(path, first, options);
+  auto right = opened.get();
+  CHECK(left.ok() != right.ok());
+  CHECK((left.ok() ? right : left).code == KYTESTORE_ALREADY_EXISTS);
+  options.exclusive = false;
+  if (!left.ok()) {
+    CHECK(!first.token);
+    OK(a.OpenFile(path, first, options));
+  } else {
+    CHECK(!second.token);
+    OK(b.OpenFile(path, second, options));
+  }
+  CHECK(first.inode == second.inode && first.token != second.token);
+  std::string data;
+  CHECK(a.Read(first, 1, data).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.PRead(first, 0, 1, data).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(a.PReadAsync(first, 0, 1).get().status.code == KYTESTORE_INVALID_ARGUMENT);
+  uint64_t pos, other;
+  OK(a.Seek(first, 1000, SeekWhence::kSet, pos));
+  OK(a.Write(first, ""));
+  OK(a.Tell(first, pos));
+  CHECK(pos == 1000);
+  auto written = std::async(std::launch::async, [&] {
+    start.arrive_and_wait();
+    return b.Write(second, "bbb");
+  });
+  start.arrive_and_wait();
+  OK(a.Write(first, "aaa"));
+  OK(written.get());
+  OK(a.Tell(first, pos));
+  OK(b.Tell(second, other));
+  OK(a.ReadFile(path, data));
+  CHECK((data == "aaabbb" && pos == 3 && other == 6) || (data == "bbbaaa" && pos == 6 && other == 3));
+  // Two concurrent reads through copies consume distinct slices of one cursor.
+  FileHandle shared;
+  OK(a.OpenFile(path, shared, {.access = FileAccess::kReadOnly}));
+  auto peer = std::async(std::launch::async, [&, shared] {
+    std::string slice;
+    start.arrive_and_wait();
+    OK(b.Read(shared, 3, slice));
+    return slice;
+  });
+  std::string slice;
+  start.arrive_and_wait();
+  OK(a.Read(shared, 3, slice));
+  auto next = peer.get();
+  CHECK(slice + next == data || next + slice == data);
+  OK(a.Tell(shared, pos));
+  CHECK(pos == 6);
+  OK(a.CloseFile(shared));
+
+  OK(a.PWrite(first, 0, "X"));
+  OK(a.ReadFile(path, data));
+  CHECK(data == "Xaabbb" || data == "Xbbaaa");
+  OK(a.CloseFile(first));
+  OK(b.CloseFile(second));
+  OK(a.Unlink(path));
 }
 
 static void Paths(Sdk& a, Sdk& b) {
@@ -264,6 +434,8 @@ int main(int argc, char** argv) {
       neofs::Sdk b;
       OK(b.Open(options));
       neofs::test::Paths(a, b);
+      neofs::test::Positions(a, b);
+      neofs::test::CompetingOpens(a, b);
       for (unsigned i = 0; i < 128; ++i) pending.push_back(b.ReadFileAsync("/drain-read"));
     }
     for (auto& f : pending) {

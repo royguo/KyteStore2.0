@@ -187,7 +187,9 @@ The installed [SDK](include/neofs/sdk.h) and [value types](include/neofs/types.h
 | `PRead(parent, names, out)` | Complete files up to 4 KiB each. Individual larger files return `REQUEST_TOO_LARGE`. |
 | `ReadFileAsync`, `PReadAsync`, `MultiPReadAsync` | Submit the corresponding read and receive a future that owns the result. |
 | `MultiPRead` | 1–4,096 named ranges for one parent, up to 256 KiB per range and 16 MiB per call. Results preserve input order. |
-| `OpenFile`, `RenewFile`, `CloseFile` | A leased token keeps the inode accessible after unlink or replacement. |
+| `OpenFile`, `RenewFile`, `CloseFile` | Open, optionally create or truncate, and keep the inode accessible after unlink or replacement. |
+| `Read`, `Write`, `Seek`, `Tell` | Sequential IO using a position shared by copies of one handle. Independent opens start at zero. |
+| `FStat`, `FSync`, `FDataSync` | Query the open inode or wait for its owner to confirm the lease after preceding commits. |
 | `Unlink`, `Rmdir` | Unlink removes a regular file. Rmdir rejects a nonempty directory with `BUSY`. |
 | `Rename` | Atomic per name pair, including across shards. Default is exclusive. `RenameMode::kReplace` can replace a file or an empty ordinary directory of matching type. |
 | `RenameMany` | 1–65,536 name pairs with common source and destination parents. Atomic per pair. Check results in input order. |
@@ -209,10 +211,10 @@ The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-an
 
 | Application requirement | Current NeoFS behavior |
 | --- | --- |
-| Open a file and use a descriptor | `OpenFile` opens an existing file. A leased handle survives unlink and rename. Callers manage renewal and byte offsets. There is no atomic create-and-open, open flag set, shared seek position or automatic descriptor renewal. |
-| Inspect a file or control access | `Stat` returns name, inode, directory flag and size. There is no handle-based stat, owner, group, mode, timestamp, permission check or [POSIX ACL](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client). |
+| Open a file and use a descriptor | `OpenFile` accepts creation, exclusivity, truncation, access mode and append options. Copies share a position and close together. The caller manages lease renewal. |
+| Inspect a file or control access | `Stat` returns name, inode, directory flag and size. `FStat` returns the open inode and size with an empty name. Handle access modes are local SDK checks. There is no owner, group, mode, timestamp, server permission check or [POSIX ACL](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client). |
 | Walk and edit the namespace | Paths must be absolute and normalized. Listings use opaque cursors in shard and hash order. Regular files and directories are supported. Links and special files are unavailable. Empty striped directories cannot be removed or replaced. Use `kReplace` explicitly for replacement. |
-| Synchronize concurrent clients | Successful writes wait for the owner commit. There is no user-facing file or directory `fsync`, descriptor lock, shared mapping or Linux page cache invalidation protocol. A transport failure can leave the outcome unknown. |
+| Synchronize concurrent clients | Successful writes wait for the owner commit. `FSync` and `FDataSync` use the same file barrier. There is no directory `fsync`, descriptor lock, shared mapping or Linux page cache invalidation protocol. A transport failure can leave the outcome unknown. |
 
 ### Fixed directory width
 
@@ -244,6 +246,36 @@ A participating owner checks the home shard on a miss in its [positive directory
 
 ### File ranges and handles
 
+`OpenFile` defaults to read/write access to an existing file. Pass the same `OpenOptions` to either the path overload or the directory-and-name overload. For example, create a file only if its name is free, write a record and read it back using the shared position.
+
+```cpp
+neofs::Status WriteRecord(neofs::Sdk& sdk, std::string_view path, std::string& bytes) {
+  neofs::FileHandle file;
+  auto s = sdk.OpenFile(path, file, {.create = true, .exclusive = true});
+  if (!s.ok()) return s;
+  s = sdk.Write(file, "record");
+  uint64_t position;
+  if (s.ok()) s = sdk.Seek(file, 0, neofs::SeekWhence::kSet, position);
+  if (s.ok()) s = sdk.Read(file, 64, bytes);
+  auto closed = sdk.CloseFile(file);
+  return s.ok() ? closed : s;
+}
+```
+
+| Option | Behavior |
+| --- | --- |
+| `access` | `FileAccess::kReadWrite` by default. `kReadOnly` rejects writes and truncation. `kWriteOnly` rejects reads, including `PReadAsync`. These constraints apply to this open only. |
+| `create` | Create an empty file if absent. An existing regular file keeps its contents unless `truncate` is set. |
+| `exclusive` | Requires `create`. An existing name returns `ALREADY_EXISTS` even if `truncate` is also set. |
+| `truncate` | Requires write access. Reduce an existing file to zero bytes in the same metadata commit as the new lease. |
+| `append` | Requires write access. Every nonempty `Write` starts at the EOF assigned by the inode owner. `PWrite` still honors the supplied offset. |
+
+For a file created through a directory handle, one owner RPC commits the name, inode and lease together. When a previously moved file has a remote inode, the name owner checks exclusivity before redirecting the open to the inode owner. Opening does not issue a preliminary `Stat`. Use a fresh output handle for each open. Close the old handle before reusing it. A failed open leaves the supplied handle unchanged.
+
+Each open starts at offset zero. The [SDK](src/client/open_file.h) serializes sequential operations on copies of the same handle. `Read` advances by the returned length, including a short read at EOF. `Write` advances to the end of the bytes written. Both transfer up to `kMaxRangeBytes` (256 KiB) per call. Empty writes, failed operations, positioned IO, explicit `Append` and `Truncate` leave the position unchanged. `Tell`, `SeekWhence::kSet` and `kCurrent` use only local state and do not check remote lease expiry. `kEnd` fetches the current size via `FStat`. A negative result or signed 64-bit overflow returns `INVALID_ARGUMENT`. Seeking past EOF does not change the file size.
+
+`FStat` checks the token directly on the inode owner. It returns an empty name since another client can change or remove the directory entry. `FSync` and `FDataSync` wait for any sequential IO on the same open and use this owner check as a barrier. The SDK has no dirty write buffer. Successful writes already wait for publication of the relevant Data and Meta Blobs. Both sync calls have the same guarantee, with no extra storage flush. Finish concurrent positioned writes before requesting the barrier. A barrier cannot resolve a previous `OUTCOME_UNKNOWN`. Reconcile the contents and position before retrying an ambiguous write.
+
 `PRead`, `PWrite`, `Append` and `Truncate` address regular files by path, by directory and name, or by a leased `FileHandle`. The maximum logical size is `INT64_MAX`. Each range request transfers at most 256 KiB. Reads return the available prefix and an empty string at or beyond EOF. Gaps and re-extended truncated regions read as zero. Concurrent appends reserve their offsets in the inode owner's FIFO. The successful result contains the starting offset. A timed-out append may have committed. Inspect the file before retrying.
 
 Use a handle to keep access across a rename, replacement or unlink. For example, this function retains access to an unlinked file and releases it after the read.
@@ -261,7 +293,7 @@ neofs::Status ReadAfterUnlink(neofs::Sdk& sdk, neofs::DirectoryHandle parent,
 }
 ```
 
-The [open-file table](src/index/handles.cc) persists a token and deadline per open. Long-running users must call `RenewFile` before the 60 s deadline, for example every 20 s. An IO does not renew a handle. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. A closed or expired token returns `CLOSED`. The last close or background expiry releases an unlinked file's mappings. No hard links or persistent client reconnection protocol are provided.
+The [open-file table](src/index/handles.cc) persists a token and deadline per open. Long-running users must call `RenewFile` before the 60 s deadline, for example every 20 s. An IO does not renew a handle. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing any copy closes the shared handle. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK because `FileHandle` now contains shared client state. The last close or background expiry releases an unlinked file's mappings. No hard links or persistent client reconnection protocol are provided.
 
 ### Moving a directory or file
 
@@ -586,7 +618,7 @@ plugin/neofs/tests/sanitize.sh
 plugin/neofs/tests/sanitize.sh --thread
 ```
 
-The [SDK tests](tests/sdk.cc) cover path validation and partial failures during attribute resolution. The [four-owner test](tests/sdk_cluster.cc) checks RPC counts, directory reuse and cross-SDK renames using the public interface. The [internal ingest tests](tests/probe.cc) race two clients on 4,096 distinct names, check the winning values, fill only missing files after an owner outage and verify a renamed directory across owner restarts. The [storage tests](tests/storage.cc) check Blob error propagation, torn appends, missing dependencies, failed head switches and scattered overwrites across restarts. The integration test checks concurrent clients, forced rotation, forced shutdown, stale-owner fencing, duplicate owners, striped listing, partial batch results and installed package consumption. It also moves files between directories with a destination owner offline, checks both directories after restart and retries only the confirmed missing move. The [service tests](tests/service.cc) exercise the FIFO with the real wire codec and a controllable storage backend. They cover failed commits, lost replies, stale prefixes, concurrent remote checks and repeated same-name races. The sanitizer script uses GCC with AddressSanitizer and UndefinedBehaviorSanitizer on the service, components, storage and model tests. It requires the installed SDK headers. The separate `--thread` mode runs the component and service tests under ThreadSanitizer.
+The [SDK tests](tests/sdk.cc) cover path validation and partial failures during attribute resolution. The [four-owner test](tests/sdk_cluster.cc) checks RPC counts, directory reuse, cross-SDK renames, competing exclusive opens, concurrent append positions and handle access after unlink using the public interface. The [internal ingest tests](tests/probe.cc) race two clients on 4,096 distinct names, check the winning values, fill only missing files after an owner outage and verify a renamed directory across owner restarts. The [storage tests](tests/storage.cc) check Blob error propagation, torn appends, missing dependencies, failed head switches and scattered overwrites across restarts. The integration test checks concurrent clients, forced rotation, forced shutdown, stale-owner fencing, duplicate owners, striped listing, partial batch results and installed package consumption. It also moves files between directories with a destination owner offline, checks both directories after restart and retries only the confirmed missing move. The [service tests](tests/service.cc) exercise the FIFO with the real wire codec and a controllable storage backend. They cover failed commits, lost replies, stale prefixes, concurrent remote checks and repeated same-name races. The sanitizer script uses GCC with AddressSanitizer and UndefinedBehaviorSanitizer on the service, components, storage and model tests. It requires the installed SDK headers. The separate `--thread` mode runs the component and service tests under ThreadSanitizer.
 
 The [layout tests](tests/layout.cc) run format validation, truncation, failed Sync, lost Sync response, full-segment and mixed-size move cases in the standard suite. Run the optional 320,000-entry check after building the plugin
 

@@ -209,6 +209,29 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
   Phase("RenewFile", count_, [&](Sdk& s, size_t i) { Verify(s.RenewFile(handles[i]), "renew"); });
   auto expected = value_;
   expected[value_.size() / 2] = 'p';
+  Phase("FStat", count_, [&](Sdk& s, size_t i) {
+    FileInfo info;
+    Verify(s.FStat(handles[i], info), "handle stat");
+    Require(info.inode == ids_[i] && info.size == expected.size(), "handle identity and size");
+  });
+  Phase("Read", count_, [&](Sdk& s, size_t i) {
+    std::string data;
+    Verify(s.Read(handles[i], expected.size() + 1, data), "sequential read");
+    Require(data == expected, "sequential bytes");
+  });
+  Phase("Tell", count_, [&](Sdk& s, size_t i) {
+    uint64_t pos;
+    Verify(s.Tell(handles[i], pos), "tell");
+    Require(pos == expected.size(), "short read position");
+  });
+  Phase("Seek", count_, [&](Sdk& s, size_t i) {
+    uint64_t pos;
+    Verify(s.Seek(handles[i], 0, SeekWhence::kSet, pos), "rewind");
+    Require(!pos, "rewound position");
+  });
+  Phase("Write", count_, [&](Sdk& s, size_t i) { Verify(s.Write(handles[i], expected), "sequential write"); });
+  Phase("FDataSync", count_, [&](Sdk& s, size_t i) { Verify(s.FDataSync(handles[i]), "datasync"); });
+  Phase("FSync", count_, [&](Sdk& s, size_t i) { Verify(s.FSync(handles[i]), "sync"); });
   Phase("PRead.handle", count_ * passes_, [&](Sdk& s, size_t i) {
     std::string data;
     Verify(s.PRead(handles[i], 0, value_.size() + 1, data), "handle read");

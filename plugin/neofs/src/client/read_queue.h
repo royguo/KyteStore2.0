@@ -24,7 +24,7 @@ class ReadQueue {
   std::future<ReadResult> Point(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
                                 bool whole);
   ReadResult WaitPoint(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length, bool whole);
-  std::future<ReadResult> Handle(FileHandle handle, uint64_t offset, uint32_t length);
+  std::future<ReadResult> Handle(OpenToken handle, uint64_t offset, uint32_t length);
   std::future<ReadBatchResult> Files(DirectoryRef parent, const std::vector<std::string>& names, ReadOrder order);
   std::future<ReadBatchResult> Ranges(DirectoryRef parent, const std::vector<RangeInput>& ranges);
 
@@ -51,7 +51,7 @@ class ReadQueue {
     bool single_only = false;                           // A handle retry for an owner without batch support.
     std::variant<std::string, DirectoryHandle> parent;  // Owned absolute directory or stable directory identity.
     RangeInput point;                                   // One named read or the extent of an open handle.
-    FileHandle handle;                                  // Opaque lease, copied for Handle only.
+    OpenToken handle;                                   // Opaque lease, copied for Handle only.
     std::vector<std::string> names;                     // Complete-file window, in caller order.
     std::vector<RangeInput> ranges;                     // Explicit extent window, in caller order.
     ReadOrder order = ReadOrder::kInput;                // Whole-file window packing.

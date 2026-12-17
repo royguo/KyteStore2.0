@@ -187,7 +187,19 @@ void Mixed(Sdk& sdk, unsigned rounds) {
     OK(sdk.UnlinkMany("/", names, result));
     CHECK(result.size() == src.size());
     for (auto& row : result) OK(row.status);
-    Verify(sdk, names[3], r * std::size(sizes) + 4, sizes[3], &h);
+    const auto id = r * std::size(sizes) + 4;
+    Verify(sdk, names[3], id, sizes[3], &h);
+    FileInfo info;
+    OK(sdk.FStat(h, info));
+    CHECK(info.inode == h.inode && info.size == sizes[3]);
+    uint64_t pos;
+    OK(sdk.Seek(h, -31, SeekWhence::kEnd, pos));
+    std::string tail;
+    OK(sdk.Read(h, 64, tail));
+    CHECK(tail == Pattern(id, sizes[3] - 31, 31));
+    OK(sdk.Tell(h, pos));
+    CHECK(pos == sizes[3]);
+    OK(sdk.FSync(h));
     OK(sdk.CloseFile(h));
   }
   done = true;

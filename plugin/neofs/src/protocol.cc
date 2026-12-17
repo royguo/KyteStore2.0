@@ -36,13 +36,13 @@ Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t o
   return {KYTESTORE_UNSUPPORTED,
           "NeoFS cannot rename across shards " + std::to_string(owner) + " and " + std::to_string(to)};
 }
-std::string EncodeHandle(FileHandle handle) {
+std::string EncodeHandle(OpenToken handle) {
   Encoder e;
   e.U64(handle.inode);
   e.U64(handle.token);
   return std::move(e.bytes);
 }
-bool DecodeHandle(std::string_view bytes, FileHandle& handle) {
+bool DecodeHandle(std::string_view bytes, OpenToken& handle) {
   Decoder d(bytes);
   handle = {d.U64(), d.U64()};
   return d.Done() && handle.token;
@@ -66,7 +66,7 @@ static Status ValidateRanges(const Request& r, uint16_t shard, uint16_t count) {
   uint64_t bytes = 0;
   for (const auto& item : r.batch) {
     if (r.handle_ranges) {
-      FileHandle handle;
+      OpenToken handle;
       if (!DecodeHandle(item.name, handle) || !ValidHandle(handle, count) ||
           static_cast<uint16_t>(handle.inode) != shard)
         return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -103,7 +103,8 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return {};
   }
   if (r.input_size) return Error(KYTESTORE_INVALID_ARGUMENT);
-  if (r.token && (!r.direct || !r.batch.empty() || (!RangeIO(r.op) && r.op != Op::RenewFile && r.op != Op::CloseFile)))
+  if (r.token && (!r.direct || !r.batch.empty() ||
+                  (!RangeIO(r.op) && r.op != Op::Lookup && r.op != Op::RenewFile && r.op != Op::CloseFile)))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.direct && !r.batch.empty()) {
     if ((r.op != Op::Read && r.op != Op::Lookup) || r.batch.size() > BatchLimit(r.op) || !r.name.empty() ||
@@ -121,7 +122,8 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
                    static_cast<uint16_t>(r.parent) != shard))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.op == Op::OpenFile || r.op == Op::RenewFile || r.op == Op::CloseFile) {
-    if (!ValidName(r.name) || !ValidDirectory(r.parent, count) || r.limit || !r.data.empty() || r.destination ||
+    const bool flags = r.op == Op::OpenFile ? ValidOpenFlags(r.limit, r.direct) : !r.limit;
+    if (!ValidName(r.name) || !ValidDirectory(r.parent, count) || !flags || !r.data.empty() || r.destination ||
         !r.batch.empty() || r.stripe_count || (!r.direct && Route(r.parent, r.name, count) != shard) ||
         ((r.op == Op::OpenFile) == bool(r.token)))
       return Error(KYTESTORE_INVALID_ARGUMENT);

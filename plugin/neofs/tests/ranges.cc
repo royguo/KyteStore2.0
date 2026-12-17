@@ -63,7 +63,7 @@ void RangeContract() {
   CHECK(!DecodeReply(EncodeReply(max, KYTESTORE_OK), decoded, kMaxBatch, true).ok());
 }
 void HandleContract() {
-  constexpr FileHandle a{1ull << 16, 17}, b{2ull << 16, 27};
+  constexpr OpenToken a{1ull << 16, 17}, b{2ull << 16, 27};
   Request r{Op::ReadRanges};
   r.handle_ranges = r.direct = true;
   r.batch = {{EncodeHandle(a), RangeSpec(3, 5)}, {EncodeHandle(b), RangeSpec(8, 1)}};
@@ -78,7 +78,7 @@ void HandleContract() {
   CHECK(DecodeRequest(EncodeRequest(legacy), decoded) && !decoded.handle_ranges);
   CHECK(!Validate(decoded, 0, 2).ok());  // Never reinterpret an open token as a redirect.
   for (auto invalid :
-       {FileHandle{a.inode, 0}, FileHandle{kRoot, 5}, FileHandle{b.inode | kStriped, 3}, FileHandle{a.inode + 1, 3}}) {
+       {OpenToken{a.inode, 0}, OpenToken{kRoot, 5}, OpenToken{b.inode | kStriped, 3}, OpenToken{a.inode + 1, 3}}) {
     auto wrong = r;
     wrong.batch.back().name = EncodeHandle(invalid);
     CHECK(Validate(wrong, 0, 2).code == KYTESTORE_INVALID_ARGUMENT);
@@ -97,6 +97,22 @@ void HandleContract() {
   OK(Validate(wrong, 0, 2));
   wrong.batch.back().data = RangeSpec(0, kMaxFileBytes + 1);
   CHECK(Validate(wrong, 0, 2).code == KYTESTORE_REQUEST_TOO_LARGE);
+
+  Request point{Op::PRead, a.inode, "_", 1, "", 2};
+  point.direct = true;
+  point.token = a.token;
+  Reply single;
+  single.data = "x";
+  CHECK(client::ValidHandleRead(point, single));
+  single.data = "xyz";
+  CHECK(!client::ValidHandleRead(point, single));
+  single.data = "xy";
+  point.destination = INT64_MAX - 1;
+  CHECK(!client::ValidHandleRead(point, single));
+  single.data.clear();
+  CHECK(client::ValidHandleRead(point, single));
+  single.entries.push_back({"_", b.inode, false, 0});
+  CHECK(!client::ValidHandleRead(point, single));
 
   Reply reply;
   reply.results = {{{}, {"", a.inode, false, 5}, "xy"}, {{}, {"", b.inode, false, 8}, ""}};

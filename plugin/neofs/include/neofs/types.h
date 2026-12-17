@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,9 +16,26 @@ using Inode = uint64_t;
 // A lease survives NM process restarts. Renew explicitly before expiration.
 // Treat the token as opaque and close the handle as soon as it is no longer needed.
 inline constexpr uint64_t kFileLeaseMs = 60000;
-struct FileHandle {
-  Inode inode = 0;     // Stable owner and file identity.
-  uint64_t token = 0;  // Never reused within the same formatted filesystem.
+class FileHandle {
+ public:
+  Inode inode = 0;     // Stable identity returned by OpenFile. Treat as read-only.
+  uint64_t token = 0;  // Opaque lease identity. Copies share the same open and position.
+
+ private:
+  friend class Sdk;
+  struct State;
+  std::shared_ptr<State> state_;  // Per-open SDK state, independent of the wire token.
+};
+
+enum class FileAccess { kReadWrite, kReadOnly, kWriteOnly };
+enum class SeekWhence { kSet, kCurrent, kEnd };
+
+struct OpenOptions {
+  FileAccess access = FileAccess::kReadWrite;  // SDK access mode for this open, independent of other opens.
+  bool create = false;                         // Create an empty regular file when missing.
+  bool exclusive = false;                      // Require create and reject an existing name.
+  bool truncate = false;                       // Set the size to zero in the same edit as a writable open.
+  bool append = false;  // Sequential Write uses the owner's current EOF. PWrite stays positioned.
 };
 enum class RenameMode { kNoReplace, kReplace };
 // Select how StatMany and whole-file PRead pack owner-local requests. Results always follow the input order.
@@ -117,7 +135,7 @@ struct FilesystemInfo {
 
 struct FileInfo {
   bool IsStriped() const;  // Whether this directory has a permanent distributed layout.
-  std::string name;        // Final component bytes, or "/" for the root.
+  std::string name;        // Final component, "/" for root, or empty for FStat on an open handle.
   Inode inode = 0;         // Stable across moves, including cross-shard rename. Zero means unset.
   bool directory = false;  // True for directories, false for regular files.
   uint64_t size = 0;       // File length in bytes, zero for directories.

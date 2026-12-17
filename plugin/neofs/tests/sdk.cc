@@ -18,6 +18,22 @@ static void BeforeOpen() {
   DirectoryHandle dir;
   FileInfo info{"unchanged"};
   std::vector<StatResult> results(1);
+  FileHandle h;
+  std::string bytes = "unchanged";
+  uint64_t position = 99;
+  CHECK(sdk.OpenFile("/a/b", h, {.exclusive = true}).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.OpenFile("/a/b", h, {.access = FileAccess::kReadOnly, .truncate = true}).code ==
+        KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.OpenFile("/a/b", h, {.access = FileAccess::kReadOnly, .append = true}).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.OpenFile("/a/b", h, {.access = FileAccess(42)}).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.OpenFile("/a", h, {.create = true}).code == KYTESTORE_CLOSED);
+  CHECK(!h.inode && !h.token);
+  CHECK(sdk.FStat(h, info).code == KYTESTORE_CLOSED);
+  CHECK(sdk.Read(h, 4, bytes).code == KYTESTORE_CLOSED && bytes == "unchanged");
+  CHECK(sdk.Write(h, "data").code == KYTESTORE_CLOSED);
+  CHECK(sdk.Seek(h, 0, SeekWhence::kEnd, position).code == KYTESTORE_CLOSED);
+  CHECK(sdk.Tell(h, position).code == KYTESTORE_CLOSED && position == 99);
+  CHECK(sdk.FSync(h).code == KYTESTORE_CLOSED && sdk.FDataSync(h).code == KYTESTORE_CLOSED);
   CHECK(sdk.Stat("/", info).code == KYTESTORE_CLOSED);
   CHECK(sdk.Stat("/file", info).code == KYTESTORE_CLOSED);
   CHECK(sdk.Stat(dir, "file", info).code == KYTESTORE_CLOSED);

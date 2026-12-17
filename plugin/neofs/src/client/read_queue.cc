@@ -109,7 +109,7 @@ std::future<ReadResult> ReadQueue::Point(DirectoryRef parent, std::string_view n
   job.point = {std::string(name), offset, length};
   return Submit<ReadResult>(std::move(job), parent, name.size());
 }
-std::future<ReadResult> ReadQueue::Handle(FileHandle handle, uint64_t offset, uint32_t length) {
+std::future<ReadResult> ReadQueue::Handle(OpenToken handle, uint64_t offset, uint32_t length) {
   if (!ValidHandle(handle, shards_) || offset > INT64_MAX) return Failure(KYTESTORE_INVALID_ARGUMENT);
   if (length > kMaxRangeBytes) return Failure(KYTESTORE_REQUEST_TOO_LARGE);
   Job job(Kind::Handle);

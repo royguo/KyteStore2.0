@@ -2,6 +2,7 @@
 #include <memory>
 #include <span>
 
+#include "format/open.h"
 #include "index/placement.h"
 #include "neofs/types.h"
 
@@ -38,13 +39,14 @@ class InodeClient {
   Status PWrite(Inode parent, std::string_view name, uint64_t offset, std::string_view bytes) const;
   Status Append(Inode parent, std::string_view name, std::string_view bytes, uint64_t& offset) const;
   Status Truncate(Inode parent, std::string_view name, uint64_t size) const;
-  Status OpenFile(Inode parent, std::string_view name, FileHandle& out) const;
-  Status RenewFile(FileHandle handle) const;
-  Status CloseFile(FileHandle handle) const;
-  Status PRead(FileHandle handle, uint64_t offset, uint32_t length, std::string& out) const;
-  Status PWrite(FileHandle handle, uint64_t offset, std::string_view data) const;
-  Status Append(FileHandle handle, std::string_view data, uint64_t& offset) const;
-  Status Truncate(FileHandle handle, uint64_t size) const;
+  Status OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options = {}) const;
+  Status FStat(OpenToken handle, FileInfo& out) const;
+  Status RenewFile(OpenToken handle) const;
+  Status CloseFile(OpenToken handle) const;
+  Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;
+  Status PWrite(OpenToken handle, uint64_t offset, std::string_view data) const;
+  Status Append(OpenToken handle, std::string_view data, uint64_t& offset) const;
+  Status Truncate(OpenToken handle, uint64_t size) const;
   Status Unlink(Inode parent, std::string_view name) const;
   Status Rmdir(Inode parent, std::string_view name) const;
   Status Rename(Inode parent, std::string_view name, Inode new_parent, std::string_view new_name,

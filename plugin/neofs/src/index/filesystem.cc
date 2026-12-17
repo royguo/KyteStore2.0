@@ -91,8 +91,20 @@ Status FileSystem::Single(const Request& r, Reply& out) {
   if (!r.direct) {
     if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
     Record entry;
-    auto s = t.Find(r.parent, Key(r.name), entry);
-    if (!s.ok()) return s;
+    if (r.op == Op::OpenFile && (r.limit & kOpenCreate)) {
+      // Only an absent row permits creation. Propagate any failure to load
+      // its page, and reuse the loaded leaf for the insert. Exclusivity is
+      // decided here even if the inode now lives on a different shard.
+      const Record* row;
+      auto s = t.Fetch(r.parent, Key(r.name), row);
+      if (!s.ok()) return s;
+      if (!row) return CreateAndOpen(t, r, out);
+      if (r.limit & kOpenExclusive) return Error(KYTESTORE_ALREADY_EXISTS);
+      entry = *row;
+    } else {
+      auto s = t.Find(r.parent, Key(r.name), entry);
+      if (!s.ok()) return s;
+    }
     if (entry.directory) {
       if (r.op != Op::Lookup)
         return Error(IsStriped(entry.inode) && r.op == Op::Write ? KYTESTORE_UNSUPPORTED : KYTESTORE_INVALID_ARGUMENT);
@@ -106,7 +118,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     }
   }
   if (r.token) {
-    if (r.op == Op::PRead) {
+    if (r.op == Op::PRead || r.op == Op::Lookup) {
       // Both keys are known before the first read. A gather still checks
       // the lease before using any address from the inode.
       auto inode = NumberKey(id);
@@ -118,14 +130,18 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     if (!check.ok()) return check;
     // An open token pins the inode through unlink. Renewal edits just the
     // lease. Close inspects the inode once, after removing this token.
-    if (r.op == Op::RenewFile || r.op == Op::CloseFile) return Handle(t, id, r, out);
+    if (r.op == Op::RenewFile) return UpdateLease(t, id, r.token);
+    if (r.op == Op::CloseFile) {
+      auto s = Close(t, id, r.token);
+      return s.ok() ? t.Stage(config_.capacity) : s;
+    }
   }
   if (r.op == Op::Write) {
     const Files::Contents input{id, r.data};
     auto s = files.Assign({&input, 1}, Op::Write);
     return s.ok() ? t.Stage(config_.capacity) : s;
   }
-  if (r.op == Op::Lookup) {
+  if (r.op == Op::Lookup && !r.token) {
     // A point Stat needs only EOF and link state. Decode inline bytes in place,
     // just as for a batched lookup. Never copy them or open a Data Blob here.
     return ProbeRow(journal_, kInodes, NumberKey(id), [&](const RecordView& row) {
@@ -140,7 +156,18 @@ Status FileSystem::Single(const Request& r, Reply& out) {
   auto s = files.Load(id, file);
   if (!s.ok()) return s;
   if (file.unlinked && !r.token) return Error(KYTESTORE_NOT_FOUND);
-  if (r.op == Op::OpenFile) return Handle(t, id, r, out);
+  if (r.op == Op::Lookup) {
+    // An open lease still pins this identity after replacement or unlink.
+    out.entries.push_back({r.name, id, false, file.size});
+    return {};
+  }
+  if (r.op == Op::OpenFile) {
+    if (r.limit & kOpenTruncate) {
+      s = files.Resize(id, file, 0);
+      if (!s.ok()) return s;
+    }
+    return Grant(t, id, journal_.Next(), out);
+  }
   switch (r.op) {
     case Op::Read:
       if (file.size > kMaxFileBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);

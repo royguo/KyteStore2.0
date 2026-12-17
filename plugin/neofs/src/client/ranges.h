@@ -6,6 +6,13 @@
 #include "components/batch_index.h"
 
 namespace neofs::client {
+// Validate a direct read before publishing the bytes or advancing a
+// sequential position. An owner can return a short read, never a redirect.
+inline bool ValidHandleRead(const Request& request, const Reply& reply) {
+  return reply.entries.empty() && reply.results.empty() && !reply.more && reply.data.size() <= request.limit &&
+         request.destination <= INT64_MAX - reply.data.size();
+}
+
 // The response is positional, including failed and repeated opens. Check
 // the original request descriptors so that no name lookup or redirect can
 // accidentally substitute a new inode after unlink or replacement.
@@ -16,7 +23,7 @@ inline Status CheckHandleRanges(const Request& request, const Reply& reply) {
     const auto& row = reply.results[i];
     if (!row.status.ok()) continue;  // DecodeReply already requires an empty error row.
     const auto& input = request.batch[i];
-    FileHandle handle;
+    OpenToken handle;
     uint64_t offset;
     uint32_t length;
     if (!DecodeHandle(input.name, handle) || handle.inode != row.entry.inode ||

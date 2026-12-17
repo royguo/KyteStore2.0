@@ -16,6 +16,7 @@
 #include "components/batch_plan.h"
 #include "components/block_map.h"
 #include "components/fanout.h"
+#include "components/file_position.h"
 #include "components/flat_map.h"
 #include "components/restart_block.h"
 #include "components/retired_ranges.h"
@@ -31,6 +32,17 @@ static void Check(bool ok, int line) {
   }
 }
 #define VERIFY(condition) Check((condition), __LINE__)
+
+static void FilePositions() {
+  uint64_t pos = 17;
+  VERIFY(!ShiftPosition(0, -1, pos) && pos == 17);
+  VERIFY(!ShiftPosition(INT64_MAX, INT64_MIN, pos) && pos == 17);
+  VERIFY(!ShiftPosition(INT64_MAX, 1, pos) && pos == 17);
+  VERIFY(!ShiftPosition(UINT64_MAX, -1, pos) && pos == 17);
+  VERIFY(ShiftPosition(0, INT64_MAX, pos) && pos == INT64_MAX);
+  VERIFY(ShiftPosition(pos, -INT64_MAX, pos) && pos == 0);
+  VERIFY(ShiftPosition(10, -3, pos) && pos == 7);
+}
 
 static void WritePlans() {
   std::string a(4, 'a'), b(8, 'b');
@@ -469,6 +481,7 @@ int main() {
   using namespace neofs::components::test;
   Gaps();
   ShardRanges();
+  FilePositions();
   WritePlans();
   CallerProgress();
   Limits();

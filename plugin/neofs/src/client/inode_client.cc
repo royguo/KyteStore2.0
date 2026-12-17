@@ -100,6 +100,9 @@ class InodeClient::Impl : public ReadTransport {
                          batch ? req.batch[i].data : req.data,
                          req.limit};
           direct.direct = true;
+          // The name already exists. The inode owner only needs the
+          // truncate intent. Creation and exclusivity belong to the name.
+          if (req.op == Op::OpenFile) direct.limit &= kOpenTruncate;
           Reply reply;
           auto s = Call(home, direct, reply);
           if (!batch) {
@@ -189,7 +192,7 @@ class InodeClient::Impl : public ReadTransport {
     return s;
   }
 
-  Status Handle(FileHandle h, Request request, std::string* data = nullptr) const {
+  Status Handle(OpenToken h, Request request, std::string* data = nullptr, Entry* stat = nullptr) const {
     if (!ValidHandle(h, options.shard_count)) return Error(KYTESTORE_INVALID_ARGUMENT);
     auto ticket = admission.Try(kCallBytes);
     if (!ticket) return Reject();
@@ -199,6 +202,14 @@ class InodeClient::Impl : public ReadTransport {
     request.name = "_";
     Reply reply;
     auto s = Call(static_cast<uint16_t>(h.inode), request, reply);
+    if (s.ok() && request.op == Op::PRead && !ValidHandleRead(request, reply)) return Error(KYTESTORE_PROTOCOL_ERROR);
+    if (s.ok() && stat) {
+      if (reply.entries.size() != 1 || reply.entries.front().inode != h.inode || reply.entries.front().directory ||
+          reply.more || !reply.data.empty() || !reply.results.empty())
+        return Error(KYTESTORE_PROTOCOL_ERROR);
+      // A file may have been renamed, replaced or unlinked since open.
+      *stat = {"", h.inode, false, reply.entries.front().size};
+    }
     if (s.ok() && data) *data = std::move(reply.data);
     return s;
   }
@@ -342,7 +353,7 @@ class InodeClient::Impl : public ReadTransport {
     Inode destination = 0;      // Target directory for renames.
     std::string_view input{};   // File contents or rename target.
     uint16_t stripe_count = 0;  // Only present on a fixed-width directory creation.
-    uint32_t length = 0;        // Bounded positional read length.
+    uint32_t length = 0;        // Bounded read length or validated OpenFile flags.
   };
   Status Component(const ComponentArgs& args, Entry* entry = nullptr, std::string* data = nullptr) const {
     const auto& [op, parent, name, dest, input, width, length] = args;
@@ -414,8 +425,7 @@ Status InodeClient::FinishRead(ReadRpc& rpc, Reply& reply, std::span<const Range
     return {};
   }
   if (req.batch.empty()) {
-    if (req.token && (!checked.entries.empty() || checked.data.size() > req.limit))
-      return Error(KYTESTORE_PROTOCOL_ERROR);
+    if (req.token && !ValidHandleRead(req, checked)) return Error(KYTESTORE_PROTOCOL_ERROR);
     reply = std::move(checked);
     return {};
   }
@@ -512,30 +522,34 @@ Status InodeClient::Append(Inode p, std::string_view n, std::string_view data, u
 Status InodeClient::Truncate(Inode p, std::string_view n, uint64_t size) const {
   return impl_ ? impl_->Component({Op::Truncate, p, n, size}) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::OpenFile(Inode parent, std::string_view name, FileHandle& out) const {
+Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
   std::string data;
-  auto s = impl_->Component({Op::OpenFile, parent, name}, nullptr, &data);
+  auto s = impl_->Component({Op::OpenFile, parent, name, 0, {}, 0, OpenFlags(options)}, nullptr, &data);
   if (!s.ok()) return s;
-  FileHandle h;
+  OpenToken h;
   if (!DecodeHandle(data, h) || !ValidHandle(h, impl_->options.shard_count)) return Error(KYTESTORE_OUTCOME_UNKNOWN);
   out = h;
   return {};
 }
-Status InodeClient::RenewFile(FileHandle h) const {
+Status InodeClient::FStat(OpenToken h, FileInfo& out) const {
+  return impl_ ? impl_->Handle(h, {Op::Lookup}, nullptr, &out) : Error(KYTESTORE_CLOSED);
+}
+Status InodeClient::RenewFile(OpenToken h) const {
   return impl_ ? impl_->Handle(h, {Op::RenewFile}) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::CloseFile(FileHandle h) const {
+Status InodeClient::CloseFile(OpenToken h) const {
   return impl_ ? impl_->Handle(h, {Op::CloseFile}) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::PRead(FileHandle h, uint64_t offset, uint32_t length, std::string& out) const {
+Status InodeClient::PRead(OpenToken h, uint64_t offset, uint32_t length, std::string& out) const {
   return impl_ ? impl_->Handle(h, {Op::PRead, h.inode, "", offset, "", length}, &out) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::PWrite(FileHandle h, uint64_t offset, std::string_view bytes) const {
+Status InodeClient::PWrite(OpenToken h, uint64_t offset, std::string_view bytes) const {
   if (bytes.size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   return impl_ ? impl_->Handle(h, {Op::PWrite, h.inode, "", offset, std::string(bytes)}) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::Append(FileHandle h, std::string_view bytes, uint64_t& offset) const {
+Status InodeClient::Append(OpenToken h, std::string_view bytes, uint64_t& offset) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (bytes.size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   std::string data;
@@ -547,7 +561,7 @@ Status InodeClient::Append(FileHandle h, std::string_view bytes, uint64_t& offse
   offset = start;
   return {};
 }
-Status InodeClient::Truncate(FileHandle h, uint64_t size) const {
+Status InodeClient::Truncate(OpenToken h, uint64_t size) const {
   return impl_ ? impl_->Handle(h, {Op::Truncate, h.inode, "", size}) : Error(KYTESTORE_CLOSED);
 }
 Status InodeClient::Unlink(Inode parent, std::string_view name) const {

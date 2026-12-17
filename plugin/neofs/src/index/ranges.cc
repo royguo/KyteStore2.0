@@ -25,7 +25,7 @@ Status FileSystem::RangeBatch(std::span<const Request* const> batches, Reply& ou
       if (!DecodeRangeSpec(item.data, job.destination, job.limit)) return Error(KYTESTORE_INVALID_ARGUMENT);
       if (r->direct) {
         if (r->handle_ranges) {
-          FileHandle handle;
+          OpenToken handle;
           if (!DecodeHandle(item.name, handle)) return Error(KYTESTORE_INVALID_ARGUMENT);
           job.parent = handle.inode;
           job.token = handle.token;

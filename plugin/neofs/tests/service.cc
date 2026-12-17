@@ -750,6 +750,40 @@ static void DurableUnknownBatch() {
     CHECK(Call(reopened, {Op::Read, kRoot, "a"}).data == "text");
   }
 }
+// A lost commit reply does not authorize an exclusive opener to truncate
+// the file on retry. A rejected commit must leave the previous bytes intact.
+static void UncertainOpen() {
+  for (bool durable : {false, true}) {
+    Memory disk;
+    Service service({}, disk);
+    OK(service.Start(1, {}));
+    Request exclusive{Op::OpenFile, kRoot, "created"};
+    exclusive.limit = kOpenCreate | kOpenExclusive | kOpenTruncate;
+    disk.faults.fail_sync = !durable;
+    disk.faults.lose_sync = durable;
+    disk.faults.before_replay = [&] {
+      disk.faults.fail_sync = false;
+      disk.faults.lose_sync = false;
+    };
+    Call(service, exclusive, KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(service.Healthy());
+    if (durable) {
+      Call(service, {Op::Write, kRoot, "created", 0, "after"});
+      Call(service, exclusive, KYTESTORE_ALREADY_EXISTS);
+      CHECK(Call(service, {Op::Read, kRoot, "created"}).data == "after");
+    } else {
+      Call(service, {Op::Lookup, kRoot, "created"}, KYTESTORE_NOT_FOUND);
+      OpenToken granted;
+      CHECK(DecodeHandle(Call(service, exclusive).data, granted));
+      Call(service, {Op::Write, kRoot, "created", 0, "before"});
+      disk.faults.fail_sync = true;
+      exclusive.limit = kOpenTruncate;
+      Call(service, exclusive, KYTESTORE_OUTCOME_UNKNOWN);
+      CHECK(Call(service, {Op::Read, kRoot, "created"}).data == "before");
+    }
+  }
+}
+
 static void SyncFailureAndLeaseLoss() {
   for (bool expire : {false, true}) {
     Memory disk;
@@ -1119,6 +1153,7 @@ int main() {
   InterruptedFileMoves();
   InterruptedIngest();
   DurableUnknownBatch();
+  UncertainOpen();
   SyncFailureAndLeaseLoss();
   FatalErrors();
   UncertainPublish();

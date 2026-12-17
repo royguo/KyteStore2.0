@@ -664,7 +664,7 @@ static void Striped(client::InodeClient& a, const Options& options, std::string_
     CHECK(bytes == baseline_data);
     OK(b.PRead(root.inode, {pairs[1].target, keys[1]}, moved));
     CHECK(moved.at(0).data == baseline_data);
-    FileHandle handle;
+    OpenToken handle;
     OK(b.OpenFile(root.inode, pairs[1].target, handle));
     CHECK(handle.inode == original.inode);
     OK(b.PWrite(handle, 8192, "new"));

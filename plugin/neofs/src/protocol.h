@@ -3,6 +3,7 @@
 #include <span>
 #include <utility>
 
+#include "format/open.h"
 #include "index/placement.h"
 #include "kytestore/cpp/peer.h"
 #include "neofs/types.h"
@@ -95,12 +96,12 @@ struct Request {
   std::string name{};              // Component name, or the last name for List.
   Inode destination = 0;           // Target directory for Rename.
   std::string data{};              // File bytes or Rename target component.
-  uint32_t limit = 0;              // Requested entry count for List.
+  uint32_t limit = 0;              // List entries, read bytes or OpenFile flags.
   std::vector<BatchItem> batch{};  // One owner and operation. For rename, data carries the target component.
   uint16_t stripe_count = 0;       // MkdirStriped only. Zero selects all formatted shards.
   uint64_t token = 0;              // Open token for direct IO, or a hidden inode for a continued ingest.
   bool direct = false;             // Address the inode owner for a handle or a moved file.
-  bool handle_ranges = false;      // Direct ReadRanges with one encoded FileHandle per row, never a name lookup.
+  bool handle_ranges = false;      // Direct ReadRanges with one encoded OpenToken per row, never a name lookup.
   uint64_t input_size = 0;         // Ingest only. Total bytes promised across all chunks.
   std::string_view frame{};        // Borrowed Ingest, Append or PWrite payload, valid until Submit returns.
   std::string_view Bytes() const { return frame.data() ? frame : std::string_view(data); }
@@ -130,12 +131,12 @@ bool DecodePeerRequest(std::string_view bytes, Request& req);
 bool IsParticipantCommand(std::string_view bytes);
 std::string EncodeReply(const Reply& reply, kytestore_status_t status);
 Status DecodeReply(std::string_view bytes, Reply& reply, size_t max_items = kMaxBatch, bool ranges = false);
-inline bool ValidHandle(FileHandle handle, uint16_t shards) {
+inline bool ValidHandle(OpenToken handle, uint16_t shards) {
   return handle.token && Sequence(handle.inode) && !IsStriped(handle.inode) &&
          static_cast<uint16_t>(handle.inode) < shards;
 }
-std::string EncodeHandle(FileHandle handle);
-bool DecodeHandle(std::string_view bytes, FileHandle& handle);
+std::string EncodeHandle(OpenToken handle);
+bool DecodeHandle(std::string_view bytes, OpenToken& handle);
 std::string RangeSpec(uint64_t offset, uint32_t length);
 bool DecodeRangeSpec(std::string_view bytes, uint64_t& offset, uint32_t& length);
 std::string EncodeStats(const Stats& stats);

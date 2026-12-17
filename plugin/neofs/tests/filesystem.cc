@@ -710,6 +710,69 @@ static void ColdStatisticsAndRenewal() {
   RequestFile(next, {Op::Maintain});
   check(next, 0, 0);
 }
+static void OpenEdits() {
+  Memory disk;
+  Config config;
+  config.verify_on_open = true;
+  config.cache_pages = 0;
+  uint64_t now = 400000;
+  auto reopen = [&] {
+    auto fs = std::make_unique<FileSystem>(config, disk, [&] { return now; });
+    OK(fs->Open());
+    return fs;
+  };
+  auto fs = reopen();
+  Request request{Op::OpenFile, kRoot, "new"};
+  request.limit = kOpenTruncate;
+  RequestFile(*fs, request, KYTESTORE_NOT_FOUND);
+  for (uint32_t flags : {kOpenExclusive, kOpenMask + 1, UINT32_MAX}) {
+    request.limit = flags;
+    CHECK(Validate(request, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+  }
+  request.limit = kOpenCreate | kOpenExclusive;
+  OpenToken first, other;
+  CHECK(DecodeHandle(RequestFile(*fs, request).data, first));
+  CHECK(first.inode && first.token);
+  Request stat{Op::Lookup, first.inode, "_"};
+  stat.token = first.token;
+  CHECK(Validate(stat, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+  stat.direct = true;
+  auto invalid = stat;
+  invalid.op = Op::OpenFile;
+  invalid.token = 0;
+  invalid.limit = kOpenCreate;
+  CHECK(Validate(invalid, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+  invalid.limit = kOpenTruncate;
+  OK(Validate(invalid, 0, 1));
+  invalid.op = Op::RenewFile;
+  invalid.token = first.token;
+  CHECK(Validate(invalid, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+  fs = reopen();
+  auto info = RequestFile(*fs, stat).entries.at(0);
+  CHECK(info.inode == first.inode && info.size == 0);
+  std::string external(kMaxFileBytes, 'x');
+  RequestFile(*fs, {Op::Write, kRoot, "new", 0, external});
+  request.limit |= kOpenTruncate;
+  RequestFile(*fs, request, KYTESTORE_ALREADY_EXISTS);
+  request.limit = kOpenCreate;
+  CHECK(DecodeHandle(RequestFile(*fs, request).data, other));
+  CHECK(other.inode == first.inode && other.token != first.token);
+  CHECK(RequestFile(*fs, stat).entries.at(0).size == external.size());
+  CHECK(RequestFile(*fs, {Op::Read, kRoot, "new"}).data == external);
+  request.limit = kOpenTruncate;
+  CHECK(DecodeHandle(RequestFile(*fs, request).data, other));
+  CHECK(other.inode == first.inode);
+  RequestFile(*fs, {Op::Unlink, kRoot, "new"});
+  RequestFile(*fs, {Op::Create, kRoot, "new", 0, "different"});
+  fs = reopen();
+  info = RequestFile(*fs, stat).entries.at(0);
+  CHECK(info.inode == first.inode && info.size == 0);
+  now += kFileLeaseMs;
+  RequestFile(*fs, stat, KYTESTORE_CLOSED);
+  RequestFile(*fs, {Op::Maintain});
+  CHECK(RequestFile(*fs, {Op::Read, kRoot, "new"}).data == "different");
+}
+
 static void Handles() {
   Memory disk;
   Config c;
@@ -1200,6 +1263,7 @@ int main() {
   neofs::test::BatchedOverwrite();
   neofs::test::ColdHandleGroup();
   neofs::test::ColdStatisticsAndRenewal();
+  neofs::test::OpenEdits();
   neofs::test::Handles();
   neofs::test::Ingest();
   neofs::test::SharedIngestCommit();

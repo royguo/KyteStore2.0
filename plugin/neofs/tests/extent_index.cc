@@ -86,7 +86,7 @@ static void QueuedWrites() {
     a = Execute(fs, {Op::Create, kRoot, "a"}).entries.front().inode;
     b = Execute(fs, {Op::Create, kRoot, "b"}).entries.front().inode;
     Execute(fs, {Op::Truncate, kRoot, "b", right.size()});
-    FileHandle handle{};
+    OpenToken handle{};
     CHECK(DecodeHandle(Execute(fs, {Op::OpenFile, kRoot, "a"}).data, handle));
     std::array<Job, 16> jobs;
     std::array<Job*, 16> queue;
@@ -227,7 +227,7 @@ static void QueueBarriers() {
   FileSystem fs(c, disk, [&] { return now; });
   OK(fs.Open());
   Execute(fs, {Op::Create, kRoot, "a"});
-  FileHandle handle{};
+  OpenToken handle{};
   CHECK(DecodeHandle(Execute(fs, {Op::OpenFile, kRoot, "a"}).data, handle));
   Job a, b, barrier;
   std::array<Job*, 4> queue{&a, &b, &barrier, &a};

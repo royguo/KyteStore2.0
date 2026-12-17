@@ -38,21 +38,32 @@ Status FileSystem::Close(Tables& t, Inode inode, uint64_t token) {
   auto s = t.Drop(kOpenFiles, inode, token);
   return s.ok() ? DeleteFile(t, inode, /*only_if_unlinked=*/true) : s;
 }
-Status FileSystem::Handle(Tables& t, Inode id, const Request& r, Reply& out) {
-  if (r.op == Op::CloseFile) {
-    auto s = Close(t, id, r.token);
-    return s.ok() ? t.Stage(config_.capacity) : s;
-  }
-  const auto token = r.op == Op::OpenFile ? journal_.Next() : r.token;
-  if (token >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
+Status FileSystem::UpdateLease(Tables& t, Inode id, uint64_t token) {
+  if (!token || token >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
   auto s = t.Put(kOpenFiles, id, token, Deadline(Now()));
-  if (s.ok()) s = t.Stage(config_.capacity);
-  if (s.ok() && r.op == Op::OpenFile) {
-    journal_.AdvanceTo(token + 1);
-    out.data = EncodeHandle({id, token});
-  }
-  return s;
+  return s.ok() ? t.Stage(config_.capacity) : s;
 }
+
+Status FileSystem::Grant(Tables& t, Inode id, uint64_t token, Reply& out) {
+  // Publish the inode changes and its first lease as one private edit.
+  // No sequence is consumed if admission fails. The owner holds the
+  // response until the commit covering the entire group is durable.
+  auto s = UpdateLease(t, id, token);
+  if (!s.ok()) return s;
+  journal_.AdvanceTo(token + 1);
+  out.data = EncodeHandle({id, token});
+  return {};
+}
+
+Status FileSystem::CreateAndOpen(Tables& t, const Request& r, Reply& out) {
+  const auto sequence = journal_.Next();
+  if (sequence >= kSequenceLimit - 1) return Error(KYTESTORE_NO_SPACE);
+  const auto id = (sequence << 16) | config_.shard;
+  auto s = t.Set(r.parent, Key(r.name), Record{id, false, {}});
+  if (s.ok()) s = t.Put(kInodes, id, 0, File{}.Encode());
+  return s.ok() ? Grant(t, id, sequence + 1, out) : s;
+}
+
 Status FileSystem::Expire(bool& changed) {
   auto& pages = journal_.Pages();
   auto it = pages.lower_bound({kOpenFiles, expiration_cursor_});
