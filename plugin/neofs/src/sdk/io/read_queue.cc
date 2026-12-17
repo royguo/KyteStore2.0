@@ -13,7 +13,7 @@ ReadQueue::ReadQueue(const InodeClient& ops, const ClientStats& limits, uint16_t
       queue_(
           limits.settings.async_read_workers, limits.settings.async_read_depth, limits.work_bytes / 8,
           [this](auto it, auto end) { return Select(it, end); }, [this](auto& jobs) { Run(jobs); },
-          std::min({2u, limits.parallelism, limits.max_calls})) {}
+          InFlight(limits, shards)) {}
 
 void ReadQueue::Statistics(ClientStats& out) const {
   out.grouped_reads = grouped_.load();

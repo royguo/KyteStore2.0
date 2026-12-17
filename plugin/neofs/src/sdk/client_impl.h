@@ -1,4 +1,9 @@
 #pragma once
+
+#include <array>
+#include <functional>
+
+#include "components/overlap.h"
 #include "neofs/sdk.h"
 #include "sdk/io/read_queue.h"
 #include "sdk/lease/file_renewal.h"
@@ -17,9 +22,12 @@ class Client::Impl {
   internal::RecoveryAttempts recoveries;           // Shared by native and HDFS views of this client.
   internal::Paths paths;                           // Local URI and working directory, isolated from other SDKs.
   std::unique_ptr<internal::FileRenewal> renewal;  // Stops after the read queue and before the peer.
-  std::atomic<unsigned> readers{0};                // Concurrent synchronous point readers on this instance.
-  bool batch_handles = false;                      // Respect explicit single-item or single-slot read configurations.
-  std::unique_ptr<internal::ReadQueue> reads;      // Destroy and drain before releasing the peer or format.
+  // Whole-file and partial reads have distinct RPCs. Handle ranges may
+  // share one RPC across files, so they use a single independent counter.
+  std::array<components::Overlap<256>, 2> directory_readers;  // Indexed by whole-file mode, then parent hash.
+  components::Overlap<1> handle_readers;                      // One group for positioned reads through handles.
+  bool batch_handles = false;                  // Respect explicit single-item or single-slot read configurations.
+  std::unique_ptr<internal::ReadQueue> reads;  // Destroy and drain before releasing the peer or format.
 
   Status Open(const Options& options) {
     auto s = ops.Open(options);
@@ -78,13 +86,9 @@ class Client::Impl {
 
   // The first caller goes straight to the owner. Overlapping reads can
   // reuse the existing async queue with no new timer or worker pool.
-  Status Concurrent(std::string& out, auto direct, auto queued) {
+  Status Concurrent(const auto& ticket, std::string& out, auto direct, auto queued) {
     if (!reads) return Error(KYTESTORE_CLOSED);
-    struct Release {
-      std::atomic<unsigned>& count;  // Counts this reader until its result is returned.
-      ~Release() { count.fetch_sub(1, std::memory_order_relaxed); }
-    } release{readers};
-    if (!readers.fetch_add(1, std::memory_order_relaxed)) return direct();
+    if (!ticket.Shared()) return direct();
     auto result = queued();
     if (result.status.ok()) out = std::move(result.data);
     return std::move(result.status);
@@ -94,8 +98,19 @@ class Client::Impl {
                std::string& out) {
     std::string storage;
     if (!Normalize(ref, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    // A global reader count made completely independent directories wait
+    // on the same two workers. Hash only local identities, without resolving
+    // paths early or retaining the caller's path beyond this operation.
+    uint64_t key;
+    if (auto* path = std::get_if<std::string_view>(&ref)) {
+      key = std::hash<std::string_view>{}(*path);
+    } else {
+      const auto id = std::get<DirectoryHandle>(ref).directory_;
+      key = (id ^ (id >> 16)) * 0x9e3779b97f4a7c15ULL;
+      key ^= key >> 32;
+    }
     return Concurrent(
-        out,
+        directory_readers[whole].Track(key), out,
         [&] {
           return At(ref, [&](Inode id) {
             return whole ? ops.ReadFile(id, name, out) : ops.PRead(id, name, offset, length, out);
@@ -109,7 +124,7 @@ class Client::Impl {
     // Keep large reads off the shared queue. One buffered response may
     // otherwise fill an entire small-file window.
     if (!batch_handles || length > kMaxFileBytes) return direct();
-    return Concurrent(out, direct, [&] { return reads->WaitHandle(key, offset, length); });
+    return Concurrent(handle_readers.Track(0), out, direct, [&] { return reads->WaitHandle(key, offset, length); });
   }
 
   Status Parents(DirectoryRef from, DirectoryRef to, auto apply) const {
