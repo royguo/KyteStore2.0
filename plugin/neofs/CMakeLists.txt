@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(NeoFS VERSION 0.1.0 LANGUAGES C CXX)
 include(CTest)
+option(NEOFS_BUILD_JAVA "Build the optional Java Hadoop filesystem and JNI library" OFF)
 option(NEOFS_TEST_SDSL "Check packed numeric page boundaries against NeoFS key order" OFF)
 include(GNUInstallDirs)
 set(KYTESTORE_SDK_ROOT "" CACHE PATH "Installed KyteStore SDK prefix")
@@ -67,7 +68,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_compile_options(neofs_sdk PUBLIC "-stdlib=${stdlib}")
   target_link_options(neofs_sdk PUBLIC "-stdlib=${stdlib}")
 endif()
-# C consumers (including future JNI bindings) need no C++ runtime flags or
+# C consumers (including JNI bindings) need no C++ runtime flags or
 # exported native types. Keep the implementation private to the shared ABI.
 add_library(neofs_c SHARED
   src/c_api/native/client.cc src/c_api/native/directory.cc src/c_api/native/file.cc src/c_api/native/batch.cc
@@ -260,4 +261,8 @@ if(BUILD_TESTING)
     add_test(NAME neofs_c_exports COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api/exports.py"
       "${CMAKE_NM}" "$<TARGET_FILE:neofs_c>")
   endif()
+endif()
+
+if(NEOFS_BUILD_JAVA)
+  add_subdirectory(bindings/java)
 endif()

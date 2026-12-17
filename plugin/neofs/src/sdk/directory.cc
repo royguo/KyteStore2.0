@@ -209,6 +209,22 @@ Status Client::Stat(std::string_view path, FileInfo& out) const {
 Status Client::Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const {
   return impl_->At(parent, [&](Inode id) { return impl_->ops.Lookup(id, name, out); });
 }
+Status Client::Mkdir(std::string_view path) const {
+  if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (path == "/") return {};
+  internal::Leaf leaf;
+  if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->At(leaf.parent, [&](Inode parent) {
+    Entry item;
+    auto s = impl_->ops.Mkdir(parent, leaf.name, item, DirectoryOptions{});
+    if (s.code != KYTESTORE_ALREADY_EXISTS) return s;
+    // Another creator may have installed either a directory or a file.
+    s = impl_->ops.ResolveName(parent, leaf.name, item);
+    return s.ok() && !item.directory ? Error(KYTESTORE_ALREADY_EXISTS) : s;
+  });
+}
 Status Client::Mkdir(std::string_view path, Entry& out, DirectoryOptions options) const {
   internal::Leaf leaf;
   std::string storage;

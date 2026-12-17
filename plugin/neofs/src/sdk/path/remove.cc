@@ -2,18 +2,32 @@
 
 namespace neofs::sdk {
 Status Client::RemoveTree(std::string_view path) const {
+  bool removed;
+  auto s = RemoveTree(path, removed);
+  return s.ok() && !removed ? Error(KYTESTORE_NOT_FOUND) : s;
+}
+Status Client::RemoveTree(std::string_view path, bool& removed) const {
   std::string storage;
   internal::Leaf leaf;
   if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   Inode parent;
   auto s = impl_->Resolve(leaf.parent, parent);
-  if (!s.ok()) return s;
   Entry root;
   auto& ops = impl_->ops;
-  s = ops.ResolveName(parent, leaf.name, root);
+  if (s.ok()) s = ops.ResolveName(parent, leaf.name, root);
+  if (s.code == KYTESTORE_NOT_FOUND) {
+    removed = false;
+    return {};
+  }
   if (!s.ok()) return s;
   if (root.IsStriped()) return Error(KYTESTORE_UNSUPPORTED);
-  if (!root.directory) return ops.RemoveChecked(parent, root);
+  // Even NOT_FOUND after this point may indicate a conflicting edit.
+  auto remove_root = [&]() {
+    auto result = ops.RemoveChecked(parent, root);
+    if (result.ok()) removed = true;
+    return result;
+  };
+  if (!root.directory) return remove_root();
 
   // A permanent striped descendant would make a complete deletion impossible.
   // Check the tree before its first edit. Each pass retains one page per depth,
@@ -61,6 +75,6 @@ Status Client::RemoveTree(std::string_view path) const {
       stack.push_back({row.inode, {}});
     }
   }
-  return ops.RemoveChecked(parent, root);
+  return remove_root();
 }
 }  // namespace neofs::sdk

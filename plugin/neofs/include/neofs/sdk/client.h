@@ -29,6 +29,7 @@ class Client {
   Client& operator=(const Client&) = delete;
   // Filesystem identity, path resolution and capacity.
   Status Open(const Options& options);
+  Status GetScheme(std::string& out) const;
   Status GetUri(std::string& out) const;
   Status GetWorkingDirectory(std::string& out) const;
   // Local only. The path can be selected before a directory exists.
@@ -78,6 +79,8 @@ class Client {
   // Remove a file or an ordinary directory tree, children first. Reject root and permanent striped
   // directories. Serialize tree edits with this operation. A failure can leave a partial deletion.
   Status RemoveTree(std::string_view path) const;
+  // An initially absent path succeeds with removed=false. Walk failures remain errors.
+  Status RemoveTree(std::string_view path, bool& removed) const;
   Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const;
   // Resolve the parent once. Duplicate names share one result. Inspect each status in input order.
   // Hash ordering improves page reuse across large random windows without changing result order.
@@ -86,6 +89,9 @@ class Client {
 
   // Directory mutation, listing and shard placement.
   // The layout is immutable. kStriped selects all formatted shards even on a single-shard filesystem.
+  // Ensure the final component is a directory. The parent must already exist.
+  // Overloads returning an Entry retain exclusive creation semantics.
+  Status Mkdir(std::string_view path) const;
   Status Mkdir(std::string_view path, Entry& out, DirectoryOptions options = {}) const;
   Status Mkdir(std::string_view path, Entry& out, DirectoryLayout layout) const;
   Status Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;
@@ -171,6 +177,8 @@ class Client {
   Status CloseFile(const FileHandle& handle) const;
   // The open inode may no longer have a name. FStat leaves name empty.
   Status FStat(const FileHandle& handle, FileInfo& out) const;
+  // Order after sequential writes on a writable descriptor. Local only, no lease check.
+  Status Flush(const FileHandle& handle) const;
   // Successful writes already wait for data and metadata durability. Both calls
   // establish a barrier on the inode owner and verify that the lease is still live.
   Status FSync(const FileHandle& handle) const;

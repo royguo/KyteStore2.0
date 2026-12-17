@@ -218,6 +218,7 @@ static void operations(neofs_client_t* c) {
   CHECK(neofs_hdfs_skip(input, 1, &pos) == KYTESTORE_CLOSED);
   neofs_hdfs_input_free(input);
   OK(neofs_open_file(c, name, NULL, &file));
+  OK(neofs_flush(c, file));
   OK(neofs_read_ranges(c, file, ranges, 2));
   CHECK(!memcmp(buffer, "cdab", 4));
   OK(neofs_skip(c, file, 1, &pos));
@@ -252,6 +253,85 @@ static void operations(neofs_client_t* c) {
   OK(neofs_hdfs_mkdirs(c, "test/sub"));
   OK(neofs_remove_tree(c, "test"));
 }
+static void job_contracts(neofs_client_t* c, const char* uri) {
+  size_t required;
+  char path[256], encoded[256];
+  CHECK(neofs_hdfs_get_scheme(c, NULL, 0, &required) == KYTESTORE_OUT_OF_RANGE && required == 6);
+  CHECK(neofs_hdfs_get_scheme(c, path, 5, &required) == KYTESTORE_OUT_OF_RANGE && required == 6);
+  OK(neofs_hdfs_get_scheme(c, path, 6, &required));
+  CHECK(!strcmp(path, "neofs"));
+  OK(neofs_get_scheme(c, path, sizeof(path), &required));
+  CHECK(!strcmp(path, "neofs"));
+  OK(neofs_hdfs_get_home_directory(c, path, sizeof(path), &required));
+  CHECK(!strncmp(path, uri, strlen(uri)) && !strcmp(path + strlen(uri), "/"));
+  CHECK(neofs_hdfs_mkdir(c, "/c-job/sub") == KYTESTORE_NOT_FOUND);
+  OK(neofs_hdfs_mkdir(c, "/c-job"));
+  OK(neofs_ensure_directory(c, "/c-job"));
+  // Escaping can expand a legal raw path past the fixed status field. Reuse
+  // the reported size and verify the URI names the same entry without truncation.
+  char long_path[NEOFS_PATH_MAX + 1] = "/c-job";
+  size_t end = strlen(long_path);
+  for (int i = 0; i < 6; ++i) {
+    long_path[end++] = '/';
+    memset(long_path + end, '%', 240);
+    end += 240;
+  }
+  long_path[end] = 0;
+  OK(neofs_hdfs_mkdirs(c, long_path));
+  CHECK(neofs_hdfs_make_qualified(c, long_path, NULL, 0, &required) == KYTESTORE_OUT_OF_RANGE);
+  CHECK(required > NEOFS_PATH_MAX + 1);
+  char* full = malloc(required);
+  CHECK(full);
+  OK(neofs_hdfs_make_qualified(c, long_path, full, required, &required));
+  neofs_hdfs_file_status_t directory;
+  OK(neofs_hdfs_get_file_status(c, full, &directory));
+  CHECK(directory.directory && !strcmp(long_path, directory.path));
+  free(full);
+  const char* file = "/c-job/_SUCCESS #";
+  neofs_hdfs_output_stream_t* output = NULL;
+  OK(neofs_hdfs_create(c, file, &output));
+  OK(neofs_hdfs_write(output, (neofs_bytes_t){"old", 3}));
+  OK(neofs_hdfs_flush(output));
+  OK(neofs_hdfs_output_close(output));
+  CHECK(neofs_hdfs_flush(output) == KYTESTORE_CLOSED);
+  neofs_hdfs_output_free(output);
+  output = NULL;
+  OK(neofs_hdfs_resolve_path(c, file, path, sizeof(path), &required));
+  CHECK(!strncmp(path, uri, strlen(uri)) && !strcmp(path + strlen(uri), "/c-job/_SUCCESS%20%23"));
+  neofs_hdfs_file_status_t row;
+  OK(neofs_hdfs_get_file_status(c, path, &row));
+  CHECK(!strcmp(row.path, file));
+  OK(neofs_hdfs_make_qualified(c, row.path, encoded, sizeof(encoded), &required));
+  CHECK(!strcmp(path, encoded));
+  neofs_hdfs_input_stream_t* reader = NULL;
+  OK(neofs_hdfs_open(c, path, &reader));
+  OK(neofs_hdfs_create(c, path, &output));
+  OK(neofs_hdfs_output_close(output));
+  neofs_hdfs_output_free(output);
+  uint64_t bytes;
+  OK(neofs_hdfs_get_used(c, "/c-job", &bytes));
+  CHECK(bytes == 0);
+  OK(neofs_hdfs_get_visible_length(reader, &bytes));
+  CHECK(bytes == 3);
+  OK(neofs_hdfs_input_close(reader));
+  CHECK(neofs_hdfs_get_visible_length(reader, &bytes) == KYTESTORE_CLOSED && bytes == 3);
+  neofs_hdfs_input_free(reader);
+  uint8_t changed = 7;
+  CHECK(neofs_hdfs_delete_with_result(c, "/c-job", 1, NULL) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_hdfs_delete_with_result(c, "/c-job", 2, &changed) == KYTESTORE_INVALID_ARGUMENT && changed == 7);
+  CHECK(neofs_hdfs_delete_with_result(c, "/c-job", 0, &changed) == KYTESTORE_BUSY && changed == 7);
+  CHECK(neofs_hdfs_rename_with_result(c, file, "/c-job/out", NULL) == KYTESTORE_INVALID_ARGUMENT);
+  OK(neofs_hdfs_rename_with_result(c, file, "/c-job/out", &changed));
+  CHECK(changed == 1);
+  OK(neofs_hdfs_rename_with_result(c, file, "/c-job/out", &changed));
+  CHECK(!changed);
+  OK(neofs_hdfs_delete_with_result(c, "/c-job", 1, &changed));
+  CHECK(changed == 1);
+  OK(neofs_hdfs_delete_with_result(c, "/c-job", 1, &changed));
+  CHECK(!changed);
+  OK(neofs_remove_tree_with_result(c, "/c-job", &changed));
+  CHECK(!changed);
+}
 static void contracts(void) {
   neofs_hdfs_input_stream_t* input = NULL;
   neofs_hdfs_output_stream_t* output = NULL;
@@ -263,6 +343,11 @@ static void contracts(void) {
   CHECK(neofs_hdfs_output_get_pos(NULL, NULL) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_hdfs_get_file_status(NULL, NULL, NULL) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_hdfs_read_fully(NULL, 0, NULL, 0) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_hdfs_get_visible_length(NULL, NULL) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_hdfs_get_used(NULL, "/", NULL) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_hdfs_mkdir(NULL, "/") == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_hdfs_flush(NULL) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_flush(NULL, NULL) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_hdfs_hflush(NULL) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_hdfs_hsync(NULL) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_hdfs_get_content_summary(NULL, NULL, NULL) == KYTESTORE_INVALID_ARGUMENT);
@@ -292,13 +377,15 @@ static void mixed(const char* endpoint) {
   OK(neofs_hdfs_get_uri(c, text, sizeof(text), &required));
   OK(neofs_get_uri(c, native, sizeof(native), &required));
   CHECK(strcmp(text, native) == 0);
+  job_contracts(c, native);
   OK(neofs_hdfs_mkdirs(c, "/c-hdfs/nested"));
   OK(neofs_hdfs_set_working_directory(c, "/c-hdfs"));
   OK(neofs_get_working_directory(c, native, sizeof(native), &required));
   CHECK(strcmp(native, "/c-hdfs") == 0);
   OK(neofs_set_working_directory(c, "nested"));
   OK(neofs_hdfs_get_working_directory(c, text, sizeof(text), &required));
-  CHECK(strcmp(text, "/c-hdfs/nested") == 0);
+  OK(neofs_get_uri(c, native, sizeof(native), &required));
+  CHECK(!strncmp(text, native, strlen(native)) && !strcmp(text + strlen(native), "/c-hdfs/nested"));
   operations(c);
   CHECK(neofs_hdfs_resolve_path(c, "../file", text, sizeof(text), &required) == KYTESTORE_NOT_FOUND);
   paging(c);
@@ -326,7 +413,7 @@ static void mixed(const char* endpoint) {
   CHECK(neofs_hdfs_write(output, (neofs_bytes_t){"x", 1}) == KYTESTORE_CLOSED);
   neofs_hdfs_output_free(output);
   output = NULL;
-  CHECK(neofs_hdfs_create(c, text, &output) == KYTESTORE_ALREADY_EXISTS && !output);
+  CHECK(neofs_hdfs_create_with_overwrite(c, text, 0, &output) == KYTESTORE_ALREADY_EXISTS && !output);
 
   uint64_t block;
   uint16_t copies;

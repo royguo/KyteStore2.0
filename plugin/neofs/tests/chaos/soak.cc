@@ -342,6 +342,8 @@ class Soak {
   void Work(unsigned t) {
     auto& client = clients_[(t / 2) % 2];
     hdfs::FileSystem hadoop(client);
+    std::string uri;
+    OK(hadoop.GetUri(uri));
     unsigned reads = 0;
     std::mt19937 rng(seed_ + t);
     while (Clock::now() < deadline_) {
@@ -404,7 +406,7 @@ class Soak {
               CHECK(status.code == KYTESTORE_NOT_FOUND);
             } else {
               OK(status);
-              CHECK(info.path == path && !info.directory && info.length == Payload(i, v.revision).size());
+              CHECK(info.path == uri + path && !info.directory && info.length == Payload(i, v.revision).size());
             }
             ++hdfs_checks_;
           }
@@ -470,6 +472,7 @@ class Soak {
       OK(clients_[1].ReadFile(path, data));
       CHECK(data == "before");
       OK(stream->Write("-after"));
+      OK(stream->Flush());
       WriterLeaseInfo target;
       OK(clients_[1].GetWriterLease(path, target));
       CHECK(target.active && target.exclusive);
@@ -588,6 +591,7 @@ class Soak {
     VerifyWindow();
     std::set<std::string> expected, listed;
     std::set<Inode> identities;
+    uint64_t expected_bytes = 0;
     for (unsigned i = 0; i < kFiles; ++i) {
       const auto& slot = slots_[i];
       for (unsigned side = 0; side < 2; ++side) {
@@ -602,6 +606,7 @@ class Soak {
           std::string value;
           OK(clients_[0].ReadFile(dir_, e.name, value));
           CHECK(value == Payload(i, slot.value.revision) && e.size == value.size());
+          expected_bytes += value.size();
         }
       }
     }
@@ -614,7 +619,12 @@ class Soak {
     // Repeat the listing through the public adapter after recovery and
     // again after a cold restart. Compare file content with native IO.
     hdfs::FileSystem hadoop(clients_[1]);
-    constexpr std::string_view prefix = "/dataset/endurance/";
+    std::string uri;
+    OK(clients_[0].GetUri(uri));
+    const auto prefix = uri + "/dataset/endurance/";
+    uint64_t used;
+    OK(hadoop.GetUsed("/dataset/endurance", used));
+    CHECK(used == expected_bytes);
     listed.clear();
     OK(hadoop.ListFiles("/dataset/endurance", true, [&](const hdfs::FileStatus& row) {
       CHECK(row.path.starts_with(prefix) && listed.insert(row.path.substr(prefix.size())).second);
@@ -634,7 +644,10 @@ class Soak {
       std::string native, data;
       OK(clients_[0].ReadFile(dir_, name, native));
       hdfs::InputStream stream;
-      OK(hadoop.Open(std::string(prefix) + name, stream));
+      OK(hadoop.Open(prefix + name, stream));
+      uint64_t visible;
+      OK(stream.GetVisibleLength(visible));
+      CHECK(visible == native.size());
       OK(stream.ReadFully(0, native.size(), data));
       CHECK(data == native);
       uint64_t remaining;

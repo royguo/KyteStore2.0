@@ -22,12 +22,20 @@ static void Closed() {
   hdfs::OutputStream output{};
   std::string bytes = "unchanged";
   uint64_t pos = 9;
+  CHECK(fs.GetScheme(bytes).code == KYTESTORE_CLOSED && bytes == "unchanged");
+  CHECK(fs.GetHomeDirectory(bytes).code == KYTESTORE_CLOSED && bytes == "unchanged");
+  CHECK(fs.GetUsed(pos).code == KYTESTORE_CLOSED && pos == 9);
+  CHECK(fs.Mkdir("/").code == KYTESTORE_CLOSED);
+  CHECK(input.GetVisibleLength(pos).code == KYTESTORE_CLOSED && pos == 9);
+  CHECK(output.Flush().code == KYTESTORE_CLOSED);
   CHECK(fs.Open("/absent", input).code == KYTESTORE_CLOSED);
   CHECK(fs.Create("/x", true, output).code == KYTESTORE_CLOSED);
   CHECK(fs.Append("/x", output).code == KYTESTORE_CLOSED);
   CHECK(fs.Rename("x", "y").code == KYTESTORE_CLOSED);
   CHECK(fs.Delete("x", true).code == KYTESTORE_CLOSED);
   bool yes = true;
+  CHECK(fs.Rename("x", "y", yes).code == KYTESTORE_CLOSED && yes);
+  CHECK(fs.Delete("x", true, yes).code == KYTESTORE_CLOSED && yes);
   CHECK(fs.IsFileClosed("/file", yes).code == KYTESTORE_CLOSED && yes);
   CHECK(fs.RecoverLease("/file", yes).code == KYTESTORE_CLOSED && yes);
   CHECK(fs.IsFile("/file", yes).code == KYTESTORE_CLOSED && yes);
@@ -76,7 +84,7 @@ static void Streams(Client& client, hdfs::FileSystem& fs) {
   CHECK(fs.Append("streams/missing", writer).code == KYTESTORE_NOT_FOUND);
   CHECK(fs.Create("streams/slot", false, writer).code == KYTESTORE_ALREADY_EXISTS);
   CHECK(fs.Create("streams", true, writer).code == KYTESTORE_INVALID_ARGUMENT);
-  OK(fs.Create("streams/slot", true, writer));
+  OK(fs.Create("streams/slot", writer));
   CHECK(fs.Create("streams/slot", true, writer).code == KYTESTORE_INVALID_ARGUMENT);
   OK(writer.Write("abc"));
   OK(writer.Close());
@@ -102,8 +110,17 @@ static void Streams(Client& client, hdfs::FileSystem& fs) {
   std::string observed;
   OK(concurrent.ReadFully(0, 3, observed));
   CHECK(observed == "abc");
+  OK(concurrent.GetVisibleLength(pos));
+  CHECK(pos == 3);
   OK(writer.Write("!"));
   OK(writer.Write("def"));
+  const auto rpc = client.GetClientStats().peer_rpcs;
+  OK(writer.Flush());
+  CHECK(client.GetClientStats().peer_rpcs == rpc);
+  OK(concurrent.GetVisibleLength(pos));
+  CHECK(pos == 7);
+  OK(concurrent.GetPos(pos));
+  CHECK(pos == 0);
   OK(writer.GetPos(pos));
   CHECK(pos == 7);
   OK(writer.Close());
@@ -148,7 +165,7 @@ static void Streams(Client& client, hdfs::FileSystem& fs) {
   OK(fs.Delete("streams", true));
   CHECK(fs.Delete("streams", true).code == KYTESTORE_NOT_FOUND);
   OK(fs.Mkdirs("streams"));
-  OK(fs.Create("streams/slot", true, writer));
+  OK(fs.Create("streams/slot", writer));
   OK(writer.Write("new"));
   OK(writer.Close());
   std::string value;
@@ -191,7 +208,7 @@ static void Directories(Client& client, hdfs::FileSystem& fs) {
   OK(fs.GlobStatus(R"(x\*)", add));
   OK(fs.GlobStatus(".*", add));
   OK(fs.GlobStatus("../*/child/p1", add));
-  CHECK(names.size() == 3 && names[0].ends_with("/x*") && names[1].ends_with("/.dot") &&
+  CHECK(names.size() == 3 && names[0].ends_with("/x%2A") && names[1].ends_with("/.dot") &&
         names[2].ends_with("data1/child/p1"));
   OK(fs.GlobStatus("z*", add));
   CHECK(names.size() == 3);
@@ -439,16 +456,124 @@ static void PagingAndStreams(Client& client, hdfs::FileSystem& fs) {
   OK(fs.Delete("pages", true));
 }
 
+static void PathAndJobContracts(Client& client, hdfs::FileSystem& fs, const std::string& uri) {
+  hdfs::FileSystem raw(client, hdfs::PathFormat::kAbsolute);
+  std::string path;
+  auto rpc = client.GetClientStats().peer_rpcs;
+  OK(fs.GetScheme(path));
+  CHECK(path == "neofs");
+  OK(fs.GetHomeDirectory(path));
+  CHECK(path == uri + "/");
+  OK(raw.GetHomeDirectory(path));
+  CHECK(path == "/" && client.GetClientStats().peer_rpcs == rpc);
+  OK(fs.Mkdir("/"));
+  CHECK(fs.Mkdir("/job/child").code == KYTESTORE_NOT_FOUND);
+  OK(fs.Mkdir("/job"));
+  OK(fs.Mkdir(uri + "/job"));
+  OK(fs.SetWorkingDirectory("/job"));
+  OK(fs.GetHomeDirectory(path));
+  CHECK(path == uri + "/");
+  OK(raw.GetWorkingDirectory(path));
+  CHECK(path == "/job");
+  const std::string name = "part #?%";
+  const auto encoded = uri + "/job/part%20%23%3F%25";
+  hdfs::OutputStream out;
+  OK(fs.Create(name, out));
+  OK(out.Write("data"));
+  OK(out.Close());
+  CHECK(out.Flush().code == KYTESTORE_CLOSED);
+  CHECK(fs.Mkdir(name).code == KYTESTORE_ALREADY_EXISTS);
+  OK(fs.ResolvePath(name, path));
+  CHECK(path == encoded);
+  OK(raw.ResolvePath(encoded, path));
+  CHECK(path == "/job/" + name);
+  hdfs::FileStatus info;
+  OK(fs.GetFileStatus(encoded, info));
+  CHECK(info.path == encoded && info.length == 4);
+  for (auto bad : {"neofs://elsewhere/job", "hdfs://elsewhere/job"}) {
+    CHECK(fs.GetFileStatus(bad, info).code == KYTESTORE_INVALID_ARGUMENT && info.path == encoded);
+  }
+  for (auto tail : {"%00", "%2F", "%Z1", "%", "x?query", "#fragment"}) {
+    CHECK(fs.ResolvePath(uri + "/job/" + tail, path).code == KYTESTORE_INVALID_ARGUMENT);
+  }
+  int seen = 0;
+  auto filter = [&](std::string_view p) { return p == encoded; };
+  auto visit = [&](const hdfs::FileStatus& row) {
+    CHECK(row.path == encoded);
+    ++seen;
+    return Status{};
+  };
+  OK(fs.ListStatus(".", filter, visit));
+  OK(fs.GlobStatus("part*", filter, visit));
+  OK(fs.ListLocatedStatus(".", filter, [&](const auto& row) { return visit(row.status); }));
+  CHECK(seen == 3);
+  hdfs::StatusIterator it;
+  std::optional<hdfs::FileStatus> item;
+  OK(fs.ListStatusIterator(".", it, 1, filter));
+  OK(it.Next(item));
+  CHECK(item && item->path == encoded);
+  OK(raw.ListFiles(".", true, it, 1));
+  OK(it.Next(item));
+  CHECK(item && item->path == "/job/" + name);
+
+  uint64_t bytes;
+  OK(client.Link(encoded, "alias"));
+  OK(fs.GetUsed(".", bytes));
+  CHECK(bytes == 8);
+  OK(fs.GetUsed(encoded, bytes));
+  CHECK(bytes == 4);
+  CHECK(fs.GetUsed("missing", bytes).code == KYTESTORE_NOT_FOUND && bytes == 4);
+  uint64_t root_bytes;
+  OK(fs.GetUsed(root_bytes));
+  OK(fs.GetUsed("/", bytes));
+  CHECK(bytes == root_bytes && root_bytes >= 8);
+  bool changed = true;
+  OK(fs.Rename("missing", "out", changed));
+  CHECK(!changed);
+  OK(fs.Rename(name, "alias", changed));
+  CHECK(!changed);
+  CHECK(fs.Delete(".", false, changed).code == KYTESTORE_BUSY && !changed);
+  CHECK(fs.Delete("/", true, changed).code == KYTESTORE_INVALID_ARGUMENT && !changed);
+  CHECK(fs.Rename("neofs://elsewhere/job", "x", changed).code == KYTESTORE_INVALID_ARGUMENT && !changed);
+  hdfs::InputStream stream;
+  OK(fs.Open(encoded, stream));
+  OK(fs.Mkdir("committed"));
+  OK(fs.Rename(encoded, "committed", changed));
+  CHECK(changed);
+  OK(fs.Delete("alias", false, changed));
+  CHECK(changed);
+  OK(fs.Delete("alias", false, changed));
+  CHECK(!changed);
+  OK(fs.Delete("committed/" + name, true, changed));
+  CHECK(changed);
+  OK(fs.CreateNewFile(name));
+  OK(stream.GetVisibleLength(bytes));
+  CHECK(bytes == 4);
+  OK(stream.Close());
+  CHECK(stream.GetVisibleLength(bytes).code == KYTESTORE_CLOSED && bytes == 4);
+  OK(fs.GetUsed(".", bytes));
+  CHECK(bytes == 0);
+  OK(fs.SetWorkingDirectory("/"));
+  OK(fs.Delete("/job", true, changed));
+  CHECK(changed);
+  OK(fs.Delete("/job", true, changed));
+  CHECK(!changed);
+  OK(fs.Delete("/job/committed", true, changed));
+  CHECK(!changed);
+  CHECK(fs.Delete("/job", true).code == KYTESTORE_NOT_FOUND);
+}
+
 static void Mixed(const char* endpoint) {
   Client native;
   Options options;
   options.coordinator_endpoints = endpoint;
   options.resources = {2, 128ull << 20};
   OK(native.Open(options));
-  const auto initial = native.GetClientStats().peer_rpcs;
   hdfs::FileSystem fs(native);
   std::string uri, path, name;
   OK(fs.GetUri(uri));
+  PathAndJobContracts(native, fs, uri);
+  const auto initial = native.GetClientStats().peer_rpcs;
   OK(fs.SetWorkingDirectory("/adapters-hdfs"));
   OK(native.GetWorkingDirectory(path));
   CHECK(path == "/adapters-hdfs");
@@ -466,23 +591,25 @@ static void Mixed(const char* endpoint) {
   CrossOwner(native, fs);
   OK(native.SetWorkingDirectory("/adapters-hdfs/sub"));
   OK(fs.GetWorkingDirectory(path));
-  CHECK(path == "/adapters-hdfs/sub");
+  CHECK(path == uri + "/adapters-hdfs/sub");
 
   hdfs::OutputStream output{};
   CHECK(fs.CreateNonRecursive("missing/child", output).code == KYTESTORE_NOT_FOUND);
   OK(fs.Create(name, output));
   OK(fs.ResolvePath(name, path));
-  CHECK(path == "/adapters-hdfs/x");
+  CHECK(path == name);
   const auto before = native.GetClientStats().peer_rpcs;
   CHECK(fs.Create("ignored", output).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(native.GetClientStats().peer_rpcs == before);
   hdfs::OutputStream other;
-  CHECK(fs.Create(name, other).code == KYTESTORE_ALREADY_EXISTS);
+  CHECK(fs.Create(name, false, other).code == KYTESTORE_ALREADY_EXISTS);
+  CHECK(fs.Create(name, other).code == KYTESTORE_BUSY);
   CHECK(fs.Create(name, true, other).code == KYTESTORE_BUSY);
   CHECK(fs.Append(name, other).code == KYTESTORE_BUSY);
   CHECK(native.WriteFile(name, "blocked").code == KYTESTORE_BUSY);
   auto moved = std::move(output);
   CHECK(output.Write("bad").code == KYTESTORE_CLOSED);
+  CHECK(output.Flush().code == KYTESTORE_CLOSED);
   OK(moved.Write(std::string_view("a\0b", 3)));
   OK(moved.HFlush());
   std::string bytes;
@@ -502,8 +629,8 @@ static void Mixed(const char* endpoint) {
   OK(native.Stat(name, native_info));
   hdfs::FileStatus status;
   OK(fs.GetFileStatus("../x", status));
-  CHECK(status.path == "/adapters-hdfs/x" && !status.directory && status.length == 5 &&
-        status.modification_time_ms == 57 && native_info.modification_time_ms == 57 && status.access_time_ms == -1 &&
+  CHECK(status.path == name && !status.directory && status.length == 5 && status.modification_time_ms == 57 &&
+        native_info.modification_time_ms == 57 && status.access_time_ms == -1 &&
         status.block_size == fs.GetDefaultBlockSize() && status.replication == fs.GetDefaultReplication());
 
   hdfs::InputStream input{};
@@ -569,14 +696,14 @@ static void Mixed(const char* endpoint) {
   auto delta = native.GetClientStats().peer_rpcs - start;
   start = native.GetClientStats().peer_rpcs;
   OK(fs.ListFiles("..", true, [&](const hdfs::FileStatus& entry) {
-    CHECK(!entry.directory && entry.path.starts_with("/adapters-hdfs/sub/"));
+    CHECK(!entry.directory && entry.path.starts_with(uri + "/adapters-hdfs/sub/"));
     ++count;
     return Status{};
   }));
   CHECK(count == 136 && delta > 0 && native.GetClientStats().peer_rpcs - start == delta);
   count = 0;
   OK(fs.ListStatus("..", [&](const auto& entry) {
-    CHECK(entry.directory && entry.path == "/adapters-hdfs/sub" && !entry.block_size && !entry.replication);
+    CHECK(entry.directory && entry.path == uri + "/adapters-hdfs/sub" && !entry.block_size && !entry.replication);
     ++count;
     return Status{};
   }));

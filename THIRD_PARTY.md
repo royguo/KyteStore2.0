@@ -34,6 +34,8 @@ The optional [Photon build patch](cmake/photon-optional-file-cache.patch) adds a
 
 ## NeoFS Plugin
 
+The optional [NeoFS Java binding](plugin/neofs/bindings/java/README.md) compiles against [Apache Hadoop](https://hadoop.apache.org/) and uses [SLF4J](https://www.slf4j.org/) and [Apache Commons Logging](https://commons.apache.org/proper/commons-logging/) for tests. [Pinned versions and checksums](plugin/neofs/bindings/java/Hadoop.cmake) apply to the standalone build. Applications supply their own Hadoop runtime. The installed JAR contains only the NeoFS client and its service registration.
+
 The [NeoFS MetaServer](plugin/neofs/README.md) statically links the container support sources from [Folly v2025.05.26.00](https://github.com/facebook/folly/tree/v2025.05.26.00). Its distribution includes the Apache 2.0 license under `share/licenses/neofs/folly/`. Building these containers requires [Boost headers](adminserver/licenses/Boost.txt). The optional numeric index test uses the header-only [SDSL v3.0.4](https://github.com/xxsds/sdsl-lite/tree/v3.0.4) under its [BSD 3-Clause license](https://github.com/xxsds/sdsl-lite/blob/v3.0.4/LICENSE). Both repositories are pinned as unmodified submodules. The plugin installs no SDSL binaries or headers.
 
 ## RocksDB distribution

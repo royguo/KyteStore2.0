@@ -6,7 +6,7 @@ namespace neofs::sdk::hdfs {
 // Hadoop-facing attributes. Inodes, shard placement and link accounting
 // remain available through Client::Stat on the same filesystem.
 struct FileStatus {
-  std::string path;                                 // Normalized absolute path within the current filesystem.
+  std::string path;                                 // Qualified URI by default, or an absolute path per PathFormat.
   uint64_t length = 0;                              // Logical byte length, zero for a directory.
   bool directory = false;                           // Directories are enumerated only by ListStatus.
   uint64_t block_size = 0;                          // Logical input split hint in bytes, zero for directories.

@@ -22,6 +22,8 @@ class InputStream final : public Stream {
   // Non-overlapping exact reads, in caller order. A short range fails the
   // operation without publishing a prefix or changing the sequential cursor.
   Status ReadVectored(std::span<const ReadRange> ranges, std::vector<std::string>& data) const;
+  // Length of the open inode, independent of cursor position and subsequent renames.
+  Status GetVisibleLength(uint64_t& bytes) const;
   Status Available(uint64_t& bytes) const;        // Logical bytes remaining at the observed EOF.
   Status Skip(int64_t count, uint64_t& skipped);  // Nonpositive requests skip zero bytes.
   Status Seek(int64_t offset);                    // Reject offsets beyond the observed EOF.

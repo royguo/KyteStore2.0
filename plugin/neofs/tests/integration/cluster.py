@@ -158,11 +158,25 @@ def exercise(core, build, work, shards, installed, limited=False):
                 subprocess.run([build / "neofs_sdk_cluster", cluster.address, mode, str(unused)],
                                env=env, check=True, timeout=140 if env.get("NEOFS_TEST_IDLE_LEASE") else 45)
 
+            def check_java(mode):
+                # Only run for this build's opt-in binding. Stale output from an earlier Java build is ignored.
+                cache = (build / "CMakeCache.txt").read_text()
+                if "NEOFS_BUILD_JAVA:BOOL=ON" not in cache.splitlines():
+                    return
+                test_env = env.copy()
+                if installed:
+                    test_env["NEOFS_JAVA_TEST_ROOT"] = str(prefix)
+                subprocess.run(["bash", build / "bindings/java/contract.sh", mode, cluster.address],
+                               env=test_env, check=True, timeout=100)
+
             check_sdk("prepare")
             subprocess.run([build / "neofs_c_ut", cluster.address], env=env, check=True, timeout=60)
             subprocess.run([build / "neofs_hdfs_ut", cluster.address], env=env, check=True, timeout=60)
             subprocess.run([build / "neofs_hdfs_c_ut", cluster.address], env=env, check=True, timeout=60)
             print("mixed native and HDFS C++ and C access verified")
+            check_java("exercise")
+            check_java("abandon")
+            check_java("resume")
             stop(owners[unused])
             assert layout in probe(f"fixed-partial-{inode}")
             check_sdk("offline")
@@ -172,6 +186,7 @@ def exercise(core, build, work, shards, installed, limited=False):
                 start(i, restart=1)
             assert layout in probe("fixed-read")
             check_sdk("recovered")
+            check_java("restart")
             return
         if shards == 2:
             second = start(1)

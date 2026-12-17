@@ -1,6 +1,17 @@
 # Use the NeoFS plugin
 
-NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). It provides a native C++ client, a C ABI and [HDFS-style adapters](../../plugin/neofs/README.md#hdfs-adapter). Applications link the SDK and do not need a mount. A NeoFS MetaServer (NM) owns one filesystem shard. The KyteStore MetaServer (MS) still manages Blobs and the leases used to publish shard heads.
+NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). It provides a native C++ client, a C ABI, an optional [Java SDK](#use-the-java-sdk) and [HDFS-style adapters](../../plugin/neofs/README.md#hdfs-adapter). Applications link the SDK and do not need a mount. A NeoFS MetaServer (NM) owns one filesystem shard. The KyteStore MetaServer (MS) still manages Blobs and the leases used to publish shard heads.
+
+## Architecture
+
+![HDFS and POSIX share the NeoFS SDK. Multiple SDKs reach the NM responsible for each shard. Extents in Meta Blobs point to Data Blobs. The EC example distributes data and parity fragments across ChunkServers.](images/neofs-plugin-architecture.png)
+
+The diagram illustrates [erasure coding (EC) in KyteStore](../design/sdk.md#redundancy-at-blob-creation). Each stripe has K data fragments and P parity fragments on separate ChunkServers. The current NeoFS plugin requires three replicas for both Meta Blobs and Data Blobs.
+
+* **Client processes.** Each process can run its own NeoFS SDK with independent file handles and an extent cache. The HDFS adapter (`neofs::sdk::hdfs::FileSystem` or `neofs_hdfs_*`) and POSIX operations such as `OpenFile`, `PRead` and `PWrite` share the native client within that process.
+* **Shard owners.** Each shard has one active NM. Every SDK discovers shard owners through CO and can send peer RPCs to any of them. Each NM serializes metadata changes for its shard, manages open handles and publishes shard heads under MS leases. Each client process and NM uses its own KyteStore Blob SDK.
+* **Storage.** Meta Blobs hold directory entries, inodes and extent indexes. A small file can reside inline in metadata (up to 1 KiB by default). Each external extent maps a logical file range to a Data Blob ID, offset and length. NM writes external bytes before publishing the metadata that references them.
+* **Reads and maintenance.** With a valid cached extent and reader token, the SDK can read the Data Blob directly. Otherwise it asks NM for the mapping or inline bytes. Rename changes metadata without copying external file contents. NM reclaims obsolete space in both kinds of Blob.
 
 ## Start a filesystem
 
@@ -36,6 +47,63 @@ plugin/neofs/examples/list.sh 127.0.0.1:9000 127.0.0.1 10 2 128 1
 Arguments are CO endpoint, local peer IPv4, namespace ID, SDK CPU cores, memory in MiB and an optional expected shard count. An empty root prints no entries. Each returned row contains inode, type, size and name. Iterate until the cursor is empty, including when a single page has no entries. Listing follows shard and name hash order.
 
 For a distributed deployment, pick the [shard count at format time](../../plugin/neofs/README.md#filesystem-initialization). Run one owner per shard from zero to count minus one. Set `--ip` on each owner and the local peer IPv4 in every client to reachable addresses. Allow TCP between peers. Use a trusted private network. An unserved shard can block operations on names that map to it. Restart its owner with the same namespace and shard ID. Upgrade CO, the matching Blob SDK, NM and NeoFS clients together when changing protocol versions.
+
+## Use the HDFS adapter
+
+Include `<neofs/hdfs/filesystem.h>` and pass an open native client to `neofs::sdk::hdfs::FileSystem`. The adapter shares the client's connections, working directory and leases. In C, include `<neofs/c/hdfs.h>` and pass the same `neofs_client_t*` to both API families. No Java connector, HDFS wire service or POSIX mount is installed.
+
+**HDFS `Create` overwrites by default.** The example rejects accidental replacement and requires an existing parent for the job directory. It assumes a fresh job name. A failed write or close can leave an output behind. Inspect it before retrying.
+
+```cpp
+#include <neofs/hdfs/filesystem.h>
+
+neofs::sdk::Status WritePart(neofs::sdk::Client& client, std::string_view data) {
+  neofs::sdk::hdfs::FileSystem fs(client);
+  auto s = fs.Mkdir("/job-42");
+  if (!s.ok()) return s;
+  neofs::sdk::hdfs::OutputStream stream;
+  s = fs.Create("/job-42/part-00000", false, stream);
+  if (!s.ok()) return s;
+  s = stream.Write(data);
+  auto closed = stream.Close();
+  return s.ok() ? closed : s;
+}
+```
+
+On success, `GetFileStatus` returns a path like `neofs://<cluster>-<namespace>-<filesystem>/job-42/part-00000`. `GetHomeDirectory` returns that filesystem's root. `GetVisibleLength` reports the open file's length even after rename. `GetUsed("/job-42", bytes)` sums file lengths by name. Use `GetStatus` to inspect physical usage including replicas. See the [HDFS path and stream contracts](../../plugin/neofs/README.md#paths-and-logical-usage) for URI escaping, C result buffers and retries.
+
+## Use the Java SDK
+
+Build the optional Hadoop client on Linux with JDK 17 or newer. This uses the same installed Blob SDK as the native plugin. A normal NeoFS build skips Java. The first Java build downloads checksum-pinned Hadoop 3.4.2 build and test dependencies from Maven Central. For offline builds set `NEOFS_HADOOP_CLASSPATH` to a local Hadoop client classpath including its runtime and logging libraries.
+
+```sh
+./build_plugins.sh --plugin neofs --with-java
+```
+
+With Hadoop on PATH or `NEOFS_HADOOP_CLASSPATH` set, list the root of the running namespace from the earlier example. The arguments are the CO endpoint, local SDK IPv4 address, namespace ID, CPU budget, native memory budget in MiB and directory.
+
+```sh
+./output/neofs/java/examples/list.sh 127.0.0.1:9000 127.0.0.1 10 2 512 /
+```
+
+Expect the filesystem URI followed by the length and qualified path of each entry. For remote nodes supply a reachable SDK address. Each JVM needs the application's Hadoop libraries and `output/neofs/java/neofs-hadoop.jar` on its classpath. Include `output/neofs/lib` in `java.library.path` and retain the matching Blob SDK layout. A custom SDK prefix must be on the native loader search path.
+
+```java
+Configuration conf = new Configuration();
+conf.set("fs.neofs.coordinator", "127.0.0.1:9000");
+conf.setInt("fs.neofs.namespace.id", 10);
+conf.setInt("fs.neofs.cpu.cores", 2);
+conf.setInt("fs.neofs.memory.mib", 512);
+try (FileSystem fs = FileSystem.newInstance(URI.create("neofs:///"), conf);
+     FSDataInputStream input = fs.open(new Path("/job-42/part-00000"))) {
+    byte[] header = new byte[4];
+    input.readFully(0, header);
+}
+```
+
+The JAR registers `io.kytestore.neofs.NeoFileSystem` as a Hadoop service provider. Applications that discard service descriptors when packaging a JAR can set `fs.neofs.impl` to that class. Use the URI returned by `fs.getUri()` for subsequent lookups. Hadoop caches clients by URI and user, so keep separate namespaces on distinct qualified URIs or use independent `newInstance` clients.
+
+[Java configuration, supported operations, recovery and compatibility limits](../../plugin/neofs/bindings/java/README.md)
 
 ## Read a training dataset
 

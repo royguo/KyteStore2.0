@@ -128,6 +128,12 @@ neofs_status_t neofs_renew_file(neofs_client_t* c, const neofs_file_t* file) {
     return c->sdk->RenewFile(file->value);
   });
 }
+neofs_status_t neofs_flush(neofs_client_t* c, const neofs_file_t* file) {
+  return Call([&]() -> Status {
+    Require(c && file);
+    return c->sdk->Flush(file->value);
+  });
+}
 neofs_status_t neofs_sync(neofs_client_t* c, const neofs_file_t* file) {
   return Call([&]() -> Status {
     Require(c && file);

@@ -5,6 +5,12 @@ bool FileInfo::IsStriped() const { return directory && neofs::IsStriped(inode); 
 Client::Client() : impl_(std::make_unique<Impl>()) {}
 Client::~Client() = default;
 Status Client::Open(const Options& options) { return impl_->Open(options); }
+Status Client::GetScheme(std::string& out) const {
+  if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+  const auto& uri = impl_->paths.Uri();
+  out.assign(uri, 0, uri.find(':'));
+  return {};
+}
 Status Client::GetUri(std::string& out) const {
   if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
   out = impl_->paths.Uri();
@@ -53,10 +59,11 @@ Status Client::HasPathCapability(std::string_view path, std::string_view capabil
   return {};
 }
 Status Client::MakeQualified(std::string_view path, std::string& out) const {
-  std::string absolute;
-  auto s = ResolvePath(path, absolute);
-  if (s.ok()) out = impl_->paths.Qualified(absolute);
-  return s;
+  if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  out = impl_->paths.Qualified(path);
+  return {};
 }
 Status Client::GetFilesystemInfo(FilesystemInfo& out) const { return impl_->ops.GetFilesystemInfo(out); }
 Status Client::StatFS(FilesystemUsage& out) const { return impl_->ops.StatFS(out); }

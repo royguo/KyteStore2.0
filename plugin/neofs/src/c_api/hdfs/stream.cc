@@ -95,6 +95,12 @@ neofs_status_t neofs_hdfs_output_has_capability(neofs_hdfs_output_stream_t* stre
 neofs_status_t neofs_hdfs_append(neofs_client_t* c, const char* path, neofs_hdfs_output_stream_t** out) {
   return Bind(c, path, out, [](const auto& fs, const char* name, auto& stream) { return fs.Append(name, stream); });
 }
+neofs_status_t neofs_hdfs_get_visible_length(neofs_hdfs_input_stream_t* stream, uint64_t* bytes) {
+  return Call([&]() -> Status {
+    Require(stream && bytes);
+    return stream->value.GetVisibleLength(*bytes);
+  });
+}
 neofs_status_t neofs_hdfs_available(neofs_hdfs_input_stream_t* stream, uint64_t* bytes) {
   return Call([&]() -> Status {
     Require(stream && bytes);
@@ -151,6 +157,12 @@ neofs_status_t neofs_hdfs_write(neofs_hdfs_output_stream_t* stream, neofs_bytes_
   return Call([&]() -> Status {
     Require(stream);
     return stream->value.Write(Bytes(data));
+  });
+}
+neofs_status_t neofs_hdfs_flush(neofs_hdfs_output_stream_t* stream) {
+  return Call([&]() -> Status {
+    Require(stream);
+    return stream->value.Flush();
   });
 }
 neofs_status_t neofs_hdfs_hflush(neofs_hdfs_output_stream_t* stream) {
