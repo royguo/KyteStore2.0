@@ -29,9 +29,15 @@ Result CoordinatorClient::PluginTopology(topology::Request& r, topology::Reply& 
           if (!r.mask.empty() && !protocol::ControlSocket::Transfer(fd, r.mask, true, limit))
             return {Code::kUnavailable};
           if (!protocol::ControlSocket::Transfer(fd, frame, false, limit)) return {Code::kUnavailable};
-          if (!topology::Wire::Decode(frame, r.cluster, business, reply, count) ||
-              (count && (r.op != topology::Op::List || !business.ok())))
+          if (!topology::Wire::Decode(frame, r.cluster, business, reply, count)) return {Code::kProtocolError};
+          if (!business.ok() || (r.op != topology::Op::List && !r.known_revision)) {
+            if (count || reply.revision) return {Code::kProtocolError};
+          } else if (r.op == topology::Op::List) {
+            if (!reply.revision) return {Code::kProtocolError};
+          } else if (bool(count) != (reply.revision && reply.revision != r.known_revision)) {
+            // Revision zero means that the renewal succeeded without proving route freshness.
             return {Code::kProtocolError};
+          }
           std::bitset<UINT16_MAX> writers;
           reply.members.reserve(count);
           reply.masks.reserve(count);

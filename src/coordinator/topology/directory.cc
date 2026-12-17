@@ -9,22 +9,36 @@ static std::string MemberKey(uint64_t id) {
   auto digits = std::to_string(id);
   return "m" + std::string(20 - digits.size(), '0') + digits;
 }
+// Group header and optional departure counter are adjacent. One bounded read
+// validates the cache across Coordinators without touching another member's row.
+static Result ReadHeader(Rows& rows, const Request& r, uint64_t& last, uint64_t& departures) {
+  const auto keys = rows.Scan("h", "i", 3);
+  if (keys.empty()) return r.op == Op::Join ? Result{} : Result{Code::kNotFound, "unknown topology group"};
+  const std::string_view header = keys.front().second;
+  const auto split = header.find('/', 5);
+  uint64_t shards = 0;
+  if (keys.front().first != "h" || !header.starts_with("KTG1/") || split == header.npos ||
+      !SystemUtil::ParseUnsigned(header.substr(5, split - 5), shards) ||
+      !SystemUtil::ParseUnsigned(header.substr(split + 1), last) || !last || last > UINT64_MAX / 2 || !shards ||
+      shards > UINT16_MAX)
+    return {Code::kCorruption, "invalid topology header"};
+  if (shards != r.shards) return {Code::kConflict, "shard count differs from existing group"};
+  if (keys.size() > 1) {
+    const std::string_view counter = keys[1].second;
+    if (keys.size() != 2 || keys[1].first != "h/left" || !counter.starts_with("KTL1/") ||
+        !SystemUtil::ParseCanonicalUnsigned(counter.substr(5), departures) || !departures || departures > last)
+      return {Code::kCorruption, "invalid departure counter"};
+  }
+  return {};
+}
 std::string Directory::Prefix(const Request& r) { return std::to_string(r.ns) + "/" + r.group + char{0}; }
 Result Directory::Apply(Rows& rows, uint64_t now, const Request& r, Reply& out) {
   out = {};
   if (auto valid = r.Validate(); !valid.ok()) return valid;
-  uint64_t last = 0, shards = 0;
-  if (auto header = rows.Get("h")) {
-    auto split = header->find('/', 5);
-    auto view = std::string_view(*header);
-    if (!view.starts_with("KTG1/") || split == view.npos ||
-        !SystemUtil::ParseUnsigned(view.substr(5, split - 5), shards) ||
-        !SystemUtil::ParseUnsigned(view.substr(split + 1), last) || !last || !shards || shards > UINT16_MAX)
-      return {Code::kCorruption, "invalid topology header"};
-    if (shards != r.shards) return {Code::kConflict, "shard count differs from existing group"};
-  } else if (r.op != Op::Join)
-    return {Code::kNotFound, "unknown topology group"};
-
+  out.observed_us = now;
+  uint64_t last = 0, departures = 0;
+  if (auto s = ReadHeader(rows, r, last, departures); !s.ok()) return s;
+  out.generation = last + departures;
   const auto attempt = "i" + r.incarnation;
   Record record{};
   if (r.op != Op::List) {
@@ -41,7 +55,9 @@ Result Directory::Apply(Rows& rows, uint64_t now, const Request& r, Reply& out) 
           !ValidMask(record.member, r.shards, record.mask))
         return {Code::kCorruption, "invalid member record"};
       if (r.op == Op::Leave) {
+        if (departures == last) return {Code::kCorruption, "inconsistent departure count"};
         rows.Erase(key);
+        rows.Put("h/left", "KTL1/" + std::to_string(departures + 1));
         return {};
       }
       if (record.expires_us <= now) return {Code::kClosed, "membership expired"};
@@ -71,7 +87,8 @@ Result Directory::Apply(Rows& rows, uint64_t now, const Request& r, Reply& out) 
   if (r.op == Op::Join && !r.member.read_only) EachShard(r.member, r.mask, [&](uint16_t id) { requested.set(id); });
   size_t live = 0;
   const auto members = rows.Scan("m", "n", kMaxMembers + 1);
-  if (members.size() > kMaxMembers) return {Code::kCorruption, "too many member rows"};
+  if (members.size() > kMaxMembers || members.size() > last - departures)
+    return {Code::kCorruption, "topology member count mismatch"};
   for (const auto& [key, bytes] : members) {
     if (!RecordCodec::Load(bytes, record) || key != MemberKey(record.member.sdk_id) ||
         !ValidMask(record.member, r.shards, record.mask) || record.member.sdk_id > last)
@@ -82,6 +99,7 @@ Result Directory::Apply(Rows& rows, uint64_t now, const Request& r, Reply& out) 
     }
     ++live;
     if (r.op == Op::List) {
+      out.expires_us = std::min(out.expires_us, record.expires_us);
       out.members.push_back(record.member);
       out.masks.push_back(std::move(record.mask));
     } else if (record.member.ipv4 == r.member.ipv4 && record.member.port == r.member.port)
@@ -92,8 +110,13 @@ Result Directory::Apply(Rows& rows, uint64_t now, const Request& r, Reply& out) 
       if (overlaps) return {Code::kConflict, "shard already has a writer"};
     }
   }
-  if (r.op == Op::List) return {};
-  if (live >= kMaxMembers || last == UINT64_MAX) return {Code::kMetadataLimitExceeded, "group member limit"};
+  if (r.op == Op::List) {
+    // Member IDs are consecutive and placements immutable. Count each join
+    // and each exit once, including expirations observed before physical cleanup.
+    out.revision = last + (last - live);
+    return {};
+  }
+  if (live >= kMaxMembers || last == UINT64_MAX / 2) return {Code::kMetadataLimitExceeded, "group member limit"};
   record = {r.member, r.incarnation, r.ttl_ms, SystemUtil::DeadlineAfter(now, uint64_t(r.ttl_ms) * 1000), 0, r.mask};
   record.member.sdk_id = ++last;
   rows.Put("h", "KTG1/" + std::to_string(r.shards) + "/" + std::to_string(last));

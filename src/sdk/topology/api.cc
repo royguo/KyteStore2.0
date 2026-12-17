@@ -2,9 +2,9 @@
 #include <cstring>
 
 #include "common/system_util.h"
-#include "protocol/topology/types.h"
 #include "sdk/c_api/client_handle.h"
 #include "sdk/core/blob_runtime.h"
+#include "sdk/topology/renew.h"
 #include "sdk/topology/snapshot.h"
 
 namespace kytestore::blob::topology_api {
@@ -15,7 +15,8 @@ using Status = kytestore_blob_status_t;
 constexpr Status invalid{KYTESTORE_INVALID_ARGUMENT, 0};
 
 template <class Action>
-Status WithScope(kytestore_blob_client_t* client, Scope scope, Op op, Action action) noexcept {
+Status WithScope(kytestore_blob_client_t* client, Scope scope, Op op, Action action,
+                 uint64_t budget_us = UINT64_MAX) noexcept {
   if (!client) return {KYTESTORE_CLOSED, 0};
   if (!scope.shard_count || !scope.group.data || !scope.group.size || scope.group.size > 128) return invalid;
   try {
@@ -27,7 +28,7 @@ Status WithScope(kytestore_blob_client_t* client, Scope scope, Op op, Action act
     Reply reply;
     const auto send = [&] {
       auto& directory = client->runtime->directory;
-      auto s = directory.Coordinators().PluginTopology(req, reply, directory.TimeoutUs());
+      auto s = directory.Coordinators().PluginTopology(req, reply, std::min(budget_us, directory.TimeoutUs()));
       return Status{static_cast<kytestore_status_t>(s.code), static_cast<kytestore_status_t>(s.cause)};
     };
     return action(req, reply, send);
@@ -73,18 +74,28 @@ Status kytestore_blob_topology_join(kytestore_blob_client_t* client, Scope scope
     return s;
   });
 }
+Status kytestore::blob::topology_api::Renew(kytestore_blob_client_t* client, Scope scope, Ticket* t,
+                                            uint64_t known_revision, uint64_t budget_us, Reply& routes) {
+  return WithScope(
+      client, scope, Op::Renew,
+      [&](Request& r, Reply& out, auto send) {
+        if (!Identity(r, t) || !t->sdk_id || t->sequence == UINT64_MAX) return invalid;
+        r.member.sdk_id = t->sdk_id;
+        r.sequence = t->sequence + 1;
+        r.known_revision = known_revision;
+        auto s = send();
+        if (!s.code) {
+          t->sequence = r.sequence;
+          t->remaining_ms = out.remaining_ms;
+          routes = std::move(out);
+        }
+        return s;
+      },
+      budget_us);
+}
 Status kytestore_blob_topology_renew(kytestore_blob_client_t* client, Scope scope, Ticket* t) {
-  return WithScope(client, scope, Op::Renew, [&](Request& r, Reply& out, auto send) {
-    if (!Identity(r, t) || !t->sdk_id || t->sequence == UINT64_MAX) return invalid;
-    r.member.sdk_id = t->sdk_id;
-    r.sequence = t->sequence + 1;
-    auto s = send();
-    if (!s.code) {
-      t->sequence = r.sequence;
-      t->remaining_ms = out.remaining_ms;
-    }
-    return s;
-  });
+  Reply ignored;
+  return Renew(client, scope, t, 0, UINT64_MAX, ignored);
 }
 Status kytestore_blob_topology_leave(kytestore_blob_client_t* client, Scope scope, const Ticket* t) {
   return WithScope(client, scope, Op::Leave, [&](Request& r, Reply&, auto send) {

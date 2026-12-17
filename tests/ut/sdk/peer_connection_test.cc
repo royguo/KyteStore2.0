@@ -83,6 +83,34 @@ static void ExplicitPlacement(Sdk& sdk, PeerOptions options) {
   kytestore_blob_peer_close(background);
   kytestore_blob_peer_close(direct);
 }
+void RunCombined(uint16_t port, std::atomic<unsigned>& beats, std::atomic<unsigned>& lists) {
+  Sdk sdk;
+  assert(sdk.Initialize({"127.0.0.1:" + std::to_string(port)}).ok());
+  PeerOptions o{};
+  o.bind_ipv4 = o.advertise_ipv4 = 0x7f000001;
+  const TopologyScope scope{1, "heartbeat-count", 1};
+  o.read_only = 1;
+  o.lease_ms = 900;
+  o.route_cache_ms = 0;  // The default background policy uses one check per renewal.
+  PeerConnection reader;
+  assert(reader.OpenWithBackgroundRoutes(sdk, scope, o, [](auto, auto, auto&) { return Status{}; }, {{0}}).ok());
+  assert(lists == 1);
+  Until([&] { return beats >= 3; });
+  // One initial List and one read-only fill on the first heartbeat. No
+  // periodic full scans between renewals and no separate refresh worker.
+  assert(lists == 2);
+  uint64_t id = 0;
+  assert(reader.CachedWriter(0, id).code == KYTESTORE_NOT_FOUND);
+  TopologyTicket writer{};
+  PluginTopology members(sdk, scope);
+  assert(members.Join(0x7f000001, 9031, false, 30000, writer, {{0}, 7}).ok());
+  Until([&] { return reader.CachedWriter(0, id).ok() && id == writer.sdk_id; });
+  TopologyMember endpoint{};
+  assert(reader.CachedWriterMembers(0, &endpoint, 1).ok() && endpoint.capabilities == 7);
+  assert(members.Leave(writer).ok());
+  Until([&] { return reader.CachedWriter(0, id).code == KYTESTORE_NOT_FOUND; });
+  reader.Close();
+}
 static void BackgroundRoutes(Sdk& sdk, PeerOptions o, std::atomic<bool>& fail_list) {
   TopologyScope scope{1, "background-routes", 1};
   PeerConnection writer, reader, successor;

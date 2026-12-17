@@ -31,7 +31,7 @@ Status kytestore_blob_peer_open(kytestore_blob_client_t* client, kytestore_topol
   if (!handler || !out || *out || !scope.shard_count || !scope.group.data || !scope.group.size ||
       scope.group.size > 128 || background > 1 ||
       !kyte::coordinator::topology::ValidPlacement(scope.shard_count, options.read_only, placement) ||
-      !Runtime::Configure(options))
+      !Runtime::Configure(options, background))
     return {KYTESTORE_INVALID_ARGUMENT, 0};
   return Guard([&]() -> Status {
     kytestore::TopologyScope group{scope.namespace_id ? scope.namespace_id : uint16_t(KYTESTORE_DEFAULT_NAMESPACE_ID),

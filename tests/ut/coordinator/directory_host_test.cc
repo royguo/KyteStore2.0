@@ -19,6 +19,7 @@
 
 namespace kytestore::tests::peer_connection {
 void RunAsync(uint16_t);
+void RunCombined(uint16_t, std::atomic<unsigned>&, std::atomic<unsigned>&);
 void Run(uint16_t, std::function<void()>, std::atomic<bool>&, std::atomic<unsigned>&);
 }  // namespace kytestore::tests::peer_connection
 namespace kytestore::tests::plugin_topology {
@@ -36,8 +37,14 @@ class Store final : public CoordinatorStore {
   std::atomic<uint64_t> plugin_clock_offset{0};  // Microseconds added to expire membership deterministically.
   std::atomic<bool> fail_list{false};            // Make only membership discovery unavailable, leaving renewals live.
   std::atomic<unsigned> collisions{0};           // Number of upcoming joins rejected for a still-registered endpoint.
+  std::atomic<unsigned> heartbeats{0};           // Renewals with a cached topology revision in the counting test.
+  std::atomic<unsigned> lists{0};                // Full directory reads, including Coordinator cache fills.
   TopologyFixture plugin_topology;               // Transactional directory for SDKs reaching this Coordinator over TCP.
   Result PluginTopology(const topology::Request& r, topology::Reply& reply) override {
+    if (r.group == "heartbeat-count") {
+      if (r.op == topology::Op::Renew && r.known_revision) ++heartbeats;
+      if (r.op == topology::Op::List) ++lists;
+    }
     if (fail_list && r.op == topology::Op::List) return {Code::kUnavailable, "simulated list outage"};
     if (r.op == topology::Op::Join) {
       auto left = collisions.load();
@@ -169,6 +176,48 @@ static void PlacementWire() {
   assert(!topology::Wire::DecodeMember(frame, decoded.member, bytes));
 }
 
+static void HeartbeatProtocol(CoordinatorClient& client, Store& store) {
+  using topology::Op;
+  topology::Request reader{Op::Join, 42, 91, "combined", 1, std::string(32, 'b'), {0, 1, 8100, 0, 1, 0}, 30000};
+  topology::Reply reply;
+  assert(client.PluginTopology(reader, reply, 2000000).ok());
+  auto writer = reader;
+  writer.incarnation.assign(32, 'd');
+  ++writer.member.port;
+  writer.member.read_only = 0;
+  reader.op = Op::Renew;
+  reader.member.sdk_id = reply.member.sdk_id;
+  reader.sequence = reader.known_revision = 1;
+  assert(client.PluginTopology(reader, reply, 2000000).ok());
+  assert(reply.revision == 1 && reply.members.empty() && reply.member.sdk_id == 1);
+  assert(client.PluginTopology(writer, reply, 2000000).ok());
+  writer.member.sdk_id = reply.member.sdk_id;
+  // Discovery may fail after the renewal commits. Neither the old deadline
+  // nor an empty topology can be published as a fresh view in this case.
+  store.fail_list = true;
+  ++reader.sequence;
+  assert(client.PluginTopology(reader, reply, 2000000).ok());
+  assert(reply.remaining_ms && !reply.revision && reply.members.empty());
+  store.fail_list = false;
+  const auto remaining = reply.remaining_ms;
+  store.plugin_clock_offset += 1000000;
+  // Replaying a lost acknowledgement can supply the changed routes but
+  // must not grant another lease interval.
+  assert(client.PluginTopology(reader, reply, 2000000).ok());
+  assert(reply.remaining_ms + 1000 <= remaining && reply.revision == 2 && reply.members.size() == 2);
+  assert(reply.members.back().sdk_id == writer.member.sdk_id);
+  ++reader.sequence;
+  reader.known_revision = reply.revision;
+  assert(client.PluginTopology(reader, reply, 2000000).ok() && reply.members.empty() && reply.revision == 2);
+  writer.op = Op::Leave;
+  assert(client.PluginTopology(writer, reply, 2000000).ok());
+  ++reader.sequence;
+  assert(client.PluginTopology(reader, reply, 2000000).ok() && reply.members.size() == 1 && reply.revision == 3);
+  reader.op = Op::Leave;
+  assert(client.PluginTopology(reader, reply, 2000000).code == Code::kInvalidArgument);
+  reader.known_revision = 0;
+  assert(client.PluginTopology(reader, reply, 2000000).ok());
+}
 static void TopologyBeforeReady(uint16_t port) {
   PlacementWire();
   topology::Request request{};
@@ -197,7 +246,7 @@ static void TopologyBeforeReady(uint16_t port) {
   assert(call(frame).code == Code::kClusterMismatch);
   request.cluster = 42;
   frame.fill(0);
-  std::string_view("KPT4\tbad").copy(frame.data(), frame.size());
+  std::string_view("KPT5\tbad").copy(frame.data(), frame.size());
   assert(call(frame).code == Code::kProtocolError);
 }
 class Registry {
@@ -438,6 +487,8 @@ int Entry(int, char**) {
   meta.SetDashboardRoute("");
   const auto next = store.WaitReport(false, 2);
   assert(next.heartbeat_sn == 2 && next.instance_id == initial.instance_id && next.dashboard.empty());
+  HeartbeatProtocol(client, store);
+  peer_connection::RunCombined(coordinator.port(), store.heartbeats, store.lists);
   plugin_topology::Run(coordinator.port());
   peer_connection::RunAsync(coordinator.port());
   peer_connection::Run(
