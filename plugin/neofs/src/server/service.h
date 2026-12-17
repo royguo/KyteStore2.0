@@ -1,0 +1,55 @@
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <mutex>
+
+#include "index/filesystem.h"
+#include "server/group.h"
+
+namespace neofs {
+class Service {
+ public:
+  Service(const Config& c, LeasedBackend& backend)
+      : shard_(c.shard),
+        count_(c.options.shard_count),
+        backend_(backend),
+        config_(c),
+        directory_(std::make_unique<FileSystem>(c, backend)),
+        // A small experimental segment may have insufficient room for a second batch.
+        policy_(c.commit_wait_us, c.capacity < 2 * kStripeBytes ? kMaxBatch : c.commit_items, c.commit_bytes,
+                c.read_group_items) {}
+  using ConfirmRemote = std::function<Status(Inode)>;
+  using SendCommand = std::function<Status(uint16_t, const Request&, Reply&)>;
+  Status Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchange = {});
+  void Stop();
+  Status Maintain(bool* more = nullptr, bool* contended = nullptr);
+  bool Healthy() const { return ready_ && backend_.Live(); }
+  Status Handle(std::string_view bytes, std::string& response, bool coordinator = false);
+
+ private:
+  Status Submit(Job&, bool* contended = nullptr);
+  Status Exchange(uint16_t shard, const Request&, Reply&);
+  Status Save(const Move&);
+  Status Finish(Move&);
+  Status Coordinate(const Request*);
+  std::mutex moves_;      // Serializes rare cross-shard operations outside the FIFO.
+  SendCommand exchange_;  // Authenticated NM peer calls. Immutable after Start.
+  bool Recover(const Status& reason, PublishedPrefix expected);
+  void Run(Job** jobs, size_t n) noexcept;
+  Status Confirm(Inode id);
+  const uint16_t shard_;     // Local writer partition.
+  const uint16_t count_;     // Fixed shard count for validation before contacting another owner.
+  std::mutex confirmation_;  // At most one outgoing validation. Inbound peer workers must remain available.
+  ConfirmRemote confirm_;    // Validates a remote striped directory through the host's peer connection.
+  LeasedBackend& backend_;   // Checks local expiry without an MS round trip.
+  const Config config_;      // Rebuild the entire directory with the original geometry and limits.
+  std::deque<std::chrono::steady_clock::time_point> recoveries_;  // Recent attempts, accessed only by the leader.
+  std::unique_ptr<FileSystem> directory_;  // FIFO-owned directory with separately synchronized confirmations.
+  std::atomic<bool> ready_{false};         // Permanently false after losing ownership or failing recovery.
+  std::mutex mutex_;                       // Guards the queue and confirmations, never held over storage I/O.
+  bool gathering_ = false;                 // True only while the FIFO leader releases mutex_ for its bounded wait.
+  GroupPolicy policy_;                     // FIFO grouping budget and previous contention, protected by mutex_.
+  std::deque<Job*> queue_;                 // FIFO includes the in-flight group, bounded by peer worker count.
+};
+}  // namespace neofs

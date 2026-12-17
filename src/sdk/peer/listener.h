@@ -20,6 +20,10 @@ class Listener {
   void Interrupt() noexcept;
   void Stop() noexcept;
   uint16_t Port() const { return port_; }
+  // A handler can rearm the session after Sweep samples the clock but before it acquires the map lock.
+  static constexpr bool IdleExpired(uint64_t now, uint64_t idle_since, uint32_t idle_ms) {
+    return now >= idle_since && now - idle_since >= idle_ms;
+  }
 
  private:
   struct Session {

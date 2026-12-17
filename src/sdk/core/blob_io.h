@@ -38,7 +38,7 @@ class BlobIo {
     }
   }
   Status Close();
-  Status Sync(uint64_t&);
+  Status SyncBlobMeta(uint64_t&);
 
  private:
   using Op = BlobDirectory::Wire::Op;

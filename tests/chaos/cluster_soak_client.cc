@@ -354,8 +354,8 @@ class SoakClient {
     for (;;) {
       uint64_t end = 0;
       const auto status = Retry(
-          closing ? "close_writer" : "sync", [&] { return closing ? h.Close() : h.Sync(end); }, -1, KYTESTORE_OK,
-          KYTESTORE_CONFLICT);
+          closing ? "close_writer" : "sync", [&] { return closing ? h.Close() : h.SyncBlobMeta(end); }, -1,
+          KYTESTORE_OK, KYTESTORE_CONFLICT);
       if (status.ok()) {
         Require(closing || end == data_.size(), "Sync published an incorrect EOF");
         Verify();

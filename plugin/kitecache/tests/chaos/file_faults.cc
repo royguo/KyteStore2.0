@@ -158,10 +158,10 @@ uint64_t PeerCalls() { return peer_calls.load(); }
 static thread_local uint64_t last_peer = 0;
 uint64_t LastPeer() { return last_peer; }
 
-extern "C" decltype(kytestore_blob_peer_call) __real_kytestore_blob_peer_call;
-extern "C" kytestore_blob_status_t __wrap_kytestore_blob_peer_call(kytestore_peer_t* client, uint64_t dest,
-                                                                   kytestore_blob_string_view_t req,
-                                                                   kytestore_peer_bytes_t* reply) {
+extern "C" decltype(kytestore_blob_peer_call_into) __real_kytestore_blob_peer_call_into;
+extern "C" kytestore_blob_status_t __wrap_kytestore_blob_peer_call_into(kytestore_peer_t* client, uint64_t dest,
+                                                                        kytestore_blob_string_view_t req,
+                                                                        kytestore_peer_sink_t reply) {
   last_peer = dest;
   ++peer_calls;
   Fault mode = Fault::BlockPeer;
@@ -182,21 +182,21 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_peer_call(kytestore_pee
     changed[4] = 3;
     req = {changed.data(), changed.size()};
   }
-  auto s = __real_kytestore_blob_peer_call(client, dest, req, reply);
+  auto s = __real_kytestore_blob_peer_call_into(client, dest, req, reply);
   mode = Fault::LostPeer;
   if (!s.code && fault.compare_exchange_strong(mode, Fault::None)) {
-    kytestore_blob_peer_bytes_free(reply);
     return {KYTESTORE_OUTCOME_UNKNOWN, KYTESTORE_DEADLINE_EXCEEDED};
   }
   return s;
 }
 
-extern "C" decltype(kytestore_blob_peer_reply_set) __real_kytestore_blob_peer_reply_set;
-extern "C" kytestore_blob_status_t __wrap_kytestore_blob_peer_reply_set(kytestore_peer_reply_t* reply,
-                                                                        kytestore_blob_string_view_t bytes) {
+extern "C" decltype(kytestore_blob_peer_reply_take) __real_kytestore_blob_peer_reply_take;
+extern "C" kytestore_blob_status_t __wrap_kytestore_blob_peer_reply_take(kytestore_peer_reply_t* reply,
+                                                                         kytestore_blob_string_view_t bytes,
+                                                                         void (*release)(void*), void* context) {
   Fault mode = Fault::BlockPeerReply;
   if (fault.compare_exchange_strong(mode, Fault::None) && !WaitForResume()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
-  return __real_kytestore_blob_peer_reply_set(reply, bytes);
+  return __real_kytestore_blob_peer_reply_take(reply, bytes, release, context);
 }
 
 extern "C" decltype(kytestore_blob_topology_list) __real_kytestore_blob_topology_list;
@@ -432,8 +432,8 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_change_lease(kytestore_
   if (s.code == KYTESTORE_OK && mode == Fault::LoseReply) return {KYTESTORE_OUTCOME_UNKNOWN, 0};
   return s;
 }
-extern "C" decltype(kytestore_blob_sync) __real_kytestore_blob_sync;
-extern "C" kytestore_blob_status_t __wrap_kytestore_blob_sync(kytestore_blob_handle_t* handle, uint64_t* end) {
+extern "C" decltype(kytestore_blob_sync_meta) __real_kytestore_blob_sync_meta;
+extern "C" kytestore_blob_status_t __wrap_kytestore_blob_sync_meta(kytestore_blob_handle_t* handle, uint64_t* end) {
   ++io.syncs;
   ++syncs;
   Fault mode = Fault::BlockSync;
@@ -445,7 +445,7 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_sync(kytestore_blob_han
   if (fault.compare_exchange_strong(mode, Fault::None)) return {KYTESTORE_NO_SPACE, 0};
   mode = Fault::SlowSync;
   if (fault.compare_exchange_strong(mode, Fault::None)) std::this_thread::sleep_for(std::chrono::milliseconds(1400));
-  return __real_kytestore_blob_sync(handle, end);
+  return __real_kytestore_blob_sync_meta(handle, end);
 }
 extern "C" decltype(kytestore_blob_stat) __real_kytestore_blob_stat;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_stat(kytestore_blob_client_t* client, kytestore_blob_id_t id,

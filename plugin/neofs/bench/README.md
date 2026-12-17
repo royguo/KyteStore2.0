@@ -1,0 +1,244 @@
+# NeoFS measurement guide
+
+Use the repository build that produced the installed KyteStore SDK and server programs. The examples assume the core test binaries are in `build-release-libcxx-ut`, with PostgreSQL available locally. The runner builds a C++ consumer of the installed NeoFS package. It uses a private PostgreSQL database, one Coordinator, one MS, four local AIO ChunkServers and one NeoFS process per requested shard. All fixtures are disposable. These are loopback tests on one host.
+
+The launcher gives each owner `--nm-cpus 4 --nm-memory-mib 1024` and each SDK instance `--sdk-cpus 4 --sdk-memory-mib 128` by default. Override these independently. The owner derives its retained page budget unless `--cache-pages` is supplied. Zero forces cold reads. The separate `--reopen-cache-pages` verification profile defaults to zero. For direct binary runs, set `NEOFS_BENCH_SDK_CPUS` and `NEOFS_BENCH_SDK_MEMORY_MIB` explicitly. These budgets apply to each instance, even when several share one host.
+
+## WEKA reference per dedicated core
+
+Use the following fixed references for NeoFS comparisons. Divide the [published multi-client totals](https://docs.weka.io/performance/testing-weka-system-performance) by the [dedicated cores across eight backends and eight clients](https://docs.weka.io/performance/testing-weka-system-performance/test-environment-details). These are aggregate rates per configured core. The examples use DPDK clients and 4+2 protection. They do not measure a single core in isolation.
+
+| WEKA deployment | Dedicated cores | 4 KiB random read IOPS | IOPS/core | Create/s/core | Stat/s/core | Delete/s/core |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AWS | 8 × (7 + 4) = 88 | 1,978,330 | 22,481.02 | 904.53 | 21,940.01 | 1,336.86 |
+| SuperMicro | 8 × (19 + 6) = 200 | 4,346,330 | 21,731.65 | 1,172.36 | 16,286.97 | 1,808.78 |
+
+WEKA uses fio `randread`, 4 KiB blocks, 2 GiB files, 64 jobs, queue depth 8, direct IO and libaio for 30 seconds. The metadata columns use MDTest. Keep these baselines separate from the single-client measurements in the same report.
+
+For NeoFS report verified reads per second divided by the total configured CPU budget. On a shared host, include the generator, SDK, NM, Blob services and database in the quota once. Report actual CPU use separately. For open-file random reads use `PReadAsync(FileHandle, ...)` with outstanding requests. Compare `max_reads_per_rpc=1` against the default on the same workload. Report file sizes, concurrency, cache limits, content hits, reads per Peer RPC, p99 latency and errors. Separate cache hits from reads that reach the ChunkServers. A loopback run in a shared vCPU quota and a distributed fio run measure different systems.
+
+## Every public SDK method
+
+Run from the plugin root with the installed SDK and server from the same build. Use a fresh path for each report.
+
+```bash
+./bench.sh --all-apis --shards 2 --files 512 --threads 8 --clients 2 --batch 16 --passes 3 --rounds 3 --report api.jsonl
+./bench.sh --all-apis --shards 2 --files 512 --threads 8 --clients 2 --batch 16 --passes 3 --rounds 3 --read-rpc-items 1 --report single.jsonl
+./bench.sh --all-apis --shards 2 --files 256 --batch 16 --passes 1 --cache-pages 0 --metrics --report cold.jsonl
+```
+
+Compare `PReadAsync.handle.window` in `api.jsonl` and `single.jsonl` to isolate the effect of SDK grouping on concurrent small-file reads. Both runs use the same submission window. The second limits each read RPC to one item. This phase reads the first block of each file. Random offsets inside large files require a separate workload.
+
+The [API workload](api.cc) uses 4 KiB files by default. Use `--bytes 1024` for inline files. Each round verifies identities, offsets, contents, listing order and cleanup. A failure stops the run. Choose a file count divisible by the batch size with at least one batch per thread. Keep each handle sequence below the 60 s lease, including pauses for metrics. Use more rounds instead of a very large file count for this test.
+
+* `Open` measures sequential SDK startup once per process. Use `mean_us` for that row. `GetClientStats`, `GetFilesystemInfo`, `GetDirectoryShards`, `ShardFor`, `DirectoryHash` and `IsStriped` run locally. For these small calls the clock, validation and scheduling cost can dominate. The runner does not change process limits.
+* `Read` requests one byte past EOF and checks the short result. `Tell` checks the resulting position and `Seek` rewinds to zero, both locally. `Write` overwrites the file through the sequential cursor. `FStat`, `FSync` and `FDataSync` each check the leased inode through a single owner request. Check `peer_rpcs`, `appends` and `syncs` separately to distinguish an owner barrier from a storage publication.
+* `ReadV`, `WriteV`, `PReadV` and `PWriteV` split a file buffer into two slices. `MultiPWrite` writes the second half first, then the first half in the same call. `CopyFileRange` copies to the adjacent range within the same file.
+* `Dup`, `SetAppend` and `GetFileFlags` verify shared descriptor flags locally. `Seek.hole` checks the implicit hole at EOF and `Seek.data` returns to the first byte. Each search reaches the inode owner.
+* `Mkstemp` and `Mkdtemp` measure exclusive creation. Cleanup runs outside the timed phase. `FSync.directory` checks all shards of the striped dataset.
+* `StatFS` queries namespace usage once. `FStatFS` also verifies the lease. `Exists`, `MkdirAll` and `Remove` operate on normalized paths. `OpenDir.stream` opens a walk. `ReadDir` fetches the first page and consumes one entry. `OpenDir.handle`, `GetDirHandle`, `TellDir`, `SeekDir`, `RewindDir` and `CloseDir` act locally.
+* `Stat.path` includes parent resolution. `Stat` and `Stat.miss` use a previously opened directory handle. `OpenDir` measures opening that directory. `StatMany` uses hash ordering for groups spanning more than one request. Compare `peer_rpcs` per operation for path and handle phases.
+* `.path`, `.name` and `.handle` select an absolute path, an open directory plus a name and an open file respectively for positioned IO, truncate and append. `PWrite.partial` changes one byte. `PWrite.128KiB` writes 32 full blocks. `PWrite.unaligned` preserves the first and last byte of that region. The `bytes` column is the initial file size.
+* `ListFiles` and `ListShard` each time one full page with a previously checked cursor. The regular workload separately measures complete walks. The `entries_per_call` field carries the page or batch width.
+* `Rename` and `RenameMany` stay on one owner per pair. On a multi-shard filesystem `Rename.cross` measures one transaction at a time, followed by reads of the moved files. Every request still passes through the public SDK. `peer_rpcs` includes SDK retries and redirects during the timed operation. It excludes the two statistics snapshots, background renewals and participant RPCs between owners.
+* `IngestFiles.local` times local reads plus ingest. File preparation and cleanup are outside the timed phase. `IngestFiles.callback` uses an in-memory producer. Use the streaming test below to exercise multiple frames per file.
+* `PReadAsync.handle` waits for each handle read. `PReadAsync.handle.window`, `ReadFileAsync` and `PReadAsync.name` submit `--batch` independent futures per worker before collecting the results. Each reported latency covers one complete window. `PReadAsync.files` and `MultiPReadAsync` submit one explicit window. The workload sizes the SDK queue to cover the outstanding requests from all its callers. `grouped_reads` and `read_groups` count individual reads grouped by the SDK and the resulting groups. Compare `peer_rpcs` and `entries_s` for the network cost and throughput. `async_peer_rpcs` counts the subset of requests admitted by the native asynchronous Peer client.
+* The timed phases form a sequence. For example, `PRead.name` follows `ReadFile` and an equal-size overwrite. `MultiPRead` follows `PRead.files` and `WriteFiles`. These reads can hit a refreshed content cache. Use `--cache-pages 0` for uncached owner reads. Both page and content hits count separately from Blob calls.
+* Compare several runs in alternating order. Batch results report both calls per second and files per second. To study IO amplification divide demand reads, metadata syncs, data syncs and CS operations separately by `operations * entries_per_call`. A gather can still issue multiple CS requests.
+
+## Small-file ingest
+
+Use the same 4 KiB files for both overloads. Each run starts a fresh cluster, restarts the owners after ingest and verifies every file plus random reads. The local workload prepares temporary files before timing and reads them through the path overload during timing. Allow an extra 64 MiB and 16,384 local inodes for this example. The source files can be warm in the OS page cache.
+
+```bash
+./bench.sh --streams ingest --shards 2 --threads 4 --files 16384 --bytes 4096 --batch 1024 --range-batch 32 --passes 1 --reopen-cache-pages 4096
+./bench.sh --streams ingest-local --shards 2 --threads 4 --files 16384 --bytes 4096 --batch 1024 --range-batch 32 --passes 1 --reopen-cache-pages 4096
+```
+
+Compare `ingest-files` (callbacks) and `ingest-files-local` (paths). Use `--metrics` to sample the underlying MS and CS counters. To vary the maximum number of 4 KiB files per request, set `--ingest-rpc-files` to 64, 128 or 256. With 256 entries, file contents fill at most 1 MiB even with the default 4 MiB byte budget. Each owner and each SDK call can have its own partial final request.
+
+To isolate the effect of grouping queued creates, repeat the same run with a lower commit target. A full 256-file RPC will then commit alone. Keep the CS configuration and input directory on the same storage across runs.
+
+```bash
+./bench.sh --streams ingest --shards 2 --threads 8 --files 16384 --bytes 4096 --batch 1024 --metrics
+./bench.sh --streams ingest --shards 2 --threads 8 --files 16384 --bytes 4096 --batch 1024 --metrics --server-option=--commit-items=128
+```
+
+Compare `create_rpcs` with `data_appends`, `rpc.ms.sync` and `rpc.cs.append.requests`. Grouping can reduce Blob operations without changing the number of SDK create calls. The `data_syncs` counter counts published data batches, including those finished by `CloseAsync` at rollover. Only explicit sync calls contribute to `rpc.ms.sync`.
+
+`--batch` controls files per SDK call. `--ingest-rpc-files` sets the per-request count from 1 to 256. `--ingest-rpc-bytes` sets payload capacity from 262144 to 4194304 bytes. Pass `--server-option=--rpc-merge-filesize-upper-limit=131072` to allow RPC merging for files up to 128 KiB. The separate `--server-option=--inlined-filesize-upper-limit=1024` controls inode contents. Compare `create_rpcs`, `data_appends`, `data_syncs`, `syncs` and `mib_s` in the ingest phase. `append_us` and `sync_us` measure Meta Blob operations summed across all owners. They can overlap in wall time. `files_per_call` is the SDK window size before splitting by owner. For sub-4 KiB files the random read phase checks complete files. The output includes the effective packing limits and file rate. Divide the file count by `seconds` for files per second.
+
+## Checked streaming imports and concurrent reads
+
+Run the following from the plugin root. The SDK and NM must be installed from the same build. Pass `--core PATH` if the test binaries are outside the default build directory.
+
+```bash
+./bench.sh --streams ingest --shards 2 --threads 8 --files 16 --bytes 4194304 --batch 4 --range-batch 64 --passes 1 --metrics
+```
+
+* Use `--streams append --batch 1` for the create-and-append baseline. Both workloads generate file bytes without creating local data files. They start a new owner and SDK before sequential and random 4 KiB verification.
+* With `--range-batch 1` each logical read is a `PRead`. Larger values use `MultiPRead`, with up to four sequential ranges or the requested number of random ranges per call. The same offsets and file identities are checked in both modes. `--reopen-cache-pages 0` disables the owner cache during verification.
+* Compare `mib_s`, `create_rpcs`, `read_rpcs`, `page_reads`, `content_ranges` and the MS and CS counters. `operations` and latency describe worker tasks. A task can contain multiple files or ranges. Compare 4 KiB throughput by dividing the total verified bytes by 4096 and elapsed seconds.
+* The run fails on any unexpected status or byte difference. The crash and recovery workload is separate. Use `./test-chaos.sh --stream-rounds 24 --interrupt-ingest` to check ambiguous writes.
+
+## Checked random overwrites and reads
+
+Run the same 4 KiB workload twice with different write group sizes. Choose new report paths for each run.
+
+```bash
+./bench.sh --streams random --shards 1 --threads 16 --files 2 --bytes 2097152 --passes 3 --batch 1 --cache-pages 512 --reopen-cache-pages 128 --report random-single.jsonl
+./bench.sh --streams random --shards 1 --threads 16 --files 2 --bytes 2097152 --passes 3 --batch 64 --cache-pages 512 --reopen-cache-pages 128 --report random-batch.jsonl
+```
+
+The client ingests generated files and opens them once. It checks every block in shuffled order before the first write, after each overwrite pass and after restarting the owners and SDK. Each pass overwrites every block exactly once with bytes derived from the pass, file and offset. Size each run so the open handles remain within their 60 s leases. Use 1–256 files, sizes divisible by 4 KiB, at most 16 GiB total and `--range-batch 1`.
+
+With `--batch 1` each block uses one `PWrite`. Values from 2 to 64 group the shuffled offsets per file for `MultiPWrite`. Reads use individual `PRead` calls. Set `--read-rpc-items 1` to disable automatic grouping and isolate owner cache effects. Compare `blocks_s` for throughput. Latency percentiles and `ops_s` describe SDK calls, so a batch latency covers all blocks in that call. Compare `peer_rpcs`, owner `read_calls`, `content_hits`, `syncs` and `data_syncs` per pass. The `reopen-random-4k` phase uses a fresh NeoFS cache. The underlying storage can still have cached data.
+
+## Shuffled read windows
+
+Run both widths against the same permutation and the same owners. This example uses a 512 KiB cache per owner with a 16 MiB total file payload.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --threads 8 --clients 4 --shards 4 --batch 64 --batch-rename --read-batch 512 --files 4096 --bytes 4096 --passes 3 --rounds 2 --segment-bytes 134217728 --cache-pages 64 --metrics
+```
+
+Use `--read-batch` with a width larger than `--batch`, up to 4096. The file count must divide evenly into at least one window per thread. Each round adds paired `random_lookup` and `random_read` phases. The generator shuffles a permutation with seed 724 plus the round number, checks every returned name, inode and payload, and reverses the order of the two widths on alternate rounds. The regular `read` phase keeps the creation batches. Compare `entries_s`, `peer_reads` (SDK read and lookup attempts), `read_calls` (owner Blob calls), and the separate MS and CS counters. Batch latency covers all names in that call. Metadata renewals may run during any phase. The paired widths share a live cache. Use separate cold-start experiments for recovery costs.
+
+To compare metadata request sizes, repeat the following command with `--lookup-rpc-items` set to 64, 128 and 256. Use `--read-order input` as a baseline. The shuffled comparison deliberately defaults to input order. Select `--read-order hash` to match the public `StatMany` default. With `--read-batch`, the order applies to both shuffled phases and the request size affects only metadata lookups. Inspect `random_lookup` rows for the larger window and use `peer_rpcs` for total SDK attempts, including retries.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --threads 2 --clients 1 --shards 4 --batch 64 --batch-rename --read-batch 4096 --lookup-rpc-items 256 --read-order hash --files 8192 --bytes 4096 --passes 2 --cache-pages 32 --metrics
+```
+
+### Interpreting two storage streams
+
+The metadata and scale workloads both include Data Blob fields. `appended`, `syncs`, `storage` and `live` refer to Meta Blobs, including any inline bytes. `data_bytes`, `data_appends`, `data_syncs`, `data_gc_scanned`, `data_gc_bytes` and `data_gc_retired` count work during the phase. `data_segments`, `data_storage_bytes` and `data_live_bytes` describe the end of the phase before replication. Use `--server-option=--inlined-filesize-upper-limit=0` to force nonempty files into Data Blobs. The default threshold is 1 KiB. Compare equal file sizes, directory widths and request windows. A payload write that crosses a segment boundary may require multiple Data Appends.
+
+## Checked operation mix
+
+From the repository root, run
+
+```sh
+./build.sh --plugin neofs
+plugin/neofs/bench.sh --core build-release-libcxx-ut --files 1024 --threads 8 --clients 2 --passes 6 --rounds 3 --metrics
+```
+
+Add `--bytes 512` to exercise nonempty files. Add `--batch 32` for batched create, lookup, missing lookup, read, overwrite and delete. For this mode the file count must be divisible by the batch size, with at least one batch per thread. Rename uses individual calls by default. Add `--batch-rename` with `--batch` greater than 1 to measure `RenameMany` in the `rename_many` phase. The post-rename `verify` phase always uses individual reads. Every round verifies exclusive file identities, a complete enumeration, negative lookups, overwrite contents after renaming and an empty directory after removal.
+
+Use `--rename-batch` to set a separate `RenameMany` width from 1 to 65,536 pairs. Choose a divisor of `--files`. The rename phase uses up to one worker per window. Other phases retain their own `--batch` size and thread count. The regular workload chooses a target on the source owner for each pair. The SDK splits the call into requests of at most 64 pairs per owner. For example, this run measures one large call and verifies every renamed file.
+
+```bash
+plugin/neofs/bench.sh --core build-release-libcxx-ut --threads 4 --clients 1 --shards 4 --files 65536 --batch 64 --rename-batch 65536 --passes 1 --metrics
+```
+
+Use `--shards 2` to distribute the same directory across two writers. The test chooses same-shard rename destinations before timing. Compare `--parallelism 1` and `--parallelism 4` for batches across owners. Multiple callers can already fill the queues, so record both the caller count and the SDK pool configuration.
+
+## File layout and commit cost
+
+Use the same geometry with `--bytes 1024`, `--bytes 1025` and `--bytes 4096` to compare small and maximum-size content extents. Set `--cache-pages 0` to isolate cold I/O. Compare `read` (batch) and `verify` (individual reads after rename) separately.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --files 512 --bytes 4096 --threads 4 --clients 2 --batch 32 --passes 3 --rounds 2 --cache-pages 4 --metrics
+```
+
+Use the private-directory workload below to measure grouping. Run it once with the default policy and once with `--server-option=--commit-wait-us=0`. Compare the `syncs` and `rpc.ms.sync` counts alongside P99. A group may contain several successful operations. A segment replacement has its own Sync and fenced publication.
+
+## Concurrent clients
+
+Use `--compare-commits 3` to compare the two owner commit limits. Each pair uses a new private cluster per configuration. The order alternates to reduce timing bias. Six runs produce per-phase samples and medians in one JSON Lines file. The public SDK call size stays fixed. Metrics are enabled automatically. Use a fresh report path for each invocation.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --files 4096 --threads 16 --clients 4 --batch 64 --batch-rename --bytes 4096 --cache-pages 4 --passes 1 --compare-commits 3 --report /tmp/neofs-commits.jsonl
+```
+
+Compare `entries_s`, `p99_us`, `appended`, `rpc.ms.sync` and `rpc.cs.read.requests`. For small cache budgets, compare the post-scan point reads separately from the scan. A single Blob gather can still produce several CS RPCs. Longer groups may increase the time before the first caller receives its reply.
+
+## Large directory and cold scans
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale input --files 100000 --shards 2 --threads 4 --segment-bytes 67108864 --server-option=--segments=4 --metrics
+```
+
+Use these three modes to compare independent, exclusive creates. Each uses a single SDK with concurrent callers. File names have 17 bytes. The ingest timer includes preparing the order, generating file contents and waiting for SDK results. The oracle is written after timing.
+
+| Mode | Call | Default window | Ordering |
+| --- | --- | ---: | --- |
+| `--scale input` | `CreateFiles` | 64 | Numeric input order |
+| `--scale hash` | `CreateFiles` | 64 | Caller sorts the entire corpus by shard and directory hash |
+| `--scale ingest` | `IngestFiles` | 4,096 | SDK groups and sorts each window independently |
+
+Use `--batch` to adjust the window, and `--bytes` for the payload size from 0 (default) to 4,096. Keep the thread count, cache size, shard count and payload size fixed across comparisons. The last window per thread may be shorter.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --threads 8 --files 32768 --bytes 128 --metrics --verify-windows 32
+```
+
+For nonempty files, the separate `verify-content` phase reads **every** file after each reopen, checking its name, inode and binary contents. Compare `entries_s`, `create_rpcs` (including retries), `syncs`, `appended`, `page_reads` and `rpc.ms.sync`. The `append_us` and `sync_us` fields are totals across owners and may exceed wall time. When `cs.append.failed` rises, check `cs.errors.busy` and `cs.admission_decisions.bandwidth`. These are cluster-wide attempt counters for the sampled interval. File success is checked independently through the SDK and the reopened data.
+
+By default, the test verifies every name and inode using both whole-directory listing and parallel independent shard walks. It checks a further 4,096 point samples with 25% missing names. It then restarts **every** NeoFS process, opens a new SDK and repeats the checks for each entry in `--verify-windows` (default `1,32`). The reopened cache defaults to zero pages. `--reopen-cache-pages` changes this independently of the ingest cache. To increase the number of cold repetitions, set `--rounds`. Choose `--disk-mib` per CS and `--timeout` per client run for larger experiments. The owner has to stay within the configured segment and temporary image capacity.
+
+Use `--stripes N` with `--scale` to choose a fixed directory width from one through `--shards`. The default uses all formatted shards. The `stripe-placement` row reports file counts by physical shard, including zeroes. Both phases check the stored inode of every file against the participating owners and the name hash. Parallel scans contact only the selected shards.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --stripes 3 --threads 8 --files 32768 --bytes 128 --verify-windows 32 --read-order hash
+```
+
+Use `--stripes 1` for an ordinary directory on one owner. The `stripe-placement` phase checks each file against its expected shard before and after restart. The single-owner workload verifies the full directory walk and omits the parallel striped walk.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --stripes 1 --shards 2 --threads 8 --files 320000 --bytes 128 --cache-pages 8192 --reopen-cache-pages 8192 --verify-windows 32 --metrics
+```
+
+Add `--read-order hash` to compare `ReadOrder::kDirectoryHash` against the default input order during post-restart verification. The `verify-content-hash` phase submits the same 4,096-name windows and validates the same data. Compare `ranges`, `read_calls`, `cs.read.requests`, `cs.read.io_bytes` and wall time. Each invocation uses a fresh cluster.
+
+Compare `--read-rpc-items 64`, `128` and `256` with the same input order, import batch size and cache budget. This flag sets the SDK read limit for `--scale`, `--read-batch` and `--all-apis`. In the scale verification rows, `read_rpcs` counts SDK read attempts, `read_calls` counts calls to Blob storage and `rpc.cs.read.requests` counts CS attempts with `--metrics`. The owner groups compatible queued reads separately. Use `--server-option=--read-group-items=1` for a control run without that grouping.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --threads 1 --files 4096 --bytes 4096 --batch 256 --read-order hash --read-rpc-items 128 --verify-windows 64 --reopen-cache-pages 128 --metrics
+```
+
+To compare both sequential and parallel walks after a directory has been reordered on storage, use
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale hash --files 1000000 --shards 2 --threads 4 --segment-bytes 67108864 --server-option=--segments=4 --disk-mib 1536 --metrics --pack --rounds 3
+```
+
+The `pack` phase explicitly starts the owners with `--pack-on-open=on`. The `reopen` phase starts them again with normal checkpointing. Both use the final read window. Compare `startup_io` across stages and the subsequent `list`, `list-shards` and `sample` phases separately. A reduced number of CS calls does not imply lower total bytes across the maintenance cycle.
+
+## Reading the output
+
+Each line is JSON. Use `--report PATH` for a new output file. The runner refuses to overwrite an existing report.
+
+| Field | Interpretation |
+| --- | --- |
+| `ops_s`, `entries_s`, `entries_per_call` | Completed API calls and processed items per second. Regular lists measure complete walks. The API workload measures one page per call. |
+| `p50_us`, `p95_us`, `p99_us`, `max_us` | Elapsed time per logical call or walk in microseconds, including synchronous validation. A batch latency covers all its entries. |
+| `reads` or `page_reads`, `read_calls` | Metadata page misses and total demand PRead or MultiPRead submissions, including content reads. One submission can issue several CS RPCs. |
+| `ranges`, `gap_bytes` | Physical ranges sent to the SDK and extra bytes read across gaps. |
+| `appended`, `gc_bytes`, `storage`, `live` | Foreground stripe writes, rotation writes, total lengths of the reachable Blobs and live page and file content bytes. Values precede replication. |
+| `content_ranges`, `content_hits` | Physical extents read for separate file contents, included in `ranges`, and individual files returned from the content cache. |
+| `sparse_segments`, `reclaimed_bytes` | Additional low-utilization segments evacuated and the net reduction in reachable Blob lengths on confirmed switches. Physical disk reclamation can lag. |
+| `relocation_read_bytes` | Metadata and content reads for copying, including gaps. The scale test reports the owner total and the phase benchmark reports the difference. |
+| `append_us`, `sync_us`, `read_us`, `cleaning_us` | Sum of elapsed service times on all owners. They can overlap across owners. The Sync measurement includes publication to MS. |
+| `rpc` with `--metrics` | Counter differences on MS and all four CS processes. A missing counter has zero observed change. Names under `ms.` include background work. Failure categories are subsets of the corresponding operation counts. |
+| `process_kib` | Whole server process resident, high-water and anonymous memory from Linux procfs. These values include the Blob SDK and allocator. |
+| `replay`, `recovery_page_bytes`, `checkpoint`, `recovery_us` | Previous head length, extra parent and delta base reads, new checkpoint length and accumulated recovery time across owners. |
+
+The optional counter sampler uses the local MS metrics command and the CS administration endpoints. It waits for each CS snapshot to cross the sample boundary. Counter collection occurs outside the timed section. CS byte totals are request payloads across replicas. SSD writes, journal overhead, device write amplification and network headers are separate. The time spent waiting for metric snapshots can increase overall test duration substantially.
+
+For the [failure workload](../tests/soak.py), reserve at least one minute, use an empty report path and keep the target shard count at two. Workers mix empty files, small values, 513-byte values and 4 KiB files. The test also attempts a cross-shard replacement between ordinary directories on different owners. A second client checks the original contents of both directories before faults and after restart. Each worker controls disjoint names. A separate SDK verifies acknowledged writes. After an ambiguous operation, the checker accepts only the exact previous or proposed state. It also verifies rename uniqueness and checks the surviving shard while the other writer is paused or down. The final check compares a newly started pair of owners with the saved client reference.
+
+
+Add `--mixed` to the soak workload to send batches of up to four file reads and overwrites from each worker. Each batch uses one owner and disjoint keys. For an interrupted overwrite with all keys present and enough capacity, the checker additionally verifies that the recovered state matches either the full old set or the full proposed set. It issues no second mutation while reconciling. This is an invariant of this specific single-owner storage test. Multi-owner batches retain independent outcomes.
+
+## Private directories with rotating clients
+
+The [WEKA metadata test](https://docs.weka.io/performance/testing-weka-system-performance#testing-metadata-performance-with-mdtest) uses file-only operations, one directory per MPI rank, and a neighbor offset between phases. This SDK workload reproduces those access patterns with local threads. It does not issue POSIX system calls or launch MPI processes. Keep these figures separate from MDTest scores.
+
+```sh
+plugin/neofs/bench.sh --core build-release-libcxx-ut --threads 8 --clients 8 --shards 4 --files 147056 --neighbor-stride 1 --passes 1 --rounds 3 --metrics --disk-mib 1536 --segment-bytes 268435456 --timeout 1800
+```
+
+This uses 18,382 empty files per worker, three rounds and one SDK per worker. Worker `t` creates files in its own directory. It then checks attributes in directory `t + stride`, reads files in `t + 2 × stride` and deletes files in `t + 3 × stride`, modulo the worker count. Independent directories are placed evenly on shards using `ShardFor`. Directory setup, checking global ID uniqueness and removing the empty directories run outside the timed file phases. Use at least two threads and give every worker the same number of files. This mode uses one name per call.
+
+In mixed mode, two of the eight workers keep 64 fixed names across both shards. A concurrent reader walks the directory in pages of seven. It checks the shard, hash and component order, the stable inode identities and the unchanged continuation token on a failed request. A completed pass must include every fixed name exactly once. Other workers continue mutating the rest of the directory. This checks progress across owner changes without imposing a snapshot contract on names being modified.

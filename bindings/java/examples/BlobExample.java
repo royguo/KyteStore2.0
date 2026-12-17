@@ -13,9 +13,10 @@ public class BlobExample {
             BlobId id = client.create(BlobName.of(args[1]), BlobClient.CreateOptions.replicated(1L << 20, 1));
             try (BlobHandle writer = client.open(id, BlobClient.Mode.APPEND)) {
                 BlobHandle.AppendResult receipt = writer.appendAsync(message).join();
-                if (receipt.offset() != 0 || receipt.length() != message.length || writer.sync() != message.length) {
+                if (receipt.offset() != 0 || receipt.length() != message.length || writer.syncBlobMetaAsync().join() != message.length) {
                     throw new AssertionError("Unexpected append receipt or published EOF");
                 }
+                writer.closeAsync().join();
             }
             try (BlobHandle reader = client.open(id, BlobClient.Mode.READ_ONLY)) {
                 byte[] result = reader.pread(0, message.length);

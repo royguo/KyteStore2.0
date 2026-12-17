@@ -1,4 +1,4 @@
-#include <cstring>
+#include <memory>
 
 #include "protocol/topology/types.h"
 #include "sdk/peer/runtime.h"
@@ -70,24 +70,46 @@ kytestore_blob_status_t kytestore_blob_peer_reply_set(kytestore_peer_reply_t* re
   if (!reply || (!bytes.data && bytes.size)) return {KYTESTORE_INVALID_ARGUMENT, 0};
   if (bytes.size > reply->limit) return {KYTESTORE_REQUEST_TOO_LARGE, 0};
   return Guard([&]() -> Status {
-    reply->bytes.assign(bytes.data ? bytes.data : "", bytes.size);
+    reply->owned.assign(bytes.data ? bytes.data : "", bytes.size);
+    reply->Reset();
+    reply->bytes = reply->owned;
     return {};
   });
 }
-kytestore_blob_status_t kytestore_blob_peer_call(kytestore_peer_t* peer, uint64_t id, kytestore_blob_string_view_t req,
-                                                 kytestore_peer_bytes_t* out) {
+Status kytestore_blob_peer_reply_take(kytestore_peer_reply_t* reply, kytestore_blob_string_view_t bytes,
+                                      void (*release)(void*), void* context) {
+  if (!reply || !release || (!bytes.data && bytes.size)) return {KYTESTORE_INVALID_ARGUMENT, 0};
+  if (bytes.size > reply->limit) return {KYTESTORE_REQUEST_TOO_LARGE, 0};
+  reply->Reset();
+  reply->bytes = {bytes.data ? bytes.data : "", bytes.size};
+  reply->release = release;
+  reply->context = context;
+  return {};
+}
+Status kytestore_blob_peer_call_into(kytestore_peer_t* peer, uint64_t id, kytestore_blob_string_view_t req,
+                                     kytestore_peer_sink_t sink) {
   if (!peer) return {KYTESTORE_CLOSED, 0};
-  if (!out || out->data || out->size || (!req.data && req.size)) return {KYTESTORE_INVALID_ARGUMENT, 0};
-  return Guard([&]() -> Status {
-    std::string bytes;
-    auto s = peer->runtime.Call(id, {req.data ? req.data : "", req.size}, bytes);
-    if (!s.code && !bytes.empty()) {
-      auto buffer = std::make_unique<char[]>(bytes.size());
-      std::memcpy(buffer.get(), bytes.data(), bytes.size());
-      *out = {buffer.release(), bytes.size()};
-    }
-    return s;
-  });
+  if (!sink.allocate || (!req.data && req.size)) return {KYTESTORE_INVALID_ARGUMENT, 0};
+  return Guard([&] { return peer->runtime.Call(id, {req.data ? req.data : "", req.size}, sink); });
+}
+Status kytestore_blob_peer_call(kytestore_peer_t* peer, uint64_t id, kytestore_blob_string_view_t req,
+                                kytestore_peer_bytes_t* out) {
+  if (!peer) return {KYTESTORE_CLOSED, 0};
+  if (!out || out->data || out->size) return {KYTESTORE_INVALID_ARGUMENT, 0};
+  auto allocate = [](void* ctx, size_t n) -> char* {
+    auto* bytes = new (std::nothrow) char[n];
+    if (bytes) *static_cast<kytestore_peer_bytes_t*>(ctx) = {bytes, n};
+    return bytes;
+  };
+  auto s = kytestore_blob_peer_call_into(peer, id, req, {out, allocate});
+  if (s.code) kytestore_blob_peer_bytes_free(out);
+  return s;
+}
+Status kytestore_blob_peer_call_async(kytestore_peer_t* peer, uint64_t id, kytestore_blob_string_view_t req,
+                                      kytestore_peer_completion_t completion) {
+  if (!peer) return {KYTESTORE_CLOSED, 0};
+  if (!completion.done || (!req.data && req.size)) return {KYTESTORE_INVALID_ARGUMENT, 0};
+  return Guard([&] { return peer->runtime.CallAsync(id, {req.data ? req.data : "", req.size}, completion); });
 }
 void kytestore_blob_peer_stop_heartbeat(kytestore_peer_t* peer) {
   if (peer) peer->runtime.StopHeartbeat();

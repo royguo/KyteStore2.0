@@ -151,12 +151,12 @@ typedef struct {
   size_t bytes_read;               // Valid prefix length on completion. Zero on failure.
   kytestore_blob_status_t status;  // Final status of this range, including its underlying cause.
 } kytestore_blob_read_range_t;
-// Append, PRead and MultiPRead callbacks may run inline or on a shared SDK request worker.
+// Blob handle callbacks may run inline or on a shared SDK request worker.
 // Return promptly. Blocking or long CPU work can delay unrelated handles and SDK instances in this process.
 // Hand expensive work to the application's executor and retain any buffers that work will use.
 typedef struct {
   void (*done)(void* context,
-               kytestore_blob_status_t status);  // Final-status callback, NULL selects synchronous completion.
+               kytestore_blob_status_t status);  // Final callback. Required on explicit _async calls.
   void* context;                                 // Caller-owned object passed unchanged to the callback.
 } kytestore_blob_completion_t;
 
@@ -354,11 +354,21 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_multipread_with_timeou
                                                                                   kytestore_blob_read_range_t* ranges,
                                                                                   size_t count, uint32_t timeout_ms,
                                                                                   kytestore_blob_completion_t);
-// Ordered after admitted handle I/O. Publish the writer's confirmed prefix through MS and return its absolute EOF,
-// or zero on failure. Data retains Append durability. An unresolved Append returns OUTCOME_UNKNOWN.
-KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_sync(kytestore_blob_handle_t*, uint64_t* published_end);
+// Publish the writer's confirmed prefix through MS, in handle FIFO order. Return its absolute EOF, or zero on
+// failure. This keeps the writer open and does not flush devices. An unresolved Append returns OUTCOME_UNKNOWN.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_sync_meta(kytestore_blob_handle_t*, uint64_t* published_end);
+// Both _async functions require a non-null done callback. OK admits one completion, possibly inline. Rejection
+// delivers none. Keep published_end and the callback context alive until completion. Check each Append separately.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_sync_meta_async(kytestore_blob_handle_t*,
+                                                                          uint64_t* published_end,
+                                                                          kytestore_blob_completion_t);
 // A successful writer Close publishes EOF and releases the lease at MS. Physical Seal continues asynchronously.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_close(kytestore_blob_handle_t*);
+// Admission rejects subsequent I/O, then drains earlier callbacks. An overlapping async close returns BUSY.
+// Retry a failed close on the same handle. Releasing the wrapper after submission leaves the admitted work alive
+// but gives up the ability to retry. Closing an empty or already closed handle succeeds.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_close_async(kytestore_blob_handle_t*,
+                                                                      kytestore_blob_completion_t);
 
 #ifdef __cplusplus
 }

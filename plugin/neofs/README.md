@@ -1,0 +1,765 @@
+# NeoFS plugin
+
+NeoFS is a native C++ filesystem prototype built on the public KyteStore Blob SDK. Its SDK accepts absolute paths and reusable directory handles for metadata operations, bulk ingest, sparse files and positioned IO. An NM is a NeoFS MetaServer process. The plugin has no mount daemon, VFS adapter or WEKA wire compatibility.
+
+## Build and run
+
+Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v5, segment format v17 and Peer protocol v20 with v21 frames for grouped handle reads and v22 frames for grouped handle writes. Earlier prototype data is incompatible. Upgrade clients and owners together. The Peer transport assumes a trusted private network.
+
+From the repository root, with a matching SDK installed under `output/release/sdk`, run
+
+```sh
+./build.sh --plugin neofs
+```
+
+The driver requires CMake 3.20+, Ninja, Python 3 and a C++20 compiler matching the Blob SDK runtime on Linux. It runs the component, resource, superblock, placement, directory, storage, owner service, Blob contract, chaos contract, benchmark counter and model tests before installation. These tests need no running cluster. The installed plugin contains
+
+```text
+output/neofs/
+├── bin/neofs_metaserver
+├── include/neofs/
+│   ├── sdk.h
+│   └── types.h
+└── lib/
+    ├── libneofs_sdk.a
+    └── cmake/NeoFS/
+```
+
+The owner requires a KyteStore SDK with `SyncBlobMetaAsync` and `CloseAsync` (ABI 19). Keep the matching KyteStore SDK runtime alongside the plugin. For a custom SDK location use `--sdk PREFIX` during the build and provide its shared libraries on the loader search path at runtime.
+
+With CO listening on the example loopback address and a fresh test namespace 1, format the filesystem once and start a single owner in one terminal
+
+```sh
+output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000 --cpus=4 --memory-mib=1024
+output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --cpus=4 --memory-mib=1024
+```
+
+Wait for `NeoFS ready`. In a second terminal, build the [external SDK example](examples/list.cc) and list the root
+
+```sh
+plugin/neofs/examples/list.sh 127.0.0.1:9000 127.0.0.1 1 2 128
+```
+
+The arguments select Coordinator, local peer IPv4 and namespace. An optional fourth argument checks the expected shard count. An empty filesystem prints no entries. The example uses `find_package(NeoFS CONFIG REQUIRED)` and links `NeoFS::neofs_sdk`. Set `NEOFS_ROOT` and `KYTESTORE_SDK_ROOT` for custom installations.
+
+### Filesystem initialization
+
+Use `mkfs` to set immutable geometry. For example, to format an existing, unused namespace 10 with 16 physical shards and a 128 KiB RPC merge file size limit, run
+
+```sh
+output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000 --namespace=10 --shards=16 --rpc-merge-filesize-upper-limit=131072 --cpus=4 --memory-mib=1024
+```
+
+Start an owner for each shard ID from 0 to 15. Each process only needs the Coordinator endpoints, namespace, its own `--shard` and a reachable local peer address. Keep process limits, socket settings, caches and queue sizes local to each instance.
+
+The [formatter](src/format/catalog.cc) writes a three-replica [superblock](src/format/superblock.cc). Its Blob ID identifies the filesystem. It records the namespace, format and segment versions, feature flags, root inode, name hash algorithm, physical owner count, segment capacity, RPC merge file size limit and maximum retained metadata segments per owner. A fenced MS head publishes the object after `SyncBlobMeta` and `Close`. Concurrent calls with identical geometry converge on the same ID. Conflicting calls return `CONFLICT`. Repeating `mkfs` preserves existing data. It refuses to initialize over older NeoFS segments with no superblock.
+
+An owner validates the superblock before registering with CO. During startup, the [discovery code](src/format/bootstrap.h) retries only `UNAVAILABLE`, `IO_TIMEOUT` and `BUSY` during SDK initialization and reading the superblock. Both stages share a limit of 13 attempts with 15.15 s of total backoff, plus RPC time. A prolonged outage triggers endpoint discovery with a fresh SDK after six and nine failures. Logs identify the failed operation and status. This retry budget never replays formatting, acquiring a shard or mutating files. The SDK reads it once during `Open`. Leave `Options::shard_count` at zero for discovery. A nonzero value must match. Missing, corrupt or unsupported superblocks prevent startup. Restore access to the original object before retrying. Do not delete the lease or reformat to repair a failure.
+
+| Server option | Default | Contract |
+| --- | --- | --- |
+| `--coordinator` | required | Comma-separated CO seeds |
+| `--namespace` | 1 | Existing namespace, one filesystem per namespace |
+| `--shards`, `--shard` | 1 at format, 0 at startup | Physical owner count and zero-based local owner ID. Startup discovers the count. |
+| `--ip`, `--port` | 127.0.0.1, 0 | Address to bind and advertise, port zero selects an available port. Use reachable addresses on all remote peers. |
+| `--cpus` | required | Restrict this process to at most N logical CPUs in its allowed Linux affinity mask. |
+| `--memory-mib` | required | Lower the process virtual address-space limit in MiB. Minimum 512. |
+| `--segment-bytes` | 4294967296 | Per-segment Blob capacity in bytes, 32 KiB through the SDK maximum. Read from the superblock on takeover. |
+| `--segments` | 8 | Maximum number of active and retained Meta Blobs per shard, 1–64. Also bounds cached Data Blob readers between requests. Budget additional space for checkpoint outputs and temporary garbage. |
+| `--peer-workers` | automatic | Inbound workers, 1–16 with at least 32 MiB per worker. |
+| `--read-parallelism` | automatic | Parallel segment reads, 1–16 within the CPU budget. |
+| `--read-window` | automatic | Maximum pages or coalesced content ranges in one gather, 1–64. |
+| `--read-group-items` | automatic | Whole files across already queued name reads on one owner, 1–512. Set at server startup. A larger valid RPC runs alone. |
+| `--rpc-merge-filesize-upper-limit` | 262144 | Inclusive threshold for packing files into a shared create RPC. Set at `mkfs`, 4096–1048576. A supplied startup value must agree with the superblock. |
+| `--commit-bytes` | automatic | Payload target for combining queued mutations, 262144–4194304. One RPC remains indivisible even if larger than the target. |
+| `--commit-items` | automatic | Target for queued batch creates in one directory or aligned `MultiPWrite` ranges on one owner, 64–1024. Other homogeneous writes combine up to 128 items. Mixed groups and segments under 2 MiB combine up to 64. A single RPC can exceed a lower target. |
+| `--commit-wait-us` | 250 | Maximum total wait in microseconds to gather overlapping single writes, 0–5000. Zero still groups already queued writes. |
+| `--pack-on-open` | off | One-time maintenance at process startup. Reorder all live pages into one segment. Requires sufficient segment capacity. |
+| `--deltas` | on | Write entry changes for eligible resident pages. `off` forces complete images. Recovery always understands both. |
+| `--cache-pages` | automatic | Retained cache budget in units of 8 KiB, at most one quarter of the memory budget. Directory metadata takes priority over file contents. Zero disables caching and new deltas. See [memory accounting](#memory-accounting) for exclusions. |
+| `--inlined-filesize-upper-limit` | 1024 | Store regular files up to this size in the inode page. Range 0–1024. Zero disables inline placement for nonempty writes. |
+| `--gc-ms` | 1000 | Idle interval in ms between Data GC checks. Zero disables background Data GC. Expiration and transaction recovery still run. |
+| `--verify-on-open` | off | Recompute live Data Blob bytes from inode and extent addresses and compare the catalog before publishing recovery. Adds a full scan of those metadata tables. |
+| `--lease-ms` | 15000 | MS lease TTL in milliseconds. Renew every third of the TTL. CO membership has an independent nine-second TTL. |
+
+### Resource limits
+
+Start one owner with two logical CPUs and a 1 GiB virtual address-space ceiling.
+
+```sh
+output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --cpus=2 --memory-mib=1024
+```
+
+Both the formatter and the running owner require `--cpus` and `--memory-mib`. Each `Sdk::Open` requires `Options::resources` in cores and **bytes**. The last two required arguments to `examples/list.sh` are cores and MiB. Provide a budget per instance when sharing a host. Missing, zero or undersized budgets fail before network discovery.
+
+Use at least 512 MiB per owner. This floor covers the virtual address space needed for connection and coroutine stacks during publication on the tested Linux build. Size larger deployments for the live index, connections and maximum concurrent I/O.
+
+The [resource policy](src/resources.cc) uses the smaller of each requested budget and the visible host limits (affinity, address space and cgroup v2). It computes the defaults once at startup. Set individual options to tune the result within the budget and protocol limits. Server logs report the effective values. For the SDK, inspect `GetClientStats().settings`, `parallelism` and `max_calls`. A per-call `IngestOptions` override affects only that call. Filesystem geometry, placement, replication, timeouts and maintenance policy remain independent of host sizing.
+
+| [Owner defaults](src/server/sizing.h) | 1 core, 512 MiB | 4 cores, 1 GiB |
+| --- | ---: | ---: |
+| Peer workers / parallel reads | 4 / 1 | 16 / 4 |
+| Retained cache budget | 64 MiB | 128 MiB |
+| Read window / group items | 32 / 128 | 64 / 256 |
+| Commit bytes / items | 2 MiB / 256 | 4 MiB / 512 |
+
+| SDK defaults | 1 core, 64 MiB | 4 cores, 128 MiB |
+| --- | ---: | ---: |
+| Batch lanes / foreground calls | 1 / 16 | 4 / 32 |
+| Async workers / submissions | 1 / 64 | 2 / 256 |
+| Reads / lookups per RPC | 64 / 128 | 128 / 256 |
+| Ingest payload / files per RPC | 2 MiB / 128 | 4 MiB / 256 |
+
+Each instance gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth by default for retained pages. It allows up to four parallel reads by default and up to 16 inbound workers, sized at four per CPU and one per 64 MiB by default. Blob uses up to two I/O threads, limited to one below a 24 MiB Blob share. Reserve room for the index, thread stacks, working buffers, replay and the allocator.
+
+For a dedicated SDK application, call `SetProcessLimits` once at the beginning of `main`, before creating any threads. The example uses a 1 GiB process limit and a smaller per-instance budget.
+
+```cpp
+neofs::Status Start(neofs::Sdk& sdk) {
+  auto status = neofs::SetProcessLimits({2, 1024ull << 20});
+  if (!status.ok()) return status;
+  neofs::Options options;
+  options.coordinator_endpoints = "127.0.0.1:9000";
+  options.resources = {2, 128ull << 20};
+  return sdk.Open(options);
+}
+```
+
+In a shared process, omit the process call and set only `Options::resources`. Opening an SDK never changes the host limits. Its CPU setting sizes managed concurrency. Application threads, returned vectors and other SDK instances remain under host control. The SDK requires at least 64 MiB of managed budget. Foreground calls share half of it through [weighted admission](src/components/admission.h). Ordinary calls reserve 1 MiB plus 1 KiB per batch item. A whole-file `PRead` window adds 4 KiB per requested file and `MultiPRead` adds the sum of requested lengths, including duplicates. Ingest reserves 768 bytes per file plus file information for local paths. Each participating thread reserves 1 MiB for callback scratch, framing and results, plus the largest actual payload in this window. Shared helpers only consume a reservation when they participate. If extra helpers would exceed the budget, the caller continues with less parallelism. These are admission charges. They do not include caller-owned memory or enforce a process-wide RSS limit. Synchronous calls borrow the inputs until return. Asynchronous reads retain copies under a separate queue budget. By default 16–32 calls can run at once, depending on CPU capacity. Set `Options::max_calls` to override this within 1–32. Local admission returns `BUSY` before dispatch and leaves the output unchanged. Reduce outstanding calls or window size when this happens.
+
+Linux enforces the explicit memory limit with both soft and hard `RLIMIT_AS`. On glibc, explicit process memory limits also cap arena count to reduce unused virtual reservations. A memory-limited MetaServer restricts default worker stacks to 2 MiB. The SDK leaves host thread stack sizes unchanged. The address-space ceiling includes mappings and stacks. It can reject allocations long before RSS reaches the limit. Raising the hard limit generally requires restarting under a different parent. A cap too close to the actual footprint can cause allocation failures or process termination. CPU affinity constrains all subsequently created threads to the selected logical CPUs. External affinity changes remain possible. Use cgroups for resident memory accounting and scheduling quotas. Use separate processes to enforce independent OS limits on SDK instances.
+
+## Client contract
+
+Open one [Sdk](include/neofs/sdk.h) and share it across threads. Stop callers before destroying it. CO supplies the current writer route. The client joins as a non-owner peer and can issue writes to any owner. The following example assumes a fresh namespace.
+
+```cpp
+#include <neofs/sdk.h>
+
+neofs::Status CreateSample(neofs::Sdk& sdk) {
+  neofs::Entry dir, file;
+  auto s = sdk.Mkdir("/train", dir, neofs::DirectoryLayout::kStriped);
+  if (!s.ok()) return s;
+  return sdk.CreateFile("/train/part-00", file, "sample");
+}
+```
+
+### Paths and directory handles
+
+Use `sdk.Stat("/train/part-00", info)` to read the type, size and identity of one entry. When you need the contents, call `ReadFile`, `PRead` or `OpenFile` directly. The SDK passes the final name to that operation without a preliminary file lookup.
+
+Paths start at the filesystem root `/` and can contain up to 4,096 bytes including separators. Each component is 1–255 bytes. Empty components, NUL, `.`, `..` and a trailing slash outside the root are invalid. The SDK preserves the original bytes. A non-directory ancestor returns `INVALID_ARGUMENT`, a missing ancestor returns `NOT_FOUND`. A multi-component walk has no snapshot across requests.
+
+For a single batch, pass the directory path once, for example `sdk.StatMany("/train", names, results)`. For repeated batches reuse a handle.
+
+```cpp
+neofs::Status InspectTrain(neofs::Sdk& sdk, neofs::FileInfo& first,
+                           std::vector<neofs::StatResult>& entries) {
+  neofs::DirectoryHandle train;
+  auto s = sdk.OpenDir("/train", train);
+  if (!s.ok()) return s;
+  s = sdk.Stat(train, "part-00", first);
+  if (!s.ok()) return s;
+  return sdk.StatMany(train, {"part-01", "part-02"}, entries);
+}
+```
+
+Check the call status and each item status. A handle identifies the resolved directory across moves. It is copyable across threads and SDKs using the same formatted filesystem. It needs no renewal or close and does not keep a removed directory alive. Reopen the path to follow its current binding after a rename or replacement. The SDK retains no implicit path cache across calls.
+
+| Request | SDK to NM attempts with local file attributes and no retries |
+| --- | --- |
+| `Stat("/")`, `OpenDir("/")` | 0 |
+| `Stat("/train/images/a")` | 3, one per component |
+| `OpenDir("/train/images")` | 2, paid once |
+| `Stat(images, "a")` | 1 |
+| `StatMany(images, names, results)` | One per owner-local frame of up to `max_lookups_per_rpc` distinct names (256 at 128 MiB) |
+
+The installed [SDK](include/neofs/sdk.h) and [value types](include/neofs/types.h) are the application interface. The [path resolver](src/client/path.h) translates paths into directory identities. The [internal client](src/client/inode_client.h) implements `Lookup`, `LookupMany`, routing and peer calls. Its headers stay in the source tree. Recompile existing prototype callers and replace raw parent inode arguments with paths or `DirectoryHandle` values.
+
+### Operation reference
+
+| Operation | Semantics |
+| --- | --- |
+| `OpenDir`, `Stat` | Resolve an absolute directory path to a handle or read the attributes of one entry. The returned inode is informational. |
+| `OpenDir`, `ReadDir`, `RewindDir`, `CloseDir` | Open a paged stream by path or directory handle. `ReadDir` returns an empty optional at EOF. |
+| `GetDirHandle`, `TellDir`, `SeekDir` | Get the resolved directory or save and restore a position within one open stream. |
+| `Exists`, `MkdirAll`, `Remove` | Check a path, create missing parents or remove a file or empty ordinary directory. |
+| `Mkdir`, `CreateFile` | Exclusive creation by path or by a directory and one name. |
+| `Mkstemp`, `Mkdtemp` | Exclusively create a named file or ordinary directory from a template ending in `XXXXXX`. |
+| `ReadFile`, `WriteFile` | Whole-file binary IO up to `kMaxFileBytes` (4 KiB). A write replaces the complete value. A larger read returns `REQUEST_TOO_LARGE`. |
+| `PRead`, `PWrite`, `Append`, `Truncate` | Sparse, 64-bit file offsets. Use successive requests of up to 256 KiB for large files. |
+| `PRead(parent, names, out)` | Complete files up to 4 KiB each. Individual larger files return `REQUEST_TOO_LARGE`. |
+| `ReadFileAsync`, `PReadAsync`, `MultiPReadAsync` | Submit the corresponding read and receive a future that owns the result. |
+| `MultiPRead` | 1–4,096 named ranges for one parent, up to 256 KiB per range and 16 MiB per call. Results preserve input order. |
+| `OpenFile`, `RenewFile`, `CloseFile` | Open, optionally create or truncate, and keep the inode accessible after unlink or replacement. |
+| `Dup`, `GetFileFlags`, `SetAppend` | Duplicate a handle for independent close, inspect its access mode or change the shared append flag. |
+| `Read`, `Write`, `Seek`, `Tell` | Sequential IO with one position per open. Seek by offset, EOF, data or hole. |
+| `ReadV`, `WriteV`, `PReadV`, `PWriteV` | Transfer one continuous range using up to 1,024 memory regions and 256 KiB total. |
+| `MultiPWrite` | Atomically publish 1–64 positioned changes to one open file, up to 256 KiB total. |
+| `CopyFileRange` | Copy between open files using explicit offsets and bounded SDK memory. |
+| `FStat`, `FSync`, `FDataSync` | Query the open inode or wait for its owner to confirm the lease after preceding commits. |
+| `FSync(DirectoryHandle)` | Check the inode owner and all shards that hold the directory's entries. |
+| `Unlink`, `Rmdir` | Unlink removes a regular file. Rmdir rejects a nonempty directory with `BUSY`. |
+| `Rename` | Atomic per name pair, including across shards. Default is exclusive. `RenameMode::kReplace` can replace a file or an empty ordinary directory of matching type. |
+| `RenameMany` | 1–65,536 name pairs with common source and destination parents. Atomic per pair. Check results in input order. |
+| `ListFiles`, `ListShard` | Direct children only. Request 1–512 entries. Start with an empty cursor, then pass back the last successful binary cursor. Empty `next` ends the walk. A failure preserves the caller's previous output. |
+| `StatMany` | 1–4,096 names for one parent. Repeated names share one result. No snapshot across RPCs. |
+| `StatFS`, `FStatFS` | Query approximate logical and physical Blob usage across the dedicated namespace. `FStatFS` first verifies an open file. |
+| `GetFilesystemInfo` | Cached identity, format version and immutable geometry. No network access. |
+| `GetDirectoryShards` | Compute physical shard IDs in listing order locally after resolving the directory. |
+| `GetClientStats` | Local total Peer attempts, read and create subsets, duplicate read names, admission rejections and effective queue limits. |
+| `CreateFiles`, `WriteFiles`, `UnlinkMany` | 1–64 inputs for one parent. Results preserve input order. Check both the call status and each per-item status. |
+| `IngestFiles` (local paths or callbacks) | Exclusive creation of 1–4,096 distinct components under one parent. Independent requests may complete out of order. Results follow the input order. |
+| `DirectoryHash`, `ShardFor` | Compute the name hash or locate the physical owner after resolving the parent. |
+| `GetStats` | Live and retained bytes, cache hits, read groups, delta records, Append and Sync groups, cleaning, replay and timing. Counters reset on owner restart or journal reopen. |
+
+For a temporary route cache miss or an explicit Peer rejection before dispatch, the SDK retries against the local route snapshot while background refresh runs. The [dispatch loop](src/client/dispatch.h) permits at most 12 attempts and 1,515 ms of backoff in total, in addition to time spent inside transport calls. A known vacant shard returns `UNAVAILABLE` immediately. An application error, a timeout or an ambiguous send ends the attempt. Check the outcome of a mutation before deciding whether to retry it.
+
+### POSIX compatibility
+
+The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes) exposes a mounted filesystem with selectable page cache modes. NeoFS applications call the [C++ SDK](include/neofs/sdk.h) directly. Applications that require an ordinary Linux mount cannot use this SDK unchanged.
+
+| POSIX area | SDK support | What full support requires |
+| --- | --- | --- |
+| Open, close and `fcntl` flags | Creation, exclusive open, truncation, access modes, append, `Dup`, `GetFileFlags` and `SetAppend`. The caller renews the lease. | Numeric file descriptors, `dup2`, `dup3` and close-on-exec need a process descriptor table. |
+| File IO and synchronization | Sequential, positioned, vectored and sparse IO. Writes wait for publication. File and directory barriers check the relevant owners. | Applications must order concurrent calls and reconcile ambiguous writes. There is no filesystem-wide snapshot or global write barrier. |
+| Name lookup and iteration | Absolute normalized paths, directory handles, opaque positions, named temporary objects and hash-ordered listings. Rename requires explicit `kReplace` for replacement. | Relative paths need a current directory model. Removing or replacing striped directories needs a distributed emptiness check and invalidation of cached directory identities. |
+| Links and special files | Regular files and directories. | Symbolic links need a stored target and bounded path traversal including dangling links. Hard links need atomic link counts and last-link reclamation across shards. FIFOs, devices and sockets need a host runtime. |
+| File attributes and `xattr` | `Stat` returns name, inode, directory flag and size. `FStat` uses the open inode and leaves its name empty. | Timestamps and user attributes need durable records, atomic edits, replay and reclamation. Updating access time on each read would introduce writes. |
+| Permissions, ownership and [ACLs](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client) | The SDK checks handle access modes. `Exists` only checks presence. | `access`, `chmod`, `chown` and `umask` require trusted caller identities, persistent mode bits and checks by the owner on every access path. |
+| `flock` and `fcntl` locks | The open lease keeps an inode alive without excluding other opens. | Whole-file and byte-range locks need an owner identity, conflict rules, blocking and cancellation, expiration and failover behavior. |
+| Space accounting and allocation | Namespace usage estimates, sparse extension and data or hole discovery. | A guaranteed `posix_fallocate` requires capacity reservations that survive GC. Sparse extension alone reserves no space. |
+| `mmap` and `msync` | Explicit SDK reads and writes. | A mount or VM integration must handle page faults, dirty pages, invalidation across clients and concurrent truncation. |
+
+### Temporary objects
+
+Pass a mutable path such as `/scratch/part-XXXXXX` to `Mkstemp(path, handle)` or `Mkdtemp(path)`. The [SDK](src/client/temporary.cc) replaces the last six characters with random filename characters and tries exclusive creation directly. It retries only a confirmed name collision, up to 128 attempts. On success the path names the new object. On `OUTCOME_UNKNOWN` it names the candidate to inspect before retrying. Other errors preserve the template.
+
+Use a fresh file handle. Close and unlink the file or remove the empty directory when finished. These helpers provide unique names without user isolation. Anyone with access to the namespace may read or change the objects.
+
+### Directory iteration and storage usage
+
+`MkdirAll` accepts an existing directory and checks the winner if another client creates a component concurrently. The selected stripe count applies only to a new final directory. Existing directories keep their width. Intermediate creations are separate commits and can survive a later failure. `Exists` translates a missing entry to `false` and propagates all other errors. Use exclusive creation to reserve a name.
+
+Pass a `DirectoryStream` to `OpenDir(path, stream, page_size)` to read one entry at a time. The SDK fetches 128 entries per page by default, with a range of 1–512. Serialize access to the stream. `RewindDir` drops buffered rows and restarts the scan. `CloseDir` releases the page locally. Iteration has the same order and concurrency guarantees as `ListFiles`. Concurrent directory edits can affect later pages.
+
+Use `GetDirHandle(stream, dir)` to open another independent stream via `OpenDir(dir, other)`. The handle survives closing the stream. `TellDir(stream, position)` saves the next unread position, including the initial position or EOF. `SeekDir(stream, position)` discards the buffered page and resumes from that point on the next read. Both calls run locally. A bookmark survives a rewind. Closing or reopening the stream invalidates it. A different stream rejects it even when both walks refer to the same directory.
+
+`FSync(dir)` checks each participating owner through its normal request queue, including the directory inode owner when it falls outside the stripe. The root covers every shard. A missing owner or a removed directory fails the call. Completed directory edits are already durable. The check issues no extra storage flush, does not sync child files and does not prevent concurrent namespace changes.
+
+`StatFS` explicitly queries the Blob catalog through `GetNamespaceUsage`. `FStatFS(handle, usage)` first checks the file lease through its owner, then performs the same namespace query. Logical bytes include file and metadata Blobs, including retained segments awaiting GC. Physical bytes estimate storage across replicas. The namespace can change during a scan. The SDK cannot report available space or reserve capacity from these counters. Avoid polling them on the IO path.
+
+### Fixed directory width
+
+Choose the width when creating each directory. For example, on a four-shard filesystem, distribute the entries in a nested training directory over three shards.
+
+```cpp
+neofs::Status CreateTrainingSet(neofs::Sdk& sdk, std::vector<uint16_t>& owners) {
+  neofs::Entry project, train;
+  auto s = sdk.Mkdir("/project", project);
+  if (!s.ok()) return s;
+  s = sdk.Mkdir("/project/train", train, {.stripe_count = 3});
+  if (!s.ok()) return s;
+  return sdk.GetDirectoryShards("/project/train", owners);
+}
+```
+
+* The default width of one keeps direct entries on the home shard. This works well for small directories and subtrees that need moves and removal. A new subdirectory starts with its own default unless the caller specifies a width.
+* Enter any width from one through the formatted shard count. Zero and oversized values fail before dispatch. A duplicate name returns `ALREADY_EXISTS` and keeps the original layout. Use `OpenDir` to reuse it. Wider directories are permanent, even when empty. The root and the explicit `DirectoryLayout::kStriped` option use every shard.
+* Each participating shard shares its existing append log across directories. Creating a directory does not reserve a set of private Blobs. Set the width for the expected peak live bytes, headroom for cleaning and concurrent workload. Index pages split locally as they grow. The set of owners stays fixed. There is no automatic migration.
+* Start one `neofs_metaserver` process per physical shard. Run the processes on separate hosts or colocate them as needed. An unserved shard remains unavailable. To use every owner for one hot directory, select full width. Uniform name hashing only balances the number of distinct names in expectation. A large file or repeatedly accessed key still has one owner. Several narrow directories can overlap.
+
+The low 16 bits of a non-root inode identify its home shard. The next 47 bits hold a monotonic local sequence. The high bit marks a permanent striped directory. [Placement](src/index/placement.h) encodes the immutable width in the sequence of a striped inode. With S ≥ 2 owners, width is `2 + (sequence - 1) % (S - 1)`. Allocation can skip up to S − 2 sequence numbers per striped directory. Files and local directories still use the next sequence. The format fixes S for the lifetime of this filesystem.
+
+A partial width selects a [contiguous run of shard IDs](src/components/shard_range.h) starting at a hash of the inode and wrapping at S. Full width starts at shard zero. The direct owner for a component is `owners[DirectoryHash(name) % owners.size()]`. The SDK computes the same order for point operations, batch grouping, and enumeration. With an open directory handle, `GetDirectoryShards` and `ShardFor` compute placement locally without checking existence. A path argument first resolves the directory through its owners.
+
+A participating owner checks the home shard on a miss in its [positive directory cache](src/index/parents.h). The home shard can be outside the stripe set. This separate 1 MiB cache is seeded during recovery from validated ranges belonging to permanent remote directories, without additional Blob reads. After eviction a new request needs the home shard to confirm the ID again. An already verified request retains its source and destination through queueing.
+
+`ListFiles` walks only the selected shards, in stripe order. `ListShard` rejects a nonmember and supports one independent scan per participating shard. Cursor checks bind the mode, namespace, shard count, directory, current shard and exclusive last name. Within a shard the order is reversed hash bits followed by the original bytes to break ties. Page splits preserve the position of stable names. Insertions and deletions may or may not appear during an ongoing walk. A rename can be observed under either or both names across requests. There is no snapshot or global lexical sort.
+
+### File ranges and handles
+
+`OpenFile` defaults to read/write access to an existing file. Pass the same `OpenOptions` to either the path overload or the directory-and-name overload. For example, create a file only if its name is free, write a record and read it back using the shared position.
+
+```cpp
+neofs::Status WriteRecord(neofs::Sdk& sdk, std::string_view path, std::string& bytes) {
+  neofs::FileHandle file;
+  auto s = sdk.OpenFile(path, file, {.create = true, .exclusive = true});
+  if (!s.ok()) return s;
+  s = sdk.Write(file, "record");
+  uint64_t position;
+  if (s.ok()) s = sdk.Seek(file, 0, neofs::SeekWhence::kSet, position);
+  if (s.ok()) s = sdk.Read(file, 64, bytes);
+  auto closed = sdk.CloseFile(file);
+  return s.ok() ? closed : s;
+}
+```
+
+| Option | Behavior |
+| --- | --- |
+| `access` | `FileAccess::kReadWrite` by default. `kReadOnly` rejects writes and truncation. `kWriteOnly` rejects reads, including `PReadAsync`. These constraints apply to this open only. |
+| `create` | Create an empty file if absent. An existing regular file keeps its contents unless `truncate` is set. |
+| `exclusive` | Requires `create`. An existing name returns `ALREADY_EXISTS` even if `truncate` is also set. |
+| `truncate` | Requires write access. Reduce an existing file to zero bytes in the same metadata commit as the new lease. |
+| `append` | Requires write access. Every nonempty `Write` starts at the EOF assigned by the inode owner. `PWrite` still honors the supplied offset. |
+
+For a file created through a directory handle, one owner RPC commits the name, inode and lease together. When a previously moved file has a remote inode, the name owner checks exclusivity before redirecting the open to the inode owner. Opening does not issue a preliminary `Stat`. Use a fresh output handle for each open. Close the old handle before reusing it. A failed open leaves the supplied handle unchanged.
+
+Ordinary C++ copies of a `FileHandle` close together. To close independently, pass an unused handle to `Dup(original, duplicate)`. Both descriptors share one lease, position and append flag. Only the last close sends a release to the owner. An abandoned last descriptor leaves the lease to expire. `GetFileFlags` reports the access mode and current append flag. `SetAppend` changes the flag on a writable open. These local operations neither validate nor extend the remote lease.
+
+Each open starts at offset zero. The [SDK](src/client/open_file.h) serializes sequential operations across all copies and duplicates of that open. `Read` advances by the returned length, including a short read at EOF. `Write` advances to the end of the bytes written. Both transfer up to `kMaxRangeBytes` (256 KiB) per call. Empty writes, failed operations, positioned IO, explicit `Append` and `Truncate` leave the position unchanged. `Tell`, `SeekWhence::kSet` and `kCurrent` use only local state and do not check remote lease expiry. `kEnd` fetches the current size via `FStat`. A negative result or signed 64-bit overflow returns `INVALID_ARGUMENT`. Seeking past EOF does not change the file size.
+
+`SeekWhence::kData` and `kHole` use an absolute nonnegative starting offset. The owner checks the lease and searches the [extent index](src/index/extent_index.cc) in one request. Allocated zero bytes count as data. Unmapped gaps count as holes. A search starting before EOF can return EOF as the final hole. Starting at or beyond EOF, or finding no later data, returns `NOT_FOUND` without changing the position. A hole search can cross many contiguous extents but never reads file payloads.
+
+`FStat` checks the token directly on the inode owner. It returns an empty name since another client can change or remove the directory entry. `FSync` and `FDataSync` wait for any sequential IO on the same open and use this owner check as a barrier. The SDK has no dirty write buffer. Successful writes already wait for publication of the relevant Data and Meta Blobs. Both sync calls have the same guarantee, with no extra storage flush. Finish concurrent positioned writes before requesting the barrier. A barrier cannot resolve a previous `OUTCOME_UNKNOWN`. Reconcile the contents and position before retrying an ambiguous write.
+
+`PRead`, `PWrite`, `Append` and `Truncate` address regular files by path, by directory and name, or by a leased `FileHandle`. The maximum logical size is `INT64_MAX`. Each range request transfers at most 256 KiB. Reads return the available prefix and an empty string at or beyond EOF. Gaps and re-extended truncated regions read as zero. Concurrent appends reserve their offsets in the inode owner's FIFO. The successful result contains the starting offset. A timed-out append may have committed. Inspect the file before retrying.
+
+`ReadV` and `WriteV` share the sequential cursor. `PReadV` and `PWriteV` take an explicit offset. Pass an array or span of `iovec` descriptors. Empty regions are valid. A short read fills only the returned prefix. Each write concatenates the regions for one owner mutation, including when appending.
+
+For scattered writes within one file, pass a span of `WriteRange` entries. Each entry borrows its data through return. The following call overwrites two regions in a single commit.
+
+```cpp
+neofs::Status Patch(neofs::Sdk& sdk, const neofs::FileHandle& file) {
+  const neofs::WriteRange edits[] = {{8192, "tail"}, {0, "header"}};
+  return sdk.MultiPWrite(file, edits);
+}
+```
+
+All entries must be nonempty. Later entries take precedence on overlap. The owner checks the handle once and publishes the entire edit together. An `OUTCOME_UNKNOWN` applies to the whole call. Check contents before retry. Positioned writes leave the cursor unchanged, even on an append handle.
+
+`CopyFileRange` reads and writes through the SDK in chunks of up to 256 KiB, stopping at EOF. Neither cursor moves. It rejects overlapping ranges on the same inode and append destinations. Chunks commit independently. On error, `copied` counts only acknowledged bytes. Concurrent source edits can affect later chunks.
+
+Use a handle to keep access across a rename, replacement or unlink. For example, this function retains access to an unlinked file and releases it after the read.
+
+```cpp
+neofs::Status ReadAfterUnlink(neofs::Sdk& sdk, neofs::DirectoryHandle parent,
+                              std::string_view name, std::string& data) {
+  neofs::FileHandle file;
+  auto s = sdk.OpenFile(parent, name, file);
+  if (!s.ok()) return s;
+  s = sdk.Unlink(parent, name);
+  if (s.ok()) s = sdk.PRead(file, 0, neofs::kMaxRangeBytes, data);
+  auto closed = sdk.CloseFile(file);
+  return s.ok() ? closed : s;
+}
+```
+
+The [open-file table](src/index/handles.cc) persists a token and deadline per open. Long-running users must call `RenewFile` before the 60 s deadline, for example every 20 s. An IO does not renew a handle. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. No hard links or persistent client reconnection protocol are provided.
+
+### Moving a directory or file
+
+`Rename` changes a name or moves it to a new parent. When both parents are paths, the SDK resolves their shared prefix once per call, including for `RenameMany`. The inode, its home, the width of a directory and the addresses of file data stay fixed. Children are keyed by their parent inode. An ordinary file move touches no child entries and rewrites no source Extents. Replacing a different existing file may release that victim's mappings. A striped directory can be moved but cannot be removed or replaced as the victim. Its permanent identity keeps positive anchor caches valid.
+
+For a local batch of regular files with `kNoReplace`, the [owner](src/index/rename.cc) gathers both directories' index pages together. It copies each distinct leaf once, applies the name changes in order and stages the combined changes once. Missing files and existing destinations keep their individual errors. If a directory needs a new parent or the combined changes exceed capacity, the owner discards the private edit before processing pairs individually. This preserves directory cycle checks and lets individual moves that fit succeed.
+
+A local file move uses one journal edit. A parent change for a directory in a multi-owner filesystem always goes through the [coordinator on shard zero](src/server/transaction.cc), including cases where both names share an owner. This serializes ancestry checks. Cross-owner moves, replacement of foreign victims and unlink of a foreign file follow the same protocol. Here the coordinator is a NeoFS owner. KyteStore CO only supplies peer routes.
+
+```text
+SDK             NM shard 0                 participating NMs
+ |-- move --------->|--- inspect names ---------->|
+ |                  | persist intent              |
+ |                  |--- prepare ---------------->| check names, capacity, parents
+ |                  |<-- durable locks -----------|
+ |                  | check ancestry              |
+ |                  | persist commit decision     |
+ |                  |--- apply ------------------>| edits + applied marker
+ |                  |<-- all acknowledged --------|
+ |                  |--- release ---------------->| persist high-water mark
+ |<-- result -------| clear decision              |
+```
+
+A [participant](src/index/participant.cc) blocks ordinary requests on the entire shard with `BUSY` during preparation. A coordinator restart aborts an undecided intent or replays a committed decision. An old prepare cannot overtake a recorded release. Until the necessary owners recover, affected requests can remain unavailable. The protocol favors simple recovery over concurrent move throughput. No transaction covers multiple rename pairs or a multi-RPC directory walk.
+
+The directory's home shard keeps its [parent inode](src/index/parents.h) in memory. After staging an Apply, the home updates that one link if the parent changed. The home of a replaced empty directory removes its link. A same-parent rename can still move a name off its home shard, so the journal records the parent explicitly when needed. [Recovery](src/storage/journal.cc) reconstructs links from local names and these explicit records, then verifies that each local parent exists. A live move checks the affected links and the destination ancestry without scanning unrelated directories.
+
+### Batches
+
+`StatMany` and `PRead` accept up to 4,096 names under one parent. The directory argument can be an absolute path or a handle. `StatMany` defaults to `ReadOrder::kDirectoryHash` for page reuse across large random windows. Pass `ReadOrder::kInput` to retain the original request packing. `PRead` defaults to input order and can use hash order for files from the same `IngestFiles` window.
+
+```cpp
+std::vector<neofs::StatResult> entries;
+auto status = sdk.StatMany("/train", names, entries);
+```
+
+The SDK resolves a path once per batch and validates the complete input before dispatching its items. The [batch planner](src/components/batch_plan.h) partitions distinct names by owner, sorts only the positions of groups spanning multiple requests when requested, and schedules one slice per owner before the next slice for any owner. Results and per-item errors keep their original positions. Repeated names share a lookup and receive independent copies. Separate requests may observe different commits.
+
+A moved file may keep its attributes on a different shard. After the name requests finish, [the SDK](src/client/lookup.h) groups all such files by inode owner across the entire `StatMany`, whole-file `PRead` or `MultiPRead` window. Three directory shards pointing to one other inode owner can therefore require just four requests. Each owner receives bounded requests in parallel. A failed frame marks its own items as failed. Check individual statuses even if another frame failed. A point `Stat` and a `StatMany` batch both decode inline bytes in place on the NM and read no external file contents.
+
+Set `Options::max_lookups_per_rpc` before `Sdk::Open` to limit metadata lookups per owner to 1–256 names or inode IDs. At 128 MiB the default is 256. Try 64 or 128 if point lookup latency rises under concurrent batch traffic. A lookup larger than 128 items runs alone in the owner queue.
+
+Set `Options::max_reads_per_rpc` before `Sdk::Open` to send 1–256 whole files or ranges per owner request. With a 128 MiB SDK budget, the default of 128 bounds each whole-file reply to 512 KiB of file contents plus framing. A range request also has a separate 1 MiB limit on the sum of requested lengths. Try 256 for larger batches spanning several imports. A window of 256 consecutive 4 KiB files also contains record headers, so it can require two physical reads under the 1 MiB gather limit. For mixed workloads compare point latency as well as throughput. Upgrade owners first or set both SDK limits to 64 while older owners are serving.
+
+When names are available together, pass them to `PRead` in one window. Concurrent `ReadFile` and positioned `PRead` calls on one SDK can also share requests automatically. Reuse an `OpenDir` handle across threads to avoid repeated path walks. The [owner queue](src/server/group.h) can combine up to 16 adjacent requests from either interface for the same parent, even across clients. It never waits for more reads and stops at a mutation, a different parent or an incompatible operation. Each caller receives a separate reply. Set `--read-group-items=1` to disable grouping across whole-file requests. The physical gather stays bounded by `--read-window`.
+
+`CreateFiles`, `WriteFiles` and `UnlinkMany` accept up to 64 items and execute in input order on each owner. Two exclusive creates of one name can return success followed by `ALREADY_EXISTS`. A conflicting item leaves independent successes intact.
+
+The [worker pool](src/components/fanout.cc) grows lazily and borrows only idle helpers. Every caller participates and joins all its tasks. With `Options::batch_parallelism = 0` the SDK automatically chooses up to eight lanes based on available CPUs and the memory budget. Use 1 for serial dispatch or request up to 16, subject to the same budgets. The Peer pool covers all admitted callers plus shared helpers. The periodic route refresh interval is approximately 1.5 seconds. The local snapshot expires after three seconds and misses can request an earlier refresh.
+
+`PRead` returns the inode, name, size and contents for each successful file. A directory yields an individual `INVALID_ARGUMENT`. One wire response holds at most 256 × 4096 data bytes plus headers. A complete 4,096-file result can hold 16 MiB of data plus names and object storage. Both lookup and read batches deduplicate directory ranges. The owner then gathers missing file contents by Blob and physical offset. Mutations use one private copy per touched page, apply input items in order and split the changed ranges once. If a single RPC fails admission for lack of space, that request has changed no page or inode counter. Other requests in the same SDK call can still succeed. A whole-file read larger than 4 KiB returns an individual `REQUEST_TOO_LARGE`.
+
+The [rename planner](src/client/rename.h) validates all names and both parents before sending any request. A `RenameMany` call accepts up to `kMaxRenameBatch` pairs (65,536). The SDK reserves 1 MiB plus 384 bytes per pair, or 25 MiB at the limit. The caller owns the input strings and the returned results. Requests to one owner carry up to 64 pairs.
+
+* When each pair stays on its owner, different owners can run in parallel. Each owner processes its pairs in input order, including dependencies that span requests.
+* When any pair crosses owners, the SDK walks the input in order. With `kNoReplace`, it combines consecutive local pairs on the same owner, including moves between two directories. Each cross-owner pair runs separately through shard zero. In a mixed call, `kReplace` still submits one pair at a time.
+* After resolving the two parents the SDK can group moves by name. It needs no file type lookup. When changing parents, a name reused within a group starts a new request so that a directory redirect can finish before a dependent move. For 64 independent files, one cross-owner move followed by 63 moves local to one owner takes two SDK requests without retries. A cross-owner move between two such runs takes three.
+* The SDK only redirects a local operation to shard zero after an explicit placement rejection. There is no transaction across pairs. Always inspect both the call status and the per-pair results. A failed request can leave earlier and later requests committed. Reconcile uncertain outcomes before retrying any pair.
+
+A batch has independent outcomes across shards. A transport failure can leave successful writes on other shards. Invalid arguments leave the output unchanged. For accepted input the returned vector identifies which operations need reconciliation. Check `OUTCOME_UNKNOWN` through lookup and content checks before retrying. A conflicting later writer can make reconciliation ambiguous. The protocol has no exactly-once replay.
+
+### Reading multiple ranges
+
+Use `MultiPRead` for shuffled training samples and sequential windows. Each result has its own status, inode, full file size and binary data. At EOF a successful read can be short or empty. Directories return `INVALID_ARGUMENT` and missing files return `NOT_FOUND`. Check the call status and the individual results.
+
+```cpp
+std::vector<neofs::BatchResult> spans;
+auto status = sdk.MultiPRead(parent, {{"part-00", 128, 4096}, {"part-01", 0, 8192},
+                                     {"part-00", 128, 4096}}, spans);
+```
+
+The [SDK](src/client/ranges.h) combines identical name, offset and length triples. It sends up to `max_reads_per_rpc` ranges and 1 MiB of requested data per RPC. It groups reads of moved files by the original inode owner. A single window may observe different versions across RPCs. Use a leased file handle with `PRead` when a range must follow an opened inode across unlink or replacement.
+
+### Asynchronous data reads
+
+Use the [WEKA native client](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes) as a reference for the POSIX file model. NeoFS exposes a C++ API. Positioned reads use a byte offset and return a short result at EOF. Whole-file windows, multi-file ranges and futures are NeoFS extensions.
+
+```cpp
+// images is a DirectoryHandle returned by OpenDir.
+auto sample = sdk.ReadFileAsync(images, "label");
+auto header = sdk.PReadAsync(images, "part-00", 0, 4096);
+auto files = sdk.PReadAsync(images, {"a", "b"}, neofs::ReadOrder::kDirectoryHash);
+auto slices = sdk.MultiPReadAsync(images, {{"part-00", 4096, 8192}, {"part-01", 0, 4096}});
+
+// Submit independent requests first. Inspect both the call and every item.
+auto label = sample.get();
+auto prefix = header.get();
+auto small = files.get();
+auto parts = slices.get();
+for (const auto& row : parts.rows) {
+  if (row.status.ok()) {
+    // row.data contains the requested bytes. row.entry.size is the full file size.
+  }
+}
+```
+
+Single reads return `std::future<ReadResult>` with `status` and `data`. Batch reads return `std::future<ReadBatchResult>` with `status` and `rows`. An invalid request, an unopened SDK or a full queue can return an already completed error. If dispatch fails, check successful rows before retrying the failed items. Inputs can be released after submission. Destroying the SDK drains admitted work. Results can outlive the SDK. Dropping a future does not cancel the operation.
+
+An isolated synchronous name read runs on its caller. The [SDK read queue](src/client/read_queue.cc) groups overlapping name reads that have the same parent, operation and scheduling key. The queue examines at most four times `max_reads_per_rpc` pending jobs for a group. It skips other scheduling keys while preserving selection order within each key. A group shares a path walk, if needed. A single slice of distinct names can go directly to one owner. Duplicate names and multi-slice requests use the full batch planner. A [batch index](src/components/batch_index.h) stores input positions and compares the original names on collisions. Range deduplication also compares the offset and length. Only pending jobs can join and there is no timer. A new group resolves paths again so it can observe replaced directories.
+
+`PReadAsync(FileHandle, offset, length)` goes directly to the inode owner. Submit multiple reads before waiting on their futures to allow [the queue](src/client/read_queue.cc) to group pending reads for the same shard. A group takes at most `max_reads_per_rpc` items (128 at 128 MiB, maximum 256) and 1 MiB of requested data. It adds no batching timer. Set the limit to 1 to send individual requests. An isolated `PRead(FileHandle, ...)` goes directly to the owner. Concurrent blocking reads up to 4 KiB can share a range request. Larger blocking reads and configurations with a single queue slot or one read per RPC bypass this grouping. The owner decodes the same inode once per group and checks every lease token independently.
+
+The SDK checks the owner's advertised capability in its cached topology. It uses individual asynchronous reads with older owners, including after a route change. Invalid replies fail with `PROTOCOL_ERROR`. Each range carries its own inode and lease token. A closed or expired token fails only its own read, even if another token for the same inode succeeds. Keep the lease valid through completion. Wait for a dependent read before closing its handle or issuing a conflicting write. Requests can finish in any order.
+
+| SDK option | Default | Effect |
+| --- | --- | --- |
+| `async_read_depth` | automatic | 1–4,096 queued and running submissions, including overlapping synchronous point reads. Explicit windows consume one submission each. |
+| `async_read_workers` | 0 | Automatically use up to two lazily started workers. Explicit 1–16 is bounded by batch parallelism, admission slots and queue depth. Workers resolve paths, plan groups and decode responses. |
+
+Concurrent blocking reads by name and eligible handle reads use the asynchronous read queue. Each blocking caller waits on its own stack. For named point reads led by a blocking caller, the worker receives a single reply directly. For queued handle reads and groups led by asynchronous callers, an owner-local group can [suspend](src/components/batch_queue.h) while the Blob SDK receives the reply. The worker can dispatch another group or process a completed response. Queued and suspended reads retain their admission credits. The [read window](src/client/read_rpc.cc) overlaps independent slices of a larger request using native `PeerConnection::CallAsync`. The SDK hands each receive buffer to the decoder by ownership transfer. Responses can arrive in any order. Each submitted batch returns rows in input order, including partial failures. Synchronous single-slice calls, path walks and route retries can still occupy a caller or worker.
+
+The queue also caps estimated input memory at one eighth of the foreground budget. Saturation returns `BUSY`. Drain existing requests before retrying. Consume completed futures promptly because the application owns their results. The ordinary per-operation limits still apply during execution.
+
+On a multi-shard filesystem, the [scheduler](src/components/batch_queue.h) reserves the last available group slot for a different scheduling key when at least two slots are available. A directory handle or a name under the root lets the SDK compute the target shard locally. Unresolved paths and explicit windows spanning several shards share a separate key. An operation can still wait on a failed inode owner after a redirect. A single worker waiting on a path walk or a multi-owner batch can delay other jobs. Use handles and independent requests for unrelated shards when progress during an outage matters.
+
+Inspect `GetClientStats().grouped_reads`, `read_groups` and `queue_rejected` to distinguish SDK aggregation from owner-side grouping. `peer_rpcs` counts actual calls, including path walks, redirects and retries. `async_peer_rpcs` counts the subset admitted by the asynchronous Peer client.
+
+### Ingesting files
+
+Both `IngestFiles` overloads exclusively create files under one existing parent. A window accepts 1–4,096 distinct names. Multiple callers can share one SDK. A striped parent spreads work across owners. The SDK computes placement locally and sends each owner its own requests without a preliminary lookup for each file.
+
+#### From local files
+
+```cpp
+std::vector<std::string> paths{"/data/train/part-00", "/data/train/part-01"};
+std::vector<neofs::BatchResult> results;
+neofs::IngestOptions options;
+options.rpc_buffer_bytes = 4u << 20;
+options.max_files_per_rpc = 256;
+auto status = sdk.IngestFiles(parent, paths, results, options);
+for (size_t i = 0; i < results.size(); ++i) {
+  const auto& r = results[i];
+  if (r.status.ok()) {
+    std::printf("%s inode=%llu\n", r.entry.name.c_str(), static_cast<unsigned long long>(r.entry.inode));
+  } else {
+    std::fprintf(stderr, "%s status=%d\n", paths[i].c_str(), r.status.code);
+  }
+}
+if (!status.ok()) std::fprintf(stderr, "ingest status=%d\n", status.code);
+```
+
+The [local reader](src/client/local_file.cc) takes the basename of each regular file. Paths can be relative or absolute. A missing file, directory, final symlink, invalid name or duplicate basename rejects the window before dispatch. Keep paths and contents stable until return. The reader checks identity, size and change times around reads, including the identity of empty files. It holds at most one descriptor per active thread. A detected change, open error or short read during dispatch fails that item. These checks cannot provide a snapshot of a concurrently changing local filesystem.
+
+#### From callbacks
+
+```cpp
+std::vector<neofs::FileSource> sources{
+    {"part-02", 8ull << 20,
+     [](uint64_t offset, uint32_t count, std::string& out) -> neofs::Status {
+       out.assign(count, static_cast<char>(offset >> 18));
+       return {};
+     }},
+    {"empty", 0, {}}};
+std::vector<neofs::BatchResult> completed;
+auto status = sdk.IngestFiles(parent, sources, completed);
+```
+
+Each source declares a name and exact byte count. A nonempty source needs a reader. The [sender](src/client/source.h) asks for at most 256 KiB per callback, in increasing offset order within each file. Different files can run concurrently. Fill the supplied reusable string with exactly the requested bytes and keep the source stable until return. An exception or wrong length yields `IO_ERROR` for that file. An explicit callback error reaches the corresponding result. Empty files require no callback.
+
+#### Selecting batch sizes
+
+The two per-file limits are independent. Both include the boundary and take byte counts. The CLI accepts either the hyphenated flags below or `--rpc_merge_filesize_upper_limit` and `--inlined_filesize_upper_limit`. This naming change keeps the v4 superblock layout. Existing filesystems retain their RPC merge limit. Set the inline limit at owner startup.
+
+A 4 KiB file fits a merged request and uses one Data Blob record at the default limits. With a 128 MiB SDK budget, the 256-file limit caps one such request at 1 MiB of file contents, even with a 4 MiB payload budget. A file of exactly 1 KiB fits in its inode. The directory entry holds the inode ID in either case.
+
+| Control | Default | Effect |
+| --- | --- | --- |
+| `mkfs --rpc-merge-filesize-upper-limit` | 256 KiB | Inclusive, persistent threshold. The SDK reads `FilesystemInfo::rpc_merge_filesize_upper_limit` at open. At 128 MiB, up to 16 files of this size fit in the default payload. |
+| `IngestOptions::rpc_buffer_bytes` | automatic | Per-call payload budget from 256 KiB through 4 MiB. Framing and names are extra. The SDK allocates for actual contents. |
+| `IngestOptions::max_files_per_rpc` | automatic | Per-call limit from 1 through 256. Bounds editing work even for tiny or empty files. |
+| `Options::batch_parallelism` | Automatic | Up to eight participating threads by default, bounded by CPU and memory. Set 1–16 to tune a shared SDK. |
+| NM `--inlined-filesize-upper-limit` | 1 KiB | Controls inode placement independently of request packing. Set 0–1024. |
+| NM `--commit-items` and `--commit-bytes` | 512 and 4 MiB | Combine queued create batches for the same directory on one owner. A single request can exceed a lower target. |
+
+For throughput, start with 1,024–4,096 file names per call. For example, 1,024 files of 4 KiB on one owner fit in four full requests. Each additional owner can have a partial final request. Reduce the byte budget if callers compete for memory or other clients need shorter queue waits. A lower file-count limit helps bound work for cold, scattered directory edits. Measure `create_rpcs`, data and metadata Syncs and latency with the [benchmark](bench/README.md).
+
+The [planner](src/client/batch.h) rejects duplicates before dispatch and sorts each owner's inputs by directory hash and full name. It separates large files before packing small files so a large input cannot fragment a run of small ones. The client builds one outgoing frame directly and removes a failed item before sending. The owner borrows file bytes from the Peer frame until staging copies the live data. It checks each name and stages the directory, inode and data addresses together. Inline files need no Data Blob append. Non-inline files share a packed Data Blob append when the active segment has room. The owner syncs data before publishing metadata. The 4 KiB whole-file limit still applies to `CreateFiles`, the complete-file overload of `PRead` and `WriteFiles`.
+
+Files above the smaller of the RPC merge file size limit and the call's byte budget use individual uploads. The SDK gathers up to 16 consecutive 256 KiB callback reads into one frame. The limit is the request budget rounded down to a multiple of 256 KiB, up to 4 MiB. Only the final frame may have a shorter last range. Test segments below 1 MiB use 256 KiB frames. Segments below 4 MiB and owners without the large upload capability otherwise cap frames at 1 MiB. The SDK checks the cached owner again before sending a large frame. If ownership changes to an older server while a frame is being filled, an oversized frame returns `UNSUPPORTED` before dispatch.
+
+A single upload waits for the acknowledgement of each frame before starting the next one. Other files may progress concurrently. Larger frames reduce the number of places where another file can interrupt a continuous write. Use a lower `rpc_buffer_bytes` to bound per-worker memory, reduce time between acknowledgements or allow other writers more frequent turns.
+
+For multi-frame uploads the [owner](src/index/ingest.cc) binds a hidden inode to the parent, name and declared size. Each acknowledged nonfinal prefix extends its lease by 60 seconds. The final edit checks name availability again before publishing the complete file. A competing create can win. The original live SDK can continue after owner recovery if the acknowledged prefix and binding survive. A lost producer cannot resume by name. An expired upload is reclaimed by inode even after name reuse.
+
+#### Recovering an interrupted ingest
+
+Pass a fresh result vector. Validation and local admission failures leave it unchanged. The SDK waits for all dispatched slices and reports the first failed slice in plan order. A successful call can still have rejected files. No other slice rolls back. A gap can occur anywhere in the original input.
+
+| Observation | Action |
+| --- | --- |
+| Fresh result vector is still empty | No dispatch. Fix the input or reduce concurrency on local `BUSY`. |
+| Item is `OK` | Keep its inode and skip it when resuming. |
+| Item is `OUTCOME_UNKNOWN` or the client exited before saving results | Check the original parent and verify contents with `PRead` or `MultiPRead` for larger files. An interrupted Sync can leave all or none of a request's successful creates visible. |
+| Item is `ALREADY_EXISTS` | Verify the existing file against the expected contents and identity. Report conflicts. |
+| Confirmed missing file | Resubmit only the missing files after the owner recovers. A failed read or an unavailable parent cannot confirm absence. |
+
+Keep the input manifest outside the SDK for crash recovery. The SDK has no durable job cursor or exactly-once operation ID. Coordinate with other writers before reconciling a mutable directory. For atomic publication on one shard, ingest under a private ordinary directory, verify the results, then rename that directory to its final unused name. Readers should open only the published name.
+
+### Removing many files
+
+For a known set of independent files, group names by parent and `ShardFor`. Within each group, sort by `DirectoryHash(name)` and then by the original name **before** dividing the work into batches of at most 64 for `UnlinkMany`. Nearby names can share one directory page rewrite. Sorting an already formed batch cannot reduce the number of pages it touches. Keep the original positions to map results back to the caller.
+
+When clearing a directory with no concurrent changes, use the order returned by `ListFiles` or `ListShard` directly. Request up to 512 entries, save the continuation, and delete the regular files in groups of 64. Check each result before advancing. The listing is not a snapshot. A concurrent rename or replacement can change which file a name refers to. Coordinate with writers before using this procedure to empty a directory.
+
+## Storage and publication
+
+One [filesystem instance](src/index/filesystem.cc) per NM owns the shard's FIFO, page index, metadata journal and data log. Multiple directories use the same shard logs. No directory reserves a private set of Blobs. The formatted shard count and directory widths are fixed. Only the index pages split as entries arrive.
+
+| Index | Ordered key | Contents |
+| --- | --- | --- |
+| Directory | parent inode, reversed name hash, complete name | Stable child inode and directory flag. Full-name comparison resolves hash collisions. Order is independent of locale. |
+| Inode | home inode ID | Logical size, unlink state and either inline bytes or the first extent if block zero is allocated. |
+| Extent | inode ID, first logical 4 KiB block | Data Blob ID, first payload offset and logical byte length. Unmapped bytes read as zero. |
+| Data catalog | Blob ID | Committed end and exact referenced bytes, including record headers. |
+| Parent links | directory inode | Parent when the name lives outside its home shard. |
+| Transactions and open files | role or inode and token | Last decision, participant marker and handle expiration. |
+
+[Tables](src/index/tables.cc) stores these domains on the same ordered page engine. Names use an ODH-style hash order. Numeric keys use big-endian components, keeping an inode's offsets together. The in-memory [page index](src/components/block_map.h) holds boundaries, locations and negative filters. Page splits, journal deltas and checkpoint references apply to all domains. A normal name in the creating shard needs one SDK-to-owner RPC. A moved regular file can add a second RPC to the inode home. Lists and lookups group foreign attributes by inode home up to `Options::max_lookups_per_rpc`. Whole-file reads use `Options::max_reads_per_rpc` on both hops. Range reads keep their 64-item limit.
+
+### File contents and reads
+
+Blob provides the storage CRC for the superblock, metadata and file contents. NeoFS writes no extra CRC fields. It still checks format versions, bounds, identities, references and lengths. A Blob `CRC_FAILED` is an error and cannot be treated as a missing file or a successful GC copy. Changes made before Blob computes its CRC, including a wrong source buffer, require application-level verification when end-to-end integrity matters.
+
+Files up to `--inlined-filesize-upper-limit` at creation live in their inode page. A larger file uses immutable [Data Blob records](src/storage/data.cc). Each record holds up to 4 KiB and has a 24-byte reverse pointer with format magic, inode, logical block and byte length. A partial overwrite reads at most two boundary blocks. A full-block replacement needs no old data read.
+
+The [extent index](src/index/extent_index.cc) stores one [mapping](src/index/extent.h) per contiguous range. The key supplies the first logical block. The value encodes the 16-byte Blob ID, an 8-byte offset to the first payload and a variable-length integer for logical bytes. Every block except the last must be full. The first range lives in the inode if it covers block zero. A contiguous 2 MiB file then needs one mapping for 512 blocks, including when it arrived in separate appends.
+
+On insert the owner checks both neighbors, including adjacent pages. A join requires the same inode and Blob, consecutive logical blocks, a full preceding block and consecutive physical records including their headers. Interleaved writes, holes and Blob rotation can leave separate ranges. An overwrite preserves references to untouched prefixes and suffixes. The owner publishes changed page boundaries, the inode and Blob usage together. Truncation releases the removed ranges synchronously. Its work depends on the number of affected mappings.
+
+For a random read at byte offset `x`, the owner computes `block = x / 4096`. It first checks the inode range. Otherwise it uses the resident page index to select one leaf and finds the greatest start at or below the block for this inode. It verifies coverage, including a short last block, before reading data. For a covered byte the Data Blob offset is
+
+```text
+first_payload_offset + (block - first_block) * (4096 + 24) + (x % 4096)
+```
+
+A read spanning multiple blocks reuses that mapping until the end of the range. Logical byte counts exclude reverse pointers. The Data catalog includes them. The [extent tests](tests/extent_index.cc) cover joins across page boundaries, interleaved files, partial overwrites, sparse reads, GC and restart.
+
+A [range gather](src/index/ranges.cc) shares the same FIFO and handle checks as a single read. The NM combines up to 16 adjacent queued requests of the same kind within 1 MiB of requested bytes. Multiple `MultiPRead` frames can share lookups for up to 256 ranges. Each caller still receives a separate reply. A writer, a different directory or a change of addressing mode ends the group. Each point lookup decodes only selected rows of a compact page. Long scans reuse whole decoded extent leaves. The [reader](src/storage/content.cc) merges adjacent physical ranges, checks the Blob status and returned length and delivers matching slices directly to each result. Reads of at least 64 KiB reuse existing hits without admitting the scanned contents into the cache. A gather can pin multiple Blob readers. The owner retains at most `segments` idle read handles in LRU order between gathers. The SDK retains no physical locations.
+
+### Memory accounting
+
+Page images, delta pins and file data share one cache budget. The [page cache](src/storage/page_cache.h) holds [compact pages](src/index/page_view.h) with one full name and rank every eight entries. The other names share prefixes with that anchor. A point read searches the anchors, compares the full name and decodes one matching record. Inline bytes remain borrowed until the result is copied out. A directory cursor starts at the preceding anchor and stops when the reply fills. A write expands the affected page into a private sorted array.
+
+New clean pages enter probation. Demand reuse promotes a page to the protected queue, bounded to three quarters of the evictable budget. Lists and packing scans do not promote entries. Staged edits take precedence. The owner invalidates cached addresses when the corresponding page changes or its contents move. A page too large for the cache can still serve the current request from its verified read buffer.
+
+The [content cache](src/storage/content_cache.h) borrows spare capacity for immutable file bytes, keyed by Blob, offset and length. It admits verified Data Blob reads. When an equal-length single-block overwrite replaces a resident extent, the owner drops the old entry and caches the new immutable address only after Data Blob Sync. Metadata publication still controls visibility. A rejected edit can cause a cache miss. Cold full-block writes, large sequential writes and GC copies skip this admission path. Equal-size evictions can reuse the buffer and both bookkeeping nodes. A segment switch drops cached file data.
+
+The budget includes the requested allocations for tree and queue nodes, dynamic boundary names, compressed byte buffers, restart arrays and file buffers. Each pinned delta image also has a 512-byte minimum charge. Monitor process RSS separately. The always-resident directory index and parent links, in-flight request and commit buffers, recovery and cleaning scratch, SDK memory and allocator overhead are outside this budget. A tight budget may increase page reads. Check `page_reads`, `page_hits` and `content_ranges` with `GetStats` before reducing it.
+
+### Ordered commits
+
+The FIFO remembers the number of overlapping, consecutive single writes at the last completion, capped at 16. A leader with fewer pending single writes may wait once for that many callers. A reader, explicit batch, ingest frame or maintenance request ends the wait immediately. Arrivals never extend the deadline. No wait is armed at startup or after a solo completion. Set `--commit-wait-us=0` to group only requests already in the queue.
+
+For `Append` and `PWrite`, the [owner](src/index/write_ranges.cc) examines the queued run of full 4 KiB blocks within the existing commit limits. It resolves names, checks leases and assigns append offsets in FIFO order. Each inode gets a [write plan](src/components/write_plan.h) for disjoint ranges. The owner writes these ranges in logical order and prefers the file that can continue the current Data Blob tail. For example, queued writes A0, B0, A1, B1 can land as A0, A1, B0, B1. A subsequent turn can start with B2. Every caller retains its own reply and the owner acknowledges the group only after commit.
+
+This optimization adds no timer or per-file Blob. The owner borrows payloads from the incoming frames until it copies them into the Data Blob buffer. A read, namespace edit, lease operation or partial block ends the group. Repeated positioned writes covering exactly the same aligned range within a commit retain the last payload. Partial overlaps, overlapping appends, inline conversions, redirects and expired handles use individual processing. For aligned replacements the owner reuses the retired extent addresses to identify cached blocks without a second index walk. The new bytes can enter the cache after publication. Cold blocks remain cold. Blob rollover and gaps can still split a logical range.
+
+Already queued `MultiPWrite` calls containing only aligned full blocks can share a publication across files on the same owner. The `--commit-items` and `--commit-bytes` targets apply to the sum of the ranges and their payloads. The owner validates each lease and returns a separate result per request. No new waiting period is introduced. A read ends the write group.
+
+For `IngestFiles`, the owner can commit up to 16 already queued requests together. The [group policy](src/server/group.h) allows two full 256-file create RPCs for one directory to share a commit under the default 512-item and 4 MiB targets. The owner never waits for another ingest RPC to fill a group. Each input retains its own result. For example, if both requests create the same absent name, the second create returns `ALREADY_EXISTS` in FIFO order. A single SDK call can span multiple commits or owners.
+
+```text
+SDK               NM owner                        Data Blob                 Meta Blob
+ |--- batches ------>|                                 |                         |
+ |                   |--- packed Append -------------->|                         |
+ |                   |<-- confirmed offset and length -|                         |
+ |                   |--- SyncBlobMetaAsync ---------->|                         |
+ |                   |    encode index pages or deltas |                         |
+ |                   |<-- confirmed end ---------------|                         |
+ |                   |--- append metadata and commit, SyncBlobMeta ------------->|
+ |                   |<-- confirmed end -----------------------------------------|
+ |<-- item results --|                                                           |
+```
+
+The [write group](src/storage/write_group.h) tracks up to two pending Data Blob publications per owner. At rollover the owner uses `CloseAsync` to publish the last bytes and release the writer while starting the next segment. For an active tail it checks the published EOF from `SyncBlobMetaAsync`. The [journal](src/storage/journal.cc) waits for all data receipts before appending any recoverable metadata, including a replacement checkpoint. Even when encoding fails, the owner drains outstanding callbacks before releasing the writers. Inline files bypass the Data Blob step.
+
+Whole-file overwrites of one inode in the same local write batch retain only the last value. There is no intervening read within that batch. A partial positioned overwrite gathers the old boundary blocks before appending any replacement. A complete block overwrite reads no old file contents. A batch writes at most one payload append per touched Data Blob before committing metadata. An external-data write typically has two publication barriers. A rotation can add a checkpoint and a fenced MS head update. The owner never reports success after a failed barrier. A lost reply can mean `OUTCOME_UNKNOWN`. Reconcile the named operation before retry. An unpublished data suffix may exist until the next successful sweep.
+
+### Segment cleaning and recovery
+
+Both streams use three-replica Blobs under `neofs.shard.<id>.segment.<fence>.<serial>`. Data names end in `.data`. Only an NM with a live ownership lease can publish the shard head. Metadata [checkpointing](src/storage/cleaner.cc) keeps referenced page segments and materializes deltas before retiring old versions. The Data catalog participates in the same checkpoint. After confirmed publication the [Blob backend](src/storage/blob.cc) sweeps unreachable older objects in its own prefix. On an ambiguous publication the owner leaves the old objects in place. A failed unlink is retried by a later sweep.
+
+The [Data cleaner](src/gc/cleaner.cc) tracks exact live record bytes. Overwrites update addresses and accounting together. After the last handle closes, unlink releases files up to 1 MiB immediately. For a larger file the same edit that removes its name or last handle queues a [retired inode](src/index/unlink.cc). Each maintenance turn releases up to 256 logical blocks, splitting a longer extent if necessary. With automatic GC enabled, a sustained unlink backlog gives the Data cleaner one turn after 16 release edits. The next pending turn waits 2 ms on an idle owner or 20 ms after queue contention. A restart resumes from the surviving mappings, independent of reuse of the original name.
+
+* A completely dead Blob needs no payload read. Up to 32 can be removed in one catalog edit. A partial candidate needs at least 25% garbage. Among candidates in a scan window, the owner favors the highest reclaimed bytes per byte of IO. An unchanged idle pass avoids further catalog scans until a new release.
+* A growing, partially live foreground Blob of at least 256 KiB gets three seconds after its last observed growth. New appends can defer it further until rotation. Fully dead Blobs and forced collection bypass this delay. Only one growing Blob per owner is eligible for deferral.
+* The usage row remembers up to 64 disjoint invalidated ranges. At most four of these can be smaller than 64 KiB, limiting the metadata cost of sparse overwrites. Clean segments have no range payload. The owner can skip these record-aligned gaps. Forgotten gaps still go through normal forward-address checks. Each FIFO turn handles at most 128 records with a read window of 527,360 bytes including headers. The scanner retains unused read-ahead and checks the forward address and length against each back pointer before relocation. A Blob read error aborts the move.
+* Within each scan window, the cleaner orders live descriptors by inode and logical block. It can put the previous output's continuation first. The bytes remain in the scan buffer until append. Before changing the index, the owner verifies each original address again. Fully live Blobs stay in place, so fragmentation alone triggers no extra data IO.
+* Relocated records use a separate append stream under the same ownership and publication rules. This can leave one additional partly filled Blob per shard. It keeps stable survivors away from new short-lived files. Adjacent victims can share a checkpoint. Pending retirements flush at the end of a pass, at the 16-victim threshold or when the journal rotates.
+* GC never zeroes records in place. A crash may repeat a scan. Physical space can remain occupied after logical deletion, and this mechanism provides no secure erase guarantee.
+
+The optional [startup audit](src/gc/audit.cc) derives referenced bytes and the furthest used offset from the Inode and Extent pages before publishing a new head. A missing row, invalid address, retired range intersecting a live extent or mismatched live count stops startup. This check reads metadata and does not scrub the entire payload. The Data reader limit and the number of live Data Blobs are independent. Recovery rebuilds the space counters during the existing catalog walk. Each admitted table edit updates them on the owner FIFO. `GetStats` performs no Blob reads and reports `data_live_bytes`, `data_storage_bytes`, `data_segments`, `data_gc_scanned`, `data_gc_bytes` and `data_gc_retired`. `pending_unlinks` counts the remaining large files and `data_gc_pending` counts retired Blobs awaiting a checkpoint. `data_gc_read_bytes` includes read-ahead. `data_gc_skipped` counts bytes jumped over via hints. `data_gc_catalog_scans` counts actual searches. Meta counters retain their original units. These are logical stored bytes per copy. A successful retirement records loss of reachability, independent of the timing of physical reclamation by CS.
+
+A process crash after Sync and a complete cluster power loss have different durability requirements. NeoFS inherits KyteStore's `SyncBlobMeta` and device-cache guarantees. The tests cover process and service failures on local disks. They cannot establish a power-loss durability guarantee.
+
+## Validation
+
+### Standalone components
+
+Start a reusable data structure in [src/components](src/components) with standard C++ types and an independent reference test. Keep the filesystem codec, placement and durability decisions in [src/index](src/index) and [src/storage](src/storage). Integrate a candidate after checking its allocation and lookup costs, then repeat the storage and recovery tests. Run the component checks and optional microbenchmarks from the repository root with a C++20 compiler. The default is Clang 16 with libc++. Set `CXX` to select another compiler.
+
+```sh
+plugin/neofs/tests/components.sh --bench
+```
+
+Omit `--bench` for checks alone. This command needs no Blob SDK, database or running services. The benchmark compares restart intervals, private edits with and without a memory arena, and predecessor searches over sorted blocks. The [cluster benchmark](bench/README.md) measures end-to-end requests.
+
+### Filesystem tests and IO counts
+
+Run the [public SDK workload](bench/README.md#every-public-sdk-method) to measure each method, including positioned IO through leased file handles, both listing modes, cross-shard moves, and small buffered and callback imports. The second command in that guide records MS and CS request counts with the owner cache disabled.
+
+The [filesystem tests](tests/filesystem.cc) cover sparse writes, truncate and re-extension, two inline thresholds, handle expiry, Blob checksum failures, relocation and an inconsistent catalog. The [IO model](tests/io_model.cc) verifies exact barrier counts with an in-memory backend. Run `plugin/neofs/build/neofs_io_model --full` for 4,096 files per configuration. The output measures owner CPU and local test backend work. It excludes transport, device and replication costs.
+
+For 4,096 independent 2 KiB files in a 128 MiB segment, one file per commit requires 4,096 Data Appends and 4,096 Meta Syncs. With groups of 128, both counts become 32. For 1 KiB files at the default inline threshold, grouping by 128 uses 32 Meta Syncs and zero Data Appends. The [raw index fixture](tests/raw_index.cc) exercises the lower-level journal with out-of-page values in test binaries only.
+
+### Plugin and cluster tests
+
+After the plugin build, use a matching KyteStore test tree with PostgreSQL, Photon and SPDK. The scripts create a private database and four disposable AIO disk images. The example uses the standard build directory name.
+
+```sh
+plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --installed --limited
+plugin/neofs/test-chaos.sh build-release-libcxx-ut --report /tmp/neofs-chaos.jsonl
+plugin/neofs/tests/sanitize.sh
+plugin/neofs/tests/sanitize.sh --thread
+```
+
+The [SDK tests](tests/sdk.cc) cover path validation and partial failures during attribute resolution. The [four-owner test](tests/sdk_cluster.cc) checks RPC counts, directory reuse, cross-SDK renames, competing exclusive opens, concurrent append positions and handle access after unlink using the public interface. The [internal ingest tests](tests/probe.cc) race two clients on 4,096 distinct names, check the winning values, fill only missing files after an owner outage and verify a renamed directory across owner restarts. The [storage tests](tests/storage.cc) check Blob error propagation, torn appends, missing dependencies, failed head switches and scattered overwrites across restarts. The integration test checks concurrent clients, forced rotation, forced shutdown, stale-owner fencing, duplicate owners, striped listing, partial batch results and installed package consumption. It also moves files between directories with a destination owner offline, checks both directories after restart and retries only the confirmed missing move. The [service tests](tests/service.cc) exercise the FIFO with the real wire codec and a controllable storage backend. They cover failed commits, lost replies, stale prefixes, concurrent remote checks and repeated same-name races. The sanitizer script uses GCC with AddressSanitizer and UndefinedBehaviorSanitizer on the service, components, storage and model tests. It requires the installed SDK headers. The separate `--thread` mode runs the component and service tests under ThreadSanitizer.
+
+The [layout tests](tests/layout.cc) run format validation, truncation, failed Sync, lost Sync response, full-segment and mixed-size move cases in the standard suite. Run the optional 320,000-entry check after building the plugin
+
+```sh
+plugin/neofs/build/neofs_layout_ut --scale
+```
+
+The optional scale test checks the raw page index with page caching disabled. The [cluster probe](tests/probe.cc) separately exercises real SDKs, three replicas, sparse IO, cross-shard directory moves and two clients reading a moved file. It validates a three-way directory on four shards before and after an unrelated owner goes offline, then after replay.
+
+### Regression tests for observed failures
+
+The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around the C ABI in the test binary. They execute the production Blob adapter and verify actual call counts, offsets, lease identity and error propagation. The service tests use a separate in-memory backend to control which bytes and head changes survive a failure. Neither mechanism changes the installed SDK or server.
+
+| Failure | Repeatable tests | Required result |
+| --- | --- | --- |
+| Independent closes race after `Dup` | [`Descriptors`](tests/sdk_cluster.cc) | Plain copies close together. The last independent close issues exactly one owner release. |
+| A temporary object creation loses its reply | [`TemporaryNames`](tests/sdk.cc) | Expose the candidate path for reconciliation. Retry only confirmed collisions. |
+| A bookmark crosses a listing page or shard | [`DirectoryBookmarks`](tests/sdk_cluster.cc) | Resume at the saved entry. Reject bookmarks after reopening and across independent streams. |
+| A directory sync encounters an offline shard | [`DirectoryBarriers`](tests/sdk_cluster.cc), [`DirectoryBarrier`](tests/filesystem.cc) | Fail the root barrier. A directory whose inode and entries are on healthy shards remains usable. |
+| Sparse offsets approach the signed limit or a seek reply is malformed | [`SeekHoles`](tests/extent_index.cc), [`SeekContract`](tests/ranges.cc) | Discover allocated data without payload reads. Reject an invalid position before changing the cursor. |
+| Formatter borrows an expired name or loses a reply | `VerifyCatalog`, simultaneous `mkfs` in the cluster test | Match every byte of the fenced name. Never unlink a published or uncertain candidate. |
+| A replacement loses its Sync reply or ends in a torn frame | `FailedMove`, `LocalMoves` | Replay every truncated prefix. Only the complete frame changes both parent entries. Check both inode IDs and contents. |
+| The owner starts while MS is down or discovery is unavailable | `VerifyCatalog`, `cluster.py` with a 5.5 s outage | Retry transient failures within a bounded budget. Return format errors immediately. |
+| The coordinator dies before or after each of its six local durable writes | `CoordinatorBoundaries` | Only the durable commit decision permits moving either name. |
+| Eight callers append during cleaning | `ConcurrentAppends` | All 512 successful ranges agree with their returned offsets on replay. |
+| A directory with a fixed stripe count moves to another name owner | `CrossStripedDirectory` | Preserve its layout, reject descendant cycles and reopen the original children. |
+| A cross-shard participant reply is lost | `InterruptedCrossMove` | Prepare aborts without a decision. A durable commit is reapplied. Replay after release cannot delete or move the same inode twice. |
+| A moved ancestor would produce a cycle | `CrossDirectory`, `PublishDirectory` | Check each link at its home and reject the cycle. |
+| Two full create RPCs share a commit and repeat a name | `SharedIngestCommit` | One data and one metadata publication. Retain the earlier value after restart. |
+| An ingest group forces a multi-part checkpoint | `IngestCheckpoint` | A lost Data Blob receipt prevents even the first checkpoint append. Reopen the previous head. |
+| A group crosses three Data Blobs | `DataBarriers` | Drain accepted work after rejection, append failure or lost publication reply. Never expose an incomplete group after reopening. |
+| Data and metadata Sync fail independently | `DurableUnknownBatch` | Never expose uncommitted data. Resolve an ambiguous metadata Sync from the durable prefix. |
+| Truncation races an interrupted Data GC scan | `Cleaning`, `GcFailure` | Recheck forward addresses after restart and preserve live data. |
+| Sustained name reuse and an open inode through restart | `Churn` | Ten rounds of 256 files. Cross the 32-Blob retirement boundary, retain the old handle until close and verify every retired data ID disappears from the test backend. |
+| Multiple dead Data Blobs | `BatchRetirement` | Retire ten objects with one checkpoint and no data reads. |
+| Wrong live count in a valid metadata page | `AuditBeforeSweep` | Refuse recovery before a new publication when verification is enabled. |
+| A move encounters a full segment | `NoCopy`, `FullHead` | Retain old payload addresses through rotation or refuse before applying the move. |
+| Blob session closes or conflicts during a group | `FailedWriter`, `FailedAppend`, `ClosedBatchWriter` | No retry on an active tail. Preserve the confirmed files and discard uncommitted entries. |
+| One CS drops during append and the new checkpoint hits an unavailable placement | `AppendReceipts`, `LostReplicaDuringCommit`, `BadReceipts` | Bound retries, verify the exact receipt and preserve the previous data. |
+| MS stops before the next renewal | `MetaserverOutageBeforeRenewal`, `PublishedHead`, `test_commit_can_fail_closed_before_renewal` | A failed Stat cannot create an empty directory. Distinguish an early commit failure from an expired lease. |
+| The middle of three ingest requests fails before Append or loses its Sync response | `InterruptedIngest` | Report uncertain items in input order, retain both neighboring commits and reconcile after restart. |
+| A directory replacement loses its commit response or fails before Append | `InterruptedDirectoryMove` | Check both parent names, inode identities, file bytes and cycle checks after restart. |
+| A remote name changes parents or gets replaced | `DirectoryParentModel`, `StaleDirectoryVictim` | Compare current parents with a seeded model and cold replay. Reject a stale victim parent during Prepare. |
+| A directory replacement loses a Prepare, Apply or Release reply | `InterruptedDirectoryReplace` | Check abort or replay on both owners, removal of the victim and preservation of descendants and cycle checks. |
+| A directory link has no local parent record | `RecoverParentLinks` | Reject an orphan on recovery while accepting a parent owned by a different shard. |
+| Raw index moves 8,192 entries with page caching disabled | `LargeDirectoryRename` | Keep the child index and payloads in place. |
+| An owner receives four consecutive renewal `BUSY` replies during ingest | `RenewalBackoff` | A fifth attempt can succeed before the original deadline. Reject late replies and changed fences. |
+| A replacement hits a serialization conflict | `SerializationRetry`, `LeaseAcquisition`, `RenewalBackoff` | Distinguish a backend abort from a held lease and keep the same owner identity. |
+| Sync or head publication loses its reply | `DurableUnknownBatch`, `SyncFailureAndLeaseLoss`, `UncertainPublish` | Never replay the operation. A lost publication requires a new owner to resolve the durable head. |
+| Short, missing or corrupt published log | `RejectRollback`, `ReopenFailure`, `BoundedReopen` | Reject rollback and stop after the recovery limit. |
+| Competing clients or delayed confirmation | `ContendedFile`, `ConcurrentAdmission` | One creator and remover win. Reads see a complete value. A late callback cannot use a detached directory. |
+
+Run all standalone tests again with `ctest --test-dir plugin/neofs/build --output-on-failure`. Add a deterministic failing case here for each new chaos incident before accepting its fix.
+
+### Large-file crash and reclamation tests
+
+```bash
+./test-chaos.sh --stream-rounds 24 --interrupt-ingest --segment-bytes 67108864 --cache-pages 64
+```
+
+This separate [workload](tests/stream_chaos.py) kills a producer after 2 MiB, restarts an owner at an acknowledged boundary, interrupts an in-flight batch, verifies all names and retries only confirmed misses. It continuously checks unaligned single and grouped reads of a stable file during repeated mixed-size imports and deletes. It then waits for the abandoned lease to expire, checks the live record count and drains pending retirements. Both owners restart before a final listing and byte comparison. The space check uses reachable Data Blob bytes per copy. The separate timed matrix below checks faults in the storage services.
+
+### Extended chaos run
+
+Run [test-chaos.sh](test-chaos.sh) from a checkout with the test tree and plugin already built. The default workload runs for 20 minutes plus startup and cold verification. Allow at least 8 GiB for the four disk images plus database and log space. The script uses a private PostgreSQL instance, one CO, one MS, four CS processes, two NeoFS owners and two SDK clients in a separate workload process. The workload creates a nested directory with a fixed width of two and checks its identity after both owners restart. Each owner and the workload process has a two-CPU and 1 GiB address-space limit. The plugin uses three replicas. The test creates its own cluster and destroys it on exit.
+
+The seeded schedule rotates through the following failures. Each injection requires fresh progress on both shards after recovery. During an owner outage, two samples after lease expiry must show no successful reads or writes on the offline shard before replacement. A failure aborts the run. The JSON Lines report must use a new path and finish with a `passed` event.
+
+| Action | Required evidence |
+| --- | --- |
+| `disk` | Stop one CS process, rotate the victim each time and verify both shards can read and write before restarting that CS. |
+| `kill`, `pause` | Kill or suspend a shard owner for 11 seconds. Its peer must keep serving. A suspended owner must exit with an ownership or lease diagnostic after its replacement takes over. |
+| `both` | Kill both owners, wait for their tickets to expire and reopen both shards. |
+| `ms` | Stop MS for 11 seconds. When injecting this fault the fixture starts MS with a 4-second CO heartbeat, so its previous endpoint registration expires within 8 seconds. Other workloads keep the production heartbeat. Require a lease or ownership loss diagnostic from each owner. A busy writer can stop earlier if the same outage causes a logged MS storage error followed by a failed commit. Record that separately as `ms_stop`. A read-only workload always requires fencing. |
+| `restart` | Require a clean exit before restarting one owner. |
+
+The short MS outage tests lease expiry and recovery after the old registration has expired. In production, the default 60-second MS heartbeat can leave a dead endpoint registered for up to 120 seconds. Reusing its address sooner can leave a replacement temporarily unable to register. Check the MS log for `another control service instance holds this endpoint` and verify the new instance in CO before relying on it. An NM that loses its lease stops serving and needs a restart.
+
+Eight workers share two clients. They create, ingest, overwrite, rename, unlink and read files, including batches of up to 16 names on one shard. A concurrent cursor walk checks ordering and the immutable subset across page boundaries. A failed mutation is compared with its exact before and after states without issuing another write. The all-or-none assertion applies to the test's same-shard, single-commit batches with known valid preconditions. Other callers must handle per-item errors and independent shard outcomes.
+
+The runner compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient failures, including expected outages. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
+
+Override the seed, duration, fault cycle or storage options through the script. For example, these shorter runs isolate replica availability and lease expiry. Use `--per-mille 0` for read-only traffic after population and `--interval 0` for a run without fault injection.
+
+```sh
+plugin/neofs/test-chaos.sh build-release-libcxx-ut --seconds 140 --faults disk --cache-pages 0
+plugin/neofs/test-chaos.sh build-release-libcxx-ut --seconds 140 --faults ms,pause --per-mille 0
+```
+
+Process termination and CS restarts do not emulate physical media loss, host power loss or independent network partitions. The seed controls the schedule and operation choices. Completion order depends on scheduling and storage latency.

@@ -16,7 +16,7 @@ KyteStore is a plugin-first, general-purpose distributed BLOB storage system tha
 ## Features
 
 - **Plugin First.** Plugins build on the public Blob C API, directly or through its C++ wrapper. This lets adapters expose database or object-storage APIs while sharing the same Blob I/O path. [SDK plugin design](docs/design/sdk.md#sdk-plugins)
-- **Append-only Blobs.** Append bytes, read one or more ranges by absolute offset, and publish the latest length with `Sync` or `Close`. The C11, C++17 and Java 17 SDKs support synchronous and asynchronous data I/O.
+- **Append-only Blobs.** Append bytes, read one or more ranges by absolute offset, and publish the confirmed length with `SyncBlobMeta` or `Close`. The C11, C++17 and Java 17 SDKs support asynchronous reads, appends, [metadata publication and close](docs/design/sdk.md#asynchronous-publication-and-close).
 - **Replication and erasure coding.** Choose the replica count or Reed–Solomon geometry per Blob. `EC_UAW` protects partial stripes with replicated redo and accepts byte-granular appends. `EC_AW` accepts full stripes. [Protection modes](docs/design/sdk.md#redundancy-at-blob-creation)
 - **Local SSD read cache.** SDK handles can share a bounded, checksum-verified cache for repeated Blob reads. [Configure the Chunk cache](docs/guides/sdk-chunk-cache.md)
 - **Zero-copy I/O.** ChunkFS shares DMA-backed pages with the RPC path for eligible transfers. CRC32C protects RPC payloads and stored pages. [Chunk layout](docs/design/chunk-layout.md)
@@ -24,7 +24,7 @@ KyteStore is a plugin-first, general-purpose distributed BLOB storage system tha
 
 ## Architecture
 
-![Applications access the Blob SDK through C11, C++17 or JNI. The SDK extension points are RocksDB, KV Cache API and FS. Coordinator and MetaServer share a MetaStore. Its backends are labeled PostgreSQL, MySQL and FoundationDB. The SDK sends data directly to one ChunkServer process per disk.](assets/kytestore-architecture.png)
+![Applications access the Blob SDK through C11, C++17 or JNI. The SDK plugins are RocksDB (KV Engine), KiteCache (Remote Cache) and NeoFS (Filesystem). Coordinator and MetaServer share a MetaStore. Its backends are labeled PostgreSQL, MySQL and FoundationDB. The SDK sends data directly to one ChunkServer process per disk.](assets/kytestore-architecture.png)
 
 C applications call the public ABI in `libkytestore_sdk`. The C++17 wrapper and Java 17 JNI binding use the same ABI. [SDK interface](docs/design/sdk.md#blob-interface) · [Java SDK guide](docs/guides/java-sdk.md)
 

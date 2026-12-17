@@ -366,8 +366,3 @@ JNIEXPORT void JNICALL Java_io_kytestore_Native_closeHandle(JNIEnv* env, jclass,
 JNIEXPORT void JNICALL Java_io_kytestore_Native_releaseHandle(JNIEnv*, jclass, jlong handle) {
   kytestore_blob_handle_release(Handle(handle));
 }
-JNIEXPORT jlong JNICALL Java_io_kytestore_Native_sync(JNIEnv* env, jclass, jlong handle) {
-  uint64_t end{};
-  Check(env, kytestore_blob_sync(Handle(handle), &end));
-  return static_cast<jlong>(end);
-}

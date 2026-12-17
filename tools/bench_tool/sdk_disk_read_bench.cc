@@ -81,7 +81,7 @@ static int Mixed(Sdk& sdk, const char* name) {
   BlobAppendResult result;
   Check(writer.Append(std::string_view(expected).substr(0, prefix), result));
   uint64_t synced = 0;
-  Check(writer.Sync(synced));
+  Check(writer.SyncBlobMeta(synced));
   if (synced != prefix) return 1;
 
   class Ack final : public BlobCompletion {

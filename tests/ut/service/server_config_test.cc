@@ -42,6 +42,16 @@ class ConfigTest {
 #endif
     }
     assert(Parse({"0"}, c).ok());
+    assert(!c.rpc.admission.read.mib_per_second && !c.rpc.admission.write.mib_per_second);
+    {
+      ChunkServerConfig limited;
+      assert(Parse({"0", "--read-mib-per-second=1536", "--write-mib-per-second=2048"}, limited).ok());
+      assert(limited.rpc.admission.read.mib_per_second == 1536 && limited.rpc.admission.write.mib_per_second == 2048);
+      assert(ChunkServerConfigLoader::AssignOnline(limited, "read_mib_per_second", "0", true, true).ok());
+      assert(!limited.rpc.admission.read.mib_per_second && limited.rpc.admission.write.mib_per_second == 2048);
+      assert(ChunkServerConfigLoader::AssignOnline(limited, "write_mib_per_second", "-1", true, true).ok());
+      assert(!limited.rpc.admission.write.mib_per_second);
+    }
     assert(c.Maintenance()[MaintenanceTask::ChunkMetaCheckpoint] == 60'000'000);
     assert(c.repair.io_mib_per_second == 128 && c.Maintenance()[MaintenanceTask::RepairScrub] == 10000);
     assert(c.store.stop_writing_capacity_rate == 90);

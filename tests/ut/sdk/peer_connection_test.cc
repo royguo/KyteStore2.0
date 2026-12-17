@@ -7,6 +7,7 @@
 #include "kytestore/cpp/peer.h"
 #include "protocol/control_listener.h"
 #include "protocol/control_socket.h"
+#include "sdk/peer/listener.h"
 #include "ut/common/loopback_socket.h"
 namespace kytestore::tests::peer_connection {
 using namespace std::chrono_literals;
@@ -197,6 +198,11 @@ static void EndpointReuse(Sdk& sdk, PeerOptions o, std::atomic<unsigned>& collis
 
 void Run(uint16_t coordinator, std::function<void()> expire, std::atomic<bool>& fail_list,
          std::atomic<unsigned>& collisions) {
+  // An older sweep timestamp must not evict a connection that just finished an RPC.
+  using blob::peer::Listener;
+  assert(!Listener::IdleExpired(999, 1000, 250));
+  assert(!Listener::IdleExpired(1249, 1000, 250));
+  assert(Listener::IdleExpired(1250, 1000, 250));
   kytestore_peer_bytes_t invalid{};
   assert(kytestore_blob_peer_call(nullptr, 0, {}, &invalid).code == KYTESTORE_CLOSED);
   assert(kytestore_blob_peer_reply_set(nullptr, {}).code == KYTESTORE_INVALID_ARGUMENT);

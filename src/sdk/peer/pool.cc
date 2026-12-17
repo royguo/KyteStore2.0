@@ -49,7 +49,7 @@ std::shared_ptr<Pool::Channel> Pool::Checkout(const Member& m) {
   return c;
 }
 Status Pool::Call(const Member& dest, Message message, std::string_view request, const Deadline& d,
-                  std::string& response) {
+                  kytestore_peer_sink_t response) {
   auto channel = Checkout(dest);
   if (!channel) return {KYTESTORE_BUSY, 0};
   bool keep = false;
@@ -57,43 +57,43 @@ Status Pool::Call(const Member& dest, Message message, std::string_view request,
   try {
     s = Exchange(*channel, message, request, d, response, keep);
   } catch (...) {
-    std::lock_guard lock(mutex_);
-    std::erase(channels_, channel);
+    Release(channel, false);
     throw;
   }
+  Release(channel, keep);
+  return s;
+}
+void Pool::Release(const std::shared_ptr<Channel>& channel, bool keep) {
   std::lock_guard lock(mutex_);
   if (keep) {
     channel->idle_since = SystemUtil::MonotonicMillis();
     channel->busy = false;
   } else
     std::erase(channels_, channel);
-  return s;
 }
-Status Pool::Exchange(Channel& c, Message m, std::string_view data, const Deadline& d, std::string& response,
+Status Pool::Exchange(Channel& c, Message m, std::string_view data, const Deadline& d, kytestore_peer_sink_t response,
                       bool& keep) {
   if (d.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
   if (c.socket.fd < 0) {
     if (auto s = Socket::Connect(c.member, d, c.socket); s.code) return s;
     ++opened_;
   }
-  m.id = sequence_.fetch_add(1);
-  if (!m.id) m.id = sequence_.fetch_add(1);
+  m.id = NextId();
   Wire::Frame header;
   Wire::EncodeRequest(header, m);
   const auto uncertain = [&] {
     return Status{KYTESTORE_OUTCOME_UNKNOWN, d.Expired() ? KYTESTORE_DEADLINE_EXCEEDED : KYTESTORE_UNAVAILABLE};
   };
-  if (!Transfer::Transfer(c.socket.fd, header, true, d)) return uncertain();
-  if (!Transfer::Transfer(c.socket.fd, {const_cast<char*>(data.data()), data.size()}, true, d) ||
-      !Transfer::Transfer(c.socket.fd, header, false, d))
-    return uncertain();
+  if (!Socket::Write(c.socket.fd, header, data, d) || !Socket::Read(c.socket.fd, header, d)) return uncertain();
   uint32_t length = 0;
   Status s{};
   if (!Wire::DecodeResponse(header, m.id, s, length) || length > options_.max_message_bytes)
     return {KYTESTORE_OUTCOME_UNKNOWN, KYTESTORE_PROTOCOL_ERROR};
-  std::string result(length, '\0');
-  if (!Transfer::Transfer(c.socket.fd, result, false, d)) return uncertain();
-  if (!s.code) response = std::move(result);
+  if (length) {
+    char* buffer = response.allocate(response.context, length);
+    if (!buffer) return {KYTESTORE_OUT_OF_MEMORY, 0};
+    if (!Socket::Read(c.socket.fd, {buffer, length}, d)) return uncertain();
+  }
   keep = true;
   return s;
 }

@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
           BlobAppendResult result;
           uint64_t end = 0;
           assert(sdk.OpenBlob(partial, BlobOpenMode::Append, writer).ok());
-          assert(writer.Append(bytes, result).ok() && writer.Sync(end).ok() && end == bytes.size());
+          assert(writer.Append(bytes, result).ok() && writer.SyncBlobMeta(end).ok() && end == bytes.size());
           assert(writer.Close().ok());
         }
         assert(sdk.PublishLeaseHead(o.namespace_id, group, grant, partial).ok());

@@ -127,7 +127,7 @@ static int Run(int argc, char** argv) {
           if (sync_before_close) {
             uint64_t synced_end = 0;
             const auto sync = Clock::now();
-            control("sync", [&] { return handle.Sync(synced_end); });
+            control("sync", [&] { return handle.SyncBlobMeta(synced_end); });
             sample.sync_ms = Ms(Clock::now() - sync);
             if (synced_end != size) throw std::runtime_error("incorrect Sync EOF");
           }

@@ -14,7 +14,8 @@
 #include "sdk/core/blob_handle.h"
 
 struct kytestore_blob_handle {
-  std::shared_ptr<kytestore::blob::BlobHandleState> state;  // Live handle state, cleared after confirmed Close.
+  // The close callback can outlive this wrapper. Keep the state slot independent of its caller-owned address.
+  std::shared_ptr<kytestore::blob::BlobHandleSlot> slot = std::make_shared<kytestore::blob::BlobHandleSlot>();
 };
 
 namespace kytestore::blob {
@@ -548,9 +549,9 @@ kytestore_blob_status_t kytestore_blob_open(kytestore_blob_client_t* client, kyt
     kytestore::memory::InstanceBudget::Lease charge(client->runtime->memory);
     charge.Grow(sizeof(kytestore::blob::BlobHandleState) + sizeof(kytestore::blob::BlobWriterLease) + 4096);
     auto h = std::make_unique<kytestore_blob_handle>();
-    h->state = std::make_shared<kytestore::blob::BlobHandleState>(client->runtime, id, mode == KYTESTORE_BLOB_APPEND,
-                                                                  std::move(charge));
-    auto s = h->state->Open();
+    h->slot->state = std::make_shared<kytestore::blob::BlobHandleState>(
+        client->runtime, id, mode == KYTESTORE_BLOB_APPEND, std::move(charge));
+    auto s = h->slot->state->Open();
     if (s.ok()) *output = h.release();
     // Admission of the local handle is definite. Preserve uncertainty about a
     // remote writer session if its successful reply could not fit locally.
@@ -632,7 +633,7 @@ kytestore_blob_status_t kytestore_blob_append_with_timeout(kytestore_blob_handle
   if (length && !data) return BlobClient::Invalid;
   if (length > KYTESTORE_IO_HARD_LIMIT) return {KYTESTORE_REQUEST_TOO_LARGE, KYTESTORE_OK};
   return BlobClient::Guard([&] {
-    auto state = std::atomic_load(&handle->state);
+    auto state = handle->slot->Load();
     if (!state) return BlobClient::Closed;
     return state->Submit({length ? static_cast<const char*>(data) : "", nullptr, result, nullptr, 0, length},
                          completion, timeout_ms);
@@ -654,7 +655,7 @@ kytestore_blob_status_t kytestore_blob_pread_with_timeout(kytestore_blob_handle_
   if (length > KYTESTORE_IO_HARD_LIMIT) return {KYTESTORE_REQUEST_TOO_LARGE, KYTESTORE_OK};
   if (length > UINT64_MAX - offset) return {KYTESTORE_OFFSET_OVERFLOW, KYTESTORE_OK};
   return BlobClient::Guard([&] {
-    auto state = std::atomic_load(&handle->state);
+    auto state = handle->slot->Load();
     if (!state) return BlobClient::Closed;
     return state->Submit({nullptr, static_cast<char*>(buffer), nullptr, bytes_read, offset, length}, completion,
                          timeout_ms);
@@ -675,31 +676,45 @@ kytestore_blob_status_t kytestore_blob_multipread_with_timeout(kytestore_blob_ha
   if (status.code) return status;
   op.ranges.emplace(ranges, count);
   return BlobClient::Guard([&] {
-    auto state = std::atomic_load(&handle->state);
+    auto state = handle->slot->Load();
     return state ? state->Submit(op, completion, timeout_ms) : BlobClient::Closed;
   });
 }
 
-kytestore_blob_status_t kytestore_blob_sync(kytestore_blob_handle_t* handle, uint64_t* published_end) {
+static kytestore_blob_status_t SyncBlobMeta(kytestore_blob_handle_t* handle, uint64_t* published_end,
+                                            kytestore_blob_completion_t completion) {
   if (!published_end) return BlobClient::Invalid;
   *published_end = 0;
   if (!handle) return BlobClient::Closed;
   return BlobClient::Guard([&] {
-    auto state = std::atomic_load(&handle->state);
+    auto state = handle->slot->Load();
     if (!state) return BlobClient::Closed;
-    kytestore::blob::BlobHandleState::Operation op;
-    op.published_end = published_end;
-    return state->Submit(op, {});
+    return state->Submit({.published_end = published_end}, completion);
   });
 }
+kytestore_blob_status_t kytestore_blob_sync_meta(kytestore_blob_handle_t* handle, uint64_t* published_end) {
+  return SyncBlobMeta(handle, published_end, {});
+}
+kytestore_blob_status_t kytestore_blob_sync_meta_async(kytestore_blob_handle_t* handle, uint64_t* published_end,
+                                                       kytestore_blob_completion_t completion) {
+  if (!completion.done) {
+    if (published_end) *published_end = 0;
+    return BlobClient::Invalid;
+  }
+  return SyncBlobMeta(handle, published_end, completion);
+}
 
-kytestore_blob_status_t kytestore_blob_close(kytestore_blob_handle_t* handle) {
-  if (!handle) return BlobClient::Ok;
+static kytestore_blob_status_t CloseHandle(kytestore_blob_handle_t* handle, kytestore_blob_completion_t completion) {
   return BlobClient::Guard([&] {
-    auto state = std::atomic_load(&handle->state);
-    if (!state) return BlobClient::Ok;
-    const auto status = state->Close();
-    if (status.ok()) std::atomic_store(&handle->state, decltype(state){});
-    return BlobClient::Public(status);
+    auto state = handle ? handle->slot->Load() : nullptr;
+    if (state) return state->Close(handle->slot, completion);
+    if (completion.done) completion.done(completion.context, BlobClient::Ok);
+    return BlobClient::Ok;
   });
+}
+kytestore_blob_status_t kytestore_blob_close(kytestore_blob_handle_t* handle) { return CloseHandle(handle, {}); }
+kytestore_blob_status_t kytestore_blob_close_async(kytestore_blob_handle_t* handle,
+                                                   kytestore_blob_completion_t completion) {
+  if (!completion.done) return BlobClient::Invalid;
+  return CloseHandle(handle, completion);
 }

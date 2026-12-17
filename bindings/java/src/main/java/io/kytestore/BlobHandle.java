@@ -4,6 +4,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /** An ordered read-only or append handle. Submitters may use it concurrently. */
 public final class BlobHandle implements AutoCloseable {
@@ -25,6 +26,8 @@ public final class BlobHandle implements AutoCloseable {
     private final BlobClient owner;
     private long peer;
     private CompletableFuture<Void> lastCompletion;
+    // Observers receive copies. Cancelling a Java future must never skip native release or lose a close failure.
+    private CompletableFuture<Void> closing;
 
     BlobHandle(BlobClient owner, long client, BlobId id, BlobClient.Mode mode) {
         this.owner = owner;
@@ -32,7 +35,7 @@ public final class BlobHandle implements AutoCloseable {
     }
 
     private long openPeer() {
-        if (peer == 0) throw new BlobException(BlobStatus.CLOSED, 0);
+        if (peer == 0 || closing != null) throw new BlobException(BlobStatus.CLOSED, 0);
         return peer;
     }
     private static void checkSize(long size) {
@@ -128,14 +131,60 @@ public final class BlobHandle implements AutoCloseable {
         return io;
     }
 
-    /** Wait for earlier admitted I/O and publish the writer's confirmed absolute EOF. */
-    public synchronized long sync() { return Native.sync(openPeer()); }
+    /** Publish the writer's confirmed absolute EOF to MS after earlier I/O. Keeps the writer open. */
+    public long syncBlobMeta() { return submitSyncBlobMeta().await(); }
+
+    /** Complete with the published EOF. Check every earlier append result separately. */
+    public CompletableFuture<Long> syncBlobMetaAsync() { return submitSyncBlobMeta().future(); }
+
+    private synchronized IoRequest<Long> submitSyncBlobMeta() {
+        long handle = openPeer();
+        var io = new IoRequest<Long>(0, 1, (status, data, result) -> {
+            status.check();
+            return result.getLong(0);
+        });
+        Native.syncBlobMetaAsync(handle, io, io.result);
+        lastCompletion = io.completion();
+        return io;
+    }
+
+    /** Stop accepting I/O and drain admitted requests. Concurrent callers observe the same close attempt. */
+    public synchronized CompletableFuture<Void> closeAsync() {
+        if (peer == 0) return CompletableFuture.completedFuture(null);
+        if (closing != null) return closing.copy();
+        var io = new IoRequest<Void>(0, 0, (status, data, result) -> {
+            synchronized (this) {
+                closing = null;
+                if (status.code() == BlobStatus.OK) release();
+            }
+            status.check();
+            return null;
+        });
+        Native.closeAsync(peer, io, io.result);
+        lastCompletion = io.completion();
+        closing = io.future();
+        return closing.copy();
+    }
 
     /** Confirm publication and release the handle. A failed close retains the handle for retry. */
-    @Override public synchronized void close() {
-        if (peer == 0) return;
-        Native.closeHandle(peer);
-        release();
+    @Override public void close() {
+        CompletableFuture<Void> pending;
+        synchronized (this) {
+            if (peer == 0) return;
+            pending = closing;
+            if (pending == null) {
+                Native.closeHandle(peer);
+                release();
+                return;
+            }
+        }
+        // The asynchronous decoder takes the monitor to retire the handle. Never wait for it under that lock.
+        try {
+            pending.join();
+        } catch (CompletionException failure) {
+            if (failure.getCause() instanceof BlobException error) throw error;
+            throw failure;
+        }
     }
 
     /** Drop the local reference without confirming publication. Use after an unrecoverable close failure. */

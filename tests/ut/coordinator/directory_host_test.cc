@@ -18,8 +18,9 @@
 #endif
 
 namespace kytestore::tests::peer_connection {
+void RunAsync(uint16_t);
 void Run(uint16_t, std::function<void()>, std::atomic<bool>&, std::atomic<unsigned>&);
-}
+}  // namespace kytestore::tests::peer_connection
 namespace kytestore::tests::plugin_topology {
 void Run(uint16_t);
 }
@@ -438,6 +439,7 @@ int Entry(int, char**) {
   const auto next = store.WaitReport(false, 2);
   assert(next.heartbeat_sn == 2 && next.instance_id == initial.instance_id && next.dashboard.empty());
   plugin_topology::Run(coordinator.port());
+  peer_connection::RunAsync(coordinator.port());
   peer_connection::Run(
       coordinator.port(), [&] { store.plugin_clock_offset += 180000000; }, store.fail_list, store.collisions);
 #ifdef KYTE_HAS_PHOTON

@@ -23,7 +23,7 @@ The remaining commands run from the extracted directory. Its `share/kytestore-ro
 
 Use a dedicated demo directory on a cluster with at least three distinct ChunkServer nodes for the default three data replicas. Set `COORDINATOR_SEEDS` to your cluster's comma-separated Coordinator **RPC** endpoints. The loopback address below is an example for a client running on the Coordinator host.
 
-`--stable-writes` confirms that acknowledged writes survive power loss on the backing storage and that catalog commits are durable. Check that prerequisite before opening a Primary. Blob Sync publishes the acknowledged file length. Power-loss protection depends on the storage stack. [Primary storage requirements](../../plugin/rocksdb/README.md#open-a-database)
+`--stable-writes` confirms that acknowledged writes survive power loss on the backing storage and that catalog commits are durable. Check that prerequisite before opening a Primary. Blob `SyncBlobMeta` publishes the acknowledged file length. Power-loss protection depends on the storage stack. [Primary storage requirements](../../plugin/rocksdb/README.md#open-a-database)
 
 ```sh
 export COORDINATOR_SEEDS=127.0.0.1:9700

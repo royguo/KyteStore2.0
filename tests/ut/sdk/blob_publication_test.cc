@@ -7,11 +7,12 @@
 #include "metaserver/blob_rpc.h"
 #include "metaserver/chunk_control.h"
 #include "metaserver/metaserver.h"
+#include "ut/common/blob_assertions.h"
 #include "ut/common/embedded_chunk.h"
 #include "ut/common/metaserver_fixture.h"
 
 namespace kytestore::tests::blob_queue_contract {
-void Run(Sdk&);
+void Run(Sdk&, std::string_view);
 }
 namespace kytestore::tests::physical_disk_contract {
 void Run(kyte::meta::ChunkControl&, const kyte::coordinator::LiveDisk&);
@@ -116,9 +117,18 @@ static void Publish(Sdk& sdk, ReplicaType type, std::string name) {
   };
   verify_writer_read(writer);
   uint64_t end = 0;
-  Ok(writer.Sync(end));
+  blob_assertions::Completion publish, close;
+  Ok(writer.SyncBlobMetaAsync(end, publish));
+  Ok(publish.Wait());
   assert(end == bytes.size());
-  Ok(writer.Close());
+  // An independent reader must see the committed map before the writer gives up its lease.
+  BlobHandle visible;
+  Ok(sdk.OpenBlob(blob, BlobOpenMode::ReadOnly, visible));
+  blob_assertions::ReadExactly(visible, prefix, std::string_view(bytes).substr(prefix), false);
+  Ok(visible.Close());
+  Ok(writer.SyncBlobMeta(end));
+  Ok(writer.CloseAsync(close));
+  Ok(close.Wait());
   BlobStat state;
   Ok(sdk.StatBlob(blob, state));
   assert(state.used_size_bytes == end && state.replica_type == type);
@@ -222,7 +232,7 @@ int Entry(int argc, char** argv) {
     Publish(sdk, ReplicaType::Replica, "replicated");
     Publish(sdk, ReplicaType::EcAw, "aligned");
     Publish(sdk, ReplicaType::EcUaw, "unaligned");
-    blob_queue_contract::Run(sdk);
+    blob_queue_contract::Run(sdk, address);
   }
   // Inspect the background worker's completed inventory pages. A heartbeat alone cannot satisfy this check.
   const auto until = std::chrono::steady_clock::now() + 6s;

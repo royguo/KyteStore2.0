@@ -24,6 +24,7 @@ enum class Fault {
   PendingRemoval,
   NamePage,
   SyncReply,
+  CloseReply,
   MultiReadCrc,
   MultiReadNewMap,
   LateWriteReceipt,
@@ -157,6 +158,8 @@ class BlobPeers {
   bool created_ = false;
   kyte::protocol::MetaIoWire::Op removal_op_ = kyte::protocol::MetaIoWire::Op::DeleteBlob;
   kyte::meta::OperationId removal_id_{}, sync_operation_{}, resize_operation_{};
+  kyte::meta::OperationId close_operation_{};  // First lost close decision, reused by all retries.
+  std::string close_request_;                  // Serialized writer evidence required for that decision.
   std::atomic<unsigned> removals_{0};
   std::pair<uint64_t, uint64_t> operation_{};
   std::vector<kyte::protocol::ControlListener> disks_;

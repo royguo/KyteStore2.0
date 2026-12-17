@@ -88,8 +88,8 @@ int main(void) {
   assert(kytestore_blob_ftruncate(client, object, 150, &offset).code == KYTESTORE_UNAVAILABLE && !offset);
   assert(kytestore_blob_ftruncate(client, object, 0, NULL).code == KYTESTORE_INVALID_ARGUMENT);
   offset = 7;
-  assert(kytestore_blob_sync(NULL, &offset).code == KYTESTORE_CLOSED && !offset);
-  assert(kytestore_blob_sync(NULL, NULL).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(kytestore_blob_sync_meta(NULL, &offset).code == KYTESTORE_CLOSED && !offset);
+  assert(kytestore_blob_sync_meta(NULL, NULL).code == KYTESTORE_INVALID_ARGUMENT);
   assert(kytestore_blob_truncate(client, (kytestore_blob_id_t){1, 2}, 0).code == KYTESTORE_UNAVAILABLE);
   kytestore_blob_append_result_t append = {0};
   kytestore_blob_completion_t done = {completed, &count};
@@ -109,6 +109,14 @@ int main(void) {
   assert(kytestore_blob_append_with_timeout(NULL, "x", 1, &append, 37, done).code == KYTESTORE_CLOSED);
   assert(kytestore_blob_pread_with_timeout(NULL, 0, &buffer, 1, &bytes, 37, done).code == KYTESTORE_CLOSED);
   assert(kytestore_blob_multipread_with_timeout(NULL, ranges, 1, 37, done).code == KYTESTORE_CLOSED && !count);
+  offset = 7;
+  assert(kytestore_blob_sync_meta_async(NULL, &offset, done).code == KYTESTORE_CLOSED && !offset);
+  assert(kytestore_blob_sync_meta_async(NULL, NULL, done).code == KYTESTORE_INVALID_ARGUMENT);
+  kytestore_blob_completion_t missing = {0};
+  offset = 8;
+  assert(kytestore_blob_sync_meta_async(NULL, &offset, missing).code == KYTESTORE_INVALID_ARGUMENT && !offset);
+  assert(kytestore_blob_close_async(NULL, missing).code == KYTESTORE_INVALID_ARGUMENT && !count);
+  assert(kytestore_blob_close_async(NULL, done).code == KYTESTORE_OK && count == 1);
   kytestore_blob_client_release(client);
   client = NULL;
   const kytestore_blob_io_options_t io = {.read_timeout_ms = 47,

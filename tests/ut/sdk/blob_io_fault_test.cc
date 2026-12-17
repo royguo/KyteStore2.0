@@ -76,7 +76,9 @@ static void LostReceiptCancelsQueuedAppends() {
   }
   for (const auto& r : range) assert(r.offset == UINT64_MAX && r.length == 0);
   uint64_t end = 99;
-  assert(writer.Sync(end).code == KYTESTORE_OUTCOME_UNKNOWN && end == 0);
+  Callback publish;
+  assert(writer.SyncBlobMetaAsync(end, publish).ok());
+  assert(publish.Wait().code == KYTESTORE_OUTCOME_UNKNOWN && end == 0);
   const auto retry = writer.Append(payload, range[0]);
   assert(retry.code == ambiguous.code && retry.cause_code == ambiguous.cause_code);
   assert(range[0].offset == UINT64_MAX && range[0].length == 0);
@@ -270,11 +272,13 @@ static void RetryMetadataReceipt() {
     auto writer = Open(sdk, peers, BlobOpenMode::Append);
     if (fault == Fault::SyncReply) {
       uint64_t end = UINT64_MAX;
-      assert(writer.Sync(end).code == KYTESTORE_OUTCOME_UNKNOWN && !end && peers.Hits());
+      Callback lost;
+      assert(writer.SyncBlobMetaAsync(end, lost).ok());
+      assert(lost.Wait().code == KYTESTORE_OUTCOME_UNKNOWN && !end && peers.Hits());
       assert(!peers.AppendCalls(0) && !peers.AppendCalls(1));
       peers.Recover();
       end = UINT64_MAX;
-      assert(writer.Sync(end).ok() && !end);
+      assert(writer.SyncBlobMeta(end).ok() && !end);
       BlobAppendResult range{};
       assert(writer.Append(payload, range).ok() && !range.offset && range.length == payload.size());
       assert(writer.Close().ok());
@@ -294,6 +298,35 @@ static void RetryMetadataReceipt() {
   }
 }
 
+static void LostCloseReceipt() {
+  const std::string data(8192, 'c');
+  for (bool retry_async : {false, true}) {
+    BlobPeers peers(Fault::CloseReply, data);
+    Sdk sdk;
+    auto writer = Open(sdk, peers, BlobOpenMode::Append);
+    BlobAppendResult range{};
+    Callback append, publish, close, rejected;
+    uint64_t end = UINT64_MAX;
+    assert(writer.AppendAsync(data, range, append).ok());
+    assert(writer.SyncBlobMetaAsync(end, publish).ok());
+    assert(writer.CloseAsync(close).ok());
+    assert(close.Wait().code == KYTESTORE_OUTCOME_UNKNOWN && peers.Hits() > 2);
+    assert(append.Wait().ok() && !range.offset && range.length == data.size());
+    assert(publish.Wait().ok() && end == data.size());
+    assert(writer.SyncBlobMetaAsync(end, rejected).code == KYTESTORE_CLOSED && !end);
+    assert(writer.AppendAsync("stale", range, rejected).code == KYTESTORE_CLOSED && !rejected.calls);
+    peers.Recover();
+    if (retry_async) {
+      Callback retry;
+      assert(writer.CloseAsync(retry).ok() && retry.Wait().ok());
+    } else {
+      assert(writer.Close().ok());
+    }
+    assert(writer.Close().ok());
+    assert(peers.AppendCalls(0) == 1 && peers.AppendCalls(1) == 1 && !peers.OperationChanged());
+  }
+}
+
 static void InstanceBudgetIsolation() {
   const std::string payload(8192, 'i');
   BlobPeers peers(Fault::Healthy, payload);
@@ -305,6 +338,12 @@ static void InstanceBudgetIsolation() {
   BlobHandle reader;
   assert(small.OpenBlob(BlobPeers::kId, BlobOpenMode::ReadOnly, reader).ok());
   const auto maps = peers.ReadMapRequests();
+  // A rejected dispatch must neither deliver a callback nor transition the reader into closing.
+  Callback rejected;
+  uint64_t end = 88;
+  assert(reader.CloseAsync(rejected).code == KYTESTORE_OUT_OF_MEMORY);
+  assert(reader.SyncBlobMetaAsync(end, rejected).code == KYTESTORE_OUT_OF_MEMORY && !end && !rejected.calls);
+  assert(reader.SyncBlobMeta(end).code == KYTESTORE_INVALID_ARGUMENT && !end);
   char buffer = '#';
   size_t count = 123;
   assert(reader.PRead(1, &buffer, 1, count).code == KYTESTORE_OUT_OF_MEMORY && !count && buffer == '#');
@@ -658,6 +697,7 @@ int Entry(int, char**) {
   AlignedErasureAppendReceipts();
   ConfirmedCutRetiresWriter();
   RetryMetadataReceipt();
+  LostCloseReceipt();
   InstanceBudgetIsolation();
   ConditionalEof();
   ExhaustedReadRoutes();

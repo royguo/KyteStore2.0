@@ -61,6 +61,7 @@ final class Native {
     static native void cachedWriters(long peer, int first, long[] ids);
     static native void cachedWriterMembers(long peer, int first, int count, PluginTopology.Members members);
     static native void cachedTopology(long peer, PluginTopology.Members members);
+    static native void peerCallAsync(long peer, long destination, byte[] request, IoRequest.Peer owner);
     static native byte[] peerCall(long peer, long destination, byte[] request);
     static native void stopHeartbeat(long peer);
     static native void closePeer(long peer);
@@ -68,7 +69,8 @@ final class Native {
     static native long open(long client, long high, long low, boolean append);
     static native void closeHandle(long handle);
     static native void releaseHandle(long handle);
-    static native long sync(long handle);
+    static native void syncBlobMetaAsync(long handle, IoRequest<?> request, ByteBuffer result);
+    static native void closeAsync(long handle, IoRequest<?> request, ByteBuffer result);
 
     static native void append(long handle, ByteBuffer data, int timeout, IoRequest<?> request, ByteBuffer result);
     static native void pread(long handle, long offset, ByteBuffer data, int timeout, IoRequest<?> request, ByteBuffer result);

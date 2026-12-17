@@ -18,6 +18,69 @@ class Gate final : public BlobCompletion {
  private:
   std::promise<void> entered_, release_;
 };
+class CloseInCallback final : public BlobCompletion {
+ public:
+  explicit CloseInCallback(BlobHandle& handle) : handle_(handle) {}
+  void Done(Status status) noexcept override {
+    assert(status.code == KYTESTORE_INVALID_ARGUMENT);
+    assert(handle_.Close().code == KYTESTORE_BUSY);
+    assert(handle_.CloseAsync(closed_).ok());
+  }
+  void Wait() { assert(closed_.Wait().ok()); }
+
+ private:
+  BlobHandle& handle_;  // Reader used to submit Close from its failed metadata publication callback.
+  Completion closed_;   // Final decision, delivered after Done returns.
+};
+
+static void DrainFullReader(Sdk& sdk, BlobId id) {
+  BlobHandle reader;
+  assert(sdk.OpenBlob(id, BlobOpenMode::ReadOnly, reader).ok());
+  Gate gate;
+  size_t zero = 1;
+  assert(reader.PReadAsync(0, nullptr, 0, zero, gate).ok());
+  gate.Wait();
+  std::array<Completion, 255> reads;
+  std::array<size_t, 255> sizes{};
+  for (size_t i = 0; i < reads.size(); ++i) assert(reader.PReadAsync(0, nullptr, 0, sizes[i], reads[i]).ok());
+  Completion closed, rejected;
+  uint64_t end = 43;
+  assert(reader.SyncBlobMetaAsync(end, rejected).code == KYTESTORE_BUSY && !end);
+  assert(reader.CloseAsync(closed).ok());
+  assert(reader.CloseAsync(rejected).code == KYTESTORE_BUSY);
+  assert(reader.PReadAsync(0, nullptr, 0, zero, rejected).code == KYTESTORE_CLOSED);
+  // The terminal operation must own the slot after the wrapper goes away.
+  reader = {};
+  gate.Release();
+  assert(closed.Wait().ok());
+  for (auto& read : reads) assert(read.Wait().ok());
+}
+
+static void TimeoutBehindCallback(std::string_view address, BlobId id) {
+  Sdk sdk;
+  SdkOptions options{address};
+  options.request_timeout_ms = 500;
+  assert(sdk.Initialize(options).ok());
+  BlobHandle reader;
+  assert(sdk.OpenBlob(id, BlobOpenMode::ReadOnly, reader).ok());
+  Gate gate;
+  size_t zero = 1;
+  assert(reader.PReadAsync(0, nullptr, 0, zero, gate).ok());
+  gate.Wait();
+  Completion publish, close, retry;
+  uint64_t end = 73;
+  assert(reader.SyncBlobMetaAsync(end, publish).ok());
+  assert(reader.CloseAsync(close).ok());
+  // The waiting Close starts last. Its timeout proves that both earlier deadlines elapsed without sleeping
+  // or holding a queue lock in the test. Neither queued operation may race the blocked callback.
+  assert(reader.Close().code == KYTESTORE_DEADLINE_EXCEEDED);
+  gate.Release();
+  assert(publish.Wait().code == KYTESTORE_DEADLINE_EXCEEDED && !end);
+  assert(close.Wait().code == KYTESTORE_DEADLINE_EXCEEDED);
+  assert(reader.PRead(0, nullptr, 0, zero).code == KYTESTORE_CLOSED);
+  assert(reader.CloseAsync(retry).ok() && retry.Wait().ok());
+}
+
 static uint64_t Batched(Sdk& sdk, std::string op) {
   std::string metrics;
   assert(sdk.GetMetricsText(metrics).ok());
@@ -26,7 +89,7 @@ static uint64_t Batched(Sdk& sdk, std::string op) {
   assert(i != metrics.npos);
   return std::stoull(metrics.substr(i + key.size()));
 }
-void Run(Sdk& sdk) {
+void Run(Sdk& sdk, std::string_view address) {
   const auto base_write = Batched(sdk, "append"), base_read = Batched(sdk, "pread");
   BlobId id{};
   assert(sdk.CreateBlob({128, ReplicaType::Replica, "batch-boundaries", {}, 2}, id).ok());
@@ -54,8 +117,23 @@ void Run(Sdk& sdk) {
   Gate write_gate;
   assert(writer.AppendAsync({}, marker, write_gate).ok());
   write_gate.Wait();
-  for (size_t i = 0; i < data.size(); ++i) assert(writer.AppendAsync(data.substr(i, 1), ranges[i], writes[i]).ok());
+  Completion published, closed, late;
+  uint64_t end = 99, denied = 11;
+  for (size_t i = 0; i < data.size(); ++i) {
+    // Separate the queued writes into two batches. The first publication must not include the second half.
+    if (i == data.size() / 2) assert(writer.SyncBlobMetaAsync(end, published).ok());
+    assert(writer.AppendAsync(data.substr(i, 1), ranges[i], writes[i]).ok());
+  }
+  assert(writer.CloseAsync(closed).ok());
+  BlobAppendResult after{};
+  assert(writer.AppendAsync("late", after, late).code == KYTESTORE_CLOSED && after.offset == UINT64_MAX);
+  assert(writer.SyncBlobMetaAsync(denied, late).code == KYTESTORE_CLOSED && !denied);
+  assert(!end);
   write_gate.Release();
+  assert(closed.Wait().ok());
+  assert(published.Wait().ok() && end == 1 + data.size() / 2);
+  BlobStat stat{};
+  assert(sdk.StatBlob(id, stat).ok() && stat.used_size_bytes == 1 + data.size());
   for (size_t i = 0; i < data.size(); ++i) {
     assert(writes[i].Wait().ok() && ranges[i].offset == i + 1 && ranges[i].length == 1);
   }
@@ -78,6 +156,12 @@ void Run(Sdk& sdk) {
   for (size_t i = 0; i < data.size(); ++i) assert(reads[i].Wait().ok() && got[i] == 1 && bytes[i] == data[i]);
   assert(!zero && rejected.Wait().code == KYTESTORE_OUT_OF_RANGE && !bad_count && bytes.back() == '#');
   assert(Batched(sdk, "pread") >= base_read + data.size());
-  assert(reader.Close().ok() && sdk.DeleteBlob(id).ok());
+  CloseInCallback close(reader);
+  assert(reader.SyncBlobMetaAsync(end, close).ok());
+  close.Wait();
+  assert(!end && reader.Close().ok());
+  DrainFullReader(sdk, id);
+  TimeoutBehindCallback(address, id);
+  assert(sdk.DeleteBlob(id).ok());
 }
 }  // namespace kytestore::tests::blob_queue_contract

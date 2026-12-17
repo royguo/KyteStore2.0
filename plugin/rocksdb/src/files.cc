@@ -175,7 +175,7 @@ class Writer final : public rocksdb::FSWritableFile {
   IOStatus Open() {
     auto s = catalog_.sdk().OpenBlob(id_, kytestore::BlobOpenMode::Append, handle_);
     // A recovered writer can adopt a different EOF from an earlier Stat. Start at its authoritative position.
-    if (s.ok()) s = handle_.Sync(end_);
+    if (s.ok()) s = handle_.SyncBlobMeta(end_);
     return ToIO(s, "open writer and obtain EOF");
   }
   IOStatus Append(const Slice& bytes, const IOOptions&, IODebugContext*) override {
@@ -201,7 +201,7 @@ class Writer final : public rocksdb::FSWritableFile {
     if (!failure_.ok()) return failure_;
     if (closed_) return IOStatus::IOError("flush on closed file");
     uint64_t published = 0;
-    auto s = handle_.Sync(published);
+    auto s = handle_.SyncBlobMeta(published);
     if (!s.ok()) return failure_ = ToIO(s, "publish EOF");
     if (published != end_) return failure_ = IOStatus::Corruption("published EOF differs from acknowledged EOF");
     return IOStatus::OK();

@@ -7,6 +7,29 @@
 namespace kytestore {
 using PeerOptions = kytestore_peer_options_t;
 using PeerInfo = kytestore_peer_info_t;
+// Owns the original TCP receive buffer. Views expire on destruction or reassignment.
+class PeerResponse {
+ public:
+  PeerResponse() = default;
+  PeerResponse(PeerResponse&& other) noexcept : bytes_(std::exchange(other.bytes_, {})) {}
+  PeerResponse& operator=(PeerResponse&& other) noexcept {
+    std::swap(bytes_, other.bytes_);
+    return *this;
+  }
+  ~PeerResponse() { kytestore_blob_peer_bytes_free(&bytes_); }
+  std::string_view View() const noexcept { return {bytes_.data ? bytes_.data : "", bytes_.size}; }
+
+ private:
+  friend class PeerConnection;
+  explicit PeerResponse(kytestore_peer_bytes_t bytes) : bytes_(bytes) {}
+  kytestore_peer_bytes_t bytes_{};  // SDK-owned bytes, released by this instance.
+};
+class PeerCompletion {
+ public:
+  virtual ~PeerCompletion() = default;
+  // Runs on the peer I/O thread. Move the response to a consumer for lengthy work.
+  virtual void Done(Status status, PeerResponse response) noexcept = 0;
+};
 class PeerConnection {
  public:
   using Handler = std::function<Status(uint64_t source_sdk_id, std::string_view request, std::string& response)>;
@@ -51,18 +74,37 @@ class PeerConnection {
   void StopHeartbeat() const noexcept { kytestore_blob_peer_stop_heartbeat(peer_); }
   PeerInfo Info() const { return kytestore_blob_peer_info(peer_); }
   Status Call(uint64_t sdk_id, std::string_view request, std::string& response) const {
-    kytestore_peer_bytes_t raw{};
-    auto status = detail::BlobStatus(kytestore_blob_peer_call(peer_, sdk_id, detail::BlobView(request), &raw));
-    if (status.ok()) {
+    std::string buffer;
+    const auto allocate = [](void* ctx, size_t n) noexcept -> char* {
+      auto& bytes = *static_cast<std::string*>(ctx);
       try {
-        response.assign(raw.data ? raw.data : "", raw.size);
-      } catch (const std::bad_alloc&) {
-        status = detail::BlobStatus({KYTESTORE_OUT_OF_MEMORY, 0});
+        bytes.resize(n);
+        return bytes.data();
+      } catch (...) {
+        return nullptr;
       }
-    }
-    kytestore_blob_peer_bytes_free(&raw);
-    return status;
+    };
+    auto s = detail::BlobStatus(
+        kytestore_blob_peer_call_into(peer_, sdk_id, detail::BlobView(request), {&buffer, allocate}));
+    if (s.ok()) response.swap(buffer);
+    return s;
   }
+  Status Call(uint64_t sdk_id, std::string_view request, PeerResponse& response) const {
+    kytestore_peer_bytes_t raw{};
+    auto s = detail::BlobStatus(kytestore_blob_peer_call(peer_, sdk_id, detail::BlobView(request), &raw));
+    if (s.ok()) response = PeerResponse(raw);
+    return s;
+  }
+  // Keep request bytes and completion alive through Done. On rejection there is no callback.
+  // Done can run before CallAsync returns. Do not block or call Close from Done.
+  Status CallAsync(uint64_t sdk_id, std::string_view request, PeerCompletion& completion) const {
+    const auto done = [](void* ctx, kytestore_blob_status_t status, kytestore_peer_bytes_t bytes) noexcept {
+      static_cast<PeerCompletion*>(ctx)->Done(detail::BlobStatus(status), PeerResponse(bytes));
+    };
+    return detail::BlobStatus(
+        kytestore_blob_peer_call_async(peer_, sdk_id, detail::BlobView(request), {&completion, done}));
+  }
+  // Stop submitting calls first. Close drains all accepted completions.
   void Close() {
     kytestore_blob_peer_close(std::exchange(peer_, nullptr));
     handler_ = {};
@@ -82,10 +124,13 @@ class PeerConnection {
   static kytestore_blob_status_t Dispatch(void* self, uint64_t id, kytestore_blob_string_view_t req,
                                           kytestore_peer_reply_t* out) noexcept {
     try {
-      std::string data;
-      const auto s = static_cast<PeerConnection*>(self)->handler_(id, {req.data, req.size}, data);
+      auto data = std::make_unique<std::string>();
+      const auto s = static_cast<PeerConnection*>(self)->handler_(id, {req.data, req.size}, *data);
       if (!s.ok()) return {s.code, s.cause_code};
-      return kytestore_blob_peer_reply_set(out, detail::BlobView(data));
+      const auto release = [](void* ctx) { delete static_cast<std::string*>(ctx); };
+      auto result = kytestore_blob_peer_reply_take(out, detail::BlobView(*data), release, data.get());
+      if (!result.code) data.release();
+      return result;
     } catch (const std::bad_alloc&) {
       return {KYTESTORE_OUT_OF_MEMORY, 0};
     } catch (...) {

@@ -1,0 +1,507 @@
+#include "protocol.h"
+
+#include <algorithm>
+
+#include "codec.h"
+#include "resources.h"
+
+namespace neofs {
+static constexpr uint32_t kWire = 0x144f454e;  // NEO, version 20.
+// Only the direct range request changes. Ordinary requests and the ordered
+// range reply keep their existing layout. Never infer a lease from key length.
+static constexpr uint32_t kHandleRangeWire = 0x154f454e;  // NEO, version 21.
+// A single lease and one status cover all offsets. An older owner cannot
+// mistake this frame for a positioned write with an empty payload.
+static constexpr uint32_t kHandleWriteWire = 0x164f454e;  // NEO, version 22.
+bool ValidName(std::string_view name) {
+  return !name.empty() && name.size() <= kNameLimit && name != "." && name != ".." && name.find('/') == name.npos &&
+         name.find('\0') == name.npos;
+}
+// Stable byte hash. Split on low hash bits by sorting the reversed bits, then the original name for ties.
+uint64_t DirectoryHash(std::string_view name) {
+  uint64_t x = 14695981039346656037ULL;
+  for (unsigned char c : name) x = (x ^ c) * 1099511628211ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  x = ((x & 0x5555555555555555ULL) << 1) | ((x >> 1) & 0x5555555555555555ULL);
+  x = ((x & 0x3333333333333333ULL) << 2) | ((x >> 2) & 0x3333333333333333ULL);
+  x = ((x & 0x0f0f0f0f0f0f0f0fULL) << 4) | ((x >> 4) & 0x0f0f0f0f0f0f0f0fULL);
+  return __builtin_bswap64(x);
+}
+uint16_t Route(Inode parent, std::string_view name, uint16_t shards) {
+  return RouteRank(parent, IsStriped(parent) ? DirectoryHash(name) : 0, shards);
+}
+Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t owner, uint16_t shards) {
+  if (!ValidDirectory(destination, shards) || !ValidName(target)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  const auto to = Route(destination, target, shards);
+  if (to == owner) return {};
+  return {KYTESTORE_UNSUPPORTED,
+          "NeoFS cannot rename across shards " + std::to_string(owner) + " and " + std::to_string(to)};
+}
+std::string EncodeHandle(OpenToken handle) {
+  Encoder e;
+  e.U64(handle.inode);
+  e.U64(handle.token);
+  return std::move(e.bytes);
+}
+bool DecodeHandle(std::string_view bytes, OpenToken& handle) {
+  Decoder d(bytes);
+  handle = {d.U64(), d.U64()};
+  return d.Done() && handle.token;
+}
+std::string RangeSpec(uint64_t offset, uint32_t length) {
+  Encoder e;
+  e.U64(offset);
+  e.U32(length);
+  return std::move(e.bytes);
+}
+bool DecodeRangeSpec(std::string_view bytes, uint64_t& offset, uint32_t& length) {
+  Decoder d(bytes);
+  offset = d.U64();
+  length = d.U32();
+  return d.Done() && offset <= INT64_MAX && length <= kMaxRangeBytes;
+}
+static Status ValidateRanges(const Request& r, uint16_t shard, uint16_t count) {
+  if (r.batch.empty() || r.batch.size() > BatchLimit(r.op) || !r.name.empty() || !r.data.empty() || r.limit ||
+      r.stripe_count || r.destination || r.input_size || r.token || !ValidDirectory(r.parent, count))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  uint64_t bytes = 0;
+  for (const auto& item : r.batch) {
+    if (r.handle_ranges) {
+      OpenToken handle;
+      if (!DecodeHandle(item.name, handle) || !ValidHandle(handle, count) ||
+          static_cast<uint16_t>(handle.inode) != shard)
+        return Error(KYTESTORE_INVALID_ARGUMENT);
+    } else if (r.direct) {
+      Decoder d(item.name);
+      auto id = d.U64();
+      if (!d.Done() || !Sequence(id) || IsStriped(id) || static_cast<uint16_t>(id) != shard)
+        return Error(KYTESTORE_INVALID_ARGUMENT);
+    } else if (!ValidName(item.name) || Route(r.parent, item.name, count) != shard)
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    uint64_t p;
+    uint32_t n;
+    if (!DecodeRangeSpec(item.data, p, n)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if ((bytes += n) > kRangeReplyBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+  }
+  return {};
+}
+std::string WriteOffset(uint64_t offset) {
+  Encoder e;
+  e.U64(offset);
+  return std::move(e.bytes);
+}
+uint64_t WriteOffset(const BatchItem& item) { return Decoder(item.name).U64(); }
+static Status ValidateWrites(const Request& r, uint16_t shard, uint16_t count) {
+  if (!r.direct || !ValidHandle({r.parent, r.token}, count) || static_cast<uint16_t>(r.parent) != shard ||
+      r.name != "_" || r.limit || r.destination || r.stripe_count || !r.Bytes().empty() || r.batch.size() > kMaxBatch)
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  size_t total = 0;
+  for (const auto& item : r.batch) {
+    const auto size = item.Bytes().size();
+    if (size > kMaxRangeBytes - total) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+    if (!size || item.name.size() != sizeof(uint64_t) || WriteOffset(item) > INT64_MAX - size)
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    total += size;
+  }
+  return {};
+}
+Status Validate(const Request& r, uint16_t shard, uint16_t count) {
+  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::SeekExtent)
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.op == Op::ReadRanges) return ValidateRanges(r, shard, count);
+  if (r.op == Op::Ingest) {
+    const uint64_t offset = r.destination;
+    if (r.direct || r.limit || r.stripe_count || !r.batch.empty() || !ValidName(r.name) ||
+        !ValidDirectory(r.parent, count) || Route(r.parent, r.name, count) != shard || !r.input_size ||
+        r.input_size > INT64_MAX || offset >= r.input_size || offset % kMaxRangeBytes ||
+        bool(offset) != bool(r.token) ||
+        (r.token && (!Sequence(r.token) || IsStriped(r.token) || static_cast<uint16_t>(r.token) != shard)) ||
+        r.Bytes().empty() || r.Bytes().size() > kUploadBytes || r.Bytes().size() > r.input_size - offset ||
+        (r.Bytes().size() != r.input_size - offset && r.Bytes().size() % kMaxRangeBytes))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (r.input_size) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.op == Op::SeekExtent) {
+    if (!r.direct || !ValidHandle({r.parent, r.token}, count) || static_cast<uint16_t>(r.parent) != shard ||
+        r.name != "_" || (r.limit != kSeekData && r.limit != kSeekHole) || r.destination > INT64_MAX ||
+        !r.batch.empty() || r.stripe_count || !r.Bytes().empty())
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (r.WriteBatch()) return ValidateWrites(r, shard, count);
+  if (r.token && (!r.direct || !r.batch.empty() ||
+                  (!RangeIO(r.op) && r.op != Op::Lookup && r.op != Op::RenewFile && r.op != Op::CloseFile)))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.direct && !r.batch.empty()) {
+    if ((r.op != Op::Read && r.op != Op::Lookup) || r.batch.size() > BatchLimit(r.op) || !r.name.empty() ||
+        !r.data.empty() || r.limit || r.stripe_count || r.destination)
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    for (auto& item : r.batch) {
+      Decoder d(item.name);
+      auto id = d.U64();
+      if (!d.Done() || !item.data.empty() || !Sequence(id) || IsStriped(id) || static_cast<uint16_t>(id) != shard)
+        return Error(KYTESTORE_INVALID_ARGUMENT);
+    }
+    return {};
+  }
+  if (r.direct && (!Addressable(r.op) || !r.batch.empty() || !Sequence(r.parent) || IsStriped(r.parent) ||
+                   static_cast<uint16_t>(r.parent) != shard))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.op == Op::OpenFile || r.op == Op::RenewFile || r.op == Op::CloseFile) {
+    const bool flags = r.op == Op::OpenFile ? ValidOpenFlags(r.limit, r.direct) : !r.limit;
+    if (!ValidName(r.name) || !ValidDirectory(r.parent, count) || !flags || !r.data.empty() || r.destination ||
+        !r.batch.empty() || r.stripe_count || (!r.direct && Route(r.parent, r.name, count) != shard) ||
+        ((r.op == Op::OpenFile) == bool(r.token)))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (RangeIO(r.op)) {
+    if (!ValidDirectory(r.parent, count) || !ValidName(r.name) || !r.batch.empty() || r.stripe_count ||
+        (!r.direct && Route(r.parent, r.name, count) != shard) || r.destination > INT64_MAX ||
+        (r.op != Op::PRead && r.limit) || (r.op == Op::Append && r.destination) ||
+        ((r.op == Op::Truncate || r.op == Op::PRead) && !r.data.empty()))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (r.limit > kMaxRangeBytes || r.Bytes().size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+    return {};
+  }
+  if (r.op > Op::Replace) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.stripe_count && (r.op != Op::MkdirStriped || r.stripe_count < 2 || r.stripe_count > count))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (!ValidDirectory(r.parent, count) || (r.op != Op::List && r.limit) || (!IsRename(r.op) && r.destination))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (!r.batch.empty()) {
+    if (r.batch.size() > BatchLimit(r.op) || !r.name.empty() || !r.data.empty() ||
+        (r.op != Op::Create && r.op != Op::Write && r.op != Op::Lookup && r.op != Op::Read && r.op != Op::Unlink &&
+         !IsRename(r.op)))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    size_t payload = 0;
+    for (const auto& item : r.batch) {
+      if (!ValidName(item.name) || Route(r.parent, item.name, count) != shard ||
+          ((r.op == Op::Lookup || r.op == Op::Read || r.op == Op::Unlink) && !item.data.empty()))
+        return Error(KYTESTORE_INVALID_ARGUMENT);
+      if (IsRename(r.op)) {
+        auto s = ValidateMoveTarget(r.destination, item.data, shard, count);
+        if (!s.ok()) return s;
+      }
+      payload += item.Bytes().size();
+      if (item.Bytes().size() > (r.op == Op::Create ? kMaxRpcMergeFileSizeUpperLimit : kMaxFileBytes) ||
+          payload > kCreateBytes)
+        return Error(KYTESTORE_REQUEST_TOO_LARGE);
+    }
+    return {};
+  }
+  if (r.op == Op::Stats || r.op == Op::CheckDirectory) {
+    bool valid = r.op == Op::Stats ? r.parent == kRoot
+                                   : (Placement(r.parent, count).Contains(shard) ||
+                                      (r.parent != kRoot && static_cast<uint16_t>(r.parent) == shard));
+    return valid && r.name.empty() && r.data.empty() ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
+  }
+  if (r.op == Op::List) {
+    if (!r.limit || r.limit > kMaxList || (!r.name.empty() && !ValidName(r.name)))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (!r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (r.name.empty())
+      return Placement(r.parent, count).Contains(shard) ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
+  } else if (!ValidName(r.name))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (Route(r.parent, r.name, count) != shard) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (IsRename(r.op)) return ValidateMoveTarget(r.destination, r.data, shard, count);
+  if (r.op != Op::Write && r.op != Op::Create && !r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
+}
+static void EncodePrefix(Encoder& e, const Request& r) {
+  e.U32(r.WriteBatch() ? kHandleWriteWire : r.handle_ranges ? kHandleRangeWire : kWire);
+  e.U8(static_cast<uint8_t>(r.op) | (r.direct ? 0x80 : 0));
+  e.U64(r.parent);
+  if (r.direct || r.op == Op::Ingest) e.U64(r.token);
+  if (r.op == Op::Ingest) e.U64(r.input_size);
+  if (r.op == Op::MkdirStriped) e.U16(r.stripe_count);
+  e.String(r.name);
+  e.U64(r.destination);
+}
+static void EncodeHeader(Encoder& e, const Request& r, uint16_t count) {
+  EncodePrefix(e, r);
+  e.String(r.Bytes());
+  e.U32(r.limit);
+  e.U16(count);
+}
+void BeginUpload(Encoder& e, const Request& r, uint32_t count) {
+  e.bytes.clear();
+  e.bytes.reserve(count + 51 + r.name.size());
+  EncodePrefix(e, r);
+  e.U32(count);
+}
+void EndUpload(Encoder& e) {
+  e.U32(0);
+  e.U16(0);
+}
+std::string EncodeRequest(const Request& r) {
+  Encoder e;
+  if (r.op == Op::PWrite || r.op == Op::Append) {
+    size_t bytes = kCreateHeaderBytes + (r.direct ? sizeof(r.token) : 0) + r.name.size() + r.Bytes().size();
+    for (const auto& item : r.batch) bytes += 8 + item.name.size() + item.Bytes().size();
+    e.bytes.reserve(bytes);
+  }
+  EncodeHeader(e, r, r.batch.size());
+  for (const auto& item : r.batch) {
+    e.String(item.name);
+    e.String(item.Bytes());
+  }
+  return std::move(e.bytes);
+}
+size_t BeginCreate(Encoder& e, Inode parent, size_t body_bytes) {
+  e.bytes.reserve(kCreateHeaderBytes + body_bytes);
+  EncodeHeader(e, {Op::Create, parent}, 0);
+  return e.bytes.size() - 2;
+}
+void EndCreate(Encoder& e, size_t count_offset, uint16_t files) {
+  e.bytes[count_offset] = static_cast<char>(files);
+  e.bytes[count_offset + 1] = static_cast<char>(files >> 8);
+}
+bool IsParticipantCommand(std::string_view bytes) {
+  Decoder d(bytes);
+  return d.U32() == kWire && d.U8() == static_cast<uint8_t>(Op::Transaction);
+}
+static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) {
+  if (bytes.size() > kMessageBytes) return false;
+  Decoder d(bytes);
+  auto wire = d.U32();
+  r.handle_ranges = wire == kHandleRangeWire;
+  const bool writes = wire == kHandleWriteWire;
+  if (!r.handle_ranges && !writes && wire != kWire) return false;
+  auto tag = d.U8();
+  r.direct = tag & 0x80;
+  r.op = static_cast<Op>(tag & 0x7f);
+  r.parent = d.U64();
+  if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot)) return false;
+  r.token = r.direct || r.op == Op::Ingest ? d.U64() : 0;
+  r.input_size = r.op == Op::Ingest ? d.U64() : 0;
+  r.stripe_count = r.op == Op::MkdirStriped ? d.U16() : 0;
+  r.name = d.String(kNameLimit);
+  r.destination = d.U64();
+  auto payload = d.String(r.op == Op::Ingest ? kUploadBytes : kMaxRangeBytes);
+  r.frame = {};
+  if (borrow_writes && (r.op == Op::Ingest || r.op == Op::PWrite || r.op == Op::Append)) {
+    r.frame = payload;
+    r.data.clear();
+  } else {
+    r.data = payload;
+  }
+  r.limit = d.U32();
+  auto count = d.U16();
+  if (count > BatchLimit(r.op) || writes != (r.op == Op::PWrite && count != 0) || (writes && !r.direct)) return false;
+  r.batch.clear();
+  r.batch.reserve(count);
+  for (uint16_t i = 0; i < count; ++i) {
+    std::string name(d.String(kNameLimit));
+    auto data = d.String(writes ? kMaxRangeBytes : r.op == Op::Create ? kMaxRpcMergeFileSizeUpperLimit : kMaxFileBytes);
+    if (borrow_writes && (writes || r.op == Op::Create))
+      r.batch.push_back(BatchItem::Borrow(std::move(name), data));
+    else
+      r.batch.emplace_back(std::move(name), std::string(data));
+  }
+  return d.Done();
+}
+bool DecodeRequest(std::string_view bytes, Request& r) { return DecodeFrame(bytes, r, false); }
+bool DecodePeerRequest(std::string_view bytes, Request& r) { return DecodeFrame(bytes, r, true); }
+std::string EncodeReply(const Reply& r, kytestore_status_t status) {
+  Encoder e;
+  // Reserve the exact frame once. Growing a string geometrically copies
+  // already packed file contents again for each reallocation.
+  size_t bytes = 19 + r.data.size() + 25 * r.results.size();
+  for (const auto& entry : r.entries) bytes += 21 + entry.name.size();
+  for (const auto& row : r.results) bytes += row.data.size();
+  e.bytes.reserve(bytes);
+  e.U32(kWire);
+  e.U32(status);
+  e.U8(r.more);
+  e.U32(r.entries.size());
+  for (const auto& x : r.entries) {
+    e.String(x.name);
+    e.U64(x.inode);
+    e.U8(x.directory);
+    e.U64(x.size);
+  }
+  e.String(r.data);
+  e.U16(r.results.size());
+  for (const auto& result : r.results) {
+    e.U32(result.status.code);
+    e.U64(result.entry.inode);
+    e.U8(result.entry.directory);
+    e.U64(result.entry.size);
+    e.String(result.data);
+  }
+  return std::move(e.bytes);
+}
+Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool ranges) {
+  Decoder d(bytes);
+  if (d.U32() != kWire) return Error(KYTESTORE_PROTOCOL_ERROR);
+  auto status = d.U32();
+  auto more = d.U8();
+  auto n = d.U32();
+  if (n > kMaxList || more > 1 || (!n && more)) return Error(KYTESTORE_PROTOCOL_ERROR);
+  r.more = more;
+  for (uint32_t i = 0; i < n; ++i) {
+    auto name = d.String(kNameLimit);
+    auto inode = d.U64();
+    auto dir = d.U8();
+    auto size = d.U64();
+    if (!ValidName(name) || inode <= kRoot || dir > 1 || size > INT64_MAX || (dir && size))
+      return Error(KYTESTORE_PROTOCOL_ERROR);
+    r.entries.push_back({std::string(name), inode, dir != 0, size});
+  }
+  r.data = d.String(kMaxRangeBytes);
+  auto count = d.U16();
+  constexpr auto max_batch = std::max({BatchLimit(Op::Create), BatchLimit(Op::Lookup), BatchLimit(Op::Read)});
+  if (count > std::min(max_batch, max_items) || (count && (status || n || !r.data.empty())))
+    return Error(KYTESTORE_PROTOCOL_ERROR);
+  r.results.reserve(count);
+  uint64_t returned = 0;
+  for (uint16_t i = 0; i < count; ++i) {
+    auto code = d.U32();
+    auto id = d.U64();
+    auto dir = d.U8();
+    auto size = d.U64();
+    if (std::string_view(kytestore_status_label(code)) == "unknown_status" || (code && id) || id == kRoot || dir > 1 ||
+        size > INT64_MAX || (dir && size) || (!id && (dir || size)))
+      return Error(KYTESTORE_PROTOCOL_ERROR);
+    auto contents = d.String(ranges ? kMaxRangeBytes : kMaxFileBytes);
+    if (!contents.empty() && (!id || dir || (ranges ? size < contents.size() : size != contents.size())))
+      return Error(KYTESTORE_PROTOCOL_ERROR);
+    if (ranges && (returned += contents.size()) > kRangeReplyBytes) return Error(KYTESTORE_PROTOCOL_ERROR);
+    r.results.push_back({code ? Error(code) : Status{}, {{}, id, dir != 0, size}, std::string(contents)});
+  }
+  if (!d.Done() || (status && (n || !r.data.empty())) ||
+      std::string_view(kytestore_status_label(status)) == "unknown_status")
+    return Error(KYTESTORE_PROTOCOL_ERROR);
+  return status ? Error(status) : Status{};
+}
+std::string EncodeStats(const Stats& s) {
+  Encoder e;
+  e.U64(s.pages);
+  e.U64(s.tail_bytes);
+  e.U64(s.live_bytes);
+  e.U64(s.page_reads);
+  e.U64(s.read_ranges);
+  e.U64(s.gap_bytes);
+  e.U64(s.read_calls);
+  e.U64(s.page_hits);
+  e.U64(s.appends);
+  e.U64(s.syncs);
+  e.U64(s.mutations);
+  e.U64(s.collections);
+  e.U64(s.copied_bytes);
+  e.U64(s.replay_bytes);
+  e.U64(s.segments);
+  e.U64(s.storage_bytes);
+  e.U64(s.checkpoint_bytes);
+  e.U64(s.recovery_page_bytes);
+  e.U64(s.relocated_bytes);
+  e.U64(s.appended_bytes);
+  e.U64(s.delta_pages);
+  e.U64(s.delta_records);
+  e.U64(s.delta_bytes);
+  e.U64(s.append_us);
+  e.U64(s.sync_us);
+  e.U64(s.read_us);
+  e.U64(s.recovery_us);
+  e.U64(s.relocation_read_bytes);
+  e.U64(s.content_hits);
+  e.U64(s.content_ranges);
+  e.U64(s.data_appends);
+  e.U64(s.data_syncs);
+  e.U64(s.data_bytes);
+  e.U64(s.data_gc_bytes);
+  e.U64(s.data_gc_scanned);
+  e.U64(s.data_gc_retired);
+  e.U64(s.data_segments);
+  e.U64(s.data_storage_bytes);
+  e.U64(s.data_live_bytes);
+  e.U64(s.sparse_segments);
+  e.U64(s.reclaimed_bytes);
+  e.U64(s.cleaning_us);
+  e.U64(s.pending_unlinks);
+  e.U64(s.data_gc_read_bytes);
+  e.U64(s.data_gc_skipped);
+  e.U64(s.data_gc_pending);
+  e.U64(s.data_gc_catalog_scans);
+
+  return std::move(e.bytes);
+}
+bool DecodeStats(std::string_view bytes, Stats& s) {
+  Decoder d(bytes);
+  s.pages = d.U64();
+  s.tail_bytes = d.U64();
+  s.live_bytes = d.U64();
+  s.page_reads = d.U64();
+  s.read_ranges = d.U64();
+  s.gap_bytes = d.U64();
+  s.read_calls = d.U64();
+  s.page_hits = d.U64();
+  s.appends = d.U64();
+  s.syncs = d.U64();
+  s.mutations = d.U64();
+  s.collections = d.U64();
+  s.copied_bytes = d.U64();
+  s.replay_bytes = d.U64();
+  s.segments = d.U64();
+  s.storage_bytes = d.U64();
+  s.checkpoint_bytes = d.U64();
+  s.recovery_page_bytes = d.U64();
+  s.relocated_bytes = d.U64();
+  s.appended_bytes = d.U64();
+  s.delta_pages = d.U64();
+  s.delta_records = d.U64();
+  s.delta_bytes = d.U64();
+  s.append_us = d.U64();
+  s.sync_us = d.U64();
+  s.read_us = d.U64();
+  s.recovery_us = d.U64();
+  s.relocation_read_bytes = d.U64();
+  s.content_hits = d.U64();
+  s.content_ranges = d.U64();
+  s.data_appends = d.U64();
+  s.data_syncs = d.U64();
+  s.data_bytes = d.U64();
+  s.data_gc_bytes = d.U64();
+  s.data_gc_scanned = d.U64();
+  s.data_gc_retired = d.U64();
+  s.data_segments = d.U64();
+  s.data_storage_bytes = d.U64();
+  s.data_live_bytes = d.U64();
+  s.sparse_segments = d.U64();
+  s.reclaimed_bytes = d.U64();
+  s.cleaning_us = d.U64();
+  s.pending_unlinks = d.U64();
+  s.data_gc_read_bytes = d.U64();
+  s.data_gc_skipped = d.U64();
+  s.data_gc_pending = d.U64();
+  s.data_gc_catalog_scans = d.U64();
+
+  return d.Done();
+}
+kytestore::PeerOptions PeerConfig(const Options& o, bool client, const Resources& resources) {
+  kytestore::PeerOptions p{};
+  p.advertise_ipv4 = p.bind_ipv4 = o.ipv4;
+  p.port = o.port;
+  p.read_only = client;
+  p.timeout_ms = kTimeoutMs;
+  // Every admitted caller and shared helper can target the same owner. Keep
+  // enough channels to avoid a local BUSY triggering topology refreshes.
+  p.max_per_peer = client ? resources.max_calls + resources.parallelism - 1 : 1;
+  p.workers = resources.workers;
+  // The wire limits include framing for a full create request and a full whole-file read reply.
+  p.max_message_bytes = kMessageBytes;
+  p.max_inbound = client ? 16 : std::max(64u, resources.workers * 8);
+  p.max_outbound = std::clamp<uint32_t>(o.shard_count, std::max(32u, p.max_per_peer), 256);
+  // Refresh every 1.5 seconds in steady state (half the cache lifetime, capped
+  // at one sixth of the default 9 s membership). Misses still trigger an early refresh.
+  p.route_cache_ms = 3000;
+  return p;
+}
+}  // namespace neofs

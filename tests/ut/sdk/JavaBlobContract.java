@@ -289,6 +289,25 @@ public class JavaBlobContract {
                 fails(BlobStatus.REQUEST_TOO_LARGE, () -> reader.call(destination, new byte[4097]));
                 fails(BlobStatus.REQUEST_TOO_LARGE, () -> reader.call(destination, new byte[]{5}));
                 check(Arrays.equals(writer.call(sender, bytes), bytes));
+                var requests = new ArrayList<CompletableFuture<byte[]>>();
+                for (int i = 0; i < 8; ++i) {
+                    var input = bytes.clone();
+                    requests.add(reader.callAsync(destination, input));
+                    input[0] = 1;
+                }
+                for (var future : requests) check(Arrays.equals(future.get(3, TimeUnit.SECONDS), bytes));
+                check(reader.callAsync(destination, new byte[0]).get(3, TimeUnit.SECONDS).length == 0);
+                var largest = new byte[4096];
+                largest[4095] = 99;
+                check(Arrays.equals(reader.callAsync(destination, largest).get(3, TimeUnit.SECONDS), largest));
+                fails(BlobStatus.REQUEST_TOO_LARGE, () -> reader.callAsync(destination, new byte[4097]));
+                try {
+                    reader.callAsync(destination, new byte[]{1}).join();
+                    throw new AssertionError("Async handler error lost");
+                } catch (CompletionException completion) {
+                    check(completion.getCause() instanceof BlobException error &&
+                          error.status().equals(new BlobStatus(BlobStatus.CONFLICT, BlobStatus.IO_TIMEOUT)));
+                }
                 for (int i = 0; i < 64; ++i) check(Arrays.equals(reader.call(destination, bytes), bytes));
 
                 // A close racing a blocked request must stop admission and retain the native peer until completion.
@@ -313,6 +332,7 @@ public class JavaBlobContract {
                 closing.get(3, TimeUnit.SECONDS);
             }
             fails(BlobStatus.CLOSED, reader::info);
+            fails(BlobStatus.CLOSED, () -> reader.callAsync(destination, new byte[0]));
             writer.stopHeartbeat();
             writer.stopHeartbeat();
             fails(BlobStatus.CLOSED, () -> writer.call(destination, new byte[0]));
@@ -426,13 +446,25 @@ public class JavaBlobContract {
                 byte[] next = {4, 5};
                 var second = writer.appendAsync(next, 5000);
                 next[0] = 88;
+                var publication = writer.syncBlobMetaAsync();
                 var third = writer.appendAsync(new byte[]{6}, 5000);
-                check(writer.sync() == 7 && second.join().offset() == 4 && third.join().offset() == 6);
+                check(writer.syncBlobMeta() == 7 && second.join().offset() == 4 && third.join().offset() == 6);
+                check(publication.get(10, TimeUnit.SECONDS) == 6);
+                var again = writer.syncBlobMetaAsync();
+                var closing = writer.closeAsync();
+                fails(BlobStatus.CLOSED, () -> writer.appendAsync(first));
+                fails(BlobStatus.CLOSED, writer::syncBlobMetaAsync);
+                closing.cancel(false);
+                // The native close and its internal release survive cancellation of the first observer.
+                writer.closeAsync().get(10, TimeUnit.SECONDS);
+                check(again.get(10, TimeUnit.SECONDS) == 7);
             }
             check(client.stat(id).publishedEnd() == 7 && client.ftruncate(id, 0) == 0);
             byte[] expected = {0, (byte)255, 2, 3, 4, 5, 6};
             var reader = client.open(id, BlobClient.Mode.READ_ONLY);
             try (reader) {
+                fails(BlobStatus.INVALID_ARGUMENT, reader::syncBlobMeta);
+                fails(BlobStatus.INVALID_ARGUMENT, () -> reader.syncBlobMetaAsync().join());
                 check(Arrays.equals(reader.pread(0, 100, 5000), expected));
                 check(reader.preadAsync(7, 5).join().length == 0);
                 fails(BlobStatus.OUT_OF_RANGE, () -> reader.preadAsync(8, 0).join());
@@ -460,6 +492,17 @@ public class JavaBlobContract {
             detached.release();
             detached.release();
             for (var read : reads) check(Arrays.equals(read.get(10, TimeUnit.SECONDS), expected));
+            var draining = client.open(id, BlobClient.Mode.READ_ONLY);
+            var lastRead = draining.preadAsync(0, expected.length);
+            var finalClose = draining.closeAsync();
+            draining.close();
+            finalClose.get(10, TimeUnit.SECONDS);
+            check(Arrays.equals(lastRead.get(10, TimeUnit.SECONDS), expected));
+            var cancelled = client.open(id, BlobClient.Mode.READ_ONLY);
+            var inFlight = cancelled.preadAsync(0, expected.length);
+            cancelled.closeAsync().cancel(false);
+            cancelled.release();
+            check(Arrays.equals(inFlight.get(10, TimeUnit.SECONDS), expected));
             client.truncate(id, 4);
             check(client.stat(id).publishedEnd() == 4);
             client.delete(id);

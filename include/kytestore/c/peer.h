@@ -4,6 +4,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+enum { KYTESTORE_PEER_DEFAULT_MESSAGE_BYTES = 1u << 20 };
 typedef struct kytestore_peer kytestore_peer_t;
 typedef struct kytestore_peer_reply kytestore_peer_reply_t;
 typedef struct {
@@ -32,6 +33,17 @@ typedef struct {
   const char* data;  // SDK-owned response, may contain any bytes. Release with peer_bytes_free.
   size_t size;       // Response length in bytes.
 } kytestore_peer_bytes_t;
+// The completion owns the response, including when it transfers the bytes to another thread.
+// Call peer_bytes_free once after consuming it. This callback must not block or close its peer.
+typedef void (*kytestore_peer_done_t)(void* context, kytestore_blob_status_t status, kytestore_peer_bytes_t response);
+typedef struct {
+  void* context;               // Caller state retained through the completion.
+  kytestore_peer_done_t done;  // Required. Invoked once on successful submission.
+} kytestore_peer_completion_t;
+typedef struct {
+  void* context;                     // Caller storage used only during the synchronous call.
+  char* (*allocate)(void*, size_t);  // Supply writable space for the entire nonempty reply, or return NULL.
+} kytestore_peer_sink_t;
 // The callback may run concurrently. Input and reply sink are valid only during this invocation.
 // Copy a response into the sink before returning. An error status discards response bytes.
 typedef kytestore_blob_status_t (*kytestore_peer_handler_t)(void* context, uint64_t source_sdk_id,
@@ -39,6 +51,11 @@ typedef kytestore_blob_status_t (*kytestore_peer_handler_t)(void* context, uint6
                                                             kytestore_peer_reply_t* reply);
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_reply_set(kytestore_peer_reply_t*,
                                                                          kytestore_blob_string_view_t);
+// Transfer a response without copying. On success release(context) runs once after last use,
+// even if the handler fails or the connection breaks. On rejection the handler retains ownership.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_reply_take(kytestore_peer_reply_t*,
+                                                                          kytestore_blob_string_view_t,
+                                                                          void (*release)(void*), void* context);
 // Validate local settings before committing a plugin's durable configuration.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_validate_options(kytestore_peer_options_t);
 // Pass a nonempty shard set. Set background to 1 to warm the directory on open and refresh
@@ -61,13 +78,25 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_topology(k
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_call(kytestore_peer_t*, uint64_t destination_sdk_id,
                                                                     kytestore_blob_string_view_t request,
                                                                     kytestore_peer_bytes_t* response);
+// Receive into caller storage. Discard any partially filled buffer on failure.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_call_into(kytestore_peer_t*, uint64_t destination_sdk_id,
+                                                                         kytestore_blob_string_view_t request,
+                                                                         kytestore_peer_sink_t);
+// Request bytes must be stable until done. OK transfers completion responsibility to the SDK.
+// A rejected submission never calls done. The callback may run before this function returns.
+// Deadlines include queueing and discovery. A lost reply after transmission is OUTCOME_UNKNOWN.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_call_async(kytestore_peer_t*,
+                                                                          uint64_t destination_sdk_id,
+                                                                          kytestore_blob_string_view_t request,
+                                                                          kytestore_peer_completion_t);
 // Irreversibly stop heartbeats, route refresh and peer traffic without waiting for callbacks.
 // An in-flight renewal can still commit. The registration expires naturally unless closed first.
 // Safe from a handler. The owner must still close the handle after draining its callers.
 KYTESTORE_BLOB_API void kytestore_blob_peer_stop_heartbeat(kytestore_peer_t*);
 KYTESTORE_BLOB_API kytestore_peer_info_t kytestore_blob_peer_info(kytestore_peer_t*);
 KYTESTORE_BLOB_API void kytestore_blob_peer_bytes_free(kytestore_peer_bytes_t*);
-// Stop admitting calls and wait for all application calls to return before closing. Call outside handlers.
+// Stop admitting calls and wait for all application calls to return before closing. Close drains accepted asynchronous
+// calls. Call outside handlers and completions.
 KYTESTORE_BLOB_API void kytestore_blob_peer_close(kytestore_peer_t*);
 #ifdef __cplusplus
 }

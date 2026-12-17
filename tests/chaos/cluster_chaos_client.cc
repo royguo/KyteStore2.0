@@ -105,7 +105,9 @@ class ClusterClient {
       auto writer = Writer();
       Require(Write(writer, step_, false) == base_.size(), "write before losing the Seal target");
       Signal("READY");
-      Check(writer.Close(), "publish the acknowledged EOF with an offline disk");
+      Completion close;
+      Check(writer.CloseAsync(close), "queue Close with an offline disk");
+      Check(close.Wait(), "publish the acknowledged EOF with an offline disk");
       Signal("PUBLISHED");
       return;
     }
@@ -116,7 +118,9 @@ class ClusterClient {
       Require(Write(writer, step_, false) == base_.size(), "append before taking every disk offline");
       Signal("READY");
       uint64_t end = 0;
-      Check(writer.Sync(end), "publish while every CS is stopped");
+      Completion published;
+      Check(writer.SyncBlobMetaAsync(end, published), "queue publication while every CS is stopped");
+      Check(published.Wait(), "publish while every CS is stopped");
       Require(end == base_.size() + step_.size(), "wrong published EOF");
       BlobStat state{};
       Check(sdk_.StatBlob(id_, state), "read catalog while the data plane is stopped");
@@ -196,7 +200,8 @@ class ClusterClient {
             ++retries;
           } while (retries < 256 || std::chrono::steady_clock::now() < until);
           uint64_t end = 0;
-          Require(writer.Sync(end).code == KYTESTORE_OUTCOME_UNKNOWN && !end, "Sync certified an unresolved range");
+          Require(writer.SyncBlobMeta(end).code == KYTESTORE_OUTCOME_UNKNOWN && !end,
+                  "Sync certified an unresolved range");
           std::string metrics;
           Check(sdk_.GetMetricsText(metrics), "collect application retry metrics");
           Require(metrics.find("kytestore_sdk_blob_append_failure_map_refreshes_total 1\n") != std::string::npos,
@@ -421,7 +426,7 @@ class ClusterClient {
           continue;
         }
         uint64_t published = 0;
-        Check(writer.Sync(published), "publish live tail before cutting");
+        Check(writer.SyncBlobMeta(published), "publish live tail before cutting");
         Require(published == base_.size() + 4 * part, "unpublished chaos tail");
         Signal("READY");
         uint64_t actual = UINT64_MAX;
@@ -497,14 +502,16 @@ class ClusterClient {
       Check(sdk_.CreateBlob(options_, id_), "create resize Blob");
       uint64_t synced = UINT64_MAX, first = UINT64_MAX;
       auto writer = Writer();
-      Check(writer.Sync(synced), "sync empty writer");
+      Check(writer.SyncBlobMeta(synced), "sync empty writer");
       Require(!synced, "empty barrier returned data");
       for (size_t i = 0; i != 4; ++i) {
         // Queue a write then immediately enqueue the barrier on the same handle.
         BlobAppendResult appended{};
         Completion done;
         Check(writer.AppendAsync(bytes.substr(i * part, part), appended, done), "queue before Sync");
-        Check(writer.Sync(synced), "sync admitted Append");
+        Completion publish;
+        Check(writer.SyncBlobMetaAsync(synced, publish), "queue behind admitted Append");
+        Check(publish.Wait(), "publish admitted Append");
         Check(done.Wait(), "complete ordered Append");
         Require(appended.offset == i * part && synced == (i + 1) * part, "Sync passed an admitted Append");
         if (i != 3) {
@@ -512,7 +519,7 @@ class ClusterClient {
           writer = Writer();
         }
       }
-      Check(writer.Sync(synced), "repeat unchanged barrier");
+      Check(writer.SyncBlobMeta(synced), "repeat unchanged barrier");
       Check(sdk_.TruncateBlob(id_, synced), "truncate to the live EOF");
       Require(sdk_.FTruncateBlob(id_, synced + 1, first).code == KYTESTORE_OUT_OF_RANGE && !first, "invalid front cut");
       // A full writer reopened before the head release starts without a prepared group.
@@ -527,7 +534,7 @@ class ClusterClient {
       Check(sdk_.FTruncateBlob(id_, 0, first), "repeat an older front cut");
       Require(first == 2 * part, "front cut regressed");
       Require(Write(writer, bytes.substr(synced), false) == 4 * part, "released bytes did not replenish capacity");
-      Check(writer.Sync(synced), "sync above original absolute capacity");
+      Check(writer.SyncBlobMeta(synced), "sync above original absolute capacity");
       Require(synced == 6 * part, "barrier after front cut lost the absolute position");
       if (aw) Require(sdk_.TruncateBlob(id_, cut + 1).code == KYTESTORE_INVALID_ARGUMENT, "unaligned EC_AW tail cut");
       Check(sdk_.TruncateBlob(id_, cut), "fence the live writer and cut a retained group");
@@ -535,9 +542,11 @@ class ClusterClient {
       Require(!writer.Append(marker_, late).ok() && !late.length, "stale writer appended after truncation");
       auto successor = Writer();
       Require(Write(successor, marker_, false) == cut, "replacement writer did not resume at cut");
-      Check(successor.Sync(synced), "sync replacement suffix");
+      Check(successor.SyncBlobMeta(synced), "sync replacement suffix");
       Require(synced == cut + marker_.size(), "wrong replacement durable end");
-      Check(successor.Close(), "close successor");
+      Completion closed;
+      Check(successor.CloseAsync(closed), "submit successor close");
+      Check(closed.Wait(), "close successor");
     } else
       Check(sdk_.LookupBlobId(name_, id_), "resolve resized Blob after restart");
 
@@ -548,7 +557,7 @@ class ClusterClient {
     BlobHandle reader;
     Check(sdk_.OpenBlob(id_, BlobOpenMode::ReadOnly, reader), "open retained interval");
     uint64_t rejected = 7;
-    Require(reader.Sync(rejected).code == KYTESTORE_INVALID_ARGUMENT && !rejected,
+    Require(reader.SyncBlobMeta(rejected).code == KYTESTORE_INVALID_ARGUMENT && !rejected,
             "reader accepted a durability barrier");
     char byte = 0;
     size_t got = 1;

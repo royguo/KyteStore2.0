@@ -1,0 +1,100 @@
+#include "index/filesystem.h"
+
+namespace neofs {
+constexpr size_t kInlineUnlinkLimit = 1u << 20;
+constexpr size_t kReapLimit = 256;
+static Status InvalidRetirement() { return Error(KYTESTORE_CORRUPTION); }
+
+// A small file is released with its name. A large inode leaves one durable
+// queue row in the same atomic edit. Open handles delay both paths until the
+// last close. The row is keyed by inode, so a reused name is independent.
+Status FileSystem::DeleteFile(Tables& t, Inode id, bool only_if_unlinked) {
+  File f;
+  Files files(t, data_, config_.inlined_filesize_upper_limit);
+  auto s = files.Load(id, f);
+  if (!s.ok() || (only_if_unlinked && !f.unlinked)) return s;
+  std::vector<std::pair<uint64_t, std::string>> handles;
+  s = t.Scan(kOpenFiles, id, 0, handles, 1);
+  if (!s.ok()) return s;
+  if (handles.empty()) {
+    if (f.size <= kInlineUnlinkLimit) return files.Remove(id, f);
+    Encoder e;
+    e.U64(f.size);
+    s = t.Put(kRetiredFiles, id, 0, std::move(e.bytes));
+    if (!s.ok()) return s;
+  }
+  f.unlinked = true;
+  return files.Store(id, f);
+}
+
+// The surviving mappings are the cursor. Drop them and release their usage
+// together. A restart can only see whole committed slices. The queue row
+// disappears in the same edit as the first block and the inode itself.
+Status FileSystem::ReapFile(bool& changed) {
+  const auto& index = journal_.Pages();
+  const auto it = index.lower_bound({kRetiredFiles, {}});
+  if (it == index.end() || it->first.directory != kRetiredFiles) return {};
+  Inode id;
+  uint64_t size;
+  {
+    Page scratch;
+    PageView v;
+    auto s = journal_.View(it->first, scratch, v);
+    if (!s.ok()) return s;
+    const auto& rows = v.Rows(scratch);
+    if (rows.empty()) return InvalidRetirement();
+    const auto& [key, row] = *rows.begin();
+    id = key.rank;
+    if (!NumericKey(key.name) || NumberAt(key.name, 9) || !Local(id) || !Sequence(id) || IsStriped(id) || !row.embedded)
+      return InvalidRetirement();
+    Decoder d(std::get<std::string>(row.data));
+    size = d.U64();
+    if (!d.Done()) return InvalidRetirement();
+  }
+  // Very small experimental metadata segments may need a narrower edit.
+  for (size_t limit = kReapLimit; limit; limit /= 2) {
+    Tables t(journal_);
+    Files files(t, data_, config_.inlined_filesize_upper_limit);
+    File file;
+    auto s = files.Load(id, file);
+    if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? InvalidRetirement() : s;
+    if (!file.unlinked || file.size != size) return InvalidRetirement();
+    std::vector<std::pair<uint64_t, std::string>> handles;
+    s = t.Scan(kOpenFiles, id, 0, handles, 1);
+    if (!s.ok()) return s;
+    if (!handles.empty()) return InvalidRetirement();
+    bool complete = false;
+    s = files.Reap(id, file, limit, complete);
+    if (s.ok() && complete) s = t.Drop(kRetiredFiles, id);
+    if (s.ok()) s = t.Stage(config_.capacity);
+    if (s.code == KYTESTORE_NO_SPACE && limit > 1) continue;
+    changed = s.ok();
+    return s;
+  }
+  return Error(KYTESTORE_INTERNAL);
+}
+// Prefer dropping dead mappings to moving their bytes. Under sustained
+// deletes, reserve one in seventeen edits for the data cleaner, otherwise
+// fully dead Blobs may remain reachable for the entire import. Never mix
+// two private edits or their rollback boundaries in the same FIFO turn.
+Status FileSystem::Maintain(bool force, Reply& out) {
+  const bool enabled = config_.gc_ms || force;
+  const bool yield = enabled && release_turns_ >= 16;
+  if (!yield) {
+    bool changed = false;
+    auto s = Expire(changed);
+    if (s.ok() && !changed) s = ReapFile(changed);
+    if (!s.ok()) return s;
+    if (changed) {
+      if (enabled) ++release_turns_;
+      out.data = "more";
+      return {};
+    }
+    if (!enabled) return {};
+  }
+  release_turns_ = 0;
+  auto s = cleaner_.Step(config_, journal_, data_, force, Now());
+  if (s.ok() && (yield || cleaner_.More())) out.data = "more";
+  return s;
+}
+}  // namespace neofs

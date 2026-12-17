@@ -1,13 +1,24 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "io_kytestore_Native.h"
 #include "kytestore/c/blob.h"
+#include "kytestore/c/peer.h"
 
 namespace kytestore::jni {
+kytestore_peer_t* PeerRuntime(jlong peer, uint32_t& limit);
+// One immutable snapshot for an asynchronous request or a returned handler array.
+// No pin survives a JNI call, and the transport sends the snapshot directly.
+struct PeerPayload {
+  std::unique_ptr<char[]> data;  // Uninitialized until GetByteArrayRegion finishes.
+  size_t size = 0;               // Bytes bounded by the configured peer limit.
+  kytestore_blob_status_t Copy(JNIEnv*, uint32_t limit, jbyteArray);
+  kytestore_blob_string_view_t View() const { return {data.get(), size}; }
+};
 inline kytestore_blob_client_t* Client(jlong value) { return reinterpret_cast<kytestore_blob_client_t*>(value); }
 inline kytestore_blob_id_t Id(jlong high, jlong low) {
   return {static_cast<uint64_t>(high), static_cast<uint64_t>(low)};

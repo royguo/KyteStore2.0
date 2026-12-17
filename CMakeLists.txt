@@ -147,7 +147,8 @@ set_target_properties(kyte_recovery_read_planner PROPERTIES POSITION_INDEPENDENT
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 add_library(kytestore_sdk SHARED
   src/sdk/c_api/blob_client.cc src/sdk/c_api/blob_config.cc src/sdk/topology/api.cc src/sdk/topology/resource_api.cc
-  src/sdk/peer/api.cc src/sdk/peer/runtime.cc src/sdk/peer/routes.cc src/sdk/peer/pool.cc src/sdk/peer/listener.cc src/sdk/peer/wire.cc
+  src/sdk/peer/api.cc src/sdk/peer/async.cc src/sdk/peer/runtime.cc src/sdk/peer/routes.cc src/sdk/peer/pool.cc
+  src/sdk/peer/listener.cc src/sdk/peer/wire.cc
   src/sdk/core/blob_directory.cc src/sdk/core/blob_names.cc src/sdk/core/blob_prefix.cc
   src/sdk/core/blob_connections.cc src/sdk/core/blob_sessions.cc
   src/sdk/core/blob_io.cc src/sdk/core/blob_close.cc src/sdk/core/blob_resize.cc src/sdk/core/blob_private_groups.cc
@@ -160,7 +161,7 @@ target_include_directories(kytestore_sdk PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(kytestore_sdk PRIVATE kyte_internal_headers Threads::Threads kyte_settings
   kyte_coordinator_client kyte_stripe_encoder kyte_recovery_read_planner)
-set_target_properties(kytestore_sdk PROPERTIES EXPORT_NAME sdk VERSION 18.0.0 SOVERSION 18
+set_target_properties(kytestore_sdk PROPERTIES EXPORT_NAME sdk VERSION 19.0.0 SOVERSION 19
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON INSTALL_RPATH "$ORIGIN")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(kytestore_sdk PRIVATE -Wl,--no-undefined "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/sdk/c_api/blob.map")

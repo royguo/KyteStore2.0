@@ -30,7 +30,8 @@ class Worker {
 };
 
 struct Peer {
-  JavaVM* vm = nullptr;                 // JVM that owns the handler.
+  uint32_t limit = KYTESTORE_PEER_DEFAULT_MESSAGE_BYTES;  // Reject oversize arrays before allocating a snapshot.
+  JavaVM* vm = nullptr;                                   // JVM that owns the handler.
   jobject dispatcher = nullptr;         // Global reference kept until the last native handler has returned.
   jmethodID dispatch = nullptr;         // Dispatcher.dispatch(long, byte[], byte[][]).
   kytestore_peer_t* runtime = nullptr;  // Owned listener, connections and Coordinator membership.
@@ -50,8 +51,13 @@ struct Peer {
     if (status.code) return status;
     auto array = static_cast<jbyteArray>(env->GetObjectArrayElement(out, 0));
     if (!array) return {KYTESTORE_INTERNAL, 0};
-    Bytes response(env, array);
-    return response ? kytestore_blob_peer_reply_set(reply, response.view()) : oom;
+    PeerPayload response;
+    auto s = response.Copy(env, limit, array);
+    if (s.code) return s;
+    s = kytestore_blob_peer_reply_take(
+        reply, response.View(), [](void* p) { delete[] static_cast<char*>(p); }, response.data.get());
+    if (!s.code) response.data.release();
+    return s;
   }
 
   static kytestore_blob_status_t Handle(void* context, uint64_t source, kytestore_blob_string_view_t request,
@@ -73,6 +79,21 @@ struct Peer {
 };
 
 static Peer* Connection(jlong peer) { return reinterpret_cast<Peer*>(peer); }
+kytestore_peer_t* PeerRuntime(jlong peer, uint32_t& limit) {
+  limit = Connection(peer)->limit;
+  return Connection(peer)->runtime;
+}
+kytestore_blob_status_t PeerPayload::Copy(JNIEnv* env, uint32_t limit, jbyteArray array) {
+  auto n = env->GetArrayLength(array);
+  if (static_cast<size_t>(n) > limit) return {KYTESTORE_REQUEST_TOO_LARGE, 0};
+  if (!n) return {};
+  data.reset(new (std::nothrow) char[n]);
+  if (!data) return {KYTESTORE_OUT_OF_MEMORY, 0};
+  env->GetByteArrayRegion(array, 0, n, reinterpret_cast<jbyte*>(data.get()));
+  if (env->ExceptionCheck()) return {KYTESTORE_OUT_OF_MEMORY, 0};
+  size = n;
+  return {};
+}
 static bool ReadOptions(JNIEnv* env, jintArray input, kytestore_peer_options_t& o) {
   jint v[13];
   env->GetIntArrayRegion(input, 0, 13, v);
@@ -112,6 +133,7 @@ JNIEXPORT jlong JNICALL Java_io_kytestore_Native_openPeer(JNIEnv* env, jclass, j
     Check(env, {KYTESTORE_OUT_OF_MEMORY, 0});
     return 0;
   }
+  if (options.max_message_bytes) peer->limit = options.max_message_bytes;
   if (env->GetJavaVM(&peer->vm) != JNI_OK) {
     Check(env, {KYTESTORE_INTERNAL, 0});
     return 0;

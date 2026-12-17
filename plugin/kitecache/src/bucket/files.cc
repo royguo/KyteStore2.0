@@ -112,7 +112,7 @@ Status RemoteFiles::WriteDirectory(std::string_view bytes, BlobId& next) const {
     offset += part.size();
   }
   uint64_t end = 0;
-  if (s.ok()) s = writer.Sync(end);
+  if (s.ok()) s = writer.SyncBlobMeta(end);
   if (s.ok() && end != bytes.size()) s = {KYTESTORE_CORRUPTION, "incomplete directory"};
   auto closed = writer.Close();
   if (s.ok()) s = closed;

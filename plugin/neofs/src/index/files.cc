@@ -1,0 +1,374 @@
+#include "index/files.h"
+
+#include "index/extent_index.h"
+
+namespace neofs {
+static Status Damage() { return Error(KYTESTORE_CORRUPTION); }
+template <class Bytes>
+std::string BasicFile<Bytes>::Encode() const {
+  Encoder e;
+  e.VarUInt(size);
+  e.U8((unlinked ? 4 : 0) | (first.length ? 2 : !small.empty() ? 1 : 0));
+  if (first.length)
+    e.bytes += first.Encode();
+  else
+    e.bytes += small;
+  return std::move(e.bytes);
+}
+template <class Bytes>
+bool BasicFile<Bytes>::Decode(std::string_view bytes) {
+  *this = {};
+  Decoder d(bytes);
+  size = d.VarUInt();
+  auto kind = d.U8();
+  if (size > INT64_MAX || kind > 6) return false;
+  unlinked = kind & 4;
+  if ((kind & 3) == 2) {
+    if (!first.Decode(0, d.Take(d.Left())) || first.length > size) return false;
+  } else if ((kind & 3) == 1) {
+    if (!size || size > kMaxInlinedFileSize) return false;
+    small = d.Take(size);
+  } else if (kind & 3)
+    return false;
+  return d.Done();
+}
+template struct BasicFile<std::string>;
+template struct BasicFile<std::string_view>;
+Status Files::Load(Inode id, File& f) {
+  std::string bytes;
+  auto s = t_.Get(kInodes, id, 0, bytes);
+  if (!s.ok()) return s;
+  return f.Decode(bytes) ? Status{} : Damage();
+}
+Status Files::Store(Inode id, const File& f) { return t_.Put(kInodes, id, 0, f.Encode()); }
+Status Files::Block(Inode id, const File& f, uint64_t index, Payload& ref) {
+  FileExtent range;
+  auto s = ExtentIndex(t_, id).Find(f.first, index, range);
+  if (!s.ok()) return s;
+  if (!range.Fits(f.size)) return Damage();
+  ref = range.length ? range.At(index) : Payload{};
+  return {};
+}
+Status Files::Read(Inode id, const File& f, uint64_t offset, size_t n, std::string& out) {
+  std::vector<ContentRead> reads;
+  auto s = PlanRead(id, f, offset, n, out, reads);
+  return s.ok() ? log_.Read(reads) : s;
+}
+Status Files::PlanRead(Inode id, const File& f, uint64_t offset, size_t n, std::string& out,
+                       std::vector<ContentRead>& reads) {
+  out.clear();
+  if (offset >= f.size || !n) return {};
+  n = std::min<uint64_t>(n, f.size - offset);
+  if (!f.small.empty()) {
+    out = f.small.substr(offset, n);
+    return {};
+  }
+  const auto first = offset / kMaxFileBytes, last = (offset + n - 1) / kMaxFileBytes;
+  // A complete record replaces the entire result, even at a nonzero
+  // offset in a fragmented file. Only holes and partial records need padding.
+  if (first == last && offset % kMaxFileBytes == 0) {
+    Payload p;
+    auto s = Block(id, f, first, p);
+    if (!s.ok()) return s;
+    if (p.length == n) {
+      reads.push_back({p, &out});
+    } else {
+      out.assign(n, 0);
+      if (p.length) reads.push_back({p, &out, 0, 0, static_cast<uint32_t>(std::min<size_t>(n, p.length))});
+    }
+    return {};
+  }
+  out.assign(n, 0);
+  // Large reads are typically a scan. Existing cache hits are still reusable,
+  // but a scan cannot replace the entire probationary queue on every call.
+  const bool admit = n < (64u << 10);
+  ExtentIndex index(t_, id);
+  FileExtent range = f.first;
+  for (auto i = first; i <= last; ++i) {
+    if (!range.Contains(i)) {
+      auto s = index.Find(f.first, i, range);
+      if (!s.ok()) return s;
+      if (!range.length) continue;
+      if (!range.Fits(f.size)) return Damage();
+    }
+    auto p = range.At(i);
+    auto start = i * kMaxFileBytes;
+    auto begin = std::max(start, offset);
+    auto end = std::min(start + p.length, offset + n);
+    if (begin < end)
+      reads.push_back({p, &out, static_cast<uint32_t>(begin - start), static_cast<uint32_t>(begin - offset),
+                       static_cast<uint32_t>(end - begin), admit});
+  }
+  return {};
+}
+// Coalesce the whole write before editing any index page. A new Blob,
+// a logical gap or a short record closes the current range. Insert also
+// checks starts from earlier appends and neighboring leaves.
+Status Files::Place(File& file, std::span<const DataLog::Pending> writes) {
+  while (!writes.empty()) {
+    auto id = writes.front().inode;
+    auto range = FileExtent::Single(writes.front().index, *writes.front().address);
+    writes = writes.subspan(1);
+    while (!writes.empty() && writes.front().inode == id &&
+           range.Merge(FileExtent::Single(writes.front().index, *writes.front().address)))
+      writes = writes.subspan(1);
+    auto s = ExtentIndex(t_, id).Insert(file.first, range, file.Blocks());
+    if (!s.ok()) return s;
+  }
+  return {};
+}
+
+Status Files::Discard(Inode id, File& file, uint64_t begin, uint64_t end) {
+  std::vector<FileExtent> removed;
+  auto s = ExtentIndex(t_, id).Cut(file.first, begin, std::min(end, file.Blocks()), removed);
+  return s.ok() ? log_.ReleaseMany(t_, removed) : s;
+}
+
+Status Files::Relocate(std::span<const Payload> old, std::span<const DataLog::Pending> writes) {
+  if (old.size() != writes.size()) return Damage();
+  auto s = log_.AppendMany(t_, writes, DataLog::Stream::Relocation);
+  if (!s.ok()) return s;
+  // The cleaner can copy only part of a long run. Recheck the exact
+  // discarded slices, then publish both sides and their new addresses
+  // under the same owner edit, including any change to the inode.
+  std::vector<FileExtent> removed;
+  while (!writes.empty()) {
+    auto id = writes.front().inode;
+    size_t count = 1;
+    while (count < writes.size() && writes[count].inode == id && writes[count].index == writes[0].index + count)
+      ++count;
+    File file;
+    s = Load(id, file);
+    if (!s.ok()) return s;
+    auto first = file.first;
+    const auto begin = writes.front().index;
+    removed.clear();
+    s = ExtentIndex(t_, id).Cut(file.first, begin, begin + count, removed);
+    if (!s.ok()) return s;
+    size_t checked = 0;
+    for (const auto& range : removed) {
+      for (auto i = range.block; i < range.End(); ++i) {
+        if (checked >= count || i != begin + checked || range.At(i) != old[checked]) return Damage();
+        ++checked;
+      }
+    }
+    if (checked != count) return Damage();
+    s = log_.ReleaseMany(t_, removed);
+    if (s.ok()) s = Place(file, writes.first(count));
+    if (s.ok() && first != file.first) s = Store(id, file);
+    if (!s.ok()) return s;
+    old = old.subspan(count);
+    writes = writes.subspan(count);
+  }
+  return {};
+}
+
+Status Files::Resize(Inode id, File& f, uint64_t size) {
+  if (size > INT64_MAX) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (size == f.size) return {};
+  Status s;
+  if (!f.small.empty()) {
+    if (size <= limit_) {
+      f.small.resize(size, 0);
+    } else {
+      f.small.resize(std::min<uint64_t>(size, f.size));
+      Payload p;
+      s = log_.Append(t_, id, 0, f.small, p);
+      if (!s.ok()) return s;
+      f.first = FileExtent::Single(0, p);
+      f.small.clear();
+    }
+  } else if (size < f.size) {
+    const auto idx = size / kMaxFileBytes;
+    const auto n = size % kMaxFileBytes;
+    std::string keep;
+    if (n) {
+      Payload tail;
+      s = Block(id, f, idx, tail);
+      if (!s.ok()) return s;
+      if (tail.length > n) {
+        s = Read(id, f, idx * kMaxFileBytes, n, keep);
+        if (!s.ok()) return s;
+      }
+    }
+    s = Discard(id, f, idx + (n && keep.empty()), f.Blocks());
+    if (!s.ok()) return s;
+    if (!keep.empty()) {
+      Payload p;
+      s = log_.Append(t_, id, idx, keep, p);
+      if (s.ok()) s = ExtentIndex(t_, id).Insert(f.first, FileExtent::Single(idx, p), idx + 1);
+      if (!s.ok()) return s;
+    }
+  }
+  f.size = size;
+  return Store(id, f);
+}
+// Whole-file creates and overwrites share one append plan. Each source
+// Blob can release a run of old records in one usage edit. A failed plan
+// discards the private tables and the unsent tail together.
+Status Files::Assign(std::span<const Contents> input, Op operation) {
+  if (operation != Op::Create && operation != Op::Write) return Error(KYTESTORE_INTERNAL);
+  std::vector<FileExtent> previous;
+  std::vector<File> images(input.size());
+  if (operation == Op::Write) {
+    previous.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+      const auto& item = input[i];
+      File old;
+      auto s = Load(item.inode, old);
+      if (!s.ok()) return s;
+      if (old.unlinked) return Error(KYTESTORE_NOT_FOUND);
+      if (item.bytes.size() > limit_ && item.bytes.size() == old.size && old.size <= kMaxFileBytes)
+        images[i].first = old.first;
+      if (old.size <= kMaxFileBytes) {
+        if (old.first.length) previous.push_back(old.first);
+      } else {
+        s = ExtentIndex(t_, item.inode).Cut(old.first, 0, old.Blocks(), previous);
+        if (!s.ok()) return s;
+      }
+    }
+  }
+  size_t extra = 0, external = 0;
+  for (const auto& item : input) {
+    if (item.bytes.size() <= limit_) continue;
+    ++external;
+    extra += (item.bytes.size() - 1) / kMaxFileBytes;
+  }
+  // Pending writes borrow individual slots, so the address array must
+  // stay stable until all Blob appends have assigned their positions.
+  std::vector<Payload> addresses;
+  addresses.reserve(external + extra);
+  std::vector<DataLog::Pending> pending;
+  pending.reserve(external + extra);
+  for (size_t i = 0; i < input.size(); ++i) {
+    auto& file = images[i];
+    auto parts = input[i].bytes;
+    file.size = parts.size();
+    if (file.size <= limit_) {
+      file.small = parts;
+      continue;
+    }
+    uint64_t block = 0;
+    while (!parts.empty()) {
+      auto slice = parts.substr(0, kMaxFileBytes);
+      auto* target = &addresses.emplace_back();
+      const bool replaces = !block && file.first.length;
+      if (replaces) *target = file.first.At(0);
+      pending.push_back({input[i].inode, block++, slice, target, replaces});
+      parts.remove_prefix(slice.size());
+    }
+  }
+  auto s = log_.ReleaseMany(t_, previous);
+  if (s.ok()) s = log_.AppendMany(t_, pending);
+  if (!s.ok()) return s;
+  std::span<const DataLog::Pending> next(pending);
+  for (size_t i = 0; i < input.size(); ++i) {
+    auto& file = images[i];
+    if (file.size > limit_) {
+      auto blocks = file.Blocks();
+      file.first = {};
+      s = Place(file, next.first(blocks));
+      if (!s.ok()) return s;
+      next = next.subspan(blocks);
+    }
+    s = Store(input[i].inode, file);
+    if (!s.ok()) return s;
+  }
+  return {};
+}
+// Full replacements and appends borrow their input directly. Only the two
+// boundary images may need old bytes. Resolve both before editing usage so
+// a failed Blob read cannot have side effects on the output stream.
+Status Files::WriteBlocks(Inode id, File& f, uint64_t offset, std::string_view bytes) {
+  const auto end = offset + bytes.size();
+  const auto first = offset / kMaxFileBytes, last = (end - 1) / kMaxFileBytes;
+  const auto count = last - first + 1;
+  std::vector<Payload> addresses(count + 1);
+  std::vector<DataLog::Pending> writes;
+  writes.reserve(count + 1);
+  if (first && !f.small.empty()) writes.push_back({id, 0, f.small, &addresses.back()});
+  std::array<std::string, 2> images;
+  std::array<size_t, 2> boundary;
+  size_t edges = 0;
+  std::vector<ContentRead> reads;
+  for (auto i = first; i <= last; ++i) {
+    const auto start = i * kMaxFileBytes;
+    const auto left = std::max(start, offset), right = std::min(end, start + kMaxFileBytes);
+    Payload old{};
+    if (start < f.size && (count == 1 || left != start || right < start + kMaxFileBytes)) {
+      auto s = Block(id, f, i, old);
+      if (!s.ok()) return s;
+    }
+    if (left != start || right - start < std::max<size_t>(old.length, i ? 0 : f.small.size())) {
+      if (old.length)
+        reads.push_back({old, &images[edges]});
+      else if (!i)
+        images[edges] = f.small;
+      boundary[edges++] = writes.size();
+    }
+    auto* ref = &addresses[i - first];
+    const bool replaces = count == 1 && old.length;
+    if (replaces) *ref = old;
+    writes.push_back({id, i, bytes.substr(left - offset, right - left), ref, replaces});
+  }
+  auto s = log_.Read(reads);
+  if (!s.ok()) return s;
+  for (size_t i = 0; i < edges; ++i) {
+    auto& job = writes[boundary[i]];
+    auto& image = images[i];
+    const size_t at = job.index == first ? offset % kMaxFileBytes : 0;
+    if (at > image.size()) image.resize(at, 0);
+    image.replace(at, job.bytes.size(), job.bytes);
+    job.bytes = image;
+  }
+  s = Discard(id, f, first, last + 1);
+  if (s.ok()) s = log_.AppendMany(t_, writes);
+  if (!s.ok()) return s;
+  f.small.clear();
+  return Place(f, writes);
+}
+Status Files::Write(Inode id, File& f, uint64_t offset, std::string_view bytes) {
+  if (offset > INT64_MAX || bytes.size() > INT64_MAX - offset) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (bytes.empty()) return {};
+  auto end = offset + bytes.size();
+  auto size = std::max(end, f.size);
+  if (size <= limit_) {
+    if (f.first.length) {
+      if (offset || end < f.size) {
+        auto s = Read(id, f, 0, f.size, f.small);
+        if (!s.ok()) return s;
+      }
+      auto s = Discard(id, f, 0, 1);
+      if (!s.ok()) return s;
+    }
+    f.small.resize(size, 0);
+    f.small.replace(offset, bytes.size(), bytes);
+  } else {
+    auto s = WriteBlocks(id, f, offset, bytes);
+    if (!s.ok()) return s;
+  }
+  f.size = size;
+  return Store(id, f);
+}
+Status Files::Reap(Inode id, File& f, size_t limit, bool& complete) {
+  complete = false;
+  if (f.first.length || f.size > kMaxFileBytes) {
+    std::vector<FileExtent> removed;
+    // Keep a long inode-resident prefix in place. Reaping from its tail
+    // avoids allocating a new extent page just to make progress on a full shard.
+    const auto end = f.first.Blocks() > limit ? f.first.Blocks() : f.Blocks();
+    const auto begin = f.first.Blocks() > limit ? end - limit : 0;
+    auto s = ExtentIndex(t_, id).Cut(f.first, begin, end, removed, limit);
+    if (s.ok()) s = log_.ReleaseMany(t_, removed);
+    if (!s.ok()) return s;
+    for (const auto& range : removed) limit -= range.Blocks();
+    if (!limit) return Store(id, f);
+  }
+  complete = true;
+  return t_.Drop(kInodes, id);
+}
+Status Files::Remove(Inode id, File& f) {
+  bool complete = false;
+  return Reap(id, f, SIZE_MAX, complete);
+}
+}  // namespace neofs

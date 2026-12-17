@@ -47,6 +47,7 @@ add_executable(kytestore_ut
   sdk/blob_read_map_test.cc
   sdk/blob_read_planner_test.cc
   sdk/blob_recovery_read_planner_test.cc
+  sdk/peer_async_test.cc
   sdk/peer_connection_test.cc
   sdk/plugin_topology_test.cc
   sdk/blob_sdk_test.cc

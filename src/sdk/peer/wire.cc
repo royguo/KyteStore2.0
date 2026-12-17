@@ -40,7 +40,38 @@ void Socket::LowLatency(int fd) {
   int on = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
 }
-Status Socket::Connect(const Member& m, const Deadline& deadline, Socket& s) {
+// In the common case the whole frame fits in the socket buffer. A short write
+// resumes exactly where sendmsg stopped, even in the middle of the header.
+bool Socket::Write(int fd, const Wire::Frame& header, std::string_view body, const Deadline& d) {
+  if (d.Expired()) return false;
+  iovec parts[]{{const_cast<char*>(header.data()), header.size()}, {const_cast<char*>(body.data()), body.size()}};
+  msghdr message{};
+  message.msg_iov = parts;
+  message.msg_iovlen = body.empty() ? 1 : 2;
+  auto n = ::sendmsg(fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+  if (n < 0 && errno != EINTR && errno != EAGAIN) return false;
+  size_t sent = n > 0 ? size_t(n) : 0;
+  if (sent == header.size() + body.size()) return true;
+  if (sent < header.size() &&
+      !Transfer::Transfer(fd, {const_cast<char*>(header.data()) + sent, header.size() - sent}, true, d))
+    return false;
+  body.remove_prefix(sent > header.size() ? sent - header.size() : 0);
+  return Transfer::Transfer(fd, {const_cast<char*>(body.data()), body.size()}, true, d);
+}
+bool Socket::Read(int fd, std::span<char> bytes, const Deadline& d) {
+  if (bytes.empty()) return true;
+  if (d.Expired()) return false;
+  auto n = ::recv(fd, bytes.data(), bytes.size(), MSG_DONTWAIT);
+  if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) return false;
+  return Transfer::Transfer(fd, bytes.subspan(n > 0 ? n : 0), false, d);
+}
+bool Socket::Connected(int fd) {
+  int error = 0;
+  socklen_t n = sizeof(error);
+  return !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &n) && !error;
+}
+Status Socket::Start(const Member& m, Socket& s, bool& connecting) {
+  connecting = false;
   s.fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (s.fd < 0) return {KYTESTORE_UNAVAILABLE, 0};
   sockaddr_in addr{};
@@ -50,6 +81,12 @@ Status Socket::Connect(const Member& m, const Deadline& deadline, Socket& s) {
   LowLatency(s.fd);
   if (::connect(s.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) return {};
   if (errno != EINPROGRESS) return {KYTESTORE_UNAVAILABLE, 0};
+  connecting = true;
+  return {};
+}
+Status Socket::Connect(const Member& m, const Deadline& deadline, Socket& s) {
+  bool connecting;
+  if (auto status = Start(m, s, connecting); status.code || !connecting) return status;
   for (;;) {
     auto left = deadline.Remaining();
     if (!left) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
@@ -58,9 +95,7 @@ Status Socket::Connect(const Member& m, const Deadline& deadline, Socket& s) {
     int ready = ::ppoll(&event, 1, &wait, nullptr);
     if (ready < 0 && errno == EINTR) continue;
     if (!ready) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
-    int error = 0;
-    socklen_t n = sizeof(error);
-    if (ready < 0 || getsockopt(s.fd, SOL_SOCKET, SO_ERROR, &error, &n) || error) return {KYTESTORE_UNAVAILABLE, 0};
+    if (ready < 0 || !Connected(s.fd)) return {KYTESTORE_UNAVAILABLE, 0};
     return {};
   }
 }

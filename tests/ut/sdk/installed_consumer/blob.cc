@@ -38,7 +38,7 @@ int main() {
   assert(sdk.ListBlobNames({1, 2}, {}, 1, page).code == KYTESTORE_UNAVAILABLE);
   assert(sdk.UnlinkBlob({1, 2}, "other").code == KYTESTORE_UNAVAILABLE);
   kytestore::BlobHandle handle;
-  assert(handle.Sync(offset).code == KYTESTORE_CLOSED && !offset);
+  assert(handle.SyncBlobMeta(offset).code == KYTESTORE_CLOSED && !offset);
   kytestore::BlobAppendResult result{};
   Completion done;
   char buffer{};
@@ -49,5 +49,8 @@ int main() {
   kytestore::BlobReadRange ranges[] = {{0, &buffer, 1, 0, {}}};
   assert(handle.MultiPRead(ranges, 1).code == KYTESTORE_CLOSED);
   assert(handle.MultiPReadAsync(ranges, 1, done, 79).code == KYTESTORE_CLOSED);
+  offset = 93;
+  assert(handle.SyncBlobMetaAsync(offset, done).code == KYTESTORE_CLOSED && !offset);
   assert(done.calls == 0 && received == 0 && handle.Close().ok());
+  assert(handle.CloseAsync(done).ok() && done.calls == 1);
 }

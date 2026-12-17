@@ -1,0 +1,54 @@
+#pragma once
+#include <functional>
+
+#include "gc/cleaner.h"
+#include "index/directory.h"
+#include "index/move.h"
+
+namespace neofs {
+// Directory is the underlying ordered name index. Only the filesystem layer
+// joins names to files and publishes the two streams. All calls run on the
+// owner's FIFO, including maintenance and transaction participants.
+class FileSystem final : public Directory {
+ public:
+  FileSystem(const Config& c, Backend& b, std::function<uint64_t()> clock = {})
+      : Directory(c, b), clock_(std::move(clock)), data_(config_, b, journal_) {}
+  Status Open(PublishedPrefix expected = {});
+  Status Apply(const Request&, Reply&);
+  Status ReadGroup(std::span<const Request* const>, Reply&);
+  // A successful call with staged=false leaves the original FIFO untouched.
+  Status TryWriteRanges(std::span<const Request* const>, std::span<uint64_t> offsets, bool& staged);
+  Status Commit(uint32_t mutations);
+
+ private:
+  Status Ingest(const Request&, Reply&);
+  Status Single(const Request&, Reply&);
+  Status RangeBatch(std::span<const Request* const>, Reply&);
+  Status ReadRanges(std::span<const Request* const>, Reply&);
+  Status Describe(Reply&, Op, bool direct = false);
+  Status Batch(const Request&, Reply&);
+  Status EditDirectory(const Request&, Reply&);
+  Status Rename(const Request&, Reply&);
+  Status LocalMove(const Request&, Tables&, bool defer = false);
+  Status DeleteFile(Tables&, Inode, bool only_if_unlinked = false);
+  Status ReapFile(bool& changed);
+  Status Maintain(bool force, Reply& out);
+  uint64_t Now() const;
+  Status CheckOpen(Tables&, Inode, uint64_t token);
+  Status Close(Tables&, Inode, uint64_t token);
+  Status Expire(bool& changed);
+  Status CreateAndOpen(Tables&, const Request&, Reply&);
+  Status Grant(Tables&, Inode, uint64_t token, Reply&);
+  Status UpdateLease(Tables&, Inode, uint64_t token);
+  std::function<uint64_t()> clock_;  // Test clock in Unix milliseconds. Empty selects system time.
+  Position expiration_cursor_;       // Next open-file leaf to visit. Recovery may safely reset it.
+  Status Participate(const Request&, Reply&);
+  Status EditMove(const Move&, bool preview);
+  enum class Lock : uint8_t { Released, Prepared, Applied };
+  uint64_t serial_ = 0;         // Last participant transaction, including aborted ones.
+  Lock lock_ = Lock::Released;  // Never expose a partly applied cross-owner move.
+  unsigned release_turns_ = 0;  // Consecutive expiry and unlink edits since data GC last ran.
+  Cleaner cleaner_;             // Bounded maintenance on the owner FIFO.
+  DataLog data_;                // Immutable file ranges referenced by the metadata head.
+};
+}  // namespace neofs

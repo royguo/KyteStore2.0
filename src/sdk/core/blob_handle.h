@@ -10,6 +10,14 @@
 
 namespace kytestore::blob {
 
+// The wrapper and an admitted close can release their references independently. The FIFO owner holds the
+// state until the last callback returns, even when the application releases its C handle during the close.
+struct BlobHandleSlot {
+  std::shared_ptr<BlobHandleState> state;  // Access atomically once Open has returned the wrapper.
+  std::shared_ptr<BlobHandleState> Load() const { return std::atomic_load(&state); }
+  void Retire() { std::atomic_store(&state, decltype(state){}); }
+};
+
 // One FIFO owner per handle. Only requests already waiting behind the head
 // can share I/O; submission never waits for another caller to form a batch.
 class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
@@ -80,20 +88,64 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
       return {};
     });
   }
-  // Exclude new submissions before waiting for the FIFO owner. Its last callback can still be using caller
-  // buffers. A timed-out Close retains the state so the caller can finish the same close later.
-  Status Close() {
-    BlobDeadline scope(BlobDeadline::Deadline(runtime_->directory.TimeoutUs()));
+  // Reserve one terminal operation outside the data queue. Even a full FIFO can be closed. Admission and the
+  // last ordinary submission share the same mutex, and a failed dispatch leaves the handle open for I/O.
+  kytestore_blob_status_t Close(std::shared_ptr<BlobHandleSlot> slot, kytestore_blob_completion_t done) {
+    BlobDeadline::Deadline deadline(runtime_->directory.TimeoutUs());
     std::unique_lock lock(mutex_);
-    if (running_ && InCallback()) return {KYTESTORE_BUSY, "cannot wait for a callback from inside a completion"};
+    if (done.done) {
+      if (close_pending_ || blocking_closes_) return {KYTESTORE_BUSY, 0};
+      if (!running_) {
+        if (auto code = Schedule()) return {code, 0};
+        running_ = true;
+      }
+      closing_ = true;
+      close_pending_ = PendingClose{std::move(slot), done, deadline};
+      return {};
+    }
+
+    // A synchronous caller can time out while an earlier callback is still running. Never leave a stack
+    // waiter in the queue after returning. The caller takes ownership only once the FIFO is idle.
+    if (running_ && InCallback()) return {KYTESTORE_BUSY, 0};
     closing_ = true;
-    if (!drained_.wait_for(lock, std::chrono::microseconds(BlobDeadline::Current().Remaining()),
-                           [&] { return !running_; }))
-      return {KYTESTORE_DEADLINE_EXCEEDED, "waiting for admitted Blob operations"};
-    return io_.Close();
+    ++blocking_closes_;
+    if (!drained_.wait_for(lock, std::chrono::microseconds(deadline.Remaining()), [&] { return !running_; })) {
+      --blocking_closes_;
+      return {KYTESTORE_DEADLINE_EXCEEDED, 0};
+    }
+    running_ = true;
+    lock.unlock();
+    const auto status = FinishClose(*slot, deadline);
+    lock.lock();
+    --blocking_closes_;
+    ReleaseOwner();
+    return status;
   }
 
  private:
+  struct PendingClose {
+    std::shared_ptr<BlobHandleSlot> slot;  // Retained through publication, independent of the public wrapper.
+    kytestore_blob_completion_t done;      // Caller context borrowed through the terminal callback.
+    BlobDeadline::Deadline deadline;       // Includes time spent behind all earlier operations and callbacks.
+  };
+  kytestore_blob_status_t FinishClose(BlobHandleSlot& slot, BlobDeadline::Deadline deadline) noexcept {
+    if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
+    try {
+      BlobDeadline scope(deadline);
+      auto s = io_.Close();
+      if (s.ok()) slot.Retire();
+      return {s.code, s.cause_code};
+    } catch (const std::bad_alloc&) {
+      return {KYTESTORE_OUT_OF_MEMORY, 0};
+    } catch (...) {
+      return {KYTESTORE_INTERNAL, 0};
+    }
+  }
+  // Called with mutex_ held after the last callback or a synchronous close.
+  void ReleaseOwner() {
+    running_ = false;
+    drained_.notify_all();
+  }
   struct Job {
     Operation op;                        // Requested operation and borrowed arguments.
     kytestore_blob_completion_t done{};  // Final completion and its caller context.
@@ -120,7 +172,7 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
         return {s.code, s.cause_code};
       }
       if (op.published_end) {
-        auto s = io_.Sync(*op.published_end);
+        auto s = io_.SyncBlobMeta(*op.published_end);
         return {s.code, s.cause_code};
       }
       auto s =
@@ -221,11 +273,22 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
       }
       if (refresh) io_.RefreshAfterWriteFailure();
       {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (jobs_.empty()) {
-          running_ = false;
-          drained_.notify_all();
-          return;
+          if (!close_pending_) {
+            ReleaseOwner();
+            return;
+          }
+          // Keep the reservation during MS I/O, then free it before delivering a possible retry callback.
+          auto close = *close_pending_;
+          lock.unlock();
+          auto status =
+              started ? FinishClose(*close.slot, close.deadline) : kytestore_blob_status_t{KYTESTORE_OUT_OF_MEMORY, 0};
+          lock.lock();
+          close_pending_.reset();
+          lock.unlock();
+          Complete(close.done, status);
+          continue;
         }
         do {
           batch[count++] = std::move(jobs_.front());
@@ -256,10 +319,7 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
           }
           if (!job.async) io_.RefreshAfterWriteFailure();
         }
-        const bool outer = InCallback();
-        InCallback() = true;
-        job.done.done(job.done.context, job.status);
-        InCallback() = outer;
+        Complete(job.done, job.status);
         std::lock_guard lock(mutex_);
         reserved_ -= job.op.bytes;
         --pending_;
@@ -267,7 +327,7 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
       }
       if (caller) {
         std::lock_guard lock(mutex_);
-        if (!jobs_.empty()) {
+        if (!jobs_.empty() || close_pending_) {
           try {
             if (!Schedule()) return;
           } catch (const std::exception&) { /* Keep FIFO ownership if dispatch cannot allocate. */
@@ -275,6 +335,12 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
         }
       }
     }
+  }
+  static void Complete(kytestore_blob_completion_t done, kytestore_blob_status_t status) {
+    const bool outer = InCallback();
+    InCallback() = true;
+    done.done(done.context, status);
+    InCallback() = outer;
   }
   static bool& InCallback() {
 #ifdef KYTE_BLOB_DATA_CLIENT
@@ -289,6 +355,8 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
   std::mutex mutex_;
   BlobCondition drained_;
   std::deque<Job> jobs_;
+  std::optional<PendingClose> close_pending_;  // Terminal callback owned by the current FIFO drain.
+  size_t blocking_closes_ = 0;                 // Synchronous callers waiting for the FIFO or executing the MS decision.
   size_t pending_ = 0, reserved_ = 0;
   bool running_ = false, closing_ = false, refresh_pending_ = false;
 };

@@ -35,7 +35,7 @@ static void Sample(Sdk& sdk, const std::string& name, size_t sample) {
     if (i < 3) {
       Measure(sample, "close", [&] { return writer.Close(); });
     } else {
-      Measure(sample, "sync", [&] { return writer.Sync(end); });
+      Measure(sample, "sync", [&] { return writer.SyncBlobMeta(end); });
     }
   }
   uint64_t first = 0;

@@ -99,7 +99,7 @@ Status Runtime::CachedWriters(uint16_t first, uint64_t* ids, Member* members, si
   return {KYTESTORE_UNAVAILABLE, 0};
 }
 
-Status Runtime::Resolve(uint64_t id, const Deadline& d, Member& result) {
+Status Runtime::Resolve(uint64_t id, const Deadline& d, Member& result, bool cached_only) {
   const auto cached = [&](bool loaded) -> Status {
     std::lock_guard lock(mutex_);
     const auto now = SystemUtil::MonotonicMillis();
@@ -118,6 +118,7 @@ Status Runtime::Resolve(uint64_t id, const Deadline& d, Member& result) {
     RequestRefresh();
     return {KYTESTORE_UNAVAILABLE, 0};
   }
+  if (cached_only) return {KYTESTORE_BUSY, 0};
   std::unique_lock refresh(refresh_, std::defer_lock);
   if (!refresh.try_lock_for(std::chrono::microseconds(d.Remaining()))) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
   if (auto hit = cached(false); hit.code != KYTESTORE_BUSY) return hit;

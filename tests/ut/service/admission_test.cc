@@ -129,7 +129,7 @@ void RollingRateCeiling() {
 void DirectionalLimits() {
   constexpr uint64_t mib = 1U << 20;
   AdmissionConfig config;
-  assert(config.read.mib_per_second == 1536 && config.write.mib_per_second == 500);
+  assert(!config.read.mib_per_second && !config.write.mib_per_second);
   assert(config.read.max_qps == 500000 && config.write.max_qps == 200000);
   config.control.max_qps = 1;
   config.write = {2, 1};
@@ -161,26 +161,50 @@ void DirectionalLimits() {
   assert(stats.throttled[size_t(Write)].qps == 1 && stats.throttled[size_t(Write)].bandwidth == 2);
   assert(stats.throttled[size_t(Read)].qps == 1 && !stats.throttled[size_t(Read)].bandwidth);
 }
-void DefaultRatesAt4KiB() {
-  AdmissionController admission;
-  uint64_t read = 0, written = 0;
-  for (uint64_t now = 0; now < 1000000; now += 2) {
-    for (const auto traffic : {AdmissionTraffic::Read, AdmissionTraffic::Write}) {
+void DefaultForegroundRates() {
+  using enum AdmissionTraffic;
+  using enum AdmissionDecision;
+  // A burst of large ingest requests must consume QPS only, regardless of its byte count.
+  // Use a constant clock so one millisecond of initial request credit is the exact boundary.
+  for (auto direction : {Read, Write}) {
+    AdmissionConfig config;
+    AdmissionController controller(config);
+    auto issue = [&] {
       AdmissionTicket ticket;
-      const auto decision = admission.TryAcquire(now, 4096, &ticket, traffic, 4096);
-      if (decision == AdmissionDecision::Accepted) {
-        (traffic == AdmissionTraffic::Read ? read : written) += 4096;
-        assert(admission.Complete(&ticket, now));
+      auto decision = controller.TryAcquire(0, 4096, &ticket, direction, 64ULL << 20);
+      if (decision == Accepted) assert(controller.Complete(&ticket, 0));
+      return decision;
+    };
+    const auto burst = config.Rate(direction).max_qps / 1000;
+    for (uint64_t i = 0; i < burst; ++i) assert(issue() == Accepted);
+    assert(issue() == RateLimited);
+    const auto throttled = controller.snapshot().throttled[size_t(direction)];
+    assert(throttled.qps == 1 && !throttled.bandwidth);
+  }
+}
+void ConfiguredBandwidth() {
+  using enum AdmissionTraffic;
+  using enum AdmissionDecision;
+  auto at_rate = [](AdmissionTraffic direction, uint64_t payload, uint64_t mib_per_second) {
+    AdmissionConfig config;
+    (direction == Read ? config.read : config.write).mib_per_second = mib_per_second;
+    AdmissionController controller(config);
+    uint64_t bytes = 0;
+    for (uint64_t now = 0; now < 1000000; now += 2) {
+      AdmissionTicket ticket;
+      auto decision = controller.TryAcquire(now, payload, &ticket, direction, payload);
+      if (decision == Accepted) {
+        bytes += payload;
+        assert(controller.Complete(&ticket, now));
       } else {
-        assert(decision == AdmissionDecision::BandwidthLimited);
+        assert(decision == BandwidthLimited);
       }
     }
-  }
-  const auto at_rate = [](uint64_t bytes, uint64_t mib_per_second) {
     const uint64_t rate = mib_per_second << 20;
-    return bytes >= rate - 4096 && bytes <= rate + rate / 1000;
+    return bytes >= rate - payload && bytes <= rate + rate / 1000;
   };
-  assert(at_rate(read, 1536) && at_rate(written, 500));
+  assert(at_rate(Read, 4096, 1536));
+  assert(at_rate(Write, 16384, 2048));
 }
 int Entry(int, char**) {
   DefaultsAndValidation();
@@ -189,7 +213,8 @@ int Entry(int, char**) {
   ObservationsDoNotReduceCapacity();
   RollingRateCeiling();
   DirectionalLimits();
-  DefaultRatesAt4KiB();
+  DefaultForegroundRates();
+  ConfiguredBandwidth();
   std::cout << "admission tests passed\n";
   return 0;
 }

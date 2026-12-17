@@ -1,0 +1,154 @@
+#pragma once
+
+#include <span>
+#include <utility>
+
+#include "format/open.h"
+#include "index/placement.h"
+#include "kytestore/cpp/peer.h"
+#include "neofs/types.h"
+
+namespace neofs {
+inline constexpr uint32_t kNameLimit = 255;
+// Bound both request dimensions. The largest component names still fit in a single peer frame.
+inline constexpr size_t kCreateItems = kMaxIngestRpcFiles;
+inline constexpr size_t kCreateBytes = kMaxIngestRpcBytes;
+// One upload frame still has one reply. Cap it at the existing byte
+// budget for a create batch, and use the older limit on legacy owners.
+inline constexpr uint32_t kLegacyUploadBytes = 4 * kMaxRangeBytes;
+inline constexpr uint32_t kUploadBytes = kMaxIngestRpcBytes;
+inline constexpr uint32_t kRangeReplyBytes = 4 * kMaxRangeBytes;
+inline constexpr size_t kCreateHeaderBytes = 35;  // Fixed prefix, empty name and data, limits and count.
+inline constexpr size_t kMessageBytes = kCreateBytes + kCreateItems * (kNameLimit + 8) + kCreateHeaderBytes;
+static_assert(kMessageBytes <= 16u << 20);  // Blob Peer transport limit.
+static_assert(kRangeReplyBytes + 25 * kMaxReadRpcItems + 19 <= kMessageBytes);
+static_assert(19 + (kMaxFileBytes + 25) * kMaxReadRpcItems <= kMessageBytes);
+static_assert(kCreateHeaderBytes + (kNameLimit + 8) * kMaxReadRpcItems <= kMessageBytes);
+static_assert(kCreateHeaderBytes + (kNameLimit + 8) * kMaxLookupRpcItems <= kMessageBytes);
+static_assert(19 + 25 * kMaxLookupRpcItems <= kMessageBytes);
+static_assert(kUploadBytes + kNameLimit + 51 <= kMessageBytes);
+inline constexpr uint32_t kTimeoutMs = 15000;
+// Owner capability in the NeoFS topology scope. Old owners advertise zero.
+inline constexpr uint8_t kHandleRangesV1 = 1u << 0;
+inline constexpr uint8_t kLargeUpload = 1u << 1;
+enum class Op : uint8_t {
+  Lookup = 1,
+  List,
+  Read,
+  Stats,
+  CheckDirectory,
+  PRead,
+  ReadRanges,
+  Mkdir,
+  MkdirStriped,
+  Create,
+  Write,
+  Unlink,
+  Rmdir,
+  Rename,
+  Replace,
+  Append,
+  PWrite,
+  Truncate,
+  OpenFile,
+  RenewFile,
+  CloseFile,
+  Ingest,
+  Maintain,
+  Transaction,
+  Move,
+  SeekExtent  // Read-only, appended to preserve every existing operation number.
+};
+inline constexpr uint32_t kSeekData = 1;
+inline constexpr uint32_t kSeekHole = 2;
+inline constexpr size_t BatchLimit(Op op) {
+  if (op == Op::Read || op == Op::ReadRanges) return kMaxReadRpcItems;
+  if (op == Op::Lookup) return kMaxLookupRpcItems;
+  return op == Op::Create ? kCreateItems : kMaxBatch;
+}
+inline bool IsRename(Op op) { return op == Op::Rename || op == Op::Replace; }
+inline bool RangeIO(Op op) { return op == Op::PRead || op == Op::Append || op == Op::PWrite || op == Op::Truncate; }
+inline bool Addressable(Op op) {
+  return op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile || op == Op::CloseFile || RangeIO(op) ||
+         op == Op::Lookup || op == Op::Read || op == Op::Write;
+}
+inline bool Mutates(Op op) { return op >= Op::Mkdir && op <= Op::Move; }
+
+// The synchronous server borrows create batches and range write payloads
+// from incoming Peer frames. The owning decoder always copies data. Moving
+// a request into a commit group must not take a view into a moved string.
+struct BatchItem {
+  BatchItem() = default;
+  BatchItem(std::string key, std::string value = {}) : name(std::move(key)), data(std::move(value)) {}
+  BatchItem(FileInput file) : BatchItem(std::move(file.name), std::move(file.data)) {}
+  static BatchItem Borrow(std::string name, std::string_view value) {
+    BatchItem item(std::move(name));
+    item.frame_ = value;
+    return item;
+  }
+  std::string_view Bytes() const { return frame_.data() ? frame_ : std::string_view(data); }
+  std::string name;  // Owned component or encoded lookup key.
+  std::string data;  // Empty when an accepted create or write borrows its input.
+ private:
+  std::string_view frame_;  // Only valid until Service::Handle returns.
+};
+
+struct Request {
+  Op op;                           // Single metadata operation on the addressed shard.
+  Inode parent = kRoot;            // Parent directory or the listing target.
+  std::string name{};              // Component name, or the last name for List.
+  Inode destination = 0;           // Target directory for Rename or a byte offset for positioned IO and SeekExtent.
+  std::string data{};              // File bytes or Rename target component.
+  uint32_t limit = 0;              // List entries, read bytes, OpenFile flags or SeekExtent kind.
+  std::vector<BatchItem> batch{};  // One owner and operation. For rename, data carries the target component.
+  uint16_t stripe_count = 0;       // MkdirStriped only. Zero selects all formatted shards.
+  uint64_t token = 0;              // Open token for direct IO, or a hidden inode for a continued ingest.
+  bool direct = false;             // Address the inode owner for a handle or a moved file.
+  bool handle_ranges = false;      // Direct ReadRanges with one encoded OpenToken per row, never a name lookup.
+  uint64_t input_size = 0;         // Ingest only. Total bytes promised across all chunks.
+  bool WriteBatch() const { return op == Op::PWrite && !batch.empty(); }
+  std::string_view frame{};  // Borrowed Ingest, Append or PWrite payload, valid until Submit returns.
+  std::string_view Bytes() const { return frame.data() ? frame : std::string_view(data); }
+};
+struct Reply {
+  std::vector<Entry> entries;        // Directory entries, or a single Lookup/Create result.
+  bool more = false;                 // More names remain on this shard.
+  std::string data;                  // ReadFile bytes or a serialized Stats.
+  std::vector<BatchResult> results;  // Exactly one outcome per batch input, owner-local order.
+};
+
+bool ValidName(std::string_view name);
+uint16_t Route(Inode parent, std::string_view name, uint16_t shards);
+// The local rename command cannot edit another journal. The SDK routes those moves to shard zero.
+Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t owner, uint16_t shards);
+Status Validate(const Request& req, uint16_t shard, uint16_t count);
+std::string EncodeRequest(const Request& req);
+class Encoder;
+void BeginUpload(Encoder&, const Request& req, uint32_t count);
+void EndUpload(Encoder&);
+// Reserve once. Only files successfully read are included in the final count.
+size_t BeginCreate(Encoder&, Inode parent, size_t body_bytes);
+void EndCreate(Encoder&, size_t count_offset, uint16_t files);
+bool DecodeRequest(std::string_view bytes, Request& req);
+// Borrowed write inputs require bytes to outlive the request and its entire queue residence.
+bool DecodePeerRequest(std::string_view bytes, Request& req);
+bool IsParticipantCommand(std::string_view bytes);
+std::string EncodeReply(const Reply& reply, kytestore_status_t status);
+Status DecodeReply(std::string_view bytes, Reply& reply, size_t max_items = kMaxBatch, bool ranges = false);
+inline bool ValidHandle(OpenToken handle, uint16_t shards) {
+  return handle.token && Sequence(handle.inode) && !IsStriped(handle.inode) &&
+         static_cast<uint16_t>(handle.inode) < shards;
+}
+std::string EncodeHandle(OpenToken handle);
+bool DecodeHandle(std::string_view bytes, OpenToken& handle);
+std::string WriteOffset(uint64_t offset);
+uint64_t WriteOffset(const BatchItem& item);  // After Validate has checked the encoded key.
+std::string RangeSpec(uint64_t offset, uint32_t length);
+bool DecodeRangeSpec(std::string_view bytes, uint64_t& offset, uint32_t& length);
+std::string EncodeStats(const Stats& stats);
+bool DecodeStats(std::string_view bytes, Stats& out);
+struct Resources;
+kytestore::PeerOptions PeerConfig(const Options& options, bool client, const Resources& resources);
+inline kytestore::TopologyScope Scope(const Options& o) { return {o.namespace_id, "neofs", o.shard_count}; }
+inline Status Error(kytestore_status_t code) { return {code, kytestore_status_label(code)}; }
+}  // namespace neofs
