@@ -24,7 +24,7 @@ KyteStore is a plugin-first, general-purpose distributed BLOB storage system tha
 
 ## Architecture
 
-![Applications access the Blob SDK through C11, C++17 or JNI. The SDK extension points are RocksDB, KV Cache API and FS. Coordinator and MetaServer share a MetaStore. Its backends are labeled PostgreSQL, MySQL and FoundationDB. The SDK sends data directly to one ChunkServer process per disk.](assets/kytestore-architecture.png)
+![Applications access the Blob SDK through C11, C++17 or JNI. The SDK plugins are RocksDB (KV Engine), KiteCache (Remote Cache) and NeoFS (Filesystem). Coordinator and MetaServer share a MetaStore. Its backends are labeled PostgreSQL, MySQL and FoundationDB. The SDK sends data directly to one ChunkServer process per disk.](assets/kytestore-architecture.png)
 
 C applications call the public ABI in `libkytestore_sdk`. The C++17 wrapper and Java 17 JNI binding use the same ABI. [SDK interface](docs/design/sdk.md#blob-interface) · [Java SDK guide](docs/guides/java-sdk.md)
 
