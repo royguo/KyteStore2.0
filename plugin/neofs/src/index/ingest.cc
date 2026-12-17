@@ -11,7 +11,7 @@ Status FileSystem::Ingest(const Request& r, Reply& out) {
   Tables t(journal_);
   Files files(t, data_, config_.inlined_filesize_upper_limit);
   const auto now = Now();
-  const bool last = r.destination + r.data.size() == r.input_size;
+  const bool last = r.destination + r.Bytes().size() == r.input_size;
   auto id = r.token;
   File file;
   if (id) {
@@ -41,7 +41,7 @@ Status FileSystem::Ingest(const Request& r, Reply& out) {
     if (existing) return Error(KYTESTORE_ALREADY_EXISTS);
   }
   file.unlinked = !last;
-  auto s = files.Write(id, file, r.destination, r.data);
+  auto s = files.Write(id, file, r.destination, r.Bytes());
   if (!s.ok()) return s;
   if (last) {
     if (r.token) s = t.Drop(kOpenFiles, id, 0);

@@ -3,10 +3,45 @@
 #include <array>
 #include <span>
 
+#include "codec.h"
 #include "index/directory.h"
 #include "server/group.h"
 
 namespace neofs {
+// Look only at the existing commit window. A read, namespace change,
+// lease edit or partial write is a barrier. Even distinct files may
+// continue the last extent from the previous commit.
+inline size_t WritePrefix(std::span<Job*> jobs) {
+  size_t count = 0;
+  for (auto* job : jobs) {
+    const auto& r = job->request;
+    if (count == GroupPolicy::kMaxJobs || (r.op != Op::Append && r.op != Op::PWrite) || r.Bytes().empty() ||
+        r.Bytes().size() % kMaxFileBytes || r.destination % kMaxFileBytes)
+      break;
+    ++count;
+  }
+  return count > 1 ? count : 0;
+}
+
+inline Status TryQueuedWrites(auto& fs, std::span<Job*> jobs, bool& staged) {
+  std::array<const Request*, GroupPolicy::kMaxJobs> requests;
+  std::array<uint64_t, GroupPolicy::kMaxJobs> offsets;
+  if (jobs.size() > requests.size()) return Error(KYTESTORE_INTERNAL);
+  for (size_t i = 0; i < jobs.size(); ++i) requests[i] = &jobs[i]->request;
+  auto s = fs.TryWriteRanges({requests.data(), jobs.size()}, {offsets.data(), jobs.size()}, staged);
+  if (!s.ok() || !staged) return s;
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    auto& job = *jobs[i];
+    if (job.request.op == Op::Append) {
+      Encoder e;
+      e.U64(offsets[i]);
+      job.reply.data = std::move(e.bytes);
+    }
+    job.code = KYTESTORE_OK;
+  }
+  return {};
+}
+
 // Coalesce only a contiguous, homogeneous run. Never reorder jobs or span a different
 // parent. Each caller retains its own wire limit, even when reading across adjacent batches.
 inline size_t CompatiblePrefix(std::span<Job*> jobs, uint32_t read_group_items = kDefaultReadGroupItems) {

@@ -30,6 +30,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/index/delta.cc src/index/directory.cc
   src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
+  src/index/write_ranges.cc
   src/index/move.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/content.cc
   src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)

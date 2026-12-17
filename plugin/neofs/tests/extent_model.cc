@@ -28,6 +28,7 @@ class ExtentModel {
       if (random_() % 8 == 0) Verify(random_() % files_.size());
       if (i % 9 == 0) VerifyRanges();
     }
+    QueuedWrites();
     Restart();
     for (size_t i = 0; i < files_.size(); ++i) {
       Verify(i);
@@ -66,6 +67,40 @@ class ExtentModel {
     for (size_t offset = 0; offset <= bytes.size(); offset += kMaxRangeBytes) {
       auto r = Execute({Op::PRead, kRoot, Name(n), offset, "", kMaxRangeBytes});
       CHECK(r.data == bytes.substr(offset, kMaxRangeBytes));
+    }
+  }
+  // Append a second phase after the original seed trace. The byte oracle
+  // always executes input order, regardless of physical placement.
+  void QueuedWrites() {
+    constexpr size_t count = 16, block = kMaxFileBytes;
+    for (unsigned pass = 0; pass < 12; ++pass) {
+      for (unsigned f = 0; f < 4; ++f) {
+        Execute({Op::Truncate, kRoot, Name(f), 16 * block});
+        files_[f].resize(16 * block);
+      }
+      std::array<Request, count> requests{};
+      std::array<const Request*, count> pointers{};
+      std::array<uint64_t, count> offsets{}, expected{};
+      for (size_t i = 0; i < count; ++i) {
+        const auto f = random_() % 4;
+        const auto op = random_() % 3 == 0 ? Op::Append : Op::PWrite;
+        requests[i] = {op, kRoot, Name(f), op == Op::Append ? 0 : i * block, std::string(block, char(random_()))};
+      }
+      std::shuffle(requests.begin(), requests.end(), random_);
+      for (size_t i = 0; i < count; ++i) {
+        const auto& r = requests[i];
+        pointers[i] = &r;
+        auto& data = files_[r.name.back() - '0'];
+        expected[i] = r.op == Op::Append ? data.size() : r.destination;
+        data.replace(expected[i], r.data.size(), r.data);
+      }
+      bool staged = false;
+      OK(fs_->TryWriteRanges(pointers, offsets, staged));
+      CHECK(staged && offsets == expected);
+      OK(fs_->Commit(count));
+      Execute({Op::Maintain, kRoot, "", 0, "", 1});
+      if (pass % 3 == 0) Restart();
+      for (unsigned f = 0; f < 4; ++f) Verify(f);
     }
   }
   void VerifyRanges() {

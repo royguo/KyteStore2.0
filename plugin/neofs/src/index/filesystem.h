@@ -16,6 +16,8 @@ class FileSystem final : public Directory {
   Status Open(PublishedPrefix expected = {});
   Status Apply(const Request&, Reply&);
   Status ReadGroup(std::span<const Request* const>, Reply&);
+  // A successful call with staged=false leaves the original FIFO untouched.
+  Status TryWriteRanges(std::span<const Request* const>, std::span<uint64_t> offsets, bool& staged);
   Status Commit(uint32_t mutations);
 
  private:

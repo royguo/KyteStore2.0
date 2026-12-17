@@ -411,8 +411,9 @@ static void LocalIngest(client::InodeClient& sdk, bool recovered) {
       OK(results[i].status);
       CHECK(results[i].entry.name == rows[i].name && results[i].entry.size == rows[i].data.size());
     }
-    // Two create frames for the small files, one single-frame upload, three frames for the large file.
-    CHECK(sdk.GetClientStats().create_rpcs - before == 6);
+    // Two create frames, then one upload each for the 128 KiB + 1 and
+    // 2 MiB + 5 files. A legacy 1 MiB upload limit would need six RPCs.
+    CHECK(sdk.GetClientStats().create_rpcs - before == 4);
     OK(sdk.IngestFiles(dir.inode, paths, results));
     for (auto& r : results) CHECK(r.status.code == KYTESTORE_ALREADY_EXISTS);
     std::filesystem::remove_all(root);

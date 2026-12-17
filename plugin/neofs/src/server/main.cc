@@ -180,7 +180,7 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
         bool trusted = IsParticipantCommand(req) && peer.CachedWriter(0, coordinator).ok() && sender == coordinator;
         return service.Handle(req, reply, trusted);
       },
-      kytestore::ShardPlacement{{c.shard}, kHandleRangesV1});
+      kytestore::ShardPlacement{{c.shard}, kHandleRangesV1 | kLargeUpload});
   if (!s.ok()) return s;
   auto info = peer.Info();
   s = service.Start(

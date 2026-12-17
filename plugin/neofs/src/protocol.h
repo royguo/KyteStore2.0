@@ -12,9 +12,10 @@ inline constexpr uint32_t kNameLimit = 255;
 // Bound both request dimensions. The largest component names still fit in a single peer frame.
 inline constexpr size_t kCreateItems = kMaxIngestRpcFiles;
 inline constexpr size_t kCreateBytes = kMaxIngestRpcBytes;
-// Preserve the callback and range granularity. Large uploads can pack up
-// to four consecutive ranges in one Peer request and one atomic edit.
-inline constexpr uint32_t kUploadBytes = 4 * kMaxRangeBytes;
+// One upload frame still has one reply. Cap it at the existing byte
+// budget for a create batch, and use the older limit on legacy owners.
+inline constexpr uint32_t kLegacyUploadBytes = 4 * kMaxRangeBytes;
+inline constexpr uint32_t kUploadBytes = kMaxIngestRpcBytes;
 inline constexpr uint32_t kRangeReplyBytes = 4 * kMaxRangeBytes;
 inline constexpr size_t kCreateHeaderBytes = 35;  // Fixed prefix, empty name and data, limits and count.
 inline constexpr size_t kMessageBytes = kCreateBytes + kCreateItems * (kNameLimit + 8) + kCreateHeaderBytes;
@@ -28,6 +29,7 @@ static_assert(kUploadBytes + kNameLimit + 51 <= kMessageBytes);
 inline constexpr uint32_t kTimeoutMs = 15000;
 // Owner capability in the NeoFS topology scope. Old owners advertise zero.
 inline constexpr uint8_t kHandleRangesV1 = 1u << 0;
+inline constexpr uint8_t kLargeUpload = 1u << 1;
 enum class Op : uint8_t {
   Lookup = 1,
   List,
@@ -68,9 +70,9 @@ inline bool Addressable(Op op) {
 }
 inline bool Mutates(Op op) { return op >= Op::Mkdir; }
 
-// The synchronous server borrows create payloads from its incoming Peer frame.
-// All other operations and the owning decoder keep their own data. Moving a
-// request into a commit group must not take a view into a moved std::string.
+// The synchronous server borrows create batches and range write payloads
+// from incoming Peer frames. The owning decoder always copies data. Moving
+// a request into a commit group must not take a view into a moved string.
 struct BatchItem {
   BatchItem() = default;
   BatchItem(std::string key, std::string value = {}) : name(std::move(key)), data(std::move(value)) {}
@@ -100,6 +102,8 @@ struct Request {
   bool direct = false;             // Address the inode owner for a handle or a moved file.
   bool handle_ranges = false;      // Direct ReadRanges with one encoded FileHandle per row, never a name lookup.
   uint64_t input_size = 0;         // Ingest only. Total bytes promised across all chunks.
+  std::string_view frame{};        // Borrowed Ingest, Append or PWrite payload, valid until Submit returns.
+  std::string_view Bytes() const { return frame.data() ? frame : std::string_view(data); }
 };
 struct Reply {
   std::vector<Entry> entries;        // Directory entries, or a single Lookup/Create result.
@@ -121,7 +125,7 @@ void EndUpload(Encoder&);
 size_t BeginCreate(Encoder&, Inode parent, size_t body_bytes);
 void EndCreate(Encoder&, size_t count_offset, uint16_t files);
 bool DecodeRequest(std::string_view bytes, Request& req);
-// Borrowed create inputs require bytes to outlive the request and its entire queue residence.
+// Borrowed write inputs require bytes to outlive the request and its entire queue residence.
 bool DecodePeerRequest(std::string_view bytes, Request& req);
 bool IsParticipantCommand(std::string_view bytes);
 std::string EncodeReply(const Reply& reply, kytestore_status_t status);

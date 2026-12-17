@@ -97,8 +97,8 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
         r.input_size > INT64_MAX || offset >= r.input_size || offset % kMaxRangeBytes ||
         bool(offset) != bool(r.token) ||
         (r.token && (!Sequence(r.token) || IsStriped(r.token) || static_cast<uint16_t>(r.token) != shard)) ||
-        r.data.empty() || r.data.size() > kUploadBytes || r.data.size() > r.input_size - offset ||
-        (r.data.size() != r.input_size - offset && r.data.size() % kMaxRangeBytes))
+        r.Bytes().empty() || r.Bytes().size() > kUploadBytes || r.Bytes().size() > r.input_size - offset ||
+        (r.Bytes().size() != r.input_size - offset && r.Bytes().size() % kMaxRangeBytes))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     return {};
   }
@@ -133,7 +133,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
         (r.op != Op::PRead && r.limit) || (r.op == Op::Append && r.destination) ||
         ((r.op == Op::Truncate || r.op == Op::PRead) && !r.data.empty()))
       return Error(KYTESTORE_INVALID_ARGUMENT);
-    if (r.limit > kMaxRangeBytes || r.data.size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+    if (r.limit > kMaxRangeBytes || r.Bytes().size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
     return {};
   }
   if (r.op > Op::Replace) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -193,7 +193,7 @@ static void EncodePrefix(Encoder& e, const Request& r) {
 }
 static void EncodeHeader(Encoder& e, const Request& r, uint16_t count) {
   EncodePrefix(e, r);
-  e.String(r.data);
+  e.String(r.Bytes());
   e.U32(r.limit);
   e.U16(count);
 }
@@ -229,7 +229,7 @@ bool IsParticipantCommand(std::string_view bytes) {
   Decoder d(bytes);
   return d.U32() == kWire && d.U8() == static_cast<uint8_t>(Op::Transaction);
 }
-static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_create) {
+static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) {
   if (bytes.size() > kMessageBytes) return false;
   Decoder d(bytes);
   auto wire = d.U32();
@@ -245,7 +245,14 @@ static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_create) 
   r.stripe_count = r.op == Op::MkdirStriped ? d.U16() : 0;
   r.name = d.String(kNameLimit);
   r.destination = d.U64();
-  r.data = d.String(r.op == Op::Ingest ? kUploadBytes : kMaxRangeBytes);
+  auto payload = d.String(r.op == Op::Ingest ? kUploadBytes : kMaxRangeBytes);
+  r.frame = {};
+  if (borrow_writes && (r.op == Op::Ingest || r.op == Op::PWrite || r.op == Op::Append)) {
+    r.frame = payload;
+    r.data.clear();
+  } else {
+    r.data = payload;
+  }
   r.limit = d.U32();
   auto count = d.U16();
   if (count > BatchLimit(r.op)) return false;
@@ -254,7 +261,7 @@ static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_create) 
   for (uint16_t i = 0; i < count; ++i) {
     std::string name(d.String(kNameLimit));
     auto data = d.String(r.op == Op::Create ? kMaxRpcMergeFileSizeUpperLimit : kMaxFileBytes);
-    if (borrow_create && r.op == Op::Create)
+    if (borrow_writes && r.op == Op::Create)
       r.batch.push_back(BatchItem::Borrow(std::move(name), data));
     else
       r.batch.emplace_back(std::move(name), std::string(data));

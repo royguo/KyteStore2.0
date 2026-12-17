@@ -79,7 +79,7 @@ class GroupPolicy {
       // Bound queued payload coalescing. The first RPC is indivisible and
       // can exceed a lower operator-selected group target.
       if (Mutates(next.op)) {
-        payload += next.data.size();
+        payload += next.Bytes().size();
         for (auto& item : next.batch) payload += item.Bytes().size();
         if (payload > commit_bytes_) break;
       }

@@ -57,10 +57,14 @@ bool BackPointer::Decode(std::string_view bytes) {
   return d.Done() && Sequence(inode) && !IsStriped(inode) && length && length <= kMaxFileBytes &&
          index <= INT64_MAX / kMaxFileBytes;
 }
+BackPointer DataLog::Tail(Stream stream) const {
+  const auto& writers = streams_[static_cast<size_t>(stream)];
+  return writers.empty() ? BackPointer{} : writers.back().tail;
+}
 DataLog::Mark DataLog::Save(Stream stream) const {
   const auto& writers = streams_[static_cast<size_t>(stream)];
   return {stream, writers.empty() ? 0 : writers.back().retained.size(), writers.size(),
-          writers.empty() ? 0 : writers.back().buffer.bytes.size()};
+          writers.empty() ? 0 : writers.back().buffer.bytes.size(), Tail(stream)};
 }
 void DataLog::Rollback(Mark mark) {
   auto& writers = streams_[static_cast<size_t>(mark.stream)];
@@ -68,6 +72,7 @@ void DataLog::Rollback(Mark mark) {
   if (!writers.empty()) {
     writers.back().retained.resize(mark.retained);
     writers.back().buffer.bytes.resize(mark.bytes);
+    writers.back().tail = mark.tail;
   }
 }
 Status DataLog::Append(Tables& t, Inode inode, uint64_t index, std::string_view bytes, Payload& ref) {
@@ -119,6 +124,8 @@ Status DataLog::AppendMany(Tables& t, std::span<const Pending> pending, Stream s
       writer.buffer.bytes.append(item.bytes);
       usage.end += kDataHeader + ref.length;
     }
+    const auto& last = pending[n - 1];
+    writer.tail = {last.inode, last.index, last.address->length};
     usage.live += end - begin;
     auto s = t.Put(kDataCatalog, id.low, id.high, usage.Encode());
     if (!s.ok()) return s;

@@ -134,8 +134,63 @@ void LostFinalReply() {
     }
   }
 }
+void UploadLimits() {
+  client::Dispatcher dispatch(1);
+  for (bool wide : {false, true}) {
+    kytestore::TopologyMember member{};
+    member.sdk_id = 42;
+    member.capabilities = wide ? kLargeUpload : kHandleRangesV1;
+    std::vector<FileSource> sources{{"wide", 2 * kUploadBytes + 11, [](uint64_t, uint32_t n, std::string& out) {
+                                       CHECK(n <= kChunk);
+                                       out.assign(n, 'w');
+                                       return Status{};
+                                     }}};
+    std::vector<BatchResult> results;
+    size_t calls = 0;
+    uint64_t at = 0;
+    auto sender = [&](uint16_t, Op op, const std::string& frame, Reply& r) {
+      ++calls;
+      uint64_t owner = 0;
+      OK(client::UploadOwner(member, frame, owner));
+      Request decoded{};
+      CHECK(owner == 42 && op == Op::Ingest && DecodePeerRequest(frame, decoded));
+      CHECK(decoded.data.empty() && decoded.destination == at &&
+            decoded.Bytes().size() <= (wide ? kUploadBytes : kLegacyUploadBytes));
+      CHECK(EncodeRequest(decoded) == frame);
+      OK(Validate(decoded, 0, 1));
+      at += decoded.Bytes().size();
+      if (decoded.Bytes().size() > kLegacyUploadBytes) {
+        auto replacement = member;
+        replacement.capabilities = kHandleRangesV1;
+        CHECK(client::UploadOwner(replacement, frame, owner).code == KYTESTORE_UNSUPPORTED);
+      }
+      CHECK(DecodeRequest(frame, decoded) && !decoded.frame.data() && !decoded.data.empty());
+      r.entries.push_back({"wide", 65536, false, at});
+      return Status{};
+    };
+    OK(dispatch.Ingest(kRoot, 1, sources, results, sender, {}, kDefaultRpcMergeFileSizeUpperLimit, kUploadBytes, {},
+                       [&](uint16_t) { return wide; }));
+    CHECK(at == sources.front().size && calls == (wide ? 3 : 9));
+  }
+  Request oversized{Op::Ingest, kRoot, "too-big", 0, std::string(kUploadBytes + 1, 'a')};
+  oversized.input_size = oversized.data.size();
+  CHECK(!Validate(oversized, 0, 1).ok());
+  Request decoded{};
+  auto wire = EncodeRequest(oversized);
+  CHECK(!DecodePeerRequest(wire, decoded));
+  std::array<Job, 2> jobs;
+  std::array<std::string, 2> frames;
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    oversized.data.resize(i ? kChunk : kUploadBytes);
+    oversized.input_size = oversized.data.size();
+    frames[i] = EncodeRequest(oversized);
+    CHECK(DecodePeerRequest(frames[i], jobs[i].request));
+  }
+  CHECK(GroupPolicy(0).Count({&jobs[0], &jobs[1]}) == 1);
+}
+
 void PackedTransfer() {
-  for (uint32_t stride : {kChunk, 2 * kChunk, kUploadBytes}) {
+  for (uint32_t stride : {kChunk, 2 * kChunk, kLegacyUploadBytes, kUploadBytes}) {
     for (uint64_t size : {kChunk + 1u, kUploadBytes, 2 * kUploadBytes + 7u}) {
       Owner owner;
       client::Dispatcher dispatch(1);
@@ -168,7 +223,7 @@ void PackedTransfer() {
   std::array<Job, 5> streams;
   std::deque<Job*> queue;
   for (auto& job : streams) {
-    job.request = {Op::Ingest, kRoot, "x", 0, std::string(kUploadBytes, 'x')};
+    job.request = {Op::Ingest, kRoot, "x", 0, std::string(kLegacyUploadBytes, 'x')};
     queue.push_back(&job);
   }
   CHECK(GroupPolicy(0).Count(queue) == 4);
@@ -689,6 +744,7 @@ int main() {
   HiddenAndAtomic();
   RaceAndExpire();
   LostFinalReply();
+  UploadLimits();
   PackedTransfer();
   MixedDispatch();
   UnlinkBacklog();

@@ -10,6 +10,19 @@ inline uint64_t Size(const FileInput& file) { return file.data.size(); }
 inline uint64_t Size(const FileSource& file) { return file.size; }
 inline bool Readable(const FileSource& f) { return !f.size || bool(f.read); }
 
+// An owner may change while the producer fills a frame. Recheck the
+// destination on every route attempt before handing bytes to Peer.
+inline Status UploadOwner(const kytestore::TopologyMember& member, std::string_view wire, uint64_t& owner) {
+  if (!member.sdk_id) return Error(KYTESTORE_NOT_FOUND);
+  if (!(member.capabilities & kLargeUpload) && wire.size() > kLegacyUploadBytes) {
+    Request r{};
+    if (!DecodePeerRequest(wire, r) || r.op != Op::Ingest) return Error(KYTESTORE_PROTOCOL_ERROR);
+    if (r.Bytes().size() > kLegacyUploadBytes) return Error(KYTESTORE_UNSUPPORTED);
+  }
+  owner = member.sdk_id;
+  return {};
+}
+
 // Reuse one callback buffer per lane. The producer cannot see other files or wire framing.
 inline Status AppendRange(const FileSource& f, uint64_t offset, uint32_t count, std::string& frame,
                           std::string& scratch) {

@@ -380,12 +380,12 @@ static void DirectoryParentModel() {
   }
 }
 
-static void ConcurrentAppends() {
+static void ConcurrentAppends(unsigned length) {
   Memory disk;
   Config c;
   c.capacity = 128u << 10;
   c.verify_on_open = true;
-  constexpr unsigned writers = 8, requests = 64, length = 257;
+  constexpr unsigned writers = 8, requests = 64;
   std::array<std::pair<uint64_t, std::string>, writers * requests> receipts;
   {
     Service owner(c, disk);
@@ -434,7 +434,9 @@ static void ConcurrentAppends() {
     CHECK(offset == expected.size());
     expected += bytes;
   }
-  CHECK(Call(next, {Op::PRead, kRoot, "sample", 0, "", kMaxRangeBytes}).data == expected);
+  for (size_t pos = 0; pos < expected.size(); pos += kMaxRangeBytes)
+    CHECK(Call(next, {Op::PRead, kRoot, "sample", pos, "", kMaxRangeBytes}).data ==
+          expected.substr(pos, kMaxRangeBytes));
 }
 static void AppendReceipts() {
   for (uint64_t offset : {0, 42}) {
@@ -1106,7 +1108,8 @@ int main() {
   StaleDirectoryVictim();
   InterruptedDirectoryReplace();
   DirectoryParentModel();
-  ConcurrentAppends();
+  ConcurrentAppends(257);
+  ConcurrentAppends(neofs::kMaxFileBytes);
   AppendReceipts();
   FailedAppend();
   ClosedBatchWriter();

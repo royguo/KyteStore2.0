@@ -148,13 +148,13 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     case Op::PRead:
       return files.Read(id, file, r.destination, r.limit, out.data);
     case Op::PWrite:
-      s = files.Write(id, file, r.destination, r.data);
+      s = files.Write(id, file, r.destination, r.Bytes());
       break;
     case Op::Append: {
       Encoder e;
       e.U64(file.size);
       out.data = std::move(e.bytes);
-      s = files.Write(id, file, file.size, r.data);
+      s = files.Write(id, file, file.size, r.Bytes());
       break;
     }
     case Op::Truncate:

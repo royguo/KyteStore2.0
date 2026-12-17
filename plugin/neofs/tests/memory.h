@@ -21,8 +21,9 @@ struct Faults {
   std::function<Status(SegmentId, bool)> start_data;  // Defer accepted data writes to FinishWrite when installed.
   std::function<Status(SegmentId, uint64_t)> before_append;  // Fail a specific handle and offset.
   unsigned unavailable_stats = 0;                            // Reject this many attempts to read the published head.
-  Status append_error;                                       // Fail exactly one append before accepting its bytes.
-  std::function<Status()> after_sync;                        // Inject a late reply after the bytes become visible.
+  Status create_data_error;              // Reject one Data Blob allocation, including a rollover during a group.
+  Status append_error;                   // Fail exactly one append before accepting its bytes.
+  std::function<Status()> after_sync;    // Inject a late reply after the bytes become visible.
   std::function<void()> before_replay;   // Pause recovery while other requests compete for admission.
   uint64_t reads = 0;                    // Individual storage ranges requested, including the replay scan.
   uint64_t read_bytes = 0;               // Total bytes requested, including headers and page reads.
@@ -124,6 +125,7 @@ class Memory final : public LeasedBackend {
     return {};
   }
   Status CreateData(std::unique_ptr<Segment>& out) override {
+    if (!faults.create_data_error.ok()) return std::exchange(faults.create_data_error, {});
     auto s = Create(out);
     if (s.ok()) {
       data_ids.push_back(out->Id());

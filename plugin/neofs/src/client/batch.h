@@ -111,7 +111,8 @@ class Dispatcher {
   Status Ingest(Inode parent, uint16_t shards, const std::vector<Input>& files, std::vector<BatchResult>& out,
                 auto send, IngestOptions options = {},
                 uint32_t rpc_merge_filesize_upper_limit = kDefaultRpcMergeFileSizeUpperLimit,
-                uint32_t max_stride = kUploadBytes, const std::function<bool(uint64_t)>& reserve_lane = {}) {
+                uint32_t max_stride = kUploadBytes, const std::function<bool(uint64_t)>& reserve_lane = {},
+                const std::function<bool(uint16_t)>& large_upload = {}) {
     if (!ValidIngestOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
     Plan plan;
     auto s = PlanIngest(parent, shards, files, plan);
@@ -142,7 +143,11 @@ class Dispatcher {
         groups,
         [&](const Plan::Part& part) {
           const auto i = part.indices.front();
-          if (!small(i)) return Transfer(parent, part.key, files[i], ordered[i], send, stride);
+          if (!small(i)) {
+            auto frame = stride;
+            if (frame > kLegacyUploadBytes && large_upload && !large_upload(part.key)) frame = kLegacyUploadBytes;
+            return Transfer(parent, part.key, files[i], ordered[i], send, frame);
+          }
           size_t bytes = 0;
           for (auto index : part.indices) bytes += 8 + files[index].name.size() + Size(files[index]);
           Encoder frame;

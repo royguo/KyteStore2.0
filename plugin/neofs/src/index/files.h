@@ -1,5 +1,6 @@
 #pragma once
 
+#include "components/write_plan.h"
 #include "storage/data.h"
 
 namespace neofs {
@@ -31,6 +32,7 @@ class Files {
   };
   Status Assign(std::span<const Contents> input, Op operation);
   Status Write(Inode inode, File& f, uint64_t offset, std::string_view data);
+  Status WriteAligned(Inode inode, File& f, const components::WritePlan& plan);
   Status Resize(Inode inode, File& f, uint64_t size);
   Status Remove(Inode inode, File& f);
   Status Reap(Inode inode, File& f, size_t limit, bool& complete);

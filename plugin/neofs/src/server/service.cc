@@ -109,10 +109,23 @@ void Service::Run(Job** jobs, size_t n) noexcept {
   const char* stage = "apply";
   try {
     if (!Healthy()) failure = KYTESTORE_UNAVAILABLE;
+    size_t individual_until = 0;
     for (size_t i = 0; i < n && !failure;) {
-      const auto count = CompatiblePrefix({jobs + i, n - i}, config_.read_group_items);
+      std::span<Job*> remaining(jobs + i, n - i);
+      const auto writes = i < individual_until ? 0 : WritePrefix(remaining);
+      const auto count = writes ? writes : CompatiblePrefix(remaining, config_.read_group_items);
       if (count > 1) {
-        auto s = ApplyGroup(*directory_, {jobs + i, count}, mutations);
+        bool staged = false;
+        auto s = writes ? TryQueuedWrites(*directory_, remaining.first(count), staged)
+                        : ApplyGroup(*directory_, remaining.first(count), mutations);
+        if (writes && s.ok()) {
+          if (!staged) {
+            // Admission declined without an edit. Process each job exactly once.
+            individual_until = i + count;
+            continue;
+          }
+          mutations += count;
+        }
         if (s.ok()) {
           i += count;
           continue;

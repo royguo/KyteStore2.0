@@ -171,12 +171,18 @@ class InodeClient::Impl : public ReadTransport {
   Status Send(uint16_t shard, Op op, bool batch, const std::string& wire, Reply& result,
               ReadRpc* retry = nullptr) const {
     kytestore::PeerResponse response;
-    auto s = client::Dispatch([&](uint64_t& owner) { return Owner(shard, owner, retry); },
-                              [&](uint64_t owner) {
-                                Count(op, batch);
-                                return peer.Call(owner, wire, response);
-                              },
-                              [](auto delay) { std::this_thread::sleep_for(delay); }, retry != nullptr);
+    auto s = client::Dispatch(
+        [&](uint64_t& owner) {
+          if (op != Op::Ingest || wire.size() <= kLegacyUploadBytes) return Owner(shard, owner, retry);
+          kytestore::TopologyMember member{};
+          auto status = peer.CachedWriterMembers(shard, &member, 1);
+          return status.ok() ? UploadOwner(member, wire, owner) : status;
+        },
+        [&](uint64_t owner) {
+          Count(op, batch);
+          return peer.Call(owner, wire, response);
+        },
+        [](auto delay) { std::this_thread::sleep_for(delay); }, retry != nullptr);
     if (!s.ok()) return s;
     s = DecodeReply(response.View(), result, batch ? BatchLimit(op) : 0, op == Op::ReadRanges);
     if (s.code == KYTESTORE_PROTOCOL_ERROR && Mutates(op)) return Error(KYTESTORE_OUTCOME_UNKNOWN);
@@ -205,7 +211,9 @@ class InodeClient::Impl : public ReadTransport {
       return Error(KYTESTORE_INVALID_ARGUMENT);
     if (!tuning.rpc_buffer_bytes) tuning.rpc_buffer_bytes = resources.client.ingest_rpc_bytes;
     if (!tuning.max_files_per_rpc) tuning.max_files_per_rpc = resources.client.ingest_rpc_files;
-    const auto stride = filesystem.segment_bytes < kUploadBytes ? kMaxRangeBytes : kUploadBytes;
+    const auto stride = filesystem.segment_bytes < kLegacyUploadBytes ? kMaxRangeBytes
+                        : filesystem.segment_bytes < kUploadBytes     ? kLegacyUploadBytes
+                                                                      : kUploadBytes;
     constexpr size_t item_bytes =
         client::kIngestItemBytes + (std::is_same_v<Input, std::string> ? sizeof(client::LocalFile) : 0);
     auto ticket = admission.Try(item_bytes * files.size());
@@ -226,7 +234,11 @@ class InodeClient::Impl : public ReadTransport {
           [&](uint16_t shard, Op op, const std::string& wire, Reply& reply) {
             return Send(shard, op, op == Op::Create, wire, reply);
           },
-          tuning, filesystem.rpc_merge_filesize_upper_limit, stride, reserve_lane);
+          tuning, filesystem.rpc_merge_filesize_upper_limit, stride, reserve_lane,
+          [&](uint16_t shard) {
+            kytestore::TopologyMember member{};
+            return peer.CachedWriterMembers(shard, &member, 1).ok() && (member.capabilities & kLargeUpload);
+          });
     };
     if constexpr (std::is_same_v<Input, std::string>) {
       std::vector<client::LocalFile> local;

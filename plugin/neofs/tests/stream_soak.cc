@@ -57,7 +57,8 @@ void Pause(Sdk& sdk, const std::string& name) {
                    return Status{};
                  }};
   std::vector<BatchResult> result;
-  OK(sdk.IngestFiles("/", {src}, result));
+  // Force a confirmed prefix before the producer is paused at 2 MiB.
+  OK(sdk.IngestFiles("/", {src}, result, {.rpc_buffer_bytes = 1u << 20}));
   CHECK(result.size() == 1);
   OK(result.front().status);
   CHECK(name == kAnchor);
@@ -86,7 +87,7 @@ void Interrupt(Sdk& sdk) {
                        }});
   }
   std::vector<BatchResult> results;
-  auto failed = sdk.IngestFiles("/", sources, results);
+  auto failed = sdk.IngestFiles("/", sources, results, {.rpc_buffer_bytes = 1u << 20});
   CHECK(!failed.ok() && results.size() == sources.size());
   CHECK(std::getchar() == '\n');  // The replacement has recovered the fenced head.
   injecting = false;

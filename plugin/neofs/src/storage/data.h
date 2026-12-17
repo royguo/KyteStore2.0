@@ -20,11 +20,13 @@ class DataLog {
   // A rejected mutation can only roll back its own unsent suffix.
   enum class Stream { Foreground, Relocation };
   struct Mark {
-    Stream stream;    // Only the selected writer can have an uncommitted suffix.
-    size_t retained;  // Already queued cache entries for the last writer.
-    size_t writers;   // Number of current and pending output handles.
-    size_t bytes;     // Original buffered suffix on the final handle.
+    Stream stream;     // Only the selected writer can have an uncommitted suffix.
+    size_t retained;   // Already queued cache entries for the last writer.
+    size_t writers;    // Number of current and pending output handles.
+    size_t bytes;      // Original buffered suffix on the final handle.
+    BackPointer tail;  // Restore the previous layout hint with the unsent bytes.
   };
+  BackPointer Tail(Stream stream) const;
   Mark Save(Stream stream = Stream::Foreground) const;
   void Rollback(Mark mark);
   struct Pending {
@@ -55,6 +57,7 @@ class DataLog {
   struct Output {
     std::unique_ptr<Segment> segment;  // One writer per Data Blob.
     std::vector<Payload> retained;     // Only equal-sized replacements of cached data. No bytes before Sync.
+    BackPointer tail;                  // Last physical record on this handle. Never used to resolve an address.
     Encoder buffer;                    // Not sent until the entire metadata mutation is admitted.
   };
   uint64_t invalidations_ = 0;  // In-memory scan hint. A rolled-back edit may provoke one extra scan.

@@ -21,6 +21,7 @@
 #include "components/retired_ranges.h"
 #include "components/segmented_cache.h"
 #include "components/shard_range.h"
+#include "components/write_plan.h"
 
 namespace neofs::components::test {
 static void Check(bool ok, int line) {
@@ -30,6 +31,25 @@ static void Check(bool ok, int line) {
   }
 }
 #define VERIFY(condition) Check((condition), __LINE__)
+
+static void WritePlans() {
+  std::string a(4, 'a'), b(8, 'b');
+  uint64_t offset = 99;
+  WritePlan plan(0, 4);
+  VERIFY(plan.Add(12, a, offset) && offset == 12);
+  VERIFY(plan.Add(std::nullopt, b, offset) && offset == 16);
+  VERIFY(plan.Add(0, b, offset) && offset == 0);
+  VERIFY(plan.Add(8, a, offset) && offset == 8);
+  VERIFY(plan.Order() && plan.End() == 24 && plan.Slices().front().offset == 0);
+  VERIFY(plan.Slices().back().offset == 16 && plan.Slices().back().bytes.data() == b.data());
+  VERIFY(plan.Add(4, b, offset) && !plan.Order());
+  WritePlan invalid(3, 4);
+  VERIFY(!invalid.Add(std::nullopt, a, offset) && !invalid.Add(0, "", offset));
+  VERIFY(!invalid.Add(0, "a", offset) && !invalid.Add(1, a, offset));
+  VERIFY(!invalid.Add(UINT64_MAX - 3, a, offset) && !invalid.Add(INT64_MAX - 3, a, offset));
+  VERIFY(invalid.End() == 3 && invalid.Slices().empty());
+  VERIFY(!WritePlan(0, 0).Add(0, a, offset));
+}
 
 static void CallerProgress() {
   Fanout pool;
@@ -449,6 +469,7 @@ int main() {
   using namespace neofs::components::test;
   Gaps();
   ShardRanges();
+  WritePlans();
   CallerProgress();
   Limits();
   Batches();

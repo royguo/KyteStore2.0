@@ -1,5 +1,8 @@
 #include "gc/cleaner.h"
 
+#include <algorithm>
+#include <tuple>
+
 namespace neofs {
 namespace {
 // Cap each FIFO visit independently of how much garbage accumulated.
@@ -97,7 +100,7 @@ Status Cleaner::Move(const Config& config, Tables& t, DataLog& data, std::string
         auto bytes = chunk.substr(kDataHeader, p.length);
         if (current.length != p.length) return BadRecord();
         const auto n = writes.size();
-        old[n] = current;
+        output[n] = current;
         writes.push_back({p.inode, p.index, bytes, &output[n]});
         copied += p.length;
       }
@@ -105,7 +108,28 @@ Status Cleaner::Move(const Config& config, Tables& t, DataLog& data, std::string
     scanned += p.length + kDataHeader;
     chunk.remove_prefix(p.length + kDataHeader);
   }
-  return scanned ? files.Relocate(std::span(old).first(writes.size()), writes) : BadRecord();
+  if (!scanned) return BadRecord();
+  if (writes.empty()) return {};
+  // Reorder only live descriptors in this scan window. Each descriptor
+  // carries its old address and borrows bytes from the immutable read buffer.
+  auto before = [](const auto& a, const auto& b) { return std::tie(a.inode, a.index) < std::tie(b.inode, b.index); };
+  if (!std::is_sorted(writes.begin(), writes.end(), before)) std::sort(writes.begin(), writes.end(), before);
+  const auto tail = data.Tail(DataLog::Stream::Relocation);
+  if (tail.length == kMaxFileBytes) {
+    // A late overwrite may sort before the continuation. Move only
+    // the contiguous run, never the intervening hole or its neighbors.
+    auto first = std::find_if(writes.begin(), writes.end(),
+                              [&](const auto& w) { return w.inode == tail.inode && w.index == tail.index + 1; });
+    if (first != writes.end() && first != writes.begin()) {
+      auto last = first + 1;
+      while (last != writes.end() && last->inode == tail.inode && last->index == (last - 1)->index + 1) ++last;
+      std::rotate(writes.begin(), first, last);
+    }
+  }
+  // AppendMany overwrites the address slots. Preserve the exact old
+  // mapping in the new order for Relocate's check before retiring it.
+  for (size_t i = 0; i < writes.size(); ++i) old[i] = *writes[i].address;
+  return files.Relocate(std::span(old).first(writes.size()), writes);
 }
 Status Cleaner::Step(const Config& config, Journal& journal, DataLog& data, bool force, uint64_t now_ms) {
   if (!victim_.low) {
