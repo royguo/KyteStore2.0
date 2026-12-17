@@ -1542,6 +1542,62 @@ LocalChunkStore::ReadPin::~ReadPin() {
     if (!readers.overwriting) store.active_reads_.erase(key);
   }
 }
+Result LocalChunkStore::CheckReadEnd(const ChunkState& state, uint64_t offset, size_t length) {
+  if (offset <= state.ReadableEnd() && length <= state.ReadableEnd() - offset) return {};
+  return {Code::kReadPastEnd, "read exceeds readable_end=" + std::to_string(state.ReadableEnd()) +
+                                  ", observed_eof=" + std::to_string(state.length)};
+}
+Result LocalChunkStore::CheckReadIO(const ReadPin& pin, const ChunkState& state, Result result) {
+  const auto id = pin.key.id;
+  const auto& readers = pin.readers;
+  if (lifecycle_failed_) return {Code::kJournalUnavailable, "lifecycle journal unavailable; server fenced"};
+  if (ReadUnavailable(id)) return {Code::kChunkBroken, "chunk unavailable during read IO"};
+  if (!result.ok())
+    return readers.overlapped && !fs_.DeviceFailure(result.code) ? result
+                                                                 : ClassifyFailure(id, state, std::move(result));
+  return {};
+}
+Result LocalChunkStore::ValidateHistoryPage(const ReadPin& pin, const ChunkState& state, uint64_t slot,
+                                            const Page& page, size_t required) {
+  const auto id = pin.key.id;
+  Result result;
+  if (state.status == ChunkStatus::BrokenReadOnly) {
+    result = ChunkFormat::ValidateReadOnlyPage(page, id, state.unique_id, slot, required);
+  } else {
+    result = ChunkFormat::ValidatePage(page, id, state.unique_id, slot, kPayloadBytes);
+  }
+  if (!result.ok()) {
+    if (pin.readers.overlapped) return result;
+    // No Trim bitmap: a discarded internal page affects this read only.
+    if (state.WasSealed() && slot < (state.length - 1) / kPayloadBytes && ChunkFormat::ZeroPage(page)) {
+      result.admission_neutral = true;
+      return result;
+    }
+    return ClassifyFailure(id, state, std::move(result), slot);
+  }
+  return {};
+}
+Result LocalChunkStore::SequenceFailure(const ReadPin& pin, const ChunkState& state, uint64_t slot) {
+  Result failed{Code::kInvalidPage, "decreasing write sequence at page=" + std::to_string(slot)};
+  if (pin.readers.overlapped) return failed;
+  return Fence(pin.key.id, state, std::move(failed), ChunkStatus::BrokenReadOnly, slot * kPayloadBytes);
+}
+Result LocalChunkStore::FinishRead(const ReadPin& pin, const ChunkState& state, uint64_t offset, size_t length,
+                                   IoDeadline deadline) {
+  const auto id = pin.key.id;
+  if (lifecycle_failed_) return {Code::kJournalUnavailable, "lifecycle journal unavailable; server fenced"};
+  if (pin.readers.overlapped || state.status == ChunkStatus::BrokenReadOnly || fenced_.contains(id)) {
+    ChunkState latest;
+    auto result = Load(id, latest, true);
+    if (!result.ok()) return result;
+    if (latest.unique_id == state.unique_id) {
+      result = CheckReadEnd(latest, offset, length);
+      if (!result.ok()) return result;
+    }
+  }
+  if (deadline.Expired()) return {Code::kDeadlineExceeded, "read deadline expired before reply"};
+  return {};
+}
 Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, ChunkBuffer& output, IoTrace* trace,
                                  IoDeadline deadline, bool repair_source, uint64_t uid, ReadPagesLoan loan) try {
   IoStageScope chunk_timing(trace, IoStage::Chunk);
@@ -1555,13 +1611,9 @@ Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, Ch
   auto result = Load(id, state, true);
   if (!result.ok()) return result;
   if (uid && uid != state.unique_id) return {Code::kConflict, "read source instance changed"};
-  const auto read_past_end = [](const ChunkState& current) -> Result {
-    return {Code::kReadPastEnd, "read exceeds readable_end=" + std::to_string(current.ReadableEnd()) +
-                                    ", observed_eof=" + std::to_string(current.length)};
-  };
-  if (offset > state.ReadableEnd() || length > state.ReadableEnd() - offset) return read_past_end(state);
+  result = CheckReadEnd(state, offset, length);
+  if (!result.ok()) return result;
   ReadPin pin(*this, state.Object(id));
-  const auto& readers = pin.readers;
   if (length && state.verify_read_identity) {
     // Startup IO may have failed before the header was read. Verify the mapping/header
     // on this same owner before returning any bytes, without changing the repair target.
@@ -1575,7 +1627,8 @@ Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, Ch
     result = Load(id, state, true);
     if (!result.ok()) return result;
     if (state.unique_id != identity.unique_id) return {Code::kConflict, "read identity changed during inspection"};
-    if (offset > state.ReadableEnd() || length > state.ReadableEnd() - offset) return read_past_end(state);
+    result = CheckReadEnd(state, offset, length);
+    if (!result.ok()) return result;
     if (state.verify_read_identity) {
       state.verify_read_identity = false;
       if (!fenced_.contains(id)) {
@@ -1626,11 +1679,6 @@ Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, Ch
     data.MutableAt(historical_pages) = tail_snapshot.Data();
     IoTrace::Add(trace, IoCounter::PageCopyBytes, kPageBytes);
   }
-  auto sequence_failure = [&](uint64_t slot) -> Result {
-    Result failed{Code::kInvalidPage, "decreasing write sequence at page=" + std::to_string(slot)};
-    if (readers.overlapped) return failed;
-    return Fence(id, state, std::move(failed), ChunkStatus::BrokenReadOnly, slot * kPayloadBytes);
-  };
   uint64_t previous_sn = 0;
   const auto batch_pages = repair_source ? std::min(fs_.BoundedBatchPages(), RepairBandwidth::kQuantum / kPageBytes)
                                          : fs_.BoundedBatchPages();
@@ -1647,49 +1695,25 @@ Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, Ch
     else
       result = fs_.ReadPageSlice(state.Object(id), index, loan.block.first(loan.skip + i + count), loan.skip + i, trace,
                                  deadline);
-    if (lifecycle_failed_) return {Code::kJournalUnavailable, "lifecycle journal unavailable; server fenced"};
-    if (ReadUnavailable(id)) return {Code::kChunkBroken, "chunk unavailable during read IO"};
-    if (!result.ok())
-      return readers.overlapped && !fs_.DeviceFailure(result.code) ? result
-                                                                   : ClassifyFailure(id, state, std::move(result));
+    result = CheckReadIO(pin, state, std::move(result));
+    if (!result.ok()) return result;
     IoStageScope page_work(trace, IoStage::PageWork);
     for (size_t j = 0; j < count; ++j) {
       const auto slot = index + j;
       const auto& page = data.At(i + j);
-      if (state.status == ChunkStatus::BrokenReadOnly) {
-        const auto required = std::min<uint64_t>(kPayloadBytes, offset + length - slot * kPayloadBytes);
-        result = ChunkFormat::ValidateReadOnlyPage(page, id, state.unique_id, slot, required);
-      } else {
-        result = ChunkFormat::ValidatePage(page, id, state.unique_id, slot, kPayloadBytes);
-      }
-      if (!result.ok()) {
-        if (readers.overlapped) return result;
-        // No Trim bitmap: a discarded internal page affects this read only.
-        if (state.WasSealed() && index + j < (state.length - 1) / kPayloadBytes &&
-            ChunkFormat::ZeroPage(data.At(i + j))) {
-          result.admission_neutral = true;
-          return result;
-        }
-        return ClassifyFailure(id, state, std::move(result), slot);
-      }
+      const auto required = std::min<uint64_t>(kPayloadBytes, offset + length - slot * kPayloadBytes);
+      result = ValidateHistoryPage(pin, state, slot, page, required);
+      if (!result.ok()) return result;
       const auto sn = ChunkFormat::WriteSeqSn(page);
-      if (sn < previous_sn) return sequence_failure(slot);
+      if (sn < previous_sn) return SequenceFailure(pin, state, slot);
       previous_sn = sn;
     }
     i += count;
   }
   if (includes_tail && historical_pages && ChunkFormat::WriteSeqSn(data.At(historical_pages)) < previous_sn)
-    return sequence_failure(tail_begin / kPayloadBytes);
-  if (lifecycle_failed_) return {Code::kJournalUnavailable, "lifecycle journal unavailable; server fenced"};
-  if (readers.overlapped || state.status == ChunkStatus::BrokenReadOnly || fenced_.contains(id)) {
-    ChunkState latest;
-    result = Load(id, latest, true);
-    if (!result.ok()) return result;
-    if (latest.unique_id == state.unique_id &&
-        (offset > latest.ReadableEnd() || length > latest.ReadableEnd() - offset))
-      return read_past_end(latest);
-  }
-  if (deadline.Expired()) return {Code::kDeadlineExceeded, "read deadline expired before reply"};
+    return SequenceFailure(pin, state, tail_begin / kPayloadBytes);
+  result = FinishRead(pin, state, offset, length, deadline);
+  if (!result.ok()) return result;
   output = std::move(data);
   return {};
 } catch (const std::bad_alloc&) {

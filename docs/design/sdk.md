@@ -255,21 +255,40 @@ The planner binds all ranges to one handle view. It first merges adjacent or ove
 runs on the same Chunk incarnation, replica slot and side of a UAW proof boundary can share one internal
 `MultiReadChunk` RPC. With eight 64 KiB data packets per stripe, two 64 KiB ranges at offsets 0 and 512 KiB can
 use one contiguous 128 KiB read. Two 4 KiB reads at those offsets can share one sparse request and return only
-8 KiB of file data. The disk still reads and validates the pages touched by each run. Cached reads and source
-health probes retain their individual checks.
+8 KiB of file data. Cached reads and source health probes retain their individual checks.
 
 Each sparse frame carries at most 64 runs and 1 MiB of payload. The SDK also limits the destination vectors to
-64 and applies its smaller read unit budget. The CS checks every descriptor before issuing IO, reads up to four
-runs concurrently on the owning Photon scheduler and holds the pages through transmission. Short SPDK reads share
-DMA blocks. The frame CRC covers the per-run status table and all successful payloads. The SDK retries failed
+64 and applies its smaller read unit budget. The CS checks every descriptor before issuing IO and plans physical
+reads within this frame only. The owner runs up to four jobs concurrently and pins their DMA buffers through
+transmission. The frame CRC covers the per-run status table and all successful payloads. The SDK retries failed
 runs independently after a valid reply. A damaged reply requires rechecking the whole frame through individual
 reads. If the preferred disk is cooling, a replica eligible for every run can receive the entire batch.
 EC columns keep their original placement. Replica fallback, EC decoding and UAW tail verification share
 the original deadline and physical RPC budget.
 
+For complete historical pages, the [planner](../../src/chunkserver/io/read_merge_planner.cc) converts 4,082-byte
+payload offsets into 4 KiB pages and deduplicates shared boundaries. It minimizes physical pages plus a fixed
+cost per command. Equal costs favor fewer extra pages. A read of pages 0, 1, 3 and 4 can use one command spanning
+five pages under the defaults. Only the four requested pages enter checksum verification or the reply.
+
+| ChunkServer startup option | Default | Effect |
+| `---` | `---` | `---` |
+| `--read-merge-max-bytes` | 262144 | Per-command byte limit in 4 KiB multiples up to 1 MiB. Zero disables merging. |
+| `--read-merge-max-hole-percent` | 20 | Maximum unrequested share of each physical span, from 0 to 50 percent. |
+| `--read-merge-io-cost-pages` | 2 | Fixed cost per submission in pages, from 0 to 256. Zero admits only gapless merges. |
+
+The backend batch and allocation block also cap the span. A 512 KiB span needs both `--read-merge-max-bytes=524288`
+and `--batch-pages=128` or larger on SPDK. The [batch reader](../../src/chunkserver/io/batch_reader.cc) pins the
+physical generation and validates write sequence order separately for each original range. Reads touching the
+mutable tail use the ordinary snapshot path. A merged IO error can trigger one narrower retry per requested
+part under the original deadline. No retry includes the holes. DMA pool pressure can restore the independent plan.
+
 The CS counts a batch as one `read` and reports `kytestore_chunkserver_multi_read_requests_total`,
 `kytestore_chunkserver_multi_read_ranges_total` and `kytestore_chunkserver_multi_read_failed_ranges_total`
-for batches with per-run results. Upgrade ChunkServers before enabling the new SDK on a cluster.
+for batches with per-run results. The same metric prefix includes `saved_ios_total` for planned savings before
+retries, `shared_pages_total` for duplicate pages avoided, `hole_pages_total` for planned extra pages and
+`split_retries_total` for failed merged commands retried in parts. Upgrade ChunkServers before enabling the new
+SDK on a cluster.
 [Frame format](../../src/protocol/multi_read_chunk.h) · [ChunkServer execution](../../src/transport/photon_multi_read.h)
 
 Each batch can refresh its read map once. If a source change leads the reader to adopt a replacement view, it

@@ -593,7 +593,7 @@ struct PhotonChunkServer::Impl {
           if (op != Operation::Inventory) repair_ticket.emplace().Enter(repair_requests, bytes);
         } else {
           const auto reserved =
-              sparse ? PhotonMultiRead::Reservation(offset, length)
+              sparse ? PhotonMultiRead::Reservation(offset, length, options.read_merge)
                      : kytestore::client::PayloadReservation(op == Operation::Append || reading ? length : 0);
           const auto traffic = reading                   ? kyte::AdmissionTraffic::Read
                                : op == Operation::Append ? kyte::AdmissionTraffic::Write
@@ -829,10 +829,16 @@ struct PhotonChunkServer::Impl {
           events.Record("chunk_complete");
         } else if (sparse) {
           context.unique_id = FrameCodec::Decode(request, HeaderSlot::UniqueId);
-          result = batch->Run(store, id, context.unique_id, length, deadline, trace, context, read_helpers);
+          result = batch->Run(store, id, context.unique_id, length, deadline, trace, context, read_helpers,
+                              options.read_merge);
           if (result.ok()) {
             ++metrics.multi_read_requests;
             metrics.multi_read_ranges += offset;
+            const auto& counters = batch->Counters();
+            metrics.multi_read_saved_ios += counters.saved_ios;
+            metrics.multi_read_shared_pages += counters.shared_pages;
+            metrics.multi_read_hole_pages += counters.hole_pages;
+            metrics.multi_read_split_retries += counters.split_retries;
             metrics.multi_read_failed_ranges += batch->Failed();
           }
           events.Record("chunk_complete");

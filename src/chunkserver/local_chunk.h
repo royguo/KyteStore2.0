@@ -430,6 +430,13 @@ class LocalChunkStore {
     ReadPin(const ReadPin&) = delete;
     ReadPin& operator=(const ReadPin&) = delete;
   };
+  friend class BatchReader;
+  static Result CheckReadEnd(const ChunkState& state, uint64_t offset, size_t length);
+  Result CheckReadIO(const ReadPin& pin, const ChunkState& state, Result result);
+  Result ValidateHistoryPage(const ReadPin& pin, const ChunkState& state, uint64_t slot, const Page& page,
+                             size_t required);
+  Result SequenceFailure(const ReadPin& pin, const ChunkState& state, uint64_t slot);
+  Result FinishRead(const ReadPin& pin, const ChunkState& state, uint64_t offset, size_t length, IoDeadline deadline);
   struct ObjectHash {
     size_t operator()(ChunkObjectKey key) const noexcept { return std::hash<uint64_t>{}(key.id ^ key.generation); }
   };

@@ -17,6 +17,10 @@ namespace kyte::v2::local {
 void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
   emit("kytestore_chunkserver_multi_read_requests_total", "counter", s.rpc.multi_read_requests, {});
   emit("kytestore_chunkserver_multi_read_ranges_total", "counter", s.rpc.multi_read_ranges, {});
+  emit("kytestore_chunkserver_multi_read_saved_ios_total", "counter", s.rpc.multi_read_saved_ios, {});
+  emit("kytestore_chunkserver_multi_read_shared_pages_total", "counter", s.rpc.multi_read_shared_pages, {});
+  emit("kytestore_chunkserver_multi_read_hole_pages_total", "counter", s.rpc.multi_read_hole_pages, {});
+  emit("kytestore_chunkserver_multi_read_split_retries_total", "counter", s.rpc.multi_read_split_retries, {});
   emit("kytestore_chunkserver_multi_read_failed_ranges_total", "counter", s.rpc.multi_read_failed_ranges, {});
   for (size_t i = 0; i < s.rpc.operations.size(); ++i) {
     const auto& op = s.rpc.operations[i];

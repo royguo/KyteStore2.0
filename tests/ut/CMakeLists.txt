@@ -5,6 +5,8 @@ if(KYTE_TEST_BASIC_ONLY AND (KYTE_TEST_POSTGRES_INTEGRATION OR KYTE_TEST_MYSQL_I
 endif()
 add_executable(kytestore_ut
   chunkserver/spdk/spdk_shutdown_test.cc
+  chunkserver/io/read_merge_planner_test.cc
+  chunkserver/io/batch_reader_test.cc
   chunkserver/storage/local_chunk_test.cc
   chunkserver/storage/localkv_test.cc
   chunkserver/storage/metadata_test.cc
