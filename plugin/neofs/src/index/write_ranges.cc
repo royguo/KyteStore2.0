@@ -111,6 +111,11 @@ Status FileSystem::TryWriteRanges(std::span<const Request* const> requests, std:
     if (r.token) {
       auto s = CheckOpen(tables, id, r.token);
       if (!s.ok()) return s.code == KYTESTORE_CLOSED ? Status{} : s;
+    } else {
+      // Decline the entire optimization. The FIFO will return BUSY only to
+      // conflicting path writes and still process the admitted neighbors.
+      auto s = CheckWriters(tables, id);
+      if (!s.ok()) return s.code == KYTESTORE_BUSY ? Status{} : s;
     }
     auto it = targets.find(id);
     if (it == targets.end()) {

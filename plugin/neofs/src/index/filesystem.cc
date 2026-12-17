@@ -137,6 +137,8 @@ Status FileSystem::Single(const Request& r, Reply& out) {
         // Dropping a foreign link would need a coordinated create transaction. Do not
         // redirect this request to the old inode or fall back to in-place truncation.
         if (!Local(row->inode)) return Error(KYTESTORE_UNSUPPORTED);
+        s = CheckWriters(t, row->inode, r.limit);
+        if (!s.ok()) return s;
         s = DropLink(t, row->inode);
         return s.ok() ? CreateAndOpen(t, r, out) : s;
       }
@@ -176,8 +178,15 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     if (r.op == Op::RenewFile) return UpdateLease(t, id, r.token);
     if (r.op == Op::CloseFile) {
       auto s = Close(t, id, r.token);
-      return s.ok() ? t.Stage(config_.capacity) : s;
+      if (s.ok()) s = t.Stage(config_.capacity);
+      if (s.ok() && (r.token & kSingleWriterToken)) single_writers_.erase(id);
+      return s;
     }
+  } else if (r.op == Op::Write || r.op == Op::Append || r.op == Op::PWrite || r.op == Op::Truncate) {
+    // A live writable token already passed admission. Path writes and
+    // redirected writes have no such proof and must check the inode here.
+    auto s = CheckWriters(t, id);
+    if (!s.ok()) return s;
   }
   if (r.op == Op::Write) {
     const Files::Contents input{id, r.data};
@@ -207,13 +216,16 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     return {};
   }
   if (r.op == Op::OpenFile) {
+    s = CheckWriters(t, id, r.limit);
+    if (!s.ok()) return s;
     if (r.limit & kOpenTruncate) {
       s = files.Resize(id, file, 0);
       if (!s.ok()) return s;
     }
     // This edit already loaded the inode. Return its EOF without a second
     // descriptor lookup or a race with another appender after lease creation.
-    return Grant(t, id, journal_.Next(), out, (r.limit & kOpenAtEnd) ? std::optional(file.size) : std::nullopt);
+    return Grant(t, id, journal_.Next(), r.limit, out,
+                 (r.limit & kOpenAtEnd) ? std::optional(file.size) : std::nullopt);
   }
   switch (r.op) {
     case Op::Read:
@@ -340,6 +352,12 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
         s = DropLink(t, id);
         if (s.ok()) s = t.Set(r.parent, keys[i], std::nullopt);
       } else {
+        s = CheckWriters(t, id);
+        if (s.code == KYTESTORE_BUSY) {
+          result.status = s;
+          continue;
+        }
+        if (!s.ok()) return s;
         // All rows in this edit are whole-file overwrites. A repeated
         // destination has no intervening reader, so store only its last value.
         auto [pos, added] = replaced.try_emplace(id, writes.size());

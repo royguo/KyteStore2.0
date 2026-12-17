@@ -891,6 +891,39 @@ static void UncertainOpen() {
   }
 }
 
+// Commit may durably grant or release a writer even if the reply is lost.
+// Rebuilding the owner must reproduce exactly the committed admission state.
+static void UncertainWriter() {
+  for (bool closing : {false, true}) {
+    for (bool durable : {false, true}) {
+      Memory disk;
+      Service service({}, disk);
+      OK(service.Start(1, {}));
+      Call(service, {Op::Create, kRoot, "file", 0, "original"});
+      Request request{Op::OpenFile, kRoot, "file", 0, {}, kOpenSingleWriter};
+      if (closing) {
+        OpenToken writer;
+        CHECK(DecodeHandle(Call(service, request).data, writer));
+        request = {Op::CloseFile, writer.inode, "_"};
+        request.direct = true;
+        request.token = writer.token;
+      }
+      disk.faults.fail_sync = !durable;
+      disk.faults.lose_sync = durable;
+      disk.faults.before_replay = [&] {
+        disk.faults.fail_sync = false;
+        disk.faults.lose_sync = false;
+      };
+      Call(service, request, KYTESTORE_OUTCOME_UNKNOWN);
+      CHECK(service.Healthy());
+      const bool held = closing != durable;
+      Call(service, {Op::Append, kRoot, "file", 0, "!"}, held ? KYTESTORE_BUSY : KYTESTORE_OK);
+      CHECK(Call(service, {Op::Read, kRoot, "file"}).data == (held ? "original" : "original!"));
+      Call(service, {Op::OpenFile, kRoot, "file", 0, {}, kOpenSingleWriter}, held ? KYTESTORE_BUSY : KYTESTORE_OK);
+    }
+  }
+}
+
 static void UncertainReplacement() {
   // A name switch and the previous inode's link count must recover together.
   // The client cannot distinguish these two outcomes from the lost reply.
@@ -1302,6 +1335,7 @@ int main() {
   DurableUnknownBatch();
   WriteBatchRecovery();
   UncertainOpen();
+  UncertainWriter();
   UncertainReplacement();
   SyncFailureAndLeaseLoss();
   FatalErrors();

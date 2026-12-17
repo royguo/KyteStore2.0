@@ -13,7 +13,11 @@ namespace neofs::sdk {
 struct FileHandle::State {
   struct Description {
     Description(const FilesystemInfo& info, OpenOptions options)
-        : cluster(info.cluster_id), filesystem(info.filesystem_id), access(options.access), append(options.append) {}
+        : cluster(info.cluster_id),
+          filesystem(info.filesystem_id),
+          access(options.access),
+          writer_mode(options.writer_mode),
+          append(options.append) {}
 
     // Closed aliases can still retain this description. Drop the
     // registration when the last live descriptor closes or is abandoned.
@@ -26,6 +30,7 @@ struct FileHandle::State {
     const uint64_t cluster;         // Cluster half of the superblock identity.
     const uint64_t filesystem;      // Reject handles from a different or reformatted filesystem.
     const FileAccess access;        // SDK access mode shared by duplicates.
+    const WriterMode writer_mode;   // Bound to the owner token through all duplicates.
     std::atomic<bool> append;       // Also inspected outside the cursor lock by CopyFileRange.
     std::mutex mutex;               // Serializes sequential IO, seeks, flag changes, Dup and Close.
     uint64_t position = 0;          // Next sequential byte offset. Positioned IO bypasses this cursor.

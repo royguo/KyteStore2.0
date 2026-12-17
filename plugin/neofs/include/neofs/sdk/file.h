@@ -20,13 +20,16 @@ class FileHandle {
 };
 
 enum class FileAccess { kReadWrite, kReadOnly, kWriteOnly };
+// A writer lease protects one inode across all names. Readers never conflict.
+enum class WriterMode { kShared, kExclusive };
 enum class SeekWhence { kSet, kCurrent, kEnd, kData, kHole };
 
 // Status flags of one open file description. Creation and truncation
 // are one-shot operations and never appear in these flags.
 struct FileFlags {
-  FileAccess access = FileAccess::kReadWrite;  // Immutable mode chosen at open.
-  bool append = false;                         // Shared by descriptors created through Dup.
+  FileAccess access = FileAccess::kReadWrite;    // Immutable mode chosen at open.
+  bool append = false;                           // Shared by descriptors created through Dup.
+  WriterMode writer_mode = WriterMode::kShared;  // Immutable lease mode. Read-only opens always report kShared.
 };
 
 struct OpenOptions {
@@ -35,6 +38,7 @@ struct OpenOptions {
   bool exclusive = false;                      // Require create and reject an existing name.
   bool truncate = false;                       // Set the size to zero in the same edit as a writable open.
   bool append = false;  // Sequential Write uses the owner's current EOF. PWrite stays positioned.
+  WriterMode writer_mode = WriterMode::kShared;  // kExclusive requires write access and excludes all other writers.
 };
 
 struct ReadRange {

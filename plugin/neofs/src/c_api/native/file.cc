@@ -85,7 +85,9 @@ neofs_status_t neofs_get_file_flags(neofs_client_t* c, const neofs_file_t* file,
     FileFlags x;
     auto s = c->sdk->GetFileFlags(file->value, x);
     if (s.ok()) {
-      *out = {static_cast<uint8_t>(x.access), uint8_t(x.append)};
+      auto access = static_cast<uint8_t>(x.access);
+      if (x.writer_mode == neofs::sdk::WriterMode::kExclusive) access |= NEOFS_EXCLUSIVE_WRITER;
+      *out = {access, uint8_t(x.append)};
     }
     return s;
   });

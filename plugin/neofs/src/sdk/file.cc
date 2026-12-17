@@ -50,17 +50,19 @@ Status Client::OpenFile(std::string_view path, FileHandle& out, OpenOptions opti
 Status Client::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options) const {
   return OpenAt(parent, name, out, options, OpenMode::Standard);
 }
-Status Client::CreateOrReplace(std::string_view path, FileHandle& out) const {
+Status Client::CreateOrReplace(std::string_view path, FileHandle& out, WriterMode mode) const {
   internal::Leaf leaf;
   std::string storage;
   if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
-  return OpenAt(leaf.parent, leaf.name, out, {.access = FileAccess::kWriteOnly, .create = true}, OpenMode::Replace);
+  return OpenAt(leaf.parent, leaf.name, out, {.access = FileAccess::kWriteOnly, .create = true, .writer_mode = mode},
+                OpenMode::Replace);
 }
-Status Client::OpenAppend(std::string_view path, FileHandle& out) const {
+Status Client::OpenAppend(std::string_view path, FileHandle& out, WriterMode mode) const {
   internal::Leaf leaf;
   std::string storage;
   if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
-  return OpenAt(leaf.parent, leaf.name, out, {.access = FileAccess::kWriteOnly, .append = true}, OpenMode::Append);
+  return OpenAt(leaf.parent, leaf.name, out, {.access = FileAccess::kWriteOnly, .append = true, .writer_mode = mode},
+                OpenMode::Append);
 }
 Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options,
                       OpenMode mode) const {
@@ -98,7 +100,7 @@ Status Client::Dup(const FileHandle& source, FileHandle& out) const {
 Status Client::GetFileFlags(const FileHandle& h, FileFlags& out) const {
   auto s = impl_->Check(h);
   if (!s.ok()) return s;
-  out = {h.state_->file->access, h.state_->file->append.load()};
+  out = {h.state_->file->access, h.state_->file->append.load(), h.state_->file->writer_mode};
   return {};
 }
 Status Client::SetAppend(const FileHandle& h, bool enabled) const {

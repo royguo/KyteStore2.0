@@ -13,6 +13,8 @@ Status FileSystem::Open(PublishedPrefix expected) {
   auto s = journal_.Recover(
       parents_, expected, [this] { return config_.verify_on_open ? gc::VerifyCatalog(journal_, config_) : Status{}; });
   if (!s.ok()) return s;
+  s = RecoverWriters();
+  if (!s.ok()) return s;
   Tables t(journal_);
   std::string bytes;
   s = t.Get(kTransactions, kParticipant, 0, bytes);

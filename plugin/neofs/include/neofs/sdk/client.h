@@ -133,13 +133,15 @@ class Client {
   // With auto_renew_files=false call RenewFile before kFileLeaseMs.
   // Creation or truncation and lease acquisition share one owner edit. The default
   // opens an existing file for reading and writing. Each successful open starts at zero.
+  // kExclusive conflicts with every other writable open and with writes by name (BUSY).
+  // Readers may coexist. The final duplicate close or owner-side expiry releases the lease.
   Status OpenFile(std::string_view path, FileHandle& out, OpenOptions options = {}) const;
   Status OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options = {}) const;
   // Create a fresh writable inode and replace the binding in one owner edit. Existing handles
   // and other links retain the old inode. A foreign victim returns UNSUPPORTED without mutation.
-  Status CreateOrReplace(std::string_view path, FileHandle& out) const;
+  Status CreateOrReplace(std::string_view path, FileHandle& out, WriterMode mode = WriterMode::kShared) const;
   // Open an existing file for sequential append. The initial position is the observed EOF.
-  Status OpenAppend(std::string_view path, FileHandle& out) const;
+  Status OpenAppend(std::string_view path, FileHandle& out, WriterMode mode = WriterMode::kShared) const;
   // Dup shares one lease, position and append flag but closes independently.
   // Supply an unopened or closed output. Ordinary C++ copies still close together.
   Status Dup(const FileHandle& source, FileHandle& out) const;

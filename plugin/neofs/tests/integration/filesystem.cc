@@ -166,6 +166,11 @@ void IdleLease(const Options& options, Client& a) {
   OK(a.Dup(first, duplicate));
   OK(a.CloseFile(first));
   OK(manual.OpenFile("/idle", unmanaged));
+  FileHandle abandoned_writer, renewed_writer, successor;
+  OpenOptions writer{.create = true, .writer_mode = WriterMode::kExclusive};
+  OK(manual.OpenFile("/manual-writer", abandoned_writer, writer));
+  OK(a.OpenFile("/auto-writer", renewed_writer, writer));
+  CHECK(a.OpenFile("/manual-writer", successor, writer).code == KYTESTORE_BUSY);
   // A closed alias must not keep a discarded duplicate registered.
   Client abandoned;
   OK(abandoned.Open(options));
@@ -185,7 +190,7 @@ void IdleLease(const Options& options, Client& a) {
   CHECK(abandoned.GetClientStats().peer_rpcs == idle_start);
   CHECK(abandoned.FStat(closed, info).code == KYTESTORE_CLOSED);
   auto rpc = a.GetClientStats().peer_rpcs - start;
-  CHECK(rpc >= 4 && rpc < 20);  // Two RPCs per period for 70 leases on one owner.
+  CHECK(rpc >= 4 && rpc < 20);  // Batched renewals for 70 leases on one owner and one extra writer.
   for (auto& h : many) {
     OK(a.FStat(h, info));
     OK(a.CloseFile(h));
@@ -194,5 +199,15 @@ void IdleLease(const Options& options, Client& a) {
   CHECK(manual.FStat(unmanaged, info).code == KYTESTORE_CLOSED);
   OK(a.CloseFile(duplicate));
   OK(a.Unlink("/idle"));
+  CHECK(manual.OpenFile("/auto-writer", successor, writer).code == KYTESTORE_BUSY);
+  OK(a.Write(renewed_writer, "still live"));
+  OK(a.OpenFile("/manual-writer", successor, writer));
+  CHECK(manual.Write(abandoned_writer, "stale").code == KYTESTORE_CLOSED);
+  CHECK(manual.RenewFile(abandoned_writer).code == KYTESTORE_CLOSED);
+  OK(a.Write(successor, "new"));
+  OK(a.CloseFile(successor));
+  OK(a.CloseFile(renewed_writer));
+  OK(a.Unlink("/auto-writer"));
+  OK(a.Unlink("/manual-writer"));
 }
 }  // namespace neofs::test

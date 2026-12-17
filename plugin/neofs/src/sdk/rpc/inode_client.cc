@@ -108,9 +108,9 @@ class InodeClient::Impl : public ReadTransport {
           direct.direct = true;
           if (entry(i).directory) direct.limit = kLookupDirectory;
           if (!batch) direct.frame = req.frame;
-          // The name already exists. The inode owner only needs the
-          // size options. Creation and exclusivity belong to the name.
-          if (req.op == Op::OpenFile) direct.limit &= kOpenTruncate | kOpenAtEnd;
+          // The name already exists. Keep the lease mode and size options
+          // when forwarding to the inode owner. Creation belongs to the name.
+          if (req.op == Op::OpenFile) direct.limit &= kOpenTruncate | kOpenAtEnd | kOpenLeaseMask;
           Reply reply;
           auto s = Call(home, direct, reply);
           if (!batch) {
@@ -597,7 +597,8 @@ Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out
   auto s = impl_->Component({Op::OpenFile, parent, name, 0, {}, 0, flags}, nullptr, &data);
   if (!s.ok()) return s;
   OpenToken h;
-  if (!DecodeHandle(data, h, eof) || !ValidHandle(h, impl_->options.shard_count))
+  if (!DecodeHandle(data, h, eof) || !ValidHandle(h, impl_->options.shard_count) ||
+      (h.token & (kReaderToken | kSingleWriterToken)) != LeaseTag(flags))
     return Error(KYTESTORE_OUTCOME_UNKNOWN);
   out = h;
   return {};

@@ -56,7 +56,9 @@ class FileSystem {
 
   // Streams. Supply a new or closed output. Open requires an existing file.
   // Create needs an existing parent. Overwrite is opt-in and allocates a fresh inode.
-  // Replacing a name bound to a foreign inode returns UNSUPPORTED. No writer exclusion.
+  // Create and Append hold an exclusive writer lease until close or expiry.
+  // Incompatible writers return BUSY. Readers remain valid. Replacing a name
+  // bound to a foreign inode returns UNSUPPORTED.
   Status Open(std::string_view path, InputStream& stream) const;
   Status Create(std::string_view path, OutputStream& stream) const;
   Status Create(std::string_view path, bool overwrite, OutputStream& stream) const;

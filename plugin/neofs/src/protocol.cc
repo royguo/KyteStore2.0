@@ -178,6 +178,9 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     }
     return {};
   }
+  // A reader can coexist with a single writer. Its lease can never authorize
+  // a mutation, including a grouped positioned write sent directly to the owner.
+  if ((r.token & kReaderToken) && RangeIO(r.op) && r.op != Op::PRead) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.WriteBatch()) return ValidateWrites(r, shard, count);
   if (r.token && (!r.direct || !r.batch.empty() ||
                   (!RangeIO(r.op) && r.op != Op::Lookup && r.op != Op::RenewFile && r.op != Op::CloseFile)))

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <thread>
@@ -449,6 +450,34 @@ class Soak {
       CHECK(result.data == Payload(i % kFiles, v.revision) && result.entry.size == result.data.size());
     }
   }
+  // Keep one HDFS writer on each shard through the injected outages. The
+  // independent client must observe the lease after recovery, then see its
+  // release both immediately and after a cold reopen of the whole cluster.
+  void CheckWriter(const std::string& path, uint16_t owner, bool create) {
+    hdfs::FileSystem fs(clients_[0]), peer(clients_[1]);
+    auto& stream = writers_[owner];
+    if (create) {
+      OK(fs.Create(path, stream.emplace()));
+      OK(stream->Write("before"));
+      return;
+    }
+    hdfs::OutputStream other;
+    if (stream) {
+      CHECK(peer.Append(path, other).code == KYTESTORE_BUSY);
+      CHECK(clients_[1].WriteFile(path, "conflict").code == KYTESTORE_BUSY);
+      std::string data;
+      OK(clients_[1].ReadFile(path, data));
+      CHECK(data == "before");
+      OK(stream->Write("-after"));
+      OK(stream->Close());
+      stream.reset();
+    }
+    OK(peer.Append(path, other));
+    OK(other.Close());
+    std::string data;
+    OK(clients_[0].ReadFile(path, data));
+    CHECK(data == "before-after");
+  }
   // Independently exercise ordinary directories on both owners alongside the striped workload.
   // After faults and cold restart, compare every name and value without consulting old SDK state.
   void CheckLocalDirectories(bool create) {
@@ -469,6 +498,7 @@ class Soak {
       }
       DirectoryHandle local;
       OK(clients_[0].OpenDir("/" + root, local));
+      CheckWriter("/" + root + "/writer", owner, create);
       std::vector<FileInput> rows;
       std::vector<std::string> names;
       for (unsigned i = 0; i < 65; ++i) {
@@ -637,31 +667,32 @@ class Soak {
         removes_.load(), ingests_.load(), hdfs_checks_.load());
     std::fflush(stdout);
   }
-  unsigned seed_;                               // First per-worker random seed.
-  unsigned rate_;                               // Probability of attempting a mutation per thousand operations.
-  bool batches_;                                // Include batch operations and a concurrent directory walk.
-  Client clients_[2];                           // Connections survive repeated owner replacement.
-  DirectoryHandle dir_;                         // Shared striped directory under test.
-  Slot slots_[kFiles];                          // Disjoint mutable references per worker.
-  Clock::time_point start_ = Clock::now();      // Start of concurrent traffic.
-  Clock::time_point deadline_;                  // End of concurrent traffic.
-  std::atomic<uint64_t> reads_[2]{};            // Successful read checks per shard, including expected misses.
-  std::atomic<uint64_t> hdfs_checks_ = 0;       // HDFS attributes and misses checked against the owning worker.
-  std::atomic<uint64_t> walks_ = 0;             // Full validated walks during concurrent mutations.
-  std::atomic<uint64_t> resumed_ = 0;           // Listings resumed successfully after a transient failure.
-  std::atomic<uint64_t> batch_calls_ = 0;       // Attempted same-shard batch RPCs.
-  std::atomic<uint64_t> batch_reconciled_ = 0;  // Failed batches checked against the reference.
-  std::atomic<uint64_t> writes_[2]{};           // Confirmed items for each shard.
-  std::atomic<uint64_t> ingests_ = 0;           // Confirmed IngestFiles calls.
-  std::atomic<uint64_t> creates_ = 0;           // Fully acknowledged CreateFiles calls.
-  std::atomic<uint64_t> overwrites_ = 0;        // Fully acknowledged WriteFiles calls.
-  std::atomic<uint64_t> renames_ = 0;           // Fully acknowledged RenameMany calls.
-  std::atomic<uint64_t> removes_ = 0;           // Fully acknowledged UnlinkMany calls.
-  std::atomic<uint64_t> unavailable_ = 0;       // Transient read failures during injected outages.
-  std::atomic<uint64_t> unknown_ = 0;           // Mutation responses reported as outcome unknown.
-  std::atomic<uint64_t> resolved_ = 0;          // Ambiguous RPCs reconciled in full, counted once per call.
-  std::atomic<uint64_t> before_ = 0;            // Unconfirmed operations resolved to their old state.
-  std::atomic<uint64_t> after_ = 0;             // Unconfirmed operations resolved to their new state.
+  unsigned seed_;                                 // First per-worker random seed.
+  unsigned rate_;                                 // Probability of attempting a mutation per thousand operations.
+  bool batches_;                                  // Include batch operations and a concurrent directory walk.
+  Client clients_[2];                             // Connections survive repeated owner replacement.
+  std::optional<hdfs::OutputStream> writers_[2];  // Live across owner faults, absent on cold verification.
+  DirectoryHandle dir_;                           // Shared striped directory under test.
+  Slot slots_[kFiles];                            // Disjoint mutable references per worker.
+  Clock::time_point start_ = Clock::now();        // Start of concurrent traffic.
+  Clock::time_point deadline_;                    // End of concurrent traffic.
+  std::atomic<uint64_t> reads_[2]{};              // Successful read checks per shard, including expected misses.
+  std::atomic<uint64_t> hdfs_checks_ = 0;         // HDFS attributes and misses checked against the owning worker.
+  std::atomic<uint64_t> walks_ = 0;               // Full validated walks during concurrent mutations.
+  std::atomic<uint64_t> resumed_ = 0;             // Listings resumed successfully after a transient failure.
+  std::atomic<uint64_t> batch_calls_ = 0;         // Attempted same-shard batch RPCs.
+  std::atomic<uint64_t> batch_reconciled_ = 0;    // Failed batches checked against the reference.
+  std::atomic<uint64_t> writes_[2]{};             // Confirmed items for each shard.
+  std::atomic<uint64_t> ingests_ = 0;             // Confirmed IngestFiles calls.
+  std::atomic<uint64_t> creates_ = 0;             // Fully acknowledged CreateFiles calls.
+  std::atomic<uint64_t> overwrites_ = 0;          // Fully acknowledged WriteFiles calls.
+  std::atomic<uint64_t> renames_ = 0;             // Fully acknowledged RenameMany calls.
+  std::atomic<uint64_t> removes_ = 0;             // Fully acknowledged UnlinkMany calls.
+  std::atomic<uint64_t> unavailable_ = 0;         // Transient read failures during injected outages.
+  std::atomic<uint64_t> unknown_ = 0;             // Mutation responses reported as outcome unknown.
+  std::atomic<uint64_t> resolved_ = 0;            // Ambiguous RPCs reconciled in full, counted once per call.
+  std::atomic<uint64_t> before_ = 0;              // Unconfirmed operations resolved to their old state.
+  std::atomic<uint64_t> after_ = 0;               // Unconfirmed operations resolved to their new state.
 };
 }  // namespace neofs::test
 

@@ -88,10 +88,15 @@ inline neofs_file_info_t Info(const FileInfo& row) {
 }
 inline OpenOptions Flags(const neofs_open_options_t* opts) {
   if (!opts) return {};
-  Require(opts->access <= NEOFS_WRITE_ONLY && opts->create <= 1 && opts->exclusive <= 1 && opts->truncate <= 1 &&
+  const auto access = opts->access & ~NEOFS_EXCLUSIVE_WRITER;
+  Require(access <= NEOFS_WRITE_ONLY && opts->create <= 1 && opts->exclusive <= 1 && opts->truncate <= 1 &&
           opts->append <= 1);
-  return {static_cast<FileAccess>(opts->access), bool(opts->create), bool(opts->exclusive), bool(opts->truncate),
-          bool(opts->append)};
+  return {static_cast<FileAccess>(access),
+          bool(opts->create),
+          bool(opts->exclusive),
+          bool(opts->truncate),
+          bool(opts->append),
+          (opts->access & NEOFS_EXCLUSIVE_WRITER) ? sdk::WriterMode::kExclusive : sdk::WriterMode::kShared};
 }
 
 template <typename Handle, typename Fn>

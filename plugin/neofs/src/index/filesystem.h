@@ -1,5 +1,6 @@
 #pragma once
 #include <functional>
+#include <unordered_set>
 
 #include "gc/cleaner.h"
 #include "index/directory.h"
@@ -37,11 +38,16 @@ class FileSystem final : public Directory {
   Status ReapFile(bool& changed);
   Status Maintain(bool force, Reply& out);
   uint64_t Now() const;
+  Status RecoverWriters();
+  Status CheckWriters(Tables&, Inode, std::optional<uint32_t> opening = std::nullopt);
+  // Negative lookup for path writes. Only single-writer inodes need a slot.
+  // The lease rows own expiry and recovery, including pending FIFO edits.
+  std::unordered_set<Inode> single_writers_;
   Status CheckOpen(Tables&, Inode, uint64_t token);
   Status Close(Tables&, Inode, uint64_t token);
   Status Expire(bool& changed);
   Status CreateAndOpen(Tables&, const Request&, Reply&);
-  Status Grant(Tables&, Inode, uint64_t token, Reply&, std::optional<uint64_t> eof = std::nullopt);
+  Status Grant(Tables&, Inode, uint64_t sequence, uint32_t flags, Reply&, std::optional<uint64_t> eof = std::nullopt);
   Status RenewBatch(const Request&, Reply&);
   Status UpdateLease(Tables&, Inode, uint64_t token);
   std::function<uint64_t()> clock_;  // Test clock in Unix milliseconds. Empty selects system time.

@@ -120,6 +120,8 @@ neofs_status_t neofs_write_file_at(neofs_client_t* c, neofs_parent_t parent, con
 // Open descriptions. A NULL options pointer opens an existing file read/write.
 // Close releases the server lease on the last descriptor. Free also the local wrapper.
 // Free without close abandons that descriptor to lease expiry.
+// Both opens accept NEOFS_EXCLUSIVE_WRITER in writable access. A live
+// incompatible lease returns KYTESTORE_BUSY before truncation.
 neofs_status_t neofs_open_file(neofs_client_t* c, const char* path, const neofs_open_options_t* options,
                                neofs_file_t** out);
 neofs_status_t neofs_open_file_at(neofs_client_t* c, neofs_parent_t parent, const char* name,

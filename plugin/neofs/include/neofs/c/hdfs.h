@@ -90,7 +90,9 @@ void neofs_hdfs_input_free(neofs_hdfs_input_stream_t* stream);
 // Create an empty file exclusively without opening a stream. Truncation cannot extend a file.
 neofs_status_t neofs_hdfs_create_new_file(neofs_client_t* c, const char* path);
 neofs_status_t neofs_hdfs_truncate(neofs_client_t* c, const char* path, uint64_t length);
-// Exclusive name creation only. The parent must already exist.
+// Output streams hold an exclusive writer lease until close or expiry.
+// Conflicting writers return KYTESTORE_BUSY. Readers may open the same inode.
+// Create requires a new name and an existing parent.
 neofs_status_t neofs_hdfs_create(neofs_client_t* c, const char* path, neofs_hdfs_output_stream_t** out);
 // Pass one to replace a name with a fresh inode. Existing aliases and open readers keep their old data.
 neofs_status_t neofs_hdfs_create_with_overwrite(neofs_client_t* c, const char* path, uint8_t overwrite,

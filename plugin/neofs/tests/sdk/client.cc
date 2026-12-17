@@ -114,6 +114,9 @@ static void BeforeOpen() {
   std::string bytes = "unchanged";
   uint64_t position = 99;
   CHECK(sdk.OpenFile("/a/b", h, {.exclusive = true}).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.OpenFile("/a/b", h, {.access = FileAccess::kReadOnly, .writer_mode = WriterMode::kExclusive}).code ==
+        KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.OpenFile("/a/b", h, {.writer_mode = WriterMode(42)}).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.OpenFile("/a/b", h, {.access = FileAccess::kReadOnly, .truncate = true}).code ==
         KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.OpenFile("/a/b", h, {.access = FileAccess::kReadOnly, .append = true}).code == KYTESTORE_INVALID_ARGUMENT);

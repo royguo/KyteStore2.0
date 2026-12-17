@@ -260,6 +260,64 @@ static void Positions(Client& a, Client& b) {
   OK(a.Unlink("/", dst));
 }
 
+// Compete through two independent clients and two name owners. The inode
+// owner alone must admit the open, even when its caller used a remote alias.
+static void CompetingWriters(Client& a, Client& b) {
+  const auto local = "/" + Placed(a, "/", "writer-", 1);
+  const auto alias = "/" + Placed(a, "/", "writer-link-", 2);
+  const auto moved = "/" + Placed(a, "/", "writer-renamed-", 3);
+  FileInfo before;
+  OK(a.CreateFile(local, before, "start"));
+  OK(a.Link(local, alias));
+  FileHandle reader;
+  OK(b.OpenFile(alias, reader, {.access = FileAccess::kReadOnly}));
+  for (int round = 0; round < 8; ++round) {
+    FileHandle first, second, duplicate, rejected;
+    std::barrier gate(2);
+    auto other = std::async(std::launch::async, [&] {
+      gate.arrive_and_wait();
+      return b.OpenAppend(alias, second, WriterMode::kExclusive);
+    });
+    gate.arrive_and_wait();
+    auto left = a.OpenFile(local, first, {.writer_mode = WriterMode::kExclusive});
+    auto right = other.get();
+    CHECK(left.ok() != right.ok() && (left.ok() ? right : left).code == KYTESTORE_BUSY);
+    Client& winner = left.ok() ? a : b;
+    Client& loser = left.ok() ? b : a;
+    auto& file = left.ok() ? first : second;
+    CHECK(file.inode == before.inode && !(left.ok() ? second : first).token);
+    OK(winner.Dup(file, duplicate));
+    OK(winner.CloseFile(file));
+    FileFlags flags;
+    OK(winner.GetFileFlags(duplicate, flags));
+    CHECK(flags.writer_mode == WriterMode::kExclusive);
+    CHECK(loser.OpenFile(alias, rejected, {.truncate = true}).code == KYTESTORE_BUSY);
+    CHECK(loser.OpenFile(local, rejected).code == KYTESTORE_BUSY);
+    CHECK(loser.WriteFile(alias, "bad").code == KYTESTORE_BUSY);
+    CHECK(loser.Truncate(alias, 0).code == KYTESTORE_BUSY);
+    OK(winner.RenewFile(duplicate));
+    OK(winner.PWrite(duplicate, 0, "s"));
+    OK(winner.CloseFile(duplicate));
+  }
+  FileHandle holder, other;
+  OK(a.OpenFile(local, holder));
+  CHECK(b.OpenAppend(alias, other, WriterMode::kExclusive).code == KYTESTORE_BUSY);
+  OK(a.CloseFile(holder));
+  OK(b.OpenAppend(alias, holder, WriterMode::kExclusive));
+  OK(a.Rename(alias, moved));
+  CHECK(a.PWrite(moved, 0, "bad").code == KYTESTORE_BUSY);
+  OK(a.Unlink(local));
+  OK(b.Write(holder, "!"));
+  OK(b.CloseFile(holder));
+  std::string data;
+  OK(b.PRead(reader, 0, 6, data));
+  CHECK(data == "start!");
+  OK(b.CloseFile(reader));
+  OK(a.OpenFile(moved, other));
+  OK(a.CloseFile(other));
+  OK(a.Unlink(moved));
+}
+
 // Independent client opens must use the owner's EOF, regardless of the local cursor.
 static void CompetingOpens(Client& a, Client& b) {
   constexpr auto path = "/competing-opens";
@@ -839,6 +897,7 @@ int main(int argc, char** argv) {
       neofs::test::Descriptors(a, b);
       neofs::test::VectorIO(a);
       neofs::test::CompetingOpens(a, b);
+      neofs::test::CompetingWriters(a, b);
       neofs::test::FilesystemOperations(a, b);
       if (std::getenv("NEOFS_TEST_IDLE_LEASE")) neofs::test::IdleLease(options, a);
       for (unsigned i = 0; i < 128; ++i) pending.push_back(b.ReadFileAsync("/drain-read"));

@@ -5,6 +5,146 @@
 #include "sdk/path/paths.h"
 
 namespace neofs::test {
+static Request ByLease(OpenToken handle, Op op, std::string bytes = {}) {
+  Request r{op, handle.inode, "_", 0, std::move(bytes)};
+  r.direct = true;
+  r.token = handle.token;
+  return r;
+}
+static OpenToken OpenLease(Owner& owner, uint32_t flags) {
+  OpenToken handle;
+  CHECK(DecodeHandle(owner.Call({Op::OpenFile, kRoot, "file", 0, {}, flags}).data, handle));
+  return handle;
+}
+
+static void WriterAdmission() {
+  Owner o;
+  const auto first = OpenLease(o, kOpenCreate | kOpenSingleWriter);
+  o.Call(ByLease(first, Op::PWrite, "original"));
+  o.Call({Op::Link, kRoot, "file", kRoot, "alias"});
+  o.Call({Op::Create, kRoot, "free", 0, "before"});
+  const auto reader = OpenLease(o, kOpenReader);
+  for (auto flags : {kOpenReader | kOpenSingleWriter, kOpenReader | kOpenAtEnd, kOpenReader | kOpenTruncate,
+                     kOpenReader | kOpenReplace | kOpenCreate})
+    o.Call({Op::OpenFile, kRoot, "alias", 0, {}, flags}, KYTESTORE_INVALID_ARGUMENT);
+  o.Call(ByLease(reader, Op::PWrite, "x"), KYTESTORE_INVALID_ARGUMENT);
+  o.Call(ByLease(reader, Op::Truncate), KYTESTORE_INVALID_ARGUMENT);
+  auto multi = ByLease(reader, Op::PWrite);
+  multi.batch = {{WriteOffset(0), "x"}};
+  o.Call(multi, KYTESTORE_INVALID_ARGUMENT);
+  multi.token = first.token;
+  o.Call(multi);
+  o.Call(ByLease(first, Op::PWrite, "o"));
+  // Changing the token tag cannot turn an existing reader into a writer.
+  auto fake = reader;
+  fake.token &= ~kReaderToken;
+  o.Call(ByLease(fake, Op::Append, "x"), KYTESTORE_CLOSED);
+  o.Restart();
+  auto before = o.fs->Counters().syncs;
+  for (auto flags : {0u, kOpenTruncate, kOpenSingleWriter, kOpenAtEnd, kOpenCreate | kOpenReplace,
+                     kOpenCreate | kOpenReplace | kOpenSingleWriter})
+    o.Call({Op::OpenFile, kRoot, "alias", 0, {}, flags}, KYTESTORE_BUSY);
+  o.Call({Op::Write, kRoot, "file", 0, "lost"}, KYTESTORE_BUSY);
+  o.Call({Op::PWrite, kRoot, "alias", 0, "x"}, KYTESTORE_BUSY);
+  o.Call({Op::Append, kRoot, "alias", 0, "x"}, KYTESTORE_BUSY);
+  o.Call({Op::Truncate, kRoot, "alias"}, KYTESTORE_BUSY);
+  CHECK(o.fs->Counters().syncs == before);
+  CHECK(o.Call({Op::Read, kRoot, "file"}).data == "original");
+
+  Request batch{Op::Write};
+  batch.batch = {{"alias", "lost"}, {"free", "changed"}, {"file", "lost again"}};
+  const auto changed = o.Call(batch).results;
+  CHECK(changed.size() == 3 && changed[0].status.code == KYTESTORE_BUSY && changed[1].status.ok() &&
+        changed[2].status.code == KYTESTORE_BUSY);
+  CHECK(o.Call({Op::Read, kRoot, "free"}).data == "changed");
+  CHECK(o.Call({Op::Read, kRoot, "alias"}).data == "original");
+  o.Call(ByLease(first, Op::CloseFile));
+  const auto a = OpenLease(o, 0);
+  const auto b = OpenLease(o, 0);
+  o.Restart();
+  o.Call(ByLease(a, Op::CloseFile));
+  o.Call({Op::OpenFile, kRoot, "file", 0, {}, kOpenSingleWriter | kOpenTruncate}, KYTESTORE_BUSY);
+  o.Call({Op::OpenFile, kRoot, "file", 0, {}, kOpenSingleWriter | kOpenCreate | kOpenReplace}, KYTESTORE_BUSY);
+  o.Call(ByLease(b, Op::CloseFile));
+  const auto next = OpenLease(o, kOpenSingleWriter);
+  o.Call(ByLease(next, Op::Append, "!"));
+  auto read = ByLease(reader, Op::PRead);
+  read.limit = 12;
+  CHECK(o.Call(read).data == "original!");
+  o.Call(ByLease(next, Op::CloseFile));
+  o.Call(ByLease(reader, Op::CloseFile));
+}
+
+static void WriterExpiry() {
+  Owner o;
+  const auto old = OpenLease(o, kOpenCreate | kOpenSingleWriter);
+  o.now += kFileLeaseMs - 1;
+  Request renew{Op::RenewFile, old.inode};
+  renew.direct = true;
+  renew.batch = {{EncodeHandle(old), {}}};
+  CHECK(o.Call(renew).results.at(0).status.ok());
+  o.Restart();
+  ++o.now;
+  o.Call({Op::OpenFile, kRoot, "file"}, KYTESTORE_BUSY);
+  o.now += kFileLeaseMs - 1;
+  // No maintenance pass between expiry and admission. Replaying the edit
+  // must not re-authorize the former writer even if the clock moves back.
+  const auto next = OpenLease(o, kOpenSingleWriter);
+  CHECK(next.token != old.token);
+  --o.now;
+  o.Restart();
+  CHECK(o.Call(renew).results.at(0).status.code == KYTESTORE_CLOSED);
+  o.Call(ByLease(old, Op::Append, "bad"), KYTESTORE_CLOSED);
+  o.Call(ByLease(old, Op::CloseFile), KYTESTORE_CLOSED);
+  o.Call(ByLease(next, Op::Append, "ok"));
+  o.Call(ByLease(next, Op::RenewFile));
+  o.now += kFileLeaseMs;
+  o.Call({Op::Maintain});
+  const auto shared = OpenLease(o, 0);
+  o.Call(ByLease(shared, Op::Append, "!"));
+  o.Call(ByLease(next, Op::Append, "late"), KYTESTORE_CLOSED);
+  CHECK(o.Call({Op::Read, kRoot, "file"}).data == "ok!");
+  o.Call(ByLease(shared, Op::CloseFile));
+
+  // An expired prefix longer than a scan batch cannot hide the live tail.
+  for (size_t i = 0; i < kMaxBatch + 3; ++i) OpenLease(o, 0);
+  ++o.now;
+  const auto live = OpenLease(o, 0);
+  o.now += kFileLeaseMs - 1;
+  o.Call({Op::OpenFile, kRoot, "file", 0, {}, kOpenSingleWriter}, KYTESTORE_BUSY);
+  o.Call(ByLease(live, Op::Append, "x"));
+  ++o.now;
+  const auto last = OpenLease(o, kOpenSingleWriter);
+  o.Restart();
+  o.Call(ByLease(live, Op::Append, "bad"), KYTESTORE_CLOSED);
+  o.Call(ByLease(last, Op::Append, "y"));
+  CHECK(o.Call({Op::Read, kRoot, "file"}).data == "ok!xy");
+}
+
+static void WriterGrouping() {
+  Owner o;
+  const auto writer = OpenLease(o, kOpenCreate | kOpenSingleWriter);
+  auto accepted = ByLease(writer, Op::PWrite, std::string(kMaxFileBytes, 'a'));
+  Request blocked{Op::PWrite, kRoot, "file", kMaxFileBytes, std::string(kMaxFileBytes, 'b')};
+  const Request* requests[] = {&accepted, &blocked};
+  uint64_t offsets[2];
+  bool staged = true;
+  OK(o.fs->TryWriteRanges(requests, offsets, staged));
+  CHECK(!staged && o.Stat("file").size == 0);
+  o.Call(blocked, KYTESTORE_BUSY);
+  blocked.parent = writer.inode;
+  blocked.direct = true;
+  OK(o.fs->TryWriteRanges(requests, offsets, staged));
+  CHECK(!staged);
+  blocked.token = writer.token;
+  OK(o.fs->TryWriteRanges(requests, offsets, staged));
+  CHECK(staged);
+  OK(o.fs->Commit(2));
+  o.Restart();
+  CHECK(o.Stat("file").size == 2 * kMaxFileBytes);
+  o.Call({Op::Truncate, kRoot, "file"}, KYTESTORE_BUSY);
+}
+
 static void AppendOpenAndShrink() {
   Owner o;
   o.Call({Op::Create, kRoot, "data", 0, "12345"});
@@ -277,6 +417,9 @@ static void Renewal() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::WriterAdmission();
+  neofs::test::WriterExpiry();
+  neofs::test::WriterGrouping();
   neofs::test::AppendOpenAndShrink();
   neofs::test::ReplacementAndGuards();
   neofs::test::TimeEncoding();

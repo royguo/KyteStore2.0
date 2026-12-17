@@ -25,13 +25,15 @@ Status Stream::Bind(Client& client, std::string_view path, Mode mode) {
       s = client.OpenFile(path, file_, {.access = FileAccess::kReadOnly});
       break;
     case Mode::Create:
-      s = client.OpenFile(path, file_, {.access = FileAccess::kWriteOnly, .create = true, .exclusive = true});
+      s = client.OpenFile(
+          path, file_,
+          {.access = FileAccess::kWriteOnly, .create = true, .exclusive = true, .writer_mode = WriterMode::kExclusive});
       break;
     case Mode::Replace:
-      s = client.CreateOrReplace(path, file_);
+      s = client.CreateOrReplace(path, file_, WriterMode::kExclusive);
       break;
     case Mode::Append:
-      s = client.OpenAppend(path, file_);
+      s = client.OpenAppend(path, file_, WriterMode::kExclusive);
       break;
   }
   if (s.ok()) client_ = &client;

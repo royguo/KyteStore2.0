@@ -18,6 +18,8 @@ typedef struct neofs_future neofs_future_t;
 typedef struct neofs_listing neofs_listing_t;
 
 enum { NEOFS_READ_WRITE, NEOFS_READ_ONLY, NEOFS_WRITE_ONLY };
+// OR this flag into writable access to acquire an inode-wide single-writer lease.
+enum { NEOFS_EXCLUSIVE_WRITER = 0x80 };
 enum { NEOFS_SEEK_SET, NEOFS_SEEK_CURRENT, NEOFS_SEEK_END, NEOFS_SEEK_DATA, NEOFS_SEEK_HOLE };
 enum { NEOFS_NO_REPLACE, NEOFS_REPLACE };
 enum { NEOFS_INPUT_ORDER, NEOFS_DIRECTORY_HASH };
@@ -52,7 +54,7 @@ typedef struct {
 } neofs_options_t;
 
 typedef struct {
-  uint8_t access;     // NEOFS_READ_WRITE, NEOFS_READ_ONLY or NEOFS_WRITE_ONLY.
+  uint8_t access;     // Access mode, optionally ORed with NEOFS_EXCLUSIVE_WRITER.
   uint8_t create;     // Create an empty file if absent.
   uint8_t exclusive;  // Reject existing files when creating.
   uint8_t truncate;   // Truncate a writable file at open.
@@ -60,7 +62,7 @@ typedef struct {
 } neofs_open_options_t;
 
 typedef struct {
-  uint8_t access;  // Access mode fixed at open.
+  uint8_t access;  // Access mode including the immutable NEOFS_EXCLUSIVE_WRITER flag.
   uint8_t append;  // Current sequential append mode shared by duplicates.
 } neofs_file_flags_t;
 
