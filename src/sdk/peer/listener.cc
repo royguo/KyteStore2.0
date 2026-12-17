@@ -49,7 +49,7 @@ void Listener::Sweep() {
   sweep_at_ = now + std::min<uint32_t>(100, options_.idle_ms);
   std::erase_if(sessions_, [&](const auto& item) {
     const auto& s = *item.second;
-    return !s.busy && now - s.idle_since >= options_.idle_ms;
+    return !s.busy && IdleExpired(now, s.idle_since, options_.idle_ms);
   });
 }
 void Listener::Accept() {
