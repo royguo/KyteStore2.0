@@ -25,6 +25,106 @@ static std::string Deadline(uint64_t now) {
   e.U64(now + kFileLeaseMs);
   return std::move(e.bytes);
 }
+// Rebuild only the membership hint, never a second copy of lease deadlines.
+// Scan the open-file table in bounded windows before serving the first request.
+// Do not filter by wall clock: an expired row is removed by its normal sweep
+// or atomically replaced by the next writer.
+Status FileSystem::RecoverWriters() {
+  single_writers_.clear();
+  const auto& pages = journal_.Pages();
+  auto it = pages.lower_bound({kOpenFiles, {}});
+  while (it != pages.end() && it->first.directory == kOpenFiles) {
+    std::vector<Index::const_iterator> window;
+    while (it != pages.end() && it->first.directory == kOpenFiles && window.size() < kMaxBatch) window.push_back(it++);
+    bool valid = true;
+    auto s = journal_.Visit(
+        window,
+        [&](const PageKey&, PageView view) {
+          Page scratch;
+          for (const auto& [key, row] : view.Rows(scratch)) {
+            const auto token = NumberAt(key.name, 9);
+            if (!(token & kSingleWriterToken)) continue;
+            if ((token & kReaderToken) || !row.embedded || row.inode != kOpenFiles ||
+                !single_writers_.insert(key.rank).second)
+              valid = false;
+          }
+        },
+        PageAccess::Scan);
+    if (!s.ok()) return s;
+    if (!valid) return Error(KYTESTORE_CORRUPTION);
+  }
+  return {};
+}
+
+// Admission and recovery use exactly the same ordering and expiry decoder.
+// Start above the private upload token and stop before the reader range.
+static Status VisitWriters(Tables& t, Inode id, uint64_t from, auto visit) {
+  std::vector<std::pair<uint64_t, std::string>> rows;
+  do {
+    rows.clear();
+    auto s = t.Scan(kOpenFiles, id, from, rows, kMaxBatch, kReaderToken - 1);
+    if (!s.ok()) return s;
+    for (const auto& [token, bytes] : rows) {
+      uint64_t deadline;
+      s = Expiration(bytes, deadline);
+      if (s.ok()) s = visit(token, deadline);
+      if (!s.ok()) return s;
+      from = token + 1;
+    }
+  } while (rows.size() == kMaxBatch);
+  return {};
+}
+
+// Shared opens and writes by name normally need no lease IO. A single-writer
+// open also checks ordinary writers on this inode.
+Status FileSystem::CheckWriters(Tables& t, Inode id, std::optional<uint32_t> opening) {
+  const auto flags = opening.value_or(0);
+  if (flags & kOpenReader) return {};
+  const bool exclusive = flags & kOpenSingleWriter;
+  if (!exclusive && !single_writers_.contains(id)) return {};
+  return VisitWriters(t, id, exclusive ? 1 : kSingleWriterToken, [&](uint64_t token, uint64_t deadline) -> Status {
+    if (t.EditTime() < deadline) return Error(KYTESTORE_BUSY);
+    // Remove expired predecessors in the same edit as the new grant.
+    // Replacement grants a different inode and leaves the old pins alone.
+    if (opening && !(flags & kOpenReplace)) return t.Drop(kOpenFiles, id, token);
+    return {};
+  });
+}
+
+// An inode owner's FIFO orders this check with opens, renewal, writes and close.
+// No name lookup, timer or background sweep can intervene between comparison
+// and removal. Only the lease row changes. Existing read pins stay valid.
+Status FileSystem::InspectWriters(Tables& t, Inode id, const Request& request, Reply& out) {
+  const auto now = request.op == Op::RecoverLease ? t.EditTime() : Now();
+  WriterLease lease{id};
+  uint64_t expected = 0;
+  if (request.op == Op::RecoverLease && !DecodeGrant(request.Bytes(), expected))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  bool matched = false;
+  auto s = VisitWriters(t, id, 1, [&](uint64_t token, uint64_t deadline) -> Status {
+    if (expected && token == (kSingleWriterToken | expected)) matched = true;
+    if (deadline <= now) return {};
+    if (lease.grant) return Error(KYTESTORE_CORRUPTION);
+    if (token & kSingleWriterToken) {
+      lease.grant = token & ~kSingleWriterToken;
+      if (lease.remaining_ms || !lease.grant || lease.grant >= kSequenceLimit) return Error(KYTESTORE_CORRUPTION);
+    }
+    lease.remaining_ms = std::max(lease.remaining_ms, deadline - now);
+    return {};
+  });
+  if (!s.ok()) return s;
+
+  if (request.op == Op::GetWriterLease) {
+    out.data = EncodeWriterLease(lease);
+    return {};
+  }
+  if (lease.remaining_ms && !lease.grant) return Error(KYTESTORE_BUSY);
+  if (lease.grant && lease.grant != expected) return Error(KYTESTORE_CONFLICT);
+  // Remove a matching row even if expiry raced the request. A clock rollback
+  // must not reauthorize it. A repeated recovery after removal stages nothing.
+  return matched ? ReleaseLease(t, id, kSingleWriterToken | expected) : Status{};
+}
+
 Status FileSystem::RenewBatch(const Request& request, Reply& reply) {
   // The wire validator checked every key and its owner. Fetch the lease
   // leaves together. A closed or expired slot cannot recreate its token
@@ -80,20 +180,35 @@ Status FileSystem::Close(Tables& t, Inode inode, uint64_t token) {
   if (s.ok()) s = Files(t, data_, config_.inlined_filesize_upper_limit).Load(inode, f);
   return s.ok() && !f.nlink ? TryRetire(t, inode, f) : s;
 }
+Status FileSystem::ReleaseLease(Tables& t, Inode inode, uint64_t token) {
+  auto s = Close(t, inode, token);
+  if (s.ok()) s = t.Stage(config_.capacity);
+  if (s.ok() && (token & kSingleWriterToken)) single_writers_.erase(inode);
+  return s;
+}
 Status FileSystem::UpdateLease(Tables& t, Inode id, uint64_t token) {
-  if (!token || token >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
+  if (!token) return Error(KYTESTORE_NO_SPACE);
   auto s = t.Put(kOpenFiles, id, token, Deadline(Now()));
   return s.ok() ? t.Stage(config_.capacity) : s;
 }
 
-Status FileSystem::Grant(Tables& t, Inode id, uint64_t token, Reply& out) {
+Status FileSystem::Grant(Tables& t, Inode id, uint64_t sequence, uint32_t flags, Reply& out,
+                         std::optional<uint64_t> eof) {
   // Publish the inode changes and its first lease as one private edit.
   // No sequence is consumed if admission fails. The owner holds the
   // response until the commit covering the entire group is durable.
+  if (!sequence || sequence >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
+  const auto token = sequence | LeaseTag(flags);
   auto s = UpdateLease(t, id, token);
   if (!s.ok()) return s;
-  journal_.AdvanceTo(token + 1);
-  out.data = EncodeHandle({id, token});
+  // Change the hint only after successful staging. A failed group commit
+  // discards this owner and rebuilds the hint from the confirmed prefix.
+  if (flags & kOpenSingleWriter)
+    single_writers_.insert(id);
+  else if (!(flags & kOpenReader))
+    single_writers_.erase(id);
+  journal_.AdvanceTo(sequence + 1);
+  out.data = EncodeHandle({id, token}, eof);
   return {};
 }
 
@@ -105,7 +220,7 @@ Status FileSystem::CreateAndOpen(Tables& t, const Request& r, Reply& out) {
   File file;
   file.times = Times::New(t.EditTime());
   if (s.ok()) s = t.Put(kInodes, id, 0, file.Encode());
-  return s.ok() ? Grant(t, id, sequence + 1, out) : s;
+  return s.ok() ? Grant(t, id, sequence + 1, r.limit, out) : s;
 }
 
 Status FileSystem::Expire(bool& changed) {
@@ -139,6 +254,8 @@ Status FileSystem::Expire(bool& changed) {
     }
     s = t.Stage(config_.capacity);
     if (!s.ok()) return s;
+    for (auto [id, token] : expired)
+      if (token & kSingleWriterToken) single_writers_.erase(id);
     changed = true;
   }
   expiration_cursor_ = std::move(next);

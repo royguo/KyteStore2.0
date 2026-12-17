@@ -39,16 +39,61 @@ Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t o
   return {KYTESTORE_UNSUPPORTED, "NeoFS namespace edit requires coordination between shards " + std::to_string(owner) +
                                      " and " + std::to_string(to)};
 }
-std::string EncodeHandle(OpenToken handle) {
+std::string EncodeWriterLease(const WriterLease& lease) {
+  Encoder e;
+  e.U64(lease.inode);
+  e.U64(lease.grant);
+  e.U64(lease.remaining_ms);
+  return std::move(e.bytes);
+}
+bool DecodeWriterLease(std::string_view bytes, uint16_t shards, WriterLease& out) {
+  Decoder d(bytes);
+  WriterLease lease{d.U64(), d.U64(), d.U64()};
+  if (!d.Done() || !ValidDirectory(lease.inode, shards) || IsStriped(lease.inode) || lease.grant >= kSequenceLimit ||
+      (lease.grant && !lease.remaining_ms))
+    return false;
+  out = lease;
+  return true;
+}
+std::string EncodeGrant(uint64_t grant) {
+  Encoder e;
+  e.U64(grant);
+  return std::move(e.bytes);
+}
+bool DecodeGrant(std::string_view bytes, uint64_t& grant) {
+  Decoder d(bytes);
+  grant = d.U64();
+  return d.Done() && grant < kSequenceLimit;
+}
+bool ValidLeaseReply(uint16_t shard, uint16_t count, const Request& r, const Reply& reply) {
+  if (reply.more || !reply.results.empty()) return false;
+  if (!reply.entries.empty()) {
+    // Only the name owner can redirect, and only to one foreign regular file.
+    const auto& e = reply.entries.front();
+    return !r.direct && reply.entries.size() == 1 && reply.data.empty() && e.name == r.name && !e.directory &&
+           ValidDirectory(e.inode, count) && !IsStriped(e.inode) && static_cast<uint16_t>(e.inode) != shard &&
+           (r.op != Op::RecoverLease || e.inode == r.destination);
+  }
+  if (r.op == Op::RecoverLease) return reply.data.empty() && static_cast<uint16_t>(r.destination) == shard;
+  WriterLease lease;
+  return DecodeWriterLease(reply.data, count, lease) && static_cast<uint16_t>(lease.inode) == shard &&
+         (!r.direct || lease.inode == r.parent);
+}
+std::string EncodeHandle(OpenToken handle, std::optional<uint64_t> eof) {
   Encoder e;
   e.U64(handle.inode);
   e.U64(handle.token);
+  if (eof) e.U64(*eof);
   return std::move(e.bytes);
 }
-bool DecodeHandle(std::string_view bytes, OpenToken& handle) {
+bool DecodeHandle(std::string_view bytes, OpenToken& handle, uint64_t* eof) {
   Decoder d(bytes);
-  handle = {d.U64(), d.U64()};
-  return d.Done() && handle.token;
+  const OpenToken value{d.U64(), d.U64()};
+  const auto size = eof ? d.U64() : 0;
+  if (!d.Done() || !value.token || size > INT64_MAX) return false;
+  handle = value;
+  if (eof) *eof = size;
+  return true;
 }
 std::string RangeSpec(uint64_t offset, uint32_t length) {
   Encoder e;
@@ -87,6 +132,17 @@ static Status ValidateRanges(const Request& r, uint16_t shard, uint16_t count) {
   }
   return {};
 }
+std::string RemovalGuard(Inode id) {
+  Encoder e;
+  e.U64(id);
+  return std::move(e.bytes);
+}
+Inode ExpectedInode(std::string_view bytes) { return Decoder(bytes).U64(); }
+bool ValidRemovalGuard(std::string_view bytes, uint16_t count) {
+  if (bytes.size() != sizeof(Inode)) return false;
+  auto id = ExpectedInode(bytes);
+  return Sequence(id) && !IsStriped(id) && ValidDirectory(id, count);
+}
 std::string WriteOffset(uint64_t offset) {
   Encoder e;
   e.U64(offset);
@@ -108,7 +164,7 @@ static Status ValidateWrites(const Request& r, uint16_t shard, uint16_t count) {
   return {};
 }
 Status Validate(const Request& r, uint16_t shard, uint16_t count) {
-  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::SeekExtent)
+  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::RecoverLease)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -143,6 +199,20 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
       return Error(KYTESTORE_INVALID_ARGUMENT);
     return {};
   }
+  if (WriterLeaseOp(r.op)) {
+    if (r.token || r.limit || r.stripe_count || !r.batch.empty() || !ValidName(r.name) ||
+        !ValidDirectory(r.parent, count) ||
+        (r.direct ? IsStriped(r.parent) || static_cast<uint16_t>(r.parent) != shard
+                  : Route(r.parent, r.name, count) != shard))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (r.op == Op::GetWriterLease)
+      return !r.destination && r.Bytes().empty() ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
+    uint64_t grant;
+    if (!ValidDirectory(r.destination, count) || IsStriped(r.destination) || (r.direct && r.parent != r.destination) ||
+        !DecodeGrant(r.Bytes(), grant))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
   if (r.op == Op::SeekExtent) {
     if (!r.direct || !ValidHandle({r.parent, r.token}, count) || static_cast<uint16_t>(r.parent) != shard ||
         r.name != "_" || (r.limit != kSeekData && r.limit != kSeekHole) || r.destination > INT64_MAX ||
@@ -162,6 +232,9 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     }
     return {};
   }
+  // A reader can coexist with a single writer. Its lease can never authorize
+  // a mutation, including a grouped positioned write sent directly to the owner.
+  if ((r.token & kReaderToken) && RangeIO(r.op) && r.op != Op::PRead) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.WriteBatch()) return ValidateWrites(r, shard, count);
   if (r.token && (!r.direct || !r.batch.empty() ||
                   (!RangeIO(r.op) && r.op != Op::Lookup && r.op != Op::RenewFile && r.op != Op::CloseFile)))
@@ -194,8 +267,8 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (RangeIO(r.op)) {
     if (!ValidDirectory(r.parent, count) || !ValidName(r.name) || !r.batch.empty() || r.stripe_count ||
         (!r.direct && Route(r.parent, r.name, count) != shard) || r.destination > INT64_MAX ||
-        (r.op != Op::PRead && r.limit) || (r.op == Op::Append && r.destination) ||
-        ((r.op == Op::Truncate || r.op == Op::PRead) && !r.data.empty()))
+        (r.op != Op::PRead && r.limit && !(r.op == Op::Truncate && r.limit == kShrinkOnly)) ||
+        (r.op == Op::Append && r.destination) || ((r.op == Op::Truncate || r.op == Op::PRead) && !r.data.empty()))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     if (r.limit > kMaxRangeBytes || r.Bytes().size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
     return {};
@@ -213,7 +286,8 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     size_t payload = 0;
     for (const auto& item : r.batch) {
       if (!ValidName(item.name) || Route(r.parent, item.name, count) != shard ||
-          ((r.op == Op::Lookup || r.op == Op::Read || r.op == Op::Unlink) && !item.data.empty()))
+          ((r.op == Op::Lookup || r.op == Op::Read) && !item.data.empty()) ||
+          (r.op == Op::Unlink && !item.data.empty() && !ValidRemovalGuard(item.data, count)))
         return Error(KYTESTORE_INVALID_ARGUMENT);
       if (IsRename(r.op)) {
         auto s = ValidateMoveTarget(r.destination, item.data, shard, count);
@@ -242,6 +316,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (Route(r.parent, r.name, count) != shard) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (HasTargetName(r.op)) return ValidateMoveTarget(r.destination, r.data, shard, count);
+  if ((r.op == Op::Unlink || r.op == Op::Rmdir) && ValidRemovalGuard(r.data, count)) return {};
   if (r.op != Op::Write && r.op != Op::Create && !r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
   return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
 }

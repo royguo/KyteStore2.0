@@ -50,6 +50,36 @@ neofs_status_t neofs_hdfs_open(neofs_client_t* c, const char* path, neofs_hdfs_i
 neofs_status_t neofs_hdfs_create(neofs_client_t* c, const char* path, neofs_hdfs_output_stream_t** out) {
   return Bind(c, path, out, [](const auto& fs, const char* name, auto& stream) { return fs.Create(name, stream); });
 }
+neofs_status_t neofs_hdfs_create_with_overwrite(neofs_client_t* c, const char* path, uint8_t overwrite,
+                                                neofs_hdfs_output_stream_t** out) {
+  return Bind(c, path, out, [overwrite](const auto& fs, const char* name, auto& stream) {
+    Require(overwrite <= 1);
+    return fs.Create(name, overwrite, stream);
+  });
+}
+neofs_status_t neofs_hdfs_append(neofs_client_t* c, const char* path, neofs_hdfs_output_stream_t** out) {
+  return Bind(c, path, out, [](const auto& fs, const char* name, auto& stream) { return fs.Append(name, stream); });
+}
+neofs_status_t neofs_hdfs_available(neofs_hdfs_input_stream_t* stream, uint64_t* bytes) {
+  return Call([&]() -> Status {
+    Require(stream && bytes);
+    return stream->value.Available(*bytes);
+  });
+}
+neofs_status_t neofs_hdfs_skip(neofs_hdfs_input_stream_t* stream, int64_t count, uint64_t* skipped) {
+  return Call([&]() -> Status {
+    Require(stream && skipped);
+    return stream->value.Skip(count, *skipped);
+  });
+}
+neofs_status_t neofs_hdfs_read_vectored(neofs_hdfs_input_stream_t* stream, const neofs_read_range_t* ranges,
+                                        size_t count) {
+  return Call([&]() -> Status {
+    Require(stream);
+    return ExactRanges(ranges, count,
+                       [&](auto& inputs, auto& data) { return stream->value.ReadVectored(inputs, data); });
+  });
+}
 neofs_status_t neofs_hdfs_read(neofs_hdfs_input_stream_t* stream, void* buffer, uint32_t length, size_t* size) {
   return Call([&]() -> Status {
     Require(stream);

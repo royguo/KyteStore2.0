@@ -4,7 +4,7 @@ NeoFS provides [native and HDFS-style interfaces](#client-contract) in C++ and C
 
 ## Build and run
 
-Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v7, segment format v19 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. Earlier prototype data is incompatible. Upgrade clients and owners together. The Peer transport assumes a trusted private network.
+Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v7, segment format v19 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. Earlier prototype data is incompatible. Upgrade clients and owners together. The new operations use optional flags and conditional removal payloads in existing NeoFS frames. They keep the v7/v19 disk formats. Use matching binaries on every owner before enabling single-writer leases. Older owners cannot enforce the new lease modes. Drain live handles before a downgrade. The Peer transport assumes a trusted private network.
 
 From the repository root, with a matching SDK installed under `output/release/sdk`, run
 
@@ -177,7 +177,11 @@ Use the native client for batching, asynchronous reads, shard placement and diag
 | --- | --- | --- |
 | Filesystem and defaults | `GetFilesystemInfo`, `GetDefaultBlockSize`, `GetDefaultReplication`, `GetStatus` | `neofs_get_filesystem_info`, `neofs_get_default_block_size`, `neofs_get_default_replication`, `neofs_get_status` |
 | Paths | `GetUri`, `GetWorkingDirectory`, `SetWorkingDirectory`, `ResolvePath`, `MakeQualified` | `neofs_get_uri`, `neofs_get_working_directory`, `neofs_set_working_directory`, `neofs_resolve_path`, `neofs_make_qualified` |
-| Status and timestamps | `Stat`, `FStat`, `StatMany`, `SetTimes` | `neofs_stat`, `neofs_fstat`, `neofs_stat_many`, `neofs_set_times` |
+| Status and timestamps | `Stat`, `FStat`, `StatMany`, `SetTimes`, `IsFile`, `IsDirectory` | `neofs_stat`, `neofs_fstat`, `neofs_stat_many`, `neofs_set_times`, `neofs_is_file`, `neofs_is_directory` |
+| Directory mutations | `Move`, `RemoveTree` | `neofs_move`, `neofs_remove_tree` |
+| File mutations | `CreateOrReplace`, `OpenAppend`, `Shrink` | `neofs_create_or_replace`, `neofs_open_append`, `neofs_shrink` |
+| Logical splits and matching | `GetFileBlocks`, `BlockList::At`, `GlobStatus` | `neofs_get_file_blocks`, `neofs_block_at`, `neofs_glob_status` |
+| Stream positioning and exact reads | `Available`, `Skip`, `ReadRanges` | `neofs_available`, `neofs_skip`, `neofs_read_ranges` |
 | Enumeration and summaries | `ListStatus`, `ListFiles`, `GetContentSummary` | `neofs_list_status`, `neofs_list_files`, `neofs_list_page`, `neofs_get_content_summary` |
 | Streams | `OpenFile`, `ReadFully`, `Seek`, `CloseFile` | `neofs_open_file`, `neofs_read_fully`, `neofs_seek`, `neofs_close_file` |
 | Batch and asynchronous reads | `MultiPReadAsync`, `PReadAsync` | `neofs_multi_pread_async`, `neofs_pread_async`, `neofs_future_get` |
@@ -206,11 +210,14 @@ A view borrows its native client. All views of the same client share its working
 
 | Operation | HDFS C++ | Native implementation |
 | --- | --- | --- |
-| File attributes | `GetFileStatus`, `Exists`, `SetTimes` | Resolve the absolute path once, then use the native attribute operations |
-| Directory | `Mkdirs`, `ListStatus`, `ListFiles`, `GetContentSummary` | `MkdirAll` and the native paginated walk, including per-entry attributes |
-| Capacity | `GetStatus` | Physical namespace usage, including replicas. Unknown capacity and remaining space stay unknown |
-| Input | `Open`, `Read`, `ReadFully`, `Seek`, `GetPos`, `Close` | Read-only `OpenFile`, sequential or positioned reads and the native cursor |
-| Output | `Create`, `Write`, `HFlush`, `HSync`, `GetPos`, `Close` | Exclusive creation of a new name, sequential writes and native synchronization barriers |
+| Attributes | `GetFileStatus`, `Exists`, `SetTimes`, `IsFile`, `IsDirectory` | The two type checks use identity-only lookups and return false on a missing path |
+| Directories | `Mkdirs`, `ListStatus`, `ListFiles`, `GlobStatus`, `GetContentSummary` | `MkdirAll`, paginated walks and component matching |
+| Logical splits | `GetFileBlockLocations`, `ListLocatedStatus` | `GetFileBlocks` and `BlockList::ForFile` reuse file lengths |
+| Move and removal | `Rename`, `Delete` | `Move`, `Remove` and `RemoveTree` |
+| Capacity | `GetStatus` | Physical namespace usage including replicas. Unknown capacity and remaining space stay unknown |
+| Writer leases | `IsFileClosed`, `RecoverLease` | The native client inspects and conditionally revokes one exclusive grant |
+| Input | `Open`, `Read`, `ReadFully`, `ReadVectored`, `Seek`, `Available`, `Skip`, `GetPos`, `Close` | A read-only descriptor, the native cursor and exact positioned reads |
+| Output | `CreateNewFile`, `Create`, `Append`, `Truncate`, `Write`, `HFlush`, `HSync`, `GetPos`, `Close` | Native exclusive create, name replacement, append, shrink and synchronization barriers |
 
 Use both interfaces on the same client. This example opens a file that the application has already ingested.
 
@@ -245,9 +252,42 @@ neofs_status_t read_header(neofs_client_t* client, char header[4]) {
 }
 ```
 
-`Create` needs an existing parent and fails on a name collision. It does not lock the inode against independent native writes. `Write` and ordinary reads retain the 256 KiB native request bound. `ReadFully` spans requests. Each successful write has already published data and metadata. Both barriers validate the open lease. A barrier cannot settle an earlier `OUTCOME_UNKNOWN`. Inspect native state before retrying an uncertain write.
+#### Opening and changing files
 
-Recursive delete, overwrite creation, directory-target rename and single-writer lease recovery require additional native semantics. The adapter implements no existence-check loops, lock tables or storage calls to approximate those operations. Extend the [native client](src/sdk) first, verify the behavior there and reuse it from each protocol.
+Use `Mkdirs` first when a parent is missing. `CreateNewFile(path)` exclusively creates an empty file without a stream. `Create(path, stream)` and `Create(path, false, stream)` return `ALREADY_EXISTS` on collision. `Create(path, true, stream)` or `neofs_hdfs_create_with_overwrite` creates a fresh inode. The [name owner](src/index/filesystem.cc) publishes the replacement, its first lease and the old link count in one edit. Readers holding the old descriptor and other hard links keep their previous inode. When the victim lives on a different shard, this operation returns `UNSUPPORTED` before mutation. This case can arise after a move or a link across shards. An application that explicitly wants to modify all aliases can use native `OpenFile` with `truncate`.
+
+`Append` opens an existing writable file. The owner returns the initial EOF with the lease. Each sequential write takes its actual offset from the owner and advances the stream to the end of that write. HDFS output streams request `WriterMode::kExclusive` through the [native client](include/neofs/sdk/client.h). An existing writable descriptor blocks `Append` or local overwrite with `BUSY`. Concurrent readers are allowed. `Truncate` checks for extension on the inode owner, permitting only a shorter or equal length. Native `Client::Truncate` also supports sparse extension. Truncation changes all hard links to the same file.
+
+`Write` and ordinary reads retain the 256 KiB native request limit. Successful writes publish data and metadata. Both synchronization calls check the open lease. A barrier cannot settle an earlier `OUTCOME_UNKNOWN`. Inspect native state before retrying an uncertain write or replacement. An abandoned writer blocks other writers until lease expiry or explicit recovery. Atomic multi-file concatenation is unavailable.
+
+#### Recovering an abandoned writer
+
+Use `IsFileClosed(path, closed)` or `neofs_hdfs_is_file_closed` to check for live writable opens. Read-only streams may remain open. The result is a point-in-time observation. A missing file returns `NOT_FOUND`. A directory returns `INVALID_ARGUMENT`.
+
+Only a trusted caller should use `RecoverLease(path, recovered)` or `neofs_hdfs_recover_lease`. **Recovery can stop a healthy writer immediately.** Neither `Append` nor overwrite triggers it automatically. The [native client](src/sdk/lease/recovery.cc) observes the inode and its exclusive grant, then requests removal of that exact grant. It resolves the parent once. For a local inode this takes two owner RPCs and at most one metadata publication. An already closed file needs only the query. A foreign inode adds a redirect per operation. No file contents are read or rewritten.
+
+| Result | Action |
+| --- | --- |
+| Success with `recovered = true` | The observed writer has been revoked or the file was already closed. Inspect previously uncertain writes before appending. Call `Append` separately and handle competing opens. |
+| `BUSY` | Shared writable descriptors cannot be revoked. Wait for close or expiry. Concurrent recovery of one path on the same client also returns this status. |
+| `CONFLICT` | The name now resolves to another inode or a different exclusive writer holds the file. Stop and reassess ownership. A new recovery decision could revoke that writer. |
+| `OUTCOME_UNKNOWN` | Retry with the same client and normalized absolute path. The [client](src/sdk/lease/recovery.h) retains the original target across HDFS views and transient retry failures. |
+
+The output flag changes only on success. Up to 64 concurrent or unresolved paths can be tracked per client. At capacity a new path returns `BUSY`. A different client, a different hard link or a process restart starts a new path-based decision. For retries across those boundaries, retain the native ID described below.
+
+The inode owner orders recovery with writes, renewals and opens. Operations committed first remain visible. Writes, renewals and synchronization barriers using the fenced handle return `CLOSED`. Existing readers keep their pins. Recovery does not establish the outcome of an earlier uncertain write. Deploy matching NeoFS MetaServer and SDK builds before using the new RPCs.
+
+#### Reading ranges and planning work
+
+* `Available` reports the logical bytes remaining at the observed EOF. `Skip` stops at EOF. It returns zero without moving for nonpositive counts or a position beyond EOF. Positive skips share the native cursor lock with sequential IO.
+* `ReadFully` reads one exact range. `ReadVectored` and `neofs_hdfs_read_vectored` read 1–4,096 nonempty, non-overlapping ranges from one open file, up to 16 MiB total. The [planner](src/sdk/io/exact_ranges.h) splits large inputs into 256 KiB pieces. The existing handle RPC batches up to 1 MiB of replies within the configured item limit. All ranges use the open inode even after a rename. Each result occupies its input slot. A short read returns `READ_PAST_END`. Errors leave every destination and the sequential position unchanged. Multiple RPCs can see different concurrent writes.
+* `GetFileBlockLocations` returns whole logical blocks intersecting the requested interval, clipped at EOF. Empty intervals and directories have no blocks. `ListLocatedStatus` computes the same layout directly from each page. Use `blocks.count` and `blocks.At(i)` or `neofs_block_at`. The descriptor takes constant space even for a sparse file. It gives input splits for parallel processing. NeoFS does not expose CS hosts, rack affinity or physical extent locations.
+
+#### Matching, moving and deleting paths
+
+* `GlobStatus` accepts `*`, `?`, bracket expressions, escaped characters and nested brace alternatives within one path component. The [matcher](src/sdk/path/glob.h) bounds expansion to 256 alternatives per component. An unmatched pattern succeeds without callbacks. An absent literal returns `NOT_FOUND`. Each level reuses directory identities and returns results in absolute path byte order. For very broad matches the client returns `REQUEST_TOO_LARGE` when the estimated entries at one level exceed a quarter of its work budget. Use paginated `ListFiles` for larger walks.
+* `Rename(source, destination)` selects the original basename inside an existing destination directory. Otherwise it targets the exact new path. The [native move](src/sdk/directory.cc) captures the cwd once, resolves the destination and applies one no-replace rename, including across shards. The final name edit is atomic. Path traversal has no global snapshot. A collision returns `ALREADY_EXISTS`. Moving a file to its own path succeeds. Moving a directory into itself fails.
+* `Delete(path, false)` removes a regular file or an empty ordinary directory. A nonempty directory returns `BUSY`. `Delete(path, true)` rejects root and checks the tree for permanent striped directories before the first mutation. The [recursive walk](src/sdk/path/remove.cc) retains up to 64 entries per ancestor, removes files in guarded batches and removes directories after their children. Owners compare each name with the inode from the removal page. A changed binding returns `CONFLICT`. Cross-owner removal also verifies that identity during prepare. Serialize edits to the subtree with recursive deletion. The entire walk has no transaction or snapshot. Errors can follow successful deletions, so inspect the remaining names before retrying.
 
 ### Paths and directory handles
 
@@ -302,6 +342,7 @@ The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/sdk/ty
 | `ReadV`, `WriteV`, `PReadV`, `PWriteV` | Transfer one continuous range using up to 1,024 memory regions and 256 KiB total. |
 | `MultiPWrite` | Atomically publish 1–64 positioned changes to one open file, up to 256 KiB total. |
 | `CopyFileRange` | Copy between open files using explicit offsets and bounded SDK memory. |
+| `GetWriterLease`, `IsFileClosed`, `RecoverLease` | Inspect writable opens and revoke an exclusive writer using a checked ID or a path. |
 | `FStat`, `FSync`, `FDataSync` | Query the open inode or wait for its owner to confirm the lease after preceding commits. |
 | `FSync(DirectoryHandle)` | Check the inode owner and all shards that hold the directory's entries. |
 | `Link` | Add a hard link by path or parent and name. Only regular files within the same filesystem qualify. |
@@ -333,7 +374,7 @@ The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-an
 | Links and special files | Regular files, directories and hard links to regular files, including across shards. | Symbolic links need a stored target and bounded path traversal including dangling links. FIFOs, devices and sockets need a host runtime. |
 | File attributes and `xattr` | `Stat` returns name, inode, type, length, link count, creation time and modification time. `FStat` uses the open inode and leaves its name empty. | Access time, change time, extended attributes and precise modification times on striped directories are unavailable. |
 | Permissions, ownership and [ACLs](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client) | The SDK checks handle access modes. `Exists` only checks presence. | `access`, `chmod`, `chown` and `umask` require trusted caller identities, persistent mode bits and checks by the owner on every access path. |
-| `flock` and `fcntl` locks | The open lease keeps an inode alive without excluding other opens. | Whole-file and byte-range locks need an owner identity, conflict rules, blocking and cancellation, expiration and failover behavior. |
+| `flock` and `fcntl` locks | Shared opens pin the inode. An exclusive writer blocks writable opens and allows readers. | Whole-file and byte-range locks need an owner identity, conflict rules, blocking and cancellation, expiration and failover behavior. |
 | Space accounting and allocation | Namespace usage estimates, sparse extension and data or hole discovery. | A guaranteed `posix_fallocate` requires capacity reservations that survive GC. Sparse extension alone reserves no space. |
 | `mmap` and `msync` | Explicit SDK reads and writes. | A mount or VM integration must handle page faults, dirty pages, invalidation across clients and concurrent truncation. |
 
@@ -406,14 +447,23 @@ neofs::sdk::Status WriteRecord(neofs::sdk::Client& sdk, std::string_view path, s
 | `access` | `FileAccess::kReadWrite` by default. `kReadOnly` rejects writes and truncation. `kWriteOnly` rejects reads, including `PReadAsync`. These constraints apply to this open only. |
 | `create` | Create an empty file if absent. An existing regular file keeps its contents unless `truncate` is set. |
 | `exclusive` | Requires `create`. An existing name returns `ALREADY_EXISTS` even if `truncate` is also set. |
+| `writer_mode` | `WriterMode::kShared` by default. `kExclusive` requires write access and conflicts with all other writable opens of this inode. |
 | `truncate` | Requires write access. Reduce an existing file to zero bytes in the same metadata commit as the new lease. |
 | `append` | Requires write access. Every nonempty `Write` starts at the EOF assigned by the inode owner. `PWrite` still honors the supplied offset. |
 
-For a file created through a directory handle, one owner RPC commits the name, inode and lease together. When a previously moved file has a remote inode, the name owner checks exclusivity before redirecting the open to the inode owner. Opening does not issue a preliminary `Stat`. Use a fresh output handle for each open. Close the old handle before reusing it. A failed open leaves the supplied handle unchanged.
+For a file created through a directory handle, one owner RPC commits the name, inode and lease together. When a previously moved file has a remote inode, the name owner checks the create condition and forwards the lease mode to the inode owner. Opening does not issue a preliminary `Stat`. Use a fresh output handle for each open. Close the old handle before reusing it. A failed open leaves the supplied handle unchanged.
 
-Ordinary C++ copies of a `FileHandle` close together. To close independently, pass an unused handle to `Dup(original, duplicate)`. Both descriptors share one lease, position and append flag. Only the last close sends a release to the owner. An abandoned last descriptor leaves the lease to expire. `GetFileFlags` reports the access mode and current append flag. `SetAppend` changes the flag on a writable open. These local operations neither validate nor extend the remote lease.
+To request a single writer from C++, use `OpenFile(path, file, {.writer_mode = WriterMode::kExclusive})`. The last parameter of `OpenAppend` and `CreateOrReplace` accepts the same mode. In C, set `neofs_open_options_t.access` to `NEOFS_WRITE_ONLY | NEOFS_EXCLUSIVE_WRITER` or `NEOFS_READ_WRITE | NEOFS_EXCLUSIVE_WRITER` before calling `neofs_open_file` or `neofs_open_file_at`. An exclusive read-only request returns `INVALID_ARGUMENT`.
 
-Each open starts at offset zero. The [SDK](src/sdk/lease/open_file.h) serializes sequential operations across all copies and duplicates of that open. `Read` advances by the returned length, including a short read at EOF. `Write` advances to the end of the bytes written. Both transfer up to `kMaxRangeBytes` (256 KiB) per call. Empty writes, failed operations, positioned IO, explicit `Append` and `Truncate` leave the position unchanged. `Tell`, `SeekWhence::kSet` and `kCurrent` use only local state and do not check remote lease expiry. `kEnd` fetches the current size via `FStat`. A negative result or signed 64-bit overflow returns `INVALID_ARGUMENT`. Seeking past EOF does not change the file size.
+The [inode owner](src/index/handles.cc) checks for conflicting writers before any truncation or replacement. It grants a writer in the same edit as the open. While the lease is live, writes by name, including whole-file batches, positioned writes, appends and truncation, return `BUSY` for that inode. A reader can open the file and read published bytes. Renaming, linking or removing a name does not transfer the lease. A new inode at a reused name has its own lease. An independently opened writer conflicts even within the same process.
+
+The existing opaque token distinguishes readers, shared writers and exclusive writers. Older untagged leases count as shared writers until closed or expired. At startup the owner scans open-file pages in bounded windows to rebuild a set of inodes with exclusive tokens. Deadlines stay in the lease table. An exclusive open of an existing file examines its writable leases. Other inodes incur no lease reads for path writes. Writes through a handle reuse the usual token check. No additional Blob or MS call is required for a writer lock.
+
+For conditional recovery, call `GetWriterLease(path, info)`. Check `info.active` and `info.exclusive` before deciding to call `RecoverLease(path, info.lease_id)`. In C, use `neofs_get_writer_lease`, `neofs_is_file_closed` and `neofs_recover_lease(c, path, &info.lease_id)`. The remaining time is the longest observed writer lifetime in milliseconds. Renewal can extend it without changing the ID. Keep the **same** ID on retries. It identifies a particular open on this filesystem and inode across renames, hard links and owner restarts. It cannot authorize IO. A closed-file observation cannot revoke a subsequent open. No additional persistent fields or Blob SDK calls are needed.
+
+Ordinary C++ copies of a `FileHandle` close together. To close independently, pass an unused handle to `Dup(original, duplicate)`. Both descriptors share one lease, position and append flag. Only the last close sends a release to the owner. An abandoned last descriptor leaves the lease to expire. `GetFileFlags` reports the access mode, writer mode and current append flag. `SetAppend` changes the flag on a writable open. These local operations neither validate nor extend the remote lease.
+
+`OpenFile` starts at offset zero. `OpenAppend` starts at the observed EOF. The [SDK](src/sdk/lease/open_file.h) serializes sequential operations across all copies and duplicates of that open. `Read` advances by the returned length, including a short read at EOF. `Write` advances to the end of the bytes written. Both transfer up to `kMaxRangeBytes` (256 KiB) per call. Empty writes, failed operations, positioned IO, explicit `Append` and `Truncate` leave the position unchanged. `Tell`, `SeekWhence::kSet` and `kCurrent` use only local state and do not check remote lease expiry. `kEnd` fetches the current size via `FStat`. A negative result or signed 64-bit overflow returns `INVALID_ARGUMENT`. Seeking past EOF does not change the file size.
 
 `SeekWhence::kData` and `kHole` use an absolute nonnegative starting offset. The owner checks the lease and searches the [extent index](src/index/extent_index.cc) in one request. Allocated zero bytes count as data. Unmapped gaps count as holes. A search starting before EOF can return EOF as the final hole. Starting at or beyond EOF, or finding no later data, returns `NOT_FOUND` without changing the position. A hole search can cross many contiguous extents but never reads file payloads.
 
@@ -869,6 +919,7 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 | Raw index moves 8,192 entries with page caching disabled | `LargeDirectoryRename` | Keep the child index and payloads in place. |
 | An owner receives four consecutive renewal `BUSY` replies during ingest | `RenewalBackoff` | A fifth attempt can succeed before the original deadline. Reject late replies and changed fences. |
 | A replacement hits a serialization conflict | `SerializationRetry`, `LeaseAcquisition`, `RenewalBackoff` | Distinguish a backend abort from a held lease and keep the same owner identity. |
+| An exclusive writer races renewal, expiry, replacement or a lost recovery reply | `WriterRecovery`, `RecoveryBoundary`, `UncertainRecovery`, `RecoveryRace`, `ConcurrentRecoveries` | Preserve committed bytes and readers, retry against the original grant and reject a successor. |
 | Sync or head publication loses its reply | `DurableUnknownBatch`, `SyncFailureAndLeaseLoss`, `UncertainPublish` | Never replay the operation. A lost publication requires a new owner to resolve the durable head. |
 | Short, missing or corrupt published log | `RejectRollback`, `ReopenFailure`, `BoundedReopen` | Reject rollback and stop after the recovery limit. |
 | Competing clients or delayed confirmation | `ContendedFile`, `ConcurrentAdmission` | One creator and remover win. Reads see a complete value. A late callback cannot use a detached directory. |
@@ -901,7 +952,7 @@ The short MS outage tests lease expiry and recovery after the old registration h
 
 Eight workers share two clients. They create, ingest, overwrite, rename, unlink and read files, including batches of up to 16 names on one shard. A concurrent cursor walk checks ordering and the immutable subset across page boundaries. A failed mutation is compared with its exact before and after states without issuing another write. The all-or-none assertion applies to the test's same-shard, single-commit batches with known valid preconditions. Other callers must handle per-item errors and independent shard outcomes.
 
-The runner samples HDFS file attributes during faults and checks the HDFS listing and file contents after recovery and again after a cold restart. It compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient failures, including expected outages. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
+The runner samples HDFS file types and attributes during faults and checks the HDFS listing, logical blocks, exact range reads and stream positions after recovery and again after a cold restart. An independent client revokes a writer on each shard, opens a successor and checks that a stale recovery retry leaves it writable. The cold restart verifies the committed bytes and absence of writers. It compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient failures, including expected outages. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
 
 Override the seed, duration, fault cycle or storage options through the script. For example, these shorter runs isolate replica availability and lease expiry. Use `--per-mille 0` for read-only traffic after population and `--interval 0` for a run without fault injection.
 

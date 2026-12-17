@@ -8,7 +8,8 @@
 
 namespace neofs {
 struct Reply;
-}
+struct WriterLease;
+}  // namespace neofs
 namespace neofs::sdk::internal {
 struct ReadRpc;
 // RPC boundary. Each name is a single component under an already resolved parent.
@@ -42,18 +43,24 @@ class InodeClient {
   Status PWrite(Inode parent, std::string_view name, uint64_t offset, std::string_view bytes) const;
   Status Append(Inode parent, std::string_view name, std::string_view bytes, uint64_t& offset) const;
   Status SetTimes(Inode parent, std::string_view name, uint64_t modified) const;
-  Status Truncate(Inode parent, std::string_view name, uint64_t size) const;
-  Status OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options = {}) const;
+  Status Truncate(Inode parent, std::string_view name, uint64_t size, bool shrink_only = false) const;
+  Status GetWriterLease(Inode parent, std::string_view name, WriterLease& out) const;
+  Status RecoverLease(Inode parent, std::string_view name, Inode inode, uint64_t grant) const;
+  Status OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options = {}, bool replace = false,
+                  uint64_t* eof = nullptr) const;
   Status SeekExtent(OpenToken handle, uint64_t offset, SeekWhence whence, uint64_t& result) const;
   Status FStat(OpenToken handle, FileInfo& out) const;
   Status RenewFile(OpenToken handle) const;
   Status RenewFiles(std::span<const OpenToken> handles, std::span<kytestore_status_t> codes) const;
   Status CloseFile(OpenToken handle) const;
   Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;
+  Status ReadRanges(OpenToken handle, std::span<const ReadRange> ranges, std::vector<std::string>& out) const;
   Status PWrite(OpenToken handle, uint64_t offset, std::string_view data) const;
   Status MultiPWrite(OpenToken handle, std::span<const WriteRange> ranges) const;
   Status Append(OpenToken handle, std::string_view data, uint64_t& offset) const;
   Status Truncate(OpenToken handle, uint64_t size) const;
+  Status RemoveChecked(Inode parent, const Entry& child) const;
+  Status UnlinkChecked(Inode parent, std::span<const Entry> entries) const;
   Status Unlink(Inode parent, std::string_view name) const;
   Status Rmdir(Inode parent, std::string_view name) const;
   Status Link(Inode parent, std::string_view name, Inode new_parent, std::string_view new_name) const;

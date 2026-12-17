@@ -1,5 +1,7 @@
 #include "../check.h"
+#include "sdk/io/exact_ranges.h"
 #include "sdk/io/lookup.h"
+#include "sdk/path/glob.h"
 #include "sdk/path/path.h"
 #include "sdk/path/temporary.h"
 #include "sdk/rpc/inode_client.h"
@@ -13,6 +15,61 @@ static_assert(!HasLookup<Client> && !HasLookupMany<Client>);
 static_assert(HasLookup<sdk::internal::InodeClient> && HasLookupMany<sdk::internal::InodeClient>);
 static_assert(!std::is_constructible_v<DirectoryRef, Inode>);
 static_assert(!std::is_constructible_v<DirectoryHandle, Inode>);
+
+static void LogicalBlocks() {
+  const auto n = kDefaultBlockSize;
+  FileInfo file{"name", 65536, false, 2 * n + 3};
+  auto list = BlockList::ForFile(file, n - 1, 2);
+  CHECK(list.count == 2 && !list.first && list.At(0)->length == n && list.At(1)->offset == n && !list.At(2));
+  list = BlockList::ForFile(file, n, UINT64_MAX);
+  CHECK(list.count == 2 && list.first == n && list.At(1)->length == 3 && !list.At(UINT64_MAX));
+  CHECK(BlockList::ForFile(file, 0, 0).count == 0);
+  CHECK(BlockList::ForFile(file, file.size, 1).count == 0);
+  CHECK(BlockList::ForFile(file, UINT64_MAX, UINT64_MAX).count == 0);
+  file.size = INT64_MAX;
+  list = BlockList::ForFile(file);
+  auto last = list.At(list.count - 1);
+  CHECK(last && last->offset + last->length == file.size && last->length == n - 1);
+  list.count = UINT64_MAX;
+  CHECK(!list.At(UINT64_MAX - 2));
+  file.directory = true;
+  CHECK(!BlockList::ForFile(file).count);
+}
+static void ExactRanges() {
+  using sdk::internal::ExactReads;
+  ExactReads result;
+  const ReadRange rows[]{{kMaxRangeBytes + 2, 3}, {1, kMaxRangeBytes + 1}};
+  OK(ExactReads::Build(rows, result));
+  CHECK(result.bytes == kMaxRangeBytes + 4 && result.parts.size() == 3);
+  CHECK(result.parts.front().index == 1 && result.parts.front().length == kMaxRangeBytes);
+  CHECK(result.parts[1].offset == kMaxRangeBytes + 1 && result.parts[1].length == 1);
+  CHECK(result.parts[2].index == 0 && result.parts[2].length == 3);
+  for (const auto& bad : std::vector<std::vector<ReadRange>>{
+           {}, {{2, 0}}, {{INT64_MAX, 1}}, {{UINT64_MAX, 2}}, {{2, 2}, {1, 2}}, {{4, 1}, {4, 1}}}) {
+    CHECK(ExactReads::Build(bad, result).code == KYTESTORE_INVALID_ARGUMENT);
+    CHECK(result.parts.size() == 3);
+  }
+  std::vector<ReadRange> full;
+  for (uint32_t i = 0; i < kMaxReadBatch; ++i) full.push_back({i * kMaxFileBytes, kMaxFileBytes});
+  OK(ExactReads::Build(full, result));
+  full.back().length++;
+  CHECK(ExactReads::Build(full, result).code == KYTESTORE_REQUEST_TOO_LARGE);
+  full.push_back({1000000000, 1});
+  CHECK(ExactReads::Build(full, result).code == KYTESTORE_INVALID_ARGUMENT);
+}
+static void Globs() {
+  using sdk::internal::GlobComponent;
+  GlobComponent nested, literal, escaped, brackets, cwd;
+  CHECK(nested.Parse("part-{a,{b,c}}-[0-9]?*"));
+  CHECK(nested.Matches("part-c-1a") && nested.Matches("part-a-34.txt"));
+  CHECK(!nested.Matches("part-b-0") && !nested.Matches("part-d-11"));
+  CHECK(escaped.Parse(R"(a\*b\?c\\d)") && !escaped.Pattern() && escaped.Matches("a*b?c\\d"));
+  CHECK(brackets.Parse("[^a]*") && !brackets.Matches("apple") && brackets.Matches(".file"));
+  CHECK(cwd.Parse("data*[1]", true) && !cwd.Pattern() && cwd.Matches("data*[1]"));
+  CHECK(literal.Parse("normal") && !literal.Pattern() && !literal.Matches("other"));
+  for (const auto* bad : {"[a", "[!]", "foo}", "{a,b", "\\", "[a\\]", "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}"})
+    CHECK(!GlobComponent{}.Parse(bad));
+}
 
 static void TemporaryNames() {
   std::string path = "/stage/tmp-XXXXXX";
@@ -57,6 +114,9 @@ static void BeforeOpen() {
   std::string bytes = "unchanged";
   uint64_t position = 99;
   CHECK(sdk.OpenFile("/a/b", h, {.exclusive = true}).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.OpenFile("/a/b", h, {.access = FileAccess::kReadOnly, .writer_mode = WriterMode::kExclusive}).code ==
+        KYTESTORE_INVALID_ARGUMENT);
+  CHECK(sdk.OpenFile("/a/b", h, {.writer_mode = WriterMode(42)}).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.OpenFile("/a/b", h, {.access = FileAccess::kReadOnly, .truncate = true}).code ==
         KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.OpenFile("/a/b", h, {.access = FileAccess::kReadOnly, .append = true}).code == KYTESTORE_INVALID_ARGUMENT);
@@ -271,6 +331,9 @@ static void ReadRedirects() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::LogicalBlocks();
+  neofs::test::ExactRanges();
+  neofs::test::Globs();
   neofs::test::TemporaryNames();
   neofs::test::BeforeOpen();
   neofs::test::Resolution();

@@ -11,22 +11,47 @@ struct OpenToken {
 };
 
 // OpenFile uses the previously zero limit field. Older owners reject a
-// nonzero value before making an edit. Access and append are SDK policies.
+// new flag before making an edit. Creation exclusivity concerns the name only.
 inline constexpr uint32_t kOpenCreate = 1u << 0;
 inline constexpr uint32_t kOpenExclusive = 1u << 1;
 inline constexpr uint32_t kOpenTruncate = 1u << 2;
-inline constexpr uint32_t kOpenMask = kOpenCreate | kOpenExclusive | kOpenTruncate;
+// Replace the name, never truncate the previous inode. Older owners reject this bit.
+inline constexpr uint32_t kOpenReplace = 1u << 3;
+// Open an existing inode and return the observed EOF with its token.
+inline constexpr uint32_t kOpenAtEnd = 1u << 4;
+// The name owner must preserve the lease mode across inode redirects.
+inline constexpr uint32_t kOpenReader = 1u << 5;
+inline constexpr uint32_t kOpenSingleWriter = 1u << 6;
+inline constexpr uint32_t kOpenLeaseMask = kOpenReader | kOpenSingleWriter;
+inline constexpr uint32_t kOpenMask =
+    kOpenCreate | kOpenExclusive | kOpenTruncate | kOpenReplace | kOpenAtEnd | kOpenLeaseMask;
 
+// The existing 64-bit opaque token reserves zero for uploads. Sequences use
+// only 47 bits. Untagged tokens, including older opens, are shared writers.
+// Ordering places every writer before every reader within one inode's lease range.
+inline constexpr uint64_t kSingleWriterToken = uint64_t{1} << 62;
+inline constexpr uint64_t kReaderToken = uint64_t{1} << 63;
+inline uint64_t LeaseTag(uint32_t flags) {
+  if (flags & kOpenReader) return kReaderToken;
+  return flags & kOpenSingleWriter ? kSingleWriterToken : 0;
+}
 inline bool ValidOpenFlags(uint32_t flags, bool direct) {
+  if ((flags & kOpenReader) && (flags & (kOpenSingleWriter | kOpenTruncate | kOpenAtEnd | kOpenReplace))) return false;
+  flags &= ~kOpenLeaseMask;
+  if (flags & kOpenAtEnd) return flags == kOpenAtEnd;
+  if (flags & kOpenReplace) return !direct && flags == (kOpenCreate | kOpenReplace);
   return !(flags & ~kOpenMask) && (!(flags & kOpenExclusive) || (flags & kOpenCreate)) &&
          (!direct || !(flags & kOpenCreate));
 }
 inline uint32_t OpenFlags(const OpenOptions& o) {
-  return (o.create ? kOpenCreate : 0) | (o.exclusive ? kOpenExclusive : 0) | (o.truncate ? kOpenTruncate : 0);
+  return (o.create ? kOpenCreate : 0) | (o.exclusive ? kOpenExclusive : 0) | (o.truncate ? kOpenTruncate : 0) |
+         (o.access == FileAccess::kReadOnly ? kOpenReader : 0) |
+         (o.writer_mode == sdk::WriterMode::kExclusive ? kOpenSingleWriter : 0);
 }
 inline bool ValidOpenOptions(const OpenOptions& o) {
   if (o.access != FileAccess::kReadWrite && o.access != FileAccess::kReadOnly && o.access != FileAccess::kWriteOnly)
     return false;
-  return ValidOpenFlags(OpenFlags(o), false) && (o.access != FileAccess::kReadOnly || (!o.truncate && !o.append));
+  if (o.writer_mode != sdk::WriterMode::kShared && o.writer_mode != sdk::WriterMode::kExclusive) return false;
+  return ValidOpenFlags(OpenFlags(o), false) && (o.access != FileAccess::kReadOnly || !o.append);
 }
 }  // namespace neofs

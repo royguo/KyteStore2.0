@@ -39,7 +39,7 @@ Status Service::Finish(NamespaceEdit& m) {
   m.state = Decision::Idle;
   return Save(m);
 }
-Status Service::Coordinate(const Request* edit) {
+Status Service::Coordinate(const Request* edit, Inode expected) {
   if (shard_) return Error(KYTESTORE_INVALID_ARGUMENT);
   std::unique_lock guard(moves_, std::try_to_lock);
   if (!guard) return Error(KYTESTORE_BUSY);
@@ -63,6 +63,8 @@ Status Service::Coordinate(const Request* edit) {
   s = probe(edit->parent, edit->name, src);
   if (!s.ok()) return s;
   if (!src.inode) return Error(KYTESTORE_NOT_FOUND);
+  // Prepare verifies this same identity again under the participant lock.
+  if (expected && src.inode != expected) return Error(KYTESTORE_CONFLICT);
   if (edit->op == Op::Link) {
     // A link never consumes the target. Check absence under its owner's
     // Prepare lock, saving a separate destination lookup.

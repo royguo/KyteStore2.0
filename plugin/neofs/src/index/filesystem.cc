@@ -132,11 +132,23 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       if (!s.ok()) return s;
       if (!row) return CreateAndOpen(t, r, out);
       if (r.limit & kOpenExclusive) return Error(KYTESTORE_ALREADY_EXISTS);
+      if (r.limit & kOpenReplace) {
+        if (row->directory) return Error(KYTESTORE_INVALID_ARGUMENT);
+        // Dropping a foreign link would need a coordinated create transaction. Do not
+        // redirect this request to the old inode or fall back to in-place truncation.
+        if (!Local(row->inode)) return Error(KYTESTORE_UNSUPPORTED);
+        s = CheckWriters(t, row->inode, r.limit);
+        if (!s.ok()) return s;
+        s = DropLink(t, row->inode);
+        return s.ok() ? CreateAndOpen(t, r, out) : s;
+      }
       entry = *row;
     } else {
       auto s = t.Find(r.parent, Key(r.name), entry);
       if (!s.ok()) return s;
     }
+    // Check the name before a redirect. A stale recovery must never follow a replacement inode.
+    if (r.op == Op::RecoverLease && entry.inode != r.destination) return Error(KYTESTORE_CONFLICT);
     if (r.op == Op::Lookup && r.limit == kLookupIdentity) {
       out.entries.push_back(entry.Describe(r.name));
       return {};
@@ -166,10 +178,12 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     // An open token pins the inode through unlink. Renewal edits just the
     // lease. Close inspects the inode once, after removing this token.
     if (r.op == Op::RenewFile) return UpdateLease(t, id, r.token);
-    if (r.op == Op::CloseFile) {
-      auto s = Close(t, id, r.token);
-      return s.ok() ? t.Stage(config_.capacity) : s;
-    }
+    if (r.op == Op::CloseFile) return ReleaseLease(t, id, r.token);
+  } else if (r.op == Op::Write || r.op == Op::Append || r.op == Op::PWrite || r.op == Op::Truncate) {
+    // A live writable token already passed admission. Path writes and
+    // redirected writes have no such proof and must check the inode here.
+    auto s = CheckWriters(t, id);
+    if (!s.ok()) return s;
   }
   if (r.op == Op::Write) {
     const Files::Contents input{id, r.data};
@@ -192,6 +206,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
   auto s = files.Load(id, file);
   if (!s.ok()) return s;
   if (!file.nlink && !r.token) return Error(KYTESTORE_NOT_FOUND);
+  if (WriterLeaseOp(r.op)) return InspectWriters(t, id, r, out);
   if (r.op == Op::Lookup) {
     // An open lease still pins this identity after replacement or unlink.
     out.entries.push_back({r.name, id, false, file.size, file.nlink});
@@ -199,11 +214,16 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     return {};
   }
   if (r.op == Op::OpenFile) {
+    s = CheckWriters(t, id, r.limit);
+    if (!s.ok()) return s;
     if (r.limit & kOpenTruncate) {
       s = files.Resize(id, file, 0);
       if (!s.ok()) return s;
     }
-    return Grant(t, id, journal_.Next(), out);
+    // This edit already loaded the inode. Return its EOF without a second
+    // descriptor lookup or a race with another appender after lease creation.
+    return Grant(t, id, journal_.Next(), r.limit, out,
+                 (r.limit & kOpenAtEnd) ? std::optional(file.size) : std::nullopt);
   }
   switch (r.op) {
     case Op::Read:
@@ -241,6 +261,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       s = files.Store(id, file);
       break;
     case Op::Truncate:
+      if (r.limit == kShrinkOnly && r.destination > file.size) return Error(KYTESTORE_INVALID_ARGUMENT);
       s = files.Resize(id, file, r.destination);
       break;
     default:
@@ -309,6 +330,10 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
         result.status = Error(KYTESTORE_NOT_FOUND);
         continue;
       }
+      if (r.op == Op::Unlink && !bytes.empty() && row->inode != ExpectedInode(bytes)) {
+        result.status = Error(KYTESTORE_CONFLICT);
+        continue;
+      }
       if (row->directory) {
         result.status = Error(IsStriped(row->inode) ? KYTESTORE_UNSUPPORTED : KYTESTORE_INVALID_ARGUMENT);
         continue;
@@ -325,6 +350,12 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
         s = DropLink(t, id);
         if (s.ok()) s = t.Set(r.parent, keys[i], std::nullopt);
       } else {
+        s = CheckWriters(t, id);
+        if (s.code == KYTESTORE_BUSY) {
+          result.status = s;
+          continue;
+        }
+        if (!s.ok()) return s;
         // All rows in this edit are whole-file overwrites. A repeated
         // destination has no intervening reader, so store only its last value.
         auto [pos, added] = replaced.try_emplace(id, writes.size());
@@ -364,6 +395,7 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
   if (r.op == Op::Rmdir) {
     if (!row) return Error(KYTESTORE_NOT_FOUND);
     auto id = row->inode;
+    if (!r.data.empty() && id != ExpectedInode(r.data)) return Error(KYTESTORE_CONFLICT);
     if (!row->directory) return Error(KYTESTORE_INVALID_ARGUMENT);
     if (!Local(id) || IsStriped(id)) return Error(KYTESTORE_UNSUPPORTED);
     if (!Empty(id)) return Error(KYTESTORE_BUSY);

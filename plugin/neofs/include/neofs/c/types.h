@@ -18,6 +18,8 @@ typedef struct neofs_future neofs_future_t;
 typedef struct neofs_listing neofs_listing_t;
 
 enum { NEOFS_READ_WRITE, NEOFS_READ_ONLY, NEOFS_WRITE_ONLY };
+// OR this flag into writable access to acquire an inode-wide single-writer lease.
+enum { NEOFS_EXCLUSIVE_WRITER = 0x80 };
 enum { NEOFS_SEEK_SET, NEOFS_SEEK_CURRENT, NEOFS_SEEK_END, NEOFS_SEEK_DATA, NEOFS_SEEK_HOLE };
 enum { NEOFS_NO_REPLACE, NEOFS_REPLACE };
 enum { NEOFS_INPUT_ORDER, NEOFS_DIRECTORY_HASH };
@@ -52,7 +54,7 @@ typedef struct {
 } neofs_options_t;
 
 typedef struct {
-  uint8_t access;     // NEOFS_READ_WRITE, NEOFS_READ_ONLY or NEOFS_WRITE_ONLY.
+  uint8_t access;     // Access mode, optionally ORed with NEOFS_EXCLUSIVE_WRITER.
   uint8_t create;     // Create an empty file if absent.
   uint8_t exclusive;  // Reject existing files when creating.
   uint8_t truncate;   // Truncate a writable file at open.
@@ -60,7 +62,17 @@ typedef struct {
 } neofs_open_options_t;
 
 typedef struct {
-  uint8_t access;  // Access mode fixed at open.
+  uint64_t opaque[4];  // Copy intact for conditional recovery, never use for IO.
+} neofs_writer_lease_id_t;
+typedef struct {
+  uint8_t active;                    // Any live writable open.
+  uint8_t exclusive;                 // An exclusive writer can be revoked.
+  uint64_t remaining_ms;             // Longest observed remaining lifetime.
+  neofs_writer_lease_id_t lease_id;  // Bound to the filesystem, inode and observed grant.
+} neofs_writer_lease_info_t;
+
+typedef struct {
+  uint8_t access;  // Access mode including the immutable NEOFS_EXCLUSIVE_WRITER flag.
   uint8_t append;  // Current sequential append mode shared by duplicates.
 } neofs_file_flags_t;
 
@@ -123,6 +135,19 @@ typedef struct {
   uint64_t offset;   // Logical start in bytes.
   uint32_t length;   // Maximum returned bytes.
 } neofs_range_t;
+
+typedef struct {
+  uint64_t offset;  // Absolute file byte offset.
+  uint32_t length;  // Exact, positive number of bytes to copy.
+  void* buffer;     // Writable storage for length bytes. Use disjoint buffers, valid through return.
+} neofs_read_range_t;
+
+typedef struct {
+  uint64_t first;       // Byte offset of the first matching logical block.
+  uint64_t count;       // Number of matching blocks. No physical locations are implied.
+  uint64_t file_size;   // Observed logical file size in bytes, zero for an empty result.
+  uint64_t block_size;  // Logical split size in bytes, zero for an empty result.
+} neofs_block_list_t;
 
 typedef struct {
   uint64_t offset;      // Logical start in bytes.

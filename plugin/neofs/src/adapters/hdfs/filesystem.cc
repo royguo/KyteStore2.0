@@ -37,6 +37,24 @@ Status FileSystem::GetFileStatus(std::string_view path, FileStatus& out) const {
   return s;
 }
 Status FileSystem::Exists(std::string_view path, bool& found) const { return client_.Exists(path, found); }
+Status FileSystem::IsFile(std::string_view path, bool& found) const { return client_.IsFile(path, found); }
+Status FileSystem::IsDirectory(std::string_view path, bool& found) const { return client_.IsDirectory(path, found); }
+Status FileSystem::Delete(std::string_view path, bool recursive) const {
+  return recursive ? client_.RemoveTree(path) : client_.Remove(path);
+}
+Status FileSystem::Rename(std::string_view source, std::string_view destination) const {
+  return client_.Move(source, destination);
+}
+Status FileSystem::GetFileBlockLocations(std::string_view path, uint64_t start, uint64_t length,
+                                         BlockList& blocks) const {
+  return client_.GetFileBlocks(path, start, length, blocks);
+}
+Status FileSystem::ListLocatedStatus(std::string_view path, const LocatedVisitor& visit) const {
+  if (!visit) return {KYTESTORE_INVALID_ARGUMENT, {}};
+  return client_.ListStatus(path, [&](std::string_view name, const FileInfo& row) {
+    return visit({Attributes(std::string(name), row), BlockList::ForFile(row)});
+  });
+}
 Status FileSystem::SetTimes(std::string_view path, int64_t mtime_ms, int64_t atime_ms) const {
   return client_.SetTimes(path, mtime_ms, atime_ms);
 }
@@ -54,13 +72,31 @@ static Client::Visitor Forward(const FileSystem::Visitor& visit) {
 Status FileSystem::ListStatus(std::string_view path, const Visitor& visit) const {
   return client_.ListStatus(path, Forward(visit));
 }
+Status FileSystem::GlobStatus(std::string_view pattern, const Visitor& visit) const {
+  return client_.GlobStatus(pattern, Forward(visit));
+}
 Status FileSystem::ListFiles(std::string_view path, bool recursive, const Visitor& visit) const {
   return client_.ListFiles(path, recursive, Forward(visit));
 }
-Status FileSystem::Open(std::string_view path, InputStream& stream) const {
-  return stream.Bind(client_, path, {.access = FileAccess::kReadOnly});
+Status FileSystem::CreateNewFile(std::string_view path) const {
+  Entry entry;
+  return client_.CreateFile(path, entry);
 }
-Status FileSystem::Create(std::string_view path, OutputStream& stream) const {
-  return stream.Bind(client_, path, {.access = FileAccess::kWriteOnly, .create = true, .exclusive = true});
+Status FileSystem::RecoverLease(std::string_view path, bool& recovered) const {
+  return client_.RecoverLease(path, recovered);
+}
+Status FileSystem::IsFileClosed(std::string_view path, bool& closed) const {
+  return client_.IsFileClosed(path, closed);
+}
+Status FileSystem::Truncate(std::string_view path, uint64_t length) const { return client_.Shrink(path, length); }
+Status FileSystem::Open(std::string_view path, InputStream& stream) const {
+  return stream.Bind(client_, path, Stream::Mode::Read);
+}
+Status FileSystem::Create(std::string_view path, OutputStream& stream) const { return Create(path, false, stream); }
+Status FileSystem::Create(std::string_view path, bool overwrite, OutputStream& stream) const {
+  return stream.Bind(client_, path, overwrite ? Stream::Mode::Replace : Stream::Mode::Create);
+}
+Status FileSystem::Append(std::string_view path, OutputStream& stream) const {
+  return stream.Bind(client_, path, Stream::Mode::Append);
 }
 }  // namespace neofs::sdk::hdfs

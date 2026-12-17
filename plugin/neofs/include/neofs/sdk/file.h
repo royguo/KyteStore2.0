@@ -20,13 +20,37 @@ class FileHandle {
 };
 
 enum class FileAccess { kReadWrite, kReadOnly, kWriteOnly };
+// A writer lease protects one inode across all names. Readers never conflict.
+enum class WriterMode { kShared, kExclusive };
+
+// Copy an observation for retries, including retries on a different client
+// connected to the same filesystem. This ID cannot be used for file IO.
+class WriterLeaseId {
+ public:
+  bool operator==(const WriterLeaseId&) const = default;
+
+ private:
+  friend class Client;
+  uint64_t cluster_ = 0;     // Superblock identity, high half.
+  uint64_t filesystem_ = 0;  // Superblock identity, low half.
+  Inode inode_ = 0;          // A reused path must not redirect an old recovery.
+  uint64_t grant_ = 0;       // Zero if no exclusive writer was observed.
+};
+struct WriterLeaseInfo {
+  bool active = false;        // At least one live writable open, ignoring readers.
+  bool exclusive = false;     // Only an exclusive writer can be revoked.
+  uint64_t remaining_ms = 0;  // Longest observed lifetime. Concurrent renewal can extend it.
+  WriterLeaseId lease_id;     // Conditional recovery target, also bound for closed files.
+};
+
 enum class SeekWhence { kSet, kCurrent, kEnd, kData, kHole };
 
 // Status flags of one open file description. Creation and truncation
 // are one-shot operations and never appear in these flags.
 struct FileFlags {
-  FileAccess access = FileAccess::kReadWrite;  // Immutable mode chosen at open.
-  bool append = false;                         // Shared by descriptors created through Dup.
+  FileAccess access = FileAccess::kReadWrite;    // Immutable mode chosen at open.
+  bool append = false;                           // Shared by descriptors created through Dup.
+  WriterMode writer_mode = WriterMode::kShared;  // Immutable lease mode. Read-only opens always report kShared.
 };
 
 struct OpenOptions {
@@ -35,6 +59,12 @@ struct OpenOptions {
   bool exclusive = false;                      // Require create and reject an existing name.
   bool truncate = false;                       // Set the size to zero in the same edit as a writable open.
   bool append = false;  // Sequential Write uses the owner's current EOF. PWrite stays positioned.
+  WriterMode writer_mode = WriterMode::kShared;  // kExclusive requires write access and excludes all other writers.
+};
+
+struct ReadRange {
+  uint64_t offset = 0;  // Absolute byte offset, independent of the sequential cursor.
+  uint32_t length = 0;  // Exact nonzero byte count, including any holes.
 };
 
 struct WriteRange {

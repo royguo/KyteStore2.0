@@ -138,4 +138,81 @@ neofs_status_t neofs_hdfs_list_files(neofs_client_t* c, const char* path, uint8_
     return hdfs::FileSystem(*c->sdk).ListFiles(path, recursive, Visitor(visit, context));
   });
 }
+neofs_status_t neofs_hdfs_is_file_closed(neofs_client_t* c, const char* path, uint8_t* closed) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(closed, [&](bool& value) { return hdfs::FileSystem(*c->sdk).IsFileClosed(path, value); });
+  });
+}
+neofs_status_t neofs_hdfs_recover_lease(neofs_client_t* c, const char* path, uint8_t* recovered) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(recovered, [&](bool& value) { return hdfs::FileSystem(*c->sdk).RecoverLease(path, value); });
+  });
+}
+neofs_status_t neofs_hdfs_is_file(neofs_client_t* c, const char* path, uint8_t* found) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(found, [&](bool& value) { return hdfs::FileSystem(*c->sdk).IsFile(path, value); });
+  });
+}
+neofs_status_t neofs_hdfs_is_directory(neofs_client_t* c, const char* path, uint8_t* found) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(found, [&](bool& value) { return hdfs::FileSystem(*c->sdk).IsDirectory(path, value); });
+  });
+}
+neofs_status_t neofs_hdfs_get_file_block_locations(neofs_client_t* c, const char* path, uint64_t start, uint64_t length,
+                                                   neofs_block_list_t* out) {
+  return Call([&]() -> Status {
+    Require(c && path && out);
+    BlockList list;
+    auto s = hdfs::FileSystem(*c->sdk).GetFileBlockLocations(path, start, length, list);
+    if (s.ok()) *out = Blocks(list);
+    return s;
+  });
+}
+neofs_status_t neofs_hdfs_rename(neofs_client_t* c, const char* source, const char* destination) {
+  return Call([&]() -> Status {
+    Require(c && source && destination);
+    return hdfs::FileSystem(*c->sdk).Rename(source, destination);
+  });
+}
+neofs_status_t neofs_hdfs_delete(neofs_client_t* c, const char* path, uint8_t recursive) {
+  return Call([&]() -> Status {
+    Require(c && path && recursive <= 1);
+    return hdfs::FileSystem(*c->sdk).Delete(path, recursive);
+  });
+}
+neofs_status_t neofs_hdfs_glob_status(neofs_client_t* c, const char* pattern, neofs_hdfs_visitor_t visit,
+                                      void* context) {
+  return Call([&]() -> Status {
+    Require(c && pattern);
+    return hdfs::FileSystem(*c->sdk).GlobStatus(pattern, Visitor(visit, context));
+  });
+}
+neofs_status_t neofs_hdfs_list_located_status(neofs_client_t* c, const char* path, neofs_hdfs_located_visitor_t visit,
+                                              void* context) {
+  return Call([&]() -> Status {
+    Require(c && path && visit);
+    return hdfs::FileSystem(*c->sdk).ListLocatedStatus(path, [&](const hdfs::LocatedFileStatus& row) {
+      neofs_hdfs_file_status_t status{};
+      CopyStatus(row.status, status);
+      auto blocks = Blocks(row.blocks);
+      return Error(visit(context, &status, &blocks));
+    });
+  });
+}
+neofs_status_t neofs_hdfs_create_new_file(neofs_client_t* c, const char* path) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return hdfs::FileSystem(*c->sdk).CreateNewFile(path);
+  });
+}
+neofs_status_t neofs_hdfs_truncate(neofs_client_t* c, const char* path, uint64_t length) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return hdfs::FileSystem(*c->sdk).Truncate(path, length);
+  });
+}
 }  // extern "C"

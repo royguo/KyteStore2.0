@@ -1,8 +1,12 @@
 #pragma once
 
+#include <span>
+#include <vector>
+
 #include "neofs/hdfs/stream.h"
 
 namespace neofs::sdk::hdfs {
+using sdk::ReadRange;
 class InputStream final : public Stream {
  public:
   InputStream() = default;
@@ -12,6 +16,11 @@ class InputStream final : public Stream {
   Status Read(uint64_t offset, uint32_t length, std::string& data) const;
   // Positioned exact read. On READ_PAST_END both data and cursor are unchanged.
   Status ReadFully(uint64_t offset, size_t length, std::string& data) const;
-  Status Seek(int64_t offset);  // Absolute byte offset from the start.
+  // Non-overlapping exact reads, in caller order. A short range fails the
+  // operation without publishing a prefix or changing the sequential cursor.
+  Status ReadVectored(std::span<const ReadRange> ranges, std::vector<std::string>& data) const;
+  Status Available(uint64_t& bytes) const;        // Logical bytes remaining at the observed EOF.
+  Status Skip(int64_t count, uint64_t& skipped);  // Nonpositive requests skip zero bytes.
+  Status Seek(int64_t offset);                    // Absolute byte offset from the start.
 };
 }  // namespace neofs::sdk::hdfs

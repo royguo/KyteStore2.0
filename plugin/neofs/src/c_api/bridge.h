@@ -88,10 +88,15 @@ inline neofs_file_info_t Info(const FileInfo& row) {
 }
 inline OpenOptions Flags(const neofs_open_options_t* opts) {
   if (!opts) return {};
-  Require(opts->access <= NEOFS_WRITE_ONLY && opts->create <= 1 && opts->exclusive <= 1 && opts->truncate <= 1 &&
+  const auto access = opts->access & ~NEOFS_EXCLUSIVE_WRITER;
+  Require(access <= NEOFS_WRITE_ONLY && opts->create <= 1 && opts->exclusive <= 1 && opts->truncate <= 1 &&
           opts->append <= 1);
-  return {static_cast<FileAccess>(opts->access), bool(opts->create), bool(opts->exclusive), bool(opts->truncate),
-          bool(opts->append)};
+  return {static_cast<FileAccess>(access),
+          bool(opts->create),
+          bool(opts->exclusive),
+          bool(opts->truncate),
+          bool(opts->append),
+          (opts->access & NEOFS_EXCLUSIVE_WRITER) ? sdk::WriterMode::kExclusive : sdk::WriterMode::kShared};
 }
 
 template <typename Handle, typename Fn>
@@ -120,6 +125,35 @@ Status Buffer(void* buffer, size_t size, size_t* n, Fn&& fn) {
   if (size < data.size()) return Error(KYTESTORE_OUT_OF_RANGE);
   if (!data.empty()) std::memcpy(buffer, data.data(), data.size());
   return {};
+}
+
+inline neofs_block_list_t Blocks(const sdk::BlockList& list) {
+  return {list.first, list.count, list.file_size, list.block_size};
+}
+
+template <typename Fn>
+Status ExactRanges(const neofs_read_range_t* ranges, size_t count, Fn&& read) {
+  Require(ranges && count && count <= sdk::kMaxReadBatch);
+  std::vector<sdk::ReadRange> requests;
+  requests.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    Require(ranges[i].buffer && ranges[i].length);
+    requests.push_back({ranges[i].offset, ranges[i].length});
+  }
+  std::vector<std::string> data;
+  auto s = read(requests, data);
+  if (!s.ok()) return s;
+  for (size_t i = 0; i < count; ++i) std::memcpy(ranges[i].buffer, data[i].data(), data[i].size());
+  return {};
+}
+
+template <typename Fn>
+Status Predicate(uint8_t* found, Fn&& query) {
+  Require(found);
+  bool value;
+  auto s = query(value);
+  if (s.ok()) *found = value;
+  return s;
 }
 
 template <typename Fn>

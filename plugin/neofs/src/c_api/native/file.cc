@@ -1,3 +1,5 @@
+#include <bit>
+
 #include "../bridge.h"
 #include "neofs/c/sdk.h"
 
@@ -44,6 +46,28 @@ neofs_status_t neofs_write_file_at(neofs_client_t* c, neofs_parent_t parent, con
     return c->sdk->WriteFile(Parent(parent), name, Bytes(bytes));
   });
 }
+neofs_status_t neofs_get_writer_lease(neofs_client_t* c, const char* path, neofs_writer_lease_info_t* out) {
+  return Call([&]() -> Status {
+    Require(c && path && out);
+    WriterLeaseInfo info;
+    auto s = c->sdk->GetWriterLease(path, info);
+    if (s.ok())
+      *out = {info.active, info.exclusive, info.remaining_ms, std::bit_cast<neofs_writer_lease_id_t>(info.lease_id)};
+    return s;
+  });
+}
+neofs_status_t neofs_is_file_closed(neofs_client_t* c, const char* path, uint8_t* closed) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(closed, [&](bool& value) { return c->sdk->IsFileClosed(path, value); });
+  });
+}
+neofs_status_t neofs_recover_lease(neofs_client_t* c, const char* path, const neofs_writer_lease_id_t* expected) {
+  return Call([&]() -> Status {
+    Require(c && path && expected);
+    return c->sdk->RecoverLease(path, std::bit_cast<WriterLeaseId>(*expected));
+  });
+}
 neofs_status_t neofs_open_file(neofs_client_t* c, const char* path, const neofs_open_options_t* options,
                                neofs_file_t** out) {
   return Call([&]() -> Status {
@@ -85,7 +109,9 @@ neofs_status_t neofs_get_file_flags(neofs_client_t* c, const neofs_file_t* file,
     FileFlags x;
     auto s = c->sdk->GetFileFlags(file->value, x);
     if (s.ok()) {
-      *out = {static_cast<uint8_t>(x.access), uint8_t(x.append)};
+      auto access = static_cast<uint8_t>(x.access);
+      if (x.writer_mode == neofs::sdk::WriterMode::kExclusive) access |= NEOFS_EXCLUSIVE_WRITER;
+      *out = {access, uint8_t(x.append)};
     }
     return s;
   });
@@ -277,4 +303,42 @@ neofs_status_t neofs_multi_pwrite(neofs_client_t* c, const neofs_file_t* file, c
   });
 }
 
+neofs_status_t neofs_create_or_replace(neofs_client_t* c, const char* path, neofs_file_t** out) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Make(out, [&](FileHandle& handle) { return c->sdk->CreateOrReplace(path, handle); });
+  });
+}
+neofs_status_t neofs_open_append(neofs_client_t* c, const char* path, neofs_file_t** out) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Make(out, [&](FileHandle& handle) { return c->sdk->OpenAppend(path, handle); });
+  });
+}
+neofs_status_t neofs_available(neofs_client_t* c, const neofs_file_t* file, uint64_t* bytes) {
+  return Call([&]() -> Status {
+    Require(c && file && bytes);
+    return c->sdk->Available(file->value, *bytes);
+  });
+}
+neofs_status_t neofs_skip(neofs_client_t* c, const neofs_file_t* file, int64_t count, uint64_t* skipped) {
+  return Call([&]() -> Status {
+    Require(c && file && skipped);
+    return c->sdk->Skip(file->value, count, *skipped);
+  });
+}
+neofs_status_t neofs_read_ranges(neofs_client_t* c, const neofs_file_t* file, const neofs_read_range_t* ranges,
+                                 size_t count) {
+  return Call([&]() -> Status {
+    Require(c && file);
+    return ExactRanges(ranges, count,
+                       [&](auto& inputs, auto& data) { return c->sdk->ReadRanges(file->value, inputs, data); });
+  });
+}
+neofs_status_t neofs_shrink(neofs_client_t* c, const char* path, uint64_t length) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return c->sdk->Shrink(path, length);
+  });
+}
 }  // extern "C"
