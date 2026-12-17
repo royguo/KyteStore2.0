@@ -18,6 +18,7 @@
 #include "components/fanout.h"
 #include "components/file_position.h"
 #include "components/flat_map.h"
+#include "components/overlap.h"
 #include "components/restart_block.h"
 #include "components/retired_ranges.h"
 #include "components/segmented_cache.h"
@@ -32,6 +33,28 @@ static void Check(bool ok, int line) {
   }
 }
 #define VERIFY(condition) Check((condition), __LINE__)
+
+static void ConcurrentGroups() {
+  Overlap<2> groups;
+  {
+    const auto first = groups.Track(0);
+    VERIFY(!first.Shared());
+    VERIFY(!groups.Track(1).Shared());
+    VERIFY(!groups.Track(2).Shared());  // Same slot, unrelated key.
+    std::thread another([&] {
+      const auto shared = groups.Track(0);
+      VERIFY(shared.Shared());
+      VERIFY(!groups.Track(2).Shared());
+    });
+    another.join();
+    VERIFY(groups.Track(0).Shared());
+  }
+  // A zero count frees the slot for another group, even on early return.
+  const auto reused = groups.Track(2);
+  VERIFY(!reused.Shared());
+  VERIFY(groups.Track(2).Shared());
+  VERIFY(!groups.Track(0).Shared());
+}
 
 static void FilePositions() {
   uint64_t pos = 17;
@@ -487,6 +510,7 @@ static void Gaps() {
 int main() {
   using namespace neofs::components::test;
   Gaps();
+  ConcurrentGroups();
   ShardRanges();
   FilePositions();
   WritePlans();

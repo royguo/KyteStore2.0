@@ -13,6 +13,15 @@ static constexpr uint32_t kHandleRangeWire = 0x1b4f454e;  // NEO, version 27.
 // A single lease and one status cover all offsets. An older owner cannot
 // mistake this frame for a positioned write with an empty payload.
 static constexpr uint32_t kHandleWriteWire = 0x1c4f454e;  // NEO, version 28.
+// An older peer cannot interpret a location as user bytes. Replies containing
+// only resident bytes or errors retain the ordinary wire format.
+static constexpr uint32_t kExtentWire = 0x1d4f454e;        // Version 29, also used for mapped replies.
+static constexpr uint32_t kHandleExtentWire = 0x1e4f454e;  // Version 30, one open token per input.
+static constexpr size_t kExtentBytes = 2 + 4 + 4 + 8 + 8 + 8 + 4;
+// An unaligned range can touch two partial blocks in addition to its full blocks.
+static constexpr size_t kExtentLimit = 2 * kMaxReadRpcItems + kRangeReplyBytes / kMaxFileBytes;
+static_assert(21 + kExtentLimit * kExtentBytes + kRangeReplyBytes + kMaxReadRpcItems * kResultHeaderBytes <=
+              kMessageBytes);
 bool ValidName(std::string_view name) {
   return !name.empty() && name.size() <= kNameLimit && name != "." && name != ".." && name.find('/') == name.npos &&
          name.find('\0') == name.npos;
@@ -166,6 +175,7 @@ static Status ValidateWrites(const Request& r, uint16_t shard, uint16_t count) {
 Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::RecoverLease)
     return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.locate && !CanLocate(r.op)) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.op == Op::ReadRanges) return ValidateRanges(r, shard, count);
@@ -320,8 +330,11 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (r.op != Op::Write && r.op != Op::Create && !r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
   return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
 }
-static void EncodePrefix(Encoder& e, const Request& r) {
-  e.U32(r.WriteBatch() ? kHandleWriteWire : r.handle_ranges ? kHandleRangeWire : kWire);
+static void EncodePrefix(Encoder& e, const Request& r, bool locate = false) {
+  if (locate || r.locate)
+    e.U32(r.handle_ranges ? kHandleExtentWire : kExtentWire);
+  else
+    e.U32(r.WriteBatch() ? kHandleWriteWire : r.handle_ranges ? kHandleRangeWire : kWire);
   e.U8(static_cast<uint8_t>(r.op) | (r.direct ? 0x80 : 0));
   e.U64(r.parent);
   if (r.direct || r.op == Op::Ingest) e.U64(r.token);
@@ -330,8 +343,8 @@ static void EncodePrefix(Encoder& e, const Request& r) {
   e.String(r.name);
   e.U64(r.destination);
 }
-static void EncodeHeader(Encoder& e, const Request& r, uint16_t count) {
-  EncodePrefix(e, r);
+static void EncodeHeader(Encoder& e, const Request& r, uint16_t count, bool locate = false) {
+  EncodePrefix(e, r, locate);
   e.String(r.Bytes());
   e.U32(r.limit);
   e.U16(count);
@@ -346,14 +359,14 @@ void EndUpload(Encoder& e) {
   e.U32(0);
   e.U16(0);
 }
-std::string EncodeRequest(const Request& r) {
+std::string EncodeRequest(const Request& r, bool locate) {
   Encoder e;
   if (r.op == Op::PWrite || r.op == Op::Append) {
     size_t bytes = kCreateHeaderBytes + (r.direct ? sizeof(r.token) : 0) + r.name.size() + r.Bytes().size();
     for (const auto& item : r.batch) bytes += 8 + item.name.size() + item.Bytes().size();
     e.bytes.reserve(bytes);
   }
-  EncodeHeader(e, r, r.batch.size());
+  EncodeHeader(e, r, r.batch.size(), locate);
   for (const auto& item : r.batch) {
     e.String(item.name);
     e.String(item.Bytes());
@@ -377,12 +390,14 @@ static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) 
   if (bytes.size() > kMessageBytes) return false;
   Decoder d(bytes);
   auto wire = d.U32();
-  r.handle_ranges = wire == kHandleRangeWire;
+  r.handle_ranges = wire == kHandleRangeWire || wire == kHandleExtentWire;
+  r.locate = wire == kExtentWire || wire == kHandleExtentWire;
   const bool writes = wire == kHandleWriteWire;
-  if (!r.handle_ranges && !writes && wire != kWire) return false;
+  if (!r.locate && !r.handle_ranges && !writes && wire != kWire) return false;
   auto tag = d.U8();
   r.direct = tag & 0x80;
   r.op = static_cast<Op>(tag & 0x7f);
+  if (r.locate && !CanLocate(r.op)) return false;
   r.parent = d.U64();
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot)) return false;
   r.token = r.direct || r.op == Op::Ingest ? d.U64() : 0;
@@ -422,8 +437,9 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
   size_t bytes = 19 + r.data.size() + kResultHeaderBytes * r.results.size();
   for (const auto& entry : r.entries) bytes += 41 + entry.name.size();
   for (const auto& row : r.results) bytes += row.data.size();
-  e.bytes.reserve(bytes);
-  e.U32(kWire);
+  const bool mapped = !status && !r.extents.empty();
+  e.bytes.reserve(bytes + (mapped ? 2 + kExtentBytes * r.extents.size() : 0));
+  e.U32(mapped ? kExtentWire : kWire);
   e.U32(status);
   e.U8(r.more);
   e.U32(r.entries.size());
@@ -448,11 +464,25 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
     e.U64(result.entry.modification_time_ms);
     e.String(result.data);
   }
+  if (mapped) {
+    e.U16(r.extents.size());
+    for (auto& x : r.extents) {
+      e.U16(x.row);
+      e.U32(x.size);
+      e.U32(x.target);
+      e.U64(x.cluster);
+      e.U64(x.blob);
+      e.U64(x.offset);
+      e.U32(x.length);
+    }
+  }
   return std::move(e.bytes);
 }
-Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool ranges) {
+Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool ranges, bool allow_extents) {
   Decoder d(bytes);
-  if (d.U32() != kWire) return Error(KYTESTORE_PROTOCOL_ERROR);
+  const auto wire = d.U32();
+  const bool mapped = allow_extents && wire == kExtentWire;
+  if (!mapped && wire != kWire) return Error(KYTESTORE_PROTOCOL_ERROR);
   auto status = d.U32();
   auto more = d.U8();
   auto n = d.U32();
@@ -497,6 +527,32 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
     if (ranges && (returned += contents.size()) > kRangeReplyBytes) return Error(KYTESTORE_PROTOCOL_ERROR);
     r.results.push_back(
         {code ? Error(code) : Status{}, {{}, id, dir != 0, size, nlink, created, modified}, std::string(contents)});
+  }
+  if (mapped) {
+    const auto parts = d.U16();
+    if (status || n || more || !r.data.empty() || !parts || parts > kExtentLimit || d.Left() != parts * kExtentBytes)
+      return Error(KYTESTORE_PROTOCOL_ERROR);
+    r.extents.reserve(parts);
+    for (size_t i = 0; i < parts; ++i) {
+      ReadExtent x{d.U16(), d.U32(), d.U32(), d.U64(), d.U64(), d.U64(), d.U32()};
+      if (x.row >= std::max<uint16_t>(1, count) || !x.length || x.length > kMaxFileBytes || x.size > kMaxRangeBytes ||
+          x.target >= x.size || x.length > x.size - x.target)
+        return Error(KYTESTORE_PROTOCOL_ERROR);
+      if (count) {
+        const auto& item = r.results[x.row];
+        if (!item.status.ok() || !item.entry.inode || item.entry.directory || !item.data.empty() ||
+            (!ranges && x.size > kMaxFileBytes) || (ranges ? item.entry.size < x.size : item.entry.size != x.size))
+          return Error(KYTESTORE_PROTOCOL_ERROR);
+      }
+      if (!i || r.extents.back().row != x.row) {
+        if ((i && r.extents.back().row > x.row) || (returned += x.size) > kRangeReplyBytes)
+          return Error(KYTESTORE_PROTOCOL_ERROR);
+      } else {
+        const auto& last = r.extents.back();
+        if (last.size != x.size || last.target + last.length > x.target) return Error(KYTESTORE_PROTOCOL_ERROR);
+      }
+      r.extents.push_back(x);
+    }
   }
   if (!d.Done() || (status && (n || !r.data.empty())) ||
       std::string_view(kytestore_status_label(status)) == "unknown_status")

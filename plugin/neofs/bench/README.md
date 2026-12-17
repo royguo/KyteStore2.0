@@ -17,6 +17,30 @@ WEKA uses fio `randread`, 4 KiB blocks, 2 GiB files, 64 jobs, queue depth 8, dir
 
 For NeoFS report verified reads per second divided by the total configured CPU budget. On a shared host, include the generator, SDK, NM, Blob services and database in the quota once. Report actual CPU use separately. For open-file random reads use `PReadAsync(FileHandle, ...)` with outstanding requests. Compare `max_reads_per_rpc=1` against the default on the same workload. Report file sizes, concurrency, cache limits, content hits, reads per Peer RPC, p99 latency and errors. Separate cache hits from reads that reach the ChunkServers. A loopback run in a shared vCPU quota and a distributed fio run measure different systems.
 
+## Timed asynchronous reads
+
+Use the stream generator to write a known data set, restart all owners, run random handle reads and then scan every byte. This example uses the local test cluster. Choose data and disk sizes that fit the hosts before scaling up.
+
+```bash
+./bench.sh --streams ingest --shards 3 --threads 8 --files 12 --bytes 4194304 --batch 1 --passes 1 --range-batch 32 --async-read 64 8 30 --metrics --report async.jsonl
+```
+
+The three arguments of `--async-read` are the number of jobs, the outstanding reads per job and the measurement duration in seconds. Each job uses `PReadAsync` on read-only handles. It selects files and aligned 4 KiB offsets from a deterministic sequence, stops submitting at the deadline and drains its FIFO. A status or content error fails the run. The timer includes issuing, waiting, checking and draining. Handle opens and closes are outside the timer. Each latency sample extends from submission to verification in FIFO order.
+
+In the `async-random-4k` row, `operations` counts verified 4 KiB blocks. Compare `peer_rpcs` with the block count. The owner counters `content_hits` and `content_ranges` alone cannot establish a data cache hit ratio. The SDK reports `data_blob_opens` for open attempts, `data_blob_reads` for direct Blob API calls, `data_blob_bytes` for delivered mapped bytes including repeated destinations and `data_blob_retries` for whole requests replayed through the owner. One direct call can cover several blocks and can produce multiple device reads. For metadata, use `page_hits / (page_hits + page_reads)` when the denominator is positive. Report the working set, the owner cache budget and the file distribution across shards. A warm owner cache can serve most requests without reading the disk. Keep those results separate from direct device measurements.
+
+Measure several windows on the same open handles to see whether the working set fits. Each job continues its random sequence across windows. This example uses the owner default after restart. Repeat with `--reopen-cache-pages 256` to limit each shard to 2 MiB. Allow time for metrics sampling and for each window to drain before `--timeout`.
+
+```bash
+./bench.sh --streams ingest --shards 3 --threads 12 --files 48 --bytes 1048576 --batch 1 --passes 1 --range-batch 32 --async-read 64 8 8 --async-read-windows 3 --async-read-workers 2 --reopen-cache-pages auto --metrics
+```
+
+Use `--async-read-workers` for the SDK thread count and `--read-rpc-items` for the RPC width. Check the effective values in the output. With `--metrics`, the local launcher reports `processes` for the client and each owner. Divide `cpu_seconds` by the window duration for average busy CPUs. `rss_bytes` is a sample at the end of the phase. The sampler excludes waits for service metrics snapshots. For short phases the kernel clock tick limits accuracy. Owner `read_us` sums elapsed demand read time across shards, which can run concurrently.
+
+For direct runs on a shared cluster, set `NEOFS_BENCH_NAMESPACE_ID` to a dedicated, already formatted test namespace. Use the same prefix and geometry on all clients. Set a distinct `NEOFS_BENCH_STREAM_ID` per load generator to give concurrent readers different random positions. Count owner statistics once across simultaneous clients. The disposable launcher clears these two overrides. Private directory tests with `--neighbor-stride` support up to 256 threads, with at most 16 per client in the launcher.
+
+For a load generator on another host, set `NEOFS_BENCH_SDK_IP` to that host's reachable IPv4 address before running the benchmark binaries. The single-host launcher uses loopback by default. Set `NEOFS_BENCH_STREAM_PREFIX` to isolate stream data sets on a shared test filesystem. Use 1 to 100 ASCII letters, digits, hyphens or underscores. Keep the prefix unchanged from ingest through verification. The default is `stream`. The metadata benchmark uses its own worker directories regardless of this setting.
+
 ## Every public SDK method
 
 Run from the plugin root with the installed SDK and server from the same build. Use a fresh path for each report.

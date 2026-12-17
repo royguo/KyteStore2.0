@@ -73,8 +73,8 @@ inline size_t CompatiblePrefix(std::span<Job*> jobs, uint32_t read_group_items =
   size_t items = 0, count = 0, payload = 0;
   for (const auto* job : jobs) {
     const auto& r = job->request;
-    if (r.direct || r.op != first.op || r.limit != first.limit || r.parent != first.parent ||
-        r.destination != first.destination)
+    if (r.direct || r.op != first.op || r.locate != first.locate || r.limit != first.limit ||
+        r.parent != first.parent || r.destination != first.destination)
       break;
     items += std::max<size_t>(r.batch.size(), 1);
     if (items > limit) break;
@@ -136,7 +136,16 @@ inline Status ApplyGroup(auto& directory, std::span<Job*> jobs, uint32_t& mutati
   if (Mutates(first.op))
     for (const auto& item : result.results) mutations += item.status.ok();
   auto it = result.results.begin();
+  auto part = result.extents.begin();
   for (auto* job : jobs) {
+    // A mapped row is relative to the combined FIFO group. Each wire
+    // response starts at row zero, even if an earlier row failed.
+    const auto base = static_cast<size_t>(it - result.results.begin());
+    const auto end_row = base + std::max<size_t>(1, job->request.batch.size());
+    while (part != result.extents.end() && part->row < end_row) {
+      part->row -= base;
+      job->reply.extents.push_back(*part++);
+    }
     job->code = KYTESTORE_OK;
     if (!job->request.batch.empty()) {
       auto end = it + job->request.batch.size();

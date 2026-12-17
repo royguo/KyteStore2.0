@@ -23,6 +23,7 @@ Status FileSystem::RangeBatch(std::span<const Request* const> batches, Reply& ou
   for (auto* r : batches) {
     for (const auto& item : r->batch) {
       auto& job = jobs.emplace_back(Request{Op::PRead, r->parent});
+      job.locate = r->locate;
       if (!DecodeRangeSpec(item.data, job.destination, job.limit)) return Error(KYTESTORE_INVALID_ARGUMENT);
       if (r->direct) {
         if (r->handle_ranges) {
@@ -144,7 +145,8 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
     auto& item = out.results[i];
     if (!item.status.ok() || !Local(item.entry.inode)) continue;
     auto& r = *requests[i];
-    s = files.PlanRead(item.entry.inode, *images[images[i].slot].file, r.destination, r.limit, item.data, reads);
+    s = files.PlanRead(item.entry.inode, *images[images[i].slot].file, r.destination, r.limit, item.data, reads,
+                       r.locate ? &out : nullptr, i);
     if (!s.ok()) return s;
   }
   return data_.Read(reads);

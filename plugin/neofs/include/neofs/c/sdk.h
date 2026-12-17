@@ -5,6 +5,8 @@
 extern "C" {
 #endif
 
+// Coordinate readers and writers of the same file. A read overlapping a write or
+// truncate can fail or return stale or mixed versions, including through a handle.
 // Use NUL-terminated paths and component names. All inputs are borrowed
 // during the call. Initialize output handles to NULL and release them with
 // their matching free functions, including partial batches on failure.

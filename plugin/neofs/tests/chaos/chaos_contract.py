@@ -69,6 +69,15 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             progress(self.start, dict(self.row, writes0=-1), [0], True, 20)
 
+    def test_paused_parent(self):
+        # A blocked path walk cannot prevent progress through an open directory.
+        # Conversely a completed walk cannot substitute for shard-local reads.
+        blocked = dict(self.row, ms=2000, reads1=6, writes1=5, hdfs_checks=0)
+        self.assertEqual(progress(self.row, blocked, [1], True, 200), {1: {"reads": 2, "writes": 2}})
+        check_quiet(self.row, blocked, [0])
+        stalled = dict(blocked, reads1=self.row["reads1"], hdfs_checks=100, walks=10)
+        self.assertFalse(progress(self.row, stalled, [1], True, 200))
+
     def test_read_only_and_mutation_only(self):
         reads = dict(self.row, writes0=0, writes1=0)
         self.assertTrue(progress(self.start, reads, [0, 1], True, 0))

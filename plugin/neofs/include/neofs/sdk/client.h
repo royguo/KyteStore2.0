@@ -17,6 +17,9 @@ namespace neofs::sdk {
 // Paths can be absolute, relative to this SDK, or qualified with GetUri().
 // Parent/name overloads always require one raw name, 1..255 bytes without NUL or slash.
 // A path walk observes each directory in turn. There is no snapshot across RPCs.
+// Coordinate writes with readers of the same file, including outstanding futures.
+// Reads that overlap a write or truncate are best effort. They can fail or return
+// stale or mixed versions. A handle pins the inode, not its contents.
 // Transport failures after submission can return OUTCOME_UNKNOWN. Reconcile via Stat or ReadFile.
 class Client {
  public:

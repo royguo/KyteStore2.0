@@ -34,6 +34,7 @@ inline constexpr uint32_t kTimeoutMs = 15000;
 // Owner capability in the NeoFS topology scope. Old owners advertise zero.
 inline constexpr uint8_t kHandleRangesV1 = 1u << 0;
 inline constexpr uint8_t kLargeUpload = 1u << 1;
+inline constexpr uint8_t kReadExtentsV1 = 1u << 2;  // Owner may return immutable Data Blob ranges.
 enum class Op : uint8_t {
   Lookup = 1,
   List,
@@ -122,13 +123,27 @@ struct Request {
   uint64_t input_size = 0;         // Ingest only. Total bytes promised across all chunks.
   bool WriteBatch() const { return op == Op::PWrite && !batch.empty(); }
   std::string_view frame{};  // Borrowed Ingest, Append or PWrite payload, valid until Submit returns.
+  bool locate = false;       // Return Data Blob locations for this read only. Never applies to an edit.
   std::string_view Bytes() const { return frame.data() ? frame : std::string_view(data); }
 };
+inline bool CanLocate(Op op) { return op == Op::Read || op == Op::PRead || op == Op::ReadRanges; }
+
+// A fragment of one read, not a reusable mapping. The receiver fills gaps with zeros.
+struct ReadExtent {
+  uint16_t row;      // Position in the owner reply, zero for a single read.
+  uint32_t size;     // Total result bytes after clipping at the observed EOF.
+  uint32_t target;   // Offset in that result, in bytes.
+  uint64_t cluster;  // High half of the immutable Data Blob ID.
+  uint64_t blob;     // Low half, scoped to the filesystem namespace.
+  uint64_t offset;   // Absolute Blob byte offset after the record header.
+  uint32_t length;   // Non-empty slice of one data record.
+};
 struct Reply {
-  std::vector<Entry> entries;        // Directory entries, or a single Lookup/Create result.
-  bool more = false;                 // More names remain on this shard.
-  std::string data;                  // ReadFile bytes or a serialized Stats.
-  std::vector<BatchResult> results;  // Exactly one outcome per batch input, owner-local order.
+  std::vector<Entry> entries;         // Directory entries, or a single Lookup/Create result.
+  bool more = false;                  // More names remain on this shard.
+  std::string data;                   // ReadFile bytes or a serialized Stats.
+  std::vector<BatchResult> results;   // Exactly one outcome per batch input, owner-local order.
+  std::vector<ReadExtent> extents{};  // Sorted by row and destination. Mapped rows carry no inline bytes.
 };
 
 // The recovery condition never carries an open token. A zero grant means
@@ -154,7 +169,7 @@ uint16_t Route(Inode parent, std::string_view name, uint16_t shards);
 // The local rename command cannot edit another journal. The SDK routes those moves to shard zero.
 Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t owner, uint16_t shards);
 Status Validate(const Request& req, uint16_t shard, uint16_t count);
-std::string EncodeRequest(const Request& req);
+std::string EncodeRequest(const Request& req, bool locate = false);
 class Encoder;
 void BeginUpload(Encoder&, const Request& req, uint32_t count);
 void EndUpload(Encoder&);
@@ -166,7 +181,8 @@ bool DecodeRequest(std::string_view bytes, Request& req);
 bool DecodePeerRequest(std::string_view bytes, Request& req);
 bool IsParticipantCommand(std::string_view bytes);
 std::string EncodeReply(const Reply& reply, kytestore_status_t status);
-Status DecodeReply(std::string_view bytes, Reply& reply, size_t max_items = kMaxBatch, bool ranges = false);
+Status DecodeReply(std::string_view bytes, Reply& reply, size_t max_items = kMaxBatch, bool ranges = false,
+                   bool allow_extents = false);
 inline bool ValidHandle(OpenToken handle, uint16_t shards) {
   return handle.token && Sequence(handle.inode) && !IsStriped(handle.inode) &&
          static_cast<uint16_t>(handle.inode) < shards;

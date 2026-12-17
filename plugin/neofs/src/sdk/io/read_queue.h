@@ -1,5 +1,5 @@
 #pragma once
-
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -19,6 +19,15 @@ namespace neofs::sdk::internal {
 class ReadQueue {
  public:
   using Resolve = std::function<Status(DirectoryRef, Inode&)>;
+
+  // A suspended peer RPC occupies a group slot without occupying its
+  // worker. Give independent owners room to run concurrently, plus a slot
+  // for a subsequent batch. Bound speculative dispatch to retain batching.
+  static unsigned InFlight(const ClientStats& limits, uint16_t shards) {
+    const auto slots = std::min(4u, unsigned{shards} + 1);
+    return std::min({std::max(slots, limits.settings.async_read_workers), limits.parallelism, limits.max_calls,
+                     limits.settings.async_read_depth});
+  }
   ReadQueue(const InodeClient& ops, const ClientStats& limits, uint16_t shards, Resolve resolve);
   void Statistics(ClientStats& out) const;
   std::future<ReadResult> Point(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,

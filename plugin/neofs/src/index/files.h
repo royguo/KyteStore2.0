@@ -25,9 +25,9 @@ class Files {
   Files(Tables& t, DataLog& log, uint32_t limit) : t_(t), log_(log), limit_(limit) {}
   Status Load(Inode inode, File& out);
   Status Store(Inode inode, const File& f);
-  Status Read(Inode inode, const File& f, uint64_t offset, size_t n, std::string& out);
+  Status Read(Inode inode, const File& f, uint64_t offset, size_t n, std::string& out, Reply* locate = nullptr);
   Status PlanRead(Inode inode, const File& f, uint64_t offset, size_t n, std::string& out,
-                  std::vector<ContentRead>& reads);
+                  std::vector<ContentRead>& reads, Reply* locate = nullptr, uint16_t row = 0);
   struct Contents {
     Inode inode;             // Unique within the admitted edit.
     std::string_view bytes;  // Owned by the caller until Assign returns.

@@ -26,7 +26,7 @@ class FileSystem final : public Directory {
   Status Single(const Request&, Reply&);
   Status RangeBatch(std::span<const Request* const>, Reply&);
   Status ReadRanges(std::span<const Request* const>, Reply&);
-  Status Describe(Reply&, Op, bool direct = false);
+  Status Describe(Reply&, Op, bool direct = false, bool locate = false);
   Status Batch(const Request&, Reply&);
   Status EditDirectory(const Request&, Reply&);
   Status Rename(const Request&, Reply&);

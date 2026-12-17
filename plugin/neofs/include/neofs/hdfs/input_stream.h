@@ -7,6 +7,8 @@
 
 namespace neofs::sdk::hdfs {
 using sdk::ReadRange;
+// Callers must coordinate with writers when a stable file version is needed.
+// A concurrent write or truncate can cause a failed read or stale or mixed bytes.
 class InputStream final : public Stream {
  public:
   InputStream() = default;

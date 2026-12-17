@@ -126,6 +126,9 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
 }
 void Resources::ConfigureBlob(kytestore::SdkOptions& opts) const {
   opts.max_memory_bytes = bytes / 4;
+  // The same gather can run on either the SDK or the owner. Allow both
+  // the same budget for a MultiPRead including replica failover.
+  opts.read_timeout_ms = 1500;
   // Two typical 8 MiB native stacks exhaust a 16 MiB Blob budget before
   // the superblock read. Leave room for connections and read buffers.
   opts.io_threads = std::min(cores, opts.max_memory_bytes < 24 * kMiB ? 1u : 2u);

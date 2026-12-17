@@ -283,10 +283,10 @@ int main(int argc, char** argv) {
   }
   using neofs::sdk::bench::Number;
   neofs::sdk::Options options;
-  options.resources = neofs::sdk::bench::ClientBudget();
+  neofs::sdk::bench::ConfigureClient(options);
   options.coordinator_endpoints = argv[1];
   options.shard_count = Number(argv[2], 1, 64);
-  auto threads = Number(argv[3], 1, 64);
+  auto threads = Number(argv[3], 1, argc == 12 ? 256 : 64);
   auto clients = Number(argv[4], 1, threads);
   auto count = Number(argv[5], threads, 1000000);
   auto bytes = Number(argv[6], 0, neofs::sdk::kMaxFileBytes);

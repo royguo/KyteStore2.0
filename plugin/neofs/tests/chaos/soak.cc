@@ -385,10 +385,11 @@ class Soak {
           if (s.code == KYTESTORE_OUTCOME_UNKNOWN) ++resolved_;
         }
       } else {
-        // The same worker owns this slot for the duration of both calls.
-        // Sample adapter lookups during faults without counting them as
-        // progress on the native per-shard data path.
-        if (++reads % 32 == 0) {
+        // A path probe can wait on the other owner for longer than the
+        // pause. Keep a reader and a mutator per shard on the open directory.
+        // The other half still samples both HDFS lookups at twice the rate
+        // and owns the sampled slot for the duration of both calls.
+        if (t >= kWorkers / 2 && ++reads % 16 == 0) {
           hdfs::FileStatus info;
           auto path = "/dataset/endurance/" + name;
           bool exists = false;

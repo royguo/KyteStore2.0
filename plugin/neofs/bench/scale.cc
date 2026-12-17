@@ -33,7 +33,7 @@ class Test {
   Test(std::string endpoint, uint16_t shards, unsigned count, unsigned bytes)
       : shards_(shards), bytes_(bytes), ids_(count) {
     Options options;
-    options.resources = neofs::sdk::bench::ClientBudget();
+    neofs::sdk::bench::ConfigureClient(options);
     options.shard_count = shards;
     if (auto* limit = std::getenv("NEOFS_BENCH_READ_RPC_ITEMS")) {
       std::string_view value(limit);

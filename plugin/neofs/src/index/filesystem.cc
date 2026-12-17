@@ -21,21 +21,24 @@ static bool DecodeInode(const RecordView& row, FileView& file) {
   auto* bytes = std::get_if<std::string_view>(&row.data);
   return row.embedded && row.inode == kInodes && bytes && file.Decode(*bytes);
 }
-Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
+Status FileSystem::Describe(Reply& reply, Op op, bool direct, bool locate) {
   struct Target {
     PageKey key;        // Stable lookup key until every page has been visited.
     Entry& entry;       // Caller-owned attribute slot.
     std::string& data;  // Destination for a whole-file read.
     Status* status;     // Null for a directory listing, which fails as a unit.
+    uint16_t row;       // Position in the unfiltered batch, including redirects.
   };
   std::vector<Target> targets;
   targets.reserve(reply.results.size() + reply.entries.size());
-  auto add = [&](Entry& e, std::string& bytes, Status* status) {
+  auto add = [&](Entry& e, std::string& bytes, Status* status, uint16_t row = 0) {
     if (e.inode && Local(e.inode))
-      targets.push_back({{e.directory ? kDirectoryTimes : kInodes, NumberKey(e.inode)}, e, bytes, status});
+      targets.push_back({{e.directory ? kDirectoryTimes : kInodes, NumberKey(e.inode)}, e, bytes, status, row});
   };
-  for (auto& item : reply.results)
-    if (item.status.ok()) add(item.entry, item.data, &item.status);
+  for (size_t i = 0; i < reply.results.size(); ++i) {
+    auto& item = reply.results[i];
+    if (item.status.ok()) add(item.entry, item.data, &item.status, i);
+  }
   for (auto& e : reply.entries) add(e, reply.data, nullptr);
   std::vector<ContentRead> reads;
   Status failure;
@@ -77,9 +80,13 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
     if (e.size > kMaxFileBytes) {
       e = {};
       (target.status ? *target.status : failure) = Error(KYTESTORE_REQUEST_TOO_LARGE);
-    } else if (f.first.length)
-      reads.push_back({f.first.At(0), &target.data});
-    else
+    } else if (f.first.length) {
+      auto p = f.first.At(0);
+      if (locate)
+        data_.Locate(reply, target.row, e.size, {p, &target.data, 0, 0, p.length == e.size ? 0u : p.length});
+      else
+        reads.push_back({p, &target.data});
+    } else
       target.data = f.small;
   };
   auto s = ProbeRows(
@@ -87,6 +94,19 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct) {
   if (!s.ok()) return s;
   if (!failure.ok()) return failure;
   if (op != Op::Read) return {};
+  if (locate) {
+    // Page probes may run in physical order. Restore row order for FIFO splitting.
+    std::sort(reply.extents.begin(), reply.extents.end(), [](auto& a, auto& b) { return a.row < b.row; });
+    size_t next = 0;
+    for (size_t i = 0; i < reply.results.size(); ++i) {
+      if (next < reply.extents.size() && reply.extents[next].row == i) {
+        ++next;
+      } else if (auto& item = reply.results[i]; item.status.ok()) {
+        item.data.resize(item.entry.size, 0);
+      }
+    }
+    return {};
+  }
   s = data_.Read(reads);
   if (s.ok())
     for (auto& item : reply.results)
@@ -99,7 +119,7 @@ Status FileSystem::ReadGroup(std::span<const Request* const> requests, Reply& ou
   if (!requests.empty() && requests.front()->op == Op::ReadRanges) return RangeBatch(requests, out);
   auto s = Directory::ReadGroup(requests, out);
   if (!s.ok() || requests.front()->limit == kLookupIdentity) return s;
-  return Describe(out, requests.front()->op);
+  return Describe(out, requests.front()->op, false, requests.front()->locate);
 }
 Status FileSystem::Single(const Request& r, Reply& out) {
   auto access = Mutates(r.op) ? Tables::Access::Edit : Tables::Access::Point;
@@ -228,9 +248,9 @@ Status FileSystem::Single(const Request& r, Reply& out) {
   switch (r.op) {
     case Op::Read:
       if (file.size > kMaxFileBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
-      return files.Read(id, file, 0, file.size, out.data);
+      return files.Read(id, file, 0, file.size, out.data, r.locate ? &out : nullptr);
     case Op::PRead:
-      return files.Read(id, file, r.destination, r.limit, out.data);
+      return files.Read(id, file, r.destination, r.limit, out.data, r.locate ? &out : nullptr);
     case Op::SeekExtent: {
       if (r.destination >= file.size) return Error(KYTESTORE_NOT_FOUND);
       const bool data = r.limit == kSeekData;
@@ -441,7 +461,7 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
       Decoder d(item.name);
       out.results.push_back({{}, Entry{"", d.U64(), item.name.size() == 9, 0}, {}});
     }
-    return Describe(out, r.op, true);
+    return Describe(out, r.op, true, r.locate);
   }
   if (r.op == Op::Stats) {
     out.data = EncodeStats(journal_.Counters());

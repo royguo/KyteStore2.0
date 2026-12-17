@@ -35,6 +35,25 @@ static ClientStats QueueLimits(uint32_t workers, uint64_t bytes) {
   return limits;
 }
 
+static void DispatchLimits() {
+  auto limits = QueueLimits(2, 64u << 20);
+  limits.parallelism = 8;
+  using sdk::internal::ReadQueue;
+  CHECK(ReadQueue::InFlight(limits, 1) == 2);
+  CHECK(ReadQueue::InFlight(limits, 2) == 3);
+  CHECK(ReadQueue::InFlight(limits, 3) == 4);
+  CHECK(ReadQueue::InFlight(limits, 64) == 4);
+  limits.settings.async_read_workers = 6;
+  CHECK(ReadQueue::InFlight(limits, 3) == 6);
+  limits.settings.async_read_workers = 1;
+  limits.parallelism = 3;
+  CHECK(ReadQueue::InFlight(limits, 4) == 3);
+  limits.max_calls = 2;
+  CHECK(ReadQueue::InFlight(limits, 4) == 2);
+  limits.settings.async_read_depth = 1;
+  CHECK(ReadQueue::InFlight(limits, 4) == 1);
+}
+
 // Hold the first path walk until every pending request is visible. No scheduling or timing assumptions.
 static void Groups() {
   sdk::internal::InodeClient ops;
@@ -369,6 +388,7 @@ static void Validation() {
 }
 }  // namespace neofs::test
 int main() {
+  neofs::test::DispatchLimits();
   neofs::test::Window();
   neofs::test::Suspend();
   neofs::test::HandleGroups();

@@ -65,13 +65,13 @@ Status Files::Block(Inode id, const File& f, uint64_t index, Payload& ref) {
   ref = range.length ? range.At(index) : Payload{};
   return {};
 }
-Status Files::Read(Inode id, const File& f, uint64_t offset, size_t n, std::string& out) {
+Status Files::Read(Inode id, const File& f, uint64_t offset, size_t n, std::string& out, Reply* locate) {
   std::vector<ContentRead> reads;
-  auto s = PlanRead(id, f, offset, n, out, reads);
+  auto s = PlanRead(id, f, offset, n, out, reads, locate);
   return s.ok() ? log_.Read(reads) : s;
 }
 Status Files::PlanRead(Inode id, const File& f, uint64_t offset, size_t n, std::string& out,
-                       std::vector<ContentRead>& reads) {
+                       std::vector<ContentRead>& reads, Reply* locate, uint16_t row) {
   out.clear();
   if (offset >= f.size || !n) return {};
   n = std::min<uint64_t>(n, f.size - offset);
@@ -80,6 +80,14 @@ Status Files::PlanRead(Inode id, const File& f, uint64_t offset, size_t n, std::
     return {};
   }
   const auto first = offset / kMaxFileBytes, last = (offset + n - 1) / kMaxFileBytes;
+  // The same inode, EOF and extent walk serve both transports. A mapped row
+  // needs no data-sized server buffer. An all-hole row uses the ordinary reply.
+  auto emit = [&](ContentRead part) {
+    if (locate)
+      log_.Locate(*locate, row, n, part);
+    else
+      reads.push_back(part);
+  };
   // A complete record replaces the entire result, even at a nonzero
   // offset in a fragmented file. Only holes and partial records need padding.
   if (first == last && offset % kMaxFileBytes == 0) {
@@ -87,14 +95,15 @@ Status Files::PlanRead(Inode id, const File& f, uint64_t offset, size_t n, std::
     auto s = Block(id, f, first, p);
     if (!s.ok()) return s;
     if (p.length == n) {
-      reads.push_back({p, &out});
+      emit({p, &out});
     } else {
-      out.assign(n, 0);
-      if (p.length) reads.push_back({p, &out, 0, 0, static_cast<uint32_t>(std::min<size_t>(n, p.length))});
+      if (!locate || !p.length) out.assign(n, 0);
+      if (p.length) emit({p, &out, 0, 0, static_cast<uint32_t>(std::min<size_t>(n, p.length))});
     }
     return {};
   }
-  out.assign(n, 0);
+  const auto before = locate ? locate->extents.size() : 0;
+  if (!locate) out.assign(n, 0);
   // Large reads are typically a scan. Existing cache hits are still reusable,
   // but a scan cannot replace the entire probationary queue on every call.
   const bool admit = n < (64u << 10);
@@ -112,9 +121,10 @@ Status Files::PlanRead(Inode id, const File& f, uint64_t offset, size_t n, std::
     auto begin = std::max(start, offset);
     auto end = std::min(start + p.length, offset + n);
     if (begin < end)
-      reads.push_back({p, &out, static_cast<uint32_t>(begin - start), static_cast<uint32_t>(begin - offset),
-                       static_cast<uint32_t>(end - begin), admit});
+      emit({p, &out, static_cast<uint32_t>(begin - start), static_cast<uint32_t>(begin - offset),
+            static_cast<uint32_t>(end - begin), admit});
   }
+  if (locate && locate->extents.size() == before) out.assign(n, 0);
   return {};
 }
 // Coalesce the whole write before editing any index page. A new Blob,

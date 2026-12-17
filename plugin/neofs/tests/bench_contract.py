@@ -4,13 +4,15 @@ from collections import Counter
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
+import os
 import re
 import shlex
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
-from counters import Counters
+from counters import Counters, process_delta, process_usage
 from run import parse_args
 
 
@@ -33,12 +35,16 @@ class ApiCoverageTest(unittest.TestCase):
 
     def test_resource_profiles(self):
         self.assertIsNone(parse_args([]).cache_pages)
+        self.assertEqual(parse_args([]).reopen_cache_pages, 0)
+        self.assertIsNone(parse_args(["--reopen-cache-pages", "auto"]).reopen_cache_pages)
+        self.assertEqual(parse_args(["--reopen-cache-pages", "8192"]).reopen_cache_pages, 8192)
         opts = parse_args(["--nm-cpus", "3", "--nm-memory-mib", "512", "--sdk-cpus", "2",
                            "--sdk-memory-mib", "64", "--cache-pages", "0"])
         self.assertEqual((3, 512, 2, 64, 0), (opts.nm_cpus, opts.nm_memory_mib, opts.sdk_cpus,
                                               opts.sdk_memory_mib, opts.cache_pages))
         for flag, bad in (("nm-cpus", "0"), ("nm-memory-mib", "511"), ("sdk-cpus", "-1"),
-                          ("sdk-memory-mib", "63"), ("cache-pages", "-1")):
+                          ("sdk-memory-mib", "63"), ("cache-pages", "-1"), ("reopen-cache-pages", "-1"),
+                          ("reopen-cache-pages", "4294967296")):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse_args(["--" + flag, bad])
 
@@ -51,6 +57,37 @@ class ApiCoverageTest(unittest.TestCase):
                       base + ["--lookup-rpc-items", "0"], base + ["--lookup-rpc-items", "257"]):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 parse_args(flags)
+
+    def test_async_handle_reads(self):
+        args = ["--streams", "ingest", "--files", "3", "--bytes", "2097152"]
+        window = ["--async-read", "64", "8", "30"]
+        self.assertEqual(parse_args(args + window).async_read, [64, 8, 30])
+        overrides = ["--async-read-workers", "4", "--async-read-windows", "3", "--read-rpc-items", "128"]
+        configured = parse_args(args + window + overrides)
+        self.assertEqual((configured.async_read_workers, configured.async_read_windows, configured.read_rpc_items),
+                         (4, 3, 128))
+        for bad in (["--async-read-workers", "0"], ["--async-read-workers", "17"],
+                    ["--async-read-windows", "0"], ["--async-read-windows", "101"],
+                    ["--async-read-windows", "2", "--timeout", "60"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(args + window + bad)
+        for option in ("--async-read-workers", "--async-read-windows"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(args + [option, "2"])
+        for override in (["--files", "257"], ["--bytes", "4095"], ["--timeout", "30"],
+                         ["--streams", "random"], ["--async-read", "0", "1", "1"],
+                         ["--async-read", "1", "65", "1"], ["--async-read", "1", "1", "0"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(args + window + override)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(window)
+
+    def test_many_worker_directories(self):
+        flags = ["--neighbor-stride", "1", "--clients", "16", "--threads", "256", "--files", "1024", "--passes", "1"]
+        self.assertEqual(parse_args(flags).threads, 256)
+        for invalid in (flags[2:], flags + ["--threads", "512"], flags + ["--clients", "8"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(invalid)
 
     def test_read_rpc_items(self):
         batch = ["--threads", "1", "--files", "4096", "--batch", "64", "--read-batch", "4096"]
@@ -112,6 +149,15 @@ class ApiCoverageTest(unittest.TestCase):
 
 
 class CounterTest(unittest.TestCase):
+    def test_process_usage(self):
+        fields = ["S", *(str(i) for i in range(4, 25))]
+        with patch.object(Path, "read_text", return_value="88 (name ) with spaces) " + " ".join(fields)):
+            self.assertEqual(process_usage(88), (29, 24 * os.sysconf("SC_PAGE_SIZE")))
+        before = {"nm.0": (8, 4096), "client": (1, 8192)}
+        after = {"nm.0": (8 + os.sysconf("SC_CLK_TCK"), 2048), "client": (1, 16384)}
+        self.assertEqual(process_delta(before, after), {"nm.0": {"cpu_seconds": 1.0, "rss_bytes": 2048},
+                                                       "client": {"cpu_seconds": 0.0, "rss_bytes": 16384}})
+
     def test_distinguish_admission_and_io(self):
         sample = '''kytestore_chunkserver_requests_total{disk_id="d0",operation="append"} 17
 kytestore_chunkserver_requests_total{operation="append",disk_id="d1"} 9

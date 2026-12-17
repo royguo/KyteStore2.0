@@ -1,10 +1,9 @@
 #include "storage/stripe.h"
 
 #include <algorithm>
-#include <chrono>
-#include <thread>
 
 #include "format/superblock.h"
+#include "storage/read_retry.h"
 
 namespace neofs {
 Status Segment::Read(uint64_t offset, size_t length, std::string& bytes) {
@@ -23,7 +22,7 @@ Status Segment::Gather(std::span<Extent> extents) {
   for (auto& e : extents)
     if (!e.out || e.offset > Size() || e.length > Size() - e.offset) return Corrupt();
   // Pinned extents never change, including during recovery. A missing backing Blob is a storage error.
-  for (unsigned attempt = 0;; ++attempt) {
+  return RetryImmutableRead([&]() -> Status {
     auto& first = extents.front();
     auto s = extents.size() == 1 ? ReadOnce(first.offset, first.length, *first.out) : GatherOnce(extents);
     if (s.ok()) {
@@ -33,11 +32,8 @@ Status Segment::Gather(std::span<Extent> extents) {
     }
     if (s.code == KYTESTORE_NOT_FOUND || s.code == KYTESTORE_READ_PAST_END)
       return {KYTESTORE_CORRUPTION, "missing segment extent", s.code};
-    if (attempt == 2 ||
-        (s.code != KYTESTORE_IO_TIMEOUT && s.code != KYTESTORE_UNAVAILABLE && s.code != KYTESTORE_DEADLINE_EXCEEDED))
-      return s;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1u << attempt));
-  }
+    return s;
+  });
 }
 static constexpr uint32_t kMagic = 0x53464e | (uint32_t{format::kSegmentVersion} << 24);
 bool HasDirectories(const Page& page) {

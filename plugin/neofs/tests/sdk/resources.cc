@@ -83,6 +83,7 @@ static void Plans() {
   CHECK(kMiB + sdk::internal::kRenameItemBytes * kMaxRenameBatch <= r.work_bytes);
   kytestore::SdkOptions b;
   r.ConfigureBlob(b);
+  CHECK(b.read_timeout_ms == 1500 && 3 * b.read_timeout_ms < kTimeoutMs);
   CHECK(b.max_memory_bytes == 16 * kMiB && b.io_threads == 1 && b.max_inflight_rpcs == 32);
   o.resources.cpu_cores = 4;
   OK(SizeResources(o, host, false, r));

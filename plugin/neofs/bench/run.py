@@ -17,6 +17,15 @@ from counters import Counters
 INGEST_MODES = ("ingest", "ingest-local")
 
 
+def reopen_pages(value):
+    if value == "auto":
+        return None
+    pages = int(value)
+    if not 0 <= pages < 2**32:
+        raise argparse.ArgumentTypeError("choose auto or an unsigned 32-bit page count")
+    return pages
+
+
 def stop(process):
     if process.poll() is not None:
         return
@@ -38,6 +47,8 @@ def run(args, work):
         # Keep locally generated import files inside the disposable run directory on failures.
         env["TMPDIR"] = str(work)
         env.pop("NEOFS_BENCH_ALL_APIS", None)
+        env.pop("NEOFS_BENCH_NAMESPACE_ID", None)
+        env.pop("NEOFS_BENCH_STREAM_ID", None)
         env["NEOFS_BENCH_SDK_CPUS"] = str(args.sdk_cpus)
         env["NEOFS_BENCH_SDK_MEMORY_MIB"] = str(args.sdk_memory_mib)
         budget = [f"--cpus={args.nm_cpus}", f"--memory-mib={args.nm_memory_mib}"]
@@ -113,7 +124,7 @@ def run(args, work):
 
         def workload(command):
             if args.metrics:
-                return Counters(cluster, env).measure(command, out, args.timeout)
+                return Counters(cluster, env).measure(command, out, args.timeout, active)
             with subprocess.Popen(command, env=env, stdout=out) as client:
                 try:
                     code = client.wait(timeout=args.timeout)
@@ -126,6 +137,11 @@ def run(args, work):
             verify = "verify-random" if args.streams == "random" else "verify"
             for stage, pages in ((args.streams, args.cache_pages), (verify, args.reopen_cache_pages)):
                 active = owners(stage, pages)
+                if stage == "verify" and args.async_read:
+                    jobs, depth, seconds = args.async_read
+                    workload([args.client.resolve(), cluster.address, str(args.shards), str(jobs),
+                              str(args.files), str(args.bytes), str(depth), str(seconds), "verify-async",
+                              str(args.async_read_windows or 1), str(args.async_read_workers or 0)])
                 many = stage == "verify" and args.range_batch > 1
                 workload([args.client.resolve(), cluster.address, str(args.shards), str(args.threads),
                           str(args.files), str(args.bytes), str(args.range_batch if many else args.batch),
@@ -156,7 +172,7 @@ def run(args, work):
                     stop(process)
             return
 
-        owners("workload", args.cache_pages)
+        active = owners("workload", args.cache_pages)
         command = [args.client.resolve(), cluster.address, str(args.shards), str(args.threads), str(args.clients),
                    str(args.files), str(args.bytes), str(args.passes), str(args.rounds)]
         if args.neighbor_stride is not None:
@@ -183,6 +199,10 @@ def parse_args(argv=None):
                         help="core test binaries, defaults to build-release-libcxx-ut at the repository root")
     parser.add_argument("--server", type=Path, default=ROOT / "output/neofs/bin/neofs_metaserver")
     parser.add_argument("--client", type=Path)
+    parser.add_argument("--async-read", type=int, nargs=3, metavar=("JOBS", "DEPTH", "SECONDS"),
+                        help="run checked 4 KiB handle reads after reopen, before the full scan")
+    parser.add_argument("--async-read-windows", type=int, help="consecutive timed windows on the same owners and SDK")
+    parser.add_argument("--async-read-workers", type=int, help="SDK async read workers, limited by client resources")
     parser.add_argument("--range-batch", type=int, default=1,
                         help="read 1..64 logical ranges per SDK call in --streams verification")
     parser.add_argument("--ingest-rpc-bytes", type=int, help="payload per --streams ingest RPC, 256 KiB..4 MiB")
@@ -197,7 +217,8 @@ def parse_args(argv=None):
     parser.add_argument("--lookup-rpc-items", type=int,
                         help="maximum names in one owner-local StatMany request with --read-batch, 1..256")
     parser.add_argument("--stripes", type=int, help="directory width for --scale, defaults to all formatted shards")
-    parser.add_argument("--reopen-cache-pages", type=int, default=0)
+    parser.add_argument("--reopen-cache-pages", type=reopen_pages, default=0,
+                        help="retained 8 KiB units after restart, auto for the owner default, 0 for cold verification")
     parser.add_argument("--pack", action="store_true", help="verify dense restart and normal reopen with the final read window")
     parser.add_argument("--verify-windows", type=windows, default=[1, 32], help="read windows for cold validation")
     parser.add_argument("--metrics", action="store_true", help="sample private MS and CS counters outside each timed phase")
@@ -249,6 +270,17 @@ def parse_args(argv=None):
             parser.error("--all-apis requires 1..65536 nonempty files and cannot be combined with another workload")
         if args.batch is None:
             args.batch = 16
+    if args.async_read_windows is not None and (not args.async_read or not 1 <= args.async_read_windows <= 100):
+        parser.error("--async-read-windows requires --async-read and 1..100 windows")
+    if args.async_read_workers is not None and (not args.async_read or not 1 <= args.async_read_workers <= 16):
+        parser.error("--async-read-workers requires --async-read and 1..16 workers")
+    if args.async_read:
+        jobs, depth, seconds = args.async_read
+        if (args.streams not in (*INGEST_MODES, "append") or not 1 <= args.files <= 256 or
+                args.bytes <= 0 or args.bytes % 4096 or not 1 <= jobs <= 64 or not 1 <= depth <= 64 or
+                not 1 <= seconds <= 3600 or seconds * (args.async_read_windows or 1) >= args.timeout):
+            parser.error("--async-read requires ingest or append, 1..256 aligned files, 1..64 jobs and depth, "
+                         "and 1..3600 seconds per window with total duration below --timeout")
     if args.ingest_rpc_bytes is not None or args.ingest_rpc_files is not None:
         if args.streams not in INGEST_MODES:
             parser.error("--ingest-rpc-bytes and --ingest-rpc-files require --streams ingest or ingest-local")
@@ -276,9 +308,10 @@ def parse_args(argv=None):
     if args.read_order != "input" and not (args.scale or args.read_batch):
         parser.error("--read-order requires --scale or --read-batch")
     if args.read_rpc_items is not None and (
-            not (args.scale or args.read_batch or args.all_apis or args.streams == "random") or
+            not (args.scale or args.read_batch or args.all_apis or args.streams == "random" or args.async_read) or
             not 1 <= args.read_rpc_items <= 256):
-        parser.error("use --read-rpc-items with --streams random, --scale, --read-batch or --all-apis and choose 1..256")
+        parser.error("use --read-rpc-items with --streams random, --async-read, --scale, --read-batch or --all-apis "
+                     "and choose 1..256")
     if args.lookup_rpc_items is not None and (not args.read_batch or not 1 <= args.lookup_rpc_items <= 256):
         parser.error("use --lookup-rpc-items with --read-batch and choose 1..256")
     if args.stripes is not None and (not args.scale or not 1 <= args.stripes <= args.shards):
@@ -307,8 +340,9 @@ def parse_args(argv=None):
         parser.error("--pack requires --scale")
     if args.scale and (args.clients != 1 or args.parallelism is not None):
         parser.error("scale uses a single SDK with default batch parallelism")
-    if not 1 <= args.clients <= args.threads <= 64 or args.threads > args.clients * 16:
-        parser.error("use 1 to 64 threads and 1 to 16 threads per client")
+    max_threads = 256 if args.neighbor_stride else 64
+    if not 1 <= args.clients <= min(args.threads, 64) or args.threads > min(max_threads, args.clients * 16):
+        parser.error(f"use 1 to {max_threads} threads, up to 64 clients and 1 to 16 threads per client")
     if not 1 <= args.shards <= 16 or (not args.streams and not 0 <= args.bytes <= 4096):
         parser.error("use 1 to 16 shards and 0 to 4096 bytes")
     limit = 4096 if args.scale == "ingest" or args.streams in INGEST_MODES else 64
