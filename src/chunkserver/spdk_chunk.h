@@ -52,6 +52,8 @@ class PhotonSpdkChunkFS final : public ChunkFS {
   Result AcquireBuffer(uint64_t offset, size_t length, ChunkBuffer& output, IoTrace* trace = nullptr) override;
   Result ReadPages(ChunkObjectKey id, uint64_t index, std::span<Page> pages, IoTrace* trace = nullptr,
                    IoDeadline deadline = {}) override;
+  Result ReadPageSlice(ChunkObjectKey id, uint64_t index, std::span<Page> block, size_t skip, IoTrace* trace,
+                       IoDeadline deadline) override;
   Result WritePages(ChunkObjectKey id, uint64_t index, std::span<const Page> pages, IoTrace* trace = nullptr,
                     IoDeadline deadline = {}) override;
   uint64_t LogicalCapacity() const;

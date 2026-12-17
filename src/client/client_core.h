@@ -36,6 +36,7 @@ class ClientCore {
   using ReadAllocator = void* (*)(void*, uint64_t);
   Result ReadAllocated(std::uint64_t id, std::uint64_t offset, std::size_t length, ReadAllocator, void* context);
   Result ReadInto(std::uint64_t id, std::uint64_t offset, std::size_t length, void* output, uint64_t uid = 0);
+  Result MultiReadChunk(uint64_t id, uint64_t uid, std::span<kytestore_chunk_read_range_t> ranges);
   Result ReadUnitIntoV(uint64_t id, uint64_t uid, uint64_t offset, std::span<const iovec> output);
   Result Read(std::uint64_t id, std::uint64_t offset, std::size_t length, std::string& output);
   Result Trim(std::uint64_t id, std::uint64_t unique_id, std::uint64_t offset, std::uint64_t length);

@@ -9,6 +9,7 @@
 #include "protocol/chunk_rpc.h"
 #include "protocol/coordinator_rpc.h"
 #include "protocol/meta_catalog.h"
+#include "protocol/multi_read_chunk.h"
 
 namespace kytestore::tests::blob_peer {
 using Catalog = kyte::protocol::MetaCatalogWire;
@@ -629,73 +630,107 @@ void BlobPeers::Disk(int fd, size_t i) {
       Codec::Encode(reply, Slot::ChunkId, body.size());
       Codec::Encode(reply, Slot::Offset, reject ? UINT64_MAX : at);
       Codec::Encode(reply, Slot::OperationOrStatus, reject ? KYTESTORE_BUSY : KYTESTORE_OK);
-    } else if (op == wire::Operation::Read) {
+    } else if (Codec::IsRead(op)) {
       ++disk_reads_;
-      const auto at = Codec::Decode(h, Slot::Offset);
-      const auto uid = Codec::Decode(h, Slot::UniqueId);
-      const bool replaced = fault_ == Fault::MultiReadNewMap && map_reads_ > 1 && uid == i + 11;
-      const auto source = unit_bytes();
-      if ((!groups_ && Codec::Decode(h, Slot::ChunkId) != 1) || (uid != i + 1 && !replaced) || at > source.size() ||
-          len > source.size() - at)
-        return;
-      if (fault_ == Fault::SlowDisk) {
-        std::unique_lock lock(gate_mutex_);
-        if (hold_disk_) {
-          (i ? healthy_arrived_ : slow_arrived_) = true;
-          gate_.notify_all();
-          if (!i && !gate_.wait_for(lock, std::chrono::seconds(2), [&] { return !hold_disk_; })) return;
+      const auto read_one = [&](uint64_t at, uint64_t len, wire::Header& reply, std::string& body, bool& corrupt) {
+        const auto uid = Codec::Decode(h, Slot::UniqueId);
+        const bool replaced = fault_ == Fault::MultiReadNewMap && map_reads_ > 1 && uid == i + 11;
+        const auto source = unit_bytes();
+        if ((!groups_ && Codec::Decode(h, Slot::ChunkId) != 1) || (uid != i + 1 && !replaced) || at > source.size() ||
+            len > source.size() - at)
+          return false;
+        if (fault_ == Fault::SlowDisk) {
+          std::unique_lock lock(gate_mutex_);
+          if (hold_disk_) {
+            (i ? healthy_arrived_ : slow_arrived_) = true;
+            gate_.notify_all();
+            if (!i && !gate_.wait_for(lock, std::chrono::seconds(2), [&] { return !hold_disk_; })) return false;
+          }
         }
-      }
-      body = source.substr(at, len);
-      if (image_) {
-        read_slots_.fetch_or(uint64_t{1} << i);
-        corrupt = (image_->bad_crc & (uint64_t{1} << i)) != 0;
-        if (corrupt) ++hits_;
-      }
-      // Corrupt the first selected replica regardless of the SDK's affinity seed.
-      int unset = -1;
-      if (fault_ == Fault::ReadCrc) bad_disk_.compare_exchange_strong(unset, static_cast<int>(i));
-      int no_short = -1;
-      if (short_end_ && at + len == short_end_) short_disk_.compare_exchange_strong(no_short, static_cast<int>(i));
-      const auto scripted = reply_offset_.load();
-      if (enabled_ && !replaced && at <= scripted && scripted < at + len) {
-        read_slots_.fetch_or(uint64_t{1} << i);
-        int first = -1;
-        first_slot_.compare_exchange_strong(first, static_cast<int>(i));
-        const auto code = first_slot_ == static_cast<int>(i) ? first_reply_.load() : alternate_reply_.load();
-        if (code == KYTESTORE_CRC_FAILED) {
-          corrupt = true;
-        } else if (code != KYTESTORE_OK) {
-          Codec::Encode(reply, Slot::OperationOrStatus, code);
+        body = source.substr(at, len);
+        if (image_) {
+          read_slots_.fetch_or(uint64_t{1} << i);
+          corrupt = (image_->bad_crc & (uint64_t{1} << i)) != 0;
+          if (corrupt) ++hits_;
+        }
+        // Corrupt the first selected replica regardless of the SDK's affinity seed.
+        int unset = -1;
+        if (fault_ == Fault::ReadCrc) bad_disk_.compare_exchange_strong(unset, static_cast<int>(i));
+        int no_short = -1;
+        if (short_end_ && at + len == short_end_) short_disk_.compare_exchange_strong(no_short, static_cast<int>(i));
+        const auto scripted = reply_offset_.load();
+        if (enabled_ && !replaced && at <= scripted && scripted < at + len) {
+          read_slots_.fetch_or(uint64_t{1} << i);
+          int first = -1;
+          first_slot_.compare_exchange_strong(first, static_cast<int>(i));
+          const auto code = first_slot_ == static_cast<int>(i) ? first_reply_.load() : alternate_reply_.load();
+          if (code == KYTESTORE_CRC_FAILED) {
+            corrupt = true;
+          } else if (code != KYTESTORE_OK) {
+            Codec::Encode(reply, Slot::OperationOrStatus, code);
+            body.clear();
+          }
+        } else if (short_end_ && (short_all_ || short_disk_ == static_cast<int>(i))) {
+          Codec::Encode(reply, Slot::OperationOrStatus, KYTESTORE_READ_PAST_END);
           body.clear();
+        } else if (fault_ == Fault::MultiReadCrc && at <= 4096 && 4096 < at + len) {
+          ++hits_;
+          if (at == 4080 && len == 48) ++merged_crc_;
+          corrupt = true;
+        } else if (fault_ == Fault::MultiReadNewMap && replaced) {
+          for (auto& byte : body) byte ^= 0x55;
+        } else if (fault_ == Fault::MultiReadNewMap && at <= 4096 && 4096 < at + len) {
+          ++hits_;
+          Codec::Encode(reply, Slot::OperationOrStatus, KYTESTORE_CONFLICT);
+          body.clear();
+        } else if (fault_ == Fault::CrcAndBusy && i == 1) {
+          ++hits_;
+          Codec::Encode(reply, Slot::OperationOrStatus, static_cast<uint64_t>(client::Code::kBusy));
+          body.clear();
+        } else if (enabled_ &&
+                   (fault_ == Fault::AllReadCrc || fault_ == Fault::CrcAndBusy || bad_disk_ == static_cast<int>(i))) {
+          ++hits_;
+          corrupt = true;
         }
-      } else if (short_end_ && (short_all_ || short_disk_ == static_cast<int>(i))) {
-        Codec::Encode(reply, Slot::OperationOrStatus, KYTESTORE_READ_PAST_END);
-        body.clear();
-      } else if (fault_ == Fault::MultiReadCrc && at <= 4096 && 4096 < at + len) {
-        ++hits_;
-        if (at == 4080 && len == 48) ++merged_crc_;
-        corrupt = true;
-      } else if (fault_ == Fault::MultiReadNewMap && replaced) {
-        for (auto& byte : body) byte ^= 0x55;
-      } else if (fault_ == Fault::MultiReadNewMap && at <= 4096 && 4096 < at + len) {
-        ++hits_;
-        Codec::Encode(reply, Slot::OperationOrStatus, KYTESTORE_CONFLICT);
-        body.clear();
-      } else if (fault_ == Fault::CrcAndBusy && i == 1) {
-        ++hits_;
-        Codec::Encode(reply, Slot::OperationOrStatus, static_cast<uint64_t>(client::Code::kBusy));
-        body.clear();
-      } else if (enabled_ &&
-                 (fault_ == Fault::AllReadCrc || fault_ == Fault::CrcAndBusy || bad_disk_ == static_cast<int>(i))) {
-        ++hits_;
-        corrupt = true;
+
+        return true;
+      };
+      if (op == wire::Operation::Read) {
+        if (!read_one(Codec::Decode(h, Slot::Offset), len, reply, body, corrupt)) return;
+      } else {
+        using Frame = wire::MultiReadFrame;
+        const auto count = Codec::Decode(h, Slot::Offset);
+        if (!Frame::ValidHeader(Codec::Decode(h, Slot::UniqueId), count, len)) return;
+        Frame::Request request;
+        std::span raw(reinterpret_cast<char*>(request.data()), Frame::RequestBytes(count));
+        std::array<Frame::Range, Frame::kMaxRanges> items;
+        if (!Socket::Transfer(fd, raw, false, deadline) ||
+            kyte::v2::local::ExtendCrc32c(Codec::HeaderCrc(h), {raw.data(), raw.size()}) !=
+                Codec::Decode(h, Slot::Crc) ||
+            !Frame::Decode(request, std::span(items).first(count), len))
+          return;
+        ++sparse_reads_;
+        Frame::Results states;
+        body.resize(Frame::ResultBytes(count));
+        for (size_t j = 0; j < count; ++j) {
+          std::string part;
+          bool damaged = false;
+          auto row = Codec::ResponseHeader(h);
+          if (!read_one(items[j].offset, items[j].length, row, part, damaged)) return;
+          const auto status = damaged ? uint64_t(KYTESTORE_CRC_FAILED) : Codec::Decode(row, Slot::OperationOrStatus);
+          Codec::Encode(states, j, status);
+          if (!status) body += part;
+        }
+        if (fault_ == Fault::SparseBadStatus && enabled_) Codec::Encode(states, 0, UINT64_MAX);
+        std::memcpy(body.data(), states.data(), Frame::ResultBytes(count));
+        if (fault_ == Fault::SparseBadSize && enabled_) body.pop_back();
+        corrupt = fault_ == Fault::SparseFrameCrc && enabled_;
       }
     } else
       return;
     Codec::Encode(reply, Slot::Length, body.size());
     Codec::Encode(reply, Slot::Crc, kyte::v2::local::ExtendCrc32c(Codec::HeaderCrc(reply), body));
-    if (corrupt && !body.empty()) body.front() ^= 1;
+    if (corrupt && !body.empty()) body.back() ^= 1;
     if (!Socket::Transfer(fd, bytes(reply), true, deadline) || !Socket::Transfer(fd, body, true, deadline)) return;
   }
 }

@@ -46,6 +46,23 @@ static size_t Check(ReplicaType type, EcLayout ec, uint64_t start, size_t length
 
 static void CheckSparseWindows() {
   using Part = BlobReadPlanner::Fragment;
+  const Part base{0, 1, 5, 8, 0, 0, false};
+  Part next{0, 1, 14, 8, 1, 0, false};
+  auto can = [&](size_t n, size_t bytes) { return BlobReadPlanner::CanGather(base, 8, next, n, bytes, 64, 1U << 20); };
+  assert(can(64, 1U << 20) && !can(65, 16) && !can(2, (1U << 20) + 1));
+  next.offset = 13;
+  assert(!can(2, 16));
+  next.offset = 4;
+  assert(!can(2, 16));
+  next.offset = 14;
+  next.group = 1;
+  assert(!can(2, 16));
+  next.group = 0;
+  next.slot = 2;
+  assert(!can(2, 16));
+  next.slot = 1;
+  next.tail = true;
+  assert(!can(2, 16));
   std::array<Part, 8> parts{{{1, 0, 0, 8, 0, 0, false},
                              {0, 1, 16, 8, 1, 0, false},
                              {0, 1, 8, 4, 2, 0, false},

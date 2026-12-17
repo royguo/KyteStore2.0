@@ -12,6 +12,7 @@
 #include "common/append_dispatch_probe.h"
 #include "common/log.h"
 #include "common/system_util.h"
+#include "protocol/multi_read_chunk.h"
 #include "transport/chunk_iovec.h"
 #include "transport/chunk_socket.h"
 #ifdef KYTE_ENABLE_RDMA
@@ -101,7 +102,7 @@ struct ChunkServerClient::Impl {
               uint64_t* actual_offset = nullptr, kytestore_append_info_t* receipt = nullptr,
               std::span<const iovec> destination = {}, uint64_t operation_timeout = 0, uint64_t expect_uid = 0,
               kytestore_seal_info_t* seal = nullptr, std::optional<SealMode> recovery_mode = std::nullopt,
-              uint64_t receipt_deadline_us = 0) {
+              uint64_t receipt_deadline_us = 0, std::span<kytestore_chunk_read_range_t> sparse = {}) {
     if (kytestore::SystemUtil::ThreadId() != owner) return {Code::kInvalidArgument, "wrong client owner thread"};
     if (source != RequestOrigin::Sdk && source != RequestOrigin::Internal)
       return {Code::kInvalidArgument, "RPC source"};
@@ -193,7 +194,7 @@ struct ChunkServerClient::Impl {
     }
 #endif
     Header response{};
-    const bool mutation = op != Operation::Read && op != Operation::Info && op != Operation::Inventory &&
+    const bool mutation = !FrameCodec::IsRead(op) && op != Operation::Info && op != Operation::Inventory &&
                           op != Operation::OpenReplica && op != Operation::ReplicaInfo;
     {
       ClientStageScope send(trace, KYTESTORE_CLIENT_SEND);
@@ -261,8 +262,11 @@ struct ChunkServerClient::Impl {
                           : (op == Operation::OpenReplica || op == Operation::ReplicaInfo) ? ReplicaFields{}.size()
                           : op == Operation::Repair                                        ? RepairReply{}.size()
                                                                                            : 0;
-    if (!code && (op == Operation::Inventory ? !protocol::ChunkInventoryPage::ValidSize(bytes, length)
-                                             : bytes - prefix != expected)) {
+    const auto status_bytes = MultiReadFrame::ResultBytes(sparse.size());
+    const bool invalid_length = op == Operation::MultiReadChunk ? bytes < status_bytes || bytes > length + status_bytes
+                                : op == Operation::Inventory ? !protocol::ChunkInventoryPage::ValidSize(bytes, length)
+                                                             : bytes - prefix != expected;
+    if (!code && invalid_length) {
       DropFailedStream();
       return NormalizeTransport({Code::kProtocolError, "unexpected RPC result length", true, mutation});
     }
@@ -313,22 +317,57 @@ struct ChunkServerClient::Impl {
       return finish_read();
     }
 #endif
-    if (!code && op == Operation::Read && !destination.empty()) {
-      while (!destination.empty()) {
+    auto scatter = [&](std::span<const iovec> targets) -> Result {
+      while (!targets.empty()) {
         std::array<iovec, 64> batch;
-        const auto count = DisjointPrefix(destination.first(std::min(batch.size(), destination.size())));
-        std::copy_n(destination.begin(), count, batch.begin());
+        const auto count = DisjointPrefix(targets.first(std::min(batch.size(), targets.size())));
+        std::copy_n(targets.begin(), count, batch.begin());
         if (!PhotonWireIO::ReceiveV(socket, batch.data(), count, deadline, &crc, nullptr,
                                     trace ? trace->Time(KYTESTORE_CLIENT_RESPONSE_CRC) : nullptr)) {
           auto result = ClientTransport::Error(true);
           DropFailedStream();
           return result;
         }
-        destination = destination.subspan(count);
-        if (!destination.empty()) photon::thread_yield();
+        targets = targets.subspan(count);
+        if (!targets.empty()) photon::thread_yield();
       }
       return verify();
+    };
+    if (!code && op == Operation::MultiReadChunk) {
+      // Use only the caller's validated lengths to select destinations. No status becomes visible until
+      // the entire response, including the status vector and all successful payloads, has passed CRC.
+      MultiReadFrame::Results states;
+      if (!PhotonWireIO::Receive(socket, states.data(), status_bytes, deadline, &crc, nullptr,
+                                 trace ? trace->Time(KYTESTORE_CLIENT_RESPONSE_CRC) : nullptr)) {
+        auto result = ClientTransport::Error(true);
+        DropFailedStream();
+        return result;
+      }
+      std::array<iovec, MultiReadFrame::kMaxRanges> targets;
+      size_t n = 0, expected_bytes = status_bytes;
+      for (size_t i = 0; i < sparse.size(); ++i) {
+        const auto status = FrameCodec::Decode(states, i);
+        if (!IsValidCode(status)) {
+          DropFailedStream();
+          return NormalizeTransport({Code::kProtocolError, "invalid sparse read status", true, false});
+        }
+        if (status) continue;
+        const auto& r = sparse[i];
+        std::copy_n(r.buffers, r.count, targets.data() + n);
+        n += r.count;
+        expected_bytes += r.length;
+      }
+      if (expected_bytes != bytes) {
+        DropFailedStream();
+        return NormalizeTransport({Code::kProtocolError, "inconsistent sparse read size", true, false});
+      }
+      auto result = scatter({targets.data(), n});
+      if (result.ok())
+        for (size_t i = 0; i < sparse.size(); ++i)
+          sparse[i].status = static_cast<kytestore_status_t>(FrameCodec::Decode(states, i));
+      return result;
     }
+    if (!code && op == Operation::Read && !destination.empty()) return scatter(destination);
     if (!code && op == Operation::Read && direct) {
       if (!PhotonWireIO::Receive(socket, direct, bytes, deadline, &crc, nullptr,
                                  trace ? trace->Time(KYTESTORE_CLIENT_RESPONSE_CRC) : nullptr)) {
@@ -651,6 +690,18 @@ Result ChunkServerClient::OpenReplica(uint64_t id, ReplicaDescriptor& descriptor
     return {Code::kProtocolError, "invalid source replica descriptor"};
   }
   return {};
+}
+Result ChunkServerClient::MultiReadChunk(uint64_t id, uint64_t uid, std::span<kytestore_chunk_read_range_t> ranges,
+                                         ClientGroupTrace* trace) {
+  size_t bytes;
+  auto result = MultiReadFrame::Validate(uid, ranges, bytes);
+  if (!result.ok()) return result;
+  MultiReadFrame::Request body;
+  MultiReadFrame::Encode(body, ranges);
+  const std::string_view input(reinterpret_cast<const char*>(body.data()), MultiReadFrame::RequestBytes(ranges.size()));
+  std::string unused;
+  return impl_->Call(Operation::MultiReadChunk, id, ranges.size(), bytes, {&input, 1}, unused, nullptr, trace, false,
+                     nullptr, nullptr, {}, 0, uid, nullptr, std::nullopt, 0, ranges);
 }
 Result ChunkServerClient::ReadIntoV(uint64_t id, uint64_t offset, std::span<const iovec> buffers,
                                     ClientGroupTrace* trace, uint64_t uid) {

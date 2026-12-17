@@ -1,6 +1,9 @@
 #include <cstring>
 
 #include "blob_io.h"
+#ifdef KYTE_BLOB_DATA_CLIENT
+#include "protocol/multi_read_chunk.h"
+#endif
 
 namespace kytestore::blob {
 #ifdef KYTE_BLOB_DATA_CLIENT
@@ -111,6 +114,7 @@ class BlobIo::MultiReadPass {
     size_t count;                      // Number of adjacent fragments in this unit RPC.
     size_t bytes;                      // Unique source bytes received directly into caller buffers.
     bool overlaps;                     // At least two destinations request some of the same source bytes.
+    size_t batch = 1;                  // Number of contiguous runs sharing this wire frame, set only on its first job.
     kytestore_blob_status_t result{};  // Verified completion or a failure to narrow before publishing results.
     bool tried = false;                // A direct source was eligible for this exact interval.
     bool cooling = false;              // An existing health entry suppressed the direct RPC.
@@ -244,45 +248,111 @@ class BlobIo::MultiReadPass {
     }
   }
 
-  void Direct(Rpc& rpc) {
+  // Emit one destination for each previously uncovered source suffix. The same construction serves
+  // a consecutive read and each run of a sparse read. Repeated bytes are copied only after verification.
+  size_t Destinations(const Rpc& rpc, iovec* buffers) const {
+    const auto parts = parts_.subspan(rpc.first, rpc.count);
+    size_t vectors = 0;
+    if (!rpc.overlaps) {
+      for (const auto& part : parts) buffers[vectors++] = {Destination(part), part.length};
+      return vectors;
+    }
+    size_t received = 0;
+    for (const auto& part : parts) {
+      const auto shared = std::min<size_t>(part.length, received - (part.offset - parts.front().offset));
+      if (shared < part.length) {
+        buffers[vectors++] = {Destination(part) + shared, part.length - shared};
+        received += part.length - shared;
+      }
+    }
+    return vectors;
+  }
+
+  void Complete(Rpc& rpc, kytestore_blob_status_t status, bool expired) {
+    rpc.result = status;
+    if (!status.code && expired) rpc.result = {KYTESTORE_DEADLINE_EXCEEDED, 0};
+    if (!rpc.result.code) {
+      const auto parts = parts_.subspan(rpc.first, rpc.count);
+      if (rpc.overlaps) ScatterVerified(parts);
+      io_.runtime_->metrics.Served(BlobMetrics::Direct);
+      for (auto& p : parts) p.verified = true;
+    }
+    rpc.finished = true;
+  }
+
+  uint64_t EligibleSlots(const Rpc& rpc) const {
     const auto& first = parts_[rpc.first];
     const auto& group = groups_[first.group];
     auto route = group.slice;
     route.offset = first.offset;
     route.length = rpc.bytes;
-    if (!(attempt_.Eligible(route, group.slots, ec_) & ReadSources::Bit(first.slot))) {
-      rpc.result = {KYTESTORE_UNAVAILABLE, 0};
-    } else {
-      std::array<iovec, BlobReadPlanner::kMaxSegments> buffers;
-      const auto parts = parts_.subspan(rpc.first, rpc.count);
-      size_t vectors = 0;
-      if (rpc.overlaps) {
-        size_t received = 0;
-        for (const auto& part : parts) {
-          const size_t shared = std::min<size_t>(part.length, received - (part.offset - first.offset));
-          if (shared < part.length) {
-            buffers[vectors++] = {Destination(part) + shared, part.length - shared};
-            received += part.length - shared;
-          }
-        }
-      } else {
-        for (const auto& part : parts) buffers[vectors++] = {Destination(part), part.length};
-      }
-      const auto deadline = BlobDeadline::Current();
-      BlobDeadline direct(deadline.Capped(deadline.Remaining() / 2));
-      rpc.tried = true;
-      const auto status = io_.disks_.Read(io_.id_, route.Source(first.slot), first.offset, {buffers.data(), vectors},
-                                          rpc.bytes, false, rpc.cooling, attempt_.slots.get(), rpc.count > 1,
-                                          io_.CacheRevision(route, first.offset, rpc.bytes));
-      rpc.result = {status.code, status.cause_code};
-      if (status.ok() && rpc.overlaps && !deadline.Expired()) ScatterVerified(parts);
-      if (status.ok() && deadline.Expired()) rpc.result = {KYTESTORE_DEADLINE_EXCEEDED, 0};
-      if (!rpc.result.code) {
-        io_.runtime_->metrics.Served(BlobMetrics::Direct);
-        for (size_t i = 0; i < rpc.count; ++i) parts_[rpc.first + i].verified = true;
-      }
+    return attempt_.Eligible(route, group.slots, ec_);
+  }
+
+  void Direct(Rpc& rpc) {
+    if (!(EligibleSlots(rpc) & ReadSources::Bit(parts_[rpc.first].slot))) {
+      Complete(rpc, {KYTESTORE_UNAVAILABLE, 0}, false);
+      return;
     }
-    rpc.finished = true;
+    const auto& first = parts_[rpc.first];
+    const auto& route = groups_[first.group].slice;
+    std::array<iovec, BlobReadPlanner::kMaxSegments> buffers;
+    const auto vectors = Destinations(rpc, buffers.data());
+    const auto deadline = BlobDeadline::Current();
+    BlobDeadline direct(deadline.Capped(deadline.Remaining() / 2));
+    rpc.tried = true;
+    const auto status = io_.disks_.Read(io_.id_, route.Source(first.slot), first.offset, {buffers.data(), vectors},
+                                        rpc.bytes, false, rpc.cooling, attempt_.slots.get(), rpc.count > 1,
+                                        io_.CacheRevision(route, first.offset, rpc.bytes));
+    Complete(rpc, {status.code, status.cause_code}, deadline.Expired());
+  }
+
+  bool Sparse(std::span<Rpc> runs) {
+    std::array<kytestore_chunk_read_range_t, wire::MultiReadFrame::kMaxRanges> ranges;
+    std::array<iovec, wire::MultiReadFrame::kMaxRanges> buffers;
+    const auto& first = parts_[runs.front().first];
+    const auto& slice = groups_[first.group].slice;
+    const auto primary = first.slot;
+    uint64_t candidates = UINT64_MAX;
+    size_t used = 0;
+    for (size_t i = 0; i < runs.size(); ++i) {
+      auto& rpc = runs[i];
+      candidates &= EligibleSlots(rpc);
+      if (!(candidates & ReadSources::Bit(primary))) return false;
+      const auto n = Destinations(rpc, buffers.data() + used);
+      ranges[i] = {parts_[rpc.first].offset, rpc.bytes, buffers.data() + used, n, KYTESTORE_INTERNAL};
+      used += n;
+    }
+    const auto deadline = BlobDeadline::Current();
+    BlobDeadline direct(deadline.Capped(deadline.Remaining() / 2));
+    auto slot = primary;
+    Status status;
+    bool skipped = false;
+    for (;;) {
+      status = io_.disks_.MultiReadChunk(io_.id_, slice.Source(slot), {ranges.data(), runs.size()}, skipped,
+                                         attempt_.slots.get());
+      // A cooling disk did not receive this RPC. Keep the batch together if another replica can
+      // serve every run. Never switch EC columns or hide range-specific failures behind a batch retry.
+      if (!skipped || type_ != ReplicaType::Replica || !ReadSources::Stalled(status.code)) break;
+      candidates &= ~ReadSources::Bit(slot);
+      if (!candidates) return false;
+      slot = io_.disks_.Prefer(slice, candidates);
+    }
+    // A frame fault identifies no damaged storage interval. Re-read each run using its original deadline
+    // and health checks. A valid frame with failed items retries only those items after all workers join.
+    if (skipped || status.code == KYTESTORE_OUT_OF_MEMORY || status.code == KYTESTORE_REQUEST_TOO_LARGE ||
+        status.code == KYTESTORE_UNSUPPORTED || ReadSources::IntegrityError(status.code))
+      return false;
+    const bool expired = deadline.Expired();
+    for (size_t i = 0; i < runs.size(); ++i) {
+      auto& rpc = runs[i];
+      // Attribute any failed runs to the actual source when retrying after the worker barrier.
+      if (slot != primary)
+        for (auto& part : parts_.subspan(rpc.first, rpc.count)) part.slot = slot;
+      rpc.tried = true;
+      Complete(rpc, {status.ok() ? ranges[i].status : status.code, status.cause_code}, expired);
+    }
+    return true;
   }
 
   void Retry(const Rpc& rpc) {
@@ -346,16 +416,31 @@ class BlobIo::MultiReadPass {
     std::array<size_t, kFragments + 1> lane_starts;
     std::array<bool, BlobExecutor::kGroupsPerRead> shared{};
     for (size_t g = 0; g < group_count_; ++g) shared[g] = groups_[g].scan->Count() > 1;
+    size_t head = 0, segments = 0, payload = 0;
     for (size_t i = 0; i < parts.size();) {
       const bool competing = shared[parts[i].group];
-      if (!i || parts[i].group != parts[i - 1].group || !competing) lane_starts[lanes++] = jobs;
       const size_t packet = ec_.data_units ? ec_.stripe_size_bytes / ec_.data_units : 0;
       const size_t target = competing ? parts[i].length : std::max(packet, policy_.unit_bytes);
       size_t bytes = 0;
       bool overlaps = false;
       const auto count = BlobReadPlanner::Contiguous(parts.subspan(i), target, bytes, overlaps);
+      // First preserve contiguous and overlapping unions. Pack only separated runs with the same
+      // placement, slot and proof. No envelope read spans a gap, a group boundary or the UAW cut.
+      const bool join = jobs && io_.disks_.CanMultiReadChunk() &&
+                        BlobReadPlanner::CanGather(parts[jobs_[jobs - 1].first], jobs_[jobs - 1].bytes, parts[i],
+                                                   segments + count, payload + bytes, wire::MultiReadFrame::kMaxRanges,
+                                                   std::min(policy_.unit_bytes, wire::MultiReadFrame::kMaxBytes));
+      if (join)
+        ++jobs_[head].batch;
+      else {
+        if (!i || parts[i].group != parts[i - 1].group || !competing) lane_starts[lanes++] = jobs;
+        head = jobs;
+        segments = payload = 0;
+      }
       jobs_[jobs++] = {i, count, bytes, overlaps};
-      largest = std::max(largest, bytes);
+      segments += count;
+      payload += bytes;
+      largest = std::max(largest, payload);
       i += count;
     }
     lane_starts[lanes] = jobs;
@@ -368,9 +453,11 @@ class BlobIo::MultiReadPass {
     std::atomic<size_t> next{workers};
     const auto status = BlobExecutor::Parallel(io_.runtime_, workers, [&](size_t worker) -> Status {
       for (size_t lane = worker; lane < lanes; lane = next.fetch_add(1, std::memory_order_relaxed)) {
-        for (size_t j = lane_starts[lane]; j < lane_starts[lane + 1]; ++j) {
+        for (size_t j = lane_starts[lane]; j < lane_starts[lane + 1]; j += jobs_[j].batch) {
           if (BlobDeadline::Current().Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, {}};
-          Direct(jobs_[j]);
+          auto runs = jobs_.subspan(j, jobs_[j].batch);
+          if (runs.size() == 1 || !Sparse(runs))
+            for (auto& rpc : runs) Direct(rpc);
         }
       }
       return {};

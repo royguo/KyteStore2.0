@@ -147,6 +147,9 @@ class ChunkSdk {
     return Invoke(
         [&](auto* e) { return kytestore_chunk_read_unit(client_, id, uid, offset, buffer, length, &bytes_read, e); });
   }
+  Status MultiReadChunk(uint64_t id, uint64_t uid, kytestore_chunk_read_range_t* ranges, size_t count) {
+    return Invoke([&](auto* e) { return kytestore_chunk_multi_read(client_, id, uid, ranges, count, e); });
+  }
   Status ReadUnitIntoV(uint64_t id, uint64_t uid, uint64_t offset, const iovec* buffers, size_t count) {
     return Invoke([&](auto* e) { return kytestore_chunk_read_unitv(client_, id, uid, offset, buffers, count, e); });
   }

@@ -201,6 +201,12 @@ class ChunkFS {
   virtual Result AcquireBuffer(uint64_t offset, size_t length, ChunkBuffer& output, IoTrace* trace = nullptr);
   virtual Result ReadPages(ChunkObjectKey id, std::uint64_t index, std::span<Page> pages, IoTrace* trace = nullptr,
                            IoDeadline deadline = {});
+  // A batch can lend a subspan of a live request block. Preserve its base for DMA ownership checks.
+  virtual Result ReadPageSlice(ChunkObjectKey id, uint64_t index, std::span<Page> block, size_t skip, IoTrace* trace,
+                               IoDeadline deadline) {
+    if (skip >= block.size()) return {Code::kInvalidArgument, "empty page slice"};
+    return ReadPages(id, index, block.subspan(skip), trace, deadline);
+  }
   virtual Result WritePages(ChunkObjectKey id, std::uint64_t index, std::span<const Page> pages,
                             IoTrace* trace = nullptr, IoDeadline deadline = {});
 
@@ -286,8 +292,12 @@ class LocalChunkStore {
   // Exact read: past-EOF is an error; output is cleared on every error.
   Result Read(std::uint64_t id, std::uint64_t offset, std::size_t length, std::string& output, IoTrace* trace = nullptr,
               IoDeadline deadline = {});
+  struct ReadPagesLoan {
+    std::span<Page> block;  // Live batch allocation starting at its base. Must outlive output and network send.
+    size_t skip;            // First page assigned to this range. Other concurrent reads own disjoint slices.
+  };
   Result Read(uint64_t id, uint64_t offset, size_t length, ChunkBuffer& output, IoTrace* trace = nullptr,
-              IoDeadline deadline = {}, uint64_t uid = 0);
+              IoDeadline deadline = {}, uint64_t uid = 0, ReadPagesLoan loan = {});
   Result Stat(std::uint64_t id, ChunkState& state);
   Result MarkReadOnly(uint64_t id, uint64_t unique_id, uint64_t observed_eof);
   Result GetInfo(std::uint64_t id, ChunkInfo& info, uint64_t creation_tag = 0);
@@ -355,7 +365,7 @@ class LocalChunkStore {
     std::list<std::uint64_t>::iterator lru;  // Position in the cache eviction list.
   };
   Result ReadData(uint64_t id, uint64_t offset, size_t length, ChunkBuffer& output, IoTrace* trace, IoDeadline deadline,
-                  bool repair_source, uint64_t uid = 0);
+                  bool repair_source, uint64_t uid = 0, ReadPagesLoan loan = {});
   Result Load(std::uint64_t id, ChunkState& state, bool reading = false);
   bool ReadUnavailable(uint64_t id) const;
   Result ClassifyFailure(uint64_t id, const ChunkState& state, Result error, uint64_t page = UINT64_MAX);

@@ -355,9 +355,17 @@ Status BlobConnections::Read(BlobId blob, const ReadSlice::Unit& source, uint64_
         return ReadRemote(blob, source, at, buffers, bytes, last_resort, skipped, slots, localize_range_fault);
       });
 }
+Status BlobConnections::MultiReadChunk(BlobId blob, const Unit& source, std::span<kytestore_chunk_read_range_t> ranges,
+                                       bool& skipped, BlobRpcSlots* slots) {
+  // The envelope is only used to detect overlapping cooldowns. Never mark the holes as damaged.
+  const auto start = ranges.front().offset;
+  const auto end = ranges.back().offset + ranges.back().length;
+  return ReadRemote(blob, source, start, {}, end - start, false, skipped, slots, true, ranges);
+}
 Status BlobConnections::ReadRemote(BlobId blob, const ReadSlice::Unit& source, uint64_t offset,
                                    std::span<const iovec> output, size_t length, bool last_resort, bool& skipped,
-                                   BlobRpcSlots* slots, bool localize_range_fault) {
+                                   BlobRpcSlots* slots, bool localize_range_fault,
+                                   std::span<kytestore_chunk_read_range_t> sparse) {
   skipped = false;
   if (!source.uid) return {KYTESTORE_CONFLICT, "unbound Blob read source"};
   BlobRpcSlots::Permit permit(slots);
@@ -372,6 +380,17 @@ Status BlobConnections::ReadRemote(BlobId blob, const ReadSlice::Unit& source, u
     }
   }
   auto probe = health_.Begin(source, offset, length, last_resort);
+  if (!sparse.empty() && (probe.skip || probe.id)) {
+    // An active disk cooldown covers every run. A suspect interval in a gap or an expired probe
+    // still needs the ordinary per-range checks. Release any probe before planning those reads.
+    health_.Finish(probe, source, offset, length, KYTESTORE_BUSY);
+    skipped = true;
+    if (kyte::protocol::ReadSources::Stalled(probe.skip)) {
+      metrics_.CooldownSkip();
+      return {probe.skip, {}};
+    }
+    return {KYTESTORE_BUSY, {}};
+  }
   if (probe.skip) {
     skipped = true;
     metrics_.CooldownSkip();
@@ -387,7 +406,19 @@ Status BlobConnections::ReadRemote(BlobId blob, const ReadSlice::Unit& source, u
     if (status.code == KYTESTORE_NOT_FOUND || kyte::protocol::ReadSources::IntegrityError(status.code)) {
       status = {KYTESTORE_UNAVAILABLE, std::move(status.message)};
     } else if (status.ok()) {
-      if (output.size() == 1) {
+      if (!sparse.empty()) {
+        status = disk->MultiReadChunk(source.id, source.uid, sparse.data(), sparse.size());
+        if (status.ok()) {
+          for (const auto& item : sparse) {
+            using Sources = kyte::protocol::ReadSources;
+            if (!item.status) continue;
+            if (item.count > 1 && Sources::Scope(item.status) == Sources::FaultScope::Range) continue;
+            if (health_.Finish({}, source, item.offset, item.length, item.status) &&
+                item.status == KYTESTORE_READ_PAST_END)
+              RequestCheck(blob, source, item.offset + item.length);
+          }
+        }
+      } else if (output.size() == 1) {
         uint64_t got = 0;
         status = disk->ReadUnitInto(source.id, source.uid, offset, output.front().iov_base, length, got);
         if (status.ok() && got != length) status = {KYTESTORE_READ_PAST_END, "short unit read inside adopted range"};

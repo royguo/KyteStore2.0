@@ -81,7 +81,8 @@ enum class Operation : uint64_t {
   ScheduleInstall = 13,
   Quarantine = 14,
   Seal = 15,
-  BindTarget = 16
+  BindTarget = 16,
+  MultiReadChunk = 17,  // UID-bound sparse read. Offset holds the range count and Length the sum of payload bytes.
 };
 // The fixed header contains ten big-endian 64-bit words. Several replies reuse request slots. Interpret each
 // word only after checking direction and operation. The CRC calculation first zeros the checksum word.
@@ -154,7 +155,9 @@ class FrameCodec {
   static constexpr bool RequiresInstance(Operation op) {
     return op == Operation::Delete || op == Operation::Trim || op == Operation::Sync;
   }
-  static constexpr uint64_t BodyBytes(Operation op, uint64_t length) {
+  static constexpr bool IsRead(Operation op) { return op == Operation::Read || op == Operation::MultiReadChunk; }
+  static constexpr uint64_t BodyBytes(Operation op, uint64_t length, uint64_t offset = 0) {
+    if (op == Operation::MultiReadChunk) return offset * 2 * sizeof(uint64_t);
     if (RequiresInstance(op)) return InstanceFields{}.size();
     return op == Operation::Append || op == Operation::Repair || op == Operation::Seal ? length : 0;
   }
@@ -220,7 +223,8 @@ class FrameCodec {
   static bool ValidOperation(uint64_t word) {
     const auto op = GetOperation(word);
     if (GetSource(word) > 1 || (word & 0x00ffffffffffff00ULL & ~(kGroupedAppend | kDirectCountMask)) ||
-        op < Operation::Create || op > Operation::Seal)
+        op < Operation::Create || (op > Operation::Seal && op != Operation::MultiReadChunk) ||
+        (op == Operation::MultiReadChunk && GetSource(word) != uint64_t(client::RequestOrigin::Sdk)))
       return false;
     if (DirectCount(word) &&
         (DirectCount(word) > kMaxDirectRanges || GetSource(word) != uint64_t(client::RequestOrigin::Sdk) ||

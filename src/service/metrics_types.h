@@ -59,6 +59,9 @@ struct RpcMetricsSnapshot {
       "invalid",    "create",    "append",        "read",         "sync",   "delete",       "trim",
       "info",       "inventory", "mark_readonly", "open_replica", "repair", "replica_info", "schedule_install",
       "quarantine", "seal",      "freeze"};
+  uint64_t multi_read_requests = 0;       // Valid MultiReadChunk frames included in aggregate read traffic.
+  uint64_t multi_read_ranges = 0;         // Physical intervals in those frames before storage execution.
+  uint64_t multi_read_failed_ranges = 0;  // Intervals returning non-OK storage statuses.
   static constexpr size_t kFreezeOperation = kOperations.size() - 1;
   static constexpr size_t kCodeCount = kytestore::client::kStatusCodeCount;
   std::array<OperationMetrics, kOperations.size()> operations{};                // Counters indexed by operation.

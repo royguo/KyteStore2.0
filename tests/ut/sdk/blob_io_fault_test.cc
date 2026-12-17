@@ -1,6 +1,7 @@
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <stdexcept>
 #include <thread>
@@ -109,6 +110,95 @@ static void ExplicitRejectionAndPartialSuccess() {
       assert(retry.code == failure.code && retry.cause_code == failure.cause_code);
       assert(r.offset == UINT64_MAX && !r.length && peers.AppendCalls(0) == 1 && peers.AppendCalls(1) == 1);
     }
+  }
+}
+
+static void SparseChunkRead() {
+  std::string data(32768, 'x');
+  for (size_t i = 0; i < data.size(); ++i) data[i] = char(i % 127);
+  {
+    BlobPeers peers(Fault::Healthy, data);
+    Sdk sdk;
+    auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+    std::array<char, 128> bytes{};
+    std::array<BlobReadRange, 128> ranges{};
+    for (size_t i = 0; i < ranges.size(); ++i) ranges[i] = {2 * (127 - i), &bytes[i], 1};
+    const auto maps = peers.ReadMapRequests();
+    assert(reader.MultiPRead(ranges.data(), ranges.size()).ok());
+    assert(peers.SparseReads() == 2 && peers.DiskReads() == 2 && peers.ReadMapRequests() == maps);
+    for (size_t i = 0; i < ranges.size(); ++i)
+      assert(!ranges[i].status.code && ranges[i].bytes_read == 1 && bytes[i] == data[ranges[i].offset]);
+    // Preserve overlap, duplicate, EOF, and empty range semantics while gathering the three distinct runs.
+    BlobReadRange mixed[] = {{500, bytes.data(), 8},
+                             {3, bytes.data() + 8, 6},
+                             {5, bytes.data() + 14, 6},
+                             {500, bytes.data() + 20, 8},
+                             {data.size() - 3, bytes.data() + 28, 6},
+                             {81, nullptr, 0}};
+    Callback done;
+    assert(reader.MultiPReadAsync(mixed, std::size(mixed), done).ok() && done.Wait().ok() && done.calls == 1);
+    assert(peers.SparseReads() == 3 && peers.DiskReads() == 3 && !mixed[5].bytes_read);
+    for (size_t i = 0; i < 5; ++i) {
+      auto& r = mixed[i];
+      assert(!r.status.code && r.bytes_read == (i == 4 ? 3 : r.length));
+      assert(std::string_view(static_cast<char*>(r.buffer), r.bytes_read) == data.substr(r.offset, r.length));
+    }
+    assert(reader.Close().ok());
+  }
+  for (auto alternate : {KYTESTORE_OK, KYTESTORE_CRC_FAILED}) {
+    BlobPeers peers(Fault::Healthy, data);
+    peers.SetReplicaReplies(4096, KYTESTORE_CRC_FAILED, alternate);
+    Sdk sdk;
+    auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+    char bytes[3] = {'#', '#', '#'};
+    BlobReadRange ranges[] = {{8192, bytes, 1}, {4096, bytes + 1, 1}, {0, bytes + 2, 1}};
+    auto status = reader.MultiPRead(ranges, 3);
+    assert(status.code == alternate && ranges[1].status.code == alternate);
+    assert(!ranges[0].status.code && !ranges[2].status.code && ranges[0].bytes_read == 1 && ranges[2].bytes_read == 1);
+    assert(bytes[0] == data[8192] && bytes[2] == data[0]);
+    if (alternate == KYTESTORE_OK) {
+      assert(bytes[1] == data[4096] && ranges[1].bytes_read == 1);
+      assert(peers.SparseReads() == 1 && peers.DiskReads() == 2 && peers.ReadSlots() == 3);
+    } else
+      assert(!ranges[1].bytes_read);
+    assert(reader.Close().ok());
+  }
+  {
+    // A disk timeout affects the entire source. Once it is cooling, the next batch should reach
+    // the healthy replica as a single sparse RPC, without issuing a retry per interval.
+    BlobPeers peers(Fault::Healthy, data);
+    peers.SetReplicaReplies(4096, KYTESTORE_IO_TIMEOUT, KYTESTORE_OK);
+    Sdk sdk;
+    auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+    char bytes[3]{};
+    BlobReadRange ranges[] = {{8192, bytes, 1}, {4096, bytes + 1, 1}, {0, bytes + 2, 1}};
+    assert(reader.MultiPRead(ranges, 3).ok());
+    assert(peers.SparseReads() == 1 && peers.DiskReads() == 2);
+    const auto maps = peers.ReadMapRequests();
+    std::memset(bytes, 0, sizeof(bytes));
+    assert(reader.MultiPRead(ranges, 3).ok());
+    assert(peers.SparseReads() == 2 && peers.DiskReads() == 3 && peers.ReadMapRequests() == maps);
+    for (size_t i = 0; i < 3; ++i)
+      assert(ranges[i].bytes_read == 1 && !ranges[i].status.code && bytes[i] == data[ranges[i].offset]);
+    assert(reader.Close().ok());
+  }
+  for (auto fault : {Fault::SparseFrameCrc, Fault::SparseBadStatus, Fault::SparseBadSize}) {
+    BlobPeers peers(fault, data);
+    Sdk sdk;
+    auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+    char bytes[2]{};
+    BlobReadRange ranges[] = {{1, bytes, 1}, {99, bytes + 1, 1}};
+    auto result = reader.MultiPRead(ranges, 2);
+    assert(peers.SparseReads() == 1);
+    if (fault == Fault::SparseFrameCrc) {
+      assert(result.ok() && peers.DiskReads() == 3);
+    } else {
+      assert(result.code == KYTESTORE_PROTOCOL_ERROR && !ranges[0].bytes_read && !ranges[1].bytes_read);
+      peers.Recover();
+      assert(reader.MultiPRead(ranges, 2).ok());
+    }
+    assert(bytes[0] == data[1] && bytes[1] == data[99]);
+    assert(reader.Close().ok());
   }
 }
 
@@ -692,6 +782,7 @@ int Entry(int, char**) {
   PrefixUnlinkRace();
   LostReceiptCancelsQueuedAppends();
   ExplicitRejectionAndPartialSuccess();
+  SparseChunkRead();
   ScatterReadAcrossMapRefresh();
   ErasureReadAtAndBelowQuorum();
   AlignedErasureAppendReceipts();

@@ -25,6 +25,9 @@ enum class Fault {
   NamePage,
   SyncReply,
   CloseReply,
+  SparseFrameCrc,
+  SparseBadSize,
+  SparseBadStatus,
   MultiReadCrc,
   MultiReadNewMap,
   LateWriteReceipt,
@@ -71,6 +74,7 @@ class BlobPeers {
   unsigned CreateCalls() const { return creates_.load(); }
   BlobPeers(Fault, std::string data, Acknowledge acknowledge = {}, std::optional<CodedImage> image = {},
             std::optional<PrivateGroups> groups = {}, uint16_t namespace_id = KYTESTORE_DEFAULT_NAMESPACE_ID);
+  unsigned SparseReads() const { return sparse_reads_.load(); }
   unsigned DiskReads() const { return disk_reads_.load(); }
   uint64_t ReadSlots() const { return read_slots_.load(); }
   // Configure before opening the reader. Bind the pair to the SDK's actual affinity order, including retries.
@@ -137,6 +141,7 @@ class BlobPeers {
   const std::string data_;
   std::atomic<bool> enabled_{true}, operation_changed_{false};
   std::atomic<unsigned> hits_{0};
+  std::atomic<unsigned> sparse_reads_{0};  // Valid MultiReadChunk requests observed across all replica peers.
   std::atomic<unsigned> map_reads_{0}, disk_reads_{0};
   std::atomic<bool> reject_stat_{false};
   std::atomic<unsigned> disk_probes_{0}, check_hints_{0};

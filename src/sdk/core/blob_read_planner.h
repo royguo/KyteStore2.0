@@ -71,6 +71,12 @@ class BlobReadPlanner {
     bool tail;              // True for the UAW region beyond the formal parity prefix.
     bool verified = false;  // This fragment completed a verified direct or reconstructed read.
   };
+  static bool CanGather(const Fragment& previous, size_t bytes, const Fragment& next, size_t segments, size_t payload,
+                        size_t max_segments, size_t max_bytes) noexcept {
+    return previous.group == next.group && previous.slot == next.slot && previous.tail == next.tail &&
+           next.offset > previous.offset && next.offset - previous.offset > bytes && segments <= max_segments &&
+           payload <= max_bytes;
+  }
   static void Order(std::span<Fragment> parts) {
     auto key = [](const Fragment& p) { return std::tie(p.group, p.tail, p.slot, p.offset, p.range, p.output); };
     std::sort(parts.begin(), parts.end(), [&](const Fragment& a, const Fragment& b) { return key(a) < key(b); });

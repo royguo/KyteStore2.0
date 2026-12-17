@@ -251,12 +251,26 @@ lengths, including duplicates. Excess returns `RequestTooLarge`, an overflowing 
 and invalid destinations return `InvalidArgument`. Rejection leaves the descriptors untouched. An admitted
 asynchronous call receives one callback after all work borrowing the caller's buffers has joined.
 
-The planner binds all ranges to one handle view. It groups exact adjacent physical intervals on the same Chunk
-incarnation and side of a UAW proof boundary. A CS reply scatters directly into their destinations. With eight
-64 KiB data packets per stripe, an uncontended scan of two 64 KiB ranges at offsets 0 and 512 KiB uses one 128 KiB RPC.
-Two 4 KiB reads at those offsets leave a physical gap and use two 4 KiB RPCs. Replica fallback, formal EC decoding
-and UAW tail verification share the request deadline and physical RPC budget. When a combined response fails its
-CRC, the SDK verifies the affected fragments independently. A failure in one range leaves successful neighbors usable.
+The planner binds all ranges to one handle view. It first merges adjacent or overlapping source bytes. Separate
+runs on the same Chunk incarnation, replica slot and side of a UAW proof boundary can share one internal
+`MultiReadChunk` RPC. With eight 64 KiB data packets per stripe, two 64 KiB ranges at offsets 0 and 512 KiB can
+use one contiguous 128 KiB read. Two 4 KiB reads at those offsets can share one sparse request and return only
+8 KiB of file data. The disk still reads and validates the pages touched by each run. Cached reads and source
+health probes retain their individual checks.
+
+Each sparse frame carries at most 64 runs and 1 MiB of payload. The SDK also limits the destination vectors to
+64 and applies its smaller read unit budget. The CS checks every descriptor before issuing IO, reads up to four
+runs concurrently on the owning Photon scheduler and holds the pages through transmission. Short SPDK reads share
+DMA blocks. The frame CRC covers the per-run status table and all successful payloads. The SDK retries failed
+runs independently after a valid reply. A damaged reply requires rechecking the whole frame through individual
+reads. If the preferred disk is cooling, a replica eligible for every run can receive the entire batch.
+EC columns keep their original placement. Replica fallback, EC decoding and UAW tail verification share
+the original deadline and physical RPC budget.
+
+The CS counts a batch as one `read` and reports `kytestore_chunkserver_multi_read_requests_total`,
+`kytestore_chunkserver_multi_read_ranges_total` and `kytestore_chunkserver_multi_read_failed_ranges_total`
+for batches with per-run results. Upgrade ChunkServers before enabling the new SDK on a cluster.
+[Frame format](../../src/protocol/multi_read_chunk.h) · [ChunkServer execution](../../src/transport/photon_multi_read.h)
 
 Each batch can refresh its read map once. If a source change leads the reader to adopt a replacement view, it
 reevaluates all ranges on that view before completing. If EOF discovery fails, ranges already covered by the cached

@@ -1528,8 +1528,8 @@ Result LocalChunkStore::Read(uint64_t id, uint64_t offset, size_t length, std::s
   return {Code::kInternal, {}};
 }
 Result LocalChunkStore::Read(uint64_t id, uint64_t offset, size_t length, ChunkBuffer& output, IoTrace* trace,
-                             IoDeadline deadline, uint64_t uid) {
-  return ReadData(id, offset, length, output, trace, deadline, false, uid);
+                             IoDeadline deadline, uint64_t uid, ReadPagesLoan loan) {
+  return ReadData(id, offset, length, output, trace, deadline, false, uid, loan);
 }
 LocalChunkStore::ReadPin::ReadPin(LocalChunkStore& owner, ChunkObjectKey object)
     : store(owner), key(object), readers(store.active_reads_[key]) {
@@ -1543,7 +1543,7 @@ LocalChunkStore::ReadPin::~ReadPin() {
   }
 }
 Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, ChunkBuffer& output, IoTrace* trace,
-                                 IoDeadline deadline, bool repair_source, uint64_t uid) try {
+                                 IoDeadline deadline, bool repair_source, uint64_t uid, ReadPagesLoan loan) try {
   IoStageScope chunk_timing(trace, IoStage::Chunk);
   output.Reset();
   if (deadline.Expired()) return IoDeadline::Rejected();
@@ -1601,8 +1601,20 @@ Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, Ch
   }
   ChunkBuffer data;
   const size_t owned_bytes = tail_snapshot.cached ? (offset < tail_begin ? tail_begin - offset : 0) : length;
-  result = PrepareBuffer(offset, owned_bytes, data, trace);
-  if (!result.ok()) return result;
+  if (loan.block.empty()) {
+    result = PrepareBuffer(offset, owned_bytes, data, trace);
+    if (!result.ok()) return result;
+  } else {
+    // Borrow only complete pages. A cached tail has its own pin and must not consume a second block.
+    data.offset = offset;
+    data.length = owned_bytes;
+    data.page_count = ChunkBuffer::Pages(offset, owned_bytes);
+    if (loan.skip > loan.block.size() || data.page_count > loan.block.size() - loan.skip)
+      return {Code::kInvalidArgument, "short read page loan"};
+    data.block_pages = data.page_count;
+    if (data.page_count)
+      data.blocks.emplace_back(loan.block.data() + loan.skip, data.page_count, nullptr, [](void*, Page*) noexcept {});
+  }
   if (tail_snapshot.cached) {
     const Page* page = &tail_snapshot.cached->data;
     data.read_tail = std::shared_ptr<const Page>(std::move(tail_snapshot.cached), page);
@@ -1630,7 +1642,11 @@ Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, Ch
       result = bandwidth_.Acquire(RepairTraffic::Serve, count * kPageBytes, deadline);
       if (!result.ok()) return result;
     }
-    result = fs_.ReadPages(state.Object(id), index, {&data.MutableAt(i), count}, trace, deadline);
+    if (loan.block.empty())
+      result = fs_.ReadPages(state.Object(id), index, {&data.MutableAt(i), count}, trace, deadline);
+    else
+      result = fs_.ReadPageSlice(state.Object(id), index, loan.block.first(loan.skip + i + count), loan.skip + i, trace,
+                                 deadline);
     if (lifecycle_failed_) return {Code::kJournalUnavailable, "lifecycle journal unavailable; server fenced"};
     if (ReadUnavailable(id)) return {Code::kChunkBroken, "chunk unavailable during read IO"};
     if (!result.ok())

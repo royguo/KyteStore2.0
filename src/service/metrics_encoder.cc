@@ -15,6 +15,9 @@
 
 namespace kyte::v2::local {
 void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
+  emit("kytestore_chunkserver_multi_read_requests_total", "counter", s.rpc.multi_read_requests, {});
+  emit("kytestore_chunkserver_multi_read_ranges_total", "counter", s.rpc.multi_read_ranges, {});
+  emit("kytestore_chunkserver_multi_read_failed_ranges_total", "counter", s.rpc.multi_read_failed_ranges, {});
   for (size_t i = 0; i < s.rpc.operations.size(); ++i) {
     const auto& op = s.rpc.operations[i];
     const auto name = RpcMetricsSnapshot::kOperations[i];
