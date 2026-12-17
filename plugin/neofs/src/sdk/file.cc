@@ -248,9 +248,9 @@ Status Client::PReadStream(const FileHandle& h, uint64_t offset, uint32_t length
                            uint32_t buffer_bytes) const {
   auto s = impl_->Check(h, Impl::Use::Read);
   if (!s.ok()) return s;
-  return internal::ReadStream(offset, length, out, buffer_bytes, [&](uint64_t pos, uint32_t count, std::string& part) {
-    return impl_->ReadAt(h.state_->file->key, pos, count, part);
-  });
+  const auto key = h.state_->file->key;
+  if (length <= std::min(buffer_bytes, kMaxRangeBytes) && buffer_bytes) return impl_->ReadAt(key, offset, length, out);
+  return impl_->ops.ReadStream(key, offset, length, out, buffer_bytes);
 }
 std::future<ReadResult> Client::PReadAsync(std::string_view path, uint64_t offset, uint32_t length) const {
   internal::Leaf leaf;
@@ -328,19 +328,13 @@ Status Client::ReadFully(const FileHandle& h, uint64_t offset, size_t length, st
   if (offset > INT64_MAX || length > INT64_MAX - offset) return Error(KYTESTORE_INVALID_ARGUMENT);
   std::string result;
   if (length > result.max_size()) return Error(KYTESTORE_REQUEST_TOO_LARGE);
-  // A single range can move directly into the caller's string. Never
-  // reserve an untrusted multi-range length before observing the file.
-  do {
-    const auto n = std::min<size_t>(length - result.size(), kMaxRangeBytes);
-    std::string part;
-    auto s = PRead(h, offset + result.size(), n, part);
-    if (!s.ok()) return s;
-    if (part.size() != n) return Error(KYTESTORE_READ_PAST_END);
-    if (result.empty())
-      result = std::move(part);
-    else
-      result += part;
-  } while (result.size() < length);
+  auto s = impl_->Check(h, Impl::Use::Read);
+  if (!s.ok()) return s;
+  const auto key = h.state_->file->key;
+  s = length <= kMaxRangeBytes ? impl_->ReadAt(key, offset, length, result)
+                               : impl_->ops.ReadStream(key, offset, length, result, kMaxRangeBytes);
+  if (!s.ok()) return s;
+  if (result.size() != length) return Error(KYTESTORE_READ_PAST_END);
   out.swap(result);
   return {};
 }

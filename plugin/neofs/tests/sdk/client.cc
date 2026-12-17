@@ -1,6 +1,7 @@
 #include "../check.h"
 #include "sdk/io/exact_ranges.h"
 #include "sdk/io/lookup.h"
+#include "sdk/io/stream.h"
 #include "sdk/lease/open_file.h"
 #include "sdk/path/glob.h"
 #include "sdk/path/path.h"
@@ -20,23 +21,78 @@ static_assert(!std::is_constructible_v<DirectoryHandle, Inode>);
 static void StreamFragments() {
   std::string out = "unchanged";
   unsigned calls = 0;
+  auto tiny = [&](uint64_t offset, uint32_t n, uint32_t limit, auto read) {
+    return sdk::internal::ReadStream({}, offset, n, out, limit, 4, read,
+                                     [](const Request&, size_t, Reply&) { return Error(KYTESTORE_INTERNAL); });
+  };
   auto failed = [&](uint64_t pos, uint32_t count, std::string& part) {
     CHECK(pos == 100 + calls * 5 && count == 5);
     part.assign(count, 'x');
     return ++calls == 2 ? Error(KYTESTORE_IO_ERROR) : Status{};
   };
-  CHECK(sdk::internal::ReadStream(100, 15, out, 0, failed).code == KYTESTORE_INVALID_ARGUMENT);
-  CHECK(sdk::internal::ReadStream(UINT64_MAX, 15, out, 5, failed).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(tiny(100, 15, 0, failed).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(tiny(UINT64_MAX, 15, 5, failed).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(!calls);
-  CHECK(sdk::internal::ReadStream(100, 15, out, 5, failed).code == KYTESTORE_IO_ERROR);
+  CHECK(tiny(100, 15, 5, failed).code == KYTESTORE_IO_ERROR);
   CHECK(calls == 2 && out == "unchanged");
-  OK(sdk::internal::ReadStream(0, UINT32_MAX, out, 4, [](uint64_t offset, uint32_t n, std::string& part) {
+  OK(tiny(0, UINT32_MAX, 4, [](uint64_t offset, uint32_t n, std::string& part) {
     CHECK(n == 4 && offset <= 4);
     part = offset ? "y" : "abcd";
     return Status{};
   }));
   CHECK(out == "abcdy");
 }
+static void StreamWindows() {
+  constexpr OpenToken handle{65536, 7};
+  constexpr uint64_t start = 789;
+  constexpr uint32_t window = kRangeReplyBytes;
+  std::string out;
+  size_t points, groups, end;
+  auto read = [&](size_t n, auto inject) {
+    out = "untouched";
+    points = groups = 0;
+    return sdk::internal::ReadStream(
+        handle, start, n, out, kMaxRangeBytes, 256,
+        [&](uint64_t pos, uint32_t bytes, std::string& part) {
+          CHECK(pos == start + points * kMaxRangeBytes && bytes <= kMaxRangeBytes);
+          ++points;
+          part.assign(bytes, 'p');
+          return Status{};
+        },
+        [&](const Request& req, size_t bytes, Reply& reply) {
+          CHECK(req.handle_ranges && req.direct && req.op == Op::ReadRanges && req.batch.size() <= 4);
+          CHECK(bytes == std::min<size_t>(n - groups * window, window));
+          uint64_t next = start + groups++ * window;
+          for (const auto& item : req.batch) {
+            uint64_t pos = 0;
+            uint32_t size = 0;
+            CHECK(item.name == EncodeHandle(handle) && DecodeRangeSpec(item.data, pos, size) && pos == next);
+            CHECK(size && size <= kMaxRangeBytes);
+            next += size;
+            auto count = pos < end ? std::min<uint64_t>(size, end - pos) : 0;
+            reply.results.push_back({{}, {"", handle.inode, false, end}, std::string(count, 'x')});
+          }
+          return inject(reply);
+        });
+  };
+  end = start + window + 17;
+  OK(read(3 * window, [](Reply&) { return Status{}; }));
+  CHECK(groups == 2 && !points && out == std::string(window + 17, 'x'));
+  auto s = read(3 * window, [&](Reply& reply) {
+    if (groups == 2) reply.results.back().entry.size++;
+    return Status{};
+  });
+  CHECK(s.code == KYTESTORE_PROTOCOL_ERROR && out == "untouched" && !points);
+  s = read(2 * window, [&](Reply&) { return groups == 2 ? Error(KYTESTORE_CRC_FAILED) : Status{}; });
+  CHECK(s.code == KYTESTORE_CRC_FAILED && out == "untouched" && !points);
+  OK(read(window, [](Reply&) { return Error(KYTESTORE_UNSUPPORTED); }));
+  CHECK(groups == 1 && points == 4 && out == std::string(window, 'p'));
+  OK(read(window, [](Reply&) { return std::optional<Status>{}; }));
+  CHECK(groups == 1 && points == 4 && out == std::string(window, 'p'));
+  CHECK(read(window, [](Reply&) { return Error(KYTESTORE_BUSY); }).code == KYTESTORE_BUSY);
+  CHECK(!points && groups == 1 && out == "untouched");
+}
+
 static void LogicalBlocks() {
   const auto n = kDefaultBlockSize;
   FileInfo file{"name", 65536, false, 2 * n + 3};
@@ -353,6 +409,7 @@ static void ReadRedirects() {
 
 int main() {
   neofs::test::StreamFragments();
+  neofs::test::StreamWindows();
   neofs::test::LogicalBlocks();
   neofs::test::ExactRanges();
   neofs::test::Globs();

@@ -1,5 +1,6 @@
 #include "sdk/rpc/read_rpc.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -55,6 +56,25 @@ Status ReadWindow::Run(std::span<const Plan::Part> parts, const Build& build, co
   };
   try {
     for (size_t i = 0; i < width; ++i) submit(slots[i]);
+    // On a fully mapped window Start completed inline. Finishing one
+    // slot at a time here would serialize the actual Blob reads. Reuse
+    // idle SDK workers within the credits already acquired. Keep Apply
+    // and error selection on the caller in the original plan order.
+    if (width > 1 && width == parts.size() &&
+        std::all_of(slots.get(), slots.get() + width, [](const Slot& slot) { return slot.rpc.ticket.hit; })) {
+      while (outstanding) take();
+      std::vector<Reply> replies(width);
+      helpers_.Run(width, width, [&](size_t i) {
+        auto& rpc = slots[i].rpc;
+        rpc.status = transport_->Finish(rpc, replies[i]);
+      });
+      for (size_t i = 0; i < width; ++i) {
+        auto& rpc = slots[i].rpc;
+        auto status = apply(parts[i], rpc.request, std::move(rpc.status), replies[i]);
+        if (result.ok()) result = std::move(status);
+      }
+      return result;
+    }
     while (outstanding) {
       auto& slot = *take();
       auto& rpc = slot.rpc;

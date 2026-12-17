@@ -1,5 +1,7 @@
 #include "sdk/io/extent_cache.h"
 
+#include <optional>
+
 #include "codec.h"
 #include "format/records.h"
 
@@ -100,23 +102,35 @@ bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewa
     uint64_t offset;
     uint32_t length;
     if (!Identify(r, i, key, offset, length)) return false;
-    const Run* run = nullptr;
     auto* file = files_.GetIf(key, [&](const File& f) {
       if (!r.batch.empty() && !f.attributes) return false;
-      run = f.runs.Find(offset / kMaxFileBytes);
-      // Never synthesize EOF, bridge a hole or splice different snapshots.
-      if (!run || offset + length > run->End() * kMaxFileBytes) return false;
-      return !key.token || leases.Live({key.parent, key.token});
+      const Run* run = f.runs.Find(offset / kMaxFileBytes);
+      if (!run || (key.token && !leases.Live({key.parent, key.token}))) return false;
+      // Estimate equal-width rows from the first hit. Bound mixed batches
+      // by the reply budget plus unaligned edges, even for a large first row.
+      if (i == 0) {
+        const auto records = (offset % kMaxFileBytes + length + kMaxFileBytes - 1) / kMaxFileBytes;
+        out.extents.reserve(std::min<size_t>(count * records, kRangeReplyBytes / kMaxFileBytes + 2 * count));
+        out.results.reserve(r.batch.size());
+      }
+      // Same file and grant throughout. A physical discontinuity needs a
+      // new address, not another NM lookup. Any gap discards the entire
+      // private reply, including rows from earlier in this request.
+      for (uint32_t done = 0; done < length;) {
+        const auto block = (offset + done) / kMaxFileBytes;
+        if (block == run->End()) {
+          run = f.runs.Find(block);
+          if (!run) return false;
+        }
+        const auto within = static_cast<uint32_t>((offset + done) % kMaxFileBytes);
+        const auto n = std::min(length - done, kMaxFileBytes - within);
+        out.extents.push_back({i, length, done, grant.cluster, run->Blob(), run->Offset(block) + within, n});
+        done += n;
+      }
+      return true;
     });
     if (!file) return false;
     if (!r.batch.empty()) out.results.push_back({{}, file->attributes->Restore(), {}});
-    for (uint32_t done = 0; done < length;) {
-      auto block = (offset + done) / kMaxFileBytes;
-      auto within = static_cast<uint32_t>((offset + done) % kMaxFileBytes);
-      auto n = std::min(length - done, kMaxFileBytes - within);
-      out.extents.push_back({i, length, done, grant.cluster, run->Blob(), run->Offset(block) + within, n});
-      done += n;
-    }
   }
   return true;
 }
@@ -152,6 +166,8 @@ void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, c
   // DataReader has validated the requested slices. Independently bound
   // the optional run hints, including headers, EOF and logical wraparound.
   if (segment_bytes > KYTESTORE_BLOB_MAX_CAPACITY_BYTES) return;
+  std::optional<Run> previous;
+  uint16_t previous_row = 0;
   for (const auto& x : reply.extents) {
     if (x.length != kMaxFileBytes || !x.cluster || !x.blob) continue;
     Identity key{ticket.generation, 0, 0, {}};
@@ -177,6 +193,11 @@ void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, c
       return;
     }
     g.cluster = x.cluster;
+    // A sequential reply repeats the full run hint for each block.
+    // Skip only an identical address interval for this same request row.
+    if (x.row == previous_row && previous == run) continue;
+    previous = run;
+    previous_row = x.row;
     bool consistent = true;
     if (!files_.Update(key, [&](File& file) { consistent = file.Add(run, entry); })) {
       files_.Put(std::move(key), File(run, entry));

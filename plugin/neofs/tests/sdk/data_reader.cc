@@ -101,6 +101,40 @@ static void CommittedView() {
   CHECK(calls == 1 && contiguous.data == std::string(old.size() - 7, 'Z'));
 }
 
+static void AdjacentRows() {
+  Mapped m;
+  const std::string a(4096, 'a'), b(4096, 'b');
+  m.owner.Call({Op::Create, kRoot, "packed", 0, a});
+  m.owner.Call({Op::PWrite, kRoot, "packed", 4096, b});
+  Request r{Op::ReadRanges};
+  r.batch = {{"packed", RangeSpec(0, 4096)}, {"packed", RangeSpec(4096, 4096)}};
+  auto complete = m.Query(r);
+  CHECK(complete.extents.size() == 2);
+  CHECK(complete.extents[1].offset == complete.extents[0].offset + 4096 + kDataHeader);
+  auto sparse = complete, failed = complete;
+  m.Read(r, complete);
+  CHECK(complete.results[0].data == a && complete.results[1].data == b);
+
+  // Physical adjacency does not imply logical coverage. These two rows
+  // share one record with a trailing hole, then a leading hole.
+  sparse.extents[0].length = sparse.extents[1].length = 2048;
+  sparse.extents[1].offset = sparse.extents[0].offset + 2048;
+  sparse.extents[1].target = 2048;
+  m.Read(r, sparse);
+  CHECK(sparse.results[0].data == a.substr(0, 2048) + std::string(2048, 0));
+  CHECK(sparse.results[1].data == std::string(2048, 0) + a.substr(2048));
+
+  auto status = m.reader.Complete(m.info, 0, r, failed, m.dispatcher,
+                                  [&](auto id, auto ranges) {
+                                    CHECK(ranges.size() == 1 && ranges.front().length == 8192 + kDataHeader);
+                                    OK(m.Fetch(id, ranges));
+                                    ranges.front().status.code = KYTESTORE_CRC_FAILED;
+                                    return Status{};
+                                  },
+                                  {});
+  CHECK(status.code == KYTESTORE_CRC_FAILED && failed.results.empty());
+}
+
 static void Relocation() {
   Mapped m;
   auto& o = m.owner;
@@ -190,6 +224,23 @@ static void GatherLimits() {
                        {}));
   CHECK(calls == 2);
   for (auto& row : map.results) CHECK(row.data == "a");
+  // Mix direct destinations with several overlapping unions. The scatter
+  // table is sparse and can grow while the Blob ranges point into it.
+  Request pieces{Op::ReadRanges};
+  std::string bytes(4096, ' ');
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>(i);
+  m.owner.Call({Op::Create, kRoot, "mixed", 0, bytes});
+  for (unsigned i = 0; i < 20; ++i) {
+    for (auto start : {64u, 1u, 5u, 120u}) pieces.batch.emplace_back("mixed", RangeSpec(i * 160 + start, 8));
+  }
+  auto unions = m.Query(pieces);
+  m.Read(pieces, unions);
+  for (unsigned i = 0; i < pieces.batch.size(); ++i) {
+    uint64_t offset;
+    uint32_t length;
+    CHECK(DecodeRangeSpec(pieces.batch[i].data, offset, length));
+    CHECK(unions.results[i].data == bytes.substr(offset, length));
+  }
   unsigned attempts = 0;
   auto status = m.reader.Complete(m.info, 0, r, mixed, m.dispatcher,
                                   [&](auto, auto ranges) {
@@ -332,6 +383,7 @@ static void FaultsAndValidation() {
 
 int main() {
   neofs::test::CommittedView();
+  neofs::test::AdjacentRows();
   neofs::test::Relocation();
   neofs::test::MixedRows();
   neofs::test::GatherLimits();

@@ -21,6 +21,7 @@
 #include "sdk/io/lookup.h"
 #include "sdk/io/ranges.h"
 #include "sdk/io/rename.h"
+#include "sdk/io/stream.h"
 #include "sdk/lease/client_tokens.h"
 #include "sdk/rpc/dispatch.h"
 
@@ -746,6 +747,17 @@ Status InodeClient::CloseFile(OpenToken h) const {
 }
 Status InodeClient::PRead(OpenToken h, uint64_t offset, uint32_t length, std::string& out) const {
   return impl_ ? impl_->Handle(h, {Op::PRead, h.inode, "", offset, "", length}, &out) : Error(KYTESTORE_CLOSED);
+}
+Status InodeClient::ReadStream(OpenToken h, uint64_t start, size_t length, std::string& out, uint32_t limit) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  return internal::ReadStream(
+      h, start, length, out, limit, impl_->RpcItems(Op::ReadRanges),
+      [&](uint64_t offset, uint32_t n, std::string& part) { return PRead(h, offset, n, part); },
+      [&](const Request& request, size_t bytes, Reply& reply) -> std::optional<Status> {
+        auto ticket = impl_->admission.Try(Impl::kCallBytes + bytes + 1024 * request.batch.size());
+        if (!ticket) return std::nullopt;
+        return impl_->Call(static_cast<uint16_t>(h.inode), request, reply);
+      });
 }
 Status InodeClient::PWrite(OpenToken h, uint64_t offset, std::string_view bytes) const {
   if (bytes.size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);

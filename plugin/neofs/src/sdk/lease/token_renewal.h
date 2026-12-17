@@ -32,7 +32,7 @@ class TokenRenewal {
   // Last Dup releases the registration. A handle can outlive this SDK.
   std::shared_ptr<void> Track(OpenToken key, Clock::time_point sent = Clock::now());
   bool Live(OpenToken key) const;
-  void Observe(uint16_t shard);
+  void Observe(uint16_t shard, bool missing_grant);
 
  private:
   using Key = std::pair<Inode, uint64_t>;
@@ -43,8 +43,9 @@ class TokenRenewal {
     Time expires;            // Conservative local cutoff for cached reads.
   };
   struct Reader {
-    Time due;   // Next shard proof refresh.
-    Time idle;  // Stop polling after this time without a positioned read.
+    Time due;                  // Next shard proof refresh.
+    Time idle;                 // Stop polling after this time without a positioned read.
+    Time early = Time::max();  // Earliest demand refresh after a successful poll. Disabled while pending or failed.
   };
   struct State {
     std::mutex mutex;                    // Never held across an RPC or dispatcher wait.

@@ -61,6 +61,7 @@ class ExtentCache {
     uint64_t End() const { return block_ + (location_ >> kBits); }
     uint64_t Blob() const { return blob_; }
     uint64_t Offset(uint64_t block) const;
+    bool operator==(const Run&) const = default;
     bool Merge(const Run& other);
 
    private:

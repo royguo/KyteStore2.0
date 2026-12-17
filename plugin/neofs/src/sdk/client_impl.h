@@ -94,7 +94,7 @@ class Client::Impl {
     std::string storage;
     if (!Normalize(ref, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
     // A global reader count made completely independent directories wait
-    // on the same two workers. Hash only local identities, without resolving
+    // on the same workers. Hash only local identities, without resolving
     // paths early or retaining the caller's path beyond this operation.
     uint64_t key;
     if (auto* path = std::get_if<std::string_view>(&ref)) {

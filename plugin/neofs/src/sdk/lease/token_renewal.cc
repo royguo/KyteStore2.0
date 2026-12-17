@@ -48,12 +48,18 @@ bool TokenRenewal::Live(OpenToken key) const {
   auto it = state_->active.find({key.inode, key.token});
   return it != state_->active.end() && Clock::now() < it->second.expires;
 }
-void TokenRenewal::Observe(uint16_t shard) {
+void TokenRenewal::Observe(uint16_t shard, bool missing_grant) {
   std::lock_guard lock(state_->mutex);
   const auto now = Clock::now();
   auto [it, fresh] = state_->readers.try_emplace(shard, Reader{now, now});
-  it->second.idle = now + 10 * poll_;
-  if (fresh) state_->wake.notify_one();
+  auto& reader = it->second;
+  reader.idle = now + 10 * poll_;
+  // After a revision change a whole scan can finish before the next
+  // periodic poll. Wake the existing loop once, only on continued demand.
+  // A cold start, an in-flight RPC or an outage cannot trigger a retry storm.
+  if (!fresh && (!missing_grant || now < reader.early || reader.due <= now)) return;
+  reader.due = now;
+  state_->wake.notify_one();
 }
 
 void TokenRenewal::Run() {
@@ -83,6 +89,7 @@ void TokenRenewal::Run() {
       if (reader.due <= now || due.contains(it->first)) {
         due.try_emplace(it->first);
         reader.due = now + poll_;
+        reader.early = Time::max();
       }
       next = std::min(next, reader.due);
       ++it;
@@ -125,6 +132,11 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
     const auto sent = Clock::now();
     auto status = renew_(shard, {batch.data(), count}, {codes.data(), count});
     std::lock_guard lock(state.mutex);
+    if (auto it = state.readers.find(shard); it != state.readers.end()) {
+      // Never accelerate open-token renewals. The demand poll has an
+      // empty handle list unless the normal writer timer is also due.
+      it->second.early = status.ok() ? sent + Milliseconds(100) : Time::max();
+    }
     for (size_t j = 0; j < count; ++j) {
       Key key{batch[j].inode, batch[j].token};
       auto it = state.active.find(key);

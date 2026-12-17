@@ -47,6 +47,8 @@ For a load generator on another host, set `NEOFS_BENCH_SDK_IP` to that host's re
 
 ## Every public SDK method
 
+With `--metrics`, each phase waits for fresh CS counters before and after the timed operation. The default client timeout for `--all-apis --metrics` is 600 seconds per round. An explicit `--timeout` sets the total wall time for that client including sampling.
+
 Run from the plugin root with the installed SDK and server from the same build. Use a fresh path for each report.
 
 ```bash
@@ -113,6 +115,8 @@ Run the following from the plugin root. The SDK and NM must be installed from th
 * Compare `mib_s`, `create_rpcs`, `read_rpcs`, `page_reads`, `content_ranges` and the MS and CS counters. `operations` and latency describe worker tasks. A task can contain multiple files or ranges. Compare 4 KiB throughput by dividing the total verified bytes by 4096 and elapsed seconds.
 * The run fails on any unexpected status or byte difference. The crash and recovery workload is separate. Use `./test-chaos.sh --stream-rounds 24 --interrupt-ingest` to check ambiguous writes.
 
+Add `--stream-read-bytes 1048576` to an ingest run with up to 256 files to check 1 MiB `PReadStream` calls after restart. Use `--passes 3` to record one `stream-scan` and two `stream-rescan` phases on the same open handles. The generator verifies the entire file, including a short last read. Compare `data_blob_reads`, `read_rpcs` and, with `--metrics`, `cs.read.requests` across the same number of bytes.
+
 ## Checked random overwrites and reads
 
 Run the same 4 KiB workload twice with different write group sizes. Choose new report paths for each run.
@@ -125,6 +129,8 @@ Run the same 4 KiB workload twice with different write group sizes. Choose new r
 The client ingests generated files and opens them once. It checks every block in shuffled order before the first write, after each overwrite pass and after restarting the owners and SDK. Each pass overwrites every block exactly once with bytes derived from the pass, file and offset. Size each run so the open handles remain within their 60 s leases. Use 1–256 files, sizes divisible by 4 KiB, at most 16 GiB total and `--range-batch 1`.
 
 With `--batch 1` each block uses one `PWrite`. Values from 2 to 64 group the shuffled offsets per file for `MultiPWrite`. Reads use individual `PRead` calls. Set `--read-rpc-items 1` to disable automatic grouping and isolate owner cache effects. Compare `blocks_s` for throughput. Latency percentiles and `ops_s` describe SDK calls, so a batch latency covers all blocks in that call. Compare `peer_rpcs`, owner `read_calls`, `content_hits`, `syncs` and `data_syncs` per pass. The `reopen-random-4k` phase uses a fresh NeoFS cache. The underlying storage can still have cached data.
+
+Add `--random-rescans 3` to verify 256 KiB ranges after the shuffled block verification on reopened handles. The first pass reports `fragmented-scan`. Subsequent passes report `fragmented-rescan`. A hit can span multiple physical runs. Track foreground NM calls separately from CS reads and compare delivered bytes with the same files and overwrite pattern.
 
 ## Shuffled read windows
 

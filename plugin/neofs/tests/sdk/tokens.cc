@@ -226,7 +226,15 @@ static void Fragmented() {
   r.limit = kMaxFileBytes + 1;
   CHECK(!get(r).hit);
   r.destination = region - kMaxFileBytes;
-  CHECK(!get(r).hit);  // Distinct Blobs cannot be treated as one physical run.
+  CHECK(get(r).hit && hit.extents.size() == 2);
+  CHECK(hit.extents[0].blob == 100 && hit.extents[0].offset == capacity - kMaxFileBytes);
+  CHECK(hit.extents[1].blob == 101 && hit.extents[1].target == kMaxFileBytes && hit.extents[1].offset == physical);
+  batch.batch[0].data = RangeSpec(region - 3, 16);
+  CHECK(get(batch).hit && hit.extents.size() == 2 && hit.results.size() == 1);
+  CHECK(hit.extents[0].offset == capacity - 3 && hit.extents[0].length == 3);
+  CHECK(hit.extents[1].target == 3 && hit.extents[1].length == 13 && hit.extents[1].blob == 101);
+  batch.batch.emplace_back(r.name, RangeSpec(bytes - 1, 2));
+  CHECK(!get(batch).hit && hit.extents.empty() && hit.results.empty());
   r.limit = kMaxFileBytes;
   ++r.parent;
   CHECK(!get(r).hit);
@@ -268,6 +276,15 @@ static void ManyLeaves() {
     CHECK(cache.Probe(0, 1, r, leases, hit).hit);
     CHECK(hit.extents.size() == 1 && hit.extents[0].offset == kDataHeader + 2 * i * stride);
   }
+  r.limit = kMaxRangeBytes;
+  for (unsigned i = 0; i + r.limit / kMaxFileBytes <= blocks; i += 31) {
+    r.destination = i * kMaxFileBytes;
+    CHECK(cache.Probe(0, 1, r, leases, hit).hit && hit.extents.size() == r.limit / kMaxFileBytes);
+    for (size_t j = 0; j < hit.extents.size(); ++j) {
+      CHECK(hit.extents[j].target == j * kMaxFileBytes);
+      CHECK(hit.extents[j].offset == kDataHeader + 2 * (i + j) * stride);
+    }
+  }
 }
 
 static void Merging() {
@@ -293,13 +310,14 @@ static void Merging() {
   fill(start + 2, kDataHeader + 2 * stride);
   auto single = usage();
   fill(start, kDataHeader);
-  CHECK(!probe().hit && usage() > single);
+  CHECK(!probe().hit && usage() > single && hit.extents.empty());
   fill(start + 1, kDataHeader + stride);
   CHECK(probe().hit && usage() == single && hit.extents.size() == 3);
   for (auto& x : hit.extents) CHECK(x.offset == kDataHeader + (x.target / kMaxFileBytes) * stride);
   fill(start + 3, kDataHeader + 5 * stride);
   read.limit += kMaxFileBytes;
-  CHECK(!probe().hit && usage() > single);
+  CHECK(probe().hit && usage() > single && hit.extents.size() == 4);
+  CHECK(hit.extents.back().offset == kDataHeader + 5 * stride);
   fill(start, kDataHeader, 200);
   CHECK(!probe().generation);  // Different addresses for the same block under one proof.
   CHECK(cache.Confirm(0, 1, cache.Begin(0, 1), mapped.mapping_proof, Clock::now()));
@@ -335,6 +353,38 @@ static void OpenPins() {
   pin.reset();
   CHECK(!issue().hit);
 }
+static void RefreshOnDemand() {
+  std::promise<void> first, retry;
+  auto next = retry.get_future();
+  std::atomic<unsigned> polls = 0;
+  TokenRenewal keeper(
+      [&](uint16_t shard, auto handles, auto) {
+        CHECK(shard == 3 && handles.empty());
+        if (++polls == 1) {
+          first.set_value();
+          return Status{};
+        }
+        if (polls == 2) retry.set_value();
+        return Error(KYTESTORE_UNAVAILABLE);
+      },
+      30s, {}, 30s);
+  OK(keeper.Start());
+  auto pin = keeper.Track({65539, 7});
+  keeper.Observe(3, true);
+  CHECK(first.get_future().wait_for(3s) == std::future_status::ready);
+  // A miss within a valid revision does not request another heartbeat.
+  for (unsigned i = 0; i < 1000; ++i) keeper.Observe(3, false);
+  CHECK(next.wait_for(125ms) == std::future_status::timeout);
+  for (unsigned i = 0; i < 1000; ++i) keeper.Observe(3, true);
+  CHECK(next.wait_for(3s) == std::future_status::ready);
+  // Once an owner is unavailable, further misses respect periodic backoff.
+  for (unsigned i = 0; i < 150; ++i) {
+    keeper.Observe(3, true);
+    std::this_thread::sleep_for(1ms);
+  }
+  CHECK(polls == 2 && keeper.Live({65539, 7}));
+}
+
 static void Polling() {
   std::promise<void> read, renewed;
   std::atomic<unsigned> calls{0}, writes{0};
@@ -354,7 +404,7 @@ static void Polling() {
       10ms, {}, 5ms);
   OK(keeper.Start());
   auto pin = keeper.Track({65539, 7});
-  keeper.Observe(3);
+  keeper.Observe(3, true);
   CHECK(read.get_future().wait_for(3s) == std::future_status::ready);
   CHECK(renewed.get_future().wait_for(3s) == std::future_status::ready);
   for (int i = 0; i < 100 && keeper.Live({65539, 7}); ++i) std::this_thread::sleep_for(1ms);
@@ -368,5 +418,6 @@ int main() {
   neofs::test::Merging();
   neofs::test::ManyLeaves();
   neofs::test::OpenPins();
+  neofs::test::RefreshOnDemand();
   neofs::test::Polling();
 }

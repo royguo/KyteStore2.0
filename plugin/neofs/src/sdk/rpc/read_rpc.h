@@ -5,6 +5,7 @@
 
 #include "components/admission.h"
 #include "components/batch_plan.h"
+#include "components/fanout.h"
 #include "protocol.h"
 #include "sdk/io/extent_cache.h"
 
@@ -58,8 +59,8 @@ class ReadTransport {
 // requests are in flight. Out-of-order replies return credits in completion order.
 class ReadWindow {
  public:
-  explicit ReadWindow(size_t parallelism, const ReadTransport* transport)
-      : spare_(parallelism > 0 ? parallelism - 1 : 0), transport_(transport) {}
+  ReadWindow(size_t parallelism, const ReadTransport* transport, components::Fanout& helpers)
+      : spare_(parallelism > 0 ? parallelism - 1 : 0), transport_(transport), helpers_(helpers) {}
 
   using Build = std::function<Request(const Plan::Part&)>;
   using Apply = std::function<Status(const Plan::Part&, Request&, Status, Reply&)>;
@@ -68,5 +69,6 @@ class ReadWindow {
  private:
   std::atomic<size_t> spare_;       // Shared extra concurrency, independent of caller count.
   const ReadTransport* transport_;  // Borrowed from the SDK through the last reply.
+  components::Fanout& helpers_;     // Same bounded helpers as Blob IO, ingest and mutation calls.
 };
 }  // namespace neofs::sdk::internal
