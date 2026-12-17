@@ -26,7 +26,7 @@ flags+=(-isystem third_party/folly -DFOLLY_NO_CONFIG=1 -DFOLLY_HAVE_WEAK_SYMBOLS
 if [[ $sanitizers == *address* ]]; then flags+=(-DFOLLY_LIBRARY_SANITIZE_ADDRESS=1); fi
 objects=()
 sources=("${folly_sources[@]/#/third_party/folly/}" tests/raw_index.cc src/sdk/io/local_file.cc
-         src/format/superblock.cc src/protocol.cc src/components/fanout.cc src/index/*.cc src/gc/*.cc
+         src/format/superblock.cc src/protocol.cc src/components/fanout.cc src/index/*.cc src/index/directory_transaction/*.cc src/gc/*.cc
          src/storage/{cleaner,content,data,gather,journal,stripe}.cc)
 for source in "${sources[@]}"; do
     object="$build/${source//\//_}.o"
@@ -43,6 +43,9 @@ export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 "$build/rename"
 "$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/transaction.cc "${objects[@]}" -o "$build/service"
 timeout 60 "$build/service"
+"$compiler" "${flags[@]}" tests/directory_transaction.cc src/server/service.cc src/server/transaction.cc \
+    "${objects[@]}" -o "$build/directory-transaction"
+timeout 60 "$build/directory-transaction"
 "$compiler" "${flags[@]}" tests/sdk/filesystem_contract.cc src/sdk/lease/token_renewal.cc \
     "${objects[@]}" -o "$build/hdfs_contract"
 timeout 30 "$build/hdfs_contract"

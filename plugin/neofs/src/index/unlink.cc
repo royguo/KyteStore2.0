@@ -8,13 +8,27 @@ constexpr size_t kReapLimit = 256;
 static Status InvalidRetirement() { return Error(KYTESTORE_CORRUPTION); }
 
 // The caller removes exactly one directory entry in the same private edit.
-Status FileSystem::DropLink(Tables& t, Inode id) {
+Status FileSystem::DropLink(Tables& t, Inode id, uint64_t transaction) {
+  if (intents_.Held(id, transaction)) return Error(KYTESTORE_BUSY);
   File f;
   Files files(t, data_, config_.inlined_filesize_upper_limit);
   auto s = files.Load(id, f);
   if (!s.ok()) return s;
   if (!f.nlink) return InvalidRetirement();
   if (--f.nlink) return files.Store(id, f);
+  // The last link revokes only exclusive writers. Reader and shared pins
+  // keep their original inode. A failed preview cannot change the live hint.
+  if (single_writers_.contains(id)) {
+    std::vector<std::pair<uint64_t, std::string>> writers;
+    s = t.Scan(kOpenFiles, id, kSingleWriterToken, writers, 2, kReadOnlyPin - 1);
+    if (!s.ok()) return s;
+    if (writers.size() > 1) return InvalidRetirement();
+    if (!writers.empty()) {
+      s = t.Drop(kOpenFiles, id, writers.front().first);
+      if (!s.ok()) return s;
+    }
+    t.RevokeOnStage(single_writers_, id);
+  }
   return TryRetire(t, id, f);
 }
 

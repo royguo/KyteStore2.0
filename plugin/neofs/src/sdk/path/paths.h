@@ -26,7 +26,9 @@ class Paths {
 
   std::string Qualified(std::string_view absolute) const {
     constexpr char digits[] = "0123456789ABCDEF";
-    std::string out = uri_;
+    std::string out;
+    out.reserve(uri_.size() + absolute.size());
+    out.append(uri_);
     for (unsigned char c : absolute) {
       if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '/' || c == '.' ||
           c == '-' || c == '_' || c == '~')

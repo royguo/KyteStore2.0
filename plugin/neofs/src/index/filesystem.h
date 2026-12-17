@@ -5,7 +5,7 @@
 
 #include "gc/cleaner.h"
 #include "index/directory.h"
-#include "index/namespace_edit.h"
+#include "index/directory_transaction/intents.h"
 
 namespace neofs {
 // Directory is the underlying ordered name index. Only the filesystem layer
@@ -16,6 +16,7 @@ class FileSystem final : public Directory {
   FileSystem(const Config& c, Backend& b, std::function<uint64_t()> clock = {})
       : Directory(c, b), clock_(std::move(clock)), data_(config_, b, journal_) {}
   Status Open(PublishedPrefix expected = {});
+  const auto& PendingAtOpen(size_t slot) const { return recovery_[slot]; }
   Status Apply(const Request&, Reply&);
   Status ReadGroup(std::span<const Request* const>, Reply&);
   // A successful call with staged=false leaves the original FIFO untouched.
@@ -34,7 +35,7 @@ class FileSystem final : public Directory {
   Status LocalMove(const Request&, Tables&, bool defer = false);
   Status Link(const Request&);
   Status AddLink(Tables&, Inode);
-  Status DropLink(Tables&, Inode);
+  Status DropLink(Tables&, Inode, uint64_t transaction = 0);
   Status TryRetire(Tables&, Inode, File&);
   Status ReapFile(bool& changed);
   Status Maintain(bool force, Reply& out);
@@ -57,11 +58,11 @@ class FileSystem final : public Directory {
   Position expiration_cursor_;       // Next open-file leaf to visit. Recovery may safely reset it.
   Status Participate(const Request&, Reply&);
   Status StageNamespaceEdit(const NamespaceEdit&, bool preview);
-  enum class Lock : uint8_t { Released, Prepared, Applied };
-  uint64_t serial_ = 0;         // Last participant transaction, including aborted ones.
-  Lock lock_ = Lock::Released;  // Never expose a partly applied cross-owner move.
-  unsigned release_turns_ = 0;  // Consecutive expiry and unlink edits since data GC last ran.
-  gc::Progress gc_;             // Disposable scan hints and the commit boundary of this owner.
-  DataLog data_;                // Immutable file ranges referenced by the metadata head.
+  // One source binding per unresolved decision at service startup. No completed history.
+  std::array<std::optional<directory_transaction::Binding>, kEditSlots> recovery_{};
+  directory_transaction::Intents intents_;  // FIFO-owned, restored before accepting peer traffic.
+  unsigned release_turns_ = 0;              // Consecutive expiry and unlink edits since data GC last ran.
+  gc::Progress gc_;                         // Disposable scan hints and the commit boundary of this owner.
+  DataLog data_;                            // Immutable file ranges referenced by the metadata head.
 };
 }  // namespace neofs

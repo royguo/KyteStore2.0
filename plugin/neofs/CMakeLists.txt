@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(NeoFS VERSION 0.1.0 LANGUAGES C CXX)
 include(CTest)
+option(NEOFS_BUILD_JAVA "Build the optional Java Hadoop filesystem and JNI library" OFF)
 option(NEOFS_TEST_SDSL "Check packed numeric page boundaries against NeoFS key order" OFF)
 include(GNUInstallDirs)
 set(KYTESTORE_SDK_ROOT "" CACHE PATH "Installed KyteStore SDK prefix")
@@ -67,7 +68,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_compile_options(neofs_sdk PUBLIC "-stdlib=${stdlib}")
   target_link_options(neofs_sdk PUBLIC "-stdlib=${stdlib}")
 endif()
-# C consumers (including future JNI bindings) need no C++ runtime flags or
+# C consumers (including JNI bindings) need no C++ runtime flags or
 # exported native types. Keep the implementation private to the shared ABI.
 add_library(neofs_c SHARED
   src/c_api/native/client.cc src/c_api/native/directory.cc src/c_api/native/file.cc src/c_api/native/batch.cc
@@ -83,7 +84,7 @@ endif()
 add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/index/delta.cc src/index/directory.cc
   src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
   src/index/write_ranges.cc
-  src/index/link.cc src/index/namespace_edit.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
+  src/index/link.cc src/index/namespace_edit.cc src/index/directory_transaction/intents.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/content.cc
   src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)
 target_include_directories(neofs_metadata PUBLIC src)
@@ -198,6 +199,10 @@ if(BUILD_TESTING)
   target_link_libraries(neofs_service_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_service_ut COMMAND neofs_service_ut)
   set_tests_properties(neofs_service_ut PROPERTIES TIMEOUT 30)
+  add_executable(neofs_directory_transaction_ut tests/directory_transaction.cc src/server/service.cc src/server/transaction.cc)
+  target_link_libraries(neofs_directory_transaction_ut PRIVATE neofs_metadata)
+  add_test(NAME neofs_directory_transaction_ut COMMAND neofs_directory_transaction_ut)
+  set_tests_properties(neofs_directory_transaction_ut PROPERTIES TIMEOUT 35)
   add_executable(neofs_format_contract_ut tests/format_contract.cc)
   target_include_directories(neofs_format_contract_ut PRIVATE src)
   target_link_libraries(neofs_format_contract_ut PRIVATE neofs_sdk)
@@ -260,4 +265,8 @@ if(BUILD_TESTING)
     add_test(NAME neofs_c_exports COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/c_api/exports.py"
       "${CMAKE_NM}" "$<TARGET_FILE:neofs_c>")
   endif()
+endif()
+
+if(NEOFS_BUILD_JAVA)
+  add_subdirectory(bindings/java)
 endif()

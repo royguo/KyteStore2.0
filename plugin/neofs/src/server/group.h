@@ -13,7 +13,8 @@ struct Job {
   Reply reply;                                      // Private response withheld until publication succeeds.
   kytestore_status_t code = KYTESTORE_UNAVAILABLE;  // Application result independent of delivery status.
   std::condition_variable wake;                     // Only the leader and completed followers are signaled.
-  bool done = false;                                // Protected by the shard queue mutex.
+  bool revoked = false;  // Parent confirmation invalidated before the FIFO executed this job.
+  bool done = false;     // Protected by the shard queue mutex.
 };
 
 // Sharing a listing requires the exact same exclusive cursor as well as the requested result count.
@@ -63,7 +64,7 @@ class GroupPolicy {
     bool creates = first.op == Op::Create && !first.batch.empty();
     bool homogeneous = first.op == Op::Create || first.op == Op::Write || first.op == Op::Unlink || IsRename(first.op);
     for (auto* job : queue) {
-      if (count == kMaxJobs) break;
+      if (count == kMaxJobs || job->revoked) break;
       const auto& next = job->request;
       if (first.op >= Op::Maintain || next.op >= Op::Maintain) return std::max<size_t>(1, count);
       homogeneous &= next.op == first.op && next.parent == first.parent && next.destination == first.destination;

@@ -1,6 +1,7 @@
 #include "server/service.h"
 
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <future>
 #include <random>
@@ -364,7 +365,7 @@ static void CrossStripedDirectory() {
   CHECK(Call(*p.owners[0], {Op::Lookup, anchor, p.a}).entries[0].inode == child);
   CHECK(Call(*p.owners[0], {Op::Read, child, "record"}).data == std::string(4096, 's'));
   p.EditName({Op::Rename, kRoot, p.b, child, "cycle"}, KYTESTORE_INVALID_ARGUMENT);
-  p.EditName({Op::Rmdir, kRoot, p.b}, KYTESTORE_UNSUPPORTED);
+  p.EditName({Op::Rmdir, kRoot, p.b}, KYTESTORE_BUSY);
   p.EditName({Op::Rename, kRoot, p.b, kRoot, p.a});
   p.Start();
   CHECK(Call(*p.owners[0], {Op::Lookup, kRoot, p.a}).entries[0].inode == anchor);
@@ -1251,9 +1252,11 @@ static void ContendedFile() {
   Service service(c, disk);
   OK(service.Start(1, {}));
   std::array<std::thread, workers> threads;
-  std::array<kytestore_status_t, workers> codes{};
+  // Keep publication of the test observations explicit even with an
+  // uninstrumented libc++ barrier. The barrier still defines each round.
+  std::array<std::atomic<kytestore_status_t>, workers> codes{};
   std::barrier gate(workers);
-  Inode inode = 0;
+  std::atomic<Inode> inode = 0;
   for (size_t t = 0; t < workers; ++t) {
     threads[t] = std::thread([&, t] {
       for (unsigned epoch = 0; epoch < 24; ++epoch) {

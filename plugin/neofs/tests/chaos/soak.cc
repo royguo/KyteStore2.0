@@ -103,7 +103,10 @@ class Soak {
     Report("ready");
     std::vector<std::thread> threads;
     for (unsigned t = 0; t < kWorkers; t++) threads.emplace_back(&Soak::Work, this, t);
-    if (batches_) threads.emplace_back(&Soak::Walk, this);
+    if (batches_) {
+      threads.emplace_back(&Soak::Walk, this);
+      threads.emplace_back(&Soak::DeleteTrees, this);
+    }
     while (Clock::now() < deadline_) {
       std::this_thread::sleep_until(std::min(Clock::now() + std::chrono::seconds(1), deadline_));
       Report("progress");
@@ -342,6 +345,8 @@ class Soak {
   void Work(unsigned t) {
     auto& client = clients_[(t / 2) % 2];
     hdfs::FileSystem hadoop(client);
+    std::string uri;
+    OK(hadoop.GetUri(uri));
     unsigned reads = 0;
     std::mt19937 rng(seed_ + t);
     while (Clock::now() < deadline_) {
@@ -404,7 +409,7 @@ class Soak {
               CHECK(status.code == KYTESTORE_NOT_FOUND);
             } else {
               OK(status);
-              CHECK(info.path == path && !info.directory && info.length == Payload(i, v.revision).size());
+              CHECK(info.path == uri + path && !info.directory && info.length == Payload(i, v.revision).size());
             }
             ++hdfs_checks_;
           }
@@ -470,6 +475,7 @@ class Soak {
       OK(clients_[1].ReadFile(path, data));
       CHECK(data == "before");
       OK(stream->Write("-after"));
+      OK(stream->Flush());
       WriterLeaseInfo target;
       OK(clients_[1].GetWriterLease(path, target));
       CHECK(target.active && target.exclusive);
@@ -582,12 +588,61 @@ class Soak {
       }
     }
   }
+  // One mutator owns this name. Reconcile after every uncertain operation
+  // through the other SDK. Never reuse it before confirming absence.
+  void DeleteTrees() {
+    const auto root = "/delete-work";
+    auto cleanup = [&]() {
+      bool removed = false;
+      auto s = clients_[1].RemoveTree(root, removed);
+      if (!s.ok() && s.code != KYTESTORE_NOT_FOUND && !Transient(s)) OK(s);
+      bool exists = true;
+      s = clients_[0].Exists(root, exists);
+      if (!s.ok() && !Transient(s)) OK(s);
+      return s.ok() && !exists;
+    };
+    auto retry = [&] {
+      while (!cleanup()) {
+        ++tree_retries_;
+        CHECK(Clock::now() < deadline_ + std::chrono::seconds(30));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    };
+    std::vector<FileInput> rows;
+    for (size_t i = 0; i < 133; ++i) rows.push_back({"sample-" + std::to_string(i), "data"});
+    while (Clock::now() < deadline_) {
+      Entry d;
+      auto s = clients_[0].Mkdir(root, d, DirectoryLayout::kStriped);
+      if (s.ok()) s = clients_[0].Mkdir("/delete-work/parts", d, DirectoryLayout::kStriped);
+      if (s.ok()) {
+        std::vector<BatchResult> results;
+        s = clients_[0].IngestFiles("/delete-work/parts", Sources(rows), results);
+        if (s.ok()) {
+          CHECK(results.size() == rows.size());
+          for (const auto& r : results)
+            if (!r.status.ok()) {
+              if (!Transient(r.status)) OK(r.status);
+              s = r.status;
+            }
+        }
+      }
+      if (!s.ok() && !Transient(s)) OK(s);
+      retry();
+      if (s.ok()) ++trees_;
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+  }
+
   void Verify() {
+    bool leftovers = true;
+    OK(clients_[0].Exists("/delete-work", leftovers));
+    CHECK(!leftovers);
     CheckLocalDirectories(false);
     CheckLinkCounts(clients_[1]);
     VerifyWindow();
     std::set<std::string> expected, listed;
     std::set<Inode> identities;
+    uint64_t expected_bytes = 0;
     for (unsigned i = 0; i < kFiles; ++i) {
       const auto& slot = slots_[i];
       for (unsigned side = 0; side < 2; ++side) {
@@ -602,6 +657,7 @@ class Soak {
           std::string value;
           OK(clients_[0].ReadFile(dir_, e.name, value));
           CHECK(value == Payload(i, slot.value.revision) && e.size == value.size());
+          expected_bytes += value.size();
         }
       }
     }
@@ -614,7 +670,12 @@ class Soak {
     // Repeat the listing through the public adapter after recovery and
     // again after a cold restart. Compare file content with native IO.
     hdfs::FileSystem hadoop(clients_[1]);
-    constexpr std::string_view prefix = "/dataset/endurance/";
+    std::string uri;
+    OK(clients_[0].GetUri(uri));
+    const auto prefix = uri + "/dataset/endurance/";
+    uint64_t used;
+    OK(hadoop.GetUsed("/dataset/endurance", used));
+    CHECK(used == expected_bytes);
     listed.clear();
     OK(hadoop.ListFiles("/dataset/endurance", true, [&](const hdfs::FileStatus& row) {
       CHECK(row.path.starts_with(prefix) && listed.insert(row.path.substr(prefix.size())).second);
@@ -634,7 +695,10 @@ class Soak {
       std::string native, data;
       OK(clients_[0].ReadFile(dir_, name, native));
       hdfs::InputStream stream;
-      OK(hadoop.Open(std::string(prefix) + name, stream));
+      OK(hadoop.Open(prefix + name, stream));
+      uint64_t visible;
+      OK(stream.GetVisibleLength(visible));
+      CHECK(visible == native.size());
       OK(stream.ReadFully(0, native.size(), data));
       CHECK(data == native);
       uint64_t remaining;
@@ -674,11 +738,11 @@ class Soak {
         "before\":%lu,"
         "\"reconciled_after\":%lu,\"batch_calls\":%lu,\"batch_reconciled\":%lu,\"create_batches\":%lu,"
         "\"overwrite_batches\":%lu,\"rename_batches\":%lu,\"unlink_batches\":%lu,\"ingest_batches\":%lu,\"hdfs_"
-        "checks\":%lu}\n",
+        "checks\":%lu,\"trees\":%lu,\"tree_retries\":%lu}\n",
         phase, static_cast<long long>(ms), reads_[0].load(), reads_[1].load(), a + b, a, b, unavailable_.load(),
         walks_.load(), resumed_.load(), unknown_.load(), resolved_.load(), before_.load(), after_.load(),
         batch_calls_.load(), batch_reconciled_.load(), creates_.load(), overwrites_.load(), renames_.load(),
-        removes_.load(), ingests_.load(), hdfs_checks_.load());
+        removes_.load(), ingests_.load(), hdfs_checks_.load(), trees_.load(), tree_retries_.load());
     std::fflush(stdout);
   }
   unsigned seed_;                                 // First per-worker random seed.
@@ -691,22 +755,24 @@ class Soak {
   Clock::time_point start_ = Clock::now();        // Start of concurrent traffic.
   Clock::time_point deadline_;                    // End of concurrent traffic.
   std::atomic<uint64_t> reads_[2]{};              // Successful read checks per shard, including expected misses.
-  std::atomic<uint64_t> hdfs_checks_ = 0;         // HDFS attributes and misses checked against the owning worker.
-  std::atomic<uint64_t> walks_ = 0;               // Full validated walks during concurrent mutations.
-  std::atomic<uint64_t> resumed_ = 0;             // Listings resumed successfully after a transient failure.
-  std::atomic<uint64_t> batch_calls_ = 0;         // Attempted same-shard batch RPCs.
-  std::atomic<uint64_t> batch_reconciled_ = 0;    // Failed batches checked against the reference.
-  std::atomic<uint64_t> writes_[2]{};             // Confirmed items for each shard.
-  std::atomic<uint64_t> ingests_ = 0;             // Confirmed IngestFiles calls.
-  std::atomic<uint64_t> creates_ = 0;             // Fully acknowledged CreateFiles calls.
-  std::atomic<uint64_t> overwrites_ = 0;          // Fully acknowledged WriteFiles calls.
-  std::atomic<uint64_t> renames_ = 0;             // Fully acknowledged RenameMany calls.
-  std::atomic<uint64_t> removes_ = 0;             // Fully acknowledged UnlinkMany calls.
-  std::atomic<uint64_t> unavailable_ = 0;         // Transient read failures during injected outages.
-  std::atomic<uint64_t> unknown_ = 0;             // Mutation responses reported as outcome unknown.
-  std::atomic<uint64_t> resolved_ = 0;            // Ambiguous RPCs reconciled in full, counted once per call.
-  std::atomic<uint64_t> before_ = 0;              // Unconfirmed operations resolved to their old state.
-  std::atomic<uint64_t> after_ = 0;               // Unconfirmed operations resolved to their new state.
+  std::atomic<uint64_t> trees_ = 0;             // Populated multi-page trees removed and checked from the other client.
+  std::atomic<uint64_t> tree_retries_ = 0;      // Reconciliations that needed another pass after faults.
+  std::atomic<uint64_t> hdfs_checks_ = 0;       // HDFS attributes and misses checked against the owning worker.
+  std::atomic<uint64_t> walks_ = 0;             // Full validated walks during concurrent mutations.
+  std::atomic<uint64_t> resumed_ = 0;           // Listings resumed successfully after a transient failure.
+  std::atomic<uint64_t> batch_calls_ = 0;       // Attempted same-shard batch RPCs.
+  std::atomic<uint64_t> batch_reconciled_ = 0;  // Failed batches checked against the reference.
+  std::atomic<uint64_t> writes_[2]{};           // Confirmed items for each shard.
+  std::atomic<uint64_t> ingests_ = 0;           // Confirmed IngestFiles calls.
+  std::atomic<uint64_t> creates_ = 0;           // Fully acknowledged CreateFiles calls.
+  std::atomic<uint64_t> overwrites_ = 0;        // Fully acknowledged WriteFiles calls.
+  std::atomic<uint64_t> renames_ = 0;           // Fully acknowledged RenameMany calls.
+  std::atomic<uint64_t> removes_ = 0;           // Fully acknowledged UnlinkMany calls.
+  std::atomic<uint64_t> unavailable_ = 0;       // Transient read failures during injected outages.
+  std::atomic<uint64_t> unknown_ = 0;           // Mutation responses reported as outcome unknown.
+  std::atomic<uint64_t> resolved_ = 0;          // Ambiguous RPCs reconciled in full, counted once per call.
+  std::atomic<uint64_t> before_ = 0;            // Unconfirmed operations resolved to their old state.
+  std::atomic<uint64_t> after_ = 0;             // Unconfirmed operations resolved to their new state.
 };
 }  // namespace neofs::test
 

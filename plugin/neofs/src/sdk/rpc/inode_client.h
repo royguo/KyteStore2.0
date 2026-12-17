@@ -61,7 +61,8 @@ class InodeClient {
   Status MultiPWrite(OpenToken handle, std::span<const WriteRange> ranges) const;
   Status Append(OpenToken handle, std::string_view data, uint64_t& offset) const;
   Status Truncate(OpenToken handle, uint64_t size) const;
-  Status RemoveChecked(Inode parent, const Entry& child) const;
+  Status FreezeDirectory(Inode parent, const Entry& child) const;
+  Status RemoveChecked(Inode parent, const Entry& child, bool frozen = false) const;
   Status UnlinkChecked(Inode parent, std::span<const Entry> entries) const;
   Status Unlink(Inode parent, std::string_view name) const;
   Status Rmdir(Inode parent, std::string_view name) const;

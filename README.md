@@ -122,7 +122,7 @@ RocksDB compaction runs on the writer and streams files directly between KyteSto
 
 ### NeoFS Plugin
 
-[NeoFS](docs/guides/plugin-neofs.md) provides native C++ and C filesystem APIs with HDFS-style adapters. Each NeoFS MetaServer owns one shard. Clients can reuse cached Extent mappings to read immutable data directly through the Blob SDK. [Start a filesystem](docs/guides/plugin-neofs.md#start-a-filesystem) · [Read a training dataset](docs/guides/plugin-neofs.md#read-a-training-dataset) · [Recover a writer](docs/guides/plugin-neofs.md#recover-a-writer)
+[NeoFS](docs/guides/plugin-neofs.md) provides C++ and C filesystem APIs with HDFS-style adapters and an optional [Java Hadoop FileSystem](docs/guides/plugin-neofs.md#use-the-java-sdk). Each NeoFS MetaServer owns one shard. Clients can reuse cached Extent mappings to read immutable data directly through the Blob SDK. [Start a filesystem](docs/guides/plugin-neofs.md#start-a-filesystem) · [Read a training dataset](docs/guides/plugin-neofs.md#read-a-training-dataset) · [Recover a writer](docs/guides/plugin-neofs.md#recover-a-writer)
 
 ## Deploy a single-node cluster
 

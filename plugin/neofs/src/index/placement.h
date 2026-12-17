@@ -16,7 +16,7 @@ inline bool ValidDirectory(Inode id, uint16_t count) {
 // A striped inode embeds an immutable width in its sequence modulo (shards - 1).
 // Choose the first unused sequence with the requested residue. This skips at most
 // shards - 2 numbers per striped mkdir, never per file, with one durable high-water mark.
-// A one-owner filesystem also supports the explicit permanent all-owner layout.
+// A one-owner filesystem also supports the explicit all-owner layout.
 inline Inode StripedSequence(Inode next, uint16_t shards, uint16_t width) {
   if (shards <= 2) return next;
   const unsigned period = shards - 1;

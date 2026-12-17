@@ -574,7 +574,10 @@ static void Striped(sdk::internal::InodeClient& a, const Options& options, std::
     CHECK(IsStriped(root.inode));
     std::printf("verified_parent=%llu\n", static_cast<unsigned long long>(root.inode));
     CHECK(b.Mkdir(kRoot, "shared", e).code == KYTESTORE_ALREADY_EXISTS);
-    CHECK(a.Rmdir(kRoot, "shared").code == KYTESTORE_UNSUPPORTED);
+    // Check a nonempty stripe before publishing the main workload.
+    OK(a.CreateFile(root.inode, "held", e, "data"));
+    CHECK(a.Rmdir(kRoot, "shared").code == KYTESTORE_BUSY);
+    OK(a.Unlink(root.inode, "held"));
     CHECK(b.Mkdir(root.inode, "invalid", e, {.stripe_count = 3}).code == KYTESTORE_INVALID_ARGUMENT);
     std::atomic<int> winner = 0;
     std::vector<std::thread> callers;
@@ -746,7 +749,7 @@ static void Striped(sdk::internal::InodeClient& a, const Options& options, std::
       OK(a.ReadFile(parent, Name(i), data));
       CHECK(data == Contents(i));
       CHECK(!a.ReadFile(parent + (Inode{10000} << 16), Name(i), data).ok());
-      std::puts("recovered permanent remote parent with its home shard offline");
+      std::puts("recovered populated remote parent with its home shard offline");
       return;
     }
     CHECK(false);
@@ -811,6 +814,27 @@ static void FixedWidth(const Options& options, sdk::internal::InodeClient& a, st
     CHECK(b.Mkdir(parent.inode, "corpus", duplicate, {.stripe_count = 2}).code == KYTESTORE_ALREADY_EXISTS);
     OK(b.Lookup(parent.inode, "corpus", duplicate));
     CHECK(duplicate.inode == dir.inode);
+    // The directory home may own none of the child names. Warm both remote
+    // confirmations, then delete and reuse the binding from the other SDK.
+    bool outside = false;
+    for (int attempt = 0; !outside && attempt < 32; ++attempt) {
+      Entry test;
+      OK(a.Mkdir(parent.inode, "removable", test, {.stripe_count = 2}));
+      std::vector<uint16_t> stripes;
+      OK(a.GetDirectoryShards(test.inode, stripes));
+      CHECK(stripes.size() == 2);
+      outside = stripes[0] != static_cast<uint16_t>(test.inode) && stripes[1] != static_cast<uint16_t>(test.inode);
+      Listing empty;
+      for (auto owner : stripes) OK(a.ListShard(test.inode, owner, "", 1, empty));
+      Entry item;
+      OK(a.CreateFile(test.inode, "child", item));
+      CHECK(b.Rmdir(parent.inode, "removable").code == KYTESTORE_BUSY);
+      OK(b.Unlink(test.inode, "child"));
+      OK(b.Rmdir(parent.inode, "removable"));
+      for (auto owner : stripes) CHECK(a.ListShard(test.inode, owner, "", 1, empty).code == KYTESTORE_NOT_FOUND);
+      CHECK(a.CreateFile(test.inode, "late", item).code == KYTESTORE_NOT_FOUND);
+    }
+    CHECK(outside);
   } else if (mode.starts_with("fixed-partial-")) {
     dir.inode = std::stoull(std::string(mode.substr(std::string_view("fixed-partial-").size())));
   } else {

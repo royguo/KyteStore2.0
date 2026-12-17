@@ -58,7 +58,9 @@ class InodeClient::Impl : public ReadTransport {
         (HasTargetName(r.op) && (!ValidDirectory(r.destination, options.shard_count) || !ValidName(r.data))))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     Reply out;
-    return Send(0, Op::Coordinate, false, EncodeRequest({Op::Coordinate, kRoot, "", expected, EncodeRequest(r)}), out);
+    const bool directory_only = r.op == Op::Rmdir || r.op == Op::FreezeDirectory;
+    return Send(0, Op::Coordinate, false, EncodeRequest({Op::Coordinate, kRoot, "", expected, EncodeRequest(r)}), out,
+                nullptr, nullptr, 0, directory_only);
   }
   size_t RpcItems(Op op) const {
     if (op == Op::Lookup) return resources.client.max_lookups_per_rpc;
@@ -238,7 +240,7 @@ class InodeClient::Impl : public ReadTransport {
     return s.ok() && !req.direct ? Resolve(rpc.shard, req, result) : s;
   }
   Status Send(uint16_t shard, Op op, bool batch, const std::string& wire, Reply& result, const Request* read = nullptr,
-              ReadRpc* retry = nullptr, uint32_t flags = 0) const {
+              ReadRpc* retry = nullptr, uint32_t flags = 0, bool directory_only = false) const {
     kytestore::PeerResponse response;
     bool locate = false, reusable = false;
     ExtentTicket ticket;
@@ -260,7 +262,7 @@ class InodeClient::Impl : public ReadTransport {
           return peer.Call(owner, wire, response);
         },
         [](auto delay) { std::this_thread::sleep_for(delay); }, retry != nullptr);
-    tokens->Edited(shard, op, flags);
+    if (!directory_only) tokens->Edited(shard, op, flags);
     if (!s.ok()) {
       if (read) tokens->Forget(shard);
       return s;
@@ -790,9 +792,26 @@ Status InodeClient::Append(OpenToken h, std::string_view bytes, uint64_t& offset
 Status InodeClient::Truncate(OpenToken h, uint64_t size) const {
   return impl_ ? impl_->Handle(h, {Op::Truncate, h.inode, "", size}) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::RemoveChecked(Inode parent, const Entry& child) const {
+Status InodeClient::FreezeDirectory(Inode parent, const Entry& child) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
-  return impl_->Component({child.directory ? Op::Rmdir : Op::Unlink, parent, child.name, 0, RemovalGuard(child.inode)});
+  if (!child.directory || !Sequence(child.inode)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  auto ticket = impl_->admission.Try(Impl::kCallBytes);
+  if (!ticket) return impl_->Reject();
+  return impl_->EditName({Op::FreezeDirectory, parent, child.name, 0, RemovalGuard(child.inode)});
+}
+Status InodeClient::RemoveChecked(Inode parent, const Entry& child, bool frozen) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (child.directory) {
+    // An ordinary empty directory usually has a single local owner. Only a
+    // distributed layout or a durable recursive freeze needs the coordinator.
+    if (!frozen && !IsStriped(child.inode) &&
+        Route(parent, child.name, impl_->options.shard_count) == static_cast<uint16_t>(child.inode))
+      return impl_->Component({Op::Rmdir, parent, child.name, 0, RemovalGuard(child.inode)});
+    auto ticket = impl_->admission.Try(Impl::kCallBytes);
+    if (!ticket) return impl_->Reject();
+    return impl_->EditName({Op::Rmdir, parent, child.name, 0, RemovalGuard(child.inode)});
+  }
+  return impl_->Component({Op::Unlink, parent, child.name, 0, RemovalGuard(child.inode)});
 }
 Status InodeClient::UnlinkChecked(Inode parent, std::span<const Entry> entries) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);

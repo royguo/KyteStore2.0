@@ -83,7 +83,7 @@ Status Files::WriteMany(Inode id, File& file, std::span<const BatchItem> ranges)
 Status FileSystem::TryWriteRanges(std::span<const Request* const> requests, std::span<uint64_t> offsets, bool& staged) {
   staged = false;
   if (requests.size() != offsets.size()) return Error(KYTESTORE_INTERNAL);
-  if (lock_ != Lock::Released || requests.size() < 2) return {};
+  if (intents_.Global() || requests.size() < 2) return {};
   struct Target {
     File file;                   // Original image until all requests pass admission.
     components::WritePlan plan;  // Shared by names, redirects and handles for the same inode.

@@ -95,6 +95,7 @@ void Workload::Paths(const std::string& prefix) {
     Verify(clients_.front()->Unlink(temp_names[i]), "remove temporary");
     Verify(clients_.front()->Rmdir(temp_dirs[i]), "remove temporary directory");
   }
+  Phase("Mkdir.existing", n, [&](Client& s, size_t i) { Verify(s.Mkdir(dirs[i]), "ensure directory"); });
   Phase("Mkdir.path.layout", n, [&](Client& s, size_t i) {
     Entry e;
     Verify(s.Mkdir(dirs[i] + "/child", e, DirectoryLayout::kLocal), "create child");
@@ -112,6 +113,11 @@ void Workload::Paths(const std::string& prefix) {
       },
       1, 1);
   const auto local = std::max(65536u, count_);
+  Phase("GetScheme", local, [&](Client& s, size_t) {
+    std::string x;
+    Verify(s.GetScheme(x), "scheme");
+    Require(x == "neofs", "wrong scheme");
+  });
   Phase("GetUri", local, [&](Client& s, size_t) {
     std::string x;
     Verify(s.GetUri(x), "URI");
@@ -233,6 +239,11 @@ void Workload::Paths(const std::string& prefix) {
   }
   Phase("Move", n, [&](Client& s, size_t i) { Verify(s.Move(temp_names[i], temp_dirs[i]), "move"); });
   Phase("RemoveTree", n, [&](Client& s, size_t i) { Verify(s.RemoveTree(temp_dirs[i]), "delete temporary tree"); });
+  Phase("RemoveTree.absent", n, [&](Client& s, size_t i) {
+    bool removed;
+    Verify(s.RemoveTree(temp_dirs[i], removed), "retry tree removal");
+    Require(!removed, "unexpected temporary tree");
+  });
   Phase("ListStatus", n, [&](Client& s, size_t i) { Verify(s.ListStatus(dirs[i], accept), "direct"); });
   Phase("ListFiles.recursive", n,
         [&](Client& s, size_t i) { Verify(s.ListFiles(dirs[i], true, accept), "recursive"); });
@@ -481,6 +492,7 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
   }
   Phase("Write", count_, [&](Client& s, size_t i) { Verify(s.Write(handles[i], expected), "sequential write"); });
   Phase("FDataSync", count_, [&](Client& s, size_t i) { Verify(s.FDataSync(handles[i]), "datasync"); });
+  Phase("Flush", count_, [&](Client& s, size_t i) { Verify(s.Flush(handles[i]), "local flush"); });
   Phase("FSync", count_, [&](Client& s, size_t i) { Verify(s.FSync(handles[i]), "sync"); });
   auto vectors = [](std::string& buffer) {
     const auto split = buffer.size() / 2;

@@ -159,6 +159,13 @@ Status Client::FStatFS(const FileHandle& h, FilesystemUsage& out) const {
   auto s = FStat(h, info);
   return s.ok() ? StatFS(out) : s;
 }
+Status Client::Flush(const FileHandle& h) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  if (!s.ok()) return s;
+  // Sequential writes hold this mutex through their last acknowledgement.
+  std::lock_guard lock(h.state_->file->mutex);
+  return h.state_->closed ? Error(KYTESTORE_CLOSED) : Status{};
+}
 Status Client::FSync(const FileHandle& h) const {
   // The SDK buffers no dirty bytes. The owner's FIFO runs a handle
   // lookup after earlier commits have synced both Data and Meta Blobs.

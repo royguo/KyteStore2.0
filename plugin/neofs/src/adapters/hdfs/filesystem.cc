@@ -1,5 +1,6 @@
 #include "neofs/hdfs/filesystem.h"
 
+#include <type_traits>
 #include <utility>
 
 namespace neofs::sdk::hdfs {
@@ -8,11 +9,20 @@ static FileStatus Attributes(std::string path, const FileInfo& row) {
           row.modification_time_ms, row.access_time_ms};
 }
 
+Status FileSystem::GetScheme(std::string& scheme) const { return client_.GetScheme(scheme); }
 Status FileSystem::GetUri(std::string& uri) const { return client_.GetUri(uri); }
-Status FileSystem::GetWorkingDirectory(std::string& path) const { return client_.GetWorkingDirectory(path); }
+Status FileSystem::GetHomeDirectory(std::string& home) const {
+  return qualifier_ ? qualifier_->MakeQualified("/", home) : client_.ResolvePath("/", home);
+}
+Status FileSystem::GetWorkingDirectory(std::string& path) const {
+  return qualifier_ ? qualifier_->MakeQualified(".", path) : client_.GetWorkingDirectory(path);
+}
 Status FileSystem::SetWorkingDirectory(std::string_view path) const { return client_.SetWorkingDirectory(path); }
 Status FileSystem::ResolvePath(std::string_view path, std::string& absolute) const {
-  return client_.ResolveExistingPath(path, absolute);
+  if (!qualifier_) return client_.ResolveExistingPath(path, absolute);
+  std::string resolved;
+  auto s = client_.ResolveExistingPath(path, resolved);
+  return s.ok() ? qualifier_->MakeQualified(resolved, absolute) : s;
 }
 Status FileSystem::HasPathCapability(std::string_view path, std::string_view capability, bool& supported) const {
   return client_.HasPathCapability(path, capability, supported);
@@ -28,6 +38,12 @@ Status FileSystem::GetStatus(FsStatus& out) const {
   if (s.ok()) out = {usage.capacity_bytes, usage.used.physical_bytes, usage.remaining_bytes};
   return s;
 }
+Status FileSystem::GetUsed(std::string_view path, uint64_t& bytes) const {
+  ContentSummary summary;
+  auto s = client_.GetContentSummary(path, summary);
+  if (s.ok()) bytes = summary.length;
+  return s;
+}
 Status FileSystem::GetFileStatus(std::string_view path, FileStatus& out) const {
   // Capture the shared working directory once. Use that same absolute path
   // for the lookup and its result even if another thread changes the cwd.
@@ -36,6 +52,7 @@ Status FileSystem::GetFileStatus(std::string_view path, FileStatus& out) const {
   if (!s.ok()) return s;
   FileInfo row;
   s = client_.Stat(absolute, row);
+  if (s.ok() && qualifier_) s = qualifier_->MakeQualified(absolute, absolute);
   if (s.ok()) out = Attributes(std::move(absolute), row);
   return s;
 }
@@ -45,8 +62,21 @@ Status FileSystem::IsDirectory(std::string_view path, bool& found) const { retur
 Status FileSystem::Delete(std::string_view path, bool recursive) const {
   return recursive ? client_.RemoveTree(path) : client_.Remove(path);
 }
+Status FileSystem::Delete(std::string_view path, bool recursive, bool& removed) const {
+  if (recursive) return client_.RemoveTree(path, removed);
+  auto s = client_.Remove(path);
+  if (!s.ok() && s.code != KYTESTORE_NOT_FOUND) return s;
+  removed = s.ok();
+  return {};
+}
 Status FileSystem::Rename(std::string_view source, std::string_view destination) const {
   return client_.Move(source, destination);
+}
+Status FileSystem::Rename(std::string_view source, std::string_view destination, bool& renamed) const {
+  auto s = client_.Move(source, destination);
+  if (!s.ok() && s.code != KYTESTORE_NOT_FOUND && s.code != KYTESTORE_ALREADY_EXISTS) return s;
+  renamed = s.ok();
+  return {};
 }
 Status FileSystem::Rename(std::string_view source, std::string_view destination, RenameMode mode) const {
   if (mode != RenameMode::kNoReplace && mode != RenameMode::kReplace) return {KYTESTORE_INVALID_ARGUMENT, {}};
@@ -75,6 +105,10 @@ Status StatusIterator::Next(std::optional<LocatedFileStatus>& out) {
       out.reset();
       return {};
     }
+    if (qualifier_) {
+      s = qualifier_->MakeQualified(path, path);
+      if (!s.ok()) return s;
+    }
     if (filter_ && !filter_(path)) continue;
     out = LocatedFileStatus{Attributes(std::move(path), *row), BlockList::ForFile(*row)};
     return {};
@@ -94,47 +128,59 @@ Status StatusIterator::Next(std::optional<FileStatus>& out) {
 Status FileSystem::ListStatusIterator(std::string_view path, StatusIterator& out, uint32_t page_size,
                                       PathFilter filter) const {
   auto s = client_.ListStatusIterator(path, out.cursor_, page_size);
-  if (s.ok()) out.filter_ = std::move(filter);
+  if (s.ok()) {
+    out.filter_ = std::move(filter);
+    out.qualifier_ = qualifier_;
+  }
   return s;
 }
 Status FileSystem::ListFiles(std::string_view path, bool recursive, StatusIterator& out, uint32_t page_size) const {
   auto s = client_.ListStatusIterator(path, out.cursor_, page_size, recursive, true);
-  if (s.ok()) out.filter_ = {};
+  if (s.ok()) {
+    out.filter_ = {};
+    out.qualifier_ = qualifier_;
+  }
   return s;
 }
-static Client::Visitor Located(const FileSystem::LocatedVisitor& visit, const PathFilter& filter) {
+// Format only the path returned by the native page. Neither path qualification
+// nor logical block listing needs another lookup. Visitors run synchronously.
+template <class Visit>
+static Client::Visitor Forward(const Client* qualifier, const Visit& visit, const PathFilter& filter = {}) {
   if (!visit) return {};
-  return [&visit, &filter](std::string_view name, const FileInfo& row) {
+  return [qualifier, &visit, &filter](std::string_view name, const FileInfo& row) {
+    std::string path;
+    if (qualifier) {
+      auto s = qualifier->MakeQualified(name, path);
+      if (!s.ok()) return s;
+      name = path;
+    }
     if (filter && !filter(name)) return Status{};
-    return visit({Attributes(std::string(name), row), BlockList::ForFile(row)});
+    if (!qualifier) path.assign(name);
+    auto status = Attributes(std::move(path), row);
+    if constexpr (std::is_same_v<Visit, FileSystem::LocatedVisitor>)
+      return visit({std::move(status), BlockList::ForFile(row)});
+    else
+      return visit(status);
   };
 }
 Status FileSystem::ListLocatedStatus(std::string_view path, const PathFilter& filter,
                                      const LocatedVisitor& visit) const {
-  return client_.ListStatus(path, Located(visit, filter));
+  return client_.ListStatus(path, Forward(qualifier_, visit, filter));
 }
 Status FileSystem::ListFilesLocated(std::string_view path, bool recursive, const LocatedVisitor& visit) const {
-  return client_.ListFiles(path, recursive, Located(visit, {}));
+  return client_.ListFiles(path, recursive, Forward(qualifier_, visit));
 }
 Status FileSystem::SetTimes(std::string_view path, int64_t mtime_ms, int64_t atime_ms) const {
   return client_.SetTimes(path, mtime_ms, atime_ms);
 }
+Status FileSystem::Mkdir(std::string_view path) const { return client_.Mkdir(path); }
 Status FileSystem::Mkdirs(std::string_view path) const { return client_.MkdirAll(path); }
 Status FileSystem::GetContentSummary(std::string_view path, ContentSummary& summary) const {
   return client_.GetContentSummary(path, summary);
 }
 
-// Reuse the attributes already returned in each native listing page.
-// Preserve the native visitor validation and cancellation status.
-static Client::Visitor Forward(const FileSystem::Visitor& visit, const PathFilter& filter = {}) {
-  if (!visit) return {};
-  return [&visit, &filter](std::string_view path, const FileInfo& row) {
-    if (filter && !filter(path)) return Status{};
-    return visit(Attributes(std::string(path), row));
-  };
-}
 Status FileSystem::ListStatus(std::string_view path, const PathFilter& filter, const Visitor& visit) const {
-  return client_.ListStatus(path, Forward(visit, filter));
+  return client_.ListStatus(path, Forward(qualifier_, visit, filter));
 }
 Status FileSystem::ListStatus(std::span<const std::string_view> paths, const PathFilter& filter,
                               const Visitor& visit) const {
@@ -146,16 +192,16 @@ Status FileSystem::ListStatus(std::span<const std::string_view> paths, const Pat
   return {};
 }
 Status FileSystem::GlobStatus(std::string_view pattern, const PathFilter& filter, const Visitor& visit) const {
-  return client_.GlobStatus(pattern, Forward(visit, filter));
+  return client_.GlobStatus(pattern, Forward(qualifier_, visit, filter));
 }
 Status FileSystem::ListStatus(std::string_view path, const Visitor& visit) const {
-  return client_.ListStatus(path, Forward(visit));
+  return client_.ListStatus(path, Forward(qualifier_, visit));
 }
 Status FileSystem::GlobStatus(std::string_view pattern, const Visitor& visit) const {
-  return client_.GlobStatus(pattern, Forward(visit));
+  return client_.GlobStatus(pattern, Forward(qualifier_, visit));
 }
 Status FileSystem::ListFiles(std::string_view path, bool recursive, const Visitor& visit) const {
-  return client_.ListFiles(path, recursive, Forward(visit));
+  return client_.ListFiles(path, recursive, Forward(qualifier_, visit));
 }
 Status FileSystem::CreateNewFile(std::string_view path) const {
   bool created;
@@ -179,7 +225,7 @@ Status FileSystem::Open(std::string_view path, uint32_t buffer_bytes, InputStrea
   if (s.ok()) stream.buffer_bytes_ = buffer_bytes;
   return s;
 }
-Status FileSystem::Create(std::string_view path, OutputStream& stream) const { return Create(path, false, stream); }
+Status FileSystem::Create(std::string_view path, OutputStream& stream) const { return Create(path, true, stream); }
 Status FileSystem::Create(std::string_view path, bool overwrite, OutputStream& stream) const {
   return stream.Bind(client_, path, overwrite ? Stream::Mode::Replace : Stream::Mode::Create, true);
 }

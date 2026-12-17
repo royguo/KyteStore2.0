@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+jar="@jar@"
+lib="@out@"
+if [[ -n ${NEOFS_JAVA_TEST_ROOT:-} ]]; then
+    jar="$NEOFS_JAVA_TEST_ROOT/java/neofs-hadoop.jar"
+    lib="$NEOFS_JAVA_TEST_ROOT/@CMAKE_INSTALL_LIBDIR@"
+fi
+exec "@Java_JAVA_EXECUTABLE@" -ea -Xcheck:jni -Xmx256m "-Djava.library.path=$lib" \
+    -cp "$jar:@out@/tests:@hadoop_cp@" io.kytestore.neofs.Contract "$@"

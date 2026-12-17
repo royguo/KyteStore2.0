@@ -18,6 +18,13 @@ Status InputStream::ReadFully(uint64_t offset, size_t length, std::string& data)
 Status InputStream::ReadVectored(std::span<const ReadRange> ranges, std::vector<std::string>& data) const {
   return client_ ? client_->ReadRanges(file_, ranges, data) : Status{KYTESTORE_CLOSED, {}};
 }
+Status InputStream::GetVisibleLength(uint64_t& bytes) const {
+  if (!client_) return {KYTESTORE_CLOSED, {}};
+  FileInfo info;
+  auto s = client_->FStat(file_, info);
+  if (s.ok()) bytes = info.size;
+  return s;
+}
 Status InputStream::Available(uint64_t& bytes) const {
   return client_ ? client_->Available(file_, bytes) : Status{KYTESTORE_CLOSED, {}};
 }

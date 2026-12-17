@@ -62,6 +62,12 @@ neofs_status_t neofs_open_with_extent_cache(const neofs_options_t* options, uint
   });
 }
 void neofs_client_free(neofs_client_t* value) { delete value; }
+neofs_status_t neofs_get_scheme(neofs_client_t* c, char* buffer, size_t capacity, size_t* required) {
+  return Call([&]() -> Status {
+    Require(c);
+    return Text(buffer, capacity, required, [&](auto& x) { return c->sdk->GetScheme(x); });
+  });
+}
 neofs_status_t neofs_get_uri(neofs_client_t* c, char* buffer, size_t capacity, size_t* required) {
   return Call([&]() -> Status {
     Require(c);

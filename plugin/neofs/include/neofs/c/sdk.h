@@ -26,6 +26,7 @@ void neofs_client_free(neofs_client_t* value);
 
 // Filesystem identity and paths. String sizes include the trailing NUL.
 // A NULL buffer with zero capacity returns OUT_OF_RANGE and the required size.
+neofs_status_t neofs_get_scheme(neofs_client_t* c, char* buffer, size_t capacity, size_t* required);
 neofs_status_t neofs_get_uri(neofs_client_t* c, char* buffer, size_t capacity, size_t* required);
 neofs_status_t neofs_get_working_directory(neofs_client_t* c, char* buffer, size_t capacity, size_t* required);
 neofs_status_t neofs_resolve_path(neofs_client_t* c, const char* path, char* buffer, size_t capacity, size_t* required);
@@ -57,13 +58,18 @@ neofs_status_t neofs_get_file_blocks(neofs_client_t* c, const char* path, uint64
                                      neofs_block_list_t* out);
 // Zero-based index in the returned list. Offsets and lengths describe whole logical blocks.
 neofs_status_t neofs_block_at(const neofs_block_list_t* blocks, uint64_t index, uint64_t* offset, uint64_t* length);
-// Remove ordinary descendants first. Partial success is possible. Serialize tree edits.
+// Remove local and striped directories, children first. An interrupted walk can leave
+// frozen directories. Check that the root is the same inode before resuming by path.
+// Only an initially missing target succeeds with removed=0.
+neofs_status_t neofs_remove_tree_with_result(neofs_client_t* c, const char* path, uint8_t* removed);
 neofs_status_t neofs_remove_tree(neofs_client_t* c, const char* path);
 // Move into an existing directory or to an unused name. Never replace a target.
 neofs_status_t neofs_move(neofs_client_t* c, const char* source, const char* destination);
 neofs_status_t neofs_remove(neofs_client_t* c, const char* path);
 
-// A stripe count of 1 selects a local directory. NEOFS_ALL_SHARDS explicitly selects the permanent layout.
+// Accept an existing directory. Never create missing parents.
+neofs_status_t neofs_ensure_directory(neofs_client_t* c, const char* path);
+// A stripe count of 1 selects a local directory. NEOFS_ALL_SHARDS selects every shard.
 neofs_status_t neofs_mkdir(neofs_client_t* c, const char* path, uint32_t stripes, neofs_file_info_t* out);
 neofs_status_t neofs_rmdir(neofs_client_t* c, const char* path);
 neofs_status_t neofs_unlink(neofs_client_t* c, const char* path);
@@ -148,6 +154,8 @@ neofs_status_t neofs_fstat(neofs_client_t* c, const neofs_file_t* file, neofs_fi
 neofs_status_t neofs_get_file_flags(neofs_client_t* c, const neofs_file_t* file, neofs_file_flags_t* out);
 neofs_status_t neofs_set_append(neofs_client_t* c, const neofs_file_t* file, uint8_t enable);
 neofs_status_t neofs_renew_file(neofs_client_t* c, const neofs_file_t* file);
+// Local ordering of sequential writes only. No owner RPC.
+neofs_status_t neofs_flush(neofs_client_t* c, const neofs_file_t* file);
 neofs_status_t neofs_sync(neofs_client_t* c, const neofs_file_t* file);
 neofs_status_t neofs_data_sync(neofs_client_t* c, const neofs_file_t* file);
 neofs_status_t neofs_close_file(neofs_client_t* c, const neofs_file_t* file);

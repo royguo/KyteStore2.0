@@ -1,0 +1,17 @@
+# Build and test dependencies only. Supply NEOFS_HADOOP_CLASSPATH for offline builds.
+function(hadoop_jar group artifact version digest)
+  set(name "${artifact}-${version}.jar")
+  set(path "${CMAKE_CURRENT_BINARY_DIR}/hadoop/${name}")
+  file(DOWNLOAD "https://repo.maven.apache.org/maven2/${group}/${artifact}/${version}/${name}" "${path}"
+       EXPECTED_HASH "SHA256=${digest}" TLS_VERIFY ON TIMEOUT 120)
+  list(APPEND hadoop_cp "${path}")
+  set(hadoop_cp "${hadoop_cp}" PARENT_SCOPE)
+endfunction()
+hadoop_jar(org/apache/hadoop hadoop-client-api 3.4.2 607c0299f4df33013bd0a0f37c8cf255c635bbaddd247b8fec68c210cc17d19f)
+if(BUILD_TESTING)
+  hadoop_jar(org/apache/hadoop hadoop-client-runtime 3.4.2 18d071c7f72f8a946677b398a57af9c7afa2dd41a81023c310f99373fec200b3)
+  hadoop_jar(org/slf4j slf4j-api 1.7.36 d3ef575e3e4979678dc01bf1dcce51021493b4d11fb7f1be8ad982877c16a1c0)
+  hadoop_jar(org/slf4j slf4j-nop 1.7.36 c214958b07816cb4412b30c7bdbd4308ffdc6ba2a83767b8f3a9229cbd9274d6)
+  hadoop_jar(commons-logging commons-logging 1.3.5 6d7a744e4027649fbb50895df9497d109f98c766a637062fe8d2eabbb3140ba4)
+endif()
+list(JOIN hadoop_cp ":" hadoop_cp)

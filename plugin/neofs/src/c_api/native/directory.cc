@@ -40,6 +40,12 @@ neofs_status_t neofs_remove(neofs_client_t* c, const char* path) {
     return c->sdk->Remove(path);
   });
 }
+neofs_status_t neofs_ensure_directory(neofs_client_t* c, const char* path) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return c->sdk->Mkdir(path);
+  });
+}
 neofs_status_t neofs_mkdir(neofs_client_t* c, const char* path, uint32_t stripes, neofs_file_info_t* out) {
   return Call([&]() -> Status {
     Require(c && path);
@@ -291,6 +297,12 @@ neofs_status_t neofs_move(neofs_client_t* c, const char* source, const char* des
   return Call([&]() -> Status {
     Require(c && source && destination);
     return c->sdk->Move(source, destination);
+  });
+}
+neofs_status_t neofs_remove_tree_with_result(neofs_client_t* c, const char* path, uint8_t* removed) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(removed, [&](bool& value) { return c->sdk->RemoveTree(path, value); });
   });
 }
 neofs_status_t neofs_remove_tree(neofs_client_t* c, const char* path) {
