@@ -16,8 +16,8 @@ inline Status Dispatch(auto resolve, auto send, auto wait, bool retry = false) {
     if (s.code == KYTESTORE_NOT_FOUND) return Error(KYTESTORE_UNAVAILABLE);  // Known vacant shard.
     if (s.ok()) s = send(owner);
     if (s.code != KYTESTORE_UNAVAILABLE || attempt == 11) return s;
-    // Cover one background route refresh interval. The first six waits
-    // total 315 ms. Cap later waits so a busy directory cannot spin.
+    // Allow a background refresh to race these retries. The total wait
+    // of 1,515 ms can end before the next membership heartbeat.
     wait(std::chrono::milliseconds(attempt < 6 ? 5u << attempt : 240u));
   }
 }

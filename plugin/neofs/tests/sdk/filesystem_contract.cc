@@ -1,8 +1,8 @@
 #include <future>
 
 #include "../owner.h"
-#include "sdk/lease/file_renewal.h"
 #include "sdk/lease/recovery.h"
+#include "sdk/lease/token_renewal.h"
 #include "sdk/path/paths.h"
 
 namespace neofs::test {
@@ -38,7 +38,7 @@ static void WriterAdmission() {
   o.Call(ByLease(first, Op::PWrite, "o"));
   // Changing the token tag cannot turn an existing reader into a writer.
   auto fake = reader;
-  fake.token &= ~kReaderToken;
+  fake.token &= ~kReadOnlyPin;
   o.Call(ByLease(fake, Op::Append, "x"), KYTESTORE_CLOSED);
   o.Restart();
   auto before = o.fs->Counters().syncs;
@@ -547,8 +547,9 @@ static void Renewal() {
   std::atomic<unsigned> calls = 0;
   std::shared_ptr<void> abandoned;
   {
-    sdk::internal::FileRenewal keeper(
-        [&](auto keys, auto codes) {
+    sdk::internal::TokenRenewal keeper(
+        [&](uint16_t shard, auto keys, auto codes) {
+          CHECK(!shard);
           CHECK(keys.size() == 1 && codes.size() == 1);
           auto key = keys.front();
           CHECK(key.inode == 65536 && key.token == 1);

@@ -27,6 +27,8 @@ inline ResourceLimits ClientBudget() {
 // for the single-host harness and fail SDK validation on an invalid override.
 inline void ConfigureClient(Options& options) {
   options.resources = ClientBudget();
+  options.cache_extents = EnvironmentNumber("NEOFS_BENCH_EXTENT_CACHE", 1) != 0;
+  options.extent_cache_capacity_bytes = uint64_t{EnvironmentNumber("NEOFS_BENCH_EXTENT_CACHE_MIB", 0)} << 20;
   // A bad override must never silently direct a write into the default filesystem.
   const auto ns = EnvironmentNumber("NEOFS_BENCH_NAMESPACE_ID", options.namespace_id);
   if (!ns || ns > UINT16_MAX) std::exit(2);

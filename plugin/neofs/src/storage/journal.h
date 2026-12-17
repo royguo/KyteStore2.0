@@ -2,7 +2,6 @@
 
 #include <chrono>
 #include <functional>
-#include <list>
 
 #include "components/block_map.h"
 #include "components/fanout.h"

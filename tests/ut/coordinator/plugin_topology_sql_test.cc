@@ -50,6 +50,8 @@ class Catalog {
       if (null_cell.exchange(false)) result.rows = {{std::nullopt}};
     } else {
       assert(p.size() == 3);
+      if (key.ends_with("m")) ++scans;
+      if (null_cell.exchange(false)) return {"SELECT", {{key, std::nullopt}}, "", false, 17, true};
       for (auto it = work_.lower_bound(key); it != work_.end() && it->first < *p[2]; ++it)
         result.rows.push_back({it->first, it->second});
     }
@@ -59,6 +61,7 @@ class Catalog {
     std::lock_guard lock(mutex_);
     rows_[key] = value;
   }
+  std::atomic<unsigned> scans{0};             // Range scans across all member records.
   std::atomic<bool> snapshot{false};          // The last transaction used one repeatable-read membership snapshot.
   std::atomic<bool> abort_commit{true};       // Force a serialization abort on the first join.
   std::atomic<bool> null_cell{false};         // Simulate a corrupt returned record.
@@ -124,6 +127,85 @@ static void ResourceFaults(Catalog& db, SqlCoordinatorStore& first, SqlCoordinat
   db.Damage(scope + "v", "V1/invalid");
   assert(first.ResourceTopology(read, reply).code == Code::kCorruption);
 }
+static void ConditionalRoutes(Catalog& db, SqlCoordinatorStore& a, SqlCoordinatorStore& b) {
+  using topology::Op;
+  using topology::Request;
+  const auto start = db.now.load();
+  Request reader{Op::Join, 42, 11, "cache-check", 1, std::string(32, 'a'), {0, 1, 9001, 0, 1, 0}, 1000};
+  auto writer = reader;
+  writer.incarnation.assign(32, 'b');
+  writer.member.read_only = 0;
+  writer.member.port++;
+  writer.ttl_ms = 10;
+  topology::Reply reply;
+  assert(a.PluginTopology(reader, reply).ok());
+  reader.op = Op::Renew;
+  reader.member.sdk_id = 1;
+  reader.known_revision = 1;
+  const auto heartbeat = [&] {
+    ++reader.sequence;
+    assert(a.PluginTopology(reader, reply).ok());
+    assert(!db.snapshot && reply.remaining_ms == reader.ttl_ms);
+    a.AttachRoutes(reader, reply);
+  };
+  heartbeat();
+  assert(reply.revision == 1 && reply.members.empty());
+  auto scans = db.scans.load();
+  for (unsigned i = 0; i < 10; ++i) {
+    heartbeat();
+    assert(reply.revision == 1 && reply.members.empty() && reply.masks.empty());
+  }
+  assert(db.scans == scans);  // Renewals never enumerate members on an unchanged, unexpired snapshot.
+
+  assert(b.PluginTopology(writer, reply).ok());
+  scans = db.scans.load();  // Join itself enumerated the group to reject conflicting writers.
+  writer.member.sdk_id = reply.member.sdk_id;
+  heartbeat();
+  assert(db.scans == scans + 1 && reply.revision == 2 && reply.members.size() == 2);
+  reader.known_revision = reply.revision;
+  // Renew a different member on a second Coordinator. At the original
+  // expiry the first Coordinator must recheck but not send identical routes.
+  db.now = start + 5000;
+  writer.op = Op::Renew;
+  writer.sequence = 1;
+  assert(b.PluginTopology(writer, reply).ok());
+  db.now = start + 10000;
+  heartbeat();
+  assert(db.scans == scans + 2 && reply.revision == 2 && reply.members.empty());
+  db.now = start + 14999;
+  heartbeat();
+  assert(db.scans == scans + 2 && reply.revision == 2);
+  db.now = start + 15000;
+  heartbeat();
+  assert(db.scans == scans + 3 && reply.revision == 3 && reply.members.size() == 1);
+  reader.known_revision = reply.revision;
+  // A delayed Leave cleans an already invisible row without counting it twice.
+  writer.op = Op::Leave;
+  assert(b.PluginTopology(writer, reply).ok() && b.PluginTopology(writer, reply).ok());
+  heartbeat();
+  assert(reply.revision == 3 && reply.members.empty());
+
+  writer.op = Op::Join;
+  writer.incarnation.assign(32, 'c');
+  writer.member.sdk_id = writer.sequence = 0;
+  assert(b.PluginTopology(writer, reply).ok() && reply.member.sdk_id == 3);
+  writer.member.sdk_id = 3;
+  heartbeat();
+  assert(reply.revision == 4 && reply.members.back().sdk_id == 3);
+  writer.op = Op::Leave;
+  assert(b.PluginTopology(writer, reply).ok());
+  reader.known_revision = 4;
+  heartbeat();
+  assert(reply.revision == 5 && reply.members.size() == 1);
+  const auto prefix = topology::Directory::Prefix(reader);
+  db.Damage(prefix + "h/left", "KTL1/3");
+  reader.op = Op::List;
+  reader.known_revision = 0;
+  assert(a.PluginTopology(reader, reply).code == Code::kCorruption);
+  db.Damage(prefix + "h/left", "KTL1/4");
+  assert(a.PluginTopology(reader, reply).code == Code::kCorruption);
+  db.now = start;
+}
 static void PlacementRecords() {
   using namespace kyte::coordinator::topology;
   Record writer{{1, 1, 8123, 0, 0, 255}, std::string(32, 'b'), 2, 6000, 0};
@@ -148,6 +230,7 @@ void Run() {
   postgres_peer::Peer peer([&](auto q, const auto& p) { return db.Answer(q, p); }, 2);
   SqlCoordinatorStore a(peer.Options(), 42), b(peer.Options(), 42);
   PluginTopologyContract(a, b);
+  ConditionalRoutes(db, a, b);
   MisplacedMember(db, a, b);
   ResourceTopologyContract(a, b);
   ResourceFaults(db, a, b);

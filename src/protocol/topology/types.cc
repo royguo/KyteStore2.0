@@ -35,6 +35,7 @@ Result Request::Validate() const {
   if (!cluster || !ns || !shards || group.empty() || group.size() > 128 ||
       std::any_of(group.begin(), group.end(), [](unsigned char c) { return c < 32 || c == 127; }))
     return {Code::kInvalidArgument, "invalid topology scope"};
+  if (known_revision && op != Op::Renew) return {Code::kInvalidArgument, "unexpected topology revision"};
   if (op != Op::Join && !mask.empty()) return {Code::kInvalidArgument, "unexpected placement"};
   if (op == Op::List) return {};
   uint64_t high, low;

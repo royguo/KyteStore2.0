@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(NeoFS VERSION 0.1.0 LANGUAGES C CXX)
 include(CTest)
+option(NEOFS_TEST_SDSL "Check packed numeric page boundaries against NeoFS key order" OFF)
 include(GNUInstallDirs)
 set(KYTESTORE_SDK_ROOT "" CACHE PATH "Installed KyteStore SDK prefix")
 unset(KyteStoreClient_DIR CACHE)
@@ -16,6 +17,27 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 elseif(runtime STREQUAL "libcxx")
   message(FATAL_ERROR "Use Clang for a libc++ SDK")
 endif()
+# Keep Folly out of the SDK, its exported targets and the client wire implementation.
+# Only build the sources needed by F14 and small_vector, including debug and exception paths.
+set(folly_root "${CMAKE_CURRENT_SOURCE_DIR}/third_party/folly")
+if(NOT EXISTS "${folly_root}/folly/container/F14Map.h")
+  message(FATAL_ERROR "Run git submodule update --init --depth 1 -- third_party/folly in plugin/neofs")
+endif()
+find_path(NEOFS_BOOST_INCLUDE_DIR boost/operators.hpp HINTS ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES} REQUIRED)
+# The standalone sanitizer runner uses the same set of upstream translation units.
+set(folly_manifest "${CMAKE_CURRENT_SOURCE_DIR}/third_party/folly.sources")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${folly_manifest}")
+file(STRINGS "${folly_manifest}" folly_sources)
+list(TRANSFORM folly_sources PREPEND "${folly_root}/")
+add_library(neofs_folly STATIC ${folly_sources})
+# Exception.h uses std::memcpy without including <cstring> on libstdc++.
+target_compile_options(neofs_folly PRIVATE -include cstring)
+target_include_directories(neofs_folly SYSTEM PUBLIC "${folly_root}" "${NEOFS_BOOST_INCLUDE_DIR}")
+target_compile_features(neofs_folly PUBLIC cxx_std_20)
+target_compile_definitions(neofs_folly PUBLIC FOLLY_NO_CONFIG=1 FOLLY_HAVE_WEAK_SYMBOLS=1)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  target_compile_options(neofs_folly PUBLIC "-stdlib=${stdlib}")
+endif()
 add_compile_options(-Wall -Wextra -Wpedantic)
 # Compile the adapter against the same headers an external application gets.
 # It has no include path for the private RPC, storage or client implementation.
@@ -30,9 +52,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_compile_options(neofs_hdfs_adapter PRIVATE "-stdlib=${stdlib}")
 endif()
 add_library(neofs_sdk STATIC
-  src/sdk/client.cc src/sdk/file.cc src/sdk/lease/recovery.cc src/sdk/directory.cc src/sdk/batch.cc
+  src/sdk/client.cc src/sdk/file.cc src/sdk/lease/recovery.cc src/sdk/lease/token_renewal.cc src/sdk/lease/client_tokens.cc src/sdk/directory.cc src/sdk/batch.cc
   src/sdk/path/temporary.cc src/sdk/path/remove.cc src/sdk/path/glob.cc
-  src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc
+  src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc src/sdk/io/extent_cache.cc
   src/sdk/rpc/read_rpc.cc src/sdk/rpc/inode_client.cc
   $<TARGET_OBJECTS:neofs_hdfs_adapter>
   src/format/superblock.cc src/format/catalog.cc src/resources.cc src/protocol.cc src/components/fanout.cc)
@@ -65,7 +87,7 @@ add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/i
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/content.cc
   src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)
 target_include_directories(neofs_metadata PUBLIC src)
-target_link_libraries(neofs_metadata PUBLIC neofs_sdk)
+target_link_libraries(neofs_metadata PUBLIC neofs_sdk neofs_folly)
 add_executable(neofs_metaserver src/server/main.cc src/server/service.cc src/server/transaction.cc src/storage/blob.cc)
 target_link_libraries(neofs_metaserver PRIVATE neofs_metadata Threads::Threads)
 # Retain the selected SDK layout after moving output/ to another host. A custom prefix uses the loader search path.
@@ -83,6 +105,7 @@ foreach(profile release debug)
   endif()
 endforeach()
 install(TARGETS neofs_metaserver RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES "${folly_root}/LICENSE" DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/neofs/folly)
 install(TARGETS neofs_c EXPORT NeoFSTargets LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(TARGETS neofs_sdk EXPORT NeoFSTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
@@ -90,6 +113,17 @@ install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 install(EXPORT NeoFSTargets NAMESPACE NeoFS:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/NeoFS)
 install(FILES NeoFSConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/NeoFS)
 if(BUILD_TESTING)
+  if(NEOFS_TEST_SDSL)
+    set(sdsl_include "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdsl-lite/include")
+    if(NOT EXISTS "${sdsl_include}/sdsl/int_vector.hpp")
+      message(FATAL_ERROR "Run git submodule update --init --depth 1 -- third_party/sdsl-lite in plugin/neofs")
+    endif()
+    add_executable(neofs_sdsl_model tests/sdsl_model.cc)
+    target_include_directories(neofs_sdsl_model SYSTEM PRIVATE "${sdsl_include}")
+    target_include_directories(neofs_sdsl_model PRIVATE src)
+    target_link_libraries(neofs_sdsl_model PRIVATE neofs_sdk)
+    add_test(NAME neofs_sdsl_model COMMAND neofs_sdsl_model)
+  endif()
   add_executable(neofs_components_ut tests/components.cc src/components/fanout.cc)
   target_compile_features(neofs_components_ut PRIVATE cxx_std_20)
   target_link_libraries(neofs_components_ut PRIVATE Threads::Threads)
@@ -129,6 +163,9 @@ if(BUILD_TESTING)
   add_executable(neofs_ranges_ut tests/ranges.cc)
   target_link_libraries(neofs_ranges_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_ranges_ut COMMAND neofs_ranges_ut)
+  add_executable(neofs_token_ut tests/sdk/tokens.cc)
+  target_link_libraries(neofs_token_ut PRIVATE neofs_metadata)
+  add_test(NAME neofs_token_ut COMMAND neofs_token_ut)
   add_executable(neofs_data_reader_ut tests/sdk/data_reader.cc)
   target_link_libraries(neofs_data_reader_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_data_reader_ut COMMAND neofs_data_reader_ut)
@@ -197,6 +234,8 @@ if(BUILD_TESTING)
   target_link_libraries(neofs_async_read_ut PRIVATE neofs_sdk)
   add_test(NAME neofs_async_read_ut COMMAND neofs_async_read_ut)
   set_tests_properties(neofs_async_read_ut PROPERTIES TIMEOUT 20)
+  add_executable(neofs_token_cluster tests/integration/tokens.cc)
+  target_link_libraries(neofs_token_cluster PRIVATE neofs_sdk)
   add_executable(neofs_sdk_cluster tests/integration/sdk_cluster.cc tests/integration/filesystem.cc)
   target_link_libraries(neofs_sdk_cluster PRIVATE neofs_sdk)
   add_executable(neofs_probe tests/integration/probe.cc)

@@ -37,6 +37,12 @@ static void contract(void) {
   options.coordinator_endpoints = "127.0.0.1:1";
   CHECK(neofs_open(&options, &c) == KYTESTORE_INVALID_ARGUMENT && !c);
   CHECK(neofs_open(NULL, NULL) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(options.cache_extents);
+  options.cpu_cores = 1;
+  options.memory_bytes = 128ull << 20;
+  CHECK(neofs_open_with_extent_cache(&options, UINT64_MAX, &c) == KYTESTORE_INVALID_ARGUMENT && !c);
+  CHECK(strstr(neofs_last_error(), "extent_cache_capacity_bytes"));
+  CHECK(neofs_get_extent_cache_stats(NULL, NULL) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_read_fully(NULL, NULL, 0, NULL, 0) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_stat(NULL, "/", NULL) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_future_get(NULL, NULL) == KYTESTORE_INVALID_ARGUMENT);
@@ -57,7 +63,11 @@ static void exercise(const char* endpoint) {
   options.cpu_cores = 2;
   options.memory_bytes = 128ull << 20;
   neofs_client_t* c = NULL;
-  OK(neofs_open(&options, &c));
+  OK(neofs_open_with_extent_cache(&options, 32ull << 20, &c));
+  neofs_extent_cache_stats_t cache;
+  CHECK(neofs_get_extent_cache_stats(c, NULL) == KYTESTORE_INVALID_ARGUMENT);
+  OK(neofs_get_extent_cache_stats(c, &cache));
+  CHECK(cache.capacity_bytes == (32ull << 20) && !cache.used_bytes && !cache.hits && !cache.misses);
   neofs_client_stats_t counters;
   OK(neofs_get_client_stats(c, &counters));
   CHECK(counters.settings.memory_bytes == options.memory_bytes);

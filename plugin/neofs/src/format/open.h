@@ -30,9 +30,11 @@ inline constexpr uint32_t kOpenMask =
 // only 47 bits. Untagged tokens, including older opens, are shared writers.
 // Ordering places every writer before every reader within one inode's lease range.
 inline constexpr uint64_t kSingleWriterToken = uint64_t{1} << 62;
-inline constexpr uint64_t kReaderToken = uint64_t{1} << 63;
+// This durable descriptor pin keeps an unlinked inode reachable. It does
+// not authorize the SDK to reuse a location. Reader grants are volatile.
+inline constexpr uint64_t kReadOnlyPin = uint64_t{1} << 63;
 inline uint64_t LeaseTag(uint32_t flags) {
-  if (flags & kOpenReader) return kReaderToken;
+  if (flags & kOpenReader) return kReadOnlyPin;
   return flags & kOpenSingleWriter ? kSingleWriterToken : 0;
 }
 inline bool ValidOpenFlags(uint32_t flags, bool direct) {

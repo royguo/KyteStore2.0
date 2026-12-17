@@ -9,6 +9,7 @@
 
 #include "../check.h"
 #include "format/records.h"
+#include "restart.h"
 
 namespace neofs::test {
 namespace {
@@ -24,6 +25,11 @@ std::string Pattern(unsigned id, uint64_t pos, uint32_t n) {
     data[i] = static_cast<char>(id * 37u + x + (x >> 8) + (x >> 16) * 23 + (x >> 20) * 47);
   }
   return data;
+}
+static void WaitForRoute(Client& sdk, uint16_t shard) {
+  Stats stats;
+  OK(WaitForOwner([&] { return sdk.GetStats(shard, stats); }, Clock::now,
+                  [](auto delay) { std::this_thread::sleep_for(delay); }));
 }
 void Missing(Client& sdk, const std::string& name) {
   Entry e;
@@ -51,6 +57,7 @@ void Pause(Client& sdk, const std::string& name) {
                      std::printf("paused %u\n", shard);
                      std::fflush(stdout);
                      CHECK(std::getchar() == '\n');
+                     WaitForRoute(sdk, shard);
                      Missing(sdk, name);
                    }
                    out = Pattern(0, p, n);
@@ -90,6 +97,7 @@ void Interrupt(Client& sdk) {
   auto failed = sdk.IngestFiles("/", sources, results, {.rpc_buffer_bytes = 1u << 20});
   CHECK(!failed.ok() && results.size() == sources.size());
   CHECK(std::getchar() == '\n');  // The replacement has recovered the fenced head.
+  WaitForRoute(sdk, 1);
   injecting = false;
   std::vector<FileSource> missing;
   unsigned unknown = 0, confirmed = 0;

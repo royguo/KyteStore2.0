@@ -32,6 +32,10 @@ The optional [Photon build patch](cmake/photon-optional-file-cache.patch) adds a
 
 [KiteCache](plugin/kitecache/README.md) pins a separate, unmodified [RocksDB submodule](plugin/kitecache/third_party/rocksdb) and builds it under a private C++ namespace. Its installation includes RocksDB, LevelDB and range-tree license notices under `share/licenses/kitecache/rocksdb/`. Consumers also link the Snappy package listed above.
 
+## NeoFS Plugin
+
+The [NeoFS MetaServer](plugin/neofs/README.md) statically links the container support sources from [Folly v2025.05.26.00](https://github.com/facebook/folly/tree/v2025.05.26.00). Its distribution includes the Apache 2.0 license under `share/licenses/neofs/folly/`. Building these containers requires [Boost headers](adminserver/licenses/Boost.txt). The optional numeric index test uses the header-only [SDSL v3.0.4](https://github.com/xxsds/sdsl-lite/tree/v3.0.4) under its [BSD 3-Clause license](https://github.com/xxsds/sdsl-lite/blob/v3.0.4/LICENSE). Both repositories are pinned as unmodified submodules. The plugin installs no SDSL binaries or headers.
+
 ## RocksDB distribution
 
 The independently built RocksDB plugin pins RocksDB and gflags as Git submodules. Its archive includes the RocksDB Apache 2.0 and GPL v2 license texts, LevelDB and range-tree notices, the BSD license for gflags linked into db_bench, and the notices from the supplied KyteStore SDK. [Plugin distribution](plugin/rocksdb/README.md) · [RocksDB license terms](https://github.com/meta/rocksdb/tree/v11.14.0#license) · [gflags license](https://github.com/gflags/gflags/blob/v2.3.0/COPYING.txt)

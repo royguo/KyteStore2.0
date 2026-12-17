@@ -52,7 +52,14 @@ Status Read(const Sdk& sdk, uint16_t ns, FilesystemInfo& out) {
 
 static Status Store(const Sdk& sdk, BlobId id, const FilesystemInfo& info) {
   kytestore::BlobHandle writer;
+  // MS can be ready before three distinct ChunkServers become eligible.
+  // Retry only a rejected open on this private candidate. Never replay an
+  // append, an ambiguous open or the fenced publication.
   auto s = sdk.OpenBlob(id, kytestore::BlobOpenMode::Append, writer);
+  for (unsigned delay = 50; s.code == KYTESTORE_UNAVAILABLE && !s.cause_code && delay <= 1600; delay *= 2) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    s = sdk.OpenBlob(id, kytestore::BlobOpenMode::Append, writer);
+  }
   if (!s.ok()) return s;
   const auto bytes = Encode(info);
   kytestore::BlobAppendResult result{};

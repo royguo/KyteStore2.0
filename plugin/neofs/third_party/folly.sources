@@ -1,0 +1,6 @@
+folly/container/detail/F14Table.cpp
+folly/ScopeGuard.cpp
+folly/lang/Exception.cpp
+folly/lang/SafeAssert.cpp
+folly/lang/ToAscii.cpp
+folly/memory/SanitizeLeak.cpp

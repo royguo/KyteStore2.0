@@ -15,6 +15,18 @@ Status Runtime::LoadRoutes(const Deadline& d) {
   const auto start = SystemUtil::MonotonicMillis();
   auto s = client_.runtime->directory.Coordinators().PluginTopology(request, reply, d.Remaining());
   if (!s.ok()) return {static_cast<kytestore_status_t>(s.code), static_cast<kytestore_status_t>(s.cause)};
+  PublishRoutes(reply, start);
+  return {};
+}
+
+void Runtime::PublishRoutes(kyte::coordinator::topology::Reply& reply, uint64_t start) {
+  // Only the heartbeat (or the startup List before it) publishes background routes.
+  // An unchanged revision extends the deadline without reallocating the writer index.
+  if (background_ && revision_ == reply.revision) {
+    std::lock_guard lock(mutex_);
+    cached_until_ = start + options_.route_cache_ms;
+    return;
+  }
   auto next = std::make_shared<TopologySnapshot>();
   next->members_ = std::move(reply.members);
   next->masks_ = std::move(reply.masks);
@@ -24,10 +36,10 @@ Status Runtime::LoadRoutes(const Deadline& d) {
   {
     std::lock_guard lock(mutex_);
     routes_.swap(ready);
+    revision_ = reply.revision;
     cached_until_ = start + options_.route_cache_ms;
     negative_until_ = 0;
   }
-  return {};
 }
 
 void Runtime::RequestRefresh() {
@@ -35,29 +47,6 @@ void Runtime::RequestRefresh() {
   if (requested_) return;
   requested_ = true;
   changed_.notify_all();
-}
-
-void Runtime::WatchRoutes() noexcept {
-  const auto period = std::max(1u, std::min(options_.route_cache_ms / 2, options_.lease_ms / 6));
-  const auto cooldown = std::min(25u, period);
-  std::unique_lock lock(mutex_);
-  auto due = std::chrono::steady_clock::now();
-  while (!stopping_) {
-    const auto earliest = due + std::chrono::milliseconds(cooldown);
-    due += std::chrono::milliseconds(period);
-    changed_.wait_until(lock, due, [this] { return stopping_ || requested_; });
-    if (requested_ && !stopping_) changed_.wait_until(lock, earliest, [this] { return stopping_.load(); });
-    if (stopping_) return;
-    requested_ = false;
-    lock.unlock();
-    try {
-      if (Live()) LoadRoutes(Deadline(uint64_t(options_.timeout_ms) * 1000));
-    } catch (...) {
-      // Keep the old deadline on failure. Expired routes cannot serve traffic.
-    }
-    due = std::chrono::steady_clock::now();
-    lock.lock();
-  }
 }
 
 Status Runtime::CachedTopology(kytestore_topology_snapshot_t* output) {

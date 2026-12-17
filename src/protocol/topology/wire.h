@@ -4,7 +4,7 @@
 namespace kyte::coordinator::topology {
 class Wire : public protocol::ControlFrame {
  public:
-  static bool Matches(const Frame& f) { return std::string_view(f.data(), 4) == "KPT4"; }
+  static bool Matches(const Frame& f) { return std::string_view(f.data(), 4) == "KPT5"; }
   static void Encode(const Request&, Frame&);
   static bool Decode(const Frame&, Request&);
   static void Encode(const Result&, uint64_t cluster, const Reply&, Frame&);

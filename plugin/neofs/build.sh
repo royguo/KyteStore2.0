@@ -4,13 +4,15 @@ dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 build="$dir/build"
 output="$dir/output"
 sdk=
+sdsl_test=OFF
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-4}
 usage() {
-    echo "Usage: $0 --sdk PREFIX [--output DIR] [--build-dir DIR] [--jobs N]"
+    echo "Usage: $0 --sdk PREFIX [--output DIR] [--build-dir DIR] [--jobs N] [--with-sdsl-test]"
 }
 while (($#)); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
+        --with-sdsl-test) sdsl_test=ON; shift ;;
         --sdk|--output|--build-dir|--jobs)
             [[ $# -ge 2 && -n $2 ]] || { usage >&2; exit 2; }
             case "$1" in
@@ -29,7 +31,13 @@ fi
 mkdir -p -- "$build"
 exec 9>"$build/.lock"
 flock -x 9
-cmake -S "$dir" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+if [[ ! -f "$dir/third_party/folly/folly/container/F14Map.h" ]]; then
+    git -C "$dir" submodule update --init --depth 1 -- third_party/folly
+fi
+if [[ $sdsl_test == ON && ! -f "$dir/third_party/sdsl-lite/include/sdsl/int_vector.hpp" ]]; then
+    git -C "$dir" submodule update --init --depth 1 -- third_party/sdsl-lite
+fi
+cmake -S "$dir" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DNEOFS_TEST_SDSL=$sdsl_test" \
     "-DKYTESTORE_SDK_ROOT=$(realpath "$sdk")" "-DCMAKE_INSTALL_PREFIX=$(realpath -m "$output")"
 cmake --build "$build" --parallel "$jobs"
 ctest --test-dir "$build" --output-on-failure --no-tests=error

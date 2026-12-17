@@ -4,12 +4,27 @@
 #include <chrono>
 #include <random>
 
+#include "chaos/restart.h"
 #include "index/filesystem.h"
 #include "memory.h"
 
 namespace neofs::test {
 namespace {
 using Clock = std::chrono::steady_clock;
+static void OwnerRefresh() {
+  using namespace std::chrono_literals;
+  Clock::time_point t{};
+  auto now = [&] { return t; };
+  auto pause = [&](auto delay) { t += delay; };
+  auto unavailable = [] { return Error(KYTESTORE_UNAVAILABLE); };
+  // NM starts just after the previous heartbeat. A fixed two-second wait loses this race.
+  OK(WaitForOwner([&] { return t.time_since_epoch() < 3s ? unavailable() : Status{}; }, now, pause));
+  CHECK(t.time_since_epoch() == 3s);
+  CHECK(WaitForOwner([] { return Error(KYTESTORE_PROTOCOL_ERROR); }, now, pause).code == KYTESTORE_PROTOCOL_ERROR);
+  CHECK(t.time_since_epoch() == 3s);
+  CHECK(WaitForOwner(unavailable, now, pause).code == KYTESTORE_UNAVAILABLE);
+  CHECK(t.time_since_epoch() == 12s);
+}
 uint64_t Elapsed(Clock::time_point start) {
   return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
 }
@@ -199,6 +214,7 @@ void Measure(unsigned chunks, bool cold, unsigned probes) {
 }  // namespace
 }  // namespace neofs::test
 int main(int argc, char**) {
+  neofs::test::OwnerRefresh();
   neofs::test::Survivor();
   neofs::test::Fragmented();
   for (bool cold : {false, true}) neofs::test::Measure(argc > 1 ? 32 : 3, cold, argc > 2 ? 2048 : 0);

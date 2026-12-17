@@ -7,3 +7,9 @@
 [submodule "plugin/kitecache/third_party/rocksdb"]
 	path = plugin/kitecache/third_party/rocksdb
 	url = https://github.com/meta/rocksdb.git
+[submodule "plugin/neofs/third_party/folly"]
+	path = plugin/neofs/third_party/folly
+	url = https://github.com/facebook/folly.git
+[submodule "plugin/neofs/third_party/sdsl-lite"]
+	path = plugin/neofs/third_party/sdsl-lite
+	url = https://github.com/xxsds/sdsl-lite.git

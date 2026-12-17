@@ -1,0 +1,117 @@
+#pragma once
+
+#include <compare>
+#include <map>
+#include <memory>
+#include <mutex>
+
+#include "components/interval_index.h"
+#include "components/segmented_cache.h"
+#include "protocol.h"
+#include "sdk/lease/token_renewal.h"
+
+namespace neofs::sdk::internal {
+// A ticket is local to one SDK. Once its generation changes no in-flight
+// lookup can repopulate the new index, even if the same NM comes back.
+struct ExtentTicket {
+  uint64_t generation = 0;  // Zero disallows admission of the returning map.
+  bool hit = false;         // All requested bytes are mapped locally.
+};
+
+class ExtentCache {
+ public:
+  using Clock = TokenRenewal::Clock;
+  using Time = Clock::time_point;
+  static constexpr auto kLifetime = 3 * TokenRenewal::kPoll;
+  explicit ExtentCache(uint64_t bytes) : files_(bytes) {}
+  // The owner ID comes from the cached CO route. Only a successful NM
+  // heartbeat may extend the local deadline, measured from the send time.
+  uint64_t Begin(uint16_t shard, uint64_t owner);
+  bool Confirm(uint16_t shard, uint64_t owner, uint64_t generation, std::string_view proof, Time sent,
+               Time now = Clock::now());
+  void Forget(uint16_t shard);
+  void ForgetAll();
+  ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, const TokenRenewal&, Reply&,
+                     Time now = Clock::now());
+  void Learn(uint16_t shard, ExtentTicket, const Request&, const Reply&, uint64_t segment_bytes);
+  void Statistics(ClientStats&) const;
+
+ private:
+  struct Grant {
+    uint64_t owner = 0;       // CO-assigned NM peer ID.
+    uint64_t generation = 0;  // Unique across all shard grants on this mount.
+    uint64_t cluster = 0;     // Common high half of validated Blob IDs, zero until first admission.
+    std::string proof;        // Shard, immutable metadata head and committed offset.
+    Time until{};             // Monotonic deadline measured from request send time.
+  };
+  struct Identity {
+    uint64_t generation;  // Captures shard, owner and revision at lookup time.
+    Inode parent;         // Directory for component reads, inode for open descriptions.
+    uint64_t token;       // Zero for a component read.
+    std::string name;     // Empty for an open descriptor.
+    auto operator<=>(const Identity&) const = default;
+  };
+  // SDK memory only. The physical offset fits in the low 37 bits even for
+  // a 128 GiB Blob. The remaining bits count complete 4 KiB blocks.
+  class Run {
+   public:
+    Run(uint64_t begin, uint64_t end, uint64_t blob, uint64_t offset)
+        : block_(begin), blob_(blob), location_(offset | ((end - begin) << kBits)) {}
+    uint64_t Begin() const { return block_; }
+    uint64_t End() const { return block_ + (location_ >> kBits); }
+    uint64_t Blob() const { return blob_; }
+    uint64_t Offset(uint64_t block) const;
+    bool Merge(const Run& other);
+
+   private:
+    static constexpr int kBits = 37;
+    static_assert(KYTESTORE_BLOB_MAX_CAPACITY_BYTES <= (1ULL << kBits));
+    static_assert(KYTESTORE_BLOB_MAX_CAPACITY_BYTES / kMaxFileBytes < (1ULL << (64 - kBits)));
+    uint64_t block_;     // First logical block, full width for sparse files.
+    uint64_t blob_;      // Low half of the immutable Data Blob ID.
+    uint64_t location_;  // Payload byte offset and run length in blocks.
+  };
+  static_assert(sizeof(Run) == 24);
+
+  // A single positioned read has no attributes. Only a checked range
+  // response can authorize batch hits, including the observed EOF.
+  struct Attributes {
+    Inode inode;       // Resolved regular file, including an unlinked open file.
+    uint64_t size;     // Logical file size in bytes at this revision.
+    int64_t created;   // Creation time in Unix milliseconds, or unavailable.
+    int64_t modified;  // Modification time in Unix milliseconds, or unavailable.
+    uint32_t links;    // Number of names at this revision.
+
+    explicit Attributes(const Entry& entry)
+        : inode(entry.inode),
+          size(entry.size),
+          created(entry.creation_time_ms),
+          modified(entry.modification_time_ms),
+          links(entry.nlink) {}
+    Entry Restore() const { return {{}, inode, false, size, links, created, modified}; }
+  };
+  struct File {
+    components::IntervalIndex<Run> runs;     // All complete mappings for this identity, ordered by logical block.
+    std::unique_ptr<Attributes> attributes;  // Shared by all runs once a batch establishes the inode.
+    File(Run run, const Entry* entry) : runs(run) {
+      if (entry) attributes = std::make_unique<Attributes>(*entry);
+    }
+    bool Add(Run, const Entry*);
+  };
+  struct Cost {
+    uint64_t operator()(const Identity& key, const File& file) const {
+      return components::StringBytes(key.name) + file.runs.StorageBytes() + (file.attributes ? sizeof(Attributes) : 0);
+    }
+  };
+  static bool Identify(const Request&, uint16_t row, Identity&, uint64_t& offset, uint32_t& length);
+  bool Lookup(const Request&, const Grant&, const TokenRenewal&, Reply&);
+  void Revoke(Grant&);
+  Grant& Route(uint16_t shard, uint64_t owner);
+  mutable std::mutex mutex_;                                // No RPC, IO or callbacks under this lock.
+  std::map<uint16_t, Grant> grants_;                        // One volatile authorization per touched shard.
+  uint64_t sequence_ = 0;                                   // Mount-local allocation of nonzero grant identities.
+  components::SegmentedCache<Identity, File, Cost> files_;  // One recency slot and byte charge per file identity.
+  uint64_t hits_ = 0, misses_ = 0;                          // Logical ranges in complete hit and fallback groups.
+  uint64_t invalidations_ = 0;                              // Previously granted revisions discarded.
+};
+}  // namespace neofs::sdk::internal

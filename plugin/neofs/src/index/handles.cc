@@ -44,7 +44,7 @@ Status FileSystem::RecoverWriters() {
           for (const auto& [key, row] : view.Rows(scratch)) {
             const auto token = NumberAt(key.name, 9);
             if (!(token & kSingleWriterToken)) continue;
-            if ((token & kReaderToken) || !row.embedded || row.inode != kOpenFiles ||
+            if ((token & kReadOnlyPin) || !row.embedded || row.inode != kOpenFiles ||
                 !single_writers_.insert(key.rank).second)
               valid = false;
           }
@@ -62,7 +62,7 @@ static Status VisitWriters(Tables& t, Inode id, uint64_t from, auto visit) {
   std::vector<std::pair<uint64_t, std::string>> rows;
   do {
     rows.clear();
-    auto s = t.Scan(kOpenFiles, id, from, rows, kMaxBatch, kReaderToken - 1);
+    auto s = t.Scan(kOpenFiles, id, from, rows, kMaxBatch, kReadOnlyPin - 1);
     if (!s.ok()) return s;
     for (const auto& [token, bytes] : rows) {
       uint64_t deadline;

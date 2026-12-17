@@ -1,6 +1,7 @@
 #pragma once
 
-#include <unordered_map>
+#include <folly/container/F14Map.h>
+#include <folly/container/small_vector.h>
 
 #include "storage/journal.h"
 
@@ -24,11 +25,13 @@ inline Status ProbeRow(Journal& journal, Inode table, const Position& key, auto 
 // result is valid only inside consume. Missing pages have an empty view.
 inline Status ProbePages(Journal& journal, size_t count, auto key_at, auto consume) {
   if (!count) return {};
-  std::vector<size_t> next(count);
-  std::unordered_map<const PageKey*, size_t> heads;
-  heads.reserve(count);
-  std::vector<Index::const_iterator> pages;
-  pages.reserve(count);
+  // Adjacent reads often share a single leaf. Allocate the hash table only for additional leaves.
+  // VisitBatch can reorder pages, so identify the first group by its stable index key.
+  const PageKey* first = nullptr;
+  size_t first_head = count;
+  folly::small_vector<size_t, 8> next(count);
+  folly::small_vector<Index::const_iterator, 1> pages;
+  folly::F14ValueMap<const PageKey*, size_t> heads;
   for (size_t i = 0; i < count; ++i) {
     const auto& key = key_at(i);
     auto it = journal.Range(key.directory, key.low);
@@ -36,12 +39,25 @@ inline Status ProbePages(Journal& journal, size_t count, auto key_at, auto consu
       consume(i, PageView{});
       continue;
     }
+    if (!first) {
+      first = &it->first;
+      pages.push_back(it);
+    }
+    if (&it->first == first) {
+      next[i] = std::exchange(first_head, i);
+      continue;
+    }
+    if (heads.empty()) {
+      heads.reserve(count - 1);
+      pages.reserve(count);
+    }
     auto [head, added] = heads.try_emplace(&it->first, count);
     if (added) pages.push_back(it);
     next[i] = std::exchange(head->second, i);
   }
   return journal.VisitBatch(pages, [&](const PageKey& boundary, PageView page) {
-    for (auto i = heads.at(&boundary); i != count; i = next[i]) consume(i, page);
+    const auto head = &boundary == first ? first_head : heads.at(&boundary);
+    for (auto i = head; i != count; i = next[i]) consume(i, page);
   });
 }
 inline Status ProbeRows(Journal& journal, size_t count, auto key_at, auto consume) {

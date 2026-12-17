@@ -6,6 +6,7 @@
 #include "coordinator/membership.h"
 #include "coordinator/topology/assignments.h"
 #include "coordinator/topology/directory.h"
+#include "coordinator/topology/route_cache.h"
 #include "metastore/pool_stats.h"
 
 namespace kyte::coordinator {
@@ -17,6 +18,9 @@ class CoordinatorStore : public Membership {
   virtual Result Schema(SchemaAction) = 0;
   virtual Result PluginTopology(const topology::Request&, topology::Reply&) {
     return {Code::kUnsupported, "topology directory unavailable"};
+  }
+  void AttachRoutes(const topology::Request& request, topology::Reply& renewal) {
+    routes_.Attach(*this, request, renewal);
   }
   virtual Result ResourceTopology(const resources::Request&, resources::Reply&) {
     return {Code::kUnsupported, "resource topology unavailable"};
@@ -41,6 +45,7 @@ class CoordinatorStore : public Membership {
     uint64_t renewals;  // Last renewal counter seen for this disk session in the database.
     uint64_t since;     // Local monotonic time in microseconds when that counter was first observed.
   };
+  topology::RouteCache routes_;  // Shared across connections to this directory.
   std::mutex mutex_;
   std::unordered_map<std::string, Observation> observations_;
 };

@@ -15,7 +15,7 @@ typedef struct {
   uint32_t lease_ms;           // Coordinator membership lifetime. Default 9000 ms, minimum 150 ms.
   uint32_t idle_ms;            // Inbound and outbound idle socket retention. Default 30000 ms.
   uint32_t timeout_ms;         // Per-call budget including discovery, connection and response. Default 1000 ms.
-  uint32_t route_cache_ms;     // Maximum reuse time for a route snapshot. Default 1000 ms, capped by the lease.
+  uint32_t route_cache_ms;     // Maximum reuse, capped by lease. Default two renewal periods in background or 1000 ms.
   uint32_t max_outbound;       // Pooled sockets across all destinations. Default 32.
   uint32_t max_per_peer;       // Concurrent sockets to one SDK. Default two, bounded by max_outbound.
   uint32_t max_inbound;        // Admitted inbound sockets including idle connections. Default 64.
@@ -59,7 +59,8 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_reply_take(kytest
 // Validate local settings before committing a plugin's durable configuration.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_validate_options(kytestore_peer_options_t);
 // Pass a nonempty shard set. Set background to 1 to warm the directory on open and refresh
-// on a dedicated thread. In that mode missing or expired routes return UNAVAILABLE without waiting on Coordinator.
+// on the membership renewal thread. In that mode missing or expired routes return UNAVAILABLE without waiting on
+// Coordinator.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open(
     kytestore_blob_client_t*, kytestore_topology_scope_t, kytestore_peer_options_t, kytestore_shard_placement_t,
     uint8_t background, kytestore_peer_handler_t, void* context, kytestore_peer_t**);

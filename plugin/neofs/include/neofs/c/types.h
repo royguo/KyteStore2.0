@@ -51,6 +51,7 @@ typedef struct {
   uint16_t async_read_workers;        // Zero selects automatic sizing.
   uint32_t max_calls;                 // Foreground slots, zero selects automatic sizing.
   uint8_t auto_renew_files;           // Enabled by neofs_options_init.
+  uint8_t cache_extents;              // Enabled by neofs_options_init. Zero requests owner validation on every read.
 } neofs_options_t;
 
 typedef struct {
@@ -199,6 +200,14 @@ typedef struct {
   neofs_client_settings_t settings;  // Resolved client parameters.
   uint64_t async_peer_rpcs;          // Subset of peer_rpcs accepted by the native asynchronous read transport.
 } neofs_client_stats_t;
+
+typedef struct {
+  uint64_t capacity_bytes;  // Resolved byte limit for mappings on this client, zero when disabled.
+  uint64_t used_bytes;      // Retained index allocations, excluding file data.
+  uint64_t hits;            // Ranges satisfied from the mapping cache.
+  uint64_t misses;          // Ranges in batches requiring an owner lookup.
+  uint64_t invalidations;   // Shard grants discarded since this client opened.
+} neofs_extent_cache_stats_t;
 
 typedef struct {
   uint64_t pages;                  // Live metadata pages across all index types.

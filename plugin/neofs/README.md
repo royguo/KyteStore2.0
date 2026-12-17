@@ -4,6 +4,8 @@ NeoFS provides [native and HDFS-style interfaces](#client-contract) in C++ and C
 
 ## Build and run
 
+[Deployment, reader cache diagnostics and writer recovery](../../docs/guides/plugin-neofs.md)
+
 Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v7, segment format v19 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. The optional direct read protocol uses v29 for ordinary requests and mapped replies, and v30 for grouped handle requests. Earlier prototype data is incompatible. Upgrade clients and owners together. The new operations use optional flags and conditional removal payloads in existing NeoFS frames. They keep the v7/v19 disk formats. Use matching binaries on every owner before enabling single-writer leases. Older owners cannot enforce the new lease modes. Drain live handles before a downgrade. The Peer transport assumes a trusted private network.
 
 From the repository root, with a matching SDK installed under `output/release/sdk`, run
@@ -12,11 +14,14 @@ From the repository root, with a matching SDK installed under `output/release/sd
 ./build.sh --plugin neofs
 ```
 
-The driver requires CMake 3.20+, Ninja, Python 3, a C11 compiler and a C++20 compiler matching the Blob SDK runtime on Linux. It runs the component, resource, superblock, placement, directory, storage, owner service, Blob contract, chaos contract, benchmark counter and model tests before installation. These tests need no running cluster. The installed plugin contains
+The driver requires Git, CMake 3.20+, Ninja, Python 3, Boost headers (`libboost-dev` on Ubuntu), a C11 compiler and a C++20 compiler matching the Blob SDK runtime on Linux. It initializes the pinned [Folly submodule](third_party/folly) on first use. The NM links only the [container support sources](third_party/folly.sources). Applications using the installed C or C++ SDK need neither Folly nor Boost headers.
+
+The build runs the component, resource, superblock, placement, directory, storage, owner service, Blob contract, chaos contract, benchmark counter and model tests before installation. These tests need no running cluster. The installed plugin contains
 
 ```text
 output/neofs/
 ├── bin/neofs_metaserver
+├── share/licenses/neofs/folly/LICENSE
 ├── include/neofs/
 │   ├── sdk.h
 │   ├── sdk/
@@ -43,6 +48,8 @@ output/neofs/
     └── cmake/NeoFS/
 ```
 
+For the optional [SDSL model](tests/sdsl_model.cc), run `./build.sh --plugin neofs --with-sdsl-test`. This initializes the pinned SDSL headers and checks predecessor searches on immutable numeric page boundaries against NeoFS key order. The model stays in the test build. The NM and SDK have no SDSL runtime dependency.
+
 The owner requires a KyteStore SDK with `SyncBlobMetaAsync` and `CloseAsync` (ABI 19). Keep the matching KyteStore SDK runtime alongside the plugin. For a custom SDK location use `--sdk PREFIX` during the build and provide its shared libraries on the loader search path at runtime.
 
 With CO listening on the example loopback address and a fresh test namespace 1, format the filesystem once and start a single owner in one terminal
@@ -58,7 +65,7 @@ Wait for `NeoFS ready`. In a second terminal, build the [external SDK example](e
 plugin/neofs/examples/list.sh 127.0.0.1:9000 127.0.0.1 1 2 128
 ```
 
-The arguments select Coordinator, local peer IPv4 and namespace. An optional fourth argument checks the expected shard count. An empty filesystem prints no entries. The example uses `find_package(NeoFS CONFIG REQUIRED)` and links `NeoFS::neofs_sdk`. Set `NEOFS_ROOT` and `KYTESTORE_SDK_ROOT` for custom installations.
+The arguments select Coordinator, local peer IPv4, namespace, SDK CPU cores and memory in MiB. An optional sixth argument checks the expected shard count. An empty filesystem prints no entries. The example uses `find_package(NeoFS CONFIG REQUIRED)` and links `NeoFS::neofs_sdk`. Set `NEOFS_ROOT` and `KYTESTORE_SDK_ROOT` for custom installations.
 
 ### Filesystem initialization
 
@@ -127,8 +134,9 @@ The [resource policy](src/resources.cc) uses the smaller of each requested budge
 | Async workers / submissions | 1 / 64 | 2 / 256 |
 | Reads / lookups per RPC | 64 / 128 | 128 / 256 |
 | Ingest payload / files per RPC | 2 MiB / 128 | 4 MiB / 256 |
+| SDK Extent cache limit | 8 MiB | 16 MiB |
 
-Each instance gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth by default for retained pages. It allows up to four parallel reads by default and up to 16 inbound workers, sized at four per CPU and one per 64 MiB by default. Blob uses up to two I/O threads, limited to one below a 24 MiB Blob share. Reserve room for the index, thread stacks, working buffers, replay and the allocator.
+By default each instance gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth by default for retained pages. It allows up to four parallel reads by default and up to 16 inbound workers, sized at four per CPU and one per 64 MiB by default. Blob uses up to two I/O threads, limited to one below a 24 MiB Blob share. Reserve room for the index, thread stacks, working buffers, replay and the allocator.
 
 For a dedicated SDK application, call `SetProcessLimits` once at the beginning of `main`, before creating any threads. The example uses a 1 GiB process limit and a smaller per-instance budget.
 
@@ -143,7 +151,7 @@ neofs::sdk::Status Start(neofs::sdk::Client& sdk) {
 }
 ```
 
-In a shared process, omit the process call and set only `Options::resources`. Opening an SDK never changes the host limits. Its CPU setting sizes managed concurrency. Application threads, returned vectors and other SDK instances remain under host control. The SDK requires at least 64 MiB of managed budget. Foreground calls share half of it through [weighted admission](src/components/admission.h). Ordinary calls reserve 1 MiB plus 1 KiB per batch item. A whole-file `PRead` window adds 4 KiB per requested file and `MultiPRead` adds the sum of requested lengths, including duplicates. Ingest reserves 768 bytes per file plus file information for local paths. Each participating thread reserves 1 MiB for callback scratch, framing and results, plus the largest actual payload in this window. Shared helpers only consume a reservation when they participate. If extra helpers would exceed the budget, the caller continues with less parallelism. These are admission charges. They do not include caller-owned memory or enforce a process-wide RSS limit. Synchronous calls borrow the inputs until return. Asynchronous reads retain copies under a separate queue budget. By default 16–32 calls can run at once, depending on CPU capacity. Set `Options::max_calls` to override this within 1–32. Local admission returns `BUSY` before dispatch and leaves the output unchanged. Reduce outstanding calls or window size when this happens.
+In a shared process, omit the process call and set only `Options::resources`. Opening an SDK never changes the host limits. Its CPU setting sizes managed concurrency. Application threads, returned vectors and other SDK instances remain under host control. The SDK requires at least 64 MiB of managed budget. With automatic Extent cache sizing, foreground calls share half of it through [weighted admission](src/components/admission.h). Ordinary calls reserve 1 MiB plus 1 KiB per batch item. A whole-file `PRead` window adds 4 KiB per requested file and `MultiPRead` adds the sum of requested lengths, including duplicates. Ingest reserves 768 bytes per file plus file information for local paths. Each participating thread reserves 1 MiB for callback scratch, framing and results, plus the largest actual payload in this window. Shared helpers only consume a reservation when they participate. If extra helpers would exceed the budget, the caller continues with less parallelism. These are admission charges. They do not include caller-owned memory or enforce a process-wide RSS limit. Synchronous calls borrow the inputs until return. Asynchronous reads retain copies under a separate queue budget. By default 16–32 calls can run at once, depending on CPU capacity. Set `Options::max_calls` to override this within 1–32. Local admission returns `BUSY` before dispatch and leaves the output unchanged. Reduce outstanding calls or window size when this happens.
 
 Linux enforces the explicit memory limit with both soft and hard `RLIMIT_AS`. On glibc, explicit process memory limits also cap arena count to reduce unused virtual reservations. A memory-limited MetaServer restricts default worker stacks to 2 MiB. The SDK leaves host thread stack sizes unchanged. The address-space ceiling includes mappings and stacks. It can reject allocations long before RSS reaches the limit. Raising the hard limit generally requires restarting under a different parent. A cap too close to the actual footprint can cause allocation failures or process termination. CPU affinity constrains all subsequently created threads to the selected logical CPUs. External affinity changes remain possible. Use cgroups for resident memory accounting and scheduling quotas. Use separate processes to enforce independent OS limits on SDK instances.
 
@@ -512,7 +520,7 @@ neofs::sdk::Status ReadAfterUnlink(neofs::sdk::Client& sdk, neofs::sdk::Director
 }
 ```
 
-The [open-file table](src/index/handles.cc) persists a token and deadline per open. By default the [renewal worker](src/sdk/lease/file_renewal.h) starts on first open and renews live descriptions approximately every 20 seconds. It groups up to 64 tokens by home shard. Duplicates share one registration. Keep the opening SDK alive while using its handles, even when passing them to another SDK. With `auto_renew_files=false` the caller must use `RenewFile` before the 60-second deadline. Ordinary IO does not renew a handle. A long outage can expire a lease even with automatic renewal. The SDK never silently reopens a path. Set `NEOFS_TEST_IDLE_LEASE=1` when running `test-cluster.sh` to include an idle test longer than one lease. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. A new SDK process must acquire its own handles.
+The [open-file table](src/index/handles.cc) persists the writer grant and the inode pins needed by open descriptors. A read-only descriptor keeps its pin across unlink and NM restart. This pin alone never authorizes reuse of an Extent. By default one [renewal worker](src/sdk/lease/token_renewal.cc) per SDK renews live open descriptions approximately every 20 seconds. It groups up to 64 tokens by home shard. Duplicates share one registration. Keep the opening SDK alive while using its handles, even when passing them to another SDK. With `auto_renew_files=false` the caller must use `RenewFile` before the 60-second deadline. Ordinary IO does not renew a handle. A long outage can expire a lease even with automatic renewal. The SDK never silently reopens a path. Set `NEOFS_TEST_IDLE_LEASE=1` when running `test-cluster.sh` to include an idle test longer than one lease. Recovery honors unexpired handles using the owner's wall clock. Keep clocks synchronized. Closing a descriptor invalidates its ordinary C++ copies. Explicit duplicates stay open. IO on a closed or expired token returns `CLOSED`. Rebuild applications against the matching SDK. Upgrade all owners before using sparse seeks or directory sync. The last close or background expiry releases an unlinked file's mappings. A new SDK process must acquire its own handles.
 
 ### Hard links
 
@@ -579,7 +587,7 @@ When names are available together, pass them to `PRead` in one window. Concurren
 
 `CreateFiles`, `WriteFiles` and `UnlinkMany` accept up to 64 items and execute in input order on each owner. Two exclusive creates of one name can return success followed by `ALREADY_EXISTS`. A conflicting item leaves independent successes intact.
 
-The [worker pool](src/components/fanout.cc) grows lazily and borrows only idle helpers. Every caller participates and joins all its tasks. With `Options::batch_parallelism = 0` the SDK automatically chooses up to eight lanes based on available CPUs and the memory budget. Use 1 for serial dispatch or request up to 16, subject to the same budgets. The Peer pool covers all admitted callers plus shared helpers. The periodic route refresh interval is approximately 1.5 seconds. The local snapshot expires after three seconds and misses can request an earlier refresh.
+The [worker pool](src/components/fanout.cc) grows lazily and borrows only idle helpers. Every caller participates and joins all its tasks. With `Options::batch_parallelism = 0` the SDK automatically chooses up to eight lanes based on available CPUs and the memory budget. Use 1 for serial dispatch or request up to 16, subject to the same budgets. The Peer pool covers all admitted callers plus shared helpers. The Peer membership heartbeat validates routes about every three seconds. Unchanged routes need only a revision acknowledgement. The local snapshot expires after six seconds and misses can request an earlier refresh.
 
 `PRead` returns the inode, name, size and contents for each successful file. A directory yields an individual `INVALID_ARGUMENT`. One wire response holds at most 256 × 4096 data bytes plus headers. A complete 4,096-file result can hold 16 MiB of data plus names and object storage. Both lookup and read batches deduplicate directory ranges. The owner then gathers missing file contents by Blob and physical offset. Mutations use one private copy per touched page, apply input items in order and split the changed ranges once. If a single RPC fails admission for lack of space, that request has changed no page or inode counter. Other requests in the same SDK call can still succeed. A whole-file read larger than 4 KiB returns an individual `REQUEST_TOO_LARGE`.
 
@@ -631,7 +639,7 @@ Single reads return `std::future<ReadResult>` with `status` and `data`. Batch re
 
 An isolated synchronous name read runs on its caller. The [SDK read queue](src/sdk/io/read_queue.cc) groups overlapping name reads that have the same parent, operation and scheduling key. The queue examines at most four times `max_reads_per_rpc` pending jobs for a group. It skips other scheduling keys while preserving selection order within each key. A group shares a path walk, if needed. A single slice of distinct names can go directly to one owner. Duplicate names and multi-slice requests use the full batch planner. A [batch index](src/components/batch_index.h) stores input positions and compares the original names on collisions. Range deduplication also compares the offset and length. Only pending jobs can join and there is no timer. A new group resolves paths again so it can observe replaced directories.
 
-`PReadAsync(FileHandle, offset, length)` goes directly to the inode owner. Submit multiple reads before waiting on their futures to allow [the queue](src/sdk/io/read_queue.cc) to group pending reads for the same shard. A group takes at most `max_reads_per_rpc` items (128 at 128 MiB, maximum 256) and 1 MiB of requested data. It adds no batching timer. Set the limit to 1 to send individual requests. An isolated `PRead(FileHandle, ...)` goes directly to the owner. Concurrent blocking reads up to 4 KiB can share a range request. Larger blocking reads and configurations with a single queue slot or one read per RPC bypass this grouping. The owner decodes the same inode once per group and checks every lease token independently.
+`PReadAsync(FileHandle, offset, length)` checks the local Extent index before contacting the inode owner. Submit multiple reads before waiting on their futures to allow [the queue](src/sdk/io/read_queue.cc) to group pending reads for the same shard. A group takes at most `max_reads_per_rpc` items (128 at 128 MiB, maximum 256) and 1 MiB of requested data. It adds no batching timer. Set the limit to 1 to send individual requests. On a cache miss an isolated `PRead(FileHandle, ...)` goes directly to the owner. Concurrent blocking reads up to 4 KiB can share a range request. Larger blocking reads and configurations with a single queue slot or one read per RPC bypass this grouping. The owner decodes the same inode once per group and checks every lease token independently.
 
 The SDK checks the owner's advertised capability in its cached topology. It uses individual asynchronous reads with older owners, including after a route change. Invalid replies fail with `PROTOCOL_ERROR`. Each range carries its own inode and lease token. A closed or expired token fails only its own read, even if another token for the same inode succeeds. Keep the lease valid through completion. Wait for a dependent read before closing its handle or issuing a conflicting write. Requests can finish in any order.
 
@@ -784,11 +792,49 @@ SDK                    NeoFS metaserver                     ChunkServers
  | assemble rows and holes in caller order                       |
 ```
 
-The [SDK reader](src/sdk/io/data_reader.cc) checks the map against the mounted cluster, namespace, segment bounds and requested rows. It merges duplicate, overlapping and adjacent records and reads independent Blobs in parallel within the existing SDK budget. It retains a bounded set of read-only Blob handles. Every new request obtains its mapping from the owner. A direct miss does not populate the owner's content cache.
+The [SDK reader](src/sdk/io/data_reader.cc) checks the map against the mounted cluster, namespace, segment bounds and requested rows. It merges duplicate, overlapping and adjacent records and reads independent Blobs in parallel within the existing SDK budget. It retains a bounded set of read-only Blob handles. Direct reads bypass the owner's content cache on a miss.
 
-Published Data Blob addresses are immutable. An overlapping overwrite or truncate can leave the original bytes readable and the read can finish against the mapping selected by the owner. The next request resolves the file again. A successful Blob checksum alone says nothing about the current file version. There is no snapshot across separate RPCs or shards.
+#### Reader tokens and cached Extents
 
-If GC retires a Blob first or a range is short, the SDK drains pending reads, discards the entire owner reply and requests bytes from that owner once, with the original handle or name. This also rechecks an expired handle. The SDK and NM use the same 1,500 ms Blob read timeout per attempt. Transport timeouts and unavailability permit two retries at the same immutable address. A persistent integrity or protocol error fails the read. The ordinary [owner reader](src/storage/content.cc) remains available for older peers, internal operations and the one replay. It keeps at most `segments` idle readers in LRU order.
+By default the [SDK index](src/sdk/io/extent_cache.cc) caches mappings for positioned reads, including asynchronous and multi-range reads. It stores Blob IDs, contiguous ranges and the inode attributes needed for batch replies. File contents still come from the Blob SDK. The limit defaults to one eighth of the effective SDK memory budget after host limits. An 8 GiB client can retain up to 1 GiB of mappings by default. The index allocates space on demand.
+
+Each file identity has one slot in a segmented LRU. Name lookups use the parent and component. Handle lookups use the inode and its open token. Both are scoped to one shard revision. A single range lives inline. Fragmented files use a [sorted interval index](src/components/interval_index.h) with 24 bytes per allocated range slot. Each index leaf holds up to 128 ranges. A range can span many 4 KiB blocks. Ranges coalesce only when their logical blocks and physical records in the same Blob agree. The byte count includes allocated slots, file keys, batch attributes and eviction nodes. Allocator overhead and transient request buffers are outside this counter.
+
+Set `Options::extent_cache_capacity_bytes` to change the limit for the entire SDK. The following configuration allows a 2 GiB index within an 8 GiB client.
+
+```cpp
+neofs::sdk::Options options;
+options.coordinator_endpoints = "127.0.0.1:9000";
+options.resources = {4, 8ull << 30};
+options.extent_cache_capacity_bytes = 2ull << 30;
+```
+
+Zero selects automatic sizing. A larger allocation reduces the budgets for foreground requests, the queue and Blob IO proportionally. Leave at least 56 MiB for these budgets and runtime state. An oversized request fails with `INVALID_ARGUMENT` before connecting. A smaller limit preserves the default IO settings. `GetClientStats().settings.extent_cache_capacity_bytes` gives the effective ceiling and `GetClientStats().extent_cache_bytes` gives current usage. C applications can pass a byte limit to `neofs_open_with_extent_cache(&options, capacity_bytes, &client)` and query `neofs_get_extent_cache_stats`. Ordinary `neofs_open` selects automatic sizing.
+
+Disable reuse with `Options::cache_extents = false` or `neofs_options_t.cache_extents = 0` for workloads that need the owner to check each positioned read. Disabling reuse takes precedence over a configured capacity. The native and HDFS adapters share the same SDK setting.
+
+```text
+SDK                           NM for shard S                 ChunkServers
+ |-- SyncTokens or RenewFile -->|                                 |
+ |<-- owner revision for S -----|                                 |
+ |-- PRead on index miss ------>|                                 |
+ |<-- contiguous block run -----|                                 |
+ |-- Blob PRead / MultiPRead ------------------------------------>|
+ |-- next PRead in same run, directly to Blob -------------------->|
+ |-- periodic SDK heartbeat --->|                                 |
+ |<-- changed revision ---------|                                 |
+ | discard S mappings before reusing the index                     |
+```
+
+The [SDK heartbeat](src/sdk/lease/client_tokens.cc) polls active shards about once per second and stops polling after ten idle seconds. When a batch of open tokens is due it can carry the reader refresh. Reader tokens live only in memory. NM keeps no subscriber list and performs no write for a reader poll. It returns the last relevant committed metadata head and offset under the same FIFO as writes, GC and lease recovery. Reopening the owner publishes a new head. Renewing an unchanged open description does not revoke readers. An NM returning reusable Extents includes that same revision in its reply. If a miss observes a different revision between heartbeats, the SDK drops the shard's cached mappings. Only a successful heartbeat can authorize reuse.
+
+The SDK checks the locally cached CO owner on every lookup. A changed owner, a failed poll, a changed revision, or three seconds without fresh proof invalidates that shard. A local edit invalidates its shard before returning, including when the outcome is unknown. A coordinated cross-shard edit drops all local authorizations. Late lookup and heartbeat completions cannot restore an invalidated generation. A range must fit entirely in one confirmed run of full records. Holes, inline data, short final blocks and incomplete batches go back to NM. Data headers are skipped at every block boundary. Handles without an active local renewal registration use the owner.
+
+`GetClientStats()` reports `extent_cache_hits`, `extent_cache_misses`, `extent_cache_bytes`, `extent_invalidations`, `token_heartbeats`, `token_renewal_batches` and `token_failures`. Counts for an incomplete batch include all ranges submitted to the owner. Foreground `peer_rpcs` exclude background renewals.
+
+Published Data Blob addresses are immutable. An overlapping overwrite or truncate can leave the original bytes readable and the read can finish against the mapping selected by the owner. Readers on a different SDK can still observe the previous version until their next successful refresh or local token expiry. Synchronize competing readers and writers explicitly if a workload requires immediate visibility. A Reader token cannot authorize a write. A successful Blob checksum alone says nothing about the current file version. There is no snapshot across separate RPCs or shards.
+
+If GC retires a Blob before open (`NOT_FOUND`) or after open (`CHUNK_DELETED`), or if a range is short, the SDK drains pending reads, discards the entire owner reply and requests bytes from that owner once, with the original handle or name. This also rechecks an expired handle. The SDK and NM use the same 1,500 ms Blob read timeout per attempt. Transport timeouts and unavailability permit two retries at the same immutable address. A persistent integrity or protocol error fails the read. The ordinary [owner reader](src/storage/content.cc) remains available for older peers, internal operations and the one replay. It keeps at most `segments` idle readers in LRU order.
 
 ### Memory accounting
 
@@ -799,6 +845,8 @@ New clean pages enter probation. Demand reuse promotes a page to the protected q
 The [content cache](src/storage/content_cache.h) borrows spare capacity for immutable file bytes, keyed by Blob, offset and length. It admits verified reads performed by the owner. Scans of at least 64 KiB can use existing hits without admitting the scanned bytes. When an equal-length single-block overwrite replaces a resident extent, the owner drops the old entry and caches the new immutable address only after Data Blob Sync. Metadata publication still controls visibility. A rejected edit can cause a cache miss. Cold full-block writes, large sequential writes and GC copies skip this admission path. Equal-size evictions can reuse the buffer and both bookkeeping nodes. A segment switch drops cached file data.
 
 The budget includes the requested allocations for tree and queue nodes, dynamic boundary names, compressed byte buffers, restart arrays and file buffers. Each pinned delta image also has a 512-byte minimum charge. Monitor process RSS separately. The always-resident directory index and parent links, in-flight request and commit buffers, recovery and cleaning scratch, SDK memory and allocator overhead are outside this budget. A tight budget may increase page reads. Check `page_reads`, `page_hits` and `content_ranges` with `GetStats` before reducing it.
+
+The NM uses Folly F14 for [local parent links](src/index/parents.h), the single-writer membership check, [batch page grouping](src/index/probe.h) and duplicate overwrite tracking. These lookups copy the result before the next insertion. The ordered page index still supports predecessor searches. The eviction queues keep stable nodes for promotion. During [checkpoint relocation](src/storage/cleaner.cc), the NM keeps up to 64 decoded page objects in a fixed inline vector. Their variable-size contents remain separately allocated.
 
 ### Ordered commits
 
@@ -947,6 +995,8 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 | A remote name changes parents or gets replaced | `DirectoryParentModel`, `StaleDirectoryVictim` | Compare current parents with a seeded model and cold replay. Reject a stale victim parent during Prepare. |
 | A directory replacement loses a Prepare, Apply or Release reply | `InterruptedDirectoryReplace` | Check abort or replay on both owners, removal of the victim and preservation of descendants and cycle checks. |
 | A directory link has no local parent record | `RecoverParentLinks` | Reject an orphan on recovery while accepting a parent owned by a different shard. |
+| An open reader lost its source chunk during GC | `Relocation`, `FaultsAndValidation`, `neofs_token_cluster` | Drop all stale slices and replay once at the owner. Keep integrity failures visible. |
+| A checkpoint spans several relocation batches | `MultiBatchCheckpoint` | Reopen, validate parent links, check repeated probes and misses, then read every relocated payload. |
 | A direct range timed out during concurrent unaligned reads | `TransientFailures`, `neofs_data_reader_ut` | Retry the same immutable location twice and never treat a checksum failure as relocation. |
 | A paused parent directory owner blocked all HDFS path probes | `test_paused_parent`, `pause` in the mixed workload | Keep checking healthy shards through the open directory while path lookups wait. |
 | Raw index moves 8,192 entries with page caching disabled | `LargeDirectoryRename` | Keep the child index and payloads in place. |

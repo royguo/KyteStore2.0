@@ -5,6 +5,7 @@
 #include <thread>
 
 #include "index/delta.h"
+#include "index/probe.h"
 #include "memory.h"
 #include "storage/reads.h"
 #include "storage/renewal.h"
@@ -446,6 +447,62 @@ static void ColdCollection() {
     auto result = Run(recovered, read);
     for (size_t i = 0; i < read.batch.size(); ++i) CHECK(result.results[i].data == create.batch[i].data);
   }
+}
+
+// Force two full relocation batches and a partial tail. Every leaf has a different parent
+// and a distinct external payload, so early reuse of a decoded page is observable on replay.
+static void MultiBatchCheckpoint() {
+  Config c;
+  c.cache_pages = 0;
+  c.segments = 1;
+  Memory disk;
+  std::vector<Inode> directories, files;
+  constexpr size_t count = 2 * kMaxBatch + 3;
+  const auto payload = [](size_t i) { return std::string(kMaxFileBytes, static_cast<char>(i)); };
+  {
+    RawIndex db(c, disk);
+    OK(db.Open());
+    for (size_t i = 0; i < count; ++i) {
+      auto id = Run(db, {Op::Mkdir, kRoot, std::to_string(i)}).entries.at(0).inode;
+      directories.push_back(id);
+      files.push_back(Run(db, {Op::Create, id, "item", 0, payload(i)}).entries.at(0).inode);
+    }
+  }
+  {
+    Parents parents(c.shard);
+    Journal journal(c, disk);
+    OK(journal.Recover(parents, {}));
+    CHECK(journal.Metrics().relocated_bytes >= count * kMaxFileBytes);
+    CHECK(parents.Links().size() == count + 1);
+    std::vector<PageKey> keys;
+    for (auto dir : directories) {
+      CHECK(parents.ParentOf(dir) == kRoot);
+      keys.push_back({dir, Key("item")});
+      keys.push_back({dir, Key("missing")});
+      keys.push_back({dir, Key("item")});
+    }
+    // Force the first input page to move when the cold gather sorts by physical offset.
+    std::reverse(keys.begin(), keys.end());
+    auto verify = [&](size_t length) {
+      std::vector<unsigned> visits(length);
+      OK(ProbeRows(
+          journal, length, [&](size_t i) -> const PageKey& { return keys.at(i); },
+          [&](size_t i, const RecordView* row) {
+            CHECK(++visits.at(i) == 1);
+            if (i % 3 == 1) {
+              CHECK(!row);
+            } else {
+              CHECK(row && row->inode == files.at(count - 1 - i / 3) && row->Size() == kMaxFileBytes);
+            }
+          }));
+      for (auto n : visits) CHECK(n == 1);
+    };
+    verify(3);  // A single page with a duplicate hit and a miss.
+    verify(keys.size());
+  }
+  RawIndex recovered(c, disk);
+  OK(recovered.Open());
+  for (size_t i = 0; i < count; ++i) CHECK(Run(recovered, {Op::Read, directories[i], "item"}).data == payload(i));
 }
 
 static void CompactCodec() {
@@ -968,6 +1025,7 @@ int main() {
   neofs::test::MultiWindowReuse();
   neofs::test::FirstReadAfterReplay();
   neofs::test::ColdCollection();
+  neofs::test::MultiBatchCheckpoint();
   neofs::test::CompactCodec();
   neofs::test::ReplayAcrossWindows();
   neofs::test::ExternalRedo();

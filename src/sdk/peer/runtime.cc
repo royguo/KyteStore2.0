@@ -5,12 +5,12 @@
 #include "protocol/topology/types.h"
 #include "sdk/core/blob_runtime.h"
 namespace kytestore::blob::peer {
-bool Runtime::Configure(Options& o) {
+bool Runtime::Configure(Options& o, bool background) {
   if (!o.advertise_ipv4 || o.read_only > 1) return false;
   if (!o.lease_ms) o.lease_ms = 9000;
   if (!o.timeout_ms) o.timeout_ms = 1000;
   if (!o.idle_ms) o.idle_ms = 30000;
-  if (!o.route_cache_ms) o.route_cache_ms = 1000;
+  if (!o.route_cache_ms) o.route_cache_ms = background ? 2 * (o.lease_ms / 3) : 1000;
   o.route_cache_ms = std::min(o.route_cache_ms, o.lease_ms);
   if (!o.max_outbound) o.max_outbound = 32;
   if (!o.max_per_peer) o.max_per_peer = std::min<uint32_t>(2, o.max_outbound);
@@ -32,12 +32,12 @@ Status Runtime::Start(bool background, kytestore_shard_placement_t placement) {
   if (status.code) return status;
   expires_ = start + ticket_.remaining_ms;
   if (!Live()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
-  heartbeat_ = std::thread(&Runtime::Heartbeat, this);
   if (background_) {
     Deadline d(uint64_t(options_.timeout_ms) * 1000);
     if (auto s = LoadRoutes(d); s.code) return s;
-    watcher_ = std::thread(&Runtime::WatchRoutes, this);
+    if (!Live()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
   }
+  heartbeat_ = std::thread(&Runtime::Heartbeat, this, start);
   return {};
 }
 void Runtime::StopHeartbeat() noexcept {
@@ -56,29 +56,76 @@ void Runtime::Stop() noexcept {
   async_.Join();
   listener_.Stop();
   if (heartbeat_.joinable()) heartbeat_.join();
-  if (watcher_.joinable()) watcher_.join();
   if (ticket_.sdk_id) kytestore_blob_topology_leave(&client_, scope_.Native(), &ticket_);
 }
-void Runtime::Heartbeat() noexcept {
-  const auto period = options_.lease_ms / 3;
-  const auto tick = std::min({period, options_.idle_ms, uint32_t(500)});
-  uint64_t next = SystemUtil::MonotonicMillis() + period;
+void Runtime::Heartbeat(uint64_t joined) noexcept {
+  const uint32_t period = options_.lease_ms / 3;
+  const auto interval = std::min(period, std::max(1u, options_.route_cache_ms / 2));
+  const auto cooldown = std::min(25u, interval);
+  const auto sweep = std::min(500u, options_.idle_ms);
+  // A replay acknowledges only the remaining lifetime of the original
+  // grant. A full period from that reply may already be too late.
+  auto delay = [&] { return std::min(period, std::max(1u, ticket_.remaining_ms / 3)); };
+  uint64_t renew_at = joined + delay(), sweep_at = joined + sweep;
+  uint64_t refresh_at = background_ ? joined + interval : UINT64_MAX;
+  uint64_t earliest = joined + cooldown;
+  bool retry = false;
   while (!stopping_) {
     std::unique_lock lock(mutex_);
-    if (changed_.wait_for(lock, std::chrono::milliseconds(tick), [this] { return stopping_.load(); })) break;
-    lock.unlock();
-    pool_.Sweep();
-    auto start = SystemUtil::MonotonicMillis();
-    if (start < next || stopping_) continue;
-    auto s = kytestore_blob_topology_renew(&client_, scope_.Native(), &ticket_);
-    if (!s.code)
-      expires_ = start + ticket_.remaining_ms;
-    else if (s.code == KYTESTORE_CLOSED || s.code == KYTESTORE_CONFLICT) {
-      expires_ = 0;
-      next = UINT64_MAX;
-      continue;  // Keep retiring idle sockets after Coordinator has permanently closed this membership.
+    const auto now = SystemUtil::MonotonicMillis();
+    const auto route = requested_ && background_ && Live() ? std::min(earliest, refresh_at) : refresh_at;
+    const auto next = std::min({renew_at, route, sweep_at});
+    if (now < next) {
+      changed_.wait_for(lock, std::chrono::milliseconds(next - now));
+      continue;
     }
-    next = start + (s.code ? std::min(period, uint32_t(250)) : period);
+    if (now >= renew_at || now >= route) requested_ = false;
+    lock.unlock();
+    if (now >= sweep_at) {
+      pool_.Sweep();
+      sweep_at = now + sweep;
+    }
+    const auto start = SystemUtil::MonotonicMillis();
+    if (stopping_) break;
+    if (start < std::min(renew_at, route)) continue;
+    earliest = start + cooldown;
+    if (start >= renew_at) {
+      // A lost reply may already have committed. Retry that sequence without
+      // the optional snapshot so a slow directory cannot starve renewals.
+      kyte::coordinator::topology::Reply reply;
+      auto status = topology_api::Renew(&client_, scope_.Native(), &ticket_, background_ && !retry ? revision_ : 0,
+                                        uint64_t(period) * 1000, reply);
+      if (status.code == KYTESTORE_CLOSED || status.code == KYTESTORE_CONFLICT) {
+        expires_ = 0;
+        renew_at = refresh_at = UINT64_MAX;
+        continue;  // Retire idle sockets until the owner closes this instance.
+      }
+      retry = status.code != KYTESTORE_OK;
+      renew_at = start + (retry ? std::min(period, 250u) : delay());
+      if (retry) continue;
+      expires_ = start + ticket_.remaining_ms;
+      if (!background_) continue;
+      if (reply.revision) {
+        try {
+          PublishRoutes(reply, start);
+          refresh_at = start + interval;
+          continue;
+        } catch (const std::bad_alloc&) {
+          // The membership is valid. No partial index may extend the old deadline.
+        }
+      }
+      refresh_at = earliest;
+    } else {
+      // On a miss or a shorter explicit cache lifetime, fit a List into
+      // the remaining time before renewal. An early refresh never renews.
+      const auto budget = std::min<uint64_t>(options_.timeout_ms, renew_at - start);
+      try {
+        if (Live()) LoadRoutes(Deadline(budget * 1000));
+      } catch (...) {
+        // Keep the old deadline on failure.
+      }
+      refresh_at = start + interval;
+    }
   }
 }
 kytestore_peer_info_t Runtime::Info() {

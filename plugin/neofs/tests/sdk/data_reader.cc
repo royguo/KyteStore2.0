@@ -123,6 +123,22 @@ static void Relocation() {
   o.disk.objects.erase({1, previous});
   m.Read(r, old, true);
   CHECK(old.results[0].data == std::string(4096, 'x') && old.results[1].data == "xxx");
+  // An already open handle can see a retired chunk through a per-range status.
+  // Only one owner replay is allowed, including when that replay itself fails.
+  auto retired = m.Query(r);
+  unsigned replays = 0;
+  auto result = m.reader.Complete(
+      m.info, 0, r, retired, m.dispatcher,
+      [](auto, auto ranges) {
+        ranges.front().status.code = KYTESTORE_CHUNK_DELETED;
+        return Status{};
+      },
+      [&](Reply& fresh) {
+        CHECK(fresh.results.empty() && fresh.extents.empty());
+        ++replays;
+        return Error(KYTESTORE_CHUNK_DELETED);
+      });
+  CHECK(replays == 1 && result.code == KYTESTORE_CHUNK_DELETED && retired.results.empty());
   auto expired = m.Query(r);
   o.now += kFileLeaseMs;
   OK(m.reader.Complete(
@@ -282,7 +298,8 @@ static void FaultsAndValidation() {
     CHECK(m.reader.Complete(m.info, 0, spec, wrong, m.dispatcher, {}, {}).code == KYTESTORE_PROTOCOL_ERROR);
   }
 
-  for (auto code : {KYTESTORE_NOT_FOUND, KYTESTORE_READ_PAST_END, KYTESTORE_CRC_FAILED, KYTESTORE_IO_TIMEOUT}) {
+  for (auto code : {KYTESTORE_NOT_FOUND, KYTESTORE_CHUNK_DELETED, KYTESTORE_READ_PAST_END, KYTESTORE_CRC_FAILED,
+                    KYTESTORE_IO_TIMEOUT}) {
     auto pending = map;
     unsigned retries = 0;
     auto s = m.reader.Complete(

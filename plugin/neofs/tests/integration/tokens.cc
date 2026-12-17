@@ -1,0 +1,134 @@
+// Keep SDKs alive across an actual NM crash. The test runner controls
+// only the process boundary. All assertions use the installed public API.
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+
+#include "../check.h"
+
+namespace neofs::test {
+using namespace std::chrono_literals;
+static void Eventually(auto condition, std::chrono::seconds timeout = 10s) {
+  auto until = std::chrono::steady_clock::now() + timeout;
+  while (!condition()) {
+    CHECK(std::chrono::steady_clock::now() < until);
+    std::this_thread::sleep_for(50ms);
+  }
+}
+static std::string Path(Client& client, uint16_t shard) {
+  for (int i = 0;; ++i) {
+    auto name = "token-test-" + std::to_string(i);
+    uint16_t home;
+    OK(client.ShardFor("/", name, home));
+    if (home == shard) return "/" + name;
+  }
+}
+static void CheckRestart(std::string endpoint, const std::filesystem::path& work) {
+  Options options;
+  options.coordinator_endpoints = endpoint;
+  options.resources = {2, 128ull << 20};
+  Client a, b, reader;
+  options.auto_renew_files = false;
+  OK(a.Open(options));  // A will not renew before writer B arrives.
+  options.auto_renew_files = true;
+  OK(b.Open(options));
+  options.extent_cache_capacity_bytes = 68ull << 20;
+  OK(reader.Open(options));
+  CHECK(reader.GetClientStats().settings.extent_cache_capacity_bytes == (68ull << 20));
+  const auto path = Path(a, 0), neighbor = Path(a, 1);
+  const std::string original(8 * kMaxFileBytes, 'A'), replacement(original.size(), 'B');
+  FileHandle first, next, pin;
+  OpenOptions writer{.create = true, .writer_mode = WriterMode::kExclusive};
+  OK(a.OpenFile(path, first, writer));
+  OK(a.PWrite(first, 0, original));
+  Entry entry;
+  OK(a.CreateFile(neighbor, entry));
+  OK(a.PWrite(neighbor, 0, original));
+  OK(reader.OpenFile(path, pin, {.access = FileAccess::kReadOnly}));
+  WriterLeaseInfo lease;
+  OK(a.GetWriterLease(path, lease));
+  CHECK(lease.active && lease.exclusive);
+  auto warm = [&](const auto& file, char expected) {
+    Eventually([&] {
+      auto count = reader.GetClientStats().extent_cache_hits;
+      auto result = reader.PReadAsync(file, kMaxFileBytes, kMaxFileBytes).get();
+      OK(result.status);
+      CHECK(result.data == std::string(kMaxFileBytes, expected));
+      return reader.GetClientStats().extent_cache_hits > count;
+    });
+  };
+  warm(pin, 'A');
+  warm(neighbor, 'A');
+  auto before = reader.GetClientStats();
+  std::string data;
+  OK(reader.PRead(pin, 7 * kMaxFileBytes, 4096, data));
+  CHECK(data == original.substr(7 * kMaxFileBytes) && reader.GetClientStats().peer_rpcs == before.peer_rpcs);
+  std::ofstream(work / "warm") << "ready";
+  Eventually([&] { return std::filesystem::exists(work / "offline"); }, 15s);
+  // Both the reader deadline and CO route have expired. The other shard
+  // is still polled, despite sharing the SDK's renewal worker.
+  CHECK(!reader.PRead(pin, 0, 4096, data).ok());
+  warm(neighbor, 'A');
+  std::ofstream(work / "checked") << "ready";
+  Eventually([&] { return std::filesystem::exists(work / "replaced"); }, 30s);
+  Eventually(
+      [&] {
+        Stats stats;
+        return b.GetStats(0, stats).ok() && reader.GetStats(0, stats).ok() && a.GetStats(0, stats).ok();
+      },
+      15s);
+  CHECK(b.OpenFile(path, next, writer).code == KYTESTORE_BUSY);
+  OK(b.RecoverLease(path, lease.lease_id));
+  OK(b.OpenFile(path, next, writer));
+  CHECK(a.PWrite(first, 0, "stale").code == KYTESTORE_CLOSED);
+  CHECK(a.RenewFile(first).code == KYTESTORE_CLOSED);
+  CHECK(a.RecoverLease(path, lease.lease_id).code == KYTESTORE_CONFLICT);
+  OK(b.PWrite(next, 0, replacement));
+  OK(reader.PRead(pin, 0, 4096, data));
+  CHECK(data == replacement.substr(0, 4096));
+  warm(pin, 'B');
+  // No push invalidation. Each read may see one complete version until
+  // the next pull. The old mapping must then stop winning.
+  OK(b.PWrite(next, 0, original));
+  Eventually([&] {
+    OK(reader.PRead(pin, 0, 8192, data));
+    CHECK(data == replacement.substr(0, 8192) || data == original.substr(0, 8192));
+    return data == original.substr(0, 8192);
+  });
+  CHECK(reader.GetClientStats().extent_invalidations > before.extent_invalidations);
+  warm(pin, 'A');
+  OK(b.PRead(next, 0, 4096, data));
+  OK(b.PWrite(next, 0, replacement));
+  OK(b.PRead(next, 0, 4096, data));
+  CHECK(data == replacement.substr(0, 4096));
+  OK(b.CloseFile(next));
+
+  // A reused name refers to a new inode, while the unlinked file must
+  // still be addressable through its old, independently renewed descriptor.
+  warm(path, 'B');
+  OK(b.Unlink(path));
+  FileHandle recreated;
+  OK(b.OpenFile(path, recreated, writer));
+  OK(b.PWrite(recreated, 0, std::string(original.size(), 'C')));
+  OK(b.CloseFile(recreated));
+  Eventually([&] {
+    OK(reader.PRead(path, 0, 4096, data));
+    CHECK(data == replacement.substr(0, 4096) || data == std::string(4096, 'C'));
+    return data.front() == 'C';
+  });
+  warm(path, 'C');
+  warm(pin, 'B');
+  OK(reader.CloseFile(pin));
+  OK(b.Unlink(path));
+  OK(b.Unlink(neighbor));
+  auto stats = reader.GetClientStats();
+  std::printf("token restart verified hits=%llu invalidations=%llu heartbeats=%llu failures=%llu\n",
+              (unsigned long long)stats.extent_cache_hits, (unsigned long long)stats.extent_invalidations,
+              (unsigned long long)stats.token_heartbeats, (unsigned long long)stats.token_failures);
+}
+}  // namespace neofs::test
+int main(int argc, char** argv) {
+  CHECK(argc == 3);
+  neofs::test::CheckRestart(argv[1], argv[2]);
+}

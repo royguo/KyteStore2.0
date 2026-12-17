@@ -1,0 +1,39 @@
+#pragma once
+#include <atomic>
+
+#include "sdk/io/extent_cache.h"
+
+namespace neofs::sdk::internal {
+// Only this object polls NM. The peer supplies routing from its CO
+// heartbeat. No foreground cache lookup contacts either control plane.
+class ClientTokens {
+ public:
+  ClientTokens(kytestore::PeerConnection& peer, uint64_t budget, TokenRenewal::Dispatch dispatch)
+      : peer_(peer),
+        cache_(budget),
+        enabled_(budget != 0),
+        renewal_([this](auto shard, auto handles, auto codes) { return Sync(shard, handles, codes); },
+                 TokenRenewal::Milliseconds(kFileLeaseMs / 3), std::move(dispatch)) {}
+  Status Start() { return renewal_.Start(); }
+  std::shared_ptr<void> Track(OpenToken key, TokenRenewal::Clock::time_point sent) { return renewal_.Track(key, sent); }
+  ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, Reply&);
+  void Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply, uint64_t segment_bytes) {
+    cache_.Learn(shard, ticket, r, reply, segment_bytes);
+  }
+  void Forget(uint16_t shard) {
+    if (enabled_) cache_.Forget(shard);
+  }
+  void Edited(uint16_t shard, Op op, uint32_t flags);
+  void Statistics(ClientStats& out) const;
+
+ private:
+  Status Sync(uint16_t shard, std::span<const OpenToken>, std::span<kytestore_status_t>);
+  kytestore::PeerConnection& peer_;           // Borrowed from the enclosing SDK.
+  ExtentCache cache_;                         // Per-SDK grants and mappings, never shared across filesystems.
+  const bool enabled_;                        // False keeps descriptor renewal but disables reader polling.
+  std::atomic<uint64_t> heartbeats_{0};       // All background attempts, including route failures.
+  std::atomic<uint64_t> renewal_batches_{0};  // Attempts carrying descriptor tokens.
+  std::atomic<uint64_t> failures_{0};         // Failed exchanges, excluding per-file results.
+  TokenRenewal renewal_;                      // Joined before the grants, counters and peer disappear.
+};
+}  // namespace neofs::sdk::internal

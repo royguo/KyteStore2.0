@@ -1,6 +1,7 @@
 #pragma once
+#include <folly/container/F14Set.h>
+
 #include <functional>
-#include <unordered_set>
 
 #include "gc/cleaner.h"
 #include "index/directory.h"
@@ -42,7 +43,7 @@ class FileSystem final : public Directory {
   Status CheckWriters(Tables&, Inode, std::optional<uint32_t> opening = std::nullopt);
   // Negative lookup for path writes. Only single-writer inodes need a slot.
   // The lease rows own expiry and recovery, including pending FIFO edits.
-  std::unordered_set<Inode> single_writers_;
+  folly::F14ValueSet<Inode> single_writers_;
   Status InspectWriters(Tables&, Inode, const Request&, Reply&);
   Status ReleaseLease(Tables&, Inode, uint64_t token);
   Status CheckOpen(Tables&, Inode, uint64_t token);

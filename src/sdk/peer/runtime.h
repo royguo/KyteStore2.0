@@ -6,6 +6,7 @@
 #include "sdk/c_api/client_handle.h"
 #include "sdk/peer/async.h"
 #include "sdk/peer/listener.h"
+#include "sdk/topology/renew.h"
 
 struct kytestore_peer_reply {
   explicit kytestore_peer_reply(uint32_t cap) : limit(cap) {}
@@ -33,7 +34,7 @@ class Runtime {
         context_(context),
         pool_(options) {}
   ~Runtime() { Stop(); }
-  static bool Configure(Options&);
+  static bool Configure(Options&, bool background = false);
   Status Start(bool background, kytestore_shard_placement_t placement);
   Status CachedTopology(kytestore_topology_snapshot_t*);
   Status CachedWriters(uint16_t first, uint64_t* ids, Member* members, size_t count);
@@ -47,8 +48,8 @@ class Runtime {
   Status Resolve(uint64_t, const Deadline&, Member&, bool cached_only = false);
   Status Prepare(uint64_t, std::string_view, Message&) const;
   void Observe(Status);
-  void Heartbeat() noexcept;
-  void WatchRoutes() noexcept;
+  void Heartbeat(uint64_t joined_ms) noexcept;
+  void PublishRoutes(kyte::coordinator::topology::Reply&, uint64_t start_ms);
   void RequestRefresh();
   Status LoadRoutes(const Deadline& d);
   bool Receive(int fd);
@@ -73,8 +74,8 @@ class Runtime {
   std::shared_ptr<const TopologySnapshot>
       routes_;                   // Cached endpoints and the matching writer index, replaced together.
   bool background_ = false;      // Fixed before listener startup. Disables synchronous discovery on both ends.
-  std::thread watcher_;          // Independent of renewal, even when a Coordinator lookup times out.
-  bool requested_ = false;       // A routing miss woke the watcher. Coalesced under mutex_.
+  uint64_t revision_ = 0;        // Snapshot validated by the background worker, or zero before its initial List.
+  bool requested_ = false;       // A routing miss woke the heartbeat. Coalesced under mutex_.
   uint64_t cached_until_ = 0;    // Freshness cutoff for positive lookups.
   uint64_t negative_until_ = 0;  // Short cooldown for repeated directory misses.
 };

@@ -82,23 +82,33 @@ Status Files::PlanRead(Inode id, const File& f, uint64_t offset, size_t n, std::
   const auto first = offset / kMaxFileBytes, last = (offset + n - 1) / kMaxFileBytes;
   // The same inode, EOF and extent walk serve both transports. A mapped row
   // needs no data-sized server buffer. An all-hole row uses the ordinary reply.
-  auto emit = [&](ContentRead part) {
-    if (locate)
-      log_.Locate(*locate, row, n, part);
-    else
+  auto emit = [&](ContentRead part, const FileExtent& range, uint64_t block) {
+    if (!locate) {
       reads.push_back(part);
+      return;
+    }
+    auto begin = locate->extents.size();
+    log_.Locate(*locate, row, n, part);
+    // A data-cache hit or partial record conveys no authority over its neighbors.
+    if (locate->extents.size() == begin || locate->extents.back().length != kMaxFileBytes) return;
+    auto& x = locate->extents.back();
+    const auto preceding = block - range.block;
+    x.before = std::min<uint64_t>(UINT16_MAX, preceding);
+    x.after = std::min<uint64_t>(UINT16_MAX, range.length / kMaxFileBytes - preceding - 1);
   };
   // A complete record replaces the entire result, even at a nonzero
   // offset in a fragmented file. Only holes and partial records need padding.
   if (first == last && offset % kMaxFileBytes == 0) {
-    Payload p;
-    auto s = Block(id, f, first, p);
+    FileExtent range;
+    auto s = ExtentIndex(t_, id).Find(f.first, first, range);
     if (!s.ok()) return s;
+    if (!range.Fits(f.size)) return Damage();
+    auto p = range.length ? range.At(first) : Payload{};
     if (p.length == n) {
-      emit({p, &out});
+      emit({p, &out}, range, first);
     } else {
       if (!locate || !p.length) out.assign(n, 0);
-      if (p.length) emit({p, &out, 0, 0, static_cast<uint32_t>(std::min<size_t>(n, p.length))});
+      if (p.length) emit({p, &out, 0, 0, static_cast<uint32_t>(std::min<size_t>(n, p.length))}, range, first);
     }
     return {};
   }
@@ -122,7 +132,8 @@ Status Files::PlanRead(Inode id, const File& f, uint64_t offset, size_t n, std::
     auto end = std::min(start + p.length, offset + n);
     if (begin < end)
       emit({p, &out, static_cast<uint32_t>(begin - start), static_cast<uint32_t>(begin - offset),
-            static_cast<uint32_t>(end - begin), admit});
+            static_cast<uint32_t>(end - begin), admit},
+           range, i);
   }
   if (locate && locate->extents.size() == before) out.assign(n, 0);
   return {};

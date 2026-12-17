@@ -23,6 +23,16 @@ void Serve(int fd, const Wire::Frame& frame, CoordinatorStore* store, uint64_t c
       s = {Code::kOutOfMemory};
     }
   }
+  if (s.ok() && req.known_revision) {
+    try {
+      store->AttachRoutes(req, reply);
+    } catch (const std::bad_alloc&) {
+      // Send the authoritative renewal even when snapshot materialization fails.
+      reply.members.clear();
+      reply.masks.clear();
+      reply.revision = 0;
+    }
+  }
   if (reply.members.size() != reply.masks.size()) s = {Code::kInternal};
   if (!s.ok()) reply = {};
   Wire::Frame response;

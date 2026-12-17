@@ -17,10 +17,13 @@ static constexpr uint32_t kHandleWriteWire = 0x1c4f454e;  // NEO, version 28.
 // only resident bytes or errors retain the ordinary wire format.
 static constexpr uint32_t kExtentWire = 0x1d4f454e;        // Version 29, also used for mapped replies.
 static constexpr uint32_t kHandleExtentWire = 0x1e4f454e;  // Version 30, one open token per input.
+static constexpr uint32_t kRunWire = 0x1f4f454e;           // Owner may include adjacent full blocks.
+static constexpr uint32_t kHandleRunWire = 0x204f454e;
 static constexpr size_t kExtentBytes = 2 + 4 + 4 + 8 + 8 + 8 + 4;
 // An unaligned range can touch two partial blocks in addition to its full blocks.
 static constexpr size_t kExtentLimit = 2 * kMaxReadRpcItems + kRangeReplyBytes / kMaxFileBytes;
-static_assert(21 + kExtentLimit * kExtentBytes + kRangeReplyBytes + kMaxReadRpcItems * kResultHeaderBytes <=
+static_assert(21 + kReaderProofBytes + kExtentLimit * (kExtentBytes + 4) + kRangeReplyBytes +
+                  kMaxReadRpcItems * kResultHeaderBytes <=
               kMessageBytes);
 bool ValidName(std::string_view name) {
   return !name.empty() && name.size() <= kNameLimit && name != "." && name != ".." && name.find('/') == name.npos &&
@@ -173,11 +176,16 @@ static Status ValidateWrites(const Request& r, uint16_t shard, uint16_t count) {
   return {};
 }
 Status Validate(const Request& r, uint16_t shard, uint16_t count) {
-  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::RecoverLease)
+  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::SyncTokens)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.locate && !CanLocate(r.op)) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.op == Op::SyncTokens)
+    return r.parent == kRoot && !r.direct && !r.token && !r.limit && !r.stripe_count && !r.destination &&
+                   r.name.empty() && r.Bytes().empty() && r.batch.empty()
+               ? Status{}
+               : Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.op == Op::ReadRanges) return ValidateRanges(r, shard, count);
   if (r.op == Op::Ingest) {
     const uint64_t offset = r.destination;
@@ -232,7 +240,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   }
   if (r.op == Op::RenewFile && !r.batch.empty()) {
     if (!r.direct || r.batch.size() > kMaxBatch || r.token || !r.name.empty() || r.destination || !r.Bytes().empty() ||
-        r.limit || r.stripe_count)
+        r.limit > kRenewReader || r.stripe_count)
       return Error(KYTESTORE_INVALID_ARGUMENT);
     for (const auto& item : r.batch) {
       OpenToken key;
@@ -244,7 +252,7 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   }
   // A reader can coexist with a single writer. Its lease can never authorize
   // a mutation, including a grouped positioned write sent directly to the owner.
-  if ((r.token & kReaderToken) && RangeIO(r.op) && r.op != Op::PRead) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if ((r.token & kReadOnlyPin) && RangeIO(r.op) && r.op != Op::PRead) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.WriteBatch()) return ValidateWrites(r, shard, count);
   if (r.token && (!r.direct || !r.batch.empty() ||
                   (!RangeIO(r.op) && r.op != Op::Lookup && r.op != Op::RenewFile && r.op != Op::CloseFile)))
@@ -330,8 +338,10 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (r.op != Op::Write && r.op != Op::Create && !r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
   return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
 }
-static void EncodePrefix(Encoder& e, const Request& r, bool locate = false) {
-  if (locate || r.locate)
+static void EncodePrefix(Encoder& e, const Request& r, bool locate = false, bool reusable = false) {
+  if ((locate || r.locate) && (reusable || r.reusable))
+    e.U32(r.handle_ranges ? kHandleRunWire : kRunWire);
+  else if (locate || r.locate)
     e.U32(r.handle_ranges ? kHandleExtentWire : kExtentWire);
   else
     e.U32(r.WriteBatch() ? kHandleWriteWire : r.handle_ranges ? kHandleRangeWire : kWire);
@@ -343,8 +353,8 @@ static void EncodePrefix(Encoder& e, const Request& r, bool locate = false) {
   e.String(r.name);
   e.U64(r.destination);
 }
-static void EncodeHeader(Encoder& e, const Request& r, uint16_t count, bool locate = false) {
-  EncodePrefix(e, r, locate);
+static void EncodeHeader(Encoder& e, const Request& r, uint16_t count, bool locate = false, bool reusable = false) {
+  EncodePrefix(e, r, locate, reusable);
   e.String(r.Bytes());
   e.U32(r.limit);
   e.U16(count);
@@ -359,14 +369,14 @@ void EndUpload(Encoder& e) {
   e.U32(0);
   e.U16(0);
 }
-std::string EncodeRequest(const Request& r, bool locate) {
+std::string EncodeRequest(const Request& r, bool locate, bool reusable) {
   Encoder e;
   if (r.op == Op::PWrite || r.op == Op::Append) {
     size_t bytes = kCreateHeaderBytes + (r.direct ? sizeof(r.token) : 0) + r.name.size() + r.Bytes().size();
     for (const auto& item : r.batch) bytes += 8 + item.name.size() + item.Bytes().size();
     e.bytes.reserve(bytes);
   }
-  EncodeHeader(e, r, r.batch.size(), locate);
+  EncodeHeader(e, r, r.batch.size(), locate, reusable);
   for (const auto& item : r.batch) {
     e.String(item.name);
     e.String(item.Bytes());
@@ -390,8 +400,9 @@ static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) 
   if (bytes.size() > kMessageBytes) return false;
   Decoder d(bytes);
   auto wire = d.U32();
-  r.handle_ranges = wire == kHandleRangeWire || wire == kHandleExtentWire;
-  r.locate = wire == kExtentWire || wire == kHandleExtentWire;
+  r.reusable = wire == kRunWire || wire == kHandleRunWire;
+  r.handle_ranges = wire == kHandleRangeWire || wire == kHandleExtentWire || wire == kHandleRunWire;
+  r.locate = r.reusable || wire == kExtentWire || wire == kHandleExtentWire;
   const bool writes = wire == kHandleWriteWire;
   if (!r.locate && !r.handle_ranges && !writes && wire != kWire) return false;
   auto tag = d.U8();
@@ -430,7 +441,7 @@ static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) 
 }
 bool DecodeRequest(std::string_view bytes, Request& r) { return DecodeFrame(bytes, r, false); }
 bool DecodePeerRequest(std::string_view bytes, Request& r) { return DecodeFrame(bytes, r, true); }
-std::string EncodeReply(const Reply& r, kytestore_status_t status) {
+std::string EncodeReply(const Reply& r, kytestore_status_t status, bool reusable) {
   Encoder e;
   // Reserve the exact frame once. Growing a string geometrically copies
   // already packed file contents again for each reallocation.
@@ -438,8 +449,10 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
   for (const auto& entry : r.entries) bytes += 41 + entry.name.size();
   for (const auto& row : r.results) bytes += row.data.size();
   const bool mapped = !status && !r.extents.empty();
-  e.bytes.reserve(bytes + (mapped ? 2 + kExtentBytes * r.extents.size() : 0));
-  e.U32(mapped ? kExtentWire : kWire);
+  reusable = mapped && reusable && r.mapping_proof.size() == kReaderProofBytes;
+  if (reusable) bytes += kReaderProofBytes;
+  e.bytes.reserve(bytes + (mapped ? 2 + (kExtentBytes + 4 * reusable) * r.extents.size() : 0));
+  e.U32(mapped ? (reusable ? kRunWire : kExtentWire) : kWire);
   e.U32(status);
   e.U8(r.more);
   e.U32(r.entries.size());
@@ -465,6 +478,7 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
     e.String(result.data);
   }
   if (mapped) {
+    if (reusable) e.bytes.append(r.mapping_proof);
     e.U16(r.extents.size());
     for (auto& x : r.extents) {
       e.U16(x.row);
@@ -474,14 +488,20 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status) {
       e.U64(x.blob);
       e.U64(x.offset);
       e.U32(x.length);
+      if (reusable) {
+        e.U16(x.before);
+        e.U16(x.after);
+      }
     }
   }
   return std::move(e.bytes);
 }
-Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool ranges, bool allow_extents) {
+Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool ranges, bool allow_extents,
+                   bool reader_proof) {
   Decoder d(bytes);
   const auto wire = d.U32();
-  const bool mapped = allow_extents && wire == kExtentWire;
+  const bool reusable = wire == kRunWire;
+  const bool mapped = allow_extents && (wire == kExtentWire || reusable);
   if (!mapped && wire != kWire) return Error(KYTESTORE_PROTOCOL_ERROR);
   auto status = d.U32();
   auto more = d.U8();
@@ -504,7 +524,11 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
   r.data = d.String(kMaxRangeBytes);
   auto count = d.U16();
   constexpr auto max_batch = std::max({BatchLimit(Op::Create), BatchLimit(Op::Lookup), BatchLimit(Op::Read)});
-  if (count > std::min(max_batch, max_items) || (count && (status || n || !r.data.empty())))
+  // Only a negotiated heartbeat may combine a fixed-size shard proof with
+  // per-handle results. Data reads and ordinary batches stay strict.
+  if (reader_proof && !status && (mapped || n || r.data.size() != kReaderProofBytes))
+    return Error(KYTESTORE_PROTOCOL_ERROR);
+  if (count > std::min(max_batch, max_items) || (count && (status || n || (!reader_proof && !r.data.empty()))))
     return Error(KYTESTORE_PROTOCOL_ERROR);
   r.results.reserve(count);
   uint64_t returned = 0;
@@ -529,12 +553,19 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
         {code ? Error(code) : Status{}, {{}, id, dir != 0, size, nlink, created, modified}, std::string(contents)});
   }
   if (mapped) {
+    if (reusable) r.mapping_proof = d.Take(kReaderProofBytes);
     const auto parts = d.U16();
-    if (status || n || more || !r.data.empty() || !parts || parts > kExtentLimit || d.Left() != parts * kExtentBytes)
+    if (status || n || more || !r.data.empty() || !parts || parts > kExtentLimit ||
+        d.Left() != parts * (kExtentBytes + 4 * reusable))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     r.extents.reserve(parts);
     for (size_t i = 0; i < parts; ++i) {
       ReadExtent x{d.U16(), d.U32(), d.U32(), d.U64(), d.U64(), d.U64(), d.U32()};
+      if (reusable) {
+        x.before = d.U16();
+        x.after = d.U16();
+        if ((x.before || x.after) && x.length != kMaxFileBytes) return Error(KYTESTORE_PROTOCOL_ERROR);
+      }
       if (x.row >= std::max<uint16_t>(1, count) || !x.length || x.length > kMaxFileBytes || x.size > kMaxRangeBytes ||
           x.target >= x.size || x.length > x.size - x.target)
         return Error(KYTESTORE_PROTOCOL_ERROR);
@@ -695,9 +726,7 @@ kytestore::PeerOptions PeerConfig(const Options& o, bool client, const Resources
   p.max_message_bytes = kMessageBytes;
   p.max_inbound = client ? 16 : std::max(64u, resources.workers * 8);
   p.max_outbound = std::clamp<uint32_t>(o.shard_count, std::max(32u, p.max_per_peer), 256);
-  // Refresh every 1.5 seconds in steady state (half the cache lifetime, capped
-  // at one sixth of the default 9 s membership). Misses still trigger an early refresh.
-  p.route_cache_ms = 3000;
+  // Use the Peer default so route validation and membership renewal share one heartbeat.
   return p;
 }
 }  // namespace neofs

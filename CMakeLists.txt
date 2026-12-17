@@ -245,7 +245,7 @@ target_sources(kyte_coordinator_client PRIVATE src/sdk/topology/resource_client.
 set_target_properties(kyte_coordinator_client PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(kyte_coordinator_client PUBLIC kyte_membership PRIVATE CURL::libcurl kytestore_util)
 target_sources(kyte_metaserver PRIVATE src/metastore/meta_provider.cc)
-target_sources(kyte_coordinator PRIVATE src/coordinator/topology/directory.cc src/coordinator/topology/record.cc src/coordinator/topology/rpc.cc src/coordinator/store.cc src/metastore/coordinator_provider.cc src/coordinator/consul.cc)
+target_sources(kyte_coordinator PRIVATE src/coordinator/topology/directory.cc src/coordinator/topology/record.cc src/coordinator/topology/route_cache.cc src/coordinator/topology/rpc.cc src/coordinator/store.cc src/metastore/coordinator_provider.cc src/coordinator/consul.cc)
 target_sources(kyte_coordinator PRIVATE src/coordinator/topology/assignments.cc src/coordinator/topology/resource_rpc.cc)
 target_link_libraries(kyte_coordinator PUBLIC kyte_metastore kyte_membership PRIVATE kytestore_util Threads::Threads CURL::libcurl OpenSSL::Crypto)
 target_link_libraries(kyte_metaserver PUBLIC kyte_metastore kyte_coordinator_client)
