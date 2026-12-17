@@ -97,6 +97,7 @@ Build the SDK once with `./build.sh`. Use `--list-plugins` to discover independe
 ./build.sh --list-plugins
 ./build.sh --plugin rocksdb
 ./build.sh --plugin kitecache
+./build.sh --plugin neofs
 ```
 
 The original `./build_plugins.sh --plugin NAME` entry point uses the same driver. The launcher prefers `output/release/sdk/` and falls back to `output/debug/sdk/`. Select one explicitly with `--release` or `--debug`, or use `--sdk PREFIX` for another installation. `--output DIR` selects the final plugin directory. Run `./build.sh --plugin NAME --help` for driver options. [Shared SDK, MS and Coordinator capabilities](docs/design/plugin-runtime.md)
@@ -118,6 +119,10 @@ The Primary and each Secondary open the same directory in the same business name
 [Read-only Followers](docs/guides/plugin-kitecache.md#choose-a-read-path) let training workers read published data directly from KyteStore and tolerate some delay. The [KiteCache dashboard](docs/guides/cluster-admin.md#monitor-kitecache-applications) shows live SDK roles, reader freshness and writer grant losses.
 
 RocksDB compaction runs on the writer and streams files directly between KyteStore Blobs. The default is one replica for user data. Policy indexes, directories and the instance descriptor always use three replicas. Confirmed file loss resets the affected bucket. Other healthy buckets keep serving. [Run the C++ example](docs/guides/plugin-kitecache.md#run-the-example) · [Recovery and retries](docs/guides/plugin-kitecache.md#recovery-and-retries)
+
+### NeoFS Plugin
+
+[NeoFS](docs/guides/plugin-neofs.md) provides native C++ and C filesystem APIs with HDFS-style adapters. Each NeoFS MetaServer owns one shard. Clients can reuse cached Extent mappings to read immutable data directly through the Blob SDK. [Start a filesystem](docs/guides/plugin-neofs.md#start-a-filesystem) · [Read a training dataset](docs/guides/plugin-neofs.md#read-a-training-dataset) · [Recover a writer](docs/guides/plugin-neofs.md#recover-a-writer)
 
 ## Deploy a single-node cluster
 
