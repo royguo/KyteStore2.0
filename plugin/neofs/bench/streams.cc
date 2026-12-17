@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
@@ -30,7 +31,18 @@ void Require(bool ok, const char* op, int code = 0) {
   }
 }
 void Check(const Status& s, const char* op) { Require(s.ok(), op, s.code); }
-std::string Name(uint64_t i) { return "stream-" + std::to_string(i); }
+std::string Name(uint64_t i) {
+  static const std::string prefix = [] {
+    const auto* raw = std::getenv("NEOFS_BENCH_STREAM_PREFIX");
+    std::string_view name = raw ? raw : "stream";
+    Require(!name.empty() && name.size() <= 100 &&
+                name.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-") ==
+                    std::string_view::npos,
+            "stream prefix");
+    return std::string(name) + "-";
+  }();
+  return prefix + std::to_string(i);
+}
 uint64_t Hash(uint64_t n) {
   n = (n ^ (n >> 30)) * 0xbf58476d1ce4e5b9ull;
   n = (n ^ (n >> 27)) * 0x94d049bb133111ebull;
@@ -72,8 +84,9 @@ struct Workload {
   uint64_t size;                                // Bytes in each generated file.
   uint32_t rpc_merge_filesize_upper_limit = 0;  // Per-file RPC merge limit in bytes from the superblock.
   IngestOptions ingest;                         // Per-call packing bounds for creation.
-  unsigned batch;                               // Files per ingest call or blocks per random write.
-  unsigned passes;                              // Full sequential passes and random read repetitions.
+  unsigned batch;                               // Files per ingest, blocks per write or async depth per job.
+  unsigned passes;                              // Pass count, or duration in seconds for timed async reads.
+  uint32_t stream_id = 0;                       // Independent random position sequence for each load generator.
 
   // Prepare local files outside the timed interval. Include lookup, open, reads
   // and close in the measured SDK call. Bound scratch space even for large files.
@@ -106,7 +119,9 @@ struct Workload {
       total.read_calls += current.read_calls;
       total.content_ranges += current.content_ranges;
       total.content_hits += current.content_hits;
+      total.page_hits += current.page_hits;
       total.page_reads += current.page_reads;
+      total.read_us += current.read_us;
       total.appended_bytes += current.appended_bytes;
       total.append_us += current.append_us;
       total.sync_us += current.sync_us;
@@ -114,23 +129,76 @@ struct Workload {
     return total;
   }
   void Run(const char* phase, uint64_t operations, uint64_t bytes, auto work) {
+    std::atomic<uint64_t> cursor{0};
+    Measure(phase, operations, bytes, [&](unsigned, Histogram& sample, Clock::time_point) {
+      while (true) {
+        auto task = cursor.fetch_add(1, std::memory_order_relaxed);
+        if (task >= operations) break;
+        auto issued = Clock::now();
+        work(task);
+        sample.Record(Clock::now() - issued);
+      }
+    });
+  }
+
+  // Each job keeps its own FIFO of outstanding handle reads. Stop issuing
+  // at the deadline, then verify and charge every completion, including
+  // the drain. Time in the FIFO is part of the observed caller latency.
+  void AsyncRandom(unsigned windows) {
+    std::vector<FileHandle> handles(files);
+    for (unsigned i = 0; i < files; ++i)
+      Check(sdk.OpenFile("/", Name(i), handles[i], {.access = FileAccess::kReadOnly}), "open async");
+    struct Pending {
+      Clock::time_point issued;        // Start of submission, before SDK admission.
+      uint64_t file;                   // Input ordinal for deterministic content checks.
+      uint64_t offset;                 // Aligned byte position in this file.
+      std::future<ReadResult> result;  // Owns the response until verification.
+    };
+    const auto blocks = size / kMaxFileBytes;
+    // Keep the handles and each job's next random position across windows.
+    // Replaying the same prefix would bias the second window towards cache hits.
+    std::vector<uint64_t> cursors(threads);
+    std::iota(cursors.begin(), cursors.end(), uint64_t{stream_id} << 32);
+    for (unsigned window = 1; window <= windows; ++window) {
+      Measure(
+          "async-random-4k", 0, 0,
+          [&](unsigned t, Histogram& sample, Clock::time_point start) {
+            std::deque<Pending> queue;
+            const auto stop = start + std::chrono::seconds(passes);
+            uint64_t index = cursors[t];
+            std::string expected;
+            while (true) {
+              while (queue.size() < batch && Clock::now() < stop) {
+                const auto id = Hash(index + 991) % files;
+                const auto offset = Hash(index + 17) % blocks * kMaxFileBytes;
+                index += threads;
+                queue.push_back({Clock::now(), id, offset, sdk.PReadAsync(handles[id], offset, kMaxFileBytes)});
+              }
+              if (queue.empty()) break;
+              auto& pending = queue.front();
+              auto result = pending.result.get();
+              Check(result.status, "async read");
+              Check(Generate(pending.file, pending.offset, kMaxFileBytes, expected), "generate");
+              Require(result.data == expected, "async bytes");
+              sample.Record(Clock::now() - pending.issued);
+              queue.pop_front();
+            }
+            cursors[t] = index;
+          },
+          batch, window);
+    }
+    for (auto& handle : handles) Check(sdk.CloseFile(handle), "close async");
+  }
+
+  void Measure(const char* phase, uint64_t operations, uint64_t bytes, auto worker_body, unsigned depth = 0,
+               unsigned window = 0) {
     auto before = Snapshot();
     auto sends = sdk.GetClientStats();
-    std::atomic<uint64_t> cursor{0};
     std::vector<Histogram> samples(threads);
     std::vector<std::thread> workers;
     Boundary(true);
     auto start = Clock::now();
-    for (unsigned t = 0; t < threads; ++t)
-      workers.emplace_back([&, t] {
-        while (true) {
-          auto task = cursor.fetch_add(1, std::memory_order_relaxed);
-          if (task >= operations) break;
-          auto issued = Clock::now();
-          work(task);
-          samples[t].Record(Clock::now() - issued);
-        }
-      });
+    for (unsigned t = 0; t < threads; ++t) workers.emplace_back([&, t] { worker_body(t, samples[t], start); });
     for (auto& worker : workers) worker.join();
     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     const auto peer_calls = sdk.GetClientStats().peer_rpcs - sends.peer_rpcs;
@@ -140,9 +208,20 @@ struct Workload {
       for (size_t i = 0; i < worker.bins.size(); ++i) latency.bins[i] += worker.bins[i];
       latency.count += worker.count;
     }
-    Require(latency.count == operations, "sample-count");
     auto data = DataFields(after, before);
+    if (depth) {
+      Require(latency.count > 0, "empty timed read");
+      operations = latency.count;
+      bytes = operations * kMaxFileBytes;
+      data += ",\"window\":" + std::to_string(window) + ",\"depth\":" + std::to_string(depth) +
+              ",\"files\":" + std::to_string(files) + ",\"file_bytes\":" + std::to_string(size) +
+              ",\"stream_id\":" + std::to_string(stream_id) +
+              ",\"async_workers\":" + std::to_string(sends.settings.async_read_workers);
+    }
+    Require(latency.count == operations, "sample-count");
     data += ",\"peer_rpcs\":" + std::to_string(peer_calls);
+    data += ",\"page_hits\":" + std::to_string(after.page_hits - before.page_hits) +
+            ",\"read_us\":" + std::to_string(after.read_us - before.read_us);
     // Time spent in Meta Blob operations, cumulative across owners. Do not add
     // this to elapsed time, or attribute the data stream to the same timers.
     data += ",\"append_us\":" + std::to_string(after.append_us - before.append_us) +
@@ -339,7 +418,9 @@ int StreamMain(int argc, char** argv) {
   w.size = std::stoull(argv[5]);
   w.batch = std::stoul(argv[6]);
   w.passes = std::stoul(argv[7]);
-  if (argc == 11) {
+  const std::string_view mode = argv[8];
+  const bool async = mode == "verify-async";
+  if (!async && argc == 11) {
     auto bytes = std::stoul(argv[9]);
     auto files = std::stoul(argv[10]);
     Require((!bytes || bytes >= kMaxRangeBytes) && bytes <= kMaxIngestRpcBytes && files <= kMaxIngestRpcFiles,
@@ -347,14 +428,28 @@ int StreamMain(int argc, char** argv) {
     if (bytes) w.ingest.rpc_buffer_bytes = bytes;
     if (files) w.ingest.max_files_per_rpc = files;
   }
-  Require(w.shards && w.threads && w.threads <= 16 && w.files && w.files <= 1000000 && w.size > 0 &&
+  Require(w.shards && w.threads && w.threads <= (async ? 64 : 16) && w.files && w.files <= 1000000 && w.size > 0 &&
               w.size <= INT64_MAX / (uint64_t(w.files) * std::max(1u, w.passes)) && w.batch &&
-              w.batch <= kMaxIngestBatch && w.passes && w.passes <= 100,
+              w.batch <= kMaxIngestBatch && w.passes && w.passes <= (async ? 3600 : 100),
           "geometry");
   Options opts;
-  opts.resources = neofs::sdk::bench::ClientBudget();
+  neofs::sdk::bench::ConfigureClient(opts);
   opts.coordinator_endpoints = argv[1];
   opts.shard_count = w.shards;
+  unsigned windows = 1;
+  if (async) {
+    w.stream_id = EnvironmentNumber("NEOFS_BENCH_STREAM_ID", 0);
+    Require(w.files <= 256 && w.size % kMaxFileBytes == 0 && w.batch <= 64 && w.threads * w.batch <= kMaxReadBatch,
+            "async geometry");
+    opts.async_read_depth = w.threads * w.batch;
+    if (argc == 11) {
+      const auto count = std::stoul(argv[9]);
+      const auto workers = std::stoul(argv[10]);
+      Require(count >= 1 && count <= 100 && workers <= 16, "async windows and workers");
+      windows = count;
+      opts.async_read_workers = workers;
+    }
+  }
   if (auto* value = std::getenv("NEOFS_BENCH_READ_RPC_ITEMS")) {
     auto* end = value + std::string_view(value).size();
     const auto parsed = std::from_chars(value, end, opts.max_reads_per_rpc.emplace());
@@ -364,8 +459,9 @@ int StreamMain(int argc, char** argv) {
   FilesystemInfo info;
   Check(w.sdk.GetFilesystemInfo(info), "superblock");
   w.rpc_merge_filesize_upper_limit = info.rpc_merge_filesize_upper_limit;
-  std::string mode = argv[8];
-  if (mode == "append")
+  if (async)
+    w.AsyncRandom(windows);
+  else if (mode == "append")
     w.AppendFiles();
   else if (mode == "ingest" || mode == "ingest-local")
     w.Ingest(mode == "ingest-local");

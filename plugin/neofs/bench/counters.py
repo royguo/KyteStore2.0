@@ -1,11 +1,26 @@
-"""Sample the private cluster's MS and CS counters outside timed application operations."""
+"""Sample process usage and service counters outside timed application operations."""
 from collections import Counter
 from http.client import HTTPConnection
 import json
+import os
+from pathlib import Path
 import re
 import subprocess
 import threading
 import time
+
+
+def process_usage(pid):
+    # The parenthesized command field can contain spaces and closing parentheses.
+    # Fields 14, 15 and 24 are user ticks, kernel ticks and resident pages.
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12]), int(fields[21]) * os.sysconf("SC_PAGE_SIZE")
+
+
+def process_delta(before, after):
+    ticks = os.sysconf("SC_CLK_TCK")
+    return {name: {"cpu_seconds": (cpu - before[name][0]) / ticks, "rss_bytes": rss}
+            for name, (cpu, rss) in after.items()}
 
 
 class Counters:
@@ -76,9 +91,15 @@ class Counters:
             values.update(self.metaserver())
         return values
 
-    def measure(self, command, out, timeout):
+    def measure(self, command, out, timeout, owners):
         with subprocess.Popen(command, env={**self.env, "NEOFS_BENCH_COUNTERS": "1"}, text=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+            pids = {f"nm.{shard}": owner.pid for shard, owner in enumerate(owners)}
+            pids["client"] = process.pid
+
+            def usage():
+                return {name: process_usage(pid) for name, pid in pids.items()}
+
             timer = threading.Timer(timeout, process.kill)
             timer.start()
             try:
@@ -86,14 +107,18 @@ class Counters:
                 for line in process.stdout:
                     if line.strip() == "sample":
                         before = self.sample(True)
+                        # Exclude waits for a new CS metrics snapshot at both boundaries.
+                        start_usage = usage()
                     else:
                         if before is None:
                             raise RuntimeError("counter boundary missing")
+                        resources = process_delta(start_usage, usage())
                         after = self.sample(False)
                         if any(after[key] < value for key, value in before.items()):
                             raise RuntimeError("a process counter reset during sampling")
                         row = json.loads(line)
                         row["rpc"] = dict(after - before)
+                        row["processes"] = resources
                         print(json.dumps(row), file=out, flush=True)
                         before = None
                     process.stdin.write("\n")
