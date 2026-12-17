@@ -890,6 +890,7 @@ int main(int argc, char** argv) {
   CHECK(settings.resources.cpu_cores && settings.resources.cpu_cores <= 4 &&
         settings.resources.memory_bytes == (128ull << 20));
   CHECK(settings.max_reads_per_rpc == 128 && settings.async_read_depth == 256);
+  CHECK(settings.extent_cache_capacity_bytes == (16ull << 20));
   for (unsigned i = 0; i < 4; ++i) {
     if (i == home && mode == "offline") continue;
     neofs::sdk::Stats stats;

@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <memory>
 #include <span>
 
@@ -51,7 +52,7 @@ class InodeClient {
   Status SeekExtent(OpenToken handle, uint64_t offset, SeekWhence whence, uint64_t& result) const;
   Status FStat(OpenToken handle, FileInfo& out) const;
   Status RenewFile(OpenToken handle) const;
-  Status RenewFiles(std::span<const OpenToken> handles, std::span<kytestore_status_t> codes) const;
+  std::shared_ptr<void> Track(OpenToken key, std::chrono::steady_clock::time_point sent) const;
   Status CloseFile(OpenToken handle) const;
   Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;
   Status ReadRanges(OpenToken handle, std::span<const ReadRange> ranges, std::vector<std::string>& out) const;

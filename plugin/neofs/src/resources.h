@@ -4,6 +4,8 @@
 
 namespace neofs {
 inline constexpr uint64_t kMiB = 1ull << 20;
+inline constexpr uint64_t kMinSdkBytes = 64 * kMiB;
+inline constexpr uint64_t kExtentCacheDivisor = 8;  // Fraction of effective SDK memory for automatic sizing.
 struct Resources {
   uint32_t cores;        // CPU sizing input after applying system constraints.
   uint64_t bytes;        // Managed budget, excluding caller-owned results after return.

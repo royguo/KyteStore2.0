@@ -12,11 +12,27 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
-from counters import Counters, process_delta, process_usage
+from counters import Counters, cpu_group, group_delta, process_delta, process_usage
 from run import parse_args
 
 
 class ApiCoverageTest(unittest.TestCase):
+    def test_extent_cache_control(self):
+        self.assertEqual(parse_args(["--streams", "ingest", "--bytes", "4096"]).extent_cache, "on")
+        self.assertEqual(parse_args(["--streams", "ingest", "--bytes", "4096", "--extent-cache", "off"]).extent_cache, "off")
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--streams", "ingest", "--bytes", "4096", "--extent-cache", "disabled"])
+
+    def test_extent_cache_capacity(self):
+        args = ["--sdk-memory-mib", "8192"]
+        self.assertEqual(parse_args(args).extent_cache_mib, 0)
+        self.assertEqual(parse_args(args + ["--extent-cache-mib", "5120"]).extent_cache_mib, 5120)
+        self.assertEqual(parse_args(args + ["--extent-cache-mib", "8136"]).extent_cache_mib, 8136)
+        self.assertEqual(parse_args(args + ["--extent-cache", "off", "--extent-cache-mib", "8192"]).extent_cache, "off")
+        for n in ("-1", "8137", "4294967296"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(args + ["--extent-cache-mib", n])
+
     def test_examples(self):
         # Parse the documented commands without starting a database or a cluster.
         root = Path(__file__).resolve().parents[1]
@@ -149,6 +165,18 @@ class ApiCoverageTest(unittest.TestCase):
 
 
 class CounterTest(unittest.TestCase):
+    def test_cpu_group(self):
+        stat = "usage_usec 1000000\nnr_throttled 2\nnr_periods 10"
+        with patch.object(Path, "read_text", side_effect=["0::/sdk", "400000 100000", stat]):
+            start = cpu_group()
+        end = (4, {"usage_usec": 4500000, "nr_throttled": 8, "nr_periods": 20})
+        self.assertEqual(group_delta(start, end), {"quota_cores": 4, "usage_usec": 3500000,
+                                                   "nr_throttled": 6, "nr_periods": 10})
+        self.assertIsNone(group_delta(end, start))
+        self.assertIsNone(group_delta(start, None))
+        with patch.object(Path, "read_text", side_effect=["0::/", "max 100000"]):
+            self.assertIsNone(cpu_group())
+
     def test_process_usage(self):
         fields = ["S", *(str(i) for i in range(4, 25))]
         with patch.object(Path, "read_text", return_value="88 (name ) with spaces) " + " ".join(fields)):
@@ -170,6 +198,19 @@ kytestore_chunkserver_requests_total{operation="control"} 3'''
         self.assertEqual(Counters.chunkserver(sample), {
             "cs.append.requests": 26, "cs.append.failed": 2, "cs.read.io_bytes": 8192,
             "cs.admission_decisions.bandwidth": 1, "cs.admission_decisions.memory": 1, "cs.errors.busy": 2})
+
+    def test_read_duration(self):
+        sample = """kytestore_chunkserver_requests_total{operation="read"} 3
+kytestore_chunkserver_request_duration_seconds_count{disk_id="first",operation="read"} 2
+kytestore_chunkserver_request_duration_seconds_sum{disk_id="first",operation="read"} 5.0e-05
+kytestore_chunkserver_request_duration_seconds_count{disk_id="second",operation="read"} 1
+kytestore_chunkserver_request_duration_seconds_sum{disk_id="second",operation="read"} 0.0002
+kytestore_chunkserver_multi_read_ranges_total{disk_id="first"} 120
+kytestore_chunkserver_multi_read_saved_ios_total{disk_id="second"} 17
+kytestore_chunkserver_request_duration_seconds_sum{operation="append"} 14.2"""
+        self.assertEqual(Counters.chunkserver(sample), {"cs.read.requests": 3, "cs.read.duration_count": 3,
+                                                        "cs.read.duration_us": 250, "cs.multi_read.ranges": 120,
+                                                        "cs.multi_read.saved_ios": 17})
 
     def test_missing_io_is_not_zero(self):
         with self.assertRaises(RuntimeError):

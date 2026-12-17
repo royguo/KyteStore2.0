@@ -193,10 +193,32 @@ def exercise(core, build, work, shards, installed, limited=False):
             stop(second)
             probe("stripe-partial")
             stop(owner)
-            start(1 - home, restart=1)
+            recovered = {1 - home: start(1 - home, restart=1)}
             probe(f"stripe-recovered-{anchor}")
-            start(home, restart=1)
+            recovered[home] = start(home, restart=1)
             probe("stripe-read")
+            # A writer with automatic renewal disabled, a new contender,
+            # and an active SDK reader must span the entire outage.
+            client = subprocess.Popen([build / "neofs_token_cluster", cluster.address, work], env=env)
+            stack.callback(stop, client)
+
+            def wait_signal(name):
+                deadline = time.monotonic() + 30
+                while not (work / name).exists():
+                    if client.poll() is not None or time.monotonic() > deadline:
+                        raise AssertionError(f"token test failed waiting for {name}, exit={client.poll()}")
+                    time.sleep(0.05)
+
+            wait_signal("warm")
+            recovered[0].kill()
+            recovered[0].wait()
+            time.sleep(11)
+            (work / "offline").touch()
+            wait_signal("checked")
+            start(0, restart=2)
+            (work / "replaced").touch()
+            if client.wait(timeout=40) != 0:
+                raise AssertionError("token verification failed after replacement")
             return
         probe("write")
         owner.kill()

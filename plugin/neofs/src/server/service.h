@@ -33,6 +33,7 @@ class Service {
   Status Exchange(uint16_t shard, const Request&, Reply&);
   Status Save(const NamespaceEdit&);
   Status Finish(NamespaceEdit&);
+  // Caller owns moves_ through decision recovery and participant release.
   Status Coordinate(const Request*, Inode expected = 0, uint32_t admission = 0);
   std::mutex moves_;      // Serializes rare cross-shard operations outside the FIFO.
   SendCommand exchange_;  // Authenticated NM peer calls. Immutable after Start.
@@ -47,6 +48,7 @@ class Service {
   const Config config_;      // Rebuild the entire directory with the original geometry and limits.
   std::deque<std::chrono::steady_clock::time_point> recoveries_;  // Recent attempts, accessed only by the leader.
   std::unique_ptr<FileSystem> directory_;  // FIFO-owned directory with separately synchronized confirmations.
+  PublishedPrefix reader_revision_{};      // Last change relevant to cached locations, FIFO leader only.
   std::atomic<bool> ready_{false};         // Permanently false after losing ownership or failing recovery.
   std::mutex mutex_;                       // Guards the queue and confirmations, never held over storage I/O.
   bool gathering_ = false;                 // True only while the FIFO leader releases mutex_ for its bounded wait.

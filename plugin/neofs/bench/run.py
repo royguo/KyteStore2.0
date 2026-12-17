@@ -49,6 +49,8 @@ def run(args, work):
         env.pop("NEOFS_BENCH_ALL_APIS", None)
         env.pop("NEOFS_BENCH_NAMESPACE_ID", None)
         env.pop("NEOFS_BENCH_STREAM_ID", None)
+        env["NEOFS_BENCH_EXTENT_CACHE"] = "1" if args.extent_cache == "on" else "0"
+        env["NEOFS_BENCH_EXTENT_CACHE_MIB"] = str(args.extent_cache_mib)
         env["NEOFS_BENCH_SDK_CPUS"] = str(args.sdk_cpus)
         env["NEOFS_BENCH_SDK_MEMORY_MIB"] = str(args.sdk_memory_mib)
         budget = [f"--cpus={args.nm_cpus}", f"--memory-mib={args.nm_memory_mib}"]
@@ -221,6 +223,10 @@ def parse_args(argv=None):
                         help="retained 8 KiB units after restart, auto for the owner default, 0 for cold verification")
     parser.add_argument("--pack", action="store_true", help="verify dense restart and normal reopen with the final read window")
     parser.add_argument("--verify-windows", type=windows, default=[1, 32], help="read windows for cold validation")
+    parser.add_argument("--extent-cache", choices=("on", "off"), default="on",
+                        help="reuse positioned-read mappings in the SDK (default on)")
+    parser.add_argument("--extent-cache-mib", type=int, default=0,
+                        help="SDK mapping cache in MiB, zero selects 1/8 of memory, ignored with --extent-cache off")
     parser.add_argument("--metrics", action="store_true", help="sample private MS and CS counters outside each timed phase")
     parser.add_argument("--report", type=Path, help="new JSON lines file, defaults to stdout")
     parser.add_argument("--shards", type=int, default=1)
@@ -256,6 +262,10 @@ def parse_args(argv=None):
             parser.error(f"--{role}-cpus must be a positive uint32")
         if not mib <= getattr(args, role + "_memory_mib") < 2**32:
             parser.error(f"--{role}-memory-mib requires at least {mib} MiB")
+    if not 0 <= args.extent_cache_mib < 2**32:
+        parser.error("--extent-cache-mib must be a nonnegative uint32")
+    if args.extent_cache == "on" and args.extent_cache_mib > args.sdk_memory_mib - 56:
+        parser.error("--extent-cache-mib must leave at least 56 MiB of SDK memory")
     if args.cache_pages is not None and args.cache_pages < 0:
         parser.error("--cache-pages cannot be negative")
     if args.batch_rename:

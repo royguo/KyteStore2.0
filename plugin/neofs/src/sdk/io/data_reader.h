@@ -12,19 +12,19 @@
 namespace neofs::sdk::internal {
 class Dispatcher;
 
-// The cache owns Blob handles only. File offsets, EOF and authorization
-// are obtained together from the inode owner on every request.
+// Owns Blob handles independently of the lifetime of the SDK's extent index.
 class DataReader {
  public:
   explicit DataReader(size_t handles) : limit_(handles) {}
   using Fetch = std::function<Status(kytestore::BlobId, std::span<kytestore::BlobReadRange>)>;
+  using Learn = std::function<void(const Reply&)>;
   using Replay = std::function<Status(Reply&)>;
   Status Read(const kytestore::Sdk&, const FilesystemInfo&, uint16_t shard, const Request&, Reply&, Dispatcher&,
-              const Replay&);
+              const Replay&, const Learn& = {});
   // Expose the I/O boundary so that tests can move a live record or
   // reclaim its old Blob immediately after the owner has replied.
   Status Complete(const FilesystemInfo&, uint16_t shard, const Request&, Reply&, Dispatcher&, const Fetch&,
-                  const Replay&);
+                  const Replay&, const Learn& = {});
   void Statistics(ClientStats&) const;
 
  private:

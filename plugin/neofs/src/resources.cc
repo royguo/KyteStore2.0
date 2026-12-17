@@ -85,18 +85,34 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
     return {KYTESTORE_INVALID_ARGUMENT, server ? "specify both --cpus and --memory-mib"
                                                : "set both resources.cpu_cores and resources.memory_bytes"};
   const auto cores = std::min(available.cpu_cores, limits.cpu_cores);
-  const auto bytes = std::min(available.memory_bytes, limits.memory_bytes);
+  const auto total = std::min(available.memory_bytes, limits.memory_bytes);
   // The owner must be able to publish after opening the cluster connections.
   // With RLIMIT_AS at 256 MiB the initial discovery can succeed, then fail to
   // reserve a Photon stack on the first replicated write.
-  if (!cores || bytes < (server ? 512 : 64) * kMiB)
+  if (!cores || total < (server ? 512 * kMiB : kMinSdkBytes))
     return {KYTESTORE_INVALID_ARGUMENT,
             server ? "NM requires one CPU and at least 512 MiB" : "SDK requires one CPU and at least 64 MiB"};
+  uint64_t bytes = total, cache = 0;
+  if (!server && options.cache_extents) {
+    const auto automatic = total / kExtentCacheDivisor;
+    cache = options.extent_cache_capacity_bytes ? options.extent_cache_capacity_bytes : automatic;
+    if (cache > automatic) {
+      // Keep the minimum SDK's non-cache allocations intact, even under a
+      // host limit smaller than the configured memory. Check before subtracting.
+      constexpr auto minimum = kMinSdkBytes - kMinSdkBytes / kExtentCacheDivisor;
+      if (cache > total - minimum)
+        return {KYTESTORE_INVALID_ARGUMENT, "extent_cache_capacity_bytes must leave at least 56 MiB of SDK memory"};
+      // The normal plan spends 7/8 outside the index. Scale every IO limit
+      // using the same base without multiplying a user-provided byte count.
+      const auto remaining = total - cache;
+      bytes = remaining + remaining / (kExtentCacheDivisor - 1);
+    }
+  }
   // Limit the shared pool by both CPU and native stack headroom. Calls can wait
   // for I/O, so more callers than compute lanes may be active at a time.
   const uint32_t ceiling = std::min<uint64_t>({cores, 16, bytes / (16 * kMiB)});
   const uint32_t workers = server ? std::min<uint64_t>({16, ceiling * 4, bytes / (64 * kMiB)}) : 1u;
-  Resources plan{cores,    bytes, std::min(ceiling, server ? 4u : 8u), workers, std::clamp(ceiling * 8, 16u, 32u),
+  Resources plan{cores,    total, std::min(ceiling, server ? 4u : 8u), workers, std::clamp(ceiling * 8, 16u, 32u),
                  bytes / 2};
   if (!server) {
     if (options.batch_parallelism > 16 || options.async_read_workers > 16)
@@ -106,7 +122,8 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
     if (!plan.max_calls || plan.max_calls > 32 || plan.max_calls > plan.work_bytes / kMiB)
       return {KYTESTORE_INVALID_ARGUMENT, "max_calls exceeds the SDK budget or is outside 1..32"};
     auto& c = plan.client;
-    c.resources = {cores, bytes};
+    c.resources = {cores, total};
+    c.extent_cache_capacity_bytes = cache;
     // A 128 MiB, four-core SDK keeps the 128-range / 256-name defaults.
     // Batch widths depend on buffer space. The depth also scales with CPU.
     const uint32_t width = std::min<uint64_t>(bytes / kMiB, kMaxReadRpcItems);
@@ -125,7 +142,8 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
   return {};
 }
 void Resources::ConfigureBlob(kytestore::SdkOptions& opts) const {
-  opts.max_memory_bytes = bytes / 4;
+  // Blob gets one quarter of the same sizing base as foreground work.
+  opts.max_memory_bytes = work_bytes / 2;
   // The same gather can run on either the SDK or the owner. Allow both
   // the same budget for a MultiPRead including replica failover.
   opts.read_timeout_ms = 1500;

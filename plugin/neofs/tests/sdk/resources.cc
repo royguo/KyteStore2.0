@@ -14,6 +14,60 @@
 #include "server/sizing.h"
 
 namespace neofs::test {
+static void ExtentCacheBudget() {
+  constexpr auto gib = 1024 * kMiB;
+  Options o;
+  Resources r;
+  o.resources = {8, 16 * gib};
+  ResourceLimits host{8, 8 * gib};
+  OK(SizeResources(o, host, false, r));
+  CHECK(r.client.extent_cache_capacity_bytes == gib && r.client.resources.memory_bytes == 8 * gib);
+  CHECK(r.work_bytes == 4 * gib);
+  kytestore::SdkOptions blob;
+  auto within_budget = [&] {
+    r.ConfigureBlob(blob);
+    CHECK(r.work_bytes + r.work_bytes / 8 + blob.max_memory_bytes + r.client.extent_cache_capacity_bytes <= r.bytes);
+    CHECK(blob.max_memory_bytes >= 16 * kMiB && r.work_bytes >= 32 * kMiB);
+  };
+  within_budget();
+  o.extent_cache_capacity_bytes = 5 * gib;
+  OK(SizeResources(o, host, false, r));
+  CHECK(r.client.extent_cache_capacity_bytes == 5 * gib && r.work_bytes < 4 * gib);
+  within_budget();
+  o.extent_cache_capacity_bytes = 8 * gib - 56 * kMiB;
+  OK(SizeResources(o, host, false, r));
+  CHECK(r.work_bytes == 32 * kMiB && r.client.max_reads_per_rpc == 64 && r.parallelism == 4);
+  within_budget();
+  ++o.extent_cache_capacity_bytes;
+  auto over = SizeResources(o, host, false, r);
+  CHECK(over.code == KYTESTORE_INVALID_ARGUMENT &&
+        over.message.find("extent_cache_capacity_bytes") != std::string::npos);
+  o.extent_cache_capacity_bytes = UINT64_MAX;
+  CHECK(SizeResources(o, host, false, r).code == KYTESTORE_INVALID_ARGUMENT);
+  o.cache_extents = false;
+  OK(SizeResources(o, host, false, r));
+  CHECK(!r.client.extent_cache_capacity_bytes && r.work_bytes == 4 * gib);
+  within_budget();
+  o.cache_extents = true;
+  OK(SizeResources(o, host, true, r));
+  CHECK(!r.client.extent_cache_capacity_bytes && r.work_bytes == 4 * gib);
+
+  // At the minimum SDK size the default still leaves all IO limits intact.
+  o.resources = {1, 64 * kMiB};
+  o.extent_cache_capacity_bytes = 0;
+  OK(SizeResources(o, host, false, r));
+  CHECK(r.client.extent_cache_capacity_bytes == 8 * kMiB);
+  within_budget();
+  o.extent_cache_capacity_bytes = 1;
+  OK(SizeResources(o, host, false, r));
+  CHECK(r.client.extent_cache_capacity_bytes == 1 && r.work_bytes == 32 * kMiB);
+  o.extent_cache_capacity_bytes = 8 * kMiB + 1;
+  o.coordinator_endpoints = "127.0.0.1:1";
+  Client client;
+  CHECK(client.Open(o).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(!client.GetClientStats().settings.extent_cache_capacity_bytes);
+}
+
 static void Plans() {
   Options o;
   for (auto count : {0u, kMaxLookupRpcItems + 1}) {
@@ -72,7 +126,7 @@ static void Plans() {
   CHECK(16 * (kMiB + sdk::internal::kIngestItemBytes * kMaxIngestBatch) <= r.work_bytes);
   auto client = PeerConfig(o, true, r);
   CHECK(client.max_per_peer == r.max_calls + r.parallelism - 1 && client.max_outbound >= client.max_per_peer);
-  CHECK(client.route_cache_ms == 3000);
+  CHECK(client.route_cache_ms == 0);
   o.resources = {1, 64 * kMiB};
   o.batch_parallelism = 16;
   OK(SizeResources(o, host, false, r));
@@ -174,6 +228,7 @@ static void Process() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::ExtentCacheBudget();
   neofs::test::Plans();
   neofs::test::Owner();
   neofs::test::Process();

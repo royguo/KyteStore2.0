@@ -184,15 +184,15 @@ void IdleLease(const Options& options, Client& a) {
     OK(abandoned.Dup(closed, discarded));
     OK(abandoned.CloseFile(closed));
   }
-  const auto idle_start = abandoned.GetClientStats().peer_rpcs;
+  const auto idle_start = abandoned.GetClientStats().token_renewal_batches;
   std::vector<FileHandle> many(69);
   for (auto& h : many) OK(a.OpenFile("/idle", h));
-  const auto start = a.GetClientStats().peer_rpcs;
+  const auto start = a.GetClientStats().token_renewal_batches;
   std::this_thread::sleep_for(std::chrono::milliseconds(kFileLeaseMs + 2500));
   FileInfo info;
-  CHECK(abandoned.GetClientStats().peer_rpcs == idle_start);
+  CHECK(abandoned.GetClientStats().token_renewal_batches == idle_start);
   CHECK(abandoned.FStat(closed, info).code == KYTESTORE_CLOSED);
-  auto rpc = a.GetClientStats().peer_rpcs - start;
+  auto rpc = a.GetClientStats().token_renewal_batches - start;
   CHECK(rpc >= 4 && rpc < 20);  // Batched renewals for 70 leases on one owner and one extra writer.
   for (auto& h : many) {
     OK(a.FStat(h, info));

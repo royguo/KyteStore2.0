@@ -6,6 +6,7 @@
 #include "components/admission.h"
 #include "components/batch_plan.h"
 #include "protocol.h"
+#include "sdk/io/extent_cache.h"
 
 namespace neofs::sdk::internal {
 using Plan = components::BatchPlan<uint16_t>;
@@ -20,6 +21,8 @@ struct ReadRpc final : kytestore::PeerCompletion {
   bool vacant = false;               // A cached vacancy has no owner to retry.
   bool single_only = false;          // A cached owner lacks handle batches. No frame reached that owner.
   bool locate = false;               // Negotiated on the same cached route as the peer ID.
+  ExtentTicket ticket{};             // Local generation captured before async dispatch.
+  Reply mapped;                      // Cache hits still finish on the SDK worker, never on the reactor.
   Status status;                     // Submission or transport result, before decoding the application status.
   kytestore::PeerResponse response;  // Original receive buffer, independent of connection lifetime.
   std::function<void()> ready;       // Posts the completed slot back to its sole consumer.

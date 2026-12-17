@@ -156,9 +156,10 @@ static Status Gather(std::span<const ReadExtent> parts, std::span<char*> output,
 }
 
 Status DataReader::Complete(const FilesystemInfo& fs, uint16_t shard, const Request& request, Reply& reply,
-                            Dispatcher& dispatcher, const Fetch& fetch, const Replay& replay) {
+                            Dispatcher& dispatcher, const Fetch& fetch, const Replay& replay, const Learn& learn) {
   if (reply.extents.empty()) return {};
   if (!Matches(fs, shard, request, reply)) return Error(KYTESTORE_PROTOCOL_ERROR);
+  if (learn) learn(reply);
   auto parts = std::move(reply.extents);
   if (parts.size() == 1) {
     // The common random read needs no sorting, helper tasks or staging buffers.
@@ -218,9 +219,10 @@ Status DataReader::Recover(Status s, Reply& reply, const Replay& replay) {
 }
 
 Status DataReader::Read(const kytestore::Sdk& sdk, const FilesystemInfo& fs, uint16_t shard, const Request& request,
-                        Reply& reply, Dispatcher& dispatcher, const Replay& replay) {
+                        Reply& reply, Dispatcher& dispatcher, const Replay& replay, const Learn& learn) {
   return Complete(
-      fs, shard, request, reply, dispatcher, [&](auto id, auto ranges) { return FetchBlob(sdk, id, ranges); }, replay);
+      fs, shard, request, reply, dispatcher, [&](auto id, auto ranges) { return FetchBlob(sdk, id, ranges); }, replay,
+      learn);
 }
 
 void DataReader::Statistics(ClientStats& stats) const {

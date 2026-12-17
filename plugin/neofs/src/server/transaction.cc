@@ -41,8 +41,6 @@ Status Service::Finish(NamespaceEdit& m) {
 }
 Status Service::Coordinate(const Request* edit, Inode expected, uint32_t admission) {
   if (shard_) return Error(KYTESTORE_INVALID_ARGUMENT);
-  std::unique_lock guard(moves_, std::try_to_lock);
-  if (!guard) return Error(KYTESTORE_BUSY);
   Reply out;
   auto s = Exchange(0, Command(Phase::LoadDecision), out);
   if (!s.ok()) return s;

@@ -6,6 +6,7 @@
 #include <map>
 #include <memory_resource>
 #include <string>
+#include <utility>
 
 namespace neofs::components {
 inline size_t StringBytes(const std::string& text) {
@@ -50,8 +51,14 @@ class SegmentedCache {
   }
   // A pointer remains valid through Get and Peek, never across a removal or fill.
   const Value* Get(const Key& key, bool demand = true) {
+    return GetIf(
+        key, [](const Value&) { return true; }, demand);
+  }
+  // A partial hit does not earn a protected slot. Inspect must not modify the cache.
+  template <class Inspect>
+  const Value* GetIf(const Key& key, Inspect inspect, bool demand = true) {
     auto p = entries_.find(key);
-    if (p == entries_.end()) return nullptr;
+    if (p == entries_.end() || !inspect(std::as_const(p->second.value))) return nullptr;
     auto& entry = p->second;
     if (demand) {
       if constexpr (Protect) {
@@ -64,6 +71,36 @@ class SegmentedCache {
       }
     }
     return &entry.value;
+  }
+  // Amend an existing item without copying it or promoting a background fill.
+  // Keep both queues charged for its actual retained capacity, even on shrink.
+  // The return value reports whether the callback ran. Eviction may follow it.
+  template <class Change>
+  bool Update(const Key& key, Change change) {
+    auto p = entries_.find(key);
+    if (p == entries_.end()) return false;
+    auto& entry = p->second;
+    try {
+      change(entry.value);
+    } catch (...) {
+      Erase(key);
+      throw;
+    }
+    const auto extra = Cost{}(p->first, entry.value);
+    if (extra > budget_ || node_bytes_ > budget_ - extra) {
+      Erase(key);
+      return true;
+    }
+    const auto charge = node_bytes_ + extra;
+    if (charge != entry.charge) {
+      Release(entry);
+      entry.charge = charge;
+      bytes_ += charge;
+      if (entry.hot) protected_bytes_ += charge;
+      Balance();
+      while (bytes_ > budget_) Erase(Victim());
+    }
+    return true;
   }
   void Resize(uint64_t budget) {
     budget_ = budget;

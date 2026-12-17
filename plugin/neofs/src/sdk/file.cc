@@ -104,15 +104,12 @@ Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& ou
   return impl_->At(parent, [&](Inode id) {
     // Allocate the cursor before the mutation. Publish it to the caller
     // only after the owner has durably granted a valid token.
-    if (impl_->renewal) {
-      auto s = impl_->renewal->Start();
-      if (!s.ok()) return s;
-    }
     auto state = std::make_shared<FileHandle::State>(impl_->info, options);
+    const auto sent = std::chrono::steady_clock::now();
     auto s = impl_->ops.OpenFile(id, name, state->file->key, options, mode == OpenMode::Replace,
                                  mode == OpenMode::Append ? &state->file->position : nullptr);
     if (!s.ok()) return s;
-    if (impl_->renewal) state->file->renewal = impl_->renewal->Track(state->file->key);
+    state->file->renewal = impl_->ops.Track(state->file->key, sent);
     out.inode = state->file->key.inode;
     out.token = state->file->key.token;
     out.state_ = std::move(state);

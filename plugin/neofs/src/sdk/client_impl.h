@@ -6,7 +6,6 @@
 #include "components/overlap.h"
 #include "neofs/sdk.h"
 #include "sdk/io/read_queue.h"
-#include "sdk/lease/file_renewal.h"
 #include "sdk/lease/open_file.h"
 #include "sdk/lease/recovery.h"
 #include "sdk/path/path.h"
@@ -19,9 +18,8 @@ class Client::Impl {
   internal::InodeClient ops;  // Owns the peer, cached format and admission budget.
   FilesystemInfo info;        // Immutable identity, published only after a successful Open.
 
-  internal::RecoveryAttempts recoveries;           // Shared by native and HDFS views of this client.
-  internal::Paths paths;                           // Local URI and working directory, isolated from other SDKs.
-  std::unique_ptr<internal::FileRenewal> renewal;  // Stops after the read queue and before the peer.
+  internal::RecoveryAttempts recoveries;  // Shared by native and HDFS views of this client.
+  internal::Paths paths;                  // Local URI and working directory, isolated from other SDKs.
   // Whole-file and partial reads have distinct RPCs. Handle ranges may
   // share one RPC across files, so they use a single independent counter.
   std::array<components::Overlap<256>, 2> directory_readers;  // Indexed by whole-file mode, then parent hash.
@@ -34,9 +32,6 @@ class Client::Impl {
     if (s.ok()) s = ops.GetFilesystemInfo(info);
     if (s.ok()) {
       paths.Open(info);
-      if (options.auto_renew_files)
-        renewal = std::make_unique<internal::FileRenewal>(
-            [this](auto keys, auto codes) { return ops.RenewFiles(keys, codes); });
       const auto limits = ops.GetClientStats();
       batch_handles = limits.settings.max_reads_per_rpc > 1 && limits.settings.async_read_depth > 1;
       reads = std::make_unique<internal::ReadQueue>(ops, limits, info.shard_count,

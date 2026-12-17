@@ -19,7 +19,9 @@ static Reply Call(Service& service, Request request, kytestore_status_t code = K
   std::string wire;
   OK(service.Handle(EncodeRequest(request), wire));
   Reply reply;
-  auto status = DecodeReply(wire, reply, BatchLimit(request.op), request.op == Op::ReadRanges);
+  auto status =
+      DecodeReply(wire, reply, BatchLimit(request.op), request.op == Op::ReadRanges, false,
+                  request.op == Op::SyncTokens || (request.op == Op::RenewFile && request.limit == kRenewReader));
   if (status.code != code)
     std::fprintf(stderr, "bad op %u name %s status %d expected %d\n", (unsigned)request.op, request.name.c_str(),
                  status.code, code);
@@ -101,9 +103,10 @@ static void Reject(Service& service, Request request) {
 static Request File(Op op, std::string data = {}) { return {op, kRoot, "sample", 0, std::move(data)}; }
 
 struct Pair {
-  Memory disks[2];                     // Distinct lease heads. No sharing of blobs across owners.
-  std::unique_ptr<Service> owners[2];  // Restart independently on the same storage.
-  Phase fault{};                       // Lose one participant reply, then disconnect until restart.
+  Memory disks[2];                           // Distinct lease heads. No sharing of blobs across owners.
+  std::unique_ptr<Service> owners[2];        // Restart independently on the same storage.
+  Phase fault{};                             // Lose one participant reply, then disconnect until restart.
+  std::function<void()> before_participant;  // Inject contention while the coordinator is active.
   bool offline = false;
   std::string a, b;
   Pair() {
@@ -123,6 +126,7 @@ struct Pair {
       owners[i] = std::make_unique<Service>(c, disks[i]);
       OK(owners[i]->Start(i + 1, {}, [this](uint16_t id, const Request& r, Reply& reply) {
         if (offline) return Error(KYTESTORE_UNAVAILABLE);
+        if (before_participant) before_participant();
         std::string bytes;
         auto s = owners[id]->Handle(EncodeRequest(r), bytes, true);
         if (static_cast<Phase>(r.limit) == fault) {
@@ -188,6 +192,32 @@ static void InterruptedLinks() {
       }
     }
   }
+}
+
+static void CoordinatorAdmission() {
+  Pair p;
+  Call(*p.owners[0], {Op::Create, kRoot, p.a, 0, "content"});
+  p.fault = Phase::Apply;
+  p.EditName({Op::Rename, kRoot, p.a, kRoot, p.b}, KYTESTORE_OUTCOME_UNKNOWN);
+  p.Start();
+  Request reverse{Op::Rename, kRoot, p.b, kRoot, p.a};
+  Request edit{Op::Coordinate, kRoot, "", 0, EncodeRequest(reverse)};
+  bool rejected = false;
+  p.before_participant = [&] {
+    if (rejected) return;
+    std::thread concurrent([&] {
+      Reject(*p.owners[0], edit);
+      CHECK(p.owners[0]->Maintain().code == KYTESTORE_BUSY);
+    });
+    concurrent.join();
+    rejected = true;
+  };
+  OK(p.owners[0]->Maintain());
+  CHECK(rejected);
+  Call(*p.owners[0], {Op::Lookup, kRoot, p.a}, KYTESTORE_NOT_FOUND);
+  Call(*p.owners[0], edit);
+  CHECK(Call(*p.owners[0], {Op::Read, kRoot, p.a}).data == "content");
+  Call(*p.owners[1], {Op::Lookup, kRoot, p.b}, KYTESTORE_NOT_FOUND);
 }
 
 static void LinkRaces() {
@@ -1416,12 +1446,98 @@ static void ConcurrentAdmission() {
   Call(service, cross, KYTESTORE_NOT_FOUND);
   CHECK(confirmations == 2);
 }
+// The durable writer token and the volatile mapping authorization have
+// different lifetimes. Dropping a renewal reply must not change that rule.
+static void TokenHeartbeat() {
+  for (bool durable : {false, true}) {
+    Config config;
+    config.cache_pages = 0;
+    Memory disk;
+    Service service(config, disk);
+    OK(service.Start(7, {}));
+    auto poll = [&] {
+      auto head = disk.active;
+      auto bytes = disk.head->size();
+      auto proof = Call(service, {Op::SyncTokens}).data;
+      CHECK(disk.active == head && disk.head->size() == bytes);
+      CHECK(proof.size() == kReaderProofBytes);
+      return proof;
+    };
+    auto initial = poll();
+    Call(service, File(Op::Create, "initial"));
+    auto after_create = poll();
+    CHECK(after_create != initial && poll() == after_create);
+    OpenToken h;
+    Request exclusive{Op::OpenFile, kRoot, "sample", 0, {}, kOpenSingleWriter};
+    CHECK(DecodeHandle(Call(service, exclusive).data, h));
+    Request renew{Op::RenewFile, h.inode};
+    renew.direct = true;
+    renew.batch.emplace_back(EncodeHandle(h));
+    CHECK(Call(service, renew).data.empty());
+    renew.limit = kRenewReader;
+    auto reply = Call(service, renew);
+    Reply legacy;
+    CHECK(DecodeReply(EncodeReply(reply, KYTESTORE_OK), legacy).code == KYTESTORE_PROTOCOL_ERROR);
+    CHECK(reply.data == after_create && reply.results.size() == 1 && reply.results.front().status.ok());
+    WriterLease expected;
+    CHECK(DecodeWriterLease(Call(service, File(Op::GetWriterLease)).data, 1, expected));
+    Request edit{Op::PWrite, h.inode, "_", 0, std::string(4096, 'z')};
+    edit.direct = true;
+    edit.token = h.token;
+    Call(service, edit);
+    auto after_write = poll();
+    CHECK(after_write != after_create);
+    Request read{Op::PRead, kRoot, "sample", 0, {}, 4096};
+    std::string frame;
+    Reply mapped;
+    OK(service.Handle(EncodeRequest(read, true, true), frame));
+    OK(DecodeReply(frame, mapped, 0, false, true));
+    CHECK(mapped.extents.size() == 1 && mapped.mapping_proof == after_write);
+    Reply uncached;
+    OK(service.Handle(EncodeRequest(read, true, false), frame));
+    OK(DecodeReply(frame, uncached, 0, false, true));
+    CHECK(uncached.extents.size() == 1 && uncached.mapping_proof.empty());
+    disk.faults.fail_sync = !durable;
+    disk.faults.lose_sync = durable;
+    disk.faults.before_replay = [&] {
+      disk.faults.fail_sync = false;
+      disk.faults.lose_sync = false;
+    };
+    Call(service, renew, KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(service.Healthy());
+    CHECK(poll() != after_write);
+    // New owner has forgotten every reader. B races A's next renewal.
+    Call(service, exclusive, KYTESTORE_BUSY);
+    WriterLease active;
+    CHECK(DecodeWriterLease(Call(service, File(Op::GetWriterLease)).data, 1, active));
+    CHECK(active.grant == expected.grant && active.inode == h.inode);
+    Request recover{Op::RecoverLease, kRoot, "sample", h.inode, EncodeGrant(expected.grant)};
+    Call(service, recover);
+    Call(service, recover);
+    OpenToken next;
+    CHECK(DecodeHandle(Call(service, exclusive).data, next) && next.token != h.token);
+    renew.batch.emplace_back(EncodeHandle(next));
+    auto mixed = Call(service, renew);
+    CHECK(mixed.results.size() == 2 && mixed.results[0].status.code == KYTESTORE_CLOSED &&
+          mixed.results[1].status.ok());
+    Call(service, edit, KYTESTORE_CLOSED);
+    Call(service, recover, KYTESTORE_CONFLICT);
+    CHECK(Call(service, File(Op::Read)).data == edit.data);
+    Request malformed{Op::SyncTokens};
+    malformed.direct = true;
+    malformed.token = h.token;
+    std::string ignored;
+    CHECK(service.Handle(EncodeRequest(malformed), ignored).code == KYTESTORE_INVALID_ARGUMENT);
+  }
+}
 }  // namespace neofs::test
 
 int main() {
   using namespace neofs::test;
+  TokenHeartbeat();
   WideLookup();
   InterruptedLinks();
+  CoordinatorAdmission();
   LinkRaces();
   InterruptedCrossMove();
   CoordinatorBoundaries();

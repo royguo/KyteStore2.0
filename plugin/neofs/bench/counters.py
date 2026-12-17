@@ -23,9 +23,33 @@ def process_delta(before, after):
             for name, (cpu, rss) in after.items()}
 
 
+def cpu_group():
+    """Optional cgroup v2 ceiling and counters shared by the local workload."""
+    try:
+        entry = next(line for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::/"))
+        path = Path("/sys/fs/cgroup") / entry[4:]
+        quota, period = (path / "cpu.max").read_text().split()
+        if quota == "max":
+            return None
+        stat = dict(line.split() for line in (path / "cpu.stat").read_text().splitlines())
+        return int(quota) / int(period), {k: int(stat[k]) for k in ("usage_usec", "nr_throttled", "nr_periods")}
+    except (OSError, KeyError, ValueError, ZeroDivisionError, StopIteration):
+        return None
+
+
+def group_delta(before, after):
+    if not before or not after or before[0] != after[0]:
+        return None
+    delta = {k: v - before[1][k] for k, v in after[1].items()}
+    if min(delta.values()) < 0:
+        return None
+    return {"quota_cores": before[0], **delta}
+
+
 class Counters:
     def __init__(self, cluster, env):
         self.env = env
+        self.services = {role: proc.pid for role, proc in cluster.live.items()}
         self.ms = [cluster.build / "kytestore_metaserver", "metrics", cluster.seeds,
                    f"--endpoint=127.0.0.1:{cluster.ports['ms']}"]
         self.ports = []
@@ -74,6 +98,19 @@ class Counters:
             values[f"cs.{op}.{metric}"] += int(count)
         if not values:
             raise RuntimeError("missing ChunkServer I/O counters")
+        # Sum histograms across disks before differencing the snapshots.
+        # Capture server time separately from end-to-end queueing in the SDK.
+        pattern = (r'^kytestore_chunkserver_request_duration_seconds_(count|sum)'
+                   r'\{[^}]*operation="read"[^}]*} ([0-9.eE+\-]+)')
+        for field, value in re.findall(pattern, text, flags=re.MULTILINE):
+            if field == "count":
+                values["cs.read.duration_count"] += int(value)
+            else:
+                values["cs.read.duration_us"] += round(float(value) * 1_000_000)
+        pattern = (r'^kytestore_chunkserver_multi_read_'
+                   r'(requests|ranges|saved_ios|split_retries|failed_ranges)_total\{[^}]*} (\d+)')
+        for field, value in re.findall(pattern, text, flags=re.MULTILINE):
+            values[f"cs.multi_read.{field}"] += int(value)
         # Failed attempts can be explicit pre-dispatch throttles. Preserve the
         # server's reason and status independently of the final file outcomes.
         for metric, label in (("admission_decisions", "reason"), ("errors", "code")):
@@ -96,6 +133,7 @@ class Counters:
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
             pids = {f"nm.{shard}": owner.pid for shard, owner in enumerate(owners)}
             pids["client"] = process.pid
+            pids.update(self.services)
 
             def usage():
                 return {name: process_usage(pid) for name, pid in pids.items()}
@@ -109,9 +147,11 @@ class Counters:
                         before = self.sample(True)
                         # Exclude waits for a new CS metrics snapshot at both boundaries.
                         start_usage = usage()
+                        group = cpu_group()
                     else:
                         if before is None:
                             raise RuntimeError("counter boundary missing")
+                        cpu = group_delta(group, cpu_group())
                         resources = process_delta(start_usage, usage())
                         after = self.sample(False)
                         if any(after[key] < value for key, value in before.items()):
@@ -119,6 +159,8 @@ class Counters:
                         row = json.loads(line)
                         row["rpc"] = dict(after - before)
                         row["processes"] = resources
+                        if cpu:
+                            row["cpu_group"] = cpu
                         print(json.dumps(row), file=out, flush=True)
                         before = None
                     process.stdin.write("\n")

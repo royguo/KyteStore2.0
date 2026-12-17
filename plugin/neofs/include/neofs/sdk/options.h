@@ -14,13 +14,14 @@ Status SetProcessLimits(ResourceLimits limits);
 
 // Resolved once at Open. Every queue and dispatcher uses this same plan.
 struct ClientSettings {
-  ResourceLimits resources{};        // Effective budget after host constraints.
-  uint32_t max_lookups_per_rpc = 0;  // Names per owner request.
-  uint32_t max_reads_per_rpc = 0;    // Whole files or ranges per owner request.
-  uint32_t async_read_depth = 0;     // Running and queued read submissions.
-  uint32_t async_read_workers = 0;   // Maximum lazy read queue workers.
-  uint32_t ingest_rpc_bytes = 0;     // Default payload limit in bytes before per-call overrides.
-  uint32_t ingest_rpc_files = 0;     // Default file count before per-call overrides.
+  ResourceLimits resources{};                // Effective budget after host constraints.
+  uint32_t max_lookups_per_rpc = 0;          // Names per owner request.
+  uint32_t max_reads_per_rpc = 0;            // Whole files or ranges per owner request.
+  uint32_t async_read_depth = 0;             // Running and queued read submissions.
+  uint32_t async_read_workers = 0;           // Maximum lazy read queue workers.
+  uint32_t ingest_rpc_bytes = 0;             // Default payload limit in bytes before per-call overrides.
+  uint32_t ingest_rpc_files = 0;             // Default file count before per-call overrides.
+  uint64_t extent_cache_capacity_bytes = 0;  // Effective SDK-wide limit for retained mappings. Zero when disabled.
 };
 
 struct Options {
@@ -39,5 +40,9 @@ struct Options {
   uint16_t async_read_workers = 0;  // Zero selects automatically. Bound by batch parallelism.
   bool auto_renew_files = true;     // One SDK worker renews active open descriptions, including idle files.
   std::optional<uint32_t> max_calls = std::nullopt;  // Foreground call slots, 1..32 within the work budget.
+  bool cache_extents = true;  // Pull-based coherence. Disable for an owner lookup on every positioned read.
+  // Zero selects 1/8 of the effective SDK budget. Larger overrides leave at least
+  // 56 MiB for IO and runtime state. Ignored if cache_extents is false.
+  uint64_t extent_cache_capacity_bytes = 0;
 };
 }  // namespace neofs::sdk

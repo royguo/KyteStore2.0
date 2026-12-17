@@ -210,6 +210,14 @@ struct Workload {
       latency.count += worker.count;
     }
     auto data = DataFields(after, before);
+    data += ",\"extent_cache_enabled\":" + std::to_string(sends.settings.extent_cache_capacity_bytes != 0) +
+            ",\"extent_cache_capacity_bytes\":" + std::to_string(sends.settings.extent_cache_capacity_bytes) +
+            ",\"extent_cache_hits\":" + std::to_string(completed.extent_cache_hits - sends.extent_cache_hits) +
+            ",\"extent_cache_misses\":" + std::to_string(completed.extent_cache_misses - sends.extent_cache_misses) +
+            ",\"extent_cache_bytes\":" + std::to_string(completed.extent_cache_bytes) +
+            ",\"extent_invalidations\":" + std::to_string(completed.extent_invalidations - sends.extent_invalidations) +
+            ",\"token_heartbeats\":" + std::to_string(completed.token_heartbeats - sends.token_heartbeats) +
+            ",\"token_failures\":" + std::to_string(completed.token_failures - sends.token_failures);
     if (depth) {
       Require(latency.count > 0, "empty timed read");
       operations = latency.count;

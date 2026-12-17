@@ -17,6 +17,7 @@ struct State {
   std::string object;               // Actual immutable superblock bytes.
   kytestore_lease_state_t grant{};  // Authoritative lease state returned by Inspect.
   unsigned unavailable = 0;         // Simulated gap between MS readiness and metadata availability.
+  unsigned placement_gap = 0;       // MS still sees fewer than three eligible disks.
   bool segments = false;            // Existing segment without a superblock, forbid mkfs.
   bool damaged = false;             // Return the Blob checksum error on PRead.
   bool race = false;                // The competing formatter publishes between Inspect and Acquire.
@@ -93,6 +94,10 @@ extern "C" Result __wrap_kytestore_blob_stat(Client*, Id id, kytestore_blob_stat
 }
 extern "C" Result __wrap_kytestore_blob_open(Client*, Id id, uint32_t mode, Handle** out) {
   CHECK(id.low == kObject.low && (mode == KYTESTORE_BLOB_READ_ONLY || mode == KYTESTORE_BLOB_APPEND));
+  if (mode == KYTESTORE_BLOB_APPEND && state.placement_gap) {
+    --state.placement_gap;
+    return {KYTESTORE_UNAVAILABLE, 0};
+  }
   *out = reinterpret_cast<Handle*>(&state);
   return {};
 }
@@ -127,6 +132,10 @@ static void VerifyCatalog() {
   state.segments = true;
   CHECK(format::Initialize(sdk, c, info).code == KYTESTORE_CONFLICT);
   CHECK(!state.creates && state.releases == 1);
+  state = {};
+  state.placement_gap = 2;
+  OK(format::Initialize(sdk, c, info));
+  CHECK(!state.placement_gap && state.creates == 1 && state.publishes == 1 && state.releases == 1 && !state.unlinks);
   state = {};
   state.sync_failed = true;
   CHECK(format::Initialize(sdk, c, info).code == KYTESTORE_OUTCOME_UNKNOWN);

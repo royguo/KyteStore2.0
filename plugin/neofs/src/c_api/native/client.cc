@@ -26,13 +26,19 @@ void neofs_options_init(neofs_options_t* options) {
   options->namespace_id = defaults.namespace_id;
   options->ipv4 = defaults.ipv4;
   options->auto_renew_files = defaults.auto_renew_files;
+  options->cache_extents = defaults.cache_extents;
 }
 neofs_status_t neofs_set_process_limits(uint32_t cores, uint64_t bytes) {
   return Call([&]() -> Status { return SetProcessLimits({cores, bytes}); });
 }
 neofs_status_t neofs_open(const neofs_options_t* options, neofs_client_t** out) {
+  return neofs_open_with_extent_cache(options, 0, out);
+}
+neofs_status_t neofs_open_with_extent_cache(const neofs_options_t* options, uint64_t capacity_bytes,
+                                            neofs_client_t** out) {
   return Call([&]() -> Status {
-    Require(options && options->coordinator_endpoints && out && options->auto_renew_files <= 1);
+    Require(options && options->coordinator_endpoints && out && options->auto_renew_files <= 1 &&
+            options->cache_extents <= 1);
     Options opts;
     opts.coordinator_endpoints = options->coordinator_endpoints;
     opts.namespace_id = options->namespace_id;
@@ -43,6 +49,8 @@ neofs_status_t neofs_open(const neofs_options_t* options, neofs_client_t** out) 
     opts.resources = {options->cpu_cores, options->memory_bytes};
     opts.async_read_workers = options->async_read_workers;
     opts.auto_renew_files = options->auto_renew_files;
+    opts.cache_extents = options->cache_extents;
+    opts.extent_cache_capacity_bytes = capacity_bytes;
     if (options->max_lookups_per_rpc) opts.max_lookups_per_rpc = options->max_lookups_per_rpc;
     if (options->max_reads_per_rpc) opts.max_reads_per_rpc = options->max_reads_per_rpc;
     if (options->max_calls) opts.max_calls = options->max_calls;
@@ -210,6 +218,15 @@ neofs_status_t neofs_get_stats(neofs_client_t* c, uint16_t shard, neofs_stats_t*
               x.appended_bytes};
     }
     return s;
+  });
+}
+neofs_status_t neofs_get_extent_cache_stats(neofs_client_t* c, neofs_extent_cache_stats_t* out) {
+  return Call([&]() -> Status {
+    Require(c && out);
+    auto s = c->sdk->GetClientStats();
+    *out = {s.settings.extent_cache_capacity_bytes, s.extent_cache_bytes, s.extent_cache_hits, s.extent_cache_misses,
+            s.extent_invalidations};
+    return {};
   });
 }
 neofs_status_t neofs_get_client_stats(neofs_client_t* c, neofs_client_stats_t* out) {

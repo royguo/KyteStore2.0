@@ -455,6 +455,7 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
   }
   auto valid = Validate(r, config_.shard, config_.options.shard_count);
   if (!valid.ok()) return valid;
+  if (r.op == Op::SyncTokens) return {};  // The FIFO leader stamps the committed group.
   if (r.op == Op::RenewFile && !r.batch.empty()) return RenewBatch(r, out);
   if (r.direct && !r.batch.empty() && !r.WriteBatch()) {
     for (auto& item : r.batch) {

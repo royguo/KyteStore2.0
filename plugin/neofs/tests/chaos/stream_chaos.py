@@ -40,7 +40,7 @@ def exercise_streams(args, work, env, cluster, owners, start, event, diagnostics
                             # Let both the Coordinator ticket and writer lease expire.
                             time.sleep(OUTAGE_SECONDS)
                             start(shard)
-                            time.sleep(2)
+                            # The paused SDK checks its own cached route before resuming.
                             p.stdin.write(b"\n")
                             p.stdin.flush()
                     time.sleep(0.005 if mode == "interrupt" and not paused else 0.1)

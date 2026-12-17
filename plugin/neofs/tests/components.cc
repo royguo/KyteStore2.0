@@ -18,6 +18,7 @@
 #include "components/fanout.h"
 #include "components/file_position.h"
 #include "components/flat_map.h"
+#include "components/interval_index.h"
 #include "components/overlap.h"
 #include "components/restart_block.h"
 #include "components/retired_ranges.h"
@@ -418,6 +419,105 @@ struct Charge {
     return StringBytes(key) + StringBytes(value);
   }
 };
+struct Span {
+  uint64_t first;  // Inclusive coordinate.
+  uint64_t limit;  // Exclusive coordinate.
+  unsigned tag;    // Only intervals with the same tag may coalesce.
+  uint64_t Begin() const { return first; }
+  uint64_t End() const { return limit; }
+  bool Merge(Span next) {
+    if (tag != next.tag || limit < next.first || next.limit < first) return false;
+    first = std::min(first, next.first);
+    limit = std::max(limit, next.limit);
+    return true;
+  }
+  bool operator==(const Span&) const = default;
+};
+
+static void Intervals() {
+  IntervalIndex<Span> index({4, 6, 1});
+  VERIFY(!index.StorageBytes() && index.Find(4) && !index.Find(6));
+  VERIFY(index.Add({7, 9, 1}) && index.StorageBytes());
+  VERIFY(index.Add({0, 3, 1}) && !index.Find(3) && !index.Find(6));
+  VERIFY(index.Add({2, 8, 1}) && !index.StorageBytes() && index.End() == 9);
+  VERIFY(index.Add({9, 10, 2}) && index.Add({11, 14, 3}));
+  VERIFY(!index.Add({8, 11, 1}) && index.Find(9)->tag == 2 && !index.Find(10));
+  VERIFY(index.Add({10, 11, 3}) && index.Find(10)->Begin() == 10 && index.Find(11)->End() == 14);
+  VERIFY(!index.Add({1, 2, 3}) && index.Find(1)->tag == 1);
+
+  // Adjacent but incompatible intervals straddle an exclusive leaf end.
+  IntervalIndex<Span, 8> striped({0, 1, 1});
+  for (unsigned i = 1; i < 128; ++i) VERIFY(striped.Add({i, i + 1, 1 + i % 2}));
+  for (unsigned i = 0; i < 128; ++i) VERIFY(striped.Find(i) && striped.Find(i)->tag == 1 + i % 2);
+  VERIFY(!striped.Find(128) && !striped.Find(UINT64_MAX));
+  // A conflict in the final leaf leaves earlier leaves and their gaps untouched.
+  IntervalIndex<Span, 8> gaps({0, 1, 1});
+  for (unsigned i = 2; i < 128; i += 2) VERIFY(gaps.Add({i, i + 1, 1}));
+  VERIFY(gaps.Add({128, 129, 2}));
+  auto used = gaps.StorageBytes();
+  VERIFY(!gaps.Add({0, 129, 1}) && gaps.StorageBytes() == used && !gaps.Find(1));
+  VERIFY(gaps.Add({1, 128, 1}) && gaps.StorageBytes() < used);
+  VERIFY(gaps.Find(0)->End() == 128 && gaps.Find(128)->tag == 2);
+  IntervalIndex<Span, 8> collapse({0, 1, 1});
+  for (unsigned i = 2; i < 128; i += 2) VERIFY(collapse.Add({i, i + 1, 1}));
+  VERIFY(collapse.Add({1, 128, 1}) && !collapse.StorageBytes() && collapse.End() == 128);
+
+  // Compare arbitrary insertion order, overlapping ranges and conflicts
+  // against a dense reference. A rejected interval cannot partially fill gaps.
+  std::mt19937 rng(601);
+  for (unsigned round = 0; round < 24; ++round) {
+    std::array<unsigned, 128> slots{};
+    IntervalIndex<Span, 8> actual({0, 1, 1});
+    slots[0] = 1;
+    for (unsigned n = 0; n < 300; ++n) {
+      auto begin = rng() % slots.size();
+      auto end = std::min<size_t>(slots.size(), begin + 1 + rng() % 10);
+      unsigned tag = 1 + rng() % 4;
+      bool ok = true;
+      for (size_t i = begin; i < end; ++i)
+        if (slots[i] && slots[i] != tag) ok = false;
+      VERIFY(actual.Add({begin, end, tag}) == ok);
+      if (ok) std::fill(slots.begin() + begin, slots.begin() + end, tag);
+      size_t last = 0;
+      for (size_t i = 0; i < slots.size(); ++i) {
+        auto* row = actual.Find(i);
+        VERIFY((row ? row->tag : 0) == slots[i]);
+        if (slots[i]) last = i + 1;
+      }
+      VERIFY(actual.End() == last && !actual.Find(slots.size()));
+    }
+  }
+}
+
+static void MutableBudget() {
+  SegmentedCache<std::string, std::string, Charge> cache(4096);
+  VERIFY(!cache.Update("a", [](auto&) { VERIFY(false); }));
+  VERIFY(cache.Put("a", "first"));
+  const auto base = cache.Bytes();
+  VERIFY(!cache.GetIf("a", [](const auto&) { return false; }) && !cache.ProtectedBytes());
+  VERIFY(cache.Get("a") && cache.ProtectedBytes() == base);
+  VERIFY(cache.Update("a", [](auto& v) { v.resize(256); }));
+  auto grown = cache.Bytes();
+  VERIFY(grown == base + StringBytes(*cache.Peek("a")) && cache.ProtectedBytes() == grown);
+  VERIFY(cache.Update("a", [](auto& v) { std::string("small").swap(v); }));
+  VERIFY(cache.Bytes() == base && cache.ProtectedBytes() == base);
+  cache.Resize(base * 4);
+  for (auto key : {"b", "c", "d"}) VERIFY(cache.Put(key, "another"));
+  VERIFY(cache.Update("a", [&](auto& v) { v.resize(base); }));
+  VERIFY(cache.Bytes() <= 4 * base && cache.Peek("a") && !cache.Peek("b"));
+  VERIFY(cache.Update("a", [&](auto& v) { v.resize(base * 8); }));
+  VERIFY(!cache.Peek("a") && cache.Peek("d") && !cache.ProtectedBytes());
+  try {
+    cache.Update("d", [](auto& v) {
+      v.resize(512);
+      throw std::bad_alloc();
+    });
+    VERIFY(false);
+  } catch (const std::bad_alloc&) {
+    VERIFY(!cache.Peek("d") && cache.Bytes() <= base);
+  }
+}
+
 static void Budget() {
   SegmentedCache<std::string, std::string, Charge> cache(4096);
   auto key = [](int id) { return std::string(128, char(id)); };
@@ -526,6 +626,8 @@ int main() {
   Blocks<1>();
   Blocks<8>();
   Blocks<32>();
+  Intervals();
+  MutableBudget();
   Budget();
   std::puts("component tests passed");
 }

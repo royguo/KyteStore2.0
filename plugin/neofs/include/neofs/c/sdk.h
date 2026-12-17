@@ -18,6 +18,10 @@ neofs_status_t neofs_last_cause(void);
 void neofs_options_init(neofs_options_t* options);
 neofs_status_t neofs_set_process_limits(uint32_t cores, uint64_t bytes);
 neofs_status_t neofs_open(const neofs_options_t* options, neofs_client_t** out);
+// Same lifecycle as neofs_open. Zero selects 1/8 of effective SDK memory. A larger
+// index must leave 56 MiB for IO and runtime state. Ignored when cache_extents is zero.
+neofs_status_t neofs_open_with_extent_cache(const neofs_options_t* options, uint64_t capacity_bytes,
+                                            neofs_client_t** out);
 void neofs_client_free(neofs_client_t* value);
 
 // Filesystem identity and paths. String sizes include the trailing NUL.
@@ -39,6 +43,7 @@ neofs_status_t neofs_get_content_summary(neofs_client_t* c, const char* path, ne
 // Client and metadata-owner diagnostics.
 neofs_status_t neofs_get_stats(neofs_client_t* c, uint16_t shard, neofs_stats_t* out);
 neofs_status_t neofs_get_client_stats(neofs_client_t* c, neofs_client_stats_t* out);
+neofs_status_t neofs_get_extent_cache_stats(neofs_client_t* c, neofs_extent_cache_stats_t* out);
 
 // File status, times and directory mutations. SetTimes accepts -1 for unchanged fields.
 // Setting an access time returns UNSUPPORTED without changing mtime.

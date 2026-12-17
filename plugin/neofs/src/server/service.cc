@@ -13,6 +13,7 @@ Status Service::Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchang
   auto s = backend_.Acquire(owner);
   if (s.ok()) s = directory_->Open();
   if (s.ok() && !backend_.Live()) return Error(KYTESTORE_UNAVAILABLE);
+  if (s.ok()) reader_revision_ = directory_->Prefix();
   ready_ = s.ok();
   return s;
 }
@@ -92,6 +93,7 @@ bool Service::Recover(const Status& reason, PublishedPrefix expected) {
     auto s = fresh->Open(expected);
     if (s.ok() && Healthy()) {
       std::lock_guard lock(mutex_);
+      reader_revision_ = fresh->Prefix();
       directory_ = std::move(fresh);
       std::fprintf(stderr, "NeoFS recovered shard=%u elapsed_ms=%lld\n", shard_,
                    static_cast<long long>(duration_cast<milliseconds>(steady_clock::now() - now).count()));
@@ -162,7 +164,42 @@ void Service::Run(Job** jobs, size_t n) noexcept {
       const auto op = jobs[0]->request.op;
       auto s = directory_->Commit(op == Op::Maintain || op == Op::Transaction ? 0 : mutations);
       failure = s.code;
-      if (failure) recovered = Recover(s, expected);
+      if (failure)
+        recovered = Recover(s, expected);
+      else {
+        // Recovery publishes a different head even on a same-process reopen.
+        // Idle maintenance and durable deadline extensions do not revoke readers.
+        auto prefix = directory_->Prefix();
+        if (prefix.head != expected.head || prefix.length != expected.length) {
+          for (size_t i = 0; i < n; ++i) {
+            const auto& r = jobs[i]->request;
+            if (!ChangesReadView(r.op, r.limit)) continue;
+            reader_revision_ = prefix;
+            break;
+          }
+        }
+      }
+    }
+    // A pure reader heartbeat is read-only. On a writer renewal, return
+    // the identical proof on the commit acknowledgement, never before it.
+    if (!failure) {
+      for (size_t i = 0; i < n; ++i) {
+        auto& job = *jobs[i];
+        if (job.code) continue;
+        const auto& r = job.request;
+        const bool mapped = r.reusable && !job.reply.extents.empty();
+        const bool poll =
+            r.op == Op::SyncTokens || (r.op == Op::RenewFile && !r.batch.empty() && r.limit == kRenewReader);
+        if (!mapped && !poll) continue;
+        Encoder e;
+        e.U16(shard_);
+        e.U64(reader_revision_.head.high);
+        e.U64(reader_revision_.head.low);
+        e.U64(reader_revision_.length);
+        // A miss can observe a newer commit between two heartbeats. Only
+        // mappings carrying the same proof may share a cache generation.
+        (mapped ? job.reply.mapping_proof : job.reply.data) = std::move(e.bytes);
+      }
     }
     if (!Healthy()) {
       recovered = false;
@@ -210,6 +247,10 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
     } else if (local.request.destination)
       return Error(KYTESTORE_INVALID_ARGUMENT);
     if (!ValidNamespaceEdit(edit, count_)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    // Contention with maintenance or a different edit occurs before the
+    // first command. Only this rejection is safe for transport retry.
+    std::unique_lock guard(moves_, std::try_to_lock);
+    if (!guard) return Error(KYTESTORE_UNAVAILABLE);
     auto result = Coordinate(&edit, expected, admission);
     response = EncodeReply({}, result.code);
     return {};
@@ -229,7 +270,7 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
   if (!s.ok()) return s;
   s = Submit(local);
   if (!s.ok()) return s;
-  response = EncodeReply(local.reply, local.code);
+  response = EncodeReply(local.reply, local.code, local.request.reusable);
   return {};
 }
 Status Service::Snapshot(Stats& out) {
@@ -244,6 +285,8 @@ Status Service::Maintain(bool* more, bool* contended) {
   if (more) *more = false;
   if (contended) *contended = false;
   if (!shard_) {
+    std::unique_lock guard(moves_, std::try_to_lock);
+    if (!guard) return Error(KYTESTORE_BUSY);
     auto s = Coordinate(nullptr);
     if (!s.ok()) return s;
   }
