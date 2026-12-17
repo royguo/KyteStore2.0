@@ -34,6 +34,7 @@ class DataLog {
   Status Append(Tables& t, Inode id, uint64_t index, std::string_view bytes, Payload& ref);
   Status ReleaseMany(Tables& t, std::span<const FileExtent> refs);
   Status Read(std::span<ContentRead> requests);
+  void Locate(Reply& reply, uint16_t row, uint32_t size, ContentRead read);
   Status StartFlush(WriteGroup& writes);
   void Committed();
   Status Reader(SegmentId id, Segment*& source);

@@ -939,6 +939,52 @@ static void FixedWidth(const Options& options, sdk::internal::InodeClient& a, st
   std::printf("fixed_layout=%lu,%d files=%u,%u,%u,%u\n", dir.inode, missing, counts[0], counts[1], counts[2],
               counts[3]);
 }
+// A real one-shard owner with its cache disabled must resolve the inode
+// but never gather cold file data. Exercise both SDK dispatch paths.
+static void DirectReads(const Options& options) {
+  Client client;
+  OK(client.Open(options));
+  Entry entry;
+  std::string bytes(kMaxFileBytes, 'a');
+  OK(client.CreateFile("/direct", entry, bytes));
+  OK(client.CreateFile("/inlined", entry, "small"));
+  FileHandle file;
+  OK(client.OpenFile("/direct", file, {.access = FileAccess::kReadOnly}));
+  Stats before, after;
+  OK(client.GetStats(0, before));
+  auto first = client.PReadAsync(file, 0, kMaxFileBytes).get();
+  OK(first.status);
+  CHECK(first.data == bytes);
+  auto initial = client.GetClientStats();
+  CHECK(initial.data_blob_opens == 1 && initial.data_blob_reads == 1 && initial.data_blob_bytes == bytes.size());
+  std::string actual;
+  OK(client.ReadFile("/direct", actual));
+  CHECK(actual == bytes && client.GetClientStats().data_blob_opens == 1);
+  OK(client.GetStats(0, after));
+  CHECK(after.content_ranges == before.content_ranges);
+  // A retained Blob handle must also observe a newly published tail.
+  OK(client.PWrite("/direct", kMaxFileBytes - 2, "wxyz"));
+  bytes.replace(kMaxFileBytes - 2, 2, "wxyz");
+  OK(client.GetStats(0, before));
+  OK(client.PRead(file, 0, kMaxRangeBytes, actual));
+  CHECK(actual == bytes);
+  auto batch = client
+                   .MultiPReadAsync(
+                       "/", {{"direct", kMaxFileBytes - 3, 8}, {"inlined", 1, 3}, {"direct", 0, 2}, {"absent", 0, 2}})
+                   .get();
+  OK(batch.status);
+  CHECK(batch.rows.size() == 4 && batch.rows[0].data == "awxyz" && batch.rows[1].data == "mal" &&
+        batch.rows[2].data == "aa" && batch.rows[3].status.code == KYTESTORE_NOT_FOUND);
+  OK(client.Unlink("/direct"));
+  OK(client.CreateFile("/direct", entry, "replacement"));
+  OK(client.PRead(file, 0, kMaxRangeBytes, actual));
+  CHECK(actual == bytes);
+  OK(client.GetStats(0, after));
+  auto stats = client.GetClientStats();
+  CHECK(stats.data_blob_reads >= 5 && stats.data_blob_retries == 0);
+  CHECK(after.content_ranges == before.content_ranges);
+  OK(client.CloseFile(file));
+}
 static void Exercise(const Options& options, std::string_view mode) {
   sdk::internal::InodeClient a;
   Options discover = options;
@@ -1009,6 +1055,7 @@ static void Exercise(const Options& options, std::string_view mode) {
   OK(a.GetDirectoryShards(dir.inode, owners));
   CHECK(owners == std::vector<uint16_t>{static_cast<uint16_t>(dir.inode)});
   Observe(options, a);
+  if (mode == "check-resume") DirectReads(options);
 }
 }  // namespace neofs::test
 int main(int argc, char** argv) {

@@ -37,7 +37,7 @@ class GroupPolicy {
   static constexpr size_t kMaxJobs = 16;
   // Gather already queued range reads only. Never wait for this budget to fill.
   static bool JoinRange(const Request& first, const Request& next, size_t& bytes) {
-    if (next.op != first.op || next.direct != first.direct) return false;
+    if (next.op != first.op || next.direct != first.direct || next.locate != first.locate) return false;
     if ((!next.direct || first.op == Op::ReadRanges) && first.parent != next.parent) return false;
     if (first.op == Op::PRead) {
       bytes += next.limit;
@@ -74,7 +74,7 @@ class GroupPolicy {
       } else if (first.op == Op::PRead || first.op == Op::ReadRanges) {
         if (!JoinRange(first, next, requested)) break;
       } else if (reads) {
-        if (job->request.op != first.op || job->request.parent != first.parent) break;
+        if (next.op != first.op || next.parent != first.parent || next.locate != first.locate) break;
       } else if (!Mutates(job->request.op))
         break;
       // Bound queued payload coalescing. The first RPC is indivisible and

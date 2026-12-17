@@ -99,9 +99,17 @@ class Dispatcher {
   // All active lanes own disjoint output slots. Report the first failed slice in
   // plan order after draining other owners, even when one of them is unreachable.
   Status Run(std::span<const Plan::Part> groups, auto issue, const std::function<bool()>& reserve_helper = {}) {
-    std::vector<Status> errors(groups.size());
+    return Parallel(
+        groups.size(), [&](size_t n) { return issue(groups[n]); }, reserve_helper);
+  }
+
+  // Blob reads share the same finite pool as metadata work. A nested call
+  // can make progress on its own thread even when every helper is occupied.
+  Status Parallel(size_t count, auto issue, const std::function<bool()>& reserve_helper = {}) {
+    if (count == 1) return issue(0);
+    std::vector<Status> errors(count);
     fanout_.Run(
-        groups.size(), parallelism_, [&](size_t n) { errors[n] = issue(groups[n]); }, reserve_helper);
+        count, parallelism_, [&](size_t n) { errors[n] = issue(n); }, reserve_helper);
     for (const auto& error : errors)
       if (!error.ok()) return error;
     return {};

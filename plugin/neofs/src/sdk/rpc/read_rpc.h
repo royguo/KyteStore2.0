@@ -19,6 +19,7 @@ struct ReadRpc final : kytestore::PeerCompletion {
   std::string wire;                  // Loan to Peer until Done.
   bool vacant = false;               // A cached vacancy has no owner to retry.
   bool single_only = false;          // A cached owner lacks handle batches. No frame reached that owner.
+  bool locate = false;               // Negotiated on the same cached route as the peer ID.
   Status status;                     // Submission or transport result, before decoding the application status.
   kytestore::PeerResponse response;  // Original receive buffer, independent of connection lifetime.
   std::function<void()> ready;       // Posts the completed slot back to its sole consumer.

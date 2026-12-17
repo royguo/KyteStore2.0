@@ -32,7 +32,7 @@ endif()
 add_library(neofs_sdk STATIC
   src/sdk/client.cc src/sdk/file.cc src/sdk/lease/recovery.cc src/sdk/directory.cc src/sdk/batch.cc
   src/sdk/path/temporary.cc src/sdk/path/remove.cc src/sdk/path/glob.cc
-  src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc
+  src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc
   src/sdk/rpc/read_rpc.cc src/sdk/rpc/inode_client.cc
   $<TARGET_OBJECTS:neofs_hdfs_adapter>
   src/format/superblock.cc src/format/catalog.cc src/resources.cc src/protocol.cc src/components/fanout.cc)
@@ -129,6 +129,9 @@ if(BUILD_TESTING)
   add_executable(neofs_ranges_ut tests/ranges.cc)
   target_link_libraries(neofs_ranges_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_ranges_ut COMMAND neofs_ranges_ut)
+  add_executable(neofs_data_reader_ut tests/sdk/data_reader.cc)
+  target_link_libraries(neofs_data_reader_ut PRIVATE neofs_metadata)
+  add_test(NAME neofs_data_reader_ut COMMAND neofs_data_reader_ut)
   add_executable(neofs_ingest_ut tests/ingest.cc)
   target_link_libraries(neofs_ingest_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_ingest_ut COMMAND neofs_ingest_ut)

@@ -17,6 +17,10 @@ struct ClientStats {
   uint64_t queue_rejected = 0;   // Reads refused before dispatch by the SDK queue.
   ClientSettings settings{};     // Effective settings, empty before a successful Open.
   uint64_t async_peer_rpcs = 0;  // Subset of peer_rpcs accepted by the native asynchronous read transport.
+  uint64_t data_blob_opens = 0;  // Read-only Data Blob open attempts, excluding reused handles.
+  uint64_t data_blob_reads = 0;  // SDK PRead or MultiPRead calls, not physical ChunkServer requests.
+  uint64_t data_blob_bytes = 0;  // File bytes supplied directly by Blob reads, excluding framing and holes.
+  uint64_t data_blob_retries = 0;  // Owner requests replayed after an obsolete physical location.
 };
 
 struct Stats {

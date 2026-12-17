@@ -201,7 +201,8 @@ struct Workload {
     for (unsigned t = 0; t < threads; ++t) workers.emplace_back([&, t] { worker_body(t, samples[t], start); });
     for (auto& worker : workers) worker.join();
     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
-    const auto peer_calls = sdk.GetClientStats().peer_rpcs - sends.peer_rpcs;
+    const auto completed = sdk.GetClientStats();
+    const auto peer_calls = completed.peer_rpcs - sends.peer_rpcs;
     auto after = Snapshot();
     Histogram latency;
     for (auto& worker : samples) {
@@ -220,6 +221,10 @@ struct Workload {
     }
     Require(latency.count == operations, "sample-count");
     data += ",\"peer_rpcs\":" + std::to_string(peer_calls);
+    data += ",\"data_blob_opens\":" + std::to_string(completed.data_blob_opens - sends.data_blob_opens) +
+            ",\"data_blob_reads\":" + std::to_string(completed.data_blob_reads - sends.data_blob_reads) +
+            ",\"data_blob_bytes\":" + std::to_string(completed.data_blob_bytes - sends.data_blob_bytes) +
+            ",\"data_blob_retries\":" + std::to_string(completed.data_blob_retries - sends.data_blob_retries);
     data += ",\"page_hits\":" + std::to_string(after.page_hits - before.page_hits) +
             ",\"read_us\":" + std::to_string(after.read_us - before.read_us);
     // Time spent in Meta Blob operations, cumulative across owners. Do not add

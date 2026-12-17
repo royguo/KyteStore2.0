@@ -154,7 +154,6 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   r.ConfigureBlob(options);
   // A durable group may span several physical writes. Keep these bounded inside the peer timeout,
   // leaving time to fail closed on an ambiguous append rather than resubmitting it.
-  options.read_timeout_ms = 1500;
   options.write_timeout_ms = 3000;
   FilesystemInfo fs_info;
   auto s = format::Connect(options, c.options.namespace_id, client, mkfs ? nullptr : &fs_info);
@@ -181,7 +180,7 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
         bool trusted = IsParticipantCommand(req) && peer.CachedWriter(0, coordinator).ok() && sender == coordinator;
         return service.Handle(req, reply, trusted);
       },
-      kytestore::ShardPlacement{{c.shard}, kHandleRangesV1 | kLargeUpload});
+      kytestore::ShardPlacement{{c.shard}, kHandleRangesV1 | kLargeUpload | kReadExtentsV1});
   if (!s.ok()) return s;
   auto info = peer.Info();
   s = service.Start(

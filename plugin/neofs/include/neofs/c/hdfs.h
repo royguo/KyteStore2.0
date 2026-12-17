@@ -9,6 +9,8 @@ extern "C" {
 // Use the existing neofs_client_t from neofs_open. Native and HDFS calls
 // observe one working directory. All failures use neofs_last_error and
 // neofs_last_cause from neofs/c/sdk.h.
+// Coordinate readers with writers. Even a fully satisfied read may span versions
+// when another client is changing the same file.
 typedef struct neofs_hdfs_input_stream neofs_hdfs_input_stream_t;
 typedef struct neofs_hdfs_output_stream neofs_hdfs_output_stream_t;
 
