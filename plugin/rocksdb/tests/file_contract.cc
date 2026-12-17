@@ -33,7 +33,7 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_open(kytestore_blob_cli
   return {};
 }
 extern "C" void __wrap_kytestore_blob_handle_release(kytestore_blob_handle_t*) {}
-extern "C" kytestore_blob_status_t __wrap_kytestore_blob_sync(kytestore_blob_handle_t*, uint64_t* end) {
+extern "C" kytestore_blob_status_t __wrap_kytestore_blob_sync_meta(kytestore_blob_handle_t*, uint64_t* end) {
   ++trace.syncs;
   *end = 0;
   return {};

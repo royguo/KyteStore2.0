@@ -55,7 +55,7 @@ Build any target by name with `KYTE_ENABLE_FAULT_INJECTION=ON`. All five can be 
 
 | Target | Exercised component and dependencies | Failure or recovery evidence |
 |---|---|---|
-| `sdk_chaos` | Public SDK, real transports, scripted loopback Coordinator/MS/CS peers | Discovery loss, dropped Create, Append, Sync and resize receipts, truncated read map, CRC corruption on one or both sources, per-SDK memory exhaustion and recovery, pending removal deadlines, invalid paginated names, and healthy-disk progress at RPC depth one and two while another disk stalls |
+| `sdk_chaos` | Public SDK, real transports, scripted loopback Coordinator/MS/CS peers | Discovery loss, dropped Create, Append, SyncBlobMetaAsync, CloseAsync and resize receipts, truncated read map, CRC corruption on one or both sources, per-SDK memory exhaustion and recovery, pending removal deadlines, invalid paginated names, and healthy-disk progress at RPC depth one and two while another disk stalls |
 | `metaserver_chaos` | MS instances, transactional memory store and injected Coordinator/CS Clients | Metadata decisions, operation receipts, lease takeover and UAW repair under dependency failures |
 | `coordinator_chaos` | Three real Coordinator processes on a private PostgreSQL database | Concurrent membership histories, endpoint failover, database outages and recovery |
 | `chunkserver_chaos` | One or more CS processes with private SPDK AIO images | Disk, memory and journal failures, process interruption, preserved healthy data and page repair |
@@ -80,7 +80,7 @@ build-chaos/cluster_chaos --data-dir "$KYTE_TEST_DATA" --output "$KYTE_TEST_OUTP
 
 Each application process maintains its own byte and namespace model and uses a separate SDK to
 observe publication. The three layouts are Replica 3, EC_AW 4+2 and EC_UAW 4+2. Clients shuffle
-Appends, synchronous and asynchronous reads, MultiPRead, Sync, Close, namespace operations and both
+Appends, synchronous and asynchronous reads, MultiPRead, SyncBlobMeta, Close, namespace operations and both
 truncations. On an uncertain Append they reacquire the writer and compare adopted bytes before
 submitting a missing suffix. The controller restarts services and the private PG primary, briefly
 stalls disks, and returns offline disks while other clients keep running. Each completed mutation is
@@ -92,7 +92,7 @@ runs retain their private AIO images at the scratch path in the manifest. [Clust
 
 ```sh
 cmake --build build-chaos --target sdk_chaos metaserver_chaos coordinator_chaos chunkserver_chaos cluster_chaos
-build-chaos/sdk_chaos --output /tmp/kyte-sdk-run --seed 17001 --rounds 2 --trials 21 --require-fault-coverage
+build-chaos/sdk_chaos --output /tmp/kyte-sdk-run --seed 17001 --rounds 2 --trials 22 --require-fault-coverage
 build-chaos/chunkserver_chaos --data-dir "$KYTE_TEST_DATA" \
   --output /tmp/kyte-cs-run --seed 17001 --rounds 1 --trials 3 --smoke-only
 python3 tests/ut/with_postgres.py build-chaos/cluster_chaos --data-dir "$KYTE_TEST_DATA" --output /tmp/kyte-cluster-run \
@@ -105,9 +105,9 @@ The `single_disk_append_retry` trial stops the first required disk after opening
 
 The SDK wire suite separately drives eight concurrent writers sharing one unreachable disk, checks that unrelated placement keeps accepting writes and counts actual payloads, probes and MS inspection requests. A second real-process check places four Blobs on the same seven-disk replica set. Three writers lose receipts, the fourth sees local rejections, and a read-only probe admits its explicit retry when the disk returns.
 
-The Sync outage trial stops every disk after an acknowledged Append. While all disks are stopped,
-the writer must successfully Sync and Stat must report the newly committed EOF through MS. After the
-disks resume, a reader opened before Sync must read the published bytes and the same writer must
+The SyncBlobMetaAsync outage trial stops every disk after an acknowledged Append. While all disks are stopped,
+the writer must complete SyncBlobMetaAsync and Stat must report the newly committed EOF through MS. After the
+disks resume, a reader opened before publication must read the published bytes and the same writer must
 append a marker at exactly that EOF. Run `--fault sync_missing_disk --rounds 1 --trials 3` to
 exercise all three protection modes.
 

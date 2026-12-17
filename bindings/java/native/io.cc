@@ -7,7 +7,7 @@
 #include "bridge.h"
 
 namespace kytestore::jni {
-enum class Operation { Append, Read, Batch };
+enum class Operation { Append, Read, Batch, SyncBlobMeta, Close };
 
 struct Request {
   jobject owner;        // Global reference keeping both Java direct buffers alive through completion.
@@ -15,6 +15,7 @@ struct Request {
   Operation operation;  // Selects the ABI result layout copied into the Java output buffer.
   jlong* words;         // Java-owned result slots in native byte order.
   kytestore_blob_append_result_t append{};                // Absolute offset and byte count for Append.
+  uint64_t published_end{};                               // Absolute EOF confirmed by MS for SyncBlobMeta.
   size_t bytes_read{};                                    // Valid prefix length for PRead.
   std::unique_ptr<kytestore_blob_read_range_t[]> ranges;  // Owned C descriptors borrowing disjoint Java storage.
   jsize count{};                                          // Number of descriptors in a batch.
@@ -68,6 +69,11 @@ struct Request {
         break;
       case Operation::Read:
         words[0] = static_cast<jlong>(bytes_read);
+        break;
+      case Operation::SyncBlobMeta:
+        words[0] = static_cast<jlong>(published_end);
+        break;
+      case Operation::Close:
         break;
       case Operation::Batch:
         for (jsize i = 0; i < count; ++i) {
@@ -156,6 +162,20 @@ JNIEXPORT void JNICALL Java_io_kytestore_Native_multiPread(JNIEnv* env, jclass, 
   }
   auto status =
       kytestore_blob_multipread_with_timeout(Handle(peer), request->ranges.get(), count, timeout, {Done, request});
+  Request::Submitted(env, request, status);
+}
+JNIEXPORT void JNICALL Java_io_kytestore_Native_syncBlobMetaAsync(JNIEnv* env, jclass, jlong peer, jobject owner,
+                                                                  jobject result) {
+  auto* request = Request::Make(env, owner, result, Operation::SyncBlobMeta, 1);
+  if (!request) return;
+  auto status = kytestore_blob_sync_meta_async(Handle(peer), &request->published_end, {Done, request});
+  Request::Submitted(env, request, status);
+}
+JNIEXPORT void JNICALL Java_io_kytestore_Native_closeAsync(JNIEnv* env, jclass, jlong peer, jobject owner,
+                                                           jobject result) {
+  auto* request = Request::Make(env, owner, result, Operation::Close, 0);
+  if (!request) return;
+  auto status = kytestore_blob_close_async(Handle(peer), {Done, request});
   Request::Submitted(env, request, status);
 }
 JNIEXPORT void JNICALL Java_io_kytestore_Native_deliverNext(JNIEnv* env, jclass) {

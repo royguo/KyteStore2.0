@@ -84,11 +84,13 @@ Each ChunkServer admits ordinary Read and Append independently. All SDKs address
 | Dynamic CS setting | Default | Unit |
 |---|---:|---|
 | `max-read-qps` / `max-write-qps` | 500,000 / 200,000 | Read / Append requests per second |
-| `read-mib-per-second` | 1,536 | Requested logical MiB read per second |
-| `write-mib-per-second` | 500 | Logical MiB submitted per second |
+| `read-mib-per-second` | 0 (unlimited) | Requested logical MiB read per second |
+| `write-mib-per-second` | 0 (unlimited) | Logical MiB submitted per second |
 | `max-control-qps` | 200,000 | Other foreground RPCs per second |
 
-At 4 KiB per RPC, the default bandwidth limits require 393,216 reads/s and 128,000 writes/s. The default QPS limits leave room for both. Set a foreground limit to `-1` or `0` to disable that limit. Either exhausted limit returns `Busy` before execution and names the limiting resource. A rejection consumes zero request and byte credits. Rates account for admitted requests, including those that later fail. Each byte bucket initially allows one millisecond of credit. One indivisible request larger than the burst may use a full bucket and must repay its bytes over time. Shared in-flight request and memory limits still apply. Use the per-operation `kytestore_chunkserver_foreground_throttled_total` counter with `limit="qps"` or `limit="bandwidth"` to identify the cause. Older configurations using `max-qps` must select explicit per-direction and control limits. [Admission](../../src/service/admission.cc) · [Configuration loader](../../src/service/chunkserver_config.cc)
+Foreground reads and appends have no byte-rate cap by default. The QPS, in-flight request and memory limits still apply. Set a positive MiB/s value at startup or through the runtime configuration to cap either direction independently. Set the corresponding value to `0` or `-1` to remove that cap. Previously configured positive limits remain in effect.
+
+When a rate limit is exhausted, the CS returns `Busy` before execution. Rejected calls consume no credits. Admitted requests consume credits even if execution fails. Each enabled byte bucket holds one millisecond of credit. One indivisible request larger than that burst may use a full bucket and must repay its bytes over time. Use the per-operation `kytestore_chunkserver_foreground_throttled_total` counter with `limit="qps"` or `limit="bandwidth"` to identify the cause. Older configurations using `max-qps` must select explicit per-direction and control limits. [Admission](../../src/service/admission.cc) · [Configuration loader](../../src/service/chunkserver_config.cc)
 
 The source and target use a separate maintenance admission path for repair control RPCs and reads through a pinned source view. Ordinary internal reads and writes use foreground admission. Source reads have a 64 MiB aggregate in-flight logical byte limit per process. Excess demand receives `Busy` and can retry on the same connection. Each target disk runs one repair at a time. The process bandwidth budget defaults to 128 MiB/s and accounts for scrub, donor reads and sends, and target transfer, write and verification. The CPU, physical IO queue, DMA pool and listener connection limit are shared. [RPC admission](../../src/transport/photon_chunk_server.cc) · [Bandwidth accounting](../../src/chunkserver/repair_bandwidth.cc)
 

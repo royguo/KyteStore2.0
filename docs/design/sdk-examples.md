@@ -1,12 +1,12 @@
 # Blob SDK examples
 
-These programs use the installed C11 and C++17 interfaces. Each writer publishes a message with Sync and reads it through a handle opened before the write. The release smoke test builds the examples and verifies their output against a running cluster. [SDK contract](sdk.md) · [Local cluster setup](../../README.md#deploy-a-single-node-cluster)
+These programs use the installed C11 and C++17 interfaces. Each writer publishes a message with SyncBlobMeta and reads it through a handle opened before the write. The release smoke test builds the examples and verifies their output against a running cluster. [SDK contract](sdk.md) · [Local cluster setup](../../README.md#deploy-a-single-node-cluster)
 
 ## C11
 
-Save the three C blocks below, in order, as `blob.c`. Both modes use a reader opened before the append. Each writes a message, calls Sync and reads the published bytes back through that reader.
+Save the three C blocks below, in order, as `blob.c`. Both modes use a reader opened before the append. Each writes a message, calls SyncBlobMeta and reads the published bytes back through that reader.
 
-**Synchronous Append, Sync and PRead**
+**Synchronous Append, SyncBlobMeta and PRead**
 
 ```c
 #include <kytestore/c/blob.h>
@@ -18,15 +18,16 @@ static kytestore_blob_status_t transfer_sync(kytestore_blob_handle_t *writer, ky
                                              char *bytes, size_t *count) {
   const kytestore_blob_completion_t blocking = {0};
   kytestore_blob_append_result_t range;
-  uint64_t durable_end;
+  uint64_t published_end;
   kytestore_blob_status_t s = kytestore_blob_append(writer, message, length, &range, blocking);
-  if (!s.code) s = kytestore_blob_sync(writer, &durable_end);
+  if (!s.code) s = kytestore_blob_sync_meta(writer, &published_end);
+  if (!s.code && published_end != range.offset + range.length) s.code = KYTESTORE_PROTOCOL_ERROR;
   if (!s.code) s = kytestore_blob_pread(reader, range.offset, bytes, length, count, blocking);
   return s;
 }
 ```
 
-**Asynchronous Append and PRead**
+**Asynchronous Append, metadata publication, PRead and Close**
 
 The callback only records the final status and wakes the application thread. The example waits there because the read needs the offset assigned by the append. Each independently outstanding request needs its own completion and results.
 
@@ -60,10 +61,12 @@ static kytestore_blob_status_t transfer_async(kytestore_blob_handle_t *writer, k
   if (sem_init(&op.ready, 0, 0) != 0) return (kytestore_blob_status_t){KYTESTORE_IO_ERROR, 0};
   kytestore_blob_completion_t callback = {done, &op};
   kytestore_blob_append_result_t range;
-  uint64_t durable_end;
+  uint64_t published_end;
   kytestore_blob_status_t s = wait_for(&op, kytestore_blob_append(writer, message, length, &range, callback));
-  if (!s.code) s = kytestore_blob_sync(writer, &durable_end);
+  if (!s.code) s = wait_for(&op, kytestore_blob_sync_meta_async(writer, &published_end, callback));
+  if (!s.code && published_end != range.offset + range.length) s.code = KYTESTORE_PROTOCOL_ERROR;
   if (!s.code) s = wait_for(&op, kytestore_blob_pread(reader, range.offset, bytes, length, count, callback));
+  if (!s.code) s = wait_for(&op, kytestore_blob_close_async(writer, callback));
   sem_destroy(&op.ready);
   return s;
 }
@@ -122,7 +125,7 @@ int main(int argc, char **argv) {
 
 Save the three C++ blocks below, in order, as `blob.cc`. The C++ wrapper uses the same SDK and completion guarantees.
 
-**Synchronous Append, Sync and PRead**
+**Synchronous Append, SyncBlobMeta and PRead**
 
 ```cpp
 #include <kytestore/cpp/sdk.h>
@@ -135,15 +138,16 @@ constexpr std::string_view message = "hello from C++";
 kytestore::Status transfer_sync(kytestore::BlobHandle& writer, kytestore::BlobHandle& reader, std::string& bytes,
                                 size_t& count) {
   kytestore::BlobAppendResult range{};
-  uint64_t durable_end;
+  uint64_t published_end;
   auto s = writer.Append(message, range);
-  if (s.ok()) s = writer.Sync(durable_end);
+  if (s.ok()) s = writer.SyncBlobMeta(published_end);
+  if (s.ok() && published_end != range.offset + range.length) s = {KYTESTORE_PROTOCOL_ERROR, "Unexpected EOF"};
   if (s.ok()) s = reader.PRead(range.offset, bytes.data(), bytes.size(), count);
   return s;
 }
 ```
 
-**Asynchronous Append and PRead**
+**Asynchronous Append, metadata publication, PRead and Close**
 
 Each completion owns a promise. The application waits on the future only after the SDK accepts the request. The callback can also hand the result to the application's executor.
 
@@ -169,12 +173,14 @@ class Completion final : public kytestore::BlobCompletion {
 
 kytestore::Status transfer_async(kytestore::BlobHandle& writer, kytestore::BlobHandle& reader, std::string& bytes,
                                  size_t& count) {
-  Completion append, read;
+  Completion append, publish, read, close;
   kytestore::BlobAppendResult range{};
-  uint64_t durable_end;
+  uint64_t published_end;
   auto s = append.Wait(writer.AppendAsync(message, range, append));
-  if (s.ok()) s = writer.Sync(durable_end);
+  if (s.ok()) s = publish.Wait(writer.SyncBlobMetaAsync(published_end, publish));
+  if (s.ok() && published_end != range.offset + range.length) s = {KYTESTORE_PROTOCOL_ERROR, "Unexpected EOF"};
   if (s.ok()) s = read.Wait(reader.PReadAsync(range.offset, bytes.data(), bytes.size(), count, read));
+  if (s.ok()) s = close.Wait(writer.CloseAsync(close));
   return s;
 }
 ```

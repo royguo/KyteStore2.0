@@ -577,9 +577,9 @@ Status BlobIo::Append(std::string_view bytes, kytestore_blob_append_result_t& re
 }
 // Publish only the acknowledged prefix after preceding handle operations have drained. A retry must submit
 // the identical snapshot until MS confirms it. The tail remains writable and the physical Seal worker is independent.
-Status BlobIo::Sync(uint64_t& published_end) {
+Status BlobIo::SyncBlobMeta(uint64_t& published_end) {
   if (closed_) return {KYTESTORE_CLOSED, {}};
-  if (!writer_) return {KYTESTORE_INVALID_ARGUMENT, "Sync requires an append handle"};
+  if (!writer_) return {KYTESTORE_INVALID_ARGUMENT, "SyncBlobMeta requires an append handle"};
   BlobWriterLease::Updating update(*lease_);
   return Publish(published_end);
 }
@@ -676,7 +676,7 @@ Status BlobIo::Close() {
 Status BlobIo::Truncate(uint64_t) { return {KYTESTORE_UNSUPPORTED, {}}; }
 Status BlobIo::PublishForFrontCut(uint64_t) { return {KYTESTORE_UNSUPPORTED, {}}; }
 void BlobIo::RefreshAfterWriteFailure() noexcept {}
-Status BlobIo::Sync(uint64_t&) { return {KYTESTORE_UNSUPPORTED, {}}; }
+Status BlobIo::SyncBlobMeta(uint64_t&) { return {KYTESTORE_UNSUPPORTED, {}}; }
 bool BlobIo::CoversRead(uint64_t, size_t) const { return false; }
 bool BlobIo::CanBatchAppends(size_t, size_t) const { return false; }
 Status BlobIo::Open(std::weak_ptr<BlobHandleState> handle) {

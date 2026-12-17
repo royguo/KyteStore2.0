@@ -28,7 +28,7 @@ Status BlobIo::PublishForFrontCut(uint64_t before) {
   if (before > end_ || before <= view_.state.published_end)
     return {KYTESTORE_OUT_OF_RANGE, "front truncation beyond published EOF"};
   uint64_t published = 0;
-  return Sync(published);
+  return SyncBlobMeta(published);
 }
 
 Status BlobIo::Truncate(uint64_t end) {

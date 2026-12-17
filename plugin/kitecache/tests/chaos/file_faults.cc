@@ -432,8 +432,8 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_change_lease(kytestore_
   if (s.code == KYTESTORE_OK && mode == Fault::LoseReply) return {KYTESTORE_OUTCOME_UNKNOWN, 0};
   return s;
 }
-extern "C" decltype(kytestore_blob_sync) __real_kytestore_blob_sync;
-extern "C" kytestore_blob_status_t __wrap_kytestore_blob_sync(kytestore_blob_handle_t* handle, uint64_t* end) {
+extern "C" decltype(kytestore_blob_sync_meta) __real_kytestore_blob_sync_meta;
+extern "C" kytestore_blob_status_t __wrap_kytestore_blob_sync_meta(kytestore_blob_handle_t* handle, uint64_t* end) {
   ++io.syncs;
   ++syncs;
   Fault mode = Fault::BlockSync;
@@ -445,7 +445,7 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_sync(kytestore_blob_han
   if (fault.compare_exchange_strong(mode, Fault::None)) return {KYTESTORE_NO_SPACE, 0};
   mode = Fault::SlowSync;
   if (fault.compare_exchange_strong(mode, Fault::None)) std::this_thread::sleep_for(std::chrono::milliseconds(1400));
-  return __real_kytestore_blob_sync(handle, end);
+  return __real_kytestore_blob_sync_meta(handle, end);
 }
 extern "C" decltype(kytestore_blob_stat) __real_kytestore_blob_stat;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_stat(kytestore_blob_client_t* client, kytestore_blob_id_t id,

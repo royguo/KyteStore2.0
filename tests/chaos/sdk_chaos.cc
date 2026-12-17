@@ -30,6 +30,7 @@ constexpr std::array kSites{
     FaultSite{"pending_removal", Fault::PendingRemoval},
     FaultSite{"invalid_name_page", Fault::NamePage},
     FaultSite{"drop_sync_ack", Fault::SyncReply},
+    FaultSite{"drop_async_close_ack", Fault::CloseReply},
     FaultSite{"multipread_range_crc", Fault::MultiReadCrc},
     FaultSite{"multipread_new_map", Fault::MultiReadNewMap},
     FaultSite{"late_write_receipt", Fault::LateWriteReceipt},
@@ -92,16 +93,42 @@ class Peers final : public DiskContract {
         BlobHandle writer;
         Check(sdk.OpenBlob(id, BlobOpenMode::Append, writer), "open barrier writer");
         uint64_t end = 17;
-        Require(writer.Sync(end).code == KYTESTORE_OUTCOME_UNKNOWN && !end, "missing MS receipt published a barrier");
+        Completion first, replay;
+        Check(writer.SyncBlobMetaAsync(end, first), "submit publication");
+        Require(first.Wait().code == KYTESTORE_OUTCOME_UNKNOWN && !end, "missing MS receipt published a barrier");
         enabled_ = false;
-        Check(writer.Sync(end), "replay barrier");
+        Check(writer.SyncBlobMetaAsync(end, replay), "resubmit publication");
+        Check(replay.Wait(), "replay barrier");
         Require(!end && !operation_changed_, "Sync replay changed the publication");
         BlobAppendResult appended{};
         Check(writer.Append(data_, appended), "append on published writer");
-        Check(writer.Close(), "finish Close with silent Seal targets");
+        Completion closed;
+        Check(writer.CloseAsync(closed), "submit Close with silent Seal targets");
+        Check(closed.Wait(), "finish Close with silent Seal targets");
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (notified_ != 3 && std::chrono::steady_clock::now() < until) std::this_thread::yield();
         Require(notified_ == 3 && !operation_changed_, "SDK did not send the committed decision once to both disks");
+      } else if (fault_ == Fault::CloseReply) {
+        BlobHandle writer;
+        Check(sdk.OpenBlob(id, BlobOpenMode::Append, writer), "open writer for close replay");
+        BlobAppendResult range{};
+        Completion append, publish, close, late, retry;
+        uint64_t end = UINT64_MAX;
+        Check(writer.AppendAsync(data_, range, append), "queue payload");
+        Check(writer.SyncBlobMetaAsync(end, publish), "queue metadata");
+        Check(writer.CloseAsync(close), "queue final publication");
+        Require(close.Wait().code == KYTESTORE_OUTCOME_UNKNOWN && hits_ > disks_.size(),
+                "missing close decision reported success");
+        Check(append.Wait(), "append before close");
+        Check(publish.Wait(), "publish before close");
+        Require(end == data_.size() && !range.offset && range.length == end, "wrong prefix before close");
+        Require(writer.AppendAsync("late", range, late).code == KYTESTORE_CLOSED, "uncertain close accepted data");
+        enabled_ = false;
+        Check(writer.CloseAsync(retry), "retry close after recovery");
+        Check(retry.Wait(), "resolve close after recovery");
+        Check(writer.Close(), "repeat confirmed close");
+        Require(!operation_changed_ && append_calls_[0] == 1 && append_calls_[1] == 1,
+                "close replay changed identity, evidence or payload");
       } else if (fault_ == Fault::ResizeReplyLost) {
         BlobHandle writer;
         Check(sdk.OpenBlob(id, BlobOpenMode::Append, writer), "open resize writer");
@@ -140,7 +167,9 @@ class Peers final : public DiskContract {
               << " disk_appends=" << append_calls_[0] + append_calls_[1] << '\n';
     Require(map_reads_ == 1, "retries on a terminal writer repeatedly refreshed MS");
     uint64_t end = 21;
-    Require(writer.Sync(end).code == KYTESTORE_OUTCOME_UNKNOWN && !end, "Sync certified an unresolved Append");
+    Completion publish;
+    Check(writer.SyncBlobMetaAsync(end, publish), "submit after an unresolved Append");
+    Require(publish.Wait().code == KYTESTORE_OUTCOME_UNKNOWN && !end, "publication certified an unresolved Append");
     for (const auto& count : append_calls_) Require(count.load() == 1, "missing or replayed unit Append");
     Require(hits_ == disks_.size(), "a disk observed unexpected append bytes, offset or UID");
 
@@ -191,7 +220,8 @@ class Peers final : public DiskContract {
               "dependent append transmitted after a partial write");
       // A FIFO barrier observes completion of the asynchronous read-only refresh.
       uint64_t end = 0;
-      Require(writer.Sync(end).code == KYTESTORE_OUTCOME_UNKNOWN && map_reads_ == 1, "unresolved writer not refreshed");
+      Require(writer.SyncBlobMeta(end).code == KYTESTORE_OUTCOME_UNKNOWN && map_reads_ == 1,
+              "unresolved writer not refreshed");
     } else {
       const auto cause = fault_ == Fault::CorruptWriteReceipt ? KYTESTORE_CRC_FAILED : KYTESTORE_BUSY;
       Require(status.code == KYTESTORE_OUTCOME_UNKNOWN && status.cause_code == cause && first.offset == UINT64_MAX,

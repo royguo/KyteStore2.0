@@ -501,7 +501,7 @@ int Entry(int, char**) {
     assert(sdk.DeleteBlob(partial).code == KYTESTORE_INVALID_ARGUMENT);
   }
   uint64_t synced_end = 12;
-  assert(handle.Sync(synced_end).code == KYTESTORE_CLOSED && synced_end == 0);
+  assert(handle.SyncBlobMeta(synced_end).code == KYTESTORE_CLOSED && synced_end == 0);
   assert(handle.Append("data", append).code == KYTESTORE_CLOSED);
   assert(append.offset == UINT64_MAX && append.length == 0);
   append = {24, 8};
@@ -512,7 +512,10 @@ int Entry(int, char**) {
   assert(handle.PRead(0, &byte, 1, count).code == KYTESTORE_CLOSED && count == 0 && byte == 'x');
   assert(handle.PReadAsync(0, &byte, 1, count, done).code == KYTESTORE_CLOSED);
   assert(done.count == 0);
+  synced_end = 17;
+  assert(handle.SyncBlobMetaAsync(synced_end, done).code == KYTESTORE_CLOSED && !synced_end && !done.count);
   assert(handle.Close().ok());
+  assert(handle.CloseAsync(done).ok() && done.count == 1);
   assert(handle.Close().ok());
   InstanceAdmissionAndAffinity();
   ReadSourceHealth();

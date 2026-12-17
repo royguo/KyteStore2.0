@@ -32,7 +32,7 @@ target_link_options(kitecache_chaos_client PRIVATE
     -Wl,--wrap=kytestore_blob_batch_renew_leases
     -Wl,--wrap=kytestore_blob_change_lease -Wl,--wrap=kytestore_blob_change_lease_heads
     -Wl,--wrap=kytestore_blob_unlink_by_prefix
-    -Wl,--wrap=kytestore_blob_sync -Wl,--wrap=kytestore_blob_stat
+    -Wl,--wrap=kytestore_blob_sync_meta -Wl,--wrap=kytestore_blob_stat
     -Wl,--wrap=kytestore_blob_lookup_id_in_namespace
     -Wl,--wrap=kytestore_blob_open -Wl,--wrap=kytestore_blob_handle_release
     -Wl,--wrap=kytestore_blob_inspect_lease -Wl,--wrap=kytestore_blob_inspect_lease_heads

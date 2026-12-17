@@ -166,7 +166,7 @@ static enum fio_q_status blob_queue(struct thread_data* td, struct io_u* io) {
   io->resid = 0;
   if (ddir_sync(io->ddir)) {
     uint64_t end;
-    io->error = fio_status_errno(kytestore_blob_sync(file->handle, &end).code);
+    io->error = fio_status_errno(kytestore_blob_sync_meta(file->handle, &end).code);
     return FIO_Q_COMPLETED;
   }
   if ((io->ddir != DDIR_READ && io->ddir != DDIR_WRITE) || (io->ddir == DDIR_WRITE && io->offset != file->next)) {

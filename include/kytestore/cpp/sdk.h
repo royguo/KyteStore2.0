@@ -173,8 +173,19 @@ class BlobHandle {
         kytestore_blob_multipread_with_timeout(handle_, ranges, count, timeout_ms, done.Native()));
   }
   // Publish the acknowledged EOF for other readers and keep the writer and its active tail open.
-  Status Sync(uint64_t& published_end) { return detail::BlobStatus(kytestore_blob_sync(handle_, &published_end)); }
+  Status SyncBlobMeta(uint64_t& published_end) {
+    return detail::BlobStatus(kytestore_blob_sync_meta(handle_, &published_end));
+  }
+  // The output is borrowed until Done. Check every preceding Append result and the published EOF.
+  Status SyncBlobMetaAsync(uint64_t& published_end, BlobCompletion& done) {
+    return detail::BlobStatus(kytestore_blob_sync_meta_async(handle_, &published_end, done.Native()));
+  }
   Status Close() { return detail::BlobStatus(kytestore_blob_close(handle_)); }
+  // Admission closes the FIFO to new I/O. Done follows prior callbacks and, for a writer, the MS decision.
+  // A failed close can be retried on the same handle. An empty or closed handle completes inline.
+  Status CloseAsync(BlobCompletion& done) {
+    return detail::BlobStatus(kytestore_blob_close_async(handle_, done.Native()));
+  }
 
  private:
   friend class Sdk;

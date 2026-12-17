@@ -48,7 +48,7 @@ class BlobFileSystem::Writer final : public engine::FSWritableFile {
     }
     if (!file_) return IOStatus::OK();
     uint64_t end = 0;
-    auto s = writer_.Sync(end);
+    auto s = writer_.SyncBlobMeta(end);
     if (s.ok() && end != fs_.StoredLength(sent_, policy_)) s = {KYTESTORE_CORRUPTION, "invalid remote output EOF"};
     auto closed = writer_.Close();
     writer_ = {};

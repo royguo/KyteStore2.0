@@ -68,7 +68,8 @@ final class Native {
     static native long open(long client, long high, long low, boolean append);
     static native void closeHandle(long handle);
     static native void releaseHandle(long handle);
-    static native long sync(long handle);
+    static native void syncBlobMetaAsync(long handle, IoRequest<?> request, ByteBuffer result);
+    static native void closeAsync(long handle, IoRequest<?> request, ByteBuffer result);
 
     static native void append(long handle, ByteBuffer data, int timeout, IoRequest<?> request, ByteBuffer result);
     static native void pread(long handle, long offset, ByteBuffer data, int timeout, IoRequest<?> request, ByteBuffer result);

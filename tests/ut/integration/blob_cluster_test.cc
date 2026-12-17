@@ -261,10 +261,10 @@ class Cluster {
       Ok(sdk_.StatBlob(id, stat));
       assert(stat.used_size_bytes == 0);
       uint64_t end = 0;
-      Ok(writer.Sync(end));
+      Ok(writer.SyncBlobMeta(end));
       assert(end == bytes.size());
       Read(reader, 0, bytes);
-      Ok(writer.Sync(end));
+      Ok(writer.SyncBlobMeta(end));
       uint64_t active_group = 0;
       auto check_active = [&](uint64_t visible) {
         Ok(store.Run({id.high, 3'000'000}, false, [&](Transaction& tx) -> Status {
@@ -282,7 +282,7 @@ class Cluster {
       const std::string more(type == ReplicaType::EcAw ? 16384 : 4096, 'z');
       Write(writer, more, end);
       const auto original_end = end;
-      Ok(writer.Sync(end));
+      Ok(writer.SyncBlobMeta(end));
       check_active(original_end + more.size());
       Read(reader, original_end, more);
       Ok(writer.Close());
@@ -1189,7 +1189,7 @@ class Cluster {
     OpenWriterWithRetry(id, writer);
     Write(writer, "ab", 0);
     uint64_t end = 0;
-    Ok(writer.Sync(end));
+    Ok(writer.SyncBlobMeta(end));
     assert(end == 2);
 
     Sdk observer;
@@ -1208,7 +1208,7 @@ class Cluster {
     Ok(tail.PRead(2, bytes, 1, got));
     assert(!got && Metric(observer, refreshes) == 1);
     Write(writer, "cd", 2);
-    Ok(writer.Sync(end));
+    Ok(writer.SyncBlobMeta(end));
     assert(end == 4);
     Read(tail, 2, "cd");
     assert(Metric(observer, refreshes) == 2);

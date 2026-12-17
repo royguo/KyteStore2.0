@@ -17,10 +17,10 @@ endif()
 string(REPLACE "\n" ";" blob_lines "${blob_symbols}")
 set(blob_exports "")
 foreach(line IN LISTS blob_lines)
-  if(line STREQUAL "" OR line MATCHES " A KYTESTORE_BLOB_18(@@KYTESTORE_BLOB_18)?$")
+  if(line STREQUAL "" OR line MATCHES " A KYTESTORE_BLOB_19(@@KYTESTORE_BLOB_19)?$")
     continue()
   endif()
-  if(NOT line MATCHES " T kytestore_blob_([a-z_]+)@@KYTESTORE_BLOB_18$")
+  if(NOT line MATCHES " T kytestore_blob_([a-z_]+)@@KYTESTORE_BLOB_19$")
     message(FATAL_ERROR "Unexpected Blob SDK export: ${line}")
   endif()
   list(APPEND blob_exports "${CMAKE_MATCH_1}")
@@ -28,14 +28,14 @@ endforeach()
 list(SORT blob_exports)
 set(expected_blob_exports
   append append_with_timeout apply_assignments batch_renew_leases change_lease change_lease_heads client_init client_init_from_file client_init_with_cache_options
-  client_init_with_io_options client_init_with_rdma_params client_init_with_transport client_release close create
+  client_init_with_io_options client_init_with_rdma_params client_init_with_transport client_release close close_async create
   delete estimate_usage ftruncate handle_release hard_link id_format id_parse inspect_lease inspect_lease_heads list list_in_namespace list_names lookup_id
   lookup_id_in_namespace metrics_text multipread multipread_with_timeout namespace_create namespace_list
   namespace_rename namespace_soft_delete namespace_usage open peer_bytes_free peer_cached_topology peer_cached_writer_members peer_cached_writers peer_call peer_close
   peer_info peer_open peer_reply_set peer_stop_heartbeat peer_validate_options pread pread_with_timeout
   probe_and_set_params read_assignments rename rename_with_mode
   resource_snapshot_free
-  stat sync topology_join topology_leave topology_list topology_renew topology_snapshot_free truncate
+  stat sync_meta sync_meta_async topology_join topology_leave topology_list topology_renew topology_snapshot_free truncate
   unlink unlink_by_prefix)
 if(NOT blob_exports STREQUAL expected_blob_exports)
   message(FATAL_ERROR "Unexpected Blob C ABI: ${blob_exports}")

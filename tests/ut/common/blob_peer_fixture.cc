@@ -485,7 +485,8 @@ void BlobPeers::WriterReply(int fd, const MapWire::Header& h, std::string_view i
     uint64_t end;
     RowReader reader(input);
     reader(w, end);
-    if (!reader.bytes.empty() || end || !w.tail || w.tail->confirmed_length ||
+    const uint64_t expected_end = fault_ == Fault::CloseReply ? data_.size() : 0;
+    if (!reader.bytes.empty() || end != expected_end || !w.tail || w.tail->confirmed_length != end ||
         (sync_operation_ != OperationId{} && sync_operation_ != h.id))
       operation_changed_ = true;
     sync_operation_ = h.id;
@@ -524,7 +525,21 @@ void BlobPeers::WriterReply(int fd, const MapWire::Header& h, std::string_view i
     WriterProgress w;
     RowReader reader(input);
     reader(w);
-    if (fault_ == Fault::SyncReply && w.tail && w.tail->confirmed_length == data_.size())
+    if (fault_ == Fault::CloseReply) {
+      // Drop the reply after fixing the decision. Recovery must retry that exact request without sending data again.
+      if (close_operation_ == OperationId{}) {
+        close_operation_ = h.id;
+        close_request_ = input;
+      }
+      if (!reader.bytes.empty() || !w.tail || w.tail->confirmed_length != data_.size() || h.id == OperationId{} ||
+          h.id != close_operation_ || input != close_request_)
+        operation_changed_ = true;
+      if (enabled_) {
+        ++hits_;
+        return;
+      }
+      body(WriterCloseReply{AdoptedEnd{data_.size(), 3}, {}});
+    } else if (fault_ == Fault::SyncReply && w.tail && w.tail->confirmed_length == data_.size())
       body(WriterCloseReply{AdoptedEnd{data_.size(), 3}, {{w.tail->key.chunk_id, 42, 2, 1000}}});
     else
       body(WriterCloseReply{Pending{1000}, {}});

@@ -160,7 +160,7 @@ target_include_directories(kytestore_sdk PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(kytestore_sdk PRIVATE kyte_internal_headers Threads::Threads kyte_settings
   kyte_coordinator_client kyte_stripe_encoder kyte_recovery_read_planner)
-set_target_properties(kytestore_sdk PROPERTIES EXPORT_NAME sdk VERSION 18.0.0 SOVERSION 18
+set_target_properties(kytestore_sdk PROPERTIES EXPORT_NAME sdk VERSION 19.0.0 SOVERSION 19
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON INSTALL_RPATH "$ORIGIN")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(kytestore_sdk PRIVATE -Wl,--no-undefined "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/sdk/c_api/blob.map")

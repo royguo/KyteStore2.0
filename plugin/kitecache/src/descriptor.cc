@@ -166,7 +166,7 @@ Status Descriptor::Write(const std::string& name, BlobId& id) const {
   uint64_t end = 0;
   if (s.ok() && (result.offset || result.length != descriptor_.size()))
     s = {KYTESTORE_CORRUPTION, "unexpected descriptor append extent"};
-  if (s.ok()) s = writer.Sync(end);
+  if (s.ok()) s = writer.SyncBlobMeta(end);
   if (s.ok() && end != descriptor_.size()) s = {KYTESTORE_CORRUPTION, "descriptor sync length differs"};
   auto closed = writer.Close();
   return s.ok() ? closed : s;

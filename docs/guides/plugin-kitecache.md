@@ -52,7 +52,7 @@ kytestore::Status Join(const kytestore::Sdk& sdk, uint32_t local_ipv4, uint16_t 
 
 Call `Join` with shard 0 on one host and shard 1 on the other. Use the same pre-created namespace and a reachable host-order IPv4 address on each host. The default port is ephemeral. Coordinator assigns the SDK IDs. Each writer serves 64 buckets with 512 MiB of user capacity each.
 
-**Upgrade** — Deploy MS and the Blob SDK with batch renewal support first. Use SDK ABI 18, Coordinator topology protocol 4 and KiteCache peer format `KCV3` together. Upgrade all KiteCache clients together. The `KiteCache/6` descriptor selects `KiteCacheFiles/5` directories with immutable Blob IDs. Opening a version 4 or 5 descriptor returns `UNSUPPORTED` and leaves the old data intact. Start in a fresh namespace and warm the cache from the application source.
+**Upgrade** — Deploy MS and the Blob SDK with batch renewal support first. Use SDK ABI 19, Coordinator topology protocol 4 and KiteCache peer format `KCV3` together. Upgrade all KiteCache clients together. The `KiteCache/6` descriptor selects `KiteCacheFiles/5` directories with immutable Blob IDs. Opening a version 4 or 5 descriptor returns `UNSUPPORTED` and leaves the old data intact. Start in a fresh namespace and warm the cache from the application source.
 
 | Setting | Contract |
 |---|---|
@@ -204,7 +204,10 @@ sequenceDiagram
     participant MS as MetaServer
     participant F as Follower
     participant CS as ChunkServers
-    W->>CS: Sync immutable files and bucket directory
+    W->>CS: Append immutable files and bucket directory
+    CS-->>W: Write receipts
+    W->>MS: SyncBlobMeta for each completed Blob
+    MS-->>W: Published EOF
     W->>MS: Publish directory ID under live fence
     MS-->>W: Head committed
     F->>MS: Check all assigned bucket heads in batches

@@ -114,8 +114,8 @@ static void Exercise(bool stale) {
   assert(writer.PRead(2, result.data(), result.size(), read).ok() && read == result.size() &&
          result == data.substr(2, 11));
   uint64_t published = 0;
-  assert(writer.Sync(published).ok() && published == data.size());
-  assert(writer.Sync(published).ok() && published == data.size());
+  assert(writer.SyncBlobMeta(published).ok() && published == data.size());
+  assert(writer.SyncBlobMeta(published).ok() && published == data.size());
   assert(writer.Close().ok() && closes == unsigned(stale) + 1);
   assert(refills == 2 && publications == 1 && confirmations == 1 && peers.CreateCalls() == 6);
   assert(peers.AppendCalls(0) == 3 && peers.AppendCalls(1) == 3);
