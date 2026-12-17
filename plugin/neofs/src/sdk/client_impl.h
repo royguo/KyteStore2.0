@@ -3,6 +3,7 @@
 #include "sdk/io/read_queue.h"
 #include "sdk/lease/file_renewal.h"
 #include "sdk/lease/open_file.h"
+#include "sdk/lease/recovery.h"
 #include "sdk/path/path.h"
 #include "sdk/path/paths.h"
 #include "sdk/rpc/inode_client.h"
@@ -13,6 +14,7 @@ class Client::Impl {
   internal::InodeClient ops;  // Owns the peer, cached format and admission budget.
   FilesystemInfo info;        // Immutable identity, published only after a successful Open.
 
+  internal::RecoveryAttempts recoveries;           // Shared by native and HDFS views of this client.
   internal::Paths paths;                           // Local URI and working directory, isolated from other SDKs.
   std::unique_ptr<internal::FileRenewal> renewal;  // Stops after the read queue and before the peer.
   std::atomic<unsigned> readers{0};                // Concurrent synchronous point readers on this instance.

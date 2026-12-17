@@ -28,6 +28,8 @@ static void Closed() {
   CHECK(fs.Rename("x", "y").code == KYTESTORE_CLOSED);
   CHECK(fs.Delete("x", true).code == KYTESTORE_CLOSED);
   bool yes = true;
+  CHECK(fs.IsFileClosed("/file", yes).code == KYTESTORE_CLOSED && yes);
+  CHECK(fs.RecoverLease("/file", yes).code == KYTESTORE_CLOSED && yes);
   CHECK(fs.IsFile("/file", yes).code == KYTESTORE_CLOSED && yes);
   CHECK(fs.IsDirectory("/", yes).code == KYTESTORE_CLOSED && yes);
   CHECK(fs.ListLocatedStatus("/", {}).code == KYTESTORE_INVALID_ARGUMENT);
@@ -210,6 +212,55 @@ static void Directories(Client& client, hdfs::FileSystem& fs) {
   OK(fs.Delete("views", true));
 }
 
+static void LeaseRecovery(Client& client, hdfs::FileSystem& fs) {
+  const std::string path = "/recover";
+  bool closed = false, recovered = false;
+  CHECK(fs.IsFileClosed(path, closed).code == KYTESTORE_NOT_FOUND && !closed);
+  CHECK(fs.RecoverLease(path, recovered).code == KYTESTORE_NOT_FOUND && !recovered);
+  CHECK(client.RecoverLease(path, WriterLeaseId{}).code == KYTESTORE_INVALID_ARGUMENT);
+  hdfs::OutputStream first, next;
+  hdfs::InputStream reader;
+  OK(fs.Create(path, first));
+  OK(first.Write("original"));
+  OK(fs.Open(path, reader));
+  WriterLeaseInfo lease;
+  auto before = client.GetClientStats().peer_rpcs;
+  OK(client.GetWriterLease(path, lease));
+  CHECK(lease.active && lease.exclusive && lease.remaining_ms);
+  OK(fs.IsFileClosed(path, closed));
+  CHECK(!closed && client.GetClientStats().peer_rpcs == before + 2);
+  CHECK(fs.Append(path, next).code == KYTESTORE_BUSY);
+  before = client.GetClientStats().peer_rpcs;
+  OK(fs.RecoverLease("/./recover", recovered));
+  CHECK(recovered && client.GetClientStats().peer_rpcs == before + 2);
+  before = client.GetClientStats().peer_rpcs;
+  OK(fs.RecoverLease(path, recovered));
+  CHECK(recovered && client.GetClientStats().peer_rpcs == before + 1);
+  OK(fs.IsFileClosed(path, closed));
+  CHECK(closed);
+  OK(fs.Append(path, next));
+  CHECK(client.RecoverLease(path, lease.lease_id).code == KYTESTORE_CONFLICT);
+  CHECK(first.Write("stale").code == KYTESTORE_CLOSED);
+  CHECK(first.HFlush().code == KYTESTORE_CLOSED);
+  CHECK(first.HSync().code == KYTESTORE_CLOSED);
+  CHECK(first.Close().code == KYTESTORE_CLOSED);
+  OK(next.Write("!"));
+  OK(next.Close());
+  std::string value;
+  OK(reader.Read(32, value));
+  CHECK(value == "original!");
+  OK(reader.Close());
+  FileHandle shared;
+  OK(client.OpenFile(path, shared));
+  OK(client.GetWriterLease(path, lease));
+  CHECK(lease.active && !lease.exclusive && lease.remaining_ms);
+  recovered = false;
+  CHECK(fs.RecoverLease(path, recovered).code == KYTESTORE_BUSY && !recovered);
+  CHECK(client.RecoverLease(path, lease.lease_id).code == KYTESTORE_BUSY);
+  OK(client.CloseFile(shared));
+  OK(client.Unlink(path));
+}
+
 static void CrossOwner(Client& client, hdfs::FileSystem& fs) {
   uint16_t owner, other;
   OK(client.ShardFor("/", "move-from", owner));
@@ -244,7 +295,12 @@ static void CrossOwner(Client& client, hdfs::FileSystem& fs) {
   hdfs::InputStream reader;
   OK(fs.Open(dir + "/file", reader));
   OK(output.Write("!"));
-  OK(output.Close());
+  bool recovered = false;
+  start = client.GetClientStats().peer_rpcs;
+  OK(fs.RecoverLease(dir + "/file", recovered));
+  // One parent lookup and two name-owner / inode-owner pairs.
+  CHECK(recovered && client.GetClientStats().peer_rpcs == start + 5);
+  CHECK(output.Close().code == KYTESTORE_CLOSED);
   std::string value;
   OK(client.ReadFile(dir + "/file", value));
   CHECK(value == "old!");
@@ -289,6 +345,7 @@ static void Mixed(const char* endpoint) {
   OK(fs.Mkdirs("sub"));
   Streams(native, fs);
   Directories(native, fs);
+  LeaseRecovery(native, fs);
   CrossOwner(native, fs);
   OK(native.SetWorkingDirectory("/adapters-hdfs/sub"));
   OK(fs.GetWorkingDirectory(path));

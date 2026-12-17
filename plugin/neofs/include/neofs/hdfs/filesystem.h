@@ -53,6 +53,10 @@ class FileSystem {
   Status CreateNewFile(std::string_view path) const;
   // Synchronous. Only shrinking or retaining the current length is permitted.
   Status Truncate(std::string_view path, uint64_t length) const;
+  // Explicitly fence even a live exclusive writer. Retry an uncertain result
+  // with the same native client and path. Reopen separately after success.
+  Status RecoverLease(std::string_view path, bool& recovered) const;
+  Status IsFileClosed(std::string_view path, bool& closed) const;
 
   // Streams. Supply a new or closed output. Open requires an existing file.
   // Create needs an existing parent. Overwrite is opt-in and allocates a fresh inode.

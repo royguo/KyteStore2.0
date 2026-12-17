@@ -62,7 +62,9 @@ enum class Op : uint8_t {
   Maintain,
   Transaction,
   Coordinate,
-  SeekExtent
+  SeekExtent,
+  GetWriterLease,
+  RecoverLease
 };
 // Lookup flags in the request limit field. Identity-only requests resolve
 // a path component without an inode fetch or an owner redirect.
@@ -79,11 +81,12 @@ inline constexpr size_t BatchLimit(Op op) {
 inline bool IsRename(Op op) { return op == Op::Rename || op == Op::Replace; }
 inline bool HasTargetName(Op op) { return op == Op::Link || IsRename(op); }
 inline bool RangeIO(Op op) { return op == Op::PRead || op == Op::Append || op == Op::PWrite || op == Op::Truncate; }
+inline bool WriterLeaseOp(Op op) { return op == Op::GetWriterLease || op == Op::RecoverLease; }
 inline bool Addressable(Op op) {
-  return op == Op::SetTimes || op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile ||
+  return WriterLeaseOp(op) || op == Op::SetTimes || op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile ||
          op == Op::CloseFile || RangeIO(op) || op == Op::Lookup || op == Op::Read || op == Op::Write;
 }
-inline bool Mutates(Op op) { return op >= Op::Mkdir && op <= Op::Coordinate; }
+inline bool Mutates(Op op) { return (op >= Op::Mkdir && op <= Op::Coordinate) || op == Op::RecoverLease; }
 
 // The synchronous server borrows create batches and range write payloads
 // from incoming Peer frames. The owning decoder always copies data. Moving
@@ -108,8 +111,8 @@ struct Request {
   Op op;                           // Single metadata operation on the addressed shard.
   Inode parent = kRoot;            // Parent directory or the listing target.
   std::string name{};              // Component name, or the last name for List.
-  Inode destination = 0;           // Target directory for Rename or a byte offset for positioned IO and SeekExtent.
-  std::string data{};              // File bytes or Rename target component.
+  Inode destination = 0;           // Target directory, IO offset or expected inode for RecoverLease.
+  std::string data{};              // File bytes, Rename target or expected grant for RecoverLease.
   uint32_t limit = 0;              // List entries, read bytes, OpenFile flags or SeekExtent kind.
   std::vector<BatchItem> batch{};  // One owner and operation. For rename, data carries the target component.
   uint16_t stripe_count = 0;       // MkdirStriped only. Zero selects all formatted shards.
@@ -127,6 +130,19 @@ struct Reply {
   std::string data;                  // ReadFile bytes or a serialized Stats.
   std::vector<BatchResult> results;  // Exactly one outcome per batch input, owner-local order.
 };
+
+// The recovery condition never carries an open token. A zero grant means
+// that no exclusive writer was observed and cannot match a live writer.
+struct WriterLease {
+  Inode inode = 0;            // Stable identity across moves and hard links.
+  uint64_t grant = 0;         // Unique sequence of the exclusive open, unchanged by renewal.
+  uint64_t remaining_ms = 0;  // Longest remaining writer lifetime, including shared opens.
+};
+std::string EncodeWriterLease(const WriterLease&);
+bool DecodeWriterLease(std::string_view bytes, uint16_t shards, WriterLease& out);
+std::string EncodeGrant(uint64_t grant);
+bool DecodeGrant(std::string_view bytes, uint64_t& grant);
+bool ValidLeaseReply(uint16_t shard, uint16_t count, const Request& request, const Reply& reply);
 
 // A checked removal carries a single expected inode in the otherwise empty
 // payload. Ordinary Unlink and Rmdir continue to send no bytes.

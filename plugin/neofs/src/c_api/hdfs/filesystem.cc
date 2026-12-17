@@ -138,6 +138,18 @@ neofs_status_t neofs_hdfs_list_files(neofs_client_t* c, const char* path, uint8_
     return hdfs::FileSystem(*c->sdk).ListFiles(path, recursive, Visitor(visit, context));
   });
 }
+neofs_status_t neofs_hdfs_is_file_closed(neofs_client_t* c, const char* path, uint8_t* closed) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(closed, [&](bool& value) { return hdfs::FileSystem(*c->sdk).IsFileClosed(path, value); });
+  });
+}
+neofs_status_t neofs_hdfs_recover_lease(neofs_client_t* c, const char* path, uint8_t* recovered) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(recovered, [&](bool& value) { return hdfs::FileSystem(*c->sdk).RecoverLease(path, value); });
+  });
+}
 neofs_status_t neofs_hdfs_is_file(neofs_client_t* c, const char* path, uint8_t* found) {
   return Call([&]() -> Status {
     Require(c && path);

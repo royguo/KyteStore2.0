@@ -2,6 +2,7 @@
 
 #include "../owner.h"
 #include "sdk/lease/file_renewal.h"
+#include "sdk/lease/recovery.h"
 #include "sdk/path/paths.h"
 
 namespace neofs::test {
@@ -119,6 +120,163 @@ static void WriterExpiry() {
   o.Call(ByLease(live, Op::Append, "bad"), KYTESTORE_CLOSED);
   o.Call(ByLease(last, Op::Append, "y"));
   CHECK(o.Call({Op::Read, kRoot, "file"}).data == "ok!xy");
+}
+
+static WriterLease Inspect(Owner& o, std::string name = "file") {
+  WriterLease lease;
+  const auto syncs = o.fs->Counters().syncs;
+  CHECK(DecodeWriterLease(o.Call({Op::GetWriterLease, kRoot, name}).data, 1, lease));
+  CHECK(o.fs->Counters().syncs == syncs);
+  return lease;
+}
+
+static void WriterRecovery() {
+  Owner o;
+  o.Call({Op::GetWriterLease, kRoot, "file"}, KYTESTORE_NOT_FOUND);
+  o.Call({Op::Mkdir, kRoot, "dir"});
+  o.Call({Op::GetWriterLease, kRoot, "dir"}, KYTESTORE_INVALID_ARGUMENT);
+  auto writer = OpenLease(o, kOpenCreate | kOpenSingleWriter);
+  o.Call({Op::Link, kRoot, "file", kRoot, "alias"});
+  auto reader = OpenLease(o, kOpenReader);
+  o.Call(ByLease(writer, Op::Append, "committed"));
+  auto before = o.Stat("file");
+  ++o.now;
+  auto observed = Inspect(o, "alias");
+  CHECK(observed.inode == writer.inode && observed.grant && observed.grant != writer.token &&
+        observed.remaining_ms == kFileLeaseMs - 1);
+  Request recover{Op::RecoverLease, kRoot, "file", observed.inode, EncodeGrant(observed.grant)};
+  o.Call(ByLease(writer, Op::RenewFile));
+  o.Restart();
+  CHECK(Inspect(o).grant == observed.grant && Inspect(o).remaining_ms == kFileLeaseMs);
+  const auto syncs = o.fs->Counters().syncs;
+  o.Call(recover);
+  o.Call(recover);
+  CHECK(o.fs->Counters().syncs == syncs + 1);
+  o.Restart();
+  auto closed = Inspect(o, "alias");
+  CHECK(!closed.grant && !closed.remaining_ms && closed.inode == writer.inode);
+  auto after = o.Stat("file");
+  CHECK(before.modification_time_ms == after.modification_time_ms && before.size == after.size && after.nlink == 2);
+  for (auto op : {Op::RenewFile, Op::CloseFile, Op::Append, Op::PWrite, Op::Truncate, Op::Lookup})
+    o.Call(ByLease(writer, op, op == Op::Append || op == Op::PWrite ? "bad" : ""), KYTESTORE_CLOSED);
+  Request renew{Op::RenewFile, writer.inode};
+  renew.direct = true;
+  renew.batch = {{EncodeHandle(writer)}, {EncodeHandle(reader)}};
+  auto result = o.Call(renew);
+  CHECK(result.results[0].status.code == KYTESTORE_CLOSED && result.results[1].status.ok());
+  auto read = ByLease(reader, Op::PRead);
+  read.limit = 32;
+  CHECK(o.Call(read).data == "committed");
+
+  const auto next = OpenLease(o, kOpenSingleWriter);
+  o.Call(recover, KYTESTORE_CONFLICT);
+  o.Call({Op::RecoverLease, kRoot, "alias", writer.inode, EncodeGrant(0)}, KYTESTORE_CONFLICT);
+  o.Call(ByLease(next, Op::Append, "!"));
+  CHECK(o.Call(read).data == "committed!");
+  o.Call(ByLease(next, Op::CloseFile));
+  o.Call(ByLease(reader, Op::CloseFile));
+  const auto replacement = OpenLease(o, kOpenCreate | kOpenReplace | kOpenSingleWriter);
+  o.Call(recover, KYTESTORE_CONFLICT);
+  o.Call(ByLease(replacement, Op::RenewFile));
+  o.Call(ByLease(replacement, Op::CloseFile));
+  o.Call(recover, KYTESTORE_CONFLICT);
+  o.Call({Op::Unlink, kRoot, "file"});
+  o.Call(recover, KYTESTORE_NOT_FOUND);
+}
+
+static void RecoveryBoundary() {
+  Owner o;
+  auto writer = OpenLease(o, kOpenCreate | kOpenSingleWriter);
+  auto expected = Inspect(o);
+  Request recover{Op::RecoverLease, kRoot, "file", expected.inode, EncodeGrant(expected.grant)};
+  o.now += kFileLeaseMs;
+  CHECK(!Inspect(o).remaining_ms);
+  o.Call(recover);
+  --o.now;
+  o.Restart();
+  o.Call(ByLease(writer, Op::RenewFile), KYTESTORE_CLOSED);
+  for (size_t i = 0; i < kMaxBatch + 1; ++i) OpenLease(o, 0);
+  o.now += 5;
+  auto shared = OpenLease(o, 0);
+  CHECK(Inspect(o).remaining_ms == kFileLeaseMs && !Inspect(o).grant);
+  o.now += kFileLeaseMs - 5;
+  CHECK(Inspect(o).remaining_ms == 5);
+  o.Call(recover, KYTESTORE_BUSY);
+  o.Call(ByLease(shared, Op::Append, "ok"));
+  o.Call(ByLease(shared, Op::CloseFile));
+  o.Call(recover);
+  CHECK(!Inspect(o).remaining_ms);
+}
+
+static void RecoveryWire() {
+  const Inode id = 1ULL << 16;
+  Request r{Op::RecoverLease, kRoot, "file", id, EncodeGrant(8)};
+  CHECK(Validate(r, 0, 1).ok() && Mutates(r.op) && !Mutates(Op::GetWriterLease));
+  for (const auto& bad :
+       {std::string{}, EncodeGrant(kSingleWriterToken | 8), EncodeGrant(kSequenceLimit), EncodeGrant(8) + "x"}) {
+    r.data = bad;
+    CHECK(Validate(r, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+  }
+  r.data = EncodeGrant(8);
+  r.direct = true;
+  r.parent = id;
+  CHECK(Validate(r, 0, 1).ok());
+  CHECK(ValidLeaseReply(0, 1, r, {}));
+  Reply invalid;
+  invalid.data = "bad";
+  CHECK(!ValidLeaseReply(0, 1, r, invalid));
+  r.token = 8;
+  CHECK(!Validate(r, 0, 1).ok());
+  r.token = 0;
+  r.destination = id * 2;
+  CHECK(!Validate(r, 0, 1).ok());
+  r.op = Op::GetWriterLease;
+  CHECK(!Validate(r, 0, 1).ok());
+  r.destination = 0;
+  r.data.clear();
+  CHECK(Validate(r, 0, 1).ok());
+  for (auto bad : {WriterLease{id * 2, 8, 1}, WriterLease{id, 8, 0}, WriterLease{kRoot, 0, 0},
+                   WriterLease{id, kSingleWriterToken | 8, 1}}) {
+    invalid.data = EncodeWriterLease(bad);
+    CHECK(!ValidLeaseReply(0, 1, r, invalid));
+  }
+  invalid.data = EncodeWriterLease({id, 8, 1});
+  CHECK(ValidLeaseReply(0, 1, r, invalid));
+  invalid.data.pop_back();
+  CHECK(!ValidLeaseReply(0, 1, r, invalid));
+}
+
+static void ConcurrentRecoveries() {
+  sdk::internal::RecoveryAttempts attempts;
+  std::promise<void> started, resume;
+  auto observe = [](WriterLease& target) {
+    target = {1ULL << 16, 9, 1};
+    return Status{};
+  };
+  auto finish = [](const WriterLease&) { return Status{}; };
+  auto in_flight = std::async(std::launch::async, [&] {
+    return attempts.Run("/first", observe, [&](const WriterLease&) {
+      started.set_value();
+      resume.get_future().wait();
+      return Status{};
+    });
+  });
+  started.get_future().wait();
+  CHECK(attempts.Run("/first", observe, finish).code == KYTESTORE_BUSY);
+  OK(attempts.Run("/other", observe, finish));
+  resume.set_value();
+  OK(in_flight.get());
+  for (size_t i = 0; i < sdk::internal::RecoveryAttempts::kMaxPending; ++i) {
+    auto lose = [](const WriterLease&) { return Error(KYTESTORE_OUTCOME_UNKNOWN); };
+    CHECK(attempts.Run(std::to_string(i), observe, lose).code == KYTESTORE_OUTCOME_UNKNOWN);
+  }
+  CHECK(attempts.Run("/full", observe, finish).code == KYTESTORE_BUSY);
+  auto fail = [](WriterLease&) { return Error(KYTESTORE_INTERNAL); };
+  OK(attempts.Run("0", fail, finish));
+  auto missing = [](const WriterLease&) { return Error(KYTESTORE_NOT_FOUND); };
+  CHECK(attempts.Run("1", fail, missing).code == KYTESTORE_NOT_FOUND);
+  CHECK(attempts.Run("1", fail, finish).code == KYTESTORE_INTERNAL);  // New decision must query again.
+  OK(attempts.Run("/full", observe, finish));
 }
 
 static void WriterGrouping() {
@@ -419,6 +577,10 @@ static void Renewal() {
 int main() {
   neofs::test::WriterAdmission();
   neofs::test::WriterExpiry();
+  neofs::test::WriterRecovery();
+  neofs::test::RecoveryBoundary();
+  neofs::test::RecoveryWire();
+  neofs::test::ConcurrentRecoveries();
   neofs::test::WriterGrouping();
   neofs::test::AppendOpenAndShrink();
   neofs::test::ReplacementAndGuards();

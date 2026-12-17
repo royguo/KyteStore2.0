@@ -56,15 +56,9 @@ Status FileSystem::RecoverWriters() {
   return {};
 }
 
-// Caller has resolved the inode on its owner FIFO. Shared opens and writes
-// by name normally need no lease IO. A single-writer open also checks all
-// ordinary writers, but never scans readers or the private upload token.
-Status FileSystem::CheckWriters(Tables& t, Inode id, std::optional<uint32_t> opening) {
-  const auto flags = opening.value_or(0);
-  if (flags & kOpenReader) return {};
-  const bool exclusive = flags & kOpenSingleWriter;
-  if (!exclusive && !single_writers_.contains(id)) return {};
-  uint64_t from = exclusive ? 1 : kSingleWriterToken;
+// Admission and recovery use exactly the same ordering and expiry decoder.
+// Start above the private upload token and stop before the reader range.
+static Status VisitWriters(Tables& t, Inode id, uint64_t from, auto visit) {
   std::vector<std::pair<uint64_t, std::string>> rows;
   do {
     rows.clear();
@@ -73,18 +67,62 @@ Status FileSystem::CheckWriters(Tables& t, Inode id, std::optional<uint32_t> ope
     for (const auto& [token, bytes] : rows) {
       uint64_t deadline;
       s = Expiration(bytes, deadline);
+      if (s.ok()) s = visit(token, deadline);
       if (!s.ok()) return s;
-      if (t.EditTime() < deadline) return Error(KYTESTORE_BUSY);
-      // Remove expired predecessors in the same edit as the new grant.
-      // Replacement grants a different inode and leaves the old pins alone.
-      if (opening && !(flags & kOpenReplace)) {
-        s = t.Drop(kOpenFiles, id, token);
-        if (!s.ok()) return s;
-      }
       from = token + 1;
     }
   } while (rows.size() == kMaxBatch);
   return {};
+}
+
+// Shared opens and writes by name normally need no lease IO. A single-writer
+// open also checks ordinary writers on this inode.
+Status FileSystem::CheckWriters(Tables& t, Inode id, std::optional<uint32_t> opening) {
+  const auto flags = opening.value_or(0);
+  if (flags & kOpenReader) return {};
+  const bool exclusive = flags & kOpenSingleWriter;
+  if (!exclusive && !single_writers_.contains(id)) return {};
+  return VisitWriters(t, id, exclusive ? 1 : kSingleWriterToken, [&](uint64_t token, uint64_t deadline) -> Status {
+    if (t.EditTime() < deadline) return Error(KYTESTORE_BUSY);
+    // Remove expired predecessors in the same edit as the new grant.
+    // Replacement grants a different inode and leaves the old pins alone.
+    if (opening && !(flags & kOpenReplace)) return t.Drop(kOpenFiles, id, token);
+    return {};
+  });
+}
+
+// An inode owner's FIFO orders this check with opens, renewal, writes and close.
+// No name lookup, timer or background sweep can intervene between comparison
+// and removal. Only the lease row changes. Existing read pins stay valid.
+Status FileSystem::InspectWriters(Tables& t, Inode id, const Request& request, Reply& out) {
+  const auto now = request.op == Op::RecoverLease ? t.EditTime() : Now();
+  WriterLease lease{id};
+  uint64_t expected = 0;
+  if (request.op == Op::RecoverLease && !DecodeGrant(request.Bytes(), expected))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  bool matched = false;
+  auto s = VisitWriters(t, id, 1, [&](uint64_t token, uint64_t deadline) -> Status {
+    if (expected && token == (kSingleWriterToken | expected)) matched = true;
+    if (deadline <= now) return {};
+    if (lease.grant) return Error(KYTESTORE_CORRUPTION);
+    if (token & kSingleWriterToken) {
+      lease.grant = token & ~kSingleWriterToken;
+      if (lease.remaining_ms || !lease.grant || lease.grant >= kSequenceLimit) return Error(KYTESTORE_CORRUPTION);
+    }
+    lease.remaining_ms = std::max(lease.remaining_ms, deadline - now);
+    return {};
+  });
+  if (!s.ok()) return s;
+
+  if (request.op == Op::GetWriterLease) {
+    out.data = EncodeWriterLease(lease);
+    return {};
+  }
+  if (lease.remaining_ms && !lease.grant) return Error(KYTESTORE_BUSY);
+  if (lease.grant && lease.grant != expected) return Error(KYTESTORE_CONFLICT);
+  // Remove a matching row even if expiry raced the request. A clock rollback
+  // must not reauthorize it. A repeated recovery after removal stages nothing.
+  return matched ? ReleaseLease(t, id, kSingleWriterToken | expected) : Status{};
 }
 
 Status FileSystem::RenewBatch(const Request& request, Reply& reply) {
@@ -141,6 +179,12 @@ Status FileSystem::Close(Tables& t, Inode inode, uint64_t token) {
   File f;
   if (s.ok()) s = Files(t, data_, config_.inlined_filesize_upper_limit).Load(inode, f);
   return s.ok() && !f.nlink ? TryRetire(t, inode, f) : s;
+}
+Status FileSystem::ReleaseLease(Tables& t, Inode inode, uint64_t token) {
+  auto s = Close(t, inode, token);
+  if (s.ok()) s = t.Stage(config_.capacity);
+  if (s.ok() && (token & kSingleWriterToken)) single_writers_.erase(inode);
+  return s;
 }
 Status FileSystem::UpdateLease(Tables& t, Inode id, uint64_t token) {
   if (!token) return Error(KYTESTORE_NO_SPACE);

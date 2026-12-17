@@ -90,6 +90,9 @@ void neofs_hdfs_input_free(neofs_hdfs_input_stream_t* stream);
 // Create an empty file exclusively without opening a stream. Truncation cannot extend a file.
 neofs_status_t neofs_hdfs_create_new_file(neofs_client_t* c, const char* path);
 neofs_status_t neofs_hdfs_truncate(neofs_client_t* c, const char* path, uint64_t length);
+// Retry uncertain recovery on the same client and normalized path.
+neofs_status_t neofs_hdfs_is_file_closed(neofs_client_t* c, const char* path, uint8_t* closed);
+neofs_status_t neofs_hdfs_recover_lease(neofs_client_t* c, const char* path, uint8_t* recovered);
 // Output streams hold an exclusive writer lease until close or expiry.
 // Conflicting writers return KYTESTORE_BUSY. Readers may open the same inode.
 // Create requires a new name and an existing parent.

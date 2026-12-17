@@ -159,7 +159,8 @@ void Service::Run(Job** jobs, size_t n) noexcept {
     if (!failure && mutations) {
       stage = "commit";
       auto expected = directory_->Prefix();
-      auto s = directory_->Commit(jobs[0]->request.op >= Op::Maintain ? 0 : mutations);
+      const auto op = jobs[0]->request.op;
+      auto s = directory_->Commit(op == Op::Maintain || op == Op::Transaction ? 0 : mutations);
       failure = s.code;
       if (failure) recovered = Recover(s, expected);
     }

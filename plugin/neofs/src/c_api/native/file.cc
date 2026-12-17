@@ -1,3 +1,5 @@
+#include <bit>
+
 #include "../bridge.h"
 #include "neofs/c/sdk.h"
 
@@ -42,6 +44,28 @@ neofs_status_t neofs_write_file_at(neofs_client_t* c, neofs_parent_t parent, con
   return Call([&]() -> Status {
     Require(c && name && Valid(parent));
     return c->sdk->WriteFile(Parent(parent), name, Bytes(bytes));
+  });
+}
+neofs_status_t neofs_get_writer_lease(neofs_client_t* c, const char* path, neofs_writer_lease_info_t* out) {
+  return Call([&]() -> Status {
+    Require(c && path && out);
+    WriterLeaseInfo info;
+    auto s = c->sdk->GetWriterLease(path, info);
+    if (s.ok())
+      *out = {info.active, info.exclusive, info.remaining_ms, std::bit_cast<neofs_writer_lease_id_t>(info.lease_id)};
+    return s;
+  });
+}
+neofs_status_t neofs_is_file_closed(neofs_client_t* c, const char* path, uint8_t* closed) {
+  return Call([&]() -> Status {
+    Require(c && path);
+    return Predicate(closed, [&](bool& value) { return c->sdk->IsFileClosed(path, value); });
+  });
+}
+neofs_status_t neofs_recover_lease(neofs_client_t* c, const char* path, const neofs_writer_lease_id_t* expected) {
+  return Call([&]() -> Status {
+    Require(c && path && expected);
+    return c->sdk->RecoverLease(path, std::bit_cast<WriterLeaseId>(*expected));
   });
 }
 neofs_status_t neofs_open_file(neofs_client_t* c, const char* path, const neofs_open_options_t* options,

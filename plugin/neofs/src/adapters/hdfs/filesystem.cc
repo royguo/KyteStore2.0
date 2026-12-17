@@ -82,6 +82,12 @@ Status FileSystem::CreateNewFile(std::string_view path) const {
   Entry entry;
   return client_.CreateFile(path, entry);
 }
+Status FileSystem::RecoverLease(std::string_view path, bool& recovered) const {
+  return client_.RecoverLease(path, recovered);
+}
+Status FileSystem::IsFileClosed(std::string_view path, bool& closed) const {
+  return client_.IsFileClosed(path, closed);
+}
 Status FileSystem::Truncate(std::string_view path, uint64_t length) const { return client_.Shrink(path, length); }
 Status FileSystem::Open(std::string_view path, InputStream& stream) const {
   return stream.Bind(client_, path, Stream::Mode::Read);

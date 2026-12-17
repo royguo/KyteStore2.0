@@ -30,7 +30,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_compile_options(neofs_hdfs_adapter PRIVATE "-stdlib=${stdlib}")
 endif()
 add_library(neofs_sdk STATIC
-  src/sdk/client.cc src/sdk/file.cc src/sdk/directory.cc src/sdk/batch.cc
+  src/sdk/client.cc src/sdk/file.cc src/sdk/lease/recovery.cc src/sdk/directory.cc src/sdk/batch.cc
   src/sdk/path/temporary.cc src/sdk/path/remove.cc src/sdk/path/glob.cc
   src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc
   src/sdk/rpc/read_rpc.cc src/sdk/rpc/inode_client.cc

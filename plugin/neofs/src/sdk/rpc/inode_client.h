@@ -8,7 +8,8 @@
 
 namespace neofs {
 struct Reply;
-}
+struct WriterLease;
+}  // namespace neofs
 namespace neofs::sdk::internal {
 struct ReadRpc;
 // RPC boundary. Each name is a single component under an already resolved parent.
@@ -43,6 +44,8 @@ class InodeClient {
   Status Append(Inode parent, std::string_view name, std::string_view bytes, uint64_t& offset) const;
   Status SetTimes(Inode parent, std::string_view name, uint64_t modified) const;
   Status Truncate(Inode parent, std::string_view name, uint64_t size, bool shrink_only = false) const;
+  Status GetWriterLease(Inode parent, std::string_view name, WriterLease& out) const;
+  Status RecoverLease(Inode parent, std::string_view name, Inode inode, uint64_t grant) const;
   Status OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options = {}, bool replace = false,
                   uint64_t* eof = nullptr) const;
   Status SeekExtent(OpenToken handle, uint64_t offset, SeekWhence whence, uint64_t& result) const;

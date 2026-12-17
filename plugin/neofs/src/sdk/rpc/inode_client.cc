@@ -128,6 +128,8 @@ class InodeClient::Impl : public ReadTransport {
   Status Call(uint16_t shard, const Request& req, Reply& result) const {
     auto s = Validate(req, shard, options.shard_count);
     if (s.ok()) s = Send(shard, req.op, !req.batch.empty(), EncodeRequest(req), result);
+    if (s.ok() && WriterLeaseOp(req.op) && !ValidLeaseReply(shard, options.shard_count, req, result))
+      return Error(Mutates(req.op) ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_PROTOCOL_ERROR);
     if (req.direct) return s;
     const bool move = HasTargetName(req.op) || req.op == Op::Unlink || req.op == Op::Rmdir;
     if (!s.ok()) return s.code == KYTESTORE_UNSUPPORTED && move && req.batch.empty() ? EditName(req) : s;
@@ -586,6 +588,17 @@ Status InodeClient::SetTimes(Inode p, std::string_view name, uint64_t time) cons
 }
 Status InodeClient::Truncate(Inode p, std::string_view n, uint64_t size, bool shrink_only) const {
   return impl_ ? impl_->Component({Op::Truncate, p, n, size, {}, 0, shrink_only ? kShrinkOnly : 0})
+               : Error(KYTESTORE_CLOSED);
+}
+Status InodeClient::GetWriterLease(Inode parent, std::string_view name, WriterLease& out) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  std::string bytes;
+  auto s = impl_->Component({Op::GetWriterLease, parent, name}, nullptr, &bytes);
+  if (!s.ok()) return s;
+  return DecodeWriterLease(bytes, impl_->options.shard_count, out) ? Status{} : Error(KYTESTORE_PROTOCOL_ERROR);
+}
+Status InodeClient::RecoverLease(Inode parent, std::string_view name, Inode inode, uint64_t grant) const {
+  return impl_ ? impl_->Component({Op::RecoverLease, parent, name, inode, EncodeGrant(grant)})
                : Error(KYTESTORE_CLOSED);
 }
 Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options, bool replace,

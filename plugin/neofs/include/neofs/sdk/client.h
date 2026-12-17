@@ -128,6 +128,15 @@ class Client {
   Status Mkstemp(std::string& path_template, FileHandle& out) const;
   Status Mkdtemp(std::string& path_template) const;
 
+  // Inspect and explicitly revoke a writer. Recovery preserves published data and
+  // readers, and never opens a replacement writer. Shared writers return BUSY.
+  Status GetWriterLease(std::string_view path, WriterLeaseInfo& out) const;
+  Status IsFileClosed(std::string_view path, bool& closed) const;
+  // Reuse the same ID after an uncertain result. A changed inode or writer returns CONFLICT.
+  Status RecoverLease(std::string_view path, const WriterLeaseId& expected) const;
+  // Inspect then recover. Retry an uncertain call on this client with the same absolute path.
+  Status RecoverLease(std::string_view path, bool& recovered) const;
+
   // Open file descriptions, renewal and synchronization.
   // Automatic renewal lasts while the opening SDK and a descriptor are alive.
   // With auto_renew_files=false call RenewFile before kFileLeaseMs.

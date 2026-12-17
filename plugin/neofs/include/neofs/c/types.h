@@ -62,6 +62,16 @@ typedef struct {
 } neofs_open_options_t;
 
 typedef struct {
+  uint64_t opaque[4];  // Copy intact for conditional recovery, never use for IO.
+} neofs_writer_lease_id_t;
+typedef struct {
+  uint8_t active;                    // Any live writable open.
+  uint8_t exclusive;                 // An exclusive writer can be revoked.
+  uint64_t remaining_ms;             // Longest observed remaining lifetime.
+  neofs_writer_lease_id_t lease_id;  // Bound to the filesystem, inode and observed grant.
+} neofs_writer_lease_info_t;
+
+typedef struct {
   uint8_t access;  // Access mode including the immutable NEOFS_EXCLUSIVE_WRITER flag.
   uint8_t append;  // Current sequential append mode shared by duplicates.
 } neofs_file_flags_t;

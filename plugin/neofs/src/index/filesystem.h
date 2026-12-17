@@ -43,6 +43,8 @@ class FileSystem final : public Directory {
   // Negative lookup for path writes. Only single-writer inodes need a slot.
   // The lease rows own expiry and recovery, including pending FIFO edits.
   std::unordered_set<Inode> single_writers_;
+  Status InspectWriters(Tables&, Inode, const Request&, Reply&);
+  Status ReleaseLease(Tables&, Inode, uint64_t token);
   Status CheckOpen(Tables&, Inode, uint64_t token);
   Status Close(Tables&, Inode, uint64_t token);
   Status Expire(bool& changed);

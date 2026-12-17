@@ -147,6 +147,8 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       auto s = t.Find(r.parent, Key(r.name), entry);
       if (!s.ok()) return s;
     }
+    // Check the name before a redirect. A stale recovery must never follow a replacement inode.
+    if (r.op == Op::RecoverLease && entry.inode != r.destination) return Error(KYTESTORE_CONFLICT);
     if (r.op == Op::Lookup && r.limit == kLookupIdentity) {
       out.entries.push_back(entry.Describe(r.name));
       return {};
@@ -176,12 +178,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     // An open token pins the inode through unlink. Renewal edits just the
     // lease. Close inspects the inode once, after removing this token.
     if (r.op == Op::RenewFile) return UpdateLease(t, id, r.token);
-    if (r.op == Op::CloseFile) {
-      auto s = Close(t, id, r.token);
-      if (s.ok()) s = t.Stage(config_.capacity);
-      if (s.ok() && (r.token & kSingleWriterToken)) single_writers_.erase(id);
-      return s;
-    }
+    if (r.op == Op::CloseFile) return ReleaseLease(t, id, r.token);
   } else if (r.op == Op::Write || r.op == Op::Append || r.op == Op::PWrite || r.op == Op::Truncate) {
     // A live writable token already passed admission. Path writes and
     // redirected writes have no such proof and must check the inode here.
@@ -209,6 +206,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
   auto s = files.Load(id, file);
   if (!s.ok()) return s;
   if (!file.nlink && !r.token) return Error(KYTESTORE_NOT_FOUND);
+  if (WriterLeaseOp(r.op)) return InspectWriters(t, id, r, out);
   if (r.op == Op::Lookup) {
     // An open lease still pins this identity after replacement or unlink.
     out.entries.push_back({r.name, id, false, file.size, file.nlink});

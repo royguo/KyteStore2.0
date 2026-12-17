@@ -170,6 +170,9 @@ void IdleLease(const Options& options, Client& a) {
   OpenOptions writer{.create = true, .writer_mode = WriterMode::kExclusive};
   OK(manual.OpenFile("/manual-writer", abandoned_writer, writer));
   OK(a.OpenFile("/auto-writer", renewed_writer, writer));
+  WriterLeaseInfo initial;
+  OK(manual.GetWriterLease("/auto-writer", initial));
+  CHECK(initial.active && initial.exclusive);
   CHECK(a.OpenFile("/manual-writer", successor, writer).code == KYTESTORE_BUSY);
   // A closed alias must not keep a discarded duplicate registered.
   Client abandoned;
@@ -206,7 +209,13 @@ void IdleLease(const Options& options, Client& a) {
   CHECK(manual.RenewFile(abandoned_writer).code == KYTESTORE_CLOSED);
   OK(a.Write(successor, "new"));
   OK(a.CloseFile(successor));
-  OK(a.CloseFile(renewed_writer));
+  // The pre-renewal ID still identifies this writer after a full lease lifetime.
+  WriterLeaseInfo current;
+  OK(a.GetWriterLease("/auto-writer", current));
+  CHECK(current.lease_id == initial.lease_id);
+  OK(manual.RecoverLease("/auto-writer", initial.lease_id));
+  CHECK(a.RenewFile(renewed_writer).code == KYTESTORE_CLOSED);
+  CHECK(a.CloseFile(renewed_writer).code == KYTESTORE_CLOSED);
   OK(a.Unlink("/auto-writer"));
   OK(a.Unlink("/manual-writer"));
 }

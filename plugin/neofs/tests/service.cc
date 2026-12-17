@@ -10,6 +10,7 @@
 #include "codec.h"
 #include "memory.h"
 #include "sdk/io/batch.h"
+#include "sdk/lease/recovery.h"
 #include "sdk/rpc/dispatch.h"
 #include "storage/append.h"
 
@@ -924,6 +925,113 @@ static void UncertainWriter() {
   }
 }
 
+// Allow either FIFO order. A write acknowledged before recovery must survive,
+// while a later request using the old lease cannot edit the successor's file.
+static void RecoveryRace() {
+  Memory disk;
+  Service service({}, disk);
+  OK(service.Start(1, {}));
+  Call(service, File(Op::Create, "old"));
+  auto open = [&] {
+    OpenToken token;
+    Request request = File(Op::OpenFile);
+    request.limit = kOpenSingleWriter;
+    CHECK(DecodeHandle(Call(service, request).data, token));
+    return token;
+  };
+  auto by_handle = [](OpenToken h, Op op, std::string bytes = {}) {
+    Request request{op, h.inode, "_", 0, std::move(bytes)};
+    request.direct = true;
+    request.token = h.token;
+    return request;
+  };
+  for (int round = 0; round < 32; ++round) {
+    auto first = open();
+    WriterLease lease;
+    CHECK(DecodeWriterLease(Call(service, File(Op::GetWriterLease)).data, 1, lease));
+    Request recover = File(Op::RecoverLease, EncodeGrant(lease.grant));
+    recover.destination = lease.inode;
+    std::barrier gate(3);
+    auto contend = [&](Request request) {
+      std::string wire;
+      Reply reply;
+      gate.arrive_and_wait();
+      OK(service.Handle(EncodeRequest(request), wire));
+      auto s = DecodeReply(wire, reply);
+      CHECK(s.ok() || s.code == KYTESTORE_CLOSED);
+      return s.ok();
+    };
+    auto write = std::async(std::launch::async, contend, by_handle(first, Op::PWrite, "new"));
+    auto renew = std::async(std::launch::async, contend, by_handle(first, Op::RenewFile));
+    gate.arrive_and_wait();
+    Call(service, recover);
+    auto next = open();
+    renew.get();
+    CHECK(Call(service, File(Op::Read)).data == (write.get() ? "new" : "old"));
+    Call(service, recover, KYTESTORE_CONFLICT);
+    Call(service, by_handle(first, Op::RenewFile), KYTESTORE_CLOSED);
+    Call(service, by_handle(next, Op::PWrite, "old"));
+    Call(service, by_handle(next, Op::CloseFile));
+  }
+}
+
+// Exercise the path-only retry policy against both possible durable outcomes
+// of a failed commit. Reopening the path must never silently select a new grant.
+static void UncertainRecovery() {
+  for (bool durable : {false, true}) {
+    Memory disk;
+    Service service({}, disk);
+    OK(service.Start(1, {}));
+    Call(service, {Op::Create, kRoot, "file", 0, "original"});
+    Request open{Op::OpenFile, kRoot, "file", 0, {}, kOpenSingleWriter};
+    OpenToken first;
+    CHECK(DecodeHandle(Call(service, open).data, first));
+    unsigned queries = 0;
+    sdk::internal::RecoveryAttempts attempts;
+    auto inspect = [&](WriterLease& lease) {
+      ++queries;
+      CHECK(DecodeWriterLease(Call(service, {Op::GetWriterLease, kRoot, "file"}).data, 1, lease));
+      return Status{};
+    };
+    auto run = [&](kytestore_status_t code) {
+      return attempts.Run("/file", inspect, [&](const WriterLease& lease) {
+        Call(service, {Op::RecoverLease, kRoot, "file", lease.inode, EncodeGrant(lease.grant)}, code);
+        return Error(code);
+      });
+    };
+    disk.faults.fail_sync = !durable;
+    disk.faults.lose_sync = durable;
+    disk.faults.before_replay = [&] {
+      disk.faults.fail_sync = false;
+      disk.faults.lose_sync = false;
+    };
+    CHECK(run(KYTESTORE_OUTCOME_UNKNOWN).code == KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(service.Healthy());
+    // A transport error between attempts must not clear the pinned writer.
+    CHECK(attempts.Run("/file", inspect, [](auto) { return Error(KYTESTORE_UNAVAILABLE); }).code ==
+          KYTESTORE_UNAVAILABLE);
+    if (durable) {
+      Call(service, open);
+      CHECK(run(KYTESTORE_CONFLICT).code == KYTESTORE_CONFLICT);
+    } else {
+      Call(service, open, KYTESTORE_BUSY);
+      OK(run(KYTESTORE_OK));
+      Call(service, open);
+    }
+    CHECK(queries == 1);
+    Call(service, {Op::Append, kRoot, "file", 0, "!"}, KYTESTORE_BUSY);
+    Request renew{Op::RenewFile, first.inode, "_"};
+    renew.direct = true;
+    renew.token = first.token;
+    Call(service, renew, KYTESTORE_CLOSED);
+    CHECK(Call(service, {Op::Read, kRoot, "file"}).data == "original");
+    // A new explicit decision can target the successor. Already closed needs no second call.
+    OK(run(KYTESTORE_OK));
+    OK(run(KYTESTORE_OK));
+    CHECK(queries == 3);
+  }
+}
+
 static void UncertainReplacement() {
   // A name switch and the previous inode's link count must recover together.
   // The client cannot distinguish these two outcomes from the lost reply.
@@ -1336,6 +1444,8 @@ int main() {
   WriteBatchRecovery();
   UncertainOpen();
   UncertainWriter();
+  RecoveryRace();
+  UncertainRecovery();
   UncertainReplacement();
   SyncFailureAndLeaseLoss();
   FatalErrors();

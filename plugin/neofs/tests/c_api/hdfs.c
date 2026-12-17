@@ -38,9 +38,48 @@ static neofs_status_t item(void* context, const char* path, const neofs_file_inf
   ++*(int*)context;
   return KYTESTORE_OK;
 }
+static void recovery(neofs_client_t* c, const char* name) {
+  uint8_t closed = 7, recovered = 9;
+  neofs_writer_lease_info_t info;
+  neofs_writer_lease_id_t empty = {0};
+  CHECK(neofs_get_writer_lease(c, name, NULL) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_recover_lease(c, name, &empty) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_recover_lease(c, name, NULL) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_hdfs_recover_lease(c, name, NULL) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_hdfs_is_file_closed(c, name, NULL) == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(neofs_is_file_closed(c, NULL, &closed) == KYTESTORE_INVALID_ARGUMENT && closed == 7);
+  CHECK(neofs_hdfs_recover_lease(c, name, &recovered) == KYTESTORE_NOT_FOUND && recovered == 9);
+  neofs_hdfs_output_stream_t* writer = NULL;
+  OK(neofs_hdfs_create(c, name, &writer));
+  OK(neofs_hdfs_write(writer, (neofs_bytes_t){"abc", 3}));
+  OK(neofs_get_writer_lease(c, name, &info));
+  CHECK(info.active && info.exclusive && info.remaining_ms);
+  OK(neofs_is_file_closed(c, name, &closed));
+  CHECK(!closed);
+  OK(neofs_recover_lease(c, name, &info.lease_id));
+  OK(neofs_recover_lease(c, name, &info.lease_id));
+  CHECK(neofs_hdfs_write(writer, (neofs_bytes_t){"bad", 3}) == KYTESTORE_CLOSED);
+  CHECK(neofs_hdfs_output_close(writer) == KYTESTORE_CLOSED);
+  neofs_hdfs_output_free(writer);
+  writer = NULL;
+  OK(neofs_hdfs_append(c, name, &writer));
+  CHECK(neofs_recover_lease(c, name, &info.lease_id) == KYTESTORE_CONFLICT);
+  OK(neofs_hdfs_write(writer, (neofs_bytes_t){"!", 1}));
+  OK(neofs_hdfs_recover_lease(c, name, &recovered));
+  OK(neofs_hdfs_is_file_closed(c, name, &closed));
+  CHECK(recovered == 1 && closed == 1);
+  CHECK(neofs_hdfs_output_close(writer) == KYTESTORE_CLOSED);
+  neofs_hdfs_output_free(writer);
+  char buffer[8];
+  size_t n = 0;
+  OK(neofs_read_file(c, name, buffer, sizeof(buffer), &n));
+  CHECK(n == 4 && !memcmp(buffer, "abc!", 4));
+  OK(neofs_unlink(c, name));
+}
 static void operations(neofs_client_t* c) {
   const char* name = "test/file";
   OK(neofs_hdfs_mkdirs(c, "test"));
+  recovery(c, "test/recover");
   neofs_hdfs_output_stream_t* output = NULL;
   neofs_hdfs_input_stream_t* input = NULL;
   CHECK(neofs_hdfs_create_with_overwrite(c, name, 2, &output) == KYTESTORE_INVALID_ARGUMENT && !output);

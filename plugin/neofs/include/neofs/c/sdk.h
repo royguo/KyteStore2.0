@@ -117,6 +117,12 @@ neofs_status_t neofs_read_file_at(neofs_client_t* c, neofs_parent_t parent, cons
                                   size_t capacity, size_t* size);
 neofs_status_t neofs_write_file_at(neofs_client_t* c, neofs_parent_t parent, const char* name, neofs_bytes_t bytes);
 
+// An explicit recovery can fence a live exclusive writer. Reuse the same
+// lease_id after an uncertain result. A new writer or inode returns CONFLICT.
+neofs_status_t neofs_get_writer_lease(neofs_client_t* c, const char* path, neofs_writer_lease_info_t* out);
+neofs_status_t neofs_is_file_closed(neofs_client_t* c, const char* path, uint8_t* closed);
+neofs_status_t neofs_recover_lease(neofs_client_t* c, const char* path, const neofs_writer_lease_id_t* expected);
+
 // Open descriptions. A NULL options pointer opens an existing file read/write.
 // Close releases the server lease on the last descriptor. Free also the local wrapper.
 // Free without close abandons that descriptor to lease expiry.

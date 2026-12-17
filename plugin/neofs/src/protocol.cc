@@ -39,6 +39,46 @@ Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t o
   return {KYTESTORE_UNSUPPORTED, "NeoFS namespace edit requires coordination between shards " + std::to_string(owner) +
                                      " and " + std::to_string(to)};
 }
+std::string EncodeWriterLease(const WriterLease& lease) {
+  Encoder e;
+  e.U64(lease.inode);
+  e.U64(lease.grant);
+  e.U64(lease.remaining_ms);
+  return std::move(e.bytes);
+}
+bool DecodeWriterLease(std::string_view bytes, uint16_t shards, WriterLease& out) {
+  Decoder d(bytes);
+  WriterLease lease{d.U64(), d.U64(), d.U64()};
+  if (!d.Done() || !ValidDirectory(lease.inode, shards) || IsStriped(lease.inode) || lease.grant >= kSequenceLimit ||
+      (lease.grant && !lease.remaining_ms))
+    return false;
+  out = lease;
+  return true;
+}
+std::string EncodeGrant(uint64_t grant) {
+  Encoder e;
+  e.U64(grant);
+  return std::move(e.bytes);
+}
+bool DecodeGrant(std::string_view bytes, uint64_t& grant) {
+  Decoder d(bytes);
+  grant = d.U64();
+  return d.Done() && grant < kSequenceLimit;
+}
+bool ValidLeaseReply(uint16_t shard, uint16_t count, const Request& r, const Reply& reply) {
+  if (reply.more || !reply.results.empty()) return false;
+  if (!reply.entries.empty()) {
+    // Only the name owner can redirect, and only to one foreign regular file.
+    const auto& e = reply.entries.front();
+    return !r.direct && reply.entries.size() == 1 && reply.data.empty() && e.name == r.name && !e.directory &&
+           ValidDirectory(e.inode, count) && !IsStriped(e.inode) && static_cast<uint16_t>(e.inode) != shard &&
+           (r.op != Op::RecoverLease || e.inode == r.destination);
+  }
+  if (r.op == Op::RecoverLease) return reply.data.empty() && static_cast<uint16_t>(r.destination) == shard;
+  WriterLease lease;
+  return DecodeWriterLease(reply.data, count, lease) && static_cast<uint16_t>(lease.inode) == shard &&
+         (!r.direct || lease.inode == r.parent);
+}
 std::string EncodeHandle(OpenToken handle, std::optional<uint64_t> eof) {
   Encoder e;
   e.U64(handle.inode);
@@ -124,7 +164,7 @@ static Status ValidateWrites(const Request& r, uint16_t shard, uint16_t count) {
   return {};
 }
 Status Validate(const Request& r, uint16_t shard, uint16_t count) {
-  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::SeekExtent)
+  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::RecoverLease)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -156,6 +196,20 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (r.op == Op::Lookup && r.limit == kLookupIdentity) {
     if (r.direct || !ValidDirectory(r.parent, count) || !ValidName(r.name) || Route(r.parent, r.name, count) != shard ||
         r.token || r.destination || r.stripe_count || !r.batch.empty() || !r.Bytes().empty())
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (WriterLeaseOp(r.op)) {
+    if (r.token || r.limit || r.stripe_count || !r.batch.empty() || !ValidName(r.name) ||
+        !ValidDirectory(r.parent, count) ||
+        (r.direct ? IsStriped(r.parent) || static_cast<uint16_t>(r.parent) != shard
+                  : Route(r.parent, r.name, count) != shard))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (r.op == Op::GetWriterLease)
+      return !r.destination && r.Bytes().empty() ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
+    uint64_t grant;
+    if (!ValidDirectory(r.destination, count) || IsStriped(r.destination) || (r.direct && r.parent != r.destination) ||
+        !DecodeGrant(r.Bytes(), grant))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     return {};
   }

@@ -469,10 +469,23 @@ class Soak {
       OK(clients_[1].ReadFile(path, data));
       CHECK(data == "before");
       OK(stream->Write("-after"));
-      OK(stream->Close());
+      WriterLeaseInfo target;
+      OK(clients_[1].GetWriterLease(path, target));
+      CHECK(target.active && target.exclusive);
+      bool recovered = false;
+      OK(peer.RecoverLease(path, recovered));
+      CHECK(recovered);
+      OK(peer.Append(path, other));
+      CHECK(clients_[0].RecoverLease(path, target.lease_id).code == KYTESTORE_CONFLICT);
+      CHECK(stream->Write("stale").code == KYTESTORE_CLOSED);
+      CHECK(stream->Close().code == KYTESTORE_CLOSED);
       stream.reset();
+    } else {
+      bool closed = false;
+      OK(peer.IsFileClosed(path, closed));
+      CHECK(closed);
+      OK(peer.Append(path, other));
     }
-    OK(peer.Append(path, other));
     OK(other.Close());
     std::string data;
     OK(clients_[0].ReadFile(path, data));

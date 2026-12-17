@@ -161,6 +161,35 @@ void Workload::Paths(const std::string& prefix) {
   Phase("CreateOrReplace", n,
         [&](Client& s, size_t i) { Verify(s.CreateOrReplace(paths[i], temporary[i]), "replace existing file"); });
   for (const auto& handle : temporary) Verify(clients_.front()->CloseFile(handle), "close replacement");
+  std::vector<WriterLeaseInfo> leases(n);
+  auto open_exclusive = [&] {
+    for (size_t i = 0; i < n; ++i)
+      Verify(clients_.front()->OpenAppend(paths[i], temporary[i], WriterMode::kExclusive), "open exclusive writer");
+  };
+  auto check_revoked = [&] {
+    for (const auto& handle : temporary)
+      Require(clients_.front()->CloseFile(handle).code == KYTESTORE_CLOSED, "writer fenced");
+  };
+  open_exclusive();
+  Phase("GetWriterLease", n, [&](Client& s, size_t i) {
+    Verify(s.GetWriterLease(paths[i], leases[i]), "writer lease");
+    Require(leases[i].active && leases[i].exclusive, "exclusive lease");
+  });
+  Phase("RecoverLease.conditional", n,
+        [&](Client& s, size_t i) { Verify(s.RecoverLease(paths[i], leases[i].lease_id), "conditional recovery"); });
+  check_revoked();
+  open_exclusive();
+  Phase("RecoverLease.path", n, [&](Client& s, size_t i) {
+    bool recovered = false;
+    Verify(s.RecoverLease(paths[i], recovered), "path recovery");
+    Require(recovered, "writer recovered");
+  });
+  check_revoked();
+  Phase("IsFileClosed", n, [&](Client& s, size_t i) {
+    bool closed = false;
+    Verify(s.IsFileClosed(paths[i], closed), "check lease");
+    Require(closed, "no writable lease");
+  });
   Phase("OpenAppend", n, [&](Client& s, size_t i) { Verify(s.OpenAppend(paths[i], temporary[i]), "open for append"); });
   for (const auto& handle : temporary) {
     Verify(clients_.front()->Write(handle, value_), "restore data");

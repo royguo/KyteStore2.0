@@ -306,9 +306,22 @@ static void CompetingWriters(Client& a, Client& b) {
   OK(b.OpenAppend(alias, holder, WriterMode::kExclusive));
   OK(a.Rename(alias, moved));
   CHECK(a.PWrite(moved, 0, "bad").code == KYTESTORE_BUSY);
+  WriterLeaseInfo observed, alias_lease;
+  OK(a.GetWriterLease(local, observed));
+  OK(b.GetWriterLease(moved, alias_lease));
+  CHECK(observed.lease_id == alias_lease.lease_id);
   OK(a.Unlink(local));
-  OK(b.Write(holder, "!"));
-  OK(b.CloseFile(holder));
+  // Both clients can retry the same decision across a cross-shard link.
+  auto remote = std::async(std::launch::async, [&] { return a.RecoverLease(moved, observed.lease_id); });
+  OK(b.RecoverLease(moved, observed.lease_id));
+  OK(remote.get());
+  CHECK(b.RenewFile(holder).code == KYTESTORE_CLOSED);
+  CHECK(b.Write(holder, "bad").code == KYTESTORE_CLOSED);
+  OK(a.OpenAppend(moved, other, WriterMode::kExclusive));
+  CHECK(b.RecoverLease(moved, observed.lease_id).code == KYTESTORE_CONFLICT);
+  CHECK(b.CloseFile(holder).code == KYTESTORE_CLOSED);
+  OK(a.Write(other, "!"));
+  OK(a.CloseFile(other));
   std::string data;
   OK(b.PRead(reader, 0, 6, data));
   CHECK(data == "start!");
