@@ -212,6 +212,10 @@ class ConfigTest {
         {"0", "--backend=file"},
         {"0", "--meta-dir="},
         {"0", "--spdk-memory-mib=4294967296"},
+        {"0", "--read-merge-max-bytes=8193"},
+        {"0", "--read-merge-max-bytes=1052672"},
+        {"0", "--read-merge-max-hole-percent=51"},
+        {"0", "--read-merge-io-cost-pages=257"},
         {"0", "--batch-pages=257"},
         {"0", "--disk-data-dir="},
         {"0", "--disk-meta-dir="},
@@ -288,6 +292,15 @@ class ConfigTest {
     assert(Parse({"0", "--recovery-io-timeout-us=1000"}, c).ok());
     assert(!Parse({"0", "--recovery-io-timeout-us=0"}, c).ok());
     assert(!Parse({"0", "--recovery-io-timeout-us=60000001"}, c).ok());
+    assert(c.rpc.read_merge.max_bytes == 256 * 1024 && c.rpc.read_merge.max_hole_percent == 20 &&
+           c.rpc.read_merge.io_cost_pages == 2);
+    assert(Parse({"0", "--read-merge-max-bytes=524288", "--read-merge-max-hole-percent=10",
+                  "--read-merge-io-cost-pages=3", "--batch-pages=128"},
+                 c)
+               .ok());
+    assert(c.rpc.read_merge.max_bytes == 512 * 1024 && c.rpc.read_merge.max_hole_percent == 10 &&
+           c.rpc.read_merge.io_cost_pages == 3);
+    assert(Parse({"0", "--read-merge-max-bytes=0"}, c).ok() && c.rpc.read_merge.max_bytes == 0);
     assert(!Parse({"0", "--request-dma-mib=0"}, c).ok());
     assert(!Parse({"0", "--request-dma-mib=257"}, c).ok());
     assert(!Parse({"0", "--request-dma-mib=4294967296"}, c).ok());

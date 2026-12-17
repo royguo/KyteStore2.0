@@ -300,6 +300,7 @@ target_link_libraries(kytestore_util PUBLIC kyte_internal_headers)
 set_target_properties(kytestore_util PROPERTIES POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 add_library(kyte_local_chunk STATIC src/client/repair_sources.cc src/chunkserver/chunk_header.cc src/chunkserver/chunk_scrubber.cc src/chunkserver/repair_bandwidth.cc src/chunkserver/chunk_repair.cc src/chunkserver/local_chunk.cc src/chunkserver/local_kv.cc)
+target_sources(kyte_local_chunk PRIVATE src/chunkserver/io/read_merge_planner.cc src/chunkserver/io/batch_reader.cc)
 target_link_libraries(kyte_local_chunk PUBLIC Threads::Threads kytestore_util)
 option(KYTE_ENABLE_PHOTON "Build the Linux Photon TCP client and runtime" OFF)
 option(KYTE_ENABLE_SPDK "Build owner-thread Photon/SPDK Blobstore backends" OFF)

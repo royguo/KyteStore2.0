@@ -107,12 +107,13 @@ struct ChunkBuffer {
     if (read_tail && index + 1 == page_count) return *read_tail;
     return blocks[index / block_pages].data[index % block_pages];
   }
-  std::string_view Payload(size_t index) const noexcept {
+  std::string_view Payload(size_t index) const noexcept { return PayloadSlice(At(index), offset, length, index); }
+  static std::string_view PayloadSlice(const Page& page, uint64_t offset, size_t length, size_t index) noexcept {
     const size_t prefix = offset % kPayloadBytes;
     const size_t start = index == 0 ? prefix : 0;
     const size_t consumed = index == 0 ? 0 : index * kPayloadBytes - prefix;
     const size_t bytes = std::min(kPayloadBytes - start, length - consumed);
-    return {reinterpret_cast<const char*>(At(index).data()) + kHeaderBytes + start, bytes};
+    return {reinterpret_cast<const char*>(page.data()) + kHeaderBytes + start, bytes};
   }
 };
 

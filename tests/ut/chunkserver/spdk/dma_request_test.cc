@@ -140,7 +140,11 @@ class DmaRequestTest {
       items[i] = {i * kPayloadBytes + 3, 1, &destinations[i], 1, 0};
     }
     const auto copies = server.GetMetricsSnapshot().io[1].counters[size_t(IoCounter::StagingCopyBytes)];
+    const auto initial = fs.stats();
+    const auto saved = server.GetMetricsSnapshot().multi_read_saved_ios;
     Check(client.MultiReadChunk(1, ObservedUid(client, 1), items));
+    assert(fs.stats().submissions == initial.submissions + 1 && fs.stats().pages == initial.pages + 64);
+    assert(server.GetMetricsSnapshot().multi_read_saved_ios == saved + 63);
     for (size_t i = 0; i < items.size(); ++i) assert(!items[i].status && chars[i] == data[items[i].offset]);
     assert(server.GetMetricsSnapshot().io[1].counters[size_t(IoCounter::StagingCopyBytes)] == copies);
     assert(fs.GetIoResources().request_dma_bytes == before);
@@ -148,15 +152,17 @@ class DmaRequestTest {
     second.Reset();
     Check(client.Read(1, 0, data.size(), out));
     assert(out == data);
-    // A run spanning more than one fixed block keeps the ordinary DMA path. Its neighbors borrow
-    // different parts of the same block, including a read that straddles a page boundary.
+    // One logical range crosses the physical command boundary. Both DMA blocks remain pinned
+    // through send, including the final range that straddles two physical pages.
     const auto start = 67 * kPayloadBytes - 1;
     std::string large(65 * kPayloadBytes, '?');
     char last[2]{};
     iovec spans[] = {{chars.data(), 1}, {large.data(), large.size()}, {last, 2}};
     kytestore_chunk_read_range_t mixed[] = {
         {0, 1, spans, 1, 0}, {kPayloadBytes, large.size(), spans + 1, 1, 0}, {start, 2, spans + 2, 1, 0}};
+    const auto before_mixed = fs.stats();
     Check(client.MultiReadChunk(1, ObservedUid(client, 1), mixed));
+    assert(fs.stats().submissions == before_mixed.submissions + 2 && fs.stats().pages == before_mixed.pages + 68);
     for (const auto& item : mixed) assert(!item.status);
     assert(chars[0] == data[0] && large == data.substr(kPayloadBytes, large.size()) &&
            std::string_view(last, 2) == data.substr(start, 2));

@@ -72,6 +72,9 @@ enum class ChunkServerConfigLoader::Key {
   DiskDataDir,
   DiskMetaDir,
   Format,
+  ReadMergeMaxBytes,
+  ReadMergeMaxHolePercent,
+  ReadMergeIoCostPages,
   BatchPages,
   IoDepth,
   RequestDmaMemory,
@@ -151,6 +154,9 @@ std::span<const ChunkServerConfigLoader::Option> ChunkServerConfigLoader::Option
                                        {Key::DiskDataDir, "disk-data-dir"},
                                        {Key::DiskMetaDir, "disk-meta-dir"},
                                        {Key::Format, "format-spdk", true},
+                                       {Key::ReadMergeMaxBytes, "read-merge-max-bytes"},
+                                       {Key::ReadMergeMaxHolePercent, "read-merge-max-hole-percent"},
+                                       {Key::ReadMergeIoCostPages, "read-merge-io-cost-pages"},
                                        {Key::BatchPages, "batch-pages"},
                                        {Key::IoDepth, "io-depth"},
                                        {Key::RequestDmaMemory, "request-dma-mib"},
@@ -449,6 +455,15 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
         return {Code::kInvalidArgument, "repair-window-pages out of range"};
       c.repair.window_pages = n;
       break;
+    case Key::ReadMergeMaxBytes:
+      c.rpc.read_merge.max_bytes = n;
+      break;
+    case Key::ReadMergeMaxHolePercent:
+      c.rpc.read_merge.max_hole_percent = n;
+      break;
+    case Key::ReadMergeIoCostPages:
+      c.rpc.read_merge.io_cost_pages = n;
+      break;
     case Key::BatchPages:
       c.spdk.batch_pages = n;
       break;
@@ -675,6 +690,11 @@ Result ChunkServerConfigLoader::ValidateOnline(const ChunkServerConfig& c) {
             "invalid repair window, scrub batch, scrub interval (0 or >=1ms), or retry interval (>=1s)"};
   if (!c.recovery_io_timeout_us || c.recovery_io_timeout_us > RuntimeDefaults::kMaxTimeoutUs)
     return {Code::kInvalidArgument, "invalid recovery IO timeout"};
+  const auto& merge = c.rpc.read_merge;
+  if (merge.max_bytes % kPageBytes || merge.max_bytes > ChunkStoreOptions::kMaxIoBatchPages * kPageBytes ||
+      merge.max_hole_percent > 50 || merge.io_cost_pages > ChunkStoreOptions::kMaxIoBatchPages)
+    return {Code::kInvalidArgument,
+            "read-merge requires a page-aligned byte limit up to 1 MiB, hole percent <= 50 and IO cost <= 256 pages"};
   if (!c.rpc.request_timeout_us || c.rpc.request_timeout_us > RuntimeDefaults::kMaxTimeoutUs ||
       !c.rpc.rejected_drain_timeout_us || c.rpc.rejected_drain_timeout_us > RuntimeDefaults::kMaxTimeoutUs ||
       c.rpc.metrics_sample_every > PhotonChunkServerOptions::kMaxMetricsSampleEvery)
@@ -940,6 +960,12 @@ std::string ChunkServerConfigLoader::Value(const ChunkServerConfig& c, Key k) {
       return number(c.repair.io_mib_per_second);
     case Key::RepairWindow:
       return number(c.repair.window_pages);
+    case Key::ReadMergeMaxBytes:
+      return number(c.rpc.read_merge.max_bytes);
+    case Key::ReadMergeMaxHolePercent:
+      return number(c.rpc.read_merge.max_hole_percent);
+    case Key::ReadMergeIoCostPages:
+      return number(c.rpc.read_merge.io_cost_pages);
     case Key::BatchPages:
       return number(c.spdk.batch_pages);
     case Key::IoDepth:

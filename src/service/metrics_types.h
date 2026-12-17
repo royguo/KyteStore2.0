@@ -61,6 +61,10 @@ struct RpcMetricsSnapshot {
       "quarantine", "seal",      "freeze"};
   uint64_t multi_read_requests = 0;       // Valid MultiReadChunk frames included in aggregate read traffic.
   uint64_t multi_read_ranges = 0;         // Physical intervals in those frames before storage execution.
+  uint64_t multi_read_saved_ios = 0;      // Backend commands avoided by the plan before retries.
+  uint64_t multi_read_shared_pages = 0;   // Requested pages served from another range in the same frame.
+  uint64_t multi_read_hole_pages = 0;     // Unrequested physical pages included in planned reads.
+  uint64_t multi_read_split_retries = 0;  // Failed merged reads retried on the requested subranges.
   uint64_t multi_read_failed_ranges = 0;  // Intervals returning non-OK storage statuses.
   static constexpr size_t kFreezeOperation = kOperations.size() - 1;
   static constexpr size_t kCodeCount = kytestore::client::kStatusCodeCount;

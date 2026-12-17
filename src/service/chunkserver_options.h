@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "chunkserver/io/read_merge_planner.h"
 #include "client/chunk_profile.h"
 #include "coordinator/membership.h"
 #include "kytestore/c/io_limits.h"
@@ -105,6 +106,7 @@ struct PhotonChunkServerOptions {
   uint64_t metrics_sample_every = kDefaultMetricsSampleEvery;  // 0: timing disabled, 1: all, N: probability 1/N.
   uint64_t request_timeout_us = 5000000;                       // Request deadline in microseconds.
   uint64_t rejected_drain_timeout_us = 250000;                 // Budget in microseconds for draining a rejected frame.
+  ReadMergeOptions read_merge;                                 // Per-request physical IO policy for sparse Chunk reads.
   kyte::AdmissionConfig admission;                             // Per-class rate and in-flight limits.
   uint64_t admission_byte_ceiling = UINT64_MAX;                // Startup ceiling for online changes.
   std::string listen_address = "127.0.0.1";                    // Address to bind for frontend RPCs.
