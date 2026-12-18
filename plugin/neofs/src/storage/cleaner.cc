@@ -313,6 +313,7 @@ Status Journal::Replace(bool startup) {
   // if publication fails. The sequencer stops on that error and recovery opens a new writer.
   if (segment_) segment_->Freeze();
   data.insert(keep.begin(), keep.end());
+  for (auto& [id, grant] : outputs) data.insert(id);
   s = backend_.Publish(*fresh, data);
   if (!s.ok()) return s;
   // Only the confirmed head authorizes reclamation. Future accesses use the pinned page offsets exclusively.

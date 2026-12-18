@@ -1,0 +1,287 @@
+// One independent SDK process. A controller assigns a private directory and
+// a common wall-clock start. Only completed operations enter the histogram.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <bit>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <random>
+#include <thread>
+
+#include "budget.h"
+#include "neofs/sdk.h"
+
+namespace neofs::sdk::bench {
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+static constexpr unsigned block = 4096;
+static constexpr unsigned large = 1 << 20;
+static constexpr unsigned small = 16 << 10;
+static uint64_t Us(Clock::time_point from) {
+  return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - from).count();
+}
+static void Require(bool ok, const char* stage, int code = 0) {
+  if (!ok) {
+    std::fprintf(stderr, "trial failed stage=%s code=%d\n", stage, code);
+    std::exit(1);
+  }
+}
+static void Check(const Status& s, const char* stage) { Require(s.ok(), stage, s.code); }
+struct Sample {
+  uint64_t ops = 0, bytes = 0, total_us = 0, calls = 0, max_us = 0;  // Logical completions, bytes and caller latency.
+  std::array<uint64_t, 512> hist{};  // Lower 16 bins are exact microseconds, then 16 per power of two.
+  void Add(Clock::time_point start, uint64_t n, uint64_t count = 1) {
+    auto us = Us(start);
+    auto shift = std::max<int>(std::bit_width(us), 5) - 5;
+    auto i = std::min<uint64_t>(hist.size() - 1, (us >> shift) + shift * 16);
+    ++hist[i];
+    max_us = std::max(max_us, us);
+    total_us += us;
+    ops += count;
+    bytes += n;
+    ++calls;
+  }
+  void Merge(const Sample& row) {
+    for (size_t i = 0; i < hist.size(); i++) hist[i] += row.hist[i];
+    ops += row.ops;
+    bytes += row.bytes;
+    total_us += row.total_us;
+    calls += row.calls;
+    max_us = std::max(max_us, row.max_us);
+  }
+};
+// Deterministic nonzero data with an address stamp in every block.
+// Repeated writes of one block in a phase have identical bytes.
+static void Fill(std::string& bytes, uint64_t file, uint64_t offset, uint32_t size, uint64_t generation) {
+  bytes.assign(size, static_cast<char>(31 + (file + generation) % 193));
+  for (uint32_t i = 0; i < size; i += block) {
+    uint64_t tag[] = {file, offset + i, generation};
+    std::memcpy(bytes.data() + i, tag, std::min<size_t>(sizeof(tag), size - i));
+  }
+}
+static FileSource Source(uint64_t file, uint64_t size) {
+  return {"part-" + std::to_string(file), size, [file](uint64_t offset, uint32_t n, std::string& bytes) {
+            Fill(bytes, file, offset, n, 0);
+            return Status{};
+          }};
+}
+static int Trial(int argc, char** argv) {
+  Require(argc == 10, "expected CO DIRECTORY PHASE JOBS DEPTH FILE_MIB SECONDS BATCH START_EPOCH_MS");
+  std::string dir = argv[2], phase = argv[3];
+  const auto jobs = std::stoul(argv[4]), depth = std::stoul(argv[5]), mib = std::stoul(argv[6]),
+             seconds = std::stoul(argv[7]), batch = std::stoul(argv[8]);
+  const auto epoch = std::stoll(argv[9]);
+  const bool seed = phase == "seed", ingest = phase == "ingest", rw = phase == "randwrite", rr = phase == "randread";
+  const bool seqr = phase == "seqread", seqw = phase == "seqwrite";
+  Require((seed || ingest || rw || rr || seqr || seqw) && jobs && jobs <= 64 && depth && depth <= 64 &&
+              (rw || rr || depth == 1) && mib && mib <= 16384 && seconds && seconds <= 900 && batch && batch <= 4096 &&
+              dir.starts_with("/trial-") &&
+              dir.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", 1) ==
+                  std::string::npos,
+          "geometry");
+  Options o;
+  ConfigureClient(o);
+  o.coordinator_endpoints = argv[1];
+  o.connections.blob_io_threads = EnvironmentNumber("NEOFS_BENCH_IO_THREADS", 0);
+  o.connections.blob_max_inflight_rpcs = EnvironmentNumber("NEOFS_BENCH_INFLIGHT", 0);
+  o.connections.blob_connections_per_disk = EnvironmentNumber("NEOFS_BENCH_DISK_CONNECTIONS", 0);
+  o.async_read_depth = std::max<uint32_t>(32, jobs * depth);
+  o.async_read_workers = EnvironmentNumber("NEOFS_BENCH_READ_WORKERS", 0);
+  Client sdk;
+  Check(sdk.Open(o), "open");
+  FilesystemInfo fs;
+  Check(sdk.GetFilesystemInfo(fs), "filesystem");
+  Require(fs.shard_count == EnvironmentNumber("NEOFS_BENCH_SHARDS", fs.shard_count), "shard-count");
+  const auto width = rw ? jobs * depth : jobs;
+  Require(rr || width <= sdk.GetClientStats().max_calls, "synchronous admission");
+  uint64_t size = mib * large;
+  std::vector<FileHandle> handles(jobs);
+  if (seed || ingest)
+    Check(sdk.MkdirAll(dir, {.stripe_count = fs.shard_count}), "mkdir");
+  else
+    for (size_t i = 0; i < jobs; i++) {
+      Check(sdk.OpenFile(dir + "/part-" + std::to_string(i), handles[i],
+                         {.access = rw || seqw ? FileAccess::kReadWrite : FileAccess::kReadOnly}),
+            "open-file");
+    }
+  auto read = [&](size_t id, uint64_t off, uint64_t gen) {
+    std::string bytes, expected;
+    Check(sdk.PRead(handles[id], off, block, bytes), "verify-pread");
+    Fill(expected, ingest ? id * batch : id, off, block, gen);
+    Require(expected == bytes, "verify-content");
+  };
+  if (rr || seqr) {
+    // Warm immutable extent mappings. No content is retained by this SDK.
+    for (size_t i = 0; i < jobs; i++)
+      for (uint64_t pos = 0; pos < size; pos += 16 * large) read(i, pos, 0);
+  }
+  std::vector<Sample> metrics(width);
+  std::vector<std::vector<uint64_t>> verify(width);
+  std::atomic<uint64_t> progress = 0;
+  std::vector<std::thread> threads;
+  std::barrier ready(width + 1);
+  Clock::time_point start;
+  for (size_t id = 0; id < width; ++id)
+    threads.emplace_back([&, id] {
+      auto& sample = metrics[id];
+      const size_t file = rw ? id / depth : id;
+      std::mt19937_64 random(7289 + id);
+      std::string bytes, expected;
+      ready.arrive_and_wait();
+      const auto stop = start + std::chrono::seconds(seconds);
+      if (rr) {
+        struct Pending {
+          Clock::time_point tick;          // Includes submission and SDK queue delay.
+          uint64_t offset;                 // Byte address to verify.
+          std::future<ReadResult> result;  // One outstanding read.
+        };
+        std::deque<Pending> queue;
+        while (true) {
+          while (queue.size() < depth && Clock::now() < stop) {
+            auto off = random() % (size / block) * block;
+            queue.push_back({Clock::now(), off, sdk.PReadAsync(handles[file], off, block)});
+          }
+          if (queue.empty()) break;
+          auto& p = queue.front();
+          auto result = p.result.get();
+          Check(result.status, "randread");
+          sample.Add(p.tick, block);
+          Fill(expected, file, p.offset, block, 0);
+          Require(result.data == expected, "random-content");
+          queue.pop_front();
+          ++progress;
+        }
+        return;
+      }
+      for (uint64_t round = 0; seed || Clock::now() < stop; ++round) {
+        if (seed || ingest) {
+          std::vector<FileSource> sources;
+          auto n = seed ? 1 : batch;
+          for (size_t j = 0; j < n; j++)
+            sources.push_back(Source(seed ? id : (round * jobs + id) * batch + j, seed ? size : small));
+          std::vector<BatchResult> out;
+          auto tick = Clock::now();
+          auto s = sdk.IngestFiles(dir, sources, out);
+          Check(s, "ingest");
+          Require(out.size() == sources.size(), "ingest-count");
+          for (const auto& row : out) Check(row.status, "ingest-row");
+          sample.Add(tick, (seed ? size : small) * n, n);
+          progress += n;
+          if (seed) break;
+        } else if (rw) {
+          // Each writer lane uses a disjoint residue class in its job's file.
+          auto off = (random() % (size / block / depth) * depth + id % depth) * block;
+          Fill(bytes, file, off, block, 1);
+          auto tick = Clock::now();
+          Check(sdk.PWrite(handles[file], off, bytes), "randwrite");
+          sample.Add(tick, block);
+          if (verify[id].size() < 128) verify[id].push_back(off);
+          ++progress;
+        } else {
+          auto off = round % mib * large;
+          if (seqr) {
+            auto tick = Clock::now();
+            Check(sdk.PReadStream(handles[file], off, large, bytes), "seqread");
+            sample.Add(tick, large);
+            Fill(expected, file, off, large, 0);
+            Require(bytes == expected, "sequential-content");
+          } else {
+            if (!off && round) {
+              uint64_t at;
+              Check(sdk.Seek(handles[file], 0, SeekWhence::kSet, at), "rewind");
+            }
+            Fill(bytes, file, off, large, 2);
+            size_t n = 0;
+            auto tick = Clock::now();
+            Check(sdk.Write(handles[file], bytes, n), "seqwrite");
+            Require(n == large, "short-write");
+            sample.Add(tick, n);
+          }
+          ++progress;
+        }
+      }
+    });
+  const auto before = sdk.GetClientStats();
+  const auto now_ms = []() -> long {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  };
+  if (epoch) {
+    Require(now_ms() < epoch && epoch - now_ms() < 900000, "missed-start");
+    std::this_thread::sleep_until(std::chrono::system_clock::time_point(std::chrono::milliseconds(epoch)));
+  }
+  auto wall = now_ms();
+  start = Clock::now();
+  ready.arrive_and_wait();
+  std::atomic<bool> finished = false;
+  std::thread observer([&] {
+    auto last = 0ull;
+    while (!finished) {
+      std::this_thread::sleep_for(100ms);
+      auto elapsed = Us(start);
+      if (elapsed < last + 1000000 || finished) continue;
+      last = elapsed;
+      auto x = sdk.GetClientStats();
+      std::fprintf(stderr,
+                   "trial_sample phase=%s epoch_ms=%ld ops=%lu peer=%lu blob_reads=%lu direct_bytes=%lu publish=%lu "
+                   "errors=%lu\n",
+                   phase.c_str(), now_ms(), progress.load(), x.peer_rpcs - before.peer_rpcs,
+                   x.data_blob_reads - before.data_blob_reads, x.direct_write_bytes - before.direct_write_bytes,
+                   x.direct_publishes - before.direct_publishes, x.direct_errors - before.direct_errors);
+    }
+  });
+  for (auto& worker : threads) worker.join();
+  auto elapsed = Us(start);
+  auto after = sdk.GetClientStats();
+  finished = true;
+  observer.join();
+  Sample sum;
+  for (auto& x : metrics) sum.Merge(x);
+  Require(sum.calls && sum.ops == progress, "empty-window");
+  if (rw)
+    for (size_t i = 0; i < width; i++)
+      for (auto off : verify[i]) read(i / depth, off, 1);
+  if (seqw)
+    for (size_t i = 0; i < jobs; i++) read(i, 0, 2);
+  if (!seed && !ingest)
+    for (auto& h : handles) Check(sdk.CloseFile(h), "close-file");
+  if (seed || ingest)
+    for (size_t i = 0; i < jobs; i++) {
+      size_t index = seed ? i : i * batch;
+      Check(sdk.OpenFile(dir + "/part-" + std::to_string(index), handles[i], {.access = FileAccess::kReadOnly}),
+            "check-open");
+      read(i, (seed ? size : small) - block, 0);
+      Check(sdk.CloseFile(handles[i]), "check-close");
+    }
+  std::printf(
+      "{\"phase\":\"%s\",\"start_ms\":%ld,\"elapsed_us\":%lu,\"jobs\":%lu,\"depth\":%lu,\"size_mib\":%lu,\"ops\":%lu,"
+      "\"calls\":%lu,\"bytes\":%lu,\"total_us\":%lu,\"max_us\":%lu",
+      phase.c_str(), wall, elapsed, jobs, depth, mib, sum.ops, sum.calls, sum.bytes, sum.total_us, sum.max_us);
+#define NEOFS_FIELD(name) std::printf(",\"" #name "\":%lu", after.name - before.name)
+  NEOFS_FIELD(peer_rpcs);
+  NEOFS_FIELD(extent_cache_hits);
+  NEOFS_FIELD(extent_cache_misses);
+  NEOFS_FIELD(data_blob_reads);
+  NEOFS_FIELD(data_blob_bytes);
+  NEOFS_FIELD(direct_write_bytes);
+  NEOFS_FIELD(direct_metadata_bytes);
+  NEOFS_FIELD(direct_appends);
+  NEOFS_FIELD(direct_syncs);
+  NEOFS_FIELD(direct_publishes);
+  NEOFS_FIELD(direct_errors);
+  NEOFS_FIELD(direct_append_us);
+  NEOFS_FIELD(direct_sync_us);
+  NEOFS_FIELD(direct_publish_us);
+  NEOFS_FIELD(queue_rejected);
+#undef NEOFS_FIELD
+  std::printf(",\"hist\":[");
+  for (size_t i = 0; i < sum.hist.size(); i++) std::printf("%s%lu", i ? "," : "", sum.hist[i]);
+  std::puts("]}");
+  return 0;
+}
+}  // namespace neofs::sdk::bench
+int main(int argc, char** argv) { return neofs::sdk::bench::Trial(argc, argv); }

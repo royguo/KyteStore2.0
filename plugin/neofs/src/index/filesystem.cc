@@ -472,6 +472,11 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
 Status FileSystem::Apply(const Request& r, Reply& out) {
   if (r.op == Op::Transaction) return Participate(r, out);
   if (intents_.Global() && r.op != Op::Stats) return Error(KYTESTORE_BUSY);
+  if (r.op == Op::Maintain || r.op == Op::AllocateData) {
+    auto now = Now();
+    if (std::erase_if(journal_.outputs, [&](const auto& x) { return x.second.until <= now; }))
+      data_.ReconsiderGarbage();
+  }
   if (r.op == Op::Maintain) return Maintain(r.limit != 0, out);
   if (r.op == Op::ReadRanges) {
     const Request* one = &r;
@@ -479,6 +484,7 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
   }
   auto valid = Validate(r, config_.shard, config_.options.shard_count);
   if (!valid.ok()) return valid;
+  if (r.op >= Op::AllocateData) return DataRequest(r, out);
   if ((Mutates(r.op) || r.op == Op::CheckDirectory) && intents_.Blocks(r)) return Error(KYTESTORE_BUSY);
   if (r.op == Op::SyncTokens) return {};  // The FIFO leader stamps the committed group.
   if (r.op == Op::RenewFile && !r.batch.empty()) return RenewBatch(r, out);

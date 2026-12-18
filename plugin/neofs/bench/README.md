@@ -4,6 +4,40 @@ Use the repository build that produced the installed KyteStore SDK and server pr
 
 The launcher gives each owner `--nm-cpus 4 --nm-memory-mib 1024` and each SDK instance `--sdk-cpus 4 --sdk-memory-mib 128` by default. Override these independently. The owner derives its retained page budget unless `--cache-pages` is supplied. Zero forces cold reads. The separate `--reopen-cache-pages` verification profile defaults to zero. For direct binary runs, set `NEOFS_BENCH_SDK_CPUS` and `NEOFS_BENCH_SDK_MEMORY_MIB` explicitly. These budgets apply to each instance, even when several share one host.
 
+## Direct IO trial
+
+Use a disposable filesystem. The launcher creates files and overwrites them. It never provisions machines or formats a filesystem. Use one unique run ID and an empty output directory for each run. The [15-minute profile](trial.json) budgets one 64-vCPU host for CO, MS, PostgreSQL and a single 12-shard NM, three storage hosts with four CS disks each, and four 160 Gbit/s TCP client hosts. Every CS on one physical host must advertise the same node ID. Check that each three-copy group spans the three storage hosts.
+
+Inspect the resolved plan offline with `python3 bench/trial.py`. Build `neofs_trial` with the plugin test targets or the standalone bench project against the installed SDK. Run the following from the plugin directory to validate the real SDK, NM, CO, MS, PostgreSQL, three CS processes and a disposable set of AIO images. Allow at least 12 GiB of free disk space for the 2 GiB trial.
+
+```bash
+python3 bench/local_trial.py ../../build-release-libcxx-ut build /tmp/neofs-check
+python3 bench/trial_report.py /tmp/neofs-check --workers 1
+```
+
+Use `--parallel` with a fresh destination to exercise the multi-process launcher on two SDKs with smaller files. This checks the common start, per-worker logs, histogram merge and all five measurement windows without waiting 15 minutes.
+
+### Distributed procedure
+
+1. On an existing test cluster use the profile's `format` flags once and the `owner` flags on the NM. Supply the private IP and Coordinator endpoint. Allow the client hosts to contact all CS endpoints. Synchronize clocks before starting. The client refuses a different shard count. Its test directories explicitly use all 12 shards even with only one NM.
+2. Copy the bench scripts, profile and installed client to each client host. Use the same run ID and a distinct client index from 0 through 3. Run `prepare` on every client, then wait for all measured content to be present before scheduling a start. This writes 256 non-sparse 2 GiB files, 512 GiB of user data before replication. Preparation, provisioning and cleanup are outside the measurement interval.
+3. Start `measure` on every client with one UTC epoch in milliseconds 10–180 seconds ahead. The first two windows verify reads from the original files. The next two overwrite those files through open writer handles. The final window creates distinct 16 KiB files. Rerunning reads against the overwritten files will correctly fail the pattern check.
+
+```bash
+args=(--binary "$BIN" --coordinator "$CO" --ip "$IP" --run "$RUN" --client "$INDEX" --report "$REPORT")
+python3 bench/trial.py prepare "${args[@]}"
+# After the controller verifies all four preparations
+python3 bench/trial.py measure "${args[@]}" --start-ms "$START_MS"
+```
+
+Each host runs eight SDK processes. Each process uses eight files for large-file IO. Per host there are 1,024 asynchronous 4 KiB reads or 256 synchronous 4 KiB writers. Each writer selects random blocks in a disjoint residue class of its file. Sequential IO uses 1 MiB calls. Ingest uses two threads per process and 256 files per call. Each 180-second slot budgets 150 seconds for submissions and 30 seconds for draining, verification, closing, reopening and warming the next window. The launcher fails a late start or overrun. Random writes verify a bounded sample per lane. Sequential writes and imports also verify samples. The reader verifies each measured read. Pattern generation and verification consume client CPU, with post-write checks outside the measured window.
+
+### Diagnostics and output
+
+* Use `NEOFS_DIRECT_TRACE_EVERY=1024` on the NM. Client sampling is set by the profile. Join SDK append, sync and publish spans to sampled NM publications using shard, Blob ID and end offset. Samples on different hosts are independent. Set the interval to 1 on a short diagnostic run to capture all stages. The default without the environment variable is off. Never log file data.
+* The launcher saves per-process logs, SDK counters, microsecond histograms and one-second host samples in the phase directory. Capture other nodes with `python3 bench/trial_metrics.py --seconds 900`. Redirect stdout to a JSONL file. Repeat `--pid PID` per service and `--cs-admin PORT` per local CS. On the MS host pass `--ms /path/to/kytestore_metaserver CO_HOST:PORT MS_HOST:PORT`. Configure one-second CS snapshots. Use physical interface and device deltas separately, excluding loopback, partitions and double-counted bond members. Check CPU throttling, RSS, drops, disk busy time and MS request deltas before attributing a limit to the network.
+* Collect the four `client-N` directories under one root. Run `python3 bench/trial_report.py "$ROOT"` to produce a compact HTML table and a JSON summary. Throughput uses verified completions divided by the common elapsed window including final draining. Latencies include SDK queueing and use the time the caller consumes each result. Ingest throughput counts files while its latency describes one batch. The report merges histograms, rejects incomplete or skewed runs and uses each bin's upper bound for percentiles.
+
 ## WEKA reference per dedicated core
 
 Use the following fixed references for NeoFS comparisons. Divide the [published multi-client totals](https://docs.weka.io/performance/testing-weka-system-performance) by the [dedicated cores across eight backends and eight clients](https://docs.weka.io/performance/testing-weka-system-performance/test-environment-details). These are aggregate rates per configured core. The examples use DPDK clients and 4+2 protection. They do not measure a single core in isolation.

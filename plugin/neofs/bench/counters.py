@@ -58,8 +58,12 @@ class Counters:
             self.ports.append(int(re.search(r"admin 127\.0\.0\.1:(\d+)", text)[1]))
 
     def metaserver(self):
+        return self.ms_requests(self.ms, self.env)
+
+    @staticmethod
+    def ms_requests(command, env):
         values = Counter()
-        text = subprocess.check_output(self.ms, env=self.env, text=True, timeout=10)
+        text = subprocess.check_output(command, env=env, text=True, timeout=10)
         for match in re.finditer(r'^kytestore_metaserver_rpc_requests_total\{operation="([^"]+)",outcome="([^"]+)"} (\d+)',
                                  text, flags=re.MULTILINE):
             name, outcome, count = match.groups()

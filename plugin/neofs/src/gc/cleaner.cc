@@ -28,6 +28,7 @@ static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force,
       if (!NumericKey(key.name) || !row.embedded || !usage.Decode(std::get<std::string>(row.data))) return BadRecord();
       const SegmentId id{NumberAt(key.name, 9), key.rank};
       if (!id.high || !id.low) return BadRecord();
+      if (journal.outputs.contains(id) && !force) continue;
       Consider(window, {id, usage.end, usage.live}, active, force, now_ms);
       if (window.Full()) break;
     }
@@ -123,6 +124,7 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
       const auto dead = std::span(window.dead).first(window.count);
       uint64_t bytes = 0;
       for (const auto& row : dead) {
+        journal.outputs.erase(row.id);
         data.Seal(row.id);
         s = batch.Drop(kDataCatalog, row.id.low, row.id.high);
         if (!s.ok()) return s;
@@ -136,6 +138,7 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
     }
     if (!scan.victim.low) return {};
   }
+  journal.outputs.erase(scan.victim);
   data.Seal(scan.victim);
   struct Pending {
     DataLog& data;        // Roll back only bytes appended after sealing the source.

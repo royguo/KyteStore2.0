@@ -45,6 +45,6 @@ class DataReader {
   std::atomic<uint64_t> opens_{0};                                                 // Actual open attempts.
   std::atomic<uint64_t> reads_{0};                                                 // Physical Blob API submissions.
   std::atomic<uint64_t> bytes_{0};    // Successfully assembled file bytes, excluding gaps.
-  std::atomic<uint64_t> retries_{0};  // Whole requests replayed through the owner.
+  std::atomic<uint64_t> retries_{0};  // Requests requiring a fresh extent map.
 };
 }  // namespace neofs::sdk::internal

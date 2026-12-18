@@ -805,13 +805,13 @@ A 4 KiB file fits a merged request and uses one Data Blob record at the default 
 
 For throughput, start with 1,024–4,096 file names per call. For example, 1,024 files of 4 KiB on one owner fit in four full requests. Each additional owner can have a partial final request. Reduce the byte budget if callers compete for memory or other clients need shorter queue waits. A lower file-count limit helps bound work for cold, scattered directory edits. Measure `create_rpcs`, data and metadata Syncs and latency with the [benchmark](bench/README.md).
 
-The [planner](src/sdk/io/batch.h) rejects duplicates before dispatch and sorts each owner's inputs by directory hash and full name. It separates large files before packing small files so a large input cannot fragment a run of small ones. The client builds one outgoing frame directly and removes a failed item before sending. The owner borrows file bytes from the Peer frame until staging copies the live data. It checks each name and stages the directory, inode and data addresses together. Inline files need no Data Blob append. Non-inline files share a packed Data Blob append when the active segment has room. The owner syncs data before publishing metadata. The 4 KiB whole-file limit still applies to `CreateFiles`, the complete-file overload of `PRead` and `WriteFiles`.
+The [planner](src/sdk/io/batch.h) rejects duplicates before dispatch and sorts each owner's inputs by directory hash and full name. It separates large files before packing small files so a large input cannot fragment a run of small ones. The SDK packs a local batch, removes any item whose input read failed and sends external file content directly through the Blob SDK. It checks each name and stages the directory, inode and data addresses together. Inline files need no Data Blob append. Non-inline files share a packed Data Blob append when the active segment has room. The SDK syncs each Data Blob before the NM publishes metadata. The 4 KiB whole-file limit still applies to `CreateFiles`, the complete-file overload of `PRead` and `WriteFiles`.
 
 Files above the smaller of the RPC merge file size limit and the call's byte budget use individual uploads. The SDK gathers up to 16 consecutive 256 KiB callback reads into one frame. The limit is the request budget rounded down to a multiple of 256 KiB, up to 4 MiB. Only the final frame may have a shorter last range. Test segments below 1 MiB use 256 KiB frames. Segments below 4 MiB and owners without the large upload capability otherwise cap frames at 1 MiB. The SDK checks the cached owner again before sending a large frame. If ownership changes to an older server while a frame is being filled, an oversized frame returns `UNSUPPORTED` before dispatch.
 
 A single upload waits for the acknowledgement of each frame before starting the next one. Other files may progress concurrently. Larger frames reduce the number of places where another file can interrupt a continuous write. Use a lower `rpc_buffer_bytes` to bound per-worker memory, reduce time between acknowledgements or allow other writers more frequent turns.
 
-For multi-frame uploads the [owner](src/index/ingest.cc) binds a hidden inode to the parent, name and declared size. Each acknowledged nonfinal prefix extends its lease by 60 seconds. The final edit checks name availability again before publishing the complete file. A competing create can win. The original live SDK can continue after owner recovery if the acknowledged prefix and binding survive. A lost producer cannot resume by name. An expired upload is reclaimed by inode even after name reuse.
+For multi-frame uploads the [owner](src/index/direct.cc) binds a hidden inode to the parent, name and declared size. Each acknowledged nonfinal prefix extends its lease by 60 seconds. The final edit checks name availability again before publishing the complete file. A competing create can win. The original live SDK can continue after owner recovery if the acknowledged prefix and binding survive. A lost producer cannot resume by name. An expired upload is reclaimed by inode even after name reuse.
 
 #### Recovering an interrupted ingest
 
@@ -870,7 +870,7 @@ A [range gather](src/index/ranges.cc) shares the same FIFO and handle checks as 
 
 ### Direct reads from Data Blobs
 
-The SDK checks the inode owner's advertised capabilities on its cached Peer route. Both sides enable direct reads automatically when they support the new frames. A capable owner checks the file handle or resolves the name, clips the read at EOF and looks up the extents. It returns inline data and eligible whole-record cache hits in the reply. For the remaining rows it supplies immutable Blob IDs, offsets, lengths and positions in the result. Clients must be able to reach the ChunkServers. No extra daemon or configuration is required.
+The SDK checks the inode owner's advertised capabilities on its cached Peer route. Both sides enable direct reads automatically when they support the new frames. A capable owner checks the file handle or resolves the name, clips the read at EOF and looks up the extents. It returns inline data in the reply. For external data, even on an NM cache hit, it supplies immutable Blob IDs, offsets, lengths and positions in the result. Clients must be able to reach the ChunkServers. No extra daemon or configuration is required.
 
 ```text
 SDK                    NeoFS metaserver                     ChunkServers
@@ -924,7 +924,7 @@ The SDK checks the locally cached CO owner on every lookup. A changed owner, a f
 
 Published Data Blob addresses are immutable. An overlapping overwrite or truncate can leave the original bytes readable and the read can finish against the mapping selected by the owner. Readers on a different SDK can still observe the previous version until their next successful refresh or local token expiry. Synchronize competing readers and writers explicitly if a workload requires immediate visibility. A Reader token cannot authorize a write. A successful Blob checksum alone says nothing about the current file version. There is no snapshot across separate RPCs or shards.
 
-If GC retires a Blob before open (`NOT_FOUND`) or after open (`CHUNK_DELETED`), or if a range is short, the SDK drains pending reads, discards the entire owner reply and requests bytes from that owner once, with the original handle or name. This also rechecks an expired handle. The SDK and NM use the same 1,500 ms Blob read timeout per attempt. Transport timeouts and unavailability permit two retries at the same immutable address. A persistent integrity or protocol error fails the read. The ordinary [owner reader](src/storage/content.cc) remains available for older peers, internal operations and the one replay. It keeps at most `segments` idle readers in LRU order.
+If GC retires a Blob before open (`NOT_FOUND`) or after open (`CHUNK_DELETED`), or if a range is short, the SDK drains pending reads, discards the entire owner reply and requests fresh locations once with the original handle or name. The SDK reads the new locations directly from CS and returns an error if those locations also retire. This also rechecks an expired handle. The SDK and NM use the same 1,500 ms Blob read timeout per attempt. Transport timeouts and unavailability permit two retries at the same immutable address. A persistent integrity or protocol error fails the read. The ordinary [owner reader](src/storage/content.cc) remains available for older peers, and internal operations. It keeps at most `segments` idle readers in LRU order.
 
 ### Memory accounting
 
@@ -940,32 +940,32 @@ The NM uses Folly F14 for [local parent links](src/index/parents.h), the single-
 
 ### Ordered commits
 
-The FIFO remembers the number of overlapping, consecutive single writes at the last completion, capped at 16. A leader with fewer pending single writes may wait once for that many callers. A reader, explicit batch, ingest frame or maintenance request ends the wait immediately. Arrivals never extend the deadline. No wait is armed at startup or after a solo completion. Set `--commit-wait-us=0` to group only requests already in the queue.
-
-For `Append` and `PWrite`, the [owner](src/index/write_ranges.cc) examines the queued run of full 4 KiB blocks within the existing commit limits. It resolves names, checks leases and assigns append offsets in FIFO order. Each inode gets a [write plan](src/components/write_plan.h) for disjoint ranges. The owner writes these ranges in logical order and prefers the file that can continue the current Data Blob tail. For example, queued writes A0, B0, A1, B1 can land as A0, A1, B0, B1. A subsequent turn can start with B2. Every caller retains its own reply and the owner acknowledges the group only after commit.
-
-This optimization adds no timer or per-file Blob. The owner borrows payloads from the incoming frames until it copies them into the Data Blob buffer. A read, namespace edit, lease operation or partial block ends the group. Repeated positioned writes covering exactly the same aligned range within a commit retain the last payload. Partial overlaps, overlapping appends, inline conversions, redirects and expired handles use individual processing. For aligned replacements the owner reuses the retired extent addresses to identify cached blocks without a second index walk. The new bytes can enter the cache after publication. Cold blocks remain cold. Blob rollover and gaps can still split a logical range.
-
-Already queued `MultiPWrite` calls containing only aligned full blocks can share a publication across files on the same owner. The `--commit-items` and `--commit-bytes` targets apply to the sum of the ranges and their payloads. The owner validates each lease and returns a separate result per request. No new waiting period is introduced. A read ends the write group.
-
-For `IngestFiles`, the owner can commit up to 16 already queued requests together. The [group policy](src/server/group.h) allows two full 256-file create RPCs for one directory to share a commit under the default 512-item and 4 MiB targets. The owner never waits for another ingest RPC to fill a group. Each input retains its own result. For example, if both requests create the same absent name, the second create returns `ALREADY_EXISTS` in FIFO order. A single SDK call can span multiple commits or owners.
+The [SDK writer](src/sdk/io/data_writer.cc) owns a FIFO per active shard. It reuses a Data Blob granted to its Peer identity and the Blob SDK append handle for that Blob. A file handle carries a separate durable writer token. The data lease alone cannot authorize a change to an inode. Path-based positioned writes, appends and non-inline single-file replacements open a temporary writer and close it after the operation. Keep an open handle for repeated IO.
 
 ```text
-SDK               NM owner                        Data Blob                 Meta Blob
- |--- batches ------>|                                 |                         |
- |                   |--- packed Append -------------->|                         |
- |                   |<-- confirmed offset and length -|                         |
- |                   |--- SyncBlobMetaAsync ---------->|                         |
- |                   |    encode index pages or deltas |                         |
- |                   |<-- confirmed end ---------------|                         |
- |                   |--- append metadata and commit, SyncBlobMeta ------------->|
- |                   |<-- confirmed end -----------------------------------------|
- |<-- item results --|                                                           |
+SDK                       NM owner                  MS                    CS
+ |-- OpenFile ------------->|                        |                     |
+ |<-- inode, writer token --|                        |                     |
+ |-- AllocateData --------->|-- create Data Blob --->|                     |
+ |<-- private segment ------|                        |                     |
+ |-- Blob SDK append with reverse pointers ------------------------------->|
+ |<-- replica acknowledgments ---------------------------------------------|
+ |-- SyncBlobMeta ---------------------------------->|                     |
+ |<-- confirmed length ------------------------------|                     |
+ |-- PublishData ---------->|-- StatBlob ----------->|                     |
+ |                          | check grant, offsets, token and old mappings |
+ |                          | stage locations and retire old records       |
+ |                          | commit and sync the Meta Blob                |
+ |<-- committed result -----|                        |                     |
 ```
 
-The [write group](src/storage/write_group.h) tracks up to two pending Data Blob publications per owner. At rollover the owner uses `CloseAsync` to publish the last bytes and release the writer while starting the next segment. For an active tail it checks the published EOF from `SyncBlobMetaAsync`. The [journal](src/storage/journal.cc) waits for all data receipts before appending any recoverable metadata, including a replacement checkpoint. Even when encoding fails, the owner drains outstanding callbacks before releasing the writers. Inline files bypass the Data Blob step.
+An aligned handle write to a warm stream needs one NM publication. Up to 64 queued single-block writes on the same shard can share an append, a sync and a publication. The leader never waits to fill a group. Overwrites of the same block in the same inode start a new group. An append or partial write first requests the EOF and boundary mappings with `InspectData`. The SDK reads any old blocks directly, applies overlapping writes in input order and sends the old addresses with the new locations. The owner checks them again before publication. An inline prefix can require a second plan when a sparse overwrite first moves it out of the inode.
 
-Whole-file overwrites of one inode in the same local write batch retain only the last value. There is no intervening read within that batch. A partial positioned overwrite gathers the old boundary blocks before appending any replacement. A complete block overwrite reads no old file contents. A batch writes at most one payload append per touched Data Blob before committing metadata. An external-data write typically has two publication barriers. A rotation can add a checkpoint and a fenced MS head update. The owner never reports success after a failed barrier. A lost reply can mean `OUTCOME_UNKNOWN`. Reconcile the named operation before retry. An unpublished data suffix may exist until the next successful sweep.
+[Publication](src/index/direct.cc) validates the sender and the exact MS-confirmed prefix of each segment, including mid-batch rollover. The owner checks the token at publication and returns success after the metadata commit and ownership check. A stale grant that failed before commit permits a fresh allocation. A lost commit reply returns `OUTCOME_UNKNOWN`. Reconcile the file before retrying an append. A failed close cannot undo a committed write. Expired or superseded writer tokens cannot publish new data.
+
+`WriteFiles` resolves names in one batch per shard and rechecks the inode bindings and writer exclusion at commit. Only the last value for a repeated destination survives. Local results share one edit. Moved files on other owners require separate edits. `CreateFiles` and `IngestFiles` reserve inode numbers for reverse pointers. A rejected name consumes no live data space. The catalog counts the bytes of rejected records as garbage. Tiny inline content remains part of the metadata protocol. The SDK and NM must both support direct publication.
+
+The [NM write group](src/storage/write_group.h) still handles internal copies, cleaning and older incoming payload frames. The owner protects active SDK streams from normal GC and a head sweep. A release, idle expiry after 60 seconds or a forced collection can end the grant. Reopening the shard invalidates all volatile stream grants. Committed mappings and file tokens recover from the journal.
 
 ### Segment cleaning and recovery
 
@@ -1086,7 +1086,7 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 | A remote name changes parents or gets replaced | `DirectoryParentModel`, `StaleDirectoryVictim` | Compare current parents with a seeded model and cold replay. Reject a stale victim parent during Prepare. |
 | A directory replacement loses a Prepare, Apply or Release reply | `InterruptedDirectoryReplace` | Check abort or replay on both owners, removal of the victim and preservation of descendants and cycle checks. |
 | A directory link has no local parent record | `RecoverParentLinks` | Reject an orphan on recovery while accepting a parent owned by a different shard. |
-| An open reader lost its source chunk during GC | `Relocation`, `FaultsAndValidation`, `neofs_token_cluster` | Drop all stale slices and replay once at the owner. Keep integrity failures visible. |
+| An open reader lost its source chunk during GC | `Relocation`, `FaultsAndValidation`, `neofs_token_cluster` | Drop all stale slices, refresh the mapping once, then read directly. Keep integrity failures visible. |
 | A checkpoint spans several relocation batches | `MultiBatchCheckpoint` | Reopen, validate parent links, check repeated probes and misses, then read every relocated payload. |
 | A direct range timed out during concurrent unaligned reads | `TransientFailures`, `neofs_data_reader_ut` | Retry the same immutable location twice and never treat a checksum failure as relocation. |
 | A paused parent directory owner blocked all HDFS path probes | `test_paused_parent`, `pause` in the mixed workload | Keep checking healthy shards through the open directory while path lookups wait. |

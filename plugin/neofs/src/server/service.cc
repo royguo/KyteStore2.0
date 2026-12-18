@@ -2,8 +2,10 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 
+#include "format/direct.h"
 #include "server/request_group.h"
 
 namespace neofs {
@@ -247,11 +249,12 @@ void Service::Run(Job** jobs, size_t n) noexcept {
     for (size_t i = 0; i < n; i++) jobs[i]->code = Mutates(jobs[i]->request.op) ? KYTESTORE_OUTCOME_UNKNOWN : failure;
   }
 }
-Status Service::Handle(std::string_view bytes, std::string& response, bool coordinator) {
+Status Service::Handle(std::string_view bytes, std::string& response, bool coordinator, uint64_t sender) {
   if (!Healthy()) return Error(KYTESTORE_UNAVAILABLE);
   Job local;
   // Submit drains the queued job before the Peer handler releases its frame.
   if (!DecodePeerRequest(bytes, local.request)) return Error(KYTESTORE_PROTOCOL_ERROR);
+  local.request.sender = sender;
   if (local.request.op == Op::Coordinate) {
     Request edit;
     if (!DecodeRequest(local.request.data, edit)) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -312,7 +315,26 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
   }
   auto valid = Validate(local.request, shard_, count_);
   if (!valid.ok()) return valid;
+  static const auto sample = [] {
+    auto* value = std::getenv("NEOFS_DIRECT_TRACE_EVERY");
+    return value ? std::strtoul(value, nullptr, 10) : 0ul;
+  }();
+  static std::atomic<uint64_t> requests{0};
+  const bool trace =
+      sample && local.request.op == Op::PublishData && !(requests.fetch_add(1, std::memory_order_relaxed) % sample);
+  using Clock = std::chrono::steady_clock;
+  auto start = trace ? Clock::now() : Clock::time_point{};
   auto s = Submit(local);
+  if (trace) {
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+    direct::Transfer t;
+    if (t.Decode(local.request.data) && !t.parts.empty())
+      std::fprintf(stderr,
+                   "NeoFS nm_write stage=publish shard=%u peer=%lu blob=%lu end=%lu rows=%zu metadata_bytes=%zu "
+                   "elapsed_us=%lld status=%d\n",
+                   shard_, sender, t.parts.back().id.low, t.parts.back().end, t.rows.size(), local.request.data.size(),
+                   elapsed, s.ok() ? local.code : s.code);
+  }
   if (!s.ok()) return s;
   response = EncodeReply(local.reply, local.code, local.request.reusable);
   return {};

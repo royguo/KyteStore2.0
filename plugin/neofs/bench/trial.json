@@ -1,0 +1,32 @@
+{
+  "instance_type": "ecs.i5.16xlarge",
+  "vcpu": 64,
+  "memory_mib": 524288,
+  "gbps": 160,
+  "metadata_hosts": 1,
+  "storage_hosts": 3,
+  "disks_per_host": 4,
+  "client_hosts": 4,
+  "shards": 12,
+  "format": ["--shards=12", "--segments=32", "--segment-bytes=4294967296"],
+  "owner": ["--cpus=48", "--memory-mib=393216", "--nm-id=0", "--nm-count=1",
+            "--peer-workers=16", "--peer-max-inbound=4096", "--blob-io-threads=8",
+            "--blob-max-inflight-rpcs=1024", "--blob-connections-per-disk=32",
+            "--commit-wait-us=100", "--gc-ms=1000"],
+  "processes": 8,
+  "file_mib": 2048,
+  "sdk": {
+    "SDK_CPUS": 8, "SDK_MEMORY_MIB": 32768, "READ_WORKERS": 8, "EXTENT_CACHE_MIB": 4096,
+    "IO_THREADS": 4, "INFLIGHT": 512, "DISK_CONNECTIONS": 16
+  },
+  "trace_every": 1024,
+  "slot_seconds": 180,
+  "measure_seconds": 150,
+  "phases": [
+    {"phase": "randread", "jobs": 8, "depth": 16},
+    {"phase": "seqread", "jobs": 8, "depth": 1},
+    {"phase": "randwrite", "jobs": 8, "depth": 4},
+    {"phase": "seqwrite", "jobs": 8, "depth": 1},
+    {"phase": "ingest", "jobs": 2, "depth": 1, "batch": 256}
+  ]
+}

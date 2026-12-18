@@ -4,6 +4,15 @@
 
 namespace neofs::sdk {
 struct ClientStats {
+  uint64_t direct_write_bytes = 0;     // Data records appended by the SDK including reverse headers.
+  uint64_t direct_metadata_bytes = 0;  // Publish descriptor bytes excluding Peer framing.
+  uint64_t direct_appends = 0;         // Confirmed SDK Data Blob appends.
+  uint64_t direct_syncs = 0;           // Verified MS length publications.
+  uint64_t direct_publishes = 0;       // NM acknowledgments, one per publication group.
+  uint64_t direct_errors = 0;          // Groups ending with an error.
+  uint64_t direct_append_us = 0;       // Wall microseconds accumulated across SDK appends.
+  uint64_t direct_sync_us = 0;         // Wall microseconds in SyncBlobMeta.
+  uint64_t direct_publish_us = 0;      // Wall microseconds from publish submission to NM reply.
   uint64_t read_rpcs = 0;        // Peer sends for positioned reads, whole-file batches and StatMany, including retries.
   uint64_t duplicates = 0;       // Repeated names answered from another slot of the same read window.
   uint64_t rejected = 0;         // Calls rejected at local admission before sending any request.
