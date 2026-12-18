@@ -58,7 +58,7 @@ add_library(neofs_sdk STATIC
   src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc src/sdk/io/extent_cache.cc
   src/sdk/rpc/read_rpc.cc src/sdk/rpc/inode_client.cc
   $<TARGET_OBJECTS:neofs_hdfs_adapter>
-  src/format/superblock.cc src/format/catalog.cc src/resources.cc src/protocol.cc src/components/fanout.cc)
+  src/format/superblock.cc src/format/catalog.cc src/resources.cc src/shard_routes.cc src/protocol.cc src/components/fanout.cc)
 target_compile_features(neofs_sdk PUBLIC cxx_std_20)
 target_include_directories(neofs_sdk PRIVATE src PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
@@ -89,7 +89,7 @@ add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/i
   src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)
 target_include_directories(neofs_metadata PUBLIC src)
 target_link_libraries(neofs_metadata PUBLIC neofs_sdk neofs_folly)
-add_executable(neofs_metaserver src/server/main.cc src/server/service.cc src/server/transaction.cc src/storage/blob.cc)
+add_executable(neofs_metaserver src/server/main.cc src/server/shard_manager.cc src/server/service.cc src/server/transaction.cc src/storage/blob.cc src/storage/shard_leases.cc)
 target_link_libraries(neofs_metaserver PRIVATE neofs_metadata Threads::Threads)
 # Retain the selected SDK layout after moving output/ to another host. A custom prefix uses the loader search path.
 foreach(profile release debug)
@@ -212,9 +212,9 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME neofs_format_contract_ut COMMAND neofs_format_contract_ut)
   set_tests_properties(neofs_format_contract_ut PROPERTIES TIMEOUT 30)
-  add_executable(neofs_blob_contract_ut tests/blob_contract.cc src/storage/blob.cc)
+  add_executable(neofs_blob_contract_ut tests/blob_contract.cc src/storage/blob.cc src/storage/shard_leases.cc)
   target_link_libraries(neofs_blob_contract_ut PRIVATE neofs_metadata)
-  foreach(call change_lease create stat list_in_namespace unlink open close close_async handle_release append_with_timeout sync_meta sync_meta_async)
+  foreach(call change_lease batch_renew_leases create stat list_in_namespace unlink open close close_async handle_release append_with_timeout sync_meta sync_meta_async)
     target_link_options(neofs_blob_contract_ut PRIVATE "LINKER:--wrap=kytestore_blob_${call}")
   endforeach()
   add_test(NAME neofs_blob_contract_ut COMMAND neofs_blob_contract_ut)
@@ -239,6 +239,8 @@ if(BUILD_TESTING)
   target_link_libraries(neofs_async_read_ut PRIVATE neofs_sdk)
   add_test(NAME neofs_async_read_ut COMMAND neofs_async_read_ut)
   set_tests_properties(neofs_async_read_ut PROPERTIES TIMEOUT 20)
+  add_executable(neofs_takeover_cluster tests/integration/takeover.cc)
+  target_link_libraries(neofs_takeover_cluster PRIVATE neofs_sdk)
   add_executable(neofs_token_cluster tests/integration/tokens.cc)
   target_link_libraries(neofs_token_cluster PRIVATE neofs_sdk)
   add_executable(neofs_sdk_cluster tests/integration/sdk_cluster.cc tests/integration/filesystem.cc)

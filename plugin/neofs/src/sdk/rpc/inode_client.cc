@@ -42,6 +42,7 @@ class InodeClient::Impl : public ReadTransport {
   FilesystemInfo filesystem;                      // Verified before opening the peer transport.
   std::unique_ptr<kytestore::Sdk> blob;           // Outlives the peer transport.
   kytestore::PeerConnection peer;                 // Read-only membership excludes SDKs from the writer index.
+  ShardRoutes routes{peer};                       // Same placement policy as the NM, including temporary owners.
   mutable DataReader data;                        // Releases cached readers before the Blob SDK.
 
   mutable internal::Dispatcher batches;  // Drains before peer teardown.
@@ -59,8 +60,8 @@ class InodeClient::Impl : public ReadTransport {
       return Error(KYTESTORE_INVALID_ARGUMENT);
     Reply out;
     const bool directory_only = r.op == Op::Rmdir || r.op == Op::FreezeDirectory;
-    return Send(0, Op::Coordinate, false, EncodeRequest({Op::Coordinate, kRoot, "", expected, EncodeRequest(r)}), out,
-                nullptr, nullptr, 0, directory_only);
+    return Send(0, Op::Coordinate, false, EncodeForShard(0, {Op::Coordinate, kRoot, "", expected, EncodeRequest(r)}),
+                out, nullptr, nullptr, 0, directory_only);
   }
   size_t RpcItems(Op op) const {
     if (op == Op::Lookup) return resources.client.max_lookups_per_rpc;
@@ -140,7 +141,7 @@ class InodeClient::Impl : public ReadTransport {
     auto s = Validate(req, shard, options.shard_count);
     if (s.ok()) {
       const bool read = CanLocate(req.op);
-      s = Send(shard, req.op, !req.batch.empty(), read ? std::string{} : EncodeRequest(req), result,
+      s = Send(shard, req.op, !req.batch.empty(), read ? std::string{} : EncodeForShard(shard, req), result,
                read ? &req : nullptr, nullptr, req.limit);
     }
     if (s.ok() && WriterLeaseOp(req.op) && !ValidLeaseReply(shard, options.shard_count, req, result))
@@ -165,9 +166,9 @@ class InodeClient::Impl : public ReadTransport {
   }
   Status Owner(uint16_t shard, uint64_t& owner, const Request& req, bool& locate, bool& reusable, ReadRpc* read) const {
     reusable = locate = false;
-    if (!CanLocate(req.op)) return peer.CachedWriter(shard, owner);
+    if (!CanLocate(req.op)) return routes.Owner(shard, owner);
     kytestore::TopologyMember member{};
-    auto s = peer.CachedWriterMembers(shard, &member, 1);
+    auto s = routes.Member(shard, member);
     if (!s.ok()) return s;
     if (!member.sdk_id) return Error(KYTESTORE_NOT_FOUND);
     locate = member.capabilities & kReadExtentsV1;
@@ -188,7 +189,7 @@ class InodeClient::Impl : public ReadTransport {
         *blob, filesystem, shard, req, result, batches,
         [&](Reply& fresh) {
           tokens->Forget(shard);
-          return Send(shard, req.op, !req.batch.empty(), EncodeRequest(req), fresh);
+          return Send(shard, req.op, !req.batch.empty(), EncodeForShard(shard, req), fresh);
         },
         [&](const Reply& checked) { tokens->Learn(shard, ticket, req, checked, filesystem.segment_bytes); });
     if (!s.ok()) tokens->Forget(shard);
@@ -216,7 +217,7 @@ class InodeClient::Impl : public ReadTransport {
         return {};
       }
     }
-    rpc.wire = EncodeRequest(req, rpc.locate, reusable);
+    rpc.wire = EncodeForShard(rpc.shard, req, rpc.locate, reusable);
     Count(req.op, !req.batch.empty());
     auto status = peer.CallAsync(owner, rpc.wire, rpc);
     if (status.ok()) asynchronous.fetch_add(1, std::memory_order_relaxed);
@@ -247,9 +248,9 @@ class InodeClient::Impl : public ReadTransport {
     auto s = internal::Dispatch(
         [&](uint64_t& owner) {
           if (read) return Owner(shard, owner, *read, locate, reusable, retry);
-          if (op != Op::Ingest || wire.size() <= kLegacyUploadBytes) return peer.CachedWriter(shard, owner);
+          if (op != Op::Ingest || wire.size() <= kLegacyUploadBytes) return routes.Owner(shard, owner);
           kytestore::TopologyMember member{};
-          auto status = peer.CachedWriterMembers(shard, &member, 1);
+          auto status = routes.Member(shard, member);
           return status.ok() ? UploadOwner(member, wire, owner) : status;
         },
         [&](uint64_t owner) {
@@ -258,7 +259,7 @@ class InodeClient::Impl : public ReadTransport {
             if (ticket.hit) return Status{};
           }
           Count(op, batch);
-          if (read) return peer.Call(owner, EncodeRequest(*read, locate, reusable), response);
+          if (read) return peer.Call(owner, EncodeForShard(shard, *read, locate, reusable), response);
           return peer.Call(owner, wire, response);
         },
         [](auto delay) { std::this_thread::sleep_for(delay); }, retry != nullptr);
@@ -330,13 +331,14 @@ class InodeClient::Impl : public ReadTransport {
     auto submit = [&](const auto& sources) {
       return batches.Ingest(
           parent, options.shard_count, sources, out,
-          [&](uint16_t shard, Op op, const std::string& wire, Reply& reply) {
+          [&](uint16_t shard, Op op, std::string& wire, Reply& reply) {
+            AddressRequest(shard, wire);
             return Send(shard, op, op == Op::Create, wire, reply);
           },
           tuning, filesystem.rpc_merge_filesize_upper_limit, stride, reserve_lane,
           [&](uint16_t shard) {
             kytestore::TopologyMember member{};
-            return peer.CachedWriterMembers(shard, &member, 1).ok() && (member.capabilities & kLargeUpload);
+            return routes.Member(shard, member).ok() && (member.capabilities & kLargeUpload);
           });
     };
     if constexpr (std::is_same_v<Input, std::string>) {
@@ -493,13 +495,14 @@ Status InodeClient::Open(const Options& o) {
   if (o.shard_count && o.shard_count != next->filesystem.shard_count)
     return {KYTESTORE_CONFLICT, "SDK shard count differs from the NeoFS superblock"};
   next->options.shard_count = next->filesystem.shard_count;
+  next->routes.SetCount(next->options.shard_count);
   s = next->peer.OpenWithBackgroundRoutes(
       *next->blob, Scope(next->options), r.MakePeerOptions(next->options),
       [](uint64_t, std::string_view, std::string&) { return Error(KYTESTORE_UNSUPPORTED); },
       kytestore::ShardPlacement{{0}});
   if (s.ok()) {
     auto* impl = next.get();
-    next->tokens = std::make_unique<ClientTokens>(next->peer, r.client.extent_cache_capacity_bytes,
+    next->tokens = std::make_unique<ClientTokens>(next->peer, next->routes, r.client.extent_cache_capacity_bytes,
                                                   [impl](size_t count, const auto& work) {
                                                     impl->batches.Parallel(count, [&](size_t i) {
                                                       work(i);
@@ -610,6 +613,12 @@ Status InodeClient::GetDirectoryShards(Inode parent, std::vector<uint16_t>& out)
 Status InodeClient::Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (!options.Valid(impl_->options.shard_count)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (options.stripe_count == DirectoryOptions::kAutomatic) {
+    uint16_t width;
+    auto s = impl_->routes.Width(width);
+    if (!s.ok()) return s;
+    options.stripe_count = width;
+  }
   if (options.stripe_count == DirectoryOptions::kAllShards) return Mkdir(parent, name, out, DirectoryLayout::kStriped);
   if (options.stripe_count == 1) return impl_->Component({Op::Mkdir, parent, name}, &out);
   const auto width = static_cast<uint16_t>(options.stripe_count);

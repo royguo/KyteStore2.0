@@ -391,14 +391,38 @@ void EndCreate(Encoder& e, size_t count_offset, uint16_t files) {
   e.bytes[count_offset] = static_cast<char>(files);
   e.bytes[count_offset + 1] = static_cast<char>(files >> 8);
 }
+// Replace the three-byte NEO magic in the network header only. The high
+// byte remains the version of the payload. This avoids another allocation
+// or payload copy even for a full-sized ingest frame.
+static constexpr uint8_t kShardEnvelopeV1 = 'S';
+void AddressRequest(uint16_t shard, std::string& frame) {
+  frame[0] = static_cast<char>(shard);
+  frame[1] = static_cast<char>(shard >> 8);
+  frame[2] = kShardEnvelopeV1;
+}
+bool RequestShard(std::string_view frame, uint16_t count, uint16_t& shard) {
+  if (frame.size() < 5 || frame[2] != kShardEnvelopeV1) return false;
+  Decoder d(frame);
+  shard = d.U16();
+  return shard < count;
+}
+std::string EncodeForShard(uint16_t shard, const Request& r, bool locate, bool reusable) {
+  auto frame = EncodeRequest(r, locate, reusable);
+  AddressRequest(shard, frame);
+  return frame;
+}
+static uint32_t PeerVersion(uint32_t wire) {
+  return static_cast<uint8_t>(wire >> 16) == kShardEnvelopeV1 ? (wire & 0xff000000) | (kWire & 0xffffff) : wire;
+}
 bool IsParticipantCommand(std::string_view bytes) {
   Decoder d(bytes);
-  return d.U32() == kWire && d.U8() == static_cast<uint8_t>(Op::Transaction);
+  return PeerVersion(d.U32()) == kWire && d.U8() == static_cast<uint8_t>(Op::Transaction);
 }
 static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) {
   if (bytes.size() > kMessageBytes) return false;
   Decoder d(bytes);
   auto wire = d.U32();
+  if (borrow_writes) wire = PeerVersion(wire);
   r.reusable = wire == kRunWire || wire == kHandleRunWire;
   r.handle_ranges = wire == kHandleRangeWire || wire == kHandleExtentWire || wire == kHandleRunWire;
   r.locate = r.reusable || wire == kExtentWire || wire == kHandleExtentWire;

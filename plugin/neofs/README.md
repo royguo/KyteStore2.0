@@ -71,15 +71,15 @@ The arguments select Coordinator, local peer IPv4, namespace, SDK CPU cores and 
 
 ### Filesystem initialization
 
-Use `mkfs` to set immutable geometry. For example, to format an existing, unused namespace 10 with 16 physical shards and a 128 KiB RPC merge file size limit, run
+Use `mkfs` to set immutable geometry. For example, to format an existing, unused namespace 10 with 16 logical shards and a 128 KiB RPC merge file size limit, run
 
 ```sh
 output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000 --namespace=10 --shards=16 --rpc-merge-filesize-upper-limit=131072 --cpus=4 --memory-mib=1024
 ```
 
-Start an owner for each shard ID from 0 to 15. Each process only needs the Coordinator endpoints, namespace, its own `--shard` and a reachable local peer address. Keep process limits, socket settings, caches and queue sizes local to each instance.
+For four NMs use `--nm-count=4` with a different `--nm-id` from 0 through 3 on each NM. NM 0 registers shards 0, 4, 8 and 12. Alternatively set its explicit list with `--shard=0,4,8,12`. Assign every preferred shard exactly once. See the [deployment example](../../docs/guides/plugin-neofs.md#deploy-multiple-nms). Each process needs reachable CO and peer addresses, a namespace and its own CPU and memory limits.
 
-The [formatter](src/format/catalog.cc) writes a three-replica [superblock](src/format/superblock.cc). Its Blob ID identifies the filesystem. It records the namespace, format and segment versions, feature flags, root inode, name hash algorithm, physical owner count, segment capacity, RPC merge file size limit and maximum retained metadata segments per owner. A fenced MS head publishes the object after `SyncBlobMeta` and `Close`. Concurrent calls with identical geometry converge on the same ID. Conflicting calls return `CONFLICT`. Repeating `mkfs` preserves existing data. It refuses to initialize over older NeoFS segments with no superblock.
+The [formatter](src/format/catalog.cc) writes a three-replica [superblock](src/format/superblock.cc). Its Blob ID identifies the filesystem. It records the namespace, format and segment versions, feature flags, root inode, name hash algorithm, logical shard count, segment capacity, RPC merge file size limit and maximum retained metadata segments per owner. A fenced MS head publishes the object after `SyncBlobMeta` and `Close`. Concurrent calls with identical geometry converge on the same ID. Conflicting calls return `CONFLICT`. Repeating `mkfs` preserves existing data. It refuses to initialize over older NeoFS segments with no superblock.
 
 An owner validates the superblock before registering with CO. During startup, the [discovery code](src/format/bootstrap.h) retries only `UNAVAILABLE`, `IO_TIMEOUT` and `BUSY` during SDK initialization and reading the superblock. Both stages share a limit of 13 attempts with 15.15 s of total backoff, plus RPC time. A prolonged outage triggers endpoint discovery with a fresh SDK after six and nine failures. Logs identify the failed operation and status. This retry budget never replays formatting, acquiring a shard or mutating files. The SDK reads it once during `Open`. Leave `Options::shard_count` at zero for discovery. A nonzero value must match. Missing, corrupt or unsupported superblocks prevent startup. Restore access to the original object before retrying. Do not delete the lease or reformat to repair a failure.
 
@@ -87,7 +87,10 @@ An owner validates the superblock before registering with CO. During startup, th
 | --- | --- | --- |
 | `--coordinator` | required | Comma-separated CO seeds |
 | `--namespace` | 1 | Existing namespace, one filesystem per namespace |
-| `--shards`, `--shard` | 1 at format, 0 at startup | Physical owner count and zero-based local owner ID. Startup discovers the count. |
+| `--shards` | 1 at format | Logical shard count. Startup discovers the formatted count. |
+| `--shard` | 0 | Comma-separated preferred logical shard IDs. A single integer still selects one. |
+| `--nm-id`, `--nm-count` | unset | Set both in place of `--shard`. Serve preferred IDs whose remainder modulo the planned NM count equals the zero-based NM ID. |
+| `--takeover` | on | Accept temporary assignments for missing writers. Use `off` to limit this process to its preferred IDs. |
 | `--ip`, `--port` | 127.0.0.1, 0 | Address to bind and advertise, port zero selects an available port. Use reachable addresses on all remote peers. |
 | `--cpus` | required | Restrict this process to at most N logical CPUs in its allowed Linux affinity mask. |
 | `--memory-mib` | required | Lower the process virtual address-space limit in MiB. Minimum 512. |
@@ -115,6 +118,18 @@ An owner validates the superblock before registering with CO. During startup, th
 | `--verify-on-open` | off | Recompute live Data Blob bytes from inode and extent addresses and compare the catalog before publishing recovery. Adds a full scan of those metadata tables. |
 | `--lease-ms` | 15000 | MS lease TTL in milliseconds. Renew every third of the TTL. CO membership has an independent nine-second TTL. |
 
+### Shard ownership and failure recovery
+
+Each [NM](src/server/shard_manager.cc) shares one Peer endpoint, Blob client and CPU budget. Every mounted shard has a separate Service, FIFO, MS lease, append log, cache and GC statistics. The NM divides the page budget across preferred shards and reserves up to one quarter across potential takeovers. A single [heartbeat worker](src/storage/shard_leases.cc) renews up to 256 grants per MS batch and checks each owner, fence and deadline independently.
+
+1. CO reserves all preferred slots of an NM atomically. On a vacancy, the [assignment policy](src/components/shard_assignment.h) first counts each surviving NM's preferred shards. It assigns vacant IDs in ascending order to the eligible NM with the fewest assignments, breaking ties by lowest preferred ID. An opted-out NM still contributes to directory width.
+2. NMs and SDKs use the local CO snapshot. Only the preferred registrations appear in CO. Every peer request carries its logical destination in a versioned header, including token renewals and shard-zero transaction messages. Colocated participants use the same service validation and FIFO without a second network hop. Use matching NM and SDK builds.
+3. CO membership expires after nine seconds by default. An NM waits three seconds after observing a vacancy before attempting a temporary mount. It cannot force a live MS lease open. After acquisition, the NM replays the last published head and checks the route and lease again before accepting calls. A paused NM that loses its grant stops serving. An expired process registration or lost active grant is terminal for that NM.
+4. When a preferred NM returns, the temporary NM removes the shard from admission. Active callbacks retain the previous grant until drained or expired. The preferred NM waits for a new MS fence and reopens the shard. The old fence cannot renew, release or publish the new head.
+
+The two lease periods can overlap. Recovery time also depends on route refresh, process scheduling and replay. During a gap, operations requiring that shard can fail, including cross-shard edits coordinated by shard zero. Reconcile ambiguous writes before retrying. A takeover changes the process serving the shard and leaves directory hashes and Data Blob references intact.
+
+
 ### Resource limits
 
 Start one owner with two logical CPUs and a 1 GiB virtual address-space ceiling.
@@ -125,7 +140,7 @@ output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --cpus=2 --memory
 
 Both the formatter and the running owner require `--cpus` and `--memory-mib`. Each `Client::Open` requires `Options::resources` in cores and **bytes**. The last two required arguments to `examples/list.sh` are cores and MiB. Provide a budget per instance when sharing a host. Missing, zero or undersized budgets fail before network discovery.
 
-Use at least 512 MiB per owner. This floor covers the virtual address space needed for connection and coroutine stacks during publication on the tested Linux build. Size larger deployments for the live index, connections and maximum concurrent I/O.
+Use at least 512 MiB per NM. This floor covers the virtual address space needed for connection and coroutine stacks during publication on the tested Linux build. Size larger deployments for all live indexes, connections and maximum concurrent I/O, including temporary assignments.
 
 The [resource policy](src/resources.cc) uses the smaller of each requested budget and the visible host limits (affinity, address space and cgroup v2). It computes the defaults once at startup. Set individual options to tune the result within the budget and protocol limits. Server logs report the effective values. For the SDK, inspect `GetClientStats().settings`, `parallelism` and `max_calls`. A per-call `IngestOptions` override affects only that call. Filesystem geometry, placement, replication, timeouts and maintenance policy remain independent of host sizing.
 
@@ -408,11 +423,11 @@ The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/sdk/ty
 | `StatMany` | 1–4,096 names for one parent. Repeated names share one result. No snapshot across RPCs. |
 | `StatFS`, `FStatFS` | Query approximate logical and physical Blob usage across the dedicated namespace. `FStatFS` first verifies an open file. |
 | `GetFilesystemInfo` | Cached identity, format version and immutable geometry. No network access. |
-| `GetDirectoryShards` | Compute physical shard IDs in listing order locally after resolving the directory. |
+| `GetDirectoryShards` | Compute logical shard IDs in listing order locally after resolving the directory. |
 | `GetClientStats` | Local total Peer attempts, read and create subsets, duplicate read names, admission rejections and effective queue limits. |
 | `CreateFiles`, `WriteFiles`, `UnlinkMany` | 1–64 inputs for one parent. Results preserve input order. Check both the call status and each per-item status. |
 | `IngestFiles` (local paths or callbacks) | Exclusive creation of 1–4,096 distinct components under one parent. Independent requests may complete out of order. Results follow the input order. |
-| `DirectoryHash`, `ShardFor` | Compute the name hash or locate the physical owner after resolving the parent. |
+| `DirectoryHash`, `ShardFor` | Compute the name hash or locate the logical shard after resolving the parent. |
 | `GetStats` | Live and retained bytes, cache hits, read groups, delta records, Append and Sync groups, cleaning, replay and timing. Counters reset on owner restart or journal reopen. |
 
 For a temporary route cache miss or an explicit Peer rejection before dispatch, the SDK retries against the local route snapshot while background refresh runs. The [dispatch loop](src/sdk/rpc/dispatch.h) permits at most 12 attempts and 1,515 ms of backoff in total, in addition to time spent inside transport calls. A known vacant shard returns `UNAVAILABLE` immediately. An application error, a timeout or an ambiguous send ends the attempt. Check the outcome of a mutation before deciding whether to retry it.
@@ -466,14 +481,14 @@ neofs::sdk::Status CreateTrainingSet(neofs::sdk::Client& sdk, std::vector<uint16
 }
 ```
 
-* The default width of one keeps direct entries on the home shard. This works well for small directories and subtrees that need moves and removal. A new subdirectory starts with its own default unless the caller specifies a width.
+* The default width is the distinct NM count in the current cached CO writer snapshot, even when one NM serves several shards. It excludes SDK readers. Each newly created parent uses its own default. C callers can pass `NEOFS_AUTO_SHARDS`. Explicit width 1 keeps entries on the home shard and permits local directory mtime updates.
 * Enter any width from one through the formatted shard count. Zero and oversized values fail before dispatch. A duplicate name returns `ALREADY_EXISTS` and keeps the original layout. Use `OpenDir` to reuse it. Each directory retains its width until removal. The root and the explicit `DirectoryLayout::kStriped` option use every shard.
-* Each participating shard shares its existing append log across directories. Creating a directory does not reserve a set of private Blobs. Set the width for the expected peak live bytes, headroom for cleaning and concurrent workload. Index pages split locally as they grow. The set of owners stays fixed. There is no automatic migration.
-* Start one `neofs_metaserver` process per physical shard. Run the processes on separate hosts or colocate them as needed. An unserved shard remains unavailable. To use every owner for one hot directory, select full width. Uniform name hashing only balances the number of distinct names in expectation. A large file or repeatedly accessed key still has one owner. Several narrow directories can overlap.
+* Each participating shard shares its existing append log across directories. Creating a directory does not reserve a set of private Blobs. Set the width for the expected peak live bytes, headroom for cleaning and concurrent workload. Index pages split locally as they grow. The directory keeps its logical shard IDs across NM failures and restarts.
+* Prefer interleaved placement and a shard count divisible by the planned NM count. Any consecutive run of N shards then reaches all N preferred processes. Uneven assignments or takeovers can place multiple stripes on one NM. Full listings and directory removal contact all participating shards. A single hot name, a large file and names repeatedly hashed into the same stripe can still skew work.
 
-The low 16 bits of a non-root inode identify its home shard. The next 47 bits hold a monotonic local sequence. The high bit marks a striped directory. [Placement](src/index/placement.h) encodes the immutable width in the sequence of a striped inode. With S ≥ 2 owners, width is `2 + (sequence - 1) % (S - 1)`. Allocation can skip up to S − 2 sequence numbers per striped directory. Files and local directories still use the next sequence. The format fixes S for the lifetime of this filesystem.
+The low 16 bits of a non-root inode identify its home shard. The next 47 bits hold a monotonic local sequence. The high bit marks a striped directory. [Placement](src/index/placement.h) encodes the immutable width in the sequence of a striped inode. With S ≥ 2 logical shards, width is `2 + (sequence - 1) % (S - 1)`. Allocation can skip up to S − 2 sequence numbers per striped directory. Files and local directories still use the next sequence. The format fixes S for the lifetime of this filesystem.
 
-A partial width selects a [contiguous run of shard IDs](src/components/shard_range.h) starting at a hash of the inode and wrapping at S. Full width starts at shard zero. The direct owner for a component is `owners[DirectoryHash(name) % owners.size()]`. The SDK computes the same order for point operations, batch grouping, and enumeration. With an open directory handle, `GetDirectoryShards` and `ShardFor` compute placement locally without checking existence. A path argument first resolves the directory through its owners.
+A partial width selects a [contiguous run of shard IDs](src/components/shard_range.h) starting at a hash of the inode and wrapping at S. Full width starts at shard zero. The logical shard for a component is `shards[DirectoryHash(name) % shards.size()]`. The SDK computes the same order for point operations, batch grouping, and enumeration. With an open directory handle, `GetDirectoryShards` and `ShardFor` compute placement locally without checking existence. A path argument first resolves the directory through its owners.
 
 A participating owner checks the home shard on a miss in its [positive directory cache](src/index/parents.h). The home can be outside the stripe set. Recovery seeds this separate 1 MiB cache from live remote ranges. Eviction requires a new home confirmation. Deletion revokes positive entries, queued admissions and outstanding confirmations for the affected inode. A late positive reply cannot reinsert a removed directory.
 
@@ -971,7 +986,7 @@ The optional [startup audit](src/gc/audit.cc) derives referenced bytes and the f
 
 The [policy](src/gc/policy.h) selects Meta and Data victims, orders the copy window and decides when to publish. It receives the current inventory, budgets and time as inputs. The shard FIFO owns the [scan position](src/gc/cleaner.h) and one read buffer. Recovery may discard both. A durable catalog removal remains safe across a restart because only a confirmed head permits the [sweep](src/gc/sweep.h). A failed sweep leaves unreachable names for a later publication.
 
-Use `GetStats(shard, stats)` for a local sample. Each NeoFS MetaServer emits a `NeoFS gc` line at startup and once per minute. The sample uses its own FIFO and performs no Namespace scan. Use `StatFS` on demand to compare with all published Blob names in the dedicated namespace. The two calls have independent sampling times.
+Use `GetStats(shard, stats)` for a local sample. Each NeoFS MetaServer emits a `NeoFS gc` line for each mounted shard at startup and once per minute. The sample uses its own FIFO and performs no Namespace scan. Use `StatFS` on demand to compare with all published Blob names in the dedicated namespace. The two calls have independent sampling times.
 
 | SDK metric | Interpretation |
 | --- | --- |
@@ -1097,7 +1112,7 @@ This separate [workload](tests/chaos/stream_chaos.py) kills a producer after 2 M
 
 Run [test-chaos.sh](test-chaos.sh) from a checkout with the test tree and plugin already built. The default workload runs for 20 minutes plus startup and cold verification. Allow at least 8 GiB for the four disk images plus database and log space. The script uses a private PostgreSQL instance, one CO, one MS, four CS processes, two NeoFS owners and two SDK clients in a separate workload process. The workload creates a nested directory with a fixed width of two and checks its identity after both owners restart. Each owner and the workload process has a two-CPU and 1 GiB address-space limit. The plugin uses three replicas. The test creates its own cluster and destroys it on exit.
 
-The seeded schedule rotates through the following failures. Each injection requires fresh progress on both shards after recovery. During an owner outage, two samples after lease expiry must show no successful reads or writes on the offline shard before replacement. A failure aborts the run. The JSON Lines report must use a new path and finish with a `passed` event.
+The seeded schedule uses `--takeover=off` to measure availability with no replacement and rotates through the following failures. The [six-shard integration test](tests/integration/takeover.py) exercises automatic takeover, stale fences and handback with live SDKs. Run it separately by appending `--takeover-only` to the cluster test command. Each injection requires fresh progress on both shards after recovery. During an owner outage, two samples after lease expiry must show no successful reads or writes on the offline shard before replacement. A failure aborts the run. The JSON Lines report must use a new path and finish with a `passed` event.
 
 | Action | Required evidence |
 | --- | --- |

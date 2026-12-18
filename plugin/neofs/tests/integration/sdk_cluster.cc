@@ -407,7 +407,7 @@ static void PublishedDirectory(Client& a, Client& b) {
   DirectoryHandle root, stage, output;
   OK(a.OpenDir("/", root));
   const auto temporary = "/" + Placed(a, root, "staging-", 1);
-  OK(a.Mkdir(temporary));
+  OK(a.MkdirAll(temporary, {.stripe_count = 1}));
   OK(a.MkdirAll("/published", {.stripe_count = DirectoryOptions::kAllShards}));
   OK(a.OpenDir(temporary, stage));
   OK(a.OpenDir("/published", output));

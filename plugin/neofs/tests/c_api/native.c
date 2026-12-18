@@ -194,7 +194,7 @@ static void exercise(const char* endpoint) {
   CHECK(neofs_stat(c, "bad", &row) == KYTESTORE_NOT_FOUND);
   OK(neofs_mkdir_all(c, "/c-striped-parent/d", NEOFS_ALL_SHARDS));
   OK(neofs_stat(c, "/c-striped-parent", &row));
-  CHECK(!row.striped);
+  CHECK(row.striped);
   OK(neofs_stat(c, "/c-striped-parent/d", &row));
   CHECK(row.striped && row.modification_time_ms == NEOFS_TIME_UNAVAILABLE);
   neofs_client_free(c);

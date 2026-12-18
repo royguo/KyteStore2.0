@@ -1,6 +1,7 @@
 // Link-time C ABI stubs drive the real BlobBackend without opening a cluster.
 #include <cstring>
 #include <deque>
+#include <future>
 #include <thread>
 
 #include "check.h"
@@ -170,13 +171,14 @@ extern "C" Result __wrap_kytestore_blob_sync_meta(kytestore_blob_handle_t*, uint
 
 static void DataPublication() {
   kytestore::Sdk sdk;
+  ShardLeases leases(sdk, 1, 15000);
   for (bool has_suffix : {false, true}) {
     calls = {};
     calls.acquire = calls.release = {{}};
     calls.append = {{KYTESTORE_UNAVAILABLE, 0}, {}};
     calls.defer = true;
     {
-      BlobBackend backend(sdk, {});
+      BlobBackend backend(sdk, leases, {});
       OK(backend.Acquire(7));
       std::unique_ptr<Segment> segment;
       OK(backend.CreateData(segment));
@@ -204,6 +206,7 @@ static void DataPublication() {
 
 static void FailedDataPublication() {
   kytestore::Sdk sdk;
+  ShardLeases leases(sdk, 1, 15000);
   enum class Fault { Admission, Unconfirmed, Offset, Rejected, Lost, End };
   for (bool terminal : {false, true}) {
     for (auto fault : {Fault::Admission, Fault::Unconfirmed, Fault::Offset, Fault::Rejected, Fault::Lost, Fault::End}) {
@@ -218,7 +221,7 @@ static void FailedDataPublication() {
       if (fault == Fault::Lost) calls.publication = kAmbiguous;
       calls.wrong_offset = fault == Fault::Offset;
       calls.wrong_end = fault == Fault::End;
-      BlobBackend backend(sdk, {});
+      BlobBackend backend(sdk, leases, {});
       OK(backend.Acquire(7));
       std::unique_ptr<Segment> segment;
       OK(backend.CreateData(segment));
@@ -242,12 +245,53 @@ static void FailedDataPublication() {
   }
 }
 
+// Hold a real batch in flight while retiring one grant. Neither a success
+// for the old incarnation nor a mismatch in another row may revive it.
+static std::promise<void> sent, deliver;
+static std::atomic<unsigned> batches{0};
+extern "C" Result __wrap_kytestore_blob_batch_renew_leases(kytestore_blob_client_t*, uint16_t ns,
+                                                           const kytestore_lease_renewal_t* rows, size_t count,
+                                                           uint32_t ttl_ms, uint32_t timeout,
+                                                           kytestore_lease_renewal_result_t* results) {
+  CHECK(ns == 1 && ttl_ms == 3000 && timeout && timeout <= 1000 && count > 0 && count <= 256);
+  const auto call = ++batches;
+  if (call == 1) {
+    CHECK(count == 256);
+    sent.set_value();
+    deliver.get_future().wait();
+  }
+  for (size_t i = 0; i < count; ++i) {
+    results[i] = {};
+    results[i].state.owner = rows[i].owner;
+    results[i].state.fence = rows[i].fence;
+    if (rows[i].fence == 12) results[i].code = KYTESTORE_CONFLICT;
+    if (rows[i].fence == 13) ++results[i].state.fence;
+    if (rows[i].fence == 14) ++results[i].state.owner;
+  }
+  return {};
+}
+static void MultiShardRenewal() {
+  kytestore::Sdk sdk;
+  ShardLeases leases(sdk, 1, 3000);
+  const auto limit = ShardLeases::Now() + 3000;
+  std::vector<ShardLeases::Token> active;
+  for (unsigned i = 0; i < 257; ++i) active.push_back(leases.Watch(i, std::to_string(i), {7, i + 11, 0, {}}, limit));
+  CHECK(sent.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+  active.front()->expires = 0;
+  auto replacement = leases.Watch(0, "0", {8, 999, 0, {}}, limit);
+  deliver.set_value();
+  while (active.back()->expires.load() == limit && ShardLeases::Now() < limit) std::this_thread::yield();
+  CHECK(batches >= 2 && active.back()->expires > limit);
+  for (unsigned i = 0; i < 4; ++i) CHECK(!active[i]->Live());
+  CHECK(active[4]->Live() && replacement->Live() && replacement->state.fence == 999);
+}
 static void LeaseAcquisition() {
   kytestore::Sdk sdk;
+  ShardLeases leases(sdk, 1, 15000);
   for (auto reject : {Result{KYTESTORE_BUSY, 0}, Result{KYTESTORE_CONFLICT, 0}, kAmbiguous}) {
     calls = {};
     calls.acquire = {reject};
-    BlobBackend backend(sdk, {});
+    BlobBackend backend(sdk, leases, {});
     auto s = backend.Acquire(7);
     CHECK(s.code == reject.code && s.cause_code == reject.cause_code && !backend.Live());
     CHECK(calls.acquire.empty());
@@ -257,7 +301,7 @@ static void LeaseAcquisition() {
   calls.acquire = {kAborted, kAborted, {}};
   calls.release = {kAborted, {}};
   {
-    BlobBackend backend(sdk, {});
+    BlobBackend backend(sdk, leases, {});
     OK(backend.Acquire(7));
     CHECK(calls.acquire.empty() && backend.Live());
   }
@@ -266,12 +310,13 @@ static void LeaseAcquisition() {
 
 static void PublishedHead() {
   kytestore::Sdk sdk;
+  ShardLeases leases(sdk, 1, 15000);
   calls = {};
   calls.acquire = {{}};
   calls.release = {{}};
   calls.stats = {{KYTESTORE_UNAVAILABLE, 0}, {}, {}, {}, {}};
   Config config;
-  BlobBackend backend(sdk, config);
+  BlobBackend backend(sdk, leases, config);
   OK(backend.Acquire(7));
   std::unique_ptr<Segment> prior;
   CHECK(backend.Previous(prior).code == KYTESTORE_UNAVAILABLE && !prior);
@@ -294,11 +339,12 @@ static void PublishedHead() {
 // failures must keep the head authoritative and the stale name retryable.
 static void SweepRetry() {
   kytestore::Sdk sdk;
+  ShardLeases leases(sdk, 1, 15000);
   calls = {};
   calls.acquire = {{}};
   calls.release = {{}};
   calls.head_status = {};
-  BlobBackend backend(sdk, {});
+  BlobBackend backend(sdk, leases, {});
   OK(backend.Acquire(7));
   std::unique_ptr<Segment> head;
   OK(backend.Create(head));
@@ -312,6 +358,7 @@ static void SweepRetry() {
 
 static void FailedWriter() {
   kytestore::Sdk sdk;
+  ShardLeases leases(sdk, 1, 15000);
   for (auto error :
        {kAmbiguous, Result{KYTESTORE_CLOSED, 0}, Result{KYTESTORE_CONFLICT, 0}, Result{KYTESTORE_UNAVAILABLE, 0}}) {
     calls = {};
@@ -319,7 +366,7 @@ static void FailedWriter() {
     calls.release = {{}};
     calls.append = {{KYTESTORE_UNAVAILABLE, 0}, {}, error};
     {
-      BlobBackend backend(sdk, {});
+      BlobBackend backend(sdk, leases, {});
       OK(backend.Acquire(7));
       std::unique_ptr<Segment> segment;
       OK(backend.Create(segment));
@@ -336,6 +383,7 @@ static void FailedWriter() {
 
 static void BadReceipts() {
   kytestore::Sdk sdk;
+  ShardLeases leases(sdk, 1, 15000);
   for (unsigned fault = 0; fault < 4; ++fault) {
     calls = {};
     calls.acquire = {{}};
@@ -343,7 +391,7 @@ static void BadReceipts() {
     calls.append = {fault == 0 ? kAmbiguous : Result{}};
     calls.wrong_offset = fault == 1;
     calls.wrong_end = fault == 2;
-    BlobBackend backend(sdk, {});
+    BlobBackend backend(sdk, leases, {});
     OK(backend.Acquire(7));
     std::unique_ptr<Segment> segment;
     OK(backend.Create(segment));
@@ -367,6 +415,7 @@ static void BadReceipts() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::MultiShardRenewal();
   neofs::test::LeaseAcquisition();
   neofs::test::PublishedHead();
   neofs::test::SweepRetry();

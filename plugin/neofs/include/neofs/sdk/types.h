@@ -35,8 +35,8 @@ struct FilesystemInfo {
   uint64_t filesystem_id = 0;  // Low half, unique within the cluster.
   uint16_t version = 0;        // On-disk format version.
   uint16_t namespace_id = 0;   // Business namespace holding this filesystem.
-  uint16_t shard_count = 0;    // Physical metadata owners, numbered from zero.
-  uint32_t segments = 0;       // Maximum live segments per owner, excluding temporary GC output.
+  uint16_t shard_count = 0;    // Logical metadata shards, independent of the live NM count.
+  uint32_t segments = 0;       // Maximum live segments per shard, excluding temporary GC output.
   uint64_t segment_bytes = 0;  // Maximum bytes per segment including framing.
   uint32_t rpc_merge_filesize_upper_limit =
       kDefaultRpcMergeFileSizeUpperLimit;  // Largest file in bytes eligible for RPC merging, set at mkfs.

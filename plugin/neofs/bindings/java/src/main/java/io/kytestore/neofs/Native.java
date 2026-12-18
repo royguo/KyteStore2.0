@@ -47,6 +47,7 @@ final class Native {
     static native boolean capability(long client, byte[] path, byte[] name) throws IOException;
     static native boolean exists(long client, byte[] path) throws IOException;
     static native void mkdirs(long client, byte[] path) throws IOException;
+    static native void mkdirsWithStripes(long client, byte[] path, int stripes) throws IOException;
     static native boolean delete(long client, byte[] path, boolean recursive) throws IOException;
     static native boolean rename(long client, byte[] source, byte[] destination) throws IOException;
     static native void renameExact(long client, byte[] source, byte[] destination, boolean replace) throws IOException;

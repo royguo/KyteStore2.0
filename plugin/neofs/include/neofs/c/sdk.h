@@ -74,7 +74,8 @@ neofs_status_t neofs_remove(neofs_client_t* c, const char* path);
 
 // Accept an existing directory. Never create missing parents.
 neofs_status_t neofs_ensure_directory(neofs_client_t* c, const char* path);
-// A stripe count of 1 selects a local directory. NEOFS_ALL_SHARDS selects every shard.
+// NEOFS_AUTO_SHARDS uses the live NM count at creation. 1 selects a local directory. NEOFS_ALL_SHARDS selects every
+// shard.
 neofs_status_t neofs_mkdir(neofs_client_t* c, const char* path, uint32_t stripes, neofs_file_info_t* out);
 neofs_status_t neofs_rmdir(neofs_client_t* c, const char* path);
 neofs_status_t neofs_unlink(neofs_client_t* c, const char* path);

@@ -84,6 +84,10 @@ public final class Contract {
     private static void directory(NeoFileSystem fs, NeoFileSystem reader, Configuration conf) throws Exception {
         Path root = new Path(BASE, "events");
         assert fs.mkdirs(root) && fs.mkdirs(root);
+        Path local = new Path(root, "explicit");
+        expect(IllegalArgumentException.class, () -> fs.mkdirs(local, 0));
+        assert fs.mkdirs(local, 1);
+        assert reader.mkdirs(local, 2) && fs.delete(local, false);
         fs.setWorkingDirectory(root);
         Path special = new Path("城市=北京%2F北 #🚀");
         assert fs.createNewFile(special) && !reader.createNewFile(fs.makeQualified(special));

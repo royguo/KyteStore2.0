@@ -4,6 +4,7 @@
 using namespace neofs::sdk;
 using namespace neofs::c_api;
 
+static_assert(NEOFS_AUTO_SHARDS == DirectoryOptions::kAutomatic);
 static_assert(NEOFS_ALL_SHARDS == DirectoryOptions::kAllShards);
 
 extern "C" {

@@ -196,6 +196,11 @@ void EndCreate(Encoder&, size_t count_offset, uint16_t files);
 bool DecodeRequest(std::string_view bytes, Request& req);
 // Borrowed write inputs require bytes to outlive the request and its entire queue residence.
 bool DecodePeerRequest(std::string_view bytes, Request& req);
+// Peer envelope v1 stores the destination in the fixed header. Journal
+// records and nested transaction commands keep their unaddressed encoding.
+void AddressRequest(uint16_t shard, std::string& frame);
+bool RequestShard(std::string_view frame, uint16_t count, uint16_t& shard);
+std::string EncodeForShard(uint16_t shard, const Request& r, bool locate = false, bool reusable = false);
 bool IsParticipantCommand(std::string_view bytes);
 std::string EncodeReply(const Reply& reply, kytestore_status_t status, bool reusable = false);
 Status DecodeReply(std::string_view bytes, Reply& reply, size_t max_items = kMaxBatch, bool ranges = false,

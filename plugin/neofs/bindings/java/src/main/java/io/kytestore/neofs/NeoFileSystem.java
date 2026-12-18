@@ -257,6 +257,13 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
         return true;
     }
 
+    /** Create the last directory with a fixed width. Missing parents use the current NM count. */
+    public boolean mkdirs(Path path, int stripeCount) throws IOException {
+        if (stripeCount < 1 || stripeCount > 65535) throw new IllegalArgumentException("invalid directory width");
+        client.use(h -> { Native.mkdirsWithStripes(h, path(path), stripeCount); return null; });
+        return true;
+    }
+
     @Override public boolean delete(Path path, boolean recursive) throws IOException {
         return client.use(h -> Native.delete(h, path(path), recursive));
     }

@@ -25,6 +25,7 @@ enum { NEOFS_NO_REPLACE, NEOFS_REPLACE };
 enum { NEOFS_INPUT_ORDER, NEOFS_DIRECTORY_HASH };
 enum { NEOFS_TIME_UNAVAILABLE = -1, NEOFS_PATH_MAX = 4096, NEOFS_NAME_MAX = 255 };
 #define NEOFS_ALL_SHARDS UINT32_MAX
+#define NEOFS_AUTO_SHARDS (UINT32_MAX - 1)
 
 typedef struct {
   const void* data;  // Borrowed bytes. May be null for an empty slice.

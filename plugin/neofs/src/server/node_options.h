@@ -1,0 +1,37 @@
+#pragma once
+
+#include <algorithm>
+#include <optional>
+#include <vector>
+
+#include "model.h"
+
+namespace neofs {
+struct NodeOptions {
+  std::vector<uint16_t> preferred;  // Exclusive CO writer slots, sorted before registration. Defaults to shard zero.
+  std::optional<uint16_t> index;    // Zero-based NM index for an interleaved deployment. Requires nodes.
+  std::optional<uint16_t> nodes;    // Planned process count for preferred slots only, independent of live membership.
+  bool takeover = true;             // Serve vacant slots until their preferred NM returns.
+
+  Status Resolve(uint16_t shards) {
+    if (index || nodes) {
+      if (!index || !nodes || *index >= *nodes || *nodes > shards || !preferred.empty())
+        return {KYTESTORE_INVALID_ARGUMENT, "use --nm-id < --nm-count <= formatted shards, without --shard"};
+      // A directory occupies consecutive logical shards. With a multiple
+      // of N shards, any N consecutive IDs span all preferred NMs, even at wrap.
+      for (unsigned id = *index; id < shards; id += *nodes) preferred.push_back(id);
+    }
+    if (preferred.empty()) preferred.push_back(0);
+    if (preferred.back() >= shards) return {KYTESTORE_INVALID_ARGUMENT, "preferred shard outside the formatted range"};
+    return {};
+  }
+
+  uint32_t CachePages(uint32_t total, uint16_t shards, bool primary) const {
+    // Keep active delta budgets stable. Reserve up to one quarter of the
+    // process cache for temporary shards even if every other NM fails.
+    const auto other = shards - preferred.size();
+    const auto spare = other && takeover ? total / 4 / other : 0;
+    return primary ? (total - spare * other) / preferred.size() : spare;
+  }
+};
+}  // namespace neofs

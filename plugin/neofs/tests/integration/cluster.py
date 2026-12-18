@@ -14,6 +14,7 @@ sys.path[:0] = [str(ROOT / "tests/chaos"), str(ROOT / "tests/ut/integration")]
 from cluster_chaos import Cluster
 from postgres_fixture import private_database
 from temporary_postgres import TemporaryPostgres
+from takeover import exercise_takeover
 
 
 def exercise(core, build, work, shards, installed, limited=False):
@@ -70,7 +71,7 @@ def exercise(core, build, work, shards, installed, limited=False):
         assert ids[0] == ids[1] and b"version=7 " in ids[0]
         expected = 131072 if shards == 2 else 262144
         assert f"rpc_merge_filesize_upper_limit={expected}".encode() in ids[0]
-        for flag in ("--peer-workers=0", "--connections-per-peer=0", "--blob-io-threads=-1",
+        for flag in ("--shard=1,1", "--shard=1,", "--shard=,1", "--takeover=invalid", "--peer-workers=0", "--connections-per-peer=0", "--blob-io-threads=-1",
                      "--rpc-merge-filesize-upper-limit=4095", "--rpc-merge-filesize-upper-limit=1048577",
                      "--inlined-filesize-upper-limit=1025", "--inlined_filesize_upper_limit=-1",
                      "--read-group-items=0", "--read-group-items=513",
@@ -88,7 +89,7 @@ def exercise(core, build, work, shards, installed, limited=False):
         def start(shard=0, restart=0):
             log = work / f"neofs-{shard}-{restart}.log"
             args = [*base,
-                    f"--shard={shard}", "--lease-ms=4000", "--verify-on-open=on"]
+                    f"--shard={shard}", "--takeover=off", "--lease-ms=4000", "--verify-on-open=on"]
             if shards == 2:
                 args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512", "--peer-workers=6",
                          "--read-parallelism=1", "--peer-max-outbound=39", "--peer-max-inbound=82",
@@ -160,6 +161,10 @@ def exercise(core, build, work, shards, installed, limited=False):
                            env=env, check=True, timeout=100, text=True, stdout=subprocess.PIPE)
             print(result.stdout, end="")
             return result.stdout
+
+        if shards == 6:
+            exercise_takeover(stack, stop, base, build, cluster, env, work)
+            return
 
         owner = start()
         if shards == 4:
@@ -268,7 +273,7 @@ def exercise(core, build, work, shards, installed, limited=False):
 
 if __name__ == "__main__":
     core, build = [Path(p).resolve() for p in sys.argv[1:3]]
-    for count in (1, 2, 4):
+    for count in ((6,) if "--takeover-only" in sys.argv[3:] else (1, 2, 4, 6)):
         with tempfile.TemporaryDirectory(prefix="neofs-") as tmp:
             try:
                 exercise(core, build, Path(tmp), count, "--installed" in sys.argv[3:], "--limited" in sys.argv[3:])

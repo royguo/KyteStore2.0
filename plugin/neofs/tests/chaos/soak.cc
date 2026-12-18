@@ -512,7 +512,7 @@ class Soak {
       }
       Entry dir;
       if (create) {
-        OK(clients_[0].Mkdir("/", root, dir));
+        OK(clients_[0].Mkdir("/", root, dir, DirectoryLayout::kLocal));
       } else {
         OK(clients_[1].Stat("/", root, dir));
       }

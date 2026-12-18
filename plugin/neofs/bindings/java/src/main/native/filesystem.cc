@@ -153,6 +153,9 @@ JNIEXPORT jobject JNICALL NEOFS_JNI(stat)(JNIEnv* env, jclass cls, jlong ptr, jb
 JNIEXPORT jboolean JNICALL NEOFS_JNI(exists)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
   return Predicate(env, cls, ptr, path, neofs_hdfs_exists);
 }
+JNIEXPORT void JNICALL NEOFS_JNI(mkdirsWithStripes)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path, jint width) {
+  Invoke(env, cls, [&] { Check(neofs_mkdir_all(Client(ptr), Text(env, path).c_str(), width)); });
+}
 JNIEXPORT void JNICALL NEOFS_JNI(mkdirs)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
   Invoke(env, cls, [&] { Check(neofs_hdfs_mkdirs(Client(ptr), Text(env, path).c_str())); });
 }

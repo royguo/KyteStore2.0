@@ -72,6 +72,20 @@ static void SerializationRetry() {
     CHECK(attempts == 1 && !delay && result.code == status.code);
   }
 }
+// Adapt scripted single-row RPCs to the same batch deadline and per-row validation as NM.
+static Renewal RenewGrant(const kytestore_lease_state_t& grant, int64_t expires, uint32_t ttl_ms, auto now, auto wait,
+                          auto renew) {
+  kytestore_lease_renewal_result_t row{};
+  auto result = RenewBefore(grant.owner, expires, ttl_ms, now, wait, [&] {
+    row.state = grant;
+    return renew(row.state);
+  });
+  if (!result.code) {
+    result.code = RenewalStatus(grant, row);
+    if (result.code) result.deadline = 0;
+  }
+  return result;
+}
 static void RenewalBackoff() {
   kytestore_lease_state_t grant{};
   grant.owner = 7;

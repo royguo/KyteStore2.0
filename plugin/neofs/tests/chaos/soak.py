@@ -56,7 +56,7 @@ def exercise(args, work):
             log = work / f"neofs-{shard}-{epoch[shard]}.log"
             epoch[shard] += 1
             argv = [args.build.resolve() / "neofs_metaserver", "--coordinator=" + cluster.address, *budget,
-                    "--shards=2", f"--shard={shard}", "--lease-ms=5000", f"--cache-pages={args.cache_pages}",
+                    "--shards=2", "--takeover=off", f"--shard={shard}", "--lease-ms=5000", f"--cache-pages={args.cache_pages}",
                     f"--segment-bytes={args.segment_bytes}", f"--segments={args.segments}", f"--deltas={args.deltas}", "--verify-on-open=on"]
             before = time.monotonic()
             with log.open("w") as f:
