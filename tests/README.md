@@ -216,7 +216,7 @@ For the full single-node suite, configure `KYTE_ENABLE_PHOTON=ON`, `PHOTON_ROOT`
 配置与启动回归包含 `server_config`（优先级、错误拒绝、内存规划）、
 `process_resources`（FD、CPU/NUMA 作用域恢复）、`startup_process`
 （file/SPDK AIO 同参行为、只读检查、真实线程 affinity、在线准入上限及重启）。
-The [repository rules](../AGENTS.md) cover shared types and protocols.
+The [repository rules](../CODING_RULES.md) cover shared types and protocols.
 元数据配额与恢复边界由 `metadata`、`metadata_recovery` 覆盖；SPDK 共享额度与初始化失败清理
 并入 `spdk_scale` / `spdk_recovery_process`。`metadata_bench merge NEW_DIRECTORY RECORDS` 用有序元数据夹具测量生产快照构建，期间并行提交真实 journal 记录并逐一校验截止点和后缀。独立 `metadata_bench write|load DIRECTORY RECORDS`
 用于将生成快照和恢复分成两个进程测量，避免创建阶段的 RSS 峰值污染恢复结果；它不创建物理 Chunk。

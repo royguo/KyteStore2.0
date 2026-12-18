@@ -11,7 +11,7 @@ KyteStore is a plugin-first, general-purpose distributed BLOB storage system tha
 - KyteStore is currently under active development, and all contributions are welcome.
 - KyteStore is currently **NOT production ready**, please use it with caution.
 
-[Get started](#build-from-source) · [C and C++ SDK guide](docs/design/sdk.md) · [Release notes](releases/README.md)
+[Get started](#build-from-source) · [AI agent manual](USER_SKILLS.md) · [C and C++ SDK guide](docs/design/sdk.md) · [Release notes](releases/README.md)
 
 ## Features
 
@@ -203,6 +203,6 @@ A Blob has one active writer, a name of 1–1,024 bytes and up to 128 GiB of ret
 
 ## Contributing
 
-We welcome bug reports, reproducible workloads and focused pull requests. [Contribution guide](CONTRIBUTING.md) · [Issues](https://github.com/royguo/kytestore2.0/issues)
+We welcome bug reports, reproducible workloads and focused pull requests. [Contribution guide](CONTRIBUTING.md) · [Coding rules](CODING_RULES.md) · [Issues](https://github.com/royguo/kytestore2.0/issues)
 
 KyteStore is licensed under AGPL-3.0-only. [License](LICENSE) · [Third-party notices](THIRD_PARTY.md)
