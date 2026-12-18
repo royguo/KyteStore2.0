@@ -6,7 +6,7 @@ NeoFS provides [native and HDFS-style interfaces](#client-contract) in C++ and C
 
 [Deployment, reader cache diagnostics and writer recovery](../../docs/guides/plugin-neofs.md)
 
-Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v7, segment format v19 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. The optional direct read protocol uses v29 for ordinary requests and mapped replies, and v30 for grouped handle requests. Earlier prototype data is incompatible. Upgrade clients and owners together. The new operations use optional flags and conditional removal payloads in existing NeoFS frames. They keep the v7/v19 disk formats. Use matching binaries on every owner before enabling single-writer leases. Older owners cannot enforce the new lease modes. Drain live handles before a downgrade. The Peer transport assumes a trusted private network.
+Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v8, segment format v20 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. The optional direct read protocol uses v29 for ordinary requests and mapped replies, and v30 for grouped handle requests. Earlier prototype data is incompatible. Upgrade clients and owners together. The new operations use optional flags and conditional removal payloads in existing NeoFS frames. The new format protects active SDK writes during checkpoint and restart. The direct write descriptor version is 2. Use matching binaries on every owner before enabling single-writer leases. Older owners cannot enforce the new lease modes. Drain live handles before a downgrade. The Peer transport assumes a trusted private network.
 
 From the repository root, with a matching SDK installed under `output/release/sdk`, run
 
@@ -81,7 +81,11 @@ For four NMs use `--nm-count=4` with a different `--nm-id` from 0 through 3 on e
 
 The [formatter](src/format/catalog.cc) writes a three-replica [superblock](src/format/superblock.cc). Its Blob ID identifies the filesystem. It records the namespace, format and segment versions, feature flags, root inode, name hash algorithm, logical shard count, segment capacity, RPC merge file size limit and maximum retained metadata segments per owner. A fenced MS head publishes the object after `SyncBlobMeta` and `Close`. Concurrent calls with identical geometry converge on the same ID. Conflicting calls return `CONFLICT`. Repeating `mkfs` preserves existing data. It refuses to initialize over older NeoFS segments with no superblock.
 
-An owner validates the superblock before registering with CO. During startup, the [discovery code](src/format/bootstrap.h) retries only `UNAVAILABLE`, `IO_TIMEOUT` and `BUSY` during SDK initialization and reading the superblock. Both stages share a limit of 13 attempts with 15.15 s of total backoff, plus RPC time. A prolonged outage triggers endpoint discovery with a fresh SDK after six and nine failures. Logs identify the failed operation and status. This retry budget never replays formatting, acquiring a shard or mutating files. The SDK reads it once during `Open`. Leave `Options::shard_count` at zero for discovery. A nonzero value must match. Missing, corrupt or unsupported superblocks prevent startup. Restore access to the original object before retrying. Do not delete the lease or reformat to repair a failure.
+An owner validates the superblock before registering with CO. During startup, the [discovery code](src/format/bootstrap.h) retries only `UNAVAILABLE`, `IO_TIMEOUT` and `BUSY` during SDK initialization and reading the superblock. Both stages share a limit of 13 attempts with 15.15 s of total backoff, plus RPC time. A prolonged outage triggers endpoint discovery with a fresh SDK after six and nine failures. Logs identify the failed operation and status. This retry budget never replays formatting, acquiring a shard or mutating files.
+
+[Peer registration](src/peer_bootstrap.h) has its own limit. The SDK and NM retry only `BUSY` caused by `CONFLICT`, the response for an aborted transaction. The four backoffs total 150 ms. A live owner's plain `CONFLICT`, a timeout or an uncertain outcome ends this attempt. Look for `stage=peer_open` in startup logs.
+
+The SDK reads the superblock once during `Open`. Leave `Options::shard_count` at zero for discovery. A nonzero value must match. Missing, corrupt or unsupported superblocks prevent startup. Restore access to the original object before retrying. Do not delete the lease or reformat to repair a failure.
 
 | Server option | Default | Contract |
 | --- | --- | --- |
@@ -158,7 +162,7 @@ The [resource policy](src/resources.cc) uses the smaller of each requested budge
 | Batch lanes / foreground calls | 1 / 16 | 4 / 32 |
 | Sockets per peer / outbound / inbound | 17 / 32 / 16 | 36 / 128 / 16 |
 | Blob IO threads / in-flight requests / streams per disk | 1 / 32 / 4 | 2 / 64 / 8 |
-| Async workers / submissions | 1 / 64 | 2 / 256 |
+| Async workers / submissions per queue (read or write) | 1 / 64 | 2 / 256 |
 | Reads / lookups per RPC | 64 / 128 | 128 / 256 |
 | Ingest payload / files per RPC | 2 MiB / 128 | 4 MiB / 256 |
 | SDK Extent cache limit | 8 MiB | 16 MiB |
@@ -321,18 +325,53 @@ The [owner](src/index/filesystem.cc) normally publishes the replacement and firs
 
 `Append` opens an existing writable file. The owner returns the initial EOF with the lease. Each sequential write takes its actual offset from the owner and advances the stream to the end of that write. HDFS output streams request `WriterMode::kExclusive` through the [native client](include/neofs/sdk/client.h). An existing writable descriptor blocks `Append` or overwrite with `BUSY`. Concurrent readers are allowed. `Truncate` checks for extension on the inode owner, permitting only a shorter or equal length. Native `Client::Truncate` also supports sparse extension. Truncation changes all hard links to the same file.
 
-Large HDFS reads and writes use native `ReadStream`, `PReadStream` and `Write(data, confirmed)`. Each write RPC carries up to 256 KiB. The [stream reader](src/sdk/io/stream.h) can group up to four 256 KiB fragments of a single read in one handle-range request. It respects `max_reads_per_rpc`, stops at EOF and never requests bytes outside the caller's range. A smaller `Open` buffer or an NM without handle batches keeps one fragment per request. Native single-request APIs retain their original limits. Failed reads leave the cursor and result unchanged. `neofs_hdfs_write_progress` reports the acknowledged prefix even on error. A later fragment may have committed without acknowledgement. Do not blindly replay it. The complete write spans multiple independent commits. Successful writes publish data and metadata. `Flush` orders after sequential writes on the descriptor locally. It sends no RPC and cannot detect a revoked remote lease. `HFlush` and `HSync` check the lease on the owner. A barrier cannot settle an earlier `OUTCOME_UNKNOWN`. Inspect native state before retrying an uncertain write or replacement. An abandoned writer blocks other writers until lease expiry or explicit recovery. Atomic multi-file concatenation is unavailable.
+Large HDFS reads and writes use native `ReadStream`, `PReadStream` and `Write(data, confirmed)`. Each write RPC carries up to 256 KiB. The [stream reader](src/sdk/io/stream.h) can group up to four 256 KiB fragments of a single read in one handle-range request. It respects `max_reads_per_rpc`, stops at EOF and never requests bytes outside the caller's range. A smaller `Open` buffer or an NM without handle batches keeps one fragment per request. Native single-request APIs retain their original limits. Failed reads leave the cursor and result unchanged. `neofs_hdfs_write_progress` reports the acknowledged prefix even on error. A later fragment may have committed without acknowledgement. Do not blindly replay it. The complete write spans multiple independent commits. An aligned write can acknowledge the CS append before metadata publication. `Flush` drains pending descriptors and can issue RPCs. `HFlush` and `HSync` check the lease on the owner. A barrier cannot settle an earlier `OUTCOME_UNKNOWN`. Inspect native state before retrying an uncertain write or replacement. An abandoned writer blocks other writers until lease expiry or explicit recovery. Atomic multi-file concatenation is unavailable.
+
+#### Direct writes and publication
+
+An automatically renewed exclusive file handle can batch metadata for aligned, full-block `PWrite` and `PWriteAsync` calls. A stream is shared by files in the same SDK and inode shard. Each stream has one ordered publisher. The NM pools up to two ready Data Blobs per recently active shard. The SDK can request the next append handle while the current stream is still accepting writes. On first use of a token in that stream, the NM checks the SDK identity, live token and active grant after the Blob append session opens. Later writes using that token reuse the check.
+
+A successful append lets the caller reuse its buffer. Each append carries at most 64 full blocks. The SDK retains the 24-byte reverse headers and seals publication batches at 256 blocks (1 MiB of payload), on a 5 ms timer, on rollover or at a barrier. Intermediate parts of a sequential write can stay together until a 100 ms timer. These timers schedule work and do not bound visibility during congestion.
+
+The SDK queues `SyncBlobMetaAsync` in append order, then sends the confirmed end offset and descriptors to the NM. A subsequent append can proceed during that NM RPC. Up to eight batches per stream can wait for confirmation within the SDK's background budget. A full queue applies backpressure. A barrier waits for the last batch containing the requested file. Another file with an admitted token on the same shard can still append during this wait. The NM checks the starting position and the writer grants, applies the last address per block, then journals the new extents, live-byte count and end position together. A repeated acknowledgement cannot skip a gap. A read using the same writer grant drains its already appended records. Wait for outstanding futures before issuing dependent reads or mixing queued and synchronous writes. Other readers can lag until publication and token refresh.
+
+Path-based writes, shared handles, partial blocks, append-at-EOF operations and `MultiPWrite` keep their synchronous publication semantics. A first sparse overwrite may need to convert an inline prefix synchronously. A write too large for one Data Blob uses the regular multi-part path.
+
+#### Queued positioned writes
+
+Use [`PWriteAsync(handle, offset, bytes)`](include/neofs/sdk/client.h) or `neofs_pwrite_async`. The SDK copies at most 256 KiB per call before returning. In C, call `neofs_future_get` and check the status of its single result row. Client destruction drains accepted work. Use an explicit barrier to observe publication errors.
+
+```cpp
+// file is an open, exclusive writer. first and second are 4 KiB buffers.
+auto a = client.PWriteAsync(file, 0, first);
+auto b = client.PWriteAsync(file, 4096, second);
+auto s1 = a.get();
+auto s2 = b.get();
+auto published = client.FSync(file);
+if (!s1.ok()) return s1;
+if (!s2.ok()) return s2;
+return published;
+```
+
+The [queue](src/sdk/io/write_queue.cc) dispatches one group per inode shard at a time. It gathers compatible full blocks from one exclusive handle in submission order, up to 64 requests and 256 KiB. Partial writes and shared handles run separately. Independent shards can run concurrently. No worker waits to fill a group.
+
+- `Options::async_write_depth` bounds queued and running calls, from 1 to 4,096. The default is 64 calls per budgeted CPU, capped at 16 CPUs and one call per 256 KiB of memory budget. Owned inputs also have a separate byte limit of one eighth of the SDK foreground budget.
+- `Options::async_write_workers` defaults to up to two lazy workers. Set 1–16 to override, bounded by parallelism, outstanding calls and queue depth. An admission refusal returns `BUSY` and does not enqueue the request. Inspect `async_writes`, `write_groups` and `write_rejected` via `GetClientStats()`.
+- `Flush`, `FSync`, `FDataSync` and `CloseFile` wait for accepted submissions across duplicates, even after the caller drops a future. A completed future has the same acknowledgement semantics as `PWrite`. Keep checking each result, since a request refused at admission never reaches a barrier.
+- A failed deferred append or publication stops renewal of the affected grants. The SDK remembers their errors until the handles are discarded. A different grant on the same shard can continue. Recover and verify the affected file before writing through a new grant.
 
 #### Recovering an abandoned writer
 
 Use `IsFileClosed(path, closed)` or `neofs_hdfs_is_file_closed` to check for live writable opens. Read-only streams may remain open. The result is a point-in-time observation. A missing file returns `NOT_FOUND`. A directory returns `INVALID_ARGUMENT`.
 
-Only a trusted caller should use `RecoverLease(path, recovered)` or `neofs_hdfs_recover_lease`. **Recovery can stop a healthy writer immediately.** Neither `Append` nor overwrite triggers it automatically. The [native client](src/sdk/lease/recovery.cc) observes the inode and its exclusive grant, then requests removal of that exact grant. It resolves the parent once. For a local inode this takes two owner RPCs and at most one metadata publication. An already closed file needs only the query. A foreign inode adds a redirect per operation. No file contents are read or rewritten.
+Only a trusted caller should use `RecoverLease(path, recovered)` or `neofs_hdfs_recover_lease`. **Recovery can stop a healthy writer immediately.** Neither `Append` nor overwrite triggers it automatically. The [native client](src/sdk/lease/recovery.cc) observes the inode and its exclusive grant, then requests removal of that exact grant. It resolves the parent once. With no pending stream, a local inode needs two owner RPCs and at most one metadata publication. An already closed file needs only the query. A foreign inode adds a redirect per operation.
+
+A [durable writing row](src/index/direct.cc) identifies the SDK and Blob in each inode shard. Recovery drains the outstanding streams of that SDK on that shard before removing its grant. The [owner](src/index/recover_data.cc) acquires an exclusive Blob append session, reads only the unacknowledged suffix and [installs](src/index/aligned.cc) its addresses without rewriting payloads. An NM restart resumes this work from the committed catalog cursor. The NM can finish startup while it waits for an old append session to expire. A still active writer can finish publishing after an NM restart until explicit recovery begins.
 
 | Result | Action |
 | --- | --- |
 | Success with `recovered = true` | The observed writer has been revoked or the file was already closed. Inspect previously uncertain writes before appending. Call `Append` separately and handle competing opens. |
-| `BUSY` | Shared writable descriptors cannot be revoked. Wait for close or expiry. Concurrent recovery of one path on the same client also returns this status. |
+| `BUSY` | When NM is fencing an append session or replaying a tail, retry the same recovery after a delay. Shared writable descriptors cannot be revoked. Wait for close or expiry. Concurrent recovery of one path on the same client also returns this status. |
 | `CONFLICT` | The name now resolves to another inode or a different exclusive writer holds the file. Stop and reassess ownership. A new recovery decision could revoke that writer. |
 | `OUTCOME_UNKNOWN` | Retry with the same client and normalized absolute path. The [client](src/sdk/lease/recovery.h) retains the original target across HDFS views and transient retry failures. |
 
@@ -537,7 +576,7 @@ Ordinary C++ copies of a `FileHandle` close together. To close independently, pa
 
 `SeekWhence::kData` and `kHole` use an absolute nonnegative starting offset. The owner checks the lease and searches the [extent index](src/index/extent_index.cc) in one request. Allocated zero bytes count as data. Unmapped gaps count as holes. A search starting before EOF can return EOF as the final hole. Starting at or beyond EOF, or finding no later data, returns `NOT_FOUND` without changing the position. A hole search can cross many contiguous extents but never reads file payloads.
 
-`FStat` checks the token directly on the inode owner. It returns an empty name since another client can change or remove the directory entry. `FSync` and `FDataSync` wait for any sequential IO on the same open and use this owner check as a barrier. The SDK has no dirty write buffer. Successful writes already wait for publication of the relevant Data and Meta Blobs. Both sync calls have the same guarantee, with no extra storage flush. Finish concurrent positioned writes before requesting the barrier. A barrier cannot resolve a previous `OUTCOME_UNKNOWN`. Reconcile the contents and position before retrying an ambiguous write.
+`FStat` checks the token directly on the inode owner. It returns an empty name since another client can change or remove the directory entry. `FSync` and `FDataSync` wait for any sequential IO on the same open and use this owner check as a barrier. For an exclusive writer, the barrier first drains pending extent descriptors, including any in-flight metadata publication. A failed background publication reaches the next barrier. Both sync calls have the same guarantee. Finish concurrent positioned writes before requesting the barrier. A barrier cannot resolve a previous `OUTCOME_UNKNOWN`. Reconcile the contents and position before retrying an ambiguous write.
 
 `PRead`, `PWrite`, `Append` and `Truncate` address regular files by path, by directory and name, or by a leased `FileHandle`. The maximum logical size is `INT64_MAX`. Each range request transfers at most 256 KiB. Reads return the available prefix and an empty string at or beyond EOF. Gaps and re-extended truncated regions read as zero. Concurrent appends reserve their offsets in the inode owner's FIFO. The successful result contains the starting offset. A timed-out append may have committed. Inspect the file before retrying.
 
@@ -852,7 +891,7 @@ One [filesystem instance](src/index/filesystem.cc) per NM owns the shard's FIFO,
 
 Blob provides the storage CRC for the superblock, metadata and file contents. NeoFS writes no extra CRC fields. It still checks format versions, bounds, identities, references and lengths. A Blob `CRC_FAILED` is an error and cannot be treated as a missing file or a successful GC copy. Changes made before Blob computes its CRC, including a wrong source buffer, require application-level verification when end-to-end integrity matters.
 
-Files up to `--inlined-filesize-upper-limit` at creation live in their inode page. A larger file uses immutable [Data Blob records](src/storage/data.cc). Each record holds up to 4 KiB and has a 24-byte reverse pointer with format magic, inode, logical block and byte length. A partial overwrite reads at most two boundary blocks. A full-block replacement needs no old data read.
+Files up to `--inlined-filesize-upper-limit` at creation live in their inode page. A larger file uses immutable [Data Blob records](src/storage/data.cc). Each record holds up to 4 KiB and has a 24-byte [reverse pointer](src/format/back_pointer.h) with format magic, inode and logical block. Ordinary records carry their length. Replayable records always contain 4 KiB and use the length field and spare bits for the exclusive grant. A 256 KiB write has 64 headers totaling 1,536 bytes. The fixed stride keeps a single block independently readable, reclaimable and replayable. A partial overwrite reads at most two boundary blocks. A full-block replacement needs no old data read.
 
 The [extent index](src/index/extent_index.cc) stores one [mapping](src/index/extent.h) per contiguous range. The key supplies the first logical block. The value encodes the 16-byte Blob ID, an 8-byte offset to the first payload and a variable-length integer for logical bytes. Every block except the last must be full. The first range lives in the inode if it covers block zero. A contiguous 2 MiB file then needs one mapping for 512 blocks, including when it arrived in separate appends.
 
@@ -946,7 +985,7 @@ The [SDK writer](src/sdk/io/data_writer.cc) owns a FIFO per active shard. It reu
 SDK                       NM owner                  MS                    CS
  |-- OpenFile ------------->|                        |                     |
  |<-- inode, writer token --|                        |                     |
- |-- AllocateData --------->|-- create Data Blob --->|                     |
+ |-- AllocateData --------->|-- refill on miss ----->|                     |
  |<-- private segment ------|                        |                     |
  |-- Blob SDK append with reverse pointers ------------------------------->|
  |<-- replica acknowledgments ---------------------------------------------|
@@ -959,7 +998,7 @@ SDK                       NM owner                  MS                    CS
  |<-- committed result -----|                        |                     |
 ```
 
-An aligned handle write to a warm stream needs one NM publication. Up to 64 queued single-block writes on the same shard can share an append, a sync and a publication. The leader never waits to fill a group. Overwrites of the same block in the same inode start a new group. An append or partial write first requests the EOF and boundary mappings with `InspectData`. The SDK reads any old blocks directly, applies overlapping writes in input order and sends the old addresses with the new locations. The owner checks them again before publication. An inline prefix can require a second plan when a sparse overwrite first moves it out of the inode.
+The diagram shows a full publication. An [eligible PWrite](#direct-writes-and-publication) can return at the replica acknowledgement and share the remaining steps across several appends. A sync or close waits for any outstanding publication. Up to 64 queued single-block writes on the same shard can share an append, a sync and a publication. The leader never waits to fill a group. Overwrites of the same block in the same inode start a new group. An append or partial write first requests the EOF and boundary mappings with `InspectData`. The SDK reads any old blocks directly, applies overlapping writes in input order and sends the old addresses with the new locations. The owner checks them again before publication. An inline prefix can require a second plan when a sparse overwrite first moves it out of the inode.
 
 [Publication](src/index/direct.cc) validates the sender and the exact MS-confirmed prefix of each segment, including mid-batch rollover. The owner checks the token at publication and returns success after the metadata commit and ownership check. A stale grant that failed before commit permits a fresh allocation. A lost commit reply returns `OUTCOME_UNKNOWN`. Reconcile the file before retrying an append. A failed close cannot undo a committed write. Expired or superseded writer tokens cannot publish new data.
 
@@ -1028,10 +1067,13 @@ After the plugin build, use a matching KyteStore test tree with PostgreSQL, Phot
 
 ```sh
 plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --installed --limited
+plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --tail-only --limited
 plugin/neofs/test-chaos.sh build-release-libcxx-ut --report /tmp/neofs-chaos.jsonl
 plugin/neofs/tests/sanitize.sh
 plugin/neofs/tests/sanitize.sh --thread
 ```
+
+The `--tail-only` check pauses NM after a first confirmed publication. A second aligned 256 KiB write must complete while NM is paused. It kills the SDK before publication and verifies exact bytes from another SDK, first with the same NM and then with a restarted NM.
 
 The [native contract tests](tests/sdk/filesystem_contract.cc) cover time encoding, replay and batched renewal with a mix of expired, closed and live leases. The cluster script runs the [native C client](tests/c_api/native.c), [native C++ checks](tests/integration/filesystem.cc), [mixed C client](tests/c_api/hdfs.c) and [mixed C++ checks](tests/hdfs/filesystem.cc) on four owners. Set `NEOFS_TEST_IDLE_LEASE=1` for the full 60-second lease check. It compares 70 idle auto-renewed handles with a manual lease and a discarded duplicate.
 
@@ -1107,6 +1149,14 @@ Run all standalone tests again with `ctest --test-dir plugin/neofs/build --outpu
 ```
 
 This separate [workload](tests/chaos/stream_chaos.py) kills a producer after 2 MiB, restarts an owner at an acknowledged boundary, interrupts an in-flight batch, verifies all names and retries only confirmed misses. It continuously checks unaligned single and grouped reads of a stable file during repeated mixed-size imports and deletes. It then waits for the abandoned lease to expire, checks the live record count and drains pending retirements. Both owners restart before a final listing and byte comparison. The space check uses reachable Data Blob bytes per copy. The separate timed matrix below checks faults in the storage services.
+
+### Writer recovery chaos
+
+```bash
+./test-chaos.sh ../../build-release-libcxx-ut --build build --writer-rounds 2 --report /tmp/neofs-writers.jsonl
+```
+
+The [writer test](tests/chaos/writer_chaos.py) uses two NM processes and rotates the affected shard. It pauses NM or MS after warming an append stream, checks the CS acknowledgement and blocks the publication barrier. It also kills two SDKs, kills an NM with a surviving SDK and kills both writers and the NM. It verifies fencing, recovery from a fresh process and reuse of the same SDK after a failed publication. Repeated overwrites span a Data Blob rollover and mix aligned and partial requests. The final check kills both NMs and compares every byte from new SDK processes. Use a separate invocation for stream or mixed faults.
 
 ### Extended chaos run
 

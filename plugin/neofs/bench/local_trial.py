@@ -43,6 +43,8 @@ def run(args, work):
         env = stack.enter_context(private_database(stack.enter_context(TemporaryPostgres()).env))
         env.update(NEOFS_BENCH_SDK_CPUS="2", NEOFS_BENCH_SDK_MEMORY_MIB="1536", NEOFS_BENCH_READ_WORKERS="2",
                    NEOFS_DIRECT_TRACE_EVERY="64", TMPDIR=str(work))
+        if args.async_write_depth:
+            env["NEOFS_BENCH_ASYNC_WRITES"] = "1"
         disk = (256 if args.parallel else args.file_mib) + 1536
         if shutil.disk_usage(work).free < (disk * 3 + 1024) << 20:
             raise RuntimeError("insufficient free space for local three-replica trial")
@@ -85,7 +87,7 @@ def run(args, work):
         def usage():
             return {name: process_usage(p.pid) for name, p in {**cluster.live, "nm": owner}.items()}
         phases = [("seed", 1, 1, 1), ("randread", 1, 16, 6), ("seqread", 1, 1, 3),
-                  ("randwrite", 1, 8, 6), ("seqwrite", 1, 1, 3), ("ingest", 2, 1, 3)]
+                  ("randwrite", 1, args.async_write_depth or 8, 6), ("seqwrite", 1, 1, 3), ("ingest", 2, 1, 3)]
         for phase, jobs, depth, duration in phases:
             command = [client, cluster.address, "/trial-small" if phase == "ingest" else "/trial-large",
                        phase, str(jobs), str(depth), str(args.file_mib), str(duration), "256", "0"]
@@ -128,6 +130,11 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path)
     parser.add_argument("report", type=Path)
     parser.add_argument("--parallel", action="store_true", help="two SDK processes using 32 MiB files")
+    parser.add_argument("--async-write-depth", type=int, choices=range(1, 65), metavar="1..64",
+                        help="submit random writes with PWriteAsync at this queue depth instead of blocking threads")
     parser.add_argument("--file-mib", type=int, default=2048, choices=(32, 2048))
     with tempfile.TemporaryDirectory(prefix="neofs-trial-") as tmp:
-        run(parser.parse_args(), Path(tmp))
+        opts = parser.parse_args()
+        if opts.parallel and opts.async_write_depth:
+            parser.error("--async-write-depth selects the single-client trial")
+        run(opts, Path(tmp))

@@ -385,6 +385,45 @@ static void RefreshOnDemand() {
   CHECK(polls == 2 && keeper.Live({65539, 7}));
 }
 
+// A successful renewal reply racing a failed PublishData must not
+// resurrect the old grant or disable a different open on the same shard.
+static void FailedGrant() {
+  std::promise<void> entered, release, again;
+  auto gate = release.get_future();
+  std::atomic<unsigned> calls{0};
+  OpenToken lost{65539, kSingleWriterToken | 8}, neighbor{131075, kSingleWriterToken | 9};
+  TokenRenewal keeper(
+      [&](uint16_t shard, auto batch, auto) {
+        CHECK(shard == 3);
+        auto n = ++calls;
+        if (n == 1) {
+          CHECK(batch.size() == 2);
+          entered.set_value();
+          gate.wait();
+        } else {
+          CHECK(batch.size() == 1 && batch[0].token == neighbor.token);
+          if (n == 2) again.set_value();
+        }
+        return Status{};
+      },
+      10ms);
+  auto t = Clock::now();
+  auto a = keeper.Track(lost, t), b = keeper.Track(neighbor, t);
+  OK(keeper.Start());
+  CHECK(entered.get_future().wait_for(3s) == std::future_status::ready);
+  keeper.Fail(lost, KYTESTORE_UNAVAILABLE);
+  keeper.Fail(lost, KYTESTORE_IO_TIMEOUT);
+  release.set_value();
+  CHECK(again.get_future().wait_for(3s) == std::future_status::ready);
+  CHECK(!keeper.Live(lost) && keeper.Failure(lost) == KYTESTORE_UNAVAILABLE);
+  CHECK(keeper.Live(neighbor) && keeper.Failure(neighbor) == KYTESTORE_OK);
+  keeper.Fail(neighbor, KYTESTORE_IO_TIMEOUT);  // Removes a queued renewal too.
+  CHECK(!keeper.Live(neighbor));
+  a.reset();
+  CHECK(keeper.Failure(lost) == KYTESTORE_OK && keeper.Failure(neighbor) == KYTESTORE_IO_TIMEOUT);
+  b.reset();
+  CHECK(keeper.Failure(neighbor) == KYTESTORE_OK);
+}
 static void Polling() {
   std::promise<void> read, renewed;
   std::atomic<unsigned> calls{0}, writes{0};
@@ -420,4 +459,5 @@ int main() {
   neofs::test::OpenPins();
   neofs::test::RefreshOnDemand();
   neofs::test::Polling();
+  neofs::test::FailedGrant();
 }

@@ -6,7 +6,7 @@ Use Clang with libc++ for routine builds and tests. Each distribution builds all
 
 Include a regression in the unified suite for each defect found during development, including ones first seen in CI, chaos or a benchmark. Keep module cases in `tests/ut/` and operator-tool cases in `tests/tools/`. Reproduce the original condition and check the caller-visible outcome through the normal entry point. Confirm the case fails with the defect present and passes with the fix. Use bounded, deterministic fault or time controls where needed. Keep throughput measurements in the benchmark suite and test the underlying correctness or operation-count invariant in UT.
 
-Format changed C and C++ files with `clang-format-16 -i path/to/file`. Run `python3 scripts/ci/check-format.py` from the repository root to run the same check as CI, including the 120-column limit. Field documentation and entry-point conventions are in the [repository rules](AGENTS.md).
+Format changed C and C++ files with `clang-format-16 -i path/to/file`. Run `python3 scripts/ci/check-format.py` from the repository root to run the same check as CI, including the 120-column limit. Field documentation and entry-point conventions are in the [repository rules](CODING_RULES.md).
 
 GitHub Actions runs basic unit tests and mock module tests on branches and pull requests. The coverage check requires those tests to cover at least 90% of changed executable core C/C++ lines in `src/` and `include/`. It reports overall coverage for the same files. Keep tool, deployment and end-to-end checks in the acceptance suite. Daily local builds run both suites with PostgreSQL, Photon and SPDK. [Unit workflow](.github/workflows/ci.yml) · [Coverage workflow](.github/workflows/coverage.yml) · [Test guide](tests/README.md)
 

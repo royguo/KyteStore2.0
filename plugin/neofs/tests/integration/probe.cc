@@ -27,7 +27,9 @@ static void Observe(const Options& options, const sdk::internal::InodeClient& sd
       OK(inspect.InspectLease(options.namespace_id, name, grant));
       kytestore::BlobListPage page;
       OK(inspect.ListBlobs(name + ".segment.", "", 128, page, options.namespace_id));
-      if (page.has_more || page.entries.size() != stats.segments + stats.data_segments) return false;
+      const auto reserved = stats.data_ready + stats.data_unpublished;
+      if (page.has_more || page.entries.size() != stats.segments + stats.data_segments + reserved) return false;
+      uint64_t empty = 0;
       bool present = false;
       uint64_t used = 0, meta_physical = 0, data_physical = 0;
       for (const auto& item : page.entries) {
@@ -36,6 +38,7 @@ static void Observe(const Options& options, const sdk::internal::InodeClient& sd
         if (status.code == KYTESTORE_NOT_FOUND) return false;
         OK(status);
         CHECK(part.replica_count == 3);
+        if (item.name.ends_with(".data") && !part.used_size_bytes) ++empty;
         used += part.used_size_bytes;
         kytestore::NamespaceUsage usage{};
         OK(kytestore::Sdk::EstimateBlobUsage(part, usage));
@@ -45,8 +48,9 @@ static void Observe(const Options& options, const sdk::internal::InodeClient& sd
           present = true;
         }
       }
-      return present && stat.used_size_bytes == stats.tail_bytes && used == stats.ReachableUsage().logical_bytes &&
-             stats.meta_physical_bytes == meta_physical && stats.data_physical_bytes == data_physical &&
+      return empty == reserved && present && stat.used_size_bytes == stats.tail_bytes &&
+             used == stats.ReachableUsage().logical_bytes && stats.meta_physical_bytes == meta_physical &&
+             stats.data_physical_bytes == data_physical &&
              stats.ReachableUsage().physical_bytes == meta_physical + data_physical &&
              stats.data_live_bytes <= stats.data_storage_bytes;
     };
@@ -1038,7 +1042,7 @@ static void Exercise(const Options& options, std::string_view mode) {
   CHECK(a.GetFilesystemInfo(info).code == KYTESTORE_CLOSED);
   OK(a.Open(discover));
   OK(a.GetFilesystemInfo(info));
-  CHECK(info.shard_count == options.shard_count && info.version == 7 && info.filesystem_id);
+  CHECK(info.shard_count == options.shard_count && info.version == 8 && info.filesystem_id);
   if (mode.starts_with("fixed-")) return FixedWidth(options, a, mode);
   if (mode == "multi") {
     discover.shard_count = options.shard_count + 1;

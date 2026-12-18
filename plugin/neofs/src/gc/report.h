@@ -25,6 +25,9 @@ inline std::string Report(uint16_t ns, uint16_t shard, const Stats& s) {
   field("meta_live_bytes", s.live_bytes);
   field("meta_physical_bytes", s.meta_physical_bytes);
   field("data_blobs", s.data_segments);
+  field("data_ready", s.data_ready);
+  field("data_unpublished", s.data_unpublished);
+  field("data_writing", s.data_writing);
   field("data_bytes", s.data_storage_bytes);
   field("data_live_bytes", s.data_live_bytes);
   field("data_physical_bytes", s.data_physical_bytes);

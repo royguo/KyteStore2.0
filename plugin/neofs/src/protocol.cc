@@ -182,9 +182,9 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.op >= Op::AllocateData) {
-    if (!ValidDirectory(r.parent, count) || r.direct || r.token || r.limit || r.stripe_count || r.destination ||
-        !r.name.empty() || !r.batch.empty() || r.Bytes().size() > kMaxRangeBytes ||
-        ((r.op == Op::AllocateData) != r.Bytes().empty()))
+    if (r.limit && (r.limit != kDeferred || r.parent != kRoot)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (!ValidDirectory(r.parent, count) || r.direct || r.token || r.stripe_count || r.destination || !r.name.empty() ||
+        !r.batch.empty() || r.Bytes().size() > kMaxRangeBytes || ((r.op == Op::AllocateData) != r.Bytes().empty()))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     return {};
   }
@@ -472,6 +472,27 @@ static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) 
 }
 bool DecodeRequest(std::string_view bytes, Request& r) { return DecodeFrame(bytes, r, false); }
 bool DecodePeerRequest(std::string_view bytes, Request& r) { return DecodeFrame(bytes, r, true); }
+// Listings and per-row results use the same attributes on the wire.
+// The caller validates the row identity. Only a batch may omit an inode.
+static void EncodeAttributes(Encoder& e, const Entry& x) {
+  e.U64(x.inode);
+  e.U8(x.directory);
+  e.U64(x.size);
+  e.U32(x.nlink);
+  e.U64(x.creation_time_ms);
+  e.U64(x.modification_time_ms);
+}
+static bool DecodeAttributes(Decoder& d, Entry& x) {
+  x.inode = d.U64();
+  auto dir = d.U8();
+  x.directory = dir != 0;
+  x.size = d.U64();
+  x.nlink = d.U32();
+  x.creation_time_ms = static_cast<int64_t>(d.U64());
+  x.modification_time_ms = static_cast<int64_t>(d.U64());
+  return dir <= 1 && x.size <= INT64_MAX && (!dir || (!x.size && !x.nlink)) && x.creation_time_ms >= -1 &&
+         x.modification_time_ms >= -1;
+}
 std::string EncodeReply(const Reply& r, kytestore_status_t status, bool reusable) {
   Encoder e;
   // Reserve the exact frame once. Growing a string geometrically copies
@@ -489,23 +510,13 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status, bool reusable
   e.U32(r.entries.size());
   for (const auto& x : r.entries) {
     e.String(x.name);
-    e.U64(x.inode);
-    e.U8(x.directory);
-    e.U64(x.size);
-    e.U32(x.nlink);
-    e.U64(x.creation_time_ms);
-    e.U64(x.modification_time_ms);
+    EncodeAttributes(e, x);
   }
   e.String(r.data);
   e.U16(r.results.size());
   for (const auto& result : r.results) {
     e.U32(result.status.code);
-    e.U64(result.entry.inode);
-    e.U8(result.entry.directory);
-    e.U64(result.entry.size);
-    e.U32(result.entry.nlink);
-    e.U64(result.entry.creation_time_ms);
-    e.U64(result.entry.modification_time_ms);
+    EncodeAttributes(e, result.entry);
     e.String(result.data);
   }
   if (mapped) {
@@ -541,16 +552,10 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
   r.more = more;
   for (uint32_t i = 0; i < n; ++i) {
     auto name = d.String(kNameLimit);
-    auto inode = d.U64();
-    auto dir = d.U8();
-    auto size = d.U64();
-    auto nlink = d.U32();
-    auto created = static_cast<int64_t>(d.U64());
-    auto modified = static_cast<int64_t>(d.U64());
-    if (created < -1 || modified < -1) return Error(KYTESTORE_PROTOCOL_ERROR);
-    if (!ValidName(name) || inode <= kRoot || dir > 1 || size > INT64_MAX || (dir && (size || nlink)))
-      return Error(KYTESTORE_PROTOCOL_ERROR);
-    r.entries.push_back({std::string(name), inode, dir != 0, size, nlink, created, modified});
+    Entry entry;
+    if (!ValidName(name) || !DecodeAttributes(d, entry) || entry.inode <= kRoot) return Error(KYTESTORE_PROTOCOL_ERROR);
+    entry.name = name;
+    r.entries.push_back(std::move(entry));
   }
   r.data = d.String(kMaxRangeBytes);
   auto count = d.U16();
@@ -565,23 +570,18 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
   uint64_t returned = 0;
   for (uint16_t i = 0; i < count; ++i) {
     auto code = d.U32();
-    auto id = d.U64();
-    auto dir = d.U8();
-    auto size = d.U64();
-    auto nlink = d.U32();
-    auto created = static_cast<int64_t>(d.U64());
-    auto modified = static_cast<int64_t>(d.U64());
-    if (created < -1 || modified < -1) return Error(KYTESTORE_PROTOCOL_ERROR);
-    if (std::string_view(kytestore_status_label(code)) == "unknown_status" || (code && id) || id == kRoot || dir > 1 ||
-        size > INT64_MAX || (dir && (size || nlink)) ||
-        (!id && (dir || size || nlink || created != -1 || modified != -1)))
+    Entry entry;
+    if (!DecodeAttributes(d, entry) || std::string_view(kytestore_status_label(code)) == "unknown_status" ||
+        (code && entry.inode) || entry.inode == kRoot ||
+        (!entry.inode && (entry.directory || entry.size || entry.nlink || entry.creation_time_ms != -1 ||
+                          entry.modification_time_ms != -1)))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     auto contents = d.String(ranges ? kMaxRangeBytes : kMaxFileBytes);
-    if (!contents.empty() && (!id || dir || (ranges ? size < contents.size() : size != contents.size())))
+    if (!contents.empty() &&
+        (!entry.inode || entry.directory || (ranges ? entry.size < contents.size() : entry.size != contents.size())))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     if (ranges && (returned += contents.size()) > kRangeReplyBytes) return Error(KYTESTORE_PROTOCOL_ERROR);
-    r.results.push_back(
-        {code ? Error(code) : Status{}, {{}, id, dir != 0, size, nlink, created, modified}, std::string(contents)});
+    r.results.push_back({code ? Error(code) : Status{}, std::move(entry), std::string(contents)});
   }
   if (mapped) {
     if (reusable) r.mapping_proof = d.Take(kReaderProofBytes);
@@ -679,6 +679,10 @@ std::string EncodeStats(const Stats& s) {
   e.U64(s.data_gc_us);
   e.U64(s.gc_sweep_unlinks);
   e.U64(s.gc_sweep_errors);
+  e.U32(0x014d4244);  // DBM reservation counters, version 1.
+  e.U64(s.data_ready);
+  e.U64(s.data_unpublished);
+  e.U64(s.data_writing);
 
   return std::move(e.bytes);
 }
@@ -740,6 +744,11 @@ bool DecodeStats(std::string_view bytes, Stats& s) {
   s.data_gc_us = d.U64();
   s.gc_sweep_unlinks = d.U64();
   s.gc_sweep_errors = d.U64();
+  if (d.U32() != 0x014d4244) return false;
+  s.data_ready = d.U64();
+  s.data_unpublished = d.U64();
+  s.data_writing = d.U64();
+  if (s.data_unpublished > s.data_writing) return false;
 
   return d.Done() && s.data_live_bytes <= s.data_storage_bytes;
 }

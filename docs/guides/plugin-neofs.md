@@ -4,13 +4,13 @@ NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). 
 
 ## Architecture
 
-![HDFS and POSIX share the NeoFS SDK. Multiple SDKs reach the NM responsible for each shard. Extents in Meta Blobs point to Data Blobs. The EC example distributes data and parity fragments across ChunkServers.](images/neofs-plugin-architecture.png)
+![NeoFS SDKs read and write Data Blobs directly on ChunkServers. Each NM coordinates its shards and persists inodes, extent mappings, the journal and writer tokens in Meta Blobs. Reader tokens stay in memory.](images/neofs-plugin-architecture.png)
 
 The diagram illustrates [erasure coding (EC) in KyteStore](../design/sdk.md#redundancy-at-blob-creation). Each stripe has K data fragments and P parity fragments on separate ChunkServers. The current NeoFS plugin requires three replicas for both Meta Blobs and Data Blobs.
 
 * **Client processes.** Each process can run its own NeoFS SDK with independent file handles and an extent cache. The HDFS adapter (`neofs::sdk::hdfs::FileSystem` or `neofs_hdfs_*`) and POSIX operations such as `OpenFile`, `PRead` and `PWrite` share the native client within that process.
 * **Shard owners.** Each shard has one active NM. Every SDK discovers shard owners through CO and can send peer RPCs to any of them. Each NM serializes metadata changes independently for each shard, manages open handles and publishes shard heads under MS leases. Each client process and NM uses its own KyteStore Blob SDK.
-* **Storage.** Meta Blobs hold directory entries, inodes and extent indexes. A small file can reside inline in metadata (up to 1 KiB by default). Each external extent maps a logical file range to a Data Blob ID, offset and length. NM writes external bytes before publishing the metadata that references them.
+* **Storage.** Meta Blobs hold directory entries, inodes and extent indexes. A small file can reside inline in metadata (up to 1 KiB by default). Each external extent maps a logical file range to a Data Blob ID, offset and length. The NeoFS SDK uses its Blob SDK to read and append external data directly on CS. It sends the resulting extent descriptors to the shard owner. The NM serializes metadata changes, commits the journal to Meta Blobs and enforces writer exclusion. Durable writer tokens survive an NM restart. Reader tokens used for extent caching live in memory and depend on the current owner and metadata revision.
 * **Reads and maintenance.** With a valid cached extent and reader token, the SDK can read the Data Blob directly. Otherwise it asks NM for the mapping or inline bytes. Rename changes metadata without copying external file contents. NM reclaims obsolete space in both kinds of Blob.
 
 ## Start a filesystem
@@ -177,12 +177,61 @@ The SDK refreshes active shards about once a second and stops polling after ten 
 
 The default mapping budget is one eighth of the effective SDK memory limit. To change it, set `extent_cache_capacity_bytes` before opening the client. Allow space for foreground buffers. The [resource limits](../../plugin/neofs/README.md#resource-limits) and [cache rules](../../plugin/neofs/README.md#reader-tokens-and-cached-extents) describe sizing and invalidation.
 
+## Publish writes and recover a tail
+
+Use a matching SDK and NM. This version uses superblock format 8 and segment format 20. Use a fresh namespace for a new filesystem. Keep older filesystems on their matching binaries. Reformatting an existing namespace is unsafe.
+
+An automatically renewed exclusive handle can defer publication for `PWrite` and [`PWriteAsync`](../../plugin/neofs/README.md#queued-positioned-writes) covering whole 4 KiB blocks at an aligned offset. The asynchronous call copies its input on submission. Check each future for the append result before issuing dependent reads. After setup, the foreground call returns once the Blob SDK acknowledges the append. The caller can reuse its buffer. Another SDK may still see the previous mapping. Wait for a successful `FSync`, `FDataSync` or `CloseFile` before handing the file to another job. A reader with cached extents may also need its next token refresh.
+
+```mermaid
+sequenceDiagram
+    participant SDK as NeoFS SDK
+    participant NM as Shard owner
+    participant Meta as Meta Blob
+    participant MS as KyteStore MS
+    participant CS as CS / Data Blob
+    SDK->>NM: AllocateData
+    NM->>Meta: Journal Blob ID and SDK identity
+    NM-->>SDK: Data Blob ID
+    SDK->>MS: Open append session
+    SDK->>NM: Check each new writer token on this stream
+    loop Aligned writes
+        SDK->>CS: Append reverse headers and payload
+        CS-->>SDK: Append acknowledged
+    end
+    alt Batch deadline, size limit, rollover or barrier
+        SDK->>MS: SyncBlobMetaAsync in append order
+        MS-->>SDK: Confirm the published end offset
+        par Publish metadata in the background
+            SDK->>NM: Publish descriptors and confirmed end offset
+            NM->>NM: Validate writer, stream and contiguous prefix
+            NM->>Meta: Commit extents, live bytes and ACK position together
+            NM-->>SDK: Publication confirmed
+        and Continue appending
+            SDK->>CS: Append the next group
+            CS-->>SDK: Append acknowledged
+        end
+    else Writer crashes before publication
+        NM->>MS: Acquire append session after the old session ends
+        NM->>CS: Read from committed ACK position to stable EOF
+        NM->>Meta: Replay mappings and advance ACK together
+    end
+```
+
+An append carries up to 64 full blocks. Background publication groups up to 256 blocks (1 MiB of user data), normally on a 5 ms timer. The SDK can keep intermediate parts of a single sequential write together for up to 100 ms before scheduling publication. The timer gives no upper bound under load. Eight outstanding batches on one stream or pressure on the SDK queue can delay the next append. The same Blob handle orders MS syncs with appends, while a previous NM acknowledgement can overlap the next append.
+
+The NM trusts the owning SDK's MS-confirmed end offset for this operation. Opening the Data Blob for every publication could observe an already longer prefix. The NM still checks the actual length at stream release and during recovery.
+
+The ACK position is the first byte whose mapping is still outstanding. A restart uses the last journaled position, including zero for a newly issued Blob. NM processes at most 64 records per recovery turn. It keeps the Blob out of GC until the tail is accounted for. An incomplete record, an invalid writer or an EOF below the committed position stops recovery. Preserve the Blob and the logs for diagnosis.
+
+If a deferred append or publication fails, the SDK stops renewing the affected Writer Tokens and reports the error at a barrier. The outcome can be uncertain. Preserve the SDK logs, discard the affected handles and [recover the writer](#recover-a-writer). Check the affected file range before writing through a new handle. Recovery can drain other streams of the same SDK on the shard. A new grant can use the existing SDK.
+
 ## Recover a writer
 
 Native writers default to shared access. Request `WriterMode::kExclusive` for a single writer per inode, including across hard links. HDFS output streams already request it. Readers can remain open. The owner persists open leases and recovers them before serving new requests. The default SDK renews open handles automatically. A reader cache token alone grants no write access.
 
 1. On `BUSY`, inspect the open writer with `GetWriterLease`. Check whether its process is still healthy.
-2. If the writer is abandoned, wait for its 60-second lease to expire or call `RecoverLease(path, lease.lease_id)` with the observed exclusive grant. Recovery can fence a live writer immediately.
+2. If the writer is abandoned, wait for its 60-second lease to expire or call `RecoverLease(path, lease.lease_id)` with the observed exclusive grant. Recovery can interrupt a live writer. If the old SDK still owns a Blob append session or the NM is processing outstanding records, recovery can return `BUSY`. Wait and retry with the same grant. A restarting SDK can request this recovery without the old process's memory.
 3. On an uncertain result, reuse the observed ID. On `CONFLICT`, inspect the new inode or grant before acting. Open a new handle after recovery. Never reuse the fenced handle.
 
 See [HDFS writer recovery](../../plugin/neofs/README.md#recovering-an-abandoned-writer) for stream-specific results.
@@ -197,6 +246,9 @@ Compare counter deltas over the same workload interval. Use `GetClientStats()` i
 | Rapid `extent_invalidations` | Check `token_failures`, ownership changes, concurrent writes and long pauses. Check `extent_cache_bytes` against the effective budget before increasing it. |
 | Rising `data_blob_retries` | Correlate obsolete mappings with NM GC logs. Check the final read status and CS health if replay also fails. |
 | High `page_reads` on the NM | Compare `page_hits` and `content_ranges`. The NM page cache and the SDK mapping cache have separate budgets. |
+| Slow direct writes | Compare `direct_appends`, `direct_syncs`, `direct_publishes`, `direct_prefetches` and `direct_prefetch_hits`. Set `NEOFS_DIRECT_TRACE_EVERY` on NM to a positive sampling interval to trace publications. |
+| Delayed Blob allocation | Inspect NM `data_ready` for empty reserve Blobs and `data_writing` for allocated streams. `data_unpublished` counts streams that have not published a first prefix. A zero reserve on an idle shard is normal. |
+| Writer recovery returns `BUSY` | Match `recovery_wait` and `recovery_stage` by shard and Blob. Check the previous session and watch the staged position approach EOF. A staged position is only durable after the journal commit. |
 | One shard is unavailable | Check CO membership, NM recovery logs, the shard's MS lease and peer reachability. Do not run `mkfs` to repair an outage. |
 
 Use the [API workload driver](../../plugin/neofs/bench/README.md) to measure a disposable filesystem. It creates and deletes test files. Keep its namespace separate from production.

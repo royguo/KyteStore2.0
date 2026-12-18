@@ -4,6 +4,7 @@
 #include "check.h"
 #include "format/bootstrap.h"
 #include "kytestore/cpp/sdk.h"
+#include "peer_bootstrap.h"
 
 namespace neofs::test {
 using Result = kytestore_blob_status_t;
@@ -182,6 +183,36 @@ static void VerifyCatalog() {
               wait)
               .code == code);
     CHECK(calls == 1 && waited == 15150);
+  }
+  // Peer registration has a narrower replay contract than read-only bootstrap.
+  auto aborted = Status{KYTESTORE_BUSY, "", KYTESTORE_CONFLICT};
+  unsigned joins = 0;
+  waited = 0;
+  OK(RegisterPeer(
+      1, [&] { return ++joins < 3 ? aborted : Status{}; }, wait));
+  CHECK(joins == 3 && waited == 30);
+  joins = waited = 0;
+  CHECK(RegisterPeer(
+            1,
+            [&] {
+              ++joins;
+              return aborted;
+            },
+            wait)
+            .cause_code == KYTESTORE_CONFLICT);
+  CHECK(joins == 5 && waited == 150);
+  for (auto code : {KYTESTORE_BUSY, KYTESTORE_CONFLICT, KYTESTORE_IO_TIMEOUT, KYTESTORE_OUTCOME_UNKNOWN,
+                    KYTESTORE_UNAVAILABLE, KYTESTORE_ALREADY_EXISTS}) {
+    joins = 0;
+    CHECK(RegisterPeer(
+              1,
+              [&] {
+                ++joins;
+                return Status{code, {}};
+              },
+              wait)
+              .code == code);
+    CHECK(joins == 1 && waited == 150);
   }
   // A larger superblock from the previous format must never be reformatted or swept.
   state.damaged = true;

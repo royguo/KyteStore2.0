@@ -17,6 +17,41 @@ static std::string Placed(Client& sdk, DirectoryRef parent, std::string prefix, 
   }
 }
 
+static void BatchedWrites(Client& a, Client& b) {
+  FileHandle file;
+  const auto path = "/exclusive-blocks";
+  OK(a.OpenFile(path, file, {.create = true, .writer_mode = WriterMode::kExclusive}));
+  auto before = a.GetClientStats();
+  std::string expected(kMaxFileBytes * 8, 0), got;
+  for (int i = 0; i < 48; ++i) {
+    auto at = (i % 8) * kMaxFileBytes;
+    std::string block(kMaxFileBytes, 'a' + i);
+    OK(a.PWrite(file, at, block));
+    expected.replace(at, block.size(), block);
+  }
+  OK(a.FSync(file));
+  auto after = a.GetClientStats();
+  const auto n = after.direct_publishes - before.direct_publishes;
+  CHECK(n > 0 && n == after.direct_syncs - before.direct_syncs);
+  CHECK(after.direct_appends == before.direct_appends + 48 && after.direct_errors == before.direct_errors);
+  std::printf("exclusive PWrite blocks=48 publishes=%lu syncs=%lu\n", n, after.direct_syncs - before.direct_syncs);
+  OK(b.PRead(path, 0, expected.size(), got));
+  CHECK(got == expected);
+  OK(a.PWrite(file, 0, std::string(8 * kMaxFileBytes, 'q')));
+  auto r = a.PReadAsync(file, 0, expected.size()).get();
+  OK(r.status);
+  CHECK(r.data == std::string(expected.size(), 'q'));
+  OK(a.PWrite(file, 0, std::string(kMaxFileBytes, 'r')));
+  OK(a.Flush(file));
+  OK(b.PRead(path, 0, 1, got));
+  CHECK(got == "r");
+  OK(a.PWrite(file, 0, std::string(kMaxFileBytes, 's')));
+  OK(a.CloseFile(file));
+  OK(b.PRead(path, 0, 1, got));
+  CHECK(got == "s");
+  OK(a.Unlink(path));
+}
+
 static void HardLinks(Client& a, Client& b) {
   DirectoryHandle root;
   OK(a.OpenDir("/", root));
@@ -958,6 +993,7 @@ int main(int argc, char** argv) {
       neofs::test::DirectoryBookmarks(a, b);
       neofs::test::Descriptors(a, b);
       neofs::test::VectorIO(a);
+      neofs::test::BatchedWrites(a, b);
       neofs::test::CompetingOpens(a, b);
       neofs::test::CompetingWriters(a, b);
       neofs::test::FilesystemOperations(a, b);

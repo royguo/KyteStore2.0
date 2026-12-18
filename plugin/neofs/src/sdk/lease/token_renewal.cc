@@ -31,6 +31,7 @@ TokenRenewal::Ticket::~Ticket() {
     auto it = s->active.find(key);
     if (it == s->active.end()) return;
     if (it->second.due != s->schedule.end()) s->schedule.erase(it->second.due);
+    if (it->second.failure) --s->failures;
     s->active.erase(it);
   }
 }
@@ -39,7 +40,7 @@ std::shared_ptr<void> TokenRenewal::Track(OpenToken key, Time sent) {
   std::lock_guard lock(state_->mutex);
   // Network delay must never buy extra lifetime for a cached handle.
   auto due = state_->schedule.emplace(sent + period_, ticket->key);
-  state_->active.emplace(ticket->key, Open{due, sent + Milliseconds(kFileLeaseMs)});
+  state_->active.emplace(ticket->key, Open{due, KYTESTORE_OK, sent + Milliseconds(kFileLeaseMs)});
   if (due == state_->schedule.begin()) state_->wake.notify_one();
   return ticket;
 }
@@ -47,6 +48,24 @@ bool TokenRenewal::Live(OpenToken key) const {
   std::lock_guard lock(state_->mutex);
   auto it = state_->active.find({key.inode, key.token});
   return it != state_->active.end() && Clock::now() < it->second.expires;
+}
+void TokenRenewal::Fail(OpenToken key, kytestore_status_t code) {
+  if (!code) return;
+  std::lock_guard lock(state_->mutex);
+  auto it = state_->active.find({key.inode, key.token});
+  if (it == state_->active.end() || it->second.failure) return;
+  auto& entry = it->second;
+  if (entry.due != state_->schedule.end()) state_->schedule.erase(entry.due);
+  entry.due = state_->schedule.end();
+  entry.failure = code;
+  entry.expires = Time::min();
+  ++state_->failures;
+}
+kytestore_status_t TokenRenewal::Failure(OpenToken key) const {
+  if (!state_->failures.load()) return KYTESTORE_OK;
+  std::lock_guard lock(state_->mutex);
+  auto it = state_->active.find({key.inode, key.token});
+  return it == state_->active.end() ? KYTESTORE_OK : it->second.failure;
 }
 void TokenRenewal::Observe(uint16_t shard, bool missing_grant) {
   std::lock_guard lock(state_->mutex);
@@ -125,7 +144,8 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
       if (state.stopping) return;
       while (i < keys.size() && count < batch.size()) {
         auto key = keys[i++];
-        if (state.active.contains(key)) batch[count++] = {key.first, key.second};
+        auto it = state.active.find(key);
+        if (it != state.active.end() && !it->second.failure) batch[count++] = {key.first, key.second};
       }
     }
     if (!count && !keys.empty()) return;
@@ -140,10 +160,14 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
     for (size_t j = 0; j < count; ++j) {
       Key key{batch[j].inode, batch[j].token};
       auto it = state.active.find(key);
-      if (it == state.active.end()) continue;
+      // Publication can fail while this RPC is in flight. A late reply
+      // cannot revive that grant or attach its error to a replacement.
+      if (it == state.active.end() || it->second.failure) continue;
       auto code = status.ok() ? codes[j] : status.code;
       if (code == KYTESTORE_CLOSED && status.ok()) {
-        state.active.erase(it);
+        it->second.failure = code;
+        it->second.expires = Time::min();
+        ++state.failures;
         continue;
       }
       auto next = Clock::now() + std::min(period_, Milliseconds(1000));

@@ -10,7 +10,7 @@
 namespace neofs::direct {
 // The peer envelope only carries write intent and immutable addresses. Data records
 // keep the same back pointers as owner-created records, including during GC.
-inline constexpr uint32_t kVersion = 0x0144574e;
+inline constexpr uint32_t kVersion = 0x0244574e;
 inline constexpr size_t kMaxParts = 192;
 inline constexpr uint64_t kReserved = 65536;
 inline constexpr size_t kMaxBytes = kMaxIngestRpcBytes + 2 * kMaxBatch * kMaxFileBytes;

@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "gc/report.h"
+#include "peer_bootstrap.h"
 
 namespace neofs {
 using namespace std::chrono_literals;
@@ -34,13 +35,15 @@ Status ShardManager::Open(kytestore::PeerOptions options) {
   if (node_.takeover) flags |= kTakeover;
   // CO reserves all preferred slots atomically. The endpoint can be
   // discovered during recovery but a missing local service refuses admission.
-  auto s = peer_.OpenWithBackgroundRoutes(sdk_, Scope(config_.options), options,
+  auto s = RegisterPeer(config_.options.namespace_id, [&] {
+    return peer_.OpenWithBackgroundRoutes(sdk_, Scope(config_.options), options,
                                           [this](uint64_t sender, std::string_view frame, std::string& response) {
                                             std::shared_lock lock(admission_, std::try_to_lock);
                                             if (!lock || !accepting_) return Error(KYTESTORE_UNAVAILABLE);
                                             return Receive(sender, frame, response);
                                           },
                                           {node_.preferred, flags});
+  });
   if (!s.ok()) return s;
   {
     std::unique_lock lock(admission_);

@@ -21,9 +21,12 @@ class FaultPlan(unittest.TestCase):
     def test_gc_reconciles_one_shard(self):
         sample = ("NeoFS gc namespace=1 shard=0 meta_bytes=170 data_bytes=300 data_live_bytes=260 "
                   "data_obsolete_bytes=40 reachable_logical_bytes=470 estimated_physical_bytes=24576 "
-                  "meta_physical_bytes=12288 data_physical_bytes=12288")
+                  "data_writing=5 data_unpublished=2 data_ready=1 meta_physical_bytes=12288 data_physical_bytes=12288")
         check_gc_sample(sample, 0)
         for shard, line in [(1, sample), (0, sample + " shard=0"), (0, sample[:-1]),
+                            (0, sample.replace("data_writing=5", "data_writing=1")),
+                            (0, sample.replace("data_ready=1", "data_ready=3")),
+                            (0, sample.replace("data_writing=5", "data_writing=4097")),
                             (0, sample.replace("=470", "=300")), (0, sample.replace("=40", "=60")),
                             (0, sample.replace("=12288", "=100").replace("=24576", "=200")),
                             (0, sample.replace("data_bytes=300 ", ""))]:

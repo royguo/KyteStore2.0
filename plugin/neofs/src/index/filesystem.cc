@@ -209,11 +209,11 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       auto s = t.Prefetch(kInodes, {&inode, 1}, {&token, 1});
       if (!s.ok()) return s;
     }
-    auto check = CheckOpen(t, id, r.token);
+    auto check = CheckOpen(t, id, r.token, r.sender);
     if (!check.ok()) return check;
     // A surviving token pins the inode through unlink. Renewal edits just the
     // lease. Close inspects the inode once, after removing this token.
-    if (r.op == Op::RenewFile) return UpdateLease(t, id, r.token);
+    if (r.op == Op::RenewFile) return UpdateLease(t, id, r.token, r.sender);
     if (r.op == Op::CloseFile) return ReleaseLease(t, id, r.token);
   } else if (r.op == Op::Write || r.op == Op::Append || r.op == Op::PWrite || r.op == Op::Truncate) {
     // A live writable token already passed admission. Path writes and
@@ -258,7 +258,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     }
     // This edit already loaded the inode. Return its EOF without a second
     // descriptor lookup or a race with another appender after lease creation.
-    return Grant(t, id, journal_.Next(), r.limit, out,
+    return Grant(t, id, journal_.Next(), r.limit, out, r.sender,
                  (r.limit & kOpenAtEnd) ? std::optional(file.size) : std::nullopt);
   }
   switch (r.op) {
@@ -474,8 +474,7 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
   if (intents_.Global() && r.op != Op::Stats) return Error(KYTESTORE_BUSY);
   if (r.op == Op::Maintain || r.op == Op::AllocateData) {
     auto now = Now();
-    if (std::erase_if(journal_.outputs, [&](const auto& x) { return x.second.until <= now; }))
-      data_.ReconsiderGarbage();
+    if (journal_.blobs.Expire(now)) data_.ReconsiderGarbage();
   }
   if (r.op == Op::Maintain) return Maintain(r.limit != 0, out);
   if (r.op == Op::ReadRanges) {
@@ -496,7 +495,11 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
     return Describe(out, r.op, true, r.locate);
   }
   if (r.op == Op::Stats) {
-    out.data = EncodeStats(journal_.Counters());
+    auto sample = journal_.Counters();
+    sample.data_ready = journal_.blobs.Ready();
+    sample.data_writing = journal_.blobs.writing.size();
+    for (const auto& [id, grant] : journal_.blobs.writing) sample.data_unpublished += !grant.end;
+    out.data = EncodeStats(sample);
     return {};
   }
   if (r.op == Op::List) {

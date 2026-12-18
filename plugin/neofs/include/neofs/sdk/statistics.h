@@ -4,6 +4,8 @@
 
 namespace neofs::sdk {
 struct ClientStats {
+  uint64_t direct_prefetches = 0;      // Successful speculative Data Blob opens.
+  uint64_t direct_prefetch_hits = 0;   // Rollovers that consumed an open Blob.
   uint64_t direct_write_bytes = 0;     // Data records appended by the SDK including reverse headers.
   uint64_t direct_metadata_bytes = 0;  // Publish descriptor bytes excluding Peer framing.
   uint64_t direct_appends = 0;         // Confirmed SDK Data Blob appends.
@@ -21,6 +23,9 @@ struct ClientStats {
   uint64_t work_bytes = 0;       // Budget for in-flight foreground reservations.
   uint64_t create_rpcs = 0;      // Batched creates and stream frame sends, including retries.
   uint64_t peer_rpcs = 0;        // All foreground SDK-to-owner attempts, including redirects and retries.
+  uint64_t async_writes = 0;     // Accepted PWriteAsync calls.
+  uint64_t write_groups = 0;     // Nonempty dispatches of one or more asynchronous writes.
+  uint64_t write_rejected = 0;   // Async submissions refused by the queue.
   uint64_t grouped_reads = 0;    // Point reads grouped by the SDK, including asynchronous handle reads.
   uint64_t read_groups = 0;      // Groups before per-shard routing and deduplication.
   uint64_t queue_rejected = 0;   // Reads refused before dispatch by the SDK queue.
@@ -76,6 +81,9 @@ struct Stats {
   uint64_t cleaning_us = 0;         // Cumulative foreground rotation time, in microseconds.
   uint64_t content_hits = 0;        // Individual contents returned by the immutable extent cache.
   uint64_t content_ranges = 0;      // Demand extents for out-of-page contents, included in read_ranges.
+  uint64_t data_ready = 0;          // Empty, unissued Data Blobs in the shard's reserve.
+  uint64_t data_unpublished = 0;    // Granted streams with no published prefix.
+  uint64_t data_writing = 0;        // All SDK append grants, including unpublished streams.
   uint64_t data_segments = 0;       // Reachable Data Blobs, separate from journal segments.
   uint64_t data_storage_bytes = 0;  // Occupied bytes across reachable Data Blobs.
   uint64_t data_live_bytes = 0;     // Live record bytes including reverse headers.

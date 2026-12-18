@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -32,6 +33,9 @@ class TokenRenewal {
   // Last Dup releases the registration. A handle can outlive this SDK.
   std::shared_ptr<void> Track(OpenToken key, Clock::time_point sent = Clock::now());
   bool Live(OpenToken key) const;
+  // Fail only the grants whose acknowledged appends now need NM recovery.
+  void Fail(OpenToken key, kytestore_status_t code);
+  kytestore_status_t Failure(OpenToken key) const;
   void Observe(uint16_t shard, bool missing_grant);
 
  private:
@@ -39,8 +43,9 @@ class TokenRenewal {
   using Time = Clock::time_point;
   using Schedule = std::multimap<Time, Key>;
   struct Open {
-    Schedule::iterator due;  // End while awaiting a batched renewal.
-    Time expires;            // Conservative local cutoff for cached reads.
+    Schedule::iterator due;                     // End while awaiting a batched renewal.
+    kytestore_status_t failure = KYTESTORE_OK;  // Sticky until the last alias drops its registration.
+    Time expires;                               // Conservative local cutoff for cached reads.
   };
   struct Reader {
     Time due;                  // Next shard proof refresh.
@@ -53,6 +58,7 @@ class TokenRenewal {
     Schedule schedule;                   // A reader poll never has to scan every open file.
     std::map<Key, Open> active;          // One entry per registered open description.
     std::map<uint16_t, Reader> readers;  // Recently read shards only.
+    std::atomic<size_t> failures{0};     // Successful SDKs do not need a second token lookup per write.
     bool stopping = false;               // Set before joining the worker.
   };
   struct Ticket {

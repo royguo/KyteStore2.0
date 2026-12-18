@@ -77,9 +77,10 @@ enum Table : Inode {
   kParentLinks,
   kOpenFiles,
   kRetiredFiles,
-  kDirectoryTimes
+  kDirectoryTimes,
+  kWritingBlobs
 };
-inline bool Internal(Inode id) { return id >= kInodes && id <= kDirectoryTimes; }
+inline bool Internal(Inode id) { return id >= kInodes && id <= kWritingBlobs; }
 inline bool NumericKey(std::string_view key) { return key.size() == 17 && !key.front(); }
 inline uint64_t NumberAt(std::string_view name, size_t start) {
   uint64_t n = 0;

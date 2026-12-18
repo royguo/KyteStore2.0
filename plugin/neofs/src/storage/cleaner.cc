@@ -263,6 +263,28 @@ Status Journal::Replace(bool startup) {
   // including staged edits and materialized redo, before mutating page offsets.
   CatalogDelta recovered;
   std::set<SegmentId> data;
+  if (startup) {
+    // Restore reachability BEFORE publishing the replacement head. A newly
+    // issued stream can contain acknowledged bytes but no catalog entry yet.
+    for (auto it = index_.lower_bound({kWritingBlobs, {}}); it != index_.end() && it->first.directory == kWritingBlobs;
+         ++it) {
+      Page scratch;
+      PageView view;
+      auto s = View(it->first, scratch, view);
+      if (!s.ok()) return s;
+      for (auto& [key, row] : view.Rows(scratch)) {
+        if (!NumericKey(key.name) || !row.embedded || row.inode != kWritingBlobs) return Corrupt();
+        SegmentId id{NumberAt(key.name, 9), key.rank};
+        Decoder d(std::get<std::string>(row.data));
+        const auto peer = d.U64();
+        if (!id.high || !id.low || !peer || !d.Done() || blobs.writing.size() >= DataBlobManager::kMaxWriting)
+          return Corrupt();
+        DataBlobManager::Grant grant{peer, 0, 0, 0, 0};
+        grant.durable = grant.draining = grant.resumable = true;
+        if (!blobs.writing.emplace(id, std::move(grant)).second) return Corrupt();
+      }
+    }
+  }
   for (auto it = index_.lower_bound({kDataCatalog, {}}); it != index_.end() && it->first.directory == kDataCatalog;
        ++it) {
     Page scratch;
@@ -273,6 +295,15 @@ Status Journal::Replace(bool startup) {
       if (!NumericKey(pos.name) || !rec.embedded || (startup && !recovered.Account(rec, 1, backend_))) return Corrupt();
       auto id = SegmentId{NumberAt(pos.name, 9), pos.rank};
       if (!id.low || !id.high || !data.insert(id).second) return Corrupt();
+      if (startup) {
+        auto writing = blobs.writing.find(id);
+        if (writing == blobs.writing.end()) continue;
+        UsageRecord u;
+        if (!u.Decode(std::get<std::string>(rec.data)) || u.end > config_.capacity ||
+            u.end % (kDataHeader + kMaxFileBytes))
+          return Corrupt();
+        writing->second.end = u.end;
+      }
     }
   }
   if (startup) {
@@ -313,7 +344,7 @@ Status Journal::Replace(bool startup) {
   // if publication fails. The sequencer stops on that error and recovery opens a new writer.
   if (segment_) segment_->Freeze();
   data.insert(keep.begin(), keep.end());
-  for (auto& [id, grant] : outputs) data.insert(id);
+  blobs.Retain(data);
   s = backend_.Publish(*fresh, data);
   if (!s.ok()) return s;
   // Only the confirmed head authorizes reclamation. Future accesses use the pinned page offsets exclusively.

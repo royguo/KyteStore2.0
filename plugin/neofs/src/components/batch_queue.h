@@ -14,6 +14,8 @@ namespace neofs::components {
 // Jobs own their inputs, weight and optional scheduling key. A stalled key cannot occupy
 // the last available worker in a pool of two or more. Preserve FIFO selection within a
 // key and never delay a runnable job while waiting for a larger group.
+enum class KeyOrder { Parallel, Serial };
+
 template <typename T>
 class BatchQueue {
  public:
@@ -21,9 +23,11 @@ class BatchQueue {
   using Iterator = typename Group::const_iterator;
   using Select = std::function<size_t(Iterator, Iterator)>;
   using Run = std::function<void(Group&)>;
-  BatchQueue(unsigned workers, size_t depth, uint64_t bytes, Select select, Run run, unsigned in_flight = 0)
+  BatchQueue(unsigned workers, size_t depth, uint64_t bytes, Select select, Run run, unsigned in_flight = 0,
+             KeyOrder order = KeyOrder::Parallel)
       : limit_(workers),
         in_flight_(std::max(workers, in_flight)),
+        order_(order),
         slots_(depth),
         bytes_(bytes),
         select_(std::move(select)),
@@ -100,6 +104,10 @@ class BatchQueue {
  private:
   bool Runnable(const T& item) const {
     if (active_.size() >= in_flight_) return false;
+    // Writers must also *finish* one group before another worker begins
+    // the same key. Read groups may issue concurrently.
+    if (item.key && order_ == KeyOrder::Serial)
+      return std::find(active_.begin(), active_.end(), item.key) == active_.end();
     return !item.key || active_.size() + 1 < in_flight_ || in_flight_ < 2 ||
            !std::all_of(active_.begin(), active_.end(), [&](auto key) { return key == item.key; });
   }
@@ -155,6 +163,7 @@ class BatchQueue {
 
   const unsigned limit_;                         // Hard cap on lazily started workers.
   const unsigned in_flight_;                     // Running plus suspended groups. Never below the number of workers.
+  const KeyOrder order_;                         // Serial permits one running group per nonempty scheduling key.
   size_t slots_;                                 // Free queued and running jobs, protected by mutex_.
   uint64_t bytes_;                               // Remaining input storage budget under the same lock.
   Select select_;                                // Compatible prefix length within the chosen key. No I/O.

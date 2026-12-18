@@ -81,6 +81,26 @@ class DirectoryPair {
   std::unique_ptr<Service> owners_[2];  // Each shard owns its own service FIFO.
 };
 
+// A competing local edit wins after the remote destination probe.
+// The no-replace loser must report the same result as a local rename.
+static void RenameRace() {
+  DirectoryPair p;
+  auto a = p.Name(0, "loser"), b = p.Name(1, "winner");
+  p.Call(0, {Op::Create, kRoot, a, 0, "left"});
+  bool created = false;
+  p.after_command = [&](const Request& r) {
+    if (!created && r.limit == static_cast<uint32_t>(Phase::Inspect) && r.name == b) {
+      created = true;
+      p.Call(1, {Op::Create, kRoot, b, 0, "right"});
+    }
+  };
+  p.Coordinate({Op::Rename, kRoot, a, kRoot, b}, KYTESTORE_ALREADY_EXISTS);
+  CHECK(created);
+  p.Restart();
+  CHECK(p.Call(0, {Op::Read, kRoot, a}).data == "left");
+  CHECK(p.Call(1, {Op::Read, kRoot, b}).data == "right");
+}
+
 static void Decisions() {
   for (auto phase : {Phase::Prepare, Phase::Apply, Phase::Release}) {
     DirectoryPair p;
@@ -324,6 +344,7 @@ static void ReplaceDirectory() {
 }  // namespace neofs::test
 int main() {
   using namespace neofs::test;
+  RenameRace();
   Decisions();
   IndependentProgress();
   LateConfirmation();

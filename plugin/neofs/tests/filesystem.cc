@@ -36,6 +36,14 @@ static void StorageObservation() {
   // Do not hide a stable mismatch or loop forever under continuous rotation.
   CHECK(!CheckStableStorage(result, sample, [&] { return ++calls > 6; }));
   CHECK(calls == 6);
+  bool refilled = false;
+  CHECK(CheckStableStorage(result, sample, [&] {
+    if (refilled) return true;
+    refilled = true;
+    ++state.data_ready;
+    return false;
+  }));
+  CHECK(result.data_ready == 1);
   CHECK(!CheckStableStorage(result, sample, [&] {
     ++state.collections;
     return true;

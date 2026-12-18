@@ -179,10 +179,10 @@ class Client {
   Status CloseFile(const FileHandle& handle) const;
   // The open inode may no longer have a name. FStat leaves name empty.
   Status FStat(const FileHandle& handle, FileInfo& out) const;
-  // Order after sequential writes on a writable descriptor. Local only, no lease check.
+  // Wait for pending metadata on this writable descriptor. May perform IO.
   Status Flush(const FileHandle& handle) const;
-  // Successful writes already wait for data and metadata durability. Both calls
-  // establish a barrier on the inode owner and verify that the lease is still live.
+  // Both calls drain the descriptor batch, wait for durable publication
+  // and verify that the lease is still live on the inode owner.
   Status FSync(const FileHandle& handle) const;
   Status FDataSync(const FileHandle& handle) const;
   // Check the directory inode and every placement shard after completed edits.
@@ -237,7 +237,15 @@ class Client {
   std::future<ReadResult> PReadAsync(const FileHandle& handle, uint64_t offset, uint32_t length) const;
   Status PWrite(std::string_view path, uint64_t offset, std::string_view data) const;
   Status PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const;
+  // An aligned write through an automatically renewed exclusive handle may
+  // return after the CS append. Use FSync or CloseFile to observe metadata
+  // failures and require publication. Other readers can lag before the barrier.
   Status PWrite(const FileHandle& handle, uint64_t offset, std::string_view data) const;
+  // Copies data before returning. Accepted async writes to a handle run
+  // in submission order. The future has PWrite semantics. Always check it.
+  // Flush, FSync and CloseFile wait for earlier submissions, even if the
+  // caller drops the future. BUSY at admission leaves no pending work.
+  std::future<Status> PWriteAsync(const FileHandle& handle, uint64_t offset, std::string_view data) const;
   // One atomic edit on a single open file. Supply 1..kMaxBatch nonempty ranges,
   // at most kMaxRangeBytes total. Later ranges win overlaps. No cursor movement.
   // An uncertain reply applies to the whole edit.

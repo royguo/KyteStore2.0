@@ -1,5 +1,6 @@
 #include "format/direct.h"
 
+#include "format/aligned_batch.h"
 #include "index/filesystem.h"
 #include "memory.h"
 
@@ -41,6 +42,345 @@ void Persist(Memory& disk, const direct::Transfer& t, char c) {
   *disk.objects.at(t.parts.front().id) += e.bytes;
 }
 Request Publish(const direct::Transfer& t) { return {Op::PublishData, kRoot, "", 0, t.Encode()}; }
+void BlobPool() {
+  Memory disk;
+  Config config;
+  {
+    Memory backend;
+    FileSystem fs(config, backend);
+    OK(fs.Open());
+    Allocate(fs);
+    Reply result;
+    OK(fs.Apply({Op::Maintain}, result));
+    OK(fs.Commit(0));
+    Stats stats;
+    CHECK(DecodeStats(Execute(fs, {Op::Stats}).data, stats));
+    CHECK(stats.data_ready == 1 && stats.data_unpublished == 1 && stats.data_writing == 1);
+    CHECK(!stats.data_segments && !stats.data_storage_bytes && backend.data_ids.size() == 2);
+  }
+  DataBlobManager manager;
+  SegmentId first, next;
+  OK(manager.Refill(disk, 1));
+  CHECK(disk.data_ids.empty());
+  disk.faults.create_data_error = Error(KYTESTORE_UNAVAILABLE);
+  CHECK(!manager.Allocate(disk, 2, peer, 1, 2, first).ok());
+  CHECK(manager.writing.empty());
+  OK(manager.Allocate(disk, 3, peer, 1, 2, first));
+  disk.faults.create_data_error = Error(KYTESTORE_NO_SPACE);
+  CHECK(!manager.Refill(disk, 4).ok() && !manager.Ready());
+  for (int i = 0; i < 10; ++i) OK(manager.Refill(disk, 5));
+  CHECK(manager.Ready() == DataBlobManager::kPoolSize);
+  std::set<SegmentId> pinned;
+  manager.Retain(pinned);
+  CHECK(pinned.size() == disk.data_ids.size() && pinned.contains(first));
+  disk.faults.create_data_error = Error(KYTESTORE_UNAVAILABLE);
+  OK(manager.Allocate(disk, 6, peer, 2, 4, next));
+  CHECK(pinned.contains(next) && next != first && !disk.faults.create_data_error.ok());
+  CHECK(!manager.Release(first, peer + 1));
+  CHECK(manager.Release(first, peer) && !manager.Release(first, peer));
+  CHECK(!manager.Expire(kFileLeaseMs + 5));
+  CHECK(manager.Expire(kFileLeaseMs + 6) && !manager.Ready());
+  pinned.clear();
+  manager.Retain(pinned);
+  CHECK(pinned.empty());
+}
+static OpenToken Exclusive(FileSystem& fs, const std::string& name) {
+  OpenToken handle;
+  auto r = Execute(fs, {Op::OpenFile, kRoot, name, 0, {}, kOpenCreate | kOpenSingleWriter});
+  CHECK(DecodeHandle(r.data, handle));
+  return handle;
+}
+
+static direct::AlignedBatch NewStream(FileSystem& fs) {
+  auto r = Execute(fs, {Op::AllocateData, kRoot, "", 0, "", kDeferred});
+  Decoder d(r.data);
+  CHECK(d.U32() == direct::kVersion);
+  return {{d.U64(), d.U64()}, 0, {}};
+}
+
+static void WriteBlock(Memory& disk, direct::AlignedBatch& batch, OpenToken h, uint64_t index, char c) {
+  Encoder encoder;
+  BackPointer block{h.inode, index, kMaxFileBytes, h.token & ~kSingleWriterToken};
+  block.Append(encoder);
+  encoder.bytes.append(kMaxFileBytes, c);
+  *disk.objects.at(batch.id) += encoder.bytes;
+  batch.blocks.push_back(block);
+  batch.published_end = batch.End();
+}
+
+static Request CommitBatch(const direct::AlignedBatch& b) {
+  return {Op::PublishData, kRoot, "", 0, b.Encode(), kDeferred};
+}
+
+static Request ReleaseBatch(const direct::AlignedBatch& b) {
+  Encoder e;
+  e.U32(direct::kVersion);
+  e.U64(b.id.high);
+  e.U64(b.id.low);
+  return {Op::ReleaseData, kRoot, "", 0, std::move(e.bytes), kDeferred};
+}
+
+static Request Admit(const direct::AlignedBatch& batch, OpenToken file) {
+  auto r = ReleaseBatch(batch);
+  r.op = Op::InspectData;
+  Encoder e;
+  e.U64(file.inode);
+  e.U64(file.token);
+  r.data += e.bytes;
+  return r;
+}
+
+static void RevokedWriter() {
+  Config config;
+  Memory disk;
+  FileSystem owner(config, disk);
+  OK(owner.Open());
+  auto old = Exclusive(owner, "key");
+  Execute(owner, {Op::RecoverLease, kRoot, "key", old.inode, EncodeGrant(old.token & ~kSingleWriterToken)},
+          KYTESTORE_OK, peer + 1);
+  auto current = Exclusive(owner, "key");
+  auto batch = NewStream(owner);
+  Execute(owner, Admit(batch, old), KYTESTORE_CLOSED);
+  Execute(owner, Admit(batch, current), KYTESTORE_CONFLICT, peer + 1);
+  auto broken = Admit(batch, current);
+  broken.data.pop_back();
+  Execute(owner, broken, KYTESTORE_INVALID_ARGUMENT);
+  Execute(owner, Admit(batch, current));
+  Execute(owner, {Op::RecoverLease, kRoot, "key", current.inode, EncodeGrant(current.token & ~kSingleWriterToken)},
+          KYTESTORE_BUSY, peer + 1);
+  Execute(owner, Admit(batch, current), KYTESTORE_CONFLICT);
+  Execute(owner, ReleaseBatch(batch));
+}
+
+static void Aligned() {
+  for (uint64_t sequence :
+       std::array<uint64_t, 5>{1, UINT32_MAX, uint64_t{1} << 32, uint64_t{1} << 45, kSequenceLimit - 1}) {
+    BackPointer b{(kSequenceLimit - 1) << 16, kBlockMask - 1, kMaxFileBytes, sequence}, decoded;
+    Encoder e;
+    b.Append(e);
+    CHECK(e.bytes.size() == kDataHeader && decoded.Decode(e.bytes));
+    CHECK(decoded.inode == b.inode && decoded.index == b.index && decoded.grant == sequence &&
+          decoded.length == kMaxFileBytes);
+    e.bytes.pop_back();
+    CHECK(!decoded.Decode(e.bytes));
+  }
+  Config config;
+  Memory disk;
+  FileSystem fs(config, disk);
+  OK(fs.Open());
+  auto a = Exclusive(fs, "a"), b = Exclusive(fs, "b");
+  auto batch = NewStream(fs);
+  Execute(fs, CommitBatch(batch), KYTESTORE_INVALID_ARGUMENT);
+  WriteBlock(disk, batch, a, 0, 'a');
+  WriteBlock(disk, batch, b, 0, 'b');
+  WriteBlock(disk, batch, a, 0, 'z');
+  auto bad = batch;
+  bad.begin += length;
+  Execute(fs, CommitBatch(bad), KYTESTORE_CONFLICT);
+  bad.begin = 1;
+  Execute(fs, CommitBatch(bad), KYTESTORE_INVALID_ARGUMENT);
+  bad = batch;
+  --bad.published_end;
+  Execute(fs, CommitBatch(bad), KYTESTORE_OFFSET_MISMATCH);
+  bad = batch;
+  bad.blocks.pop_back();
+  Execute(fs, CommitBatch(bad), KYTESTORE_OFFSET_MISMATCH);
+  bad = batch;
+  bad.blocks[1].grant++;
+  Execute(fs, CommitBatch(bad), KYTESTORE_CLOSED);
+  Execute(fs, ReleaseBatch(batch), KYTESTORE_OFFSET_MISMATCH);
+  Execute(fs, CommitBatch(batch), KYTESTORE_CONFLICT, peer + 1);
+  CHECK(Execute(fs, {Op::Read, kRoot, "a"}).data.empty());
+  disk.watched = batch.id;
+  const auto opens = disk.opens;
+  Execute(fs, CommitBatch(batch));
+  Execute(fs, CommitBatch(batch));
+  CHECK(disk.opens == opens);
+  Execute(fs, CommitBatch(bad), KYTESTORE_CONFLICT);
+  CHECK(Execute(fs, {Op::Read, kRoot, "a"}).data == std::string(kMaxFileBytes, 'z'));
+  CHECK(Execute(fs, {Op::Read, kRoot, "b"}).data == std::string(kMaxFileBytes, 'b'));
+  CHECK(fs.Counters().data_storage_bytes == 3 * length && fs.Counters().data_live_bytes == 2 * length);
+  batch.begin = batch.End();
+  batch.blocks.clear();
+  WriteBlock(disk, batch, b, 0, 'n');
+  Execute(fs, CommitBatch(batch));
+  CHECK(Execute(fs, {Op::Read, kRoot, "b"}).data == std::string(kMaxFileBytes, 'n'));
+  CHECK(fs.Counters().data_storage_bytes == 4 * length && fs.Counters().data_live_bytes == 2 * length);
+  Execute(fs, ReleaseBatch(batch));
+  Execute(fs, ReleaseBatch(batch));
+  Execute(fs, CommitBatch(batch), KYTESTORE_CONFLICT);
+}
+
+// MS can already expose a longer prefix while the first NM RPC is queued.
+static void PipelinedPrefixes() {
+  Config config;
+  Memory disk;
+  FileSystem fs(config, disk);
+  OK(fs.Open());
+  auto writer = Exclusive(fs, "file");
+  auto first = NewStream(fs);
+  for (size_t i = 0; i < direct::AlignedBatch::kPublishBlocks; ++i) WriteBlock(disk, first, writer, i, 'a');
+  direct::AlignedBatch second{first.id, first.End(), {}};
+  WriteBlock(disk, second, writer, 0, 'b');
+  auto oversized = first;
+  oversized.blocks.push_back(second.blocks.front());
+  oversized.published_end = second.End();
+  Execute(fs, CommitBatch(oversized), KYTESTORE_INVALID_ARGUMENT);
+  Execute(fs, CommitBatch(second), KYTESTORE_CONFLICT);
+  disk.watched = first.id;
+  const auto opened = disk.opens;
+  Execute(fs, CommitBatch(first));
+  Execute(fs, CommitBatch(first));
+  Execute(fs, CommitBatch(second));
+  Execute(fs, CommitBatch(first), KYTESTORE_CONFLICT);
+  CHECK(disk.opens == opened);
+  Execute(fs, ReleaseBatch(second));
+  CHECK(disk.opens > opened);
+  CHECK(Execute(fs, {Op::PRead, kRoot, "file", 0, {}, kMaxFileBytes}).data == std::string(kMaxFileBytes, 'b'));
+}
+
+static void RestartAligned(bool prefix, bool lose_ack) {
+  Config cfg;
+  cfg.verify_on_open = true;
+  Memory disk;
+  uint64_t now = 1000;
+  OpenToken file, other;
+  direct::AlignedBatch batch;
+  {
+    FileSystem owner(cfg, disk, [&] { return now; });
+    OK(owner.Open());
+    file = Exclusive(owner, "first");
+    other = Exclusive(owner, "second");
+    batch = NewStream(owner);
+    if (prefix) {
+      WriteBlock(disk, batch, file, 0, 'a');
+      Execute(owner, CommitBatch(batch));
+      batch.begin = batch.End();
+      batch.blocks.clear();
+    }
+    WriteBlock(disk, batch, other, 0, 'x');
+    WriteBlock(disk, batch, file, 0, 'b');
+    WriteBlock(disk, batch, file, 0, 'c');
+    // Crash during allocation, before an empty stream can open at MS.
+    NewStream(owner);
+    Execute(owner, Admit(batch, file));
+  }
+  now += kFileLeaseMs + 1;
+  if (lose_ack) {
+    // The first Sync installs the replacement head, the next commits
+    // the replayed prefix. Lose its reply and restart the NM again.
+    int writes = 0;
+    disk.faults.after_sync = [&] { return ++writes == 2 ? Error(KYTESTORE_OUTCOME_UNKNOWN) : Status{}; };
+    FileSystem failed(cfg, disk, [&] { return now; });
+    CHECK(failed.Open().code == KYTESTORE_OUTCOME_UNKNOWN);
+    disk.faults.after_sync = {};
+  }
+  for (int round = 0; round < 2; ++round) {
+    FileSystem owner(cfg, disk, [&] { return now; });
+    OK(owner.Open());
+    Stats stats;
+    CHECK(DecodeStats(Execute(owner, {Op::Stats}).data, stats));
+    CHECK(!stats.data_writing && stats.data_segments == 1 && stats.data_live_bytes == 2 * length);
+    CHECK(stats.data_storage_bytes == batch.End());
+    CHECK(Execute(owner, {Op::Read, kRoot, "first"}).data == std::string(kMaxFileBytes, 'c'));
+    CHECK(Execute(owner, {Op::Read, kRoot, "second"}).data == std::string(kMaxFileBytes, 'x'));
+    Execute(owner, CommitBatch(batch), KYTESTORE_CONFLICT);
+    Execute(owner, Admit(batch, file), KYTESTORE_CONFLICT);
+  }
+}
+
+static void FencedTail() {
+  Config cfg;
+  Memory disk;
+  uint64_t now = 100;
+  FileSystem owner(cfg, disk, [&] { return now; });
+  OK(owner.Open());
+  auto file = Exclusive(owner, "file");
+  auto batch = NewStream(owner);
+  WriteBlock(disk, batch, file, 0, 'a');
+  disk.faults.busy_data = batch.id;
+  Request recover{Op::RecoverLease, kRoot, "file", file.inode, EncodeGrant(file.token & ~kSingleWriterToken)};
+  Execute(owner, recover, KYTESTORE_BUSY, peer + 1);
+  now += kFileLeaseMs + 1;
+  Request reopen{Op::OpenFile, kRoot, "file", 0, {}, kOpenSingleWriter};
+  Execute(owner, reopen, KYTESTORE_BUSY, peer + 1);
+  auto maintain = [&] {
+    Reply result;
+    OK(owner.Apply({Op::Maintain}, result));
+    OK(owner.Commit(0));
+  };
+  maintain();
+  Execute(owner, reopen, KYTESTORE_BUSY, peer + 1);
+  disk.faults.busy_data = {};
+  now += 1001;
+  maintain();
+  maintain();
+  Execute(owner, reopen, KYTESTORE_OK, peer + 1);
+  Execute(owner, CommitBatch(batch), KYTESTORE_CONFLICT);
+  CHECK(Execute(owner, {Op::Read, kRoot, "file"}).data == std::string(kMaxFileBytes, 'a'));
+}
+
+// The first stream stays busy for longer than the backoff between every
+// turn. Recovery must still replay the second stream across two batches.
+static void IndependentTails() {
+  Config cfg;
+  Memory disk;
+  uint64_t now = 1000;
+  {
+    FileSystem owner(cfg, disk, [&] { return now; });
+    OK(owner.Open());
+    auto a = Exclusive(owner, "a"), b = Exclusive(owner, "b");
+    auto blocked = NewStream(owner), available = NewStream(owner);
+    WriteBlock(disk, blocked, a, 0, 'A');
+    for (unsigned i = 0; i < kMaxBatch; i++) WriteBlock(disk, available, b, 0, 'B');
+    WriteBlock(disk, available, b, 0, 'C');
+    disk.faults.busy_data = blocked.id;
+  }
+  FileSystem owner(cfg, disk, [&] { return now; });
+  OK(owner.Open());
+  auto step = [&] {
+    now += 1500;
+    Reply result;
+    OK(owner.Apply({Op::Maintain}, result));
+    OK(owner.Commit(0));
+    return Execute(owner, {Op::Read, kRoot, "b"}).data;
+  };
+  CHECK(step() == std::string(kMaxFileBytes, 'B'));
+  CHECK(step() == std::string(kMaxFileBytes, 'C'));
+  CHECK(Execute(owner, {Op::Read, kRoot, "a"}).data.empty());
+  disk.faults.busy_data = {};
+  step();
+  step();
+  CHECK(Execute(owner, {Op::Read, kRoot, "a"}).data == std::string(kMaxFileBytes, 'A'));
+}
+
+static void DamagedTail() {
+  for (int fault : {0, 1, 2, 3}) {
+    Config cfg;
+    Memory disk;
+    direct::AlignedBatch batch;
+    {
+      FileSystem owner(cfg, disk);
+      OK(owner.Open());
+      auto token = Exclusive(owner, "test");
+      batch = NewStream(owner);
+      if (fault == 2) token.token++;
+      WriteBlock(disk, batch, token, 0, 'x');
+      std::string& bytes = *disk.objects.at(batch.id);
+      if (fault == 0) bytes.pop_back();
+      if (fault == 1) bytes[0] ^= 1;
+      if (fault == 3) {
+        Execute(owner, CommitBatch(batch));
+        bytes.clear();
+      }
+    }
+    FileSystem owner(cfg, disk);
+    auto s = owner.Open();
+    CHECK(s.code == (fault == 2 ? KYTESTORE_CLOSED : KYTESTORE_CORRUPTION));
+    CHECK(disk.objects.contains(batch.id));
+  }
+}
+
 void Publication() {
   Config config;
   Memory disk;
@@ -195,6 +535,15 @@ void Bounds() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::BlobPool();
+  neofs::test::Aligned();
+  neofs::test::PipelinedPrefixes();
+  for (bool prefix : {false, true})
+    for (bool lost : {false, true}) neofs::test::RestartAligned(prefix, lost);
+  neofs::test::RevokedWriter();
+  neofs::test::FencedTail();
+  neofs::test::IndependentTails();
+  neofs::test::DamagedTail();
   neofs::test::Publication();
   neofs::test::CompareBeforePublish();
   neofs::test::Bounds();

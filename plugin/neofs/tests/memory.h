@@ -18,6 +18,7 @@ inline Reply Run(RawIndex& d, const Request& r, int code = KYTESTORE_OK) {
 }
 
 struct Faults {
+  SegmentId busy_data{};                              // An older SDK still holds the MS append lease on this Blob.
   std::function<Status(SegmentId, bool)> start_data;  // Defer accepted data writes to FinishWrite when installed.
   std::function<Status(SegmentId, uint64_t)> before_append;  // Fail a specific handle and offset.
   unsigned unavailable_stats = 0;                            // Reject this many attempts to read the published head.
@@ -112,6 +113,9 @@ class Memory final : public LeasedBackend {
     if (!live) return Error(KYTESTORE_UNAVAILABLE);
     if (head) out = std::make_unique<MemorySegment>(active, head, faults, frozen);
     return {};
+  }
+  Status RecoverData(SegmentId id, std::unique_ptr<Segment>& out) override {
+    return id == faults.busy_data ? Error(KYTESTORE_BUSY) : Open(id, out);
   }
   Status Open(SegmentId id, std::unique_ptr<Segment>& out) override {
     if (!objects.contains(id)) return Error(KYTESTORE_NOT_FOUND);

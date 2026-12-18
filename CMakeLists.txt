@@ -175,7 +175,8 @@ install(DIRECTORY include/kytestore DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMP
 install(FILES "${kyte_version_include}/kytestore/version.h" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/kytestore COMPONENT SDK)
 install(FILES docs/design/sdk.md docs/design/sdk-examples.md docs/design/service-discovery.md docs/design/plugin-runtime.md DESTINATION share/doc/kytestore COMPONENT SDK)
 # Preserve the relative links an operator follows from the architecture and workload guides.
-install(FILES README.md CONTRIBUTING.md LICENSE THIRD_PARTY.md TODO.md DESTINATION . COMPONENT ServerDocs)
+install(FILES README.md USER_SKILLS.md CONTRIBUTING.md CODING_RULES.md LICENSE THIRD_PARTY.md TODO.md
+        DESTINATION . COMPONENT ServerDocs)
 install(DIRECTORY docs releases assets DESTINATION . COMPONENT ServerDocs
         PATTERN ".gitkeep" EXCLUDE PATTERN "docs/discussion" EXCLUDE PATTERN "docs/discussions" EXCLUDE)
 install(FILES tools/aiops/skills.md DESTINATION aiops COMPONENT ServerDocs)

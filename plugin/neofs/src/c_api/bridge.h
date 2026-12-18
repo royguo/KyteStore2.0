@@ -29,7 +29,8 @@ struct neofs_batch {
   std::vector<neofs::sdk::BatchResult> rows;  // Owns all returned payloads.
 };
 struct neofs_future {
-  std::variant<std::future<neofs::sdk::ReadResult>, std::future<neofs::sdk::ReadBatchResult>>
+  std::variant<std::future<neofs::sdk::Status>, std::future<neofs::sdk::ReadResult>,
+               std::future<neofs::sdk::ReadBatchResult>>
       result;  // Single consumption.
 };
 

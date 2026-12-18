@@ -61,19 +61,28 @@ Status Files::Install(Inode id, File& file, std::span<const DataLog::Pending> wr
 Status FileSystem::DataRequest(const Request& r, Reply& out) {
   using namespace direct;
   const auto now = Now();
-  auto& grants = journal_.outputs;
+  auto& grants = journal_.blobs.writing;
   if (!r.sender) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.op == Op::AllocateData) {
-    if (grants.size() >= 4096) return Error(KYTESTORE_BUSY);
     auto next = journal_.Next();
     if (next >= kSequenceLimit - kReserved) return Error(KYTESTORE_NO_SPACE);
-    std::unique_ptr<Segment> blob;
-    auto s = journal_.Storage().CreateData(blob);
+    SegmentId id;
+    auto s = journal_.blobs.Allocate(journal_.Storage(), now, r.sender, next, next + kReserved, id);
     if (!s.ok()) return s;
-    auto id = blob->Id();
-    grants.emplace(id, Journal::Grant{r.sender, next, next + kReserved, 0, now + kFileLeaseMs});
-    // A crash before publication loses both this reservation and the right
-    // to publish it. Any subsequent checkpoint includes the high water mark.
+    // Only streams with early acknowledgements need a durable grant.
+    // The sequencer commits this row before returning the Blob ID.
+    if (r.limit == kDeferred) {
+      Tables t(journal_);
+      Encoder record;
+      record.U64(r.sender);
+      s = t.Put(kWritingBlobs, id.low, id.high, std::move(record.bytes));
+      if (s.ok()) s = t.Stage(config_.capacity);
+      if (!s.ok()) {
+        grants.erase(id);
+        return s;
+      }
+      grants.at(id).durable = true;
+    }
     journal_.AdvanceTo(next + kReserved);
     Encoder e;
     e.U32(kVersion);
@@ -84,18 +93,42 @@ Status FileSystem::DataRequest(const Request& r, Reply& out) {
     out.data = std::move(e.bytes);
     return {};
   }
-  if (r.op == Op::ReleaseData) {
+  if (r.op == Op::ReleaseData || (r.op == Op::InspectData && r.limit == kDeferred)) {
     Decoder d(r.data);
     if (d.U32() != kVersion) return Error(KYTESTORE_INVALID_ARGUMENT);
     SegmentId id{d.U64(), d.U64()};
-    if (!d.Done()) return Error(KYTESTORE_INVALID_ARGUMENT);
     auto it = grants.find(id);
-    if (it != grants.end() && it->second.peer == r.sender) {
-      grants.erase(it);
-      data_.ReconsiderGarbage();
+    if (r.op == Op::InspectData) {
+      // Before accepting a new writer on this append session, prove that
+      // both its lease and the issued Blob survived any recovery race.
+      if (it == grants.end() || !it->second.durable || it->second.peer != r.sender || it->second.draining ||
+          it->second.until <= now)
+        return Error(KYTESTORE_CONFLICT);
+      if (!d.Left() || d.Left() % 16 || d.Left() / 16 > kMaxBatch) return Error(KYTESTORE_INVALID_ARGUMENT);
+      Tables t(journal_);
+      while (d.Left()) {
+        const auto inode = d.U64(), token = d.U64();
+        if (!Local(inode) || !(token & kSingleWriterToken) || token & kReadOnlyPin)
+          return Error(KYTESTORE_INVALID_ARGUMENT);
+        auto s = CheckOpen(t, inode, token, r.sender);
+        if (!s.ok()) return s;
+      }
+      return {};
     }
+    if (!d.Done()) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (it == grants.end() || it->second.peer != r.sender) return {};
+    if (it->second.durable) {
+      if (r.limit != kDeferred) return Error(KYTESTORE_CONFLICT);
+      std::unique_ptr<Segment> blob;
+      auto s = journal_.Storage().Open(id, blob);
+      if (!s.ok()) return s;
+      if (blob->Size() != it->second.end) return Error(KYTESTORE_OFFSET_MISMATCH);
+      return RetireStream(id);
+    }
+    if (journal_.blobs.Release(id, r.sender)) data_.ReconsiderGarbage();
     return {};
   }
+  if (r.limit == kDeferred) return PublishAligned(r);
   Transfer transfer;
   const bool inspect = r.op == Op::InspectData;
   if (!transfer.Decode(r.data) || inspect != transfer.parts.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -114,7 +147,8 @@ Status FileSystem::DataRequest(const Request& r, Reply& out) {
         (sum += p.end - p.begin) > kMaxBytes + 2 * kMaxRangeBytes)
       return Error(KYTESTORE_INVALID_ARGUMENT);
     auto it = grants.find(p.id);
-    if (it == grants.end() || it->second.peer != r.sender || it->second.until <= now || it->second.end != p.begin)
+    if (it == grants.end() || it->second.durable || it->second.peer != r.sender || it->second.until <= now ||
+        it->second.end != p.begin)
       return Error(KYTESTORE_CONFLICT);
     if (!reserved) reserved = it->second.next;
     std::unique_ptr<Segment> durable;
@@ -181,7 +215,7 @@ Status FileSystem::DataRequest(const Request& r, Reply& out) {
         if (binding.parent != r.parent || binding.name != row.name || binding.size != transfer.total)
           return Error(KYTESTORE_CONFLICT);
       } else {
-        auto s = replace_batch ? CheckWriters(tables, row.inode) : CheckOpen(tables, row.inode, row.token);
+        auto s = replace_batch ? CheckWriters(tables, row.inode) : CheckOpen(tables, row.inode, row.token, r.sender);
         if (!s.ok()) return s;
       }
       auto s = files.Load(row.inode, file);

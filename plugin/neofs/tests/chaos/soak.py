@@ -102,6 +102,7 @@ def exercise(args, work):
                         if line.startswith("NeoFS gc "):
                             check_gc_sample(line, shard)
                         if line.startswith(("NeoFS recovered ", "NeoFS recovering ", "NeoFS lease lost ",
+                                            "NeoFS recovery_wait ", "NeoFS recovery_stage ", "NeoFS publish failed ",
                                             "NeoFS gc ", "NeoFS gc_sweep ", "NeoFS gc_snapshot ")):
                             event("owner", shard=shard, epoch=epoch[shard], diagnostic=line.strip())
 
@@ -144,6 +145,10 @@ def exercise(args, work):
               jitter_ms=args.jitter_ms, disk_mib=args.disk_mib)
         start(0)
         start(1)
+        if args.writer_rounds:
+            from writer_chaos import exercise_writers
+            exercise_writers(args, work, env, cluster, owners, start, event, diagnostics)
+            return
         if args.stream_rounds:
             from stream_chaos import exercise_streams
             exercise_streams(args, work, env, cluster, owners, start, event, diagnostics)
@@ -314,6 +319,8 @@ def main():
     parser.add_argument("--deltas", choices=("on", "off"), default="on")
     parser.add_argument("--interrupt-ingest", action="store_true",
                         help="also kill an owner with concurrent imports pending and reconcile all names")
+    parser.add_argument("--writer-rounds", type=int, default=0,
+                        help="exercise asynchronous writers, publication failures, takeover and cold verification")
     parser.add_argument("--stream-rounds", type=int, default=0,
                         help="run the large-file kill, resume, concurrent read and GC test instead of timed faults")
     parser.add_argument("--mixed", action="store_true", help="include batch reads, creates, ingests, overwrites, renames, deletes and live pagination")
@@ -321,6 +328,9 @@ def main():
     parser.add_argument("--seed", type=int, default=192)
     parser.add_argument("--report", type=Path, help="new JSON lines report, defaults to stdout")
     args = parser.parse_args()
+    if not 0 <= args.writer_rounds <= 16 or (args.writer_rounds and
+            (args.stream_rounds or not 1 << 20 <= args.segment_bytes <= 4 << 20)):
+        parser.error("use 1..16 writer rounds, 1..4 MiB segments and no stream rounds")
     if args.interrupt_ingest and not args.stream_rounds:
         parser.error("--interrupt-ingest requires --stream-rounds")
     if not 0 <= args.stream_rounds <= 10000:
@@ -328,7 +338,7 @@ def main():
     if not 0 <= args.per_mille <= 1000:
         parser.error("choose --per-mille in [0, 1000]")
     try:
-        args.plan = [] if args.stream_rounds else schedule(args.seconds, args.interval, args.faults.split(","), args.seed, args.jitter_ms)
+        args.plan = [] if (args.stream_rounds or args.writer_rounds) else schedule(args.seconds, args.interval, args.faults.split(","), args.seed, args.jitter_ms)
     except ValueError as error:
         parser.error(str(error))
     if args.report and args.report.exists():
@@ -339,7 +349,7 @@ def main():
         except BaseException:
             for path in sorted(Path(tmp).glob("*.log")):
                 lines = path.read_text(errors="replace").splitlines()
-                events = [line for line in lines if "NeoFS " in line or "ERROR" in line or "WARN" in line]
+                events = [line for line in lines if "NeoFS " in line or "ERROR" in line or "WARN" in line or "failed" in line]
                 if events:
                     print(path.name, "\n".join(events[-12:])[-1400:], file=sys.stderr)
             raise
