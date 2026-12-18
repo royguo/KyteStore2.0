@@ -11,8 +11,13 @@
 
 namespace neofs::components {
 class TimedWorker;
-}
+template <typename T>
+class BatchQueue;
+}  // namespace neofs::components
 
+namespace neofs {
+struct Resources;
+}
 namespace neofs::sdk::internal {
 class TokenRenewal;
 // Append borrows caller bytes until the CS acknowledgement. Only exclusive
@@ -20,10 +25,12 @@ class TokenRenewal;
 class DataWriter {
  public:
   using Send = std::function<Status(uint16_t, const Request&, Reply&)>;
-  DataWriter(const kytestore::Sdk& sdk, const FilesystemInfo& fs, const ShardRoutes& routes, TokenRenewal&, Send send);
+  DataWriter(const kytestore::Sdk& sdk, const FilesystemInfo& fs, const ShardRoutes& routes, TokenRenewal&,
+             const Resources&, Send send);
   ~DataWriter();
   static bool External(const Request&);
-  Status Write(uint16_t shard, const Request&, Reply&, std::span<const Inode> targets = {}, bool defer = false);
+  Status Write(uint16_t shard, const Request&, Reply&, std::span<const Inode> targets = {}, bool defer = false,
+               bool more = false);
   Status Flush(uint16_t shard, OpenToken, const Request* ranges = nullptr);
   Status Flush(uint16_t shard, const Request& r) {
     return Flush(shard, OpenToken{r.parent, r.token}, r.handle_ranges ? &r : nullptr);
@@ -40,7 +47,11 @@ class DataWriter {
   Status Commit(uint16_t, const Request&, Reply&, uint64_t blob, uint64_t end, size_t count);
   Status Submit(uint16_t, Lane&, std::span<Job*>, bool inspect);
   Status Start(uint16_t, Lane&, uint64_t owner, bool durable = false);
-  Status Publish(uint16_t, Lane&);
+  struct Flight;
+  struct Delivery;
+  void Publish(uint16_t, Flight&) noexcept;
+  Status Seal(uint16_t, Lane&);
+  Status Collect(Lane&, bool all = false);
   Status AppendAligned(uint16_t, Lane&, std::span<Job*>);
   void Abort(Lane&, kytestore_status_t);
   Status Drain(uint16_t, Lane&);
@@ -55,10 +66,11 @@ class DataWriter {
   TokenRenewal& opens_;                // Grant lifetime and sticky errors, shared with the renewal loop.
   std::atomic<bool> deferred_{false};  // Read-only clients never need to look up a writer lane.
   Send send_;                          // Metadata-only RPC through the existing peer pool.
-  std::unique_ptr<components::TimedWorker> background_;        // One lazy worker shared by all shard streams.
-  std::atomic<uint64_t> prefetched_{0}, used_{0};              // Speculative opens and useful rollovers.
-  std::mutex mutex_;                                           // Only guards the lane map.
-  std::unordered_map<uint16_t, std::shared_ptr<Lane>> lanes_;  // One FIFO per active shard.
+  std::unique_ptr<components::TimedWorker> background_;           // One lazy worker shared by all shard streams.
+  std::unique_ptr<components::BatchQueue<Delivery>> publishers_;  // Per-shard FIFO with a shared SDK budget.
+  std::atomic<uint64_t> prefetched_{0}, used_{0};                 // Speculative opens and useful rollovers.
+  std::mutex mutex_;                                              // Only guards the lane map.
+  std::unordered_map<uint16_t, std::shared_ptr<Lane>> lanes_;     // One FIFO per active shard.
   std::atomic<uint64_t> bytes_{0}, appends_{0}, syncs_{0}, commits_{0},
       errors_{0};  // Physical record bytes and operation counts.
   std::atomic<uint64_t> append_us_{0}, sync_us_{0}, publish_us_{0},

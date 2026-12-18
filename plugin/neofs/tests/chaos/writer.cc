@@ -123,7 +123,7 @@ static void Writer(Client& c, const Path& dir, const std::string& mode, uint64_t
     return;
   }
   OpenOptions create{.create = true, .exclusive = true, .writer_mode = WriterMode::kExclusive};
-  FileHandle h, other;
+  FileHandle h, other, neighbor;
   OK(c.OpenFile(name, h, create));
   OK(c.PWrite(h, 0, Payload(seed, 0)));
   OK(c.FSync(h));
@@ -133,6 +133,9 @@ static void Writer(Client& c, const Path& dir, const std::string& mode, uint64_t
     return;
   }
   if (mode == "barrier") {
+    OK(c.OpenFile(Name(c, seed + 1000000, shard), neighbor, create));
+    OK(c.PWrite(neighbor, 0, std::string(kMaxFileBytes, 'a')));
+    OK(c.FSync(neighbor));
     OK(c.OpenFile(Name(c, seed, 1 - shard), other, create));
     OK(c.PWrite(other, 0, Payload(seed, 0)));
     OK(c.FSync(other));
@@ -140,7 +143,8 @@ static void Writer(Client& c, const Path& dir, const std::string& mode, uint64_t
   Mark(dir, "ready");
   Wait(dir, "go");
   auto before = c.GetClientStats();
-  auto bytes = Payload(seed, 1);
+  const bool overlap = mode == "barrier" || mode == "lost";
+  auto bytes = Payload(seed, overlap ? 7 : 1);
   auto f = c.PWriteAsync(h, 0, bytes);
   bytes.clear();
   OK(f.get());
@@ -151,6 +155,21 @@ static void Writer(Client& c, const Path& dir, const std::string& mode, uint64_t
     Wait(dir, "unexpected");
     CHECK(false);
   }
+  if (overlap) {
+    // The controller has stopped this NM. Wait until MS confirms prefix
+    // one, then overwrite it on the same stream. The second CS receipt
+    // must not wait for NM. Cold reopen must see the second version.
+    auto until = std::chrono::steady_clock::now() + 2s;
+    while (c.GetClientStats().direct_syncs == before.direct_syncs) {
+      CHECK(std::chrono::steady_clock::now() < until);
+      std::this_thread::sleep_for(1ms);
+    }
+    OK(c.PWriteAsync(h, 0, Payload(seed, 1)).get());
+    auto overlap_stats = c.GetClientStats();
+    CHECK(overlap_stats.direct_appends == before.direct_appends + 2);
+    CHECK(overlap_stats.direct_publishes == before.direct_publishes);
+    Mark(dir, "overlapped");
+  }
   if (mode == "barrier") {
     // The background publisher for the paused shard may be blocked. An
     // independent shard must still be able to force its own publication.
@@ -160,8 +179,25 @@ static void Writer(Client& c, const Path& dir, const std::string& mode, uint64_t
     Mark(dir, "independent");
   }
   Mark(dir, "syncing");
-  auto s = c.FSync(h);
+  Status s;
+  if (mode == "barrier") {
+    // FSync waits for this file's prefix, not under the shard append
+    // mutex. The controller keeps NM stopped until the neighbor returns.
+    auto barrier = std::async(std::launch::async, [&] { return c.FSync(h); });
+    CHECK(barrier.wait_for(50ms) == std::future_status::timeout);
+    OK(c.PWriteAsync(neighbor, 0, std::string(kMaxFileBytes, 'b')).get());
+    Mark(dir, "neighbor");
+    s = barrier.get();
+  } else {
+    s = c.FSync(h);
+  }
   Mark(dir, "returned");
+  if (mode == "barrier") {
+    std::string got;
+    OK(c.PRead(neighbor, 0, kMaxFileBytes, got));
+    CHECK(got == std::string(kMaxFileBytes, 'b'));
+    OK(c.CloseFile(neighbor));
+  }
   if (mode == "barrier" || mode == "ms") {
     OK(s);
     OK(c.CloseFile(h));

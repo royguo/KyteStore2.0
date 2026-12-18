@@ -70,7 +70,8 @@ struct FileHandle::State {
     do {
       auto start = file->position;
       auto part = bytes.substr(0, kMaxRangeBytes);
-      auto s = file->append ? ops.Append(file->key, part, start) : ops.PWrite(file->key, start, part);
+      auto s = file->append ? ops.Append(file->key, part, start)
+                            : ops.PWrite(file->key, start, part, part.size() < bytes.size());
       if (!s.ok()) return s;
       if (!part.empty()) file->position = start + part.size();
       confirmed += part.size();

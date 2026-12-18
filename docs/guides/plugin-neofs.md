@@ -200,11 +200,17 @@ sequenceDiagram
         CS-->>SDK: Append acknowledged
     end
     alt Batch deadline, size limit, rollover or barrier
-        SDK->>MS: SyncBlobMeta
-        SDK->>NM: Publish contiguous block descriptors
-        NM->>MS: Confirm Blob length
-        NM->>Meta: Commit extents, live bytes and ACK position together
-        NM-->>SDK: Publication confirmed
+        SDK->>MS: SyncBlobMetaAsync in append order
+        MS-->>SDK: Confirm the published end offset
+        par Publish metadata in the background
+            SDK->>NM: Publish descriptors and confirmed end offset
+            NM->>NM: Validate writer, stream and contiguous prefix
+            NM->>Meta: Commit extents, live bytes and ACK position together
+            NM-->>SDK: Publication confirmed
+        and Continue appending
+            SDK->>CS: Append the next group
+            CS-->>SDK: Append acknowledged
+        end
     else Writer crashes before publication
         NM->>MS: Acquire append session after the old session ends
         NM->>CS: Read from committed ACK position to stable EOF
@@ -212,7 +218,11 @@ sequenceDiagram
     end
 ```
 
-The SDK schedules publication after 5 ms or at 64 blocks. The timer gives no upper bound under load. The ACK position is the first byte whose mapping is still outstanding. A restart uses the last journaled position, including zero for a newly issued Blob. NM processes at most 64 records per recovery turn. It keeps the Blob out of GC until the tail is accounted for. An incomplete record, an invalid writer or an EOF below the committed position stops recovery. Preserve the Blob and the logs for diagnosis.
+An append carries up to 64 full blocks. Background publication groups up to 256 blocks (1 MiB of user data), normally on a 5 ms timer. The SDK can keep intermediate parts of a single sequential write together for up to 100 ms before scheduling publication. The timer gives no upper bound under load. Eight outstanding batches on one stream or pressure on the SDK queue can delay the next append. The same Blob handle orders MS syncs with appends, while a previous NM acknowledgement can overlap the next append.
+
+The NM trusts the owning SDK's MS-confirmed end offset for this operation. Opening the Data Blob for every publication could observe an already longer prefix. The NM still checks the actual length at stream release and during recovery.
+
+The ACK position is the first byte whose mapping is still outstanding. A restart uses the last journaled position, including zero for a newly issued Blob. NM processes at most 64 records per recovery turn. It keeps the Blob out of GC until the tail is accounted for. An incomplete record, an invalid writer or an EOF below the committed position stops recovery. Preserve the Blob and the logs for diagnosis.
 
 If a deferred append or publication fails, the SDK stops renewing the affected Writer Tokens and reports the error at a barrier. The outcome can be uncertain. Preserve the SDK logs, discard the affected handles and [recover the writer](#recover-a-writer). Check the affected file range before writing through a new handle. Recovery can drain other streams of the same SDK on the shard. A new grant can use the existing SDK.
 

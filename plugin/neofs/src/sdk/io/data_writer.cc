@@ -5,26 +5,31 @@
 #include <cstring>
 #include <deque>
 #include <future>
+#include <optional>
 #include <set>
 
+#include "components/batch_queue.h"
 #include "components/timed_worker.h"
 #include "format/aligned_batch.h"
 #include "format/direct.h"
+#include "resources.h"
 #include "sdk/lease/token_renewal.h"
 #include "storage/append.h"
+#include "storage/publication.h"
 
 namespace neofs::sdk::internal {
 using WriteClock = std::chrono::steady_clock;
 struct DataWriter::Stream {
-  SegmentId id;                    // NM-issued segment, bound to a peer and shard.
-  bool durable = false;            // This stream accepts only replayable full blocks.
-  uint64_t owner = 0;              // CO identity at allocation.
-  uint64_t next = 0, last = 0;     // Reserved inode sequence interval.
-  uint64_t end = 0;                // Frontier published to NM.
-  uint32_t limit = 0;              // Maximum bytes in an inode.
-  WriteClock::time_point touched;  // Conservative start of last publication.
-  std::set<uint64_t> admitted;     // Tokens checked by NM after MS granted this append session.
-  kytestore::BlobHandle blob;      // Append lease, never transferred between clients.
+  SegmentId id;                              // NM-issued segment, bound to a peer and shard.
+  bool durable = false;                      // This stream accepts only replayable full blocks.
+  uint64_t owner = 0;                        // CO identity at allocation.
+  uint64_t next = 0, last = 0;               // Reserved inode sequence interval.
+  kytestore_status_t failed = KYTESTORE_OK;  // Publisher only. Never install a prefix after a failed predecessor.
+  uint64_t end = 0;                          // Frontier published to NM.
+  uint32_t limit = 0;                        // Maximum bytes in an inode.
+  WriteClock::time_point touched;            // Conservative start of last publication.
+  std::set<uint64_t> admitted;               // Tokens checked by NM after MS granted this append session.
+  kytestore::BlobHandle blob;                // Append lease, never transferred between clients.
   ~Stream() {
     if (id.low) blob.Close();
   }
@@ -34,11 +39,37 @@ struct DataWriter::Job {
   Reply& reply;                    // Caller-owned output.
   std::span<const Inode> targets;  // Pinned name bindings for a whole-file batch, in row order.
   size_t blocks;      // Eligible full blocks under a live exclusive token. Zero requires synchronous publication.
+  bool more;          // Another part of this sequential Write follows immediately.
   Status status{};    // Metadata publication result.
   bool done = false;  // Protected by lane mutex.
 };
+// A sealed prefix owns only addresses. The Blob callback never takes
+// the append gate. The publisher can retire a prefix even while the next
+// CS append or an explicit barrier is waiting under that gate.
+struct DataWriter::Flight {
+  direct::AlignedBatch batch;      // Ordered addresses and the MS receipt filled by the publisher.
+  Publication sync{false};         // Keeps the output and callback alive until the MS receipt arrives.
+  WriteClock::time_point started;  // Sync submission, for latency accounting.
+  WriteClock::time_point sent;     // Conservative lease start, set before sending to NM.
+  Stream* stream;                  // Pinned by the lane until every delivery has completed.
+  Status status{};                 // Published to the foreground by the release store to done.
+  std::atomic<bool> done{false};   // Release to all barriers and the foreground collector.
+};
+struct DataWriter::Delivery {
+  std::optional<uint32_t> key;     // Shard zero is a real scheduling key.
+  uint64_t weight;                 // Bytes charged to this SDK's background work budget.
+  std::shared_ptr<Flight> flight;  // Owns the encoded addresses through completion.
+  void Publish() {
+    flight->done.store(true, std::memory_order_release);
+    flight->done.notify_all();
+  }
+};
 struct DataWriter::Lane : std::enable_shared_from_this<Lane> {
-  std::mutex io;                               // Serialize the leader, publication timer and explicit barriers.
+  std::mutex io;  // Foreground order, timer handoff and barriers only. Never taken by a publisher.
+  static constexpr size_t kMaxFlights = 8;     // At most eight 1 MiB payloads, retained as descriptors only.
+  std::deque<std::shared_ptr<Flight>> sealed;  // Oldest first, pinned until collection under io.
+  WriteClock::time_point first;                // First successful append in the current unsealed prefix.
+  bool more = false;                           // An in-progress sequential Write can coalesce up to the size cap.
   direct::AlignedBatch pending;                // Only immutable addresses survive a caller's return.
   std::atomic<bool> dirty{false};              // A pending batch pins this lane until publication or recovery.
   bool idle_check = false;                     // One delayed close check per active exclusive stream.
@@ -51,13 +82,24 @@ struct DataWriter::Lane : std::enable_shared_from_this<Lane> {
   std::unique_ptr<Stream> stream;              // Exclusive to the queue head.
 };
 DataWriter::DataWriter(const kytestore::Sdk& sdk, const FilesystemInfo& fs, const ShardRoutes& routes,
-                       TokenRenewal& opens, Send send)
+                       TokenRenewal& opens, const Resources& resources, Send send)
     : sdk_(sdk),
       fs_(fs),
       routes_(routes),
       opens_(opens),
       send_(std::move(send)),
-      background_(std::make_unique<components::TimedWorker>(256)) {}
+      background_(std::make_unique<components::TimedWorker>(256)) {
+  using Queue = components::BatchQueue<Delivery>;
+  // Two independent shards must be able to publish even on a one-core
+  // client. These workers sleep on IO and are created only on demand.
+  publishers_ = std::make_unique<Queue>(
+      std::clamp(resources.parallelism, 2u, 8u), 512, resources.work_bytes / 8, [](auto, auto) { return 1; },
+      [this](Queue::Group& group) {
+        auto& item = group.front();
+        Publish(*item.key, *item.flight);
+      },
+      0, components::KeyOrder::Serial);
+}
 DataWriter::~DataWriter() {
   background_->Stop();
   for (auto& [shard, lane] : lanes_) {
@@ -70,6 +112,7 @@ DataWriter::~DataWriter() {
       // A durable writing row lets the owner recover through process shutdown.
     }
   }
+  publishers_.reset();
 }
 bool DataWriter::External(const Request& r) {
   if (r.op == Op::Ingest) return true;
@@ -196,7 +239,8 @@ static bool Joinable(const Request& r) {
   return r.op == Op::PWrite && r.direct && r.token && r.batch.empty() && r.destination % kMaxFileBytes == 0 &&
          r.Bytes().size() == kMaxFileBytes;
 }
-Status DataWriter::Write(uint16_t shard, const Request& req, Reply& reply, std::span<const Inode> targets, bool defer) {
+Status DataWriter::Write(uint16_t shard, const Request& req, Reply& reply, std::span<const Inode> targets, bool defer,
+                         bool more) {
   std::shared_ptr<Lane> lane, idle;
   {
     std::lock_guard held(mutex_);
@@ -216,7 +260,7 @@ Status DataWriter::Write(uint16_t shard, const Request& req, Reply& reply, std::
   idle.reset();  // Closing a Blob can wait for IO.
   const size_t blocks = defer && req.direct ? FullBlocks(req) : 0;
   defer = blocks && blocks * direct::AlignedBatch::kStride <= fs_.segment_bytes;
-  Job job{req, reply, targets, defer ? blocks : 0};
+  Job job{req, reply, targets, defer ? blocks : 0, more};
   std::unique_lock guard(lane->lock);
   lane->queue.push_back(&job);
   lane->wake.wait(guard, [&] { return job.done || lane->queue.front() == &job; });
@@ -241,6 +285,9 @@ Status DataWriter::Write(uint16_t shard, const Request& req, Reply& reply, std::
   guard.unlock();
   std::unique_lock io(lane->io);
   Status s;
+  // Retire completed prefixes without waiting for NM. On failure, Abort
+  // marks the affected tokens, preserving unrelated callers on this shard.
+  Collect(*lane);
   // A timer can fail between admission and taking the IO lock. Leave
   // unrelated callers queued if a failed token occurs in this group.
   for (size_t i = 0; i < count; ++i) {
@@ -381,55 +428,126 @@ Status DataWriter::Commit(uint16_t shard, const Request& request, Reply& reply, 
   return {};
 }
 
-// The append is already replicated. Keep only reverse headers in the SDK.
-// MS must publish the exact length before NM can install any descriptor.
-Status DataWriter::Publish(uint16_t shard, Lane& lane) {
-  auto& stream = *lane.stream;
-  auto& batch = lane.pending;
-  const auto end = batch.End();
-  auto s = Sync(shard, stream, end);
-  if (!s.ok()) return s;
-  Reply reply;
-  auto sent = WriteClock::now();
-  s = Commit(shard, {Op::PublishData, kRoot, "", 0, batch.Encode(), kDeferred}, reply, stream.id.low, end,
-             batch.blocks.size());
-  if (!s.ok()) return s;
-  if (!reply.results.empty() || !reply.entries.empty() || !reply.data.empty()) return Error(KYTESTORE_PROTOCOL_ERROR);
-  stream.touched = sent;
-  stream.end = batch.begin = end;
-  batch.blocks.clear();
-  lane.dirty = false;
-  return {};
+// Each sealed prefix queues its MS sync on the same Blob FIFO as the
+// appends. Only the SDK-wide publisher waits for that callback and the
+// subsequent NM receipt. A failed predecessor fences every later delivery.
+void DataWriter::Publish(uint16_t shard, Flight& flight) noexcept {
+  auto& batch = flight.batch;
+  auto& status = flight.status;
+  auto& failed = flight.stream->failed;
+  try {
+    if (status.ok()) {
+      status = flight.sync.Wait(batch.End());
+      const auto elapsed =
+          std::chrono::duration_cast<std::chrono::microseconds>(flight.sync.Completed() - flight.started).count();
+      sync_us_ += elapsed;
+      batch.published_end = flight.sync.Published();
+      if (!status.ok() || Trace())
+        std::fprintf(stderr, "NeoFS sdk_write stage=sync shard=%u blob=%lu end=%lu elapsed_us=%ld status=%d cause=%d\n",
+                     shard, batch.id.low, batch.published_end, static_cast<long>(elapsed), status.code,
+                     status.cause_code);
+      if (status.ok()) ++syncs_;
+    }
+    if (failed) status = Error(failed);
+    if (status.ok()) {
+      Reply reply;
+      flight.sent = WriteClock::now();
+      status = Commit(shard, {Op::PublishData, kRoot, "", 0, batch.Encode(), kDeferred}, reply, batch.id.low,
+                      batch.End(), batch.blocks.size());
+      if (status.ok() && (!reply.results.empty() || !reply.entries.empty() || !reply.data.empty() || reply.more))
+        status = Error(KYTESTORE_PROTOCOL_ERROR);
+    }
+  } catch (...) {
+    status = Error(KYTESTORE_OUTCOME_UNKNOWN);
+  }
+  if (!status.ok()) {
+    if (!failed) {
+      ++errors_;
+      std::fprintf(stderr, "NeoFS publish failed shard=%u blob=%lu ack=%lu synced=%lu status=%d cause=%d\n", shard,
+                   batch.id.low, batch.begin, batch.published_end, status.code, status.cause_code);
+    }
+    failed = status.code;
+  }
+}
+
+Status DataWriter::Seal(uint16_t shard, Lane& lane) {
+  if (lane.pending.blocks.empty()) return {};
+  auto flight = std::make_shared<Flight>();
+  lane.sealed.push_back(flight);
+  flight->stream = lane.stream.get();
+  auto& batch = flight->batch;
+  batch = std::move(lane.pending);
+  lane.pending = {batch.id, batch.End(), {}};
+  flight->started = WriteClock::now();
+  try {
+    flight->status = flight->sync.Start(flight->stream->blob);
+  } catch (...) {
+    flight->status = Error(KYTESTORE_OUTCOME_UNKNOWN);
+  }
+  Delivery item{shard, sizeof(Flight) + 1024 + batch.blocks.capacity() * sizeof(BackPointer), flight};
+  if (flight->status.ok()) {
+    try {
+      if (publishers_->Push(std::move(item))) return {};
+    } catch (...) {
+      // The Blob callback is already owned. Fall back to inline delivery.
+    }
+  }
+  // Admission pressure must never discard a CS acknowledgement. Join the
+  // preceding job before publishing inline, preserving the per-Blob FIFO.
+  if (lane.sealed.size() > 1) lane.sealed[lane.sealed.size() - 2]->done.wait(false);
+  Publish(shard, *flight);
+  item.Publish();
+  return Collect(lane, true);
 }
 
 void DataWriter::Abort(Lane& lane, kytestore_status_t error) {
-  // The append may be durable. Leave its writing row to NM replay and
-  // abandon the entire unpublished suffix. Never write behind a gap.
-  OpenToken previous;
-  for (const auto& b : lane.pending.blocks) {
-    if (b.grant == previous.token && previous.inode == b.inode) continue;
-    opens_.Fail({b.inode, kSingleWriterToken | b.grant}, error);
-    previous = {b.inode, b.grant};
+  // Every accepted callback must finish before its output or Blob handle
+  // can be destroyed. Let NM recover the whole unconfirmed suffix.
+  auto fail = [&](const direct::AlignedBatch& batch) {
+    OpenToken previous;
+    for (const auto& b : batch.blocks) {
+      if (b.grant == previous.token && previous.inode == b.inode) continue;
+      opens_.Fail({b.inode, kSingleWriterToken | b.grant}, error);
+      previous = {b.inode, b.grant};
+    }
+  };
+  for (auto& f : lane.sealed) {
+    f->done.wait(false);
+    if (!f->status.ok()) fail(f->batch);
   }
-  lane.pending.blocks.clear();
+  lane.sealed.clear();
+  fail(lane.pending);
+  lane.pending = {};
   lane.stream.reset();
   lane.dirty = false;
 }
+
+Status DataWriter::Collect(Lane& lane, bool all) {
+  while (!lane.sealed.empty()) {
+    auto& head = *lane.sealed.front();
+    if (all) head.done.wait(false);
+    if (!head.done.load(std::memory_order_acquire)) break;
+    if (!head.status.ok()) {
+      auto error = head.status;
+      Abort(lane, error.code);
+      return error;
+    }
+    lane.stream->end = head.batch.End();
+    lane.stream->touched = head.sent;
+    lane.sealed.pop_front();
+  }
+  lane.dirty = !lane.sealed.empty() || !lane.pending.blocks.empty();
+  return {};
+}
+
 Status DataWriter::Drain(uint16_t shard, Lane& lane) {
-  if (lane.pending.blocks.empty()) return {};
-  Status s;
   try {
-    s = Publish(shard, lane);
+    auto s = Seal(shard, lane);
+    return s.ok() ? Collect(lane, true) : s;
   } catch (...) {
-    s = Error(KYTESTORE_OUTCOME_UNKNOWN);
+    Abort(lane, KYTESTORE_OUTCOME_UNKNOWN);
+    return Error(KYTESTORE_OUTCOME_UNKNOWN);
   }
-  if (!s.ok()) {
-    ++errors_;
-    std::fprintf(stderr, "NeoFS publish failed shard=%u blob=%lu ack=%lu appended=%lu status=%d cause=%d\n", shard,
-                 lane.pending.id.low, lane.pending.begin, lane.pending.End(), s.code, s.cause_code);
-    Abort(lane, s.code);
-  }
-  return s;
 }
 
 Status DataWriter::Flush(uint16_t shard, OpenToken h, const Request* ranges) {
@@ -441,17 +559,28 @@ Status DataWriter::Flush(uint16_t shard, OpenToken h, const Request* ranges) {
     if (it != lanes_.end() && it->second->dirty) lane = it->second;
   }
   std::unique_lock<std::mutex> io;
-  if (lane) io = std::unique_lock(lane->io);
-  // Validate after taking the IO lock. A simultaneous timer may already
-  // have drained the batch and recorded a failure on the open token.
-  bool publish = false;
+  if (lane) {
+    io = std::unique_lock(lane->io);
+    Collect(*lane);
+  }
+  // Capture only the prefix needed by this operation. Other files on
+  // the same stream may continue appending while this caller waits.
+  bool seal = false;
+  size_t prefix = 0;
   auto check = [&](OpenToken key) -> Status {
     if (!(key.token & kSingleWriterToken)) return {};
     if (auto code = opens_.Failure(key)) return Error(code);
-    if (lane && !publish)
-      publish = std::ranges::any_of(lane->pending.blocks, [&](const auto& b) {
-        return b.inode == key.inode && (b.grant | kSingleWriterToken) == key.token;
-      });
+    if (lane && !seal) {
+      auto matches = [&](const auto& b) { return b.inode == key.inode && (b.grant | kSingleWriterToken) == key.token; };
+      seal = std::ranges::any_of(lane->pending.blocks, matches);
+      if (!seal)
+        for (size_t i = lane->sealed.size(); i > prefix; --i) {
+          if (std::ranges::any_of(lane->sealed[i - 1]->batch.blocks, matches)) {
+            prefix = i;
+            break;
+          }
+        }
+    }
     return {};
   };
   if (ranges) {
@@ -461,7 +590,27 @@ Status DataWriter::Flush(uint16_t shard, OpenToken h, const Request* ranges) {
     }
   } else if (auto s = check(h); !s.ok())
     return s;
-  return publish ? Drain(shard, *lane) : Status{};
+  if (seal) {
+    try {
+      auto s = Seal(shard, *lane);
+      if (!s.ok()) return s;
+    } catch (...) {
+      Abort(*lane, KYTESTORE_OUTCOME_UNKNOWN);
+      return Error(KYTESTORE_OUTCOME_UNKNOWN);
+    }
+    prefix = lane->sealed.size();
+  }
+  if (!prefix) return {};
+  auto target = lane->sealed[prefix - 1];
+  io.unlock();
+  target->done.wait(false);
+  if (!target->status.ok()) {
+    // Retire the failed stream before returning an error to the caller.
+    // A concurrent collector may already have done this.
+    io.lock();
+    if (std::ranges::find(lane->sealed, target) != lane->sealed.end()) Collect(*lane, true);
+  }
+  return target->status;
 }
 
 void DataWriter::IdleClose(uint16_t shard, Lane& lane) {
@@ -472,6 +621,7 @@ void DataWriter::IdleClose(uint16_t shard, Lane& lane) {
         if (!keep) return;
         std::lock_guard held(keep->io);
         keep->idle_check = false;
+        Collect(*keep);
         auto& stream = keep->stream;
         if (stream && stream->durable) {
           if (keep->dirty || WriteClock::now() - stream->touched < std::chrono::seconds(3)) {
@@ -495,9 +645,21 @@ void DataWriter::Schedule(uint16_t shard, Lane& lane) {
       [this, shard, keep = lane.shared_from_this()] {
         std::lock_guard held(keep->io);
         keep->scheduled = false;
-        Drain(shard, *keep);
+        if (!Collect(*keep).ok() || keep->pending.blocks.empty()) return;
+        // Do not split a single large Write merely because an intermediate
+        // append took 5 ms. Keep a watchdog for interrupted operations.
+        const auto age = WriteClock::now() - keep->first;
+        if (age < std::chrono::milliseconds(keep->more ? 100 : 5)) {
+          Schedule(shard, *keep);
+          if (keep->scheduled) return;
+        }
+        try {
+          Seal(shard, *keep);
+        } catch (...) {
+          Abort(*keep, KYTESTORE_OUTCOME_UNKNOWN);
+        }
       },
-      std::chrono::milliseconds(lane.pending.blocks.size() == kMaxBatch ? 0 : 5));
+      std::chrono::milliseconds(5));
 }
 
 Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> jobs) {
@@ -524,7 +686,6 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> job
     if (!s.ok()) return s;
     batch.id = stream->id;
     batch.begin = 0;
-    batch.blocks.reserve(kMaxBatch);
   }
   // A local renewal deadline can outlive RecoverLease. Check each grant
   // once after this stream opened at MS. Until it is retired, NM cannot
@@ -554,10 +715,16 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> job
     if (stream->admitted.size() >= 1024) stream->admitted.clear();
     for (auto* job : jobs) stream->admitted.insert(job->req.token);
   }
-  if (batch.blocks.size() + count > kMaxBatch) {
-    s = Drain(shard, lane);
+  if (batch.blocks.size() + count > AlignedBatch::kPublishBlocks) {
+    s = Seal(shard, lane);
     if (!s.ok()) return s;
   }
+  if (lane.sealed.size() >= Lane::kMaxFlights) {
+    lane.sealed.front()->done.wait(false);
+    s = Collect(lane);
+    if (!s.ok()) return s;
+  }
+  if (batch.blocks.empty()) batch.blocks.reserve(kMaxBatch);
   const auto start = batch.End();
   Encoder e;
   e.bytes.reserve(bytes);
@@ -580,13 +747,18 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> job
     Abort(lane, s.code);
     return s;
   }
-  Schedule(shard, lane);
+  if (batch.blocks.size() == count) lane.first = WriteClock::now();
+  lane.more = jobs.back()->more;
+  if (batch.blocks.size() == AlignedBatch::kPublishBlocks) {
+    s = Seal(shard, lane);
+    if (!s.ok()) return s;
+  } else {
+    Schedule(shard, lane);
+  }
   IdleClose(shard, lane);
   Prefetch(shard, lane);
-  // A full batch wakes the publisher immediately. A subsequent append
-  // applies backpressure if that batch has not finished. A saturated
-  // timer queue must not leave a writer pinned without an idle check.
-  if (lane.scheduled && lane.idle_check) return {};
+  // A saturated timer queue must not strand an unsealed prefix.
+  if ((batch.blocks.empty() || lane.scheduled) && lane.idle_check) return {};
   s = Drain(shard, lane);
   if (s.ok() && !lane.idle_check) {
     Release(shard, *stream);

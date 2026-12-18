@@ -15,7 +15,7 @@ python3 bench/local_trial.py ../../build-release-libcxx-ut build /tmp/neofs-chec
 python3 bench/trial_report.py /tmp/neofs-check --workers 1
 ```
 
-To measure asynchronous 4 KiB random writes, use a fresh report directory and add `--async-write-depth 64` to the single-client command. Values from 1 to 64 select one submitter with that many outstanding futures. Omitting the flag uses eight blocking callers. Both modes include the final `FSync` in throughput. The request histograms measure calls or future completion before that barrier. Compare `ops / direct_appends` for CS batching and `ops / direct_publishes` for NM batching. Inspect `direct_sync_us` separately from `direct_publish_us`. Stage totals can overlap foreground requests.
+To measure asynchronous 4 KiB random writes, use a fresh report directory and add `--async-write-depth 64` to the single-client command. Values from 1 to 64 select one submitter with that many outstanding futures. Omitting the flag uses eight blocking callers. Both modes include the final `FSync` in throughput. Each process reports the total time spent in that last write barrier in `final_fsync_us` for random and sequential writes. The request histograms measure calls or future completion before that barrier. Compare `ops / direct_appends` for CS batching and `ops / direct_publishes` for NM batching. Inspect `direct_sync_us` separately from `direct_publish_us`. Stage totals can overlap foreground requests.
 
 Use `--parallel` with a fresh destination to exercise the multi-process launcher on two SDKs with smaller files. This checks the common start, per-worker logs, histogram merge and all five measurement windows without waiting 15 minutes.
 

@@ -44,7 +44,10 @@ class Trial(unittest.TestCase):
 
     def test_grouped_publication(self):
         r = next(x for x in rows() if x["phase"] == "randwrite")
-        validate(dict(r, direct_appends=8, direct_syncs=2, direct_publishes=2))
+        validate(dict(r, direct_appends=8, direct_syncs=2, direct_publishes=2, final_fsync_us=1))
+        for elapsed in (-1, r["elapsed_us"] + 1):
+            with self.assertRaises(ValueError):
+                validate(dict(r, final_fsync_us=elapsed))
         for syncs, pubs in ((0, 0), (2, 3), (3, 0), (9, 1)):
             with self.assertRaises(ValueError):
                 validate(dict(r, direct_appends=8, direct_syncs=syncs, direct_publishes=pubs))

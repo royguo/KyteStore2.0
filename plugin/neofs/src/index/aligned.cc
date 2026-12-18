@@ -82,11 +82,12 @@ Status FileSystem::PublishAligned(const Request& r) {
   if (stream.end == batch.End() && stream.receipt == r.Bytes()) return {};
   if (stream.end != batch.begin || (!stream.resumable && (stream.draining || stream.until <= Now())))
     return Error(KYTESTORE_CONFLICT);
-  std::unique_ptr<Segment> durable;
-  auto s = journal_.Storage().Open(batch.id, durable);
-  if (!s.ok()) return s;
-  if (durable->Size() != batch.End()) return Error(KYTESTORE_OFFSET_MISMATCH);
-  s = InstallAligned(batch.id, batch.begin, batch.blocks, false);
+  // The owning SDK orders each SyncBlobMeta after its last descriptor.
+  // A later sync can already have advanced MS beyond this prefix. Opening
+  // the Blob here would reject valid pipelined writes. Recovery and final
+  // release still verify the actual EOF independently of this receipt.
+  if (batch.published_end != batch.End()) return Error(KYTESTORE_OFFSET_MISMATCH);
+  auto s = InstallAligned(batch.id, batch.begin, batch.blocks, false);
   if (s.ok()) {
     stream.receipt = r.Bytes();
     stream.resumable = stream.draining = false;

@@ -58,7 +58,7 @@ class InodeClient {
   Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;
   Status ReadStream(OpenToken handle, uint64_t start, size_t length, std::string& out, uint32_t limit) const;
   Status ReadRanges(OpenToken handle, std::span<const ReadRange> ranges, std::vector<std::string>& out) const;
-  Status PWrite(OpenToken handle, uint64_t offset, std::string_view data) const;
+  Status PWrite(OpenToken handle, uint64_t offset, std::string_view data, bool more = false) const;
   // Only independently submitted writes may share a deferred metadata
   // window. Public MultiPWrite remains one synchronous, atomic edit.
   Status MultiPWrite(OpenToken handle, std::span<const WriteRange> ranges, bool grouped = false) const;

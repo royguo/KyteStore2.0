@@ -105,6 +105,7 @@ static void WriteBlock(Memory& disk, direct::AlignedBatch& batch, OpenToken h, u
   encoder.bytes.append(kMaxFileBytes, c);
   *disk.objects.at(batch.id) += encoder.bytes;
   batch.blocks.push_back(block);
+  batch.published_end = batch.End();
 }
 
 static Request CommitBatch(const direct::AlignedBatch& b) {
@@ -179,6 +180,9 @@ static void Aligned() {
   bad.begin = 1;
   Execute(fs, CommitBatch(bad), KYTESTORE_INVALID_ARGUMENT);
   bad = batch;
+  --bad.published_end;
+  Execute(fs, CommitBatch(bad), KYTESTORE_OFFSET_MISMATCH);
+  bad = batch;
   bad.blocks.pop_back();
   Execute(fs, CommitBatch(bad), KYTESTORE_OFFSET_MISMATCH);
   bad = batch;
@@ -187,8 +191,11 @@ static void Aligned() {
   Execute(fs, ReleaseBatch(batch), KYTESTORE_OFFSET_MISMATCH);
   Execute(fs, CommitBatch(batch), KYTESTORE_CONFLICT, peer + 1);
   CHECK(Execute(fs, {Op::Read, kRoot, "a"}).data.empty());
+  disk.watched = batch.id;
+  const auto opens = disk.opens;
   Execute(fs, CommitBatch(batch));
   Execute(fs, CommitBatch(batch));
+  CHECK(disk.opens == opens);
   Execute(fs, CommitBatch(bad), KYTESTORE_CONFLICT);
   CHECK(Execute(fs, {Op::Read, kRoot, "a"}).data == std::string(kMaxFileBytes, 'z'));
   CHECK(Execute(fs, {Op::Read, kRoot, "b"}).data == std::string(kMaxFileBytes, 'b'));
@@ -202,6 +209,34 @@ static void Aligned() {
   Execute(fs, ReleaseBatch(batch));
   Execute(fs, ReleaseBatch(batch));
   Execute(fs, CommitBatch(batch), KYTESTORE_CONFLICT);
+}
+
+// MS can already expose a longer prefix while the first NM RPC is queued.
+static void PipelinedPrefixes() {
+  Config config;
+  Memory disk;
+  FileSystem fs(config, disk);
+  OK(fs.Open());
+  auto writer = Exclusive(fs, "file");
+  auto first = NewStream(fs);
+  for (size_t i = 0; i < direct::AlignedBatch::kPublishBlocks; ++i) WriteBlock(disk, first, writer, i, 'a');
+  direct::AlignedBatch second{first.id, first.End(), {}};
+  WriteBlock(disk, second, writer, 0, 'b');
+  auto oversized = first;
+  oversized.blocks.push_back(second.blocks.front());
+  oversized.published_end = second.End();
+  Execute(fs, CommitBatch(oversized), KYTESTORE_INVALID_ARGUMENT);
+  Execute(fs, CommitBatch(second), KYTESTORE_CONFLICT);
+  disk.watched = first.id;
+  const auto opened = disk.opens;
+  Execute(fs, CommitBatch(first));
+  Execute(fs, CommitBatch(first));
+  Execute(fs, CommitBatch(second));
+  Execute(fs, CommitBatch(first), KYTESTORE_CONFLICT);
+  CHECK(disk.opens == opened);
+  Execute(fs, ReleaseBatch(second));
+  CHECK(disk.opens > opened);
+  CHECK(Execute(fs, {Op::PRead, kRoot, "file", 0, {}, kMaxFileBytes}).data == std::string(kMaxFileBytes, 'b'));
 }
 
 static void RestartAligned(bool prefix, bool lose_ack) {
@@ -502,6 +537,7 @@ void Bounds() {
 int main() {
   neofs::test::BlobPool();
   neofs::test::Aligned();
+  neofs::test::PipelinedPrefixes();
   for (bool prefix : {false, true})
     for (bool lost : {false, true}) neofs::test::RestartAligned(prefix, lost);
   neofs::test::RevokedWriter();

@@ -251,6 +251,7 @@ static int Trial(int argc, char** argv) {
   });
   for (auto& worker : threads) worker.join();
   // Include the final metadata barrier in end-to-end write throughput.
+  const auto foreground = Us(start);
   if (rw || seqw)
     for (auto& h : handles) Check(sdk.FSync(h), "publish-writes");
   auto elapsed = Us(start);
@@ -280,6 +281,7 @@ static int Trial(int argc, char** argv) {
       "{\"phase\":\"%s\",\"start_ms\":%ld,\"elapsed_us\":%lu,\"jobs\":%lu,\"depth\":%lu,\"size_mib\":%lu,\"ops\":%lu,"
       "\"calls\":%lu,\"bytes\":%lu,\"total_us\":%lu,\"max_us\":%lu",
       phase.c_str(), wall, elapsed, jobs, depth, mib, sum.ops, sum.calls, sum.bytes, sum.total_us, sum.max_us);
+  std::printf(",\"final_fsync_us\":%lu", rw || seqw ? elapsed - foreground : 0);
 #define NEOFS_FIELD(name) std::printf(",\"" #name "\":%lu", after.name - before.name)
   NEOFS_FIELD(peer_rpcs);
   NEOFS_FIELD(extent_cache_hits);

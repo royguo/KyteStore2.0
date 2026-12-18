@@ -86,12 +86,17 @@ def exercise_writers(args, work, env, cluster, owners, start, event, diagnostics
                             if p.wait(5) != -signal.SIGKILL:
                                 raise RuntimeError("writer escaped the crash point")
                     else:
+                        if action in ("barrier", "lost"):
+                            wait_marker(writers, "overlapped", 3)
+                            event("append_during_publish", shard=shard, cycle=cycle, action=action)
                         wait_marker(writers, "syncing", 3)
                         time.sleep(.05)
                         if any((d / "returned").exists() for _, d in writers):
                             raise RuntimeError("barrier completed while the metadata service was stopped")
                         if action == "barrier":
                             wait_marker(writers, "independent", 1)
+                            wait_marker(writers, "neighbor", 3)
+                            event("append_during_fsync", shard=shard, cycle=cycle)
                     if action in ("lost", "both"):
                         restart([shard])
                         for _, d in writers:

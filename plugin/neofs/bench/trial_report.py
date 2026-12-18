@@ -18,6 +18,9 @@ def validate(r):
             r["bytes"] != r["ops"] * UNIT.get(phase, r["size_mib"] << 20) or r["direct_errors"] or
             r["queue_rejected"] or (phase != "ingest" and r["ops"] != r["calls"])):
         raise ValueError(f"invalid or incomplete window {phase}")
+    barrier = r.get("final_fsync_us", 0)
+    if not 0 <= barrier <= r["elapsed_us"] or (barrier and phase not in ("randwrite", "seqwrite")):
+        raise ValueError(f"invalid final fsync duration {phase}")
     queued, groups = r.get("async_writes", 0), r.get("write_groups", 0)
     if r.get("write_rejected") or ((queued or groups) and (
             phase != "randwrite" or queued != r["ops"] or not 0 < groups <= queued)):
