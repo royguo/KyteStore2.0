@@ -89,6 +89,7 @@ class Client {
                   ReadOrder order = ReadOrder::kDirectoryHash) const;
 
   // Directory mutation, listing and shard placement.
+  // A new directory defaults to the distinct NM count from the local CO snapshot.
   // The layout is immutable. kStriped selects all formatted shards even on a single-shard filesystem.
   // Ensure the final component is a directory. The parent must already exist.
   // Overloads returning an Entry retain exclusive creation semantics.

@@ -20,6 +20,8 @@ void FilesystemOperations(Client& a, Client& b) {
     CHECK(a.GetClientStats().peer_rpcs == before && name == original);
   }
   OK(a.SetWorkingDirectory("/"));
+  // This case tests directory mtime, which requires an explicitly local directory.
+  OK(a.MkdirAll("/hdfs/data", {1}));
   OK(a.MkdirAll("hdfs//data/./sub/../parts"));
   OK(a.SetWorkingDirectory("hdfs/data"));
   OK(a.MakeQualified("./parts/../x", path));
@@ -129,7 +131,7 @@ void FilesystemOperations(Client& a, Client& b) {
   };
   auto from = place("hdfs-dir-", 0), to = place("other-dir-", 1);
   auto alias = place("hdfs-file-", 1);
-  OK(a.Mkdir("/" + from, info));
+  OK(a.Mkdir("/" + from, info, DirectoryLayout::kLocal));
   const auto created = info.creation_time_ms;
   OK(a.CreateFile("/" + from + "/child", file, "xx"));
   OK(a.Link("/" + from + "/child", "/" + alias));

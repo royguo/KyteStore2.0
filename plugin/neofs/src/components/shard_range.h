@@ -13,7 +13,7 @@ class ShardRange {
     const unsigned n = first_ + slot;
     return n < total_ ? n : n - total_;
   }
-  // A nonmember yields Size(), even for an out-of-bounds physical ID.
+  // A nonmember yields Size(), even for an out-of-bounds shard ID.
   constexpr uint16_t Slot(uint16_t id) const {
     if (id >= total_) return size_;
     const unsigned n = id >= first_ ? id - first_ : total_ - first_ + id;
@@ -23,8 +23,8 @@ class ShardRange {
   constexpr uint16_t ForHash(uint64_t hash) const { return size_ == 1 ? first_ : At(hash % size_); }
 
  private:
-  uint16_t total_;  // Ring size in physical shards.
-  uint16_t first_;  // First physical shard, inclusive.
+  uint16_t total_;  // Ring size in logical shards.
+  uint16_t first_;  // First logical shard, inclusive.
   uint16_t size_;   // Number of consecutive members.
 };
 }  // namespace neofs::components

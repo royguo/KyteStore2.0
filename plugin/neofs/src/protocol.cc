@@ -3,7 +3,6 @@
 #include <algorithm>
 
 #include "codec.h"
-#include "resources.h"
 
 namespace neofs {
 static constexpr uint32_t kWire = 0x1a4f454e;  // NEO, version 26 includes inode timestamps.
@@ -392,14 +391,38 @@ void EndCreate(Encoder& e, size_t count_offset, uint16_t files) {
   e.bytes[count_offset] = static_cast<char>(files);
   e.bytes[count_offset + 1] = static_cast<char>(files >> 8);
 }
+// Replace the three-byte NEO magic in the network header only. The high
+// byte remains the version of the payload. This avoids another allocation
+// or payload copy even for a full-sized ingest frame.
+static constexpr uint8_t kShardEnvelopeV1 = 'S';
+void AddressRequest(uint16_t shard, std::string& frame) {
+  frame[0] = static_cast<char>(shard);
+  frame[1] = static_cast<char>(shard >> 8);
+  frame[2] = kShardEnvelopeV1;
+}
+bool RequestShard(std::string_view frame, uint16_t count, uint16_t& shard) {
+  if (frame.size() < 5 || frame[2] != kShardEnvelopeV1) return false;
+  Decoder d(frame);
+  shard = d.U16();
+  return shard < count;
+}
+std::string EncodeForShard(uint16_t shard, const Request& r, bool locate, bool reusable) {
+  auto frame = EncodeRequest(r, locate, reusable);
+  AddressRequest(shard, frame);
+  return frame;
+}
+static uint32_t PeerVersion(uint32_t wire) {
+  return static_cast<uint8_t>(wire >> 16) == kShardEnvelopeV1 ? (wire & 0xff000000) | (kWire & 0xffffff) : wire;
+}
 bool IsParticipantCommand(std::string_view bytes) {
   Decoder d(bytes);
-  return d.U32() == kWire && d.U8() == static_cast<uint8_t>(Op::Transaction);
+  return PeerVersion(d.U32()) == kWire && d.U8() == static_cast<uint8_t>(Op::Transaction);
 }
 static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) {
   if (bytes.size() > kMessageBytes) return false;
   Decoder d(bytes);
   auto wire = d.U32();
+  if (borrow_writes) wire = PeerVersion(wire);
   r.reusable = wire == kRunWire || wire == kHandleRunWire;
   r.handle_ranges = wire == kHandleRangeWire || wire == kHandleExtentWire || wire == kHandleRunWire;
   r.locate = r.reusable || wire == kExtentWire || wire == kHandleExtentWire;
@@ -711,22 +734,5 @@ bool DecodeStats(std::string_view bytes, Stats& s) {
   s.gc_sweep_errors = d.U64();
 
   return d.Done() && s.data_live_bytes <= s.data_storage_bytes;
-}
-kytestore::PeerOptions PeerConfig(const Options& o, bool client, const Resources& resources) {
-  kytestore::PeerOptions p{};
-  p.advertise_ipv4 = p.bind_ipv4 = o.ipv4;
-  p.port = o.port;
-  p.read_only = client;
-  p.timeout_ms = kTimeoutMs;
-  // Every admitted caller and shared helper can target the same owner. Keep
-  // enough channels to avoid a local BUSY triggering topology refreshes.
-  p.max_per_peer = client ? resources.max_calls + resources.parallelism - 1 : 1;
-  p.workers = resources.workers;
-  // The wire limits include framing for a full create request and a full whole-file read reply.
-  p.max_message_bytes = kMessageBytes;
-  p.max_inbound = client ? 16 : std::max(64u, resources.workers * 8);
-  p.max_outbound = std::clamp<uint32_t>(o.shard_count, std::max(32u, p.max_per_peer), 256);
-  // Use the Peer default so route validation and membership renewal share one heartbeat.
-  return p;
 }
 }  // namespace neofs

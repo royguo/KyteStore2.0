@@ -122,11 +122,11 @@ static void Plans() {
   CHECK(SizeResources(manual, host, false, overridden).code == KYTESTORE_INVALID_ARGUMENT);
   manual.max_calls = 33;
   CHECK(SizeResources(manual, host, false, overridden).code == KYTESTORE_INVALID_ARGUMENT);
-  CHECK(r.parallelism == 8 && r.work_bytes == 64 * kMiB && r.workers == 1);
+  CHECK(r.parallelism == 8 && r.work_bytes == 64 * kMiB && r.connections.peer_workers == 1);
   CHECK(16 * (kMiB + sdk::internal::kIngestItemBytes * kMaxIngestBatch) <= r.work_bytes);
-  auto client = PeerConfig(o, true, r);
-  CHECK(client.max_per_peer == r.max_calls + r.parallelism - 1 && client.max_outbound >= client.max_per_peer);
-  CHECK(client.route_cache_ms == 0);
+  auto client = r.MakePeerOptions(o);
+  CHECK(client.max_per_peer == r.max_calls + r.parallelism && client.max_outbound >= client.max_per_peer);
+  CHECK(client.read_only && client.route_cache_ms == 0);
   o.resources = {1, 64 * kMiB};
   o.batch_parallelism = 16;
   OK(SizeResources(o, host, false, r));
@@ -150,10 +150,82 @@ static void Plans() {
   CHECK(SizeResources(o, host, true, r).code == KYTESTORE_INVALID_ARGUMENT);
   o.resources = {6, 4ull << 30};
   OK(SizeResources(o, {2, 512 * kMiB}, true, r));
-  CHECK(r.parallelism == 2 && r.workers == 8 && r.bytes == 512 * kMiB);
-  auto peer = PeerConfig(o, false, r);
+  CHECK(r.parallelism == 2 && r.connections.peer_workers == 8 && r.bytes == 512 * kMiB);
+  auto peer = r.MakePeerOptions(o);
+  CHECK(!peer.read_only);
   CHECK(peer.workers == 8 && peer.max_inbound >= peer.workers && peer.max_outbound >= peer.max_per_peer);
   o.batch_parallelism = 17;
+  CHECK(SizeResources(o, host, false, r).code == KYTESTORE_INVALID_ARGUMENT);
+}
+
+static void Connections() {
+  constexpr ResourceLimits host{16, 8ull << 30};
+  Options o;
+  o.resources = {2, 1024 * kMiB};
+  o.ipv4 = 0x7f000002;
+  o.port = 2233;
+  Resources r;
+  // The pool must accommodate independent edits to the same participant and
+  // recovery of an older decision. Shard discovery happens after this plan.
+  OK(SizeResources(o, host, true, r));
+  const auto owner = r.MakePeerOptions(o);
+  CHECK(!owner.read_only && owner.workers == 8 && owner.max_per_peer == 9);
+  CHECK(owner.max_outbound == 64 && owner.max_inbound == 128);
+  CHECK(owner.port == o.port && owner.bind_ipv4 == o.ipv4 && owner.advertise_ipv4 == o.ipv4);
+  CHECK(!owner.route_cache_ms && owner.timeout_ms == kTimeoutMs && owner.max_message_bytes == kMessageBytes);
+  kytestore::SdkOptions blob;
+  r.ConfigureBlob(blob);
+  CHECK(blob.io_threads == 2 && blob.max_inflight_rpcs == 64 && blob.connections_per_disk == 8);
+
+  o.shard_count = UINT16_MAX;
+  o.resources = {32, 64ull << 30};
+  OK(SizeResources(o, {1, 512 * kMiB}, true, r));
+  CHECK(r.connections.peer_workers == 4 && r.connections.per_peer == 5 && r.connections.max_outbound == 32);
+  OK(SizeResources(o, host, true, r));
+  CHECK(r.connections.peer_workers == 16 && r.connections.per_peer == 17 && r.connections.max_outbound == 512);
+  o.connections.peer_workers = 7;
+  OK(SizeResources(o, host, true, r));
+  CHECK(r.connections.per_peer == 8 && r.connections.max_inbound == 112);
+  o.connections = {.max_outbound = 2, .max_inbound = 3, .blob_max_inflight_rpcs = 2};
+  OK(SizeResources(o, host, true, r));
+  CHECK(r.connections.peer_workers == 3 && r.connections.per_peer == 2 && r.connections.blob_connections_per_disk == 2);
+
+  // Explicit per-target limits expand automatic totals. They must never
+  // silently override a conflicting explicit total.
+  o.connections = {.per_peer = 88, .blob_connections_per_disk = 90};
+  OK(SizeResources(o, {1, 512 * kMiB}, true, r));
+  CHECK(r.connections.max_outbound == 88 && r.connections.blob_max_inflight_rpcs == 90);
+  o.connections = {3, 5, 21, 43, 3, 67, 17};
+  for (bool server : {true, false}) {
+    OK(SizeResources(o, host, server, r));
+    const auto peer = r.MakePeerOptions(o);
+    CHECK(peer.read_only == !server && peer.workers == 3 && peer.max_per_peer == 5);
+    CHECK(peer.max_outbound == 21 && peer.max_inbound == 43);
+    r.ConfigureBlob(blob);
+    CHECK(blob.io_threads == 3 && blob.max_inflight_rpcs == 67 && blob.connections_per_disk == 17);
+    if (!server) CHECK(r.client.connections.per_peer == 5 && r.client.connections.blob_io_threads == 3);
+  }
+  for (auto invalid :
+       std::initializer_list<sdk::ConnectionSettings>{{.peer_workers = 17},
+                                                      {.peer_workers = 4, .max_inbound = 3},
+                                                      {.per_peer = 4097},
+                                                      {.max_inbound = 4097},
+                                                      {.max_outbound = UINT32_MAX},
+                                                      {.per_peer = 6, .max_outbound = 5},
+                                                      {.blob_io_threads = 65},
+                                                      {.blob_max_inflight_rpcs = 65537},
+                                                      {.blob_max_inflight_rpcs = 16, .blob_connections_per_disk = 17},
+                                                      {.blob_connections_per_disk = UINT32_MAX}}) {
+    o.connections = invalid;
+    CHECK(SizeResources(o, host, true, r).code == KYTESTORE_INVALID_ARGUMENT);
+    CHECK(SizeResources(o, host, false, r).code == KYTESTORE_INVALID_ARGUMENT);
+    CHECK(r.connections.per_peer == 5);  // Failed plans never replace the last complete result.
+  }
+  o.connections = {};
+  o.extent_cache_capacity_bytes = host.memory_bytes - 56 * kMiB;
+  OK(SizeResources(o, host, false, r));
+  CHECK(r.connections.blob_io_threads == 1 && r.connections.blob_connections_per_disk == 4);
+  o.connections.blob_io_threads = 2;
   CHECK(SizeResources(o, host, false, r).code == KYTESTORE_INVALID_ARGUMENT);
 }
 
@@ -169,29 +241,30 @@ static void Owner() {
   }
   c.options.resources = {1, 512 * kMiB};
   OK(SizeServer(c, {}, host, r));
-  CHECK(r.workers == 4 && c.cache_pages == 8192 && c.read_window == 32 && c.read_parallelism == 1);
+  CHECK(r.connections.peer_workers == 4 && c.cache_pages == 8192 && c.read_window == 32 && c.read_parallelism == 1);
   CHECK(c.read_group_items == 128 && c.commit_items == 256 && c.commit_bytes == 2 * kMiB);
   c.options.resources = {32, 8192 * kMiB};
   OK(SizeServer(c, {}, host, r));
   CHECK(r.cores == 8 && r.bytes == 4096 * kMiB && c.cache_pages == 65536 && c.read_parallelism == 4);
   CHECK(c.read_group_items == kMaxReadGroupItems && c.commit_bytes == kMaxIngestRpcBytes);
-  ServerTuning t{0, 7, 6, 3, 20, 128, 524288};
+  c.options.connections.peer_workers = 7;
+  ServerTuning t{0, 6, 3, 20, 128, 524288};
   OK(SizeServer(c, t, host, r));
-  CHECK(r.workers == 7 && c.cache_pages == 0 && c.read_window == 3 && c.read_parallelism == 6);
+  CHECK(r.connections.peer_workers == 7 && c.cache_pages == 0 && c.read_window == 3 && c.read_parallelism == 6);
   CHECK(c.read_group_items == 20 && c.commit_items == 128 && c.commit_bytes == 524288);
   t.cache_pages = 131073;
   CHECK(!SizeServer(c, t, host, r).ok());
   t.cache_pages = 131072;
   OK(SizeServer(c, t, host, r));
-  t.peer_workers = 0;
+  c.options.connections.peer_workers = 17;
   CHECK(!SizeServer(c, t, host, r).ok());
-  t.peer_workers = 16;
+  c.options.connections.peer_workers = 16;
   t.read_parallelism = 9;
   CHECK(!SizeServer(c, t, host, r).ok());
   CHECK(!SizeServer(c, {}, {1, 511 * kMiB}, r).ok());
   c.options.resources = {UINT32_MAX, UINT64_MAX};
   OK(SizeServer(c, {}, {UINT32_MAX, UINT64_MAX}, r));
-  CHECK(c.cache_pages == UINT32_MAX && r.workers == 16);
+  CHECK(c.cache_pages == UINT32_MAX && r.connections.peer_workers == 16);
 }
 
 static void Process() {
@@ -230,6 +303,7 @@ static void Process() {
 int main() {
   neofs::test::ExtentCacheBudget();
   neofs::test::Plans();
+  neofs::test::Connections();
   neofs::test::Owner();
   neofs::test::Process();
   std::puts("Resource sizing, process limits and thread inheritance passed");

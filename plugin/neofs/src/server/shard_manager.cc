@@ -1,0 +1,214 @@
+#include "server/shard_manager.h"
+
+#include <cstdio>
+
+#include "gc/report.h"
+
+namespace neofs {
+using namespace std::chrono_literals;
+ShardManager::ShardManager(const kytestore::Sdk& sdk, const Config& config, const NodeOptions& node)
+    : sdk_(sdk),
+      config_(config),
+      node_(node),
+      leases_(sdk, config.options.namespace_id, config.lease_ms),
+      routes_(peer_),
+      shards_(config.options.shard_count),
+      retry_(shards_.size()) {
+  routes_.SetCount(config.options.shard_count);
+}
+ShardManager::~ShardManager() {
+  // Stop new peer work, then let previously admitted callbacks finish using
+  // peer_ before Close invalidates its handle. Never hold admission_ over Close.
+  if (!info_.sdk_id) return;
+  peer_.StopHeartbeat();
+  {
+    std::unique_lock lock(admission_);
+    accepting_ = false;
+  }
+  for (size_t i = 0; i < shards_.size(); ++i)
+    if (shards_[i]) Retire(i);
+  peer_.Close();
+}
+Status ShardManager::Open(kytestore::PeerOptions options) {
+  uint8_t flags = kHandleRangesV1 | kLargeUpload | kReadExtentsV1 | kReaderTokensV1;
+  if (node_.takeover) flags |= kTakeover;
+  // CO reserves all preferred slots atomically. The endpoint can be
+  // discovered during recovery but a missing local service refuses admission.
+  auto s = peer_.OpenWithBackgroundRoutes(sdk_, Scope(config_.options), options,
+                                          [this](uint64_t sender, std::string_view frame, std::string& response) {
+                                            std::shared_lock lock(admission_, std::try_to_lock);
+                                            if (!lock || !accepting_) return Error(KYTESTORE_UNAVAILABLE);
+                                            return Receive(sender, frame, response);
+                                          },
+                                          {node_.preferred, flags});
+  if (!s.ok()) return s;
+  {
+    std::unique_lock lock(admission_);
+    info_ = peer_.Info();
+    accepting_ = true;
+  }
+  return {};
+}
+std::shared_ptr<ShardManager::Shard> ShardManager::Lookup(uint16_t id) {
+  std::lock_guard lock(table_);
+  return shards_[id];
+}
+Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::string& response) {
+  uint16_t id;
+  if (!RequestShard(frame, shards_.size(), id)) return Error(KYTESTORE_PROTOCOL_ERROR);
+  auto local = Lookup(id);
+  if (!local) return Error(KYTESTORE_UNAVAILABLE);
+  bool trusted = false;
+  if (IsParticipantCommand(frame)) {
+    uint64_t coordinator = 0;
+    trusted = routes_.Owner(0, coordinator).ok() && sender == coordinator;
+  }
+  return local->service.Handle(frame, response, trusted);
+}
+Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply) {
+  uint64_t owner = 0;
+  auto s = routes_.Owner(id, owner);
+  if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? Error(KYTESTORE_UNAVAILABLE) : s;
+  auto frame = EncodeForShard(id, req);
+  std::string response;
+  // Never consume a second listener worker to reach a colocated participant.
+  // Use the same validation and FIFO, including the shard-zero sender check.
+  s = owner == info_.sdk_id ? Receive(owner, frame, response) : peer_.Call(owner, frame, response);
+  return s.ok() ? DecodeReply(response, reply) : s;
+}
+void ShardManager::Retire(uint16_t id) {
+  std::shared_ptr<Shard> retired;
+  {
+    std::lock_guard lock(table_);
+    retired.swap(shards_[id]);
+  }
+  retired->service.Stop();
+  std::fprintf(stderr, "NeoFS retiring shard=%u peer=%lu fence=%lu\n", id, info_.sdk_id, retired->backend.Fence());
+  // A concurrent handler still holds its own reference. The MS grant stays
+  // exclusive until that reference drains or the grant expires.
+}
+Status ShardManager::Mount(uint16_t id, bool preferred) {
+  Config c = config_;
+  c.shard = id;
+  c.cache_pages = node_.CachePages(c.cache_pages, c.options.shard_count, preferred);
+  uint64_t target = 0;
+  auto selected = routes_.Owner(id, target);
+  if (!selected.ok()) return selected;
+  if (target != info_.sdk_id) return Error(KYTESTORE_UNAVAILABLE);
+  auto local = std::make_shared<Shard>(sdk_, leases_, c);
+  auto s = local->service.Start(
+      info_.sdk_id,
+      [this](Inode inode) {
+        Reply reply;
+        return Call(static_cast<uint16_t>(inode), {Op::CheckDirectory, inode}, reply);
+      },
+      [this](uint16_t target, const Request& req, Reply& reply) { return Call(target, req, reply); });
+  if (!s.ok()) return s;
+  // Acquiring the MS lease is the eviction barrier. Recheck placement after
+  // potentially slow checkpoint replay, before publishing the service.
+  selected = routes_.Owner(id, target);
+  if (!selected.ok()) return selected;
+  if (target != info_.sdk_id || !local->service.Healthy()) return Error(KYTESTORE_UNAVAILABLE);
+  local->maintain = Clock::now() + std::chrono::milliseconds(c.gc_ms ? c.gc_ms : 1000);
+  {
+    std::lock_guard lock(table_);
+    shards_[id] = local;
+  }
+  std::printf(
+      "NeoFS ready namespace=%u shard=%u/%u peer=%lu port=%u segment_bytes=%lu "
+      "inlined_filesize_upper_limit=%u role=%s fence=%lu cache_pages=%u\n",
+      c.options.namespace_id, id, c.options.shard_count, info_.sdk_id, info_.port, c.capacity,
+      c.inlined_filesize_upper_limit, preferred ? "preferred" : "takeover", local->backend.Fence(), c.cache_pages);
+  std::fflush(stdout);
+  return {};
+}
+Status ShardManager::Reconcile() {
+  ShardMap next;
+  auto s = next.Load(peer_, config_.options.shard_count);
+  if (s.code == KYTESTORE_UNAVAILABLE) return {};  // An expired snapshot cannot authorize a takeover.
+  if (!s.ok()) return s;
+  for (auto id : node_.preferred)
+    if (!next.Preferred(id) || next.Owner(id).sdk_id != info_.sdk_id) return Error(KYTESTORE_CLOSED);
+  // Withdraw before trying new assignments. This also permits two live
+  // temporary owners to exchange shards without waiting on each other.
+  for (size_t i = 0; i < shards_.size(); ++i) {
+    if (next.Owner(i).sdk_id == info_.sdk_id) continue;
+    if (shards_[i]) Retire(i);
+    retry_[i] = {};
+  }
+  const auto now = Clock::now();
+  // Recheck membership and give GC a turn between recovery batches.
+  unsigned mounts = 0;
+  for (size_t i = 0; i < shards_.size() && mounts < 16; ++i) {
+    if (shards_[i] || next.Owner(i).sdk_id != info_.sdk_id) continue;
+    const bool preferred = next.Preferred(i);
+    // Let concurrent starters register their own slots before opening
+    // temporary journals. A missing heartbeat alone never breaks an MS lease.
+    if (!preferred && retry_[i] == Clock::time_point{}) retry_[i] = now + 3s;
+    if (now < retry_[i]) continue;
+    ++mounts;
+    s = Mount(i, preferred);
+    if (s.ok()) {
+      retry_[i] = {};
+      continue;
+    }
+    std::fprintf(stderr, "NeoFS mount deferred shard=%zu peer=%lu preferred=%d status=%d cause=%d\n", i, info_.sdk_id,
+                 preferred, s.code, s.cause_code);
+    // A returning preferred NM can see the previous owner's live MS grant.
+    // Busy means wait for a real release or expiry. Never force-break it.
+    if (s.code == KYTESTORE_CLOSED || (preferred && s.code != KYTESTORE_BUSY && s.code != KYTESTORE_UNAVAILABLE))
+      return s;
+    retry_[i] = Clock::now() + 1s;
+  }
+  return {};
+}
+void ShardManager::Maintain(uint16_t id, Shard& shard, std::chrono::milliseconds& delay) {
+  const auto now = Clock::now();
+  if (now >= shard.maintain) {
+    bool more = false, contended = false;
+    auto s = shard.service.Maintain(&more, &contended);
+    if (!s.ok() && now >= shard.error_log) {
+      std::fprintf(stderr, "NeoFS maintenance namespace=%u shard=%u status=%d cause=%d\n", config_.options.namespace_id,
+                   id, s.code, s.cause_code);
+      shard.error_log = now + 5s;
+    }
+    shard.maintain = Clock::now() + (more ? (contended ? 20ms : 2ms)
+                                          : std::chrono::milliseconds(config_.gc_ms ? config_.gc_ms : 1000));
+  }
+  if (now >= shard.report) {
+    Stats stats;
+    auto s = shard.service.Snapshot(stats);
+    if (s.ok())
+      std::fprintf(stderr, "%s\n", gc::Report(config_.options.namespace_id, id, stats).c_str());
+    else
+      std::fprintf(stderr, "NeoFS gc_snapshot namespace=%u shard=%u status=%d\n", config_.options.namespace_id, id,
+                   s.code);
+    shard.report = Clock::now() + 1min;
+  }
+  delay = std::min(delay, std::chrono::duration_cast<std::chrono::milliseconds>(shard.maintain - Clock::now()));
+}
+Status ShardManager::Tick(std::chrono::milliseconds& delay) {
+  if (Clock::now() >= refresh_) {
+    auto s = Reconcile();
+    if (!s.ok()) {
+      std::fprintf(stderr, "NeoFS ownership lost shard=%u peer=%lu status=%d\n", config_.shard, info_.sdk_id, s.code);
+      return s;
+    }
+    refresh_ = Clock::now() + 250ms;
+  }
+  delay = 100ms;
+  for (size_t i = 0; i < shards_.size(); ++i) {
+    if (!shards_[i]) continue;
+    if (!shards_[i]->service.Healthy()) {
+      // A lost grant is terminal for this registration. Do not let an old
+      // instance reacquire under the same identity and revive cached tokens.
+      std::fprintf(stderr, "NeoFS ownership lost shard=%zu peer=%lu fence=%lu\n", i, info_.sdk_id,
+                   shards_[i]->backend.Fence());
+      return Error(KYTESTORE_UNAVAILABLE);
+    }
+    Maintain(i, *shards_[i], delay);
+  }
+  delay = std::max(1ms, delay);
+  return {};
+}
+}  // namespace neofs

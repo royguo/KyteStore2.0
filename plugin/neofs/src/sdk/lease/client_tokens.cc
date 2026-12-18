@@ -5,7 +5,7 @@ Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, st
   ++heartbeats_;
   if (!handles.empty()) ++renewal_batches_;
   kytestore::TopologyMember member{};
-  auto status = peer_.CachedWriterMembers(shard, &member, 1);
+  auto status = routes_.Member(shard, member);
   if (!status.ok() || !member.sdk_id) {
     Forget(shard);
     ++failures_;
@@ -30,14 +30,13 @@ Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, st
   const auto generation = reader ? cache_.Begin(shard, owner) : 0;
   const auto sent = TokenRenewal::Clock::now();
   kytestore::PeerResponse response;
-  status = peer_.Call(owner, EncodeRequest(req), response);
+  status = peer_.Call(owner, EncodeForShard(shard, req), response);
   Reply result;
   if (status.ok()) status = DecodeReply(response.View(), result, handles.size(), false, false, reader);
   if (status.ok() && (result.results.size() != handles.size() || !result.entries.empty() || result.more))
     status = Error(KYTESTORE_PROTOCOL_ERROR);
   uint64_t current = 0;
-  if (status.ok() && (!peer_.CachedWriter(shard, current).ok() || current != owner))
-    status = Error(KYTESTORE_UNAVAILABLE);
+  if (status.ok() && (!routes_.Owner(shard, current).ok() || current != owner)) status = Error(KYTESTORE_UNAVAILABLE);
   if (!status.ok()) {
     ++failures_;
     Forget(shard);

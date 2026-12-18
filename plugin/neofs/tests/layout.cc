@@ -1,10 +1,70 @@
 #include <array>
 #include <set>
 
+#include "components/shard_assignment.h"
 #include "format/superblock.h"
 #include "memory.h"
+#include "server/node_options.h"
 
 namespace neofs::test {
+static void MultiShardPlacement() {
+  NodeOptions round_robin{.index = 1, .nodes = 3};
+  OK(round_robin.Resolve(7));
+  CHECK(round_robin.preferred == std::vector<uint16_t>({1, 4}));
+  CHECK(round_robin.CachePages(400, 7, true) == 150 && round_robin.CachePages(400, 7, false) == 20);
+  round_robin.takeover = false;
+  CHECK(round_robin.CachePages(400, 7, true) == 200 && round_robin.CachePages(400, 7, false) == 0);
+  for (auto bad : {NodeOptions{.index = 0}, NodeOptions{.nodes = 1}, NodeOptions{.index = 2, .nodes = 2},
+                   NodeOptions{.index = 0, .nodes = 7}, NodeOptions{.preferred = {0}, .index = 0, .nodes = 1},
+                   NodeOptions{.preferred = {1, 6}}})
+    CHECK(bad.Resolve(6).code == KYTESTORE_INVALID_ARGUMENT);
+  using components::AssignShards;
+  using components::ShardMember;
+  // Missing slots zero and three land on different survivors. CO may
+  // allocate the peers in any order, including after a complete restart.
+  std::vector<ShardMember> slots = {{}, {99, true}, {22, true}, {}, {99, true}, {22, true}};
+  auto assignment = AssignShards(slots);
+  CHECK(assignment.nodes == 2);
+  CHECK(assignment.source == std::vector<uint16_t>({1, 1, 2, 2, 4, 5}));
+  slots[3] = slots[0] = {100, true};
+  assignment = AssignShards(slots);
+  CHECK(assignment.nodes == 3);
+  CHECK(assignment.source == std::vector<uint16_t>({0, 1, 2, 3, 4, 5}));
+  slots = {{7, false}, {}, {7, false}, {}, {8, true}};
+  assignment = AssignShards(slots);
+  CHECK(assignment.nodes == 2);
+  CHECK(assignment.source == std::vector<uint16_t>({0, 4, 2, 4, 4}));
+  slots.back().takeover = false;
+  CHECK(AssignShards(slots).source == std::vector<uint16_t>({0, 1, 2, 3, 4}));
+  slots = {{}, {5, true}, {6, true}, {5, true}, {5, true}, {}};
+  CHECK(AssignShards(slots).source == std::vector<uint16_t>({2, 1, 2, 3, 4, 2}));
+  slots.assign(65535, {});
+  CHECK(!AssignShards(slots).nodes);
+  slots.back() = {1, true};
+  assignment = AssignShards(slots);
+  CHECK(assignment.nodes == 1 && assignment.source[0] == 65534 && assignment.source.back() == 65534);
+}
+static void AddressedRequests() {
+  Request decoded;
+  uint16_t shard;
+  auto raw = EncodeRequest({Op::Stats});
+  CHECK(!RequestShard(raw, 6, shard));
+  auto frame = EncodeForShard(5, {Op::Stats});
+  CHECK(frame.size() == raw.size());
+  CHECK(RequestShard(frame, 6, shard) && shard == 5);
+  CHECK(!RequestShard(frame, 5, shard));
+  CHECK(!RequestShard(frame.substr(0, 4), 6, shard));
+  CHECK(DecodePeerRequest(frame, decoded) && decoded.op == Op::Stats);
+  CHECK(!DecodeRequest(frame, decoded));  // Never accept an addressed frame as a journal record.
+  frame[3] = 0;
+  CHECK(!DecodePeerRequest(frame, decoded));
+  auto command = EncodeForShard(0, {Op::Transaction});
+  CHECK(IsParticipantCommand(command) && !IsParticipantCommand(raw));
+  auto data = EncodeForShard(65534, {Op::Create, kRoot, "key", 0, "payload"});
+  CHECK(RequestShard(data, 65535, shard) && shard == 65534);
+  CHECK(DecodePeerRequest(data, decoded) && decoded.Bytes() == "payload");
+  CHECK(data.find(decoded.Bytes()) != std::string::npos);
+}
 // Exercise sharding independent of transport, including non-power-of-two widths and exhausted IDs.
 static void FixedPlacement() {
   for (uint16_t shards : {2, 3, 7, 64, 65535}) {
@@ -476,6 +536,8 @@ static void LargeDirectory() {
 }  // namespace neofs::test
 int main(int argc, char** argv) {
   using namespace neofs::test;
+  MultiShardPlacement();
+  AddressedRequests();
   Superblock();
   FixedPlacement();
   NestedPlacement();

@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <fstream>
 
+#include "protocol.h"
+
 namespace neofs {
 static bool SingleThreaded() {
   auto* dir = opendir("/proc/self/task");
@@ -79,6 +81,55 @@ ResourceLimits AvailableResources() {
   return {cpus, bytes};
 }
 
+// Use the memory left for IO after any oversized extent cache. Derive dependent
+// limits from the selected worker and admission counts, including overrides.
+// Socket limits are lazy pool capacities, never a preallocation per shard.
+static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t lanes, Resources& plan) {
+  constexpr uint32_t kMaxSockets = 4096;  // Peer runtime limit per pool.
+  auto& c = plan.connections;
+  c = requested;
+  const auto mib = plan.work_bytes / (kMiB / 2);
+  if (!c.peer_workers) {
+    // SDKs register as read-only peers and never execute namespace edits.
+    c.peer_workers = plan.server ? std::min<uint64_t>({16, lanes * 4, mib / 64}) : 1;
+    if (c.max_inbound) c.peer_workers = std::min(c.peer_workers, c.max_inbound);
+  }
+  if (c.peer_workers > std::min<uint64_t>(16, mib / 32))
+    return {KYTESTORE_INVALID_ARGUMENT, "peer_workers requires 1..16 workers and 32 MiB per worker"};
+  if (!c.max_inbound) c.max_inbound = 16 * c.peer_workers;
+  if (c.max_inbound < c.peer_workers || c.max_inbound > kMaxSockets)
+    return {KYTESTORE_INVALID_ARGUMENT, "max_inbound must cover peer_workers and cannot exceed 4096"};
+
+  // Each NM worker can hold one synchronous participant call to the same
+  // owner. Maintenance can finish a previous decision concurrently. On the
+  // client, admitted callers and shared helpers can overlap token renewal.
+  if (!c.per_peer) {
+    c.per_peer = plan.server ? c.peer_workers + 1 : plan.max_calls + plan.parallelism;
+    if (c.max_outbound) c.per_peer = std::min(c.per_peer, c.max_outbound);
+  }
+  if (!c.max_outbound) c.max_outbound = std::max(c.per_peer, lanes * 32);
+  if (c.per_peer > c.max_outbound || c.max_outbound > kMaxSockets)
+    return {KYTESTORE_INVALID_ARGUMENT, "per_peer must fit max_outbound and both must be at most 4096"};
+
+  // The Blob SDK receives a quarter of the IO sizing base. Reserve space
+  // beyond native thread stacks for buffers and discovery at the 64 MiB minimum.
+  const auto blob_mib = plan.work_bytes / (2 * kMiB);
+  const auto thread_limit = std::min<uint64_t>(KYTESTORE_BLOB_MAX_IO_THREADS, (blob_mib - 8) / 8);
+  if (!c.blob_io_threads) c.blob_io_threads = std::min<uint64_t>({lanes, 4, thread_limit, blob_mib / 12});
+  if (c.blob_io_threads > thread_limit)
+    return {KYTESTORE_INVALID_ARGUMENT, "blob_io_threads exceeds the Blob SDK memory or thread limit"};
+  if (!c.blob_max_inflight_rpcs) {
+    c.blob_max_inflight_rpcs = std::min<uint64_t>({lanes * 32, 128, blob_mib * 2});
+    c.blob_max_inflight_rpcs = std::max(c.blob_max_inflight_rpcs, c.blob_connections_per_disk);
+  }
+  if (!c.blob_connections_per_disk)
+    c.blob_connections_per_disk = std::min<uint64_t>({lanes * 4, 32, blob_mib / 4, c.blob_max_inflight_rpcs});
+  if (c.blob_max_inflight_rpcs > KYTESTORE_BLOB_MAX_INFLIGHT_RPCS ||
+      c.blob_connections_per_disk > c.blob_max_inflight_rpcs)
+    return {KYTESTORE_INVALID_ARGUMENT, "blob_connections_per_disk must fit blob_max_inflight_rpcs (maximum 65536)"};
+  return {};
+}
+
 Status SizeResources(const Options& options, ResourceLimits available, bool server, Resources& out) {
   const auto limits = options.resources;
   if (!limits.cpu_cores || !limits.memory_bytes)
@@ -111,9 +162,8 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
   // Limit the shared pool by both CPU and native stack headroom. Calls can wait
   // for I/O, so more callers than compute lanes may be active at a time.
   const uint32_t ceiling = std::min<uint64_t>({cores, 16, bytes / (16 * kMiB)});
-  const uint32_t workers = server ? std::min<uint64_t>({16, ceiling * 4, bytes / (64 * kMiB)}) : 1u;
-  Resources plan{cores,    total, std::min(ceiling, server ? 4u : 8u), workers, std::clamp(ceiling * 8, 16u, 32u),
-                 bytes / 2};
+  Resources plan{cores,     total, std::min(ceiling, server ? 4u : 8u), std::clamp(ceiling * 8, 16u, 32u),
+                 bytes / 2, server};
   if (!server) {
     if (options.batch_parallelism > 16 || options.async_read_workers > 16)
       return {KYTESTORE_INVALID_ARGUMENT, "SDK worker limits must be in 0..16"};
@@ -138,18 +188,35 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
     c.ingest_rpc_bytes = std::min<uint64_t>(kMaxIngestRpcBytes, bytes / (32 * kMaxRangeBytes) * kMaxRangeBytes);
     c.ingest_rpc_files = std::min(kMaxIngestRpcFiles, 2 * width);
   }
+  if (auto s = SizeConnections(options.connections, ceiling, plan); !s.ok()) return s;
+  if (!server) plan.client.connections = plan.connections;
   out = plan;
   return {};
 }
+
+kytestore::PeerOptions Resources::MakePeerOptions(const Options& o) const {
+  kytestore::PeerOptions p{};
+  p.advertise_ipv4 = p.bind_ipv4 = o.ipv4;
+  p.port = o.port;
+  p.read_only = !server;
+  p.timeout_ms = kTimeoutMs;
+  p.workers = connections.peer_workers;
+  p.max_inbound = connections.max_inbound;
+  p.max_outbound = connections.max_outbound;
+  p.max_per_peer = connections.per_peer;
+  p.max_message_bytes = kMessageBytes;
+  // Keep the Peer default so route validation and membership renewal share a heartbeat.
+  return p;
+}
+
 void Resources::ConfigureBlob(kytestore::SdkOptions& opts) const {
   // Blob gets one quarter of the same sizing base as foreground work.
   opts.max_memory_bytes = work_bytes / 2;
   // The same gather can run on either the SDK or the owner. Allow both
   // the same budget for a MultiPRead including replica failover.
   opts.read_timeout_ms = 1500;
-  // Two typical 8 MiB native stacks exhaust a 16 MiB Blob budget before
-  // the superblock read. Leave room for connections and read buffers.
-  opts.io_threads = std::min(cores, opts.max_memory_bytes < 24 * kMiB ? 1u : 2u);
-  opts.max_inflight_rpcs = std::min(cores, 4u) * 32;
+  opts.io_threads = connections.blob_io_threads;
+  opts.max_inflight_rpcs = connections.blob_max_inflight_rpcs;
+  opts.connections_per_disk = connections.blob_connections_per_disk;
 }
 }  // namespace neofs

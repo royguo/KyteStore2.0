@@ -1,0 +1,89 @@
+#include "storage/shard_leases.h"
+
+#include <chrono>
+#include <cstdio>
+
+namespace neofs {
+int64_t ShardLeases::Now() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+ShardLeases::ShardLeases(const kytestore::Sdk& sdk, uint16_t ns, uint32_t ttl_ms)
+    : sdk_(sdk), ns_(ns), ttl_ms_(ttl_ms), worker_(&ShardLeases::Run, this) {}
+ShardLeases::~ShardLeases() {
+  {
+    std::lock_guard lock(mutex_);
+    stopped_ = true;
+    wake_.notify_one();
+  }
+  worker_.join();
+}
+ShardLeases::Token ShardLeases::Watch(uint16_t shard, const std::string& resource, const kytestore_lease_state_t& grant,
+                                      int64_t deadline) {
+  auto token = std::make_shared<Grant>(shard, resource, grant, deadline);
+  std::lock_guard lock(mutex_);
+  grants_[shard] = token;
+  return token;
+}
+void ShardLeases::Run() {
+  std::unique_lock lock(mutex_);
+  const auto period = std::chrono::milliseconds(ttl_ms_ / 3);
+  auto next = std::chrono::steady_clock::now() + period;
+  while (!wake_.wait_until(lock, next, [this] { return stopped_; })) {
+    next = std::chrono::steady_clock::now() + period;
+    std::vector<Token> live;
+    for (auto it = grants_.begin(); it != grants_.end();) {
+      auto grant = it->second.lock();
+      if (!grant || !grant->Live()) {
+        it = grants_.erase(it);
+      } else {
+        live.push_back(std::move(grant));
+        ++it;
+      }
+    }
+    lock.unlock();
+    std::span<const Token> pending(live);
+    while (!pending.empty()) {
+      auto n = std::min<size_t>(KYTESTORE_LEASE_RENEW_BATCH_MAX, pending.size());
+      Refresh(pending.first(n));
+      pending = pending.subspan(n);
+    }
+    lock.lock();
+  }
+}
+void ShardLeases::Refresh(std::span<const Token> tokens) {
+  std::vector<kytestore_lease_renewal_t> requests;
+  std::vector<kytestore_lease_renewal_result_t> results;
+  std::vector<Grant*> pending;
+  auto earliest = INT64_MAX;
+  for (const auto& token : tokens) {
+    auto deadline = token->expires.load();
+    if (!deadline) continue;
+    earliest = std::min(earliest, deadline);
+    pending.push_back(token.get());
+    requests.push_back({{token->resource.data(), token->resource.size()}, token->state.owner, token->state.fence});
+  }
+  if (requests.empty()) return;
+  auto backoff = [&](int64_t delay) {
+    std::unique_lock lock(mutex_);
+    return !wake_.wait_for(lock, std::chrono::milliseconds(delay), [this] { return stopped_; });
+  };
+  // A timeout is ambiguous. Only explicitly aborted RPCs may be retried.
+  const auto batch = RenewBefore(requests.front().owner, earliest, ttl_ms_, Now, backoff, [&] {
+    return sdk_.BatchRenewLeases(ns_, requests, ttl_ms_, std::min(1500u, ttl_ms_ / 3), results);
+  });
+  for (size_t row = 0; row < pending.size(); ++row) {
+    auto* token = pending[row];
+    auto code = batch.code;
+    if (!code) code = RenewalStatus(token->state, results[row]);
+    int64_t previous = token->expires.load();
+    if (!previous) continue;
+    if (!code && Now() >= std::min(previous, batch.deadline)) code = KYTESTORE_UNAVAILABLE;
+    // An intervening release permanently zeroes the old deadline.
+    if (!token->expires.compare_exchange_strong(previous, code ? 0 : batch.deadline)) continue;
+    if (code)
+      std::fprintf(stderr, "NeoFS lease lost shard=%u fence=%lu status=%d attempts=%u\n", token->shard,
+                   token->state.fence, code, batch.attempts);
+  }
+}
+}  // namespace neofs

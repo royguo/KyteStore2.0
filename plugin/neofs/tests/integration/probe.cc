@@ -324,9 +324,9 @@ static void PublishDirectory(sdk::internal::InodeClient& sdk, bool recovered) {
   for (unsigned i = 0; i < kMaxIngestBatch; ++i) names.push_back(Name(i));
   std::vector<BatchResult> results;
   if (!recovered) {
-    OK(sdk.Mkdir(kRoot, "dataset", parent));
-    OK(sdk.Mkdir(parent.inode, "ready", dst));
-    OK(sdk.Mkdir(parent.inode, "loading", tree));
+    OK(sdk.Mkdir(kRoot, "dataset", parent, DirectoryLayout::kLocal));
+    OK(sdk.Mkdir(parent.inode, "ready", dst, DirectoryLayout::kLocal));
+    OK(sdk.Mkdir(parent.inode, "loading", tree, DirectoryLayout::kLocal));
     std::vector<FileInput> files;
     for (const auto& name : names) files.push_back({name, "bytes-" + name});
     OK(sdk.IngestFiles(tree.inode, Sources(files), results));
@@ -383,7 +383,7 @@ static void LocalIngest(sdk::internal::InodeClient& sdk, bool recovered) {
   for (unsigned i = 0; i < 32; ++i)
     rows.push_back({"packed-" + Name(i), std::string(info.rpc_merge_filesize_upper_limit, char(i))});
   if (!recovered) {
-    OK(sdk.Mkdir(kRoot, "local-ingest", dir));
+    OK(sdk.Mkdir(kRoot, "local-ingest", dir, DirectoryLayout::kLocal));
     char tmp[] = "/tmp/neofs-probe-XXXXXX";
     CHECK(mkdtemp(tmp));
     std::string root(tmp);
@@ -460,7 +460,7 @@ static void PartialMove(const sdk::internal::InodeClient& sdk, bool recovered) {
     moves.push_back({key, targets.back()});
   }
   if (!recovered) {
-    OK(sdk.Mkdir(kRoot, name, src));
+    OK(sdk.Mkdir(kRoot, name, src, DirectoryLayout::kLocal));
     OK(sdk.CreateFiles(src.inode, files, out));
     for (const auto& r : out) OK(r.status);
     OK(sdk.RenameMany(src.inode, kRoot, moves, out));
@@ -781,7 +781,7 @@ static void Striped(sdk::internal::InodeClient& a, const Options& options, std::
     CHECK(data == Contents(i));
   }
   OK(a.Lookup(root.inode, "child", e));
-  CHECK(!IsStriped(e.inode));
+  CHECK(IsStriped(e.inode) && Placement(e.inode, options.shard_count).Size() == 2);
   std::string data;
   OK(a.ReadFile(e.inode, "leaf", data));
   CHECK(data == "nested");
@@ -801,7 +801,7 @@ static void FixedWidth(const Options& options, sdk::internal::InodeClient& a, st
   constexpr uint16_t kWidth = 3;
   CHECK(options.shard_count == 4);
   if (create) {
-    OK(a.Mkdir(kRoot, "dataset", parent));
+    OK(a.Mkdir(kRoot, "dataset", parent, DirectoryLayout::kLocal));
     std::vector<uint16_t> home;
     OK(b.GetDirectoryShards(parent.inode, home));
     CHECK(home == std::vector<uint16_t>{static_cast<uint16_t>(parent.inode)});

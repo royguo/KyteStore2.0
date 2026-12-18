@@ -22,6 +22,11 @@ neofs_status_t neofs_open(const neofs_options_t* options, neofs_client_t** out);
 // index must leave 56 MiB for IO and runtime state. Ignored when cache_extents is zero.
 neofs_status_t neofs_open_with_extent_cache(const neofs_options_t* options, uint64_t capacity_bytes,
                                             neofs_client_t** out);
+// Same capacity semantics as neofs_open_with_extent_cache. The settings pointer
+// is borrowed only during open. NULL uses automatic limits for every field.
+neofs_status_t neofs_open_with_connections(const neofs_options_t* options, uint64_t capacity_bytes,
+                                           const neofs_connection_settings_t* connections, neofs_client_t** out);
+neofs_status_t neofs_get_connection_settings(neofs_client_t* c, neofs_connection_settings_t* out);
 void neofs_client_free(neofs_client_t* value);
 
 // Filesystem identity and paths. String sizes include the trailing NUL.
@@ -69,7 +74,8 @@ neofs_status_t neofs_remove(neofs_client_t* c, const char* path);
 
 // Accept an existing directory. Never create missing parents.
 neofs_status_t neofs_ensure_directory(neofs_client_t* c, const char* path);
-// A stripe count of 1 selects a local directory. NEOFS_ALL_SHARDS selects every shard.
+// NEOFS_AUTO_SHARDS uses the live NM count at creation. 1 selects a local directory. NEOFS_ALL_SHARDS selects every
+// shard.
 neofs_status_t neofs_mkdir(neofs_client_t* c, const char* path, uint32_t stripes, neofs_file_info_t* out);
 neofs_status_t neofs_rmdir(neofs_client_t* c, const char* path);
 neofs_status_t neofs_unlink(neofs_client_t* c, const char* path);

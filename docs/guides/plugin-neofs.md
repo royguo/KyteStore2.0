@@ -1,6 +1,6 @@
 # Use the NeoFS plugin
 
-NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). It provides a native C++ client, a C ABI, an optional [Java SDK](#use-the-java-sdk) and [HDFS-style adapters](../../plugin/neofs/README.md#hdfs-adapter). Applications link the SDK and do not need a mount. A NeoFS MetaServer (NM) owns one filesystem shard. The KyteStore MetaServer (MS) still manages Blobs and the leases used to publish shard heads.
+NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). It provides a native C++ client, a C ABI, an optional [Java SDK](#use-the-java-sdk) and [HDFS-style adapters](../../plugin/neofs/README.md#hdfs-adapter). Applications link the SDK and do not need a mount. One NeoFS MetaServer (NM) can manage several logical shards. The KyteStore MetaServer (MS) still manages Blobs and the leases used to publish shard heads.
 
 ## Architecture
 
@@ -9,7 +9,7 @@ NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). 
 The diagram illustrates [erasure coding (EC) in KyteStore](../design/sdk.md#redundancy-at-blob-creation). Each stripe has K data fragments and P parity fragments on separate ChunkServers. The current NeoFS plugin requires three replicas for both Meta Blobs and Data Blobs.
 
 * **Client processes.** Each process can run its own NeoFS SDK with independent file handles and an extent cache. The HDFS adapter (`neofs::sdk::hdfs::FileSystem` or `neofs_hdfs_*`) and POSIX operations such as `OpenFile`, `PRead` and `PWrite` share the native client within that process.
-* **Shard owners.** Each shard has one active NM. Every SDK discovers shard owners through CO and can send peer RPCs to any of them. Each NM serializes metadata changes for its shard, manages open handles and publishes shard heads under MS leases. Each client process and NM uses its own KyteStore Blob SDK.
+* **Shard owners.** Each shard has one active NM. Every SDK discovers shard owners through CO and can send peer RPCs to any of them. Each NM serializes metadata changes independently for each shard, manages open handles and publishes shard heads under MS leases. Each client process and NM uses its own KyteStore Blob SDK.
 * **Storage.** Meta Blobs hold directory entries, inodes and extent indexes. A small file can reside inline in metadata (up to 1 KiB by default). Each external extent maps a logical file range to a Data Blob ID, offset and length. NM writes external bytes before publishing the metadata that references them.
 * **Reads and maintenance.** With a valid cached extent and reader token, the SDK can read the Data Blob directly. Otherwise it asks NM for the mapping or inline bytes. Rename changes metadata without copying external file contents. NM reclaims obsolete space in both kinds of Blob.
 
@@ -38,6 +38,8 @@ Start the owner and wait for `NeoFS ready namespace=10 shard=0/1`. For restarts,
 output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --namespace=10 --shard=0 --cpus=4 --memory-mib=1024
 ```
 
+Start with the CPU and memory budgets alone. The NM prints its effective Peer and Blob settings in the `NeoFS resources` log. For example, an owner with two effective cores and 1 GiB uses eight workers and allows nine connections to the same participant. The extra capacity lets recovery overlap foreground work. Follow the [connection limits](../../plugin/neofs/README.md#connection-limits) to override individual settings. For a client, inspect `GetClientStats().settings.connections` in C++ or `getConnectionSettings()` in Java.
+
 In another terminal, build the [external C++ example](../../plugin/neofs/examples/list.cc) against the installed package and list the root.
 
 ```sh
@@ -46,7 +48,29 @@ plugin/neofs/examples/list.sh 127.0.0.1:9000 127.0.0.1 10 2 128 1
 
 Arguments are CO endpoint, local peer IPv4, namespace ID, SDK CPU cores, memory in MiB and an optional expected shard count. An empty root prints no entries. Each returned row contains inode, type, size and name. Iterate until the cursor is empty, including when a single page has no entries. Listing follows shard and name hash order.
 
-For a distributed deployment, pick the [shard count at format time](../../plugin/neofs/README.md#filesystem-initialization). Run one owner per shard from zero to count minus one. Set `--ip` on each owner and the local peer IPv4 in every client to reachable addresses. Allow TCP between peers. Use a trusted private network. An unserved shard can block operations on names that map to it. Restart its owner with the same namespace and shard ID. Upgrade CO, the matching Blob SDK, NM and NeoFS clients together when changing protocol versions.
+### Deploy multiple NMs
+
+Choose the [logical shard count at format time](../../plugin/neofs/README.md#filesystem-initialization). For a fresh six-shard filesystem on three NMs, use `--shards=6` at format time. Start one process on each host with a distinct `--nm-id`, from 0 through 2, and the same `--nm-count=3`. For example, run the following on the first host with reachable CO and local peer addresses.
+
+```sh
+output/neofs/bin/neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --ip=10.0.0.11 --nm-id=0 --nm-count=3 --cpus=4 --memory-mib=1024
+```
+
+| NM ID | Preferred shards | If NM 0 is offline |
+| --- | --- | --- |
+| 0 | 0, 3 | Unavailable until takeover |
+| 1 | 1, 4 | Also serves 0 |
+| 2 | 2, 5 | Also serves 3 |
+
+For a custom mapping, use `--shard=0,3` in place of both NM flags. Set `--takeover=off` on any NM that must only serve its preferred shards. A full deployment covers every shard exactly once. CO rejects overlapping preferred claims. Allow TCP between peers on a trusted private network. Upgrade clients and NMs together for the shard-addressed peer protocol. Existing superblocks, directories and file contents keep their layout.
+
+Wait for a `NeoFS ready` line per preferred shard. Check `peer`, `role` and `fence`. The SDK and NMs compute temporary owners from the same CO snapshot. After CO drops a missing peer, a survivor can only serve a shard after MS grants a fresh fence and the NM recovers the journal. A `mount deferred` message with a busy lease is expected while the old grant remains valid. Requests can fail during this interval. Retry reads after recovery and reconcile any mutation with an unknown outcome. Restart the failed NM with its original settings for automatic handback. Never force-delete a lease or reformat during recovery.
+
+### Choose a directory width
+
+A new directory defaults to the number of distinct NMs in the SDK's cached CO membership at creation. This includes missing parents created by `MkdirAll`. A directory created during an outage may therefore stay narrower after recovery. The root always spans all logical shards. Use `GetDirectoryShards` to inspect the fixed placement.
+
+For many temporary files, interleave the preferred shard IDs as above and choose a formatted shard count divisible by the planned NM count. Then a default-width directory reaches every NM while all preferred owners are present. To override the width, use `client.MkdirAll("/job/staging", {.stripe_count = 6})` in C++, `neofs_mkdir_all(c, "/job/staging", 6)` in C or `fs.mkdirs(new Path("/job/staging"), 6)` on Java `NeoFileSystem`. A width of 1 keeps entries on one shard. Repeating an idempotent mkdir leaves the existing placement intact.
 
 ## Use the HDFS adapter
 

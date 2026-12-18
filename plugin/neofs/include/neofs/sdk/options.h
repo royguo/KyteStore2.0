@@ -12,6 +12,18 @@ struct ResourceLimits {
 // hard virtual address-space limit for the whole process. Never called implicitly by Client::Open.
 Status SetProcessLimits(ResourceLimits limits);
 
+// Zero requests automatic sizing for that field. Positive values override the
+// initial plan. Incompatible explicit limits are rejected before connecting.
+struct ConnectionSettings {
+  uint32_t peer_workers = 0;               // Threads accepting inbound Peer RPCs.
+  uint32_t per_peer = 0;                   // Concurrent outbound sockets to one peer in each transport pool.
+  uint32_t max_outbound = 0;               // Outbound socket limit across peers in each transport pool.
+  uint32_t max_inbound = 0;                // Accepted Peer sockets, including idle connections.
+  uint32_t blob_io_threads = 0;            // Network threads in the embedded Blob SDK.
+  uint32_t blob_max_inflight_rpcs = 0;     // Outstanding physical ChunkServer requests in the embedded SDK.
+  uint32_t blob_connections_per_disk = 0;  // Concurrent data streams to one ChunkServer disk.
+};
+
 // Resolved once at Open. Every queue and dispatcher uses this same plan.
 struct ClientSettings {
   ResourceLimits resources{};                // Effective budget after host constraints.
@@ -22,6 +34,7 @@ struct ClientSettings {
   uint32_t ingest_rpc_bytes = 0;             // Default payload limit in bytes before per-call overrides.
   uint32_t ingest_rpc_files = 0;             // Default file count before per-call overrides.
   uint64_t extent_cache_capacity_bytes = 0;  // Effective SDK-wide limit for retained mappings. Zero when disabled.
+  ConnectionSettings connections{};          // Effective Peer and Blob connection limits.
 };
 
 struct Options {
@@ -44,5 +57,6 @@ struct Options {
   // Zero selects 1/8 of the effective SDK budget. Larger overrides leave at least
   // 56 MiB for IO and runtime state. Ignored if cache_extents is false.
   uint64_t extent_cache_capacity_bytes = 0;
+  ConnectionSettings connections{};  // Optional overrides for this SDK instance.
 };
 }  // namespace neofs::sdk

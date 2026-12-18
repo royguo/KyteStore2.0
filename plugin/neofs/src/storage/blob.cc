@@ -158,20 +158,15 @@ class BlobSegment final : public Segment {
   bool reading_ = false;                // A successful read-only open requires Close.
   bool writing_ = false;                // Previous heads never open an append handle.
 };
-static int64_t Now() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
 static void LeaseDelay(uint64_t delay) { std::this_thread::sleep_for(std::chrono::milliseconds(delay)); }
-BlobBackend::BlobBackend(const kytestore::Sdk& sdk, const Config& c)
-    : sdk_(sdk), config_(c), resource_("neofs.shard." + std::to_string(c.shard)), prefix_(resource_ + ".segment.") {}
+BlobBackend::BlobBackend(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c)
+    : sdk_(sdk),
+      config_(c),
+      resource_("neofs.shard." + std::to_string(c.shard)),
+      prefix_(resource_ + ".segment."),
+      leases_(leases) {}
 BlobBackend::~BlobBackend() {
-  {
-    std::lock_guard lock(mutex_);
-    stop_ = true;
-    wake_.notify_all();
-  }
-  if (renewer_.joinable()) renewer_.join();
+  if (token_) token_->expires = 0;
   if (grant_.owner) {
     auto s = RetryLeaseTransaction(grant_.owner, LeaseDelay,
                                    [&] { return sdk_.ReleaseLease(config_.options.namespace_id, resource_, grant_); });
@@ -180,13 +175,14 @@ BlobBackend::~BlobBackend() {
                    s.cause_code);
   }
 }
-bool BlobBackend::Live() const { return Now() < deadline_.load(); }
+bool BlobBackend::Live() const { return token_ && token_->Live(); }
 Status BlobBackend::Acquire(uint64_t owner) {
   int64_t start = 0;
   auto s = RetryLeaseTransaction(owner, LeaseDelay, [&] {
     kytestore_lease_state_t candidate{};
-    start = Now();
+    start = ShardLeases::Now();
     auto result = sdk_.AcquireLease(config_.options.namespace_id, resource_, owner, config_.lease_ms, candidate);
+    if (result.ok() && (candidate.owner != owner || !candidate.fence)) return Error(KYTESTORE_PROTOCOL_ERROR);
     if (result.ok()) grant_ = candidate;
     return result;
   });
@@ -196,35 +192,8 @@ Status BlobBackend::Acquire(uint64_t owner) {
     return s;
   }
   head_ = grant_.head;
-  deadline_ = start + config_.lease_ms;
-  if (!Live()) return Error(KYTESTORE_UNAVAILABLE);
-  renewer_ = std::thread(&BlobBackend::Heartbeat, this);
-  return {};
-}
-void BlobBackend::Heartbeat() {
-  std::unique_lock lock(mutex_);
-  while (!wake_.wait_for(lock, std::chrono::milliseconds(config_.lease_ms / 3), [this] { return stop_; })) {
-    lock.unlock();
-    auto backoff = [&](int64_t delay) {
-      std::unique_lock guard(mutex_);
-      return !wake_.wait_for(guard, std::chrono::milliseconds(delay), [this] { return stop_; });
-    };
-    auto result = RenewGrant(grant_, deadline_.load(), config_.lease_ms, Now, backoff, [&](auto& state) {
-      return sdk_.RenewLease(config_.options.namespace_id, resource_, config_.lease_ms, state);
-    });
-    lock.lock();
-    if (stop_) return;
-    // The previous deadline remains in force during backoff and until the RPC has returned.
-    if (result.code != KYTESTORE_OK || !Live() || result.deadline <= Now()) {
-      deadline_ = 0;
-      std::fprintf(stderr, "NeoFS lease lost shard=%u fence=%llu status=%d attempts=%u\n", config_.shard,
-                   static_cast<unsigned long long>(grant_.fence), result.code, result.attempts);
-      return;
-    }
-    deadline_ = result.deadline;
-    if (result.attempts > 1)
-      std::fprintf(stderr, "NeoFS lease renewed after BUSY shard=%u attempts=%u\n", config_.shard, result.attempts);
-  }
+  token_ = leases_.Watch(config_.shard, resource_, grant_, start + config_.lease_ms);
+  return Live() ? Status{} : Error(KYTESTORE_UNAVAILABLE);
 }
 Status BlobBackend::Previous(std::unique_ptr<Segment>& out) {
   if (!head_.low) return {};

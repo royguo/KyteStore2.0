@@ -13,9 +13,13 @@ enum class DirectoryLayout { kLocal, kStriped };
 struct DirectoryOptions {
   // Explicit layout across all shards, including on a single-shard filesystem.
   static constexpr uint32_t kAllShards = UINT32_MAX;
-  // Fixed for this directory inode. The default uses one local shard.
-  uint32_t stripe_count = 1;
-  bool Valid(uint16_t shards) const { return stripe_count == kAllShards || (stripe_count && stripe_count <= shards); }
+  // Resolve once at mkdir from the distinct NMs in the local CO snapshot.
+  static constexpr uint32_t kAutomatic = UINT32_MAX - 1;
+  // Fixed for this inode. Use 1 for a local directory or an explicit width up to the formatted shard count.
+  uint32_t stripe_count = kAutomatic;
+  bool Valid(uint16_t shards) const {
+    return stripe_count == kAutomatic || stripe_count == kAllShards || (stripe_count && stripe_count <= shards);
+  }
 };
 // An ordering hint for bulk ingest. Use ShardFor to determine placement for any directory.
 uint64_t DirectoryHash(std::string_view name);

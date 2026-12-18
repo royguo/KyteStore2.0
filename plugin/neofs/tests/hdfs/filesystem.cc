@@ -289,6 +289,9 @@ static void CrossOwner(Client& client, hdfs::FileSystem& fs) {
   }
   CHECK(other != owner);
   dir = "/" + dir;
+  // Keep this cross-owner redirect case independent of the default directory width.
+  OK(client.MkdirAll("/move-from", {1}));
+  OK(client.MkdirAll(dir, {1}));
   OK(fs.Mkdirs("/move-from/nested"));
   OK(fs.Mkdirs(dir));
   Entry entry;
@@ -578,6 +581,7 @@ static void Mixed(const char* endpoint) {
   Options options;
   options.coordinator_endpoints = endpoint;
   options.resources = {2, 128ull << 20};
+  options.cache_extents = false;  // Check the exact RPC split independently of background reader-token timing.
   OK(native.Open(options));
   hdfs::FileSystem fs(native);
   std::string uri, path, name;

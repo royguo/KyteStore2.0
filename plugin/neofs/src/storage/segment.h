@@ -16,7 +16,7 @@ inline constexpr uint32_t kDefaultReadGroupItems = kMaxReadRpcItems;     // Up t
 inline constexpr uint32_t kMaxReadGroupItems = 2 * kMaxReadRpcItems;     // Two full replies, never one larger frame.
 struct Config {
   Options options{.coordinator_endpoints = {}, .shard_count = 1};  // Filesystem identity and membership scope.
-  uint16_t shard = 0;                                              // Single immutable partition served by this process.
+  uint16_t shard = 0;                                              // Logical partition of this service instance.
   uint64_t capacity = uint64_t{4} << 30;                           // Segment byte limit, including stripe frames.
   uint32_t rpc_merge_filesize_upper_limit =
       kDefaultRpcMergeFileSizeUpperLimit;  // Per-file RPC merge limit in bytes, persisted at mkfs.

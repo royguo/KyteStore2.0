@@ -25,26 +25,29 @@ struct Renewal {
   unsigned attempts;        // Calls made to MS.
 };
 
-inline Renewal RenewGrant(const kytestore_lease_state_t& grant, int64_t expires, uint32_t ttl_ms, auto now, auto wait,
-                          auto renew) {
+inline kytestore_status_t RenewalStatus(const kytestore_lease_state_t& grant,
+                                        const kytestore_lease_renewal_result_t& reply) {
+  if (reply.code) return reply.code;
+  if (reply.state.owner != grant.owner || reply.state.fence != grant.fence) return KYTESTORE_CONFLICT;
+  return KYTESTORE_OK;
+}
+inline Renewal RenewBefore(uint64_t owner, int64_t expires, uint32_t ttl_ms, auto now, auto wait, auto renew) {
   unsigned attempts = 0;
   unsigned backoff = 10;
   for (;;) {
     auto start = now();
     if (start >= expires) return {KYTESTORE_UNAVAILABLE, 0, attempts};
-    auto state = grant;
     ++attempts;
-    auto status = renew(state);
+    auto status = renew();
     auto end = now();
     if (end >= expires || end >= start + ttl_ms) return {KYTESTORE_UNAVAILABLE, 0, attempts};
     if (status.ok()) {
-      if (state.owner != grant.owner || state.fence != grant.fence) return {KYTESTORE_CONFLICT, 0, attempts};
       return {KYTESTORE_OK, start + ttl_ms, attempts};
     }
     if (status.code != KYTESTORE_BUSY) return {status.code, 0, attempts};
     // A burst of serialization conflicts can outlast the first few backoffs.
     // Spend only the existing lease. Bound the retry rate even for a long TTL.
-    const auto delay = static_cast<int64_t>(backoff + grant.owner % 7);
+    const auto delay = static_cast<int64_t>(backoff + owner % 7);
     if (delay >= expires - end) return {KYTESTORE_BUSY, 0, attempts};
     if (!wait(delay)) return {KYTESTORE_UNAVAILABLE, 0, attempts};
     backoff = std::min(240u, backoff * 2);

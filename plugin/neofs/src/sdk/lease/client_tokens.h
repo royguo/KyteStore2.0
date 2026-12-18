@@ -2,14 +2,17 @@
 #include <atomic>
 
 #include "sdk/io/extent_cache.h"
+#include "shard_routes.h"
 
 namespace neofs::sdk::internal {
 // Only this object polls NM. The peer supplies routing from its CO
 // heartbeat. No foreground cache lookup contacts either control plane.
 class ClientTokens {
  public:
-  ClientTokens(kytestore::PeerConnection& peer, uint64_t budget, TokenRenewal::Dispatch dispatch)
+  ClientTokens(kytestore::PeerConnection& peer, const ShardRoutes& routes, uint64_t budget,
+               TokenRenewal::Dispatch dispatch)
       : peer_(peer),
+        routes_(routes),
         cache_(budget),
         enabled_(budget != 0),
         renewal_([this](auto shard, auto handles, auto codes) { return Sync(shard, handles, codes); },
@@ -29,6 +32,7 @@ class ClientTokens {
  private:
   Status Sync(uint16_t shard, std::span<const OpenToken>, std::span<kytestore_status_t>);
   kytestore::PeerConnection& peer_;           // Borrowed from the enclosing SDK.
+  const ShardRoutes& routes_;                 // Renewal and foreground requests must agree on the serving NM.
   ExtentCache cache_;                         // Per-SDK grants and mappings, never shared across filesystems.
   const bool enabled_;                        // False keeps descriptor renewal but disables reader polling.
   std::atomic<uint64_t> heartbeats_{0};       // All background attempts, including route failures.

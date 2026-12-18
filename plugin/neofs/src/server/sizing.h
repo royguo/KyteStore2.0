@@ -11,7 +11,6 @@ namespace neofs {
 // Startup-only tuning. Neither the host budget nor these values belong to the superblock.
 struct ServerTuning {
   std::optional<uint32_t> cache_pages;       // 8 KiB units. Explicit zero disables cache and new deltas.
-  std::optional<uint32_t> peer_workers;      // Inbound Peer workers, including the FIFO leader.
   std::optional<uint32_t> read_parallelism;  // Concurrent segment reads in a single gather.
   std::optional<uint32_t> read_window;       // Physical ranges per segment gather.
   std::optional<uint32_t> read_group_items;  // Whole files per owner read group.
@@ -28,10 +27,7 @@ inline Status SizeServer(Config& c, const ServerTuning& tuning, ResourceLimits a
       tuning.cache_pages.value_or(std::min<uint64_t>(r.bytes / 8 / kPageBytes, std::numeric_limits<uint32_t>::max()));
   if (pages * uint64_t{kPageBytes} > r.bytes / 4)
     return {KYTESTORE_INVALID_ARGUMENT, "--cache-pages exceeds one quarter of the memory budget"};
-  r.workers = tuning.peer_workers.value_or(r.workers);
   r.parallelism = tuning.read_parallelism.value_or(r.parallelism);
-  if (!r.workers || r.workers > 16 || r.workers > r.bytes / (32 * kMiB))
-    return {KYTESTORE_INVALID_ARGUMENT, "--peer-workers requires 1..16 workers and 32 MiB per worker"};
   if (!r.parallelism || r.parallelism > std::min(r.cores, 16u))
     return {KYTESTORE_INVALID_ARGUMENT, "--read-parallelism requires 1..16 lanes within the CPU budget"};
 

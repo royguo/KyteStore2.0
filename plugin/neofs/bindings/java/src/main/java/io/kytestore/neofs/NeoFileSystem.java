@@ -37,6 +37,15 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
     private long blockSize;
     private short replication;
     private ThreadPoolExecutor reads;
+    private ConnectionSettings connections;
+
+    /** Effective limits for this native client after applying the host budget and configuration. */
+    public record ConnectionSettings(int peerWorkers, int perPeer, int maxOutbound, int maxInbound,
+            int blobIoThreads, int blobMaxInflightRpcs, int blobConnectionsPerDisk) {}
+
+    public ConnectionSettings getConnectionSettings() {
+        return connections;
+    }
     private boolean closed;
 
     /** Create an independent instance. The caller owns close, even when Hadoop caching is enabled. */
@@ -62,8 +71,12 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
         }
         byte[] ip = InetAddress.getByName(conf.getTrimmed("fs.neofs.bind.address", "127.0.0.1")).getAddress();
         if (ip.length != 4) throw new IllegalArgumentException("NeoFS requires an IPv4 bind address");
-        NativeHandle opened = new NativeHandle(Native.connect(utf8(seeds), namespace, cpus, mib << 20,
-                ByteBuffer.wrap(ip).getInt(), port), Native.CLIENT);
+        NativeHandle opened = new NativeHandle(Native.connectConfigured(utf8(seeds), namespace, cpus, mib << 20,
+                ByteBuffer.wrap(ip).getInt(), port, conf.getInt("fs.neofs.peer.workers", 0),
+                conf.getInt("fs.neofs.connections.per.peer", 0), conf.getInt("fs.neofs.peer.max.outbound", 0),
+                conf.getInt("fs.neofs.peer.max.inbound", 0), conf.getInt("fs.neofs.blob.io.threads", 0),
+                conf.getInt("fs.neofs.blob.max.inflight.rpcs", 0),
+                conf.getInt("fs.neofs.blob.connections.per.disk", 0)), Native.CLIENT);
         try {
             uri = URI.create(decode(opened.use(Native::uri)));
             validate(name);
@@ -71,7 +84,10 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
             long[] defaults = opened.use(Native::defaults);
             blockSize = defaults[0];
             replication = (short) defaults[1];
-            reads = VectorReads.executor(cpus);
+            connections = new ConnectionSettings((int) defaults[3], (int) defaults[4], (int) defaults[5],
+                    (int) defaults[6], (int) defaults[7], (int) defaults[8], (int) defaults[9]);
+            // The native client accounts for cgroups and inherited limits.
+            reads = VectorReads.executor((int) defaults[2]);
             client = opened;
         } catch (IOException | RuntimeException | Error e) {
             opened.close();
@@ -238,6 +254,13 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
     @Override public boolean mkdirs(Path path, FsPermission permission) throws IOException {
         checkMode(permission, FsPermission.getDirDefault(), getConf());
         client.use(h -> { Native.mkdirs(h, path(path)); return null; });
+        return true;
+    }
+
+    /** Create the last directory with a fixed width. Missing parents use the current NM count. */
+    public boolean mkdirs(Path path, int stripeCount) throws IOException {
+        if (stripeCount < 1 || stripeCount > 65535) throw new IllegalArgumentException("invalid directory width");
+        client.use(h -> { Native.mkdirsWithStripes(h, path(path), stripeCount); return null; });
         return true;
     }
 
