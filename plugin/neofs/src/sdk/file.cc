@@ -164,17 +164,23 @@ Status Client::Flush(const FileHandle& h) const {
   if (!s.ok()) return s;
   // Sequential writes hold this mutex through their last acknowledgement.
   std::lock_guard lock(h.state_->file->mutex);
-  return h.state_->closed ? Error(KYTESTORE_CLOSED) : Status{};
+  if (h.state_->closed) return Error(KYTESTORE_CLOSED);
+  auto queued = h.state_->file->writes.Wait();
+  s = impl_->ops.Flush(h.state_->file->key);
+  return s.ok() ? queued : s;
 }
 Status Client::FSync(const FileHandle& h) const {
-  // The SDK buffers no dirty bytes. The owner's FIFO runs a handle
-  // lookup after earlier commits have synced both Data and Meta Blobs.
+  // The handle lookup drains prior descriptor batches and then checks
+  // the writer token against the committed owner state.
   // This does not resolve an earlier OUTCOME_UNKNOWN.
   auto s = impl_->Check(h);
   if (!s.ok()) return s;
   std::lock_guard lock(h.state_->file->mutex);
+  if (h.state_->closed) return Error(KYTESTORE_CLOSED);
+  auto queued = h.state_->file->writes.Wait();
   FileInfo info;
-  return FStat(h, info);
+  s = FStat(h, info);
+  return s.ok() ? queued : s;
 }
 Status Client::FDataSync(const FileHandle& h) const { return FSync(h); }
 Status Client::FSync(const DirectoryHandle& directory) const {
@@ -288,7 +294,21 @@ Status Client::PWrite(DirectoryRef parent, std::string_view name, uint64_t offse
 }
 Status Client::PWrite(const FileHandle& h, uint64_t offset, std::string_view data) const {
   auto s = impl_->Check(h, Impl::Use::Write);
-  return s.ok() ? impl_->ops.PWrite(h.state_->file->key, offset, data) : s;
+  if (!s.ok()) return s;
+  // A racing final Close must never retire the token between a successful
+  // append and registration of its pending metadata.
+  std::shared_lock lock(h.state_->file->mutex);
+  if (h.state_->closed) return Error(KYTESTORE_CLOSED);
+  return impl_->ops.PWrite(h.state_->file->key, offset, data);
+}
+std::future<Status> Client::PWriteAsync(const FileHandle& h, uint64_t offset, std::string_view data) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  if (!s.ok()) return internal::WriteQueue::Failure(std::move(s));
+  auto& file = h.state_->file;
+  std::shared_lock lock(file->mutex, std::try_to_lock);
+  if (!lock) return internal::WriteQueue::Failure(Error(KYTESTORE_BUSY));
+  if (h.state_->closed) return internal::WriteQueue::Failure(Error(KYTESTORE_CLOSED));
+  return impl_->writes->Submit(file->key, offset, data, {file, &file->writes}, file->renewal);
 }
 Status Client::MultiPWrite(const FileHandle& h, std::span<const WriteRange> ranges) const {
   auto s = impl_->Check(h, Impl::Use::Write);

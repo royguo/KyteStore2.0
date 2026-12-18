@@ -245,6 +245,10 @@ neofs_status_t neofs_ingest_paths(neofs_client_t* c, neofs_parent_t parent, cons
 neofs_status_t neofs_ingest_files(neofs_client_t* c, neofs_parent_t parent, const neofs_file_source_t* files,
                                   size_t count, const neofs_ingest_options_t* options, neofs_batch_t** out);
 
+// Inputs are copied at submission. A write future yields one status row with
+// empty data. Flush, sync or close the file to require metadata publication.
+neofs_status_t neofs_pwrite_async(neofs_client_t* c, const neofs_file_t* file, uint64_t offset, neofs_bytes_t bytes,
+                                  neofs_future_t** out);
 // Async reads copy inputs before returning. Consume each future at most once.
 // A single read returns one row containing its data. Dropping a future does not cancel work.
 neofs_status_t neofs_pread_async(neofs_client_t* c, const neofs_file_t* file, uint64_t offset, uint32_t length,

@@ -552,6 +552,8 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
         }
       },
       batch_);
+  Phase("PWriteAsync.handle", count_,
+        [&](Client& s, size_t i) { Verify(s.PWriteAsync(handles[i], 0, value_).get(), "async positioned write"); });
   Phase("PWrite.handle", count_,
         [&](Client& s, size_t i) { Verify(s.PWrite(handles[i], 0, replacement_), "handle overwrite"); });
   Phase("Append.handle", count_, [&](Client& s, size_t i) {

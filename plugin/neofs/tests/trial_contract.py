@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 import trial
-from trial_report import UNIT, percentile, summarize
+from trial_report import UNIT, percentile, summarize, validate
 
 
 def rows():
@@ -41,6 +41,20 @@ class Trial(unittest.TestCase):
         self.assertEqual(out[-1]["batch"], 256)
         self.assertEqual(percentile([0]*31+[1], 99), 31)
         self.assertEqual(percentile([0]*48+[1], 99), 67)
+
+    def test_grouped_publication(self):
+        r = next(x for x in rows() if x["phase"] == "randwrite")
+        validate(dict(r, direct_appends=8, direct_syncs=2, direct_publishes=2))
+        for syncs, pubs in ((0, 0), (2, 3), (3, 0), (9, 1)):
+            with self.assertRaises(ValueError):
+                validate(dict(r, direct_appends=8, direct_syncs=syncs, direct_publishes=pubs))
+
+    def test_async_accounting(self):
+        r = next(x for x in rows() if x["phase"] == "randwrite")
+        validate(dict(r, async_writes=r["ops"], write_groups=1))
+        for queued, groups, rejected in ((1, 0, 0), (0, 1, 0), (1, 2, 0), (1, 1, 1), (2, 1, 0)):
+            with self.assertRaises(ValueError):
+                validate(dict(r, async_writes=queued, write_groups=groups, write_rejected=rejected))
 
     def test_reject(self):
         for field, value in (("client", 1), ("direct_errors", 1), ("start_ms", 700),

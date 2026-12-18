@@ -18,11 +18,18 @@ def validate(r):
             r["bytes"] != r["ops"] * UNIT.get(phase, r["size_mib"] << 20) or r["direct_errors"] or
             r["queue_rejected"] or (phase != "ingest" and r["ops"] != r["calls"])):
         raise ValueError(f"invalid or incomplete window {phase}")
+    queued, groups = r.get("async_writes", 0), r.get("write_groups", 0)
+    if r.get("write_rejected") or ((queued or groups) and (
+            phase != "randwrite" or queued != r["ops"] or not 0 < groups <= queued)):
+        raise ValueError(f"incomplete async writes {phase}")
     if phase in ("seqread", "randread"):
         if r["data_blob_bytes"] != r["bytes"] or not r["data_blob_reads"]:
             raise ValueError(f"missing direct reads {phase}")
-    elif (not r["direct_publishes"] or r["direct_syncs"] != r["direct_appends"] or
-          not r["direct_syncs"] or not r["direct_write_bytes"] >= r["bytes"] > r["direct_metadata_bytes"] > 0):
+    # Several CS appends can share one MS sync. A multipart publication
+    # can also cover several synced Blobs, but never an unsynced prefix.
+    elif (not 0 < r["direct_publishes"] <= r["direct_syncs"] <= r["direct_appends"] or
+          (phase not in ("randwrite", "seqwrite") and r["direct_syncs"] != r["direct_appends"]) or
+          not r["direct_write_bytes"] >= r["bytes"] > r["direct_metadata_bytes"] > 0):
         raise ValueError(f"missing direct publication {phase}")
 
 
@@ -53,7 +60,7 @@ def summarize(rows, expected):
         if len(identities) != expected or len(window) != expected or (participants and identities != participants):
             raise ValueError(f"missing, repeated or mismatched workers for {phase}")
         participants = identities
-        if len({(r["jobs"], r["depth"], r["size_mib"], r["ops"] / r["calls"]) for r in window}) != 1:
+        if len({(r["jobs"], r["depth"], r["size_mib"], r["ops"] / r["calls"], bool(r.get("async_writes"))) for r in window}) != 1:
             raise ValueError(f"mixed geometry in {phase}")
         start = min(r["start_ms"] for r in window)
         if phase != "seed" and max(r["start_ms"] for r in window) - start > 500:
@@ -69,7 +76,9 @@ def summarize(rows, expected):
                            mean_ms=total("total_us") / total("calls") / 1000,
                            p50_ms=percentile(hist, 50) / 1000, p95_ms=percentile(hist, 95) / 1000,
                            p99_ms=percentile(hist, 99) / 1000, max_ms=max(r["max_us"] for r in window) / 1000,
-                           **{key: total(key) for key in ("direct_publishes", "direct_write_bytes", "direct_syncs",
+                           async_writes=sum(r.get("async_writes", 0) for r in window),
+                           write_groups=sum(r.get("write_groups", 0) for r in window),
+                           **{key: total(key) for key in ("direct_appends", "direct_publishes", "direct_write_bytes", "direct_syncs",
                                "direct_metadata_bytes", "direct_append_us", "direct_sync_us", "direct_publish_us",
                                "peer_rpcs", "data_blob_reads", "extent_cache_hits", "extent_cache_misses")}))
     return result

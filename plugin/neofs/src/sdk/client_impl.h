@@ -6,6 +6,7 @@
 #include "components/overlap.h"
 #include "neofs/sdk.h"
 #include "sdk/io/read_queue.h"
+#include "sdk/io/write_queue.h"
 #include "sdk/lease/open_file.h"
 #include "sdk/lease/recovery.h"
 #include "sdk/path/path.h"
@@ -27,12 +28,19 @@ class Client::Impl {
   bool batch_handles = false;                  // Respect explicit single-item or single-slot read configurations.
   std::unique_ptr<internal::ReadQueue> reads;  // Destroy and drain before releasing the peer or format.
 
+  std::unique_ptr<internal::WriteQueue> writes;  // Join accepted writes before shutting down ops.
+
   Status Open(const Options& options) {
     auto s = ops.Open(options);
     if (s.ok()) s = ops.GetFilesystemInfo(info);
     if (s.ok()) {
       paths.Open(info);
       const auto limits = ops.GetClientStats();
+      writes =
+          std::make_unique<internal::WriteQueue>(limits, [this](OpenToken file, std::span<const WriteRange> ranges) {
+            if (ranges.size() == 1) return ops.PWrite(file, ranges.front().offset, ranges.front().data);
+            return ops.MultiPWrite(file, ranges, true);
+          });
       batch_handles = limits.settings.max_reads_per_rpc > 1 && limits.settings.async_read_depth > 1;
       reads = std::make_unique<internal::ReadQueue>(ops, limits, info.shard_count,
                                                     [this](DirectoryRef ref, Inode& id) { return Resolve(ref, id); });

@@ -90,13 +90,15 @@ static int Trial(int argc, char** argv) {
   o.connections.blob_max_inflight_rpcs = EnvironmentNumber("NEOFS_BENCH_INFLIGHT", 0);
   o.connections.blob_connections_per_disk = EnvironmentNumber("NEOFS_BENCH_DISK_CONNECTIONS", 0);
   o.async_read_depth = std::max<uint32_t>(32, jobs * depth);
+  o.async_write_depth = std::max<uint32_t>(32, jobs * depth);
   o.async_read_workers = EnvironmentNumber("NEOFS_BENCH_READ_WORKERS", 0);
   Client sdk;
   Check(sdk.Open(o), "open");
   FilesystemInfo fs;
   Check(sdk.GetFilesystemInfo(fs), "filesystem");
   Require(fs.shard_count == EnvironmentNumber("NEOFS_BENCH_SHARDS", fs.shard_count), "shard-count");
-  const auto width = rw ? jobs * depth : jobs;
+  const bool queued = rw && EnvironmentNumber("NEOFS_BENCH_ASYNC_WRITES", 0);
+  const auto width = rw && !queued ? jobs * depth : jobs;
   Require(rr || width <= sdk.GetClientStats().max_calls, "synchronous admission");
   uint64_t size = mib * large;
   std::vector<FileHandle> handles(jobs);
@@ -105,7 +107,8 @@ static int Trial(int argc, char** argv) {
   else
     for (size_t i = 0; i < jobs; i++) {
       Check(sdk.OpenFile(dir + "/part-" + std::to_string(i), handles[i],
-                         {.access = rw || seqw ? FileAccess::kReadWrite : FileAccess::kReadOnly}),
+                         {.access = rw || seqw ? FileAccess::kReadWrite : FileAccess::kReadOnly,
+                          .writer_mode = rw || seqw ? WriterMode::kExclusive : WriterMode::kShared}),
             "open-file");
     }
   auto read = [&](size_t id, uint64_t off, uint64_t gen) {
@@ -128,30 +131,42 @@ static int Trial(int argc, char** argv) {
   for (size_t id = 0; id < width; ++id)
     threads.emplace_back([&, id] {
       auto& sample = metrics[id];
-      const size_t file = rw ? id / depth : id;
+      const size_t file = rw && !queued ? id / depth : id;
       std::mt19937_64 random(7289 + id);
       std::string bytes, expected;
       ready.arrive_and_wait();
       const auto stop = start + std::chrono::seconds(seconds);
-      if (rr) {
+      if (rr || queued) {
         struct Pending {
-          Clock::time_point tick;          // Includes submission and SDK queue delay.
-          uint64_t offset;                 // Byte address to verify.
-          std::future<ReadResult> result;  // One outstanding read.
+          Clock::time_point tick;        // Includes submission and SDK queue delay.
+          uint64_t offset;               // Byte address to verify.
+          std::future<ReadResult> read;  // Set for a positioned read.
+          std::future<Status> write;     // Set for a positioned write.
         };
         std::deque<Pending> queue;
         while (true) {
           while (queue.size() < depth && Clock::now() < stop) {
             auto off = random() % (size / block) * block;
-            queue.push_back({Clock::now(), off, sdk.PReadAsync(handles[file], off, block)});
+            if (queued) {
+              Fill(bytes, file, off, block, 1);
+              queue.push_back({Clock::now(), off, {}, sdk.PWriteAsync(handles[file], off, bytes)});
+            } else {
+              queue.push_back({Clock::now(), off, sdk.PReadAsync(handles[file], off, block), {}});
+            }
           }
           if (queue.empty()) break;
           auto& p = queue.front();
-          auto result = p.result.get();
-          Check(result.status, "randread");
-          sample.Add(p.tick, block);
-          Fill(expected, file, p.offset, block, 0);
-          Require(result.data == expected, "random-content");
+          if (queued) {
+            Check(p.write.get(), "randwrite-async");
+            sample.Add(p.tick, block);
+            if (verify[id].size() < 128) verify[id].push_back(p.offset);
+          } else {
+            auto result = p.read.get();
+            Check(result.status, "randread");
+            sample.Add(p.tick, block);
+            Fill(expected, file, p.offset, block, 0);
+            Require(result.data == expected, "random-content");
+          }
           queue.pop_front();
           ++progress;
         }
@@ -235,8 +250,12 @@ static int Trial(int argc, char** argv) {
     }
   });
   for (auto& worker : threads) worker.join();
+  // Include the final metadata barrier in end-to-end write throughput.
+  if (rw || seqw)
+    for (auto& h : handles) Check(sdk.FSync(h), "publish-writes");
   auto elapsed = Us(start);
   auto after = sdk.GetClientStats();
+  if (queued) Require(after.async_writes - before.async_writes == progress.load(), "async-submissions");
   finished = true;
   observer.join();
   Sample sum;
@@ -244,7 +263,7 @@ static int Trial(int argc, char** argv) {
   Require(sum.calls && sum.ops == progress, "empty-window");
   if (rw)
     for (size_t i = 0; i < width; i++)
-      for (auto off : verify[i]) read(i / depth, off, 1);
+      for (auto off : verify[i]) read(queued ? i : i / depth, off, 1);
   if (seqw)
     for (size_t i = 0; i < jobs; i++) read(i, 0, 2);
   if (!seed && !ingest)
@@ -269,6 +288,8 @@ static int Trial(int argc, char** argv) {
   NEOFS_FIELD(data_blob_bytes);
   NEOFS_FIELD(direct_write_bytes);
   NEOFS_FIELD(direct_metadata_bytes);
+  NEOFS_FIELD(direct_prefetches);
+  NEOFS_FIELD(direct_prefetch_hits);
   NEOFS_FIELD(direct_appends);
   NEOFS_FIELD(direct_syncs);
   NEOFS_FIELD(direct_publishes);
@@ -277,6 +298,9 @@ static int Trial(int argc, char** argv) {
   NEOFS_FIELD(direct_sync_us);
   NEOFS_FIELD(direct_publish_us);
   NEOFS_FIELD(queue_rejected);
+  NEOFS_FIELD(async_writes);
+  NEOFS_FIELD(write_groups);
+  NEOFS_FIELD(write_rejected);
 #undef NEOFS_FIELD
   std::printf(",\"hist\":[");
   for (size_t i = 0; i < sum.hist.size(); i++) std::printf("%s%lu", i ? "," : "", sum.hist[i]);

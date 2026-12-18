@@ -11,9 +11,9 @@ class OutputStream final : public Stream {
   // can mean OUTCOME_UNKNOWN. Do not replay a write without reconciliation.
   Status Write(std::string_view data);
   Status Write(std::string_view data, size_t& confirmed);
-  // Local ordering only. No dirty client buffer, RPC or remote lease check.
+  // Drain pending extent descriptors. A publication error reaches the caller.
   Status Flush() const;
-  // Native writes already publish both data and metadata. Both barriers
+  // Both barriers wait for data and metadata publication, then
   // verify the lease and order after completed writes on this descriptor.
   Status HFlush() const;
   Status HSync() const;

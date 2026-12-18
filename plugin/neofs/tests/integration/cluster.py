@@ -68,7 +68,7 @@ def exercise(core, build, work, shards, installed, limited=False):
             stdout, stderr = proc.communicate(timeout=45)
             assert proc.returncode == 0, (stdout, stderr)
             ids.append(next(line for line in stdout.splitlines() if b"NeoFS superblock" in line))
-        assert ids[0] == ids[1] and b"version=7 " in ids[0]
+        assert ids[0] == ids[1] and b"version=8 " in ids[0]
         expected = 131072 if shards == 2 else 262144
         assert f"rpc_merge_filesize_upper_limit={expected}".encode() in ids[0]
         for flag in ("--shard=1,1", "--shard=1,", "--shard=,1", "--takeover=invalid", "--peer-workers=0", "--connections-per-peer=0", "--blob-io-threads=-1",
@@ -156,6 +156,33 @@ def exercise(core, build, work, shards, installed, limited=False):
             diagnostics = [line for line in log.read_text(errors="replace").splitlines() if "NeoFS" in line]
             raise RuntimeError(f"startup failed {p.poll()} at shard {shard}: {diagnostics[-6:]}")
 
+        def recover_tail(nm, restart):
+            ready, write = work / "tail-ready", work / "tail-write"
+            ready.unlink(missing_ok=True)
+            write.unlink(missing_ok=True)
+            probe_cmd = [build / "neofs_token_cluster", cluster.address, work]
+            writer = subprocess.Popen([*probe_cmd, "abandon"], env=env)
+            stack.callback(stop, writer)
+            deadline = time.monotonic() + 20
+            while not ready.exists():
+                if writer.poll() is not None or time.monotonic() > deadline:
+                    raise AssertionError("exclusive writer could not establish a durable prefix")
+                time.sleep(0.02)
+            nm.send_signal(signal.SIGSTOP)
+            os.waitpid(nm.pid, os.WUNTRACED)
+            write.touch()
+            if writer.wait(timeout=5) != -signal.SIGKILL:
+                raise AssertionError("the SDK did not reach its post-append crash point")
+            if restart:
+                nm.kill()
+                nm.wait()
+                time.sleep(10)
+                start(0, restart=3)
+            else:
+                nm.send_signal(signal.SIGCONT)
+            subprocess.run([*probe_cmd, "recover"], env=env, check=True, timeout=85)
+            print(f"recovered unsynced SDK tail with NM restart={restart}", flush=True)
+
         def probe(mode):
             result = subprocess.run([build / "neofs_probe", cluster.address, str(shards), mode, *(["--limited"] if limited else [])],
                            env=env, check=True, timeout=100, text=True, stdout=subprocess.PIPE)
@@ -208,6 +235,10 @@ def exercise(core, build, work, shards, installed, limited=False):
             return
         if shards == 2:
             second = start(1)
+            if "--tail-only" in sys.argv[3:]:
+                recover_tail(owner, False)
+                recover_tail(owner, True)
+                return
             duplicate = subprocess.run([*base, "--shards=2", "--shard=1"],
                                        env=env, capture_output=True, timeout=10)
             if duplicate.returncode != 1 or b"NeoFS ready" in duplicate.stdout:
@@ -248,10 +279,12 @@ def exercise(core, build, work, shards, installed, limited=False):
             time.sleep(11)
             (work / "offline").touch()
             wait_signal("checked")
-            start(0, restart=2)
+            active = start(0, restart=2)
             (work / "replaced").touch()
             if client.wait(timeout=40) != 0:
                 raise AssertionError("token verification failed after replacement")
+            recover_tail(active, False)
+            recover_tail(active, True)
             return
         probe("write")
         owner.kill()
@@ -273,7 +306,7 @@ def exercise(core, build, work, shards, installed, limited=False):
 
 if __name__ == "__main__":
     core, build = [Path(p).resolve() for p in sys.argv[1:3]]
-    for count in ((6,) if "--takeover-only" in sys.argv[3:] else (1, 2, 4, 6)):
+    for count in ((2,) if "--tail-only" in sys.argv[3:] else (6,) if "--takeover-only" in sys.argv[3:] else (1, 2, 4, 6)):
         with tempfile.TemporaryDirectory(prefix="neofs-") as tmp:
             try:
                 exercise(core, build, Path(tmp), count, "--installed" in sys.argv[3:], "--limited" in sys.argv[3:])

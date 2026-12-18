@@ -13,6 +13,7 @@
 #include "components/admission.h"
 #include "components/batch_index.h"
 #include "format/bootstrap.h"
+#include "peer_bootstrap.h"
 #include "protocol.h"
 #include "resources.h"
 #include "sdk/io/batch.h"
@@ -29,6 +30,7 @@
 namespace neofs::sdk::internal {
 class InodeClient::Impl : public ReadTransport {
  public:
+  ~Impl() { writer.reset(); }  // Background RPCs can still invalidate extent tickets.
   explicit Impl(const Resources& r)
       : resources(r),
         admission(r.max_calls, r.work_bytes),
@@ -225,13 +227,21 @@ class InodeClient::Impl : public ReadTransport {
     }
     return {};
   }
-  Status Call(uint16_t shard, const Request& req, Reply& result) const {
+  Status Call(uint16_t shard, const Request& req, Reply& result, bool grouped = false) const {
     auto s = Validate(req, shard, options.shard_count);
+    if (s.ok() && !DataWriter::External(req) && req.op != Op::RenewFile &&
+        ((req.token & kSingleWriterToken) || req.handle_ranges)) {
+      s = writer->Flush(shard, req);
+      if (!s.ok()) return s;
+    }
     if (s.ok() && DataWriter::External(req)) {
       if (req.op == Op::Write && !req.batch.empty()) return WriteMany(shard, req, result);
       if (req.op == Op::Create && !req.batch.empty()) ++create_rpcs;
       if (!req.direct && req.op != Op::Create && req.op != Op::Ingest) return WriteByName(shard, req, result);
-      s = writer->Write(shard, req, result);
+      const bool defer = req.op == Op::PWrite && (!req.WriteBatch() || grouped) && (req.token & kSingleWriterToken) &&
+                         tokens->Live({req.parent, req.token});
+      s = writer->Write(shard, req, result, {}, defer);
+      if (defer) tokens->Forget(shard);
     } else if (s.ok()) {
       const bool read = CanLocate(req.op);
       s = Send(shard, req.op, !req.batch.empty(), read ? std::string{} : EncodeForShard(shard, req), result,
@@ -290,6 +300,10 @@ class InodeClient::Impl : public ReadTransport {
     return s;
   }
   Status Start(ReadRpc& rpc) const override {
+    if (rpc.request.handle_ranges || (rpc.request.token & kSingleWriterToken)) {
+      auto s = writer->Flush(rpc.shard, rpc.request);
+      if (!s.ok()) return s;
+    }
     rpc.vacant = rpc.single_only = false;
     const auto& req = rpc.request;
     if (req.op != Op::Read && req.op != Op::Lookup && req.op != Op::PRead && req.op != Op::ReadRanges)
@@ -374,7 +388,8 @@ class InodeClient::Impl : public ReadTransport {
     return s;
   }
 
-  Status Handle(OpenToken h, Request request, std::string* data = nullptr, Entry* stat = nullptr) const {
+  Status Handle(OpenToken h, Request request, std::string* data = nullptr, Entry* stat = nullptr,
+                bool grouped = false) const {
     if (!ValidHandle(h, options.shard_count)) return Error(KYTESTORE_INVALID_ARGUMENT);
     auto ticket = admission.Try(kCallBytes);
     if (!ticket) return Reject();
@@ -383,7 +398,7 @@ class InodeClient::Impl : public ReadTransport {
     request.parent = h.inode;
     request.name = "_";
     Reply reply;
-    auto s = Call(static_cast<uint16_t>(h.inode), request, reply);
+    auto s = Call(static_cast<uint16_t>(h.inode), request, reply, grouped);
     if (s.ok() && request.op == Op::SeekExtent && (!reply.entries.empty() || !reply.results.empty() || reply.more))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     if (s.ok() && request.WriteBatch() &&
@@ -601,16 +616,14 @@ Status InodeClient::Open(const Options& o) {
     return {KYTESTORE_CONFLICT, "SDK shard count differs from the NeoFS superblock"};
   next->options.shard_count = next->filesystem.shard_count;
   next->routes.SetCount(next->options.shard_count);
-  s = next->peer.OpenWithBackgroundRoutes(
-      *next->blob, Scope(next->options), r.MakePeerOptions(next->options),
-      [](uint64_t, std::string_view, std::string&) { return Error(KYTESTORE_UNSUPPORTED); },
-      kytestore::ShardPlacement{{0}});
+  s = RegisterPeer(o.namespace_id, [&] {
+    return next->peer.OpenWithBackgroundRoutes(
+        *next->blob, Scope(next->options), r.MakePeerOptions(next->options),
+        [](uint64_t, std::string_view, std::string&) { return Error(KYTESTORE_UNSUPPORTED); },
+        kytestore::ShardPlacement{{0}});
+  });
   if (s.ok()) {
     auto* impl = next.get();
-    next->writer = std::make_unique<DataWriter>(
-        *impl->blob, impl->filesystem, impl->routes, [impl](uint16_t shard, const Request& req, Reply& reply) {
-          return impl->Send(shard, req.op, false, EncodeForShard(shard, req), reply);
-        });
     next->tokens = std::make_unique<ClientTokens>(next->peer, next->routes, r.client.extent_cache_capacity_bytes,
                                                   [impl](size_t count, const auto& work) {
                                                     impl->batches.Parallel(count, [&](size_t i) {
@@ -618,6 +631,11 @@ Status InodeClient::Open(const Options& o) {
                                                       return Status{};
                                                     });
                                                   });
+    next->writer =
+        std::make_unique<DataWriter>(*impl->blob, impl->filesystem, impl->routes, impl->tokens->Opens(),
+                                     [impl](uint16_t shard, const Request& req, Reply& reply) {
+                                       return impl->Send(shard, req.op, false, EncodeForShard(shard, req), reply);
+                                     });
     if (o.auto_renew_files || r.client.extent_cache_capacity_bytes) s = next->tokens->Start();
   }
   if (s.ok()) impl_ = std::move(next);
@@ -860,7 +878,14 @@ std::shared_ptr<void> InodeClient::Track(OpenToken key, std::chrono::steady_cloc
   return impl_ && impl_->options.auto_renew_files ? impl_->tokens->Track(key, sent) : nullptr;
 }
 Status InodeClient::RenewFile(OpenToken h) const {
-  return impl_ ? impl_->Handle(h, {Op::RenewFile}) : Error(KYTESTORE_CLOSED);
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  // Explicit renewals must respect the same recovery fence as the timer.
+  if (auto code = impl_->tokens->Opens().Failure(h)) return Error(code);
+  return impl_->Handle(h, {Op::RenewFile});
+}
+Status InodeClient::Flush(OpenToken h) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  return h.token & kSingleWriterToken ? impl_->writer->Flush(static_cast<uint16_t>(h.inode), h) : Status{};
 }
 Status InodeClient::CloseFile(OpenToken h) const {
   return impl_ ? impl_->Handle(h, {Op::CloseFile}) : Error(KYTESTORE_CLOSED);
@@ -885,13 +910,13 @@ Status InodeClient::PWrite(OpenToken h, uint64_t offset, std::string_view bytes)
   r.frame = bytes;
   return impl_ ? impl_->Handle(h, std::move(r)) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::MultiPWrite(OpenToken h, std::span<const WriteRange> ranges) const {
+Status InodeClient::MultiPWrite(OpenToken h, std::span<const WriteRange> ranges, bool grouped) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (ranges.empty() || ranges.size() > kMaxBatch) return Error(KYTESTORE_INVALID_ARGUMENT);
   Request request{Op::PWrite, h.inode};
   request.batch.reserve(ranges.size());
   for (const auto& range : ranges) request.batch.push_back(BatchItem::Borrow(WriteOffset(range.offset), range.data));
-  return impl_->Handle(h, std::move(request));
+  return impl_->Handle(h, std::move(request), nullptr, nullptr, grouped);
 }
 Status InodeClient::Append(OpenToken h, std::string_view bytes, uint64_t& offset) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);

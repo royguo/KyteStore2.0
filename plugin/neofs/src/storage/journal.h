@@ -7,6 +7,7 @@
 #include "components/fanout.h"
 #include "index/parents.h"
 #include "storage/content_cache.h"
+#include "storage/data_blob_manager.h"
 #include "storage/page_cache.h"
 #include "storage/stripe.h"
 #include "storage/write_group.h"
@@ -80,14 +81,7 @@ class Journal {
   enum class Edit { Ordinary, Move };
   Status Stage(Changes changes, Edit edit = Edit::Ordinary, bool preview = false);
   Status Commit(uint32_t mutations, WriteGroup* data = nullptr);
-  struct Grant {
-    uint64_t peer;   // Issuing topology identifies the only client allowed to publish.
-    uint64_t next;   // First unused reserved inode sequence.
-    uint64_t last;   // Exclusive upper bound on reserved sequences.
-    uint64_t end;    // Published length of this Data Blob.
-    uint64_t until;  // Idle expiry in milliseconds on this NM.
-  };
-  std::map<SegmentId, Grant> outputs;  // Volatile. A journal reopen fences every previous stream.
+  DataBlobManager blobs;  // Allocation and retention share the checkpoint boundary.
   Backend& Storage() { return backend_; }
   uint64_t Next() const { return next_; }
   void AdvanceTo(uint64_t next) { next_ = next; }

@@ -78,6 +78,7 @@ Status Client::GetStats(uint16_t shard, Stats& out) const { return impl_->ops.Ge
 ClientStats Client::GetClientStats() const {
   auto stats = impl_->ops.GetClientStats();
   if (impl_->reads) impl_->reads->Statistics(stats);
+  if (impl_->writes) impl_->writes->Statistics(stats);
   return stats;
 }
 }  // namespace neofs::sdk

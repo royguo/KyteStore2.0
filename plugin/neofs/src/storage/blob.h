@@ -16,6 +16,7 @@ class BlobBackend final : public LeasedBackend {
   SweepStats Sweeps() const override { return sweeps_; }
   Status Previous(std::unique_ptr<Segment>& out) override;
   Status Open(SegmentId id, std::unique_ptr<Segment>& out) override;
+  Status RecoverData(SegmentId id, std::unique_ptr<Segment>& out) override;
   Status Create(std::unique_ptr<Segment>& out) override { return Allocate(false, out); }
   Status CreateData(std::unique_ptr<Segment>& out) override { return Allocate(true, out); }
 

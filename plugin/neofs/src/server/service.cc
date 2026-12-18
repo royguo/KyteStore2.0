@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <thread>
 
+#include "format/aligned_batch.h"
 #include "format/direct.h"
 #include "server/request_group.h"
 
@@ -328,7 +329,14 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
   if (trace) {
     auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
     direct::Transfer t;
-    if (t.Decode(local.request.data) && !t.parts.empty())
+    direct::AlignedBatch batch;
+    if (local.request.limit == kDeferred && batch.Decode(local.request.Bytes(), UINT64_MAX, shard_))
+      std::fprintf(stderr,
+                   "NeoFS nm_write stage=publish shard=%u peer=%lu blob=%lu begin=%lu end=%lu blocks=%zu "
+                   "metadata_bytes=%zu elapsed_us=%lld status=%d\n",
+                   shard_, sender, batch.id.low, batch.begin, batch.End(), batch.blocks.size(),
+                   local.request.Bytes().size(), elapsed, s.ok() ? local.code : s.code);
+    else if (t.Decode(local.request.data) && !t.parts.empty())
       std::fprintf(stderr,
                    "NeoFS nm_write stage=publish shard=%u peer=%lu blob=%lu end=%lu rows=%zu metadata_bytes=%zu "
                    "elapsed_us=%lld status=%d\n",

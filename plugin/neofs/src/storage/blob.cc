@@ -211,6 +211,19 @@ Status BlobBackend::Open(SegmentId id, std::unique_ptr<Segment>& out) {
   out = std::make_unique<BlobSegment>(sdk_, blob, st.used_size_bytes);
   return {};
 }
+Status BlobBackend::RecoverData(SegmentId id, std::unique_ptr<Segment>& out) {
+  if (!Live()) return Error(KYTESTORE_UNAVAILABLE);
+  if (id.high != head_.high || (id.low >> KYTESTORE_BLOB_SEQUENCE_BITS) != config_.options.namespace_id)
+    return Error(KYTESTORE_CORRUPTION);
+  BlobHandle fence;
+  auto s = sdk_.OpenBlob({id.high, id.low}, BlobOpenMode::Append, fence);
+  if (!s.ok()) return s;
+  // MS issues a new append epoch only after completing the previous
+  // session's fence. Closing this empty writer publishes the stable EOF.
+  s = fence.Close();
+  return s.ok() ? Open(id, out) : s;
+}
+
 uint64_t BlobBackend::PhysicalBytes(uint64_t length) const {
   // The public estimator is local arithmetic. Round each Blob separately,
   // just as the namespace catalog does, without any Stat or list RPC.

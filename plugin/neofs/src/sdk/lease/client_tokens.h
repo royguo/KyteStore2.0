@@ -17,6 +17,8 @@ class ClientTokens {
         enabled_(budget != 0),
         renewal_([this](auto shard, auto handles, auto codes) { return Sync(shard, handles, codes); },
                  TokenRenewal::Milliseconds(kFileLeaseMs / 3), std::move(dispatch)) {}
+  TokenRenewal& Opens() { return renewal_; }
+  bool Live(OpenToken key) const { return renewal_.Live(key); }
   Status Start() { return renewal_.Start(); }
   std::shared_ptr<void> Track(OpenToken key, TokenRenewal::Clock::time_point sent) { return renewal_.Track(key, sent); }
   ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, Reply&);

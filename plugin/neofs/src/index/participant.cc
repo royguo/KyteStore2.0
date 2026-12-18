@@ -54,6 +54,17 @@ Status FileSystem::Open(PublishedPrefix expected) {
       start = id + 1;
     }
   } while (rows.size() == kMaxBatch);
+  // Service startup can finish while MS is still fencing an old SDK.
+  // Process short tails now and yield the rest to normal maintenance.
+  if (!intents_.Global()) {
+    for (unsigned i = 0; i < 8 && !journal_.blobs.writing.empty(); ++i) {
+      bool changed = false;
+      s = RecoverStreams(changed);
+      if (!s.ok() || !changed) return s;
+      s = Commit(0);
+      if (!s.ok()) return s;
+    }
+  }
   return {};
 }
 Status FileSystem::StageNamespaceEdit(const NamespaceEdit& m, bool preview) {
@@ -81,7 +92,8 @@ Status FileSystem::StageNamespaceEdit(const NamespaceEdit& m, bool preview) {
     auto s = t.Fetch(parent, Key(name), row);
     if (!s.ok()) return s;
     if (!row) return expected ? Conflict() : Status{};
-    if (link && !expected) return Error(KYTESTORE_ALREADY_EXISTS);
+    // An insert between Inspect and Prepare still loses to a no-replace destination.
+    if (!expected && (link || r.op == Op::Rename)) return Error(KYTESTORE_ALREADY_EXISTS);
     return row->inode == expected && row->directory == m.directory ? Status{} : Conflict();
   };
   if (src == config_.shard) {

@@ -96,13 +96,17 @@ inline bool Addressable(Op op) {
   return WriterLeaseOp(op) || op == Op::SetTimes || op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile ||
          op == Op::CloseFile || RangeIO(op) || op == Op::Lookup || op == Op::Read || op == Op::Write;
 }
+// The durable mode is reserved for exclusive, block-aligned positioned writes.
+inline constexpr uint32_t kDeferred = 1;
 inline bool Mutates(Op op) {
-  return op == Op::PublishData || (op >= Op::Mkdir && op <= Op::Coordinate) || op == Op::RecoverLease;
+  return op == Op::AllocateData || op == Op::ReleaseData || op == Op::PublishData ||
+         (op >= Op::Mkdir && op <= Op::Coordinate) || op == Op::RecoverLease;
 }
 
 // Include changes to attributes returned with range batches. Pure opens
 // create no positive mappings and a close cannot leave a live local ticket.
 inline bool ChangesReadView(Op op, uint32_t flags) {
+  if (op == Op::AllocateData || op == Op::ReleaseData) return false;
   if (op == Op::OpenFile) return flags & (kOpenReplace | kOpenTruncate);
   return Mutates(op) && op != Op::Rmdir && op != Op::RenewFile && op != Op::CloseFile;
 }

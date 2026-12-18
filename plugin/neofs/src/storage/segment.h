@@ -81,6 +81,9 @@ class Backend {
   virtual SweepStats Sweeps() const { return {}; }
   virtual Status Previous(std::unique_ptr<Segment>& out) = 0;
   virtual Status Open(SegmentId id, std::unique_ptr<Segment>& out) = 0;
+  // Return an immutable tail after fencing the previous append session.
+  // In-memory backends have no live writers outside the shard sequencer.
+  virtual Status RecoverData(SegmentId id, std::unique_ptr<Segment>& out) { return Open(id, out); }
   virtual Status Create(std::unique_ptr<Segment>& out) = 0;
   virtual Status CreateData(std::unique_ptr<Segment>& out) { return Create(out); }
   virtual Status Publish(Segment& segment, const std::set<SegmentId>& retained) = 0;

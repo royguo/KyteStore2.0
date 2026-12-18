@@ -25,6 +25,11 @@ class FileSystem final : public Directory {
 
  private:
   Status DataRequest(const Request&, Reply&);
+  Status PublishAligned(const Request&);
+  Status InstallAligned(SegmentId, uint64_t begin, std::span<const BackPointer>, bool replay);
+  Status RetireStream(SegmentId);
+  Status RecoverStreams(bool& changed);
+  bool DrainWriter(uint64_t peer);
   Status Ingest(const Request&, Reply&);
   Status Single(const Request&, Reply&);
   Status RangeBatch(std::span<const Request* const>, Reply&);
@@ -48,13 +53,14 @@ class FileSystem final : public Directory {
   folly::F14ValueSet<Inode> single_writers_;
   Status InspectWriters(Tables&, Inode, const Request&, Reply&);
   Status ReleaseLease(Tables&, Inode, uint64_t token);
-  Status CheckOpen(Tables&, Inode, uint64_t token);
+  Status CheckOpen(Tables&, Inode, uint64_t token, uint64_t sender = 0);
   Status Close(Tables&, Inode, uint64_t token);
   Status Expire(bool& changed);
   Status CreateAndOpen(Tables&, const Request&, Reply&);
-  Status Grant(Tables&, Inode, uint64_t sequence, uint32_t flags, Reply&, std::optional<uint64_t> eof = std::nullopt);
+  Status Grant(Tables&, Inode, uint64_t sequence, uint32_t flags, Reply&, uint64_t peer,
+               std::optional<uint64_t> eof = std::nullopt);
   Status RenewBatch(const Request&, Reply&);
-  Status UpdateLease(Tables&, Inode, uint64_t token);
+  Status UpdateLease(Tables&, Inode, uint64_t token, uint64_t peer);
   std::function<uint64_t()> clock_;  // Test clock in Unix milliseconds. Empty selects system time.
   Position expiration_cursor_;       // Next open-file leaf to visit. Recovery may safely reset it.
   Status Participate(const Request&, Reply&);

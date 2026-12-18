@@ -1,6 +1,7 @@
 // Keep SDKs alive across an actual NM crash. The test runner controls
 // only the process boundary. All assertions use the installed public API.
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -24,6 +25,50 @@ static std::string Path(Client& client, uint16_t shard) {
     if (home == shard) return "/" + name;
   }
 }
+// The harness pauses NM after the first durable publication. A successful
+// second PWrite must therefore require only CS, and the next SDK must be
+// able to recover it without any code running in the crashed SDK.
+static void Abandon(std::string endpoint, const std::filesystem::path& work, bool recover) {
+  Options options;
+  options.coordinator_endpoints = endpoint;
+  options.resources = {2, 128ull << 20};
+  Client sdk;
+  OK(sdk.Open(options));
+  auto path = Path(sdk, 0);
+  FileHandle file;
+  if (!recover) {
+    OK(sdk.OpenFile(path, file, {.create = true, .exclusive = true, .writer_mode = WriterMode::kExclusive}));
+    OK(sdk.PWrite(file, 0, std::string(kMaxFileBytes, 'x')));
+    OK(sdk.FSync(file));
+    std::ofstream(work / "tail-ready") << path;
+    Eventually([&] { return std::filesystem::exists(work / "tail-write"); });
+    auto before = sdk.GetClientStats();
+    OK(sdk.PWrite(file, 0, std::string(kMaxRangeBytes, 'y')));
+    auto after = sdk.GetClientStats();
+    CHECK(after.direct_appends == before.direct_appends + 1 && after.direct_publishes == before.direct_publishes);
+    std::raise(SIGKILL);
+    CHECK(false);
+  }
+  Eventually(
+      [&] {
+        bool restored = false;
+        auto s = sdk.RecoverLease(path, restored);
+        if (s.code == KYTESTORE_BUSY || s.code == KYTESTORE_UNAVAILABLE || s.code == KYTESTORE_IO_TIMEOUT) return false;
+        OK(s);
+        return restored;
+      },
+      70s);
+  OK(sdk.OpenFile(path, file, {.writer_mode = WriterMode::kExclusive}));
+  std::string got;
+  OK(sdk.PRead(file, 0, kMaxRangeBytes, got));
+  CHECK(got == std::string(kMaxRangeBytes, 'y'));
+  OK(sdk.PWrite(file, 0, std::string(kMaxFileBytes, 'z')));
+  OK(sdk.CloseFile(file));
+  OK(sdk.PRead(path, 0, kMaxRangeBytes, got));
+  CHECK(got == std::string(kMaxFileBytes, 'z') + std::string(kMaxRangeBytes - kMaxFileBytes, 'y'));
+  OK(sdk.Unlink(path));
+}
+
 static void CheckRestart(std::string endpoint, const std::filesystem::path& work) {
   Options options;
   options.coordinator_endpoints = endpoint;
@@ -40,7 +85,17 @@ static void CheckRestart(std::string endpoint, const std::filesystem::path& work
   const std::string original(8 * kMaxFileBytes, 'A'), replacement(original.size(), 'B');
   FileHandle first, next, pin;
   OpenOptions writer{.create = true, .writer_mode = WriterMode::kExclusive};
+  // Revoke a live, automatically renewed handle before it ever appends.
+  // The stale SDK cannot use its local deadline to stage a replayable tail.
+  FileHandle abandoned;
+  OK(b.OpenFile(path, abandoned, writer));
+  WriterLeaseInfo abandoned_lease;
+  OK(a.GetWriterLease(path, abandoned_lease));
+  OK(a.RecoverLease(path, abandoned_lease.lease_id));
   OK(a.OpenFile(path, first, writer));
+  const auto appends = b.GetClientStats().direct_appends;
+  CHECK(b.PWrite(abandoned, 0, original).code == KYTESTORE_CLOSED);
+  CHECK(b.GetClientStats().direct_appends == appends);
   OK(a.PWrite(first, 0, original));
   Entry entry;
   OK(a.CreateFile(neighbor, entry));
@@ -98,6 +153,9 @@ static void CheckRestart(std::string endpoint, const std::filesystem::path& work
   CHECK(a.RenewFile(first).code == KYTESTORE_CLOSED);
   CHECK(a.RecoverLease(path, lease.lease_id).code == KYTESTORE_CONFLICT);
   OK(b.PWrite(next, 0, replacement));
+  // The first independent reader requires a published mapping. The next
+  // overwrite below separately exercises timer publication without a barrier.
+  OK(b.FSync(next));
   OK(reader.PRead(pin, 0, 4096, data));
   CHECK(data == replacement.substr(0, 4096));
   warm(pin, 'B');
@@ -142,6 +200,12 @@ static void CheckRestart(std::string endpoint, const std::filesystem::path& work
 }
 }  // namespace neofs::test
 int main(int argc, char** argv) {
+  if (argc == 4) {
+    const std::string_view mode = argv[3];
+    CHECK(mode == "abandon" || mode == "recover");
+    neofs::test::Abandon(argv[1], argv[2], mode == "recover");
+    return 0;
+  }
   CHECK(argc == 3);
   neofs::test::CheckRestart(argv[1], argv[2]);
 }

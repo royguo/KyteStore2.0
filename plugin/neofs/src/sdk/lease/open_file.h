@@ -2,9 +2,11 @@
 
 #include <atomic>
 #include <mutex>
+#include <shared_mutex>
 
 #include "components/file_position.h"
 #include "protocol.h"
+#include "sdk/io/write_queue.h"
 #include "sdk/rpc/inode_client.h"
 
 namespace neofs::sdk {
@@ -25,16 +27,17 @@ struct FileHandle::State {
       if (!--descriptors) renewal.reset();
     }
 
-    std::shared_ptr<void> renewal;  // Shared registration released on final close or abandonment.
-    OpenToken key;                  // Immutable once the lease has been granted.
-    const uint64_t cluster;         // Cluster half of the superblock identity.
-    const uint64_t filesystem;      // Reject handles from a different or reformatted filesystem.
-    const FileAccess access;        // SDK access mode shared by duplicates.
-    const WriterMode writer_mode;   // Bound to the owner token through all duplicates.
-    std::atomic<bool> append;       // Also inspected outside the cursor lock by CopyFileRange.
-    std::mutex mutex;               // Serializes sequential IO, seeks, flag changes, Dup and Close.
-    uint64_t position = 0;          // Next sequential byte offset. Positioned IO bypasses this cursor.
-    size_t descriptors = 1;         // Live descriptor states, excluding closed aliases and plain C++ copies.
+    internal::PendingWrites writes;  // Accepted PWriteAsync calls across all duplicates.
+    std::shared_ptr<void> renewal;   // Shared registration released on final close or abandonment.
+    OpenToken key;                   // Immutable once the lease has been granted.
+    const uint64_t cluster;          // Cluster half of the superblock identity.
+    const uint64_t filesystem;       // Reject handles from a different or reformatted filesystem.
+    const FileAccess access;         // SDK access mode shared by duplicates.
+    const WriterMode writer_mode;    // Bound to the owner token through all duplicates.
+    std::atomic<bool> append;        // Also inspected outside the cursor lock by CopyFileRange.
+    std::shared_mutex mutex;         // Concurrent PWrite calls finish before Close, cursor changes and sync barriers.
+    uint64_t position = 0;           // Next sequential byte offset. Positioned IO bypasses this cursor.
+    size_t descriptors = 1;          // Live descriptor states, excluding closed aliases and plain C++ copies.
   };
   State(const FilesystemInfo& info, OpenOptions options) : file(std::make_shared<Description>(info, options)) {}
   explicit State(const std::shared_ptr<Description>& original) : file(original) {
@@ -136,10 +139,19 @@ struct FileHandle::State {
   Status Close(const internal::InodeClient& ops) {
     std::lock_guard lock(file->mutex);
     if (closed) return Error(KYTESTORE_CLOSED);
+    auto queued = file->writes.Wait();
+    if (!queued.ok()) {
+      // Keep the token on failure and drain any successful neighbors.
+      auto flushed = ops.Flush(file->key);
+      return flushed.ok() ? queued : flushed;
+    }
     // Only the final descriptor may release the lease. Leave it usable
     // for reconciliation if the owner cannot confirm the outcome.
     Status s;
-    if (file->descriptors == 1) s = ops.CloseFile(file->key);
+    if (file->descriptors == 1)
+      s = ops.CloseFile(file->key);
+    else
+      s = ops.Flush(file->key);
     if (s.ok() || s.code == KYTESTORE_CLOSED) {
       file->ReleaseDescriptor();
       closed = true;

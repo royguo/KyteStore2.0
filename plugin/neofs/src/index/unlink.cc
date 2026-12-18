@@ -101,6 +101,18 @@ Status FileSystem::ReapFile(bool& changed) {
 // fully dead Blobs may remain reachable for the entire import. Never mix
 // two private edits or their rollback boundaries in the same FIFO turn.
 Status FileSystem::Maintain(bool force, Reply& out) {
+  bool replayed = false;
+  auto recovered = RecoverStreams(replayed);
+  if (!recovered.ok()) return recovered;
+  if (replayed) {
+    out.data = "more";
+    return {};
+  }
+  if (!force) {
+    auto s = journal_.blobs.Refill(journal_.Storage(), Now());
+    if (!s.ok())
+      std::fprintf(stderr, "NeoFS data_refill shard=%u status=%d cause=%d\n", config_.shard, s.code, s.cause_code);
+  }
   const bool enabled = config_.gc_ms || force;
   const bool yield = enabled && release_turns_ >= gc::kReleaseTurns;
   if (!yield) {

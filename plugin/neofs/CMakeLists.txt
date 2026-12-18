@@ -55,7 +55,7 @@ endif()
 add_library(neofs_sdk STATIC
   src/sdk/client.cc src/sdk/file.cc src/sdk/lease/recovery.cc src/sdk/lease/token_renewal.cc src/sdk/lease/client_tokens.cc src/sdk/directory.cc src/sdk/batch.cc
   src/sdk/path/temporary.cc src/sdk/path/remove.cc src/sdk/path/glob.cc
-  src/sdk/io/data_writer.cc src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc src/sdk/io/extent_cache.cc
+  src/sdk/io/data_writer.cc src/sdk/io/write_queue.cc src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc src/sdk/io/extent_cache.cc
   src/sdk/rpc/read_rpc.cc src/sdk/rpc/inode_client.cc
   $<TARGET_OBJECTS:neofs_hdfs_adapter>
   src/format/superblock.cc src/format/catalog.cc src/resources.cc src/shard_routes.cc src/protocol.cc src/components/fanout.cc)
@@ -82,10 +82,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TARGET neofs_c APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/c_api/exports.map")
 endif()
 add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/index/delta.cc src/index/directory.cc
-  src/index/direct.cc src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
+  src/index/direct.cc src/index/aligned.cc src/index/recover_data.cc src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
   src/index/write_ranges.cc
   src/index/link.cc src/index/namespace_edit.cc src/index/directory_transaction/intents.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
-  src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/content.cc
+  src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/data_blob_manager.cc src/storage/content.cc
   src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)
 target_include_directories(neofs_metadata PUBLIC src)
 target_link_libraries(neofs_metadata PUBLIC neofs_sdk neofs_folly)
@@ -232,17 +232,22 @@ if(BUILD_TESTING)
   add_executable(neofs_stream_soak tests/chaos/stream_soak.cc)
   target_include_directories(neofs_stream_soak PRIVATE src)
   target_link_libraries(neofs_stream_soak PRIVATE neofs_sdk Threads::Threads)
+  add_executable(neofs_writer_chaos tests/chaos/writer.cc)
+  target_link_libraries(neofs_writer_chaos PRIVATE neofs_sdk Threads::Threads)
   add_executable(neofs_soak tests/chaos/soak.cc)
   target_link_libraries(neofs_soak PRIVATE neofs_sdk Threads::Threads)
   add_executable(neofs_sdk_ut tests/sdk/client.cc)
   target_include_directories(neofs_sdk_ut PRIVATE src)
   target_link_libraries(neofs_sdk_ut PRIVATE neofs_sdk)
   add_test(NAME neofs_sdk_ut COMMAND neofs_sdk_ut)
-  add_executable(neofs_async_read_ut tests/sdk/async_read.cc)
-  target_include_directories(neofs_async_read_ut PRIVATE src)
-  target_link_libraries(neofs_async_read_ut PRIVATE neofs_sdk)
-  add_test(NAME neofs_async_read_ut COMMAND neofs_async_read_ut)
-  set_tests_properties(neofs_async_read_ut PROPERTIES TIMEOUT 20)
+  foreach(direction IN ITEMS read write)
+    set(target neofs_async_${direction}_ut)
+    add_executable(${target} tests/sdk/async_${direction}.cc)
+    target_include_directories(${target} PRIVATE src)
+    target_link_libraries(${target} PRIVATE neofs_sdk)
+    add_test(NAME ${target} COMMAND ${target})
+    set_tests_properties(${target} PROPERTIES TIMEOUT 20)
+  endforeach()
   add_executable(neofs_trial bench/trial.cc)
   target_link_libraries(neofs_trial PRIVATE neofs_sdk)
   add_executable(neofs_takeover_cluster tests/integration/takeover.cc)

@@ -165,7 +165,7 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
   Resources plan{cores,     total, std::min(ceiling, server ? 4u : 8u), std::clamp(ceiling * 8, 16u, 32u),
                  bytes / 2, server};
   if (!server) {
-    if (options.batch_parallelism > 16 || options.async_read_workers > 16)
+    if (options.batch_parallelism > 16 || options.async_read_workers > 16 || options.async_write_workers > 16)
       return {KYTESTORE_INVALID_ARGUMENT, "SDK worker limits must be in 0..16"};
     if (options.batch_parallelism) plan.parallelism = std::min<uint32_t>(ceiling, options.batch_parallelism);
     plan.max_calls = options.max_calls.value_or(plan.max_calls);
@@ -179,7 +179,13 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
     const uint32_t width = std::min<uint64_t>(bytes / kMiB, kMaxReadRpcItems);
     c.max_reads_per_rpc = options.max_reads_per_rpc.value_or(width);
     c.max_lookups_per_rpc = options.max_lookups_per_rpc.value_or(std::min(kMaxLookupRpcItems, 2 * width));
-    c.async_read_depth = options.async_read_depth.value_or(std::min<uint64_t>(ceiling * 64, bytes / (256 * 1024)));
+    const uint32_t depth = std::min<uint64_t>(ceiling * 64, bytes / kMaxRangeBytes);
+    c.async_read_depth = options.async_read_depth.value_or(depth);
+    c.async_write_depth = options.async_write_depth.value_or(depth);
+    if (!c.async_write_depth || c.async_write_depth > 4096)
+      return {KYTESTORE_INVALID_ARGUMENT, "async_write_depth must be in 1..4096"};
+    c.async_write_workers = std::min<uint32_t>({plan.parallelism, plan.max_calls, c.async_write_depth,
+                                                options.async_write_workers ? options.async_write_workers : 2u});
     c.async_read_workers = std::min<uint32_t>({plan.parallelism, plan.max_calls, c.async_read_depth,
                                                options.async_read_workers ? options.async_read_workers : 2u});
     if (!c.max_reads_per_rpc || c.max_reads_per_rpc > kMaxReadRpcItems || !c.max_lookups_per_rpc ||

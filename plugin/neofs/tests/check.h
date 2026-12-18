@@ -29,7 +29,8 @@ bool CheckStableStorage(Stats& before, Sample sample, Inspect inspect) {
     const bool valid = inspect();
     Stats after;
     sample(after);
-    if (before.appends == after.appends && before.collections == after.collections &&
+    if (before.data_ready == after.data_ready && before.data_unpublished == after.data_unpublished &&
+        before.appends == after.appends && before.collections == after.collections &&
         before.data_appends == after.data_appends && before.data_gc_retired == after.data_gc_retired)
       return valid;
   }

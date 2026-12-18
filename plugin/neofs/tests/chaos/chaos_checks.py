@@ -87,6 +87,8 @@ def check_gc_sample(line, shard):
         if len(data) != len(fields) - 2 or min(data.values()) < 0:
             raise ValueError
         if (data["namespace"] != 1 or data["shard"] != shard or
+                data["data_unpublished"] > data["data_writing"] or
+                data["data_ready"] > 2 or data["data_writing"] > 4096 or
                 data["reachable_logical_bytes"] != data["meta_bytes"] + data["data_bytes"] or
                 data["estimated_physical_bytes"] != data["meta_physical_bytes"] + data["data_physical_bytes"] or
                 data["data_live_bytes"] + data["data_obsolete_bytes"] != data["data_bytes"] or

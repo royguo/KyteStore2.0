@@ -26,7 +26,8 @@ static void ExtentCacheBudget() {
   kytestore::SdkOptions blob;
   auto within_budget = [&] {
     r.ConfigureBlob(blob);
-    CHECK(r.work_bytes + r.work_bytes / 8 + blob.max_memory_bytes + r.client.extent_cache_capacity_bytes <= r.bytes);
+    CHECK(r.work_bytes + 2 * (r.work_bytes / 8) + blob.max_memory_bytes + r.client.extent_cache_capacity_bytes <=
+          r.bytes);
     CHECK(blob.max_memory_bytes >= 16 * kMiB && r.work_bytes >= 32 * kMiB);
   };
   within_budget();

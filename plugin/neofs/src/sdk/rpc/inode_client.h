@@ -53,12 +53,15 @@ class InodeClient {
   Status FStat(OpenToken handle, FileInfo& out) const;
   Status RenewFile(OpenToken handle) const;
   std::shared_ptr<void> Track(OpenToken key, std::chrono::steady_clock::time_point sent) const;
+  Status Flush(OpenToken handle) const;
   Status CloseFile(OpenToken handle) const;
   Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;
   Status ReadStream(OpenToken handle, uint64_t start, size_t length, std::string& out, uint32_t limit) const;
   Status ReadRanges(OpenToken handle, std::span<const ReadRange> ranges, std::vector<std::string>& out) const;
   Status PWrite(OpenToken handle, uint64_t offset, std::string_view data) const;
-  Status MultiPWrite(OpenToken handle, std::span<const WriteRange> ranges) const;
+  // Only independently submitted writes may share a deferred metadata
+  // window. Public MultiPWrite remains one synchronous, atomic edit.
+  Status MultiPWrite(OpenToken handle, std::span<const WriteRange> ranges, bool grouped = false) const;
   Status Append(OpenToken handle, std::string_view data, uint64_t& offset) const;
   Status Truncate(OpenToken handle, uint64_t size) const;
   Status FreezeDirectory(Inode parent, const Entry& child) const;
