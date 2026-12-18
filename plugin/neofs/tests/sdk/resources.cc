@@ -138,6 +138,7 @@ static void Plans() {
   kytestore::SdkOptions b;
   r.ConfigureBlob(b);
   CHECK(b.read_timeout_ms == 1500 && 3 * b.read_timeout_ms < kTimeoutMs);
+  CHECK(b.write_timeout_ms == 3000 && b.write_timeout_ms < kTimeoutMs);
   CHECK(b.max_memory_bytes == 16 * kMiB && b.io_threads == 1 && b.max_inflight_rpcs == 32);
   o.resources.cpu_cores = 4;
   OK(SizeResources(o, host, false, r));
@@ -229,6 +230,32 @@ static void Connections() {
   CHECK(SizeResources(o, host, false, r).code == KYTESTORE_INVALID_ARGUMENT);
 }
 
+static void TrialProfile() {
+  // Production geometry exercised without opening a socket or reserving host memory.
+  constexpr ResourceLimits host{64, 512ull << 30};
+  Config server;
+  server.options.shard_count = 12;
+  server.options.resources = {48, 384ull << 30};
+  server.options.connections = {.peer_workers = 16,
+                                .max_inbound = 4096,
+                                .blob_io_threads = 8,
+                                .blob_max_inflight_rpcs = 1024,
+                                .blob_connections_per_disk = 32};
+  Resources r;
+  OK(SizeServer(server, {}, host, r));
+  CHECK(r.connections.max_inbound == 4096 && r.connections.peer_workers == 16);
+  Options o;
+  o.resources = {8, 32ull << 30};
+  o.async_read_depth = 128;
+  o.async_read_workers = 8;
+  o.extent_cache_capacity_bytes = 4ull << 30;
+  o.connections = {.blob_io_threads = 4, .blob_max_inflight_rpcs = 512, .blob_connections_per_disk = 16};
+  OK(SizeResources(o, host, false, r));
+  CHECK(r.max_calls == 32 && r.client.async_read_workers == 8 && r.client.async_read_depth == 128);
+  CHECK(r.client.ingest_rpc_files == 256 && r.client.ingest_rpc_bytes == (4u << 20));
+  CHECK(r.connections.per_peer * 32 <= server.options.connections.max_inbound);
+}
+
 static void Owner() {
   Config c;
   const ResourceLimits host{8, 4096 * kMiB};
@@ -304,6 +331,7 @@ int main() {
   neofs::test::ExtentCacheBudget();
   neofs::test::Plans();
   neofs::test::Connections();
+  neofs::test::TrialProfile();
   neofs::test::Owner();
   neofs::test::Process();
   std::puts("Resource sizing, process limits and thread inheritance passed");

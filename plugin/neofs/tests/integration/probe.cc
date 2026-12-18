@@ -167,6 +167,27 @@ static void Batch(sdk::internal::InodeClient& sdk, Inode dir) {
   CHECK(results[0].status.code == KYTESTORE_NOT_FOUND && results[1].data == data && results[2].data == data);
   std::string maximum(kMaxFileBytes, '\0');
   maximum.back() = 'z';
+  // Hold this entire regression within a single publication domain.
+  uint16_t home;
+  OK(sdk.ShardFor(dir, "duplicate", home));
+  std::vector<std::string> local;
+  for (const auto& name : names) {
+    uint16_t shard;
+    OK(sdk.ShardFor(dir, name, shard));
+    if (shard == home) local.push_back(name);
+  }
+  CHECK(local.size() >= 2);
+  const auto before = sdk.GetClientStats();
+  OK(sdk.WriteFiles(
+      dir, {{"duplicate", "ignored"}, {"absent", "lost"}, {local[0], ""}, {"duplicate", maximum}, {local[1], maximum}},
+      results));
+  CHECK(results.size() == 5 && results[1].status.code == KYTESTORE_NOT_FOUND);
+  for (int i : {0, 2, 3, 4}) OK(results[i].status);
+  CHECK(sdk.GetClientStats().direct_publishes == before.direct_publishes + 1);
+  OK(sdk.ReadFile(dir, local[0], data));
+  CHECK(data.empty());
+  OK(sdk.ReadFile(dir, local[1], data));
+  CHECK(data == maximum);
   OK(sdk.WriteFile(dir, "duplicate", maximum));
   OK(sdk.PRead(dir, std::vector<std::string>(kMaxBatch, "duplicate"), results));
   CHECK(results.size() == kMaxBatch);
@@ -1042,7 +1063,8 @@ static void Exercise(const Options& options, std::string_view mode) {
     Stats after;
     OK(a.GetStats(static_cast<uint16_t>(dir.inode), after));
     CHECK(after.collections && after.page_reads && after.appends == after.syncs);
-    CHECK(after.mutations == 150 && after.data_appends > 0 && after.data_syncs == after.data_appends);
+    // 46 whole-file replacements exceed the inline limit. Each uses a temporary writer open and close.
+    CHECK(after.mutations == 150 + 2 * 46 && after.data_appends > 0 && after.data_syncs == after.data_appends);
   } else if (mode == "read") {
     OK(a.Lookup(kRoot, "train", dir));
     Stats after;

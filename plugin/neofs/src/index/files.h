@@ -32,6 +32,7 @@ class Files {
     Inode inode;             // Unique within the admitted edit.
     std::string_view bytes;  // Owned by the caller until Assign returns.
   };
+  Status Install(Inode, File&, std::span<const DataLog::Pending>, uint64_t end, bool replace);
   Status Assign(std::span<const Contents> input, Op operation);
   Status Write(Inode inode, File& f, uint64_t offset, std::string_view data);
   Status WriteMany(Inode inode, File& f, std::span<const BatchItem> ranges);

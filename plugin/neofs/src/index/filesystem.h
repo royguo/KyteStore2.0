@@ -24,6 +24,7 @@ class FileSystem final : public Directory {
   Status Commit(uint32_t mutations);
 
  private:
+  Status DataRequest(const Request&, Reply&);
   Status Ingest(const Request&, Reply&);
   Status Single(const Request&, Reply&);
   Status RangeBatch(std::span<const Request* const>, Reply&);

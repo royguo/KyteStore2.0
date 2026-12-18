@@ -26,7 +26,7 @@ class Service {
   Status Snapshot(Stats& out);
   Status Maintain(bool* more = nullptr, bool* contended = nullptr);
   bool Healthy() const { return ready_ && backend_.Live(); }
-  Status Handle(std::string_view bytes, std::string& response, bool coordinator = false);
+  Status Handle(std::string_view bytes, std::string& response, bool coordinator = false, uint64_t sender = 0);
 
  private:
   Status Submit(Job&, bool* contended = nullptr);

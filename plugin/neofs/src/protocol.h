@@ -70,7 +70,11 @@ enum class Op : uint8_t {
   GetWriterLease,
   RecoverLease,
   SyncTokens,
-  FreezeDirectory  // Guarded recursive delete, nested in Coordinate only.
+  FreezeDirectory,  // Guarded recursive delete, nested in Coordinate only.
+  AllocateData,
+  InspectData,
+  PublishData,
+  ReleaseData
 };
 // Lookup flags in the request limit field. Identity-only requests resolve
 // a path component without an inode fetch or an owner redirect.
@@ -92,7 +96,9 @@ inline bool Addressable(Op op) {
   return WriterLeaseOp(op) || op == Op::SetTimes || op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile ||
          op == Op::CloseFile || RangeIO(op) || op == Op::Lookup || op == Op::Read || op == Op::Write;
 }
-inline bool Mutates(Op op) { return (op >= Op::Mkdir && op <= Op::Coordinate) || op == Op::RecoverLease; }
+inline bool Mutates(Op op) {
+  return op == Op::PublishData || (op >= Op::Mkdir && op <= Op::Coordinate) || op == Op::RecoverLease;
+}
 
 // Include changes to attributes returned with range batches. Pure opens
 // create no positive mappings and a close cannot leave a live local ticket.
@@ -136,6 +142,7 @@ struct Request {
   bool WriteBatch() const { return op == Op::PWrite && !batch.empty(); }
   std::string_view frame{};  // Borrowed Ingest, Append or PWrite payload, valid until Submit returns.
   bool locate = false;       // Return Data Blob locations for this read only. Never applies to an edit.
+  uint64_t sender = 0;       // Authenticated Peer identity supplied by the listener, never serialized.
   bool reusable = false;     // Negotiate the run-aware reply with this owner, never a persisted flag.
   std::string_view Bytes() const { return frame.data() ? frame : std::string_view(data); }
 };

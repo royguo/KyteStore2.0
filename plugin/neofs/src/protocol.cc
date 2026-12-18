@@ -175,11 +175,19 @@ static Status ValidateWrites(const Request& r, uint16_t shard, uint16_t count) {
   return {};
 }
 Status Validate(const Request& r, uint16_t shard, uint16_t count) {
-  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op > Op::SyncTokens)
+  if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op == Op::FreezeDirectory ||
+      r.op > Op::ReleaseData)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.locate && !CanLocate(r.op)) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.op >= Op::AllocateData) {
+    if (!ValidDirectory(r.parent, count) || r.direct || r.token || r.limit || r.stripe_count || r.destination ||
+        !r.name.empty() || !r.batch.empty() || r.Bytes().size() > kMaxRangeBytes ||
+        ((r.op == Op::AllocateData) != r.Bytes().empty()))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
   if (r.op == Op::SyncTokens)
     return r.parent == kRoot && !r.direct && !r.token && !r.limit && !r.stripe_count && !r.destination &&
                    r.name.empty() && r.Bytes().empty() && r.batch.empty()

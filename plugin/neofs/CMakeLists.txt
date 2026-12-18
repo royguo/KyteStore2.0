@@ -55,7 +55,7 @@ endif()
 add_library(neofs_sdk STATIC
   src/sdk/client.cc src/sdk/file.cc src/sdk/lease/recovery.cc src/sdk/lease/token_renewal.cc src/sdk/lease/client_tokens.cc src/sdk/directory.cc src/sdk/batch.cc
   src/sdk/path/temporary.cc src/sdk/path/remove.cc src/sdk/path/glob.cc
-  src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc src/sdk/io/extent_cache.cc
+  src/sdk/io/data_writer.cc src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc src/sdk/io/extent_cache.cc
   src/sdk/rpc/read_rpc.cc src/sdk/rpc/inode_client.cc
   $<TARGET_OBJECTS:neofs_hdfs_adapter>
   src/format/superblock.cc src/format/catalog.cc src/resources.cc src/shard_routes.cc src/protocol.cc src/components/fanout.cc)
@@ -82,7 +82,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TARGET neofs_c APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/c_api/exports.map")
 endif()
 add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/index/delta.cc src/index/directory.cc
-  src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
+  src/index/direct.cc src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
   src/index/write_ranges.cc
   src/index/link.cc src/index/namespace_edit.cc src/index/directory_transaction/intents.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/content.cc
@@ -149,6 +149,9 @@ if(BUILD_TESTING)
   add_executable(neofs_hardlink_ut tests/hardlink.cc)
   target_link_libraries(neofs_hardlink_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_hardlink_ut COMMAND neofs_hardlink_ut)
+  add_executable(neofs_direct_ut tests/direct.cc)
+  target_link_libraries(neofs_direct_ut PRIVATE neofs_metadata)
+  add_test(NAME neofs_direct_ut COMMAND neofs_direct_ut)
   add_executable(neofs_filesystem_ut tests/filesystem.cc)
   target_link_libraries(neofs_filesystem_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_filesystem_ut COMMAND neofs_filesystem_ut)
@@ -221,6 +224,7 @@ if(BUILD_TESTING)
   set_tests_properties(neofs_blob_contract_ut PROPERTIES TIMEOUT 30)
   add_test(NAME neofs_chaos_contract COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/chaos/chaos_contract.py")
   add_test(NAME neofs_bench_contract COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_contract.py")
+  add_test(NAME neofs_trial_contract COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/trial_contract.py")
   set_tests_properties(neofs_chaos_contract neofs_bench_contract PROPERTIES TIMEOUT 15)
   add_executable(neofs_model tests/model.cc)
   target_link_libraries(neofs_model PRIVATE neofs_raw_index)
@@ -239,6 +243,8 @@ if(BUILD_TESTING)
   target_link_libraries(neofs_async_read_ut PRIVATE neofs_sdk)
   add_test(NAME neofs_async_read_ut COMMAND neofs_async_read_ut)
   set_tests_properties(neofs_async_read_ut PROPERTIES TIMEOUT 20)
+  add_executable(neofs_trial bench/trial.cc)
+  target_link_libraries(neofs_trial PRIVATE neofs_sdk)
   add_executable(neofs_takeover_cluster tests/integration/takeover.cc)
   target_link_libraries(neofs_takeover_cluster PRIVATE neofs_sdk)
   add_executable(neofs_token_cluster tests/integration/tokens.cc)

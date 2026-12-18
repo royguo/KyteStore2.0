@@ -215,6 +215,9 @@ void Resources::ConfigureBlob(kytestore::SdkOptions& opts) const {
   // The same gather can run on either the SDK or the owner. Allow both
   // the same budget for a MultiPRead including replica failover.
   opts.read_timeout_ms = 1500;
+  // A direct 4 MiB upload may need a new Chunk Group and three CS receipts.
+  // Leave room for placement without extending the NM fencing deadline.
+  if (!server) opts.write_timeout_ms = 3000;
   opts.io_threads = connections.blob_io_threads;
   opts.max_inflight_rpcs = connections.blob_max_inflight_rpcs;
   opts.connections_per_disk = connections.blob_connections_per_disk;

@@ -80,6 +80,15 @@ class Journal {
   enum class Edit { Ordinary, Move };
   Status Stage(Changes changes, Edit edit = Edit::Ordinary, bool preview = false);
   Status Commit(uint32_t mutations, WriteGroup* data = nullptr);
+  struct Grant {
+    uint64_t peer;   // Issuing topology identifies the only client allowed to publish.
+    uint64_t next;   // First unused reserved inode sequence.
+    uint64_t last;   // Exclusive upper bound on reserved sequences.
+    uint64_t end;    // Published length of this Data Blob.
+    uint64_t until;  // Idle expiry in milliseconds on this NM.
+  };
+  std::map<SegmentId, Grant> outputs;  // Volatile. A journal reopen fences every previous stream.
+  Backend& Storage() { return backend_; }
   uint64_t Next() const { return next_; }
   void AdvanceTo(uint64_t next) { next_ = next; }
   CacheUsage Usage() const { return {delta_charge_, cache_.Bytes(), contents_.Bytes()}; }

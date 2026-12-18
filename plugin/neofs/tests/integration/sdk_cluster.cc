@@ -658,9 +658,13 @@ static void VectorIO(Client& sdk) {
   OK(sdk.OpenFile("/copy", dst, {.create = true}));
   char a[] = "ab", b[] = "cd";
   iovec parts[]{{a, 3}, {nullptr, 0}, {b, 2}};
-  const auto before = sdk.GetClientStats().peer_rpcs;
+  const auto before = sdk.GetClientStats();
   OK(sdk.WriteV(f, parts));
-  CHECK(sdk.GetClientStats().peer_rpcs == before + 1);
+  // One partial-block description, one publication and at most one new stream.
+  const auto small = sdk.GetClientStats();
+  CHECK(small.peer_rpcs >= before.peer_rpcs + 2 && small.peer_rpcs <= before.peer_rpcs + 3);
+  CHECK(small.direct_publishes == before.direct_publishes + 1 && small.direct_syncs == before.direct_syncs + 1);
+  CHECK(small.direct_write_bytes == before.direct_write_bytes + 5 + 24);
   uint64_t pos, n;
   uint32_t got;
   OK(sdk.Tell(f, pos));
@@ -713,14 +717,25 @@ static void VectorIO(Client& sdk) {
   const WriteRange invalid[]{{0, "bad"}, {INT64_MAX, "z"}};
   CHECK(sdk.MultiPWrite(dst, invalid).code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(sdk.GetClientStats().peer_rpcs == attempts);
+  const auto prior = sdk.GetClientStats();
   OK(sdk.MultiPWrite(dst, edits));
-  CHECK(sdk.GetClientStats().peer_rpcs == attempts + 1);
+  const auto patched = sdk.GetClientStats();
+  CHECK(patched.peer_rpcs == attempts + 2 && patched.direct_publishes == prior.direct_publishes + 1);
+  CHECK(patched.direct_write_bytes == prior.direct_write_bytes + 2 * (kMaxFileBytes + 24));
   OK(sdk.Tell(dst, pos));
   CHECK(!pos);
   OK(sdk.PRead(dst, 0, 5, data));
   CHECK(data == "bexyz");
   OK(sdk.PRead(dst, kMaxFileBytes, 7, data));
   CHECK(data == "outlook");
+  // A token and an existing stream suffice for an aligned overwrite.
+  const auto warm = sdk.GetClientStats();
+  OK(sdk.PWrite(dst, 0, std::string(kMaxFileBytes, 'd')));
+  const auto written = sdk.GetClientStats();
+  CHECK(written.peer_rpcs == warm.peer_rpcs + 1 && written.direct_publishes == warm.direct_publishes + 1);
+  CHECK(written.direct_metadata_bytes - warm.direct_metadata_bytes < 160);
+  OK(sdk.PRead(dst, 0, kMaxFileBytes, data));
+  CHECK(data == std::string(kMaxFileBytes, 'd'));
   OK(sdk.CloseFile(f));
   OK(sdk.CloseFile(append));
   OK(sdk.CloseFile(dst));

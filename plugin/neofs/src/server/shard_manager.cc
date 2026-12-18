@@ -63,7 +63,7 @@ Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::strin
     uint64_t coordinator = 0;
     trusted = routes_.Owner(0, coordinator).ok() && sender == coordinator;
   }
-  return local->service.Handle(frame, response, trusted);
+  return local->service.Handle(frame, response, trusted, sender);
 }
 Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply) {
   uint64_t owner = 0;

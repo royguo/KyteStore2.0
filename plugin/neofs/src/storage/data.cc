@@ -171,11 +171,9 @@ Status DataLog::OpenReader(SegmentId id, Segment*& source) {
   if (!readers_.Put(id, std::move(reader))) return Error(KYTESTORE_INTERNAL);
   return {};
 }
-// A foreground read sees the committed FIFO prefix. A cache hit can supply
-// a complete row, but never combine fragments from two sources of authority.
-// Copy absolute addresses only. Nothing borrows an index page after this call.
+// The owner returns immutable addresses even if it has cached the content.
+// Nothing borrows an index page after this call. The SDK reads the bytes.
 void DataLog::Locate(Reply& reply, uint16_t row, uint32_t size, ContentRead read) {
-  if (!read.count && journal_.CacheMisses({&read, 1}).empty()) return;
   const auto& p = read.ref;
   reply.extents.push_back({row, size, read.target, p.segment.high, p.segment.low, p.offset + read.begin,
                            read.count ? read.count : p.length});
