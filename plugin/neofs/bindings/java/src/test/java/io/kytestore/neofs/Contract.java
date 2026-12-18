@@ -64,6 +64,12 @@ public final class Contract {
     private static void units(Configuration conf) throws Exception {
         assert FileSystem.getFileSystemClass("neofs", conf) == NeoFileSystem.class;
         expect(IllegalArgumentException.class, () -> NeoFileSystem.connect(ROOT, conf));
+        Configuration invalid = config("127.0.0.1:1");
+        invalid.setInt("fs.neofs.connections.per.peer", -1);
+        expect(IllegalArgumentException.class, () -> NeoFileSystem.connect(ROOT, invalid));
+        invalid.setInt("fs.neofs.connections.per.peer", 12);
+        invalid.setInt("fs.neofs.peer.max.outbound", 11);
+        assert expect(NeoIOException.class, () -> NeoFileSystem.connect(ROOT, invalid)).getMessage().contains("per_peer");
         assert Arrays.equals(Native.blocks(130, 64, 66, 64), new long[]{64, 2});
         assert Arrays.equals(Native.blocks(130, 64, 0, 1), new long[]{0, 1});
         expect(IllegalArgumentException.class, () -> Native.blocks(1, 0, 0, 1));
@@ -391,6 +397,18 @@ public final class Contract {
         return conf;
     }
 
+    private static Configuration readerConfig(Configuration source) {
+        Configuration conf = new Configuration(source);
+        conf.setInt("fs.neofs.peer.workers", 1);
+        conf.setInt("fs.neofs.connections.per.peer", 9);
+        conf.setInt("fs.neofs.peer.max.outbound", 31);
+        conf.setInt("fs.neofs.peer.max.inbound", 17);
+        conf.setInt("fs.neofs.blob.io.threads", 1);
+        conf.setInt("fs.neofs.blob.max.inflight.rpcs", 37);
+        conf.setInt("fs.neofs.blob.connections.per.disk", 3);
+        return conf;
+    }
+
     public static void main(String[] args) throws Exception {
         if (!Contract.class.desiredAssertionStatus()) throw new AssertionError("Run with -ea");
         if (args[0].equals("unit")) {
@@ -399,7 +417,9 @@ public final class Contract {
         }
         Configuration conf = config(args[1]);
         try (NeoFileSystem fs = (NeoFileSystem) FileSystem.newInstance(ROOT, conf);
-             NeoFileSystem reader = NeoFileSystem.connect(fs.getUri(), conf)) {
+             NeoFileSystem reader = NeoFileSystem.connect(fs.getUri(), readerConfig(conf))) {
+            assert fs.getConnectionSettings().perPeer() > 1;
+            assert reader.getConnectionSettings().equals(new NeoFileSystem.ConnectionSettings(1, 9, 31, 17, 1, 37, 3));
             Path abandoned = new Path(BASE, "crash");
             if (args[0].equals("abandon")) crashWriter(fs, abandoned);
             if (args[0].equals("resume")) resume(fs, abandoned);

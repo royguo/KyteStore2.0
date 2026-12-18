@@ -24,7 +24,16 @@ Hadoop FileSystem and LeaseRecoverable
 | `fs.neofs.namespace.id` | 1 | Existing namespace formatted by NeoFS |
 | `fs.neofs.bind.address` | 127.0.0.1 | IPv4 address reachable by peer processes |
 | `fs.neofs.bind.port` | 0 | TCP port. Zero selects a free port |
+| `fs.neofs.peer.workers` | Automatic | Threads for incoming Peer requests |
+| `fs.neofs.connections.per.peer` | Automatic | Concurrent sockets to one peer in each outbound pool |
+| `fs.neofs.peer.max.outbound` | Automatic | Total sockets per outbound pool |
+| `fs.neofs.peer.max.inbound` | Automatic | Accepted sockets including idle connections |
+| `fs.neofs.blob.io.threads` | Automatic | Network threads in the native Blob SDK |
+| `fs.neofs.blob.max.inflight.rpcs` | Automatic | Outstanding physical ChunkServer requests |
+| `fs.neofs.blob.connections.per.disk` | Automatic | Concurrent streams to a disk |
 | `io.file.buffer.size` | 4096 | Default Hadoop buffer in bytes. The client caps its small IO buffer at 256 KiB |
+
+Leave the [connection limits](../../README.md#connection-limits) unset or zero to size them from the effective CPU and memory budgets. Set individual positive values before opening a client. For example, `conf.setInt("fs.neofs.connections.per.peer", 12)` changes only the single-peer limit when the outbound pool already fits 12 sockets. Inspect `NeoFileSystem.getConnectionSettings()` for the resolved values. Conflicting limits fail during initialization.
 
 Use `FileSystem.newInstance(uri, conf)` or `NeoFileSystem.connect(uri, conf)` for an independently owned client. Start with `neofs:///` to discover its identity. An explicit `neofs://<cluster>-<namespace>-<filesystem>/` must match the opened filesystem. Hadoop can reuse a cached `FileSystem.get` across configurations that share the same authority and user. Use qualified paths for tasks that resolve their own clients. Never close a shared instance while another task uses it.
 

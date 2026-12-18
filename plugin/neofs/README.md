@@ -94,6 +94,12 @@ An owner validates the superblock before registering with CO. During startup, th
 | `--segment-bytes` | 4294967296 | Per-segment Blob capacity in bytes, 32 KiB through the SDK maximum. Read from the superblock on takeover. |
 | `--segments` | 8 | Maximum number of active and retained Meta Blobs per shard, 1–64. Also bounds cached Data Blob readers between requests. Budget additional space for checkpoint outputs and temporary garbage. |
 | `--peer-workers` | automatic | Inbound workers, 1–16 with at least 32 MiB per worker. |
+| `--connections-per-peer` | automatic | Outbound sockets to a single peer, up to the outbound pool limit. |
+| `--peer-max-outbound` | automatic | Outbound sockets across peers per transport pool, up to 4,096. |
+| `--peer-max-inbound` | automatic | Inbound sockets including idle connections. Must cover the worker count, maximum 4,096. |
+| `--blob-io-threads` | automatic | Blob SDK network threads, subject to the memory budget and the SDK limit of 64. |
+| `--blob-max-inflight-rpcs` | automatic | Outstanding physical ChunkServer requests, up to 65,536. |
+| `--blob-connections-per-disk` | automatic | Streams to one disk, up to the in-flight request limit. |
 | `--read-parallelism` | automatic | Parallel segment reads, 1–16 within the CPU budget. |
 | `--read-window` | automatic | Maximum pages or coalesced content ranges in one gather, 1–64. |
 | `--read-group-items` | automatic | Whole files across already queued name reads on one owner, 1–512. Set at server startup. A larger valid RPC runs alone. |
@@ -126,6 +132,8 @@ The [resource policy](src/resources.cc) uses the smaller of each requested budge
 | [Owner defaults](src/server/sizing.h) | 1 core, 512 MiB | 4 cores, 1 GiB |
 | --- | ---: | ---: |
 | Peer workers / parallel reads | 4 / 1 | 16 / 4 |
+| Sockets per peer / outbound / inbound | 5 / 32 / 64 | 17 / 128 / 256 |
+| Blob IO threads / in-flight requests / streams per disk | 1 / 32 / 4 | 4 / 128 / 16 |
 | Retained cache budget | 64 MiB | 128 MiB |
 | Read window / group items | 32 / 128 | 64 / 256 |
 | Commit bytes / items | 2 MiB / 256 | 4 MiB / 512 |
@@ -133,12 +141,22 @@ The [resource policy](src/resources.cc) uses the smaller of each requested budge
 | SDK defaults | 1 core, 64 MiB | 4 cores, 128 MiB |
 | --- | ---: | ---: |
 | Batch lanes / foreground calls | 1 / 16 | 4 / 32 |
+| Sockets per peer / outbound / inbound | 17 / 32 / 16 | 36 / 128 / 16 |
+| Blob IO threads / in-flight requests / streams per disk | 1 / 32 / 4 | 2 / 64 / 8 |
 | Async workers / submissions | 1 / 64 | 2 / 256 |
 | Reads / lookups per RPC | 64 / 128 | 128 / 256 |
 | Ingest payload / files per RPC | 2 MiB / 128 | 4 MiB / 256 |
 | SDK Extent cache limit | 8 MiB | 16 MiB |
 
-By default each instance gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth by default for retained pages. It allows up to four parallel reads by default and up to 16 inbound workers, sized at four per CPU and one per 64 MiB by default. Blob uses up to two I/O threads, limited to one below a 24 MiB Blob share. Reserve room for the index, thread stacks, working buffers, replay and the allocator.
+Each instance normally gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth for retained pages. It allows up to four parallel reads and up to 16 inbound workers, sized at four per CPU and one per 64 MiB. Blob uses up to four IO threads by default. A larger SDK extent cache reduces the budget available for IO.
+
+#### Connection limits
+
+Start with only the CPU and memory budgets. Sockets open on demand. The owner allows one connection per inbound worker to the same participant, plus one for concurrent recovery. The SDK allows all foreground calls, the shared batch helpers and a token renewal to reach the same owner. The synchronous and asynchronous pools each apply the outbound limits. One slow peer can occupy several connections during a cross-shard delete.
+
+Override individual limits on the NM command line or in `Options::connections` on a client. For example, `--peer-workers=6` selects seven connections per peer. Add `--connections-per-peer=12` to override that result. Use `options.connections.per_peer = 12` on the SDK. Inspect the `NeoFS resources` startup log and `client.GetClientStats().settings.connections` for the resolved values. C callers can pass a zero-initialized `neofs_connection_settings_t` to `neofs_open_with_connections` and inspect `neofs_get_connection_settings`. The [Java binding](bindings/java/README.md#configure-one-client) uses Hadoop configuration properties.
+
+Omit a CLI flag or set a client field to zero for automatic sizing. An explicit total bounds an automatic per-target limit. An explicit per-target limit can raise an automatic total. Conflicting explicit values fail before discovery. Low limits can cause `BUSY` on concurrent calls. If a deletion returns `OUTCOME_UNKNOWN`, follow [directory recovery](#deleting-a-directory) before retrying.
 
 For a dedicated SDK application, call `SetProcessLimits` once at the beginning of `main`, before creating any threads. The example uses a 1 GiB process limit and a smaller per-instance budget.
 
@@ -644,7 +662,7 @@ When names are available together, pass them to `PRead` in one window. Concurren
 
 `CreateFiles`, `WriteFiles` and `UnlinkMany` accept up to 64 items and execute in input order on each owner. Two exclusive creates of one name can return success followed by `ALREADY_EXISTS`. A conflicting item leaves independent successes intact.
 
-The [worker pool](src/components/fanout.cc) grows lazily and borrows only idle helpers. Every caller participates and joins all its tasks. With `Options::batch_parallelism = 0` the SDK automatically chooses up to eight lanes based on available CPUs and the memory budget. Use 1 for serial dispatch or request up to 16, subject to the same budgets. The Peer pool covers all admitted callers plus shared helpers. The Peer membership heartbeat validates routes about every three seconds. Unchanged routes need only a revision acknowledgement. The local snapshot expires after six seconds and misses can request an earlier refresh.
+The [worker pool](src/components/fanout.cc) grows lazily and borrows only idle helpers. Every caller participates and joins all its tasks. With `Options::batch_parallelism = 0` the SDK automatically chooses up to eight lanes based on available CPUs and the memory budget. Use 1 for serial dispatch or request up to 16, subject to the same budgets. By default the Peer pool covers all admitted callers, shared helpers and token renewal. The Peer membership heartbeat validates routes about every three seconds. Unchanged routes need only a revision acknowledgement. The local snapshot expires after six seconds and misses can request an earlier refresh.
 
 `PRead` returns the inode, name, size and contents for each successful file. A directory yields an individual `INVALID_ARGUMENT`. One wire response holds at most 256 × 4096 data bytes plus headers. A complete 4,096-file result can hold 16 MiB of data plus names and object storage. Both lookup and read batches deduplicate directory ranges. The owner then gathers missing file contents by Blob and physical offset. Mutations use one private copy per touched page, apply input items in order and split the changed ranges once. If a single RPC fails admission for lack of space, that request has changed no page or inode counter. Other requests in the same SDK call can still succeed. A whole-file read larger than 4 KiB returns an individual `REQUEST_TOO_LARGE`.
 

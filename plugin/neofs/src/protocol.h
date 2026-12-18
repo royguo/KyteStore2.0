@@ -213,8 +213,6 @@ std::string RangeSpec(uint64_t offset, uint32_t length);
 bool DecodeRangeSpec(std::string_view bytes, uint64_t& offset, uint32_t& length);
 std::string EncodeStats(const Stats& stats);
 bool DecodeStats(std::string_view bytes, Stats& out);
-struct Resources;
-kytestore::PeerOptions PeerConfig(const Options& options, bool client, const Resources& resources);
 inline kytestore::TopologyScope Scope(const Options& o) { return {o.namespace_id, "neofs", o.shard_count}; }
 inline Status Error(kytestore_status_t code) { return {code, kytestore_status_label(code)}; }
 }  // namespace neofs

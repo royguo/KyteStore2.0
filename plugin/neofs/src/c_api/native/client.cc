@@ -36,6 +36,10 @@ neofs_status_t neofs_open(const neofs_options_t* options, neofs_client_t** out) 
 }
 neofs_status_t neofs_open_with_extent_cache(const neofs_options_t* options, uint64_t capacity_bytes,
                                             neofs_client_t** out) {
+  return neofs_open_with_connections(options, capacity_bytes, nullptr, out);
+}
+neofs_status_t neofs_open_with_connections(const neofs_options_t* options, uint64_t capacity_bytes,
+                                           const neofs_connection_settings_t* connections, neofs_client_t** out) {
   return Call([&]() -> Status {
     Require(options && options->coordinator_endpoints && out && options->auto_renew_files <= 1 &&
             options->cache_extents <= 1);
@@ -51,6 +55,16 @@ neofs_status_t neofs_open_with_extent_cache(const neofs_options_t* options, uint
     opts.auto_renew_files = options->auto_renew_files;
     opts.cache_extents = options->cache_extents;
     opts.extent_cache_capacity_bytes = capacity_bytes;
+    if (connections) {
+      const auto& x = *connections;
+      opts.connections = {x.peer_workers,
+                          x.per_peer,
+                          x.max_outbound,
+                          x.max_inbound,
+                          x.blob_io_threads,
+                          x.blob_max_inflight_rpcs,
+                          x.blob_connections_per_disk};
+    }
     if (options->max_lookups_per_rpc) opts.max_lookups_per_rpc = options->max_lookups_per_rpc;
     if (options->max_reads_per_rpc) opts.max_reads_per_rpc = options->max_reads_per_rpc;
     if (options->max_calls) opts.max_calls = options->max_calls;
@@ -59,6 +73,20 @@ neofs_status_t neofs_open_with_extent_cache(const neofs_options_t* options, uint
     auto s = ptr->sdk->Open(opts);
     if (s.ok()) *out = ptr.release();
     return s;
+  });
+}
+neofs_status_t neofs_get_connection_settings(neofs_client_t* c, neofs_connection_settings_t* out) {
+  return Call([&]() -> Status {
+    Require(c && out);
+    const auto x = c->sdk->GetClientStats().settings.connections;
+    *out = {x.peer_workers,
+            x.per_peer,
+            x.max_outbound,
+            x.max_inbound,
+            x.blob_io_threads,
+            x.blob_max_inflight_rpcs,
+            x.blob_connections_per_disk};
+    return {};
   });
 }
 void neofs_client_free(neofs_client_t* value) { delete value; }

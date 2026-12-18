@@ -52,8 +52,10 @@ static jboolean Predicate(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path, F
 
 using namespace neofs::jni;
 extern "C" {
-JNIEXPORT jlong JNICALL NEOFS_JNI(connect)(JNIEnv* env, jclass cls, jbyteArray seeds, jint ns, jint cpu, jlong memory,
-                                           jint address, jint port) {
+JNIEXPORT jlong JNICALL NEOFS_JNI(connectConfigured)(JNIEnv* env, jclass cls, jbyteArray seeds, jint ns, jint cpu,
+                                                     jlong memory, jint address, jint port, jint workers, jint per_peer,
+                                                     jint outbound, jint inbound, jint threads, jint inflight,
+                                                     jint per_disk) {
   return Invoke(env, cls, [&] {
     Require(ns > 0 && ns <= UINT16_MAX && cpu > 0 && memory > 0 && port >= 0 && port <= UINT16_MAX);
     auto endpoints = Text(env, seeds);
@@ -66,7 +68,13 @@ JNIEXPORT jlong JNICALL NEOFS_JNI(connect)(JNIEnv* env, jclass cls, jbyteArray s
     options.ipv4 = address;
     options.port = port;
     neofs_client_t* client = nullptr;
-    Check(neofs_open(&options, &client));
+    Require(workers >= 0 && per_peer >= 0 && outbound >= 0 && inbound >= 0 && threads >= 0 && inflight >= 0 &&
+            per_disk >= 0);
+    const neofs_connection_settings_t settings{static_cast<uint32_t>(workers),  static_cast<uint32_t>(per_peer),
+                                               static_cast<uint32_t>(outbound), static_cast<uint32_t>(inbound),
+                                               static_cast<uint32_t>(threads),  static_cast<uint32_t>(inflight),
+                                               static_cast<uint32_t>(per_disk)};
+    Check(neofs_open_with_connections(&options, 0, &settings, &client));
     return reinterpret_cast<jlong>(client);
   });
 }
@@ -110,7 +118,13 @@ JNIEXPORT jlongArray JNICALL NEOFS_JNI(defaults)(JNIEnv* env, jclass cls, jlong 
     uint16_t copies;
     Check(neofs_hdfs_get_default_block_size(Client(ptr), &block));
     Check(neofs_hdfs_get_default_replication(Client(ptr), &copies));
-    return Longs(env, {block, copies});
+    neofs_client_stats_t stats;
+    neofs_connection_settings_t settings;
+    Check(neofs_get_client_stats(Client(ptr), &stats));
+    Check(neofs_get_connection_settings(Client(ptr), &settings));
+    return Longs(env, {block, copies, stats.settings.cpu_cores, settings.peer_workers, settings.per_peer,
+                       settings.max_outbound, settings.max_inbound, settings.blob_io_threads,
+                       settings.blob_max_inflight_rpcs, settings.blob_connections_per_disk});
   });
 }
 JNIEXPORT jbyteArray JNICALL NEOFS_JNI(resolve)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {

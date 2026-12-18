@@ -38,6 +38,8 @@ Start the owner and wait for `NeoFS ready namespace=10 shard=0/1`. For restarts,
 output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --namespace=10 --shard=0 --cpus=4 --memory-mib=1024
 ```
 
+Start with the CPU and memory budgets alone. The NM prints its effective Peer and Blob settings in the `NeoFS resources` log. For example, an owner with two effective cores and 1 GiB uses eight workers and allows nine connections to the same participant. The extra capacity lets recovery overlap foreground work. Follow the [connection limits](../../plugin/neofs/README.md#connection-limits) to override individual settings. For a client, inspect `GetClientStats().settings.connections` in C++ or `getConnectionSettings()` in Java.
+
 In another terminal, build the [external C++ example](../../plugin/neofs/examples/list.cc) against the installed package and list the root.
 
 ```sh

@@ -42,6 +42,10 @@ static void contract(void) {
   options.memory_bytes = 128ull << 20;
   CHECK(neofs_open_with_extent_cache(&options, UINT64_MAX, &c) == KYTESTORE_INVALID_ARGUMENT && !c);
   CHECK(strstr(neofs_last_error(), "extent_cache_capacity_bytes"));
+  neofs_connection_settings_t tuning = {.per_peer = 4, .max_outbound = 3};
+  CHECK(neofs_open_with_connections(&options, 0, &tuning, &c) == KYTESTORE_INVALID_ARGUMENT && !c);
+  CHECK(strstr(neofs_last_error(), "per_peer"));
+  CHECK(neofs_get_connection_settings(NULL, &tuning) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_get_extent_cache_stats(NULL, NULL) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_read_fully(NULL, NULL, 0, NULL, 0) == KYTESTORE_INVALID_ARGUMENT);
   CHECK(neofs_stat(NULL, "/", NULL) == KYTESTORE_INVALID_ARGUMENT);
@@ -63,7 +67,13 @@ static void exercise(const char* endpoint) {
   options.cpu_cores = 2;
   options.memory_bytes = 128ull << 20;
   neofs_client_t* c = NULL;
-  OK(neofs_open_with_extent_cache(&options, 32ull << 20, &c));
+  neofs_connection_settings_t tuning = {.per_peer = 9, .max_outbound = 23, .blob_connections_per_disk = 3};
+  OK(neofs_open_with_connections(&options, 32ull << 20, &tuning, &c));
+  CHECK(neofs_get_connection_settings(c, NULL) == KYTESTORE_INVALID_ARGUMENT);
+  neofs_connection_settings_t actual;
+  OK(neofs_get_connection_settings(c, &actual));
+  CHECK(actual.per_peer == 9 && actual.max_outbound == 23 && actual.blob_connections_per_disk == 3);
+  CHECK(actual.peer_workers == 1 && actual.max_inbound >= actual.peer_workers && actual.blob_io_threads > 0);
   neofs_extent_cache_stats_t cache;
   CHECK(neofs_get_extent_cache_stats(c, NULL) == KYTESTORE_INVALID_ARGUMENT);
   OK(neofs_get_extent_cache_stats(c, &cache));

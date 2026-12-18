@@ -1,4 +1,5 @@
 #pragma once
+#include "kytestore/cpp/peer.h"
 #include "kytestore/cpp/sdk.h"
 #include "model.h"
 
@@ -10,11 +11,13 @@ struct Resources {
   uint32_t cores;        // CPU sizing input after applying system constraints.
   uint64_t bytes;        // Managed budget, excluding caller-owned results after return.
   uint32_t parallelism;  // Participating threads per operation.
-  uint32_t workers;      // Inbound Peer workers, also bounding the shard queue.
   uint32_t max_calls;    // Concurrent SDK calls admitted across caller threads.
   uint64_t work_bytes;   // Capacity for active SDK reservations.
+  bool server;           // Only a metadata server can register as a shard owner.
 
-  ClientSettings client{};  // Effective SDK settings. Empty for a server.
+  sdk::ConnectionSettings connections{};  // One resolved set of limits for both transports.
+  ClientSettings client{};                // Effective SDK settings. Empty for a server.
+  kytestore::PeerOptions MakePeerOptions(const Options& options) const;
   void ConfigureBlob(kytestore::SdkOptions& opts) const;
 };
 ResourceLimits AvailableResources();

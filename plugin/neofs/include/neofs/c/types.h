@@ -54,6 +54,18 @@ typedef struct {
   uint8_t cache_extents;              // Enabled by neofs_options_init. Zero requests owner validation on every read.
 } neofs_options_t;
 
+// Zero-initialize for automatic sizing. Override individual fields before open.
+// Kept separate from neofs_options_t to preserve the C ABI.
+typedef struct {
+  uint32_t peer_workers;               // Inbound Peer RPC threads.
+  uint32_t per_peer;                   // Sockets to a single peer in each outbound pool.
+  uint32_t max_outbound;               // Socket limit across peers in each outbound pool.
+  uint32_t max_inbound;                // Accepted sockets, including idle connections.
+  uint32_t blob_io_threads;            // Network threads in the embedded Blob SDK.
+  uint32_t blob_max_inflight_rpcs;     // Outstanding physical ChunkServer requests.
+  uint32_t blob_connections_per_disk;  // Concurrent data streams to one ChunkServer disk.
+} neofs_connection_settings_t;
+
 typedef struct {
   uint8_t access;     // Access mode, optionally ORed with NEOFS_EXCLUSIVE_WRITER.
   uint8_t create;     // Create an empty file if absent.

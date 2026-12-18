@@ -21,7 +21,9 @@ static bool Number(std::string_view str, T& dest) {
   auto [end, ec] = std::from_chars(str.data(), str.data() + str.size(), dest);
   return ec == std::errc{} && end == str.data() + str.size();
 }
+static bool Positive(std::string_view value, uint32_t& limit) { return Number(value, limit) && limit; }
 static bool Parse(int argc, char** argv, Config& c, bool mkfs, format::Overrides& requested, ServerTuning& tuning) {
+  auto& conn = c.options.connections;
   for (int i = mkfs ? 2 : 1; i < argc; ++i) {
     std::string_view arg = argv[i];
     auto eq = arg.find('=');
@@ -49,7 +51,19 @@ static bool Parse(int argc, char** argv, Config& c, bool mkfs, format::Overrides
       if (!Number(v, mib) || !mib) return false;
       c.options.resources.memory_bytes = mib * kMiB;
     } else if (k == "--peer-workers") {
-      if (!Number(v, tuning.peer_workers.emplace())) return false;
+      if (!Positive(v, conn.peer_workers)) return false;
+    } else if (k == "--connections-per-peer") {
+      if (!Positive(v, conn.per_peer)) return false;
+    } else if (k == "--peer-max-outbound") {
+      if (!Positive(v, conn.max_outbound)) return false;
+    } else if (k == "--peer-max-inbound") {
+      if (!Positive(v, conn.max_inbound)) return false;
+    } else if (k == "--blob-io-threads") {
+      if (!Positive(v, conn.blob_io_threads)) return false;
+    } else if (k == "--blob-max-inflight-rpcs") {
+      if (!Positive(v, conn.blob_max_inflight_rpcs)) return false;
+    } else if (k == "--blob-connections-per-disk") {
+      if (!Positive(v, conn.blob_connections_per_disk)) return false;
     } else if (k == "--read-parallelism") {
       if (!Number(v, tuning.read_parallelism.emplace())) return false;
     } else if (k == "--cache-pages") {
@@ -142,12 +156,17 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   if (auto stacks = SizeWorkerStacks(); !stacks.ok()) return stacks;
   std::fprintf(stderr, "NeoFS requested process limits cpus=%u address_space_mib=%llu\n", c.options.resources.cpu_cores,
                static_cast<unsigned long long>(c.options.resources.memory_bytes / kMiB));
+  const auto& conn = r.connections;
   std::fprintf(stderr,
                "NeoFS resources cpus=%u managed_mib=%llu blob_mib=%llu cache_pages=%u peer_workers=%u "
-               "read_parallelism=%u read_window=%u read_group_items=%u commit_items=%u commit_bytes=%u\n",
+               "read_parallelism=%u read_window=%u read_group_items=%u commit_items=%u commit_bytes=%u "
+               "connections_per_peer=%u peer_max_outbound=%u peer_max_inbound=%u "
+               "blob_io_threads=%u blob_max_inflight_rpcs=%u blob_connections_per_disk=%u\n",
                r.cores, static_cast<unsigned long long>(r.bytes / kMiB),
-               static_cast<unsigned long long>(r.bytes / (4 * kMiB)), c.cache_pages, r.workers, c.read_parallelism,
-               c.read_window, c.read_group_items, c.commit_items, c.commit_bytes);
+               static_cast<unsigned long long>(r.bytes / (4 * kMiB)), c.cache_pages, conn.peer_workers,
+               c.read_parallelism, c.read_window, c.read_group_items, c.commit_items, c.commit_bytes, conn.per_peer,
+               conn.max_outbound, conn.max_inbound, conn.blob_io_threads, conn.blob_max_inflight_rpcs,
+               conn.blob_connections_per_disk);
   std::unique_ptr<kytestore::Sdk> client;
   kytestore::SdkOptions options;
   options.coordinator_endpoints = c.options.coordinator_endpoints;
@@ -174,7 +193,7 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   kytestore::PeerConnection peer;
   // Reserve the Coordinator slot first. Requests are refused until ownership and recovery both succeed.
   s = peer.OpenWithBackgroundRoutes(
-      sdk, Scope(c.options), PeerConfig(c.options, false, r),
+      sdk, Scope(c.options), r.MakePeerOptions(c.options),
       [&service, &peer](uint64_t sender, std::string_view req, std::string& reply) {
         uint64_t coordinator = 0;
         bool trusted = IsParticipantCommand(req) && peer.CachedWriter(0, coordinator).ok() && sender == coordinator;
@@ -266,6 +285,8 @@ int main(int argc, char** argv) {
                  "[--rpc-merge-filesize-upper-limit=262144] [--inlined-filesize-upper-limit=1024] "
                  "[--gc-ms=1000] [--verify-on-open=off] "
                  "[--cache-pages=N] [--peer-workers=N] [--read-parallelism=N] "
+                 "[--connections-per-peer=N] [--peer-max-outbound=N] [--peer-max-inbound=N] "
+                 "[--blob-io-threads=N] [--blob-max-inflight-rpcs=N] [--blob-connections-per-disk=N] "
                  "[--lease-ms=15000]\n");
     return argc == 2 && std::string_view(argv[1]) == "--help" ? 0 : 2;
   }

@@ -48,6 +48,11 @@ def exercise(core, build, work, shards, installed, limited=False):
                                      env=env, capture_output=True, timeout=10)
             assert invalid.returncode == 1 and b"512 MiB" in invalid.stderr, invalid
         base = [server, endpoint, *budget]
+        for flags, reason in ((["--peer-workers=5", "--peer-max-inbound=4"], b"max_inbound"),
+                              (["--connections-per-peer=9", "--peer-max-outbound=8"], b"per_peer"),
+                              (["--blob-connections-per-disk=7", "--blob-max-inflight-rpcs=6"], b"per_disk")):
+            invalid = subprocess.run([*base, *flags], env=env, capture_output=True, timeout=10)
+            assert invalid.returncode == 1 and reason in invalid.stderr, invalid
         missing = subprocess.run(base, env=env, capture_output=True, timeout=25)
         assert missing.returncode == 1 and b"mkfs first" in missing.stderr, missing
         mkfs = [server, "mkfs", *base[1:], f"--shards={shards}"]
@@ -65,7 +70,8 @@ def exercise(core, build, work, shards, installed, limited=False):
         assert ids[0] == ids[1] and b"version=7 " in ids[0]
         expected = 131072 if shards == 2 else 262144
         assert f"rpc_merge_filesize_upper_limit={expected}".encode() in ids[0]
-        for flag in ("--rpc-merge-filesize-upper-limit=4095", "--rpc-merge-filesize-upper-limit=1048577",
+        for flag in ("--peer-workers=0", "--connections-per-peer=0", "--blob-io-threads=-1",
+                     "--rpc-merge-filesize-upper-limit=4095", "--rpc-merge-filesize-upper-limit=1048577",
                      "--inlined-filesize-upper-limit=1025", "--inlined_filesize_upper_limit=-1",
                      "--read-group-items=0", "--read-group-items=513",
                      "--commit-bytes=262143", "--commit-bytes=4194305", "--commit-items=63", "--commit-items=1025"):
@@ -84,7 +90,11 @@ def exercise(core, build, work, shards, installed, limited=False):
             args = [*base,
                     f"--shard={shard}", "--lease-ms=4000", "--verify-on-open=on"]
             if shards == 2:
-                args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512", "--peer-workers=6", "--read-parallelism=1"]
+                args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512", "--peer-workers=6",
+                         "--read-parallelism=1", "--peer-max-outbound=39", "--peer-max-inbound=82",
+                         "--blob-io-threads=1", "--blob-max-inflight-rpcs=33", "--blob-connections-per-disk=5"]
+                if shard == 1:
+                    args.append("--connections-per-peer=11")
             if shards == 4:
                 args += ["--read-group-items=1" if restart else "--read-group-items=256"]
             if shards == 1:
@@ -115,6 +125,9 @@ def exercise(core, build, work, shards, installed, limited=False):
                     inline_limit = 512 if shards == 2 else 1024
                     if shards == 2:
                         assert "peer_workers=6 read_parallelism=1 " in messages
+                        assert f"connections_per_peer={11 if shard else 7} " in messages
+                        assert "peer_max_outbound=39 peer_max_inbound=82 " in messages
+                        assert "blob_io_threads=1 blob_max_inflight_rpcs=33 blob_connections_per_disk=5" in messages
                     assert f"cache_pages={0 if shards == 1 else 1} " in messages
                     assert f"inlined_filesize_upper_limit={inline_limit}" in messages
                     assert f"rpc_merge_filesize_upper_limit={expected}" in messages

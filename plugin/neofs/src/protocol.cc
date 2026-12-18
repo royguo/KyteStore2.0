@@ -3,7 +3,6 @@
 #include <algorithm>
 
 #include "codec.h"
-#include "resources.h"
 
 namespace neofs {
 static constexpr uint32_t kWire = 0x1a4f454e;  // NEO, version 26 includes inode timestamps.
@@ -711,22 +710,5 @@ bool DecodeStats(std::string_view bytes, Stats& s) {
   s.gc_sweep_errors = d.U64();
 
   return d.Done() && s.data_live_bytes <= s.data_storage_bytes;
-}
-kytestore::PeerOptions PeerConfig(const Options& o, bool client, const Resources& resources) {
-  kytestore::PeerOptions p{};
-  p.advertise_ipv4 = p.bind_ipv4 = o.ipv4;
-  p.port = o.port;
-  p.read_only = client;
-  p.timeout_ms = kTimeoutMs;
-  // Every admitted caller and shared helper can target the same owner. Keep
-  // enough channels to avoid a local BUSY triggering topology refreshes.
-  p.max_per_peer = client ? resources.max_calls + resources.parallelism - 1 : 1;
-  p.workers = resources.workers;
-  // The wire limits include framing for a full create request and a full whole-file read reply.
-  p.max_message_bytes = kMessageBytes;
-  p.max_inbound = client ? 16 : std::max(64u, resources.workers * 8);
-  p.max_outbound = std::clamp<uint32_t>(o.shard_count, std::max(32u, p.max_per_peer), 256);
-  // Use the Peer default so route validation and membership renewal share one heartbeat.
-  return p;
 }
 }  // namespace neofs

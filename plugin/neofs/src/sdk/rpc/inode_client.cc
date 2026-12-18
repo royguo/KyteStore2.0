@@ -494,7 +494,7 @@ Status InodeClient::Open(const Options& o) {
     return {KYTESTORE_CONFLICT, "SDK shard count differs from the NeoFS superblock"};
   next->options.shard_count = next->filesystem.shard_count;
   s = next->peer.OpenWithBackgroundRoutes(
-      *next->blob, Scope(next->options), PeerConfig(next->options, true, r),
+      *next->blob, Scope(next->options), r.MakePeerOptions(next->options),
       [](uint64_t, std::string_view, std::string&) { return Error(KYTESTORE_UNSUPPORTED); },
       kytestore::ShardPlacement{{0}});
   if (s.ok()) {

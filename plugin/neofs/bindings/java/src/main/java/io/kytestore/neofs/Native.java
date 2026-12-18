@@ -36,8 +36,9 @@ final class Native {
         throw converted;
     }
 
-    static native long connect(byte[] seeds, int namespace, int cpus, long memory, int address, int port)
-            throws IOException;
+    static native long connectConfigured(byte[] seeds, int namespace, int cpus, long memory, int address, int port,
+            int peerWorkers, int perPeer, int maxOutbound, int maxInbound, int ioThreads,
+            int maxInflight, int perDisk) throws IOException;
     static native byte[] uri(long client) throws IOException;
     static native long[] defaults(long client) throws IOException;
     static native void release(long handle, int type) throws IOException;

@@ -401,6 +401,38 @@ static void CompetingOpens(Client& a, Client& b) {
   OK(a.Unlink(path));
 }
 
+// All temporary inodes reside on one owner. After publication, separate
+// batches contact that same owner concurrently to drop the last names.
+static void PublishedDirectory(Client& a, Client& b) {
+  DirectoryHandle root, stage, output;
+  OK(a.OpenDir("/", root));
+  const auto temporary = "/" + Placed(a, root, "staging-", 1);
+  OK(a.Mkdir(temporary));
+  OK(a.MkdirAll("/published", {.stripe_count = DirectoryOptions::kAllShards}));
+  OK(a.OpenDir(temporary, stage));
+  OK(a.OpenDir("/published", output));
+  FileInfo info;
+  for (unsigned i = 0; i < 24; ++i) {
+    const auto name = Placed(a, output, "part-" + std::to_string(i) + "-", i % 2 ? 2 : 3);
+    OK(a.CreateFile(stage, name, info, "data"));
+    const auto id = info.inode;
+    CHECK(static_cast<uint16_t>(id) == 1);
+    OK(a.Rename(stage, name, output, name));
+    OK(b.Stat(output, name, info));
+    CHECK(info.inode == id);
+  }
+  OK(a.CreateFile(stage, "keep", info, "safe"));
+  // One attempt on a healthy cluster. An SDK retry here would hide pool exhaustion.
+  OK(b.RemoveTree("/published"));
+  bool exists = true;
+  OK(a.Exists("/published", exists));
+  CHECK(!exists);
+  std::string bytes;
+  OK(a.ReadFile(stage, "keep", bytes));
+  CHECK(bytes == "safe");
+  OK(a.RemoveTree(temporary));
+}
+
 static void DirectoryOperations(Client& a, Client& b) {
   bool found = false;
   OK(a.Exists("/", found));
@@ -907,6 +939,7 @@ int main(int argc, char** argv) {
       neofs::test::Paths(a, b);
       neofs::test::Positions(a, b);
       neofs::test::DirectoryOperations(a, b);
+      neofs::test::PublishedDirectory(a, b);
       neofs::test::DirectoryBookmarks(a, b);
       neofs::test::Descriptors(a, b);
       neofs::test::VectorIO(a);

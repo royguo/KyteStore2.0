@@ -3,6 +3,7 @@
 
 #include "memory.h"
 #include "server/service.h"
+#include "server/sizing.h"
 
 namespace neofs::test {
 using namespace std::chrono_literals;
@@ -30,8 +31,14 @@ class DirectoryPair {
           },
           [this](uint16_t shard, const Request& r, Reply& out) {
             if (offline) return Error(KYTESTORE_UNAVAILABLE);
+            // Model the synchronous Peer pool. A call holds one channel until the reply arrives.
+            if (++active_ > per_peer) {
+              --active_;
+              return Error(KYTESTORE_BUSY);
+            }
             auto s = Invoke(shard, r, out, true);
             if (after_command) after_command(r);
+            --active_;
             return offline ? Error(KYTESTORE_OUTCOME_UNKNOWN) : s;
           }));
     }
@@ -66,8 +73,10 @@ class DirectoryPair {
   }
   std::function<void(const Request&)> after_command;  // Deliver a participant command, then lose or delay the response.
   std::function<void()> after_confirmation;           // Delay the positive existence check before its cache insertion.
+  unsigned per_peer = UINT32_MAX;                     // Simulated outbound limit to the sole remote participant.
   bool offline = false;                               // Disconnect the coordinator from its peer until restart.
  private:
+  std::atomic<unsigned> active_{0};     // Concurrent requests awaiting a participant reply.
   Memory disks_[2];                     // Retain published heads while restarting both services.
   std::unique_ptr<Service> owners_[2];  // Each shard owns its own service FIFO.
 };
@@ -120,6 +129,12 @@ static void Decisions() {
 
 static void IndependentProgress() {
   DirectoryPair p;
+  Config config;
+  config.options.resources = {2, 1024 * kMiB};
+  config.options.shard_count = 2;
+  Resources resources;
+  OK(SizeServer(config, {}, config.options.resources, resources));
+  p.per_peer = resources.MakePeerOptions(config.options).max_per_peer;
   auto name = p.Name(0, "victim"), sibling = p.Name(0, "sibling"), other = p.Name(1, "another");
   auto id = p.Make(name);
   p.Make(other);
