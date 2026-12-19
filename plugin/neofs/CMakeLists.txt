@@ -53,9 +53,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_compile_options(neofs_hdfs_adapter PRIVATE "-stdlib=${stdlib}")
 endif()
 add_library(neofs_sdk STATIC
-  src/sdk/client.cc src/sdk/file.cc src/sdk/lease/recovery.cc src/sdk/lease/token_renewal.cc src/sdk/lease/client_tokens.cc src/sdk/directory.cc src/sdk/batch.cc
+  src/sdk/client.cc src/sdk/metrics.cc src/sdk/file.cc src/sdk/lease/recovery.cc src/sdk/lease/token_renewal.cc src/sdk/lease/client_tokens.cc src/sdk/directory.cc src/sdk/batch.cc
   src/sdk/path/temporary.cc src/sdk/path/remove.cc src/sdk/path/glob.cc
-  src/sdk/io/data_writer.cc src/sdk/io/write_queue.cc src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc src/sdk/io/extent_cache.cc
+  src/sdk/io/file_stream.cc src/sdk/io/data_writer.cc src/sdk/io/write_queue.cc src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc src/sdk/io/extent_cache.cc
   src/sdk/rpc/read_rpc.cc src/sdk/rpc/inode_client.cc
   $<TARGET_OBJECTS:neofs_hdfs_adapter>
   src/format/superblock.cc src/format/catalog.cc src/resources.cc src/shard_routes.cc src/protocol.cc src/components/fanout.cc)
@@ -89,7 +89,7 @@ add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/i
   src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)
 target_include_directories(neofs_metadata PUBLIC src)
 target_link_libraries(neofs_metadata PUBLIC neofs_sdk neofs_folly)
-add_executable(neofs_metaserver src/server/main.cc src/server/shard_manager.cc src/server/service.cc src/server/transaction.cc src/storage/blob.cc src/storage/shard_leases.cc)
+add_executable(neofs_metaserver src/server/main.cc src/server/shard_manager.cc src/server/space.cc src/server/telemetry.cc src/server/service.cc src/server/transaction.cc src/storage/blob.cc src/storage/shard_leases.cc)
 target_link_libraries(neofs_metaserver PRIVATE neofs_metadata Threads::Threads)
 # Retain the selected SDK layout after moving output/ to another host. A custom prefix uses the loader search path.
 foreach(profile release debug)
@@ -146,6 +146,9 @@ if(BUILD_TESTING)
     target_link_options(neofs_gc_policy_ut PRIVATE "-stdlib=${stdlib}")
   endif()
   add_test(NAME neofs_gc_policy_ut COMMAND neofs_gc_policy_ut)
+  add_executable(neofs_space_ut tests/space.cc)
+  target_link_libraries(neofs_space_ut PRIVATE neofs_metadata)
+  add_test(NAME neofs_space_ut COMMAND neofs_space_ut)
   add_executable(neofs_hardlink_ut tests/hardlink.cc)
   target_link_libraries(neofs_hardlink_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_hardlink_ut COMMAND neofs_hardlink_ut)
@@ -236,6 +239,10 @@ if(BUILD_TESTING)
   target_link_libraries(neofs_writer_chaos PRIVATE neofs_sdk Threads::Threads)
   add_executable(neofs_soak tests/chaos/soak.cc)
   target_link_libraries(neofs_soak PRIVATE neofs_sdk Threads::Threads)
+  add_executable(neofs_stream_buffer_ut tests/sdk/stream_buffer.cc)
+  target_include_directories(neofs_stream_buffer_ut PRIVATE src)
+  target_link_libraries(neofs_stream_buffer_ut PRIVATE neofs_sdk)
+  add_test(NAME neofs_stream_buffer_ut COMMAND neofs_stream_buffer_ut)
   add_executable(neofs_sdk_ut tests/sdk/client.cc)
   target_include_directories(neofs_sdk_ut PRIVATE src)
   target_link_libraries(neofs_sdk_ut PRIVATE neofs_sdk)

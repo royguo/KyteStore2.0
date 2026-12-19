@@ -30,18 +30,21 @@ static void Framing() {
     OK(stripe.Flush(segment, kind));
     OK(segment.Sync());
     CHECK(stripe.Contents(first).data() == address && stripe.Contents(second) == payload);
-    // Construct the v20 frame independently, including a nonzero append offset.
+    // Construct the v21 frame independently, including a nonzero append offset.
     Encoder body, header;
     body.U8(static_cast<uint8_t>(kind));
     body.U16(config.options.namespace_id);
     body.U16(config.shard);
     body.U16(config.options.shard_count);
     body.U64(2);
+    body.U64(0);  // Distinct files.
+    body.U64(0);  // Low user bytes.
+    body.U64(0);  // High user bytes.
     for (int i = 0; i < 2; ++i) {
       body.U8(static_cast<uint8_t>(Item::Payload));
       body.String(payload);
     }
-    header.U32(0x1453464e);
+    header.U32(0x1553464e);
     header.U32(kHeader + body.bytes.size());
     header.U64(start);
     CHECK(bytes->substr(start) == header.bytes + body.bytes);

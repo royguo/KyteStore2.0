@@ -23,9 +23,9 @@ struct LocatedFileStatus {
 };
 
 struct FsStatus {
-  std::optional<uint64_t> capacity;   // Total backing space in bytes, if known.
-  uint64_t used = 0;                  // Estimated physical bytes used by this filesystem, including replicas.
-  std::optional<uint64_t> remaining;  // Available backing bytes, if known.
+  std::optional<uint64_t> capacity;   // Soft logical capacity, absent if unbounded.
+  uint64_t used = 0;                  // Estimated linked inode lengths, including holes.
+  std::optional<uint64_t> remaining;  // Logical headroom, absent if unbounded.
 };
 
 using sdk::ContentSummary;

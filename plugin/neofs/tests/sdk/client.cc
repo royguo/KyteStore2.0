@@ -115,6 +115,13 @@ static void LogicalBlocks() {
 static void ExactRanges() {
   using sdk::internal::ExactReads;
   ExactReads result;
+  for (uint64_t stride : {4096, 16384, 65536}) {
+    std::vector<ReadRange> ranges;
+    for (size_t i = 0; i < 256; ++i) ranges.push_back({i * stride, 4096});
+    OK(ExactReads::Build(ranges, result));
+    CHECK(result.BatchLimit(256) == (stride <= 16384 ? 256 : 128));
+    CHECK(result.BatchLimit(32) == 32);
+  }
   const ReadRange rows[]{{kMaxRangeBytes + 2, 3}, {1, kMaxRangeBytes + 1}};
   OK(ExactReads::Build(rows, result));
   CHECK(result.bytes == kMaxRangeBytes + 4 && result.parts.size() == 3);
@@ -221,6 +228,10 @@ static void BeforeOpen() {
   std::string temp = "/tmp/XXXXXX";
   CHECK(sdk.Mkstemp(temp, h).code == KYTESTORE_CLOSED && temp == "/tmp/XXXXXX");
   CHECK(sdk.Mkdtemp(temp).code == KYTESTORE_CLOSED && temp == "/tmp/XXXXXX");
+  SpaceUsage space;
+  std::string metrics = "unchanged";
+  CHECK(sdk.GetSpaceUsage(space).code == KYTESTORE_CLOSED);
+  CHECK(sdk.GetMetricsText(metrics).code == KYTESTORE_CLOSED && metrics == "unchanged");
   FilesystemUsage usage{11, 22};
   CHECK(sdk.StatFS(usage).code == KYTESTORE_CLOSED && usage.physical_bytes == 22);
   bool found = true;

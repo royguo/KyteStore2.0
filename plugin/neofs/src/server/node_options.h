@@ -8,10 +8,14 @@
 
 namespace neofs {
 struct NodeOptions {
-  std::vector<uint16_t> preferred;  // Exclusive CO writer slots, sorted before registration. Defaults to shard zero.
-  std::optional<uint16_t> index;    // Zero-based NM index for an interleaved deployment. Requires nodes.
-  std::optional<uint16_t> nodes;    // Planned process count for preferred slots only, independent of live membership.
-  bool takeover = true;             // Serve vacant slots until their preferred NM returns.
+  std::vector<uint16_t> preferred;   // Exclusive CO writer slots, sorted before registration. Defaults to shard zero.
+  std::optional<uint16_t> index;     // Zero-based NM index for an interleaved deployment. Requires nodes.
+  std::optional<uint16_t> nodes;     // Planned process count for preferred slots only, independent of live membership.
+  uint32_t space_report_ms = 60000;  // Absolute shard gauge period. Stale after three periods.
+  uint32_t metrics_ip = 0x7f000001;  // IPv4 host order. Management network only.
+  uint16_t metrics_port = 0;         // Zero disables the HTTP endpoint.
+  uint32_t trace_every = 0;          // Emit one metadata RPC trace every N requests. Zero disables.
+  bool takeover = true;              // Serve vacant slots until their preferred NM returns.
 
   Status Resolve(uint16_t shards) {
     if (index || nodes) {

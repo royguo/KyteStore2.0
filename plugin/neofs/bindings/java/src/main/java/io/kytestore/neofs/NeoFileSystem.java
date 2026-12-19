@@ -14,6 +14,7 @@ import org.apache.hadoop.fs.ContentSummary;
 import org.apache.hadoop.fs.CreateFlag;
 import org.apache.hadoop.fs.FSDataOutputStream;
 import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FsStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.LeaseRecoverable;
 import org.apache.hadoop.fs.LocatedFileStatus;
@@ -48,6 +49,13 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
     }
     private boolean closed;
 
+    private static long streamOption(Configuration conf, String key) {
+        if (conf.get(key) == null) return -1;
+        long value = conf.getLong(key, 0);
+        if (value < 0) throw new IllegalArgumentException("Negative " + key);
+        return value;
+    }
+
     /** Create an independent instance. The caller owns close, even when Hadoop caching is enabled. */
     public static NeoFileSystem connect(URI uri, Configuration conf) throws IOException {
         NeoFileSystem fs = new NeoFileSystem();
@@ -71,12 +79,16 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
         }
         byte[] ip = InetAddress.getByName(conf.getTrimmed("fs.neofs.bind.address", "127.0.0.1")).getAddress();
         if (ip.length != 4) throw new IllegalArgumentException("NeoFS requires an IPv4 bind address");
-        NativeHandle opened = new NativeHandle(Native.connectConfigured(utf8(seeds), namespace, cpus, mib << 20,
+        NativeHandle opened = new NativeHandle(Native.connectWithStreams(utf8(seeds), namespace, cpus, mib << 20,
                 ByteBuffer.wrap(ip).getInt(), port, conf.getInt("fs.neofs.peer.workers", 0),
                 conf.getInt("fs.neofs.connections.per.peer", 0), conf.getInt("fs.neofs.peer.max.outbound", 0),
                 conf.getInt("fs.neofs.peer.max.inbound", 0), conf.getInt("fs.neofs.blob.io.threads", 0),
                 conf.getInt("fs.neofs.blob.max.inflight.rpcs", 0),
-                conf.getInt("fs.neofs.blob.connections.per.disk", 0)), Native.CLIENT);
+                conf.getInt("fs.neofs.blob.connections.per.disk", 0),
+                Math.toIntExact(streamOption(conf, "fs.neofs.read.ahead.bytes")),
+                Math.toIntExact(streamOption(conf, "fs.neofs.write.buffer.bytes")),
+                streamOption(conf, "fs.neofs.read.ahead.budget.bytes"),
+                streamOption(conf, "fs.neofs.write.buffer.budget.bytes")), Native.CLIENT);
         try {
             uri = URI.create(decode(opened.use(Native::uri)));
             validate(name);
@@ -176,6 +188,34 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
         return status(client.use(h -> Native.stat(h, path(path))));
     }
 
+    /**
+     * Resolve sibling names in bounded batches. Results keep input order and duplicates. Directories
+     * return their own attributes. There is no cross-call cache or snapshot across owners.
+     */
+    public FileStatus[] getFileStatuses(Path[] paths) throws IOException {
+        Path cwd = working;
+        FileStatus[] result = new FileStatus[paths.length];
+        // Bound transient UTF-8 storage and JNI references. The SDK groups and resolves the paths.
+        for (int first = 0; first < paths.length;) {
+            byte[][] encoded = new byte[Math.min(4096, paths.length - first)][];
+            for (int i = 0; i < encoded.length; ++i) encoded[i] = path(paths[first + i], cwd);
+            Native.Entry[] rows = client.use(h -> Native.statPaths(h, encoded));
+            for (int i = 0; i < rows.length; ++i) result[first + i] = status(rows[i]);
+            first += encoded.length;
+        }
+        return result;
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override public boolean isDirectory(Path path) throws IOException {
+        return client.use(h -> Native.hasType(h, path(path), true));
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override public boolean isFile(Path path) throws IOException {
+        return client.use(h -> Native.hasType(h, path(path), false));
+    }
+
     @Override public boolean exists(Path path) throws IOException {
         return client.use(h -> Native.exists(h, path(path)));
     }
@@ -185,9 +225,46 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
         client.use(h -> { Native.setTimes(h, path(path), mtime, atime); return null; });
     }
 
+    /** Shard reports, including last-known values from stale shards. Zero capacity means unbounded. */
+    public record SpaceUsage(long capacityBytes, long userBytes, long fileCount, long directoryCount,
+                             long metaBytes, long dataBytes, long metaPhysicalBytes, long dataPhysicalBytes,
+                             long obsoleteDataBytes, long pendingGcBytes, long oldestReportMs, long staleAfterMs,
+                             int totalShards, int reportedShards, int staleShards) {
+        public boolean complete() {
+            return reportedShards == totalShards && staleShards == 0 && oldestReportMs < staleAfterMs;
+        }
+    }
+
+    /** Local SDK counters in OpenMetrics format. No listener or metadata RPC. */
+    public String getMetricsText() throws IOException { return decode(client.use(Native::metrics)); }
+
+    public SpaceUsage getSpaceUsage() throws IOException { return getSpaceUsage(30_000); }
+
+    /** Pass zero to refresh from the owner of shard zero without walking the namespace. */
+    public SpaceUsage getSpaceUsage(int maxAgeMs) throws IOException {
+        if (maxAgeMs < 0) throw new IllegalArgumentException("Negative report cache age");
+        long[] s = client.use(h -> Native.space(h, maxAgeMs));
+        return new SpaceUsage(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11],
+                (int) s[12], (int) s[13], (int) s[14]);
+    }
+
+    @Override public FsStatus getStatus() throws IOException { return getStatus(null); }
+
+    @Override public FsStatus getStatus(Path file) throws IOException {
+        if (file != null) path(file);
+        long[] status = client.use(Native::fsStatus);
+        return new FsStatus(status[0], status[1], status[2]);
+    }
+
+    @Override public long getUsed() throws IOException { return getStatus().getUsed(); }
+
+    @Override public long getUsed(Path file) throws IOException { return getContentSummary(file).getLength(); }
+
     @Override public ContentSummary getContentSummary(Path path) throws IOException {
-        long[] stats = client.use(h -> Native.summary(h, path(path)));
-        return new ContentSummary.Builder().length(stats[0]).fileCount(stats[1]).directoryCount(stats[2]).build();
+        byte[] absolute = path(path);
+        long[] stats = client.use(h -> Native.summary(h, absolute));
+        return new ContentSummary.Builder().length(stats[0]).fileCount(stats[1]).directoryCount(stats[2])
+                .spaceConsumed(stats[3]).build();
     }
 
     @Override public BlockLocation[] getFileBlockLocations(FileStatus file, long start, long length)
@@ -308,8 +385,8 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
 
     @Override public NeoFSDataInputStream open(Path file, int bufferSize) throws IOException {
         int capacity = bufferSize(bufferSize);
-        long pointer = client.use(h -> Native.open(h, path(file)));
-        return new NeoFSDataInputStream(new NeoInput(pointer, capacity, statistics, reads));
+        long pointer = client.use(h -> Native.openWithHint(h, path(file), capacity));
+        return new NeoFSDataInputStream(new NeoInput(pointer, statistics, reads));
     }
 
     @Override public NeoFSDataInputStream open(Path file) throws IOException {
@@ -318,18 +395,20 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
 
     private static int bufferSize(int size) {
         if (size <= 0) throw new IllegalArgumentException("Expected positive buffer size");
-        return Math.min(size, 256 << 10);
+        return size;
     }
 
     private FSDataOutputStream createStream(Path file, FsPermission mode, boolean overwrite, int bufferSize,
-            short copies, long size, Progressable progress, boolean recursive) throws IOException {
-        int capacity = bufferSize(bufferSize);
+            short copies, long blockSizeHint, Progressable progress, boolean recursive) throws IOException {
+        bufferSize(bufferSize);
         checkMode(mode, FsPermission.getFileDefault(), getConf());
-        if (copies != replication || size != blockSize) {
-            throw new UnsupportedOperationException("NeoFS requires the filesystem defaults for block size and copies");
+        // Writers such as ORC choose their own block size. NeoFS reports the filesystem's logical split size.
+        if (blockSizeHint <= 0) throw new IllegalArgumentException("Expected positive block size");
+        if (copies != replication) {
+            throw new UnsupportedOperationException("NeoFS requires the filesystem's default replication");
         }
         long pointer = client.use(h -> Native.create(h, path(file), overwrite, recursive));
-        return NeoOutput.wrap(pointer, capacity, statistics, progress);
+        return NeoOutput.wrap(pointer, statistics, progress);
     }
 
     @Override public FSDataOutputStream create(Path file, FsPermission mode, boolean overwrite, int bufferSize,
@@ -362,9 +441,9 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
     }
 
     @Override public FSDataOutputStream append(Path file, int bufferSize, Progressable progress) throws IOException {
-        int capacity = bufferSize(bufferSize);
+        bufferSize(bufferSize);
         long pointer = client.use(h -> Native.append(h, path(file)));
-        return NeoOutput.wrap(pointer, capacity, statistics, progress);
+        return NeoOutput.wrap(pointer, statistics, progress);
     }
 
     @Override public FSDataOutputStream append(Path file, int bufferSize, Progressable progress, boolean newBlock)

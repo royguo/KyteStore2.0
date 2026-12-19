@@ -24,6 +24,16 @@ struct ConnectionSettings {
   uint32_t blob_connections_per_disk = 0;  // Concurrent data streams to one ChunkServer disk.
 };
 
+// Per-client stream policy. A zero budget disables the corresponding buffering.
+struct StreamOptions {
+  uint32_t read_ahead_bytes = 64 << 10;          // Sequential window after two reads. Zero disables speculative growth.
+  uint32_t write_buffer_bytes = kMaxRangeBytes;  // Buffered output target, a positive extent-block multiple.
+  std::optional<uint64_t> read_budget_bytes =
+      std::nullopt;  // Retained input bytes across streams. Automatic if omitted.
+  std::optional<uint64_t> write_budget_bytes =
+      std::nullopt;  // Retained output bytes across streams. Automatic if omitted.
+};
+
 // Resolved once at Open. Every queue and dispatcher uses this same plan.
 struct ClientSettings {
   ResourceLimits resources{};                // Effective budget after host constraints.
@@ -37,6 +47,7 @@ struct ClientSettings {
   uint32_t ingest_rpc_files = 0;             // Default file count before per-call overrides.
   uint64_t extent_cache_capacity_bytes = 0;  // Effective SDK-wide limit for retained mappings. Zero when disabled.
   ConnectionSettings connections{};          // Effective Peer and Blob connection limits.
+  StreamOptions streams{};                   // Effective per-stream targets and client-wide byte budgets.
 };
 
 struct Options {
@@ -62,5 +73,6 @@ struct Options {
   ConnectionSettings connections{};                          // Optional overrides for this SDK instance.
   std::optional<uint32_t> async_write_depth = std::nullopt;  // 1..4096 jobs. The input byte budget still applies.
   uint16_t async_write_workers = 0;  // Zero selects automatically. Capped by CPU, max_calls and batch_parallelism.
+  StreamOptions streams{};           // Shared by native, HDFS, C and Java streams.
 };
 }  // namespace neofs::sdk

@@ -1,6 +1,56 @@
+#include <map>
+
 #include "sdk/client_impl.h"
 
 namespace neofs::sdk {
+Status Client::StatPaths(std::span<const std::string> paths, std::vector<PathInfo>& out) const {
+  if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
+  const auto cwd = impl_->paths.Get();
+  std::vector<PathInfo> result(paths.size());
+  // Bound temporary name storage. Parent views refer to the fixed-size
+  // result array and remain stable through all lookups in this window.
+  for (size_t first = 0; first < paths.size(); first += kMaxReadBatch) {
+    struct Group {
+      std::vector<size_t> slots;       // Positions in caller order.
+      std::vector<std::string> names;  // Basenames for one parent resolution.
+    };
+    std::map<std::string_view, Group> groups;
+    const auto end = std::min(paths.size(), first + kMaxReadBatch);
+    for (size_t i = first; i < end; ++i) {
+      std::string_view path = paths[i];
+      auto& row = result[i];
+      std::string storage;
+      if (!impl_->paths.Normalize(path, storage, cwd)) return Error(KYTESTORE_INVALID_ARGUMENT);
+      row.path.assign(path);
+      if (path == "/") {
+        row.file = {"/", kRoot, true, 0};
+        continue;
+      }
+      internal::Leaf leaf;
+      if (!leaf.Split(row.path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+      auto& group = groups[leaf.parent];
+      group.slots.push_back(i);
+      group.names.emplace_back(leaf.name);
+    }
+    for (auto& [parent, group] : groups) {
+      std::vector<StatResult> rows;
+      auto s = StatMany(parent, group.names, rows, ReadOrder::kDirectoryHash);
+      if (!s.ok()) return s;
+      if (rows.size() != group.slots.size()) return Error(KYTESTORE_PROTOCOL_ERROR);
+      for (size_t i = 0; i < rows.size(); ++i) {
+        if (!rows[i].status.ok()) {
+          auto failure = rows[i].status;
+          if (failure.message.empty()) failure.message = result[group.slots[i]].path;
+          return failure;
+        }
+        result[group.slots[i]].file = std::move(rows[i].entry);
+      }
+    }
+  }
+  out = std::move(result);
+  return {};
+}
+
 Status Client::StatMany(DirectoryRef parent, const std::vector<std::string>& names, std::vector<StatResult>& out,
                         ReadOrder order) const {
   return impl_->At(parent, [&](Inode id) { return impl_->ops.LookupMany(id, names, out, order); });

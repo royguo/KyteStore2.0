@@ -352,7 +352,7 @@ static void EncodePrefix(Encoder& e, const Request& r, bool locate = false, bool
     e.U32(r.handle_ranges ? kHandleExtentWire : kExtentWire);
   else
     e.U32(r.WriteBatch() ? kHandleWriteWire : r.handle_ranges ? kHandleRangeWire : kWire);
-  e.U8(static_cast<uint8_t>(r.op) | (r.direct ? 0x80 : 0));
+  e.U8(static_cast<uint8_t>(r.op) | (r.direct ? kDirectFlag : 0));
   e.U64(r.parent);
   if (r.direct || r.op == Op::Ingest) e.U64(r.token);
   if (r.op == Op::Ingest) e.U64(r.input_size);
@@ -437,8 +437,8 @@ static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) 
   const bool writes = wire == kHandleWriteWire;
   if (!r.locate && !r.handle_ranges && !writes && wire != kWire) return false;
   auto tag = d.U8();
-  r.direct = tag & 0x80;
-  r.op = static_cast<Op>(tag & 0x7f);
+  r.direct = tag & kDirectFlag;
+  r.op = DecodeOperation(tag);
   if (r.locate && !CanLocate(r.op)) return false;
   r.parent = d.U64();
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot)) return false;
@@ -683,6 +683,10 @@ std::string EncodeStats(const Stats& s) {
   e.U64(s.data_ready);
   e.U64(s.data_unpublished);
   e.U64(s.data_writing);
+  e.U32(0x0150534e);  // Namespace totals, version 1.
+  e.U64(s.file_count);
+  e.U64(s.directory_count);
+  e.U64(s.user_bytes);
 
   return std::move(e.bytes);
 }
@@ -748,7 +752,10 @@ bool DecodeStats(std::string_view bytes, Stats& s) {
   s.data_ready = d.U64();
   s.data_unpublished = d.U64();
   s.data_writing = d.U64();
-  if (s.data_unpublished > s.data_writing) return false;
+  if (s.data_unpublished > s.data_writing || d.U32() != 0x0150534e) return false;
+  s.file_count = d.U64();
+  s.directory_count = d.U64();
+  s.user_bytes = d.U64();
 
   return d.Done() && s.data_live_bytes <= s.data_storage_bytes;
 }

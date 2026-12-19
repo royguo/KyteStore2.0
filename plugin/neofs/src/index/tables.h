@@ -51,6 +51,7 @@ class Tables {
   Status Load(Inode table, const Position& key, Leaf*& leaf);
   folly::F14ValueSet<Inode>* writers_ = nullptr;  // Borrowed exclusive membership hint for the current edit.
   std::vector<Inode> revoked_;                    // Erased only after durable-row changes pass admission.
+  InodeUsage inodes_;                             // Previous and new sizes of edited inodes, published on admission.
   CatalogDelta usage_;                            // Discarded with the private edit on error or preview.
   Journal& journal_;                              // Borrowed for the duration of a sequential operation.
   Access access_;                                 // Stable throughout the owner's read or edit.

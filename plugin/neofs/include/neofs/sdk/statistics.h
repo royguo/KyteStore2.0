@@ -41,6 +41,10 @@ struct ClientStats {
   uint64_t extent_invalidations = 0;   // Shard proofs discarded by this client.
   uint64_t token_heartbeats = 0;       // Reader-only probes and batches renewing open descriptions.
   uint64_t token_renewal_batches = 0;  // Heartbeats that carry open descriptions.
+  uint64_t space_queries = 0;          // Requests sent to the owner of shard zero.
+  uint64_t space_cache_hits = 0;       // Complete aggregates served from the local cache.
+  uint64_t space_failures = 0;         // Transport and protocol failures on refresh.
+  uint64_t space_incomplete = 0;       // Replies missing one or more fresh reports.
   uint64_t token_failures = 0;         // Failed probes or renewals.
 };
 
@@ -51,6 +55,9 @@ struct Stats {
     return {storage_bytes + data_storage_bytes, meta_physical_bytes + data_physical_bytes};
   }
   uint64_t ObsoleteDataBytes() const { return data_storage_bytes - data_live_bytes; }
+  uint64_t file_count = 0;             // Distinct linked file inodes.
+  uint64_t directory_count = 0;        // Directory homes including root once on shard zero.
+  uint64_t user_bytes = 0;             // Sum of linked file lengths including sparse holes.
   uint64_t pages = 0;                  // Live metadata pages across all index types.
   uint64_t tail_bytes = 0;             // Published bytes in the current segment, including obsolete versions.
   uint64_t live_bytes = 0;             // Live metadata, including inline contents and headers.

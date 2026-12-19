@@ -62,7 +62,7 @@ void Workload::ApiRound(uint32_t round) {
   Lists(dir);
   FilesByHandle(dir);
   Moves(dir);
-  Batches(dir);
+  Batches(dir, path);
   Listing empty;
   Verify(setup.ListFiles(dir, "", 1, empty), "final listing");
   Require(empty.entries.empty() && empty.next.empty(), "residual files");
@@ -138,6 +138,21 @@ void Workload::Paths(const std::string& prefix) {
   Phase("GetDefaultBlockSize", local, [&](Client& s, size_t) { Require(s.GetDefaultBlockSize() > 0, "split size"); });
   Phase("GetDefaultReplication", local,
         [&](Client& s, size_t) { Require(s.GetDefaultReplication() > 0, "replication"); });
+  Phase(
+      "GetMetricsText", 1,
+      [](Client& s, size_t) {
+        std::string text;
+        Verify(s.GetMetricsText(text), "local metrics");
+      },
+      1, 1);
+  Phase(
+      "GetSpaceUsage", 1,
+      [&](Client& s, size_t) {
+        SpaceUsage usage;
+        Verify(s.GetSpaceUsage(usage, 0), "filesystem space");
+        Require(usage.Complete(), "incomplete shard reports");
+      },
+      1, 1);
   Phase(
       "GetStatus", 1,
       [&](Client& s, size_t) {
@@ -658,15 +673,16 @@ static void CheckBatch(const Status& s, const std::vector<BatchResult>& rows, un
   Require(rows.size() == width, name);
   for (const auto& row : rows) Verify(row.status, name);
 }
-void Workload::Batches(DirectoryHandle dir) {
+void Workload::Batches(DirectoryHandle dir, const std::string& path) {
   struct Input {
-    std::vector<std::string> names;   // Original names in caller order.
-    std::vector<std::string> moved;   // Same-shard targets.
-    std::vector<FileInput> files;     // Owned inputs, reused after create for overwrite.
-    std::vector<std::string> paths;   // Prepared local inputs, excluded from the timed section.
-    std::vector<FileSource> sources;  // Callback sources used for the final ingest.
-    std::vector<RangeInput> ranges;   // Full first block of each file.
-    std::vector<RenameInput> moves;   // One distinct pair per file.
+    std::vector<std::string> names;     // Original names in caller order.
+    std::vector<std::string> absolute;  // Full NeoFS paths for StatPaths.
+    std::vector<std::string> moved;     // Same-shard targets.
+    std::vector<FileInput> files;       // Owned inputs, reused after create for overwrite.
+    std::vector<std::string> paths;     // Prepared local inputs, excluded from the timed section.
+    std::vector<FileSource> sources;    // Callback sources used for the final ingest.
+    std::vector<RangeInput> ranges;     // Full first block of each file.
+    std::vector<RenameInput> moves;     // One distinct pair per file.
   };
   const auto n = count_ / batch_;
   std::vector<Input> groups(n);
@@ -674,6 +690,7 @@ void Workload::Batches(DirectoryHandle dir) {
     auto& g = groups[i / batch_];
     auto& name = names_[i];
     g.names.push_back(name);
+    g.absolute.push_back(path + "/" + name);
     g.files.push_back({name, value_});
     g.sources.push_back({name, value_.size(), [this](uint64_t p, uint32_t count, std::string& data) {
                            data.assign(value_, p, count);
@@ -699,6 +716,17 @@ void Workload::Batches(DirectoryHandle dir) {
     for (unsigned j = 0; j < batch_; ++j)
       Require(rows[j].entry.name == g.names[j] && rows[j].data == data, "ordered data");
   };
+  Phase(
+      "StatPaths", n * passes_,
+      [&](Client& s, size_t i) {
+        const auto& g = groups[i % n];
+        std::vector<PathInfo> rows;
+        Verify(s.StatPaths(g.absolute, rows), "stat paths");
+        Require(rows.size() == batch_, "stat paths count");
+        for (unsigned j = 0; j < batch_; ++j)
+          Require(rows[j].path == g.absolute[j] && rows[j].file.name == g.names[j], "ordered path attributes");
+      },
+      batch_);
   phase(
       "StatMany",
       [&](Client& s, const Input& g, auto& out) {

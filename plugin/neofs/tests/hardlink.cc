@@ -150,6 +150,9 @@ static void LastPin(bool expire) {
   for (int i = 0; i < 5; ++i) {
     auto entry = o.Call(ingest).entries.at(0);
     CHECK(entry.nlink == unsigned(i == 4));
+    Stats usage;
+    CHECK(DecodeStats(o.Call({Op::Stats}).data, usage));
+    CHECK(usage.file_count == unsigned(i == 4) && usage.user_bytes == (i == 4 ? ingest.input_size : 0));
     ingest.destination += kMaxRangeBytes;
     ingest.token = entry.inode;
     if (i < 4) o.Call({Op::Link, kRoot, "huge", kRoot, "alias"}, KYTESTORE_NOT_FOUND);
@@ -166,6 +169,9 @@ static void LastPin(bool expire) {
   o.Call({Op::Unlink, kRoot, "huge"});
   CHECK(o.Call(stat).entries.at(0).nlink == 1);
   o.Call({Op::Unlink, kRoot, "alias"});
+  Stats unlinked;
+  CHECK(DecodeStats(o.Call({Op::Stats}).data, unlinked));
+  CHECK(!unlinked.user_bytes && !unlinked.file_count && unlinked.data_live_bytes);
   o.Call({Op::Create, kRoot, "alias", 0, "fresh"});
   o.Restart();
   CHECK(o.Call(stat).entries.at(0).nlink == 0 && o.Stat("alias").inode != h.inode);
@@ -234,6 +240,11 @@ static void Model() {
     CHECK(list.size() == names.size());
     std::map<Inode, uint32_t> counts;
     for (auto& [name, id] : names) ++counts[id];
+    uint64_t length = 0;
+    for (const auto& [inode, count] : counts) length += data.at(inode).size();
+    Stats usage;
+    CHECK(DecodeStats(o.Call({Op::Stats}).data, usage));
+    CHECK(usage.user_bytes == length && usage.file_count == counts.size() && usage.directory_count == 1);
     for (auto& e : list) {
       CHECK(names.at(e.name) == e.inode && counts.at(e.inode) == e.nlink);
       CHECK(data.at(e.inode).size() == e.size);

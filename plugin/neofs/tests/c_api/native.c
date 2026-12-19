@@ -83,7 +83,7 @@ static void exercise(const char* endpoint) {
   CHECK(counters.settings.memory_bytes == options.memory_bytes);
   neofs_filesystem_info_t fs;
   OK(neofs_get_filesystem_info(c, &fs));
-  CHECK(fs.shard_count == 4 && fs.version == 8);
+  CHECK(fs.shard_count == 4 && fs.version == 9);
   OK(neofs_mkdir_all(c, "/c-api/d", 1));
   OK(neofs_set_working_directory(c, "/c-api"));
   char path[256];
@@ -194,7 +194,17 @@ static void exercise(const char* endpoint) {
   OK(neofs_get_content_summary(c, ".", &summary));
   CHECK(summary.length == 300005 && summary.file_count == 3 && summary.directory_count == 2);
   neofs_filesystem_status_t status;
+  neofs_space_usage_t space;
+  OK(neofs_get_space_usage(c, 0, &space));
+  CHECK(space.reported_shards == 4 && !space.stale_shards && space.meta_physical_bytes >= space.meta_bytes);
+  size_t metrics_bytes = 0;
+  char metrics[16384];
+  CHECK(neofs_get_metrics_text(c, NULL, 0, &metrics_bytes) == KYTESTORE_OUT_OF_RANGE);
+  CHECK(metrics_bytes > 0 && metrics_bytes < sizeof(metrics));
+  OK(neofs_get_metrics_text(c, metrics, sizeof(metrics), &metrics_bytes));
+  CHECK(strlen(metrics) + 1 == metrics_bytes && strstr(metrics, "kytestore_neofs_sdk_space_queries_total{"));
   OK(neofs_get_status(c, &status));
+  CHECK(status.used.logical_bytes == space.user_bytes);
   CHECK(status.used.logical_bytes && status.capacity_bytes == UINT64_MAX && status.remaining_bytes == UINT64_MAX);
   OK(neofs_unlink(c, "file"));
   OK(neofs_unlink_at(c, parent, "big"));

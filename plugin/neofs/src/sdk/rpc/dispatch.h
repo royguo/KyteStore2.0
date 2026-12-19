@@ -5,7 +5,7 @@
 
 namespace neofs::sdk::internal {
 // UNAVAILABLE from the route cache or the peer transport means the request
-// has not entered the owner FIFO. Reply decoding must stay outside this loop.
+// has not started execution on the owner. Reply decoding must stay outside this loop.
 // A lost response may hide a committed mutation and is never safe to replay.
 inline Status Dispatch(auto resolve, auto send, auto wait, bool retry = false) {
   for (unsigned attempt = 0;; ++attempt) {

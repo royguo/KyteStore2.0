@@ -40,6 +40,11 @@ neofs_status_t neofs_open_with_extent_cache(const neofs_options_t* options, uint
 }
 neofs_status_t neofs_open_with_connections(const neofs_options_t* options, uint64_t capacity_bytes,
                                            const neofs_connection_settings_t* connections, neofs_client_t** out) {
+  return neofs_open_configured(options, capacity_bytes, connections, nullptr, out);
+}
+neofs_status_t neofs_open_configured(const neofs_options_t* options, uint64_t capacity_bytes,
+                                     const neofs_connection_settings_t* connections,
+                                     const neofs_stream_options_t* streams, neofs_client_t** out) {
   return Call([&]() -> Status {
     Require(options && options->coordinator_endpoints && out && options->auto_renew_files <= 1 &&
             options->cache_extents <= 1);
@@ -55,6 +60,15 @@ neofs_status_t neofs_open_with_connections(const neofs_options_t* options, uint6
     opts.auto_renew_files = options->auto_renew_files;
     opts.cache_extents = options->cache_extents;
     opts.extent_cache_capacity_bytes = capacity_bytes;
+    if (streams) {
+      const auto& x = *streams;
+      Require(x.read_ahead_bytes >= -1 && x.write_buffer_bytes >= -1 && x.read_budget_bytes >= -1 &&
+              x.write_budget_bytes >= -1);
+      if (x.read_ahead_bytes >= 0) opts.streams.read_ahead_bytes = x.read_ahead_bytes;
+      if (x.write_buffer_bytes >= 0) opts.streams.write_buffer_bytes = x.write_buffer_bytes;
+      if (x.read_budget_bytes >= 0) opts.streams.read_budget_bytes = x.read_budget_bytes;
+      if (x.write_budget_bytes >= 0) opts.streams.write_budget_bytes = x.write_budget_bytes;
+    }
     if (connections) {
       const auto& x = *connections;
       opts.connections = {x.peer_workers,
@@ -142,6 +156,19 @@ neofs_status_t neofs_get_filesystem_info(neofs_client_t* c, neofs_filesystem_inf
     return s;
   });
 }
+neofs_status_t neofs_get_space_usage(neofs_client_t* c, uint32_t max_age_ms, neofs_space_usage_t* out) {
+  return Call([&]() -> Status {
+    Require(c && out);
+    SpaceUsage u;
+    auto s = c->sdk->GetSpaceUsage(u, max_age_ms);
+    if (s.ok())
+      *out = {u.capacity_bytes,      u.user_bytes,       u.file_count,          u.directory_count,
+              u.meta_bytes,          u.data_bytes,       u.meta_physical_bytes, u.data_physical_bytes,
+              u.obsolete_data_bytes, u.pending_gc_bytes, u.oldest_report_ms,    u.stale_after_ms,
+              u.total_shards,        u.reported_shards,  u.stale_shards};
+    return s;
+  });
+}
 neofs_status_t neofs_stat_fs(neofs_client_t* c, neofs_usage_t* out) {
   return Call([&]() -> Status {
     Require(c && out);
@@ -177,6 +204,9 @@ neofs_status_t neofs_get_status(neofs_client_t* c, neofs_filesystem_status_t* ou
     return s;
   });
 }
+uint64_t neofs_summary_replicated_bytes(neofs_content_summary_t summary) {
+  return ContentSummary{summary.file_count, summary.directory_count, summary.length}.ReplicatedBytes();
+}
 neofs_status_t neofs_get_content_summary(neofs_client_t* c, const char* path, neofs_content_summary_t* out) {
   return Call([&]() -> Status {
     Require(c && path && out);
@@ -186,6 +216,12 @@ neofs_status_t neofs_get_content_summary(neofs_client_t* c, const char* path, ne
       *out = {x.file_count, x.directory_count, x.length};
     }
     return s;
+  });
+}
+neofs_status_t neofs_get_metrics_text(neofs_client_t* c, char* buffer, size_t capacity, size_t* required) {
+  return Call([&]() -> Status {
+    Require(c);
+    return Text(buffer, capacity, required, [&](std::string& value) { return c->sdk->GetMetricsText(value); });
   });
 }
 neofs_status_t neofs_get_stats(neofs_client_t* c, uint16_t shard, neofs_stats_t* out) {

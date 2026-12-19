@@ -6,6 +6,7 @@
 #include "components/overlap.h"
 #include "neofs/sdk.h"
 #include "sdk/io/read_queue.h"
+#include "sdk/io/stream_buffer.h"
 #include "sdk/io/write_queue.h"
 #include "sdk/lease/open_file.h"
 #include "sdk/lease/recovery.h"
@@ -16,8 +17,10 @@
 namespace neofs::sdk {
 class Client::Impl {
  public:
-  internal::InodeClient ops;  // Owns the peer, cached format and admission budget.
-  FilesystemInfo info;        // Immutable identity, published only after a successful Open.
+  internal::StreamBudget input_budget;   // All retained read-ahead windows for this client.
+  internal::StreamBudget output_budget;  // All unsubmitted sequential buffers for this client.
+  internal::InodeClient ops;             // Owns the peer, cached format and admission budget.
+  FilesystemInfo info;                   // Immutable identity, published only after a successful Open.
 
   internal::RecoveryAttempts recoveries;  // Shared by native and HDFS views of this client.
   internal::Paths paths;                  // Local URI and working directory, isolated from other SDKs.
@@ -36,6 +39,10 @@ class Client::Impl {
     if (s.ok()) {
       paths.Open(info);
       const auto limits = ops.GetClientStats();
+      input_budget.Configure(limits.settings.streams.read_budget_bytes.value(),
+                             limits.settings.streams.read_ahead_bytes, ops.WorkBudget());
+      output_budget.Configure(limits.settings.streams.write_budget_bytes.value(),
+                              limits.settings.streams.write_buffer_bytes, ops.WorkBudget());
       writes =
           std::make_unique<internal::WriteQueue>(limits, [this](OpenToken file, std::span<const WriteRange> ranges) {
             if (ranges.size() == 1) return ops.PWrite(file, ranges.front().offset, ranges.front().data);
@@ -67,6 +74,9 @@ class Client::Impl {
     auto* path = std::get_if<std::string_view>(&ref);
     return !path || paths.Normalize(*path, storage);
   }
+
+  // Return the exact directory reached by this operation, including a racing mkdir winner.
+  Status EnsureDirectory(std::string_view absolute, DirectoryOptions options, DirectoryHandle* parent) const;
 
   Status Resolve(DirectoryRef ref, Inode& id) const {
     if (!info.filesystem_id) return Error(KYTESTORE_CLOSED);

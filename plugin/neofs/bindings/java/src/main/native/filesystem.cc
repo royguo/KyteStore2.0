@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <exception>
+
 #include "bridge.h"
 
 namespace neofs::jni {
@@ -17,6 +20,48 @@ class Entries {
     CheckJava(env_);
     return value;
   }
+  jobjectArray StatMany(neofs_client_t* client, jobjectArray paths) {
+    Require(paths);
+    const auto count = env_->GetArrayLength(paths);
+    Require(count > 0 && count <= 4096);
+    std::vector<std::string> storage(count);
+    std::vector<const char*> names(count);
+    for (jsize i = 0; i < count; ++i) {
+      auto path = static_cast<jbyteArray>(env_->GetObjectArrayElement(paths, i));
+      CheckJava(env_);
+      storage[i] = Text(env_, path);
+      env_->DeleteLocalRef(path);
+      names[i] = storage[i].c_str();
+    }
+    struct Page {
+      Entries& entries;            // Converter on the invoking thread.
+      jobjectArray rows;           // Destination Java array.
+      jsize next = 0;              // Next row in original input order.
+      std::exception_ptr error{};  // Never unwind through a C visitor.
+    };
+    Page page{*this, env_->NewObjectArray(count, type_, nullptr)};
+    CheckJava(env_);
+    auto append = [](void* context, const neofs_hdfs_file_status_t* row) -> neofs_status_t {
+      auto& p = *static_cast<Page*>(context);
+      try {
+        auto* env = p.entries.env_;
+        auto value = p.entries.Make(*row);
+        env->SetObjectArrayElement(p.rows, p.next++, value);
+        env->DeleteLocalRef(value);
+        CheckJava(env);
+        return KYTESTORE_OK;
+      } catch (...) {
+        p.error = std::current_exception();
+        return KYTESTORE_INVALID_ARGUMENT;
+      }
+    };
+    auto rc = neofs_hdfs_get_file_statuses(client, names.data(), count, append, &page);
+    if (page.error) std::rethrow_exception(page.error);
+    Check(rc);
+    Require(page.next == count);
+    return page.rows;
+  }
+
   jobjectArray Page(neofs_hdfs_iterator_t* it) {
     constexpr int kRows = 128;
     auto page = env_->NewObjectArray(kRows, type_, nullptr);
@@ -52,10 +97,11 @@ static jboolean Predicate(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path, F
 
 using namespace neofs::jni;
 extern "C" {
-JNIEXPORT jlong JNICALL NEOFS_JNI(connectConfigured)(JNIEnv* env, jclass cls, jbyteArray seeds, jint ns, jint cpu,
-                                                     jlong memory, jint address, jint port, jint workers, jint per_peer,
-                                                     jint outbound, jint inbound, jint threads, jint inflight,
-                                                     jint per_disk) {
+JNIEXPORT jlong JNICALL NEOFS_JNI(connectWithStreams)(JNIEnv* env, jclass cls, jbyteArray seeds, jint ns, jint cpu,
+                                                      jlong memory, jint address, jint port, jint workers,
+                                                      jint per_peer, jint outbound, jint inbound, jint threads,
+                                                      jint inflight, jint per_disk, jint read_ahead, jint write_buffer,
+                                                      jlong read_budget, jlong write_budget) {
   return Invoke(env, cls, [&] {
     Require(ns > 0 && ns <= UINT16_MAX && cpu > 0 && memory > 0 && port >= 0 && port <= UINT16_MAX);
     auto endpoints = Text(env, seeds);
@@ -74,7 +120,8 @@ JNIEXPORT jlong JNICALL NEOFS_JNI(connectConfigured)(JNIEnv* env, jclass cls, jb
                                                static_cast<uint32_t>(outbound), static_cast<uint32_t>(inbound),
                                                static_cast<uint32_t>(threads),  static_cast<uint32_t>(inflight),
                                                static_cast<uint32_t>(per_disk)};
-    Check(neofs_open_with_connections(&options, 0, &settings, &client));
+    const neofs_stream_options_t streams{read_ahead, write_buffer, read_budget, write_budget};
+    Check(neofs_open_configured(&options, 0, &settings, &streams, &client));
     return reinterpret_cast<jlong>(client);
   });
 }
@@ -150,6 +197,12 @@ JNIEXPORT jobject JNICALL NEOFS_JNI(stat)(JNIEnv* env, jclass cls, jlong ptr, jb
     return Entries(env).Make(row);
   });
 }
+JNIEXPORT jobjectArray JNICALL NEOFS_JNI(statPaths)(JNIEnv* env, jclass cls, jlong ptr, jobjectArray paths) {
+  return Invoke(env, cls, [&] { return Entries(env).StatMany(Client(ptr), paths); });
+}
+JNIEXPORT jboolean JNICALL NEOFS_JNI(hasType)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path, jboolean directory) {
+  return Predicate(env, cls, ptr, path, directory ? neofs_hdfs_is_directory : neofs_hdfs_is_file);
+}
 JNIEXPORT jboolean JNICALL NEOFS_JNI(exists)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
   return Predicate(env, cls, ptr, path, neofs_hdfs_exists);
 }
@@ -183,11 +236,49 @@ JNIEXPORT void JNICALL NEOFS_JNI(setTimes)(JNIEnv* env, jclass cls, jlong ptr, j
                                            jlong accessed) {
   Invoke(env, cls, [&] { Check(neofs_hdfs_set_times(Client(ptr), Text(env, path).c_str(), modified, accessed)); });
 }
+JNIEXPORT jbyteArray JNICALL NEOFS_JNI(metrics)(JNIEnv* env, jclass cls, jlong ptr) {
+  return Invoke(env, cls, [&] {
+    std::vector<char> buffer(8192);
+    size_t required;
+    auto result = neofs_get_metrics_text(Client(ptr), buffer.data(), buffer.size(), &required);
+    if (result == KYTESTORE_OUT_OF_RANGE) {
+      // Decimal counters can grow between the two snapshots.
+      buffer.resize(required + 4096);
+      result = neofs_get_metrics_text(Client(ptr), buffer.data(), buffer.size(), &required);
+    }
+    Check(result);
+    return Bytes(env, buffer.data());
+  });
+}
+JNIEXPORT jlongArray JNICALL NEOFS_JNI(space)(JNIEnv* env, jclass cls, jlong ptr, jint age) {
+  return Invoke(env, cls, [&] {
+    Require(age >= 0);
+    neofs_space_usage_t u;
+    Check(neofs_get_space_usage(Client(ptr), age, &u));
+    auto bytes = [](uint64_t v) { return std::min<uint64_t>(v, INT64_MAX); };
+    return Longs(env, {bytes(u.capacity_bytes), bytes(u.user_bytes), bytes(u.file_count), bytes(u.directory_count),
+                       bytes(u.meta_bytes), bytes(u.data_bytes), bytes(u.meta_physical_bytes),
+                       bytes(u.data_physical_bytes), bytes(u.obsolete_data_bytes), bytes(u.pending_gc_bytes),
+                       bytes(u.oldest_report_ms), u.stale_after_ms, u.total_shards, u.reported_shards, u.stale_shards});
+  });
+}
+JNIEXPORT jlongArray JNICALL NEOFS_JNI(fsStatus)(JNIEnv* env, jclass cls, jlong ptr) {
+  return Invoke(env, cls, [&] {
+    neofs_hdfs_fs_status_t status;
+    Check(neofs_hdfs_get_status(Client(ptr), &status));
+    // Hadoop uses signed lengths and requires finite headroom even for an unbounded filesystem.
+    auto capacity = std::min<uint64_t>(status.capacity, INT64_MAX);
+    auto used = std::min<uint64_t>(status.used, INT64_MAX);
+    return Longs(env, {capacity, used, std::min(status.remaining, capacity - std::min(capacity, used))});
+  });
+}
 JNIEXPORT jlongArray JNICALL NEOFS_JNI(summary)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
   return Invoke(env, cls, [&] {
     neofs_content_summary_t data;
     Check(neofs_hdfs_get_content_summary(Client(ptr), Text(env, path).c_str(), &data));
-    return Longs(env, {data.length, data.file_count, data.directory_count});
+    auto bytes = [](uint64_t n) { return std::min<uint64_t>(n, INT64_MAX); };
+    return Longs(env, {bytes(data.length), bytes(data.file_count), bytes(data.directory_count),
+                       bytes(neofs_summary_replicated_bytes(data))});
   });
 }
 JNIEXPORT jlongArray JNICALL NEOFS_JNI(blocks)(JNIEnv* env, jclass cls, jlong length, jlong block, jlong start,

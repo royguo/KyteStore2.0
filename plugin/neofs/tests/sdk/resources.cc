@@ -23,6 +23,23 @@ static void ExtentCacheBudget() {
   OK(SizeResources(o, host, false, r));
   CHECK(r.client.extent_cache_capacity_bytes == gib && r.client.resources.memory_bytes == 8 * gib);
   CHECK(r.work_bytes == 4 * gib);
+  CHECK(r.client.streams.read_budget_bytes == 64 * kMiB && r.client.streams.write_budget_bytes == 64 * kMiB);
+  {
+    auto custom = o;
+    custom.resources.memory_bytes = 128 * kMiB;
+    Resources stream;
+    custom.streams.read_budget_bytes = 31 * kMiB;
+    OK(SizeResources(custom, host, false, stream));
+    CHECK(stream.client.streams.write_budget_bytes == kMiB);
+    custom.streams.write_budget_bytes = kMiB + 1;
+    CHECK(SizeResources(custom, host, false, stream).code == KYTESTORE_INVALID_ARGUMENT);
+    custom.streams.write_budget_bytes = 0;
+    custom.streams.read_ahead_bytes = 0;
+    OK(SizeResources(custom, host, false, stream));
+    CHECK(stream.client.streams.write_budget_bytes == 0);
+    custom.streams.write_buffer_bytes = kMaxFileBytes + 1;
+    CHECK(SizeResources(custom, host, false, stream).code == KYTESTORE_INVALID_ARGUMENT);
+  }
   kytestore::SdkOptions blob;
   auto within_budget = [&] {
     r.ConfigureBlob(blob);

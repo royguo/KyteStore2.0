@@ -17,6 +17,15 @@ struct ExactReads {
   std::vector<Part> parts;  // In increasing file offset order.
   size_t bytes = 0;         // Sum of all requested lengths, before admission.
 
+  // A scattered request can occupy an entire RPC while a single slow
+  // extent finishes. Let the existing dispatcher overlap smaller groups.
+  size_t BatchLimit(size_t configured) const {
+    constexpr size_t sparse = 128;
+    if (configured <= sparse || parts.size() <= sparse) return configured;
+    const auto span = parts.back().offset + parts.back().length - parts.front().offset;
+    return span > 4 * bytes ? sparse : configured;
+  }
+
   static Status Build(std::span<const ReadRange> input, ExactReads& out) {
     if (input.empty() || input.size() > kMaxReadBatch) return Error(KYTESTORE_INVALID_ARGUMENT);
     std::vector<size_t> order(input.size());

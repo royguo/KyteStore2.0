@@ -1,6 +1,7 @@
 #include "index/files.h"
 
 #include "index/extent_index.h"
+#include "index/inode_usage.h"
 
 namespace neofs {
 static Status Damage() { return Error(KYTESTORE_CORRUPTION); }
@@ -29,9 +30,8 @@ template <class Bytes>
 bool BasicFile<Bytes>::Decode(std::string_view bytes) {
   *this = {};
   Decoder d(bytes);
-  size = d.VarUInt();
-  auto kind = d.U8();
-  if (size > INT64_MAX || kind > 31 || (kind & 15) > 10 || !times.Decode(d, kind & 16)) return false;
+  uint8_t kind;
+  if (!DecodeFilePrefix(d, size, kind) || !times.Decode(d, kind & 16)) return false;
   if (kind & 8) {
     const auto count = d.VarUInt();
     if (count < 2 || count > UINT32_MAX) return false;

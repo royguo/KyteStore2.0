@@ -2,9 +2,12 @@
 
 #include <shared_mutex>
 
+#include "components/timed_worker.h"
 #include "server/node_options.h"
 #include "server/service.h"
+#include "server/telemetry.h"
 #include "shard_routes.h"
+#include "space/registry.h"
 #include "storage/blob.h"
 
 namespace neofs {
@@ -15,6 +18,7 @@ class ShardManager {
   ShardManager(const kytestore::Sdk& sdk, const Config& config, const NodeOptions& node);
   ~ShardManager();
   Status Open(kytestore::PeerOptions options);
+  Status Metrics(const FilesystemInfo& info, std::string& text);
   Status Tick(std::chrono::milliseconds& delay);
 
  private:
@@ -22,12 +26,19 @@ class ShardManager {
   struct Shard {
     Shard(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c)
         : backend(sdk, leases, c), service(c, backend) {}
-    BlobBackend backend;            // Released only after the service and the last active RPC have drained.
-    Service service;                // Independent journal, FIFO, directory transactions and cache.
-    Clock::time_point maintain{};   // Next background pass, main thread only.
-    Clock::time_point report{};     // Next GC report.
-    Clock::time_point error_log{};  // Limit repeated maintenance diagnostics.
+    BlobBackend backend;                        // Released only after the service and the last active RPC have drained.
+    std::unique_ptr<space::Registry> registry;  // Only for the mounted shard zero.
+    std::mutex sample_mutex;                    // Guards the metrics cache below, never held over a storage call.
+    Stats snapshot;                             // Published for HTTP scrapes by the single reporting worker.
+    uint64_t sampled = 0;                       // Time of the local snapshot in steady milliseconds.
+    Service service;                            // Independent journal, FIFO, directory transactions and cache.
+    Clock::time_point maintain{};               // Next background pass, main thread only.
+    Clock::time_point report{};                 // Next GC report.
+    Clock::time_point error_log{};              // Limit repeated maintenance diagnostics.
   };
+  void ScheduleReport();
+  void ReportSpace(uint64_t target);
+  Status ReceiveSpace(uint64_t sender, std::string_view frame, std::string& response);
   Status Receive(uint64_t sender, std::string_view frame, std::string& response);
   Status Call(uint16_t shard, const Request& req, Reply& reply);
   std::shared_ptr<Shard> Lookup(uint16_t id);
@@ -47,6 +58,12 @@ class ShardManager {
   std::mutex table_;                            // Protects publication and lookup of shard references.
   std::vector<std::shared_ptr<Shard>> shards_;  // Indexed by logical shard. Only Tick mutates the table.
   std::vector<Clock::time_point> retry_;        // First eligible takeover or lease retry per shard.
+  Telemetry telemetry_;                         // Monotonic operation counters for the lifetime of the process.
+  components::TimedWorker reporter_{1};         // A blocked peer cannot stall ownership checks or GC.
+  Clock::time_point next_report_{};             // Scheduled by Tick only.
+  uint64_t target_ = 0;                         // Last observed owner of shard zero.
+  uint64_t sequence_ = 0;                       // Single reporting worker, scoped by MS fence.
+  std::atomic<bool> retry_report_{false};       // A failed send shortens the next reporting delay.
   Clock::time_point refresh_{};                 // Next local CO snapshot check, never a foreground network call.
 };
 }  // namespace neofs

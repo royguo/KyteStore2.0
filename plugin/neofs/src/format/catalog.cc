@@ -28,7 +28,7 @@ static Status Load(const Sdk& sdk, uint16_t ns, BlobId id, FilesystemInfo& out) 
   auto s = sdk.StatBlob(id, stat);
   if (!s.ok()) return ReadError(ns, "stat", s);
   if (stat.used_size_bytes < kSuperblockBytes || stat.first_valid_offset || stat.replica_count != kReplicas)
-    return {KYTESTORE_CORRUPTION, "NeoFS superblock is incomplete or has unexpected protection"};
+    return {KYTESTORE_CORRUPTION, "check the NeoFS format, superblock length and protection"};
   if (stat.used_size_bytes > kSuperblockBytes)
     return {KYTESTORE_UNSUPPORTED, "unexpected NeoFS superblock size, check the filesystem format version"};
   kytestore::BlobHandle reader;
@@ -40,6 +40,7 @@ static Status Load(const Sdk& sdk, uint16_t ns, BlobId id, FilesystemInfo& out) 
   auto closed = reader.Close();
   if (!s.ok()) return ReadError(ns, "pread", s);
   if (!closed.ok()) return ReadError(ns, "close", closed);
+  if (n != stat.used_size_bytes) return {KYTESTORE_CORRUPTION, "NeoFS superblock read was short"};
   return Decode({buf.data(), n}, {id.high, id.low}, ns, out);
 }
 

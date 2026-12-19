@@ -4,6 +4,7 @@
 
 #include <future>
 #include <memory>
+#include <optional>
 #include <span>
 
 #include "neofs/sdk/batch.h"
@@ -41,6 +42,8 @@ class Client {
   Status MakeQualified(std::string_view path, std::string& uri) const;
   uint64_t GetDefaultBlockSize() const { return kDefaultBlockSize; }
   uint16_t GetDefaultReplication() const { return kDefaultReplication; }
+  // Cached for up to 30s. A zero max age forces an aggregate query, never a directory or Blob listing.
+  Status GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms = 30000) const;
   Status GetStatus(FilesystemStatus& out) const;
   Status GetContentSummary(std::string_view path, ContentSummary& out) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;  // Cached at Open.
@@ -82,6 +85,9 @@ class Client {
   Status RemoveTree(std::string_view path) const;
   // An initially absent path succeeds with removed=false. Walk failures remain errors.
   Status RemoveTree(std::string_view path, bool& removed) const;
+  // One working-directory snapshot. Group names under each parent and keep
+  // caller order and duplicates. Any error leaves the output unchanged.
+  Status StatPaths(std::span<const std::string> paths, std::vector<PathInfo>& out) const;
   Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const;
   // Resolve the parent once. Duplicate names share one result. Inspect each status in input order.
   // Hash ordering improves page reuse across large random windows without changing result order.
@@ -304,11 +310,14 @@ class Client {
   Status RenameMany(DirectoryRef parent, DirectoryRef new_parent, const std::vector<RenameInput>& moves,
                     std::vector<BatchResult>& out, RenameMode mode = RenameMode::kNoReplace) const;
   // Diagnostics.
+  // Local OpenMetrics document. No listener, metadata call or directory scan.
+  Status GetMetricsText(std::string& text) const;
   Status GetStats(uint16_t shard, Stats& out) const;
   ClientStats GetClientStats() const;  // Local snapshot, all zeros before Open. No network traffic.
 
  private:
-  Status HasType(std::string_view path, bool directory, bool& found) const;
+  friend class FileStream;
+  Status HasType(std::string_view path, std::optional<bool> directory, bool& found) const;
   enum class OpenMode { Standard, Replace, Append };
   Status OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode) const;
   Status Walk(std::string_view path, bool recursive, bool files_only, const Visitor& visit,

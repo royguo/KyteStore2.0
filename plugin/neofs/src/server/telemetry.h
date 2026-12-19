@@ -1,0 +1,35 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+
+#include "protocol.h"
+
+namespace neofs {
+struct Telemetry {
+  struct Counter {
+    std::atomic<uint64_t> calls{0};   // Peer RPCs by operation, including failures.
+    std::atomic<uint64_t> errors{0};  // Transport failures and unsuccessful top-level replies.
+    std::atomic<uint64_t> micros{0};  // Aggregate end-to-end NM handling time.
+    std::atomic<uint64_t> slow{0};    // Handlers taking at least 100 ms.
+  };
+  std::array<Counter, static_cast<size_t>(Op::ReleaseData) + 1> rpc{};  // Zero is malformed or unknown.
+  std::atomic<uint64_t> unmounted{0};        // Calls routed before mount or after retirement.
+  std::atomic<uint64_t> takeovers{0};        // Mounted non-preferred shards.
+  std::atomic<uint64_t> deferred{0};         // Mounts delayed by leases, recovery or topology.
+  std::atomic<uint64_t> retirements{0};      // Services withdrawn after an assignment change.
+  std::atomic<uint64_t> queries{0};          // Aggregate queries on this process.
+  std::atomic<uint64_t> accepted{0};         // New shard reports.
+  std::atomic<uint64_t> rejected{0};         // Reports from a different owner.
+  std::atomic<uint64_t> ignored{0};          // Duplicate or superseded samples.
+  std::atomic<uint64_t> send_failures{0};    // Unacknowledged report batches.
+  std::atomic<uint64_t> snapshot_errors{0};  // Failed local shard samples.
+  static size_t Operation(std::string_view frame) {
+    if (frame.size() <= sizeof(uint32_t)) return 0;
+    const auto op = DecodeOperation(static_cast<uint8_t>(frame[sizeof(uint32_t)]));
+    return op <= Op::ReleaseData ? static_cast<size_t>(op) : 0;
+  }
+  void Observe(uint16_t shard, uint64_t peer, std::string_view request, std::string_view reply, const Status& result,
+               uint64_t us, uint32_t trace_every);
+};
+}  // namespace neofs

@@ -17,6 +17,9 @@ class FileSystem final : public Directory {
       : Directory(c, b), clock_(std::move(clock)), data_(config_, b, journal_) {}
   Status Open(PublishedPrefix expected = {});
   const auto& PendingAtOpen(size_t slot) const { return recovery_[slot]; }
+  // Only the FIFO leader may check this. A transaction needs its own
+  // prepare/apply/release commands to keep making progress.
+  bool BlockedByGlobalEdit(Op op) const { return intents_.Global() && op != Op::Transaction && op != Op::Stats; }
   Status Apply(const Request&, Reply&);
   Status ReadGroup(std::span<const Request* const>, Reply&);
   // A successful call with staged=false leaves the original FIFO untouched.

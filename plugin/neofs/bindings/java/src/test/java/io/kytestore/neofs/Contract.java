@@ -65,6 +65,12 @@ public final class Contract {
         assert FileSystem.getFileSystemClass("neofs", conf) == NeoFileSystem.class;
         expect(IllegalArgumentException.class, () -> NeoFileSystem.connect(ROOT, conf));
         Configuration invalid = config("127.0.0.1:1");
+        invalid.setInt("fs.neofs.write.buffer.bytes", 4097);
+        assert expect(NeoIOException.class, () -> NeoFileSystem.connect(ROOT, invalid)).getMessage().contains("unaligned");
+        invalid.unset("fs.neofs.write.buffer.bytes");
+        invalid.setLong("fs.neofs.read.ahead.budget.bytes", -1);
+        expect(IllegalArgumentException.class, () -> NeoFileSystem.connect(ROOT, invalid));
+        invalid.unset("fs.neofs.read.ahead.budget.bytes");
         invalid.setInt("fs.neofs.connections.per.peer", -1);
         expect(IllegalArgumentException.class, () -> NeoFileSystem.connect(ROOT, invalid));
         invalid.setInt("fs.neofs.connections.per.peer", 12);
@@ -95,6 +101,12 @@ public final class Contract {
         assert qualified.equals(fs.makeQualified(special)) && reader.exists(qualified);
         assert reader.resolvePath(qualified).equals(qualified) && qualified.getName().equals(special.getName());
         assert fs.listStatus(root)[0].getPath().equals(qualified);
+        assert fs.getFileStatuses(new Path[0]).length == 0;
+        var rows = fs.getFileStatuses(new Path[]{special, root, qualified, new Path("/")});
+        assert rows[0].getPath().equals(qualified) && rows[1].isDirectory();
+        assert rows[2].getPath().equals(qualified) && rows[3].isDirectory();
+        expect(FileNotFoundException.class, () -> fs.getFileStatuses(new Path[]{special, new Path("missing")}));
+        expect(IllegalArgumentException.class, () -> fs.getFileStatuses(new Path[]{new Path("hdfs://another/file")}));
         expect(IllegalArgumentException.class, () -> fs.exists(new Path("neofs://foreign/data")));
         expect(IllegalArgumentException.class, () -> fs.exists(new Path("hdfs://cluster/data")));
         expect(IllegalArgumentException.class, () -> NeoFileSystem.connect(URI.create("neofs://foreign"), conf));
@@ -104,6 +116,13 @@ public final class Contract {
         assert fs.globStatus(new Path("missing-*")).length == 0;
         assert fs.createNewFile(new Path("nested/a"));
         for (int i = 0; i < 130; ++i) assert fs.createNewFile(new Path("part-" + i));
+        Path[] siblings = new Path[270];
+        for (int i = 0; i < siblings.length; ++i) siblings[i] = new Path("part-" + i % 130);
+        var batch = fs.getFileStatuses(siblings);
+        for (int i = 0; i < siblings.length; ++i) {
+            assert batch[i].getPath().equals(fs.makeQualified(siblings[i]));
+            assert batch[i].isFile() && batch[i].getReplication() == fs.getDefaultReplication(siblings[i]);
+        }
         assert fs.globStatus(new Path("part-*")).length == 130;
         assert fs.listStatus(root, p -> p.getName().startsWith("part")).length == 130;
         RemoteIterator<FileStatus> it = reader.listStatusIterator(root);
@@ -118,7 +137,18 @@ public final class Contract {
         assert count(reader.listLocatedStatus(root)) == 132;
         assert count(reader.listFiles(root, false)) == 131;
         assert count(reader.listFiles(root, true)) == 132;
-        assert reader.getContentSummary(root).getFileCount() == 132;
+        var summary = reader.getContentSummary(root);
+        assert summary.getFileCount() == 132;
+        assert reader.getUsed(root) == summary.getLength();
+        assert summary.getSpaceConsumed() == summary.getLength() * reader.getDefaultReplication();
+        var usage = reader.getSpaceUsage(0);
+        assert usage.complete() && usage.totalShards() > 0 && usage.metaPhysicalBytes() >= usage.metaBytes();
+        assert reader.getStatus(root).getUsed() == usage.userBytes();
+        assert reader.getStatus().getCapacity() == (usage.capacityBytes() == 0 ? Long.MAX_VALUE : usage.capacityBytes());
+        assert reader.getUsed() == usage.userBytes();
+        String metrics = reader.getMetricsText();
+        assert metrics.contains("kytestore_neofs_sdk_space_cache_hits_total{") && metrics.endsWith("# EOF\n");
+        expect(IllegalArgumentException.class, () -> reader.getSpaceUsage(-1));
         assert !reader.delete(new Path(root, "unknown"), false);
         expect(IOException.class, () -> reader.delete(root, false));
         fs.setWorkingDirectory(fs.getHomeDirectory());
@@ -228,6 +258,90 @@ public final class Contract {
         b.setTimes(file, 13000, -1);
         expect(UnsupportedOperationException.class, () -> a.setTimes(file, 14000, 15));
         assert b.getFileStatus(file).getModificationTime() == 13000;
+    }
+
+    private static void blockSizeHints(NeoFileSystem fs, NeoFileSystem reader) throws Exception {
+        Path file = new Path(BASE, "block-size");
+        short copies = fs.getDefaultReplication(file);
+        long defaultSize = fs.getDefaultBlockSize(file);
+        assert defaultSize == (128L << 20);
+        // ORC requests 256 MiB. Even a one-byte hint must leave the logical split layout unchanged.
+        for (long hint : new long[]{256L << 20, 1, Long.MAX_VALUE}) {
+            try (FSDataOutputStream out = fs.create(file, true, 4096, copies, hint)) {
+                out.writeLong(hint);
+            }
+            FileStatus status = reader.getFileStatus(file);
+            assert status.getBlockSize() == defaultSize;
+            BlockLocation[] blocks = reader.getFileBlockLocations(status, 0, status.getLen());
+            assert blocks.length == 1 && blocks[0].getLength() == Long.BYTES;
+            try (FSDataInputStream in = reader.open(file)) {
+                assert in.readLong() == hint;
+            }
+        }
+        for (long invalid : new long[]{0, -1}) {
+            expect(IllegalArgumentException.class, () -> fs.create(file, true, 4096, copies, invalid));
+        }
+        assert reader.getFileStatus(file).getLen() == Long.BYTES;
+    }
+
+    private static long metric(NeoFileSystem fs, String field) throws IOException {
+        String prefix = "kytestore_neofs_sdk_" + field + "_total{";
+        String line = fs.getMetricsText().lines().filter(s -> s.startsWith(prefix)).findFirst().orElseThrow();
+        return Long.parseLong(line.substring(line.lastIndexOf(' ') + 1));
+    }
+
+    private static void bufferedIo(NeoFileSystem fs, NeoFileSystem reader) throws Exception {
+        Path dir = new Path(BASE, "ingest/year/month");
+        Path file = new Path(dir, "file");
+        byte[] data = payload();
+        long before = metric(fs, "direct_appends");
+        try (var out = fs.create(file, false, 4096)) {
+            out.write(data, 0, 7);
+            out.flush();
+            out.write(data, 7, 12);
+            out.hflush();
+            assert out.getPos() == 19;
+            try (var in = reader.open(file)) {
+                assert Arrays.equals(in.readAllBytes(), Arrays.copyOf(data, 19));
+            }
+        }
+        try (var out = fs.append(file, 4096)) {
+            assert out.getPos() == 19;
+            for (int i = 19; i < SIZE; i += 4093) out.write(data, i, Math.min(4093, SIZE - i));
+            assert out.getPos() == SIZE;
+            out.hsync();
+        }
+        // The exact count depends on partial blocks and publish timing. Regressing to one
+        // append per fragment would issue more than 500 requests for this stream.
+        long appends = metric(fs, "direct_appends") - before;
+        assert appends > 0 && appends < 32 : appends;
+        long reads = metric(reader, "blob_reads");
+        try (var in = reader.open(file, 4096)) {
+            byte[] copy = new byte[SIZE];
+            for (int i = 0; i < SIZE; i += 4096) in.readFully(copy, i, Math.min(4096, SIZE - i));
+            assert Arrays.equals(data, copy);
+            assert in.getPos() == SIZE && in.read() == -1;
+            assert metric(reader, "blob_reads") - reads < 128;
+            in.seek(17);
+            var dst = ByteBuffer.allocateDirect(4096);
+            for (int i = 0; i < 4; ++i) {
+                dst.clear();
+                assert in.read(dst) == 4096;
+                assert dst.flip().equals(ByteBuffer.wrap(data, 17 + i * 4096, 4096));
+            }
+            in.seek(SIZE - 2);
+            assert in.read() == (data[SIZE - 2] & 255);
+            assert in.getPos() == SIZE - 1 && in.available() == 1;
+        }
+        assert reader.getFileStatuses(new Path[]{file, file})[0].getLen() == SIZE;
+        Path moved = new Path(BASE, "previous");
+        assert fs.rename(dir, moved);
+        assert !reader.exists(file);
+        assert fs.createNewFile(file);
+        var rows = reader.getFileStatuses(new Path[]{file, new Path(moved, "file"), file});
+        assert rows[0].getLen() == 0 && rows[1].getLen() == SIZE && rows[2].getLen() == 0;
+        assert fs.delete(dir, true) && fs.createNewFile(file);
+        assert reader.getFileStatuses(new Path[]{file})[0].getLen() == 0;
     }
 
     private static void publish(NeoFileSystem fs, NeoFileSystem reader) throws Exception {
@@ -433,6 +547,8 @@ public final class Contract {
                 directory(fs, reader, conf);
                 races(fs, reader);
                 lease(fs, reader);
+                blockSizeHints(fs, reader);
+                bufferedIo(fs, reader);
                 publish(fs, reader);
                 lifetime(conf);
             }

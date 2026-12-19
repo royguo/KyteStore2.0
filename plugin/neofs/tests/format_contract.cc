@@ -153,6 +153,10 @@ static void VerifyCatalog() {
   CHECK(state.creates == 1 && state.publishes == 1 && !state.unlinks && state.releases == 1);
   CHECK(info.filesystem_id == kObject.low && info.segment_bytes == c.capacity && info.version == format::kVersion);
   const auto good = info;
+  ++c.capacity_bytes;
+  CHECK(format::Initialize(sdk, c, info).code == KYTESTORE_CONFLICT);
+  CHECK(info == good && state.creates == 1 && !state.unlinks);
+  --c.capacity_bytes;
   unsigned waited = 0;
   auto wait = [&](auto delay) { waited += delay.count(); };
   state.unavailable = 3;
@@ -214,14 +218,22 @@ static void VerifyCatalog() {
               .code == code);
     CHECK(joins == 1 && waited == 150);
   }
-  // A larger superblock from the previous format must never be reformatted or swept.
+  // Unrecognized or damaged filesystems must never be reformatted or swept.
   state.damaged = true;
   CHECK(format::Read(sdk, 1, info).code == KYTESTORE_CRC_FAILED);
   CHECK(format::Initialize(sdk, c, info).code == KYTESTORE_CRC_FAILED);
   CHECK(info == good && state.creates == 1 && !state.unlinks);
   state.damaged = false;
   const auto prior = state.object;
-  // v5 has the same superblock length but cannot interpret multiple links.
+  // A v8 superblock has no capacity field. A new formatter must leave it untouched.
+  state.object.resize(60);
+  state.object[4] = 8;
+  state.object[6] = 20;
+  CHECK(!format::Read(sdk, 1, info).ok());
+  CHECK(!format::Initialize(sdk, c, info).ok());
+  CHECK(info == good && state.creates == 1 && state.publishes == 1 && !state.unlinks);
+  state.object = prior;
+  // An incompatible version still fails even when its byte length matches.
   state.object[4] = 5;
   state.object[6] = 17;
   CHECK(format::Read(sdk, 1, info).code == KYTESTORE_UNSUPPORTED);

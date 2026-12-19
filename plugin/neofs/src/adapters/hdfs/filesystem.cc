@@ -35,7 +35,13 @@ uint16_t FileSystem::GetDefaultReplication() const { return client_.GetDefaultRe
 Status FileSystem::GetStatus(FsStatus& out) const {
   FilesystemStatus usage;
   auto s = client_.GetStatus(usage);
-  if (s.ok()) out = {usage.capacity_bytes, usage.used.physical_bytes, usage.remaining_bytes};
+  if (s.ok()) out = {usage.capacity_bytes, usage.used.logical_bytes, usage.remaining_bytes};
+  return s;
+}
+Status FileSystem::GetUsed(uint64_t& bytes) const {
+  FsStatus status;
+  auto s = GetStatus(status);
+  if (s.ok()) bytes = status.used;
   return s;
 }
 Status FileSystem::GetUsed(std::string_view path, uint64_t& bytes) const {
@@ -43,6 +49,22 @@ Status FileSystem::GetUsed(std::string_view path, uint64_t& bytes) const {
   auto s = client_.GetContentSummary(path, summary);
   if (s.ok()) bytes = summary.length;
   return s;
+}
+Status FileSystem::GetFileStatuses(std::span<const std::string> paths, std::vector<FileStatus>& out) const {
+  std::vector<PathInfo> rows;
+  auto s = client_.StatPaths(paths, rows);
+  if (!s.ok()) return s;
+  std::vector<FileStatus> result;
+  result.reserve(rows.size());
+  for (auto& row : rows) {
+    if (qualifier_) {
+      s = qualifier_->MakeQualified(row.path, row.path);
+      if (!s.ok()) return s;
+    }
+    result.push_back(Attributes(std::move(row.path), row.file));
+  }
+  out = std::move(result);
+  return {};
 }
 Status FileSystem::GetFileStatus(std::string_view path, FileStatus& out) const {
   // Capture the shared working directory once. Use that same absolute path
@@ -220,19 +242,19 @@ Status FileSystem::IsFileClosed(std::string_view path, bool& closed) const {
 Status FileSystem::Truncate(std::string_view path, uint64_t length) const { return client_.Shrink(path, length); }
 Status FileSystem::Open(std::string_view path, InputStream& stream) const { return Open(path, kMaxRangeBytes, stream); }
 Status FileSystem::Open(std::string_view path, uint32_t buffer_bytes, InputStream& stream) const {
-  if (!buffer_bytes) return {KYTESTORE_INVALID_ARGUMENT, {}};
-  auto s = stream.Bind(client_, path, Stream::Mode::Read);
-  if (s.ok()) stream.buffer_bytes_ = buffer_bytes;
-  return s;
+  return stream.stream_.Open(client_, path, buffer_bytes);
+}
+Status FileSystem::OpenWithHint(std::string_view path, uint32_t initial_bytes, InputStream& stream) const {
+  return stream.stream_.Open(client_, path, kMaxRangeBytes, initial_bytes);
 }
 Status FileSystem::Create(std::string_view path, OutputStream& stream) const { return Create(path, true, stream); }
 Status FileSystem::Create(std::string_view path, bool overwrite, OutputStream& stream) const {
-  return stream.Bind(client_, path, overwrite ? Stream::Mode::Replace : Stream::Mode::Create, true);
+  return stream.stream_.Create(client_, path, overwrite, true);
 }
 Status FileSystem::CreateNonRecursive(std::string_view path, bool overwrite, OutputStream& stream) const {
-  return stream.Bind(client_, path, overwrite ? Stream::Mode::Replace : Stream::Mode::Create);
+  return stream.stream_.Create(client_, path, overwrite, false);
 }
 Status FileSystem::Append(std::string_view path, OutputStream& stream) const {
-  return stream.Bind(client_, path, Stream::Mode::Append);
+  return stream.stream_.Append(client_, path);
 }
 }  // namespace neofs::sdk::hdfs

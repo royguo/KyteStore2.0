@@ -25,9 +25,9 @@ typedef struct {
 } neofs_hdfs_file_status_t;
 
 typedef struct {
-  uint64_t capacity;   // Total backing bytes or UINT64_MAX if unknown.
-  uint64_t used;       // Estimated physical bytes including replicas.
-  uint64_t remaining;  // Available backing bytes or UINT64_MAX if unknown.
+  uint64_t capacity;   // Soft logical capacity or UINT64_MAX if unbounded.
+  uint64_t used;       // Estimated linked inode lengths including holes.
+  uint64_t remaining;  // Logical headroom or UINT64_MAX if unbounded.
 } neofs_hdfs_fs_status_t;
 
 // Filesystem identity and paths. String sizes include the final NUL.
@@ -87,6 +87,9 @@ neofs_status_t neofs_hdfs_list_located_status(neofs_client_t* c, const char* pat
                                               void* context);
 neofs_status_t neofs_hdfs_glob_status(neofs_client_t* c, const char* pattern, neofs_hdfs_visitor_t visit,
                                       void* context);
+// Resolve path groups before publishing any rows. Preserve duplicates and caller order.
+neofs_status_t neofs_hdfs_get_file_statuses(neofs_client_t* c, const char* const* paths, size_t count,
+                                            neofs_hdfs_visitor_t visit, void* context);
 neofs_status_t neofs_hdfs_list_status(neofs_client_t* c, const char* path, neofs_hdfs_visitor_t visit, void* context);
 neofs_status_t neofs_hdfs_list_files(neofs_client_t* c, const char* path, uint8_t recursive, neofs_hdfs_visitor_t visit,
                                      void* context);
@@ -123,6 +126,8 @@ neofs_status_t neofs_hdfs_output_has_capability(neofs_hdfs_output_stream_t* stre
                                                 uint8_t* supported);
 neofs_status_t neofs_hdfs_open_with_buffer(neofs_client_t* c, const char* path, uint32_t buffer_bytes,
                                            neofs_hdfs_input_stream_t** out);
+neofs_status_t neofs_hdfs_open_with_hint(neofs_client_t* c, const char* path, uint32_t initial_bytes,
+                                         neofs_hdfs_input_stream_t** out);
 neofs_status_t neofs_hdfs_open(neofs_client_t* c, const char* path, neofs_hdfs_input_stream_t** out);
 neofs_status_t neofs_hdfs_read(neofs_hdfs_input_stream_t* stream, void* buffer, uint32_t length, size_t* size);
 neofs_status_t neofs_hdfs_pread(neofs_hdfs_input_stream_t* stream, uint64_t offset, void* buffer, uint32_t length,
@@ -159,10 +164,12 @@ neofs_status_t neofs_hdfs_create(neofs_client_t* c, const char* path, neofs_hdfs
 neofs_status_t neofs_hdfs_create_with_overwrite(neofs_client_t* c, const char* path, uint8_t overwrite,
                                                 neofs_hdfs_output_stream_t** out);
 neofs_status_t neofs_hdfs_append(neofs_client_t* c, const char* path, neofs_hdfs_output_stream_t** out);
+// Accepted bytes can remain in memory until a flush, sync or close.
+neofs_status_t neofs_hdfs_write_buffered(neofs_hdfs_output_stream_t* stream, neofs_bytes_t data);
 neofs_status_t neofs_hdfs_write(neofs_hdfs_output_stream_t* stream, neofs_bytes_t data);
 // On error only the returned prefix is confirmed. Never replay an uncertain fragment blindly.
 neofs_status_t neofs_hdfs_write_progress(neofs_hdfs_output_stream_t* stream, neofs_bytes_t data, size_t* confirmed);
-// Local ordering only. Use hflush or hsync for a remote lease check.
+// Drain pending bytes and metadata. Use hflush or hsync for a remote lease check.
 neofs_status_t neofs_hdfs_flush(neofs_hdfs_output_stream_t* stream);
 neofs_status_t neofs_hdfs_hflush(neofs_hdfs_output_stream_t* stream);
 neofs_status_t neofs_hdfs_hsync(neofs_hdfs_output_stream_t* stream);

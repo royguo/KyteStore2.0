@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <thread>
 
+#include "../../../common/metrics_listener.h"
 #include "format/bootstrap.h"
 #include "resources.h"
 #include "server/shard_manager.h"
@@ -58,6 +59,18 @@ static bool Parse(int argc, char** argv, Config& c, bool mkfs, format::Overrides
       if (mkfs || node.index || !Number(v, node.index.emplace())) return false;
     } else if (k == "--nm-count") {
       if (mkfs || node.nodes || !Number(v, node.nodes.emplace())) return false;
+    } else if (k == "--space-report-ms") {
+      if (mkfs || !Number(v, node.space_report_ms) || node.space_report_ms < 1000 || node.space_report_ms > 600000)
+        return false;
+    } else if (k == "--metrics-ip") {
+      in_addr ip{};
+      if (mkfs || inet_pton(AF_INET, v.data(), &ip) != 1 || !kytestore::plugin::ManagementAddress(ntohl(ip.s_addr)))
+        return false;
+      node.metrics_ip = ntohl(ip.s_addr);
+    } else if (k == "--metrics-port") {
+      if (mkfs || !Number(v, node.metrics_port)) return false;
+    } else if (k == "--trace-every") {
+      if (mkfs || !Number(v, node.trace_every)) return false;
     } else if (k == "--takeover") {
       if (mkfs || (v != "on" && v != "off")) return false;
       node.takeover = v == "on";
@@ -124,6 +137,8 @@ static bool Parse(int argc, char** argv, Config& c, bool mkfs, format::Overrides
     } else if (k == "--segments") {
       requested.segments = true;
       if (!Number(v, c.segments) || !c.segments || c.segments > kMaxSegments) return false;
+    } else if (k == "--capacity-bytes") {
+      if (!mkfs || !Number(v, c.capacity_bytes)) return false;
     } else if (k == "--segment-bytes") {
       requested.capacity = true;
       if (!Number(v, c.capacity)) return false;
@@ -191,14 +206,21 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   if (!s.ok()) return s;
   std::printf(
       "NeoFS superblock id=%lu/%lu version=%u namespace=%u shards=%u segments=%u segment_bytes=%lu "
-      "rpc_merge_filesize_upper_limit=%u\n",
+      "rpc_merge_filesize_upper_limit=%u capacity_bytes=%lu\n",
       fs_info.cluster_id, fs_info.filesystem_id, fs_info.version, fs_info.namespace_id, fs_info.shard_count,
-      fs_info.segments, fs_info.segment_bytes, fs_info.rpc_merge_filesize_upper_limit);
+      fs_info.segments, fs_info.segment_bytes, fs_info.rpc_merge_filesize_upper_limit, fs_info.capacity_bytes);
   if (mkfs) return {};
   if (auto status = node.Resolve(c.options.shard_count); !status.ok()) return status;
   c.shard = node.preferred.front();
   ShardManager manager(sdk, c, node);
   s = manager.Open(r.MakePeerOptions(c.options));
+  kytestore::plugin::MetricsListener listener;
+  if (s.ok() && node.metrics_port) {
+    s = listener.Start([&](std::string& text) { return manager.Metrics(fs_info, text); }, node.metrics_ip,
+                       node.metrics_port);
+    std::fprintf(stderr, "NeoFS metrics namespace=%u port=%u report_ms=%u status=%d\n", c.options.namespace_id,
+                 node.metrics_port, node.space_report_ms, s.code);
+  }
   while (s.ok() && !stopped) {
     std::chrono::milliseconds delay{};
     s = manager.Tick(delay);
@@ -219,10 +241,11 @@ int main(int argc, char** argv) {
                  "Usage: neofs_metaserver [mkfs] --coordinator=HOST:PORT --cpus=N --memory-mib=N [--namespace=1] "
                  "[--ip=127.0.0.1] "
                  "[--port=0] [--shards=1] [--shard=0[,ID...] | --nm-id=I --nm-count=N] [--takeover=on] "
+                 "[--space-report-ms=60000] [--metrics-ip=127.0.0.1] [--metrics-port=0] [--trace-every=0] "
                  "[--read-window=N] [--read-group-items=N] "
                  "[--deltas=on] [--segments=8] "
                  "[--commit-wait-us=250] [--commit-items=N] [--commit-bytes=N] [--pack-on-open=off] "
-                 "[--segment-bytes=4294967296] "
+                 "[--segment-bytes=4294967296] [--capacity-bytes=0 (mkfs)] "
                  "[--rpc-merge-filesize-upper-limit=262144] [--inlined-filesize-upper-limit=1024] "
                  "[--gc-ms=1000] [--verify-on-open=off] "
                  "[--cache-pages=N] [--peer-workers=N] [--read-parallelism=N] "
