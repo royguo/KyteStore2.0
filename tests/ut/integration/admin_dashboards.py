@@ -155,10 +155,11 @@ def verify_queries(promtool, work):
     series("up", target, "1+0x8")
     series("kytestore_neofs_sdk_extent_hits_total", sdk, "0+45x4")
     series("kytestore_neofs_sdk_extent_misses_total", sdk, "0+15x4")
-    series("kytestore_neofs_sdk_direct_write_bytes_total", sdk, "0+15360x8")
+    # 18,000 bytes per 15 s yields an exact 1,200 B/s after rate() extrapolation in both promtool 2 and 3.
+    series("kytestore_neofs_sdk_direct_write_bytes_total", sdk, "0+18000x8")
     label = '{instance="app",sdk_id="83"}'
     check("SDK extent cache hit rate", 0, [(label, 75)], nm="0")
-    check("SDK direct throughput", 1, [(label, 1024)], at="2m")
+    check("SDK direct throughput", 1, [(label, 1200)], at="2m")
     check("SDK direct throughput", 1, [], fs_namespace="100")
     spec = work / "dashboard-values.json"
     spec.write_text(json.dumps({"tests": [{"interval": "15s", "input_series": fixtures, "promql_expr_test": checks}]}))
