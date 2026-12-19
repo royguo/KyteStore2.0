@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "format/open.h"
+#include "format/reader_proof.h"
 #include "index/placement.h"
 #include "kytestore/cpp/peer.h"
 #include "model.h"
@@ -34,10 +35,9 @@ inline constexpr uint32_t kTimeoutMs = 15000;
 // Owner capability in the NeoFS topology scope. Old owners advertise zero.
 inline constexpr uint8_t kHandleRangesV1 = 1u << 0;
 inline constexpr uint8_t kLargeUpload = 1u << 1;
-inline constexpr uint8_t kReadExtentsV1 = 1u << 2;          // Owner may return immutable Data Blob ranges.
-inline constexpr uint8_t kReaderTokensV1 = 1u << 3;         // Pull-only grants and reusable extent runs.
-inline constexpr uint32_t kRenewReader = 1;                 // Opt in on a batch of open tokens.
-inline constexpr size_t kReaderProofBytes = 2 + 8 + 8 + 8;  // Shard, head identity, confirmed length.
+inline constexpr uint8_t kReadExtentsV1 = 1u << 2;    // Owner may return immutable Data Blob ranges.
+inline constexpr uint8_t kReaderTokensV1 = 1u << 3;   // Pull-only grants and reusable extent runs.
+inline constexpr uint8_t kReaderChangesV1 = 1u << 6;  // Accept a previous proof on the existing heartbeat.
 enum class Op : uint8_t {
   Lookup = 1,
   List,
@@ -100,6 +100,7 @@ inline bool Addressable(Op op) {
   return WriterLeaseOp(op) || op == Op::SetTimes || op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile ||
          op == Op::CloseFile || RangeIO(op) || op == Op::Lookup || op == Op::Read || op == Op::Write;
 }
+inline bool HandleWrite(Op op) { return op == Op::PWrite || op == Op::Append || op == Op::Write || op == Op::Truncate; }
 // The durable mode is reserved for exclusive, block-aligned positioned writes.
 inline constexpr uint32_t kDeferred = 1;
 inline bool Mutates(Op op) {
@@ -152,8 +153,10 @@ struct Request {
   bool locate = false;       // Return Data Blob locations for this read only. Never applies to an edit.
   uint64_t sender = 0;       // Authenticated Peer identity supplied by the listener, never serialized.
   bool reusable = false;     // Negotiate the run-aware reply with this owner, never a persisted flag.
+  uint64_t reader_base = 0;  // Last known reader offset on a mapped miss. Zero requests the fixed proof.
   std::string_view Bytes() const { return frame.data() ? frame : std::string_view(data); }
 };
+inline bool EditsOneFile(const Request& r) { return r.direct && r.token && HandleWrite(r.op); }
 inline bool CanLocate(Op op) { return op == Op::Read || op == Op::PRead || op == Op::ReadRanges; }
 
 // A fragment of one read. Only complete blocks can carry a contiguous run.
@@ -201,7 +204,7 @@ uint16_t Route(Inode parent, std::string_view name, uint16_t shards);
 // The local rename command cannot edit another journal. The SDK routes those moves to shard zero.
 Status ValidateMoveTarget(Inode destination, std::string_view target, uint16_t owner, uint16_t shards);
 Status Validate(const Request& req, uint16_t shard, uint16_t count);
-std::string EncodeRequest(const Request& req, bool locate = false, bool reusable = false);
+std::string EncodeRequest(const Request& req, bool locate = false, bool reusable = false, uint64_t base = 0);
 class Encoder;
 void BeginUpload(Encoder&, const Request& req, uint32_t count);
 void EndUpload(Encoder&);
@@ -215,11 +218,12 @@ bool DecodePeerRequest(std::string_view bytes, Request& req);
 // records and nested transaction commands keep their unaddressed encoding.
 void AddressRequest(uint16_t shard, std::string& frame);
 bool RequestShard(std::string_view frame, uint16_t count, uint16_t& shard);
-std::string EncodeForShard(uint16_t shard, const Request& r, bool locate = false, bool reusable = false);
+std::string EncodeForShard(uint16_t shard, const Request& r, bool locate = false, bool reusable = false,
+                           uint64_t base = 0);
 bool IsParticipantCommand(std::string_view bytes);
 std::string EncodeReply(const Reply& reply, kytestore_status_t status, bool reusable = false);
 Status DecodeReply(std::string_view bytes, Reply& reply, size_t max_items = kMaxBatch, bool ranges = false,
-                   bool allow_extents = false, bool reader_proof = false);
+                   bool allow_extents = false, uint32_t reader_proof = 0);
 inline bool ValidHandle(OpenToken handle, uint16_t shards) {
   return handle.token && Sequence(handle.inode) && !IsStriped(handle.inode) &&
          static_cast<uint16_t>(handle.inode) < shards;

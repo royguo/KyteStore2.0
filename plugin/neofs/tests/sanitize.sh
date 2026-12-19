@@ -27,7 +27,7 @@ if [[ $sanitizers == *address* ]]; then flags+=(-DFOLLY_LIBRARY_SANITIZE_ADDRESS
 objects=()
 sources=("${folly_sources[@]/#/third_party/folly/}" tests/raw_index.cc src/sdk/io/local_file.cc
          src/format/superblock.cc src/protocol.cc src/components/fanout.cc src/index/*.cc src/index/directory_transaction/*.cc src/gc/*.cc
-         src/storage/{cleaner,content,data,gather,journal,stripe}.cc)
+         src/storage/{cleaner,content,data,data_blob_manager,gather,journal,stripe}.cc)
 for source in "${sources[@]}"; do
     object="$build/${source//\//_}.o"
     extra=()
@@ -58,6 +58,13 @@ sdk_lib="$sdk/lib"
 if [[ -f "$sdk/libs/libkytestore_sdk.so" ]]; then sdk_lib="$sdk/libs"; fi
 "$compiler" "${flags[@]}" tests/ranges.cc src/sdk/rpc/read_rpc.cc "${objects[@]}" \
     -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkytestore_sdk -o "$build/ranges"
+# Keep the cache, reader and metadata implementation under the same container instrumentation.
+"$compiler" "${flags[@]}" tests/sdk/tokens.cc src/sdk/io/extent_cache.cc src/sdk/lease/token_renewal.cc \
+    "${objects[@]}" -o "$build/tokens"
+"$compiler" "${flags[@]}" tests/sdk/data_reader.cc src/sdk/io/data_reader.cc src/sdk/rpc/read_rpc.cc \
+    "${objects[@]}" -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkytestore_sdk -o "$build/data-reader"
+"$build/tokens"
+"$build/data-reader"
 for test in unit filesystem hardlink space layout storage model ingest stream_model extent_index extent_model; do
     "$compiler" "${flags[@]}" "tests/$test.cc" "${objects[@]}" -o "$build/$test"
 done

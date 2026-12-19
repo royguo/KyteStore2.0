@@ -108,10 +108,14 @@ def exercise(core, build, work, shards, installed, limited=False):
             finally:
                 connection.close()
 
-        def start(shard=0, restart=0):
+        def start(shard=0, restart=0, stable_head=False):
             log = work / f"neofs-{shard}-{restart}.log"
             args = [*base,
                     f"--shard={shard}", "--takeover=off", "--lease-ms=4000", "--verify-on-open=on"]
+            if stable_head:
+                # A cleaner rollover intentionally revokes the entire shard. Isolate
+                # file-level edits without disabling GC during the recovery tests.
+                args.append("--gc-ms=0")
             if shards == 2:
                 args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512", "--peer-workers=6",
                          "--read-parallelism=1", "--peer-max-outbound=39", "--peer-max-inbound=82",
@@ -203,11 +207,12 @@ def exercise(core, build, work, shards, installed, limited=False):
                 nm.kill()
                 nm.wait()
                 time.sleep(10)
-                start(0, restart=3)
+                nm = start(0, restart=3)
             else:
                 nm.send_signal(signal.SIGCONT)
             subprocess.run([*probe_cmd, "recover"], env=env, check=True, timeout=85)
             print(f"recovered unsynced SDK tail with NM restart={restart}", flush=True)
+            return nm
 
         def probe(mode):
             result = subprocess.run([build / "neofs_probe", cluster.address, str(shards), mode, *(["--limited"] if limited else [])],
@@ -325,7 +330,10 @@ def exercise(core, build, work, shards, installed, limited=False):
             if client.wait(timeout=40) != 0:
                 raise AssertionError("token verification failed after replacement")
             recover_tail(active, False)
-            recover_tail(active, True)
+            stop(recover_tail(active, True))
+            start(0, restart=4, stable_head=True)
+            subprocess.run([build / "neofs_token_cluster", cluster.address, work, "handles"],
+                           env=env, check=True, timeout=45)
             return
         probe("write")
         owner.kill()

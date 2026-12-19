@@ -17,7 +17,7 @@ Status Service::Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchang
   if (s.ok()) s = directory_->Open();
   if (s.ok() && !backend_.Live()) return Error(KYTESTORE_UNAVAILABLE);
   if (s.ok()) {
-    reader_revision_ = directory_->Prefix();
+    readers_.Reset(Proof(directory_->Prefix()));
     if (!shard_)
       for (size_t i = 0; i < kEditSlots; ++i) edits_[i].pending = directory_->PendingAtOpen(i);
   }
@@ -70,6 +70,25 @@ bool Service::UpdatesReadView(const Request& r) const {
   NamespaceEdit m;
   return !m.Decode(r.data, count_) || !m.directory;
 }
+// The FIFO has published the whole group. A head change or an operation whose full
+// effects are unknown must also revoke handles not named by any individual job.
+void Service::RecordChanges(std::span<Job*> jobs, ChangedInodes& published, const PublishedPrefix& previous) {
+  const auto next = Proof(directory_->Prefix());
+  if (!next.SameHead(Proof(previous))) return readers_.Reset(next);
+  if (next.end == previous.length) return;
+  bool changed = false;
+  for (auto* job : jobs) {
+    const auto& r = job->request;
+    if (!UpdatesReadView(r)) continue;
+    changed = true;
+    // PublishData runs alone. The filesystem collected the already validated
+    // transfer rows or aligned headers, never a list supplied by the caller.
+    if (r.op == Op::PublishData && jobs.size() == 1) break;
+    if (!EditsOneFile(r)) return readers_.Reset(next);
+    published.Add(r.parent);
+  }
+  if (changed) readers_.Commit(next, published.Files());
+}
 static bool Transient(kytestore_status_t code) {
   switch (code) {
     case KYTESTORE_CONFLICT:
@@ -117,7 +136,7 @@ bool Service::Recover(const Status& reason, PublishedPrefix expected) {
     auto s = fresh->Open(expected);
     if (s.ok() && Healthy()) {
       std::lock_guard lock(mutex_);
-      reader_revision_ = fresh->Prefix();
+      readers_.Reset(Proof(fresh->Prefix()));
       directory_ = std::move(fresh);
       std::fprintf(stderr, "NeoFS recovered shard=%u elapsed_ms=%lld\n", shard_,
                    static_cast<long long>(duration_cast<milliseconds>(steady_clock::now() - now).count()));
@@ -139,6 +158,7 @@ void Service::Run(Job** jobs, size_t n) noexcept {
   const char* stage = "apply";
   try {
     if (!Healthy()) failure = KYTESTORE_UNAVAILABLE;
+    ChangedInodes published;
     size_t individual_until = 0;
     for (size_t i = 0; i < n && !failure;) {
       std::span<Job*> remaining(jobs + i, n - i);
@@ -173,7 +193,7 @@ void Service::Run(Job** jobs, size_t n) noexcept {
       }
       auto& job = *jobs[i++];
       directory_->Attach(job.request);
-      auto s = directory_->Apply(job.request, job.reply);
+      auto s = directory_->Apply(job.request, job.reply, &published);
       job.code = s.code;
       if (s.ok() && job.request.op == Op::Transaction && job.request.limit == static_cast<uint32_t>(Phase::Prepare)) {
         NamespaceEdit m;
@@ -198,19 +218,8 @@ void Service::Run(Job** jobs, size_t n) noexcept {
       failure = s.code;
       if (failure)
         recovered = Recover(s, expected);
-      else {
-        // Recovery publishes a different head even on a same-process reopen.
-        // Idle maintenance and durable deadline extensions do not revoke readers.
-        auto prefix = directory_->Prefix();
-        if (prefix.head != expected.head || prefix.length != expected.length) {
-          for (size_t i = 0; i < n; ++i) {
-            const auto& r = jobs[i]->request;
-            if (!UpdatesReadView(r)) continue;
-            reader_revision_ = prefix;
-            break;
-          }
-        }
-      }
+      else
+        RecordChanges({jobs, n}, published, expected);
     }
     // A pure reader heartbeat is read-only. On a writer renewal, return
     // the identical proof on the commit acknowledgement, never before it.
@@ -219,18 +228,10 @@ void Service::Run(Job** jobs, size_t n) noexcept {
         auto& job = *jobs[i];
         if (job.code) continue;
         const auto& r = job.request;
-        const bool mapped = r.reusable && !job.reply.extents.empty();
-        const bool poll =
-            r.op == Op::SyncTokens || (r.op == Op::RenewFile && !r.batch.empty() && r.limit == kRenewReader);
-        if (!mapped && !poll) continue;
-        Encoder e;
-        e.U16(shard_);
-        e.U64(reader_revision_.head.high);
-        e.U64(reader_revision_.head.low);
-        e.U64(reader_revision_.length);
-        // A miss can observe a newer commit between two heartbeats. Only
-        // mappings carrying the same proof may share a cache generation.
-        (mapped ? job.reply.mapping_proof : job.reply.data) = std::move(e.bytes);
+        if (r.reusable && !job.reply.extents.empty())
+          job.reply.mapping_proof = readers_.Reply(r.reader_base);
+        else if (r.op == Op::SyncTokens || (r.op == Op::RenewFile && !r.batch.empty() && r.limit))
+          job.reply.data = readers_.Reply(r.limit == kRenewChanges ? r.Bytes() : std::string_view{});
       }
     }
     if (!Healthy()) {

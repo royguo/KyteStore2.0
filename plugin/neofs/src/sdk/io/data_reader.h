@@ -18,13 +18,15 @@ class DataReader {
   explicit DataReader(size_t handles) : limit_(handles) {}
   using Fetch = std::function<Status(kytestore::BlobId, std::span<kytestore::BlobReadRange>)>;
   using Learn = std::function<void(const Reply&)>;
+  // Invoked for one failed Blob on its IO worker. Different Blobs may fail concurrently.
+  using Reject = std::function<void(std::span<const ReadExtent>)>;
   using Replay = std::function<Status(Reply&)>;
   Status Read(const kytestore::Sdk&, const FilesystemInfo&, uint16_t shard, const Request&, Reply&, Dispatcher&,
-              const Replay&, const Learn& = {});
+              const Replay&, const Learn& = {}, const Reject& = {});
   // Expose the I/O boundary so that tests can move a live record or
   // reclaim its old Blob immediately after the owner has replied.
   Status Complete(const FilesystemInfo&, uint16_t shard, const Request&, Reply&, Dispatcher&, const Fetch&,
-                  const Replay&, const Learn& = {});
+                  const Replay&, const Learn& = {}, const Reject& = {});
   void Statistics(ClientStats&) const;
 
  private:

@@ -205,12 +205,12 @@ sequenceDiagram
     end
     S-->>A: Return data or error
     S->>N: Refresh active reader tokens and renew due opens
-    N-->>S: Current revision and renewal results
+    N-->>S: Revision, changed inodes when available, and renewal results
 ```
 
 The SDK caches Extent mappings, not file data. A hit skips the NM lookup for that range. It can still require a Blob read. A checksum or protocol error is returned to the caller. A retired source can report `NOT_FOUND` at open or `CHUNK_DELETED` after open. Both allow one replay at the owner.
 
-The SDK refreshes active shards about once a second and stops polling after ten idle seconds. A changed owner or revision, failed refresh or three seconds without confirmation invalidates the shard's mappings. A concurrent reader may see the previous version until refresh. Coordinate readers and writers at the application layer before publishing a training dataset. Set `cache_extents = false` for an owner lookup on each positioned read. This does not provide a snapshot across calls.
+The SDK refreshes active shards about once a second and stops polling after ten idle seconds. After a write through an open handle, the SDK drops cached mappings for all handles of that file, including hard links. Other SDKs can receive the changed inode list on their next refresh or mapping lookup and keep mappings for unrelated files. A change of owner or metadata head, an incomplete change history, a failed refresh or three seconds without confirmation invalidates the shard's mappings. A concurrent reader may see the previous version until refresh. Coordinate readers and writers at the application layer before publishing a training dataset. Set `cache_extents = false` for an owner lookup on each positioned read. This does not provide a snapshot across calls.
 
 The default mapping budget is one eighth of the effective SDK memory limit. To change it, set `extent_cache_capacity_bytes` before opening the client. Allow space for foreground buffers. The [resource limits](../../plugin/neofs/README.md#resource-limits) and [cache rules](../../plugin/neofs/README.md#reader-tokens-and-cached-extents) describe sizing and invalidation.
 

@@ -16,6 +16,7 @@ namespace neofs::sdk::internal {
 struct ExtentTicket {
   uint64_t generation = 0;  // Zero disallows admission of the returning map.
   bool hit = false;         // All requested bytes are mapped locally.
+  uint64_t base = 0;        // Confirmed prefix offset for a miss on a change-aware owner.
 };
 
 class ExtentCache {
@@ -26,10 +27,16 @@ class ExtentCache {
   explicit ExtentCache(uint64_t bytes) : files_(bytes) {}
   // The owner ID comes from the cached CO route. Only a successful NM
   // heartbeat may extend the local deadline, measured from the send time.
-  uint64_t Begin(uint16_t shard, uint64_t owner);
-  bool Confirm(uint16_t shard, uint64_t owner, uint64_t generation, std::string_view proof, Time sent,
-               Time now = Clock::now());
+  struct Poll {
+    uint64_t generation = 0;  // Proof revision when this request left the SDK.
+    uint64_t handles = 0;     // Full invalidation or an owner switch cancels the request.
+    uint64_t base = 0;        // Offset sent to a change-aware NM, zero for a legacy poll.
+  };
+  Poll Begin(uint16_t shard, uint64_t owner, std::string* previous = nullptr);
+  bool Confirm(uint16_t shard, uint64_t owner, Poll poll, std::string_view proof, Time sent, Time now = Clock::now());
   void Forget(uint16_t shard);
+  void Edited(uint16_t shard, std::span<const Inode> files);
+  void FailedRead(uint16_t shard, const Request&, std::span<const ReadExtent>);
   void ForgetAll();
   ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, const TokenRenewal&, Reply&,
                      Time now = Clock::now());
@@ -39,13 +46,16 @@ class ExtentCache {
  private:
   struct Grant {
     uint64_t owner = 0;       // CO-assigned NM peer ID.
-    uint64_t generation = 0;  // Unique across all shard grants on this mount.
+    uint64_t generation = 0;  // Reject heartbeats issued before an owner or proof transition.
+    uint64_t handles = 0;     // Stable tree prefix across complete sets of inode invalidations.
+    uint64_t edits = 0;       // Fence outstanding fills and all path keys after any local edit.
+    uint64_t observed = 0;    // Newer offset seen on a miss. Suspend reuse until a poll covers it.
     uint64_t cluster = 0;     // Common high half of validated Blob IDs, zero until first admission.
-    std::string proof;        // Shard, immutable metadata head and committed offset.
+    ReaderProof proof;        // Inline to avoid a separate string allocation per shard.
     Time until{};             // Monotonic deadline measured from request send time.
   };
   struct Identity {
-    uint64_t generation;  // Captures shard, owner and revision at lookup time.
+    uint64_t generation;  // Handle prefix or path revision, unique across shards on this mount.
     Inode parent;         // Directory for component reads, inode for open descriptions.
     uint64_t token;       // Zero for a component read.
     std::string name;     // Empty for an open descriptor.
@@ -107,6 +117,8 @@ class ExtentCache {
   static bool Identify(const Request&, uint16_t row, Identity&, uint64_t& offset, uint32_t& length);
   bool Lookup(const Request&, const Grant&, const TokenRenewal&, Reply&);
   void Revoke(Grant&);
+  bool Advance(Grant&, const ReaderProof&, std::string_view, uint64_t expected_base);
+  void EraseHandles(Grant&, std::span<const Inode>);
   Grant& Route(uint16_t shard, uint64_t owner);
   mutable std::mutex mutex_;                                // No RPC, IO or callbacks under this lock.
   std::map<uint16_t, Grant> grants_;                        // One volatile authorization per touched shard.

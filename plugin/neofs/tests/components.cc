@@ -516,6 +516,17 @@ static void MutableBudget() {
   } catch (const std::bad_alloc&) {
     VERIFY(!cache.Peek("d") && cache.Bytes() <= base);
   }
+  cache.Clear();
+  for (auto key : {"a", "b", "c", "d"}) VERIFY(cache.Put(key, "value"));
+  VERIFY(cache.Get("b") && cache.Get("d"));
+  cache.EraseRange("b", "b");
+  cache.EraseRange("d", "a");
+  VERIFY(cache.Bytes() == base * 4 && cache.ProtectedBytes() == base * 2);
+  cache.EraseRange("b", "d");
+  VERIFY(cache.Bytes() == base * 2 && cache.ProtectedBytes() == base);
+  VERIFY(cache.Peek("a") && !cache.Peek("b") && !cache.Peek("c") && cache.Peek("d"));
+  cache.EraseRange("a", "z");
+  VERIFY(!cache.Bytes() && !cache.ProtectedBytes());
 }
 
 static void Budget() {

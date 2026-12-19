@@ -70,7 +70,7 @@ Status FileSystem::InstallAligned(SegmentId id, uint64_t begin, std::span<const 
   return {};
 }
 
-Status FileSystem::PublishAligned(const Request& r) {
+Status FileSystem::PublishAligned(const Request& r, ChangedInodes* published) {
   AlignedBatch batch;
   if (!batch.Decode(r.Bytes(), config_.capacity, config_.shard)) return Error(KYTESTORE_INVALID_ARGUMENT);
   auto& writing = journal_.blobs.writing;
@@ -89,6 +89,7 @@ Status FileSystem::PublishAligned(const Request& r) {
   if (batch.published_end != batch.End()) return Error(KYTESTORE_OFFSET_MISMATCH);
   auto s = InstallAligned(batch.id, batch.begin, batch.blocks, false);
   if (s.ok()) {
+    if (published) published->Collect(batch.blocks);
     stream.receipt = r.Bytes();
     stream.resumable = stream.draining = false;
     stream.retry = 0;

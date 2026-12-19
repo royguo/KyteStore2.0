@@ -6,6 +6,7 @@
 
 #include "index/filesystem.h"
 #include "server/group.h"
+#include "server/reader_history.h"
 
 namespace neofs {
 class Service {
@@ -50,6 +51,8 @@ class Service {
   void Revoke(Inode id);
   Job* checking_ = nullptr;  // Single outstanding remote confirmation, protected by mutex_.
   bool UpdatesReadView(const Request&) const;
+  ReaderProof Proof(const PublishedPrefix& p) const { return {shard_, p.head.high, p.head.low, p.length}; }
+  void RecordChanges(std::span<Job*> jobs, ChangedInodes& published, const PublishedPrefix& previous);
   const uint16_t shard_;     // Local writer partition.
   const uint16_t count_;     // Fixed shard count for validation before contacting another owner.
   std::mutex confirmation_;  // At most one outgoing validation. Inbound peer workers must remain available.
@@ -58,7 +61,7 @@ class Service {
   const Config config_;      // Rebuild the entire directory with the original geometry and limits.
   std::deque<std::chrono::steady_clock::time_point> recoveries_;  // Recent attempts, accessed only by the leader.
   std::unique_ptr<FileSystem> directory_;  // FIFO-owned directory with separately synchronized confirmations.
-  PublishedPrefix reader_revision_{};      // Last change relevant to cached locations, FIFO leader only.
+  ReaderHistory readers_;                  // Committed changes only, owned by the shard FIFO.
   std::atomic<bool> ready_{false};         // Permanently false after losing ownership or failing recovery.
   std::mutex mutex_;                       // Guards the queue and confirmations, never held over storage I/O.
   bool gathering_ = false;                 // True only while the FIFO leader releases mutex_ for its bounded wait.

@@ -297,7 +297,7 @@ static void Merging() {
   auto fill = [&](uint64_t block, uint64_t physical, uint64_t blob = 100) {
     Request r{Op::PRead, kRoot, "sparse", block * kMaxFileBytes, {}, kMaxFileBytes};
     mapped.extents = {{0, kMaxFileBytes, 0, 1, blob, physical, kMaxFileBytes}};
-    cache.Learn(0, {cache.Begin(0, 1), false}, r, mapped, 1ull << 30);
+    cache.Learn(0, {cache.Begin(0, 1).generation, false}, r, mapped, 1ull << 30);
   };
   const uint64_t start = (INT64_MAX / kMaxFileBytes) - 5;
   Request read{Op::PRead, kRoot, "sparse", start * kMaxFileBytes, {}, 3 * kMaxFileBytes};
@@ -353,6 +353,149 @@ static void OpenPins() {
   pin.reset();
   CHECK(!issue().hit);
 }
+static std::string Delta(uint64_t base, uint64_t end, std::initializer_list<Inode> files) {
+  Encoder e;
+  e.bytes = Proof(0, end);
+  ReaderProof::AppendChanges(e, base, files);
+  return std::move(e.bytes);
+}
+static void SelectiveInvalidation() {
+  // Equal low bits, different files. Two independent opens of A may include a hard link.
+  constexpr Inode a = 1ULL << 16, b = 257ULL << 16;
+  TokenRenewal leases({});
+  auto reader = [&](Inode id, uint64_t token) {
+    Request r{Op::PRead, id, "_", 0, {}, 4096};
+    r.direct = true;
+    r.token = token;
+    return r;
+  };
+  const auto first = reader(a, 1), alias = reader(a, 2), hot = reader(b, 3);
+  auto p = leases.Track({a, 1}), q = leases.Track({a, 2}), t = leases.Track({b, 3});
+  const Request name{Op::PRead, kRoot, "file", 0, {}, 4096};
+  ExtentCache cache(4096);
+  Reply mapped;
+  auto probe = [&](const Request& r) {
+    Reply hit;
+    return cache.Probe(0, 7, r, leases, hit);
+  };
+  auto learn = [&](const Request& r, auto ticket, const std::string& proof, uint64_t blob) {
+    mapped.mapping_proof = proof;
+    mapped.extents = {{0, 4096, 0, 1, blob, kDataHeader, 4096}};
+    cache.Learn(0, ticket, r, mapped, 65536);
+  };
+  auto fill = [&](const Request& r, uint64_t end) {
+    auto ticket = probe(r);
+    CHECK(!ticket.hit && ticket.base == end);
+    learn(r, ticket, Proof(0, end), end);
+    CHECK(probe(r).hit);
+  };
+  auto bytes = [&] {
+    ClientStats stats;
+    cache.Statistics(stats);
+    return stats.extent_cache_bytes;
+  };
+  const auto sent = Clock::now();
+  CHECK(cache.Confirm(0, 7, cache.Begin(0, 7), Proof(0, 10), sent));
+  const auto old = probe(first);
+  fill(first, 10);
+  auto cost = bytes();
+  fill(alias, 10);
+  fill(hot, 10);
+  CHECK(cost && bytes() == cost * 3);
+  // A failed physical read evicts only that open token. A logical
+  // overwrite below must instead drop every token for the same inode.
+  Request batch{Op::ReadRanges};
+  batch.direct = batch.handle_ranges = true;
+  batch.batch = {{EncodeHandle({b, 3}), RangeSpec(0, 4096)}, {EncodeHandle({a, 2}), RangeSpec(0, 4096)}};
+  ReadExtent failed{1, 4096, 0, 1, 10, kDataHeader, 4096};
+  cache.FailedRead(0, batch, {&failed, 1});
+  CHECK(!probe(alias).hit && probe(hot).hit && probe(first).hit && bytes() == cost * 2);
+  learn(alias, probe(alias), Proof(0, 10), 999);
+  cache.FailedRead(0, batch, {&failed, 1});
+  CHECK(probe(alias).hit && probe(first).hit);
+  cache.FailedRead(0, first, {&failed, 1});
+  CHECK(!probe(first).hit && probe(alias).hit && probe(hot).hit);
+  fill(first, 10);
+  fill(name, 10);
+  const auto named = bytes() - cost * 3;
+  std::string previous;
+  const auto pending = cache.Begin(0, 7, &previous);
+  CHECK(previous == Proof(0, 10));
+  cache.Edited(0, {&a, 1});
+  learn(first, old, Proof(0, 10), 10);
+  CHECK(!probe(first).hit && !probe(alias).hit && !probe(name).hit && probe(hot).hit);
+  CHECK(bytes() == cost + named);
+  // A local write cannot acknowledge another client's earlier modification of B.
+  CHECK(cache.Confirm(0, 7, pending, Delta(10, 12, {b}), sent));
+  CHECK(!probe(hot).hit && !probe(first).hit);
+  fill(first, 12);
+  fill(alias, 12);
+  fill(hot, 12);
+  const auto before = cache.Begin(0, 7, &previous);
+  CHECK(cache.Confirm(0, 7, before, Delta(12, 13, {a}), sent));
+  CHECK(!probe(first).hit && !probe(alias).hit && probe(hot).hit);
+  CHECK(!cache.Confirm(0, 7, before, Proof(0, 11), sent));
+  // A local submission can precede its remote publication. A second
+  // invalidation must fence every fill that raced with that publication.
+  auto racing = probe(alias);
+  fill(first, 13);
+  cache.Edited(0, {&a, 1});
+  learn(alias, racing, Proof(0, 13), 13);
+  CHECK(!probe(alias).hit);
+  const auto older = cache.Begin(0, 7);
+  learn(first, probe(first), Delta(13, 14, {a}), 14);
+  CHECK(probe(first).hit && probe(hot).hit);
+  CHECK(!cache.Confirm(0, 7, older, Proof(0, 13), sent));
+  // Without a complete change set, a newer miss suspends reuse. Only a
+  // subsequent poll may restore B, and no older reply may advance the cursor.
+  learn(alias, probe(alias), Proof(0, 15), 15);
+  CHECK(!probe(hot).generation);
+  auto suspended = cache.Begin(0, 7, &previous);
+  CHECK(previous == Proof(0, 14));
+  CHECK(cache.Confirm(0, 7, suspended, Delta(14, 15, {a}), sent));
+  CHECK(!probe(first).hit && probe(hot).hit);
+  learn(first, probe(first), Delta(15, 16, {a}), 16);
+  Reply out;
+  CHECK(!cache.Probe(0, 7, hot, leases, out, sent + ExtentCache::kLifetime).hit);
+  CHECK(!probe(first).generation);
+  // A gap, duplicate inode or foreign shard cannot authorize a partial reuse.
+  for (const auto& malformed :
+       {Delta(8, 12, {a}), Delta(10, 12, {a, a}), Delta(10, 12, {a + 1}), Delta(10, 12, {}), Delta(10, 12, {kRoot})}) {
+    CHECK(cache.Confirm(0, 7, cache.Begin(0, 7), Proof(0, 10), sent));
+    fill(hot, 10);
+    CHECK(!cache.Confirm(0, 7, cache.Begin(0, 7, &previous), malformed, sent));
+    CHECK(!probe(hot).generation);
+  }
+  CHECK(cache.Confirm(0, 7, cache.Begin(0, 7), Proof(0, 20), sent));
+  fill(hot, 20);
+  auto full = cache.Begin(0, 7);
+  CHECK(cache.Confirm(0, 7, full, Proof(0, 21), sent));
+  CHECK(!probe(hot).hit);
+  fill(hot, 21);
+  // Every poll loses the race with a mapping miss for longer than the
+  // original lifetime. Only polls extend the deadline. Never reinstall A.
+  for (uint64_t i = 0; i < 6; ++i) {
+    const auto at = sent + (i + 1) * 1s;
+    const uint64_t base = 21 + i * 2;
+    auto poll = cache.Begin(0, 7, &previous);
+    CHECK(previous == Proof(0, base));
+    cache.Edited(0, {&a, 1});
+    learn(first, probe(first), Delta(base, base + 2, {a}), base + 2);
+    CHECK(cache.Confirm(0, 7, poll, Delta(base, base + 1, {a}), at, at));
+    CHECK(cache.Probe(0, 7, hot, leases, out, at + 500ms).hit);
+    CHECK(cache.Probe(0, 7, first, leases, out, at + 500ms).hit && out.extents[0].blob == base + 2);
+  }
+  auto overlap = cache.Begin(0, 7, &previous);
+  CHECK(previous == Proof(0, 33));
+  learn(alias, probe(alias), Delta(33, 34, {a}), 34);
+  CHECK(cache.Confirm(0, 7, overlap, Delta(33, 35, {a, b}), sent + 7s, sent + 7s));
+  CHECK(!probe(alias).hit && !probe(hot).hit);
+  auto prior = cache.Begin(0, 7, &previous);
+  cache.Begin(0, 8);
+  CHECK(!cache.Confirm(0, 7, prior, Delta(21, 22, {a}), sent));
+  CHECK(!cache.Probe(0, 8, hot, leases, out).generation);
+}
+
 static void RefreshOnDemand() {
   std::promise<void> first, retry;
   auto next = retry.get_future();
@@ -457,6 +600,7 @@ int main() {
   neofs::test::Merging();
   neofs::test::ManyLeaves();
   neofs::test::OpenPins();
+  neofs::test::SelectiveInvalidation();
   neofs::test::RefreshOnDemand();
   neofs::test::Polling();
   neofs::test::FailedGrant();

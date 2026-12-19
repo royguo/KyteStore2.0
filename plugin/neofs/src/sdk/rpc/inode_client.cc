@@ -74,7 +74,7 @@ class InodeClient::Impl : public ReadTransport {
     Reply out;
     const bool directory_only = r.op == Op::Rmdir || r.op == Op::FreezeDirectory;
     return Send(0, Op::Coordinate, false, EncodeForShard(0, {Op::Coordinate, kRoot, "", expected, EncodeRequest(r)}),
-                out, nullptr, nullptr, 0, directory_only);
+                out, nullptr, nullptr, {.directory_only = directory_only});
   }
   size_t RpcItems(Op op) const {
     if (op == Op::Lookup) return resources.client.max_lookups_per_rpc;
@@ -250,11 +250,15 @@ class InodeClient::Impl : public ReadTransport {
       const bool defer = req.op == Op::PWrite && (!req.WriteBatch() || grouped) && (req.token & kSingleWriterToken) &&
                          tokens->Live({req.parent, req.token});
       s = writer->Write(shard, req, result, {}, defer, more);
-      if (defer) tokens->Forget(shard);
+      // Fence replies issued before local acknowledgement. The publisher
+      // repeats the invalidation after the NM installs the whole batch.
+      if (defer) tokens->Edited(shard, req.op, {.files = {&req.parent, 1}}, s.ok());
     } else if (s.ok()) {
       const bool read = CanLocate(req.op);
+      ClientTokens::Edit edit{.flags = req.limit};
+      if (EditsOneFile(req)) edit.files = {&req.parent, 1};
       s = Send(shard, req.op, !req.batch.empty(), read ? std::string{} : EncodeForShard(shard, req), result,
-               read ? &req : nullptr, nullptr, req.limit);
+               read ? &req : nullptr, nullptr, edit);
     }
     if (s.ok() && WriterLeaseOp(req.op) && !ValidLeaseReply(shard, options.shard_count, req, result))
       return Error(Mutates(req.op) ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_PROTOCOL_ERROR);
@@ -276,16 +280,26 @@ class InodeClient::Impl : public ReadTransport {
     if ((batch && op == Op::Create) || op == Op::Ingest) ++create_rpcs;
     peer_rpcs.fetch_add(1, std::memory_order_relaxed);
   }
-  Status Owner(uint16_t shard, uint64_t& owner, const Request& req, bool& locate, bool& reusable, ReadRpc* read) const {
-    reusable = locate = false;
+  struct Mapping {
+    bool reusable = false;  // Owner supports repeat reads under a short-lived proof.
+    bool changes = false;   // A miss can also cover intervening publications.
+    std::string Encode(uint16_t shard, const Request& req, bool locate, ExtentTicket ticket) const {
+      return EncodeForShard(shard, req, locate, reusable, changes ? ticket.base : 0);
+    }
+  };
+  Status Owner(uint16_t shard, uint64_t& owner, const Request& req, bool& locate, Mapping& mapping,
+               ReadRpc* read) const {
+    mapping = {};
+    locate = false;
     if (!CanLocate(req.op)) return routes.Owner(shard, owner);
     kytestore::TopologyMember member{};
     auto s = routes.Member(shard, member);
     if (!s.ok()) return s;
     if (!member.sdk_id) return Error(KYTESTORE_NOT_FOUND);
     locate = member.capabilities & kReadExtentsV1;
-    reusable = locate && resources.client.extent_cache_capacity_bytes && (member.capabilities & kReaderTokensV1) &&
-               (req.op == Op::PRead || req.op == Op::ReadRanges);
+    mapping.reusable = locate && resources.client.extent_cache_capacity_bytes &&
+                       (member.capabilities & kReaderTokensV1) && (req.op == Op::PRead || req.op == Op::ReadRanges);
+    mapping.changes = mapping.reusable && (member.capabilities & kReaderChangesV1);
     if (req.handle_ranges) {
       if (read) return read->HandleOwner(member, owner);
       if (!(member.capabilities & kHandleRangesV1)) return Error(KYTESTORE_UNSUPPORTED);
@@ -300,12 +314,13 @@ class InodeClient::Impl : public ReadTransport {
     auto s = data.Read(
         *blob, filesystem, shard, req, result, batches,
         [&](Reply& fresh) {
-          tokens->Forget(shard);
           if (refresh) return Error(KYTESTORE_UNAVAILABLE);
-          return Send(shard, req.op, !req.batch.empty(), {}, fresh, &req, nullptr, 0, false, true);
+          return Send(shard, req.op, !req.batch.empty(), {}, fresh, &req, nullptr, {}, true);
         },
-        [&](const Reply& checked) { tokens->Learn(shard, ticket, req, checked, filesystem.segment_bytes); });
-    if (!s.ok()) tokens->Forget(shard);
+        [&](const Reply& checked) { tokens->Learn(shard, ticket, req, checked, filesystem.segment_bytes); },
+        [&](std::span<const ReadExtent> failed) { tokens->FailedRead(shard, req, failed); });
+    // An invalid frame can never identify the affected handles reliably.
+    if (s.code == KYTESTORE_PROTOCOL_ERROR) tokens->Forget(shard);
     return s;
   }
   Status Start(ReadRpc& rpc) const override {
@@ -319,22 +334,22 @@ class InodeClient::Impl : public ReadTransport {
       return Error(KYTESTORE_INVALID_ARGUMENT);
     if (auto s = Validate(req, rpc.shard, options.shard_count); !s.ok()) return s;
     uint64_t owner = 0;
-    bool reusable = false;
+    Mapping mapping;
     rpc.ticket = {};
-    auto s = Owner(rpc.shard, owner, req, rpc.locate, reusable, &rpc);
+    auto s = Owner(rpc.shard, owner, req, rpc.locate, mapping, &rpc);
     rpc.vacant = s.code == KYTESTORE_NOT_FOUND;
     if (!s.ok()) {
       tokens->Forget(rpc.shard);
       return s;
     }
-    if (reusable) {
+    if (mapping.reusable) {
       rpc.ticket = tokens->Probe(rpc.shard, owner, req, rpc.mapped);
       if (rpc.ticket.hit) {
         rpc.Done({}, {});
         return {};
       }
     }
-    rpc.wire = EncodeForShard(rpc.shard, req, rpc.locate, reusable);
+    rpc.wire = mapping.Encode(rpc.shard, req, rpc.locate, rpc.ticket);
     Count(req.op, !req.batch.empty());
     auto status = peer.CallAsync(owner, rpc.wire, rpc);
     if (status.ok()) asynchronous.fetch_add(1, std::memory_order_relaxed);
@@ -358,13 +373,14 @@ class InodeClient::Impl : public ReadTransport {
     return s.ok() && !req.direct ? Resolve(rpc.shard, req, result) : s;
   }
   Status Send(uint16_t shard, Op op, bool batch, const std::string& wire, Reply& result, const Request* read = nullptr,
-              ReadRpc* retry = nullptr, uint32_t flags = 0, bool directory_only = false, bool refresh = false) const {
+              ReadRpc* retry = nullptr, ClientTokens::Edit edit = {}, bool refresh = false) const {
     kytestore::PeerResponse response;
-    bool locate = false, reusable = false;
+    bool locate = false;
+    Mapping mapping;
     ExtentTicket ticket;
     auto s = internal::Dispatch(
         [&](uint64_t& owner) {
-          if (read) return Owner(shard, owner, *read, locate, reusable, retry);
+          if (read) return Owner(shard, owner, *read, locate, mapping, retry);
           if (op != Op::Ingest || wire.size() <= kLegacyUploadBytes) return routes.Owner(shard, owner);
           kytestore::TopologyMember member{};
           auto status = routes.Member(shard, member);
@@ -372,17 +388,19 @@ class InodeClient::Impl : public ReadTransport {
         },
         [&](uint64_t owner) {
           if (read) {
-            ticket = reusable && !refresh ? tokens->Probe(shard, owner, *read, result) : ExtentTicket{};
+            ticket = mapping.reusable && !refresh ? tokens->Probe(shard, owner, *read, result) : ExtentTicket{};
             if (ticket.hit) return Status{};
           }
           Count(op, batch);
-          if (read) return peer.Call(owner, EncodeForShard(shard, *read, locate, reusable), response);
+          if (read) return peer.Call(owner, mapping.Encode(shard, *read, locate, ticket), response);
           return peer.Call(owner, wire, response);
         },
         [](auto delay) { std::this_thread::sleep_for(delay); }, retry != nullptr);
-    if (!directory_only) tokens->Edited(shard, op, flags);
     if (!s.ok()) {
-      if (read) tokens->Forget(shard);
+      if (read)
+        tokens->Forget(shard);
+      else
+        tokens->Edited(shard, op, edit, false);
       return s;
     }
     if (!ticket.hit)
@@ -391,6 +409,7 @@ class InodeClient::Impl : public ReadTransport {
                       : batch               ? BatchLimit(op)
                                             : 0,
                       op == Op::ReadRanges, locate);
+    if (!read) tokens->Edited(shard, op, edit, s.ok());
     response = {};
     if (s.ok() && read) return ReadData(shard, *read, result, ticket, refresh);
     if (s.code == KYTESTORE_PROTOCOL_ERROR && Mutates(op)) return Error(KYTESTORE_OUTCOME_UNKNOWN);
@@ -640,11 +659,12 @@ Status InodeClient::Open(const Options& o) {
                                                       return Status{};
                                                     });
                                                   });
-    next->writer =
-        std::make_unique<DataWriter>(*impl->blob, impl->filesystem, impl->routes, impl->tokens->Opens(), r,
-                                     [impl](uint16_t shard, const Request& req, Reply& reply) {
-                                       return impl->Send(shard, req.op, false, EncodeForShard(shard, req), reply);
-                                     });
+    next->writer = std::make_unique<DataWriter>(
+        *impl->blob, impl->filesystem, impl->routes, impl->tokens->Opens(), r,
+        [impl](uint16_t shard, const Request& req, Reply& reply, std::span<const Inode> files) {
+          return impl->Send(shard, req.op, false, EncodeForShard(shard, req), reply, nullptr, nullptr,
+                            {.files = files});
+        });
     if (o.auto_renew_files || r.client.extent_cache_capacity_bytes) s = next->tokens->Start();
   }
   if (s.ok()) impl_ = std::move(next);

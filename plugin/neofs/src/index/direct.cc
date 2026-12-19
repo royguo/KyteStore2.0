@@ -58,7 +58,7 @@ Status Files::Install(Inode id, File& file, std::span<const DataLog::Pending> wr
   return Store(id, file);
 }
 
-Status FileSystem::DataRequest(const Request& r, Reply& out) {
+Status FileSystem::DataRequest(const Request& r, Reply& out, ChangedInodes* published) {
   using namespace direct;
   const auto now = Now();
   auto& grants = journal_.blobs.writing;
@@ -128,7 +128,7 @@ Status FileSystem::DataRequest(const Request& r, Reply& out) {
     if (journal_.blobs.Release(id, r.sender)) data_.ReconsiderGarbage();
     return {};
   }
-  if (r.limit == kDeferred) return PublishAligned(r);
+  if (r.limit == kDeferred) return PublishAligned(r, published);
   Transfer transfer;
   const bool inspect = r.op == Op::InspectData;
   if (!transfer.Decode(r.data) || inspect != transfer.parts.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -301,6 +301,7 @@ Status FileSystem::DataRequest(const Request& r, Reply& out) {
   }
   auto s = tables.Stage(config_.capacity);
   if (!s.ok()) return s;
+  if (published && transfer.EditsHandles()) published->Collect(transfer.rows);
   grants.at(transfer.parts.front().id).next = next;
   for (auto& p : transfer.parts) {
     auto& grant = grants.at(p.id);

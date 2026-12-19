@@ -29,11 +29,48 @@ bool ExtentCache::File::Add(Run run, const Entry* entry) {
   return runs.Add(run);
 }
 void ExtentCache::Revoke(Grant& grant) {
-  if (!grant.proof.empty()) ++invalidations_;
-  grant.proof.clear();
+  if (grant.proof.end) ++invalidations_;
+  grant.proof = {};
   grant.until = {};
-  grant.cluster = 0;
-  grant.generation = ++sequence_;
+  grant.cluster = grant.observed = 0;
+  grant.handles = grant.edits = grant.generation = ++sequence_;
+}
+void ExtentCache::EraseHandles(Grant& g, std::span<const Inode> files) {
+  // Tokens for a file form one interval, including aliases opened by another name.
+  // Keep the same prefix for unrelated handles. A component has no stable file
+  // identity, so it follows the local edit sequence along with outstanding fills.
+  for (auto id : files) files_.EraseRange({g.handles, id, 1, {}}, {g.handles, id + 1, 0, {}});
+  g.edits = ++sequence_;
+}
+// No logical edit occurred. Drop just the tokens that referenced the failed
+// Blob, even when a single RPC read ranges from several different handles.
+// A delayed failure must not remove an already relocated mapping.
+void ExtentCache::FailedRead(uint16_t shard, const Request& r, std::span<const ReadExtent> failed) {
+  std::lock_guard lock(mutex_);
+  auto it = grants_.find(shard);
+  if (it == grants_.end() || !it->second.proof.end) return;
+  auto& g = it->second;
+  for (const auto& part : failed) {
+    Identity key{g.handles, 0, 0, {}};
+    uint64_t offset;
+    uint32_t length;
+    if (!Identify(r, part.row, key, offset, length) || !key.token || part.cluster != g.cluster) continue;
+    auto* file = files_.Peek(key);
+    if (!file) continue;
+    auto* run = file->runs.Find((offset + part.target) / kMaxFileBytes);
+    if (run && run->Blob() == part.blob) files_.Erase(key);
+  }
+  // Reject fills in flight and name-based entries without an open token.
+  g.edits = ++sequence_;
+}
+void ExtentCache::Edited(uint16_t shard, std::span<const Inode> files) {
+  std::lock_guard lock(mutex_);
+  auto it = grants_.find(shard);
+  if (it == grants_.end()) return;
+  if (files.empty()) return Revoke(it->second);
+  // Do not advance the renewal proof on a local acknowledgement. An earlier
+  // remote write may be waiting for the same heartbeat.
+  EraseHandles(it->second, files);
 }
 ExtentCache::Grant& ExtentCache::Route(uint16_t shard, uint64_t owner) {
   auto& g = grants_[shard];
@@ -43,23 +80,64 @@ ExtentCache::Grant& ExtentCache::Route(uint16_t shard, uint64_t owner) {
   }
   return g;
 }
-uint64_t ExtentCache::Begin(uint16_t shard, uint64_t owner) {
+ExtentCache::Poll ExtentCache::Begin(uint16_t shard, uint64_t owner, std::string* previous) {
   std::lock_guard lock(mutex_);
-  return Route(shard, owner).generation;
+  auto& g = Route(shard, owner);
+  if (previous) {
+    Encoder e;
+    if (g.proof.end) g.proof.Encode(e);
+    *previous = std::move(e.bytes);
+  }
+  return {g.generation, g.handles, previous ? g.proof.end : 0};
 }
-bool ExtentCache::Confirm(uint16_t shard, uint64_t owner, uint64_t generation, std::string_view proof, Time sent,
-                          Time now) {
+// Both a heartbeat and a miss can carry a complete delta. Applying it may move
+// the cursor forward but only Confirm can extend the original time bound.
+bool ExtentCache::Advance(Grant& g, const ReaderProof& next, std::string_view bytes, uint64_t expected_base) {
+  ChangedInodes changes;
+  uint64_t base;
+  if (!next.SameHead(g.proof) || !next.Changes(bytes.substr(kReaderProofBytes), base, changes) ||
+      base != expected_base || base > g.proof.end)
+    return false;
+  EraseHandles(g, changes.Files());
+  g.generation = g.edits;
+  g.observed = 0;
+  g.proof = next;
+  return true;
+}
+bool ExtentCache::Confirm(uint16_t shard, uint64_t owner, Poll poll, std::string_view bytes, Time sent, Time now) {
   std::lock_guard lock(mutex_);
   auto& g = grants_[shard];
-  if (generation != g.generation || owner != g.owner) return false;
-  Decoder d(proof);
-  if (!owner || d.U16() != shard || !d.U64() || !d.U64() || !d.U64() || !d.Done() || now >= sent + kLifetime) {
+  if (poll.handles != g.handles || owner != g.owner) return false;
+  const bool advanced = poll.generation != g.generation;
+  if (advanced && (!poll.base || g.observed || g.until <= now)) return false;
+  ReaderProof next;
+  if (!owner || !next.Decode(bytes.substr(0, kReaderProofBytes)) || next.shard != shard || now >= sent + kLifetime) {
     Revoke(g);
     return false;
   }
-  if (g.proof != proof || g.until <= now) Revoke(g);
-  g.proof = proof;
-  g.until = sent + kLifetime;
+  // A busy stream of misses may advance the same head ahead of every
+  // heartbeat. An already covered poll renews time only, never an older
+  // mapping. A newer reply covers the whole interval from the sent base.
+  if (advanced && next.SameHead(g.proof) && next.end <= g.proof.end) {
+    if (next.end < poll.base || !ReaderProof::Valid(bytes, true)) return false;
+    g.until = std::max(g.until, sent + kLifetime);
+    return true;
+  }
+  if (next.SameHead(g.proof) && next.end < std::max(g.observed, g.proof.end)) {
+    Revoke(g);
+    return false;
+  }
+  if (bytes.size() > kReaderProofBytes) {
+    if (!Advance(g, next, bytes, poll.base)) {
+      Revoke(g);
+      return false;
+    }
+    if (g.until <= now) Revoke(g);
+  } else if (g.proof != next || g.until <= now) {
+    Revoke(g);
+  }
+  g.proof = next;
+  g.until = std::max(g.until, sent + kLifetime);
   return true;
 }
 void ExtentCache::Forget(uint16_t shard) {
@@ -98,10 +176,11 @@ bool ExtentCache::Identify(const Request& r, uint16_t row, Identity& key, uint64
 bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewal& leases, Reply& out) {
   const size_t count = std::max<size_t>(1, r.batch.size());
   for (uint16_t i = 0; i < count; ++i) {
-    Identity key{grant.generation, 0, 0, {}};
+    Identity key{grant.edits, 0, 0, {}};
     uint64_t offset;
     uint32_t length;
     if (!Identify(r, i, key, offset, length)) return false;
+    if (key.token) key.generation = grant.handles;
     auto* file = files_.GetIf(key, [&](const File& f) {
       if (!r.batch.empty() && !f.attributes) return false;
       const Run* run = f.runs.Find(offset / kMaxFileBytes);
@@ -139,28 +218,35 @@ ExtentTicket ExtentCache::Probe(uint16_t shard, uint64_t owner, const Request& r
   std::lock_guard lock(mutex_);
   auto& g = Route(shard, owner);
   auto count = std::max<size_t>(1, r.batch.size());
-  if (g.until <= now && !g.proof.empty()) Revoke(g);
-  if (!g.proof.empty()) {
+  if (g.until <= now && g.proof.end) Revoke(g);
+  if (g.proof.end && !g.observed) {
     Reply mapped;
     if (Lookup(r, g, leases, mapped)) {
       hits_ += count;
       out = std::move(mapped);
-      return {g.generation, true};
+      return {g.edits, true};
     }
   }
   misses_ += count;
-  return {g.proof.empty() ? 0 : g.generation, false};
+  return {g.proof.end && !g.observed ? g.edits : 0, false, g.observed ? 0 : g.proof.end};
 }
 void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply,
                         uint64_t segment_bytes) {
   if (ticket.hit || !ticket.generation) return;
   std::lock_guard lock(mutex_);
   auto& g = grants_.at(shard);
-  if (ticket.generation != g.generation || g.until <= Clock::now()) return;
-  // Never splice a miss from a new revision into an older cached map.
-  // The read may finish, but only a heartbeat can authorize reuse.
-  if (reply.mapping_proof != g.proof) {
-    Revoke(g);
+  if (ticket.generation != g.edits || g.observed || g.until <= Clock::now()) return;
+  ReaderProof mapped;
+  const std::string_view proof = reply.mapping_proof;
+  if (!mapped.Decode(proof.substr(0, kReaderProofBytes)) || !mapped.SameHead(g.proof) || mapped.end < g.proof.end)
+    return Revoke(g);
+  if (proof.size() > kReaderProofBytes) {
+    if (!Advance(g, mapped, proof, ticket.base)) return Revoke(g);
+  } else if (mapped.end > g.proof.end) {
+    // This reply cannot describe intervening edits. Keep the old proof as
+    // the delta base, but fence both cached reads and already issued polls.
+    g.observed = mapped.end;
+    g.generation = g.edits = ++sequence_;
     return;
   }
   // DataReader has validated the requested slices. Independently bound
@@ -170,10 +256,11 @@ void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, c
   uint16_t previous_row = 0;
   for (const auto& x : reply.extents) {
     if (x.length != kMaxFileBytes || !x.cluster || !x.blob) continue;
-    Identity key{ticket.generation, 0, 0, {}};
+    Identity key{g.edits, 0, 0, {}};
     uint64_t offset;
     uint32_t length;
     if (!Identify(r, x.row, key, offset, length) || x.target > length || x.length > length - x.target) continue;
+    if (key.token) key.generation = g.handles;
     const auto position = offset + x.target;
     if (position % kMaxFileBytes || position / kMaxFileBytes < x.before ||
         x.offset < kDataHeader + x.before * kStride || x.offset > segment_bytes ||

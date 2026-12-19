@@ -121,9 +121,13 @@ class SegmentedCache {
   void Erase(const Key& key) {
     auto p = entries_.find(key);
     if (p == entries_.end()) return;
-    Release(p->second);
-    QueueFor(p->second).erase(p->second.position);
-    entries_.erase(p);
+    Remove(p);
+  }
+  // Erase an ordered half-open interval without scanning or promoting unrelated entries.
+  void EraseRange(const Key& first, const Key& limit) {
+    if (!(first < limit)) return;
+    auto p = entries_.lower_bound(first);
+    while (p != entries_.end() && p->first < limit) p = Remove(p);
   }
   // Reuse a full LRU slot only for an equal-size overwrite. The updater must
   // leave capacity unchanged. Never publish the old identity with new bytes.
@@ -192,6 +196,11 @@ class SegmentedCache {
   using Table = std::pmr::map<Key, Entry>;
   Queue& QueueFor(const Entry& entry) { return entry.hot ? protected_ : probation_; }
   const Key& Victim() const { return *(probation_.empty() ? protected_.back() : probation_.back()); }
+  typename Table::iterator Remove(typename Table::iterator p) {
+    Release(p->second);
+    QueueFor(p->second).erase(p->second.position);
+    return entries_.erase(p);
+  }
   void Release(const Entry& entry) {
     bytes_ -= entry.charge;
     if (entry.hot) protected_bytes_ -= entry.charge;

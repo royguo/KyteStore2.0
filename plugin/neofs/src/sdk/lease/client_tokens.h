@@ -25,10 +25,18 @@ class ClientTokens {
   void Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply, uint64_t segment_bytes) {
     cache_.Learn(shard, ticket, r, reply, segment_bytes);
   }
+  void FailedRead(uint16_t shard, const Request& r, std::span<const ReadExtent> failed) {
+    if (enabled_) cache_.FailedRead(shard, r, failed);
+  }
   void Forget(uint16_t shard) {
     if (enabled_) cache_.Forget(shard);
   }
-  void Edited(uint16_t shard, Op op, uint32_t flags);
+  struct Edit {
+    uint32_t flags = 0;              // Open flags distinguish a new pin from a replacement.
+    bool directory_only = false;     // Coordinator edit known not to affect regular files.
+    std::span<const Inode> files{};  // Complete affected set, borrowed until Send returns.
+  };
+  void Edited(uint16_t shard, Op op, Edit edit, bool confirmed);
   void Statistics(ClientStats& out) const;
 
  private:
