@@ -270,13 +270,14 @@ class BlobIo::MultiReadPass {
     return vectors;
   }
 
-  void Complete(Rpc& rpc, kytestore_blob_status_t status, bool expired) {
+  void Complete(Rpc& rpc, kytestore_blob_status_t status, bool expired,
+                BlobMetrics::Route route = BlobMetrics::Direct) {
     rpc.result = status;
     if (!status.code && expired) rpc.result = {KYTESTORE_DEADLINE_EXCEEDED, 0};
     if (!rpc.result.code) {
       const auto parts = parts_.subspan(rpc.first, rpc.count);
       if (rpc.overlaps) ScatterVerified(parts);
-      io_.runtime_->metrics.Served(BlobMetrics::Direct);
+      io_.runtime_->metrics.Served(route);
       for (auto& p : parts) p.verified = true;
     }
     rpc.finished = true;
@@ -327,10 +328,10 @@ class BlobIo::MultiReadPass {
       frame.Add(rpc, EligibleSlots(rpc));
       if (!(frame.candidates & ReadSources::Bit(primary))) return false;
     }
-    return SendSparse(frame, primary);
+    return SendSparse(frame, primary, BlobMetrics::Direct);
   }
 
-  bool SendSparse(const SparseFrame& frame, size_t slot) {
+  bool SendSparse(const SparseFrame& frame, size_t slot, BlobMetrics::Route route) {
     std::array<kytestore_chunk_read_range_t, wire::MultiReadFrame::kMaxRanges> ranges;
     std::array<iovec, wire::MultiReadFrame::kMaxRanges> buffers;
     const auto& first = parts_[frame.runs.front()->first];
@@ -344,7 +345,11 @@ class BlobIo::MultiReadPass {
       used += n;
     }
     const auto deadline = BlobDeadline::Current();
-    BlobDeadline direct(deadline.Capped(deadline.Remaining() / 2));
+    // The initial frame still needs time for range-specific recovery. On a batch retry use the
+    // same budget as a scalar replica read, including the final attempt on the last common disk.
+    const bool alternatives = route == BlobMetrics::Direct || (candidates & ~ReadSources::Bit(slot));
+    BlobDeadline direct(
+        deadline.Capped(BlobReadPlanner::SourceBudget(deadline.Remaining(), alternatives, attempt_.refreshed)));
     Status status;
     bool skipped = false;
     for (;;) {
@@ -369,7 +374,7 @@ class BlobIo::MultiReadPass {
       if (slot != parts_[rpc.first].slot)
         for (auto& part : parts_.subspan(rpc.first, rpc.count)) part.slot = slot;
       rpc.tried = true;
-      Complete(rpc, {status.ok() ? ranges[i].status : status.code, status.cause_code}, expired);
+      Complete(rpc, {status.ok() ? ranges[i].status : status.code, status.cause_code}, expired, route);
       rpc.stalled = type_ == ReplicaType::Replica && ReadSources::Stalled(rpc.result.code) &&
                     rpc.result.cause_code != KYTESTORE_BUSY && !expired;
     }
@@ -385,7 +390,8 @@ class BlobIo::MultiReadPass {
     while (!deadline.Expired() && std::count_if(runs.begin(), runs.end(), [](const Rpc& r) { return r.stalled; }) > 1) {
       SparseFrame frame;
       auto flush = [&] {
-        if (frame.count > 1 && !deadline.Expired()) SendSparse(frame, io_.disks_.Prefer(group.slice, frame.candidates));
+        if (frame.count > 1 && !deadline.Expired())
+          SendSparse(frame, io_.disks_.Prefer(group.slice, frame.candidates), BlobMetrics::Alternate);
         frame.count = 0;
         frame.candidates = UINT64_MAX;
       };

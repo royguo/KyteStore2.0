@@ -301,6 +301,12 @@ static void SparseReplicaFailover() {
     const unsigned frames = twice ? 3 : 2;
     assert(peers.DiskReads() == frames && peers.SparseReads() == frames);
     assert(peers.SparseRanges() == 64 * frames && peers.ReadSlots() == (twice ? 7 : 3));
+    std::string metrics;
+    assert(sdk.GetMetricsText(metrics).ok());
+    assert(metrics.find(R"(kytestore_sdk_blob_read_extents_total{route="alternate"} 64)"
+                        "\n") != std::string::npos);
+    assert(metrics.find(R"(kytestore_sdk_blob_read_extents_total{route="direct"} 0)"
+                        "\n") != std::string::npos);
     assert(peers.ReadMapRequests() == maps);
     for (size_t i = 0; i < ranges.size(); ++i)
       assert(!ranges[i].status.code && ranges[i].bytes_read == 1 && bytes[i] == data[ranges[i].offset]);
