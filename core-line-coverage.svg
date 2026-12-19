@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="169" height="20" role="img" aria-labelledby="title desc">
-  <title id="title">Core line coverage: 90.73%</title>
-  <desc id="desc">Core C/C++ basic and mock unit tests at commit 43d1b0580adc9bd5d3836ed286db35718755cf6f</desc>
+  <title id="title">Core line coverage: 90.74%</title>
+  <desc id="desc">Core C/C++ basic and mock unit tests at commit f8e7f5279ddca3999186cd4a71209ff3ff8e5d6a</desc>
   <rect width="169" height="20" rx="3" fill="#0969da"/>
   <path d="M3 0h110v20H3a3 3 0 0 1-3-3V3a3 3 0 0 1 3-3Z" fill="#424a53"/>
   <g fill="#fff" text-anchor="middle" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">
     <text x="56" y="14">core line coverage</text>
-    <text x="141" y="14">90.73%</text>
+    <text x="141" y="14">90.74%</text>
   </g>
 </svg>
