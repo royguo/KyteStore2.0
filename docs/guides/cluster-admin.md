@@ -35,6 +35,8 @@ Start on **Cluster**. The header covers the whole cluster, even when a directory
 
 The default sampling interval is 30 seconds. AdminServer samples the control services first and rotates through the disks within its collection budget. Reading the overview or paging through a directory reuses those measurements. A separate task checks Coordinator before the shortest live lease expires, even during a long sampling round. A short lease does not cause extra process probes or PostgreSQL writes.
 
+On **Cluster**, expand **AdminServer configuration** to see the console settings. In a process, open **Configuration** to [compare requested values, defaults and applied limits](configuration.md).
+
 **Queues** refreshes automatically. Configuration, raw OpenMetrics and logs show when AdminServer received the snapshot and which process instance produced it. Press **R** for a new snapshot. Every ten seconds, a visible page checks the selected process against the cached directory. If its lease or identity becomes invalid, the page clears the previous data and log cursor. A replacement process starts with a fresh snapshot. Refresh the tail after log rotation.
 
 | Observation | Interpretation |

@@ -61,7 +61,8 @@ uint64_t neofs_summary_replicated_bytes(neofs_content_summary_t summary);
 neofs_status_t neofs_get_content_summary(neofs_client_t* c, const char* path, neofs_content_summary_t* out);
 
 // Client and metadata-owner diagnostics.
-// Local OpenMetrics text, including the trailing NUL in the required buffer size.
+// Local UTF-8 JSON settings and OpenMetrics counters. Both sizes include the trailing NUL.
+neofs_status_t neofs_get_config_json(neofs_client_t* c, char* buffer, size_t capacity, size_t* required);
 neofs_status_t neofs_get_metrics_text(neofs_client_t* c, char* buffer, size_t capacity, size_t* required);
 neofs_status_t neofs_get_stats(neofs_client_t* c, uint16_t shard, neofs_stats_t* out);
 neofs_status_t neofs_get_client_stats(neofs_client_t* c, neofs_client_stats_t* out);

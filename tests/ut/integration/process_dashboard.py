@@ -74,6 +74,17 @@ class Process:
 def main(coordinator, ms, cs, console):
     with tempfile.TemporaryDirectory(dir=os.environ.get("KYTE_TEST_DATA")) as tmp, ExitStack() as stack:
         path = Path(tmp)
+        # The offline probes must work before schema creation. Credentials must never appear in any output.
+        marker = "private-credential-probe"
+        for binary, option in [(coordinator, "--cluster-id=7411"), (ms, "--coordinator-endpoints=127.0.0.1:1")]:
+            for action in ("--generate-config", "--help", "--check-config", "--dump-config", "--dump-config=json"):
+                probe = subprocess.run([binary, option, action], capture_output=True, text=True, timeout=10,
+                                       env=dict(os.environ, KYTE_PG_PASSWORD=marker))
+                assert probe.returncode == 0 and marker not in probe.stdout + probe.stderr, action
+                if action == "--dump-config=json":
+                    values = {r["name"]: r for r in json.loads(probe.stdout)["settings"]}
+                    assert values["metastore-password"]["sensitive"]
+                    assert values["metastore-password"]["source"] == "environment"
         history = path / "operator.log"
         history.write_text("".join(f"line {i}\n" for i in range(250)))
         coordinator_process = Process(stack, path / "coordinator.log", coordinator,
@@ -81,7 +92,7 @@ def main(coordinator, ms, cs, console):
         port = coordinator_process.match(r"listening 127\.0\.0\.1 (\d+)")
         seed = f"--coordinator-endpoints=127.0.0.1:{port}"
         meta = Process(stack, path / "ms.log", ms,
-                       ["serve", "--port=0", seed, "--heartbeat-interval-seconds=1", "--physical-workers=4"])
+                       ["serve", "--port=0", seed, "--heartbeat-interval-seconds=1", "--physical-workers=4", "--physical-claim-workers=8"])
         assert coordinator_process.get("/api/status")["phase"] == "waiting for metastore schema"
         assert meta.get("/api/status")["phase"].startswith("waiting")
         for p in (coordinator_process, meta):
@@ -110,11 +121,17 @@ def main(coordinator, ms, cs, console):
         ms_view = meta.serving()
         assert any(q[0] == "Physical RPC" and q[3] == 4 for q in ms_view["queues"])
         physical = {r[0]: r for r in meta.get("/api/config")}["physical-max-inflight"]
+        details = meta.get("/api/config/details")
+        assert details["version"] == 1
+        workers = {r["name"]: r for r in details["settings"]}["physical-claim-workers"]
+        assert workers["requested"] == "8" and workers["value"] == "4" and workers["reason"] == "physical-max-inflight"
         assert physical[1:3] == ["4", "command-line"]
         assert ms_view["rss_bytes"] > 0 and ms_view["threads"] > 1
         rows = {r[0]: r for r in coordinator_process.get("/api/config")}
         assert rows["cluster-id"][1:] == ["7411", "command-line", False]
         assert rows["metastore-password"][1] in ("unset", "configured (redacted)")
+        password = {r["name"]: r for r in coordinator_process.get("/api/config/details")["settings"]}["metastore-password"]
+        assert password["sensitive"] and password["requested"] in (None, "unset", "configured (redacted)")
         assert rows["metastore-host"][2] == "environment"
         # Two disks deliberately share both node identity and Prometheus instance label.
         disks = []
@@ -141,6 +158,8 @@ def main(coordinator, ms, cs, console):
             with urlopen(update, timeout=3) as response:
                 assert response.read().startswith(b"OK")
             rows = {r[0]: r for r in disk.get("/api/config")}
+            live = {r["name"]: r for r in disk.get("/api/config/details")["settings"]}["read-mib-per-second"]
+            assert live["value"] == "75" and live["source"] == "runtime" and live["dynamic"]
             assert rows["read-mib-per-second"][1:] == ["75", "runtime", True]
             assert rows["dashboard-bound-port"][1] == str(disk.http) and rows["admin-bound-port"][1] == str(admin)
         assert len(ids) == 2 and len(node_ids) == 1 and all(ids) and all(node_ids)

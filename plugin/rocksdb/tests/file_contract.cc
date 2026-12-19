@@ -5,6 +5,7 @@
 #include <thread>
 
 #include "files.h"
+#include "registration.h"
 
 namespace kytestore_rocksdb::test {
 // Link-time C ABI stubs control file responses, byte counts and timeout consumption without a disk.
@@ -249,6 +250,13 @@ static void SecondaryWalBoundaries() {
 }  // namespace kytestore_rocksdb::test
 
 int main() {
+  kytestore_rocksdb::OpenOptions options;
+  options.mode = kytestore_rocksdb::Mode::Primary;
+  const auto config = kytestore_rocksdb::ConfigJson(options, 1024);
+  if (config.find(R"("name":"namespace-id","value":"1")") == config.npos ||
+      config.find(R"("name":"manifest-roll-bytes","value":"1024")") == config.npos ||
+      config.find(R"("name":"mode","value":"primary")") == config.npos)
+    throw std::runtime_error("incorrect configuration snapshot");
   kytestore_rocksdb::test::WriterFailures();
   kytestore_rocksdb::test::ReaderBoundaries();
   kytestore_rocksdb::test::SecondaryWalReplay();

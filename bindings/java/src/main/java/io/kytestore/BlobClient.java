@@ -361,6 +361,11 @@ public final class BlobClient implements AutoCloseable {
         nonnegative(beforeOffset);
         return use(p -> Native.ftruncate(p, id.high(), id.low(), beforeOffset));
     }
+
+    /** Redacted startup settings and effective resource limits for this SDK. */
+    public String configJson() { return new String(use(Native::configJson), StandardCharsets.UTF_8); }
+
+    /** OpenMetrics text for this instance. */
     public String metrics() { return use(Native::metrics); }
 
     /** A namespace-scoped facade. It borrows this client and starts no renewal thread. */

@@ -218,6 +218,12 @@ neofs_status_t neofs_get_content_summary(neofs_client_t* c, const char* path, ne
     return s;
   });
 }
+neofs_status_t neofs_get_config_json(neofs_client_t* c, char* buffer, size_t capacity, size_t* required) {
+  return Call([&]() -> Status {
+    Require(c);
+    return Text(buffer, capacity, required, [&](std::string& value) { return c->sdk->GetConfigJson(value); });
+  });
+}
 neofs_status_t neofs_get_metrics_text(neofs_client_t* c, char* buffer, size_t capacity, size_t* required) {
   return Call([&]() -> Status {
     Require(c);

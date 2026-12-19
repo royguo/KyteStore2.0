@@ -139,6 +139,14 @@ void Workload::Paths(const std::string& prefix) {
   Phase("GetDefaultReplication", local,
         [&](Client& s, size_t) { Require(s.GetDefaultReplication() > 0, "replication"); });
   Phase(
+      "GetConfigJson", 1,
+      [](Client& s, size_t) {
+        std::string text;
+        Verify(s.GetConfigJson(text), "local configuration");
+        Require(text.find("extent-cache-capacity-bytes") != text.npos, "configuration snapshot");
+      },
+      1, 1);
+  Phase(
       "GetMetricsText", 1,
       [](Client& s, size_t) {
         std::string text;

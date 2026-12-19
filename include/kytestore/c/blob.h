@@ -217,6 +217,9 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_cache
                                                                                          kytestore_blob_io_options_t,
                                                                                          kytestore_blob_cache_options_t,
                                                                                          kytestore_blob_client_t**);
+// Immutable, redacted startup settings in UTF-8 JSON. Query with NULL and zero for the size including NUL.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_config_json(kytestore_blob_client_t*, char* buffer,
+                                                                      size_t capacity, size_t* required);
 // OpenMetrics text for this client. Required size includes the terminating NUL.
 #define KYTESTORE_BLOB_METRICS_TEXT_CAPACITY 4096U
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_metrics_text(kytestore_blob_client_t*, char* buffer,

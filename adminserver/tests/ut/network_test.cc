@@ -77,6 +77,8 @@ static void Diagnostics() {
   Endpoint server;
   Console console({});
   Api api(console);
+  auto local = Get(api, "/api/v1/config");
+  assert(local.status == 200 && json::parse(local.body).at("version").as_int64() == 1);
   auto now = Clock::now();
   auto disk = Disk(now);
   disk.route = server.Address() + "/" + Id(3);
@@ -85,7 +87,7 @@ static void Diagnostics() {
   auto unavailable = [&](int code, std::string_view reason) {
     auto response = Get(api, summary);
     assert(response.status == 200 && response.body.find(reason) != response.body.npos);
-    for (auto kind : {"/status", "/metrics", "/logs", "/config"}) {
+    for (auto kind : {"/status", "/metrics", "/logs", "/config", "/config-details"}) {
       auto r = Get(api, path + kind);
       assert(r.status == code && r.body.find(reason) != r.body.npos);
     }

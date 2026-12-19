@@ -52,7 +52,7 @@ export function processDetails(params, target, tab) {
     const current = ++serial;
     by("older").disabled = true;
     by("tail").disabled = true;
-    const kind = tab === "raw" ? "metrics" : tab;
+    const kind = tab === "raw" ? "metrics" : tab === "config" ? "config-details" : tab;
     let path = "/api/v1/process/" + role + "/" + encodeURIComponent(key) + "/" + kind;
     if (before) path += "?" + new URLSearchParams({ before, instance: boot });
     try {
@@ -80,9 +80,8 @@ export function processDetails(params, target, tab) {
         body.replaceChildren(make("p", data.source + (data.clipped ? " · long entry clipped" : "")), log);
         if (!before) log.scrollTop = log.scrollHeight;
         by("older").disabled = !cursor;
-      } else if (kind === "config") {
-        body.replaceChildren(table(["Setting", "Effective value", "Source", "Applies"],
-          data.map(([name, value, source, runtime]) => [name, value, source, runtime ? "Runtime" : "Startup"])));
+      } else if (kind === "config-details") {
+        showConfiguration(body, data);
       } else {
         const stamp = data.sample_ms ? clock(data.sample_ms) : "waiting";
         const state = make("p", data.phase + " · " + (data.sample_current ? "Sampled " : "Stale or missing sample · ") +
@@ -106,4 +105,32 @@ export function processDetails(params, target, tab) {
     }
   }
   return { update, clear };
+}
+
+export function showConfiguration(body, data) {
+  const search = make("input"), group = make("select"), overrides = make("input");
+  search.type = "search";
+  search.placeholder = "Filter settings";
+  search.setAttribute("aria-label", search.placeholder);
+  group.setAttribute("aria-label", "Configuration group");
+  group.append(new Option("All groups", ""));
+  const groups = [...new Set(data.settings.map((r) => r.group))].sort();
+  for (const name of groups) group.append(new Option(name, name));
+  overrides.type = "checkbox";
+  const label = make("label"), count = make("small"), results = make("div", "", "scroll");
+  label.append(overrides, " Overrides only");
+  function render() {
+    const query = search.value.trim().toLowerCase();
+    const filtered = data.settings.filter((r) => (!group.value || group.value === r.group) &&
+      (!overrides.checked || r.requested != null || r.source === "runtime") &&
+      [r.name, r.value, r.source, r.group, r.description, r.reason].join(" ").toLowerCase().includes(query));
+    count.textContent = filtered.length + " / " + data.settings.length + " settings";
+    results.replaceChildren(table(["Setting", "Effective value", "Requested", "Default", "Source", "Applies",
+      "Description and constraints"], filtered.map((r) => [r.name, [r.value || "—", r.unit].join(" "),
+      r.requested, r.default || "—", r.source, r.dynamic ? "Runtime" : "Startup",
+      [r.group, r.description, r.range, r.reason, r.dependencies.join(", ")].filter(Boolean).join(" · ")])));
+  }
+  search.oninput = group.onchange = overrides.onchange = render;
+  render();
+  body.replaceChildren(search, " ", group, " ", label, " ", count, results);
 }

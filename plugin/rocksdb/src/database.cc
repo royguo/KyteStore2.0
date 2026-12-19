@@ -6,6 +6,7 @@
 #include <filesystem>
 
 #include "filesystem.h"
+#include "registration.h"
 
 namespace kytestore_rocksdb {
 class SecondaryDB final : public rocksdb::StackableDB {
@@ -34,6 +35,7 @@ class SecondaryDB final : public rocksdb::StackableDB {
 };
 
 struct Database::State {
+  std::string config_json;            // Immutable plugin settings for this open database.
   std::shared_ptr<Catalog> catalog;   // Outlives the Env and every file handle.
   std::unique_ptr<rocksdb::Env> env;  // Composite Env retains the remote FileSystem.
   std::unique_ptr<rocksdb::DB> db;    // Destroy before releasing the directory registration.
@@ -41,6 +43,7 @@ struct Database::State {
 
 Database::Database(std::unique_ptr<State> state) : state_(std::move(state)) {}
 Database::~Database() { Close().PermitUncheckedError(); }
+std::string Database::GetConfigJson() const { return state_ ? state_->config_json : std::string{}; }
 rocksdb::DB& Database::db() const { return *state_->db; }
 
 rocksdb::Status Database::Open(const OpenOptions& opts, std::unique_ptr<Database>* out) {
@@ -66,6 +69,7 @@ rocksdb::Status Database::Open(const OpenOptions& opts, std::unique_ptr<Database
   options.compression = rocksdb::kNoCompression;
   options.max_open_files = -1;
   if (opts.manifest_roll_bytes) options.max_manifest_file_size = opts.manifest_roll_bytes;
+  state->config_json = ConfigJson(opts, options.max_manifest_file_size);
   auto status = rocksdb::Env::Default()->NewLogger((local / "LOG").string(), &options.info_log);
   if (!status.ok()) return status;
 

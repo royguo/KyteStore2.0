@@ -95,6 +95,7 @@ class BlobConnections {
   using Unit = kyte::meta::ReadSlice::Unit;
   Status CheckDisk(BlobId, const Unit&, const std::shared_ptr<ChunkSdk>& bound = {}, bool last_read_source = false);
   void ObserveDiskFailure(BlobId, const Unit&, kytestore_status_t cause) noexcept;
+  uint32_t PerDiskLimit() const { return lanes_; }
   size_t RpcLimit() const { return depth_; }
   static constexpr size_t kMaxReadBatches = 16;
   // Allow a second batch per network thread while the first waits for a reply. The disk

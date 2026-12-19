@@ -2,6 +2,7 @@
 """Configuration/preflight/affinity contract against real standalone processes."""
 from aio_image import SDK_CONTRACT_RATES, SDK_LIFECYCLE_SECONDS, create_image, disk_args
 import http.client
+import json
 import os
 from pathlib import Path
 import re
@@ -100,6 +101,14 @@ class StartupTest:
         image = create_image(data, 32)
         meta = self.root / "preflight-meta"
         base = disk_args(data, meta)
+        template = self.command(["--generate-config"])
+        assert template.returncode == 0 and 'disk-meta-dir: ""' in template.stdout
+        report = self.command(base + ["--format-spdk", "--dump-config=json", "--read-mib-per-second=321"])
+        assert report.returncode == 0, report.stdout
+        settings = {row["name"]: row for row in json.loads(report.stdout)["settings"]}
+        assert settings["read-mib-per-second"]["value"] == "321" and settings["read-mib-per-second"]["dynamic"]
+        assert not meta.exists(), "configuration dump created the metadata directory"
+        self.reject(base + ["--dump-config", "--check-config"], "multiple diagnostic actions")
         self.reject(["0", f"--disk-data-dir={data}"], "both required")
         self.reject(["0", f"--disk-meta-dir={meta}"], "both required")
         self.reject(["nvme://0000:81:00.0/1", "0"], "raw NVMe targets are disabled")

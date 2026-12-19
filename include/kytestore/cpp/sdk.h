@@ -222,6 +222,21 @@ class Sdk {
   Status InitializeFromFile(std::string_view path) {
     return detail::BlobStatus(kytestore_blob_client_init_from_file(detail::BlobView(path), &client_));
   }
+  // Does not start networking or query a server.
+  Status GetConfigJson(std::string& text) const {
+    text.clear();
+    size_t size = 0;
+    auto status = detail::BlobStatus(kytestore_blob_config_json(client_, nullptr, 0, &size));
+    if (!status.ok()) return status;
+    try {
+      text.resize(size);
+    } catch (const std::bad_alloc&) {
+      return {KYTESTORE_OUT_OF_MEMORY, {}};
+    }
+    status = detail::BlobStatus(kytestore_blob_config_json(client_, text.data(), size, &size));
+    text.resize(status.ok() ? size - 1 : 0);
+    return status;
+  }
   Status GetMetricsText(std::string& text) const {
     char buffer[KYTESTORE_BLOB_METRICS_TEXT_CAPACITY];
     size_t size = 0;

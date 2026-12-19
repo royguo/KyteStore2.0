@@ -1,25 +1,29 @@
 #include <curl/curl.h>
 #include <sys/stat.h>
 
-#include <charconv>
 #include <csignal>
 #include <iostream>
 
 #include "assets.h"
+#include "kytestore/config/registry.h"
 #include "server.h"
 
 namespace kyte::admin {
 using std::runtime_error;
+namespace cfg = kytestore::config;
 static void Usage() {
   std::cout << R"(kytestore-admin configure [--interactive | --coordinator HOST:PORT[,HOST:PORT...] --pg URI]
-    [--config PATH] [--listen HOST:PORT] [--refresh SECONDS] [--workers COUNT]
-    [--monitoring] [--public-url ORIGIN] [--prometheus-port PORT] [--grafana-port PORT]
+    [--config PATH]
     [--start --state DIR]
     Use KYTE_ADMIN_PG or deploy.sh to keep the PostgreSQL URI out of the server command.
-kytestore-admin serve [--config admin.json] [--state admin-data]
+kytestore-admin serve [--config admin.json] [--state admin-data] [diagnostic switch]
 kytestore-admin plugin-targets --plugin kitecache|neofs [--state DIR] IP:PORT ... | --clear
 kytestore-admin version
 )";
+  Config c;
+  cfg::Registry r;
+  c.Register(r, true);
+  std::cout << cfg::Report(cfg::Action::Help, r.Rows());
 }
 static std::string Ask(const std::string& prompt, const std::string& default_value) {
   std::cout << prompt << " [" << default_value << "]: " << std::flush;
@@ -43,14 +47,6 @@ static void Interactive(Config& c, std::string& seeds) {
     c.public_url = Ask("Browser-facing console origin for Grafana",
                        c.public_url.empty() && c.listen != c.LocalAddress() ? "" : c.Origin());
 }
-static int Number(const std::string& value) {
-  int n;
-  auto end = value.data() + value.size();
-  auto parsed = std::from_chars(value.data(), end, n);
-  if (parsed.ec != std::errc{} || parsed.ptr != end) throw runtime_error("expected numeric setting");
-  return n;
-}
-
 static void Run(int argc, char** argv) {
   std::string command = argv[1];
   if (command == "version") {
@@ -64,11 +60,26 @@ static void Run(int argc, char** argv) {
   bool configure = command == "configure", plugins = command == "plugin-targets";
   if (!configure && !plugins && command != "serve") throw runtime_error("unknown command");
   Config c;
+  cfg::Registry registry;
+  c.Register(registry, configure);
+  cfg::Values values;
+  auto action = cfg::Action::Run;
   std::string path = "admin.json", state = "admin-data", seeds, plugin;
   bool interactive = argc == 2, start = false, clear = false;
   std::vector<std::string> addresses;
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
+    if (command == "serve") {
+      std::vector<std::string_view> option{arg};
+      if (!cfg::Actions(option, action)) throw runtime_error("multiple diagnostic switches");
+      if (option.empty()) {
+        if (action == cfg::Action::Help) {
+          Usage();
+          return;
+        }
+        continue;
+      }
+    }
     if (!arg.starts_with('-')) {
       if (!plugins) throw runtime_error("unexpected argument");
       addresses.push_back(arg);
@@ -99,25 +110,10 @@ static void Run(int argc, char** argv) {
       plugin = value();
     else if (plugins && key == "clear")
       clear = flag();
-    else if (configure && key == "coordinator")
-      seeds = value();
-    else if (configure && key == "pg")
-      c.postgres = value();
-    else if (configure && key == "listen")
-      c.listen = value();
-    else if (configure && key == "public-url")
-      c.public_url = value();
-    else if (configure && key == "monitoring")
-      c.monitoring = flag();
-    else if (configure && key == "refresh")
-      c.refresh = Number(value());
-    else if (configure && key == "workers")
-      c.workers = Number(value());
-    else if (configure && key == "prometheus-port")
-      c.prom_port = Number(value());
-    else if (configure && key == "grafana-port")
-      c.graf_port = Number(value());
-    else if (configure && key == "interactive")
+    else if (configure && registry.Contains(key)) {
+      if (!values.emplace(key, key == "monitoring" ? cfg::Format(flag()) : value()).second)
+        throw runtime_error("duplicate option: " + key);
+    } else if (configure && key == "interactive")
       interactive = flag();
     else if (configure && key == "start")
       start = flag();
@@ -133,25 +129,54 @@ static void Run(int argc, char** argv) {
               << ". Prometheus watches this file.\n";
     return;
   }
-  if (start && !c.postgres.empty())
+  if (start && values.count("pg"))
     throw runtime_error("use KYTE_ADMIN_PG or deploy.sh to keep credentials out of process arguments");
-  if (auto* pg = getenv("KYTE_ADMIN_PG"); pg && c.postgres.empty()) c.postgres = pg;
-  if (unsetenv("KYTE_ADMIN_PG") != 0) throw runtime_error("cannot clear deployment environment");
-  if (!configure) {
-    Serve(Config::Load(path), state);
+  if (action == cfg::Action::Generate) {
+    std::cout << Config::Template();
     return;
   }
-  if (interactive) Interactive(c, seeds);
-  for (size_t offset = 0;;) {
-    auto comma = seeds.find(',', offset);
-    c.coordinators.emplace_back(Trim(seeds.substr(offset, comma - offset)));
-    if (comma == seeds.npos) break;
-    offset = comma + 1;
+  if (!configure) {
+    if (unsetenv("KYTE_ADMIN_PG") != 0) throw runtime_error("cannot clear deployment environment");
+    auto loaded = Config::Load(path);
+    if (action != cfg::Action::Run) {
+      std::cout << (action == cfg::Action::Check ? "configuration valid\n" : cfg::Report(action, loaded.startup));
+      return;
+    }
+    std::clog << cfg::Text(loaded.startup);
+    Serve(loaded, state);
+    return;
+  }
+  if (interactive) {
+    registry.At("coordinator").Required(false);
+    registry.At("pg").Required(false);
+  }
+  auto error = registry.Resolve({}, std::move(values));
+  if (unsetenv("KYTE_ADMIN_PG") != 0) throw runtime_error("cannot clear deployment environment");
+  if (!error.empty()) throw runtime_error(error);
+  if (interactive) {
+    for (const auto& seed : c.coordinators) {
+      if (!seeds.empty()) seeds += ',';
+      seeds += seed;
+    }
+    Interactive(c, seeds);
+    cfg::Registry edited;
+    c.Register(edited);
+    if (!edited.Resolve({}, {{"coordinator", seeds}, {"pg", c.postgres}}).empty())
+      throw runtime_error("invalid interactive configuration");
+    // Reuse the original declarations for interactive values so the template's
+    // defaults stay independent of values entered in the terminal.
+    for (auto key : {"coordinator", "listen", "monitoring", "public-url", "pg"}) {
+      registry.At(key).Source("interactive");
+    }
+    registry.At("coordinator").Required();
+    registry.At("pg").Required();
   }
   c.Validate();
-  if (start)
+  if (start) {
+    c.startup = registry.Rows();
+    std::clog << cfg::Text(c.startup);
     Serve(c, state, path);
-  else {
+  } else {
     c.Save(path);
     std::cout << "Configuration saved to " << path << ".\n";
   }

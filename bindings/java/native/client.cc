@@ -347,6 +347,17 @@ JNIEXPORT jlong JNICALL Java_io_kytestore_Native_ftruncate(JNIEnv* env, jclass, 
 JNIEXPORT void JNICALL Java_io_kytestore_Native_delete(JNIEnv* env, jclass, jlong peer, jlong high, jlong low) {
   Check(env, kytestore_blob_delete(Client(peer), Id(high, low)));
 }
+JNIEXPORT jbyteArray JNICALL Java_io_kytestore_Native_configJson(JNIEnv* env, jclass, jlong peer) {
+  size_t size{};
+  if (!Check(env, kytestore_blob_config_json(Client(peer), nullptr, 0, &size))) return nullptr;
+  auto text = std::unique_ptr<char[]>(size <= INT32_MAX ? new (std::nothrow) char[size] : nullptr);
+  if (!text) {
+    Check(env, {KYTESTORE_OUT_OF_MEMORY, KYTESTORE_OK});
+    return nullptr;
+  }
+  if (!Check(env, kytestore_blob_config_json(Client(peer), text.get(), size, &size))) return nullptr;
+  return NewBytes(env, text.get(), static_cast<jsize>(size - 1));
+}
 JNIEXPORT jstring JNICALL Java_io_kytestore_Native_metrics(JNIEnv* env, jclass, jlong peer) {
   std::array<char, KYTESTORE_BLOB_METRICS_TEXT_CAPACITY> text;
   size_t size{};

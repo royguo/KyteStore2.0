@@ -6,6 +6,7 @@
 | [Run a private Alibaba Cloud experiment](aliyun-dev-lab.md) | Quote a custom topology, run a paired fio transport comparison and collect the results before releasing the nodes. |
 | [Cache Blob reads on a local SSD](sdk-chunk-cache.md) | Configure a per-SDK SSD budget and eviction granularity, and verify read hits and cache health. |
 | [Manage Blob namespaces](blob-namespaces.md) | Register and rename a namespace, inspect soft-deleted entries and trace the namespace and physical cluster IDs through the storage topology. |
+| [Inspect effective configuration](configuration.md) | Validate startup settings, understand automatic defaults and find per-instance overrides. |
 | [Run the cluster console](cluster-admin.md) | Inspect nodes and processes, compare disk usage and failures in embedded Grafana, and inspect a process log, KiteCache SDK or [NeoFS filesystem](cluster-admin.md#monitor-neofs). |
 | [Open a server dashboard](process-dashboard.md) | Connect to one ChunkServer, MetaServer or Coordinator and inspect its queues, capacity, settings, metrics and recent logs. |
 | [Use the Java Blob SDK](java-sdk.md) | Build the Java 17 binding and use Blob I/O, cache settings, leases, topology and Peer connections. |

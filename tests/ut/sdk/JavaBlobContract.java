@@ -91,6 +91,7 @@ public class JavaBlobContract {
         check(BlobClient.Options.DEFAULT.transportProtocol() == BlobClient.TransportProtocol.kTCP);
         check(rdma.transportProtocol() == BlobClient.TransportProtocol.kRDMA);
         try (var client = BlobClient.connect("127.0.0.1:1", rdma)) {
+            check(client.configJson().contains("connections-per-disk"));
             check(client.metrics().contains("# TYPE"));
         }
         Path config = Files.createTempFile("kytestore-java", ".yml");

@@ -7,23 +7,17 @@
 #include <iostream>
 
 #include "common/system_util.h"
+#include "coordinator/registration.h"
 #include "dashboard_settings.h"
 #include "metastore/provider.h"
+#include "metastore/registration.h"
 #include "server_arguments.h"
 #include "version.h"
 
 int main(int argc, char** argv) {
   if (kytestore::tools::PrintVersion(argc, argv, "kytestore_coordinator")) return 0;
   using namespace kyte;
-  if (argc == 2 && std::string_view(argv[1]) == "--help") {
-    std::cout << "Usage: kytestore_coordinator [serve | schema {apply|check}] [--config FILE.yml] "
-                 "[--cluster-id=N] [--listen=IPv4] [--port=N] [--workers=N] [--disk-admin-token-file=PATH] "
-                 "[--metastore-OP=value] [--dashboard-port=N] [--dashboard-address=IPv4] [--dashboard-log-file=PATH]\n"
-                 "Optional Consul publication: --discovery-consul-url=HTTP_ORIGIN --discovery-service-name=NAME "
-                 "[--advertise-address=IPv4] [--discovery-refresh-seconds=N] [--discovery-token-file=PATH] "
-                 "[--discovery-ca-file=PATH]\n";
-    return 0;
-  }
+  using kytestore::config::Action;
   kytestore::tools::ServerArguments args;
   auto status = args.Parse("coordinator", argc, argv);
   if (!status.ok()) {
@@ -31,53 +25,40 @@ int main(int argc, char** argv) {
     return 2;
   }
   const auto command = args.command;
+  kytestore::config::Registry registry;
   if (command != "serve" && command != "schema") return 2;
   v2::CoordinatorOptions options;
-  if (const auto path = args.settings.Find("disk-admin-token-file", "KYTE_COORDINATOR_DISK_ADMIN_TOKEN_FILE"))
-    options.disk_admin_token_file = *path;
-  const auto id = args.settings.Find("cluster-id", "KYTE_COORDINATOR_CLUSTER_ID");
-  if (!id || !kytestore::SystemUtil::ParseUnsigned(*id, options.cluster_id) || !options.cluster_id) {
-    std::cerr << "Coordinator requires a nonzero cluster-id\n";
+  auto& discovery = options.discovery;
+  coordinator::RegisterOptions(registry, options);
+  kytestore::tools::RegisterDashboard(registry, options.dashboard);
+  metastore::RegisterOptions(registry, options.metastore, args.settings, args.Documenting());
+  if (args.Documenting()) {
+    if (args.mode == Action::Help)
+      std::cout << "Usage: kytestore_coordinator [serve | schema {apply|check}] [--config FILE.yml] [options]\n";
+    std::cout << kytestore::config::Report(args.mode, registry.Rows());
+    return 0;
+  }
+  auto error = registry.Resolve(args.settings.file, args.settings.flags);
+  if (!error.empty()) {
+    std::cerr << error << '\n';
     return 2;
   }
-  auto& discovery = options.discovery;
-  for (const auto& [key, value] : args.Options()) {
-    if (dashboard::Options::Owns(key)) {
-      if (!options.dashboard.Assign(key, value)) {
-        std::cerr << "invalid " << key << '\n';
-        return 2;
-      }
-      continue;
-    }
-    uint64_t n;
-    if (key == "cluster-id" || key == "disk-admin-token-file" || key.starts_with("metastore-")) continue;
-    if (key == "listen")
-      options.listen_address = value;
-    else if (key == "advertise-address")
-      discovery.advertise_address = value;
-    else if (key == "discovery-consul-url")
-      discovery.url = value;
-    else if (key == "discovery-service-name")
-      discovery.service_name = value;
-    else if (key == "discovery-token-file")
-      discovery.token_file = value;
-    else if (key == "discovery-ca-file")
-      discovery.ca_file = value;
-    else if (key == "port" && kytestore::SystemUtil::ParseUnsigned(value, n) && n <= UINT16_MAX)
-      options.port = n;
-    else if (key == "workers" && kytestore::SystemUtil::ParseUnsigned(value, n) && n && n <= options.kMaxWorkers)
-      options.workers = n;
-    else if (key == "discovery-refresh-seconds" && kytestore::SystemUtil::ParseUnsigned(value, n) && n && n <= 86400)
-      discovery.refresh_seconds = n;
-    else {
-      std::cerr << "invalid Coordinator option: " << key << '\n';
-      return 2;
-    }
-  }
-  status = metastore::MetaStoreOptions::FromSettings(args.settings, options.metastore);
+  status = options.metastore.Validate();
   if (!status.ok()) {
     std::cerr << status.message << '\n';
     return 2;
+  }
+  if (command == "serve" && args.mode != Action::Run) {
+    v2::Coordinator validator;
+    auto valid = validator.Initialize(options);
+    if (!valid.ok()) {
+      std::cerr << valid.message << '\n';
+      return 2;
+    }
+  }
+  if (args.mode != Action::Run) {
+    std::cout << kytestore::config::Report(args.mode, registry.Rows());
+    return 0;
   }
   if (command == "schema") {
     const auto action = args.action;
@@ -101,24 +82,11 @@ int main(int argc, char** argv) {
     std::cerr << result.message << '\n';
     return 1;
   }
+  auto rows = kytestore::tools::Startup(registry, server.port());
   dashboard::ProcessDashboard monitor;
   if (options.dashboard.port) {
-    kytestore::tools::DashboardSettings rows(args.settings, options.metastore, options.dashboard, server.port());
-    rows.Add("cluster-id", options.cluster_id, "KYTE_COORDINATOR_CLUSTER_ID");
-    rows.Add("port", options.port);
-    rows.Add("workers", options.workers);
-    rows.Add("listen", options.listen_address);
-    rows.Add("disk-admin-token-file", rows.Secret(options.disk_admin_token_file),
-             "KYTE_COORDINATOR_DISK_ADMIN_TOKEN_FILE");
-    rows.Add("advertise-address",
-             discovery.advertise_address.empty() ? options.listen_address : discovery.advertise_address);
-    rows.Add("discovery-service-name", discovery.ServiceName(options.cluster_id));
-    rows.Add("discovery-refresh-seconds", discovery.refresh_seconds);
-    rows.Add("discovery-consul-url", discovery.url);
-    rows.Add("discovery-token-file", rows.Secret(discovery.token_file));
-    rows.Add("discovery-ca-file", rows.Secret(discovery.ca_file));
     auto started =
-        monitor.Start(options.dashboard, "Coordinator", rows.Take(),
+        monitor.Start(options.dashboard, "Coordinator", std::move(rows),
                       [&](auto& sample, auto& phase, auto& metrics) { server.Observe(sample, phase, metrics); });
     if (!started.ok()) {
       std::cerr << started.message << '\n';

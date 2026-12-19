@@ -310,6 +310,8 @@ class Client {
   Status RenameMany(DirectoryRef parent, DirectoryRef new_parent, const std::vector<RenameInput>& moves,
                     std::vector<BatchResult>& out, RenameMode mode = RenameMode::kNoReplace) const;
   // Diagnostics.
+  // Immutable configuration and budget decisions for the local SDK. No RPC.
+  Status GetConfigJson(std::string& text) const;
   // Local OpenMetrics document. No listener, metadata call or directory scan.
   Status GetMetricsText(std::string& text) const;
   Status GetStats(uint16_t shard, Stats& out) const;

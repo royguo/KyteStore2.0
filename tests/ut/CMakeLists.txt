@@ -12,6 +12,7 @@ add_executable(kytestore_ut
   chunkserver/storage/metadata_test.cc
   client/chunk_rpc_queue_test.cc
   client/control_endpoint_pool_test.cc
+  common/config/registry_test.cc
   common/catalog_replay_contract.cc
   common/create_receipt_contract.cc
   common/creation_probe_handoff.cc

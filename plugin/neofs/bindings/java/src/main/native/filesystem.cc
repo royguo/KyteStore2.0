@@ -236,19 +236,25 @@ JNIEXPORT void JNICALL NEOFS_JNI(setTimes)(JNIEnv* env, jclass cls, jlong ptr, j
                                            jlong accessed) {
   Invoke(env, cls, [&] { Check(neofs_hdfs_set_times(Client(ptr), Text(env, path).c_str(), modified, accessed)); });
 }
-JNIEXPORT jbyteArray JNICALL NEOFS_JNI(metrics)(JNIEnv* env, jclass cls, jlong ptr) {
+static jbyteArray LocalReport(JNIEnv* env, jclass cls, jlong ptr, decltype(&neofs_get_metrics_text) render) {
   return Invoke(env, cls, [&] {
     std::vector<char> buffer(8192);
     size_t required;
-    auto result = neofs_get_metrics_text(Client(ptr), buffer.data(), buffer.size(), &required);
+    auto result = render(Client(ptr), buffer.data(), buffer.size(), &required);
     if (result == KYTESTORE_OUT_OF_RANGE) {
       // Decimal counters can grow between the two snapshots.
       buffer.resize(required + 4096);
-      result = neofs_get_metrics_text(Client(ptr), buffer.data(), buffer.size(), &required);
+      result = render(Client(ptr), buffer.data(), buffer.size(), &required);
     }
     Check(result);
     return Bytes(env, buffer.data());
   });
+}
+JNIEXPORT jbyteArray JNICALL NEOFS_JNI(metrics)(JNIEnv* env, jclass cls, jlong ptr) {
+  return LocalReport(env, cls, ptr, neofs_get_metrics_text);
+}
+JNIEXPORT jbyteArray JNICALL NEOFS_JNI(configJson)(JNIEnv* env, jclass cls, jlong ptr) {
+  return LocalReport(env, cls, ptr, neofs_get_config_json);
 }
 JNIEXPORT jlongArray JNICALL NEOFS_JNI(space)(JNIEnv* env, jclass cls, jlong ptr, jint age) {
   return Invoke(env, cls, [&] {

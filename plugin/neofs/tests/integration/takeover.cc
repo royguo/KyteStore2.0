@@ -133,6 +133,8 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   OK(a.GetStatus(status));
   CHECK(status.capacity_bytes == 4096 && status.remaining_bytes == 0 && status.used.logical_bytes == usage.user_bytes);
   std::string text;
+  OK(a.GetConfigJson(text));
+  CHECK(text.find("extent-cache-capacity-bytes") != text.npos && text.find("blob-max-inflight-rpcs") != text.npos);
   OK(a.GetMetricsText(text));
   CHECK(text.ends_with("# EOF\n") && text.find("kytestore_neofs_sdk_space_queries_total{") != std::string::npos);
   CHECK(a.GetClientStats().peer_rpcs == rpc && a.GetClientStats().space_cache_hits > 0);

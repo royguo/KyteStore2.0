@@ -71,7 +71,7 @@ set(adapter_sources src/catalog.cc src/files.cc src/filesystem.cc src/database.c
 add_library(kytestore_rocksdb SHARED ${adapter_sources})
 target_include_directories(kytestore_rocksdb PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-target_link_libraries(kytestore_rocksdb PRIVATE KyteStore::sdk PUBLIC rocksdb-shared)
+target_link_libraries(kytestore_rocksdb PRIVATE KyteStore::sdk KyteStore::config PUBLIC rocksdb-shared)
 target_compile_features(kytestore_rocksdb PUBLIC cxx_std_20)
 if(sdk_stdlib STREQUAL "libcxx")
   target_compile_options(kytestore_rocksdb INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>")

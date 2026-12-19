@@ -146,6 +146,7 @@ public final class Contract {
         assert reader.getStatus(root).getUsed() == usage.userBytes();
         assert reader.getStatus().getCapacity() == (usage.capacityBytes() == 0 ? Long.MAX_VALUE : usage.capacityBytes());
         assert reader.getUsed() == usage.userBytes();
+        if (!reader.getConfigJson().contains("async-read-depth")) throw new AssertionError("missing SDK configuration");
         String metrics = reader.getMetricsText();
         assert metrics.contains("kytestore_neofs_sdk_space_cache_hits_total{") && metrics.endsWith("# EOF\n");
         expect(IllegalArgumentException.class, () -> reader.getSpaceUsage(-1));

@@ -12,6 +12,9 @@
 #include "service/chunkserver_options.h"
 #include "service/metrics_types.h"
 
+namespace kytestore::config {
+class Registry;
+}
 namespace kyte::v2::local {
 enum class ConfigOrigin { Default, File, Environment, CommandLine, Derived, Runtime };
 struct ServerMemoryPlan {
@@ -49,7 +52,9 @@ struct ChunkServerConfig {
       RuntimeDefaults::kRecoveryIoTimeoutUs;                 // Budget for one startup recovery I/O in microseconds.
   bool check_only = false;                                   // Validate the configuration and exit.
   std::map<std::string, ConfigOrigin, std::less<>> origins;  // Source of each resolved option for diagnostics.
-  ServerMemoryPlan memory_plan;                              // Derived process and deployment memory charges.
+  std::shared_ptr<const kytestore::config::Snapshot>
+      startup;                   // Redacted inputs and defaults retained across live updates.
+  ServerMemoryPlan memory_plan;  // Derived process and deployment memory charges.
   bool StoresChunksInFiles() const { return io_engine == ChunkIoEngine::PhotonUring; }
   MaintenanceSchedule Maintenance() const {
     return MaintenanceSchedule::Host(chunk_meta_checkpoint.interval_us, metrics.interval_seconds,
@@ -92,6 +97,7 @@ class ChunkServerConfigLoader {
   enum class Key;
   struct Option;
   static std::span<const Option> Options();
+  static void Register(kytestore::config::Registry&, ChunkServerConfig&, Result&);
   static Result Assign(ChunkServerConfig&, Key, std::string_view);
   static Result ResolveStorage(ChunkServerConfig&);
   static bool IsOnline(Key, bool host, bool metrics);

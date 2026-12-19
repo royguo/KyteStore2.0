@@ -9,6 +9,7 @@
 #include <set>
 
 #include "common/system_util.h"
+#include "kytestore/config/registry.h"
 
 namespace kyte::admin {
 namespace ip = boost::asio::ip;
@@ -89,38 +90,100 @@ std::string Config::Origin() const {
   return public_url.substr(0, public_url.find_last_not_of('/') + 1);
 }
 
+void Config::Register(kytestore::config::Registry& r, bool configuring) {
+  r.Custom(
+       "coordinator", "discovery", "Coordinator RPC seeds in failover order.",
+       [this] {
+         std::string text;
+         for (auto& seed : coordinators) {
+           if (!text.empty()) text += ',';
+           text += seed;
+         }
+         return text;
+       },
+       [this](std::string_view seeds) -> std::string {
+         coordinators.clear();
+         while (true) {
+           auto comma = seeds.find(',');
+           coordinators.emplace_back(Trim(seeds.substr(0, comma)));
+           if (comma == seeds.npos) break;
+           seeds.remove_prefix(comma + 1);
+         }
+         return {};
+       })
+      .Alias("coordinators")
+      .Type("endpoints")
+      .Required();
+  auto& pg =
+      r.Bind("pg", postgres, "storage", "Private AdminServer database URI.").Alias("postgres").Sensitive().Required();
+  if (configuring) pg.Env("KYTE_ADMIN_PG");
+  r.Bind("listen", listen, "console", "Console HTTP address.");
+  r.Bind("refresh", refresh, "console", "Maximum interval between discovery rounds.")
+      .Alias("refresh_seconds")
+      .Unit("s")
+      .Range(1, 3600);
+  r.Bind("workers", workers, "console", "Parallel process probes per sample round.")
+      .Alias("sample_workers")
+      .Range(1, 64);
+  r.Bind("monitoring", monitoring, "monitoring", "Run the packaged monitoring services.");
+  r.Bind("public-url", public_url, "monitoring", "Browser-facing HTTP origin.").Alias("public_url");
+  r.Bind("prometheus-port", prom_port, "monitoring", "Loopback Prometheus port.").Alias("prometheus_port");
+  r.Bind("grafana-port", graf_port, "monitoring", "Loopback Grafana port.").Alias("grafana_port");
+}
+
+// The private on-disk document retains its native JSON types and field names.
+// Build the public template strictly from declarations on a fresh instance.
+std::string Config::Template() {
+  Config c;
+  kytestore::config::Registry r;
+  c.Register(r);
+  json::object out;
+  for (const auto& row : r.Rows()) {
+    const auto& key = row.alias.empty() ? row.name : row.alias;
+    if (row.type == "endpoints")
+      out[key] = json::array{};
+    else if (row.type == "integer" || row.type == "bool")
+      out[key] = json::parse(row.fallback);
+    else
+      out[key] = row.required || row.sensitive ? "" : row.fallback;
+  }
+  return json::serialize(out) + "\n";
+}
 Config Config::Load(const Path& path) {
   std::ifstream file(path);
   if (!file) throw runtime_error("cannot open admin configuration");
   Config c;
+  kytestore::config::Registry r;
+  c.Register(r);
   try {
     auto doc = json::parse(file);
-    for (auto& [k, v] : doc.as_object()) {
-      if (k == "coordinators")
-        c.coordinators = json::value_to<std::vector<std::string>>(v);
-      else if (k == "postgres")
-        c.postgres = v.as_string();
-      else if (k == "listen")
-        c.listen = v.as_string();
-      else if (k == "refresh_seconds")
-        c.refresh = v.to_number<int>();
-      else if (k == "sample_workers")
-        c.workers = v.to_number<int>();
-      else if (k == "public_url")
-        c.public_url = v.as_string();
-      else if (k == "monitoring")
-        c.monitoring = v.as_bool();
-      else if (k == "prometheus_port")
-        c.prom_port = v.to_number<int>();
-      else if (k == "grafana_port")
-        c.graf_port = v.to_number<int>();
+    kytestore::config::Values values;
+    for (const auto& row : r.Rows()) {
+      auto key = row.alias.empty() ? row.name : row.alias;
+      auto* value = doc.as_object().if_contains(key);
+      if (!value) continue;
+      auto& text = values[row.name];
+      if (row.type == "endpoints") {
+        auto addresses = json::value_to<std::vector<std::string>>(*value);
+        for (const auto& address : addresses) {
+          if (address.empty() || address.find(',') != address.npos) throw runtime_error("invalid endpoint");
+          if (!text.empty()) text += ',';
+          text += address;
+        }
+      } else if (row.type == "integer")
+        text = std::to_string(value->to_number<int>());
+      else if (row.type == "bool")
+        text = kytestore::config::Format(value->as_bool());
       else
-        throw runtime_error("unsupported field");
+        text = value->as_string();
     }
+    if (values.size() != doc.as_object().size() || !r.Resolve(std::move(values)).empty())
+      throw runtime_error("invalid setting");
   } catch (const std::exception&) {
     throw runtime_error("invalid admin configuration or unknown field");
   }
   c.Validate();
+  c.startup = r.Rows();
   return c;
 }
 void Config::Save(const Path& path) const {

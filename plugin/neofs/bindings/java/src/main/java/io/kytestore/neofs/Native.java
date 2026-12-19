@@ -55,6 +55,7 @@ final class Native {
     static native boolean rename(long client, byte[] source, byte[] destination) throws IOException;
     static native void renameExact(long client, byte[] source, byte[] destination, boolean replace) throws IOException;
     static native void setTimes(long client, byte[] path, long modified, long accessed) throws IOException;
+    static native byte[] configJson(long client) throws IOException;
     static native byte[] metrics(long client) throws IOException;
     static native long[] space(long client, int maxAgeMs) throws IOException;
     static native long[] fsStatus(long client) throws IOException;

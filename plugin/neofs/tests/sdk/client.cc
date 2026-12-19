@@ -231,6 +231,7 @@ static void BeforeOpen() {
   SpaceUsage space;
   std::string metrics = "unchanged";
   CHECK(sdk.GetSpaceUsage(space).code == KYTESTORE_CLOSED);
+  CHECK(sdk.GetConfigJson(metrics).code == KYTESTORE_CLOSED && metrics == "unchanged");
   CHECK(sdk.GetMetricsText(metrics).code == KYTESTORE_CLOSED && metrics == "unchanged");
   FilesystemUsage usage{11, 22};
   CHECK(sdk.StatFS(usage).code == KYTESTORE_CLOSED && usage.physical_bytes == 22);

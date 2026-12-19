@@ -230,6 +230,7 @@ Use the native client for batching, asynchronous reads, shard placement and diag
 
 | Purpose | C++ | C |
 | --- | --- | --- |
+| Effective client configuration | `GetConfigJson` | `neofs_get_config_json` |
 | Space reports and local metrics | `GetSpaceUsage`, `GetMetricsText` | `neofs_get_space_usage`, `neofs_get_metrics_text` |
 | Filesystem and defaults | `GetFilesystemInfo`, `GetDefaultBlockSize`, `GetDefaultReplication`, `GetStatus` | `neofs_get_filesystem_info`, `neofs_get_default_block_size`, `neofs_get_default_replication`, `neofs_get_status` |
 | Paths | `GetScheme`, `GetUri`, `GetWorkingDirectory`, `SetWorkingDirectory`, `ResolvePath`, `MakeQualified` | `neofs_get_scheme`, `neofs_get_uri`, `neofs_get_working_directory`, `neofs_set_working_directory`, `neofs_resolve_path`, `neofs_make_qualified` |

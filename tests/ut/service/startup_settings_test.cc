@@ -32,12 +32,21 @@ int Entry(int argc, char** argv) {
          "read-source-timeout-ms: 150\nread-source-cooldown-ms: 300\nio-threads: 2\n"
          "max-inflight-rpcs: 8\nconnections-per-disk: 256\nmax-ec-append-batch-bytes: 131072\n";
   assert(sdk.InitializeFromFile(path).ok());
+  std::string json;
+  assert(sdk.GetConfigJson(json).ok());
+  assert(json.find(R"("name":"connections-per-disk","value":"8","source":"file")") != json.npos);
+  assert(json.find(R"("requested":"256")") != json.npos);
+  assert(json.find(R"("name":"read-batch-limit","value":"4")") != json.npos);
   std::string metrics;
   assert(sdk.GetMetricsText(metrics).ok() &&
          metrics.find("kytestore_sdk_blob_memory_limit_bytes 16777216") != metrics.npos);
   kytestore_blob_client_t* c = nullptr;
   assert(kytestore_blob_client_init_from_file({path.data(), path.size()}, &c).code == KYTESTORE_OK && c);
   assert(kytestore_blob_client_init_from_file({path.data(), path.size()}, &c).code == KYTESTORE_INVALID_ARGUMENT);
+  size_t required = 0;
+  assert(kytestore_blob_config_json(c, nullptr, 0, &required).code == KYTESTORE_OK && required == json.size() + 1);
+  char too_small[1];
+  assert(kytestore_blob_config_json(c, too_small, sizeof(too_small), &required).code == KYTESTORE_INVALID_ARGUMENT);
   kytestore_blob_client_release(c);
 
   std::ofstream(path) << "coordinator-endpoints: '127.0.0.1:1'\ntransport-protocol: TCP\n";

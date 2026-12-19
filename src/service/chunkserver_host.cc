@@ -81,18 +81,31 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
                           MembershipClients* membership) {
   (void)kytestore::SystemUtil::ProcessStartUnixNanos();
   try {
-    if (argc == 2 && std::string_view(argv[1]) == "--help") {
-      std::cout << ChunkServerConfigLoader::Usage();
-      return 0;
-    }
     std::vector<std::string_view> args;
     for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    using kytestore::config::Action;
+    Action mode = Action::Run;
+    if (!kytestore::config::Actions(args, mode)) return Report({Code::kInvalidArgument, "multiple diagnostic actions"});
+    if (mode == Action::Help || mode == Action::Generate) {
+      std::cout << (mode == Action::Help ? ChunkServerConfigLoader::Usage()
+                                         : kytestore::config::Report(mode, ChunkServerConfigLoader::Settings({})));
+      return 0;
+    }
+    if (mode == Action::Check) args.push_back("--check-config");
     ChunkServerConfig config;
     auto result = ChunkServerConfigLoader::Parse(args, config);
     if (!result.ok()) return Report(result);
     ProcessResourceReport resources;
     result = ProcessResources::Inspect(config, resources);
     if (!result.ok()) return Report(result);
+    if (mode == Action::Dump || mode == Action::Json) {
+      auto rows = ChunkServerConfigLoader::Settings(config);
+      rows.push_back({"owner-cpu", std::to_string(resources.owner_cpu), "derived"});
+      rows.push_back(
+          {"required-deployment-bytes", std::to_string(config.memory_plan.required_deployment_bytes), "derived"});
+      std::cout << kytestore::config::Report(mode, rows);
+      return 0;
+    }
     const auto settings = ChunkServerConfigLoader::Describe(config) + ProcessResources::Describe(resources);
     if (config.check_only)
       std::cout << settings << std::flush;

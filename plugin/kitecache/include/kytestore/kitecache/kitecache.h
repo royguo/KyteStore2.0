@@ -161,6 +161,7 @@ class KiteCache {
   Status GetHouseCleanerStats(HouseCleanerStats& stats) const;
   Status GetFollowerStats(FollowerStats& stats) const;  // Local reader counters. Zero on writers.
   // One process-local OpenMetrics document. No metadata or storage RPC is issued while collecting it.
+  Status GetConfigJson(std::string& text) const;  // Local startup settings, no RPC.
   Status GetMetricsText(std::string& text) const;
   // Zero-based ID. Queries the active owner, forwarding once for a nonlocal bucket. Errors preserve usage.
   // User bytes include unflushed writes and exclude expired entries. Storage estimates cover the last
