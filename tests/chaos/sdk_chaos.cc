@@ -40,6 +40,7 @@ constexpr std::array kSites{
     FaultSite{"corrupt_write_receipt", Fault::CorruptWriteReceipt},
     FaultSite{"partial_write_rejection", Fault::MixedWriteRejection},
     FaultSite{"drop_resize_ack", Fault::ResizeReplyLost},
+    FaultSite{"multipread_replica_failover", Fault::SparseTwoStalls},
 };
 
 class Peers final : public DiskContract {
@@ -246,7 +247,27 @@ class Peers final : public DiskContract {
     } else {
       Check(status, "open reader");
     }
-    if (fault_ == Fault::HandleBudget) {
+    if (fault_ == Fault::SparseTwoStalls) {
+      // The first two distinct replicas reject the entire RPC. Keep each batch intact through both switches.
+      const auto before = ReadMapRequests();
+      std::mt19937_64 random(seed);
+      const size_t count = 2 + random() % 63;
+      std::array<std::array<char, 32>, 64> buffers{};
+      std::array<BlobReadRange, 64> ranges{};
+      for (size_t i = 0; i < count; ++i) ranges[i] = {i * 128 + random() % 64, buffers[i].data(), 1 + random() % 32};
+      std::shuffle(ranges.begin(), ranges.begin() + count, random);
+      Completion done;
+      Check(h.MultiPReadAsync(ranges.data(), count, done), "submit sparse failover");
+      Check(done.Wait(), "recover from two unavailable copies");
+      Require(SparseReads() == 3 && DiskReads() == 3 && SparseRanges() == 3 * count && ReadSlots() == 7 &&
+                  ReadMapRequests() == before,
+              "sparse failover revisited a source, split the frame or refreshed metadata");
+      for (const auto& r : std::span(ranges).first(count))
+        Require(!r.status.code && r.bytes_read == r.length &&
+                    std::string_view(static_cast<char*>(r.buffer), r.length) ==
+                        std::string_view(data_).substr(r.offset, r.length),
+                "failover published a wrong read range");
+    } else if (fault_ == Fault::HandleBudget) {
       const auto before = map_reads_.load();
       char byte{};
       size_t got = 1;

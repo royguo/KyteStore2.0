@@ -55,7 +55,7 @@ Build any target by name with `KYTE_ENABLE_FAULT_INJECTION=ON`. All five can be 
 
 | Target | Exercised component and dependencies | Failure or recovery evidence |
 |---|---|---|
-| `sdk_chaos` | Public SDK, real transports, scripted loopback Coordinator/MS/CS peers | Discovery loss, dropped Create, Append, SyncBlobMetaAsync, CloseAsync and resize receipts, truncated read map, CRC corruption on one or both sources, per-SDK memory exhaustion and recovery, pending removal deadlines, invalid paginated names, and healthy-disk progress at RPC depth one and two while another disk stalls |
+| `sdk_chaos` | Public SDK, real transports, scripted loopback Coordinator/MS/CS peers | Discovery loss, dropped Create, Append, SyncBlobMetaAsync, CloseAsync and resize receipts, truncated read map, batched MultiPRead failover across two stalled replicas, CRC corruption on one or both sources, per-SDK memory exhaustion and recovery, pending removal deadlines, invalid paginated names, and healthy-disk progress at RPC depth one and two while another disk stalls |
 | `metaserver_chaos` | MS instances, transactional memory store and injected Coordinator/CS Clients | Metadata decisions, operation receipts, lease takeover and UAW repair under dependency failures |
 | `coordinator_chaos` | Three real Coordinator processes on a private PostgreSQL database | Concurrent membership histories, endpoint failover, database outages and recovery |
 | `chunkserver_chaos` | One or more CS processes with private SPDK AIO images | Disk, memory and journal failures, process interruption, preserved healthy data and page repair |
@@ -92,7 +92,7 @@ runs retain their private AIO images at the scratch path in the manifest. [Clust
 
 ```sh
 cmake --build build-chaos --target sdk_chaos metaserver_chaos coordinator_chaos chunkserver_chaos cluster_chaos
-build-chaos/sdk_chaos --output /tmp/kyte-sdk-run --seed 17001 --rounds 2 --trials 22 --require-fault-coverage
+build-chaos/sdk_chaos --output /tmp/kyte-sdk-run --seed 17001 --rounds 2 --trials 23 --require-fault-coverage
 build-chaos/chunkserver_chaos --data-dir "$KYTE_TEST_DATA" \
   --output /tmp/kyte-cs-run --seed 17001 --rounds 1 --trials 3 --smoke-only
 python3 tests/ut/with_postgres.py build-chaos/cluster_chaos --data-dir "$KYTE_TEST_DATA" --output /tmp/kyte-cluster-run \

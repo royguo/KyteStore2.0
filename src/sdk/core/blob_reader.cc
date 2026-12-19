@@ -94,9 +94,7 @@ Status BlobIo::ReadSliceData(ReadAttempt& request, const ReadSlice& slice, Repli
   Status first;
   const bool tried_primary = eligible_slots & ReadSources::Bit(primary);
   if (tried_primary) {
-    // Leave an alternative time to complete even if the primary never answers.
-    const auto remaining = deadline.Remaining();
-    const auto direct = alternatives ? remaining / 2 : remaining - (request.refreshed ? 0 : remaining / 4);
+    const auto direct = BlobReadPlanner::SourceBudget(deadline.Remaining(), alternatives != 0, request.refreshed);
     BlobDeadline attempt(deadline.Capped(direct));
     bool cooling = false;
     const auto source = slice.Source(primary);

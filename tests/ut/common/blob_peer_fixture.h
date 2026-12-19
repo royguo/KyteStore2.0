@@ -28,6 +28,7 @@ enum class Fault {
   SparseFrameCrc,
   SparseBadSize,
   SparseBadStatus,
+  SparseTwoStalls,
   MultiReadCrc,
   MultiReadNewMap,
   LateWriteReceipt,
@@ -80,10 +81,12 @@ class BlobPeers {
     read_hook_ = std::move(hook);
   }
   unsigned SparseReads() const { return sparse_reads_.load(); }
+  unsigned SparseRanges() const { return sparse_ranges_.load(); }
   unsigned DiskReads() const { return disk_reads_.load(); }
   uint64_t ReadSlots() const { return read_slots_.load(); }
   // Configure before opening the reader. Bind the pair to the SDK's actual affinity order, including retries.
-  void SetReplicaReplies(uint64_t offset, kytestore_status_t first, kytestore_status_t alternate) {
+  void SetReplicaReplies(uint64_t offset, kytestore_status_t first, kytestore_status_t alternate, uint64_t length = 1) {
+    reply_length_ = length;
     first_reply_ = first;
     alternate_reply_ = alternate;
     reply_offset_ = offset;
@@ -134,6 +137,7 @@ class BlobPeers {
   std::atomic<unsigned> creates_{0};
   std::atomic<uint64_t> read_slots_{0};
   std::atomic<uint64_t> reply_offset_{UINT64_MAX};             // Byte covered by scripted reads, disabled by default.
+  std::atomic<uint64_t> reply_length_{1};                      // Length in bytes of the scripted interval.
   std::atomic<int> first_slot_{-1};                            // First replica asked for that byte, -1 before arrival.
   std::atomic<kytestore_status_t> first_reply_{KYTESTORE_OK};  // Response on the first selected replica.
   std::atomic<kytestore_status_t> alternate_reply_{KYTESTORE_OK};  // Response on its sibling.
@@ -147,7 +151,8 @@ class BlobPeers {
   const std::string data_;
   std::atomic<bool> enabled_{true}, operation_changed_{false};
   std::atomic<unsigned> hits_{0};
-  std::atomic<unsigned> sparse_reads_{0};  // Valid MultiReadChunk requests observed across all replica peers.
+  std::atomic<unsigned> sparse_ranges_{0};  // Number of requested runs, including retries.
+  std::atomic<unsigned> sparse_reads_{0};   // Valid MultiReadChunk requests observed across all replica peers.
   std::atomic<unsigned> map_reads_{0}, disk_reads_{0};
   std::atomic<bool> reject_stat_{false};
   std::atomic<unsigned> disk_probes_{0}, check_hints_{0};

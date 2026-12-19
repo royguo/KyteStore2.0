@@ -101,6 +101,11 @@ static void CheckSparseWindows() {
 
 int Entry(int, char**) {
   CheckSparseWindows();
+  static_assert(BlobReadPlanner::SourceBudget(300, true, false) == 150);
+  static_assert(BlobReadPlanner::SourceBudget(150, true, true) == 75);
+  static_assert(BlobReadPlanner::SourceBudget(75, false, false) == 57);
+  static_assert(BlobReadPlanner::SourceBudget(75, false, true) == 75);
+  static_assert(BlobReadPlanner::SourceBudget(0, false, false) == 0);
   blob::BlobReadActivity activity, other_sdk;
   {
     blob::BlobReadActivity::Scan first(activity, 41, true), replica(activity, 41, false);

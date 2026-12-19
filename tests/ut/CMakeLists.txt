@@ -57,6 +57,7 @@ add_executable(kytestore_ut
   sdk/blob_sdk_test.cc
   sdk/stripe_encoder_test.cc
   service/admission_test.cc
+  service/control_plane_config_test.cc
   service/server_config_test.cc
   service/startup_settings_test.cc
   transport/control_listener_test.cc

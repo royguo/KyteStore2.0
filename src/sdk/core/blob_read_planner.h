@@ -48,6 +48,11 @@ class BlobReadPlanner {
     return {};
   }
 
+  // Reserve time for another source. On the last source only a pending map refresh needs a reserve.
+  static constexpr uint64_t SourceBudget(uint64_t remaining, bool alternatives, bool refreshed) noexcept {
+    return alternatives ? remaining / 2 : remaining - (refreshed ? 0 : remaining / 4);
+  }
+
   static constexpr size_t kMaxSegments = 64;
   struct Policy {
     size_t unit_bytes = 256U << 10;      // Target bytes per EC unit RPC. A single larger packet stays intact.

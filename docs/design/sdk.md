@@ -283,9 +283,14 @@ use one contiguous 128 KiB read. Two 4 KiB reads at those offsets can share one 
 Each sparse frame carries at most 64 runs and 1 MiB of payload. The SDK also limits the destination vectors to
 64 and applies its smaller read unit budget. The CS checks every descriptor before issuing IO and plans physical
 reads within this frame only. The owner runs up to four jobs concurrently and pins their DMA buffers through
-transmission. The frame CRC covers the per-run status table and all successful payloads. The SDK retries failed
-runs independently after a valid reply. A damaged reply requires rechecking the whole frame through individual
-reads. If the preferred disk is cooling, a replica eligible for every run can receive the entire batch.
+transmission. The frame CRC covers the per-run status table and all successful payloads.
+
+For replicated Blobs, the SDK can skip a cooling disk before sending the frame. If an issued read times out
+or its disk becomes unavailable, the SDK waits for the current workers to release their buffers. It groups
+only the affected runs that share an eligible replica and sends them together. A 64-run request needs two
+RPCs when the first disk times out and the second serves all 64 runs. Each failed disk is excluded before
+the next attempt. A valid partial reply preserves the successful runs. Single remaining runs and range-specific
+errors use individual recovery. A damaged frame requires individual verification of its runs.
 EC columns keep their original placement. Replica fallback, EC decoding and UAW tail verification share
 the original deadline and physical RPC budget.
 

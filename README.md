@@ -6,6 +6,10 @@
 
 KyteStore is a plugin-first, general-purpose distributed BLOB storage system that can power your database, object store, and more.
 
+[![KyteStore AdminServer showing disk utilization, free space and write headroom across 24 nodes](docs/guides/images/adminserver-preview.png)](docs/guides/cluster-admin.md)
+
+*The [AdminServer](docs/guides/cluster-admin.md) embeds Grafana to show capacity and write headroom across the cluster. This example uses simulated data for 192 disks.*
+
 **NOTE:**
 - KyteStore (2.0) is a rewrite of the existing commercial product KyteStore 1.0 via AI-assisted coding.
 - KyteStore is currently under active development, and all contributions are welcome.
