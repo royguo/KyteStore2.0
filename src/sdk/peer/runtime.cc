@@ -2,21 +2,13 @@
 
 #include <sys/socket.h>
 
+#include "kytestore/config/peer.h"
 #include "protocol/topology/types.h"
 #include "sdk/core/blob_runtime.h"
 namespace kytestore::blob::peer {
 bool Runtime::Configure(Options& o, bool background) {
   if (!o.advertise_ipv4 || o.read_only > 1) return false;
-  if (!o.lease_ms) o.lease_ms = 9000;
-  if (!o.timeout_ms) o.timeout_ms = 1000;
-  if (!o.idle_ms) o.idle_ms = 30000;
-  if (!o.route_cache_ms) o.route_cache_ms = background ? 2 * (o.lease_ms / 3) : 1000;
-  o.route_cache_ms = std::min(o.route_cache_ms, o.lease_ms);
-  if (!o.max_outbound) o.max_outbound = 32;
-  if (!o.max_per_peer) o.max_per_peer = std::min<uint32_t>(2, o.max_outbound);
-  if (!o.max_inbound) o.max_inbound = 64;
-  if (!o.workers) o.workers = std::min<uint32_t>(4, o.max_inbound);
-  if (!o.max_message_bytes) o.max_message_bytes = KYTESTORE_PEER_DEFAULT_MESSAGE_BYTES;
+  o = config::ResolvePeer(o, background);
   return o.lease_ms >= 150 && o.lease_ms <= kyte::coordinator::topology::kMaxLeaseMs && o.timeout_ms <= 60000 &&
          o.idle_ms <= 86400000 && o.max_outbound <= 4096 && o.max_per_peer <= o.max_outbound && o.max_inbound <= 4096 &&
          o.workers <= std::min<uint32_t>(32, o.max_inbound) && o.max_message_bytes <= (16u << 20);

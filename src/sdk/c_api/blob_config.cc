@@ -1,68 +1,115 @@
-#include <algorithm>
 #include <new>
 
 #include "common/settings.h"
-#include "common/system_util.h"
-#include "kytestore/c/blob.h"
+#include "kytestore/config/registry.h"
+#include "sdk/c_api/client_handle.h"
+
+namespace kytestore::blob {
+static constexpr kytestore_blob_status_t invalid{KYTESTORE_INVALID_ARGUMENT, KYTESTORE_OK};
+
+// A file and the typed ABI share a candidate. Borrowed strings live until StartClient
+// has parsed the endpoints and taken its immutable diagnostic snapshot.
+static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io,
+                                         kytestore_blob_cache_options_t cache, kytestore_transport_protocol_t transport,
+                                         kytestore_rdma_params_t rdma, kytestore_blob_client_t** client,
+                                         const config::Values* file = nullptr) try {
+  if (!client || *client || (transport != KYTESTORE_TRANSPORT_TCP && transport != KYTESTORE_TRANSPORT_RDMA) ||
+      cache.policy != KYTESTORE_BLOB_CACHE_LRU ||
+      (options.coordinator_endpoints.size && !options.coordinator_endpoints.data) ||
+      (cache.directory.size && !cache.directory.data))
+    return invalid;
+  config::Registry r;
+  auto copy = [](kytestore_blob_string_view_t view) {
+    return view.size ? std::string(view.data, view.size) : std::string{};
+  };
+  auto seeds = copy(options.coordinator_endpoints);
+  auto directory = copy(cache.directory);
+  std::string protocol = transport == KYTESTORE_TRANSPORT_RDMA ? "RDMA" : "TCP";
+  std::string policy = "lru";
+  auto bind = [&](const char* name, auto& value, auto fallback, const char* group, const char* help,
+                  const char* unit = "") -> config::Registry::Field& {
+    auto& f = r.Bind(name, value, group, help).Default(config::Format(fallback)).Unit(unit);
+    if (!file && value != std::decay_t<decltype(value)>{} && config::Format(value) != config::Format(fallback))
+      f.Source("api", config::Format(value));
+    return f;
+  };
+  bind("coordinator-endpoints", seeds, "", "discovery", "Comma-separated Coordinator seeds.").Required();
+  bind("transport-protocol", protocol, "TCP", "network", "First transport attempted for data streams.")
+      .Validate("TCP or RDMA", [](auto v) { return v == "TCP" || v == "RDMA"; });
+  for (auto [key, value] : {std::pair{"rdma-max-sge", &rdma.max_sge}, {"rdma-direct-depth", &rdma.direct_depth}}) {
+    auto& f =
+        r.Custom(
+             key, "network",
+             value == &rdma.max_sge ? "Scatter/gather entries per work request."
+                                    : "Outstanding direct operations per connection.",
+             [value] { return *value ? std::to_string(*value) : "auto"; },
+             [value](std::string_view s) -> std::string {
+               return s == "auto" || (config::Parse(s, *value) && *value) ? "" : "expected auto or positive count";
+             })
+            .Type("auto or integer")
+            .Default("auto");
+    if (*value) f.Source("api", std::to_string(*value));
+  }
+  auto number = [&](const char* name, auto& value, uint64_t fallback, const char* group, const char* help,
+                    const char* unit = "") -> config::Registry::Field& {
+    auto& f = bind(name, value, fallback, group, help, unit);
+    return f.Effective([&value, fallback] { return std::to_string(value ? value : fallback); }, "zero selects default");
+  };
+  number("request-timeout-ms", options.request_timeout_ms, KYTESTORE_BLOB_DEFAULT_TIMEOUT_MS, "network",
+         "Control plane request deadline.", "ms");
+  number("read-source-timeout-ms", options.read_source_timeout_ms, KYTESTORE_BLOB_DEFAULT_READ_SOURCE_TIMEOUT_MS,
+         "network", "Budget for one physical read attempt.", "ms");
+  number("read-source-cooldown-ms", options.read_source_cooldown_ms, KYTESTORE_BLOB_DEFAULT_READ_SOURCE_COOLDOWN_MS,
+         "network", "Delay before retrying an unhealthy source.", "ms");
+  number("max-memory-bytes", options.max_memory_bytes, KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES, "resources",
+         "Managed memory excluding stacks and sockets.", "bytes");
+  number("io-threads", options.io_threads, KYTESTORE_BLOB_DEFAULT_IO_THREADS, "resources",
+         "ChunkServer network threads.")
+      .Range(0, KYTESTORE_BLOB_MAX_IO_THREADS);
+  number("max-inflight-rpcs", options.max_inflight_rpcs, KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS, "resources",
+         "Maximum concurrent physical RPCs.")
+      .Range(0, KYTESTORE_BLOB_MAX_INFLIGHT_RPCS);
+  number("read-timeout-ms", io.read_timeout_ms, KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS, "network",
+         "End-to-end PRead and MultiPRead deadline.", "ms");
+  number("write-timeout-ms", io.write_timeout_ms, KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS, "network",
+         "Append admission and transmission budget.", "ms");
+  number("connections-per-disk", io.connections_per_disk, KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK, "network",
+         "Simultaneous streams to one disk, capped by max-inflight-rpcs.");
+  number("max-ec-append-batch-bytes", io.max_ec_append_batch_bytes, KYTESTORE_BLOB_DEFAULT_EC_APPEND_BATCH_BYTES,
+         "writes", "Logical byte budget for grouping complete EC stripes.", "bytes");
+  bind("chunk-cache-dir", directory, "", "cache", "Directory for this client's ephemeral SSD cache.");
+  number("chunk-cache-capacity-bytes", cache.capacity_bytes, 0, "cache", "Local cache limit. Zero disables caching.",
+         "bytes");
+  number("chunk-cache-block-bytes", cache.block_bytes, KYTESTORE_BLOB_DEFAULT_CACHE_BLOCK_BYTES, "cache",
+         "Logical chunk bytes per eviction file, a multiple of 4096.", "bytes");
+  bind("chunk-cache-policy", policy, "lru", "cache", "Order of local cache eviction.").Validate("lru", [](auto v) {
+    return v == "lru";
+  });
+  if (file && !r.Resolve(*file).empty()) return invalid;
+  options.coordinator_endpoints = {seeds.data(), seeds.size()};
+  cache.directory = {directory.data(), directory.size()};
+  transport = protocol == "RDMA" ? KYTESTORE_TRANSPORT_RDMA : KYTESTORE_TRANSPORT_TCP;
+  return StartClient(options, io, cache, transport, rdma, client, r);
+} catch (const std::bad_alloc&) {
+  return {KYTESTORE_OUT_OF_MEMORY, KYTESTORE_OK};
+} catch (...) {
+  return {KYTESTORE_INTERNAL, KYTESTORE_OK};
+}
+}  // namespace kytestore::blob
+
+kytestore_blob_status_t kytestore_blob_client_init_with_rdma_params(
+    kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
+    kytestore_transport_protocol_t transport, kytestore_rdma_params_t rdma, kytestore_blob_client_t** client) {
+  return kytestore::blob::Configure(options, io, cache, transport, rdma, client);
+}
 
 kytestore_blob_status_t kytestore_blob_client_init_from_file(kytestore_blob_string_view_t path,
                                                              kytestore_blob_client_t** client) try {
-  constexpr kytestore_blob_status_t invalid{KYTESTORE_INVALID_ARGUMENT, KYTESTORE_OK};
-  if (!client || *client || !path.data || !path.size) return invalid;
+  if (!client || *client || !path.data || !path.size) return kytestore::blob::invalid;
   kyte::config::Settings::Values file;
   auto status = kyte::config::Settings::ReadYaml({path.data, path.size}, file);
   if (!status.ok()) return {static_cast<kytestore_status_t>(status.code), KYTESTORE_OK};
-  kytestore_blob_sdk_options_t options{};
-  auto transport_protocol = KYTESTORE_TRANSPORT_TCP;
-  kytestore_rdma_params_t rdma{};
-  kytestore_blob_io_options_t io{};
-  kytestore_blob_cache_options_t cache{};
-  const std::pair<std::string_view, uint32_t*> numbers[] = {
-      {"request-timeout-ms", &options.request_timeout_ms},
-      {"read-source-timeout-ms", &options.read_source_timeout_ms},
-      {"read-source-cooldown-ms", &options.read_source_cooldown_ms},
-      {"chunk-cache-block-bytes", &cache.block_bytes},
-      {"io-threads", &options.io_threads},
-      {"max-inflight-rpcs", &options.max_inflight_rpcs},
-      {"read-timeout-ms", &io.read_timeout_ms},
-      {"write-timeout-ms", &io.write_timeout_ms},
-      {"connections-per-disk", &io.connections_per_disk},
-      {"max-ec-append-batch-bytes", &io.max_ec_append_batch_bytes}};
-  for (const auto& [key, value] : file) {
-    if (key == "coordinator-endpoints") {
-      options.coordinator_endpoints = {value.data(), value.size()};
-    } else if (key == "transport-protocol") {
-      if (value == "RDMA")
-        transport_protocol = KYTESTORE_TRANSPORT_RDMA;
-      else if (value != "TCP")
-        return invalid;
-    } else if (key == "rdma-max-sge" || key == "rdma-direct-depth") {
-      uint64_t n = 0;
-      if (value != "auto" && (!kytestore::SystemUtil::ParseUnsigned(value, n) || !n || n > UINT32_MAX)) return invalid;
-      (key == "rdma-max-sge" ? rdma.max_sge : rdma.direct_depth) = uint32_t(n);
-    } else if (key == "chunk-cache-policy") {
-      if (value != "lru") return invalid;
-    } else if (key == "chunk-cache-dir") {
-      cache.directory = {value.data(), value.size()};
-    } else {
-      uint64_t n;
-      if (!kytestore::SystemUtil::ParseUnsigned(value, n)) return invalid;
-      if (key == "chunk-cache-capacity-bytes") {
-        cache.capacity_bytes = n;
-        continue;
-      }
-      if (key == "max-memory-bytes") {
-        options.max_memory_bytes = n;
-        continue;
-      }
-      auto member =
-          std::find_if(std::begin(numbers), std::end(numbers), [&](auto& field) { return field.first == key; });
-      if (member == std::end(numbers) || n > UINT32_MAX) return invalid;
-      *member->second = n;
-    }
-  }
-  // Both public entry points validate the same options and copy the seeds before returning a live client.
-  return kytestore_blob_client_init_with_rdma_params(options, io, cache, transport_protocol, rdma, client);
+  return kytestore::blob::Configure({}, {}, {}, KYTESTORE_TRANSPORT_TCP, {}, client, &file);
 } catch (const std::bad_alloc&) {
   return {KYTESTORE_OUT_OF_MEMORY, KYTESTORE_OK};
 } catch (...) {

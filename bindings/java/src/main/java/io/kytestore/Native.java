@@ -36,6 +36,7 @@ final class Native {
     static native void truncate(long client, long high, long low, long length);
     static native long ftruncate(long client, long high, long low, long before);
     static native void delete(long client, long high, long low);
+    static native byte[] configJson(long client);
     static native String metrics(long client);
     static native void changeLease(long client, int ns, byte[] resource, int action, long owner, long fence,
                                     int ttlMs, long high, long low, long[] state);

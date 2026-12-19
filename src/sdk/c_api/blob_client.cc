@@ -8,6 +8,7 @@
 #include "coordinator/membership.h"
 #include "kytestore/c/blob.h"
 #include "kytestore/c/io_limits.h"
+#include "kytestore/config/registry.h"
 #include "metaserver/blob_usage.h"
 #include "sdk/c_api/client_handle.h"
 #include "sdk/core/blob_directory.h"
@@ -221,15 +222,12 @@ kytestore_blob_status_t kytestore_blob_client_init_with_transport(kytestore_blob
                                                                   kytestore_blob_client_t** client) {
   return kytestore_blob_client_init_with_rdma_params(options, io, cache, transport_protocol, {}, client);
 }
-kytestore_blob_status_t kytestore_blob_client_init_with_rdma_params(kytestore_blob_sdk_options_t options,
-                                                                    kytestore_blob_io_options_t io,
-                                                                    kytestore_blob_cache_options_t cache,
-                                                                    kytestore_transport_protocol_t transport_protocol,
-                                                                    kytestore_rdma_params_t params,
-                                                                    kytestore_blob_client_t** client) {
-  if (transport_protocol != KYTESTORE_TRANSPORT_TCP && transport_protocol != KYTESTORE_TRANSPORT_RDMA)
-    return BlobClient::Invalid;
-  if (cache.policy != KYTESTORE_BLOB_CACHE_LRU) return BlobClient::Invalid;
+kytestore_blob_status_t kytestore::blob::StartClient(kytestore_blob_sdk_options_t options,
+                                                     kytestore_blob_io_options_t io,
+                                                     kytestore_blob_cache_options_t cache,
+                                                     kytestore_transport_protocol_t transport_protocol,
+                                                     kytestore_rdma_params_t params, kytestore_blob_client_t** client,
+                                                     config::Registry& registered) {
   if (cache.directory.size && (!cache.directory.data || memchr(cache.directory.data, 0, cache.directory.size)))
     return BlobClient::Invalid;
   if (bool(cache.directory.size) != bool(cache.capacity_bytes) ||
@@ -255,7 +253,20 @@ kytestore_blob_status_t kytestore_blob_client_init_with_rdma_params(kytestore_bl
 #endif
     }
     runtime->directory.PrimeOperationIds();
-    *client = new kytestore_blob_client{std::move(runtime)};
+    registered.At("connections-per-disk")
+        .Effective([&] { return std::to_string(runtime->disks.PerDiskLimit()); },
+                   runtime->disks.PerDiskLimit() < (io.connections_per_disk
+                                                        ? io.connections_per_disk
+                                                        : uint32_t{KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK})
+                       ? "max-inflight-rpcs"
+                       : "zero selects default")
+        .DependsOn({"max-inflight-rpcs"});
+    const auto batches = runtime->disks.ReadBatchLimit();
+    registered.Observe("read-batch-limit", batches, batches, "runtime", "Maximum simultaneous sparse read batches.")
+        .Source("derived")
+        .Default("auto")
+        .DependsOn({"io-threads", "connections-per-disk", "max-inflight-rpcs"});
+    *client = new kytestore_blob_client{config::Json(registered.Rows()), std::move(runtime)};
     return BlobClient::Ok;
   } catch (const std::length_error&) {
     return {KYTESTORE_LENGTH_OVERFLOW, KYTESTORE_OK};
@@ -273,6 +284,18 @@ kytestore_blob_status_t kytestore_blob_probe_and_set_params(kytestore_blob_clien
 #else
   return {KYTESTORE_UNSUPPORTED, KYTESTORE_OK};
 #endif
+}
+kytestore_blob_status_t kytestore_blob_config_json(kytestore_blob_client_t* client, char* output, size_t capacity,
+                                                   size_t* required) {
+  if (required) *required = 0;
+  if (!client) return BlobClient::Closed;
+  if (!required || (!output && capacity)) return BlobClient::Invalid;
+  *required = client->config_json.size() + 1;
+  if (output) {
+    if (capacity < *required) return BlobClient::Invalid;
+    std::memcpy(output, client->config_json.c_str(), *required);
+  }
+  return BlobClient::Ok;
 }
 kytestore_blob_status_t kytestore_blob_metrics_text(kytestore_blob_client_t* client, char* output, size_t capacity,
                                                     size_t* required) {
