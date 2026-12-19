@@ -67,7 +67,7 @@ Check the service state, busy workers, TCP accept backlog and membership store's
 
 | Tab | How to use it |
 | --- | --- |
-| **Configuration** | Filter by setting name. Read the effective value, where it came from, and whether it applies at startup or can change at runtime. Credential values are redacted. [Example showing the port setting and its source](images/configuration.png) |
+| **Configuration** | Filter by name or group and select **Overrides only**. Compare the [effective value](configuration.md) with the requested value and default. Check the source, limiting reason and update mode. Credential values are redacted. [Example showing the port setting and its source](images/configuration.png) |
 | **Metrics** | Filter by metric name or series label. Select **Refresh** for the latest published snapshot or **OpenMetrics** for the full text at `/metrics`. MS and Coordinator sample counters every five seconds. CS reuses its metrics report, published every 30 seconds by default. Check `kytestore_metrics_snapshot_timestamp_seconds` for freshness and `disk_id` to identify the disk. [Example showing queue depths by disk](images/metrics.png) |
 | **Logs** | Open the tab for the latest entries. Select **Earlier entries** to walk backward and **Refresh to latest** to return to the tail. Each page contains up to 100 entries and 64 KiB of log text. |
 
@@ -80,7 +80,7 @@ The same management port exposes these read-only endpoints for terminal use.
 ```sh
 base=http://127.0.0.1:19101
 curl -fsS "$base/api/status"
-curl -fsS "$base/api/config"
+curl -fsS "$base/api/config/details"
 curl -fsS "$base/metrics"
 curl -fsS "$base/api/logs"
 ```

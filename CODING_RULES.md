@@ -18,6 +18,17 @@ Cover every reproduced development defect with a regression that runs in the sta
 
 During large local builds and after test runs, check available disk space and periodically remove obsolete build directories and temporary test data. Before retiring a local experiment worktree or branch, check for uncommitted files and commits unique to the experiment. Keep the small reports needed for review.
 
+## Configuration registration
+
+- Register every operator or application configuration parameter in its owning module with [`kytestore::config::Registry`](include/kytestore/config/registry.h). This applies to services, storage providers, the console, SDKs and plugins. Installed plugins link `KyteStore::config`. Keep command verbs and per-request data separate from instance configuration.
+- Declare one canonical key, group, type, plain-English description, unit, default or required status, constraints, accepted environment name and any alias. Keep the static default in the owning options type. Bind it with `Bind`, use `Custom` for domain codecs, and register typed API inputs with `Observe` or `MarkApiInputs`. Never maintain parallel lists of defaults, flags, help text, log fields or dashboard rows.
+- Bind a fresh candidate per instance. Resolve file, environment and explicit arguments in increasing precedence. Reject unknown keys, duplicates within a source, invalid overrides, missing dependencies and cycles. Use `Automatic` for computed defaults, name the dependencies and explicit sentinel, and use the static fallback only when the computation has no result. For an existing resource planner, use `DependsOn` and `Effective` to report its decision and limiting reason. Keep the planner as the sole owner of the calculation.
+- Validate cross-field invariants before publishing a candidate. Readers use the resulting typed options directly. Keep parsing, dependency traversal, formatting and logging off the request path. Mark a field `Dynamic` only when the module implements safe runtime changes. Publish refreshed settings only after applying the change successfully.
+- Mark credentials, secret-bearing locations and credential file paths `Sensitive`. Export only redacted snapshots, including defaults, requested values and error paths. Keep secrets out of reasons, logs, templates, dashboards, traces and metric labels. SDKs expose diagnostics per instance without opening a listener.
+- Generate startup reports, help, templates, dry-run output and read-only diagnostics from the registration. Offline checks must never initialize persistent state, bind listeners or start workers. Add tests for precedence, computed and explicit defaults, range failures, redaction, runtime updates and agreement between reported and applied settings as applicable. Update the [configuration guide](docs/guides/configuration.md) for user-facing changes.
+
+For a minimal working example of a computed default and an explicit override, see the [registry tests](tests/ut/common/config/registry_test.cc). The [MetaServer declarations](src/metaserver/registration.h) show how to report a limit applied by an existing planner.
+
 ## C and C++ code
 
 - Use Google C++ style and the repository's `.clang-format` with clang-format 16. The line limit is 120 columns. Keep long protocol strings and other indivisible literals byte-exact. Build and test with Clang and libc++. Keep implementation code compatible with libstdc++.

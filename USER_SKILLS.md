@@ -63,6 +63,8 @@ For a new local deployment follow the [single-node quickstart](docs/design/quick
 
 ## Parameters and tuning
 
+Use [effective configuration](docs/guides/configuration.md) to identify supported keys and their current sources. Run the deployed binary with `--check-config` before a restart and compare `--dump-config=json` with the running process. Inspect the limiting reason before raising a budget. Keep credential values and private configuration files out of reports.
+
 Record the effective settings and baseline for the same workload before editing configuration. Change one parameter at a time. Compare successful operations per second, throughput, p50 and p99 latency, errors, CPU, memory and NIC use. Restore the previous setting if it increases errors or memory pressure. Keep the [public SDK options](include/kytestore/cpp/sdk.h) for the deployed release at hand.
 
 | Observation | Setting or action | Verification |
