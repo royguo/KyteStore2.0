@@ -67,6 +67,8 @@ enum class ChunkServerConfigLoader::Key {
   OpenHandles,
   SpdkHandleCache,
   FdReserve,
+  Cpus,
+  Backpressure,
   Cpu,
   Helpers,
   Numa,
@@ -178,6 +180,10 @@ std::span<const ChunkServerConfigLoader::Option> ChunkServerConfigLoader::Option
       {Key::SpdkHandleCache, "spdk-handle-cache-mib", "storage", "Memory limit for cached SPDK handles", "integer",
        "MiB"},
       {Key::FdReserve, "fd-reserve", "storage", "File descriptors reserved outside the disk backend", "integer", ""},
+      {Key::Cpus, "cpus", "placement", "CPU budget including the RTC owner, zero keeps static defaults", "integer",
+       "cores"},
+      {Key::Backpressure, "backpressure", "admission", "Adaptive foreground admission: off, observe or auto", "string",
+       ""},
       {Key::Cpu, "cpu", "placement", "Logical CPU of the disk owner", "string", ""},
       {Key::Helpers, "helper-cpus", "placement", "Comma separated logical CPUs for helper threads", "string", ""},
       {Key::Numa, "numa-node", "placement", "Preferred NUMA node", "string", ""},
@@ -314,6 +320,18 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
     c.disk_meta_dir = text;
     return {};
   }
+  if (key == Key::Backpressure) {
+    using kytestore::admission::Mode;
+    if (text == "off")
+      c.rpc.admission.backpressure = Mode::Off;
+    else if (text == "observe")
+      c.rpc.admission.backpressure = Mode::Observe;
+    else if (text == "auto")
+      c.rpc.admission.backpressure = Mode::Auto;
+    else
+      return {Code::kInvalidArgument, "backpressure must be off, observe or auto"};
+    return {};
+  }
   if (key == Key::Helpers) {
     if (text.empty()) return {Code::kInvalidArgument, "empty helper CPU list"};
     c.placement.helper_cpus.clear();
@@ -430,6 +448,10 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
     case Key::AdminConnections:
       c.admin.max_connections = n;
       break;
+    case Key::Cpus:
+      if (n > 1024) return {Code::kInvalidArgument, "cpus exceeds 1024"};
+      c.placement.cpus = n;
+      break;
     case Key::Inflight:
       c.rpc.admission.max_inflight = n;
       break;
@@ -538,26 +560,76 @@ void ChunkServerConfigLoader::Register(kytestore::config::Registry& registry, Ch
     for (char ch : std::string_view(option.name))
       env += ch == '-' ? '_' : char(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch);
     const auto k = option.key;
-    registry
-        .Custom(
-            option.name, option.group, option.help,
-            [&c, k] {
-              if (k == Key::MetricsUrl) return c.metrics.remote_write_url;
-              if (k == Key::MetricsToken) return c.metrics.bearer_token_file;
-              if (k == Key::MetricsCa) return c.metrics.ca_file;
-              return Value(c, k);
-            },
-            [&c, &failure, k](std::string_view text) {
-              failure = Assign(c, k, text);
-              return failure.ok()              ? std::string{}
-                     : failure.message.empty() ? std::string("invalid value")
-                                               : failure.message;
-            })
-        .Type(option.type)
-        .Unit(option.unit)
-        .Env(env)
-        .Dynamic(IsOnline(k, true, true))
-        .Sensitive(k == Key::MetricsToken || k == Key::MetricsCa || k == Key::MetricsUrl);
+    auto& field = registry
+                      .Custom(
+                          option.name, option.group, option.help,
+                          [&c, k] {
+                            if (k == Key::MetricsUrl) return c.metrics.remote_write_url;
+                            if (k == Key::MetricsToken) return c.metrics.bearer_token_file;
+                            if (k == Key::MetricsCa) return c.metrics.ca_file;
+                            return Value(c, k);
+                          },
+                          [&c, &failure, k](std::string_view text) {
+                            failure = Assign(c, k, text);
+                            return failure.ok()              ? std::string{}
+                                   : failure.message.empty() ? std::string("invalid value")
+                                                             : failure.message;
+                          })
+                      .Type(option.type)
+                      .Unit(option.unit)
+                      .Env(env)
+                      .Dynamic(IsOnline(k, true, true))
+                      .Sensitive(k == Key::MetricsToken || k == Key::MetricsCa || k == Key::MetricsUrl);
+    // Only opt in to automatic sizing with an explicit CPU budget. Registry
+    // resolves prerequisites first, so overrides also size dependent limits.
+    if (k == Key::Backpressure) {
+      field.Automatic(
+          {"cpus"},
+          [&c]() -> std::optional<std::string> {
+            if (!c.placement.cpus) return {};
+            return "auto";
+          },
+          "default");
+    } else if (k == Key::Inflight) {
+      field.Automatic({"cpus", "io-depth"}, [&c]() -> std::optional<std::string> {
+        if (!c.placement.cpus) return {};
+        return std::to_string(std::max<uint64_t>(64, uint64_t(c.spdk.max_inflight_io) * 8));
+      });
+    } else if (k == Key::IoDepth) {
+      field.Automatic(
+          {"cpus", "memory-limit-mib", "spdk-memory-mib", "batch-pages"}, [&c]() -> std::optional<std::string> {
+            if (!c.placement.cpus || !c.spdk.batch_pages) return {};
+            // SPDK warms both the device and request pools with one batch per
+            // slot. Bound each pool to 1/16 of the runtime at startup.
+            const uint64_t slots = (uint64_t(c.spdk.memory_mib) << 16) / (uint64_t(c.spdk.batch_pages) * kPageBytes);
+            const auto demand = std::min<uint64_t>(c.memory.limit_bytes >> 25, 32 * c.placement.cpus);
+            return std::to_string(std::min(slots, std::clamp<uint64_t>(demand, 16, 128)));
+          });
+    } else if (k == Key::SpdkMemory) {
+      field.Automatic({"cpus", "memory-limit-mib"}, [&c]() -> std::optional<std::string> {
+        if (!c.placement.cpus) return {};
+        return std::to_string(std::clamp<uint64_t>(c.memory.limit_bytes >> 23, 256, 1024));
+      });
+    } else if (k == Key::RequestDmaMemory) {
+      field.Automatic({"cpus", "spdk-memory-mib"}, [&c]() -> std::optional<std::string> {
+        if (!c.placement.cpus) return {};
+        return std::to_string(std::clamp<uint64_t>(c.spdk.memory_mib / 2, 128, 512));
+      });
+    } else if (k == Key::Connections || k == Key::MetadataMemory || k == Key::TailCache || k == Key::InflightBytes ||
+               k == Key::ReadQps || k == Key::WriteQps) {
+      field.Automatic({"cpus", "memory-limit-mib"}, [&c, k]() -> std::optional<std::string> {
+        const uint64_t cpus = c.placement.cpus;
+        if (!cpus) return {};
+        const uint64_t mib = c.memory.limit_bytes >> 20;
+        // A disk still has a single RTC owner. Additional helper cores do
+        // not warrant unconstrained queue growth.
+        if (k == Key::Connections) return std::to_string(std::clamp<uint64_t>(mib * 2, 256, 200000));
+        if (k == Key::MetadataMemory || k == Key::TailCache)
+          return std::to_string(std::clamp<uint64_t>(mib / 16, 16, 1024));
+        if (k == Key::InflightBytes) return std::to_string(std::clamp<uint64_t>(mib / 4, 160, 1024) << 20);
+        return "0";
+      });
+    }
   }
 }
 Result ChunkServerConfigLoader::Parse(std::span<const std::string_view> args, ChunkServerConfig& output,
@@ -601,6 +673,7 @@ Result ChunkServerConfigLoader::Parse(std::span<const std::string_view> args, Ch
   for (auto& row : rows) {
     if (row.source == "command-line") c.origins[row.name] = ConfigOrigin::CommandLine;
     if (row.source == "environment") c.origins[row.name] = ConfigOrigin::Environment;
+    if (row.source == "derived") c.origins[row.name] = ConfigOrigin::Derived;
     if (row.source == "file") c.origins[row.name] = ConfigOrigin::File;
   }
   c.startup = std::make_shared<const kytestore::config::Snapshot>(std::move(rows));
@@ -663,6 +736,7 @@ uint64_t SpdkOptionsValidator::LogicalCapacity(const SpdkChunkOptions& o) {
 bool ChunkServerConfigLoader::IsOnline(Key key, bool host, bool metrics) {
   switch (key) {
     case Key::ControlQps:
+    case Key::Backpressure:
     case Key::ReadQps:
     case Key::WriteQps:
     case Key::ReadRate:
@@ -950,6 +1024,10 @@ std::string ChunkServerConfigLoader::Value(const ChunkServerConfig& c, Key k) {
       return number(c.rpc.connections.stack_bytes >> 10);
     case Key::AdminConnections:
       return number(c.admin.max_connections);
+    case Key::Cpus:
+      return number(c.placement.cpus);
+    case Key::Backpressure:
+      return std::string(kytestore::admission::Name(c.rpc.admission.backpressure));
     case Key::Inflight:
       return number(c.rpc.admission.max_inflight);
     case Key::InflightBytes:

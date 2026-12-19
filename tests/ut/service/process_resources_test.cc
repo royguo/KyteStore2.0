@@ -43,6 +43,16 @@ class ResourceTest {
     ProcessResourceReport report;
     assert(ProcessResources::Inspect(config, report).ok());
     assert(CPU_ISSET(report.owner_cpu, &original));
+    {
+      ProcessResourceReport budgeted;
+      config.placement.cpus = 1;
+      assert(ProcessResources::Inspect(config, budgeted).ok());
+      assert(budgeted.shared_cpu && budgeted.helper_cpus.size() == 1 &&
+             int(budgeted.helper_cpus.front()) == budgeted.owner_cpu);
+      config.placement.cpus = report.allowed_cpus.size() + 1;
+      assert(ProcessResources::Inspect(config, budgeted).code == Code::kInvalidArgument);
+      config.placement.cpus = 0;
+    }
     assert(report.required_fds <= report.fd_limit && report.helper_cpus.size() > 0);
     assert(!std::filesystem::exists(directory + "/meta"));
     // Blob handles share the image FD. Directory entries do not affect its budget.

@@ -125,6 +125,17 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
       if (cpu >= CPU_SETSIZE || !CPU_ISSET(cpu, &allowed) || int(cpu) == found.owner_cpu)
         return {Code::kInvalidArgument, "helper CPUs must be allowed and exclude owner CPU"};
     }
+  if (auto budget = c.placement.cpus) {
+    if (budget > found.allowed_cpus.size()) return {Code::kInvalidArgument, "cpus exceeds allowed CPU affinity"};
+    if (!c.placement.helper_cpus.empty() && found.helper_cpus.size() >= budget)
+      return {Code::kInvalidArgument, "owner and helper CPUs exceed cpus"};
+    if (budget == 1) {
+      found.helper_cpus = {static_cast<unsigned>(found.owner_cpu)};
+      found.shared_cpu = true;
+    } else if (found.helper_cpus.size() >= budget) {
+      found.helper_cpus.resize(budget - 1);
+    }
+  }
   struct rlimit files {};
   if (::getrlimit(RLIMIT_NOFILE, &files)) return {Code::kIoError, "read NOFILE limit"};
   found.fd_limit = files.rlim_cur;

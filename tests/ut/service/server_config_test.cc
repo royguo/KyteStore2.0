@@ -20,6 +20,28 @@ class ConfigTest {
   static void Run() {
     ChunkServerConfig c;
     {
+      using kytestore::admission::Mode;
+      assert(Parse({"0", "--memory-limit-mib=4096", "--cpus=2"}, c).ok());
+      assert(c.rpc.admission.backpressure == Mode::Auto && c.spdk.max_inflight_io == 64);
+      assert(c.rpc.admission.max_inflight == 512 && c.rpc.admission.read.max_qps == 0);
+      assert(c.origins.at("io-depth") == ConfigOrigin::Derived &&
+             c.origins.at("backpressure") == ConfigOrigin::Derived);
+      assert(Parse({"0", "--cpus=3", "--memory-limit-mib=4096", "--spdk-memory-mib=128"}, c).ok());
+      assert(c.spdk.max_inflight_io == 32 && c.spdk.request_dma_mib == 128);
+      assert(Parse({"0", "--cpus=4", "--memory-limit-mib=4096", "--batch-pages=256"}, c).ok());
+      assert(c.spdk.max_inflight_io == 32 && c.spdk.memory_mib == 512);
+      assert(Parse({"0", "--backpressure=observe", "--max-read-qps=42", "--io-depth=12", "--cpus=2"}, c).ok());
+      assert(c.rpc.admission.backpressure == Mode::Observe && c.rpc.admission.read.max_qps == 42);
+      assert(c.rpc.admission.max_inflight == 96 && c.spdk.max_inflight_io == 12);
+      assert(ChunkServerConfigLoader::AssignOnline(c, "backpressure", "auto", true, true).ok());
+      assert(c.rpc.admission.backpressure == Mode::Auto);
+      assert(!ChunkServerConfigLoader::AssignOnline(c, "cpus", "1", true, true).ok());
+      assert(!Parse({"0", "--backpressure=slow"}, c).ok());
+      assert(!Parse({"0", "--cpus=1025"}, c).ok());
+      assert(Parse({"0", "--backpressure=auto"}, c).ok() && c.rpc.admission.backpressure == Mode::Auto);
+      assert(Parse({"0"}, c).ok() && c.rpc.admission.backpressure == Mode::Off);
+    }
+    {
       ChunkServerConfig engine;
       assert(Parse({"0", "--io-engine=spdk-aio"}, engine).ok());
       assert(ChunkServerConfigLoader::BackendName(engine) == "spdk-aio");

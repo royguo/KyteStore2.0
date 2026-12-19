@@ -1,3 +1,5 @@
+#include "transport/photon_admission.h"
+
 #include <photon/net/socket.h>
 #include <photon/photon.h>
 #include <photon/thread/thread.h>
@@ -115,6 +117,96 @@ class AdmissionTest {
     char byte;
     const auto received = stalled->recv(&byte, 1);
     assert(received == 0 || (received < 0 && errno == ECONNRESET));
+  }
+  static void AdaptiveQueue() {
+    using namespace kytestore::admission;
+    using Outcome = PhotonAdmission::Result;
+    PhotonAdmission gate;
+    Mode mode = Mode::Observe;
+    bool stop = false;
+    uint64_t active = 1, used = 128;
+    auto enter = [&](uint64_t bytes = 128, uint64_t timeout = 1000000, bool control = false) {
+      return gate.Wait(mode, stop, active, used, 2, 256, {bytes, timeout, control}, [] { return Load{}; });
+    };
+    assert(enter() == Outcome::Ready && gate.stats().would_wait == 1 && !gate.stats().waits);
+    mode = Mode::Auto;
+    assert(enter(128, 1000) == Outcome::Busy && gate.stats().expired == 1);
+    assert(enter(257) == Outcome::Ready);  // Hard check reports oversized requests.
+    auto run = [&](Outcome expected) {
+      auto* worker = photon::thread_create11([&, expected] { assert(enter() == expected); });
+      auto* join = photon::thread_enable_join(worker);
+      photon::thread_yield_to(worker);
+      assert(gate.stats().queued == 1 && gate.stats().queued_bytes == 128);
+      return join;
+    };
+    auto* waking = run(Outcome::Waited);
+    assert(enter(129) == Outcome::Busy && gate.stats().overflow == 1);
+    assert(enter(128, 1000000, true) == Outcome::Ready);  // Last slot goes to control.
+    active = used = 0;
+    gate.Notify();
+    photon::thread_join(waking);
+    active = 1;
+    auto* disabled = run(Outcome::Waited);
+    mode = Mode::Off;
+    gate.Reset();
+    photon::thread_join(disabled);
+    mode = Mode::Auto;
+    active = 2;
+    auto* create = photon::thread_create11([&] { assert(enter(128, 1000000, true) == Outcome::Waited); });
+    auto* control_join = photon::thread_enable_join(create);
+    photon::thread_yield_to(create);
+    assert(gate.stats().queued == 1);
+    active = 1;
+    gate.Notify();
+    photon::thread_join(control_join);
+    PhotonAdmission::Capacity pool{1, 1};
+    auto* allocation = photon::thread_create11([&] {
+      assert(gate.Wait(mode, stop, active, used, 2, 256, {128, 1000000, true, &pool}, [] { return Load{}; }) ==
+             Outcome::Waited);
+    });
+    auto* allocation_join = photon::thread_enable_join(allocation);
+    photon::thread_yield_to(allocation);
+    assert(gate.stats().queued == 1);
+    assert(enter(128, 1000000, true) == Outcome::Ready);
+    --pool.active;
+    gate.Notify();
+    photon::thread_join(allocation_join);
+    auto* cancelled = run(Outcome::Stopped);
+    stop = true;
+    gate.Reset();
+    photon::thread_join(cancelled);
+    assert(!gate.stats().queued && !gate.stats().queued_bytes && gate.stats().waits == 6);
+  }
+  static void AdaptiveFraming() {
+    GateFS fs;
+    LocalChunkStore store(fs);
+    PhotonChunkServer server(store);
+    auto config = server.GetAdmissionConfig();
+    config.max_inflight = 2;
+    config.backpressure = kytestore::admission::Mode::Auto;
+    Check(server.UpdateAdmissionConfig(config));
+    Check(server.Start());
+    PhotonChunkClient first, second;
+    Check(first.Connect("127.0.0.1", server.port()));
+    Check(second.Connect("127.0.0.1", server.port()));
+    Check(first.Create(1));
+    const auto uid = kytestore::tests::ObservedUid(first, 1);
+    fs.gate = true;
+    Writer writer{first};
+    auto* join = photon::thread_enable_join(photon::thread_create11(&Writer::Run, &writer));
+    WaitEntered(fs);
+    Check(second.Create(2));  // Control remains available while data is gated.
+    assert(second.Append(1, uid, 8, "not committed").code == Code::kBusy);
+    assert(server.GetAdmissionSnapshot().pressure.expired == 1 && fs.writes == 1);
+    fs.release = true;
+    photon::thread_join(join);
+    Check(writer.result);
+    std::string output;
+    Check(second.Read(1, 0, 8, output));
+    assert(output == "accepted" && !server.GetAdmissionSnapshot().inflight);
+    first.Close();
+    second.Close();
+    server.Stop();
   }
   static void BusyAndFraming() {
     GateFS fs;
@@ -401,6 +493,8 @@ class AdmissionTest {
 };
 int Entry(int, char**) {
   assert(photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE) == 0);
+  AdmissionTest::AdaptiveQueue();
+  AdmissionTest::AdaptiveFraming();
   AdmissionTest::BusyAndFraming();
   AdmissionTest::DeadlineStartsOnFirstByte();
   AdmissionTest::DisconnectAndDrainTimeout();

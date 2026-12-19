@@ -1318,6 +1318,37 @@ class ReliabilitySuite:
         node.stop()
         self.record("directional_bandwidth", bytes=len(data), limit_mib_s=1, retry_verified=True)
 
+    def adaptive_admission(self):
+        node = self.node("adaptive-admission")
+        # Hold one read forever. Leave the other admission for control, then
+        # verify that a rejected append was drained but never reached storage.
+        node.start([("aio.hang", 1000000, 0, 1, 24, 0)],
+                   extra=["--backpressure=auto", "--max-inflight=2", "--request-timeout-us=3000000"])
+        payload = pattern(self.seed, 638, 2 * PAYLOAD)
+        node.put(1, payload)
+        node.put(2, payload)
+        suffix = b"never committed"
+        with node.connect() as held, node.connect() as stream:
+            node.arm()
+            held.sendall(frame(3, 1, 0, PAYLOAD))
+            node.wait_hit("aio.hang")
+            code, _ = node.call(2, 2, len(payload), len(suffix), suffix, stream=stream)
+            require(code == 8, "saturated append must return Busy before mutation")
+            require(decode_info(node.ok(7, 2, stream=stream))[0] == len(payload), "control admission or framing lost")
+            before = node.stats()
+            require(before["pressure_expired"] == 1 and not before["pressure_queued"], "leaked expired waiter")
+            node.configure(backpressure="observe")
+            require(node.ok(3, 2, 0, PAYLOAD, stream=stream) == payload[:PAYLOAD], "observe blocked a healthy read")
+            node.configure(backpressure="off")
+            require(node.stats()["pressure_waits"] == before["pressure_waits"], "observe queued foreground IO")
+            node.stop(crash=True)
+        node.start(extra=["--backpressure=auto"])
+        require(node.verify(2, payload, len(payload))["length"] == len(payload), "rejected append survived restart")
+        node.ok(2, 2, len(payload), len(suffix), suffix)
+        node.verify(2, payload + suffix, len(payload) + len(suffix))
+        node.stop()
+        self.record("adaptive_admission", recovered=True, busy_before_mutation=True, control_available=True)
+
     def hang(self, operation):
         node = self.node("no-completion-" + operation)
         node.start(rules=[("aio.hang", 1000000, 0, 1, 24, 0)])
@@ -2524,6 +2555,7 @@ class ReliabilitySuite:
             self.flush_error(site)
         self.crash_during_flush()
         self.shutdown_with_late_completion()
+        self.adaptive_admission()
         self.hang("read")
         self.hang("append")
         self.seal_footer_recovery()

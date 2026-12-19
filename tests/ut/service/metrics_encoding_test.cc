@@ -133,6 +133,8 @@ int Entry(int, char**) {
     assert(std::bit_cast<uint64_t>(series.samples(0).value()) == uint64_t{0x7ff0000000000002});
   options.cluster = "quoted\"\\label";
   const auto text = MetricsEncoder::OpenMetrics(snapshot, options);
+  assert(text.find("kytestore_chunkserver_backpressure_waits_total") != text.npos);
+  assert(text.find("kytestore_chunkserver_backpressure_limit_bytes") != text.npos);
   assert(text.ends_with("# EOF\n"));
   assert(text.find("# TYPE kytestore_chunkserver_requests counter\n") != text.npos);
   assert(text.find("cluster=\"quoted\\\"\\\\label\"") != text.npos);
@@ -184,8 +186,10 @@ int Entry(int, char**) {
   // repair limiter adds one wait counter and one series per transfer role.
   constexpr size_t scrub_series = 13 + 9 + 1 + RepairTrafficStats::kNames.size();
   constexpr size_t heartbeat_series = 2 * 13;
-  assert(size_t(request.timeseries_size()) <
-         587 + 6 * 8 + kytestore::client::kRepairNames.size() * 4 + scrub_series + heartbeat_series);
+  // Five gauges, seven counters and the extra admission decision.
+  constexpr size_t backpressure_series = 5 + 7 + 1;
+  assert(size_t(request.timeseries_size()) < 587 + 6 * 8 + kytestore::client::kRepairNames.size() * 4 + scrub_series +
+                                                 heartbeat_series + backpressure_series);
   std::cout << "saturated series=" << request.timeseries_size() << " remote_write_bytes=" << decoded.size() << '\n';
   options.node = "writer\"\\rack\n7";
   options.cluster = "cluster\\west";
