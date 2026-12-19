@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+
 #include "blob_executor.h"
 #include "blob_read_planner.h"
 #include "blob_recovery_read_planner.h"
@@ -44,16 +46,21 @@ class BlobIo {
   using Op = BlobDirectory::Wire::Op;
   class MultiReadPass;
   // Cache only data admitted by a published read map. A private writer or mutable UAW tail uses its normal proofs.
-  uint64_t CacheRevision(const kyte::meta::ReadSlice& slice, uint64_t unit_offset, size_t length) const {
-    if (writer_ || !read_map_) return 0;
+  uint64_t CacheRevision(const BlobReadMaps::View& view, const kyte::meta::ReadSlice& slice, uint64_t unit_offset,
+                         size_t length) const {
+    if (writer_ || !view) return 0;
     if (slice.tail) {
-      const auto k = read_map_->map.info.ec.data_units;
+      const auto k = view->map.info.ec.data_units;
       const auto stable = k ? slice.tail->parity_prefix / k : 0;
       if (unit_offset >= stable || length > stable - unit_offset) return 0;
     }
-    return read_map_->map.info.map_version;
+    return view->map.info.map_version;
   }
 
+  // Every borrowed slice and cache revision belongs to this attempt's immutable map.
+  // Other workers may publish a replacement while the old map is still in use.
+  BlobReadMaps::View Snapshot() const { return std::atomic_load(&read_map_); }
+  Status RefreshMap(BlobReadMaps::View&, BlobMetrics::Refresh, bool empty_suffix = false);
   struct ReadAttempt {
     struct Fault {
       ChunkServerTarget disk;   // Disk identity affected by the error.
@@ -64,7 +71,9 @@ class BlobIo {
       kytestore_status_t code;  // Source status determines both the exclusion scope and the retry result.
     };
     ReadAttempt() = default;
-    explicit ReadAttempt(memory::InstanceBudget& memory) : charge(memory) {}
+    ReadAttempt(memory::InstanceBudget& memory, BlobReadMaps::View snapshot)
+        : view(std::move(snapshot)), charge(memory) {}
+    BlobReadMaps::View view;               // Pins every borrowed slice until the last worker joins.
     memory::InstanceBudget::Lease charge;  // Reservation for this read attempt.
     std::vector<Fault> faults;             // Source failures retained for retry decisions.
     std::shared_ptr<BlobRpcSlots> slots;   // Optional per-PRead admission shared with groups and late donors.
@@ -122,13 +131,13 @@ class BlobIo {
   void DispatchSeals(std::vector<kyte::meta::GroupSealNotice>, BlobDirectory::Lease,
                      uint64_t retained_end = UINT64_MAX) noexcept;
   Status WriterSlice(uint64_t offset, uint64_t length, kyte::meta::ReadSlice&, bool fetch);
-  std::pair<uint64_t, uint64_t> ReadableRange() const noexcept;
+  std::pair<uint64_t, uint64_t> ReadableRange(const BlobReadMaps::View&) const noexcept;
   ChunkAppendResult AppendColumn(size_t slot, uint64_t offset, std::string_view first,
                                  std::span<const StripeStep> following);
   // May shorten bytes to the largest attempted batch admitted by the workspace budget.
   Status WritePart(std::string_view& bytes, unsigned stripes, bool& redo_full);
   Status ReadMapped(ReadAttempt&, uint64_t, char*, size_t, size_t&);
-  Status LocateSlice(uint64_t, size_t, kyte::meta::ReadSlice&, bool fetch);
+  Status LocateSlice(const BlobReadMaps::View&, uint64_t, size_t, kyte::meta::ReadSlice&, bool fetch);
   Status ReadRange(ReadAttempt&, uint64_t, char*, size_t, kyte::meta::ReadSlice, BlobReadPlanner::Policy);
   Status ReadColumns(ReadAttempt&, const kyte::meta::ReadSlice&, const BlobReadPlanner::Window&, ReplicaType, EcLayout,
                      size_t slots, char*);
@@ -167,8 +176,8 @@ class BlobIo {
   bool write_route_stale_ = false;           // MS retired or isolated this private writer placement.
   uint64_t writer_read_slots_ = UINT64_MAX;  // Latest MS eligibility for the bound active group.
   Status failure_;
-  BlobReadMaps::View read_map_;
-  kyte::meta::ReadView view_;  // Writer progress and the first page supplied by OpenWrite.
+  BlobReadMaps::View read_map_;  // Atomic publication between Open and the final drained Close.
+  kyte::meta::ReadView view_;    // Writer progress and the first page supplied by OpenWrite.
   std::shared_ptr<BlobWriterLease> lease_ = std::make_shared<BlobWriterLease>();
   uint64_t end_ = 0;           // Next byte after completed write steps, including steps of an unfinished Append.
   uint64_t acknowledged_ = 0;  // Writer-visible EOF. Advances only after the entire public Append succeeds.

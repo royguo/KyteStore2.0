@@ -353,11 +353,10 @@ JNIEXPORT jstring JNICALL Java_io_kytestore_Native_metrics(JNIEnv* env, jclass, 
   if (!Check(env, kytestore_blob_metrics_text(Client(peer), text.data(), text.size(), &size))) return nullptr;
   return env->NewStringUTF(text.data());
 }
-JNIEXPORT jlong JNICALL Java_io_kytestore_Native_open(JNIEnv* env, jclass, jlong peer, jlong high, jlong low,
-                                                      jboolean append) {
+JNIEXPORT jlong JNICALL Java_io_kytestore_Native_openMode(JNIEnv* env, jclass, jlong peer, jlong high, jlong low,
+                                                          jint mode) {
   kytestore_blob_handle_t* handle = nullptr;
-  auto status = kytestore_blob_open(Client(peer), Id(high, low),
-                                    append ? KYTESTORE_BLOB_APPEND : KYTESTORE_BLOB_READ_ONLY, &handle);
+  auto status = kytestore_blob_open(Client(peer), Id(high, low), static_cast<uint32_t>(mode), &handle);
   return Check(env, status) ? reinterpret_cast<jlong>(handle) : 0;
 }
 JNIEXPORT void JNICALL Java_io_kytestore_Native_closeHandle(JNIEnv* env, jclass, jlong handle) {

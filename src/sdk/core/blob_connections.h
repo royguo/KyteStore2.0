@@ -96,6 +96,10 @@ class BlobConnections {
   Status CheckDisk(BlobId, const Unit&, const std::shared_ptr<ChunkSdk>& bound = {}, bool last_read_source = false);
   void ObserveDiskFailure(BlobId, const Unit&, kytestore_status_t cause) noexcept;
   size_t RpcLimit() const { return depth_; }
+  static constexpr size_t kMaxReadBatches = 16;
+  // Allow a second batch per network thread while the first waits for a reply. The disk
+  // stream limit already includes the SDK-wide RPC limit, which also applies to inner fan-out.
+  size_t ReadBatchLimit() const { return std::min<size_t>({kMaxReadBatches, 2 * threads_, lanes_}); }
   void RejectRedoRange(const kyte::meta::ReadSlice::Unit& source, uint64_t at, size_t length) {
     health_.Finish({}, source, at, length, KYTESTORE_CRC_FAILED);
   }

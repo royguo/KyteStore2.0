@@ -31,6 +31,8 @@ class BlobMetrics {
   void DigestMismatch() noexcept { digest_mismatches_.fetch_add(1, std::memory_order_relaxed); }
   void OpenedDisk() noexcept { connects_.fetch_add(1, std::memory_order_relaxed); }
   void ReadGroups(size_t count) noexcept { groups_.fetch_add(count, std::memory_order_relaxed); }
+  void ParallelReadBatch() noexcept { parallel_batches_.fetch_add(1, std::memory_order_relaxed); }
+  void ReadCallbackWait() noexcept { callback_waits_.fetch_add(1, std::memory_order_relaxed); }
   void Batched(bool append, size_t count) noexcept { batched_[append].fetch_add(count, std::memory_order_relaxed); }
 
   template <class NetworkStats>
@@ -88,6 +90,9 @@ class BlobMetrics {
     out.Sample(connects_.load(std::memory_order_relaxed));
     out.Family("kytestore_sdk_blob_parallel_read_groups");
     out.Sample(groups_.load(std::memory_order_relaxed));
+    out.Family("kytestore_sdk_blob_read_scheduler_events");
+    out.Sample(parallel_batches_.load(std::memory_order_relaxed), {{"event", "parallel_batch"}});
+    out.Sample(callback_waits_.load(std::memory_order_relaxed), {{"event", "callback_wait"}});
     out.Family("kytestore_sdk_blob_batched_requests");
     out.Sample(batched_[0].load(std::memory_order_relaxed), {{"operation", "pread"}});
     out.Sample(batched_[1].load(std::memory_order_relaxed), {{"operation", "append"}});
@@ -105,6 +110,8 @@ class BlobMetrics {
   std::atomic<uint64_t> refresh_joins_{}, write_refreshes_{}, skipped_write_refreshes_{};
   std::array<std::atomic<uint64_t>, 2> batched_{};
   std::atomic<uint64_t> connects_{}, groups_{}, digest_mismatches_{};
+  std::atomic<uint64_t> parallel_batches_{};  // Batches admitted alongside another on the same read handle.
+  std::atomic<uint64_t> callback_waits_{};    // Ready batches waiting for their callback turn.
   std::atomic<uint64_t> failures_{}, skips_{}, probes_{};
 };
 }  // namespace kytestore::blob

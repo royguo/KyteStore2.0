@@ -639,6 +639,12 @@ void BlobPeers::Disk(int fd, size_t i) {
         if ((!groups_ && Codec::Decode(h, Slot::ChunkId) != 1) || (uid != i + 1 && !replaced) || at > source.size() ||
             len > source.size() - at)
           return false;
+        std::function<void(uint64_t)> hook;
+        {
+          std::lock_guard lock(gate_mutex_);
+          hook = read_hook_;
+        }
+        if (hook) hook(at);
         if (fault_ == Fault::SlowDisk) {
           std::unique_lock lock(gate_mutex_);
           if (hold_disk_) {

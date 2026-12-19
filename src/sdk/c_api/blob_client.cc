@@ -541,7 +541,8 @@ kytestore_blob_status_t kytestore_blob_namespace_list(kytestore_blob_client_t* c
 
 kytestore_blob_status_t kytestore_blob_open(kytestore_blob_client_t* client, kytestore_blob_id_t id, uint32_t mode,
                                             kytestore_blob_handle_t** output) {
-  if (!output || *output || (mode != KYTESTORE_BLOB_READ_ONLY && mode != KYTESTORE_BLOB_APPEND))
+  if (!output || *output ||
+      (mode != KYTESTORE_BLOB_READ_ONLY && mode != KYTESTORE_BLOB_APPEND && mode != KYTESTORE_BLOB_READ_ONLY_ORDERED))
     return BlobClient::Invalid;
   if (!client) return BlobClient::Closed;
   if (!BlobValidation::ValidId(id)) return BlobClient::Invalid;
@@ -550,7 +551,9 @@ kytestore_blob_status_t kytestore_blob_open(kytestore_blob_client_t* client, kyt
     charge.Grow(sizeof(kytestore::blob::BlobHandleState) + sizeof(kytestore::blob::BlobWriterLease) + 4096);
     auto h = std::make_unique<kytestore_blob_handle>();
     h->slot->state = std::make_shared<kytestore::blob::BlobHandleState>(
-        client->runtime, id, mode == KYTESTORE_BLOB_APPEND, std::move(charge));
+        client->runtime, id, mode == KYTESTORE_BLOB_APPEND, std::move(charge),
+        mode == KYTESTORE_BLOB_READ_ONLY ? kytestore::scheduling::CompletionOrder::Ready
+                                         : kytestore::scheduling::CompletionOrder::Submission);
     auto s = h->slot->state->Open();
     if (s.ok()) *output = h.release();
     // Admission of the local handle is definite. Preserve uncertainty about a
@@ -649,17 +652,20 @@ kytestore_blob_status_t kytestore_blob_pread_with_timeout(kytestore_blob_handle_
                                                           void* buffer, size_t length, size_t* bytes_read,
                                                           uint32_t timeout_ms, kytestore_blob_completion_t completion) {
   if (!bytes_read) return BlobClient::Invalid;
-  *bytes_read = 0;
-  if (!handle) return BlobClient::Closed;
-  if (length && !buffer) return BlobClient::Invalid;
-  if (length > KYTESTORE_IO_HARD_LIMIT) return {KYTESTORE_REQUEST_TOO_LARGE, KYTESTORE_OK};
-  if (length > UINT64_MAX - offset) return {KYTESTORE_OFFSET_OVERFLOW, KYTESTORE_OK};
-  return BlobClient::Guard([&] {
+  // A previous accepted request may still own this count. Publish it only on completion
+  // or a definite admission rejection. An inline callback may already have freed it on success.
+  auto status = BlobClient::Guard([&]() -> kytestore_blob_status_t {
+    if (!handle) return BlobClient::Closed;
+    if (length && !buffer) return BlobClient::Invalid;
+    if (length > KYTESTORE_IO_HARD_LIMIT) return {KYTESTORE_REQUEST_TOO_LARGE, KYTESTORE_OK};
+    if (length > UINT64_MAX - offset) return {KYTESTORE_OFFSET_OVERFLOW, KYTESTORE_OK};
     auto state = handle->slot->Load();
     if (!state) return BlobClient::Closed;
     return state->Submit({nullptr, static_cast<char*>(buffer), nullptr, bytes_read, offset, length}, completion,
                          timeout_ms);
   });
+  if (status.code) *bytes_read = 0;
+  return status;
 }
 
 kytestore_blob_status_t kytestore_blob_multipread(kytestore_blob_handle_t* handle, kytestore_blob_read_range_t* ranges,

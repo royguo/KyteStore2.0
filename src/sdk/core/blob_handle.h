@@ -7,10 +7,11 @@
 #include "blob_condition.h"
 #include "blob_io.h"
 #include "kytestore/c/io_limits.h"
+#include "scheduling/completion_window.h"
 
 namespace kytestore::blob {
 
-// The wrapper and an admitted close can release their references independently. The FIFO owner holds the
+// The wrapper and an admitted close can release their references independently. A worker holds the
 // state until the last callback returns, even when the application releases its C handle during the close.
 struct BlobHandleSlot {
   std::shared_ptr<BlobHandleState> state;  // Access atomically once Open has returned the wrapper.
@@ -18,8 +19,8 @@ struct BlobHandleSlot {
   void Retire() { std::atomic_store(&state, decltype(state){}); }
 };
 
-// One FIFO owner per handle. Only requests already waiting behind the head
-// can share I/O; submission never waits for another caller to form a batch.
+// Writers serialize the complete operation. Read-only handles admit disjoint batches
+// in parallel. Both share queue accounting and reserve Close outside the data limit.
 class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
  public:
   using Lease = memory::InstanceBudget::Lease;
@@ -36,12 +37,17 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
     std::optional<std::span<kytestore_blob_read_range_t>>
         ranges{};  // MultiPRead descriptors borrowed until completion.
     kytestore_blob_status_t Fail(kytestore_status_t code) const {
+      if (read) *read = 0;
       if (ranges) BlobIo::FailReadRanges(*ranges, code);
       return {code, 0};
     }
   };
-  BlobHandleState(std::shared_ptr<BlobRuntime> runtime, BlobId id, bool writer, Lease charge)
-      : runtime_(std::move(runtime)), charge_(std::move(charge)), io_(runtime_, id, writer) {}
+  BlobHandleState(std::shared_ptr<BlobRuntime> runtime, BlobId id, bool writer, Lease charge,
+                  scheduling::CompletionOrder order)
+      : runtime_(std::move(runtime)),
+        charge_(std::move(charge)),
+        io_(runtime_, id, writer),
+        reads_(writer ? 0 : runtime_->disks.ReadBatchLimit(), order) {}
   Status Open() {
     BlobDeadline scope(BlobDeadline::Deadline(runtime_->directory.TimeoutUs()));
     return io_.Open(weak_from_this());
@@ -80,6 +86,14 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
             }
           }
           running_ = true;
+          if (inline_run && reads_.Limit()) ++readers_;
+        } else if (CanAssist()) {
+          if (synchronous && jobs_.size() == 1) {
+            ++readers_;
+            inline_run = true;
+          } else {
+            Assist();
+          }
         }
         reserved_ += op.bytes;
         ++pending_;
@@ -256,10 +270,44 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
     return true;
   }
   kytestore_status_t Schedule() {
-    return BlobExecutor::Requests().Post(runtime_,
-                                         [self = shared_from_this()](bool started) { self->Drain(false, started); });
+    const auto status = BlobExecutor::Requests().Post(
+        runtime_, [self = shared_from_this()](bool started) { self->Drain(false, started); });
+    if (!status && reads_.Limit()) ++readers_;
+    return status;
   }
+  // Additional readers are opportunistic. The current owner remains responsible for progress
+  // when the SDK cannot reserve another coroutine stack or the shared executor rejects a post.
+  bool CanAssist() const {
+    return !jobs_.empty() && readers_ < reads_.Limit() && readers_ == reads_.Size() && !exclusive_;
+  }
+  void Assist() noexcept {
+    if (!CanAssist()) return;
+    try {
+      Schedule();
+    } catch (const std::bad_alloc&) {
+      // The scheduled worker count changes only on successful dispatch.
+    }
+  }
+
+  using Outputs = scheduling::OutputRanges<KYTESTORE_BLOB_MAX_READ_RANGES + 1>;
+  static void Describe(const Operation& op, Outputs& out);
+  size_t TakeReads(Batch& batch, Outputs& outputs);
+  void DrainReads(bool caller, bool started);
+
+  void DeliverClose(std::unique_lock<std::mutex>& lock, bool started) {
+    auto close = *close_pending_;
+    lock.unlock();
+    auto status =
+        started ? FinishClose(*close.slot, close.deadline) : kytestore_blob_status_t{KYTESTORE_OUT_OF_MEMORY, 0};
+    lock.lock();
+    close_pending_.reset();
+    lock.unlock();
+    Complete(close.done, status);
+    lock.lock();
+  }
+
   void Drain(bool caller = false, bool started = true) {
+    if (reads_.Limit()) return DrainReads(caller, started);
     for (;;) {
       Batch batch;
       size_t count = 0, bytes = 0;
@@ -279,15 +327,7 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
             ReleaseOwner();
             return;
           }
-          // Keep the reservation during MS I/O, then free it before delivering a possible retry callback.
-          auto close = *close_pending_;
-          lock.unlock();
-          auto status =
-              started ? FinishClose(*close.slot, close.deadline) : kytestore_blob_status_t{KYTESTORE_OUT_OF_MEMORY, 0};
-          lock.lock();
-          close_pending_.reset();
-          lock.unlock();
-          Complete(close.done, status);
+          DeliverClose(lock, started);
           continue;
         }
         do {
@@ -355,6 +395,10 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
   std::mutex mutex_;
   BlobCondition drained_;
   std::deque<Job> jobs_;
+  scheduling::CompletionWindow<Outputs, BlobConnections::kMaxReadBatches>
+      reads_;               // Zero capacity selects the writer FIFO.
+  size_t readers_ = 0;      // Scheduled and active read workers, including workers delivering callbacks.
+  bool exclusive_ = false;  // The only active batch is a control barrier.
   std::optional<PendingClose> close_pending_;  // Terminal callback owned by the current FIFO drain.
   size_t blocking_closes_ = 0;                 // Synchronous callers waiting for the FIFO or executing the MS decision.
   size_t pending_ = 0, reserved_ = 0;

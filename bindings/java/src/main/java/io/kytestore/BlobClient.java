@@ -147,7 +147,12 @@ public final class BlobClient implements AutoCloseable {
     @FunctionalInterface public interface PageCheck {
         BlobStatus check();
     }
-    public enum Mode { READ_ONLY, APPEND }
+    /** READ_ONLY completes independent reads as ready. READ_ONLY_ORDERED keeps callbacks in submission order. */
+    public enum Mode {
+        READ_ONLY(0), APPEND(1), READ_ONLY_ORDERED(2);
+        final int nativeMode;
+        Mode(int nativeMode) { this.nativeMode = nativeMode; }
+    }
     public enum RenameMode { NO_REPLACE, REPLACE_EXISTING }
 
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();

@@ -62,7 +62,11 @@ enum {
 // Select whether a rename may atomically replace an occupied destination.
 enum { KYTESTORE_BLOB_RENAME_NO_REPLACE = 0, KYTESTORE_BLOB_RENAME_REPLACE_EXISTING = 1 };
 
-enum { KYTESTORE_BLOB_READ_ONLY = 0, KYTESTORE_BLOB_APPEND = 1 };
+enum {
+  KYTESTORE_BLOB_READ_ONLY = 0,         // Deliver independent reads as they complete.
+  KYTESTORE_BLOB_APPEND = 1,            // Serialize all operations and callbacks.
+  KYTESTORE_BLOB_READ_ONLY_ORDERED = 2  // Execute reads concurrently and deliver callbacks in submission order.
+};
 #define KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES (UINT64_C(512) << 20)
 #define KYTESTORE_BLOB_MAX_CAPACITY_BYTES (UINT64_C(128) << 30)
 
@@ -316,8 +320,9 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_delete(kytestore_blob_
 
 // A null callback waits for the final status. Otherwise OK admits the request
 // and calls done exactly once, possibly inline. Rejection never calls done.
-// Callbacks run in FIFO order on the thread draining this handle. Hand off
-// long-running callback work so the next request can proceed.
+// Callbacks on a handle never overlap. READ_ONLY delivers completed batches as they become ready.
+// READ_ONLY_ORDERED and APPEND deliver callbacks in submission order. Close drains earlier callbacks
+// in every mode. Hand off long-running callback work so the next completion can proceed.
 // Keep buffers, outputs and context alive through completion. On failure Append
 // sets {UINT64_MAX, 0} and PRead reports zero valid bytes. Append never replays data. Issued writes wait for
 // receipts until the send deadline plus min(write budget, 500 ms). Partial or unconfirmed writes return
@@ -343,7 +348,7 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_pread_with_timeout(kyt
                                                                              size_t* bytes_read, uint32_t timeout_ms,
                                                                              kytestore_blob_completion_t);
 // Read independent offsets from one handle view. Source intervals may overlap. Destinations must be disjoint
-// from each other and the descriptors. Keep both alive through the single FIFO completion. An empty batch is valid.
+// from each other and the descriptors. Keep both alive through the single batch completion. An empty batch is valid.
 // Admission errors leave descriptors untouched. On completion each range follows PRead EOF semantics. The overall
 // result is the first error in input order. Only buffers of successful ranges contain valid output.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_multipread(kytestore_blob_handle_t*,

@@ -3,10 +3,12 @@ package io.kytestore;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 
-/** An ordered read-only or append handle. Submitters may use it concurrently. */
+/** A handle shared by concurrent submitters. Read completion order is selected at open. */
 public final class BlobHandle implements AutoCloseable {
     /** Absolute offset and acknowledged byte count of a successful append. */
     public record AppendResult(long offset, long length) {}
@@ -25,13 +27,35 @@ public final class BlobHandle implements AutoCloseable {
 
     private final BlobClient owner;
     private long peer;
-    private CompletableFuture<Void> lastCompletion;
+    private final Set<CompletableFuture<Void>> borrowed = ConcurrentHashMap.newKeySet();
+    // Null permits completion as soon as the result is ready. Accessed under the submission monitor.
+    private CompletableFuture<Void> order;
     // Observers receive copies. Cancelling a Java future must never skip native release or lose a close failure.
     private CompletableFuture<Void> closing;
 
     BlobHandle(BlobClient owner, long client, BlobId id, BlobClient.Mode mode) {
         this.owner = owner;
-        peer = Native.open(client, id.high(), id.low(), mode == BlobClient.Mode.APPEND);
+        if (mode != BlobClient.Mode.READ_ONLY) order = CompletableFuture.completedFuture(null);
+        peer = Native.openMode(client, id.high(), id.low(), mode.nativeMode);
+    }
+
+    // Track native borrows independently of the Java observer. A later read can finish first,
+    // and cancellation of a user future never releases a direct buffer. The dispatcher removes
+    // completed borrows without taking the handle monitor held by release().
+    private void track(IoRequest<?> io) {
+        var done = io.completion();
+        borrowed.add(done);
+        done.thenRun(() -> borrowed.remove(done));
+    }
+
+    // Sequence result publication on the Java decoder pool too. A cancelled observer can
+    // complete before its predecessor. Keep the predecessor in the chain even in that case.
+    private <T> CompletableFuture<T> asyncResult(IoRequest<T> io) {
+        if (order == null) return io.future();
+        var result = io.futureAfter(order);
+        var done = result.handle((value, error) -> (Void)null);
+        order = order.isDone() ? done : CompletableFuture.allOf(order, done);
+        return result;
     }
 
     private long openPeer() {
@@ -55,8 +79,8 @@ public final class BlobHandle implements AutoCloseable {
     public AppendResult append(byte[] data) { return append(data, 0); }
     public AppendResult append(byte[] data, int timeoutMs) { return submitAppend(data, timeoutMs).await(); }
     public CompletableFuture<AppendResult> appendAsync(byte[] data) { return appendAsync(data, 0); }
-    public CompletableFuture<AppendResult> appendAsync(byte[] data, int timeoutMs) {
-        return submitAppend(data, timeoutMs).future();
+    public synchronized CompletableFuture<AppendResult> appendAsync(byte[] data, int timeoutMs) {
+        return asyncResult(submitAppend(data, timeoutMs));
     }
 
     private synchronized IoRequest<AppendResult> submitAppend(byte[] bytes, int timeoutMs) {
@@ -68,15 +92,15 @@ public final class BlobHandle implements AutoCloseable {
         });
         io.data.put(bytes);
         Native.append(handle, io.data, timeout(timeoutMs), io, io.result);
-        lastCompletion = io.completion();
+        track(io);
         return io;
     }
 
     public byte[] pread(long offset, int length) { return pread(offset, length, 0); }
     public byte[] pread(long offset, int length, int timeoutMs) { return submitRead(offset, length, timeoutMs).await(); }
     public CompletableFuture<byte[]> preadAsync(long offset, int length) { return preadAsync(offset, length, 0); }
-    public CompletableFuture<byte[]> preadAsync(long offset, int length, int timeoutMs) {
-        return submitRead(offset, length, timeoutMs).future();
+    public synchronized CompletableFuture<byte[]> preadAsync(long offset, int length, int timeoutMs) {
+        return asyncResult(submitRead(offset, length, timeoutMs));
     }
 
     private synchronized IoRequest<byte[]> submitRead(long offset, int length, int timeoutMs) {
@@ -88,15 +112,15 @@ public final class BlobHandle implements AutoCloseable {
             return bytes(data, 0, result.getLong(0));
         });
         Native.pread(handle, offset, io.data, timeout(timeoutMs), io, io.result);
-        lastCompletion = io.completion();
+        track(io);
         return io;
     }
 
     public ReadBatch multiPread(List<ReadRange> ranges) { return multiPread(ranges, 0); }
     public ReadBatch multiPread(List<ReadRange> ranges, int timeoutMs) { return submitBatch(ranges, timeoutMs).await(); }
     public CompletableFuture<ReadBatch> multiPreadAsync(List<ReadRange> ranges) { return multiPreadAsync(ranges, 0); }
-    public CompletableFuture<ReadBatch> multiPreadAsync(List<ReadRange> ranges, int timeoutMs) {
-        return submitBatch(ranges, timeoutMs).future();
+    public synchronized CompletableFuture<ReadBatch> multiPreadAsync(List<ReadRange> ranges, int timeoutMs) {
+        return asyncResult(submitBatch(ranges, timeoutMs));
     }
 
     private synchronized IoRequest<ReadBatch> submitBatch(List<ReadRange> ranges, int timeoutMs) {
@@ -127,7 +151,7 @@ public final class BlobHandle implements AutoCloseable {
             return new ReadBatch(status, entries);
         });
         Native.multiPread(handle, offsets, lengths, io.data, timeout(timeoutMs), io, io.result);
-        lastCompletion = io.completion();
+        track(io);
         return io;
     }
 
@@ -135,7 +159,7 @@ public final class BlobHandle implements AutoCloseable {
     public long syncBlobMeta() { return submitSyncBlobMeta().await(); }
 
     /** Complete with the published EOF. Check every earlier append result separately. */
-    public CompletableFuture<Long> syncBlobMetaAsync() { return submitSyncBlobMeta().future(); }
+    public synchronized CompletableFuture<Long> syncBlobMetaAsync() { return asyncResult(submitSyncBlobMeta()); }
 
     private synchronized IoRequest<Long> submitSyncBlobMeta() {
         long handle = openPeer();
@@ -144,7 +168,7 @@ public final class BlobHandle implements AutoCloseable {
             return result.getLong(0);
         });
         Native.syncBlobMetaAsync(handle, io, io.result);
-        lastCompletion = io.completion();
+        track(io);
         return io;
     }
 
@@ -161,7 +185,7 @@ public final class BlobHandle implements AutoCloseable {
             return null;
         });
         Native.closeAsync(peer, io, io.result);
-        lastCompletion = io.completion();
+        track(io);
         closing = io.future();
         return closing.copy();
     }
@@ -190,11 +214,10 @@ public final class BlobHandle implements AutoCloseable {
     /** Drop the local reference without confirming publication. Use after an unrecoverable close failure. */
     public synchronized void release() {
         if (peer != 0) {
-            // Native callbacks are FIFO. The last admitted request covers every outstanding borrow on this handle.
-            if (lastCompletion != null) lastCompletion.join();
+            // No new submissions can enter while we hold the monitor.
+            for (var done : borrowed) done.join();
             Native.releaseHandle(peer);
             peer = 0;
-            lastCompletion = null;
             owner.handleReleased();
         }
     }

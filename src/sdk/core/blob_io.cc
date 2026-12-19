@@ -479,7 +479,7 @@ Status BlobIo::WritePart(std::string_view& bytes, unsigned stripes, bool& redo_f
   return {};
 }
 bool BlobIo::CoversRead(uint64_t offset, size_t bytes) const {
-  const auto [first, eof] = ReadableRange();
+  const auto [first, eof] = ReadableRange(Snapshot());
   return offset >= first && offset <= eof && bytes <= eof - offset;
 }
 bool BlobIo::CanBatchAppends(size_t prefix, size_t total) const {

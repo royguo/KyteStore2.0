@@ -108,15 +108,38 @@ sequenceDiagram
 
 Every call returns a primary status and an underlying cause code. An asynchronous submission returning `OK` delivers exactly one final callback, possibly inline. A rejection returns its error immediately and produces zero callbacks. Keep the SDK, handle, buffers, outputs and completion alive through completion. Each concurrent request needs its own outputs. Append and PRead accept up to 64 MiB per call. A failed Append with `OutcomeUnknown` may have written data. Reissuing it can duplicate those bytes. [Status codes](../../include/kytestore/c/status.h)
 
+### Read completion order
+
+A read-only handle executes independent batches concurrently. Choose the completion policy at open.
+
+| C++ `BlobOpenMode` | C mode | Java `BlobClient.Mode` | Delivery |
+|---|---|---|---|
+| `ReadOnly` | `KYTESTORE_BLOB_READ_ONLY` | `READ_ONLY` | Return each ready batch, even while an earlier read is waiting for a disk. |
+| `ReadOnlyOrdered` | `KYTESTORE_BLOB_READ_ONLY_ORDERED` | `READ_ONLY_ORDERED` | Execute reads concurrently and deliver callbacks in submission order. |
+| `Append` | `KYTESTORE_BLOB_APPEND` | `APPEND` | Serialize reads, appends, metadata publication and close. |
+
+**Upgrade note.** Applications that relied on FIFO delivery from `ReadOnly` should select `ReadOnlyOrdered` when rebuilding. Match each result to its request in the default mode. The input order of a single `MultiPRead` result remains stable in both modes.
+
+```cpp
+kytestore::BlobHandle reader;
+auto status = sdk.OpenBlob(id, kytestore::BlobOpenMode::ReadOnlyOrdered, reader);
+```
+
+Each read pins its routing snapshot through the final physical operation. A concurrent map refresh can replace the handle's snapshot for later requests. The SDK keeps the previous map alive for its existing borrowers and charges both snapshots to the memory budget. A hit in a valid map requires no MS lookup. Crossing the cached EOF retains the usual refresh and visibility checks.
+
+Provide separate output buffers, byte counts and descriptors for concurrent requests. Reads that share output storage wait for earlier users of that storage, including their callbacks. Zero-length reads act as barriers. Only one native callback runs at a time on a handle. Return promptly from callbacks and keep borrowed memory alive until completion. Close stops admission and drains all accepted callbacks, including when the last submitted read finishes first.
+
+The SDK exposes `kytestore_sdk_blob_read_scheduler_events_total` through its existing metrics endpoint. The `parallel_batch` event counts batches admitted while another batch holds a slot on the same handle. The `callback_wait` event counts batches that finished I/O and had to wait for delivery. The latter can increase with FIFO delivery or a slow application callback. Both counters aggregate across handles.
+
 ### Asynchronous publication and close
 
 SDK ABI 19 exports `kytestore_blob_sync_meta`, `kytestore_blob_sync_meta_async`, `kytestore_blob_close` and `kytestore_blob_close_async`. Rebuild applications, JNI and plugins with matching headers and libraries. The server protocol is unchanged. The explicit C `_async` functions require a non-null callback. C++ uses the same `BlobCompletion` as `AppendAsync`. [Runnable C and C++ examples](sdk-examples.md) · [Java futures](../guides/java-sdk.md#api-and-ownership)
 
-On one handle the SDK executes requests and their callbacks in admission order. For example, submit an Append, a publication, another Append and a close. A successful publication covers the first acknowledged range. A successful close also publishes the second acknowledged range and releases the writer. Each request has its own result. Check each Append and verify the returned EOF before advertising a batch to readers. A failed Append can leave a shorter confirmed prefix. No periodic timer publishes the default private Group window.
+On an append handle the SDK executes requests and their callbacks in admission order. For example, submit an Append, a publication, another Append and a close. A successful publication covers the first acknowledged range. A successful close also publishes the second acknowledged range and releases the writer. Each request has its own result. Check each Append and verify the returned EOF before advertising a batch to readers. A failed Append can leave a shorter confirmed prefix. No periodic timer publishes the default private Group window.
 
 `SyncBlobMetaAsync` and `CloseAsync` use the SDK request workers and the control timeout, including queue time. Async submission lets the application prepare other work and overlap independent handles. Each publication still needs an MS acknowledgement. A writer finishing a Blob can close it directly when no intermediate EOF is needed.
 
-An accepted close reserves the end of the FIFO even when the data queue is full. Subsequent I/O returns `Closed`. A second native asynchronous close in progress returns `Busy` with no callback. An empty or already closed handle completes successfully inline. A failed dispatch leaves an open handle usable. A failed completion permits only another close. Keep the handle to retry an unconfirmed decision with the original request identity. Releasing the C wrapper or destroying the C++ handle after admission gives up that retry. The SDK still delivers the completion, so keep its context and all borrowed outputs alive.
+An accepted close reserves a terminal operation even when the data queue is full. Subsequent I/O returns `Closed`. A second native asynchronous close in progress returns `Busy` with no callback. An empty or already closed handle completes successfully inline. A failed dispatch leaves an open handle usable. A failed completion permits only another close. Keep the handle to retry an unconfirmed decision with the original request identity. Releasing the C wrapper or destroying the C++ handle after admission gives up that retry. The SDK still delivers the completion, so keep its context and all borrowed outputs alive.
 
 ### Redundancy at Blob creation
 
@@ -354,8 +377,8 @@ its usual health checks. [Shared worker lifetime](../../src/client/shared_sdk_wo
 
 | Execution context | Work performed |
 |---|---|
-| Application thread | Create, Lookup and Stat call the control plane synchronously. A synchronous Append or PRead on an idle handle starts on the caller. If another request owns the handle's FIFO, the caller queues and waits for its result. |
-| Four request workers per process | A coroutine drains each ready handle FIFO and runs its callbacks in order. While it waits for disk or metadata I/O, its worker can run other handles. A blocking application callback occupies the worker until it returns. |
+| Application thread | Create, Lookup and Stat call the control plane synchronously. A synchronous call on an idle handle starts on the caller. Additional readers can start on calling threads while space remains in the concurrent read window. |
+| Four request workers per process | Coroutines service queued reads and serialize the operations of each append handle. While it waits for disk or metadata I/O, its worker can run other handles. A blocking application callback occupies the worker until it returns. |
 | Sixteen shard workers per process | Replica fan-out, direct EC columns, decoding donors and multi-group reads share this pool. A parallel read also executes work on its calling worker. The request and shard pools start on first use. |
 | Up to `io_threads` network threads per SDK | The Chunk Client assigns each disk connection to one Photon event loop. All handles share its scheduling queue and bounded RPC lanes. A lane takes a global RPC slot when it has work ready for the wire. Requests queued behind a busy disk leave slots available to other disks. |
 | Four control workers per process | A coordinator coroutine waiting for a synchronous MS or Coordinator call parks while a worker executes it. The pool starts on first use and admits up to 1,024 waiting calls. |
@@ -367,7 +390,9 @@ The SDK reserves memory for handles, metadata responses and retained maps, queue
 
 The live network thread count, current and peak active CS operations and configured limit appear in `kytestore_sdk_blob_io_threads`, `kytestore_sdk_blob_inflight_rpcs`, `kytestore_sdk_blob_inflight_rpcs_peak` and `kytestore_sdk_blob_inflight_rpcs_limit`. Use them to distinguish a saturated SDK from work queued on one disk. [Network pool](../../src/client/sdk_runtime.cc) · [RPC admission](../../src/client/sdk_io_slots.cc)
 
-Each handle admits up to 256 pending operations and 128 MiB of borrowed payload. Exceeding either limit returns `Busy`. A lone request starts immediately. The FIFO can group up to 16 ready asynchronous requests with a total of 4 MiB and the same timeout budget. Callbacks run once per accepted request in submission order.
+Each handle admits up to 256 pending operations and 128 MiB of borrowed payload. Exceeding either limit returns `Busy`. A lone request starts immediately. The SDK can group up to 16 ready asynchronous requests with a total of 4 MiB and the same timeout budget. The [read completion policy](#read-completion-order) governs callback delivery.
+
+A read-only handle admits up to `min(16, 2 × io_threads, connections_per_disk, max_inflight_rpcs)` concurrent batches using the resolved settings. This gives four batches with the defaults. The SDK shares its existing workers and connections. It reserves a worker stack against the memory budget only when dispatching additional work. An existing worker can service queued requests if an extra dispatch fails. All physical reads, including requests within a batch, still share the global RPC limit. See the [read queue](../../src/sdk/core/blob_read_queue.cc) and [completion window](../../src/sdk/core/scheduling/completion_window.h).
 
 For PRead, all bytes in the batch must fall within the current view. The read planner scatters adjacent or sparse ranges into distinct caller buffers. It can share verified bytes for overlapping source ranges. Requests with overlapping destination buffers execute individually so each callback sees its own data. A failed speculative batch leaves individual reads their original deadlines and map-refresh allowance.
 
