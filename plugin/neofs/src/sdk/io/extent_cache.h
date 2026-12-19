@@ -1,9 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <compare>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 #include "components/interval_index.h"
 #include "components/segmented_cache.h"
@@ -35,31 +37,57 @@ class ExtentCache {
   Poll Begin(uint16_t shard, uint64_t owner, std::string* previous = nullptr);
   bool Confirm(uint16_t shard, uint64_t owner, Poll poll, std::string_view proof, Time sent, Time now = Clock::now());
   void Forget(uint16_t shard);
+  void Release(OpenToken);
   void Edited(uint16_t shard, std::span<const Inode> files);
   void FailedRead(uint16_t shard, const Request&, std::span<const ReadExtent>);
   void ForgetAll();
   ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, const TokenRenewal&, Reply&,
                      Time now = Clock::now());
-  void Learn(uint16_t shard, ExtentTicket, const Request&, const Reply&, uint64_t segment_bytes);
+  void Learn(uint16_t shard, ExtentTicket, const Request&, const Reply&, uint64_t segment_bytes, const TokenRenewal&);
   void Statistics(ClientStats&) const;
 
  private:
   struct Grant {
     uint64_t owner = 0;       // CO-assigned NM peer ID.
     uint64_t generation = 0;  // Reject heartbeats issued before an owner or proof transition.
-    uint64_t handles = 0;     // Stable tree prefix across complete sets of inode invalidations.
+    uint64_t handles = 0;     // Revision shared by handles across complete inode deltas.
     uint64_t edits = 0;       // Fence outstanding fills and all path keys after any local edit.
     uint64_t observed = 0;    // Newer offset seen on a miss. Suspend reuse until a poll covers it.
     uint64_t cluster = 0;     // Common high half of validated Blob IDs, zero until first admission.
     ReaderProof proof;        // Inline to avoid a separate string allocation per shard.
     Time until{};             // Monotonic deadline measured from request send time.
   };
+  // Path and handle reads share one ordered index and one byte budget. Only
+  // path entries own a name. Probes borrow the component from the request.
+  struct Address {
+    Inode parent = 0;       // Directory for a name, file inode for a handle.
+    uint64_t token = 0;     // Zero selects a component in the parent directory.
+    std::string_view name;  // Empty for every open token.
+    auto operator<=>(const Address&) const = default;
+  };
   struct Identity {
-    uint64_t generation;  // Handle prefix or path revision, unique across shards on this mount.
-    Inode parent;         // Directory for component reads, inode for open descriptions.
-    uint64_t token;       // Zero for a component read.
-    std::string name;     // Empty for an open descriptor.
-    auto operator<=>(const Identity&) const = default;
+    explicit Identity(Address key) : parent(key.parent), token_or_size(key.token) {
+      if (!key.name.empty()) {
+        token_or_size = key.name.size();
+        name = std::make_unique_for_overwrite<char[]>(key.name.size());
+        std::copy(key.name.begin(), key.name.end(), name.get());
+      }
+    }
+    Address View() const {
+      if (name) return {parent, 0, std::string_view(name.get(), token_or_size)};
+      return {parent, token_or_size, {}};
+    }
+    auto operator<=>(const Identity& other) const { return View() <=> other.View(); }
+    auto operator<=>(const Address& other) const {
+      // Most handle probes cross unrelated inodes. Compare the inode
+      // before loading the optional name in every tree node on the way.
+      if (parent != other.parent) return parent <=> other.parent;
+      return View() <=> other;
+    }
+
+    Inode parent;                  // First sort field groups hard-link aliases by inode.
+    uint64_t token_or_size;        // Open token when name is null, component byte length otherwise.
+    std::unique_ptr<char[]> name;  // Exact bytes of the path component, allocated only on admission.
   };
   // SDK memory only. The physical offset fits in the low 37 bits even for
   // a 128 GiB Blob. The remaining bits count complete 4 KiB blocks.
@@ -104,17 +132,18 @@ class ExtentCache {
   struct File {
     components::IntervalIndex<Run> runs;     // All complete mappings for this identity, ordered by logical block.
     std::unique_ptr<Attributes> attributes;  // Shared by all runs once a batch establishes the inode.
-    File(Run run, const Entry* entry) : runs(run) {
+    uint64_t revision;  // Mount-unique grant for this mapping. Refill replaces a retired generation in place.
+    File(Run run, const Entry* entry, uint64_t revision) : runs(run), revision(revision) {
       if (entry) attributes = std::make_unique<Attributes>(*entry);
     }
     bool Add(Run, const Entry*);
   };
   struct Cost {
     uint64_t operator()(const Identity& key, const File& file) const {
-      return components::StringBytes(key.name) + file.runs.StorageBytes() + (file.attributes ? sizeof(Attributes) : 0);
+      return key.View().name.size() + file.runs.StorageBytes() + (file.attributes ? sizeof(Attributes) : 0);
     }
   };
-  static bool Identify(const Request&, uint16_t row, Identity&, uint64_t& offset, uint32_t& length);
+  static bool Identify(const Request&, uint16_t row, Address&, uint64_t& offset, uint32_t& length);
   bool Lookup(const Request&, const Grant&, const TokenRenewal&, Reply&);
   void Revoke(Grant&);
   bool Advance(Grant&, const ReaderProof&, std::string_view, uint64_t expected_base);

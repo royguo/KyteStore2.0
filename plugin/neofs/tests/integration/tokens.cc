@@ -157,9 +157,28 @@ static void HandleIsolation(const std::string& endpoint) {
   check_hot(writer, neighbor);
   Eventually([&] { return get(reader, other) == newest; });
   check_hot(reader, remote_hot);
+  // C++ copies retain a closed descriptor. Only Dup creates a second
+  // descriptor that keeps the token and the learned mapping alive.
+  FileHandle duplicate;
+  OK(reader.Dup(remote_hot, duplicate));
+  auto copy = remote_hot;
   OK(reader.CloseFile(other));
   OK(reader.CloseFile(remote));
+  const auto one = reader.GetClientStats().extent_cache_bytes;
+  CHECK(one > 0);
   OK(reader.CloseFile(remote_hot));
+  CHECK(reader.GetClientStats().extent_cache_bytes == one);
+  check_hot(reader, duplicate);
+  CHECK(reader.CloseFile(copy).code == KYTESTORE_CLOSED);
+  OK(reader.CloseFile(duplicate));
+  CHECK(reader.GetClientStats().extent_cache_bytes == 0);
+  {
+    FileHandle abandoned;
+    OK(reader.OpenFile(hot, abandoned, ro));
+    warm(reader, abandoned, cold);
+    CHECK(reader.GetClientStats().extent_cache_bytes > 0);
+  }
+  CHECK(reader.GetClientStats().extent_cache_bytes == 0);
   OK(writer.CloseFile(local));
   OK(writer.CloseFile(neighbor));
   OK(writer.CloseFile(w));

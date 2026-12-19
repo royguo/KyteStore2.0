@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <memory>
 
 #include "sdk/io/extent_cache.h"
 #include "shard_routes.h"
@@ -13,23 +14,26 @@ class ClientTokens {
                TokenRenewal::Dispatch dispatch)
       : peer_(peer),
         routes_(routes),
-        cache_(budget),
+        cache_(std::make_shared<ExtentCache>(budget)),
         enabled_(budget != 0),
         renewal_([this](auto shard, auto handles, auto codes) { return Sync(shard, handles, codes); },
-                 TokenRenewal::Milliseconds(kFileLeaseMs / 3), std::move(dispatch)) {}
+                 TokenRenewal::Milliseconds(kFileLeaseMs / 3), std::move(dispatch), TokenRenewal::kPoll,
+                 [cache = enabled_ ? cache_ : nullptr](OpenToken key) {
+                   if (cache) cache->Release(key);
+                 }) {}
   TokenRenewal& Opens() { return renewal_; }
   bool Live(OpenToken key) const { return renewal_.Live(key); }
   Status Start() { return renewal_.Start(); }
   std::shared_ptr<void> Track(OpenToken key, TokenRenewal::Clock::time_point sent) { return renewal_.Track(key, sent); }
   ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, Reply&);
   void Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply, uint64_t segment_bytes) {
-    cache_.Learn(shard, ticket, r, reply, segment_bytes);
+    cache_->Learn(shard, ticket, r, reply, segment_bytes, renewal_);
   }
   void FailedRead(uint16_t shard, const Request& r, std::span<const ReadExtent> failed) {
-    if (enabled_) cache_.FailedRead(shard, r, failed);
+    if (enabled_) cache_->FailedRead(shard, r, failed);
   }
   void Forget(uint16_t shard) {
-    if (enabled_) cache_.Forget(shard);
+    if (enabled_) cache_->Forget(shard);
   }
   struct Edit {
     uint32_t flags = 0;              // Open flags distinguish a new pin from a replacement.
@@ -43,7 +47,7 @@ class ClientTokens {
   Status Sync(uint16_t shard, std::span<const OpenToken>, std::span<kytestore_status_t>);
   kytestore::PeerConnection& peer_;           // Borrowed from the enclosing SDK.
   const ShardRoutes& routes_;                 // Renewal and foreground requests must agree on the serving NM.
-  ExtentCache cache_;                         // Per-SDK grants and mappings, never shared across filesystems.
+  std::shared_ptr<ExtentCache> cache_;        // A concurrent close can outlive the renewal worker.
   const bool enabled_;                        // False keeps descriptor renewal but disables reader polling.
   std::atomic<uint64_t> heartbeats_{0};       // All background attempts, including route failures.
   std::atomic<uint64_t> renewal_batches_{0};  // Attempts carrying descriptor tokens.

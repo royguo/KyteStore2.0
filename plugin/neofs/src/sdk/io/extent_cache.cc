@@ -35,11 +35,16 @@ void ExtentCache::Revoke(Grant& grant) {
   grant.cluster = grant.observed = 0;
   grant.handles = grant.edits = grant.generation = ++sequence_;
 }
+void ExtentCache::Release(OpenToken key) {
+  // The open sequence is never reused. Even after an owner change there
+  // is at most one mapping for it, and a separate open keeps its own slot.
+  std::lock_guard lock(mutex_);
+  files_.Erase(Identity({key.inode, key.token, {}}));
+}
 void ExtentCache::EraseHandles(Grant& g, std::span<const Inode> files) {
-  // Tokens for a file form one interval, including aliases opened by another name.
-  // Keep the same prefix for unrelated handles. A component has no stable file
-  // identity, so it follows the local edit sequence along with outstanding fills.
-  for (auto id : files) files_.EraseRange({g.handles, id, 1, {}}, {g.handles, id + 1, 0, {}});
+  // Remove all open tokens for this inode. Fence path lookups and fills
+  // in flight without invalidating the other handles on this shard.
+  for (auto id : files) files_.EraseRange(Identity({id, 1, {}}), Identity({id + 1, 0, {}}));
   g.edits = ++sequence_;
 }
 // No logical edit occurred. Drop just the tokens that referenced the failed
@@ -51,14 +56,15 @@ void ExtentCache::FailedRead(uint16_t shard, const Request& r, std::span<const R
   if (it == grants_.end() || !it->second.proof.end) return;
   auto& g = it->second;
   for (const auto& part : failed) {
-    Identity key{g.handles, 0, 0, {}};
+    Address key;
     uint64_t offset;
     uint32_t length;
     if (!Identify(r, part.row, key, offset, length) || !key.token || part.cluster != g.cluster) continue;
-    auto* file = files_.Peek(key);
-    if (!file) continue;
+    const Identity id(key);
+    auto* file = files_.Peek(id);
+    if (!file || file->revision != g.handles) continue;
     auto* run = file->runs.Find((offset + part.target) / kMaxFileBytes);
-    if (run && run->Blob() == part.blob) files_.Erase(key);
+    if (run && run->Blob() == part.blob) files_.Erase(id);
   }
   // Reject fills in flight and name-based entries without an open token.
   g.edits = ++sequence_;
@@ -149,7 +155,7 @@ void ExtentCache::ForgetAll() {
   std::lock_guard lock(mutex_);
   for (auto& [_, grant] : grants_) Revoke(grant);
 }
-bool ExtentCache::Identify(const Request& r, uint16_t row, Identity& key, uint64_t& offset, uint32_t& length) {
+bool ExtentCache::Identify(const Request& r, uint16_t row, Address& key, uint64_t& offset, uint32_t& length) {
   if (r.op == Op::PRead) {
     key.parent = r.parent;
     key.token = r.token;
@@ -171,18 +177,17 @@ bool ExtentCache::Identify(const Request& r, uint16_t row, Identity& key, uint64
   } else
     return false;
   // Redirects without an open description still need the name owner's lookup.
-  return length && offset <= INT64_MAX - length && (!r.direct || key.token);
+  return length && offset <= uint64_t{INT64_MAX} - length && (!r.direct || key.token);
 }
 bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewal& leases, Reply& out) {
   const size_t count = std::max<size_t>(1, r.batch.size());
   for (uint16_t i = 0; i < count; ++i) {
-    Identity key{grant.edits, 0, 0, {}};
+    Address key;
     uint64_t offset;
     uint32_t length;
     if (!Identify(r, i, key, offset, length)) return false;
-    if (key.token) key.generation = grant.handles;
     auto* file = files_.GetIf(key, [&](const File& f) {
-      if (!r.batch.empty() && !f.attributes) return false;
+      if (f.revision != (key.token ? grant.handles : grant.edits) || (!r.batch.empty() && !f.attributes)) return false;
       const Run* run = f.runs.Find(offset / kMaxFileBytes);
       if (!run || (key.token && !leases.Live({key.parent, key.token}))) return false;
       // Estimate equal-width rows from the first hit. Bound mixed batches
@@ -231,7 +236,7 @@ ExtentTicket ExtentCache::Probe(uint16_t shard, uint64_t owner, const Request& r
   return {g.proof.end && !g.observed ? g.edits : 0, false, g.observed ? 0 : g.proof.end};
 }
 void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply,
-                        uint64_t segment_bytes) {
+                        uint64_t segment_bytes, const TokenRenewal& leases) {
   if (ticket.hit || !ticket.generation) return;
   std::lock_guard lock(mutex_);
   auto& g = grants_.at(shard);
@@ -254,13 +259,13 @@ void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, c
   if (segment_bytes > KYTESTORE_BLOB_MAX_CAPACITY_BYTES) return;
   std::optional<Run> previous;
   uint16_t previous_row = 0;
+  std::optional<uint16_t> live_row;
   for (const auto& x : reply.extents) {
     if (x.length != kMaxFileBytes || !x.cluster || !x.blob) continue;
-    Identity key{g.edits, 0, 0, {}};
+    Address key;
     uint64_t offset;
     uint32_t length;
     if (!Identify(r, x.row, key, offset, length) || x.target > length || x.length > length - x.target) continue;
-    if (key.token) key.generation = g.handles;
     const auto position = offset + x.target;
     if (position % kMaxFileBytes || position / kMaxFileBytes < x.before ||
         x.offset < kDataHeader + x.before * kStride || x.offset > segment_bytes ||
@@ -275,6 +280,13 @@ void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, c
       entry = &reply.results[x.row].entry;
       if (!entry->inode || entry->directory || entry->size < end * kMaxFileBytes) continue;
     }
+    // Deregistration removes the lease before taking the cache mutex.
+    // It either precedes this check or erases the entry after insertion.
+    // All fragments of a row use the same token under this lock.
+    if (key.token && live_row != x.row) {
+      if (!leases.Live({key.parent, key.token})) continue;
+      live_row = x.row;
+    }
     if (g.cluster && g.cluster != x.cluster) {
       Revoke(g);
       return;
@@ -285,9 +297,15 @@ void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, c
     if (x.row == previous_row && previous == run) continue;
     previous = run;
     previous_row = x.row;
+    const auto revision = key.token ? g.handles : g.edits;
     bool consistent = true;
-    if (!files_.Update(key, [&](File& file) { consistent = file.Add(run, entry); })) {
-      files_.Put(std::move(key), File(run, entry));
+    if (!files_.Update(key, [&](File& file) {
+          if (file.revision != revision)
+            file = File(run, entry, revision);
+          else
+            consistent = file.Add(run, entry);
+        })) {
+      files_.Put(Identity(key), File(run, entry, revision));
     } else if (!consistent) {
       // Conflicting addresses or file sizes under one proof cannot authorize
       // any more hits. Force a new heartbeat before accepting another reply.

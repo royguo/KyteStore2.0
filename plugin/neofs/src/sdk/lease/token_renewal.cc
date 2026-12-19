@@ -27,12 +27,16 @@ Status TokenRenewal::Start() {
 
 TokenRenewal::Ticket::~Ticket() {
   if (auto s = state.lock()) {
-    std::lock_guard lock(s->mutex);
+    std::unique_lock lock(s->mutex);
     auto it = s->active.find(key);
     if (it == s->active.end()) return;
     if (it->second.due != s->schedule.end()) s->schedule.erase(it->second.due);
     if (it->second.failure) --s->failures;
     s->active.erase(it);
+    // A cache lookup holds the cache mutex while checking Live. Never
+    // call into the cache with the registration mutex held.
+    lock.unlock();
+    if (s->retire) s->retire({key.first, key.second});
   }
 }
 std::shared_ptr<void> TokenRenewal::Track(OpenToken key, Time sent) {
@@ -51,7 +55,7 @@ bool TokenRenewal::Live(OpenToken key) const {
 }
 void TokenRenewal::Fail(OpenToken key, kytestore_status_t code) {
   if (!code) return;
-  std::lock_guard lock(state_->mutex);
+  std::unique_lock lock(state_->mutex);
   auto it = state_->active.find({key.inode, key.token});
   if (it == state_->active.end() || it->second.failure) return;
   auto& entry = it->second;
@@ -60,6 +64,8 @@ void TokenRenewal::Fail(OpenToken key, kytestore_status_t code) {
   entry.failure = code;
   entry.expires = Time::min();
   ++state_->failures;
+  lock.unlock();
+  if (state_->retire) state_->retire(key);
 }
 kytestore_status_t TokenRenewal::Failure(OpenToken key) const {
   if (!state_->failures.load()) return KYTESTORE_OK;
@@ -151,7 +157,8 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
     if (!count && !keys.empty()) return;
     const auto sent = Clock::now();
     auto status = renew_(shard, {batch.data(), count}, {codes.data(), count});
-    std::lock_guard lock(state.mutex);
+    std::unique_lock lock(state.mutex);
+    size_t retired = 0;
     if (auto it = state.readers.find(shard); it != state.readers.end()) {
       // Never accelerate open-token renewals. The demand poll has an
       // empty handle list unless the normal writer timer is also due.
@@ -168,6 +175,7 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
         it->second.failure = code;
         it->second.expires = Time::min();
         ++state.failures;
+        batch[retired++] = batch[j];
         continue;
       }
       auto next = Clock::now() + std::min(period_, Milliseconds(1000));
@@ -176,6 +184,10 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
         it->second.expires = sent + Milliseconds(kFileLeaseMs);
       }
       it->second.due = state.schedule.emplace(next, key);
+    }
+    lock.unlock();
+    if (state.retire) {
+      for (size_t j = 0; j < retired; ++j) state.retire(batch[j]);
     }
   } while (i < keys.size());
 }

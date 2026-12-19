@@ -212,6 +212,8 @@ The SDK caches Extent mappings, not file data. A hit skips the NM lookup for tha
 
 The SDK refreshes active shards about once a second and stops polling after ten idle seconds. After a write through an open handle, the SDK drops cached mappings for all handles of that file, including hard links. Other SDKs can receive the changed inode list on their next refresh or mapping lookup and keep mappings for unrelated files. A change of owner or metadata head, an incomplete change history, a failed refresh or three seconds without confirmation invalidates the shard's mappings. A concurrent reader may see the previous version until refresh. Coordinate readers and writers at the application layer before publishing a training dataset. Set `cache_extents = false` for an owner lookup on each positioned read. This does not provide a snapshot across calls.
 
+Close each file when the application finishes reading it. `Dup` shares the original token and cached mappings. Closing the last duplicate releases that token's cached mappings immediately. Independent opens of the same inode keep their own mappings. `GetClientStats().extent_cache_bytes` includes both handle and path entries, so it can remain positive after all handles close.
+
 The default mapping budget is one eighth of the effective SDK memory limit. To change it, set `extent_cache_capacity_bytes` before opening the client. Allow space for foreground buffers. The [resource limits](../../plugin/neofs/README.md#resource-limits) and [cache rules](../../plugin/neofs/README.md#reader-tokens-and-cached-extents) describe sizing and invalidation.
 
 ## Publish writes and recover a tail

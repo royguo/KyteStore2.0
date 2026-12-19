@@ -55,7 +55,7 @@ static void Mappings() {
   CHECK(!get(first).generation);
   auto now = Clock::now();
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 10), now));
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   const auto blob = owner.disk.objects.at({part.cluster, part.blob});
   std::mt19937 rng(58273);
   for (size_t i = 0; i < 2000; ++i) {
@@ -76,7 +76,7 @@ static void Mappings() {
   Request batch{Op::ReadRanges};
   batch.batch = {{"f", RangeSpec(4096, 4096)}, {"f", RangeSpec(4092, 8)}};
   CHECK(!get(batch).hit);  // A single lookup cannot invent batch inode attributes.
-  cache.Learn(0, get(batch), batch, Locate(owner, batch), 1ULL << 32);
+  cache.Learn(0, get(batch), batch, Locate(owner, batch), 1ULL << 32, leases);
   CHECK(get(batch).hit && hit.results.size() == 2 && hit.extents.size() == 3);
   batch.batch.push_back({"missing", RangeSpec(0, 100)});
   CHECK(!get(batch).hit && hit.extents.empty() && hit.results.empty());
@@ -89,19 +89,19 @@ static void Mappings() {
   cache.Forget(0);
   CHECK(!cache.Confirm(0, 11, previous, Proof(0, 10), now));
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 10), now));
-  cache.Learn(0, issued, first, located, 1ULL << 32);
+  cache.Learn(0, issued, first, located, 1ULL << 32, leases);
   CHECK(!get(first).hit);
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   CHECK(get(first).hit);
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 11), now));
   CHECK(!get(first).hit);
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   // The returned map belongs to revision 10 and the latest grant to 11.
   // Successful IO can still be returned, but no mixed cache can survive.
   CHECK(!get(first).generation);
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 11), now));
   located.mapping_proof = Proof(0, 11);
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   CHECK(get(first).hit);
   auto old = cache.Begin(0, 11);
   CHECK(!cache.Probe(0, 12, first, leases, hit).hit);
@@ -112,10 +112,10 @@ static void Mappings() {
   located.mapping_proof = Proof(0, 12);
   auto bad = located;
   bad.extents[0].before = 4;
-  cache.Learn(0, get(first), first, bad, 1ULL << 32);
-  cache.Learn(0, get(first), first, located, part.offset + part.length);
+  cache.Learn(0, get(first), first, bad, 1ULL << 32, leases);
+  cache.Learn(0, get(first), first, located, part.offset + part.length, leases);
   CHECK(!get(first).hit);
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   CHECK(get(first).hit && !cache.Probe(0, 11, first, leases, hit, now + ExtentCache::kLifetime).hit);
   CHECK(!get(first).hit);
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 14), Clock::now()));
@@ -127,7 +127,7 @@ static void Mappings() {
   CHECK(short_file.extents[0].after == 1);
   for (size_t i = 0; i < 500; ++i) {
     first.name = std::string(180, 'x') + std::to_string(i);
-    cache.Learn(0, get(first), first, short_file, 1ULL << 32);
+    cache.Learn(0, get(first), first, short_file, 1ULL << 32, leases);
   }
   ClientStats stats;
   cache.Statistics(stats);
@@ -158,7 +158,7 @@ static void Capacity() {
     mapped.extents.front().blob = i + 100;
     auto ticket = cache.Probe(0, 1, r, leases, hit);
     CHECK(!ticket.hit && ticket.generation);
-    cache.Learn(0, ticket, r, mapped, 65536);
+    cache.Learn(0, ticket, r, mapped, 65536, leases);
   }
   cache.Statistics(stats);
   CHECK(stats.extent_cache_bytes <= capacity && capacity - stats.extent_cache_bytes < 1024);
@@ -198,10 +198,10 @@ static void Fragmented() {
     auto ticket = get(r);
     CHECK(!ticket.hit && ticket.generation);
     mapped.extents = {{0, kMaxFileBytes, 0, cluster, 100 + j, physical + 2 * stride, kMaxFileBytes, 2, blocks - 3}};
-    cache.Learn(0, ticket, r, mapped, capacity);
+    cache.Learn(0, ticket, r, mapped, capacity, leases);
     auto used = usage();
     CHECK(used && used <= 2048);
-    cache.Learn(0, ticket, r, mapped, capacity);
+    cache.Learn(0, ticket, r, mapped, capacity, leases);
     CHECK(usage() == used);
   }
   const auto before = usage();
@@ -210,7 +210,7 @@ static void Fragmented() {
   batch.batch.emplace_back(r.name, RangeSpec(r.destination, kMaxFileBytes));
   CHECK(!get(batch).hit);
   mapped.results.push_back({{}, {{}, 65536, false, bytes, 3, 12, 34}, {}});
-  cache.Learn(0, get(batch), batch, mapped, capacity);
+  cache.Learn(0, get(batch), batch, mapped, capacity, leases);
   CHECK(usage() > before && usage() <= before + 64);
   for (unsigned i = 0; i < pieces; ++i) {
     r.destination = (i + 1) * region - kMaxFileBytes;
@@ -266,7 +266,7 @@ static void ManyLeaves() {
     mapped.extents = {{0, kMaxFileBytes, 0, 1, 2, kDataHeader + 2 * block * stride, kMaxFileBytes}};
     auto t = cache.Probe(0, 1, r, leases, hit);
     CHECK(!t.hit && t.generation);
-    cache.Learn(0, t, r, mapped, 1ull << 32);
+    cache.Learn(0, t, r, mapped, 1ull << 32, leases);
   }
   ClientStats stats;
   cache.Statistics(stats);
@@ -297,7 +297,7 @@ static void Merging() {
   auto fill = [&](uint64_t block, uint64_t physical, uint64_t blob = 100) {
     Request r{Op::PRead, kRoot, "sparse", block * kMaxFileBytes, {}, kMaxFileBytes};
     mapped.extents = {{0, kMaxFileBytes, 0, 1, blob, physical, kMaxFileBytes}};
-    cache.Learn(0, {cache.Begin(0, 1).generation, false}, r, mapped, 1ull << 30);
+    cache.Learn(0, {cache.Begin(0, 1).generation, false}, r, mapped, 1ull << 30, leases);
   };
   const uint64_t start = (INT64_MAX / kMaxFileBytes) - 5;
   Request read{Op::PRead, kRoot, "sparse", start * kMaxFileBytes, {}, 3 * kMaxFileBytes};
@@ -330,10 +330,11 @@ static void Merging() {
 }
 
 static void OpenPins() {
-  TokenRenewal leases({});
+  ExtentCache cache(65536);
+  TokenRenewal leases({}, 1s, {}, 1s, [&](OpenToken key) { cache.Release(key); });
   OpenToken handle{65536, 7};
   auto pin = leases.Track(handle);
-  ExtentCache cache(65536);
+  auto duplicate = pin;
   auto now = Clock::now();
   for (uint16_t shard : {0, 1})
     CHECK(cache.Confirm(shard, 10 + shard, cache.Begin(shard, 10 + shard), Proof(shard, 1), now));
@@ -344,14 +345,88 @@ static void OpenPins() {
   mapped.mapping_proof = Proof(0, 1);
   mapped.extents.push_back({0, 4096, 0, 1, 100, kDataHeader, 4096});
   auto issue = [&] { return cache.Probe(0, 10, r, leases, hit); };
-  cache.Learn(0, issue(), r, mapped, 65536);
+  auto bytes = [&] {
+    ClientStats stats;
+    cache.Statistics(stats);
+    return stats.extent_cache_bytes;
+  };
+  auto pending = issue();
+  cache.Learn(0, pending, r, mapped, 65536, leases);
   cache.Forget(1);
   CHECK(issue().hit);
-  ++r.token;
-  CHECK(!issue().hit);
-  --r.token;
+  const auto one = bytes();
+  CHECK(one);
   pin.reset();
+  CHECK(issue().hit && bytes() == one);
+
+  // Same inode, independent token. An unregistered or expired descriptor
+  // cannot displace a hot entry, even with a checked owner reply.
+  ++r.token;
+  cache.Learn(0, issue(), r, mapped, 65536, leases);
+  CHECK(!issue().hit && bytes() == one);
+  auto expired = leases.Track({handle.inode, r.token}, now - std::chrono::milliseconds(kFileLeaseMs));
+  cache.Learn(0, issue(), r, mapped, 65536, leases);
+  CHECK(!issue().hit && bytes() == one);
+  ++r.token;
+  auto other = leases.Track({handle.inode, r.token});
+  cache.Learn(0, issue(), r, mapped, 65536, leases);
+  CHECK(issue().hit && bytes() == 2 * one);
+  duplicate.reset();
+  CHECK(issue().hit && bytes() == one);
+  r.token = handle.token;
+  cache.Learn(0, pending, r, mapped, 65536, leases);
+  CHECK(!issue().hit && bytes() == one);
+
+  // Owner replacement fences old replies. Relearning the same token
+  // replaces its old runs without retaining a second generation.
+  r.token += 2;
+  r.destination = 4096;
+  auto old = issue();
+  CHECK(!old.hit && old.generation);
+  r.destination = 0;
+  cache.Forget(0);
+  CHECK(cache.Confirm(0, 10, cache.Begin(0, 10), Proof(0, 2), Clock::now()));
   CHECK(!issue().hit);
+  mapped.mapping_proof = Proof(0, 2);
+  mapped.extents[0].blob = 101;
+  cache.Learn(0, issue(), r, mapped, 65536, leases);
+  CHECK(issue().hit && hit.extents.front().blob == 101 && bytes() == one);
+  r.destination = 4096;
+  cache.Learn(0, old, r, mapped, 65536, leases);
+  CHECK(!issue().hit && bytes() == one);
+  leases.Fail({handle.inode, r.token}, KYTESTORE_CLOSED);
+  CHECK(!issue().hit && bytes() == 0);
+  other.reset();
+  CHECK(bytes() == 0);
+}
+
+static void HandleChurn() {
+  // A second touch promotes each short-lived open. Without final-close
+  // cleanup the protected set would evict even the repeatedly used file.
+  ExtentCache cache(4096);
+  TokenRenewal leases({}, 1s, {}, 1s, [&](OpenToken key) { cache.Release(key); });
+  Request r{Op::PRead, 65536, "_", 0, {}, 4096};
+  r.direct = true;
+  Reply mapped, hit;
+  mapped.mapping_proof = Proof(0, 1);
+  mapped.extents = {{0, 4096, 0, 1, 100, kDataHeader, 4096}};
+  CHECK(cache.Confirm(0, 1, cache.Begin(0, 1), mapped.mapping_proof, Clock::now()));
+  auto probe = [&] { return cache.Probe(0, 1, r, leases, hit); };
+  auto open = [&](uint64_t token) {
+    r.token = token;
+    auto pin = leases.Track({r.parent, token});
+    cache.Learn(0, probe(), r, mapped, 65536, leases);
+    CHECK(probe().hit);
+    return pin;
+  };
+  auto hot = open(1);
+  for (uint64_t i = 2; i <= 256; ++i) open(i);
+  r.token = 1;
+  CHECK(probe().hit);
+  hot.reset();
+  ClientStats stats;
+  cache.Statistics(stats);
+  CHECK(stats.extent_cache_bytes == 0);
 }
 static std::string Delta(uint64_t base, uint64_t end, std::initializer_list<Inode> files) {
   Encoder e;
@@ -381,7 +456,7 @@ static void SelectiveInvalidation() {
   auto learn = [&](const Request& r, auto ticket, const std::string& proof, uint64_t blob) {
     mapped.mapping_proof = proof;
     mapped.extents = {{0, 4096, 0, 1, blob, kDataHeader, 4096}};
-    cache.Learn(0, ticket, r, mapped, 65536);
+    cache.Learn(0, ticket, r, mapped, 65536, leases);
   };
   auto fill = [&](const Request& r, uint64_t end) {
     auto ticket = probe(r);
@@ -600,6 +675,7 @@ int main() {
   neofs::test::Merging();
   neofs::test::ManyLeaves();
   neofs::test::OpenPins();
+  neofs::test::HandleChurn();
   neofs::test::SelectiveInvalidation();
   neofs::test::RefreshOnDemand();
   neofs::test::Polling();

@@ -23,10 +23,11 @@ class TokenRenewal {
   using Milliseconds = std::chrono::milliseconds;
   static constexpr Milliseconds kPoll{1000};
   using Renew = std::function<Status(uint16_t, std::span<const OpenToken>, std::span<kytestore_status_t>)>;
+  using Retire = std::function<void(OpenToken)>;
   using Dispatch = std::function<void(size_t, const std::function<void(size_t)>&)>;
   explicit TokenRenewal(Renew renew, Milliseconds period = Milliseconds(kFileLeaseMs / 3), Dispatch dispatch = {},
-                        Milliseconds poll = kPoll)
-      : renew_(std::move(renew)), period_(period), dispatch_(std::move(dispatch)), poll_(poll) {}
+                        Milliseconds poll = kPoll, Retire retire = {})
+      : state_(std::make_shared<State>(std::move(retire))), renew_(std::move(renew)), period_(period), dispatch_(std::move(dispatch)), poll_(poll) {}
   TokenRenewal(const TokenRenewal&) = delete;
   ~TokenRenewal();
   Status Start();
@@ -53,6 +54,8 @@ class TokenRenewal {
     Time early = Time::max();  // Earliest demand refresh after a successful poll. Disabled while pending or failed.
   };
   struct State {
+    explicit State(Retire retire) : retire(std::move(retire)) {}
+    const Retire retire;  // Evict a dead open token outside the registration lock.
     std::mutex mutex;                    // Never held across an RPC or dispatcher wait.
     std::condition_variable wake;        // Earlier deadline or shutdown.
     Schedule schedule;                   // A reader poll never has to scan every open file.
@@ -69,7 +72,7 @@ class TokenRenewal {
   };
   void Run();
   void Sync(uint16_t shard, const std::vector<Key>& keys);
-  std::shared_ptr<State> state_ = std::make_shared<State>();  // Referenced weakly by descriptors.
+  std::shared_ptr<State> state_;  // Referenced weakly by descriptors.
   Renew renew_;                                               // One RPC per owner batch, empty for a pure reader.
   Milliseconds period_;                                       // Target spacing between open renewals.
   Dispatch dispatch_;   // Uses the SDK's bounded helpers, one serial stream per owner.

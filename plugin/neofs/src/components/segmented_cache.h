@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory_resource>
@@ -55,8 +56,9 @@ class SegmentedCache {
         key, [](const Value&) { return true; }, demand);
   }
   // A partial hit does not earn a protected slot. Inspect must not modify the cache.
-  template <class Inspect>
-  const Value* GetIf(const Key& key, Inspect inspect, bool demand = true) {
+  // A borrowed key may compare with an owned key without allocating on a hit.
+  template <class Inspect, class Lookup = Key>
+  const Value* GetIf(const Lookup& key, Inspect inspect, bool demand = true) {
     auto p = entries_.find(key);
     if (p == entries_.end() || !inspect(std::as_const(p->second.value))) return nullptr;
     auto& entry = p->second;
@@ -75,20 +77,20 @@ class SegmentedCache {
   // Amend an existing item without copying it or promoting a background fill.
   // Keep both queues charged for its actual retained capacity, even on shrink.
   // The return value reports whether the callback ran. Eviction may follow it.
-  template <class Change>
-  bool Update(const Key& key, Change change) {
+  template <class Change, class Lookup = Key>
+  bool Update(const Lookup& key, Change change) {
     auto p = entries_.find(key);
     if (p == entries_.end()) return false;
     auto& entry = p->second;
     try {
       change(entry.value);
     } catch (...) {
-      Erase(key);
+      Remove(p);
       throw;
     }
     const auto extra = Cost{}(p->first, entry.value);
     if (extra > budget_ || node_bytes_ > budget_ - extra) {
-      Erase(key);
+      Remove(p);
       return true;
     }
     const auto charge = node_bytes_ + extra;
@@ -193,7 +195,7 @@ class SegmentedCache {
     typename Queue::iterator position;  // Exactly one recency slot.
     bool hot = false;                   // Reused by demand traffic since admission.
   };
-  using Table = std::pmr::map<Key, Entry>;
+  using Table = std::pmr::map<Key, Entry, std::less<>>;
   Queue& QueueFor(const Entry& entry) { return entry.hot ? protected_ : probation_; }
   const Key& Victim() const { return *(probation_.empty() ? protected_.back() : probation_.back()); }
   typename Table::iterator Remove(typename Table::iterator p) {
