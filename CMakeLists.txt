@@ -80,6 +80,14 @@ target_include_directories(kyte_internal_headers INTERFACE src src/client/includ
 
 find_path(KYTE_YAML_INCLUDE_DIR yaml.h REQUIRED)
 find_library(KYTE_YAML_LIBRARY NAMES yaml libyaml-0.so.2 REQUIRED)
+add_library(kytestore_config INTERFACE)
+add_library(KyteStore::config ALIAS kytestore_config)
+set_target_properties(kytestore_config PROPERTIES EXPORT_NAME config)
+target_compile_features(kytestore_config INTERFACE cxx_std_17)
+target_include_directories(kytestore_config INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+install(TARGETS kytestore_config EXPORT KyteStoreClientTargets COMPONENT SDK)
+
 add_library(kyte_settings STATIC src/common/settings.cc)
 target_include_directories(kyte_settings PRIVATE "${KYTE_YAML_INCLUDE_DIR}")
 target_compile_features(kyte_settings PUBLIC cxx_std_20)
