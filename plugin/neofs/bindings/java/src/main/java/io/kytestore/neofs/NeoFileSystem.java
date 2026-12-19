@@ -235,6 +235,9 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
         }
     }
 
+    /** Startup settings and effective resource limits for this SDK. */
+    public String getConfigJson() throws IOException { return decode(client.use(Native::configJson)); }
+
     /** Local SDK counters in OpenMetrics format. No listener or metadata RPC. */
     public String getMetricsText() throws IOException { return decode(client.use(Native::metrics)); }
 

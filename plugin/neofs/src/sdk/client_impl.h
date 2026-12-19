@@ -20,7 +20,8 @@ class Client::Impl {
   internal::StreamBudget input_budget;   // All retained read-ahead windows for this client.
   internal::StreamBudget output_budget;  // All unsubmitted sequential buffers for this client.
   internal::InodeClient ops;             // Owns the peer, cached format and admission budget.
-  FilesystemInfo info;                   // Immutable identity, published only after a successful Open.
+  Options requested;    // This instance only. Compare caller overrides with the effective resource plan on demand.
+  FilesystemInfo info;  // Immutable identity, published only after a successful Open.
 
   internal::RecoveryAttempts recoveries;  // Shared by native and HDFS views of this client.
   internal::Paths paths;                  // Local URI and working directory, isolated from other SDKs.
@@ -37,6 +38,7 @@ class Client::Impl {
     auto s = ops.Open(options);
     if (s.ok()) s = ops.GetFilesystemInfo(info);
     if (s.ok()) {
+      requested = options;
       paths.Open(info);
       const auto limits = ops.GetClientStats();
       input_budget.Configure(limits.settings.streams.read_budget_bytes.value(),

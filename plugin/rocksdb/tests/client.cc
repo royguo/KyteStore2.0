@@ -82,6 +82,7 @@ int main(int argc, char** argv) {
     std::cout << "ERR " << s.ToString() << std::endl;
     return 1;
   }
+  if (db->GetConfigJson().find("manifest-roll-bytes") == std::string::npos) return 1;
   std::cout << "READY" << std::endl;
   std::unique_ptr<rocksdb::Iterator> held;
   std::string line;

@@ -1,6 +1,7 @@
 #include <system_error>
 
 #include "descriptor.h"
+#include "registration.h"
 #include "shard/shard.h"
 namespace kytestore::kitecache {
 struct KiteCache::Instance {
@@ -9,6 +10,7 @@ struct KiteCache::Instance {
   }
   std::unique_ptr<Shard> shard;  // Owns the local serving set and lease.
   PeerConnection peer;           // Destroyed before the shard, after its last callback returns.
+  std::string config_json;       // Resolved startup options for this handle only.
   BlobId descriptor{};           // Immutable MS-published cache configuration.
 };
 KiteCache::KiteCache() = default;
@@ -37,6 +39,11 @@ Status KiteCache::GetFollowerStats(FollowerStats& stats) const {
   stats = instance_->shard->Following();
   return {};
 }
+Status KiteCache::GetConfigJson(std::string& text) const {
+  if (!instance_) return {KYTESTORE_CLOSED};
+  text = instance_->config_json;
+  return {};
+}
 Status KiteCache::GetMetricsText(std::string& text) const {
   return instance_ ? instance_->shard->Describe(text) : Status{KYTESTORE_CLOSED};
 }
@@ -56,6 +63,7 @@ Status KiteCache::Initialize(const Sdk& sdk, const KiteCacheOptions& requested) 
   std::string identity;
   s = FormatBlobId(next->descriptor, identity);
   if (!s.ok()) return s;
+  next->config_json = ConfigJson(requested, o);
   next->shard = std::make_unique<Shard>(sdk, next->peer, o, std::move(identity));
   s = next->peer.OpenWithBackgroundRoutes(
       sdk, scope, o.peer,

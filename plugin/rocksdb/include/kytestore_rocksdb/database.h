@@ -35,6 +35,8 @@ class Database {
   // Call TryCatchUpWithPrimary() on this reference. A failed WAL reader reports an error until
   // MANIFEST replay retires it or the caller reopens the Secondary. Existing iterators retain their view.
   rocksdb::DB& db() const;
+  // Local startup settings. Returns an empty string after Close.
+  std::string GetConfigJson() const;
   // Aborted leaves the DB open. For other results, stop using db() even if releasing the
   // registration failed. A subsequent Close can retry that release.
   rocksdb::Status Close();

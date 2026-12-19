@@ -17,16 +17,22 @@ struct NodeOptions {
   uint32_t trace_every = 0;          // Emit one metadata RPC trace every N requests. Zero disables.
   bool takeover = true;              // Serve vacant slots until their preferred NM returns.
 
+  // Before mounting, check only the constraints independent of remote geometry.
+  Status Validate(uint16_t shards = UINT16_MAX) const {
+    if ((index || nodes) && (!index || !nodes || *index >= *nodes || *nodes > shards || !preferred.empty()))
+      return {KYTESTORE_INVALID_ARGUMENT, "use --nm-id < --nm-count <= formatted shards, without --shard"};
+    if (!shards || (!preferred.empty() && preferred.back() >= shards))
+      return {KYTESTORE_INVALID_ARGUMENT, "preferred shard outside the formatted range"};
+    return {};
+  }
   Status Resolve(uint16_t shards) {
-    if (index || nodes) {
-      if (!index || !nodes || *index >= *nodes || *nodes > shards || !preferred.empty())
-        return {KYTESTORE_INVALID_ARGUMENT, "use --nm-id < --nm-count <= formatted shards, without --shard"};
+    if (auto s = Validate(shards); !s.ok()) return s;
+    if (index) {
       // A directory occupies consecutive logical shards. With a multiple
       // of N shards, any N consecutive IDs span all preferred NMs, even at wrap.
       for (unsigned id = *index; id < shards; id += *nodes) preferred.push_back(id);
     }
     if (preferred.empty()) preferred.push_back(0);
-    if (preferred.back() >= shards) return {KYTESTORE_INVALID_ARGUMENT, "preferred shard outside the formatted range"};
     return {};
   }
 

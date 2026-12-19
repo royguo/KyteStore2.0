@@ -2,6 +2,7 @@
 
 #include "descriptor.h"
 #include "kytestore/kitecache/kitecache.h"
+#include "registration.h"
 #include "suites.h"
 
 namespace kytestore::kitecache::tests {
@@ -16,6 +17,15 @@ static void ReaderBucketLimit() {
   o.shard_count = 4;
   o.shard_ids = {0, 3};
   o.bucket_count = 128;
+  std::string config;
+  assert(cache.GetConfigJson(config).code == KYTESTORE_CLOSED);
+  auto normalized = o;
+  TopologyScope scope{};
+  assert(Descriptor::Prepare(normalized, scope).ok());
+  config = ConfigJson(o, normalized);
+  assert(config.find(R"("name":"replica-count","value":"1")") != config.npos);
+  assert(config.find(R"("name":"peer-read-only","value":"true")") != config.npos);
+  assert(config.find(R"("name":"peer-route-cache-ms","value":"6000")") != config.npos);
   assert(cache.Initialize(sdk, o).code == KYTESTORE_CLOSED);
   o.bucket_count = 129;
   const auto over = cache.Initialize(sdk, o);

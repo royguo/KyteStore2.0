@@ -148,12 +148,14 @@ def exercise(core, build, work, shards, installed, limited=False):
                 messages = log.read_text(errors="replace")
                 if "NeoFS ready" in messages:
                     inline_limit = 512 if shards == 2 else 1024
+                    values = {"cache-pages": 0 if shards == 1 else 1}
                     if shards == 2:
-                        assert "peer_workers=6 read_parallelism=1 " in messages
-                        assert f"connections_per_peer={11 if shard else 7} " in messages
-                        assert "peer_max_outbound=39 peer_max_inbound=82 " in messages
-                        assert "blob_io_threads=1 blob_max_inflight_rpcs=33 blob_connections_per_disk=5" in messages
-                    assert f"cache_pages={0 if shards == 1 else 1} " in messages
+                        values.update({"peer-workers": 6, "read-parallelism": 1,
+                                       "connections-per-peer": 11 if shard else 7, "peer-max-outbound": 39,
+                                       "peer-max-inbound": 82, "blob-io-threads": 1, "blob-max-inflight-rpcs": 33,
+                                       "blob-connections-per-disk": 5})
+                    for key, value in values.items():
+                        assert messages.count(f"config {key}={value} source=") == 1, (key, value, messages)
                     assert f"inlined_filesize_upper_limit={inline_limit}" in messages
                     assert f"rpc_merge_filesize_upper_limit={expected}" in messages
                     if discovery_gap:

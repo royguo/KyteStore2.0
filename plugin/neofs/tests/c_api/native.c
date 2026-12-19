@@ -199,6 +199,12 @@ static void exercise(const char* endpoint) {
   CHECK(space.reported_shards == 4 && !space.stale_shards && space.meta_physical_bytes >= space.meta_bytes);
   size_t metrics_bytes = 0;
   char metrics[16384];
+  CHECK(neofs_get_config_json(c, NULL, 0, &metrics_bytes) == KYTESTORE_OUT_OF_RANGE && metrics_bytes > 1);
+  char* config = malloc(metrics_bytes);
+  CHECK(config);
+  OK(neofs_get_config_json(c, config, metrics_bytes, &metrics_bytes));
+  CHECK(strlen(config) + 1 == metrics_bytes && strstr(config, "blob-max-inflight-rpcs"));
+  free(config);
   CHECK(neofs_get_metrics_text(c, NULL, 0, &metrics_bytes) == KYTESTORE_OUT_OF_RANGE);
   CHECK(metrics_bytes > 0 && metrics_bytes < sizeof(metrics));
   OK(neofs_get_metrics_text(c, metrics, sizeof(metrics), &metrics_bytes));
