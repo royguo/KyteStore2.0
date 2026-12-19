@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "common/admission/adaptive.h"
 #include "kytestore/c/io_limits.h"
 
 namespace kyte {
@@ -27,6 +28,7 @@ struct AdmissionConfig {
   AdmissionRate control{};                // Rate limits for control requests.
   AdmissionRate read{.max_qps = 500000};  // Read QPS and optional logical byte limit.
   AdmissionRate write{};                  // Append QPS and optional logical byte limit.
+  kytestore::admission::Mode backpressure = kytestore::admission::Mode::Off;  // Adaptive front-end policy.
   const AdmissionRate& Rate(AdmissionTraffic traffic) const noexcept {
     if (traffic == AdmissionTraffic::Read) return read;
     if (traffic == AdmissionTraffic::Write) return write;
@@ -38,9 +40,17 @@ struct AdmissionConfig {
 
 enum class AdmissionOutcome { Success, Failure, Neutral };
 
-enum class AdmissionDecision { Accepted, RateLimited, BandwidthLimited, InflightLimited, MemoryLimited, Invalid };
-inline constexpr std::array<std::string_view, 6> kAdmissionDecisionNames{"accepted", "rate",   "bandwidth",
-                                                                         "inflight", "memory", "invalid"};
+enum class AdmissionDecision {
+  Accepted,
+  RateLimited,
+  BandwidthLimited,
+  InflightLimited,
+  MemoryLimited,
+  PressureLimited,
+  Invalid
+};
+inline constexpr std::array<std::string_view, 7> kAdmissionDecisionNames{
+    "accepted", "rate", "bandwidth", "inflight", "memory", "pressure", "invalid"};
 static_assert(kAdmissionDecisionNames.size() == static_cast<size_t>(AdmissionDecision::Invalid) + 1);
 
 class AdmissionController;
@@ -59,19 +69,20 @@ struct AdmissionTicket {
 };
 
 struct AdmissionSnapshot {
-  uint64_t accepted = 0;        // Requests admitted.
-  uint64_t rejected = 0;        // Requests denied admission.
-  uint64_t completed = 0;       // Admitted requests that finished.
-  uint64_t failed = 0;          // Completions classified as failures.
-  uint64_t neutral = 0;         // Completions excluded from service-failure feedback.
-  uint64_t inflight = 0;        // Requests currently holding admission.
-  uint64_t inflight_bytes = 0;  // Payload bytes held by those requests.
-  uint64_t samples = 0;         // Latency measurements in the window.
-  double avg_us = 0;            // Mean sampled latency in microseconds.
-  double variance_us2 = 0;      // Sampled latency variance in squared microseconds.
-  uint64_t p99_us = 0;          // Estimated 99th-percentile latency in microseconds.
-  double jitter_ratio = 0;      // Ratio of p99 to mean sampled latency.
-  uint64_t oldest_age_us = 0;   // Age of the oldest outstanding request in microseconds.
+  kytestore::admission::Snapshot pressure;  // Adaptive recommendations and queue accounting.
+  uint64_t accepted = 0;                    // Requests admitted.
+  uint64_t rejected = 0;                    // Requests denied admission.
+  uint64_t completed = 0;                   // Admitted requests that finished.
+  uint64_t failed = 0;                      // Completions classified as failures.
+  uint64_t neutral = 0;                     // Completions excluded from service-failure feedback.
+  uint64_t inflight = 0;                    // Requests currently holding admission.
+  uint64_t inflight_bytes = 0;              // Payload bytes held by those requests.
+  uint64_t samples = 0;                     // Latency measurements in the window.
+  double avg_us = 0;                        // Mean sampled latency in microseconds.
+  double variance_us2 = 0;                  // Sampled latency variance in squared microseconds.
+  uint64_t p99_us = 0;                      // Estimated 99th-percentile latency in microseconds.
+  double jitter_ratio = 0;                  // Ratio of p99 to mean sampled latency.
+  uint64_t oldest_age_us = 0;               // Age of the oldest outstanding request in microseconds.
   struct Throttled {
     uint64_t qps = 0;        // Rejections at the request-rate cap.
     uint64_t bandwidth = 0;  // Rejections at the byte-rate cap.
@@ -96,6 +107,8 @@ class AdmissionController {
   bool Complete(AdmissionTicket*, uint64_t now_us, AdmissionOutcome);
   void Tick(uint64_t now_us);
   AdmissionSnapshot snapshot() const { return snapshot_; }
+  const AdmissionSnapshot& current() const { return snapshot_; }
+  AdmissionDecision RejectPressure() { return Reject(AdmissionDecision::PressureLimited); }
 
  private:
   struct Window {

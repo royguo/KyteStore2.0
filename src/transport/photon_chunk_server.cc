@@ -14,11 +14,13 @@
 
 #include "chunkserver/chunk_repair.h"
 #include "common/log.h"
+#include "common/memory_budget.h"
 #include "common/photon_memory.h"
 #include "common/system_util.h"
 #include "service/chunkserver_membership.h"
 #include "service/maintenance_scheduler.h"
 #include "service/store_identity.h"
+#include "transport/photon_admission.h"
 #include "transport/photon_chunk.h"
 #include "transport/photon_multi_read.h"
 #include "transport/photon_request_context.h"
@@ -39,27 +41,45 @@ class RpcTransport {
 };
 struct PhotonChunkServer::Impl {
   struct AdmissionScope {
-    kyte::AdmissionController& controller;  // Admission controller owning the request.
-    kyte::AdmissionTicket ticket;           // Capacity and list reservation for this call.
-    bool accepted = false;                  // This request obtained admission.
+    kyte::AdmissionController& controller;                                // Admission controller owning the request.
+    kytestore::admission::PhotonAdmission& pressure;                      // Queue to wake after releasing capacity.
+    kytestore::admission::PhotonAdmission::Capacity* resource = nullptr;  // Optional operation-specific permit.
+    kyte::AdmissionTicket ticket;  // Capacity and list reservation for this call.
+    bool accepted = false;         // This request obtained admission.
     kyte::AdmissionOutcome outcome =
         kyte::AdmissionOutcome::Failure;  // Completion classification returned to the controller.
     ~AdmissionScope() {
-      if (accepted) controller.Complete(&ticket, kytestore::SystemUtil::MonotonicMicros(), outcome);
+      if (accepted) {
+        if (resource) --resource->active;
+        controller.Complete(&ticket, kytestore::SystemUtil::MonotonicMicros(), outcome);
+        pressure.Notify();
+      }
     }
   };
 
-  LocalChunkStore& store;                            // Storage service handling data requests.
-  ChunkRepairer* repairer = nullptr;                 // Optional internal repair executor.
-  ChunkServerMembership* membership = nullptr;       // Optional source of verified node and disk identity.
-  PhotonChunkServerOptions options;                  // Frontend resource and admission settings.
-  kyte::AdmissionController admission;               // Frontend rate and concurrency controller.
-  RpcAdmissionStats admission_stats;                 // Counters classifying admission outcomes.
-  RpcMetricsSnapshot metrics;                        // Sampled RPC and I/O measurements.
-  kytestore::metrics::QueueTracker writer_waiters;   // Queue waiting for per-Chunk writer access.
-  kytestore::metrics::QueueTracker repair_requests;  // Internal repair request queue.
-  size_t read_helpers = 0;                           // Additional active sparse read fibers on this RTC owner.
-  uint64_t sample_state = 0x6a09e667f3bcc909ULL;     // Pseudo-random state for request sampling.
+  LocalChunkStore& store;                                   // Storage service handling data requests.
+  ChunkRepairer* repairer = nullptr;                        // Optional internal repair executor.
+  ChunkServerMembership* membership = nullptr;              // Optional source of verified node and disk identity.
+  PhotonChunkServerOptions options;                         // Frontend resource and admission settings.
+  kyte::AdmissionController admission;                      // Frontend rate and concurrency controller.
+  kytestore::admission::PhotonAdmission pressure;           // Shared by TCP and RDMA listeners on this disk.
+  kytestore::admission::PhotonAdmission::Capacity creates;  // Maximum concurrent foreground storage allocations.
+  RpcAdmissionStats admission_stats;                        // Counters classifying admission outcomes.
+  RpcMetricsSnapshot metrics;                               // Sampled RPC and I/O measurements.
+  kytestore::metrics::QueueTracker writer_waiters;          // Queue waiting for per-Chunk writer access.
+  kytestore::metrics::QueueTracker repair_requests;         // Internal repair request queue.
+  size_t read_helpers = 0;                                  // Additional active sparse read fibers on this RTC owner.
+  uint64_t sample_state = 0x6a09e667f3bcc909ULL;            // Pseudo-random state for request sampling.
+  kytestore::admission::Load Load() const {
+    // Never query disk allocation, process RSS or host CPU counters on a request.
+    const auto io = store.GetIoResources(false);
+    const auto memory = kytestore::memory::GetBudgetSnapshot();
+    return {.depth = io.dma_capacity,
+            .wait_us = std::max({io.io_wait.oldest_us, io.dma_wait.oldest_us, io.io_resume.oldest_us}),
+            .byte_budget = io.request_dma_capacity_bytes,
+            .allocation_failures = memory.rejected + io.request_dma_rejected,
+            .memory_high = memory.limit && memory.used >= memory.limit - memory.limit / 20};
+  }
   bool Sample() noexcept {
     if (!options.metrics_sample_every) return false;
     sample_state ^= sample_state << 13;
@@ -574,7 +594,7 @@ struct PhotonChunkServer::Impl {
           ++admission_stats.internal_requests;
         else
           ++admission_stats.sdk_requests;
-        AdmissionScope scope{admission};
+        AdmissionScope scope{admission, pressure};
         std::optional<kytestore::metrics::QueueTracker::Ticket> repair_ticket;
         const bool background_rpc = FrameCodec::RequiresInternalSource(op) || view.id.has_value() ||
                                     (op == Operation::Seal && source == uint64_t(RpcRequestSource::Internal));
@@ -598,21 +618,53 @@ struct PhotonChunkServer::Impl {
           const auto traffic = reading                   ? kyte::AdmissionTraffic::Read
                                : op == Operation::Append ? kyte::AdmissionTraffic::Write
                                                          : kyte::AdmissionTraffic::Control;
-          const auto decision =
-              admission.TryAcquire(kytestore::SystemUtil::MonotonicMicros(), reserved, &scope.ticket, traffic, length);
+          using Gate = kytestore::admission::PhotonAdmission;
+          auto gate = Gate::Result::Ready;
+          // Several SDKs can provision new units simultaneously. Reserve a
+          // create slot before yielding to storage, independently of data IO.
+          auto* resource = op == Operation::Create && creates.limit ? &creates : nullptr;
+          const auto& limits = admission.config();
+          if (limits.backpressure != kytestore::admission::Mode::Off) {
+            const auto& current = admission.current();
+            gate = pressure.Wait(limits.backpressure, stopping, current.inflight, current.inflight_bytes,
+                                 limits.max_inflight, limits.max_inflight_bytes,
+                                 {reserved, deadline.Remaining(), traffic == kyte::AdmissionTraffic::Control, resource},
+                                 [this] { return Load(); });
+            if (gate == Gate::Result::Stopped) break;
+            if (gate == Gate::Result::Waited) {
+              const auto now = kytestore::SystemUtil::MonotonicMicros();
+              if (deadline.ExpiredAt(now)) break;
+              if (membership && !membership->MayServe(now, allocation)) {
+                admit.Stop();
+                observed.code = Code::kUnavailable;
+                if (!Reject(stream, op, length, request, observed.code, trace, membership->Rejection(now), append))
+                  break;
+                continue;
+              }
+            }
+          }
+          const auto decision = gate == Gate::Result::Busy
+                                    ? admission.RejectPressure()
+                                    : admission.TryAcquire(kytestore::SystemUtil::MonotonicMicros(), reserved,
+                                                           &scope.ticket, traffic, length);
           ++metrics.admission_decisions[static_cast<size_t>(decision)];
           if (decision != kyte::AdmissionDecision::Accepted) {
             admit.Stop();
             const auto code = reserved > admission.config().max_inflight_bytes ? Code::kRequestTooLarge : Code::kBusy;
             observed.code = code;
-            const auto message = decision == kyte::AdmissionDecision::RateLimited ? "foreground QPS limit reached"
-                                 : decision == kyte::AdmissionDecision::BandwidthLimited
-                                     ? "foreground bandwidth limit reached"
-                                     : "";
+            const auto message =
+                decision == kyte::AdmissionDecision::PressureLimited    ? "foreground admission queue full or expired"
+                : decision == kyte::AdmissionDecision::RateLimited      ? "foreground QPS limit reached"
+                : decision == kyte::AdmissionDecision::BandwidthLimited ? "foreground bandwidth limit reached"
+                                                                        : "";
             if (!Reject(stream, op, length, request, code, trace, message, append)) break;
             continue;
           }
           scope.accepted = true;
+          // Count reservations in all modes so switching to auto with live
+          // requests cannot double-allocate their slots.
+          scope.resource = resource;
+          if (resource) ++resource->active;
         }
         admit.Stop();
         if ((op == Operation::Append || op == Operation::Read) && length > KYTESTORE_IO_SOFT_LIMIT) {
@@ -1002,6 +1054,7 @@ Result PhotonChunkServer::StartImpl(uint16_t port, bool embedded_watchdog) try {
   if (kytestore::SystemUtil::ThreadId() != impl_->owner) return {Code::kInvalidArgument, {}};
   photon::scoped_lock lifecycle(impl_->lifecycle_lock);
   if (impl_->tcp.socket || impl_->rdma.socket || !impl_->connections.Empty()) return {Code::kInvalidArgument, {}};
+  impl_->creates.limit = impl_->store.GetIoResources(false).blob_creates.limit;
   // Standalone hosts supply the mounted identities. Embedded stores have a
   // process-local identity for the lifetime of this server object.
   for (auto* id : {&impl_->options.node_id, &impl_->options.disk_id}) {
@@ -1063,6 +1116,7 @@ Result PhotonChunkServer::StartImpl(uint16_t port, bool embedded_watchdog) try {
 void PhotonChunkServer::Impl::CloseConnections() {
   if (!tcp.socket && !rdma.socket) return;
   stopping = true;
+  pressure.Reset();
   connections.Close();
   embedded_scheduler.Stop();
   for (auto* listener : {&tcp, &rdma})
@@ -1108,11 +1162,14 @@ Result PhotonChunkServer::UpdateAdmissionConfig(const kyte::AdmissionConfig& con
   if (!kyte::AdmissionController::ValidateConfig(config, &reason)) return {Code::kInvalidArgument, reason};
   if (!impl_->admission.UpdateConfig(config, kytestore::SystemUtil::MonotonicMicros()))
     return {Code::kInvalidArgument, "admission update"};
+  impl_->pressure.Reset();
   return {};
 }
 kyte::AdmissionSnapshot PhotonChunkServer::GetAdmissionSnapshot() const {
   if (kytestore::SystemUtil::ThreadId() != impl_->owner) std::terminate();
-  return impl_->admission.snapshot();
+  auto snapshot = impl_->admission.snapshot();
+  snapshot.pressure = impl_->pressure.stats();
+  return snapshot;
 }
 RpcAdmissionStats PhotonChunkServer::GetRpcAdmissionStats() const {
   if (kytestore::SystemUtil::ThreadId() != impl_->owner) std::terminate();

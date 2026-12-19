@@ -164,6 +164,20 @@ void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
   const auto gauge = [&](std::string_view name, double value) { emit(name, "gauge", value, {}); };
   counter("kytestore_chunkserver_admission_accepted_total", s.admission.accepted);
   counter("kytestore_chunkserver_admission_rejected_total", s.admission.rejected);
+  const auto& p = s.admission.pressure;
+  gauge("kytestore_chunkserver_backpressure_enabled",
+        s.admission_config.backpressure == kytestore::admission::Mode::Auto);
+  gauge("kytestore_chunkserver_backpressure_limit", p.limit);
+  gauge("kytestore_chunkserver_backpressure_limit_bytes", p.bytes);
+  gauge("kytestore_chunkserver_backpressure_queued", p.queued);
+  gauge("kytestore_chunkserver_backpressure_queued_bytes", p.queued_bytes);
+  counter("kytestore_chunkserver_backpressure_would_wait_total", p.would_wait);
+  counter("kytestore_chunkserver_backpressure_waits_total", p.waits);
+  counter("kytestore_chunkserver_backpressure_wait_seconds_total", p.wait_us / 1000000.0);
+  counter("kytestore_chunkserver_backpressure_increases_total", p.increases);
+  counter("kytestore_chunkserver_backpressure_decreases_total", p.decreases);
+  counter("kytestore_chunkserver_backpressure_overflow_total", p.overflow);
+  counter("kytestore_chunkserver_backpressure_expired_total", p.expired);
   gauge("kytestore_chunkserver_inflight_requests", s.admission.inflight);
   gauge("kytestore_chunkserver_inflight_bytes", s.admission.inflight_bytes);
   for (size_t i = 0; i < kyte::kAdmissionTrafficNames.size(); ++i) {

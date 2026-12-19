@@ -39,6 +39,7 @@ struct ServerMemoryOptions {
   uint64_t deployment_limit_bytes = 0;            // Declared deployment envelope, not an OS limit setter.
 };
 struct ServerPlacementOptions {
+  unsigned cpus = 0;                  // Total owner and helper CPU budget, zero preserves legacy placement.
   int owner_cpu = -1;                 // CPU for the RTC execution thread.
   int numa_node = -1;                 // Requested NUMA node.
   std::vector<unsigned> helper_cpus;  // CPUs available for auxiliary work.

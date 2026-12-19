@@ -76,6 +76,10 @@ struct ChunkServerAdminEndpoint::Impl {
              << " inflight_bytes=" << state.inflight_bytes << " samples=" << state.samples << " avg_us=" << state.avg_us
              << " variance_us2=" << state.variance_us2 << " p99_us=" << state.p99_us
              << " jitter_ratio=" << state.jitter_ratio << " oldest_age_us=" << state.oldest_age_us
+             << " backpressure=" << kytestore::admission::Name(service.GetAdmissionConfig().backpressure)
+             << " pressure_limit=" << state.pressure.limit << " pressure_bytes=" << state.pressure.bytes
+             << " pressure_queued=" << state.pressure.queued << " pressure_waits=" << state.pressure.waits
+             << " pressure_expired=" << state.pressure.expired << " pressure_overflow=" << state.pressure.overflow
              << " sdk_requests=" << rpc.sdk_requests << " internal_requests=" << rpc.internal_requests
              << " rpc_successful=" << rpc.successful << " business_errors=" << rpc.business_errors
              << " service_errors=" << rpc.service_errors << " transport_errors=" << rpc.transport_errors

@@ -206,7 +206,46 @@ void ConfiguredBandwidth() {
   assert(at_rate(Read, 4096, 1536));
   assert(at_rate(Write, 16384, 2048));
 }
+void AdaptiveFeedback() {
+  using namespace kytestore::admission;
+  AdaptiveLimit controller;
+  Load load{.depth = 8, .byte_budget = 1024};
+  uint64_t now = 0;
+  auto step = [&] {
+    assert(controller.Due(now));
+    controller.Sample(now, 20, 2048, load);
+    assert(!controller.Due(now));
+    now += AdaptiveLimit::kIntervalUs;
+    return controller.stats().limit;
+  };
+  assert(step() == 16 && controller.stats().bytes == 1024);
+  assert(step() == 16);  // An idle backend is not a reason to grow.
+  controller.Demand(16);
+  assert(step() == 18);
+  controller.Demand(19);
+  assert(step() == 19);
+  load.wait_us = 5000;
+  assert(step() == 19 && step() == 14);
+  for (int i = 0; i < 50; ++i) step();
+  assert(controller.stats().limit == 8);
+  load.wait_us = 0;
+  ++load.allocation_failures;
+  assert(step() == 6);
+  assert(step() == 6);
+  load.memory_high = true;
+  for (int i = 0; i < 50; ++i) step();
+  assert(controller.stats().limit == 1);
+  load.memory_high = false;
+  controller.Demand(1);
+  assert(step() == 2);
+  now += 1000000;
+  assert(step() == 16);
+  controller.Reset();
+  controller.Sample(now, 1, 32, load);
+  assert(controller.stats().limit == 1 && controller.stats().bytes == 32);
+}
 int Entry(int, char**) {
+  AdaptiveFeedback();
   DefaultsAndValidation();
   InstantSafetyAndTickets();
   SlowRequestAndRateLimit();

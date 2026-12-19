@@ -50,6 +50,29 @@ Open **Configuration** on the [process dashboard](process-dashboard.md) or selec
 
 The process dashboard serves `GET /api/config/details`. The compact `GET /api/config` array remains available. AdminServer uses its existing per-process management route with the `config-details` suffix. The console's own snapshot is at `GET /api/v1/config`. These interfaces are read-only. Expose them only on a trusted management network.
 
+## Size a ChunkServer and control backpressure
+
+Set the CPU count and managed memory budget **per disk process**. For a prepared disk image in `/data`, inspect a plan with three logical CPUs and 4 GiB of managed memory before starting the service.
+
+```sh
+kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
+  --cpus=3 --memory-limit-mib=4096 --dump-config=json
+```
+
+`cpus` counts the RTC owner and the CPUs available for helpers. `cpu` pins the owner to a specific logical CPU. The process keeps a single owner per disk. With one CPU the helpers share it. The allowed affinity must cover the requested budget. Leave extra room for RSS headroom and other services on the host.
+
+A positive `cpus` enables automatic sizing of the backend depth, request DMA, connection count, local metadata and tail caches, and hard limits on concurrent requests and bytes. The initial read and write QPS limits are disabled in this profile. Explicit limits take precedence, including an explicit `io-depth` when calculating the default `max-inflight`. Review settings with source `derived` in the startup report or dashboard. With no CPU budget the static defaults remain in effect.
+
+| `backpressure` | Effect on foreground reads and appends |
+| --- | --- |
+| `off` | Apply only the configured hard limits. Default with no CPU budget. |
+| `observe` | Measure pressure and count requests that would have waited. |
+| `auto` | Suspend the requesting Photon fiber until capacity becomes available or its wait expires. Default with a positive CPU budget. |
+
+Both transports use the same per-disk queue. The controller samples allocation failures, managed memory usage and backend queue delays every 20 ms while requests arrive. It increases concurrency when demand is high and reduces it under sustained pressure. Waiting precedes payload allocation and acquisition of a Chunk writer lock. Each completion can wake the next waiter. Each request can wait up to 20 ms or one quarter of its remaining deadline, whichever is shorter. The queue holds at most 256 requests and one `max-inflight-bytes` budget. A full queue or an expired wait returns `Busy` before execution. Control operations bypass the adaptive window and can use the last slot when the hard limit is greater than one. When the hard limit is full they wait separately, so a large queued read cannot block them. The server also bounds concurrent Chunk creation using the storage backend’s creation limit. Waiting for a create slot does not block other control requests. Repair traffic retains separate limits.
+
+Change modes online with a form field such as `backpressure=observe` or `backpressure=auto` in `PUT /config` on the local CS admin port. Inspect `GET /stats` and the `kytestore_chunkserver_backpressure_*` metrics. Compare completed operations, tail latency and rejections under the same client concurrency. The admission trace stage includes queue time. A saturated RTC owner or network link can limit throughput even with an empty queue.
+
 ## Inspect an embedded client
 
 Call the accessor after initialization and before closing the instance. It reads local state without contacting a server or starting a management listener. In typed APIs, an explicit value equal to the initialized default can be indistinguishable from omission.
