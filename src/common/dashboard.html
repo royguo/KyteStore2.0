@@ -81,7 +81,7 @@
         display: flex;
         border: 1px solid var(--rule);
       }
-      button, input, pre, kbd {
+      button, input, select, pre, kbd {
         font: inherit;
         color: inherit;
       }
@@ -89,7 +89,7 @@
         color: var(--accent);
         text-underline-offset: .2em;
       }
-      input, button {
+      input, select, button {
         background: transparent;
         border: 1px solid var(--rule);
         border-radius: 0;
@@ -256,6 +256,10 @@
       .num {
         text-align: right;
       }
+      #cfgRows td { vertical-align: top; }
+      #cfgRows td:first-child { min-width: 14rem; }
+      #cfgRows td:last-child { min-width: 19rem; }
+      #cfgCustom { width: auto; min-width: 0; }
       #metrics th:first-child {
         width: 32%;
         min-width: 14rem;
@@ -455,6 +459,8 @@
           <h2>Effective configuration</h2>
           <small id="cfgCount"></small>
           <input id="cfgFilter" class="spacer" type="search" placeholder="Filter settings" aria-label="Filter settings" />
+          <select id="cfgGroup" aria-label="Configuration group"></select>
+          <label><input id="cfgCustom" type="checkbox" /> Overrides only</label>
           <button data-refresh id="refreshConfig">Refresh</button>
         </div>
         <div class="scroll">
@@ -463,8 +469,11 @@
               <tr>
                 <th>Setting</th>
                 <th>Effective value</th>
+                <th>Requested</th>
+                <th>Default</th>
                 <th>Source</th>
                 <th>Applies</th>
+                <th>Description and constraints</th>
               </tr>
             </thead>
             <tbody id="cfgRows"></tbody>
@@ -674,8 +683,15 @@
 
       function filterConfig() {
         const f = filters.config.value.trim().toLowerCase();
-        const found = config.filter((a) => a.slice(0, 3).join(" ").toLowerCase().includes(f));
-        rows("cfgRows", found.map(([k, v, s, d]) => [[k], [v], [s, "muted"], [d ? "Runtime" : "Startup"]]));
+        const group = by("cfgGroup").value;
+        const found = config.filter((r) => (!group || group === r.group) &&
+          (!by("cfgCustom").checked || r.requested != null || r.source === "runtime") &&
+          [r.name, r.value, r.source, r.group, r.description, r.reason].join(" ").toLowerCase().includes(f));
+        rows("cfgRows", found.map((r) => [
+          [r.name], [[r.value || "—", r.unit].join(" ")], [r.requested ?? "—"], [r.default || "—"], [r.source, "muted"],
+          [r.dynamic ? "Runtime" : "Startup"],
+          [[r.group, r.description, r.range, r.reason, r.dependencies.join(", ")].filter(Boolean).join(" · ")],
+        ]));
         by("cfgCount").textContent = found.length + " / " + config.length + " settings";
       }
       function filterMetrics() {
@@ -715,9 +731,13 @@
             const v = await load("/api/status");
             if (current === seq || !lastStatus) overview(v);
           } else if (page === "config") {
-            const v = await load("/api/config");
+            const v = await load("/api/config/details");
             if (current !== seq) return;
-            config = v;
+            config = v.settings;
+            const group = by("cfgGroup"), selected = group.value;
+            const groups = [...new Set(config.map((r) => r.group))].sort();
+            group.replaceChildren(new Option("All groups", ""), ...groups.map((g) => new Option(g, g)));
+            if (groups.includes(selected)) group.value = selected;
             filterConfig();
           } else if (page === "metrics") {
             const raw = await load("/metrics", false);
@@ -804,6 +824,7 @@
       by("latest").onclick = () => refresh();
       by("older").onclick = () => refresh(older);
       by("cfgFilter").oninput = filterConfig;
+      by("cfgCustom").onchange = by("cfgGroup").onchange = filterConfig;
       by("metricFilter").oninput = filterMetrics;
       for (const button of document.querySelectorAll("[data-refresh]")) button.onclick = () => shortcut("r");
       by("endpoint").textContent = "Management " + location.host;

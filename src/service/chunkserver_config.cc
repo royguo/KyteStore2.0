@@ -12,6 +12,7 @@
 #include "chunkserver/chunk_types.h"
 #include "common/settings.h"
 #include "common/system_util.h"
+#include "kytestore/config/registry.h"
 #include "protocol/metadata_encoding.h"
 
 namespace kyte::v2::local {
@@ -99,88 +100,124 @@ enum class ChunkServerConfigLoader::Key {
 struct ChunkServerConfigLoader::Option {
   Key key;            // Internal option selector.
   const char* name;   // External configuration or flag name.
+  const char* group;  // Diagnostic category.
+  const char* help;   // Operational meaning, including special values.
+  const char* type;   // Command-line value type.
+  const char* unit;   // External unit before conversion.
   bool flag = false;  // Option accepts flag syntax.
 };
 std::span<const ChunkServerConfigLoader::Option> ChunkServerConfigLoader::Options() {
-  static constexpr Option options[] = {{Key::ControlQps, "max-control-qps"},
-                                       {Key::Window, "sample-window-us"},
-                                       {Key::Inflight, "max-inflight"},
-                                       {Key::InflightBytes, "max-inflight-bytes"},
-                                       {Key::ReadQps, "max-read-qps"},
-                                       {Key::WriteQps, "max-write-qps"},
-                                       {Key::ReadRate, "read-mib-per-second"},
-                                       {Key::WriteRate, "write-mib-per-second"},
-                                       {Key::RepairWindow, "repair-window-pages"},
-                                       {Key::RepairRate, "repair-io-mib-per-second"},
-                                       {Key::ScrubInterval, "scrub-interval-us"},
-                                       {Key::ScrubPages, "scrub-pages"},
-                                       {Key::RepairRetry, "repair-retry-interval-us"},
-                                       {Key::RepairSourceAttempts, "repair-source-attempts"},
-                                       {Key::RepairTopology, "mock-repair-topology"},
-                                       {Key::ListenAddress, "listen-address"},
-                                       {Key::ListenTransports, "listen-transports"},
-                                       {Key::RdmaPort, "rdma-port"},
-                                       {Key::RdmaBufferBudget, "rdma-buffer-budget-mib"},
-                                       {Key::RdmaMaxSge, "rdma-max-sge"},
-                                       {Key::RdmaDirectDepth, "rdma-direct-depth"},
-                                       {Key::AdminPort, "admin-port"},
-                                       {Key::DashboardAddress, dashboard::Options::kAddress.data()},
-                                       {Key::DashboardPort, dashboard::Options::kPort.data()},
-                                       {Key::DashboardLog, dashboard::Options::kLog.data()},
-                                       {Key::ChunkMetaCheckpointInterval, "chunk-meta-checkpoint-interval-us"},
-                                       {Key::ChunkMetaCheckpointBatch, "chunk-meta-checkpoint-batch-records"},
-                                       {Key::JournalRecords, "journal-segment-records"},
-                                       {Key::Memory, "memory-limit-mib"},
-                                       {Key::MetadataRecords, "metadata-max-records"},
-                                       {Key::MetadataMemory, "metadata-memory-mib"},
-                                       {Key::RuntimeReserve, "runtime-reserve-mib"},
-                                       {Key::WorkingHeadroom, "working-headroom-mib"},
-                                       {Key::RssHeadroom, "rss-headroom-mib"},
-                                       {Key::DeploymentMemory, "deployment-memory-mib"},
-                                       {Key::TailCache, "tail-cache-mib"},
-                                       {Key::StopWritingCapacityRate, "stop-writing-capacity-rate"},
-                                       {Key::RequestTimeout, "request-timeout-us"},
-                                       {Key::DrainTimeout, "rejected-drain-timeout-us"},
-                                       {Key::Connections, "max-connections"},
-                                       {Key::ConnectionStack, "connection-stack-kib"},
-                                       {Key::AdminConnections, "admin-max-connections"},
-                                       {Key::FiberStack, "fiber-stack-kib"},
-                                       {Key::OpenHandles, "max-open-handles"},
-                                       {Key::SpdkHandleCache, "spdk-handle-cache-mib"},
-                                       {Key::FdReserve, "fd-reserve"},
-                                       {Key::Cpu, "cpu"},
-                                       {Key::Helpers, "helper-cpus"},
-                                       {Key::Numa, "numa-node"},
-                                       {Key::DiskDataDir, "disk-data-dir"},
-                                       {Key::DiskMetaDir, "disk-meta-dir"},
-                                       {Key::Format, "format-spdk", true},
-                                       {Key::ReadMergeMaxBytes, "read-merge-max-bytes"},
-                                       {Key::ReadMergeMaxHolePercent, "read-merge-max-hole-percent"},
-                                       {Key::ReadMergeIoCostPages, "read-merge-io-cost-pages"},
-                                       {Key::BatchPages, "batch-pages"},
-                                       {Key::IoDepth, "io-depth"},
-                                       {Key::RequestDmaMemory, "request-dma-mib"},
-                                       {Key::NoDmaCache, "no-dma-cache", true},
-                                       {Key::Hugepages, "hugepages", true},
-                                       {Key::SpdkMemory, "spdk-memory-mib"},
-                                       {Key::SpdkChunkSize, "spdk-chunk-mib"},
-                                       {Key::IoEngine, "io-engine"},
-                                       {Key::AioInterrupts, "spdk-aio-interrupts", true},
-                                       {Key::IdlePoll, "idle-poll-us"},
-                                       {Key::RecoveryIoTimeout, "recovery-io-timeout-us"},
-                                       {Key::CheckOnly, "check-config", true},
-                                       {Key::MetricsInterval, "metrics-interval-seconds"},
-                                       {Key::MetricsUrl, "metrics-remote-write-url"},
-                                       {Key::MetricsCluster, "metrics-cluster"},
-                                       {Key::MetricsNode, "metrics-node"},
-                                       {Key::MetricsToken, "metrics-bearer-token-file"},
-                                       {Key::MetricsCa, "metrics-ca-file"},
-                                       {Key::MetricsTimeout, "metrics-timeout-ms"},
-                                       {Key::MetricsSample, "metrics-sample-every"},
-                                       {Key::CoordinatorEndpoints, "coordinator-endpoints"},
-                                       {Key::NodeConfigDir, "node-config-dir"},
-                                       {Key::AdvertiseAddress, "advertise-address"},
-                                       {Key::Heartbeat, "heartbeat-interval-seconds"}};
+  static constexpr Option options[] = {
+      {Key::ControlQps, "max-control-qps", "admission", "Maximum control requests per second", "integer", "requests/s"},
+      {Key::Window, "sample-window-us", "admission", "Duration of the admission rate measurement window", "integer",
+       "us"},
+      {Key::Inflight, "max-inflight", "admission", "Maximum requests in flight on this disk", "integer", ""},
+      {Key::InflightBytes, "max-inflight-bytes", "admission", "Maximum payload bytes in flight on this disk", "integer",
+       "bytes"},
+      {Key::ReadQps, "max-read-qps", "admission", "Read request rate limit", "integer", "requests/s"},
+      {Key::WriteQps, "max-write-qps", "admission", "Write request rate limit", "integer", "requests/s"},
+      {Key::ReadRate, "read-mib-per-second", "admission", "Read bandwidth ceiling, zero disables the rate limit",
+       "integer", "MiB/s"},
+      {Key::WriteRate, "write-mib-per-second", "admission", "Write bandwidth ceiling, zero disables the rate limit",
+       "integer", "MiB/s"},
+      {Key::RepairWindow, "repair-window-pages", "repair", "Maximum pages buffered in one repair window", "integer",
+       "pages"},
+      {Key::RepairRate, "repair-io-mib-per-second", "repair", "Bandwidth budget for repair IO", "integer", "MiB/s"},
+      {Key::ScrubInterval, "scrub-interval-us", "repair", "Time between background integrity scans", "integer", "us"},
+      {Key::ScrubPages, "scrub-pages", "repair", "Pages processed in one scrub pass", "integer", "pages"},
+      {Key::RepairRetry, "repair-retry-interval-us", "repair", "Delay between repair attempts", "integer", "us"},
+      {Key::RepairSourceAttempts, "repair-source-attempts", "repair", "Maximum source attempts during repair",
+       "integer", ""},
+      {Key::RepairTopology, "mock-repair-topology", "repair", "Optional test repair topology file", "string", ""},
+      {Key::ListenAddress, "listen-address", "network", "IPv4 address for the ChunkServer RPC listener", "string", ""},
+      {Key::ListenTransports, "listen-transports", "network", "Enabled data transports, tcp, rdma or tcp,rdma",
+       "string", ""},
+      {Key::RdmaPort, "rdma-port", "network", "Port of the RDMA listener", "integer", ""},
+      {Key::RdmaBufferBudget, "rdma-buffer-budget-mib", "network", "Memory reserved for registered RDMA buffers",
+       "integer", "MiB"},
+      {Key::RdmaMaxSge, "rdma-max-sge", "network", "Scatter entries per work request, auto probes the device", "string",
+       ""},
+      {Key::RdmaDirectDepth, "rdma-direct-depth", "network", "In-flight direct RDMA operations, auto probes the device",
+       "string", ""},
+      {Key::AdminPort, "admin-port", "network", "Port of the disk administration listener", "integer", ""},
+      {Key::DashboardAddress, dashboard::Options::kAddress.data(), "dashboard", "IPv4 management interface", "string",
+       ""},
+      {Key::DashboardPort, dashboard::Options::kPort.data(), "dashboard",
+       "Optional dashboard port, zero binds an available port", "integer", ""},
+      {Key::DashboardLog, dashboard::Options::kLog.data(), "dashboard", "Log file exposed by this dashboard", "string",
+       ""},
+      {Key::ChunkMetaCheckpointInterval, "chunk-meta-checkpoint-interval-us", "metadata",
+       "Time between chunk metadata checkpoints, zero disables the timer", "integer", "us"},
+      {Key::ChunkMetaCheckpointBatch, "chunk-meta-checkpoint-batch-records", "metadata",
+       "Maximum records per checkpoint batch", "integer", ""},
+      {Key::JournalRecords, "journal-segment-records", "metadata", "Maximum records per journal segment", "integer",
+       ""},
+      {Key::Memory, "memory-limit-mib", "memory", "Process memory budget", "integer", "MiB"},
+      {Key::MetadataRecords, "metadata-max-records", "memory", "Maximum local chunk metadata records", "integer", ""},
+      {Key::MetadataMemory, "metadata-memory-mib", "memory", "Local metadata allocation budget", "integer", "MiB"},
+      {Key::RuntimeReserve, "runtime-reserve-mib", "memory", "Reservation for external runtime allocations", "integer",
+       "MiB"},
+      {Key::WorkingHeadroom, "working-headroom-mib", "memory", "Spare capacity for working allocations", "integer",
+       "MiB"},
+      {Key::RssHeadroom, "rss-headroom-mib", "memory", "Resident memory allowance beyond managed allocations",
+       "integer", "MiB"},
+      {Key::DeploymentMemory, "deployment-memory-mib", "memory", "Maximum deployment allowance including headroom",
+       "integer", "MiB"},
+      {Key::TailCache, "tail-cache-mib", "memory", "Cache for recently written tails", "integer", "MiB"},
+      {Key::StopWritingCapacityRate, "stop-writing-capacity-rate", "storage", "Usage threshold for stopping new writes",
+       "integer", ""},
+      {Key::RequestTimeout, "request-timeout-us", "network", "Deadline for handling a client request", "integer", "us"},
+      {Key::DrainTimeout, "rejected-drain-timeout-us", "network", "Time allowed to drain a rejected payload", "integer",
+       "us"},
+      {Key::Connections, "max-connections", "network", "Maximum frontend connections", "integer", ""},
+      {Key::ConnectionStack, "connection-stack-kib", "network", "Stack size for each connection", "integer", "KiB"},
+      {Key::AdminConnections, "admin-max-connections", "network", "Maximum concurrent administration connections",
+       "integer", ""},
+      {Key::FiberStack, "fiber-stack-kib", "memory", "Stack size for each storage coroutine", "integer", "KiB"},
+      {Key::OpenHandles, "max-open-handles", "storage", "Maximum open backend handles", "integer", ""},
+      {Key::SpdkHandleCache, "spdk-handle-cache-mib", "storage", "Memory limit for cached SPDK handles", "integer",
+       "MiB"},
+      {Key::FdReserve, "fd-reserve", "storage", "File descriptors reserved outside the disk backend", "integer", ""},
+      {Key::Cpu, "cpu", "placement", "Logical CPU of the disk owner", "string", ""},
+      {Key::Helpers, "helper-cpus", "placement", "Comma separated logical CPUs for helper threads", "string", ""},
+      {Key::Numa, "numa-node", "placement", "Preferred NUMA node", "string", ""},
+      {Key::DiskDataDir, "disk-data-dir", "storage", "Directory containing the disk data image", "string", ""},
+      {Key::DiskMetaDir, "disk-meta-dir", "storage", "Directory for the disk journal and checkpoints", "string", ""},
+      {Key::Format, "format-spdk", "storage", "Format the SPDK image during startup", "bool", "", true},
+      {Key::ReadMergeMaxBytes, "read-merge-max-bytes", "read", "Maximum contiguous physical read after merging ranges",
+       "integer", "bytes"},
+      {Key::ReadMergeMaxHolePercent, "read-merge-max-hole-percent", "read",
+       "Maximum percentage of unused bytes in a merged read", "integer", "%"},
+      {Key::ReadMergeIoCostPages, "read-merge-io-cost-pages", "read",
+       "Estimated cost of submitting a separate IO in pages", "integer", "pages"},
+      {Key::BatchPages, "batch-pages", "storage", "Pages per backend batch", "integer", "pages"},
+      {Key::IoDepth, "io-depth", "storage", "Maximum outstanding backend IO operations", "integer", ""},
+      {Key::RequestDmaMemory, "request-dma-mib", "memory", "DMA buffer memory for active requests", "integer", "MiB"},
+      {Key::NoDmaCache, "no-dma-cache", "memory", "Disable caching of DMA buffers", "bool", "", true},
+      {Key::Hugepages, "hugepages", "memory", "Use huge pages for SPDK", "bool", "", true},
+      {Key::SpdkMemory, "spdk-memory-mib", "memory", "SPDK runtime memory budget", "integer", "MiB"},
+      {Key::SpdkChunkSize, "spdk-chunk-mib", "storage", "SPDK allocation unit size", "integer", "MiB"},
+      {Key::IoEngine, "io-engine", "storage", "Storage IO engine selection", "string", ""},
+      {Key::AioInterrupts, "spdk-aio-interrupts", "storage", "Use interrupts for SPDK AIO", "bool", "", true},
+      {Key::IdlePoll, "idle-poll-us", "storage", "Time spent polling after the last activity", "integer", "us"},
+      {Key::RecoveryIoTimeout, "recovery-io-timeout-us", "storage", "Timeout for a recovery IO at startup", "integer",
+       "us"},
+      {Key::CheckOnly, "check-config", "startup", "Validate startup settings without opening storage", "bool", "",
+       true},
+      {Key::MetricsInterval, "metrics-interval-seconds", "metrics", "Period between metrics snapshots", "integer", "s"},
+      {Key::MetricsUrl, "metrics-remote-write-url", "metrics", "Remote write endpoint for metrics", "string", ""},
+      {Key::MetricsCluster, "metrics-cluster", "metrics", "Cluster label on remote metrics", "string", ""},
+      {Key::MetricsNode, "metrics-node", "metrics", "Instance label, derived from hostname when omitted", "string", ""},
+      {Key::MetricsToken, "metrics-bearer-token-file", "metrics", "Path to the remote write credential", "string", ""},
+      {Key::MetricsCa, "metrics-ca-file", "metrics", "Trust store for remote write", "string", ""},
+      {Key::MetricsTimeout, "metrics-timeout-ms", "metrics", "Remote write timeout", "integer", "ms"},
+      {Key::MetricsSample, "metrics-sample-every", "metrics", "Sample one out of this many IO requests", "integer", ""},
+      {Key::CoordinatorEndpoints, "coordinator-endpoints", "membership", "Coordinator seed addresses for registration",
+       "string", ""},
+      {Key::NodeConfigDir, "node-config-dir", "membership", "Directory holding this node's durable identity", "string",
+       ""},
+      {Key::AdvertiseAddress, "advertise-address", "membership", "RPC address advertised to clients", "string", ""},
+      {Key::Heartbeat, "heartbeat-interval-seconds", "membership", "Time between membership renewals", "integer", "s"}};
   return options;
 }
 std::optional<std::string> ChunkServerConfigLoader::ReadEnvironment(std::string_view name) {
@@ -489,6 +526,40 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
   }
   return {};
 }
+// Use the existing codecs for backend-specific units and error codes. Registration
+// is shared by the command line, configuration file, help and dashboard.
+void ChunkServerConfigLoader::Register(kytestore::config::Registry& registry, ChunkServerConfig& c, Result& failure) {
+  registry.Bind("port", c.port, "network", "RPC service port, zero binds an available port")
+      .Required()
+      .Env("KYTE_PORT")
+      .Range(0, UINT16_MAX);
+  for (const auto& option : Options()) {
+    std::string env = "KYTE_";
+    for (char ch : std::string_view(option.name))
+      env += ch == '-' ? '_' : char(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch);
+    const auto k = option.key;
+    registry
+        .Custom(
+            option.name, option.group, option.help,
+            [&c, k] {
+              if (k == Key::MetricsUrl) return c.metrics.remote_write_url;
+              if (k == Key::MetricsToken) return c.metrics.bearer_token_file;
+              if (k == Key::MetricsCa) return c.metrics.ca_file;
+              return Value(c, k);
+            },
+            [&c, &failure, k](std::string_view text) {
+              failure = Assign(c, k, text);
+              return failure.ok()              ? std::string{}
+                     : failure.message.empty() ? std::string("invalid value")
+                                               : failure.message;
+            })
+        .Type(option.type)
+        .Unit(option.unit)
+        .Env(env)
+        .Dynamic(IsOnline(k, true, true))
+        .Sensitive(k == Key::MetricsToken || k == Key::MetricsCa || k == Key::MetricsUrl);
+  }
+}
 Result ChunkServerConfigLoader::Parse(std::span<const std::string_view> args, ChunkServerConfig& output,
                                       const Environment& environment) try {
   ChunkServerConfig c;
@@ -521,43 +592,18 @@ Result ChunkServerConfigLoader::Parse(std::span<const std::string_view> args, Ch
       return {Code::kInvalidArgument, "duplicate option: " + std::string(name)};
     }
   }
-  auto select = [&](std::string_view key, ConfigOrigin& origin) -> std::optional<std::string> {
-    if (auto it = settings.flags.find(key); it != settings.flags.end()) {
-      origin = ConfigOrigin::CommandLine;
-      return it->second;
-    }
-    std::string name = "KYTE_";
-    for (char ch : key) name += ch == '-' ? '_' : char(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch);
-    if (auto value = environment(name)) {
-      origin = ConfigOrigin::Environment;
-      return value;
-    }
-    if (auto it = settings.file.find(key); it != settings.file.end()) {
-      origin = ConfigOrigin::File;
-      return it->second;
-    }
-    return {};
-  };
-  ConfigOrigin port_origin{};
-  const auto port = select("port", port_origin);
-  uint64_t parsed = 0;
-  if (!port) return {Code::kInvalidArgument, "missing service port"};
-  if (!kytestore::SystemUtil::ParseUnsigned(*port, parsed) || parsed > UINT16_MAX)
-    return {Code::kInvalidArgument, "expected one numeric service port"};
-  c.port = parsed;
-  c.origins["port"] = port_origin;
-  for (const auto& option : Options()) {
-    ConfigOrigin origin = ConfigOrigin::Default;
-    auto value = select(option.name, origin);
-    if (value) {
-      auto result = Assign(c, option.key, *value);
-      if (!result.ok()) {
-        result.message = std::string(option.name) + ": " + result.message;
-        return result;
-      }
-      c.origins[option.name] = origin;
-    }
+  kytestore::config::Registry registry;
+  Result failure;
+  Register(registry, c, failure);
+  auto error = registry.Resolve(std::move(settings.file), std::move(settings.flags), environment);
+  if (!error.empty()) return {failure.ok() ? Code::kInvalidArgument : failure.code, std::move(error)};
+  auto rows = registry.Rows();
+  for (auto& row : rows) {
+    if (row.source == "command-line") c.origins[row.name] = ConfigOrigin::CommandLine;
+    if (row.source == "environment") c.origins[row.name] = ConfigOrigin::Environment;
+    if (row.source == "file") c.origins[row.name] = ConfigOrigin::File;
   }
+  c.startup = std::make_shared<const kytestore::config::Snapshot>(std::move(rows));
   // Without seeds a disk serves standalone. Reject an obsolete cluster setting before mounting it.
   if (c.membership.coordinator_endpoints.empty() && !environment("KYTE_ROOTSERVER_ENDPOINTS").value_or("").empty())
     return {Code::kInvalidArgument, "replace KYTE_ROOTSERVER_ENDPOINTS with KYTE_COORDINATOR_ENDPOINTS"};
@@ -1012,21 +1058,38 @@ std::vector<dashboard::Setting> ChunkServerConfigLoader::Settings(const ChunkSer
     auto it = c.origins.find(name);
     return OriginName(it == c.origins.end() ? ConfigOrigin::Default : it->second);
   };
-  std::vector<dashboard::Setting> rows{{"port", std::to_string(c.port), source("port")},
-                                       {"backend", std::string(BackendName(c)), "derived"}};
+  ChunkServerConfig defaults;
+  Result failure;
+  kytestore::config::Registry registry;
+  if (!c.startup) Register(registry, defaults, failure);
+  auto rows = c.startup ? *c.startup : registry.Rows();
+  rows.front().value = std::to_string(c.port);
+  size_t i = 1;
+  for (const auto& option : Options()) {
+    auto& r = rows.at(i++);
+    // Disk paths are validated as a pair in Validate so the CLI retains its actionable error.
+    if (option.key == Key::DiskDataDir || option.key == Key::DiskMetaDir) {
+      r.required = true;
+      r.fallback = "required";
+    }
+    r.source = source(option.name);
+    auto current = Value(c, option.key);
+    if (r.source == "runtime")
+      r.requested = current;
+    else if (!r.sensitive && current != r.value && r.source == "default") {
+      r.source = "derived";
+      r.reason = "storage plan";
+    }
+    r.value = std::move(current);
+  }
+  rows.push_back({"backend", std::string(BackendName(c)), "derived"});
   if (c.origins.contains("device-mib"))
     rows.push_back({"device-mib", std::to_string(c.spdk.device_bytes >> 20), "derived"});
-  for (const auto& option : Options())
-    rows.push_back({option.name, Value(c, option.key), source(option.name), IsOnline(option.key, true, true)});
   return rows;
 }
 std::string ChunkServerConfigLoader::Describe(const ChunkServerConfig& c) {
   std::ostringstream out;
-  for (const auto& row : Settings(c)) {
-    out << "config " << row.name << '=' << row.value << " source=" << row.source;
-    if (row.name != "port") out << " mode=" << (row.dynamic ? "dynamic" : "static");
-    out << '\n';
-  }
+  out << kytestore::config::Text(Settings(c));
   out << "memory_plan external=" << c.memory_plan.external_bytes
       << " control_stacks=" << c.memory_plan.control_stack_bytes << " fixed=" << c.memory_plan.fixed_bytes
       << " deployment_required=" << c.memory_plan.required_deployment_bytes << '\n';
@@ -1037,8 +1100,6 @@ std::string ChunkServerConfigLoader::Usage() {
       "usage: kytestore_chunkserver [PORT] [--config FILE.yml] [--disk-data-dir=DIR --disk-meta-dir=DIR] [options]\n"
       "SPDK AIO opens device.img in the data directory. Precedence: CLI, KYTE_UPPER_CASE environment, YAML, "
       "defaults.\n";
-  for (const auto& option : Options())
-    result += "  --" + std::string(option.name) + (option.flag ? "[=true|false]" : "=VALUE") + '\n';
-  return result;
+  return result + kytestore::config::Report(kytestore::config::Action::Help, Settings({}));
 }
 }  // namespace kyte::v2::local

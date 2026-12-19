@@ -10,6 +10,7 @@
 
 #include "common/metrics/queue.h"
 #include "common/status.h"
+#include "kytestore/config/snapshot.h"
 
 namespace kyte::dashboard {
 struct Options {
@@ -22,12 +23,7 @@ struct Options {
   static bool Owns(std::string_view key) { return key == kAddress || key == kPort || key == kLog; }
   bool Assign(std::string_view key, std::string_view value);
 };
-struct Setting {
-  std::string name;      // Canonical server option name.
-  std::string value;     // Effective display value, with credentials removed by the owning module.
-  std::string source;    // Default, derived, file, environment, command-line or runtime.
-  bool dynamic = false;  // True if the running process can change this option.
-};
+using Setting = kytestore::config::Setting;
 struct Queue {
   const char* name = nullptr;         // Static display name. Null marks an unused slot.
   const char* source = nullptr;       // Owning subsystem and scope of this measurement.

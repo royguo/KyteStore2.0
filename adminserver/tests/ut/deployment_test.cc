@@ -19,7 +19,12 @@ static void Settings(const Path& dir) {
   c.listen = "0.0.0.0:9900";
   auto path = dir / "admin.json";
   c.Save(path);
-  assert(Config::Load(path).coordinators == c.coordinators);
+  const auto loaded = Config::Load(path);
+  assert(loaded.coordinators == c.coordinators);
+  const auto report = kytestore::config::Json(loaded.startup);
+  assert(report.find(c.postgres) == report.npos && report.find("configured (redacted)") != report.npos);
+  assert(report.find(R"("name":"workers")") != report.npos);
+  assert(Config::Template().find(c.postgres) == std::string::npos);
   assert(fs::status(path).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
   c.monitoring = true;
   Reject([&] { c.Save(path); });

@@ -2,7 +2,7 @@ import { by, shell, showSummary } from "./shell.mjs";
 import { cluster } from "./cluster.mjs";
 import { directory } from "./directory.mjs";
 import { charts } from "./grafana.mjs";
-import { processDetails } from "./process.mjs";
+import { processDetails, showConfiguration } from "./process.mjs";
 
 const params = new URLSearchParams(location.search);
 const requested = params.get("page");
@@ -25,6 +25,20 @@ shell(disk ? "topology" : page, () => {
 by("cluster").hidden = page !== "cluster" || !!target;
 by("metrics").hidden = !chartMode;
 by("refresh").onclick = () => refresh(true);
+
+// Configuration is immutable until restart. Load it only on explicit expansion.
+by("console-settings").ontoggle = async (event) => {
+  if (!event.target.open) return;
+  const body = by("console-config");
+  body.textContent = "Loading configuration…";
+  try {
+    const response = await fetch("/api/v1/config", { signal: AbortSignal.timeout(8000) });
+    if (!response.ok) throw Error("Cannot load AdminServer configuration.");
+    showConfiguration(body, await response.json());
+  } catch (error) {
+    body.textContent = error.message;
+  }
+};
 
 async function refresh(manual = false) {
   const current = ++request;

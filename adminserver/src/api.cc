@@ -51,8 +51,11 @@ class Slot {
   std::atomic<int>& active_;
 };
 Response Api::Process(const std::string& process, Query& q) {
-  static const std::map<std::string, std::string> paths{
-      {"logs", "/api/logs"}, {"config", "/api/config"}, {"metrics", "/metrics"}, {"status", "/api/status"}};
+  static const std::map<std::string, std::string> paths{{"logs", "/api/logs"},
+                                                        {"config", "/api/config"},
+                                                        {"config-details", "/api/config/details"},
+                                                        {"metrics", "/metrics"},
+                                                        {"status", "/api/status"}};
   auto pos = process.rfind('/');
   auto key = process.substr(0, pos);
   auto kind = paths.find(process.substr(pos + 1));
@@ -107,6 +110,7 @@ Response Api::Dispatch(const Request& req, const std::string& path, Query& query
   if (req.method != "GET" && req.method != "HEAD")
     return {405, "Method not allowed", "text/plain", {{"Allow", "GET, HEAD"}}};
   if (path == "/grafana" && cfg.monitoring) return {301, "", "text/plain", {{"Location", "/grafana/"}}};
+  if (path == "/api/v1/config") return {200, kytestore::config::Json(cfg.startup), "application/json"};
   if (path == "/api/v1/cluster") return Response::Json(console_.Summary(query));
   if (path == "/metrics") return {200, console_.View()->Metrics(), "text/plain; version=0.0.4; charset=utf-8"};
   if (path == "/api/v1/prometheus/targets")

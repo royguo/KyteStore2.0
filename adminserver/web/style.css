@@ -52,6 +52,10 @@ button, input, select {
 select, button, summary { cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
 input { width: min(27rem, 31vw); background: var(--panel); }
+input[type="checkbox"] { width: auto; }
+#console-settings summary { cursor: pointer; padding-block: .75rem; }
+#console-config table, #detail-body .scroll table { min-width: 55rem; }
+#console-config td:last-child, #detail-body .scroll td:last-child { min-width: 18rem; white-space: normal; }
 input::placeholder { color: var(--muted); }
 button:enabled:hover, nav a:hover, tbody tr:hover { background: var(--panel); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

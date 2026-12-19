@@ -121,9 +121,10 @@ struct ProcessDashboard::Impl {
   Sample latest;                                     // Last finite snapshot offered by the storage owner.
   std::array<Point, kHistorySamples> history{};      // The sampler alone owns the bounded ring.
   uint64_t points = 0;                               // Total distinct samples accepted by the ring.
-  std::shared_ptr<const std::string> config, overview, metrics;  // Immutable HTTP responses held until sends finish.
-  Collect collect;                                               // Control-plane collector, called only by the sampler.
-  std::atomic_flag reading = ATOMIC_FLAG_INIT;                   // One log reader per process.
+  std::shared_ptr<const std::string> config, details, overview,
+      metrics;                                     // Immutable HTTP responses held until sends finish.
+  Collect collect;                                 // Control-plane collector, called only by the sampler.
+  std::atomic_flag reading = ATOMIC_FLAG_INIT;     // One log reader per process.
   uint64_t log_window_ms = 0;                      // Monotonic beginning of the current one-second log read budget.
   unsigned log_reads = 0;                          // Pages admitted in that window, protected by reading.
   protocol::ControlListener http;                  // Dedicated fixed-size management connection pool.
@@ -279,6 +280,8 @@ struct ProcessDashboard::Impl {
         content = kDashboardHtml;
       } else if (target == "/api/status")
         cached = std::atomic_load(&overview);
+      else if (target == "/api/config/details")
+        cached = std::atomic_load(&details);
       else if (target == "/api/config")
         cached = std::atomic_load(&config);
       else if (target == "/metrics" || target.starts_with("/metrics?instance=")) {
@@ -387,6 +390,7 @@ void ProcessDashboard::SetPhase(std::string phase) {
 void ProcessDashboard::SetSettings(std::vector<Setting> settings) {
   if (!impl_) return;
   settings.push_back({"dashboard-bound-port", std::to_string(impl_->http.port()), "runtime"});
+  std::atomic_store(&impl_->details, std::make_shared<const std::string>(kytestore::config::Json(settings)));
   std::atomic_store(&impl_->config, std::make_shared<const std::string>(SettingsJson(settings)));
 }
 void ProcessDashboard::Offer(const Sample& sample) noexcept {

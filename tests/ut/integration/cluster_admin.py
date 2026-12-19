@@ -73,6 +73,11 @@ def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, unti
         verify_queries(tool, path)
     subprocess.run([binary, "configure", *args], env=env, check=True)
     assert config.stat().st_mode & 0o777 == 0o600
+    offline = subprocess.run([binary, "serve", "--config", config, "--dump-config=json"], check=True,
+                             capture_output=True, text=True, timeout=5)
+    assert uri not in offline.stdout + offline.stderr
+    pg = {r["name"]: r for r in json.loads(offline.stdout)["settings"]}["pg"]
+    assert pg["sensitive"] and pg["value"] == pg["requested"] == "configured (redacted)"
     origin = f"http://127.0.0.1:{port}"
 
     def overview(predicate):
@@ -86,6 +91,8 @@ def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, unti
     with running(binary, config, path):
         view = until(lambda: overview(lambda v: v["live"] and len(v["samples"] or {}) == 4))
         assert view["catalog"]["cluster"] == "7411"
+        local = response(origin + "/api/v1/config")[1]
+        assert uri not in local and json.loads(local) == json.loads(offline.stdout)
         rows = view["catalog"]["targets"]
         assert {r["disk"] for r in rows if r["role"] == "cs"} == ids
         assert sorted(r["role"] for r in rows) == ["coordinator", "cs", "cs", "ms"]
@@ -110,6 +117,8 @@ def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, unti
         assert len(json.loads(response(origin + "/api/v1/prometheus/targets")[1])) == 4
         source = origin + f"/api/v1/process/coordinator/127.0.0.1:{rpc_port}"
         assert "cluster-id" in response(source + "/config")[1]
+        details = json.loads(response(source + "/config-details")[1])
+        assert {r["name"]: r for r in details["settings"]}["cluster-id"]["value"] == "7411"
         assert "kytestore_coordinator_ready" in response(source + "/metrics")[1]
         assert "replacement" in response(source + "/logs")[1]
         assert response(source + "/logs?before=cursor&instance=old")[0] == 409

@@ -5,6 +5,11 @@
 #include <string>
 #include <vector>
 
+#include "kytestore/config/snapshot.h"
+
+namespace kytestore::config {
+class Registry;
+}
 namespace kyte::admin {
 namespace json = boost::json;
 namespace fs = std::filesystem;
@@ -23,7 +28,10 @@ struct Config {
   int prom_port = 19090;                  // Prometheus loopback port.
   int graf_port = 13000;                  // Grafana loopback port.
   void Validate() const;
+  void Register(kytestore::config::Registry&, bool configuring = false);
+  kytestore::config::Snapshot startup{};  // Sanitized winning inputs and limits for the local console.
   static Config Load(const Path&);
+  static std::string Template();
   void Save(const Path&) const;
   std::string LocalAddress() const;
   std::string Origin() const;
