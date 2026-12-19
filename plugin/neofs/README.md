@@ -6,7 +6,7 @@ NeoFS provides [native and HDFS-style interfaces](#client-contract) in C++ and C
 
 [Deployment, reader cache diagnostics and writer recovery](../../docs/guides/plugin-neofs.md)
 
-Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v8, segment format v20 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. The optional direct read protocol uses v29 for ordinary requests and mapped replies, and v30 for grouped handle requests. Earlier prototype data is incompatible. Upgrade clients and owners together. The new operations use optional flags and conditional removal payloads in existing NeoFS frames. The new format protects active SDK writes during checkpoint and restart. The direct write descriptor version is 2. Use matching binaries on every owner before enabling single-writer leases. Older owners cannot enforce the new lease modes. Drain live handles before a downgrade. The Peer transport assumes a trusted private network.
+Build KyteStore first and deploy Coordinator (CO), MetaServer (MS) and ChunkServers (CS) with enough eligible placements for three copies. Use a dedicated existing business namespace. Reserve the `neofs.shard.` and `neofs.superblock.` Blob prefixes and their lease keys for this plugin. Recovery can unlink unreachable segment names under that prefix. Use a fresh test namespace. This build uses superblock v9, segment format v21 and Peer protocol v26 with v27 frames for grouped handle reads and v28 frames for grouped handle writes. The optional direct read protocol uses v29 for ordinary requests and mapped replies, and v30 for grouped handle requests. Older prototype formats, including v8/v20, require their matching binaries. Use a new namespace for v9. Never run the formatter to upgrade an existing filesystem. Upgrade clients and owners together. The new operations use optional flags and conditional removal payloads in existing NeoFS frames. The new format protects active SDK writes during checkpoint and restart. The direct write descriptor version is 2. Use matching binaries on every owner before enabling single-writer leases. Older owners cannot enforce the new lease modes. Drain live handles before a downgrade. The Peer transport assumes a trusted private network.
 
 From the repository root, with a matching SDK installed under `output/release/sdk`, run
 
@@ -79,7 +79,7 @@ output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000 --namespace=
 
 For four NMs use `--nm-count=4` with a different `--nm-id` from 0 through 3 on each NM. NM 0 registers shards 0, 4, 8 and 12. Alternatively set its explicit list with `--shard=0,4,8,12`. Assign every preferred shard exactly once. See the [deployment example](../../docs/guides/plugin-neofs.md#deploy-multiple-nms). Each process needs reachable CO and peer addresses, a namespace and its own CPU and memory limits.
 
-The [formatter](src/format/catalog.cc) writes a three-replica [superblock](src/format/superblock.cc). Its Blob ID identifies the filesystem. It records the namespace, format and segment versions, feature flags, root inode, name hash algorithm, logical shard count, segment capacity, RPC merge file size limit and maximum retained metadata segments per owner. A fenced MS head publishes the object after `SyncBlobMeta` and `Close`. Concurrent calls with identical geometry converge on the same ID. Conflicting calls return `CONFLICT`. Repeating `mkfs` preserves existing data. It refuses to initialize over older NeoFS segments with no superblock.
+The [formatter](src/format/catalog.cc) writes a three-replica [superblock](src/format/superblock.cc). Its Blob ID identifies the filesystem. It records the namespace, format and segment versions, feature flags, root inode, name hash algorithm, logical shard count, soft file capacity, segment capacity, RPC merge file size limit and maximum retained metadata segments per owner. A fenced MS head publishes the object after `SyncBlobMeta` and `Close`. Concurrent calls with identical geometry converge on the same ID. Conflicting calls return `CONFLICT`. Repeating `mkfs` preserves existing data. It refuses to initialize over older NeoFS segments with no superblock.
 
 An owner validates the superblock before registering with CO. During startup, the [discovery code](src/format/bootstrap.h) retries only `UNAVAILABLE`, `IO_TIMEOUT` and `BUSY` during SDK initialization and reading the superblock. Both stages share a limit of 13 attempts with 15.15 s of total backoff, plus RPC time. A prolonged outage triggers endpoint discovery with a fresh SDK after six and nine failures. Logs identify the failed operation and status. This retry budget never replays formatting, acquiring a shard or mutating files.
 
@@ -98,6 +98,10 @@ The SDK reads the superblock once during `Open`. Leave `Options::shard_count` at
 | `--ip`, `--port` | 127.0.0.1, 0 | Address to bind and advertise, port zero selects an available port. Use reachable addresses on all remote peers. |
 | `--cpus` | required | Restrict this process to at most N logical CPUs in its allowed Linux affinity mask. |
 | `--memory-mib` | required | Lower the process virtual address-space limit in MiB. Minimum 512. |
+| `--capacity-bytes` | 0 | Optional soft limit for total linked file lengths. Set once with `mkfs`. Zero means unlimited. |
+| `--space-report-ms` | 60000 | NM reporting period in milliseconds, 1000 through 600000. Use the same value on all NMs. |
+| `--metrics-ip`, `--metrics-port` | 127.0.0.1, 0 | NM OpenMetrics endpoint at `/metrics`. Set a nonzero port on a private or loopback IPv4 interface to enable it. |
+| `--trace-every` | 0 | Set a positive sampling interval for NM requests and space queries. Enables batch report logs. |
 | `--segment-bytes` | 4294967296 | Per-segment Blob capacity in bytes, 32 KiB through the SDK maximum. Read from the superblock on takeover. |
 | `--segments` | 8 | Maximum number of active and retained Meta Blobs per shard, 1–64. Also bounds cached Data Blob readers between requests. Budget additional space for checkpoint outputs and temporary garbage. |
 | `--peer-workers` | automatic | Inbound workers, 1–16 with at least 32 MiB per worker. |
@@ -226,6 +230,7 @@ Use the native client for batching, asynchronous reads, shard placement and diag
 
 | Purpose | C++ | C |
 | --- | --- | --- |
+| Space reports and local metrics | `GetSpaceUsage`, `GetMetricsText` | `neofs_get_space_usage`, `neofs_get_metrics_text` |
 | Filesystem and defaults | `GetFilesystemInfo`, `GetDefaultBlockSize`, `GetDefaultReplication`, `GetStatus` | `neofs_get_filesystem_info`, `neofs_get_default_block_size`, `neofs_get_default_replication`, `neofs_get_status` |
 | Paths | `GetScheme`, `GetUri`, `GetWorkingDirectory`, `SetWorkingDirectory`, `ResolvePath`, `MakeQualified` | `neofs_get_scheme`, `neofs_get_uri`, `neofs_get_working_directory`, `neofs_set_working_directory`, `neofs_resolve_path`, `neofs_make_qualified` |
 | Status and timestamps | `Stat`, `FStat`, `StatMany`, `SetTimes`, `IsFile`, `IsDirectory` | `neofs_stat`, `neofs_fstat`, `neofs_stat_many`, `neofs_set_times`, `neofs_is_file`, `neofs_is_directory` |
@@ -240,11 +245,41 @@ Use the native client for batching, asynchronous reads, shard placement and diag
 
 In C, initialize options with `neofs_options_init`, then supply the Coordinator seeds and CPU and memory budgets. Set each output handle to `NULL` before use. Close files and free their wrappers. A successful async submission has a separate completion status. Call `neofs_future_get` once, inspect every returned row and release both the batch and future. Even a failed bulk call can return partial results. Byte views from `neofs_batch_get` live until `neofs_batch_free`. See the [pure C client test](tests/c_api/native.c) for a complete example.
 
-`ReadFully` reads an exact range across 256 KiB fragments without changing the sequential position. A short result returns `READ_PAST_END` and leaves the destination unchanged. Ordinary `Read` and `PRead` still return a successful short read. The 128 MiB default block size is a logical input split hint. The extent granularity remains 4 KiB and the filesystem uses three replicas. `GetStatus` returns the existing namespace usage estimate. Capacity and remaining bytes are unknown (empty optionals in C++, `UINT64_MAX` in C). The metadata segment limit cannot bound data usage.
+`ReadFully` reads an exact range across 256 KiB fragments without changing the sequential position. A short result returns `READ_PAST_END` and leaves the destination unchanged. Ordinary `Read` and `PRead` still return a successful short read. The 128 MiB default block size is a logical input split hint. The extent granularity remains 4 KiB and the filesystem uses three replicas. `GetStatus` uses the [filesystem space report](#filesystem-space-reports). Unbounded capacity and remaining bytes are empty optionals in C++ and `UINT64_MAX` in C.
 
 `ListStatus` calls the visitor for direct children, or once for a file. `ListFiles(path, recursive, visitor)` visits regular files only. The visitor gets an absolute path and can stop the walk by returning an error. `GetContentSummary` counts names, logical bytes and directories including the start directory. Each hard link counts as one file name. The [walker](src/sdk/directory.cc) reuses the inode returned by each parent, keeps one bounded page per ancestor and never reads file contents. Concurrent mutations can affect later pages.
 
 File timestamps are Unix milliseconds. Creation time stays with the inode across writes, hard links, moves and GC. Modification time tracks logical writes, changed lengths and explicit `SetTimes`. A file stores equal timestamps once. Local directory times change with direct name edits. Striped directories report an unavailable modification time. The implicit root also lacks a creation time. No access times or POSIX change times are maintained. An unavailable timestamp is `-1`. For `SetTimes`, pass `-1` to leave a field unchanged. Explicit access-time changes return `UNSUPPORTED` without applying any other change.
+
+### Shared stream IO
+
+Use [`neofs::sdk::FileStream`](include/neofs/sdk/stream.h) for sequential access. The C++ HDFS adapter, C HDFS functions and Java streams use the same [implementation](src/sdk/io/file_stream.cc). Keep the opening client alive until the stream closes.
+
+```cpp
+neofs::sdk::Status Upload(neofs::sdk::Client& client, std::span<const std::string> fragments) {
+  neofs::sdk::FileStream stream;
+  auto s = stream.Create(client, "/dataset/part-01", false);
+  if (!s.ok()) return s;
+  for (const auto& fragment : fragments) {
+    s = stream.WriteBuffered(fragment);
+    if (!s.ok()) break;
+  }
+  auto closed = stream.Close();
+  return s.ok() ? closed : s;
+}
+```
+
+| Operation | Native C++ | HDFS C++ | HDFS C | Java |
+| --- | --- | --- | --- | --- |
+| Aggregate small writes | `FileStream::WriteBuffered` | `OutputStream::WriteBuffered` | `neofs_hdfs_write_buffered` | `write` |
+| Sequential read with read-ahead | `FileStream::Read(length, data)` | `InputStream::Read(length, data)` | `neofs_hdfs_read` | `read` |
+| Exact range batches | `Client::ReadRanges` or `FileStream::ReadVectored` | `InputStream::ReadVectored` | `neofs_hdfs_read_vectored` | `readVectored` |
+| Multiple paths | `Client::StatPaths` | `FileSystem::GetFileStatuses` | `neofs_hdfs_get_file_statuses` | `getFileStatuses` |
+
+* Buffered success means the stream accepted the bytes. Check `Flush`, `Sync` or `Close` before publishing a file. A process exit can lose pending bytes. A failed submission stops buffered writes and its bytes are never resubmitted by close. `Write(data, confirmed)` drains a pending prefix first and reports confirmed bytes for the current call only. The low-level `Client::Write` and `PWrite` keep their existing completion semantics.
+* The default input hint is 4 KiB. After two successful sequential calls, small reads can fetch up to 64 KiB. Positioned reads bypass the window. A successful seek discards the window, and a failed seek preserves it. Explicit HDFS `Open` buffer sizes cap each RPC. `OpenWithHint` sets only the initial read size.
+* Set `Options::streams` before `Open`. The default write target is 256 KiB, configurable in 4 KiB multiples up to 256 KiB. The read-ahead target is at most 256 KiB. Zero read-ahead keeps the initial hint. Set either byte budget to zero to disable that direction. Each direction defaults to the smaller of 64 MiB and one quarter of the SDK work pool. Both limits together may cover at most half the pool. Reservations are lazy, leave RPC slots free and fall back to smaller buffers or direct IO under pressure. Inspect `GetClientStats().settings.streams` for effective limits. C callers can pass `neofs_stream_options_t` to `neofs_open_configured`.
+* The native SDK groups up to 4,096 paths per window by parent and returns results in input order. Each group uses the existing owner lookup planner. A missing path fails the call without replacing the output. Read-only content summaries retry transient busy responses and disappearing children with 10, 20 and 40 ms delays. Each attempt restarts at the same absolute path with empty counts.
 
 ### HDFS adapter
 
@@ -264,15 +299,15 @@ A view borrows its native client. All views of the same client share its working
 | Operation | HDFS C++ | Native implementation |
 | --- | --- | --- |
 | Identity and paths | `GetScheme`, `GetUri`, `GetHomeDirectory`, `GetWorkingDirectory`, `SetWorkingDirectory`, `MakeQualified`, `ResolvePath` | Only `ResolvePath` checks that the entry exists |
-| Attributes | `GetFileStatus`, `Exists`, `SetTimes`, `IsFile`, `IsDirectory` | The two type checks use identity-only lookups and return false on a missing path |
+| Attributes | `GetFileStatus`, `GetFileStatuses`, `Exists`, `SetTimes`, `IsFile`, `IsDirectory` | The two type checks use identity-only lookups and return false on a missing path |
 | Directories | `Mkdir`, `Mkdirs`, `ListStatus`, `ListFiles`, `GlobStatus`, `GetContentSummary` | `Mkdir`, `MkdirAll`, paginated walks and component matching |
 | Logical splits | `GetFileBlockLocations`, `ListLocatedStatus` | `GetFileBlocks` and `BlockList::ForFile` reuse file lengths |
 | Move and removal | `Rename`, `Delete` | `Move`, `Remove` and `RemoveTree` |
-| Logical usage | `GetUsed` | The length from `GetContentSummary`. A directory walk counts every name, including each hard link |
-| Capacity | `GetStatus` | Estimated physical namespace usage including replicas. Unknown capacity and remaining space stay unknown |
+| Logical usage | `GetUsed` | With a path, return the length from `GetContentSummary`. Without a path, return the sampled total for distinct linked files |
+| Capacity | `GetStatus` | Soft limit, estimated linked file lengths and remaining logical bytes. Missing or stale reports return `UNAVAILABLE` |
 | Writer leases | `IsFileClosed`, `RecoverLease` | The native client inspects and conditionally revokes one exclusive grant |
 | Input | `Open`, `Read`, `ReadFully`, `ReadVectored`, `Seek`, `GetVisibleLength`, `Available`, `Skip`, `GetPos`, `Close` | A read-only descriptor, the native cursor and exact positioned reads |
-| Output | `CreateNewFile`, `Create`, `CreateNonRecursive`, `Append`, `Truncate`, `Write`, `Flush`, `HFlush`, `HSync`, `GetPos`, `Close` | Native exclusive create, name replacement, append, shrink and synchronization barriers |
+| Output | `CreateNewFile`, `Create`, `CreateNonRecursive`, `Append`, `Truncate`, `Write`, `WriteBuffered`, `Flush`, `HFlush`, `HSync`, `GetPos`, `Close` | Native exclusive create, name replacement, append, shrink and synchronization barriers |
 
 Use both interfaces on the same client. This example opens a file that the application has already ingested.
 
@@ -315,7 +350,7 @@ The default C++ view returns fully qualified, percent-encoded URIs from `GetWork
 
 C string queries for home, working directory and resolved paths also return URIs. In C, fixed-size status records and filters carry raw absolute paths so that an escaped name always fits. To obtain the URI, call `neofs_hdfs_make_qualified` with the record path, a null buffer and zero capacity. On `OUT_OF_RANGE`, allocate the returned number of bytes including the terminator and repeat the call.
 
-`Mkdir(path)` requires an existing parent and accepts an existing directory. `Mkdirs(path)` also creates missing ancestors. A regular file at the requested path returns `ALREADY_EXISTS`. `GetUsed(path, bytes)` sums logical lengths under a path. The overload without a path walks the entire filesystem. C callers pass `"/"` to `neofs_hdfs_get_used`. A walk can observe concurrent changes.
+`Mkdir(path)` requires an existing parent and accepts an existing directory. `Mkdirs(path)` also creates missing ancestors. A regular file at the requested path returns `ALREADY_EXISTS`. `GetUsed(path, bytes)` sums logical lengths under a path. The overload without a path uses the same sampled total as `GetStatus`. C callers can use `neofs_hdfs_get_status` for that total or pass `"/"` to `neofs_hdfs_get_used` for a recursive walk. A walk can observe concurrent changes.
 
 #### Opening and changing files
 
@@ -325,7 +360,7 @@ The [owner](src/index/filesystem.cc) normally publishes the replacement and firs
 
 `Append` opens an existing writable file. The owner returns the initial EOF with the lease. Each sequential write takes its actual offset from the owner and advances the stream to the end of that write. HDFS output streams request `WriterMode::kExclusive` through the [native client](include/neofs/sdk/client.h). An existing writable descriptor blocks `Append` or overwrite with `BUSY`. Concurrent readers are allowed. `Truncate` checks for extension on the inode owner, permitting only a shorter or equal length. Native `Client::Truncate` also supports sparse extension. Truncation changes all hard links to the same file.
 
-Large HDFS reads and writes use native `ReadStream`, `PReadStream` and `Write(data, confirmed)`. Each write RPC carries up to 256 KiB. The [stream reader](src/sdk/io/stream.h) can group up to four 256 KiB fragments of a single read in one handle-range request. It respects `max_reads_per_rpc`, stops at EOF and never requests bytes outside the caller's range. A smaller `Open` buffer or an NM without handle batches keeps one fragment per request. Native single-request APIs retain their original limits. Failed reads leave the cursor and result unchanged. `neofs_hdfs_write_progress` reports the acknowledged prefix even on error. A later fragment may have committed without acknowledgement. Do not blindly replay it. The complete write spans multiple independent commits. An aligned write can acknowledge the CS append before metadata publication. `Flush` drains pending descriptors and can issue RPCs. `HFlush` and `HSync` check the lease on the owner. A barrier cannot settle an earlier `OUTCOME_UNKNOWN`. Inspect native state before retrying an uncertain write or replacement. An abandoned writer blocks other writers until lease expiry or explicit recovery. Atomic multi-file concatenation is unavailable.
+Large HDFS reads and writes use native `ReadStream`, `PReadStream` and `Write(data, confirmed)`. Each write RPC carries up to 256 KiB. The [stream reader](src/sdk/io/stream.h) can group up to four 256 KiB fragments of a single read in one handle-range request. It respects `max_reads_per_rpc` and stops at EOF. Positioned reads request only caller ranges. Sequential reads can use the stream window. A smaller `Open` buffer or an NM without handle batches keeps one fragment per request. Native single-request APIs retain their original limits. Failed reads leave the cursor and result unchanged. `neofs_hdfs_write_progress` reports the acknowledged prefix even on error. A later fragment may have committed without acknowledgement. Do not blindly replay it. The complete write spans multiple independent commits. An aligned write can acknowledge the CS append before metadata publication. `Flush` drains buffered bytes and pending descriptors and can issue RPCs. `HFlush` and `HSync` check the lease on the owner. A barrier cannot settle an earlier `OUTCOME_UNKNOWN`. Inspect native state before retrying an uncertain write or replacement. An abandoned writer blocks other writers until lease expiry or explicit recovery. Atomic multi-file concatenation is unavailable.
 
 #### Direct writes and publication
 
@@ -459,6 +494,7 @@ The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/sdk/ty
 | `Rename` | Atomic per name pair, including across shards. Default is exclusive. `RenameMode::kReplace` can replace a file or an empty ordinary directory of matching type. |
 | `RenameMany` | 1–65,536 name pairs with common source and destination parents. Atomic per pair. Check results in input order. |
 | `ListFiles`, `ListShard` | Direct children only. Request 1–512 entries. Start with an empty cursor, then pass back the last successful binary cursor. Empty `next` ends the walk. A failure preserves the caller's previous output. |
+| `StatPaths` | Full paths grouped by parent, using one working directory and up to 4,096 inputs per window. |
 | `StatMany` | 1–4,096 names for one parent. Repeated names share one result. No snapshot across RPCs. |
 | `StatFS`, `FStatFS` | Query approximate logical and physical Blob usage across the dedicated namespace. `FStatFS` first verifies an open file. |
 | `GetFilesystemInfo` | Cached identity, format version and immutable geometry. No network access. |
@@ -469,7 +505,7 @@ The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/sdk/ty
 | `DirectoryHash`, `ShardFor` | Compute the name hash or locate the logical shard after resolving the parent. |
 | `GetStats` | Live and retained bytes, cache hits, read groups, delta records, Append and Sync groups, cleaning, replay and timing. Counters reset on owner restart or journal reopen. |
 
-For a temporary route cache miss or an explicit Peer rejection before dispatch, the SDK retries against the local route snapshot while background refresh runs. The [dispatch loop](src/sdk/rpc/dispatch.h) permits at most 12 attempts and 1,515 ms of backoff in total, in addition to time spent inside transport calls. A known vacant shard returns `UNAVAILABLE` immediately. An application error, a timeout or an ambiguous send ends the attempt. Check the outcome of a mutation before deciding whether to retry it.
+For a temporary route cache miss or an explicit Peer rejection before execution, the SDK retries against the local route snapshot while background refresh runs. For example, during a cross-shard rename, a participant can reject a queued file operation before it starts. This releases the Peer worker so that the transaction can finish. Ordinary writer conflicts still return `BUSY`. The [dispatch loop](src/sdk/rpc/dispatch.h) permits at most 12 attempts and 1,515 ms of backoff in total, in addition to time spent inside transport calls. A known vacant shard returns `UNAVAILABLE` immediately. An application error, a timeout or an ambiguous send ends the attempt. Check the outcome of a mutation before deciding whether to retry it.
 
 ### POSIX compatibility
 
@@ -502,6 +538,17 @@ Pass a `DirectoryStream` to `OpenDir(path, stream, page_size)` to read one entry
 Use `GetDirHandle(stream, dir)` to open another independent stream via `OpenDir(dir, other)`. The handle survives closing the stream. `TellDir(stream, position)` saves the next unread position, including the initial position or EOF. `SeekDir(stream, position)` discards the buffered page and resumes from that point on the next read. Both calls run locally. A bookmark survives a rewind. Closing or reopening the stream invalidates it. A different stream rejects it even when both walks refer to the same directory.
 
 `FSync(dir)` checks each participating owner through its normal request queue, including the directory inode owner when it falls outside the stripe. The root covers every shard. A missing owner or a removed directory fails the call. Completed directory edits are already durable. The check issues no extra storage flush, does not sync child files and does not prevent concurrent namespace changes.
+
+#### Filesystem space reports
+
+Set `--capacity-bytes=1099511627776` on the initial `mkfs` for a 1 TiB target. The target covers file lengths before replication. Writes continue above it and remaining space stays at zero. The target reserves no storage. Repeating `mkfs` with another target returns `CONFLICT`.
+
+- Every NM reports absolute totals for its mounted shards to the owner of shard zero. The report carries the MS fencing token and a sequence. An old or repeated report cannot add usage twice or refresh its timestamp. A replacement owner starts with an empty table and peers resend their totals when they observe its new route.
+- The NM updates file counters with inode mutations. Format v21 saves totals in each metadata stripe so replay restores the counters with the data. Reports and scrapes add no foreground RPC. Reports include published changes and can lag a completed `Close` or `Fsync`.
+- `GetSpaceUsage(usage)` reuses a complete result for up to 30 seconds on the same owner. Pass `0` as the second argument to query the owner again. This does not force new reports from the shards. Check `usage.Complete()` before using totals. The response retains the last values after three reporting periods and marks stale shards. An unavailable owner returns an error.
+- `user_bytes` counts sparse holes and each linked file inode once. Directory totals include the root. The last unlink removes the file from these counters even if a handle still pins its data. `meta_bytes` and `data_bytes` are published lengths in the reachable catalogs. Physical estimates include replica copies and page rounding. They exclude the superblock, unpublished writes, orphan Blobs and retired Blobs awaiting collection. Check `obsolete_data_bytes` and `pending_gc_bytes` separately.
+
+For capacity alerts and optional local SDK metrics see [Monitor NeoFS](../../docs/guides/cluster-admin.md#monitor-neofs). To correlate space queries, set `NEOFS_SPACE_TRACE_EVERY=100` in the SDK process and `--trace-every=100` on the NMs. Match `sdk_space` and `nm_space` by namespace, peer, NM and sequence. Use `1` at both ends during a short investigation to see every request. Cache hits use no RPC.
 
 `StatFS` explicitly queries the Blob catalog through `GetNamespaceUsage`. `FStatFS(handle, usage)` first checks the file lease through its owner, then performs the same namespace query. Logical bytes include file and metadata Blobs, including retained segments awaiting GC. Physical bytes estimate storage across replicas. The namespace can change during a scan. The SDK cannot report available space or reserve capacity from these counters. Avoid polling them on the IO path.
 
@@ -1025,7 +1072,7 @@ The optional [startup audit](src/gc/audit.cc) derives referenced bytes and the f
 
 The [policy](src/gc/policy.h) selects Meta and Data victims, orders the copy window and decides when to publish. It receives the current inventory, budgets and time as inputs. The shard FIFO owns the [scan position](src/gc/cleaner.h) and one read buffer. Recovery may discard both. A durable catalog removal remains safe across a restart because only a confirmed head permits the [sweep](src/gc/sweep.h). A failed sweep leaves unreachable names for a later publication.
 
-Use `GetStats(shard, stats)` for a local sample. Each NeoFS MetaServer emits a `NeoFS gc` line for each mounted shard at startup and once per minute. The sample uses its own FIFO and performs no Namespace scan. Use `StatFS` on demand to compare with all published Blob names in the dedicated namespace. The two calls have independent sampling times.
+Use `GetStats(shard, stats)` for a local sample. Each NeoFS MetaServer emits a `NeoFS gc` line for each mounted shard at startup and on the first reporting cycle after each minute. The sample uses its own FIFO and performs no Namespace scan. Use `StatFS` on demand to compare with all published Blob names in the dedicated namespace. The two calls have independent sampling times.
 
 | SDK metric | Interpretation |
 | --- | --- |
@@ -1062,6 +1109,8 @@ The [filesystem tests](tests/filesystem.cc) cover sparse writes, truncate and re
 For 4,096 independent 2 KiB files in a 128 MiB segment, one file per commit requires 4,096 Data Appends and 4,096 Meta Syncs. With groups of 128, both counts become 32. For 1 KiB files at the default inline threshold, grouping by 128 uses 32 Meta Syncs and zero Data Appends. The [raw index fixture](tests/raw_index.cc) exercises the lower-level journal with out-of-page values in test binaries only.
 
 ### Plugin and cluster tests
+
+Run the [optional Java ecosystem tests](tests/ecosystem/README.md) separately with `./plugin/neofs/test-ecosystem.sh`. Select individual libraries with `--suite` and separate compilation from execution with `--build-only` and `--test-only`.
 
 After the plugin build, use a matching KyteStore test tree with PostgreSQL, Photon and SPDK. The scripts create a private database and four disposable AIO disk images. The example uses the standard build directory name.
 
