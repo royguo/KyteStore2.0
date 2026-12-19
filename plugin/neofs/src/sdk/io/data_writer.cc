@@ -153,7 +153,7 @@ void DataWriter::Release(uint16_t shard, Stream& stream) {
   stream.id = {};
   Reply ignored;
   // A lost release costs one idle timeout. It never changes a file result.
-  send_(shard, {Op::ReleaseData, kRoot, "", 0, std::move(e.bytes), stream.durable ? kDeferred : 0}, ignored);
+  send_(shard, {Op::ReleaseData, kRoot, "", 0, std::move(e.bytes), stream.durable ? kDeferred : 0}, ignored, {});
 }
 Status DataWriter::Start(uint16_t shard, Lane& lane, uint64_t owner, bool durable) {
   // A foreground rollover must never wait for a timer blocked on this lane.
@@ -196,7 +196,7 @@ Status DataWriter::Open(uint16_t shard, uint64_t owner, std::unique_ptr<Stream>&
   auto stream = std::make_unique<Stream>();
   stream->touched = WriteClock::now();
   stream->durable = durable;
-  auto s = send_(shard, {Op::AllocateData, kRoot, "", 0, "", durable ? kDeferred : 0}, reply);
+  auto s = send_(shard, {Op::AllocateData, kRoot, "", 0, "", durable ? kDeferred : 0}, reply, {});
   if (!s.ok()) return s;
   Decoder d(reply.data);
   if (d.U32() != direct::kVersion) return Error(KYTESTORE_PROTOCOL_ERROR);
@@ -407,15 +407,15 @@ Status DataWriter::Sync(uint16_t shard, Stream& stream, uint64_t expected) {
 }
 
 Status DataWriter::Commit(uint16_t shard, const Request& request, Reply& reply, uint64_t blob, uint64_t end,
-                          size_t count) {
+                          size_t count, std::span<const Inode> files) {
   metadata_ += request.Bytes().size();
   auto tick = WriteClock::now();
-  auto s = send_(shard, request, reply);
+  auto s = send_(shard, request, reply, files);
   // Only the deferred protocol records the exact descriptor receipt.
   // Replaying a normal append on an ambiguous response could duplicate it.
   if (request.limit == kDeferred && (s.code == KYTESTORE_OUTCOME_UNKNOWN || s.code == KYTESTORE_IO_TIMEOUT)) {
     reply = {};
-    s = send_(shard, request, reply);
+    s = send_(shard, request, reply, files);
   }
   auto publish_time = ElapsedUs(tick);
   publish_us_ += publish_time;
@@ -451,9 +451,13 @@ void DataWriter::Publish(uint16_t shard, Flight& flight) noexcept {
     if (failed) status = Error(failed);
     if (status.ok()) {
       Reply reply;
+      // The SDK already owns these descriptors. Pass the exact set through the
+      // synchronous metadata call without decoding the wire frame a second time.
+      ChangedInodes changes;
+      changes.Collect(batch.blocks);
       flight.sent = WriteClock::now();
       status = Commit(shard, {Op::PublishData, kRoot, "", 0, batch.Encode(), kDeferred}, reply, batch.id.low,
-                      batch.End(), batch.blocks.size());
+                      batch.End(), batch.blocks.size(), changes.Files());
       if (status.ok() && (!reply.results.empty() || !reply.entries.empty() || !reply.data.empty() || reply.more))
         status = Error(KYTESTORE_PROTOCOL_ERROR);
     }
@@ -704,7 +708,7 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> job
   }
   if (!check.bytes.empty()) {
     Reply confirmed;
-    s = send_(shard, {Op::InspectData, kRoot, "", 0, std::move(check.bytes), kDeferred}, confirmed);
+    s = send_(shard, {Op::InspectData, kRoot, "", 0, std::move(check.bytes), kDeferred}, confirmed, {});
     if (!s.ok()) {
       if (stream->admitted.empty()) {
         Release(shard, *stream);
@@ -864,7 +868,7 @@ Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool
     }
     if (t.Inspect(row, inspect)) {
       Reply plan;
-      s = send_(shard, {Op::InspectData, parent, "", 0, t.Encode()}, plan);
+      s = send_(shard, {Op::InspectData, parent, "", 0, t.Encode()}, plan, {});
       if (!s.ok()) return s;
       Decoder d(plan.data);
       row.inode = d.U64();
@@ -898,8 +902,10 @@ Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool
   if (!s.ok()) return s;
   auto desc = t.Encode();
   if (desc.size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+  ChangedInodes changes;
+  if (t.EditsHandles()) changes.Collect(t.rows);
   s = Commit(shard, {Op::PublishData, parent, "", 0, std::move(desc)}, reply, t.parts.back().id.low, t.parts.back().end,
-             count);
+             count, changes.Files());
   if (!s.ok()) return s;
   if (fresh) first.next += count;
   lane.stream->end = t.parts.back().end;

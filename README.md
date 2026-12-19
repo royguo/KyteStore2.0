@@ -6,9 +6,9 @@
 
 KyteStore is a plugin-first, general-purpose distributed BLOB storage system that can power your database, object store, and more.
 
-[![KyteStore AdminServer showing disk utilization, free space and write headroom across 24 nodes](docs/guides/images/adminserver-preview.png)](docs/guides/cluster-admin.md)
+[![KyteStore AdminServer topology showing each storage node’s IP address, live disks, placement status and physical space usage](docs/guides/images/adminserver-preview.png)](docs/guides/cluster-admin.md)
 
-*The [AdminServer](docs/guides/cluster-admin.md) embeds Grafana to show capacity and write headroom across the cluster. This example uses simulated data for 192 disks.*
+*The [AdminServer](docs/guides/cluster-admin.md) Topology page shows 12 nodes and 192 disks in this simulated cluster. Select a node to see its disks, then select a disk to inspect its ChunkServer process.*
 
 **NOTE:**
 - KyteStore (2.0) is a rewrite of the existing commercial product KyteStore 1.0 via AI-assisted coding.

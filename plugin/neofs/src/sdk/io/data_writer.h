@@ -24,7 +24,7 @@ class TokenRenewal;
 // full-block writes may leave a bounded descriptor batch for the publisher.
 class DataWriter {
  public:
-  using Send = std::function<Status(uint16_t, const Request&, Reply&)>;
+  using Send = std::function<Status(uint16_t, const Request&, Reply&, std::span<const Inode>)>;
   DataWriter(const kytestore::Sdk& sdk, const FilesystemInfo& fs, const ShardRoutes& routes, TokenRenewal&,
              const Resources&, Send send);
   ~DataWriter();
@@ -44,7 +44,7 @@ class DataWriter {
   bool Trace() const;
   Status Append(uint16_t, Stream&, uint64_t begin, const std::string& bytes);
   Status Sync(uint16_t, Stream&, uint64_t expected);
-  Status Commit(uint16_t, const Request&, Reply&, uint64_t blob, uint64_t end, size_t count);
+  Status Commit(uint16_t, const Request&, Reply&, uint64_t blob, uint64_t end, size_t count, std::span<const Inode>);
   Status Submit(uint16_t, Lane&, std::span<Job*>, bool inspect);
   Status Start(uint16_t, Lane&, uint64_t owner, bool durable = false);
   struct Flight;

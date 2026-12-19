@@ -55,7 +55,7 @@ static void Mappings() {
   CHECK(!get(first).generation);
   auto now = Clock::now();
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 10), now));
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   const auto blob = owner.disk.objects.at({part.cluster, part.blob});
   std::mt19937 rng(58273);
   for (size_t i = 0; i < 2000; ++i) {
@@ -76,7 +76,7 @@ static void Mappings() {
   Request batch{Op::ReadRanges};
   batch.batch = {{"f", RangeSpec(4096, 4096)}, {"f", RangeSpec(4092, 8)}};
   CHECK(!get(batch).hit);  // A single lookup cannot invent batch inode attributes.
-  cache.Learn(0, get(batch), batch, Locate(owner, batch), 1ULL << 32);
+  cache.Learn(0, get(batch), batch, Locate(owner, batch), 1ULL << 32, leases);
   CHECK(get(batch).hit && hit.results.size() == 2 && hit.extents.size() == 3);
   batch.batch.push_back({"missing", RangeSpec(0, 100)});
   CHECK(!get(batch).hit && hit.extents.empty() && hit.results.empty());
@@ -89,19 +89,19 @@ static void Mappings() {
   cache.Forget(0);
   CHECK(!cache.Confirm(0, 11, previous, Proof(0, 10), now));
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 10), now));
-  cache.Learn(0, issued, first, located, 1ULL << 32);
+  cache.Learn(0, issued, first, located, 1ULL << 32, leases);
   CHECK(!get(first).hit);
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   CHECK(get(first).hit);
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 11), now));
   CHECK(!get(first).hit);
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   // The returned map belongs to revision 10 and the latest grant to 11.
   // Successful IO can still be returned, but no mixed cache can survive.
   CHECK(!get(first).generation);
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 11), now));
   located.mapping_proof = Proof(0, 11);
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   CHECK(get(first).hit);
   auto old = cache.Begin(0, 11);
   CHECK(!cache.Probe(0, 12, first, leases, hit).hit);
@@ -112,10 +112,10 @@ static void Mappings() {
   located.mapping_proof = Proof(0, 12);
   auto bad = located;
   bad.extents[0].before = 4;
-  cache.Learn(0, get(first), first, bad, 1ULL << 32);
-  cache.Learn(0, get(first), first, located, part.offset + part.length);
+  cache.Learn(0, get(first), first, bad, 1ULL << 32, leases);
+  cache.Learn(0, get(first), first, located, part.offset + part.length, leases);
   CHECK(!get(first).hit);
-  cache.Learn(0, get(first), first, located, 1ULL << 32);
+  cache.Learn(0, get(first), first, located, 1ULL << 32, leases);
   CHECK(get(first).hit && !cache.Probe(0, 11, first, leases, hit, now + ExtentCache::kLifetime).hit);
   CHECK(!get(first).hit);
   CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 14), Clock::now()));
@@ -127,7 +127,7 @@ static void Mappings() {
   CHECK(short_file.extents[0].after == 1);
   for (size_t i = 0; i < 500; ++i) {
     first.name = std::string(180, 'x') + std::to_string(i);
-    cache.Learn(0, get(first), first, short_file, 1ULL << 32);
+    cache.Learn(0, get(first), first, short_file, 1ULL << 32, leases);
   }
   ClientStats stats;
   cache.Statistics(stats);
@@ -158,7 +158,7 @@ static void Capacity() {
     mapped.extents.front().blob = i + 100;
     auto ticket = cache.Probe(0, 1, r, leases, hit);
     CHECK(!ticket.hit && ticket.generation);
-    cache.Learn(0, ticket, r, mapped, 65536);
+    cache.Learn(0, ticket, r, mapped, 65536, leases);
   }
   cache.Statistics(stats);
   CHECK(stats.extent_cache_bytes <= capacity && capacity - stats.extent_cache_bytes < 1024);
@@ -198,10 +198,10 @@ static void Fragmented() {
     auto ticket = get(r);
     CHECK(!ticket.hit && ticket.generation);
     mapped.extents = {{0, kMaxFileBytes, 0, cluster, 100 + j, physical + 2 * stride, kMaxFileBytes, 2, blocks - 3}};
-    cache.Learn(0, ticket, r, mapped, capacity);
+    cache.Learn(0, ticket, r, mapped, capacity, leases);
     auto used = usage();
     CHECK(used && used <= 2048);
-    cache.Learn(0, ticket, r, mapped, capacity);
+    cache.Learn(0, ticket, r, mapped, capacity, leases);
     CHECK(usage() == used);
   }
   const auto before = usage();
@@ -210,7 +210,7 @@ static void Fragmented() {
   batch.batch.emplace_back(r.name, RangeSpec(r.destination, kMaxFileBytes));
   CHECK(!get(batch).hit);
   mapped.results.push_back({{}, {{}, 65536, false, bytes, 3, 12, 34}, {}});
-  cache.Learn(0, get(batch), batch, mapped, capacity);
+  cache.Learn(0, get(batch), batch, mapped, capacity, leases);
   CHECK(usage() > before && usage() <= before + 64);
   for (unsigned i = 0; i < pieces; ++i) {
     r.destination = (i + 1) * region - kMaxFileBytes;
@@ -266,7 +266,7 @@ static void ManyLeaves() {
     mapped.extents = {{0, kMaxFileBytes, 0, 1, 2, kDataHeader + 2 * block * stride, kMaxFileBytes}};
     auto t = cache.Probe(0, 1, r, leases, hit);
     CHECK(!t.hit && t.generation);
-    cache.Learn(0, t, r, mapped, 1ull << 32);
+    cache.Learn(0, t, r, mapped, 1ull << 32, leases);
   }
   ClientStats stats;
   cache.Statistics(stats);
@@ -297,7 +297,7 @@ static void Merging() {
   auto fill = [&](uint64_t block, uint64_t physical, uint64_t blob = 100) {
     Request r{Op::PRead, kRoot, "sparse", block * kMaxFileBytes, {}, kMaxFileBytes};
     mapped.extents = {{0, kMaxFileBytes, 0, 1, blob, physical, kMaxFileBytes}};
-    cache.Learn(0, {cache.Begin(0, 1), false}, r, mapped, 1ull << 30);
+    cache.Learn(0, {cache.Begin(0, 1).generation, false}, r, mapped, 1ull << 30, leases);
   };
   const uint64_t start = (INT64_MAX / kMaxFileBytes) - 5;
   Request read{Op::PRead, kRoot, "sparse", start * kMaxFileBytes, {}, 3 * kMaxFileBytes};
@@ -330,10 +330,11 @@ static void Merging() {
 }
 
 static void OpenPins() {
-  TokenRenewal leases({});
+  ExtentCache cache(65536);
+  TokenRenewal leases({}, 1s, {}, 1s, [&](OpenToken key) { cache.Release(key); });
   OpenToken handle{65536, 7};
   auto pin = leases.Track(handle);
-  ExtentCache cache(65536);
+  auto duplicate = pin;
   auto now = Clock::now();
   for (uint16_t shard : {0, 1})
     CHECK(cache.Confirm(shard, 10 + shard, cache.Begin(shard, 10 + shard), Proof(shard, 1), now));
@@ -344,15 +345,232 @@ static void OpenPins() {
   mapped.mapping_proof = Proof(0, 1);
   mapped.extents.push_back({0, 4096, 0, 1, 100, kDataHeader, 4096});
   auto issue = [&] { return cache.Probe(0, 10, r, leases, hit); };
-  cache.Learn(0, issue(), r, mapped, 65536);
+  auto bytes = [&] {
+    ClientStats stats;
+    cache.Statistics(stats);
+    return stats.extent_cache_bytes;
+  };
+  auto pending = issue();
+  cache.Learn(0, pending, r, mapped, 65536, leases);
   cache.Forget(1);
   CHECK(issue().hit);
-  ++r.token;
-  CHECK(!issue().hit);
-  --r.token;
+  const auto one = bytes();
+  CHECK(one);
   pin.reset();
+  CHECK(issue().hit && bytes() == one);
+
+  // Same inode, independent token. An unregistered or expired descriptor
+  // cannot displace a hot entry, even with a checked owner reply.
+  ++r.token;
+  cache.Learn(0, issue(), r, mapped, 65536, leases);
+  CHECK(!issue().hit && bytes() == one);
+  auto expired = leases.Track({handle.inode, r.token}, now - std::chrono::milliseconds(kFileLeaseMs));
+  cache.Learn(0, issue(), r, mapped, 65536, leases);
+  CHECK(!issue().hit && bytes() == one);
+  ++r.token;
+  auto other = leases.Track({handle.inode, r.token});
+  cache.Learn(0, issue(), r, mapped, 65536, leases);
+  CHECK(issue().hit && bytes() == 2 * one);
+  duplicate.reset();
+  CHECK(issue().hit && bytes() == one);
+  r.token = handle.token;
+  cache.Learn(0, pending, r, mapped, 65536, leases);
+  CHECK(!issue().hit && bytes() == one);
+
+  // Owner replacement fences old replies. Relearning the same token
+  // replaces its old runs without retaining a second generation.
+  r.token += 2;
+  r.destination = 4096;
+  auto old = issue();
+  CHECK(!old.hit && old.generation);
+  r.destination = 0;
+  cache.Forget(0);
+  CHECK(cache.Confirm(0, 10, cache.Begin(0, 10), Proof(0, 2), Clock::now()));
   CHECK(!issue().hit);
+  mapped.mapping_proof = Proof(0, 2);
+  mapped.extents[0].blob = 101;
+  cache.Learn(0, issue(), r, mapped, 65536, leases);
+  CHECK(issue().hit && hit.extents.front().blob == 101 && bytes() == one);
+  r.destination = 4096;
+  cache.Learn(0, old, r, mapped, 65536, leases);
+  CHECK(!issue().hit && bytes() == one);
+  leases.Fail({handle.inode, r.token}, KYTESTORE_CLOSED);
+  CHECK(!issue().hit && bytes() == 0);
+  other.reset();
+  CHECK(bytes() == 0);
 }
+
+static void HandleChurn() {
+  // A second touch promotes each short-lived open. Without final-close
+  // cleanup the protected set would evict even the repeatedly used file.
+  ExtentCache cache(4096);
+  TokenRenewal leases({}, 1s, {}, 1s, [&](OpenToken key) { cache.Release(key); });
+  Request r{Op::PRead, 65536, "_", 0, {}, 4096};
+  r.direct = true;
+  Reply mapped, hit;
+  mapped.mapping_proof = Proof(0, 1);
+  mapped.extents = {{0, 4096, 0, 1, 100, kDataHeader, 4096}};
+  CHECK(cache.Confirm(0, 1, cache.Begin(0, 1), mapped.mapping_proof, Clock::now()));
+  auto probe = [&] { return cache.Probe(0, 1, r, leases, hit); };
+  auto open = [&](uint64_t token) {
+    r.token = token;
+    auto pin = leases.Track({r.parent, token});
+    cache.Learn(0, probe(), r, mapped, 65536, leases);
+    CHECK(probe().hit);
+    return pin;
+  };
+  auto hot = open(1);
+  for (uint64_t i = 2; i <= 256; ++i) open(i);
+  r.token = 1;
+  CHECK(probe().hit);
+  hot.reset();
+  ClientStats stats;
+  cache.Statistics(stats);
+  CHECK(stats.extent_cache_bytes == 0);
+}
+static std::string Delta(uint64_t base, uint64_t end, std::initializer_list<Inode> files) {
+  Encoder e;
+  e.bytes = Proof(0, end);
+  ReaderProof::AppendChanges(e, base, files);
+  return std::move(e.bytes);
+}
+static void SelectiveInvalidation() {
+  // Equal low bits, different files. Two independent opens of A may include a hard link.
+  constexpr Inode a = 1ULL << 16, b = 257ULL << 16;
+  TokenRenewal leases({});
+  auto reader = [&](Inode id, uint64_t token) {
+    Request r{Op::PRead, id, "_", 0, {}, 4096};
+    r.direct = true;
+    r.token = token;
+    return r;
+  };
+  const auto first = reader(a, 1), alias = reader(a, 2), hot = reader(b, 3);
+  auto p = leases.Track({a, 1}), q = leases.Track({a, 2}), t = leases.Track({b, 3});
+  const Request name{Op::PRead, kRoot, "file", 0, {}, 4096};
+  ExtentCache cache(4096);
+  Reply mapped;
+  auto probe = [&](const Request& r) {
+    Reply hit;
+    return cache.Probe(0, 7, r, leases, hit);
+  };
+  auto learn = [&](const Request& r, auto ticket, const std::string& proof, uint64_t blob) {
+    mapped.mapping_proof = proof;
+    mapped.extents = {{0, 4096, 0, 1, blob, kDataHeader, 4096}};
+    cache.Learn(0, ticket, r, mapped, 65536, leases);
+  };
+  auto fill = [&](const Request& r, uint64_t end) {
+    auto ticket = probe(r);
+    CHECK(!ticket.hit && ticket.base == end);
+    learn(r, ticket, Proof(0, end), end);
+    CHECK(probe(r).hit);
+  };
+  auto bytes = [&] {
+    ClientStats stats;
+    cache.Statistics(stats);
+    return stats.extent_cache_bytes;
+  };
+  const auto sent = Clock::now();
+  CHECK(cache.Confirm(0, 7, cache.Begin(0, 7), Proof(0, 10), sent));
+  const auto old = probe(first);
+  fill(first, 10);
+  auto cost = bytes();
+  fill(alias, 10);
+  fill(hot, 10);
+  CHECK(cost && bytes() == cost * 3);
+  // A failed physical read evicts only that open token. A logical
+  // overwrite below must instead drop every token for the same inode.
+  Request batch{Op::ReadRanges};
+  batch.direct = batch.handle_ranges = true;
+  batch.batch = {{EncodeHandle({b, 3}), RangeSpec(0, 4096)}, {EncodeHandle({a, 2}), RangeSpec(0, 4096)}};
+  ReadExtent failed{1, 4096, 0, 1, 10, kDataHeader, 4096};
+  cache.FailedRead(0, batch, {&failed, 1});
+  CHECK(!probe(alias).hit && probe(hot).hit && probe(first).hit && bytes() == cost * 2);
+  learn(alias, probe(alias), Proof(0, 10), 999);
+  cache.FailedRead(0, batch, {&failed, 1});
+  CHECK(probe(alias).hit && probe(first).hit);
+  cache.FailedRead(0, first, {&failed, 1});
+  CHECK(!probe(first).hit && probe(alias).hit && probe(hot).hit);
+  fill(first, 10);
+  fill(name, 10);
+  const auto named = bytes() - cost * 3;
+  std::string previous;
+  const auto pending = cache.Begin(0, 7, &previous);
+  CHECK(previous == Proof(0, 10));
+  cache.Edited(0, {&a, 1});
+  learn(first, old, Proof(0, 10), 10);
+  CHECK(!probe(first).hit && !probe(alias).hit && !probe(name).hit && probe(hot).hit);
+  CHECK(bytes() == cost + named);
+  // A local write cannot acknowledge another client's earlier modification of B.
+  CHECK(cache.Confirm(0, 7, pending, Delta(10, 12, {b}), sent));
+  CHECK(!probe(hot).hit && !probe(first).hit);
+  fill(first, 12);
+  fill(alias, 12);
+  fill(hot, 12);
+  const auto before = cache.Begin(0, 7, &previous);
+  CHECK(cache.Confirm(0, 7, before, Delta(12, 13, {a}), sent));
+  CHECK(!probe(first).hit && !probe(alias).hit && probe(hot).hit);
+  CHECK(!cache.Confirm(0, 7, before, Proof(0, 11), sent));
+  // A local submission can precede its remote publication. A second
+  // invalidation must fence every fill that raced with that publication.
+  auto racing = probe(alias);
+  fill(first, 13);
+  cache.Edited(0, {&a, 1});
+  learn(alias, racing, Proof(0, 13), 13);
+  CHECK(!probe(alias).hit);
+  const auto older = cache.Begin(0, 7);
+  learn(first, probe(first), Delta(13, 14, {a}), 14);
+  CHECK(probe(first).hit && probe(hot).hit);
+  CHECK(!cache.Confirm(0, 7, older, Proof(0, 13), sent));
+  // Without a complete change set, a newer miss suspends reuse. Only a
+  // subsequent poll may restore B, and no older reply may advance the cursor.
+  learn(alias, probe(alias), Proof(0, 15), 15);
+  CHECK(!probe(hot).generation);
+  auto suspended = cache.Begin(0, 7, &previous);
+  CHECK(previous == Proof(0, 14));
+  CHECK(cache.Confirm(0, 7, suspended, Delta(14, 15, {a}), sent));
+  CHECK(!probe(first).hit && probe(hot).hit);
+  learn(first, probe(first), Delta(15, 16, {a}), 16);
+  Reply out;
+  CHECK(!cache.Probe(0, 7, hot, leases, out, sent + ExtentCache::kLifetime).hit);
+  CHECK(!probe(first).generation);
+  // A gap, duplicate inode or foreign shard cannot authorize a partial reuse.
+  for (const auto& malformed :
+       {Delta(8, 12, {a}), Delta(10, 12, {a, a}), Delta(10, 12, {a + 1}), Delta(10, 12, {}), Delta(10, 12, {kRoot})}) {
+    CHECK(cache.Confirm(0, 7, cache.Begin(0, 7), Proof(0, 10), sent));
+    fill(hot, 10);
+    CHECK(!cache.Confirm(0, 7, cache.Begin(0, 7, &previous), malformed, sent));
+    CHECK(!probe(hot).generation);
+  }
+  CHECK(cache.Confirm(0, 7, cache.Begin(0, 7), Proof(0, 20), sent));
+  fill(hot, 20);
+  auto full = cache.Begin(0, 7);
+  CHECK(cache.Confirm(0, 7, full, Proof(0, 21), sent));
+  CHECK(!probe(hot).hit);
+  fill(hot, 21);
+  // Every poll loses the race with a mapping miss for longer than the
+  // original lifetime. Only polls extend the deadline. Never reinstall A.
+  for (uint64_t i = 0; i < 6; ++i) {
+    const auto at = sent + (i + 1) * 1s;
+    const uint64_t base = 21 + i * 2;
+    auto poll = cache.Begin(0, 7, &previous);
+    CHECK(previous == Proof(0, base));
+    cache.Edited(0, {&a, 1});
+    learn(first, probe(first), Delta(base, base + 2, {a}), base + 2);
+    CHECK(cache.Confirm(0, 7, poll, Delta(base, base + 1, {a}), at, at));
+    CHECK(cache.Probe(0, 7, hot, leases, out, at + 500ms).hit);
+    CHECK(cache.Probe(0, 7, first, leases, out, at + 500ms).hit && out.extents[0].blob == base + 2);
+  }
+  auto overlap = cache.Begin(0, 7, &previous);
+  CHECK(previous == Proof(0, 33));
+  learn(alias, probe(alias), Delta(33, 34, {a}), 34);
+  CHECK(cache.Confirm(0, 7, overlap, Delta(33, 35, {a, b}), sent + 7s, sent + 7s));
+  CHECK(!probe(alias).hit && !probe(hot).hit);
+  auto prior = cache.Begin(0, 7, &previous);
+  cache.Begin(0, 8);
+  CHECK(!cache.Confirm(0, 7, prior, Delta(21, 22, {a}), sent));
+  CHECK(!cache.Probe(0, 8, hot, leases, out).generation);
+}
+
 static void RefreshOnDemand() {
   std::promise<void> first, retry;
   auto next = retry.get_future();
@@ -424,6 +642,88 @@ static void FailedGrant() {
   b.reset();
   CHECK(keeper.Failure(neighbor) == KYTESTORE_OK);
 }
+// Stop the first RPC after it borrows the identities. None of the
+// remaining batches may keep a closed handle alive. Reuse the numeric
+// key in this test to reject even a delayed CLOSED for a new registration.
+static void RenewalCancellation() {
+  std::promise<void> entered, release, next;
+  auto gate = release.get_future();
+  std::atomic<unsigned> rounds{0};
+  std::vector<OpenToken> first;
+  const OpenToken survivor{65538, 1000};
+  TokenRenewal keeper(
+      [&](uint16_t shard, auto handles, auto codes) {
+        CHECK(shard == 2);
+        if (++rounds == 1) {
+          CHECK(handles.size() == kMaxBatch);
+          first.assign(handles.begin(), handles.end());
+          entered.set_value();
+          gate.wait();
+          codes[0] = KYTESTORE_CLOSED;
+        } else {
+          CHECK(handles.size() == 1 && handles.front().token == survivor.token);
+          codes[0] = KYTESTORE_CLOSED;
+          next.set_value();
+        }
+        return Status{};
+      },
+      1s);
+  std::vector<std::shared_ptr<void>> opens;
+  const auto due = Clock::now() - 2s;
+  for (unsigned i = 1; i <= 3 * kMaxBatch; ++i) opens.push_back(keeper.Track({65538, i}, due));
+  OK(keeper.Start());
+  CHECK(entered.get_future().wait_for(3s) == std::future_status::ready);
+  opens.clear();
+  for (auto h : first) CHECK(!keeper.Live(h));
+  auto fresh = keeper.Track(first[0], Clock::now() + 30s);
+  CHECK(fresh && !keeper.Track(first[0]));
+  auto alive = keeper.Track(survivor, due);
+  release.set_value();
+  CHECK(next.get_future().wait_for(3s) == std::future_status::ready);
+  CHECK(keeper.Live(first[0]) && keeper.Failure(first[0]) == KYTESTORE_OK);
+  fresh.reset();
+  CHECK(!keeper.Live(first[0]));
+}
+
+static void RenewalRevocation() {
+  ExtentCache cache(4096);
+  const OpenToken h{65536, 11};
+  std::promise<void> retired;
+  std::atomic<int> calls{0};
+  TokenRenewal leases(
+      [&](uint16_t, auto keys, auto codes) {
+        CHECK(keys.size() == 1 && keys[0].token == h.token);
+        codes[0] = KYTESTORE_CLOSED;
+        return Status{};
+      },
+      1s, {}, 1s,
+      [&](OpenToken token) {
+        cache.Release(token);
+        if (++calls == 1) retired.set_value();
+      });
+  auto pin = leases.Track(h, Clock::now() - 2s);
+  Request r{Op::PRead, h.inode, "_", 0, {}, 4096};
+  r.direct = true;
+  r.token = h.token;
+  Reply mapped, hit;
+  mapped.mapping_proof = Proof(0, 1);
+  mapped.extents = {{0, 4096, 0, 1, 100, kDataHeader, 4096}};
+  CHECK(cache.Confirm(0, 1, cache.Begin(0, 1), mapped.mapping_proof, Clock::now()));
+  auto probe = [&] { return cache.Probe(0, 1, r, leases, hit); };
+  auto miss = probe();
+  cache.Learn(0, miss, r, mapped, 65536, leases);
+  CHECK(probe().hit);
+  OK(leases.Start());
+  CHECK(retired.get_future().wait_for(3s) == std::future_status::ready);
+  CHECK(leases.Failure(h) == KYTESTORE_CLOSED && !leases.Live(h));
+  cache.Learn(0, miss, r, mapped, 65536, leases);
+  ClientStats stats;
+  cache.Statistics(stats);
+  CHECK(stats.extent_cache_bytes == 0 && !probe().hit);
+  pin.reset();
+  CHECK(leases.Failure(h) == KYTESTORE_OK);
+}
+
 static void Polling() {
   std::promise<void> read, renewed;
   std::atomic<unsigned> calls{0}, writes{0};
@@ -457,7 +757,11 @@ int main() {
   neofs::test::Merging();
   neofs::test::ManyLeaves();
   neofs::test::OpenPins();
+  neofs::test::HandleChurn();
+  neofs::test::SelectiveInvalidation();
   neofs::test::RefreshOnDemand();
   neofs::test::Polling();
+  neofs::test::RenewalCancellation();
+  neofs::test::RenewalRevocation();
   neofs::test::FailedGrant();
 }

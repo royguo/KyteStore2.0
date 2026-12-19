@@ -75,7 +75,11 @@ struct Part {
   uint64_t end;    // Newly synced frontier, exclusive.
 };
 struct Transfer {
-  Op op = Op::PWrite;       // Original SDK operation.
+  Op op = Op::PWrite;  // Original SDK operation.
+  bool EditsHandles() const {
+    return HandleWrite(op) && !rows.empty() &&
+           std::ranges::all_of(rows, [](const Row& r) { return r.token && r.name.empty(); });
+  }
   bool many = false;        // Return one result per row.
   uint64_t total = 0;       // Advertised size of a streaming ingest.
   std::vector<Row> rows;    // One batch for one shard.

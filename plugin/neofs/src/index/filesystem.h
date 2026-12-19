@@ -20,15 +20,15 @@ class FileSystem final : public Directory {
   // Only the FIFO leader may check this. A transaction needs its own
   // prepare/apply/release commands to keep making progress.
   bool BlockedByGlobalEdit(Op op) const { return intents_.Global() && op != Op::Transaction && op != Op::Stats; }
-  Status Apply(const Request&, Reply&);
+  Status Apply(const Request&, Reply&, ChangedInodes* published = nullptr);
   Status ReadGroup(std::span<const Request* const>, Reply&);
   // A successful call with staged=false leaves the original FIFO untouched.
   Status TryWriteRanges(std::span<const Request* const>, std::span<uint64_t> offsets, bool& staged);
   Status Commit(uint32_t mutations);
 
  private:
-  Status DataRequest(const Request&, Reply&);
-  Status PublishAligned(const Request&);
+  Status DataRequest(const Request&, Reply&, ChangedInodes*);
+  Status PublishAligned(const Request&, ChangedInodes*);
   Status InstallAligned(SegmentId, uint64_t begin, std::span<const BackPointer>, bool replay);
   Status RetireStream(SegmentId);
   Status RecoverStreams(bool& changed);

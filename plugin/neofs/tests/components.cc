@@ -15,6 +15,7 @@
 #include "components/batch_index.h"
 #include "components/batch_plan.h"
 #include "components/block_map.h"
+#include "components/deadline_queue.h"
 #include "components/fanout.h"
 #include "components/file_position.h"
 #include "components/flat_map.h"
@@ -35,6 +36,52 @@ static void Check(bool ok, int line) {
 }
 #define VERIFY(condition) Check((condition), __LINE__)
 
+static void Deadlines() {
+  struct Item {
+    size_t slot;  // Index maintained by the queue, even on non-root removal.
+  };
+  struct Position {
+    size_t& operator()(Item* item) const { return item->slot; }
+  };
+  using Queue = DeadlineQueue<Item*, Position>;
+  Queue q;
+  std::array<Item, 257> items;
+  std::map<Item*, Queue::Time> expected;
+  for (auto& item : items) item.slot = Queue::kAbsent;
+  std::mt19937 rng(991);
+  // Repeated earlier/later updates, ties, cancellation and reinsertion.
+  for (unsigned i = 0; i < 20000; ++i) {
+    auto* item = &items[rng() % items.size()];
+    if (i % 7 == 0 && !q.Empty()) item = q.First();
+    if (rng() % 3 == 0) {
+      q.Cancel(item);
+      q.Cancel(item);
+      expected.erase(item);
+      VERIFY(item->slot == Queue::kAbsent);
+    } else {
+      auto time = Queue::Time{} + std::chrono::milliseconds(rng() % 83);
+      q.Schedule(item, time);
+      expected[item] = time;
+    }
+    VERIFY(q.Size() == expected.size());
+    auto first = Queue::Time::max();
+    for (const auto& [ref, time] : expected) {
+      VERIFY(ref->slot < q.Size());
+      first = std::min(first, time);
+    }
+    VERIFY(first == q.Next() && (q.Empty() || expected.at(q.First()) == first));
+  }
+  while (!q.Empty()) {
+    auto* first = q.First();
+    auto time = q.Next();
+    q.Cancel(first);
+    VERIFY(first->slot == Queue::kAbsent && time <= q.Next());
+  }
+  q.ReleaseIfEmpty();
+  q.Schedule(&items.front(), {});
+  VERIFY(q.Size() == 1 && q.First() == &items.front());
+  q.Cancel(&items.front());
+}
 static void ConcurrentGroups() {
   Overlap<2> groups;
   {
@@ -516,6 +563,17 @@ static void MutableBudget() {
   } catch (const std::bad_alloc&) {
     VERIFY(!cache.Peek("d") && cache.Bytes() <= base);
   }
+  cache.Clear();
+  for (auto key : {"a", "b", "c", "d"}) VERIFY(cache.Put(key, "value"));
+  VERIFY(cache.Get("b") && cache.Get("d"));
+  cache.EraseRange("b", "b");
+  cache.EraseRange("d", "a");
+  VERIFY(cache.Bytes() == base * 4 && cache.ProtectedBytes() == base * 2);
+  cache.EraseRange("b", "d");
+  VERIFY(cache.Bytes() == base * 2 && cache.ProtectedBytes() == base);
+  VERIFY(cache.Peek("a") && !cache.Peek("b") && !cache.Peek("c") && cache.Peek("d"));
+  cache.EraseRange("a", "z");
+  VERIFY(!cache.Bytes() && !cache.ProtectedBytes());
 }
 
 static void Budget() {
@@ -610,6 +668,7 @@ static void Gaps() {
 int main() {
   using namespace neofs::components::test;
   Gaps();
+  Deadlines();
   ConcurrentGroups();
   ShardRanges();
   FilePositions();

@@ -111,7 +111,8 @@ static Status ReadFully(const DataReader::Fetch& fetch, const ReadExtent& first,
 // Sort by physical address, retain the logical destination of every slice.
 // An isolated range goes straight into the result. Only repeated, overlapping
 // or adjacent records need a temporary buffer to remove headers and scatter.
-static Status Gather(std::span<const ReadExtent> parts, std::span<char*> output, const DataReader::Fetch& fetch) {
+static Status Gather(std::span<const ReadExtent> parts, std::span<char*> output, const DataReader::Fetch& fetch,
+                     const DataReader::Reject& reject) {
   struct Run {
     size_t first;        // Start of a union in the sorted span.
     size_t end;          // Exclusive end in the same span.
@@ -142,7 +143,22 @@ static Status Gather(std::span<const ReadExtent> parts, std::span<char*> output,
       i = j;
     }
     auto s = ReadFully(fetch, parts.front(), ranges);
-    if (!s.ok()) return s;
+    if (!s.ok()) {
+      if (!reject) return s;
+      // A MultiPRead may fail only one physical range. Keep independent
+      // handles on the same Blob if their ranges completed successfully.
+      bool identified = false;
+      for (size_t j = 0; j < runs.size(); ++j) {
+        const auto& r = ranges[j];
+        if (!r.status.code && !r.status.cause_code && r.bytes_read == r.length) continue;
+        const auto& run = runs[j];
+        reject(parts.subspan(run.first, run.end - run.first));
+        identified = true;
+      }
+      // A request-level error can arrive without any per-range status.
+      if (!identified) reject(parts.subspan(runs.front().first, i - runs.front().first));
+      return s;
+    }
     for (size_t j = 0; j < runs.size(); ++j) {
       const auto& r = ranges[j];
       const auto& run = runs[j];
@@ -157,7 +173,8 @@ static Status Gather(std::span<const ReadExtent> parts, std::span<char*> output,
 }
 
 Status DataReader::Complete(const FilesystemInfo& fs, uint16_t shard, const Request& request, Reply& reply,
-                            Dispatcher& dispatcher, const Fetch& fetch, const Replay& replay, const Learn& learn) {
+                            Dispatcher& dispatcher, const Fetch& fetch, const Replay& replay, const Learn& learn,
+                            const Reject& reject) {
   if (reply.extents.empty()) return {};
   if (!Matches(fs, shard, request, reply)) return Error(KYTESTORE_PROTOCOL_ERROR);
   if (learn) learn(reply);
@@ -173,6 +190,7 @@ Status DataReader::Complete(const FilesystemInfo& fs, uint16_t shard, const Requ
       bytes_ += x.length;
       return {};
     }
+    if (reject) reject(parts);
     return Recover(s, reply, replay);
   }
   std::vector<char*> output(std::max<size_t>(1, reply.results.size()));
@@ -201,7 +219,7 @@ Status DataReader::Complete(const FilesystemInfo& fs, uint16_t shard, const Requ
   // integrity and transport failures are not evidence of relocation.
   std::atomic<bool> obsolete{false};
   auto status = dispatcher.Parallel(groups.size(), [&](size_t i) {
-    auto s = Gather(groups[i], output, fetch);
+    auto s = Gather(groups[i], output, fetch, reject);
     if (!Obsolete(s.code)) return s;
     obsolete = true;
     return Status{};
@@ -220,10 +238,11 @@ Status DataReader::Recover(Status s, Reply& reply, const Replay& replay) {
 }
 
 Status DataReader::Read(const kytestore::Sdk& sdk, const FilesystemInfo& fs, uint16_t shard, const Request& request,
-                        Reply& reply, Dispatcher& dispatcher, const Replay& replay, const Learn& learn) {
+                        Reply& reply, Dispatcher& dispatcher, const Replay& replay, const Learn& learn,
+                        const Reject& reject) {
   return Complete(
       fs, shard, request, reply, dispatcher, [&](auto id, auto ranges) { return FetchBlob(sdk, id, ranges); }, replay,
-      learn);
+      learn, reject);
 }
 
 void DataReader::Statistics(ClientStats& stats) const {

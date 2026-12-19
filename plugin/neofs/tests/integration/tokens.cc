@@ -69,6 +69,122 @@ static void Abandon(std::string endpoint, const std::filesystem::path& work, boo
   OK(sdk.Unlink(path));
 }
 
+// Two SDKs, three independent reader pins on one inode and an unrelated hot
+// file on the same owner. Count physical metadata requests, not peer traffic
+// that also includes the writer publications and reader heartbeats.
+static void HandleIsolation(const std::string& endpoint) {
+  Options options;
+  options.coordinator_endpoints = endpoint;
+  options.resources = {2, 128ull << 20};
+  Client writer, reader;
+  OK(writer.Open(options));
+  OK(reader.Open(options));
+  constexpr size_t block = kMaxFileBytes;
+  const std::string a(block, 'a'), b(block, 'b'), cold(block, 'c');
+  auto path = [&](std::string stem) {
+    for (unsigned i = 0;; ++i) {
+      auto name = stem + std::to_string(i);
+      uint16_t home;
+      OK(writer.ShardFor("/", name, home));
+      if (!home) return "/" + name;
+    }
+  };
+  const auto file = path("selective-"), alias = path("alias-"), hot = path("hot-");
+  auto create = [&](const std::string& name, const std::string& contents) {
+    FileHandle h;
+    OK(writer.CreateStream(name, h, false, false));
+    OK(writer.PWrite(h, 0, contents));
+    OK(writer.CloseFile(h));
+  };
+  create(file, a);
+  create(hot, cold);
+  OK(writer.Link(file, alias));
+  FileHandle w, local, remote, other, neighbor, remote_hot;
+  OK(writer.OpenFile(file, w, {.writer_mode = WriterMode::kExclusive}));
+  OpenOptions ro{.access = FileAccess::kReadOnly};
+  OK(writer.OpenFile(alias, local, ro));
+  OK(reader.OpenFile(file, remote, ro));
+  OK(reader.OpenFile(alias, other, ro));
+  OK(writer.OpenFile(hot, neighbor, ro));
+  OK(reader.OpenFile(hot, remote_hot, ro));
+  CHECK(w.inode == local.inode && w.inode == other.inode && w.inode == remote.inode);
+  CHECK(w.inode != neighbor.inode && static_cast<uint16_t>(w.inode) == static_cast<uint16_t>(neighbor.inode));
+  auto get = [](Client& sdk, const FileHandle& f) {
+    std::string data;
+    OK(sdk.PRead(f, 0, kMaxFileBytes, data));
+    return data;
+  };
+  auto warm = [&](Client& sdk, const FileHandle& f, const std::string& expected) {
+    Eventually([&] {
+      const auto before = sdk.GetClientStats().extent_cache_hits;
+      CHECK(get(sdk, f) == expected);
+      return sdk.GetClientStats().extent_cache_hits > before;
+    });
+  };
+  warm(reader, remote, a);
+  warm(reader, other, a);
+  warm(reader, remote_hot, cold);
+  warm(writer, local, a);
+  warm(writer, neighbor, cold);
+  auto check_hot = [&](Client& sdk, const FileHandle& h) {
+    const auto before = sdk.GetClientStats().read_rpcs;
+    CHECK(get(sdk, h) == cold);
+    CHECK(sdk.GetClientStats().read_rpcs == before);
+  };
+  for (int i = 0; i < 32; ++i) {
+    OK(writer.PWrite(w, 0, i % 2 ? b : a));
+    check_hot(writer, neighbor);
+  }
+  OK(writer.FSync(w));
+  CHECK(get(writer, local) == b);
+  check_hot(writer, neighbor);
+  // An open through a different name follows the same inode after the next pull.
+  Eventually([&] {
+    const auto visible = get(reader, remote);
+    CHECK(visible == a || visible == b);
+    return visible == b;
+  });
+  check_hot(reader, remote_hot);
+  CHECK(get(reader, other) == b);
+  check_hot(reader, remote_hot);
+  // Force a guarded (non-deferred) publication and a miss before the next heartbeat.
+  OK(writer.PWrite(w, 0, "x"));
+  auto newest = b;
+  newest[0] = 'x';
+  CHECK(get(writer, w) == newest);
+  check_hot(writer, neighbor);
+  CHECK(get(writer, local) == newest);
+  check_hot(writer, neighbor);
+  Eventually([&] { return get(reader, other) == newest; });
+  check_hot(reader, remote_hot);
+  // C++ copies retain a closed descriptor. Only Dup creates a second
+  // descriptor that keeps the token and the learned mapping alive.
+  FileHandle duplicate;
+  OK(reader.Dup(remote_hot, duplicate));
+  auto copy = remote_hot;
+  OK(reader.CloseFile(other));
+  OK(reader.CloseFile(remote));
+  const auto one = reader.GetClientStats().extent_cache_bytes;
+  CHECK(one > 0);
+  OK(reader.CloseFile(remote_hot));
+  CHECK(reader.GetClientStats().extent_cache_bytes == one);
+  check_hot(reader, duplicate);
+  CHECK(reader.CloseFile(copy).code == KYTESTORE_CLOSED);
+  OK(reader.CloseFile(duplicate));
+  CHECK(reader.GetClientStats().extent_cache_bytes == 0);
+  {
+    FileHandle abandoned;
+    OK(reader.OpenFile(hot, abandoned, ro));
+    warm(reader, abandoned, cold);
+    CHECK(reader.GetClientStats().extent_cache_bytes > 0);
+  }
+  CHECK(reader.GetClientStats().extent_cache_bytes == 0);
+  OK(writer.CloseFile(local));
+  OK(writer.CloseFile(neighbor));
+  OK(writer.CloseFile(w));
+  for (const auto& name : {file, alias, hot}) OK(writer.Unlink(name));
+}
+
 static void CheckRestart(std::string endpoint, const std::filesystem::path& work) {
   Options options;
   options.coordinator_endpoints = endpoint;
@@ -202,6 +318,11 @@ static void CheckRestart(std::string endpoint, const std::filesystem::path& work
 int main(int argc, char** argv) {
   if (argc == 4) {
     const std::string_view mode = argv[3];
+    if (mode == "handles") {
+      neofs::test::HandleIsolation(argv[1]);
+      std::puts("local and remote handle invalidation verified");
+      return 0;
+    }
     CHECK(mode == "abandon" || mode == "recover");
     neofs::test::Abandon(argv[1], argv[2], mode == "recover");
     return 0;

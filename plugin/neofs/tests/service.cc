@@ -20,9 +20,10 @@ static Reply Call(Service& service, Request request, kytestore_status_t code = K
   std::string wire;
   OK(service.Handle(EncodeRequest(request), wire));
   Reply reply;
-  auto status =
-      DecodeReply(wire, reply, BatchLimit(request.op), request.op == Op::ReadRanges, false,
-                  request.op == Op::SyncTokens || (request.op == Op::RenewFile && request.limit == kRenewReader));
+  auto status = DecodeReply(wire, reply, BatchLimit(request.op), request.op == Op::ReadRanges, false,
+                            request.op == Op::SyncTokens || (request.op == Op::RenewFile && request.limit)
+                                ? std::max(request.limit, kRenewReader)
+                                : 0);
   if (status.code != code)
     std::fprintf(stderr, "bad op %u name %s status %d expected %d\n", (unsigned)request.op, request.name.c_str(),
                  status.code, code);
@@ -1488,6 +1489,79 @@ static void ConcurrentAdmission() {
   Call(service, cross, KYTESTORE_NOT_FOUND);
   CHECK(confirmations == 2);
 }
+// A bounded owner window must prove every change since the requested offset,
+// including when the oldest retained group is only partially represented.
+static void ReaderWindow() {
+  ReaderHistory history;
+  ReaderProof proof{0, 1, 2, 100};
+  history.Reset(proof);
+  auto initial = history.Reply();
+  CHECK(initial.size() == kReaderProofBytes);
+  auto commit = [&](std::span<const Inode> files) {
+    ++proof.end;
+    history.Commit(proof, files);
+  };
+  const Inode a = 1ULL << 16, b = 257ULL << 16;
+  for (int i = 0; i < 4096; ++i) commit({i % 2 ? &a : &b, 1});
+  auto delta = history.Reply(initial);
+  uint64_t base = 0;
+  ChangedInodes files;
+  CHECK(proof.Changes(std::string_view(delta).substr(kReaderProofBytes), base, files));
+  CHECK(base == 100 && files.Files().size() == 2);
+  CHECK(history.Reply(proof.end).size() == kReaderProofBytes);
+  // A legacy negotiation may never interpret a change list as a whole proof.
+  Reply reply, decoded;
+  reply.data = delta;
+  auto encoded = EncodeReply(reply, KYTESTORE_OK);
+  CHECK(!DecodeReply(encoded, decoded, 0, false, false, kRenewReader).ok());
+  OK(DecodeReply(encoded, decoded, 0, false, false, kRenewChanges));
+  CHECK(decoded.data == delta);
+  for (size_t cut = 1; cut < delta.size() - kReaderProofBytes; ++cut) {
+    reply.data = delta.substr(0, delta.size() - cut);
+    Reply invalid;
+    CHECK(!DecodeReply(EncodeReply(reply, KYTESTORE_OK), invalid, 0, false, false, kRenewChanges).ok());
+  }
+  history.Reset(proof);
+  auto prior = history.Reply();
+  ChangedInodes limit;
+  for (size_t i = 1; i <= ChangedInodes::kLimit; ++i) limit.Add(i << 16);
+  commit(limit.Files());
+  CHECK(history.Reply(prior).size() == ReaderProof::kMaxBytes);
+  auto covered = history.Reply();
+  commit({&b, 1});
+  CHECK(history.Reply(prior) == history.Reply());
+  CHECK(history.Reply(covered).size() > kReaderProofBytes);
+  limit.Add(b);
+  CHECK(limit.Files().empty());
+  commit(limit.Files());
+  CHECK(history.Reply(covered) == history.Reply());
+  auto head = history.Reply();
+  ++proof.low;
+  commit({&a, 1});
+  CHECK(history.Reply(head) == history.Reply());
+
+  // Cross-check exact deltas against a reference set over evictions and repeated updates.
+  std::mt19937 rng(1729);
+  std::vector<Inode> log;
+  const auto start = proof.end;
+  for (size_t i = 0; i < 1500; ++i) {
+    auto id = Inode(1 + rng() % 220) << 16;
+    log.push_back(id);
+    commit({&id, 1});
+    auto length = 1 + rng() % std::min<size_t>(log.size(), 300);
+    std::set<Inode> expected(log.end() - length, log.end());
+    auto frame = history.Reply(start + log.size() - length);
+    if (expected.size() > ChangedInodes::kLimit) {
+      CHECK(frame.size() == kReaderProofBytes);
+    } else {
+      ChangedInodes actual;
+      CHECK(proof.Changes(std::string_view(frame).substr(kReaderProofBytes), base, actual));
+      CHECK(base + length == proof.end);
+      CHECK(std::set<Inode>(actual.Files().begin(), actual.Files().end()) == expected);
+    }
+  }
+}
+
 // The durable writer token and the volatile mapping authorization have
 // different lifetimes. Dropping a renewal reply must not change that rule.
 static void TokenHeartbeat() {
@@ -1529,6 +1603,32 @@ static void TokenHeartbeat() {
     Call(service, edit);
     auto after_write = poll();
     CHECK(after_write != after_create);
+    ReaderProof current;
+    CHECK(current.Decode(after_write));
+    ReaderProof prior;
+    CHECK(prior.Decode(after_create));
+    Request poll_changes{Op::SyncTokens, kRoot, "", 0, after_create, kRenewChanges};
+    auto delta = Call(service, poll_changes).data;
+    ChangedInodes changed;
+    uint64_t offset;
+    CHECK(current.Changes(std::string_view(delta).substr(kReaderProofBytes), offset, changed));
+    CHECK(current.SameHead(prior) && prior.end == offset && changed.Files().size() == 1 &&
+          changed.Files()[0] == h.inode);
+    auto combined = renew;
+    combined.limit = kRenewChanges;
+    combined.data = after_create;
+    auto updated = Call(service, combined);
+    CHECK(updated.data == delta && updated.results.size() == 1 && updated.results[0].status.ok());
+    auto invalid = combined;
+    invalid.limit = kRenewReader;
+    CHECK(!Validate(invalid, 0, 1).ok());
+    invalid = poll_changes;
+    invalid.data.pop_back();
+    CHECK(!Validate(invalid, 0, 1).ok());
+    invalid = poll_changes;
+    invalid.data[0] = 1;
+    CHECK(!Validate(invalid, 0, 1).ok());
+
     Request read{Op::PRead, kRoot, "sample", 0, {}, 4096};
     std::string frame;
     Reply mapped;
@@ -1539,6 +1639,25 @@ static void TokenHeartbeat() {
     OK(service.Handle(EncodeRequest(read, true, false), frame));
     OK(DecodeReply(frame, uncached, 0, false, true));
     CHECK(uncached.extents.size() == 1 && uncached.mapping_proof.empty());
+    for (bool ranges : {false, true}) {
+      Request miss = read;
+      if (ranges) {
+        miss = {Op::ReadRanges};
+        miss.direct = miss.handle_ranges = true;
+        miss.batch.emplace_back(EncodeHandle(h), RangeSpec(0, 4096));
+      }
+      auto request = EncodeForShard(0, miss, true, true, prior.end);
+      CHECK(request.size() == EncodeForShard(0, miss, true, true).size() + sizeof(uint64_t));
+      Request parsed;
+      CHECK(DecodePeerRequest(request, parsed) && parsed.reader_base == prior.end && parsed.handle_ranges == ranges);
+      OK(service.Handle(request, frame));
+      Reply refreshed;
+      OK(DecodeReply(frame, refreshed, ranges ? 1 : 0, ranges, true));
+      CHECK(refreshed.extents.size() == 1 && refreshed.mapping_proof == delta);
+      Reply broken;
+      CHECK(!DecodeReply(std::string_view(frame).substr(0, frame.size() - 1), broken, 1, ranges, true).ok());
+    }
+
     disk.faults.fail_sync = !durable;
     disk.faults.lose_sync = durable;
     disk.faults.before_replay = [&] {
@@ -1548,6 +1667,7 @@ static void TokenHeartbeat() {
     Call(service, renew, KYTESTORE_OUTCOME_UNKNOWN);
     CHECK(service.Healthy());
     CHECK(poll() != after_write);
+    CHECK(Call(service, poll_changes).data == poll());
     // New owner has forgotten every reader. B races A's next renewal.
     Call(service, exclusive, KYTESTORE_BUSY);
     WriterLease active;
@@ -1576,6 +1696,7 @@ static void TokenHeartbeat() {
 
 int main() {
   using namespace neofs::test;
+  ReaderWindow();
   TokenHeartbeat();
   WideLookup();
   InterruptedLinks();

@@ -111,7 +111,7 @@ static void AdjacentRows() {
   auto complete = m.Query(r);
   CHECK(complete.extents.size() == 2);
   CHECK(complete.extents[1].offset == complete.extents[0].offset + 4096 + kDataHeader);
-  auto sparse = complete, failed = complete;
+  auto sparse = complete, failed = complete, separate = complete;
   m.Read(r, complete);
   CHECK(complete.results[0].data == a && complete.results[1].data == b);
 
@@ -133,6 +133,29 @@ static void AdjacentRows() {
                                   },
                                   {});
   CHECK(status.code == KYTESTORE_CRC_FAILED && failed.results.empty());
+
+  // Independent physical ranges share a single Blob RPC. Invalidate only
+  // the failed range before replaying the entire logical batch.
+  ++separate.extents[1].offset;
+  unsigned rejected = 0;
+  OK(m.reader.Complete(
+      m.info, 0, r, separate, m.dispatcher,
+      [](auto, auto ranges) {
+        CHECK(ranges.size() == 2);
+        ranges[0].bytes_read = ranges[0].length;
+        ranges[1].status.code = KYTESTORE_CHUNK_DELETED;
+        return Status{};
+      },
+      [&](Reply&) {
+        CHECK(rejected == 1);
+        return Status{};
+      },
+      {},
+      [&](auto parts) {
+        CHECK(parts.size() == 1 && parts.front().row == 1);
+        ++rejected;
+      }));
+  CHECK(rejected == 1);
 }
 
 static void Relocation() {
@@ -160,7 +183,8 @@ static void Relocation() {
   // An already open handle can see a retired chunk through a per-range status.
   // Only one owner replay is allowed, including when that replay itself fails.
   auto retired = m.Query(r);
-  unsigned replays = 0;
+  const auto source = retired.extents.front().blob;
+  unsigned replays = 0, invalidated = 0;
   auto result = m.reader.Complete(
       m.info, 0, r, retired, m.dispatcher,
       [](auto, auto ranges) {
@@ -169,8 +193,16 @@ static void Relocation() {
       },
       [&](Reply& fresh) {
         CHECK(fresh.results.empty() && fresh.extents.empty());
+        CHECK(invalidated == 2);
         ++replays;
         return Error(KYTESTORE_CHUNK_DELETED);
+      },
+      {},
+      [&](auto failed) {
+        for (const auto& x : failed) {
+          CHECK(x.blob == source);
+          ++invalidated;
+        }
       });
   CHECK(replays == 1 && result.code == KYTESTORE_CHUNK_DELETED && retired.results.empty());
   auto expired = m.Query(r);
