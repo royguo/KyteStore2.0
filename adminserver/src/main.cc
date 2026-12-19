@@ -17,7 +17,7 @@ static void Usage() {
     [--start --state DIR]
     Use KYTE_ADMIN_PG or deploy.sh to keep the PostgreSQL URI out of the server command.
 kytestore-admin serve [--config admin.json] [--state admin-data]
-kytestore-admin plugin-targets --plugin kitecache [--state DIR] IP:PORT ... | --clear
+kytestore-admin plugin-targets --plugin kitecache|neofs [--state DIR] IP:PORT ... | --clear
 kytestore-admin version
 )";
 }
@@ -126,9 +126,10 @@ static void Run(int argc, char** argv) {
   }
   if (state.empty() || path.empty()) throw runtime_error("provide nonempty state and configuration paths");
   if (plugins) {
-    if (plugin != "kitecache") throw runtime_error("provide --plugin kitecache");
-    SetPluginTargets(state, addresses, clear);
-    std::cout << "Saved " << addresses.size() << " KiteCache scrape targets in " << PluginFile(state)
+    if (plugin != "kitecache" && plugin != "neofs") throw runtime_error("provide --plugin kitecache or --plugin neofs");
+    const auto selected = plugin == "neofs" ? Plugin::NeoFS : Plugin::KiteCache;
+    SetPluginTargets(state, addresses, clear, selected);
+    std::cout << "Saved " << addresses.size() << " " << plugin << " scrape targets in " << PluginFile(state, selected)
               << ". Prometheus watches this file.\n";
     return;
   }

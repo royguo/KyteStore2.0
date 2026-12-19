@@ -106,8 +106,28 @@ typedef struct {
   uint64_t physical_bytes;  // Estimated replicated storage.
 } neofs_usage_t;
 
+// A missing or stale shard makes this estimate incomplete. Use neofs_get_status
+// when incomplete estimates must return KYTESTORE_UNAVAILABLE.
 typedef struct {
-  neofs_usage_t used;        // Estimated namespace usage.
+  uint64_t capacity_bytes;       // Soft user limit, zero if unset.
+  uint64_t user_bytes;           // Linked inode lengths including holes.
+  uint64_t file_count;           // Distinct linked file inodes.
+  uint64_t directory_count;      // Logical directories, including root.
+  uint64_t meta_bytes;           // Reachable metadata length.
+  uint64_t data_bytes;           // Published data length.
+  uint64_t meta_physical_bytes;  // Replicated metadata estimate.
+  uint64_t data_physical_bytes;  // Replicated data estimate.
+  uint64_t obsolete_data_bytes;  // Unreferenced catalog data.
+  uint64_t pending_gc_bytes;     // Retired data waiting for a checkpoint.
+  uint64_t oldest_report_ms;     // Age of oldest sample.
+  uint32_t stale_after_ms;       // Stale report threshold.
+  uint16_t total_shards;         // Expected shard count.
+  uint16_t reported_shards;      // Includes stale shards.
+  uint16_t stale_shards;         // Expired reports retained in the estimate.
+} neofs_space_usage_t;
+
+typedef struct {
+  neofs_usage_t used;        // User lengths and reachable physical space.
   uint64_t capacity_bytes;   // UINT64_MAX if unknown.
   uint64_t remaining_bytes;  // UINT64_MAX if unknown.
 } neofs_filesystem_status_t;

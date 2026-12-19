@@ -393,6 +393,17 @@ Status Service::Submit(Job& local, bool* contended) {
   if (gathering_ && !policy_.Wait(queue_).count()) queue_.front()->wake.notify_one();
   local.wake.wait(lock, [&] { return local.done || queue_.front() == &local; });
   if (!local.done) {
+    // A cross-shard rename may temporarily block unrelated file operations.
+    // Reject only before this FIFO leader has attached, grouped or staged
+    // anything. Give the peer worker back so the release can arrive. The
+    // ordinary SDK admission retry is bounded. BUSY replies from executed
+    // operations (including writer conflicts) must never enter that retry.
+    if (!local.revoked && directory_ && local.request.op != Op::Maintain &&
+        directory_->BlockedByGlobalEdit(local.request.op)) {
+      queue_.pop_front();
+      if (!queue_.empty()) queue_.front()->wake.notify_one();
+      return Error(KYTESTORE_UNAVAILABLE);
+    }
     // Wait at most once, releasing the mutex. A read wakes the leader as well, but cannot join the
     // write group. Only the leader enters Directory and nobody receives a reply before Sync succeeds.
     auto budget = policy_.Wait(queue_);

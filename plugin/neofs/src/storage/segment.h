@@ -34,6 +34,7 @@ struct Config {
   bool verify_on_open = false;  // Audit all forward data references before the first publication.
   bool deltas = true;           // Allow smaller redo records for up to half of the cache budget.
   bool pack_on_open = false;    // Opt in to a dense, ordered checkpoint at startup. Requires one segment of live data.
+  uint64_t capacity_bytes = 0;  // Advisory filesystem limit. Never participates in admission.
   uint32_t segments = 8;        // Meta segment limit and maximum idle Data Blob readers.
 };
 struct SegmentId {

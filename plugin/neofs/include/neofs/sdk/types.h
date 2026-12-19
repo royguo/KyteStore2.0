@@ -40,6 +40,7 @@ struct FilesystemInfo {
   uint64_t segment_bytes = 0;  // Maximum bytes per segment including framing.
   uint32_t rpc_merge_filesize_upper_limit =
       kDefaultRpcMergeFileSizeUpperLimit;  // Largest file in bytes eligible for RPC merging, set at mkfs.
+  uint64_t capacity_bytes = 0;             // Advisory logical file byte limit set at mkfs. Zero means unbounded.
   bool operator==(const FilesystemInfo&) const = default;
 };
 
@@ -55,13 +56,41 @@ inline constexpr uint64_t kDefaultBlockSize = 128ull << 20;
 inline constexpr uint16_t kDefaultReplication = 3;
 inline constexpr int64_t kTimeUnavailable = -1;
 
+// Periodic reports from the metadata shards. Each byte field is a gauge.
+// A missing or expired report is never an assertion that a shard is empty.
+struct SpaceUsage {
+  uint64_t capacity_bytes = 0;       // Soft user byte target. Zero means unlimited.
+  uint64_t user_bytes = 0;           // Sum of distinct linked file lengths. Sparse holes count.
+  uint64_t file_count = 0;           // Visible file inodes including empty files.
+  uint64_t directory_count = 0;      // Directories including the filesystem root.
+  uint64_t meta_bytes = 0;           // Reachable Meta Blob lengths including obsolete records.
+  uint64_t data_bytes = 0;           // Published Data Blob lengths in the catalog.
+  uint64_t meta_physical_bytes = 0;  // Estimated replicated and page-rounded Meta Blob allocation.
+  uint64_t data_physical_bytes = 0;  // Estimated replicated and page-rounded Data Blob allocation.
+  uint64_t obsolete_data_bytes = 0;  // Unreferenced records in reachable Data Blobs.
+  uint64_t pending_gc_bytes = 0;     // Retired Data Blobs waiting for a fenced checkpoint.
+  uint64_t oldest_report_ms = 0;     // Age since receipt of the oldest included report, including SDK cache time.
+  uint32_t stale_after_ms = 0;       // Age limit applied by the aggregator.
+  uint16_t total_shards = 0;         // Formatted shard count.
+  uint16_t reported_shards = 0;      // Last known reports including stale ones.
+  uint16_t stale_shards = 0;         // Reports older than the configured freshness window on the last query.
+  bool Complete() const {
+    return total_shards && reported_shards == total_shards && !stale_shards && oldest_report_ms < stale_after_ms;
+  }
+};
+
 struct FilesystemStatus {
-  FilesystemUsage used;                     // Namespace consumption including space awaiting GC.
-  std::optional<uint64_t> capacity_bytes;   // Unknown without a namespace quota or backing pool size.
-  std::optional<uint64_t> remaining_bytes;  // Unknown when the allocator cannot report available space.
+  FilesystemUsage used;                     // User logical bytes and estimated reachable physical bytes.
+  std::optional<uint64_t> capacity_bytes;   // Soft logical limit, absent when unlimited.
+  std::optional<uint64_t> remaining_bytes;  // Logical headroom floored at zero.
 };
 
 struct ContentSummary {
+  // Estimate space for visible names using the default replication policy.
+  // Sparse regions, unlink, metadata and GC affect actual Blob consumption.
+  uint64_t ReplicatedBytes() const {
+    return length > UINT64_MAX / kDefaultReplication ? UINT64_MAX : length * kDefaultReplication;
+  }
   uint64_t file_count = 0;       // Visible file names, counting each hard link.
   uint64_t directory_count = 0;  // Includes the starting directory.
   uint64_t length = 0;           // Logical file bytes across these names, before replication.
@@ -88,6 +117,10 @@ struct FileInfo {
   }
 };
 
+struct PathInfo {
+  std::string path;  // Absolute path in the client's filesystem.
+  FileInfo file;     // Attributes observed for this path.
+};
 using Entry = FileInfo;  // A directory listing returns the same attributes as Stat.
 
 // A compact description of whole logical blocks intersecting a byte interval.

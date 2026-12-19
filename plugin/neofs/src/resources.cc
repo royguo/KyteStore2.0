@@ -174,6 +174,25 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
     auto& c = plan.client;
     c.resources = {cores, total};
     c.extent_cache_capacity_bytes = cache;
+    c.streams = options.streams;
+    auto& streams = c.streams;
+    if (!streams.write_buffer_bytes || streams.write_buffer_bytes > kMaxRangeBytes ||
+        streams.write_buffer_bytes % kMaxFileBytes || streams.read_ahead_bytes > kMaxRangeBytes)
+      return {KYTESTORE_INVALID_ARGUMENT, "invalid read-ahead window or unaligned write buffer"};
+    // Retained windows are charged lazily to the existing work pool.
+    // Even full buffers must leave half of that pool for foreground RPCs.
+    const auto stream_limit = plan.work_bytes / 2;
+    const auto automatic = std::min<uint64_t>(64 * kMiB, stream_limit / 2);
+    auto read = streams.read_budget_bytes.value_or(automatic);
+    auto write = streams.write_budget_bytes.value_or(automatic);
+    if (read > stream_limit || write > stream_limit)
+      return {KYTESTORE_INVALID_ARGUMENT, "stream buffers exceed SDK memory budget"};
+    if (!streams.read_budget_bytes) read = std::min(read, stream_limit - write);
+    if (!streams.write_budget_bytes) write = std::min(write, stream_limit - read);
+    if (read > stream_limit - write)
+      return {KYTESTORE_INVALID_ARGUMENT, "combined stream buffers exceed SDK memory budget"};
+    streams.read_budget_bytes = read;
+    streams.write_budget_bytes = write;
     // A 128 MiB, four-core SDK keeps the 128-range / 256-name defaults.
     // Batch widths depend on buffer space. The depth also scales with CPU.
     const uint32_t width = std::min<uint64_t>(bytes / kMiB, kMaxReadRpcItems);

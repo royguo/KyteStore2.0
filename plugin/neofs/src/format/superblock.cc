@@ -16,7 +16,8 @@ FilesystemInfo Describe(const Config& c, SegmentId id) {
           c.options.shard_count,
           c.segments,
           c.capacity,
-          c.rpc_merge_filesize_upper_limit};
+          c.rpc_merge_filesize_upper_limit,
+          c.capacity_bytes};
 }
 std::string Encode(const FilesystemInfo& info) {
   Encoder e;
@@ -33,6 +34,7 @@ std::string Encode(const FilesystemInfo& info) {
   e.U32(info.segments);
   e.U64(info.segment_bytes);
   e.U32(info.rpc_merge_filesize_upper_limit);
+  e.U64(info.capacity_bytes);
   return std::move(e.bytes);
 }
 Status Decode(std::string_view bytes, SegmentId id, uint16_t ns, FilesystemInfo& out) {
@@ -51,6 +53,7 @@ Status Decode(std::string_view bytes, SegmentId id, uint16_t ns, FilesystemInfo&
   info.segments = d.U32();
   info.segment_bytes = d.U64();
   info.rpc_merge_filesize_upper_limit = d.U32();
+  info.capacity_bytes = d.U64();
   if (!d.Done() || !ValidRpcMergeFileSizeUpperLimit(info.rpc_merge_filesize_upper_limit) || !id.low ||
       info.cluster_id != id.high || info.filesystem_id != id.low || root != kRoot || !ns || info.namespace_id != ns ||
       !info.shard_count || !info.segments || info.segments > kMaxSegments || info.segment_bytes < 32768 ||
@@ -67,6 +70,7 @@ Status Resolve(Config& c, const Overrides& r, const FilesystemInfo& stored) {
   if (c.shard >= stored.shard_count) return {KYTESTORE_INVALID_ARGUMENT, "shard outside the formatted range"};
   c.options.shard_count = stored.shard_count;
   c.capacity = stored.segment_bytes;
+  c.capacity_bytes = stored.capacity_bytes;
   c.segments = stored.segments;
   c.rpc_merge_filesize_upper_limit = stored.rpc_merge_filesize_upper_limit;
   return {};

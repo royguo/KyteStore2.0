@@ -195,6 +195,45 @@ static void InterruptedLinks() {
   }
 }
 
+// A task can publish a directory while another task is opening, writing
+// or committing an unrelated file on the same participant.
+static void RetryDuringRename() {
+  Pair p;
+  auto& owner = *p.owners[1];
+  std::string other = "other";
+  while (Route(kRoot, other, 2) != 1) other += "x";
+  Call(owner, {Op::Create, kRoot, other, 0, "before"});
+  Call(*p.owners[0], {Op::Mkdir, kRoot, p.a});
+  p.fault = Phase::Apply;
+  p.EditName({Op::Rename, kRoot, p.a, kRoot, p.b}, KYTESTORE_OUTCOME_UNKNOWN);
+  CHECK(p.offline);
+  p.Start();
+  auto& participant = *p.owners[1];
+  Reject(participant, {Op::Lookup, kRoot, other});
+  Reject(participant, {Op::List, kRoot, "", 0, {}, 10});
+  Call(participant, {Op::Stats});
+  auto input = EncodeRequest({Op::Append, kRoot, other, 0, "-once"});
+  unsigned attempts = 0;
+  std::string reply;
+  OK(sdk::internal::Dispatch(
+      [](uint64_t& id) {
+        id = 1;
+        return Status{};
+      },
+      [&](uint64_t) {
+        ++attempts;
+        return participant.Handle(input, reply);
+      },
+      [&](auto) {
+        CHECK(attempts == 1 && reply.empty());
+        OK(p.owners[0]->Maintain());
+      }));
+  Reply result;
+  OK(DecodeReply(reply, result));
+  CHECK(attempts == 2);
+  CHECK(Call(participant, {Op::Read, kRoot, other}).data == "before-once");
+  CHECK(Call(participant, {Op::Lookup, kRoot, p.b}).entries.at(0).directory);
+}
 static void CoordinatorAdmission() {
   Pair p;
   Call(*p.owners[0], {Op::Create, kRoot, p.a, 0, "content"});
@@ -264,7 +303,7 @@ static void InterruptedCrossMove() {
                phase == Phase::Prepare ? KYTESTORE_UNAVAILABLE : KYTESTORE_OUTCOME_UNKNOWN);
     CHECK(p.offline);
     p.Start();
-    if (phase != Phase::Release) Call(*p.owners[1], {Op::Lookup, kRoot, p.b}, KYTESTORE_BUSY);
+    if (phase != Phase::Release) Reject(*p.owners[1], {Op::Lookup, kRoot, p.b});
     OK(p.owners[0]->Maintain());
     OK(p.owners[0]->Maintain());
     if (phase == Phase::Prepare) {
@@ -1540,6 +1579,7 @@ int main() {
   TokenHeartbeat();
   WideLookup();
   InterruptedLinks();
+  RetryDuringRename();
   CoordinatorAdmission();
   LinkRaces();
   InterruptedCrossMove();

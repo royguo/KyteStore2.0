@@ -1,4 +1,7 @@
+#include <thread>
+
 #include "sdk/client_impl.h"
+#include "sdk/path/summary.h"
 
 namespace neofs::sdk {
 Status Client::SetTimes(std::string_view path, int64_t mtime, int64_t atime) const {
@@ -113,19 +116,13 @@ Status Client::CloseDir(DirectoryStream& stream) const {
   }
   return s;
 }
-Status Client::Exists(std::string_view path, bool& found) const {
-  FileInfo file;
-  auto s = Stat(path, file);
-  if (!s.ok() && s.code != KYTESTORE_NOT_FOUND) return s;
-  found = s.ok();
-  return {};
-}
-Status Client::HasType(std::string_view path, bool directory, bool& found) const {
+Status Client::Exists(std::string_view path, bool& found) const { return HasType(path, std::nullopt, found); }
+Status Client::HasType(std::string_view path, std::optional<bool> directory, bool& found) const {
   std::string storage;
   if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);
   if (!impl_->paths.Normalize(path, storage)) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (path == "/") {
-    found = directory;
+    found = directory.value_or(true);
     return {};
   }
   internal::Leaf leaf;
@@ -134,7 +131,7 @@ Status Client::HasType(std::string_view path, bool directory, bool& found) const
   Entry row;
   auto s = impl_->At(leaf.parent, [&](Inode parent) { return impl_->ops.ResolveName(parent, leaf.name, row); });
   if (!s.ok() && s.code != KYTESTORE_NOT_FOUND) return s;
-  found = s.ok() && row.directory == directory;
+  found = s.ok() && (!directory || row.directory == *directory);
   return {};
 }
 Status Client::IsFile(std::string_view path, bool& found) const { return HasType(path, false, found); }
@@ -166,19 +163,27 @@ Status Client::MkdirAll(std::string_view path, DirectoryOptions options) const {
   std::string normalized;
   if (!impl_->paths.Normalize(path, normalized) || !options.Valid(impl_->info.shard_count))
     return Error(KYTESTORE_INVALID_ARGUMENT);
+  return impl_->EnsureDirectory(path, options, nullptr);
+}
+Status Client::Impl::EnsureDirectory(std::string_view path, DirectoryOptions options, DirectoryHandle* out) const {
   Inode parent = kRoot;
   while (path.size() > 1) {
     auto name = internal::NextName(path);
     FileInfo item;
-    auto s = impl_->ops.ResolveName(parent, name, item);
+    auto s = ops.ResolveName(parent, name, item);
     if (s.code == KYTESTORE_NOT_FOUND) {
-      s = impl_->ops.Mkdir(parent, name, item, path.empty() ? options : DirectoryOptions{});
+      s = ops.Mkdir(parent, name, item, path.empty() ? options : DirectoryOptions{});
       // The winner may have created a file. Verify its type and use its actual inode.
-      if (s.code == KYTESTORE_ALREADY_EXISTS) s = impl_->ops.ResolveName(parent, name, item);
+      if (s.code == KYTESTORE_ALREADY_EXISTS) s = ops.ResolveName(parent, name, item);
     }
     if (!s.ok()) return s;
-    if (!item.directory) return Error(KYTESTORE_ALREADY_EXISTS);
+    if (!item.directory) return Error(out ? KYTESTORE_INVALID_ARGUMENT : KYTESTORE_ALREADY_EXISTS);
     parent = item.inode;
+  }
+  if (out) {
+    out->cluster_ = info.cluster_id;
+    out->filesystem_ = info.filesystem_id;
+    out->directory_ = parent;
   }
   return {};
 }
@@ -337,10 +342,12 @@ Status Client::ListFiles(std::string_view path, bool recursive, const Visitor& v
   return Walk(path, recursive, true, visit, nullptr);
 }
 Status Client::GetContentSummary(std::string_view path, ContentSummary& out) const {
-  ContentSummary result;
-  auto s = Walk(path, true, false, {}, &result);
-  if (s.ok()) out = result;
-  return s;
+  std::string absolute;
+  auto s = ResolvePath(path, absolute);
+  if (!s.ok()) return s;
+  return internal::ReadSummary(
+      out, [&](ContentSummary& counts) { return Walk(absolute, true, false, {}, &counts); },
+      [](auto delay) { std::this_thread::sleep_for(delay); });
 }
 
 void StatusIterator::Push(Inode id) {

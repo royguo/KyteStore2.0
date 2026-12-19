@@ -968,6 +968,13 @@ int main(int argc, char** argv) {
   neofs::sdk::Client a;
   options.async_read_depth = 256;
   OK(a.Open(options));
+  if (mode == "offline" && home) {
+    neofs::sdk::SpaceUsage space;
+    OK(a.GetSpaceUsage(space, 0));
+    CHECK(!space.Complete() && space.stale_shards == 1);
+    neofs::sdk::FilesystemStatus status;
+    CHECK(a.GetStatus(status).code == KYTESTORE_UNAVAILABLE && a.GetClientStats().space_incomplete == 2);
+  }
   auto settings = a.GetClientStats().settings;
   CHECK(settings.resources.cpu_cores && settings.resources.cpu_cores <= 4 &&
         settings.resources.memory_bytes == (128ull << 20));

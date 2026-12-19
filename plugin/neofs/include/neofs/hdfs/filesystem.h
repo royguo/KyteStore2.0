@@ -47,10 +47,12 @@ class FileSystem {
   Status GetStatus(FsStatus& status) const;
   // Logical bytes summed by name, including each hard link. Directories require a walk.
   Status GetUsed(std::string_view path, uint64_t& bytes) const;
-  Status GetUsed(uint64_t& bytes) const { return GetUsed("/", bytes); }
+  // Same sampled logical usage as GetStatus, counting each linked inode once.
+  Status GetUsed(uint64_t& bytes) const;
 
   // Attributes and directory operations. Pass -1 for an unchanged time.
   // Setting atime is unsupported and fails before changing mtime.
+  Status GetFileStatuses(std::span<const std::string> paths, std::vector<FileStatus>& out) const;
   Status GetFileStatus(std::string_view path, FileStatus& status) const;
   Status Exists(std::string_view path, bool& found) const;
   Status IsFile(std::string_view path, bool& found) const;
@@ -107,6 +109,8 @@ class FileSystem {
   // Create and Append hold an exclusive writer lease until close or expiry.
   // Incompatible writers return BUSY. Readers remain valid.
   Status Open(std::string_view path, InputStream& stream) const;
+  // Initial sequential hint only. Positioned and large reads retain the native RPC limit.
+  Status OpenWithHint(std::string_view path, uint32_t initial_bytes, InputStream& stream) const;
   Status Open(std::string_view path, uint32_t buffer_bytes, InputStream& stream) const;
   Status Create(std::string_view path, OutputStream& stream) const;
   Status Create(std::string_view path, bool overwrite, OutputStream& stream) const;

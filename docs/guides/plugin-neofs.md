@@ -94,7 +94,42 @@ neofs::sdk::Status WritePart(neofs::sdk::Client& client, std::string_view data) 
 }
 ```
 
-On success, `GetFileStatus` returns a path like `neofs://<cluster>-<namespace>-<filesystem>/job-42/part-00000`. `GetHomeDirectory` returns that filesystem's root. `GetVisibleLength` reports the open file's length even after rename. `GetUsed("/job-42", bytes)` sums file lengths by name. Use `GetStatus` to inspect physical usage including replicas. See the [HDFS path and stream contracts](../../plugin/neofs/README.md#paths-and-logical-usage) for URI escaping, C result buffers and retries.
+On success, `GetFileStatus` returns a path like `neofs://<cluster>-<namespace>-<filesystem>/job-42/part-00000`. `GetHomeDirectory` returns that filesystem's root. `GetVisibleLength` reports the open file's length even after rename. `GetUsed("/job-42", bytes)` sums file lengths by name. Use `GetStatus` for the filesystem soft limit and estimated logical usage. See [Check filesystem space](#check-filesystem-space) for replicated storage estimates. See the [HDFS path and stream contracts](../../plugin/neofs/README.md#paths-and-logical-usage) for URI escaping, C result buffers and retries.
+
+## Check filesystem space
+
+For a 1 TiB soft capacity, add `--capacity-bytes=1099511627776` to the initial `mkfs` command. Omit it for unlimited space. The target is fixed at creation. Above the target `GetStatus` reports zero remaining bytes and writes continue while storage is available.
+
+| Question | Interface | Interpretation |
+| --- | --- | --- |
+| How much of the target has been used? | C++ `GetStatus`, Java `getStatus()` | Estimated file lengths including holes. Hard links count once. |
+| Is the report complete? | C++ `GetSpaceUsage`, C `neofs_get_space_usage`, Java `getSpaceUsage()` | Check shard coverage, stale reports and age. A partial response retains last known values. |
+| What accounts for physical storage? | The same space report | Meta and Data Blob estimates include page rounding and copies. Retired Data Blobs waiting for GC appear separately. |
+| What does the Blob catalog show? | `StatFS` | Explicit namespace scan including retained Blobs. Run on demand. |
+
+Each NM sends its shard totals to the current owner of shard zero every 60 seconds. A new owner collects fresh reports after takeover. `GetStatus` can temporarily return `UNAVAILABLE` until all shards report. Applications can cache complete results for 30 seconds. For a fresh query pass `0` as the cache age. Recent writes can still be waiting for publication or the next report.
+
+```mermaid
+sequenceDiagram
+    participant NM as Shard owners
+    participant Z as Owner of shard 0
+    participant SDK as NeoFS SDK
+    participant P as Prometheus
+    NM->>Z: Report absolute totals, lease fence and sequence
+    Z-->>NM: Acknowledge batch
+    SDK->>Z: GetSpaceUsage on cache miss
+    alt Every shard has a fresh report
+        Z-->>SDK: Complete totals
+    else Collecting reports after takeover or a missed update
+        Z-->>SDK: Known totals, coverage and age
+    end
+    P->>Z: GET /metrics
+    Z-->>P: Global totals and local NM counters
+    P->>NM: GET /metrics
+    NM-->>P: Local NM counters and shard IDs
+```
+
+Use [Plugins → NeoFS](cluster-admin.md#monitor-neofs) to check the owner, coverage, capacity and GC together. See the [report definitions](../../plugin/neofs/README.md#filesystem-space-reports) for timing, sampling and trace fields.
 
 ## Remove a job directory
 
@@ -139,6 +174,8 @@ The JAR registers `io.kytestore.neofs.NeoFileSystem` as a Hadoop service provide
 
 [Java configuration, supported operations, recovery and compatibility limits](../../plugin/neofs/bindings/java/README.md)
 
+Run [optional ecosystem tests](../../plugin/neofs/tests/ecosystem/README.md) with `./plugin/neofs/test-ecosystem.sh` on a development host. For example, `--suite parquet,orc` verifies just the two file formats. Check `results.json` for per-suite results and API limitations, including Flink FileSink recoverable writes.
+
 ## Read a training dataset
 
 Use [IngestFiles](../../plugin/neofs/README.md#ingesting-files) for bulk loading and [positioned reads](../../plugin/neofs/README.md#asynchronous-data-reads) for random samples. Reuse an open directory or file handle for repeated accesses to deep paths. Budget CPU and memory per SDK with `Options::resources`.
@@ -179,7 +216,7 @@ The default mapping budget is one eighth of the effective SDK memory limit. To c
 
 ## Publish writes and recover a tail
 
-Use a matching SDK and NM. This version uses superblock format 8 and segment format 20. Use a fresh namespace for a new filesystem. Keep older filesystems on their matching binaries. Reformatting an existing namespace is unsafe.
+Use a matching SDK and NM. New filesystems use superblock format 9 and segment format 21. Keep existing format 8/20 filesystems on their matching binaries. There is no in-place upgrade. Use a fresh namespace for a new filesystem. Never reformat to change the capacity.
 
 An automatically renewed exclusive handle can defer publication for `PWrite` and [`PWriteAsync`](../../plugin/neofs/README.md#queued-positioned-writes) covering whole 4 KiB blocks at an aligned offset. The asynchronous call copies its input on submission. Check each future for the append result before issuing dependent reads. After setup, the foreground call returns once the Blob SDK acknowledges the append. The caller can reuse its buffer. Another SDK may still see the previous mapping. Wait for a successful `FSync`, `FDataSync` or `CloseFile` before handing the file to another job. A reader with cached extents may also need its next token refresh.
 

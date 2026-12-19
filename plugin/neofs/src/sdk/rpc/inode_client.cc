@@ -2,6 +2,8 @@
 
 #include <array>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -26,6 +28,7 @@
 #include "sdk/io/stream.h"
 #include "sdk/lease/client_tokens.h"
 #include "sdk/rpc/dispatch.h"
+#include "sdk/rpc/space_query.h"
 
 namespace neofs::sdk::internal {
 class InodeClient::Impl : public ReadTransport {
@@ -42,11 +45,17 @@ class InodeClient::Impl : public ReadTransport {
   mutable std::atomic<uint64_t> peer_rpcs{0};     // All foreground transport attempts.
   mutable std::atomic<uint64_t> asynchronous{0};  // Accepted native asynchronous read and lookup RPCs.
   Options options;                                // Copied once before registration.
-  FilesystemInfo filesystem;                      // Verified before opening the peer transport.
-  std::unique_ptr<kytestore::Sdk> blob;           // Outlives the peer transport.
-  kytestore::PeerConnection peer;                 // Read-only membership excludes SDKs from the writer index.
-  ShardRoutes routes{peer};                       // Same placement policy as the NM, including temporary owners.
-  mutable DataReader data;                        // Releases cached readers before the Blob SDK.
+  std::atomic<uint64_t> space_queries{0}, space_hits{0}, space_failures{0},
+      space_incomplete{0};                          // Diagnostic counters.
+  std::mutex space_mutex;                           // Collapse simultaneous refreshes without locking file operations.
+  SpaceUsage cached_space;                          // Only complete reports are eligible for reuse.
+  uint64_t space_owner = 0;                         // Invalidate immediately when the local CO snapshot changes.
+  std::chrono::steady_clock::time_point sampled{};  // Local monotonic receipt time.
+  FilesystemInfo filesystem;                        // Verified before opening the peer transport.
+  std::unique_ptr<kytestore::Sdk> blob;             // Outlives the peer transport.
+  kytestore::PeerConnection peer;                   // Read-only membership excludes SDKs from the writer index.
+  ShardRoutes routes{peer};                         // Same placement policy as the NM, including temporary owners.
+  mutable DataReader data;                          // Releases cached readers before the Blob SDK.
 
   std::unique_ptr<DataWriter> writer;    // Drained before peer and Blob shutdown.
   mutable internal::Dispatcher batches;  // Drains before peer teardown.
@@ -690,6 +699,57 @@ Status InodeClient::GetFilesystemInfo(FilesystemInfo& out) const {
   out = impl_->filesystem;
   return {};
 }
+Status InodeClient::GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  using namespace std::chrono;
+  std::lock_guard lock(impl_->space_mutex);
+  kytestore::TopologyMember member{};
+  const auto start = steady_clock::now();
+  if (max_age_ms && impl_->space_owner && impl_->routes.Member(0, member).ok() && member.sdk_id == impl_->space_owner) {
+    auto elapsed = duration_cast<milliseconds>(start - impl_->sampled).count();
+    auto copy = impl_->cached_space;
+    copy.oldest_report_ms = space::Add(copy.oldest_report_ms, elapsed);
+    if (elapsed < max_age_ms && copy.Complete()) {
+      ++impl_->space_hits;
+      out = copy;
+      return {};
+    }
+  }
+  auto ticket = impl_->admission.Try(Impl::kCallBytes);
+  if (!ticket) return impl_->Reject();
+  const auto sequence = ++impl_->space_queries;
+  uint64_t target = 0;
+  SpaceUsage value;
+  auto s = QuerySpace(
+      impl_->filesystem, sequence, [&](auto& current) { return impl_->routes.Member(0, current); },
+      [&](uint64_t owner, const auto& request, std::string& reply) {
+        ++impl_->peer_rpcs;
+        return impl_->peer.Call(owner, request, reply);
+      },
+      [](auto delay) { std::this_thread::sleep_for(delay); }, target, value);
+  static const auto period = [] {
+    auto* value = std::getenv("NEOFS_SPACE_TRACE_EVERY");
+    return value ? std::strtoul(value, nullptr, 10) : 0ul;
+  }();
+  if (period && (sequence - 1) % period == 0)
+    std::fprintf(stderr,
+                 "NeoFS sdk_space namespace=%u peer=%lu nm=%lu sequence=%lu elapsed_us=%ld status=%d "
+                 "reported=%u total=%u stale=%u oldest_ms=%lu\n",
+                 impl_->filesystem.namespace_id, PeerId(), target, sequence,
+                 static_cast<long>(duration_cast<microseconds>(steady_clock::now() - start).count()), s.code,
+                 value.reported_shards, value.total_shards, value.stale_shards, value.oldest_report_ms);
+  if (!s.ok()) {
+    impl_->space_owner = 0;
+    ++impl_->space_failures;
+    return s;
+  }
+  if (!value.Complete()) ++impl_->space_incomplete;
+  impl_->cached_space = value;
+  impl_->space_owner = target;
+  impl_->sampled = start;
+  out = value;
+  return {};
+}
 Status InodeClient::StatFS(FilesystemUsage& out) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   auto ticket = impl_->admission.Try(Impl::kCallBytes);
@@ -1071,8 +1131,8 @@ Status InodeClient::ReadRanges(OpenToken handle, std::span<const ReadRange> rang
   const auto shard = static_cast<uint16_t>(handle.inode);
   Plan plan;
   for (size_t i = 0; i < reads.parts.size(); ++i) plan.Add(shard, i);
-  const auto groups =
-      plan.Split(impl_->RpcItems(Op::ReadRanges), kRangeReplyBytes, [&](size_t i) { return reads.parts[i].length; });
+  const auto groups = plan.Split(reads.BatchLimit(impl_->RpcItems(Op::ReadRanges)), kRangeReplyBytes,
+                                 [&](size_t i) { return reads.parts[i].length; });
   const auto token = EncodeHandle(handle);
   auto build = [&](const Plan::Part& group) {
     Request request{Op::ReadRanges};
@@ -1179,6 +1239,8 @@ Status InodeClient::GetStats(uint16_t shard, Stats& out) const {
   out = next;
   return {};
 }
+uint64_t InodeClient::PeerId() const { return impl_ ? impl_->peer.Info().sdk_id : 0; }
+components::Admission& InodeClient::WorkBudget() { return impl_->admission; }
 ClientStats InodeClient::GetClientStats() const {
   if (!impl_) return {};
   const auto& r = impl_->resources;
@@ -1195,6 +1257,10 @@ ClientStats InodeClient::GetClientStats() const {
   impl_->writer->Statistics(stats);
   impl_->data.Statistics(stats);
   impl_->tokens->Statistics(stats);
+  stats.space_queries = impl_->space_queries.load();
+  stats.space_cache_hits = impl_->space_hits.load();
+  stats.space_failures = impl_->space_failures.load();
+  stats.space_incomplete = impl_->space_incomplete.load();
   return stats;
 }
 }  // namespace neofs::sdk::internal

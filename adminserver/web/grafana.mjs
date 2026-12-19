@@ -8,6 +8,7 @@ const boards = {
   disks: ["ChunkServer I/O", storage],
   health: ["Disk health", storage],
   control: ["MetaServer / Coordinator", ["service", "endpoint"]],
+  neofs: ["NeoFS", ["fs_host", "fs_cluster", "fs_namespace", "filesystem", "nm"]],
   kitecache: ["KiteCache", ["cache_host", "namespace", "shard", "sdk"]],
 };
 const ranges = ["15m", "1h", "6h", "24h", "7d"];

@@ -50,39 +50,38 @@ Status Client::OpenFile(std::string_view path, FileHandle& out, OpenOptions opti
 Status Client::OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options) const {
   return OpenAt(parent, name, out, options, OpenMode::Standard);
 }
-// Capture cwd once. Keep parent creation off the fast path. Retry only a
-// definitive missing parent, never an uncertain result of a mutation.
-template <typename Create>
-static Status WithParents(const Client& client, std::string_view path, bool recursive, Create create) {
-  std::string absolute;
-  auto s = client.ResolvePath(path, absolute);
-  if (!s.ok()) return s;
+// Walk the parent once. Keep the resolved identity only for this call, even
+// if another SDK concurrently recreates the path. Never replay a file edit.
+static Status WithParents(const auto& impl, std::string_view path, bool recursive, auto create) {
+  if (!impl.info.filesystem_id) return Error(KYTESTORE_CLOSED);
   internal::Leaf leaf;
-  if (!leaf.Split(absolute)) return Error(KYTESTORE_INVALID_ARGUMENT);
-  s = create(absolute);
-  if (!recursive || s.code != KYTESTORE_NOT_FOUND || leaf.parent == "/") return s;
-  s = client.MkdirAll(leaf.parent);
-  return s.ok() ? create(absolute) : s;
+  std::string storage;
+  if (!impl.paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (!recursive || leaf.parent == "/") return create(leaf.parent, leaf.name);
+  DirectoryHandle parent;
+  auto s = impl.EnsureDirectory(leaf.parent, {}, &parent);
+  return s.ok() ? create(parent, leaf.name) : s;
 }
 Status Client::CreateStream(std::string_view path, FileHandle& out, bool overwrite, bool create_parents) const {
-  return WithParents(*this, path, create_parents, [&](std::string_view name) {
-    if (overwrite) return CreateOrReplace(name, out, WriterMode::kExclusive);
-    return OpenFile(
-        name, out,
-        {.access = FileAccess::kWriteOnly, .create = true, .exclusive = true, .writer_mode = WriterMode::kExclusive});
+  return WithParents(*impl_, path, create_parents, [&](DirectoryRef parent, std::string_view name) {
+    return OpenAt(parent, name, out,
+                  {.access = FileAccess::kWriteOnly,
+                   .create = true,
+                   .exclusive = !overwrite,
+                   .writer_mode = WriterMode::kExclusive},
+                  overwrite ? OpenMode::Replace : OpenMode::Standard);
   });
 }
 Status Client::CreateEmptyFile(std::string_view path, bool& created) const {
-  Entry entry;
-  auto s = WithParents(*this, path, true, [&](std::string_view name) {
-    auto status = CreateFile(name, entry);
-    if (status.ok() || status.code == KYTESTORE_ALREADY_EXISTS) {
-      created = status.ok();
+  return WithParents(*impl_, path, true, [&](DirectoryRef parent, std::string_view name) {
+    Entry entry;
+    auto s = CreateFile(parent, name, entry);
+    if (s.ok() || s.code == KYTESTORE_ALREADY_EXISTS) {
+      created = s.ok();
       return Status{};
     }
-    return status;
+    return s;
   });
-  return s;
 }
 Status Client::CreateOrReplace(std::string_view path, FileHandle& out, WriterMode mode) const {
   internal::Leaf leaf;

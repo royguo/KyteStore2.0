@@ -1,4 +1,5 @@
 #include "sdk/client_impl.h"
+#include "space/protocol.h"
 
 namespace neofs::sdk {
 bool FileInfo::IsStriped() const { return directory && neofs::IsStriped(inode); }
@@ -67,12 +68,22 @@ Status Client::MakeQualified(std::string_view path, std::string& out) const {
 }
 Status Client::GetFilesystemInfo(FilesystemInfo& out) const { return impl_->ops.GetFilesystemInfo(out); }
 Status Client::StatFS(FilesystemUsage& out) const { return impl_->ops.StatFS(out); }
+Status Client::GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const {
+  return impl_->ops.GetSpaceUsage(out, max_age_ms);
+}
 Status Client::GetStatus(FilesystemStatus& out) const {
+  SpaceUsage usage;
+  auto s = GetSpaceUsage(usage);
+  if (!s.ok()) return s;
+  if (!usage.Complete()) return {KYTESTORE_UNAVAILABLE, "NeoFS space reports are missing or stale"};
   FilesystemStatus status;
-  // The segment limit bounds metadata only. Data Blobs can keep growing.
-  auto s = StatFS(status.used);
-  if (s.ok()) out = status;
-  return s;
+  status.used = {usage.user_bytes, space::Add(usage.meta_physical_bytes, usage.data_physical_bytes)};
+  if (usage.capacity_bytes) {
+    status.capacity_bytes = usage.capacity_bytes;
+    status.remaining_bytes = usage.capacity_bytes - std::min(usage.capacity_bytes, usage.user_bytes);
+  }
+  out = status;
+  return {};
 }
 Status Client::GetStats(uint16_t shard, Stats& out) const { return impl_->ops.GetStats(shard, out); }
 ClientStats Client::GetClientStats() const {

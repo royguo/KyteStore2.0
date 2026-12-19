@@ -12,7 +12,7 @@ class Api {
  private:
   Response Dispatch(const Request&, const std::string& path, Query&);
   Response Process(const std::string& process, Query&);
-  Response KiteCache();
+  Response PluginMetrics(Plugin plugin);
   Response Grafana(const Request&);
   Console& console_;
   std::atomic<int> active_{0};

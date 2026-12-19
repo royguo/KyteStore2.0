@@ -129,7 +129,7 @@ class Workload {
   void Paths(const std::string& prefix);
   void FilesByName(DirectoryHandle dir);
   void FilesByHandle(DirectoryHandle dir);
-  void Batches(DirectoryHandle dir);
+  void Batches(DirectoryHandle dir, const std::string& path);
   void Lists(DirectoryHandle dir);
   void Moves(DirectoryHandle dir);
   uint64_t Attempts() const {

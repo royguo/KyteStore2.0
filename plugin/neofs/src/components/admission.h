@@ -36,6 +36,18 @@ class Admission {
     uint64_t weight_;   // Amount reserved by this ticket.
   };
   Admission(uint32_t slots, uint64_t budget) : slots_(slots), remaining_(budget) {}
+  // Retained stream windows share the work budget with in-flight RPCs.
+  // They borrow bytes only and must never consume a dispatch slot.
+  bool ReserveBytes(uint64_t weight) {
+    std::lock_guard lock(mutex_);
+    if (weight > remaining_) return false;
+    remaining_ -= weight;
+    return true;
+  }
+  void ReturnBytes(uint64_t weight) {
+    std::lock_guard lock(mutex_);
+    remaining_ += weight;
+  }
   [[nodiscard]] Ticket Try(uint64_t weight) {
     std::lock_guard lock(mutex_);
     if (!slots_ || weight > remaining_) return {nullptr, 0};

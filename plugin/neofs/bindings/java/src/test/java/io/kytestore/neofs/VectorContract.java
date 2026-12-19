@@ -55,6 +55,14 @@ final class VectorContract implements VectorReads.Source {
             assert batches.get() - previous == 2;
         }
         assert bytes.get() == 512 * 32 + VectorReads.BYTES * 2;
+        for (long stride : new long[]{4096, 65536}) {
+            var sparse = new ArrayList<FileRange>();
+            for (int i = 0; i < 256; ++i) sparse.add(FileRange.createFileRange(i * stride, 4096));
+            int previous = batches.get();
+            VectorReads.submit(pool, this, sparse, ByteBuffer::allocate, b -> { throw new AssertionError(); });
+            for (var r : sparse) assert r.getData().get(5, TimeUnit.SECONDS).remaining() == 4096;
+            assert batches.get() - previous == 1; // Native SDK selects RPC widths for dense and sparse ranges.
+        }
         FileRange range = FileRange.createFileRange(0, 8);
         Contract.expect(IllegalArgumentException.class, () -> VectorReads.submit(pool, this,
                 List.of(range, FileRange.createFileRange(2, 6)), ByteBuffer::allocate, b -> {}));

@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "bridge.h"
 
 namespace neofs::jni {
@@ -46,10 +48,11 @@ static jclass BytesClass(JNIEnv* env) {
 
 using namespace neofs::jni;
 extern "C" {
-JNIEXPORT jlong JNICALL NEOFS_JNI(open)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
+JNIEXPORT jlong JNICALL NEOFS_JNI(openWithHint)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path, jint hint) {
   return Invoke(env, cls, [&] {
     neofs_hdfs_input_stream_t* in = nullptr;
-    Check(neofs_hdfs_open(Client(ptr), Text(env, path).c_str(), &in));
+    Require(hint > 0);
+    Check(neofs_hdfs_open_with_hint(Client(ptr), Text(env, path).c_str(), hint, &in));
     return reinterpret_cast<jlong>(in);
   });
 }
@@ -69,17 +72,26 @@ JNIEXPORT jlong JNICALL NEOFS_JNI(append)(JNIEnv* env, jclass cls, jlong ptr, jb
     return reinterpret_cast<jlong>(out);
   });
 }
-JNIEXPORT void JNICALL NEOFS_JNI(write)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray bytes, jint start, jint length) {
+JNIEXPORT void JNICALL NEOFS_JNI(writeBuffered)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray bytes, jint start,
+                                                jint length) {
   Invoke(env, cls, [&] {
     Require(bytes && start >= 0 && length > 0 && start <= env->GetArrayLength(bytes) - length);
-    auto data = std::make_unique_for_overwrite<jbyte[]>(length);
-    env->GetByteArrayRegion(bytes, start, length, data.get());
-    CheckJava(env);
-    size_t confirmed;
-    const auto status = neofs_hdfs_write_progress(Output(ptr), {data.get(), static_cast<size_t>(length)}, &confirmed);
-    if (status != KYTESTORE_OK) {
-      throw Failure{status, neofs_last_cause(),
-                    std::string(neofs_last_error()) + " confirmed bytes " + std::to_string(confirmed)};
+    // Keep the Java array unpinned while the SDK may block on IO. Only
+    // allocate a bounded transfer buffer for calls larger than one block.
+    constexpr jint window = 1 << 20;
+    jbyte local[4096];
+    std::unique_ptr<jbyte[]> storage;
+    if (length > static_cast<jint>(sizeof(local))) {
+      storage = std::make_unique_for_overwrite<jbyte[]>(std::min(length, window));
+    }
+    auto* data = storage ? storage.get() : local;
+    while (length > 0) {
+      auto n = std::min(length, window);
+      env->GetByteArrayRegion(bytes, start, n, data);
+      CheckJava(env);
+      Check(neofs_hdfs_write_buffered(Output(ptr), {data, static_cast<size_t>(n)}));
+      start += n;
+      length -= n;
     }
   });
 }

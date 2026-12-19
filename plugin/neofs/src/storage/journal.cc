@@ -73,6 +73,11 @@ Status Journal::DecodeFrame(StripeReader& reader, std::string_view body, uint64_
   auto next = d.U64();
   if (next < next_ || next > kSequenceLimit) return Corrupt();
   next_ = next;
+  // Absolute totals cover this frame. Replay and takeover restore the
+  // counters together with the corresponding metadata, with no inode scan.
+  inodes.files = d.U64();
+  inodes.bytes = d.U64();
+  inodes.bytes |= static_cast<__uint128_t>(d.U64()) << 64;
   while (d.Left()) {
     auto item = static_cast<Item>(d.U8());
     PageKey key;
@@ -394,7 +399,7 @@ void Journal::Materialize() {
 }
 Status Journal::Commit(uint32_t mutations, WriteGroup* data) {
   if (dirty_.empty()) return data ? data->Wait() : Status{};
-  Stripe stripe(config_, next_, *segment_);
+  Stripe stripe(config_, next_, *segment_, inodes);
   // Compute the redo size before assigning payload offsets. The full unmodified pending strings
   // must still be available if the group needs to rotate instead of appending to the current head.
   std::map<PageKey, DeltaPlan> patches;  // Borrow only the changed records through extent assignment.

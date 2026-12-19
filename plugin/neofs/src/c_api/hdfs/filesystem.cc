@@ -170,6 +170,27 @@ neofs_status_t neofs_hdfs_get_content_summary(neofs_client_t* c, const char* pat
     return s;
   });
 }
+neofs_status_t neofs_hdfs_get_file_statuses(neofs_client_t* c, const char* const* paths, size_t count,
+                                            neofs_hdfs_visitor_t visit, void* context) {
+  return Call([&]() -> Status {
+    Require(c && (paths || !count));
+    auto yield = Visitor(visit, context);
+    std::vector<std::string> names;
+    names.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      Require(paths[i]);
+      names.emplace_back(paths[i]);
+    }
+    std::vector<hdfs::FileStatus> rows;
+    auto s = Records(*c->sdk).GetFileStatuses(names, rows);
+    if (!s.ok()) return s;
+    for (const auto& row : rows) {
+      s = yield(row);
+      if (!s.ok()) return s;
+    }
+    return {};
+  });
+}
 neofs_status_t neofs_hdfs_list_status(neofs_client_t* c, const char* path, neofs_hdfs_visitor_t visit, void* context) {
   return Call([&]() -> Status {
     Require(c && path);

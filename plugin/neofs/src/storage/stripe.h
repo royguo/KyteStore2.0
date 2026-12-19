@@ -1,7 +1,7 @@
 #pragma once
 
 #include "codec.h"
-#include "index/page.h"
+#include "index/inode_usage.h"
 #include "kytestore/c/blob.h"
 #include "storage/segment.h"
 
@@ -35,7 +35,8 @@ struct Location {
 };
 inline constexpr size_t kStripeBytes = 1u << 20;
 inline constexpr size_t kHeader = 16;
-inline constexpr size_t kFixed = kHeader + 1 + 6 + 8;
+// Frame kind, three placement IDs, allocator cursor, linked file count and 128-bit length sum.
+inline constexpr size_t kFixed = kHeader + 1 + 6 + 8 + 8 + 16;
 enum class Frame : uint8_t { Part = 1, Last, Commit };
 enum class Item : uint8_t { Page = 1, Reference, Delta, Payload };
 
@@ -50,7 +51,7 @@ bool HasDirectories(const Page& page);
 // which is publishable only after Last and a successful Sync.
 class Stripe {
  public:
-  Stripe(const Config& config, uint64_t next, const Segment& segment);
+  Stripe(const Config& config, uint64_t next, const Segment& segment, InodeUsage totals = {});
   size_t Size() const { return frame_.bytes.size(); }
   // Reserve the known commit size once. Flush only fills the leading header.
   void Reserve(size_t bytes) { frame_.bytes.reserve(bytes); }

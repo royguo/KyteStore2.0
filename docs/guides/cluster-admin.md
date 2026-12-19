@@ -52,7 +52,7 @@ With monitoring enabled, one background query runs every 15 seconds for all open
 
 Open **Metrics** at `/?page=metrics`. Choose a dashboard and a time range from 15 minutes to seven days. The default is one hour. AdminServer loads one dashboard at a time. The console's regular directory refresh leaves the embedded dashboard in place.
 
-- Filter in Grafana by node and disk, service and RPC endpoint, or KiteCache endpoint, Namespace, Shard and SDK. Switching dashboards carries matching filters and the selected range. Use **Clear filters** to remove a selection passed by the console.
+- Filter in Grafana by node and disk, service and RPC endpoint, KiteCache application or NeoFS cluster, Namespace, filesystem, endpoint and NM. Switching dashboards carries matching filters and the selected range. Use **Clear filters** to remove a selection passed by the console.
 - **Metrics** on a process pins its disk or service endpoint. A CS can switch between I/O and disk health. Select **Open Grafana** for the full dashboard in a separate tab. Ranked disk panels link back to the corresponding log tail.
 - During a Grafana restart, the console retries automatically. **OpenMetrics** on the process remains available. A console-only deployment also shows the raw process snapshot in its **Metrics** tab. The console's own `/metrics` path exports inventory samples to Prometheus.
 
@@ -64,6 +64,7 @@ The monitoring package runs Prometheus and Grafana on loopback. The console prox
 | ChunkServer I/O and capacity | Disk counts by utilization and usable capacity, used and free space by node, logical Chunk allocation and headroom to each disk's write stop. For slow I/O, compare per-disk throughput, request P50/P99, sampled stage means, queue depth and oldest queue entries. |
 | Data health and repair | Unconfirmed leases, missing live samples, lease loss and administrative offline policy, disks returning I/O errors, individual RPC status codes, wire CRC errors, scrub findings, damaged Chunk states, repair bandwidth and pending repair or reclaim work. |
 | MetaServer and Coordinator | Ready endpoints, busiest worker and metadata pools, RPC worker occupancy, accept backlog, requests and failures by operation, MS mean handling latency, Metadata pool utilization, waiters and timeouts, and MS physical work depth and outcomes. |
+| NeoFS | Soft capacity, storage estimates, shard reporting, RPC latency, GC and optional SDK counters |
 | KiteCache | Follower refreshes, reads sent to writers, grant changes, application request rates, P99 latency, Get outcomes, per-operation error percentages, eviction and cleanup. Filter by application endpoint, Namespace, Shard or SDK. |
 
 Select **Metrics** on a node to compare its disks. In this example both disks fall in the lowest utilization band. The cards show the measured disk count, used and free space, and the smallest margin to the configured write stop.
@@ -113,6 +114,28 @@ sequenceDiagram
 ```
 
 The SQL Coordinator catalog requires schema version 7. Disk membership uses protocol KRS9. Before starting Coordinator on a version 6 catalog, run `schema apply` to install the plugin topology table. See the [Coordinator upgrade instructions](../design/coordinator.md). Deploy matching Coordinator, MS, CS, SDK and operator tools. For local diagnostics independent of AdminServer, see the [process dashboard guide](process-dashboard.md).
+
+## Monitor NeoFS
+
+Open **Plugins → NeoFS** at `/plugins/neofs`. The live page reads local Prometheus. **Metrics → NeoFS** opens the historical Grafana dashboard. Select a filesystem by cluster ID, Namespace and filesystem ID. Select an NM for its own RPC and GC trends. Filesystem totals always follow the owner of shard zero.
+
+1. Enable the AdminServer monitoring package. Set `--metrics-ip=10.0.0.8 --metrics-port=9109` on the first NM and choose the corresponding private address on each other NM. The default port is zero, which disables the listener. Allow Prometheus to reach `GET /metrics` only on the management network.
+2. Register every NM, including standby owners, with the same `--state` directory used by `serve`. Run this from the AdminServer installation.
+
+   ```sh
+   ./bin/kytestore-admin plugin-targets --plugin neofs 10.0.0.8:9109 10.0.0.9:9109
+   ```
+
+3. Allow two 15-second intervals for discovery and scraping. The command replaces the full NeoFS list independently of KiteCache. Use `--plugin neofs --clear` to remove only NeoFS targets.
+4. For SDK graphs, include each application endpoint in the same list. Serve `Client::GetMetricsText`, `neofs_get_metrics_text` or `NeoFileSystem.getMetricsText()` at `/metrics` with `Content-Type: application/openmetrics-text; version=1.0.0; charset=utf-8`. The SDK starts no HTTP listener. The graphs show direct Blob throughput, extent cache hits, peer traffic and errors.
+
+| Observation | What to check |
+| --- | --- |
+| Missing or ambiguous totals | Verify scrape health and current ownership of shard zero. Check `space_route`, `space_report` and lease logs after an NM restart. |
+| Stale or partial reports | Compare the local sample age, report failures and shard coverage. After three missed reporting periods, last known values are marked stale. Recheck after takeover. |
+| User bytes above capacity | The [soft target](plugin-neofs.md#check-filesystem-space) allows writes. Review file lengths and separately inspect available CS space. |
+| Physical usage stays high after deletion | Check obsolete bytes, pending GC, writing Blobs and open handles. Compare with an explicit `StatFS` audit if the difference persists. |
+| Low NM throughput while a job is busy | Check the SDK graphs. Cached extent reads and direct writes reach CS without carrying the data through NM. |
 
 ## Monitor KiteCache applications
 

@@ -11,6 +11,8 @@ class OutputStream final : public Stream {
   // can mean OUTCOME_UNKNOWN. Do not replay a write without reconciliation.
   Status Write(std::string_view data);
   Status Write(std::string_view data, size_t& confirmed);
+  // Accept into the SDK buffer. Check Flush, HFlush, HSync or Close for publication errors.
+  Status WriteBuffered(std::string_view data);
   // Drain pending extent descriptors. A publication error reaches the caller.
   Status Flush() const;
   // Both barriers wait for data and metadata publication, then

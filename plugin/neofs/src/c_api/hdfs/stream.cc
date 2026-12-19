@@ -26,7 +26,9 @@ static neofs_status_t Close(auto* stream) {
   return Call([&]() -> Status {
     Require(stream);
     auto s = stream->value.Close();
-    if (s.ok() || s.code == KYTESTORE_CLOSED) stream->owner.reset();
+    // A failed buffered write and the owner close can have different
+    // outcomes. Keep the client alive while a descriptor still needs it.
+    if (!stream->value.IsOpen()) stream->owner.reset();
     return s;
   });
 }
@@ -48,6 +50,12 @@ neofs_status_t neofs_hdfs_open_with_buffer(neofs_client_t* c, const char* path, 
                                            neofs_hdfs_input_stream_t** out) {
   return Bind(c, path, out, [buffer_bytes](const auto& fs, const char* name, auto& stream) {
     return fs.Open(name, buffer_bytes, stream);
+  });
+}
+neofs_status_t neofs_hdfs_open_with_hint(neofs_client_t* c, const char* path, uint32_t initial_bytes,
+                                         neofs_hdfs_input_stream_t** out) {
+  return Bind(c, path, out, [initial_bytes](const auto& fs, const char* name, auto& stream) {
+    return fs.OpenWithHint(name, initial_bytes, stream);
   });
 }
 neofs_status_t neofs_hdfs_open(neofs_client_t* c, const char* path, neofs_hdfs_input_stream_t** out) {
@@ -153,6 +161,12 @@ neofs_status_t neofs_hdfs_input_get_pos(neofs_hdfs_input_stream_t* stream, uint6
 }
 neofs_status_t neofs_hdfs_input_close(neofs_hdfs_input_stream_t* stream) { return Close(stream); }
 void neofs_hdfs_input_free(neofs_hdfs_input_stream_t* stream) { delete stream; }
+neofs_status_t neofs_hdfs_write_buffered(neofs_hdfs_output_stream_t* stream, neofs_bytes_t data) {
+  return Call([&]() -> Status {
+    Require(stream);
+    return stream->value.WriteBuffered(Bytes(data));
+  });
+}
 neofs_status_t neofs_hdfs_write(neofs_hdfs_output_stream_t* stream, neofs_bytes_t data) {
   return Call([&]() -> Status {
     Require(stream);

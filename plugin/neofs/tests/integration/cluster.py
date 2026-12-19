@@ -2,6 +2,8 @@
 from contextlib import ExitStack
 from pathlib import Path
 import signal
+import socket
+import http.client
 import os
 import resource
 import subprocess
@@ -57,6 +59,8 @@ def exercise(core, build, work, shards, installed, limited=False):
         missing = subprocess.run(base, env=env, capture_output=True, timeout=25)
         assert missing.returncode == 1 and b"mkfs first" in missing.stderr, missing
         mkfs = [server, "mkfs", *base[1:], f"--shards={shards}"]
+        if shards == 6:
+            mkfs.append("--capacity-bytes=4096")
         if shards == 1:
             mkfs.append("--segment-bytes=65536")
         if shards == 2:
@@ -68,10 +72,10 @@ def exercise(core, build, work, shards, installed, limited=False):
             stdout, stderr = proc.communicate(timeout=45)
             assert proc.returncode == 0, (stdout, stderr)
             ids.append(next(line for line in stdout.splitlines() if b"NeoFS superblock" in line))
-        assert ids[0] == ids[1] and b"version=8 " in ids[0]
+        assert ids[0] == ids[1] and b"version=9 " in ids[0]
         expected = 131072 if shards == 2 else 262144
         assert f"rpc_merge_filesize_upper_limit={expected}".encode() in ids[0]
-        for flag in ("--shard=1,1", "--shard=1,", "--shard=,1", "--takeover=invalid", "--peer-workers=0", "--connections-per-peer=0", "--blob-io-threads=-1",
+        for flag in ("--space-report-ms=999", "--metrics-ip=0.0.0.0", "--capacity-bytes=100", "--shard=1,1", "--shard=1,", "--shard=,1", "--takeover=invalid", "--peer-workers=0", "--connections-per-peer=0", "--blob-io-threads=-1",
                      "--rpc-merge-filesize-upper-limit=4095", "--rpc-merge-filesize-upper-limit=1048577",
                      "--inlined-filesize-upper-limit=1025", "--inlined_filesize_upper_limit=-1",
                      "--read-group-items=0", "--read-group-items=513",
@@ -86,6 +90,24 @@ def exercise(core, build, work, shards, installed, limited=False):
             result = subprocess.run(wrong, env=env, capture_output=True, timeout=25)
             assert result.returncode == 1 and b"geometry" in result.stderr, result
 
+        base.append("--space-report-ms=1000")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            metrics_port = listener.getsockname()[1]
+
+        def metrics():
+            connection = http.client.HTTPConnection("127.0.0.1", metrics_port, timeout=3)
+            try:
+                connection.request("GET", "/metrics")
+                response = connection.getresponse()
+                assert response.status == 200
+                body = response.read().decode()
+                assert body.endswith("# EOF\n")
+                return {line.split("{")[0]: int(line.rsplit(" ", 1)[1]) for line in body.splitlines()
+                        if line.startswith("kytestore_neofs_")}
+            finally:
+                connection.close()
+
         def start(shard=0, restart=0):
             log = work / f"neofs-{shard}-{restart}.log"
             args = [*base,
@@ -96,6 +118,8 @@ def exercise(core, build, work, shards, installed, limited=False):
                          "--blob-io-threads=1", "--blob-max-inflight-rpcs=33", "--blob-connections-per-disk=5"]
                 if shard == 1:
                     args.append("--connections-per-peer=11")
+            if shards == 4 and shard == 0:
+                args += [f"--metrics-port={metrics_port}", "--trace-every=1000"]
             if shards == 4:
                 args += ["--read-group-items=1" if restart else "--read-group-items=256"]
             if shards == 1:
@@ -220,10 +244,25 @@ def exercise(core, build, work, shards, installed, limited=False):
             subprocess.run([build / "neofs_hdfs_c_ut", cluster.address], env=env, check=True, timeout=60)
             print("mixed native and HDFS C++ and C access verified")
             check_java("exercise")
+            sample = metrics()
+            assert sample["kytestore_neofs_space_reported_shards"] == 4
+            assert sample["kytestore_neofs_space_complete"] == 1
+            assert sample["kytestore_neofs_physical_bytes"] > sample["kytestore_neofs_meta_bytes"] > 0
+            assert sample["kytestore_neofs_space_queries_total"] > 0
+            assert "NeoFS nm_rpc stage=handle" in (work / "neofs-0-0.log").read_text()
             check_java("abandon")
             check_java("resume")
             stop(owners[unused])
             assert layout in probe(f"fixed-partial-{inode}")
+            if unused != 0:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    sample = metrics()
+                    if sample["kytestore_neofs_space_stale_shards"] == 1:
+                        break
+                    time.sleep(0.2)
+                assert sample["kytestore_neofs_space_stale_shards"] == 1
+                assert sample["kytestore_neofs_space_complete"] == 0
             check_sdk("offline")
             for proc in owners:
                 stop(proc)

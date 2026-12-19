@@ -202,6 +202,7 @@ static void Superblock() {
   Config c;
   CHECK(c.options.shard_count == 1);
   c.options.shard_count = 17;
+  c.capacity_bytes = 123456789012345ULL;
   c.rpc_merge_filesize_upper_limit = 65536;
   c.options.namespace_id = 9;
   const SegmentId identity{171, 1234};

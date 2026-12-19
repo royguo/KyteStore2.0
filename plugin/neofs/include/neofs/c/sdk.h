@@ -26,6 +26,16 @@ neofs_status_t neofs_open_with_extent_cache(const neofs_options_t* options, uint
 // is borrowed only during open. NULL uses automatic limits for every field.
 neofs_status_t neofs_open_with_connections(const neofs_options_t* options, uint64_t capacity_bytes,
                                            const neofs_connection_settings_t* connections, neofs_client_t** out);
+// Optional streaming settings, borrowed during open. Use -1 for each automatic default.
+typedef struct {
+  int32_t read_ahead_bytes;    // Sequential read window. Zero keeps the initial hint.
+  int32_t write_buffer_bytes;  // Positive multiple of the native extent block.
+  int64_t read_budget_bytes;   // Shared per client. Zero disables read buffering.
+  int64_t write_budget_bytes;  // Shared per client. Zero disables write buffering.
+} neofs_stream_options_t;
+neofs_status_t neofs_open_configured(const neofs_options_t* options, uint64_t capacity_bytes,
+                                     const neofs_connection_settings_t* connections,
+                                     const neofs_stream_options_t* streams, neofs_client_t** out);
 neofs_status_t neofs_get_connection_settings(neofs_client_t* c, neofs_connection_settings_t* out);
 void neofs_client_free(neofs_client_t* value);
 
@@ -41,12 +51,18 @@ neofs_status_t neofs_set_working_directory(neofs_client_t* c, const char* path);
 uint64_t neofs_get_default_block_size(void);
 uint16_t neofs_get_default_replication(void);
 neofs_status_t neofs_get_filesystem_info(neofs_client_t* c, neofs_filesystem_info_t* out);
+// Set max_age_ms to zero to bypass the SDK aggregate cache.
+neofs_status_t neofs_get_space_usage(neofs_client_t* c, uint32_t max_age_ms, neofs_space_usage_t* out);
 neofs_status_t neofs_stat_fs(neofs_client_t* c, neofs_usage_t* out);
 neofs_status_t neofs_fstat_fs(neofs_client_t* c, const neofs_file_t* file, neofs_usage_t* out);
 neofs_status_t neofs_get_status(neofs_client_t* c, neofs_filesystem_status_t* out);
+// Saturating estimate of logical length times the default replication factor.
+uint64_t neofs_summary_replicated_bytes(neofs_content_summary_t summary);
 neofs_status_t neofs_get_content_summary(neofs_client_t* c, const char* path, neofs_content_summary_t* out);
 
 // Client and metadata-owner diagnostics.
+// Local OpenMetrics text, including the trailing NUL in the required buffer size.
+neofs_status_t neofs_get_metrics_text(neofs_client_t* c, char* buffer, size_t capacity, size_t* required);
 neofs_status_t neofs_get_stats(neofs_client_t* c, uint16_t shard, neofs_stats_t* out);
 neofs_status_t neofs_get_client_stats(neofs_client_t* c, neofs_client_stats_t* out);
 neofs_status_t neofs_get_extent_cache_stats(neofs_client_t* c, neofs_extent_cache_stats_t* out);

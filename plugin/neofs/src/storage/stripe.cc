@@ -39,13 +39,17 @@ static constexpr uint32_t kMagic = 0x53464e | (uint32_t{format::kSegmentVersion}
 bool HasDirectories(const Page& page) {
   return std::any_of(page.begin(), page.end(), [](const auto& entry) { return entry.second.directory; });
 }
-Stripe::Stripe(const Config& c, uint64_t next, const Segment& segment) : id_(segment.Id()), offset_(segment.Size()) {
+Stripe::Stripe(const Config& c, uint64_t next, const Segment& segment, InodeUsage totals)
+    : id_(segment.Id()), offset_(segment.Size()) {
   frame_.bytes.resize(kHeader);
   frame_.U8(0);
   frame_.U16(c.options.namespace_id);
   frame_.U16(c.shard);
   frame_.U16(c.options.shard_count);
   frame_.U64(next);
+  frame_.U64(totals.files);
+  frame_.U64(totals.bytes);
+  frame_.U64(totals.bytes >> 64);
 }
 Payload Stripe::AddPayload(std::string_view bytes) {
   auto offset = offset_ + Size() + kItemHeader;

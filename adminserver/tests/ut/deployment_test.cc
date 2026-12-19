@@ -103,16 +103,22 @@ static void Provisioning(const Path& dir) {
   CheckMonitoring(c, dir, state);
   assert(PrepareMonitoring(c, dir, state).size() == 2);
   assert(Read(PluginFile(state)) == "[]\n");
+  assert(Read(PluginFile(state, Plugin::NeoFS)) == "[]\n");
   SetPluginTargets(state, {"10.1.1.1:9000"}, false);
+  SetPluginTargets(state, {"10.1.1.1:9109"}, false, Plugin::NeoFS);
   PrepareMonitoring(c, dir, state);
   assert(Read(PluginFile(state)).find("10.1.1.1:9000") != std::string::npos);
+  assert(Read(PluginFile(state, Plugin::NeoFS)).find("10.1.1.1:9109") != std::string::npos);
+  SetPluginTargets(state, {}, true, Plugin::NeoFS);
+  assert(Read(PluginFile(state, Plugin::NeoFS)) == "[]\n" && Read(PluginFile(state)) != "[]\n");
   auto ini = Read(state / "grafana.ini");
   assert(ini.find("https://console.example/grafana/") != ini.npos && ini.find(c.postgres) != ini.npos);
   auto prom = Read(state / "prometheus.yml");
   for (auto token : {"job_name: kytestore-plugin", "follow_redirects: false", "honor_timestamps: false",
-                     "file_sd_configs:", "regex: kytestore_kitecache_.+", "target_limit: 1024"})
+                     "file_sd_configs:", "regex: kytestore_kitecache_.+", "regex: kytestore_neofs_.+", "neofs.json",
+                     "target_limit: 1024"})
     assert(prom.find(token) != prom.npos);
-  for (std::string name : {"cluster", "disks", "health", "control", "kitecache"}) {
+  for (std::string name : {"cluster", "disks", "health", "control", "kitecache", "neofs"}) {
     auto panel = Read(state / "dashboard-files" / (name + ".json"));
     assert(panel.find("https://console.example/") != panel.npos);
     assert(json::parse(panel).at("uid").as_string() == "kytestore-" + name);

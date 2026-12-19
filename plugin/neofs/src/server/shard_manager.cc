@@ -2,7 +2,6 @@
 
 #include <cstdio>
 
-#include "gc/report.h"
 #include "peer_bootstrap.h"
 
 namespace neofs {
@@ -21,6 +20,7 @@ ShardManager::~ShardManager() {
   // Stop new peer work, then let previously admitted callbacks finish using
   // peer_ before Close invalidates its handle. Never hold admission_ over Close.
   if (!info_.sdk_id) return;
+  reporter_.Stop();
   peer_.StopHeartbeat();
   {
     std::unique_lock lock(admission_);
@@ -31,7 +31,7 @@ ShardManager::~ShardManager() {
   peer_.Close();
 }
 Status ShardManager::Open(kytestore::PeerOptions options) {
-  uint8_t flags = kHandleRangesV1 | kLargeUpload | kReadExtentsV1 | kReaderTokensV1;
+  uint8_t flags = kHandleRangesV1 | kLargeUpload | kReadExtentsV1 | kReaderTokensV1 | kSpaceReports;
   if (node_.takeover) flags |= kTakeover;
   // CO reserves all preferred slots atomically. The endpoint can be
   // discovered during recovery but a missing local service refuses admission.
@@ -57,16 +57,26 @@ std::shared_ptr<ShardManager::Shard> ShardManager::Lookup(uint16_t id) {
   return shards_[id];
 }
 Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::string& response) {
+  if (frame.starts_with(space::kQuery) || frame.starts_with(space::kReport))
+    return ReceiveSpace(sender, frame, response);
   uint16_t id;
   if (!RequestShard(frame, shards_.size(), id)) return Error(KYTESTORE_PROTOCOL_ERROR);
   auto local = Lookup(id);
-  if (!local) return Error(KYTESTORE_UNAVAILABLE);
+  if (!local) {
+    ++telemetry_.unmounted;
+    return Error(KYTESTORE_UNAVAILABLE);
+  }
   bool trusted = false;
   if (IsParticipantCommand(frame)) {
     uint64_t coordinator = 0;
     trusted = routes_.Owner(0, coordinator).ok() && sender == coordinator;
   }
-  return local->service.Handle(frame, response, trusted, sender);
+  if (!node_.metrics_port && !node_.trace_every) return local->service.Handle(frame, response, trusted, sender);
+  const auto start = Clock::now();
+  auto s = local->service.Handle(frame, response, trusted, sender);
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+  telemetry_.Observe(id, sender, frame, response, s, us, node_.trace_every);
+  return s;
 }
 Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply) {
   uint64_t owner = 0;
@@ -86,6 +96,7 @@ void ShardManager::Retire(uint16_t id) {
     retired.swap(shards_[id]);
   }
   retired->service.Stop();
+  ++telemetry_.retirements;
   std::fprintf(stderr, "NeoFS retiring shard=%u peer=%lu fence=%lu\n", id, info_.sdk_id, retired->backend.Fence());
   // A concurrent handler still holds its own reference. The MS grant stays
   // exclusive until that reference drains or the grant expires.
@@ -112,6 +123,11 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
   selected = routes_.Owner(id, target);
   if (!selected.ok()) return selected;
   if (target != info_.sdk_id || !local->service.Healthy()) return Error(KYTESTORE_UNAVAILABLE);
+  if (!id)
+    local->registry =
+        std::make_unique<space::Registry>(c.options.shard_count, c.capacity_bytes, 3 * node_.space_report_ms);
+  if (!preferred) ++telemetry_.takeovers;
+  next_report_ = {};
   local->maintain = Clock::now() + std::chrono::milliseconds(c.gc_ms ? c.gc_ms : 1000);
   {
     std::lock_guard lock(table_);
@@ -155,6 +171,7 @@ Status ShardManager::Reconcile() {
       retry_[i] = {};
       continue;
     }
+    ++telemetry_.deferred;
     std::fprintf(stderr, "NeoFS mount deferred shard=%zu peer=%lu preferred=%d status=%d cause=%d\n", i, info_.sdk_id,
                  preferred, s.code, s.cause_code);
     // A returning preferred NM can see the previous owner's live MS grant.
@@ -178,16 +195,6 @@ void ShardManager::Maintain(uint16_t id, Shard& shard, std::chrono::milliseconds
     shard.maintain = Clock::now() + (more ? (contended ? 20ms : 2ms)
                                           : std::chrono::milliseconds(config_.gc_ms ? config_.gc_ms : 1000));
   }
-  if (now >= shard.report) {
-    Stats stats;
-    auto s = shard.service.Snapshot(stats);
-    if (s.ok())
-      std::fprintf(stderr, "%s\n", gc::Report(config_.options.namespace_id, id, stats).c_str());
-    else
-      std::fprintf(stderr, "NeoFS gc_snapshot namespace=%u shard=%u status=%d\n", config_.options.namespace_id, id,
-                   s.code);
-    shard.report = Clock::now() + 1min;
-  }
   delay = std::min(delay, std::chrono::duration_cast<std::chrono::milliseconds>(shard.maintain - Clock::now()));
 }
 Status ShardManager::Tick(std::chrono::milliseconds& delay) {
@@ -197,6 +204,7 @@ Status ShardManager::Tick(std::chrono::milliseconds& delay) {
       std::fprintf(stderr, "NeoFS ownership lost shard=%u peer=%lu status=%d\n", config_.shard, info_.sdk_id, s.code);
       return s;
     }
+    ScheduleReport();
     refresh_ = Clock::now() + 250ms;
   }
   delay = 100ms;

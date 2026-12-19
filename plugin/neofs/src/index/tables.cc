@@ -81,7 +81,12 @@ Status Tables::Set(Inode table, Position key, std::optional<Record> record) {
   Leaf* leaf;
   auto s = Load(table, key, leaf);
   if (!s.ok()) return s;
-  if (table == kDataCatalog || table == kRetiredFiles) {
+  if (table == kInodes) {
+    auto before = leaf->rows.find(key);
+    if ((before != leaf->rows.end() && !inodes_.Account(before->second, false)) ||
+        (record && !inodes_.Account(*record, true)))
+      return Error(KYTESTORE_CORRUPTION);
+  } else if (table == kDataCatalog || table == kRetiredFiles) {
     auto before = leaf->rows.find(key);
     if (table == kRetiredFiles)
       usage_.retired += int(record.has_value()) - int(before != leaf->rows.end());
@@ -249,6 +254,7 @@ Status Tables::Stage(uint64_t capacity, bool preview) {
   auto s = journal_.Stage(std::move(out), Journal::Edit::Ordinary, preview);
   if (s.ok() && !preview) {
     usage_.Apply(journal_.Metrics());
+    journal_.inodes.Merge(inodes_);
     for (auto id : revoked_) writers_->erase(id);
   }
   return s;

@@ -7,6 +7,9 @@
 #include "index/placement.h"
 #include "neofs/sdk/batch.h"
 
+namespace neofs::components {
+class Admission;
+}
 namespace neofs {
 struct Reply;
 struct WriterLease;
@@ -27,6 +30,7 @@ class InodeClient {
   Status StartRead(ReadRpc& rpc, uint64_t bytes) const;
   Status FinishRead(ReadRpc& rpc, Reply& reply, std::span<const RangeInput> ranges) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;
+  Status GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const;
   Status StatFS(FilesystemUsage& out) const;
   Status SyncDir(Inode directory) const;
 
@@ -89,6 +93,8 @@ class InodeClient {
   Status RenameMany(Inode parent, Inode new_parent, const std::vector<RenameInput>& moves,
                     std::vector<BatchResult>& out, RenameMode mode = RenameMode::kNoReplace) const;
   Status GetStats(uint16_t shard, Stats& out) const;
+  components::Admission& WorkBudget();  // Only after a successful Open.
+  uint64_t PeerId() const;
   ClientStats GetClientStats() const;  // Local snapshot, all zeros before Open. No network traffic.
 
  private:

@@ -1,3 +1,5 @@
+#include <cstdio>
+
 #include "gc/cleaner.h"
 
 namespace neofs::gc {
@@ -12,6 +14,7 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
   auto& pages = journal.Pages();
   // Extents and inodes are in the same ID order. Keep only one inode
   // leaf while checking that runs are disjoint and stop at or below EOF.
+  InodeUsage verified;
   Page inodes;
   auto owner = pages.end();
   Inode previous = 0;
@@ -43,6 +46,10 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
         if (table == kInodes) {
           File f;
           if (sub || !f.Decode(bytes)) return bad();
+          if (f.nlink) {
+            ++verified.files;
+            verified.bytes += f.size;
+          }
           if (!f.first.length) continue;
           p = f.first;
         } else {
@@ -78,6 +85,13 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
         budget.live -= p.Stored();
       }
     }
+  }
+  // Full verification already visits every inode. An advisory gauge
+  // discrepancy must never block recovery of otherwise valid file data.
+  if (verified.files != journal.inodes.files || verified.bytes != journal.inodes.bytes) {
+    std::fprintf(stderr, "NeoFS space_rebuild namespace=%u shard=%u recorded_files=%lu verified_files=%lu\n",
+                 config.options.namespace_id, config.shard, journal.inodes.files, verified.files);
+    journal.inodes = verified;
   }
   for (auto& [_, u] : totals)
     if (u.live) return bad();

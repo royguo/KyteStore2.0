@@ -471,7 +471,7 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
 }
 Status FileSystem::Apply(const Request& r, Reply& out) {
   if (r.op == Op::Transaction) return Participate(r, out);
-  if (intents_.Global() && r.op != Op::Stats) return Error(KYTESTORE_BUSY);
+  if (BlockedByGlobalEdit(r.op)) return Error(KYTESTORE_BUSY);
   if (r.op == Op::Maintain || r.op == Op::AllocateData) {
     auto now = Now();
     if (journal_.blobs.Expire(now)) data_.ReconsiderGarbage();
@@ -496,6 +496,9 @@ Status FileSystem::Apply(const Request& r, Reply& out) {
   }
   if (r.op == Op::Stats) {
     auto sample = journal_.Counters();
+    sample.file_count = journal_.inodes.files;
+    sample.directory_count = parents_.Links().size() - (config_.shard != 0);
+    sample.user_bytes = std::min<__uint128_t>(UINT64_MAX, journal_.inodes.bytes);
     sample.data_ready = journal_.blobs.Ready();
     sample.data_writing = journal_.blobs.writing.size();
     for (const auto& [id, grant] : journal_.blobs.writing) sample.data_unpublished += !grant.end;

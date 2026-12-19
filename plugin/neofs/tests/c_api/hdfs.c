@@ -185,7 +185,9 @@ static void operations(neofs_client_t* c) {
   uint64_t pos = 0;
   OK(neofs_hdfs_output_get_pos(output, &pos));
   CHECK(pos == 3);
-  OK(neofs_hdfs_write(output, (neofs_bytes_t){"d", 1}));
+  OK(neofs_hdfs_write_buffered(output, (neofs_bytes_t){"d", 1}));
+  OK(neofs_hdfs_output_get_pos(output, &pos));
+  CHECK(pos == 4);
   OK(neofs_hdfs_output_close(output));
   neofs_hdfs_output_free(output);
   uint8_t yes;

@@ -58,12 +58,13 @@ sdk_lib="$sdk/lib"
 if [[ -f "$sdk/libs/libkytestore_sdk.so" ]]; then sdk_lib="$sdk/libs"; fi
 "$compiler" "${flags[@]}" tests/ranges.cc src/sdk/rpc/read_rpc.cc "${objects[@]}" \
     -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkytestore_sdk -o "$build/ranges"
-for test in unit filesystem hardlink layout storage model ingest stream_model extent_index extent_model; do
+for test in unit filesystem hardlink space layout storage model ingest stream_model extent_index extent_model; do
     "$compiler" "${flags[@]}" "tests/$test.cc" "${objects[@]}" -o "$build/$test"
 done
 "$build/unit"
 "$build/filesystem"
 "$build/hardlink"
+"$build/space"
 "$build/layout"
 "$build/storage"
 "$build/ingest"

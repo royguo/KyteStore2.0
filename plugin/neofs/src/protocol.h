@@ -76,6 +76,10 @@ enum class Op : uint8_t {
   PublishData,
   ReleaseData
 };
+// The direct-address bit is orthogonal to the operation, including in RPC telemetry.
+inline constexpr uint8_t kDirectFlag = 0x80;
+static_assert(static_cast<uint8_t>(Op::ReleaseData) < kDirectFlag);
+constexpr Op DecodeOperation(uint8_t tag) { return static_cast<Op>(tag & ~kDirectFlag); }
 // Lookup flags in the request limit field. Identity-only requests resolve
 // a path component without an inode fetch or an owner redirect.
 inline constexpr uint32_t kLookupDirectory = 1;  // Direct directory attributes at its home.

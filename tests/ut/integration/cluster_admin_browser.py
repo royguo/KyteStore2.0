@@ -235,6 +235,8 @@ def verify_grafana(page, origin, targets, disk, errors):
     frame("cluster", "Coordinator directory", **{"var-node": disk["node"]})
     page.select_option("#board", "disks")
     frame("disks", "Measured disks", **{"var-node": disk["node"]})
+    page.select_option("#board", "neofs")
+    frame("neofs", "NeoFS scrape health")
     page.select_option("#board", "kitecache")
     frame("kitecache", "KiteCache scrape health")
     page.route("**/grafana/api/dashboards/uid/*", lambda route: route.fulfill(status=503))

@@ -7,7 +7,8 @@
 #include "protocol.h"
 
 namespace neofs {
-inline constexpr uint8_t kTakeover = 1u << 4;  // This NM accepts vacant shards in addition to its registered set.
+inline constexpr uint8_t kSpaceReports = 1u << 5;  // Shard zero accepts versioned space reports and queries.
+inline constexpr uint8_t kTakeover = 1u << 4;      // This NM accepts vacant shards in addition to its registered set.
 
 // All routable endpoints come from one CO writer snapshot. The computed target
 // is only a candidate. The NM still needs an exclusive MS grant and recovery.

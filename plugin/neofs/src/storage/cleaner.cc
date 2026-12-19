@@ -93,7 +93,7 @@ std::set<SegmentId> Journal::Retain(uint64_t& sparse) const {
   return std::move(plan.keep);
 }
 Status Journal::BuildCheckpoint(Segment& fresh, const std::set<SegmentId>& keep) {
-  Stripe stripe(config_, next_, fresh);
+  Stripe stripe(config_, next_, fresh, inodes);
   // Adjacent payloads can belong to unrelated hash leaves. Plan these leaves together and
   // allocate all relocated contents before writing the corresponding page images. Staged
   // pages survive commit, while decoded victim pages are owned only until the next flush.
@@ -124,7 +124,7 @@ Status Journal::BuildCheckpoint(Segment& fresh, const std::set<SegmentId>& keep)
     if (stripe.Size() + bytes > kStripeBytes) {
       auto s = stripe.Flush(fresh, Frame::Part);
       if (!s.ok()) return s;
-      stripe = Stripe(config_, next_, fresh);
+      stripe = Stripe(config_, next_, fresh, inodes);
     }
     return fresh.Size() + stripe.Size() + deferred + bytes <= config_.capacity ? Status{} : Error(KYTESTORE_NO_SPACE);
   };
@@ -199,7 +199,7 @@ Status Journal::PackCheckpoint(Segment& fresh) {
   Changes block;
   size_t planned = kFixed;
   auto flush = [&](Frame kind) -> Status {
-    Stripe stripe(config_, next_, fresh);
+    Stripe stripe(config_, next_, fresh, inodes);
     stripe.Reserve(planned);
     std::vector<Record*> pending;
     const std::set<SegmentId> none;

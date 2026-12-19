@@ -27,8 +27,5 @@ class InputStream final : public Stream {
   Status Available(uint64_t& bytes) const;        // Logical bytes remaining at the observed EOF.
   Status Skip(int64_t count, uint64_t& skipped);  // Nonpositive requests skip zero bytes.
   Status Seek(int64_t offset);                    // Reject offsets beyond the observed EOF.
- private:
-  friend class FileSystem;
-  uint32_t buffer_bytes_ = kMaxRangeBytes;  // Bound each sequential or positioned read RPC.
 };
 }  // namespace neofs::sdk::hdfs

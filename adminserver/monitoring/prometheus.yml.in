@@ -22,6 +22,22 @@ scrape_configs:
       - source_labels: [__name__]
         regex: kytestore_kitecache_.+
         action: keep
+  - job_name: kytestore-neofs
+    follow_redirects: false
+    honor_timestamps: false
+    body_size_limit: 4MB
+    sample_limit: 20000
+    target_limit: @LIMIT@
+    file_sd_configs:
+      - files: [@NEOFS_TARGETS@]
+        refresh_interval: 15s
+    relabel_configs:
+      - target_label: kyte_plugin
+        replacement: neofs
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: kytestore_neofs_.+
+        action: keep
   - job_name: kytestore-admin
     static_configs:
       - targets: [@ADMIN@]

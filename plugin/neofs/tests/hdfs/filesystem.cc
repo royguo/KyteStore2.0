@@ -538,8 +538,11 @@ static void PathAndJobContracts(Client& client, hdfs::FileSystem& fs, const std:
   CHECK(fs.GetUsed("missing", bytes).code == KYTESTORE_NOT_FOUND && bytes == 4);
   uint64_t root_bytes;
   OK(fs.GetUsed(root_bytes));
+  hdfs::FsStatus sampled;
+  OK(fs.GetStatus(sampled));
+  CHECK(root_bytes == sampled.used);
   OK(fs.GetUsed("/", bytes));
-  CHECK(bytes == root_bytes && root_bytes >= 8);
+  CHECK(bytes >= 8);
   bool changed = true;
   OK(fs.Rename("missing", "out", changed));
   CHECK(!changed);
@@ -576,6 +579,106 @@ static void PathAndJobContracts(Client& client, hdfs::FileSystem& fs, const std:
   CHECK(fs.Delete("/job", true).code == KYTESTORE_NOT_FOUND);
 }
 
+static void NativeStreams(Client& client, hdfs::FileSystem& fs, const std::string& uri) {
+  constexpr std::string_view name = "shared/deep/data";
+  std::string data(4 * kMaxRangeBytes + 17, '\0');
+  for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i ^ (i >> 11));
+  const auto view = std::string_view(data);
+  const auto before = client.GetClientStats();
+  FileStream writer;
+  OK(writer.Create(client, name));
+  CHECK(writer.Append(client, name).code == KYTESTORE_INVALID_ARGUMENT);
+  OK(writer.WriteBuffered(view.substr(0, 10)));
+  uint64_t pos = 0;
+  OK(writer.GetPos(pos));
+  CHECK(pos == 10 && client.GetClientStats().direct_appends == before.direct_appends);
+  size_t confirmed = 0;
+  OK(writer.Write(view.substr(10, 9), confirmed));
+  CHECK(confirmed == 9);
+  OK(writer.Sync());
+  OK(writer.Close());
+  OK(writer.Close());
+  CHECK(writer.WriteBuffered("bad").code == KYTESTORE_CLOSED);
+
+  hdfs::OutputStream append;
+  OK(fs.Append(name, append));
+  for (size_t i = 19; i < data.size(); i += 4093) OK(append.WriteBuffered(view.substr(i, 4093)));
+  OK(append.GetPos(pos));
+  CHECK(pos == data.size());
+  OK(append.HSync());
+  OK(append.Close());
+  const auto appends = client.GetClientStats().direct_appends - before.direct_appends;
+  CHECK(appends > 0 && appends < 24);
+
+  FileStream reader;
+  OK(reader.Open(client, name));
+  const auto reads = client.GetClientStats().data_blob_reads;
+  std::string result;
+  for (size_t i = 0; i < data.size(); i += kMaxFileBytes) {
+    OK(reader.Read(kMaxFileBytes, result));
+    CHECK(result == view.substr(i, kMaxFileBytes));
+  }
+  OK(reader.GetPos(pos));
+  CHECK(pos == data.size());
+  const auto calls = client.GetClientStats().data_blob_reads - reads;
+  CHECK(calls > 0 && calls < 64);
+  std::fprintf(stderr, "NeoFS C++ stream bytes=%zu appends=%lu blob_reads=%lu\n", data.size(), appends, calls);
+  OK(reader.Seek(7));
+  OK(reader.Read(3, result));
+  CHECK(result == view.substr(7, 3));
+  OK(reader.Read(900, 17, result));
+  CHECK(result == view.substr(900, 17));
+  CHECK(reader.Seek(data.size() + 4).code == KYTESTORE_READ_PAST_END);
+  OK(reader.GetPos(pos));
+  CHECK(pos == 10);
+  OK(reader.Skip(100, pos));
+  CHECK(pos == 100);
+  OK(reader.Available(pos));
+  CHECK(pos == data.size() - 110);
+  FileStream moved(std::move(reader));
+  CHECK(!reader.IsOpen());
+  OK(moved.Read(4100, result));
+  CHECK(result == view.substr(110, 4100));
+  OK(moved.Skip(70000, pos));
+  CHECK(pos == 70000);
+  OK(moved.Read(100, result));
+  CHECK(result == view.substr(74210, 100));
+  OK(moved.Close());
+
+  std::vector<std::string> paths(281, std::string(name));
+  paths[3] = "/";
+  paths[7] = "shared/deep";
+  paths[8] = uri + "/adapters-hdfs/shared/deep/./data";
+  std::vector<PathInfo> rows;
+  const auto rpcs = client.GetClientStats().peer_rpcs;
+  OK(client.StatPaths(paths, rows));
+  CHECK(client.GetClientStats().peer_rpcs - rpcs < 20);
+  CHECK(rows.size() == paths.size() && rows[3].path == "/" && rows[3].file.directory && rows[7].file.directory);
+  CHECK(rows[8].path == rows.front().path && rows.back().file.size == data.size());
+  std::vector<hdfs::FileStatus> statuses;
+  OK(fs.GetFileStatuses(paths, statuses));
+  CHECK(statuses.size() == paths.size() && statuses[3].path == uri + "/" && statuses[8].path == uri + rows[8].path);
+  paths[8] = "shared/missing";
+  CHECK(client.StatPaths(paths, rows).code == KYTESTORE_NOT_FOUND && rows[8].file.size == data.size());
+
+  OK(writer.Append(client, name));
+  OK(writer.WriteBuffered("unsubmitted"));
+  bool recovered = false;
+  OK(fs.RecoverLease(name, recovered));
+  CHECK(recovered);
+  OK(fs.Append(name, append));
+  CHECK(writer.Flush().code == KYTESTORE_CLOSED);
+  CHECK(writer.WriteBuffered("stale").code == KYTESTORE_CLOSED);
+  CHECK(writer.Close().code == KYTESTORE_CLOSED);
+  OK(append.WriteBuffered("!"));
+  OK(append.Close());
+  OK(reader.Open(client, name));
+  OK(reader.Read(data.size(), 64, result));
+  CHECK(result == "!");
+  OK(reader.Close());
+  OK(fs.Delete("shared", true));
+}
+
 static void Mixed(const char* endpoint) {
   Client native;
   Options options;
@@ -598,6 +701,7 @@ static void Mixed(const char* endpoint) {
   CHECK(native.GetClientStats().peer_rpcs == initial);
   CHECK(fs.ResolvePath(name, path).code == KYTESTORE_NOT_FOUND);
   PagingAndStreams(native, fs);
+  NativeStreams(native, fs, uri);
   OK(fs.Mkdirs("sub"));
   Streams(native, fs);
   Directories(native, fs);

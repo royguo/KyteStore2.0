@@ -180,6 +180,8 @@ static void MonitoringApi() {
   assert(Get(plain, "/plugins/kitecache").body.find("plugin-targets --plugin kitecache") != std::string::npos);
   assert(Get(plain, "/").Header("X-Frame-Options") == "DENY");
   assert(Get(plain, "/api/v1/plugins/kitecache").status == 404);
+  assert(Get(plain, "/plugins/neofs").body.find("plugin-targets --plugin neofs") != std::string::npos);
+  assert(Get(plain, "/api/v1/plugins/neofs").status == 404);
   assert(Get(plain, "/grafana/").status == 404);
   assert(plain.Handle({"POST", "/", {}, {}}).status == 405);
   cfg.monitoring = true;
@@ -195,20 +197,23 @@ static void MonitoringApi() {
     reply.get();
   }
   const std::string sample = R"({"status":"success","data":{"resultType":"vector","result":[]}})";
-  for (int code : {200, 307, 500}) {
-    auto reply = server.Reply(
-        sample,
-        [](auto& req) {
-          auto expected = Escape(kAssets.at("monitoring/kitecache.promql"));
-          assert(req.starts_with("GET /api/v1/query?query=" + expected + " "));
-          assert(req.find("private") == std::string::npos);
-        },
-        code, "Location: /blocked\r\n");
-    auto r = api.Handle(
-        {"GET", "/api/v1/plugins/kitecache?query=ignored", {{"cookie", "private"}, {"authorization", "private"}}, {}});
-    assert(r.status == (code == 200 ? 200 : 502) && r.Header("Cache-Control") == "no-store");
-    reply.get();
-  }
+  for (std::string plugin : {"kitecache", "neofs"})
+    for (int code : {200, 307, 500}) {
+      auto reply = server.Reply(
+          sample,
+          [&](auto& req) {
+            auto expected = Escape(kAssets.at("monitoring/" + plugin + ".promql"));
+            assert(req.starts_with("GET /api/v1/query?query=" + expected + " "));
+            assert(req.find("private") == std::string::npos);
+          },
+          code, "Location: /blocked\r\n");
+      auto r = api.Handle({"GET",
+                           "/api/v1/plugins/" + plugin + "?query=ignored",
+                           {{"cookie", "private"}, {"authorization", "private"}},
+                           {}});
+      assert(r.status == (code == 200 ? 200 : 502) && r.Header("Cache-Control") == "no-store");
+      reply.get();
+    }
   auto bad = server.Reply("not json");
   assert(Get(api, "/api/v1/plugins/kitecache").status == 502);
   bad.get();

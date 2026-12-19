@@ -44,6 +44,11 @@ static Grants Owners(Client& client, kytestore::Sdk& blob, unsigned nodes) {
       if (count != grants.size() / nodes) return false;
     return true;
   });
+  // A cold shard-zero owner starts with an empty table. Require all six
+  // absolute reports to converge again, including any colocated shards.
+  SpaceUsage u;
+  Wait([&] { return client.GetSpaceUsage(u, 0).ok() && u.Complete(); });
+  CHECK(u.total_shards == 6 && u.capacity_bytes == 4096);
   return grants;
 }
 static void Width(Client& sdk, std::string_view directory, uint16_t expected) {
@@ -118,6 +123,19 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   // waiting for MS. The two sessions must not need a reconnect or a retry.
   const auto stable = Key(a, 4);
   OK(a.CreateFile(stable, info));
+  SpaceUsage usage;
+  Wait([&] {
+    return a.GetSpaceUsage(usage, 0).ok() && usage.Complete() && usage.file_count == 3 * 768 + 3 &&
+           usage.user_bytes == 3 * 768 * 4096 + 4096 + 5 && usage.directory_count == 7;
+  });
+  auto rpc = a.GetClientStats().peer_rpcs;
+  FilesystemStatus status;
+  OK(a.GetStatus(status));
+  CHECK(status.capacity_bytes == 4096 && status.remaining_bytes == 0 && status.used.logical_bytes == usage.user_bytes);
+  std::string text;
+  OK(a.GetMetricsText(text));
+  CHECK(text.ends_with("# EOF\n") && text.find("kytestore_neofs_sdk_space_queries_total{") != std::string::npos);
+  CHECK(a.GetClientStats().peer_rpcs == rpc && a.GetClientStats().space_cache_hits > 0);
   unsigned acknowledged = 0;
   std::ofstream(work / "pause") << "ok";
   Wait([&] {
@@ -178,6 +196,11 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   CHECK(bytes == "other");
   OK(a.ReadFile(stable, bytes));
   CHECK(bytes == std::to_string(acknowledged));
+  Wait([&] {
+    return a.GetSpaceUsage(usage, 0).ok() && usage.Complete() && usage.file_count == 3 * 768 + 3 &&
+           usage.user_bytes == 3 * 768 * 4096 + 11 + 5 + std::to_string(acknowledged).size() &&
+           usage.directory_count == 5;
+  });
   std::puts("takeover verified nodes=3,2,3,1 shards=6 stale_grants=rejected reads=768");
 }
 }  // namespace neofs::test

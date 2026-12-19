@@ -126,7 +126,7 @@ def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, unti
                 status, body, _ = response(origin + "/grafana/api/dashboards/uid/kytestore-" + slug)
                 return json.loads(body)["dashboard"] if status == 200 else None
 
-            boards = {s: until(lambda: dashboard(s), 60) for s in ("cluster", "disks", "health", "control", "kitecache")}
+            boards = {s: until(lambda: dashboard(s), 60) for s in ("cluster", "disks", "health", "control", "kitecache", "neofs")}
             assert sql(os.environ, "SELECT count(*) FROM data_source WHERE uid='kytestore-prometheus'") == "1"
             def prom_query(expr, starting=False):
                 query = f"http://127.0.0.1:{prom}/api/v1/query?" + urlencode({"query": expr})
@@ -175,6 +175,8 @@ def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, unti
                                    v["performance"]["operations"]["read"].get("p99", 0) > 0), 90)
             for slug, board in boards.items():
                 variables = {"service", "endpoint"} if slug == "control" else {"node", "disk"}
+                if slug == "neofs":
+                    variables = {"fs_host", "fs_cluster", "fs_namespace", "filesystem", "nm"}
                 if slug == "kitecache":
                     variables = {"cache_host", "namespace", "shard", "sdk"}
                 assert {v["name"] for v in board["templating"]["list"]} == variables
@@ -207,7 +209,7 @@ def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, unti
             until(lambda: scalar(expression("cluster", "Expired disk leases")) == 50, 90)
             assert scalar(expression("cluster", "Capacity sample coverage")) == 50
             assert scalar(expression("disks", "Usable capacity distribution", disk=victim)) is None
-            print("PASS five provisioned dashboards, successful and rejected read/append traffic, "
+            print("PASS six provisioned dashboards, successful and rejected read/append traffic, "
                   "two registered disks and 50% capacity coverage after one lease expired")
         assert sql(os.environ, "SELECT count(*) FROM kyte_admin.catalog_v1") == "1"
 
