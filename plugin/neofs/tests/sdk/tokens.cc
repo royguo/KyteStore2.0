@@ -642,6 +642,88 @@ static void FailedGrant() {
   b.reset();
   CHECK(keeper.Failure(neighbor) == KYTESTORE_OK);
 }
+// Stop the first RPC after it borrows the identities. None of the
+// remaining batches may keep a closed handle alive. Reuse the numeric
+// key in this test to reject even a delayed CLOSED for a new registration.
+static void RenewalCancellation() {
+  std::promise<void> entered, release, next;
+  auto gate = release.get_future();
+  std::atomic<unsigned> rounds{0};
+  std::vector<OpenToken> first;
+  const OpenToken survivor{65538, 1000};
+  TokenRenewal keeper(
+      [&](uint16_t shard, auto handles, auto codes) {
+        CHECK(shard == 2);
+        if (++rounds == 1) {
+          CHECK(handles.size() == kMaxBatch);
+          first.assign(handles.begin(), handles.end());
+          entered.set_value();
+          gate.wait();
+          codes[0] = KYTESTORE_CLOSED;
+        } else {
+          CHECK(handles.size() == 1 && handles.front().token == survivor.token);
+          codes[0] = KYTESTORE_CLOSED;
+          next.set_value();
+        }
+        return Status{};
+      },
+      1s);
+  std::vector<std::shared_ptr<void>> opens;
+  const auto due = Clock::now() - 2s;
+  for (unsigned i = 1; i <= 3 * kMaxBatch; ++i) opens.push_back(keeper.Track({65538, i}, due));
+  OK(keeper.Start());
+  CHECK(entered.get_future().wait_for(3s) == std::future_status::ready);
+  opens.clear();
+  for (auto h : first) CHECK(!keeper.Live(h));
+  auto fresh = keeper.Track(first[0], Clock::now() + 30s);
+  CHECK(fresh && !keeper.Track(first[0]));
+  auto alive = keeper.Track(survivor, due);
+  release.set_value();
+  CHECK(next.get_future().wait_for(3s) == std::future_status::ready);
+  CHECK(keeper.Live(first[0]) && keeper.Failure(first[0]) == KYTESTORE_OK);
+  fresh.reset();
+  CHECK(!keeper.Live(first[0]));
+}
+
+static void RenewalRevocation() {
+  ExtentCache cache(4096);
+  const OpenToken h{65536, 11};
+  std::promise<void> retired;
+  std::atomic<int> calls{0};
+  TokenRenewal leases(
+      [&](uint16_t, auto keys, auto codes) {
+        CHECK(keys.size() == 1 && keys[0].token == h.token);
+        codes[0] = KYTESTORE_CLOSED;
+        return Status{};
+      },
+      1s, {}, 1s,
+      [&](OpenToken token) {
+        cache.Release(token);
+        if (++calls == 1) retired.set_value();
+      });
+  auto pin = leases.Track(h, Clock::now() - 2s);
+  Request r{Op::PRead, h.inode, "_", 0, {}, 4096};
+  r.direct = true;
+  r.token = h.token;
+  Reply mapped, hit;
+  mapped.mapping_proof = Proof(0, 1);
+  mapped.extents = {{0, 4096, 0, 1, 100, kDataHeader, 4096}};
+  CHECK(cache.Confirm(0, 1, cache.Begin(0, 1), mapped.mapping_proof, Clock::now()));
+  auto probe = [&] { return cache.Probe(0, 1, r, leases, hit); };
+  auto miss = probe();
+  cache.Learn(0, miss, r, mapped, 65536, leases);
+  CHECK(probe().hit);
+  OK(leases.Start());
+  CHECK(retired.get_future().wait_for(3s) == std::future_status::ready);
+  CHECK(leases.Failure(h) == KYTESTORE_CLOSED && !leases.Live(h));
+  cache.Learn(0, miss, r, mapped, 65536, leases);
+  ClientStats stats;
+  cache.Statistics(stats);
+  CHECK(stats.extent_cache_bytes == 0 && !probe().hit);
+  pin.reset();
+  CHECK(leases.Failure(h) == KYTESTORE_OK);
+}
+
 static void Polling() {
   std::promise<void> read, renewed;
   std::atomic<unsigned> calls{0}, writes{0};
@@ -679,5 +761,7 @@ int main() {
   neofs::test::SelectiveInvalidation();
   neofs::test::RefreshOnDemand();
   neofs::test::Polling();
+  neofs::test::RenewalCancellation();
+  neofs::test::RenewalRevocation();
   neofs::test::FailedGrant();
 }

@@ -28,24 +28,35 @@ Status TokenRenewal::Start() {
 TokenRenewal::Ticket::~Ticket() {
   if (auto s = state.lock()) {
     std::unique_lock lock(s->mutex);
-    auto it = s->active.find(key);
-    if (it == s->active.end()) return;
-    if (it->second.due != s->schedule.end()) s->schedule.erase(it->second.due);
-    if (it->second.failure) --s->failures;
-    s->active.erase(it);
+    const auto key = entry->first;
+    s->schedule.Cancel(entry);
+    const bool failed = entry->second.failure != KYTESTORE_OK;
+    if (failed) --s->failures;
+    s->active.erase(entry);
+    if (s->active.empty()) s->schedule.ReleaseIfEmpty();
     // A cache lookup holds the cache mutex while checking Live. Never
     // call into the cache with the registration mutex held.
     lock.unlock();
-    if (s->retire) s->retire({key.first, key.second});
+    if (!failed && s->retire) s->retire({key.first, key.second});
   }
 }
 std::shared_ptr<void> TokenRenewal::Track(OpenToken key, Time sent) {
-  auto ticket = std::make_shared<Ticket>(state_, Key{key.inode, key.token});
+  auto ticket = std::make_shared<Ticket>();
   std::lock_guard lock(state_->mutex);
-  // Network delay must never buy extra lifetime for a cached handle.
-  auto due = state_->schedule.emplace(sent + period_, ticket->key);
-  state_->active.emplace(ticket->key, Open{due, KYTESTORE_OK, sent + Milliseconds(kFileLeaseMs)});
-  if (due == state_->schedule.begin()) state_->wake.notify_one();
+  // Dup shares an existing ticket. A second registration must never
+  // replace a live token or leave an extra wakeup for the same open.
+  auto [it, inserted] = state_->active.try_emplace(
+      Key{key.inode, key.token}, Open{Schedule::kAbsent, KYTESTORE_OK, sent + Milliseconds(kFileLeaseMs)});
+  if (!inserted) return {};
+  // Neither network delay nor a retry can extend the advertised lifetime.
+  const auto next = sent + period_;
+  const auto earlier = next < state_->schedule.Next();
+  // If the heap allocation fails, destruction runs after lock release
+  // and removes the unqueued entry through the normal close path.
+  ticket->entry = it;
+  ticket->state = state_;
+  state_->schedule.Schedule(it, next);
+  if (earlier) state_->wake.notify_one();
   return ticket;
 }
 bool TokenRenewal::Live(OpenToken key) const {
@@ -59,8 +70,7 @@ void TokenRenewal::Fail(OpenToken key, kytestore_status_t code) {
   auto it = state_->active.find({key.inode, key.token});
   if (it == state_->active.end() || it->second.failure) return;
   auto& entry = it->second;
-  if (entry.due != state_->schedule.end()) state_->schedule.erase(entry.due);
-  entry.due = state_->schedule.end();
+  state_->schedule.Cancel(it);
   entry.failure = code;
   entry.expires = Time::min();
   ++state_->failures;
@@ -92,19 +102,16 @@ void TokenRenewal::Run() {
   std::unique_lock lock(state.mutex);
   while (!state.stopping) {
     const auto now = Clock::now();
-    auto next = Time::max();
+    const auto cutoff = now + std::min(period_ / 10, Milliseconds(500));
     std::map<uint16_t, std::vector<Key>> due;
-    while (!state.schedule.empty()) {
-      auto it = state.schedule.begin();
-      if (it->first > now + std::min(period_ / 10, Milliseconds(500))) {
-        next = it->first;
-        break;
-      }
-      const auto key = it->second;
-      due[static_cast<uint16_t>(key.first)].push_back(key);
-      state.active.at(key).due = state.schedule.end();
-      state.schedule.erase(it);
+    while (state.schedule.Next() <= cutoff) {
+      auto it = state.schedule.First();
+      // Never carry an iterator or a strong ticket reference across
+      // dispatch. A concurrent last close can erase the registration.
+      due[static_cast<uint16_t>(it->first.first)].push_back(it->first);
+      state.schedule.Cancel(it);
     }
+    auto next = state.schedule.Next();
     for (auto it = state.readers.begin(); it != state.readers.end();) {
       auto& reader = it->second;
       if (reader.idle <= now) {
@@ -151,7 +158,8 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
       while (i < keys.size() && count < batch.size()) {
         auto key = keys[i++];
         auto it = state.active.find(key);
-        if (it != state.active.end() && !it->second.failure) batch[count++] = {key.first, key.second};
+        if (it != state.active.end() && !it->second.failure && it->second.position == Schedule::kAbsent)
+          batch[count++] = {key.first, key.second};
       }
     }
     if (!count && !keys.empty()) return;
@@ -169,7 +177,9 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
       auto it = state.active.find(key);
       // Publication can fail while this RPC is in flight. A late reply
       // cannot revive that grant or attach its error to a replacement.
-      if (it == state.active.end() || it->second.failure) continue;
+      // There is one synchronous dispatch round at a time. A replacement
+      // registration is queued and cannot have been taken by this round.
+      if (it == state.active.end() || it->second.failure || it->second.position != Schedule::kAbsent) continue;
       auto code = status.ok() ? codes[j] : status.code;
       if (code == KYTESTORE_CLOSED && status.ok()) {
         it->second.failure = code;
@@ -183,7 +193,7 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
         next = sent + period_;
         it->second.expires = sent + Milliseconds(kFileLeaseMs);
       }
-      it->second.due = state.schedule.emplace(next, key);
+      state.schedule.Schedule(it, next);
     }
     lock.unlock();
     if (state.retire) {
