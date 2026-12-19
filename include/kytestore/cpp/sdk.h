@@ -17,7 +17,11 @@ namespace kytestore {
 using BlobAppendResult = kytestore_blob_append_result_t;
 using BlobReadRange = kytestore_blob_read_range_t;
 
-enum class BlobOpenMode : uint32_t { ReadOnly = KYTESTORE_BLOB_READ_ONLY, Append = KYTESTORE_BLOB_APPEND };
+enum class BlobOpenMode : uint32_t {
+  ReadOnly = KYTESTORE_BLOB_READ_ONLY,  // Independent reads complete in ready order.
+  Append = KYTESTORE_BLOB_APPEND,
+  ReadOnlyOrdered = KYTESTORE_BLOB_READ_ONLY_ORDERED  // Parallel reads with FIFO callbacks.
+};
 
 using RdmaParams = kytestore_rdma_params_t;
 using RdmaQpInfo = kytestore_rdma_qp_info_t;

@@ -11,12 +11,13 @@ using kyte::meta::ReadMapInfo;
 using kyte::meta::ReadSlice;
 using kyte::protocol::ReadSources;
 
-// One handle FIFO owner plans and publishes a batch. Workers only write disjoint destinations and their own
-// RPC result. Keep a bounded physical window even if the Blob has tiny packets and the caller requests 64 MiB.
+// Each batch pins a single routing snapshot for its whole read pass. Workers only write disjoint destinations and their
+// own RPC result. Keep a bounded physical window even if the Blob has tiny packets and the caller requests 64 MiB.
 class BlobIo::MultiReadPass {
  public:
   static Status Execute(BlobIo& io, std::span<kytestore_blob_read_range_t> ranges, bool speculative) {
-    const auto ec = io.writer_ ? io.view_.state.ec : io.read_map_->map.info.ec;
+    auto view = io.Snapshot();
+    const auto ec = io.writer_ ? io.view_.state.ec : view->map.info.ec;
     const size_t packet = ec.data_units ? ec.stripe_size_bytes / ec.data_units : 0;
     size_t fragments = 0;
     for (const auto& r : ranges) {
@@ -26,7 +27,7 @@ class BlobIo::MultiReadPass {
     // worst-case number of packets including an unaligned first byte before selecting this workspace.
     if (fragments <= kInlineFragments) {
       Window<kInlineFragments> window;
-      return MultiReadPass(io, ranges, window.parts, window.jobs).Run(speculative);
+      return MultiReadPass(io, std::move(view), ranges, window.parts, window.jobs).Run(speculative);
     }
     memory::InstanceBudget::Lease charge(io.runtime_->memory);
     if (!charge.TryGrow(sizeof(Window<kFragments>) + 128)) {
@@ -34,15 +35,15 @@ class BlobIo::MultiReadPass {
       return {KYTESTORE_OUT_OF_MEMORY, {}};
     }
     auto window = std::make_unique<Window<kFragments>>();
-    return MultiReadPass(io, ranges, window->parts, window->jobs).Run(speculative);
+    return MultiReadPass(io, std::move(view), ranges, window->parts, window->jobs).Run(speculative);
   }
 
  private:
   using Fragment = BlobReadPlanner::Fragment;
   struct Rpc;
-  MultiReadPass(BlobIo& io, std::span<kytestore_blob_read_range_t> ranges, std::span<Fragment> parts,
-                std::span<Rpc> jobs)
-      : io_(io), ranges_(ranges), attempt_(io.runtime_->memory), parts_(parts), jobs_(jobs) {
+  MultiReadPass(BlobIo& io, BlobReadMaps::View view, std::span<kytestore_blob_read_range_t> ranges,
+                std::span<Fragment> parts, std::span<Rpc> jobs)
+      : io_(io), ranges_(ranges), attempt_(io.runtime_->memory, std::move(view)), parts_(parts), jobs_(jobs) {
     policy_.parallelism = std::min(policy_.parallelism, io_.disks_.RpcLimit());
   }
 
@@ -52,9 +53,9 @@ class BlobIo::MultiReadPass {
     // The FIFO already bounds the combined bytes. Preserve a contiguous replica read as one physical RPC
     // even when its caller destinations are scattered. EC keeps its packet and parallel-work limits.
     if (speculative &&
-        (io_.writer_ ? io_.view_.state.replica_type : io_.read_map_->map.info.replica_type) == ReplicaType::Replica)
+        (io_.writer_ ? io_.view_.state.replica_type : attempt_.view->map.info.replica_type) == ReplicaType::Replica)
       policy_.unit_bytes = KYTESTORE_APPEND_BATCH_TARGET;
-    const auto [first, end] = io_.ReadableRange();
+    const auto [first, end] = io_.ReadableRange(attempt_.view);
     Status eof_status;
     if (!speculative && !io_.writer_ && std::any_of(ranges_.begin(), ranges_.end(), [&](const auto& r) {
           return r.offset >= first && r.offset + r.length > end;
@@ -68,16 +69,16 @@ class BlobIo::MultiReadPass {
       BlobDeadline lookup(cached ? deadline.Capped(deadline.Remaining() / 2) : deadline);
       const bool empty_suffix =
           std::all_of(ranges_.begin(), ranges_.end(), [&](const auto& r) { return r.offset >= end; });
-      eof_status = io_.runtime_->read_maps.Refresh(io_.id_, BlobMetrics::EndOfFile, io_.read_map_, empty_suffix);
+      eof_status = io_.RefreshMap(attempt_.view, BlobMetrics::EndOfFile, empty_suffix);
     }
     ReadView(eof_status);
     // EOF discovery and source exhaustion spend the same refresh allowance. All physical borrowers have joined.
     // If a replacement map changes what is readable, execute every range against that same replacement.
     auto reason = RefreshReason();
     if (reason && !attempt_.refreshed && !BlobDeadline::Current().Expired()) {
-      const auto old = io_.read_map_ ? io_.read_map_->map.info : ReadMapInfo{};
+      const auto old = attempt_.view ? attempt_.view->map.info : ReadMapInfo{};
       attempt_.refreshed = true;
-      const auto refresh = io_.runtime_->read_maps.Refresh(io_.id_, *reason, io_.read_map_);
+      const auto refresh = io_.RefreshMap(attempt_.view, *reason);
       if (!refresh.ok()) {
         for (size_t i = 0; i < ranges_.size(); ++i) {
           if (!cursors_[i].reason) continue;
@@ -86,7 +87,7 @@ class BlobIo::MultiReadPass {
                              ? ReplicaReadErrors::RefreshCause(s.code, s.cause_code, refresh.code)
                              : refresh.code;
         }
-      } else if (BlobReadMaps::RetryAfterRefresh(*reason, old, io_.read_map_)) {
+      } else if (BlobReadMaps::RetryAfterRefresh(*reason, old, attempt_.view)) {
         ReadView({});
       }
     }
@@ -144,9 +145,9 @@ class BlobIo::MultiReadPass {
     return reason;
   }
   void ReadView(const Status& eof_status) {
-    const auto [first, end] = io_.ReadableRange();
-    type_ = io_.writer_ ? io_.view_.state.replica_type : io_.read_map_->map.info.replica_type;
-    ec_ = io_.writer_ ? io_.view_.state.ec : io_.read_map_->map.info.ec;
+    const auto [first, end] = io_.ReadableRange(attempt_.view);
+    type_ = io_.writer_ ? io_.view_.state.replica_type : attempt_.view->map.info.replica_type;
+    ec_ = io_.writer_ ? io_.view_.state.ec : attempt_.view->map.info.ec;
     for (size_t i = 0; i < ranges_.size(); ++i) {
       auto& r = ranges_[i];
       r.bytes_read = 0;
@@ -183,14 +184,14 @@ class BlobIo::MultiReadPass {
     if (group_count_ == groups_.size()) return nullptr;
     auto& g = groups_[group_count_];
     g.slice = {};
-    const auto status = io_.LocateSlice(at, left, g.slice, group_count_ == 0);
+    const auto status = io_.LocateSlice(attempt_.view, at, left, g.slice, group_count_ == 0);
     if (!status.ok()) {
       if (status.code != KYTESTORE_NOT_FOUND || !group_count_)
         Fail(index, {status.code, status.cause_code},
              status.code == KYTESTORE_CONFLICT ? std::optional{BlobMetrics::StaleSource} : std::nullopt);
       return nullptr;
     }
-    g.slots = g.slice.plan ? g.slice.plan->replicas.size() : io_.read_map_->map.info.Slots();
+    g.slots = g.slice.plan ? g.slice.plan->replicas.size() : attempt_.view->map.info.Slots();
     const auto eligible = g.slice.eligible_slots & ReadSources::Mask(g.slots);
     g.preferred = type_ == ReplicaType::Replica && eligible ? io_.disks_.Prefer(g.slice, eligible) : 0;
     g.scan.emplace(io_.runtime_->read_activity, g.slice.group_id, type_ != ReplicaType::Replica);
@@ -303,7 +304,7 @@ class BlobIo::MultiReadPass {
     rpc.tried = true;
     const auto status = io_.disks_.Read(io_.id_, route.Source(first.slot), first.offset, {buffers.data(), vectors},
                                         rpc.bytes, false, rpc.cooling, attempt_.slots.get(), rpc.count > 1,
-                                        io_.CacheRevision(route, first.offset, rpc.bytes));
+                                        io_.CacheRevision(attempt_.view, route, first.offset, rpc.bytes));
     Complete(rpc, {status.code, status.cause_code}, deadline.Expired());
   }
 

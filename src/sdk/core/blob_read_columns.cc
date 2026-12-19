@@ -56,7 +56,7 @@ Status BlobIo::ReadColumns(ReadAttempt& parent, const ReadSlice& group, const Bl
       const auto deadline = BlobDeadline::Current();
       BlobDeadline direct(deadline.Capped(deadline.Remaining() / 2));
       auto s = disks_.Read(id_, source, slice.offset, {buffers.data(), count}, bytes, false, cooling,
-                           attempt.slots.get(), false, CacheRevision(slice, slice.offset, bytes));
+                           attempt.slots.get(), false, CacheRevision(attempt.view, slice, slice.offset, bytes));
       if (s.ok()) {
         runtime_->metrics.Served(BlobMetrics::Direct);
       } else {

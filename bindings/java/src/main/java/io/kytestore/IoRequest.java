@@ -67,6 +67,10 @@ final class IoRequest<T> {
         completion.join();
         return decode();
     }
+    CompletableFuture<T> futureAfter(CompletableFuture<Void> predecessor) {
+        if (predecessor.isDone()) return future();
+        return completion.thenCombineAsync(predecessor, (done, previous) -> decode());
+    }
     CompletableFuture<T> future() {
         return completion.thenApplyAsync(done -> decode());
     }

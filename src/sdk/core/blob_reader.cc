@@ -19,6 +19,7 @@ bool BlobIo::ReadAttempt::ReserveFaults() {
   return true;
 }
 void BlobIo::ReadAttempt::Fork(const ReadAttempt& parent) {
+  view = parent.view;
   charge = parent.charge.Sibling();
   slots = parent.slots;
   refreshed = parent.refreshed;
@@ -100,7 +101,7 @@ Status BlobIo::ReadSliceData(ReadAttempt& request, const ReadSlice& slice, Repli
     bool cooling = false;
     const auto source = slice.Source(primary);
     first = disks_.Read(id_, source, slice.offset, out, slice.length, request.probe, cooling, request.slots.get(),
-                        CacheRevision(slice, slice.offset, slice.length));
+                        CacheRevision(request.view, slice, slice.offset, slice.length));
     if (first.ok()) {
       runtime_->metrics.Served(BlobMetrics::Direct);
       return {};

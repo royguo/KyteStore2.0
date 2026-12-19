@@ -448,7 +448,8 @@ public class JavaBlobContract {
                 next[0] = 88;
                 var publication = writer.syncBlobMetaAsync();
                 var third = writer.appendAsync(new byte[]{6}, 5000);
-                check(writer.syncBlobMeta() == 7 && second.join().offset() == 4 && third.join().offset() == 6);
+                check(writer.syncBlobMeta() == 7 && third.join().offset() == 6);
+                check(publication.isDone() && second.isDone() && second.join().offset() == 4);
                 check(publication.get(10, TimeUnit.SECONDS) == 6);
                 var again = writer.syncBlobMetaAsync();
                 var closing = writer.closeAsync();
@@ -461,6 +462,16 @@ public class JavaBlobContract {
             }
             check(client.stat(id).publishedEnd() == 7 && client.ftruncate(id, 0) == 0);
             byte[] expected = {0, (byte)255, 2, 3, 4, 5, 6};
+            try (var ordered = client.open(id, BlobClient.Mode.READ_ONLY_ORDERED)) {
+                var left = ordered.preadAsync(0, 4, 5000);
+                ordered.multiPreadAsync(List.of(new BlobHandle.ReadRange(2, 1)), 5000).cancel(false);
+                var failed = ordered.preadAsync(9, 1, 5000);
+                var right = ordered.preadAsync(4, 3, 5000);
+                check(Arrays.equals(right.join(), new byte[]{4, 5, 6}) && left.isDone());
+                check(failed.isCompletedExceptionally());
+                fails(BlobStatus.OUT_OF_RANGE, failed::join);
+                check(Arrays.equals(left.join(), new byte[]{0, (byte)255, 2, 3}));
+            }
             var reader = client.open(id, BlobClient.Mode.READ_ONLY);
             try (reader) {
                 fails(BlobStatus.INVALID_ARGUMENT, reader::syncBlobMeta);

@@ -66,7 +66,7 @@ final class Native {
     static native void stopHeartbeat(long peer);
     static native void closePeer(long peer);
 
-    static native long open(long client, long high, long low, boolean append);
+    static native long openMode(long client, long high, long low, int mode);
     static native void closeHandle(long handle);
     static native void releaseHandle(long handle);
     static native void syncBlobMetaAsync(long handle, IoRequest<?> request, ByteBuffer result);

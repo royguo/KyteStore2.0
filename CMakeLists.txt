@@ -152,7 +152,7 @@ add_library(kytestore_sdk SHARED
   src/sdk/core/blob_directory.cc src/sdk/core/blob_names.cc src/sdk/core/blob_prefix.cc
   src/sdk/core/blob_connections.cc src/sdk/core/blob_sessions.cc
   src/sdk/core/blob_io.cc src/sdk/core/blob_close.cc src/sdk/core/blob_resize.cc src/sdk/core/blob_private_groups.cc
-  src/sdk/core/blob_pread.cc src/sdk/core/blob_multipread.cc src/sdk/core/blob_read_columns.cc src/sdk/core/blob_reader.cc
+  src/sdk/core/blob_read_queue.cc src/sdk/core/blob_pread.cc src/sdk/core/blob_multipread.cc src/sdk/core/blob_read_columns.cc src/sdk/core/blob_reader.cc
   src/sdk/core/blob_recovery_read.cc src/sdk/core/blob_read_batch.cc src/sdk/core/blob_read_maps.cc)
 add_library(KyteStore::sdk ALIAS kytestore_sdk)
 target_compile_features(kytestore_sdk PUBLIC cxx_std_17)

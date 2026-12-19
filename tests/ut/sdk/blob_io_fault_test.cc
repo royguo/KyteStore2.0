@@ -46,6 +46,86 @@ static BlobHandle Open(Sdk& sdk, BlobPeers& peers, BlobOpenMode mode) {
   return handle;
 }
 
+class ReadCompletion final : public BlobCompletion {
+ public:
+  ReadCompletion(std::atomic<unsigned>& sequence, const char& byte, char expected)
+      : sequence_(sequence), byte_(byte), expected_(expected) {}
+  void Done(Status status) noexcept override {
+    assert(status.ok() && byte_ == expected_);
+    position.set_value(++sequence_);
+  }
+  std::promise<unsigned> position;  // Position of this callback in the handle's delivery order.
+ private:
+  std::atomic<unsigned>& sequence_;  // Number of callbacks observed by this test.
+  const char& byte_;                 // First byte in this operation's borrowed output.
+  char expected_;                    // Byte visible through the end of this callback.
+};
+
+static void ConcurrentReads(BlobOpenMode mode, bool overlap) {
+  std::promise<void> blocked, release, second_arrived;
+  auto slow = blocked.get_future(), fast = second_arrived.get_future();
+  auto resume = release.get_future().share();
+  BlobPeers peers(Fault::Healthy, "abcdefgh");
+  peers.SetReadHook([&](uint64_t offset) {
+    if (!offset) {
+      blocked.set_value();
+      assert(resume.wait_for(5s) == std::future_status::ready);
+    } else if (offset == 2) {
+      second_arrived.set_value();
+    }
+  });
+  Sdk sdk;
+  const auto address = peers.CoordinatorAddress();
+  SdkOptions options{address};
+  options.read_timeout_ms = 10000;
+  options.read_source_timeout_ms = 5000;
+  assert(sdk.Initialize(options).ok());
+  BlobHandle reader;
+  assert(sdk.OpenBlob(BlobPeers::kId, mode, reader).ok());
+  std::atomic<unsigned> sequence{0};
+  std::array<char, 4> data{};
+  auto& target = data[overlap ? 1 : 2];
+  ReadCompletion a(sequence, data[1], 'b'), b(sequence, target, 'c');
+  auto first = a.position.get_future(), second = b.position.get_future();
+  size_t got = 0;
+  BlobReadRange ranges[] = {{2, &target, 1}, {6, &data[3], 1}};
+  assert(reader.PReadAsync(0, data.data(), 2, got, a).ok());
+  assert(slow.wait_for(3s) == std::future_status::ready);
+  assert(reader.MultiPReadAsync(ranges, 2, b).ok());
+  Callback close, rejected;
+  assert(reader.CloseAsync(close).ok());
+  size_t n = 1;
+  assert(reader.PReadAsync(1, nullptr, 0, n, rejected).code == KYTESTORE_CLOSED && !n && !rejected.calls);
+  auto observed = [&](std::string event) {
+    std::string text;
+    assert(sdk.GetMetricsText(text).ok());
+    return text.find("kytestore_sdk_blob_read_scheduler_events_total{event=\"" + event + "\"} 1\n") !=
+           std::string::npos;
+  };
+  if (!overlap) {
+    // A distinct RPC must reach the peer even in ordered mode. Only callback delivery waits.
+    assert(fast.wait_for(3s) == std::future_status::ready);
+    if (mode == BlobOpenMode::ReadOnly) {
+      assert(second.wait_for(3s) == std::future_status::ready);
+    } else {
+      // Prove that the second batch already finished IO before releasing the first.
+      const auto end = std::chrono::steady_clock::now() + 3s;
+      while (!observed("callback_wait") && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(1ms);
+      assert(observed("callback_wait"));
+    }
+  }
+  const bool early = mode == BlobOpenMode::ReadOnly && !overlap;
+  assert(!close.calls && sequence == unsigned(early));
+  reader = {};
+  release.set_value();
+  assert(close.Wait().ok());
+  assert(first.get() == (early ? 2 : 1) && second.get() == (early ? 1 : 2));
+  assert(observed("parallel_batch") == !overlap);
+  assert(got == 2 && data[0] == 'a' && target == 'c' && data[3] == 'g' && ranges[0].bytes_read == 1 &&
+         ranges[1].bytes_read == 1);
+  assert(peers.ReadMapRequests() == 1);
+}
+
 static void LostReceiptCancelsQueuedAppends() {
   const std::string payload(8192, 'a');
   std::promise<void> received, release;
@@ -200,6 +280,34 @@ static void SparseChunkRead() {
     assert(bytes[0] == data[1] && bytes[1] == data[99]);
     assert(reader.Close().ok());
   }
+}
+
+static void RefreshDuringRead() {
+  std::promise<void> entered, release;
+  auto blocked = entered.get_future(), resume = release.get_future();
+  std::atomic<bool> held{false};
+  BlobPeers peers(Fault::MultiReadNewMap, std::string(8192, 'x'));
+  peers.SetReadHook([&](uint64_t offset) {
+    if (!offset && !held.exchange(true)) {
+      entered.set_value();
+      assert(resume.wait_for(5s) == std::future_status::ready);
+    }
+  });
+  constexpr auto start = KYTESTORE_BLOB_MAX_CAPACITY_BYTES;
+  Sdk sdk;
+  auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+  size_t old_count = 0, current_count = 0;
+  char old_byte = 0, current = 0;
+  Callback done;
+  assert(reader.PReadAsync(start, &old_byte, 1, old_count, done).ok());
+  assert(blocked.wait_for(3s) == std::future_status::ready);
+  // A stale source on a different page replaces the map while the original slice is borrowed.
+  assert(reader.PRead(start + 4096, &current, 1, current_count).ok());
+  assert(current_count == 1 && current == ('x' ^ 0x55) && !done.calls);
+  release.set_value();
+  assert(done.Wait().ok() && old_count == 1 && old_byte == 'x');
+  assert(reader.PRead(start, &current, 1, current_count).ok() && current_count == 1 && current == ('x' ^ 0x55));
+  assert(peers.ReadMapRequests() == 2 && reader.Close().ok());
 }
 
 static void ScatterReadAcrossMapRefresh() {
@@ -784,12 +892,16 @@ int Entry(int, char**) {
   ExplicitRejectionAndPartialSuccess();
   SparseChunkRead();
   ScatterReadAcrossMapRefresh();
+  RefreshDuringRead();
   ErasureReadAtAndBelowQuorum();
   AlignedErasureAppendReceipts();
   ConfirmedCutRetiresWriter();
   RetryMetadataReceipt();
   LostCloseReceipt();
   InstanceBudgetIsolation();
+  ConcurrentReads(BlobOpenMode::ReadOnly, false);
+  ConcurrentReads(BlobOpenMode::ReadOnlyOrdered, false);
+  ConcurrentReads(BlobOpenMode::ReadOnly, true);
   ConditionalEof();
   ExhaustedReadRoutes();
   for (const auto temporary : {KYTESTORE_BUSY, KYTESTORE_IO_TIMEOUT, KYTESTORE_CONFLICT}) {

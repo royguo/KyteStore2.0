@@ -53,7 +53,7 @@ Status BlobIo::RunRecoveryRead(ReadAttempt& request, const ReadSlice& slice, Rep
       const auto range = plan.Range(slot);
       const auto source = slice.Source(slot);
       auto s = disks_.Read(id_, source, range.offset, out, range.length, request.probe, cooling, request.slots.get(),
-                           CacheRevision(slice, range.offset, range.length));
+                           CacheRevision(request.view, slice, range.offset, range.length));
       if (s.ok()) {
         runtime_->metrics.Served(BlobMetrics::Alternate);
         return {};

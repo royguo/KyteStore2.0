@@ -175,7 +175,7 @@ mvn install:install-file -Dfile="$sdk/bindings/java/kytestore-blob-$version.jar"
 | Initialize | `BlobClient.connect(endpoints)`, optionally with `BlobClient.Options`, or `BlobClient.fromFile(Path)` for an SDK YAML file |
 | Names and IDs | `create`, `lookup`, `hardLink`, `rename`, `unlink`, `unlinkByPrefix`, `listNames`, `list`, `delete`. Use `BlobName.of(String)` for UTF-8 and `BlobName.ofBytes(byte[])` for a byte-exact cursor or name. `BlobId.parse` and `toString` preserve both unsigned words. |
 | Layout and metadata | `CreateOptions` supports replication, EC_AW and EC_UAW. `stat` returns the published absolute EOF and first retained offset. `truncate` cuts the tail and `ftruncate` returns the retained start after releasing whole chunks. `metrics` returns OpenMetrics text. |
-| Data | `open(id, Mode.APPEND)` or `open(id, Mode.READ_ONLY)`. A successful `append` returns the absolute offset and acknowledged length. `pread` returns the available prefix and an empty array at EOF. `multiPread` returns the overall status and a result for each input range, including successful ranges in a partially failed batch. |
+| Data | `open(id, Mode.APPEND)`, `open(id, Mode.READ_ONLY)` or `open(id, Mode.READ_ONLY_ORDERED)`. A successful `append` returns the absolute offset and acknowledged length. `pread` returns the available prefix and an empty array at EOF. `multiPread` returns the overall status and a result for each input range, including successful ranges in a partially failed batch. |
 | Publication | `syncBlobMeta()` returns the confirmed absolute EOF. `syncBlobMetaAsync()` returns `CompletableFuture<Long>`. Both keep the writer open. A successful `close()` or `closeAsync()` publishes the final EOF and releases the lease. |
 
 Use nested try-with-resources for the client and its handles. Closing a client that has open handles reports `BUSY`. A failed handle close retains its state for a retry. Use `release()` to give up that local handle when the application abandons an unconfirmed close. It waits for admitted I/O and relinquishes local ownership without confirming publication.
@@ -184,6 +184,16 @@ The Java binding for SDK ABI 19 requires matching JAR, JNI and native libraries.
 
 `closeAsync()` returns `CompletableFuture<Void>`. It stops new I/O at admission. Concurrent Java close calls share the pending attempt. A successful future includes release of the native handle. A failed attempt leaves the handle available for another close. Cancelling a future only affects that observer. The binding still releases the handle on success.
 
-`appendAsync`, `preadAsync`, `multiPreadAsync`, `syncBlobMetaAsync` and `closeAsync` submit directly to the native FIFO and return a `CompletableFuture`. An admission error throws before a future is returned. A final single-operation failure completes the future exceptionally. Inspect both `BlobException.status().code()` and `causeCode()`, including the cause of a `CompletionException` from `join()`. An `OUTCOME_UNKNOWN` append may already have written bytes. Reconcile the published contents before issuing another append.
+`appendAsync`, `preadAsync`, `multiPreadAsync`, `syncBlobMetaAsync` and `closeAsync` submit to the native handle and return a `CompletableFuture`. An admission error throws before a future is returned. A final single-operation failure completes the future exceptionally. Inspect both `BlobException.status().code()` and `causeCode()`, including the cause of a `CompletionException` from `join()`. An `OUTCOME_UNKNOWN` append may already have written bytes. Reconcile the published contents before issuing another append.
+
+A `BlobClient.Mode.READ_ONLY` handle allows later reads to complete before earlier reads. Select `BlobClient.Mode.READ_ONLY_ORDERED` when the application depends on FIFO read delivery. Both modes allow parallel reads. The ordered binding also sequences asynchronous read results through the Java decoder pool. An exceptional read leaves later reads independent. An application can cancel its own observer at any time. An append handle keeps FIFO execution and publishes asynchronous append, read and metadata results in submission order. User continuations run on their chosen executors.
+
+```java
+try (var reader = client.open(id, BlobClient.Mode.READ_ONLY_ORDERED)) {
+    var first = reader.preadAsync(0, 4096);
+    var second = reader.preadAsync(8192, 4096);
+    java.util.concurrent.CompletableFuture.allOf(first, second).join();
+}
+```
 
 Append copies the input byte array before submission returns. Reads return new byte arrays. The binding owns the direct buffers and native descriptors until completion, even when the application cancels its future. Cancellation stops observation of the result and the native operation proceeds. Java continuations can safely call the SDK. The native callback enqueues a completion. The waiting caller or the Java asynchronous executor decodes the result. Data calls accept an optional timeout in milliseconds, with zero selecting the client's default. The native limit is 64 MiB per request and 128 ranges per batch.
