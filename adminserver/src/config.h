@@ -31,11 +31,15 @@ struct Config {
   Millis Freshness() const { return std::max(Millis(15s), 3 * Interval()); }
 };
 inline constexpr size_t kMaxPluginTargets = 1024;
-inline Path PluginFile(const Path& state) { return state / "plugin-targets" / "kitecache.json"; }
+enum class Plugin { KiteCache, NeoFS };
+inline Path PluginFile(const Path& state, Plugin plugin = Plugin::KiteCache) {
+  return state / "plugin-targets" / (plugin == Plugin::NeoFS ? "neofs.json" : "kitecache.json");
+}
 inline std::string Loopback(int port) { return "127.0.0.1:" + std::to_string(port); }
 std::pair<std::string, std::string> SplitAddress(std::string_view);
 void AtomicFile(const Path&, std::string_view, bool replace = true);
-void SetPluginTargets(const Path& state, const std::vector<std::string>& endpoints, bool clear);
+void SetPluginTargets(const Path& state, const std::vector<std::string>& endpoints, bool clear,
+                      Plugin plugin = Plugin::KiteCache);
 std::string Trim(std::string_view);
 std::string Lower(std::string);
 }  // namespace kyte::admin

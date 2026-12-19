@@ -90,7 +90,7 @@ std::vector<Child> PrepareMonitoring(const Config& cfg, const Path& home, const 
     }
     AtomicFile(panels / Path(file).filename(), panel);
   }
-  AtomicFile(PluginFile(state), "[]\n", false);
+  for (auto plugin : {Plugin::KiteCache, Plugin::NeoFS}) AtomicFile(PluginFile(state, plugin), "[]\n", false);
   auto prom_cfg = state / "prometheus.yml";
   auto graf_cfg = state / "grafana.ini";
   auto quote = [](const std::string& v) { return json::serialize(json::value(v)); };
@@ -98,6 +98,7 @@ std::vector<Child> PrepareMonitoring(const Config& cfg, const Path& home, const 
                               {{"DISCOVERY", quote("http://" + cfg.LocalAddress() + "/api/v1/prometheus/targets")},
                                {"LIMIT", std::to_string(kMaxPluginTargets)},
                                {"TARGETS", quote(PluginFile(state).string())},
+                               {"NEOFS_TARGETS", quote(PluginFile(state, Plugin::NeoFS).string())},
                                {"ADMIN", quote(cfg.LocalAddress())}}));
   AtomicFile(graf_cfg, Render("monitoring/grafana.ini.in", {{"PORT", std::to_string(cfg.graf_port)},
                                                             {"ROOT", cfg.Origin()},

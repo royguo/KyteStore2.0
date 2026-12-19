@@ -8,14 +8,14 @@ import subprocess
 
 def expand(expr, **filters):
     expr = expr.replace("$__rate_interval", "2m")
-    return re.sub(r"\$\{(node|disk|service|endpoint|cache_host|namespace|shard|sdk)(?::regex)?\}", lambda m: filters.get(m[1], ".*"), expr)
+    return re.sub(r"\$\{(node|disk|service|endpoint|cache_host|namespace|shard|sdk|fs_host|fs_cluster|fs_namespace|filesystem|nm)(?::regex)?\}", lambda m: filters.get(m[1], ".*"), expr)
 
 
 def verify_queries(promtool, work):
     folder = Path(__file__).resolve().parents[3] / "adminserver" / "monitoring"
     panels = {}
     rules = []
-    for name in ("cluster", "disks", "health", "control", "kitecache"):
+    for name in ("cluster", "disks", "health", "control", "kitecache", "neofs"):
         board = json.loads((folder / (name + ".json")).read_text())
         assert board["uid"] == "kytestore-" + name and "kytestore-ops" in board["tags"]
         for panel in board["panels"]:
@@ -138,6 +138,28 @@ def verify_queries(promtool, work):
     check("Writer grant changes", 1, [('{namespace_id="42",shard_id="3"}', 2)])
     check("House Cleaner interruptions", 0, [('{namespace_id="42",shard_id="3"}', 4)])
 
+    for i in range(3):
+        target = {"job": "kytestore-neofs", "kyte_plugin": "neofs", "instance": f"nm-{i}"}
+        nm = dict(target, cluster_id="9", namespace_id="42", filesystem_id="10001", nm_id=str(i))
+        series("up", target, "0+0x4" if i == 2 else "1+0x4")
+        series("kytestore_neofs_assigned_shards", nm, "3+0x4")
+        series("kytestore_neofs_rpc_requests_total", dict(nm, op="lookup"), "0+30x4")
+        series("kytestore_neofs_rpc_duration_us_total", dict(nm, op="lookup"), "0+3000x4")
+    check("NeoFS scrape health", 0, value(100), fs_host="nm-0")
+    check("Mounted shards", 0, value(6))
+    check("Mounted shards", 0, [], fs_namespace="100")
+    check("Metadata requests", 0, [('{op="lookup"}', 2)])
+    check("Mean handler latency", 0, [('{op="lookup"}', 100)], nm="0")
+    target = {"job": "kytestore-neofs", "kyte_plugin": "neofs", "instance": "app"}
+    sdk = dict(target, cluster_id="9", namespace_id="42", filesystem_id="10001", sdk_id="83")
+    series("up", target, "1+0x8")
+    series("kytestore_neofs_sdk_extent_hits_total", sdk, "0+45x4")
+    series("kytestore_neofs_sdk_extent_misses_total", sdk, "0+15x4")
+    series("kytestore_neofs_sdk_direct_write_bytes_total", sdk, "0+15360x8")
+    label = '{instance="app",sdk_id="83"}'
+    check("SDK extent cache hit rate", 0, [(label, 75)], nm="0")
+    check("SDK direct throughput", 1, [(label, 1024)], at="2m")
+    check("SDK direct throughput", 1, [], fs_namespace="100")
     spec = work / "dashboard-values.json"
     spec.write_text(json.dumps({"tests": [{"interval": "15s", "input_series": fixtures, "promql_expr_test": checks}]}))
     subprocess.run([promtool, "test", "rules", spec], check=True)

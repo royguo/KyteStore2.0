@@ -82,15 +82,15 @@ Response Api::Process(const std::string& process, Query& q) {
   r.headers.emplace("X-Kyte-Received-At", Timestamp(now));
   return r;
 }
-Response Api::KiteCache() {
+Response Api::PluginMetrics(Plugin plugin) {
   Slot slot(active_);
   // A browser cannot select scrape endpoints, forward cookies or supply PromQL.
-  auto url = "http://" + Loopback(console_.Settings().prom_port) +
-             "/api/v1/query?query=" + Escape(kAssets.at("monitoring/kitecache.promql"));
+  auto url = "http://" + Loopback(console_.Settings().prom_port) + "/api/v1/query?query=" +
+             Escape(kAssets.at(plugin == Plugin::NeoFS ? "monitoring/neofs.promql" : "monitoring/kitecache.promql"));
   auto r = Fetch(url, 8 << 20);
   boost::system::error_code ec;
   json::parse(r.body, ec);
-  if (r.status != 200 || ec) throw HttpError(502, "Cannot read current KiteCache metrics");
+  if (r.status != 200 || ec) throw HttpError(502, "Cannot read current plugin metrics");
   return {200, std::move(r.body), "application/json"};
 }
 Response Api::Grafana(const Request& request) {
@@ -113,8 +113,12 @@ Response Api::Dispatch(const Request& req, const std::string& path, Query& query
     return Response::Json(console_.Read()->ScrapeTargets(Clock::now(), cfg.Freshness()));
   if (path.starts_with("/api/v1/process/"))
     return Process(path.substr(std::string_view("/api/v1/process/").size()), query);
-  if (path == "/api/v1/plugins/kitecache" && cfg.monitoring) return KiteCache();
-  auto file = path == "/" ? "/index.html" : path == "/plugins/kitecache" ? "/kitecache.html" : path;
+  if (path == "/api/v1/plugins/kitecache" && cfg.monitoring) return PluginMetrics(Plugin::KiteCache);
+  if (path == "/api/v1/plugins/neofs" && cfg.monitoring) return PluginMetrics(Plugin::NeoFS);
+  auto file = path == "/"                    ? "/index.html"
+              : path == "/plugins/kitecache" ? "/kitecache.html"
+              : path == "/plugins/neofs"     ? "/neofs.html"
+                                             : path;
   auto it = kAssets.find("web" + file);
   if (it == kAssets.end()) throw HttpError(404, "Not found");
   return {200, std::string(it->second),

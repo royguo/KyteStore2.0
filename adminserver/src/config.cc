@@ -172,17 +172,17 @@ static std::string ManagementAddress(std::string_view endpoint) {
   if (!allowed) throw runtime_error("expected a private or loopback management IP");
   return (addr.is_v6() ? "[" + addr.to_string() + "]" : addr.to_string()) + ":" + port;
 }
-void SetPluginTargets(const Path& state, const std::vector<std::string>& endpoints, bool clear) {
+void SetPluginTargets(const Path& state, const std::vector<std::string>& endpoints, bool clear, Plugin plugin) {
   if (state.empty() || clear != endpoints.empty() || endpoints.size() > kMaxPluginTargets)
     throw runtime_error("provide 1-1024 management addresses or --clear");
   std::set<std::string> seen;
   json::array targets, groups;
   for (const auto& raw : endpoints) {
     auto dest = ManagementAddress(raw);
-    if (!seen.insert(dest).second) throw runtime_error("duplicate KiteCache scrape target");
+    if (!seen.insert(dest).second) throw runtime_error("duplicate plugin scrape target");
     targets.emplace_back(dest);
   }
   if (!clear) groups.emplace_back(json::object{{"targets", std::move(targets)}});
-  AtomicFile(PluginFile(state), json::serialize(groups) + "\n");
+  AtomicFile(PluginFile(state, plugin), json::serialize(groups) + "\n");
 }
 }  // namespace kyte::admin

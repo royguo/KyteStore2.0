@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NeoFS · KyteStore plugins</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/neofs.js"></script>
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="/"><b aria-hidden="true">K</b>KyteStore <span>/ AdminServer</span></a>
+      <nav aria-label="Console">
+        <a href="/" data-page="cluster">Cluster</a>
+        <a href="/?page=topology" data-page="topology">Topology</a>
+        <a href="/?page=ms" data-page="ms">MetaServer</a>
+        <a href="/?page=coordinator" data-page="coordinator">Coordinator</a>
+        <a href="/plugins/neofs" data-page="plugins">Plugins</a>
+        <a href="/?page=metrics" data-page="metrics">Metrics</a>
+      </nav>
+      <div id="theme" role="group" aria-label="Theme">
+        <button data-theme="dark">Dark</button><button data-theme="light">Light</button>
+      </div>
+      <time id="clock"></time>
+    </header>
+    <div id="summary" class="summary" aria-label="Global cluster status"></div>
+    <main>
+      <section class="heading">
+        <div>
+          <small>Plugins &nbsp; / &nbsp; <a href="/plugins/kitecache">KiteCache</a> &nbsp; · &nbsp; NeoFS</small>
+          <h1>NeoFS</h1>
+          <p id="stamp" class="muted" aria-live="polite">Checking monitoring…</p>
+        </div>
+        <div class="filters">
+          <label>Filesystem <select id="filesystem" aria-label="Cluster, namespace and filesystem"></select></label>
+          <a id="history" href="/?page=metrics&amp;board=neofs">NeoFS metrics →</a>
+          <button id="refresh">Refresh view</button>
+        </div>
+      </section>
+      <p id="notice" role="status" hidden></p>
+      <div id="space-state" class="bar" role="status"></div>
+      <section id="space" class="cards" aria-label="Filesystem space"></section>
+      <section class="panel">
+        <div class="bar">
+          <h2>Metadata servers</h2>
+          <span id="targets" class="muted"></span>
+          <div class="filters push">
+            <label>Shard <input id="shard-id" inputmode="numeric" type="search" placeholder="Any ID" /></label>
+            <button id="prev">Previous</button><span id="page"></span><button id="next">Next</button>
+          </div>
+        </div>
+        <p id="down" class="warn" hidden></p>
+        <div id="rows" class="scroll"></div>
+        <p class="notes">Select an endpoint for its RPC and GC history. Local counts reflect mounted shards.
+          A missing scrape does not prove lease loss. Check the Coordinator and NM logs before restarting a process.</p>
+      </section>
+      <details id="setup" class="panel plugin-setup">
+        <summary>Connect NeoFS metadata servers</summary>
+        <ol>
+          <li>Enable bundled monitoring in AdminServer. On each NM, choose a private management IPv4 address and a dedicated port.
+            For example, add <code>--metrics-ip=10.0.0.8 --metrics-port=9109</code> to the NM launch command.</li>
+          <li>Register every NM in the installed AdminServer directory, including potential owners of shard zero.
+            Use the same <code>--state</code> directory as <code>serve</code>.</li>
+        </ol>
+        <pre>./bin/kytestore-admin plugin-targets --plugin neofs 10.0.0.8:9109 10.0.0.9:9109</pre>
+        <p>This replaces only the NeoFS targets. Use <code>--clear</code> to remove them. Allow two 15-second scrapes.
+          Metadata servers report every 60 seconds by default. The soft limit never stops writes.</p>
+        <p>For SDK graphs, serve <code>GetMetricsText()</code> on a private application endpoint and include
+          that endpoint in the same list. SDKs do not start an HTTP listener.</p>
+      </details>
+    </main>
+    <footer><button id="switch-theme"><kbd>T</kbd> Theme</button><strong class="push">READ ONLY</strong></footer>
+  </body>
+</html>
