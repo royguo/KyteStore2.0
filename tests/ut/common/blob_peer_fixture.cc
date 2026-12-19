@@ -25,7 +25,7 @@ BlobPeers::BlobPeers(Fault fault, std::string data, Acknowledge acknowledge, std
       groups_(std::move(groups)),
       fault_(fault),
       data_(std::move(data)),
-      append_calls_(image_ ? image_->units.size() : 2),
+      append_calls_(image_ ? image_->units.size() : (fault == Fault::SparseTwoStalls ? 3 : 2)),
       disks_(append_calls_.size()) {
   if (groups_ && (!groups_->group_bytes || data_.empty())) throw std::invalid_argument("invalid private group image");
   for (size_t i = 0; i < disks_.size(); ++i) {
@@ -218,6 +218,7 @@ void BlobPeers::Meta(int fd) {
   auto& block = map.blocks.emplace_back();
   block.groups.push_back({first, 1});
   if (fault_ == Fault::MultiReadCrc) block.groups.back().eligible_slots = 1;
+  if (fault_ == Fault::SparseTwoStalls) map.info.replica_count = 3;
   for (size_t i = 0; i < disks_.size(); ++i) {
     block.targets.push_back({Target(i), {"127.0.0.1", disks_[i].port()}});
     if (fault_ == Fault::MissingDiskRoute && i == 0) block.targets.back().endpoint = {};
@@ -665,7 +666,7 @@ void BlobPeers::Disk(int fd, size_t i) {
         int no_short = -1;
         if (short_end_ && at + len == short_end_) short_disk_.compare_exchange_strong(no_short, static_cast<int>(i));
         const auto scripted = reply_offset_.load();
-        if (enabled_ && !replaced && at <= scripted && scripted < at + len) {
+        if (enabled_ && !replaced && scripted < at + len && (at <= scripted || at - scripted < reply_length_)) {
           read_slots_.fetch_or(uint64_t{1} << i);
           int first = -1;
           first_slot_.compare_exchange_strong(first, static_cast<int>(i));
@@ -715,7 +716,8 @@ void BlobPeers::Disk(int fd, size_t i) {
                 Codec::Decode(h, Slot::Crc) ||
             !Frame::Decode(request, std::span(items).first(count), len))
           return;
-        ++sparse_reads_;
+        sparse_ranges_ += count;
+        const auto ordinal = ++sparse_reads_;
         Frame::Results states;
         body.resize(Frame::ResultBytes(count));
         for (size_t j = 0; j < count; ++j) {
@@ -730,6 +732,15 @@ void BlobPeers::Disk(int fd, size_t i) {
         if (fault_ == Fault::SparseBadStatus && enabled_) Codec::Encode(states, 0, UINT64_MAX);
         std::memcpy(body.data(), states.data(), Frame::ResultBytes(count));
         if (fault_ == Fault::SparseBadSize && enabled_) body.pop_back();
+        if (fault_ == Fault::SparseTwoStalls) {
+          // Fail two complete frames in affinity order, even if the SDK picks a different disk first.
+          read_slots_.fetch_or(uint64_t{1} << i);
+          if (enabled_ && ordinal <= 2) {
+            ++hits_;
+            Codec::Encode(reply, Slot::OperationOrStatus, ordinal == 1 ? KYTESTORE_IO_TIMEOUT : KYTESTORE_UNAVAILABLE);
+            body.clear();
+          }
+        }
         corrupt = fault_ == Fault::SparseFrameCrc && enabled_;
       }
     } else

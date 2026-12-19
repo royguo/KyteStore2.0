@@ -119,6 +119,7 @@ class BlobIo::MultiReadPass {
     kytestore_blob_status_t result{};  // Verified completion or a failure to narrow before publishing results.
     bool tried = false;                // A direct source was eligible for this exact interval.
     bool cooling = false;              // An existing health entry suppressed the direct RPC.
+    bool stalled = false;              // A sparse replica read can retry this run after the workers join.
     bool finished = false;             // Worker ran through completion; admission can fail before it starts.
   };
   static constexpr size_t kInlineFragments = 16;
@@ -308,29 +309,46 @@ class BlobIo::MultiReadPass {
     Complete(rpc, {status.code, status.cause_code}, deadline.Expired());
   }
 
+  struct SparseFrame {
+    std::array<Rpc*, wire::MultiReadFrame::kMaxRanges> runs;  // Original jobs in ascending physical order.
+    size_t count = 0;                                         // Number of jobs selected for this frame.
+    uint64_t candidates = UINT64_MAX;                         // Slots eligible for every selected run.
+
+    void Add(Rpc& rpc, uint64_t eligible) {
+      runs[count++] = &rpc;
+      candidates &= eligible;
+    }
+  };
+
   bool Sparse(std::span<Rpc> runs) {
+    SparseFrame frame;
+    const auto primary = parts_[runs.front().first].slot;
+    for (auto& rpc : runs) {
+      frame.Add(rpc, EligibleSlots(rpc));
+      if (!(frame.candidates & ReadSources::Bit(primary))) return false;
+    }
+    return SendSparse(frame, primary);
+  }
+
+  bool SendSparse(const SparseFrame& frame, size_t slot) {
     std::array<kytestore_chunk_read_range_t, wire::MultiReadFrame::kMaxRanges> ranges;
     std::array<iovec, wire::MultiReadFrame::kMaxRanges> buffers;
-    const auto& first = parts_[runs.front().first];
+    const auto& first = parts_[frame.runs.front()->first];
     const auto& slice = groups_[first.group].slice;
-    const auto primary = first.slot;
-    uint64_t candidates = UINT64_MAX;
+    auto candidates = frame.candidates;
     size_t used = 0;
-    for (size_t i = 0; i < runs.size(); ++i) {
-      auto& rpc = runs[i];
-      candidates &= EligibleSlots(rpc);
-      if (!(candidates & ReadSources::Bit(primary))) return false;
+    for (size_t i = 0; i < frame.count; ++i) {
+      auto& rpc = *frame.runs[i];
       const auto n = Destinations(rpc, buffers.data() + used);
       ranges[i] = {parts_[rpc.first].offset, rpc.bytes, buffers.data() + used, n, KYTESTORE_INTERNAL};
       used += n;
     }
     const auto deadline = BlobDeadline::Current();
     BlobDeadline direct(deadline.Capped(deadline.Remaining() / 2));
-    auto slot = primary;
     Status status;
     bool skipped = false;
     for (;;) {
-      status = io_.disks_.MultiReadChunk(io_.id_, slice.Source(slot), {ranges.data(), runs.size()}, skipped,
+      status = io_.disks_.MultiReadChunk(io_.id_, slice.Source(slot), {ranges.data(), frame.count}, skipped,
                                          attempt_.slots.get());
       // A cooling disk did not receive this RPC. Keep the batch together if another replica can
       // serve every run. Never switch EC columns or hide range-specific failures behind a batch retry.
@@ -345,15 +363,51 @@ class BlobIo::MultiReadPass {
         status.code == KYTESTORE_UNSUPPORTED || ReadSources::IntegrityError(status.code))
       return false;
     const bool expired = deadline.Expired();
-    for (size_t i = 0; i < runs.size(); ++i) {
-      auto& rpc = runs[i];
+    for (size_t i = 0; i < frame.count; ++i) {
+      auto& rpc = *frame.runs[i];
       // Attribute any failed runs to the actual source when retrying after the worker barrier.
-      if (slot != primary)
+      if (slot != parts_[rpc.first].slot)
         for (auto& part : parts_.subspan(rpc.first, rpc.count)) part.slot = slot;
       rpc.tried = true;
       Complete(rpc, {status.ok() ? ranges[i].status : status.code, status.cause_code}, expired);
+      rpc.stalled = type_ == ReplicaType::Replica && ReadSources::Stalled(rpc.result.code) &&
+                    rpc.result.cause_code != KYTESTORE_BUSY && !expired;
     }
     return true;
+  }
+
+  // Only the owner of the read attempt mutates the fault list, after every worker has released its buffers.
+  // Each round excludes the failed disks before selecting replacements. A subset of the original frame
+  // preserves its physical order, proof boundary, vector limit and byte budget.
+  void RetryStalled(std::span<Rpc> runs) {
+    const auto& group = groups_[parts_[runs.front().first].group];
+    const auto deadline = BlobDeadline::Current();
+    while (!deadline.Expired() && std::count_if(runs.begin(), runs.end(), [](const Rpc& r) { return r.stalled; }) > 1) {
+      SparseFrame frame;
+      auto flush = [&] {
+        if (frame.count > 1 && !deadline.Expired()) SendSparse(frame, io_.disks_.Prefer(group.slice, frame.candidates));
+        frame.count = 0;
+        frame.candidates = UINT64_MAX;
+      };
+      for (auto& rpc : runs) {
+        if (!rpc.stalled) continue;
+        const auto& first = parts_[rpc.first];
+        // A single timeout excludes this disk for the whole placement. Do not exhaust the bounded
+        // fault list with one identical observation per range. If it cannot grow, use ordinary recovery.
+        auto eligible = EligibleSlots(rpc);
+        if (eligible & ReadSources::Bit(first.slot)) {
+          attempt_.Observe(group.slice.Source(first.slot), first.offset, rpc.bytes,
+                           {rpc.result.code, {}, rpc.result.cause_code}, false);
+          eligible = EligibleSlots(rpc);
+          if (eligible & ReadSources::Bit(first.slot)) return;
+        }
+        rpc.tried = rpc.stalled = false;
+        if (!eligible) continue;
+        if (!(eligible & frame.candidates)) flush();
+        frame.Add(rpc, eligible);
+      }
+      flush();
+    }
   }
 
   void Retry(const Rpc& rpc) {
@@ -465,9 +519,17 @@ class BlobIo::MultiReadPass {
     });
     // No destination is borrowed by a direct worker at this point. Only successful pieces of this group
     // may provide formal EC inputs. UAW recovery still verifies the complete adopted tail digest.
-    for (auto& job : jobs_.first(jobs)) {
-      if (!job.finished) job.result = {status.ok() ? KYTESTORE_INTERNAL : status.code, status.cause_code};
-      if (job.result.code) Retry(job);
+    for (size_t j = 0; j < jobs; j += jobs_[j].batch) {
+      auto runs = jobs_.subspan(j, jobs_[j].batch);
+      bool checked = false;
+      for (auto& job : runs) {
+        if (job.stalled && !checked) {
+          RetryStalled(runs);
+          checked = true;
+        }
+        if (!job.finished) job.result = {status.ok() ? KYTESTORE_INTERNAL : status.code, status.cause_code};
+        if (job.result.code) Retry(job);
+      }
     }
   }
 

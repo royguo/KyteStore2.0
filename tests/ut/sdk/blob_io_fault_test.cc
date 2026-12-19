@@ -282,6 +282,84 @@ static void SparseChunkRead() {
   }
 }
 
+static void SparseReplicaFailover() {
+  std::string data(32768, 'x');
+  for (size_t i = 0; i < data.size(); ++i) data[i] = char(i % 127);
+  for (bool twice : {false, true}) {
+    // A full 64-run frame used to fan out into 64 scalar reads after the first timeout.
+    BlobPeers peers(twice ? Fault::SparseTwoStalls : Fault::Healthy, data);
+    if (!twice) peers.SetReplicaReplies(0, KYTESTORE_IO_TIMEOUT, KYTESTORE_OK, data.size());
+    Sdk sdk;
+    auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+    const auto maps = peers.ReadMapRequests();
+    std::array<char, 64> bytes{};
+    std::array<BlobReadRange, 64> ranges{};
+    for (size_t i = 0; i < ranges.size(); ++i) ranges[i] = {64 * (63 - i), &bytes[i], 1};
+    Callback done;
+    assert(reader.MultiPReadAsync(ranges.data(), ranges.size(), done).ok());
+    assert(done.Wait().ok() && done.calls == 1);
+    const unsigned frames = twice ? 3 : 2;
+    assert(peers.DiskReads() == frames && peers.SparseReads() == frames);
+    assert(peers.SparseRanges() == 64 * frames && peers.ReadSlots() == (twice ? 7 : 3));
+    assert(peers.ReadMapRequests() == maps);
+    for (size_t i = 0; i < ranges.size(); ++i)
+      assert(!ranges[i].status.code && ranges[i].bytes_read == 1 && bytes[i] == data[ranges[i].offset]);
+    assert(reader.Close().ok());
+  }
+  for (auto alternate : {KYTESTORE_OK, KYTESTORE_CRC_FAILED, KYTESTORE_IO_TIMEOUT}) {
+    // A valid mixed response keeps both good neighbors. The retry includes only the two middle runs.
+    BlobPeers peers(Fault::Healthy, data);
+    peers.SetReplicaReplies(4096, KYTESTORE_IO_TIMEOUT, alternate, 4097);
+    Sdk sdk;
+    auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+    char bytes[4]{};
+    BlobReadRange ranges[] = {{8192, bytes, 1}, {0, bytes + 1, 1}, {12288, bytes + 2, 1}, {4096, bytes + 3, 1}};
+    const auto maps = peers.ReadMapRequests();
+    const auto result = reader.MultiPRead(ranges, 4);
+    assert(peers.SparseReads() == 2 && peers.SparseRanges() == 6 && peers.ReadSlots() == 3);
+    assert(peers.DiskReads() == 2);
+    const auto expected = alternate == KYTESTORE_CRC_FAILED ? KYTESTORE_UNAVAILABLE : alternate;
+    assert(result.code == expected && peers.ReadMapRequests() == maps + (expected != KYTESTORE_OK));
+    for (size_t i = 0; i < std::size(ranges); ++i) {
+      const auto& r = ranges[i];
+      if (expected && (i == 0 || i == 3)) {
+        assert(!r.bytes_read && r.status.code == expected);
+        if (alternate == KYTESTORE_CRC_FAILED) assert(r.status.cause_code == KYTESTORE_IO_TIMEOUT);
+      } else
+        assert(!r.status.code && r.bytes_read == 1 && bytes[i] == data[r.offset]);
+    }
+    assert(reader.Close().ok());
+  }
+}
+
+static void SparseLateReply() {
+  // Hold the first server inside a real RPC until the callback has consumed the other replica's data.
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  std::atomic<bool> held{false};
+  Callback done;
+  char bytes[12]{};
+  {
+    BlobPeers peers(Fault::Healthy, "0123456789abcdef");
+    peers.SetReadHook([&](uint64_t) {
+      if (!held.exchange(true)) assert(gate.wait_for(5s) == std::future_status::ready);
+    });
+    Sdk sdk;
+    auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+    const auto maps = peers.ReadMapRequests();
+    BlobReadRange ranges[] = {{9, bytes, 3}, {0, bytes + 3, 3}, {9, bytes + 6, 3}, {1, bytes + 9, 3}};
+    assert(reader.MultiPReadAsync(ranges, 4, done).ok());
+    assert(done.Wait().ok());
+    assert(held && peers.SparseReads() == 2 && peers.DiskReads() == 2 && peers.SparseRanges() == 4);
+    assert(peers.ReadMapRequests() == maps && std::string_view(bytes, sizeof(bytes)) == "9ab0129ab123");
+    for (const auto& r : ranges) assert(!r.status.code && r.bytes_read == r.length);
+    std::memset(bytes, '#', sizeof(bytes));
+    release.set_value();
+    assert(reader.Close().ok());
+  }
+  assert(done.calls == 1 && std::string_view(bytes, sizeof(bytes)) == "############");
+}
+
 static void RefreshDuringRead() {
   std::promise<void> entered, release;
   auto blocked = entered.get_future(), resume = release.get_future();
@@ -891,6 +969,8 @@ int Entry(int, char**) {
   LostReceiptCancelsQueuedAppends();
   ExplicitRejectionAndPartialSuccess();
   SparseChunkRead();
+  SparseReplicaFailover();
+  SparseLateReply();
   ScatterReadAcrossMapRefresh();
   RefreshDuringRead();
   ErasureReadAtAndBelowQuorum();
