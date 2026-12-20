@@ -155,6 +155,34 @@ Status Files::Place(File& file, std::span<const DataLog::Pending> writes) {
   return {};
 }
 
+// Both writer paths supply sorted, unique blocks. Keep the retired slices in
+// logical order until the buffered path has matched them with its cached blocks.
+Status Files::CutWrites(Inode id, File& file, std::span<const DataLog::Pending> writes,
+                        std::vector<FileExtent>& retired) {
+  ExtentIndex index(t_, id);
+  const auto blocks = file.Blocks();
+  for (size_t i = 0; i < writes.size() && writes[i].index < blocks;) {
+    const auto begin = writes[i++].index;
+    auto end = begin + 1;
+    while (i < writes.size() && writes[i].index == end) {
+      ++end;
+      ++i;
+    }
+    auto s = index.Cut(file.first, begin, std::min(end, blocks), retired);
+    if (!s.ok()) return s;
+  }
+  return {};
+}
+
+// Publish one usage edit per source Blob even for interleaved overwrites.
+// The index, usage records and writer cursor still share one journal commit.
+Status Files::ReleaseWrites(std::span<FileExtent> retired) {
+  if (retired.empty()) return {};
+  std::sort(retired.begin(), retired.end(),
+            [](const auto& a, const auto& b) { return std::tie(a.segment, a.offset) < std::tie(b.segment, b.offset); });
+  return log_.ReleaseMany(t_, retired);
+}
+
 Status Files::Discard(Inode id, File& file, uint64_t begin, uint64_t end) {
   std::vector<FileExtent> removed;
   auto s = ExtentIndex(t_, id).Cut(file.first, begin, std::min(end, file.Blocks()), removed);

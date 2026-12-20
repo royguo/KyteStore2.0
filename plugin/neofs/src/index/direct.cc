@@ -36,18 +36,10 @@ Status Files::Install(Inode id, File& file, std::span<const DataLog::Pending> wr
     file.size = 0;
     file.small.clear();
   } else {
-    for (size_t i = 0; i < writes.size();) {
-      auto start = writes[i++].index;
-      auto stop = start + 1;
-      while (i < writes.size() && writes[i].index == stop) {
-        ++i;
-        ++stop;
-      }
-      if (start < file.Blocks()) {
-        auto s = Discard(id, file, start, stop);
-        if (!s.ok()) return s;
-      }
-    }
+    std::vector<FileExtent> retired;
+    auto s = CutWrites(id, file, writes, retired);
+    if (s.ok()) s = ReleaseWrites(retired);
+    if (!s.ok()) return s;
   }
   if (!file.small.empty() && (writes.empty() || writes.front().index != 0)) return Error(KYTESTORE_CONFLICT);
   file.small.clear();
