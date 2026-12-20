@@ -6,6 +6,7 @@
 
 #include "chunkserver/disk_space.h"
 #include "chunkserver/local_chunk.h"
+#include "chunkserver/spdk_channel_budget.h"
 #include "service/partition/layout.h"
 #include "service/partition/metrics.h"
 
@@ -37,6 +38,18 @@ static void Routing() {
     }
     assert(seen.size() == 7);
   }
+}
+static void ChannelBudget() {
+  // The original 128/16 defaults exhausted both iobuf pools on the fifth RTC.
+  for (unsigned n = 1; n <= RtcRoute::kMaxWorkers; ++n) {
+    const SpdkChannelBudget budget(n);
+    assert(2 * n * budget.small <= SpdkChannelBudget::kSmall / 2);
+    assert(2 * n * budget.large <= SpdkChannelBudget::kLarge / 2);
+    assert(n * budget.io <= SpdkChannelBudget::kIo / 2 && budget.io > 0);
+  }
+  assert(SpdkChannelBudget(1).io == 64);
+  assert(SpdkChannelBudget(6).small < 128 && SpdkChannelBudget(6).large < 16);
+  assert(SpdkChannelBudget(64).large == 0);
 }
 static void Quota() {
   DiskSpace space;
@@ -156,6 +169,7 @@ static void Mount(const fs::path& dir) {
 int Entry(int argc, char** argv) {
   assert(argc == 2);
   Routing();
+  ChannelBudget();
   Quota();
   SharedMetadata();
   Accounting();

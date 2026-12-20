@@ -97,7 +97,9 @@ def reset_readers(node, count, live):
 
 
 def run(suite):
-    count = min(3, len(physical_cpus()) - 1)
+    # The fifth SPDK thread used to exhaust the shared iobuf pools. Start
+    # six on large hosts and exercise five again during crash recovery.
+    count = min(6, len(physical_cpus()) - 1)
     if count < 2:
         suite.record("multi_rtc", skipped="needs two physical RTC cores and a helper")
         return

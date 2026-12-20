@@ -16,6 +16,7 @@
 #include <exception>
 
 #include "chunkserver/chunk_recovery.h"
+#include "chunkserver/spdk_channel_budget.h"
 #include "common/fault_injection.h"
 #include "common/log.h"
 #include "common/memory/dma_pool.h"
@@ -918,8 +919,9 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
   if (root) {
     spdk_iobuf_opts buffers{};
     spdk_iobuf_get_opts(&buffers, sizeof(buffers));
-    buffers.small_pool_count = 1024;
-    buffers.large_pool_count = 128;
+    const SpdkChannelBudget cache(options.workers);
+    buffers.small_pool_count = SpdkChannelBudget::kSmall;
+    buffers.large_pool_count = SpdkChannelBudget::kLarge;
     rc = spdk_iobuf_set_opts(&buffers);
     if (!rc) rc = spdk_iobuf_initialize();
     if (rc) {
@@ -927,6 +929,15 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
       return SpdkRuntime::Error("SPDK iobuf init", rc);
     }
     p.iobuf = true;
+    spdk_accel_opts accel{};
+    spdk_accel_get_opts(&accel, sizeof(accel));
+    accel.small_cache_size = std::min(accel.small_cache_size, cache.small);
+    accel.large_cache_size = std::min(accel.large_cache_size, cache.large);
+    rc = spdk_accel_set_opts(&accel);
+    if (rc) {
+      Close();
+      return SpdkRuntime::Error("SPDK accel opts", rc);
+    }
     p.accel = true;  // initialize registers resources before reporting late failures.
     rc = spdk_accel_initialize();
     if (rc) {
@@ -935,8 +946,10 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
     }
     spdk_bdev_opts bopts{};
     spdk_bdev_get_opts(&bopts, sizeof(bopts));
-    bopts.bdev_io_pool_size = 1024;
-    bopts.bdev_io_cache_size = 64;
+    bopts.bdev_io_pool_size = SpdkChannelBudget::kIo;
+    bopts.bdev_io_cache_size = cache.io;
+    bopts.iobuf_small_cache_size = std::min(bopts.iobuf_small_cache_size, cache.small);
+    bopts.iobuf_large_cache_size = std::min(bopts.iobuf_large_cache_size, cache.large);
     rc = spdk_bdev_set_opts(&bopts);
     if (rc) {
       Close();
