@@ -5,6 +5,7 @@
 | `blob_tool` | Manage names and inspect published Blob data | Installed public C++ Blob SDK |
 | `chunk_tools` | Inspect a disk, verify a physical Chunk, request repair, inspect an offline journal | CS RPC, admin endpoint and disk metadata |
 | `admin_tool` | Check cluster health, inspect disks and Chunks, verify data, request repair and tail a local service log | Coordinator directory, MS metrics and identity-bound CS RPC |
+| `bench_tool/cs_bench` | Single-disk storage, loopback TCP and running CS measurements | In-process RTCs or the Chunk client |
 | `chunk_fio` | Single-disk sequential Append and random/sequential read | Direct C Chunk client |
 | `blob_fio` | Cluster sequential Append and random/sequential PRead | Asynchronous public C Blob SDK |
 | `aiops/skills.md` | Give an operator's own agent the commands and evidence needed to investigate a cluster | Native tools and the documentation shipped with the Server |
@@ -15,6 +16,7 @@ Point your agent at `$KYTESTORE_PREFIX/aiops/skills.md` in the Server installati
 ## Choosing a workload
 
 Use `bench_tool/` for routine performance tests, deployment sizing and comparisons between revisions.
+Start single-disk CS tests with [`cs_bench local`](bench_tool/README.md#single-disk-chunkserver). Select `loopback` for single-RTC TCP diagnostics, or `pread` and `append` for a running CS.
 The Chunk, Blob, MetaServer and Coordinator drivers prepare their workloads and report throughput and latency for the selected KyteStore operation.
 The Alibaba Cloud lab builds the same directory's `mini_cluster_bench` and runs its Append and PRead phases.
 [Workload examples](bench_tool/README.md) · [Alibaba Cloud lab](../docs/design/aliyun-lab.md)
@@ -26,7 +28,7 @@ Use `fio_tool/` when the test specifies a fio job, fio verification or an I/O-de
 Run `./build.sh` to build and package the SDK, tools, services and their runtime dependencies. The operator tools ship in `output/release/server/tools/` with the native workload drivers in its `bench_tool/` subdirectory. Use `./build.sh --debug` for debug symbols. For an existing configured build, use the targets below. The fio target on Linux builds the pinned fio 3.33 runner and the matching engine. The archive hash is verified at build time. For offline builds, pass `-DKYTE_FIO_SOURCE_DIR=/path/to/configured/fio-3.33` with its compiled `fio` and `config-host.h`. The complete package always includes both fio engines. [Build prerequisites](../docs/design/build.md) · [fio external engine interface](https://github.com/axboe/fio/blob/fio-3.33/engines/skeleton_external.c)
 
 ```sh
-cmake --build "$BUILD" --target blob_tool admin_tool chunk_tools chunk_fio blob_fio
+cmake --build "$BUILD" --target blob_tool admin_tool chunk_tools cs_bench chunk_fio blob_fio
 export PATH="$BUILD:$PATH"
 export KYTE_COORDINATOR_ENDPOINTS=127.0.0.1:17000
 ```

@@ -19,9 +19,9 @@ struct kytestore_io_stats {
   uint32_t peak;     // Highest observed concurrency.
 };
 struct kytestore_io_lane_stats {
-  uint32_t live;         // Live data-stream fibers across all target disks.
+  uint32_t live;            // Live data-stream fibers across all target disks.
   uint32_t worker_sockets;  // TCP sockets bound to RTCs other than RTC 0.
-  uint64_t idle_closed;  // Idle handlers whose sockets and stacks have been released.
+  uint64_t idle_closed;     // Idle handlers whose sockets and stacks have been released.
 };
 using kytestore_io_job = void (*)(void*, bool);
 // Process-wide Blob coordinators and their physical-unit jobs can submit work to each other.

@@ -15,7 +15,7 @@ import tempfile
 import time
 
 SUITES = {
-    "chunkserver": "chunkserver_bench",
+    "chunkserver": "cs_bench",
     "metaserver": "metaserver_postgres_bench",
     "metastore": "metastore_bench",
     "cluster": None,
@@ -98,7 +98,7 @@ def main():
     if args.backend is None:
         args.backend = "spdk-aio"
     if "KYTE_ENABLE_SPDK:BOOL=ON" not in cache:
-        p.error("chunkserver_bench requires KYTE_ENABLE_SPDK=ON")
+        p.error("cs_bench requires KYTE_ENABLE_SPDK=ON")
     if args.backend == "spdk-aio" and args.data_dir is None:
         p.error("SPDK AIO requires --data-dir on the storage mount being measured")
     if args.spdk_aio_interrupts and (args.backend != "spdk-aio" or args.mode == "repair"):
@@ -147,7 +147,7 @@ def main():
     try:
         for trial in range(-args.warmup, args.trials):
             with tempfile.TemporaryDirectory(prefix="bench-disk-", dir=data_dir) as disk:
-                command = [str(binary), "--directory", str(Path(disk).resolve())]
+                command = [str(binary), "loopback", "--directory", str(Path(disk).resolve())]
                 for key in ("backend", "mode", "channels", "batch", "threads", "bytes", "iterations", "sample_every", "client_sample_every", "report_interval", "batch_pages", "io_depth", "trace_timeout_ms"):
                     command.extend(["--" + key.replace("_", "-"), str(getattr(args, key))])
                 command.extend(["--metrics-output", str((args.output / f"trial-{trial}-stages.csv").resolve())])

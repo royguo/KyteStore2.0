@@ -101,6 +101,10 @@ All CS processes must open the same local `cpu-lock-file` (default `/dev/shm/kyt
 
 `--check-config` and `--dump-config=json` preview the placement without reserving CPUs. Concurrent starts may change the selection. Check the running process dashboard or the startup log fields `owner_cpu`, `helper_cpus`, `preferred_numa_node`, `numa_node` and `rtc_sibling_busy` for the actual placement.
 
+### Verify the disk configuration
+
+Run [`cs_bench local`](../../tools/bench_tool/README.md#single-disk-chunkserver) in an empty scratch directory on the target filesystem. The local workload derives its queue, memory and partition settings from the selected RTC count. Use `cs_bench local --directory "$KYTE_TEST_DATA" --rtc-workers 3 --dump-config=json` to inspect workload settings without mounting storage. This isolated workload ignores server environment variables. Use `cs_bench pread` against a running test CS to include its RPC queues and admission policy.
+
 ## Inspect an embedded client
 
 Call the accessor after initialization and before closing the instance. It reads local state without contacting a server or starting a management listener. In typed APIs, an explicit value equal to the initialized default can be indistinguishable from omission.

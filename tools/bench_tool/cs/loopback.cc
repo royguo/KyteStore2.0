@@ -25,10 +25,13 @@
 #include <thread>
 #include <vector>
 
+#include "aio.h"
 #include "chunkserver/spdk_chunk.h"
 #include "client/metrics.h"
 #include "common/thread_placement.h"
+#include "driver.h"
 #include "kytestore/chunk_sdk.h"
+#include "protocol/chunk_format.h"
 #include "service/maintenance_scheduler.h"
 #include "service/metrics.h"
 #include "service/store_identity.h"
@@ -46,12 +49,10 @@ class ChunkServerBenchmark {
     getrusage(RUSAGE_SELF, &r);
     return r.ru_utime.tv_sec + r.ru_utime.tv_usec / 1e6 + r.ru_stime.tv_sec + r.ru_stime.tv_usec / 1e6;
   }
-  static std::string PrepareAioImage(const std::string& directory, uint64_t bytes) {
+  static std::string PrepareAioImage(const std::filesystem::path& directory, uint64_t bytes) {
     constexpr uint64_t kMaxImageBytes = 8ULL << 30;
-    if (!std::filesystem::is_directory(directory) || !std::filesystem::is_empty(directory))
-      throw std::runtime_error("SPDK AIO requires an existing empty directory");
     if (bytes > kMaxImageBytes) throw std::runtime_error("benchmark AIO image exceeds 8 GiB");
-    const auto image = (std::filesystem::path(directory) / "device.img").string();
+    const auto image = (directory / "device.img").string();
     const int fd = ::open(image.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "create benchmark AIO image");
     const int allocated = ::posix_fallocate(fd, 0, bytes);
@@ -59,24 +60,6 @@ class ChunkServerBenchmark {
     if (allocated) throw std::system_error(allocated, std::generic_category(), "preallocate benchmark AIO image");
     if (closed) throw std::system_error(errno, std::generic_category(), "close benchmark AIO image");
     return image;
-  }
-  static void VerifyAioDirect(const std::string& image) {
-    struct stat target {};
-    if (::stat(image.c_str(), &target))
-      throw std::system_error(errno, std::generic_category(), "stat benchmark AIO image");
-    // SPDK can fall back to a buffered open. Verify its live descriptor, rather
-    // than treating the backend name or our own O_DIRECT probe as evidence.
-    bool direct = false;
-    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
-      const int fd = std::stoi(entry.path().filename().string());
-      struct stat opened {};
-      if (::fstat(fd, &opened) || opened.st_dev != target.st_dev || opened.st_ino != target.st_ino) continue;
-      const int flags = ::fcntl(fd, F_GETFL);
-      if (flags >= 0 && (flags & O_DIRECT)) direct = true;
-    }
-    if (!direct) throw std::runtime_error("SPDK AIO image was not opened with O_DIRECT");
-    std::cerr << "aio_image=" << image << " size=" << target.st_size << " allocated=" << target.st_blocks * 512
-              << " direct_io=1\n";
   }
   class Lifecycle : public ChunkLifecycle {
     uint64_t chunk_journal_sn = 0;
@@ -151,16 +134,18 @@ class ChunkServerBenchmark {
     const size_t chunks = scale ? threads * iterations : shared_chunk ? 1 : threads;
     options.memory_mib = scale ? (threads > 8 ? 2048 : 256) : 512;
     const uint64_t logical = bytes * (scale ? 1 : iterations) * (shared_chunk ? threads : 1);
-    const uint64_t physical = ((logical + kPayloadBytes - 1) / kPayloadBytes + 1) * kPageBytes;
+    const uint64_t physical = ChunkFormat::StorageBytes(logical);
     const uint64_t minimum = scale ? 1ULL << 20 : shared_chunk ? 128ULL << 20 : 4ULL << 20;
     options.chunk_bytes = std::max<uint64_t>(minimum, (physical + (1ULL << 20) - 1) / (1ULL << 20) * (1ULL << 20));
-    options.device_bytes = chunks * options.chunk_bytes + (16ULL << 20);
+    options.device_bytes = kytestore::bench::cs::ImageBytes(chunks * options.chunk_bytes, 1);
+    std::optional<kytestore::bench::cs::Scratch> scratch;
     DiskMetadataDirectory metadata;
     if (backend == "spdk-aio") {
       options.device = SpdkChunkOptions::Device::Aio;
-      options.address = PrepareAioImage(directory, options.device_bytes);
+      const auto& root = scratch.emplace(directory).path;
+      options.address = PrepareAioImage(root, options.device_bytes);
       options.format = true;
-      const auto metadata_directory = (std::filesystem::path(directory) / "meta").string();
+      const auto metadata_directory = (root / "meta").string();
       std::filesystem::create_directory(metadata_directory);
       Check(metadata.Open(metadata_directory, {}, true));
       options.disk_id = metadata.disk_id();
@@ -168,7 +153,7 @@ class ChunkServerBenchmark {
     }
     PhotonSpdkChunkFS disk;
     Check(disk.Initialize(options));
-    if (backend == "spdk-aio") VerifyAioDirect(options.address);
+    if (backend == "spdk-aio") kytestore::bench::cs::VerifyAioDirect(options.address);
     auto stats = [&] { return disk.stats(); };
     MemoryLocalKV kv;
     LocalChunkStore store(kv, disk, disk.LogicalCapacity());
@@ -400,10 +385,10 @@ class ChunkServerBenchmark {
   }
 };
 }  // namespace kytestore::benchmarks
-int main(int argc, char** argv) {
+int kytestore::bench::cs::Loopback(int argc, char** argv) {
   using kytestore::benchmarks::ChunkServerBenchmark;
   if (argc == 2 && std::string(argv[1]) == "--help") {
-    std::cout << "chunkserver_bench --backend spdk-aio|spdk-malloc --directory PATH --mode chunks|shared|scale "
+    std::cout << "cs_bench loopback --backend spdk-aio|spdk-malloc --directory PATH --mode chunks|shared|scale "
                  "--channels N --batch N --threads N --bytes N --iterations N --sample-every N --client-sample-every N "
                  "--metrics-output PATH --report-interval N --batch-pages N --max-open-handles N --force-trace-one 0|1 "
                  "--force-trace-every N --spdk-aio-interrupts 0|1\n";

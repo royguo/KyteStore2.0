@@ -16,7 +16,7 @@ Set `KYTE_TEST_DATA` to an existing writable directory on the test disk. SPDK AI
 | [KiteCache large files](../plugin/kitecache/tests/chaos/usage_chaos.py) | Automatic flush of 160 MiB, cold reopen and secondary reads of inline and separated values after a delete. Uses four 2 GiB CS images. | `./plugin/kitecache/test-chaos.sh CORE_BUILD_DIR KITECACHE_BUILD_DIR --large-files` |
 | [ut/](ut/README.md) | Deterministic unit and integration tests | `kytestore_ut` |
 | `chaos/` | Injected faults, process crashes and recovery | The five independent targets below |
-| [../tools/bench_tool/](../tools/bench_tool/README.md) | Independent performance drivers | `chunk_bench`, `ms_bench`, `coordinator_bench`, `blob_bench` |
+| [../tools/bench_tool/](../tools/bench_tool/README.md) | Independent performance drivers | `cs_bench`, `ms_bench`, `coordinator_bench`, `blob_bench` |
 | `tools/` | Operator commands, AIOps plans, both fio engines and all four benchmark entry points on a real loopback cluster | `kytestore_ut --case operator_tools` through the PostgreSQL fixture |
 
 Run `./build.sh` for a daily build. It compiles the full local unit suite in a sibling `<build-dir>-ut` tree, runs it with native PostgreSQL, and packages the production build after all tests pass. Install the test dependencies and run as a regular user. The local suite includes real Coordinator/MS/CS, the mini-cluster workload, the installed tools, Photon, SPDK and the I/O engines. Use `--skip-tests` when packaging an already tested revision. [Build prerequisites](../docs/design/build.md#prepare-a-linux-build)
@@ -247,34 +247,22 @@ The script clears coverage counters, runs the core module and SDK consumer tests
 
 To isolate UAW parity encoding from RPC and storage, run `uaw_encode_bench APPEND_BYTES STRIPES [DATA PARITY [INPUT_STRIPES]]` from the build directory. For the mini-cluster geometry, `./uaw_encode_bench 524288 35000 4 2` reuses one 512 KiB input. Append `256` to rotate through 128 MiB. The output reports elapsed microseconds per completed stripe and a checksum of the verification stripe.
 
-主性能与集成验收使用 **SPDK AIO + 实际存储挂载点上的独立镜像**。统一驱动在 SPDK 构建下默认
-选择 `spdk-aio`，并要求显式指定 `--data-dir`，避免把临时目录所在盘误当作目标盘。单机 CS 基准要求启用 SPDK。
-malloc 后端需显式选择，主要用于快速 UT、隔离 CPU/内存与调度成本的实验，其结果不作为实际存储性能验收。
+Use [`cs_bench local`](../tools/bench_tool/README.md#single-disk-chunkserver) for the single-disk storage baseline. Pass an empty scratch directory on the disk under test. The offline host runs the real partition owners, checks direct I/O and verifies the data. The operator suite exercises both this path and the TCP workloads.
 
 ```bash
-# Release build with coverage and fault injection disabled. Benchmarks are built by default.
+build-release/cs_bench local --directory "$KYTE_TEST_DATA" --rtc-workers 2 --partition-count 4
+```
+
+For repeated loopback RPC measurements, the Python driver invokes `cs_bench loopback` in a new private directory per trial and saves stage metrics, binary hashes and raw logs. The loopback fixture uses a volatile lifecycle and a single RTC. Its CSV results include both append and read. Keep coverage and fault injection disabled for performance measurements.
+
+```bash
 python3 tools/bench_tool/run.py chunkserver --build-dir build-release \
   --backend spdk-aio --data-dir "$KYTE_TEST_DATA" \
   --mode chunks --channels 8 --threads 8 --bytes 65536 --iterations 128 \
   --warmup 1 --trials 5 --output /tmp/kytestore-aio-bench
-# Create data-dir first. Auto mode exercises append aggregation on the same Chunk.
-# When running chunkserver_bench directly, pass --backend spdk-aio and a new, empty --directory.
-# Select --backend spdk-malloc for an in-memory experiment.
 ```
 
-统一驱动覆盖 SDK → C Client → RPC → ChunkFS → spdk blob → SPDK AIO（或实验用 malloc bdev）。
-同一参数集串行执行，预热不计入结果；逐次校验读取内容和自动追加 offset，记录
-吞吐、P50/P99、CPU、RSS、RPC 数、DMA/IO 计数、Busy 重试、二进制/Client SHA、构建环境。
-数据路径使用易失生命周期 fixture，不代表 journal/flush 性能或持久化 ACK。
-`chunkserver_mixed_bench` 当前保留为 malloc 上的 64 MiB 与 4 KiB 混合读取隔离实验，不作为实际存储验收；
-其他专用性能驱动仍可独立运行，并须标明实际后端。
-框架拒绝带 coverage 或 fault injection 的构建，避免混入仪表开销。
-
-AIO 基准只接受新的空目录，使用 `O_EXCL` 创建 `device.img`，预分配实际空间，镜像上限 8 GiB；
-不会打开已有镜像或裸盘。初始化后检查 SPDK 实际持有的镜像 fd 必须带 `O_DIRECT`，拒绝缓冲 IO 回退。
-镜像创建、预分配、Blobstore 格式化和 Chunk 创建在计时区外；首次写入的 ext4 extent 转换等仍可能在计时区内。
-统一驱动每轮清理自己创建的临时目录，原始日志、指标和结果保留在 output。AIO 仍经过文件系统/内核，
-不等同于 SPDK NVMe 直通；O_DIRECT 也不能排除宿主机或设备缓存。
+The AIO loopback fixture preallocates a private image of up to 8 GiB. Both paths use the kernel filesystem and check the live `O_DIRECT` descriptors. Host or device caches can still affect the measurements. Reserve `--backend spdk-malloc` and the separate `chunkserver_mixed_bench` for CPU and scheduling experiments.
 
 ### Local disk baseline
 
@@ -369,7 +357,7 @@ Client 计时与队列回归：`kytestore_ut --filter client_metrics` 验证排�
 分离、writer wait。`photon_read_snapshot` 验证 tail wait，包括失败清理。
 设置 `KYTESTORE_TEST_PROMETHEUS` 后，`metrics_process` 会同时验证服务端 Remote Write、
 服务端 HTTP OpenMetrics 与 SDK 通过应用 exporter 暴露的 OpenMetrics 能被真实 Prometheus 查询。
-`chunkserver_bench --client-sample-every 0|1|64` 与服务端 `--sample-every` 独立控制；
+`cs_bench loopback --client-sample-every 0|1|64` 与服务端 `--sample-every` 独立控制；
 `--metrics-output` 包含 Client 请求/组阶段和队列高水位。
 多轮证据和复现方法见 Client 性能报告 (historical, `v2.0.2:docs/benchmarks/observability.md#client-metrics-performance`)。
 

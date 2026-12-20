@@ -411,6 +411,16 @@ struct PartitionRuntime::Impl {
 PartitionRuntime::PartitionRuntime(const ChunkServerConfig& c, const DiskLayout& l, ChunkServerHost::BackendFactory& f)
     : impl_(std::make_unique<Impl>(c, l, f)) {}
 PartitionRuntime::~PartitionRuntime() { Stop(); }
+Result PartitionRuntime::Invoke(unsigned owner, const ChunkServerHost::OwnerTask& task) {
+  if (!impl_->serving || impl_->draining || owner >= impl_->workers)
+    return {Code::kInvalidArgument, "inactive RTC owner"};
+  auto& worker = *impl_->all[owner];
+  return worker.Invoke([&] {
+    std::vector<LocalChunkStore*> stores;
+    for (const auto& partition : worker.local->routing.local) stores.push_back(partition.store);
+    return task(stores);
+  });
+}
 Result PartitionRuntime::Update(const ChunkServerConfig& c) {
   for (auto& w : impl_->all) {
     auto status = w->Invoke([&]() -> Result {

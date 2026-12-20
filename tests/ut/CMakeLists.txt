@@ -308,7 +308,7 @@ if(KYTE_TEST_POSTGRES_INTEGRATION)
     add_subdirectory("${PROJECT_SOURCE_DIR}/adminserver" "${PROJECT_BINARY_DIR}/adminserver")
     add_dependencies(kytestore_ut kytestore-admin kyte_admin_ut)
     target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_CLUSTER_ADMIN="$<TARGET_FILE:kytestore-admin>")
-    add_dependencies(kytestore_ut blob_tool admin_tool chunk_tools blob_bench coordinator_bench ms_bench chunk_bench)
+    add_dependencies(kytestore_ut blob_tool admin_tool chunk_tools blob_bench coordinator_bench ms_bench cs_bench)
     target_compile_definitions(kytestore_ut PRIVATE KYTE_TEST_BLOB_TOOL="$<TARGET_FILE:blob_tool>"
       KYTE_TEST_ADMIN_TOOL="$<TARGET_FILE:admin_tool>")
     if(TARGET fio_tool_runner)

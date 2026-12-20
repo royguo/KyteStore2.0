@@ -11,6 +11,7 @@ class PartitionRuntime {
   PartitionRuntime(const ChunkServerConfig&, const DiskLayout&, ChunkServerHost::BackendFactory&);
   ~PartitionRuntime();
   Result Start(PhotonChunkServer&, LocalChunkStore&, ChunkRepairer*, ChunkServerMembership&);
+  Result Invoke(unsigned owner, const ChunkServerHost::OwnerTask& task);
   Result Update(const ChunkServerConfig&);
   bool Healthy() const;
   void Stop();

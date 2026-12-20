@@ -4,8 +4,9 @@ Run from an unpacked KyteStore package, or build the four named CMake targets an
 
 | Driver | Target and workload |
 | --- | --- |
-| `chunk_bench local` | Starts the single-disk data path against an **empty** scratch directory on a direct-I/O filesystem. Exercises SPDK AIO, queue depth and owner CPU. Uses the adjacent `chunkserver_bench` driver. |
-| `chunk_bench append\|pread` | Direct C client to one running CS. Each worker creates its own numeric Chunk starting at `--first-id`. A collision fails. Cleanup only targets acknowledged local UIDs. |
+| [`cs_bench local`](#single-disk-chunkserver) | Primary single-disk measurement. Run verified random reads or appends directly on the owning RTCs with the production journal, partition layout and SPDK AIO. |
+| `cs_bench loopback` | Measure single-RTC TCP, client queues and RPC stage counters. Uses a volatile lifecycle fixture. |
+| `cs_bench append\|pread` | Direct C client to one running CS. Each worker creates its own numeric Chunk starting at `--first-id`. A collision fails. Cleanup only targets acknowledged local UIDs. |
 | `coordinator_bench discover\|disks\|resolve\|heartbeat` | Native RPC to one or more Coordinator seeds. Resolve requires the observed node and disk IDs. Heartbeat requires `--test-endpoint IP:FIRST_PORT` on a **disposable Coordinator**. It registers one synthetic ineligible disk per worker. The short leases expire and their normal registration history remains. |
 | `ms_bench create\|lookup\|stat` | Public SDK catalog RPC through discovered MS endpoints. Uses fresh names and cleans up acknowledged objects. |
 | `ms_bench groups` | Isolated Group preparation/publication and optional Seal drain, using two service instances inside one process, real PostgreSQL and scripted Coordinator/CS. Set `KYTE_PG_HOST`, `KYTE_PG_PORT`, `KYTE_PG_USER`, `KYTE_PG_DATABASE` for a disposable empty database. The driver applies the MS schema. |
@@ -14,12 +15,12 @@ Run from an unpacked KyteStore package, or build the four named CMake targets an
 ```sh
 p=output/release/server
 mkdir -p /data00/kyte-calibration-empty
-"$p/tools/bench_tool/chunk_bench" local --directory /data00/kyte-calibration-empty --threads 4 --io-depth 32 --iterations 64 --bytes 65536
+"$p/tools/bench_tool/cs_bench" local --directory /data00/kyte-calibration-empty
 export KYTE_COORDINATOR_ENDPOINTS=10.0.0.1:17000
 "$p/tools/bench_tool/coordinator_bench" discover --workers 16 --operations 1000
 "$p/tools/bench_tool/ms_bench" create --workers 16 --operations 100
 "$p/tools/bench_tool/ms_bench" groups uaw4_2 8 32 --drain-seals
-"$p/tools/bench_tool/chunk_bench" append --endpoint 10.0.0.2:19000 --first-id 9000000000 --bytes 4096 --workers 4 --operations 128
+"$p/tools/bench_tool/cs_bench" append --endpoint 10.0.0.2:19000 --first-id 9000000000 --bytes 4096 --workers 4 --operations 128
 "$p/tools/bench_tool/blob_bench" pread --layout ec-uaw --data 4 --parity 2 --stripe 262144 --bytes 65536 --working-set 64 --workers 8 --operations 200 --verify after
 ```
 
@@ -28,6 +29,38 @@ Remote workloads are closed-loop. Each worker has one logical call outstanding. 
 Remote drivers accept `--seed`, `--fault-ppm`, `--delay-ppm` and `--delay-us`. Probabilities range from 0 to 1,000,000. A selected fault drops the operation at the generator before dispatch. A selected delay contributes to measured latency. Actual server faults use the [chaos suites](../../tests/README.md). JSON output reports successful calls, logical bytes, injected skips, observed errors and P50/P99 in microseconds. Any unexpected RPC result or byte mismatch exits nonzero. PRead verifies every measured read by default. Use `--verify after` to compare the entire prepared working set outside the timed interval. Every successful Append is read back after measurement. Specialized local and Group workloads accept their own options and report phase-specific results.
 
 The complete package also installs the specialized native benchmarks built for its enabled engines, and the metastore comparison driver. Source-tree Python campaigns for comparing revisions or launching CI fixtures are kept alongside the drivers in this directory. Optional comparison backends for metastore_bench require their respective database clients.
+
+## Single-disk ChunkServer
+
+Start with `cs_bench local` on a dedicated test disk. Build with SPDK enabled and use a Release build with coverage and fault injection disabled for performance comparisons. The standalone command needs one free physical core per RTC and a separate helper. It uses the CS placement policy and shared CPU reservation file. No running CS, Coordinator, MS or database is required.
+
+Choose an **existing empty directory** on the target filesystem. For SPDK AIO both local commands use a new private subdirectory, check the live image descriptors for `O_DIRECT` and remove their own temporary files on exit. A hard kill can leave a `cs-bench-*` directory. Verify ownership before removing it. Never use a live CS data directory.
+
+```sh
+cs=output/release/server/tools/bench_tool/cs_bench
+# Set KYTE_TEST_DATA to the empty directory on the test disk.
+"$cs" local --directory "$KYTE_TEST_DATA"
+"$cs" local --directory "$KYTE_TEST_DATA" --operation append --bytes 65536
+"$cs" local --help
+```
+
+The default random read measures 4 KiB requests against four sealed 16 MiB Chunks per partition, one partition per RTC and one RTC. Each caller picks a random owned Chunk and aligned offset. Every returned byte is checked, including a marker derived from the Chunk ID and offset. A one-second warmup precedes the five-second measurement. Override the windows with `--warmup-ms` and `--duration-ms`, or use `--iterations N` for N measured reads per caller. Append fills the working set once with a single writer per Chunk. Create, Seal and full readback are outside the append timer.
+
+For a 3 GiB working set on 12 RTCs, the following command resolves to 192 callers, 240 disk slots and event-driven AIO. Use `--dump-config=json` to inspect the derived settings without opening the disk. Keep `--partition-count`, `--chunks-per-partition`, `--concurrency` and `--io-depth` fixed when comparing different numbers of RTCs. The CS divides device slots evenly with integer division. Use a multiple of the worker count.
+
+```sh
+"$cs" local --directory "$KYTE_TEST_DATA" --rtc-workers 12 --partition-count 12 --chunks-per-partition 16
+```
+
+The local JSON record reports successful logical operations per second in `ops_s`, payload MiB/s, latency percentiles in microseconds, average CS pages spanned per call, process CPU usage in cores and completions drained after the timed window. The last histogram bin includes all latencies of 100,000 μs or longer. Failed verification or I/O exits nonzero. The average page count describes the CS layout. Use device counters for actual physical IOPS. With 4,082 payload bytes per page, a 4 KiB logical read usually spans two pages. Compare against fio 8 KiB direct random reads at matching total queue depth and report the starting offset alignment separately.
+
+Choose the next measurement by the cost you want to include.
+
+| Question | Command |
+| --- | --- |
+| How much does the in-process client and loopback TCP path cost? | `cs_bench loopback --directory "$KYTE_TEST_DATA" --threads 4 --iterations 128` reports append and read CSV rows. The source-tree `run.py chunkserver` modes `chunks`, `shared` and `scale` use this path. |
+| How fast is a real CS over TCP with its configured RTCs and backpressure? | Use `cs_bench pread` or `cs_bench append` with a test endpoint and an unused ID range. The load generator can run on the same or a different host. |
+| What can the application achieve through the public SDK? | Use `blob_bench` against a deployed cluster. Compare payload bandwidth with a separate network baseline in the same direction. |
 
 ### Single-SDK Blob creation throughput
 

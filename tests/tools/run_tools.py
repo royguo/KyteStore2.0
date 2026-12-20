@@ -42,9 +42,13 @@ def verify_fdb_trace_directory(repo):
 
 def main(coordinator, ms, cs, blob, admin, *fio):
     from admin_package import verify
+    from cs_bench_test import verify as verify_cs_bench
     repo = Path(__file__).resolve().parents[2]
     verify_fdb_trace_directory(repo)
     verify(repo)
+    tools = Path(admin).parent
+    field = tools / "bench_tool" if tools.name in ("bin", "tools") else tools
+    verify_cs_bench(field / "cs_bench")
     run(coordinator, "schema", "apply", f"--cluster-id={TEST_CLUSTER_ID}")
     with ExitStack() as stack:
         token = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "admin"
@@ -74,8 +78,6 @@ def main(coordinator, ms, cs, blob, admin, *fio):
         run(admin, "disk", "--node-id", node, "--disk-id", "f"*32, ok=False)
         assert "health=ok" in run(admin, "health", "--min-writable", "1")
         assert "health=degraded" in run(admin, "health", "--min-writable", "2", ok=False)
-        tools = Path(admin).parent
-        field = tools / "bench_tool" if tools.name in ("bin", "tools") else tools
         aiops = tools.parent / "aiops/aiops" if tools.name in ("bin", "tools") else Path(__file__).resolve().parents[2] / "tools/aiops/aiops.py"
         health = json.dumps(dict(version=1, action="health", args={}))
         assert "health" in json.loads(run(aiops, "capabilities"))["actions"]
@@ -200,7 +202,8 @@ def main(coordinator, ms, cs, blob, admin, *fio):
         opts = ["--workers","2","--operations","3","--delay-us","25"]
         for name, mode, flags in (
                 ("coordinator", "discover", []), ("coordinator", "heartbeat", ["--test-endpoint", "127.0.0.1:61000"]), ("ms", "create", []),
-                ("chunk", "append", ["--endpoint", endpoint, "--first-id", "8800000200", "--bytes", "4096"]),
+                ("cs", "append", ["--endpoint", endpoint, "--first-id", "8800000200", "--bytes", "4096"]),
+                ("cs", "pread", ["--endpoint", endpoint, "--first-id", "8800000210", "--working-set", "4"]),
                 ("blob", "pread", ["--working-set", "3", "--copies", "1", "--bytes", "4096", "--verify", "after", "--io-threads", "2"])):
             row = json.loads(run(field / (name + "_bench"), mode, *flags, *opts))
             assert row["successful"] == row["delayed"] == 6 and row["errors"] == 0, row

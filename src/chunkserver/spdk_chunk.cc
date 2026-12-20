@@ -113,16 +113,16 @@ struct PhotonSpdkChunkFS::Impl {
   inline static thread_local Impl* local_engine = nullptr;
   inline static spdk_thread* app_thread = nullptr;
   Impl* engine = this;
-  bool claimed = false;                            // Process has claimed the SPDK runtime.
-  bool env = false;                                // SPDK environment initialization succeeded.
-  bool threads = false;                            // SPDK thread library has started.
-  bool iobuf = false;                              // I/O buffer library has started.
-  bool accel = false;                              // Acceleration subsystem has started.
-  bool bdev = false;                               // Block-device subsystem has started.
-  bool running = false;                            // Backend polling loop should continue.
-  bool ready = false;                              // Blobstore is initialized for I/O.
-  bool removed = false;                            // Underlying block device reported removal.
-  bool closing = false;                            // Backend shutdown has begun.
+  bool claimed = false;  // Process has claimed the SPDK runtime.
+  bool env = false;      // SPDK environment initialization succeeded.
+  bool threads = false;  // SPDK thread library has started.
+  bool iobuf = false;    // I/O buffer library has started.
+  bool accel = false;    // Acceleration subsystem has started.
+  bool bdev = false;     // Block-device subsystem has started.
+  bool running = false;  // Backend polling loop should continue.
+  bool ready = false;    // Blobstore is initialized for I/O.
+  bool removed = false;  // Underlying block device reported removal.
+  bool closing = false;  // Backend shutdown has begun.
   uint64_t ClustersFor(uint64_t length) const {
     return 1 + (ChunkFormat::StorageBytes(length) - 1) / spdk_bs_get_cluster_size(bs);
   }
