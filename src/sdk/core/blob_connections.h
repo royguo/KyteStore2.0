@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <vector>
 
 #ifdef KYTE_BLOB_DATA_CLIENT
 #include "client/chunk_cache.h"
@@ -14,6 +15,7 @@
 #include "blob_condition.h"
 #include "blob_directory.h"
 #include "blob_disk_health.h"
+#include "blob_io_plan.h"
 #include "blob_metrics.h"
 #include "blob_read_health.h"
 #include "blob_rpc_slots.h"
@@ -26,7 +28,8 @@ class BlobConnections {
  public:
   BlobConnections(BlobRuntime& owner, BlobDirectory& directory, BlobMetrics& metrics, memory::InstanceBudget& memory,
                   uint32_t timeout_ms, uint32_t cooldown_ms, uint32_t threads, uint32_t depth, uint32_t lanes,
-                  TransportProtocol transport_protocol = TransportProtocol::kTCP, kytestore_rdma_params_t rdma = {})
+                  TransportProtocol transport_protocol = TransportProtocol::kTCP, kytestore_rdma_params_t rdma = {},
+                  bool distribute_reads = false)
       : owner_(owner),
         directory_(directory),
         metrics_(metrics),
@@ -37,6 +40,7 @@ class BlobConnections {
         threads_(threads),
         depth_(depth),
         lanes_(std::min(depth, lanes ? lanes : uint32_t{KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK})),
+        workers_per_disk_(distribute_reads ? BlobIoPlan::Workers(threads_, depth_, lanes_) : 1),
         transport_protocol_(transport_protocol),
         rdma_(rdma),
         pool_charge_(memory) {}
@@ -105,6 +109,7 @@ class BlobConnections {
   Status CheckDisk(BlobId, const Unit&, const std::shared_ptr<ChunkSdk>& bound = {}, bool last_read_source = false);
   void ObserveDiskFailure(BlobId, const Unit&, kytestore_status_t cause) noexcept;
   uint32_t PerDiskLimit() const { return lanes_; }
+  uint32_t WorkersPerDisk() const { return workers_per_disk_; }
   size_t RpcLimit() const { return depth_; }
   static constexpr size_t kMaxReadBatches = 16;
   // Allow a second batch per network thread while the first waits for a reply. The disk
@@ -114,32 +119,42 @@ class BlobConnections {
     health_.Finish({}, source, at, length, KYTESTORE_CRC_FAILED);
   }
   Status Get(const ChunkServerTarget&, const ChunkServerEndpoint&, BlobId, std::shared_ptr<ChunkSdk>&,
-             bool* dialed = nullptr);
+             bool* dialed = nullptr, bool read = false);
   Status ProbeAndSetParams(kytestore_rdma_qp_info_t* applied);
   Status NotifySeals(BlobId, const ChunkServerTarget&, const ChunkServerEndpoint&, std::span<const protocol::DiskSeal>);
   Status NotifyDelete(BlobId, const kyte::meta::DetachedUnit&);
   unsigned Prefer(const kyte::meta::ReadSlice&, uint64_t candidates);
 
  private:
+  struct Binding {
+    std::shared_ptr<ChunkSdk> client;  // One dispatcher and its event-loop-local sockets.
+    Status status;                     // Result shared by all waiters for this particular dial.
+    BlobCondition ready;               // Wakes concurrent callers after binding the target.
+    bool connecting = true;            // Only the inserting caller opens the client.
+  };
   struct Entry {
-    static size_t Reservation(const ChunkServerTarget& target) {
-      return sizeof(Entry) + target.node_id.size() + target.disk_id.size() + 192;
+    using Slot = std::shared_ptr<Binding>;
+    static size_t Reservation(const ChunkServerTarget& target, uint32_t count) {
+      return sizeof(Entry) + target.node_id.size() + target.disk_id.size() + 192 +
+             count * (sizeof(Slot) + sizeof(Binding) + 32);
     }
-    Entry(std::string node, uint64_t score, memory::InstanceBudget::Lease credit)
-        : charge(std::move(credit)), node_id(std::move(node)), rank(score) {}
-    memory::InstanceBudget::Lease charge;  // Memory reservation for this cached connection.
+    Entry(std::string node, uint64_t score, memory::InstanceBudget::Lease credit, uint32_t count)
+        : charge(std::move(credit)), node_id(std::move(node)), rank(score), workers(count) {}
+    uint32_t Select(uint64_t blob, bool read, uint32_t lanes, uint32_t depth) const;
+    bool Idle() const;
+    memory::InstanceBudget::Lease charge;  // Cache entry and binding metadata for this disk.
     std::string node_id;                   // Expected owner of the disk.
     uint64_t rank;                         // SDK-local preference among equivalent sources.
-    std::shared_ptr<ChunkSdk> client;      // Shared bound Chunk Client.
-    Status status;                         // Outcome of the connection attempt.
-    BlobCondition ready;                   // Notifies concurrent callers waiting for the dial.
-    bool connecting = true;                // One caller is establishing the connection.
+    std::shared_ptr<std::atomic<uint32_t>> warm =
+        std::make_shared<std::atomic<uint32_t>>(0);  // Workers with a live lane.
+    std::vector<Slot> workers;  // Fixed lane partitions. A null slot consumes no socket or dispatcher.
+    uint32_t bound = 0;         // Successfully connected dispatchers in this disk generation.
   };
   void RequestCheck(BlobId, const Unit&, uint64_t read_end) noexcept;
   std::shared_ptr<Entry> RetireIdle();  // Caller holds mutex_; destroy the result outside the lock.
   Status ProbeDisk(const kyte::coordinator::LiveDisk&, kytestore_rdma_qp_info_t&);
-  Status Connect(const ChunkServerTarget&, ChunkServerEndpoint, BlobId, std::shared_ptr<ChunkSdk>&, bool*,
-                 kytestore_rdma_qp_info_t* applied = nullptr);
+  Status Connect(const ChunkServerTarget&, ChunkServerEndpoint, BlobId, const Entry&, uint32_t index,
+                 std::shared_ptr<ChunkSdk>&, bool*, kytestore_rdma_qp_info_t* applied = nullptr);
   static constexpr uint64_t kIdleStreamUs = 1'000'000;
   BlobRuntime& owner_;
   BlobDirectory& directory_;
@@ -149,6 +164,7 @@ class BlobConnections {
   BlobReadHealth health_;
   BlobDiskHealth disk_health_;
   const uint32_t threads_, depth_, lanes_;
+  const uint32_t workers_per_disk_;             // Legacy clients keep a single event loop per disk.
   const TransportProtocol transport_protocol_;  // Startup protocol shared by this instance's lanes.
   const kytestore_rdma_params_t rdma_;          // Immutable hints for this SDK, including later reconnects.
   memory::InstanceBudget::Lease pool_charge_;

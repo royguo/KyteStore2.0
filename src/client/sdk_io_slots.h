@@ -21,7 +21,7 @@ struct kytestore_io_pool {
   std::atomic<uint32_t> active{};                                     // Current physical RPC count.
   std::atomic<uint32_t> peak{};                                       // Maximum simultaneous physical RPCs seen.
   const uint32_t depth;                    // SDK-wide physical RPC permits shared by all disks.
-  std::atomic<uint32_t> live_disks{};      // Disk dispatchers holding at least one live stream.
+  std::atomic<uint32_t> live_disks{};      // Disks holding at least one live stream, across all their dispatchers.
   std::atomic<uint32_t> live_lanes{};      // Live stream handlers across pool workers.
   std::atomic<uint32_t> worker_sockets{};  // Lazily bound secondary RTC sockets.
   std::atomic<uint64_t> idle_closed{};     // Idle handlers released by their disk's dispatcher.

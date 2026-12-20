@@ -1,0 +1,49 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+
+#include "kytestore/c/blob.h"
+#include "kytestore/c/io_limits.h"
+
+namespace kytestore::blob {
+// Size the network pool once per SDK. Leave at least half of a caller's budget
+// for maps, request stacks, additional disks and the application's IO windows.
+struct BlobIoPlan {
+  static constexpr uint64_t kDispatcherBytes = (256U << 10) + KYTESTORE_CLIENT_DISPATCH_STACK_BYTES;
+  static constexpr uint64_t ThreadBytes(uint64_t stack) {
+    return stack > UINT64_MAX - 4096 ? UINT64_MAX : stack + 4096;
+  }
+  uint32_t threads;    // Maximum network event loops. Zero rejects an infeasible explicit budget.
+  const char* reason;  // Limiting input for startup diagnostics.
+
+  static constexpr BlobIoPlan Resolve(uint32_t cpus, uint64_t memory, uint64_t stack, uint32_t depth,
+                                      uint32_t requested) {
+    if (requested > KYTESTORE_BLOB_MAX_IO_THREADS) return {0, "io-threads"};
+    // Clients without a CPU budget retain the original lazy reservation and error semantics.
+    if (!cpus)
+      return {requested ? requested : uint32_t{KYTESTORE_BLOB_DEFAULT_IO_THREADS}, requested ? "explicit" : "default"};
+    if (!memory) memory = KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES;
+    if (!depth) depth = KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS;
+    constexpr uint64_t extra =
+        kDispatcherBytes + KYTESTORE_DATA_CONNECTION_STACK_BYTES + KYTESTORE_DATA_SOCKET_ALLOWANCE_BYTES;
+    const auto bytes = ThreadBytes(stack);
+    const auto fit = bytes > UINT64_MAX - extra ? 0 : (memory / 2) / (bytes + extra);
+    const auto limit = std::min({cpus, depth, uint32_t{KYTESTORE_BLOB_MAX_IO_THREADS}});
+    if (requested) return {requested <= std::min<uint64_t>(fit, limit) ? requested : 0, "explicit"};
+    if (fit < limit) return {static_cast<uint32_t>(fit), "max-memory-bytes"};
+    return {limit, limit == cpus ? "cpu-budget" : limit == depth ? "max-inflight-rpcs" : "SDK worker limit"};
+  }
+
+  // Lanes belong to one disk across all of its dispatchers. Allocate every
+  // remainder lane once and keep all partitions nonempty.
+  static constexpr uint32_t Workers(uint32_t threads, uint32_t depth, uint32_t lanes) {
+    // If the disk can occupy the entire SDK, one dispatcher needs at least
+    // two lanes. It can then yield one to a peer without parking its queue.
+    return std::min({threads, lanes, std::max(1U, depth - 1)});
+  }
+  static constexpr uint32_t Lanes(uint32_t total, uint32_t workers, uint32_t index) {
+    return total / workers + (index < total % workers);
+  }
+};
+}  // namespace kytestore::blob

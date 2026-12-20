@@ -62,12 +62,12 @@ class DiskContract : public BlobPeers {
               << " ms_checks=" << check_hints_ << " ms_stat=" << map_reads_ << '\n';
   }
 
-  void SlowDiskTrial(const std::string& addr, uint32_t depth) {
+  void SlowDiskTrial(const std::string& addr, uint32_t depth, uint32_t workers = 1) {
     using namespace blob_assertions;
     Sdk sdk;
     SdkOptions opts{addr, 5000, 3000, 100};
     opts.read_timeout_ms = 3000;  // The gate deliberately holds a healthy source while checking the shared depth.
-    opts.io_threads = 1;
+    opts.cpu_budget = workers;
     opts.max_inflight_rpcs = depth;
     Check(sdk.Initialize(opts), "initialize a bounded network owner");
     const std::string_view expected(data_.data(), 4096);
@@ -80,7 +80,8 @@ class DiskContract : public BlobPeers {
     {
       std::lock_guard lock(gate_mutex_);
       hold_disk_ = true;
-      slow_arrived_ = healthy_arrived_ = false;
+      slow_arrived_ = 0;
+      healthy_arrived_ = false;
     }
     std::array<Completion, 5> done;
     std::array<std::array<char, 4096>, 5> buffers{};
@@ -88,9 +89,19 @@ class DiskContract : public BlobPeers {
     auto submit = [&](size_t i) {
       Check(handles[i].PReadAsync(0, buffers[i].data(), buffers[i].size(), sizes[i], done[i]), "submit isolation read");
     };
-    for (size_t i = 0; i < 4; ++i) submit(i);
+    // Fill the hot disk in steps so the next read must expand beyond a busy worker.
+    // The last permit has to remain available to the already warm healthy disk.
+    const auto target = depth > 1 ? depth - 1 : 1;
     std::unique_lock lock(gate_mutex_);
-    const bool slow = gate_.wait_for(lock, std::chrono::seconds(1), [&] { return slow_arrived_; });
+    bool slow = true;
+    for (size_t i = 0; i < 4; ++i) {
+      lock.unlock();
+      submit(i);
+      lock.lock();
+      if (i < target) slow &= gate_.wait_for(lock, std::chrono::milliseconds(400), [&] { return slow_arrived_ > i; });
+    }
+    if (workers > 1)
+      slow &= !gate_.wait_for(lock, std::chrono::milliseconds(50), [&] { return slow_arrived_ > target; });
     lock.unlock();
     submit(4);
     lock.lock();
@@ -110,7 +121,10 @@ class DiskContract : public BlobPeers {
     }
     std::string metrics;
     Check(sdk.GetMetricsText(metrics), "isolation limits");
-    Require(slow && healthy == (depth > 1) && metrics.find("kytestore_sdk_blob_io_threads 1\n") != std::string::npos &&
+    Require(slow && healthy == (depth > 1) &&
+                metrics.find("kytestore_sdk_blob_io_threads " + std::to_string(workers) + "\n") != std::string::npos &&
+                metrics.find("kytestore_sdk_blob_dispatchers_per_disk_peak " + std::to_string(workers) + "\n") !=
+                    std::string::npos &&
                 metrics.find("kytestore_sdk_blob_inflight_rpcs_peak " + std::to_string(depth) + "\n") !=
                     std::string::npos &&
                 metrics.find("kytestore_sdk_blob_inflight_rpcs 0\n") != std::string::npos,

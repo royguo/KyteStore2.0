@@ -6,6 +6,7 @@
 #ifdef KYTE_BLOB_DATA_CLIENT
 #include <algorithm>
 #include <bit>
+#include <climits>
 
 #include "blob_cached_read.h"
 #include "client/pooled_chunk_client.h"
@@ -14,16 +15,55 @@ namespace kytestore::blob {
 using kyte::meta::ReadSlice;
 
 struct BlobDiskConnection : client::PooledChunkClient {
-  memory::InstanceBudget::Lease charge;    // SDK memory reservation retained with this disk connection.
-  kytestore_resolver_config_t resolver{};  // Coordinator resolver configuration used on reconnect.
+  memory::InstanceBudget::Lease charge;         // SDK memory reservation retained with this disk connection.
+  std::shared_ptr<std::atomic<uint32_t>> warm;  // The pool may retire its binding before this client drains.
+  kytestore_resolver_config_t resolver{};       // Coordinator resolver configuration used on reconnect.
   BlobRpcSlots notification_sends{1,
                                   {}};  // Serialize one-way packets to this disk within the SDK's bounded job budget.
   ~BlobDiskConnection() { Close(); }
 };
+bool BlobConnections::Entry::Idle() const {
+  return std::all_of(workers.begin(), workers.end(),
+                     [](const auto& slot) { return !slot || (!slot->connecting && slot->client.use_count() == 1); });
+}
+
+uint32_t BlobConnections::Entry::Select(uint64_t blob, bool read, uint32_t lanes, uint32_t depth) const {
+  const uint32_t count = workers.size();
+  if (count == 1) return 0;
+  // Keep every mutation and notification for a Blob on its original queue.
+  // A read can borrow any verified dispatcher. Reference counts only hint at
+  // load and have no role in admission, lifetime or write ordering.
+  const uint32_t home = blob % count;
+  if (!read) return home;
+  uint32_t best = home, cold = count, pending = count;
+  long load = LONG_MAX;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto& slot = workers[i];
+    if (!slot) {
+      if (cold == count) cold = i;
+    } else if (slot->connecting) {
+      pending = i;
+    } else {
+      // Fill a warm event loop before waking another. Consecutive reads can
+      // still coalesce on its queue. Overflow goes to the least loaded loop.
+      const long active = slot->client.use_count() - 1;
+      const auto capacity = BlobIoPlan::Lanes(lanes, count, i) - unsigned(!i && lanes == depth);
+      if (active < capacity) return i;
+      if (active < load) {
+        best = i;
+        load = active;
+      }
+    }
+  }
+  // Share the first bind. Grow only when every warm dispatcher is busy,
+  // with at most one speculative expansion at a time.
+  if (!bound) return pending < count ? pending : home;
+  return pending == count && cold < count ? cold : best;
+}
+
 std::shared_ptr<BlobConnections::Entry> BlobConnections::RetireIdle() {
-  auto idle = std::find_if(clients_.begin(), clients_.end(), [](const auto& item) {
-    return item.second.use_count() == 1 && !item.second->connecting && item.second->client.use_count() == 1;
-  });
+  auto idle = std::find_if(clients_.begin(), clients_.end(),
+                           [](const auto& item) { return item.second.use_count() == 1 && item.second->Idle(); });
   if (idle == clients_.end()) return {};
   auto retired = std::move(idle->second);
   clients_.erase(idle);
@@ -31,45 +71,55 @@ std::shared_ptr<BlobConnections::Entry> BlobConnections::RetireIdle() {
 }
 
 Status BlobConnections::Get(const ChunkServerTarget& target, const ChunkServerEndpoint& hint, BlobId blob,
-                            std::shared_ptr<ChunkSdk>& out, bool* dialed) {
+                            std::shared_ptr<ChunkSdk>& out, bool* dialed, bool read) {
   out.reset();
   std::shared_ptr<Entry> entry, retired;
+  std::shared_ptr<Binding> binding;
+  uint32_t index;
   for (;;) {
     std::unique_lock lock(mutex_);
     auto it = clients_.find(target.disk_id);
-    if (it != clients_.end() && it->second->node_id == target.node_id) {
-      entry = it->second;
-      if (entry->connecting &&
-          !entry->ready.wait_for(lock, std::chrono::microseconds(BlobDeadline::Current().Remaining()),
-                                 [&] { return !entry->connecting; }))
-        return {KYTESTORE_DEADLINE_EXCEEDED, "waiting for a shared disk connection"};
-      out = entry->client;
-      return entry->status;
-    }
-    if (it != clients_.end() && it->second->connecting)
-      return {KYTESTORE_CONFLICT, "disk binding changed during connection"};
-    if (it != clients_.end()) {
+    if (it != clients_.end() && it->second->node_id != target.node_id) {
+      for (const auto& slot : it->second->workers)
+        if (slot && slot->connecting) return {KYTESTORE_CONFLICT, "disk binding changed during connection"};
       retired = std::move(it->second);
       clients_.erase(it);
-    }
-    memory::InstanceBudget::Lease charge(memory_);
-    if (!charge.TryGrow(Entry::Reservation(target))) {
-      // Destroying an old dispatcher can join a worker. Release the directory lock and repeat the lookup.
-      if (!retired) retired = RetireIdle();
-      if (!retired) return {KYTESTORE_OUT_OF_MEMORY, "disk cache entry budget exhausted"};
       lock.unlock();
       retired.reset();
       continue;
     }
-    entry = std::make_shared<Entry>(target.node_id, kyte::protocol::ReadSources::Rank(affinity_, target.disk_id),
-                                    std::move(charge));
-    clients_.emplace(target.disk_id, entry);
+    if (it != clients_.end()) {
+      entry = it->second;
+    } else {
+      memory::InstanceBudget::Lease charge(memory_);
+      if (!charge.TryGrow(Entry::Reservation(target, WorkersPerDisk()))) {
+        // Dispatcher destruction joins its event loop and must run outside the directory lock.
+        retired = RetireIdle();
+        if (!retired) return {KYTESTORE_OUT_OF_MEMORY, "disk cache entry budget exhausted"};
+        lock.unlock();
+        retired.reset();
+        continue;
+      }
+      entry = std::make_shared<Entry>(target.node_id, kyte::protocol::ReadSources::Rank(affinity_, target.disk_id),
+                                      std::move(charge), WorkersPerDisk());
+    }
+    index = entry->Select(blob.low, read, lanes_, depth_);
+    binding = entry->workers[index];
+    if (binding) {
+      if (binding->connecting &&
+          !binding->ready.wait_for(lock, std::chrono::microseconds(BlobDeadline::Current().Remaining()),
+                                   [&] { return !binding->connecting; }))
+        return {KYTESTORE_DEADLINE_EXCEEDED, "waiting for a shared disk connection"};
+      out = binding->client;
+      return binding->status;
+    }
+    entry->workers[index] = binding = std::make_shared<Binding>();
+    if (it == clients_.end()) clients_.emplace(target.disk_id, entry);
     break;
   }
-  retired.reset();
   Status status;
   try {
-    status = Connect(target, hint, blob, out, dialed);
+    status = Connect(target, hint, blob, *entry, index, out, dialed);
   } catch (const std::bad_alloc&) {
     status.code = KYTESTORE_OUT_OF_MEMORY;
   } catch (...) {
@@ -77,15 +127,30 @@ Status BlobConnections::Get(const ChunkServerTarget& target, const ChunkServerEn
   }
   {
     std::lock_guard lock(mutex_);
-    entry->status = std::move(status);
-    entry->client = out;
-    entry->connecting = false;
-    // A fresh verified probe can replace this entry while its original dial is yielding.
-    auto current = clients_.find(target.disk_id);
-    if (!entry->status.ok() && current != clients_.end() && current->second == entry) clients_.erase(current);
+    binding->status = std::move(status);
+    binding->client = out;
+    binding->connecting = false;
+    if (binding->status.ok()) {
+      metrics_.OpenedDispatcher(++entry->bound);
+    } else {
+      // Waiters retain this failed attempt. A new call may retry just its slot.
+      entry->workers[index].reset();
+      auto current = clients_.find(target.disk_id);
+      if (current != clients_.end() && current->second == entry &&
+          std::none_of(entry->workers.begin(), entry->workers.end(), [](const auto& slot) { return bool(slot); }))
+        clients_.erase(current);
+      if (read && entry->bound && binding->status.code == KYTESTORE_OUT_OF_MEMORY) {
+        for (const auto& slot : entry->workers) {
+          if (slot && slot->client) {
+            out = slot->client;
+            break;
+          }
+        }
+      }
+    }
   }
-  entry->ready.notify_all();
-  return entry->status;
+  binding->ready.notify_all();
+  return out ? Status{} : binding->status;
 }
 
 Status BlobConnections::NotifySeals(BlobId blob, const ChunkServerTarget& target, const ChunkServerEndpoint& endpoint,
@@ -135,7 +200,8 @@ Status BlobConnections::EnsurePool() {
   std::lock_guard lock(pool_mutex_);
   if (pool_) return {};
   auto charge = pool_charge_.Sibling();
-  if (!charge.TryGrow(threads_ * (SystemUtil::NativeThreadStackBytes() + 4096)))
+  const auto bytes = BlobIoPlan::ThreadBytes(SystemUtil::NativeThreadStackBytes());
+  if (bytes > UINT64_MAX / threads_ || !charge.TryGrow(threads_ * bytes))
     return {KYTESTORE_OUT_OF_MEMORY, "network thread budget exhausted"};
   kytestore_io_pool* pool = nullptr;
   const auto code = kytestore_io_pool_create_elastic(threads_, depth_, kIdleStreamUs, &pool);
@@ -146,7 +212,8 @@ Status BlobConnections::EnsurePool() {
 }
 
 Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndpoint address, BlobId blob,
-                                std::shared_ptr<ChunkSdk>& out, bool* dialed, kytestore_rdma_qp_info_t* applied) {
+                                const Entry& entry, uint32_t index, std::shared_ptr<ChunkSdk>& out, bool* dialed,
+                                kytestore_rdma_qp_info_t* applied) {
   if (!address.HasPort()) {
     auto status = BlobControlExecutor::Call([&] { return directory_.Resolve(target, address); });
     if (!status.ok()) return status;
@@ -158,7 +225,7 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
   opts.rdma_port = address.rdma_port;
   opts.transport_protocol = transport_protocol_;
   opts.rdma_params = rdma_;
-  opts.max_connections = lanes_;
+  opts.max_connections = BlobIoPlan::Lanes(lanes_, WorkersPerDisk(), index);
   opts.max_inflight_requests = std::max(opts.max_inflight_requests, lanes_);
   opts.timeout_us = std::min(directory_.TimeoutUs(), ChunkSdkOptions::kMaxTimeoutUs);
   auto started = EnsurePool();
@@ -169,7 +236,7 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
   opts.resolve_context = &client->resolver;
   opts.resolve_target = kytestore_client_resolve_disk;
   // Disk routing state and its dispatcher live in the SDK cache. Data stream stacks are reported separately.
-  constexpr uint64_t cache_bytes = (256U << 10) + KYTESTORE_CLIENT_DISPATCH_STACK_BYTES;
+  constexpr uint64_t cache_bytes = BlobIoPlan::kDispatcherBytes;
   while (!client->charge.TryGrow(cache_bytes)) {
     if (applied) return {KYTESTORE_OUT_OF_MEMORY, "insufficient budget for a probe alongside existing connections"};
     std::shared_ptr<Entry> idle;
@@ -180,9 +247,14 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
     if (!idle) return {KYTESTORE_OUT_OF_MEMORY, "no idle disk connection to reclaim"};
   }
   if (dialed) *dialed = true;
-  auto status = client->OpenBound(opts, pool_.get(), applied);
+  client->warm = entry.warm;
+  // The first partition owns any remainder. Only it yields one lane when
+  // the disk could exhaust the entire SDK and a second disk is warm.
+  const bool yield = !index && lanes_ == depth_ && depth_ > 1;
+  const kytestore_io_placement placement{static_cast<uint32_t>((entry.rank % threads_ + index) % threads_),
+                                         opts.max_connections - unsigned(yield), client->warm.get()};
+  auto status = client->OpenBound(opts, pool_.get(), applied, workers_per_disk_ > 1 ? &placement : nullptr);
   if (!status.ok()) return status;
-  metrics_.OpenedDisk();
   out = std::move(client);
   return {};
 }
@@ -191,10 +263,10 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
 Status BlobConnections::ProbeDisk(const kyte::coordinator::LiveDisk& disk, kytestore_rdma_qp_info_t& qp) {
   const ChunkServerTarget target{disk.node_id, disk.disk_id};
   memory::InstanceBudget::Lease charge(memory_);
-  if (!charge.TryGrow(Entry::Reservation(target)))
+  if (!charge.TryGrow(Entry::Reservation(target, WorkersPerDisk())))
     return {KYTESTORE_OUT_OF_MEMORY, "disk probe cache budget exhausted"};
   auto replacement = std::make_shared<Entry>(disk.node_id, kyte::protocol::ReadSources::Rank(affinity_, disk.disk_id),
-                                             std::move(charge));
+                                             std::move(charge), WorkersPerDisk());
   std::shared_ptr<Entry> previous;
   {
     std::lock_guard lock(mutex_);
@@ -202,10 +274,13 @@ Status BlobConnections::ProbeDisk(const kyte::coordinator::LiveDisk& disk, kytes
   }
   // The initial bind borrows this deadline. Subsequent I/O on the retained client uses its normal timeout.
   BlobDeadline attempt(BlobDeadline::Current().Capped(timeout_us_));
-  auto result =
-      Connect(target, disk.endpoint, {directory_.Coordinators().cluster_id(), 0}, replacement->client, nullptr, &qp);
+  auto& slot = replacement->workers.front();
+  slot = std::make_shared<Binding>();
+  auto result = Connect(target, disk.endpoint, {directory_.Coordinators().cluster_id(), 0}, *replacement, 0,
+                        slot->client, nullptr, &qp);
   if (!result.ok()) return result;
-  replacement->connecting = false;
+  slot->connecting = false;
+  metrics_.OpenedDispatcher(++replacement->bound);
   {
     // Publish only a verified CS binding. In-flight callers retain their old client across the swap.
     std::lock_guard lock(mutex_);
@@ -400,7 +475,7 @@ Status BlobConnections::ReadRemote(BlobId blob, const ReadSlice::Unit& source, u
   try {
     std::shared_ptr<ChunkSdk> disk;
     bool dialed = false;
-    auto status = Get(source.target, source.endpoint, blob, disk, &dialed);
+    auto status = Get(source.target, source.endpoint, blob, disk, &dialed, true);
     // A missing route or corrupt control reply prevented the read. Neither proves that a Chunk
     // is absent or corrupt. Only a completed data request can supply that evidence.
     if (status.code == KYTESTORE_NOT_FOUND || kyte::protocol::ReadSources::IntegrityError(status.code)) {

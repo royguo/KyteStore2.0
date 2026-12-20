@@ -10,6 +10,7 @@
 #include "client/result.h"
 
 struct kytestore_io_pool;
+struct kytestore_io_placement;
 struct iovec;
 namespace kytestore::client {
 // Managed, synchronous direct-endpoint client. Concurrent application threads
@@ -20,7 +21,7 @@ namespace kytestore::client {
 class ClientCore {
  public:
   static Result Open(const ClientOptions& options, std::unique_ptr<ClientCore>& output,
-                     kytestore_io_pool* pool = nullptr);
+                     kytestore_io_pool* pool = nullptr, const kytestore_io_placement* placement = nullptr);
   static uint64_t ExchangeCallerDeadline(uint64_t monotonic_us) noexcept;
   ~ClientCore();
   ClientCore(const ClientCore&) = delete;

@@ -665,7 +665,10 @@ void BlobPeers::Disk(int fd, size_t i) {
         if (fault_ == Fault::SlowDisk) {
           std::unique_lock lock(gate_mutex_);
           if (hold_disk_) {
-            (i ? healthy_arrived_ : slow_arrived_) = true;
+            if (i)
+              healthy_arrived_ = true;
+            else
+              ++slow_arrived_;
             gate_.notify_all();
             if (!i && !gate_.wait_for(lock, std::chrono::seconds(2), [&] { return !hold_disk_; })) return false;
           }

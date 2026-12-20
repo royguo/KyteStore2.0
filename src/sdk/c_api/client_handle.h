@@ -10,7 +10,8 @@ class Registry;
 namespace kytestore::blob {
 kytestore_blob_status_t StartClient(kytestore_blob_sdk_options_t, kytestore_blob_io_options_t,
                                     kytestore_blob_cache_options_t, kytestore_transport_protocol_t,
-                                    kytestore_rdma_params_t, kytestore_blob_client_t**, config::Registry&);
+                                    kytestore_rdma_params_t, kytestore_blob_client_t**, config::Registry&,
+                                    bool distribute_reads);
 struct BlobRuntime;
 }  // namespace kytestore::blob
 struct kytestore_blob_client {

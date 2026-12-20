@@ -146,7 +146,9 @@ class BlobPeers {
   std::function<void(uint64_t)> read_hook_;  // Optional read barrier invoked with the physical offset.
   std::mutex gate_mutex_;
   std::condition_variable gate_;
-  bool hold_disk_ = false, slow_arrived_ = false, healthy_arrived_ = false;
+  bool hold_disk_ = false;        // Keep the slow disk blocked until the test releases it.
+  unsigned slow_arrived_ = 0;     // Physical RPCs received by the blocked disk under the gate.
+  bool healthy_arrived_ = false;  // The healthy disk obtained a permit while its peer was blocked.
   Fault fault_;
   const std::string data_;
   std::atomic<bool> enabled_{true}, operation_changed_{false};

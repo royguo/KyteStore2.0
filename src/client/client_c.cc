@@ -159,6 +159,13 @@ kytestore_status_t kytestore_client_open_pooled_rdma(kytestore_io_pool* pool, ky
                                                      const kytestore_client_options_v2_t* options,
                                                      const kytestore_client_target_options_t* target,
                                                      kytestore_client_t** output, kytestore_error_t* error) {
+  return kytestore_client_open_pooled_on(pool, nullptr, params, applied, options, target, output, error);
+}
+kytestore_status_t kytestore_client_open_pooled_on(kytestore_io_pool* pool, const kytestore_io_placement* placement,
+                                                   kytestore_rdma_params_t params, kytestore_rdma_qp_info_t* applied,
+                                                   const kytestore_client_options_v2_t* options,
+                                                   const kytestore_client_target_options_t* target,
+                                                   kytestore_client_t** output, kytestore_error_t* error) {
   if (output) *output = nullptr;
   if (applied) *applied = {};
   return ClientCUtil::Guard(error, [&]() -> Result {
@@ -188,7 +195,7 @@ kytestore_status_t kytestore_client_open_pooled_rdma(kytestore_io_pool* pool, ky
       config.resolve_context = target->resolve_context;
     }
     auto client = std::make_unique<kytestore_client>();
-    auto result = ClientCore::Open(config, client->core, pool);
+    auto result = ClientCore::Open(config, client->core, pool, placement);
     if (result.ok() && applied) {
       *applied = client->core->OpeningRdmaParams();
       if (!applied->read_depth && !applied->write_depth)

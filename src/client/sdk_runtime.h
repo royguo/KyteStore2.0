@@ -2,10 +2,17 @@
 
 #include <stddef.h>
 
+#include <atomic>
+
 #include "kytestore/c/client.h"
 
 // Private ABI for the SDK and MS physical scheduler. Photon types and coroutine stacks stay in the Client DSO.
 struct kytestore_io_pool;
+struct kytestore_io_placement {
+  uint32_t worker;  // Fixed event loop index, or UINT32_MAX for round robin.
+  uint32_t share;   // Active lanes at which this dispatcher yields the last SDK permit to another warm disk.
+  std::atomic<uint32_t>* warm;  // Shared by dispatchers of a single disk generation, retained through shutdown.
+};
 struct kytestore_io_context {
   void* waiter;                      // Wait mechanism for this coroutine.
   uint64_t blob_deadline_us;         // Inherited Blob deadline in monotonic microseconds.
@@ -40,6 +47,8 @@ KYTESTORE_CLIENT_API kytestore_io_lane_stats kytestore_io_pool_lane_stats(const 
 // could not be allocated, so the job must deliver its failure without doing I/O.
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_post(kytestore_io_pool*, size_t stack_size, kytestore_io_job,
                                                           void*);
+KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_post_on(kytestore_io_pool*, uint32_t, size_t, kytestore_io_job,
+                                                             void*);
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_post_shared(kytestore_io_group, size_t stack_size,
                                                                  kytestore_io_job, void*);
 KYTESTORE_CLIENT_API kytestore_io_context* kytestore_io_current();
@@ -53,6 +62,11 @@ KYTESTORE_CLIENT_API kytestore_status_t kytestore_client_open_pooled(kytestore_i
                                                                      const kytestore_client_options_v2_t*,
                                                                      const kytestore_client_target_options_t*,
                                                                      kytestore_client_t**, kytestore_error_t*);
+// Bind this disk dispatcher to a fixed event loop. UINT32_MAX uses the ordinary round-robin assignment.
+KYTESTORE_CLIENT_API kytestore_status_t
+kytestore_client_open_pooled_on(kytestore_io_pool*, const kytestore_io_placement*, kytestore_rdma_params_t,
+                                kytestore_rdma_qp_info_t*, const kytestore_client_options_v2_t*,
+                                const kytestore_client_target_options_t*, kytestore_client_t**, kytestore_error_t*);
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_client_open_pooled_rdma(kytestore_io_pool*, kytestore_rdma_params_t,
                                                                           kytestore_rdma_qp_info_t*,
                                                                           const kytestore_client_options_v2_t*,

@@ -227,7 +227,7 @@ kytestore_blob_status_t kytestore::blob::StartClient(kytestore_blob_sdk_options_
                                                      kytestore_blob_cache_options_t cache,
                                                      kytestore_transport_protocol_t transport_protocol,
                                                      kytestore_rdma_params_t params, kytestore_blob_client_t** client,
-                                                     config::Registry& registered) {
+                                                     config::Registry& registered, bool distribute_reads) {
   if (cache.directory.size && (!cache.directory.data || memchr(cache.directory.data, 0, cache.directory.size)))
     return BlobClient::Invalid;
   if (bool(cache.directory.size) != bool(cache.capacity_bytes) ||
@@ -243,7 +243,8 @@ kytestore_blob_status_t kytestore::blob::StartClient(kytestore_blob_sdk_options_
     if (!kyte::coordinator::MembershipPolicy::ParseEndpoints({endpoints.data, endpoints.size}, parsed).ok())
       return BlobClient::Invalid;
     auto runtime = std::make_shared<kytestore::blob::BlobRuntime>(
-        std::move(parsed), options, io, static_cast<kytestore::TransportProtocol>(transport_protocol), params);
+        std::move(parsed), options, io, static_cast<kytestore::TransportProtocol>(transport_protocol), params,
+        distribute_reads);
     if (cache.capacity_bytes) {
 #ifdef KYTE_BLOB_DATA_CLIENT
       const auto status = runtime->disks.InitCache(cache);
@@ -261,6 +262,11 @@ kytestore_blob_status_t kytestore::blob::StartClient(kytestore_blob_sdk_options_
                        ? "max-inflight-rpcs"
                        : "zero selects default")
         .DependsOn({"max-inflight-rpcs"});
+    const auto workers = runtime->disks.WorkersPerDisk();
+    registered.Observe("io-workers-per-disk", workers, workers, "runtime", "Maximum CS network workers for one disk.")
+        .Source("derived")
+        .Default("auto")
+        .DependsOn({"cpu-budget", "io-threads", "connections-per-disk", "max-inflight-rpcs"});
     const auto batches = runtime->disks.ReadBatchLimit();
     registered.Observe("read-batch-limit", batches, batches, "runtime", "Maximum simultaneous sparse read batches.")
         .Source("derived")

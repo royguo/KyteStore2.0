@@ -1,8 +1,10 @@
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -37,6 +39,7 @@ static BlobHandle Open(Sdk& sdk, BlobPeers& peers, BlobOpenMode mode,
                        uint32_t depth = KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS) {
   const auto address = peers.CoordinatorAddress();
   SdkOptions options{address};
+  options.cpu_budget = 2;
   options.max_inflight_rpcs = depth;
   options.request_timeout_ms = 2000;
   // Map refresh and quorum recovery must finish on instrumented builds before checking their exact outcome.
@@ -62,6 +65,66 @@ class ReadCompletion final : public BlobCompletion {
   const char& byte_;                 // First byte in this operation's borrowed output.
   char expected_;                    // Byte visible through the end of this callback.
 };
+
+// Each pending request pins a lane. A disk shared by four handles can grow
+// to three dispatchers, but its fourth request must still wait for a lane.
+static void SharedDiskWorkers() {
+  std::mutex mutex;
+  std::condition_variable gate;
+  unsigned entered = 0;
+  bool release = false;
+  BlobPeers peers(Fault::Healthy, std::string(1024, 'k'));
+  peers.SetReadHook([&](uint64_t) {
+    std::unique_lock lock(mutex);
+    ++entered;
+    gate.notify_all();
+    assert(gate.wait_for(lock, 8s, [&] { return release; }));
+  });
+  Sdk sdk;
+  const auto address = peers.CoordinatorAddress();
+  SdkOptions options{address};
+  options.cpu_budget = 4;
+  options.connections_per_disk = 3;
+  options.max_inflight_rpcs = 8;
+  options.read_timeout_ms = 10000;
+  options.read_source_timeout_ms = 9000;
+  assert(sdk.Initialize(options).ok());
+  std::array<BlobHandle, 4> handles;
+  std::array<Callback, 4> done, closed;
+  std::array<char, 4> out{};
+  std::array<size_t, 4> got{};
+  for (size_t i = 0; i < handles.size(); ++i) {
+    assert(sdk.OpenBlob(BlobPeers::kId, BlobOpenMode::ReadOnly, handles[i]).ok());
+    assert(handles[i].PReadAsync(8 * i, &out[i], 1, got[i], done[i]).ok());
+    std::unique_lock lock(mutex);
+    if (i < 3) {
+      assert(gate.wait_for(lock, 2s, [&] { return entered == i + 1; }));
+    } else {
+      assert(!gate.wait_for(lock, 50ms, [&] { return entered > 3; }));
+    }
+  }
+  std::string metrics;
+  assert(sdk.GetMetricsText(metrics).ok());
+  for (auto expected :
+       {"kytestore_sdk_blob_io_threads 4\n", "kytestore_sdk_blob_disk_connections_total 1\n",
+        "kytestore_sdk_blob_dispatchers_per_disk_peak 3\n", "kytestore_sdk_blob_disk_stream_handlers 3\n"})
+    assert(metrics.find(expected) != metrics.npos);
+  for (size_t i = 0; i < handles.size(); ++i) {
+    assert(handles[i].CloseAsync(closed[i]).ok());
+    assert(!closed[i].calls && !done[i].calls);
+  }
+  {
+    std::lock_guard lock(mutex);
+    release = true;
+  }
+  gate.notify_all();
+  for (size_t i = 0; i < handles.size(); ++i) {
+    assert(done[i].Wait().ok() && got[i] == 1 && out[i] == 'k');
+    assert(closed[i].Wait().ok());
+  }
+  assert(sdk.GetMetricsText(metrics).ok());
+  assert(metrics.find("kytestore_sdk_blob_inflight_rpcs 0\n") != metrics.npos);
+}
 
 static void ConcurrentReads(BlobOpenMode mode, bool overlap) {
   std::promise<void> blocked, release, second_arrived;
@@ -872,6 +935,7 @@ static void DiskFaultIsolation() {
     peers.DiskRetryStorm(sdk);
   }
   blob_peer::DiskContract slow(Fault::SlowDisk, bytes);
+  slow.SlowDiskTrial(slow.CoordinatorAddress(), 4, 2);
   slow.SlowDiskTrial(slow.CoordinatorAddress(), 2);
   slow.SlowDiskTrial(slow.CoordinatorAddress(), 1);
 }
@@ -1057,6 +1121,7 @@ int Entry(int, char**) {
   RetryMetadataReceipt();
   LostCloseReceipt();
   InstanceBudgetIsolation();
+  SharedDiskWorkers();
   ConcurrentReads(BlobOpenMode::ReadOnly, false);
   ConcurrentReads(BlobOpenMode::ReadOnlyOrdered, false);
   ConcurrentReads(BlobOpenMode::ReadOnly, true);
