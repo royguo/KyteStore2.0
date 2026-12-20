@@ -209,7 +209,8 @@ Configure these limits in C++ `SdkOptions`. In C, pass `kytestore_blob_sdk_optio
 
 | Setting | Default | Scope |
 |---|---:|---|
-| `io_threads` | 2 | Physical network threads per SDK, shared by every CS connection. Range 1–64. The first disk connection starts the pool. |
+| `cpu_budget` | 0 | Set a positive number of logical CPUs to size CS network workers and allow parallel reads on one disk. Zero keeps one dispatcher per disk. |
+| `io_threads` | 0 (automatic) | Override the number of network threads per SDK, within the budget and the range 1–64. With no CPU budget the default is two. The first disk connection starts the pool. |
 | `max_inflight_rpcs` | 128 | Concurrent physical CS operations across all disks and handles in this SDK. Range 1–65,536. Zero selects the default. A cold connection bind consumes a slot until completion. Idle connections consume no slots. |
 | `max_memory_bytes` | 512 MiB | Shared managed-memory budget for one SDK and all its handles. A failed required reservation returns `OutOfMemory`. |
 | `request_timeout_ms` | 30,000 ms | Deadline for control-plane operations such as Open, SyncBlobMeta and Close. |
@@ -219,6 +220,10 @@ Configure these limits in C++ `SdkOptions`. In C, pass `kytestore_blob_sdk_optio
 | `connections_per_disk` | 8 | Maximum concurrent data RPC streams to one disk across all handles of this SDK. Each stream can retain one TCP socket per contacted RTC until idle cleanup. The socket estimate includes these extra sockets, exposed by `kytestore_sdk_blob_disk_rtc_extra_sockets`. Zero selects the default. The effective ceiling also respects `max_inflight_rpcs`. |
 | `read_source_timeout_ms` | 500 ms | Maximum time for one physical source attempt, including connection setup and the Read RPC. The remaining call budget can shorten an attempt to leave time for alternatives. |
 | `read_source_cooldown_ms` | 5,000 ms | Avoid a recently failed source across all handles belonging to this SDK instance. |
+
+With a positive `cpu_budget`, [BlobIoPlan](../../src/sdk/core/blob_io_plan.h) selects the largest pool that fits the CPU count, the RPC limit, 64 workers and half of `max_memory_bytes`. Its estimate per worker includes a native thread stack plus 4 KiB, a 512 KiB dispatcher allowance, one 1 MiB stream stack and a 64 KiB socket allowance. The other half leaves room for requests, maps and additional disks. Startup rejects a budget that cannot fit one worker or an explicit worker count above the limit. These estimates size the network pool. Shared process workers, application threads and actual kernel socket allocations have separate budgets.
+
+Each disk shares its existing stream limit across at most `io-workers-per-disk` Photon workers. The limit is the minimum of the worker count, streams per disk and `max(1, max_inflight_rpcs - 1)`. This leaves room to yield one permit to another warm disk. Stream counts differ by at most one across workers. Concurrent reads fill active workers before binding another worker. A Blob's mutations stay on one queue. Each dispatcher owns its sockets and verifies its disk target. Health and cooldown remain common to the disk. The SDK reports cumulative binds in `kytestore_sdk_blob_disk_dispatchers_total` and the highest bound worker count for a disk in `kytestore_sdk_blob_dispatchers_per_disk_peak` when a CPU budget is set.
 
 The SDK reuses bound streams and opens additional ones on demand. An idle stream closes after one second. Its routing entry and dispatcher can remain cached. Each live handler reserves 1 MiB of virtual stack, backed by Linux as pages are touched. These stacks are outside `max_memory_bytes`. SDK metrics expose their reserved bytes, a 64 KiB per-stream socket estimate, the effective per-disk ceiling, live handlers and idle closes. With at least two active disks and two RPC permits, one disk leaves the last permit available to the other. Each issued RPC keeps its permit through completion.
 
@@ -369,7 +374,7 @@ write receipts still apply. At expiry, one caller probes the bound disk with Get
 cooldown. A successful probe allows a fresh request and leaves any earlier unresolved writer fenced locally.
 The SDK exposes cooldown, skip, probe, recovery and inspection counters in `kytestore_sdk_blob_disk_events_total`.
 
-The planner chooses units and splits ranges. Enqueuing a request immediately signals the target disk's dispatcher.
+The planner chooses units and splits ranges. Enqueuing a request immediately signals the selected dispatcher for that disk.
 With an idle lane and an SDK-wide RPC permit, the dispatcher sends even a single request. While either resource is
 busy, later arrivals remain eligible to join the next batch. The dispatcher selects compatible requests already in
 the queue when the permit becomes available. Each pending request keeps its own deadline and admission charge.
@@ -393,7 +398,7 @@ its usual health checks. [Shared worker lifetime](../../src/client/shared_sdk_wo
 | Application thread | Create, Lookup and Stat call the control plane synchronously. A synchronous call on an idle handle starts on the caller. Additional readers can start on calling threads while space remains in the concurrent read window. |
 | Four request workers per process | Coroutines service queued reads and serialize the operations of each append handle. While it waits for disk or metadata I/O, its worker can run other handles. A blocking application callback occupies the worker until it returns. |
 | Sixteen shard workers per process | Replica fan-out, direct EC columns, decoding donors and multi-group reads share this pool. A parallel read also executes work on its calling worker. The request and shard pools start on first use. |
-| Up to `io_threads` network threads per SDK | The Chunk Client assigns each disk connection to one Photon event loop. All handles share its scheduling queue and bounded RPC lanes. A lane takes a global RPC slot when it has work ready for the wire. Requests queued behind a busy disk leave slots available to other disks. |
+| Up to `io_threads` network threads per SDK | The Chunk Client assigns each dispatcher to one Photon event loop. All handles share the disk's bounded set of lanes across those dispatchers. A lane takes a global RPC slot when it has work ready for the wire. Requests queued behind a busy disk leave slots available to other disks. |
 | Four control workers per process | A coordinator coroutine waiting for a synchronous MS or Coordinator call parks while a worker executes it. The pool starts on first use and admits up to 1,024 waiting calls. |
 | One maintenance thread per SDK with writer sessions | The first writer session starts a thread for lease renewal and progress check-ins across that SDK's writers. |
 

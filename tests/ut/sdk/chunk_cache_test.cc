@@ -291,9 +291,9 @@ static void PublicReads(const fs::path& root) {
   std::string seeds = peers.CoordinatorAddress();
   auto file = root / "sdk.yml";
   fs::create_directories(root);
-  std::ofstream(file)
-      << "coordinator-endpoints: " << seeds << "\nchunk-cache-dir: " << root.string()
-      << "\nchunk-cache-policy: lru\nchunk-cache-capacity-bytes: 262144\nchunk-cache-block-bytes: 8192\n";
+  std::ofstream(file) << "coordinator-endpoints: " << seeds << "\nchunk-cache-dir: " << root.string()
+                      << "\ncpu-budget: 2\nchunk-cache-policy: lru\nchunk-cache-capacity-bytes: "
+                         "262144\nchunk-cache-block-bytes: 8192\n";
   Sdk sdk;
   assert(sdk.InitializeFromFile(file.string()).ok());
   BlobHandle handle;

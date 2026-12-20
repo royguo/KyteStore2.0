@@ -2,6 +2,17 @@
 
 The `io.kytestore` package runs on Java 17 or later on Linux. JNI calls the public Blob C ABI. Build the SDK with a JDK that includes `javac`, `jar` and Linux JNI headers. Maven is optional.
 
+## Size the network pool
+
+```java
+var options = BlobClient.Options.DEFAULT.withResources(4, 512L << 20);
+try (var client = BlobClient.connect("127.0.0.1:9700", options)) {
+    System.out.println(client.configJson());
+}
+```
+
+The native SDK sizes its network pool for up to four CPUs and a 512 MiB managed-memory budget. The snapshot includes `io-threads` and `io-workers-per-disk` before the first connection opens. See [network worker sizing](configuration.md#size-blob-sdk-network-workers).
+
 ## Select RDMA queue settings
 
 Build the SDK with `./build.sh --rdma --bindings=java` and enable the CS RDMA listener. `BlobClient.Options.DEFAULT` tries TCP first. Select `BlobClient.TransportProtocol.kRDMA` to try RDMA first and negotiate its scatter width and in-flight depth automatically. When the selected protocol is unavailable, the SDK tries the other advertised protocol for the same disk and logs the outcome. To override either value, call `withRdmaParams(maxSge, directDepth)` before connecting. Each zero selects automatic sizing.

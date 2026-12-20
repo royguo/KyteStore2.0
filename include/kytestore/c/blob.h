@@ -196,6 +196,12 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_rdma_
     kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
     kytestore_transport_protocol_t transport_protocol, kytestore_rdma_params_t params,
     kytestore_blob_client_t** client);
+// Size the CS network pool within a per-SDK CPU budget and options.max_memory_bytes.
+// A zero CPU budget keeps the legacy default. A nonzero io_threads overrides automatic sizing within the budget.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_resources(
+    kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
+    kytestore_transport_protocol_t transport_protocol, kytestore_rdma_params_t params, uint32_t cpu_budget,
+    kytestore_blob_client_t** client);
 // Discover a live RDMA disk, negotiate a fresh data lane and keep it for this SDK. Optional output describes that lane.
 // Requires RDMA. A fallback TCP connection cannot satisfy an explicit probe.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_probe_and_set_params(kytestore_blob_client_t* client,
@@ -222,7 +228,7 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_cache
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_config_json(kytestore_blob_client_t*, char* buffer,
                                                                       size_t capacity, size_t* required);
 // OpenMetrics text for this client. Required size includes the terminating NUL.
-#define KYTESTORE_BLOB_METRICS_TEXT_CAPACITY 4096U
+#define KYTESTORE_BLOB_METRICS_TEXT_CAPACITY 8192U
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_metrics_text(kytestore_blob_client_t*, char* buffer,
                                                                        size_t capacity, size_t* required);
 KYTESTORE_BLOB_API void kytestore_blob_client_release(kytestore_blob_client_t* client);

@@ -115,6 +115,22 @@ All CS processes must open the same local `cpu-lock-file` (default `/dev/shm/kyt
 
 Run [`cs_bench local`](../../tools/bench_tool/README.md#single-disk-chunkserver) in an empty scratch directory on the target filesystem. The local workload uses the server resource planner. Pass the production partition count to match an existing disk. Use `cs_bench local --directory "$KYTE_TEST_DATA" --cpus 4 --memory-limit-mib 4096 --partition-count 7 --dump-config=json` to inspect workload settings without mounting storage. This isolated workload ignores server environment variables. Use `cs_bench pread` against a running test CS to include its RPC queues and admission policy.
 
+## Size Blob SDK network workers
+
+Set two fields per SDK instance to let the SDK choose its CS network pool. In a Blob SDK configuration file, use
+
+```yaml
+coordinator-endpoints: "127.0.0.1:9700"
+cpu-budget: 4
+max-memory-bytes: 536870912
+```
+
+The C++ equivalents are `SdkOptions::cpu_budget` and `SdkOptions::max_memory_bytes`. C callers pass the CPU count to `kytestore_blob_client_init_with_resources` and set `max_memory_bytes` in the SDK options. In Java use `BlobClient.Options.DEFAULT.withResources(4, 512L << 20)`.
+
+Check `io-threads` and `io-workers-per-disk` in the configuration snapshot. The first shows the network pool size. The second shows the maximum number of workers that can serve one disk. The SDK divides `connections-per-disk` among them and opens streams on demand. Set `io-threads` explicitly to limit parallelism further. An override above the CPU, memory or RPC budget fails initialization. Omit `cpu-budget` to retain one dispatcher per disk and the previous pool sizing.
+
+These settings bound CS network workers and managed SDK memory. Allow additional capacity for application threads, process-wide executors, stream stacks and sockets. See the [SDK resource model](../design/sdk.md) for sizing and metrics.
+
 ## Inspect an embedded client
 
 Call the accessor after initialization and before closing the instance. It reads local state without contacting a server or starting a management listener. In typed APIs, an explicit value equal to the initialized default can be indistinguishable from omission.

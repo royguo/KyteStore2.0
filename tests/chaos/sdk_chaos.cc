@@ -51,12 +51,17 @@ class Peers final : public DiskContract {
     Sdk sdk;
     auto addr = "127.0.0.1:" + std::to_string(coordinator_.port());
     if (fault_ == Fault::SlowDisk) {
+      SlowDiskTrial(addr, 4, 2);
       SlowDiskTrial(addr, 2);
       SlowDiskTrial(addr, 1);
       return;
     }
     SdkOptions options{addr, 700, 150, 100};
-    if (fault_ == Fault::HandleBudget) options.max_memory_bytes = 256U << 10;
+    if (fault_ == Fault::HandleBudget) {
+      options.max_memory_bytes = 256U << 10;
+    } else {
+      options.cpu_budget = 2;
+    }
     if (fault_ == Fault::PendingRemoval) options.request_timeout_ms = 250;
     if (fault_ == Fault::DiskRetryStorm) options.read_source_cooldown_ms = kStormCooldownMs;
     Check(sdk.Initialize(options), "initialize");

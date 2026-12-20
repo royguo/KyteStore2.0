@@ -144,7 +144,8 @@ struct ClientCore::Impl : ClientCoreUtil {
       join = photon::thread_enable_join(thread);
       ++parent->live_lanes;
       if (parent->Elastic()) {
-        if (parent->live_lanes == 1) parent->pool->live_disks.fetch_add(1, std::memory_order_relaxed);
+        if (parent->live_lanes == 1 && (!parent->placement.warm || parent->placement.warm->fetch_add(1) == 0))
+          parent->pool->live_disks.fetch_add(1, std::memory_order_relaxed);
         parent->pool->live_lanes.fetch_add(1, std::memory_order_relaxed);
       }
       MarkIdle();
@@ -166,7 +167,8 @@ struct ClientCore::Impl : ClientCoreUtil {
       finish = false;
       --parent->live_lanes;
       if (parent->Elastic()) {
-        if (!parent->live_lanes) parent->pool->live_disks.fetch_sub(1, std::memory_order_relaxed);
+        if (!parent->live_lanes && (!parent->placement.warm || parent->placement.warm->fetch_sub(1) == 1))
+          parent->pool->live_disks.fetch_sub(1, std::memory_order_relaxed);
         parent->pool->live_lanes.fetch_sub(1, std::memory_order_relaxed);
       }
     }
@@ -276,21 +278,22 @@ struct ClientCore::Impl : ClientCoreUtil {
     if (r.sampled) r.queue_end_us = now;
   }
 
-  bool initialized = false;                     // Owner runtime has initialized.
-  bool stopping = false;                        // Shutdown has been requested.
-  bool owner_failed = false;                    // Runtime owner failed to initialize or run.
-  Result initialization;                        // Status returned from startup.
-  kytestore_rdma_qp_info_t opening_qp{};        // First lane's verified report, published once with initialization.
-  std::thread worker;                           // Private I/O owner thread when used.
-  kytestore_io_pool* pool = nullptr;            // Shared SDK I/O worker pool when supplied.
-  bool owner_pending = false;                   // Work is pending on the owner loop.
-  kytestore_trace_options_t opening_trace{};    // Trace context of a connection attempt.
-  ChunkServerRoute::Deadline opening_deadline;  // Deadline of a connection attempt.
-  int wake_fd = -1;                             // Event descriptor waking the dispatcher.
-  photon::thread* dispatcher = nullptr;         // Coroutine selecting and dispatching ready groups.
-  std::vector<std::unique_ptr<Lane>> lanes;     // Owner-only below this boundary.
-  size_t live_lanes = 0;                        // Allocated RPC fibers, including idle fibers eligible for reuse.
-  uint64_t next_idle_check = 0;                 // Earliest scheduled idle sweep in monotonic microseconds.
+  bool initialized = false;               // Owner runtime has initialized.
+  bool stopping = false;                  // Shutdown has been requested.
+  bool owner_failed = false;              // Runtime owner failed to initialize or run.
+  Result initialization;                  // Status returned from startup.
+  kytestore_rdma_qp_info_t opening_qp{};  // First lane's verified report, published once with initialization.
+  std::thread worker;                     // Private I/O owner thread when used.
+  kytestore_io_placement placement{UINT32_MAX, UINT32_MAX, nullptr};  // Stable until the last lane joins.
+  kytestore_io_pool* pool = nullptr;                                  // Shared SDK I/O worker pool when supplied.
+  bool owner_pending = false;                                         // Work is pending on the owner loop.
+  kytestore_trace_options_t opening_trace{};                          // Trace context of a connection attempt.
+  ChunkServerRoute::Deadline opening_deadline;                        // Deadline of a connection attempt.
+  int wake_fd = -1;                                                   // Event descriptor waking the dispatcher.
+  photon::thread* dispatcher = nullptr;      // Coroutine selecting and dispatching ready groups.
+  std::vector<std::unique_ptr<Lane>> lanes;  // Owner-only below this boundary.
+  size_t live_lanes = 0;                     // Allocated RPC fibers, including idle fibers eligible for reuse.
+  uint64_t next_idle_check = 0;              // Earliest scheduled idle sweep in monotonic microseconds.
   explicit Impl(const ClientOptions& o) : options(o), route(o) {}
   ~Impl() {
     if (wake_fd >= 0) ::close(wake_fd);
@@ -318,8 +321,8 @@ struct ClientCore::Impl : ClientCoreUtil {
     opening_deadline = Deadline(options.timeout_us);
     if (pool) {
       owner_pending = true;
-      const auto code = kytestore_io_post(
-          pool, KYTESTORE_CLIENT_DISPATCH_STACK_BYTES,
+      const auto code = kytestore_io_post_on(
+          pool, placement.worker, KYTESTORE_CLIENT_DISPATCH_STACK_BYTES,
           [](void* arg, bool started) {
             auto& self = *static_cast<Impl*>(arg);
             if (started)
@@ -599,7 +602,7 @@ struct ClientCore::Impl : ClientCoreUtil {
   // A single hot disk can consume the full depth. With another warm target, leave one permit for its progress.
   // Already issued I/O retains its permit until completion. Call with mutex held on the disk owner.
   bool LeavePermitForPeer() const {
-    return Elastic() && pool->depth > 1 && counters.active_channels >= pool->depth - 1 &&
+    return Elastic() && pool->depth > 1 && counters.active_channels >= placement.share &&
            pool->live_disks.load(std::memory_order_relaxed) > 1;
   }
   // Return false when no request can use any idle lane.
@@ -1066,12 +1069,22 @@ struct ClientCore::Impl : ClientCoreUtil {
 };
 ClientCore::ClientCore(const ClientOptions& options) : impl_(std::make_unique<Impl>(options)) {}
 ClientCore::~ClientCore() { Shutdown(); }
-Result ClientCore::Open(const ClientOptions& options, std::unique_ptr<ClientCore>& output, kytestore_io_pool* pool) {
+Result ClientCore::Open(const ClientOptions& options, std::unique_ptr<ClientCore>& output, kytestore_io_pool* pool,
+                        const kytestore_io_placement* placement) {
   if (output) return {Code::kInvalidArgument, "client already open"};
   auto result = ClientCoreUtil::Validate(options, pool && pool->idle_us);
   if (!result.ok()) return result;
   auto client = std::unique_ptr<ClientCore>(new ClientCore(options));
   client->impl_->pool = pool;
+  if (pool) {
+    if (placement) {
+      if (!placement->share || placement->worker >= pool->workers.size())
+        return {Code::kInvalidArgument, "invalid worker placement"};
+      client->impl_->placement = *placement;
+    } else {
+      client->impl_->placement.share = pool->depth - 1;
+    }
+  }
   result = client->impl_->Start();
   if (result.ok()) output = std::move(client);
   return result;

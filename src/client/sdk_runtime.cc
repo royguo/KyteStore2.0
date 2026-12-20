@@ -198,8 +198,13 @@ kytestore_io_lane_stats kytestore_io_pool_lane_stats(const kytestore_io_pool* po
           pool->idle_closed.load(std::memory_order_relaxed)};
 }
 kytestore_status_t kytestore_io_post(kytestore_io_pool* pool, size_t stack, kytestore_io_job job, void* arg) {
-  if (!pool || !job) return KYTESTORE_INVALID_ARGUMENT;
-  const auto index = pool->next.fetch_add(1, std::memory_order_relaxed) % pool->workers.size();
+  return kytestore_io_post_on(pool, UINT32_MAX, stack, job, arg);
+}
+kytestore_status_t kytestore_io_post_on(kytestore_io_pool* pool, uint32_t index, size_t stack, kytestore_io_job job,
+                                        void* arg) {
+  if (!pool || !job || pool->workers.empty()) return KYTESTORE_INVALID_ARGUMENT;
+  if (index == UINT32_MAX) index = pool->next.fetch_add(1, std::memory_order_relaxed) % pool->workers.size();
+  if (index >= pool->workers.size()) return KYTESTORE_INVALID_ARGUMENT;
   return pool->workers[index]->Post(stack, job, arg);
 }
 kytestore_io_context* kytestore_io_current() {

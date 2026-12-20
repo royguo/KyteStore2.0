@@ -7,6 +7,7 @@
 #include "kytestore/cpp/sdk.h"
 #include "sdk/core/blob_completion.h"
 #include "sdk/core/blob_disk_health.h"
+#include "sdk/core/blob_io_plan.h"
 #include "sdk/core/blob_read_health.h"
 #include "ut/common/blob_test_client.h"
 
@@ -413,6 +414,24 @@ int Entry(int, char**) {
   TransientReadback();
   ConflictedTailCut();
   WriterOpenDuringDiskReturn();
+  using Plan = blob::BlobIoPlan;
+  static_assert(Plan::Resolve(0, 0, 0, 0, 0).threads == 2);
+  static_assert(Plan::Resolve(8, 64ULL << 20, 8ULL << 20, 128, 0).threads == 3);
+  static_assert(Plan::Resolve(8, 64ULL << 20, 8ULL << 20, 128, 4).threads == 0);
+  static_assert(Plan::Resolve(8, 0, UINT64_MAX, 0, 0).threads == 0);
+  static_assert(Plan::Resolve(8, 0, 8ULL << 20, 1, 0).threads == 1);
+  static_assert(Plan::Resolve(UINT32_MAX, UINT64_MAX, 0, 0, 0).threads == KYTESTORE_BLOB_MAX_IO_THREADS);
+  for (uint32_t lanes = 1; lanes <= 129; ++lanes) {
+    for (uint32_t workers = 1; workers <= std::min(lanes, 64u); ++workers) {
+      uint32_t total = 0;
+      for (uint32_t i = 0; i < workers; ++i) {
+        const auto assigned = Plan::Lanes(lanes, workers, i);
+        assert(assigned && assigned >= lanes / workers && assigned <= (lanes + workers - 1) / workers);
+        total += assigned;
+      }
+      assert(total == lanes);
+    }
+  }
   static_assert(!std::is_copy_constructible_v<BlobHandle>);
   static_assert(std::is_nothrow_move_constructible_v<BlobHandle>);
   static_assert(std::is_same_v<decltype(&BlobHandle::Append),

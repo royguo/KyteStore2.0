@@ -14,6 +14,7 @@ namespace kytestore::blob {
 // Per-instance counters. Read routes count extents; batching counts original application requests.
 class BlobMetrics {
  public:
+  explicit BlobMetrics(bool report_workers = false) : report_workers_(report_workers) {}
   enum Route { Direct, Alternate, EcFull, EcTail };
   enum Refresh { EndOfFile, StaleSource, SourcesExhausted };
   void Served(Route route) noexcept { routes_[route].fetch_add(1, std::memory_order_relaxed); }
@@ -29,7 +30,14 @@ class BlobMetrics {
   void Probe() noexcept { probes_.fetch_add(1, std::memory_order_relaxed); }
 
   void DigestMismatch() noexcept { digest_mismatches_.fetch_add(1, std::memory_order_relaxed); }
-  void OpenedDisk() noexcept { connects_.fetch_add(1, std::memory_order_relaxed); }
+  void OpenedDispatcher(uint32_t bound) noexcept {
+    if (bound == 1) connects_.fetch_add(1, std::memory_order_relaxed);
+    if (!report_workers_) return;
+    dispatchers_.fetch_add(1, std::memory_order_relaxed);
+    auto peak = max_per_disk_.load(std::memory_order_relaxed);
+    while (peak < bound && !max_per_disk_.compare_exchange_weak(peak, bound, std::memory_order_relaxed)) {
+    }
+  }
   void ReadGroups(size_t count) noexcept { groups_.fetch_add(count, std::memory_order_relaxed); }
   void ParallelReadBatch() noexcept { parallel_batches_.fetch_add(1, std::memory_order_relaxed); }
   void ReadCallbackWait() noexcept { callback_waits_.fetch_add(1, std::memory_order_relaxed); }
@@ -89,6 +97,12 @@ class BlobMetrics {
     out.Sample(digest_mismatches_.load(std::memory_order_relaxed));
     out.Family("kytestore_sdk_blob_disk_connections");
     out.Sample(connects_.load(std::memory_order_relaxed));
+    // Legacy applications may use a fixed 4 KiB buffer even when the SSD cache is enabled.
+    if (report_workers_) {
+      out.Family("kytestore_sdk_blob_disk_dispatchers");
+      out.Sample(dispatchers_.load(std::memory_order_relaxed));
+      out.Gauge("kytestore_sdk_blob_dispatchers_per_disk_peak", max_per_disk_.load(std::memory_order_relaxed));
+    }
     out.Family("kytestore_sdk_blob_parallel_read_groups");
     out.Sample(groups_.load(std::memory_order_relaxed));
     out.Family("kytestore_sdk_blob_read_scheduler_events");
@@ -110,6 +124,9 @@ class BlobMetrics {
   std::array<std::atomic<uint64_t>, CheckFailed + 1> disk_{};
   std::atomic<uint64_t> refresh_joins_{}, write_refreshes_{}, skipped_write_refreshes_{};
   std::array<std::atomic<uint64_t>, 2> batched_{};
+  const bool report_workers_;             // The budget-aware API requests per-disk worker metrics.
+  std::atomic<uint64_t> dispatchers_{};   // Total successful dispatcher bindings across all disks.
+  std::atomic<uint32_t> max_per_disk_{};  // Peak bound network workers for a single disk generation.
   std::atomic<uint64_t> connects_{}, groups_{}, digest_mismatches_{};
   std::atomic<uint64_t> parallel_batches_{};  // Batches admitted alongside another on the same read handle.
   std::atomic<uint64_t> callback_waits_{};    // Ready batches waiting for their callback turn.
