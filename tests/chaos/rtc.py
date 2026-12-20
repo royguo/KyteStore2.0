@@ -245,6 +245,38 @@ def inventory(node, count, expected, obsolete=None):
     return first
 
 
+def backing_sample_failure(node, chunks, model):
+    # A name lookup fails on just one secondary partition. The original
+    # descriptors remain open, so every RTC must still serve existing reads.
+    def wait_budget(available):
+        deadline = time.monotonic() + 18
+        while time.monotonic() < deadline:
+            text = node.metrics(after=time.time())
+            sample = re.search(r"^kytestore_chunkserver_disk_admission_bytes\{[^}]*\} (\S+)", text, re.M)
+            if sample and (float(sample[1]) > 0) == available:
+                return
+        raise AssertionError(f"disk admission did not change to available={available}")
+
+    image = node.image.parent / "device.img.part-1"
+    hidden = image.with_suffix(".hidden")
+    image.rename(hidden)
+    try:
+        wait_budget(False)
+        for chunk in chunks:
+            data = model[chunk]
+            require(node.ok(3, chunk, 0, len(data)) == data, "accounting failure interrupted reads")
+            require(node.call(2, chunk, len(data), 1, b"x")[0] == 25, "append bypassed disk protection")
+        require(node.call(1, 9001)[0] == 25, "create bypassed disk protection")
+    finally:
+        hidden.rename(image)
+    wait_budget(True)
+    # Subsequent crash/remount rounds must recover the accepted byte only.
+    for chunk in chunks:
+        node.ok(2, chunk, len(model[chunk]), 1, b"y")
+        model[chunk] += b"y"
+        node.ok(4, chunk, len(model[chunk]), unique_id=node.uids[chunk])
+
+
 def remount(suite, workers):
     # A prime-sized layout makes hash % RTC give the wrong owner. Cross
     # both directions, including P>1 on a single RTC, and preserve disk UID.
@@ -286,6 +318,9 @@ def remount(suite, workers):
                     model[chunk] += tail
                     node.ok(4, chunk, len(model[chunk]), stream=stream, unique_id=node.uids[chunk])
             list(pool.map(mutate, ids))
+        if turn == 0:
+            backing_sample_failure(node, ids[:PARTITIONS], model)
+            suite.record("rtc_backing_recovery", workers=n, partitions=PARTITIONS)
         old = inventory(node, n, {k: node.uids[k] for k in model})
         node.stop(crash=turn % 2 == 0)
     table = node.meta / "partitions.v1"
