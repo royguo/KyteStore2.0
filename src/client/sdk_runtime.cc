@@ -194,7 +194,8 @@ kytestore_io_stats kytestore_io_pool_stats(const kytestore_io_pool* pool) {
 }
 kytestore_io_lane_stats kytestore_io_pool_lane_stats(const kytestore_io_pool* pool) {
   if (!pool) return {};
-  return {pool->live_lanes.load(std::memory_order_relaxed), pool->idle_closed.load(std::memory_order_relaxed)};
+  return {pool->live_lanes.load(std::memory_order_relaxed), pool->worker_sockets.load(std::memory_order_relaxed),
+          pool->idle_closed.load(std::memory_order_relaxed)};
 }
 kytestore_status_t kytestore_io_post(kytestore_io_pool* pool, size_t stack, kytestore_io_job job, void* arg) {
   if (!pool || !job) return KYTESTORE_INVALID_ARGUMENT;

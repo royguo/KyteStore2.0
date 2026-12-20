@@ -87,9 +87,11 @@ class StartupTest:
                 name = (task / "comm").read_text().strip()
                 if (name.startswith(("kyte-", "dpdk-", "rte-")) or name == "chunk-meta-ckpt") and int(task.name) != self.server.pid:
                     workers[name] = os.sched_getaffinity(int(task.name))
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 pass
-        assert {"kyte-journal", "chunk-meta-ckpt", "kyte-scheduler"} <= workers.keys(), workers
+        # Checkpoint helpers exist only during a dump. Check their affinity
+        # when present and require the persistent helpers on every idle disk.
+        assert {"kyte-journal", "kyte-scheduler"} <= workers.keys(), workers
         assert any(name.startswith(("dpdk-", "rte-")) for name in workers), workers
         for cpus in workers.values():
             assert cpus == helpers, workers

@@ -18,6 +18,7 @@
 
 #include "chunkserver/chunk_result.h"
 #include "chunkserver/chunk_types.h"
+#include "chunkserver/disk_space.h"
 #include "chunkserver/io_metrics.h"
 #include "chunkserver/metadata_budget.h"
 #include "chunkserver/repair_bandwidth.h"
@@ -67,6 +68,7 @@ class LocalKV {
 class MemoryLocalKV final : public LocalKV {
  public:
   explicit MemoryLocalKV(std::size_t reserve_records = 4096, MetadataBudget* budget = nullptr);
+  ~MemoryLocalKV() override { budget_->ReturnRecords(index_.size()); }
   MemoryLocalKV(const MemoryLocalKV&) = delete;
   MemoryLocalKV& operator=(const MemoryLocalKV&) = delete;
   Result Get(std::uint64_t id, ChunkState& state) override;
@@ -262,6 +264,8 @@ class LocalChunkStore {
     return kv_->Inventory(cursor, limit, out);
   }
   bool AcceptsNewGroups() const;
+  Result AttachDisk(DiskSpace&, uint64_t);
+  void RefreshDisk(uint64_t release = 0);
   bool IsFenced() const noexcept { return lifecycle_failed_; }
   void ConfigureRepair(const ChunkRepairOptions& options) {
     bandwidth_.Configure(options.io_mib_per_second);
@@ -444,6 +448,8 @@ class LocalChunkStore {
   ChunkFS& fs_;
   std::uint64_t default_capacity_;
   unsigned stop_writing_capacity_rate_ = ChunkStoreOptions{}.stop_writing_capacity_rate;
+  DiskSpace* shared_disk_ = nullptr;
+  uint64_t charged_units_ = 0;
   uint64_t reserved_write_units_ = 0, watermark_rejections_ = 0;
 };
 }  // namespace kyte::v2::local

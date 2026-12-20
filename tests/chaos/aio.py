@@ -270,7 +270,11 @@ class AioServer:
             packet = frame(op, chunk, offset, length, body)
         own = stream is None
         if own:
-            stream = self.connect()
+            if getattr(self, "rtc_workers", 0):
+                from rtc import bind, owner
+                stream = bind(self, self.rtc_workers, 0 if op & 255 == 8 else owner(chunk, self.rtc_workers))
+            else:
+                stream = self.connect()
         try:
             stream.sendall(packet)
             return response(stream)
@@ -2486,6 +2490,8 @@ class ReliabilitySuite:
         self.record("inventory_restart", live_units=len(seen), stale_cursor="conflict")
 
     def smoke(self, trials):
+        from rtc import run as multi_rtc
+        multi_rtc(self)
         # Each cycle visits disk, journal and memory faults in a seeded order.
         sites = [("spdk.write_complete", 2), ("journal.write", 15), ("memory.dma", 2)]
         for i in range(trials):
@@ -2520,6 +2526,8 @@ class ReliabilitySuite:
         self.write_sequence_barrier()
         self.repair_page_sequences()
         self.inventory_restart()
+        from rtc import run as multi_rtc
+        multi_rtc(self)
         from target_binding import run as target_binding
         target_binding(self)
         self.network_crc()

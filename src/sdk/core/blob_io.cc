@@ -487,7 +487,7 @@ bool BlobIo::CanBatchAppends(size_t prefix, size_t total) const {
       progress_.outcome_unknown || end_ > view_.state.CapacityEnd() || total > view_.state.CapacityEnd() - end_ ||
       total > plan_.capacity_bytes - progress_.tail->confirmed_length)
     return false;
-  if (plan_.replica_type == ReplicaType::Replica) return true;
+  if (plan_.replica_type == ReplicaType::Replica) return total <= KYTESTORE_CHUNK_IO_LIMIT;
   const auto stripe = plan_.ec.stripe_size_bytes;
   if (plan_.replica_type == ReplicaType::EcAw && (prefix % stripe || (total - prefix) % stripe)) return false;
   if (total > stripe - tail_.size()) return false;
@@ -550,6 +550,7 @@ Status BlobIo::Append(std::string_view bytes, kytestore_blob_append_result_t& re
                                             progress_.tail->confirmed_length);
         n = std::min<uint64_t>(n, uint64_t{stripes} * plan_.ec.stripe_size_bytes - tail_.size());
       }
+      if (plan_.replica_type == ReplicaType::Replica) n = std::min<uint64_t>(n, KYTESTORE_CHUNK_IO_LIMIT);
       auto part = bytes.substr(0, n);
       bool redo_full = false;
       s = WritePart(part, stripes, redo_full);

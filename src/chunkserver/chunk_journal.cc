@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <photon/common/utility.h>
+#include <photon/io/aio-wrapper.h>
 #include <photon/thread/thread.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -74,14 +75,19 @@ struct PhotonChunkJournal::Impl {
   kytestore::tracing::Context submission_context;              // Trace context transferred with the submitted command.
   std::thread worker;                                          // Thread performing durable file operations.
   Impl(std::string dir, std::string id, JournalOptions settings, bool create)
-      : directory(std::move(dir)),
-        disk_id(std::move(id)),
-        options(settings),
-        create_if_missing(create),
-        worker(&Impl::Run, this) {}
+      : directory(std::move(dir)), disk_id(std::move(id)), options(settings), create_if_missing(create) {
+    if (options.owner_io)
+      Open();
+    else
+      worker = std::thread(&Impl::Run, this);
+  }
   ~Impl() {
     if (kytestore::SystemUtil::ThreadId() != owner) std::terminate();
     while (!initialized.load(std::memory_order_acquire)) photon::thread_usleep(1000);
+    if (options.owner_io) {
+      Close();
+      return;
+    }
     command.store(Stop, std::memory_order_release);
     command.notify_one();
     while (!exited.load(std::memory_order_acquire)) photon::thread_usleep(1000);
@@ -95,8 +101,9 @@ struct PhotonChunkJournal::Impl {
     return {};
   }
   Result Initialize() {
-    if (const int error = kytestore::ThreadPlacement::BindHelper("kyte-journal"))
-      return {kytestore::client::IoCode(error), "bind journal worker"};
+    if (!options.owner_io)
+      if (const int error = kytestore::ThreadPlacement::BindHelper("kyte-journal"))
+        return {kytestore::client::IoCode(error), "bind journal worker"};
     if (!MetadataEncoding::ValidStorageId(disk_id) || !options.max_segment_records ||
         options.max_segment_records > JournalOptions::kMaxRecords)
       return {Code::kInvalidArgument, "invalid journal identity/segment capacity"};
@@ -133,13 +140,17 @@ struct PhotonChunkJournal::Impl {
     }
     bool created = false;
     if (create_if_missing) {
-      fd = ::openat(dirfd, "chunk_op_journal", O_RDWR | O_DIRECT | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+      fd = ::openat(dirfd, "chunk_op_journal",
+                    O_RDWR | O_DIRECT | (options.owner_io ? O_DSYNC : 0) | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    0600);
       if (fd >= 0)
         created = true;
       else if (errno != EEXIST)
         return IoUtil::Error("journal create");
     }
-    if (!created) fd = ::openat(dirfd, "chunk_op_journal", O_RDWR | O_DIRECT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (!created)
+      fd = ::openat(dirfd, "chunk_op_journal",
+                    O_RDWR | O_DIRECT | (options.owner_io ? O_DSYNC : 0) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return IoUtil::Error("journal open");
     if (::flock(fd, LOCK_EX | LOCK_NB) < 0) return IoUtil::Error("journal exclusive lock");
     read_fd = ::openat(dirfd, "chunk_op_journal", O_RDONLY | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
@@ -213,7 +224,20 @@ struct PhotonChunkJournal::Impl {
   }
   Result Write() {
     KYTE_FAULT_RETURN("journal.write");
-    auto status = JournalIo::WriteBlock(fd, disk_id, request, request.chunk_journal_sn - current.base_chunk_journal_sn);
+    const auto index = request.chunk_journal_sn - current.base_chunk_journal_sn;
+    Result status;
+    if (options.owner_io) {
+      // O_DSYNC gives the same durable lifecycle ACK as pwrite+fdatasync.
+      // Keep the aligned record on the yielding fiber until AIO completes.
+      alignas(JournalFormat::kBlockBytes) JournalFormat::Block block;
+      JournalFormat::Encode(block, disk_id, request);
+      auto n = photon::libaio_pwrite(fd, block.data(), block.size(), off_t(index * block.size()));
+      if (n < 0)
+        status = IoUtil::Error("journal aio write");
+      else if (size_t(n) != block.size())
+        status = {Code::kIoError, "short journal aio write"};
+    } else
+      status = JournalIo::WriteBlock(fd, disk_id, request, index);
     if (status.ok()) {
 #ifdef KYTE_ENABLE_FAULT_INJECTION
       Code injected;
@@ -221,6 +245,7 @@ struct PhotonChunkJournal::Impl {
         status = {injected, "journal sync after record write"};
       else
 #endif
+          if (!options.owner_io)
         status = IoUtil::Sync(fd);
     }
     return status.ok() ? status : kytestore::client::UnknownMutation(std::move(status));
@@ -316,8 +341,9 @@ struct PhotonChunkJournal::Impl {
     // validated and exclusively locked before this reserved name is reused.
     if (::unlinkat(dirfd, "chunk_op_journal.next", 0) < 0 && errno != ENOENT)
       return IoUtil::Error("remove journal temporary");
-    IoUtil::Fd next{
-        ::openat(dirfd, "chunk_op_journal.next", O_RDWR | O_DIRECT | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    IoUtil::Fd next{::openat(
+        dirfd, "chunk_op_journal.next",
+        O_RDWR | O_DIRECT | (options.owner_io ? O_DSYNC : 0) | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
     if (next.value < 0) return IoUtil::Error("create journal temporary");
     if (::flock(next.value, LOCK_EX | LOCK_NB) < 0) return IoUtil::Error("lock journal temporary");
     IoUtil::Fd next_read{::openat(dirfd, "chunk_op_journal.next", O_RDONLY | O_DIRECT | O_CLOEXEC | O_NOFOLLOW)};
@@ -350,7 +376,7 @@ struct PhotonChunkJournal::Impl {
     if (!status.ok()) return status;
     return {};
   }
-  void Run() {
+  void Open() {
     try {
       init_result = Initialize();
     } catch (const std::bad_alloc&) {
@@ -359,40 +385,49 @@ struct PhotonChunkJournal::Impl {
       init_result = {Code::kInternal, {}};
     }
     initialized.store(true, std::memory_order_release);
+  }
+  void Execute(unsigned cmd) {
+    try {
+      if (!init_result.ok())
+        result = init_result;
+      else if (failed)
+        result = {Code::kJournalUnavailable, {}};
+      else if (cmd == Append) {
+        // Even allocation failure while reporting a write error must not let
+        // another request overwrite an uncertain lifecycle chunk_journal_sn.
+        failed = true;
+        result = Write();
+        if (result.ok()) {
+          current.last_chunk_journal_sn = request.chunk_journal_sn;
+          last_record = request;
+          durable_chunk_journal_sn.store(request.chunk_journal_sn, std::memory_order_release);
+          failed = false;
+        }
+      } else if (cmd == Rotate) {
+        failed = true;
+        result = RotateLog();
+        if (result.ok()) failed = false;
+      }
+    } catch (const std::bad_alloc&) {
+      result = {Code::kOutOfMemory, {}};
+    } catch (...) {
+      result = {Code::kInternal, {}};
+    }
+  }
+  void Run() {
+    Open();
     for (;;) {
       command.wait(Idle, std::memory_order_acquire);
       const auto cmd = command.load(std::memory_order_acquire);
       if (cmd == Stop) break;
       auto* previous = kytestore::tracing::Context::SetNative(&submission_context);
-      try {
-        if (!init_result.ok())
-          result = init_result;
-        else if (failed)
-          result = {Code::kJournalUnavailable, {}};
-        else if (cmd == Append) {
-          // Even allocation failure while reporting a write error must not let
-          // another request overwrite an uncertain lifecycle chunk_journal_sn.
-          failed = true;
-          result = Write();
-          if (result.ok()) {
-            current.last_chunk_journal_sn = request.chunk_journal_sn;
-            last_record = request;
-            durable_chunk_journal_sn.store(request.chunk_journal_sn, std::memory_order_release);
-            failed = false;
-          }
-        } else if (cmd == Rotate) {
-          failed = true;
-          result = RotateLog();
-          if (result.ok()) failed = false;
-        }
-      } catch (const std::bad_alloc&) {
-        result = {Code::kOutOfMemory, {}};
-      } catch (...) {
-        result = {Code::kInternal, {}};
-      }
+      Execute(cmd);
       kytestore::tracing::Context::SetNative(previous);
       command.store(Idle, std::memory_order_release);
     }
+    Close();
+  }
+  void Close() {
     if (read_fd >= 0) ::close(read_fd);
     if (fd >= 0) ::close(fd);
     if (dirfd >= 0) ::close(dirfd);
@@ -409,6 +444,10 @@ struct PhotonChunkJournal::Impl {
     submission_context = source ? *source : kytestore::tracing::Context{};
     submission_context.timings = nullptr;
     if (cmd == Append && !submission_context.unique_id) submission_context.unique_id = request.unique_id;
+    if (options.owner_io) {
+      Execute(cmd);
+      return std::move(result);
+    }
     command.store(cmd, std::memory_order_release);
     command.notify_one();
     while (command.load(std::memory_order_acquire) != Idle) photon::thread_usleep(1000);

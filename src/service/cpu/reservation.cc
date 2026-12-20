@@ -62,14 +62,15 @@ struct LockFile {
 
   Result Claim(const Topology& topology, const Placement& selected, bool smt) const {
     for (const auto& core : topology.cores) {
-      const bool rtc = std::ranges::binary_search(core.allowed, unsigned(selected.owner));
+      const bool rtc =
+          std::ranges::any_of(selected.workers, [&](auto id) { return std::ranges::binary_search(core.allowed, id); });
       if (!rtc &&
           std::ranges::none_of(selected.helpers, [&](auto id) { return std::ranges::binary_search(core.allowed, id); }))
         continue;
       // Include siblings hidden by this CS's cpuset. Another disk process may see
       // a disjoint set of logical CPUs that are on the very same physical core.
       for (auto cpu : core.siblings) {
-        if (smt && rtc && int(cpu) != selected.owner) continue;
+        if (smt && rtc && std::ranges::find(selected.workers, cpu) == selected.workers.end()) continue;
         struct flock lock {};
         lock.l_type = rtc ? F_WRLCK : F_RDLCK;
         lock.l_start = cpu;

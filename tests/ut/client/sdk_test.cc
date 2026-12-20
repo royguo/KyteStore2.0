@@ -279,6 +279,9 @@ int Entry(int argc, char** argv) {
   assert(sdk.Open(options).code == KYTESTORE_INVALID_ARGUMENT);
   FrozenLifecycle(sdk, options, std::string_view(argv[1]) == "verify");
   std::string output;
+  // Exercise all negotiated connections on the multi-RTC process fixture
+  // without consuming storage or depending on the placement of its live objects.
+  for (uint64_t id = 9001; id <= 9032; ++id) assert(sdk.ReadChunk(id, 0, 1, output).code == KYTESTORE_NOT_FOUND);
   auto trimmed = sdk.ReadChunk(101, 0, CData().size(), output);
   assert(trimmed.ok() || trimmed.code == KYTESTORE_CRC_FAILED);
   assert(trimmed.ok() ? output == CData() : output.empty());

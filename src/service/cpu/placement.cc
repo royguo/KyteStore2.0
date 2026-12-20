@@ -30,7 +30,7 @@ static const Core* Helper(const Topology& topology, const Core& owner, const Occ
   return nullptr;
 }
 
-Result Placement::Plan(const Topology& topology, const Request& request, const Occupancy& used, Placement& out) {
+static Result Select(const Topology& topology, const Request& request, const Occupancy& used, Placement& out) {
   const Core* fixed = request.owner < 0 ? nullptr : Find(topology, request.owner);
   if (request.owner >= 0 && !fixed) return {Code::kInvalidArgument, "owner CPU is outside allowed affinity"};
   if (fixed && request.numa >= 0 && request.numa != fixed->node)
@@ -55,7 +55,7 @@ Result Placement::Plan(const Topology& topology, const Request& request, const O
         auto it = std::ranges::find_if(
             core.allowed, [&](unsigned id) { return used[id] == Use::Free && (!fixed || int(id) == request.owner); });
         if (it == core.allowed.end()) continue;
-        Placement selected{int(*it), core.node, {request.helpers.begin(), request.helpers.end()}, sibling};
+        Placement selected{int(*it), core.node, {request.helpers.begin(), request.helpers.end()}, sibling, {}};
         if (selected.helpers.empty()) {
           const Core* shared = Helper(topology, core, used);
           if (!shared) continue;
@@ -70,5 +70,35 @@ Result Placement::Plan(const Topology& topology, const Request& request, const O
           "no free RTC CPU outside shared helper cores (cpu=" + (fixed ? std::to_string(request.owner) : "auto") +
               ", allowed_cores=" + std::to_string(topology.cores.size()) +
               ", rtc_smt=" + (request.smt ? "true)" : "false)")};
+}
+
+Result Placement::Plan(const Topology& topology, const Request& request, const Occupancy& used, Placement& out) {
+  if (!request.count || request.count >= CPU_SETSIZE) return {Code::kInvalidArgument, "invalid RTC worker count"};
+  auto occupied = used;
+  Request next = request;
+  Placement group;
+  for (unsigned n = 0; n < request.count; ++n) {
+    Placement selected;
+    auto result = Select(topology, next, occupied, selected);
+    if (!result.ok()) {
+      if (request.count > 1)
+        result.message +=
+            " after selecting " + std::to_string(n) + " of " + std::to_string(request.count) + " RTC workers";
+      return result;
+    }
+    if (!n) {
+      group = std::move(selected);
+      next.owner = -1;  // --cpu fixes RTC 0 only. All workers on this disk share a helper mask.
+      next.numa = group.node;
+      next.helpers = group.helpers;
+    } else {
+      group.sibling_busy |= selected.sibling_busy;
+    }
+    const auto id = unsigned(n ? selected.owner : group.owner);
+    group.workers.push_back(id);
+    occupied[id] = Use::Rtc;
+  }
+  out = std::move(group);
+  return {};
 }
 }  // namespace kyte::v2::local::cpu

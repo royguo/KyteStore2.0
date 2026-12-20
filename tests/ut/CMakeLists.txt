@@ -111,6 +111,7 @@ if(KYTE_ENABLE_PHOTON)
     service/metrics_test.cc
     service/process_resources_test.cc
     service/cpu_placement_test.cc
+    service/disk_partition_test.cc
     transport/chunk_transport_test.cc
     transport/aio_owner_audit.cc
     transport/large_io_test.cc

@@ -250,7 +250,8 @@ KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_create_with_options(kyte
 // retries. Disconnect before a complete response to any sent RPC yields
 // OUTCOME_UNKNOWN. Reads may be reissued. Reconcile mutations before retrying.
 // Append/Read (including read_into) accept at most HARD_LIMIT bytes (64 MiB).
-// Above SOFT_LIMIT (16 MiB), log a sparse warning and continue through admission.
+// Above 8 MiB, warn and split into ordered frames. A failure can leave a committed prefix.
+// Oversized reads can also span concurrent changes. No whole-call atomicity is guaranteed.
 // Requests above the hard limit return REQUEST_TOO_LARGE without sending or splitting;
 // invalid pointers/handles and arithmetic overflow are checked first.
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_append(kytestore_client_t*, uint64_t id, uint64_t unique_id,

@@ -83,7 +83,8 @@ typedef struct {
 typedef struct {
   uint32_t read_timeout_ms;       // End-to-end PRead and MultiPRead budget. Zero selects 300 milliseconds.
   uint32_t write_timeout_ms;      // Append admission and transmission budget. Zero selects 300 milliseconds.
-  uint32_t connections_per_disk;  // Maximum simultaneous data streams to one disk. Zero selects the default of eight.
+  uint32_t
+      connections_per_disk;  // Concurrent RPC lanes per disk. Each may cache one socket per RTC. Zero selects eight.
   // Logical Blob bytes to combine across full EC stripes in one group. Zero selects 1 MiB.
   // A limit smaller than two stripes sends each stripe separately. A single stripe is never split by this limit.
   uint32_t max_ec_append_batch_bytes;

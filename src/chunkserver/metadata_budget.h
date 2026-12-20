@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <limits>
 #include <optional>
@@ -31,7 +32,28 @@ struct MetadataStats : DiskSpaceUsage {
 class MetadataBudget {
  public:
   class Limit : public std::bad_alloc {};
-  explicit MetadataBudget(MetadataOptions options = {}) : options_(options) {}
+  // Owner-local containers draw from a common process limit only when a
+  // directory grows or shrinks. Reads and in-place updates stay owner-only.
+  struct Shared {
+    std::atomic<uint64_t> bytes{0}, records{0};
+    static bool Take(std::atomic<uint64_t>& total, uint64_t count, uint64_t limit) {
+      auto old = total.load(std::memory_order_relaxed);
+      do {
+        if (old > limit || count > limit - old) return false;
+      } while (!total.compare_exchange_weak(old, old + count, std::memory_order_relaxed));
+      return true;
+    }
+  };
+  explicit MetadataBudget(MetadataOptions options = {}, Shared* shared = nullptr)
+      : options_(options), shared_(shared) {}
+  bool ReserveRecord() {
+    if (!shared_ || Shared::Take(shared_->records, 1, options_.max_records)) return true;
+    ++stats_.rejected;
+    return false;
+  }
+  void ReturnRecords(size_t n) {
+    if (shared_ && n) shared_->records.fetch_sub(n, std::memory_order_relaxed);
+  }
   const MetadataOptions& options() const { return options_; }
   bool AllowRecords(size_t count) {
     if (count <= std::min(options_.max_records, MetadataOptions::kMaxRecords)) return true;
@@ -39,7 +61,8 @@ class MetadataBudget {
     return false;
   }
   bool Charge(size_t bytes) {
-    if (bytes > options_.max_bytes - stats_.bytes) {
+    if (bytes > options_.max_bytes - stats_.bytes ||
+        (shared_ && !Shared::Take(shared_->bytes, bytes, options_.max_bytes))) {
       ++stats_.rejected;
       return false;
     }
@@ -50,6 +73,7 @@ class MetadataBudget {
   void Release(size_t bytes) {
     assert(bytes <= stats_.bytes);
     stats_.bytes -= bytes;
+    if (shared_) shared_->bytes.fetch_sub(bytes, std::memory_order_relaxed);
   }
   void SetLocators(size_t count) { stats_.locators = count; }
   MetadataStats Snapshot() const {
@@ -61,6 +85,7 @@ class MetadataBudget {
 
  private:
   MetadataOptions options_;
+  Shared* shared_;
   MetadataStats stats_;
 };
 // Used only by the directory and physical locator containers. Rebind also

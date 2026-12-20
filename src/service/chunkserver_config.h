@@ -29,6 +29,8 @@ struct ChunkServerConfig {
   std::string disk_data_dir;                           // Directory containing this disk's data image.
   std::string disk_meta_dir;                           // Directory containing this disk's journal and checkpoints.
   std::string mock_repair_topology;                    // Optional fixture providing repair authority.
+  unsigned partitions = 0;                             // Zero adopts the disk layout or derives one at format.
+  unsigned partition_gib = 255;                        // Format-only hash partition sizing hint, not a quota.
   uint16_t port = 0;                                   // Frontend RPC listening port.
   uint16_t admin_port = 0;                             // Administrative HTTP listening port.
   dashboard::Options dashboard;                        // Optional independent read-only process listener.

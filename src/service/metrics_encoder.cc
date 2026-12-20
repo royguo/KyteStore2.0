@@ -103,6 +103,13 @@ void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
     queue("io_resume", s.rpc.resources.io_resume);
     queue("io_wait", s.rpc.resources.io_wait);
   }
+  for (unsigned i = 0; i < s.rpc.rtc_count; ++i) {
+    const auto worker = std::to_string(i);
+    const auto& rtc = s.rpc.rtc[i];
+    emit("kytestore_chunkserver_rtc_connections", "gauge", rtc.active, {{"worker", worker}});
+    emit("kytestore_chunkserver_rtc_data_requests_total", "counter", rtc.requests, {{"worker", worker}});
+    emit("kytestore_chunkserver_rtc_data_bytes_total", "counter", rtc.bytes, {{"worker", worker}});
+  }
   const auto& connections = s.rpc.connections;
   emit("kytestore_chunkserver_connections", "gauge", connections.active, {});
   emit("kytestore_chunkserver_transport_connections", "gauge", connections.active - connections.rdma_active,

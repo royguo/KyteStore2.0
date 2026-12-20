@@ -40,9 +40,10 @@ struct ServerMemoryOptions {
 };
 struct ServerPlacementOptions {
   unsigned cpus = 0;                  // Logical CPU budget including helpers. Zero keeps static IO defaults.
-  int owner_cpu = -1;                 // CPU for the RTC execution thread.
+  int owner_cpu = -1;                 // CPU for RTC 0, the disk owner.
   int numa_node = -1;                 // Preferred NUMA node. Automatic placement can spill to another node.
   std::vector<unsigned> helper_cpus;  // Logical CPUs available for auxiliary work. Empty selects a shared core.
+  unsigned rtc_workers = 1;           // Fixed TCP RTC count, including the disk owner.
   bool rtc_smt = false;               // Allow SMT siblings of other opted-in RTCs after exhausting whole cores.
   std::string cpu_lock_file = "/dev/shm/kytestore-cs.cpu.lock";  // One local file shared by all CS processes on a host.
 };
@@ -100,6 +101,7 @@ struct RpcConnectionResources {
   bool Valid() const { return max_connections && RuntimeDefaults::ValidFiberStackBytes(stack_bytes); }
 };
 struct PhotonChunkServerOptions {
+  std::vector<unsigned> rtc_cpus;  // CPU assignments in negotiated worker order. Empty for embedded single-RTC use.
   kytestore::ChunkListenerMode listen_mode = kytestore::ChunkListenerMode::Tcp;  // Enabled data listeners on this disk.
   uint16_t rdma_port = 0;                           // Separate RDMA port; zero asks RDMA CM for an available port.
   kytestore::wire::rdma::QueuePairOptions rdma_qp;  // Per-connection policy for native RDMA data placement.
@@ -121,7 +123,7 @@ struct ChunkRepairOptions {
   static constexpr size_t kMaxAttemptsPerSourceSet = 8;
   static constexpr size_t kMaxSourceSetsPerJob = 9;
   static constexpr size_t kMaxWindowPages = 4096;
-  static constexpr size_t kMaxInflightSourceBytes = KYTESTORE_IO_HARD_LIMIT;
+  static constexpr size_t kMaxInflightSourceBytes = KYTESTORE_CHUNK_IO_LIMIT;
   static constexpr uint64_t kViewLifetimeUs = 60000000;
   size_t window_pages = 1024;        // Maximum pages transferred per repair window.
   uint32_t io_mib_per_second = 128;  // Shared by scrub, incoming replicas, donor reads and target IO.
@@ -151,6 +153,7 @@ struct JournalOptions {
   static constexpr uint64_t kMaxRecords = 10000000;
   // Maximum lifecycle records in one segment. Rotation only switches journal files.
   std::uint64_t max_segment_records = 65536;  // 256 MiB of lifecycle operations.
+  bool owner_io = false;                      // Partitioned disks submit lifecycle IO on the owning RTC.
 };
 enum class ChunkIoEngine { Automatic, SpdkAio, SpdkUring, PhotonUring };
 struct SpdkChunkOptions {
@@ -176,5 +179,7 @@ struct SpdkChunkOptions {
   bool aio_interrupts = false;     // Opt in to completion events on CPU-constrained AIO hosts.
   uint32_t idle_poll_us = 50;      // Idle polling delay in microseconds.
   int numa_node = -1;              // -1: allocate on the owner CPU's NUMA node/default policy.
+  // Derived internally after reading the persistent partition table.
+  unsigned partition = 0, partitions = 1, workers = 1;
 };
 }  // namespace kyte::v2::local

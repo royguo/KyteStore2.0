@@ -203,7 +203,7 @@ int main(int argc, char** argv) {
 
 ## Limitations
 
-A Blob has one active writer, a name of 1–1,024 bytes and up to 128 GiB of retained data. An Append or PRead accepts up to 64 MiB. MultiPRead accepts up to 128 ranges totaling 64 MiB. [SDK contracts](docs/design/sdk.md)
+A Blob has one active writer, a name of 1–1,024 bytes and up to 128 GiB of retained data. An Append or PRead accepts up to 64 MiB. The SDK splits transfers above 8 MiB and does not guarantee atomicity across the resulting requests. MultiPRead accepts up to 128 ranges totaling 64 MiB. [SDK contracts](docs/design/sdk.md)
 
 ## Contributing
 

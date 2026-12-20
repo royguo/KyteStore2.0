@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <map>
 
 #include "chunkserver/chunk_result.h"
@@ -83,7 +84,10 @@ class ChunkServerMembership {
     report_.endpoint.rdma_port = rdma;
   }
   void SetInterval(uint64_t seconds) { report_.interval_seconds = seconds; }
-  bool HasLease(uint64_t now_us) const noexcept { return expires_us_ && now_us <= expires_us_; }
+  bool HasLease(uint64_t now_us) const noexcept {
+    const auto expiry = expires_us_.load();
+    return expiry && now_us <= expiry;
+  }
   bool MatchesCluster(uint64_t cluster_id) const noexcept {
     const uint64_t bound = clients_.coordinator.cluster_id();
     return cluster_id && (!bound || cluster_id == bound);
@@ -102,10 +106,11 @@ class ChunkServerMembership {
   uint64_t NextCoordinatorDelayUs() const noexcept { return next_coordinator_us_; }
 
  private:
-  coordinator::DiskAccess access_ = coordinator::DiskAccess::Active;
+  std::atomic<coordinator::DiskAccess> access_ = coordinator::DiskAccess::Active;
   MembershipClients clients_;
   ChunkServerReport report_;
-  uint64_t session_ = 0, expires_us_ = 0, last_heartbeat_sn_ = 0;
+  std::atomic<uint64_t> expires_us_{0};  // All data VCPUs test the published local lease.
+  uint64_t session_ = 0, last_heartbeat_sn_ = 0;
   uint64_t confirmed_interval_us_ = 0, next_coordinator_us_ = 0;
 };
 }  // namespace kyte::v2::local

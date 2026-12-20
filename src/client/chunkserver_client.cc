@@ -43,16 +43,34 @@ struct ChunkServerClient::Impl {
   bool explicitly_bound = false;         // Target validation was explicitly requested.
   ChunkWireTrace::Sampler wire_sampler;  // Selects physical data RPCs on this lane when requested.
   explicit Impl(RequestOrigin s) : source(s) {}
-  std::unique_ptr<photon::net::ISocketClient> dialer;   // Socket client used to establish the connection.
-  std::unique_ptr<photon::net::ISocketStream> stream;   // Currently connected RPC stream.
+  std::unique_ptr<photon::net::ISocketClient> dialer;  // Socket client used to establish the connection.
+  std::unique_ptr<photon::net::ISocketStream> stream;  // Currently connected RPC stream.
+  struct WorkerSocket {
+    std::unique_ptr<photon::net::ISocketClient> client;  // Outlives the worker stream.
+    std::unique_ptr<photon::net::ISocketStream> socket;  // Opened on first use under the lane lock.
+    uint64_t last_request_us = 0;  // Other connections on this lane can be active while this socket expires.
+  };
+  RtcRoute layout;                                      // Negotiated on the primary, checked again for every secondary.
+  std::vector<WorkerSocket> workers;                    // RTC 1..N-1, RTC 0 owns the original connection.
+  photon::net::EndPoint worker_endpoint;                // All workers share the advertised TCP port.
   photon::mutex lock;                                   // Serializes exchanges on the stream.
   long owner = kytestore::SystemUtil::ThreadId();       // Thread owning the Photon connection.
   uint64_t timeout = ClientOptions::kDefaultTimeoutUs;  // Request timeout in microseconds.
   uint64_t sequence = 0;                                // Next RPC correlation sequence.
   uint64_t last_request_us = 0;                         // Timestamp of the latest request in microseconds.
-  // A lane owns the stream and has no pending replies here. Readability means EOF, error or a stray frame.
+  // Shared across the SDK's lanes for accounting only. A direct Chunk client has no counter.
+  std::atomic<uint32_t>* worker_sockets = nullptr;
+  void ResetWorkers() {
+    if (worker_sockets) {
+      uint32_t live = 0;
+      for (const auto& w : workers) live += bool(w.socket);
+      if (live) worker_sockets->fetch_sub(live, std::memory_order_relaxed);
+    }
+    workers.clear();
+  }
   void DropFailedStream() {
     if (transport == TransportProtocol::kRDMA) failed_rdma_stream = true;
+    ResetWorkers();
     stream.reset();
   }
   bool failed_rdma_stream = false;  // Prefer the alternative on the next bind after this lane loses an RDMA stream.
@@ -71,10 +89,19 @@ struct ChunkServerClient::Impl {
 #ifdef KYTE_ENABLE_RDMA
     if (protocol == TransportProtocol::kRDMA && rdma::ReportsPlan(socket.get())) report = &negotiated;
 #endif
+    RtcRoute route{0, 0, 0};
+    auto* probe = protocol == TransportProtocol::kTCP ? &route : nullptr;
     auto result = PhotonWireIO::BindTarget(socket.get(), source, expected.Empty() ? bound_target : expected, actual,
-                                           deadline, report);
+                                           deadline, report, probe);
     if (observed) *observed = actual;
     if (!result.ok()) return result;
+    layout = route;
+    ResetWorkers();
+    if (route.workers > 1) {
+      workers.resize(route.workers - 1);
+      worker_endpoint = photon::net::EndPoint(photon::net::IPAddr(host.c_str()), port);
+    }
+    last_request_us = SystemUtil::MonotonicMicros();
     failed_rdma_stream = false;
     transport = protocol;
     qp = negotiated;
@@ -84,6 +111,38 @@ struct ChunkServerClient::Impl {
     stream = std::move(socket);
     return {};
   }
+  // Bind before sending application bytes. Validate both disk identity and the
+  // number of workers so a restarted disk can never inherit a stale routing table.
+  Result OpenWorker(unsigned index, const PhotonWireIO::Deadline& deadline, uint64_t now) {
+    auto& worker = workers[index - 1];
+    // Probe this particular connection before reusing it for a mutation. A
+    // closed idle socket is safe to replace only before sending any RPC bytes.
+    if (worker.socket && now - worker.last_request_us >= ClientOptions::kIdlePeerProbeUs &&
+        ChunkSocket::IdleDisconnected(TransportProtocol::kTCP, worker.socket.get())) {
+      if (worker_sockets) worker_sockets->fetch_sub(1, std::memory_order_relaxed);
+      worker.socket.reset();
+      worker.client.reset();
+    }
+    worker.last_request_us = now;
+    if (worker.socket) return {};
+    std::unique_ptr<photon::net::ISocketClient> client(ChunkSocket::Client(TransportProtocol::kTCP));
+    if (!client) return ClientTransport::Error();
+    const auto left = deadline.Remaining();
+    if (!left) return PhotonWireIO::Deadline::Rejected();
+    client->timeout(left);
+    std::unique_ptr<photon::net::ISocketStream> socket(client->connect(worker_endpoint));
+    if (!socket) return ClientTransport::Error();
+    ChunkServerTarget actual;
+    RtcRoute route{unsigned(workers.size() + 1), index, layout.partitions};
+    auto result = PhotonWireIO::BindTarget(socket.get(), source, bound_target, actual, deadline, nullptr, &route);
+    if (!result.ok()) return result;
+    worker.client = std::move(client);
+    worker.socket = std::move(socket);
+    if (worker_sockets) worker_sockets->fetch_add(1, std::memory_order_relaxed);
+    return {};
+  }
+  unsigned Worker(Operation op, uint64_t id) const { return workers.empty() ? 0 : layout.Owner(op, id); }
+  // A lane owns the stream and has no pending replies here. Readability means EOF, error or a stray frame.
   bool IdleDisconnected(uint64_t now) const {
     if (!stream) return true;
     if (!last_request_us || now - last_request_us < ClientOptions::kIdlePeerProbeUs) return false;
@@ -115,23 +174,95 @@ struct ChunkServerClient::Impl {
       if (!valid.ok()) return valid;
     }
     if (input.size() > ClientOptions::kMaxAppendBatch) return {Code::kInvalidArgument, "too many append segments"};
+    if ((op == Operation::Append || op == Operation::Read) && length > KYTESTORE_CHUNK_IO_LIMIT) {
+      // The Blob planner normally splits before fan-out. Chunk clients, recovery and
+      // vector reads also have to respect the frame limit, under one absolute deadline.
+      LOG_EVERY_N_SECONDS(WARNING, 30,
+                          "chunk_large_io chunk=%llu bytes=%llu split at 8MiB, atomicity is not guaranteed",
+                          (unsigned long long)id, (unsigned long long)length);
+      PhotonWireIO::Deadline budget(operation_timeout ? operation_timeout : timeout);
+      const bool write = op == Operation::Append;
+      std::string assembled;
+      if (!write && !direct && destination.empty()) {
+        assembled.resize(length);
+        direct = assembled.data();
+      }
+      std::vector<iovec> vectors;
+      vectors.reserve(destination.size());
+      std::array<std::string_view, ClientOptions::kMaxAppendBatch> pieces;
+      size_t part = 0, skip = 0;
+      for (size_t done = 0; done < length;) {
+        const size_t bytes = std::min<uint64_t>(length - done, KYTESTORE_CHUNK_IO_LIMIT);
+        size_t n = 0;
+        vectors.clear();
+        if (write || !destination.empty()) {
+          for (size_t left = bytes; left;) {
+            if (part >= (write ? input.size() : destination.size()))
+              return {Code::kInvalidArgument, "incomplete IO vector"};
+            const auto size = write ? input[part].size() : destination[part].iov_len;
+            const auto take = std::min(left, size - skip);
+            if (take && write) pieces[n++] = input[part].substr(skip, take);
+            if (take && !write) vectors.push_back({static_cast<char*>(destination[part].iov_base) + skip, take});
+            if ((skip += take) == size) {
+              ++part;
+              skip = 0;
+            }
+            left -= take;
+          }
+        }
+        std::string unused;
+        const auto left = budget.Remaining();
+        auto status = left ? Call(op, id, offset + done, bytes, std::span(pieces).first(n), unused,
+                                  direct ? static_cast<char*>(direct) + done : nullptr, trace, grouped, actual_offset,
+                                  receipt, vectors, left, expect_uid, nullptr, std::nullopt, receipt_deadline_us)
+                           : PhotonWireIO::Deadline::Rejected();
+        if (!status.ok()) {
+          if (!write || !done) return status;
+          // A later pre-send failure must never make a confirmed prefix safe to replay.
+          if (receipt) receipt->assigned_offset = UINT64_MAX;
+          if (actual_offset) *actual_offset = UINT64_MAX;
+          status.transport_before_send = false;
+          status.request_may_have_executed = true;
+          return UnknownMutation(std::move(status));
+        }
+        done += bytes;
+      }
+      if (write && actual_offset) *actual_offset = offset;
+      if (write && receipt) receipt->assigned_offset = offset;
+      if (!assembled.empty()) output = std::move(assembled);
+      return {};
+    }
     photon::scoped_lock guard(lock);
     if (!explicitly_bound && (recovery_mode || op == Operation::Inventory ||
                               (op == Operation::Delete && offset == uint64_t(DeleteMode::Notify))))
       return {Code::kInvalidArgument, "physical notification or recovery requires an expected node and disk"};
     if (!stream) return {Code::kUnavailable, "client disconnected", true, false};
     const auto now = SystemUtil::MonotonicMicros();
-    if (IdleDisconnected(now)) {
+    const auto index = Worker(op, id);
+    if (!index && IdleDisconnected(now)) {
       DropFailedStream();
       Result lost{Code::kUnavailable, "idle ChunkServer connection closed before send", true, false};
       lost.transport_before_send = true;
       return lost;
     }
-    last_request_us = now;
+    PhotonWireIO::Deadline deadline(operation_timeout ? operation_timeout : timeout);
+    auto* selected = stream.get();
+    if (index) {
+      auto result = OpenWorker(index, deadline, now);
+      if (!result.ok()) {
+        DropFailedStream();
+        result.transport_before_send = true;
+        result.data_io_not_started = true;
+        return result;
+      }
+      selected = workers[index - 1].socket.get();
+    } else {
+      last_request_us = now;
+    }
     Header request{};
     const auto tag = ++sequence;
     const auto tracing = wire_sampler.Select(kytestore::tracing::Context::Options(), op, source);
-    ChunkStream socket{stream.get(), transport};
+    ChunkStream socket{selected, transport};
     ChunkWireTrace wire_trace(socket, tracing, op, false, id, tag, now,
                               {expect_uid, bound_target.node_id, bound_target.disk_id});
     FrameCodec::SetTraceOptions(request, tracing);
@@ -145,12 +276,6 @@ struct ChunkServerClient::Impl {
     FrameCodec::Encode(request, HeaderSlot::Offset, offset);
     FrameCodec::Encode(request, HeaderSlot::Length, length);
     FrameCodec::Encode(request, HeaderSlot::Tag, tag);
-    PhotonWireIO::Deadline deadline(operation_timeout ? operation_timeout : timeout);
-    if ((op == Operation::Append || op == Operation::Read) && length > KYTESTORE_IO_SOFT_LIMIT)
-      LOG_EVERY_N_SECONDS(WARNING, 30, (logging::Fields{expect_uid, bound_target.node_id, bound_target.disk_id}),
-                          "large client IO: op=%llu chunk=%llu bytes=%llu exceeds soft limit 16 MiB; hard limit 64 MiB "
-                          "must not be exceeded",
-                          (unsigned long long)op, (unsigned long long)id, (unsigned long long)length);
     std::array<iovec, ClientOptions::kMaxAppendBatch + 1> vectors{};
     vectors[0] = {request.data(), request.size()};
     for (size_t i = 0; i < input.size(); ++i) vectors[i + 1] = {const_cast<char*>(input[i].data()), input[i].size()};
@@ -462,6 +587,7 @@ struct ChunkServerClient::Impl {
 };
 ChunkServerClient::ChunkServerClient(RequestOrigin source) : impl_(std::make_unique<Impl>(source)) {}
 ChunkServerClient::~ChunkServerClient() { Close(); }
+void ChunkServerClient::TrackWorkerSockets(std::atomic<uint32_t>& count) { impl_->worker_sockets = &count; }
 Result ChunkServerClient::Connect(const std::string& host, uint16_t port, uint64_t timeout,
                                   const ChunkServerTarget& expected, ChunkServerTarget* observed) {
   return Connect({host, port}, TransportProtocol::kTCP, timeout, expected, observed);
@@ -475,6 +601,7 @@ Result ChunkServerClient::Connect(const ChunkServerEndpoint& endpoint, Transport
     return {Code::kInvalidArgument, "invalid data connection options"};
   photon::scoped_lock guard(impl_->lock);
   PhotonWireIO::Deadline total(timeout);
+  impl_->ResetWorkers();
   impl_->stream.reset();
   impl_->dialer.reset();
   impl_->timeout = timeout;
@@ -513,7 +640,10 @@ Result ChunkServerClient::Connect(const ChunkServerEndpoint& endpoint, Transport
   }
   return failure;
 }
-bool ChunkServerClient::IdleDisconnected() const {
+bool ChunkServerClient::NeedsAppendReconnect(uint64_t chunk) const {
+  // A live worker socket can keep serving while the idle primary expires.
+  // OpenWorker checks and rebinds that socket before the first application byte.
+  if (impl_->Worker(Operation::Append, chunk)) return false;
   const bool lost = impl_->IdleDisconnected(SystemUtil::MonotonicMicros());
   if (lost && impl_->stream && impl_->transport == TransportProtocol::kRDMA) impl_->failed_rdma_stream = true;
   return lost;
@@ -600,7 +730,7 @@ Result ChunkServerClient::FreezeChunk(uint64_t id, uint64_t uid, ChunkFreezeToke
   if (!FrameCodec::DecodeInfo(reply, id, info) || info.unique_id != uid || info.freeze != token ||
       info.disposition.phase != ChunkPhase::Frozen || info.seal_revision || !info.chunk_journal_sn ||
       (info.recovery_flags & kWriteRecoveryRequired) || eof != info.length) {
-    impl_->stream.reset();
+    impl_->DropFailedStream();
     return UnknownMutation({Code::kProtocolError, "invalid freeze receipt"});
   }
   observation = info;
@@ -610,6 +740,33 @@ Result ChunkServerClient::SealBatch(uint64_t id, uint64_t cluster_id, std::strin
   if (mask) *mask = 0;
   if (!cluster_id || !FrameCodec::ValidSealBatchSize(body.size()))
     return {Code::kInvalidArgument, "invalid Seal batch"};
+  // The physical mask refers to the original item order, even when one
+  // batch spans independent workers. The wire target is the first chunk of each subset.
+  if (impl_->layout.workers > 1 && body.size() > sizeof(DiskSealFields)) {
+    const auto layout = impl_->layout;
+    const size_t count = body.size() / sizeof(DiskSealFields);
+    std::array<unsigned, 64> owners{};
+    for (size_t i = 0; i < count; ++i)
+      owners[i] =
+          layout.Owner(Operation::Seal, FrameCodec::DecodeDiskSeal(body.data() + i * sizeof(DiskSealFields)).chunk);
+    if (!std::all_of(owners.begin(), owners.begin() + count, [&](auto w) { return w == owners[0]; })) {
+      uint64_t confirmed = 0;
+      for (unsigned w = 0; w < layout.workers; ++w) {
+        std::string subset;
+        for (size_t i = 0; i < count; ++i)
+          if (owners[i] == w) subset.append(body.substr(i * sizeof(DiskSealFields), sizeof(DiskSealFields)));
+        if (subset.empty()) continue;
+        uint64_t partial = 0;
+        const auto first = FrameCodec::DecodeDiskSeal(subset.data()).chunk;
+        auto s = SealBatch(first, cluster_id, subset, mask ? &partial : nullptr);
+        if (!s.ok()) return s;
+        for (size_t i = 0, bit = 0; i < count; ++i)
+          if (owners[i] == w) confirmed |= ((partial >> bit++) & 1) << i;
+      }
+      if (mask) *mask = confirmed;
+      return {};
+    }
+  }
   std::string output;
   auto s = impl_->Call(Operation::Seal, id, cluster_id, body.size(), {&body, 1}, output, nullptr, nullptr, false, mask,
                        nullptr, {}, 0, 0, nullptr, mask ? SealMode::PhysicalBatch : SealMode::NotifyBatch);
@@ -750,6 +907,7 @@ Result ChunkServerClient::GetInfo(uint64_t id, ChunkInfo& info, uint64_t creatio
 void ChunkServerClient::Close() {
   if (kytestore::SystemUtil::ThreadId() != impl_->owner) std::terminate();
   photon::scoped_lock guard(impl_->lock);
+  impl_->ResetWorkers();
   impl_->stream.reset();
   impl_->dialer.reset();
 }

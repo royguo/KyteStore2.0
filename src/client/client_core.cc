@@ -130,7 +130,9 @@ struct ClientCore::Impl : ClientCoreUtil {
     bool retired = false;                 // Lane was removed from active routing.
     bool rebind = false;                  // Next use needs a new target binding.
     bool finish = false;                  // Lane has been asked to terminate.
-    explicit Lane(Impl* p) : parent(p) {}
+    explicit Lane(Impl* p) : parent(p) {
+      if (parent->Elastic()) rpc.TrackWorkerSockets(parent->pool->worker_sockets);
+    }
     bool Start() {
       auto* thread = photon::thread_create(
           [](void* p) -> void* {
@@ -358,7 +360,7 @@ struct ClientCore::Impl : ClientCoreUtil {
     // A CS can close its idle socket. Rebind before selecting the first payload transmission. Once issued,
     // Blob Append is never retried here, including when send fails before writing its first byte.
     if (lane.retired || lane.bound_generation != route.Generation() ||
-        (pool && first.operation == Operation::Append && lane.rpc.IdleDisconnected())) {
+        (pool && first.operation == Operation::Append && lane.rpc.NeedsAppendReconnect(first.id))) {
       auto connected =
           route.Connect(lane.rpc, lane.bound_generation, ChunkServerRoute::Deadline(Remaining(lane.group)));
       lane.SetRetired(!connected.ok());

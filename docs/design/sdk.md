@@ -61,7 +61,7 @@ The SDK option `max_ec_append_batch_bytes` counts logical Blob bytes, excluding 
 fits two 512 KiB stripes or four 256 KiB stripes. The planner rounds down to complete stripes and dispatches
 available data immediately. It finishes an existing UAW tail first and uses redo for a trailing partial stripe.
 A large application Append spans as many batches as needed. Available SDK workspace, the group's remaining
-capacity and the Chunk Client's 64-segment and 64 MiB per-RPC limits can reduce a batch. [Write planner](../../src/sdk/core/blob_write_planner.h)
+capacity and the Chunk Client's 64-segment and 8 MiB per-RPC limits can reduce a batch. [Write planner](../../src/sdk/core/blob_write_planner.h)
 
 A successful Append carries the write acknowledgements required by the Blob's layout. SyncBlobMeta submits those receipts to MS, which commits a readable map and EOF together. An independent reader can fetch the new map as soon as SyncBlobMeta succeeds, including the redo window of a partial EC_UAW stripe. The writer can continue in its current Group. An unchanged SyncBlobMeta revalidates the writer and EOF in one read-only MS transaction. The persistence guarantee comes from the preceding Appends. SyncBlobMeta issues no device flush.
 
@@ -106,7 +106,7 @@ sequenceDiagram
     MS->>CS: Reclaim each old UID as its disk becomes available
 ```
 
-Every call returns a primary status and an underlying cause code. An asynchronous submission returning `OK` delivers exactly one final callback, possibly inline. A rejection returns its error immediately and produces zero callbacks. Keep the SDK, handle, buffers, outputs and completion alive through completion. Each concurrent request needs its own outputs. Append and PRead accept up to 64 MiB per call. A failed Append with `OutcomeUnknown` may have written data. Reissuing it can duplicate those bytes. [Status codes](../../include/kytestore/c/status.h)
+Every call returns a primary status and an underlying cause code. An asynchronous submission returning `OK` delivers exactly one final callback, possibly inline. A rejection returns its error immediately and produces zero callbacks. Keep the SDK, handle, buffers, outputs and completion alive through completion. Each concurrent request needs its own outputs. Append and PRead accept up to 64 MiB per call. Requests over 8 MiB may span multiple physical RPCs and have no whole-call atomicity guarantee. A failed Append with `OutcomeUnknown` may have written data. Reissuing it can duplicate those bytes. [Status codes](../../include/kytestore/c/status.h)
 
 ### Read completion order
 
@@ -197,7 +197,7 @@ The writer can read its acknowledged range immediately. An independent reader op
 
 ### Read routing
 
-A read-only handle uses one CS RPC per healthy replicated extent. All handles of one SDK prefer eligible disks with a cached or in-progress connection. A stable per-SDK ranking breaks ties, including on the first cold read. Concurrent callers opening the same disk share one dial. Independent SDK instances disperse hot reads across the eligible copies. Every physical Blob read supplies the UID published by MS, including the first replica or data column. An independently recreated Chunk with the same logical ID cannot satisfy an old Blob map. The single-node Chunk API still permits reads by Chunk ID. Direct EC reads go to the addressed data column. A failed source can trigger parallel reads of independent rows. A full EC stripe needs D independent equations. For a partial UAW stripe, the SDK verifies the reconstructed bytes against the MS digest. Each additional eligible equation unlocks new combinations. Verification stops on a match, exhaustion of the eligible combinations, or the request deadline. Attributing the mismatch to a particular disk requires separate evidence. Outstanding donors retain private buffers through completion. [Direct reads](../../src/sdk/core/blob_reader.cc) · [Recovery read planner](../../src/sdk/core/blob_recovery_read_planner.h)
+A read-only handle uses one CS RPC per healthy replicated extent of up to 8 MiB. All handles of one SDK prefer eligible disks with a cached or in-progress connection. A stable per-SDK ranking breaks ties, including on the first cold read. Concurrent callers opening the same disk share one dial. Independent SDK instances disperse hot reads across the eligible copies. Every physical Blob read supplies the UID published by MS, including the first replica or data column. An independently recreated Chunk with the same logical ID cannot satisfy an old Blob map. The single-node Chunk API still permits reads by Chunk ID. Direct EC reads go to the addressed data column. A failed source can trigger parallel reads of independent rows. A full EC stripe needs D independent equations. For a partial UAW stripe, the SDK verifies the reconstructed bytes against the MS digest. Each additional eligible equation unlocks new combinations. Verification stops on a match, exhaustion of the eligible combinations, or the request deadline. Attributing the mismatch to a particular disk requires separate evidence. Outstanding donors retain private buffers through completion. [Direct reads](../../src/sdk/core/blob_reader.cc) · [Recovery read planner](../../src/sdk/core/blob_recovery_read_planner.h)
 
 PRead and MultiPRead share the same recovery read planner. It derives eligible Chunk ranges from the adopted map,
 including the physical redo ranges of an unfinished stripe. Given verified rows, available RPC slots and the spare
@@ -216,7 +216,7 @@ Configure these limits in C++ `SdkOptions`. In C, pass `kytestore_blob_sdk_optio
 | `read_timeout_ms` | 300 ms | Absolute budget for an admitted PRead or MultiPRead, including queuing, fallback, and verification. |
 | `write_timeout_ms` | 300 ms | Budget for queuing, encoding, group rotation, and sending the complete Append. |
 | `max_ec_append_batch_bytes` | 1 MiB | Maximum logical Blob bytes to combine across complete EC stripes in the current Append and Chunk group. Use 1 to send each stripe separately. |
-| `connections_per_disk` | 8 | Maximum data streams to one disk across all handles of this SDK. Zero selects the default. The effective ceiling also respects `max_inflight_rpcs`. |
+| `connections_per_disk` | 8 | Maximum concurrent data RPC streams to one disk across all handles of this SDK. Each stream can retain one TCP socket per contacted RTC until idle cleanup. The socket estimate includes these extra sockets, exposed by `kytestore_sdk_blob_disk_rtc_extra_sockets`. Zero selects the default. The effective ceiling also respects `max_inflight_rpcs`. |
 | `read_source_timeout_ms` | 500 ms | Maximum time for one physical source attempt, including connection setup and the Read RPC. The remaining call budget can shorten an attempt to leave time for alternatives. |
 | `read_source_cooldown_ms` | 5,000 ms | Avoid a recently failed source across all handles belonging to this SDK instance. |
 
@@ -499,7 +499,7 @@ The single-node C and C++ SDKs accept Trim offsets and lengths in user bytes. Th
 
 A successful physical Trim applies to the selected local replica. The mutation checks the UID again on the server. An unconfirmed discard or durability barrier returns `OutcomeUnknown` with the underlying cause. A replica that missed Trim can still serve its original CRC-valid bytes. On a replica that completed Trim, a read touching a discarded page returns `CrcFailed`. The Chunk SDK calls the selected server directly. [SPDK discard](../../src/chunkserver/spdk_chunk.cc) · [Status definitions](../../include/kytestore/c/status.h)
 
-Append and Read warn above 16 MiB and reject requests above 64 MiB. Configured queue and byte budgets can reject smaller requests. Ordinary Append acknowledges local direct I/O completion. Seal flushes data and footer before publishing the sealed state. [I/O limits](../../src/client/include/kytestore/c/io_limits.h) · [Operations and receipts](../../src/client/include/kytestore/c/client.h)
+Append and Read accept up to 64 MiB. The SDK splits larger-than-8-MiB transfers into bounded requests and logs a rate-limited warning. There is no whole-request atomicity across frames. A failed append can leave an acknowledged prefix. Reconcile the observed offset and instance UID before retrying. Configured queue and byte budgets can reject smaller requests. Ordinary Append acknowledges local direct I/O completion. Seal flushes data and footer before publishing the sealed state. [I/O limits](../../src/client/include/kytestore/c/io_limits.h) · [Operations and receipts](../../src/client/include/kytestore/c/client.h)
 
 Get the UID once with `GetChunkInfo` when opening a local replica. Cache it with the target disk and logical ID for Append, Seal, Trim and Delete. Whole-replica replacement and explicit recreation generate fresh UIDs.
 

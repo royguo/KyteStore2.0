@@ -19,7 +19,8 @@ class ChunkServerHost {
                     dashboard::ProcessDashboard&);
   static Result Serve(const ChunkServerConfig&, ChunkFS&, class PhotonChunkJournal&, MemoryLocalKV&,
                       const std::string& node_id, const std::string& disk_id, uint64_t generation,
-                      RepairTopologyClient*, MembershipClients&, dashboard::ProcessDashboard&);
+                      RepairTopologyClient*, MembershipClients&, dashboard::ProcessDashboard&, class PartitionRuntime*,
+                      const DiskMetadataDirectory&);
   static int Report(const Result&);
 };
 class ChunkFSFactory {

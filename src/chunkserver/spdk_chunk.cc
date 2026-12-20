@@ -16,6 +16,7 @@
 #include <exception>
 
 #include "chunkserver/chunk_recovery.h"
+#include "chunkserver/spdk_channel_budget.h"
 #include "common/fault_injection.h"
 #include "common/log.h"
 #include "common/memory/dma_pool.h"
@@ -66,7 +67,7 @@ class SpdkRuntime {
       kytestore::logging::WriteV(level, file ? file : "spdk", line, {}, format, args);
   }
   inline static std::atomic<bool> claimed{false};
-  inline static int dma_node = -1;
+  inline static thread_local int dma_node = -1;
   static Result Error(const char* operation, int rc) {
     return {kytestore::client::IoCode(rc), std::string(operation) + ": " + std::strerror(rc < 0 ? -rc : rc)};
   }
@@ -107,6 +108,11 @@ class SpdkBlobOperation {
 
 struct PhotonSpdkChunkFS::Impl {
   long owner = kytestore::SystemUtil::ThreadId();  // RTC thread owning the storage backend.
+  // One poller, submission budget and DMA pool per RTC. Only the process
+  // runtime and bdev registry are global. A sibling never crosses threads.
+  inline static thread_local Impl* local_engine = nullptr;
+  inline static spdk_thread* app_thread = nullptr;
+  Impl* engine = this;
   bool claimed = false;                            // Process has claimed the SPDK runtime.
   bool env = false;                                // SPDK environment initialization succeeded.
   bool threads = false;                            // SPDK thread library has started.
@@ -175,6 +181,7 @@ struct PhotonSpdkChunkFS::Impl {
   size_t metadata_operations = 0;                    // Number of active blob metadata operations.
 
   void Wake() {
+    if (engine != this) return engine->Wake();
     if (sleeping && poller_thread) {
       ++io_stats.wakeups;
       photon::thread_interrupt(poller_thread);
@@ -199,14 +206,16 @@ struct PhotonSpdkChunkFS::Impl {
     kytestore::metrics::QueueTracker::Ticket resume_ticket;  // Queue ticket for post-callback resumption.
     explicit Completion(Impl* p, const char* s = "spdk_metadata_callback", IoTrace* context = nullptr)
         : self(p), stage(s), trace(context) {
-      if (trace && trace->metrics_sampled()) ++self->sampled_pending;
+      if (trace && trace->metrics_sampled()) ++self->engine->sampled_pending;
       ++self->pending;
+      if (self->engine != self) ++self->engine->pending;
       // AIO submissions signal the SPDK fd group when there is a completion to run.
       if (self->interrupt_fd < 0) self->Wake();
     }
     ~Completion() {
       assert(done);
       --self->pending;
+      if (self->engine != self) --self->engine->pending;
     }
     void Finish(int result) {
       assert(kytestore::SystemUtil::ThreadId() == self->owner);
@@ -215,12 +224,12 @@ struct PhotonSpdkChunkFS::Impl {
         completed_us = completed_ns / 1000;
         trace->Elapsed(IoStage::BackendIo, submitted_ns / 1000, completed_us);
         if (auto* detail = trace->detail()) detail->BackendCompletion(submitted_ns, completed_ns);
-        if (trace->metrics_sampled() && !--self->sampled_pending) self->last_sampled_poll = 0;
+        if (trace->metrics_sampled() && !--self->engine->sampled_pending) self->engine->last_sampled_poll = 0;
       }
       if (io_ticket.active()) {
         const auto bytes = io_ticket.bytes();
         io_ticket.Reset();
-        resume_ticket.Enter(self->data_resume, bytes);
+        resume_ticket.Enter(self->engine->data_resume, bytes);
       }
       self->events.Record(stage);
       rc = result;
@@ -558,10 +567,10 @@ struct PhotonSpdkChunkFS::Impl {
     if (!result.ok()) return result;
     if (output.data || !count || count > options.batch_pages)
       return {Code::kInvalidArgument, "invalid SPDK batch size"};
-    if (pool->WouldWait()) IoTrace::Add(trace, IoCounter::DmaWaits);
-    auto* memory = pool->Acquire(deadline.Remaining());
+    if (engine->pool->WouldWait()) IoTrace::Add(trace, IoCounter::DmaWaits);
+    auto* memory = engine->pool->Acquire(deadline.Remaining());
     if (!memory) return errno == ETIMEDOUT ? IoDeadline::Rejected() : SpdkRuntime::Error("DMA pool", errno);
-    output = PageBuffer(static_cast<Page*>(memory), count, pool.get(), [](void* owner, Page* data) noexcept {
+    output = PageBuffer(static_cast<Page*>(memory), count, engine->pool.get(), [](void* owner, Page* data) noexcept {
       static_cast<kytestore::memory::DmaPool*>(owner)->Release(data);
     });
     return {};
@@ -585,16 +594,16 @@ struct PhotonSpdkChunkFS::Impl {
     buffer.blocks.resize(count);
     for (size_t i = 0; i < count; ++i)
       buffer.blocks[i] = PageBuffer(
-          nullptr, std::min(buffer.block_pages, buffer.page_count - i * buffer.block_pages), request_pool.get(),
+          nullptr, std::min(buffer.block_pages, buffer.page_count - i * buffer.block_pages), engine->request_pool.get(),
           [](void* owner, Page* page) noexcept { static_cast<kytestore::memory::DmaPool*>(owner)->Release(page); });
-    if (!request_pool->TryAcquireMany(count, &buffer, [](void* context, size_t i, void* pages) noexcept {
+    if (!engine->request_pool->TryAcquireMany(count, &buffer, [](void* context, size_t i, void* pages) noexcept {
           auto& block = static_cast<ChunkBuffer*>(context)->blocks[i];
           block.data = static_cast<Page*>(pages);
           auto& pool = *static_cast<kytestore::memory::DmaPool*>(block.owner);
           block.mapping = pool.MappingSlot(pages);
           block.allocation_bytes = pool.block_bytes();
         }))
-      return count > request_pool->capacity()
+      return count > engine->request_pool->capacity()
                  ? Result{Code::kRequestTooLarge, "request exceeds total request DMA capacity"}
                  : Result{Code::kBusy, "request DMA capacity exhausted"};
     output = std::move(buffer);
@@ -606,9 +615,9 @@ struct PhotonSpdkChunkFS::Impl {
     kytestore::tracing::StageTimer wait(trace ? trace->detail() : kytestore::tracing::Context::CurrentTimings(),
                                         IoStage::IoQueue);
     kytestore::metrics::QueueTracker::Ticket waiting;
-    if (!io_slots.count()) waiting.Enter(io_waiters, count * kPageBytes);
+    if (!engine->io_slots.count()) waiting.Enter(engine->io_waiters, count * kPageBytes);
     const auto left = deadline.Remaining();
-    if (!left || io_slots.wait(1, left) != 0) return IoDeadline::Rejected();
+    if (!left || engine->io_slots.wait(1, left) != 0) return IoDeadline::Rejected();
     return {};
   }
   void IssueIo(spdk_blob* blob, uint64_t index, Page* dma, size_t count, bool write, Completion& done,
@@ -620,7 +629,7 @@ struct PhotonSpdkChunkFS::Impl {
     ++io_stats.submissions;
     io_stats.pages += count;
     IoTrace::Add(done.trace, write ? IoCounter::WriteBytes : IoCounter::ReadBytes, count * kPageBytes);
-    done.io_ticket.Enter(data_pending, count * kPageBytes);
+    done.io_ticket.Enter(engine->data_pending, count * kPageBytes);
     if (done.trace && done.trace->sampled()) done.submitted_ns = kytestore::SystemUtil::MonotonicNanos();
     if (write)
       spdk_blob_io_write(blob, channel, dma, index * units, count * units, callback, arg);
@@ -631,7 +640,7 @@ struct PhotonSpdkChunkFS::Impl {
                 IoDeadline deadline = {}) {
     auto result = AcquireIoSlot(count, deadline, trace);
     if (!result.ok()) return result;
-    DEFER(io_slots.signal(1));
+    DEFER(engine->io_slots.signal(1));
     if (deadline.Expired()) return IoDeadline::Rejected();
     Completion done(this, write ? "spdk_write_callback" : "spdk_read_callback", trace);
     IssueIo(blob, index, dma, count, write, done, Completion::Done, &done);
@@ -665,8 +674,8 @@ struct PhotonSpdkChunkFS::Impl {
     PageBuffer staging;
     Page* dma = data;
     // The caller supplied a slice of one allocation. Validate its complete prefix before direct DMA.
-    if (!request_pool->Owns(data - prefix_pages, (prefix_pages + count) * kPageBytes) &&
-        !pool->Owns(data, count * kPageBytes)) {
+    if (!engine->request_pool->Owns(data - prefix_pages, (prefix_pages + count) * kPageBytes) &&
+        !engine->pool->Owns(data, count * kPageBytes)) {
       result = Acquire(count, staging, trace, deadline);
       if (!result.ok()) {
         result.data_io_not_started = true;
@@ -779,14 +788,23 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
   if (!photon::CURRENT) return {Code::kInvalidArgument, "initialize Photon first"};
   result = SpdkOptionsValidator::Validate(options);
   if (!result.ok()) return result;
-  bool expected = false;
-  if (!p.runtime_memory.Acquire(SpdkOptionsValidator::ReservationBytes(options))) return {Code::kOutOfMemory, {}};
-  if (!SpdkRuntime::claimed.compare_exchange_strong(expected, true)) {
-    p.runtime_memory.Reset();
-    return {Code::kConflict, "SPDK initialization was already attempted in this process"};
+  const bool root = options.partition == 0;
+  const bool leader = options.partition < options.workers;
+  if (!root && !Impl::app_thread) return {Code::kConflict, "SPDK process runtime not ready"};
+  if (!leader) {
+    if (!Impl::local_engine) return {Code::kConflict, "RTC engine not ready"};
+    p.engine = Impl::local_engine;
+  }
+  if (root) {
+    bool expected = false;
+    if (!p.runtime_memory.Acquire(SpdkOptionsValidator::ReservationBytes(options))) return {Code::kOutOfMemory, {}};
+    if (!SpdkRuntime::claimed.compare_exchange_strong(expected, true)) {
+      p.runtime_memory.Reset();
+      return {Code::kConflict, "SPDK initialization was already attempted in this process"};
+    }
+    spdk_log_open(&SpdkRuntime::Log);
   }
   p.claimed = true;
-  spdk_log_open(&SpdkRuntime::Log);
   p.options = options;
   p.blobs.SetLimit(options.handles.max_open_handles, options.handle_cache_bytes);
   p.resources.blob_creates.limit = std::min(options.max_inflight_io, options.handles.max_open_handles);
@@ -823,121 +841,141 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
       return SpdkRuntime::Error("SPDK image already owned", error);
     }
   }
-  spdk_env_opts env{};
-  env.opts_size = sizeof(env);
-  spdk_env_opts_init(&env);
-  env.name = "kyte-chunkfs";
-  env.no_pci = options.device != SpdkChunkOptions::Device::Nvme;
-  env.no_huge = options.no_huge;
-  spdk_pci_addr pci_address{};
-  if (options.device == SpdkChunkOptions::Device::Nvme) {
-    if (spdk_pci_addr_parse(&pci_address, options.address.c_str()) != 0) {
-      Close();
-      return {Code::kInvalidArgument, "invalid PCI address for NVMe"};
-    }
-    // Each process owns one controller. Keep EAL away from sibling disks.
-    env.pci_allowed = &pci_address;
-    env.num_pci_addr = 1;
-  }
-  env.mem_size = static_cast<int>(options.memory_mib);
-  // EAL selects an IOVA mode compatible with the PCI driver and IOMMU.
-  if (options.device != SpdkChunkOptions::Device::Nvme) env.iova_mode = "va";
-  // Restrict EAL to the current allowed CPU; never assume container CPU 0 exists.
-  const std::string core = std::to_string(sched_getcpu());
-  const std::string mapping = "0@" + core;
-  env.core_mask = nullptr;
-  env.lcore_map = mapping.c_str();
   int rc = 0;
-  {
-    kytestore::ThreadPlacement::RuntimeScope affinity;
-    if (affinity.error()) {
-      Close();
-      return SpdkRuntime::Error("prepare EAL CPU affinity", affinity.error());
+  if (root) {
+    spdk_env_opts env{};
+    env.opts_size = sizeof(env);
+    spdk_env_opts_init(&env);
+    env.name = "kyte-chunkfs";
+    env.no_pci = options.device != SpdkChunkOptions::Device::Nvme;
+    env.no_huge = options.no_huge;
+    spdk_pci_addr pci_address{};
+    if (options.device == SpdkChunkOptions::Device::Nvme) {
+      if (spdk_pci_addr_parse(&pci_address, options.address.c_str()) != 0) {
+        Close();
+        return {Code::kInvalidArgument, "invalid PCI address for NVMe"};
+      }
+      // Each process owns one controller. Keep EAL away from sibling disks.
+      env.pci_allowed = &pci_address;
+      env.num_pci_addr = 1;
     }
-    rc = spdk_env_init(&env);
-    p.env = rc == 0;
-    const int restore = affinity.Restore();
-    if (rc || restore) {
-      Close();
-      return SpdkRuntime::Error("SPDK env init/restore affinity", rc ? rc : restore);
+    env.mem_size = static_cast<int>(options.memory_mib);
+    // EAL selects an IOVA mode compatible with the PCI driver and IOMMU.
+    if (options.device != SpdkChunkOptions::Device::Nvme) env.iova_mode = "va";
+    // Restrict EAL to the current allowed CPU; never assume container CPU 0 exists.
+    const std::string core = std::to_string(sched_getcpu());
+    const std::string mapping = "0@" + core;
+    env.core_mask = nullptr;
+    env.lcore_map = mapping.c_str();
+    {
+      kytestore::ThreadPlacement::RuntimeScope affinity;
+      if (affinity.error()) {
+        Close();
+        return SpdkRuntime::Error("prepare EAL CPU affinity", affinity.error());
+      }
+      rc = spdk_env_init(&env);
+      p.env = rc == 0;
+      const int restore = affinity.Restore();
+      if (rc || restore) {
+        Close();
+        return SpdkRuntime::Error("SPDK env init/restore affinity", rc ? rc : restore);
+      }
     }
-  }
-  if (options.aio_interrupts) {
-    rc = spdk_interrupt_mode_enable();
+    if (options.aio_interrupts) {
+      rc = spdk_interrupt_mode_enable();
+      if (rc) {
+        Close();
+        return SpdkRuntime::Error("enable SPDK AIO completion events", rc);
+      }
+      rc = spdk_thread_lib_init_ext(SpdkRuntime::ThreadOperation, SpdkRuntime::SupportsThreadOperation, 0,
+                                    SPDK_DEFAULT_MSG_MEMPOOL_SIZE);
+    } else
+      rc = spdk_thread_lib_init(nullptr, 0);
     if (rc) {
       Close();
-      return SpdkRuntime::Error("enable SPDK AIO completion events", rc);
+      return SpdkRuntime::Error("SPDK thread library", rc);
     }
-    rc = spdk_thread_lib_init_ext(SpdkRuntime::ThreadOperation, SpdkRuntime::SupportsThreadOperation, 0,
-                                  SPDK_DEFAULT_MSG_MEMPOOL_SIZE);
-  } else
-    rc = spdk_thread_lib_init(nullptr, 0);
-  if (rc) {
-    Close();
-    return SpdkRuntime::Error("SPDK thread library", rc);
+    p.threads = true;
   }
-  p.threads = true;
-  p.thread = spdk_thread_create("kyte-owner", nullptr);
-  if (!p.thread) {
-    Close();
-    return SpdkRuntime::Error("SPDK owner thread", ENOMEM);
+  if (leader) {
+    p.thread = spdk_thread_create("kyte-owner", nullptr);
+    if (!p.thread) {
+      Close();
+      return SpdkRuntime::Error("SPDK owner thread", ENOMEM);
+    }
+    if (options.aio_interrupts) p.interrupt_fd = spdk_thread_get_interrupt_fd(p.thread);
+    spdk_set_thread(p.thread);
+    p.running = true;
+    auto* fiber = photon::thread_create(Impl::Poll, &p, PhotonMemory::StackBytes());
+    if (!fiber) {
+      Close();
+      return SpdkRuntime::Error("Photon SPDK polling fiber", ENOMEM);
+    }
+    p.poller = photon::thread_enable_join(fiber);
+    p.poller_thread = fiber;
+    Impl::local_engine = &p;
+    if (root) Impl::app_thread = p.thread;
   }
-  if (options.aio_interrupts) p.interrupt_fd = spdk_thread_get_interrupt_fd(p.thread);
-  spdk_set_thread(p.thread);
-  p.running = true;
-  auto* fiber = photon::thread_create(Impl::Poll, &p, PhotonMemory::StackBytes());
-  if (!fiber) {
-    Close();
-    return SpdkRuntime::Error("Photon SPDK polling fiber", ENOMEM);
-  }
-  p.poller = photon::thread_enable_join(fiber);
-  p.poller_thread = fiber;
-  spdk_iobuf_opts buffers{};
-  spdk_iobuf_get_opts(&buffers, sizeof(buffers));
-  buffers.small_pool_count = 1024;
-  buffers.large_pool_count = 128;
-  rc = spdk_iobuf_set_opts(&buffers);
-  if (!rc) rc = spdk_iobuf_initialize();
-  if (rc) {
-    Close();
-    return SpdkRuntime::Error("SPDK iobuf init", rc);
-  }
-  p.iobuf = true;
-  p.accel = true;  // initialize registers resources before reporting late failures.
-  rc = spdk_accel_initialize();
-  if (rc) {
-    Close();
-    return SpdkRuntime::Error("SPDK accel init", rc);
-  }
-  spdk_bdev_opts bopts{};
-  spdk_bdev_get_opts(&bopts, sizeof(bopts));
-  bopts.bdev_io_pool_size = 1024;
-  bopts.bdev_io_cache_size = 64;
-  rc = spdk_bdev_set_opts(&bopts);
-  if (rc) {
-    Close();
-    return SpdkRuntime::Error("SPDK bdev opts", rc);
-  }
-  if (options.device == SpdkChunkOptions::Device::Nvme) {
-    // NVMe flush must reach controllers with volatile write caches.
-    spdk_bdev_nvme_opts nvme_options{};
-    spdk_bdev_nvme_get_opts(&nvme_options, sizeof(nvme_options));
-    nvme_options.enable_flush = true;
-    rc = spdk_bdev_nvme_set_opts(&nvme_options);
+  if (root) {
+    spdk_iobuf_opts buffers{};
+    spdk_iobuf_get_opts(&buffers, sizeof(buffers));
+    const SpdkChannelBudget cache(options.workers);
+    buffers.small_pool_count = SpdkChannelBudget::kSmall;
+    buffers.large_pool_count = SpdkChannelBudget::kLarge;
+    rc = spdk_iobuf_set_opts(&buffers);
+    if (!rc) rc = spdk_iobuf_initialize();
     if (rc) {
       Close();
-      return SpdkRuntime::Error("NVMe flush options", rc);
+      return SpdkRuntime::Error("SPDK iobuf init", rc);
     }
-  }
-  p.bdev = true;  // finish also releases resources allocated by failed initialization.
-  {
-    Impl::Completion done(&p, "spdk_bdev_init");
-    spdk_bdev_initialize(Impl::Completion::Done, &done);
-    rc = done.Wait();
-  }
-  if (rc) {
-    Close();
-    return SpdkRuntime::Error("SPDK bdev init", rc);
+    p.iobuf = true;
+    spdk_accel_opts accel{};
+    spdk_accel_get_opts(&accel, sizeof(accel));
+    accel.small_cache_size = std::min(accel.small_cache_size, cache.small);
+    accel.large_cache_size = std::min(accel.large_cache_size, cache.large);
+    rc = spdk_accel_set_opts(&accel);
+    if (rc) {
+      Close();
+      return SpdkRuntime::Error("SPDK accel opts", rc);
+    }
+    p.accel = true;  // initialize registers resources before reporting late failures.
+    rc = spdk_accel_initialize();
+    if (rc) {
+      Close();
+      return SpdkRuntime::Error("SPDK accel init", rc);
+    }
+    spdk_bdev_opts bopts{};
+    spdk_bdev_get_opts(&bopts, sizeof(bopts));
+    bopts.bdev_io_pool_size = SpdkChannelBudget::kIo;
+    bopts.bdev_io_cache_size = cache.io;
+    bopts.iobuf_small_cache_size = std::min(bopts.iobuf_small_cache_size, cache.small);
+    bopts.iobuf_large_cache_size = std::min(bopts.iobuf_large_cache_size, cache.large);
+    rc = spdk_bdev_set_opts(&bopts);
+    if (rc) {
+      Close();
+      return SpdkRuntime::Error("SPDK bdev opts", rc);
+    }
+    if (options.device == SpdkChunkOptions::Device::Nvme) {
+      // NVMe flush must reach controllers with volatile write caches.
+      spdk_bdev_nvme_opts nvme_options{};
+      spdk_bdev_nvme_get_opts(&nvme_options, sizeof(nvme_options));
+      nvme_options.enable_flush = true;
+      rc = spdk_bdev_nvme_set_opts(&nvme_options);
+      if (rc) {
+        Close();
+        return SpdkRuntime::Error("NVMe flush options", rc);
+      }
+    }
+    p.bdev = true;  // finish also releases resources allocated by failed initialization.
+    {
+      Impl::Completion done(&p, "spdk_bdev_init");
+      spdk_bdev_initialize(Impl::Completion::Done, &done);
+      rc = done.Wait();
+    }
+    if (rc) {
+      Close();
+      return SpdkRuntime::Error("SPDK bdev init", rc);
+    }
   }
   std::string name = "KyteMalloc";
   if (options.device == SpdkChunkOptions::Device::Malloc) {
@@ -948,12 +986,33 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
     spdk_bdev* device = nullptr;
     rc = create_malloc_disk(&device, &malloc_opts);
   } else if (options.device == SpdkChunkOptions::Device::Aio) {
-    name = "KyteAio";
-    spdk_uuid uuid{};
+    name = "KyteAio" + std::to_string(options.partition);
     // Open the locked inode even if the configured image is renamed during startup.
     const auto locked_path = "/proc/self/fd/" + std::to_string(p.image_lock_fd);
-    rc = open_image ? open_image(name.c_str(), locked_path.c_str(), kPageBytes)
-                    : create_aio_bdev(name.c_str(), locked_path.c_str(), kPageBytes, false, false, &uuid);
+    // SPDK requires bdev registration on the application thread. This
+    // runs only at mount, before serving any RPC. All BS and channel calls
+    // below, including metadata operations, execute on this partition's RTC.
+    struct Registration {
+      const char *name, *path;
+      ImageOpener* open;
+      int result = 0;
+      std::atomic<bool> finished{false};
+      static void Run(void* arg) {
+        auto& r = *static_cast<Registration*>(arg);
+        spdk_uuid uuid{};
+        r.result = r.open ? r.open(r.name, r.path, kPageBytes)
+                          : create_aio_bdev(r.name, r.path, kPageBytes, false, false, &uuid);
+        r.finished.store(true, std::memory_order_release);
+      }
+    } reg{name.c_str(), locked_path.c_str(), open_image};
+    if (spdk_get_thread() == Impl::app_thread)
+      Registration::Run(&reg);
+    else
+      rc = spdk_thread_send_msg(Impl::app_thread, Registration::Run, &reg);
+    if (!rc) {
+      while (!reg.finished.load(std::memory_order_acquire)) photon::thread_usleep(100);
+      rc = reg.result;
+    }
   } else {
     spdk_nvme_transport_id trid{};
     spdk_nvme_trid_populate_transport(&trid, SPDK_NVME_TRANSPORT_PCIE);
@@ -1031,7 +1090,15 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
   spdk_bs_opts bs_opts{};
   spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
   bs_opts.cluster_sz = RuntimeDefaults::kSpdkClusterBytes;
-  if (options.format) bs_opts.clear_method = BS_CLEAR_WITH_WRITE_ZEROES;
+  if (options.partitions > 1 && options.format) {
+    // Thin images address the entire drive. Avoid reserving one metadata
+    // page per addressable cluster in *each* image. Keep ample headroom for
+    // small units even when ownership is skewed.
+    const uint64_t clusters = options.device_bytes / RuntimeDefaults::kSpdkClusterBytes;
+    bs_opts.num_md_pages =
+        std::min<uint64_t>(clusters, std::max<uint64_t>({65536, clusters / options.partitions, clusters / 16}));
+  }
+  if (options.format) bs_opts.clear_method = options.partitions > 1 ? BS_CLEAR_WITH_UNMAP : BS_CLEAR_WITH_WRITE_ZEROES;
   std::strcpy(bs_opts.bstype.bstype, SpdkMappingFormat::kStoreType);
   bs_opts.max_channel_ops = std::max<uint32_t>(128, options.max_inflight_io * 2);
   {
@@ -1070,22 +1137,24 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
     Close();
     return result;
   }
-  SpdkRuntime::dma_node = options.numa_node;
-  try {
-    p.pool = kytestore::memory::MakeUnique<kytestore::memory::DmaPool>(
-        options.batch_pages * kPageBytes, options.max_inflight_io, options.cache_dma_buffers, &SpdkRuntime::AllocateDma,
-        &spdk_free);
-    const auto capacity = (uint64_t(options.request_dma_mib) << 20) / (options.batch_pages * kPageBytes);
-    // Warm one batch per device queue entry. Larger requests grow the bounded
-    // pool on demand; a logical Chunk reservation must not pin its size in DMA.
-    p.request_pool = kytestore::memory::MakeUnique<kytestore::memory::DmaPool>(
-        options.batch_pages * kPageBytes, capacity, options.cache_dma_buffers, &SpdkRuntime::AllocateDma, &spdk_free,
-        options.max_inflight_io);
-  } catch (const std::bad_alloc&) {
-    Close();
-    return SpdkRuntime::Error("initialize DMA pool", ENOMEM);
+  if (leader) {
+    SpdkRuntime::dma_node = options.numa_node;
+    try {
+      p.pool = kytestore::memory::MakeUnique<kytestore::memory::DmaPool>(
+          options.batch_pages * kPageBytes, options.max_inflight_io, options.cache_dma_buffers,
+          &SpdkRuntime::AllocateDma, &spdk_free);
+      const auto capacity = (uint64_t(options.request_dma_mib) << 20) / (options.batch_pages * kPageBytes);
+      // Warm one batch per device queue entry. Larger requests grow the bounded
+      // pool on demand; a logical Chunk reservation must not pin its size in DMA.
+      p.request_pool = kytestore::memory::MakeUnique<kytestore::memory::DmaPool>(
+          options.batch_pages * kPageBytes, capacity, options.cache_dma_buffers, &SpdkRuntime::AllocateDma, &spdk_free,
+          options.max_inflight_io);
+    } catch (const std::bad_alloc&) {
+      Close();
+      return SpdkRuntime::Error("initialize DMA pool", ENOMEM);
+    }
+    p.io_slots.signal(options.max_inflight_io);
   }
-  p.io_slots.signal(options.max_inflight_io);
   p.ready = true;
   return {};
 }
@@ -1199,7 +1268,11 @@ Result PhotonSpdkChunkFS::Close() {
     ::close(p.image_lock_fd);
     p.image_lock_fd = -1;
   }
-  spdk_log_close();
+  if (Impl::local_engine == &p) Impl::local_engine = nullptr;
+  if (!p.options.partition) {
+    Impl::app_thread = nullptr;
+    spdk_log_close();
+  }
   p.claimed = false;
   return {};
 }

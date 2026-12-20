@@ -17,8 +17,11 @@ class RpcConnectionPool {
   using Stream = photon::net::ISocketStream;
   using Connection = kytestore::wire::ChunkStream;
   RpcConnectionPool(RpcConnectionResources resources, std::function<void(Connection)> serve);
+  // When a different RTC validated the bind, only acknowledge it after this
+  // pool owns a handler, a descriptor slot and the memory needed to serve.
+  using OnReady = std::function<bool(Connection)>;
   bool Accept(std::unique_ptr<Stream> stream,
-              kytestore::TransportProtocol transport = kytestore::TransportProtocol::kTCP);
+              kytestore::TransportProtocol transport = kytestore::TransportProtocol::kTCP, OnReady ready = {});
   bool HasRdmaBufferCapacity() const {
     return rdma_connections_ < resources_.rdma_buffer_budget_bytes / kytestore::wire::ChunkSocket::kRdmaBufferBytes;
   }
@@ -32,6 +35,7 @@ class RpcConnectionPool {
   struct Handler {
     std::unique_ptr<Stream> stream;  // Current peer, destroyed when its serving loop exits.
     kytestore::TransportProtocol transport = kytestore::TransportProtocol::kTCP;  // Transport of the active stream.
+    OnReady on_ready;
     photon::condition_variable ready;  // Owner-local wakeup on reuse, pressure or shutdown.
   };
   using Handlers = std::list<Handler>;

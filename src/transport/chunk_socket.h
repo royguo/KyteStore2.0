@@ -4,6 +4,7 @@
 #include <poll.h>
 
 #include <functional>
+#include <memory>
 
 #include "kytestore/chunk_options.h"
 #include "transport/rdma/protocol.h"
@@ -19,6 +20,8 @@ struct ChunkStream {
   ChunkStream(Socket* s, TransportProtocol kind = TransportProtocol::kTCP) : stream(s), transport(kind) {}
   operator Socket*() const { return stream; }
   Socket* operator->() const { return stream; }
+  // Only the server-side TCP bind can transfer ownership, before the first request.
+  std::unique_ptr<Socket>* custody = nullptr;
   Socket* stream;                  // Borrowed socket owned by the client lane or server connection pool.
   TransportProtocol transport;     // Actual transport selected when the stream connected.
   ChunkWireTrace* wire = nullptr;  // Borrowed only for the duration of a detailed physical data RPC.

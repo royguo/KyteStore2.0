@@ -53,6 +53,7 @@ class BlobConnections {
     uint64_t cache_hits = 0;       // Bytes supplied to the planner by fully verified local runs.
     uint64_t cache_evictions = 0;  // Block files evicted for capacity or memory.
     uint64_t cache_errors = 0;     // Local cache I/O or integrity failures.
+    uint32_t worker_sockets = 0;   // Extra TCP sockets held by the live stream handlers.
     uint64_t idle_closed = 0;      // Idle stream handlers released since network startup.
     uint32_t cache_inflight = 0;   // Admitted local read and fill windows that have not finished.
   };
@@ -62,13 +63,21 @@ class BlobConnections {
     auto stats = kytestore_io_pool_stats(pool_.get());
     const auto lanes = kytestore_io_pool_lane_stats(pool_.get());
     const auto cache = cache_ ? kytestore_chunk_cache_stats(cache_.get()) : client::CacheStats{};
-    return {stats.threads,     stats.active,
-            stats.peak,        depth_,
-            lanes.live,        lanes_,
-            bool(cache_),      cache.used,
-            cache.files,       cache.hits,
-            cache.evictions,   cache.errors,
-            lanes.idle_closed, cache_ ? kytestore_chunk_cache_inflight(cache_.get()) : 0u};
+    return {stats.threads,
+            stats.active,
+            stats.peak,
+            depth_,
+            lanes.live,
+            lanes_,
+            bool(cache_),
+            cache.used,
+            cache.files,
+            cache.hits,
+            cache.evictions,
+            cache.errors,
+            lanes.worker_sockets,
+            lanes.idle_closed,
+            cache_ ? kytestore_chunk_cache_inflight(cache_.get()) : 0u};
 #else
     return {.limit = depth_, .per_disk_limit = lanes_};
 #endif

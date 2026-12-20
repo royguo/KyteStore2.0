@@ -20,6 +20,7 @@ struct kytestore_io_stats {
 };
 struct kytestore_io_lane_stats {
   uint32_t live;         // Live data-stream fibers across all target disks.
+  uint32_t worker_sockets;  // TCP sockets bound to RTCs other than RTC 0.
   uint64_t idle_closed;  // Idle handlers whose sockets and stacks have been released.
 };
 using kytestore_io_job = void (*)(void*, bool);

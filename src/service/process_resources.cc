@@ -15,15 +15,17 @@
 #include "common/system_util.h"
 #include "common/thread_placement.h"
 #include "protocol/metadata_format.h"
+#include "service/partition/layout.h"
 
 namespace kyte::v2::local {
 static cpu::Request CpuRequest(const ServerPlacementOptions& options) {
-  return {options.owner_cpu, options.numa_node, options.helper_cpus, options.rtc_smt};
+  return {options.owner_cpu, options.numa_node, options.helper_cpus, options.rtc_smt, options.rtc_workers};
 }
 
 static void PublishPlacement(ProcessResourceReport& report, cpu::Placement plan, unsigned budget) {
   // Reserve the entire helper core even when the configured budget admits only one of its SMT threads.
-  if (budget && plan.helpers.size() >= budget) plan.helpers.resize(budget - 1);
+  if (budget && plan.helpers.size() + plan.workers.size() > budget) plan.helpers.resize(budget - plan.workers.size());
+  report.rtc_cpus = std::move(plan.workers);
   report.owner_cpu = plan.owner;
   report.numa_node = plan.node;
   report.helper_cpus = std::move(plan.helpers);
@@ -76,6 +78,7 @@ Result ProcessResources::InspectStorage(ChunkServerConfig& c) {
     c.spdk.device_bytes = st.st_size;
     c.origins["device-mib"] = ConfigOrigin::Derived;
   }
+  if (auto r = DiskLayout::Inspect(c); !r.ok()) return r;
   if (fs::exists(metadata)) {
     if (!fs::is_directory(metadata)) return {Code::kInvalidArgument, "metadata path is not a directory"};
     if (::access(metadata.c_str(), R_OK | W_OK | X_OK)) return {Code::kIoError, "metadata directory is not accessible"};
@@ -103,7 +106,8 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
   if (found.allowed_cpus.empty()) return {Code::kInvalidArgument, "no allowed CPU"};
   const auto& policy = c.placement;
   if (policy.cpus > found.allowed_cpus.size()) return {Code::kInvalidArgument, "cpus exceeds allowed CPU affinity"};
-  if (policy.cpus == 1) return {Code::kInvalidArgument, "cpus must allow separate RTC and shared helper cores"};
+  if (policy.cpus && policy.cpus <= policy.rtc_workers)
+    return {Code::kInvalidArgument, "cpus must allow separate RTC and shared helper cores"};
   auto status = cpu::Topology::Discover(found.allowed_cpus, c.disk_data_dir, found.topology);
   if (!status.ok()) return status;
   if (policy.numa_node >= 0) {
@@ -111,7 +115,7 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
       return {Code::kInvalidArgument, "requested NUMA node does not exist"};
     found.topology.preferred = policy.numa_node;
   }
-  if (policy.cpus && policy.helper_cpus.size() >= policy.cpus)
+  if (policy.cpus && policy.helper_cpus.size() + policy.rtc_workers > policy.cpus)
     return {Code::kInvalidArgument, "owner and helper CPUs exceed cpus"};
   cpu::Placement plan;
   status = cpu::Reservation::Preview(policy.cpu_lock_file, found.topology, CpuRequest(policy), plan);
@@ -129,10 +133,14 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
   // A data socket can consume a descriptor below this watermark. Keep room for listeners,
   // maintenance and the configured storage handle cache even when clients keep sockets open.
   constexpr unsigned kCpuLockFds = 1;
-  const auto reserved = kCpuLockFds + c.Maintenance().Fds() + c.fd_reserve + c.admin.max_connections +
+  // One event engine per extra VCPU and enough descriptors for one SDK
+  // lane to reach the complete set of workers, including the primary.
+  constexpr unsigned kEventFdsPerWorker = 3;
+  const auto reserved = 12ULL * (c.partitions - 1) + kCpuLockFds + kEventFdsPerWorker * (policy.rtc_workers - 1) +
+                        c.Maintenance().Fds() + c.fd_reserve + c.admin.max_connections +
                         (c.dashboard.port ? dashboard::Options::kHttpWorkers + 2 : 0) +
                         (c.StoresChunksInFiles() ? c.handles.max_open_handles : 0);
-  found.required_fds = found.open_fds + reserved + 1;
+  found.required_fds = found.open_fds + reserved + policy.rtc_workers;
   if (found.required_fds > found.fd_limit)
     return {Code::kInvalidArgument, "NOFILE cannot cover storage, listeners, connections and FD reserve"};
   c.rpc.connections.fd_ceiling = found.fd_limit - reserved;
@@ -188,6 +196,8 @@ std::string ProcessResources::Describe(const ProcessResourceReport& r) {
   std::ostringstream out;
   out << "resources owner_cpu=" << r.owner_cpu << " numa_node=" << r.numa_node << " helper_cpus=";
   for (size_t i = 0; i < r.helper_cpus.size(); ++i) out << (i ? "," : "") << r.helper_cpus[i];
+  out << " rtc_cpus=";
+  for (size_t i = 0; i < r.rtc_cpus.size(); ++i) out << (i ? "," : "") << r.rtc_cpus[i];
   out << " preferred_numa_node=" << r.topology.preferred << " rtc_sibling_busy=" << r.sibling_busy
       << " fd_limit=" << r.fd_limit << " required_fds=" << r.required_fds
       << " cgroup_memory_limit=" << r.cgroup_memory_limit << '\n';

@@ -216,7 +216,7 @@ int Entry(int, char**) {
   static_assert(Planner::Stripes(4 * mib, 512 * kib, 64 * kib, mib, 1, 1) == 1);
   static_assert(Planner::Stripes(4 * mib, 512 * kib, 64 * kib, mib, 0, 1) == 1);
   static_assert(Planner::Stripes(UINT64_MAX, 64 * kib, 32 * kib, UINT32_MAX, 0, 0) == ChunkSdkOptions::kMaxAppendBatch);
-  static_assert(Planner::Stripes(UINT64_MAX, 16 * mib, 8 * mib, UINT32_MAX, 0, 0) == 8);
+  static_assert(Planner::Stripes(UINT64_MAX, 16 * mib, 8 * mib, UINT32_MAX, 0, 0) == 1);
   constexpr EcLayout standard{8, 3, 512U << 10};
   constexpr auto limit = UawRedo::WindowLimit(standard);
   static_assert(limit == 539520 && UawRedo::WindowLimit({4, 2, 256U << 10}) == 269760);
