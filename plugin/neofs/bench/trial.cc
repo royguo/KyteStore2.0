@@ -11,6 +11,7 @@
 #include <deque>
 #include <random>
 #include <thread>
+#include <utility>
 
 #include "budget.h"
 #include "neofs/sdk.h"
@@ -31,6 +32,33 @@ static void Require(bool ok, const char* stage, int code = 0) {
   }
 }
 static void Check(const Status& s, const char* stage) { Require(s.ok(), stage, s.code); }
+
+// NM counters belong to the entire shard. Only the designated observer
+// samples them, outside both the latency window and client RPC deltas.
+static constexpr std::pair<const char*, uint64_t Stats::*> kOwnerCounters[] = {
+    {"appends", &Stats::appends},
+    {"syncs", &Stats::syncs},
+    {"appended_bytes", &Stats::appended_bytes},
+    {"append_us", &Stats::append_us},
+    {"sync_us", &Stats::sync_us},
+    {"read_us", &Stats::read_us},
+    {"read_calls", &Stats::read_calls},
+    {"page_hits", &Stats::page_hits},
+    {"page_reads", &Stats::page_reads},
+    {"delta_bytes", &Stats::delta_bytes},
+    {"cleaning_us", &Stats::cleaning_us},
+    {"data_gc_us", &Stats::data_gc_us}};
+using OwnerSample = std::array<uint64_t, std::size(kOwnerCounters)>;
+static OwnerSample ReadOwners(Client& sdk, uint16_t shards) {
+  OwnerSample total{};
+  for (uint16_t shard = 0; shard < shards; ++shard) {
+    Stats current;
+    Check(sdk.GetStats(shard, current), "nm-stats");
+    for (size_t i = 0; i < total.size(); ++i) total[i] += current.*kOwnerCounters[i].second;
+  }
+  return total;
+}
+
 struct Sample {
   uint64_t ops = 0, bytes = 0, total_us = 0, calls = 0, max_us = 0;  // Logical completions, bytes and caller latency.
   std::array<uint64_t, 512> hist{};  // Lower 16 bins are exact microseconds, then 16 per power of two.
@@ -77,9 +105,9 @@ static int Trial(int argc, char** argv) {
   const auto epoch = std::stoll(argv[9]);
   const bool seed = phase == "seed", ingest = phase == "ingest", rw = phase == "randwrite", rr = phase == "randread";
   const bool seqr = phase == "seqread", seqw = phase == "seqwrite";
-  Require((seed || ingest || rw || rr || seqr || seqw) && jobs && jobs <= 64 && depth && depth <= 64 &&
-              (rw || rr || depth == 1) && mib && mib <= 16384 && seconds && seconds <= 900 && batch && batch <= 4096 &&
-              dir.starts_with("/trial-") &&
+  Require((seed || ingest || rw || rr || seqr || seqw) && jobs && jobs <= 64 && depth && depth <= (rr ? 128 : 64) &&
+              (!rr || jobs * depth <= kMaxReadBatch) && (rw || rr || depth == 1) && mib && mib <= 16384 && seconds &&
+              seconds <= 900 && batch && batch <= 4096 && dir.starts_with("/trial-") &&
               dir.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", 1) ==
                   std::string::npos,
           "geometry");
@@ -220,6 +248,8 @@ static int Trial(int argc, char** argv) {
         }
       }
     });
+  const bool observe = EnvironmentNumber("NEOFS_BENCH_NM_STATS", 0) != 0;
+  const auto nm_before = observe ? ReadOwners(sdk, fs.shard_count) : OwnerSample{};
   const auto before = sdk.GetClientStats();
   const auto now_ms = []() -> long {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -258,6 +288,7 @@ static int Trial(int argc, char** argv) {
   auto after = sdk.GetClientStats();
   if (queued) Require(after.async_writes - before.async_writes == progress.load(), "async-submissions");
   finished = true;
+  const auto nm_after = observe ? ReadOwners(sdk, fs.shard_count) : OwnerSample{};
   observer.join();
   Sample sum;
   for (auto& x : metrics) sum.Merge(x);
@@ -284,8 +315,13 @@ static int Trial(int argc, char** argv) {
   std::printf(",\"final_fsync_us\":%lu", rw || seqw ? elapsed - foreground : 0);
 #define NEOFS_FIELD(name) std::printf(",\"" #name "\":%lu", after.name - before.name)
   NEOFS_FIELD(peer_rpcs);
+  NEOFS_FIELD(read_rpcs);
+  NEOFS_FIELD(grouped_reads);
+  NEOFS_FIELD(read_groups);
   NEOFS_FIELD(extent_cache_hits);
   NEOFS_FIELD(extent_cache_misses);
+  NEOFS_FIELD(data_blob_opens);
+  NEOFS_FIELD(data_blob_retries);
   NEOFS_FIELD(data_blob_reads);
   NEOFS_FIELD(data_blob_bytes);
   NEOFS_FIELD(direct_write_bytes);
@@ -304,6 +340,12 @@ static int Trial(int argc, char** argv) {
   NEOFS_FIELD(write_groups);
   NEOFS_FIELD(write_rejected);
 #undef NEOFS_FIELD
+  if (observe) {
+    for (size_t i = 0; i < nm_after.size(); ++i) {
+      Require(nm_after[i] >= nm_before[i], "nm-counter-reset");
+      std::printf(",\"nm_%s\":%lu", kOwnerCounters[i].first, nm_after[i] - nm_before[i]);
+    }
+  }
   std::printf(",\"hist\":[");
   for (size_t i = 0; i < sum.hist.size(); i++) std::printf("%s%lu", i ? "," : "", sum.hist[i]);
   std::puts("]}");

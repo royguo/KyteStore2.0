@@ -23,7 +23,11 @@ def plan(profile):
     phases = profile["phases"]
     measurement = profile["measure_seconds"]
     jobs = phases[0]["jobs"]
-    if (not 0 < measurement < slot or slot * len(phases) != 900 or
+    read_workers = sdk.get("READ_WORKERS", 0)
+    if type(read_workers) is not int or not 0 <= read_workers <= 16:
+        raise ValueError("READ_WORKERS must be 0 (automatic) or 1..16")
+    async_writes = str(sdk.get("ASYNC_WRITES", 0))
+    if (async_writes not in ("0", "1") or not 0 < measurement < slot or slot * len(phases) != 900 or
             [p["phase"] for p in phases] != ["randread", "seqread", "randwrite", "seqwrite", "ingest"] or
             not 1 <= clients <= 64 or not 1 <= workers <= 64 or profile["file_mib"] != 2048 or
             profile["shards"] != profile["storage_hosts"] * profile["disks_per_host"] or
@@ -34,8 +38,11 @@ def plan(profile):
     out = []
     for i, p in enumerate(phases):
         phase = p["phase"]
-        limit = 4096 if phase == "randread" else min(32, max(16, sdk["SDK_CPUS"] * 8))
-        if (not 1 <= p["depth"] <= 64 or not 1 <= p["jobs"] <= 32 or p["depth"] * p["jobs"] > limit or
+        # Only blocking writes consume a synchronous admission slot per request.
+        queued = phase == "randread" or (phase == "randwrite" and async_writes == "1")
+        limit = 4096 if queued else min(32, max(16, sdk["SDK_CPUS"] * 8))
+        max_depth = 128 if phase == "randread" else 64
+        if (not 1 <= p["depth"] <= max_depth or not 1 <= p["jobs"] <= 32 or p["depth"] * p["jobs"] > limit or
                 (phase != "ingest" and p["jobs"] != jobs) or (not phase.startswith("rand") and p["depth"] != 1)
                 or not 1 <= p.get("batch", 1) <= 4096):
             raise ValueError(f"invalid SDK admission for {phase}")
@@ -52,6 +59,8 @@ def launch(args, profile, phase, epoch):
     environment = {**os.environ, **{"NEOFS_BENCH_" + k: str(v) for k, v in profile["sdk"].items()},
                    "NEOFS_BENCH_SDK_IP": str(args.ip), "NEOFS_BENCH_SHARDS": str(profile["shards"]),
                    "NEOFS_DIRECT_TRACE_EVERY": str(profile["trace_every"])}
+    # One observer per run. NM counters are shared across all SDKs.
+    observe = environment.pop("NEOFS_BENCH_NM_STATS", "0")
     group = []
     # A failed worker invalidates the whole window. Always reap its siblings.
     with ExitStack() as stack:
@@ -63,6 +72,7 @@ def launch(args, profile, phase, epoch):
                 proc.wait()
         stack.callback(reap)
         for worker in range(profile["processes"]):
+            environment["NEOFS_BENCH_NM_STATS"] = observe if worker == 0 and args.client == 0 else "0"
             path = f"/trial-{args.run}-{args.client}-{worker}" + ("-small" if name == "ingest" else "")
             stdout = root / f"{worker}.out"
             log = root / f"{worker}.log"

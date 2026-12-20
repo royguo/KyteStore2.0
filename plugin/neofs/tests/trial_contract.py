@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 import trial
+from counters import Counters
 from trial_report import UNIT, percentile, summarize, validate
 
 
@@ -25,6 +26,28 @@ def rows():
 
 
 class Trial(unittest.TestCase):
+    def test_storage_counters(self):
+        counts = Counters.chunkserver("""
+kytestore_chunkserver_requests_total{operation="read"} 5
+kytestore_chunkserver_request_duration_seconds_sum{operation="append"} 0.0002
+kytestore_chunkserver_io_size_bytes_sum{operation="read",stage="request"} 4096
+kytestore_chunkserver_io_size_bytes_sum{stage="backend_read",operation="read"} 8192
+kytestore_chunkserver_io_size_bytes_count{operation="read",stage="backend_read"} 1
+kytestore_chunkserver_io_size_bytes_count{operation="append",stage="backend_read"} 3
+kytestore_chunkserver_io_size_bytes_sum{operation="append",stage="backend_write"} 16384
+kytestore_chunkserver_rtc_data_requests_total{disk="d1",worker="1"} 8
+kytestore_chunkserver_rtc_data_requests_total{disk="d2",worker="1"} 4
+kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
+""")
+        self.assertEqual(counts["cs.append.duration_us"], 200)
+        self.assertEqual(counts["cs.read.request.bytes"], 4096)
+        self.assertEqual(counts["cs.read.backend_read.bytes"], 8192)
+        self.assertEqual(counts["cs.read.backend_read.count"], 1)
+        self.assertEqual(counts["cs.append.backend_read.count"], 3)
+        self.assertEqual(counts["cs.append.backend_write.bytes"], 16384)
+        self.assertEqual(counts["cs.rtc.1.requests"], 12)
+        self.assertEqual(counts["cs.rtc.0.bytes"], 4096)
+
     def test_profile(self):
         config = json.loads(trial.PROFILE.read_text())
         resolved = trial.plan(config)
@@ -41,6 +64,63 @@ class Trial(unittest.TestCase):
         self.assertEqual(out[-1]["batch"], 256)
         self.assertEqual(percentile([0]*31+[1], 99), 31)
         self.assertEqual(percentile([0]*48+[1], 99), 67)
+
+    def test_merge_read_counters(self):
+        window = list(rows())
+        window[0].update(read_rpcs=1, read_groups=1, grouped_reads=2, data_blob_retries=1)
+        window[1].update(read_rpcs=2, read_groups=2, grouped_reads=5)
+        result = summarize(window, 2)[0]
+        self.assertEqual((result["read_rpcs"], result["read_groups"], result["grouped_reads"]), (3, 3, 7))
+        self.assertNotIn("data_blob_retries", result)
+
+    def test_single_nm_observer(self):
+        window = list(rows())
+        window[1].update(nm_appends=17, nm_syncs=12, nm_sync_us=123)
+        self.assertEqual(summarize(window, 2)[0]["nm_sync_us"], 123)
+        window[0].update(nm_appends=17)
+        with self.assertRaisesRegex(ValueError, "duplicate NM counters"):
+            summarize(window, 2)
+
+    def test_async_write_depth(self):
+        config = json.loads(trial.PROFILE.read_text())
+        config["phases"][2]["depth"] = 64
+        for flag in (0, "0", "true", 2):
+            config["sdk"]["ASYNC_WRITES"] = flag
+            with self.assertRaises(ValueError):
+                trial.plan(config)
+        config["sdk"]["ASYNC_WRITES"] = 1
+        self.assertEqual(trial.plan(config)["windows"][2]["outstanding_per_host"], 4096)
+        config["phases"][2]["depth"] = 65
+        with self.assertRaises(ValueError):
+            trial.plan(config)
+
+    def test_read_workers(self):
+        config = json.loads(trial.PROFILE.read_text())
+        for n in (0, 1, 16):
+            config["sdk"]["READ_WORKERS"] = n
+            trial.plan(config)
+        for n in (-1, 17, 24, 32, True, 1.5):
+            config["sdk"]["READ_WORKERS"] = n
+            with self.assertRaisesRegex(ValueError, "READ_WORKERS"):
+                trial.plan(config)
+
+    def test_read_depth(self):
+        config = json.loads(trial.PROFILE.read_text())
+        config["phases"][0]["depth"] = 128
+        self.assertEqual(trial.plan(config)["windows"][0]["outstanding_per_host"], 8192)
+        config["phases"][0]["depth"] = 129
+        with self.assertRaises(ValueError):
+            trial.plan(config)
+
+    def test_local_images(self):
+        from local_trial import image_mib
+        minimum = ((2048 + 1536) * 3 + 1024) << 20
+        with self.assertRaises(RuntimeError):
+            image_mib(2048, False, minimum - 1)
+        self.assertEqual(image_mib(2048, False, minimum), 3584)
+        self.assertEqual(image_mib(2048, False, 16 << 30), 5120)
+        self.assertEqual(image_mib(2048, True, 16 << 30), 3328)
+        self.assertEqual(image_mib(32, False, ((32 + 1536) * 3 + 1024) << 20), 1568)
 
     def test_grouped_publication(self):
         r = next(x for x in rows() if x["phase"] == "randwrite")

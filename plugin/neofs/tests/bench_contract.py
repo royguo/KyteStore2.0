@@ -223,7 +223,7 @@ kytestore_chunkserver_requests_total{operation="control"} 3'''
             "cs.append.requests": 26, "cs.append.failed": 2, "cs.read.io_bytes": 8192,
             "cs.admission_decisions.bandwidth": 1, "cs.admission_decisions.memory": 1, "cs.errors.busy": 2})
 
-    def test_read_duration(self):
+    def test_read_and_append_duration(self):
         sample = """kytestore_chunkserver_requests_total{operation="read"} 3
 kytestore_chunkserver_request_duration_seconds_count{disk_id="first",operation="read"} 2
 kytestore_chunkserver_request_duration_seconds_sum{disk_id="first",operation="read"} 5.0e-05
@@ -234,7 +234,19 @@ kytestore_chunkserver_multi_read_saved_ios_total{disk_id="second"} 17
 kytestore_chunkserver_request_duration_seconds_sum{operation="append"} 14.2"""
         self.assertEqual(Counters.chunkserver(sample), {"cs.read.requests": 3, "cs.read.duration_count": 3,
                                                         "cs.read.duration_us": 250, "cs.multi_read.ranges": 120,
-                                                        "cs.multi_read.saved_ios": 17})
+                                                        "cs.multi_read.saved_ios": 17, "cs.append.duration_us": 14200000})
+
+    def test_worker_ids_are_local_to_each_disk(self):
+        counters = Counters.__new__(Counters)
+        counters.ports = [9801, 9802]
+        samples = [f'kytestore_chunkserver_requests_total{{operation="read"}} {n}\n'
+                   f'kytestore_chunkserver_rtc_data_requests_total{{worker="1"}} {n}' for n in (11, 7)]
+        with patch.object(counters, "fresh", side_effect=samples), patch.object(counters, "metaserver", return_value={}):
+            row = counters.sample(True)
+        self.assertEqual(row["cs.read.requests"], 18)
+        self.assertEqual(row["cs.rtc.1.requests"], 18)
+        self.assertEqual(row["cs0.rtc.1.requests"], 11)
+        self.assertEqual(row["cs1.rtc.1.requests"], 7)
 
     def test_missing_io_is_not_zero(self):
         with self.assertRaises(RuntimeError):
