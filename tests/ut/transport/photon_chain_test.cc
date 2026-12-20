@@ -10,8 +10,10 @@
 #include <iostream>
 
 #include "chunkserver/file_chunk_fs.h"
+#include "common/memory_budget.h"
 #include "transport/photon_chunk.h"
 #include "transport/photon_wire.h"
+#include "transport/rtc_read_helpers.h"
 #include "ut/common/chunk_instance.h"
 namespace kytestore::tests::photon_chain {
 using namespace kyte::v2::local;
@@ -94,6 +96,107 @@ static void BackendErrors() {
   client.Close();
   server.Stop();
 }
+// Exercise simultaneous borrowers on a single RTC, including requests that exceed all helper slots.
+static void ReadHelperLifecycle() {
+  RtcReadHelpers pool;
+  kytestore::tracing::Context context;
+  pool.Run(0, context, [](size_t) noexcept { std::abort(); });
+  size_t calls = 0;
+  pool.Run(1, context, [&](size_t i) noexcept {
+    assert(!i);
+    ++calls;
+  });
+  assert(calls == 1 && pool.Live() == 0);
+  constexpr unsigned requests = 10;
+  std::array<photon::join_handle*, requests> joins{};
+  std::array<std::array<unsigned, 19>, requests> visits{};
+  for (unsigned round = 0; round < 2; ++round) {
+    for (unsigned k = 0; k < requests; ++k) {
+      auto* worker = photon::thread_create11([&, k] {
+        kytestore::tracing::Context request;
+        request.chunk_id = k + round * requests;
+        kytestore::tracing::PhotonContextScope current(request);
+        pool.Run(visits[k].size(), request, [&](size_t i) noexcept {
+          auto& seen = visits[k].at(i);
+          assert(seen++ == round);
+          photon::thread_yield();
+          assert(kytestore::tracing::Context::Current() == &request);
+        });
+      });
+      assert(worker);
+      joins[k] = photon::thread_enable_join(worker);
+    }
+    for (auto* join : joins) photon::thread_join(join);
+    assert(pool.Live() == RtcReadHelpers::kPerOwner);
+    for (auto& row : visits)
+      for (auto n : row) assert(n == round + 1);
+  }
+  pool.Drain();
+  assert(!pool.Live());
+
+  // A rejected stack charge must leave every job runnable by the connection itself.
+  const auto budget = memory::GetBudgetSnapshot();
+  assert(memory::SetBudgetLimit(budget.used + 1));
+  size_t completed = 0;
+  pool.Run(9, context, [&](size_t i) noexcept { assert(i == completed++); });
+  assert(memory::SetBudgetLimit(budget.limit));
+  const auto fallback = memory::GetBudgetSnapshot();
+  assert(completed == 9 && !pool.Live() && fallback.stacks == budget.stacks);
+  assert(fallback.rejected > budget.rejected);
+
+  pool.Run(2, context, [&](size_t) noexcept { ++calls; });
+  assert(calls == 3 && pool.Live() == 1);
+  photon::thread_usleep(RpcConnectionResources::kCacheLifetimeUs + 10000);
+  assert(!pool.Live() && memory::GetBudgetSnapshot().stacks == budget.stacks);
+}
+
+// A header may already be queued, arrive one byte at a time or end at EOF on a reused socket.
+static void ReusedReadLane(uint16_t port, uint64_t uid) {
+  using namespace kytestore::wire;
+  std::unique_ptr<photon::net::ISocketClient> raw(photon::net::new_tcp_socket_client());
+  std::unique_ptr<photon::net::ISocketStream> socket(
+      raw->connect(photon::net::EndPoint(photon::net::IPAddr("127.0.0.1"), port)));
+  assert(socket);
+  PhotonWireIO::Deadline deadline(2000000);
+  kytestore::ChunkServerTarget target;
+  Check(PhotonWireIO::BindTarget(socket.get(), RpcRequestSource::Sdk, {}, target, deadline));
+  Header h{};
+  FrameCodec::Encode(h, HeaderSlot::Magic, kMagic);
+  FrameCodec::Encode(h, HeaderSlot::OperationOrStatus,
+                     FrameCodec::OperationWord(Operation::Read, RpcRequestSource::Sdk));
+  FrameCodec::Encode(h, HeaderSlot::ChunkId, 1);
+  FrameCodec::Encode(h, HeaderSlot::Length, 4);
+  FrameCodec::Encode(h, HeaderSlot::UniqueId, uid);
+  auto send = [&](unsigned tag, size_t split) {
+    FrameCodec::Encode(h, HeaderSlot::Tag, tag);
+    assert(PhotonWireIO::ChecksumRequest(h, {}, deadline));
+    assert(PhotonWireIO::Send(socket.get(), h.data(), split, deadline));
+    if (split == h.size()) return;
+    photon::thread_usleep(1500);
+    assert(PhotonWireIO::Send(socket.get(), h.data() + split, h.size() - split, deadline));
+  };
+  auto receive = [&](unsigned tag) {
+    Header reply{};
+    assert(PhotonWireIO::ReceiveHeader(socket.get(), reply, deadline));
+    assert(FrameCodec::Decode(reply, HeaderSlot::Tag) == tag);
+    assert(FrameCodec::Decode(reply, HeaderSlot::OperationOrStatus) == 0);
+    assert(FrameCodec::Decode(reply, HeaderSlot::Length) == 4);
+    char data[4];
+    assert(PhotonWireIO::Receive(socket.get(), data, sizeof(data), deadline));
+    assert(std::string_view(data, sizeof(data)) == "aaaa");
+  };
+  send(1, h.size());
+  send(2, h.size());
+  receive(1);
+  receive(2);
+  send(3, 1);
+  receive(3);
+  assert(PhotonWireIO::Send(socket.get(), h.data(), 1, deadline));
+  assert(::shutdown(socket->get_underlay_fd(), SHUT_WR) == 0);
+  char byte;
+  assert(socket->recv(&byte, 1) == 0);
+}
+
 static void Test(const std::string& directory) {
   PhotonFileChunkFS fs(directory);
   const auto& io_events = fs.CaptureRtcEvents();
@@ -108,6 +211,7 @@ static void Test(const std::string& directory) {
   assert(client.Create(1).code == Code::kAlreadyExists);
   std::string expected(2048, 'a');
   Check(client.Append(1, kytestore::tests::ObservedUid(client, 1), 0, expected));
+  ReusedReadLane(server.port(), ObservedUid(store, 1));
   Check(client.Append(1, kytestore::tests::ObservedUid(client, 1), 2048, std::string(2048, 'b')));
   expected += std::string(2048, 'b');
   ChunkState state;
@@ -323,6 +427,7 @@ int Entry(int argc, char** argv) {
 #ifdef KYTE_AIO_OWNER_AUDIT
   BeginAioOwnerAudit();
 #endif
+  ReadHelperLifecycle();
   Test(argv[1]);
   BackendErrors();
 #ifdef KYTE_AIO_OWNER_AUDIT

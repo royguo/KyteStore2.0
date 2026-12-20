@@ -12,6 +12,7 @@ struct Request {
   std::span<const unsigned> helpers;  // Explicit logical IDs for background work, empty selects automatically.
   bool smt = false;                   // Permit two opted-in RTCs on distinct logical CPUs of one core.
   unsigned count = 1;                 // Total RTCs including the first disk owner.
+  bool up_to = false;                 // Preview only. An automatic budget may fit fewer workers, never zero.
 };
 
 enum class Use { Free, Helper, Rtc };

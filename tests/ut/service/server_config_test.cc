@@ -3,6 +3,7 @@
 #include <map>
 
 #include "service/chunkserver_config.h"
+#include "service/partition/layout.h"
 
 namespace kytestore::tests::server_config {
 using namespace kyte::v2::local;
@@ -67,6 +68,19 @@ class ConfigTest {
       assert(Parse({"0", "--cpus=7", "--memory-limit-mib=8192", "--partition-count=12"}, c).ok());
       assert(c.placement.rtc_workers == 6 && c.spdk.memory_mib == 1536 && c.spdk.request_dma_mib == 768);
       assert(c.spdk.max_inflight_io == 120);
+      c.spdk.format = true;
+      assert(DiskLayout::Inspect(c, 3).ok() && c.partitions == 12);
+      assert(c.placement.rtc_workers == 3 && c.spdk.memory_mib == 768 && c.spdk.request_dma_mib == 384);
+      assert(c.spdk.max_inflight_io == 96 && c.rpc.admission.max_inflight == 768);
+      assert(Parse({"0", "--cpus=8", "--memory-limit-mib=8192", "--partition-count=12", "--io-depth=120",
+                    "--spdk-memory-mib=1024", "--request-dma-mib=512", "--max-inflight=1024"},
+                   c)
+                 .ok());
+      c.spdk.format = true;
+      assert(DiskLayout::Inspect(c, 3).ok() && c.placement.rtc_workers == 3);
+      assert(c.spdk.memory_mib == 1024 && c.spdk.request_dma_mib == 512 && c.spdk.max_inflight_io == 120);
+      assert(c.rpc.admission.max_inflight == 1024);
+      assert(DiskLayout::Inspect(c, 0).code == Code::kBusy);
       assert(Parse({"0", "--cpus=13", "--memory-limit-mib=16384"}, c).ok());
       assert(c.placement.rtc_workers == 12 && c.spdk.memory_mib == 3072 && c.spdk.request_dma_mib == 1536);
       assert(c.spdk.max_inflight_io == 240);

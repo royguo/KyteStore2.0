@@ -54,7 +54,7 @@ std::optional<uint64_t> ProcessResources::CgroupMemoryLimit(const std::filesyste
     relative = relative.parent_path();
   }
 }
-Result ProcessResources::InspectStorage(ChunkServerConfig& c) {
+Result ProcessResources::InspectStorage(ChunkServerConfig& c, unsigned available_workers) {
   namespace fs = std::filesystem;
   const auto data = fs::weakly_canonical(fs::absolute(c.disk_data_dir));
   const auto metadata = fs::weakly_canonical(fs::absolute(c.disk_meta_dir));
@@ -78,7 +78,7 @@ Result ProcessResources::InspectStorage(ChunkServerConfig& c) {
     c.spdk.device_bytes = st.st_size;
     c.origins["device-mib"] = ConfigOrigin::Derived;
   }
-  if (auto r = DiskLayout::Inspect(c); !r.ok()) return r;
+  if (auto r = DiskLayout::Inspect(c, available_workers); !r.ok()) return r;
   if (fs::exists(metadata)) {
     if (!fs::is_directory(metadata)) return {Code::kInvalidArgument, "metadata path is not a directory"};
     if (::access(metadata.c_str(), R_OK | W_OK | X_OK)) return {Code::kIoError, "metadata directory is not accessible"};
@@ -117,12 +117,23 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
   }
   if (policy.cpus && policy.helper_cpus.size() + policy.rtc_workers > policy.cpus)
     return {Code::kInvalidArgument, "owner and helper CPUs exceed cpus"};
-  // Discover the persistent partition count before reserving or previewing CPUs.
-  status = InspectStorage(c);
-  if (!status.ok()) return status;
+  // The CPU budget counts logical CPUs. Preview the actual physical cores (including reservations
+  // held by other disks) before deriving the final SPDK and admission budgets. An explicit count
+  // is always strict, as is Apply if another process claims a core between preview and startup.
   cpu::Placement plan;
-  status = cpu::Reservation::Preview(policy.cpu_lock_file, found.topology, CpuRequest(policy), plan);
+  auto request = CpuRequest(policy);
+  const auto origin = c.origins.find("rtc-workers");
+  request.up_to = origin != c.origins.end() && origin->second == ConfigOrigin::Derived;
+  if (request.up_to) {
+    status = cpu::Reservation::Preview(policy.cpu_lock_file, found.topology, request, plan);
+    if (!status.ok()) return status;
+  }
+  status = InspectStorage(c, request.up_to ? plan.workers.size() : policy.rtc_workers);
   if (!status.ok()) return status;
+  if (plan.workers.size() != policy.rtc_workers) {
+    status = cpu::Reservation::Preview(policy.cpu_lock_file, found.topology, CpuRequest(policy), plan);
+    if (!status.ok()) return status;
+  }
   PublishPlacement(found, std::move(plan), policy.cpus);
   struct rlimit files {};
   if (::getrlimit(RLIMIT_NOFILE, &files)) return {Code::kIoError, "read NOFILE limit"};

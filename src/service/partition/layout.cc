@@ -40,7 +40,7 @@ Result ReadTable(const ChunkServerConfig& c, std::string& data) {
   return {};
 }
 }  // namespace
-Result DiskLayout::Inspect(ChunkServerConfig& c) {
+Result DiskLayout::Inspect(ChunkServerConfig& c, unsigned available_workers) {
   unsigned count = 1;
   if (c.spdk.format) {
     count = c.partitions ? c.partitions : c.StoresChunksInFiles() ? 1 : Derive(c.spdk.device_bytes, c.partition_gib);
@@ -57,13 +57,15 @@ Result DiskLayout::Inspect(ChunkServerConfig& c) {
     const auto it = c.origins.find(key);
     return it != c.origins.end() && it->second == ConfigOrigin::Derived;
   };
-  if (derived("rtc-workers") && c.placement.rtc_workers > count) {
-    c.placement.rtc_workers = count;
+  if (!available_workers) return {Code::kBusy, "no RTC core outside helper CPUs"};
+  const unsigned limit = std::min(count, available_workers);
+  if (derived("rtc-workers") && c.placement.rtc_workers > limit) {
+    c.placement.rtc_workers = limit;
     const auto memory = c.memory.limit_bytes >> 20;
-    if (derived("spdk-memory-mib")) c.spdk.memory_mib = DiskResources::SpdkMiB(count, memory);
+    if (derived("spdk-memory-mib")) c.spdk.memory_mib = DiskResources::SpdkMiB(limit, memory);
     if (derived("request-dma-mib")) c.spdk.request_dma_mib = DiskResources::DmaMiB(c.spdk.memory_mib);
     if (derived("io-depth"))
-      c.spdk.max_inflight_io = DiskResources::Depth(count, memory, c.spdk.memory_mib, c.spdk.batch_pages);
+      c.spdk.max_inflight_io = DiskResources::Depth(limit, memory, c.spdk.memory_mib, c.spdk.batch_pages);
     if (derived("max-inflight")) c.rpc.admission.max_inflight = DiskResources::Inflight(c.spdk.max_inflight_io);
     auto valid = ChunkServerConfigLoader::Validate(c);
     if (!valid.ok()) return valid;
