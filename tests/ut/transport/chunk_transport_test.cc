@@ -360,6 +360,11 @@ static void SparseRead(PhotonChunkServer& server, PhotonChunkClient& reader, uin
   assert(after.multi_read_requests == before.multi_read_requests + 1 &&
          after.multi_read_ranges == before.multi_read_ranges + 3);
   assert(after.multi_read_failed_ranges == before.multi_read_failed_ranges + 1);
+  for (auto stage : {IoSize::Request, IoSize::MultiReadRange}) {
+    const auto& a = after.io[1].sizes[size_t(stage)];
+    const auto& b = before.io[1].sizes[size_t(stage)];
+    assert(a.sum_bytes - b.sum_bytes == 7 && a.count - b.count == (stage == IoSize::Request ? 1 : 2));
+  }
   // Refuse the entire table before IO and drain its exact wire size. The next frame must remain aligned.
   auto config = server.GetAdmissionConfig();
   auto limited = config;

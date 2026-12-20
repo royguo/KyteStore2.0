@@ -76,12 +76,15 @@ class IoMetricsTest {
     assert(second.sampled_requests == 0 && second.stages[size_t(IoStage::Chunk)].count == 0);
     assert(fs.GetIoResources().dma_live == 0);
     assert(!fs.GetIoResources().dma_wait.depth && !fs.GetIoResources().dma_wait.oldest_us);
-    // Unsampled calls retain physical byte / copy counters but no histograms.
+    assert(first.sizes[size_t(IoSize::BackendRead)].count == 1);
+    assert(first.sizes[size_t(IoSize::BackendRead)].sum_bytes == 3 * kPageBytes);
+    // Size distributions and byte counters are independent of latency sampling.
     {
       IoTrace trace(&second, false);
       assert(store.Append(2, kytestore::tests::ObservedUid(store, 2), 0, data, &trace).ok());
     }
     assert(second.counters[size_t(IoCounter::WriteBytes)] == 3 * kPageBytes);
+    assert(second.sizes[size_t(IoSize::BackendWrite)].sum_bytes == 3 * kPageBytes);
     assert(second.stages[size_t(IoStage::BackendIo)].count == 0);
 #ifdef KYTE_ENABLE_FAULT_INJECTION
     Delays(fs, store, data);

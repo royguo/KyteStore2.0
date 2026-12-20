@@ -121,6 +121,8 @@ static void Accounting() {
   second.resources.handles.resident = 11;
   second.resources.io_pending.depth = 3;
   second.resources.io_pending.oldest_us = 12;
+  first.io[0].sizes[size_t(IoSize::Request)].Observe(4096);
+  second.io[0].sizes[size_t(IoSize::Request)].Observe(8192);
   second.io[0].sampled_requests = 1;
   second.io[0].stages[0].Observe(771);
   second.rtc[1].bytes = 9123;
@@ -133,6 +135,8 @@ static void Accounting() {
   assert(first.resources.io_pending.oldest_us == 15 && first.rtc[1].bytes == 9123);
   assert(first.io[0].sampled_requests == 1 && first.io[0].stages[0].sum_us == 771);
   assert(first.io[0].stages[0].buckets[3] == 1);
+  const auto& size = first.io[0].sizes[size_t(IoSize::Request)];
+  assert(size.count == 2 && size.sum_bytes == 12288 && size.buckets[3] == 1 && size.buckets[4] == 1);
 }
 static void Mount(const fs::path& dir) {
   ChunkServerConfig c;

@@ -1020,8 +1020,11 @@ struct PhotonChunkServer::Impl {
               (unsigned long long)op, (unsigned long long)id, (unsigned long long)offset, (unsigned long long)length,
               (unsigned long long)FrameCodec::Decode(request, HeaderSlot::Tag),
               kytestore::client::CodeName(result.code), result.message.c_str());
-        if (result.ok() && (op == Operation::Append || reading))
-          metrics.operations[observed.operation].bytes += sparse ? batch->Payload() : length;
+        if (result.ok() && (op == Operation::Append || reading)) {
+          const auto bytes = sparse ? batch->Payload() : length;
+          metrics.operations[observed.operation].bytes += bytes;
+          IoTrace::Size(trace, IoSize::Request, bytes);
+        }
         if (service_error)
           ++admission_stats.service_errors;
         else if (observed.code != Code::kOk)

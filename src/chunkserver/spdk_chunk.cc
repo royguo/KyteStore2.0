@@ -628,7 +628,7 @@ struct PhotonSpdkChunkFS::Impl {
     const uint64_t units = kPageBytes / io_unit;
     ++io_stats.submissions;
     io_stats.pages += count;
-    IoTrace::Add(done.trace, write ? IoCounter::WriteBytes : IoCounter::ReadBytes, count * kPageBytes);
+    IoTrace::Submit(done.trace, write, count * kPageBytes);
     done.io_ticket.Enter(engine->data_pending, count * kPageBytes);
     if (done.trace && done.trace->sampled()) done.submitted_ns = kytestore::SystemUtil::MonotonicNanos();
     if (write)

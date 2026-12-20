@@ -176,6 +176,16 @@ def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, unti
                 return {s["metric"]["operation"] for s in errors if 0 < float(s["value"][1]) < 100} == {"read", "append"}
 
             until(observed_errors, 90)
+            # Compare the actual per-disk heatmap queries with the smoke workload.
+            # Two 2 KiB appends and one 64 KiB append succeed. A stale append fails.
+            for title in ("Read RPC", "Append RPC", "Backend read", "Backend write"):
+                rows_by_size = prom_query(expression("disks", title + " size distribution", disk=target["disk"]))
+                # Prometheus 3 normalizes integer bucket labels to OpenMetrics floats.
+                rates = {float(row["metric"]["le"]): float(row["value"][1]) for row in rows_by_size}
+                total = rates[float("inf")]
+                assert total > 0 and rates[69632] <= rates[73728] <= total, rates
+                if title == "Append RPC":
+                    assert rates[1024] == 0 < rates[2048] < rates[65536] == total, rates
             assert scalar(expression("disks", "Logical Chunk allocation", 1, disk=target["disk"])) > 0
             # The exporter starts a latency histogram on the first observation.
             # Exercise the disk again after Prometheus has captured that baseline.

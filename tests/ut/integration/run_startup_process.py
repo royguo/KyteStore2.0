@@ -325,12 +325,17 @@ class StartupTest:
 
         def measure():
             raw = self.admin_request(path="/metrics")
-            return {key: float(v) for key, v in re.findall(
+            result = {key: float(v) for key, v in re.findall(
                 r"^kytestore_chunkserver_(disk_\w+_bytes|metadata_records)(?:\{[^}]*\})? (\S+)", raw, re.M)}
+            for metric, stage, value in re.findall(
+                    r'^kytestore_chunkserver_io_size_bytes_(count|sum)\{[^}]*operation="append",stage="(\w+)"\} (\S+)',
+                    raw, re.M):
+                result[stage + "_" + metric] = float(value)
+            return result
 
         baseline = allocated()
         assert baseline < 16 << 20, "format retained the preallocated primary image"
-        for key in (1100, 1201, 1300):  # Partitions 1, 2 and 0 respectively.
+        for batch, key in enumerate((1100, 1201, 1300), 1):  # Partitions 1, 2 and 0 respectively.
             subprocess.run([self.cs_bench, "append", "--endpoint", f"127.0.0.1:{port}", "--first-id", str(key),
                             "--operations", "12", "--workers", "1", "--bytes", str(4 << 20)],
                            check=True, timeout=30, env=self.env)
@@ -341,6 +346,10 @@ class StartupTest:
             # A standalone primary has no Coordinator heartbeat to refresh its usage.
             time.sleep(1.2)
             m = measure()
+            # All owners contribute once even with latency sampling disabled. A large
+            # payload spans multiple physical batches and carries CS page headers.
+            assert m["request_count"] == batch * 12 and m["request_sum"] == batch * (48 << 20), m
+            assert m["backend_write_count"] > m["request_count"] and m["backend_write_sum"] > m["request_sum"], m
             assert not m["metadata_records"] and not m["disk_physical_used_bytes"], m
             assert m["disk_free_bytes"] == m["disk_usable_bytes"], m
             assert allocated() < baseline + (4 << 20), (key, allocated(), baseline)
@@ -348,6 +357,7 @@ class StartupTest:
         self.start(args, {})
         time.sleep(1.2)
         m = measure()
+        assert m["request_count"] == 0 and m["backend_write_count"] == 0, m
         assert m["disk_image_allocated_bytes"] < baseline + (4 << 20), m
         assert m["disk_admission_bytes"] == m["disk_usable_bytes"] and m["disk_filesystem_available_bytes"] > 0, m
         self.stop()

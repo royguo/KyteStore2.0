@@ -62,6 +62,13 @@ class MetricsTest {
     assert(stats.operations[1].requests == 2 && stats.operations[1].completed == 2 && stats.operations[1].failed == 1);
     assert(stats.operations[2].bytes == 7 && stats.operations[3].bytes == 7);
     assert(stats.operations[3].latency.count == 2);
+    // Failed RPCs do not add payload. A tail hit submits no backend read.
+    for (const auto& op : stats.io) {
+      const auto& size = op.sizes[size_t(IoSize::Request)];
+      assert(size.count == 1 && size.sum_bytes == 7);
+    }
+    assert(stats.io[0].sizes[size_t(IoSize::BackendWrite)].sum_bytes == kPageBytes);
+    assert(!stats.io[1].sizes[size_t(IoSize::BackendRead)].count);
     assert(stats.io[0].sampled_requests == 2 && stats.io[1].sampled_requests == 2);
     assert(stats.io[0].counters[size_t(IoCounter::ReceiveBytes)] == 8);
     assert(stats.io[0].counters[size_t(IoCounter::WriteBytes)] == kPageBytes);

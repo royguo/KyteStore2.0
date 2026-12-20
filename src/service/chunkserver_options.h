@@ -57,7 +57,8 @@ struct MembershipOptions : coordinator::LeasePolicy {
 struct MetricsOptions {
   static constexpr uint64_t kMinIntervalSeconds = 1, kMaxIntervalSeconds = 86400;
   static constexpr uint64_t kExternalReserveBytes = 16ULL << 20;  // Native worker stack and C libraries.
-  static constexpr size_t kQueueSlots = 4, kMaxEncodedBytes = 352 << 10;
+  // Bound one serialized snapshot including all RTCs, IO size buckets and escaped labels.
+  static constexpr size_t kQueueSlots = 4, kMaxEncodedBytes = 512 << 10;
   static constexpr uint64_t kDefaultIntervalSeconds = 30;
   uint64_t interval_seconds = kDefaultIntervalSeconds;  // Seconds between aggregated reports.
   uint64_t timeout_ms = 2000;                           // Deadline for one upload in milliseconds.

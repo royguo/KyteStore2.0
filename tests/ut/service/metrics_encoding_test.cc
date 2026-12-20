@@ -57,6 +57,23 @@ int Entry(int, char**) {
   histogram.Observe(1);
   histogram.Observe(100);
   histogram.Observe(9000000);
+  // Every byte boundary is inclusive. One byte over goes to the
+  // next bucket, including the overflow bin. Empty payloads have no size.
+  IoSizeHistogram probe;
+  probe.Observe(0);
+  assert(!probe.count);
+  for (size_t i = 0; i + 1 < probe.kBounds.size(); ++i) {
+    const auto edge = probe.kBounds[i];
+    probe.Observe(edge);
+    probe.Observe(edge + 1);
+    assert(probe.buckets[i] == (i ? 2 : 1) && probe.buckets[i + 1] == 1);
+  }
+  const auto& bounds = IoSizeHistogram::kBounds;
+  const auto aligned = std::find(bounds.begin(), bounds.end(), 65536);
+  assert(bounds.end() - aligned >= 3 && aligned[1] == 17 * 4096 && aligned[2] == 18 * 4096);
+  auto& payload = snapshot.rpc.io[1].sizes[size_t(IoSize::Request)];
+  for (auto n : {4096, 4097, 8192, 8388609}) payload.Observe(n);
+  constexpr size_t size_series = 6 * (IoSizeHistogram::kBounds.size() + 2);
   const auto body = MetricsEncoder::RemoteWrite(snapshot, options);
   assert(body.size() < MetricsOptions::kMaxEncodedBytes);
   std::string decoded;
@@ -65,6 +82,7 @@ int Entry(int, char**) {
   assert(request.ParseFromString(decoded));
   bool found = false, running = false, pruned = false, wait_reported = false;
   unsigned connection_series = 0;
+  size_t sizes = 0, payload_series = 0;
   for (const auto& series : request.timeseries()) {
     std::map<std::string, std::string> labels;
     std::string previous;
@@ -72,6 +90,26 @@ int Entry(int, char**) {
       assert(label.name() > previous);
       previous = label.name();
       labels[label.name()] = label.value();
+    }
+    if (labels.at("__name__").starts_with("kytestore_chunkserver_io_size_bytes_")) {
+      ++sizes;
+      const auto value = series.samples(0).value();
+      if (labels.at("operation") == "read" && labels.at("stage") == "request") {
+        ++payload_series;
+        if (labels.contains("le")) {
+          const auto& le = labels.at("le");
+          if (le == "+Inf")
+            assert(value == 4);
+          else {
+            const auto bound = std::stoull(le);
+            assert(value == (bound < 4096 ? 0 : bound == 4096 ? 1 : 3));
+          }
+        } else if (labels.at("__name__").ends_with("_sum"))
+          assert(value == payload.sum_bytes);
+        else
+          assert(value == 4);
+      } else
+        assert(value == 0);
     }
     assert(labels.at("disk_id") == std::string(32, 'd'));
     assert(labels.at("instance") == "node-1" && labels.at("job") == "kytestore_chunkserver");
@@ -124,8 +162,9 @@ int Entry(int, char**) {
       if (labels.at("le") == "0.000100") assert(series.samples(0).value() == 2);
     }
   }
+  assert(sizes == size_series && payload_series == IoSizeHistogram::kBounds.size() + 2);
   assert(connection_series == 11 && found && running && pruned && wait_reported &&
-         request.timeseries_size() < 586 + 3 + 4);
+         size_t(request.timeseries_size()) < 586 + 3 + 4 + size_series);
   const auto stale = MetricsEncoder::RemoteWrite(snapshot, options, true);
   assert(snappy::Uncompress(stale.data(), stale.size(), &decoded));
   assert(request.ParseFromString(decoded));
@@ -135,6 +174,8 @@ int Entry(int, char**) {
   const auto text = MetricsEncoder::OpenMetrics(snapshot, options);
   assert(text.find("kytestore_chunkserver_backpressure_waits_total") != text.npos);
   assert(text.find("kytestore_chunkserver_backpressure_limit_bytes") != text.npos);
+  assert(text.find("# TYPE kytestore_chunkserver_io_size_bytes histogram\n") != text.npos);
+  assert(text.find(R"(operation="read",stage="request",le="8192"} 3)") != text.npos);
   assert(text.ends_with("# EOF\n"));
   assert(text.find("# TYPE kytestore_chunkserver_requests counter\n") != text.npos);
   assert(text.find("cluster=\"quoted\\\"\\\\label\"") != text.npos);
@@ -163,11 +204,20 @@ int Entry(int, char**) {
   for (auto& op : snapshot.rpc.io) {
     op.counters.fill(UINT64_MAX);
     op.sampled_requests = UINT64_MAX;
+    for (auto& h : op.sizes) {
+      h.count = h.sum_bytes = UINT64_MAX;
+      h.buckets = {};
+      h.buckets.front() = UINT64_MAX;
+    }
     for (auto& h : op.stages) {
       h.count = h.sum_us = UINT64_MAX;
       h.buckets.back() = UINT64_MAX;
     }
   }
+  snapshot.rpc.rtc_count = snapshot.rpc.rtc.size();
+  snapshot.rpc.resources.image_allocated_bytes = UINT64_MAX;
+  snapshot.rpc.resources.filesystem_available_bytes = UINT64_MAX;
+  snapshot.rpc.resources.disk_admission_bytes = UINT64_MAX;
   snapshot.rpc.resources.blob_creates.limit = 32;
   snapshot.rpc.errors.fill(UINT64_MAX);
   for (auto& task : snapshot.maintenance.tasks) {
@@ -189,7 +239,8 @@ int Entry(int, char**) {
   // Five gauges, seven counters and the extra admission decision.
   constexpr size_t backpressure_series = 5 + 7 + 1;
   assert(size_t(request.timeseries_size()) < 587 + 6 * 8 + kytestore::client::kRepairNames.size() * 4 + scrub_series +
-                                                 heartbeat_series + backpressure_series);
+                                                 heartbeat_series + backpressure_series + size_series +
+                                                 3 * snapshot.rpc.rtc.size() + 3);
   std::cout << "saturated series=" << request.timeseries_size() << " remote_write_bytes=" << decoded.size() << '\n';
   options.node = "writer\"\\rack\n7";
   options.cluster = "cluster\\west";

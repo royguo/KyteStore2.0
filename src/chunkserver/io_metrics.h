@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -39,7 +40,35 @@ struct IoHistogram {
     sum_us += us;
   }
 };
+// Successful RPC payloads and submitted page IO have different denominators.
+// Count both even when timing is disabled. Keep the buckets local to the RTC.
+enum class IoSize : size_t { Request, MultiReadRange, BackendRead, BackendWrite, Count };
+struct IoSizeHistogram {
+  // Include one and two extra 4 KiB pages at common request sizes. For
+  // example a 64 KiB random read often spans 17 or 18 pages after alignment.
+  static constexpr auto kBounds = std::to_array<uint64_t>(
+      {512,       1024,      2048,     4096,     8 << 10,  12 << 10, 16 << 10,  20 << 10,  24 << 10,
+       32 << 10,  36 << 10,  40 << 10, 64 << 10, 68 << 10, 72 << 10, 128 << 10, 132 << 10, 136 << 10,
+       256 << 10, 512 << 10, 1 << 20,  2 << 20,  4 << 20,  8 << 20,  UINT64_MAX});
+  std::array<uint64_t, kBounds.size()> buckets{};
+  uint64_t count = 0, sum_bytes = 0;
+  void Observe(uint64_t bytes) noexcept {
+    if (!bytes) return;  // A sparse read can fail every range without failing the RPC.
+    const auto i = std::lower_bound(kBounds.begin(), kBounds.end(), bytes) - kBounds.begin();
+    ++buckets[i];
+    ++count;
+    sum_bytes += bytes;
+  }
+  void Merge(const IoSizeHistogram& other) noexcept {
+    count += other.count;
+    sum_bytes += other.sum_bytes;
+    for (size_t i = 0; i < buckets.size(); ++i) buckets[i] += other.buckets[i];
+  }
+};
 struct IoOperationMetrics {
+  static constexpr std::array<std::string_view, size_t(IoSize::Count)> kSizeStages = {"request", "multi_read_range",
+                                                                                      "backend_read", "backend_write"};
+  std::array<IoSizeHistogram, kSizeStages.size()> sizes{};
   static constexpr std::array<std::string_view, 2> kOperations = {"append", "read"};
   // Only the original IO stages contribute to sampled metrics. Control-plane
   // stages live in explicitly requested per-RPC traces.
@@ -117,6 +146,13 @@ class IoTrace {
       if (counter == IoCounter::PageCopyBytes) trace->detail_->page_copy_bytes += n;
       if (counter == IoCounter::StagingCopyBytes) trace->detail_->staging_copy_bytes += n;
     }
+  }
+  static void Size(IoTrace* trace, IoSize stage, uint64_t bytes) noexcept {
+    if (trace && trace->metrics_) trace->metrics_->sizes[size_t(stage)].Observe(bytes);
+  }
+  static void Submit(IoTrace* trace, bool write, uint64_t bytes) noexcept {
+    Add(trace, write ? IoCounter::WriteBytes : IoCounter::ReadBytes, bytes);
+    Size(trace, write ? IoSize::BackendWrite : IoSize::BackendRead, bytes);
   }
   // Backend IO / resume are per submission histograms; other stages accumulate
   // once per sampled request, including failures. Nested stages are not additive.
