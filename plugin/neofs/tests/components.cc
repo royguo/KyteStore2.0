@@ -15,6 +15,7 @@
 #include "components/batch_index.h"
 #include "components/batch_plan.h"
 #include "components/block_map.h"
+#include "components/common_prefix.h"
 #include "components/deadline_queue.h"
 #include "components/fanout.h"
 #include "components/file_position.h"
@@ -411,6 +412,24 @@ static void Ranges() {
   check();
 }
 
+static void PrefixLengths() {
+  VERIFY(CommonPrefix({}, {}) == 0);
+  std::string bytes(260, 0);
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>(i);
+  for (size_t n : {0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 63, 255}) {
+    std::string_view left(bytes.data() + 1, n);
+    auto other = "abc" + std::string(left);
+    std::string_view right(other.data() + 3, n);
+    VERIFY(CommonPrefix(left, right) == n);
+    for (size_t i = 0; i < n; ++i) {
+      VERIFY(CommonPrefix(left, right.substr(0, i)) == i);
+      other[3 + i] ^= 0x80;
+      VERIFY(CommonPrefix(right, left) == i);
+      other[3 + i] ^= 0x80;
+    }
+  }
+}
+
 template <size_t N>
 static void Blocks() {
   RestartBlock<N> block;
@@ -682,6 +701,7 @@ int main() {
   Edits();
   Ranges<8>();
   Ranges<64>();
+  PrefixLengths();
   Blocks<1>();
   Blocks<8>();
   Blocks<32>();

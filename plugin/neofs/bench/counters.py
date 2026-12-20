@@ -105,12 +105,23 @@ class Counters:
         # Sum histograms across disks before differencing the snapshots.
         # Capture server time separately from end-to-end queueing in the SDK.
         pattern = (r'^kytestore_chunkserver_request_duration_seconds_(count|sum)'
-                   r'\{[^}]*operation="read"[^}]*} ([0-9.eE+\-]+)')
-        for field, value in re.findall(pattern, text, flags=re.MULTILINE):
+                   r'\{[^}]*operation="(read|append)"[^}]*} ([0-9.eE+\-]+)')
+        for field, op, value in re.findall(pattern, text, flags=re.MULTILINE):
             if field == "count":
-                values["cs.read.duration_count"] += int(value)
+                values[f"cs.{op}.duration_count"] += int(value)
             else:
-                values["cs.read.duration_us"] += round(float(value) * 1_000_000)
+                values[f"cs.{op}.duration_us"] += round(float(value) * 1_000_000)
+        # Request bytes and physical submissions differ for partial pages, sparse
+        # ranges and replica writes. Keep each stage's own denominator.
+        pattern = r'^kytestore_chunkserver_io_size_bytes_(sum|count)\{([^}]*)} (\d+)'
+        for field, labels, value in re.findall(pattern, text, flags=re.MULTILINE):
+            tags = dict(re.findall(r'(operation|stage)="([^"]+)"', labels))
+            if tags.get("operation") in ("read", "append") and "stage" in tags:
+                name = "bytes" if field == "sum" else "count"
+                values[f"cs.{tags['operation']}.{tags['stage']}.{name}"] += int(value)
+        pattern = r'^kytestore_chunkserver_rtc_data_(bytes|requests)_total\{[^}]*worker="(\d+)"[^}]*} (\d+)'
+        for metric, worker, value in re.findall(pattern, text, flags=re.MULTILINE):
+            values[f"cs.rtc.{worker}.{metric}"] += int(value)
         pattern = (r'^kytestore_chunkserver_multi_read_'
                    r'(requests|ranges|saved_ios|split_retries|failed_ranges)_total\{[^}]*} (\d+)')
         for field, value in re.findall(pattern, text, flags=re.MULTILINE):
@@ -126,8 +137,14 @@ class Counters:
     def sample(self, start):
         boundary = time.time()
         values = Counter() if start else self.metaserver()
-        for port in self.ports:
-            values.update(self.chunkserver(self.fresh(port, boundary)))
+        for index, port in enumerate(self.ports):
+            disk = self.chunkserver(self.fresh(port, boundary))
+            values.update(disk)
+            # Worker IDs are local to a CS. Keep the distribution as well as
+            # the aggregate so a single busy replica is visible on loopback.
+            for name, count in disk.items():
+                if name.startswith("cs.rtc.") or name in ("cs.read.requests", "cs.append.requests"):
+                    values[f"cs{index}.{name[3:]}"] = count
         if start:
             values.update(self.metaserver())
         return values

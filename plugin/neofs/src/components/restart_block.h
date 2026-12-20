@@ -9,6 +9,8 @@
 #include <string_view>
 #include <vector>
 
+#include "components/common_prefix.h"
+
 namespace neofs::components {
 // Immutable sorted binary keys. A caller supplies a deterministic rank and breaks ties by
 // the entire key. Every group starts with a full key. Other keys share a prefix with that key
@@ -31,7 +33,7 @@ class RestartBlock {
     void Add(std::string_view key, size_t length) {
       Validate(bytes_, key.size(), length);
       if (count_ % Stride == 0) base_ = key;
-      bytes_ += 4 + key.size() - (count_ % Stride ? Shared(base_, key) : 0) + length;
+      bytes_ += 4 + key.size() - (count_ % Stride ? CommonPrefix(base_, key) : 0) + length;
       ++count_;
     }
     RestartBlock Reserve() const { return RestartBlock(count_, bytes_); }
@@ -48,7 +50,7 @@ class RestartBlock {
     if (size_ % Stride == 0) {
       anchors_.push_back({rank, static_cast<uint32_t>(bytes_.size())});
     } else {
-      shared = Shared(First(anchors_.back()), key);
+      shared = CommonPrefix(First(anchors_.back()), key);
     }
     bytes_.push_back(static_cast<char>(shared));
     bytes_.push_back(static_cast<char>(key.size() - shared));
@@ -117,11 +119,6 @@ class RestartBlock {
   static void Validate(size_t offset, size_t key, size_t value) {
     if (key > UINT8_MAX || value > UINT16_MAX || offset > UINT32_MAX - 4 - key - value)
       throw std::length_error("restart block field exceeds its in-memory limit");
-  }
-  static size_t Shared(std::string_view base, std::string_view key) {
-    size_t shared = 0;
-    while (shared < key.size() && shared < base.size() && base[shared] == key[shared]) ++shared;
-    return shared;
   }
   struct Anchor {
     uint64_t rank;    // Rank of the first key in this group.

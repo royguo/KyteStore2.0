@@ -46,6 +46,8 @@ class Files {
 
  private:
   Status Place(File& file, std::span<const DataLog::Pending> blocks);
+  Status CutWrites(Inode inode, File& file, std::span<const DataLog::Pending> writes, std::vector<FileExtent>& retired);
+  Status ReleaseWrites(std::span<FileExtent> retired);
   Status Discard(Inode inode, File& file, uint64_t begin, uint64_t end);
   Status WriteBlocks(Inode inode, File& f, uint64_t offset, std::string_view bytes);
   Tables& t_;       // One private edit across all affected page domains.

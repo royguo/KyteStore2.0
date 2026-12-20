@@ -211,6 +211,44 @@ static void Aligned() {
   Execute(fs, CommitBatch(batch), KYTESTORE_CONFLICT);
 }
 
+// One publication overwrites disjoint runs from two Blobs, including
+// block zero. A repeated offset retires the old mapping only once.
+static void ScatteredRetirement() {
+  Config config;
+  Memory disk;
+  std::string expected(12 * kMaxFileBytes, 0);
+  auto verify = [&](FileSystem& fs) {
+    for (size_t off = 0; off < expected.size(); off += kMaxFileBytes) {
+      auto read = Execute(fs, {Op::PRead, kRoot, "sparse", off, {}, kMaxFileBytes});
+      CHECK(read.data == expected.substr(off, kMaxFileBytes));
+    }
+    CHECK(fs.Counters().data_live_bytes == 9 * length);
+  };
+  {
+    FileSystem fs(config, disk);
+    OK(fs.Open());
+    auto writer = Exclusive(fs, "sparse");
+    auto publish = [&](std::initializer_list<unsigned> offsets, char c) {
+      auto batch = NewStream(fs);
+      for (auto i : offsets) {
+        WriteBlock(disk, batch, writer, i, c);
+        expected.replace(i * kMaxFileBytes, kMaxFileBytes, kMaxFileBytes, c++);
+      }
+      Execute(fs, CommitBatch(batch));
+      Execute(fs, CommitBatch(batch));
+      Execute(fs, ReleaseBatch(batch));
+    };
+    publish({0, 1, 2, 3, 4, 6, 7, 11}, 'a');
+    publish({1, 4, 8}, 'l');
+    publish({8, 4, 0, 2, 6, 1, 4}, 'p');
+    verify(fs);
+    CHECK(fs.Counters().data_storage_bytes == 18 * length);
+  }
+  FileSystem recovered(config, disk);
+  OK(recovered.Open());
+  verify(recovered);
+}
+
 // MS can already expose a longer prefix while the first NM RPC is queued.
 static void PipelinedPrefixes() {
   Config config;
@@ -537,6 +575,7 @@ void Bounds() {
 int main() {
   neofs::test::BlobPool();
   neofs::test::Aligned();
+  neofs::test::ScatteredRetirement();
   neofs::test::PipelinedPrefixes();
   for (bool prefix : {false, true})
     for (bool lost : {false, true}) neofs::test::RestartAligned(prefix, lost);

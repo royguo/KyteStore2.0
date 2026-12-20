@@ -1,6 +1,5 @@
 #include <map>
 
-#include "index/extent_index.h"
 #include "index/filesystem.h"
 
 namespace neofs {
@@ -23,17 +22,8 @@ Status Files::WriteAligned(Inode id, File& file, const components::WritePlan& pl
   // Cut only covered runs. Gaps between positioned writes may contain
   // existing data, including an unaligned tail.
   std::vector<FileExtent> retired;
-  ExtentIndex index(t_, id);
-  for (size_t i = 0; i < count && pending[i].index < file.Blocks();) {
-    const auto first = pending[i++].index;
-    auto end = first + 1;
-    while (i < count && pending[i].index == end) {
-      ++end;
-      ++i;
-    }
-    auto s = index.Cut(file.first, first, std::min(end, file.Blocks()), retired);
-    if (!s.ok()) return s;
-  }
+  auto s = CutWrites(id, file, pending, retired);
+  if (!s.ok()) return s;
   // Match the old addresses emitted by Cut without probing the index again.
   // AppendMany retains only previously cached blocks, after a successful
   // commit. An abandoned group may evict a hit but cannot publish new bytes.
@@ -46,10 +36,7 @@ Status Files::WriteAligned(Inode id, File& file, const components::WritePlan& pl
       pending[j].replaces = true;
     }
   }
-  // One catalog edit per source Blob even for scattered replacements.
-  std::sort(retired.begin(), retired.end(),
-            [](const auto& a, const auto& b) { return std::tie(a.segment, a.offset) < std::tie(b.segment, b.offset); });
-  auto s = log_.ReleaseMany(t_, retired);
+  s = ReleaseWrites(retired);
   if (s.ok()) s = log_.AppendMany(t_, pending);
   if (!s.ok()) return s;
   s = Place(file, pending);

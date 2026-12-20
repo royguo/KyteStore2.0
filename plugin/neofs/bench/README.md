@@ -15,9 +15,28 @@ python3 bench/local_trial.py ../../build-release-libcxx-ut build /tmp/neofs-chec
 python3 bench/trial_report.py /tmp/neofs-check --workers 1
 ```
 
+For a multi-RTC run, use a fresh directory. Each local CS runs two RTC workers over eight logical partitions. The default run uses one RTC worker. Random read depth defaults to 16 and accepts 1 through 128 outstanding requests per file. Allow 16 GiB of free space on fast hosts. The launcher uses available space to reserve up to 3 GiB per CS beyond the seed file for overwrites, metadata and ingestion.
+
+```bash
+python3 bench/local_trial.py ../../build-release-libcxx-ut build /tmp/neofs-rtc \
+  --rtc-workers 2 --read-depth 128 --async-write-depth 64
+```
+
+Each local result records CS counters under `rpc`. Use `cs0.rtc.0.requests` and the other per-disk worker counters to check placement. Compare `cs.read.backend_read.bytes` with `cs.read.request.bytes` for page amplification. These CS snapshots include preparation, verification and concurrent background work. SDK counters cover the timed window. Compare `read_rpcs` with `ops` to measure NM traffic and `grouped_reads` with `read_groups` to measure SDK batching. Extent cache hits describe metadata only.
+
 To measure asynchronous 4 KiB random writes, use a fresh report directory and add `--async-write-depth 64` to the single-client command. Values from 1 to 64 select one submitter with that many outstanding futures. Omitting the flag uses eight blocking callers. Both modes include the final `FSync` in throughput. Each process reports the total time spent in that last write barrier in `final_fsync_us` for random and sequential writes. The request histograms measure calls or future completion before that barrier. Compare `ops / direct_appends` for CS batching and `ops / direct_publishes` for NM batching. Inspect `direct_sync_us` separately from `direct_publish_us`. Stage totals can overlap foreground requests.
 
+The single-client trial records NM journal counters before and after the timed phase. Compare `nm_append_us`, `nm_sync_us` and `nm_appended_bytes` with SDK publication time. For a standalone `neofs_trial` run, set `NEOFS_BENCH_NM_STATS=1` on one observer only. These measurements cover all shards and include concurrent activity. Summing them across clients would count the same work multiple times.
+
 Use `--parallel` with a fresh destination to exercise the multi-process launcher on two SDKs with smaller files. This checks the common start, per-worker logs, histogram merge and all five measurement windows without waiting 15 minutes.
+
+For a distributed asynchronous write trial, set `sdk.ASYNC_WRITES` to `1` in a copy of the profile and set the `randwrite` depth to at most 64. The launcher checks the total outstanding requests per SDK against the asynchronous queue limit. The standard profile uses blocking writers.
+
+Set `sdk.READ_WORKERS` to 0 for automatic sizing or 1–16 for a fixed number of read workers. The profile
+validator rejects larger values before launch. For 4 KiB random reads, compare completed file reads with
+`cs.read.request.bytes / 4096` over the same interval. One CS RPC can carry several ranges. Use
+`cs.read.backend_read.bytes` to measure physical read amplification. A direct Blob replay still runs
+through the Blob SDK. Measure a separate Chunk workload to establish the CS ceiling.
 
 ### Distributed procedure
 

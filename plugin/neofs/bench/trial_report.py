@@ -72,6 +72,12 @@ def summarize(rows, expected):
         hist = list(map(sum, zip(*(r["hist"] for r in window))))
         def total(field):
             return sum(r[field] for r in window)
+        # The single NM observer reports cluster-wide deltas. Never add
+        # measurements of the same shards from different clients.
+        owners = [r for r in window if "nm_appends" in r]
+        if len(owners) > 1:
+            raise ValueError(f"duplicate NM counters for {phase}")
+        nm = {k: v for k, v in owners[0].items() if k.startswith("nm_")} if owners else {}
         n = total("ops")
         size = total("bytes") // n // 1024
         result.append(dict(phase=phase, label=title, kib=size, ops=n, elapsed_us=elapsed, qps=n * 1e6 / elapsed,
@@ -81,6 +87,9 @@ def summarize(rows, expected):
                            p99_ms=percentile(hist, 99) / 1000, max_ms=max(r["max_us"] for r in window) / 1000,
                            async_writes=sum(r.get("async_writes", 0) for r in window),
                            write_groups=sum(r.get("write_groups", 0) for r in window),
+                           **nm,
+                           **{key: total(key) for key in ("read_rpcs", "grouped_reads", "read_groups",
+                               "data_blob_opens", "data_blob_retries") if all(key in r for r in window)},
                            **{key: total(key) for key in ("direct_appends", "direct_publishes", "direct_write_bytes", "direct_syncs",
                                "direct_metadata_bytes", "direct_append_us", "direct_sync_us", "direct_publish_us",
                                "peer_rpcs", "data_blob_reads", "extent_cache_hits", "extent_cache_misses")}))
