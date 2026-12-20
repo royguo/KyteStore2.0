@@ -4,6 +4,7 @@
 #include <bit>
 
 #include "codec.h"
+#include "components/common_prefix.h"
 
 namespace neofs {
 static constexpr size_t kPageHeader = 8 + 1 + 2;
@@ -26,15 +27,11 @@ uint64_t NameFilter(const Page& page) {
   return filter;
 }
 // Only adjacent names within this record share bytes. A leaf or delta is always independently decodable.
-static size_t Shared(std::string_view previous, std::string_view name) {
-  const size_t n = std::min(previous.size(), name.size());
-  size_t i = 0;
-  while (i < n && previous[i] == name[i]) ++i;
-  return i;
+size_t NameBytes(std::string_view previous, std::string_view name) {
+  return 2 + name.size() - components::CommonPrefix(previous, name);
 }
-size_t NameBytes(std::string_view previous, std::string_view name) { return 2 + name.size() - Shared(previous, name); }
 void EncodeName(Encoder& e, std::string_view previous, std::string_view name) {
-  const auto common = Shared(previous, name);
+  const auto common = components::CommonPrefix(previous, name);
   e.U8(common);
   e.U8(name.size() - common);
   e.bytes.append(name.substr(common));
@@ -47,7 +44,7 @@ bool DecodeName(Decoder& d, std::string_view previous, Position& out) {
   auto bytes = d.Take(suffix);
   if (bytes.size() != suffix) return false;
   name.append(bytes);
-  if ((!ValidName(name) && !NumericKey(name)) || Shared(previous, name) != common) return false;
+  if ((!ValidName(name) && !NumericKey(name)) || components::CommonPrefix(previous, name) != common) return false;
   out = Key(std::move(name));
   return d.Left() || d.Done();
 }
