@@ -1,3 +1,4 @@
+#include <photon/io/fd-events.h>
 #include <photon/net/socket.h>
 #include <photon/thread/thread.h>
 #include <sys/syscall.h>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 #include "chunkserver/chunk_repair.h"
 #include "common/log.h"
@@ -73,8 +75,8 @@ struct PhotonChunkServer::Impl {
   RpcMetricsSnapshot metrics;                               // Sampled RPC and I/O measurements.
   kytestore::metrics::QueueTracker writer_waiters;          // Queue waiting for per-Chunk writer access.
   kytestore::metrics::QueueTracker repair_requests;         // Internal repair request queue.
-  size_t read_helpers = 0;                                  // Additional active sparse read fibers on this RTC owner.
-  uint64_t sample_state = 0x6a09e667f3bcc909ULL;            // Pseudo-random state for request sampling.
+  RtcReadHelpers read_helpers;                    // Reusable sparse read fibers owned exclusively by this RTC.
+  uint64_t sample_state = 0x6a09e667f3bcc909ULL;  // Pseudo-random state for request sampling.
   kytestore::admission::Load Load() const {
     // Never query disk allocation, process RSS or host CPU counters on a request.
     const auto io = store.GetIoResources(false);
@@ -503,12 +505,20 @@ struct PhotonChunkServer::Impl {
         if (id) store->CloseReplicaView(*id);
       }
     } view{};
+    // A reused TCP read lane normally has no next header until the client receives our reply.
+    // Keep the first read, bind, repair and non-TCP paths on the stream's own wait mechanism.
+    const int tcp_fd = stream.transport == kytestore::TransportProtocol::kTCP ? stream->get_underlay_fd() : -1;
+    bool wait_for_request = false;
     size_t handled = 0;
     while (!stopping) {
       // Bound non-yielding runs when the socket remains ready under a flood.
       if (++handled % 64 == 0) photon::thread_yield();
       Header request{};
       PhotonWireIO::Deadline deadline(view.id ? view.expires.Remaining() : options.request_timeout_us);
+      // Wait only after the previous iteration has released its admission ticket and pinned pages.
+      // ReceiveRequestHeader still handles a short header, EOF and a spurious readiness indication.
+      if (std::exchange(wait_for_request, false) && photon::wait_for_fd_readable(tcp_fd, deadline.Remaining()) != 0)
+        break;
       uint64_t first_byte_us = 0;
       if (!PhotonWireIO::ReceiveRequestHeader(stream, request, deadline, options.request_timeout_us,
                                               view.id ? view.expires : IoDeadline{}, first_byte_us))
@@ -1060,6 +1070,7 @@ struct PhotonChunkServer::Impl {
         if (observed.code == Code::kOk && RtcRoute::Data(op)) metrics.rtc[routing.route.index].bytes += length;
         events.Record("rpc_response");
         if (view.id && !result.ok()) break;
+        wait_for_request = tcp_fd >= 0 && reading && result.ok() && !view.id;
         continue;
       } catch (const std::bad_alloc&) {
         observed.code = Code::kOutOfMemory;
@@ -1206,6 +1217,7 @@ void PhotonChunkServer::Stop() {
   impl_->CloseConnections();
   // Keep handler state alive until all request fibers leave. Disk IO is not cancelled.
   while (!impl_->connections.Empty()) photon::thread_usleep(1000);
+  impl_->read_helpers.Drain();
 }
 uint16_t PhotonChunkServer::port() const { return impl_->tcp.port; }
 uint16_t PhotonChunkServer::rdma_port() const { return impl_->rdma.port; }

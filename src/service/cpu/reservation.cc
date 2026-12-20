@@ -94,6 +94,7 @@ Result Reservation::Preview(const std::string& path, const Topology& topology, c
 
 Result Reservation::Acquire(const std::string& path, const Topology& topology, const Request& request, Placement& out) {
   if (fd_ >= 0) return {Code::kConflict, "CPU reservation already active"};
+  if (request.up_to) return {Code::kInvalidArgument, "claim requires the exact preflight RTC count"};
   LockFile file;
   auto s = file.Open(path, true);
   if (!s.ok()) return s;

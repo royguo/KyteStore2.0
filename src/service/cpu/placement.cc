@@ -81,6 +81,9 @@ Result Placement::Plan(const Topology& topology, const Request& request, const O
     Placement selected;
     auto result = Select(topology, next, occupied, selected);
     if (!result.ok()) {
+      // Preserve explicit placement errors. Only the computed count can shrink, after
+      // at least one owner and its helper have been placed successfully.
+      if (n && request.up_to && result.code == Code::kBusy) break;
       if (request.count > 1)
         result.message +=
             " after selecting " + std::to_string(n) + " of " + std::to_string(request.count) + " RTC workers";

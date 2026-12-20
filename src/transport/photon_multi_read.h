@@ -5,13 +5,12 @@
 #include <array>
 
 #include "chunkserver/io/batch_reader.h"
-#include "common/photon_memory.h"
 #include "protocol/multi_read_chunk.h"
-#include "transport/photon_request_context.h"
 #include "transport/photon_wire.h"
+#include "transport/rtc_read_helpers.h"
 
 namespace kyte::v2::local {
-// The connection owns the request, page pins and reply until every helper has joined and the send completes.
+// The connection owns the request, page pins and reply until every helper has returned and the send completes.
 // All helpers run on the storage owner's Photon scheduler. They only interleave at cooperative waits.
 class PhotonMultiRead {
   using Frame = kytestore::wire::MultiReadFrame;
@@ -34,38 +33,12 @@ class PhotonMultiRead {
   }
 
   Result Run(LocalChunkStore& store, uint64_t id, uint64_t uid, size_t bytes, const Wire::Deadline& end, IoTrace* trace,
-             kytestore::tracing::Context& context, size_t& helpers, const ReadMergeOptions& options) {
+             kytestore::tracing::Context& context, RtcReadHelpers& helpers, const ReadMergeOptions& options) {
     if (!Frame::Decode(request_, std::span(ranges_).first(count_), bytes))
       return {Code::kInvalidArgument, "invalid sparse ranges or byte total"};
     auto ready = reader_.Prepare(store, id, uid, std::span(ranges_).first(count_), options, trace, end);
     if (!ready.ok()) return ready;
-    const size_t jobs = reader_.Jobs();
-    size_t next = 0;
-    auto run = [&] {
-      while (next < jobs) reader_.Execute(next++);
-    };
-    // The connection itself always drives progress. Additional streams provide their own parallelism.
-    constexpr size_t kPerRequest = 4, kPerOwner = 16;
-    std::array<photon::join_handle*, kPerRequest - 1> joins;
-    size_t started = 0;
-    while (started + 1 < std::min(kPerRequest, jobs) && helpers < kPerOwner) {
-      auto* fiber = PhotonMemory::Create(
-          [&] {
-            try {
-              kytestore::tracing::PhotonContextScope scope(context);
-              run();
-            } catch (const std::bad_alloc&) {
-              // No work was acquired if installing the context failed. The connection drains the remaining work.
-            }
-          },
-          RuntimeDefaults::MaintenanceFiberStack(PhotonMemory::StackBytes()));
-      if (!fiber) break;
-      joins[started++] = photon::thread_enable_join(fiber);
-      ++helpers;
-    }
-    run();
-    for (size_t i = 0; i < started; ++i) photon::thread_join(joins[i]);
-    helpers -= started;
+    helpers.Run(reader_.Jobs(), context, [this](size_t job) noexcept { reader_.Execute(job); });
     reader_.Finish();
     for (size_t i = 0; i < count_; ++i) {
       const Code code = reader_.Status(i);

@@ -107,6 +107,9 @@ static void Groups(const fs::path& root) {
   const auto last = p.workers;
   assert(Placement::Plan(t, {.count = 6}, {}, p).code == Code::kBusy);
   assert(p.workers == last);
+  assert(Placement::Plan(t, {.count = 10, .up_to = true}, {}, p).ok());
+  assert(p.workers == last && !p.sibling_busy);
+  assert(Placement::Plan(t, {.owner = 1023, .count = 10, .up_to = true}, {}, p).code == Code::kInvalidArgument);
   assert(Placement::Plan(t, {.smt = true, .count = 10}, {}, p).ok());
   assert(p.workers == std::vector<unsigned>({3, 4, 0, 1, 2, 11, 12, 8, 9, 10}) && p.sibling_busy);
   assert(Placement::Plan(t, {.owner = 9, .count = 3}, {}, p).ok());
@@ -118,13 +121,21 @@ static void Groups(const fs::path& root) {
   auto narrow = t;
   for (auto& core : narrow.cores) core.allowed.erase(core.allowed.begin());
   assert(second.Acquire(file, narrow, {.owner = 12, .smt = true}, p).code == Code::kBusy);
+  // A computed count can shrink across disks, but a reservation must claim the exact published count.
+  assert(Reservation::Preview(file, narrow, {.count = 6, .up_to = true}, p).ok());
+  // Only two owner cores remain on node 0 once the local helper is selected.
+  assert(p.workers == std::vector<unsigned>({8, 9}) && p.helpers.front() == 10 && !p.sibling_busy);
+  assert(second.Acquire(file, narrow, {.count = 6, .up_to = true}, p).code == Code::kInvalidArgument);
+  assert(Reservation::Preview(file, t, {.count = 2}, p).ok());
+  const auto available = p.workers;
   // A failed four-worker reservation must leave all remaining cores available.
   assert(second.Acquire(file, t, {.count = 4}, p).code == Code::kBusy);
-  assert(p.workers == std::vector<unsigned>({3, 4}));
+  assert(p.workers == available);
   const unsigned shared[] = {5};
   assert(second.Acquire(file, t, {.helpers = shared, .count = 3}, p).ok());
   assert(p.workers == std::vector<unsigned>({0, 1, 2}));
   assert(Reservation::Preview(file, t, {}, p).code == Code::kBusy);
+  assert(Reservation::Preview(file, t, {.count = 6, .up_to = true}, p).code == Code::kBusy);
 }
 
 static void Locks(const fs::path& root) {

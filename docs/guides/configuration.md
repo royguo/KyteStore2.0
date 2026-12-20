@@ -61,7 +61,9 @@ kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
 
 One CS process owns the disk and advertises one identity and endpoint. With no CPU budget the server starts one run-to-completion (RTC) worker. For a TCP listener on SPDK AIO, set `cpus` and `memory-limit-mib` to size the workers automatically. For a new SPDK AIO disk, formatting chooses a logical partition count by rounding the image size divided by 255 GiB to the nearest integer, bounded to 1–256. For example, a 1,788 GiB image gets seven partitions. Set either `partition-target-gib` or `partition-count` at format time to override this choice. Each partition can draw space from the whole disk.
 
-The automatic plan leaves one CPU for helpers, or the number of explicitly listed helper CPUs. It limits RTCs to one per GiB of managed memory, the formatted partition count and 64 workers. The minimum is one RTC. Explicit overrides must fit the disk and CPU budgets. The server checks physical core availability during startup.
+The automatic plan leaves one CPU for helpers, or the number of explicitly listed helper CPUs. It limits RTCs to one per GiB of managed memory, the formatted partition count and 64 workers. The minimum is one RTC. Explicit overrides must fit the disk and CPU budgets. At startup the server caps the computed count at the available physical cores after excluding helpers and other disks' reservations. It then recalculates derived memory and queue sizes. An explicit worker count is strict. Startup fails if no RTC can be placed, or if another disk claims a required core before reservation completes.
+
+For example, on an isolated 8-vCPU host with four physical cores and two hardware threads per core, `cpus=8` with automatic placement and enough partitions selects three RTCs and one helper core. Use `rtc-smt=true` to permit additional RTCs on siblings. Compare CPU time per operation and throughput on your workload before enabling it.
 
 | CPUs per CS | Managed memory | RTCs | SPDK pool | Request DMA | Total I/O depth |
 | ---: | ---: | ---: | ---: | ---: | ---: |

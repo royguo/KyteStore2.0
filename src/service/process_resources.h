@@ -39,7 +39,7 @@ class ProcessResources {
 
  private:
   cpu::Reservation reservation_;  // Holds the RTC and helper cores until affinity is restored.
-  static Result InspectStorage(ChunkServerConfig&);
+  static Result InspectStorage(ChunkServerConfig&, unsigned available_workers);
   cpu_set_t original_cpus_{};
   bool affinity_changed_ = false, numa_changed_ = false, helpers_configured_ = false;
   int original_policy_ = 0;

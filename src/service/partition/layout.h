@@ -18,7 +18,8 @@ struct DiskLayout {
                                          kytestore::wire::RtcRoute::kMaxPartitions)
                   : 1;
   }
-  static Result Inspect(ChunkServerConfig&);
+  // Clamp derived controls once, after discovering both the allowed CPUs and the disk layout.
+  static Result Inspect(ChunkServerConfig&, unsigned available_workers = kytestore::wire::RtcRoute::kMaxWorkers);
   Result Mount(const ChunkServerConfig&, DiskMetadataDirectory&);
   Result Open(unsigned number, ChunkServerConfig&, DiskMetadataDirectory&) const;
   static PhotonChunkServerOptions Rpc(const PhotonChunkServerOptions&, unsigned index);
