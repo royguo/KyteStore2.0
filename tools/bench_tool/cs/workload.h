@@ -6,6 +6,7 @@ namespace kytestore::bench::cs {
 struct Options {
   std::string directory;            // Caller-owned empty parent of a private run directory.
   std::string operation = "pread";  // Random reads of sealed Chunks or one sequential append pass.
+  unsigned cpus = 0;                // CPU budget including one helper, inferred from RTCs when omitted.
   unsigned rtc = 1;                 // Number of independent storage owners on this disk.
   unsigned partitions = 0;          // Stable hash buckets, derived from rtc when omitted.
   unsigned chunks = 4;              // Distinct Chunks prepared per partition.

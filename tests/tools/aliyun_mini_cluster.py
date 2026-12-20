@@ -80,11 +80,11 @@ unit coordinator test /example 0 /example/bin/coordinator serve
     def test_two_pinned_profiles_share_the_read_workload(self):
         cmd = [sys.executable, str(ROOT / "deploy/aliyun/lab.py"), "bench", "--describe"]
         for profile, expected_hosts, lanes, workers, streams, completion in (
-                (t.MINI, 13, 32, 2, 8, "poll"), (t.SINGLE, 1, 16, 2, 8, "eventfd")):
+                (t.MINI, 13, 32, 2, 8, "eventfd"), (t.SINGLE, 1, 16, 2, 8, "eventfd")):
             output = subprocess.check_output([*cmd, "--mode", profile.mode], text=True)
             self.assertIn(profile.storage.sku, output)
             self.assertIn(f"{lanes} concurrent application lanes across {profile.sdks} SDK(s)", output)
-            self.assertIn(f"{workers} I/O workers, {streams} connections per disk. Per CS: SPDK AIO {completion}, depth 32", output)
+            self.assertIn(f"{workers} I/O workers, {streams} connections per disk. Per CS: SPDK AIO {completion}, depth auto", output)
             self.assertEqual(sum(r.count for r in profile.roles), expected_hosts)
             self.assertEqual([(p.io_bytes, p.seconds) for p in profile.phases[1:]], [(4096, 120), (32768, 120)])
             self.assertEqual(profile.phases[0].io_bytes, 524288)
@@ -282,7 +282,7 @@ unit coordinator test /example 0 /example/bin/coordinator serve
                 body = path.read_text()
                 self.assertIn(f"{profile.tuning.sdk_workers} I/O workers per SDK, "
                               f"{profile.tuning.connections_per_disk or 'automatic'} connections per SDK/disk", body)
-                self.assertIn(f"SPDK AIO {profile.tuning.aio_completion}, depth 32", body)
+                self.assertIn(f"SPDK AIO {profile.tuning.aio_completion}, depth auto", body)
                 self.assertIn("| Random PRead | 4 | 120 |", body)
                 self.assertIn("| Random PRead | 32 | 120 |", body)
                 self.assertIn("| SPDK submit to completion | 42.50 | — | — |", body)

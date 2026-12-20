@@ -193,7 +193,13 @@ SQL
         ;;
     storage)
         ip=$1 control=$2 image_gib=$4 io_depth=$5
-        [[ $image_gib =~ ^[1-9][0-9]*$ && $io_depth =~ ^[1-9][0-9]*$ && $io_depth -le 256 ]]
+        [[ $image_gib =~ ^[1-9][0-9]*$ ]]
+        cpus=$(/usr/bin/python3 "$work/observe.py" cs-cpus "${11:-1}")
+        if [[ $io_depth != auto ]]; then
+            [[ $io_depth =~ ^[1-9][0-9]*$ && $io_depth -le 256 ]]
+            # Even with an explicit shallow queue every RTC needs one slot.
+            if (( cpus > io_depth + 1 )); then cpus=$((io_depth + 1)); fi
+        fi
         case "$6" in
             poll) aio_interrupts=false ;;
             eventfd) aio_interrupts=true ;;
@@ -215,7 +221,12 @@ SQL
         mkdir -p "$mount_dir/data" "$mount_dir/meta" "$node"
         image=$mount_dir/data/device.img
         if [[ ! -e $image ]]; then
-            fallocate -l "${image_gib}G" "$image"
+            # The partition files share one physical disk budget. Never resize an existing image.
+            /usr/bin/python3 - "$image" "$image_gib" <<'PY_IMAGE'
+import sys
+with open(sys.argv[1], "xb") as image:
+    image.truncate(int(sys.argv[2]) << 30)
+PY_IMAGE
             touch "$mount_dir/initial-format"
         fi
         cat >"$name-start" <<EOF
@@ -227,8 +238,8 @@ if mv $mount_dir/initial-format $mount_dir/consumed 2>/dev/null; then format=(--
 exec "$pkg/bin/kytestore_chunkserver" $port --listen-address=$ip --advertise-address=$ip --admin-port=$((port+1)) $transport \
  --disk-data-dir=$mount_dir/data --disk-meta-dir=$mount_dir/meta --node-config-dir=$node \
  --coordinator-endpoints=$seeds --read-mib-per-second=0 --write-mib-per-second=0 \
- --memory-limit-mib=$managed_mib --deployment-memory-mib=$envelope_mib --rss-headroom-mib=$((envelope_mib-managed_mib)) --fiber-stack-kib=1024 --io-depth=$io_depth --spdk-aio-interrupts=$aio_interrupts \
- --metrics-sample-every=64 --max-inflight=128 "\${format[@]}"
+ --cpus=$cpus --memory-limit-mib=$managed_mib --deployment-memory-mib=$envelope_mib --rss-headroom-mib=$((envelope_mib-managed_mib)) --fiber-stack-kib=1024 --io-depth=$io_depth --spdk-aio-interrupts=$aio_interrupts \
+ --metrics-sample-every=64 "\${format[@]}"
 EOF
         chmod 700 "$name-start"
         unit "$name" root "$mount_dir" "$envelope_mib" "$work/$name-start"

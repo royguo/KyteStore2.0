@@ -116,6 +116,17 @@ class StartupTest:
         assert settings["cpu"]["value"] not in settings["helper-cpus"]["value"].split(",")
         assert settings["helper-cpus"]["value"] != "auto"
         assert not meta.exists(), "configuration dump created the metadata directory"
+        # A legacy disk or a small, freshly formatted image is limited to one
+        # RTC even if the supplied CPU budget could run several workers.
+        if len(self.cores) >= 3:
+            for mode in ([], ["--format-spdk"]):
+                trial = self.command(base + [*mode, "--cpus=3", "--memory-limit-mib=4096", "--dump-config=json"])
+                assert trial.returncode == 0, trial.stdout
+                values = {row["name"]: row["value"] for row in json.loads(trial.stdout)["settings"]}
+                assert values["rtc-workers"] == values["partition-count"] == "1"
+                assert "," not in values["rtc-cpus"] and values["io-depth"] == "64"
+                self.reject(base + [*mode, "--cpus=3", "--rtc-workers=2", "--dump-config=json"],
+                            "exceeds partition count")
         self.reject(base + ["--dump-config", "--check-config"], "multiple diagnostic actions")
         self.reject(["0", f"--disk-data-dir={data}"], "both required")
         self.reject(["0", f"--disk-meta-dir={meta}"], "both required")
@@ -304,8 +315,9 @@ class StartupTest:
         with image.open("r+b") as f:
             os.posix_fallocate(f.fileno(), 0, image.stat().st_size)
         owners = min(3, len(self.cores) - 1)
-        args = disk_args(data) + ["--partition-count=3", f"--rtc-workers={owners}",
-                                  "--memory-limit-mib=2048", "--metrics-interval-seconds=1"]
+        args = disk_args(data) + ["--partition-count=3", f"--cpus={owners+1}", "--io-depth=auto",
+                                  "--memory-limit-mib=4096", "--metrics-interval-seconds=1",
+                                  "--metrics-sample-every=0"]
         port = self.start([*args, "--format-spdk"], {})
 
         def allocated():

@@ -15,6 +15,7 @@
 #include "kytestore/config/registry.h"
 #include "protocol/metadata_encoding.h"
 #include "protocol/rtc_route.h"
+#include "service/partition/resources.h"
 
 namespace kyte::v2::local {
 enum class ChunkServerConfigLoader::Key {
@@ -195,8 +196,8 @@ std::span<const ChunkServerConfigLoader::Option> ChunkServerConfigLoader::Option
        "Logical partition count, zero adopts the persistent layout or derives it at format", "integer", "partitions"},
       {Key::PartitionGiB, "partition-target-gib", "storage",
        "Format-only target bytes per logical hash partition, not a space limit", "integer", "GiB"},
-      {Key::RtcWorkers, "rtc-workers", "placement", "TCP RTC workers per disk including the disk owner", "integer",
-       "workers"},
+      {Key::RtcWorkers, "rtc-workers", "placement", "TCP RTC workers per disk, derived from CPU, memory and partitions",
+       "integer", "workers"},
       {Key::RtcSmt, "rtc-smt", "placement", "Permit RTCs to use free SMT siblings after whole cores are exhausted",
        "bool", "", true},
       {Key::CpuLockFile, "cpu-lock-file", "placement", "Absolute path of the shared host CPU reservation file",
@@ -221,7 +222,8 @@ std::span<const ChunkServerConfigLoader::Option> ChunkServerConfigLoader::Option
       {Key::SpdkMemory, "spdk-memory-mib", "memory", "SPDK runtime memory budget", "integer", "MiB"},
       {Key::SpdkChunkSize, "spdk-chunk-mib", "storage", "SPDK allocation unit size", "integer", "MiB"},
       {Key::IoEngine, "io-engine", "storage", "Storage IO engine selection", "string", ""},
-      {Key::AioInterrupts, "spdk-aio-interrupts", "storage", "Use interrupts for SPDK AIO", "bool", "", true},
+      {Key::AioInterrupts, "spdk-aio-interrupts", "storage",
+       "Use completion events for SPDK AIO, false selects polling", "bool", "", true},
       {Key::IdlePoll, "idle-poll-us", "storage", "Time spent polling after the last activity", "integer", "us"},
       {Key::RecoveryIoTimeout, "recovery-io-timeout-us", "storage", "Timeout for a recovery IO at startup", "integer",
        "us"},
@@ -625,7 +627,19 @@ void ChunkServerConfigLoader::Register(kytestore::config::Registry& registry, Ch
                       .Sensitive(k == Key::MetricsToken || k == Key::MetricsCa || k == Key::MetricsUrl);
     // Only opt in to automatic sizing with an explicit CPU budget. Registry
     // resolves prerequisites first, so overrides also size dependent limits.
-    if (k == Key::Backpressure) {
+    if (k == Key::RtcWorkers) {
+      field.Automatic({"cpus", "helper-cpus", "memory-limit-mib", "partition-count", "listen-transports", "io-engine"},
+                      [&c]() -> std::optional<std::string> {
+                        if (!c.placement.cpus || c.rpc.listen_mode != kytestore::ChunkListenerMode::Tcp ||
+                            !DiskResources::UsesSpdkAio(c.io_engine))
+                          return {};
+                        return std::to_string(DiskResources::Workers(c.placement.cpus, c.memory.limit_bytes >> 20,
+                                                                     c.partitions, c.placement.helper_cpus.size()));
+                      });
+    } else if (k == Key::AioInterrupts) {
+      field.Automatic({"io-engine"},
+                      [&c] { return kytestore::config::Format(DiskResources::UsesSpdkAio(c.io_engine)); });
+    } else if (k == Key::Backpressure) {
       field.Automatic(
           {"cpus"},
           [&c]() -> std::optional<std::string> {
@@ -636,27 +650,24 @@ void ChunkServerConfigLoader::Register(kytestore::config::Registry& registry, Ch
     } else if (k == Key::Inflight) {
       field.Automatic({"cpus", "io-depth"}, [&c]() -> std::optional<std::string> {
         if (!c.placement.cpus) return {};
-        return std::to_string(std::max<uint64_t>(64, uint64_t(c.spdk.max_inflight_io) * 8));
+        return std::to_string(DiskResources::Inflight(c.spdk.max_inflight_io));
       });
     } else if (k == Key::IoDepth) {
-      field.Automatic(
-          {"cpus", "memory-limit-mib", "spdk-memory-mib", "batch-pages"}, [&c]() -> std::optional<std::string> {
-            if (!c.placement.cpus || !c.spdk.batch_pages) return {};
-            // SPDK warms both the device and request pools with one batch per
-            // slot. Bound each pool to 1/16 of the runtime at startup.
-            const uint64_t slots = (uint64_t(c.spdk.memory_mib) << 16) / (uint64_t(c.spdk.batch_pages) * kPageBytes);
-            const auto demand = std::min<uint64_t>(c.memory.limit_bytes >> 25, 32 * c.placement.cpus);
-            return std::to_string(std::min(slots, std::clamp<uint64_t>(demand, 16, 128)));
-          });
+      field.Automatic({"cpus", "rtc-workers", "memory-limit-mib", "spdk-memory-mib", "batch-pages"},
+                      [&c]() -> std::optional<std::string> {
+                        if (!c.placement.cpus) return {};
+                        return std::to_string(DiskResources::Depth(c.placement.rtc_workers, c.memory.limit_bytes >> 20,
+                                                                   c.spdk.memory_mib, c.spdk.batch_pages));
+                      });
     } else if (k == Key::SpdkMemory) {
-      field.Automatic({"cpus", "memory-limit-mib"}, [&c]() -> std::optional<std::string> {
+      field.Automatic({"cpus", "rtc-workers", "memory-limit-mib"}, [&c]() -> std::optional<std::string> {
         if (!c.placement.cpus) return {};
-        return std::to_string(std::clamp<uint64_t>(c.memory.limit_bytes >> 23, 256, 1024));
+        return std::to_string(DiskResources::SpdkMiB(c.placement.rtc_workers, c.memory.limit_bytes >> 20));
       });
     } else if (k == Key::RequestDmaMemory) {
       field.Automatic({"cpus", "spdk-memory-mib"}, [&c]() -> std::optional<std::string> {
         if (!c.placement.cpus) return {};
-        return std::to_string(std::clamp<uint64_t>(c.spdk.memory_mib / 2, 128, 512));
+        return std::to_string(DiskResources::DmaMiB(c.spdk.memory_mib));
       });
     } else if (k == Key::Connections || k == Key::MetadataMemory || k == Key::TailCache || k == Key::InflightBytes ||
                k == Key::ReadQps || k == Key::WriteQps) {
@@ -1225,6 +1236,8 @@ std::vector<dashboard::Setting> ChunkServerConfigLoader::Settings(const ChunkSer
       r.source = "derived";
       r.reason = "storage plan";
     }
+    if (r.source == "derived" && current != r.value && option.key != Key::Partitions)
+      r.reason = "resolved disk layout and resource budget";
     r.value = std::move(current);
   }
   if (!c.rpc.rtc_cpus.empty()) {

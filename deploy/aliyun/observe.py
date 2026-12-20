@@ -16,6 +16,18 @@ PORT = 19100
 BLOCK = b"x" * (256 << 10)
 
 
+def cs_cpu_budget(disks, allowed, cpu_root=Path("/sys/devices/system/cpu")):
+    """Divide the storage CPU pool by physical core, including one helper per CS budget."""
+    if disks < 1:
+        raise ValueError("need a positive disk count")
+    # Sibling lists also identify cores when the cpuset exposes just one SMT thread.
+    cores = {(cpu_root / f"cpu{cpu}/topology/thread_siblings_list").read_text().strip() for cpu in allowed}
+    if len(cores) <= disks:
+        raise ValueError(f"{len(cores)} physical cores for {disks} disks leaves no helper core")
+    # A host with fewer than two cores per disk can share the helper core.
+    return max(2, len(cores) // disks)
+
+
 def cs_memory_budget(percent, proc=Path("/proc"), cgroup=Path("/sys/fs/cgroup"), disks=1):
     """Return managed and total deployment MiB for one CS on a disposable lab host."""
     if not 1 <= percent <= 90:
@@ -275,7 +287,12 @@ def sample(epoch, windows, cs_ip=None, count=None):
 
 if __name__ == "__main__":
     mode, *args = sys.argv[1:]
-    if mode == "cs-memory":
+    if mode == "cs-cpus":
+        cpus = set(os.sched_getaffinity(0))
+        if os.environ.get("KYTE_LAB_CPUS"):
+            cpus.intersection_update(map(int, os.environ["KYTE_LAB_CPUS"].split()))
+        print(cs_cpu_budget(int(args[0]), cpus))
+    elif mode == "cs-memory":
         print(*cs_memory_budget(int(args[0]), disks=int(args[1]) if len(args) > 1 else 1))
     elif mode == "listen":
         with Server((args[0], PORT), Drain) as server:

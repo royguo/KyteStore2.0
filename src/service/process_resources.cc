@@ -117,6 +117,9 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
   }
   if (policy.cpus && policy.helper_cpus.size() + policy.rtc_workers > policy.cpus)
     return {Code::kInvalidArgument, "owner and helper CPUs exceed cpus"};
+  // Discover the persistent partition count before reserving or previewing CPUs.
+  status = InspectStorage(c);
+  if (!status.ok()) return status;
   cpu::Placement plan;
   status = cpu::Reservation::Preview(policy.cpu_lock_file, found.topology, CpuRequest(policy), plan);
   if (!status.ok()) return status;
@@ -128,8 +131,6 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
     (void)entry;
     ++found.open_fds;
   }
-  auto result = InspectStorage(c);
-  if (!result.ok()) return result;
   // A data socket can consume a descriptor below this watermark. Keep room for listeners,
   // maintenance and the configured storage handle cache even when clients keep sockets open.
   constexpr unsigned kCpuLockFds = 1;
