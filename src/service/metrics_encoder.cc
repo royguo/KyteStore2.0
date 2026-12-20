@@ -319,6 +319,12 @@ void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
     emit("kytestore_chunkserver_disk_free_bytes", "gauge", disk->free_units * disk->unit_bytes, {});
   }
   emit("kytestore_chunkserver_disk_stop_writing_percent", "gauge", s.rpc.resources.stop_writing_capacity_rate, {});
+  if (resources.image_allocated_bytes)
+    gauge("kytestore_chunkserver_disk_image_allocated_bytes", *resources.image_allocated_bytes);
+  if (resources.filesystem_available_bytes)
+    gauge("kytestore_chunkserver_disk_filesystem_available_bytes", *resources.filesystem_available_bytes);
+  if (resources.disk_admission_bytes)
+    gauge("kytestore_chunkserver_disk_admission_bytes", *resources.disk_admission_bytes);
   emit("kytestore_chunkserver_disk_write_watermark_rejections_total", "counter", s.rpc.resources.watermark_rejections,
        {});
   progress("repair", s.recovery.repair);

@@ -122,7 +122,7 @@ Result DiskLayout::Open(unsigned p, ChunkServerConfig& c, DiskMetadataDirectory&
   c.store.tail_cache_bytes /= c.partitions;
   auto part = std::string("part-") + std::to_string(p);
   const auto dir = std::filesystem::path(c.disk_meta_dir) / part;
-  if (p) s.address += "." + part;
+  s.address = Image(s.address, p);
   if (s.format) {
     if (p) {
       IoUtil::Fd file{open(s.address.c_str(), O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600)};

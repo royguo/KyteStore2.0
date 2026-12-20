@@ -71,6 +71,21 @@ static void Quota() {
   assert(!space.Reserve(70, 90));
   space.Reconcile(0, 0, 14);
   assert(space.Sample().free_units == 93);
+  // Filesystem pressure and legacy allocations can each reduce the
+  // admission budget, without falsifying the SPDK allocation counters.
+  space.ObserveBacking(100 * 4096, 40 * 4096, UINT64_MAX);
+  assert(space.Admission().free_units == 60 && space.Sample().free_units == 93);
+  assert(space.Reserve(54, 90) && !space.Reserve(1, 90));
+  space.Reconcile(54, 0, 54);
+  space.ObserveBacking(100 * 4096, 61 * 4096, 4095);
+  assert(!space.Reserve(1, 100));
+  space.Reconcile(0, 54);
+  space.ObserveBacking(100 * 4096, 110 * 4096, UINT64_MAX);
+  assert(!space.Reserve(1, 100));
+  space.BlockGrowth();
+  assert(!space.Reserve(1, 100));
+  space.ObserveBacking(100 * 4096, 7 * 4096, 200 * 4096);
+  assert(space.Reserve(93, 100));
 }
 static void SharedMetadata() {
   MetadataOptions limits;

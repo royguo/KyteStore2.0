@@ -977,6 +977,9 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
       return SpdkRuntime::Error("SPDK bdev init", rc);
     }
   }
+  // Only partitioned AIO images share a filesystem budget. A raw device's
+  // discard semantics do not guarantee zero reads after deallocation.
+  const bool sparse = options.partitions > 1 && options.device == SpdkChunkOptions::Device::Aio;
   std::string name = "KyteMalloc";
   if (options.device == SpdkChunkOptions::Device::Malloc) {
     malloc_bdev_opts malloc_opts{};
@@ -993,18 +996,19 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
     // runs only at mount, before serving any RPC. All BS and channel calls
     // below, including metadata operations, execute on this partition's RTC.
     struct Registration {
-      const char *name, *path;
-      ImageOpener* open;
-      int result = 0;
-      std::atomic<bool> finished{false};
+      const char *name, *path;            // Device name and locked regular-file path.
+      ImageOpener* open;                  // Optional experimental engine factory.
+      bool sparse;                        // Enable Linux AIO UNMAP via hole punching.
+      int result = 0;                     // SPDK registration status.
+      std::atomic<bool> finished{false};  // Publish result to the mounting RTC.
       static void Run(void* arg) {
         auto& r = *static_cast<Registration*>(arg);
         spdk_uuid uuid{};
         r.result = r.open ? r.open(r.name, r.path, kPageBytes)
-                          : create_aio_bdev(r.name, r.path, kPageBytes, false, false, &uuid);
+                          : create_aio_bdev(r.name, r.path, kPageBytes, false, r.sparse, &uuid);
         r.finished.store(true, std::memory_order_release);
       }
-    } reg{name.c_str(), locked_path.c_str(), open_image};
+    } reg{name.c_str(), locked_path.c_str(), open_image, sparse};
     if (spdk_get_thread() == Impl::app_thread)
       Registration::Run(&reg);
     else
@@ -1050,6 +1054,13 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
     Close();
     return SpdkRuntime::Error("open SPDK device", rc);
   }
+  // The SPDK blob bdev treats unsupported UNMAP as success. That would
+  // silently retain blocks and could expose old bytes on cluster reuse.
+  if (sparse &&
+      (open_image || !spdk_bdev_io_type_supported(spdk_bdev_desc_get_bdev(p.device_desc), SPDK_BDEV_IO_TYPE_UNMAP))) {
+    Close();
+    return {Code::kUnsupported, "partitioned AIO requires file hole punching"};
+  }
   p.device_channel = spdk_bdev_get_io_channel(p.device_desc);
   if (!p.device_channel) {
     Close();
@@ -1087,6 +1098,11 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
     Close();
     return SpdkRuntime::Error("spdk blob bdev", rc);
   }
+  // Linux PUNCH_HOLE on a regular file guarantees zero reads, including
+  // partially covered filesystem blocks. Old blobs persist WRITE_ZEROES
+  // as their clear method. Honor it with the same zero-preserving operation
+  // as new blobs so both return space before SPDK reuses the clusters.
+  if (sparse) bs_device->write_zeroes = bs_device->unmap;
   spdk_bs_opts bs_opts{};
   spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
   bs_opts.cluster_sz = RuntimeDefaults::kSpdkClusterBytes;
@@ -1321,7 +1337,9 @@ Result PhotonSpdkChunkFS::Create(ChunkObjectKey id, ChunkCreateProfile options, 
   opts.use_extent_table = false;
   // Recovery uses canonical zero pages as the unwritten suffix. NVMe UNMAP
   // alone does not guarantee those values on every controller.
-  opts.clear_method = BLOB_CLEAR_WITH_WRITE_ZEROES;
+  opts.clear_method = p.options.device == SpdkChunkOptions::Device::Aio && p.options.partitions > 1
+                          ? BLOB_CLEAR_WITH_UNMAP
+                          : BLOB_CLEAR_WITH_WRITE_ZEROES;
   locator.unique_id = header.unique_id;
   auto record = SpdkMappingFormat::Encode(id.id, header.unique_id);
   char* names[] = {const_cast<char*>(id.generation ? SpdkMappingFormat::kRepairAttr : SpdkMappingFormat::kRecordAttr)};

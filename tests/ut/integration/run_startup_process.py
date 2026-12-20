@@ -18,6 +18,7 @@ import time
 class StartupTest:
     def __init__(self, server, binary, build):
         self.server_binary, self.binary = server, binary
+        self.cs_bench = Path(build) / "cs_bench"
         self.root = Path(tempfile.mkdtemp(prefix="startup-process.", dir=build))
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("KYTE_")}
         self.env["KYTE_NODE_CONFIG_DIR"] = str(self.root / "node-config")
@@ -295,6 +296,50 @@ class StartupTest:
         subprocess.run([self.binary, "--case", "sdk", "verify", port], check=True, timeout=30, env=self.env)
         self.stop()
 
+    def partition_reclaim(self):
+        # Each burst lands on a different hash partition. A single partition
+        # could reuse the same leaked blocks and conceal the regression.
+        data = self.root / "sparse-data"
+        image = create_image(data, 128)
+        with image.open("r+b") as f:
+            os.posix_fallocate(f.fileno(), 0, image.stat().st_size)
+        owners = min(3, len(self.cores) - 1)
+        args = disk_args(data) + ["--partition-count=3", f"--rtc-workers={owners}",
+                                  "--memory-limit-mib=2048", "--metrics-interval-seconds=1"]
+        port = self.start([*args, "--format-spdk"], {})
+
+        def allocated():
+            return sum(f.stat().st_blocks * 512 for f in data.glob("device.img*"))
+
+        def measure():
+            raw = self.admin_request(path="/metrics")
+            return {key: float(v) for key, v in re.findall(
+                r"^kytestore_chunkserver_(disk_\w+_bytes|metadata_records)(?:\{[^}]*\})? (\S+)", raw, re.M)}
+
+        baseline = allocated()
+        assert baseline < 16 << 20, "format retained the preallocated primary image"
+        for key in (1100, 1201, 1300):  # Partitions 1, 2 and 0 respectively.
+            subprocess.run([self.cs_bench, "append", "--endpoint", f"127.0.0.1:{port}", "--first-id", str(key),
+                            "--operations", "12", "--workers", "1", "--bytes", str(4 << 20)],
+                           check=True, timeout=30, env=self.env)
+            deadline = time.monotonic() + 18
+            while f"physical_deleted chunk={key} " not in self.log.read_text():
+                assert self.server.poll() is None and time.monotonic() < deadline, self.log.read_text()
+                time.sleep(.05)
+            # A standalone primary has no Coordinator heartbeat to refresh its usage.
+            time.sleep(1.2)
+            m = measure()
+            assert not m["metadata_records"] and not m["disk_physical_used_bytes"], m
+            assert m["disk_free_bytes"] == m["disk_usable_bytes"], m
+            assert allocated() < baseline + (4 << 20), (key, allocated(), baseline)
+        self.stop()
+        self.start(args, {})
+        time.sleep(1.2)
+        m = measure()
+        assert m["disk_image_allocated_bytes"] < baseline + (4 << 20), m
+        assert m["disk_admission_bytes"] == m["disk_usable_bytes"] and m["disk_filesystem_available_bytes"] > 0, m
+        self.stop()
+
     def failed_listener_cleanup(self):
         directory = self.root / "listener-failure"
         create_image(directory)
@@ -314,6 +359,7 @@ class StartupTest:
             self.shared_node()
             self.rtc_capacity()
             self.backend()
+            self.partition_reclaim()
             self.failed_listener_cleanup()
         except BaseException:
             print(f"Startup evidence retained at {self.root}", file=sys.stderr)

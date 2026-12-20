@@ -63,23 +63,28 @@ struct IoResourceMetrics {
   QueueCoverage queue_coverage = QueueCoverage::None;  // Backend queue measurements present in this sample.
   MetadataStats metadata;                              // Local metadata capacity snapshot.
   std::optional<DiskAllocationSpace> disk_allocation;  // Backend allocation-unit snapshot.
-  unsigned stop_writing_capacity_rate = 0;             // Used-space percentage that closes growth admission.
-  uint64_t watermark_rejections = 0;                   // Rejections at the disk watermark.
-  HandleCacheMetrics handles;                          // Open handle-cache occupancy.
-  BlobCreateMetrics blob_creates;                      // Concurrent spdk blob creations.
-  kytestore::metrics::QueueSnapshot dma_wait;          // Queue waiting for DMA buffers.
-  kytestore::metrics::QueueSnapshot io_wait;           // Queue waiting for storage submission.
-  kytestore::metrics::QueueSnapshot io_pending;        // Requests awaiting backend completion.
-  kytestore::metrics::QueueSnapshot io_resume;         // Completed I/O awaiting coroutine resumption.
-  kytestore::metrics::QueueSnapshot tail_wait;         // Queue waiting for tail access.
-  uint64_t dma_live = 0;                               // DMA buffers currently live.
-  uint64_t dma_capacity = 0;                           // DMA pool capacity.
-  uint64_t dma_waits = 0;                              // DMA pool waits.
-  uint64_t request_dma_bytes = 0;                      // Bytes charged to live request DMA.
-  uint64_t request_dma_peak_bytes = 0;                 // Maximum live request DMA bytes.
-  uint64_t request_dma_capacity_bytes = 0;             // Request DMA budget in bytes.
-  uint64_t request_dma_resident_bytes = 0;             // Bytes resident in the request DMA pool.
-  uint64_t request_dma_rejected = 0;                   // Request DMA budget rejections.
+  std::optional<uint64_t>
+      image_allocated_bytes;  // Filesystem blocks occupied by all sparse images, including metadata.
+  std::optional<uint64_t>
+      filesystem_available_bytes;                // Unprivileged free space on the underlying mount at last sample.
+  std::optional<uint64_t> disk_admission_bytes;  // Effective disk budget before applying the write watermark.
+  unsigned stop_writing_capacity_rate = 0;       // Used-space percentage that closes growth admission.
+  uint64_t watermark_rejections = 0;             // Rejections at the disk watermark.
+  HandleCacheMetrics handles;                    // Open handle-cache occupancy.
+  BlobCreateMetrics blob_creates;                // Concurrent spdk blob creations.
+  kytestore::metrics::QueueSnapshot dma_wait;    // Queue waiting for DMA buffers.
+  kytestore::metrics::QueueSnapshot io_wait;     // Queue waiting for storage submission.
+  kytestore::metrics::QueueSnapshot io_pending;  // Requests awaiting backend completion.
+  kytestore::metrics::QueueSnapshot io_resume;   // Completed I/O awaiting coroutine resumption.
+  kytestore::metrics::QueueSnapshot tail_wait;   // Queue waiting for tail access.
+  uint64_t dma_live = 0;                         // DMA buffers currently live.
+  uint64_t dma_capacity = 0;                     // DMA pool capacity.
+  uint64_t dma_waits = 0;                        // DMA pool waits.
+  uint64_t request_dma_bytes = 0;                // Bytes charged to live request DMA.
+  uint64_t request_dma_peak_bytes = 0;           // Maximum live request DMA bytes.
+  uint64_t request_dma_capacity_bytes = 0;       // Request DMA budget in bytes.
+  uint64_t request_dma_resident_bytes = 0;       // Bytes resident in the request DMA pool.
+  uint64_t request_dma_rejected = 0;             // Request DMA budget rejections.
   // Gaps between polls while sampled data IO is pending; excludes idle sleep.
   uint64_t poll_gap_count = 0;   // Measured intervals between polls.
   uint64_t poll_gap_sum_us = 0;  // Sum of those intervals in microseconds.
