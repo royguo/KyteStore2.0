@@ -46,8 +46,9 @@ class BlobMetrics {
     out.Gauge("kytestore_sdk_blob_disk_stream_handlers", network.lanes);
     out.Gauge("kytestore_sdk_blob_disk_stream_stack_reserved_bytes",
               uint64_t{network.lanes} * KYTESTORE_DATA_CONNECTION_STACK_BYTES);
+    out.Gauge("kytestore_sdk_blob_disk_rtc_extra_sockets", network.worker_sockets);
     out.Gauge("kytestore_sdk_blob_disk_stream_socket_estimated_bytes",
-              uint64_t{network.lanes} * KYTESTORE_DATA_SOCKET_ALLOWANCE_BYTES);
+              (uint64_t{network.lanes} + network.worker_sockets) * KYTESTORE_DATA_SOCKET_ALLOWANCE_BYTES);
     out.Family("kytestore_sdk_blob_disk_stream_idle_closes");
     out.Sample(network.idle_closed);
     if (network.cache_enabled) {

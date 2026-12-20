@@ -195,7 +195,7 @@ static void Test(const std::string& directory) {
     if (mode) FrameCodec::Encode(header, 0, old_version ? 0x4b59544500000000ULL + mode : kMagic);
     FrameCodec::Encode(header, 1, mode % 2 ? 2 : 3);
     FrameCodec::Encode(header, 2, 3);
-    FrameCodec::Encode(header, 4, KYTESTORE_IO_HARD_LIMIT + 1);
+    FrameCodec::Encode(header, 4, KYTESTORE_CHUNK_IO_LIMIT + 1);
     FrameCodec::Encode(header, 5, 123);
     PhotonWireIO::Deadline deadline(100000);
     assert(PhotonWireIO::Send(socket.get(), header.data(), header.size(), deadline));
@@ -207,7 +207,7 @@ static void Test(const std::string& directory) {
     assert(FrameCodec::Decode(response, 4) < 256);
     std::string message(FrameCodec::Decode(response, 4), '\0');
     assert(PhotonWireIO::Receive(socket.get(), message.data(), message.size(), deadline));
-    if (expected_code == Code::kRequestTooLarge) assert(message.find("67108864") != std::string::npos);
+    if (expected_code == Code::kRequestTooLarge) assert(message.find("8 MiB") != std::string::npos);
     Check(store.Stat(3, state));
     assert(state.length == 0 && state.status == ChunkStatus::Writable);
   }

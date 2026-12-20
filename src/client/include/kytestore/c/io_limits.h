@@ -1,7 +1,9 @@
 #ifndef KYTESTORE_C_IO_LIMITS_H
 #define KYTESTORE_C_IO_LIMITS_H
 
-#define KYTESTORE_IO_SOFT_LIMIT (16u * 1024u * 1024u)
+// One physical CS data frame. The public SDK still accepts the original logical request size.
+#define KYTESTORE_CHUNK_IO_LIMIT (8u * 1024u * 1024u)
+#define KYTESTORE_IO_SOFT_LIMIT KYTESTORE_CHUNK_IO_LIMIT
 #define KYTESTORE_IO_HARD_LIMIT (64u * 1024u * 1024u)
 #define KYTESTORE_APPEND_BATCH_TARGET (4u * 1024u * 1024u)
 // Includes space for at least one 64 MiB request with conservative accounting.

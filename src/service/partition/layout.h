@@ -1,0 +1,27 @@
+#pragma once
+#include "chunkserver/metadata_budget.h"
+#include "service/chunkserver_config.h"
+#include "service/store_identity.h"
+
+namespace kyte::v2::local {
+// Persistent hash domain, independent of the number of mount-time RTCs.
+// All images are thin files on the same filesystem, sharing one disk budget.
+struct DiskLayout {
+  mutable MetadataBudget::Shared metadata;
+  static constexpr const char* kFile = "partitions.v1";
+  static unsigned Derive(uint64_t bytes, unsigned gib) {
+    const uint64_t target = uint64_t(gib) << 30;
+    return target ? std::clamp<uint64_t>((bytes / target) + (bytes % target >= target / 2), 1,
+                                         kytestore::wire::RtcRoute::kMaxPartitions)
+                  : 1;
+  }
+  static Result Inspect(ChunkServerConfig&);
+  Result Mount(const ChunkServerConfig&, DiskMetadataDirectory&);
+  Result Open(unsigned number, ChunkServerConfig&, DiskMetadataDirectory&) const;
+  static PhotonChunkServerOptions Rpc(const PhotonChunkServerOptions&, unsigned index);
+
+ private:
+  std::vector<std::string> ids;
+  std::string owner;
+};
+}  // namespace kyte::v2::local

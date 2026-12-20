@@ -7,6 +7,7 @@
 #include "chunkserver/chunk_types.h"
 #include "chunkserver/io_metrics.h"
 #include "common/memory_budget.h"
+#include "protocol/rtc_route.h"
 #include "service/chunkserver_options.h"
 #include "service/maintenance_types.h"
 
@@ -54,7 +55,14 @@ struct RpcConnectionStats {
   uint64_t fd_rejections = 0;      // Sockets refused to preserve descriptor headroom or by OS descriptor exhaustion.
   uint64_t rdma_accepted = 0;      // RDMA streams admitted since listener construction, including disconnected peers.
 };
+struct RpcRtcCounters {
+  uint64_t active = 0;    // Bound connections including idle peers.
+  uint64_t requests = 0;  // Validated SDK data request headers on this worker.
+  uint64_t bytes = 0;     // Successful data bytes, excluding framing.
+};
 struct RpcMetricsSnapshot {
+  unsigned rtc_count = 0;  // Active configuration, bounded to keep snapshots allocation-free.
+  std::array<RpcRtcCounters, kytestore::wire::RtcRoute::kMaxWorkers> rtc{};  // Published by the disk owner.
   static constexpr std::array<std::string_view, 17> kOperations = {
       "invalid",    "create",    "append",        "read",         "sync",   "delete",       "trim",
       "info",       "inventory", "mark_readonly", "open_replica", "repair", "replica_info", "schedule_install",

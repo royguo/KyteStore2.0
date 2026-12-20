@@ -138,13 +138,13 @@ class BlobReadPlanner {
   static Window Next(ReplicaType type, EcLayout ec, uint64_t start, size_t available, uint64_t parity_prefix,
                      uint64_t eligible_slots, const Policy& policy, size_t group_scans = 1) noexcept {
     if (!available) return {start, 0, 0, 0, 0, 0};
-    if (type == ReplicaType::Replica) return {start, std::min<size_t>(available, KYTESTORE_IO_HARD_LIMIT), 0, 0, 1, 1};
+    if (type == ReplicaType::Replica) return {start, std::min<size_t>(available, KYTESTORE_CHUNK_IO_LIMIT), 0, 0, 1, 1};
     const size_t stripe = ec.stripe_size_bytes, packet = stripe / ec.data_units;
     if (start < parity_prefix) available = std::min<uint64_t>(available, parity_prefix - start);
     // Other handles already supply independent I/O. Leave each lane available between natural packets so
     // a small request can pass a bulk scan. Re-evaluate after this completion in case the other scan finished.
     if (group_scans > 1) return {start, std::min(available, packet - start % packet), stripe, packet, 1, 1};
-    const size_t target = std::min<size_t>(policy.unit_bytes, KYTESTORE_IO_HARD_LIMIT);
+    const size_t target = std::min<size_t>(policy.unit_bytes, KYTESTORE_CHUNK_IO_LIMIT);
     const size_t stripes = std::clamp(target / packet, size_t{1}, kMaxSegments);
     const size_t length = std::min(available, stripes * stripe - start % stripe);
     const size_t columns = std::min<size_t>(ec.data_units, 1 + (start % packet + length - 1) / packet);

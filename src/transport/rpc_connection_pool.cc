@@ -21,7 +21,8 @@ bool RpcConnectionPool::RecordAcceptError(int error) {
   return false;
 }
 
-bool RpcConnectionPool::Accept(std::unique_ptr<Stream> stream, kytestore::TransportProtocol transport) try {
+bool RpcConnectionPool::Accept(std::unique_ptr<Stream> stream, kytestore::TransportProtocol transport,
+                               OnReady ready) try {
   if (stopping_) return false;
   const bool rdma = transport == kytestore::TransportProtocol::kRDMA;
   if (rdma && !HasRdmaBufferCapacity()) {
@@ -46,6 +47,7 @@ bool RpcConnectionPool::Accept(std::unique_ptr<Stream> stream, kytestore::Transp
   auto handler = active_.begin();
   handler->stream = std::move(stream);
   handler->transport = transport;
+  handler->on_ready = std::move(ready);
   if (rdma) ++rdma_connections_;
   if (reused) {
     ++stats_.reused;
@@ -77,7 +79,18 @@ bool RpcConnectionPool::Accept(std::unique_ptr<Stream> stream, kytestore::Transp
 
 void RpcConnectionPool::Run(Handlers::iterator handler) {
   for (;;) {
-    serve_({handler->stream.get(), handler->transport});
+    Connection connection(handler->stream.get(), handler->transport);
+    connection.custody = &handler->stream;
+    bool ready = !stopping_;
+    if (handler->on_ready) {
+      try {
+        ready = ready && handler->on_ready(connection);
+      } catch (...) {
+        ready = false;
+      }
+      handler->on_ready = {};
+    }
+    if (ready) serve_(connection);
     if (handler->transport == kytestore::TransportProtocol::kRDMA) --rdma_connections_;
     // Serve has released every request, trace and replica view. Only the handler and its stack are reusable.
     handler->stream.reset();
@@ -100,7 +113,8 @@ void RpcConnectionPool::WakeIdle() {
 
 void RpcConnectionPool::Close() {
   stopping_ = true;
-  for (auto& handler : active_) handler.stream->shutdown(ShutdownHow::ReadWrite);
+  for (auto& handler : active_)
+    if (handler.stream) handler.stream->shutdown(ShutdownHow::ReadWrite);
   WakeIdle();
 }
 

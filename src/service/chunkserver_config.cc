@@ -14,6 +14,7 @@
 #include "common/system_util.h"
 #include "kytestore/config/registry.h"
 #include "protocol/metadata_encoding.h"
+#include "protocol/rtc_route.h"
 
 namespace kyte::v2::local {
 enum class ChunkServerConfigLoader::Key {
@@ -70,6 +71,9 @@ enum class ChunkServerConfigLoader::Key {
   Cpus,
   Backpressure,
   Cpu,
+  RtcWorkers,
+  Partitions,
+  PartitionGiB,
   RtcSmt,
   CpuLockFile,
   Helpers,
@@ -187,6 +191,12 @@ std::span<const ChunkServerConfigLoader::Option> ChunkServerConfigLoader::Option
       {Key::Backpressure, "backpressure", "admission", "Adaptive foreground admission: off, observe or auto", "string",
        ""},
       {Key::Cpu, "cpu", "placement", "Exclusive logical CPU of the disk owner or auto", "string", ""},
+      {Key::Partitions, "partition-count", "storage",
+       "Logical partition count, zero adopts the persistent layout or derives it at format", "integer", "partitions"},
+      {Key::PartitionGiB, "partition-target-gib", "storage",
+       "Format-only target bytes per logical hash partition, not a space limit", "integer", "GiB"},
+      {Key::RtcWorkers, "rtc-workers", "placement", "TCP RTC workers per disk including the disk owner", "integer",
+       "workers"},
       {Key::RtcSmt, "rtc-smt", "placement", "Permit RTCs to use free SMT siblings after whole cores are exhausted",
        "bool", "", true},
       {Key::CpuLockFile, "cpu-lock-file", "placement", "Absolute path of the shared host CPU reservation file",
@@ -468,6 +478,19 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
     case Key::AdminConnections:
       c.admin.max_connections = n;
       break;
+    case Key::Partitions:
+      if (n > kytestore::wire::RtcRoute::kMaxPartitions)
+        return {Code::kInvalidArgument, "partition-count out of range"};
+      c.partitions = n;
+      break;
+    case Key::PartitionGiB:
+      if (!n || n > 65536) return {Code::kInvalidArgument, "partition-target-gib out of range"};
+      c.partition_gib = n;
+      break;
+    case Key::RtcWorkers:
+      if (!n || n > kytestore::wire::RtcRoute::kMaxWorkers) return {Code::kInvalidArgument, "rtc-workers out of range"};
+      c.placement.rtc_workers = n;
+      break;
     case Key::Cpus:
       if (n > 1024) return {Code::kInvalidArgument, "cpus exceeds 1024"};
       c.placement.cpus = n;
@@ -641,8 +664,8 @@ void ChunkServerConfigLoader::Register(kytestore::config::Registry& registry, Ch
         const uint64_t cpus = c.placement.cpus;
         if (!cpus) return {};
         const uint64_t mib = c.memory.limit_bytes >> 20;
-        // A disk still has a single RTC owner. Additional helper cores do
-        // not warrant unconstrained queue growth.
+        // These are disk-wide budgets. Partition routing divides connection
+        // and queue limits between RTCs when mounting the disk.
         if (k == Key::Connections) return std::to_string(std::clamp<uint64_t>(mib * 2, 256, 200000));
         if (k == Key::MetadataMemory || k == Key::TailCache)
           return std::to_string(std::clamp<uint64_t>(mib / 16, 16, 1024));
@@ -729,7 +752,7 @@ Result SpdkOptionsValidator::Validate(const SpdkChunkOptions& o, bool require_id
        (o.address.empty() || (require_identity && o.disk_id.size() != 32))))
     return {Code::kInvalidArgument, "invalid SPDK device/chunk/memory/NUMA options"};
   // Append may cross the default chunk capacity and explicit Create may choose a larger one.
-  constexpr auto max_request_pages = ChunkBuffer::Pages(kPayloadBytes - 1, KYTESTORE_IO_HARD_LIMIT);
+  constexpr auto max_request_pages = ChunkBuffer::Pages(kPayloadBytes - 1, KYTESTORE_CHUNK_IO_LIMIT);
   const auto request_bytes = ChunkBuffer::Blocks(max_request_pages, o.batch_pages) * o.batch_pages * kPageBytes;
   if (request_bytes > (uint64_t(o.request_dma_mib) << 20)) {
     constexpr uint64_t mib = 1ULL << 20;
@@ -745,7 +768,8 @@ Result SpdkOptionsValidator::Validate(const SpdkChunkOptions& o, bool require_id
   return {};
 }
 uint64_t SpdkOptionsValidator::ReservationBytes(const SpdkChunkOptions& o) {
-  return (uint64_t(o.memory_mib + o.request_dma_mib) << 20) + uint64_t(o.batch_pages) * o.max_inflight_io * kPageBytes +
+  return (uint64_t(o.memory_mib + o.request_dma_mib * o.workers) << 20) +
+         uint64_t(o.batch_pages) * o.max_inflight_io * o.workers * kPageBytes +
          (o.device == SpdkChunkOptions::Device::Malloc ? o.device_bytes : 0);
 }
 uint64_t SpdkOptionsValidator::LogicalCapacity(const SpdkChunkOptions& o) {
@@ -900,6 +924,18 @@ Result ChunkServerConfigLoader::Validate(ChunkServerConfig& c) {
   if (c.placement.owner_cpu < -1 || c.placement.owner_cpu >= 1024 || c.placement.numa_node < -1 ||
       c.placement.numa_node >= 1024)
     return {Code::kInvalidArgument, "invalid CPU/NUMA index"};
+  if (c.partitions && c.origins.contains("partition-target-gib") &&
+      c.origins.at("partition-target-gib") != ConfigOrigin::Default)
+    return {Code::kInvalidArgument, "partition-count and partition-target-gib are mutually exclusive"};
+  if (c.partitions && c.placement.rtc_workers > c.partitions)
+    return {Code::kInvalidArgument, "rtc-workers exceeds partition-count"};
+  if (!c.placement.rtc_workers || c.placement.rtc_workers > kytestore::wire::RtcRoute::kMaxWorkers ||
+      (c.placement.rtc_workers > 1 && c.rpc.listen_mode != Mode::Tcp))
+    return {Code::kInvalidArgument, "multiple RTC workers require TCP-only listeners"};
+  if (c.rpc.connections.max_connections < c.placement.rtc_workers)
+    return {Code::kInvalidArgument, "max-connections must cover at least one lane across all RTC workers"};
+  if (c.placement.cpus && c.placement.cpus <= c.placement.rtc_workers)
+    return {Code::kInvalidArgument, "cpus must cover rtc-workers and a separate helper"};
   auto storage = ResolveStorage(c);
   if (!storage.ok()) return storage;
   if (!c.rpc.connections.Valid() || !c.admin.max_connections ||
@@ -918,7 +954,8 @@ Result ChunkServerConfigLoader::Validate(ChunkServerConfig& c) {
   plan.external_bytes += SpdkOptionsValidator::ReservationBytes(c.spdk);
   if (c.rpc.listen_mode != Mode::Tcp) plan.external_bytes += c.rpc.connections.rdma_buffer_budget_bytes;
   const uint64_t fibers = 3 + c.admin.max_connections + (c.rpc.listen_mode == Mode::Both);
-  plan.control_stack_bytes = RuntimeDefaults::kSchedulerStackBytes + RuntimeDefaults::kRetentionStackBytes +
+  plan.control_stack_bytes = (c.placement.rtc_workers - 1) * RuntimeDefaults::kFiberStackBytes +
+                             RuntimeDefaults::kSchedulerStackBytes + RuntimeDefaults::kRetentionStackBytes +
                              RuntimeDefaults::kNativePhotonStacks * RuntimeDefaults::kFiberStackBytes +
                              fibers * c.fiber_stack_bytes +
                              c.Maintenance().Enabled() * RuntimeDefaults::MaintenanceFiberStack(c.fiber_stack_bytes);
@@ -1076,6 +1113,12 @@ std::string ChunkServerConfigLoader::Value(const ChunkServerConfig& c, Key k) {
       return c.placement.owner_cpu < 0 ? "auto" : number(c.placement.owner_cpu);
     case Key::Numa:
       return c.placement.numa_node < 0 ? "auto" : number(c.placement.numa_node);
+    case Key::Partitions:
+      return number(c.partitions);
+    case Key::PartitionGiB:
+      return number(c.partition_gib);
+    case Key::RtcWorkers:
+      return number(c.placement.rtc_workers);
     case Key::RtcSmt:
       return c.placement.rtc_smt ? "true" : "false";
     case Key::CpuLockFile:
@@ -1183,6 +1226,14 @@ std::vector<dashboard::Setting> ChunkServerConfigLoader::Settings(const ChunkSer
       r.reason = "storage plan";
     }
     r.value = std::move(current);
+  }
+  if (!c.rpc.rtc_cpus.empty()) {
+    std::string ids;
+    for (unsigned id : c.rpc.rtc_cpus) {
+      if (!ids.empty()) ids += ",";
+      ids += std::to_string(id);
+    }
+    rows.push_back({"rtc-cpus", std::move(ids), "derived"});
   }
   rows.push_back({"backend", std::string(BackendName(c)), "derived"});
   if (c.origins.contains("device-mib"))

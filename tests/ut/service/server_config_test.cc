@@ -28,6 +28,24 @@ class ConfigTest {
       assert(c.placement.rtc_smt && c.placement.cpu_lock_file == "/tmp/local.cpu" && c.placement.helper_cpus.empty());
       assert(!ChunkServerConfigLoader::AssignOnline(c, "rtc-smt", "false", true, true).ok());
       assert(!Parse({"0", "--rtc-smt=2"}, c).ok());
+      assert(Parse({"0"}, c).ok() && c.placement.rtc_workers == 1);
+      const auto control = c.memory_plan.control_stack_bytes;
+      assert(Parse({"0", "--rtc-workers=3"}, c, {{"KYTE_RTC_WORKERS", "2"}}).ok());
+      assert(c.placement.rtc_workers == 3 && c.origins.at("rtc-workers") == ConfigOrigin::CommandLine);
+      assert(c.memory_plan.control_stack_bytes == control + 2 * RuntimeDefaults::kFiberStackBytes);
+      assert(!ChunkServerConfigLoader::AssignOnline(c, "rtc-workers", "1", true, true).ok());
+      assert(Parse({"0", "--memory-limit-mib=4096"}, c, {{"KYTE_RTC_WORKERS", "64"}}).ok());
+      assert(c.placement.rtc_workers == 64);
+      for (auto value : {"0", "-1", "65", "18446744073709551616", "1.5"})
+        assert(!Parse({"0"}, c, {{"KYTE_RTC_WORKERS", value}}).ok());
+      assert(!Parse({"0", "--rtc-workers=2", "--listen-transports=rdma"}, c).ok());
+      assert(!Parse({"0", "--rtc-workers=2", "--listen-transports=tcp,rdma", "--rdma-port=19001"}, c).ok());
+      assert(!Parse({"0", "--rtc-workers=3", "--partition-count=2"}, c).ok());
+      assert(!Parse({"0", "--partition-target-gib=255", "--partition-count=3"}, c).ok());
+      assert(Parse({"0", "--rtc-workers=3", "--partition-target-gib=255"}, c).ok());
+      assert(!Parse({"0", "--rtc-workers=3", "--max-connections=2"}, c).ok());
+      assert(!Parse({"0", "--rtc-workers=3", "--cpus=3"}, c).ok());
+      assert(Parse({"0", "--rtc-workers=3", "--cpus=4"}, c).ok());
       assert(!Parse({"0", "--cpu-lock-file=relative"}, c).ok());
       assert(!Parse({"0", "--cpu-lock-file="}, c).ok());
     }
@@ -309,10 +327,10 @@ class ConfigTest {
     assert(Parse({"0", "--request-dma-mib=96"}, c, {{"KYTE_REQUEST_DMA_MIB", "64"}}).ok());
     assert(c.spdk.request_dma_mib == 96 &&
            ChunkServerConfigLoader::Describe(c).find("request-dma-mib=96 source=command-line") != std::string::npos);
-    const auto too_small = Parse({"0"}, c, {{"KYTE_REQUEST_DMA_MIB", "64"}});
-    assert(too_small.code == Code::kInvalidArgument && too_small.message.find("minimum=65 MiB") != std::string::npos);
-    assert(Parse({"0"}, c, {{"KYTE_REQUEST_DMA_MIB", "65"}}).ok());
-    assert(c.spdk.request_dma_mib == 65);
+    const auto too_small = Parse({"0"}, c, {{"KYTE_REQUEST_DMA_MIB", "8"}});
+    assert(too_small.code == Code::kInvalidArgument && too_small.message.find("minimum=9 MiB") != std::string::npos);
+    assert(Parse({"0"}, c, {{"KYTE_REQUEST_DMA_MIB", "9"}}).ok());
+    assert(c.spdk.request_dma_mib == 9);
     assert(!c.spdk.aio_interrupts);
     static_assert(kytestore::client::ChunkCreateProfile::kDefaultCapacityBytes == 64ULL << 20);
     assert(SpdkOptionsValidator::LogicalCapacity(c.spdk) ==
@@ -339,7 +357,7 @@ class ConfigTest {
     assert(!Parse({"0", "--request-dma-mib=257"}, c).ok());
     assert(!Parse({"0", "--request-dma-mib=4294967296"}, c).ok());
     assert(!Parse({"0", "--request-dma-mib=8"}, c).ok());
-    assert(!Parse({"0", "--spdk-chunk-mib=96", "--request-dma-mib=64"}, c).ok());
+    assert(!Parse({"0", "--spdk-chunk-mib=96", "--request-dma-mib=8"}, c).ok());
     assert(Parse({"0", "--spdk-chunk-mib=96", "--request-dma-mib=65"}, c).ok());
     assert(Parse({"1234",
                   "--disk-meta-dir=/metadata",

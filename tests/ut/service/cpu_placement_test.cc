@@ -97,6 +97,36 @@ static void Policy() {
   assert(Placement::Plan(t, {}, used, p).ok() && p.owner == 1 && p.node == 0);
 }
 
+static void Groups(const fs::path& root) {
+  const auto t = Host();
+  const std::string file = root / "multi.lock";
+  Placement p;
+  assert(Placement::Plan(t, {.count = 0}, {}, p).code == Code::kInvalidArgument);
+  assert(Placement::Plan(t, {.count = 5}, {}, p).ok());
+  assert(p.workers == std::vector<unsigned>({3, 4, 0, 1, 2}) && !p.sibling_busy);
+  const auto last = p.workers;
+  assert(Placement::Plan(t, {.count = 6}, {}, p).code == Code::kBusy);
+  assert(p.workers == last);
+  assert(Placement::Plan(t, {.smt = true, .count = 10}, {}, p).ok());
+  assert(p.workers == std::vector<unsigned>({3, 4, 0, 1, 2, 11, 12, 8, 9, 10}) && p.sibling_busy);
+  assert(Placement::Plan(t, {.owner = 9, .count = 3}, {}, p).ok());
+  assert(p.workers == std::vector<unsigned>({9, 0, 3}) && p.helpers.front() == 2);
+
+  Reservation first, second;
+  assert(first.Acquire(file, t, {.count = 2}, p).ok());
+  assert(p.workers == std::vector<unsigned>({3, 4}));
+  auto narrow = t;
+  for (auto& core : narrow.cores) core.allowed.erase(core.allowed.begin());
+  assert(second.Acquire(file, narrow, {.owner = 12, .smt = true}, p).code == Code::kBusy);
+  // A failed four-worker reservation must leave all remaining cores available.
+  assert(second.Acquire(file, t, {.count = 4}, p).code == Code::kBusy);
+  assert(p.workers == std::vector<unsigned>({3, 4}));
+  const unsigned shared[] = {5};
+  assert(second.Acquire(file, t, {.helpers = shared, .count = 3}, p).ok());
+  assert(p.workers == std::vector<unsigned>({0, 1, 2}));
+  assert(Reservation::Preview(file, t, {}, p).code == Code::kBusy);
+}
+
 static void Locks(const fs::path& root) {
   const std::string file = root / "host.lock";
   const auto t = Host();
@@ -137,7 +167,7 @@ static void Locks(const fs::path& root) {
 
 // Independent open descriptions race under a common start barrier. A killed process
 // frees its owner while the other disks continue to share their helper reservations.
-static void Race(const fs::path& root) {
+static void Race(const fs::path& root, unsigned width) {
   const std::string file = root / "race.lock";
   const auto t = Host();
   int start[2], replies[2];
@@ -157,7 +187,8 @@ static void Race(const fs::path& root) {
       if (read(start[0], &go, 1) != 1) _exit(2);
       Reservation hold;
       Placement p;
-      const auto result = hold.Acquire(file, t, {}, p);
+      const auto result = hold.Acquire(file, t, {.count = width}, p);
+      if (result.ok() && p.workers.size() != width) _exit(5);
       if (!result.ok() && result.code != Code::kBusy) _exit(3);
       Reply response{getpid(), p.owner};
       if (write(replies[1], &response, sizeof(response)) != sizeof(response)) _exit(4);
@@ -182,13 +213,15 @@ static void Race(const fs::path& root) {
   }
   close(replies[0]);
   std::ranges::sort(got);
-  assert(got == std::vector<int>({-1, 0, 1, 3, 4}) && victim > 0);
+  const auto expected = width == 1 ? std::vector<int>{-1, 0, 1, 3, 4} : std::vector<int>{-1, -1, -1, 0, 3};
+  assert(got == expected && victim > 0);
   assert(!kill(victim, SIGKILL));
   int status;
   assert(waitpid(victim, &status, 0) == victim && WIFSIGNALED(status));
   Reservation replacement;
   Placement p;
-  assert(replacement.Acquire(file, t, {}, p).ok() && p.owner == 3 && p.helpers.front() == 5);
+  assert(replacement.Acquire(file, t, {.count = width}, p).ok() && p.owner == 3 && p.helpers.front() == 5);
+  if (width == 2) assert(p.workers == std::vector<unsigned>({3, 4}));
   for (auto pid : pids) {
     if (pid == victim) continue;
     kill(pid, SIGTERM);
@@ -201,7 +234,9 @@ int Entry(int argc, char** argv) {
   Discovery(argv[1]);
   Policy();
   Locks(argv[1]);
-  Race(argv[1]);
+  Groups(argv[1]);
+  Race(argv[1], 1);
+  Race(argv[1], 2);
   std::cout << "PASS CS CPU topology, NUMA fallback, SMT isolation, parallel startup and crash release\n";
   return 0;
 }

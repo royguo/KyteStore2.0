@@ -20,6 +20,7 @@
 #include "common/text.h"
 #include "protocol/admin_http.h"
 #include "service/metrics.h"
+#include "service/partition/layout.h"
 namespace kyte::v2::local {
 class AdminTransport {
  public:
@@ -120,6 +121,9 @@ struct ChunkServerAdminEndpoint::Impl {
     if (!result.ok()) return "ERR " + result.message + "\n";
     if (candidate.rpc.admission.max_inflight_bytes > config.rpc.admission_byte_ceiling)
       return "ERR online admission exceeds startup resource ceiling\n";
+    if (candidate.rpc.admission.max_inflight < candidate.placement.rtc_workers ||
+        candidate.rpc.admission.max_inflight_bytes < candidate.placement.rtc_workers)
+      return "ERR insufficient budget for all RTC workers\n";
     const bool period_changed = metrics && candidate.metrics.interval_seconds != config.metrics.interval_seconds;
     if (period_changed) {
       result = metrics->SetIntervalSeconds(candidate.metrics.interval_seconds);
@@ -134,7 +138,7 @@ struct ChunkServerAdminEndpoint::Impl {
     }
     if (candidate.rpc.admission != config.rpc.admission) {
       // All ranges and startup ceilings were validated on this owner before rearming any timers.
-      result = service.UpdateAdmissionConfig(candidate.rpc.admission);
+      result = service.UpdateAdmissionConfig(DiskLayout::Rpc(candidate.rpc, 0).admission);
       if (!result.ok()) {
         if (update_host) update_host(candidate, config);
         if (period_changed) metrics->SetIntervalSeconds(config.metrics.interval_seconds);

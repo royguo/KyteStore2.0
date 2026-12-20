@@ -1,4 +1,7 @@
 #pragma once
+#include <photon/net/socket.h>
+
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -7,6 +10,7 @@
 #include "chunkserver/local_chunk.h"
 #include "chunkserver/rtc_events.h"
 #include "client/chunkserver_client.h"
+#include "protocol/chunk_rpc.h"
 #include "service/admission.h"
 #include "service/chunkserver_options.h"
 #include "service/metrics_types.h"
@@ -16,6 +20,26 @@ class PhotonChunkServer {
  public:
   explicit PhotonChunkServer(LocalChunkStore& store, PhotonChunkServerOptions options = {});
   ~PhotonChunkServer();
+  struct PendingBind {
+    std::unique_ptr<photon::net::ISocketStream> socket;
+    kytestore::wire::Header request;
+  };
+  struct Routing {
+    kytestore::wire::RtcRoute route;
+    struct Partition {
+      LocalChunkStore* store = nullptr;
+      class ChunkRepairer* repairer = nullptr;
+    };
+    std::vector<Partition> local;  // No foreign pointers for unowned partitions.
+    std::function<void(unsigned, PendingBind)> bind;
+    std::function<Result(const kytestore::protocol::InventoryCursor&, uint32_t,
+                         kytestore::protocol::ChunkInventoryPage&)>
+        inventory;
+    std::function<void(RpcMetricsSnapshot&)> aggregate;
+    std::function<void(kyte::AdmissionSnapshot*, RpcAdmissionStats*)> account;
+  };
+  Result Configure(Routing);
+  void AcceptBound(PendingBind);
   void SetRepairer(class ChunkRepairer* repairer);
   void SetMembership(class ChunkServerMembership* membership);
   Result Start(uint16_t port = 0);

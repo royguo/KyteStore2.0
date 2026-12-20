@@ -2,6 +2,14 @@
 
 Format version 8 uses 4,096-byte pages and little-endian fields. Each spdk blob reserves physical page 0 for the lifetime of a Chunk. Its header contains the `KYTECHNK` magic, layout version, preallocation flag, logical Chunk ID, local 64-bit `unique_id`, creation time in microseconds, capacity, replica type, EC shard index and an optional 64-bit creation tag at bytes 52–59. The tag is an opaque value supplied at Create. The disk still generates the local instance UID. The replica type and shard index are opaque diagnostic hints. Placement and repair policy come from MS. The final four bytes contain a CRC32C over the preceding 4,092 bytes. [Chunk header codec](../../src/protocol/chunk_header.h)
 
+## Logical disk partitions
+
+The [disk layout](../../src/service/partition/layout.cc) stores a checksummed `partitions.v1` table under the locked metadata directory. It binds the disk identity, image length, hash version and partition identities. A legacy single-store disk keeps its original layout. A partitioned disk uses `device.img` for partition zero and sparse `device.img.part-N` files for the rest. Each image has its own SPDK Blobstore and matching `part-N` metadata directory. All partitions share the same physical filesystem and disk write watermark. A missing, swapped or damaged member prevents registration.
+
+The [TCP bind](../../src/protocol/rtc_route.h) returns the persistent partition count and current worker count. For a Chunk ID, the SDK computes `partition = hash64(id) % partition_count` and `worker = partition % rtc_workers`. The first listener transfers each additional connection to its owner once. Create, read, append, seal, repair and delete stay on that RTC. Batch Seal splits by worker and restores the original acknowledgement positions. Inventory interleaves local directory slots with a fresh cursor incarnation after every restart.
+
+Each [RTC](../../src/service/partition/runtime.cc) owns a Photon event loop, SPDK thread, poller and bounded DMA pools. Each assigned partition owns its I/O channel, Chunk directory, journal and checkpoint history. Lifecycle records use direct, data-synchronous AIO. Recovery completes on all workers before registration. A restart can change RTC assignments without moving any data or rewriting the table.
+
 ## Data pages
 
 Logical data page 0 starts at physical page 1. Each data page holds up to 4,082 user bytes.
@@ -109,7 +117,7 @@ deletion then reclaims its SPDK blob. [Lifecycle implementation](../../src/chunk
 
 Foreground Create and nonempty Append stop at `--stop-writing-capacity-rate=90` by default. The option takes an integer percentage from 1 through 100. Use `KYTE_STOP_WRITING_CAPACITY_RATE` at startup or set `stop_writing_capacity_rate` through the loopback admin `/config` endpoint at runtime. A runtime change applies to new admissions and lasts until restart.
 
-The denominator is the mounted spdk blobstore's usable data clusters. The numerator includes allocated clusters for live, staged and pending-deletion objects. A thin Create needs a header cluster; a thick Create reserves the rounded physical extent including the footer. Before the first storage operation, the server checks the entire request's projected growth and reserves it against concurrent foreground requests. A request may land exactly on the watermark. At or above it, a nonempty Append into an already allocated cluster also returns `NoSpace`. Contention for outstanding reservations can return `Busy`. Reads, empty Appends, Seal, Trim, Delete, reclamation and authorized repair remain available within actual device capacity. Physical reclamation or raising the configured rate reopens write admission. The experimental directory engine uses the data filesystem's occupied and available blocks, excluding free blocks reserved by the filesystem. [Admission](../../src/chunkserver/local_chunk.cc)
+For a single SPDK Blobstore, the denominator is its usable data clusters. For a partitioned disk, the denominator counts the image capacity once and deducts the metadata overhead of every Blobstore. All partitions draw from that shared budget. The numerator includes allocated clusters for live, staged and pending-deletion objects. A thin Create needs a header cluster; a thick Create reserves the rounded physical extent including the footer. Before the first storage operation, the server checks the entire request's projected growth and reserves it against concurrent foreground requests. A request may land exactly on the watermark. At or above it, a nonempty Append into an already allocated cluster also returns `NoSpace`. Contention for outstanding reservations can return `Busy`. Reads, empty Appends, Seal, Trim, Delete, reclamation and authorized repair remain available within actual device capacity. Physical reclamation or raising the configured rate reopens write admission. The experimental directory engine uses the data filesystem's occupied and available blocks, excluding free blocks reserved by the filesystem. [Admission](../../src/chunkserver/local_chunk.cc)
 
 Per-disk metrics include `kytestore_chunkserver_disk_usable_bytes`, `kytestore_chunkserver_disk_free_bytes`, `kytestore_chunkserver_disk_stop_writing_percent` and `kytestore_chunkserver_disk_write_watermark_rejections_total`. The periodic `disk_space` log includes the same measurements. [Metrics encoder](../../src/service/metrics_encoder.cc)
 
@@ -130,7 +138,10 @@ logically deleted slots. A page with no live entries can still have a successor.
 incarnation returns `Conflict` so MS restarts at slot zero. Creates outside the captured ceiling or in
 already visited slots are visible to later walks.
 
-CS reads the owner thread's in-memory directory. Each live entry carries the Chunk ID, local UID,
+On a partitioned disk, the cursor interleaves slots from the individual directories. Slot `i` in
+partition `p` has position `i * partition_count + p`. Each RTC reads its own in-memory directories.
+The inventory RPC gathers these results on RTC 0. Regular Chunk I/O needs no such coordination.
+Each live entry carries the Chunk ID, local UID,
 opaque Create tag and physical creation profile. Installed repair replacements carry zero inventory
 tag. The reply has a 24-byte cursor and 32 bytes per entry, up to 4,120 bytes before RPC framing.
 The existing frame CRC covers the response. CS reads no payload pages for this operation. Conditional

@@ -151,7 +151,7 @@ int Entry(int, char**) {
   const auto hard = BlobReadPlanner::Next(ReplicaType::EcAw, wide, 0, 256U << 20, UINT64_MAX, 3, {SIZE_MAX, 4});
   size_t bytes = 0;
   hard.Segments(0, [&](size_t, size_t n) { bytes += n; });
-  assert(bytes == KYTESTORE_IO_HARD_LIMIT);
+  assert(bytes == KYTESTORE_CHUNK_IO_LIMIT);
   const auto high_slot =
       BlobReadPlanner::Next(ReplicaType::EcAw, {63, 1, 63}, 62, 3, UINT64_MAX, (UINT64_C(1) << 62) | 1, {});
   assert(high_slot.columns == 3 && high_slot.workers == 2);

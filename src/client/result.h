@@ -92,7 +92,7 @@ inline Result ValidateRange(uint64_t offset, uint64_t length) {
 }
 inline Result ValidatePayload(uint64_t length) {
   if (length > KYTESTORE_IO_HARD_LIMIT)
-    return {Code::kRequestTooLarge, "IO length exceeds hard limit 64 MiB (67108864 bytes); soft limit is 16 MiB"};
+    return {Code::kRequestTooLarge, "IO length exceeds hard limit 64 MiB (67108864 bytes)"};
   return {};
 }
 // Call only after ValidatePayload. The 64 MiB hard bound makes this arithmetic safe.

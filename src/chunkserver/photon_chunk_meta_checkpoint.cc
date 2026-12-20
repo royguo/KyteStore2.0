@@ -66,8 +66,10 @@ struct PhotonChunkMetaCheckpoint::Impl {
   uint64_t lifecycle_chunk_journal_sn = 0;                    // Last lifecycle sequence included in this snapshot.
   bool retain_two = true;                                     // Keep the previous checkpoint as fallback.
   std::thread worker;                                         // Worker performing checkpoint file I/O.
-  Impl(std::string dir, std::string id) : directory(std::move(dir)), disk_id(std::move(id)), worker(&Impl::Run, this) {}
-  ~Impl() {
+  Impl(std::string dir, std::string id) : directory(std::move(dir)), disk_id(std::move(id)) {}
+  ~Impl() { StopWorker(); }
+  void StopWorker() {
+    if (!worker.joinable()) return;
     // Destruction is owner-only after all callers return. Poll cooperatively,
     // then join an already-exited OS thread, never join a live worker on owner.
     mailbox.store(2, std::memory_order_release);
@@ -341,6 +343,18 @@ struct PhotonChunkMetaCheckpoint::Impl {
     exited.store(true, std::memory_order_release);
   }
   Result Submit(Command next) {
+    // Journal rotation needs a continuously bound checkpoint object. Only
+    // allocate a helper during a dump, not for every idle partition.
+    if (!worker.joinable()) {
+      if (next == Command::Abort) return {};
+      mailbox.store(0, std::memory_order_relaxed);
+      exited.store(false, std::memory_order_relaxed);
+      try {
+        worker = std::thread(&Impl::Run, this);
+      } catch (...) {
+        return {Code::kOutOfMemory, "checkpoint worker unavailable"};
+      }
+    }
     command = next;
     mailbox.store(1, std::memory_order_release);
     mailbox.notify_one();
@@ -358,6 +372,7 @@ struct PhotonChunkMetaCheckpoint::Impl {
       }
       WaitForWorker();
     }
+    if (next == Command::Abort) StopWorker();
     return std::move(result);
   }
 };

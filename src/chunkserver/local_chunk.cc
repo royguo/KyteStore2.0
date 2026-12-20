@@ -141,9 +141,28 @@ LocalChunkStore::LocalChunkStore(ChunkFS& fs, std::size_t tail_cache_bytes, std:
 
 // On the owner, reserve prospective allocations before the first yielding operation.
 // A partially allocated request may be counted twice until it completes; a peer can retry Busy.
+Result LocalChunkStore::AttachDisk(DiskSpace& disk, uint64_t image_bytes) {
+  DiskAllocationSpace local;
+  auto status = fs_.GetDiskAllocation(local);
+  if (!status.ok()) return status;
+  if (shared_disk_ || !disk.Add(local, image_bytes))
+    return {Code::kInvalidArgument, "inconsistent partition allocation units"};
+  shared_disk_ = &disk;
+  RefreshDisk();
+  return {};
+}
+void LocalChunkStore::RefreshDisk(uint64_t release) {
+  if (!shared_disk_) return;
+  DiskAllocationSpace s;
+  if (!fs_.GetDiskAllocation(s).ok()) return;
+  const uint64_t used = s.total_units - s.free_units;
+  shared_disk_->Reconcile(used, charged_units_, release);
+  charged_units_ = used;
+}
 bool LocalChunkStore::AcceptsNewGroups() const {
   DiskAllocationSpace space;
   if (IsFenced() || !fs_.GetDiskAllocation(space).ok()) return false;
+  if (shared_disk_) space = shared_disk_->Sample();
   return !space.unit_bytes ||
          space.AllowsGrowth(stop_writing_capacity_rate_, space.UnitsFor(kPageBytes), reserved_write_units_);
 }
@@ -151,7 +170,12 @@ bool LocalChunkStore::AcceptsNewGroups() const {
 struct LocalChunkStore::WriteReservation {
   LocalChunkStore& store;  // Store that owns the write admission.
   uint64_t units = 0;      // Physical allocation units held until completion.
-  ~WriteReservation() { store.reserved_write_units_ -= units; }
+  ~WriteReservation() {
+    if (store.shared_disk_)
+      store.RefreshDisk(units);
+    else
+      store.reserved_write_units_ -= units;
+  }
 
   Result Admit(uint64_t allocated_extent, uint64_t requested_extent) {
     DiskAllocationSpace space;
@@ -161,6 +185,7 @@ struct LocalChunkStore::WriteReservation {
       return result;
     }
     if (!space.unit_bytes) return {};
+    if (store.shared_disk_) space = store.shared_disk_->Sample();
     const uint64_t used = space.total_units - space.free_units;
     const uint64_t growth =
         requested_extent == allocated_extent ? 0 : space.UnitsFor(requested_extent) - space.UnitsFor(allocated_extent);
@@ -169,11 +194,13 @@ struct LocalChunkStore::WriteReservation {
                                     "%: used_bytes=" + std::to_string(used * space.unit_bytes) +
                                     ", usable_bytes=" + std::to_string(space.total_units * space.unit_bytes) +
                                     ", growth_bytes=" + std::to_string(growth * space.unit_bytes)};
-    } else if (!space.AllowsGrowth(store.stop_writing_capacity_rate_, growth, store.reserved_write_units_)) {
+    } else if (store.shared_disk_
+                   ? !store.shared_disk_->Reserve(growth, store.stop_writing_capacity_rate_)
+                   : !space.AllowsGrowth(store.stop_writing_capacity_rate_, growth, store.reserved_write_units_)) {
       result = {Code::kBusy, "disk write watermark reserved by in-flight writes"};
     } else {
       units = growth;
-      store.reserved_write_units_ += units;
+      if (!store.shared_disk_) store.reserved_write_units_ += units;
       return {};
     }
     ++store.watermark_rejections_;
@@ -188,7 +215,8 @@ IoResourceMetrics LocalChunkStore::GetIoResources(bool include_disk_allocation) 
   r.tail_wait = tail_waiters_.Snapshot();
   r.metadata = kv_->Metadata();
   DiskAllocationSpace space;
-  if (include_disk_allocation && fs_.GetDiskAllocation(space).ok() && space.unit_bytes) r.disk_allocation = space;
+  if (include_disk_allocation && fs_.GetDiskAllocation(space).ok() && space.unit_bytes)
+    r.disk_allocation = shared_disk_ ? shared_disk_->Sample() : space;
   r.stop_writing_capacity_rate = stop_writing_capacity_rate_;
   r.watermark_rejections = watermark_rejections_;
   return r;

@@ -141,7 +141,7 @@ Result ChunkServerMembership::CoordinatorHeartbeat(bool accepts_new_groups) {
   auto session = session_;
   const auto proposed_expiry = start + MembershipOptions::LeaseMicros(sent.interval_seconds);
   // Coordinator may apply a shorter lease even when its reply is lost.
-  if (session) expires_us_ = std::min(expires_us_, proposed_expiry);
+  if (session) expires_us_ = std::min(expires_us_.load(), proposed_expiry);
   auto reply = clients_.coordinator.Report(sent, session);
   if (reply.status.code == Code::kNotFound) {
     // Coordinator explicitly allows re-registration after expiry. A superseded holder

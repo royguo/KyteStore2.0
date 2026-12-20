@@ -1286,7 +1286,9 @@ class Cluster {
     Sdk reader;
     Ok(reader.Initialize(OutageOptions({address_, 3000})));
     BlobHandle a, b;
-    Ok(reader.OpenBlob(id, BlobOpenMode::ReadOnly, a));
+    // The MultiPRead gate below requires submission-order callbacks on a.
+    // The independent second handle still exercises ready-order delivery.
+    Ok(reader.OpenBlob(id, BlobOpenMode::ReadOnlyOrdered, a));
     Ok(reader.OpenBlob(id, BlobOpenMode::ReadOnly, b));
     auto concurrent = std::async(std::launch::async, [&] { Read(a, 0, data); });
     Read(b, 0, data);

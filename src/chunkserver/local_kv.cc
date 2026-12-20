@@ -68,6 +68,11 @@ Result MemoryLocalKV::PrepareCreate(std::uint64_t id) try {
     free_head_ = records_[slot].id;
   try {
     index_.emplace(id, slot);
+    if (!budget_->ReserveRecord()) {
+      index_.erase(id);
+      FreeSlot(slot);
+      return {Code::kMetadataLimitExceeded, {}};
+    }
   } catch (...) {
     FreeSlot(slot);
     throw;
@@ -87,6 +92,7 @@ void MemoryLocalKV::CancelCreate(std::uint64_t id) noexcept {
   if (found == index_.end() || records_[found->second].version) return;
   FreeSlot(found->second);
   index_.erase(found);
+  budget_->ReturnRecords(1);
   --preparing_;
 }
 Result MemoryLocalKV::Put(std::uint64_t id, const ChunkState& state) {
@@ -171,6 +177,7 @@ Result MemoryLocalKV::EraseDeleted(uint64_t id, uint64_t chunk_journal_sn) {
   --states_[size_t(ChunkStatus::LogicalDeleted)];
   FreeSlot(it->second);
   index_.erase(it);
+  budget_->ReturnRecords(1);
   return {};
 }
 Result MemoryLocalKV::Inventory(const kytestore::protocol::InventoryCursor& from, uint32_t limit,

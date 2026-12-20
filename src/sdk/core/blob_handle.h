@@ -6,6 +6,7 @@
 #include "blob_completion.h"
 #include "blob_condition.h"
 #include "blob_io.h"
+#include "common/log.h"
 #include "kytestore/c/io_limits.h"
 #include "scheduling/completion_window.h"
 
@@ -53,6 +54,14 @@ class BlobHandleState : public std::enable_shared_from_this<BlobHandleState> {
     return io_.Open(weak_from_this());
   }
   kytestore_blob_status_t Submit(Operation op, kytestore_blob_completion_t callback, uint32_t timeout_ms = 0) {
+    if (op.bytes > KYTESTORE_CHUNK_IO_LIMIT)
+      LOG_EVERY_N_SECONDS(
+          WARNING, 30,
+          "blob_large_io operation=%s bytes=%zu CS limit=8MiB, requests may be split, atomicity is not guaranteed",
+          op.append   ? "append"
+          : op.ranges ? "multipread"
+                      : "pread",
+          op.bytes);
     const bool synchronous = !callback.done;
     const uint64_t budget = (op.published_end || op.resize != Operation::Resize::None)
                                 ? runtime_->directory.TimeoutUs()

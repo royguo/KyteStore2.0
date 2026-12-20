@@ -1,5 +1,6 @@
 #include <photon/photon.h>
 
+#include <atomic>
 #include <csignal>
 #include <cstring>
 #include <filesystem>
@@ -23,6 +24,7 @@
 #include "service/chunkserver_runner.h"
 #include "service/maintenance_scheduler.h"
 #include "service/metrics.h"
+#include "service/partition/runtime.h"
 #include "service/process_resources.h"
 #include "service/store_identity.h"
 
@@ -48,18 +50,19 @@ class ChunkServerSignals {
 
  private:
   static void Stop(int) noexcept { stopped_ = 1; }
-  static volatile std::sig_atomic_t stopped_;
+  static_assert(std::atomic<std::sig_atomic_t>::is_always_lock_free);
+  static std::atomic<std::sig_atomic_t> stopped_;
   struct sigaction old_term_ {
   }, old_int_{};
 };
-volatile std::sig_atomic_t ChunkServerSignals::stopped_ = 0;
+std::atomic<std::sig_atomic_t> ChunkServerSignals::stopped_{0};
 
 class PhotonRuntime {
  public:
-  Result Start(ChunkIoEngine engine) {
+  Result Start(ChunkIoEngine engine, bool aio) {
     kytestore::logging::PhotonLog::Install();
     if (photon::init(engine == ChunkIoEngine::PhotonUring ? photon::INIT_EVENT_IOURING : photon::INIT_EVENT_EPOLL,
-                     photon::INIT_IO_NONE) != 0)
+                     aio ? photon::INIT_IO_LIBAIO : photon::INIT_IO_NONE) != 0)
       return {Code::kIoError, "initialize Photon"};
     initialized_ = true;
     return {};
@@ -111,6 +114,7 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
     if (policy.helper_cpus.empty()) config.origins["helper-cpus"] = ConfigOrigin::Derived;
     if (policy.numa_node != resources.numa_node) config.origins["numa-node"] = ConfigOrigin::Derived;
     if (policy.numa_node >= 0) config.spdk.numa_node = resources.numa_node;
+    config.rpc.rtc_cpus = resources.rtc_cpus;
     policy.owner_cpu = resources.owner_cpu;
     policy.numa_node = resources.numa_node;
     policy.helper_cpus = resources.helper_cpus;
@@ -150,7 +154,7 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
     ChunkServerSignals signals;
     // Photon must finish before the stack budget/reservations and CPU policy unwind.
     PhotonRuntime photon_runtime;
-    result = photon_runtime.Start(config.io_engine);
+    result = photon_runtime.Start(config.io_engine, config.partitions > 1);
     if (!result.ok()) return Report(result);
     MockCoordinatorClient coordinator;
     MockMetaServerClient meta;
@@ -181,7 +185,8 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
 Result ChunkServerHost::Run(const ChunkServerConfig& config, BackendFactory& factory, RepairTopologyClient* topology,
                             MembershipClients& clients, dashboard::ProcessDashboard& dashboard) {
   const auto start_us = kytestore::SystemUtil::MonotonicMicros();
-  MetadataBudget metadata_budget(config.metadata);
+  DiskLayout layout;
+  MetadataBudget metadata_budget(config.metadata, config.partitions > 1 ? &layout.metadata : nullptr);
   namespace fsys = std::filesystem;
   const fsys::path directory_path = config.disk_meta_dir;
   const bool has_identity = fsys::exists(directory_path / DiskIdentityFormat::kName);
@@ -213,12 +218,21 @@ Result ChunkServerHost::Run(const ChunkServerConfig& config, BackendFactory& fac
   // Bind the journal and storage backend to the verified disk identity. Replay lifecycle metadata and inspect
   // physical objects before accepting foreground requests on this disk.
   const auto identity_ready = kytestore::SystemUtil::MonotonicMicros();
-  PhotonChunkJournal journal(config.disk_meta_dir, metadata.disk_id(), config.journal, metadata.created());
+  DiskMetadataDirectory first;
+  auto local = config;
+  const bool partitioned = config.partitions > 1;
+  if (partitioned) {
+    result = layout.Mount(config, metadata);
+    if (result.ok()) result = layout.Open(0, local, first);
+    if (!result.ok()) return result;
+  }
+  auto& identity = partitioned ? first : metadata;
+  PhotonChunkJournal journal(local.disk_meta_dir, identity.disk_id(), local.journal, identity.created());
   result = journal.Ready();
   if (!result.ok()) return result;
   const auto journal_ready = kytestore::SystemUtil::MonotonicMicros();
   std::unique_ptr<ChunkFS> backend;
-  result = factory(config, metadata, metadata_budget, backend);
+  result = factory(local, identity, metadata_budget, backend);
   if (!result.ok()) return result;
   const auto backend_ready = kytestore::SystemUtil::MonotonicMicros();
   ChunkFS& fs = *backend;
@@ -226,7 +240,7 @@ Result ChunkServerHost::Run(const ChunkServerConfig& config, BackendFactory& fac
   MemoryLocalKV directory(0, &metadata_budget);
   RecoveryStats recovery;
   uint64_t generation = 0;
-  result = RecoverChunks(config.disk_meta_dir, metadata.disk_id(), fs, journal, directory, recovery, generation);
+  result = RecoverChunks(local.disk_meta_dir, identity.disk_id(), fs, journal, directory, recovery, generation);
   if (result.ok()) {
     const auto u = [](uint64_t n) { return static_cast<unsigned long long>(n); };
     LOG(INFO,
@@ -238,9 +252,12 @@ Result ChunkServerHost::Run(const ChunkServerConfig& config, BackendFactory& fac
         u(recovery.deferred_chunks), u(recovery.scan_us), u(recovery.peak_concurrency),
         u(directory.Metadata().reclaim_pending), u(identity_ready - start_us), u(journal_ready - identity_ready),
         u(backend_ready - journal_ready), u(kytestore::SystemUtil::MonotonicMicros() - backend_ready));
-    if (!ChunkServerSignals::Stopped())
-      result =
-          Serve(config, fs, journal, directory, node_id, metadata.disk_id(), generation, topology, clients, dashboard);
+    if (!ChunkServerSignals::Stopped()) {
+      std::optional<PartitionRuntime> partitions;
+      if (partitioned) partitions.emplace(config, layout, factory);
+      result = Serve(config, fs, journal, directory, node_id, metadata.disk_id(), generation, topology, clients,
+                     dashboard, partitions ? &*partitions : nullptr, identity);
+    }
   }
   const auto closed = fs.Close();
   return closed.ok() ? result : closed;
@@ -248,13 +265,15 @@ Result ChunkServerHost::Run(const ChunkServerConfig& config, BackendFactory& fac
 Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, PhotonChunkJournal& journal,
                               MemoryLocalKV& directory, const std::string& node_id, const std::string& disk_id,
                               uint64_t recovered_generation, RepairTopologyClient* topology, MembershipClients& clients,
-                              dashboard::ProcessDashboard& dashboard) {
+                              dashboard::ProcessDashboard& dashboard, PartitionRuntime* partitions,
+                              const DiskMetadataDirectory& identity) {
   const uint64_t capacity = SpdkOptionsValidator::LogicalCapacity(config.spdk);
   directory.RecordPhysicalUsage(fs.PhysicalUsedBytes());
-  LocalChunkStore store(directory, fs, capacity, config.store.tail_cache_bytes);
+  LocalChunkStore store(directory, fs, capacity, config.store.tail_cache_bytes / std::max(1U, config.partitions));
   store.SetLifecycle(&journal);
   store.SetStopWritingCapacityRate(config.store.stop_writing_capacity_rate);
-  PhotonChunkMetaCheckpoint chunk_meta_checkpoint(config.disk_meta_dir, disk_id);
+  PhotonChunkMetaCheckpoint chunk_meta_checkpoint(partitions ? config.disk_meta_dir + "/part-0" : config.disk_meta_dir,
+                                                  identity.disk_id());
   chunk_meta_checkpoint.BindJournal(journal, directory);
   const auto generation = kytestore::SystemUtil::UnixMicros();
   if (recovered_generation == UINT64_MAX) return {Code::kOutOfRange, "chunk_meta_checkpoint generation exhausted"};
@@ -271,7 +290,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
     metrics_options.node = hostname;
   }
   const auto metrics_instance = metrics_options.node;
-  auto rpc = config.rpc;
+  auto rpc = DiskLayout::Rpc(config.rpc, 0);
   rpc.node_id = node_id;
   rpc.disk_id = disk_id;
   std::optional<MetaRepairTopologyClient> ms_topology;
@@ -290,13 +309,31 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
   store.ConfigureRepair(config.repair);
   if (topology) server.SetRepairer(&repairer.emplace(store, *topology, repair_peers));
   ChunkScrubber scrubber(store, directory, repairer ? &*repairer : nullptr);
+  struct RuntimeGuard {
+    PartitionRuntime* runtime;
+    PhotonChunkServer& server;
+    ~RuntimeGuard() {
+      if (runtime) {
+        server.Stop();
+        runtime->Stop();
+      }
+    }
+  } runtime_guard{partitions, server};
+  if (partitions) {
+    auto opened = partitions->Start(server, store, repairer ? &*repairer : nullptr, membership);
+    if (!opened.ok()) return opened;
+  }
   std::optional<DiskAllocationSpace> reported_space;
+  // Snapshot counters include every RTC. Publish their configured disk-wide
+  // ceiling, even when the primary owns only a fraction of the admission slots.
+  auto disk_admission = config.rpc.admission;
   ChunkServerMetricsReporter metrics(server, std::move(metrics_options), [&](MetricsSnapshot& snapshot) {
+    snapshot.admission_config = disk_admission;
     kytestore::text::CopyCString(snapshot.node_id, {node_id});
     kytestore::text::CopyCString(snapshot.disk_id, {disk_id});
     reported_space = snapshot.rpc.resources.disk_allocation;
     directory.RecordPhysicalUsage(fs.PhysicalUsedBytes());
-    snapshot.rpc.resources.metadata = directory.Metadata();
+    if (!partitions) snapshot.rpc.resources.metadata = directory.Metadata();
     snapshot.metadata_records = snapshot.rpc.resources.metadata.records;
     snapshot.cached_tail_bytes = store.CachedTailBytes();
     snapshot.chunk_journal_sn = journal.LastChunkJournalSn();
@@ -311,6 +348,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
   });
   ChunkServerAdminEndpoint admin(server, config.admin, &metrics);
   auto publish_settings = [&](const ChunkServerConfig& applied) {
+    disk_admission = applied.rpc.admission;
     if (!config.dashboard.port) return;
     auto rows = ChunkServerConfigLoader::Settings(applied);
     for (auto& row : rows)
@@ -356,6 +394,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
         if (old.store.stop_writing_capacity_rate != next.store.stop_writing_capacity_rate)
           scheduler.Notify(Task::CoordinatorHeartbeat);
         store.ConfigureRepair(next.repair);
+        if (partitions) return partitions->Update(next);
         return {};
       },
       publish_settings);
@@ -391,6 +430,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
        {Task::RpcWatchdog, periods[Task::RpcWatchdog], [&](const auto&) { return server.InspectRequests(); }},
        {Task::CoordinatorHeartbeat, periods[Task::CoordinatorHeartbeat],
         [&](const auto&) {
+          store.RefreshDisk();
           const bool registered = membership.HasLease(kytestore::SystemUtil::MonotonicMicros());
           auto r = membership.CoordinatorHeartbeat(store.AcceptsNewGroups());
           const auto delay = membership.NextCoordinatorDelayUs();
@@ -429,7 +469,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
   scheduler.Notify(Task::CoordinatorHeartbeat);
   if (repairer) repairer->OnInstall([&] { scheduler.Notify(Task::RepairScrub); });
   store.OnRepairGarbage([&] { scheduler.Notify(Task::Recovery); });
-  if (!fs.repair_garbage.empty()) scheduler.Notify(Task::Recovery);
+  if (!fs.repair_garbage.empty() || (partitions && directory.HasPendingRecovery())) scheduler.Notify(Task::Recovery);
   journal.OnMaintenance([&] { scheduler.Notify(Task::ChunkMetaCheckpoint); },
                         [&] { scheduler.Notify(Task::Retention); });
   if (journal.NeedsCheckpoint()) scheduler.Notify(Task::ChunkMetaCheckpoint);
@@ -447,7 +487,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
   publish_settings(config);
   dashboard.SetPhase("serving");
   uint64_t next_sample = 0;
-  while (!ChunkServerSignals::Stopped() && !scheduler.SystemError()) {
+  while (!ChunkServerSignals::Stopped() && !scheduler.SystemError() && (!partitions || partitions->Healthy())) {
     if (config.dashboard.port && photon::now >= next_sample) {
       // Only the RTC owner may read these counters. Dashboard readers consume a fixed-size copy on helper CPUs.
       const auto m = server.GetMetricsSnapshot(false);
@@ -456,13 +496,9 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
       dashboard::Sample s;
       s.writes_fenced = m.store_fenced;
       s.timestamp_ms = kytestore::SystemUtil::UnixMillis();
-      s.queues[0] = {"Admitted RPC",
-                     "RPC admission controller",
-                     a.inflight,
-                     server.GetAdmissionConfig().max_inflight,
-                     {},
-                     a.inflight_bytes,
-                     a.oldest_age_us};
+      s.queues[0] = {
+          "Admitted RPC", "RPC admission controller", a.inflight, disk_admission.max_inflight, {}, a.inflight_bytes,
+          a.oldest_age_us};
       s.queues[1] = dashboard::Queue::Tracked("Chunk writers", "Per-Chunk write ownership", m.writer_wait);
       s.queues[2] = dashboard::Queue::Tracked("Tail page", "Tail cache ownership", r.tail_wait);
       if (r.queue_coverage == IoResourceMetrics::QueueCoverage::Spdk) {
@@ -502,6 +538,10 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
   admin.Stop();
   server.Stop();
   metrics.Stop();
+  if (partitions) {
+    partitions->Stop();
+    if (!partitions->Healthy()) return {Code::kIoError, "partition worker failed"};
+  }
   if (timer_error)
     return {kytestore::client::IoCode(timer_error),
             std::string("maintenance scheduler: ") + std::strerror(timer_error)};

@@ -1,6 +1,7 @@
 #pragma once
 #include <sys/uio.h>
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -14,11 +15,14 @@ namespace kytestore::client {
 struct ClientGroupTrace;
 // Internal owner-confined RPC client. Initialize Photon on the calling thread
 // before construction, and destroy this object before Photon shutdown.
-// One connection, serialized calls, no reconnect/replay. No storage dependency.
+// One serialized lane can lazily bind TCP sockets to independent RTC owners.
+// A failed mutation is never replayed when changing sockets.
 class ChunkServerClient {
  public:
   explicit ChunkServerClient(RequestOrigin origin = RequestOrigin::User);
   ~ChunkServerClient();
+  // Set on lane construction. The SDK pool outlives all of its lanes.
+  void TrackWorkerSockets(std::atomic<uint32_t>& count);
   ChunkServerClient(const ChunkServerClient&) = delete;
   ChunkServerClient& operator=(const ChunkServerClient&) = delete;
   Result Connect(const std::string& host, std::uint16_t port,
@@ -28,8 +32,8 @@ class ChunkServerClient {
                  const ChunkServerTarget& expected = {}, ChunkServerTarget* observed = nullptr,
                  kytestore_rdma_params_t params = {});
   kytestore_rdma_qp_info_t RdmaParams() const;
-  bool FailedRdmaStream() const;  // The last data stream failed on RDMA and has yet to be replaced.
-  bool IdleDisconnected() const;  // Owner-only preflight before issuing an Append on a reused stream.
+  bool FailedRdmaStream() const;                    // The last data stream failed on RDMA and has yet to be replaced.
+  bool NeedsAppendReconnect(uint64_t chunk) const;  // Owner-only preflight before issuing an Append on a reused stream.
   Result SetTimeout(std::uint64_t timeout_us);
   Result Create(std::uint64_t id, ChunkCreateProfile options = {}, uint64_t* created_uid = nullptr);
   Result Append(std::uint64_t id, uint64_t unique_id, std::uint64_t expect_offset, std::string_view data);

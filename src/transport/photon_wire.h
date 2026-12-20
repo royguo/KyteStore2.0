@@ -15,6 +15,7 @@
 #include "common/fault_injection.h"
 #include "common/io_deadline.h"
 #include "protocol/chunk_rpc.h"
+#include "protocol/rtc_route.h"
 #include "transport/chunk_wire_trace.h"
 namespace kytestore::wire {
 class PhotonWireIO {
@@ -265,7 +266,8 @@ class PhotonWireIO {
   }
   static client::Result BindTarget(photon::net::ISocketStream* stream, client::RequestOrigin origin,
                                    const ChunkServerTarget& expected, ChunkServerTarget& actual,
-                                   const Deadline& deadline, kytestore_rdma_qp_info_t* qp = nullptr) {
+                                   const Deadline& deadline, kytestore_rdma_qp_info_t* qp = nullptr,
+                                   RtcRoute* route = nullptr) {
     using client::Code;
     auto io_error = [] {
       const int e = errno;
@@ -281,6 +283,7 @@ class PhotonWireIO {
       FrameCodec::Encode(request, HeaderSlot::Magic, kMagic);
       FrameCodec::Encode(request, HeaderSlot::OperationOrStatus,
                          FrameCodec::OperationWord(Operation::BindTarget, origin));
+      if (route) FrameCodec::Encode(request, HeaderSlot::UniqueId, route->Encode());
       FrameCodec::Encode(request, HeaderSlot::Length, body.size());
       std::string_view payload = body;
       iovec parts[] = {{request.data(), request.size()}, {body.data(), body.size()}};
@@ -305,6 +308,17 @@ class PhotonWireIO {
       if (code || (!discover && identity != body))
         return {Code::kConflict, "target mismatch: actual node=" + actual.node_id + " disk=" + actual.disk_id};
       if (!discover) {
+        if (route) {
+          const auto word = FrameCodec::Decode(reply, HeaderSlot::Offset);
+          RtcRoute confirmed;
+          // Unextended peers leave Offset unset. Only a fresh probe can accept this.
+          if (!(word == UINT64_MAX || word == 0) && (!RtcRoute::Decode(word, confirmed) || !confirmed.workers))
+            return {Code::kProtocolError, "invalid RTC bind result", true};
+          if (confirmed.index != route->index ||
+              (route->workers && (route->workers != confirmed.workers || route->partitions != confirmed.partitions)))
+            return {Code::kUnavailable, "RTC configuration changed during bind", true};
+          *route = confirmed;
+        }
         if (qp && !rdma::UnpackPlan(FrameCodec::Decode(reply, HeaderSlot::Offset), *qp))
           return {Code::kProtocolError, "invalid negotiated RDMA queue limits", true};
         return {};

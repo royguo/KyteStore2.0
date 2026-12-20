@@ -164,7 +164,10 @@ def main(ut, coordinator, ms, cs, scenario="full"):
                 for i in range(disk_count):
                     node = path / f"node{i % (3 if disk_policy else 15)}"
                     data = path / f"d{i}" / "data"
-                    create_image(data, 64)
+                    # Exercise the unmodified Blob API and the MS physical scheduler
+                    # against both layouts. Nodes 1 and 2 have just one disk each.
+                    multiple = len(cpus) >= 3 and i in (1, 2)
+                    create_image(data, 128 if multiple else 64)
                     name = f"cs{i}"
                     config = path / f"{name}.yml"
                     # Emulated hosts have independent CPU reservations, including after restart.
@@ -174,8 +177,12 @@ def main(ut, coordinator, ms, cs, scenario="full"):
                     config.write_text(f"cpu-lock-file: {simulated_cpu_pool(node, name)}\ncpu: {owner}\n"
                                       f"coordinator-endpoints: [{addr}]\nport: 0\ndisk-data-dir: {data}\n"
                                       f"disk-meta-dir: {data.parent / 'data.meta'}\nnode-config-dir: {node / 'identity'}\n"
-                                      f"spdk-memory-mib: 128\nheartbeat-interval-seconds: {1 if disk_policy else 10}\n")
-                    proc = start(name, [cs, "--config", config, "--format-spdk"])
+                                      f"spdk-memory-mib: {256 if multiple else 128}\n"
+                                      f"heartbeat-interval-seconds: {1 if disk_policy else 10}\n")
+                    args = [cs, "--config", config, "--format-spdk"]
+                    if multiple:
+                        args.extend(["--partition-count=3", "--rtc-workers=2"])
+                    proc = start(name, args)
                     registered = watch(name, proc, r"registered (node=[0-9a-f]{32} disk=[0-9a-f]{32})")
                     node_id, disk = (field.split("=")[1] for field in registered.split())
                     expected.add((node_id, disk))

@@ -9,6 +9,7 @@
 #include "service/cpu/reservation.h"
 namespace kyte::v2::local {
 struct ProcessResourceReport {
+  std::vector<unsigned> rtc_cpus;      // RTC index to CPU ID in binding order.
   int owner_cpu = -1;                  // CPU selected for the storage owner.
   int numa_node = -1;                  // NUMA node selected for placement.
   std::vector<unsigned> allowed_cpus;  // Logical CPUs permitted to this process.

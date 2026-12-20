@@ -72,16 +72,43 @@ void Run(ChunkFS& fs, uint64_t capacity) {
       assert(info.observed_size == bytes);
       Check(sdk.DeleteChunk(id, info.unique_id));
     }
+    // Split inside an iovec at a nonzero file offset. Preserve the caller's
+    // logical starting offset in the receipt, even if several frames succeeded.
+    Check(sdk.CreateChunk(++id, {soft + 32, false}));
+    kytestore::ChunkInfo info;
+    Check(sdk.GetChunkInfo(id, info));
+    Check(sdk.AppendChunk(id, info.unique_id, 0, "x"));
+    iovec parts[] = {{data.data(), 17}, {data.data() + 17, soft - 11}, {data.data() + soft + 6, 2}};
+    auto vector = sdk.AppendChunkV(id, info.unique_id, 1, parts, 3);
+    Check(vector);
+    assert(vector.info.assigned_offset == 1);
+    std::string out(soft + 8, 0);
+    uint64_t n = 0;
+    Check(sdk.ReadChunkInto(id, 1, out.data(), out.size(), n));
+    assert(n == out.size() && out == std::string_view(data).substr(0, n));
+    Check(sdk.DeleteChunk(id, info.unique_id));
+    // The first frame may cross the soft capacity once. Its rejected suffix must not make the
+    // acknowledged prefix look safe to retry from offset zero.
+    Check(sdk.CreateChunk(++id, {soft - 1, false}));
+    Check(sdk.GetChunkInfo(id, info));
+    auto failed = sdk.AppendChunk(id, info.unique_id, 0, std::string_view(data).substr(0, soft + 1));
+    if (failed.code != KYTESTORE_OUTCOME_UNKNOWN)
+      std::cerr << "split status=" << failed.code << " msg=" << failed.message << " eof=" << failed.info.observed_eof
+                << std::endl;
+    assert(failed.code == KYTESTORE_OUTCOME_UNKNOWN);
+    Check(sdk.GetChunkInfo(id, info));
+    assert(info.observed_size == soft);
+    Check(sdk.DeleteChunk(id, info.unique_id));
     sdk.Close();
     done = true;
   });
   while (!done) photon::thread_usleep(100);
   caller.join();
-  assert(server.GetRpcAdmissionStats().large_io_requests == 4);
+  assert(server.GetRpcAdmissionStats().large_io_requests == 0);
   assert(server.GetRpcAdmissionStats().rpc_crc_failures == 0);
   assert(server.GetAdmissionSnapshot().inflight_bytes == 0);
   server.Stop();
-  std::cout << "PASS SDK -> CRC RPC -> ChunkFS IO: 16 MiB, 16 MiB + 1, 64 MiB exact read/write; hard-limit rejection; "
+  std::cout << "PASS SDK -> CRC RPC -> ChunkFS IO: 8 MiB, 8 MiB + 1, 64 MiB exact read/write; hard-limit rejection; "
                "budget released\n";
 }
 int Entry(int argc, char** argv) {

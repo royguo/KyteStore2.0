@@ -225,7 +225,7 @@ Status BlobIo::ReadRange(ReadAttempt& attempt, uint64_t offset, char* data, size
   const auto geometry = writer_ ? view_.state.ec : attempt.view->map.info.ec;
   const size_t slots = slice.plan ? slice.plan->replicas.size() : attempt.view->map.info.Slots();
   // The mapper already proved this interval contiguous. Keep one-packet reads on the caller's stack.
-  if (wanted == slice.length && wanted <= KYTESTORE_IO_HARD_LIMIT)
+  if (wanted == slice.length && wanted <= KYTESTORE_CHUNK_IO_LIMIT)
     return ReadExtent(attempt, slice, type, geometry, slots, offset - slice.group_start, data);
   BlobReadActivity::Scan scan(runtime_->read_activity, slice.group_id, type != ReplicaType::Replica);
   size_t done = 0;

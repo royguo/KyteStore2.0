@@ -57,6 +57,11 @@ struct PhotonChunkServer::Impl {
     }
   };
 
+  Routing routing;
+  Routing::Partition Target(uint64_t chunk) const {
+    if (routing.local.empty()) return {&store, repairer};
+    return routing.local[routing.route.Partition(chunk)];
+  }
   LocalChunkStore& store;                                   // Storage service handling data requests.
   ChunkRepairer* repairer = nullptr;                        // Optional internal repair executor.
   ChunkServerMembership* membership = nullptr;              // Optional source of verified node and disk identity.
@@ -281,9 +286,9 @@ struct PhotonChunkServer::Impl {
     }
     return true;
   }
-  bool RespondPages(RpcConnectionPool::Connection stream, const Header& request, const ChunkBuffer& output,
-                    const PhotonWireIO::Deadline& deadline, IoTrace* trace, bool repair_source,
-                    const rdma::Descriptor& descriptor) {
+  bool RespondPages(LocalChunkStore& store, RpcConnectionPool::Connection stream, const Header& request,
+                    const ChunkBuffer& output, const PhotonWireIO::Deadline& deadline, IoTrace* trace,
+                    bool repair_source, const rdma::Descriptor& descriptor) {
     auto response = FrameCodec::ResponseHeader(request);
     FrameCodec::Encode(response, HeaderSlot::OperationOrStatus, static_cast<uint64_t>(Code::kOk));
     FrameCodec::Encode(response, HeaderSlot::Length, output.length);
@@ -411,7 +416,7 @@ struct PhotonChunkServer::Impl {
     try {
       kytestore::tracing::Context context{options.node_id, options.disk_id};
       kytestore::tracing::PhotonContextScope connection_context(context);
-      if (BindConnection(stream, context)) ServeRequests(stream, context);
+      if (routing.route.index || BindConnection(stream, context)) ServeRequests(stream, context);
     } catch (...) {
       ++admission_stats.service_errors;
     }
@@ -454,9 +459,31 @@ struct PhotonChunkServer::Impl {
         return false;
       }
       uint64_t qp = UINT64_MAX;
+      RtcRoute request_route{};
+      const auto version = FrameCodec::Decode(request, HeaderSlot::UniqueId);
+      if (stream.transport == kytestore::TransportProtocol::kTCP && version) {
+        const auto& route = routing.route;
+        if (!RtcRoute::Decode(version, request_route) ||
+            (request_route.workers &&
+             (route.workers != request_route.workers || route.partitions != request_route.partitions)) ||
+            (request_route.index && (!routing.bind || !stream.custody))) {
+          Respond(stream, Code::kConflict, request, target_identity, deadline, trace);
+          return false;
+        }
+        qp = RtcRoute{route.workers, request_route.index, route.partitions}.Encode();
+      } else if (routing.route.workers > 1) {
+        Respond(stream, Code::kUnsupported, request, "multi-RTC requires TCP partition routing", deadline, trace);
+        return false;
+      }
 #ifdef KYTE_ENABLE_RDMA
       if (stream.transport == kytestore::TransportProtocol::kRDMA) qp = rdma::BindPlan(stream);
 #endif
+      if (size && request_route.index) {
+        // No outstanding reads. The worker, not the acceptor, must send the
+        // final receipt. An exhausted worker can then reject before any mutation.
+        routing.bind(request_route.index, {std::move(*stream.custody), request});
+        return false;
+      }
       if (!Respond(stream, Code::kOk, request, target_identity, deadline, trace, qp)) return false;
       if (size) return true;
     }
@@ -466,16 +493,16 @@ struct PhotonChunkServer::Impl {
   // before receiving a large payload. Verify its CRC before dispatching storage and retain buffers through reply.
   void ServeRequests(RpcConnectionPool::Connection stream, kytestore::tracing::Context& context) {
     struct SourceView {
-      LocalChunkStore& store;      // Store holding the repair source.
+      LocalChunkStore* store = nullptr;  // Store holding the repair source.
       std::optional<uint64_t> id;  // Optional logical Chunk pinned by this view.
       uint64_t uid = 0;            // Source incarnation fixed at open.
       uint64_t next = 0;           // Next contiguous offset for the source stream.
       uint64_t last_sn = 0;        // Last observed page write sequence.
       IoDeadline expires;          // Deadline limiting source access.
       ~SourceView() {
-        if (id) store.CloseReplicaView(*id);
+        if (id) store->CloseReplicaView(*id);
       }
-    } view{store};
+    } view{};
     size_t handled = 0;
     while (!stopping) {
       // Bound non-yielding runs when the socket remains ready under a flood.
@@ -527,7 +554,7 @@ struct PhotonChunkServer::Impl {
         else if ((op == Operation::Append || op == Operation::Read || op == Operation::Trim) &&
                  !kytestore::client::ValidateRange(offset, length).ok())
           invalid = kytestore::client::ValidateRange(offset, length).code;
-        else if ((op == Operation::Append || op == Operation::Read) && length > kHardLimit)
+        else if ((op == Operation::Append || op == Operation::Read) && length > KYTESTORE_CHUNK_IO_LIMIT)
           invalid = Code::kRequestTooLarge;
         else if ((op == Operation::Info && (length || offset)) ||
                  (op == Operation::Delete && (length || offset > uint64_t(DeleteMode::Notify))) ||
@@ -555,14 +582,20 @@ struct PhotonChunkServer::Impl {
         else if (view.id && (op != Operation::Read || source != uint64_t(RpcRequestSource::Internal) ||
                              id != *view.id || !length || (view.last_sn && view.next > offset)))
           invalid = Code::kConflict;
+        const auto target =
+            op == Operation::Inventory || batch_seal ? Routing::Partition{&store, repairer} : Target(id);
+        if (invalid == Code::kOk && !target.store) invalid = Code::kConflict;
         if (invalid != Code::kOk) {
           validation.Stop();
           observed.code = invalid;
-          const auto message = invalid == Code::kRequestTooLarge ? kytestore::client::ValidatePayload(length).message
+          const auto message = invalid == Code::kRequestTooLarge ? "CS IO exceeds 8 MiB"
                                                                  : std::string(kytestore::client::CodeName(invalid));
           Respond(stream, invalid, request, message, deadline, trace, UINT64_MAX, append);
           break;  // Invalid framing is never reused, and no data operation has run.
         }
+        auto& store = *target.store;
+        auto* repairer = target.repairer;
+        if (RtcRoute::Data(op)) ++metrics.rtc[routing.route.index].requests;
         rdma::Descriptor descriptor;
         if (const auto n = FrameCodec::DirectCount(wire_op)) {
 #ifdef KYTE_ENABLE_RDMA
@@ -667,13 +700,6 @@ struct PhotonChunkServer::Impl {
           if (resource) ++resource->active;
         }
         admit.Stop();
-        if ((op == Operation::Append || op == Operation::Read) && length > KYTESTORE_IO_SOFT_LIMIT) {
-          ++admission_stats.large_io_requests;
-          LOG_EVERY_N_SECONDS(WARNING, 30,
-                              "large server IO: op=%llu chunk=%llu bytes=%llu exceeds soft limit 16 MiB; hard limit 64 "
-                              "MiB must not be exceeded",
-                              (unsigned long long)op, (unsigned long long)id, (unsigned long long)length);
-        }
         ChunkBuffer input, read_output;
         std::string output;
         WriterGuard writer(*this, id);
@@ -808,6 +834,12 @@ struct PhotonChunkServer::Impl {
           result = {Code::kUnavailable, membership->Rejection(kytestore::SystemUtil::MonotonicMicros())};
         } else if (batch_seal && membership && !membership->MatchesCluster(offset)) {
           result = {Code::kClusterMismatch, "Seal batch belongs to another physical cluster"};
+        } else if (batch_seal && [&] {
+                     for (size_t pos = 0; pos < length; pos += sizeof(DiskSealFields))
+                       if (!Target(FrameCodec::DecodeDiskSeal(batch_body.data() + pos).chunk).store) return true;
+                     return false;
+                   }()) {
+          result = {Code::kConflict, "seal spans RTCs"};
         } else if (batch_seal) {
           // For this operation the offset word carries the physical cluster ID (the high word of a Blob ID).
           // The whole bounded body passed CRC. Each item acquires only its own writer guard and reports after the
@@ -823,7 +855,8 @@ struct PhotonChunkServer::Impl {
             if (stopping || deadline.ExpiredAt(now) || (membership && !membership->MayServe(now))) break;
             uint64_t observed_end = UINT64_MAX;
             const auto applied =
-                store.FinalizeSeal(seal.chunk, seal.uid, {seal.revision, seal.end, seal.time}, observed_end);
+                Target(seal.chunk)
+                    .store->FinalizeSeal(seal.chunk, seal.uid, {seal.revision, seal.end, seal.time}, observed_end);
             if (applied.ok() && observed_end == seal.end) {
               assigned_offset |= UINT64_C(1) << i;
             } else {
@@ -841,6 +874,7 @@ struct PhotonChunkServer::Impl {
           result = op == Operation::OpenReplica ? store.OpenReplicaView(id, state) : store.ReplicaInfo(id, state);
           if (result.ok()) {
             if (op == Operation::OpenReplica) {
+              view.store = &store;
               view.id = id;
               view.uid = state.unique_id;
               view.expires = IoDeadline(ChunkRepairOptions::kViewLifetimeUs);
@@ -869,7 +903,9 @@ struct PhotonChunkServer::Impl {
           }
         } else if (op == Operation::Inventory) {
           kytestore::protocol::ChunkInventoryPage page;
-          result = store.Inventory({id, offset, FrameCodec::Decode(request, HeaderSlot::UniqueId)}, length, page);
+          const kytestore::protocol::InventoryCursor cursor{id, offset,
+                                                            FrameCodec::Decode(request, HeaderSlot::UniqueId)};
+          result = routing.inventory ? routing.inventory(cursor, length, page) : store.Inventory(cursor, length, page);
           if (result.ok()) output = page.Encode();
         } else if (op == Operation::Info) {
           ChunkInfo info;
@@ -1002,11 +1038,11 @@ struct PhotonChunkServer::Impl {
           if (sent) ChunkWireTrace::ResponseComplete(stream);
           RequestTrace::Finish(trace, sent, observed.code);
         } else
-          sent =
-              result.ok() && op == Operation::Read
-                  ? RespondPages(stream, request, read_output, reply_deadline, trace, view.id.has_value(), descriptor)
-                  : Respond(stream, result.code, request, body, reply_deadline, trace,
-                            op == Operation::Create ? created_uid : assigned_offset, append, result.cause);
+          sent = result.ok() && op == Operation::Read
+                     ? RespondPages(store, stream, request, read_output, reply_deadline, trace, view.id.has_value(),
+                                    descriptor)
+                     : Respond(stream, result.code, request, body, reply_deadline, trace,
+                               op == Operation::Create ? created_uid : assigned_offset, append, result.cause);
         if (!sent) {
           observed.code = kytestore::client::IoCode(errno);
           ++admission_stats.transport_errors;
@@ -1018,6 +1054,7 @@ struct PhotonChunkServer::Impl {
           scope.outcome = kyte::AdmissionOutcome::Success;
         else if (result.admission_neutral || (!service_error && observed.code != Code::kBusy))
           scope.outcome = kyte::AdmissionOutcome::Neutral;
+        if (observed.code == Code::kOk && RtcRoute::Data(op)) metrics.rtc[routing.route.index].bytes += length;
         events.Record("rpc_response");
         if (view.id && !result.ok()) break;
         continue;
@@ -1045,6 +1082,31 @@ Result PhotonChunkServer::InspectRequests() {
                         (unsigned long long)stats.oldest_age_us, (unsigned long long)stats.inflight,
                         (unsigned long long)stats.inflight_bytes, unsigned(impl_->store.IsFenced()));
   return {};
+}
+Result PhotonChunkServer::Configure(Routing routing) {
+  RtcRoute validated;
+  const auto route = routing.route;
+  if (!route.workers || !RtcRoute::Decode(route.Encode(), validated) || routing.local.size() != route.partitions)
+    return {Code::kInvalidArgument, "invalid partition table"};
+  for (unsigned p = 0; p < route.partitions; ++p) {
+    auto& slot = routing.local[p];
+    if (bool(slot.store) != (p % route.workers == route.index))
+      return {Code::kInvalidArgument, "partition owner mismatch"};
+    if (slot.store)
+      slot.store->SetCooperativeYield(&RpcTransport::YieldOwner, [](uint64_t us) { photon::thread_usleep(us); });
+  }
+  impl_->routing = std::move(routing);
+  return {};
+}
+void PhotonChunkServer::AcceptBound(PendingBind pending) {
+  if (kytestore::SystemUtil::ThreadId() != impl_->owner || !impl_->routing.route.index) std::terminate();
+  auto acknowledge = [self = impl_.get(), request = pending.request](RpcConnectionPool::Connection stream) {
+    PhotonWireIO::Deadline deadline(self->options.request_timeout_us);
+    return self->Respond(stream, Code::kOk, request, self->target_identity, deadline, nullptr,
+                         self->routing.route.Encode());
+  };
+  if (!impl_->connections.Accept(std::move(pending.socket), kytestore::TransportProtocol::kTCP, std::move(acknowledge)))
+    ++impl_->admission_stats.connection_rejections;
 }
 void PhotonChunkServer::SetRepairer(ChunkRepairer* repairer) { impl_->repairer = repairer; }
 void PhotonChunkServer::SetMembership(ChunkServerMembership* membership) { impl_->membership = membership; }
@@ -1076,7 +1138,7 @@ Result PhotonChunkServer::StartImpl(uint16_t port, bool embedded_watchdog) try {
   if (mode != Mode::Tcp && mode != Mode::Rdma && mode != Mode::Both)
     return {Code::kInvalidArgument, "invalid ChunkServer listener selection"};
   // Bind every requested port before starting any handler or publishing membership. Roll back both on failure.
-  if (mode != Mode::Rdma) {
+  if (!impl_->routing.route.index && mode != Mode::Rdma) {
     auto r = impl_->OpenListener(impl_->tcp, port);
     if (!r.ok()) return r;
   }
@@ -1114,7 +1176,7 @@ Result PhotonChunkServer::StartImpl(uint16_t port, bool embedded_watchdog) try {
   return {Code::kInternal, {}};
 }
 void PhotonChunkServer::Impl::CloseConnections() {
-  if (!tcp.socket && !rdma.socket) return;
+  if (!tcp.socket && !rdma.socket && (!routing.route.index || stopping)) return;
   stopping = true;
   pressure.Reset();
   connections.Close();
@@ -1169,14 +1231,18 @@ kyte::AdmissionSnapshot PhotonChunkServer::GetAdmissionSnapshot() const {
   if (kytestore::SystemUtil::ThreadId() != impl_->owner) std::terminate();
   auto snapshot = impl_->admission.snapshot();
   snapshot.pressure = impl_->pressure.stats();
+  if (impl_->routing.account) impl_->routing.account(&snapshot, nullptr);
   return snapshot;
 }
 RpcAdmissionStats PhotonChunkServer::GetRpcAdmissionStats() const {
   if (kytestore::SystemUtil::ThreadId() != impl_->owner) std::terminate();
-  return impl_->admission_stats;
+  auto s = impl_->admission_stats;
+  if (impl_->routing.account) impl_->routing.account(nullptr, &s);
+  return s;
 }
 RpcConnectionStats PhotonChunkServer::GetConnectionStats() const {
   if (kytestore::SystemUtil::ThreadId() != impl_->owner) std::terminate();
+  if (impl_->routing.aggregate) return GetMetricsSnapshot(false).connections;
   return impl_->connections.Stats();
 }
 RpcMetricsSnapshot PhotonChunkServer::GetMetricsSnapshot(bool include_disk_allocation) const {
@@ -1189,6 +1255,9 @@ RpcMetricsSnapshot PhotonChunkServer::GetMetricsSnapshot(bool include_disk_alloc
   result.writer_chunks = impl_->locks.size();
   result.repair_rpc = impl_->repair_requests.Snapshot();
   result.connections = impl_->connections.Stats();
+  result.rtc_count = impl_->routing.route.workers;
+  result.rtc[impl_->routing.route.index].active = result.connections.active;
+  if (impl_->routing.aggregate) impl_->routing.aggregate(result);
   return result;
 }
 const std::vector<RtcEvent>& PhotonChunkServer::CaptureRtcEvents() { return impl_->events.Start(); }

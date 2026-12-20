@@ -59,7 +59,20 @@ kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
   --cpus=3 --memory-limit-mib=4096 --dump-config=json
 ```
 
-Each disk has one run-to-completion (RTC) worker. `cpus` sets a logical CPU budget for sizing and affinity, including background threads. Use zero for static I/O defaults or at least two within the process affinity mask. A larger budget does not create more workers. [Automatic placement](#place-chunkserver-threads) applies in both cases.
+One CS process owns the disk and advertises one identity and endpoint. The default is one run-to-completion (RTC) worker. For a new SPDK AIO disk, formatting chooses a logical partition count by rounding the image size divided by 255 GiB to the nearest integer, bounded to 1–256. For example, a 1,788 GiB image gets seven partitions. Set either `partition-target-gib` or `partition-count` at format time to override this choice. Each partition can draw space from the whole disk.
+
+To run three RTCs on that disk, use the following start command **after formatting**.
+
+```sh
+kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
+  --cpus=4 --rtc-workers=3 --memory-limit-mib=4096 --listen-transports=tcp
+```
+
+- Reserve a separate helper core. A positive `cpus` must cover the RTCs and helpers. A zero CPU budget keeps static I/O defaults. [Automatic placement](#place-chunkserver-threads) applies in both cases.
+- Restart with 1 to 64 RTCs, at most the number of formatted partitions. An existing single-store disk continues with one RTC. Changing the hash domain requires migrating data to a newly formatted disk. Never reformat a disk to change the worker count.
+- Use TCP with an updated SDK on multi-RTC disks. A single RTC can use the existing RDMA or dual listener. Multi-RTC clients open additional TCP connections on demand under the same disk endpoint.
+- Keep the entire data and metadata directories together. Sparse image lengths overlap in the disk budget. Use allocated bytes and the disk space metrics instead of summing file lengths. Reserve filesystem headroom for metadata and other processes.
+- Check the effective `partition-count` and `rtc-cpus` in the startup report. Inspect `kytestore_chunkserver_rtc_data_requests_total`, `kytestore_chunkserver_rtc_data_bytes_total` and `kytestore_chunkserver_rtc_connections` by `worker` in the CS metrics. A single Chunk always uses the same RTC until restart.
 
 A positive `cpus` enables automatic sizing of the backend depth, request DMA, connection count, local metadata and tail caches, and hard limits on concurrent requests and bytes. The initial read and write QPS limits are disabled in this profile. Explicit limits take precedence, including an explicit `io-depth` when calculating the default `max-inflight`. Review settings with source `derived` in the startup report or dashboard. With no CPU budget the static defaults remain in effect.
 
@@ -69,7 +82,7 @@ A positive `cpus` enables automatic sizing of the backend depth, request DMA, co
 | `observe` | Measure pressure and count requests that would have waited. |
 | `auto` | Suspend the requesting Photon fiber until capacity becomes available or its wait expires. Default with a positive CPU budget. |
 
-Both transports use the same per-disk queue. The controller samples allocation failures, managed memory usage and backend queue delays every 20 ms while requests arrive. It increases concurrency when demand is high and reduces it under sustained pressure. Waiting precedes payload allocation and acquisition of a Chunk writer lock. Each completion can wake the next waiter. Each request can wait up to 20 ms or one quarter of its remaining deadline, whichever is shorter. The queue holds at most 256 requests and one `max-inflight-bytes` budget. A full queue or an expired wait returns `Busy` before execution. Control operations bypass the adaptive window and can use the last slot when the hard limit is greater than one. When the hard limit is full they wait separately, so a large queued read cannot block them. The server also bounds concurrent Chunk creation using the storage backend’s creation limit. Waiting for a create slot does not block other control requests. Repair traffic retains separate limits.
+Each RTC controls its own queue. On a dual listener both transports share that RTC. The process divides connection, DMA, I/O depth and in-flight budgets across workers. The controller samples allocation failures, managed memory usage and backend queue delays every 20 ms while requests arrive. It increases concurrency when demand is high and reduces it under sustained pressure. Waiting precedes payload allocation and acquisition of a Chunk writer lock. Each completion can wake the next waiter. Each request can wait up to 20 ms or one quarter of its remaining deadline, whichever is shorter. The queue holds at most 256 requests and one `max-inflight-bytes` budget. A full queue or an expired wait returns `Busy` before execution. Control operations bypass the adaptive window and can use the last slot when the hard limit is greater than one. When the hard limit is full they wait separately, so a large queued read cannot block them. The server also bounds concurrent Chunk creation using the storage backend’s creation limit. Waiting for a create slot does not block other control requests. Repair traffic retains separate limits.
 
 Change modes online with a form field such as `backpressure=observe` or `backpressure=auto` in `PUT /config` on the local CS admin port. Inspect `GET /stats` and the `kytestore_chunkserver_backpressure_*` metrics. Compare completed operations, tail latency and rejections under the same client concurrency. The admission trace stage includes queue time. A saturated RTC owner or network link can limit throughput even with an empty queue.
 
@@ -78,7 +91,7 @@ Change modes online with a form field such as `backpressure=observe` or `backpre
 Give all disk processes on a host access to the same storage CPU set. Keep other services and their SMT siblings outside that set if you need isolation. ChunkServers coordinate at startup only. Plugin and SDK threads keep their own placement policies.
 
 - With `cpu=auto`, each RTC binds to one logical CPU. The server checks the NUMA node of the data device, falling back to the CPU running startup if the device has no locality information. It selects unused physical cores in ascending CPU order on that node, then tries other nodes.
-- With `helper-cpus=auto`, the first disk on a node reserves a physical core from the high end. Other disks on that node share it for journal, checkpoint, scheduling, metrics and runtime threads. A remote helper core can be used if needed. Its entire sibling group is excluded from RTC placement.
+- With `helper-cpus=auto`, the first disk on a node reserves a physical core from the high end. Other disks on that node share it for checkpoint, scheduling, metrics and runtime threads. Partitioned disks submit journal records on the owning RTC. A remote helper core can be used if needed. Its entire sibling group is excluded from RTC placement.
 - By default, RTCs reserve whole physical cores. Set `rtc-smt=true` on participating CS processes to allow free hardware threads of other opted-in RTCs after all eligible physical cores have been tried. Two RTCs never use the same logical CPU.
 - To pin explicitly, set `cpu` to one logical ID and `helper-cpus` to a comma-separated list. IDs must be permitted by Linux affinity. RTC and helper lists must occupy distinct physical cores. An explicit `numa-node` selects the preferred node and requests memory binding on the selected node. A fixed `cpu` must belong to the requested node.
 
