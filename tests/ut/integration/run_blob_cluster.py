@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from aio_image import create_image
+from aio_image import create_image, physical_cpus, simulated_cpu_pool
 from run_coordinator import TEST_CLUSTER_ID, call, wait_placement_disks, wait_ready
 
 
@@ -20,6 +20,7 @@ def main(ut, coordinator, ms, cs, scenario="full"):
     disk_policy = scenario == "disk-policy"
     # The unified runner gives single-node cases a shared identity path. Here each simulated node owns its YAML path.
     os.environ.pop("KYTE_NODE_CONFIG_DIR", None)
+    os.environ.pop("KYTE_CPU_LOCK_FILE", None)
     with tempfile.TemporaryDirectory(prefix="blob-cluster.") as tmp, ExitStack() as resources:
         path = Path(tmp)
 
@@ -159,13 +160,19 @@ def main(ut, coordinator, ms, cs, scenario="full"):
             if line == "EMPTY":
                 expected = set()
                 disk_count = 4 if disk_policy else 16
+                cpus = physical_cpus()
                 for i in range(disk_count):
                     node = path / f"node{i % (3 if disk_policy else 15)}"
                     data = path / f"d{i}" / "data"
                     create_image(data, 64)
                     name = f"cs{i}"
                     config = path / f"{name}.yml"
-                    config.write_text(f"coordinator-endpoints: [{addr}]\nport: 0\ndisk-data-dir: {data}\n"
+                    # Emulated hosts have independent CPU reservations, including after restart.
+                    node.mkdir(exist_ok=True)
+                    # Spread independent hosts across the runner. CS chooses the extra disk's CPU on node 0.
+                    owner = cpus[i % len(cpus)] if i < disk_count - 1 else "auto"
+                    config.write_text(f"cpu-lock-file: {simulated_cpu_pool(node, name)}\ncpu: {owner}\n"
+                                      f"coordinator-endpoints: [{addr}]\nport: 0\ndisk-data-dir: {data}\n"
                                       f"disk-meta-dir: {data.parent / 'data.meta'}\nnode-config-dir: {node / 'identity'}\n"
                                       f"spdk-memory-mib: 128\nheartbeat-interval-seconds: {1 if disk_policy else 10}\n")
                     proc = start(name, [cs, "--config", config, "--format-spdk"])

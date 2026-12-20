@@ -98,7 +98,23 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
     ProcessResourceReport resources;
     result = ProcessResources::Inspect(config, resources);
     if (!result.ok()) return Report(result);
-    if (mode == Action::Dump || mode == Action::Json) {
+    const bool dump = mode == Action::Dump || mode == Action::Json;
+    ProcessResources placement;
+    if (!dump && !config.check_only) {
+      result = placement.Apply(config, resources);
+      if (!result.ok()) return Report(result);
+    }
+    // Only the reservation winner knows its final CPUs. Publish those exact values
+    // to startup logs and the dashboard, preserving the requested registry snapshot.
+    auto& policy = config.placement;
+    if (policy.owner_cpu < 0) config.origins["cpu"] = ConfigOrigin::Derived;
+    if (policy.helper_cpus.empty()) config.origins["helper-cpus"] = ConfigOrigin::Derived;
+    if (policy.numa_node != resources.numa_node) config.origins["numa-node"] = ConfigOrigin::Derived;
+    if (policy.numa_node >= 0) config.spdk.numa_node = resources.numa_node;
+    policy.owner_cpu = resources.owner_cpu;
+    policy.numa_node = resources.numa_node;
+    policy.helper_cpus = resources.helper_cpus;
+    if (dump) {
       auto rows = ChunkServerConfigLoader::Settings(config);
       rows.push_back({"owner-cpu", std::to_string(resources.owner_cpu), "derived"});
       rows.push_back(
@@ -127,9 +143,6 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
       topology = &mock;
     }
     if (config.check_only) return 0;
-    ProcessResources placement;
-    result = placement.Apply(config, resources);
-    if (!result.ok()) return Report(result);
     if (!kytestore::memory::SetBudgetLimit(config.memory.limit_bytes)) return Report({Code::kOutOfMemory, {}});
     kytestore::memory::Reservation runtime;
     if (!runtime.Acquire(config.memory.runtime_reserve_bytes)) return Report({Code::kOutOfMemory, {}});

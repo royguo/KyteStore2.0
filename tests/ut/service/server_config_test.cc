@@ -20,6 +20,18 @@ class ConfigTest {
   static void Run() {
     ChunkServerConfig c;
     {
+      assert(Parse({"0"}, c).ok() && !c.placement.rtc_smt && c.placement.owner_cpu == -1);
+      assert(Parse({"0", "--cpu=auto", "--helper-cpus=auto", "--numa-node=auto", "--rtc-smt",
+                    "--cpu-lock-file=/tmp/local.cpu"},
+                   c, {{"KYTE_CPU_LOCK_FILE", "/run/lock/global"}, {"KYTE_RTC_SMT", "false"}})
+                 .ok());
+      assert(c.placement.rtc_smt && c.placement.cpu_lock_file == "/tmp/local.cpu" && c.placement.helper_cpus.empty());
+      assert(!ChunkServerConfigLoader::AssignOnline(c, "rtc-smt", "false", true, true).ok());
+      assert(!Parse({"0", "--rtc-smt=2"}, c).ok());
+      assert(!Parse({"0", "--cpu-lock-file=relative"}, c).ok());
+      assert(!Parse({"0", "--cpu-lock-file="}, c).ok());
+    }
+    {
       using kytestore::admission::Mode;
       assert(Parse({"0", "--memory-limit-mib=4096", "--cpus=2"}, c).ok());
       assert(c.rpc.admission.backpressure == Mode::Auto && c.spdk.max_inflight_io == 64);

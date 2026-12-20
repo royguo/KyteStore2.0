@@ -319,7 +319,7 @@ def membership_cs(binary, coordinators):
         create_image(data, 128)
         args = [binary, *disk_args(data, path / "meta"), *SDK_CONTRACT_RATES, "--spdk-chunk-mib=8",
                 "--format-spdk", f"--node-config-dir={path / 'node'}", f"--coordinator-endpoints={coordinators}",
-                "--heartbeat-interval-seconds=1"]
+                f"--cpu-lock-file={path / 'cpu.lock'}", "--heartbeat-interval-seconds=1"]
         log_path = path / "cs.log"
         with log_path.open("w") as log:
             cs = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)

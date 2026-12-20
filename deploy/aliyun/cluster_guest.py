@@ -132,13 +132,19 @@ def wait_for(check, seconds):
             time.sleep(2)
 
 
-def affinity(name, cpus):
-    # Reserve the last 16 vCPUs on the i5 for FDB, CO and the OS. Each CS gets its own CPU set.
+def affinity(name, cpus, cpu_root=Path("/sys/devices/system/cpu")):
+    # Keep the i5 control-plane masks unchanged. All disks see the same storage pool.
     if len(cpus) < 64:
         raise ValueError("expected 64 vCPUs on a storage host")
     start, size = {"fdb": (48, 8), "coordinator": (56, 2)}.get(name, (0, 0))
     if name.startswith("cs-"):
-        start, size = int(name[3:]) * 12, 12
+        # Reserve physical siblings too, even when the guest numbers SMT threads in separate ranges.
+        cores = {cpu: (cpu_root / f"cpu{cpu}/topology/thread_siblings_list").read_text().strip() for cpu in cpus}
+        reserved = {cores[cpu] for cpu in cpus[48:]}
+        pool = [cpu for cpu in cpus[:48] if cores[cpu] not in reserved]
+        if not pool:
+            raise ValueError("no CPU outside the control plane and OS reservation")
+        return " ".join(map(str, pool))
     return " ".join(map(str, cpus[start:start+size]))
 
 

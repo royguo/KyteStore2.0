@@ -75,6 +75,7 @@ class AioServer:
         log_path = self.root / f"server-{self.starts}.log"
         self.logs.append(log_path)
         defaults = [f"--node-config-dir={self.image_directory / 'node-config'}",
+                    f"--cpu-lock-file={self.image_directory / 'cpu.lock'}",
                     "--chunk-meta-checkpoint-interval-us=0", "--request-timeout-us=500000", "--metrics-interval-seconds=1"]
         if self.binary.name == "chunkserver_chaos":
             # Keep injected IO ordinals deterministic. Scrub-specific trials enable the task explicitly.

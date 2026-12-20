@@ -70,6 +70,8 @@ enum class ChunkServerConfigLoader::Key {
   Cpus,
   Backpressure,
   Cpu,
+  RtcSmt,
+  CpuLockFile,
   Helpers,
   Numa,
   DiskDataDir,
@@ -180,13 +182,18 @@ std::span<const ChunkServerConfigLoader::Option> ChunkServerConfigLoader::Option
       {Key::SpdkHandleCache, "spdk-handle-cache-mib", "storage", "Memory limit for cached SPDK handles", "integer",
        "MiB"},
       {Key::FdReserve, "fd-reserve", "storage", "File descriptors reserved outside the disk backend", "integer", ""},
-      {Key::Cpus, "cpus", "placement", "CPU budget including the RTC owner, zero keeps static defaults", "integer",
-       "cores"},
+      {Key::Cpus, "cpus", "placement", "Logical CPU budget including shared helpers, zero keeps static IO defaults",
+       "integer", "cores"},
       {Key::Backpressure, "backpressure", "admission", "Adaptive foreground admission: off, observe or auto", "string",
        ""},
-      {Key::Cpu, "cpu", "placement", "Logical CPU of the disk owner", "string", ""},
-      {Key::Helpers, "helper-cpus", "placement", "Comma separated logical CPUs for helper threads", "string", ""},
-      {Key::Numa, "numa-node", "placement", "Preferred NUMA node", "string", ""},
+      {Key::Cpu, "cpu", "placement", "Exclusive logical CPU of the disk owner or auto", "string", ""},
+      {Key::RtcSmt, "rtc-smt", "placement", "Permit RTCs to use free SMT siblings after whole cores are exhausted",
+       "bool", "", true},
+      {Key::CpuLockFile, "cpu-lock-file", "placement", "Absolute path of the shared host CPU reservation file",
+       "string", ""},
+      {Key::Helpers, "helper-cpus", "placement", "Comma separated helper CPUs or auto for one shared physical core",
+       "string", ""},
+      {Key::Numa, "numa-node", "placement", "Preferred NUMA node or auto for storage locality", "string", ""},
       {Key::DiskDataDir, "disk-data-dir", "storage", "Directory containing the disk data image", "string", ""},
       {Key::DiskMetaDir, "disk-meta-dir", "storage", "Directory for the disk journal and checkpoints", "string", ""},
       {Key::Format, "format-spdk", "storage", "Format the SPDK image during startup", "bool", "", true},
@@ -332,6 +339,18 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
       return {Code::kInvalidArgument, "backpressure must be off, observe or auto"};
     return {};
   }
+  if (key == Key::CpuLockFile) {
+    if (text.empty() || text.front() != '/' || text.back() == '/' || text.find('\0') != text.npos)
+      return {Code::kInvalidArgument, "cpu-lock-file requires an absolute file path"};
+    c.placement.cpu_lock_file = text;
+    return {};
+  }
+  if (text == "auto" && (key == Key::Cpu || key == Key::Helpers || key == Key::Numa)) {
+    if (key == Key::Cpu) c.placement.owner_cpu = -1;
+    if (key == Key::Helpers) c.placement.helper_cpus.clear();
+    if (key == Key::Numa) c.placement.numa_node = -1;
+    return {};
+  }
   if (key == Key::Helpers) {
     if (text.empty()) return {Code::kInvalidArgument, "empty helper CPU list"};
     c.placement.helper_cpus.clear();
@@ -351,7 +370,7 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
     return {};
   }
   if (key == Key::Format || key == Key::Hugepages || key == Key::NoDmaCache || key == Key::AioInterrupts ||
-      key == Key::CheckOnly) {
+      key == Key::CheckOnly || key == Key::RtcSmt) {
     if (text != "true" && text != "false" && text != "1" && text != "0")
       return {Code::kInvalidArgument, "boolean requires true/false or 1/0"};
     const bool value = text == "true" || text == "1";
@@ -360,6 +379,7 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
     if (key == Key::NoDmaCache) c.spdk.cache_dma_buffers = !value;
     if (key == Key::AioInterrupts) c.spdk.aio_interrupts = value;
     if (key == Key::CheckOnly) c.check_only = value;
+    if (key == Key::RtcSmt) c.placement.rtc_smt = value;
     return {};
   }
   const bool foreground_rate = key == Key::ControlQps || key == Key::ReadQps || key == Key::WriteQps ||
@@ -1056,6 +1076,10 @@ std::string ChunkServerConfigLoader::Value(const ChunkServerConfig& c, Key k) {
       return c.placement.owner_cpu < 0 ? "auto" : number(c.placement.owner_cpu);
     case Key::Numa:
       return c.placement.numa_node < 0 ? "auto" : number(c.placement.numa_node);
+    case Key::RtcSmt:
+      return c.placement.rtc_smt ? "true" : "false";
+    case Key::CpuLockFile:
+      return c.placement.cpu_lock_file;
     case Key::Helpers: {
       std::string out;
       for (auto cpu : c.placement.helper_cpus) {

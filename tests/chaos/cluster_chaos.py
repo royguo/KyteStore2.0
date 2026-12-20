@@ -20,7 +20,7 @@ import traceback
 from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ut/integration"))
-from aio_image import create_image, disk_args
+from aio_image import create_image, disk_args, physical_cpus
 import mysql_fixture
 import postgres_fixture
 from run_coordinator import TEST_CLUSTER_ID, call, wait_placement_disks, wait_ready
@@ -49,6 +49,7 @@ class Cluster:
                  disk_start_timeout_s=40, disk_count=7, second_metaserver=True, ms_options=()):
         self.build, self.env, self.scratch, self.output = build, env, scratch, output
         self.disks = [f"cs{i}" for i in range(disk_count)]
+        self.cpus = physical_cpus()
         self.roles = ["coordinator", "ms", *(["ms2"] if second_metaserver else []), *self.disks]
         self.live, self.ids, self.generations = {}, {}, {}
         self.reservations = {}
@@ -131,9 +132,14 @@ class Cluster:
                 args.extend(["--unit-capacity-bytes=131072", "--redo-capacity-bytes=131250"])
         else:
             disk = self.scratch / role
+            # Each logical host gets a separate CPU lock file even when the cluster fits on one test machine.
             args = ["kytestore_chunkserver", *disk_args(disk / "data", port=port), self.seeds,
+                    f"--cpu-lock-file={disk / 'cpu.lock'}",
                     f"--node-config-dir={disk / 'identity'}", "--heartbeat-interval-seconds=10",
                     "--spdk-memory-mib=128", *self.disk_options]
+            # Without a per-host mask all emulated disks would choose the same first CPU.
+            if not any(arg.split("=", 1)[0] == "--cpu" for arg in self.disk_options):
+                args.append(f"--cpu={self.cpus[self.disks.index(role) % len(self.cpus)]}")
             if gen == 1:
                 args.append("--format-spdk")
         args[0] = self.build / args[0]

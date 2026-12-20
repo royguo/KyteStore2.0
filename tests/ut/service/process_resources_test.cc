@@ -40,17 +40,22 @@ class ResourceTest {
     const std::string_view arguments[] = {"0", data, meta};
     ChunkServerConfig config;
     assert(ChunkServerConfigLoader::Parse(arguments, config, [](auto) { return std::nullopt; }).ok());
+    config.placement.cpu_lock_file = directory + "/cpu.lock";
     ProcessResourceReport report;
     assert(ProcessResources::Inspect(config, report).ok());
     assert(CPU_ISSET(report.owner_cpu, &original));
     {
       ProcessResourceReport budgeted;
       config.placement.cpus = 1;
-      assert(ProcessResources::Inspect(config, budgeted).ok());
-      assert(budgeted.shared_cpu && budgeted.helper_cpus.size() == 1 &&
-             int(budgeted.helper_cpus.front()) == budgeted.owner_cpu);
+      assert(ProcessResources::Inspect(config, budgeted).code == Code::kInvalidArgument);
+      assert(!std::filesystem::exists(config.placement.cpu_lock_file));
       config.placement.cpus = report.allowed_cpus.size() + 1;
       assert(ProcessResources::Inspect(config, budgeted).code == Code::kInvalidArgument);
+      config.placement.cpus = 2;
+      assert(ProcessResources::Inspect(config, budgeted).ok() && budgeted.helper_cpus.size() == 1);
+      config.placement.helper_cpus = {report.allowed_cpus.front(), report.allowed_cpus.back()};
+      assert(ProcessResources::Inspect(config, budgeted).code == Code::kInvalidArgument);
+      config.placement.helper_cpus.clear();
       config.placement.cpus = 0;
     }
     assert(report.required_fds <= report.fd_limit && report.helper_cpus.size() > 0);
@@ -107,6 +112,22 @@ class ResourceTest {
     assert(::sched_getaffinity(0, sizeof(restored), &restored) == 0);
     assert(CPU_EQUAL(&restored, &original));
     assert(kytestore::ThreadPlacement::BindHelper("ignored") == 0);
+    // Another process can complete startup after preflight. Re-plan instead of pinning a stale selection.
+    {
+      cpu::Reservation first;
+      cpu::Placement bound;
+      assert(first.Acquire(config.placement.cpu_lock_file, report.topology, {}, bound).ok());
+      assert(bound.owner == report.owner_cpu);
+      ProcessResources later;
+      const auto result = later.Apply(config, report);
+      if (report.topology.cores.size() >= 3) {
+        assert(result.ok() && report.owner_cpu != bound.owner);
+        assert(::sched_getcpu() == report.owner_cpu);
+      } else {
+        assert(result.code == Code::kBusy && report.owner_cpu == bound.owner);
+      }
+    }
+    assert(::sched_getaffinity(0, sizeof(restored), &restored) == 0 && CPU_EQUAL(&restored, &original));
     // Kernel policy may be prohibited in a container; exercise explicit binding
     // when available and the precise error path otherwise, always restoring it.
     assert(ProcessResources::Inspect(config, report).ok());

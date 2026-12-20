@@ -147,10 +147,21 @@ class ClusterTest(unittest.TestCase):
             (p / "memory.max").write_text(str(1<<30))
             with self.assertRaises(ValueError):
                 observe.cs_memory_budget(75, p, p, 4)
-        assigned = [guest.affinity(role, list(range(64))).split() for role in
-                    ["cs-0", "cs-1", "cs-2", "cs-3", "fdb", "coordinator"]]
-        self.assertEqual([len(group) for group in assigned], [12]*4 + [8, 2])
-        self.assertEqual(len(set(sum(assigned, []))), 58)
+
+    def test_disk_cpu_pool_excludes_control_plane_siblings(self):
+        cpus = list(range(64))
+        with tempfile.TemporaryDirectory() as tmp:
+            for smt in (False, True):
+                for cpu in cpus:
+                    topology = Path(tmp) / f"cpu{cpu}/topology"
+                    topology.mkdir(parents=True, exist_ok=True)
+                    siblings = f"{cpu % 32},{cpu % 32 + 32}" if smt else str(cpu)
+                    (topology / "thread_siblings_list").write_text(siblings + "\n")
+                expected = cpus[:16] + cpus[32:48] if smt else cpus[:48]
+                for i in range(4):
+                    self.assertEqual(guest.affinity(f"cs-{i}", cpus, Path(tmp)), " ".join(map(str, expected)))
+                self.assertEqual(guest.affinity("fdb", cpus), "48 49 50 51 52 53 54 55")
+                self.assertEqual(guest.affinity("coordinator", cpus), "56 57")
 
     def test_private_bundle_can_run_under_the_service_user(self):
         with tempfile.TemporaryDirectory() as tmp:

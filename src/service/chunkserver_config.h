@@ -61,17 +61,6 @@ struct ChunkServerConfig {
                                      !StoresChunksInFiles(), repair.scrub_interval_us, membership.interval_seconds);
   }
 };
-struct ProcessResourceReport {
-  int owner_cpu = -1;                  // CPU selected for the storage owner.
-  int numa_node = -1;                  // NUMA node selected for placement.
-  std::vector<unsigned> allowed_cpus;  // Logical CPUs permitted to this process.
-  std::vector<unsigned> helper_cpus;   // CPUs available for helper threads.
-  uint64_t fd_limit = 0;               // Process descriptor limit.
-  uint64_t open_fds = 0;               // Descriptors open at inspection.
-  uint64_t required_fds = 0;           // Projected descriptor requirement.
-  uint64_t cgroup_memory_limit = 0;    // Detected cgroup memory limit in bytes.
-  bool shared_cpu = false;             // Owner CPU is shared with other permitted work.
-};
 class ChunkServerConfigLoader {
  public:
   using Environment = std::function<std::optional<std::string>(std::string_view)>;
