@@ -58,8 +58,34 @@ class ConfigTest {
              c.origins.at("backpressure") == ConfigOrigin::Derived);
       assert(Parse({"0", "--cpus=3", "--memory-limit-mib=4096", "--spdk-memory-mib=128"}, c).ok());
       assert(c.spdk.max_inflight_io == 32 && c.spdk.request_dma_mib == 128);
+      // All limits are per disk. An explicit RTC, transport, helper mask or
+      // partition count constrains only the settings that depend on it.
+      assert(Parse({"0", "--cpus=4", "--memory-limit-mib=4096"}, c).ok());
+      assert(c.placement.rtc_workers == 3 && c.spdk.memory_mib == 768 && c.spdk.request_dma_mib == 384);
+      assert(c.spdk.max_inflight_io == 96 && c.rpc.admission.max_inflight == 768 && c.spdk.aio_interrupts);
+      assert(c.origins.at("rtc-workers") == ConfigOrigin::Derived);
+      assert(Parse({"0", "--cpus=7", "--memory-limit-mib=8192", "--partition-count=12"}, c).ok());
+      assert(c.placement.rtc_workers == 6 && c.spdk.memory_mib == 1536 && c.spdk.request_dma_mib == 768);
+      assert(c.spdk.max_inflight_io == 120);
+      assert(Parse({"0", "--cpus=13", "--memory-limit-mib=16384"}, c).ok());
+      assert(c.placement.rtc_workers == 12 && c.spdk.memory_mib == 3072 && c.spdk.request_dma_mib == 1536);
+      assert(c.spdk.max_inflight_io == 240);
+      assert(Parse({"0", "--cpus=7", "--memory-limit-mib=2048"}, c).ok() && c.placement.rtc_workers == 2);
+      assert(Parse({"0", "--cpus=4", "--helper-cpus=4,5", "--memory-limit-mib=4096"}, c).ok());
+      assert(c.placement.rtc_workers == 2);
+      assert(Parse({"0", "--cpus=7", "--memory-limit-mib=8192", "--partition-count=3"}, c).ok());
+      assert(c.placement.rtc_workers == 3 && c.spdk.max_inflight_io == 96);
+      assert(Parse({"0", "--cpus=4", "--memory-limit-mib=4096", "--listen-transports=tcp,rdma", "--rdma-port=19001"}, c)
+                 .ok() &&
+             c.placement.rtc_workers == 1);
+      assert(Parse({"0", "--cpus=13", "--memory-limit-mib=16384", "--rtc-workers=2", "--io-depth=12",
+                    "--spdk-aio-interrupts=false"},
+                   c, {{"KYTE_RTC_WORKERS", "4"}})
+                 .ok());
+      assert(c.placement.rtc_workers == 2 && !c.spdk.aio_interrupts && c.spdk.max_inflight_io == 12);
+      assert(c.rpc.admission.max_inflight == 96 && c.spdk.memory_mib == 512);
       assert(Parse({"0", "--cpus=4", "--memory-limit-mib=4096", "--batch-pages=256"}, c).ok());
-      assert(c.spdk.max_inflight_io == 32 && c.spdk.memory_mib == 512);
+      assert(c.spdk.max_inflight_io == 48 && c.spdk.memory_mib == 768);
       assert(Parse({"0", "--backpressure=observe", "--max-read-qps=42", "--io-depth=12", "--cpus=2"}, c).ok());
       assert(c.rpc.admission.backpressure == Mode::Observe && c.rpc.admission.read.max_qps == 42);
       assert(c.rpc.admission.max_inflight == 96 && c.spdk.max_inflight_io == 12);
@@ -331,7 +357,7 @@ class ConfigTest {
     assert(too_small.code == Code::kInvalidArgument && too_small.message.find("minimum=9 MiB") != std::string::npos);
     assert(Parse({"0"}, c, {{"KYTE_REQUEST_DMA_MIB", "9"}}).ok());
     assert(c.spdk.request_dma_mib == 9);
-    assert(!c.spdk.aio_interrupts);
+    assert(c.spdk.aio_interrupts);
     static_assert(kytestore::client::ChunkCreateProfile::kDefaultCapacityBytes == 64ULL << 20);
     assert(SpdkOptionsValidator::LogicalCapacity(c.spdk) ==
            kytestore::client::ChunkCreateProfile::kDefaultCapacityBytes);

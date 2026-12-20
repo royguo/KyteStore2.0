@@ -4,7 +4,7 @@
   "description": "Physical allocation, storage-node balance, per-disk pressure and RPC latency. Filter by storage node or disk. Select a disk in a ranked panel to open its log tail.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "timezone": "browser",
   "editable": false,
   "refresh": "30s",
@@ -291,6 +291,86 @@
       "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "orientation": "horizontal", "displayMode": "basic", "showUnfilled": false, "text": {"titleSize": 13, "valueSize": 20}},
       "targets": [
         {"refId": "A", "expr": "topk(10, rate(kytestore_chunkserver_io_bytes_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[$__rate_interval]))", "legendFormat": "{{kyte_disk}} / {{operation}}", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 19,
+      "title": "Read RPC size distribution",
+      "type": "heatmap",
+      "description": "Successful read payloads per second by byte range. MultiReadChunk counts once with the combined successful payload.",
+      "gridPos": {"x": 0, "y": 60, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "options": {"calculate": false, "yAxis": {"unit": "bytes"}, "tooltip": {"show": true}, "legend": {"show": true}, "color": {"mode": "scheme", "scheme": "Blues", "steps": 64}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (le) (rate(kytestore_chunkserver_io_size_bytes_bucket{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",stage=\"request\",operation=\"read\"}[$__rate_interval]))", "legendFormat": "{{le}}", "instant": false, "range": true, "format": "heatmap"}
+      ]
+    },
+    {
+      "id": 20,
+      "title": "Append RPC size distribution",
+      "type": "heatmap",
+      "description": "Successful append payloads per second by byte range.",
+      "gridPos": {"x": 12, "y": 60, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "options": {"calculate": false, "yAxis": {"unit": "bytes"}, "tooltip": {"show": true}, "legend": {"show": true}, "color": {"mode": "scheme", "scheme": "Blues", "steps": 64}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (le) (rate(kytestore_chunkserver_io_size_bytes_bucket{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",stage=\"request\",operation=\"append\"}[$__rate_interval]))", "legendFormat": "{{le}}", "instant": false, "range": true, "format": "heatmap"}
+      ]
+    },
+    {
+      "id": 21,
+      "title": "Backend read size distribution",
+      "type": "heatmap",
+      "description": "Data reads submitted per second after page alignment, merging and cache hits. Includes reads on behalf of appends. Device drivers may split requests further.",
+      "gridPos": {"x": 0, "y": 68, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "options": {"calculate": false, "yAxis": {"unit": "bytes"}, "tooltip": {"show": true}, "legend": {"show": true}, "color": {"mode": "scheme", "scheme": "Blues", "steps": 64}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (le) (rate(kytestore_chunkserver_io_size_bytes_bucket{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",stage=\"backend_read\"}[$__rate_interval]))", "legendFormat": "{{le}}", "instant": false, "range": true, "format": "heatmap"}
+      ]
+    },
+    {
+      "id": 22,
+      "title": "Backend write size distribution",
+      "type": "heatmap",
+      "description": "Data writes submitted per second after page alignment and batching. Excludes background work without an RPC trace.",
+      "gridPos": {"x": 12, "y": 68, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "options": {"calculate": false, "yAxis": {"unit": "bytes"}, "tooltip": {"show": true}, "legend": {"show": true}, "color": {"mode": "scheme", "scheme": "Blues", "steps": 64}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (le) (rate(kytestore_chunkserver_io_size_bytes_bucket{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",stage=\"backend_write\"}[$__rate_interval]))", "legendFormat": "{{le}}", "instant": false, "range": true, "format": "heatmap"}
+      ]
+    },
+    {
+      "id": 23,
+      "title": "Mean I/O size",
+      "type": "timeseries",
+      "description": "Byte totals divided by observations across the selected disks. Compare the read RPC with each successful range and backend submission.",
+      "gridPos": {"x": 0, "y": 76, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (operation,stage) (rate(kytestore_chunkserver_io_size_bytes_sum{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[$__rate_interval])) / (sum by (operation,stage) (rate(kytestore_chunkserver_io_size_bytes_count{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[$__rate_interval])) > 0)", "legendFormat": "{{operation}} / {{stage}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 24,
+      "title": "Sparse disk space",
+      "type": "timeseries",
+      "description": "Allocated filesystem blocks, effective admission capacity before the write watermark and available mount space. Filter to one disk when mounts are shared.",
+      "gridPos": {"x": 12, "y": 76, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum(kytestore_chunkserver_disk_image_allocated_bytes{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Image blocks", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(kytestore_chunkserver_disk_admission_bytes{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Admission capacity", "instant": false, "range": true},
+        {"refId": "C", "expr": "sum(kytestore_chunkserver_disk_filesystem_available_bytes{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Available on mount", "instant": false, "range": true}
       ]
     }
   ]

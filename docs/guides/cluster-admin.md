@@ -117,6 +117,31 @@ sequenceDiagram
 
 The SQL Coordinator catalog requires schema version 7. Disk membership uses protocol KRS9. Before starting Coordinator on a version 6 catalog, run `schema apply` to install the plugin topology table. See the [Coordinator upgrade instructions](../design/coordinator.md). Deploy matching Coordinator, MS, CS, SDK and operator tools. For local diagnostics independent of AdminServer, see the [process dashboard guide](process-dashboard.md).
 
+## Inspect ChunkServer IO sizes
+
+Open **Metrics → ChunkServer I/O and capacity**. Select a storage node and disk, then compare the read and append RPC heatmaps with the backend read and write heatmaps over the same period. Each cell shows observations per second in a byte range. **Mean I/O size** divides the byte rate by the observation rate across the selected disks. **Sparse disk space** compares the blocks allocated to partition images with the admission budget and remaining filesystem space. Filter to one disk before interpreting free space on a shared mount.
+
+The CS exports `kytestore_chunkserver_io_size_bytes` as a cumulative histogram in OpenMetrics and Prometheus Remote Write. Each RTC updates its own fixed counters. The reporter sums them once per disk, including when `metrics-sample-every=0`. The `operation` label identifies the initiating `read` or `append` RPC. The `stage` label selects the observation.
+
+| Stage | What counts as one observation |
+| --- | --- |
+| `request` | One successful nonempty RPC payload. A MultiReadChunk frame contributes the combined length of its successful ranges. |
+| `multi_read_range` | One successful range in a MultiReadChunk frame. Failed ranges contribute to the existing failure counter. |
+| `backend_read` | One submitted page read for an RPC, including reads needed by appends. A tail-cache hit can complete without submitting a read. |
+| `backend_write` | One submitted page write for an append. A large call can submit many batches. |
+
+Backend sizes include page headers, alignment and merged gaps. Submissions count even if completion later fails. These metrics cover data IO associated with the RPC. Use host device counters to include metadata, background work and any splits or merges below SPDK or the file backend.
+
+For example, each 4 KiB CS page carries 4,082 payload bytes. A 4 KiB read often requires one 8 KiB backend submission. To see the share of backend reads up to and including 8 KiB across selected CS targets, use the cumulative bucket and count over the same interval.
+
+```promql
+sum(rate(kytestore_chunkserver_io_size_bytes_bucket{stage="backend_read",le=~"8192([.]0)?"}[5m]))
+/
+(sum(rate(kytestore_chunkserver_io_size_bytes_count{stage="backend_read"}[5m])) > 0)
+```
+
+The bounds include powers of two from 512 B through 8 MiB and extra page boundaries from 12 through 136 KiB. For example, the 68 KiB and 72 KiB buckets separate 17-page and 18-page reads. Subtract adjacent cumulative rates for a single size band. The `+Inf` bucket includes every observation. Use `_sum` divided by `_count` rates for the mean.
+
 ## Monitor NeoFS
 
 Open **Plugins → NeoFS** at `/plugins/neofs`. The live page reads local Prometheus. **Metrics → NeoFS** opens the historical Grafana dashboard. Select a filesystem by cluster ID, Namespace and filesystem ID. Select an NM for its own RPC and GC trends. Filesystem totals always follow the owner of shard zero.

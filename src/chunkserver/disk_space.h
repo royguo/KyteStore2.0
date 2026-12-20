@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
 
 #include "chunkserver/chunk_types.h"
@@ -26,21 +27,35 @@ class DiskSpace {
     // being released have already been counted. Reconcile before giving space back.
     if (used != previous + release) charged_.fetch_add(used - previous - release, std::memory_order_relaxed);
   }
-  DiskAllocationSpace Sample() const { return Space(charged_.load(std::memory_order_relaxed)); }
+  DiskAllocationSpace Sample() const { return Space(total_, charged_.load(std::memory_order_relaxed)); }
+  // Sample the backing filesystem off the RPC path. A preallocated image,
+  // blocks left behind by an old server, or other files on the mount can
+  // exhaust real storage before the Blobstores reach the disk watermark.
+  void ObserveBacking(uint64_t image_bytes, uint64_t allocated_bytes, uint64_t available_bytes) {
+    const auto remaining = image_bytes - std::min(image_bytes, allocated_bytes);
+    const auto free = std::min(remaining, available_bytes) / unit_;
+    const auto used = std::min(total_, charged_.load(std::memory_order_relaxed));
+    capacity_.store(used + std::min(total_ - used, free), std::memory_order_relaxed);
+  }
+  void BlockGrowth() { capacity_.store(0, std::memory_order_relaxed); }
+  DiskAllocationSpace Admission() const { return Space(Capacity(), charged_.load(std::memory_order_relaxed)); }
   bool Reserve(uint64_t growth, unsigned rate) {
     uint64_t old = charged_.load(std::memory_order_relaxed);
     do {
-      if (!Space(old).AllowsGrowth(rate, growth)) return false;
+      if (!Space(Capacity(), old).AllowsGrowth(rate, growth)) return false;
       if (!growth) return true;
     } while (!charged_.compare_exchange_weak(old, old + growth, std::memory_order_relaxed));
     return true;
   }
 
  private:
-  DiskAllocationSpace Space(uint64_t charged) const {
-    return {total_, charged >= total_ ? 0 : total_ - charged, unit_};
+  uint64_t Capacity() const { return std::min(total_, capacity_.load(std::memory_order_relaxed)); }
+  DiskAllocationSpace Space(uint64_t total, uint64_t charged) const {
+    return {total, charged >= total ? 0 : total - charged, unit_};
   }
-  uint64_t unit_ = 0, total_ = 0;
-  std::atomic<uint64_t> charged_{0};
+  uint64_t unit_ = 0;                           // Bytes in a Blobstore allocation unit.
+  uint64_t total_ = 0;                          // Disk-wide units after deducting all partition metadata.
+  std::atomic<uint64_t> charged_{0};            // Live and reserved units across RTCs.
+  std::atomic<uint64_t> capacity_{UINT64_MAX};  // Effective allocation ceiling at the last sample.
 };
 }  // namespace kyte::v2::local

@@ -18,6 +18,7 @@ import time
 class StartupTest:
     def __init__(self, server, binary, build):
         self.server_binary, self.binary = server, binary
+        self.cs_bench = Path(build) / "cs_bench"
         self.root = Path(tempfile.mkdtemp(prefix="startup-process.", dir=build))
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("KYTE_")}
         self.env["KYTE_NODE_CONFIG_DIR"] = str(self.root / "node-config")
@@ -115,6 +116,17 @@ class StartupTest:
         assert settings["cpu"]["value"] not in settings["helper-cpus"]["value"].split(",")
         assert settings["helper-cpus"]["value"] != "auto"
         assert not meta.exists(), "configuration dump created the metadata directory"
+        # A legacy disk or a small, freshly formatted image is limited to one
+        # RTC even if the supplied CPU budget could run several workers.
+        if len(self.cores) >= 3:
+            for mode in ([], ["--format-spdk"]):
+                trial = self.command(base + [*mode, "--cpus=3", "--memory-limit-mib=4096", "--dump-config=json"])
+                assert trial.returncode == 0, trial.stdout
+                values = {row["name"]: row["value"] for row in json.loads(trial.stdout)["settings"]}
+                assert values["rtc-workers"] == values["partition-count"] == "1"
+                assert "," not in values["rtc-cpus"] and values["io-depth"] == "64"
+                self.reject(base + [*mode, "--cpus=3", "--rtc-workers=2", "--dump-config=json"],
+                            "exceeds partition count")
         self.reject(base + ["--dump-config", "--check-config"], "multiple diagnostic actions")
         self.reject(["0", f"--disk-data-dir={data}"], "both required")
         self.reject(["0", f"--disk-meta-dir={meta}"], "both required")
@@ -295,6 +307,61 @@ class StartupTest:
         subprocess.run([self.binary, "--case", "sdk", "verify", port], check=True, timeout=30, env=self.env)
         self.stop()
 
+    def partition_reclaim(self):
+        # Each burst lands on a different hash partition. A single partition
+        # could reuse the same leaked blocks and conceal the regression.
+        data = self.root / "sparse-data"
+        image = create_image(data, 128)
+        with image.open("r+b") as f:
+            os.posix_fallocate(f.fileno(), 0, image.stat().st_size)
+        owners = min(3, len(self.cores) - 1)
+        args = disk_args(data) + ["--partition-count=3", f"--cpus={owners+1}", "--io-depth=auto",
+                                  "--memory-limit-mib=4096", "--metrics-interval-seconds=1",
+                                  "--metrics-sample-every=0"]
+        port = self.start([*args, "--format-spdk"], {})
+
+        def allocated():
+            return sum(f.stat().st_blocks * 512 for f in data.glob("device.img*"))
+
+        def measure():
+            raw = self.admin_request(path="/metrics")
+            result = {key: float(v) for key, v in re.findall(
+                r"^kytestore_chunkserver_(disk_\w+_bytes|metadata_records)(?:\{[^}]*\})? (\S+)", raw, re.M)}
+            for metric, stage, value in re.findall(
+                    r'^kytestore_chunkserver_io_size_bytes_(count|sum)\{[^}]*operation="append",stage="(\w+)"\} (\S+)',
+                    raw, re.M):
+                result[stage + "_" + metric] = float(value)
+            return result
+
+        baseline = allocated()
+        assert baseline < 16 << 20, "format retained the preallocated primary image"
+        for batch, key in enumerate((1100, 1201, 1300), 1):  # Partitions 1, 2 and 0 respectively.
+            subprocess.run([self.cs_bench, "append", "--endpoint", f"127.0.0.1:{port}", "--first-id", str(key),
+                            "--operations", "12", "--workers", "1", "--bytes", str(4 << 20)],
+                           check=True, timeout=30, env=self.env)
+            deadline = time.monotonic() + 18
+            while f"physical_deleted chunk={key} " not in self.log.read_text():
+                assert self.server.poll() is None and time.monotonic() < deadline, self.log.read_text()
+                time.sleep(.05)
+            # A standalone primary has no Coordinator heartbeat to refresh its usage.
+            time.sleep(1.2)
+            m = measure()
+            # All owners contribute once even with latency sampling disabled. A large
+            # payload spans multiple physical batches and carries CS page headers.
+            assert m["request_count"] == batch * 12 and m["request_sum"] == batch * (48 << 20), m
+            assert m["backend_write_count"] > m["request_count"] and m["backend_write_sum"] > m["request_sum"], m
+            assert not m["metadata_records"] and not m["disk_physical_used_bytes"], m
+            assert m["disk_free_bytes"] == m["disk_usable_bytes"], m
+            assert allocated() < baseline + (4 << 20), (key, allocated(), baseline)
+        self.stop()
+        self.start(args, {})
+        time.sleep(1.2)
+        m = measure()
+        assert m["request_count"] == 0 and m["backend_write_count"] == 0, m
+        assert m["disk_image_allocated_bytes"] < baseline + (4 << 20), m
+        assert m["disk_admission_bytes"] == m["disk_usable_bytes"] and m["disk_filesystem_available_bytes"] > 0, m
+        self.stop()
+
     def failed_listener_cleanup(self):
         directory = self.root / "listener-failure"
         create_image(directory)
@@ -314,6 +381,7 @@ class StartupTest:
             self.shared_node()
             self.rtc_capacity()
             self.backend()
+            self.partition_reclaim()
             self.failed_listener_cleanup()
         except BaseException:
             print(f"Startup evidence retained at {self.root}", file=sys.stderr)

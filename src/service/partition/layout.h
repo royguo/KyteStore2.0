@@ -9,6 +9,9 @@ namespace kyte::v2::local {
 struct DiskLayout {
   mutable MetadataBudget::Shared metadata;
   static constexpr const char* kFile = "partitions.v1";
+  static std::string Image(const std::string& base, unsigned p) {
+    return p ? base + ".part-" + std::to_string(p) : base;
+  }
   static unsigned Derive(uint64_t bytes, unsigned gib) {
     const uint64_t target = uint64_t(gib) << 30;
     return target ? std::clamp<uint64_t>((bytes / target) + (bytes % target >= target / 2), 1,

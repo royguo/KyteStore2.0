@@ -75,6 +75,25 @@ def verify_queries(promtool, work):
     check("Disk utilization distribution", 0, [], node="absent")
     check("Physical disk space", 1, value(0), disk="1")
 
+    # Two successful read calls contribute four merged ranges and one backend submission.
+    io = dict(job="kytestore", kyte_role="cs", kyte_node="n", kyte_disk="0")
+    means = []
+    for title, op, stage, step, size in (
+            ("Read RPC", "read", "request", 60, 4096), ("Append RPC", "append", "request", 30, 1024),
+            ("Backend read", "read", "backend_read", 30, 8192),
+            ("Backend write", "append", "backend_write", 30, 4096), ("", "read", "multi_read_range", 120, 2048)):
+        labels = dict(io, operation=op, stage=stage)
+        series("kytestore_chunkserver_io_size_bytes_sum", labels, f"0+{step*size}x4")
+        series("kytestore_chunkserver_io_size_bytes_count", labels, f"0+{step}x4")
+        series("kytestore_chunkserver_io_size_bytes_bucket", dict(labels, le=str(size)), f"0+{step}x4")
+        means.append((f'{{operation="{op}",stage="{stage}"}}', size))
+        if title:
+            check(title + " size distribution", 0, [(f'{{le="{size}"}}', step / 30)])
+    check("Mean I/O size", 0, means)
+    check("Mean I/O size", 0, [], disk="1")
+    for idx, metric in enumerate(("image_allocated", "admission", "filesystem_available")):
+        series(f"kytestore_chunkserver_disk_{metric}_bytes", io, f"{idx+1}+0x4")
+        check("Sparse disk space", idx, value(idx+1))
     # Two active disks complete 15 and 135 calls per interval. All 15 on the first disk fail.
     for idx, step in enumerate((15, 135, 0)):
         labels = {"job": "kytestore", "kyte_role": "cs", "kyte_node": "n", "kyte_disk": str(idx)}

@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import re
+from typing import Union
 
 
 @dataclass(frozen=True)
@@ -57,7 +58,7 @@ class Tuning:
     sdk_rpc_depth: int = 64    # Maximum concurrent physical RPCs across one SDK's target disks.
     sdk_memory_mib: int = 512  # Managed memory shared by all handles in one SDK, in MiB.
     cs_memory_percent: int = 50  # Percent of effective host RAM for CS, including its RSS allowance.
-    io_depth: int = 32         # Maximum outstanding backend data I/Os per CS process.
+    io_depth: Union[int, str] = "auto"  # Per-disk queue depth from CS budgets, or a positive override.
 
 
 @dataclass(frozen=True)
@@ -113,7 +114,7 @@ def workload(append_start, append_seconds, first_read):
 
 NET_START, NET_END = 10, 75
 MINI = Profile(MODE, ZONE, CS, CONTROL, CLIENT, 4, AIO_GIB, 0, workload(90, 300, 455),
-               Tuning(lanes_per_client=32, sdk_workers=2, aio_completion="poll", sdk_memory_mib=768))
+               Tuning(lanes_per_client=32, sdk_workers=2, aio_completion="eventfd", sdk_memory_mib=768))
 SINGLE = Profile("single", "cn-hangzhou-j", SOLO, SOLO, SOLO, 1, 768, 1, workload(10, 120, 175),
                  Tuning(lanes_per_client=16, sdk_workers=2, aio_completion="eventfd", sdk_rpc_depth=32))
 I5 = Role("cs", 1, "ecs.i5.16xlarge", 64, 512, 160, "", 3576, 4)
@@ -121,7 +122,7 @@ MIXED = replace(I5, name="mixed", count=3, fdb_gib=500)
 MS = Role("ms", 3, "ecs.g9i.4xlarge", 16, 64, 12, "")
 STANDARD = Profile("standard-cluster", ZONE, I5, MIXED, replace(I5, name="client", count=2), 4, 2048, 3,
                    workload(90, 180, 335) + (Phase("pread_512k", "pread", 645, 120, STRIPE),),
-                   Tuning(64, 4, "poll", sdk_memory_mib=1024, cs_memory_percent=75), MS)
+                   Tuning(64, 4, "eventfd", sdk_memory_mib=1024, cs_memory_percent=75), MS)
 FULL = replace(STANDARD, mode="full-cluster", storage=replace(I5, count=6), load=replace(STANDARD.load, count=4),
                replica_count=0)
 PROFILES = {p.mode: p for p in (MINI, SINGLE, STANDARD, FULL)}

@@ -69,6 +69,7 @@ Record the effective settings and baseline for the same workload before editing 
 
 | Observation | Setting or action | Verification |
 |---|---|---|
+| Size one CS per disk | Start with `--cpus` and `--memory-limit-mib`. Check [derived RTC, depth and DMA limits](docs/guides/configuration.md#size-a-chunkserver-and-control-backpressure) before startup. | Compare [RPC and backend I/O sizes](docs/guides/cluster-admin.md#inspect-chunkserver-io-sizes) and per-RTC load. Preserve the formatted partition count. |
 | SDK queues grow with idle CPU and NIC | Check `max_inflight_rpcs`, `io_threads` and `connections_per_disk`. Raise one bound while staying within `max_memory_bytes`. | Compare queue delay and completion rate per disk. Stop when throughput levels off. |
 | Intermittent slow reads | Compare `read_source_timeout_ms` with the end-to-end `read_timeout_ms`. Inspect individual CS latency and retry counters first. | Report source changes and final read outcomes separately. |
 | Requested RDMA | TCP is the default preference. Check both endpoints and the SDK's `transport_protocol`. Follow [transport setup](docs/design/service-discovery.md#chunkserver-data-transports). | Find `chunk_transport_connected` and any `chunk_transport_fallback` in the SDK log. Report the negotiated transport. |

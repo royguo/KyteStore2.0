@@ -183,7 +183,7 @@ cmake --build build-spdk -j4
 
 ## ChunkServer storage target
 
-The standalone server uses SPDK AIO over one preprovisioned image per process. Supply the service port and two static directory options. The same paths can be set through `KYTE_DISK_DATA_DIR` and `KYTE_DISK_META_DIR`. Command-line values take precedence. Raw NVMe targets are currently disabled.
+The standalone server uses SPDK AIO over a primary `device.img` per process. First format creates the additional sparse images for a [partitioned disk](../guides/configuration.md#size-a-chunkserver-and-control-backpressure). Keep all images with their matching metadata. Supply the service port and two static directory options. The same paths can be set through `KYTE_DISK_DATA_DIR` and `KYTE_DISK_META_DIR`. Command-line values take precedence. Raw NVMe targets are currently disabled.
 
 | Option | Scope | Contents |
 |---|---|---|
@@ -191,13 +191,13 @@ The standalone server uses SPDK AIO over one preprovisioned image per process. S
 | `--disk-meta-dir` | One disk | The matching `disk.conf`, chunk operation journal and chunk meta checkpoints. First initialization can create this directory. Keep it paired with its image across restarts. |
 | `--node-config-dir` | One node | The shared `chunkserver.conf` for all disk processes on the node. Defaults to `/var/lib/kytestore`. |
 
-Use distinct directories on persistent filesystems that support direct I/O. Data and metadata can share a filesystem. If they do, reserve free filesystem space outside the image for metadata growth. The server checks the on-image identity against the disk metadata at startup. [Metadata capacity](chunk-layout.md#disk-metadata-capacity) · [Startup validation](../../src/service/process_resources.cc)
+Use distinct directories on persistent filesystems that support direct I/O. Multi-partition disks also require Linux file hole punching. Data and metadata can share a filesystem. If they do, reserve free filesystem space outside the image for metadata growth. The server checks the on-image identity against the disk metadata at startup. [Metadata capacity](chunk-layout.md#disk-metadata-capacity) · [Startup validation](../../src/service/process_resources.cc)
 
 ```sh
 # Set TMPDIR to a filesystem that supports direct I/O.
 disk_dir=$(mktemp -d "${TMPDIR:-/tmp}/kyte-aio.XXXXXX")
 mkdir "$disk_dir/data"
-fallocate -l 256M "$disk_dir/data/device.img"
+truncate -s 256M "$disk_dir/data/device.img"
 export KYTE_DISK_DATA_DIR="$disk_dir/data" KYTE_DISK_META_DIR="$disk_dir/meta"
 export KYTE_NODE_CONFIG_DIR="$disk_dir/node"
 ./build-spdk/kytestore_chunkserver 19000 --check-config
@@ -207,7 +207,7 @@ export KYTE_NODE_CONFIG_DIR="$disk_dir/node"
 ./build-spdk/kytestore_chunkserver 19000
 ```
 
-The disk owner polls outstanding SPDK operations by default. Once idle, it sleeps for up to `idle-poll-us` (50 µs by default), and a new submission wakes it immediately. On Linux SPDK AIO, the startup option `--spdk-aio-interrupts` selects completion events to reduce CPU consumption. With that option and a positive idle interval, the owner waits on SPDK's completion descriptor instead of repeatedly checking a pending IO. Setting `idle-poll-us=0` requests continuous polling. Both paths submit and complete on the same owner. [Disk owner implementation](../../src/chunkserver/spdk_chunk.cc) · Measured latency and CPU (historical, `v2.0.2:docs/benchmarks/chunkserver-io.md#foreground-io`)
+Linux SPDK AIO defaults to completion events. With a positive `idle-poll-us` (50 µs by default) each RTC waits on SPDK's completion descriptor. A new submission wakes it immediately. Use `--spdk-aio-interrupts=false` to poll outstanding operations. Setting `idle-poll-us=0` requests continuous polling. Both paths submit and complete on the same owner. [Disk owner implementation](../../src/chunkserver/spdk_chunk.cc) · Measured latency and CPU (historical, `v2.0.2:docs/benchmarks/chunkserver-io.md#foreground-io`)
 
 ## Experimental storage engines
 

@@ -71,6 +71,21 @@ static void Quota() {
   assert(!space.Reserve(70, 90));
   space.Reconcile(0, 0, 14);
   assert(space.Sample().free_units == 93);
+  // Filesystem pressure and legacy allocations can each reduce the
+  // admission budget, without falsifying the SPDK allocation counters.
+  space.ObserveBacking(100 * 4096, 40 * 4096, UINT64_MAX);
+  assert(space.Admission().free_units == 60 && space.Sample().free_units == 93);
+  assert(space.Reserve(54, 90) && !space.Reserve(1, 90));
+  space.Reconcile(54, 0, 54);
+  space.ObserveBacking(100 * 4096, 61 * 4096, 4095);
+  assert(!space.Reserve(1, 100));
+  space.Reconcile(0, 54);
+  space.ObserveBacking(100 * 4096, 110 * 4096, UINT64_MAX);
+  assert(!space.Reserve(1, 100));
+  space.BlockGrowth();
+  assert(!space.Reserve(1, 100));
+  space.ObserveBacking(100 * 4096, 7 * 4096, 200 * 4096);
+  assert(space.Reserve(93, 100));
 }
 static void SharedMetadata() {
   MetadataOptions limits;
@@ -106,6 +121,8 @@ static void Accounting() {
   second.resources.handles.resident = 11;
   second.resources.io_pending.depth = 3;
   second.resources.io_pending.oldest_us = 12;
+  first.io[0].sizes[size_t(IoSize::Request)].Observe(4096);
+  second.io[0].sizes[size_t(IoSize::Request)].Observe(8192);
   second.io[0].sampled_requests = 1;
   second.io[0].stages[0].Observe(771);
   second.rtc[1].bytes = 9123;
@@ -118,6 +135,8 @@ static void Accounting() {
   assert(first.resources.io_pending.oldest_us == 15 && first.rtc[1].bytes == 9123);
   assert(first.io[0].sampled_requests == 1 && first.io[0].stages[0].sum_us == 771);
   assert(first.io[0].stages[0].buckets[3] == 1);
+  const auto& size = first.io[0].sizes[size_t(IoSize::Request)];
+  assert(size.count == 2 && size.sum_bytes == 12288 && size.buckets[3] == 1 && size.buckets[4] == 1);
 }
 static void Mount(const fs::path& dir) {
   ChunkServerConfig c;

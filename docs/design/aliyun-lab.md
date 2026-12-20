@@ -21,7 +21,7 @@ For multiple disks per host, three Coordinators, three MetaServers and Foundatio
 | mini-cluster | 1 × `ecs.g8i.4xlarge` | 16 / 64 | 12 Gbit/s | Coordinator, MS and PostgreSQL |
 | single | 1 × `ecs.i4r.4xlarge` | 16 / 128 | 8 Gbit/s | One Coordinator, MS, PostgreSQL, CS and SDK on the same host, 894 GiB local NVMe, 768 GiB image |
 
-- Both presets use one preallocated `device.img` on ext4 per CS, the default SPDK AIO engine and a 40 GiB PL1 boot disk per host. PostgreSQL and its WAL use a 16 GiB tmpfs.
+- Both presets use one sparse primary `device.img` on ext4 per CS with additional images created by the CS at format time, the default SPDK AIO engine and a 40 GiB PL1 boot disk per host. PostgreSQL and its WAL use a 16 GiB tmpfs.
 - Mini-cluster uses EC_UAW 4+2 with two redo Chunks and 512 KiB stripes. Single uses one replica and local TCP. Both use 64 MiB Chunks and 4 GiB Blobs.
 - In Hangzhou the presets use zone B for mini-cluster and J for single. Set `bench --zone ZONE` to override either, or use a different zone in `init`. Both use the x86-64 Ubuntu image `ubuntu_24_04_x64_20G_alibase_20261123.vhd`. Preview checks image and SKU availability before quoting. Availability and actual pricing depend on the account and zone. [Local NVMe instance specifications](https://www.alibabacloud.com/help/en/ecs/user-guide/instance-families-with-local-ssds)
 
@@ -58,10 +58,10 @@ The following workload and tuning tables cover the two PostgreSQL presets.
 
 | Preset | Lanes per client host | I/O workers per SDK | RPC depth / memory per SDK | Connections per SDK/disk | SPDK AIO completion | I/O depth per CS |
 |---|---:|---:|---|---|---|---:|
-| single | 16 | 2 | 32 / 512 MiB | 8 | eventfd | 32 |
-| mini-cluster | 32 | 2 | 64 / 768 MiB | 8 | polling | 32 |
+| single | 16 | 2 | 32 / 512 MiB | 8 | eventfd | auto |
+| mini-cluster | 32 | 2 | 64 / 768 MiB | 8 | eventfd | auto |
 
-Each lane issues one synchronous call at a time. The mini-cluster uses 128 application lanes across its four client hosts. The mini-cluster budget covers EC fan-out, dispatch and foreground encoding buffers. One CS process receives 50% of the smaller of host RAM and its effective cgroup allowance, including 256 MiB of RSS headroom. Its systemd unit enforces the same envelope with `MemoryMax`. A dedicated single-CS lab host can use `--cs-memory-percent 80`. When several CS processes share a host, divide its storage memory budget among them. The CS I/O depth limits concurrent backend requests on each disk. Eventfd wakes the same CS owner thread when Linux AIO completes.
+Each lane issues one synchronous call at a time. The mini-cluster uses 128 application lanes across its four client hosts. The mini-cluster budget covers EC fan-out, dispatch and foreground encoding buffers. One CS process receives 50% of the smaller of host RAM and its effective cgroup allowance, including 256 MiB of RSS headroom. Its systemd unit enforces the same envelope with `MemoryMax`. A dedicated single-CS lab host can use `--cs-memory-percent 80`. When several CS processes share a host, divide its storage memory budget among them. The lab counts physical cores in the allowed storage CPU set and divides the budget among disks. Each CS derives workers and depth from its CPU budget, memory and partition count. With an explicit depth the lab caps the workers at one per available queue slot. Each eventfd wakes its submitting RTC when Linux AIO completes.
 
 | Phase | SDK I/O | mini-cluster | single |
 |---|---:|---:|---:|

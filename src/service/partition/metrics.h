@@ -129,6 +129,7 @@ inline void AddWorker(RpcMetricsSnapshot& x, const RpcMetricsSnapshot& y, unsign
     auto& a = x.io[i];
     const auto& b = y.io[i];
     a.sampled_requests += b.sampled_requests;
+    for (size_t j = 0; j < a.sizes.size(); ++j) a.sizes[j].Merge(b.sizes[j]);
     for (size_t j = 0; j < a.stages.size(); ++j) AddHistogram(a.stages[j], b.stages[j]);
     for (size_t j = 0; j < a.counters.size(); ++j) a.counters[j] += b.counters[j];
   }

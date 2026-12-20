@@ -2,6 +2,8 @@
 
 #include <photon/photon.h>
 #include <photon/thread/thread.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 
 #include <deque>
 #include <mutex>
@@ -100,6 +102,8 @@ struct PartitionRuntime::Impl {
   const DiskLayout& layout;
   ChunkServerHost::BackendFactory& factory;
   DiskSpace disk;
+  std::optional<uint64_t> allocated;  // Sum of image blocks in bytes. Only RTC zero samples and exports these fields.
+  std::optional<uint64_t> available;  // Unprivileged free bytes on the image filesystem.
   ChunkServerMembership* membership = nullptr;
   kytestore::ChunkServerTarget target;
   uint64_t incarnation = 0;
@@ -225,6 +229,9 @@ struct PartitionRuntime::Impl {
             if (s.resources.disk_allocation) {
               const auto& space = *s.resources.disk_allocation;
               s.resources.metadata.physical_used_bytes = (space.total_units - space.free_units) * space.unit_bytes;
+              s.resources.image_allocated_bytes = host.allocated;
+              s.resources.filesystem_available_bytes = host.available;
+              s.resources.disk_admission_bytes = host.disk.Admission().total_units * space.unit_bytes;
             }
           };
           server = primary;
@@ -450,6 +457,31 @@ Result PartitionRuntime::Update(const ChunkServerConfig& c) {
 }
 bool PartitionRuntime::Healthy() const { return impl_->healthy.load(); }
 void PartitionRuntime::Stop() { impl_->Stop(); }
+Result PartitionRuntime::RefreshBacking() {
+  auto& h = *impl_;
+  const auto& c = h.config;
+  auto fail = [&](const char* reason) {
+    h.disk.BlockGrowth();
+    h.allocated.reset();
+    h.available.reset();
+    return Result{Code::kIoError, reason};
+  };
+  struct statvfs mount {};
+  if (::statvfs(c.disk_data_dir.c_str(), &mount) || !mount.f_frsize) return fail("cannot sample partition filesystem");
+  uint64_t allocated = 0;
+  for (unsigned i = 0; i < c.partitions; ++i) {
+    struct stat st {};
+    const auto image = DiskLayout::Image(c.spdk.address, i);
+    if (::lstat(image.c_str(), &st) || !S_ISREG(st.st_mode) || uint64_t(st.st_size) != c.spdk.device_bytes ||
+        st.st_blocks < 0 || uint64_t(st.st_blocks) > (UINT64_MAX - allocated) / 512)
+      return fail("cannot account for partition image");
+    allocated += uint64_t(st.st_blocks) * 512;
+  }
+  h.allocated = allocated;
+  h.available = std::min<uint64_t>(mount.f_bavail, UINT64_MAX / mount.f_frsize) * mount.f_frsize;
+  h.disk.ObserveBacking(c.spdk.device_bytes, allocated, *h.available);
+  return {};
+}
 Result PartitionRuntime::Start(Server& primary, LocalChunkStore& first, ChunkRepairer* repair,
                                ChunkServerMembership& membership) {
   auto& h = *impl_;
@@ -473,6 +505,8 @@ Result PartitionRuntime::Start(Server& primary, LocalChunkStore& first, ChunkRep
     }
     if (!status.ok()) return status;
   }
+  status = RefreshBacking();
+  if (!status.ok()) return status;
   h.serving = true;
   LOG(INFO, "partition_runtime_ready workers=%u partitions=%u", h.workers, h.config.partitions);
   return {};

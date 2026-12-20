@@ -441,6 +441,13 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
         [&](const auto& stopping) {
           auto retry = ChunkRecovery::RetryPending(store, directory, stopping, &recovery);
           auto reclaim = store.ReclaimRepairObjects();
+          if (partitions) {
+            store.RefreshDisk();
+            const auto sample = partitions->RefreshBacking();
+            if (!sample.ok())
+              LOG_EVERY_N_SECONDS(ERROR, 10, "partition_space_unavailable growth_blocked=1 detail=%s",
+                                  sample.message.c_str());
+          }
           return retry.ok() ? reclaim : retry;
         }},
        {Task::Metrics, periods[Task::Metrics], [&](const auto&) { return metrics.Collect(); }},

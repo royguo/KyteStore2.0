@@ -162,7 +162,7 @@ void LocalChunkStore::RefreshDisk(uint64_t release) {
 bool LocalChunkStore::AcceptsNewGroups() const {
   DiskAllocationSpace space;
   if (IsFenced() || !fs_.GetDiskAllocation(space).ok()) return false;
-  if (shared_disk_) space = shared_disk_->Sample();
+  if (shared_disk_) space = shared_disk_->Admission();
   return !space.unit_bytes ||
          space.AllowsGrowth(stop_writing_capacity_rate_, space.UnitsFor(kPageBytes), reserved_write_units_);
 }
@@ -185,7 +185,7 @@ struct LocalChunkStore::WriteReservation {
       return result;
     }
     if (!space.unit_bytes) return {};
-    if (store.shared_disk_) space = store.shared_disk_->Sample();
+    if (store.shared_disk_) space = store.shared_disk_->Admission();
     const uint64_t used = space.total_units - space.free_units;
     const uint64_t growth =
         requested_extent == allocated_extent ? 0 : space.UnitsFor(requested_extent) - space.UnitsFor(allocated_extent);
@@ -274,6 +274,7 @@ Result LocalChunkStore::ReclaimRepairObjects() try {
     if ((result.ok() && current.Object(key.id) == key) || active_reads_.contains(key) || repair_target_ == key.id)
       continue;
     result = fs_.Delete(key);
+    RefreshDisk();
     if (result.ok()) {
       LOG(INFO, kytestore::logging::Fields{key.generation}, "orphan_reclaimed chunk=%llu generation=%llu",
           (unsigned long long)key.id, (unsigned long long)key.generation);
@@ -885,6 +886,9 @@ Result LocalChunkStore::ReclaimDeleted(uint64_t id) try {
   } guard{deleting_, id};
   // Both backends confirm durable absence, including retries after a crash.
   result = fs_.Delete(state.Object(id));
+  // Reconcile on the owner even if deletion only partially completed.
+  // Partition zero also serves standalone, without any Coordinator heartbeat.
+  RefreshDisk();
   if (!result.ok()) return result;
   result = PersistState(id, state, LifecycleChange::PhysicalDelete);
   if (!result.ok()) return result;

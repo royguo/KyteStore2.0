@@ -158,6 +158,10 @@ class ClusterTest(unittest.TestCase):
                     siblings = f"{cpu % 32},{cpu % 32 + 32}" if smt else str(cpu)
                     (topology / "thread_siblings_list").write_text(siblings + "\n")
                 expected = cpus[:16] + cpus[32:48] if smt else cpus[:48]
+                self.assertEqual(observe.cs_cpu_budget(4, expected, Path(tmp)), 4 if smt else 12)
+                self.assertEqual(observe.cs_cpu_budget(4, cpus[:5], Path(tmp)), 2)
+                with self.assertRaisesRegex(ValueError, "no helper core"):
+                    observe.cs_cpu_budget(4, cpus[:4], Path(tmp))
                 for i in range(4):
                     self.assertEqual(guest.affinity(f"cs-{i}", cpus, Path(tmp)), " ".join(map(str, expected)))
                 self.assertEqual(guest.affinity("fdb", cpus), "48 49 50 51 52 53 54 55")
@@ -200,16 +204,29 @@ case "$stage" in""")
             script = script.replace('case "$stage" in', """
 systemctl() { :; }
 mountpoint() { :; }
-fallocate() { touch "$3"; }
 case "$stage" in""")
             (work / "guest.sh").write_text(script)
-            (work / "observe.py").write_text("print('97664 97920')")
+            (work / "observe.py").write_text("import sys\nprint(4 if sys.argv[1] == 'cs-cpus' else '97664 97920')")
             for index in range(4):
                 port, admin, rdma = t.cs_ports(index)
-                subprocess.run(["bash", "guest.sh", "storage", "f"*32, "172.27.1.1", "a:9700,b:9700", "mounted",
-                                "2048", "32", "poll", "75", str(index), str(port), str(rdma), "4", "2368"], check=True,
-                               cwd=tmp, env=dict(os.environ, TEST_RUN_DIR=tmp, KYTE_LAB_CPUS="1 2"))
+                depth = ["auto", "1", "32", "64"][index]
+                command = ["bash", "guest.sh", "storage", "f"*32, "172.27.1.1", "a:9700,b:9700", "mounted",
+                           "2048", depth, "eventfd", "75", str(index), str(port), str(rdma), "4", "2368"]
+                env = dict(os.environ, TEST_RUN_DIR=tmp, KYTE_LAB_CPUS="1 2")
+                subprocess.run(command, check=True, cwd=tmp, env=env)
+                image = work / f"data-{index}/data/device.img"
+                self.assertEqual(image.stat().st_size, 2048 << 30)
+                self.assertLess(image.stat().st_blocks * 512, 1 << 20)
+                if not index:
+                    image.write_bytes(b"existing")
+                    (image.parents[1] / "initial-format").unlink()
+                    subprocess.run(command, check=True, cwd=tmp, env=env)
+                    self.assertEqual(image.read_bytes(), b"existing")
+                    self.assertFalse((image.parents[1] / "initial-format").exists())
                 startup = (work / f"cs-{index}-start").read_text()
+                self.assertIn(f"--cpus={2 if depth == '1' else 4} ", startup)
+                self.assertIn(f"--io-depth={depth} --spdk-aio-interrupts=true", startup)
+                self.assertNotIn("--max-inflight=", startup)
                 self.assertIn(f"--disk-data-dir={work}/data-{index}/data", startup)
                 self.assertIn(f"--node-config-dir={work}/node", startup)
                 self.assertIn("--coordinator-endpoints=a:9700,b:9700", startup)

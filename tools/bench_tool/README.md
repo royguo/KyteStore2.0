@@ -46,13 +46,19 @@ cs=output/release/server/tools/bench_tool/cs_bench
 
 The default random read measures 4 KiB requests against four sealed 16 MiB Chunks per partition, one partition per RTC and one RTC. Each caller picks a random owned Chunk and aligned offset. Every returned byte is checked, including a marker derived from the Chunk ID and offset. A one-second warmup precedes the five-second measurement. Override the windows with `--warmup-ms` and `--duration-ms`, or use `--iterations N` for N measured reads per caller. Append fills the working set once with a single writer per Chunk. Create, Seal and full readback are outside the append timer.
 
+To reproduce a server plan, supply `--cpus` (including the helper), `--memory-limit-mib` and the formatted `--partition-count`. The benchmark uses the [CS sizing rules](../../docs/guides/configuration.md#size-a-chunkserver-and-control-backpressure). With only `--rtc-workers` it supplies one additional CPU, a memory budget and one partition per worker. An explicit depth or DMA limit must support every worker. Inspect the plan without creating the scratch images.
+
+```sh
+"$cs" local --directory "$KYTE_TEST_DATA" --cpus 4 --memory-limit-mib 4096 --partition-count 7 --dump-config=json
+```
+
 For a 3 GiB working set on 12 RTCs, the following command resolves to 192 callers, 240 disk slots and event-driven AIO. Use `--dump-config=json` to inspect the derived settings without opening the disk. Keep `--partition-count`, `--chunks-per-partition`, `--concurrency` and `--io-depth` fixed when comparing different numbers of RTCs. The CS divides device slots evenly with integer division. Use a multiple of the worker count.
 
 ```sh
 "$cs" local --directory "$KYTE_TEST_DATA" --rtc-workers 12 --partition-count 12 --chunks-per-partition 16
 ```
 
-The local JSON record reports successful logical operations per second in `ops_s`, payload MiB/s, latency percentiles in microseconds, average CS pages spanned per call, process CPU usage in cores and completions drained after the timed window. The last histogram bin includes all latencies of 100,000 μs or longer. Failed verification or I/O exits nonzero. The average page count describes the CS layout. Use device counters for actual physical IOPS. With 4,082 payload bytes per page, a 4 KiB logical read usually spans two pages. Compare against fio 8 KiB direct random reads at matching total queue depth and report the starting offset alignment separately.
+The local JSON record reports successful logical operations per second in `ops_s`, payload MiB/s, latency percentiles in microseconds, average CS pages spanned per call, process CPU usage in cores and completions drained after the timed window. The last histogram bin includes all latencies of 100,000 μs or longer. Failed verification or I/O exits nonzero. The average page count describes the CS layout. For a live CS use the [RPC and backend size distributions](../../docs/guides/cluster-admin.md#inspect-chunkserver-io-sizes) to check submitted I/O. Use device counters for actual physical IOPS. With 4,082 payload bytes per page, a 4 KiB logical read usually spans two pages. Compare against fio 8 KiB direct random reads at matching total queue depth and report the starting offset alignment separately.
 
 Choose the next measurement by the cost you want to include.
 

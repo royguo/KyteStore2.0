@@ -60,7 +60,8 @@ class ChunkTarget {
 int main(int argc, char** argv) try {
   using namespace kytestore::bench;
   if (argc < 2 || std::string_view(argv[1]) == "--help") {
-    std::cout << "cs_bench local --directory EMPTY_DIR [--rtc-workers N --concurrency N --bytes N]\n"
+    std::cout << "cs_bench local --directory EMPTY_DIR [--cpus N --memory-limit-mib N --rtc-workers N --concurrency N "
+                 "--bytes N]\n"
                  "cs_bench loopback --directory EMPTY_DIR [--threads N --io-depth N --iterations N]\n"
                  "cs_bench append|pread --endpoint IPv4:port --first-id N [--bytes N --working-set BLOCKS --verify "
                  "timed|after] "

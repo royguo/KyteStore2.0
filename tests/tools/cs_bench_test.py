@@ -38,7 +38,21 @@ def verify(program):
         assert by_key["concurrency"]["value"] == "192"
         assert by_key["io-depth"]["value"] == "240"
         assert by_key["io-depth"]["source"] == "derived"
-        for invalid in (("--rtc-workers=2", "--partition-count=1"), ("--rtc-workers=0",),
+        for cpus, memory, rtc, spdk, depth in ((4, 4096, 3, 768, 96), (7, 8192, 6, 1536, 120),
+                                                 (13, 16384, 12, 3072, 240)):
+            report = json.loads(execute(*local, "--cpus", cpus, "--memory-limit-mib", memory,
+                                        "--dump-config=json").stdout)
+            actual = {s["name"]: s["value"] for s in report["settings"]}
+            assert actual["rtc-workers"] == actual["partition-count"] == str(rtc)
+            assert actual["spdk-memory-mib"] == str(spdk) and actual["request-dma-mib"] == str(spdk // 2)
+            assert actual["io-depth"] == str(depth) and actual["spdk-aio-interrupts"] == "true"
+        report = json.loads(execute(*local, "--cpus=7", "--memory-limit-mib=8192", "--partition-count=2",
+                                    "--spdk-aio-interrupts=false", "--io-depth=14", "--dump-config=json").stdout)
+        actual = {s["name"]: s["value"] for s in report["settings"]}
+        assert actual["rtc-workers"] == "2" and actual["spdk-aio-interrupts"] == "false" and actual["io-depth"] == "14"
+        # Enough DMA for a single caller, too little after dividing it across all RTCs.
+        assert not execute(*local, "--cpus=7", "--request-dma-mib=16", "--dump-config=json", ok=False).stdout
+        for invalid in (("--cpus=2", "--rtc-workers=2"), ("--rtc-workers=2", "--partition-count=1"), ("--rtc-workers=0",),
                         ("--rtc-workers=2", "--concurrency=1"), ("--duration-ms=20", "--iterations=2"),
                         ("--operation=append", "--chunks-per-partition=1", "--concurrency=2"),
                         ("--bytes=8388609",), ("--bytes=0",), ("--bytes=3",), ("--threads=2", "--concurrency=2"),

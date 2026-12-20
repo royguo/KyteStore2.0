@@ -55,7 +55,7 @@ If you use a reverse proxy, serve the console and `/grafana/` on the same origin
 | Grafana dashboard | Questions it answers |
 | --- | --- |
 | KyteStore cluster | How many services are registered, leased and scraped? How much physical space is sampled? What throughput and error rate do reads and appends see? |
-| ChunkServer I/O and capacity | How many disks fall in each capacity or utilization band? Which nodes hold the bytes? Which disk is closest to its configured write stop, and which queues have the longest wait? |
+| ChunkServer I/O and capacity | How many disks fall in each capacity or utilization band? Which nodes hold the bytes? Which disk is closest to its configured write stop? How do RPC sizes compare with backend I/O after merging, alignment and cache hits? |
 | Data health and repair | Which disks returned I/O errors? How often were leases lost per 100 observed disk-hours? Are CRC errors, damaged Chunks or a growing repair backlog visible? |
 | MetaServer and Coordinator | Is an endpoint saturated in RPC workers, the TCP accept queue, the metadata connection pool or background work? Which operations are slow or failing? |
 | NeoFS | Is capacity current? Which NM owns each shard? How do publication, cleanup and SDK traffic affect observed usage? |

@@ -56,6 +56,26 @@ void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
       const auto name = "kytestore_chunkserver_" + std::string(IoOperationMetrics::kCounters[i]) + "_total";
       emit(name, "counter", io.counters[i], {{"operation", operation}});
     }
+    // Emit zero buckets as well, so the first IO after an idle interval contributes to rate().
+    for (size_t i = 0; i < io.sizes.size(); ++i) {
+      if ((operation == "read" && i == size_t(IoSize::BackendWrite)) ||
+          (operation == "append" && i == size_t(IoSize::MultiReadRange)))
+        continue;
+      const auto stage = IoOperationMetrics::kSizeStages[i];
+      const auto& h = io.sizes[i];
+      uint64_t cumulative = 0;
+      for (size_t b = 0; b < h.buckets.size(); ++b) {
+        cumulative += h.buckets[b];
+        const auto bound = IoSizeHistogram::kBounds[b];
+        const std::string le = bound == UINT64_MAX ? "+Inf" : std::to_string(bound);
+        emit("kytestore_chunkserver_io_size_bytes_bucket", "histogram", cumulative,
+             {{"operation", operation}, {"stage", stage}, {"le", le}});
+      }
+      emit("kytestore_chunkserver_io_size_bytes_count", "histogram", h.count,
+           {{"operation", operation}, {"stage", stage}});
+      emit("kytestore_chunkserver_io_size_bytes_sum", "histogram", h.sum_bytes,
+           {{"operation", operation}, {"stage", stage}});
+    }
     for (size_t i = 0; i < io.stages.size(); ++i) {
       const auto stage = IoOperationMetrics::kStages[i];
       const auto& h = io.stages[i];
@@ -319,6 +339,12 @@ void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
     emit("kytestore_chunkserver_disk_free_bytes", "gauge", disk->free_units * disk->unit_bytes, {});
   }
   emit("kytestore_chunkserver_disk_stop_writing_percent", "gauge", s.rpc.resources.stop_writing_capacity_rate, {});
+  if (resources.image_allocated_bytes)
+    gauge("kytestore_chunkserver_disk_image_allocated_bytes", *resources.image_allocated_bytes);
+  if (resources.filesystem_available_bytes)
+    gauge("kytestore_chunkserver_disk_filesystem_available_bytes", *resources.filesystem_available_bytes);
+  if (resources.disk_admission_bytes)
+    gauge("kytestore_chunkserver_disk_admission_bytes", *resources.disk_admission_bytes);
   emit("kytestore_chunkserver_disk_write_watermark_rejections_total", "counter", s.rpc.resources.watermark_rejections,
        {});
   progress("repair", s.recovery.repair);

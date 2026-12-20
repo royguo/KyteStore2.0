@@ -72,6 +72,7 @@ class PhotonMultiRead {
       Codec::Encode(states_, i, uint64_t(code));
       if (code == Code::kOk) {
         payload_ += ranges_[i].length;
+        IoTrace::Size(trace, IoSize::MultiReadRange, ranges_[i].length);
       } else {
         ++failed_;
         if (error_ == Code::kOk || kytestore::client::IsServiceError(code)) error_ = code;

@@ -344,7 +344,7 @@ struct PhotonFileChunkFS::Impl {
     }
     events.Record(write ? "disk_write_submit" : "disk_read_submit");
     IoStageScope backend(trace, IoStage::BackendIo);
-    IoTrace::Add(trace, write ? IoCounter::WriteBytes : IoCounter::ReadBytes, bytes);
+    IoTrace::Submit(trace, write, bytes);
     kytestore::metrics::QueueTracker::Ticket pending;
     pending.Enter(data_pending, bytes);
     const ssize_t n = Submit(pin.get(), data, bytes, (1 + index) * kPageBytes, write);

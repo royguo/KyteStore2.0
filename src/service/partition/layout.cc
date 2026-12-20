@@ -7,6 +7,7 @@
 #include <set>
 
 #include "protocol/metadata_encoding.h"
+#include "service/partition/resources.h"
 
 namespace kyte::v2::local {
 namespace {
@@ -49,6 +50,23 @@ Result DiskLayout::Inspect(ChunkServerConfig& c) {
     if (!r.ok()) return r;
     if (!data.empty()) count = E::Get(data.data() + 16, 8);
     if (c.partitions && c.partitions != count) return {Code::kConflict, "partition-count differs from formatted disk"};
+  }
+  // The registry cannot know the on-disk hash domain before preflight.
+  // Narrow only computed values. An explicit worker count remains a requirement.
+  auto derived = [&](const char* key) {
+    const auto it = c.origins.find(key);
+    return it != c.origins.end() && it->second == ConfigOrigin::Derived;
+  };
+  if (derived("rtc-workers") && c.placement.rtc_workers > count) {
+    c.placement.rtc_workers = count;
+    const auto memory = c.memory.limit_bytes >> 20;
+    if (derived("spdk-memory-mib")) c.spdk.memory_mib = DiskResources::SpdkMiB(count, memory);
+    if (derived("request-dma-mib")) c.spdk.request_dma_mib = DiskResources::DmaMiB(c.spdk.memory_mib);
+    if (derived("io-depth"))
+      c.spdk.max_inflight_io = DiskResources::Depth(count, memory, c.spdk.memory_mib, c.spdk.batch_pages);
+    if (derived("max-inflight")) c.rpc.admission.max_inflight = DiskResources::Inflight(c.spdk.max_inflight_io);
+    auto valid = ChunkServerConfigLoader::Validate(c);
+    if (!valid.ok()) return valid;
   }
   const auto w = c.placement.rtc_workers;
   if (!w || w > count) return {Code::kInvalidArgument, "rtc-workers exceeds partition count on this disk"};
@@ -122,7 +140,7 @@ Result DiskLayout::Open(unsigned p, ChunkServerConfig& c, DiskMetadataDirectory&
   c.store.tail_cache_bytes /= c.partitions;
   auto part = std::string("part-") + std::to_string(p);
   const auto dir = std::filesystem::path(c.disk_meta_dir) / part;
-  if (p) s.address += "." + part;
+  s.address = Image(s.address, p);
   if (s.format) {
     if (p) {
       IoUtil::Fd file{open(s.address.c_str(), O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600)};

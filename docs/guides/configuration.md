@@ -52,20 +52,30 @@ The process dashboard serves `GET /api/config/details`. The compact `GET /api/co
 
 ## Size a ChunkServer and control backpressure
 
-Set the CPU count and managed memory budget **per disk process**. For a prepared disk image in `/data`, inspect a plan with three logical CPUs and 4 GiB of managed memory before starting the service.
+Set the CPU count and managed memory budget **per disk process**. For a prepared disk image in `/data`, inspect a plan with four logical CPUs and 4 GiB of managed memory before starting the service.
 
 ```sh
 kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
-  --cpus=3 --memory-limit-mib=4096 --dump-config=json
+  --cpus=4 --memory-limit-mib=4096 --dump-config=json
 ```
 
-One CS process owns the disk and advertises one identity and endpoint. The default is one run-to-completion (RTC) worker. For a new SPDK AIO disk, formatting chooses a logical partition count by rounding the image size divided by 255 GiB to the nearest integer, bounded to 1–256. For example, a 1,788 GiB image gets seven partitions. Set either `partition-target-gib` or `partition-count` at format time to override this choice. Each partition can draw space from the whole disk.
+One CS process owns the disk and advertises one identity and endpoint. With no CPU budget the server starts one run-to-completion (RTC) worker. For a TCP listener on SPDK AIO, set `cpus` and `memory-limit-mib` to size the workers automatically. For a new SPDK AIO disk, formatting chooses a logical partition count by rounding the image size divided by 255 GiB to the nearest integer, bounded to 1–256. For example, a 1,788 GiB image gets seven partitions. Set either `partition-target-gib` or `partition-count` at format time to override this choice. Each partition can draw space from the whole disk.
 
-To run three RTCs on that disk, use the following start command **after formatting**.
+The automatic plan leaves one CPU for helpers, or the number of explicitly listed helper CPUs. It limits RTCs to one per GiB of managed memory, the formatted partition count and 64 workers. The minimum is one RTC. Explicit overrides must fit the disk and CPU budgets. The server checks physical core availability during startup.
+
+| CPUs per CS | Managed memory | RTCs | SPDK pool | Request DMA | Total I/O depth |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 4 GiB | 3 | 768 MiB | 384 MiB | 96 |
+| 7 | 8 GiB | 6 | 1,536 MiB | 768 MiB | 120 |
+| 13 | 16 GiB | 12 | 3,072 MiB | 1,536 MiB | 240 |
+
+These examples assume enough partitions and physical cores, default batch size and one helper. The queue depth is split evenly across RTCs. The automatic plan rounds down to a multiple of the worker count. Set `rtc-workers`, `io-depth`, `spdk-memory-mib` or `request-dma-mib` to override individual values. The server validates the DMA available to **each** RTC against an unaligned 8 MiB call. Linux AIO uses completion events by default. Use `--spdk-aio-interrupts=false` to compare polling.
+
+On the seven-partition disk above, this command selects three RTCs **after formatting**.
 
 ```sh
 kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
-  --cpus=4 --rtc-workers=3 --memory-limit-mib=4096 --listen-transports=tcp
+  --cpus=4 --memory-limit-mib=4096 --listen-transports=tcp
 ```
 
 - Reserve a separate helper core. A positive `cpus` must cover the RTCs and helpers. A zero CPU budget keeps static I/O defaults. [Automatic placement](#place-chunkserver-threads) applies in both cases.
@@ -103,7 +113,7 @@ All CS processes must open the same local `cpu-lock-file` (default `/dev/shm/kyt
 
 ### Verify the disk configuration
 
-Run [`cs_bench local`](../../tools/bench_tool/README.md#single-disk-chunkserver) in an empty scratch directory on the target filesystem. The local workload derives its queue, memory and partition settings from the selected RTC count. Use `cs_bench local --directory "$KYTE_TEST_DATA" --rtc-workers 3 --dump-config=json` to inspect workload settings without mounting storage. This isolated workload ignores server environment variables. Use `cs_bench pread` against a running test CS to include its RPC queues and admission policy.
+Run [`cs_bench local`](../../tools/bench_tool/README.md#single-disk-chunkserver) in an empty scratch directory on the target filesystem. The local workload uses the server resource planner. Pass the production partition count to match an existing disk. Use `cs_bench local --directory "$KYTE_TEST_DATA" --cpus 4 --memory-limit-mib 4096 --partition-count 7 --dump-config=json` to inspect workload settings without mounting storage. This isolated workload ignores server environment variables. Use `cs_bench pread` against a running test CS to include its RPC queues and admission policy.
 
 ## Inspect an embedded client
 
