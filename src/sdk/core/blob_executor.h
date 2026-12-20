@@ -20,7 +20,7 @@ class BlobExecutor {
   template <class Action>
   kytestore_status_t Post(const std::shared_ptr<BlobRuntime>& runtime, Action run) {
 #ifdef KYTE_BLOB_DATA_CLIENT
-    constexpr size_t stack = 256U << 10;
+    constexpr size_t stack = kKyteBlobJobStackBytes;
     struct Job {
       std::shared_ptr<BlobRuntime> owner;    // Runtime retained until the job finishes.
       Action run;                            // Function scheduled on the worker.

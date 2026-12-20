@@ -304,6 +304,11 @@ class BlobIo::MultiReadPass {
     return attempt_.Eligible(route, group.slots, ec_);
   }
 
+  // A single replica has no alternate disk to reserve half the RPC budget for.
+  // Match scalar reads so a TCP retransmission can complete within the user's
+  // deadline. EC recovery and replicated failover keep their previous reserve.
+  bool NeedsFailover(size_t group) const { return type_ != ReplicaType::Replica || groups_[group].slots != 1; }
+
   void Direct(Rpc& rpc) {
     if (!(EligibleSlots(rpc) & ReadSources::Bit(parts_[rpc.first].slot))) {
       Complete(rpc, {KYTESTORE_UNAVAILABLE, 0}, false);
@@ -314,7 +319,8 @@ class BlobIo::MultiReadPass {
     std::array<iovec, BlobReadPlanner::kMaxSegments> buffers;
     const auto vectors = Destinations(rpc, buffers.data());
     const auto deadline = BlobDeadline::Current();
-    BlobDeadline direct(deadline.Capped(deadline.Remaining() / 2));
+    BlobDeadline direct(deadline.Capped(
+        BlobReadPlanner::SourceBudget(deadline.Remaining(), NeedsFailover(first.group), attempt_.refreshed)));
     rpc.tried = true;
     const auto status = io_.disks_.Read(io_.id_, route.Source(first.slot), first.offset, {buffers.data(), vectors},
                                         rpc.bytes, false, rpc.cooling, attempt_.slots.get(), rpc.count > 1,
@@ -357,9 +363,10 @@ class BlobIo::MultiReadPass {
       used += n;
     }
     const auto deadline = BlobDeadline::Current();
-    // The initial frame still needs time for range-specific recovery. On a batch retry use the
-    // same budget as a scalar replica read, including the final attempt on the last common disk.
-    const bool alternatives = route == BlobMetrics::Direct || (candidates & ~ReadSources::Bit(slot));
+    // Reserve for range-specific failover on the initial frame. A retry only
+    // needs that reserve while another common disk is still available.
+    const bool alternatives =
+        (route == BlobMetrics::Direct && NeedsFailover(first.group)) || (candidates & ~ReadSources::Bit(slot));
     BlobDeadline direct(
         deadline.Capped(BlobReadPlanner::SourceBudget(deadline.Remaining(), alternatives, attempt_.refreshed)));
     Status status;

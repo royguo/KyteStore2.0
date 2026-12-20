@@ -26,5 +26,6 @@ struct kytestore_io_pool {
   std::atomic<uint32_t> worker_sockets{};  // Lazily bound secondary RTC sockets.
   std::atomic<uint64_t> idle_closed{};     // Idle handlers released by their disk's dispatcher.
   photon::semaphore slots;                 // SDK-wide physical request semaphore.
+  bool shared_jobs = false;                // Set before publication only for process-wide Blob job pools.
   const uint64_t idle_us;                  // Microseconds an idle stream remains reusable. Zero keeps fixed lanes.
 };

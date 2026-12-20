@@ -18,6 +18,7 @@
 #include "common/photon_log.h"
 #include "kytestore/c/io_limits.h"
 #include "sdk_io_slots.h"
+#include "sdk_job_cache.h"
 
 namespace kytestore::client {
 class IoWorker {
@@ -26,6 +27,7 @@ class IoWorker {
     size_t stack;          // Stack bytes allocated for its coroutine.
     kytestore_io_job run;  // Callback to run on the I/O worker.
     void* arg;             // Opaque caller argument for that callback.
+    bool reusable;         // Only fixed-size jobs from shared Blob pools can reuse a coroutine.
     Job* next = nullptr;   // Next job in dispatch order.
   };
   struct Fiber {
@@ -74,11 +76,11 @@ class IoWorker {
   void Join() {
     if (thread_.joinable()) thread_.join();
   }
-  kytestore_status_t Post(size_t stack, kytestore_io_job run, void* arg) {
+  kytestore_status_t Post(size_t stack, kytestore_io_job run, void* arg, bool shared) {
     std::lock_guard guard(mutex_);
     if (stopping_) return KYTESTORE_CLOSED;
     if (queued_ >= 1024) return KYTESTORE_BUSY;
-    auto* job = new (std::nothrow) Job{*this, stack, run, arg};
+    auto* job = new (std::nothrow) Job{*this, stack, run, arg, shared && stack == kKyteBlobJobStackBytes};
     if (!job) return KYTESTORE_OUT_OF_MEMORY;
     *tail_ = job;
     tail_ = &job->next;
@@ -92,13 +94,29 @@ class IoWorker {
     while (write(fd_, &one, sizeof(one)) < 0 && errno == EINTR) {
     }
   }
-  static void* Execute(void* ptr) {
-    std::unique_ptr<Job> job(static_cast<Job*>(ptr));
+  // Each invocation gets a new semaphore, callback state and deadlines. Release
+  // its runtime reference and memory lease before a different SDK can use the stack.
+  static void RunJob(Job* ptr) {
+    std::unique_ptr<Job> job(ptr);
     Fiber fiber;
     const bool registered = photon::thread_setspecific(Key(), &fiber.context) == 0;
     job->run(job->arg, registered);
     if (registered) photon::thread_setspecific(Key(), nullptr);
-    if (--job->owner.running_ == 0 && job->owner.stopping_) job->owner.Notify();
+  }
+  static void* Execute(void* ptr) {
+    auto* job = static_cast<Job*>(ptr);
+    auto& owner = job->owner;
+    do {
+      const bool reuse = job->reusable;
+      RunJob(job);
+      if (!reuse) break;
+      // Photon normally runs key destructors on exit. A new job must never
+      // inherit the previous coroutine-local state, even on an idle timeout.
+      photon::deallocate_tls();
+      if (owner.stopping_) break;
+      job = owner.idle_jobs_.Wait();
+    } while (job);
+    if (--owner.running_ == 0 && owner.stopping_) owner.Notify();
     return nullptr;
   }
   void Run() {
@@ -126,9 +144,11 @@ class IoWorker {
           queued_ = 0;
           if (!jobs && stopping_ && !running_) break;
         }
+        if (stopping_) idle_jobs_.Drain();
         while (jobs) {
           auto* job = jobs;
           jobs = jobs->next;
+          if (job->reusable && idle_jobs_.Resume(job)) continue;
           if (photon::thread_create(Execute, job, job->stack))
             ++running_;
           else {
@@ -148,7 +168,8 @@ class IoWorker {
   int fd_ = -1;
   Job* head_ = nullptr;
   Job** tail_ = &head_;
-  size_t queued_ = 0, running_ = 0;
+  SdkJobCache<Job> idle_jobs_;       // Accessed only from this worker, including during shutdown.
+  size_t queued_ = 0, running_ = 0;  // Queued submissions and live coroutines (including parked stacks).
   bool initialized_ = false, healthy_ = false;
   std::atomic<bool> stopping_{false};
 };
@@ -205,7 +226,7 @@ kytestore_status_t kytestore_io_post_on(kytestore_io_pool* pool, uint32_t index,
   if (!pool || !job || pool->workers.empty()) return KYTESTORE_INVALID_ARGUMENT;
   if (index == UINT32_MAX) index = pool->next.fetch_add(1, std::memory_order_relaxed) % pool->workers.size();
   if (index >= pool->workers.size()) return KYTESTORE_INVALID_ARGUMENT;
-  return pool->workers[index]->Post(stack, job, arg);
+  return pool->workers[index]->Post(stack, job, arg, pool->shared_jobs);
 }
 kytestore_io_context* kytestore_io_current() {
   if (!photon::CURRENT) return nullptr;

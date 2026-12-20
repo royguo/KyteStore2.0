@@ -77,6 +77,7 @@ class SharedSdkWorkers {
     std::call_once(queue.init, [&] {
       kytestore_io_pool* pool = nullptr;
       queue.status = kytestore_io_pool_create(group == kytestore_io_group::kUnits ? kKyteBlobUnitWorkers : 4, 1, &pool);
+      if (pool) pool->shared_jobs = true;
       queue.pool.reset(pool);
     });
     return queue.status ? queue.status : kytestore_io_post(queue.pool.get(), stack, job, arg);

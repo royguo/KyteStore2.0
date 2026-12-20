@@ -500,6 +500,33 @@ static void SparseLateReply() {
   assert(done.calls == 1 && std::string_view(bytes, sizeof(bytes)) == "############");
 }
 
+// Exercise both a gathered frame and a contiguous vector. A response after
+// half the deadline is still usable when there is only one possible source.
+static void SingleReplicaReadBudget(bool sparse) {
+  std::atomic<bool> delayed{false};
+  BlobPeers peers(Fault::SlowDisk, "0123456789abcdef");
+  peers.SetReadHook([&](uint64_t) {
+    if (!delayed.exchange(true)) std::this_thread::sleep_for(600ms);
+  });
+  const auto address = peers.CoordinatorAddress();
+  SdkOptions options{address};
+  options.read_timeout_ms = 1000;
+  options.read_source_timeout_ms = 1000;
+  Sdk sdk;
+  assert(sdk.Initialize(options).ok());
+  BlobHandle reader;
+  assert(sdk.OpenBlob(BlobPeers::kId, BlobOpenMode::ReadOnly, reader).ok());
+  const auto maps = peers.ReadMapRequests();
+  char data[4]{};
+  BlobReadRange ranges[] = {{0, data, 2}, {sparse ? 8U : 2U, data + 2, 2}};
+  Callback done;
+  assert(reader.MultiPReadAsync(ranges, 2, done).ok() && done.Wait().ok());
+  assert(delayed && peers.DiskReads() == 1 && peers.SparseReads() == unsigned(sparse));
+  assert(peers.ReadMapRequests() == maps && std::string_view(data, 4) == (sparse ? "0189" : "0123"));
+  for (auto& range : ranges) assert(!range.status.code && range.bytes_read == 2);
+  assert(reader.Close().ok());
+}
+
 static void RefreshDuringRead() {
   std::promise<void> entered, release;
   auto blocked = entered.get_future(), resume = release.get_future();
@@ -1113,6 +1140,8 @@ int Entry(int, char**) {
   SparseChunkRead();
   SparseReplicaFailover();
   SparseLateReply();
+  SingleReplicaReadBudget(false);
+  SingleReplicaReadBudget(true);
   ScatterReadAcrossMapRefresh();
   RefreshDuringRead();
   ErasureReadAtAndBelowQuorum();

@@ -96,6 +96,7 @@ if(KYTE_ENABLE_PHOTON)
     client/meta_repair_topology_test.cc
     client/repair_tail_fault_test.cc
     client/sdk_test.cc
+    client/sdk_job_cache_test.cc
     client/sdk_worker_shutdown_test.cc
     common/blob_peer_fixture.cc
     sdk/chunk_cache_test.cc
