@@ -1,9 +1,11 @@
 """Check target binding and address refresh through the installed C API on two real CS processes."""
 import ctypes as c
+import os
 import socket
 from pathlib import Path
 
 from aio import frame, require, response
+from aio_image import physical_cpus, simulated_cpu_pool
 
 
 def run(suite):
@@ -24,8 +26,13 @@ def run(suite):
                     ("resolve", resolver_type), ("context", c.c_void_p)]
 
     a, b = suite.node("routed-disk-a"), suite.node("routed-disk-b")
+    cores = physical_cpus()
+    a.cpu, b.cpu = cores[:2] if len(cores) == 2 else ("auto", "auto")
     a.start()
-    b.start(extra=[f"--node-config-dir={a.image_directory / 'node-config'}"])
+    b.start(extra=[f"--node-config-dir={a.image_directory / 'node-config'}",
+                   f"--cpu-lock-file={simulated_cpu_pool(a.image_directory, 'b')}"])
+    require(os.sched_getaffinity(a.process.pid).isdisjoint(os.sched_getaffinity(b.process.pid)),
+            "disks on one host must have distinct RTC CPUs")
     require(a.node_id == b.node_id and a.disk_id != b.disk_id, "expected two disks on the same node")
     for cs in (a, b):
         cs.ok(1, 91, 32768)

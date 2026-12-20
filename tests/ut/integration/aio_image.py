@@ -1,4 +1,6 @@
 """Prepare private disk directories for standalone process tests."""
+import os
+from pathlib import Path
 
 # These SDK fixtures assert immediate operation results while bursting large reads and writes.
 # The admission suite exercises bandwidth rejection and refill against a controlled clock.
@@ -7,6 +9,22 @@ SDK_CONTRACT_RATES = ("--read-mib-per-second=0", "--write-mib-per-second=0")
 FRESH_DISK_START_SECONDS = 60
 # This multi-operation contract includes waiting for the physical reclamation of a specific UID.
 SDK_LIFECYCLE_SECONDS = 120
+
+
+def physical_cpus():
+    """Return one permitted logical CPU per physical core, even when SMT siblings are consecutive."""
+    cores = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text()
+        cores.setdefault(siblings, cpu)
+    return list(cores.values())
+
+
+def simulated_cpu_pool(host, disk):
+    # Two-disk membership tests need two owners plus a helper. A smaller runner can
+    # still test a shared node identity by emulating independent CPU pools per disk.
+    # The separate startup capacity test always contends on a single host file.
+    return host / ("cpu.lock" if len(physical_cpus()) >= 3 else f"{disk}.cpu.lock")
 
 
 def create_image(data_dir, mib=1024):

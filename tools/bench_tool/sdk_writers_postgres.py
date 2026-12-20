@@ -62,13 +62,11 @@ def trial(build, args, writers, size, env, tmp, trace_path=None):
             # The volatile fixture uses the file size for placement only. A production CS opens its own AIO image.
             create_image(data, args.spdk_aio_disk_mib or (1 << 20))
             owner = cpus[-1-i % len(cpus)]
-            helper = cpus[(cpus.index(owner)-8) % len(cpus)]
+            # Each emulated host has its own CPU pool. Let CS choose a physical core for helpers.
             command = [cs, "0", f"--disk-data-dir={data}", f"--disk-meta-dir={tmp}/meta{i}",
                        f"--node-config-dir={tmp}/node{i}", "--format-spdk", seed, "--heartbeat-interval-seconds=30",
                        "--read-mib-per-second=0", "--write-mib-per-second=0", "--scrub-interval-us=0",
-                       f"--cpu={owner}"]
-            if owner != helper:
-                command.append(f"--helper-cpus={helper}")
+                       f"--cpu={owner}", f"--cpu-lock-file={tmp}/node{i}.cpu.lock"]
             disk_env = dict(env, KYTE_BENCH_RAM_WRITE_DELAY_US=str(args.slow_ram_disk_us)) if i == 0 else None
             expected.add(start(f"cs{i}", command, r"registered node=([0-9a-f]{32}) disk=([0-9a-f]{32})", disk_env))
 

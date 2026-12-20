@@ -414,7 +414,8 @@ if(KYTE_ENABLE_PHOTON)
   add_library(kytestore_chunkserver_runtime STATIC src/service/store_identity.cc src/service/chunkserver_membership.cc src/client/meta_heartbeat_client.cc src/client/meta_repair_topology.cc src/client/replica_client.cc src/service/mock_repair_topology.cc src/common/photon_memory.cc
     src/transport/photon_chunk_server.cc src/transport/rpc_connection_pool.cc src/chunkserver/photon_chunk_meta_checkpoint.cc
     src/chunkserver/chunk_journal.cc src/chunkserver/chunk_journal_reader.cc src/chunkserver/chunk_recovery.cc
-    src/service/chunkserver_host.cc src/service/maintenance_scheduler.cc src/service/process_resources.cc)
+    src/service/chunkserver_host.cc src/service/maintenance_scheduler.cc src/service/process_resources.cc
+    src/service/cpu/topology.cc src/service/cpu/placement.cc src/service/cpu/reservation.cc)
   if(KYTE_ENABLE_RDMA)
     target_sources(kytestore_chunkserver_runtime PRIVATE src/transport/rdma/chunk_payload.cc)
   endif()

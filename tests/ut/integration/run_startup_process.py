@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Configuration/preflight/affinity contract against real standalone processes."""
-from aio_image import SDK_CONTRACT_RATES, SDK_LIFECYCLE_SECONDS, create_image, disk_args
+from aio_image import SDK_CONTRACT_RATES, SDK_LIFECYCLE_SECONDS, create_image, disk_args, physical_cpus, simulated_cpu_pool
 import http.client
 import json
 import os
@@ -21,6 +21,8 @@ class StartupTest:
         self.root = Path(tempfile.mkdtemp(prefix="startup-process.", dir=build))
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("KYTE_")}
         self.env["KYTE_NODE_CONFIG_DIR"] = str(self.root / "node-config")
+        self.env["KYTE_CPU_LOCK_FILE"] = str(self.root / "cpu.lock")
+        self.cores = physical_cpus()
         self.server = None
         self.counter = 0
 
@@ -107,6 +109,9 @@ class StartupTest:
         assert report.returncode == 0, report.stdout
         settings = {row["name"]: row for row in json.loads(report.stdout)["settings"]}
         assert settings["read-mib-per-second"]["value"] == "321" and settings["read-mib-per-second"]["dynamic"]
+        assert settings["cpu"]["value"] == settings["owner-cpu"]["value"]
+        assert settings["cpu"]["value"] not in settings["helper-cpus"]["value"].split(",")
+        assert settings["helper-cpus"]["value"] != "auto"
         assert not meta.exists(), "configuration dump created the metadata directory"
         self.reject(base + ["--dump-config", "--check-config"], "multiple diagnostic actions")
         self.reject(["0", f"--disk-data-dir={data}"], "both required")
@@ -150,6 +155,31 @@ class StartupTest:
         self.reject(disk_args(directory, meta) + ["--check-config"], "regular aligned file")
         assert "device-mib=32 source=derived" in result.stdout and "backend=spdk-aio" in result.stdout
         assert not meta.exists()
+        assert not Path(self.env["KYTE_CPU_LOCK_FILE"]).exists()
+
+    def rtc_capacity(self):
+        # Limit both processes to one owner and one shared helper. The loser must not initialize storage.
+        allowed = os.sched_getaffinity(0)
+        mask = set(self.cores[:2])
+        first, second = self.root / "limited-a", self.root / "limited-b"
+        for disk in (first, second):
+            create_image(disk, 32)
+        try:
+            os.sched_setaffinity(0, mask)
+            self.start(disk_args(first) + ["--format-spdk"], {})
+            owner, = os.sched_getaffinity(self.server.pid)
+            self.check_affinity(owner, mask - {owner})
+            args = disk_args(second) + ["--format-spdk"]
+            self.reject(args, "no free RTC CPU")
+            self.reject(args + ["--rtc-smt=true"], "no free RTC CPU")
+            assert not second.with_suffix(".meta").exists()
+            self.server.kill()
+            self.server.wait(timeout=10)
+            self.start(args + [f"--cpu={owner}"], {})
+            self.check_affinity(owner, mask - {owner})
+            self.stop()
+        finally:
+            os.sched_setaffinity(0, allowed)
 
     def shared_node(self):
         # Race two independent processes at first boot against the same empty identity directory.
@@ -161,7 +191,8 @@ class StartupTest:
                 create_image(disk, 32)  # This first-boot race only needs disk identity.
                 log = (self.root / (disk.name + ".log")).open("w")
                 with log:
-                    processes.append(subprocess.Popen([self.server_binary, *disk_args(disk), "--format-spdk"], env=self.env,
+                    env = self.env | {"KYTE_CPU_LOCK_FILE": str(simulated_cpu_pool(self.root, disk.name))}
+                    processes.append(subprocess.Popen([self.server_binary, *disk_args(disk), "--format-spdk"], env=env,
                                                       stdout=log, stderr=subprocess.STDOUT))
             deadline = time.monotonic() + 10
             owners = []
@@ -174,6 +205,9 @@ class StartupTest:
                     break
                 time.sleep(0.02)
             assert all(owners), logs
+            if len(self.cores) >= 3:
+                masks = [os.sched_getaffinity(p.pid) for p in processes]
+                assert masks[0].isdisjoint(masks[1]) and all(len(m) == 1 for m in masks)
             a, b = owners
             assert a[1] == b[1] and a[2] != b[2] and a[3] != b[3]
             assert (configs / "chunkserver.conf").read_text() == f"node_id={a[1]}\n"
@@ -199,22 +233,18 @@ class StartupTest:
     def backend(self):
         data = self.root / "metadata"
         data.mkdir()
-        owner = min(os.sched_getaffinity(0))
-        available_helpers = sorted(os.sched_getaffinity(0) - {owner})
-        helpers = {available_helpers[0]} if available_helpers else {owner}
+        owner, helper = self.cores[:2]
         image = create_image(self.root / "data")
         args = [*disk_args(image.parent, data), *SDK_CONTRACT_RATES, "--fiber-stack-kib=512", "--max-inflight=16",
                 "--chunk-meta-checkpoint-interval-us=50000", "--chunk-meta-checkpoint-batch-records=2", "--journal-segment-records=4",
-                "--metrics-node=display-only", "--metrics-interval-seconds=1", f"--cpu={owner}"]
-        if available_helpers:
-            args.append(f"--helper-cpus={available_helpers[0]}")
+                "--metrics-node=display-only", "--metrics-interval-seconds=1", f"--cpu={owner}", f"--helper-cpus={helper}"]
         admin = self.port()
         env = {"KYTE_ADMIN_PORT": str(admin), "KYTE_MAX_CONTROL_QPS": "1000000"}
         port = self.start(args + ["--format-spdk"], env)
         identity = re.search(r"node_id=([0-9a-f]{32}) disk_id=([0-9a-f]{32})",self.log.read_text()).groups()
         assert self.admin == admin, self.log.read_text()
         assert "admin-port=" + str(admin) + " source=environment" in self.log.read_text()
-        self.check_affinity(owner, helpers)
+        self.check_affinity(owner, {helper})
         config = self.admin_request()
         assert "max_inflight=16 " in config and "max_control_qps=1000000 " in config, config
         assert "repair_io_mib_per_second=128" in config and "repair_source_attempts=3" in config
@@ -280,6 +310,7 @@ class StartupTest:
         try:
             self.preflight()
             self.shared_node()
+            self.rtc_capacity()
             self.backend()
             self.failed_listener_cleanup()
         except BaseException:

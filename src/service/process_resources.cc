@@ -17,17 +17,19 @@
 #include "protocol/metadata_format.h"
 
 namespace kyte::v2::local {
-int ProcessResources::CpuNode(unsigned cpu) {
-  const auto path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
-  std::error_code error;
-  for (const auto& entry : std::filesystem::directory_iterator(path, error)) {
-    const auto name = entry.path().filename().string();
-    uint64_t node = 0;
-    if (name.starts_with("node") && kytestore::SystemUtil::ParseUnsigned(std::string_view(name).substr(4), node))
-      return node;
-  }
-  return -1;
+static cpu::Request CpuRequest(const ServerPlacementOptions& options) {
+  return {options.owner_cpu, options.numa_node, options.helper_cpus, options.rtc_smt};
 }
+
+static void PublishPlacement(ProcessResourceReport& report, cpu::Placement plan, unsigned budget) {
+  // Reserve the entire helper core even when the configured budget admits only one of its SMT threads.
+  if (budget && plan.helpers.size() >= budget) plan.helpers.resize(budget - 1);
+  report.owner_cpu = plan.owner;
+  report.numa_node = plan.node;
+  report.helper_cpus = std::move(plan.helpers);
+  report.sibling_busy = plan.sibling_busy;
+}
+
 std::optional<uint64_t> ProcessResources::CgroupMemoryLimit(const std::filesystem::path& root,
                                                             const std::filesystem::path& membership) {
   std::filesystem::path relative;
@@ -99,43 +101,22 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
   for (unsigned cpu = 0; cpu < CPU_SETSIZE; ++cpu)
     if (CPU_ISSET(cpu, &allowed)) found.allowed_cpus.push_back(cpu);
   if (found.allowed_cpus.empty()) return {Code::kInvalidArgument, "no allowed CPU"};
-  found.owner_cpu = c.placement.owner_cpu;
-  if (found.owner_cpu < 0) {
-    found.owner_cpu = ::sched_getcpu();
-    if (found.owner_cpu < 0 || !CPU_ISSET(found.owner_cpu, &allowed)) found.owner_cpu = found.allowed_cpus.front();
+  const auto& policy = c.placement;
+  if (policy.cpus > found.allowed_cpus.size()) return {Code::kInvalidArgument, "cpus exceeds allowed CPU affinity"};
+  if (policy.cpus == 1) return {Code::kInvalidArgument, "cpus must allow separate RTC and shared helper cores"};
+  auto status = cpu::Topology::Discover(found.allowed_cpus, c.disk_data_dir, found.topology);
+  if (!status.ok()) return status;
+  if (policy.numa_node >= 0) {
+    if (!std::filesystem::is_directory("/sys/devices/system/node/node" + std::to_string(policy.numa_node)))
+      return {Code::kInvalidArgument, "requested NUMA node does not exist"};
+    found.topology.preferred = policy.numa_node;
   }
-  if (found.owner_cpu >= CPU_SETSIZE || !CPU_ISSET(found.owner_cpu, &allowed))
-    return {Code::kInvalidArgument, "owner CPU is outside allowed affinity"};
-  found.numa_node = CpuNode(found.owner_cpu);
-  if (c.placement.numa_node >= 0 && c.placement.numa_node != found.numa_node)
-    return {Code::kInvalidArgument, "owner CPU does not belong to requested NUMA node"};
-  found.helper_cpus = c.placement.helper_cpus;
-  if (found.helper_cpus.empty()) {
-    for (auto cpu : found.allowed_cpus)
-      if (int(cpu) != found.owner_cpu && CpuNode(cpu) == found.numa_node) found.helper_cpus.push_back(cpu);
-    if (found.helper_cpus.empty())
-      for (auto cpu : found.allowed_cpus)
-        if (int(cpu) != found.owner_cpu) found.helper_cpus.push_back(cpu);
-    if (found.helper_cpus.empty()) {
-      found.helper_cpus.push_back(found.owner_cpu);
-      found.shared_cpu = true;
-    }
-  } else
-    for (auto cpu : found.helper_cpus) {
-      if (cpu >= CPU_SETSIZE || !CPU_ISSET(cpu, &allowed) || int(cpu) == found.owner_cpu)
-        return {Code::kInvalidArgument, "helper CPUs must be allowed and exclude owner CPU"};
-    }
-  if (auto budget = c.placement.cpus) {
-    if (budget > found.allowed_cpus.size()) return {Code::kInvalidArgument, "cpus exceeds allowed CPU affinity"};
-    if (!c.placement.helper_cpus.empty() && found.helper_cpus.size() >= budget)
-      return {Code::kInvalidArgument, "owner and helper CPUs exceed cpus"};
-    if (budget == 1) {
-      found.helper_cpus = {static_cast<unsigned>(found.owner_cpu)};
-      found.shared_cpu = true;
-    } else if (found.helper_cpus.size() >= budget) {
-      found.helper_cpus.resize(budget - 1);
-    }
-  }
+  if (policy.cpus && policy.helper_cpus.size() >= policy.cpus)
+    return {Code::kInvalidArgument, "owner and helper CPUs exceed cpus"};
+  cpu::Placement plan;
+  status = cpu::Reservation::Preview(policy.cpu_lock_file, found.topology, CpuRequest(policy), plan);
+  if (!status.ok()) return status;
+  PublishPlacement(found, std::move(plan), policy.cpus);
   struct rlimit files {};
   if (::getrlimit(RLIMIT_NOFILE, &files)) return {Code::kIoError, "read NOFILE limit"};
   found.fd_limit = files.rlim_cur;
@@ -147,7 +128,8 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
   if (!result.ok()) return result;
   // A data socket can consume a descriptor below this watermark. Keep room for listeners,
   // maintenance and the configured storage handle cache even when clients keep sockets open.
-  const auto reserved = c.Maintenance().Fds() + c.fd_reserve + c.admin.max_connections +
+  constexpr unsigned kCpuLockFds = 1;
+  const auto reserved = kCpuLockFds + c.Maintenance().Fds() + c.fd_reserve + c.admin.max_connections +
                         (c.dashboard.port ? dashboard::Options::kHttpWorkers + 2 : 0) +
                         (c.StoresChunksInFiles() ? c.handles.max_open_handles : 0);
   found.required_fds = found.open_fds + reserved + 1;
@@ -165,24 +147,33 @@ Result ProcessResources::Inspect(ChunkServerConfig& c, ProcessResourceReport& re
   return {kytestore::client::IoCode(error.code().value()), error.what()};
 }
 
-Result ProcessResources::Apply(const ChunkServerConfig& config, const ProcessResourceReport& report) {
+Result ProcessResources::Apply(const ChunkServerConfig& config, ProcessResourceReport& report) {
   if (affinity_changed_) return {Code::kConflict, "process resources already applied"};
   if (::sched_getaffinity(0, sizeof(original_cpus_), &original_cpus_))
     return {Code::kIoError, "capture owner affinity"};
+  if (size_t(CPU_COUNT(&original_cpus_)) != report.allowed_cpus.size() ||
+      std::ranges::any_of(report.allowed_cpus, [&](auto id) { return !CPU_ISSET(id, &original_cpus_); }))
+    return {Code::kConflict, "CPU affinity changed during preflight"};
+  cpu::Placement plan;
+  auto status =
+      reservation_.Acquire(config.placement.cpu_lock_file, report.topology, CpuRequest(config.placement), plan);
+  if (!status.ok()) return status;
   cpu_set_t owner{};
   CPU_ZERO(&owner);
-  CPU_SET(report.owner_cpu, &owner);
+  CPU_SET(plan.owner, &owner);
   if (::sched_setaffinity(0, sizeof(owner), &owner)) return {Code::kIoError, "bind owner CPU"};
   affinity_changed_ = true;
   if (config.placement.numa_node >= 0) {
+    if (plan.node < 0) return {Code::kInvalidArgument, "cannot resolve NUMA memory policy"};
     if (::syscall(SYS_get_mempolicy, &original_policy_, original_nodes_.data(), 1024, nullptr, 0) < 0)
       return {kytestore::client::IoCode(errno), "read NUMA policy: " + std::string(std::strerror(errno))};
     decltype(original_nodes_) nodes{};
-    nodes[report.numa_node / (8 * sizeof(unsigned long))] |= 1UL << (report.numa_node % (8 * sizeof(unsigned long)));
+    nodes[plan.node / (8 * sizeof(unsigned long))] |= 1UL << (plan.node % (8 * sizeof(unsigned long)));
     if (::syscall(SYS_set_mempolicy, MPOL_BIND, nodes.data(), 1024) < 0)
       return {kytestore::client::IoCode(errno), "bind NUMA memory: " + std::string(std::strerror(errno))};
     numa_changed_ = true;
   }
+  PublishPlacement(report, std::move(plan), config.placement.cpus);
   kytestore::ThreadPlacement::Configure(report.helper_cpus);
   helpers_configured_ = true;
   ::pthread_setname_np(::pthread_self(), "kyte-owner");
@@ -197,7 +188,8 @@ std::string ProcessResources::Describe(const ProcessResourceReport& r) {
   std::ostringstream out;
   out << "resources owner_cpu=" << r.owner_cpu << " numa_node=" << r.numa_node << " helper_cpus=";
   for (size_t i = 0; i < r.helper_cpus.size(); ++i) out << (i ? "," : "") << r.helper_cpus[i];
-  out << " shared_cpu=" << r.shared_cpu << " fd_limit=" << r.fd_limit << " required_fds=" << r.required_fds
+  out << " preferred_numa_node=" << r.topology.preferred << " rtc_sibling_busy=" << r.sibling_busy
+      << " fd_limit=" << r.fd_limit << " required_fds=" << r.required_fds
       << " cgroup_memory_limit=" << r.cgroup_memory_limit << '\n';
   return out.str();
 }

@@ -59,7 +59,7 @@ kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
   --cpus=3 --memory-limit-mib=4096 --dump-config=json
 ```
 
-`cpus` counts the RTC owner and the CPUs available for helpers. `cpu` pins the owner to a specific logical CPU. The process keeps a single owner per disk. With one CPU the helpers share it. The allowed affinity must cover the requested budget. Leave extra room for RSS headroom and other services on the host.
+Each disk has one run-to-completion (RTC) worker. `cpus` sets a logical CPU budget for sizing and affinity, including background threads. Use zero for static I/O defaults or at least two within the process affinity mask. A larger budget does not create more workers. [Automatic placement](#place-chunkserver-threads) applies in both cases.
 
 A positive `cpus` enables automatic sizing of the backend depth, request DMA, connection count, local metadata and tail caches, and hard limits on concurrent requests and bytes. The initial read and write QPS limits are disabled in this profile. Explicit limits take precedence, including an explicit `io-depth` when calculating the default `max-inflight`. Review settings with source `derived` in the startup report or dashboard. With no CPU budget the static defaults remain in effect.
 
@@ -72,6 +72,21 @@ A positive `cpus` enables automatic sizing of the backend depth, request DMA, co
 Both transports use the same per-disk queue. The controller samples allocation failures, managed memory usage and backend queue delays every 20 ms while requests arrive. It increases concurrency when demand is high and reduces it under sustained pressure. Waiting precedes payload allocation and acquisition of a Chunk writer lock. Each completion can wake the next waiter. Each request can wait up to 20 ms or one quarter of its remaining deadline, whichever is shorter. The queue holds at most 256 requests and one `max-inflight-bytes` budget. A full queue or an expired wait returns `Busy` before execution. Control operations bypass the adaptive window and can use the last slot when the hard limit is greater than one. When the hard limit is full they wait separately, so a large queued read cannot block them. The server also bounds concurrent Chunk creation using the storage backend’s creation limit. Waiting for a create slot does not block other control requests. Repair traffic retains separate limits.
 
 Change modes online with a form field such as `backpressure=observe` or `backpressure=auto` in `PUT /config` on the local CS admin port. Inspect `GET /stats` and the `kytestore_chunkserver_backpressure_*` metrics. Compare completed operations, tail latency and rejections under the same client concurrency. The admission trace stage includes queue time. A saturated RTC owner or network link can limit throughput even with an empty queue.
+
+## Place ChunkServer threads
+
+Give all disk processes on a host access to the same storage CPU set. Keep other services and their SMT siblings outside that set if you need isolation. ChunkServers coordinate at startup only. Plugin and SDK threads keep their own placement policies.
+
+- With `cpu=auto`, each RTC binds to one logical CPU. The server checks the NUMA node of the data device, falling back to the CPU running startup if the device has no locality information. It selects unused physical cores in ascending CPU order on that node, then tries other nodes.
+- With `helper-cpus=auto`, the first disk on a node reserves a physical core from the high end. Other disks on that node share it for journal, checkpoint, scheduling, metrics and runtime threads. A remote helper core can be used if needed. Its entire sibling group is excluded from RTC placement.
+- By default, RTCs reserve whole physical cores. Set `rtc-smt=true` on participating CS processes to allow free hardware threads of other opted-in RTCs after all eligible physical cores have been tried. Two RTCs never use the same logical CPU.
+- To pin explicitly, set `cpu` to one logical ID and `helper-cpus` to a comma-separated list. IDs must be permitted by Linux affinity. RTC and helper lists must occupy distinct physical cores. An explicit `numa-node` selects the preferred node and requests memory binding on the selected node. A fixed `cpu` must belong to the requested node.
+
+On a single NUMA node with five single-threaded cores numbered 0 through 4, four disk processes can run on CPUs 0 through 3 with background work on CPU 4. A fifth fails with `no free RTC CPU` before storage initialization. Expand the permitted CPU set or stop a competing CS before retrying.
+
+All CS processes must open the same local `cpu-lock-file` (default `/dev/shm/kytestore-cs.cpu.lock`) with read and write access. Use a common service account. Containers with private shared memory need a shared host mount. Linux releases the reservations on process exit, including `SIGKILL`. Leave the file in place while processes are running. These locks coordinate participating CS processes only.
+
+`--check-config` and `--dump-config=json` preview the placement without reserving CPUs. Concurrent starts may change the selection. Check the running process dashboard or the startup log fields `owner_cpu`, `helper_cpus`, `preferred_numa_node`, `numa_node` and `rtc_sibling_busy` for the actual placement.
 
 ## Inspect an embedded client
 

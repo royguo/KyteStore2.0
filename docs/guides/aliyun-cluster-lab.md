@@ -75,7 +75,7 @@ Each client starts four SDK instances with four I/O workers each and 64 applicat
 | Three `ecs.g9i.4xlarge` | One MetaServer per host | System disk only |
 | SDK hosts, `ecs.i5.16xlarge` | Benchmark and observer | Included NVMe disks stay untouched |
 
-The controller checks the cloud inventory first. Each storage guest excludes the root device and verifies disk sizes and signatures. Each CS uses a separate ext4 mount and a 2,048 GiB SPDK AIO image. Four CS processes share one node configuration directory. The default aggregate CS budget is 75% of effective host RAM, divided equally among them. Each CS has a separate 12-vCPU affinity set. Mixed hosts reserve eight additional vCPUs for FDB and two for Coordinator.
+The controller checks the cloud inventory first. Each storage guest excludes the root device and verifies disk sizes and signatures. Each CS uses a separate ext4 mount and a 2,048 GiB SPDK AIO image. Four CS processes share one node configuration directory. The default aggregate CS budget is 75% of effective host RAM, divided equally among them. All four CS processes use the same [CPU placement policy](configuration.md#place-chunkserver-threads). The lab reserves the last 16 vCPUs for FDB, Coordinator and the OS, and excludes their SMT siblings from the storage pool. Mixed hosts use eight of the reserved vCPUs for FDB and two for Coordinator.
 
 ```mermaid
 sequenceDiagram

@@ -39,10 +39,12 @@ struct ServerMemoryOptions {
   uint64_t deployment_limit_bytes = 0;            // Declared deployment envelope, not an OS limit setter.
 };
 struct ServerPlacementOptions {
-  unsigned cpus = 0;                  // Total owner and helper CPU budget, zero preserves legacy placement.
+  unsigned cpus = 0;                  // Logical CPU budget including helpers. Zero keeps static IO defaults.
   int owner_cpu = -1;                 // CPU for the RTC execution thread.
-  int numa_node = -1;                 // Requested NUMA node.
-  std::vector<unsigned> helper_cpus;  // CPUs available for auxiliary work.
+  int numa_node = -1;                 // Preferred NUMA node. Automatic placement can spill to another node.
+  std::vector<unsigned> helper_cpus;  // Logical CPUs available for auxiliary work. Empty selects a shared core.
+  bool rtc_smt = false;               // Allow SMT siblings of other opted-in RTCs after exhausting whole cores.
+  std::string cpu_lock_file = "/dev/shm/kytestore-cs.cpu.lock";  // One local file shared by all CS processes on a host.
 };
 struct MembershipOptions : coordinator::LeasePolicy {
   static constexpr uint64_t kDependencyRetryUs = 1000000;
