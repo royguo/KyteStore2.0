@@ -56,6 +56,7 @@ class ChunkServerSignals {
   }, old_int_{};
 };
 std::atomic<std::sig_atomic_t> ChunkServerSignals::stopped_{0};
+bool ChunkServerHost::StopRequested() noexcept { return ChunkServerSignals::Stopped(); }
 
 class PhotonRuntime {
  public:
@@ -81,7 +82,7 @@ int ChunkServerHost::Report(const Result& result) {
   return result.code == Code::kInvalidArgument || result.code == Code::kUnsupported ? 2 : 1;
 }
 int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, RepairTopologyClient* topology,
-                          MembershipClients* membership) {
+                          MembershipClients* membership, const Offline& offline) {
   (void)kytestore::SystemUtil::ProcessStartUnixNanos();
   try {
     std::vector<std::string_view> args;
@@ -96,8 +97,13 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
     }
     if (mode == Action::Check) args.push_back("--check-config");
     ChunkServerConfig config;
-    auto result = ChunkServerConfigLoader::Parse(args, config);
+    // An embedded job owns its scratch configuration. Never inherit a live
+    // server's directories, network endpoints or dashboard from the shell.
+    auto result = offline ? ChunkServerConfigLoader::Parse(args, config, [](std::string_view) { return std::nullopt; })
+                          : ChunkServerConfigLoader::Parse(args, config);
     if (!result.ok()) return Report(result);
+    if (offline && (!config.membership.coordinator_endpoints.empty() || config.dashboard.port))
+      return Report({Code::kInvalidArgument, "offline storage requires standalone mode"});
     ProcessResourceReport resources;
     result = ProcessResources::Inspect(config, resources);
     if (!result.ok()) return Report(result);
@@ -172,7 +178,7 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
       const auto status = dashboard.Start(config.dashboard, "ChunkServer", ChunkServerConfigLoader::Settings(config));
       if (!status.ok()) return Report({Code::kIoError, status.message});
     }
-    return Report(Run(config, factory, topology, membership ? *membership : local_clients, dashboard));
+    return Report(Run(config, factory, topology, membership ? *membership : local_clients, dashboard, offline));
   } catch (const MetadataBudget::Limit&) {
     return Report({Code::kMetadataLimitExceeded, {}});
   } catch (const std::bad_alloc&) {
@@ -183,7 +189,8 @@ int ChunkServerHost::Main(int argc, char** argv, BackendFactory& factory, Repair
   }
 }
 Result ChunkServerHost::Run(const ChunkServerConfig& config, BackendFactory& factory, RepairTopologyClient* topology,
-                            MembershipClients& clients, dashboard::ProcessDashboard& dashboard) {
+                            MembershipClients& clients, dashboard::ProcessDashboard& dashboard,
+                            const Offline& offline) {
   const auto start_us = kytestore::SystemUtil::MonotonicMicros();
   DiskLayout layout;
   MetadataBudget metadata_budget(config.metadata, config.partitions > 1 ? &layout.metadata : nullptr);
@@ -256,7 +263,9 @@ Result ChunkServerHost::Run(const ChunkServerConfig& config, BackendFactory& fac
       std::optional<PartitionRuntime> partitions;
       if (partitioned) partitions.emplace(config, layout, factory);
       result = Serve(config, fs, journal, directory, node_id, metadata.disk_id(), generation, topology, clients,
-                     dashboard, partitions ? &*partitions : nullptr, identity);
+                     dashboard, partitions ? &*partitions : nullptr, identity, offline);
+      if (offline && result.ok() && partitions && !partitions->Healthy())
+        result = {Code::kIoError, "offline partition maintenance or close failed"};
     }
   }
   const auto closed = fs.Close();
@@ -266,7 +275,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
                               MemoryLocalKV& directory, const std::string& node_id, const std::string& disk_id,
                               uint64_t recovered_generation, RepairTopologyClient* topology, MembershipClients& clients,
                               dashboard::ProcessDashboard& dashboard, PartitionRuntime* partitions,
-                              const DiskMetadataDirectory& identity) {
+                              const DiskMetadataDirectory& identity, const Offline& offline) {
   const uint64_t capacity = SpdkOptionsValidator::LogicalCapacity(config.spdk);
   directory.RecordPhysicalUsage(fs.PhysicalUsedBytes());
   LocalChunkStore store(directory, fs, capacity, config.store.tail_cache_bytes / std::max(1U, config.partitions));
@@ -322,6 +331,14 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
   if (partitions) {
     auto opened = partitions->Start(server, store, repairer ? &*repairer : nullptr, membership);
     if (!opened.ok()) return opened;
+  }
+  if (offline) {
+    return offline(config, [&](unsigned owner, const OwnerTask& task) {
+      if (partitions) return partitions->Invoke(owner, task);
+      if (owner) return Result{Code::kInvalidArgument, "invalid RTC owner"};
+      LocalChunkStore* first = &store;
+      return task({&first, 1});
+    });
   }
   std::optional<DiskAllocationSpace> reported_space;
   // Snapshot counters include every RTC. Publish their configured disk-wide

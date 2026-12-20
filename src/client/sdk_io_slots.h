@@ -20,11 +20,11 @@ struct kytestore_io_pool {
   std::atomic<uint32_t> next{};                                       // Round-robin worker selector.
   std::atomic<uint32_t> active{};                                     // Current physical RPC count.
   std::atomic<uint32_t> peak{};                                       // Maximum simultaneous physical RPCs seen.
-  const uint32_t depth;                 // SDK-wide physical RPC permits shared by all disks.
-  std::atomic<uint32_t> live_disks{};   // Disk dispatchers holding at least one live stream.
-  std::atomic<uint32_t> live_lanes{};   // Live stream handlers across pool workers.
+  const uint32_t depth;                    // SDK-wide physical RPC permits shared by all disks.
+  std::atomic<uint32_t> live_disks{};      // Disk dispatchers holding at least one live stream.
+  std::atomic<uint32_t> live_lanes{};      // Live stream handlers across pool workers.
   std::atomic<uint32_t> worker_sockets{};  // Lazily bound secondary RTC sockets.
-  std::atomic<uint64_t> idle_closed{};  // Idle handlers released by their disk's dispatcher.
-  photon::semaphore slots;              // SDK-wide physical request semaphore.
-  const uint64_t idle_us;               // Microseconds an idle stream remains reusable. Zero keeps fixed lanes.
+  std::atomic<uint64_t> idle_closed{};     // Idle handlers released by their disk's dispatcher.
+  photon::semaphore slots;                 // SDK-wide physical request semaphore.
+  const uint64_t idle_us;                  // Microseconds an idle stream remains reusable. Zero keeps fixed lanes.
 };

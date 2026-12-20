@@ -134,6 +134,8 @@ Point Coordinator and MS at an existing FoundationDB cluster and use a filesyste
 
 Inspect a running service's queues, settings and logs through its management port. [Open a server dashboard](docs/guides/process-dashboard.md) · [Deploy the cluster console](docs/guides/cluster-admin.md)
 
+For a single disk, run [`cs_bench local`](tools/bench_tool/README.md#single-disk-chunkserver) in an empty scratch directory to measure the ChunkServer storage path before deploying the cluster.
+
 For an Alibaba Cloud benchmark, run `python3 deploy/aliyun/lab.py init` once, then `python3 deploy/aliyun/lab.py bench`. Review the mini-cluster price and time limit, and retrieve the Blob I/O results from OSS. [Cloud test lab](docs/design/aliyun-lab.md)
 
 For multi-disk performance testing, preview a three-replica cluster with `python3 deploy/aliyun/lab.py bench --mode standard-cluster --preview`. Select `--mode full-cluster --clients 9` for 36 ChunkServer processes and nine load hosts. Both presets use three Coordinators, three MetaServers and FoundationDB. [Multi-disk cluster guide](docs/guides/aliyun-cluster-lab.md)

@@ -76,7 +76,7 @@ Record the effective settings and baseline for the same workload before editing 
 | NeoFS throughput or memory | Set NM `--cpus` and `--memory-mib`, and supply the SDK resource budgets. Start with derived worker and connection limits. | Separate extent cache hits from payload reads. Compare direct append, metadata publication and CS service times. |
 | KiteCache space growth | Check user-written bytes per bucket, eviction, compaction and the namespace's physical estimate. | Deletion can precede physical reclamation. Check the trend across multiple compactions. |
 
-Use [bench_tool](tools/bench_tool/README.md) for routine benchmarks. Use [fio tools](tools/README.md#choosing-a-workload) for a specific fio job or queue-depth sweep. Confirm a scratch target, size, concurrency, runtime and cleanup scope before generating load.
+Use [bench_tool](tools/bench_tool/README.md) for routine benchmarks. Start [single-disk tests](tools/bench_tool/README.md#single-disk-chunkserver) with `cs_bench local` in an empty scratch directory. Use `cs_bench pread` or `append` for a running CS and `blob_bench` for SDK throughput. Use [fio tools](tools/README.md#choosing-a-workload) for a specific fio job or queue-depth sweep. Confirm a scratch target, size, concurrency, runtime and cleanup scope before generating load.
 
 ## Monitoring and diagnostics
 

@@ -494,11 +494,11 @@ struct PhotonChunkServer::Impl {
   void ServeRequests(RpcConnectionPool::Connection stream, kytestore::tracing::Context& context) {
     struct SourceView {
       LocalChunkStore* store = nullptr;  // Store holding the repair source.
-      std::optional<uint64_t> id;  // Optional logical Chunk pinned by this view.
-      uint64_t uid = 0;            // Source incarnation fixed at open.
-      uint64_t next = 0;           // Next contiguous offset for the source stream.
-      uint64_t last_sn = 0;        // Last observed page write sequence.
-      IoDeadline expires;          // Deadline limiting source access.
+      std::optional<uint64_t> id;        // Optional logical Chunk pinned by this view.
+      uint64_t uid = 0;                  // Source incarnation fixed at open.
+      uint64_t next = 0;                 // Next contiguous offset for the source stream.
+      uint64_t last_sn = 0;              // Last observed page write sequence.
+      IoDeadline expires;                // Deadline limiting source access.
       ~SourceView() {
         if (id) store->CloseReplicaView(*id);
       }

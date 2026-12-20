@@ -157,7 +157,7 @@ def verify(stage, role, version, stdlib):
     for name in ("chunk_fio", "blob_fio"):
         subprocess.run([stage / "tools" / name, "--parse-only", "--name=engine-load", "--filename=check",
                         "--size=4k", "--rw=read"], env=CLEAN_ENV, check=True)
-    for name in ("chunk_bench", "ms_bench", "coordinator_bench", "blob_bench"):
+    for name in ("cs_bench", "ms_bench", "coordinator_bench", "blob_bench"):
         subprocess.run([stage / "tools/bench_tool" / name, "--help"], env=CLEAN_ENV, check=True)
     subprocess.run([stage / "aiops/aiops", "capabilities"], env=CLEAN_ENV, check=True)
     if (stage / "bin/kytestore_coordinator").is_file():

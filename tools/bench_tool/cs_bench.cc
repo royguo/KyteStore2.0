@@ -1,4 +1,5 @@
 #include "coordinator/membership.h"
+#include "cs/driver.h"
 #include "data_workload.h"
 #include "kytestore/c/client.h"
 
@@ -59,13 +60,17 @@ class ChunkTarget {
 int main(int argc, char** argv) try {
   using namespace kytestore::bench;
   if (argc < 2 || std::string_view(argv[1]) == "--help") {
-    std::cout << "chunk_bench local --directory EMPTY_DIR [--threads N --io-depth N --bytes N --iterations N]\n"
-                 "chunk_bench append|pread --endpoint IPv4:port --first-id N [--bytes N --working-set BLOCKS --verify "
+    std::cout << "cs_bench local --directory EMPTY_DIR [--rtc-workers N --concurrency N --bytes N]\n"
+                 "cs_bench loopback --directory EMPTY_DIR [--threads N --io-depth N --iterations N]\n"
+                 "cs_bench append|pread --endpoint IPv4:port --first-id N [--bytes N --working-set BLOCKS --verify "
                  "timed|after] "
-              << kLoadUsage << '\n';
+              << kLoadUsage << "\nUse local --help or loopback --help for details.\n";
     return argc < 2 ? 2 : 0;
   }
-  if (std::string_view(argv[1]) == "local") return LocalDriver("chunkserver_bench", argc, argv);
+  const std::string_view mode(argv[1]);
+  if (mode == "local") return cs::Local(argc - 1, argv + 1);
+  if (mode == "loopback") return cs::Loopback(argc - 1, argv + 1);
+  if (mode != "append" && mode != "pread") throw std::invalid_argument("expected local, loopback, append or pread");
   Arguments a(argc, argv);
   Load load(a);
   a.Only({"--workers", "--operations", "--fault-ppm", "--delay-ppm", "--delay-us", "--seed", "--bytes", "--working-set",
