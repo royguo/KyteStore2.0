@@ -197,7 +197,7 @@ The writer can read its acknowledged range immediately. An independent reader op
 
 ### Read routing
 
-A read-only handle uses one CS RPC per healthy replicated extent of up to 8 MiB. All handles of one SDK prefer eligible disks with a cached or in-progress connection. A stable per-SDK ranking breaks ties, including on the first cold read. Concurrent callers opening the same disk share one dial. Independent SDK instances disperse hot reads across the eligible copies. Every physical Blob read supplies the UID published by MS, including the first replica or data column. An independently recreated Chunk with the same logical ID cannot satisfy an old Blob map. The single-node Chunk API still permits reads by Chunk ID. Direct EC reads go to the addressed data column. A failed source can trigger parallel reads of independent rows. A full EC stripe needs D independent equations. For a partial UAW stripe, the SDK verifies the reconstructed bytes against the MS digest. Each additional eligible equation unlocks new combinations. Verification stops on a match, exhaustion of the eligible combinations, or the request deadline. Attributing the mismatch to a particular disk requires separate evidence. Outstanding donors retain private buffers through completion. [Direct reads](../../src/sdk/core/blob_reader.cc) · [Recovery read planner](../../src/sdk/core/blob_recovery_read_planner.h)
+A read-only handle uses one CS RPC per healthy replicated extent of up to 8 MiB. Ordinary reads on all handles of one SDK prefer eligible disks with a cached or in-progress connection. A stable per-SDK ranking breaks ties, including on the first cold read. Concurrent callers opening the same disk share one dial. Independent SDK instances disperse hot reads across the eligible copies. Every physical Blob read supplies the UID published by MS, including the first replica or data column. An independently recreated Chunk with the same logical ID cannot satisfy an old Blob map. The single-node Chunk API still permits reads by Chunk ID. Direct EC reads go to the addressed data column. A failed source can trigger parallel reads of independent rows. A full EC stripe needs D independent equations. For a partial UAW stripe, the SDK verifies the reconstructed bytes against the MS digest. Each additional eligible equation unlocks new combinations. Verification stops on a match, exhaustion of the eligible combinations, or the request deadline. Attributing the mismatch to a particular disk requires separate evidence. Outstanding donors retain private buffers through completion. [Direct reads](../../src/sdk/core/blob_reader.cc) · [Recovery read planner](../../src/sdk/core/blob_recovery_read_planner.h)
 
 PRead and MultiPRead share the same recovery read planner. It derives eligible Chunk ranges from the adopted map,
 including the physical redo ranges of an unfinished stripe. Given verified rows, available RPC slots and the spare
@@ -279,6 +279,14 @@ runs on the same Chunk incarnation, replica slot and side of a UAW proof boundar
 `MultiReadChunk` RPC. With eight 64 KiB data packets per stripe, two 64 KiB ranges at offsets 0 and 512 KiB can
 use one contiguous 128 KiB read. Two 4 KiB reads at those offsets can share one sparse request and return only
 8 KiB of file data. Cached reads and source health probes retain their individual checks.
+
+On a read-only replicated handle, the SDK can plan up to 32 Groups together. A worker takes the next available
+Group as soon as its previous read finishes. A window spanning multiple Groups with more than four fragments
+of at most 32 KiB each can use up to 16 concurrent physical reads. Each Group chooses an eligible replica by
+its position in the window. Keeping the same replica for all fragments of a Group preserves batching on that
+Chunk. The 512 KiB concurrency target, SDK-wide RPC limit and per-disk connection limits still apply.
+Local SSD caching and disk cooldown disable this distribution. Writers and EC reads retain the four-Group
+window. [Window planning and replica selection](../../src/sdk/core/blob_multipread.cc)
 
 Each sparse frame carries at most 64 runs and 1 MiB of payload. The SDK also limits the destination vectors to
 64 and applies its smaller read unit budget. The CS checks every descriptor before issuing IO and plans physical

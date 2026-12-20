@@ -33,9 +33,11 @@ class Callback final : public BlobCompletion {
   std::promise<Status> completed_;
 };
 
-static BlobHandle Open(Sdk& sdk, BlobPeers& peers, BlobOpenMode mode) {
+static BlobHandle Open(Sdk& sdk, BlobPeers& peers, BlobOpenMode mode,
+                       uint32_t depth = KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS) {
   const auto address = peers.CoordinatorAddress();
   SdkOptions options{address};
+  options.max_inflight_rpcs = depth;
   options.request_timeout_ms = 2000;
   // Map refresh and quorum recovery must finish on instrumented builds before checking their exact outcome.
   options.read_timeout_ms = 3000;
@@ -190,6 +192,75 @@ static void ExplicitRejectionAndPartialSuccess() {
       assert(retry.code == failure.code && retry.cause_code == failure.cause_code);
       assert(r.offset == UINT64_MAX && !r.length && peers.AppendCalls(0) == 1 && peers.AppendCalls(1) == 1);
     }
+  }
+}
+
+static void SparseReadWindow() {
+  constexpr size_t group = 1024;
+  std::string image(40 * group, 'x');
+  for (size_t i = 0; i < image.size(); ++i) image[i] = char((i / group * 7 + i % group) % 127);
+  BlobPeers::PrivateGroups layout{group, [](const auto&, const auto&, auto&, auto&) { return false; }};
+  BlobPeers peers(Fault::Healthy, image, {}, {}, layout);
+  Sdk sdk;
+  auto reader = Open(sdk, peers, BlobOpenMode::ReadOnly);
+  const auto maps = peers.ReadMapRequests();
+  auto pass = [&](size_t count, size_t prefix) {
+    std::vector<char> data(count * 4, '#');
+    std::vector<BlobReadRange> ranges(count);
+    // Cross a group boundary in reverse order. Each destination must
+    // receive the right prefix even when it spans two planner windows.
+    for (size_t i = 0; i < count; ++i) ranges[i] = {(count - i) * group - prefix, data.data() + i * 4, 4, 0, {}};
+    Callback done;
+    assert(reader.MultiPReadAsync(ranges.data(), ranges.size(), done).ok() && done.Wait().ok() && done.calls == 1);
+    assert(peers.ReadMapRequests() == maps);
+    for (const auto& r : ranges) {
+      assert(!r.status.code && r.bytes_read == 4);
+      assert(std::string_view(static_cast<char*>(r.buffer), 4) == std::string_view(image).substr(r.offset, 4));
+    }
+  };
+  // With four slots per planning window, the ninth group used to run
+  // alone. All nine should now be eligible for the same worker pool.
+  peers.SetReplicaReplies(0, KYTESTORE_OK, KYTESTORE_OK, group);
+  pass(9, 0);
+  assert(peers.ReadSlots() == 3);
+  std::string metrics;
+  assert(sdk.GetMetricsText(metrics).ok());
+  assert(metrics.find("kytestore_sdk_blob_parallel_read_groups_total 9\n") != std::string::npos);
+  for (size_t count : {15, 16, 17, 31, 32, 33, 39}) pass(count, 2);
+  assert(reader.Close().ok());
+  std::array<char, 39> bytes{};
+  std::array<BlobReadRange, 39> ranges{};
+  for (size_t i = 0; i < ranges.size(); ++i) ranges[i] = {i * group + i, &bytes[i], 1, 0, {}};
+  // A wide plan still has to work with a single physical slot. A second
+  // peer avoids reusing connections belonging to the previous SDK.
+  {
+    BlobPeers serial(Fault::Healthy, image, {}, {}, layout);
+    Sdk client;
+    auto handle = Open(client, serial, BlobOpenMode::ReadOnly, 1);
+    assert(handle.MultiPRead(ranges.data(), ranges.size()).ok());
+    for (size_t i = 0; i < ranges.size(); ++i)
+      assert(!ranges[i].status.code && ranges[i].bytes_read == 1 && bytes[i] == image[ranges[i].offset]);
+    std::string stats;
+    assert(client.GetMetricsText(stats).ok());
+    assert(stats.find("kytestore_sdk_blob_inflight_rpcs_peak 1\n") != std::string::npos);
+    assert(handle.Close().ok());
+  }
+  // Damage just one local offset in a later group. Even with both
+  // replicas damaged, the next window must still return its good ranges.
+  for (auto alternate : {KYTESTORE_OK, KYTESTORE_CRC_FAILED}) {
+    BlobPeers damaged(Fault::Healthy, image, {}, {}, layout);
+    damaged.SetReplicaReplies(30, KYTESTORE_CRC_FAILED, alternate);
+    Sdk client;
+    auto handle = Open(client, damaged, BlobOpenMode::ReadOnly);
+    bytes.fill('#');
+    assert(handle.MultiPRead(ranges.data(), ranges.size()).code == alternate);
+    assert(damaged.ReadSlots() == 3);
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      const bool failed = i == 30 && alternate != KYTESTORE_OK;
+      assert(ranges[i].status.code == (failed ? alternate : KYTESTORE_OK));
+      assert(failed ? !ranges[i].bytes_read : ranges[i].bytes_read == 1 && bytes[i] == image[ranges[i].offset]);
+    }
+    assert(handle.Close().ok());
   }
 }
 
@@ -974,6 +1045,7 @@ int Entry(int, char**) {
   PrefixUnlinkRace();
   LostReceiptCancelsQueuedAppends();
   ExplicitRejectionAndPartialSuccess();
+  SparseReadWindow();
   SparseChunkRead();
   SparseReplicaFailover();
   SparseLateReply();

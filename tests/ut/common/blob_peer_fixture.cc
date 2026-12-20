@@ -28,8 +28,11 @@ BlobPeers::BlobPeers(Fault fault, std::string data, Acknowledge acknowledge, std
       append_calls_(image_ ? image_->units.size() : (fault == Fault::SparseTwoStalls ? 3 : 2)),
       disks_(append_calls_.size()) {
   if (groups_ && (!groups_->group_bytes || data_.empty())) throw std::invalid_argument("invalid private group image");
+  // Disk() retains one blocking listener worker per persistent connection.
+  // A multi-group read can use every SDK lane before returning the first one.
+  const unsigned workers = image_ ? 2 : (groups_ ? KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK : 4);
   for (size_t i = 0; i < disks_.size(); ++i) {
-    if (!disks_[i].Start("127.0.0.1", 0, image_ ? 2 : 4, [this, i](int fd, unsigned) { Disk(fd, i); }).ok())
+    if (!disks_[i].Start("127.0.0.1", 0, workers, [this, i](int fd, unsigned) { Disk(fd, i); }).ok())
       throw std::runtime_error("start mock disk");
   }
   if (!meta_.Start("127.0.0.1", 0, 1, [this](int fd, unsigned) { Meta(fd); }).ok() ||
@@ -225,6 +228,19 @@ void BlobPeers::Meta(int fd) {
     block.chunk_ids.push_back(1);
     block.unique_ids.push_back(i + 1 + (replaced ? 10 : 0));
     block.target_indices.push_back(i);
+  }
+  // Read-only handles use the same group boundaries and Chunk IDs as
+  // unit_bytes() on the mock disks. Every group shares the same targets.
+  if (groups_) {
+    for (size_t start = groups_->group_bytes; start < eof; start += groups_->group_bytes) {
+      const uint64_t id = block.groups.size() + 1;
+      block.groups.push_back({first + start, id});
+      for (size_t i = 0; i < disks_.size(); ++i) {
+        block.chunk_ids.push_back(id);
+        block.unique_ids.push_back(i + 1);
+        block.target_indices.push_back(i);
+      }
+    }
   }
   if (fault_ == Fault::SlowDisk) {
     BlobId id{};

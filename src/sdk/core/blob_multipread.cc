@@ -27,7 +27,7 @@ class BlobIo::MultiReadPass {
     // worst-case number of packets including an unaligned first byte before selecting this workspace.
     if (fragments <= kInlineFragments) {
       Window<kInlineFragments> window;
-      return MultiReadPass(io, std::move(view), ranges, window.parts, window.jobs).Run(speculative);
+      return MultiReadPass(io, std::move(view), ranges, window.parts, window.jobs, window.groups).Run(speculative);
     }
     memory::InstanceBudget::Lease charge(io.runtime_->memory);
     if (!charge.TryGrow(sizeof(Window<kFragments>) + 128)) {
@@ -35,21 +35,32 @@ class BlobIo::MultiReadPass {
       return {KYTESTORE_OUT_OF_MEMORY, {}};
     }
     auto window = std::make_unique<Window<kFragments>>();
-    return MultiReadPass(io, std::move(view), ranges, window->parts, window->jobs).Run(speculative);
+    return MultiReadPass(io, std::move(view), ranges, window->parts, window->jobs, window->groups).Run(speculative);
   }
 
  private:
   using Fragment = BlobReadPlanner::Fragment;
   struct Rpc;
+  struct Group;
   MultiReadPass(BlobIo& io, BlobReadMaps::View view, std::span<kytestore_blob_read_range_t> ranges,
-                std::span<Fragment> parts, std::span<Rpc> jobs)
-      : io_(io), ranges_(ranges), attempt_(io.runtime_->memory, std::move(view)), parts_(parts), jobs_(jobs) {
+                std::span<Fragment> parts, std::span<Rpc> jobs, std::span<Group> groups)
+      : io_(io),
+        ranges_(ranges),
+        attempt_(io.runtime_->memory, std::move(view)),
+        parts_(parts),
+        jobs_(jobs),
+        groups_(groups) {
     policy_.parallelism = std::min(policy_.parallelism, io_.disks_.RpcLimit());
   }
 
   Status Run(bool speculative) {
     // A speculative FIFO batch leaves each original PRead its own deadline and map-refresh allowance.
     attempt_.refreshed = speculative;
+    // A reader pins one immutable map. Plan several waves of sparse replica RPCs
+    // together so a free worker can take the next group without waiting for the
+    // slowest RPC in each wave. Keep the old window for mutable and coded maps.
+    if (io_.writer_ || attempt_.view->map.info.replica_type != ReplicaType::Replica || io_.disks_.HasCoolingDisks())
+      groups_ = groups_.first(BlobExecutor::kGroupsPerRead);
     // The FIFO already bounds the combined bytes. Preserve a contiguous replica read as one physical RPC
     // even when its caller destinations are scattered. EC keeps its packet and parallel-work limits.
     if (speculative &&
@@ -122,12 +133,16 @@ class BlobIo::MultiReadPass {
     bool stalled = false;              // A sparse replica read can retry this run after the workers join.
     bool finished = false;             // Worker ran through completion; admission can fail before it starts.
   };
+  // This bounds planning space, not network parallelism. Workers and physical
+  // RPC reservations still obey the same per-read and SDK-wide limits.
+  static constexpr size_t kSparseGroups = 32;
   static constexpr size_t kInlineFragments = 16;
   static constexpr size_t kFragments = 2 * KYTESTORE_BLOB_MAX_READ_RANGES;
   template <size_t N>
   struct Window {
-    std::array<Fragment, N> parts;  // Requested packet fragments ordered for scatter reads.
-    std::array<Rpc, N> jobs;        // One physical RPC per contiguous run, indexed in dispatch order.
+    std::array<Fragment, N> parts;                           // Requested packet fragments ordered for scatter reads.
+    std::array<Group, std::min(N, kSparseGroups)> groups{};  // Charged with the window above the inline limit.
+    std::array<Rpc, N> jobs;  // One physical RPC per contiguous run, indexed in dispatch order.
   };
 
   void Fail(size_t index, kytestore_blob_status_t s, std::optional<BlobMetrics::Refresh> reason = {}) {
@@ -193,8 +208,6 @@ class BlobIo::MultiReadPass {
       return nullptr;
     }
     g.slots = g.slice.plan ? g.slice.plan->replicas.size() : attempt_.view->map.info.Slots();
-    const auto eligible = g.slice.eligible_slots & ReadSources::Mask(g.slots);
-    g.preferred = type_ == ReplicaType::Replica && eligible ? io_.disks_.Prefer(g.slice, eligible) : 0;
     g.scan.emplace(io_.runtime_->read_activity, g.slice.group_id, type_ != ReplicaType::Replica);
     ++group_count_;
     return &g;
@@ -226,7 +239,6 @@ class BlobIo::MultiReadPass {
       size_t consumed = 0;
       for (size_t j = 0; j < share && consumed < window.length; ++j) {
         auto slot = slice.Position(ec_, local + consumed, window.length - consumed);
-        if (type_ == ReplicaType::Replica) slot = g->preferred;
         parts_[part_count_++] = {size_t(g - groups_.data()), slot, slice.offset, size_t(slice.length), i, c.scheduled,
                                  local + consumed >= prefix};
         c.scheduled += slice.length;
@@ -470,12 +482,34 @@ class BlobIo::MultiReadPass {
     }
   }
 
+  // One hot Blob can span many groups on the same replica set. Balance small
+  // scatter reads across eligible copies, keeping each group's fragments on
+  // one source for MultiReadChunk. Affinity still wins for scans, cached data
+  // and degraded disks. The normal range and disk checks run before dispatch.
+  void RouteReplicas(std::span<Fragment> parts, BlobReadPlanner::Policy& policy) {
+    const bool spread = !io_.writer_ && group_count_ > 1 && parts.size() > BlobExecutor::kGroupsPerRead &&
+                        io_.disks_.CanMultiReadChunk() && !io_.disks_.HasCoolingDisks() &&
+                        std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
+                          return part.length <= policy_.parallel_bytes / BlobExecutor::kUnitWorkers;
+                        });
+    if (spread) policy.parallelism = std::min(BlobExecutor::kUnitWorkers, io_.disks_.RpcLimit());
+    for (size_t i = 0; i < group_count_; ++i) {
+      auto& g = groups_[i];
+      const auto eligible = g.slice.eligible_slots & ReadSources::Mask(g.slots);
+      g.preferred = 0;
+      if (eligible) g.preferred = spread ? ReadSources::Select(eligible, i) : io_.disks_.Prefer(g.slice, eligible);
+    }
+    for (auto& part : parts) part.slot = groups_[part.group].preferred;
+  }
+
   void ExecuteWindow() {
     auto parts = parts_.first(part_count_);
+    auto policy = policy_;
+    if (type_ == ReplicaType::Replica) RouteReplicas(parts, policy);
     BlobReadPlanner::Order(parts);
     size_t jobs = 0, lanes = 0, largest = 0;
     std::array<size_t, kFragments + 1> lane_starts;
-    std::array<bool, BlobExecutor::kGroupsPerRead> shared{};
+    std::array<bool, kSparseGroups> shared{};
     for (size_t g = 0; g < group_count_; ++g) shared[g] = groups_[g].scan->Count() > 1;
     size_t head = 0, segments = 0, payload = 0;
     for (size_t i = 0; i < parts.size();) {
@@ -506,8 +540,8 @@ class BlobIo::MultiReadPass {
     }
     lane_starts[lanes] = jobs;
     // A single physical slot budget also covers retries, EC donors and donors completing after a decode.
-    size_t workers = BlobReadPlanner::Workers(lanes, largest, policy_);
-    if (workers > 1 && !attempt_.TryLimitRpcs(policy_.parallelism)) workers = 1;
+    size_t workers = BlobReadPlanner::Workers(lanes, largest, policy);
+    if (workers > 1 && !attempt_.TryLimitRpcs(policy.parallelism)) workers = 1;
     if (workers > 1 && group_count_ > 1) io_.runtime_->metrics.ReadGroups(group_count_);
     // Independent sparse reads can enter the same disk queue concurrently. Competing scans keep one planner
     // worker per group, sharing the physical RPC cap with other handles.
@@ -546,9 +580,9 @@ class BlobIo::MultiReadPass {
   ReplicaType type_{};
   EcLayout ec_{};
   std::array<Cursor, KYTESTORE_BLOB_MAX_READ_RANGES> cursors_{};
-  std::array<Group, BlobExecutor::kGroupsPerRead> groups_{};
   std::span<Fragment> parts_;
   std::span<Rpc> jobs_;
+  std::span<Group> groups_;  // Borrowed from the same window as parts and jobs until all workers join.
   size_t group_count_ = 0, part_count_ = 0;
 };
 #endif
