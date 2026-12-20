@@ -34,6 +34,7 @@ using kytestore_io_job = void (*)(void*, bool);
 // Process-wide Blob coordinators and their physical-unit jobs can submit work to each other.
 enum class kytestore_io_group { kRequests, kUnits };
 inline constexpr uint32_t kKyteBlobUnitWorkers = 16;
+inline constexpr size_t kKyteBlobJobStackBytes = 256U << 10;
 
 extern "C" {
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_pool_create(uint32_t threads, uint32_t depth, kytestore_io_pool**);
