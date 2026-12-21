@@ -3,7 +3,6 @@
 
 #include "common/system_util.h"
 #include "sdk/c_api/client_handle.h"
-#include "sdk/core/blob_control_executor.h"
 #include "sdk/core/blob_runtime.h"
 #include "sdk/topology/renew.h"
 #include "sdk/topology/snapshot.h"
@@ -30,10 +29,10 @@ Status WithScope(kytestore_blob_client_t* client, Scope scope, Op op, Action act
     const auto send = [&] {
       auto& directory = client->runtime->directory;
       const BlobDeadline::Deadline deadline(std::min(budget_us, directory.TimeoutUs()));
-      auto s = BlobControlExecutor::Call([&]() -> kyte::coordinator::Result {
+      auto s = [&]() -> kyte::coordinator::Result {
         if (deadline.Expired()) return {kyte::coordinator::Code::kDeadlineExceeded};
         return directory.Coordinators().PluginTopology(req, reply, deadline.Remaining());
-      });
+      }();
       return Status{static_cast<kytestore_status_t>(s.code), static_cast<kytestore_status_t>(s.cause)};
     };
     return action(req, reply, send);

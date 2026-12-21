@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <memory>
 
+#include "blob_control.h"
 #include "blob_deadline.h"
 #include "client/coordinator_client.h"
 #include "protocol/meta_catalog.h"
@@ -17,7 +18,7 @@ class BlobDirectory {
   BlobDirectory(memory::InstanceBudget& memory, std::vector<ChunkServerEndpoint> coordinators, uint32_t timeout_ms,
                 kyte::control::RetryOptions retries = {})
       : memory_(memory),
-        coordinators_(coordinators, kyte::coordinator::NativeCoordinatorTransport, retries),
+        coordinators_(coordinators, BlobControl::Coordinator, retries, BlobControl::Exchange),
         timeout_us_(uint64_t(timeout_ms) * 1000),
         metas_(kyte::control::Service::Meta, retries),
         refresh_backoff_us_(retries.initial_cooldown_us) {
@@ -149,7 +150,9 @@ class BlobDirectory {
   client::Result EnsureIssuer(uint64_t scope, const kyte::control::Deadline&);
   client::Result NextOperationId(uint64_t scope, const kyte::control::Deadline&, kyte::meta::OperationId&);
   const pid_t owner_pid_ = ::getpid();
-  std::timed_mutex issuer_mutex_;
+  std::mutex issuer_mutex_;     // Serialize reservation without holding a native lock across IO.
+  BlobCondition issuer_ready_;  // Also wakes native callers and coroutines on the same worker.
+  bool issuing_ = false;        // Exactly one outstanding reservation per runtime.
   std::atomic<uint64_t> issuer_{0}, sequence_{0};
   client::Result Refresh(SnapshotPtr&, kyte::control::RetryBudget&, bool forced);
   memory::InstanceBudget& memory_;

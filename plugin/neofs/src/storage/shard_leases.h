@@ -6,8 +6,8 @@
 #include <memory>
 #include <mutex>
 #include <span>
-#include <thread>
 
+#include "components/runtime_loop.h"
 #include "kytestore/cpp/sdk.h"
 #include "storage/renewal.h"
 
@@ -34,14 +34,15 @@ class ShardLeases {
 
  private:
   void Run();
+  bool Wait(std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline);
   void Refresh(std::span<const Token> tokens);
   const kytestore::Sdk& sdk_;                        // Process-wide SDK outlives the heartbeat.
   const uint16_t ns_;                                // Shared business namespace.
   const uint32_t ttl_ms_;                            // Common MS TTL required for batched renewal.
   std::mutex mutex_;                                 // Protects the registry and shutdown, never held over MS RPC.
-  std::condition_variable wake_;                     // Interrupts periodic waits and serialization backoff.
+  kytestore::BlobSdkCondition wake_;                 // Interrupts periodic waits and serialization backoff.
   bool stopped_ = false;                             // No further renewal attempts during shutdown.
   std::map<uint16_t, std::weak_ptr<Grant>> grants_;  // At most one current incarnation per shard.
-  std::thread worker_;  // Sole renewal issuer, including while a newly acquired shard recovers.
+  components::RuntimeLoop worker_;  // Sole renewal issuer, including while a newly acquired shard recovers.
 };
 }  // namespace neofs

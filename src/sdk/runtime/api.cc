@@ -26,7 +26,7 @@ kytestore_status_t kytestore_blob_runtime_plan(uint32_t cpu, uint64_t memory, ui
   if (!plan.threads) return KYTESTORE_INVALID_ARGUMENT;
   const auto disk = plan.PerDisk(cpu != 0, depth, lanes, 0);
   *out = {plan.threads,
-          unsigned(plan.control),
+          0,
           depth,
           disk.lanes,
           disk.Dispatchers(plan.threads, depth),

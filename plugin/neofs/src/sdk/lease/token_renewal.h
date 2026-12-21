@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "components/deadline_queue.h"
+#include "components/runtime_loop.h"
 #include "format/open.h"
-#include "sdk/runtime/loop.h"
 
 namespace neofs::sdk::internal {
 // One pull loop per SDK. A reader follows an owner revision. An open
@@ -80,11 +80,11 @@ class TokenRenewal {
   void Run();
   void Round(std::unique_lock<std::mutex>&);
   void Sync(uint16_t shard, const std::vector<Key>& keys);
-  std::shared_ptr<State> state_;  // Referenced weakly by descriptors.
-  Renew renew_;                   // One RPC per owner batch, empty for a pure reader.
-  Milliseconds period_;           // Target spacing between open renewals.
-  Dispatch dispatch_;             // Uses the SDK's bounded helpers, one serial stream per owner.
-  Milliseconds poll_;             // Active reader heartbeat interval.
-  RuntimeLoop worker_;            // Owned and joined by this SDK.
+  std::shared_ptr<State> state_;    // Referenced weakly by descriptors.
+  Renew renew_;                     // One RPC per owner batch, empty for a pure reader.
+  Milliseconds period_;             // Target spacing between open renewals.
+  Dispatch dispatch_;               // Uses the SDK's bounded helpers, one serial stream per owner.
+  Milliseconds poll_;               // Active reader heartbeat interval.
+  components::RuntimeLoop worker_;  // Owned and joined by this SDK.
 };
 }  // namespace neofs::sdk::internal

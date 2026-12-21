@@ -12,8 +12,8 @@
 
 namespace neofs::components {
 // One synchronous plan borrows its caller and, if available, extra Photon
-// coroutines. Helpers hand blocking operations (local files, user callbacks,
-// or entering a shard FIFO) back to the calling thread before they can block a worker.
+// coroutines. Helpers hand local file access and user callbacks back to
+// the calling thread before those operations can block a worker.
 class FanoutGroup {
  public:
   void OnCaller(const std::function<void()>& pull);

@@ -3,11 +3,11 @@
 #include <stdexcept>
 
 #include "../check.h"
+#include "components/runtime_loop.h"
 #include "components/timed_worker.h"
 #include "resources.h"
 #include "runtime.h"
 #include "sdk/io/write_queue.h"
-#include "sdk/runtime/loop.h"
 
 namespace neofs::test {
 using namespace std::chrono_literals;
@@ -90,7 +90,7 @@ static void OrderAndBackpressure() {
 }
 
 static void Timer() {
-  components::TimerQueue<sdk::internal::RuntimeLoop> worker(2, OneWorker());
+  components::TimerQueue<components::RuntimeLoop> worker(2, OneWorker());
   std::promise<void> fired;
   auto done = fired.get_future();
   CHECK(worker.Post([] { CHECK(false); }, 1h));

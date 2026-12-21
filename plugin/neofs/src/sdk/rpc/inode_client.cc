@@ -14,6 +14,8 @@
 #include "codec.h"
 #include "components/admission.h"
 #include "components/batch_index.h"
+#include "components/peer_call.h"
+#include "components/runtime_call.h"
 #include "format/bootstrap.h"
 #include "peer_bootstrap.h"
 #include "protocol.h"
@@ -28,7 +30,6 @@
 #include "sdk/io/stream.h"
 #include "sdk/lease/client_tokens.h"
 #include "sdk/rpc/dispatch.h"
-#include "sdk/rpc/peer_call.h"
 #include "sdk/rpc/space_query.h"
 
 namespace neofs::sdk::internal {
@@ -395,8 +396,8 @@ class InodeClient::Impl : public ReadTransport {
             if (ticket.hit) return Status{};
           }
           Count(op, batch);
-          if (read) return PeerCall(runtime, peer, owner, mapping.Encode(shard, *read, locate, ticket), response);
-          return PeerCall(runtime, peer, owner, wire, response);
+          if (read) return components::PeerCall(peer, owner, mapping.Encode(shard, *read, locate, ticket), response);
+          return components::PeerCall(peer, owner, wire, response);
         },
         [](auto delay) { kytestore::BlobSdkEvent{}.WaitFor(delay); }, retry != nullptr);
     if (!s.ok()) {
@@ -655,10 +656,12 @@ Status InodeClient::Open(const Options& o) {
   next->options.shard_count = next->filesystem.shard_count;
   next->routes.SetCount(next->options.shard_count);
   s = RegisterPeer(o.namespace_id, [&] {
-    return next->peer.OpenOnRuntime(
-        *next->blob, Scope(next->options), r.MakePeerOptions(next->options),
-        [](uint64_t, std::string_view, std::string&) { return Error(KYTESTORE_UNSUPPORTED); },
-        kytestore::ShardPlacement{{0}});
+    return components::RuntimeCall(next->runtime, [&] {
+      return next->peer.OpenOnRuntime(
+          *next->blob, Scope(next->options), r.MakePeerOptions(next->options),
+          [](uint64_t, std::string_view, std::string&) { return Error(KYTESTORE_UNSUPPORTED); },
+          kytestore::ShardPlacement{{0}});
+    });
   });
   if (s.ok()) {
     auto* impl = next.get();
@@ -755,9 +758,9 @@ Status InodeClient::GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const {
       impl_->filesystem, sequence, [&](auto& current) { return impl_->routes.Member(0, current); },
       [&](uint64_t owner, const auto& request, std::string& reply) {
         ++impl_->peer_rpcs;
-        return impl_->peer.Call(owner, request, reply);
+        return components::PeerCall(impl_->peer, owner, request, reply);
       },
-      [](auto delay) { std::this_thread::sleep_for(delay); }, target, value);
+      [](auto delay) { kytestore::BlobSdkEvent{}.WaitFor(delay); }, target, value);
   static const auto period = [] {
     auto* value = std::getenv("NEOFS_SPACE_TRACE_EVERY");
     return value ? std::strtoul(value, nullptr, 10) : 0ul;

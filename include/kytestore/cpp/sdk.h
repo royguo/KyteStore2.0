@@ -54,7 +54,7 @@ struct SdkOptions {
   ChunkCachePolicy chunk_cache_policy = ChunkCachePolicy::Lru;     // Eviction order shared by the SDK handles.
   TransportProtocol transport_protocol = TransportProtocol::kTCP;  // First protocol to try for a CS data connection.
   RdmaParams rdma_params{};  // Per-instance requests. Each zero field selects automatic sizing.
-  uint32_t cpu_budget = 0;   // Total SDK workers. Above one, reserve one for control. Zero defaults to 2 + 1.
+  uint32_t cpu_budget = 0;   // CPU budget for shared IO workers. Zero defaults to two.
   // Idle time for data lanes and additional RTC sockets in milliseconds. Zero selects the default.
   uint32_t connection_idle_timeout_ms = KYTESTORE_BLOB_DEFAULT_CONNECTION_IDLE_TIMEOUT_MS;
 };

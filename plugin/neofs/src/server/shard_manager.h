@@ -1,7 +1,10 @@
 #pragma once
 
-#include <shared_mutex>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
 
+#include "components/runtime_loop.h"
 #include "components/timed_worker.h"
 #include "server/node_options.h"
 #include "server/service.h"
@@ -39,33 +42,41 @@ class ShardManager {
   void ScheduleReport();
   void ReportSpace(uint64_t target);
   Status ReceiveSpace(uint64_t sender, std::string_view frame, std::string& response);
+  Status HandlePeer(uint64_t sender, std::string_view frame, std::string& response);
   Status Receive(uint64_t sender, std::string_view frame, std::string& response);
-  Status Call(uint16_t shard, const Request& req, Reply& reply, components::FanoutGroup* group = nullptr);
+  Status Call(uint16_t shard, const Request& req, Reply& reply);
   std::shared_ptr<Shard> Lookup(uint16_t id);
   Status Reconcile();
   Status Mount(uint16_t id, bool preferred);
   void Retire(uint16_t id);
   void Maintain(uint16_t id, Shard& shard, std::chrono::milliseconds& delay);
-  const kytestore::Sdk& sdk_;                   // One Blob client and one memory budget for the process.
-  const Config& config_;                        // Resolved geometry and total cache budget.
-  const NodeOptions& node_;                     // Validated, sorted preferred shards.
-  kytestore::BlobSdkRuntime runtime_;           // Borrowed from sdk_ once at Open, also used for local metrics.
-  components::Fanout helpers_;                  // Constructed once, shared by every preferred and takeover shard.
-  kytestore::PeerConnection peer_;              // Single CO registration, listener and worker pool.
-  ShardLeases leases_;                          // One MS renewal worker for all acquired shards.
-  ShardRoutes routes_;                          // Same resolver as SDK foreground requests.
-  kytestore::PeerInfo info_{};                  // Stable identity after successful Open.
-  std::shared_mutex admission_;                 // Exclusive only while opening or draining the whole endpoint.
+  const kytestore::Sdk& sdk_;          // One Blob client and one memory budget for the process.
+  const Config& config_;               // Resolved geometry and total cache budget.
+  const NodeOptions& node_;            // Validated, sorted preferred shards.
+  kytestore::BlobSdkRuntime runtime_;  // Borrowed from sdk_ once at Open, also used for local metrics.
+  components::Fanout helpers_;         // Constructed once, shared by every preferred and takeover shard.
+  kytestore::PeerConnection peer_;     // One CO registration and listener on runtime_.
+  ShardLeases leases_;                 // One MS renewal worker for all acquired shards.
+  ShardRoutes routes_;                 // Same resolver as SDK foreground requests.
+  kytestore::PeerInfo info_{};         // Stable identity after successful Open.
+  // A Photon handler can yield while another handler enters on the same
+  // thread. Only serialize admission and retirement, never an RPC.
+  std::mutex admission_;                        // Protects accepting_ and active_.
+  std::condition_variable drained_;             // Only the native shutdown thread waits.
+  uint32_t peer_workers_ = 0;                   // Configured handler concurrency across all shards.
+  uint64_t runtime_calls_ = 0;                  // Incoming requests admitted on this runtime, protected by admission_.
+  size_t active_ = 0;                           // Admitted handlers, including suspended cross-shard calls.
   bool accepting_ = false;                      // Guarded by admission_.
   std::mutex table_;                            // Protects publication and lookup of shard references.
   std::vector<std::shared_ptr<Shard>> shards_;  // Indexed by logical shard. Only Tick mutates the table.
   std::vector<Clock::time_point> retry_;        // First eligible takeover or lease retry per shard.
   Telemetry telemetry_;                         // Monotonic operation counters for the lifetime of the process.
-  components::TimedWorker reporter_{1};         // A blocked peer cannot stall ownership checks or GC.
-  Clock::time_point next_report_{};             // Scheduled by Tick only.
-  uint64_t target_ = 0;                         // Last observed owner of shard zero.
-  uint64_t sequence_ = 0;                       // Single reporting worker, scoped by MS fence.
-  std::atomic<bool> retry_report_{false};       // A failed send shortens the next reporting delay.
-  Clock::time_point refresh_{};                 // Next local CO snapshot check, never a foreground network call.
+  std::optional<components::TimerQueue<components::RuntimeLoop>>
+      reporter_;                           // A blocked peer cannot stall ownership checks or GC.
+  Clock::time_point next_report_{};        // Scheduled by Tick only.
+  uint64_t target_ = 0;                    // Last observed owner of shard zero.
+  uint64_t sequence_ = 0;                  // Single reporting worker, scoped by MS fence.
+  std::atomic<bool> retry_report_{false};  // A failed send shortens the next reporting delay.
+  Clock::time_point refresh_{};            // Next local CO snapshot check, never a foreground network call.
 };
 }  // namespace neofs

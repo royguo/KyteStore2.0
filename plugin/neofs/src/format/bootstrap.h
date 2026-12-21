@@ -4,6 +4,7 @@
 #include <memory>
 #include <thread>
 
+#include "components/runtime_call.h"
 #include "format/superblock.h"
 #include "kytestore/cpp/sdk.h"
 
@@ -43,7 +44,9 @@ inline Status Connect(const kytestore::SdkOptions& options, uint16_t ns, std::un
         }
         if (!existing) return Status{};
         stage = "read_superblock";
-        return Read(*client, ns, *existing);
+        kytestore::BlobSdkRuntime runtime;
+        if (auto s = client->GetRuntime(runtime); !s.ok()) return s;
+        return components::RuntimeCall(runtime, [&] { return Read(*client, ns, *existing); });
       },
       [&](auto delay) {
         ++failures;

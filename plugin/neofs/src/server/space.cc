@@ -1,3 +1,4 @@
+#include "components/peer_call.h"
 #include "gc/report.h"
 #include "server/shard_manager.h"
 
@@ -10,7 +11,7 @@ void ShardManager::ScheduleReport() {
   const auto now = Clock::now();
   if (retry_report_.exchange(false)) next_report_ = std::min(next_report_, now + 1s);
   if (target == target_ && now < next_report_) return;
-  if (!reporter_.Post([this, target] { ReportSpace(target); })) return;
+  if (!reporter_->Post([this, target] { ReportSpace(target); })) return;
   if (target != target_) {
     std::fprintf(stderr, "NeoFS space_route namespace=%u peer=%lu previous=%lu current=%lu\n",
                  config_.options.namespace_id, info_.sdk_id, target_, target);
@@ -27,7 +28,8 @@ void ShardManager::ReportSpace(uint64_t target) {
     if (batch.empty()) return;
     std::string response;
     const auto frame = space::Report(batch);
-    auto s = target == info_.sdk_id ? ReceiveSpace(target, frame, response) : peer_.Call(target, frame, response);
+    auto s = target == info_.sdk_id ? ReceiveSpace(target, frame, response)
+                                    : components::PeerCall(peer_, target, frame, response);
     if (!s.ok() || response != "ok") {
       ++telemetry_.send_failures;
       retry_report_ = true;

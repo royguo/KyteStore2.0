@@ -9,27 +9,35 @@ int64_t ShardLeases::Now() {
       .count();
 }
 ShardLeases::ShardLeases(const kytestore::Sdk& sdk, uint16_t ns, uint32_t ttl_ms)
-    : sdk_(sdk), ns_(ns), ttl_ms_(ttl_ms), worker_(&ShardLeases::Run, this) {}
+    : sdk_(sdk), ns_(ns), ttl_ms_(ttl_ms) {}
 ShardLeases::~ShardLeases() {
   {
     std::lock_guard lock(mutex_);
     stopped_ = true;
-    wake_.notify_one();
+    wake_.notify_all();
   }
-  worker_.join();
+  worker_.Join();
 }
 ShardLeases::Token ShardLeases::Watch(uint16_t shard, const std::string& resource, const kytestore_lease_state_t& grant,
                                       int64_t deadline) {
   auto token = std::make_shared<Grant>(shard, resource, grant, deadline);
-  std::lock_guard lock(mutex_);
+  kytestore::BlobSdkRuntime runtime;
+  if (!sdk_.GetRuntime(runtime).ok()) return {};
+  std::unique_lock lock(mutex_);
+  // Never expose an unrenewable grant if the shared runtime rejects a job.
+  if (!worker_.Start(lock, runtime, [this] { Run(); }).ok() || stopped_) return {};
   grants_[shard] = token;
   return token;
+}
+bool ShardLeases::Wait(std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline) {
+  while (!stopped_ && std::chrono::steady_clock::now() < deadline) wake_.wait_until(lock, deadline);
+  return !stopped_;
 }
 void ShardLeases::Run() {
   std::unique_lock lock(mutex_);
   const auto period = std::chrono::milliseconds(ttl_ms_ / 3);
   auto next = std::chrono::steady_clock::now() + period;
-  while (!wake_.wait_until(lock, next, [this] { return stopped_; })) {
+  while (Wait(lock, next)) {
     next = std::chrono::steady_clock::now() + period;
     std::vector<Token> live;
     for (auto it = grants_.begin(); it != grants_.end();) {
@@ -66,7 +74,7 @@ void ShardLeases::Refresh(std::span<const Token> tokens) {
   if (requests.empty()) return;
   auto backoff = [&](int64_t delay) {
     std::unique_lock lock(mutex_);
-    return !wake_.wait_for(lock, std::chrono::milliseconds(delay), [this] { return stopped_; });
+    return Wait(lock, std::chrono::steady_clock::now() + std::chrono::milliseconds(delay));
   };
   // A timeout is ambiguous. Only explicitly aborted RPCs may be retried.
   const auto batch = RenewBefore(requests.front().owner, earliest, ttl_ms_, Now, backoff, [&] {

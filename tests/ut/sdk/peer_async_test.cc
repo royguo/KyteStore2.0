@@ -249,7 +249,7 @@ static void SharedPeer(uint16_t coordinator, PeerOptions o) {
   assert(done.WaitFor(3s).ok());
   close(partial);
   BlobSdkRuntime::Stats stats{};
-  assert(runtime.GetStats(stats).ok() && stats.io_threads == 1 && stats.control_threads == 1);
+  assert(runtime.GetStats(stats).ok() && stats.io_threads == 1 && stats.control_threads == 0);
   Shutdown(sdk, o, false, true);
   Shutdown(sdk, o, true, true);
 #endif

@@ -114,7 +114,6 @@ class IoWorker {
     std::unique_ptr<Job> job(ptr);
     Fiber fiber;
     fiber.context.pool = &ptr->owner.pool_;
-    fiber.context.inline_control = ptr->owner.pool_.blob && !ptr->owner.pool_.control;
     const bool registered = photon::thread_setspecific(Key(), &fiber.context) == 0;
     job->run(job->arg, registered);
     if (registered) photon::thread_setspecific(Key(), nullptr);

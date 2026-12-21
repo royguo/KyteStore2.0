@@ -49,6 +49,13 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   kytestore::BlobSdkRuntime::Stats runtime{};
   if (auto s = runtime_.GetStats(runtime); !s.ok()) return s;
   metrics.Gauge("nm_blob_io_threads", runtime.io_threads);
+  metrics.Gauge("nm_blob_control_threads", runtime.control_threads);
+  metrics.Gauge("nm_peer_workers", peer_workers_);
+  {
+    std::lock_guard lock(admission_);
+    metrics.Gauge("nm_peer_active", active_);
+    metrics.Counter("nm_peer_runtime_requests", runtime_calls_);
+  }
   metrics.Gauge("nm_blob_plugin_tasks", runtime.plugin_tasks);
   metrics.Counter("nm_blob_plugin_completions", runtime.plugin_completed);
   metrics.Counter("nm_blob_plugin_rejections", runtime.plugin_rejected);

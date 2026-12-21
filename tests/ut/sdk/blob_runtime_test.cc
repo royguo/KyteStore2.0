@@ -35,7 +35,7 @@ static void Invalid() {
   assert(kytestore_blob_runtime_plan(1, 0, 0, 0, 0, nullptr) == KYTESTORE_INVALID_ARGUMENT);
   SdkOptions o;
   o.cpu_budget = 2;
-  o.io_threads = 2;
+  o.io_threads = 3;
   assert(Sdk::PlanRuntime(o, stats.plan).code == KYTESTORE_INVALID_ARGUMENT);
   o.io_threads = 1;
   o.max_inflight_rpcs = KYTESTORE_BLOB_MAX_INFLIGHT_RPCS + 1;
@@ -54,13 +54,13 @@ static void Invalid() {
 static void LocalChildren() {
   Sdk sdk;
   SdkOptions o{"127.0.0.1:1"};
-  o.cpu_budget = 3;
+  o.cpu_budget = 2;
   o.max_memory_bytes = 256ull << 20;
   assert(sdk.Initialize(o).ok());
   BlobSdkRuntime first, second;
   assert(sdk.GetRuntime(first).ok() && sdk.GetRuntime(second).ok());
   const auto idle = Drain(first, 0);
-  assert(!idle.io_threads && !idle.control_threads && idle.plan.io_threads == 2 && idle.plan.control_threads == 1);
+  assert(!idle.io_threads && !idle.control_threads && idle.plan.io_threads == 2 && idle.plan.control_threads == 0);
   auto never = [](auto) noexcept { assert(false); };
   assert(first.Post(never, 2).code == KYTESTORE_INVALID_ARGUMENT);
   BlobSdkEvent cancel, finished;
@@ -88,7 +88,7 @@ static void LocalChildren() {
   assert(first.Post(parent, 1).ok());
   assert(finished.WaitFor(10s).ok());
   const auto stats = Drain(second, 3);
-  assert(stats.io_threads == 2 && stats.control_threads == 1 && !stats.plugin_rejected);
+  assert(stats.io_threads == 2 && stats.control_threads == 0 && !stats.plugin_rejected);
   assert(stats.memory_reserved_bytes > idle.memory_reserved_bytes);
   assert(stats.memory_reserved_bytes <= stats.plan.max_memory_bytes);
 }
@@ -138,7 +138,7 @@ static void Admission() {
 static void ConcurrentAdmission() {
   Sdk sdk;
   SdkOptions o{"127.0.0.1:1"};
-  o.cpu_budget = 3;
+  o.cpu_budget = 2;
   o.max_memory_bytes = 128ull << 20;
   assert(sdk.Initialize(o).ok());
   BlobSdkRuntime runtime;
@@ -173,9 +173,47 @@ static void ConcurrentAdmission() {
   assert(accepted == limit && !delivered);
   release.Signal();
   auto stats = Drain(runtime, limit);
-  assert(stats.io_threads == 2 && stats.control_threads == 1 && delivered == limit);
+  assert(stats.io_threads == 2 && stats.control_threads == 0 && delivered == limit);
   assert(stats.plugin_rejected == (producers.size() - 1) * limit);
   assert(!stats.inflight_rpcs && !stats.peak_inflight_rpcs);
+}
+
+// A missing MS response must not stall the only worker, even with a single
+// physical RPC slot. Release it from a sibling, never from a timeout.
+static void ParkControl() {
+  BlobSdkEvent waiting, release, done;
+  blob_peer::BlobPeers peers(blob_peer::Fault::Healthy, "control");
+  const auto address = peers.CoordinatorAddress();
+  Sdk sdk;
+  SdkOptions options{address};
+  options.cpu_budget = options.max_inflight_rpcs = 1;
+  options.read_timeout_ms = 8000;
+  assert(sdk.Initialize(options).ok());
+  BlobSdkRuntime runtime;
+  assert(sdk.GetRuntime(runtime).ok());
+  peers.SetMapHook([waiting, release] {
+    waiting.Signal();
+    assert(release.WaitFor(5s).ok());
+  });
+  assert(runtime
+             .Post([&sdk, runtime, done](auto code) noexcept {
+               assert(!code && runtime.CurrentWorker() == 0);
+               BlobHandle reader;
+               assert(sdk.OpenBlob(blob_peer::BlobPeers::kId, BlobOpenMode::ReadOnly, reader).ok());
+               assert(runtime.CurrentWorker() == 0 && reader.Close().ok());
+               done.Signal();
+             })
+             .ok());
+  assert(waiting.WaitFor(5s).ok());
+  assert(runtime
+             .Post([runtime, release](auto code) noexcept {
+               assert(!code && runtime.CurrentWorker() == 0);
+               release.Signal();
+             })
+             .ok());
+  assert(done.WaitFor(5s).ok());
+  auto snapshot = Drain(runtime, 2);
+  assert(!snapshot.control_threads && snapshot.io_threads == 1);
 }
 
 static void SynchronousRead() {
@@ -274,6 +312,7 @@ int Entry(int, char**) {
   LocalChildren();
   Admission();
   ConcurrentAdmission();
+  ParkControl();
   SynchronousRead();
   RepeatedNotifications();
   Lifetime();

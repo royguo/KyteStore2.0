@@ -18,15 +18,10 @@ namespace kytestore::blob {
 class BlobScheduler {
  public:
   BlobScheduler(memory::InstanceBudget& memory, uint32_t threads, uint32_t depth, BlobIoPlan::Disk disk)
-      : plugins_(memory.Limit()),
-        charge_(memory),
-        threads_(threads),
-        depth_(depth),
-        idle_us_(disk.idle_us),
-        control_(disk.control) {}
+      : plugins_(memory.Limit()), charge_(memory), threads_(threads), depth_(depth), idle_us_(disk.idle_us) {}
   uint32_t Threads() const { return threads_; }
   uint32_t Depth() const { return depth_; }
-  uint32_t Limit() const { return threads_ + unsigned(control_); }
+  uint32_t Limit() const { return threads_; }
 #ifdef KYTE_BLOB_DATA_CLIENT
   kytestore_io_pool* Pool() const { return ready_.load(std::memory_order_acquire); }
   // Cache enablement is immutable. When enabled, InitCache runs before publishing the SDK.
@@ -38,7 +33,7 @@ class BlobScheduler {
     const auto bytes = BlobIoPlan::ThreadBytes(SystemUtil::NativeThreadStackBytes());
     if (!threads_ || bytes > UINT64_MAX / Limit() || !charge.TryGrow(Limit() * bytes)) return KYTESTORE_OUT_OF_MEMORY;
     kytestore_io_pool* pool = nullptr;
-    auto code = kytestore_io_pool_create_blob(threads_, depth_, idle_us_, control_, cache, &pool);
+    auto code = kytestore_io_pool_create_blob(threads_, depth_, idle_us_, false, cache, &pool);
     if (code) return code;
     pool_.reset(pool);
     charge_ = std::move(charge);
@@ -115,7 +110,6 @@ class BlobScheduler {
   memory::InstanceBudget::Lease charge_;  // Native stacks, held until the pool shuts down.
   const uint32_t threads_, depth_;        // Photon workers and physical IO admission limit.
   const uint64_t idle_us_;                // Socket reuse interval.
-  const bool control_;                    // One dedicated native worker for synchronous control calls.
 #ifdef KYTE_BLOB_DATA_CLIENT
   std::mutex mutex_;  // Serializes first use and retry after a failed start.
   std::unique_ptr<kytestore_io_pool, decltype(&kytestore_io_pool_destroy)> pool_{

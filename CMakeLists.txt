@@ -157,7 +157,7 @@ add_library(kytestore_sdk SHARED
   src/sdk/c_api/blob_client.cc src/sdk/c_api/blob_config.cc src/sdk/runtime/api.cc src/sdk/topology/api.cc src/sdk/topology/resource_api.cc
   src/sdk/peer/api.cc src/sdk/peer/async.cc src/sdk/peer/runtime.cc src/sdk/peer/routes.cc src/sdk/peer/pool.cc
   src/sdk/peer/listener.cc src/sdk/peer/wire.cc src/sdk/peer/worker.cc
-  src/sdk/core/blob_directory.cc src/sdk/core/blob_names.cc src/sdk/core/blob_prefix.cc
+  src/sdk/core/blob_control.cc src/sdk/core/blob_directory.cc src/sdk/core/blob_names.cc src/sdk/core/blob_prefix.cc
   src/sdk/core/blob_connections.cc src/sdk/core/blob_sessions.cc
   src/sdk/core/blob_io.cc src/sdk/core/blob_close.cc src/sdk/core/blob_resize.cc src/sdk/core/blob_private_groups.cc
   src/sdk/core/blob_read_queue.cc src/sdk/core/blob_pread.cc src/sdk/core/blob_multipread.cc src/sdk/core/blob_read_columns.cc src/sdk/core/blob_reader.cc
@@ -379,7 +379,7 @@ if(KYTE_ENABLE_PHOTON)
 
   target_compile_definitions(kytestore_sdk PRIVATE KYTE_BLOB_DATA_CLIENT=1)
   target_link_libraries(kytestore_sdk PRIVATE kytestore_client)
-  add_library(kytestore_client SHARED src/client/client_c.cc src/client/chunk_cache.cc src/client/chunk_cache_storage.cc src/client/disk_resolver.cc src/client/sdk_runtime.cc src/client/shared_sdk_workers.cc)
+  add_library(kytestore_client SHARED src/client/client_c.cc src/client/chunk_cache.cc src/client/chunk_cache_storage.cc src/client/disk_resolver.cc src/client/sdk_runtime.cc src/client/sdk_control.cc src/client/shared_sdk_workers.cc)
   target_compile_features(kytestore_client PUBLIC cxx_std_20)
   target_link_libraries(kytestore_client PRIVATE kytestore_client_core)
   target_link_libraries(kyte_metaserver PRIVATE kytestore_client)

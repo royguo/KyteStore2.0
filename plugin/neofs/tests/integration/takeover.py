@@ -1,5 +1,6 @@
 """Check stale NM eviction, colocated transactions, failback and a second loss."""
 from pathlib import Path
+import os
 import signal
 import subprocess
 import time
@@ -20,7 +21,7 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
         ttl = 27000 if slot == 0 and not epoch else 5000
         placement = [f"--shard={slot},{slot+3}"] if slot == 2 else [f"--nm-id={slot}", "--nm-count=3"]
         # Leave only one Photon worker on the eventual sole owner. Local
-        # transaction participants must never park it on a shard's native FIFO.
+        # participants and FIFO leaders must progress on that same worker.
         args = [*base, *placement, f"--lease-ms={ttl}", "--verify-on-open=on", "--cache-pages=0"]
         if slot == 1:
             args += ["--blob-io-threads=1", f"--metrics-port={metrics_port}"]
@@ -58,10 +59,13 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
     # and directory transactions. Include all OS threads, even unnamed ones.
     tasks = Path(f"/proc/{second.pid}/task")
     counts = []
-    last_completed = 0
+    last_completed = last_requests = 0
+    budget = next(int(str(arg).split("=")[1]) for arg in base if str(arg).startswith("--cpus="))
+    allowed = os.sched_getaffinity(second.pid)
+    assert 0 < len(allowed) <= budget
 
     def sample(shards):
-        nonlocal last_completed
+        nonlocal last_completed, last_requests
         assert second.poll() is None
         snapshot = metrics()
         assert snapshot["kytestore_neofs_assigned_shards"] == shards
@@ -72,8 +76,18 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
         # even when shard zero is on a different NM.
         assert completed > last_completed, "no new work reached the shared Blob runtime"
         last_completed = completed
-        counts.append(len(list(tasks.iterdir())))
-        print(f"NM pid={second.pid} shards={shards} threads={counts[-1]} completed={completed}", flush=True)
+        requests = snapshot["kytestore_neofs_nm_peer_runtime_requests_total"]
+        assert requests > last_requests, "no incoming Peer requests reached the NM runtime"
+        last_requests = requests
+        controls = snapshot["kytestore_neofs_nm_blob_control_threads"]
+        handlers = snapshot["kytestore_neofs_nm_peer_workers"]
+        assert controls == 0 and handlers > 0 and snapshot["kytestore_neofs_nm_peer_active"] <= handlers
+        threads = list(tasks.iterdir())
+        # The CPU budget constrains aggregate execution. Management
+        # and the monitoring threads can legitimately outnumber the CPUs.
+        assert all(os.sched_getaffinity(int(t.name)) <= allowed for t in threads)
+        counts.append(len(threads))
+        print(f"NM pid={second.pid} shards={shards} threads={counts[-1]} cpus={len(allowed)} handlers={handlers} controls={controls} requests={requests} completed={completed}", flush=True)
         assert counts[-1] == counts[0], f"NM thread counts changed with ownership 2/3/2/6: {counts}"
 
     until("pause")

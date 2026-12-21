@@ -12,7 +12,7 @@ typedef struct kytestore_blob_event kytestore_blob_event_t;
 
 typedef struct {
   uint32_t io_threads;            // Photon workers in the shared pool.
-  uint32_t control_threads;       // Reserved synchronous control workers, zero or one.
+  uint32_t control_threads;       // Zero when control RPCs share the IO workers.
   uint32_t max_inflight_rpcs;     // Physical RPC limit across all disks.
   uint32_t connections_per_disk;  // Maximum concurrent RPC lanes on one disk.
   uint32_t workers_per_disk;      // Upper bound on independent network dispatchers per disk.

@@ -91,7 +91,9 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
   const auto mib = plan.work_bytes / (kMiB / 2);
   if (!c.peer_workers) {
     // SDKs register as read-only peers and never execute namespace edits.
-    c.peer_workers = plan.server ? std::min<uint64_t>({16, lanes * 4, mib / 64}) : 1;
+    // Handlers park on shard queues and storage. Keep enough frames in
+    // flight to form durable groups while earlier groups publish to MS.
+    c.peer_workers = plan.server ? std::min<uint64_t>({16, lanes * 8, mib / 64}) : 1;
     if (c.max_inbound) c.peer_workers = std::min(c.peer_workers, c.max_inbound);
   }
   if (c.peer_workers > std::min<uint64_t>(16, mib / 32))
@@ -120,9 +122,11 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
       c.blob_connections_per_disk > c.blob_max_inflight_rpcs)
     return {KYTESTORE_INVALID_ARGUMENT, "blob_connections_per_disk must fit blob_max_inflight_rpcs (maximum 65536)"};
   if (plan.server) {
-    // NM retains the existing independent thread and lane defaults.
     const auto limit = std::min<uint64_t>(KYTESTORE_BLOB_MAX_IO_THREADS, (blob_mib - 8) / 8);
-    if (!c.blob_io_threads) c.blob_io_threads = std::min<uint64_t>({lanes, 4, limit, blob_mib / 12});
+    // Share each poller across several handlers. Excess event loops compete
+    // on the same readiness queue without adding disk concurrency.
+    if (!c.blob_io_threads)
+      c.blob_io_threads = std::min<uint64_t>({lanes, std::max(2u, (lanes + 1) / 2), 4, limit, blob_mib / 12});
     if (c.blob_io_threads > limit)
       return {KYTESTORE_INVALID_ARGUMENT, "blob_io_threads exceeds the Blob SDK memory or thread limit"};
     if (!c.blob_connections_per_disk)
@@ -130,20 +134,13 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
     return {};
   }
 
-  // Keep the Blob planner authoritative for native stack sizes, the control
-  // reservation, disk fan-out and explicit overrides. No pool starts during sizing.
+  // Derive all plugin concurrency from the same IO and memory plan.
   plan.blob_cpu_budget = plan.cores;
   kytestore::SdkOptions opts;
   plan.ConfigureBlob(opts);
   kytestore::BlobSdkRuntime::Plan runtime{};
-  if (!kytestore::Sdk::PlanRuntime(opts, runtime).ok()) {
-    // With a small memory share the only viable configuration may be one
-    // Photon worker with inline control. Never discard a requested IO count.
-    opts.cpu_budget = 1;
-    if (plan.cores == 1 || !kytestore::Sdk::PlanRuntime(opts, runtime).ok())
-      return {KYTESTORE_INVALID_ARGUMENT, "blob_io_threads cannot fit the CPU, memory or physical RPC budget"};
-    plan.blob_cpu_budget = 1;
-  }
+  if (!kytestore::Sdk::PlanRuntime(opts, runtime).ok())
+    return {KYTESTORE_INVALID_ARGUMENT, "blob_io_threads cannot fit the CPU, memory or physical RPC budget"};
   // Count parked coroutines as well as running ones. Otherwise a workload
   // touching many shards first can permanently exhaust the quota before
   // the other queue is opened. Leave one slot for transient batch helpers.

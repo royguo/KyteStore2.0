@@ -29,7 +29,7 @@ class DirectoryPair {
             if (after_confirmation) after_confirmation();
             return s;
           },
-          [this](uint16_t shard, const Request& r, Reply& out, components::FanoutGroup*) {
+          [this](uint16_t shard, const Request& r, Reply& out) {
             if (offline) return Error(KYTESTORE_UNAVAILABLE);
             // Model the synchronous Peer pool. A call holds one channel until the reply arrives.
             if (++active_ > per_peer) {

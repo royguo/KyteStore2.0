@@ -105,7 +105,7 @@ static void Saturation() {
     CHECK(visits == 48);
     auto pending = std::make_shared<PendingWrites>();
     WriteQueue writes(runtime, Limits(), [](auto, auto) { return Status{}; });
-    components::TimerQueue<RuntimeLoop> timer(1, runtime);
+    components::TimerQueue<components::RuntimeLoop> timer(1, runtime);
     TokenRenewal tokens([](auto, auto, auto) { return Status{}; });
     OpenToken key{1ull << 16, kSingleWriterToken | 1};
     CHECK(writes.Submit(key, 0, "x", pending, {}).get().code == KYTESTORE_BUSY);
@@ -264,7 +264,7 @@ static void BackgroundProgress() {
   auto pending = std::make_shared<PendingWrites>();
   OpenToken key{1ull << 16, kSingleWriterToken | 11};
   {
-    components::TimerQueue<RuntimeLoop> timer(2, runtime);
+    components::TimerQueue<components::RuntimeLoop> timer(2, runtime);
     CHECK(timer.Post([] { CHECK(false); }, 1h));
     WriteQueue writes(runtime, Limits(), [&](auto, auto) {
       CHECK(runtime.CurrentWorker() == 0);

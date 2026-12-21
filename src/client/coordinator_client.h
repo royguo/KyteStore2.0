@@ -3,6 +3,7 @@
 
 #include "client/control_endpoint_pool.h"
 #include "coordinator/membership.h"
+#include "protocol/native_control.h"
 
 namespace kyte::coordinator {
 namespace resources {
@@ -24,7 +25,7 @@ class CoordinatorClient final : public CoordinatorService {
  public:
   explicit CoordinatorClient(std::vector<ChunkServerEndpoint> endpoints,
                              CoordinatorTransport transport = NativeCoordinatorTransport,
-                             control::RetryOptions options = {});
+                             control::RetryOptions options = {}, protocol::ControlExchange topology = nullptr);
   Result Discover(ServiceDirectory&, uint64_t timeout_us = UINT64_MAX) const override;
   Result Discover(ServiceDirectory&, control::RetryBudget&) const override;
   Result PluginTopology(topology::Request&, topology::Reply&, uint64_t timeout_us) const;
@@ -43,6 +44,7 @@ class CoordinatorClient final : public CoordinatorService {
   void Run(Exchange&, control::RetryBudget&) const;
   mutable control::ControlEndpointPool peers_;
   const CoordinatorTransport transport_;
+  const protocol::ControlExchange topology_;  // Optional transport for multi-frame topology exchanges.
   const Result configuration_;
   mutable std::atomic<uint64_t> cluster_id_{0};
 };

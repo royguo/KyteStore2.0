@@ -1,5 +1,4 @@
 #include "protocol/topology/types.h"
-#include "sdk/core/blob_control_executor.h"
 #include "sdk/core/blob_runtime.h"
 #include "sdk/peer/runtime.h"
 #include "sdk/topology/snapshot.h"
@@ -14,10 +13,10 @@ Status Runtime::LoadRoutes(const Deadline& d) {
   request.group = scope_.group;
   kyte::coordinator::topology::Reply reply;
   const auto start = SystemUtil::MonotonicMillis();
-  auto s = BlobControlExecutor::Call([&]() -> kyte::coordinator::Result {
+  auto s = [&]() -> kyte::coordinator::Result {
     if (d.Expired()) return {kyte::coordinator::Code::kDeadlineExceeded};
     return client_.runtime->directory.Coordinators().PluginTopology(request, reply, d.Remaining());
-  });
+  }();
   if (!s.ok()) return {static_cast<kytestore_status_t>(s.code), static_cast<kytestore_status_t>(s.cause)};
   PublishRoutes(reply, start);
   return {};

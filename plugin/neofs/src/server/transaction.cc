@@ -1,19 +1,12 @@
 #include "server/service.h"
 
 namespace neofs {
-Status Service::Exchange(uint16_t shard, const Request& r, Reply& out, components::FanoutGroup* group) {
+Status Service::Exchange(uint16_t shard, const Request& r, Reply& out) {
   if (!Healthy()) return Error(KYTESTORE_UNAVAILABLE);
-  if (shard != shard_) return exchange_ ? exchange_(shard, r, out, group) : Error(KYTESTORE_UNAVAILABLE);
-  // The FIFO can wait on a native condition. Only the caller may enter it,
-  // even when a helper picks up the coordinator's own participant.
+  if (shard != shard_) return exchange_ ? exchange_(shard, r, out) : Error(KYTESTORE_UNAVAILABLE);
   Job job;
   job.request = r;
-  Status s;
-  auto submit = [&] { s = Submit(job); };
-  if (group)
-    group->OnCaller(submit);
-  else
-    submit();
+  auto s = Submit(job);
   if (!s.ok()) return s;
   out = std::move(job.reply);
   return Error(job.code);
@@ -29,9 +22,9 @@ Status Service::Save(const NamespaceEdit& m) {
 Status Service::Broadcast(const NamespaceEdit& m, Phase phase, uint32_t admission) {
   auto owners = m.Participants(count_);
   const auto command = Command(phase, m.Encode(), admission);
-  auto call = [&](uint16_t owner, components::FanoutGroup* group = nullptr) {
+  auto call = [&](uint16_t owner) {
     Reply reply;
-    return Exchange(owner, command, reply, group);
+    return Exchange(owner, command, reply);
   };
   // Stop issuing positive confirmations before invalidating any remote copy.
   // The home is a participant even when outside the directory stripe.
@@ -51,13 +44,9 @@ Status Service::Broadcast(const NamespaceEdit& m, Phase phase, uint32_t admissio
   std::vector<uint16_t> ids(owners.begin(), owners.end());
   std::vector<Status> replies(ids.size());
   size_t width = m.VictimDirectory() ? std::min<uint32_t>(4, config_.read_parallelism) : 1;
-  if (width == 1 || ids.size() < 2) {
-    for (size_t i = 0; i < ids.size(); ++i) replies[i] = call(ids[i]);
-  } else {
-    components::FanoutGroup group;
-    helpers_.Run(
-        ids.size(), width, [&](size_t i) { replies[i] = call(ids[i], &group); }, {}, &group);
-  }
+  // Every participant, including a colocated one, can now suspend on
+  // its FIFO without blocking the IO worker that advances the leader.
+  helpers_.Run(ids.size(), width, [&](size_t i) { replies[i] = call(ids[i]); });
   for (const auto& s : replies)
     if (!s.ok()) return s;
   return {};

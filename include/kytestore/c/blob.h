@@ -197,8 +197,8 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_rdma_
     kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
     kytestore_transport_protocol_t transport_protocol, kytestore_rdma_params_t params,
     kytestore_blob_client_t** client);
-// Limit SDK-owned threads. Above one, reserve one thread for blocking control calls. At one, run controls inline.
-// Zero defaults to two Photon workers plus one control worker. io_threads overrides the Photon count within budget.
+// CPU budget for the shared Photon workers. Control and data RPCs share the pool.
+// Zero defaults to two Photon workers. io_threads overrides the count within budget.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_resources(
     kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
     kytestore_transport_protocol_t transport_protocol, kytestore_rdma_params_t params, uint32_t cpu_budget,

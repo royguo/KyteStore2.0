@@ -5,6 +5,7 @@
 #include <thread>
 
 #include "../../../common/metrics_listener.h"
+#include "components/runtime_call.h"
 #include "format/bootstrap.h"
 #include "resources.h"
 #include "server/registration.h"
@@ -79,7 +80,9 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   auto s = format::Connect(options, c.options.namespace_id, client, mkfs ? nullptr : &fs_info);
   if (!s.ok()) return s;
   auto& sdk = *client;
-  if (mkfs) s = format::Initialize(sdk, c, fs_info);
+  kytestore::BlobSdkRuntime runtime;
+  if (auto status = sdk.GetRuntime(runtime); !status.ok()) return status;
+  if (mkfs) s = components::RuntimeCall(runtime, [&] { return format::Initialize(sdk, c, fs_info); });
   if (!s.ok()) return s;
   s = format::Resolve(c, requested, fs_info);
   if (!s.ok()) return s;
@@ -98,7 +101,7 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   if (mkfs) return {};
   c.shard = node.preferred.front();
   ShardManager manager(sdk, c, node);
-  s = manager.Open(r.MakePeerOptions(c.options));
+  s = components::RuntimeCall(runtime, [&] { return manager.Open(r.MakePeerOptions(c.options)); });
   kytestore::plugin::MetricsListener listener;
   if (s.ok() && node.metrics_port) {
     s = listener.Start([&](std::string& text) { return manager.Metrics(fs_info, text); }, node.metrics_ip,
@@ -108,7 +111,7 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   }
   while (s.ok() && !stopped) {
     std::chrono::milliseconds delay{};
-    s = manager.Tick(delay);
+    s = components::RuntimeCall(runtime, [&] { return manager.Tick(delay); });
     if (s.ok()) std::this_thread::sleep_for(delay);
   }
   return s;

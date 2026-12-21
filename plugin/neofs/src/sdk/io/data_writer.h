@@ -6,10 +6,10 @@
 #include <unordered_map>
 
 #include "components/batch_queue.h"
+#include "components/runtime_loop.h"
 #include "components/timed_worker.h"
 #include "kytestore/cpp/sdk.h"
 #include "protocol.h"
-#include "sdk/runtime/loop.h"
 #include "sdk/runtime/queue_workers.h"
 #include "shard_routes.h"
 
@@ -47,7 +47,7 @@ class DataWriter {
   Status Start(uint16_t, Lane&, uint64_t owner, bool durable = false);
   struct Flight;
   struct Delivery;
-  using Timers = components::TimerQueue<RuntimeLoop>;
+  using Timers = components::TimerQueue<components::RuntimeLoop>;
   using Publishers = components::BatchQueue<Delivery, QueueWorkers, true>;
   void Publish(uint16_t, Flight&) noexcept;
   Status Seal(uint16_t, Lane&);

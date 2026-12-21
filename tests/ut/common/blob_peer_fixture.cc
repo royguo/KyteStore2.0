@@ -180,6 +180,12 @@ void BlobPeers::Meta(int fd) {
     return;
   }
   ++map_reads_;
+  std::function<void()> map_hook;
+  {
+    std::lock_guard lock(gate_mutex_);
+    map_hook = map_hook_;
+  }
+  if (map_hook) map_hook();
   if (compare) {
     ++conditional_reads_;
   } else {

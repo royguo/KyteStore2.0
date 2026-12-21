@@ -76,6 +76,10 @@ class BlobPeers {
   BlobPeers(Fault, std::string data, Acknowledge acknowledge = {}, std::optional<CodedImage> image = {},
             std::optional<PrivateGroups> groups = {}, uint16_t namespace_id = KYTESTORE_DEFAULT_NAMESPACE_ID);
   // Install before opening a client to gate chosen offsets without relying on replica affinity.
+  void SetMapHook(std::function<void()> hook) {
+    std::lock_guard lock(gate_mutex_);
+    map_hook_ = std::move(hook);
+  }
   void SetReadHook(std::function<void(uint64_t)> hook) {
     std::lock_guard lock(gate_mutex_);
     read_hook_ = std::move(hook);
@@ -143,6 +147,7 @@ class BlobPeers {
   std::atomic<kytestore_status_t> alternate_reply_{KYTESTORE_OK};  // Response on its sibling.
 
  protected:
+  std::function<void()> map_hook_;           // Hold a scripted MS reply without delaying other peer endpoints.
   std::function<void(uint64_t)> read_hook_;  // Optional read barrier invoked with the physical offset.
   std::mutex gate_mutex_;
   std::condition_variable gate_;

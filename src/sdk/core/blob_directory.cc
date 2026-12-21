@@ -4,7 +4,6 @@
 
 #include <chrono>
 
-#include "blob_control_executor.h"
 #include "common/system_util.h"
 #include "protocol/control_socket.h"
 #include "protocol/native_control.h"
@@ -74,10 +73,20 @@ Result BlobDirectory::Discover(SnapshotPtr& view, control::RetryBudget& budget) 
 }
 Result BlobDirectory::EnsureIssuer(uint64_t scope, const control::Deadline& deadline) {
   if (issuer_.load(std::memory_order_acquire)) return {};
-  std::unique_lock lock(issuer_mutex_, std::defer_lock);
-  if (!lock.try_lock_for(std::chrono::microseconds(deadline.Remaining())))
+  std::unique_lock lock(issuer_mutex_);
+  if (!issuer_ready_.wait_for(lock, std::chrono::microseconds(deadline.Remaining()), [&] { return !issuing_; }))
     return {Code::kDeadlineExceeded, "deadline waiting for operation ID range"};
   if (issuer_.load(std::memory_order_relaxed)) return {};
+  issuing_ = true;
+  lock.unlock();
+  struct Release {
+    BlobDirectory& owner;
+    ~Release() {
+      std::lock_guard guard(owner.issuer_mutex_);
+      owner.issuing_ = false;
+      owner.issuer_ready_.notify_all();
+    }
+  } release{*this};
   BlobDeadline remaining(deadline);
   uint64_t issued = 0;
   auto status = Request(Wire::Op::AcquireOperationIssuer, {scope, 0}, issued);
@@ -91,14 +100,11 @@ Result BlobDirectory::EnsureIssuer(uint64_t scope, const control::Deadline& dead
   return {};
 }
 void BlobDirectory::PrimeOperationIds() {
-  BlobControlExecutor::Call([&] {
-    auto budget = metas_.Budget(BlobDeadline::Current()
-                                    .Capped(std::min(timeout_us_, kyte::coordinator::LeasePolicy::kRpcTimeoutUs))
-                                    .Remaining());
-    SnapshotPtr view;
-    auto status = Discover(view, budget);
-    return status.ok() ? EnsureIssuer(view->directory.cluster_id, budget.deadline) : status;
-  });
+  auto budget = metas_.Budget(
+      BlobDeadline::Current().Capped(std::min(timeout_us_, kyte::coordinator::LeasePolicy::kRpcTimeoutUs)).Remaining());
+  SnapshotPtr view;
+  auto status = Discover(view, budget);
+  if (status.ok()) EnsureIssuer(view->directory.cluster_id, budget.deadline);
 }
 Result BlobDirectory::NextOperationId(uint64_t scope, const control::Deadline& deadline, kyte::meta::OperationId& out) {
   if (owner_pid_ != ::getpid()) return {Code::kInvalidArgument, "initialize a new SDK after fork"};
@@ -111,9 +117,6 @@ Result BlobDirectory::NextOperationId(uint64_t scope, const control::Deadline& d
   return {};
 }
 Result BlobDirectory::Catalog(CatalogWire::Op op, BlobCreateOptions blob, BlobId& id) {
-#ifdef KYTE_BLOB_DATA_CLIENT
-  if (BlobControlExecutor::Offload()) return BlobControlExecutor::Call([&] { return Catalog(op, blob, id); });
-#endif
   auto budget = metas_.Budget(BlobDeadline::Current().Capped(timeout_us_).Remaining());
   CatalogWire::Request req;
   req.op = op;
@@ -140,7 +143,7 @@ Result BlobDirectory::Catalog(CatalogWire::Op op, BlobCreateOptions blob, BlobId
     if (!status.ok()) return {std::move(status), control::AttemptSource::Local};
     bool submitted = false;
     CatalogWire::Reply reply;
-    status = kyte::protocol::NativeControl::Send(endpoint, frame, deadline, submitted, [&](int fd) {
+    status = BlobControl::Exchange(endpoint, frame, deadline, submitted, [&](kyte::protocol::ControlChannel fd) {
       if (!kyte::protocol::ControlSocket::Transfer(fd, CatalogWire::NameBody(frame, name), true, deadline) ||
           !kyte::protocol::ControlSocket::Transfer(fd, frame, false, deadline))
         return Result{Code::kUnavailable, "incomplete metadata reply"};
@@ -216,11 +219,6 @@ Status BlobDirectory::RefreshReadMap(const kyte::meta::ReadMapStamp& cached, kyt
 Status BlobDirectory::Exchange(Wire::Op op, BlobId blob, kyte::meta::OperationId& id, std::string& input,
                                std::string& output, Lease& encoded, kyte::meta::BlobReadMap* map, Lease* retained,
                                bool* unchanged) {
-#ifdef KYTE_BLOB_DATA_CLIENT
-  if (BlobControlExecutor::Offload())
-    return BlobControlExecutor::Call(
-        [&] { return Exchange(op, blob, id, input, output, encoded, map, retained, unchanged); });
-#endif
   auto budget = metas_.Budget(BlobDeadline::Current().Capped(timeout_us_).Remaining());
   SnapshotPtr view;
   auto status = [&]() -> Result {
@@ -244,8 +242,8 @@ Status BlobDirectory::Exchange(Wire::Op op, BlobId blob, kyte::meta::OperationId
           Wire::Encode(h, input, frame);
           bool submitted = false;
           Result business;
-          auto transport =
-              kyte::protocol::NativeControl::Send(endpoint, frame, deadline, submitted, [&](int fd) -> Result {
+          auto transport = BlobControl::Exchange(
+              endpoint, frame, deadline, submitted, [&](kyte::protocol::ControlChannel fd) -> Result {
                 Wire::Header reply;
                 std::string data;
                 if (!kyte::protocol::ControlSocket::Transfer(fd, input, true, deadline) ||

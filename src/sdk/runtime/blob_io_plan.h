@@ -15,9 +15,8 @@ struct BlobIoPlan {
   static constexpr uint64_t ThreadBytes(uint64_t stack) {
     return stack > UINT64_MAX - 4096 ? UINT64_MAX : stack + 4096;
   }
-  uint32_t threads;     // Maximum shared Photon event loops. Zero rejects an infeasible explicit budget.
-  const char* reason;   // Limiting input for startup diagnostics.
-  bool control = true;  // Reserve a native thread unless the caller allows only one thread.
+  uint32_t threads;    // Maximum shared Photon event loops. Zero rejects an infeasible explicit budget.
+  const char* reason;  // Limiting input for startup diagnostics.
 
   static constexpr BlobIoPlan Resolve(uint32_t cpus, uint64_t memory, uint64_t stack, uint32_t depth,
                                       uint32_t requested) {
@@ -30,25 +29,17 @@ struct BlobIoPlan {
     constexpr uint64_t extra =
         kDispatcherBytes + KYTESTORE_DATA_CONNECTION_STACK_BYTES + KYTESTORE_DATA_SOCKET_ALLOWANCE_BYTES;
     const auto bytes = ThreadBytes(stack);
-    const bool control = cpus > 1;
     const uint64_t available = memory / 2;
-    const auto reserve = control ? bytes : 0;
-    const auto fit = reserve >= available || bytes > UINT64_MAX - extra ? 0 : (available - reserve) / (bytes + extra);
+    const auto fit = bytes > UINT64_MAX - extra ? 0 : available / (bytes + extra);
     // A small embedded SDK can have only 16 MiB with an inherited 8 MiB native
     // stack. Permit the minimum one-loop plan if a third remains for actual IO.
-    // Never drop the control thread or shrink an explicit worker request here.
     const auto minimum = memory - memory / 3;
-    if (!fit && requested <= 1 && reserve < minimum && extra <= minimum - reserve && bytes <= minimum - reserve - extra)
-      return {1, "max-memory-bytes", control};
-    const auto workers = cpus - unsigned(control);
+    if (!fit && requested <= 1 && extra <= minimum && bytes <= minimum - extra) return {1, "max-memory-bytes"};
+    const auto workers = cpus;
     const auto limit = std::min({workers, depth, uint32_t{KYTESTORE_BLOB_MAX_IO_THREADS}});
-    if (requested) return {requested <= std::min<uint64_t>(fit, limit) ? requested : 0, "explicit", control};
-    if (fit < limit) return {static_cast<uint32_t>(fit), "max-memory-bytes", control};
-    return {limit,
-            limit == workers ? "cpu-budget"
-            : limit == depth ? "max-inflight-rpcs"
-                             : "SDK worker limit",
-            control};
+    if (requested) return {requested <= std::min<uint64_t>(fit, limit) ? requested : 0, "explicit"};
+    if (fit < limit) return {static_cast<uint32_t>(fit), "max-memory-bytes"};
+    return {limit, limit == workers ? "cpu-budget" : limit == depth ? "max-inflight-rpcs" : "SDK worker limit"};
   }
 
   struct Disk {
@@ -56,7 +47,6 @@ struct BlobIoPlan {
     uint64_t idle_us;       // Positive reuse interval for idle lanes and additional RTC sockets.
     bool distribute_reads;  // CPU-budgeted clients can spread reads across network workers.
     const char* reason;     // Input limiting the effective lane count for startup diagnostics.
-    bool control;           // One blocking control thread shares the SDK's CPU and stack budget.
     constexpr uint32_t Dispatchers(uint32_t threads, uint32_t depth) const {
       return distribute_reads ? BlobIoPlan::Workers(threads, depth, lanes) : 1;
     }
@@ -77,8 +67,7 @@ struct BlobIoPlan {
         limit = "automatic per-disk limit";
       }
     }
-    return {std::min(count, depth), uint64_t(idle_ms) * 1000, budgeted, count > depth ? "max-inflight-rpcs" : limit,
-            control};
+    return {std::min(count, depth), uint64_t(idle_ms) * 1000, budgeted, count > depth ? "max-inflight-rpcs" : limit};
   }
 
   // Lanes belong to one disk across all of its dispatchers. Allocate every

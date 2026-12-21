@@ -2,6 +2,7 @@
 
 #include <cstdio>
 
+#include "components/peer_call.h"
 #include "peer_bootstrap.h"
 
 namespace neofs {
@@ -20,11 +21,12 @@ ShardManager::~ShardManager() {
   // Stop new peer work, then let previously admitted callbacks finish using
   // peer_ before Close invalidates its handle. Never hold admission_ over Close.
   if (!info_.sdk_id) return;
-  reporter_.Stop();
+  reporter_->Stop();
   peer_.StopHeartbeat();
   {
     std::unique_lock lock(admission_);
     accepting_ = false;
+    drained_.wait(lock, [this] { return !active_; });
   }
   for (size_t i = 0; i < shards_.size(); ++i)
     if (shards_[i]) Retire(i);
@@ -34,23 +36,23 @@ Status ShardManager::Open(kytestore::PeerOptions options) {
   // Bind before CO can assign the first shard. A failed acquisition must
   // fail startup, never silently select the in-memory tests' serial path.
   if (auto s = sdk_.GetRuntime(runtime_); !s.ok()) return s;
+  reporter_.emplace(1, runtime_);
   helpers_ = components::Fanout(runtime_);
   uint8_t flags = kHandleRangesV1 | kLargeUpload | kReadExtentsV1 | kReaderTokensV1 | kSpaceReports | kReaderChangesV1;
   if (node_.takeover) flags |= kTakeover;
   // CO reserves all preferred slots atomically. The endpoint can be
   // discovered during recovery but a missing local service refuses admission.
   auto s = RegisterPeer(config_.options.namespace_id, [&] {
-    return peer_.OpenWithBackgroundRoutes(sdk_, Scope(config_.options), options,
-                                          [this](uint64_t sender, std::string_view frame, std::string& response) {
-                                            std::shared_lock lock(admission_, std::try_to_lock);
-                                            if (!lock || !accepting_) return Error(KYTESTORE_UNAVAILABLE);
-                                            return Receive(sender, frame, response);
-                                          },
-                                          {node_.preferred, flags});
+    return peer_.OpenOnRuntime(sdk_, Scope(config_.options), options,
+                               [this](uint64_t sender, std::string_view frame, std::string& response) {
+                                 return HandlePeer(sender, frame, response);
+                               },
+                               {node_.preferred, flags});
   });
   if (!s.ok()) return s;
   {
     std::unique_lock lock(admission_);
+    peer_workers_ = options.workers;
     info_ = peer_.Info();
     accepting_ = true;
   }
@@ -59,6 +61,22 @@ Status ShardManager::Open(kytestore::PeerOptions options) {
 std::shared_ptr<ShardManager::Shard> ShardManager::Lookup(uint16_t id) {
   std::lock_guard lock(table_);
   return shards_[id];
+}
+Status ShardManager::HandlePeer(uint64_t sender, std::string_view frame, std::string& response) {
+  {
+    std::lock_guard lock(admission_);
+    if (!accepting_) return Error(KYTESTORE_UNAVAILABLE);
+    ++active_;
+    if (node_.metrics_port && runtime_.CurrentWorker() != kytestore::BlobSdkRuntime::kAnyWorker) ++runtime_calls_;
+  }
+  struct Handler {
+    ShardManager& owner;  // Shutdown waits for the last suspended handler.
+    ~Handler() {
+      std::lock_guard lock(owner.admission_);
+      if (!--owner.active_ && !owner.accepting_) owner.drained_.notify_one();
+    }
+  } handler{*this};
+  return Receive(sender, frame, response);
 }
 Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::string& response) {
   if (frame.starts_with(space::kQuery) || frame.starts_with(space::kReport))
@@ -82,7 +100,7 @@ Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::strin
   telemetry_.Observe(id, sender, frame, response, s, us, node_.trace_every);
   return s;
 }
-Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply, components::FanoutGroup* group) {
+Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply) {
   uint64_t owner = 0;
   auto s = routes_.Owner(id, owner);
   if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? Error(KYTESTORE_UNAVAILABLE) : s;
@@ -90,14 +108,7 @@ Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply, compone
   std::string response;
   // Never consume a second listener worker to reach a colocated participant.
   // Use the same validation and FIFO, including the shard-zero sender check.
-  // Test placement after resolving this call, including during takeover.
-  // A colocated participant can wait on another shard's native FIFO.
-  if (owner != info_.sdk_id)
-    s = peer_.Call(owner, frame, response);
-  else if (group)
-    group->OnCaller([&] { s = Receive(owner, frame, response); });
-  else
-    s = Receive(owner, frame, response);
+  s = owner == info_.sdk_id ? Receive(owner, frame, response) : components::PeerCall(peer_, owner, frame, response);
   return s.ok() ? DecodeReply(response, reply) : s;
 }
 void ShardManager::Retire(uint16_t id) {
@@ -127,9 +138,7 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
         Reply reply;
         return Call(static_cast<uint16_t>(inode), {Op::CheckDirectory, inode}, reply);
       },
-      [this](uint16_t target, const Request& req, Reply& reply, components::FanoutGroup* group) {
-        return Call(target, req, reply, group);
-      });
+      [this](uint16_t target, const Request& req, Reply& reply) { return Call(target, req, reply); });
   if (!s.ok()) return s;
   // Acquiring the MS lease is the eviction barrier. Recheck placement after
   // potentially slow checkpoint replay, before publishing the service.

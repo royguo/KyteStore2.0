@@ -46,9 +46,8 @@ struct DataWriter::Job {
 // the append gate. The publisher can retire a prefix even while the next
 // CS append or an explicit barrier is waiting under that gate.
 struct DataWriter::Flight {
-  direct::AlignedBatch batch;  // Ordered addresses and the MS receipt filled by the publisher.
-  BasicPublication<kytestore::BlobSdkCondition> sync{
-      false};                         // Keeps the output and callback alive until the MS receipt arrives.
+  direct::AlignedBatch batch;         // Ordered addresses and the MS receipt filled by the publisher.
+  Publication sync{false};            // Keeps the output and callback alive until the MS receipt arrives.
   WriteClock::time_point started;     // Sync submission, for latency accounting.
   WriteClock::time_point sent;        // Conservative lease start, set before sending to NM.
   Stream* stream;                     // Pinned by the lane until every delivery has completed.

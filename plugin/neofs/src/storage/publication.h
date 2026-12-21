@@ -1,19 +1,18 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
 #include <mutex>
 
+#include "kytestore/cpp/runtime.h"
 #include "kytestore/cpp/sdk.h"
 #include "model.h"
 
 namespace neofs {
 // One publication per writer. The sequencer owns the receipt until Wait, including inline completion.
 // Keep the SDK callback independent of the journal and its caches, which the sequencer is still editing.
-template <class Condition>
-class BasicPublication final : private kytestore::BlobCompletion {
+class Publication final : private kytestore::BlobCompletion {
  public:
-  explicit BasicPublication(bool terminal) : terminal_(terminal) {}
+  explicit Publication(bool terminal) : terminal_(terminal) {}
   Status Start(kytestore::BlobHandle& writer) {
     // Close checks the adopted EOF at MS and releases the lease. No separate Sync is needed at rollover.
     return terminal_ ? writer.CloseAsync(*this) : writer.SyncBlobMetaAsync(published_, *this);
@@ -43,9 +42,8 @@ class BasicPublication final : private kytestore::BlobCompletion {
   const bool terminal_;                              // Close the writer instead of retaining its active tail.
   uint64_t published_ = 0;                           // SDK output, absolute EOF after SyncBlobMeta.
   std::mutex mutex_;                                 // Protects completion delivery to the sequencer.
-  Condition ready_;                                  // One waiter, including teardown after an encoding failure.
+  kytestore::BlobSdkCondition ready_;                // One waiter, including teardown after an encoding failure.
   bool finished_ = false;                            // The SDK has returned ownership of its output.
   Status status_;                                    // Final MS result or transport error.
 };
-using Publication = BasicPublication<std::condition_variable>;
 }  // namespace neofs

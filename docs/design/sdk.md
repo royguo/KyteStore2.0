@@ -108,6 +108,12 @@ sequenceDiagram
 
 Every call returns a primary status and an underlying cause code. An asynchronous submission returning `OK` delivers exactly one final callback, possibly inline. A rejection returns its error immediately and produces zero callbacks. Keep the SDK, handle, buffers, outputs and completion alive through completion. Each concurrent request needs its own outputs. Append and PRead accept up to 64 MiB per call. Requests over 8 MiB may span multiple physical RPCs and have no whole-call atomicity guarantee. A failed Append with `OutcomeUnknown` may have written data. Reissuing it can duplicate those bytes. [Status codes](../../include/kytestore/c/status.h)
 
+### Calling from a native thread
+
+C and C++ applications can call the SDK directly from ordinary threads. The SDK owns its Photon workers. For a synchronous `PRead` or `Append`, the handle can start work on the caller when its queue is idle. [CompletionWait](../../src/sdk/core/blob_completion.h) installs an internal callback and waits for the final result. If the result is pending, an ordinary thread sleeps on a condition variable. A managed SDK coroutine suspends and leaves its worker free to run other tasks. Some synchronous control operations such as a catalog lookup can run on the calling thread.
+
+An accepted asynchronous request delivers exactly one completion, possibly before submission returns. A rejected request delivers none. Keep all borrowed buffers, outputs and callback state alive through completion. Avoid blocking a worker inside a callback. Applications do not need to start an event loop or poll for completions.
+
 ### Read completion order
 
 A read-only handle executes independent batches concurrently. Choose the completion policy at open.
@@ -209,8 +215,8 @@ Configure these limits in C++ `SdkOptions`. In C, pass `kytestore_blob_sdk_optio
 
 | Setting | Default | Scope |
 |---|---:|---|
-| `cpu_budget` | 0 | Maximum SDK-owned native workers for this instance. Reserve one for synchronous control above one CPU. One CPU runs control inline. Zero defaults to two Photon workers plus one control worker and keeps one dispatcher per disk. |
-| `io_threads` | 0 (automatic) | Override the shared Photon worker count within the remaining budget, from 1 to 64. With no CPU budget, an explicit count still adds one control worker. |
+| `cpu_budget` | 0 | CPU budget for the shared Photon pool. Zero defaults to two IO workers and one dispatcher per disk. |
+| `io_threads` | 0 (automatic) | Override the shared Photon worker count within the budget, from 1 to 64. |
 | `max_inflight_rpcs` | 128 | Concurrent physical CS operations across all disks and handles in this SDK. Range 1–65,536. Zero selects the default. A cold connection bind consumes a slot until completion. Idle connections consume no slots. |
 | `max_memory_bytes` | 512 MiB | Shared managed-memory budget for one SDK and all its handles. A failed required reservation returns `OutOfMemory`. |
 | `request_timeout_ms` | 30,000 ms | Deadline for control-plane operations such as Open, SyncBlobMeta and Close. |
@@ -222,7 +228,7 @@ Configure these limits in C++ `SdkOptions`. In C, pass `kytestore_blob_sdk_optio
 | `read_source_timeout_ms` | 500 ms | Maximum time for one physical source attempt, including connection setup and the Read RPC. The remaining call budget can shorten an attempt to leave time for alternatives. |
 | `read_source_cooldown_ms` | 5,000 ms | Avoid a recently failed source across all handles belonging to this SDK instance. |
 
-With a positive `cpu_budget`, [BlobIoPlan](../../src/sdk/runtime/blob_io_plan.h) reserves the control thread and its stack when applicable. The number of Photon workers is bounded by the remaining CPUs, the RPC limit, 64 and the number that fit in half of `max_memory_bytes`. When even one worker would exceed that share, the minimum single-worker plan can use up to two thirds of the memory, including the control stack when enabled. Each worker estimate includes a native stack plus 4 KiB, a 512 KiB dispatcher allowance, one 1 MiB stream stack and a 64 KiB socket allowance. Startup rejects an infeasible budget or an explicit count above the limit. With 24 CPUs, enough memory and the default RPC limit, one SDK can run 23 Photon workers and one control worker. This is a thread limit. Applications that require CPU affinity or CPU-time quotas can set them on the process or cgroup.
+With a positive `cpu_budget`, [BlobIoPlan](../../src/sdk/runtime/blob_io_plan.h) bounds the shared workers by the CPU count, the RPC limit, 64 and the number that fit in half of `max_memory_bytes`. A minimum single-worker configuration can use up to two thirds of this memory. Each estimate includes a native stack plus 4 KiB, a 512 KiB dispatcher allowance, one 1 MiB stream stack and a 64 KiB socket allowance. Startup rejects an infeasible budget or an explicit count above the limit. With 24 CPUs, enough memory and the default RPC limit, one SDK runs up to 24 Photon workers. Applications enforce total CPU consumption with affinity or a cgroup quota.
 
 Each disk shares its existing stream limit across at most `io-workers-per-disk` Photon workers. For a disk with L lanes, the SDK caps dispatchers at `max(3, ceil(L / 3))` to keep reads for a common RTC in the same queue. A 24-lane disk uses up to eight dispatchers. The pool size, L and `max(1, max_inflight_rpcs - 1)` also cap this number. This leaves room to yield one permit to another warm disk. Stream counts differ by at most one across workers. Concurrent reads fill active workers before binding another worker. During a slow first bind the SDK accounts for callers waiting on that dispatcher and can open another budgeted worker before the first queue overflows. A Blob's mutations stay on one queue. Each dispatcher owns its sockets and verifies its disk target. Health and cooldown remain common to the disk. The SDK reports cumulative binds in `kytestore_sdk_blob_disk_dispatchers_total` and the highest bound worker count for a disk in `kytestore_sdk_blob_dispatchers_per_disk_peak` when a CPU budget is set.
 
@@ -438,7 +444,7 @@ holes use independent transfers. Logical proof verification and partial-range st
 | Writer timer and SSD cache | One coroutine renews writer sessions and publishes progress. Worker zero owns optional local cache I/O. Both share the pool. |
 | [Plugin coroutine](plugin-runtime.md#sharing-a-blob-sdk-runtime) | Shares the SDK pool, stack budget and disk limits. An explicit worker at ingress selects a loop. Nested plugin tasks stay on that loop. |
 | [Shared Peer](plugin-runtime.md#blob-sdk-peer-connections) | `OpenOnRuntime` starts the TCP listener, async reactor and membership renewal as coroutines on this SDK. Peer stacks count toward the SDK memory limit. |
-| Control worker | Above one CPU, a synchronous MS or Coordinator call from a managed coroutine can park while one native worker executes it. Its queue admits up to 1,024 waiting calls. Single-worker mode runs the call inline, so slow control traffic can delay data operations. |
+| Control RPC | [BlobControl](../../src/sdk/core/blob_control.cc) uses a deadline-bound Photon stream when a task contacts MS or CO. The worker can run other tasks while waiting for a reply. Ordinary caller threads retain the synchronous transport. |
 
 For C Append, PRead and MultiPRead, pass a zero-initialized `kytestore_blob_completion_t` to wait, or set its `done` and `context` fields for asynchronous completion. Callbacks have no thread affinity. Keep them short and hand off expensive work to the application's executor. Waiting synchronously on the same active handle, including `Close()`, returns `Busy` from its callback. A callback may submit `CloseAsync` and return without waiting. [Handle dispatch](../../src/sdk/core/blob_handle.h) · [Worker pools](../../src/sdk/core/blob_executor.h) · [Writer sessions](../../src/sdk/core/blob_sessions.cc)
 

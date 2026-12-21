@@ -15,7 +15,7 @@ Status SetProcessLimits(ResourceLimits limits);
 // Zero requests automatic sizing for that field. Positive values override the
 // initial plan. Incompatible explicit limits are rejected before connecting.
 struct ConnectionSettings {
-  uint32_t peer_workers = 0;               // Concurrent Peer handlers. The client uses Blob IO coroutines.
+  uint32_t peer_workers = 0;               // Concurrent Peer handlers on Blob IO coroutines.
   uint32_t per_peer = 0;                   // Concurrent outbound sockets to one peer in each transport pool.
   uint32_t max_outbound = 0;               // Outbound socket limit across peers in each transport pool.
   uint32_t max_inbound = 0;                // Accepted Peer sockets, including idle connections.

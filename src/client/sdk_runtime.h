@@ -20,7 +20,6 @@ struct kytestore_io_context {
   uint64_t receipt_deadline_us = 0;   // Absolute limit for receiving already transmitted Append receipts.
   bool in_callback = false;           // Execution is inside an application callback.
   kytestore_io_pool* pool = nullptr;  // Scheduler that owns the current job, if any.
-  bool inline_control = false;        // A one-thread SDK runs bounded native calls inline.
 };
 struct kytestore_io_stats {
   uint32_t threads;  // Number of Photon event loops.
@@ -73,6 +72,12 @@ KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_call_native(void (*run)(voi
 // UINT64_MAX reads the current value. Zero disables the receipt extension.
 KYTESTORE_CLIENT_API uint64_t kytestore_client_exchange_receipt_deadline(uint64_t until);
 // Suspend only the current SDK coroutine. Returns 1 ready, 0 expired, -1 on error.
+// The stream and transfer function are borrowed only for the duration of use.
+// False indicates connect failure before any request bytes were submitted.
+using kytestore_io_transfer = bool (*)(void*, char*, size_t, bool);
+using kytestore_io_connected = void (*)(void*, void*, kytestore_io_transfer);
+KYTESTORE_CLIENT_API bool kytestore_io_control(const char* host, uint16_t port, uint64_t expires_us,
+                                               kytestore_io_connected use, void* arg);
 KYTESTORE_CLIENT_API int kytestore_io_wait_fd(int fd, bool writable, uint64_t timeout_us);
 KYTESTORE_CLIENT_API void kytestore_io_park(kytestore_io_context*, uint64_t timeout_us);
 KYTESTORE_CLIENT_API void kytestore_io_wake(kytestore_io_context*);

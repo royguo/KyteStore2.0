@@ -5,7 +5,7 @@
 
 #include "kytestore/cpp/runtime.h"
 
-namespace neofs::sdk::internal {
+namespace neofs::components {
 // A successful Post reserves a slot but the coroutine can still fail to
 // start. A timer or renewal registration needs a live consumer before it
 // may promise progress. All starts use the same owner's predicate mutex.
@@ -45,4 +45,4 @@ class RuntimeLoop {
   bool ready_ = false;                      // Startup result published under the owner mutex.
   kytestore_status_t code_ = KYTESTORE_OK;  // Sticky failure if allocation of the coroutine stack failed.
 };
-}  // namespace neofs::sdk::internal
+}  // namespace neofs::components

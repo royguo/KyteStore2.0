@@ -104,7 +104,7 @@ The SDK reads the superblock once during `Open`. Leave `Options::shard_count` at
 | `--trace-every` | 0 | Set a positive sampling interval for NM requests and space queries. Enables batch report logs. |
 | `--segment-bytes` | 4294967296 | Per-segment Blob capacity in bytes, 32 KiB through the SDK maximum. Read from the superblock on takeover. |
 | `--segments` | 8 | Maximum number of active and retained Meta Blobs per shard, 1–64. Also bounds cached Data Blob readers between requests. Budget additional space for checkpoint outputs and temporary garbage. |
-| `--peer-workers` | automatic | Inbound workers, 1–16 with at least 32 MiB per worker. |
+| `--peer-workers` | automatic | Concurrent Peer handlers on Blob IO workers, 1–16 with at least 32 MiB per handler. |
 | `--connections-per-peer` | automatic | Outbound sockets to a single peer, up to the outbound pool limit. |
 | `--peer-max-outbound` | automatic | Outbound sockets across peers per transport pool, up to 4,096. |
 | `--peer-max-inbound` | automatic | Inbound sockets including idle connections. Must cover the worker count, maximum 4,096. |
@@ -154,9 +154,9 @@ The [resource policy](src/resources.cc) uses the smaller of each requested budge
 
 | [Owner defaults](src/server/sizing.h) | 1 core, 512 MiB | 4 cores, 1 GiB |
 | --- | ---: | ---: |
-| Peer workers / parallel reads | 4 / 1 | 16 / 4 |
-| Sockets per peer / outbound / inbound | 5 / 32 / 64 | 17 / 128 / 256 |
-| Blob IO threads / in-flight requests / streams per disk | 1 / 32 / 4 | 4 / 128 / 16 |
+| Concurrent Peer handlers / parallel reads | 8 / 1 | 16 / 4 |
+| Sockets per peer / outbound / inbound | 9 / 32 / 128 | 17 / 128 / 256 |
+| Blob IO threads / in-flight requests / streams per disk | 1 / 32 / 4 | 2 / 128 / 16 |
 | Retained cache budget | 64 MiB | 128 MiB |
 | Read window / group items | 32 / 128 | 64 / 256 |
 | Commit bytes / items | 2 MiB / 256 | 4 MiB / 512 |
@@ -171,21 +171,23 @@ The [resource policy](src/resources.cc) uses the smaller of each requested budge
 | Ingest payload / files per RPC | 2 MiB / 128 | 4 MiB / 256 |
 | SDK Extent cache limit | 8 MiB | 16 MiB |
 
-Each instance normally gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth for retained pages. It allows up to four parallel reads and up to 16 inbound workers, sized at four per CPU and one per 64 MiB. The NM uses up to four Blob IO threads by default. A larger SDK extent cache reduces the budget available for IO.
+Each instance normally gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth for retained pages. It allows up to four parallel reads and up to 16 inbound handlers, sized at eight per CPU and one per 64 MiB. The NM uses up to four Blob IO threads by default. A larger SDK extent cache reduces the budget available for IO.
 
-Each NM obtains one [Blob SDK runtime](../../docs/design/plugin-runtime.md#sharing-a-blob-sdk-runtime) at startup. Segment reads and directory transactions share its [dispatcher](src/components/fanout.cc) across all shards, including takeover and recovery. With `--read-parallelism=4`, an operation runs on its caller and can borrow up to three additional coroutines across the NM. When those slots are in use, other callers keep working inline. Remote participants use the Peer transport. Local FIFO calls stay on the request thread so a waiting shard cannot block a Blob IO worker. The Peer listener, lease renewals and space reporting retain their process-level workers.
+Each NM obtains one [Blob SDK runtime](../../docs/design/plugin-runtime.md#sharing-a-blob-sdk-runtime) at startup. Segment reads and directory transactions share its [dispatcher](src/components/fanout.cc) across all shards, including takeover and recovery. With `--read-parallelism=4`, an operation runs on its caller and can borrow up to three additional coroutines across the NM. When those slots are in use, other callers keep working inline. Remote participants use the Peer transport. Inbound Peer handlers, the TCP reactor and Coordinator membership renewal run as coroutines on the same Blob IO workers. A local participant waiting for its shard FIFO or a publication suspends its coroutine. MS lease renewal and space reporting keep independent process-wide threads.
 
-The NM metrics endpoint exports `kytestore_neofs_nm_blob_io_threads`, `kytestore_neofs_nm_blob_plugin_tasks`, `kytestore_neofs_nm_blob_plugin_completions_total` and `kytestore_neofs_nm_blob_plugin_rejections_total` once per process. Compare them with `kytestore_neofs_assigned_shards` during a takeover.
+The NM sets affinity before creating threads. All threads inherit the same CPU set. By default the NM uses one IO loop per two CPUs, with a minimum of two when possible and a maximum of four. The CPU and memory budgets still cap this choice. Use `--blob-io-threads` to override the default. The [lease heartbeat](src/storage/shard_leases.cc), [space reporting](src/server/space.cc), incoming Peer RPCs, MS requests and shard operations share these loops. A stalled reply can suspend independently of other work.
 
-The NeoFS client passes its effective CPU count and Blob memory share to the [shared Blob SDK runtime](../../docs/design/plugin-runtime.md#sharing-a-blob-sdk-runtime). With adequate memory and more than one CPU, one thread handles blocking control calls and the remaining CPUs are available for Photon workers. The physical RPC limit, native stack budget and 64-worker ceiling also apply. A one-CPU client runs control calls inline. A small memory share can select the same single-worker mode. An explicit `blob_io_threads` value must fit the effective limits.
+The NM metrics endpoint reports the configured concurrency in `kytestore_neofs_nm_peer_workers`, admitted handlers in `kytestore_neofs_nm_peer_active`, and requests served on the shared runtime in `kytestore_neofs_nm_peer_runtime_requests_total`. It exports `kytestore_neofs_nm_blob_io_threads`, `kytestore_neofs_nm_blob_control_threads`, `kytestore_neofs_nm_blob_plugin_tasks`, `kytestore_neofs_nm_blob_plugin_completions_total` and `kytestore_neofs_nm_blob_plugin_rejections_total` once per process. Compare them with `kytestore_neofs_assigned_shards` during a takeover.
 
-With 24 CPUs, 8 GiB and automatic client settings, the embedded SDK gets 2 GiB, 23 Photon workers and one control thread. It can open up to 24 lanes on one disk across up to eight dispatchers. Sockets open on demand. The following tasks share those 23 workers.
+The NeoFS client passes its CPU and memory budgets to the [shared Blob SDK runtime](../../docs/design/plugin-runtime.md#sharing-a-blob-sdk-runtime). A synchronous user call may wait on its own thread. Internally [Peer calls](src/components/peer_call.h) use the asynchronous reactor. Blob operations on a worker yield to other tasks while waiting for network IO.
+
+With 24 CPUs, 8 GiB and automatic client settings, the embedded SDK gets 2 GiB, 24 Photon workers. It can open up to 24 lanes on one disk across up to eight dispatchers. Sockets open on demand. The following tasks share those 24 workers.
 
 | Client work | Default scheduling for this example |
 | --- | --- |
 | [Queued reads and writes](src/sdk/runtime/queue_workers.h) | Up to two read and two write coroutines start on demand. Writes within one inode shard finish in order. |
 | [Metadata publication](src/sdk/io/data_writer.cc) | Up to eight coroutines publish independent shards. Each waits for the Blob acknowledgement before sending the confirmed offsets to NM. |
-| [Writer timer](src/sdk/runtime/loop.h) and [Token renewal](src/sdk/lease/token_renewal.cc) | One lazy timer handles publication deadlines, prefetch and idle close. One renewal loop wakes for the next due token or reader refresh. |
+| [Writer timer](src/components/runtime_loop.h) and [Token renewal](src/sdk/lease/token_renewal.cc) | One lazy timer handles publication deadlines, prefetch and idle close. One renewal loop wakes for the next due token or reader refresh. |
 | [Batch dispatch](src/components/fanout.cc) | An eight-lane plan includes the caller and borrows up to seven helpers. Helpers return their slots when finished. |
 | [Peer transport](../../src/sdk/peer/worker.cc) | One listener by default, one TCP reactor and one CO heartbeat run as SDK coroutines. The background snapshot serves route lookups. |
 
@@ -197,7 +199,7 @@ Inspect `Client::GetConfigJson` for `blob-worker-limit`, `blob-control-threads`,
 
 #### Connection limits
 
-Start with only the CPU and memory budgets. Sockets open on demand. The owner allows one connection per inbound worker to the same participant, plus one for concurrent recovery. The SDK allows all foreground calls, the shared batch helpers and a token renewal to reach the same owner. The synchronous and asynchronous pools each apply the outbound limits. One slow peer can occupy several connections during a cross-shard delete.
+Start with only the CPU and memory budgets. Sockets open on demand. The owner allows one connection per inbound handler to the same participant, plus one for concurrent recovery. The SDK allows all foreground calls, the shared batch helpers and a token renewal to reach the same owner. The synchronous and asynchronous pools each apply the outbound limits. One slow peer can occupy several connections during a cross-shard delete.
 
 Override individual limits on the NM command line or in `Options::connections` on a client. For example, `--peer-workers=6` selects seven connections per peer. Add `--connections-per-peer=12` to override that result. Use `options.connections.per_peer = 12` on the SDK. Inspect the `NeoFS resources` startup log and `client.GetClientStats().settings.connections` for the resolved values. C callers can pass a zero-initialized `neofs_connection_settings_t` to `neofs_open_with_connections` and inspect `neofs_get_connection_settings`. The [Java binding](bindings/java/README.md#configure-one-client) uses Hadoop configuration properties.
 

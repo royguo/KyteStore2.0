@@ -60,7 +60,7 @@ class Peers final : public DiskContract {
     if (fault_ == Fault::HandleBudget) {
       options.max_memory_bytes = 256U << 10;
     } else {
-      options.cpu_budget = 1 + seed % 4;  // Replay inline control, single-loop and concurrent schedules.
+      options.cpu_budget = 1 + seed % 4;  // Replay single-loop and concurrent schedules.
     }
     if (fault_ == Fault::MultiReadCrc) {
       // A corrupt merged run requires a reconnect and individual retries. Keep the

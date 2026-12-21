@@ -44,6 +44,13 @@ int Worker::Poll(int fd, epoll_event* events, int count, int timeout_ms) {
   if (kytestore_io_current()) {
     // An epoll descriptor is itself pollable. Keep pipeline ownership and
     // ONESHOT session dispatch intact, but never block the enclosing Photon loop.
+    // A queued event needs no nested epoll registration. Yield once per
+    // batch so busy peers cannot delay lease timers on the same loop.
+    int ready = epoll_wait(fd, events, count, 0);
+    if (ready || !timeout_ms) {
+      if (ready >= 0) kytestore_io_wait_fd(fd, false, 0);
+      return ready;
+    }
     const auto us = timeout_ms < 0 ? UINT64_MAX : uint64_t(timeout_ms) * 1000;
     if (kytestore_io_wait_fd(fd, false, us) < 0) return -1;
     timeout_ms = 0;
