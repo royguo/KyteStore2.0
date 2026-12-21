@@ -3,6 +3,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <mutex>
 #include <stdexcept>
@@ -83,7 +85,7 @@ static void SharedDiskWorkers() {
   Sdk sdk;
   const auto address = peers.CoordinatorAddress();
   SdkOptions options{address};
-  options.cpu_budget = 4;
+  options.cpu_budget = 5;
   options.connections_per_disk = 3;
   options.max_inflight_rpcs = 8;
   options.read_timeout_ms = 10000;
@@ -106,7 +108,8 @@ static void SharedDiskWorkers() {
   std::string metrics;
   assert(sdk.GetMetricsText(metrics).ok());
   for (auto expected :
-       {"kytestore_sdk_blob_io_threads 4\n", "kytestore_sdk_blob_disk_connections_total 1\n",
+       {"kytestore_sdk_blob_io_threads 4\n", "kytestore_sdk_blob_worker_threads 5\n",
+        "kytestore_sdk_blob_control_threads 1\n", "kytestore_sdk_blob_disk_connections_total 1\n",
         "kytestore_sdk_blob_dispatchers_per_disk_peak 3\n", "kytestore_sdk_blob_disk_stream_handlers 3\n"})
     assert(metrics.find(expected) != metrics.npos);
   for (size_t i = 0; i < handles.size(); ++i) {
@@ -154,7 +157,7 @@ static void IdleReadHandle() {
              metrics.npos);
     assert(metrics.find("kytestore_sdk_blob_disk_stream_handlers 0\n") != metrics.npos);
     assert(metrics.find("kytestore_sdk_blob_disk_stream_stack_reserved_bytes 0\n") != metrics.npos);
-    assert(metrics.find("kytestore_sdk_blob_connections_per_disk_limit 12\n") != metrics.npos);
+    assert(metrics.find("kytestore_sdk_blob_connections_per_disk_limit 6\n") != metrics.npos);
   }
   assert(reader.Close().ok());
 }
@@ -1161,7 +1164,110 @@ static void PrefixUnlinkRace() {
   assert(result.unlinked == 2 && !result.missing && !result.failed && !result.has_more && result.next_after.empty());
   assert(peers.RemovalCalls() == 6 && peers.Hits() == 3 && !peers.OperationChanged());
 }
+// Include the lease timer and a deferred Close in the thread census. A
+// callback on a single-core SDK can be the last owner of its own event loop.
+static unsigned WorkerCount() {
+  unsigned count = 0;
+  for (auto& task : std::filesystem::directory_iterator("/proc/self/task")) {
+    std::string name;
+    if (std::ifstream(task.path() / "comm") >> name && (name == "kyte-blob-io" || name == "kyte-control")) ++count;
+  }
+  return count;
+}
+static void ExpectWorkers(unsigned expected) {
+  const auto end = std::chrono::steady_clock::now() + 5s;
+  while (WorkerCount() != expected) {
+    assert(std::chrono::steady_clock::now() < end);
+    std::this_thread::sleep_for(1ms);
+  }
+}
+static void DeferredDestruction() {
+  const unsigned baseline = WorkerCount();
+  BlobPeers peers(Fault::Healthy, "value");
+  const auto address = peers.CoordinatorAddress();
+  std::promise<void> entered, release;
+  auto gate = release.get_future();
+  peers.SetReadHook([&](uint64_t) {
+    entered.set_value();
+    assert(gate.wait_for(8s) == std::future_status::ready);
+  });
+  Callback read, closed;
+  char byte;
+  size_t count = 0;
+  {
+    Sdk sdk;
+    SdkOptions opts{address};
+    opts.cpu_budget = 1;
+    opts.read_timeout_ms = 10000;
+    opts.read_source_timeout_ms = 9000;
+    assert(sdk.Initialize(opts).ok());
+    BlobHandle handle;
+    assert(sdk.OpenBlob(BlobPeers::kId, BlobOpenMode::ReadOnly, handle).ok());
+    assert(handle.PReadAsync(0, &byte, 1, count, read).ok());
+    assert(entered.get_future().wait_for(5s) == std::future_status::ready);
+    assert(handle.CloseAsync(closed).ok());
+  }
+  // Only the job on the retiring worker owns the SDK now.
+  ExpectWorkers(baseline + 1);
+  assert(!closed.calls);
+  release.set_value();
+  assert(read.Wait().ok() && count == 1 && byte == 'v');
+  assert(closed.Wait().ok());
+  ExpectWorkers(baseline);
+}
+
+static void BudgetedSessions() {
+  const unsigned baseline = WorkerCount();
+  BlobPeers readers(Fault::Healthy, std::string(4096, 'r'));
+  const auto address = readers.CoordinatorAddress();
+  {
+    Sdk sdk;
+    SdkOptions options{address};
+    options.cpu_budget = 4;
+    assert(sdk.Initialize(options).ok());
+    ExpectWorkers(baseline);
+    BlobHandle reader;
+    assert(sdk.OpenBlob(BlobPeers::kId, BlobOpenMode::ReadOnly, reader).ok());
+    char value;
+    size_t count;
+    assert(reader.PRead(0, &value, 1, count).ok() && count == 1 && value == 'r');
+    ExpectWorkers(baseline + 4);
+    for (unsigned budget : {1u, 2u, 5u}) {
+      const std::string payload(4096, 'w');
+      BlobPeers writers(Fault::CloseReply, payload);
+      writers.Recover();  // This fixture acknowledges a close with a complete published tail.
+      const auto other = writers.CoordinatorAddress();
+      Callback closed;
+      {
+        Sdk independent;
+        SdkOptions opts{other};
+        opts.cpu_budget = budget;
+        assert(independent.Initialize(opts).ok());
+        BlobHandle writer;
+        assert(independent.OpenBlob(BlobPeers::kId, BlobOpenMode::Append, writer).ok());
+        ExpectWorkers(baseline + 4 + budget);
+        std::string metrics;
+        assert(independent.GetMetricsText(metrics).ok());
+        assert(metrics.find("kytestore_sdk_blob_worker_threads " + std::to_string(budget) + "\n") != metrics.npos);
+        assert(metrics.find("kytestore_sdk_blob_control_threads " + std::to_string(budget > 1) + "\n") != metrics.npos);
+        BlobAppendResult written{};
+        uint64_t end = 0;
+        assert(writer.Append(payload, written).ok());
+        assert(writer.SyncBlobMeta(end).ok() && end == payload.size());
+        assert(writer.CloseAsync(closed).ok());
+      }
+      assert(closed.Wait().ok());
+      ExpectWorkers(baseline + 4);
+      assert(reader.PRead(1, &value, 1, count).ok() && value == 'r');
+    }
+    assert(reader.Close().ok());
+  }
+  ExpectWorkers(baseline);
+}
+
 int Entry(int, char**) {
+  DeferredDestruction();
+  BudgetedSessions();
   StartupIssuersAndCreateReplay();
   CatalogIdentity();
   MixedNamespacePage();

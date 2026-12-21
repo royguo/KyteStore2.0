@@ -1,9 +1,10 @@
 #pragma once
 #include <atomic>
 #include <map>
-#include <thread>
 
+#include "blob_condition.h"
 #include "blob_directory.h"
+#include "blob_scheduler.h"
 
 namespace kytestore::blob {
 class BlobHandleState;
@@ -39,7 +40,8 @@ struct BlobWriterLease {
 // writers. The scheduler never holds the writer lock during a metadata RPC.
 class BlobSessions {
  public:
-  BlobSessions(BlobDirectory& directory, memory::InstanceBudget& memory) : directory_(directory), stack_(memory) {}
+  BlobSessions(BlobDirectory& directory, memory::InstanceBudget& memory, BlobScheduler& scheduler)
+      : directory_(directory), scheduler_(scheduler), stack_(memory) {}
   ~BlobSessions();
   void Attach(BlobWriterLease& lease, std::weak_ptr<BlobHandleState> owner);
   std::shared_ptr<BlobHandleState> Find(BlobId);
@@ -49,11 +51,12 @@ class BlobSessions {
   void Run();
   void Maintain(BlobWriterLease&);
   BlobDirectory& directory_;
+  BlobScheduler& scheduler_;  // Owns the lease timer coroutine.
   memory::InstanceBudget::Lease stack_;
   std::mutex mutex_;
-  std::condition_variable wake_;
+  BlobCondition wake_;
   std::multimap<uint64_t, std::weak_ptr<BlobWriterLease>> writers_;
-  std::thread worker_;
+  bool starting_ = false, running_ = false;  // First writer waits for successful coroutine admission.
   std::atomic<bool> stopping_{false};
 };
 }  // namespace kytestore::blob

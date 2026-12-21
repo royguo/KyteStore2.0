@@ -42,7 +42,7 @@ Files are sparse. With default sizing, reading 4 MiB aligned at the beginning or
 
 For a read spanning hot and cold pages, the SDK verifies the local pages in bounded batches and asks the ChunkServer for consecutive missing bytes. The local I/O allowance covers SSD checks. The request deadline covers the entire read.
 
-A successful local read or completed fill moves the whole file to the front of the SDK's LRU list. To make room for a fill, the SDK unlinks eligible files from the back and skips files with active I/O. Busy or resource-constrained windows may be left uncached. Cache I/O runs on a dedicated Photon worker with bounded concurrency. A full queue or local I/O/checksum failure falls back to the remote route. A checksum failure discards the affected file.
+A successful local read or completed fill moves the whole file to the front of the SDK's LRU list. To make room for a fill, the SDK unlinks eligible files from the back and skips files with active I/O. Busy or resource-constrained windows may be left uncached. Cache I/O runs with bounded concurrency on the first Photon worker of the SDK pool. A full queue or local I/O/checksum failure falls back to the remote route. A checksum failure discards the affected file.
 
 A reader can close its handle while local cache I/O finishes. Releasing the last SDK owner waits for that I/O before removing the session. After a crash, the next SDK starting in the same parent claims abandoned sessions and clears their files before its initialization returns. Other SDKs can start while that cleanup runs. Live siblings retain their files, and each restarted SDK starts cold.
 

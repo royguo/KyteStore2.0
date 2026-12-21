@@ -38,7 +38,7 @@ void BlobReadBatch::Submit(size_t i) {
 void BlobReadBatch::Run(size_t i) {
   Reply reply{i, {}, {}};
   try {
-    const size_t waves = (inputs_.size() + BlobExecutor::kUnitWorkers - 1) / BlobExecutor::kUnitWorkers;
+    const size_t waves = (inputs_.size() + BlobExecutor::kMaxParallelUnits - 1) / BlobExecutor::kMaxParallelUnits;
     BlobDeadline scope(deadline_.Capped(deadline_.Remaining() / waves));
     BlobRpcSlots::Permit permit(slots_.get());
     {

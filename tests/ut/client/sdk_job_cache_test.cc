@@ -9,9 +9,11 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <latch>
 #include <thread>
 
+#include "client/cooperative_condition.h"
 #include "client/sdk_runtime.h"
 
 namespace kytestore::tests::sdk_job_cache {
@@ -93,7 +95,105 @@ static void RunWaves(kytestore_io_group group) {
   }
 }
 
+static void NestedJobs(bool control) {
+  using Group = kytestore_io_group;
+  kytestore_io_pool* pool = nullptr;
+  assert(!kytestore_io_pool_create_blob(1, 2, 10000, control, false, &pool));
+  struct Context {
+    kytestore_io_pool* pool;             // The submitting SDK.
+    bool control;                        // True when blocking operations have a dedicated worker.
+    std::latch done{1};                  // Wait for parent to observe the child's result.
+    client::CooperativeCondition ready;  // Await the child on the same event loop.
+    std::mutex mutex;                    // Guards completed.
+    bool completed = false;              // The native operation returned.
+    std::thread::id parent;              // Parent's Photon thread.
+  } task{pool, control};
+  assert(!kytestore_io_post_blob(
+      pool, Group::kRequests, kKyteBlobJobStackBytes,
+      [](void* p, bool started) {
+        auto& t = *static_cast<Context*>(p);
+        assert(started);
+        t.parent = std::this_thread::get_id();
+        assert(!kytestore_io_post_blob(
+            t.pool, Group::kUnits, kKyteBlobJobStackBytes,
+            [](void* ptr, bool ok) {
+              auto& c = *static_cast<Context*>(ptr);
+              assert(ok && c.parent == std::this_thread::get_id());
+              assert(!kytestore_io_call_native(
+                  [](void* data) {
+                    auto& child = *static_cast<Context*>(data);
+                    assert((std::this_thread::get_id() != child.parent) == child.control);
+                  },
+                  ptr));
+              std::lock_guard lock(c.mutex);
+              c.completed = true;
+              c.ready.notify_all();
+            },
+            p));
+        std::unique_lock lock(t.mutex);
+        assert(t.ready.wait_for(lock, std::chrono::seconds(3), [&] { return t.completed; }));
+        lock.unlock();
+        t.done.count_down();
+      },
+      &task));
+  task.done.wait();
+  auto stats = kytestore_io_pool_workers(pool);
+  assert(stats.control == unsigned(control) && stats.requests == 1 && stats.units == 1 && stats.local == 1);
+  kytestore_io_pool_destroy(pool);
+}
+
+// A blocked control call must leave its only Photon worker available for IO.
+// A second SDK must also be able to use its own control thread immediately.
+static void ControlIsolation() {
+  using Group = kytestore_io_group;
+  kytestore_io_pool* pools[2]{};
+  for (auto& pool : pools) assert(!kytestore_io_pool_create_blob(1, 1, 10000, true, false, &pool));
+  struct Gate {
+    std::promise<void> entered;  // First control thread is blocked until the test releases it.
+    std::promise<void> unlock;   // Permission to return from the synchronous operation.
+    std::promise<void> other;    // Completion of a different SDK's control request.
+    std::promise<void> io;       // Completion on the first SDK's only Photon worker.
+  } gate;
+  auto wait = [](std::promise<void>& done) {
+    assert(done.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  };
+  assert(!kytestore_io_post_blob(
+      pools[0], Group::kRequests, kKyteBlobJobStackBytes,
+      [](void* arg, bool ok) {
+        assert(ok &&
+               !kytestore_io_call_native(
+                   [](void* p) {
+                     auto& g = *static_cast<Gate*>(p);
+                     g.entered.set_value();
+                     assert(g.unlock.get_future().wait_for(std::chrono::seconds(12)) == std::future_status::ready);
+                   },
+                   arg));
+      },
+      &gate));
+  wait(gate.entered);
+  assert(!kytestore_io_post_blob(
+      pools[0], Group::kRequests, kKyteBlobJobStackBytes,
+      [](void* arg, bool ok) {
+        assert(ok);
+        static_cast<Gate*>(arg)->io.set_value();
+      },
+      &gate));
+  assert(!kytestore_io_post_blob(
+      pools[1], Group::kRequests, kKyteBlobJobStackBytes,
+      [](void* arg, bool ok) {
+        assert(ok && !kytestore_io_call_native([](void* p) { static_cast<Gate*>(p)->other.set_value(); }, arg));
+      },
+      &gate));
+  wait(gate.io);
+  wait(gate.other);
+  gate.unlock.set_value();
+  for (auto* pool : pools) kytestore_io_pool_destroy(pool);
+}
+
 int Entry(int, char**) {
+  ControlIsolation();
+  NestedJobs(false);
+  NestedJobs(true);
   assert(photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_NONE) == 0);
   Handoff();
   Withdraw();

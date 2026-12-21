@@ -60,7 +60,7 @@ class Peers final : public DiskContract {
     if (fault_ == Fault::HandleBudget) {
       options.max_memory_bytes = 256U << 10;
     } else {
-      options.cpu_budget = 2;
+      options.cpu_budget = 1 + seed % 4;  // Replay inline control, single-loop and concurrent schedules.
     }
     if (fault_ == Fault::PendingRemoval) options.request_timeout_ms = 250;
     if (fault_ == Fault::DiskRetryStorm) options.read_source_cooldown_ms = kStormCooldownMs;

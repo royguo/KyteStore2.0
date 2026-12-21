@@ -14,14 +14,16 @@ struct kytestore_io_placement {
   std::atomic<uint32_t>* warm;  // Shared by dispatchers of a single disk generation, retained through shutdown.
 };
 struct kytestore_io_context {
-  void* waiter;                      // Wait mechanism for this coroutine.
-  uint64_t blob_deadline_us;         // Inherited Blob deadline in monotonic microseconds.
-  uint64_t client_deadline_us;       // Inherited Chunk Client deadline in microseconds.
-  uint64_t receipt_deadline_us = 0;  // Absolute limit for receiving already transmitted Append receipts.
-  bool in_callback;                  // Execution is inside an application callback.
+  void* waiter;                       // Wait mechanism for this coroutine.
+  uint64_t blob_deadline_us;          // Inherited Blob deadline in monotonic microseconds.
+  uint64_t client_deadline_us;        // Inherited Chunk Client deadline in microseconds.
+  uint64_t receipt_deadline_us = 0;   // Absolute limit for receiving already transmitted Append receipts.
+  bool in_callback = false;           // Execution is inside an application callback.
+  kytestore_io_pool* pool = nullptr;  // Scheduler that owns the current job, if any.
+  bool inline_control = false;        // A one-thread SDK runs bounded native calls inline.
 };
 struct kytestore_io_stats {
-  uint32_t threads;  // Number of SDK network threads.
+  uint32_t threads;  // Number of Photon event loops.
   uint32_t active;   // Current in-flight physical requests.
   uint32_t peak;     // Highest observed concurrency.
 };
@@ -31,7 +33,13 @@ struct kytestore_io_lane_stats {
   uint64_t idle_closed;     // Idle handlers whose sockets and stacks have been released.
 };
 using kytestore_io_job = void (*)(void*, bool);
-// Process-wide Blob coordinators and their physical-unit jobs can submit work to each other.
+// Request jobs coordinate a handle. Unit jobs execute independent pieces of one plan.
+struct kytestore_blob_worker_stats {
+  uint32_t control;   // Dedicated blocking workers currently running.
+  uint64_t requests;  // Accepted handle jobs.
+  uint64_t units;     // Accepted child jobs.
+  uint64_t local;     // Child jobs dispatched on the submitting loop.
+};
 enum class kytestore_io_group { kRequests, kUnits };
 inline constexpr uint32_t kKyteBlobUnitWorkers = 16;
 inline constexpr size_t kKyteBlobJobStackBytes = 256U << 10;
@@ -41,6 +49,12 @@ KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_pool_create(uint32_t thread
 // Elastic pools release disk streams after idle_us without consuming a managed-memory reservation.
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_pool_create_elastic(uint32_t threads, uint32_t depth,
                                                                          uint64_t idle_us, kytestore_io_pool** out);
+KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_pool_create_blob(uint32_t threads, uint32_t depth,
+                                                                      uint64_t idle_us, bool control, bool local_aio,
+                                                                      kytestore_io_pool** out);
+KYTESTORE_CLIENT_API kytestore_blob_worker_stats kytestore_io_pool_workers(const kytestore_io_pool*);
+KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_post_blob(kytestore_io_pool*, kytestore_io_group, size_t,
+                                                               kytestore_io_job, void*);
 KYTESTORE_CLIENT_API void kytestore_io_pool_destroy(kytestore_io_pool*);
 KYTESTORE_CLIENT_API kytestore_io_stats kytestore_io_pool_stats(const kytestore_io_pool*);
 KYTESTORE_CLIENT_API kytestore_io_lane_stats kytestore_io_pool_lane_stats(const kytestore_io_pool*);

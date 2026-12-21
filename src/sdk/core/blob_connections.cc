@@ -91,6 +91,7 @@ Status BlobConnections::Get(const ChunkServerTarget& target, const ChunkServerEn
       }
       entry = std::make_shared<Entry>(target.node_id, kyte::protocol::ReadSources::Rank(affinity_, target.disk_id),
                                       std::move(charge), WorkersPerDisk());
+      entry->first_worker = AllocateWorkers();
     }
     index = entry->Select(blob.low, read, lanes_, depth_);
     binding = entry->workers[index];
@@ -185,21 +186,6 @@ unsigned BlobConnections::Prefer(const ReadSlice& slice, uint64_t candidates) {
   return winner;
 }
 
-Status BlobConnections::EnsurePool() {
-  std::lock_guard lock(pool_mutex_);
-  if (pool_) return {};
-  auto charge = pool_charge_.Sibling();
-  const auto bytes = BlobIoPlan::ThreadBytes(SystemUtil::NativeThreadStackBytes());
-  if (bytes > UINT64_MAX / threads_ || !charge.TryGrow(threads_ * bytes))
-    return {KYTESTORE_OUT_OF_MEMORY, "network thread budget exhausted"};
-  kytestore_io_pool* pool = nullptr;
-  const auto code = kytestore_io_pool_create_elastic(threads_, depth_, idle_us_, &pool);
-  if (code) return {code, "network thread startup failed"};
-  pool_.reset(pool);
-  pool_charge_ = std::move(charge);
-  return {};
-}
-
 Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndpoint address, BlobId blob,
                                 const Entry& entry, uint32_t index, std::shared_ptr<ChunkSdk>& out, bool* dialed,
                                 kytestore_rdma_qp_info_t* applied) {
@@ -217,8 +203,7 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
   opts.max_connections = BlobIoPlan::Lanes(lanes_, WorkersPerDisk(), index);
   opts.max_inflight_requests = Entry::RequestLimit(lanes_);
   opts.timeout_us = std::min(directory_.TimeoutUs(), ChunkSdkOptions::kMaxTimeoutUs);
-  auto started = EnsurePool();
-  if (!started.ok()) return started;
+  if (auto code = scheduler_.Ensure()) return {code, "SDK worker startup failed"};
   auto client = std::make_shared<BlobDiskConnection>();
   client->charge = memory::InstanceBudget::Lease(memory_);
   client->resolver = {directory_.CoordinatorSeeds(), blob.high};
@@ -240,9 +225,9 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
   // The first partition owns any remainder. Only it yields one lane when
   // the disk could exhaust the entire SDK and a second disk is warm.
   const bool yield = !index && lanes_ == depth_ && depth_ > 1;
-  const kytestore_io_placement placement{static_cast<uint32_t>((entry.rank % threads_ + index) % threads_),
+  const kytestore_io_placement placement{static_cast<uint32_t>((entry.first_worker + index) % threads_),
                                          opts.max_connections - unsigned(yield), client->warm.get()};
-  auto status = client->OpenBound(opts, pool_.get(), applied, workers_per_disk_ > 1 ? &placement : nullptr);
+  auto status = client->OpenBound(opts, scheduler_.Pool(), applied, workers_per_disk_ > 1 ? &placement : nullptr);
   if (!status.ok()) return status;
   out = std::move(client);
   return {};
@@ -260,6 +245,7 @@ Status BlobConnections::ProbeDisk(const kyte::coordinator::LiveDisk& disk, kytes
   {
     std::lock_guard lock(mutex_);
     if (auto it = clients_.find(disk.disk_id); it != clients_.end()) previous = it->second;
+    replacement->first_worker = previous ? previous->first_worker : AllocateWorkers();
   }
   // The initial bind borrows this deadline. Subsequent I/O on the retained client uses its normal timeout.
   BlobDeadline attempt(BlobDeadline::Current().Capped(timeout_us_));

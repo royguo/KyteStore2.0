@@ -99,17 +99,20 @@ class ChunkCache {
   };
 
  public:
-  ChunkCache(kytestore_blob_cache_options_t options, memory::InstanceBudget& memory)
+  ChunkCache(kytestore_io_pool* pool, kytestore_blob_cache_options_t options, memory::InstanceBudget& memory)
       : base_(memory),
         capacity_(options.capacity_bytes),
         block_(options.block_bytes ? options.block_bytes : KYTESTORE_BLOB_DEFAULT_CACHE_BLOCK_BYTES),
         session_({options.directory.data, options.directory.size}) {
-    base_.Grow(SystemUtil::NativeThreadStackBytes() + sizeof(*this) + 65536);
-    worker_ = kytestore_io_pool::ForLocalCache();
+    base_.Grow((pool ? 0 : SystemUtil::NativeThreadStackBytes()) + sizeof(*this) + 65536);
+    if (!pool) owned_ = kytestore_io_pool::ForLocalCache();
+    worker_ = pool ? pool : owned_.get();
   }
   ~ChunkCache() {
-    worker_->Stop();
-    worker_->Join();
+    // Fills may outlive the remote read. Drain them before releasing their index
+    // or memory budget without stopping the SDK's shared event loops.
+    std::unique_lock lock(mutex_);
+    drained_.wait(lock, [&] { return !active_.load(); });
   }
   CacheRun Probe(const CacheSource& s, uint64_t at, size_t bytes) {
     const auto local = at % block_;
@@ -184,7 +187,7 @@ class ChunkCache {
       auto arg = std::make_unique<std::shared_ptr<Job>>(job);
       // Transfer the reference before posting: another CPU can execute immediately.
       auto* raw = arg.release();
-      if (kytestore_io_post(worker_.get(), kStack, Execute, raw) != KYTESTORE_OK) {
+      if (kytestore_io_post_on(worker_, 0, kStack, Execute, raw) != KYTESTORE_OK) {
         delete raw;
         --active_;
         return false;
@@ -210,11 +213,16 @@ class ChunkCache {
       if (runnable) ok = job.owner.Run(job);
     } catch (...) {
     }
-    --job.owner.active_;
-    std::lock_guard lock(job.mutex);
-    job.success = ok;
-    job.done = true;
-    job.ready.notify_all();
+    auto& owner = job.owner;
+    {
+      std::lock_guard lock(job.mutex);
+      job.success = ok;
+      job.done = true;
+      job.ready.notify_all();
+    }
+    owned.reset();
+    std::lock_guard lock(owner.mutex_);
+    if (!--owner.active_) owner.drained_.notify_all();
   }
   bool Remove(Files::iterator it, std::unique_lock<std::mutex>& lock) {
     if (it->Pinned()) return false;
@@ -358,7 +366,9 @@ class ChunkCache {
   CacheStats stats_{};
   std::atomic<uint64_t> served_bytes_{};
   std::atomic<unsigned> active_{};
-  std::unique_ptr<kytestore_io_pool> worker_;
+  CooperativeCondition drained_;              // Wakes teardown after the last admitted cache job.
+  std::unique_ptr<kytestore_io_pool> owned_;  // Only standalone cache clients own a pool.
+  kytestore_io_pool* worker_;                 // Worker zero is the sole index mutator.
 };
 }  // namespace kytestore::client
 
@@ -369,11 +379,16 @@ struct kytestore_chunk_cache : kytestore::client::ChunkCache {
 kytestore_status_t kytestore_chunk_cache_create(kytestore_blob_cache_options_t options,
                                                 kytestore::memory::InstanceBudget& memory,
                                                 kytestore_chunk_cache** out) {
+  return kytestore_chunk_cache_create_on(nullptr, options, memory, out);
+}
+kytestore_status_t kytestore_chunk_cache_create_on(kytestore_io_pool* pool, kytestore_blob_cache_options_t options,
+                                                   kytestore::memory::InstanceBudget& memory,
+                                                   kytestore_chunk_cache** out) {
   if (!out || *out || !options.directory.data || !options.directory.size || options.capacity_bytes < 8192 ||
       options.block_bytes % 4096)
     return KYTESTORE_INVALID_ARGUMENT;
   try {
-    *out = new kytestore_chunk_cache(options, memory);
+    *out = new kytestore_chunk_cache(pool, options, memory);
     return KYTESTORE_OK;
   } catch (const std::bad_alloc&) {
     return KYTESTORE_OUT_OF_MEMORY;

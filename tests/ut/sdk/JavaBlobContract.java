@@ -84,8 +84,10 @@ public class JavaBlobContract {
             .withTransportProtocol(BlobClient.TransportProtocol.kTCP);
         check(budget.cpuBudget() == 3 && budget.maxMemoryBytes() == 256L << 20);
         try (var client = BlobClient.connect("127.0.0.1:1", budget)) {
-            check(client.configJson().contains("\"name\":\"io-threads\",\"value\":\"3\""));
-            check(client.configJson().contains("\"name\":\"connections-per-disk\",\"value\":\"18\""));
+            check(client.configJson().contains("\"name\":\"io-threads\",\"value\":\"2\""));
+            check(client.configJson().contains("\"name\":\"control-threads\",\"value\":\"1\""));
+            check(client.configJson().contains("\"name\":\"worker-limit\",\"value\":\"3\""));
+            check(client.configJson().contains("\"name\":\"connections-per-disk\",\"value\":\"12\""));
             check(client.configJson().contains("\"name\":\"connection-idle-timeout-ms\",\"value\":\"37\""));
         }
         try (var client = BlobClient.connect("127.0.0.1:1", budget.withConnectionPool(32, 0))) {

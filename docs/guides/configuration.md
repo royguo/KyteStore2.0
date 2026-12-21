@@ -120,9 +120,9 @@ All CS processes must open the same local `cpu-lock-file` (default `/dev/shm/kyt
 
 Run [`cs_bench local`](../../tools/bench_tool/README.md#single-disk-chunkserver) in an empty scratch directory on the target filesystem. The local workload uses the server resource planner. Pass the production partition count to match an existing disk. Use `cs_bench local --directory "$KYTE_TEST_DATA" --cpus 4 --memory-limit-mib 4096 --partition-count 7 --dump-config=json` to inspect workload settings without mounting storage. This isolated workload ignores server environment variables. Use `cs_bench pread` against a running test CS to include its RPC queues and admission policy.
 
-## Size Blob SDK network workers
+## Size Blob SDK workers
 
-Set two fields per SDK instance to let the SDK choose its CS network pool. In a Blob SDK configuration file, use
+Set two fields per SDK instance to let the SDK size one shared pool for requests, parallel tasks and CS connections. In a Blob SDK configuration file, use
 
 ```yaml
 coordinator-endpoints: "127.0.0.1:9700"
@@ -132,15 +132,17 @@ max-memory-bytes: 536870912
 
 The C++ equivalents are `SdkOptions::cpu_budget` and `SdkOptions::max_memory_bytes`. C callers pass the CPU count to `kytestore_blob_client_init_with_resources` and set `max_memory_bytes` in the SDK options. In Java use `BlobClient.Options.DEFAULT.withResources(4, 512L << 20)`.
 
-Check `io-threads` and `io-workers-per-disk` in the configuration snapshot. The first shows the network pool size. The second shows the maximum number of workers that can serve one disk. The SDK divides `connections-per-disk` among them and opens streams on demand. Set `io-threads` explicitly to limit parallelism further. An override above the CPU, memory or RPC budget fails initialization. Omit `cpu-budget` to retain one dispatcher per disk and the previous pool sizing.
+Check `worker-limit`, `control-threads`, `io-threads` and `io-workers-per-disk` in the configuration snapshot. The example reserves one control thread and runs up to three Photon workers. A budget of one runs control calls inline and may delay other work during a slow control RPC. An explicit `io-threads` value must fit the remaining CPU, memory and RPC budgets. Without a CPU budget the defaults are two Photon workers, one control thread and one dispatcher per disk.
 
-With four resolved workers, the example allows up to 24 concurrent RPC lanes per disk. The SDK creates lanes on demand and shares them across handles. Omitting `connections-per-disk` or setting it to zero selects six per worker up to 24 with a CPU budget, or eight without one. A positive setting overrides this calculation. In both cases `max-inflight-rpcs` caps the result.
+With three resolved Photon workers, the example allows up to 18 concurrent RPC lanes per disk. A 24-CPU budget with sufficient memory allows 23 Photon workers and one control thread. With the default lane limit, each disk can use up to eight of those Photon workers for its 24 lanes. Requests, parallel tasks, network operations and writer timers share these workers. The SDK creates lanes on demand and shares them across handles. Omitting `connections-per-disk` or setting it to zero selects six per worker up to 24 with a CPU budget, or eight without one. A positive setting overrides this calculation. In both cases `max-inflight-rpcs` caps the result.
+
+When upgrading, account for every SDK instance in the process. Older releases charged only network workers against `cpu-budget`. Reusing a small network-only value can reduce throughput. Start with a budget for the entire SDK and leave `io-threads` and `connections-per-disk` on automatic. For concurrent small reads, increase the budget at a fixed queue depth. Keep the smallest budget that meets the throughput and tail-latency targets. A larger pool can split queued reads into smaller RPCs. To use fewer workers under a larger CPU allocation, set `io-threads` explicitly.
 
 Set `connection-idle-timeout-ms` to adjust the reuse window. The default is 1,000 ms, including when set to zero. An idle secondary RTC socket can close while another RTC is busy. An idle lane releases its primary connection, remaining sockets and stack. A new request reopens the lane automatically. Check `kytestore_sdk_blob_disk_stream_handlers` and `kytestore_sdk_blob_disk_rtc_extra_sockets` for actual usage. The lane ceiling and socket count can differ on multi-RTC disks.
 
 In C++ set `connections_per_disk` and `connection_idle_timeout_ms` in `SdkOptions`. In C use `kytestore_blob_client_init_with_connection_pool` with `io.connections_per_disk` and the timeout in milliseconds. In Java call `options.withConnectionPool(0, 5000)` for automatic sizing and a five-second window.
 
-These settings bound CS network workers and managed SDK memory. Allow additional capacity for application threads, process-wide executors, stream stacks and sockets. See the [SDK resource model](../design/sdk.md) for sizing and metrics.
+Check `kytestore_sdk_blob_worker_threads` against `kytestore_sdk_blob_worker_limit` at runtime. The budget includes writer maintenance and optional SSD caching. Allow additional capacity for application threads, independently started Peer endpoints, stream stacks and sockets. See the [SDK resource model](../design/sdk.md) for sizing and metrics.
 
 ## Inspect an embedded client
 

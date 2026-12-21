@@ -77,7 +77,7 @@ typedef struct {
   uint32_t read_source_timeout_ms;   // Maximum time for one physical read attempt, including connection setup.
   uint32_t read_source_cooldown_ms;  // Read-source and disk retry interval in ms across handles. Zero uses the default.
   uint64_t max_memory_bytes;         // Managed bytes excluding data stacks and sockets. Zero uses the default.
-  uint32_t io_threads;               // Per-instance CS network threads. Zero selects the default.
+  uint32_t io_threads;               // Photon threads after the control reservation. Zero selects automatic sizing.
   uint32_t max_inflight_rpcs;        // Physical CS RPCs across every disk. Zero selects the default.
 } kytestore_blob_sdk_options_t;
 
@@ -197,8 +197,8 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_rdma_
     kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
     kytestore_transport_protocol_t transport_protocol, kytestore_rdma_params_t params,
     kytestore_blob_client_t** client);
-// Size the CS network pool within a per-SDK CPU budget and options.max_memory_bytes.
-// A zero CPU budget keeps the legacy default. A nonzero io_threads overrides automatic sizing within the budget.
+// Limit SDK-owned threads. Above one, reserve one thread for blocking control calls. At one, run controls inline.
+// Zero defaults to two Photon workers plus one control worker. io_threads overrides the Photon count within budget.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_resources(
     kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
     kytestore_transport_protocol_t transport_protocol, kytestore_rdma_params_t params, uint32_t cpu_budget,

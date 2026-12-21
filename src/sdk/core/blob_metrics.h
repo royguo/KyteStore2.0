@@ -47,6 +47,15 @@ class BlobMetrics {
   std::string OpenMetrics(const memory::InstanceBudget& memory, NetworkStats network) const {
     kyte::protocol::OpenMetricsCounters out;
     out.Gauge("kytestore_sdk_blob_io_threads", network.threads);
+    out.Gauge("kytestore_sdk_blob_control_threads", network.control);
+    out.Gauge("kytestore_sdk_blob_worker_threads", network.threads + network.control);
+    out.Gauge("kytestore_sdk_blob_worker_limit", network.worker_limit);
+    out.Family("kytestore_sdk_blob_request_jobs");
+    out.Sample(network.requests);
+    out.Family("kytestore_sdk_blob_unit_jobs");
+    out.Sample(network.units);
+    out.Family("kytestore_sdk_blob_local_unit_jobs");
+    out.Sample(network.local);
     out.Gauge("kytestore_sdk_blob_inflight_rpcs", network.active);
     out.Gauge("kytestore_sdk_blob_inflight_rpcs_peak", network.peak);
     out.Gauge("kytestore_sdk_blob_inflight_rpcs_limit", network.limit);

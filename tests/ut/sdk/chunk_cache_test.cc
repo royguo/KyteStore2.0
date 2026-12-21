@@ -348,6 +348,7 @@ static void RefreshCachedView(const fs::path& root) {
   blob_peer::BlobPeers peers(blob_peer::Fault::MultiReadNewMap, data);
   const auto seeds = peers.CoordinatorAddress();
   SdkOptions options{seeds};
+  options.cpu_budget = 1;  // Fills and data RPCs must progress on the same event loop.
   options.chunk_cache_dir = root.native();
   options.chunk_cache_capacity_bytes = 1U << 20;
   options.read_timeout_ms = 3000;
@@ -355,6 +356,8 @@ static void RefreshCachedView(const fs::path& root) {
   BlobHandle handle;
   assert(sdk.Initialize(options).ok() && sdk.OpenBlob(blob_peer::BlobPeers::kId, BlobOpenMode::ReadOnly, handle).ok());
 
+  std::string startup;
+  assert(sdk.GetMetricsText(startup).ok() && startup.find("kytestore_sdk_blob_worker_threads 1\n") != startup.npos);
   // Cache the first page in the old view. The disk reports a conflict on the adjacent page
   // and the next MS lookup changes both the map revision and the underlying Chunk UID.
   std::string prefix(page, '?');
