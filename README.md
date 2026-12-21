@@ -6,9 +6,9 @@
 
 KyteStore is a plugin-first, general-purpose distributed BLOB storage system that can power your database, object store, and more.
 
-[![KyteStore AdminServer topology showing each storage node’s IP address, live disks, placement status and physical space usage](docs/guides/images/adminserver-preview.png)](docs/guides/cluster-admin.md)
+[![Five-node Blob SDK benchmark. 4 KiB random reads reached 731,106 IOPS. 64 KiB random reads reached 36.13 Gbit/s.](assets/blob-sdk-benchmark.svg)](#five-node-blob-sdk)
 
-*The [AdminServer](docs/guides/cluster-admin.md) Topology page shows 12 nodes and 192 disks in this simulated cluster. Select a node to see its disks, then select a disk to inspect its ChunkServer process.*
+*One Blob SDK client and three ChunkServers over TCP with a single replica. [Results and test setup](#five-node-blob-sdk) · [AdminServer topology](docs/guides/cluster-admin.md)*
 
 **NOTE:**
 - KyteStore (2.0) is a rewrite of the existing commercial product KyteStore 1.0 via AI-assisted coding.
@@ -60,6 +60,38 @@ To [unlink names by prefix](docs/guides/blob-namespaces.md#unlink-names-by-prefi
 ## Benchmarks
 
 The local MetaStore comparison runs the same MetaServer operations on PostgreSQL and FoundationDB. The measurements include Blob creation, map reads, writer publication and Seal processing. [Single-host measurements](docs/benchmarks/single/2026-12-06-metastore.md)
+
+### Five-node Blob SDK
+
+On 2026-12-21, one C++ client ran three 20-second trials per workload on five Alibaba Cloud ECS instances in `cn-hangzhou-b`. The table reports the median of each metric. Gbit/s counts application payload. P50 and P99 come from histograms of time from SDK submission to callback.
+
+| Operation | I/O size | IOPS | Gbit/s | P50 (ms) | P99 (ms) |
+|---|---:|---:|---:|---:|---:|
+| Random read | 4 KiB | 731,106 | 23.96 | 0.992 | 1.728 |
+| Sequential read | 4 KiB | 1,095,829 | 35.91 | 0.544 | 1.856 |
+| Append | 4 KiB | 1,065,562 | 34.92 | 0.960 | 2.176 |
+| Random read | 64 KiB | 68,905 | 36.13 | 1.344 | 2.688 |
+| Sequential read | 64 KiB | 68,708 | 36.02 | 0.544 | 1.280 |
+| Append | 64 KiB | 70,562 | 36.99 | 4.864 | 13.824 |
+
+<details>
+<summary>Cluster, workload and SDK settings</summary>
+
+- **Cluster** — KyteStore `d2ba6c2`, TCP, one replica. One `ecs.c9i.2xlarge` ran Coordinator, MetaServer and PostgreSQL. Each of three `ecs.i4.2xlarge` storage nodes ran one ChunkServer with six RTC workers, 24 manually configured partitions and I/O depth 120. Each node used a 512 GiB SPDK AIO image on a 1,788 GiB local NVMe drive.
+- **Client** — One SDK process ran on `ecs.c9i.16xlarge` with a 2 GiB SDK memory budget and the SDK chunk cache disabled. The C++20 benchmark used Clang 16 and libc++. Separate iperf3 runs across the three storage nodes measured 36.12 Gbit/s into the client and 37.70 Gbit/s out.
+- **Workload** — The test started with 24 Blobs containing 1 GiB each. `AppendAsync` grew the dataset to 544.2 GiB. Reads used `PReadAsync` with sequential offsets or uniformly random offsets aligned to the I/O size. Each 4 KiB test used all 24 Blobs. The 64 KiB reads used 12. Queue depth (QD) is per handle. The CPU budget sets the limit on SDK network workers.
+- **Timing and checks** — Blob creation, lookup, open, warm-up, final `SyncBlobMeta` and close ran outside the timed windows. The client checked each append receipt, verified a marker for the Blob and offset every 4 KiB on reads and compared full payloads in separate validation runs.
+
+| Operation | I/O size | Handles × QD | CPU budget | Lane limit per disk | Max in-flight RPCs |
+|---|---:|---:|---:|---:|---:|
+| Random read | 4 KiB | 24 × 32 | 8 | 24 (auto) | 128 |
+| Sequential read | 4 KiB | 24 × 32 | 8 | 24 (auto) | 128 |
+| Append | 4 KiB | 24 × 48 | 8 | 16 | 128 |
+| Random read | 64 KiB | 12 × 8 | 2 | 8 | 128 |
+| Sequential read | 64 KiB | 12 × 4 | 3 | 6 | 128 |
+| Append | 64 KiB | 24 × 16 | 8 | 16 | 128 |
+
+</details>
 
 ### EC_UAW mini-cluster
 
