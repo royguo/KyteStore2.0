@@ -42,8 +42,11 @@ class ConfigTest {
       assert(!Parse({"0", "--rtc-workers=2", "--listen-transports=rdma"}, c).ok());
       assert(!Parse({"0", "--rtc-workers=2", "--listen-transports=tcp,rdma", "--rdma-port=19001"}, c).ok());
       assert(!Parse({"0", "--rtc-workers=3", "--partition-count=2"}, c).ok());
-      assert(!Parse({"0", "--partition-target-gib=255", "--partition-count=3"}, c).ok());
-      assert(Parse({"0", "--rtc-workers=3", "--partition-target-gib=255"}, c).ok());
+      assert(!Parse({"0", "--partition-target-gib=256", "--partition-count=3"}, c).ok());
+      assert(!Parse({"0", "--partition-target-gib=255"}, c).ok());
+      assert(!Parse({"0", "--partition-target-gib=65537"}, c).ok());
+      assert(Parse({"0", "--rtc-workers=3", "--partition-target-gib=256"}, c).ok());
+      assert(!Parse({"0", "--partition-count=257"}, c).ok());
       assert(!Parse({"0", "--rtc-workers=3", "--max-connections=2"}, c).ok());
       assert(!Parse({"0", "--rtc-workers=3", "--cpus=3"}, c).ok());
       assert(Parse({"0", "--rtc-workers=3", "--cpus=4"}, c).ok());
@@ -82,8 +85,31 @@ class ConfigTest {
       assert(c.rpc.admission.max_inflight == 1024);
       assert(DiskLayout::Inspect(c, 0).code == Code::kBusy);
       assert(Parse({"0", "--cpus=13", "--memory-limit-mib=16384"}, c).ok());
+      assert(c.placement.rtc_workers == 6 && c.spdk.memory_mib == 1536 && c.spdk.request_dma_mib == 768);
+      assert(c.spdk.max_inflight_io == 120);
+      c.spdk.format = true;
+      c.spdk.device_bytes = 8ULL << 40;
+      assert(DiskLayout::Inspect(c).ok() && c.partitions == 12 && c.placement.rtc_workers == 6);
+      assert(c.origins.at("partition-count") == ConfigOrigin::Derived);
+      // A larger sizing unit reduces both the number of owners and their derived budgets.
+      assert(Parse({"0", "--cpus=13", "--memory-limit-mib=16384", "--partition-target-gib=512"}, c).ok());
+      c.spdk.format = true;
+      c.spdk.device_bytes = 2ULL << 40;
+      assert(DiskLayout::Inspect(c).ok() && c.partitions == 4 && c.placement.rtc_workers == 4);
+      assert(c.spdk.memory_mib == 1024 && c.spdk.max_inflight_io == 96);
+      // Explicit overrides are independent of each other and of the automatic caps.
+      assert(Parse({"0", "--cpus=13", "--memory-limit-mib=16384", "--partition-count=24"}, c).ok());
+      assert(c.partitions == 24 && c.placement.rtc_workers == 6);
+      assert(
+          Parse({"0", "--cpus=13", "--memory-limit-mib=16384", "--rtc-workers=12"}, c, {{"KYTE_PARTITION_COUNT", "24"}})
+              .ok());
       assert(c.placement.rtc_workers == 12 && c.spdk.memory_mib == 3072 && c.spdk.request_dma_mib == 1536);
       assert(c.spdk.max_inflight_io == 240);
+      c.spdk.format = true;
+      c.spdk.device_bytes = 1ULL << 40;
+      assert(DiskLayout::Inspect(c).ok() && c.partitions == 24 && c.placement.rtc_workers == 12);
+      assert(c.origins.at("partition-count") == ConfigOrigin::Environment);
+      assert(c.origins.at("rtc-workers") == ConfigOrigin::CommandLine);
       assert(Parse({"0", "--cpus=7", "--memory-limit-mib=2048"}, c).ok() && c.placement.rtc_workers == 2);
       assert(Parse({"0", "--cpus=4", "--helper-cpus=4,5", "--memory-limit-mib=4096"}, c).ok());
       assert(c.placement.rtc_workers == 2);

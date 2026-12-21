@@ -13,13 +13,18 @@ namespace kyte::v2::local {
 // No CPU discovery, disk access or state changes. Placement reserves the cores
 // later and must fail if another process has taken a requested physical core.
 struct DiskResources {
+  // These bound automatic sizing only. Explicit counts and persisted layouts use the wire limits.
+  static constexpr unsigned kMaxAutoPartitions = 12;
+  static constexpr unsigned kMaxAutoWorkers = 6;
+  static_assert(kMaxAutoPartitions <= kytestore::wire::RtcRoute::kMaxPartitions);
+  static_assert(kMaxAutoWorkers <= kytestore::wire::RtcRoute::kMaxWorkers);
+
   static unsigned Workers(unsigned cpus, uint64_t memory_mib, unsigned partitions, unsigned helpers = 1) {
     const auto reserved = std::max(1U, helpers);
     const auto budget = cpus > reserved ? cpus - reserved : 1U;
-    const auto count = partitions ? partitions : kytestore::wire::RtcRoute::kMaxPartitions;
+    const auto count = partitions ? partitions : kMaxAutoPartitions;
     // Leave room for buffers, metadata and coroutine stacks on small hosts.
-    return std::min<uint64_t>(
-        {budget, count, kytestore::wire::RtcRoute::kMaxWorkers, std::max<uint64_t>(1, memory_mib / 1024)});
+    return std::min<uint64_t>({budget, count, kMaxAutoWorkers, std::max<uint64_t>(1, memory_mib / 1024)});
   }
   static unsigned DefaultMemoryMiB(unsigned workers) {
     // The benchmark can start with only an RTC count. Round up to whole GiB.

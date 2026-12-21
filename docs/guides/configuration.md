@@ -59,9 +59,12 @@ kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
   --cpus=4 --memory-limit-mib=4096 --dump-config=json
 ```
 
-One CS process owns the disk and advertises one identity and endpoint. With no CPU budget the server starts one run-to-completion (RTC) worker. For a TCP listener on SPDK AIO, set `cpus` and `memory-limit-mib` to size the workers automatically. For a new SPDK AIO disk, formatting chooses a logical partition count by rounding the image size divided by 255 GiB to the nearest integer, bounded to 1–256. For example, a 1,788 GiB image gets seven partitions. Set either `partition-target-gib` or `partition-count` at format time to override this choice. Each partition can draw space from the whole disk.
+One CS process owns the disk and advertises one identity and endpoint. Formatting fixes the hash partitions. At each startup the server assigns those partitions to run-to-completion (RTC) workers.
 
-The automatic plan leaves one CPU for helpers, or the number of explicitly listed helper CPUs. It limits RTCs to one per GiB of managed memory, the formatted partition count and 64 workers. The minimum is one RTC. Explicit overrides must fit the disk and CPU budgets. At startup the server caps the computed count at the available physical cores after excluding helpers and other disks' reservations. It then recalculates derived memory and queue sizes. An explicit worker count is strict. Startup fails if no RTC can be placed, or if another disk claims a required core before reservation completes.
+- **New SPDK AIO disk.** Divide the image size by `partition-target-gib` (default and minimum 256 GiB), round down and clamp the count to 1–12. A 1,788 GiB image gets six partitions, a 2 TiB image gets eight and a 4 TiB image gets twelve. All partitions share the entire disk, including the remainder. A smaller image still gets one partition.
+- **Explicit partition count.** Set `partition-count` to 1–256 at format time to bypass automatic sizing. Use either a positive count or a sizing unit. A zero count selects automatic sizing for a new disk. On restart the stored count takes precedence, including counts above twelve. A conflicting explicit count fails startup.
+- **Automatic RTC count.** Set `cpus` and `memory-limit-mib` on a TCP-only SPDK AIO server. The plan reserves one CPU for helpers or the number explicitly listed in `helper-cpus`. It chooses at most six RTCs, limited by the remaining CPU budget, one RTC per GiB of managed memory and the partition count. Startup also applies physical core availability and other disks' reservations, then recalculates the dependent memory and queue sizes. With no CPU budget the default is one RTC.
+- **Explicit RTC count.** Set `rtc-workers` to 1–64 to override the automatic limit. Each worker needs a partition and sufficient CPU, memory and I/O resources. An explicit count is strict. Startup fails if the server cannot place the requested workers.
 
 For example, on an isolated 8-vCPU host with four physical cores and two hardware threads per core, `cpus=8` with automatic placement and enough partitions selects three RTCs and one helper core. Use `rtc-smt=true` to permit additional RTCs on siblings. Compare CPU time per operation and throughput on your workload before enabling it.
 
@@ -69,11 +72,11 @@ For example, on an isolated 8-vCPU host with four physical cores and two hardwar
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 4 | 4 GiB | 3 | 768 MiB | 384 MiB | 96 |
 | 7 | 8 GiB | 6 | 1,536 MiB | 768 MiB | 120 |
-| 13 | 16 GiB | 12 | 3,072 MiB | 1,536 MiB | 240 |
+| 13 | 16 GiB | 6 | 1,536 MiB | 768 MiB | 120 |
 
 These examples assume enough partitions and physical cores, default batch size and one helper. The queue depth is split evenly across RTCs. The automatic plan rounds down to a multiple of the worker count. Set `rtc-workers`, `io-depth`, `spdk-memory-mib` or `request-dma-mib` to override individual values. The server validates the DMA available to **each** RTC against an unaligned 8 MiB call. Linux AIO uses completion events by default. Use `--spdk-aio-interrupts=false` to compare polling.
 
-On the seven-partition disk above, this command selects three RTCs **after formatting**.
+On the six-partition disk above, this command selects three RTCs **after formatting**.
 
 ```sh
 kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
@@ -81,7 +84,7 @@ kytestore_chunkserver 19000 --disk-data-dir=/data --disk-meta-dir=/meta \
 ```
 
 - Reserve a separate helper core. A positive `cpus` must cover the RTCs and helpers. A zero CPU budget keeps static I/O defaults. [Automatic placement](#place-chunkserver-threads) applies in both cases.
-- Restart with 1 to 64 RTCs, at most the number of formatted partitions. An existing single-store disk continues with one RTC. Changing the hash domain requires migrating data to a newly formatted disk. Never reformat a disk to change the worker count.
+- An existing single-store disk continues with one RTC. Changing the hash domain requires migrating data to a newly formatted disk. Never reformat a disk to change the worker count.
 - Use TCP with an updated SDK on multi-RTC disks. A single RTC can use the existing RDMA or dual listener. Multi-RTC clients open additional TCP connections on demand under the same disk endpoint.
 - Keep the entire data and metadata directories together. Sparse image lengths overlap in the disk budget. Use allocated bytes and the disk space metrics instead of summing file lengths. Reserve filesystem headroom for metadata and other processes.
 - Check the effective `partition-count` and `rtc-cpus` in the startup report. Inspect `kytestore_chunkserver_rtc_data_requests_total`, `kytestore_chunkserver_rtc_data_bytes_total` and `kytestore_chunkserver_rtc_connections` by `worker` in the CS metrics. A single Chunk always uses the same RTC until restart.

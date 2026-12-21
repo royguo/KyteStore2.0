@@ -193,11 +193,12 @@ std::span<const ChunkServerConfigLoader::Option> ChunkServerConfigLoader::Option
        ""},
       {Key::Cpu, "cpu", "placement", "Exclusive logical CPU of the disk owner or auto", "string", ""},
       {Key::Partitions, "partition-count", "storage",
-       "Logical partition count, zero adopts the persistent layout or derives it at format", "integer", "partitions"},
+       "Logical partition count, zero adopts the disk layout or derives up to 12 at format", "integer", "partitions"},
       {Key::PartitionGiB, "partition-target-gib", "storage",
-       "Format-only target bytes per logical hash partition, not a space limit", "integer", "GiB"},
-      {Key::RtcWorkers, "rtc-workers", "placement", "TCP RTC workers per disk, derived from CPU, memory and partitions",
-       "integer", "workers"},
+       "Format-time sizing unit for hash partitions, at least 256 GiB, with shared disk space", "integer", "GiB"},
+      {Key::RtcWorkers, "rtc-workers", "placement",
+       "TCP RTC workers per disk, automatic sizing uses up to 6 based on CPU, memory and partitions", "integer",
+       "workers"},
       {Key::RtcSmt, "rtc-smt", "placement", "Permit RTCs to use free SMT siblings after whole cores are exhausted",
        "bool", "", true},
       {Key::CpuLockFile, "cpu-lock-file", "placement", "Absolute path of the shared host CPU reservation file",
@@ -486,7 +487,8 @@ Result ChunkServerConfigLoader::Assign(ChunkServerConfig& c, Key key, std::strin
       c.partitions = n;
       break;
     case Key::PartitionGiB:
-      if (!n || n > 65536) return {Code::kInvalidArgument, "partition-target-gib out of range"};
+      if (n < ChunkServerConfig::kMinPartitionGiB || n > 65536)
+        return {Code::kInvalidArgument, "partition-target-gib must be between 256 and 65536"};
       c.partition_gib = n;
       break;
     case Key::RtcWorkers:
