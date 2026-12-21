@@ -67,7 +67,7 @@ class DiskContract : public BlobPeers {
     Sdk sdk;
     SdkOptions opts{addr, 5000, 3000, 100};
     opts.read_timeout_ms = 3000;  // The gate deliberately holds a healthy source while checking the shared depth.
-    opts.cpu_budget = workers;
+    opts.cpu_budget = workers == 1 ? 1 : workers + 1;
     opts.max_inflight_rpcs = depth;
     Check(sdk.Initialize(opts), "initialize a bounded network owner");
     const std::string_view expected(data_.data(), 4096);

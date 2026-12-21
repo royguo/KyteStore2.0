@@ -64,7 +64,7 @@ void BlobIo::DispatchSeals(std::vector<kyte::meta::GroupSealNotice> notices, Blo
             // Reuse a bounded number of fibers even if a large Blob spans thousands of target disks.
             std::atomic<size_t> next{0};
             const auto disks = starts.size() - 1;
-            BlobExecutor::Parallel(runtime, std::min(disks, BlobExecutor::kUnitWorkers), [&](size_t) -> Status {
+            BlobExecutor::Parallel(runtime, std::min(disks, BlobExecutor::kMaxParallelUnits), [&](size_t) -> Status {
               std::array<protocol::DiskSeal, protocol::kDiskSealBatch> batch;
               for (size_t n;
                    (n = next.fetch_add(1, std::memory_order_relaxed)) < disks && !BlobDeadline::Current().Expired();) {

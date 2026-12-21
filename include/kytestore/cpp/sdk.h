@@ -38,7 +38,7 @@ struct SdkOptions {
       KYTESTORE_BLOB_DEFAULT_READ_SOURCE_COOLDOWN_MS;  // Read-source and shared disk retry interval in milliseconds.
   uint64_t max_memory_bytes =
       KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES;  // Managed memory budget shared by this SDK's handles in bytes.
-  uint32_t io_threads = 0;  // Optional network worker override. Zero uses the budget or the legacy default.
+  uint32_t io_threads = 0;                  // Optional Photon worker count within the remaining CPU budget.
   uint32_t max_inflight_rpcs =
       KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS;  // Maximum concurrent physical CS requests across the SDK.
   uint32_t read_timeout_ms = KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS;   // End-to-end read deadline in milliseconds.
@@ -53,7 +53,7 @@ struct SdkOptions {
   ChunkCachePolicy chunk_cache_policy = ChunkCachePolicy::Lru;     // Eviction order shared by the SDK handles.
   TransportProtocol transport_protocol = TransportProtocol::kTCP;  // First protocol to try for a CS data connection.
   RdmaParams rdma_params{};  // Per-instance requests. Each zero field selects automatic sizing.
-  uint32_t cpu_budget = 0;   // Maximum CS network workers. Zero retains two by default.
+  uint32_t cpu_budget = 0;   // Total SDK workers. Above one, reserve one for control. Zero defaults to 2 + 1.
   // Idle time for data lanes and additional RTC sockets in milliseconds. Zero selects the default.
   uint32_t connection_idle_timeout_ms = KYTESTORE_BLOB_DEFAULT_CONNECTION_IDLE_TIMEOUT_MS;
 };

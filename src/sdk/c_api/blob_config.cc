@@ -65,10 +65,10 @@ static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, k
   number("read-source-cooldown-ms", options.read_source_cooldown_ms, KYTESTORE_BLOB_DEFAULT_READ_SOURCE_COOLDOWN_MS,
          "network", "Delay before retrying an unhealthy source.", "ms");
   number("max-memory-bytes", options.max_memory_bytes, KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES, "resources",
-         "Managed memory excluding stacks and sockets.", "bytes");
-  bind("cpu-budget", cpu_budget, 0, "resources", "CPU budget for CS network workers. Zero preserves legacy sizing.",
-       "cores");
-  bind("io-threads", options.io_threads, 0, "resources", "Optional CS worker count within the CPU and memory budget.")
+         "Managed memory including SDK worker and active job stacks. Lane stacks and sockets are separate.", "bytes");
+  bind("cpu-budget", cpu_budget, 0, "resources",
+       "Total Blob SDK worker limit. Reserve one for control above one. Zero selects defaults.", "cores");
+  bind("io-threads", options.io_threads, 0, "resources", "Photon workers within the remaining CPU and memory budget.")
       .Range(0, KYTESTORE_BLOB_MAX_IO_THREADS)
       .DependsOn({"cpu-budget", "max-memory-bytes", "max-inflight-rpcs"});
   number("max-inflight-rpcs", options.max_inflight_rpcs, KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS, "resources",
@@ -101,6 +101,16 @@ static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, k
   r.At("io-threads").Effective([&] { return std::to_string(plan.threads); }, plan.reason);
   const auto disk = plan.PerDisk(cpu_budget != 0, options.max_inflight_rpcs, io.connections_per_disk, idle_ms);
   r.At("connections-per-disk").Effective([&] { return std::to_string(disk.lanes); }, disk.reason);
+  r.Observe("control-threads", unsigned(plan.control), unsigned(plan.control), "runtime",
+            "Blocking control workers reserved by this SDK.")
+      .Source("derived")
+      .Default("auto")
+      .DependsOn({"cpu-budget"});
+  r.Observe("worker-limit", plan.threads + unsigned(plan.control), plan.threads + unsigned(plan.control), "runtime",
+            "Upper bound on SDK-owned worker threads.")
+      .Source("derived")
+      .Default("auto")
+      .DependsOn({"io-threads", "control-threads"});
   // Preserve the original typed input for the registry's requested value.
   auto effective = options;
   effective.io_threads = plan.threads;

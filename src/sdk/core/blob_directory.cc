@@ -112,7 +112,7 @@ Result BlobDirectory::NextOperationId(uint64_t scope, const control::Deadline& d
 }
 Result BlobDirectory::Catalog(CatalogWire::Op op, BlobCreateOptions blob, BlobId& id) {
 #ifdef KYTE_BLOB_DATA_CLIENT
-  if (kytestore_io_current()) return BlobControlExecutor::Call([&] { return Catalog(op, blob, id); });
+  if (BlobControlExecutor::Offload()) return BlobControlExecutor::Call([&] { return Catalog(op, blob, id); });
 #endif
   auto budget = metas_.Budget(BlobDeadline::Current().Capped(timeout_us_).Remaining());
   CatalogWire::Request req;
@@ -217,7 +217,7 @@ Status BlobDirectory::Exchange(Wire::Op op, BlobId blob, kyte::meta::OperationId
                                std::string& output, Lease& encoded, kyte::meta::BlobReadMap* map, Lease* retained,
                                bool* unchanged) {
 #ifdef KYTE_BLOB_DATA_CLIENT
-  if (kytestore_io_current())
+  if (BlobControlExecutor::Offload())
     return BlobControlExecutor::Call(
         [&] { return Exchange(op, blob, id, input, output, encoded, map, retained, unchanged); });
 #endif

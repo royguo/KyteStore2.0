@@ -9,6 +9,7 @@
 #include "kytestore/c/blob.h"
 #include "kytestore/c/client.h"
 
+struct kytestore_io_pool;
 struct kytestore_chunk_cache;
 namespace kytestore::client {
 struct CacheSource {
@@ -35,6 +36,11 @@ struct CacheStats {
 
 // Private SDK-to-Client boundary. The scheduler, aligned buffers and Photon stay inside the Client DSO.
 extern "C" {
+// The first worker of the supplied Blob pool owns cache state and must support libaio.
+KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_cache_create_on(kytestore_io_pool*,
+                                                                        kytestore_blob_cache_options_t,
+                                                                        kytestore::memory::InstanceBudget&,
+                                                                        kytestore_chunk_cache**);
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_cache_create(kytestore_blob_cache_options_t,
                                                                      kytestore::memory::InstanceBudget&,
                                                                      kytestore_chunk_cache**);

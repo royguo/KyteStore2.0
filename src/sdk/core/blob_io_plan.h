@@ -7,7 +7,7 @@
 #include "kytestore/c/io_limits.h"
 
 namespace kytestore::blob {
-// Size the network pool once per SDK. Leave at least half of a caller's budget
+// Size the Photon pool once per SDK. Leave at least half of a caller's budget
 // for maps, request stacks, additional disks and the application's IO windows.
 struct BlobIoPlan {
   static constexpr uint32_t kMaxAutomaticLanes = 24;
@@ -15,8 +15,9 @@ struct BlobIoPlan {
   static constexpr uint64_t ThreadBytes(uint64_t stack) {
     return stack > UINT64_MAX - 4096 ? UINT64_MAX : stack + 4096;
   }
-  uint32_t threads;    // Maximum network event loops. Zero rejects an infeasible explicit budget.
-  const char* reason;  // Limiting input for startup diagnostics.
+  uint32_t threads;     // Maximum shared Photon event loops. Zero rejects an infeasible explicit budget.
+  const char* reason;   // Limiting input for startup diagnostics.
+  bool control = true;  // Reserve a native thread unless the caller allows only one thread.
 
   static constexpr BlobIoPlan Resolve(uint32_t cpus, uint64_t memory, uint64_t stack, uint32_t depth,
                                       uint32_t requested) {
@@ -29,11 +30,19 @@ struct BlobIoPlan {
     constexpr uint64_t extra =
         kDispatcherBytes + KYTESTORE_DATA_CONNECTION_STACK_BYTES + KYTESTORE_DATA_SOCKET_ALLOWANCE_BYTES;
     const auto bytes = ThreadBytes(stack);
-    const auto fit = bytes > UINT64_MAX - extra ? 0 : (memory / 2) / (bytes + extra);
-    const auto limit = std::min({cpus, depth, uint32_t{KYTESTORE_BLOB_MAX_IO_THREADS}});
-    if (requested) return {requested <= std::min<uint64_t>(fit, limit) ? requested : 0, "explicit"};
-    if (fit < limit) return {static_cast<uint32_t>(fit), "max-memory-bytes"};
-    return {limit, limit == cpus ? "cpu-budget" : limit == depth ? "max-inflight-rpcs" : "SDK worker limit"};
+    const bool control = cpus > 1;
+    const uint64_t available = memory / 2;
+    const auto reserve = control ? bytes : 0;
+    const auto fit = reserve >= available || bytes > UINT64_MAX - extra ? 0 : (available - reserve) / (bytes + extra);
+    const auto workers = cpus - unsigned(control);
+    const auto limit = std::min({workers, depth, uint32_t{KYTESTORE_BLOB_MAX_IO_THREADS}});
+    if (requested) return {requested <= std::min<uint64_t>(fit, limit) ? requested : 0, "explicit", control};
+    if (fit < limit) return {static_cast<uint32_t>(fit), "max-memory-bytes", control};
+    return {limit,
+            limit == workers ? "cpu-budget"
+            : limit == depth ? "max-inflight-rpcs"
+                             : "SDK worker limit",
+            control};
   }
 
   struct Disk {
@@ -41,6 +50,7 @@ struct BlobIoPlan {
     uint64_t idle_us;       // Positive reuse interval for idle lanes and additional RTC sockets.
     bool distribute_reads;  // CPU-budgeted clients can spread reads across network workers.
     const char* reason;     // Input limiting the effective lane count for startup diagnostics.
+    bool control;           // One blocking control thread shares the SDK's CPU and stack budget.
   };
   // Use the resolved worker count, including any memory or explicit thread limit. The two
   // automatic bounds keep naturally queued reads available for same-RTC aggregation.
@@ -58,7 +68,8 @@ struct BlobIoPlan {
         limit = "automatic per-disk limit";
       }
     }
-    return {std::min(count, depth), uint64_t(idle_ms) * 1000, budgeted, count > depth ? "max-inflight-rpcs" : limit};
+    return {std::min(count, depth), uint64_t(idle_ms) * 1000, budgeted, count > depth ? "max-inflight-rpcs" : limit,
+            control};
   }
 
   // Lanes belong to one disk across all of its dispatchers. Allocate every
@@ -66,7 +77,10 @@ struct BlobIoPlan {
   static constexpr uint32_t Workers(uint32_t threads, uint32_t depth, uint32_t lanes) {
     // If the disk can occupy the entire SDK, one dispatcher needs at least
     // two lanes. It can then yield one to a peer without parking its queue.
-    return std::min({threads, lanes, std::max(1U, depth - 1)});
+    // Target three lanes per dispatcher on busy disks so reads for the same
+    // RTC can share a frame. Small fan-outs can still use up to three loops.
+    const auto dispatchers = std::max(3U, lanes / 3 + unsigned(lanes % 3 != 0));
+    return std::min({threads, dispatchers, lanes, std::max(1U, depth - 1)});
   }
   static constexpr uint32_t Lanes(uint32_t total, uint32_t workers, uint32_t index) {
     return total / workers + (index < total % workers);

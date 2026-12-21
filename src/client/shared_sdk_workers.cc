@@ -1,7 +1,9 @@
-#include <array>
+#include <pthread.h>
+
 #include <deque>
 #include <memory>
 #include <thread>
+#include <vector>
 
 #include "cooperative_condition.h"
 #include "sdk_io_slots.h"
@@ -15,7 +17,7 @@ class NativeControlWorkers {
     CooperativeCondition finished;  // Notifies the submitting coroutine.
     bool done = false;              // The control operation completed.
   };
-  NativeControlWorkers() {
+  explicit NativeControlWorkers(unsigned count = 4) : threads_(count) {
     try {
       for (auto& thread : threads_) thread = std::thread(&NativeControlWorkers::Work, this);
     } catch (...) {
@@ -44,6 +46,7 @@ class NativeControlWorkers {
       if (thread.joinable()) thread.join();
   }
   void Work() {
+    pthread_setname_np(pthread_self(), "kyte-control");
     std::unique_lock lock(mutex_);
     for (;;) {
       ready_.wait(lock, [&] { return !queue_.empty() || stopping_; });
@@ -59,11 +62,14 @@ class NativeControlWorkers {
   }
   std::mutex mutex_;
   std::condition_variable ready_;
-  std::array<std::thread, 4> threads_;
+  std::vector<std::thread> threads_;
   std::deque<Task*> queue_;
   bool stopping_ = false;
 };
 
+std::shared_ptr<NativeControlWorkers> StartBlobControl() { return std::make_shared<NativeControlWorkers>(1); }
+
+// The old Client ABI remains available to prebuilt SDKs. The current Blob runtime never posts here.
 // Last replies can report a slow disk from a unit job, and Close jobs can fan out from a request to units.
 // Keep both sets of workers and their native control transport alive until all accepted jobs have returned.
 class SharedSdkWorkers {
@@ -119,6 +125,11 @@ kytestore_status_t kytestore_io_call_native(void (*run)(void*), void* arg) {
   if (!run) return KYTESTORE_INVALID_ARGUMENT;
   try {
     NativeControlWorkers::Task task{run, arg};
+    if (auto* ctx = kytestore_io_current(); ctx && ctx->pool && ctx->pool->blob) {
+      if (ctx->pool->control) return ctx->pool->control->Call(task);
+      run(arg);
+      return KYTESTORE_OK;
+    }
     return kytestore::client::SharedSdkWorkers::Instance().Call(task);
   } catch (const std::bad_alloc&) {
     return KYTESTORE_OUT_OF_MEMORY;

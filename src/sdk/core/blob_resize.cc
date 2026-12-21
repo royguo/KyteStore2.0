@@ -86,30 +86,30 @@ void BlobRuntime::DeliverReleased(BlobId id, RangeRelease release, BlobDirectory
   // the same durable MS cleanup in place. Never manufacture a physical delete from a cached Blob offset.
   try {
     auto runtime = shared_from_this();
-    BlobExecutor::Requests().Post(
-        runtime, [runtime, id, release = std::move(release), charge = std::move(charge)](bool started) mutable {
-          if (!started) return;
-          try {
-            BlobDeadline deadline(BlobDeadline::Deadline(runtime->directory.TimeoutUs()));
-            std::atomic<size_t> next{0};
-            BlobExecutor::Parallel(
-                runtime, std::min<size_t>(BlobExecutor::kUnitWorkers, release.units.size()), [&](size_t) -> Status {
-                  for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < release.units.size() &&
-                                 !BlobDeadline::Current().Expired();) {
-                    const auto& unit = release.units[i];
-                    const auto s = runtime->disks.NotifyDelete(id, unit);
-                    if (!s.ok())
-                      LOG_EVERY_N_SECONDS(
-                          WARNING, 30, (logging::Fields{unit.uid, unit.target.node_id, unit.target.disk_id}),
-                          "range_delete_deferred blob=%llu chunk=%llu code=%s", (unsigned long long)id.low,
-                          (unsigned long long)unit.chunk, kytestore_status_label(s.code));
-                  }
-                  return {};
-                });
-          } catch (...) {
-            LOG_EVERY_N_SECONDS(WARNING, 30, "range_delete_deferred blob=%llu", (unsigned long long)id.low);
-          }
-        });
+    BlobExecutor::Requests().Post(runtime, [runtime, id, release = std::move(release),
+                                            charge = std::move(charge)](bool started) mutable {
+      if (!started) return;
+      try {
+        BlobDeadline deadline(BlobDeadline::Deadline(runtime->directory.TimeoutUs()));
+        std::atomic<size_t> next{0};
+        BlobExecutor::Parallel(
+            runtime, std::min<size_t>(BlobExecutor::kMaxParallelUnits, release.units.size()), [&](size_t) -> Status {
+              for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < release.units.size() &&
+                             !BlobDeadline::Current().Expired();) {
+                const auto& unit = release.units[i];
+                const auto s = runtime->disks.NotifyDelete(id, unit);
+                if (!s.ok())
+                  LOG_EVERY_N_SECONDS(WARNING, 30,
+                                      (logging::Fields{unit.uid, unit.target.node_id, unit.target.disk_id}),
+                                      "range_delete_deferred blob=%llu chunk=%llu code=%s", (unsigned long long)id.low,
+                                      (unsigned long long)unit.chunk, kytestore_status_label(s.code));
+              }
+              return {};
+            });
+      } catch (...) {
+        LOG_EVERY_N_SECONDS(WARNING, 30, "range_delete_deferred blob=%llu", (unsigned long long)id.low);
+      }
+    });
   } catch (...) {
     // Publication already succeeded and MS retains the original bindings for retry.
   }

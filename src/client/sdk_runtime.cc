@@ -2,6 +2,7 @@
 #include <photon/photon.h>
 #include <photon/thread/thread-key.h>
 #include <photon/thread/thread.h>
+#include <pthread.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -43,28 +44,18 @@ class IoWorker {
     }();
     return key;
   }
-  explicit IoWorker(bool local_aio = false) : local_aio_(local_aio) {
+  explicit IoWorker(kytestore_io_pool& pool, bool local_aio) : pool_(pool), local_aio_(local_aio) {
     fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd_ < 0) throw std::system_error(errno, std::generic_category());
-    try {
-      thread_ = std::thread([this] { Run(); });
-    } catch (...) {
-      close(fd_);
-      throw;
-    }
-    std::unique_lock lock(mutex_);
-    ready_.wait(lock, [&] { return initialized_; });
-    if (!healthy_) {
-      lock.unlock();
-      thread_.join();
-      close(fd_);
-      throw std::runtime_error("Photon scheduler initialization failed");
-    }
   }
-  ~IoWorker() {
-    Stop();
-    Join();
-    close(fd_);
+  ~IoWorker() { close(fd_); }
+  static void Start(kytestore_io_pool& pool, bool local_aio = false) {
+    auto owner = std::make_shared<IoWorker>(pool, local_aio);
+    pool.workers.push_back(owner);
+    owner->thread_ = std::thread([owner] { owner->Run(); });
+    std::unique_lock lock(owner->mutex_);
+    owner->ready_.wait(lock, [&] { return owner->initialized_; });
+    if (!owner->healthy_) throw std::runtime_error("Photon scheduler initialization failed");
   }
   void Stop() {
     {
@@ -74,7 +65,28 @@ class IoWorker {
     Notify();
   }
   void Join() {
-    if (thread_.joinable()) thread_.join();
+    if (!thread_.joinable()) return;
+    // CloseAsync can release the final SDK reference in its own callback epilogue.
+    // The runner holds this event loop through Photon teardown. Never join ourselves.
+    if (thread_.get_id() == std::this_thread::get_id())
+      thread_.detach();
+    else
+      thread_.join();
+  }
+  static IoWorker* Local(const kytestore_io_pool* pool) {
+    return current_ && &current_->pool_ == pool ? current_ : nullptr;
+  }
+  kytestore_status_t Spawn(size_t stack, kytestore_io_job run, void* arg) {
+    if (stopping_) return KYTESTORE_CLOSED;
+    auto* job = new (std::nothrow) Job{*this, stack, run, arg, stack == kKyteBlobJobStackBytes};
+    if (!job) return KYTESTORE_OUT_OF_MEMORY;
+    if (job->reusable && idle_jobs_.Resume(job)) return KYTESTORE_OK;
+    if (!photon::thread_create(Execute, job, stack)) {
+      delete job;
+      return KYTESTORE_OUT_OF_MEMORY;
+    }
+    ++running_;
+    return KYTESTORE_OK;
   }
   kytestore_status_t Post(size_t stack, kytestore_io_job run, void* arg, bool shared) {
     std::lock_guard guard(mutex_);
@@ -95,10 +107,12 @@ class IoWorker {
     }
   }
   // Each invocation gets a new semaphore, callback state and deadlines. Release
-  // its runtime reference and memory lease before a different SDK can use the stack.
+  // its runtime reference and memory lease before the next job can use the stack.
   static void RunJob(Job* ptr) {
     std::unique_ptr<Job> job(ptr);
     Fiber fiber;
+    fiber.context.pool = &ptr->owner.pool_;
+    fiber.context.inline_control = ptr->owner.pool_.blob && !ptr->owner.pool_.control;
     const bool registered = photon::thread_setspecific(Key(), &fiber.context) == 0;
     job->run(job->arg, registered);
     if (registered) photon::thread_setspecific(Key(), nullptr);
@@ -120,6 +134,8 @@ class IoWorker {
     return nullptr;
   }
   void Run() {
+    current_ = this;
+    if (pool_.blob) pthread_setname_np(pthread_self(), "kyte-blob-io");
     logging::PhotonLog::Install();
     const bool initialized =
         photon::init(photon::INIT_EVENT_EPOLL, local_aio_ ? photon::INIT_IO_LIBAIO : photon::INIT_IO_NONE) == 0;
@@ -129,7 +145,10 @@ class IoWorker {
       initialized_ = true;
       ready_.notify_one();
     }
-    if (!initialized) return;
+    if (!initialized) {
+      current_ = nullptr;
+      return;
+    }
     if (healthy_)
       for (;;) {
         uint64_t counter;
@@ -159,8 +178,11 @@ class IoWorker {
         photon::wait_for_fd_readable(fd_);
       }
     photon::fini();
+    current_ = nullptr;
   }
 
+  static inline thread_local IoWorker* current_ = nullptr;  // Confined to the owning OS thread.
+  kytestore_io_pool& pool_;                                 // Alive for every admitted job.
   const bool local_aio_;
   std::mutex mutex_;
   std::condition_variable ready_;
@@ -176,10 +198,13 @@ class IoWorker {
 }  // namespace kytestore::client
 
 kytestore_io_pool::kytestore_io_pool(uint32_t depth, uint64_t idle) : depth(depth), slots(depth), idle_us(idle) {}
-kytestore_io_pool::~kytestore_io_pool() = default;
+kytestore_io_pool::~kytestore_io_pool() {
+  Stop();
+  Join();
+}
 std::unique_ptr<kytestore_io_pool> kytestore_io_pool::ForLocalCache() {
   auto pool = std::make_unique<kytestore_io_pool>(1);
-  pool->workers.push_back(std::make_unique<kytestore::client::IoWorker>(true));
+  kytestore::client::IoWorker::Start(*pool, true);
   return pool;
 }
 void kytestore_io_pool::Stop() {
@@ -189,17 +214,17 @@ void kytestore_io_pool::Join() {
   for (auto& worker : workers) worker->Join();
 }
 
-kytestore_status_t kytestore_io_pool_create(uint32_t threads, uint32_t depth, kytestore_io_pool** out) {
-  return kytestore_io_pool_create_elastic(threads, depth, 0, out);
-}
-kytestore_status_t kytestore_io_pool_create_elastic(uint32_t threads, uint32_t depth, uint64_t idle_us,
-                                                    kytestore_io_pool** out) {
+static kytestore_status_t CreatePool(uint32_t threads, uint32_t depth, uint64_t idle_us, bool blob, bool control,
+                                     bool local_aio, kytestore_io_pool** out) {
   if (!out || !threads || !depth) return KYTESTORE_INVALID_ARGUMENT;
   *out = nullptr;
   try {
     auto pool = std::make_unique<kytestore_io_pool>(depth, idle_us);
+    pool->blob = blob;
+    pool->shared_jobs = blob;
+    if (control) pool->control = kytestore::client::StartBlobControl();
     pool->workers.reserve(threads);
-    for (uint32_t i = 0; i != threads; ++i) pool->workers.push_back(std::make_unique<kytestore::client::IoWorker>());
+    for (uint32_t i = 0; i != threads; ++i) kytestore::client::IoWorker::Start(*pool, local_aio && i == 0);
     *out = pool.release();
     return KYTESTORE_OK;
   } catch (const std::bad_alloc&) {
@@ -207,6 +232,40 @@ kytestore_status_t kytestore_io_pool_create_elastic(uint32_t threads, uint32_t d
   } catch (...) {
     return KYTESTORE_UNAVAILABLE;
   }
+}
+kytestore_status_t kytestore_io_pool_create(uint32_t threads, uint32_t depth, kytestore_io_pool** out) {
+  return kytestore_io_pool_create_elastic(threads, depth, 0, out);
+}
+kytestore_status_t kytestore_io_pool_create_elastic(uint32_t threads, uint32_t depth, uint64_t idle_us,
+                                                    kytestore_io_pool** out) {
+  return CreatePool(threads, depth, idle_us, false, false, false, out);
+}
+kytestore_status_t kytestore_io_pool_create_blob(uint32_t threads, uint32_t depth, uint64_t idle_us, bool control,
+                                                 bool local_aio, kytestore_io_pool** out) {
+  return CreatePool(threads, depth, idle_us, true, control, local_aio, out);
+}
+kytestore_blob_worker_stats kytestore_io_pool_workers(const kytestore_io_pool* pool) {
+  if (!pool) return {};
+  return {uint32_t(bool(pool->control)), pool->requests.load(), pool->units.load(), pool->local.load()};
+}
+kytestore_status_t kytestore_io_post_blob(kytestore_io_pool* pool, kytestore_io_group group, size_t stack,
+                                          kytestore_io_job job, void* arg) {
+  if (!pool || !pool->blob || !job || (group != kytestore_io_group::kRequests && group != kytestore_io_group::kUnits))
+    return KYTESTORE_INVALID_ARGUMENT;
+  const bool unit = group == kytestore_io_group::kUnits;
+  auto* local = unit ? kytestore::client::IoWorker::Local(pool) : nullptr;
+  // Child I/O can park independently without a round trip through another OS thread.
+  // A callback can release the pool before Post returns. Touch counters only
+  // before handoff, or on rejection when the submitting caller still owns it.
+  auto& accepted = unit ? pool->units : pool->requests;
+  accepted.fetch_add(1, std::memory_order_relaxed);
+  if (local) pool->local.fetch_add(1, std::memory_order_relaxed);
+  auto code = local ? local->Spawn(stack, job, arg) : kytestore_io_post(pool, stack, job, arg);
+  if (code) {
+    accepted.fetch_sub(1, std::memory_order_relaxed);
+    if (local) pool->local.fetch_sub(1, std::memory_order_relaxed);
+  }
+  return code;
 }
 void kytestore_io_pool_destroy(kytestore_io_pool* pool) { delete pool; }
 kytestore_io_stats kytestore_io_pool_stats(const kytestore_io_pool* pool) {

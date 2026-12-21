@@ -7,24 +7,49 @@
 namespace kytestore::blob {
 using Op = BlobDirectory::Wire::Op;
 BlobSessions::~BlobSessions() {
-  {
-    std::lock_guard lock(mutex_);
-    stopping_ = true;
-  }
-  wake_.notify_one();
-  if (worker_.joinable()) worker_.join();
+  std::unique_lock lock(mutex_);
+  stopping_ = true;
+  wake_.notify_all();
+  // The last reference may be released on the same worker as our timer.
+  wake_.wait(lock, [&] { return !running_ && !starting_; });
 }
 Status BlobSessions::Start(BlobId id, const std::shared_ptr<BlobWriterLease>& writer) {
+#ifdef KYTE_BLOB_DATA_CLIENT
   {
-    std::lock_guard lock(mutex_);
-    if (!worker_.joinable()) {
+    if (auto code = scheduler_.Ensure()) return {code, "SDK worker startup failed"};
+    std::unique_lock lock(mutex_);
+    if (!starting_ && !running_) {
       auto charge = stack_.Sibling();
-      if (!charge.TryGrow(SystemUtil::NativeThreadStackBytes()))
-        return {KYTESTORE_OUT_OF_MEMORY, "writer scheduler stack"};
-      worker_ = std::thread(&BlobSessions::Run, this);
+      if (!charge.TryGrow(kKyteBlobJobStackBytes)) return {KYTESTORE_OUT_OF_MEMORY, "writer scheduler stack"};
+      starting_ = true;
+      auto code = kytestore_io_post(
+          scheduler_.Pool(), kKyteBlobJobStackBytes,
+          [](void* ptr, bool started) {
+            auto& sessions = *static_cast<BlobSessions*>(ptr);
+            std::unique_lock guard(sessions.mutex_);
+            sessions.starting_ = false;
+            sessions.running_ = started;
+            sessions.wake_.notify_all();
+            if (!started) return;
+            guard.unlock();
+            sessions.Run();
+            guard.lock();
+            sessions.running_ = false;
+            sessions.wake_.notify_all();
+          },
+          this);
+      if (code) {
+        starting_ = false;
+        return {code, "writer scheduler startup failed"};
+      }
       stack_ = std::move(charge);
     }
+    wake_.wait(lock, [&] { return !starting_; });
+    if (!running_) return {KYTESTORE_OUT_OF_MEMORY, "writer scheduler coroutine"};
   }
+#else
+  return {KYTESTORE_UNSUPPORTED, "writer scheduler requires the data client"};
+#endif
   const auto sent = SystemUtil::MonotonicMicros();
   auto s = directory_.Request(Op::Session, id, writer->lease, std::string("blob-sdk"));
   if (!s.ok()) return s;

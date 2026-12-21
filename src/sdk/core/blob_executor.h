@@ -3,19 +3,12 @@
 #include "client/sdk_runtime.h"
 
 namespace kytestore::blob {
-// These process-shared workers execute Blob policy, EC and handle completions.
-// Each admitted job has its own charged stack and parks on physical completion.
+// Job kinds select scheduling policies within the same pool, never additional threads.
 class BlobExecutor {
  public:
-  static BlobExecutor& Requests() {
-    static BlobExecutor pool(kytestore_io_group::kRequests);
-    return pool;
-  }
-  static constexpr size_t kUnitWorkers = kKyteBlobUnitWorkers, kGroupsPerRead = 4;
-  static BlobExecutor& Units() {
-    static BlobExecutor pool(kytestore_io_group::kUnits);
-    return pool;
-  }
+  static BlobExecutor Requests() { return BlobExecutor(kytestore_io_group::kRequests); }
+  static BlobExecutor Units() { return BlobExecutor(kytestore_io_group::kUnits); }
+  static constexpr size_t kMaxParallelUnits = 16, kGroupsPerRead = 4;
 
   template <class Action>
   kytestore_status_t Post(const std::shared_ptr<BlobRuntime>& runtime, Action run) {
@@ -26,12 +19,13 @@ class BlobExecutor {
       Action run;                            // Function scheduled on the worker.
       memory::InstanceBudget::Lease charge;  // Memory reserved for the job.
     };
+    if (auto code = runtime->scheduler.Ensure()) return code;
     auto charge = memory::InstanceBudget::Lease(runtime->memory);
     if (!charge.TryGrow(stack + sizeof(Job) + 256)) return KYTESTORE_OUT_OF_MEMORY;
     auto* job = new (std::nothrow) Job{runtime, std::move(run), std::move(charge)};
     if (!job) return KYTESTORE_OUT_OF_MEMORY;
-    auto code = kytestore_io_post_shared(
-        group_, stack,
+    auto code = kytestore_io_post_blob(
+        runtime->scheduler.Pool(), group_, stack,
         [](void* arg, bool started) {
           std::unique_ptr<Job> job(static_cast<Job*>(arg));
           job->run(started);
@@ -54,7 +48,7 @@ class BlobExecutor {
     BlobCondition ready;
     std::mutex mutex;
     size_t pending = count;
-    auto& pool = Units();
+    auto pool = Units();
     for (size_t i = 0; i < count; ++i) {
       auto run = [&, i](bool started) {
         BlobDeadline scope(deadline, receipt);

@@ -12,8 +12,8 @@ namespace kytestore::client {
 template <class Job>
 class SdkJobCache {
  public:
-  // Cover short gaps between scatter reads. Each of the 20 process-shared workers
-  // retains at most 8 MiB of idle stack mappings, independent of SDK and disk count.
+  // Cover short gaps between scatter reads. Each Photon worker
+  // retains at most 8 MiB of idle stack mappings, independent of disk count.
   static constexpr size_t kCapacity = 32;
   static constexpr uint64_t kIdleUs = 10'000;
 

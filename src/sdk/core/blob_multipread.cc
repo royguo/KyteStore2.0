@@ -497,9 +497,9 @@ class BlobIo::MultiReadPass {
     const bool spread = !io_.writer_ && group_count_ > 1 && parts.size() > BlobExecutor::kGroupsPerRead &&
                         io_.disks_.CanMultiReadChunk() && !io_.disks_.HasCoolingDisks() &&
                         std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
-                          return part.length <= policy_.parallel_bytes / BlobExecutor::kUnitWorkers;
+                          return part.length <= policy_.parallel_bytes / BlobExecutor::kMaxParallelUnits;
                         });
-    if (spread) policy.parallelism = std::min(BlobExecutor::kUnitWorkers, io_.disks_.RpcLimit());
+    if (spread) policy.parallelism = std::min(BlobExecutor::kMaxParallelUnits, io_.disks_.RpcLimit());
     for (size_t i = 0; i < group_count_; ++i) {
       auto& g = groups_[i];
       const auto eligible = g.slice.eligible_slots & ReadSources::Mask(g.slots);
