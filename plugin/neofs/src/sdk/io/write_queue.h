@@ -45,8 +45,11 @@ class PendingWrites {
 class WriteQueue {
  public:
   using Send = std::function<Status(OpenToken, std::span<const WriteRange>)>;
-  WriteQueue(kytestore::BlobSdkRuntime, const ClientStats&, Send);
-  void Statistics(ClientStats&) const;
+  // A refusal (nullopt) is allowed only before any byte could have been appended.
+  using Burst = std::function<std::optional<Status>(std::span<const Request>)>;
+  WriteQueue(kytestore::BlobSdkRuntime, const ClientStats&, Send, Burst = {});
+  size_t WorkersStarted() { return queue_.WorkersStarted(); }
+  void Statistics(ClientStats& out) const;
   std::future<Status> Submit(OpenToken, uint64_t, std::string_view, std::shared_ptr<PendingWrites>,
                              std::shared_ptr<void>);
   static std::future<Status> Failure(Status);
@@ -66,9 +69,10 @@ class WriteQueue {
     void Publish();
   };
   using Queue = components::BatchQueue<Job, QueueWorkers>;
-  static size_t Select(Queue::Iterator, Queue::Iterator);
+  size_t Select(Queue::Iterator, Queue::Iterator) const;
   void Run(Queue::Group&);
-  Send send_;  // Borrows the inode client, which outlives the draining queue.
+  Burst burst_;  // Optional fast path for ready writes to one active shard stream.
+  Send send_;    // Borrows the inode client, which outlives the draining queue.
   std::atomic<uint64_t> accepted_{0}, groups_{0}, rejected_{0};  // Admission and dispatch totals.
   Queue queue_;                                                  // Destroy and join before releasing send_.
 };

@@ -5,6 +5,7 @@
 #include "../owner.h"
 #include "runtime.h"
 #include "sdk/io/batch.h"
+#include "sdk/io/blob_io.h"
 #include "server/request_group.h"
 
 namespace neofs::test {
@@ -240,6 +241,41 @@ static void MixedRows() {
   CHECK(map.results[3].data == std::string(3500, 0) + std::string(100, 'b'));
 }
 
+static void AsyncRanges() {
+  using kytestore::BlobCompletion;
+  using kytestore::BlobReadRange;
+  using sdk::internal::ReadRangesAsync;
+  struct Handle {
+    kytestore::BlobSdkRuntime runtime = OneWorker();
+    bool refused = false;
+    Status PReadAsync(uint64_t off, void* buf, size_t length, size_t& got, BlobCompletion& done) {
+      CHECK(off == 32 && length == 1);
+      if (refused) return Error(KYTESTORE_BUSY);
+      *static_cast<char*>(buf) = 'x';
+      got = 1;
+      done.Done({});
+      return {};
+    }
+    Status MultiPReadAsync(BlobReadRange* ranges, size_t count, BlobCompletion& done) {
+      CHECK(count == 2);
+      return runtime.Post([ranges, &done](auto code) noexcept {
+        CHECK(!code);
+        ranges[1].status.code = KYTESTORE_CRC_FAILED;
+        done.Done({});
+      });
+    }
+  } handle;
+  char out[2]{};
+  BlobReadRange rr[] = {{32, out, 1, 0, {}}, {64, out + 1, 1, 0, {}}};
+  CHECK(ReadRangesAsync(handle, {}).code == KYTESTORE_INVALID_ARGUMENT);
+  OK(ReadRangesAsync(handle, {rr, 1}));
+  CHECK(rr[0].bytes_read == 1 && out[0] == 'x');
+  OK(ReadRangesAsync(handle, rr));
+  CHECK(rr[1].status.code == KYTESTORE_CRC_FAILED);
+  handle.refused = true;
+  CHECK(ReadRangesAsync(handle, {rr, 1}).code == KYTESTORE_BUSY);
+}
+
 static void GatherLimits() {
   Mapped m;
   Request r{Op::ReadRanges};
@@ -248,13 +284,18 @@ static void GatherLimits() {
   for (unsigned n = KYTESTORE_BLOB_MAX_READ_RANGES + 1; n; --n) r.batch.emplace_back("data", RangeSpec(n * 2, 1));
   auto map = m.Query(r);
   auto mixed = map;
-  unsigned calls = 0;
-  OK(m.reader.Complete(m.info, 0, r, map, m.dispatcher,
-                       [&](auto id, auto ranges) {
-                         CHECK(ranges.size() == (++calls == 1 ? KYTESTORE_BLOB_MAX_READ_RANGES : 1));
-                         return m.Fetch(id, ranges);
-                       },
-                       {}));
+  std::atomic<unsigned> calls = 0;
+  kytestore::BlobSdkEvent both;
+  OK(m.reader.Complete(
+      m.info, 0, r, map, m.dispatcher,
+      [&](auto id, auto ranges) {
+        CHECK(ranges.size() ==
+              (ranges.front().offset == mixed.extents.front().offset ? 1 : KYTESTORE_BLOB_MAX_READ_RANGES));
+        if (++calls == 2) both.Signal();
+        OK(both.WaitFor(std::chrono::seconds(3)));
+        return m.Fetch(id, ranges);
+      },
+      {}));
   CHECK(calls == 2);
   for (auto& row : map.results) CHECK(row.data == "a");
   // Mix direct destinations with several overlapping unions. The scatter
@@ -274,17 +315,23 @@ static void GatherLimits() {
     CHECK(DecodeRangeSpec(pieces.batch[i].data, offset, length));
     CHECK(unions.results[i].data == bytes.substr(offset, length));
   }
-  unsigned attempts = 0;
-  auto status = m.reader.Complete(m.info, 0, r, mixed, m.dispatcher,
-                                  [&](auto, auto ranges) {
-                                    ++attempts;
-                                    ranges.front().status.code = KYTESTORE_NOT_FOUND;
-                                    ranges[1].status.code = KYTESTORE_IO_TIMEOUT;
-                                    ranges.back().status.code = KYTESTORE_CRC_FAILED;
-                                    return Error(KYTESTORE_NOT_FOUND);
-                                  },
-                                  {});
-  CHECK(status.code == KYTESTORE_CRC_FAILED && attempts == 1 && mixed.results.empty());
+  std::atomic<unsigned> attempts = 0;
+  auto status = m.reader.Complete(
+      m.info, 0, r, mixed, m.dispatcher,
+      [&](auto, auto ranges) {
+        ++attempts;
+        ranges.front().status.code = KYTESTORE_NOT_FOUND;
+        if (ranges.size() > 1) {
+          ranges[1].status.code = KYTESTORE_IO_TIMEOUT;
+          ranges.back().status.code = KYTESTORE_CRC_FAILED;
+        }
+        return Error(KYTESTORE_NOT_FOUND);
+      },
+      [&](Reply&) {
+        CHECK(false);
+        return Status{};
+      });
+  CHECK(status.code == KYTESTORE_CRC_FAILED && attempts == 2 && mixed.results.empty());
 }
 
 static void SplitReplies() {
@@ -419,6 +466,7 @@ int main() {
   neofs::test::AdjacentRows();
   neofs::test::Relocation();
   neofs::test::MixedRows();
+  neofs::test::AsyncRanges();
   neofs::test::GatherLimits();
   neofs::test::SplitReplies();
   neofs::test::TransientFailures();

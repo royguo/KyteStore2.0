@@ -3,13 +3,16 @@
 #include <array>
 
 #include "format/open.h"
+#include "sdk/io/blob_io.h"
 
 namespace neofs::sdk::internal {
-WriteQueue::WriteQueue(kytestore::BlobSdkRuntime runtime, const ClientStats& limits, Send send)
-    : send_(std::move(send)),
+WriteQueue::WriteQueue(kytestore::BlobSdkRuntime runtime, const ClientStats& limits, Send send, Burst burst)
+    : burst_(std::move(burst)),
+      send_(std::move(send)),
       queue_(
-          limits.settings.async_write_workers, limits.settings.async_write_depth, limits.work_bytes / 8, Select,
-          [this](auto& jobs) { Run(jobs); }, 0, components::KeyOrder::Serial, QueueWorkers(std::move(runtime))) {}
+          limits.settings.async_write_workers, limits.settings.async_write_depth, limits.work_bytes / 8,
+          [this](auto it, auto end) { return Select(it, end); }, [this](auto& jobs) { Run(jobs); }, 0,
+          components::KeyOrder::Serial, QueueWorkers(std::move(runtime))) {}
 
 void WriteQueue::Statistics(ClientStats& out) const {
   out.async_writes = accepted_;
@@ -60,17 +63,21 @@ void WriteQueue::Job::Publish() {
   completion.set_value(std::move(result));
 }
 
-// Only combine complete blocks under the same exclusive grant. A partial
-// block requires a fresh boundary read after every earlier overwrite.
-// Skip other keys just as BatchQueue does when extracting the group.
-size_t WriteQueue::Select(Queue::Iterator first, Queue::Iterator end) {
-  if (!(first->handle.token & kSingleWriterToken)) return 1;
-  size_t count = 0, bytes = 0;
-  for (auto it = first; it != end && count < kMaxBatch; ++it) {
+// Never wait to fill a window or step over a partial edit in this shard.
+// Keep each user write in one slice. A refused fast path can therefore
+// execute the exact original sequence of per-handle operations.
+size_t WriteQueue::Select(Queue::Iterator first, Queue::Iterator end) const {
+  size_t count = 0, bytes = 0, slices = 1;
+  for (auto it = first; it != end && count < kMaxBatch * (burst_ ? kAppendWindow : 1); ++it) {
     if (it->key != first->key) continue;
-    if (it->handle.inode != first->handle.inode || it->handle.token != first->handle.token || it->data.empty() ||
-        it->offset % kMaxFileBytes || it->data.size() % kMaxFileBytes || it->data.size() > kMaxRangeBytes - bytes)
+    if (!(it->handle.token & kSingleWriterToken) || it->data.empty() || it->offset % kMaxFileBytes ||
+        it->data.size() % kMaxFileBytes)
       break;
+    if (!burst_ && (it->handle.inode != first->handle.inode || it->handle.token != first->handle.token)) break;
+    if (it->data.size() > kMaxRangeBytes - bytes) {
+      if (!burst_ || ++slices > kAppendWindow) break;
+      bytes = 0;
+    }
     bytes += it->data.size();
     ++count;
   }
@@ -78,15 +85,39 @@ size_t WriteQueue::Select(Queue::Iterator first, Queue::Iterator end) {
 }
 
 void WriteQueue::Run(Queue::Group& jobs) {
-  std::array<WriteRange, kMaxBatch> ranges;
-  size_t count = 0;
-  for (const auto& job : jobs) ranges[count++] = {job.offset, job.data};
-  ++groups_;
+  auto first = jobs.begin();
   try {
-    auto s = send_(jobs.front().handle, {ranges.data(), count});
-    for (auto& job : jobs) job.result = s;
+    if (burst_ && jobs.size() > 1) {
+      std::vector<Request> rows;
+      rows.reserve(jobs.size());
+      for (const auto& job : jobs) {
+        auto& r = rows.emplace_back(Request{Op::PWrite, job.handle.inode, "_", job.offset});
+        r.direct = true;
+        r.token = job.handle.token;
+        r.frame = job.data;
+      }
+      if (auto result = burst_(rows)) {
+        ++groups_;
+        for (auto& job : jobs) job.result = *result;
+        return;
+      }
+    }
+    std::array<WriteRange, kMaxBatch> ranges;
+    while (first != jobs.end()) {
+      auto last = first;
+      size_t count = 0, bytes = 0;
+      while (last != jobs.end() && count < ranges.size() && last->handle.token == first->handle.token &&
+             last->handle.inode == first->handle.inode && last->data.size() <= kMaxRangeBytes - bytes) {
+        ranges[count++] = {last->offset, last->data};
+        bytes += last->data.size();
+        ++last;
+      }
+      ++groups_;
+      auto s = send_(first->handle, {ranges.data(), count});
+      for (; first != last; ++first) first->result = s;
+    }
   } catch (...) {
-    for (auto& job : jobs) job.result.code = KYTESTORE_OUTCOME_UNKNOWN;
+    for (; first != jobs.end(); ++first) first->result.code = KYTESTORE_OUTCOME_UNKNOWN;
   }
 }
 }  // namespace neofs::sdk::internal

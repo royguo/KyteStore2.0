@@ -130,6 +130,33 @@ static void BatchedWrites(Client& a, Options observer) {
   OK(b.PRead(path, 0, 1, got));
   CHECK(got == "s");
   OK(a.Unlink(path));
+  // Repeated overwrites of two files on one shard. Drop the futures,
+  // force a partial edit, and observe both barriers from a second client.
+  auto one = Placed(a, "/", "ordered-a-", 0);
+  auto two = Placed(a, "/", "ordered-b-", 0);
+  FileHandle files[2];
+  std::string contents[2];
+  for (int i = 0; i < 2; ++i) {
+    OK(a.OpenFile("/" + (i ? two : one), files[i], {.create = true, .writer_mode = WriterMode::kExclusive}));
+    contents[i].assign(64 << 10, 'x');
+    OK(a.PWrite(files[i], 0, contents[i]));
+  }
+  for (int i = 0; i < 24; ++i) {
+    auto& image = contents[i % 2];
+    image.assign(image.size(), 'a' + i);
+    a.PWriteAsync(files[i % 2], 0, image);
+  }
+  a.PWriteAsync(files[0], 21, "patch");
+  contents[0].replace(21, 5, "patch");
+  OK(a.FSync(files[0]));
+  OK(a.CloseFile(files[1]));
+  for (int i = 0; i < 2; ++i) {
+    auto name = "/" + (i ? two : one);
+    OK(b.PRead(name, 0, contents[i].size(), got));
+    CHECK(got == contents[i]);
+    if (!i) OK(a.CloseFile(files[i]));
+    OK(a.Unlink(name));
+  }
 }
 
 static void HardLinks(Client& a, Client& b) {
@@ -1074,8 +1101,20 @@ int main(int argc, char** argv) {
       neofs::sdk::Client minimum;
       auto small = options;
       small.resources = {1, 64ull << 20};
+      // Read fanout and three-way replication must both make progress on
+      // one physical RPC credit. Keep Peer renewal and barriers independent.
+      small.connections.blob_max_inflight_rpcs = 1;
       OK(minimum.Open(small));
       neofs::test::SharedWorker(minimum);
+      std::string metrics;
+      OK(minimum.GetMetricsText(metrics));
+      for (auto name : {"blob_inflight_rpcs_limit", "blob_inflight_rpcs_peak", "read_workers_limit",
+                        "write_workers_limit", "read_workers", "write_workers"}) {
+        auto pos = metrics.find(std::string("kytestore_neofs_sdk_") + name + "{");
+        CHECK(pos != metrics.npos);
+        auto end = metrics.find('}', pos);
+        CHECK(end != metrics.npos && metrics.compare(end, 4, "} 1\n") == 0);
+      }
       const auto active = neofs::test::ThreadCount();
       std::printf("runtime budget=1 memory_mib=64 baseline_threads=%zu active_threads=%zu\n", baseline, active);
       CHECK(active <= baseline + 1);

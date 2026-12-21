@@ -1,6 +1,7 @@
 #pragma once
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <span>
 
 #include "format/open.h"
@@ -13,6 +14,7 @@ class Admission;
 }
 namespace neofs {
 struct Reply;
+struct Request;
 struct WriterLease;
 }  // namespace neofs
 namespace neofs::sdk::internal {
@@ -66,6 +68,7 @@ class InodeClient {
   Status PWrite(OpenToken handle, uint64_t offset, std::string_view data, bool more = false) const;
   // Only independently submitted writes may share a deferred metadata
   // window. Public MultiPWrite remains one synchronous, atomic edit.
+  std::optional<Status> TryAppend(std::span<const Request> rows) const;
   Status MultiPWrite(OpenToken handle, std::span<const WriteRange> ranges, bool grouped = false) const;
   Status Append(OpenToken handle, std::string_view data, uint64_t& offset) const;
   Status Truncate(OpenToken handle, uint64_t size) const;

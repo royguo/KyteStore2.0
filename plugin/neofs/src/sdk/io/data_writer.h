@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include "components/batch_queue.h"
@@ -27,6 +28,7 @@ class DataWriter {
              const ShardRoutes& routes, TokenRenewal&, const Resources&, Send send);
   ~DataWriter();
   static bool External(const Request&);
+  std::optional<Status> TryAppend(uint16_t shard, std::span<const Request> rows);
   Status Write(uint16_t shard, const Request&, Reply&, std::span<const Inode> targets = {}, bool defer = false,
                bool more = false);
   Status Flush(uint16_t shard, OpenToken, const Request* ranges = nullptr);
@@ -42,7 +44,7 @@ class DataWriter {
   struct Job;
   struct Lane;
   bool Trace() const;
-  Status Append(uint16_t, Stream&, uint64_t begin, const std::string& bytes);
+  Status Append(uint16_t, Stream&, uint64_t begin, std::span<const std::string_view> slices);
   Status Sync(uint16_t, Stream&, uint64_t expected);
   Status Commit(uint16_t, const Request&, Reply&, uint64_t blob, uint64_t end, size_t count, std::span<const Inode>);
   Status Submit(uint16_t, Lane&, std::span<Job*>, bool inspect);
@@ -54,7 +56,8 @@ class DataWriter {
   void Publish(uint16_t, Flight&) noexcept;
   Status Seal(uint16_t, Lane&);
   Status Collect(Lane&, bool all = false);
-  Status AppendAligned(uint16_t, Lane&, std::span<Job*>);
+  Status AppendRecords(uint16_t, Lane&, std::span<const Request* const>, size_t count, bool more);
+  Status AppendAligned(uint16_t, Lane&, std::span<const Request* const>, size_t count, bool more);
   void Abort(Lane&, kytestore_status_t);
   Status Drain(uint16_t, Lane&);
   void Schedule(uint16_t, Lane&);

@@ -17,7 +17,7 @@ struct Resources {
 
   sdk::ConnectionSettings connections{};  // One resolved set of limits for both transports.
   ClientSettings client{};                // Effective SDK settings. Empty for a server.
-  uint32_t blob_cpu_budget = 0;           // Client runtime ceiling. NM keeps its independent network plan.
+  uint32_t blob_cpu_budget = 0;           // Shared Blob worker ceiling. NM also configures a smaller worker pool.
   kytestore::PeerOptions MakePeerOptions(const Options& options) const;
   void ConfigureBlob(kytestore::SdkOptions& opts) const;
 };

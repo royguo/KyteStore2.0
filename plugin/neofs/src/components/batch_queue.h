@@ -68,6 +68,12 @@ class BatchQueue {
     wake_.notify_all();
     workers_.Join();
   }
+  // Consumers keep their stack while parked, including after a burst ends.
+  size_t WorkersStarted() {
+    std::lock_guard lock(mutex_);
+    return workers_.Size() - failed_;
+  }
+
   // Refusal leaves the job and its completion with the producer.
   bool Push(T&& item) {
     std::unique_lock lock(mutex_);

@@ -81,6 +81,45 @@ ResourceLimits AvailableResources() {
   return {cpus, bytes};
 }
 
+// Per-call fanout and the number of independent calls are separate budgets.
+// Consumers start only when BatchQueue can actually dispatch work. Leave room
+// for synchronous calls during mixed workloads and avoid allocating a stack
+// per request waiting for a disk. Manual lane counts share the same hard caps.
+static Status SizeQueues(const kytestore::BlobSdkRuntime::Plan& runtime, Resources& plan) {
+  auto& c = plan.client;
+  const auto calls = plan.max_calls;
+  const auto window = calls > 4 ? calls - 2 : 2u;
+  const auto write_share = std::max(1u, window / 3);
+  const auto io = plan.connections.blob_max_inflight_rpcs;
+  // Preserve aggregation on shallow queues. Extra consumers would split
+  // small random reads before MultiPRead can combine them. Never wait to fill a batch.
+  const auto group = std::min(c.max_reads_per_rpc, 64u);
+  const auto automatic_reads =
+      std::min({window - write_share, 2 * runtime.io_threads, std::max(2u, c.async_read_depth / group)});
+  const auto automatic_writes = std::min(write_share, std::max(2u, runtime.io_threads));
+  auto& readers = c.async_read_workers;
+  auto& writers = c.async_write_workers;
+  readers = std::min({readers ? readers : automatic_reads, c.async_read_depth, calls, io});
+  writers = std::min({writers ? writers : automatic_writes, c.async_write_depth, calls, io});
+  // Count parked coroutines as well as running ones. Otherwise a workload
+  // touching many shards first can permanently exhaust the quota before
+  // the other queue is opened. Leave one slot for transient batch helpers.
+  constexpr uint32_t fixed = 3;           // Token renewal, writer timer and one helper.
+  constexpr uint32_t min_publishers = 2;  // A stalled shard must not block all publication.
+  if (runtime.plugin_task_limit < fixed + min_publishers + 2)
+    return {KYTESTORE_INVALID_ARGUMENT, "Blob runtime needs room for both queues, publication and timers"};
+  const auto lanes_left = runtime.plugin_task_limit - fixed;
+  while (readers + writers + min_publishers > lanes_left) {
+    if (readers > writers)
+      --readers;
+    else
+      --writers;
+  }
+  plan.client.publication_workers =
+      std::min(std::clamp(plan.parallelism, min_publishers, 8u), lanes_left - readers - writers);
+  return {};
+}
+
 // Use the memory left for IO after any oversized extent cache. Derive dependent
 // limits from the selected worker and admission counts, including overrides.
 // Socket limits are lazy pool capacities, never a preallocation per shard.
@@ -114,54 +153,31 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
     return {KYTESTORE_INVALID_ARGUMENT, "per_peer must fit max_outbound and both must be at most 4096"};
 
   const auto blob_mib = plan.work_bytes / (2 * kMiB);
-  if (!c.blob_max_inflight_rpcs) {
-    c.blob_max_inflight_rpcs = std::min<uint64_t>({lanes * 32, 128, blob_mib * 2});
-    c.blob_max_inflight_rpcs = std::max(c.blob_max_inflight_rpcs, c.blob_connections_per_disk);
-  }
-  if (c.blob_max_inflight_rpcs > KYTESTORE_BLOB_MAX_INFLIGHT_RPCS ||
-      c.blob_connections_per_disk > c.blob_max_inflight_rpcs)
+  if (c.blob_connections_per_disk > KYTESTORE_BLOB_MAX_CONNECTIONS_PER_DISK ||
+      (c.blob_max_inflight_rpcs && c.blob_connections_per_disk > c.blob_max_inflight_rpcs))
     return {KYTESTORE_INVALID_ARGUMENT, "blob_connections_per_disk must fit blob_max_inflight_rpcs (maximum 65536)"};
-  if (plan.server) {
-    const auto limit = std::min<uint64_t>(KYTESTORE_BLOB_MAX_IO_THREADS, (blob_mib - 8) / 8);
-    // Share each poller across several handlers. Excess event loops compete
-    // on the same readiness queue without adding disk concurrency.
-    if (!c.blob_io_threads)
-      c.blob_io_threads = std::min<uint64_t>({lanes, std::max(2u, (lanes + 1) / 2), 4, limit, blob_mib / 12});
-    if (c.blob_io_threads > limit)
-      return {KYTESTORE_INVALID_ARGUMENT, "blob_io_threads exceeds the Blob SDK memory or thread limit"};
-    if (!c.blob_connections_per_disk)
-      c.blob_connections_per_disk = std::min<uint64_t>({lanes * 4, 32, blob_mib / 4, c.blob_max_inflight_rpcs});
-    return {};
+  if (plan.server && !c.blob_io_threads) {
+    // NM keeps a smaller event loop pool for metadata. Blob owns the RPC
+    // budget for both clients, including explicitly limited NM deployments.
+    c.blob_io_threads = std::min<uint64_t>({lanes, std::max(2u, (lanes + 1) / 2), 4, blob_mib / 12});
+    if (c.blob_max_inflight_rpcs) c.blob_io_threads = std::min(c.blob_io_threads, c.blob_max_inflight_rpcs);
   }
-
-  // Derive all plugin concurrency from the same IO and memory plan.
   plan.blob_cpu_budget = plan.cores;
   kytestore::SdkOptions opts;
   plan.ConfigureBlob(opts);
   kytestore::BlobSdkRuntime::Plan runtime{};
   if (!kytestore::Sdk::PlanRuntime(opts, runtime).ok())
-    return {KYTESTORE_INVALID_ARGUMENT, "blob_io_threads cannot fit the CPU, memory or physical RPC budget"};
-  // Count parked coroutines as well as running ones. Otherwise a workload
-  // touching many shards first can permanently exhaust the quota before
-  // the other queue is opened. Leave one slot for transient batch helpers.
-  constexpr uint32_t fixed = 3;           // Token renewal, writer timer and one helper.
-  constexpr uint32_t min_publishers = 2;  // A stalled shard must not block all publication.
-  if (runtime.plugin_task_limit < fixed + min_publishers + 2)
-    return {KYTESTORE_INVALID_ARGUMENT, "Blob runtime needs room for both queues, publication and timers"};
-  auto& readers = plan.client.async_read_workers;
-  auto& writers = plan.client.async_write_workers;
-  const auto lanes_left = runtime.plugin_task_limit - fixed;
-  while (readers + writers + min_publishers > lanes_left) {
-    if (readers > writers)
-      --readers;
-    else
-      --writers;
-  }
-  plan.client.publication_workers =
-      std::min(std::clamp(plan.parallelism, min_publishers, 8u), lanes_left - readers - writers);
+    return {KYTESTORE_INVALID_ARGUMENT, "Blob worker or RPC budget exceeds the SDK limits"};
   c.blob_io_threads = runtime.io_threads;
-  c.blob_connections_per_disk = runtime.connections_per_disk;
-  return {};
+  // A per-disk override is also a minimum for an unspecified total.
+  c.blob_max_inflight_rpcs = std::max(runtime.max_inflight_rpcs, c.blob_connections_per_disk);
+  if (plan.server) {
+    if (!c.blob_connections_per_disk)
+      c.blob_connections_per_disk = std::min<uint64_t>({lanes * 4, 32, blob_mib / 4, c.blob_max_inflight_rpcs});
+    return {};
+  }
+  if (!c.blob_connections_per_disk) c.blob_connections_per_disk = runtime.connections_per_disk;
+  return SizeQueues(runtime, plan);
 }
 
 Status SizeResources(const Options& options, ResourceLimits available, bool server, Resources& out) {
@@ -199,8 +215,8 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
   Resources plan{cores,     total, std::min(ceiling, server ? 4u : 8u), std::clamp(ceiling * 8, 16u, 32u),
                  bytes / 2, server};
   if (!server) {
-    if (options.batch_parallelism > 16 || options.async_read_workers > 16 || options.async_write_workers > 16)
-      return {KYTESTORE_INVALID_ARGUMENT, "SDK worker limits must be in 0..16"};
+    if (options.batch_parallelism > 16 || options.async_read_workers > 32 || options.async_write_workers > 32)
+      return {KYTESTORE_INVALID_ARGUMENT, "batch parallelism must be in 0..16 and queue workers in 0..32"};
     if (options.batch_parallelism) plan.parallelism = std::min<uint32_t>(ceiling, options.batch_parallelism);
     plan.max_calls = options.max_calls.value_or(plan.max_calls);
     if (!plan.max_calls || plan.max_calls > 32 || plan.max_calls > plan.work_bytes / kMiB)
@@ -237,14 +253,8 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
     c.async_write_depth = options.async_write_depth.value_or(depth);
     if (!c.async_write_depth || c.async_write_depth > 4096)
       return {KYTESTORE_INVALID_ARGUMENT, "async_write_depth must be in 1..4096"};
-    c.async_write_workers = std::min<uint32_t>({plan.parallelism, plan.max_calls, c.async_write_depth,
-                                                options.async_write_workers ? options.async_write_workers : 2u});
-    // Independent range groups wait for different data blobs. Give them
-    // more overlap on larger runtimes without splitting a small burst over
-    // every CPU. These are lazy coroutines on the existing Blob workers.
-    const uint32_t readers = std::clamp((ceiling + 1) / 2, 2u, 8u);
-    c.async_read_workers = std::min<uint32_t>({plan.parallelism, plan.max_calls, c.async_read_depth,
-                                               options.async_read_workers ? options.async_read_workers : readers});
+    c.async_write_workers = options.async_write_workers;
+    c.async_read_workers = options.async_read_workers;
     if (!c.max_reads_per_rpc || c.max_reads_per_rpc > kMaxReadRpcItems || !c.max_lookups_per_rpc ||
         c.max_lookups_per_rpc > kMaxLookupRpcItems || !c.async_read_depth || c.async_read_depth > kMaxReadBatch)
       return {KYTESTORE_INVALID_ARGUMENT, "read and lookup RPC widths must be in 1..256 and read depth in 1..4096"};

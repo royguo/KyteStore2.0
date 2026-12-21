@@ -7,12 +7,69 @@
 #include "components/timed_worker.h"
 #include "resources.h"
 #include "runtime.h"
+#include "sdk/io/blob_io.h"
 #include "sdk/io/write_queue.h"
 
 namespace neofs::test {
 using namespace std::chrono_literals;
 using sdk::internal::PendingWrites;
 using sdk::internal::WriteQueue;
+
+// Complete in reverse order. The submitter must issue the whole window
+// before waiting, drain accepted outputs on refusal, and never retry a suffix.
+static void AppendReceipts() {
+  using sdk::internal::AppendOrdered;
+  std::array<std::string_view, 4> rows{"a", "bc", "def", "ghij"};
+  for (unsigned fault = 0; fault <= 4; ++fault) {
+    std::array<kytestore::BlobCompletion*, 4> callbacks{};
+    size_t n = 0, end = 0;
+    auto s = AppendOrdered(0, rows, [&](auto bytes, auto& out, auto& done) -> Status {
+      size_t i = n++;
+      CHECK(bytes == rows[i]);
+      if (fault == 1 && i == 1) {
+        callbacks.front()->Done({});
+        return Error(KYTESTORE_BUSY);
+      }
+      callbacks[i] = &done;
+      out.offset = end + (fault == 2 && i == 1);
+      out.length = bytes.size() - (fault == 3 && i == 2);
+      end += bytes.size();
+      if (n == rows.size())
+        for (size_t k = n; k-- > 0;) callbacks[k]->Done(fault == 4 && k == 0 ? Error(KYTESTORE_UNAVAILABLE) : Status{});
+      return {};
+    });
+    CHECK(n == (fault == 1 ? 2 : 4));
+    CHECK(s.code == (fault ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_OK));
+    CHECK(s.cause_code == (fault == 0   ? KYTESTORE_OK
+                           : fault == 1 ? KYTESTORE_BUSY
+                           : fault == 4 ? KYTESTORE_UNAVAILABLE
+                                        : KYTESTORE_OFFSET_MISMATCH));
+  }
+  int attempts = 0;
+  OK(AppendOrdered(0, {rows.data(), 1}, [&](auto, auto& out, auto& done) -> Status {
+    if (++attempts == 1) return Error(KYTESTORE_UNAVAILABLE);
+    out.offset = 0;
+    out.length = 1;
+    done.Done({});
+    return {};
+  }));
+  CHECK(attempts == 2);
+  // Accepted callbacks can outlive a later submission error.
+  auto runtime = OneWorker();
+  std::atomic<bool> delivered = false;
+  unsigned submitted = 0;
+  auto rc = AppendOrdered(100, rows, [&](auto, auto& result, auto& done) -> Status {
+    if (++submitted == 2) return Error(KYTESTORE_BUSY);
+    return runtime.Post([&](auto code) noexcept {
+      CHECK(!code);
+      result.offset = 100;
+      result.length = 1;
+      delivered = true;
+      done.Done({});
+    });
+  });
+  CHECK(rc.code == KYTESTORE_OUTCOME_UNKNOWN && rc.cause_code == KYTESTORE_BUSY && delivered);
+}
 
 static ClientStats Limits() {
   ClientStats limits;
@@ -37,7 +94,7 @@ static void Closed() {
   options.async_write_depth = 1;
   OK(SizeResources(options, options.resources, false, r));
   CHECK(r.client.async_write_workers == 1);
-  options.async_write_workers = 17;
+  options.async_write_workers = 33;
   CHECK(SizeResources(options, options.resources, false, r).code == KYTESTORE_INVALID_ARGUMENT);
 }
 
@@ -89,6 +146,44 @@ static void OrderAndBackpressure() {
   CHECK(limits.async_writes == 5 && limits.write_groups == 4 && limits.write_rejected == 1);
 }
 
+// All four consumers can park on one Photon worker. A fifth key must
+// wait in the queue, while repeated writes to the first key keep their order.
+static void GrowOnDemand() {
+  auto limits = Limits();
+  limits.settings.async_write_workers = 4;
+  auto pending = std::make_shared<PendingWrites>();
+  auto runtime = OneWorker();
+  std::atomic<unsigned> running{};
+  kytestore::BlobSdkEvent release;
+  std::array<kytestore::BlobSdkEvent, 4> started;
+  std::vector<std::future<Status>> results;
+  WriteQueue q(runtime, limits, [&](OpenToken file, std::span<const WriteRange>) -> Status {
+    CHECK(runtime.CurrentWorker() == 0);
+    auto n = ++running;
+    CHECK(n <= 4);
+    auto shard = static_cast<uint16_t>(file.inode);
+    if (shard < started.size()) started[shard].Signal();
+    OK(release.WaitFor(5s));
+    --running;
+    return {};
+  });
+  CHECK(q.WorkersStarted() == 0);
+  auto push = [&](unsigned shard) {
+    results.push_back(q.Submit({(1ull << 16) + shard, kSingleWriterToken | (shard + 1)}, 0, "x", pending, {}));
+  };
+  for (unsigned shard = 0; shard < started.size(); ++shard) {
+    push(shard);
+    OK(started[shard].WaitFor(5s));
+    if (!shard) push(0);
+    CHECK(q.WorkersStarted() == shard + 1);
+  }
+  push(4);
+  CHECK(running == 4 && q.WorkersStarted() == 4 && results.back().wait_for(0ms) == std::future_status::timeout);
+  release.Signal();
+  for (auto& result : results) OK(result.get());
+  OK(pending->Wait());
+}
+
 static void Timer() {
   components::TimerQueue<components::RuntimeLoop> worker(2, OneWorker());
   std::promise<void> fired;
@@ -101,6 +196,55 @@ static void Timer() {
   worker.Stop();
   CHECK(!worker.Post([] { CHECK(false); }));
 }
+// Collect interleaved files without crossing the first partial overwrite.
+// An attempted window is never replayed. A preflight refusal falls back
+// to separate, ordered calls with independent results.
+static void ShardWindow() {
+  for (bool decline : {false, true}) {
+    auto pending = std::make_shared<PendingWrites>();
+    kytestore::BlobSdkEvent entered, release;
+    OpenToken a{1ull << 16, kSingleWriterToken | 5}, b{2ull << 16, kSingleWriterToken | 6};
+    size_t calls = 0, windows = 0;
+    WriteQueue q(
+        OneWorker(), Limits(),
+        [&](OpenToken file, auto ranges) -> Status {
+          ++calls;
+          if (calls == 1) {
+            entered.Signal();
+            OK(release.WaitFor(3s));
+          } else if (ranges.front().data.size() == 1)
+            CHECK(ranges.front().data == "!" && ranges.size() == 1);
+          else {
+            CHECK(decline && ranges.size() == 1);
+            CHECK(file.inode == (calls % 2 ? b.inode : a.inode));
+          }
+          return {};
+        },
+        [&](std::span<const Request> rows) -> std::optional<Status> {
+          ++windows;
+          CHECK(rows.size() == 4);
+          for (size_t i = 0; i < rows.size(); ++i) {
+            CHECK(rows[i].parent == (i % 2 ? b.inode : a.inode));
+            CHECK(rows[i].Bytes().front() == 'a' + static_cast<int>(i));
+          }
+          if (decline) return std::nullopt;
+          return Error(KYTESTORE_OUTCOME_UNKNOWN);
+        });
+    auto start = q.Submit(a, 0, "go", pending, {});
+    OK(entered.WaitFor(3s));
+    std::vector<std::future<Status>> writes;
+    for (unsigned i = 0; i < 4; ++i)
+      writes.push_back(q.Submit(i % 2 ? b : a, 0, std::string(kMaxRangeBytes, 'a' + i), pending, {}));
+    auto last = q.Submit(a, 5, "!", pending, {});
+    release.Signal();
+    OK(start.get());
+    for (auto& w : writes) CHECK(w.get().code == (decline ? KYTESTORE_OK : KYTESTORE_OUTCOME_UNKNOWN));
+    OK(last.get());
+    CHECK(windows == 1 && calls == (decline ? 6 : 2));
+    CHECK(pending->Wait().code == (decline ? KYTESTORE_OK : KYTESTORE_OUTCOME_UNKNOWN));
+  }
+}
+
 static void DroppedFuture() {
   auto stats = Limits();
   auto pending = std::make_shared<PendingWrites>();
@@ -127,8 +271,11 @@ static void DroppedFuture() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::AppendReceipts();
+  neofs::test::ShardWindow();
   neofs::test::Closed();
   neofs::test::Timer();
+  neofs::test::GrowOnDemand();
   neofs::test::OrderAndBackpressure();
   neofs::test::DroppedFuture();
 }

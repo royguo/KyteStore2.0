@@ -25,12 +25,13 @@ class ReadQueue {
   // worker. Give independent owners room to run concurrently, plus a slot
   // for a subsequent batch. Bound speculative dispatch to retain batching.
   static unsigned InFlight(const ClientStats& limits, uint16_t shards) {
-    const auto slots = std::min(4u, unsigned{shards} + 1);
-    return std::min({std::max(slots, limits.settings.async_read_workers), limits.parallelism, limits.max_calls,
-                     limits.settings.async_read_depth});
+    const auto slots = std::min({4u, unsigned{shards} + 1, limits.parallelism});
+    return std::min(
+        {std::max(slots, limits.settings.async_read_workers), limits.max_calls, limits.settings.async_read_depth});
   }
   ReadQueue(kytestore::BlobSdkRuntime runtime, const InodeClient& ops, const ClientStats& limits, uint16_t shards,
             Resolve resolve);
+  size_t WorkersStarted() { return queue_.WorkersStarted(); }
   void Statistics(ClientStats& out) const;
   std::future<ReadResult> Point(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
                                 bool whole);
