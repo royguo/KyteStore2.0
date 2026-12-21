@@ -50,7 +50,8 @@ enum {
   KYTESTORE_BLOB_DEFAULT_READ_SOURCE_COOLDOWN_MS = 5000,
   KYTESTORE_BLOB_DEFAULT_IO_THREADS = 2,
   KYTESTORE_BLOB_MAX_IO_THREADS = 64,
-  KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK = 8,
+  KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK = 8,  // Fallback without a CPU budget.
+  KYTESTORE_BLOB_DEFAULT_CONNECTION_IDLE_TIMEOUT_MS = 1000,
   KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS = 128,
   KYTESTORE_BLOB_MAX_INFLIGHT_RPCS = 65536,
   // Largest useful per-disk setting. Any larger positive hint is clipped to the SDK-wide RPC depth.
@@ -83,8 +84,8 @@ typedef struct {
 typedef struct {
   uint32_t read_timeout_ms;   // End-to-end PRead and MultiPRead budget. Zero selects 300 milliseconds.
   uint32_t write_timeout_ms;  // Append admission and transmission budget. Zero selects 300 milliseconds.
-  uint32_t
-      connections_per_disk;  // Concurrent RPC lanes per disk. Each may cache one socket per RTC. Zero selects eight.
+  // Concurrent RPC lane ceiling per disk. Zero selects automatic sizing. Each lane can cache one socket per RTC.
+  uint32_t connections_per_disk;
   // Logical Blob bytes to combine across full EC stripes in one group. Zero selects 1 MiB.
   // A limit smaller than two stripes sends each stripe separately. A single stripe is never split by this limit.
   uint32_t max_ec_append_batch_bytes;
@@ -202,6 +203,12 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_resou
     kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
     kytestore_transport_protocol_t transport_protocol, kytestore_rdma_params_t params, uint32_t cpu_budget,
     kytestore_blob_client_t** client);
+// Same resource policy with an explicit idle timeout for CS data lanes and their additional RTC sockets.
+// A zero timeout selects the default (1000 ms). Only idle resources are reclaimed.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_client_init_with_connection_pool(
+    kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
+    kytestore_transport_protocol_t transport_protocol, kytestore_rdma_params_t params, uint32_t cpu_budget,
+    uint32_t connection_idle_timeout_ms, kytestore_blob_client_t** client);
 // Discover a live RDMA disk, negotiate a fresh data lane and keep it for this SDK. Optional output describes that lane.
 // Requires RDMA. A fallback TCP connection cannot satisfy an explicit probe.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_probe_and_set_params(kytestore_blob_client_t* client,

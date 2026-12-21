@@ -11,7 +11,7 @@ try (var client = BlobClient.connect("127.0.0.1:9700", options)) {
 }
 ```
 
-The native SDK sizes its network pool for up to four CPUs and a 512 MiB managed-memory budget. The snapshot includes `io-threads` and `io-workers-per-disk` before the first connection opens. See [network worker sizing](configuration.md#size-blob-sdk-network-workers).
+The native SDK sizes its network pool for up to four CPUs and a 512 MiB managed-memory budget. The snapshot includes `io-threads`, `io-workers-per-disk`, `connections-per-disk` and `connection-idle-timeout-ms` before the first connection opens. With four workers the default allows up to 24 concurrent RPC lanes per disk, shared across handles. The SDK opens lanes on demand and releases idle ones after one second. Chain `.withConnectionPool(0, 5000)` to keep automatic sizing and extend the window to five seconds. Use a positive first argument to set the per-disk limit explicitly. See [network worker sizing](configuration.md#size-blob-sdk-network-workers).
 
 ## Select RDMA queue settings
 

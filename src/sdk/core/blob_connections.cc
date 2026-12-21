@@ -193,7 +193,7 @@ Status BlobConnections::EnsurePool() {
   if (bytes > UINT64_MAX / threads_ || !charge.TryGrow(threads_ * bytes))
     return {KYTESTORE_OUT_OF_MEMORY, "network thread budget exhausted"};
   kytestore_io_pool* pool = nullptr;
-  const auto code = kytestore_io_pool_create_elastic(threads_, depth_, kIdleStreamUs, &pool);
+  const auto code = kytestore_io_pool_create_elastic(threads_, depth_, idle_us_, &pool);
   if (code) return {code, "network thread startup failed"};
   pool_.reset(pool);
   pool_charge_ = std::move(charge);

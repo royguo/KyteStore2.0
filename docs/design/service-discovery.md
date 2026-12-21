@@ -37,7 +37,7 @@ max-inflight-rpcs: 128
 | C11 | `kytestore_blob_client_init_from_file(path, &client)` with a borrowed string view and an initially null client | Set `kytestore_blob_sdk_options_t.coordinator_endpoints` and call `kytestore_blob_client_init`. Use `kytestore_blob_client_init_with_io_options` to supply I/O options too |
 | Java 17 | `BlobClient.fromFile(Path.of("sdk.yml"))` | Call `BlobClient.connect("coordinator-a.example.net:9700,coordinator-b.example.net:9700")`. See the [Java SDK guide](../guides/java-sdk.md). |
 
-Every public SDK startup option is available in YAML. Use the public field name with hyphens in place of underscores. In addition to the fields above, the keys are `request-timeout-ms`, `read-source-timeout-ms`, `read-source-cooldown-ms`, `max-memory-bytes`, `read-timeout-ms`, `write-timeout-ms`, `connections-per-disk`, `max-ec-append-batch-bytes` and `transport-protocol`. Both entry points use the same validation, units and defaults. An explicit missing file returns `NotFound`. Invalid YAML, unknown keys or invalid option values return `InvalidArgument`. [SDK contract](sdk.md)
+Every public SDK startup option is available in YAML. Use the public field name with hyphens in place of underscores. In addition to the fields above, the keys are `request-timeout-ms`, `read-source-timeout-ms`, `read-source-cooldown-ms`, `max-memory-bytes`, `read-timeout-ms`, `write-timeout-ms`, `connections-per-disk`, `connection-idle-timeout-ms`, `max-ec-append-batch-bytes` and `transport-protocol`. Both entry points use the same validation, units and defaults. An explicit missing file returns `NotFound`. Invalid YAML, unknown keys or invalid option values return `InvalidArgument`. [SDK contract](sdk.md)
 
 ### ChunkServer data transports
 

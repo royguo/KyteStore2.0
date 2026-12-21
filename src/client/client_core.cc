@@ -859,9 +859,11 @@ struct ClientCore::Impl : ClientCoreUtil {
       next_idle_check = now + pool->idle_us;
       bool joined = false;
       for (auto& lane : lanes) {
-        if (!lane->join || lane->busy || lane->rebind) continue;
-        if (lane->idle_until > now) {
-          next_idle_check = std::min(next_idle_check, lane->idle_until);
+        if (!lane->join || lane->rebind) continue;
+        if (lane->busy || lane->idle_until > now) {
+          // An active RTC must not keep the other RTCs on this lane connected indefinitely.
+          next_idle_check = std::min(next_idle_check, lane->rpc.ExpireIdleWorkers(now, pool->idle_us));
+          if (!lane->busy) next_idle_check = std::min(next_idle_check, lane->idle_until);
           continue;
         }
         lane->Stop();

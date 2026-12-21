@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <optional>
+#include <utility>
 
 #include "client/metrics.h"
 #include "common/append_dispatch_probe.h"
@@ -48,7 +49,8 @@ struct ChunkServerClient::Impl {
   struct WorkerSocket {
     std::unique_ptr<photon::net::ISocketClient> client;  // Outlives the worker stream.
     std::unique_ptr<photon::net::ISocketStream> socket;  // Opened on first use under the lane lock.
-    uint64_t last_request_us = 0;  // Other connections on this lane can be active while this socket expires.
+    uint64_t last_request_us = 0;                        // Preflight disconnect probe before reusing the stream.
+    uint64_t idle_since_us = 0;  // Zero while binding or issuing a request, including any Photon waits.
   };
   bool batch_reads = false;                             // Confirmed by this stream on TCP BindTarget.
   RtcRoute layout;                                      // Negotiated on the primary, checked again for every secondary.
@@ -67,7 +69,9 @@ struct ChunkServerClient::Impl {
       for (const auto& w : workers) live += bool(w.socket);
       if (live) worker_sockets->fetch_sub(live, std::memory_order_relaxed);
     }
-    workers.clear();
+    // Detach the entire layout before closing sockets. A close may yield to the idle sweep.
+    std::vector<WorkerSocket> retired;
+    retired.swap(workers);
   }
   void DropFailedStream() {
     if (transport == TransportProtocol::kRDMA) failed_rdma_stream = true;
@@ -118,6 +122,7 @@ struct ChunkServerClient::Impl {
   // number of workers so a restarted disk can never inherit a stale routing table.
   Result OpenWorker(unsigned index, const PhotonWireIO::Deadline& deadline, uint64_t now) {
     auto& worker = workers[index - 1];
+    worker.idle_since_us = 0;
     // Probe this particular connection before reusing it for a mutation. A
     // closed idle socket is safe to replace only before sending any RPC bytes.
     if (worker.socket && now - worker.last_request_us >= ClientOptions::kIdlePeerProbeUs &&
@@ -266,6 +271,16 @@ struct ChunkServerClient::Impl {
     } else {
       last_request_us = now;
     }
+    // Start the idle interval on completion, never at dispatch. An error may have
+    // dropped the layout altogether, so never retain a reference across the RPC.
+    struct WorkerUse {
+      Impl& lane;
+      unsigned index;
+      ~WorkerUse() {
+        if (index && lane.worker_sockets && index <= lane.workers.size())
+          lane.workers[index - 1].idle_since_us = SystemUtil::MonotonicMicros();
+      }
+    } use{*this, index};
     Header request{};
     const auto tag = ++sequence;
     const auto tracing = wire_sampler.Select(kytestore::tracing::Context::Options(), op, source);
@@ -595,6 +610,23 @@ struct ChunkServerClient::Impl {
 ChunkServerClient::ChunkServerClient(RequestOrigin source) : impl_(std::make_unique<Impl>(source)) {}
 ChunkServerClient::~ChunkServerClient() { Close(); }
 void ChunkServerClient::TrackWorkerSockets(std::atomic<uint32_t>& count) { impl_->worker_sockets = &count; }
+uint64_t ChunkServerClient::ExpireIdleWorkers(uint64_t now, uint64_t idle_us) {
+  // The lane and dispatcher share a Photon thread. Skip the worker in flight and detach
+  // before closing so a yield cannot expose a half-closed stream to a new RPC.
+  uint64_t next = UINT64_MAX;
+  for (size_t i = 0; i < impl_->workers.size(); ++i) {
+    auto& worker = impl_->workers[i];
+    if (!worker.socket || !worker.idle_since_us) continue;
+    const auto deadline = worker.idle_since_us + idle_us;
+    if (deadline > now) {
+      next = std::min(next, deadline);
+      continue;
+    }
+    auto retired = std::exchange(worker, Impl::WorkerSocket{});
+    if (impl_->worker_sockets) impl_->worker_sockets->fetch_sub(1, std::memory_order_relaxed);
+  }
+  return next;
+}
 Result ChunkServerClient::Connect(const std::string& host, uint16_t port, uint64_t timeout,
                                   const ChunkServerTarget& expected, ChunkServerTarget* observed) {
   return Connect({host, port}, TransportProtocol::kTCP, timeout, expected, observed);

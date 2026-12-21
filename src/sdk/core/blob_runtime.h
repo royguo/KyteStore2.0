@@ -7,11 +7,11 @@
 namespace kytestore::blob {
 struct BlobRuntime : std::enable_shared_from_this<BlobRuntime> {
   BlobRuntime(std::vector<ChunkServerEndpoint> coordinators, const kytestore_blob_sdk_options_t& options,
-              kytestore_blob_io_options_t io = {}, TransportProtocol transport_protocol = TransportProtocol::kTCP,
-              kytestore_rdma_params_t rdma = {}, bool distribute_reads = false)
+              kytestore_blob_io_options_t io, TransportProtocol transport_protocol, kytestore_rdma_params_t rdma,
+              BlobIoPlan::Disk disk)
       : memory(options.max_memory_bytes ? options.max_memory_bytes : KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES),
         base(memory),
-        metrics(distribute_reads),
+        metrics(disk.distribute_reads),
         directory(
             memory, std::move(coordinators),
             options.request_timeout_ms ? options.request_timeout_ms : uint32_t{KYTESTORE_BLOB_DEFAULT_TIMEOUT_MS}),
@@ -28,7 +28,7 @@ struct BlobRuntime : std::enable_shared_from_this<BlobRuntime> {
                                               : uint32_t{KYTESTORE_BLOB_DEFAULT_READ_SOURCE_COOLDOWN_MS},
               options.io_threads ? options.io_threads : uint32_t{KYTESTORE_BLOB_DEFAULT_IO_THREADS},
               options.max_inflight_rpcs ? options.max_inflight_rpcs : uint32_t{KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS},
-              io.connections_per_disk, transport_protocol, rdma, distribute_reads),
+              disk, transport_protocol, rdma),
         sessions(directory, memory) {
     base.Grow(sizeof(BlobRuntime) + 1024 + 8 * options.coordinator_endpoints.size);
   }

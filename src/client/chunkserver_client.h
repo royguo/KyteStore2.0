@@ -24,6 +24,8 @@ class ChunkServerClient {
   ~ChunkServerClient();
   // Set on lane construction. The SDK pool outlives all of its lanes.
   void TrackWorkerSockets(std::atomic<uint32_t>& count);
+  // Only the owner dispatcher calls this. Return the earliest remaining idle deadline, or UINT64_MAX.
+  uint64_t ExpireIdleWorkers(uint64_t now, uint64_t idle_us);
   ChunkServerClient(const ChunkServerClient&) = delete;
   ChunkServerClient& operator=(const ChunkServerClient&) = delete;
   Result Connect(const std::string& host, std::uint16_t port,

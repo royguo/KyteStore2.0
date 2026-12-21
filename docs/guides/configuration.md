@@ -134,6 +134,12 @@ The C++ equivalents are `SdkOptions::cpu_budget` and `SdkOptions::max_memory_byt
 
 Check `io-threads` and `io-workers-per-disk` in the configuration snapshot. The first shows the network pool size. The second shows the maximum number of workers that can serve one disk. The SDK divides `connections-per-disk` among them and opens streams on demand. Set `io-threads` explicitly to limit parallelism further. An override above the CPU, memory or RPC budget fails initialization. Omit `cpu-budget` to retain one dispatcher per disk and the previous pool sizing.
 
+With four resolved workers, the example allows up to 24 concurrent RPC lanes per disk. The SDK creates lanes on demand and shares them across handles. Omitting `connections-per-disk` or setting it to zero selects six per worker up to 24 with a CPU budget, or eight without one. A positive setting overrides this calculation. In both cases `max-inflight-rpcs` caps the result.
+
+Set `connection-idle-timeout-ms` to adjust the reuse window. The default is 1,000 ms, including when set to zero. An idle secondary RTC socket can close while another RTC is busy. An idle lane releases its primary connection, remaining sockets and stack. A new request reopens the lane automatically. Check `kytestore_sdk_blob_disk_stream_handlers` and `kytestore_sdk_blob_disk_rtc_extra_sockets` for actual usage. The lane ceiling and socket count can differ on multi-RTC disks.
+
+In C++ set `connections_per_disk` and `connection_idle_timeout_ms` in `SdkOptions`. In C use `kytestore_blob_client_init_with_connection_pool` with `io.connections_per_disk` and the timeout in milliseconds. In Java call `options.withConnectionPool(0, 5000)` for automatic sizing and a five-second window.
+
 These settings bound CS network workers and managed SDK memory. Allow additional capacity for application threads, process-wide executors, stream stacks and sockets. See the [SDK resource model](../design/sdk.md) for sizing and metrics.
 
 ## Inspect an embedded client

@@ -21,6 +21,8 @@ int Entry(int argc, char** argv) {
         "io-threads: 1\nio-threads: 2", "coordinator-endpoints: coordinator:9\n---\n{}", "io-threads: [1]",
         "- not-a-mapping", "coordinator-endpoints: 'coordinator:9'\nconnections-per-disk: -1",
         "coordinator-endpoints: 'coordinator:9'\ntransport-protocol: UDP",
+        "coordinator-endpoints: 'coordinator:9'\nconnection-idle-timeout-ms: -1",
+        "coordinator-endpoints: 'coordinator:9'\nconnection-idle-timeout-ms: 4294967296",
         "coordinator-endpoints: 'coordinator:9'\nread-timeout-ms: 4294967296",
         "coordinator-endpoints: 'coordinator:9'\nrdma-max-sge: -1",
         "coordinator-endpoints: 'coordinator:9'\nrdma-direct-depth: 4294967296",
@@ -57,11 +59,20 @@ int Entry(int argc, char** argv) {
   assert(defaults.InitializeFromFile(path).ok());
   assert(defaults.GetConfigJson(json).ok() && json.find(R"("name":"io-threads","value":"2")") != json.npos);
   assert(json.find(R"("name":"io-workers-per-disk","value":"1")") != json.npos);
-  std::ofstream(path, std::ios::app)
-      << "cpu-budget: 6\nmax-memory-bytes: 536870912\nmax-inflight-rpcs: 3\nconnections-per-disk: 2\n";
+  assert(json.find(R"("name":"connections-per-disk","value":"8")") != json.npos);
+  assert(json.find(R"("name":"connection-idle-timeout-ms","value":"1000")") != json.npos);
+  std::ofstream(path, std::ios::app) << "cpu-budget: 4\nconnection-idle-timeout-ms: 0\n";
+  Sdk budget;
+  assert(budget.InitializeFromFile(path).ok());
+  assert(budget.GetConfigJson(json).ok());
+  assert(json.find(R"("name":"connections-per-disk","value":"24")") != json.npos);
+  assert(json.find(R"("name":"connection-idle-timeout-ms","value":"1000")") != json.npos);
+  std::ofstream(path) << "coordinator-endpoints: '127.0.0.1:1'\nconnection-idle-timeout-ms: 4567\n"
+                      << "cpu-budget: 6\nmax-memory-bytes: 536870912\nmax-inflight-rpcs: 3\nconnections-per-disk: 2\n";
   Sdk automatic;
   assert(automatic.InitializeFromFile(path).ok());
   assert(automatic.GetConfigJson(json).ok());
+  assert(json.find(R"("name":"connection-idle-timeout-ms","value":"4567","source":"file")") != json.npos);
   assert(json.find(R"("name":"io-threads","value":"3")") != json.npos);
   assert(json.find(R"("name":"io-workers-per-disk","value":"2")") != json.npos);
   assert(automatic.GetMetricsText(metrics).ok() && metrics.find("kytestore_sdk_blob_io_threads 0\n") != metrics.npos);

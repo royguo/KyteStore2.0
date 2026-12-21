@@ -37,7 +37,16 @@ public final class BlobClient implements AutoCloseable {
     public record Options(int requestTimeoutMs, int readSourceTimeoutMs, int readSourceCooldownMs, long maxMemoryBytes,
                           int ioThreads, int maxInflightRpcs, int readTimeoutMs, int writeTimeoutMs,
                           int connectionsPerDisk, int maxEcAppendBatchBytes, TransportProtocol transportProtocol,
-                          int rdmaMaxSge, int rdmaDirectDepth, ChunkCache chunkCache, int cpuBudget) {
+                          int rdmaMaxSge, int rdmaDirectDepth, ChunkCache chunkCache, int cpuBudget,
+                          int connectionIdleTimeoutMs) {
+        public Options(int requestTimeoutMs, int readSourceTimeoutMs, int readSourceCooldownMs, long maxMemoryBytes,
+                       int ioThreads, int maxInflightRpcs, int readTimeoutMs, int writeTimeoutMs,
+                       int connectionsPerDisk, int maxEcAppendBatchBytes, TransportProtocol transportProtocol,
+                       int rdmaMaxSge, int rdmaDirectDepth, ChunkCache chunkCache, int cpuBudget) {
+            this(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, maxMemoryBytes, ioThreads, maxInflightRpcs,
+                 readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes, transportProtocol,
+                 rdmaMaxSge, rdmaDirectDepth, chunkCache, cpuBudget, 0);
+        }
         public Options(int requestTimeoutMs, int readSourceTimeoutMs, int readSourceCooldownMs, long maxMemoryBytes,
                           int ioThreads, int maxInflightRpcs, int readTimeoutMs, int writeTimeoutMs,
                           int connectionsPerDisk, int maxEcAppendBatchBytes, TransportProtocol transportProtocol,
@@ -69,24 +78,30 @@ public final class BlobClient implements AutoCloseable {
         public Options withTransportProtocol(TransportProtocol transportProtocol) {
             return new Options(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, maxMemoryBytes, ioThreads,
                                maxInflightRpcs, readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes,
-                               transportProtocol, rdmaMaxSge, rdmaDirectDepth, chunkCache, cpuBudget);
+                               transportProtocol, rdmaMaxSge, rdmaDirectDepth, chunkCache, cpuBudget, connectionIdleTimeoutMs);
         }
         /** Request scatter width and in-flight depth for this client. Each zero selects automatic sizing. */
         public Options withRdmaParams(int maxSge, int directDepth) {
             return new Options(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, maxMemoryBytes, ioThreads,
                                maxInflightRpcs, readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes,
-                               transportProtocol, maxSge, directDepth, chunkCache, cpuBudget);
+                               transportProtocol, maxSge, directDepth, chunkCache, cpuBudget, connectionIdleTimeoutMs);
         }
         public Options withChunkCache(ChunkCache cache) {
             return new Options(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, maxMemoryBytes, ioThreads,
                                maxInflightRpcs, readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes,
-                               transportProtocol, rdmaMaxSge, rdmaDirectDepth, cache, cpuBudget);
+                               transportProtocol, rdmaMaxSge, rdmaDirectDepth, cache, cpuBudget, connectionIdleTimeoutMs);
         }
         /** Bound CS network workers and managed memory. Zero IO threads selects automatic sizing. */
         public Options withResources(int cpus, long memoryBytes) {
             return new Options(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, memoryBytes, ioThreads,
                                maxInflightRpcs, readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes,
-                               transportProtocol, rdmaMaxSge, rdmaDirectDepth, chunkCache, cpus);
+                               transportProtocol, rdmaMaxSge, rdmaDirectDepth, chunkCache, cpus, connectionIdleTimeoutMs);
+        }
+        /** Per-disk lane ceiling and idle timeout. Zero selects automatic sizing and the native timeout. */
+        public Options withConnectionPool(int lanes, int idleTimeoutMs) {
+            return new Options(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, maxMemoryBytes, ioThreads,
+                               maxInflightRpcs, readTimeoutMs, writeTimeoutMs, lanes, maxEcAppendBatchBytes,
+                               transportProtocol, rdmaMaxSge, rdmaDirectDepth, chunkCache, cpuBudget, idleTimeoutMs);
         }
         public static final Options DEFAULT = new Options(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         public Options {
@@ -94,7 +109,8 @@ public final class BlobClient implements AutoCloseable {
             Objects.requireNonNull(chunkCache);
             if (cpuBudget < 0 || requestTimeoutMs < 0 || readSourceTimeoutMs < 0 || readSourceCooldownMs < 0 || maxMemoryBytes < 0 ||
                 ioThreads < 0 || maxInflightRpcs < 0 || readTimeoutMs < 0 || writeTimeoutMs < 0 ||
-                connectionsPerDisk < 0 || maxEcAppendBatchBytes < 0 || rdmaMaxSge < 0 || rdmaDirectDepth < 0)
+                connectionsPerDisk < 0 || maxEcAppendBatchBytes < 0 || rdmaMaxSge < 0 || rdmaDirectDepth < 0 ||
+                connectionIdleTimeoutMs < 0)
                 throw new IllegalArgumentException("Negative SDK option");
         }
     }
@@ -180,11 +196,12 @@ public final class BlobClient implements AutoCloseable {
     public static BlobClient connect(String coordinatorEndpoints, Options options) {
         var client = new BlobClient();
         var cache = options.chunkCache;
-        client.peer = Native.connectWithResources(coordinatorEndpoints.getBytes(StandardCharsets.UTF_8), options.requestTimeoutMs,
+        client.peer = Native.connectWithConnectionPool(coordinatorEndpoints.getBytes(StandardCharsets.UTF_8), options.requestTimeoutMs,
                 options.readSourceTimeoutMs, options.readSourceCooldownMs, options.maxMemoryBytes, options.ioThreads,
                 options.maxInflightRpcs, options.readTimeoutMs, options.writeTimeoutMs, options.connectionsPerDisk,
                 options.maxEcAppendBatchBytes, options.transportProtocol.code, options.rdmaMaxSge, options.rdmaDirectDepth,
-                BlobName.of(cache.directory.toString()).nativeBytes(), cache.capacityBytes, cache.blockBytes, cache.policy.code, options.cpuBudget);
+                BlobName.of(cache.directory.toString()).nativeBytes(), cache.capacityBytes, cache.blockBytes, cache.policy.code,
+                options.cpuBudget, options.connectionIdleTimeoutMs);
         return client;
     }
     public static BlobClient fromFile(Path yaml) {

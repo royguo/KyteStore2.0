@@ -126,6 +126,12 @@ int main(void) {
   assert(kytestore_blob_client_init_with_io_options(sdk_options, io, &client).code == KYTESTORE_OK);
   kytestore_blob_client_release(client);
   client = NULL;
+  assert(kytestore_blob_client_init_with_connection_pool(sdk_options, io, (kytestore_blob_cache_options_t){0},
+                                                         KYTESTORE_TRANSPORT_TCP, (kytestore_rdma_params_t){0}, 2, 37,
+                                                         &client)
+             .code == KYTESTORE_OK);
+  kytestore_blob_client_release(client);
+  client = NULL;
   const kytestore_transport_protocol_t protocol = KYTESTORE_TRANSPORT_RDMA;
   assert(
       kytestore_blob_client_init_with_transport(sdk_options, io, (kytestore_blob_cache_options_t){0}, protocol, &client)
