@@ -57,6 +57,20 @@ class DevProfileTest(unittest.TestCase):
         path, = (self.root / "dev-runs").glob("*/state.json")
         return path
 
+    def test_runtime_five(self):
+        options = ["--experiment", "runtime-five"]
+        spec = dev.spec_from(self.args(*options))
+        self.assertEqual(spec["ttl_minutes"], 55)
+        self.assertEqual({name: r["count"] for name, r in spec["roles"].items()},
+                         {"store": 3, "meta": 1, "client": 1})
+        self.assertEqual(spec["steps"][0]["role"], "*")
+        self.assertEqual(spec["steps"][0]["name"], "preflight")
+        self.assertTrue(all(not role["erdma"] for role in spec["roles"].values()))
+        override = dev.spec_from(self.args(*options, "--role", "client=1@ecs.c9i.16xlarge"))
+        self.assertEqual(override["roles"]["client"]["sku"], "ecs.c9i.16xlarge")
+        self.assertEqual(spec["roles"]["client"]["sku"], "ecs.g9i.16xlarge")
+        self.cloud.launch_batch.assert_not_called()
+
     def test_explicit_approval_and_one_time_execution(self):
         self.invoke()
         self.factory.assert_not_called()

@@ -8,7 +8,6 @@
 #include <numeric>
 #include <optional>
 #include <random>
-#include <thread>
 #include <type_traits>
 
 #include "codec.h"
@@ -16,6 +15,7 @@
 #include "components/batch_index.h"
 #include "components/peer_call.h"
 #include "components/runtime_call.h"
+#include "components/runtime_mutex.h"
 #include "format/bootstrap.h"
 #include "peer_bootstrap.h"
 #include "protocol.h"
@@ -50,7 +50,7 @@ class InodeClient::Impl : public ReadTransport {
   Options options;                                // Copied once before registration.
   std::atomic<uint64_t> space_queries{0}, space_hits{0}, space_failures{0},
       space_incomplete{0};                          // Diagnostic counters.
-  std::mutex space_mutex;                           // Collapse simultaneous refreshes without locking file operations.
+  components::RuntimeMutex space_mutex;             // Collapse simultaneous refreshes without locking file operations.
   SpaceUsage cached_space;                          // Only complete reports are eligible for reuse.
   uint64_t space_owner = 0;                         // Invalidate immediately when the local CO snapshot changes.
   std::chrono::steady_clock::time_point sampled{};  // Local monotonic receipt time.
@@ -315,14 +315,16 @@ class InodeClient::Impl : public ReadTransport {
     if (result.extents.empty()) return {};
     // The SDK queue waits for Blob IO after the Peer completion callback returns.
     // A retired address gets exactly one fresh location lookup and direct CS read.
-    auto s = data.Read(
-        *blob, filesystem, shard, req, result, batches,
-        [&](Reply& fresh) {
-          if (refresh) return Error(KYTESTORE_UNAVAILABLE);
-          return Send(shard, req.op, !req.batch.empty(), {}, fresh, &req, nullptr, {}, true);
-        },
-        [&](const Reply& checked) { tokens->Learn(shard, ticket, req, checked, filesystem.segment_bytes); },
-        [&](std::span<const ReadExtent> failed) { tokens->FailedRead(shard, req, failed); });
+    auto s = components::RuntimeCall(runtime, [&] {
+      return data.Read(
+          *blob, filesystem, shard, req, result, batches,
+          [&](Reply& fresh) {
+            if (refresh) return Error(KYTESTORE_UNAVAILABLE);
+            return Send(shard, req.op, !req.batch.empty(), {}, fresh, &req, nullptr, {}, true);
+          },
+          [&](const Reply& checked) { tokens->Learn(shard, ticket, req, checked, filesystem.segment_bytes); },
+          [&](std::span<const ReadExtent> failed) { tokens->FailedRead(shard, req, failed); });
+    });
     // An invalid frame can never identify the affected handles reliably.
     if (s.code == KYTESTORE_PROTOCOL_ERROR) tokens->Forget(shard);
     return s;
@@ -789,7 +791,8 @@ Status InodeClient::StatFS(FilesystemUsage& out) const {
   auto ticket = impl_->admission.Try(Impl::kCallBytes);
   if (!ticket) return impl_->Reject();
   kytestore::NamespaceUsage usage{};
-  auto s = impl_->blob->GetNamespaceUsage(impl_->filesystem.namespace_id, usage);
+  auto s = components::RuntimeCall(
+      impl_->runtime, [&] { return impl_->blob->GetNamespaceUsage(impl_->filesystem.namespace_id, usage); });
   if (s.ok()) out = {usage.logical_bytes, usage.physical_bytes};
   return s;
 }

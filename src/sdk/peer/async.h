@@ -1,8 +1,6 @@
 #pragma once
-#include <condition_variable>
 #include <list>
 #include <map>
-#include <thread>
 
 #include "sdk/peer/pool.h"
 #include "sdk/peer/worker.h"
@@ -10,12 +8,12 @@
 namespace kytestore::blob::peer {
 class Runtime;
 
-// The reactor alone touches active pipelines. Native peers start it on demand.
+// The reactor alone touches active pipelines.
 // A channel belongs exclusively to the reactor until all its frames drain.
 class Async {
  public:
   explicit Async(Runtime& owner) : owner_(owner) {}
-  Status Start(BlobRuntime* runtime = nullptr);
+  Status Start(BlobRuntime* runtime, bool on_demand);
   Status Submit(const Member&, Message, std::string_view, Deadline, kytestore_peer_completion_t);
   void Interrupt() noexcept;
   void Join() noexcept;
@@ -58,13 +56,13 @@ class Async {
   kytestore_status_t Advance(uint64_t, Pipeline&, uint32_t);
   Runtime& owner_;                    // Owns routes and pool through Join.
   std::mutex mutex_;                  // Protects admission and queue handoffs, never held across callbacks.
-  std::condition_variable lookup_;    // Resolver wakeup on a cold on-demand route.
+  BlobCondition lookup_;              // Resolver wakeup on a cold on-demand route.
   std::atomic<bool> stopped_{false};  // Terminal even before the first submission.
   std::atomic<size_t> count_{0};      // All admitted calls, including unresolved and partially sent.
   Queue unresolved_, ready_;          // Waiting for discovery or ready to enter a pipeline.
   Socket poller_, wake_;              // epoll and nonblocking eventfd, live through thread shutdown.
   Worker io_;                         // Shared or native reactor.
-  std::thread resolver_;              // The optional resolver isolates Coordinator latency from TCP progress.
+  Worker resolver_;                   // The optional resolver isolates Coordinator latency from TCP progress.
   Active active_;                     // I/O thread only. Registration IDs protect against descriptor reuse.
   uint64_t next_ = 1;                 // ID zero is reserved for wake_.
 };

@@ -81,9 +81,10 @@ void Service::RecordChanges(std::span<Job*> jobs, ChangedInodes& published, cons
     const auto& r = job->request;
     if (!UpdatesReadView(r)) continue;
     changed = true;
-    // PublishData runs alone. The filesystem collected the already validated
-    // transfer rows or aligned headers, never a list supplied by the caller.
-    if (r.op == Op::PublishData && jobs.size() == 1) break;
+    // These jobs run alone. The filesystem records validated transfers or
+    // live GC relocations. An empty or overflowing list still resets the
+    // shard, including maintenance turns that replay a crashed writer.
+    if ((r.op == Op::PublishData || r.op == Op::Maintain) && jobs.size() == 1 && !job->code) break;
     if (!EditsOneFile(r)) return readers_.Reset(next);
     published.Add(r.parent);
   }

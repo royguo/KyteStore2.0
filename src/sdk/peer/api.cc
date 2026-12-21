@@ -4,7 +4,7 @@
 #include "sdk/peer/runtime.h"
 
 struct kytestore_peer {
-  kytestore::blob::peer::Runtime runtime;  // Owns all peer threads, connections and registration.
+  kytestore::blob::peer::Runtime runtime;  // Owns the peer loops, connections and registration.
 };
 namespace kytestore::blob::peer {
 template <class F>

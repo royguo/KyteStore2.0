@@ -120,6 +120,8 @@ static int Trial(int argc, char** argv) {
   o.async_read_depth = std::max<uint32_t>(32, jobs * depth);
   o.async_write_depth = std::max<uint32_t>(32, jobs * depth);
   o.async_read_workers = EnvironmentNumber("NEOFS_BENCH_READ_WORKERS", 0);
+  o.async_write_workers = EnvironmentNumber("NEOFS_BENCH_WRITE_WORKERS", 0);
+  o.batch_parallelism = EnvironmentNumber("NEOFS_BENCH_BATCH_PARALLELISM", 0);
   Client sdk;
   Check(sdk.Open(o), "open");
   FilesystemInfo fs;
@@ -312,6 +314,8 @@ static int Trial(int argc, char** argv) {
       "{\"phase\":\"%s\",\"start_ms\":%ld,\"elapsed_us\":%lu,\"jobs\":%lu,\"depth\":%lu,\"size_mib\":%lu,\"ops\":%lu,"
       "\"calls\":%lu,\"bytes\":%lu,\"total_us\":%lu,\"max_us\":%lu",
       phase.c_str(), wall, elapsed, jobs, depth, mib, sum.ops, sum.calls, sum.bytes, sum.total_us, sum.max_us);
+  std::printf(",\"read_workers\":%u,\"write_workers\":%u,\"batch_parallelism\":%u", after.settings.async_read_workers,
+              after.settings.async_write_workers, after.parallelism);
   std::printf(",\"final_fsync_us\":%lu", rw || seqw ? elapsed - foreground : 0);
 #define NEOFS_FIELD(name) std::printf(",\"" #name "\":%lu", after.name - before.name)
   NEOFS_FIELD(peer_rpcs);

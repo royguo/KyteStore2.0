@@ -1698,6 +1698,45 @@ static void ReaderWindow() {
 
 // The durable writer token and the volatile mapping authorization have
 // different lifetimes. Dropping a renewal reply must not change that rule.
+// The first cleaner window covers two files. The tail is still live, and
+// "other" was overwritten into a different Blob. Neither belongs in this delta.
+static void CleanerReaderProof() {
+  Memory disk;
+  Config config;
+  config.capacity = 256 * (kMaxFileBytes + kDataHeader);
+  Service service(config, disk);
+  OK(service.Start(7, {}));
+  const std::string block(kMaxRangeBytes, 'a');
+  for (auto name : {"first", "second", "tail", "other"}) {
+    Call(service, {Op::Create, kRoot, name});
+    Call(service, {Op::PWrite, kRoot, name, 0, block});
+  }
+  Call(service, {Op::PWrite, kRoot, "other", 0, std::string(kMaxRangeBytes, 'b')});
+  const auto first = Call(service, {Op::Lookup, kRoot, "first"}).entries.at(0).inode;
+  const auto second = Call(service, {Op::Lookup, kRoot, "second"}).entries.at(0).inode;
+  auto before = Call(service, {Op::SyncTokens}).data;
+  ReaderProof previous;
+  CHECK(previous.Decode(before));
+  OK(service.Maintain());
+  auto delta = Call(service, {Op::SyncTokens, kRoot, "", 0, before, kRenewChanges}).data;
+  ReaderProof next;
+  CHECK(next.Decode(std::string_view(delta).substr(0, kReaderProofBytes)));
+  CHECK(previous.SameHead(next) && next.end > previous.end);
+  ChangedInodes moved;
+  uint64_t base;
+  CHECK(next.Changes(std::string_view(delta).substr(kReaderProofBytes), base, moved));
+  CHECK(base == previous.end && moved.Files().size() == 2);
+  CHECK(std::ranges::find(moved.Files(), first) != moved.Files().end());
+  CHECK(std::ranges::find(moved.Files(), second) != moved.Files().end());
+  OK(service.Maintain());
+  OK(service.Maintain());
+  // A checkpoint replaces the head. The old proof cannot grant any handles.
+  auto reset = Call(service, {Op::SyncTokens, kRoot, "", 0, before, kRenewChanges}).data;
+  CHECK(next.Decode(reset) && !previous.SameHead(next));
+  CHECK(Call(service, {Op::PRead, kRoot, "first", 0, {}, kMaxRangeBytes}).data == block);
+  CHECK(Call(service, {Op::PRead, kRoot, "second", 0, {}, kMaxRangeBytes}).data == block);
+  CHECK(Call(service, {Op::PRead, kRoot, "other", 0, {}, kMaxRangeBytes}).data == std::string(kMaxRangeBytes, 'b'));
+}
 static void TokenHeartbeat() {
   for (bool durable : {false, true}) {
     Config config;
@@ -1831,6 +1870,7 @@ static void TokenHeartbeat() {
 int main() {
   using namespace neofs::test;
   ReaderWindow();
+  CleanerReaderProof();
   TokenHeartbeat();
   WideLookup();
   SharedFifo();

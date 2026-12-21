@@ -4,9 +4,11 @@
 #include <chrono>
 #include <stdexcept>
 
+#include "components/runtime_call.h"
+#include "components/runtime_mutex.h"
 #include "components/timed_worker.h"
+#include "peer_bootstrap.h"
 #include "runtime.h"
-#include "sdk/io/append_gate.h"
 #include "sdk/io/batch.h"
 #include "sdk/io/read_queue.h"
 #include "sdk/io/write_queue.h"
@@ -39,6 +41,52 @@ static ClientStats Limits() {
   stats.settings.max_reads_per_rpc = 8;
   stats.work_bytes = 16ull << 20;
   return stats;
+}
+
+// A plain calling thread borrows one task. A nested write/flush must
+// keep that task even if no other runtime admission slot is available.
+static void ApplicationBoundary() {
+  auto runtime = OneWorker();
+  const auto caller = std::this_thread::get_id();
+  unsigned calls = 0;
+  OK(components::RuntimeCall(runtime, [&] {
+    CHECK(runtime.CurrentWorker() == 0 && std::this_thread::get_id() != caller);
+    BlobSdkEvent progress;
+    OK(runtime.Post([progress](auto code) noexcept {
+      CHECK(!code);
+      progress.Signal();
+    }));
+    return components::RuntimeCall(runtime, [&] {
+      CHECK(runtime.CurrentWorker() == 0);
+      ++calls;
+      return progress.WaitFor(3s);
+    });
+  }));
+  CHECK(calls == 1 && Idle(runtime).plugin_completed == 2);
+  CHECK(components::RuntimeCall(runtime, []() -> Status { throw std::bad_alloc(); }).code == KYTESTORE_OUT_OF_MEMORY);
+  CHECK(components::RuntimeCall(runtime, []() -> Status { throw std::runtime_error("test"); }).code ==
+        KYTESTORE_INTERNAL);
+  OK(components::RuntimeCall(runtime, [] { return Status{}; }));
+}
+
+static void PeerRegistrationBackoff() {
+  auto runtime = OneWorker();
+  std::atomic<bool> progressed{false};
+  OK(components::RuntimeCall(runtime, [&] {
+    unsigned attempts = 0;
+    return RegisterPeer(1, [&]() -> Status {
+      if (++attempts == 1) {
+        OK(runtime.Post([&](auto code) noexcept {
+          CHECK(!code && runtime.CurrentWorker() == 0);
+          progressed = true;
+        }));
+      } else if (progressed) {
+        return {};
+      }
+      return {KYTESTORE_BUSY, {}, KYTESTORE_CONFLICT};
+    });
+  }));
+  CHECK(Idle(runtime).plugin_completed == 2 && progressed);
 }
 
 // The application, read queue, fanout and a nested dispatch all share one
@@ -97,6 +145,7 @@ static void Saturation() {
       CHECK(runtime.CurrentWorker() == 0);
       return Error(KYTESTORE_NOT_FOUND);
     });
+    CHECK(components::RuntimeCall(runtime, [] { return Status{}; }).code == KYTESTORE_BUSY);
     CHECK(queue.Point("/", "busy", 0, 1, false).get().status.code == KYTESTORE_BUSY);
     components::Fanout helpers(runtime);
     size_t visits = 0;
@@ -114,7 +163,7 @@ static void Saturation() {
     CHECK(tokens.Start(runtime).code == KYTESTORE_BUSY);
     release.Signal();
     auto stats = Idle(runtime);
-    CHECK(stats.plugin_completed == limit && stats.plugin_rejected == 5);
+    CHECK(stats.plugin_completed == limit && stats.plugin_rejected == 6);
     OK(writes.Submit(key, 0, "ok", pending, {}).get());
     CHECK(timer.Post([] { CHECK(false); }, 1h));
     OK(tokens.Start(runtime));
@@ -299,7 +348,7 @@ static void BackgroundProgress() {
 
 static void PublicationBarrier() {
   auto runtime = OneWorker();
-  AppendGate gate;
+  components::RuntimeMutex gate;
   BlobSdkEvent held, waiting, finished;
   OK(runtime.Post([&](auto code) noexcept {
     CHECK(!code);
@@ -369,6 +418,8 @@ static void CallerProgress() {
 
 int main() {
   neofs::test::CallerProgress();
+  neofs::test::ApplicationBoundary();
+  neofs::test::PeerRegistrationBackoff();
   neofs::test::Nested();
   neofs::test::Saturation();
   neofs::test::BorrowedInput();

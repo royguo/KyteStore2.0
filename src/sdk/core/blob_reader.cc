@@ -89,7 +89,13 @@ Status BlobIo::ReadSliceData(ReadAttempt& request, const ReadSlice& slice, Repli
   const bool replica = type == ReplicaType::Replica;
   const uint64_t eligible_slots = request.Eligible(slice, count, ec, replica ? &errors : nullptr);
   if (!eligible_slots) return errors.Finish({KYTESTORE_UNAVAILABLE, "no eligible source for the requested extent"});
-  const unsigned primary = !BlobValidation::IsEc(type) ? disks_.Prefer(slice, eligible_slots) : slice.slot;
+  unsigned primary = slice.slot;
+  if (!BlobValidation::IsEc(type)) {
+    const bool spread = replica && !writer_ && slice.length >= BlobReadPlanner::kBulkReadBytes &&
+                        !std::has_single_bit(eligible_slots) && !disks_.HasCoolingDisks();
+    primary = spread ? BlobReadPlanner::BulkReplica(eligible_slots, disks_.ReadAffinity(), slice.group_id, slice.offset)
+                     : disks_.Prefer(slice, eligible_slots);
+  }
   const uint64_t alternatives = eligible_slots & ~ReadSources::Bit(primary);
   Status first;
   const bool tried_primary = eligible_slots & ReadSources::Bit(primary);

@@ -99,7 +99,28 @@ static void CheckSparseWindows() {
   assert(BlobReadPlanner::Contiguous(many, 1024, bytes, overlaps) == 1 && bytes == 1);
 }
 
+// A scan may rotate its first source only within the committed mask.
+static void BulkReplicas() {
+  using kyte::protocol::ReadSources;
+  const uint64_t mask = ReadSources::Bit(0) | ReadSources::Bit(7) | ReadSources::Bit(63);
+  uint64_t seen = 0;
+  for (uint64_t i = 0; i < 128; ++i) {
+    const auto offset = i << 20;
+    const auto slot = BlobReadPlanner::BulkReplica(mask, 37, 4, offset);
+    assert(slot == BlobReadPlanner::BulkReplica(mask, 37, 4, offset));
+    const auto chosen = ReadSources::Bit(slot);
+    assert(mask & chosen);
+    seen |= chosen;
+    const auto remaining = mask & ~chosen;
+    assert(remaining & ReadSources::Bit(BlobReadPlanner::BulkReplica(remaining, 37, 4, offset)));
+  }
+  assert(seen == mask);
+  assert(BlobReadPlanner::BulkReplica(0, 37, 4, 0) == 64);
+  assert(BlobReadPlanner::BulkReplica(ReadSources::Bit(63), UINT64_MAX, 0, 0) == 63);
+}
+
 int Entry(int, char**) {
+  BulkReplicas();
   CheckSparseWindows();
   static_assert(BlobReadPlanner::SourceBudget(300, true, false) == 150);
   static_assert(BlobReadPlanner::SourceBudget(150, true, true) == 75);

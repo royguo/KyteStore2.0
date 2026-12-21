@@ -36,6 +36,8 @@ class DataWriter {
   void Statistics(ClientStats&) const;
 
  private:
+  Status WriteOnRuntime(uint16_t, const Request&, Reply&, std::span<const Inode>, bool, bool);
+  Status FlushOnRuntime(uint16_t, OpenToken, const Request*);
   struct Stream;
   struct Job;
   struct Lane;
@@ -60,6 +62,7 @@ class DataWriter {
   Status Open(uint16_t, uint64_t owner, std::unique_ptr<Stream>&, bool durable);
   void Prefetch(uint16_t, Lane&);
   void Release(uint16_t, Stream&);
+  kytestore::BlobSdkRuntime runtime_;              // Same worker for nested append, publication and recovery IO.
   const kytestore::Sdk& sdk_;                      // Same namespace and resource budget as reads.
   const FilesystemInfo& fs_;                       // Verified superblock, immutable.
   const ShardRoutes& routes_;                      // Cached owner only, no additional CO RPC.

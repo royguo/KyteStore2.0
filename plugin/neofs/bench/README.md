@@ -32,11 +32,38 @@ Use `--parallel` with a fresh destination to exercise the multi-process launcher
 
 For a distributed asynchronous write trial, set `sdk.ASYNC_WRITES` to `1` in a copy of the profile and set the `randwrite` depth to at most 64. The launcher checks the total outstanding requests per SDK against the asynchronous queue limit. The standard profile uses blocking writers.
 
-Set `sdk.READ_WORKERS` to 0 for automatic sizing or 1–16 for a fixed number of read workers. The profile
-validator rejects larger values before launch. For 4 KiB random reads, compare completed file reads with
+Use `sdk.READ_WORKERS`, `sdk.WRITE_WORKERS` and `sdk.BATCH_PARALLELISM` to test the two SDK queues and their shared concurrency limit.
+Each accepts 0 for automatic sizing or 1–16 for an override. The resource budget can lower these limits.
+Each trial records the resolved `read_workers`, `write_workers` and `batch_parallelism` alongside its counters.
+These values count concurrent operations on the shared runtime. They do not allocate additional CPU cores.
+
+For 4 KiB random reads, compare completed file reads with
 `cs.read.request.bytes / 4096` over the same interval. One CS RPC can carry several ranges. Use
 `cs.read.backend_read.bytes` to measure physical read amplification. A direct Blob replay still runs
 through the Blob SDK. Measure a separate Chunk workload to establish the CS ceiling.
+
+### Five-node runtime trial
+
+Use [runtime-five.json](runtime-five.json) on a disposable filesystem with the
+[matching Aliyun roles](../../../docs/guides/aliyun-dev-lab.md#five-node-blob-sdk-and-neofs-lab).
+The metadata host runs one NM with four shards. The three CS hosts each serve one disk.
+The client runs one SDK with 24 CPUs and 16 GiB. The plan reserves 32 GiB of logical seed data,
+with additional space needed for replication, overwrites, ingestion, metadata and GC.
+
+Run `python3 bench/trial.py --profile bench/runtime-five.json` from the plugin directory to inspect
+the plan offline. For a live run, pass the same profile to both steps below, selecting a fresh run ID
+and report directory. Set `CO` to the Coordinator endpoint and `CLIENT_IP` to the private client address.
+
+```bash
+args=(--profile bench/runtime-five.json --binary build/neofs_trial --client 0
+      --coordinator "$CO" --ip "$CLIENT_IP" --run "$RUN_ID" --report "$REPORT_DIR")
+python3 bench/trial.py prepare "${args[@]}" &&
+  python3 bench/trial.py measure "${args[@]}" --start-ms "$(( $(date +%s) * 1000 + 15000 ))" &&
+  python3 bench/trial_report.py "$REPORT_DIR" --workers 1
+```
+
+Each 30-second slot includes a 10-second measurement. The remaining time covers startup,
+verification and cleanup. For longer trials keep using the standard [15-minute plan](trial.json).
 
 ### Distributed procedure
 

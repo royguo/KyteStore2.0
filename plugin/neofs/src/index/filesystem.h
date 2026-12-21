@@ -49,7 +49,7 @@ class FileSystem final : public Directory {
   Status DropLink(Tables&, Inode, uint64_t transaction = 0);
   Status TryRetire(Tables&, Inode, File&);
   Status ReapFile(bool& changed);
-  Status Maintain(bool force, Reply& out);
+  Status Maintain(bool force, Reply& out, ChangedInodes* published);
   uint64_t Now() const;
   Status RecoverWriters();
   Status CheckWriters(Tables&, Inode, std::optional<uint32_t> opening = std::nullopt);

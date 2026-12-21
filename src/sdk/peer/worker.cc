@@ -3,27 +3,29 @@
 #include "sdk/core/blob_runtime.h"
 
 namespace kytestore::blob::peer {
-Status Worker::Start(BlobRuntime* runtime, std::function<void()> run) {
+Status Worker::Start(BlobRuntime* runtime, std::function<void()> run, uint32_t ingress) {
   if (!runtime) {
     native_ = std::thread(std::move(run));
     return {};
   }
   // A successful enqueue alone does not promise a consumer. Report failed
   // stack allocation before publishing the peer or accepting any async calls.
-  auto code = runtime->scheduler.Post(runtime->shared_from_this(), kytestore_io_group::kPlugin,
-                                      [this, run = std::move(run)](bool started) noexcept {
-                                        if (started) {
-                                          {
-                                            std::lock_guard lock(mutex_);
-                                            ready_ = true;
-                                            changed_.notify_all();
-                                          }
-                                          run();
-                                        }
-                                        std::lock_guard lock(mutex_);
-                                        finished_ = true;
-                                        changed_.notify_all();
-                                      });
+  auto code = runtime->scheduler.Post(
+      runtime->shared_from_this(), kytestore_io_group::kPlugin,
+      [this, run = std::move(run)](bool started) noexcept {
+        if (started) {
+          {
+            std::lock_guard lock(mutex_);
+            ready_ = true;
+            changed_.notify_all();
+          }
+          run();
+        }
+        std::lock_guard lock(mutex_);
+        finished_ = true;
+        changed_.notify_all();
+      },
+      ingress == UINT32_MAX ? ingress : ingress % runtime->scheduler.Threads());
   if (code) return {code, 0};
   submitted_ = true;
   std::unique_lock lock(mutex_);

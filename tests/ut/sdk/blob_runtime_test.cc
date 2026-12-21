@@ -178,6 +178,41 @@ static void ConcurrentAdmission() {
   assert(!stats.inflight_rpcs && !stats.peak_inflight_rpcs);
 }
 
+// One scatter range crosses EOF. A stalled MS lookup must leave enough
+// deadline for the cached range, even when both share the only IO worker.
+static void PartialReadDuringControlOutage() {
+  BlobSdkEvent lookup, release, done;
+  blob_peer::BlobPeers peers(blob_peer::Fault::Healthy, "shared");
+  const auto address = peers.CoordinatorAddress();
+  Sdk sdk;
+  SdkOptions options{address};
+  options.cpu_budget = options.max_inflight_rpcs = 1;
+  options.read_timeout_ms = 800;
+  assert(sdk.Initialize(options).ok());
+  BlobHandle reader;
+  assert(sdk.OpenBlob(blob_peer::BlobPeers::kId, BlobOpenMode::ReadOnly, reader).ok());
+  BlobSdkRuntime runtime;
+  assert(sdk.GetRuntime(runtime).ok());
+  peers.SetMapHook([lookup, release] {
+    lookup.Signal();
+    assert(release.WaitFor(5s).ok());
+  });
+  assert(runtime
+             .Post([&reader, release, done](auto code) noexcept {
+               assert(!code);
+               char missing[2]{}, present = 0;
+               BlobReadRange ranges[] = {{5, missing, 2}, {1, &present, 1}};
+               auto result = reader.MultiPRead(ranges, 2);
+               release.Signal();
+               assert(!result.ok() && ranges[0].status.code && !ranges[0].bytes_read);
+               assert(!ranges[1].status.code && ranges[1].bytes_read == 1 && present == 'h');
+               done.Signal();
+             })
+             .ok());
+  assert(lookup.WaitFor(3s).ok() && done.WaitFor(3s).ok());
+  assert(reader.Close().ok());
+}
+
 // A missing MS response must not stall the only worker, even with a single
 // physical RPC slot. Release it from a sibling, never from a timeout.
 static void ParkControl() {
@@ -313,6 +348,7 @@ int Entry(int, char**) {
   Admission();
   ConcurrentAdmission();
   ParkControl();
+  PartialReadDuringControlOutage();
   SynchronousRead();
   RepeatedNotifications();
   Lifetime();

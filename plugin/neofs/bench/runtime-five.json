@@ -1,0 +1,27 @@
+{
+  "client_hosts": 1,
+  "processes": 1,
+  "vcpu": 64,
+  "memory_mib": 262144,
+  "metadata_hosts": 1,
+  "storage_hosts": 3,
+  "disks_per_host": 1,
+  "shards": 4,
+  "format": ["--shards=4", "--segments=16", "--segment-bytes=4294967296"],
+  "owner": ["--cpus=6", "--memory-mib=8192", "--shard=0,1,2,3", "--gc-ms=1000",
+            "--lease-ms=6000", "--trace-every=2048"],
+  "file_mib": 2048,
+  "sdk": {
+    "SDK_CPUS": 24, "SDK_MEMORY_MIB": 16384, "ASYNC_WRITES": 1, "NM_STATS": 1
+  },
+  "trace_every": 1024,
+  "slot_seconds": 30,
+  "measure_seconds": 10,
+  "phases": [
+    {"phase": "randread", "jobs": 16, "depth": 64},
+    {"phase": "seqread", "jobs": 16, "depth": 1},
+    {"phase": "randwrite", "jobs": 16, "depth": 32},
+    {"phase": "seqwrite", "jobs": 16, "depth": 1},
+    {"phase": "ingest", "jobs": 8, "depth": 1, "batch": 64}
+  ]
+}

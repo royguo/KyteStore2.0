@@ -1,0 +1,10 @@
+{
+  "name": "runtime-five",
+  "ttl_minutes": 55,
+  "roles": {
+    "store": {"count": 3, "sku": "ecs.i4.2xlarge"},
+    "meta": {"count": 1, "sku": "ecs.c9i.2xlarge"},
+    "client": {"count": 1, "sku": "ecs.g9i.16xlarge"}
+  },
+  "steps": [{"name": "preflight", "role": "*", "script": "runtime_five.py"}]
+}
