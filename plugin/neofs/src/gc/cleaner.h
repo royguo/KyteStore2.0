@@ -1,5 +1,6 @@
 #pragma once
 
+#include "format/reader_proof.h"
 #include "gc/policy.h"
 #include "index/files.h"
 
@@ -34,6 +35,6 @@ struct Progress {
 
 // Step borrows the owner's storage for a single turn. AfterCommit must also
 // run on ordinary rotations, which can publish pending retirements for free.
-Status Step(Progress&, const Config&, Journal&, DataLog&, bool force, uint64_t now_ms);
+Status Step(Progress&, const Config&, Journal&, DataLog&, bool force, uint64_t now_ms, ChangedInodes* moved);
 Status AfterCommit(Progress&, Journal&, bool rotated);
 }  // namespace neofs::gc

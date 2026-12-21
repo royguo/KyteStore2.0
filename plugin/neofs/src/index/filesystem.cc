@@ -476,7 +476,7 @@ Status FileSystem::Apply(const Request& r, Reply& out, ChangedInodes* published)
     auto now = Now();
     if (journal_.blobs.Expire(now)) data_.ReconsiderGarbage();
   }
-  if (r.op == Op::Maintain) return Maintain(r.limit != 0, out);
+  if (r.op == Op::Maintain) return Maintain(r.limit != 0, out, published);
   if (r.op == Op::ReadRanges) {
     const Request* one = &r;
     return RangeBatch({&one, 1}, out);

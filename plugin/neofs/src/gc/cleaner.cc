@@ -46,7 +46,7 @@ static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force,
 }
 
 static Status Move(const Scan& scan, const Config& config, Tables& t, DataLog& data, std::string_view chunk,
-                   uint64_t& scanned, uint64_t& copied) {
+                   uint64_t& scanned, uint64_t& copied, ChangedInodes* moved) {
   RecordWindow window;
   if (!ParseWindow(chunk, config.shard, window)) return BadRecord();
   // Gather each distinct inode leaf in one bounded batch. Retain those
@@ -99,11 +99,15 @@ static Status Move(const Scan& scan, const Config& config, Tables& t, DataLog& d
   // AppendMany overwrites the address slots. Preserve the exact old
   // mapping in the new order for Relocate's check before retiring it.
   for (size_t i = 0; i < writes.size(); ++i) old[i] = *writes[i].address;
-  return files.Relocate(std::span(old).first(writes.size()), writes);
+  auto s = files.Relocate(std::span(old).first(writes.size()), writes);
+  // Only validated forward addresses were rewritten. Stale reverse records
+  // in the same window must not invalidate unrelated open handles.
+  if (s.ok() && moved) moved->Collect(writes);
+  return s;
 }
 
 static Status Stage(Progress& progress, const Config& config, Journal& journal, DataLog& data, bool force,
-                    uint64_t now_ms) {
+                    uint64_t now_ms, ChangedInodes* moved) {
   auto& scan = progress.scan;
   if (!scan.victim.low) {
     if (!scan.cursor.rank && scan.cursor.name.empty()) {
@@ -178,7 +182,7 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
       journal.Metrics().data_gc_read_bytes += scan.buffer.size();
     }
     auto bytes = std::string_view(scan.buffer).substr(scan.offset - scan.buffered_at, range.Size());
-    s = Move(scan, config, t, data, bytes, scanned, copied);
+    s = Move(scan, config, t, data, bytes, scanned, copied, moved);
     if (!s.ok()) return s;
     s = Usage(t, scan.victim, usage);
     if (!s.ok()) return s;
@@ -203,8 +207,9 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
   return {};
 }
 
-Status Step(Progress& progress, const Config& config, Journal& journal, DataLog& data, bool force, uint64_t now_ms) {
-  auto s = Stage(progress, config, journal, data, force, now_ms);
+Status Step(Progress& progress, const Config& config, Journal& journal, DataLog& data, bool force, uint64_t now_ms,
+            ChangedInodes* moved) {
+  auto s = Stage(progress, config, journal, data, force, now_ms, moved);
   if (!s.ok()) {
     // A failed window must not advance the cursor past an uncommitted
     // deletion. Preserve the durable retirement batch across a retry.

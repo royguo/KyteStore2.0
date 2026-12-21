@@ -100,7 +100,7 @@ Status FileSystem::ReapFile(bool& changed) {
 // deletes, reserve one in seventeen edits for the data cleaner, otherwise
 // fully dead Blobs may remain reachable for the entire import. Never mix
 // two private edits or their rollback boundaries in the same FIFO turn.
-Status FileSystem::Maintain(bool force, Reply& out) {
+Status FileSystem::Maintain(bool force, Reply& out, ChangedInodes* published) {
   bool replayed = false;
   auto recovered = RecoverStreams(replayed);
   if (!recovered.ok()) return recovered;
@@ -129,7 +129,7 @@ Status FileSystem::Maintain(bool force, Reply& out) {
   }
   release_turns_ = 0;
   const auto start = std::chrono::steady_clock::now();
-  auto s = gc::Step(gc_, config_, journal_, data_, force, Now());
+  auto s = gc::Step(gc_, config_, journal_, data_, force, Now(), published);
   auto& stats = journal_.Metrics();
   ++stats.data_gc_steps;
   if (!s.ok()) ++stats.data_gc_errors;
