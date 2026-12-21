@@ -20,10 +20,10 @@ kytestore_status_t kytestore_blob_runtime_plan(uint32_t cpu, uint64_t memory, ui
                                                uint32_t lanes, kytestore_blob_runtime_plan_t* out) {
   using kytestore::blob::BlobIoPlan;
   if (!out || depth > KYTESTORE_BLOB_MAX_INFLIGHT_RPCS) return KYTESTORE_INVALID_ARGUMENT;
-  if (!depth) depth = KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS;
   if (!memory) memory = KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES;
   const auto plan = BlobIoPlan::Resolve(cpu, memory, kytestore::SystemUtil::NativeThreadStackBytes(), depth, threads);
   if (!plan.threads) return KYTESTORE_INVALID_ARGUMENT;
+  depth = plan.Inflight(depth, cpu != 0, memory);
   const auto disk = plan.PerDisk(cpu != 0, depth, lanes, 0);
   *out = {plan.threads,
           0,

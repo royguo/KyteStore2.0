@@ -70,9 +70,10 @@ static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, k
   bind("io-threads", options.io_threads, 0, "resources", "Photon workers within the remaining CPU and memory budget.")
       .Range(0, KYTESTORE_BLOB_MAX_IO_THREADS)
       .DependsOn({"cpu-budget", "max-memory-bytes", "max-inflight-rpcs"});
-  number("max-inflight-rpcs", options.max_inflight_rpcs, KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS, "resources",
-         "Maximum concurrent physical RPCs.")
-      .Range(0, KYTESTORE_BLOB_MAX_INFLIGHT_RPCS);
+  bind("max-inflight-rpcs", options.max_inflight_rpcs, 0, "resources",
+       "Physical CS RPC budget across all disks. Zero sizes from CPU and memory, or 128 without a CPU budget.")
+      .Range(0, KYTESTORE_BLOB_MAX_INFLIGHT_RPCS)
+      .DependsOn({"cpu-budget", "max-memory-bytes"});
   number("read-timeout-ms", io.read_timeout_ms, KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS, "network",
          "End-to-end PRead and MultiPRead deadline.", "ms");
   number("write-timeout-ms", io.write_timeout_ms, KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS, "network",
@@ -98,7 +99,12 @@ static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, k
                                         options.max_inflight_rpcs, options.io_threads);
   if (!plan.threads) return invalid;
   r.At("io-threads").Effective([&] { return std::to_string(plan.threads); }, plan.reason);
-  const auto disk = plan.PerDisk(cpu_budget != 0, options.max_inflight_rpcs, io.connections_per_disk, idle_ms);
+  const auto depth = plan.Inflight(options.max_inflight_rpcs, cpu_budget != 0, options.max_memory_bytes);
+  r.At("max-inflight-rpcs")
+      .Effective([depth] { return std::to_string(depth); }, options.max_inflight_rpcs ? "explicit"
+                                                            : cpu_budget              ? "workers and memory"
+                                                                                      : "default");
+  const auto disk = plan.PerDisk(cpu_budget != 0, depth, io.connections_per_disk, idle_ms);
   r.At("connections-per-disk").Effective([&] { return std::to_string(disk.lanes); }, disk.reason);
   r.Observe("control-threads", 0u, 0u, "runtime", "Dedicated blocking control workers. MS and CO share the IO runtime.")
       .Source("derived")
@@ -111,6 +117,7 @@ static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, k
   // Preserve the original typed input for the registry's requested value.
   auto effective = options;
   effective.io_threads = plan.threads;
+  effective.max_inflight_rpcs = depth;
   effective.coordinator_endpoints = {seeds.data(), seeds.size()};
   cache.directory = {directory.data(), directory.size()};
   transport = protocol == "RDMA" ? KYTESTORE_TRANSPORT_RDMA : KYTESTORE_TRANSPORT_TCP;
