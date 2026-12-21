@@ -8,10 +8,11 @@
 #include <set>
 
 #include "components/batch_queue.h"
+#include "components/runtime_call.h"
+#include "components/runtime_mutex.h"
 #include "format/aligned_batch.h"
 #include "format/direct.h"
 #include "resources.h"
-#include "sdk/io/append_gate.h"
 #include "sdk/lease/token_renewal.h"
 #include "storage/append.h"
 #include "storage/publication.h"
@@ -65,7 +66,7 @@ struct DataWriter::Delivery {
   }
 };
 struct DataWriter::Lane : std::enable_shared_from_this<Lane> {
-  AppendGate io;  // Foreground order, timer handoff and barriers only. Never taken by a publisher.
+  components::RuntimeMutex io;  // Foreground order, timer handoff and barriers only. Never taken by a publisher.
   static constexpr size_t kMaxFlights = 8;     // At most eight 1 MiB payloads, retained as descriptors only.
   std::deque<std::shared_ptr<Flight>> sealed;  // Oldest first, pinned until collection under io.
   WriteClock::time_point first;                // First successful append in the current unsealed prefix.
@@ -83,7 +84,13 @@ struct DataWriter::Lane : std::enable_shared_from_this<Lane> {
 };
 DataWriter::DataWriter(const kytestore::BlobSdkRuntime& runtime, const kytestore::Sdk& sdk, const FilesystemInfo& fs,
                        const ShardRoutes& routes, TokenRenewal& opens, const Resources& resources, Send send)
-    : sdk_(sdk), fs_(fs), routes_(routes), opens_(opens), send_(std::move(send)), background_(256, runtime) {
+    : runtime_(runtime),
+      sdk_(sdk),
+      fs_(fs),
+      routes_(routes),
+      opens_(opens),
+      send_(std::move(send)),
+      background_(256, runtime) {
   // Two independent shards must be able to publish even on a one-core
   // client. These workers sleep on IO and are created only on demand.
   publishers_ = std::make_unique<Publishers>(
@@ -235,6 +242,10 @@ static bool Joinable(const Request& r) {
 }
 Status DataWriter::Write(uint16_t shard, const Request& req, Reply& reply, std::span<const Inode> targets, bool defer,
                          bool more) {
+  return components::RuntimeCall(runtime_, [&] { return WriteOnRuntime(shard, req, reply, targets, defer, more); });
+}
+Status DataWriter::WriteOnRuntime(uint16_t shard, const Request& req, Reply& reply, std::span<const Inode> targets,
+                                  bool defer, bool more) {
   std::shared_ptr<Lane> lane, idle;
   {
     std::lock_guard held(mutex_);
@@ -550,13 +561,16 @@ Status DataWriter::Drain(uint16_t shard, Lane& lane) {
 
 Status DataWriter::Flush(uint16_t shard, OpenToken h, const Request* ranges) {
   if (!deferred_.load()) return {};
+  return components::RuntimeCall(runtime_, [&] { return FlushOnRuntime(shard, h, ranges); });
+}
+Status DataWriter::FlushOnRuntime(uint16_t shard, OpenToken h, const Request* ranges) {
   std::shared_ptr<Lane> lane;
   {
     std::lock_guard held(mutex_);
     auto it = lanes_.find(shard);
     if (it != lanes_.end() && it->second->dirty) lane = it->second;
   }
-  std::unique_lock<AppendGate> io;
+  std::unique_lock<components::RuntimeMutex> io;
   if (lane) {
     io = std::unique_lock(lane->io);
     Collect(*lane);

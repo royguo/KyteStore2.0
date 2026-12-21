@@ -120,17 +120,24 @@ static void Plans() {
   o.resources = {8, 128 * kMiB};
   OK(SizeResources(o, host, false, r));
   CHECK(r.client.max_reads_per_rpc == 128 && r.client.max_lookups_per_rpc == 256);
-  CHECK(r.client.async_read_depth == 512 && r.client.async_read_workers == 2);
+  CHECK(r.client.async_read_depth == 512 && r.client.async_read_workers == 4);
   CHECK(r.client.ingest_rpc_bytes == kMaxIngestRpcBytes && r.client.ingest_rpc_files == kMaxIngestRpcFiles);
   auto manual = o;
+  manual.resources = {24, 4096 * kMiB};
+  Resources large;
+  OK(SizeResources(manual, manual.resources, false, large));
+  CHECK(large.client.async_read_workers == 8 && large.client.async_write_workers == 2);
+  manual.async_read_depth = 3;
+  OK(SizeResources(manual, manual.resources, false, large));
+  CHECK(large.client.async_read_workers == 3);
   manual.async_read_depth = 37;
-  manual.async_read_workers = 4;
+  manual.async_read_workers = 2;
   manual.max_reads_per_rpc = 3;
   manual.max_lookups_per_rpc = 77;
   manual.max_calls = 7;
   Resources overridden;
   OK(SizeResources(manual, host, false, overridden));
-  CHECK(overridden.client.async_read_depth == 37 && overridden.client.async_read_workers == 4 &&
+  CHECK(overridden.client.async_read_depth == 37 && overridden.client.async_read_workers == 2 &&
         overridden.client.max_reads_per_rpc == 3 && overridden.client.max_lookups_per_rpc == 77 &&
         overridden.max_calls == 7);
   manual.max_calls = 1;

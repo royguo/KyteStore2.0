@@ -239,8 +239,12 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
       return {KYTESTORE_INVALID_ARGUMENT, "async_write_depth must be in 1..4096"};
     c.async_write_workers = std::min<uint32_t>({plan.parallelism, plan.max_calls, c.async_write_depth,
                                                 options.async_write_workers ? options.async_write_workers : 2u});
+    // Independent range groups wait for different data blobs. Give them
+    // more overlap on larger runtimes without splitting a small burst over
+    // every CPU. These are lazy coroutines on the existing Blob workers.
+    const uint32_t readers = std::clamp((ceiling + 1) / 2, 2u, 8u);
     c.async_read_workers = std::min<uint32_t>({plan.parallelism, plan.max_calls, c.async_read_depth,
-                                               options.async_read_workers ? options.async_read_workers : 2u});
+                                               options.async_read_workers ? options.async_read_workers : readers});
     if (!c.max_reads_per_rpc || c.max_reads_per_rpc > kMaxReadRpcItems || !c.max_lookups_per_rpc ||
         c.max_lookups_per_rpc > kMaxLookupRpcItems || !c.async_read_depth || c.async_read_depth > kMaxReadBatch)
       return {KYTESTORE_INVALID_ARGUMENT, "read and lookup RPC widths must be in 1..256 and read depth in 1..4096"};

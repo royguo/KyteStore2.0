@@ -64,7 +64,7 @@ struct Options {
       std::nullopt;  // 1..256 names or ranges per owner. Omit for automatic sizing.
   std::optional<uint32_t> async_read_depth =
       std::nullopt;                 // 1..4096 queued and running requests. Omit for automatic sizing.
-  uint16_t async_read_workers = 0;  // Read coroutines. Zero selects up to two within the shared task budget.
+  uint16_t async_read_workers = 0;  // Read coroutines. Zero selects up to eight within the shared task budget.
   bool auto_renew_files = true;     // One SDK coroutine renews active open descriptions, including idle files.
   std::optional<uint32_t> max_calls = std::nullopt;  // Foreground call slots, 1..32 within the work budget.
   bool cache_extents = true;  // Pull-based coherence. Disable for an owner lookup on every positioned read.

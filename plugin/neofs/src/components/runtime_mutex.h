@@ -4,11 +4,10 @@
 
 #include "kytestore/cpp/runtime.h"
 
-namespace neofs::sdk::internal {
-// Reads on an exclusive handle can cross a pending publication. The append owner
-// may itself need this Photon worker to finish CS IO. Hold a logical gate across
-// IO and hold the native mutex only while changing or testing that gate.
-class AppendGate {
+namespace neofs::components {
+// A lock owner can suspend in the middle of an RPC. Other requests must
+// yield this worker until it resumes, including on single-worker runtimes.
+class RuntimeMutex {
  public:
   void lock() {
     std::unique_lock lock(mutex_);
@@ -29,6 +28,6 @@ class AppendGate {
   std::mutex mutex_;                      // Protects ownership and waiter registration.
   kytestore::BlobSdkCondition released_;  // Parks a coroutine or an external thread.
   unsigned waiters_ = 0;                  // Skip uncontended notifications.
-  bool held_ = false;                     // Publisher callbacks never acquire the gate.
+  bool held_ = false;                     // True until the current logical owner unlocks.
 };
-}  // namespace neofs::sdk::internal
+}  // namespace neofs::components

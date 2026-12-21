@@ -1,9 +1,8 @@
 #pragma once
 #include <chrono>
 #include <cstdio>
-#include <thread>
 
-#include "kytestore/cpp/status.h"
+#include "kytestore/cpp/runtime.h"
 
 namespace neofs {
 // CO may exhaust its own retries on a transaction abort during concurrent
@@ -23,6 +22,8 @@ inline kytestore::Status RegisterPeer(uint16_t ns, auto open, auto wait) {
   }
 }
 inline kytestore::Status RegisterPeer(uint16_t ns, auto open) {
-  return RegisterPeer(ns, open, [](auto delay) { std::this_thread::sleep_for(delay); });
+  // NM opens the peer on a runtime worker. A CO conflict must leave that
+  // worker available to finish unrelated Blob requests during backoff.
+  return RegisterPeer(ns, open, [](auto delay) { kytestore::BlobSdkEvent{}.WaitFor(delay); });
 }
 }  // namespace neofs
