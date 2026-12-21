@@ -165,7 +165,10 @@ static void Plans() {
   o.resources.memory_bytes = 128 * kMiB;
   OK(SizeResources(o, host, false, r));
   r.ConfigureBlob(b);
-  CHECK(b.max_memory_bytes == 32 * kMiB && b.io_threads == 2);
+  kytestore::BlobSdkRuntime::Plan limits{};
+  OK(kytestore::Sdk::PlanRuntime(b, limits));
+  CHECK(b.max_memory_bytes == 32 * kMiB && b.io_threads == limits.io_threads);
+  CHECK(b.io_threads + limits.control_threads <= r.cores && b.connections_per_disk == limits.connections_per_disk);
   CHECK(SizeResources(o, host, true, r).code == KYTESTORE_INVALID_ARGUMENT);
   o.resources = {6, 4ull << 30};
   OK(SizeResources(o, {2, 512 * kMiB}, true, r));
@@ -194,7 +197,21 @@ static void Connections() {
   CHECK(!owner.route_cache_ms && owner.timeout_ms == kTimeoutMs && owner.max_message_bytes == kMessageBytes);
   kytestore::SdkOptions blob;
   r.ConfigureBlob(blob);
-  CHECK(blob.io_threads == 2 && blob.max_inflight_rpcs == 64 && blob.connections_per_disk == 8);
+  CHECK(!blob.cpu_budget && blob.io_threads == 2 && blob.max_inflight_rpcs == 64 && blob.connections_per_disk == 8);
+  // The same options on the client reserve one of the two cores for control.
+  OK(SizeResources(o, host, false, r));
+  r.ConfigureBlob(blob);
+  CHECK(blob.cpu_budget == 2 && blob.io_threads == 1 && blob.connections_per_disk == 6);
+  o.connections.blob_io_threads = 2;
+  CHECK(SizeResources(o, host, false, r).code == KYTESTORE_INVALID_ARGUMENT);
+  o.connections = {};
+  o.resources = {48, 64ull << 30};
+  OK(SizeResources(o, {24, 8ull << 30}, false, r));
+  r.ConfigureBlob(blob);
+  kytestore::BlobSdkRuntime::Plan runtime{};
+  OK(kytestore::Sdk::PlanRuntime(blob, runtime));
+  CHECK(blob.cpu_budget == 24 && blob.io_threads == 23 && blob.connections_per_disk == 24);
+  CHECK(runtime.workers_per_disk == 8 && runtime.control_threads == 1 && runtime.max_memory_bytes == 2ull << 30);
 
   o.shard_count = UINT16_MAX;
   o.resources = {32, 64ull << 30};
@@ -243,9 +260,28 @@ static void Connections() {
   o.connections = {};
   o.extent_cache_capacity_bytes = host.memory_bytes - 56 * kMiB;
   OK(SizeResources(o, host, false, r));
-  CHECK(r.connections.blob_io_threads == 1 && r.connections.blob_connections_per_disk == 4);
+  CHECK(r.connections.blob_io_threads == 1 && r.connections.blob_connections_per_disk == 6);
   o.connections.blob_io_threads = 2;
   CHECK(SizeResources(o, host, false, r).code == KYTESTORE_INVALID_ARGUMENT);
+}
+
+static void ResidentTasks() {
+  for (auto mib : {64, 72, 96, 128, 192, 256, 4096}) {
+    Options o;
+    o.resources = {16, mib * kMiB};
+    o.batch_parallelism = o.async_read_workers = o.async_write_workers = 16;
+    Resources plan;
+    OK(SizeResources(o, o.resources, false, plan));
+    kytestore::SdkOptions blob;
+    plan.ConfigureBlob(blob);
+    kytestore::BlobSdkRuntime::Plan runtime{};
+    OK(kytestore::Sdk::PlanRuntime(blob, runtime));
+    const auto& c = plan.client;
+    CHECK(c.async_read_workers && c.async_write_workers && c.publication_workers >= 2);
+    CHECK(3 + c.async_read_workers + c.async_write_workers + c.publication_workers <= runtime.plugin_task_limit);
+    if (mib == 64) CHECK(c.async_read_workers == 1 && c.async_write_workers == 1 && c.publication_workers == 2);
+    if (mib == 4096) CHECK(c.async_read_workers == 16 && c.async_write_workers == 16 && c.publication_workers == 8);
+  }
 }
 
 static void TrialProfile() {
@@ -350,6 +386,7 @@ int main() {
   neofs::test::Plans();
   neofs::test::Connections();
   neofs::test::TrialProfile();
+  neofs::test::ResidentTasks();
   neofs::test::Owner();
   neofs::test::Process();
   std::puts("Resource sizing, process limits and thread inheritance passed");

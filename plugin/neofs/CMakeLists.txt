@@ -56,9 +56,9 @@ add_library(neofs_sdk STATIC
   src/sdk/client.cc src/sdk/metrics.cc src/sdk/file.cc src/sdk/lease/recovery.cc src/sdk/lease/token_renewal.cc src/sdk/lease/client_tokens.cc src/sdk/directory.cc src/sdk/batch.cc
   src/sdk/path/temporary.cc src/sdk/path/remove.cc src/sdk/path/glob.cc
   src/sdk/io/file_stream.cc src/sdk/io/data_writer.cc src/sdk/io/write_queue.cc src/sdk/io/vectored.cc src/sdk/io/read_queue.cc src/sdk/io/local_file.cc src/sdk/io/data_reader.cc src/sdk/io/extent_cache.cc
-  src/sdk/rpc/read_rpc.cc src/sdk/rpc/inode_client.cc
+  src/components/fanout.cc src/sdk/rpc/read_rpc.cc src/sdk/rpc/inode_client.cc
   $<TARGET_OBJECTS:neofs_hdfs_adapter>
-  src/format/superblock.cc src/format/catalog.cc src/resources.cc src/shard_routes.cc src/protocol.cc src/components/fanout.cc)
+  src/format/superblock.cc src/format/catalog.cc src/resources.cc src/shard_routes.cc src/protocol.cc)
 target_compile_features(neofs_sdk PUBLIC cxx_std_20)
 target_include_directories(neofs_sdk PRIVATE src PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
@@ -125,7 +125,7 @@ if(BUILD_TESTING)
     target_link_libraries(neofs_sdsl_model PRIVATE neofs_sdk)
     add_test(NAME neofs_sdsl_model COMMAND neofs_sdsl_model)
   endif()
-  add_executable(neofs_components_ut tests/components.cc src/components/fanout.cc)
+  add_executable(neofs_components_ut tests/components.cc)
   target_compile_features(neofs_components_ut PRIVATE cxx_std_20)
   target_link_libraries(neofs_components_ut PRIVATE Threads::Threads)
   target_include_directories(neofs_components_ut PRIVATE src)
@@ -248,6 +248,11 @@ if(BUILD_TESTING)
   target_include_directories(neofs_sdk_ut PRIVATE src)
   target_link_libraries(neofs_sdk_ut PRIVATE neofs_sdk)
   add_test(NAME neofs_sdk_ut COMMAND neofs_sdk_ut)
+  add_executable(neofs_sdk_runtime_ut tests/sdk/shared_runtime.cc)
+  target_include_directories(neofs_sdk_runtime_ut PRIVATE src)
+  target_link_libraries(neofs_sdk_runtime_ut PRIVATE neofs_sdk)
+  add_test(NAME neofs_sdk_runtime_ut COMMAND neofs_sdk_runtime_ut)
+  set_tests_properties(neofs_sdk_runtime_ut PROPERTIES TIMEOUT 30)
   foreach(direction IN ITEMS read write)
     set(target neofs_async_${direction}_ut)
     add_executable(${target} tests/sdk/async_${direction}.cc)
@@ -259,6 +264,7 @@ if(BUILD_TESTING)
   add_executable(neofs_trial bench/trial.cc)
   target_link_libraries(neofs_trial PRIVATE neofs_sdk)
   add_executable(neofs_takeover_cluster tests/integration/takeover.cc)
+  target_include_directories(neofs_takeover_cluster PRIVATE src)
   target_link_libraries(neofs_takeover_cluster PRIVATE neofs_sdk)
   add_executable(neofs_token_cluster tests/integration/tokens.cc)
   target_link_libraries(neofs_token_cluster PRIVATE neofs_sdk)

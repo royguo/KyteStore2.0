@@ -3,6 +3,7 @@
 
 #include "../check.h"
 #include "protocol.h"
+#include "runtime.h"
 #include "sdk/io/read_queue.h"
 
 namespace neofs::test {
@@ -60,16 +61,17 @@ static void Groups() {
   auto limits = QueueLimits(1, 64u << 20);
   limits.settings.async_read_depth = 14;
   limits.settings.max_reads_per_rpc = 3;
-  std::promise<void> arrived, resume;
+  std::promise<void> arrived;
+  kytestore::BlobSdkEvent resume;
   std::vector<std::string> visits;
   std::vector<std::future<ReadResult>> reads;
   std::future<ReadBatchResult> files;
   {
-    sdk::internal::ReadQueue queue(ops, limits, 1, [&](DirectoryRef parent, Inode&) -> Status {
+    sdk::internal::ReadQueue queue(OneWorker(), ops, limits, 1, [&](DirectoryRef parent, Inode&) -> Status {
       visits.emplace_back(std::get<std::string_view>(parent));
       if (visits.size() == 1) {
         arrived.set_value();
-        resume.get_future().wait();
+        CHECK(resume.WaitFor(std::chrono::seconds(5)).ok());
       }
       if (visits.back() == "/throw") throw std::runtime_error("simulated resolver");
       return {KYTESTORE_NOT_FOUND, {}};
@@ -93,7 +95,7 @@ static void Groups() {
     queue.Statistics(stats);
     CHECK(stats.queue_rejected == 1);
     CHECK(queue.WaitPoint(path, "busy", 0, 1, false).status.code == KYTESTORE_BUSY);
-    resume.set_value();
+    resume.Signal();
     // Destruction must join the worker before releasing the resolver and must drain the FIFO.
   }
   CHECK(visits == std::vector<std::string>(
@@ -111,12 +113,13 @@ static void Groups() {
 static void ShardIsolation() {
   sdk::internal::InodeClient ops;
   auto limits = QueueLimits(2, 64u << 20);
-  std::promise<void> entered, unblock;
+  std::promise<void> entered;
+  kytestore::BlobSdkEvent unblock;
   std::atomic<unsigned> seen{0};
-  sdk::internal::ReadQueue queue(ops, limits, 2, [&](DirectoryRef, Inode&) -> Status {
+  sdk::internal::ReadQueue queue(OneWorker(), ops, limits, 2, [&](DirectoryRef, Inode&) -> Status {
     if (seen++ == 0) {
       entered.set_value();
-      unblock.get_future().wait();
+      CHECK(unblock.WaitFor(std::chrono::seconds(5)).ok());
     }
     return {KYTESTORE_NOT_FOUND, {}};
   });
@@ -129,7 +132,7 @@ static void ShardIsolation() {
   CHECK(third.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
   CHECK(third.get().status.code == KYTESTORE_NOT_FOUND);
   CHECK(second.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
-  unblock.set_value();
+  unblock.Signal();
   CHECK(first.get().status.code == KYTESTORE_NOT_FOUND);
   CHECK(second.get().status.code == KYTESTORE_NOT_FOUND);
   CHECK(seen == 3);
@@ -142,11 +145,12 @@ static void Interleaved() {
   auto limits = QueueLimits(1, 64u << 20);
   limits.settings.max_reads_per_rpc = 2;
   unsigned visits = 0;
-  std::promise<void> entered, release;
-  sdk::internal::ReadQueue queue(ops, limits, 2, [&](DirectoryRef, Inode&) -> Status {
+  std::promise<void> entered;
+  kytestore::BlobSdkEvent release;
+  sdk::internal::ReadQueue queue(OneWorker(), ops, limits, 2, [&](DirectoryRef, Inode&) -> Status {
     if (++visits == 1) {
       entered.set_value();
-      release.get_future().wait();
+      CHECK(release.WaitFor(std::chrono::seconds(5)).ok());
     }
     return {KYTESTORE_NOT_FOUND, {}};
   });
@@ -159,7 +163,7 @@ static void Interleaved() {
     pending.push_back(queue.Point("/", a, i, 1, false));
     pending.push_back(queue.Point("/", b, i, 1, false));
   }
-  release.set_value();
+  release.Signal();
   CHECK(blocker.get().status.code == KYTESTORE_NOT_FOUND);
   for (auto& future : pending) CHECK(future.get().status.code == KYTESTORE_NOT_FOUND);
   CHECK(visits == 5);
@@ -170,7 +174,7 @@ static void DepthOne() {
   sdk::internal::InodeClient ops;
   auto limits = QueueLimits(2, 64u << 20);
   limits.settings.async_read_depth = 1;
-  sdk::internal::ReadQueue queue(ops, limits, 2, [](DirectoryRef, Inode&) -> Status {
+  sdk::internal::ReadQueue queue(OneWorker(), ops, limits, 2, [](DirectoryRef, Inode&) -> Status {
     return {KYTESTORE_NOT_FOUND, {}};
   });
   for (unsigned i = 0; i < 1000; ++i) {
@@ -184,7 +188,7 @@ static void DepthOne() {
 static void MappedWindow() {
   class Transport final : public sdk::internal::ReadTransport {
    public:
-    mutable std::promise<void> second;          // The second IO releases the first.
+    mutable kytestore::BlobSdkEvent second;     // The second IO releases the first.
     mutable std::atomic<unsigned> finished{0};  // Drained slots before the first result callback.
     Status Start(sdk::internal::ReadRpc& rpc) const override {
       rpc.ticket = {1, true};
@@ -193,15 +197,15 @@ static void MappedWindow() {
     }
     Status Finish(sdk::internal::ReadRpc& rpc, Reply& reply) const override {
       if (rpc.shard == 0)
-        CHECK(second.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(second.WaitFor(std::chrono::seconds(3)).ok());
       else
-        second.set_value();
+        second.Signal();
       reply.data = std::to_string(rpc.shard);
       ++finished;
       return Error(rpc.shard == 0 ? KYTESTORE_CRC_FAILED : KYTESTORE_IO_TIMEOUT);
     }
   } transport;
-  components::Fanout helpers;
+  components::Fanout helpers(OneWorker());
   sdk::internal::ReadWindow window(2, &transport, helpers);
   sdk::internal::Plan plan;
   plan.Add(0, 0);
@@ -240,7 +244,7 @@ static void Window() {
     }
     Status Finish(sdk::internal::ReadRpc& rpc, Reply&) const override { return rpc.status; }
   } transport;
-  components::Fanout helpers;
+  components::Fanout helpers(OneWorker());
   sdk::internal::ReadWindow window(2, &transport, helpers);
   sdk::internal::Plan plan;
   for (uint16_t s = 0; s < 3; ++s) plan.Add(s, s);
@@ -326,10 +330,11 @@ static void HandleGroups() {
   sdk::internal::InodeClient ops;
   auto limits = QueueLimits(1, 64u << 20);
   limits.settings.max_reads_per_rpc = 5;
-  std::promise<void> arrived, resume;
-  sdk::internal::ReadQueue queue(ops, limits, 2, [&](DirectoryRef, Inode&) -> Status {
+  std::promise<void> arrived;
+  kytestore::BlobSdkEvent resume;
+  sdk::internal::ReadQueue queue(OneWorker(), ops, limits, 2, [&](DirectoryRef, Inode&) -> Status {
     arrived.set_value();
-    resume.get_future().wait();
+    CHECK(resume.WaitFor(std::chrono::seconds(5)).ok());
     return Error(KYTESTORE_NOT_FOUND);
   });
   auto gate = queue.Point("/gate", "blocked", 0, 1, false);
@@ -340,7 +345,7 @@ static void HandleGroups() {
     pending.push_back(queue.Handle({65536, i + 1}, 0, kMaxRangeBytes));
     pending.push_back(queue.Handle({65537, i + 1}, i, 1));
   }
-  resume.set_value();
+  resume.Signal();
   CHECK(gate.get().status.code == KYTESTORE_NOT_FOUND);
   for (auto& f : pending) {
     auto row = f.get();
@@ -375,7 +380,8 @@ static void LegacyOwner() {
     void Publish() { done.set_value(); }
   };
   using Queue = components::BatchQueue<Task>;
-  std::promise<void> entered, resume;
+  std::promise<void> entered;
+  kytestore::BlobSdkEvent resume;
   std::future<void> done;
   unsigned calls = 0;
   {
@@ -388,7 +394,7 @@ static void LegacyOwner() {
             return q.Requeue(group);
           }
           entered.set_value();
-          resume.get_future().wait();
+          CHECK(resume.WaitFor(std::chrono::seconds(5)).ok());
         });
     Task task;
     done = task.done.get_future();
@@ -396,7 +402,7 @@ static void LegacyOwner() {
     entered.get_future().wait();
     CHECK(!q.Push(Task{}));  // Retains the original admission until completion.
     CHECK(done.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
-    resume.set_value();
+    resume.Signal();
   }
   done.get();
   CHECK(calls == 2);
@@ -405,7 +411,7 @@ static void LegacyOwner() {
 static void Validation() {
   sdk::internal::InodeClient ops;
   auto limits = QueueLimits(1, 8192);
-  sdk::internal::ReadQueue queue(ops, limits, 1, [](DirectoryRef, Inode&) -> Status { std::abort(); });
+  sdk::internal::ReadQueue queue(OneWorker(), ops, limits, 1, [](DirectoryRef, Inode&) -> Status { std::abort(); });
   CHECK(queue.Files("/", {}, ReadOrder::kInput).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Files("/", {"valid", "bad/name"}, ReadOrder::kInput).get().status.code == KYTESTORE_INVALID_ARGUMENT);
   CHECK(queue.Files("/", {"a", "b", "c", "d"}, ReadOrder::kInput).get().status.code == KYTESTORE_BUSY);

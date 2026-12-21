@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "../owner.h"
+#include "runtime.h"
 #include "sdk/io/batch.h"
 #include "server/request_group.h"
 
@@ -14,9 +15,9 @@ static constexpr uint64_t kNamespace = 3ULL << KYTESTORE_BLOB_SEQUENCE_BITS;
 // Use the production filesystem and both codecs. The simulated Data Blob
 // backend lets a writer or GC run after the owner has released its FIFO.
 struct Mapped {
-  Owner owner;               // Only the test driver mutates the owner.
-  Dispatcher dispatcher{3};  // Real bounded worker pool.
-  DataReader reader{4};      // No persistent mapping across calls.
+  Owner owner;                            // Only the test driver mutates the owner.
+  Dispatcher dispatcher{3, OneWorker()};  // Real bounded worker pool.
+  DataReader reader{4};                   // No persistent mapping across calls.
   FilesystemInfo info{.cluster_id = 1,
                       .filesystem_id = kNamespace + 1,
                       .namespace_id = 3,

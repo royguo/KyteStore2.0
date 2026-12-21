@@ -46,6 +46,12 @@ class PeerConnection {
                                   const ShardPlacement& placement) {
     return Start(true, sdk, scope, options, std::move(handler), placement);
   }
+  // Same background snapshots, with network and membership tasks on the SDK's IO workers.
+  // Handlers and completions must not block the worker or close this peer.
+  Status OpenOnRuntime(const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler,
+                       const ShardPlacement& placement) {
+    return Start(true, sdk, scope, options, std::move(handler), placement, true);
+  }
   // Exact, zero-based shard lookup. A fresh snapshot with no writer returns NOT_FOUND. Errors
   // preserve the caller's ID. Neither this method nor CachedWriters waits for Coordinator.
   Status CachedWriter(uint16_t shard, uint64_t& sdk_id) const {
@@ -112,12 +118,15 @@ class PeerConnection {
 
  private:
   Status Start(bool background, const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler,
-               const ShardPlacement& placement) {
+               const ShardPlacement& placement, bool shared = false) {
     if (peer_ || !handler) return detail::BlobStatus({KYTESTORE_INVALID_ARGUMENT, 0});
     shards_ = scope.shard_count;
     handler_ = std::move(handler);
-    auto status = detail::BlobStatus(kytestore_blob_peer_open(sdk.NativeHandle(), scope.Native(), options,
-                                                              placement.Native(), background, Dispatch, this, &peer_));
+    auto status =
+        detail::BlobStatus(shared ? kytestore_blob_peer_open_on_runtime(sdk.NativeHandle(), scope.Native(), options,
+                                                                        placement.Native(), Dispatch, this, &peer_)
+                                  : kytestore_blob_peer_open(sdk.NativeHandle(), scope.Native(), options,
+                                                             placement.Native(), background, Dispatch, this, &peer_));
     if (!status.ok()) handler_ = {};
     return status;
   }

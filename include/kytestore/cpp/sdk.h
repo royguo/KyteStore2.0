@@ -11,6 +11,7 @@
 
 #include "kytestore/c/lease.h"
 #include "kytestore/cpp/blob_types.h"
+#include "kytestore/cpp/runtime.h"
 #include "kytestore/cpp/status.h"
 
 namespace kytestore {
@@ -206,6 +207,24 @@ class Sdk {
   Sdk& operator=(const Sdk&) = delete;
   ~Sdk() { kytestore_blob_client_release(client_); }
   kytestore_blob_client_t* NativeHandle() const noexcept { return client_; }
+
+  // Resolve only the worker, memory and RPC limits. Safe before service discovery.
+  static Status PlanRuntime(const SdkOptions& options, BlobSdkRuntime::Plan& plan) noexcept {
+    return {kytestore_blob_runtime_plan(options.cpu_budget, options.max_memory_bytes, options.io_threads,
+                                        options.max_inflight_rpcs, options.connections_per_disk, &plan),
+            {}};
+  }
+  // Acquiring another view never starts a worker or creates another pool.
+  Status GetRuntime(BlobSdkRuntime& out) const {
+    kytestore_blob_runtime_t* handle = nullptr;
+    if (auto code = kytestore_blob_runtime_acquire(client_, &handle)) return {code, {}};
+    try {
+      out.runtime_.reset(handle, kytestore_blob_runtime_release);
+      return {};
+    } catch (const std::bad_alloc&) {
+      return {KYTESTORE_OUT_OF_MEMORY, {}};
+    }
+  }
 
   // Attempts to reserve the SDK operation-ID range at startup. An unreachable cluster allows offline initialization.
   Status Initialize(const SdkOptions& options) {

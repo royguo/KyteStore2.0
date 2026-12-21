@@ -258,6 +258,13 @@ kytestore_blob_status_t kytestore::blob::StartClient(kytestore_blob_sdk_options_
         .Source("derived")
         .Default("auto")
         .DependsOn({"cpu-budget", "io-threads", "connections-per-disk", "max-inflight-rpcs"});
+    const auto task_limit = runtime->scheduler.Plugins().limit;
+    registered
+        .Observe("plugin-task-limit", task_limit, task_limit, "runtime",
+                 "Maximum queued, running and suspended plugin jobs.")
+        .Source("derived")
+        .Default("auto")
+        .DependsOn({"max-memory-bytes"});
     const auto batches = runtime->disks.ReadBatchLimit();
     registered.Observe("read-batch-limit", batches, batches, "runtime", "Maximum simultaneous sparse read batches.")
         .Source("derived")
@@ -300,7 +307,8 @@ kytestore_blob_status_t kytestore_blob_metrics_text(kytestore_blob_client_t* cli
   if (!client) return BlobClient::Closed;
   if (!required || (!output && capacity)) return BlobClient::Invalid;
   return BlobClient::Guard([&] {
-    const auto text = client->runtime->metrics.OpenMetrics(client->runtime->memory, client->runtime->disks.Stats());
+    const auto text = client->runtime->metrics.OpenMetrics(client->runtime->memory, client->runtime->disks.Stats(),
+                                                           client->runtime->scheduler.Plugins());
     *required = text.size() + 1;
     if (output) {
       if (capacity < *required) return BlobClient::Invalid;

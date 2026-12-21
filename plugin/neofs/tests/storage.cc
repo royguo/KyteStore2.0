@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <barrier>
 #include <numeric>
 #include <random>
@@ -7,6 +8,7 @@
 #include "index/delta.h"
 #include "index/probe.h"
 #include "memory.h"
+#include "sdk/runtime.h"
 #include "storage/reads.h"
 #include "storage/renewal.h"
 
@@ -166,7 +168,7 @@ static void RenewalBackoff() {
 // The barrier makes overlap observable independently of elapsed time or scheduler order.
 class SynchronizedSegment final : public Segment {
  public:
-  SynchronizedSegment(uint64_t id, std::barrier<>& ready) : id_(id), ready_(ready) {}
+  explicit SynchronizedSegment(uint64_t id) : id_(id) {}
   SegmentId Id() const override { return {1, id_}; }
   uint64_t Size() const override { return 32; }
   Status Append(std::string_view) override { return Error(KYTESTORE_INTERNAL); }
@@ -174,30 +176,97 @@ class SynchronizedSegment final : public Segment {
   Status ReadOnce(uint64_t, size_t length, std::string& out) override {
     ++calls;
     thread = std::this_thread::get_id();
-    if (wait) ready_.arrive_and_wait();
+    if (before) before();
     if (failure) return Error(failure);
     out.assign(length, static_cast<char>(id_));
     return {};
   }
   unsigned calls = 0;                         // Calls completed on this handle, checked only after join.
-  bool wait = true;                           // Synchronize the first parallel pass only.
+  std::function<void()> before;               // Optional gate for measuring overlap before completion.
   std::thread::id thread;                     // Last executing worker.
   kytestore_status_t failure = KYTESTORE_OK;  // Per-segment injected error.
  private:
-  uint64_t id_;            // Unique object number.
-  std::barrier<>& ready_;  // Both handles must begin before either returns.
+  uint64_t id_;  // Unique object number.
 };
+
+// Park every helper in the first shard. Concurrent owners must finish on
+// their callers using the same process-wide limit, even when remounted.
+static void SharedJournalWorkers() {
+  using namespace std::chrono_literals;
+  auto runtime = OneWorker();
+  components::Fanout helpers(runtime);
+  constexpr unsigned shards = 16;
+  constexpr unsigned lanes = 4;
+  kytestore::BlobSdkEvent parked, resume;
+  std::atomic<unsigned> arrived{0};
+  auto read = [&](unsigned shard, bool hold) {
+    Config c;
+    c.options.shard_count = shards;
+    c.shard = shard;
+    c.read_parallelism = lanes;
+    Memory backend;
+    Journal journal(c, backend, helpers);
+    std::map<SegmentId, Segment*> data;
+    std::vector<SynchronizedSegment> handles;
+    std::vector<ContentRead> requests;
+    std::array<std::string, lanes> out;
+    auto caller = std::this_thread::get_id();
+    handles.reserve(lanes);
+    for (unsigned i = 0; i < lanes; ++i) {
+      auto& handle = handles.emplace_back(shard * lanes + i + 1);
+      handle.before = [&] {
+        if (!hold) {
+          CHECK(caller == std::this_thread::get_id());
+          return;
+        }
+        if (caller != std::this_thread::get_id()) CHECK(runtime.CurrentWorker() == 0);
+        if (++arrived == lanes) parked.Signal();
+        OK(resume.WaitFor(10s));
+      };
+      requests.push_back({{handle.Id(), 0, 4}, &out[i]});
+      data.emplace(handle.Id(), &handle);
+    }
+    OK(journal.ReadContents(requests, true, &data));
+    for (unsigned i = 0; i < lanes; ++i) {
+      CHECK(out[i] == std::string(4, char(shard * lanes + i + 1)));
+      CHECK(handles[i].calls == 1);
+    }
+  };
+  std::thread first(read, 0, true);
+  OK(parked.WaitFor(5s));
+  std::vector<std::thread> callers;
+  for (unsigned id = 1; id < shards; ++id)
+    callers.emplace_back([&, id] {
+      for (unsigned pass = 0; pass < 4; ++pass) read(id, false);
+    });
+  for (auto& caller : callers) caller.join();
+  kytestore::BlobSdkRuntime::Stats stats{};
+  OK(runtime.GetStats(stats));
+  CHECK(stats.plugin_tasks == lanes - 1 && !stats.plugin_completed && !stats.plugin_rejected);
+  resume.Signal();
+  first.join();
+  // A replacement owner reuses all slots. One Photon worker must advance
+  // all three helpers while the caller holds its own read.
+  arrived = 0;
+  parked = {};
+  resume = {};
+  std::thread replacement(read, shards - 1, true);
+  OK(parked.WaitFor(5s));
+  resume.Signal();
+  replacement.join();
+}
 
 static void ParallelSegments() {
   std::barrier barrier(2);
-  components::Fanout pool;
-  SynchronizedSegment left(1, barrier), right(2, barrier);
+  components::Fanout pool(OneWorker());
+  SynchronizedSegment left(1), right(2);
+  left.before = right.before = [&] { barrier.arrive_and_wait(); };
   SegmentRead reads[] = {SegmentRead(left), SegmentRead(right)};
   for (auto& read : reads) read.ranges.push_back({0, 4, nullptr});
   OK(ReadSegments(pool, 2, reads));
   CHECK(left.thread != right.thread && left.calls == 1 && right.calls == 1);
   CHECK(reads[0].buffers[0] == std::string(4, char(1)) && reads[1].buffers[0] == std::string(4, char(2)));
-  left.wait = right.wait = false;
+  left.before = right.before = {};
   SegmentRead duplicate[] = {SegmentRead(left), SegmentRead(left)};
   CHECK(ReadSegments(pool, 2, duplicate).code == KYTESTORE_INTERNAL && left.calls == 1);
   left.failure = KYTESTORE_IO_ERROR;
@@ -1035,6 +1104,7 @@ int main() {
   neofs::test::SerializationRetry();
   neofs::test::RenewalBackoff();
   neofs::test::ParallelSegments();
+  neofs::test::SharedJournalWorkers();
   neofs::test::ReuseContentBuffers();
   neofs::test::PageCacheBudget();
   neofs::test::CompactRecords();

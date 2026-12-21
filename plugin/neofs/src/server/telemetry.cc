@@ -44,6 +44,14 @@ void Telemetry::Observe(uint16_t shard, uint64_t peer, std::string_view request,
 Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   const auto now = ShardLeases::Now();
   monitoring::OpenMetrics metrics(info, true, info_.sdk_id);
+  // These counters belong to the shared runtime, so a takeover must not
+  // multiply them by the number of mounted shards.
+  kytestore::BlobSdkRuntime::Stats runtime{};
+  if (auto s = runtime_.GetStats(runtime); !s.ok()) return s;
+  metrics.Gauge("nm_blob_io_threads", runtime.io_threads);
+  metrics.Gauge("nm_blob_plugin_tasks", runtime.plugin_tasks);
+  metrics.Counter("nm_blob_plugin_completions", runtime.plugin_completed);
+  metrics.Counter("nm_blob_plugin_rejections", runtime.plugin_rejected);
   std::vector<uint16_t> active;
   uint64_t backups = 0, age = 0, sampled = 0;
   Stats sum;

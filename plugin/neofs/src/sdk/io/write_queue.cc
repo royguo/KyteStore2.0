@@ -5,11 +5,11 @@
 #include "format/open.h"
 
 namespace neofs::sdk::internal {
-WriteQueue::WriteQueue(const ClientStats& limits, Send send)
+WriteQueue::WriteQueue(kytestore::BlobSdkRuntime runtime, const ClientStats& limits, Send send)
     : send_(std::move(send)),
       queue_(
           limits.settings.async_write_workers, limits.settings.async_write_depth, limits.work_bytes / 8, Select,
-          [this](auto& jobs) { Run(jobs); }, 0, components::KeyOrder::Serial) {}
+          [this](auto& jobs) { Run(jobs); }, 0, components::KeyOrder::Serial, QueueWorkers(std::move(runtime))) {}
 
 void WriteQueue::Statistics(ClientStats& out) const {
   out.async_writes = accepted_;

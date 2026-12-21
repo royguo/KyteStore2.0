@@ -31,9 +31,10 @@ class DataReader {
 
  private:
   struct Opened {
-    kytestore::BlobHandle handle;  // A read-only handle shared by concurrent requests to one Blob.
-    std::once_flag once;           // The first caller opens outside the cache lock.
-    Status status;                 // Opening result published by once.
+    kytestore::BlobHandle handle;     // A read-only handle shared by concurrent requests to one Blob.
+    kytestore::BlobSdkEvent ready;    // Followers wait cooperatively during the first open.
+    std::atomic<bool> opened{false};  // Acquire on hot hits avoids locking the event.
+    Status status;                    // Opening result published before opened.
   };
   using Reader = std::shared_ptr<Opened>;
   struct Cost {

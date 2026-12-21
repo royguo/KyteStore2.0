@@ -5,15 +5,17 @@
 #include "sdk/path/path.h"
 
 namespace neofs::sdk::internal {
-ReadQueue::ReadQueue(const InodeClient& ops, const ClientStats& limits, uint16_t shards, Resolve resolve)
-    : ops_(ops),
+ReadQueue::ReadQueue(kytestore::BlobSdkRuntime runtime, const InodeClient& ops, const ClientStats& limits,
+                     uint16_t shards, Resolve resolve)
+    : runtime_(std::move(runtime)),
+      ops_(ops),
       resolve_(std::move(resolve)),
       shards_(shards),
       limit_(limits.settings.max_reads_per_rpc),
       queue_(
           limits.settings.async_read_workers, limits.settings.async_read_depth, limits.work_bytes / 8,
           [this](auto it, auto end) { return Select(it, end); }, [this](auto& jobs) { Run(jobs); },
-          InFlight(limits, shards)) {}
+          InFlight(limits, shards), components::KeyOrder::Parallel, QueueWorkers(runtime_)) {}
 
 void ReadQueue::Statistics(ClientStats& out) const {
   out.grouped_reads = grouped_.load();
@@ -35,7 +37,7 @@ void ReadQueue::Job::Publish() {
     auto* caller = std::get<Waiter*>(completion);
     std::lock_guard lock(caller->mutex);
     caller->row.emplace(ReadResult{std::move(status), std::move(data)});
-    caller->wake.notify_one();
+    std::visit([](auto& wake) { wake.notify_all(); }, caller->wake);
   }
 }
 
@@ -111,10 +113,12 @@ ReadResult ReadQueue::WaitHandle(OpenToken handle, uint64_t offset, uint32_t len
 
 ReadResult ReadQueue::Wait(Job&& job, DirectoryRef parent, uint64_t bytes) {
   Waiter caller;
+  if (runtime_.CurrentWorker() != kytestore::BlobSdkRuntime::kAnyWorker)
+    caller.wake.emplace<kytestore::BlobSdkCondition>();
   job.completion = &caller;
   Enqueue(std::move(job), parent, bytes);
   std::unique_lock lock(caller.mutex);
-  caller.wake.wait(lock, [&] { return caller.row.has_value(); });
+  std::visit([&](auto& wake) { wake.wait(lock, [&] { return caller.row.has_value(); }); }, caller.wake);
   return std::move(*caller.row);
 }
 
@@ -174,7 +178,7 @@ size_t ReadQueue::Select(Queue::Iterator it, Queue::Iterator end) const {
 
 void ReadQueue::Run(Queue::Group& jobs) {
   // A rejected path or failed worker must settle every outstanding promise. Never let an
-  // exception on a background thread escape into std::terminate or abandon another caller.
+  // exception in a read coroutine escape into std::terminate or abandon another caller.
   try {
     Execute(jobs);
     return;
@@ -277,9 +281,9 @@ void ReadQueue::Execute(Queue::Group& jobs) {
     for (auto& job : jobs) job.Finish(s);
     return;
   }
-  // A synchronous point caller is already waiting. Keep a group led by
-  // that caller on its worker instead of scheduling another return trip
-  // through the reactor. Multi-slice plans still run through ReadWindow.
+  // A blocking point caller already owns a result slot. Its lane can park
+  // directly on the peer completion. Other groups may suspend and return
+  // the lane to the queue. Multi-slice plans still run through ReadWindow.
   const bool waiting = std::holds_alternative<Waiter*>(first.completion);
   if (!first.Batch() && jobs.size() == 1) {
     if (waiting) {

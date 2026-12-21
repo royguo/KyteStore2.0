@@ -111,22 +111,59 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
   if (c.per_peer > c.max_outbound || c.max_outbound > kMaxSockets)
     return {KYTESTORE_INVALID_ARGUMENT, "per_peer must fit max_outbound and both must be at most 4096"};
 
-  // The Blob SDK receives a quarter of the IO sizing base. Reserve space
-  // beyond native thread stacks for buffers and discovery at the 64 MiB minimum.
   const auto blob_mib = plan.work_bytes / (2 * kMiB);
-  const auto thread_limit = std::min<uint64_t>(KYTESTORE_BLOB_MAX_IO_THREADS, (blob_mib - 8) / 8);
-  if (!c.blob_io_threads) c.blob_io_threads = std::min<uint64_t>({lanes, 4, thread_limit, blob_mib / 12});
-  if (c.blob_io_threads > thread_limit)
-    return {KYTESTORE_INVALID_ARGUMENT, "blob_io_threads exceeds the Blob SDK memory or thread limit"};
   if (!c.blob_max_inflight_rpcs) {
     c.blob_max_inflight_rpcs = std::min<uint64_t>({lanes * 32, 128, blob_mib * 2});
     c.blob_max_inflight_rpcs = std::max(c.blob_max_inflight_rpcs, c.blob_connections_per_disk);
   }
-  if (!c.blob_connections_per_disk)
-    c.blob_connections_per_disk = std::min<uint64_t>({lanes * 4, 32, blob_mib / 4, c.blob_max_inflight_rpcs});
   if (c.blob_max_inflight_rpcs > KYTESTORE_BLOB_MAX_INFLIGHT_RPCS ||
       c.blob_connections_per_disk > c.blob_max_inflight_rpcs)
     return {KYTESTORE_INVALID_ARGUMENT, "blob_connections_per_disk must fit blob_max_inflight_rpcs (maximum 65536)"};
+  if (plan.server) {
+    // NM retains the existing independent thread and lane defaults.
+    const auto limit = std::min<uint64_t>(KYTESTORE_BLOB_MAX_IO_THREADS, (blob_mib - 8) / 8);
+    if (!c.blob_io_threads) c.blob_io_threads = std::min<uint64_t>({lanes, 4, limit, blob_mib / 12});
+    if (c.blob_io_threads > limit)
+      return {KYTESTORE_INVALID_ARGUMENT, "blob_io_threads exceeds the Blob SDK memory or thread limit"};
+    if (!c.blob_connections_per_disk)
+      c.blob_connections_per_disk = std::min<uint64_t>({lanes * 4, 32, blob_mib / 4, c.blob_max_inflight_rpcs});
+    return {};
+  }
+
+  // Keep the Blob planner authoritative for native stack sizes, the control
+  // reservation, disk fan-out and explicit overrides. No pool starts during sizing.
+  plan.blob_cpu_budget = plan.cores;
+  kytestore::SdkOptions opts;
+  plan.ConfigureBlob(opts);
+  kytestore::BlobSdkRuntime::Plan runtime{};
+  if (!kytestore::Sdk::PlanRuntime(opts, runtime).ok()) {
+    // With a small memory share the only viable configuration may be one
+    // Photon worker with inline control. Never discard a requested IO count.
+    opts.cpu_budget = 1;
+    if (plan.cores == 1 || !kytestore::Sdk::PlanRuntime(opts, runtime).ok())
+      return {KYTESTORE_INVALID_ARGUMENT, "blob_io_threads cannot fit the CPU, memory or physical RPC budget"};
+    plan.blob_cpu_budget = 1;
+  }
+  // Count parked coroutines as well as running ones. Otherwise a workload
+  // touching many shards first can permanently exhaust the quota before
+  // the other queue is opened. Leave one slot for transient batch helpers.
+  constexpr uint32_t fixed = 3;           // Token renewal, writer timer and one helper.
+  constexpr uint32_t min_publishers = 2;  // A stalled shard must not block all publication.
+  if (runtime.plugin_task_limit < fixed + min_publishers + 2)
+    return {KYTESTORE_INVALID_ARGUMENT, "Blob runtime needs room for both queues, publication and timers"};
+  auto& readers = plan.client.async_read_workers;
+  auto& writers = plan.client.async_write_workers;
+  const auto lanes_left = runtime.plugin_task_limit - fixed;
+  while (readers + writers + min_publishers > lanes_left) {
+    if (readers > writers)
+      --readers;
+    else
+      --writers;
+  }
+  plan.client.publication_workers =
+      std::min(std::clamp(plan.parallelism, min_publishers, 8u), lanes_left - readers - writers);
+  c.blob_io_threads = runtime.io_threads;
+  c.blob_connections_per_disk = runtime.connections_per_disk;
   return {};
 }
 
@@ -237,6 +274,7 @@ kytestore::PeerOptions Resources::MakePeerOptions(const Options& o) const {
 void Resources::ConfigureBlob(kytestore::SdkOptions& opts) const {
   // Blob gets one quarter of the same sizing base as foreground work.
   opts.max_memory_bytes = work_bytes / 2;
+  opts.cpu_budget = blob_cpu_budget;
   // The same gather can run on either the SDK or the owner. Allow both
   // the same budget for a MultiPRead including replica failover.
   opts.read_timeout_ms = 1500;

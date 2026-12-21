@@ -40,7 +40,7 @@ struct kytestore_blob_worker_stats {
   uint64_t units;     // Accepted child jobs.
   uint64_t local;     // Child jobs dispatched on the submitting loop.
 };
-enum class kytestore_io_group { kRequests, kUnits };
+enum class kytestore_io_group { kRequests, kUnits, kPlugin };
 inline constexpr uint32_t kKyteBlobUnitWorkers = 16;
 inline constexpr size_t kKyteBlobJobStackBytes = 256U << 10;
 
@@ -67,10 +67,13 @@ KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_post_on(kytestore_io_pool*,
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_post_shared(kytestore_io_group, size_t stack_size,
                                                                  kytestore_io_job, void*);
 KYTESTORE_CLIENT_API kytestore_io_context* kytestore_io_current();
+KYTESTORE_CLIENT_API uint32_t kytestore_io_current_worker(const kytestore_io_pool* pool);
 // Synchronously borrow a native worker for a blocking transport. The callback must contain its exceptions.
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_io_call_native(void (*run)(void*), void*);
 // UINT64_MAX reads the current value. Zero disables the receipt extension.
 KYTESTORE_CLIENT_API uint64_t kytestore_client_exchange_receipt_deadline(uint64_t until);
+// Suspend only the current SDK coroutine. Returns 1 ready, 0 expired, -1 on error.
+KYTESTORE_CLIENT_API int kytestore_io_wait_fd(int fd, bool writable, uint64_t timeout_us);
 KYTESTORE_CLIENT_API void kytestore_io_park(kytestore_io_context*, uint64_t timeout_us);
 KYTESTORE_CLIENT_API void kytestore_io_wake(kytestore_io_context*);
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_client_open_pooled(kytestore_io_pool*,

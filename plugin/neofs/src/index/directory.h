@@ -8,8 +8,8 @@ namespace neofs {
 // The sequencer owns the index and journal. The service serializes access to remote confirmations.
 class Directory {
  public:
-  Directory(const Config& config, Backend& backend)
-      : config_(config), journal_(config, backend), parents_(config.shard) {}
+  Directory(const Config& config, Backend& backend, components::Fanout helpers = {})
+      : config_(config), journal_(config, backend, std::move(helpers)), parents_(config.shard) {}
   bool Local(Inode id) const { return static_cast<uint16_t>(id) == config_.shard; }
   Status Open(PublishedPrefix expected = {}) { return journal_.Recover(parents_, expected); }
   PublishedPrefix Prefix() const { return journal_.Prefix(); }

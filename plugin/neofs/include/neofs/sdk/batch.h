@@ -28,7 +28,7 @@ struct IngestOptions {
 };
 
 // A synchronous pull source. Keep the data stable until IngestFiles returns.
-// Each file is requested in order. Different files may run concurrently.
+// The caller supplies input in order within each file. Uploads can overlap across files.
 struct FileSource {
   std::string name;   // One component relative to the batch parent.
   uint64_t size = 0;  // Exact byte count. A zero-size source needs no reader.

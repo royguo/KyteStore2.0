@@ -1,6 +1,8 @@
 // Installed-interface coverage. Run on four real owners after warming the peer routes.
 #include <algorithm>
 #include <barrier>
+#include <filesystem>
+#include <thread>
 
 #include "../check.h"
 #include "../link_audit.h"
@@ -17,7 +19,85 @@ static std::string Placed(Client& sdk, DirectoryRef parent, std::string prefix, 
   }
 }
 
-static void BatchedWrites(Client& a, Client& b) {
+// The integration binary has no application thread pool. Count all tasks to
+// catch unbudgeted native threads, including ones outside the SDK counters.
+static size_t ThreadCount() {
+  return std::distance(std::filesystem::directory_iterator("/proc/self/task"), std::filesystem::directory_iterator{});
+}
+
+// Keep multiple read and batch lanes on one actual Photon worker. Both peer
+// replies and direct Blob completions must continue while a sibling is parked.
+static void SharedWorker(Client& sdk) {
+  CHECK(sdk.GetClientStats().settings.connections.blob_io_threads == 1);
+  std::vector<FileSource> files;
+  std::vector<std::string> names;
+  std::vector<RangeInput> ranges;
+  const auto caller = std::this_thread::get_id();
+  for (unsigned i = 0; i < 8; ++i) {
+    auto name = Placed(sdk, "/", "runtime-" + std::to_string(i) + "-", i % 4);
+    names.push_back(name);
+    ranges.push_back({name, 32, 1024});
+    files.push_back({name, 4096, [caller, i](uint64_t, uint32_t n, std::string& bytes) {
+                       CHECK(std::this_thread::get_id() == caller);
+                       bytes.assign(n, 'a' + i);
+                       return Status{};
+                     }});
+  }
+  std::vector<BatchResult> rows;
+  OK(sdk.IngestFiles("/", files, rows, {.max_files_per_rpc = 1}));
+  CHECK(rows.size() == files.size());
+  for (auto& row : rows) OK(row.status);
+  std::vector<std::future<ReadBatchResult>> pending;
+  for (unsigned i = 0; i < 12; ++i) pending.emplace_back(sdk.MultiPReadAsync("/", ranges));
+  for (auto& f : pending) {
+    CHECK(f.wait_for(std::chrono::seconds(8)) == std::future_status::ready);
+    auto result = f.get();
+    OK(result.status);
+    CHECK(result.rows.size() == ranges.size());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      OK(result.rows[i].status);
+      CHECK(result.rows[i].data == std::string(1024, 'a' + i));
+    }
+  }
+  FileHandle writer;
+  OK(sdk.OpenFile("/" + names.front(), writer, {.writer_mode = WriterMode::kExclusive}));
+  for (unsigned i = 0; i < 8; ++i) {
+    const std::string block(kMaxFileBytes, 'A' + i);
+    OK(sdk.PWrite(writer, 0, block));
+    auto result = sdk.PReadAsync(writer, 0, block.size()).get();
+    OK(result.status);
+    CHECK(result.data == block);
+  }
+  // The queue, publication barrier and Peer reactor must all make progress
+  // on this single worker. Neither FSync nor CloseFile may rely on get().
+  for (int pass = 0; pass < 2; ++pass) {
+    std::vector<std::future<Status>> writes;
+    std::string expected, got;
+    for (unsigned i = 0; i < 4; ++i) {
+      std::string bytes(kMaxFileBytes, 'j' + 4 * pass + i);
+      writes.push_back(sdk.PWriteAsync(writer, expected.size(), bytes));
+      expected += bytes;
+    }
+    if (pass) {
+      OK(sdk.CloseFile(writer));
+    } else {
+      OK(sdk.FSync(writer));
+    }
+    for (auto& w : writes) OK(w.get());
+    OK(sdk.PRead("/" + names.front(), 0, expected.size(), got));
+    CHECK(got == expected);
+  }
+  OK(sdk.UnlinkMany("/", names, rows));
+  for (auto& row : rows) OK(row.status);
+}
+
+static void BatchedWrites(Client& a, Options observer) {
+  // Flush must make data visible at the NM immediately. An independent
+  // reader can still reuse a prior mapping until its next token heartbeat.
+  // Query the owner on every read so a cache hit cannot mask a failed flush.
+  observer.cache_extents = false;
+  Client b;
+  OK(b.Open(observer));
   FileHandle file;
   const auto path = "/exclusive-blocks";
   OK(a.OpenFile(path, file, {.create = true, .writer_mode = WriterMode::kExclusive}));
@@ -990,8 +1070,22 @@ int main(int argc, char** argv) {
     neofs::sdk::Entry file;
     OK(a.CreateFile("/drain-read", file, "data"));
     {
+      const auto baseline = neofs::test::ThreadCount();
+      neofs::sdk::Client minimum;
+      auto small = options;
+      small.resources = {1, 64ull << 20};
+      OK(minimum.Open(small));
+      neofs::test::SharedWorker(minimum);
+      const auto active = neofs::test::ThreadCount();
+      std::printf("runtime budget=1 memory_mib=64 baseline_threads=%zu active_threads=%zu\n", baseline, active);
+      CHECK(active <= baseline + 1);
+    }
+    {
       neofs::sdk::Client b;
-      OK(b.Open(options));
+      auto single = options;
+      single.connections.blob_io_threads = 1;
+      OK(b.Open(single));
+      neofs::test::SharedWorker(b);
       neofs::test::HardLinks(a, b);
       neofs::test::Paths(a, b);
       neofs::test::Positions(a, b);
@@ -1000,7 +1094,7 @@ int main(int argc, char** argv) {
       neofs::test::DirectoryBookmarks(a, b);
       neofs::test::Descriptors(a, b);
       neofs::test::VectorIO(a);
-      neofs::test::BatchedWrites(a, b);
+      neofs::test::BatchedWrites(a, single);
       neofs::test::CompetingOpens(a, b);
       neofs::test::CompetingWriters(a, b);
       neofs::test::FilesystemOperations(a, b);

@@ -15,7 +15,7 @@ Status SetProcessLimits(ResourceLimits limits);
 // Zero requests automatic sizing for that field. Positive values override the
 // initial plan. Incompatible explicit limits are rejected before connecting.
 struct ConnectionSettings {
-  uint32_t peer_workers = 0;               // Threads accepting inbound Peer RPCs.
+  uint32_t peer_workers = 0;               // Concurrent Peer handlers. The client uses Blob IO coroutines.
   uint32_t per_peer = 0;                   // Concurrent outbound sockets to one peer in each transport pool.
   uint32_t max_outbound = 0;               // Outbound socket limit across peers in each transport pool.
   uint32_t max_inbound = 0;                // Accepted Peer sockets, including idle connections.
@@ -40,9 +40,10 @@ struct ClientSettings {
   uint32_t max_lookups_per_rpc = 0;          // Names per owner request.
   uint32_t max_reads_per_rpc = 0;            // Whole files or ranges per owner request.
   uint32_t async_read_depth = 0;             // Running and queued read submissions.
-  uint32_t async_read_workers = 0;           // Maximum lazy read queue workers.
+  uint32_t async_read_workers = 0;           // Maximum resident read coroutines on the shared Blob workers.
   uint32_t async_write_depth = 0;            // Maximum accepted PWriteAsync calls, queued and running.
-  uint32_t async_write_workers = 0;          // Lazy workers dispatching independent inode shards.
+  uint32_t async_write_workers = 0;          // Write coroutines dispatching independent inode shards.
+  uint32_t publication_workers = 0;          // Concurrent shard publishers on the same Blob IO workers.
   uint32_t ingest_rpc_bytes = 0;             // Default payload limit in bytes before per-call overrides.
   uint32_t ingest_rpc_files = 0;             // Default file count before per-call overrides.
   uint64_t extent_cache_capacity_bytes = 0;  // Effective SDK-wide limit for retained mappings. Zero when disabled.
@@ -63,8 +64,8 @@ struct Options {
       std::nullopt;  // 1..256 names or ranges per owner. Omit for automatic sizing.
   std::optional<uint32_t> async_read_depth =
       std::nullopt;                 // 1..4096 queued and running requests. Omit for automatic sizing.
-  uint16_t async_read_workers = 0;  // Zero selects automatically. Bound by batch parallelism.
-  bool auto_renew_files = true;     // One SDK worker renews active open descriptions, including idle files.
+  uint16_t async_read_workers = 0;  // Read coroutines. Zero selects up to two within the shared task budget.
+  bool auto_renew_files = true;     // One SDK coroutine renews active open descriptions, including idle files.
   std::optional<uint32_t> max_calls = std::nullopt;  // Foreground call slots, 1..32 within the work budget.
   bool cache_extents = true;  // Pull-based coherence. Disable for an owner lookup on every positioned read.
   // Zero selects 1/8 of the effective SDK budget. Larger overrides leave at least
@@ -72,7 +73,7 @@ struct Options {
   uint64_t extent_cache_capacity_bytes = 0;
   ConnectionSettings connections{};                          // Optional overrides for this SDK instance.
   std::optional<uint32_t> async_write_depth = std::nullopt;  // 1..4096 jobs. The input byte budget still applies.
-  uint16_t async_write_workers = 0;  // Zero selects automatically. Capped by CPU, max_calls and batch_parallelism.
+  uint16_t async_write_workers = 0;  // Write coroutines. Zero selects up to two within the shared task budget.
   StreamOptions streams{};           // Shared by native, HDFS, C and Java streams.
 };
 }  // namespace neofs::sdk

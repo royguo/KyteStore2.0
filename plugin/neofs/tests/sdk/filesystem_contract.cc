@@ -1,6 +1,7 @@
 #include <future>
 
 #include "../owner.h"
+#include "runtime.h"
 #include "sdk/lease/recovery.h"
 #include "sdk/lease/token_renewal.h"
 #include "sdk/path/paths.h"
@@ -543,7 +544,8 @@ static void OwnerRenewal() {
 
 static void Renewal() {
   using namespace std::chrono_literals;
-  std::promise<void> retried, release;
+  std::promise<void> retried;
+  kytestore::BlobSdkEvent release;
   std::atomic<unsigned> calls = 0;
   std::shared_ptr<void> abandoned;
   {
@@ -555,19 +557,20 @@ static void Renewal() {
           CHECK(key.inode == 65536 && key.token == 1);
           if (++calls == 1) return Error(KYTESTORE_BUSY);
           retried.set_value();
-          release.get_future().wait();
+          OK(release.WaitFor(3s));
           return Status{};
         },
         5ms);
-    OK(keeper.Start());
-    OK(keeper.Start());
+    auto runtime = OneWorker();
+    OK(keeper.Start(runtime));
+    OK(keeper.Start(runtime));
     auto active = keeper.Track({65536, 1});
     auto duplicate = active;
     active.reset();
     CHECK(retried.get_future().wait_for(3s) == std::future_status::ready);
     // Final close must not wait for an in-flight renewal or be re-added by its reply.
     duplicate.reset();
-    release.set_value();
+    release.Signal();
     abandoned = keeper.Track({65536, 2});
   }
   abandoned.reset();

@@ -14,10 +14,14 @@ bool Runtime::Configure(Options& o, bool background) {
          o.workers <= std::min<uint32_t>(32, o.max_inbound) && o.max_message_bytes <= (16u << 20);
 }
 bool Runtime::Live() const { return !stopping_ && SystemUtil::MonotonicMillis() < expires_.load(); }
-Status Runtime::Start(bool background, kytestore_shard_placement_t placement) {
+Status Runtime::Start(bool background, kytestore_shard_placement_t placement, bool shared) {
+  auto* runtime = shared ? client_.runtime.get() : nullptr;
   background_ = background;
   // Bind before publishing an address. Workers refuse traffic until the grant is visible locally.
-  if (auto s = listener_.Start(options_, [this](int fd) { return Receive(fd); }); s.code) return s;
+  if (auto s = listener_.Start(
+          options_, [this](int fd) { return Receive(fd); }, runtime);
+      s.code)
+    return s;
   auto start = SystemUtil::MonotonicMillis();
   auto status = kytestore_blob_topology_join(&client_, scope_.Native(), options_.advertise_ipv4, listener_.Port(),
                                              options_.read_only, options_.lease_ms, placement, &ticket_);
@@ -29,8 +33,12 @@ Status Runtime::Start(bool background, kytestore_shard_placement_t placement) {
     if (auto s = LoadRoutes(d); s.code) return s;
     if (!Live()) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
   }
-  heartbeat_ = std::thread(&Runtime::Heartbeat, this, start);
-  return {};
+  // Shared start may suspend. Start before exposing the peer, never under
+  // the submission mutex that other coroutines on this worker might need.
+  if (shared) {
+    if (auto s = async_.Start(runtime); s.code) return s;
+  }
+  return heartbeat_.Start(runtime, [this, start] { Heartbeat(start); });
 }
 void Runtime::StopHeartbeat() noexcept {
   {
@@ -47,7 +55,7 @@ void Runtime::Stop() noexcept {
   StopHeartbeat();
   async_.Join();
   listener_.Stop();
-  if (heartbeat_.joinable()) heartbeat_.join();
+  heartbeat_.Join();
   if (ticket_.sdk_id) kytestore_blob_topology_leave(&client_, scope_.Native(), &ticket_);
 }
 void Runtime::Heartbeat(uint64_t joined) noexcept {
@@ -68,7 +76,9 @@ void Runtime::Heartbeat(uint64_t joined) noexcept {
     const auto route = requested_ && background_ && Live() ? std::min(earliest, refresh_at) : refresh_at;
     const auto next = std::min({renew_at, route, sweep_at});
     if (now < next) {
-      changed_.wait_for(lock, std::chrono::milliseconds(next - now));
+      const bool requested = requested_;
+      changed_.wait_for(lock, std::chrono::milliseconds(next - now),
+                        [&] { return stopping_ || requested_ != requested; });
       continue;
     }
     if (now >= renew_at || now >= route) requested_ = false;

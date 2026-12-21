@@ -45,13 +45,13 @@ class Client::Impl {
                              limits.settings.streams.read_ahead_bytes, ops.WorkBudget());
       output_budget.Configure(limits.settings.streams.write_budget_bytes.value(),
                               limits.settings.streams.write_buffer_bytes, ops.WorkBudget());
-      writes =
-          std::make_unique<internal::WriteQueue>(limits, [this](OpenToken file, std::span<const WriteRange> ranges) {
+      writes = std::make_unique<internal::WriteQueue>(
+          ops.Runtime(), limits, [this](OpenToken file, std::span<const WriteRange> ranges) {
             if (ranges.size() == 1) return ops.PWrite(file, ranges.front().offset, ranges.front().data);
             return ops.MultiPWrite(file, ranges, true);
           });
       batch_handles = limits.settings.max_reads_per_rpc > 1 && limits.settings.async_read_depth > 1;
-      reads = std::make_unique<internal::ReadQueue>(ops, limits, info.shard_count,
+      reads = std::make_unique<internal::ReadQueue>(ops.Runtime(), ops, limits, info.shard_count,
                                                     [this](DirectoryRef ref, Inode& id) { return Resolve(ref, id); });
     }
     return s;

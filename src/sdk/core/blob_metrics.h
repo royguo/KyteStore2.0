@@ -9,6 +9,7 @@
 #include "common/memory/instance_budget.h"
 #include "kytestore/c/io_limits.h"
 #include "protocol/openmetrics_counters.h"
+#include "sdk/runtime/task_budget.h"
 
 namespace kytestore::blob {
 // Per-instance counters. Read routes count extents; batching counts original application requests.
@@ -32,24 +33,33 @@ class BlobMetrics {
   void DigestMismatch() noexcept { digest_mismatches_.fetch_add(1, std::memory_order_relaxed); }
   void OpenedDispatcher(uint32_t bound) noexcept {
     if (bound == 1) connects_.fetch_add(1, std::memory_order_relaxed);
-    if (!report_workers_) return;
-    dispatchers_.fetch_add(1, std::memory_order_relaxed);
+    if (report_workers_) dispatchers_.fetch_add(1, std::memory_order_relaxed);
     auto peak = max_per_disk_.load(std::memory_order_relaxed);
     while (peak < bound && !max_per_disk_.compare_exchange_weak(peak, bound, std::memory_order_relaxed)) {
     }
   }
+  uint32_t PeakDispatchers() const { return max_per_disk_.load(std::memory_order_relaxed); }
   void ReadGroups(size_t count) noexcept { groups_.fetch_add(count, std::memory_order_relaxed); }
   void ParallelReadBatch() noexcept { parallel_batches_.fetch_add(1, std::memory_order_relaxed); }
   void ReadCallbackWait() noexcept { callback_waits_.fetch_add(1, std::memory_order_relaxed); }
   void Batched(bool append, size_t count) noexcept { batched_[append].fetch_add(count, std::memory_order_relaxed); }
 
   template <class NetworkStats>
-  std::string OpenMetrics(const memory::InstanceBudget& memory, NetworkStats network) const {
+  std::string OpenMetrics(const memory::InstanceBudget& memory, NetworkStats network,
+                          const PluginTasks& plugins) const {
     kyte::protocol::OpenMetricsCounters out;
     out.Gauge("kytestore_sdk_blob_io_threads", network.threads);
     out.Gauge("kytestore_sdk_blob_control_threads", network.control);
     out.Gauge("kytestore_sdk_blob_worker_threads", network.threads + network.control);
     out.Gauge("kytestore_sdk_blob_worker_limit", network.worker_limit);
+    if (plugins.pending.load() || plugins.completed.load() || plugins.rejected.load()) {
+      out.Gauge("kytestore_sdk_blob_plugin_task_limit", plugins.limit);
+      out.Gauge("kytestore_sdk_blob_plugin_tasks", plugins.pending.load());
+      out.Family("kytestore_sdk_blob_plugin_completions");
+      out.Sample(plugins.completed.load());
+      out.Family("kytestore_sdk_blob_plugin_rejections");
+      out.Sample(plugins.rejected.load());
+    }
     out.Family("kytestore_sdk_blob_request_jobs");
     out.Sample(network.requests);
     out.Family("kytestore_sdk_blob_unit_jobs");

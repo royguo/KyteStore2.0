@@ -5,11 +5,11 @@
 #include <condition_variable>
 #include <memory>
 
-#include "blob_condition.h"
 #include "blob_deadline.h"
 #include "client/coordinator_client.h"
 #include "protocol/meta_catalog.h"
 #include "protocol/meta_io.h"
+#include "sdk/runtime/blob_condition.h"
 
 namespace kytestore::blob {
 class BlobDirectory {

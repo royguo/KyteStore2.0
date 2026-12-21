@@ -4,6 +4,7 @@
 #include <functional>
 #include <mutex>
 
+#include "components/fanout.h"
 #include "index/filesystem.h"
 #include "server/group.h"
 #include "server/reader_history.h"
@@ -11,17 +12,18 @@
 namespace neofs {
 class Service {
  public:
-  Service(const Config& c, LeasedBackend& backend)
-      : shard_(c.shard),
+  Service(const Config& c, LeasedBackend& backend, components::Fanout helpers = {})
+      : helpers_(std::move(helpers)),
+        shard_(c.shard),
         count_(c.options.shard_count),
         backend_(backend),
         config_(c),
-        directory_(std::make_unique<FileSystem>(c, backend)),
+        directory_(std::make_unique<FileSystem>(c, backend, helpers_)),
         // A small experimental segment may have insufficient room for a second batch.
         policy_(c.commit_wait_us, c.capacity < 2 * kStripeBytes ? kMaxBatch : c.commit_items, c.commit_bytes,
                 c.read_group_items) {}
   using ConfirmRemote = std::function<Status(Inode)>;
-  using SendCommand = std::function<Status(uint16_t, const Request&, Reply&)>;
+  using SendCommand = std::function<Status(uint16_t, const Request&, Reply&, components::FanoutGroup*)>;
   Status Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchange = {});
   void Stop();
   Status Snapshot(Stats& out);
@@ -31,7 +33,7 @@ class Service {
 
  private:
   Status Submit(Job&, bool* contended = nullptr);
-  Status Exchange(uint16_t shard, const Request&, Reply&);
+  Status Exchange(uint16_t shard, const Request&, Reply&, components::FanoutGroup* group = nullptr);
   Status Save(const NamespaceEdit&);
   Status Finish(NamespaceEdit&);
   // Caller owns one coordinator slot through decision recovery and participant release.
@@ -43,8 +45,8 @@ class Service {
     std::optional<directory_transaction::Binding> pending;
   };
   std::array<CoordinatorSlot, kEditSlots> edits_;  // Slot zero orders moves, the others serve concurrent removals.
-  components::Fanout participants_;                // Bounded helper pool shared by all directory transactions.
-  SendCommand exchange_;                           // Authenticated NM peer calls. Immutable after Start.
+  components::Fanout helpers_;  // One NM-wide reservation counter for reads and transaction participants.
+  SendCommand exchange_;        // Authenticated NM peer calls. Immutable after Start.
   bool Recover(const Status& reason, PublishedPrefix expected);
   void Run(Job** jobs, size_t n) noexcept;
   Status Confirm(Inode id, Job&, std::unique_lock<std::mutex>&);

@@ -13,7 +13,7 @@ namespace neofs::sdk::internal {
 using Plan = components::BatchPlan<uint16_t>;
 
 // The reactor only hands off an owning buffer. Validation, redirects, retries
-// and any user work take place on the submitting SDK's processing threads.
+// and any user work take place on the submitting SDK's caller or coroutine.
 struct ReadRpc final : kytestore::PeerCompletion {
   std::optional<components::Admission::Ticket> charge;  // Deferred point groups keep their own reservation.
   Request request{};                 // Owned name or inode slice, retained for validation and scattering.

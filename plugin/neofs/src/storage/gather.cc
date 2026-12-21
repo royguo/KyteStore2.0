@@ -98,7 +98,7 @@ Status Journal::Visit(std::span<const Index::const_iterator> keys, const Visitor
       ++stats_.read_calls;
       stats_.read_ranges += ranges.size();
     }
-    auto s = ReadSegments(read_pool_, config_.read_parallelism, reads);
+    auto s = ReadSegments(helpers_, config_.read_parallelism, reads);
     if (!s.ok()) return s;
     size_t source = 0;
     for (const auto& [id, order] : misses) {

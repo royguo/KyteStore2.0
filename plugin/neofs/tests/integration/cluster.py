@@ -60,7 +60,9 @@ def exercise(core, build, work, shards, installed, limited=False):
         assert missing.returncode == 1 and b"mkfs first" in missing.stderr, missing
         mkfs = [server, "mkfs", *base[1:], f"--shards={shards}"]
         if shards == 6:
-            mkfs.append("--capacity-bytes=4096")
+            # A six-way stripe has over 100 files per owner. Make each
+            # owner's batch span several Data Blobs even on the first read.
+            mkfs += ["--capacity-bytes=4096", "--segment-bytes=262144", "--segments=32"]
         if shards == 1:
             mkfs.append("--segment-bytes=65536")
         if shards == 2:
@@ -113,8 +115,8 @@ def exercise(core, build, work, shards, installed, limited=False):
             args = [*base,
                     f"--shard={shard}", "--takeover=off", "--lease-ms=4000", "--verify-on-open=on"]
             if stable_head:
-                # A cleaner rollover intentionally revokes the entire shard. Isolate
-                # file-level edits without disabling GC during the recovery tests.
+                # Isolate tests that require a stable journal prefix. Lease
+                # expiration and recovery continue with periodic cleaning off.
                 args.append("--gc-ms=0")
             if shards == 2:
                 args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512", "--peer-workers=6",
@@ -221,7 +223,7 @@ def exercise(core, build, work, shards, installed, limited=False):
             return result.stdout
 
         if shards == 6:
-            exercise_takeover(stack, stop, base, build, cluster, env, work)
+            exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port, metrics)
             return
 
         owner = start()
@@ -273,8 +275,11 @@ def exercise(core, build, work, shards, installed, limited=False):
             check_sdk("offline")
             for proc in owners:
                 stop(proc)
+            # fixed-read asserts *zero* journal appends and syncs across a
+            # rejected rename. A cleaner can append independently after replay.
+            # Keep this strict check isolated and leave GC on for failover.
             for i in range(shards):
-                start(i, restart=1)
+                start(i, restart=1, stable_head=True)
             assert layout in probe("fixed-read")
             check_sdk("recovered")
             check_java("restart")

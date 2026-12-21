@@ -1,6 +1,5 @@
 #include "sdk/io/data_writer.h"
 
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -9,10 +8,10 @@
 #include <set>
 
 #include "components/batch_queue.h"
-#include "components/timed_worker.h"
 #include "format/aligned_batch.h"
 #include "format/direct.h"
 #include "resources.h"
+#include "sdk/io/append_gate.h"
 #include "sdk/lease/token_renewal.h"
 #include "storage/append.h"
 #include "storage/publication.h"
@@ -47,13 +46,15 @@ struct DataWriter::Job {
 // the append gate. The publisher can retire a prefix even while the next
 // CS append or an explicit barrier is waiting under that gate.
 struct DataWriter::Flight {
-  direct::AlignedBatch batch;      // Ordered addresses and the MS receipt filled by the publisher.
-  Publication sync{false};         // Keeps the output and callback alive until the MS receipt arrives.
-  WriteClock::time_point started;  // Sync submission, for latency accounting.
-  WriteClock::time_point sent;     // Conservative lease start, set before sending to NM.
-  Stream* stream;                  // Pinned by the lane until every delivery has completed.
-  Status status{};                 // Published to the foreground by the release store to done.
-  std::atomic<bool> done{false};   // Release to all barriers and the foreground collector.
+  direct::AlignedBatch batch;  // Ordered addresses and the MS receipt filled by the publisher.
+  BasicPublication<kytestore::BlobSdkCondition> sync{
+      false};                         // Keeps the output and callback alive until the MS receipt arrives.
+  WriteClock::time_point started;     // Sync submission, for latency accounting.
+  WriteClock::time_point sent;        // Conservative lease start, set before sending to NM.
+  Stream* stream;                     // Pinned by the lane until every delivery has completed.
+  Status status{};                    // Published to the foreground by the release store to done.
+  kytestore::BlobSdkEvent published;  // Read barriers must not block a worker needed by SyncBlobMetaAsync.
+  std::atomic<bool> done{false};      // Release to all barriers and the foreground collector.
 };
 struct DataWriter::Delivery {
   std::optional<uint32_t> key;     // Shard zero is a real scheduling key.
@@ -61,11 +62,11 @@ struct DataWriter::Delivery {
   std::shared_ptr<Flight> flight;  // Owns the encoded addresses through completion.
   void Publish() {
     flight->done.store(true, std::memory_order_release);
-    flight->done.notify_all();
+    flight->published.Signal();
   }
 };
 struct DataWriter::Lane : std::enable_shared_from_this<Lane> {
-  std::mutex io;  // Foreground order, timer handoff and barriers only. Never taken by a publisher.
+  AppendGate io;  // Foreground order, timer handoff and barriers only. Never taken by a publisher.
   static constexpr size_t kMaxFlights = 8;     // At most eight 1 MiB payloads, retained as descriptors only.
   std::deque<std::shared_ptr<Flight>> sealed;  // Oldest first, pinned until collection under io.
   WriteClock::time_point first;                // First successful append in the current unsealed prefix.
@@ -76,32 +77,26 @@ struct DataWriter::Lane : std::enable_shared_from_this<Lane> {
   bool scheduled = false;                      // At most one publication timer per lane.
   std::set<uint64_t> external;                 // Exclusive tokens known to have converted their inline prefix.
   std::mutex lock;                             // Queue only. The leader drops it for IO.
-  std::condition_variable wake;                // Promotes the next caller without a dedicated thread.
+  kytestore::BlobSdkCondition wake;            // Promotes the next caller without a dedicated thread.
   std::deque<Job*> queue;                      // Bounded by existing SDK admission.
   std::future<std::unique_ptr<Stream>> ready;  // Never shared between two lanes.
   std::unique_ptr<Stream> stream;              // Exclusive to the queue head.
 };
-DataWriter::DataWriter(const kytestore::Sdk& sdk, const FilesystemInfo& fs, const ShardRoutes& routes,
-                       TokenRenewal& opens, const Resources& resources, Send send)
-    : sdk_(sdk),
-      fs_(fs),
-      routes_(routes),
-      opens_(opens),
-      send_(std::move(send)),
-      background_(std::make_unique<components::TimedWorker>(256)) {
-  using Queue = components::BatchQueue<Delivery>;
+DataWriter::DataWriter(const kytestore::BlobSdkRuntime& runtime, const kytestore::Sdk& sdk, const FilesystemInfo& fs,
+                       const ShardRoutes& routes, TokenRenewal& opens, const Resources& resources, Send send)
+    : sdk_(sdk), fs_(fs), routes_(routes), opens_(opens), send_(std::move(send)), background_(256, runtime) {
   // Two independent shards must be able to publish even on a one-core
   // client. These workers sleep on IO and are created only on demand.
-  publishers_ = std::make_unique<Queue>(
-      std::clamp(resources.parallelism, 2u, 8u), 512, resources.work_bytes / 8, [](auto, auto) { return 1; },
-      [this](Queue::Group& group) {
+  publishers_ = std::make_unique<Publishers>(
+      resources.client.publication_workers, 512, resources.work_bytes / 8, [](auto, auto) { return 1; },
+      [this](Publishers::Group& group) {
         auto& item = group.front();
         Publish(*item.key, *item.flight);
       },
-      0, components::KeyOrder::Serial);
+      0, components::KeyOrder::Serial, QueueWorkers(runtime));
 }
 DataWriter::~DataWriter() {
-  background_->Stop();
+  background_.Stop();
   for (auto& [shard, lane] : lanes_) {
     try {
       if (Drain(shard, *lane).ok() && lane->stream && lane->stream->durable) Release(shard, *lane->stream);
@@ -178,7 +173,7 @@ void DataWriter::Prefetch(uint16_t shard, Lane& lane) {
     return;
   auto promise = std::make_shared<std::promise<std::unique_ptr<Stream>>>();
   auto future = promise->get_future();
-  if (background_->Post([this, shard, owner = current.owner, durable = current.durable, promise] {
+  if (background_.Post([this, shard, owner = current.owner, durable = current.durable, promise] {
         std::unique_ptr<Stream> stream;
         try {
           auto s = Open(shard, owner, stream, durable);
@@ -498,7 +493,7 @@ Status DataWriter::Seal(uint16_t shard, Lane& lane) {
   }
   // Admission pressure must never discard a CS acknowledgement. Join the
   // preceding job before publishing inline, preserving the per-Blob FIFO.
-  if (lane.sealed.size() > 1) lane.sealed[lane.sealed.size() - 2]->done.wait(false);
+  if (lane.sealed.size() > 1) lane.sealed[lane.sealed.size() - 2]->published.Wait();
   Publish(shard, *flight);
   item.Publish();
   return Collect(lane, true);
@@ -516,7 +511,7 @@ void DataWriter::Abort(Lane& lane, kytestore_status_t error) {
     }
   };
   for (auto& f : lane.sealed) {
-    f->done.wait(false);
+    f->published.Wait();
     if (!f->status.ok()) fail(f->batch);
   }
   lane.sealed.clear();
@@ -529,7 +524,7 @@ void DataWriter::Abort(Lane& lane, kytestore_status_t error) {
 Status DataWriter::Collect(Lane& lane, bool all) {
   while (!lane.sealed.empty()) {
     auto& head = *lane.sealed.front();
-    if (all) head.done.wait(false);
+    if (all) head.published.Wait();
     if (!head.done.load(std::memory_order_acquire)) break;
     if (!head.status.ok()) {
       auto error = head.status;
@@ -562,7 +557,7 @@ Status DataWriter::Flush(uint16_t shard, OpenToken h, const Request* ranges) {
     auto it = lanes_.find(shard);
     if (it != lanes_.end() && it->second->dirty) lane = it->second;
   }
-  std::unique_lock<std::mutex> io;
+  std::unique_lock<AppendGate> io;
   if (lane) {
     io = std::unique_lock(lane->io);
     Collect(*lane);
@@ -607,7 +602,7 @@ Status DataWriter::Flush(uint16_t shard, OpenToken h, const Request* ranges) {
   if (!prefix) return {};
   auto target = lane->sealed[prefix - 1];
   io.unlock();
-  target->done.wait(false);
+  target->published.Wait();
   if (!target->status.ok()) {
     // Retire the failed stream before returning an error to the caller.
     // A concurrent collector may already have done this.
@@ -619,7 +614,7 @@ Status DataWriter::Flush(uint16_t shard, OpenToken h, const Request* ranges) {
 
 void DataWriter::IdleClose(uint16_t shard, Lane& lane) {
   if (lane.idle_check) return;
-  lane.idle_check = background_->Post(
+  lane.idle_check = background_.Post(
       [this, shard, weak = lane.weak_from_this()] {
         auto keep = weak.lock();
         if (!keep) return;
@@ -645,7 +640,7 @@ void DataWriter::IdleClose(uint16_t shard, Lane& lane) {
 
 void DataWriter::Schedule(uint16_t shard, Lane& lane) {
   if (lane.scheduled) return;
-  lane.scheduled = background_->Post(
+  lane.scheduled = background_.Post(
       [this, shard, keep = lane.shared_from_this()] {
         std::lock_guard held(keep->io);
         keep->scheduled = false;
@@ -724,7 +719,7 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> job
     if (!s.ok()) return s;
   }
   if (lane.sealed.size() >= Lane::kMaxFlights) {
-    lane.sealed.front()->done.wait(false);
+    lane.sealed.front()->published.Wait();
     s = Collect(lane);
     if (!s.ok()) return s;
   }

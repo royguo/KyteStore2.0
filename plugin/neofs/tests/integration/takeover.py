@@ -1,10 +1,11 @@
 """Check stale NM eviction, colocated transactions, failback and a second loss."""
+from pathlib import Path
 import signal
 import subprocess
 import time
 
 
-def exercise_takeover(stack, stop, base, build, cluster, env, work):
+def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port, metrics):
     def wait(condition, description, seconds=50):
         until = time.monotonic() + seconds
         while time.monotonic() < until:
@@ -18,7 +19,11 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work):
         # Deliberately let the old MS grant outlive its CO ticket to test split ownership.
         ttl = 27000 if slot == 0 and not epoch else 5000
         placement = [f"--shard={slot},{slot+3}"] if slot == 2 else [f"--nm-id={slot}", "--nm-count=3"]
-        args = [*base, *placement, f"--lease-ms={ttl}", "--verify-on-open=on"]
+        # Leave only one Photon worker on the eventual sole owner. Local
+        # transaction participants must never park it on a shard's native FIFO.
+        args = [*base, *placement, f"--lease-ms={ttl}", "--verify-on-open=on", "--cache-pages=0"]
+        if slot == 1:
+            args += ["--blob-io-threads=1", f"--metrics-port={metrics_port}"]
         with log.open("w") as output:
             p = subprocess.Popen(args, env=env, stdout=output, stderr=output)
         stack.callback(stop, p)
@@ -49,7 +54,30 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work):
     def resume(phase):
         (work / (phase + ".continue")).touch()
 
+    # Measure the same surviving process after each round of mixed reads
+    # and directory transactions. Include all OS threads, even unnamed ones.
+    tasks = Path(f"/proc/{second.pid}/task")
+    counts = []
+    last_completed = 0
+
+    def sample(shards):
+        nonlocal last_completed
+        assert second.poll() is None
+        snapshot = metrics()
+        assert snapshot["kytestore_neofs_assigned_shards"] == shards
+        assert snapshot["kytestore_neofs_nm_blob_io_threads"] == 1
+        assert snapshot["kytestore_neofs_nm_blob_plugin_rejections_total"] == 0
+        completed = snapshot["kytestore_neofs_nm_blob_plugin_completions_total"]
+        # With the cache disabled, every phase must actually run helpers,
+        # even when shard zero is on a different NM.
+        assert completed > last_completed, "no new work reached the shared Blob runtime"
+        last_completed = completed
+        counts.append(len(list(tasks.iterdir())))
+        print(f"NM pid={second.pid} shards={shards} threads={counts[-1]} completed={completed}", flush=True)
+        assert counts[-1] == counts[0], f"NM thread counts changed with ownership 2/3/2/6: {counts}"
+
     until("pause")
+    sample(2)
     primary.send_signal(signal.SIGSTOP)
     start_time = time.monotonic()
 
@@ -64,6 +92,7 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work):
     print(f"two vacant shards recovered after {time.monotonic() - start_time:.2f}s with a 27s MS lease")
     resume("pause")
     until("revive")
+    sample(3)
     primary.send_signal(signal.SIGCONT)
     assert primary.wait(timeout=15) == 1
     assert "NeoFS ownership lost" in first_log.read_text(errors="replace")
@@ -73,8 +102,12 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work):
     wait(lambda: both("NeoFS retiring"), "handoff to preferred NM")
     resume("replace")
     until("kill")
+    sample(2)
     for proc in (replacement, third):
         proc.kill()
         proc.wait(timeout=10)
     resume("kill")
+    until("alone")
+    sample(6)
+    resume("alone")
     assert client.wait(timeout=65) == 0

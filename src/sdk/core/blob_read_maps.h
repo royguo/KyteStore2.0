@@ -5,9 +5,9 @@
 #include <mutex>
 #include <tuple>
 
-#include "blob_condition.h"
 #include "blob_directory.h"
 #include "blob_metrics.h"
+#include "sdk/runtime/blob_condition.h"
 
 namespace kytestore::blob {
 // Handles keep independent views. Only concurrent fault-driven lookups from the

@@ -35,7 +35,7 @@ class Runtime {
         pool_(options) {}
   ~Runtime() { Stop(); }
   static bool Configure(Options&, bool background = false);
-  Status Start(bool background, kytestore_shard_placement_t placement);
+  Status Start(bool background, kytestore_shard_placement_t placement, bool shared = false);
   Status CachedTopology(kytestore_topology_snapshot_t*);
   Status CachedWriters(uint16_t first, uint64_t* ids, Member* members, size_t count);
   Status Call(uint64_t destination, std::string_view request, kytestore_peer_sink_t reply);
@@ -62,14 +62,14 @@ class Runtime {
   kytestore_peer_handler_t handler_;      // Callback for a plugin's opaque messages.
   void* context_;                         // Borrowed until all handler threads join.
   Pool pool_;                             // Exclusive to this peer instance.
-  Async async_{*this};                    // Idle until the first async call. Shares the same pool.
+  Async async_{*this};                    // Shares the connection pool with synchronous calls.
   Listener listener_;                     // Starts only on explicit peer_open.
   kytestore_topology_ticket_t ticket_{};  // Private registration ticket, renewed by the heartbeat thread alone.
   std::atomic<uint64_t> expires_{0};      // Conservative lease cutoff in local monotonic milliseconds.
   std::mutex mutex_;                      // Protects route snapshot and shutdown notification.
-  std::condition_variable changed_;
+  BlobCondition changed_;
   std::atomic<bool> stopping_{false};
-  std::thread heartbeat_;
+  Worker heartbeat_;
   std::timed_mutex refresh_;  // Single in-flight Coordinator snapshot refresh.
   std::shared_ptr<const TopologySnapshot>
       routes_;                   // Cached endpoints and the matching writer index, replaced together.

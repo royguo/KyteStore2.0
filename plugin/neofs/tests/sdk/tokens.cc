@@ -4,6 +4,7 @@
 #include "../owner.h"
 #include "codec.h"
 #include "format/records.h"
+#include "runtime.h"
 #include "sdk/io/extent_cache.h"
 
 namespace neofs::test {
@@ -586,7 +587,7 @@ static void RefreshOnDemand() {
         return Error(KYTESTORE_UNAVAILABLE);
       },
       30s, {}, 30s);
-  OK(keeper.Start());
+  OK(keeper.Start(OneWorker()));
   auto pin = keeper.Track({65539, 7});
   keeper.Observe(3, true);
   CHECK(first.get_future().wait_for(3s) == std::future_status::ready);
@@ -606,8 +607,8 @@ static void RefreshOnDemand() {
 // A successful renewal reply racing a failed PublishData must not
 // resurrect the old grant or disable a different open on the same shard.
 static void FailedGrant() {
-  std::promise<void> entered, release, again;
-  auto gate = release.get_future();
+  std::promise<void> entered, again;
+  kytestore::BlobSdkEvent gate;
   std::atomic<unsigned> calls{0};
   OpenToken lost{65539, kSingleWriterToken | 8}, neighbor{131075, kSingleWriterToken | 9};
   TokenRenewal keeper(
@@ -617,7 +618,7 @@ static void FailedGrant() {
         if (n == 1) {
           CHECK(batch.size() == 2);
           entered.set_value();
-          gate.wait();
+          OK(gate.WaitFor(3s));
         } else {
           CHECK(batch.size() == 1 && batch[0].token == neighbor.token);
           if (n == 2) again.set_value();
@@ -627,11 +628,11 @@ static void FailedGrant() {
       10ms);
   auto t = Clock::now();
   auto a = keeper.Track(lost, t), b = keeper.Track(neighbor, t);
-  OK(keeper.Start());
+  OK(keeper.Start(OneWorker()));
   CHECK(entered.get_future().wait_for(3s) == std::future_status::ready);
   keeper.Fail(lost, KYTESTORE_UNAVAILABLE);
   keeper.Fail(lost, KYTESTORE_IO_TIMEOUT);
-  release.set_value();
+  gate.Signal();
   CHECK(again.get_future().wait_for(3s) == std::future_status::ready);
   CHECK(!keeper.Live(lost) && keeper.Failure(lost) == KYTESTORE_UNAVAILABLE);
   CHECK(keeper.Live(neighbor) && keeper.Failure(neighbor) == KYTESTORE_OK);
@@ -646,8 +647,8 @@ static void FailedGrant() {
 // remaining batches may keep a closed handle alive. Reuse the numeric
 // key in this test to reject even a delayed CLOSED for a new registration.
 static void RenewalCancellation() {
-  std::promise<void> entered, release, next;
-  auto gate = release.get_future();
+  std::promise<void> entered, next;
+  kytestore::BlobSdkEvent gate;
   std::atomic<unsigned> rounds{0};
   std::vector<OpenToken> first;
   const OpenToken survivor{65538, 1000};
@@ -658,7 +659,7 @@ static void RenewalCancellation() {
           CHECK(handles.size() == kMaxBatch);
           first.assign(handles.begin(), handles.end());
           entered.set_value();
-          gate.wait();
+          OK(gate.WaitFor(3s));
           codes[0] = KYTESTORE_CLOSED;
         } else {
           CHECK(handles.size() == 1 && handles.front().token == survivor.token);
@@ -671,14 +672,14 @@ static void RenewalCancellation() {
   std::vector<std::shared_ptr<void>> opens;
   const auto due = Clock::now() - 2s;
   for (unsigned i = 1; i <= 3 * kMaxBatch; ++i) opens.push_back(keeper.Track({65538, i}, due));
-  OK(keeper.Start());
+  OK(keeper.Start(OneWorker()));
   CHECK(entered.get_future().wait_for(3s) == std::future_status::ready);
   opens.clear();
   for (auto h : first) CHECK(!keeper.Live(h));
   auto fresh = keeper.Track(first[0], Clock::now() + 30s);
   CHECK(fresh && !keeper.Track(first[0]));
   auto alive = keeper.Track(survivor, due);
-  release.set_value();
+  gate.Signal();
   CHECK(next.get_future().wait_for(3s) == std::future_status::ready);
   CHECK(keeper.Live(first[0]) && keeper.Failure(first[0]) == KYTESTORE_OK);
   fresh.reset();
@@ -713,7 +714,7 @@ static void RenewalRevocation() {
   auto miss = probe();
   cache.Learn(0, miss, r, mapped, 65536, leases);
   CHECK(probe().hit);
-  OK(leases.Start());
+  OK(leases.Start(OneWorker()));
   CHECK(retired.get_future().wait_for(3s) == std::future_status::ready);
   CHECK(leases.Failure(h) == KYTESTORE_CLOSED && !leases.Live(h));
   cache.Learn(0, miss, r, mapped, 65536, leases);
@@ -741,7 +742,7 @@ static void Polling() {
         return Status{};
       },
       10ms, {}, 5ms);
-  OK(keeper.Start());
+  OK(keeper.Start(OneWorker()));
   auto pin = keeper.Track({65539, 7});
   keeper.Observe(3, true);
   CHECK(read.get_future().wait_for(3s) == std::future_status::ready);

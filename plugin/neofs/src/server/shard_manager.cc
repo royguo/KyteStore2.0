@@ -31,6 +31,10 @@ ShardManager::~ShardManager() {
   peer_.Close();
 }
 Status ShardManager::Open(kytestore::PeerOptions options) {
+  // Bind before CO can assign the first shard. A failed acquisition must
+  // fail startup, never silently select the in-memory tests' serial path.
+  if (auto s = sdk_.GetRuntime(runtime_); !s.ok()) return s;
+  helpers_ = components::Fanout(runtime_);
   uint8_t flags = kHandleRangesV1 | kLargeUpload | kReadExtentsV1 | kReaderTokensV1 | kSpaceReports | kReaderChangesV1;
   if (node_.takeover) flags |= kTakeover;
   // CO reserves all preferred slots atomically. The endpoint can be
@@ -78,7 +82,7 @@ Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::strin
   telemetry_.Observe(id, sender, frame, response, s, us, node_.trace_every);
   return s;
 }
-Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply) {
+Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply, components::FanoutGroup* group) {
   uint64_t owner = 0;
   auto s = routes_.Owner(id, owner);
   if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? Error(KYTESTORE_UNAVAILABLE) : s;
@@ -86,7 +90,14 @@ Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply) {
   std::string response;
   // Never consume a second listener worker to reach a colocated participant.
   // Use the same validation and FIFO, including the shard-zero sender check.
-  s = owner == info_.sdk_id ? Receive(owner, frame, response) : peer_.Call(owner, frame, response);
+  // Test placement after resolving this call, including during takeover.
+  // A colocated participant can wait on another shard's native FIFO.
+  if (owner != info_.sdk_id)
+    s = peer_.Call(owner, frame, response);
+  else if (group)
+    group->OnCaller([&] { s = Receive(owner, frame, response); });
+  else
+    s = Receive(owner, frame, response);
   return s.ok() ? DecodeReply(response, reply) : s;
 }
 void ShardManager::Retire(uint16_t id) {
@@ -109,14 +120,16 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
   auto selected = routes_.Owner(id, target);
   if (!selected.ok()) return selected;
   if (target != info_.sdk_id) return Error(KYTESTORE_UNAVAILABLE);
-  auto local = std::make_shared<Shard>(sdk_, leases_, c);
+  auto local = std::make_shared<Shard>(sdk_, leases_, c, helpers_);
   auto s = local->service.Start(
       info_.sdk_id,
       [this](Inode inode) {
         Reply reply;
         return Call(static_cast<uint16_t>(inode), {Op::CheckDirectory, inode}, reply);
       },
-      [this](uint16_t target, const Request& req, Reply& reply) { return Call(target, req, reply); });
+      [this](uint16_t target, const Request& req, Reply& reply, components::FanoutGroup* group) {
+        return Call(target, req, reply, group);
+      });
   if (!s.ok()) return s;
   // Acquiring the MS lease is the eviction barrier. Recheck placement after
   // potentially slow checkpoint replay, before publishing the service.

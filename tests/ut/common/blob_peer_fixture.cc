@@ -10,7 +10,7 @@
 #include "protocol/coordinator_rpc.h"
 #include "protocol/meta_catalog.h"
 #include "protocol/multi_read_chunk.h"
-#include "sdk/core/blob_io_plan.h"
+#include "sdk/runtime/blob_io_plan.h"
 
 namespace kytestore::tests::blob_peer {
 using Catalog = kyte::protocol::MetaCatalogWire;

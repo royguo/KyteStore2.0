@@ -4,7 +4,7 @@
 #include "common/system_util.h"
 #include "kytestore/config/registry.h"
 #include "sdk/c_api/client_handle.h"
-#include "sdk/core/blob_io_plan.h"
+#include "sdk/runtime/blob_io_plan.h"
 
 namespace kytestore::blob {
 static constexpr kytestore_blob_status_t invalid{KYTESTORE_INVALID_ARGUMENT, KYTESTORE_OK};

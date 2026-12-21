@@ -4,11 +4,11 @@
 #include <deque>
 
 #include "blob_completion.h"
-#include "blob_condition.h"
 #include "blob_io.h"
 #include "common/log.h"
 #include "kytestore/c/io_limits.h"
 #include "scheduling/completion_window.h"
+#include "sdk/runtime/blob_condition.h"
 
 namespace kytestore::blob {
 

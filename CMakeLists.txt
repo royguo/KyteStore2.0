@@ -154,9 +154,9 @@ target_link_libraries(kyte_recovery_read_planner PRIVATE kyte_meta_api)
 set_target_properties(kyte_recovery_read_planner PROPERTIES POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 add_library(kytestore_sdk SHARED
-  src/sdk/c_api/blob_client.cc src/sdk/c_api/blob_config.cc src/sdk/topology/api.cc src/sdk/topology/resource_api.cc
+  src/sdk/c_api/blob_client.cc src/sdk/c_api/blob_config.cc src/sdk/runtime/api.cc src/sdk/topology/api.cc src/sdk/topology/resource_api.cc
   src/sdk/peer/api.cc src/sdk/peer/async.cc src/sdk/peer/runtime.cc src/sdk/peer/routes.cc src/sdk/peer/pool.cc
-  src/sdk/peer/listener.cc src/sdk/peer/wire.cc
+  src/sdk/peer/listener.cc src/sdk/peer/wire.cc src/sdk/peer/worker.cc
   src/sdk/core/blob_directory.cc src/sdk/core/blob_names.cc src/sdk/core/blob_prefix.cc
   src/sdk/core/blob_connections.cc src/sdk/core/blob_sessions.cc
   src/sdk/core/blob_io.cc src/sdk/core/blob_close.cc src/sdk/core/blob_resize.cc src/sdk/core/blob_private_groups.cc

@@ -130,7 +130,7 @@ bool Service::Recover(const Status& reason, PublishedPrefix expected) {
   for (auto delay : {0, 250, 1000}) {
     if (delay) std::this_thread::sleep_for(milliseconds(delay));
     if (!Healthy() || !backend_.HeadConfirmed()) return false;
-    auto fresh = std::make_unique<FileSystem>(config_, backend_);
+    auto fresh = std::make_unique<FileSystem>(config_, backend_, helpers_);
     // Replay only the published prefix. Open always publishes a distinct checkpoint
     // under the same MS fence. Never retry a mutation or append to a suspect tail.
     auto s = fresh->Open(expected);

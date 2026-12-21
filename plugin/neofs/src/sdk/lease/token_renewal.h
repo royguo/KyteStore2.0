@@ -2,17 +2,16 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <span>
-#include <thread>
 #include <vector>
 
 #include "components/deadline_queue.h"
 #include "format/open.h"
+#include "sdk/runtime/loop.h"
 
 namespace neofs::sdk::internal {
 // One pull loop per SDK. A reader follows an owner revision. An open
@@ -35,7 +34,7 @@ class TokenRenewal {
         poll_(poll) {}
   TokenRenewal(const TokenRenewal&) = delete;
   ~TokenRenewal();
-  Status Start();
+  Status Start(const kytestore::BlobSdkRuntime& runtime);
   // Last Dup releases the registration. A handle can outlive this SDK.
   std::shared_ptr<void> Track(OpenToken key, Clock::time_point sent = Clock::now());
   bool Live(OpenToken key) const;
@@ -66,7 +65,7 @@ class TokenRenewal {
     explicit State(Retire retire) : retire(std::move(retire)) {}
     const Retire retire;                 // Evict a dead open token outside the registration lock.
     std::mutex mutex;                    // Never held across an RPC or dispatcher wait.
-    std::condition_variable wake;        // Earlier deadline or shutdown.
+    kytestore::BlobSdkCondition wake;    // Earlier deadline or shutdown.
     Registry active;                     // Stable nodes for the lifetime of each open description.
     Schedule schedule;                   // Only registered opens awaiting their next renewal.
     std::map<uint16_t, Reader> readers;  // Recently read shards only.
@@ -79,12 +78,13 @@ class TokenRenewal {
     Registry::iterator entry;    // The last shared ticket owns removal from both tables.
   };
   void Run();
+  void Round(std::unique_lock<std::mutex>&);
   void Sync(uint16_t shard, const std::vector<Key>& keys);
   std::shared_ptr<State> state_;  // Referenced weakly by descriptors.
   Renew renew_;                   // One RPC per owner batch, empty for a pure reader.
   Milliseconds period_;           // Target spacing between open renewals.
   Dispatch dispatch_;             // Uses the SDK's bounded helpers, one serial stream per owner.
   Milliseconds poll_;             // Active reader heartbeat interval.
-  std::thread worker_;            // Owned and joined by this SDK.
+  RuntimeLoop worker_;            // Owned and joined by this SDK.
 };
 }  // namespace neofs::sdk::internal

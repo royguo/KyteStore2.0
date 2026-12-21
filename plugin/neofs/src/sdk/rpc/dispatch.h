@@ -11,7 +11,7 @@ inline Status Dispatch(auto resolve, auto send, auto wait, bool retry = false) {
   for (unsigned attempt = 0;; ++attempt) {
     uint64_t owner = 0;
     // An async attempt may already have missed the local route cache. Consume
-    // its first retry interval here, away from the peer I/O thread.
+    // its first retry interval here, outside the Peer completion callback.
     auto s = !attempt && retry ? Error(KYTESTORE_UNAVAILABLE) : resolve(owner);
     if (s.code == KYTESTORE_NOT_FOUND) return Error(KYTESTORE_UNAVAILABLE);  // Known vacant shard.
     if (s.ok()) s = send(owner);

@@ -14,7 +14,9 @@ namespace neofs {
 class FileSystem final : public Directory {
  public:
   FileSystem(const Config& c, Backend& b, std::function<uint64_t()> clock = {})
-      : Directory(c, b), clock_(std::move(clock)), data_(config_, b, journal_) {}
+      : FileSystem(c, b, components::Fanout{}, std::move(clock)) {}
+  FileSystem(const Config& c, Backend& b, components::Fanout helpers, std::function<uint64_t()> clock = {})
+      : Directory(c, b, std::move(helpers)), clock_(std::move(clock)), data_(config_, b, journal_) {}
   Status Open(PublishedPrefix expected = {});
   const auto& PendingAtOpen(size_t slot) const { return recovery_[slot]; }
   // Only the FIFO leader may check this. A transaction needs its own

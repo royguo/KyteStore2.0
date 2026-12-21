@@ -24,8 +24,8 @@ class ShardManager {
  private:
   using Clock = std::chrono::steady_clock;
   struct Shard {
-    Shard(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c)
-        : backend(sdk, leases, c), service(c, backend) {}
+    Shard(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c, const components::Fanout& helpers)
+        : backend(sdk, leases, c), service(c, backend, helpers) {}
     BlobBackend backend;                        // Released only after the service and the last active RPC have drained.
     std::unique_ptr<space::Registry> registry;  // Only for the mounted shard zero.
     std::mutex sample_mutex;                    // Guards the metrics cache below, never held over a storage call.
@@ -40,7 +40,7 @@ class ShardManager {
   void ReportSpace(uint64_t target);
   Status ReceiveSpace(uint64_t sender, std::string_view frame, std::string& response);
   Status Receive(uint64_t sender, std::string_view frame, std::string& response);
-  Status Call(uint16_t shard, const Request& req, Reply& reply);
+  Status Call(uint16_t shard, const Request& req, Reply& reply, components::FanoutGroup* group = nullptr);
   std::shared_ptr<Shard> Lookup(uint16_t id);
   Status Reconcile();
   Status Mount(uint16_t id, bool preferred);
@@ -49,6 +49,8 @@ class ShardManager {
   const kytestore::Sdk& sdk_;                   // One Blob client and one memory budget for the process.
   const Config& config_;                        // Resolved geometry and total cache budget.
   const NodeOptions& node_;                     // Validated, sorted preferred shards.
+  kytestore::BlobSdkRuntime runtime_;           // Borrowed from sdk_ once at Open, also used for local metrics.
+  components::Fanout helpers_;                  // Constructed once, shared by every preferred and takeover shard.
   kytestore::PeerConnection peer_;              // Single CO registration, listener and worker pool.
   ShardLeases leases_;                          // One MS renewal worker for all acquired shards.
   ShardRoutes routes_;                          // Same resolver as SDK foreground requests.

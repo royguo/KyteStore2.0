@@ -58,7 +58,7 @@ typedef struct {
 // Zero-initialize for automatic sizing. Override individual fields before open.
 // Kept separate from neofs_options_t to preserve the C ABI.
 typedef struct {
-  uint32_t peer_workers;               // Inbound Peer RPC threads.
+  uint32_t peer_workers;               // Concurrent Peer handlers on Blob IO workers.
   uint32_t per_peer;                   // Sockets to a single peer in each outbound pool.
   uint32_t max_outbound;               // Socket limit across peers in each outbound pool.
   uint32_t max_inbound;                // Accepted sockets, including idle connections.
@@ -213,7 +213,7 @@ typedef struct {
   uint32_t max_lookups_per_rpc;  // Names per owner request.
   uint32_t max_reads_per_rpc;    // Whole files or ranges per owner request.
   uint32_t async_read_depth;     // Running and queued read submissions.
-  uint32_t async_read_workers;   // Maximum lazy read queue workers.
+  uint32_t async_read_workers;   // Maximum lazy read queue coroutines.
   uint32_t ingest_rpc_bytes;     // Default payload limit in bytes before per-call overrides.
   uint32_t ingest_rpc_files;     // Default file count before per-call overrides.
 } neofs_client_settings_t;
@@ -222,7 +222,7 @@ typedef struct {
   uint64_t read_rpcs;       // Peer sends for positioned reads, whole-file batches and StatMany, including retries.
   uint64_t duplicates;      // Repeated names answered from another slot of the same read window.
   uint64_t rejected;        // Calls rejected at local admission before sending any request.
-  uint32_t parallelism;     // Maximum participating threads for one batch, including the caller.
+  uint32_t parallelism;     // Maximum concurrent lanes for one batch, including the caller.
   uint32_t max_calls;       // Maximum number of active foreground calls on this SDK.
   uint64_t work_bytes;      // Budget for in-flight foreground reservations.
   uint64_t create_rpcs;     // Batched creates and stream frame sends, including retries.

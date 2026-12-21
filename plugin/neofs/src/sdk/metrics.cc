@@ -35,14 +35,21 @@ Status Client::GetConfigJson(std::string& text) const {
       .Effective([this] { return std::to_string(impl_->info.shard_count); }, "superblock");
   r.Bind("cache-extents", o.cache_extents, "reads", "Cache file extent maps.");
   r.Bind("auto-renew-files", o.auto_renew_files, "leases", "Renew open file tokens in the background.");
-  input("batch-parallelism", o.batch_parallelism, "resources", "Threads per batch.", stats.parallelism);
+  input("batch-parallelism", o.batch_parallelism, "resources",
+        "Batch lanes including the caller. Helpers use Blob workers.", stats.parallelism);
   input("max-calls", o.max_calls, "resources", "Admitted concurrent calls.", stats.max_calls);
   input("max-lookups-per-rpc", o.max_lookups_per_rpc, "reads", "Names per lookup RPC.", effective.max_lookups_per_rpc);
   input("max-reads-per-rpc", o.max_reads_per_rpc, "reads", "Ranges per read RPC.", effective.max_reads_per_rpc);
   input("async-read-depth", o.async_read_depth, "reads", "Queued and running reads.", effective.async_read_depth);
   input("async-write-depth", o.async_write_depth, "writes", "Queued and running writes.", effective.async_write_depth);
-  input("async-read-workers", o.async_read_workers, "reads", "Lazy read workers.", effective.async_read_workers);
-  input("async-write-workers", o.async_write_workers, "writes", "Lazy write workers.", effective.async_write_workers);
+  input("async-read-workers", o.async_read_workers, "reads", "Read coroutines on Blob workers.",
+        effective.async_read_workers);
+  input("async-write-workers", o.async_write_workers, "writes", "Write coroutines on Blob workers.",
+        effective.async_write_workers);
+  r.Observe("publication-workers", effective.publication_workers, 0u, "writes",
+            "Maximum concurrent metadata publishers on Blob workers.")
+      .Source("derived")
+      .DependsOn({"batch-parallelism", "async-read-workers", "async-write-workers", "blob-plugin-task-limit"});
   input("extent-cache-capacity-bytes", o.extent_cache_capacity_bytes, "reads", "Extent cache capacity.",
         effective.extent_cache_capacity_bytes)
       .Unit("bytes");
@@ -63,6 +70,27 @@ Status Client::GetConfigJson(std::string& text) const {
       .Unit("bytes");
   r.Observe("ingest-rpc-files", effective.ingest_rpc_files, 0u, "runtime", "Default ingest RPC file count.")
       .Source("derived");
+  kytestore::BlobSdkRuntime::Stats runtime{};
+  if (auto s = impl_->ops.Runtime().GetStats(runtime); !s.ok()) return s;
+  const auto& limits = runtime.plan;
+  r.Observe("blob-worker-limit", limits.io_threads + limits.control_threads, 0u, "runtime",
+            "Total native threads reserved for Blob IO and synchronous control.")
+      .Source("derived")
+      .DependsOn({"cpus", "memory-mib", "blob-io-threads"});
+  r.Observe("blob-control-threads", limits.control_threads, 0u, "runtime", "Dedicated synchronous control workers.")
+      .Source("derived")
+      .DependsOn({"cpus", "memory-mib"});
+  r.Observe("blob-workers-per-disk", limits.workers_per_disk, 0u, "runtime", "Maximum read dispatchers on one disk.")
+      .Source("derived")
+      .DependsOn({"blob-io-threads", "blob-max-inflight-rpcs", "blob-connections-per-disk"});
+  r.Observe("blob-max-memory-bytes", limits.max_memory_bytes, uint64_t{0}, "runtime", "Embedded Blob SDK budget.")
+      .Source("derived")
+      .Unit("bytes")
+      .DependsOn({"memory-mib", "extent-cache-capacity-bytes"});
+  r.Observe("blob-plugin-task-limit", limits.plugin_task_limit, 0u, "runtime",
+            "Concurrent plugin jobs including timers.")
+      .Source("derived")
+      .DependsOn({"blob-max-memory-bytes"});
   o = impl_->requested;
   r.MarkApiInputs();
   text = kytestore::config::Json(r.Rows());
@@ -75,6 +103,24 @@ Status Client::GetMetricsText(std::string& text) const {
   const auto s = GetClientStats();
   metrics.Counter("sdk_peer_rpcs", s.peer_rpcs);
   metrics.Counter("sdk_async_peer_rpcs", s.async_peer_rpcs);
+  kytestore::BlobSdkRuntime::Stats runtime{};
+  if (auto st = impl_->ops.Runtime().GetStats(runtime); !st.ok()) return st;
+  metrics.Gauge("sdk_publication_workers_limit", s.settings.publication_workers);
+  metrics.Gauge("sdk_blob_io_threads", runtime.io_threads);
+  metrics.Gauge("sdk_blob_control_threads", runtime.control_threads);
+  metrics.Gauge("sdk_blob_worker_limit", runtime.plan.io_threads + runtime.plan.control_threads);
+  metrics.Gauge("sdk_blob_connections_per_disk_limit", runtime.plan.connections_per_disk);
+  metrics.Gauge("sdk_blob_workers_per_disk_limit", runtime.plan.workers_per_disk);
+  metrics.Gauge("sdk_blob_dispatchers_per_disk_peak", runtime.dispatchers_per_disk_peak);
+  metrics.Gauge("sdk_blob_inflight_rpcs", runtime.inflight_rpcs);
+  metrics.Gauge("sdk_blob_inflight_rpcs_peak", runtime.peak_inflight_rpcs);
+  metrics.Gauge("sdk_blob_inflight_rpcs_limit", runtime.plan.max_inflight_rpcs);
+  metrics.Gauge("sdk_blob_memory_reserved_bytes", runtime.memory_reserved_bytes);
+  metrics.Gauge("sdk_blob_memory_limit_bytes", runtime.plan.max_memory_bytes);
+  metrics.Gauge("sdk_blob_plugin_task_limit", runtime.plan.plugin_task_limit);
+  metrics.Gauge("sdk_blob_plugin_tasks", runtime.plugin_tasks);
+  metrics.Counter("sdk_blob_plugin_completions", runtime.plugin_completed);
+  metrics.Counter("sdk_blob_plugin_rejections", runtime.plugin_rejected);
   metrics.Counter("sdk_blob_reads", s.data_blob_reads);
   metrics.Counter("sdk_blob_read_bytes", s.data_blob_bytes);
   metrics.Counter("sdk_blob_read_retries", s.data_blob_retries);

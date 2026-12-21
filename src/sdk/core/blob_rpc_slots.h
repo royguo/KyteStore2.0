@@ -2,9 +2,9 @@
 
 #include <mutex>
 
-#include "blob_condition.h"
 #include "blob_deadline.h"
 #include "common/memory/instance_budget.h"
+#include "sdk/runtime/blob_condition.h"
 
 namespace kytestore::blob {
 // Cooperative limit on physical submissions. Acquire only for the RPC. A waiting decoder or a foreground

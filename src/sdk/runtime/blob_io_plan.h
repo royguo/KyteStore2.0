@@ -7,7 +7,7 @@
 #include "kytestore/c/io_limits.h"
 
 namespace kytestore::blob {
-// Size the Photon pool once per SDK. Leave at least half of a caller's budget
+// Size the Photon pool once per SDK. Multi-worker pools leave half the budget
 // for maps, request stacks, additional disks and the application's IO windows.
 struct BlobIoPlan {
   static constexpr uint32_t kMaxAutomaticLanes = 24;
@@ -34,6 +34,12 @@ struct BlobIoPlan {
     const uint64_t available = memory / 2;
     const auto reserve = control ? bytes : 0;
     const auto fit = reserve >= available || bytes > UINT64_MAX - extra ? 0 : (available - reserve) / (bytes + extra);
+    // A small embedded SDK can have only 16 MiB with an inherited 8 MiB native
+    // stack. Permit the minimum one-loop plan if a third remains for actual IO.
+    // Never drop the control thread or shrink an explicit worker request here.
+    const auto minimum = memory - memory / 3;
+    if (!fit && requested <= 1 && reserve < minimum && extra <= minimum - reserve && bytes <= minimum - reserve - extra)
+      return {1, "max-memory-bytes", control};
     const auto workers = cpus - unsigned(control);
     const auto limit = std::min({workers, depth, uint32_t{KYTESTORE_BLOB_MAX_IO_THREADS}});
     if (requested) return {requested <= std::min<uint64_t>(fit, limit) ? requested : 0, "explicit", control};
@@ -51,6 +57,9 @@ struct BlobIoPlan {
     bool distribute_reads;  // CPU-budgeted clients can spread reads across network workers.
     const char* reason;     // Input limiting the effective lane count for startup diagnostics.
     bool control;           // One blocking control thread shares the SDK's CPU and stack budget.
+    constexpr uint32_t Dispatchers(uint32_t threads, uint32_t depth) const {
+      return distribute_reads ? BlobIoPlan::Workers(threads, depth, lanes) : 1;
+    }
   };
   // Use the resolved worker count, including any memory or explicit thread limit. The two
   // automatic bounds keep naturally queued reads available for same-RTC aggregation.

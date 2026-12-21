@@ -3,7 +3,7 @@
 #include <string>
 
 #include "kytestore/c/blob.h"
-#include "sdk/core/blob_io_plan.h"
+#include "sdk/runtime/blob_io_plan.h"
 
 namespace kytestore::config {
 class Registry;
