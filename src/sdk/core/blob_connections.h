@@ -134,6 +134,7 @@ class BlobConnections {
   Status NotifySeals(BlobId, const ChunkServerTarget&, const ChunkServerEndpoint&, std::span<const protocol::DiskSeal>);
   Status NotifyDelete(BlobId, const kyte::meta::DetachedUnit&);
   unsigned Prefer(const kyte::meta::ReadSlice&, uint64_t candidates);
+  uint64_t ReadAffinity() const { return affinity_; }
 
  private:
   struct Binding {

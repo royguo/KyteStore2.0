@@ -7,6 +7,7 @@
 #include <span>
 #include <tuple>
 
+#include "common/splitmix64.h"
 #include "kytestore/c/blob.h"
 #include "kytestore/c/io_limits.h"
 #include "kytestore/replica_type.h"
@@ -46,6 +47,14 @@ class BlobReadPlanner {
         if (destinations[i].first < destinations[i - 1].second) return {KYTESTORE_INVALID_ARGUMENT, 0};
     }
     return {};
+  }
+
+  // A single warm connection otherwise wins every large read in a
+  // replicated scan. Vary its first choice by immutable physical range,
+  // with no cursor shared by the workers. Small IO retains disk affinity.
+  static constexpr size_t kBulkReadBytes = 256u << 10;
+  static constexpr unsigned BulkReplica(uint64_t eligible, uint64_t affinity, uint64_t group, uint64_t offset) {
+    return kyte::protocol::ReadSources::Select(eligible, SplitMix64::Mix(affinity ^ group ^ offset));
   }
 
   // Reserve time for another source. On the last source only a pending map refresh needs a reserve.
