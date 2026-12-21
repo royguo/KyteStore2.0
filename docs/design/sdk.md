@@ -217,7 +217,7 @@ Configure these limits in C++ `SdkOptions`. In C, pass `kytestore_blob_sdk_optio
 |---|---:|---|
 | `cpu_budget` | 0 | CPU budget for the shared Photon pool. Zero defaults to two IO workers and one dispatcher per disk. |
 | `io_threads` | 0 (automatic) | Override the shared Photon worker count within the budget, from 1 to 64. |
-| `max_inflight_rpcs` | 128 | Concurrent physical CS operations across all disks and handles in this SDK. Range 1–65,536. Zero selects the default. A cold connection bind consumes a slot until completion. Idle connections consume no slots. |
+| `max_inflight_rpcs` | 0 (automatic) | Concurrent physical CS operations across all disks and handles in this SDK. An explicit limit of 1–65,536 takes precedence. With a CPU budget, zero selects 32 per IO worker, capped at 4,096 and one per 2 MiB of managed memory. Without a CPU budget it selects 128. A cold connection bind consumes a slot until completion. Idle connections consume no slots. |
 | `max_memory_bytes` | 512 MiB | Shared managed-memory budget for one SDK and all its handles. A failed required reservation returns `OutOfMemory`. |
 | `request_timeout_ms` | 30,000 ms | Deadline for control-plane operations such as Open, SyncBlobMeta and Close. |
 | `read_timeout_ms` | 300 ms | Absolute budget for an admitted PRead or MultiPRead, including queuing, fallback, and verification. |

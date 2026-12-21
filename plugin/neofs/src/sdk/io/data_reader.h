@@ -41,7 +41,7 @@ class DataReader {
     uint64_t operator()(uint64_t, const Reader&) const { return sizeof(Opened); }
   };
   Status Recover(Status, Reply&, const Replay&);
-  Status FetchBlob(const kytestore::Sdk&, kytestore::BlobId, std::span<kytestore::BlobReadRange>);
+  Status FetchBlob(const kytestore::Sdk&, kytestore::BlobId, std::span<kytestore::BlobReadRange>, bool single_window);
   const size_t limit_;  // Retained handles per client. Blob SDK accounts for their maps separately.
   std::mutex mutex_;    // Protects cache membership, never held over an open or read.
   components::SegmentedCache<uint64_t, Reader, Cost, false> readers_{UINT64_MAX};  // Low ID within one cluster.

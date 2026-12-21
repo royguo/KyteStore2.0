@@ -1007,6 +1007,28 @@ Status InodeClient::PWrite(OpenToken h, uint64_t offset, std::string_view bytes,
   r.frame = bytes;
   return impl_ ? impl_->Handle(h, std::move(r), nullptr, nullptr, false, more) : Error(KYTESTORE_CLOSED);
 }
+std::optional<Status> InodeClient::TryAppend(std::span<const Request> rows) const {
+  if (!impl_ || rows.empty()) return std::nullopt;
+  const auto shard = static_cast<uint16_t>(rows.front().parent);
+  auto ticket = impl_->admission.Try(Impl::kCallBytes + rows.size() * 512);
+  if (!ticket) return std::nullopt;
+  std::vector<Inode> files;
+  files.reserve(rows.size());
+  OpenToken previous{};
+  for (const auto& r : rows) {
+    OpenToken h{r.parent, r.token};
+    if (r.op != Op::PWrite || !r.direct || !r.batch.empty() || !(h.token & kSingleWriterToken) ||
+        static_cast<uint16_t>(r.parent) != shard || !Validate(r, shard, impl_->options.shard_count).ok())
+      return std::nullopt;
+    if (h.token == previous.token && h.inode == previous.inode) continue;
+    if (!ValidHandle(h, impl_->options.shard_count) || !impl_->tokens->Live(h)) return std::nullopt;
+    files.push_back(h.inode);
+    previous = h;
+  }
+  auto result = impl_->writer->TryAppend(shard, rows);
+  if (result) impl_->tokens->Edited(shard, Op::PWrite, {.files = files}, result->ok());
+  return result;
+}
 Status InodeClient::MultiPWrite(OpenToken h, std::span<const WriteRange> ranges, bool grouped) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (ranges.empty() || ranges.size() > kMaxBatch) return Error(KYTESTORE_INVALID_ARGUMENT);

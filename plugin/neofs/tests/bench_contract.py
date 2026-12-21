@@ -82,7 +82,8 @@ class ApiCoverageTest(unittest.TestCase):
         configured = parse_args(args + window + overrides)
         self.assertEqual((configured.async_read_workers, configured.async_read_windows, configured.read_rpc_items),
                          (4, 3, 128))
-        for bad in (["--async-read-workers", "0"], ["--async-read-workers", "17"],
+        self.assertEqual(parse_args(args + window + ["--async-read-workers", "32"]).async_read_workers, 32)
+        for bad in (["--async-read-workers", "0"], ["--async-read-workers", "33"],
                     ["--async-read-windows", "0"], ["--async-read-windows", "101"],
                     ["--async-read-windows", "2", "--timeout", "60"]):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):

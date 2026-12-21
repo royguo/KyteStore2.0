@@ -13,8 +13,8 @@
 #include "format/aligned_batch.h"
 #include "format/direct.h"
 #include "resources.h"
+#include "sdk/io/blob_io.h"
 #include "sdk/lease/token_renewal.h"
-#include "storage/append.h"
 #include "storage/publication.h"
 
 namespace neofs::sdk::internal {
@@ -315,7 +315,13 @@ Status DataWriter::WriteOnRuntime(uint16_t shard, const Request& req, Reply& rep
     }
     if (s.ok() && aligned) {
       deferred_ = true;
-      s = AppendAligned(shard, *lane, {jobs.data(), count});
+      std::array<const Request*, kMaxBatch> requests;
+      size_t total = 0;
+      for (size_t i = 0; i < count; ++i) {
+        requests[i] = &jobs[i]->req;
+        total += jobs[i]->blocks;
+      }
+      s = AppendAligned(shard, *lane, {requests.data(), count}, total, jobs[count - 1]->more);
     } else if (s.ok() && (s = Drain(shard, *lane)).ok()) {
       if (lane->stream && lane->stream->durable) {
         Release(shard, *lane->stream);
@@ -379,10 +385,12 @@ bool DataWriter::Trace() const {
   return sample && commits_.load(std::memory_order_relaxed) % sample == 0;
 }
 
-Status DataWriter::Append(uint16_t shard, Stream& stream, uint64_t begin, const std::string& bytes) {
-  const auto n = bytes.size();
+Status DataWriter::Append(uint16_t shard, Stream& stream, uint64_t begin, std::span<const std::string_view> slices) {
+  size_t n = 0;
+  for (auto bytes : slices) n += bytes.size();
   auto tick = WriteClock::now();
-  auto st = AppendAt(begin, n, [&](auto& out) { return stream.blob.Append(bytes, out); });
+  auto st = AppendOrdered(begin, slices,
+                          [&](auto bytes, auto& out, auto& done) { return stream.blob.AppendAsync(bytes, out, done); });
   auto append_time = ElapsedUs(tick);
   append_us_ += append_time;
   if (!st.ok() || Trace())
@@ -392,7 +400,7 @@ Status DataWriter::Append(uint16_t shard, Stream& stream, uint64_t begin, const 
         stream.id.low, begin, n, append_time, st.code, st.cause_code);
   if (!st.ok()) return st;
   bytes_ += n;
-  ++appends_;
+  appends_ += slices.size();
   return {};
 }
 
@@ -674,17 +682,66 @@ void DataWriter::Schedule(uint16_t shard, Lane& lane) {
       std::chrono::milliseconds(5));
 }
 
-Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> jobs) {
+// Called only by the shard FIFO on this SDK runtime. Leave first-use,
+// inline conversion, token errors and rollover to the per-file path.
+// Never return nullopt once the first append might have been submitted.
+std::optional<Status> DataWriter::TryAppend(uint16_t shard, std::span<const Request> rows) {
+  using direct::AlignedBatch;
+  if (rows.empty() || rows.size() > AlignedBatch::kPublishBlocks) return std::nullopt;
+  std::shared_ptr<Lane> lane;
+  {
+    std::lock_guard held(mutex_);
+    auto it = lanes_.find(shard);
+    if (it == lanes_.end()) return std::nullopt;
+    lane = it->second;
+  }
+  std::unique_lock io(lane->io);
+  {
+    std::lock_guard held(lane->lock);
+    if (!lane->queue.empty()) return std::nullopt;
+  }
+  Collect(*lane);
+  auto& stream = lane->stream;
+  uint64_t owner = 0;
+  if (!stream || !stream->durable || !routes_.Owner(shard, owner).ok() || owner != stream->owner ||
+      WriteClock::now() - stream->touched >= std::chrono::seconds(45))
+    return std::nullopt;
+  std::array<const Request*, AlignedBatch::kPublishBlocks> requests;
+  size_t n = 0, blocks = 0;
+  uint64_t previous = 0;
+  for (const auto& r : rows) {
+    const size_t count = FullBlocks(r);
+    if (!count || count > kMaxBatch) return std::nullopt;
+    blocks += count;
+    if (r.token != previous && (!stream->admitted.contains(r.token) || !lane->external.contains(r.token) ||
+                                opens_.Failure({r.parent, r.token})))
+      return std::nullopt;
+    previous = r.token;
+    requests[n++] = &r;
+  }
+  if (blocks > AlignedBatch::kPublishBlocks || lane->pending.End() + blocks * AlignedBatch::kStride > fs_.segment_bytes)
+    return std::nullopt;
+  try {
+    auto s = AppendRecords(shard, *lane, {requests.data(), n}, blocks, false);
+    if (!s.ok()) ++errors_;
+    return s;
+  } catch (...) {
+    ++errors_;
+    Abort(*lane, KYTESTORE_OUTCOME_UNKNOWN);
+    return Error(KYTESTORE_OUTCOME_UNKNOWN);
+  }
+}
+
+Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<const Request* const> rows, size_t count,
+                                 bool more) {
   using direct::AlignedBatch;
   uint64_t owner = 0;
   auto s = routes_.Owner(shard, owner);
   if (!s.ok()) return s;
   auto& batch = lane.pending;
   auto& stream = lane.stream;
-  size_t count = 0;
-  for (auto* job : jobs) count += job->blocks;
   const auto bytes = count * AlignedBatch::kStride;
-  if (count > kMaxBatch || bytes > fs_.segment_bytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+  if (count > AlignedBatch::kPublishBlocks || bytes > fs_.segment_bytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   if (stream &&
       (!stream->durable || stream->owner != owner || WriteClock::now() - stream->touched >= std::chrono::seconds(45) ||
        batch.End() + bytes > fs_.segment_bytes)) {
@@ -703,8 +760,8 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> job
   // once after this stream opened at MS. Until it is retired, NM cannot
   // remove these writers or give the same inodes to another peer.
   Encoder check;
-  for (auto* job : jobs) {
-    const auto& r = job->req;
+  for (auto* row : rows) {
+    const auto& r = *row;
     if (stream->admitted.contains(r.token)) continue;
     if (check.bytes.empty()) {
       check.U32(direct::kVersion);
@@ -725,8 +782,18 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> job
       return s;
     }
     if (stream->admitted.size() >= 1024) stream->admitted.clear();
-    for (auto* job : jobs) stream->admitted.insert(job->req.token);
+    for (auto* row : rows) stream->admitted.insert(row->token);
   }
+  return AppendRecords(shard, lane, rows, count, more);
+}
+
+Status DataWriter::AppendRecords(uint16_t shard, Lane& lane, std::span<const Request* const> rows, size_t count,
+                                 bool more) {
+  using direct::AlignedBatch;
+  auto& batch = lane.pending;
+  auto& stream = lane.stream;
+  const auto bytes = count * AlignedBatch::kStride;
+  Status s;
   if (batch.blocks.size() + count > AlignedBatch::kPublishBlocks) {
     s = Seal(shard, lane);
     if (!s.ok()) return s;
@@ -736,12 +803,24 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> job
     s = Collect(lane);
     if (!s.ok()) return s;
   }
-  if (batch.blocks.empty()) batch.blocks.reserve(kMaxBatch);
+  // Size all buffers before mutating the pending prefix. Split only
+  // between independent calls, leaving each reverse header with its block.
+  std::array<size_t, kAppendWindow> ends;
+  size_t nslices = 0, base = 0;
+  batch.blocks.reserve(std::max<size_t>(kMaxBatch, batch.blocks.size() + count));
   const auto start = batch.End();
   Encoder e;
   e.bytes.reserve(bytes);
-  for (auto* job : jobs) {
-    const auto& r = job->req;
+  for (auto* row : rows) {
+    const auto& r = *row;
+    if (e.bytes.size() - base + FullBlocks(r) * AlignedBatch::kStride > kMaxBatch * AlignedBatch::kStride) {
+      if (nslices + 1 >= ends.size()) {
+        Abort(lane, KYTESTORE_REQUEST_TOO_LARGE);
+        return Error(KYTESTORE_REQUEST_TOO_LARGE);
+      }
+      ends[nslices++] = e.bytes.size();
+      base = e.bytes.size();
+    }
     VisitWrites(r, [&](uint64_t offset, std::string_view data) {
       uint64_t index = offset / kMaxFileBytes;
       while (!data.empty()) {
@@ -753,14 +832,21 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<Job*> job
       }
     });
   }
-  s = Append(shard, *stream, start, e.bytes);
+  ends[nslices++] = e.bytes.size();
+  std::array<std::string_view, kAppendWindow> slices;
+  base = 0;
+  for (size_t i = 0; i < nslices; ++i) {
+    slices[i] = std::string_view(e.bytes).substr(base, ends[i] - base);
+    base = ends[i];
+  }
+  s = Append(shard, *stream, start, {slices.data(), nslices});
   lane.dirty = true;
   if (!s.ok()) {
     Abort(lane, s.code);
     return s;
   }
   if (batch.blocks.size() == count) lane.first = WriteClock::now();
-  lane.more = jobs.back()->more;
+  lane.more = more;
   if (batch.blocks.size() == AlignedBatch::kPublishBlocks) {
     s = Seal(shard, lane);
     if (!s.ok()) return s;
@@ -794,11 +880,11 @@ static Status Patch(const kytestore::Sdk& sdk, const FilesystemInfo& fs, const d
     kytestore::BlobHandle h;
     auto s = sdk.OpenBlob({ref.id.high, ref.id.low}, kytestore::BlobOpenMode::ReadOnly, h);
     if (!s.ok()) return s;
-    size_t n = 0;
-    s = h.PRead(ref.offset, dest.data(), ref.length, n);
+    kytestore::BlobReadRange range{ref.offset, dest.data(), ref.length, 0, {}};
+    s = ReadRangesAsync(h, {&range, 1});
     h.Close();
     if (!s.ok()) return s;
-    if (n != ref.length) return Error(KYTESTORE_CORRUPTION);
+    if (range.bytes_read != ref.length) return Error(KYTESTORE_CORRUPTION);
   }
   const uint64_t begin = block * kMaxFileBytes;
   for (size_t i = 0; i < inputs.size(); ++i) {
@@ -844,7 +930,8 @@ Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool
   auto flush = [&]() -> Status {
     auto& stream = *lane.stream;
     const auto n = payload.bytes.size();
-    auto st = Append(shard, stream, stream.end, payload.bytes);
+    const std::string_view bytes = payload.bytes;
+    auto st = Append(shard, stream, stream.end, {&bytes, 1});
     const auto end = stream.end + n;
     if (st.ok()) st = Sync(shard, stream, end);
     if (!st.ok()) return st;

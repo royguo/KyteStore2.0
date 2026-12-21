@@ -494,7 +494,7 @@ int StreamMain(int argc, char** argv) {
     if (argc == 11) {
       const auto count = std::stoul(argv[9]);
       const auto workers = std::stoul(argv[10]);
-      Require(count >= 1 && count <= 100 && workers <= 16, "async windows and workers");
+      Require(count >= 1 && count <= 100 && workers <= 32, "async windows and workers");
       windows = count;
       opts.async_read_workers = workers;
     }

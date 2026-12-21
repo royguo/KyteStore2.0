@@ -40,8 +40,7 @@ struct SdkOptions {
   uint64_t max_memory_bytes =
       KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES;  // Managed memory budget shared by this SDK's handles in bytes.
   uint32_t io_threads = 0;                  // Optional Photon worker count within the remaining CPU budget.
-  uint32_t max_inflight_rpcs =
-      KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS;  // Maximum concurrent physical CS requests across the SDK.
+  uint32_t max_inflight_rpcs = 0;  // Physical CS RPC budget across all disks. Zero sizes it from workers and memory.
   uint32_t read_timeout_ms = KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS;   // End-to-end read deadline in milliseconds.
   uint32_t write_timeout_ms = KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS;  // Append send deadline in milliseconds.
   // Per-disk RPC lane limit. Zero selects six per network worker up to 24, or eight without a CPU budget.

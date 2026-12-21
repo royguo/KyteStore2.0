@@ -22,7 +22,7 @@ static void Closed() {
     CHECK(sdk.Open(options).code == KYTESTORE_INVALID_ARGUMENT);
   }
   options.async_read_depth = 1;
-  options.async_read_workers = 17;
+  options.async_read_workers = 33;
   CHECK(sdk.Open(options).code == KYTESTORE_INVALID_ARGUMENT);
 }
 
@@ -46,6 +46,8 @@ static void DispatchLimits() {
   CHECK(ReadQueue::InFlight(limits, 64) == 4);
   limits.settings.async_read_workers = 6;
   CHECK(ReadQueue::InFlight(limits, 3) == 6);
+  limits.settings.async_read_workers = 20;
+  CHECK(ReadQueue::InFlight(limits, 4) == 20);
   limits.settings.async_read_workers = 1;
   limits.parallelism = 3;
   CHECK(ReadQueue::InFlight(limits, 4) == 3);

@@ -7,6 +7,8 @@ class BlobTarget {
   BlobTarget(const Arguments& a, unsigned workers)
       : names_(RunName(a)), layout_(a.Get("--layout", "replica")), ids_(workers), handles_(workers), opened_(workers) {
     SdkOptions options{a.Coordinators()};
+    options.cpu_budget = a.Number("--cpu-budget", options.cpu_budget);
+    options.max_memory_bytes = a.Number("--max-memory-bytes", options.max_memory_bytes);
     options.io_threads = a.Number("--io-threads", options.io_threads);
     options.max_inflight_rpcs = a.Number("--max-inflight", options.max_inflight_rpcs);
     options.read_timeout_ms = a.Number("--timeout-ms", options.read_timeout_ms);
@@ -88,15 +90,17 @@ int main(int argc, char** argv) try {
     std::cout << "blob_bench append|pread --coordinator IPv4:port [--layout replica|ec-aw|ec-uaw --copies N | --data D "
                  "--parity "
                  "P --stripe BYTES] "
-                 "[--bytes N --working-set BLOCKS --verify timed|after --prefix NAME] [--io-threads N --max-inflight N "
+                 "[--bytes N --working-set BLOCKS --verify timed|after --prefix NAME] [--cpu-budget N "
+                 "--max-memory-bytes N --io-threads N --max-inflight N "
                  "--timeout-ms N] "
               << kLoadUsage << '\n';
     return argc < 2 ? 2 : 0;
   }
   Arguments a(argc, argv);
   Load load(a);
-  a.Only({"--workers", "--operations", "--fault-ppm", "--delay-ppm", "--delay-us", "--seed", "--prefix", "--bytes",
-          "--working-set", "--verify", "--layout", "--copies", "--data", "--parity", "--stripe", "--io-threads",
+  a.Only({"--workers",      "--operations", "--fault-ppm",   "--delay-ppm",  "--delay-us",   "--seed",
+          "--prefix",       "--bytes",      "--working-set", "--verify",     "--layout",     "--copies",
+          "--data",         "--parity",     "--stripe",      "--io-threads", "--cpu-budget", "--max-memory-bytes",
           "--max-inflight", "--timeout-ms"});
   BlobTarget target(a, load.workers);
   return DataWorkload(target, argv[1], a, load);

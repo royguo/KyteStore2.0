@@ -13,9 +13,14 @@ UNIT = {"randread": 4096, "randwrite": 4096, "seqread": 1 << 20, "seqwrite": 1 <
 
 def validate(r):
     phase = r["phase"]
+    unit = UNIT.get(phase, r["size_mib"] << 20)
+    if phase in ("randread", "randwrite"):
+        unit = r.get("io_bytes", 4096)
+        if type(unit) is not int or unit not in (4096, 65536):
+            raise ValueError("invalid random IO size")
     if (phase not in LABEL or r["calls"] <= 0 or r["ops"] < r["calls"] or r["elapsed_us"] <= 0 or
             len(r["hist"]) != 512 or min(r["hist"]) < 0 or sum(r["hist"]) != r["calls"] or
-            r["bytes"] != r["ops"] * UNIT.get(phase, r["size_mib"] << 20) or r["direct_errors"] or
+            r["bytes"] != r["ops"] * unit or r["direct_errors"] or
             r["queue_rejected"] or (phase != "ingest" and r["ops"] != r["calls"])):
         raise ValueError(f"invalid or incomplete window {phase}")
     barrier = r.get("final_fsync_us", 0)
@@ -51,6 +56,8 @@ def summarize(rows, expected):
     for r in rows:
         validate(r)
         groups[r["phase"]].append(r)
+    if len({r.get("io_bytes", 4096) for r in rows if r["phase"] in ("randread", "randwrite")}) > 1:
+        raise ValueError("mixed random IO sizes")
     if not set(UNIT).issubset(groups) or len({r.get("run") for r in rows}) != 1:
         raise ValueError("mixed runs or missing phase")
     result = []

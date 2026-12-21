@@ -43,9 +43,13 @@ Status Client::GetConfigJson(std::string& text) const {
   input("async-read-depth", o.async_read_depth, "reads", "Queued and running reads.", effective.async_read_depth);
   input("async-write-depth", o.async_write_depth, "writes", "Queued and running writes.", effective.async_write_depth);
   input("async-read-workers", o.async_read_workers, "reads", "Read coroutines on Blob workers.",
-        effective.async_read_workers);
+        effective.async_read_workers)
+      .DependsOn({"blob-io-threads", "blob-max-inflight-rpcs", "async-read-depth", "max-reads-per-rpc", "max-calls",
+                  "blob-plugin-task-limit"});
   input("async-write-workers", o.async_write_workers, "writes", "Write coroutines on Blob workers.",
-        effective.async_write_workers);
+        effective.async_write_workers)
+      .DependsOn(
+          {"blob-io-threads", "blob-max-inflight-rpcs", "async-write-depth", "max-calls", "blob-plugin-task-limit"});
   r.Observe("publication-workers", effective.publication_workers, 0u, "writes",
             "Maximum concurrent metadata publishers on Blob workers.")
       .Source("derived")
@@ -105,6 +109,10 @@ Status Client::GetMetricsText(std::string& text) const {
   metrics.Counter("sdk_async_peer_rpcs", s.async_peer_rpcs);
   kytestore::BlobSdkRuntime::Stats runtime{};
   if (auto st = impl_->ops.Runtime().GetStats(runtime); !st.ok()) return st;
+  metrics.Gauge("sdk_read_workers", impl_->reads ? impl_->reads->WorkersStarted() : 0);
+  metrics.Gauge("sdk_write_workers", impl_->writes ? impl_->writes->WorkersStarted() : 0);
+  metrics.Gauge("sdk_read_workers_limit", s.settings.async_read_workers);
+  metrics.Gauge("sdk_write_workers_limit", s.settings.async_write_workers);
   metrics.Gauge("sdk_publication_workers_limit", s.settings.publication_workers);
   metrics.Gauge("sdk_blob_io_threads", runtime.io_threads);
   metrics.Gauge("sdk_blob_control_threads", runtime.control_threads);

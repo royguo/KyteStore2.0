@@ -156,3 +156,7 @@ Call the accessor after initialization and before closing the instance. It reads
 | RocksDB plugin | `Database::GetConfigJson()` | — | — |
 
 For the C accessors, first query with a null buffer and zero capacity. The required byte count includes the trailing NUL. Blob returns `KYTESTORE_OK` on the size query and NeoFS returns `KYTESTORE_OUT_OF_RANGE` in keeping with its text API. Allocate that size and repeat the call. The RocksDB plugin reports its own open options and the resolved MANIFEST limit. The application controls access to embedded client diagnostics. The metrics endpoints continue to serve counters only.
+
+## Size the Blob SDK
+
+Set `cpu-budget` and `max-memory-bytes` on the Blob SDK. Leave `max-inflight-rpcs` at zero for automatic sizing. With a CPU budget the SDK allows 32 physical CS RPCs per resolved IO worker, capped at 4,096 and one per 2 MiB of managed memory. Without a CPU budget the default is 128. A positive override applies across the SDK's handles and disks. Control and Peer RPCs have separate limits. Compare the effective configuration with the current and peak in-flight counters before increasing the limit.

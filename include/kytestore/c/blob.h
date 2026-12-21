@@ -78,7 +78,8 @@ typedef struct {
   uint32_t read_source_cooldown_ms;  // Read-source and disk retry interval in ms across handles. Zero uses the default.
   uint64_t max_memory_bytes;         // Managed bytes excluding data stacks and sockets. Zero uses the default.
   uint32_t io_threads;               // Photon threads after the control reservation. Zero selects automatic sizing.
-  uint32_t max_inflight_rpcs;        // Physical CS RPCs across every disk. Zero selects the default.
+  uint32_t
+      max_inflight_rpcs;  // All disks share this CS RPC limit. Zero sizes it automatically (128 without cpu_budget).
 } kytestore_blob_sdk_options_t;
 
 typedef struct {

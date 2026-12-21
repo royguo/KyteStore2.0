@@ -107,13 +107,35 @@ kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
     def test_queue_sizing(self):
         for key in ("READ_WORKERS", "WRITE_WORKERS", "BATCH_PARALLELISM"):
             config = json.loads(trial.PROFILE.read_text())
-            for n in (0, 1, 16):
+            maximum = 16 if key == "BATCH_PARALLELISM" else 32
+            for n in (0, 1, 16, maximum):
                 config["sdk"][key] = n
                 trial.plan(config)
-            for n in (-1, 17, 24, 32, True, 1.5):
+            for n in (-1, maximum + 1, True, 1.5):
                 config["sdk"][key] = n
                 with self.assertRaisesRegex(ValueError, key):
                     trial.plan(config)
+
+    def test_random_io(self):
+        config = json.loads(trial.PROFILE.read_text())
+        for size in (0, 8192, "65536", False):
+            config["sdk"]["IO_BYTES"] = size
+            with self.assertRaisesRegex(ValueError, "IO_BYTES"):
+                trial.plan(config)
+        config["sdk"]["IO_BYTES"] = 65536
+        self.assertEqual(trial.plan(config)["random_io_bytes"], 65536)
+        records = list(rows())
+        for r in records:
+            if r["phase"] in ("randread", "randwrite"):
+                r.update(io_bytes=65536, bytes=r["ops"] * 65536, data_blob_bytes=r["ops"] * 65536,
+                         direct_write_bytes=r["ops"] * 65536)
+        self.assertEqual(summarize(records, 2)[0]["kib"], 64)
+        records[0].update(io_bytes=4096, bytes=4096, data_blob_bytes=4096)
+        with self.assertRaisesRegex(ValueError, "mixed random"):
+            summarize(records, 2)
+        records[0]["io_bytes"] = 8192
+        with self.assertRaisesRegex(ValueError, "invalid random"):
+            validate(records[0])
 
     def test_read_depth(self):
         config = json.loads(trial.PROFILE.read_text())

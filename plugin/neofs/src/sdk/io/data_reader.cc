@@ -6,6 +6,7 @@
 
 #include "format/records.h"
 #include "sdk/io/batch.h"
+#include "sdk/io/blob_io.h"
 #include "storage/read_retry.h"
 
 namespace neofs::sdk::internal {
@@ -47,7 +48,7 @@ static bool Matches(const FilesystemInfo& fs, uint16_t shard, const Request& r, 
 }
 
 Status DataReader::FetchBlob(const kytestore::Sdk& sdk, kytestore::BlobId id,
-                             std::span<kytestore::BlobReadRange> ranges) {
+                             std::span<kytestore::BlobReadRange> ranges, bool single_window) {
   Reader reader;
   bool opener = false;
   {
@@ -80,12 +81,13 @@ Status DataReader::FetchBlob(const kytestore::Sdk& sdk, kytestore::BlobId id,
   Status s = reader->status;
   if (s.ok()) {
     ++reads_;
-    if (ranges.size() == 1) {
-      auto& r = ranges.front();
-      s = reader->handle.PRead(r.offset, r.buffer, r.length, r.bytes_read);
-    } else {
+    // A single ready scatter list already owns a runtime coroutine.
+    // MultiPRead can drain it inline and yields on network waits. Posting
+    // that same list and immediately parking adds a dispatch per batch.
+    if (single_window && ranges.size() > 1)
       s = reader->handle.MultiPRead(ranges.data(), ranges.size());
-    }
+    else
+      s = ReadRangesAsync(reader->handle, ranges);
   }
   if (!reader->status.ok() || Obsolete(s.code) || s.code == KYTESTORE_CLOSED ||
       (s.ok() && std::any_of(ranges.begin(), ranges.end(),
@@ -122,6 +124,28 @@ static Status ReadFully(const DataReader::Fetch& fetch, const ReadExtent& first,
   });
 }
 
+static bool Contiguous(uint64_t end, uint64_t offset) { return offset <= end || offset - end == kDataHeader; }
+
+// Keep duplicates and contiguous records in the same union, even when
+// the input has more rows than the Blob API allows. Only distinct ranges
+// consume descriptor slots. Independent windows may overlap on the same handle.
+static size_t ReadWindow(std::span<const ReadExtent> parts) {
+  if (parts.size() <= KYTESTORE_BLOB_MAX_READ_RANGES) {
+    size_t n = 1;
+    while (n < parts.size() && parts[n].blob == parts.front().blob) ++n;
+    return n;
+  }
+  uint64_t end = parts.front().offset + parts.front().length;
+  size_t distinct = 1;
+  for (size_t i = 1; i < parts.size(); ++i) {
+    const auto& x = parts[i];
+    if (x.blob != parts.front().blob) return i;
+    if (!Contiguous(end, x.offset) && ++distinct > KYTESTORE_BLOB_MAX_READ_RANGES) return i;
+    end = std::max(end, x.offset + x.length);
+  }
+  return parts.size();
+}
+
 // Sort by physical address, retain the logical destination of every slice.
 // An isolated range goes straight into the result. Only repeated, overlapping
 // or adjacent records need a temporary buffer to remove headers and scatter.
@@ -138,49 +162,46 @@ static Status Gather(std::span<const ReadExtent> parts, std::span<char*> output,
   const auto limit = std::min<size_t>(parts.size(), KYTESTORE_BLOB_MAX_READ_RANGES);
   runs.reserve(limit);
   ranges.reserve(limit);
-  for (size_t i = 0; i < parts.size();) {
-    runs.clear();
-    ranges.clear();
-    while (i < parts.size() && ranges.size() < limit) {
-      const auto& x = parts[i];
-      uint64_t end = x.offset + x.length;
-      size_t j = i + 1;
-      for (; j < parts.size(); ++j) {
-        const auto& next = parts[j];
-        if (next.offset > end && next.offset - end != kDataHeader) break;
-        end = std::max(end, next.offset + next.length);
-      }
-      auto& run = runs.emplace_back(Run{i, j, {}});
-      const size_t n = end - x.offset;
-      if (j != i + 1) run.buffer.resize(n);
-      ranges.push_back({x.offset, run.buffer.empty() ? destination(x) : run.buffer.data(), n, 0, {}});
-      i = j;
+  size_t i = 0;
+  while (i < parts.size()) {
+    const auto& x = parts[i];
+    uint64_t end = x.offset + x.length;
+    size_t j = i + 1;
+    for (; j < parts.size(); ++j) {
+      const auto& next = parts[j];
+      if (!Contiguous(end, next.offset)) break;
+      end = std::max(end, next.offset + next.length);
     }
-    auto s = ReadFully(fetch, parts.front(), ranges);
-    if (!s.ok()) {
-      if (!reject) return s;
-      // A MultiPRead may fail only one physical range. Keep independent
-      // handles on the same Blob if their ranges completed successfully.
-      bool identified = false;
-      for (size_t j = 0; j < runs.size(); ++j) {
-        const auto& r = ranges[j];
-        if (!r.status.code && !r.status.cause_code && r.bytes_read == r.length) continue;
-        const auto& run = runs[j];
-        reject(parts.subspan(run.first, run.end - run.first));
-        identified = true;
-      }
-      // A request-level error can arrive without any per-range status.
-      if (!identified) reject(parts.subspan(runs.front().first, i - runs.front().first));
-      return s;
-    }
+    auto& run = runs.emplace_back(Run{i, j, {}});
+    const size_t n = end - x.offset;
+    if (j != i + 1) run.buffer.resize(n);
+    ranges.push_back({x.offset, run.buffer.empty() ? destination(x) : run.buffer.data(), n, 0, {}});
+    i = j;
+  }
+  auto s = ReadFully(fetch, parts.front(), ranges);
+  if (!s.ok()) {
+    if (!reject) return s;
+    // A MultiPRead may fail only one physical range. Keep independent
+    // handles on the same Blob if their ranges completed successfully.
+    bool identified = false;
     for (size_t j = 0; j < runs.size(); ++j) {
       const auto& r = ranges[j];
+      if (!r.status.code && !r.status.cause_code && r.bytes_read == r.length) continue;
       const auto& run = runs[j];
-      if (run.buffer.empty()) continue;
-      for (size_t k = run.first; k < run.end; ++k) {
-        const auto& x = parts[k];
-        std::memcpy(destination(x), run.buffer.data() + (x.offset - r.offset), x.length);
-      }
+      reject(parts.subspan(run.first, run.end - run.first));
+      identified = true;
+    }
+    // A request-level error can arrive without any per-range status.
+    if (!identified) reject(parts.subspan(runs.front().first, i - runs.front().first));
+    return s;
+  }
+  for (size_t j = 0; j < runs.size(); ++j) {
+    const auto& r = ranges[j];
+    const auto& run = runs[j];
+    if (run.buffer.empty()) continue;
+    for (size_t k = run.first; k < run.end; ++k) {
+      const auto& x = parts[k];
+      std::memcpy(destination(x), run.buffer.data() + (x.offset - r.offset), x.length);
     }
   }
   return {};
@@ -221,10 +242,10 @@ Status DataReader::Complete(const FilesystemInfo& fs, uint16_t shard, const Requ
             [](auto& a, auto& b) { return std::tie(a.blob, a.offset) < std::tie(b.blob, b.offset); });
   std::vector<std::span<const ReadExtent>> groups;
   for (size_t i = 0; i < parts.size();) {
-    size_t end = i + 1;
-    while (end < parts.size() && parts[end].blob == parts[i].blob) ++end;
-    groups.push_back(std::span(parts).subspan(i, end - i));
-    i = end;
+    const auto remaining = std::span(parts).subspan(i);
+    auto group = remaining.first(ReadWindow(remaining));
+    groups.push_back(group);
+    i += group.size();
   }
   // The owner selected one committed view. Appends and relocation never
   // overwrite its records. If GC retired a source first, drain all readers
@@ -254,9 +275,12 @@ Status DataReader::Recover(Status s, Reply& reply, const Replay& replay) {
 Status DataReader::Read(const kytestore::Sdk& sdk, const FilesystemInfo& fs, uint16_t shard, const Request& request,
                         Reply& reply, Dispatcher& dispatcher, const Replay& replay, const Learn& learn,
                         const Reject& reject) {
+  const auto& parts = reply.extents;
+  const bool single_window = parts.size() <= KYTESTORE_BLOB_MAX_READ_RANGES &&
+                             std::ranges::all_of(parts, [&](const auto& x) { return x.blob == parts.front().blob; });
   return Complete(
-      fs, shard, request, reply, dispatcher, [&](auto id, auto ranges) { return FetchBlob(sdk, id, ranges); }, replay,
-      learn, reject);
+      fs, shard, request, reply, dispatcher,
+      [&](auto id, auto ranges) { return FetchBlob(sdk, id, ranges, single_window); }, replay, learn, reject);
 }
 
 void DataReader::Statistics(ClientStats& stats) const {

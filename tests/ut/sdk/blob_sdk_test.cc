@@ -438,6 +438,10 @@ int Entry(int, char**) {
   static_assert(Plan::Workers(23, 1, 1) == 1);
   static_assert(Plan::Workers(4, 8, 3) == 3);
   constexpr auto many = Plan::Resolve(8, 0, 0, 0, 0);
+  static_assert(many.Inflight(0, true, 128ULL << 20) == 64);
+  static_assert(many.Inflight(0, true, UINT64_MAX) == 256);
+  static_assert(many.Inflight(0, false, 0) == 128);
+  static_assert(many.Inflight(32768, true, 64ULL << 20) == 32768);
   static_assert(many.PerDisk(true, 0, 0, 0).lanes == 24);
   static_assert(many.PerDisk(true, 13, 0, 0).lanes == 13);
   static_assert(many.PerDisk(true, 128, 36, 37).lanes == 36);
@@ -483,7 +487,7 @@ int Entry(int, char**) {
   assert(sdk.TruncateBlob(id, 0).code == KYTESTORE_CLOSED);
   assert(sdk.Initialize({}).code == KYTESTORE_INVALID_ARGUMENT);
   SdkOptions bad_limit{"127.0.0.1:1"};
-  static_assert(SdkOptions{}.max_inflight_rpcs == 128 && SdkOptions{}.connections_per_disk == 0);
+  static_assert(SdkOptions{}.max_inflight_rpcs == 0 && SdkOptions{}.connections_per_disk == 0);
   static_assert(SdkOptions{}.connection_idle_timeout_ms == 1000);
   for (auto lanes : {0U, 8U, 36U, UINT32_MAX}) {
     Sdk bounded;
@@ -506,9 +510,30 @@ int Entry(int, char**) {
     assert(bounded.GetConfigJson(text).ok());
     assert(text.find(R"("name":"connection-idle-timeout-ms","value":"37")") != text.npos);
     assert(bounded.GetMetricsText(text).ok());
-    const auto limit = lanes ? std::min(128U, lanes) : 24U;
+    assert(snapshot.plan.max_inflight_rpcs == 256 && preview.max_inflight_rpcs == 256);
+    const auto limit = lanes ? std::min(256U, lanes) : 24U;
     assert(text.find("kytestore_sdk_blob_connections_per_disk_limit " + std::to_string(limit) + "\n") != text.npos);
     assert(text.find("kytestore_sdk_blob_disk_stream_stack_reserved_bytes 0\n") != text.npos);
+  }
+  // The offline planner, the live transport and the configuration snapshot
+  // must agree before a single CS connection is opened.
+  for (auto [cores, mib, threads, requested, expected] : std::initializer_list<std::array<uint32_t, 5>>{
+           {24, 4096, 0, 0, 768}, {8, 512, 3, 0, 96}, {4, 128, 1, 0, 32}, {8, 512, 0, 2, 2}, {2, 512, 0, 512, 512}}) {
+    auto opts = bad_limit;
+    opts.cpu_budget = cores;
+    opts.max_memory_bytes = uint64_t{mib} << 20;
+    opts.io_threads = threads;
+    opts.max_inflight_rpcs = requested;
+    BlobSdkRuntime::Plan preview{};
+    assert(Sdk::PlanRuntime(opts, preview).ok() && preview.max_inflight_rpcs == expected);
+    Sdk instance;
+    BlobSdkRuntime runtime;
+    BlobSdkRuntime::Stats live{};
+    assert(instance.Initialize(opts).ok() && instance.GetRuntime(runtime).ok());
+    assert(runtime.GetStats(live).ok() && live.plan.max_inflight_rpcs == expected);
+    std::string json;
+    assert(instance.GetConfigJson(json).ok());
+    assert(json.find(R"("name":"max-inflight-rpcs","value":")" + std::to_string(expected) + "\"") != json.npos);
   }
   // Zero is what a zero-initialized C client and the default Java binding pass to the native runtime.
   for (auto depth : {0U, 128U, 7U}) {

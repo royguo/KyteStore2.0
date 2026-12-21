@@ -42,6 +42,15 @@ struct BlobIoPlan {
     return {limit, limit == workers ? "cpu-budget" : limit == depth ? "max-inflight-rpcs" : "SDK worker limit"};
   }
 
+  // Size workers first, using only an explicit RPC limit as a constraint. The
+  // two MiB factor is a sizing hint. Each actual buffer is still charged separately.
+  constexpr uint32_t Inflight(uint32_t requested, bool budgeted, uint64_t memory) const {
+    if (requested) return requested;
+    if (!budgeted) return KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS;
+    if (!memory) memory = KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES;
+    return std::max<uint32_t>(threads, std::min<uint64_t>({threads * 32, memory >> 21, 4096}));
+  }
+
   struct Disk {
     uint32_t lanes;         // Concurrent RPC ceiling shared by every handle targeting one disk.
     uint64_t idle_us;       // Positive reuse interval for idle lanes and additional RTC sockets.
