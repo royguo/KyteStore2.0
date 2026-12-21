@@ -23,9 +23,7 @@ struct RtcRoute {
     out = r;
     return true;
   }
-  static bool Data(Operation op) {
-    return op == Operation::Read || op == Operation::MultiReadChunk || op == Operation::Append;
-  }
+  static bool Data(Operation op) { return FrameCodec::IsRead(op) || op == Operation::Append; }
   unsigned Partition(uint64_t id) const { return ForChunk(id, partitions); }
   unsigned Owner(Operation op, uint64_t id) const {
     return op == Operation::Inventory || workers <= 1 ? 0 : Partition(id) % workers;

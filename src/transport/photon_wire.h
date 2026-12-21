@@ -267,7 +267,7 @@ class PhotonWireIO {
   static client::Result BindTarget(photon::net::ISocketStream* stream, client::RequestOrigin origin,
                                    const ChunkServerTarget& expected, ChunkServerTarget& actual,
                                    const Deadline& deadline, kytestore_rdma_qp_info_t* qp = nullptr,
-                                   RtcRoute* route = nullptr) {
+                                   RtcRoute* route = nullptr, uint64_t* capabilities = nullptr) {
     using client::Code;
     auto io_error = [] {
       const int e = errno;
@@ -318,6 +318,7 @@ class PhotonWireIO {
               (route->workers && (route->workers != confirmed.workers || route->partitions != confirmed.partitions)))
             return {Code::kUnavailable, "RTC configuration changed during bind", true};
           *route = confirmed;
+          if (capabilities) *capabilities = FrameCodec::Decode(reply, HeaderSlot::BindCapabilities);
         }
         if (qp && !rdma::UnpackPlan(FrameCodec::Decode(reply, HeaderSlot::Offset), *qp))
           return {Code::kProtocolError, "invalid negotiated RDMA queue limits", true};

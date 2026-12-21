@@ -79,17 +79,25 @@ public class JavaBlobContract {
         fails(BlobStatus.INVALID_ARGUMENT, () -> BlobClient.connect("invalid"));
         var options = new BlobClient.Options(0, 0, 0, 0, 65, 0, 0, 0, 0, 0);
         fails(BlobStatus.INVALID_ARGUMENT, () -> BlobClient.connect("127.0.0.1:1", options));
-        var budget = BlobClient.Options.DEFAULT.withResources(3, 256L << 20)
+        var budget = BlobClient.Options.DEFAULT.withConnectionPool(0, 37).withResources(3, 256L << 20)
             .withRdmaParams(0, 0).withChunkCache(BlobClient.ChunkCache.DISABLED)
             .withTransportProtocol(BlobClient.TransportProtocol.kTCP);
         check(budget.cpuBudget() == 3 && budget.maxMemoryBytes() == 256L << 20);
         try (var client = BlobClient.connect("127.0.0.1:1", budget)) {
             check(client.configJson().contains("\"name\":\"io-threads\",\"value\":\"3\""));
+            check(client.configJson().contains("\"name\":\"connections-per-disk\",\"value\":\"18\""));
+            check(client.configJson().contains("\"name\":\"connection-idle-timeout-ms\",\"value\":\"37\""));
+        }
+        try (var client = BlobClient.connect("127.0.0.1:1", budget.withConnectionPool(32, 0))) {
+            check(client.configJson().contains("\"name\":\"connections-per-disk\",\"value\":\"32\""));
+            check(client.configJson().contains("\"name\":\"connection-idle-timeout-ms\",\"value\":\"1000\""));
         }
         try {
             budget.withResources(-1, 256L << 20);
             throw new AssertionError("Negative CPU budget accepted");
         } catch (IllegalArgumentException expected) { }
+        invalid(() -> budget.withConnectionPool(-1, 37));
+        invalid(() -> budget.withConnectionPool(0, -1));
         var rdma = BlobClient.Options.DEFAULT.withTransportProtocol(BlobClient.TransportProtocol.kRDMA);
         check(rdma.rdmaMaxSge() == 0 && rdma.rdmaDirectDepth() == 0);
         var capped = BlobClient.Options.DEFAULT.withRdmaParams(7, 3)

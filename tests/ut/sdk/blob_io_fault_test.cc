@@ -126,6 +126,39 @@ static void SharedDiskWorkers() {
   assert(metrics.find("kytestore_sdk_blob_inflight_rpcs 0\n") != metrics.npos);
 }
 
+// A disk with an open handle can release all data streams between bursts.
+// The next read must reconnect without reopening the handle or changing the configured limit.
+static void IdleReadHandle() {
+  BlobPeers peers(Fault::Healthy, "ab");
+  const auto address = peers.CoordinatorAddress();
+  SdkOptions options{address};
+  options.cpu_budget = 2;
+  options.connection_idle_timeout_ms = 30;
+  options.read_timeout_ms = 3000;
+  options.read_source_timeout_ms = 2000;
+  Sdk sdk;
+  assert(sdk.Initialize(options).ok());
+  BlobHandle reader;
+  assert(sdk.OpenBlob(BlobPeers::kId, BlobOpenMode::ReadOnly, reader).ok());
+  for (unsigned i = 0; i < 2; ++i) {
+    char byte = 0;
+    size_t got = 0;
+    assert(reader.PRead(i, &byte, 1, got).ok() && got == 1 && byte == "ab"[i]);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    std::string metrics;
+    do {
+      assert(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::sleep_for(5ms);
+      assert(sdk.GetMetricsText(metrics).ok());
+    } while (metrics.find("kytestore_sdk_blob_disk_stream_idle_closes_total " + std::to_string(i + 1) + "\n") ==
+             metrics.npos);
+    assert(metrics.find("kytestore_sdk_blob_disk_stream_handlers 0\n") != metrics.npos);
+    assert(metrics.find("kytestore_sdk_blob_disk_stream_stack_reserved_bytes 0\n") != metrics.npos);
+    assert(metrics.find("kytestore_sdk_blob_connections_per_disk_limit 12\n") != metrics.npos);
+  }
+  assert(reader.Close().ok());
+}
+
 static void ConcurrentReads(BlobOpenMode mode, bool overlap) {
   std::promise<void> blocked, release, second_arrived;
   auto slow = blocked.get_future(), fast = second_arrived.get_future();
@@ -1151,6 +1184,7 @@ int Entry(int, char**) {
   LostCloseReceipt();
   InstanceBudgetIsolation();
   SharedDiskWorkers();
+  IdleReadHandle();
   ConcurrentReads(BlobOpenMode::ReadOnly, false);
   ConcurrentReads(BlobOpenMode::ReadOnlyOrdered, false);
   ConcurrentReads(BlobOpenMode::ReadOnly, true);

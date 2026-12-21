@@ -14,6 +14,22 @@ namespace kytestore::tests::disk_partition {
 using namespace kyte::v2::local;
 using namespace kytestore::wire;
 namespace fs = std::filesystem;
+static void PartitionSizing() {
+  constexpr uint64_t gib = 1ULL << 30;
+  const auto unit = ChunkServerConfig{}.partition_gib;
+  assert(unit == 256);
+  assert(DiskLayout::Derive(1, unit) == 1);
+  assert(DiskLayout::Derive(512 * gib - 1, unit) == 1);
+  assert(DiskLayout::Derive(512 * gib, unit) == 2);
+  assert(DiskLayout::Derive(1788 * gib, unit) == 6);
+  assert(DiskLayout::Derive(1792 * gib, unit) == 7);
+  assert(DiskLayout::Derive(3072 * gib - 1, unit) == 11);
+  assert(DiskLayout::Derive(3072 * gib, unit) == 12);
+  assert(DiskLayout::Derive(8192 * gib, unit) == 12);
+  assert(DiskLayout::Derive(2048 * gib, 512) == 4);
+  assert(DiskLayout::Derive(2048 * gib, 1) == 8);
+  assert(DiskLayout::Derive(UINT64_MAX, unit) == 12);
+}
 static void Routing() {
   RtcRoute r;
   assert(RtcRoute::Decode(RtcRoute{0, 0, 0}.Encode(), r) && !r.workers);
@@ -21,9 +37,6 @@ static void Routing() {
     assert(!RtcRoute::Decode(bad.Encode(), r));
   assert(!RtcRoute::Decode(0, r));
   assert(!RtcRoute::Decode(RtcRoute::kVersion ^ (1ULL << 33), r));
-  assert(DiskLayout::Derive(1788ULL << 30, 255) == 7);
-  assert(DiskLayout::Derive(1, 255) == 1);
-  assert(DiskLayout::Derive(UINT64_MAX, 1) == RtcRoute::kMaxPartitions);
   for (unsigned w : {1, 2, 3, 4, 7}) {
     std::set<unsigned> seen;
     for (uint64_t i = 1; i < 2048; ++i) {
@@ -147,7 +160,10 @@ static void Mount(const fs::path& dir) {
   c.spdk.address = dir / "data/device.img";
   std::ofstream(c.spdk.address).close();
   fs::resize_file(c.spdk.address, c.spdk.device_bytes);
-  c.partitions = 7;
+  // A disk formatted above the automatic limit must retain its entire hash domain
+  // across restarts, including a change in the number of active workers.
+  constexpr unsigned count = 24;
+  c.partitions = count;
   c.placement.rtc_workers = 3;
   c.spdk.format = true;
   DiskMetadataDirectory disk;
@@ -155,7 +171,7 @@ static void Mount(const fs::path& dir) {
   DiskLayout layout;
   assert(DiskLayout::Inspect(c).ok() && layout.Mount(c, disk).ok());
   std::set<std::string> ids;
-  for (unsigned i = 0; i < 7; ++i) {
+  for (unsigned i = 0; i < count; ++i) {
     auto child = c;
     DiskMetadataDirectory d;
     assert(layout.Open(i, child, d).ok());
@@ -166,11 +182,11 @@ static void Mount(const fs::path& dir) {
   c.partitions = 0;
   c.placement.rtc_workers = 2;
   DiskLayout after;
-  assert(DiskLayout::Inspect(c).ok() && c.partitions == 7 && after.Mount(c, disk).ok());
-  c.partitions = 6;
+  assert(DiskLayout::Inspect(c).ok() && c.partitions == count && after.Mount(c, disk).ok());
+  c.partitions = 12;
   assert(DiskLayout::Inspect(c).code == Code::kConflict);
-  c.partitions = 7;
-  c.placement.rtc_workers = 8;
+  c.partitions = count;
+  c.placement.rtc_workers = count + 1;
   assert(!DiskLayout::Inspect(c).ok());
   c.placement.rtc_workers = 1;
   fs::resize_file(c.spdk.address + ".part-3", 4096);
@@ -187,6 +203,7 @@ static void Mount(const fs::path& dir) {
 }
 int Entry(int argc, char** argv) {
   assert(argc == 2);
+  PartitionSizing();
   Routing();
   ChannelBudget();
   Quota();

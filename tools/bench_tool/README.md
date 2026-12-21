@@ -46,13 +46,13 @@ cs=output/release/server/tools/bench_tool/cs_bench
 
 The default random read measures 4 KiB requests against four sealed 16 MiB Chunks per partition, one partition per RTC and one RTC. Each caller picks a random owned Chunk and aligned offset. Every returned byte is checked, including a marker derived from the Chunk ID and offset. A one-second warmup precedes the five-second measurement. Override the windows with `--warmup-ms` and `--duration-ms`, or use `--iterations N` for N measured reads per caller. Append fills the working set once with a single writer per Chunk. Create, Seal and full readback are outside the append timer.
 
-To reproduce a server plan, supply `--cpus` (including the helper), `--memory-limit-mib` and the formatted `--partition-count`. The benchmark uses the [CS sizing rules](../../docs/guides/configuration.md#size-a-chunkserver-and-control-backpressure). With only `--rtc-workers` it supplies one additional CPU, a memory budget and one partition per worker. An explicit depth or DMA limit must support every worker. Inspect the plan without creating the scratch images.
+To reproduce a server plan, supply `--cpus` (including the helper), `--memory-limit-mib` and the formatted `--partition-count`. The benchmark uses the [CS sizing rules](../../docs/guides/configuration.md#size-a-chunkserver-and-control-backpressure). Automatic planning selects up to six RTCs. With only `--rtc-workers` it accepts a higher count and supplies one additional CPU, a memory budget and one partition per worker. An explicit depth or DMA limit must support every worker. Inspect the plan without creating the scratch images.
 
 ```sh
 "$cs" local --directory "$KYTE_TEST_DATA" --cpus 4 --memory-limit-mib 4096 --partition-count 7 --dump-config=json
 ```
 
-For a 3 GiB working set on 12 RTCs, the following command resolves to 192 callers, 240 disk slots and event-driven AIO. Use `--dump-config=json` to inspect the derived settings without opening the disk. Keep `--partition-count`, `--chunks-per-partition`, `--concurrency` and `--io-depth` fixed when comparing different numbers of RTCs. The CS divides device slots evenly with integer division. Use a multiple of the worker count.
+The following command explicitly selects 12 RTCs for a 3 GiB working set. It resolves to 192 callers, 240 disk slots and event-driven AIO. Use `--dump-config=json` to inspect the derived settings without opening the disk. Keep `--partition-count`, `--chunks-per-partition`, `--concurrency` and `--io-depth` fixed when comparing different numbers of RTCs. The CS divides device slots evenly with integer division. Use a multiple of the worker count.
 
 ```sh
 "$cs" local --directory "$KYTE_TEST_DATA" --rtc-workers 12 --partition-count 12 --chunks-per-partition 16

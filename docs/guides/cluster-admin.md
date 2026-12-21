@@ -125,10 +125,12 @@ The CS exports `kytestore_chunkserver_io_size_bytes` as a cumulative histogram i
 
 | Stage | What counts as one observation |
 | --- | --- |
-| `request` | One successful nonempty RPC payload. A MultiReadChunk frame contributes the combined length of its successful ranges. |
-| `multi_read_range` | One successful range in a MultiReadChunk frame. Failed ranges contribute to the existing failure counter. |
+| `request` | One successful nonempty RPC payload. A MultiReadChunk or BatchRead frame contributes the combined length of its successful reads. |
+| `multi_read_range` | One successful range in MultiReadChunk or one successful item in BatchRead. |
 | `backend_read` | One submitted page read for an RPC, including reads needed by appends. A tail-cache hit can complete without submitting a read. |
 | `backend_write` | One submitted page write for an append. A large call can submit many batches. |
+
+For small reads across Chunks, `kytestore_chunkserver_batch_read_requests_total` counts executed BatchRead frames. Divide the rate of `kytestore_chunkserver_batch_read_items_total` by that frame rate to find the mean number of items per batch. Compare it with `kytestore_chunkserver_batch_read_size_total{items="…"}` for the size distribution and `kytestore_chunkserver_batch_read_failed_items_total` for individual errors. These counters exclude ordinary and same-Chunk sparse reads. One batch can still require several disk IOs.
 
 Backend sizes include page headers, alignment and merged gaps. Submissions count even if completion later fails. These metrics cover data IO associated with the RPC. Use host device counters to include metadata, background work and any splits or merges below SPDK or the file backend.
 

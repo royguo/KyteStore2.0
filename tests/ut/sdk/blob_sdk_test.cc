@@ -416,7 +416,18 @@ int Entry(int, char**) {
   WriterOpenDuringDiskReturn();
   using Plan = blob::BlobIoPlan;
   static_assert(Plan::Resolve(0, 0, 0, 0, 0).threads == 2);
-  static_assert(Plan::Resolve(8, 64ULL << 20, 8ULL << 20, 128, 0).threads == 3);
+  constexpr auto constrained = Plan::Resolve(8, 64ULL << 20, 8ULL << 20, 128, 0);
+  static_assert(constrained.threads == 3);
+  static_assert(constrained.PerDisk(true, 128, 0, 0).lanes == 18);
+  static_assert(constrained.PerDisk(true, 128, 0, 0).idle_us == 1000000);
+  static_assert(constrained.PerDisk(true, 128, 0, UINT32_MAX).idle_us == 1000ULL * UINT32_MAX);
+  constexpr auto many = Plan::Resolve(8, 0, 0, 0, 0);
+  static_assert(many.PerDisk(true, 0, 0, 0).lanes == 24);
+  static_assert(many.PerDisk(true, 13, 0, 0).lanes == 13);
+  static_assert(many.PerDisk(true, 128, 36, 37).lanes == 36);
+  static_assert(many.PerDisk(true, 128, 36, 37).idle_us == 37000);
+  static_assert(Plan::Resolve(8, 0, 0, 0, 1).PerDisk(true, 128, 0, 0).lanes == 6);
+  static_assert(Plan::Resolve(0, 0, 0, 0, 4).PerDisk(false, 128, 0, 0).lanes == 8);
   static_assert(Plan::Resolve(8, 64ULL << 20, 8ULL << 20, 128, 4).threads == 0);
   static_assert(Plan::Resolve(8, 0, UINT64_MAX, 0, 0).threads == 0);
   static_assert(Plan::Resolve(8, 0, 8ULL << 20, 1, 0).threads == 1);
@@ -456,7 +467,24 @@ int Entry(int, char**) {
   assert(sdk.TruncateBlob(id, 0).code == KYTESTORE_CLOSED);
   assert(sdk.Initialize({}).code == KYTESTORE_INVALID_ARGUMENT);
   SdkOptions bad_limit{"127.0.0.1:1"};
-  static_assert(SdkOptions{}.max_inflight_rpcs == 128 && SdkOptions{}.connections_per_disk == 8);
+  static_assert(SdkOptions{}.max_inflight_rpcs == 128 && SdkOptions{}.connections_per_disk == 0);
+  static_assert(SdkOptions{}.connection_idle_timeout_ms == 1000);
+  for (auto lanes : {0U, 8U, 36U, UINT32_MAX}) {
+    Sdk bounded;
+    auto pool = bad_limit;
+    pool.cpu_budget = 8;
+    pool.max_memory_bytes = 512ULL << 20;
+    pool.connections_per_disk = lanes;
+    pool.connection_idle_timeout_ms = 37;
+    assert(bounded.Initialize(pool).ok());
+    std::string text;
+    assert(bounded.GetConfigJson(text).ok());
+    assert(text.find(R"("name":"connection-idle-timeout-ms","value":"37")") != text.npos);
+    assert(bounded.GetMetricsText(text).ok());
+    const auto limit = lanes ? std::min(128U, lanes) : 24U;
+    assert(text.find("kytestore_sdk_blob_connections_per_disk_limit " + std::to_string(limit) + "\n") != text.npos);
+    assert(text.find("kytestore_sdk_blob_disk_stream_stack_reserved_bytes 0\n") != text.npos);
+  }
   // Zero is what a zero-initialized C client and the default Java binding pass to the native runtime.
   for (auto depth : {0U, 128U, 7U}) {
     Sdk bounded;

@@ -8,7 +8,7 @@
 namespace kytestore::tests {
 class TargetHandshake {
  public:
-  static bool Serve(int fd, const ChunkServerTarget& target = {"test-node", "test-disk"}) {
+  static bool Serve(int fd, const ChunkServerTarget& target = {"test-node", "test-disk"}, uint64_t route = 0) {
     using namespace wire;
     const auto identity = FrameCodec::EncodeTarget(target);
     for (unsigned round = 0; round < 2; ++round) {
@@ -28,6 +28,7 @@ class TargetHandshake {
       FrameCodec::Encode(reply, HeaderSlot::OperationOrStatus, matches ? 0 : KYTESTORE_CONFLICT);
       FrameCodec::Encode(reply, HeaderSlot::Tag, FrameCodec::Decode(request, HeaderSlot::Tag));
       FrameCodec::Encode(reply, HeaderSlot::Length, identity.size());
+      if (route) FrameCodec::Encode(reply, HeaderSlot::Offset, route);
       FrameCodec::Encode(reply, HeaderSlot::Crc, kyte::v2::local::ExtendCrc32c(FrameCodec::HeaderCrc(reply), identity));
       std::string response(reinterpret_cast<const char*>(reply.data()), reply.size());
       response += identity;

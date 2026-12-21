@@ -11,6 +11,7 @@ add_executable(kytestore_ut
   chunkserver/storage/localkv_test.cc
   chunkserver/storage/metadata_test.cc
   client/chunk_rpc_queue_test.cc
+  client/rpc_dispatch_test.cc
   client/control_endpoint_pool_test.cc
   common/config/registry_test.cc
   common/catalog_replay_contract.cc

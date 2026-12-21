@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "client/rpc/pipeline.h"
 #include "sdk/peer/runtime.h"
 
 namespace kytestore::blob::peer {
@@ -106,7 +107,7 @@ void Async::Attach(Queue& ready) {
   size_t same = 0;
   for (auto& [id, p] : active_) {
     auto& m = p.channel->member;
-    if (target.sdk_id != m.sdk_id || target.ipv4 != m.ipv4 || target.port != m.port) continue;
+    if (Pool::Destination(target) != Pool::Destination(m)) continue;
     ++same;
     if (p.calls.size() < kDepth && (!best || p.calls.size() < best->calls.size())) best = &p;
   }
@@ -169,26 +170,20 @@ void Async::Retire(Active::iterator it, kytestore_status_t reason) {
 // bytes, so partial writes and EAGAIN never cause a prefix to be replayed.
 kytestore_status_t Async::Send(Pipeline& p) {
   for (;;) {
-    iovec parts[2 * kDepth];
-    size_t n = 0, total = 0;
+    auto target = Pool::Destination(p.channel->member);
+    rpc::PipelineWrite<kDepth, decltype(target)> write(target);
     for (auto& call : p.calls) {
-      total += Wire::kBytes + call.body.size() - call.sent;
-      size_t sent = call.sent;
-      if (sent < Wire::kBytes) {
-        parts[n++] = {call.header.data() + sent, Wire::kBytes - sent};
-        sent = 0;
-      } else
-        sent -= Wire::kBytes;
-      if (sent < call.body.size()) parts[n++] = {const_cast<char*>(call.body.data()) + sent, call.body.size() - sent};
+      if (!write.Offer(Pool::Destination(call.target), call.header, call.body, call.sent))
+        return KYTESTORE_PROTOCOL_ERROR;
     }
-    if (!n) return KYTESTORE_OK;
+    if (!write.Bytes()) return KYTESTORE_OK;
     // A connect, another callback or an earlier short write may have consumed
     // the remaining budget. Do not dispatch an expired mutation on EPOLLOUT.
     if (!owner_.Live()) return KYTESTORE_CLOSED;
     if (Deadline::Until(p.expiry).Expired()) return KYTESTORE_DEADLINE_EXCEEDED;
     msghdr message{};
-    message.msg_iov = parts;
-    message.msg_iovlen = n;
+    message.msg_iov = write.Vectors().data();
+    message.msg_iovlen = write.Vectors().size();
     auto written = ::sendmsg(p.channel->socket.fd, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
     if (written < 0 && errno == EINTR) continue;
     if (written < 0 && errno == EAGAIN) {
@@ -196,14 +191,8 @@ kytestore_status_t Async::Send(Pipeline& p) {
       return KYTESTORE_OK;
     }
     if (written <= 0) return KYTESTORE_UNAVAILABLE;
-    size_t left = written;
-    for (auto& call : p.calls) {
-      auto used = std::min(left, Wire::kBytes + call.body.size() - call.sent);
-      call.sent += used;
-      left -= used;
-      if (!left) break;
-    }
-    if (size_t(written) == total) return KYTESTORE_OK;
+    write.Advance(size_t(written));
+    if (size_t(written) == write.Bytes()) return KYTESTORE_OK;
   }
 }
 

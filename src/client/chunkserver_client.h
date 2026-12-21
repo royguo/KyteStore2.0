@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "client/result.h"
+#include "protocol/batch_read.h"
 #include "protocol/chunk_inventory.h"
 
 namespace kytestore::client {
@@ -23,6 +24,8 @@ class ChunkServerClient {
   ~ChunkServerClient();
   // Set on lane construction. The SDK pool outlives all of its lanes.
   void TrackWorkerSockets(std::atomic<uint32_t>& count);
+  // Only the owner dispatcher calls this. Return the earliest remaining idle deadline, or UINT64_MAX.
+  uint64_t ExpireIdleWorkers(uint64_t now, uint64_t idle_us);
   ChunkServerClient(const ChunkServerClient&) = delete;
   ChunkServerClient& operator=(const ChunkServerClient&) = delete;
   Result Connect(const std::string& host, std::uint16_t port,
@@ -52,6 +55,10 @@ class ChunkServerClient {
   Result GetReplicaInfo(uint64_t id, ReplicaDescriptor& descriptor);
   Result Repair(const ChunkRepairRequest&, ChunkRepairResult&);
   Result OpenReplica(uint64_t id, ReplicaDescriptor& descriptor);
+  // A null route means that this connection cannot carry a multi-Chunk frame.
+  const wire::RtcRoute* BatchRoute() const;
+  Result BatchRead(std::span<const wire::BatchReadFrame::Key> keys, std::span<kytestore_chunk_read_range_t> ranges,
+                   ClientGroupTrace* trace = nullptr);
   Result MultiReadChunk(uint64_t id, uint64_t uid, std::span<kytestore_chunk_read_range_t> ranges,
                         ClientGroupTrace* trace = nullptr);
   Result ReadIntoV(uint64_t id, uint64_t offset, std::span<const iovec> buffers, ClientGroupTrace* trace = nullptr,

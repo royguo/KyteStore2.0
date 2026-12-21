@@ -24,6 +24,7 @@
 #include "common/request_context.h"
 #include "kytestore/c/client.h"
 #include "kytestore/chunk_sdk.h"
+#include "protocol/rtc_route.h"
 #include "sdk/core/replica_append.h"
 #include "ut/common/connection_stack_failure.h"
 #include "ut/common/target_handshake.h"
@@ -95,7 +96,8 @@ void Reply(int fd, const Frame& request, Code code = Code::kOk, std::string_view
   assert(send(fd, h.data(), h.size(), MSG_NOSIGNAL) == ssize_t(h.size()));
   if (!body.empty()) assert(send(fd, body.data(), body.size(), MSG_NOSIGNAL) == ssize_t(body.size()));
 }
-int Accept(int listener, const ChunkServerTarget& target = {"test-node", "test-disk"}, bool matches = true) {
+int Accept(int listener, const ChunkServerTarget& target = {"test-node", "test-disk"}, bool matches = true,
+           uint64_t route = 0) {
   const auto fd = accept(listener, nullptr, nullptr);
   assert(fd >= 0);
   timeval t{4, 0};
@@ -104,7 +106,7 @@ int Accept(int listener, const ChunkServerTarget& target = {"test-node", "test-d
   const int nodelay = 1;
   assert(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) == 0);
   assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t)) == 0);
-  assert(TargetHandshake::Serve(fd, target) == matches);
+  assert(TargetHandshake::Serve(fd, target, route) == matches);
   return fd;
 }
 struct Peer {
@@ -534,6 +536,65 @@ static void ElasticDiskDepth() {
   assert(!kytestore_io_pool_lane_stats(raw).live && received == depth + 1);
 }
 // Observe TCP EOF at the peers independently of the SDK's stack accounting. A held RPC spans several idle periods.
+// All three RTCs share one lane. RTC 1 has to expire while RTC 2 is still reading.
+// The peer waits for a real FIN, so a full-lane cleanup or a reuse-time probe cannot pass.
+static void IdleRtcSockets() {
+  const ChunkServerTarget target{"test-node", "test-disk"};
+  auto chunk = [](unsigned index) {
+    uint64_t id = 1;
+    while (wire::RtcRoute::ForChunk(id, 3) != index) ++id;
+    return id;
+  };
+  auto closed = [](int fd) {
+    char c;
+    assert(recv(fd, &c, 1, 0) == 0);
+    close(fd);
+  };
+  Peer disk([&](int listener) {
+    auto bind_rtc = [&](unsigned index) {
+      return Accept(listener, target, true, wire::RtcRoute{3, index, 3}.Encode());
+    };
+    const int primary = bind_rtc(0), first = bind_rtc(1);
+    Reply(first, Read(first), Code::kOk, "q");
+    const int second = bind_rtc(2);
+    auto slow = Read(second);
+    closed(first);
+    Reply(second, slow, Code::kOk, "q");
+    Reply(second, Read(second), Code::kOk, "q");
+    const int reopened = bind_rtc(1);
+    Reply(reopened, Read(reopened), Code::kOk, "q");
+    closed(primary);
+    closed(second);
+    closed(reopened);
+  });
+  kytestore_io_pool* raw = nullptr;
+  assert(kytestore_io_pool_create_elastic(1, 8, 200'000, &raw) == KYTESTORE_OK);
+  const std::unique_ptr<kytestore_io_pool, decltype(&kytestore_io_pool_destroy)> pool(raw, kytestore_io_pool_destroy);
+  ChunkSdkOptions o;
+  o.port = disk.port;
+  o.target = target;
+  o.max_connections = 1;
+  o.timeout_us = 4'000'000;
+  PooledChunkClient client;
+  assert(client.OpenBound(o, raw).ok());
+  auto read = [&](unsigned index) {
+    char out = 0;
+    uint64_t received = 0;
+    assert(client.ReadUnitInto(chunk(index), 7, 0, &out, 1, received).ok() && received == 1 && out == 'q');
+  };
+  read(1);
+  read(2);
+  auto stats = kytestore_io_pool_lane_stats(raw);
+  assert(stats.live == 1 && stats.worker_sockets == 1 && stats.idle_closed == 0);
+  read(2);  // Reuse the busy socket even though its first request took the entire idle interval.
+  read(1);  // Fresh socket, same negotiated layout and disk identity.
+  assert(kytestore_io_pool_lane_stats(raw).worker_sockets == 2);
+  Wait([&] { return kytestore_io_pool_lane_stats(raw).idle_closed == 1; });
+  stats = kytestore_io_pool_lane_stats(raw);
+  assert(!stats.worker_sockets && stats.idle_closed == 1);
+  client.Close();
+}
+
 static void IdleDiskStreams() {
   std::promise<void> slow, other, release_slow, release_other;
   auto slow_gate = release_slow.get_future().share(), other_gate = release_other.get_future().share();
@@ -1393,6 +1454,7 @@ int Entry(int, char**) {
   ParallelChunks();
   BatchAfterSharedPermit();
   IdleDiskStreams();
+  IdleRtcSockets();
   ElasticDiskDepth();
   ReopenAfterStackFailure();
   WarmDiskIsolation();

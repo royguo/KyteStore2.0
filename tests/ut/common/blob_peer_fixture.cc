@@ -10,6 +10,7 @@
 #include "protocol/coordinator_rpc.h"
 #include "protocol/meta_catalog.h"
 #include "protocol/multi_read_chunk.h"
+#include "sdk/core/blob_io_plan.h"
 
 namespace kytestore::tests::blob_peer {
 using Catalog = kyte::protocol::MetaCatalogWire;
@@ -29,8 +30,9 @@ BlobPeers::BlobPeers(Fault fault, std::string data, Acknowledge acknowledge, std
       disks_(append_calls_.size()) {
   if (groups_ && (!groups_->group_bytes || data_.empty())) throw std::invalid_argument("invalid private group image");
   // Disk() retains one blocking listener worker per persistent connection.
-  // A multi-group read can use every SDK lane before returning the first one.
-  const unsigned workers = image_ ? 2 : (groups_ ? KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK : 4);
+  // Multi-group reads may fill every budgeted lane before returning the first one.
+  // A smaller listener would block a new bind behind an already connected idle stream.
+  const unsigned workers = image_ ? 2 : (groups_ ? blob::BlobIoPlan::kMaxAutomaticLanes : 4);
   for (size_t i = 0; i < disks_.size(); ++i) {
     if (!disks_[i].Start("127.0.0.1", 0, workers, [this, i](int fd, unsigned) { Disk(fd, i); }).ok())
       throw std::runtime_error("start mock disk");

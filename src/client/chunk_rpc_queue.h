@@ -113,6 +113,27 @@ class ChunkRpcQueue {
     return n;
   }
 
+  // Borrow at most one ready read per other Chunk. Preserve each writer turn, leave incompatible
+  // requests in place and stop at the original tail, even if a selected Chunk becomes ready again.
+  template <class Time, class Offer>
+  size_t GatherReads(Time now, std::span<Request*> out, Offer offer) {
+    size_t count = 0, checked = 0;
+    auto* tail = last_;
+    for (auto* c = head_; c && count < out.size() && checked++ < kLookahead;) {
+      auto* next = c == tail ? nullptr : c->next;
+      auto* head = c->reads.first;
+      if (head && head->deadline > now && (c->writing || !c->writes.first || !c->prefer_write) && offer(*head)) {
+        Unready(*c);
+        Detach(c->reads, *head);
+        c->prefer_write = true;
+        Update(*c);
+        out[count++] = head;
+      }
+      c = next;
+    }
+    return count;
+  }
+
   void Cancel(Request& r) {
     auto& c = chunks_.at(r.id);
     Detach(r.link.write ? c.writes : c.reads, r);

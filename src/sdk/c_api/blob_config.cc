@@ -14,7 +14,8 @@ static constexpr kytestore_blob_status_t invalid{KYTESTORE_INVALID_ARGUMENT, KYT
 static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io,
                                          kytestore_blob_cache_options_t cache, kytestore_transport_protocol_t transport,
                                          kytestore_rdma_params_t rdma, kytestore_blob_client_t** client,
-                                         uint32_t cpu_budget = 0, const config::Values* file = nullptr) try {
+                                         uint32_t cpu_budget = 0, uint32_t idle_ms = 0,
+                                         const config::Values* file = nullptr) try {
   if (!client || *client || (transport != KYTESTORE_TRANSPORT_TCP && transport != KYTESTORE_TRANSPORT_RDMA) ||
       cache.policy != KYTESTORE_BLOB_CACHE_LRU ||
       (options.coordinator_endpoints.size && !options.coordinator_endpoints.data) ||
@@ -77,8 +78,12 @@ static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, k
          "End-to-end PRead and MultiPRead deadline.", "ms");
   number("write-timeout-ms", io.write_timeout_ms, KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS, "network",
          "Append admission and transmission budget.", "ms");
-  number("connections-per-disk", io.connections_per_disk, KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK, "network",
-         "Simultaneous streams to one disk, capped by max-inflight-rpcs.");
+  bind("connections-per-disk", io.connections_per_disk, 0, "network",
+       "Maximum concurrent lanes per disk. Zero selects six per worker up to 24, or eight without a CPU budget.")
+      .DependsOn({"cpu-budget", "io-threads", "max-inflight-rpcs"});
+  number("connection-idle-timeout-ms", idle_ms, KYTESTORE_BLOB_DEFAULT_CONNECTION_IDLE_TIMEOUT_MS, "network",
+         "Reclaim unused data lanes and additional RTC sockets after this idle interval. Zero selects the default.",
+         "ms");
   number("max-ec-append-batch-bytes", io.max_ec_append_batch_bytes, KYTESTORE_BLOB_DEFAULT_EC_APPEND_BATCH_BYTES,
          "writes", "Logical byte budget for grouping complete EC stripes.", "bytes");
   bind("chunk-cache-dir", directory, "", "cache", "Directory for this client's ephemeral SSD cache.");
@@ -94,13 +99,15 @@ static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, k
                                         options.max_inflight_rpcs, options.io_threads);
   if (!plan.threads) return invalid;
   r.At("io-threads").Effective([&] { return std::to_string(plan.threads); }, plan.reason);
+  const auto disk = plan.PerDisk(cpu_budget != 0, options.max_inflight_rpcs, io.connections_per_disk, idle_ms);
+  r.At("connections-per-disk").Effective([&] { return std::to_string(disk.lanes); }, disk.reason);
   // Preserve the original typed input for the registry's requested value.
   auto effective = options;
   effective.io_threads = plan.threads;
   effective.coordinator_endpoints = {seeds.data(), seeds.size()};
   cache.directory = {directory.data(), directory.size()};
   transport = protocol == "RDMA" ? KYTESTORE_TRANSPORT_RDMA : KYTESTORE_TRANSPORT_TCP;
-  return StartClient(effective, io, cache, transport, rdma, client, r, cpu_budget != 0);
+  return StartClient(effective, io, cache, transport, rdma, client, r, disk);
 } catch (const std::bad_alloc&) {
   return {KYTESTORE_OUT_OF_MEMORY, KYTESTORE_OK};
 } catch (...) {
@@ -123,13 +130,21 @@ kytestore_blob_status_t kytestore_blob_client_init_with_resources(kytestore_blob
   return kytestore::blob::Configure(options, io, cache, transport, rdma, client, cpu_budget);
 }
 
+kytestore_blob_status_t kytestore_blob_client_init_with_connection_pool(
+    kytestore_blob_sdk_options_t options, kytestore_blob_io_options_t io, kytestore_blob_cache_options_t cache,
+    kytestore_transport_protocol_t transport, kytestore_rdma_params_t rdma, uint32_t cpu_budget,
+    uint32_t connection_idle_timeout_ms, kytestore_blob_client_t** client) {
+  return kytestore::blob::Configure(options, io, cache, transport, rdma, client, cpu_budget,
+                                    connection_idle_timeout_ms);
+}
+
 kytestore_blob_status_t kytestore_blob_client_init_from_file(kytestore_blob_string_view_t path,
                                                              kytestore_blob_client_t** client) try {
   if (!client || *client || !path.data || !path.size) return kytestore::blob::invalid;
   kyte::config::Settings::Values file;
   auto status = kyte::config::Settings::ReadYaml({path.data, path.size}, file);
   if (!status.ok()) return {static_cast<kytestore_status_t>(status.code), KYTESTORE_OK};
-  return kytestore::blob::Configure({}, {}, {}, KYTESTORE_TRANSPORT_TCP, {}, client, 0, &file);
+  return kytestore::blob::Configure({}, {}, {}, KYTESTORE_TRANSPORT_TCP, {}, client, 0, 0, &file);
 } catch (const std::bad_alloc&) {
   return {KYTESTORE_OUT_OF_MEMORY, KYTESTORE_OK};
 } catch (...) {

@@ -34,10 +34,15 @@ struct MultiReadFrame {
     bytes = 0;
     if (!uid || !ValidCount(items.size())) return {client::Code::kInvalidArgument, "unbound or invalid sparse read"};
     uint64_t end = 0;
+    for (const auto& item : items)
+      if (!Accept(item.offset, item.length, end, bytes))
+        return {client::Code::kInvalidArgument, "invalid sparse range"};
+    return ValidateDestinations(items);
+  }
+  static client::Result ValidateDestinations(std::span<const kytestore_chunk_read_range_t> items) {
     size_t vectors = 0;
     for (const auto& item : items) {
-      if (!Accept(item.offset, item.length, end, bytes) || !item.buffers || !item.count ||
-          item.count > kMaxRanges - vectors)
+      if (!item.buffers || !item.count || item.count > kMaxRanges - vectors)
         return {client::Code::kInvalidArgument, "invalid sparse read range"};
       vectors += item.count;
       size_t left = item.length;

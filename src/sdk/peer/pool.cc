@@ -27,7 +27,7 @@ std::shared_ptr<Pool::Channel> Pool::Checkout(const Member& m) {
   auto victim = channels_.end();
   for (auto it = channels_.begin(); it != channels_.end(); ++it) {
     auto& c = **it;
-    const bool target = c.member.sdk_id == m.sdk_id && c.member.ipv4 == m.ipv4 && c.member.port == m.port;
+    const bool target = Destination(c.member) == Destination(m);
     if (target && c.busy) ++same;
     if (c.busy) continue;
     char next;

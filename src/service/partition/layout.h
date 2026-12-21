@@ -1,6 +1,7 @@
 #pragma once
 #include "chunkserver/metadata_budget.h"
 #include "service/chunkserver_config.h"
+#include "service/partition/resources.h"
 #include "service/store_identity.h"
 
 namespace kyte::v2::local {
@@ -13,10 +14,10 @@ struct DiskLayout {
     return p ? base + ".part-" + std::to_string(p) : base;
   }
   static unsigned Derive(uint64_t bytes, unsigned gib) {
-    const uint64_t target = uint64_t(gib) << 30;
-    return target ? std::clamp<uint64_t>((bytes / target) + (bytes % target >= target / 2), 1,
-                                         kytestore::wire::RtcRoute::kMaxPartitions)
-                  : 1;
+    // Count complete sizing units only. A small disk still has one store, and all
+    // partitions share the disk budget including any remaining space.
+    const uint64_t target = uint64_t(std::max(gib, ChunkServerConfig::kMinPartitionGiB)) << 30;
+    return std::clamp<uint64_t>(bytes / target, 1, DiskResources::kMaxAutoPartitions);
   }
   // Clamp derived controls once, after discovering both the allowed CPUs and the disk layout.
   static Result Inspect(ChunkServerConfig&, unsigned available_workers = kytestore::wire::RtcRoute::kMaxWorkers);

@@ -83,6 +83,7 @@ enum class Operation : uint64_t {
   Seal = 15,
   BindTarget = 16,
   MultiReadChunk = 17,  // UID-bound sparse read. Offset holds the range count and Length the sum of payload bytes.
+  BatchRead = 18,       // One RTC, independent Chunk identities and status words in request order.
 };
 // The fixed header contains ten big-endian 64-bit words. Several replies reuse request slots. Interpret each
 // word only after checking direction and operation. The CRC calculation first zeros the checksum word.
@@ -94,12 +95,13 @@ enum class HeaderSlot : size_t {
   CreatedUid = 3,         // Create reply alias for the new physical incarnation.
   Length = 4,             // Operation-specific request length or total reply body size in bytes.
   Tag = 5,                // Correlation tag echoed by the response.
-  Crc = 6,            // CRC32C over the canonical frame. Append also carries a separate header CRC in the high word.
-  UniqueId = 7,       // Physical identity or operation-specific request argument.
-  SealMode = 7,       // Seal request variant carried in the same word as UniqueId.
-  ResponseCause = 7,  // Underlying cause code in a response.
-  TraceId = 8,        // Optional end-to-end trace identifier, zero disables tracing.
-  MaxTimeoutMs = 9,   // Slow-trace threshold in milliseconds with the high bit selecting forced logging.
+  Crc = 6,               // CRC32C over the canonical frame. Append also carries a separate header CRC in the high word.
+  UniqueId = 7,          // Physical identity or operation-specific request argument.
+  SealMode = 7,          // Seal request variant carried in the same word as UniqueId.
+  BindCapabilities = 7,  // Negotiated optional features, only on a successful TCP bind response.
+  ResponseCause = 7,     // Underlying cause code in a response.
+  TraceId = 8,           // Optional end-to-end trace identifier, zero disables tracing.
+  MaxTimeoutMs = 9,      // Slow-trace threshold in milliseconds with the high bit selecting forced logging.
 };
 enum class InfoSlot : size_t {
   Length = 0,          // Observed local EOF in bytes.
@@ -155,8 +157,11 @@ class FrameCodec {
   static constexpr bool RequiresInstance(Operation op) {
     return op == Operation::Delete || op == Operation::Trim || op == Operation::Sync;
   }
-  static constexpr bool IsRead(Operation op) { return op == Operation::Read || op == Operation::MultiReadChunk; }
+  static constexpr bool IsRead(Operation op) {
+    return op == Operation::Read || op == Operation::MultiReadChunk || op == Operation::BatchRead;
+  }
   static constexpr uint64_t BodyBytes(Operation op, uint64_t length, uint64_t offset = 0) {
+    if (op == Operation::BatchRead) return offset * 4 * sizeof(uint64_t);
     if (op == Operation::MultiReadChunk) return offset * 2 * sizeof(uint64_t);
     if (RequiresInstance(op)) return InstanceFields{}.size();
     return op == Operation::Append || op == Operation::Repair || op == Operation::Seal ? length : 0;
@@ -223,8 +228,10 @@ class FrameCodec {
   static bool ValidOperation(uint64_t word) {
     const auto op = GetOperation(word);
     if (GetSource(word) > 1 || (word & 0x00ffffffffffff00ULL & ~(kGroupedAppend | kDirectCountMask)) ||
-        op < Operation::Create || (op > Operation::Seal && op != Operation::MultiReadChunk) ||
-        (op == Operation::MultiReadChunk && GetSource(word) != uint64_t(client::RequestOrigin::Sdk)))
+        op < Operation::Create ||
+        (op > Operation::Seal && op != Operation::MultiReadChunk && op != Operation::BatchRead) ||
+        ((op == Operation::MultiReadChunk || op == Operation::BatchRead) &&
+         GetSource(word) != uint64_t(client::RequestOrigin::Sdk)))
       return false;
     if (DirectCount(word) &&
         (DirectCount(word) > kMaxDirectRanges || GetSource(word) != uint64_t(client::RequestOrigin::Sdk) ||

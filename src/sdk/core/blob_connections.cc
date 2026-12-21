@@ -6,10 +6,10 @@
 #ifdef KYTE_BLOB_DATA_CLIENT
 #include <algorithm>
 #include <bit>
-#include <climits>
 
 #include "blob_cached_read.h"
 #include "client/pooled_chunk_client.h"
+#include "client/rpc/dispatcher_selection.h"
 
 namespace kytestore::blob {
 using kyte::meta::ReadSlice;
@@ -22,6 +22,9 @@ struct BlobDiskConnection : client::PooledChunkClient {
                                   {}};  // Serialize one-way packets to this disk within the SDK's bounded job budget.
   ~BlobDiskConnection() { Close(); }
 };
+uint32_t BlobConnections::Entry::RequestLimit(uint32_t lanes) {
+  return std::max(ChunkSdkOptions::kDefaultInflightRequests, lanes);
+}
 bool BlobConnections::Entry::Idle() const {
   return std::all_of(workers.begin(), workers.end(),
                      [](const auto& slot) { return !slot || (!slot->connecting && slot->client.use_count() == 1); });
@@ -35,30 +38,16 @@ uint32_t BlobConnections::Entry::Select(uint64_t blob, bool read, uint32_t lanes
   // load and have no role in admission, lifetime or write ordering.
   const uint32_t home = blob % count;
   if (!read) return home;
-  uint32_t best = home, cold = count, pending = count;
-  long load = LONG_MAX;
-  for (uint32_t i = 0; i < count; ++i) {
+  return rpc::SelectDispatcher(count, home, RequestLimit(lanes), [&](uint32_t i) -> rpc::DispatcherLoad {
     const auto& slot = workers[i];
-    if (!slot) {
-      if (cold == count) cold = i;
-    } else if (slot->connecting) {
-      pending = i;
-    } else {
-      // Fill a warm event loop before waking another. Consecutive reads can
-      // still coalesce on its queue. Overflow goes to the least loaded loop.
-      const long active = slot->client.use_count() - 1;
-      const auto capacity = BlobIoPlan::Lanes(lanes, count, i) - unsigned(!i && lanes == depth);
-      if (active < capacity) return i;
-      if (active < load) {
-        best = i;
-        load = active;
-      }
-    }
-  }
-  // Share the first bind. Grow only when every warm dispatcher is busy,
-  // with at most one speculative expansion at a time.
-  if (!bound) return pending < count ? pending : home;
-  return pending == count && cold < count ? cold : best;
+    if (!slot) return {rpc::DispatcherLoad::Cold, 0, 0};
+    // A waiter holds a Binding until it borrows the client. Include that work during
+    // the handoff so a burst cannot all select the first dispatcher as its bind completes.
+    const size_t queued = slot.use_count() - 1;
+    if (slot->connecting) return {rpc::DispatcherLoad::Connecting, queued, 0};
+    const auto capacity = BlobIoPlan::Lanes(lanes, count, i) - unsigned(!i && lanes == depth);
+    return {rpc::DispatcherLoad::Ready, queued + size_t(slot->client.use_count() - 1), capacity};
+  });
 }
 
 std::shared_ptr<BlobConnections::Entry> BlobConnections::RetireIdle() {
@@ -204,7 +193,7 @@ Status BlobConnections::EnsurePool() {
   if (bytes > UINT64_MAX / threads_ || !charge.TryGrow(threads_ * bytes))
     return {KYTESTORE_OUT_OF_MEMORY, "network thread budget exhausted"};
   kytestore_io_pool* pool = nullptr;
-  const auto code = kytestore_io_pool_create_elastic(threads_, depth_, kIdleStreamUs, &pool);
+  const auto code = kytestore_io_pool_create_elastic(threads_, depth_, idle_us_, &pool);
   if (code) return {code, "network thread startup failed"};
   pool_.reset(pool);
   pool_charge_ = std::move(charge);
@@ -226,7 +215,7 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
   opts.transport_protocol = transport_protocol_;
   opts.rdma_params = rdma_;
   opts.max_connections = BlobIoPlan::Lanes(lanes_, WorkersPerDisk(), index);
-  opts.max_inflight_requests = std::max(opts.max_inflight_requests, lanes_);
+  opts.max_inflight_requests = Entry::RequestLimit(lanes_);
   opts.timeout_us = std::min(directory_.TimeoutUs(), ChunkSdkOptions::kMaxTimeoutUs);
   auto started = EnsurePool();
   if (!started.ok()) return started;

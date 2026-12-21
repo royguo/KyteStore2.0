@@ -74,6 +74,11 @@ int Entry(int, char**) {
   auto& payload = snapshot.rpc.io[1].sizes[size_t(IoSize::Request)];
   for (auto n : {4096, 4097, 8192, 8388609}) payload.Observe(n);
   constexpr size_t size_series = 6 * (IoSizeHistogram::kBounds.size() + 2);
+  snapshot.rpc.batch_read_requests = 1;
+  snapshot.rpc.batch_read_items = 4;
+  snapshot.rpc.batch_read_failed_items = 2;
+  snapshot.rpc.batch_read_size[3] = 1;
+  size_t batch_series = 0;
   const auto body = MetricsEncoder::RemoteWrite(snapshot, options);
   assert(body.size() < MetricsOptions::kMaxEncodedBytes);
   std::string decoded;
@@ -90,6 +95,19 @@ int Entry(int, char**) {
       assert(label.name() > previous);
       previous = label.name();
       labels[label.name()] = label.value();
+    }
+    if (labels.at("__name__").starts_with("kytestore_chunkserver_batch_read_")) {
+      ++batch_series;
+      const auto& name = labels.at("__name__");
+      const auto value = series.samples(0).value();
+      if (name.ends_with("_size_total"))
+        assert(value == 1 && labels.at("items") == "4");
+      else if (name.ends_with("_failed_items_total"))
+        assert(value == 2);
+      else if (name.ends_with("_items_total"))
+        assert(value == 4);
+      else
+        assert(name.ends_with("_requests_total") && value == 1);
     }
     if (labels.at("__name__").starts_with("kytestore_chunkserver_io_size_bytes_")) {
       ++sizes;
@@ -163,8 +181,8 @@ int Entry(int, char**) {
     }
   }
   assert(sizes == size_series && payload_series == IoSizeHistogram::kBounds.size() + 2);
-  assert(connection_series == 11 && found && running && pruned && wait_reported &&
-         size_t(request.timeseries_size()) < 586 + 3 + 4 + size_series);
+  assert(batch_series == 4 && connection_series == 11 && found && running && pruned && wait_reported &&
+         size_t(request.timeseries_size()) < 586 + 3 + 4 + size_series + batch_series);
   const auto stale = MetricsEncoder::RemoteWrite(snapshot, options, true);
   assert(snappy::Uncompress(stale.data(), stale.size(), &decoded));
   assert(request.ParseFromString(decoded));
@@ -229,6 +247,9 @@ int Entry(int, char**) {
   std::cout << "bounded exposition bytes=" << MetricsEncoder::OpenMetrics(snapshot, options).size() << '\n';
   options.node = std::string(128, 'n');
   options.cluster = std::string(128, 'c');
+  // Three fixed counters plus one series per possible batch size (2..max).
+  snapshot.rpc.batch_read_size.fill(UINT64_MAX);
+  const size_t max_batch_series = 3 + snapshot.rpc.batch_read_size.size() - 1;
   const auto largest = MetricsEncoder::RemoteWrite(snapshot, options);
   assert(snappy::Uncompress(largest.data(), largest.size(), &decoded) && request.ParseFromString(decoded));
   // Bounded control RPC histograms (8 series each) and per-kind repair counters (4 each).
@@ -240,7 +261,7 @@ int Entry(int, char**) {
   constexpr size_t backpressure_series = 5 + 7 + 1;
   assert(size_t(request.timeseries_size()) < 587 + 6 * 8 + kytestore::client::kRepairNames.size() * 4 + scrub_series +
                                                  heartbeat_series + backpressure_series + size_series +
-                                                 3 * snapshot.rpc.rtc.size() + 3);
+                                                 max_batch_series + 3 * snapshot.rpc.rtc.size() + 3);
   std::cout << "saturated series=" << request.timeseries_size() << " remote_write_bytes=" << decoded.size() << '\n';
   options.node = "writer\"\\rack\n7";
   options.cluster = "cluster\\west";

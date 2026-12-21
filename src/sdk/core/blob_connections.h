@@ -27,9 +27,8 @@ struct BlobRuntime;
 class BlobConnections {
  public:
   BlobConnections(BlobRuntime& owner, BlobDirectory& directory, BlobMetrics& metrics, memory::InstanceBudget& memory,
-                  uint32_t timeout_ms, uint32_t cooldown_ms, uint32_t threads, uint32_t depth, uint32_t lanes,
-                  TransportProtocol transport_protocol = TransportProtocol::kTCP, kytestore_rdma_params_t rdma = {},
-                  bool distribute_reads = false)
+                  uint32_t timeout_ms, uint32_t cooldown_ms, uint32_t threads, uint32_t depth, BlobIoPlan::Disk disk,
+                  TransportProtocol transport_protocol, kytestore_rdma_params_t rdma)
       : owner_(owner),
         directory_(directory),
         metrics_(metrics),
@@ -39,8 +38,9 @@ class BlobConnections {
         disk_health_(uint64_t(cooldown_ms) * 1000, memory),
         threads_(threads),
         depth_(depth),
-        lanes_(std::min(depth, lanes ? lanes : uint32_t{KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK})),
-        workers_per_disk_(distribute_reads ? BlobIoPlan::Workers(threads_, depth_, lanes_) : 1),
+        lanes_(disk.lanes),
+        idle_us_(disk.idle_us),
+        workers_per_disk_(disk.distribute_reads ? BlobIoPlan::Workers(threads_, depth_, lanes_) : 1),
         transport_protocol_(transport_protocol),
         rdma_(rdma),
         pool_charge_(memory) {}
@@ -134,6 +134,7 @@ class BlobConnections {
   };
   struct Entry {
     using Slot = std::shared_ptr<Binding>;
+    static uint32_t RequestLimit(uint32_t lanes);
     static size_t Reservation(const ChunkServerTarget& target, uint32_t count) {
       return sizeof(Entry) + target.node_id.size() + target.disk_id.size() + 192 +
              count * (sizeof(Slot) + sizeof(Binding) + 32);
@@ -155,7 +156,6 @@ class BlobConnections {
   Status ProbeDisk(const kyte::coordinator::LiveDisk&, kytestore_rdma_qp_info_t&);
   Status Connect(const ChunkServerTarget&, ChunkServerEndpoint, BlobId, const Entry&, uint32_t index,
                  std::shared_ptr<ChunkSdk>&, bool*, kytestore_rdma_qp_info_t* applied = nullptr);
-  static constexpr uint64_t kIdleStreamUs = 1'000'000;
   BlobRuntime& owner_;
   BlobDirectory& directory_;
   BlobMetrics& metrics_;
@@ -164,7 +164,8 @@ class BlobConnections {
   BlobReadHealth health_;
   BlobDiskHealth disk_health_;
   const uint32_t threads_, depth_, lanes_;
-  const uint32_t workers_per_disk_;             // Legacy clients keep a single event loop per disk.
+  const uint64_t idle_us_;           // Reuse interval for idle SDK lanes and extra RTC sockets in microseconds.
+  const uint32_t workers_per_disk_;  // Legacy clients keep a single event loop per disk.
   const TransportProtocol transport_protocol_;  // Startup protocol shared by this instance's lanes.
   const kytestore_rdma_params_t rdma_;          // Immutable hints for this SDK, including later reconnects.
   memory::InstanceBudget::Lease pool_charge_;

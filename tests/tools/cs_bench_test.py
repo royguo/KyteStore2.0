@@ -39,7 +39,7 @@ def verify(program):
         assert by_key["io-depth"]["value"] == "240"
         assert by_key["io-depth"]["source"] == "derived"
         for cpus, memory, rtc, spdk, depth in ((4, 4096, 3, 768, 96), (7, 8192, 6, 1536, 120),
-                                                 (13, 16384, 12, 3072, 240)):
+                                                 (13, 16384, 6, 1536, 120)):
             report = json.loads(execute(*local, "--cpus", cpus, "--memory-limit-mib", memory,
                                         "--dump-config=json").stdout)
             actual = {s["name"]: s["value"] for s in report["settings"]}

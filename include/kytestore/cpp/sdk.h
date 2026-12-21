@@ -43,8 +43,8 @@ struct SdkOptions {
       KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS;  // Maximum concurrent physical CS requests across the SDK.
   uint32_t read_timeout_ms = KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS;   // End-to-end read deadline in milliseconds.
   uint32_t write_timeout_ms = KYTESTORE_BLOB_DEFAULT_IO_TIMEOUT_MS;  // Append send deadline in milliseconds.
-  // Maximum data streams to one disk across this SDK. Zero selects the default of eight.
-  uint32_t connections_per_disk = KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK;
+  // Per-disk RPC lane limit. Zero selects six per network worker up to 24, or eight without a CPU budget.
+  uint32_t connections_per_disk = 0;
   // Maximum logical Blob bytes per cross-stripe Append batch. Zero selects 1 MiB. Use 1 to send stripes separately.
   uint32_t max_ec_append_batch_bytes = KYTESTORE_BLOB_DEFAULT_EC_APPEND_BATCH_BYTES;
   std::string_view chunk_cache_dir{};       // Local SSD directory shared by this SDK's handles.
@@ -54,6 +54,8 @@ struct SdkOptions {
   TransportProtocol transport_protocol = TransportProtocol::kTCP;  // First protocol to try for a CS data connection.
   RdmaParams rdma_params{};  // Per-instance requests. Each zero field selects automatic sizing.
   uint32_t cpu_budget = 0;   // Maximum CS network workers. Zero retains two by default.
+  // Idle time for data lanes and additional RTC sockets in milliseconds. Zero selects the default.
+  uint32_t connection_idle_timeout_ms = KYTESTORE_BLOB_DEFAULT_CONNECTION_IDLE_TIMEOUT_MS;
 };
 
 struct UnlinkOptions {
@@ -207,7 +209,7 @@ class Sdk {
 
   // Attempts to reserve the SDK operation-ID range at startup. An unreachable cluster allows offline initialization.
   Status Initialize(const SdkOptions& options) {
-    return detail::BlobStatus(kytestore_blob_client_init_with_resources(
+    return detail::BlobStatus(kytestore_blob_client_init_with_connection_pool(
         {detail::BlobView(options.coordinator_endpoints), options.request_timeout_ms, options.read_source_timeout_ms,
          options.read_source_cooldown_ms, options.max_memory_bytes, options.io_threads, options.max_inflight_rpcs},
         {options.read_timeout_ms, options.write_timeout_ms, options.connections_per_disk,
@@ -215,7 +217,7 @@ class Sdk {
         {detail::BlobView(options.chunk_cache_dir), options.chunk_cache_capacity_bytes, options.chunk_cache_block_bytes,
          static_cast<kytestore_blob_cache_policy_t>(options.chunk_cache_policy)},
         static_cast<kytestore_transport_protocol_t>(options.transport_protocol), options.rdma_params,
-        options.cpu_budget, &client_));
+        options.cpu_budget, options.connection_idle_timeout_ms, &client_));
   }
   Status ProbeAndSetParams(RdmaQpInfo* applied = nullptr) const {
     return detail::BlobStatus(kytestore_blob_probe_and_set_params(client_, applied));

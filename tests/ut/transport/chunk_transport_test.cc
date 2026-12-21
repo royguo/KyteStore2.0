@@ -376,8 +376,147 @@ static void SparseRead(PhotonChunkServer& server, PhotonChunkClient& reader, uin
   for (auto& item : items) assert(item.status == KYTESTORE_CONFLICT);
   assert(reader.MultiReadChunk(1, uid, std::span(items).first(2)).ok() && !items[0].status && !items[1].status);
 }
+
+class BatchTestFS final : public storage_fixture::MemoryFS {
+ public:
+  bool fail_next_read = false;
+  Result ReadPage(ChunkObjectKey object, uint64_t index, Page& page, IoTrace* trace) override {
+    if (fail_next_read) {
+      fail_next_read = false;
+      return {Code::kUnavailable, "injected read failure"};
+    }
+    return MemoryFS::ReadPage(object, index, page, trace);
+  }
+};
+static void ReadBatch(PhotonChunkServer& server, PhotonChunkClient& tcp, uint64_t uid, BatchTestFS& fs) {
+  using Frame = wire::BatchReadFrame;
+  using Op = wire::Operation;
+  using Codec = wire::FrameCodec;
+  assert(Codec::ValidOperation(Codec::OperationWord(Op::BatchRead, client::RequestOrigin::Sdk)));
+  assert(!Codec::ValidOperation(Codec::OperationWord(Op::BatchRead, client::RequestOrigin::Internal)));
+  assert(!Codec::ValidOperation(Codec::OperationWord(Op::BatchRead, client::RequestOrigin::Sdk, true)));
+  assert(!Frame::ValidHeader(uid, 1, 3) && !Frame::ValidHeader(uid, 17, 17) && !Frame::ValidHeader(0, 2, 4));
+  Frame::Request body;
+  wire::RtcRoute route{2, 0, 24};
+  route.index = route.Owner(Op::Read, 1);
+  uint64_t foreign = 2;
+  while (route.Owner(Op::Read, foreign) == route.index) ++foreign;
+  Frame::Encode(body, 0, {{1, uid}, 4, 2});
+  Frame::Encode(body, 1, {{foreign, 1}, 0, 2});
+  std::array<Frame::Item, 2> decoded;
+  assert(Frame::Decode(body, decoded, {1, uid}, 4, route).code == Code::kConflict);
+  assert(Frame::Decode(body, decoded, {1, uid}, 4, {}).ok());
+  assert(!Frame::Decode(body, decoded, {foreign, uid}, 4, {}).ok());
+  assert(!Frame::Decode(body, decoded, {1, uid}, 3, {}).ok());
+  Frame::Encode(body, 1, {{foreign, 1}, INT64_MAX, 2});
+  assert(!Frame::Decode(body, decoded, {1, uid}, 4, {}).ok());
+  assert(tcp.BatchRoute());
+  uint64_t second = 0;
+  assert(tcp.Create(999, {}, &second).ok());
+  assert(tcp.Append(999, second, 0, "xyz").ok());
+  char data[10] = ".........";
+  iovec vec[] = {{data, 1}, {data + 1, 2}, {data + 3, 1}, {data + 4, 1}, {data + 5, 3}, {data + 8, 1}};
+  kytestore_chunk_read_range_t items[] = {
+      {0, 3, vec, 2, 0}, {0, 1, vec + 2, 1, 0}, {0, 1, vec + 3, 1, 0}, {0, 3, vec + 4, 1, 0}, {100, 1, vec + 5, 1, 0}};
+  Frame::Key keys[] = {{1, uid}, {999, second + 1}, {1000, 1}, {999, second}, {1, uid}};
+  const auto before = server.GetMetricsSnapshot();
+  assert(tcp.BatchRead(keys, items).ok());
+  assert(items[0].status == 0 && items[1].status == KYTESTORE_CONFLICT && items[2].status == KYTESTORE_NOT_FOUND &&
+         items[3].status == 0 && items[4].status == KYTESTORE_READ_PAST_END);
+  assert(std::string_view(data) == "sha..xyz.");
+  const auto after = server.GetMetricsSnapshot();
+  assert(after.batch_read_requests == before.batch_read_requests + 1 &&
+         after.batch_read_items == before.batch_read_items + 5 &&
+         after.batch_read_failed_items == before.batch_read_failed_items + 3 &&
+         after.batch_read_size[4] == before.batch_read_size[4] + 1);
+  keys[2].uid = 0;
+  assert(tcp.BatchRead(keys, items).code == Code::kInvalidArgument);
+  keys[2].uid = 1;
+  auto config = server.GetAdmissionConfig(), limited = config;
+  limited.max_inflight_bytes = 8192;
+  assert(server.UpdateAdmissionConfig(limited).ok());
+  assert(tcp.BatchRead(keys, items).code == Code::kRequestTooLarge);
+  assert(server.UpdateAdmissionConfig(config).ok());
+  assert(tcp.BatchRead(keys, items).ok());
+#ifdef KYTE_ENABLE_FAULT_INJECTION
+  // Lose the whole RPC after the CS reads the children. No per-item result is committed
+  // until the caller receives the response CRC. A fresh binding must not reuse that frame.
+  for (auto& item : items) item.status = KYTESTORE_INTERNAL;
+  std::fill_n(data, 9, '.');
+  fault::Configure(1, {{"rpc.send_error", 1000000, 1, 1, Code::kIoError}});
+  auto lost = tcp.BatchRead(keys, items);
+  fault::Reset();
+  assert(!lost.ok() && lost.transport_failure);
+  for (auto& item : items) assert(item.status == KYTESTORE_INTERNAL);
+  assert(std::string_view(data) == ".........");
+  CheckConnect(tcp, {"127.0.0.1", server.port(), 0}, TransportProtocol::kTCP, target, "TCP");
+  assert(tcp.BatchRead(keys, items).ok() && items[1].status == KYTESTORE_CONFLICT);
+  assert(std::string_view(data) == "sha..xyz.");
+#endif
+  // Fill a complete page so the injected errors reach storage rather than the tail cache.
+  assert(tcp.Append(999, second, 3, std::string(protocol::kPayloadBytes - 3, 'z')).ok());
+  const auto before_queue = server.GetMetricsSnapshot().batch_read_requests;
+  // Keep the server owner out of the event loop until all requests are admitted. The first
+  // exchange occupies the only lane. Its release must collect the other ready reads immediately.
+  std::unique_ptr<client::ClientCore> core;
+  client::ClientOptions opts;
+  opts.target = target;
+  opts.port = server.port();
+  opts.max_connections = 1;
+  opts.target_refresh_failures = 2;
+  // Any spurious lookup will fail the probe below. A valid batch resets the failure
+  // streak even when some of its individual items were missing.
+  opts.resolve_target = [](void*, const char*, const char*, uint64_t, kytestore_target_endpoint_t*,
+                           kytestore_error_t*) -> kytestore_status_t { return KYTESTORE_UNAVAILABLE; };
+  auto open = std::async(std::launch::async, [&] { return client::ClientCore::Open(opts, core); });
+  auto pump = [](auto& f) {
+    while (f.wait_for(std::chrono::seconds(0)) != std::future_status::ready) photon::thread_usleep(100);
+  };
+  pump(open);
+  assert(open.get().ok());
+  auto wait_for_admission = [&](auto admitted) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!admitted()) {
+      assert(std::chrono::steady_clock::now() < end);
+      std::this_thread::yield();
+    }
+  };
+  fs.fail_next_read = true;
+  std::array<std::future<void>, 6> jobs;
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    jobs[i] = std::async(std::launch::async, [&, i] {
+      char result = '.';
+      auto status = core->ReadInto(i == 0 ? 999 : i == 1 ? 1 : 2000 + i, 0, 1, &result, i == 1 ? uid : second);
+      if (!i)
+        assert(status.code == Code::kUnavailable && result == '.');
+      else if (i == 1)
+        assert(status.ok() && result == 's');
+      else
+        assert(status.code == Code::kNotFound && result == '.');
+    });
+    // Establish a single outstanding request before the burst. Otherwise the first RPC can
+    // already include several reads and the remaining queue may never reach five.
+    if (!i) wait_for_admission([&] { return core->GetMetrics().executing == 1; });
+  }
+  wait_for_admission([&] { return core->GetStats().queued == jobs.size() - 1; });
+  for (auto& job : jobs) {
+    pump(job);
+    job.get();
+  }
+  assert(server.GetMetricsSnapshot().batch_read_requests == before_queue + 1);
+  fs.fail_next_read = true;
+  auto probe = std::async(std::launch::async, [&] {
+    char value = '.';
+    assert(core->ReadInto(999, 0, 1, &value, second).code == Code::kUnavailable);
+    assert(core->ReadInto(1, 0, 1, &value, uid).ok() && value == 's');
+  });
+  pump(probe);
+  probe.get();
+  core.reset();
+}
+
 static void Exercise(bool loopback) {
-  storage_fixture::MemoryFS fs;
+  BatchTestFS fs;
   MemoryLocalKV kv;
   LocalChunkStore store(kv, fs);
   PhotonChunkServerOptions options;
@@ -412,6 +551,10 @@ static void Exercise(bool loopback) {
 
   SparseWire();
   SparseRead(server, reader, uid);
+  if (!loopback)
+    ReadBatch(server, tcp, uid, fs);
+  else
+    assert(!reader.BatchRoute());
   // Hold an unused port without listening. Both an absent route and a failed advertised route must work.
   std::unique_ptr<photon::net::ISocketServer> reserved(photon::net::new_tcp_socket_server());
   assert(reserved->bind(0, photon::net::IPAddr("127.0.0.1")) == 0);

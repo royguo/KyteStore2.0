@@ -10,6 +10,7 @@ namespace kytestore::blob {
 // Size the network pool once per SDK. Leave at least half of a caller's budget
 // for maps, request stacks, additional disks and the application's IO windows.
 struct BlobIoPlan {
+  static constexpr uint32_t kMaxAutomaticLanes = 24;
   static constexpr uint64_t kDispatcherBytes = (256U << 10) + KYTESTORE_CLIENT_DISPATCH_STACK_BYTES;
   static constexpr uint64_t ThreadBytes(uint64_t stack) {
     return stack > UINT64_MAX - 4096 ? UINT64_MAX : stack + 4096;
@@ -33,6 +34,31 @@ struct BlobIoPlan {
     if (requested) return {requested <= std::min<uint64_t>(fit, limit) ? requested : 0, "explicit"};
     if (fit < limit) return {static_cast<uint32_t>(fit), "max-memory-bytes"};
     return {limit, limit == cpus ? "cpu-budget" : limit == depth ? "max-inflight-rpcs" : "SDK worker limit"};
+  }
+
+  struct Disk {
+    uint32_t lanes;         // Concurrent RPC ceiling shared by every handle targeting one disk.
+    uint64_t idle_us;       // Positive reuse interval for idle lanes and additional RTC sockets.
+    bool distribute_reads;  // CPU-budgeted clients can spread reads across network workers.
+    const char* reason;     // Input limiting the effective lane count for startup diagnostics.
+  };
+  // Use the resolved worker count, including any memory or explicit thread limit. The two
+  // automatic bounds keep naturally queued reads available for same-RTC aggregation.
+  constexpr Disk PerDisk(bool budgeted, uint32_t depth, uint32_t requested, uint32_t idle_ms) const {
+    constexpr uint32_t lanes_per_worker = 6;
+    if (!depth) depth = KYTESTORE_BLOB_DEFAULT_INFLIGHT_RPCS;
+    if (!idle_ms) idle_ms = KYTESTORE_BLOB_DEFAULT_CONNECTION_IDLE_TIMEOUT_MS;
+    uint32_t count = requested;
+    const char* limit = "explicit";
+    if (!count) {
+      count = budgeted ? lanes_per_worker * threads : uint32_t{KYTESTORE_BLOB_DEFAULT_CONNECTIONS_PER_DISK};
+      limit = budgeted ? "io-threads" : "no CPU budget";
+      if (count > kMaxAutomaticLanes) {
+        count = kMaxAutomaticLanes;
+        limit = "automatic per-disk limit";
+      }
+    }
+    return {std::min(count, depth), uint64_t(idle_ms) * 1000, budgeted, count > depth ? "max-inflight-rpcs" : limit};
   }
 
   // Lanes belong to one disk across all of its dispatchers. Allocate every

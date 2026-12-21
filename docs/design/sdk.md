@@ -217,15 +217,20 @@ Configure these limits in C++ `SdkOptions`. In C, pass `kytestore_blob_sdk_optio
 | `read_timeout_ms` | 300 ms | Absolute budget for an admitted PRead or MultiPRead, including queuing, fallback, and verification. |
 | `write_timeout_ms` | 300 ms | Budget for queuing, encoding, group rotation, and sending the complete Append. |
 | `max_ec_append_batch_bytes` | 1 MiB | Maximum logical Blob bytes to combine across complete EC stripes in the current Append and Chunk group. Use 1 to send each stripe separately. |
-| `connections_per_disk` | 8 | Maximum concurrent data RPC streams to one disk across all handles of this SDK. Each stream can retain one TCP socket per contacted RTC until idle cleanup. The socket estimate includes these extra sockets, exposed by `kytestore_sdk_blob_disk_rtc_extra_sockets`. Zero selects the default. The effective ceiling also respects `max_inflight_rpcs`. |
+| `connections_per_disk` | 0 (auto) | Maximum concurrent data RPC lanes to one disk, shared across all handles and network workers of the SDK. With a CPU budget, auto selects six lanes per resolved `io_threads` worker up to 24. Without a CPU budget it selects eight. A positive value overrides auto. Every choice is capped by `max_inflight_rpcs`. |
+| `connection_idle_timeout_ms` | 1,000 ms | Reuse window for idle data lanes and extra TCP sockets to individual RTCs. Zero selects 1,000 ms. The window starts when the RPC completes. |
 | `read_source_timeout_ms` | 500 ms | Maximum time for one physical source attempt, including connection setup and the Read RPC. The remaining call budget can shorten an attempt to leave time for alternatives. |
 | `read_source_cooldown_ms` | 5,000 ms | Avoid a recently failed source across all handles belonging to this SDK instance. |
 
 With a positive `cpu_budget`, [BlobIoPlan](../../src/sdk/core/blob_io_plan.h) selects the largest pool that fits the CPU count, the RPC limit, 64 workers and half of `max_memory_bytes`. Its estimate per worker includes a native thread stack plus 4 KiB, a 512 KiB dispatcher allowance, one 1 MiB stream stack and a 64 KiB socket allowance. The other half leaves room for requests, maps and additional disks. Startup rejects a budget that cannot fit one worker or an explicit worker count above the limit. These estimates size the network pool. Shared process workers, application threads and actual kernel socket allocations have separate budgets.
 
-Each disk shares its existing stream limit across at most `io-workers-per-disk` Photon workers. The limit is the minimum of the worker count, streams per disk and `max(1, max_inflight_rpcs - 1)`. This leaves room to yield one permit to another warm disk. Stream counts differ by at most one across workers. Concurrent reads fill active workers before binding another worker. A Blob's mutations stay on one queue. Each dispatcher owns its sockets and verifies its disk target. Health and cooldown remain common to the disk. The SDK reports cumulative binds in `kytestore_sdk_blob_disk_dispatchers_total` and the highest bound worker count for a disk in `kytestore_sdk_blob_dispatchers_per_disk_peak` when a CPU budget is set.
+Each disk shares its existing stream limit across at most `io-workers-per-disk` Photon workers. The limit is the minimum of the worker count, streams per disk and `max(1, max_inflight_rpcs - 1)`. This leaves room to yield one permit to another warm disk. Stream counts differ by at most one across workers. Concurrent reads fill active workers before binding another worker. During a slow first bind the SDK accounts for callers waiting on that dispatcher and can open another budgeted worker before the first queue overflows. A Blob's mutations stay on one queue. Each dispatcher owns its sockets and verifies its disk target. Health and cooldown remain common to the disk. The SDK reports cumulative binds in `kytestore_sdk_blob_disk_dispatchers_total` and the highest bound worker count for a disk in `kytestore_sdk_blob_dispatchers_per_disk_peak` when a CPU budget is set.
 
-The SDK reuses bound streams and opens additional ones on demand. An idle stream closes after one second. Its routing entry and dispatcher can remain cached. Each live handler reserves 1 MiB of virtual stack, backed by Linux as pages are touched. These stacks are outside `max_memory_bytes`. SDK metrics expose their reserved bytes, a 64 KiB per-stream socket estimate, the effective per-disk ceiling, live handlers and idle closes. With at least two active disks and two RPC permits, one disk leaves the last permit available to the other. Each issued RPC keeps its permit through completion.
+A lane runs one physical RPC at a time and can reuse several TCP connections. The primary connection binds the disk and negotiates the RTC layout. Each additional RTC gets a socket on first use. Four workers with a CPU budget and a depth of 128 allow up to 24 lanes per disk across the SDK. This limit counts lanes, so total TCP socket usage can exceed 24. The SDK opens lanes on demand and can shrink to zero.
+
+The owning Photon dispatcher reclaims an idle secondary socket even when another RTC on the same lane is busy. It keeps the primary binding until the lane itself goes idle, then releases all its sockets and its coroutine stack. An in-flight RPC remains protected for its entire duration. The next use rebinds and validates the disk identity and RTC layout. The routing entry and dispatcher can remain cached. `kytestore_sdk_blob_disk_rtc_extra_sockets` counts secondary TCP sockets, while `kytestore_sdk_blob_disk_stream_idle_closes_total` counts whole lanes retired due to inactivity.
+
+Each live handler reserves 1 MiB of virtual stack, backed by Linux as pages are touched. These stacks are outside `max_memory_bytes`. SDK metrics expose their reserved bytes, a 64 KiB per-stream socket estimate, the effective per-disk ceiling, live handlers and idle closes. With at least two active disks and two RPC permits, one disk leaves the last permit available to the other. Each issued RPC keeps its permit through completion.
 
 The process-wide Blob request and unit workers [reuse idle Photon coroutines](../../src/client/sdk_job_cache.h) during bursts. A worker can keep up to 32 idle 256 KiB stack mappings for 10 ms after a job. Active jobs reserve their stack against the submitting SDK's memory budget. Idle stacks hold no SDK references and belong to the shared pool. The four request workers and sixteen unit workers together can retain up to 160 MiB of idle virtual mappings. Resident memory depends on the pages touched. Each job starts with fresh deadlines, callback state and coroutine-local storage.
 
@@ -341,6 +346,34 @@ SDK on a cluster.
 Each batch can refresh its read map once. If a source change leads the reader to adopt a replacement view, it
 reevaluates all ranges on that view before completing. If EOF discovery fails, ranges already covered by the cached
 map can still complete within the deadline. [Range planner](../../src/sdk/core/blob_read_planner.h) · [MultiPRead](../../src/sdk/core/blob_multipread.cc)
+
+### Dispatching queued TCP requests
+
+The [dispatch policy](../../src/client/rpc/dispatch.h) takes a resource identity, available RPC slots and
+bounds on requests, bytes and scatter/gather entries. The pool supplies its own identity and ordering rules.
+A free connection sends the first ready request immediately. There is no collection timer.
+
+| Mode | Resource within the pool | What shares a send | Completion |
+| --- | --- | --- | --- |
+| Batch | Disk binding and negotiated CS RTC | Small reads of different Chunks on one RTC | One CRC-protected reply with a separate status per item |
+| Pipeline | Peer SDK ID and endpoint | Independent frames on one Peer connection | One response per request ID |
+
+For a Chunk read, the client first tries the existing same-Chunk merge. After taking a lane it can inspect up to
+16 ready Chunk heads and send up to eight UID-bound reads of at most 16 KiB each. A queued writer keeps its
+turn. Incompatible traces, expired requests, other RTCs and existing sparse frames stay separate. TCP binding
+advertises support for `BatchRead`. Older servers and RDMA continue to use the original operations.
+
+The CS checks every descriptor against the connection's RTC before issuing IO. Each read checks its own Chunk
+incarnation on its local partition. The owner can borrow its own idle Photon coroutines and retains successful
+page buffers through the final send. There is no inter-RTC handoff. A missing or invalid reply cannot publish
+success for an individual item. A valid reply can contain both successful data and independent errors.
+[Client selection](../../src/client/client_core.cc) · [Frame format](../../src/protocol/batch_read.h) ·
+[CS execution](../../src/transport/photon_batch_read.h)
+
+Peer calls keep their existing protocol. The [pipeline writer](../../src/client/rpc/pipeline.h) gathers
+unsent parts of already admitted frames into a scatter/gather send. A short write advances each frame by
+exactly the bytes sent. The Peer reactor retains ownership and validates response IDs.
+[Peer reactor](../../src/sdk/peer/async.cc)
 
 ### Data deadlines and write receipts
 
