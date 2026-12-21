@@ -95,6 +95,7 @@ ChunkWireTrace::~ChunkWireTrace() {
         "sndbuf_bytes=%d rcvbuf_bytes=%d frame_complete=%u io_errno=%d%s",
         (unsigned long long)d.policy.trace_id, d.server ? "cs" : "client", ChunkSocket::Name(stream_.transport),
         d.op == Operation::Append           ? "append"
+        : d.op == Operation::BatchRead      ? "batch_read"
         : d.op == Operation::MultiReadChunk ? "multi_read_chunk"
                                             : "read",
         (unsigned long long)d.chunk, (unsigned long long)d.tag, (unsigned long long)elapsed, d.sndbuf, d.rcvbuf,

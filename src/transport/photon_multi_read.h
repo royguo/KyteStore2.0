@@ -10,6 +10,65 @@
 #include "transport/rtc_read_helpers.h"
 
 namespace kyte::v2::local {
+// Both read protocols return a status vector and the payloads of successful items in input order.
+// Build iovecs from pinned pages only after all cooperating readers have returned.
+class PhotonReadReply {
+  using Frame = kytestore::wire::MultiReadFrame;
+  using Codec = kytestore::wire::FrameCodec;
+  using Wire = kytestore::wire::PhotonWireIO;
+  using Slot = kytestore::wire::HeaderSlot;
+
+ public:
+  void Record(Code code, size_t bytes, IoTrace* trace) {
+    Codec::Encode(states_, count_++, uint64_t(code));
+    if (code == Code::kOk) {
+      payload_ += bytes;
+      IoTrace::Size(trace, IoSize::MultiReadRange, bytes);
+    } else {
+      ++failed_;
+      if (error_ == Code::kOk || kytestore::client::IsServiceError(code)) error_ = code;
+    }
+  }
+  template <class Reader>
+  bool Send(const Reader& reader, kytestore::wire::ChunkStream stream, const kytestore::wire::Header& request,
+            const Wire::Deadline& end, IoTrace* trace) const {
+    auto response = Codec::ResponseHeader(request);
+    Codec::Encode(response, Slot::Length, Frame::ResultBytes(count_) + payload_);
+    // The range table is CRC-protected together with exactly the successful payloads. Borrow page slices
+    // directly rather than flattening them into a second payload buffer.
+    constexpr size_t capacity = 1 + Frame::kMaxBytes / kPayloadBytes + 2 * Frame::kMaxRanges;
+    std::array<std::string_view, capacity> parts;
+    size_t used = 0;
+    parts[used++] = {reinterpret_cast<const char*>(states_.data()), Frame::ResultBytes(count_)};
+    for (size_t i = 0; i < count_; ++i) {
+      if (Codec::Decode(states_, i)) continue;
+      for (size_t j = 0; j < reader.Pages(i); ++j) parts[used++] = reader.Payload(i, j);
+    }
+    if (!Wire::Checksum(response, {parts.data(), used}, end, trace)) return false;
+    std::array<iovec, 65> batch;
+    batch[0] = {response.data(), response.size()};
+    size_t n = 1;
+    for (size_t i = 0; i < used; ++i) {
+      batch[n++] = {const_cast<char*>(parts[i].data()), parts[i].size()};
+      if (n == batch.size() || i + 1 == used) {
+        if (!Wire::SendV(stream, batch.data(), n, end, trace, nullptr, "ok")) return false;
+        n = 0;
+      }
+    }
+    return true;
+  }
+  size_t Payload() const { return payload_; }
+  size_t Failed() const { return failed_; }
+  Code Error() const { return error_; }
+
+ private:
+  size_t count_ = 0;        // Completed statuses in request order.
+  Frame::Results states_;   // Encoded per-range status codes in caller order.
+  size_t payload_ = 0;      // Sum of successfully read payload bytes.
+  size_t failed_ = 0;       // Number of failed ranges, including admission failures in storage.
+  Code error_ = Code::kOk;  // Representative failure for admission and metrics only. Each range keeps its own code.
+};
+
 // The connection owns the request, page pins and reply until every helper has returned and the send completes.
 // All helpers run on the storage owner's Photon scheduler. They only interleave at cooperative waits.
 class PhotonMultiRead {
@@ -40,61 +99,20 @@ class PhotonMultiRead {
     if (!ready.ok()) return ready;
     helpers.Run(reader_.Jobs(), context, [this](size_t job) noexcept { reader_.Execute(job); });
     reader_.Finish();
-    for (size_t i = 0; i < count_; ++i) {
-      const Code code = reader_.Status(i);
-      Codec::Encode(states_, i, uint64_t(code));
-      if (code == Code::kOk) {
-        payload_ += ranges_[i].length;
-        IoTrace::Size(trace, IoSize::MultiReadRange, ranges_[i].length);
-      } else {
-        ++failed_;
-        if (error_ == Code::kOk || kytestore::client::IsServiceError(code)) error_ = code;
-      }
-    }
+    for (size_t i = 0; i < count_; ++i) reply.Record(reader_.Status(i), ranges_[i].length, trace);
     return {};
   }
-
   bool Send(kytestore::wire::ChunkStream stream, const kytestore::wire::Header& request, const Wire::Deadline& end,
             IoTrace* trace) const {
-    auto response = Codec::ResponseHeader(request);
-    Codec::Encode(response, Slot::Length, Frame::ResultBytes(count_) + payload_);
-    // The range table is CRC-protected together with exactly the successful payloads. Borrow page slices
-    // directly rather than flattening them into a second payload buffer.
-    constexpr size_t capacity = 1 + Frame::kMaxBytes / kPayloadBytes + 2 * Frame::kMaxRanges;
-    std::array<std::string_view, capacity> parts;
-    size_t used = 0;
-    parts[used++] = {reinterpret_cast<const char*>(states_.data()), Frame::ResultBytes(count_)};
-    for (size_t i = 0; i < count_; ++i) {
-      if (Codec::Decode(states_, i)) continue;
-      for (size_t j = 0; j < reader_.Pages(i); ++j) parts[used++] = reader_.Payload(i, j);
-    }
-    if (!Wire::Checksum(response, {parts.data(), used}, end, trace)) return false;
-    std::array<iovec, 65> batch;
-    batch[0] = {response.data(), response.size()};
-    size_t n = 1;
-    for (size_t i = 0; i < used; ++i) {
-      batch[n++] = {const_cast<char*>(parts[i].data()), parts[i].size()};
-      if (n == batch.size() || i + 1 == used) {
-        if (!Wire::SendV(stream, batch.data(), n, end, trace, nullptr, "ok")) return false;
-        n = 0;
-      }
-    }
-    return true;
+    return reply.Send(reader_, stream, request, end, trace);
   }
-  size_t Payload() const { return payload_; }
-  size_t Failed() const { return failed_; }
-  Code Error() const { return error_; }
-
+  PhotonReadReply reply;  // Per-range outcomes retained until the response is sent.
   const BatchReader::Stats& Counters() const { return reader_.Counters(); }
 
  private:
-  size_t count_ = 0;        // Number of range records in this request and status words in the reply.
-  size_t payload_ = 0;      // Sum of successfully read payload bytes.
-  size_t failed_ = 0;       // Number of failed ranges, including admission failures in storage.
-  Code error_ = Code::kOk;  // Representative failure for admission and metrics only. Each range keeps its own code.
-  Frame::Request request_;  // Encoded range table retained through request CRC validation.
-  Frame::Results states_;   // Encoded per-range status codes in caller order.
+  size_t count_ = 0;  // Number of range records in this request and status words in the reply.
   std::array<Frame::Range, Frame::kMaxRanges> ranges_;  // Validated physical intervals, sorted by Chunk offset.
   BatchReader reader_;                                  // Pinned reply pages and logical range results for this frame.
+  Frame::Request request_;                              // Encoded range table retained through request CRC validation.
 };
 }  // namespace kyte::v2::local

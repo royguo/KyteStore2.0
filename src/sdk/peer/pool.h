@@ -2,6 +2,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <vector>
 
 #include "sdk/peer/wire.h"
@@ -16,6 +17,9 @@ class Pool {
 
  private:
   friend class Async;
+  // Each pool belongs to one topology group. A newly registered endpoint must not inherit
+  // a connection or a partial write that belonged to another incarnation of the member.
+  static auto Destination(const Member& member) { return std::tuple{member.sdk_id, member.ipv4, member.port}; }
   struct Channel {
     Member member{};          // Destination identity and endpoint when dialed.
     Socket socket;            // Shared by successive requests, exclusively borrowed for a call.

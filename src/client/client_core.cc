@@ -22,6 +22,7 @@
 #include "chunk_rpc_queue.h"
 #include "chunkserver_route.h"
 #include "client/chunkserver_client.h"
+#include "client/rpc/dispatch.h"
 #include "common/append_dispatch_probe.h"
 #include "common/fault_injection.h"
 #include "common/photon_log.h"
@@ -112,9 +113,10 @@ struct ClientCore::Impl : ClientCoreUtil {
   struct Group {
     std::array<Request*, ClientOptions::kMaxAppendBatch> requests{};  // Requests coalesced into this dispatch.
     size_t count = 0;                                                 // Number of populated request pointers.
-    bool individual_results = false;                                  // Members have distinct per-request results.
-    ClientGroupTrace trace;                                           // Timing measurements shared by this group.
-    uint64_t selected_us = 0;                                         // Selection timestamp in microseconds.
+    bool batch_read = false;          // Each request owns a separate physical Chunk range.
+    bool individual_results = false;  // Members have distinct per-request results.
+    ClientGroupTrace trace;           // Timing measurements shared by this group.
+    uint64_t selected_us = 0;         // Selection timestamp in microseconds.
     Request& first() const { return *requests[0]; }
   };
   struct Lane {
@@ -395,7 +397,7 @@ struct ClientCore::Impl : ClientCoreUtil {
     }
     if (lane.group.first().operation == Operation::Delete && result.code == Code::kOutcomeUnknown)
       return ReconcileDelete(lane, std::move(result));
-    if (lane.group.individual_results) return result;  // Each constituent already reported its own result.
+    if (lane.group.individual_results) return result;  // The batch or its fallback already reported to the route.
     if (route.Observe(lane.bound_generation, result)) lane.rebind = true;
     if (result.transport_failure) lane.SetRetired(true);
     return result;
@@ -455,6 +457,36 @@ struct ClientCore::Impl : ClientCoreUtil {
     mutation_issued = true;
     return Normalize(lane.rpc.Trim(request.id, request.unique_id, pages.first * protocol::kPayloadBytes,
                                    pages.count * protocol::kPayloadBytes));
+  }
+  Result IssueBatch(Lane& lane, bool& mutation_issued) {
+    auto& group = lane.group;
+    using Frame = wire::BatchReadFrame;
+    std::array<Frame::Key, Frame::kMaxItems> keys;
+    std::array<iovec, Frame::kMaxItems> single;
+    std::array<kytestore_chunk_read_range_t, Frame::kMaxItems> ranges;
+    for (size_t i = 0; i < group.count; ++i) {
+      const auto& r = *group.requests[i];
+      keys[i] = {r.id, r.unique_id};
+      auto dst = r.read_output.vectors;
+      if (dst.empty()) {
+        single[i] = {r.read_output.data, size_t(r.length)};
+        dst = {&single[i], 1};
+      }
+      ranges[i] = {r.offset, r.length, dst.data(), dst.size(), 0};
+    }
+    // A rebind can change either the capability or the mapping. Fall back to the original
+    // independent reads on this permit. Never interpret disjoint items as a contiguous read.
+    auto status = Normalize(
+        lane.rpc.BatchRead(std::span(keys).first(group.count), std::span(ranges).first(group.count), &group.trace));
+    if (status.code == Code::kConflict || status.code == Code::kUnsupported || status.code == Code::kRequestTooLarge)
+      return ExecuteSeparately(lane, mutation_issued);
+    if (status.ok()) {
+      // A validated reply is one successful exchange, even when individual reads failed.
+      route.Observe(lane.bound_generation, status);
+      group.individual_results = true;
+      for (size_t i = 0; i < group.count; ++i) group.requests[i]->result.code = static_cast<Code>(ranges[i].status);
+    }
+    return status;
   }
   Result Issue(Lane& lane, bool& mutation_issued, ClientStageScope& prepare) {
     auto& group = lane.group;
@@ -517,6 +549,7 @@ struct ClientCore::Impl : ClientCoreUtil {
         break;
       }
       case Operation::Read:
+        if (group.batch_read) return IssueBatch(lane, mutation_issued);
         if (!first.read_output.sparse.empty()) {
           result = Normalize(rpc.MultiReadChunk(first.id, first.unique_id, first.read_output.sparse, &group.trace));
           break;
@@ -596,6 +629,30 @@ struct ClientCore::Impl : ClientCoreUtil {
     }
     lane.group = original;
     return {};
+  }
+  // The disk binding scopes the resource key. Only already queued reads can join, and only
+  // after this lane owns an RPC slot. An isolated request bypasses this planner entirely.
+  void GatherReads(Lane& lane, Clock::time_point now) {
+    auto& group = lane.group;
+    const auto& first = group.first();
+    const auto* layout = lane.rpc.BatchRoute();
+    if (!layout || lane.retired || route.Generation() != lane.bound_generation) return;
+    using Frame = wire::BatchReadFrame;
+    constexpr size_t limit = 8;
+    auto owner = [&](const Request& r) { return layout->Owner(wire::Operation::Read, r.id); };
+    rpc::Dispatch batch(owner(first), {rpc::Mode::Batch, limit, Frame::kMaxBytes, wire::MultiReadFrame::kMaxRanges}, 1);
+    auto offer = [&](const Request& r) {
+      if (r.operation != Operation::Read || !r.length || r.length > Frame::kMaxItemBytes || !r.unique_id ||
+          !r.read_output.sparse.empty() || first.trace_options.trace_id != r.trace_options.trace_id ||
+          first.trace_options.max_timeout_ms != r.trace_options.max_timeout_ms ||
+          first.trace_options.force_log != r.trace_options.force_log)
+        return false;
+      return batch.Offer(owner(r), {size_t(r.length), std::max<size_t>(1, r.read_output.vectors.size())});
+    };
+    if (!offer(first)) return;
+    group.count += queue.GatherReads(now, std::span(group.requests).subspan(1, limit - 1),
+                                     [&](const Request& r) { return first.id != r.id && offer(r); });
+    group.batch_read = group.count > 1;
   }
   // Both selection and completion hold the bridge mutex only for queue transfer.
   // No connection, socket wait or storage operation runs under this OS mutex.
@@ -697,6 +754,8 @@ struct ClientCore::Impl : ClientCoreUtil {
       lane.slot.reset();
       return false;
     }
+    group.batch_read = false;
+    if (group.count == 1 && queue.Size() && group.first().operation == Operation::Read) GatherReads(lane, now);
     auto* first = group.requests[0];
     group.trace = {};
     group.trace.sampled = first->sampled;

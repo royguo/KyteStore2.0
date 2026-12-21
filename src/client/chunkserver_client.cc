@@ -50,6 +50,7 @@ struct ChunkServerClient::Impl {
     std::unique_ptr<photon::net::ISocketStream> socket;  // Opened on first use under the lane lock.
     uint64_t last_request_us = 0;  // Other connections on this lane can be active while this socket expires.
   };
+  bool batch_reads = false;                             // Confirmed by this stream on TCP BindTarget.
   RtcRoute layout;                                      // Negotiated on the primary, checked again for every secondary.
   std::vector<WorkerSocket> workers;                    // RTC 1..N-1, RTC 0 owns the original connection.
   photon::net::EndPoint worker_endpoint;                // All workers share the advertised TCP port.
@@ -90,11 +91,13 @@ struct ChunkServerClient::Impl {
     if (protocol == TransportProtocol::kRDMA && rdma::ReportsPlan(socket.get())) report = &negotiated;
 #endif
     RtcRoute route{0, 0, 0};
+    uint64_t capabilities = 0;
     auto* probe = protocol == TransportProtocol::kTCP ? &route : nullptr;
     auto result = PhotonWireIO::BindTarget(socket.get(), source, expected.Empty() ? bound_target : expected, actual,
-                                           deadline, report, probe);
+                                           deadline, report, probe, &capabilities);
     if (observed) *observed = actual;
     if (!result.ok()) return result;
+    batch_reads = capabilities & BatchReadFrame::kCapability;
     layout = route;
     ResetWorkers();
     if (route.workers > 1) {
@@ -134,7 +137,11 @@ struct ChunkServerClient::Impl {
     if (!socket) return ClientTransport::Error();
     ChunkServerTarget actual;
     RtcRoute route{unsigned(workers.size() + 1), index, layout.partitions};
-    auto result = PhotonWireIO::BindTarget(socket.get(), source, bound_target, actual, deadline, nullptr, &route);
+    uint64_t capabilities = 0;
+    auto result =
+        PhotonWireIO::BindTarget(socket.get(), source, bound_target, actual, deadline, nullptr, &route, &capabilities);
+    if (result.ok() && batch_reads && !(capabilities & BatchReadFrame::kCapability))
+      return {Code::kUnavailable, "RTC capability changed during bind", true};
     if (!result.ok()) return result;
     worker.client = std::move(client);
     worker.socket = std::move(socket);
@@ -388,7 +395,7 @@ struct ChunkServerClient::Impl {
                           : op == Operation::Repair                                        ? RepairReply{}.size()
                                                                                            : 0;
     const auto status_bytes = MultiReadFrame::ResultBytes(sparse.size());
-    const bool invalid_length = op == Operation::MultiReadChunk ? bytes < status_bytes || bytes > length + status_bytes
+    const bool invalid_length = !sparse.empty()              ? bytes < status_bytes || bytes > length + status_bytes
                                 : op == Operation::Inventory ? !protocol::ChunkInventoryPage::ValidSize(bytes, length)
                                                              : bytes - prefix != expected;
     if (!code && invalid_length) {
@@ -458,7 +465,7 @@ struct ChunkServerClient::Impl {
       }
       return verify();
     };
-    if (!code && op == Operation::MultiReadChunk) {
+    if (!code && !sparse.empty()) {
       // Use only the caller's validated lengths to select destinations. No status becomes visible until
       // the entire response, including the status vector and all successful payloads, has passed CRC.
       MultiReadFrame::Results states;
@@ -847,6 +854,32 @@ Result ChunkServerClient::OpenReplica(uint64_t id, ReplicaDescriptor& descriptor
     return {Code::kProtocolError, "invalid source replica descriptor"};
   }
   return {};
+}
+const RtcRoute* ChunkServerClient::BatchRoute() const {
+  return impl_->stream && impl_->batch_reads && impl_->source == RequestOrigin::Sdk ? &impl_->layout : nullptr;
+}
+Result ChunkServerClient::BatchRead(std::span<const BatchReadFrame::Key> keys,
+                                    std::span<kytestore_chunk_read_range_t> items, ClientGroupTrace* trace) {
+  const auto* route = BatchRoute();
+  if (!route) return {Code::kUnsupported, "batch read not negotiated"};
+  if (keys.size() != items.size() || keys.size() < 2 || keys.size() > BatchReadFrame::kMaxItems)
+    return {Code::kInvalidArgument, "invalid batch size"};
+  BatchReadFrame::Request body;
+  size_t bytes = 0;
+  const auto owner = route->Owner(Operation::Read, keys.front().id);
+  for (size_t i = 0; i < items.size(); ++i) {
+    const BatchReadFrame::Item item{keys[i], items[i].offset, items[i].length};
+    if (!BatchReadFrame::Valid(item)) return {Code::kInvalidArgument, "invalid batch item"};
+    if (route->Owner(Operation::Read, keys[i].id) != owner) return {Code::kConflict, "batch read routing changed"};
+    BatchReadFrame::Encode(body, i, item);
+    bytes += item.length;
+  }
+  if (auto valid = MultiReadFrame::ValidateDestinations(items); !valid.ok()) return valid;
+  const std::string_view input(reinterpret_cast<const char*>(body.data()),
+                               FrameCodec::BodyBytes(Operation::BatchRead, 0, items.size()));
+  std::string unused;
+  return impl_->Call(Operation::BatchRead, keys.front().id, items.size(), bytes, {&input, 1}, unused, nullptr, trace,
+                     false, nullptr, nullptr, {}, 0, keys.front().uid, nullptr, std::nullopt, 0, items);
 }
 Result ChunkServerClient::MultiReadChunk(uint64_t id, uint64_t uid, std::span<kytestore_chunk_read_range_t> ranges,
                                          ClientGroupTrace* trace) {

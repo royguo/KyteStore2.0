@@ -106,6 +106,10 @@ inline void AddWorker(RpcMetricsSnapshot& x, const RpcMetricsSnapshot& y, unsign
   x.store_fenced |= y.store_fenced;
 
   x.rtc[w] = y.rtc[w];
+  x.batch_read_requests += y.batch_read_requests;
+  x.batch_read_items += y.batch_read_items;
+  x.batch_read_failed_items += y.batch_read_failed_items;
+  for (size_t i = 0; i < x.batch_read_size.size(); ++i) x.batch_read_size[i] += y.batch_read_size[i];
   x.multi_read_requests += y.multi_read_requests;
   x.multi_read_ranges += y.multi_read_ranges;
   x.multi_read_saved_ios += y.multi_read_saved_ios;

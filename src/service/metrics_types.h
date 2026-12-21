@@ -7,6 +7,7 @@
 #include "chunkserver/chunk_types.h"
 #include "chunkserver/io_metrics.h"
 #include "common/memory_budget.h"
+#include "protocol/batch_read.h"
 #include "protocol/rtc_route.h"
 #include "service/chunkserver_options.h"
 #include "service/maintenance_types.h"
@@ -67,6 +68,10 @@ struct RpcMetricsSnapshot {
       "invalid",    "create",    "append",        "read",         "sync",   "delete",       "trim",
       "info",       "inventory", "mark_readonly", "open_replica", "repair", "replica_info", "schedule_install",
       "quarantine", "seal",      "freeze"};
+  uint64_t batch_read_requests = 0;      // Independent read envelopes executed on this owner.
+  uint64_t batch_read_items = 0;         // Logical read requests received in those envelopes.
+  uint64_t batch_read_failed_items = 0;  // Per-item failures after successful routing.
+  std::array<uint64_t, kytestore::wire::BatchReadFrame::kMaxItems> batch_read_size{};  // Frames of size index + 1.
   uint64_t multi_read_requests = 0;       // Valid MultiReadChunk frames included in aggregate read traffic.
   uint64_t multi_read_ranges = 0;         // Physical intervals in those frames before storage execution.
   uint64_t multi_read_saved_ios = 0;      // Backend commands avoided by the plan before retries.

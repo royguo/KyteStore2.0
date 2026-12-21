@@ -134,6 +134,7 @@ class BlobConnections {
   };
   struct Entry {
     using Slot = std::shared_ptr<Binding>;
+    static uint32_t RequestLimit(uint32_t lanes);
     static size_t Reservation(const ChunkServerTarget& target, uint32_t count) {
       return sizeof(Entry) + target.node_id.size() + target.disk_id.size() + 192 +
              count * (sizeof(Slot) + sizeof(Binding) + 32);

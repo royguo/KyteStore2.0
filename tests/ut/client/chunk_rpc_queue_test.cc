@@ -64,6 +64,17 @@ int Entry(int, char**) {
   assert(take() == 1 && out[0] == &b);
   assert(take() == 1 && out[0] == &c);
   while (queue.Size()) assert(take() == 1);
+  // A writer at the head keeps its turn. Skip expired items and keep mismatched resources in place.
+  Request busy{5, 0}, blocked{5, 1}, x{6, 0}, other{7, 0}, y{8, 0}, again{6, 9};
+  queue.Push(busy, true);
+  for (auto* r : {&blocked, &x, &other, &y, &stale, &again}) queue.Push(*r, false);
+  assert(queue.GatherReads(2U, out, [](auto& r) { return r.id != 7; }) == 2);
+  assert(out[0] == &x && out[1] == &y && queue.Size() == 5);
+  assert(take(2) == 1 && out[0] == &busy);
+  queue.FinishWrite(5);
+  assert(take(2) == 1 && out[0] == &other);
+  assert(take(2) == 1 && out[0] == &again);
+  assert(take(2) == 1 && out[0] == &blocked && !queue.Size());
   return 0;
 }
 }  // namespace kytestore::tests::chunk_rpc_queue

@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "client/result.h"
+#include "protocol/batch_read.h"
 #include "protocol/chunk_inventory.h"
 
 namespace kytestore::client {
@@ -52,6 +53,10 @@ class ChunkServerClient {
   Result GetReplicaInfo(uint64_t id, ReplicaDescriptor& descriptor);
   Result Repair(const ChunkRepairRequest&, ChunkRepairResult&);
   Result OpenReplica(uint64_t id, ReplicaDescriptor& descriptor);
+  // A null route means that this connection cannot carry a multi-Chunk frame.
+  const wire::RtcRoute* BatchRoute() const;
+  Result BatchRead(std::span<const wire::BatchReadFrame::Key> keys, std::span<kytestore_chunk_read_range_t> ranges,
+                   ClientGroupTrace* trace = nullptr);
   Result MultiReadChunk(uint64_t id, uint64_t uid, std::span<kytestore_chunk_read_range_t> ranges,
                         ClientGroupTrace* trace = nullptr);
   Result ReadIntoV(uint64_t id, uint64_t offset, std::span<const iovec> buffers, ClientGroupTrace* trace = nullptr,
