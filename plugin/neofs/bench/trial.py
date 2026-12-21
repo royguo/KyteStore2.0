@@ -23,14 +23,19 @@ def plan(profile):
     phases = profile["phases"]
     measurement = profile["measure_seconds"]
     jobs = phases[0]["jobs"]
-    read_workers = sdk.get("READ_WORKERS", 0)
-    if type(read_workers) is not int or not 0 <= read_workers <= 16:
-        raise ValueError("READ_WORKERS must be 0 (automatic) or 1..16")
+    for key in ("READ_WORKERS", "WRITE_WORKERS", "BATCH_PARALLELISM"):
+        value = sdk.get(key, 0)
+        if type(value) is not int or not 0 <= value <= 16:
+            raise ValueError(f"{key} must be 0 (automatic) or 1..16")
     async_writes = str(sdk.get("ASYNC_WRITES", 0))
-    if (async_writes not in ("0", "1") or not 0 < measurement < slot or slot * len(phases) != 900 or
+    # The NM shard count is fixed at format time. A single CS disk can
+    # serve data from many metadata shards on both short and full trials.
+    geometry = (profile["storage_hosts"], profile["disks_per_host"], profile["shards"])
+    if (async_writes not in ("0", "1") or type(slot) is not int or type(measurement) is not int or
+            not 0 < measurement < slot <= 180 or
             [p["phase"] for p in phases] != ["randread", "seqread", "randwrite", "seqwrite", "ingest"] or
             not 1 <= clients <= 64 or not 1 <= workers <= 64 or profile["file_mib"] != 2048 or
-            profile["shards"] != profile["storage_hosts"] * profile["disks_per_host"] or
+            any(type(n) is not int or n < 1 for n in geometry) or profile["shards"] > 65535 or
             f'--shards={profile["shards"]}' not in profile["format"] or
             workers * sdk["SDK_CPUS"] > profile["vcpu"] or
             workers * sdk["SDK_MEMORY_MIB"] > profile["memory_mib"]):

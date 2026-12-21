@@ -26,6 +26,36 @@ python3 deploy/aliyun/lab.py dev --status RUN_ID
 python3 deploy/aliyun/lab.py dev --release RUN_ID
 ```
 
+## Five-node Blob SDK and NeoFS lab
+
+Use the `runtime-five` preset to size repeated TCP tests of the two SDKs on the same machines.
+It places all five instances in one zone, with a 55-minute auto-release deadline.
+
+| Role | Count | Default instance type | Intended workload |
+| --- | ---: | --- | --- |
+| store | 3 | ecs.i4.2xlarge | One ChunkServer per local NVMe disk |
+| meta | 1 | ecs.c9i.2xlarge | PostgreSQL, Coordinator, MetaServer and NeoFS MetaServer |
+| client | 1 | ecs.g9i.16xlarge | Blob SDK and NeoFS clients, one workload at a time |
+
+```sh
+python3 deploy/aliyun/lab.py dev --describe --experiment runtime-five
+python3 deploy/aliyun/lab.py dev --preview --experiment runtime-five --zone cn-hangzhou-b
+```
+
+Use the [matching NeoFS workload](../../plugin/neofs/bench/runtime-five.json) with the
+[trial launcher](../../plugin/neofs/bench/README.md#five-node-runtime-trial) once the services are online.
+Keep disk formatting in the initial provisioning step. A service manager can restart a process during
+an OS update. Its saved command must reopen existing storage without `--format-spdk`. Check all
+service PIDs, renewals and readback before resuming a measurement after any restart.
+
+Use `--role client=1@ecs.c9i.16xlarge` to change the client where available.
+The built-in step records CPU, memory, disks and network devices without writing to the local disks.
+An approved inventory run releases the cluster when the step finishes. For throughput tests, use the preset
+as the starting point for a [custom experiment](#supply-a-custom-experiment) with application steps
+in the same run. Compare both builds on preloaded data, keep the CPU budget and concurrency fixed,
+and record network and disk counters alongside 4 KiB and 64 KiB results. A price preview applies
+to the chosen billing mode and instance types.
+
 ## Compare eRDMA and TCP with fio
 
 The preset starts one server and one client, each with an eRDMA-enabled primary network interface. Both engines use the same private addresses, block size, queue depth of one and byte count. The client runs fio's `rdma` engine with SEND/RECV and its `net` engine with TCP. The TCP receiver uses `netsplice` to drain full blocks across short stream reads. The receiver validates the transferred byte count. Each client is paired with a server by its zero-based index modulo the number of servers. Concurrent pairs on a server use different ports.

@@ -57,6 +57,16 @@ kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
         with self.assertRaises(ValueError):
             trial.plan(config)
 
+    def test_runtime_five(self):
+        config = json.loads(trial.PROFILE.with_name("runtime-five.json").read_text())
+        plan = trial.plan(config)
+        self.assertEqual((32, 1, 150), (plan["seed_gib"], plan["processes"], plan["seconds"]))
+        self.assertEqual([1024, 16, 512, 16, 8], [w["outstanding_per_host"] for w in plan["windows"]])
+        for key, value in (("shards", 3), ("storage_hosts", 0), ("disks_per_host", 0),
+                           ("slot_seconds", 181), ("measure_seconds", 30), ("slot_seconds", 12.5)):
+            with self.assertRaises(ValueError):
+                trial.plan({**config, key: value})
+
     def test_merge(self):
         out = summarize(list(rows()), 2)
         self.assertAlmostEqual(out[0]["qps"], 3/1.1)
@@ -94,15 +104,16 @@ kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
         with self.assertRaises(ValueError):
             trial.plan(config)
 
-    def test_read_workers(self):
-        config = json.loads(trial.PROFILE.read_text())
-        for n in (0, 1, 16):
-            config["sdk"]["READ_WORKERS"] = n
-            trial.plan(config)
-        for n in (-1, 17, 24, 32, True, 1.5):
-            config["sdk"]["READ_WORKERS"] = n
-            with self.assertRaisesRegex(ValueError, "READ_WORKERS"):
+    def test_queue_sizing(self):
+        for key in ("READ_WORKERS", "WRITE_WORKERS", "BATCH_PARALLELISM"):
+            config = json.loads(trial.PROFILE.read_text())
+            for n in (0, 1, 16):
+                config["sdk"][key] = n
                 trial.plan(config)
+            for n in (-1, 17, 24, 32, True, 1.5):
+                config["sdk"][key] = n
+                with self.assertRaisesRegex(ValueError, key):
+                    trial.plan(config)
 
     def test_read_depth(self):
         config = json.loads(trial.PROFILE.read_text())

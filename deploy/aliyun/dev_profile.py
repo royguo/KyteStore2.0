@@ -38,7 +38,7 @@ def arguments(parser, state):
     for key in ("approve", "status", "release"):
         action.add_argument("--" + key, metavar="RUN_ID")
     preset = parser.add_mutually_exclusive_group()
-    preset.add_argument("--experiment", choices=("inventory", "fio-rdma", "rdma-link", "sdk-transport"))
+    preset.add_argument("--experiment", choices=("inventory", "runtime-five", "fio-rdma", "rdma-link", "sdk-transport"))
     preset.add_argument("--spec", type=Path, help="experiment JSON with roles, parameters and ordered guest scripts")
     parser.add_argument("--bundle", type=Path, help="local binary archive to send to the private nodes")
     parser.add_argument("--interactive", action="store_true",
