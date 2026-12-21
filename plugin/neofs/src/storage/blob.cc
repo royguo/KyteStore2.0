@@ -158,7 +158,7 @@ class BlobSegment final : public Segment {
   bool reading_ = false;                // A successful read-only open requires Close.
   bool writing_ = false;                // Previous heads never open an append handle.
 };
-static void LeaseDelay(uint64_t delay) { std::this_thread::sleep_for(std::chrono::milliseconds(delay)); }
+static void LeaseDelay(uint64_t delay) { kytestore::BlobSdkEvent{}.WaitFor(std::chrono::milliseconds(delay)); }
 BlobBackend::BlobBackend(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c)
     : sdk_(sdk),
       config_(c),

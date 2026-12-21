@@ -108,8 +108,8 @@ static void SharedDiskWorkers() {
   std::string metrics;
   assert(sdk.GetMetricsText(metrics).ok());
   for (auto expected :
-       {"kytestore_sdk_blob_io_threads 4\n", "kytestore_sdk_blob_worker_threads 5\n",
-        "kytestore_sdk_blob_control_threads 1\n", "kytestore_sdk_blob_disk_connections_total 1\n",
+       {"kytestore_sdk_blob_io_threads 5\n", "kytestore_sdk_blob_worker_threads 5\n",
+        "kytestore_sdk_blob_control_threads 0\n", "kytestore_sdk_blob_disk_connections_total 1\n",
         "kytestore_sdk_blob_dispatchers_per_disk_peak 3\n", "kytestore_sdk_blob_disk_stream_handlers 3\n"})
     assert(metrics.find(expected) != metrics.npos);
   for (size_t i = 0; i < handles.size(); ++i) {
@@ -157,7 +157,7 @@ static void IdleReadHandle() {
              metrics.npos);
     assert(metrics.find("kytestore_sdk_blob_disk_stream_handlers 0\n") != metrics.npos);
     assert(metrics.find("kytestore_sdk_blob_disk_stream_stack_reserved_bytes 0\n") != metrics.npos);
-    assert(metrics.find("kytestore_sdk_blob_connections_per_disk_limit 6\n") != metrics.npos);
+    assert(metrics.find("kytestore_sdk_blob_connections_per_disk_limit 12\n") != metrics.npos);
   }
   assert(reader.Close().ok());
 }
@@ -1249,7 +1249,7 @@ static void BudgetedSessions() {
         std::string metrics;
         assert(independent.GetMetricsText(metrics).ok());
         assert(metrics.find("kytestore_sdk_blob_worker_threads " + std::to_string(budget) + "\n") != metrics.npos);
-        assert(metrics.find("kytestore_sdk_blob_control_threads " + std::to_string(budget > 1) + "\n") != metrics.npos);
+        assert(metrics.find("kytestore_sdk_blob_control_threads 0\n") != metrics.npos);
         BlobAppendResult written{};
         uint64_t end = 0;
         assert(writer.Append(payload, written).ok());

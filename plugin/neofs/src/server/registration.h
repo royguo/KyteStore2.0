@@ -101,7 +101,8 @@ inline void Server(Registry& r, Config& c, ServerTuning& tuning, NodeOptions& no
   };
   tune("cache-pages", tuning.cache_pages, c.cache_pages, "Retained 8 KiB pages. Zero disables cache and new deltas.")
       .Unit("pages");
-  tune("read-parallelism", tuning.read_parallelism, c.read_parallelism, "Concurrent segment reads per gather.")
+  tune("read-parallelism", tuning.read_parallelism, c.read_parallelism,
+       "Lanes per segment read, including the caller. Extra lanes are shared by all shards and directory transactions.")
       .Range(1, 16);
   tune("read-window", tuning.read_window, c.read_window, "Physical ranges per gather.").Range(1, kMaxBatch);
   if (!mkfs)

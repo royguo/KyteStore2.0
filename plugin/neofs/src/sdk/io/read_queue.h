@@ -12,6 +12,7 @@
 #include "neofs/sdk.h"
 #include "sdk/rpc/inode_client.h"
 #include "sdk/rpc/read_rpc.h"
+#include "sdk/runtime/queue_workers.h"
 
 namespace neofs::sdk::internal {
 // A directory path must survive submission, but can only be resolved once the worker runs.
@@ -28,7 +29,8 @@ class ReadQueue {
     return std::min({std::max(slots, limits.settings.async_read_workers), limits.parallelism, limits.max_calls,
                      limits.settings.async_read_depth});
   }
-  ReadQueue(const InodeClient& ops, const ClientStats& limits, uint16_t shards, Resolve resolve);
+  ReadQueue(kytestore::BlobSdkRuntime runtime, const InodeClient& ops, const ClientStats& limits, uint16_t shards,
+            Resolve resolve);
   void Statistics(ClientStats& out) const;
   std::future<ReadResult> Point(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length,
                                 bool whole);
@@ -51,8 +53,8 @@ class ReadQueue {
   // Synchronous readers are already waiting. Publish to their stack without a
   // separately allocated future, and release the mutex before they can return.
   struct Waiter {
-    std::mutex mutex;               // Covers completion and destruction of the wait state.
-    std::condition_variable wake;   // One caller waits for its own result.
+    std::mutex mutex;  // Covers completion and destruction of the wait state.
+    std::variant<std::condition_variable, kytestore::BlobSdkCondition> wake;  // Native callers need no heap event.
     std::optional<ReadResult> row;  // Empty until Publish, including on admission failure.
   };
   struct Job {
@@ -77,7 +79,7 @@ class ReadQueue {
     bool Batch() const { return kind == Kind::Files || kind == Kind::Ranges; }
     void Finish(Status status, std::string data = {}, std::vector<BatchResult> rows = {});
   };
-  using Queue = components::BatchQueue<Job>;
+  using Queue = components::BatchQueue<Job, QueueWorkers>;
   ReadResult Wait(Job&& job, DirectoryRef parent, uint64_t bytes);
   void Enqueue(Job&& job, DirectoryRef parent, uint64_t bytes);
   template <typename Result>
@@ -90,6 +92,7 @@ class ReadQueue {
   void LaunchHandles(Queue::Group& jobs);
   bool LaunchBatch(Queue::Group& jobs, Inode parent);
   static void Distribute(Queue::Group&, Status, std::vector<BatchResult>);
+  kytestore::BlobSdkRuntime runtime_;  // Select the wait primitive before publishing the job.
   const InodeClient& ops_;             // Outlives the queue and all worker RPCs.
   Resolve resolve_;                    // Checks handle identity and resolves a path once per compatible group.
   const uint16_t shards_;              // Formatted shard count, also the key for requests covering multiple shards.

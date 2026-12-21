@@ -91,7 +91,7 @@ public final class BlobClient implements AutoCloseable {
                                maxInflightRpcs, readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes,
                                transportProtocol, rdmaMaxSge, rdmaDirectDepth, cache, cpuBudget, connectionIdleTimeoutMs);
         }
-        /** Bound SDK workers and managed memory. Reserve one control thread above one CPU. Zero IO threads selects automatic sizing. */
+        /** Bound SDK workers and managed memory. Control and data RPCs share the workers. Zero IO threads selects automatic sizing. */
         public Options withResources(int cpus, long memoryBytes) {
             return new Options(requestTimeoutMs, readSourceTimeoutMs, readSourceCooldownMs, memoryBytes, ioThreads,
                                maxInflightRpcs, readTimeoutMs, writeTimeoutMs, connectionsPerDisk, maxEcAppendBatchBytes,

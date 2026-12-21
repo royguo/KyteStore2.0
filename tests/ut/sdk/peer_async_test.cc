@@ -1,8 +1,13 @@
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cassert>
 #include <future>
 #include <thread>
 
 #include "kytestore/cpp/peer.h"
+#include "kytestore/cpp/runtime.h"
 #include "protocol/control_listener.h"
 #include "protocol/control_socket.h"
 
@@ -73,7 +78,7 @@ static void Pipeline(Sdk& sdk, PeerOptions o) {
   client.Close();
   assert(reply.View() == std::string_view("a\0b", 3));
 }
-static void Shutdown(Sdk& sdk, PeerOptions o, bool expire) {
+static void Shutdown(Sdk& sdk, PeerOptions o, bool expire, bool shared = false) {
   TopologyScope scope{1, expire ? "deadline" : "drain", 1};
   std::promise<void> started, resume;
   auto gate = resume.get_future().share();
@@ -92,7 +97,11 @@ static void Shutdown(Sdk& sdk, PeerOptions o, bool expire) {
              .ok());
   o.read_only = 1;
   if (expire) o.timeout_ms = 350;
-  assert(client.OpenWithBackgroundRoutes(sdk, scope, o, [](auto, auto, auto&) { return Status{}; }, {{0}}).ok());
+  auto handler = [](auto, auto, auto&) { return Status{}; };
+  if (shared)
+    assert(client.OpenOnRuntime(sdk, scope, o, handler, {{0}}).ok());
+  else
+    assert(client.OpenWithBackgroundRoutes(sdk, scope, o, handler, {{0}}).ok());
   auto id = server.Info().sdk_id;
   Pending calls[17];
   assert(client.CallAsync(id, "slow", calls[0]).ok());
@@ -188,6 +197,64 @@ static void ResponseStorage(Sdk& sdk, PeerOptions o) {
   assert(released == 3);
 }
 
+// All network progress, handlers and the caller use the same worker. A
+// partial header must not block a second handler, a timeout or peer shutdown.
+static void SharedPeer(uint16_t coordinator, PeerOptions o) {
+  Sdk sdk;
+  const auto endpoint = "127.0.0.1:" + std::to_string(coordinator);
+  SdkOptions budget{endpoint, 2000};
+  budget.cpu_budget = 2;
+  budget.io_threads = 1;
+  assert(sdk.Initialize(budget).ok());
+  BlobSdkRuntime runtime;
+  assert(sdk.GetRuntime(runtime).ok());
+  PeerConnection peer;
+  o.workers = 2;
+  o.max_inbound = 4;
+  o.timeout_ms = 5000;
+  TopologyScope group{1, "peer-one-worker", 1};
+  auto echo = [&](auto, auto request, std::string& out) {
+    assert(runtime.CurrentWorker() == 0);
+    out = request;
+    return Status{};
+  };
+#ifndef KYTE_HAS_PHOTON
+  assert(peer.OpenOnRuntime(sdk, group, o, echo, {{0}}).code == KYTESTORE_UNSUPPORTED);
+  return;
+#else
+  assert(peer.OpenOnRuntime(sdk, group, o, echo, {{0}}).ok());
+  auto id = peer.Info().sdk_id;
+  int partial = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(peer.Info().port);
+  addr.sin_addr.s_addr = htonl(o.advertise_ipv4);
+  assert(partial >= 0 && !connect(partial, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
+  assert(send(partial, "K", 1, MSG_NOSIGNAL) == 1);
+  Pending call;
+  std::string data((1u << 20), 't');
+  assert(peer.CallAsync(id, data, call).ok());
+  auto [status, bytes] = call.Get();
+  assert(status.ok() && bytes.View() == data);
+  BlobSdkEvent done;
+  assert(runtime
+             .Post([&](auto code) noexcept {
+               assert(!code && runtime.CurrentWorker() == 0);
+               std::string response;
+               assert(peer.Call(id, "same worker", response).ok() && response == "same worker");
+               peer.Close();
+               done.Signal();
+             })
+             .ok());
+  assert(done.WaitFor(3s).ok());
+  close(partial);
+  BlobSdkRuntime::Stats stats{};
+  assert(runtime.GetStats(stats).ok() && stats.io_threads == 1 && stats.control_threads == 0);
+  Shutdown(sdk, o, false, true);
+  Shutdown(sdk, o, true, true);
+#endif
+}
+
 void RunAsync(uint16_t coordinator) {
   Sdk sdk;
   assert(sdk.Initialize({"127.0.0.1:" + std::to_string(coordinator), 2000}).ok());
@@ -195,6 +262,7 @@ void RunAsync(uint16_t coordinator) {
   o.advertise_ipv4 = o.bind_ipv4 = 0x7f000001;
   o.max_outbound = 1;
   o.timeout_ms = 2500;
+  SharedPeer(coordinator, o);
   Pipeline(sdk, o);
   IndependentPeers(sdk, o);
   ResponseStorage(sdk, o);

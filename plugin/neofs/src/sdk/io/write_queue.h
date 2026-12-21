@@ -8,6 +8,7 @@
 #include "components/batch_queue.h"
 #include "neofs/sdk.h"
 #include "protocol.h"
+#include "sdk/runtime/queue_workers.h"
 
 namespace neofs::sdk::internal {
 // Shared by duplicate handles. The descriptor mutex orders admission
@@ -19,15 +20,24 @@ class PendingWrites {
   void Finish(kytestore_status_t code) {
     kytestore_status_t expected = KYTESTORE_OK;
     if (code != KYTESTORE_OK) failure_.compare_exchange_strong(expected, code);
-    if (--pending_ == 0) pending_.notify_all();
+    if (--pending_ == 0) {
+      std::lock_guard lock(mutex_);
+      if (drained_) drained_->notify_all();
+    }
   }
   Status Wait() {
-    while (auto n = pending_.load()) pending_.wait(n);
+    if (pending_.load()) {
+      std::unique_lock lock(mutex_);
+      if (!drained_) drained_.emplace();
+      drained_->wait(lock, [this] { return !pending_.load(); });
+    }
     const auto code = failure_.exchange(KYTESTORE_OK);
     return code == KYTESTORE_OK ? Status{} : Error(code);
   }
 
  private:
+  std::mutex mutex_;                                       // Serializes registering a waiter with the last completion.
+  std::optional<kytestore::BlobSdkCondition> drained_;     // Allocated only for a barrier that encounters pending IO.
   std::atomic<uint32_t> pending_{0};                       // Accepted submissions without a final append result.
   std::atomic<kytestore_status_t> failure_{KYTESTORE_OK};  // First failure since the last barrier.
 };
@@ -35,7 +45,7 @@ class PendingWrites {
 class WriteQueue {
  public:
   using Send = std::function<Status(OpenToken, std::span<const WriteRange>)>;
-  WriteQueue(const ClientStats&, Send);
+  WriteQueue(kytestore::BlobSdkRuntime, const ClientStats&, Send);
   void Statistics(ClientStats&) const;
   std::future<Status> Submit(OpenToken, uint64_t, std::string_view, std::shared_ptr<PendingWrites>,
                              std::shared_ptr<void>);
@@ -52,9 +62,10 @@ class WriteQueue {
     std::shared_ptr<void> renewal;           // Pin the Writer Token even if the caller drops its last handle.
     std::promise<Status> completion;         // One future per caller, even in a group.
     Status result;                           // Staged while the queue still charges this job.
+    void Finish(Status status) { result = std::move(status); }
     void Publish();
   };
-  using Queue = components::BatchQueue<Job>;
+  using Queue = components::BatchQueue<Job, QueueWorkers>;
   static size_t Select(Queue::Iterator, Queue::Iterator);
   void Run(Queue::Group&);
   Send send_;  // Borrows the inode client, which outlives the draining queue.

@@ -24,7 +24,7 @@ bool MetaIoWire::Decode(const ControlFrame::Frame& f, Header& h) {
   return checksum == Crc32c({f.data(), prefix}) && h.op <= Op::Last && h.cluster_id && h.timeout_us &&
          h.size <= kMaxBody && (!Mutation(h.op) || h.id.high || h.id.low);
 }
-bool MetaIoWire::Receive(int fd, const Header& h, std::string& data, const v2::local::IoDeadline& deadline) {
+bool MetaIoWire::Receive(ControlChannel fd, const Header& h, std::string& data, const v2::local::IoDeadline& deadline) {
   data.resize(h.size);
   return ControlSocket::Transfer(fd, data, false, deadline) && Crc32c(data) == h.crc;
 }
@@ -47,7 +47,7 @@ bool MetaIoWire::SendReadMap(int fd, const Header& h, const meta::BlobReadMap& m
     if (i + 1 >= count) return true;
   }
 }
-kytestore::client::Result MetaIoWire::ReceiveReadMap(int fd, const Header& h, meta::RowReader& first,
+kytestore::client::Result MetaIoWire::ReceiveReadMap(ControlChannel fd, const Header& h, meta::RowReader& first,
                                                      meta::BlobId expected, meta::BlobReadMap& out,
                                                      const v2::local::IoDeadline& deadline,
                                                      kytestore::memory::InstanceBudget::Lease* retained) {

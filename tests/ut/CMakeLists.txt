@@ -102,6 +102,7 @@ if(KYTE_ENABLE_PHOTON)
     common/blob_peer_fixture.cc
     sdk/chunk_cache_test.cc
     sdk/blob_io_fault_test.cc
+    sdk/blob_runtime_test.cc
     sdk/private_group_fault_test.cc
     service/chunkserver_admin_test.cc
     service/chunkserver_host_fault_test.cc

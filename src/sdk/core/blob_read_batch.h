@@ -1,10 +1,10 @@
 #pragma once
 #include <array>
 
-#include "blob_condition.h"
 #include "blob_executor.h"
 #include "blob_recovery_read_planner.h"
 #include "blob_runtime.h"
+#include "sdk/runtime/blob_condition.h"
 
 namespace kytestore::blob {
 // All data reachable by a late donor reply belongs to this batch or its runtime.

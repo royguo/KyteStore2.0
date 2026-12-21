@@ -3,6 +3,7 @@
 #include <atomic>
 
 #include "../check.h"
+#include "runtime.h"
 
 namespace neofs::test {
 static std::string Name(uint16_t owner, unsigned index) {
@@ -12,7 +13,7 @@ static std::string Name(uint16_t owner, unsigned index) {
 }
 
 static void AdmissionAndLimit() {
-  sdk::internal::Dispatcher workers(4);
+  sdk::internal::Dispatcher workers(4, OneWorker());
   const std::string a(kNameLimit, 'a'), b(kNameLimit, 'b');
   std::vector<RenameInput> moves(kMaxRenameBatch, {a, b});
   std::vector<BatchResult> out(1);
@@ -46,7 +47,7 @@ static void AdmissionAndLimit() {
 }
 
 static void MixedRuns() {
-  sdk::internal::Dispatcher workers(4);
+  sdk::internal::Dispatcher workers(4, OneWorker());
   std::vector<RenameInput> moves;
   auto cross = [&](uint16_t from) { moves.push_back({Name(from, 0), Name(1 - from, 1)}); };
   auto local = [&](uint16_t owner, unsigned n) {
@@ -92,7 +93,7 @@ static void MixedRuns() {
 }
 
 static void CrossParentRuns() {
-  sdk::internal::Dispatcher workers(4);
+  sdk::internal::Dispatcher workers(4, OneWorker());
   constexpr Inode from = Inode{1} << 16;  // Local directory on owner zero.
   std::vector<BatchResult> out;
   for (size_t cross : {0u, 32u, 63u, 65u}) {
@@ -133,7 +134,7 @@ static void CrossParentRuns() {
 }
 
 static void CrossParentDependencies() {
-  sdk::internal::Dispatcher workers(2);
+  sdk::internal::Dispatcher workers(2, OneWorker());
   constexpr Inode from = Inode{1} << 16;
   const std::vector<RenameInput> moves{{"a", Name(0, 1)}, {"dir", Name(0, 2)}, {"b", Name(0, 2)},
                                        {"c", Name(0, 3)}, {"c", Name(0, 4)},   {"x", Name(1, 5)}};
@@ -157,7 +158,7 @@ static void CrossParentDependencies() {
 }
 
 static void OwnerOrder() {
-  sdk::internal::Dispatcher workers(4);
+  sdk::internal::Dispatcher workers(4, OneWorker());
   std::vector<RenameInput> moves;
   for (unsigned i = 0; i < 2 * kMaxBatch + 1; ++i)
     for (uint16_t owner : {0, 1}) moves.push_back({Name(owner, i), Name(owner, i + 1)});
@@ -184,7 +185,7 @@ static void OwnerOrder() {
 }
 
 static void RedirectDependencies() {
-  sdk::internal::Dispatcher workers(2);
+  sdk::internal::Dispatcher workers(2, OneWorker());
   const std::vector<RenameInput> moves{{"a", "b"}, {"x", "y"}, {"b", "c"}, {"x", "z"}};
   std::vector<BatchResult> out;
   for (auto op : {Op::Replace, Op::Rename}) {

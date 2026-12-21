@@ -1,9 +1,10 @@
 #include "sdk/rpc/read_rpc.h"
 
 #include <algorithm>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
+
+#include "kytestore/cpp/runtime.h"
 
 namespace neofs::sdk::internal {
 Status ReadWindow::Run(std::span<const Plan::Part> parts, const Build& build, const Apply& apply) {
@@ -28,7 +29,7 @@ Status ReadWindow::Run(std::span<const Plan::Part> parts, const Build& build, co
   std::vector<Slot*> completed;
   completed.reserve(width);
   std::mutex mutex;
-  std::condition_variable wake;
+  kytestore::BlobSdkCondition wake;
   size_t issued = 0, outstanding = 0, first = parts.size();
   Status result;
   auto submit = [&](Slot& slot) {
@@ -40,7 +41,7 @@ Status ReadWindow::Run(std::span<const Plan::Part> parts, const Build& build, co
     rpc.ready = [&, ptr = &slot] {
       std::lock_guard lock(mutex);
       completed.push_back(ptr);
-      wake.notify_one();
+      wake.notify_all();
     };
     auto status = transport_->Start(rpc);
     ++outstanding;

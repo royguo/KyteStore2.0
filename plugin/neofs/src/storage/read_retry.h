@@ -1,8 +1,8 @@
 #pragma once
 
 #include <chrono>
-#include <thread>
 
+#include "kytestore/cpp/runtime.h"
 #include "model.h"
 
 namespace neofs {
@@ -14,7 +14,8 @@ inline Status RetryImmutableRead(auto attempt) {
     if (i == 2 ||
         (s.code != KYTESTORE_IO_TIMEOUT && s.code != KYTESTORE_UNAVAILABLE && s.code != KYTESTORE_DEADLINE_EXCEEDED))
       return s;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1u << i));
+    // A helper may share its only Photon worker with the IO it is waiting for.
+    kytestore::BlobSdkEvent{}.WaitFor(std::chrono::milliseconds(1u << i));
   }
 }
 }  // namespace neofs

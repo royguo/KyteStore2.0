@@ -347,7 +347,7 @@ Status Client::GetContentSummary(std::string_view path, ContentSummary& out) con
   if (!s.ok()) return s;
   return internal::ReadSummary(
       out, [&](ContentSummary& counts) { return Walk(absolute, true, false, {}, &counts); },
-      [](auto delay) { std::this_thread::sleep_for(delay); });
+      [](auto delay) { kytestore::BlobSdkEvent{}.WaitFor(delay); });
 }
 
 void StatusIterator::Push(Inode id) {

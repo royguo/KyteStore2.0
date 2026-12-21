@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <kytestore/c/blob.h>
 #include <kytestore/c/lease.h>
+#include <kytestore/c/runtime.h>
 
 _Static_assert(sizeof(kytestore_blob_append_result_t) == 2 * sizeof(uint64_t), "Append returns offset and length");
 
@@ -25,6 +26,22 @@ int main(void) {
                                                     .read_source_cooldown_ms = 2000,
                                                     .max_memory_bytes = 64U << 20};
   assert(kytestore_blob_client_init(sdk_options, &client).code == KYTESTORE_OK);
+  kytestore_blob_runtime_plan_t plan;
+  assert(kytestore_blob_runtime_plan(0, sdk_options.max_memory_bytes, 0, 0, 0, &plan) == KYTESTORE_OK);
+  kytestore_blob_runtime_t* runtime = NULL;
+  assert(kytestore_blob_runtime_acquire(client, &runtime) == KYTESTORE_OK);
+  assert(kytestore_blob_runtime_acquire(client, &runtime) == KYTESTORE_INVALID_ARGUMENT);
+  kytestore_blob_runtime_stats_t snapshot;
+  assert(kytestore_blob_runtime_stats(runtime, &snapshot) == KYTESTORE_OK);
+  assert(snapshot.plan.plugin_task_limit == plan.plugin_task_limit && snapshot.plan.workers_per_disk == 1);
+  assert(kytestore_blob_runtime_worker(runtime) == UINT32_MAX && !snapshot.io_threads);
+  assert(kytestore_blob_runtime_post(runtime, 0, (kytestore_blob_completion_t){0}) == KYTESTORE_INVALID_ARGUMENT);
+  kytestore_blob_runtime_release(runtime);
+  kytestore_blob_event_t* event = kytestore_blob_event_create();
+  assert(event && kytestore_blob_event_wait(event, 0) == KYTESTORE_DEADLINE_EXCEEDED);
+  kytestore_blob_event_signal(event);
+  assert(kytestore_blob_event_wait(event, UINT64_MAX) == KYTESTORE_OK);
+  kytestore_blob_event_release(event);
   kytestore_namespace_usage_t usage = {11, 33};
   assert(kytestore_blob_namespace_usage(client, 0, NULL).code == KYTESTORE_INVALID_ARGUMENT);
   assert(kytestore_blob_namespace_usage(NULL, 1, &usage).code == KYTESTORE_CLOSED);

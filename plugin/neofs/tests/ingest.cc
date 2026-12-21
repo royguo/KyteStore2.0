@@ -7,6 +7,7 @@
 #include "index/filesystem.h"
 #include "memory.h"
 #include "sdk/io/batch.h"
+#include "sdk/runtime.h"
 #include "server/request_group.h"
 
 namespace neofs::test {
@@ -598,7 +599,7 @@ void Thresholds() {
 }
 
 void SharedAdmission() {
-  sdk::internal::Dispatcher dispatcher(4);
+  sdk::internal::Dispatcher dispatcher(4, OneWorker());
   std::vector<FileInput> rows;
   for (unsigned i = 0; i < 20; ++i) rows.push_back({std::to_string(i), std::string(8192, char(i))});
   std::vector<BatchResult> out(1);

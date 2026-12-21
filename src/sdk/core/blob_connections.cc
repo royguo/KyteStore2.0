@@ -1,6 +1,5 @@
 #include "blob_connections.h"
 
-#include "blob_control_executor.h"
 #include "blob_executor.h"
 #include "common/log.h"
 #ifdef KYTE_BLOB_DATA_CLIENT
@@ -190,7 +189,7 @@ Status BlobConnections::Connect(const ChunkServerTarget& target, ChunkServerEndp
                                 const Entry& entry, uint32_t index, std::shared_ptr<ChunkSdk>& out, bool* dialed,
                                 kytestore_rdma_qp_info_t* applied) {
   if (!address.HasPort()) {
-    auto status = BlobControlExecutor::Call([&] { return directory_.Resolve(target, address); });
+    auto status = directory_.Resolve(target, address);
     if (!status.ok()) return status;
   }
   ChunkSdkOptions opts;
@@ -277,7 +276,7 @@ Status BlobConnections::ProbeAndSetParams(kytestore_rdma_qp_info_t* applied) {
   for (;;) {
     if (deadline.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "RDMA probe deadline"};
     std::vector<kyte::coordinator::LiveDisk> disks;
-    auto listed = BlobControlExecutor::Call([&] { return coordinators.ListDisks(page, disks, deadline.Remaining()); });
+    auto listed = coordinators.ListDisks(page, disks, deadline.Remaining());
     if (!listed.ok())
       return {static_cast<kytestore_status_t>(listed.code), std::move(listed.message),
               static_cast<kytestore_status_t>(listed.cause)};

@@ -64,6 +64,11 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_validate_options(
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open(
     kytestore_blob_client_t*, kytestore_topology_scope_t, kytestore_peer_options_t, kytestore_shard_placement_t,
     uint8_t background, kytestore_peer_handler_t, void* context, kytestore_peer_t**);
+// Background routing with listener, async TCP and membership running on this SDK's IO workers.
+// Handlers and completions must not block a worker or close their own peer. No on-demand resolver.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open_on_runtime(
+    kytestore_blob_client_t*, kytestore_topology_scope_t, kytestore_peer_options_t, kytestore_shard_placement_t,
+    kytestore_peer_handler_t, void* context, kytestore_peer_t**);
 // Read a nonempty range of shard writers from one local background snapshot without an RPC.
 // sdk_ids[i] receives the writer of first_shard + i, or zero for a vacant shard. No failover is implied.
 // On-demand peers return UNSUPPORTED. Errors, including expired snapshots, leave all outputs unchanged.

@@ -48,8 +48,11 @@ struct PublishedPrefix {
 
 class Journal {
  public:
-  Journal(const Config& config, Backend& backend)
-      : config_(config), backend_(backend), cache_(config.cache_pages * uint64_t{kPageBytes}) {}
+  Journal(const Config& config, Backend& backend, components::Fanout helpers = {})
+      : config_(config),
+        backend_(backend),
+        cache_(config.cache_pages * uint64_t{kPageBytes}),
+        helpers_(std::move(helpers)) {}
   Status Recover(Parents& parents, PublishedPrefix expected, std::function<Status()> verify = {});
   PublishedPrefix Prefix() const { return {segment_->Id(), segment_->Size()}; }
   // The returned page is borrowed until the next journal operation. A miss without caching uses scratch.
@@ -145,7 +148,7 @@ class Journal {
   uint64_t delta_charge_ = 0;              // Retained allocations pinned against the cache for outstanding redo.
   PageCache cache_;                        // Immutable page images with a sparse restart index.
   ContentCache contents_;                  // Holds immutable file bytes only when metadata leaves room.
-  components::Fanout read_pool_;           // Lazy per-owner helpers. No borrowed storage survives a demand read.
+  components::Fanout helpers_;             // Shared NM budget. Each read joins before releasing pinned segments.
   Stats stats_;                            // Local counters updated only by the shard sequencer.
 };
 }  // namespace neofs

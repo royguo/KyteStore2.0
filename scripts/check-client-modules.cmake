@@ -30,12 +30,12 @@ set(expected_blob_exports
   append append_with_timeout apply_assignments batch_renew_leases change_lease change_lease_heads client_init client_init_from_file client_init_with_cache_options
   client_init_with_connection_pool client_init_with_io_options client_init_with_rdma_params client_init_with_resources
   client_init_with_transport client_release close close_async config_json create
-  delete estimate_usage ftruncate handle_release hard_link id_format id_parse inspect_lease inspect_lease_heads list list_in_namespace list_names lookup_id
+  delete estimate_usage event_create event_release event_sequence event_signal event_timed_wait_after event_wait event_wait_after ftruncate handle_release hard_link id_format id_parse inspect_lease inspect_lease_heads list list_in_namespace list_names lookup_id
   lookup_id_in_namespace metrics_text multipread multipread_with_timeout namespace_create namespace_list
   namespace_rename namespace_soft_delete namespace_usage open peer_bytes_free peer_cached_topology peer_cached_writer_members peer_cached_writers peer_call peer_call_async peer_call_into peer_close
-  peer_info peer_open peer_reply_set peer_reply_take peer_stop_heartbeat peer_validate_options pread pread_with_timeout
+  peer_info peer_open peer_open_on_runtime peer_reply_set peer_reply_take peer_stop_heartbeat peer_validate_options pread pread_with_timeout
   probe_and_set_params read_assignments rename rename_with_mode
-  resource_snapshot_free
+  resource_snapshot_free runtime_acquire runtime_plan runtime_post runtime_release runtime_stats runtime_worker
   stat sync_meta sync_meta_async topology_join topology_leave topology_list topology_renew topology_snapshot_free truncate
   unlink unlink_by_prefix)
 if(NOT blob_exports STREQUAL expected_blob_exports)
@@ -72,14 +72,14 @@ foreach(line IN LISTS lines)
   math(EXPR exports "${exports}+1")
 endforeach()
 foreach(entry IN ITEMS io_pool_create io_pool_create_elastic io_pool_create_blob io_pool_workers io_post_blob io_pool_destroy io_pool_stats io_pool_lane_stats io_post io_post_on io_post_shared
-                       io_current io_park io_wake io_call_native client_open_pooled client_open_pooled_on client_open_pooled_rdma
+                       io_current io_current_worker io_control io_wait_fd io_park io_wake io_call_native client_open_pooled client_open_pooled_on client_open_pooled_rdma
                        chunk_cache_create chunk_cache_create_on chunk_cache_destroy chunk_cache_probe chunk_cache_transfer chunk_cache_stats
                        chunk_cache_inflight)
   if(NOT symbols MATCHES "kytestore_${entry}@@KYTESTORE_CLIENT_8")
     message(FATAL_ERROR "Missing private SDK runtime entry: ${entry}")
   endif()
 endforeach()
-if(NOT exports EQUAL 66 OR NOT symbols MATCHES "kytestore_client_open_target_rdma@@KYTESTORE_CLIENT_8" OR
+if(NOT exports EQUAL 69 OR NOT symbols MATCHES "kytestore_client_open_target_rdma@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_create_tagged@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_read_unitv@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_multi_read@@KYTESTORE_CLIENT_8" OR

@@ -12,30 +12,7 @@ class BlobExecutor {
 
   template <class Action>
   kytestore_status_t Post(const std::shared_ptr<BlobRuntime>& runtime, Action run) {
-#ifdef KYTE_BLOB_DATA_CLIENT
-    constexpr size_t stack = kKyteBlobJobStackBytes;
-    struct Job {
-      std::shared_ptr<BlobRuntime> owner;    // Runtime retained until the job finishes.
-      Action run;                            // Function scheduled on the worker.
-      memory::InstanceBudget::Lease charge;  // Memory reserved for the job.
-    };
-    if (auto code = runtime->scheduler.Ensure()) return code;
-    auto charge = memory::InstanceBudget::Lease(runtime->memory);
-    if (!charge.TryGrow(stack + sizeof(Job) + 256)) return KYTESTORE_OUT_OF_MEMORY;
-    auto* job = new (std::nothrow) Job{runtime, std::move(run), std::move(charge)};
-    if (!job) return KYTESTORE_OUT_OF_MEMORY;
-    auto code = kytestore_io_post_blob(
-        runtime->scheduler.Pool(), group_, stack,
-        [](void* arg, bool started) {
-          std::unique_ptr<Job> job(static_cast<Job*>(arg));
-          job->run(started);
-        },
-        job);
-    if (code) delete job;
-    return code;
-#else
-    return KYTESTORE_UNSUPPORTED;
-#endif
+    return runtime->scheduler.Post(runtime, group_, std::move(run));
   }
 
   template <class F>

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "components/fanout.h"
 #include "protocol.h"
 #include "sdk/io/source.h"
 #include "sdk/rpc/read_rpc.h"
@@ -9,7 +8,7 @@ namespace neofs::sdk::internal {
 
 // Input names and bytes remain caller-owned. Budget for a result (including a copied
 // 255-byte name), its sort keys, index nodes, slice descriptor and error status.
-// Each participating thread reserves its frame separately.
+// Each participating lane reserves its frame separately.
 inline constexpr size_t kIngestItemBytes = 768;
 inline bool ValidIngestOptions(IngestOptions o) {
   return (!o.rpc_buffer_bytes ||
@@ -77,16 +76,20 @@ inline Status Scatter(Op op, const Plan::Part& part, Status status, Reply& reply
   return status;
 }
 
-// Share the same bounded workers across ingest, ordered mutations and reads.
+// Share the same bounded coroutines across ingest, ordered mutations and reads.
 // The transport supplies one decoded reply or one failure for each submitted slice.
 class Dispatcher {
  public:
-  explicit Dispatcher(size_t parallelism, const ReadTransport* transport = nullptr)
-      : parallelism_(parallelism), transport_(transport), window_(parallelism, transport, fanout_) {}
+  explicit Dispatcher(size_t parallelism, kytestore::BlobSdkRuntime runtime = {},
+                      const ReadTransport* transport = nullptr)
+      : parallelism_(parallelism),
+        transport_(transport),
+        fanout_(std::move(runtime)),
+        window_(parallelism, transport, fanout_) {}
 
   Status Read(std::span<const Plan::Part> parts, auto build, auto call, auto apply) {
     // Keep isolated synchronous calls on the caller. A wider plan can overlap
-    // TCP waits without borrowing helper threads from mutations.
+    // TCP waits without borrowing helpers from mutations.
     if (transport_ && parts.size() > 1 && parallelism_ > 1) return window_.Run(parts, build, apply);
     return Run(parts, [&](const auto& part) {
       auto request = build(part);
@@ -98,18 +101,20 @@ class Dispatcher {
 
   // All active lanes own disjoint output slots. Report the first failed slice in
   // plan order after draining other owners, even when one of them is unreachable.
-  Status Run(std::span<const Plan::Part> groups, auto issue, const std::function<bool()>& reserve_helper = {}) {
+  Status Run(std::span<const Plan::Part> groups, auto issue, const std::function<bool()>& reserve_helper = {},
+             components::FanoutGroup* input = nullptr) {
     return Parallel(
-        groups.size(), [&](size_t n) { return issue(groups[n]); }, reserve_helper);
+        groups.size(), [&](size_t n) { return issue(groups[n]); }, reserve_helper, input);
   }
 
   // Blob reads share the same finite pool as metadata work. A nested call
-  // can make progress on its own thread even when every helper is occupied.
-  Status Parallel(size_t count, auto issue, const std::function<bool()>& reserve_helper = {}) {
+  // can make progress on its own lane even when every helper is occupied.
+  Status Parallel(size_t count, auto issue, const std::function<bool()>& reserve_helper = {},
+                  components::FanoutGroup* input = nullptr) {
     if (count == 1) return issue(0);
     std::vector<Status> errors(count);
     fanout_.Run(
-        count, parallelism_, [&](size_t n) { errors[n] = issue(n); }, reserve_helper);
+        count, parallelism_, [&](size_t n) { errors[n] = issue(n); }, reserve_helper, input);
     for (const auto& error : errors)
       if (!error.ok()) return error;
     return {};
@@ -147,6 +152,7 @@ class Dispatcher {
       if (!reserve_lane(peak)) return Error(KYTESTORE_BUSY);
     }
     std::vector<BatchResult> ordered(files.size());
+    components::FanoutGroup input;
     s = Run(
         groups,
         [&](const Plan::Part& part) {
@@ -154,7 +160,7 @@ class Dispatcher {
           if (!small(i)) {
             auto frame = stride;
             if (frame > kLegacyUploadBytes && large_upload && !large_upload(part.key)) frame = kLegacyUploadBytes;
-            return Transfer(parent, part.key, files[i], ordered[i], send, frame);
+            return Transfer(parent, part.key, files[i], ordered[i], send, frame, input);
           }
           size_t bytes = 0;
           for (auto index : part.indices) bytes += 8 + files[index].name.size() + Size(files[index]);
@@ -163,20 +169,22 @@ class Dispatcher {
           std::string scratch;
           std::vector<size_t> valid;
           valid.reserve(part.indices.size());
-          for (auto index : part.indices) {
-            const auto& file = files[index];
-            const auto start = frame.bytes.size();
-            frame.String(file.name);
-            frame.U32(Size(file));
-            auto status = AppendRange(file, 0, Size(file), frame.bytes, scratch);
-            if (!status.ok()) {
-              // No bytes of a failed item may reach the owner, even after multiple pulls.
-              frame.bytes.resize(start);
-              ordered[index].status = std::move(status);
-              continue;
+          input.OnCaller([&] {
+            for (auto index : part.indices) {
+              const auto& file = files[index];
+              const auto start = frame.bytes.size();
+              frame.String(file.name);
+              frame.U32(Size(file));
+              auto status = AppendRange(file, 0, Size(file), frame.bytes, scratch);
+              if (!status.ok()) {
+                // No bytes of a failed item may reach the owner, even after multiple pulls.
+                frame.bytes.resize(start);
+                ordered[index].status = std::move(status);
+                continue;
+              }
+              valid.push_back(index);
             }
-            valid.push_back(index);
-          }
+          });
           if (valid.empty()) return Status{};
           EndCreate(frame, count, valid.size());
           Reply reply;
@@ -184,7 +192,7 @@ class Dispatcher {
           return Scatter(Op::Create, {part.key, valid}, std::move(status), reply, ordered,
                          [&](size_t j) -> const Input& { return files[valid[j]]; });
         },
-        [&] { return !reserve_lane || reserve_lane(peak); });
+        [&] { return !reserve_lane || reserve_lane(peak); }, &input);
     out = std::move(ordered);
     return s;
   }

@@ -58,7 +58,7 @@ static Status Store(const Sdk& sdk, BlobId id, const FilesystemInfo& info) {
   // append, an ambiguous open or the fenced publication.
   auto s = sdk.OpenBlob(id, kytestore::BlobOpenMode::Append, writer);
   for (unsigned delay = 50; s.code == KYTESTORE_UNAVAILABLE && !s.cause_code && delay <= 1600; delay *= 2) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    kytestore::BlobSdkEvent{}.WaitFor(std::chrono::milliseconds(delay));
     s = sdk.OpenBlob(id, kytestore::BlobOpenMode::Append, writer);
   }
   if (!s.ok()) return s;
@@ -149,7 +149,7 @@ Status Initialize(const Sdk& sdk, const Config& c, FilesystemInfo& out) {
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2 * kLeaseMs);
   uint64_t owner = 0;
   if (getentropy(&owner, sizeof(owner)) || !owner) return {KYTESTORE_IO_ERROR, "cannot allocate mkfs identity"};
-  auto wait = [](unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+  auto wait = [](unsigned ms) { kytestore::BlobSdkEvent{}.WaitFor(std::chrono::milliseconds(ms)); };
   for (unsigned delay = 5; std::chrono::steady_clock::now() < until; delay = std::min(delay * 2, 100u)) {
     kytestore_lease_state_t state{};
     auto s = sdk.InspectLease(ns, kLease, state);

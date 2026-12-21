@@ -2,17 +2,17 @@
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
 #include <deque>
 
 #include "index/directory.h"
+#include "kytestore/cpp/runtime.h"
 
 namespace neofs {
 struct Job {
   Request request;                                  // Peer worker owns the descriptor until group completion.
   Reply reply;                                      // Private response withheld until publication succeeds.
   kytestore_status_t code = KYTESTORE_UNAVAILABLE;  // Application result independent of delivery status.
-  std::condition_variable wake;                     // Only the leader and completed followers are signaled.
+  kytestore::BlobSdkCondition wake;                 // Only the leader and completed followers are signaled.
   bool revoked = false;  // Parent confirmation invalidated before the FIFO executed this job.
   bool done = false;     // Protected by the shard queue mutex.
 };

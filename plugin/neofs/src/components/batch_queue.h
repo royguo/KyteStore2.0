@@ -16,7 +16,31 @@ namespace neofs::components {
 // key and never delay a runnable job while waiting for a larger group.
 enum class KeyOrder { Parallel, Serial };
 
-template <typename T>
+// The queue controls admission and grouping. The worker policy controls where
+// its consumers run and how they park while empty.
+class BatchThreads {
+ public:
+  using Condition = std::condition_variable;
+  void Reserve(unsigned limit) { threads_.reserve(limit); }
+  size_t Size() const { return threads_.size(); }
+  bool Start(auto run, auto) {
+    try {
+      threads_.emplace_back(run);
+      return true;
+    } catch (const std::system_error&) {
+      return false;
+    }
+  }
+  void Wake(Condition& condition) { condition.notify_one(); }
+  void Join() {
+    for (auto& t : threads_) t.join();
+  }
+
+ private:
+  std::vector<std::thread> threads_;  // Owned consumers for queues that use blocking work.
+};
+
+template <typename T, class Workers = BatchThreads, bool RequireConsumer = false>
 class BatchQueue {
  public:
   using Group = std::list<T>;
@@ -24,15 +48,16 @@ class BatchQueue {
   using Select = std::function<size_t(Iterator, Iterator)>;
   using Run = std::function<void(Group&)>;
   BatchQueue(unsigned workers, size_t depth, uint64_t bytes, Select select, Run run, unsigned in_flight = 0,
-             KeyOrder order = KeyOrder::Parallel)
+             KeyOrder order = KeyOrder::Parallel, Workers executor = {})
       : limit_(workers),
         in_flight_(std::max(workers, in_flight)),
         order_(order),
         slots_(depth),
         bytes_(bytes),
         select_(std::move(select)),
-        run_(std::move(run)) {
-    workers_.reserve(workers);
+        run_(std::move(run)),
+        workers_(std::move(executor)) {
+    workers_.Reserve(workers);
     active_.reserve(in_flight_);
   }
   ~BatchQueue() {
@@ -41,7 +66,7 @@ class BatchQueue {
       stopping_ = true;
     }
     wake_.notify_all();
-    for (auto& worker : workers_) worker.join();
+    workers_.Join();
   }
   // Refusal leaves the job and its completion with the producer.
   bool Push(T&& item) {
@@ -52,11 +77,17 @@ class BatchQueue {
     // A caller behind its own active shard cannot use the final lane.
     // Completion already signals the pending jobs when that lane opens.
     const bool wake = item.key ? Runnable(item) : pending_.empty();
-    if (wake && workers_.size() < limit_ && active_.size() + pending_.size() >= workers_.size()) {
-      try {
-        workers_.emplace_back(&BatchQueue::Work, this);
-      } catch (const std::system_error&) {
-        if (workers_.empty()) return false;
+    if (wake && workers_.Size() < limit_ && active_.size() + pending_.size() >= workers_.Size()) {
+      auto failed = [this](auto finish) { this->FailedStart(finish); };
+      if (!workers_.Start([this] { Work(); }, failed) && !workers_.Size()) return false;
+    }
+    // A publisher already owns a Blob callback. Wait for the first live
+    // consumer before transferring it. On failure the caller retains the job
+    // and can publish inline. The wait releases the admission mutex.
+    if constexpr (RequireConsumer) {
+      if (!started_) {
+        wake_.wait(lock, [this] { return started_ || stopping_; });
+        if (stopping_ || !slots_ || item.weight > bytes_) return false;
       }
     }
     const bool notify = wake && active_.size() < in_flight_;
@@ -64,7 +95,7 @@ class BatchQueue {
     --slots_;
     bytes_ -= pending_.back().weight;
     lock.unlock();
-    if (notify) wake_.notify_one();
+    if (notify) workers_.Wake(wake_);
     return true;
   }
 
@@ -80,7 +111,7 @@ class BatchQueue {
       submit([this, it] {
         std::lock_guard guard(mutex_);
         ready_.splice(ready_.end(), suspended_, it);
-        wake_.notify_one();
+        workers_.Wake(wake_);
       });
     } catch (...) {
       lock.lock();
@@ -102,6 +133,27 @@ class BatchQueue {
   }
 
  private:
+  // An accepted coroutine can fail to allocate its stack. Other live lanes
+  // can still drain. If none started, no job could have been suspended yet.
+  void FailedStart(auto finish) {
+    Group refused;
+    {
+      std::lock_guard lock(mutex_);
+      if (++failed_ != workers_.Size()) return;
+      stopping_ = true;
+      if constexpr (RequireConsumer) {
+        wake_.notify_all();
+      } else {
+        refused.swap(pending_);
+      }
+    }
+    if constexpr (!RequireConsumer) {
+      for (auto& job : refused) {
+        finish(job);
+        job.Publish();
+      }
+    }
+  }
   bool Runnable(const T& item) const {
     if (active_.size() >= in_flight_) return false;
     // Writers must also *finish* one group before another worker begins
@@ -116,6 +168,13 @@ class BatchQueue {
     return std::find_if(pending_.begin(), pending_.end(), [&](const T& item) { return Runnable(item); });
   }
   void Work() {
+    if constexpr (RequireConsumer) {
+      std::lock_guard lock(mutex_);
+      if (!started_) {
+        started_ = true;
+        wake_.notify_all();
+      }
+    }
     for (;;) {
       Group group;
       uint64_t weight = 0;
@@ -169,11 +228,13 @@ class BatchQueue {
   Select select_;                                // Compatible prefix length within the chosen key. No I/O.
   Run run_;                                      // Nonthrowing consumer. Stages results or suspends the entire group.
   std::mutex mutex_;                             // Serializes admission, dequeue and shutdown.
-  std::condition_variable wake_;                 // Work available, a key became runnable or shutdown began.
-  std::vector<std::thread> workers_;             // Joined before releasing the consumer or its dependencies.
+  typename Workers::Condition wake_;             // Work available, a key became runnable or shutdown began.
+  Workers workers_;                              // Joined before releasing the consumer or its dependencies.
   std::list<Group> suspended_, ready_;           // Stable nodes moved to ready_ by their one-shot continuation.
   Group pending_;                                // Undispatched work in submission order.
   std::vector<std::optional<uint32_t>> active_;  // One key per active group. Null disables isolation.
+  unsigned failed_ = 0;                          // Accepted workers that could not start. Protected by mutex_.
+  bool started_ = false;                         // The first consumer reached its queue loop.
   bool stopping_ = false;                        // Reject new jobs and finish all accepted jobs.
 };
 }  // namespace neofs::components

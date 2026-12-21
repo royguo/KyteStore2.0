@@ -26,7 +26,7 @@ flags+=(-isystem third_party/folly -DFOLLY_NO_CONFIG=1 -DFOLLY_HAVE_WEAK_SYMBOLS
 if [[ $sanitizers == *address* ]]; then flags+=(-DFOLLY_LIBRARY_SANITIZE_ADDRESS=1); fi
 objects=()
 sources=("${folly_sources[@]/#/third_party/folly/}" tests/raw_index.cc src/sdk/io/local_file.cc
-         src/format/superblock.cc src/protocol.cc src/components/fanout.cc src/index/*.cc src/index/directory_transaction/*.cc src/gc/*.cc
+         src/format/superblock.cc src/protocol.cc src/index/*.cc src/index/directory_transaction/*.cc src/gc/*.cc
          src/storage/{cleaner,content,data,data_blob_manager,gather,journal,stripe}.cc)
 for source in "${sources[@]}"; do
     object="$build/${source//\//_}.o"
@@ -37,36 +37,39 @@ for source in "${sources[@]}"; do
 done
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1}
 export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
-"$compiler" "${flags[@]}" tests/components.cc "$build/src_components_fanout.cc.o" -o "$build/components"
+"$compiler" "${flags[@]}" tests/components.cc -o "$build/components"
 "$build/components"
-"$compiler" "${flags[@]}" tests/sdk/rename.cc "$build/src_components_fanout.cc.o" "$build/src_protocol.cc.o" -o "$build/rename"
+# Both the SDK and NM dispatcher borrow Photon coroutines from the Blob runtime.
+sdk_lib="$sdk/lib"
+if [[ -f "$sdk/libs/libkytestore_sdk.so" ]]; then sdk_lib="$sdk/libs"; fi
+"$compiler" "${flags[@]}" -c src/components/fanout.cc -o "$build/sdk_fanout.o"
+sdk_dispatch=("$build/sdk_fanout.o" -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkytestore_sdk)
+"$compiler" "${flags[@]}" tests/sdk/rename.cc "$build/src_protocol.cc.o" "${sdk_dispatch[@]}" -o "$build/rename"
 "$build/rename"
-"$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/transaction.cc "${objects[@]}" -o "$build/service"
+"$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/transaction.cc "${objects[@]}" \
+    "${sdk_dispatch[@]}" -o "$build/service"
 timeout 60 "$build/service"
 "$compiler" "${flags[@]}" tests/directory_transaction.cc src/server/service.cc src/server/transaction.cc \
-    "${objects[@]}" -o "$build/directory-transaction"
+    "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/directory-transaction"
 timeout 60 "$build/directory-transaction"
 "$compiler" "${flags[@]}" tests/sdk/filesystem_contract.cc src/sdk/lease/token_renewal.cc \
-    "${objects[@]}" -o "$build/hdfs_contract"
+    "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/hdfs_contract"
 timeout 30 "$build/hdfs_contract"
 if [[ $sanitizers == thread ]]; then
     exit 0
 fi
-# The range planner owns PeerResponse buffers even with an in-process dispatcher.
-# Link the SDK's C release function for this test, leaving the server tests independent.
-sdk_lib="$sdk/lib"
-if [[ -f "$sdk/libs/libkytestore_sdk.so" ]]; then sdk_lib="$sdk/libs"; fi
 "$compiler" "${flags[@]}" tests/ranges.cc src/sdk/rpc/read_rpc.cc "${objects[@]}" \
-    -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkytestore_sdk -o "$build/ranges"
+    "${sdk_dispatch[@]}" -o "$build/ranges"
 # Keep the cache, reader and metadata implementation under the same container instrumentation.
 "$compiler" "${flags[@]}" tests/sdk/tokens.cc src/sdk/io/extent_cache.cc src/sdk/lease/token_renewal.cc \
-    "${objects[@]}" -o "$build/tokens"
+    "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/tokens"
 "$compiler" "${flags[@]}" tests/sdk/data_reader.cc src/sdk/io/data_reader.cc src/sdk/rpc/read_rpc.cc \
-    "${objects[@]}" -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkytestore_sdk -o "$build/data-reader"
+    "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/data-reader"
 "$build/tokens"
 "$build/data-reader"
-for test in unit filesystem hardlink space layout storage model ingest stream_model extent_index extent_model; do
-    "$compiler" "${flags[@]}" "tests/$test.cc" "${objects[@]}" -o "$build/$test"
+"$compiler" "${flags[@]}" tests/ingest.cc "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/ingest"
+for test in unit filesystem hardlink space layout storage model stream_model extent_index extent_model; do
+    "$compiler" "${flags[@]}" "tests/$test.cc" "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/$test"
 done
 "$build/unit"
 "$build/filesystem"

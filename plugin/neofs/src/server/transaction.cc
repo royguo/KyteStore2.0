@@ -44,7 +44,9 @@ Status Service::Broadcast(const NamespaceEdit& m, Phase phase, uint32_t admissio
   std::vector<uint16_t> ids(owners.begin(), owners.end());
   std::vector<Status> replies(ids.size());
   size_t width = m.VictimDirectory() ? std::min<uint32_t>(4, config_.read_parallelism) : 1;
-  participants_.Run(ids.size(), width, [&](size_t i) { replies[i] = call(ids[i]); });
+  // Every participant, including a colocated one, can now suspend on
+  // its FIFO without blocking the IO worker that advances the leader.
+  helpers_.Run(ids.size(), width, [&](size_t i) { replies[i] = call(ids[i]); });
   for (const auto& s : replies)
     if (!s.ok()) return s;
   return {};

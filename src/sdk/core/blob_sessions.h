@@ -2,9 +2,9 @@
 #include <atomic>
 #include <map>
 
-#include "blob_condition.h"
 #include "blob_directory.h"
-#include "blob_scheduler.h"
+#include "sdk/runtime/blob_condition.h"
+#include "sdk/runtime/blob_scheduler.h"
 
 namespace kytestore::blob {
 class BlobHandleState;

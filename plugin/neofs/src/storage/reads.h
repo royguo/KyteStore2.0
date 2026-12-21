@@ -15,7 +15,7 @@ struct SegmentRead {
   size_t items = 0;                  // Number of caller positions covered, including duplicates.
 };
 
-inline Status ReadSegments(components::Fanout& pool, size_t parallelism, std::span<SegmentRead> reads) {
+inline Status ReadSegments(const components::Fanout& helpers, size_t parallelism, std::span<SegmentRead> reads) {
   // Verify adjacent distinct sources before starting any task. Both planners sort by segment.
   for (size_t i = 1; i < reads.size(); ++i)
     if (reads[i - 1].segment.Id() >= reads[i].segment.Id()) return {KYTESTORE_INTERNAL, "unordered segment reads"};
@@ -28,7 +28,7 @@ inline Status ReadSegments(components::Fanout& pool, size_t parallelism, std::sp
   if (reads.size() == 1)
     run(0);
   else
-    pool.Run(reads.size(), parallelism, run);
+    helpers.Run(reads.size(), parallelism, run);
   // Never mask damage on a sibling segment with a retryable error on an earlier one.
   for (const auto& read : reads)
     if (read.status.code == KYTESTORE_CORRUPTION || read.status.code == KYTESTORE_CRC_FAILED ||

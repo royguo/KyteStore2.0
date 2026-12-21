@@ -17,7 +17,6 @@
 #include "components/block_map.h"
 #include "components/common_prefix.h"
 #include "components/deadline_queue.h"
-#include "components/fanout.h"
 #include "components/file_position.h"
 #include "components/flat_map.h"
 #include "components/interval_index.h"
@@ -140,55 +139,6 @@ static void WritePlans() {
   VERIFY(!invalid.Add(UINT64_MAX - 3, a, offset) && !invalid.Add(INT64_MAX - 3, a, offset));
   VERIFY(invalid.End() == 3 && invalid.Slices().empty());
   VERIFY(!WritePlan(0, 0).Add(0, a, offset));
-}
-
-static void CallerProgress() {
-  Fanout pool;
-  std::barrier active(3);
-  std::promise<void> release;
-  auto wait = release.get_future().share();
-  std::thread first([&] {
-    pool.Run(2, 2, [&](size_t) {
-      active.arrive_and_wait();
-      wait.wait();
-    });
-  });
-  active.arrive_and_wait();
-  auto caller = std::this_thread::get_id();
-  unsigned local = 0;
-  unsigned reservations = 0;
-  pool.Run(
-      7, 2,
-      [&](size_t i) {
-        VERIFY(std::this_thread::get_id() == caller && i == local);
-        ++local;
-      },
-      [&] {
-        ++reservations;
-        return true;
-      });
-  VERIFY(local == 7 && !reservations);
-  release.set_value();
-  first.join();
-  std::array<std::atomic<unsigned>, 64> counts{};
-  std::vector<std::thread> callers;
-  for (unsigned i = 0; i < 12; i++)
-    callers.emplace_back([&] {
-      for (unsigned j = 0; j < 40; ++j) pool.Run(counts.size(), 4, [&](size_t n) { ++counts.at(n); });
-    });
-  for (auto& c : callers) c.join();
-  for (auto& count : counts) VERIFY(count == 480);
-  bool caught = false;
-  try {
-    pool.Run(6, 3, [](size_t i) {
-      if (i == 2) throw std::runtime_error("interrupted");
-    });
-  } catch (const std::runtime_error&) {
-    caught = true;
-  }
-  VERIFY(caught);
-  pool.Run(1, 1, [&](size_t) { ++local; });
-  VERIFY(local == 8);
 }
 
 static void Limits() {
@@ -692,7 +642,6 @@ int main() {
   ShardRanges();
   FilePositions();
   WritePlans();
-  CallerProgress();
   Limits();
   Batches();
   BatchPositions();

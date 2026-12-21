@@ -1,7 +1,7 @@
 // Link-time C ABI stubs drive the real BlobBackend without opening a cluster.
+#include <chrono>
 #include <cstring>
 #include <deque>
-#include <future>
 #include <thread>
 
 #include "check.h"
@@ -171,6 +171,7 @@ extern "C" Result __wrap_kytestore_blob_sync_meta(kytestore_blob_handle_t*, uint
 
 static void DataPublication() {
   kytestore::Sdk sdk;
+  CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
   ShardLeases leases(sdk, 1, 15000);
   for (bool has_suffix : {false, true}) {
     calls = {};
@@ -206,6 +207,7 @@ static void DataPublication() {
 
 static void FailedDataPublication() {
   kytestore::Sdk sdk;
+  CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
   ShardLeases leases(sdk, 1, 15000);
   enum class Fault { Admission, Unconfirmed, Offset, Rejected, Lost, End };
   for (bool terminal : {false, true}) {
@@ -247,7 +249,7 @@ static void FailedDataPublication() {
 
 // Hold a real batch in flight while retiring one grant. Neither a success
 // for the old incarnation nor a mismatch in another row may revive it.
-static std::promise<void> sent, deliver;
+static kytestore::BlobSdkEvent sent, deliver;
 static std::atomic<unsigned> batches{0};
 extern "C" Result __wrap_kytestore_blob_batch_renew_leases(kytestore_blob_client_t*, uint16_t ns,
                                                            const kytestore_lease_renewal_t* rows, size_t count,
@@ -257,8 +259,8 @@ extern "C" Result __wrap_kytestore_blob_batch_renew_leases(kytestore_blob_client
   const auto call = ++batches;
   if (call == 1) {
     CHECK(count == 256);
-    sent.set_value();
-    deliver.get_future().wait();
+    sent.Signal();
+    CHECK(deliver.WaitFor(std::chrono::seconds(5)).ok());
   }
   for (size_t i = 0; i < count; ++i) {
     results[i] = {};
@@ -272,14 +274,20 @@ extern "C" Result __wrap_kytestore_blob_batch_renew_leases(kytestore_blob_client
 }
 static void MultiShardRenewal() {
   kytestore::Sdk sdk;
+  CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
+  {
+    kytestore::Sdk closed;
+    ShardLeases unavailable(closed, 1, 3000);
+    CHECK(!unavailable.Watch(1, "1", {7, 11, 0, {}}, ShardLeases::Now() + 3000));
+  }
   ShardLeases leases(sdk, 1, 3000);
   const auto limit = ShardLeases::Now() + 3000;
   std::vector<ShardLeases::Token> active;
   for (unsigned i = 0; i < 257; ++i) active.push_back(leases.Watch(i, std::to_string(i), {7, i + 11, 0, {}}, limit));
-  CHECK(sent.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+  CHECK(sent.WaitFor(std::chrono::seconds(3)).ok());
   active.front()->expires = 0;
   auto replacement = leases.Watch(0, "0", {8, 999, 0, {}}, limit);
-  deliver.set_value();
+  deliver.Signal();
   while (active.back()->expires.load() == limit && ShardLeases::Now() < limit) std::this_thread::yield();
   CHECK(batches >= 2 && active.back()->expires > limit);
   for (unsigned i = 0; i < 4; ++i) CHECK(!active[i]->Live());
@@ -287,6 +295,7 @@ static void MultiShardRenewal() {
 }
 static void LeaseAcquisition() {
   kytestore::Sdk sdk;
+  CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
   ShardLeases leases(sdk, 1, 15000);
   for (auto reject : {Result{KYTESTORE_BUSY, 0}, Result{KYTESTORE_CONFLICT, 0}, kAmbiguous}) {
     calls = {};
@@ -310,6 +319,7 @@ static void LeaseAcquisition() {
 
 static void PublishedHead() {
   kytestore::Sdk sdk;
+  CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
   ShardLeases leases(sdk, 1, 15000);
   calls = {};
   calls.acquire = {{}};
@@ -339,6 +349,7 @@ static void PublishedHead() {
 // failures must keep the head authoritative and the stale name retryable.
 static void SweepRetry() {
   kytestore::Sdk sdk;
+  CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
   ShardLeases leases(sdk, 1, 15000);
   calls = {};
   calls.acquire = {{}};
@@ -358,6 +369,7 @@ static void SweepRetry() {
 
 static void FailedWriter() {
   kytestore::Sdk sdk;
+  CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
   ShardLeases leases(sdk, 1, 15000);
   for (auto error :
        {kAmbiguous, Result{KYTESTORE_CLOSED, 0}, Result{KYTESTORE_CONFLICT, 0}, Result{KYTESTORE_UNAVAILABLE, 0}}) {
@@ -383,6 +395,7 @@ static void FailedWriter() {
 
 static void BadReceipts() {
   kytestore::Sdk sdk;
+  CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
   ShardLeases leases(sdk, 1, 15000);
   for (unsigned fault = 0; fault < 4; ++fault) {
     calls = {};

@@ -52,7 +52,7 @@ output/neofs/
 
 For the optional [SDSL model](tests/sdsl_model.cc), run `./build.sh --plugin neofs --with-sdsl-test`. This initializes the pinned SDSL headers and checks predecessor searches on immutable numeric page boundaries against NeoFS key order. The model stays in the test build. The NM and SDK have no SDSL runtime dependency.
 
-The owner requires a KyteStore SDK with `SyncBlobMetaAsync` and `CloseAsync` (ABI 19). Keep the matching KyteStore SDK runtime alongside the plugin. For a custom SDK location use `--sdk PREFIX` during the build and provide its shared libraries on the loader search path at runtime.
+Build the KyteStore SDK from the same checkout before building NeoFS. The SDK must provide `BlobSdkRuntime`, `SyncBlobMetaAsync` and `CloseAsync`. Keep the matching KyteStore SDK and Chunk Client shared libraries alongside the plugin. For a custom SDK location use `--sdk PREFIX` during the build and provide its shared libraries on the loader search path at runtime.
 
 With CO listening on the example loopback address and a fresh test namespace 1, format the filesystem once and start a single owner in one terminal
 
@@ -104,14 +104,14 @@ The SDK reads the superblock once during `Open`. Leave `Options::shard_count` at
 | `--trace-every` | 0 | Set a positive sampling interval for NM requests and space queries. Enables batch report logs. |
 | `--segment-bytes` | 4294967296 | Per-segment Blob capacity in bytes, 32 KiB through the SDK maximum. Read from the superblock on takeover. |
 | `--segments` | 8 | Maximum number of active and retained Meta Blobs per shard, 1–64. Also bounds cached Data Blob readers between requests. Budget additional space for checkpoint outputs and temporary garbage. |
-| `--peer-workers` | automatic | Inbound workers, 1–16 with at least 32 MiB per worker. |
+| `--peer-workers` | automatic | Concurrent Peer handlers on Blob IO workers, 1–16 with at least 32 MiB per handler. |
 | `--connections-per-peer` | automatic | Outbound sockets to a single peer, up to the outbound pool limit. |
 | `--peer-max-outbound` | automatic | Outbound sockets across peers per transport pool, up to 4,096. |
 | `--peer-max-inbound` | automatic | Inbound sockets including idle connections. Must cover the worker count, maximum 4,096. |
 | `--blob-io-threads` | automatic | Blob SDK network threads, subject to the memory budget and the SDK limit of 64. |
 | `--blob-max-inflight-rpcs` | automatic | Outstanding physical ChunkServer requests, up to 65,536. |
 | `--blob-connections-per-disk` | automatic | Streams to one disk, up to the in-flight request limit. |
-| `--read-parallelism` | automatic | Parallel segment reads, 1–16 within the CPU budget. |
+| `--read-parallelism` | automatic | Segment read lanes including the caller, 1–16 within the CPU budget. All NM shards share the extra lanes. |
 | `--read-window` | automatic | Maximum pages or coalesced content ranges in one gather, 1–64. |
 | `--read-group-items` | automatic | Whole files across already queued name reads on one owner, 1–512. Set at server startup. A larger valid RPC runs alone. |
 | `--rpc-merge-filesize-upper-limit` | 262144 | Inclusive threshold for packing files into a shared create RPC. Set at `mkfs`, 4096–1048576. A supplied startup value must agree with the superblock. |
@@ -154,9 +154,9 @@ The [resource policy](src/resources.cc) uses the smaller of each requested budge
 
 | [Owner defaults](src/server/sizing.h) | 1 core, 512 MiB | 4 cores, 1 GiB |
 | --- | ---: | ---: |
-| Peer workers / parallel reads | 4 / 1 | 16 / 4 |
-| Sockets per peer / outbound / inbound | 5 / 32 / 64 | 17 / 128 / 256 |
-| Blob IO threads / in-flight requests / streams per disk | 1 / 32 / 4 | 4 / 128 / 16 |
+| Concurrent Peer handlers / parallel reads | 8 / 1 | 16 / 4 |
+| Sockets per peer / outbound / inbound | 9 / 32 / 128 | 17 / 128 / 256 |
+| Blob IO threads / in-flight requests / streams per disk | 1 / 32 / 4 | 2 / 128 / 16 |
 | Retained cache budget | 64 MiB | 128 MiB |
 | Read window / group items | 32 / 128 | 64 / 256 |
 | Commit bytes / items | 2 MiB / 256 | 4 MiB / 512 |
@@ -166,16 +166,40 @@ The [resource policy](src/resources.cc) uses the smaller of each requested budge
 | Batch lanes / foreground calls | 1 / 16 | 4 / 32 |
 | Sockets per peer / outbound / inbound | 17 / 32 / 16 | 36 / 128 / 16 |
 | Blob IO threads / in-flight requests / streams per disk | 1 / 32 / 4 | 2 / 64 / 8 |
-| Async workers / submissions per queue (read or write) | 1 / 64 | 2 / 256 |
+| Async coroutines / submissions per queue (read or write) | 1 / 64 | 2 / 256 |
 | Reads / lookups per RPC | 64 / 128 | 128 / 256 |
 | Ingest payload / files per RPC | 2 MiB / 128 | 4 MiB / 256 |
 | SDK Extent cache limit | 8 MiB | 16 MiB |
 
-Each instance normally gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth for retained pages. It allows up to four parallel reads and up to 16 inbound workers, sized at four per CPU and one per 64 MiB. Blob uses up to four IO threads by default. A larger SDK extent cache reduces the budget available for IO.
+Each instance normally gives one quarter of its budget to Blob managed allocations. The owner reserves one eighth for retained pages. It allows up to four parallel reads and up to 16 inbound handlers, sized at eight per CPU and one per 64 MiB. The NM uses up to four Blob IO threads by default. A larger SDK extent cache reduces the budget available for IO.
+
+Each NM obtains one [Blob SDK runtime](../../docs/design/plugin-runtime.md#sharing-a-blob-sdk-runtime) at startup. Segment reads and directory transactions share its [dispatcher](src/components/fanout.cc) across all shards, including takeover and recovery. With `--read-parallelism=4`, an operation runs on its caller and can borrow up to three additional coroutines across the NM. When those slots are in use, other callers keep working inline. Remote participants use the Peer transport. Inbound Peer handlers, the TCP reactor and Coordinator membership renewal run as coroutines on the same Blob IO workers. A local participant waiting for its shard FIFO or a publication suspends its coroutine. MS lease renewal and space reporting keep independent process-wide threads.
+
+The NM sets affinity before creating threads. All threads inherit the same CPU set. By default the NM uses one IO loop per two CPUs, with a minimum of two when possible and a maximum of four. The CPU and memory budgets still cap this choice. Use `--blob-io-threads` to override the default. The [lease heartbeat](src/storage/shard_leases.cc), [space reporting](src/server/space.cc), incoming Peer RPCs, MS requests and shard operations share these loops. A stalled reply can suspend independently of other work.
+
+The NM metrics endpoint reports the configured concurrency in `kytestore_neofs_nm_peer_workers`, admitted handlers in `kytestore_neofs_nm_peer_active`, and requests served on the shared runtime in `kytestore_neofs_nm_peer_runtime_requests_total`. It exports `kytestore_neofs_nm_blob_io_threads`, `kytestore_neofs_nm_blob_control_threads`, `kytestore_neofs_nm_blob_plugin_tasks`, `kytestore_neofs_nm_blob_plugin_completions_total` and `kytestore_neofs_nm_blob_plugin_rejections_total` once per process. Compare them with `kytestore_neofs_assigned_shards` during a takeover.
+
+The NeoFS client passes its CPU and memory budgets to the [shared Blob SDK runtime](../../docs/design/plugin-runtime.md#sharing-a-blob-sdk-runtime). A synchronous user call may wait on its own thread. Internally [Peer calls](src/components/peer_call.h) use the asynchronous reactor. Blob operations on a worker yield to other tasks while waiting for network IO.
+
+With 24 CPUs, 8 GiB and automatic client settings, the embedded SDK gets 2 GiB, 24 Photon workers. It can open up to 24 lanes on one disk across up to eight dispatchers. Sockets open on demand. The following tasks share those 24 workers.
+
+| Client work | Default scheduling for this example |
+| --- | --- |
+| [Queued reads and writes](src/sdk/runtime/queue_workers.h) | Up to two read and two write coroutines start on demand. Writes within one inode shard finish in order. |
+| [Metadata publication](src/sdk/io/data_writer.cc) | Up to eight coroutines publish independent shards. Each waits for the Blob acknowledgement before sending the confirmed offsets to NM. |
+| [Writer timer](src/components/runtime_loop.h) and [Token renewal](src/sdk/lease/token_renewal.cc) | One lazy timer handles publication deadlines, prefetch and idle close. One renewal loop wakes for the next due token or reader refresh. |
+| [Batch dispatch](src/components/fanout.cc) | An eight-lane plan includes the caller and borrows up to seven helpers. Helpers return their slots when finished. |
+| [Peer transport](../../src/sdk/peer/worker.cc) | One listener by default, one TCP reactor and one CO heartbeat run as SDK coroutines. The background snapshot serves route lookups. |
+
+An idle queue lane retains a stack and a plugin task slot until shutdown. [Resource sizing](src/resources.cc) fits queue and publication limits together, leaving room for both background loops and a transient helper. With 64 MiB this allows one read lane, one write lane and two publishers. Under transient quota pressure, a batch caller can do the remaining work itself. If a publisher cannot start, the writer waits for earlier publications and finishes the same acknowledged batch inline. A rejected asynchronous write returns `BUSY` before queuing.
+
+Peer service loops charge stack memory to the embedded Blob SDK independently of plugin task slots. Application threads and additional SDK instances have separate budgets.
+
+Inspect `Client::GetConfigJson` for `blob-worker-limit`, `blob-control-threads`, `blob-workers-per-disk`, `blob-max-memory-bytes`, `blob-plugin-task-limit` and `publication-workers`. The `kytestore_neofs_sdk_blob_` metrics from `Client::GetMetricsText` include active IO and control workers, the peak dispatcher count per disk, inflight RPCs, memory reservations and plugin task counts. Both queries use local state.
 
 #### Connection limits
 
-Start with only the CPU and memory budgets. Sockets open on demand. The owner allows one connection per inbound worker to the same participant, plus one for concurrent recovery. The SDK allows all foreground calls, the shared batch helpers and a token renewal to reach the same owner. The synchronous and asynchronous pools each apply the outbound limits. One slow peer can occupy several connections during a cross-shard delete.
+Start with only the CPU and memory budgets. Sockets open on demand. The owner allows one connection per inbound handler to the same participant, plus one for concurrent recovery. The SDK allows all foreground calls, the shared batch helpers and a token renewal to reach the same owner. The synchronous and asynchronous pools each apply the outbound limits. One slow peer can occupy several connections during a cross-shard delete.
 
 Override individual limits on the NM command line or in `Options::connections` on a client. For example, `--peer-workers=6` selects seven connections per peer. Add `--connections-per-peer=12` to override that result. Use `options.connections.per_peer = 12` on the SDK. Inspect the `NeoFS resources` startup log and `client.GetClientStats().settings.connections` for the resolved values. C callers can pass a zero-initialized `neofs_connection_settings_t` to `neofs_open_with_connections` and inspect `neofs_get_connection_settings`. The [Java binding](bindings/java/README.md#configure-one-client) uses Hadoop configuration properties.
 
@@ -194,7 +218,7 @@ neofs::sdk::Status Start(neofs::sdk::Client& sdk) {
 }
 ```
 
-In a shared process, omit the process call and set only `Options::resources`. Opening an SDK never changes the host limits. Its CPU setting sizes managed concurrency. Application threads, returned vectors and other SDK instances remain under host control. The SDK requires at least 64 MiB of managed budget. With automatic Extent cache sizing, foreground calls share half of it through [weighted admission](src/components/admission.h). Ordinary calls reserve 1 MiB plus 1 KiB per batch item. A whole-file `PRead` window adds 4 KiB per requested file and `MultiPRead` adds the sum of requested lengths, including duplicates. Ingest reserves 768 bytes per file plus file information for local paths. Each participating thread reserves 1 MiB for callback scratch, framing and results, plus the largest actual payload in this window. Shared helpers only consume a reservation when they participate. If extra helpers would exceed the budget, the caller continues with less parallelism. These are admission charges. They do not include caller-owned memory or enforce a process-wide RSS limit. Synchronous calls borrow the inputs until return. Asynchronous reads retain copies under a separate queue budget. By default 16–32 calls can run at once, depending on CPU capacity. Set `Options::max_calls` to override this within 1–32. Local admission returns `BUSY` before dispatch and leaves the output unchanged. Reduce outstanding calls or window size when this happens.
+In a shared process, omit the process call and set only `Options::resources`. Opening an SDK never changes the host limits. Its CPU setting sizes managed concurrency. Application threads, returned vectors and other SDK instances remain under host control. The SDK requires at least 64 MiB of managed budget. With automatic Extent cache sizing, foreground calls share half of it through [weighted admission](src/components/admission.h). Ordinary calls reserve 1 MiB plus 1 KiB per batch item. A whole-file `PRead` window adds 4 KiB per requested file and `MultiPRead` adds the sum of requested lengths, including duplicates. Ingest reserves 768 bytes per file plus file information for local paths. Each participating lane reserves 1 MiB for callback scratch, framing and results, plus the largest actual payload in this window. Shared helpers only consume a reservation when they participate. If extra helpers would exceed the budget, the caller continues with less parallelism. These are admission charges. They do not include caller-owned memory or enforce a process-wide RSS limit. Synchronous calls borrow the inputs until return. Asynchronous reads retain copies under a separate queue budget. By default 16–32 calls can run at once, depending on CPU capacity. Set `Options::max_calls` to override this within 1–32. Local admission returns `BUSY` before dispatch and leaves the output unchanged. Reduce outstanding calls or window size when this happens.
 
 Linux enforces the explicit memory limit with both soft and hard `RLIMIT_AS`. On glibc, explicit process memory limits also cap arena count to reduce unused virtual reservations. A memory-limited MetaServer restricts default worker stacks to 2 MiB. The SDK leaves host thread stack sizes unchanged. The address-space ceiling includes mappings and stacks. It can reject allocations long before RSS reaches the limit. Raising the hard limit generally requires restarting under a different parent. A cap too close to the actual footprint can cause allocation failures or process termination. CPU affinity constrains all subsequently created threads to the selected logical CPUs. External affinity changes remain possible. Use cgroups for resident memory accounting and scheduling quotas. Use separate processes to enforce independent OS limits on SDK instances.
 
@@ -392,7 +416,7 @@ return published;
 The [queue](src/sdk/io/write_queue.cc) dispatches one group per inode shard at a time. It gathers compatible full blocks from one exclusive handle in submission order, up to 64 requests and 256 KiB. Partial writes and shared handles run separately. Independent shards can run concurrently. No worker waits to fill a group.
 
 - `Options::async_write_depth` bounds queued and running calls, from 1 to 4,096. The default is 64 calls per budgeted CPU, capped at 16 CPUs and one call per 256 KiB of memory budget. Owned inputs also have a separate byte limit of one eighth of the SDK foreground budget.
-- `Options::async_write_workers` defaults to up to two lazy workers. Set 1–16 to override, bounded by parallelism, outstanding calls and queue depth. An admission refusal returns `BUSY` and does not enqueue the request. Inspect `async_writes`, `write_groups` and `write_rejected` via `GetClientStats()`.
+- `Options::async_write_workers` defaults to up to two write coroutines. Set 1–16 to override, bounded by parallelism, outstanding calls, queue depth and shared task slots. An admission refusal returns `BUSY` and does not enqueue the request. Inspect `async_writes`, `write_groups` and `write_rejected` via `GetClientStats()`.
 - `Flush`, `FSync`, `FDataSync` and `CloseFile` wait for accepted submissions across duplicates, even after the caller drops a future. A completed future has the same acknowledgement semantics as `PWrite`. Keep checking each result, since a request refused at admission never reaches a barrier.
 - A failed deferred append or publication stops renewal of the affected grants. The SDK remembers their errors until the handles are discarded. A different grant on the same shard can continue. Recover and verify the affected file before writing through a new grant.
 
@@ -764,7 +788,7 @@ When names are available together, pass them to `PRead` in one window. Concurren
 
 `CreateFiles`, `WriteFiles` and `UnlinkMany` accept up to 64 items and execute in input order on each owner. Two exclusive creates of one name can return success followed by `ALREADY_EXISTS`. A conflicting item leaves independent successes intact.
 
-The [worker pool](src/components/fanout.cc) grows lazily and borrows only idle helpers. Every caller participates and joins all its tasks. With `Options::batch_parallelism = 0` the SDK automatically chooses up to eight lanes based on available CPUs and the memory budget. Use 1 for serial dispatch or request up to 16, subject to the same budgets. By default the Peer pool covers all admitted callers, shared helpers and token renewal. The Peer membership heartbeat validates routes about every three seconds. Unchanged routes need only a revision acknowledgement. The local snapshot expires after six seconds and misses can request an earlier refresh.
+The [dispatcher](src/components/fanout.cc) shares a limit on extra coroutines across concurrent plans. Every caller participates and joins all its tasks, including after a callback throws. A nested call can finish on its current worker if the helper or stack budget is exhausted. A read queue that cannot start its first lane returns `BUSY` before taking the request. With `Options::batch_parallelism = 0` the SDK automatically chooses up to eight lanes based on available CPUs and the memory budget. Use 1 for serial dispatch or request up to 16, subject to the same budgets. By default the Peer pool covers all admitted callers, shared helpers and token renewal. The Peer membership heartbeat validates routes about every three seconds. Unchanged routes need only a revision acknowledgement. The local snapshot expires after six seconds and misses can request an earlier refresh.
 
 `PRead` returns the inode, name, size and contents for each successful file. A directory yields an individual `INVALID_ARGUMENT`. One wire response holds at most 256 × 4096 data bytes plus headers. A complete 4,096-file result can hold 16 MiB of data plus names and object storage. Both lookup and read batches deduplicate directory ranges. The owner then gathers missing file contents by Blob and physical offset. Mutations use one private copy per touched page, apply input items in order and split the changed ranges once. If a single RPC fails admission for lack of space, that request has changed no page or inode counter. Other requests in the same SDK call can still succeed. A whole-file read larger than 4 KiB returns an individual `REQUEST_TOO_LARGE`.
 
@@ -823,9 +847,9 @@ The SDK checks the owner's advertised capability in its cached topology. It uses
 | SDK option | Default | Effect |
 | --- | --- | --- |
 | `async_read_depth` | automatic | 1–4,096 queued and running submissions, including overlapping synchronous point reads. Explicit windows consume one submission each. |
-| `async_read_workers` | 0 | Automatically use up to two lazily started workers. Explicit 1–16 is bounded by batch parallelism, admission slots and queue depth. Workers resolve paths, plan groups and decode responses. |
+| `async_read_workers` | 0 | Start up to two read coroutines on demand. Explicit 1–16 is bounded by batch parallelism, admission slots, queue depth and shared task slots. These lanes resolve paths, plan groups and decode responses. |
 
-Concurrent blocking reads by name and eligible handle reads use the asynchronous read queue. Each blocking caller waits on its own stack. For named point reads led by a blocking caller, the worker receives a single reply directly. For queued handle reads and groups led by asynchronous callers, an owner-local group can [suspend](src/components/batch_queue.h) while the Blob SDK receives the reply. The worker can dispatch another group or process a completed response. Queued and suspended reads retain their admission credits. The [read window](src/sdk/rpc/read_rpc.cc) overlaps independent slices of a larger request using native `PeerConnection::CallAsync`. The SDK hands each receive buffer to the decoder by ownership transfer. Responses can arrive in any order. Each submitted batch returns rows in input order, including partial failures. Synchronous single-slice calls, path walks and route retries can still occupy a caller or worker.
+Concurrent blocking reads by name and eligible handle reads use the asynchronous read queue. Each blocking caller waits on its own stack. For a named point read led by a blocking caller, the read coroutine waits for its own peer completion. For queued handle reads and groups led by asynchronous callers, an owner-local group can [suspend](src/components/batch_queue.h) while the Blob SDK receives the reply. The worker can dispatch another group or process a completed response. Queued and suspended reads retain their admission credits. The [read window](src/sdk/rpc/read_rpc.cc) overlaps independent slices of a larger request using native `PeerConnection::CallAsync`. The SDK hands each receive buffer to the decoder by ownership transfer. Responses can arrive in any order. Each submitted batch returns rows in input order, including partial failures. On Photon, path lookups and route retries also yield while waiting. A first Blob open has one leader per cached entry. Other readers wait for its result without blocking the worker. An exclusive-handle read still waits for earlier writes to publish.
 
 The queue also caps estimated input memory at one eighth of the foreground budget. Saturation returns `BUSY`. Drain existing requests before retrying. Consume completed futures promptly because the application owns their results. The ordinary per-operation limits still apply during execution.
 
@@ -873,7 +897,7 @@ std::vector<neofs::sdk::BatchResult> completed;
 auto status = sdk.IngestFiles(parent, sources, completed);
 ```
 
-Each source declares a name and exact byte count. A nonempty source needs a reader. The [sender](src/sdk/io/source.h) asks for at most 256 KiB per callback, in increasing offset order within each file. Different files can run concurrently. Fill the supplied reusable string with exactly the requested bytes and keep the source stable until return. An exception or wrong length yields `IO_ERROR` for that file. An explicit callback error reaches the corresponding result. Empty files require no callback.
+Each source declares a name and exact byte count. A nonempty source needs a reader. The [sender](src/sdk/io/source.h) asks for at most 256 KiB per callback, in increasing offset order within each file. The submitting thread supplies input, including local file reads. Different files can upload concurrently. A slow input callback can delay other files in the same invocation. Fill the supplied reusable string with exactly the requested bytes and keep the source stable until return. An exception or wrong length yields `IO_ERROR` for that file. An explicit callback error reaches the corresponding result. Empty files require no callback.
 
 #### Selecting batch sizes
 
@@ -886,7 +910,7 @@ A 4 KiB file fits a merged request and uses one Data Blob record at the default 
 | `mkfs --rpc-merge-filesize-upper-limit` | 256 KiB | Inclusive, persistent threshold. The SDK reads `FilesystemInfo::rpc_merge_filesize_upper_limit` at open. At 128 MiB, up to 16 files of this size fit in the default payload. |
 | `IngestOptions::rpc_buffer_bytes` | automatic | Per-call payload budget from 256 KiB through 4 MiB. Framing and names are extra. The SDK allocates for actual contents. |
 | `IngestOptions::max_files_per_rpc` | automatic | Per-call limit from 1 through 256. Bounds editing work even for tiny or empty files. |
-| `Options::batch_parallelism` | Automatic | Up to eight participating threads by default, bounded by CPU and memory. Set 1–16 to tune a shared SDK. |
+| `Options::batch_parallelism` | Automatic | Up to eight lanes including the caller by default, bounded by CPU and memory. Set 1–16 to tune a shared SDK. |
 | NM `--inlined-filesize-upper-limit` | 1 KiB | Controls inode placement independently of request packing. Set 0–1024. |
 | NM `--commit-items` and `--commit-bytes` | 512 and 4 MiB | Combine queued create batches for the same directory on one owner. A single request can exceed a lower target. |
 
@@ -1109,6 +1133,16 @@ plugin/neofs/tests/components.sh --bench
 
 Omit `--bench` for checks alone. This command needs no Blob SDK, database or running services. The benchmark compares restart intervals, private edits with and without a memory arena, and predecessor searches over sorted blocks. The [cluster benchmark](bench/README.md) measures end-to-end requests.
 
+### SDK scheduling
+
+The [runtime](tests/sdk/shared_runtime.cc), [read](tests/sdk/async_read.cc), [write](tests/sdk/async_write.cc) and [token](tests/sdk/tokens.cc) tests use one actual Photon worker. They cover nested dispatch, exhausted task slots, failed startup, out-of-order completions, write barriers, renewal retries, timer wakeups and shutdown. Run them repeatedly after building the plugin with tests enabled.
+
+```sh
+ctest --test-dir plugin/neofs/build -R '^neofs_(sdk_runtime|async_read|async_write|token)_ut$' --repeat until-fail:100 --output-on-failure
+```
+
+The four-shard [cluster test](tests/integration/sdk_cluster.cc) also constrains one SDK to a single Blob IO worker. It reads back concurrent uploads and checks each exclusive overwrite immediately through the same handle.
+
 ### Filesystem tests and IO counts
 
 Run the [public SDK workload](bench/README.md#every-public-sdk-method) to measure each method, including positioned IO through leased file handles, both listing modes, cross-shard moves, and small buffered and callback imports. The second command in that guide records MS and CS request counts with the owner cache disabled.
@@ -1126,10 +1160,13 @@ After the plugin build, use a matching KyteStore test tree with PostgreSQL, Phot
 ```sh
 plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --installed --limited
 plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --tail-only --limited
+plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --takeover-only --limited
 plugin/neofs/test-chaos.sh build-release-libcxx-ut --report /tmp/neofs-chaos.jsonl
 plugin/neofs/tests/sanitize.sh
 plugin/neofs/tests/sanitize.sh --thread
 ```
+
+The [six-shard takeover test](tests/integration/takeover.py) measures the same surviving NM while its assignment changes from two shards to three, back to two and finally to six. It limits this process to one Blob IO worker. Each round checks direct SDK reads, requests file contents from the NM across multiple Data Blobs and removes striped directories. The test compares Linux thread counts and checks that the shared runtime completed more work in each round without rejecting a task.
 
 The `--tail-only` check pauses NM after a first confirmed publication. A second aligned 256 KiB write must complete while NM is paused. It kills the SDK before publication and verifies exact bytes from another SDK, first with the same NM and then with a restarted NM.
 

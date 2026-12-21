@@ -4,7 +4,7 @@
 #include "common/system_util.h"
 #include "kytestore/config/registry.h"
 #include "sdk/c_api/client_handle.h"
-#include "sdk/core/blob_io_plan.h"
+#include "sdk/runtime/blob_io_plan.h"
 
 namespace kytestore::blob {
 static constexpr kytestore_blob_status_t invalid{KYTESTORE_INVALID_ARGUMENT, KYTESTORE_OK};
@@ -66,8 +66,7 @@ static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, k
          "network", "Delay before retrying an unhealthy source.", "ms");
   number("max-memory-bytes", options.max_memory_bytes, KYTESTORE_BLOB_DEFAULT_MEMORY_BYTES, "resources",
          "Managed memory including SDK worker and active job stacks. Lane stacks and sockets are separate.", "bytes");
-  bind("cpu-budget", cpu_budget, 0, "resources",
-       "Total Blob SDK worker limit. Reserve one for control above one. Zero selects defaults.", "cores");
+  bind("cpu-budget", cpu_budget, 0, "resources", "Shared Blob IO CPU budget. Zero selects defaults.", "cores");
   bind("io-threads", options.io_threads, 0, "resources", "Photon workers within the remaining CPU and memory budget.")
       .Range(0, KYTESTORE_BLOB_MAX_IO_THREADS)
       .DependsOn({"cpu-budget", "max-memory-bytes", "max-inflight-rpcs"});
@@ -101,13 +100,11 @@ static kytestore_blob_status_t Configure(kytestore_blob_sdk_options_t options, k
   r.At("io-threads").Effective([&] { return std::to_string(plan.threads); }, plan.reason);
   const auto disk = plan.PerDisk(cpu_budget != 0, options.max_inflight_rpcs, io.connections_per_disk, idle_ms);
   r.At("connections-per-disk").Effective([&] { return std::to_string(disk.lanes); }, disk.reason);
-  r.Observe("control-threads", unsigned(plan.control), unsigned(plan.control), "runtime",
-            "Blocking control workers reserved by this SDK.")
+  r.Observe("control-threads", 0u, 0u, "runtime", "Dedicated blocking control workers. MS and CO share the IO runtime.")
       .Source("derived")
       .Default("auto")
       .DependsOn({"cpu-budget"});
-  r.Observe("worker-limit", plan.threads + unsigned(plan.control), plan.threads + unsigned(plan.control), "runtime",
-            "Upper bound on SDK-owned worker threads.")
+  r.Observe("worker-limit", plan.threads, plan.threads, "runtime", "Upper bound on SDK-owned worker threads.")
       .Source("derived")
       .Default("auto")
       .DependsOn({"io-threads", "control-threads"});

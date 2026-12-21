@@ -56,7 +56,8 @@ inline void Common(Registry& r, Options& o, const Resources& plan) {
         .DependsOn({"cpus", "memory-mib"})
         .Effective([&plan, field] { return std::to_string(plan.connections.*field); }, "resource budget");
   };
-  connection("peer-workers", &sdk::ConnectionSettings::peer_workers, "Peer IO workers.");
+  connection("peer-workers", &sdk::ConnectionSettings::peer_workers,
+             "Maximum concurrent inbound Peer handlers on Blob IO workers.");
   connection("connections-per-peer", &sdk::ConnectionSettings::per_peer, "Connections to one peer.");
   connection("peer-max-outbound", &sdk::ConnectionSettings::max_outbound, "Outgoing peer connection limit.");
   connection("peer-max-inbound", &sdk::ConnectionSettings::max_inbound, "Incoming peer connection limit.");

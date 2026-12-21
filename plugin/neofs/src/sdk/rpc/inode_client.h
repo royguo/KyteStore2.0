@@ -5,6 +5,7 @@
 
 #include "format/open.h"
 #include "index/placement.h"
+#include "kytestore/cpp/runtime.h"
 #include "neofs/sdk/batch.h"
 
 namespace neofs::components {
@@ -95,6 +96,8 @@ class InodeClient {
   Status GetStats(uint16_t shard, Stats& out) const;
   components::Admission& WorkBudget();  // Only after a successful Open.
   uint64_t PeerId() const;
+  // Take a copy when constructing a component. All copies retain the same SDK pool.
+  kytestore::BlobSdkRuntime Runtime() const;
   ClientStats GetClientStats() const;  // Local snapshot, all zeros before Open. No network traffic.
 
  private:

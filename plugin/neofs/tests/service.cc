@@ -13,6 +13,7 @@
 #include "sdk/io/batch.h"
 #include "sdk/lease/recovery.h"
 #include "sdk/rpc/dispatch.h"
+#include "sdk/runtime.h"
 #include "storage/append.h"
 
 namespace neofs::test {
@@ -31,6 +32,139 @@ static Reply Call(Service& service, Request request, kytestore_status_t code = K
   if (code) CHECK(reply.data.empty() && reply.entries.empty() && reply.results.empty());
   return reply;
 }
+// All participants share one IO worker. An OS wait by a queued reader
+// would keep the third coroutine from ever releasing the in-flight writer.
+static void SharedFifo() {
+  auto runtime = OneWorker();
+  Memory disk;
+  Service service({}, disk);
+  OK(service.Start(1, {}));
+  kytestore::BlobSdkEvent writing, reading, resume, committed, observed;
+  disk.faults.before_append = [&](SegmentId, uint64_t) -> Status {
+    CHECK(runtime.CurrentWorker() == 0);
+    writing.Signal();
+    return resume.WaitFor(std::chrono::seconds(5));
+  };
+  OK(runtime.Post([&](auto code) noexcept {
+    CHECK(!code);
+    Call(service, {Op::Create, kRoot, "recent", 0, "latest"});
+    committed.Signal();
+  }));
+  OK(writing.WaitFor(std::chrono::seconds(5)));
+  OK(runtime.Post([&](auto code) noexcept {
+    CHECK(!code);
+    reading.Signal();
+    CHECK(Call(service, {Op::Read, kRoot, "recent"}).data == "latest");
+    observed.Signal();
+  }));
+  OK(reading.WaitFor(std::chrono::seconds(5)));
+  OK(runtime.Post([&](auto code) noexcept {
+    CHECK(!code && runtime.CurrentWorker() == 0);
+    resume.Signal();
+  }));
+  OK(committed.WaitFor(std::chrono::seconds(5)));
+  OK(observed.WaitFor(std::chrono::seconds(5)));
+}
+
+// A parked validation must neither admit a competing cold request nor
+// call into a retired shard after its confirmation finally arrives.
+static void SharedConfirmation() {
+  auto runtime = OneWorker();
+  Memory disk;
+  Config c;
+  c.options.shard_count = 2;
+  Service service(c, disk);
+  const Inode anchor = kStriped | (Inode{1} << 16) | 1;
+  std::string name = "other";
+  while (Route(anchor, name, 2)) name += "x";
+  auto input = EncodeRequest({Op::Create, anchor, name, 0, "value"});
+  kytestore::BlobSdkEvent checking, resume, stopped, rejected, stopping;
+  OK(service.Start(1, [&](Inode) -> Status {
+    checking.Signal();
+    return resume.WaitFor(std::chrono::seconds(5));
+  }));
+  auto before = disk.head->size();
+  auto attempt = [&] {
+    std::string reply;
+    CHECK(service.Handle(input, reply).code == KYTESTORE_UNAVAILABLE && reply.empty());
+  };
+  OK(runtime.Post([&](auto code) noexcept {
+    CHECK(!code);
+    attempt();
+    rejected.Signal();
+  }));
+  OK(checking.WaitFor(std::chrono::seconds(5)));
+  OK(runtime.Post([&](auto code) noexcept {
+    CHECK(!code);
+    attempt();
+    stopping.Signal();
+    service.Stop();
+    stopped.Signal();
+  }));
+  OK(stopping.WaitFor(std::chrono::seconds(5)));
+  OK(runtime.Post([&](auto code) noexcept {
+    CHECK(!code && !service.Healthy());
+    resume.Signal();
+  }));
+  OK(rejected.WaitFor(std::chrono::seconds(5)));
+  OK(stopped.WaitFor(std::chrono::seconds(5)));
+  CHECK(disk.head->size() == before);
+}
+
+// Four colocated shards, one Photon IO worker. Force both helpers to run
+// before the first remote acknowledgement and drop one prepare reply. The
+// abort must join every participant before retrying the same directory.
+static void SharedParticipants() {
+  auto runtime = OneWorker();
+  components::Fanout helpers(runtime);
+  std::array<Memory, 4> disks;
+  std::array<std::unique_ptr<Service>, 4> owners;
+  kytestore::BlobSdkEvent ready;
+  std::atomic<unsigned> started{0};
+  std::atomic<unsigned> prepared{0}, released{0};
+  bool lose = true;
+  auto exchange = [&](uint16_t id, const Request& request, Reply& out) -> Status {
+    auto phase = static_cast<Phase>(request.limit);
+    if (lose && phase == Phase::Prepare) {
+      CHECK(runtime.CurrentWorker() == 0);
+      if (++started == 3) ready.Signal();
+      OK(ready.WaitFor(std::chrono::seconds(5)));
+    }
+    std::string bytes;
+    OK(owners.at(id)->Handle(EncodeRequest(request), bytes, true));
+    auto status = DecodeReply(bytes, out);
+    if (phase == Phase::Prepare) ++prepared;
+    if (phase == Phase::Release) ++released;
+    if (lose && phase == Phase::Prepare && id == 2) return Error(KYTESTORE_IO_TIMEOUT);
+    return status;
+  };
+  Config c;
+  c.options.shard_count = c.read_parallelism = owners.size();
+  for (uint16_t i = 0; i < owners.size(); ++i) {
+    c.shard = i;
+    owners[i] = std::make_unique<Service>(c, disks[i], helpers);
+    OK(owners[i]->Start(i + 1, {}, exchange));
+  }
+  std::string name = "victim";
+  while (Route(kRoot, name, owners.size())) name += 'x';
+  auto& zero = *owners[0];
+  Call(zero, {Op::MkdirStriped, kRoot, name});
+  Request remove{Op::Coordinate, kRoot, "", 0, EncodeRequest({Op::Rmdir, kRoot, name})};
+  kytestore::BlobSdkEvent done;
+  OK(runtime.Post([&](auto code) noexcept {
+    CHECK(!code);
+    Call(zero, remove, KYTESTORE_IO_TIMEOUT);
+    done.Signal();
+  }));
+  OK(done.WaitFor(std::chrono::seconds(10)));
+  CHECK(prepared == 3 && released == 3);
+  Call(zero, {Op::Lookup, kRoot, name});
+  lose = false;
+  Call(zero, remove);
+  CHECK(prepared == 6 && released == 6);
+  Call(zero, {Op::Lookup, kRoot, name}, KYTESTORE_NOT_FOUND);
+}
+
 // Exercise both name-based requests and direct inode requests used after a cross-owner move.
 static void WideLookup() {
   Config c;
@@ -1699,6 +1833,9 @@ int main() {
   ReaderWindow();
   TokenHeartbeat();
   WideLookup();
+  SharedFifo();
+  SharedConfirmation();
+  SharedParticipants();
   InterruptedLinks();
   RetryDuringRename();
   CoordinatorAdmission();

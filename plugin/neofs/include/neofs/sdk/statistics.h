@@ -18,7 +18,7 @@ struct ClientStats {
   uint64_t read_rpcs = 0;        // Peer sends for positioned reads, whole-file batches and StatMany, including retries.
   uint64_t duplicates = 0;       // Repeated names answered from another slot of the same read window.
   uint64_t rejected = 0;         // Calls rejected at local admission before sending any request.
-  uint32_t parallelism = 0;      // Maximum participating threads for one batch, including the caller.
+  uint32_t parallelism = 0;      // Maximum lanes per batch, including the participating caller.
   uint32_t max_calls = 0;        // Maximum number of active foreground calls on this SDK.
   uint64_t work_bytes = 0;       // Budget for in-flight foreground reservations.
   uint64_t create_rpcs = 0;      // Batched creates and stream frame sends, including retries.

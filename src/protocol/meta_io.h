@@ -80,11 +80,12 @@ class MetaIoWire {
   static bool Matches(const ControlFrame::Frame& frame);
   static void Encode(Header, std::string_view, ControlFrame::Frame&);
   static bool Decode(const ControlFrame::Frame&, Header&);
-  static bool Receive(int fd, const Header&, std::string&, const v2::local::IoDeadline&);
+  static bool Receive(ControlChannel fd, const Header&, std::string&, const v2::local::IoDeadline&);
   // One RPC transfers a committed snapshot. Block zero shares the status frame.
   static bool SendReadMap(int fd, const Header&, const meta::BlobReadMap&, const v2::local::IoDeadline&);
-  static kytestore::client::Result ReceiveReadMap(int fd, const Header&, meta::RowReader& first, meta::BlobId expected,
-                                                  meta::BlobReadMap&, const v2::local::IoDeadline&,
+  static kytestore::client::Result ReceiveReadMap(ControlChannel fd, const Header&, meta::RowReader& first,
+                                                  meta::BlobId expected, meta::BlobReadMap&,
+                                                  const v2::local::IoDeadline&,
                                                   kytestore::memory::InstanceBudget::Lease* retained = nullptr);
 
  private:

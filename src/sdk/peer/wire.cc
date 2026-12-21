@@ -6,6 +6,9 @@
 #include <unistd.h>
 
 #include "protocol/frame_number.h"
+#ifdef KYTE_BLOB_DATA_CLIENT
+#include "client/sdk_runtime.h"
+#endif
 
 namespace kytestore::blob::peer {
 void Wire::EncodeRequest(Frame& frame, const Message& m) {
@@ -40,6 +43,32 @@ void Socket::LowLatency(int fd) {
   int on = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
 }
+// A peer may send only a fraction of the header and then stall. Never
+// enter the blocking control transport from a managed IO coroutine.
+static bool FinishTransfer(int fd, std::span<char> bytes, bool send, const Deadline& d) {
+  if (bytes.empty()) return true;
+#ifdef KYTE_BLOB_DATA_CLIENT
+  if (kytestore_io_current()) {
+    while (!bytes.empty()) {
+      if (d.Expired()) return false;
+      auto n = send ? ::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL | MSG_DONTWAIT)
+                    : ::recv(fd, bytes.data(), bytes.size(), MSG_DONTWAIT);
+      if (n > 0) {
+        bytes = bytes.subspan(n);
+        continue;
+      }
+      if (!n) return false;
+      if (errno == EINTR) continue;
+      if (errno != EAGAIN) return false;
+      const auto ready = kytestore_io_wait_fd(fd, send, d.Remaining());
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready <= 0) return false;
+    }
+    return true;
+  }
+#endif
+  return Transfer::Transfer(fd, bytes, send, d);
+}
 // In the common case the whole frame fits in the socket buffer. A short write
 // resumes exactly where sendmsg stopped, even in the middle of the header.
 bool Socket::Write(int fd, const Wire::Frame& header, std::string_view body, const Deadline& d) {
@@ -53,17 +82,17 @@ bool Socket::Write(int fd, const Wire::Frame& header, std::string_view body, con
   size_t sent = n > 0 ? size_t(n) : 0;
   if (sent == header.size() + body.size()) return true;
   if (sent < header.size() &&
-      !Transfer::Transfer(fd, {const_cast<char*>(header.data()) + sent, header.size() - sent}, true, d))
+      !FinishTransfer(fd, {const_cast<char*>(header.data()) + sent, header.size() - sent}, true, d))
     return false;
   body.remove_prefix(sent > header.size() ? sent - header.size() : 0);
-  return Transfer::Transfer(fd, {const_cast<char*>(body.data()), body.size()}, true, d);
+  return FinishTransfer(fd, {const_cast<char*>(body.data()), body.size()}, true, d);
 }
 bool Socket::Read(int fd, std::span<char> bytes, const Deadline& d) {
   if (bytes.empty()) return true;
   if (d.Expired()) return false;
   auto n = ::recv(fd, bytes.data(), bytes.size(), MSG_DONTWAIT);
   if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) return false;
-  return Transfer::Transfer(fd, bytes.subspan(n > 0 ? n : 0), false, d);
+  return FinishTransfer(fd, bytes.subspan(n > 0 ? n : 0), false, d);
 }
 bool Socket::Connected(int fd) {
   int error = 0;
@@ -92,7 +121,13 @@ Status Socket::Connect(const Member& m, const Deadline& deadline, Socket& s) {
     if (!left) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
     pollfd event{s.fd, POLLOUT, 0};
     timespec wait{static_cast<time_t>(left / 1000000), static_cast<long>(left % 1000000 * 1000)};
-    int ready = ::ppoll(&event, 1, &wait, nullptr);
+    int ready;
+#ifdef KYTE_BLOB_DATA_CLIENT
+    if (kytestore_io_current())
+      ready = kytestore_io_wait_fd(s.fd, true, left);
+    else
+#endif
+      ready = ::ppoll(&event, 1, &wait, nullptr);
     if (ready < 0 && errno == EINTR) continue;
     if (!ready) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
     if (ready < 0 || !Connected(s.fd)) return {KYTESTORE_UNAVAILABLE, 0};

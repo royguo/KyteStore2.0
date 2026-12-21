@@ -1,9 +1,9 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
 #include <mutex>
 
+#include "kytestore/cpp/runtime.h"
 #include "kytestore/cpp/sdk.h"
 #include "model.h"
 
@@ -35,14 +35,14 @@ class Publication final : private kytestore::BlobCompletion {
     completed_ = std::chrono::steady_clock::now();
     status_ = std::move(s);
     finished_ = true;
-    ready_.notify_one();
+    ready_.notify_all();
   }
 
   std::chrono::steady_clock::time_point completed_;  // Delivery time of the Blob SDK callback.
   const bool terminal_;                              // Close the writer instead of retaining its active tail.
   uint64_t published_ = 0;                           // SDK output, absolute EOF after SyncBlobMeta.
   std::mutex mutex_;                                 // Protects completion delivery to the sequencer.
-  std::condition_variable ready_;                    // One waiter, including teardown after an encoding failure.
+  kytestore::BlobSdkCondition ready_;                // One waiter, including teardown after an encoding failure.
   bool finished_ = false;                            // The SDK has returned ownership of its output.
   Status status_;                                    // Final MS result or transport error.
 };

@@ -24,7 +24,16 @@ int main() {
   std::string text;
   assert(kytestore::FormatBlobId({1, 42}, text).ok());
   assert(kytestore::ParseBlobId(text, id).ok() && id.low == 42);
+  kytestore::BlobSdkRuntime::Plan preview{};
+  assert(kytestore::Sdk::PlanRuntime(options, preview).ok());
   assert(sdk.Initialize(options).ok());
+  kytestore::BlobSdkRuntime runtime;
+  assert(sdk.GetRuntime(runtime).ok());
+  kytestore::BlobSdkRuntime::Stats snapshot{};
+  assert(runtime.GetStats(snapshot).ok() && snapshot.plan.io_threads == preview.io_threads);
+  assert(runtime.Post([](auto) noexcept { assert(false); }, preview.io_threads).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(runtime.PostAfter(std::chrono::seconds(-1), {}, [](auto) noexcept { assert(false); }).code ==
+         KYTESTORE_INVALID_ARGUMENT);
   assert(sdk.CreateBlob({4096, kytestore::ReplicaType::Replica, "logs/current"}, id).code == KYTESTORE_UNAVAILABLE);
   assert(sdk.LookupBlobId("logs/current", id).code == KYTESTORE_UNAVAILABLE);
   assert(sdk.RenameBlob({1, 2}, "logs/current", "logs/old").code == KYTESTORE_UNAVAILABLE);

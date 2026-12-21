@@ -6,7 +6,7 @@ mkdir -p build/components
 flags=(-pthread -std=c++20 -O3 -Wall -Wextra -Wpedantic -Isrc)
 compiler=${CXX:-clang++-16}
 if [[ "$compiler" == *clang* ]]; then flags+=(-stdlib=libc++); fi
-"$compiler" "${flags[@]}" tests/components.cc src/components/fanout.cc -o build/components/ut
+"$compiler" "${flags[@]}" tests/components.cc -o build/components/ut
 build/components/ut
 if [[ ${1:-} == --bench ]]; then
     "$compiler" "${flags[@]}" bench/components.cc -o build/components/bench

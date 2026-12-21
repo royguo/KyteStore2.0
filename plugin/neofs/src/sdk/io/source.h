@@ -47,8 +47,8 @@ inline Status AppendRange(const FileSource& f, uint64_t offset, uint32_t count, 
 // leaves a leased, hidden inode. Only an acknowledged final insert returns a
 // visible identity. Ambiguous responses never cause a replay of an append.
 template <class Input>
-inline Status Transfer(Inode parent, uint16_t owner, const Input& input, BatchResult& item, auto& send,
-                       uint32_t stride) {
+inline Status Transfer(Inode parent, uint16_t owner, const Input& input, BatchResult& item, auto& send, uint32_t stride,
+                       auto& producer) {
   if (!stride || stride > kUploadBytes || stride % kMaxRangeBytes) return Error(KYTESTORE_INTERNAL);
   Encoder frame;
   std::string scratch;
@@ -60,7 +60,8 @@ inline Status Transfer(Inode parent, uint16_t owner, const Input& input, BatchRe
     r.token = id;
     r.input_size = size;
     BeginUpload(frame, r, n);
-    auto pulled = AppendRange(input, offset, n, frame.bytes, scratch);
+    Status pulled;
+    producer.OnCaller([&] { pulled = AppendRange(input, offset, n, frame.bytes, scratch); });
     if (!pulled.ok()) {
       item.status = std::move(pulled);
       return {};

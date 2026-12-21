@@ -9,7 +9,7 @@
 #include "sdk/peer/runtime.h"
 
 namespace kytestore::blob::peer {
-Status Async::Start() {
+Status Async::Start(BlobRuntime* runtime) {
   Socket poller(epoll_create1(EPOLL_CLOEXEC)), wake(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
   epoll_event event{};
   event.events = EPOLLIN;
@@ -17,8 +17,7 @@ Status Async::Start() {
     return {KYTESTORE_UNAVAILABLE, 0};
   std::swap(poller_.fd, poller.fd);
   std::swap(wake_.fd, wake.fd);
-  io_ = std::thread(&Async::Run, this);
-  return {};
+  return io_.Start(runtime, [this] { Run(); });
 }
 void Async::Wake() const {
   const uint64_t one = 1;
@@ -30,7 +29,7 @@ Status Async::Submit(const Member& member, Message message, std::string_view dat
   std::unique_lock lock(mutex_);
   if (stopped_) return {KYTESTORE_CLOSED, 0};
   if (count_ >= std::min<size_t>(4096, owner_.options_.max_outbound * kDepth)) return {KYTESTORE_BUSY, 0};
-  if (!io_.joinable()) {
+  if (!io_.Joinable()) {
     if (auto s = Start(); s.code) return s;
   }
   if (!member.sdk_id && !resolver_.joinable()) resolver_ = std::thread(&Async::Discover, this);
@@ -51,12 +50,12 @@ Status Async::Submit(const Member& member, Message message, std::string_view dat
 void Async::Interrupt() noexcept {
   std::lock_guard lock(mutex_);
   if (stopped_.exchange(true)) return;
-  if (io_.joinable()) Wake();
+  if (io_.Joinable()) Wake();
   lookup_.notify_all();
 }
 void Async::Join() noexcept {
   if (resolver_.joinable()) resolver_.join();
-  if (io_.joinable()) io_.join();
+  io_.Join();
 }
 
 void Async::Discover() noexcept {
@@ -266,7 +265,7 @@ void Async::Run() noexcept {
   epoll_event events[64];
   int timeout = -1;
   for (;;) {
-    int n = epoll_wait(poller_.fd, events, 64, timeout);
+    int n = Worker::Poll(poller_.fd, events, 64, timeout);
     if (n < 0 && errno != EINTR) Interrupt();
     for (int i = 0; i < n; ++i) {
       uint64_t key = events[i].data.u64;

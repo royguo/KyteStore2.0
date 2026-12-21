@@ -2,8 +2,8 @@
 #include <condition_variable>
 #include <mutex>
 
-#include "blob_condition.h"
 #include "kytestore/c/blob.h"
+#include "sdk/runtime/blob_condition.h"
 
 namespace kytestore::blob {
 class CompletionWait {

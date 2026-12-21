@@ -6,7 +6,11 @@
 #include <cerrno>
 
 namespace kyte::protocol {
-bool ControlSocket::Transfer(int fd, std::span<char> frame, bool send_frame, const v2::local::IoDeadline& deadline) {
+bool ControlSocket::Transfer(ControlChannel channel, std::span<char> frame, bool send_frame,
+                             const v2::local::IoDeadline& deadline) {
+  if (frame.empty()) return true;
+  if (channel.transfer) return channel.transfer(channel.context, frame.data(), frame.size(), send_frame);
+  const int fd = channel.fd;
   size_t done = 0;
   while (done < frame.size()) {
     auto remaining = deadline.Remaining();

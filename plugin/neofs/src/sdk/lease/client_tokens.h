@@ -2,6 +2,7 @@
 #include <atomic>
 #include <memory>
 
+#include "kytestore/cpp/runtime.h"
 #include "sdk/io/extent_cache.h"
 #include "shard_routes.h"
 
@@ -10,9 +11,10 @@ namespace neofs::sdk::internal {
 // heartbeat. No foreground cache lookup contacts either control plane.
 class ClientTokens {
  public:
-  ClientTokens(kytestore::PeerConnection& peer, const ShardRoutes& routes, uint64_t budget,
-               TokenRenewal::Dispatch dispatch)
-      : peer_(peer),
+  ClientTokens(const kytestore::BlobSdkRuntime& runtime, kytestore::PeerConnection& peer, const ShardRoutes& routes,
+               uint64_t budget, TokenRenewal::Dispatch dispatch)
+      : runtime_(runtime),
+        peer_(peer),
         routes_(routes),
         cache_(std::make_shared<ExtentCache>(budget)),
         enabled_(budget != 0),
@@ -23,7 +25,7 @@ class ClientTokens {
                  }) {}
   TokenRenewal& Opens() { return renewal_; }
   bool Live(OpenToken key) const { return renewal_.Live(key); }
-  Status Start() { return renewal_.Start(); }
+  Status Start() { return renewal_.Start(runtime_); }
   std::shared_ptr<void> Track(OpenToken key, TokenRenewal::Clock::time_point sent) { return renewal_.Track(key, sent); }
   ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, Reply&);
   void Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply, uint64_t segment_bytes) {
@@ -45,6 +47,7 @@ class ClientTokens {
 
  private:
   Status Sync(uint16_t shard, std::span<const OpenToken>, std::span<kytestore_status_t>);
+  const kytestore::BlobSdkRuntime& runtime_;  // Renewal slices can execute on the shared pool.
   kytestore::PeerConnection& peer_;           // Borrowed from the enclosing SDK.
   const ShardRoutes& routes_;                 // Renewal and foreground requests must agree on the serving NM.
   std::shared_ptr<ExtentCache> cache_;        // A concurrent close can outlive the renewal worker.

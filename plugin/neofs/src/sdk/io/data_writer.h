@@ -5,15 +5,13 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "components/batch_queue.h"
+#include "components/runtime_loop.h"
+#include "components/timed_worker.h"
 #include "kytestore/cpp/sdk.h"
 #include "protocol.h"
+#include "sdk/runtime/queue_workers.h"
 #include "shard_routes.h"
-
-namespace neofs::components {
-class TimedWorker;
-template <typename T>
-class BatchQueue;
-}  // namespace neofs::components
 
 namespace neofs {
 struct Resources;
@@ -25,8 +23,8 @@ class TokenRenewal;
 class DataWriter {
  public:
   using Send = std::function<Status(uint16_t, const Request&, Reply&, std::span<const Inode>)>;
-  DataWriter(const kytestore::Sdk& sdk, const FilesystemInfo& fs, const ShardRoutes& routes, TokenRenewal&,
-             const Resources&, Send send);
+  DataWriter(const kytestore::BlobSdkRuntime& runtime, const kytestore::Sdk& sdk, const FilesystemInfo& fs,
+             const ShardRoutes& routes, TokenRenewal&, const Resources&, Send send);
   ~DataWriter();
   static bool External(const Request&);
   Status Write(uint16_t shard, const Request&, Reply&, std::span<const Inode> targets = {}, bool defer = false,
@@ -49,6 +47,8 @@ class DataWriter {
   Status Start(uint16_t, Lane&, uint64_t owner, bool durable = false);
   struct Flight;
   struct Delivery;
+  using Timers = components::TimerQueue<components::RuntimeLoop>;
+  using Publishers = components::BatchQueue<Delivery, QueueWorkers, true>;
   void Publish(uint16_t, Flight&) noexcept;
   Status Seal(uint16_t, Lane&);
   Status Collect(Lane&, bool all = false);
@@ -60,17 +60,17 @@ class DataWriter {
   Status Open(uint16_t, uint64_t owner, std::unique_ptr<Stream>&, bool durable);
   void Prefetch(uint16_t, Lane&);
   void Release(uint16_t, Stream&);
-  const kytestore::Sdk& sdk_;          // Same namespace and resource budget as reads.
-  const FilesystemInfo& fs_;           // Verified superblock, immutable.
-  const ShardRoutes& routes_;          // Cached owner only, no additional CO RPC.
-  TokenRenewal& opens_;                // Grant lifetime and sticky errors, shared with the renewal loop.
-  std::atomic<bool> deferred_{false};  // Read-only clients never need to look up a writer lane.
-  Send send_;                          // Metadata-only RPC through the existing peer pool.
-  std::unique_ptr<components::TimedWorker> background_;           // One lazy worker shared by all shard streams.
-  std::unique_ptr<components::BatchQueue<Delivery>> publishers_;  // Per-shard FIFO with a shared SDK budget.
-  std::atomic<uint64_t> prefetched_{0}, used_{0};                 // Speculative opens and useful rollovers.
-  std::mutex mutex_;                                              // Only guards the lane map.
-  std::unordered_map<uint16_t, std::shared_ptr<Lane>> lanes_;     // One FIFO per active shard.
+  const kytestore::Sdk& sdk_;                      // Same namespace and resource budget as reads.
+  const FilesystemInfo& fs_;                       // Verified superblock, immutable.
+  const ShardRoutes& routes_;                      // Cached owner only, no additional CO RPC.
+  TokenRenewal& opens_;                            // Grant lifetime and sticky errors, shared with the renewal loop.
+  std::atomic<bool> deferred_{false};              // Read-only clients never need to look up a writer lane.
+  Send send_;                                      // Metadata-only RPC through the existing peer pool.
+  Timers background_;                              // One lazy worker shared by all shard streams.
+  std::unique_ptr<Publishers> publishers_;         // Per-shard FIFO with a shared SDK budget.
+  std::atomic<uint64_t> prefetched_{0}, used_{0};  // Speculative opens and useful rollovers.
+  std::mutex mutex_;                               // Only guards the lane map.
+  std::unordered_map<uint16_t, std::shared_ptr<Lane>> lanes_;  // One FIFO per active shard.
   std::atomic<uint64_t> bytes_{0}, appends_{0}, syncs_{0}, commits_{0},
       errors_{0};  // Physical record bytes and operation counts.
   std::atomic<uint64_t> append_us_{0}, sync_us_{0}, publish_us_{0},

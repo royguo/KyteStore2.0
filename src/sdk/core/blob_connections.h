@@ -12,16 +12,16 @@
 #ifdef KYTE_BLOB_DATA_CLIENT
 #include "client/chunk_cache.h"
 #endif
-#include "blob_condition.h"
 #include "blob_directory.h"
 #include "blob_disk_health.h"
-#include "blob_io_plan.h"
 #include "blob_metrics.h"
 #include "blob_read_health.h"
 #include "blob_rpc_slots.h"
-#include "blob_scheduler.h"
 #include "kytestore/chunk_sdk.h"
 #include "protocol/disk_seal.h"
+#include "sdk/runtime/blob_condition.h"
+#include "sdk/runtime/blob_io_plan.h"
+#include "sdk/runtime/blob_scheduler.h"
 
 namespace kytestore::blob {
 struct BlobRuntime;
@@ -40,7 +40,7 @@ class BlobConnections {
         threads_(scheduler.Threads()),
         depth_(scheduler.Depth()),
         lanes_(disk.lanes),
-        workers_per_disk_(disk.distribute_reads ? BlobIoPlan::Workers(threads_, depth_, lanes_) : 1),
+        workers_per_disk_(disk.Dispatchers(threads_, depth_)),
         transport_protocol_(transport_protocol),
         rdma_(rdma),
         scheduler_(scheduler) {}

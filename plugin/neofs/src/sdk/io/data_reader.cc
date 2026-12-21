@@ -49,20 +49,34 @@ static bool Matches(const FilesystemInfo& fs, uint16_t shard, const Request& r, 
 Status DataReader::FetchBlob(const kytestore::Sdk& sdk, kytestore::BlobId id,
                              std::span<kytestore::BlobReadRange> ranges) {
   Reader reader;
+  bool opener = false;
   {
     std::lock_guard lock(mutex_);
     if (auto hit = readers_.Get(id.low)) {
       reader = *hit;
     } else {
       reader = std::make_shared<Opened>();
+      opener = true;
       readers_.Put(id.low, reader);
       readers_.TrimToEntries(limit_);
     }
   }
-  std::call_once(reader->once, [&] {
+  // The inserter owns the open. A second coroutine on the same worker must
+  // yield while that open is parked, including when its leader fails.
+  if (opener) {
     ++opens_;
-    reader->status = sdk.OpenBlob(id, kytestore::BlobOpenMode::ReadOnly, reader->handle);
-  });
+    try {
+      reader->status = sdk.OpenBlob(id, kytestore::BlobOpenMode::ReadOnly, reader->handle);
+    } catch (const std::bad_alloc&) {
+      reader->status = {KYTESTORE_OUT_OF_MEMORY, {}};
+    } catch (...) {
+      reader->status = {KYTESTORE_INTERNAL, {}};
+    }
+    reader->opened.store(true, std::memory_order_release);
+    reader->ready.Signal();
+  } else if (!reader->opened.load(std::memory_order_acquire)) {
+    reader->ready.Wait();
+  }
   Status s = reader->status;
   if (s.ok()) {
     ++reads_;

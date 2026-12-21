@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#include <system_error>
+#include <cstdio>
 
 namespace neofs::sdk::internal {
 TokenRenewal::~TokenRenewal() {
@@ -10,19 +10,12 @@ TokenRenewal::~TokenRenewal() {
     std::lock_guard lock(state_->mutex);
     state_->stopping = true;
   }
-  state_->wake.notify_one();
-  if (worker_.joinable()) worker_.join();
+  state_->wake.notify_all();
+  worker_.Join();
 }
-Status TokenRenewal::Start() {
-  std::lock_guard lock(state_->mutex);
-  if (!worker_.joinable()) {
-    try {
-      worker_ = std::thread([this] { Run(); });
-    } catch (const std::system_error& e) {
-      return {KYTESTORE_BUSY, e.what()};
-    }
-  }
-  return {};
+Status TokenRenewal::Start(const kytestore::BlobSdkRuntime& runtime) {
+  std::unique_lock lock(state_->mutex);
+  return worker_.Start(lock, runtime, [this] { Run(); });
 }
 
 TokenRenewal::Ticket::~Ticket() {
@@ -56,7 +49,7 @@ std::shared_ptr<void> TokenRenewal::Track(OpenToken key, Time sent) {
   ticket->entry = it;
   ticket->state = state_;
   state_->schedule.Schedule(it, next);
-  if (earlier) state_->wake.notify_one();
+  if (earlier) state_->wake.notify_all();
   return ticket;
 }
 bool TokenRenewal::Live(OpenToken key) const {
@@ -94,55 +87,75 @@ void TokenRenewal::Observe(uint16_t shard, bool missing_grant) {
   // A cold start, an in-flight RPC or an outage cannot trigger a retry storm.
   if (!fresh && (!missing_grant || now < reader.early || reader.due <= now)) return;
   reader.due = now;
-  state_->wake.notify_one();
+  state_->wake.notify_all();
 }
 
 void TokenRenewal::Run() {
   auto& state = *state_;
   std::unique_lock lock(state.mutex);
+  bool repair = false;
   while (!state.stopping) {
-    const auto now = Clock::now();
-    const auto cutoff = now + std::min(period_ / 10, Milliseconds(500));
-    std::map<uint16_t, std::vector<Key>> due;
-    while (state.schedule.Next() <= cutoff) {
-      auto it = state.schedule.First();
-      // Never carry an iterator or a strong ticket reference across
-      // dispatch. A concurrent last close can erase the registration.
-      due[static_cast<uint16_t>(it->first.first)].push_back(it->first);
-      state.schedule.Cancel(it);
-    }
-    auto next = state.schedule.Next();
-    for (auto it = state.readers.begin(); it != state.readers.end();) {
-      auto& reader = it->second;
-      if (reader.idle <= now) {
-        it = state.readers.erase(it);
-        continue;
+    try {
+      if (repair) {
+        // Dispatch drains all borrowed helpers before propagating an exception.
+        // Requeue only unacknowledged live registrations. Never extend a grant
+        // or reschedule a permanently rejected token on a local failure.
+        const auto retry = Clock::now() + std::min(period_, Milliseconds(1000));
+        for (auto it = state.active.begin(); it != state.active.end(); ++it)
+          if (!it->second.failure && it->second.position == Schedule::kAbsent) state.schedule.Schedule(it, retry);
+        repair = false;
       }
-      if (reader.due <= now || due.contains(it->first)) {
-        due.try_emplace(it->first);
-        reader.due = now + poll_;
-        reader.early = Time::max();
-      }
-      next = std::min(next, reader.due);
-      ++it;
+      Round(lock);
+    } catch (...) {
+      if (!lock.owns_lock()) lock.lock();
+      if (!repair) std::fprintf(stderr, "NeoFS token renewal failed locally, retrying live tokens\n");
+      repair = true;
+      state.wake.wait_until(lock, Clock::now() + Milliseconds(10));
     }
-    if (due.empty()) {
-      if (next == Time::max())
-        state.wake.wait(lock);
-      else
-        state.wake.wait_until(lock, next);
+  }
+}
+void TokenRenewal::Round(std::unique_lock<std::mutex>& lock) {
+  auto& state = *state_;
+  const auto now = Clock::now();
+  const auto cutoff = now + std::min(period_ / 10, Milliseconds(500));
+  std::map<uint16_t, std::vector<Key>> due;
+  while (state.schedule.Next() <= cutoff) {
+    auto it = state.schedule.First();
+    // Never carry an iterator or a strong ticket reference across
+    // dispatch. A concurrent last close can erase the registration.
+    due[static_cast<uint16_t>(it->first.first)].push_back(it->first);
+    state.schedule.Cancel(it);
+  }
+  auto next = state.schedule.Next();
+  for (auto it = state.readers.begin(); it != state.readers.end();) {
+    auto& reader = it->second;
+    if (reader.idle <= now) {
+      it = state.readers.erase(it);
       continue;
     }
-    lock.unlock();
-    if (dispatch_ && due.size() > 1) {
-      std::vector<decltype(due)::const_iterator> owners;
-      for (auto it = due.begin(); it != due.end(); ++it) owners.push_back(it);
-      dispatch_(owners.size(), [&](size_t i) { Sync(owners[i]->first, owners[i]->second); });
-    } else {
-      for (auto& [shard, keys] : due) Sync(shard, keys);
+    if (reader.due <= now || due.contains(it->first)) {
+      due.try_emplace(it->first);
+      reader.due = now + poll_;
+      reader.early = Time::max();
     }
-    lock.lock();
+    next = std::min(next, reader.due);
+    ++it;
   }
+  if (due.empty()) {
+    // A new registration can advance the next deadline. Wait without
+    // occupying a Photon worker, even when no handles are open yet.
+    state.wake.wait_until(lock, next);
+    return;
+  }
+  lock.unlock();
+  if (dispatch_ && due.size() > 1) {
+    std::vector<decltype(due)::const_iterator> owners;
+    for (auto it = due.begin(); it != due.end(); ++it) owners.push_back(it);
+    dispatch_(owners.size(), [&](size_t i) { Sync(owners[i]->first, owners[i]->second); });
+  } else {
+    for (auto& [shard, keys] : due) Sync(shard, keys);
+  }
+  lock.lock();
 }
 
 void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {

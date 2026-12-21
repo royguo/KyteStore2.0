@@ -14,6 +14,8 @@
 #include "codec.h"
 #include "components/admission.h"
 #include "components/batch_index.h"
+#include "components/peer_call.h"
+#include "components/runtime_call.h"
 #include "format/bootstrap.h"
 #include "peer_bootstrap.h"
 #include "protocol.h"
@@ -34,11 +36,12 @@ namespace neofs::sdk::internal {
 class InodeClient::Impl : public ReadTransport {
  public:
   ~Impl() { writer.reset(); }  // Background RPCs can still invalidate extent tickets.
-  explicit Impl(const Resources& r)
+  Impl(const Resources& r, kytestore::BlobSdkRuntime pool)
       : resources(r),
         admission(r.max_calls, r.work_bytes),
+        runtime(std::move(pool)),
         data(std::min<uint64_t>(256, r.work_bytes / kMiB)),
-        batches(r.parallelism, this) {}
+        batches(r.parallelism, runtime, this) {}
   const Resources resources;                // Immutable queue and concurrency limits.
   mutable components::Admission admission;  // One charge per inode operation, including all its redirects.
   mutable std::atomic<uint64_t> read_rpcs{0}, create_rpcs{0}, duplicates{0}, rejected{0};  // Local counters only.
@@ -53,6 +56,7 @@ class InodeClient::Impl : public ReadTransport {
   std::chrono::steady_clock::time_point sampled{};  // Local monotonic receipt time.
   FilesystemInfo filesystem;                        // Verified before opening the peer transport.
   std::unique_ptr<kytestore::Sdk> blob;             // Outlives the peer transport.
+  kytestore::BlobSdkRuntime runtime;                // Same worker pool and reservations as the direct data handles.
   kytestore::PeerConnection peer;                   // Read-only membership excludes SDKs from the writer index.
   ShardRoutes routes{peer};                         // Same placement policy as the NM, including temporary owners.
   mutable DataReader data;                          // Releases cached readers before the Blob SDK.
@@ -309,7 +313,7 @@ class InodeClient::Impl : public ReadTransport {
   }
   Status ReadData(uint16_t shard, const Request& req, Reply& result, ExtentTicket ticket, bool refresh = false) const {
     if (result.extents.empty()) return {};
-    // The SDK queue, never the Peer completion thread, waits for Blob IO.
+    // The SDK queue waits for Blob IO after the Peer completion callback returns.
     // A retired address gets exactly one fresh location lookup and direct CS read.
     auto s = data.Read(
         *blob, filesystem, shard, req, result, batches,
@@ -392,10 +396,10 @@ class InodeClient::Impl : public ReadTransport {
             if (ticket.hit) return Status{};
           }
           Count(op, batch);
-          if (read) return peer.Call(owner, mapping.Encode(shard, *read, locate, ticket), response);
-          return peer.Call(owner, wire, response);
+          if (read) return components::PeerCall(peer, owner, mapping.Encode(shard, *read, locate, ticket), response);
+          return components::PeerCall(peer, owner, wire, response);
         },
-        [](auto delay) { std::this_thread::sleep_for(delay); }, retry != nullptr);
+        [](auto delay) { kytestore::BlobSdkEvent{}.WaitFor(delay); }, retry != nullptr);
     if (!s.ok()) {
       if (read)
         tokens->Forget(shard);
@@ -633,34 +637,44 @@ Status InodeClient::Open(const Options& o) {
   Resources r;
   auto size = SizeResources(o, AvailableResources(), false, r);
   if (!size.ok()) return size;
-  auto next = std::make_unique<Impl>(r);
-  next->options = o;
+  std::unique_ptr<kytestore::Sdk> blob;
+  FilesystemInfo filesystem;
+  kytestore::BlobSdkRuntime runtime;
   kytestore::SdkOptions opts;
   opts.coordinator_endpoints = o.coordinator_endpoints;
   r.ConfigureBlob(opts);
-  auto s = format::Connect(opts, o.namespace_id, next->blob, &next->filesystem);
+  auto s = format::Connect(opts, o.namespace_id, blob, &filesystem);
   if (!s.ok()) return s;
-  if (o.shard_count && o.shard_count != next->filesystem.shard_count)
+  if (o.shard_count && o.shard_count != filesystem.shard_count)
     return {KYTESTORE_CONFLICT, "SDK shard count differs from the NeoFS superblock"};
+  s = blob->GetRuntime(runtime);
+  if (!s.ok()) return s;
+  auto next = std::make_unique<Impl>(r, std::move(runtime));
+  next->blob = std::move(blob);
+  next->filesystem = std::move(filesystem);
+  next->options = o;
   next->options.shard_count = next->filesystem.shard_count;
   next->routes.SetCount(next->options.shard_count);
   s = RegisterPeer(o.namespace_id, [&] {
-    return next->peer.OpenWithBackgroundRoutes(
-        *next->blob, Scope(next->options), r.MakePeerOptions(next->options),
-        [](uint64_t, std::string_view, std::string&) { return Error(KYTESTORE_UNSUPPORTED); },
-        kytestore::ShardPlacement{{0}});
+    return components::RuntimeCall(next->runtime, [&] {
+      return next->peer.OpenOnRuntime(
+          *next->blob, Scope(next->options), r.MakePeerOptions(next->options),
+          [](uint64_t, std::string_view, std::string&) { return Error(KYTESTORE_UNSUPPORTED); },
+          kytestore::ShardPlacement{{0}});
+    });
   });
   if (s.ok()) {
     auto* impl = next.get();
-    next->tokens = std::make_unique<ClientTokens>(next->peer, next->routes, r.client.extent_cache_capacity_bytes,
-                                                  [impl](size_t count, const auto& work) {
-                                                    impl->batches.Parallel(count, [&](size_t i) {
-                                                      work(i);
-                                                      return Status{};
-                                                    });
-                                                  });
+    next->tokens =
+        std::make_unique<ClientTokens>(next->runtime, next->peer, next->routes, r.client.extent_cache_capacity_bytes,
+                                       [impl](size_t count, const auto& work) {
+                                         impl->batches.Parallel(count, [&](size_t i) {
+                                           work(i);
+                                           return Status{};
+                                         });
+                                       });
     next->writer = std::make_unique<DataWriter>(
-        *impl->blob, impl->filesystem, impl->routes, impl->tokens->Opens(), r,
+        impl->runtime, *impl->blob, impl->filesystem, impl->routes, impl->tokens->Opens(), r,
         [impl](uint16_t shard, const Request& req, Reply& reply, std::span<const Inode> files) {
           return impl->Send(shard, req.op, false, EncodeForShard(shard, req), reply, nullptr, nullptr,
                             {.files = files});
@@ -744,9 +758,9 @@ Status InodeClient::GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const {
       impl_->filesystem, sequence, [&](auto& current) { return impl_->routes.Member(0, current); },
       [&](uint64_t owner, const auto& request, std::string& reply) {
         ++impl_->peer_rpcs;
-        return impl_->peer.Call(owner, request, reply);
+        return components::PeerCall(impl_->peer, owner, request, reply);
       },
-      [](auto delay) { std::this_thread::sleep_for(delay); }, target, value);
+      [](auto delay) { kytestore::BlobSdkEvent{}.WaitFor(delay); }, target, value);
   static const auto period = [] {
     auto* value = std::getenv("NEOFS_SPACE_TRACE_EVERY");
     return value ? std::strtoul(value, nullptr, 10) : 0ul;
@@ -1259,6 +1273,8 @@ Status InodeClient::GetStats(uint16_t shard, Stats& out) const {
   out = next;
   return {};
 }
+kytestore::BlobSdkRuntime InodeClient::Runtime() const { return impl_ ? impl_->runtime : kytestore::BlobSdkRuntime{}; }
+
 uint64_t InodeClient::PeerId() const { return impl_ ? impl_->peer.Info().sdk_id : 0; }
 components::Admission& InodeClient::WorkBudget() { return impl_->admission; }
 ClientStats InodeClient::GetClientStats() const {

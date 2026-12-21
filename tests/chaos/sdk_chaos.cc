@@ -60,7 +60,13 @@ class Peers final : public DiskContract {
     if (fault_ == Fault::HandleBudget) {
       options.max_memory_bytes = 256U << 10;
     } else {
-      options.cpu_budget = 1 + seed % 4;  // Replay inline control, single-loop and concurrent schedules.
+      options.cpu_budget = 1 + seed % 4;  // Replay single-loop and concurrent schedules.
+    }
+    if (fault_ == Fault::MultiReadCrc) {
+      // A corrupt merged run requires a reconnect and individual retries. Keep the
+      // 150 ms slow-source fault out of this integrity and range-isolation trial.
+      options.read_source_timeout_ms = 1000;
+      options.read_timeout_ms = 3000;
     }
     if (fault_ == Fault::PendingRemoval) options.request_timeout_ms = 250;
     if (fault_ == Fault::DiskRetryStorm) options.read_source_cooldown_ms = kStormCooldownMs;
@@ -322,7 +328,10 @@ class Peers final : public DiskContract {
         if (fault_ == Fault::MultiReadCrc) {
           Require(result.code == KYTESTORE_CRC_FAILED && ranges[1].status.code == result.code &&
                       !ranges[1].bytes_read && merged_crc_ == 1,
-                  "merged CRC failure was not localized to its bad range");
+                  std::string("merged CRC failure was not localized to its bad range, batch=") +
+                      kytestore_status_label(result.code) + " range=" + kytestore_status_label(ranges[1].status.code) +
+                      " bytes=" + std::to_string(ranges[1].bytes_read) +
+                      " merged=" + std::to_string(merged_crc_.load()));
         } else {
           Check(result, "replacement read map");
         }

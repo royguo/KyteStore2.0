@@ -124,7 +124,7 @@ Status Journal::ReadContents(std::span<ContentRead> requests, bool demand, const
       }
       if (!pending.empty() && pending.front().ref.segment == id) break;
     }
-    auto s = ReadSegments(read_pool_, parallelism, wave);
+    auto s = ReadSegments(helpers_, parallelism, wave);
     if (!s.ok()) return s;
     for (auto& read : wave) {
       auto count = read.items;

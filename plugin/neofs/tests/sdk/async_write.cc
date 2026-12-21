@@ -3,8 +3,10 @@
 #include <stdexcept>
 
 #include "../check.h"
+#include "components/runtime_loop.h"
 #include "components/timed_worker.h"
 #include "resources.h"
+#include "runtime.h"
 #include "sdk/io/write_queue.h"
 
 namespace neofs::test {
@@ -46,13 +48,14 @@ static void OrderAndBackpressure() {
   limits.settings.async_write_depth = 4;
   OpenToken a{1ull << 16, kSingleWriterToken | 7}, b{(1ull << 16) | 1, kSingleWriterToken | 8};
   auto pending = std::make_shared<PendingWrites>();
-  std::promise<void> entered, release;
+  std::promise<void> entered;
+  kytestore::BlobSdkEvent release;
   int calls = 0;
-  WriteQueue q(limits, [&](OpenToken file, std::span<const WriteRange> rows) -> Status {
+  WriteQueue q(OneWorker(), limits, [&](OpenToken file, std::span<const WriteRange> rows) -> Status {
     if (file.token == b.token) return {};
     if (++calls == 1) {
       entered.set_value();
-      release.get_future().wait();
+      OK(release.WaitFor(3s));
     } else if (calls == 3) {
       CHECK(rows.size() == 1 && rows[0].offset == 4 && rows[0].data == "patch");
     } else {
@@ -75,7 +78,7 @@ static void OrderAndBackpressure() {
   CHECK(q.Submit(a, 8, "x", pending, {}).get().code == KYTESTORE_BUSY);
   auto barrier = std::async(std::launch::async, [pending] { return pending->Wait(); });
   CHECK(barrier.wait_for(0ms) == std::future_status::timeout);
-  release.set_value();
+  release.Signal();
   OK(first.get());
   OK(next.get());
   OK(last.get());
@@ -87,7 +90,7 @@ static void OrderAndBackpressure() {
 }
 
 static void Timer() {
-  components::TimedWorker worker(2);
+  components::TimerQueue<components::RuntimeLoop> worker(2, OneWorker());
   std::promise<void> fired;
   auto done = fired.get_future();
   CHECK(worker.Post([] { CHECK(false); }, 1h));
@@ -103,7 +106,8 @@ static void DroppedFuture() {
   auto pending = std::make_shared<PendingWrites>();
   std::future<Status> last;
   {
-    WriteQueue q(stats, [](OpenToken, std::span<const WriteRange>) -> Status { throw std::runtime_error("lost"); });
+    WriteQueue q(OneWorker(), stats,
+                 [](OpenToken, std::span<const WriteRange>) -> Status { throw std::runtime_error("lost"); });
     CHECK(q.Submit({}, INT64_MAX, "x", pending, {}).get().code == KYTESTORE_INVALID_ARGUMENT);
     CHECK(q.Submit({}, 0, std::string(kMaxRangeBytes + 1, 'x'), pending, {}).get().code == KYTESTORE_REQUEST_TOO_LARGE);
     q.Submit({}, 0, "unobserved", pending, {});
@@ -113,7 +117,7 @@ static void DroppedFuture() {
   CHECK(pending->Wait().code == KYTESTORE_OUTCOME_UNKNOWN);
   OK(pending->Wait());
   stats.work_bytes = 64;
-  WriteQueue full(stats, [](OpenToken, auto) -> Status {
+  WriteQueue full(OneWorker(), stats, [](OpenToken, auto) -> Status {
     CHECK(false);
     return {};
   });

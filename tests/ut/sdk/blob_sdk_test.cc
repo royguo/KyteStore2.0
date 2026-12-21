@@ -7,8 +7,8 @@
 #include "kytestore/cpp/sdk.h"
 #include "sdk/core/blob_completion.h"
 #include "sdk/core/blob_disk_health.h"
-#include "sdk/core/blob_io_plan.h"
 #include "sdk/core/blob_read_health.h"
+#include "sdk/runtime/blob_io_plan.h"
 #include "ut/common/blob_test_client.h"
 
 namespace kytestore::tests::blob_sdk {
@@ -417,14 +417,21 @@ int Entry(int, char**) {
   using Plan = blob::BlobIoPlan;
   static_assert(Plan::Resolve(0, 0, 0, 0, 0).threads == 2);
   constexpr auto constrained = Plan::Resolve(8, 64ULL << 20, 8ULL << 20, 128, 0);
-  static_assert(constrained.threads == 2);
-  static_assert(constrained.PerDisk(true, 128, 0, 0).lanes == 12);
+  static_assert(constrained.threads == 3);
+  // A minimal client can share a single loop with an ordinary Linux thread stack.
+  constexpr auto tiny = Plan::Resolve(1, 16ULL << 20, 8ULL << 20, 32, 0);
+  static_assert(tiny.threads == 1);
+  static_assert(Plan::Resolve(2, 16ULL << 20, 8ULL << 20, 32, 0).threads == 1);
+  static_assert(!Plan::Resolve(1, 16ULL << 20, 8ULL << 20, 32, 2).threads);
+  static_assert(!Plan::Resolve(1, 12ULL << 20, 8ULL << 20, 32, 1).threads);
+  static_assert(!Plan::Resolve(1, UINT64_MAX, UINT64_MAX, 32, 1).threads);
+  static_assert(constrained.PerDisk(true, 128, 0, 0).lanes == 18);
   static_assert(constrained.PerDisk(true, 128, 0, 0).idle_us == 1000000);
   static_assert(constrained.PerDisk(true, 128, 0, UINT32_MAX).idle_us == 1000ULL * UINT32_MAX);
-  static_assert(Plan::Resolve(24, 0, 8ULL << 20, 128, 0).threads == 23);
-  static_assert(Plan::Resolve(24, 0, 8ULL << 20, 128, 24).threads == 0);
-  static_assert(Plan::Resolve(2, 0, 0, 0, 0).control && Plan::Resolve(2, 0, 0, 0, 0).threads == 1);
-  static_assert(!Plan::Resolve(1, 0, 0, 0, 0).control && Plan::Resolve(1, 0, 0, 0, 0).threads == 1);
+  static_assert(Plan::Resolve(24, 0, 8ULL << 20, 128, 0).threads == 24);
+  static_assert(Plan::Resolve(24, 0, 8ULL << 20, 128, 25).threads == 0);
+  static_assert(Plan::Resolve(2, 0, 0, 0, 0).threads == 2);
+  static_assert(Plan::Resolve(1, 0, 0, 0, 0).threads == 1);
   static_assert(Plan::Workers(23, 128, 24) == 8);
   static_assert(Plan::Workers(23, 128, 25) == 9);
   static_assert(Plan::Workers(23, 3, 3) == 2);
@@ -485,7 +492,16 @@ int Entry(int, char**) {
     pool.max_memory_bytes = 512ULL << 20;
     pool.connections_per_disk = lanes;
     pool.connection_idle_timeout_ms = 37;
+    BlobSdkRuntime::Plan preview{};
+    assert(Sdk::PlanRuntime(pool, preview).ok());
     assert(bounded.Initialize(pool).ok());
+    BlobSdkRuntime runtime;
+    BlobSdkRuntime::Stats snapshot{};
+    assert(bounded.GetRuntime(runtime).ok() && runtime.GetStats(snapshot).ok());
+    assert(snapshot.plan.io_threads == preview.io_threads && snapshot.plan.control_threads == preview.control_threads);
+    assert(snapshot.plan.workers_per_disk == preview.workers_per_disk &&
+           snapshot.plan.connections_per_disk == preview.connections_per_disk);
+    assert(!snapshot.io_threads && !snapshot.control_threads && !snapshot.plugin_tasks);
     std::string text;
     assert(bounded.GetConfigJson(text).ok());
     assert(text.find(R"("name":"connection-idle-timeout-ms","value":"37")") != text.npos);

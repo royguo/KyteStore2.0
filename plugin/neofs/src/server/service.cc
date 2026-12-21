@@ -3,7 +3,6 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
-#include <thread>
 
 #include "format/aligned_batch.h"
 #include "format/direct.h"
@@ -26,15 +25,15 @@ Status Service::Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchang
 }
 void Service::Stop() {
   ready_ = false;
-  std::lock_guard lock(confirmation_);
+  std::unique_lock lock(mutex_);
+  confirmed_.wait(lock, [this] { return !checking_; });
   confirm_ = {};
 }
 // Hold the queue mutex from successful confirmation to enqueue. A cold RPC
 // releases it, leaving a revocable job visible until the response is checked.
 Status Service::Confirm(Inode id, Job& job, std::unique_lock<std::mutex>& lock) {
   if (id == kRoot || !IsStriped(id) || static_cast<uint16_t>(id) == shard_ || directory_->Confirmed(id)) return {};
-  std::unique_lock gate(confirmation_, std::try_to_lock);
-  if (!gate || !confirm_ || !Healthy()) return Error(KYTESTORE_UNAVAILABLE);
+  if (checking_ || !confirm_ || !Healthy()) return Error(KYTESTORE_UNAVAILABLE);
   checking_ = &job;
   lock.unlock();
   Status s;
@@ -45,6 +44,7 @@ Status Service::Confirm(Inode id, Job& job, std::unique_lock<std::mutex>& lock) 
   }
   lock.lock();
   checking_ = nullptr;
+  if (!ready_) confirmed_.notify_all();
   if (!s.ok()) return s;
   if (job.revoked || !directory_ || !Healthy()) return Error(KYTESTORE_UNAVAILABLE);
   directory_->Remember(id);
@@ -128,9 +128,9 @@ bool Service::Recover(const Status& reason, PublishedPrefix expected) {
   }
   retired.reset();
   for (auto delay : {0, 250, 1000}) {
-    if (delay) std::this_thread::sleep_for(milliseconds(delay));
+    if (delay) kytestore::BlobSdkEvent{}.WaitFor(milliseconds(delay));
     if (!Healthy() || !backend_.HeadConfirmed()) return false;
-    auto fresh = std::make_unique<FileSystem>(config_, backend_);
+    auto fresh = std::make_unique<FileSystem>(config_, backend_, helpers_);
     // Replay only the published prefix. Open always publishes a distinct checkpoint
     // under the same MS fence. Never retry a mutation or append to a suspect tail.
     auto s = fresh->Open(expected);
@@ -283,11 +283,11 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
     // Contention with maintenance or a different edit occurs before the
     // first command. Only this rejection is safe for transport retry.
     const bool remove = Removal(edit.op);
-    std::unique_lock<std::mutex> selected;
+    std::unique_lock<SlotGate> selected;
     size_t slot = 0;
     for (size_t i = remove ? 1 : 0; i < (remove ? kEditSlots : 1); ++i) {
       auto& candidate = edits_[i];
-      std::unique_lock guard(candidate.mutex, std::try_to_lock);
+      std::unique_lock guard(candidate.gate, std::try_to_lock);
       if (!guard) continue;
       // Repeated retries against one offline stripe must not consume every
       // slot. Only a retry on the same binding can inherit its recovery work.
@@ -362,7 +362,7 @@ Status Service::Maintain(bool* more, bool* contended) {
   Status recovery;
   if (!shard_) {
     for (size_t slot = 0; slot < kEditSlots; ++slot) {
-      std::unique_lock guard(edits_[slot].mutex, std::try_to_lock);
+      std::unique_lock guard(edits_[slot].gate, std::try_to_lock);
       if (!guard) {
         if (!slot) recovery = Error(KYTESTORE_BUSY);
         continue;
@@ -391,7 +391,7 @@ Status Service::Submit(Job& local, bool* contended) {
   }
   if (contended) *contended = !queue_.empty();
   queue_.push_back(&local);
-  if (gathering_ && !policy_.Wait(queue_).count()) queue_.front()->wake.notify_one();
+  if (gathering_ && !policy_.Wait(queue_).count()) queue_.front()->wake.notify_all();
   local.wake.wait(lock, [&] { return local.done || queue_.front() == &local; });
   if (!local.done) {
     // A cross-shard rename may temporarily block unrelated file operations.
@@ -402,7 +402,7 @@ Status Service::Submit(Job& local, bool* contended) {
     if (!local.revoked && directory_ && local.request.op != Op::Maintain &&
         directory_->BlockedByGlobalEdit(local.request.op)) {
       queue_.pop_front();
-      if (!queue_.empty()) queue_.front()->wake.notify_one();
+      if (!queue_.empty()) queue_.front()->wake.notify_all();
       return Error(KYTESTORE_UNAVAILABLE);
     }
     // Wait at most once, releasing the mutex. A read wakes the leader as well, but cannot join the
@@ -410,7 +410,9 @@ Status Service::Submit(Job& local, bool* contended) {
     auto budget = policy_.Wait(queue_);
     if (budget.count()) {
       gathering_ = true;
-      local.wake.wait_for(lock, budget, [&] { return !policy_.Wait(queue_).count(); });
+      const auto until = std::chrono::steady_clock::now() + budget;
+      while (policy_.Wait(queue_).count() && std::chrono::steady_clock::now() < until)
+        local.wake.wait_until(lock, until);
       gathering_ = false;
     }
     std::array<Job*, GroupPolicy::kMaxJobs> group{};
@@ -423,9 +425,9 @@ Status Service::Submit(Job& local, bool* contended) {
     for (size_t i = 0; i < n; i++) {
       group[i]->done = true;
       queue_.pop_front();
-      if (i) group[i]->wake.notify_one();
+      if (i) group[i]->wake.notify_all();
     }
-    if (!queue_.empty()) queue_.front()->wake.notify_one();
+    if (!queue_.empty()) queue_.front()->wake.notify_all();
   }
   if (contended) *contended |= !queue_.empty();
   lock.unlock();

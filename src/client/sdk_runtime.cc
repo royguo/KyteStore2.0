@@ -44,7 +44,8 @@ class IoWorker {
     }();
     return key;
   }
-  explicit IoWorker(kytestore_io_pool& pool, bool local_aio) : pool_(pool), local_aio_(local_aio) {
+  explicit IoWorker(kytestore_io_pool& pool, bool local_aio)
+      : pool_(pool), index_(pool.workers.size()), local_aio_(local_aio) {
     fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd_ < 0) throw std::system_error(errno, std::generic_category());
   }
@@ -73,6 +74,7 @@ class IoWorker {
     else
       thread_.join();
   }
+  uint32_t Index() const { return index_; }
   static IoWorker* Local(const kytestore_io_pool* pool) {
     return current_ && &current_->pool_ == pool ? current_ : nullptr;
   }
@@ -112,7 +114,6 @@ class IoWorker {
     std::unique_ptr<Job> job(ptr);
     Fiber fiber;
     fiber.context.pool = &ptr->owner.pool_;
-    fiber.context.inline_control = ptr->owner.pool_.blob && !ptr->owner.pool_.control;
     const bool registered = photon::thread_setspecific(Key(), &fiber.context) == 0;
     job->run(job->arg, registered);
     if (registered) photon::thread_setspecific(Key(), nullptr);
@@ -183,6 +184,7 @@ class IoWorker {
 
   static inline thread_local IoWorker* current_ = nullptr;  // Confined to the owning OS thread.
   kytestore_io_pool& pool_;                                 // Alive for every admitted job.
+  const uint32_t index_;  // Stable within the owning pool, assigned before starting the thread.
   const bool local_aio_;
   std::mutex mutex_;
   std::condition_variable ready_;
@@ -250,8 +252,12 @@ kytestore_blob_worker_stats kytestore_io_pool_workers(const kytestore_io_pool* p
 }
 kytestore_status_t kytestore_io_post_blob(kytestore_io_pool* pool, kytestore_io_group group, size_t stack,
                                           kytestore_io_job job, void* arg) {
-  if (!pool || !pool->blob || !job || (group != kytestore_io_group::kRequests && group != kytestore_io_group::kUnits))
-    return KYTESTORE_INVALID_ARGUMENT;
+  if (!pool || !pool->blob || !job) return KYTESTORE_INVALID_ARGUMENT;
+  if (group == kytestore_io_group::kPlugin) {
+    if (auto* local = kytestore::client::IoWorker::Local(pool)) return local->Spawn(stack, job, arg);
+    return kytestore_io_post(pool, stack, job, arg);
+  }
+  if (group != kytestore_io_group::kRequests && group != kytestore_io_group::kUnits) return KYTESTORE_INVALID_ARGUMENT;
   const bool unit = group == kytestore_io_group::kUnits;
   auto* local = unit ? kytestore::client::IoWorker::Local(pool) : nullptr;
   // Child I/O can park independently without a round trip through another OS thread.
@@ -287,6 +293,10 @@ kytestore_status_t kytestore_io_post_on(kytestore_io_pool* pool, uint32_t index,
   if (index >= pool->workers.size()) return KYTESTORE_INVALID_ARGUMENT;
   return pool->workers[index]->Post(stack, job, arg, pool->shared_jobs);
 }
+uint32_t kytestore_io_current_worker(const kytestore_io_pool* pool) {
+  auto* local = kytestore::client::IoWorker::Local(pool);
+  return local ? local->Index() : UINT32_MAX;
+}
 kytestore_io_context* kytestore_io_current() {
   if (!photon::CURRENT) return nullptr;
   const auto key = kytestore::client::IoWorker::Key();
@@ -297,6 +307,18 @@ uint64_t kytestore_client_exchange_receipt_deadline(uint64_t until) {
   auto* task = kytestore_io_current();
   auto& clock = task ? task->receipt_deadline_us : native;
   return until == UINT64_MAX ? clock : std::exchange(clock, until);
+}
+int kytestore_io_wait_fd(int fd, bool writable, uint64_t us) {
+  if (!kytestore_io_current()) {
+    errno = EINVAL;
+    return -1;
+  }
+  // An always-ready socket or a zero-timeout reactor must not starve siblings.
+  photon::thread_yield();
+  if (!us) return 0;
+  int rc = writable ? photon::wait_for_fd_writable(fd, us) : photon::wait_for_fd_readable(fd, us);
+  if (!rc) return 1;
+  return errno == ETIMEDOUT ? 0 : -1;
 }
 void kytestore_io_park(kytestore_io_context* ctx, uint64_t us) {
   static_cast<photon::semaphore*>(ctx->waiter)->wait(1, us);

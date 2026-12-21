@@ -1,5 +1,7 @@
 #include "sdk/lease/client_tokens.h"
 
+#include "components/peer_call.h"
+
 namespace neofs::sdk::internal {
 Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, std::span<kytestore_status_t> codes) {
   ++heartbeats_;
@@ -32,7 +34,7 @@ Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, st
   if (!req.data.empty()) req.limit = kRenewChanges;
   const auto sent = TokenRenewal::Clock::now();
   kytestore::PeerResponse response;
-  status = peer_.Call(owner, EncodeForShard(shard, req), response);
+  status = components::PeerCall(peer_, owner, EncodeForShard(shard, req), response);
   Reply result;
   const auto proof = !reader ? 0 : req.limit == kRenewChanges ? kRenewChanges : kRenewReader;
   if (status.ok()) status = DecodeReply(response.View(), result, handles.size(), false, false, proof);

@@ -10,7 +10,7 @@
 #include "protocol/coordinator_rpc.h"
 #include "protocol/meta_catalog.h"
 #include "protocol/multi_read_chunk.h"
-#include "sdk/core/blob_io_plan.h"
+#include "sdk/runtime/blob_io_plan.h"
 
 namespace kytestore::tests::blob_peer {
 using Catalog = kyte::protocol::MetaCatalogWire;
@@ -180,6 +180,12 @@ void BlobPeers::Meta(int fd) {
     return;
   }
   ++map_reads_;
+  std::function<void()> map_hook;
+  {
+    std::lock_guard lock(gate_mutex_);
+    map_hook = map_hook_;
+  }
+  if (map_hook) map_hook();
   if (compare) {
     ++conditional_reads_;
   } else {

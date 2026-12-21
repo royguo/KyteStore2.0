@@ -10,9 +10,10 @@ struct CoordinatorClient::Exchange {
   std::vector<ChunkServerEndpoint> metas;  // Service endpoints returned for discovery.
 };
 CoordinatorClient::CoordinatorClient(std::vector<ChunkServerEndpoint> endpoints, CoordinatorTransport transport,
-                                     control::RetryOptions options)
+                                     control::RetryOptions options, protocol::ControlExchange topology)
     : peers_(control::Service::Coordinator, options),
       transport_(transport),
+      topology_(topology),
       configuration_(transport ? MembershipPolicy::ValidateEndpoints(endpoints)
                                : Result{Code::kInvalidArgument, "missing Coordinator transport"}) {
   peers_.ReplaceEndpoints(endpoints);

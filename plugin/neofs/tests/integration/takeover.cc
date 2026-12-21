@@ -9,6 +9,8 @@
 
 #include "../check.h"
 #include "kytestore/cpp/sdk.h"
+#include "protocol.h"
+#include "resources.h"
 
 namespace neofs::test {
 using namespace std::chrono_literals;
@@ -88,6 +90,68 @@ static void Distribution(Client& sdk, const Grants& owners, std::string path, Di
   for (const auto& row : result) OK(row.status);
   Report(sdk, owners, path, width >= 3);
 }
+// Normal SDK reads can fetch extents directly from CS. Also exercise the
+// NM's gather path by asking each owner to return the bytes in its reply.
+static void OwnerReads(Client& sdk, kytestore::PeerConnection& peer, const Grants& owners) {
+  FileInfo dir;
+  OK(sdk.Stat("/full", dir));
+  std::array<std::vector<unsigned>, 6> rows;
+  for (unsigned i = 0; i < 768; ++i) {
+    auto name = "part-" + std::to_string(i);
+    rows.at(Route(dir.inode, name, owners.size())).push_back(i);
+  }
+  std::vector<std::thread> callers;
+  for (uint16_t id = 0; id < owners.size(); ++id) {
+    callers.emplace_back([&, id] {
+      const auto& files = rows[id];
+      CHECK(!files.empty() && files.size() <= kMaxReadRpcItems);
+      Request request{Op::Read, dir.inode};
+      for (auto i : files) request.batch.emplace_back("part-" + std::to_string(i));
+      std::string bytes;
+      auto request_bytes = EncodeForShard(id, request);
+      // New read-only peers can precede the NM's next CO snapshot. Only
+      // retry the pre-admission refusal, never a decoded row or a lost reply.
+      Wait([&] {
+        auto s = peer.Call(owners[id].owner, request_bytes, bytes);
+        if (s.code == KYTESTORE_UNAVAILABLE) return false;
+        OK(s);
+        return true;
+      });
+      Reply reply;
+      OK(DecodeReply(bytes, reply, files.size()));
+      CHECK(reply.extents.empty() && reply.results.size() == files.size());
+      for (size_t i = 0; i < files.size(); ++i) {
+        OK(reply.results[i].status);
+        CHECK(reply.results[i].data == std::string(4096, char(files[i])));
+      }
+    });
+  }
+  for (auto& caller : callers) caller.join();
+}
+
+// Each phase keeps the same SDK sessions. Read all six shards while the
+// coordinator prepares, applies and releases six-way directory transactions.
+// The final phase routes every participant back into a colocated FIFO.
+static void ConcurrentWork(Client& a, Client& b, std::string_view phase) {
+  std::vector<std::thread> readers;
+  for (unsigned i = 0; i < 6; ++i) {
+    readers.emplace_back([&, i] {
+      for (unsigned n = i; n < 768; n += 6) {
+        std::string data;
+        OK(a.ReadFile("/full/part-" + std::to_string(n), data));
+        CHECK(data == std::string(4096, char(n)));
+      }
+    });
+  }
+  for (unsigned i = 0; i < 4; ++i) {
+    auto path = "/stripe-" + std::string(phase) + "-" + std::to_string(i);
+    Entry entry;
+    OK(b.Mkdir(path, entry, DirectoryOptions{6}));
+    Width(b, path, 6);
+    OK(b.Rmdir(path));
+  }
+  for (auto& thread : readers) thread.join();
+}
 static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   Options options;
   options.coordinator_endpoints = endpoint;
@@ -100,6 +164,14 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   connection.coordinator_endpoints = endpoint;
   OK(blob.Initialize(connection));
   auto initial = Owners(a, blob, 3);
+  options.shard_count = initial.size();
+  Resources r{};
+  OK(SizeResources(options, AvailableResources(), false, r));
+  kytestore::PeerConnection peer;
+  OK(peer.Open(
+      blob, Scope(options), r.MakePeerOptions(options),
+      [](uint64_t, std::string_view, std::string&) { return Error(KYTESTORE_UNSUPPORTED); },
+      kytestore::ShardPlacement{{0}}));
   auto barrier = [&](const char* phase) {
     std::ofstream(work / phase) << "ok";
     Wait([&] { return std::filesystem::exists(work / (std::string(phase) + ".continue")); });
@@ -109,6 +181,8 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   Distribution(a, initial, "/local", {1}, 1);
   Distribution(a, initial, "/parts", {}, 3);
   Distribution(a, initial, "/full", {6}, 6);
+  OwnerReads(a, peer, initial);
+  ConcurrentWork(a, b, "preferred");
   Entry info;
   const auto zero = Key(a, 0), three = Key(a, 3);
   const std::string payload(4096, 'A');
@@ -135,7 +209,12 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   std::string text;
   OK(a.GetConfigJson(text));
   CHECK(text.find("extent-cache-capacity-bytes") != text.npos && text.find("blob-max-inflight-rpcs") != text.npos);
+  CHECK(text.find("blob-workers-per-disk") != text.npos && text.find("blob-worker-limit") != text.npos);
+  CHECK(text.find("publication-workers") != text.npos);
   OK(a.GetMetricsText(text));
+  CHECK(text.find("kytestore_neofs_sdk_publication_workers_limit{") != text.npos);
+  CHECK(text.find("kytestore_neofs_sdk_blob_io_threads{") != text.npos);
+  CHECK(text.find("kytestore_neofs_sdk_blob_dispatchers_per_disk_peak{") != text.npos);
   CHECK(text.ends_with("# EOF\n") && text.find("kytestore_neofs_sdk_space_queries_total{") != std::string::npos);
   CHECK(a.GetClientStats().peer_rpcs == rpc && a.GetClientStats().space_cache_hits > 0);
   unsigned acknowledged = 0;
@@ -161,6 +240,8 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   for (unsigned i : {1, 2, 4, 5}) CHECK(initial[i].fence == failed[i].fence);
   Report(a, failed, "/parts", false);
   Report(a, failed, "/full", true);
+  OwnerReads(a, peer, failed);
+  ConcurrentWork(a, b, "takeover");
   OK(b.Mkdir("/during"));
   Width(a, "/during", 2);
   Width(a, "/parts", 3);
@@ -176,6 +257,8 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   CHECK(bytes == "after-fence");
   barrier("replace");
   auto restored = Owners(a, blob, 3);
+  OwnerReads(a, peer, restored);
+  ConcurrentWork(a, b, "failback");
   CHECK(restored[0].fence > failed[0].fence && restored[3].fence > failed[3].fence);
   CHECK(restored[0].owner == restored[3].owner && restored[0].owner != initial[0].owner);
   Width(a, "/during", 2);
@@ -183,7 +266,9 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   CHECK(bytes == "after-fence");
   OK(a.CloseFile(handle));
   barrier("kill");
-  Owners(a, blob, 1);
+  auto alone = Owners(a, blob, 1);
+  OwnerReads(a, peer, alone);
+  ConcurrentWork(a, b, "alone");
   OK(b.Mkdir("/alone"));
   Width(a, "/alone", 1);
   Width(a, "/parts", 3);
@@ -203,7 +288,8 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
            usage.user_bytes == 3 * 768 * 4096 + 11 + 5 + std::to_string(acknowledged).size() &&
            usage.directory_count == 5;
   });
-  std::puts("takeover verified nodes=3,2,3,1 shards=6 stale_grants=rejected reads=768");
+  barrier("alone");
+  std::puts("takeover verified nodes=3,2,3,1 shards=6 stale_grants=rejected sdk_reads=3840 nm_reads=3072 removals=16");
 }
 }  // namespace neofs::test
 int main(int argc, char** argv) {

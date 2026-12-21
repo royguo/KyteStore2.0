@@ -13,26 +13,20 @@ int Entry(int argc, char** argv) {
   std::filesystem::create_directories(argv[1]);
   Sdk sdk;
   assert(sdk.InitializeFromFile(path).code == KYTESTORE_NOT_FOUND);
-  for (const auto invalid : {"unknown: 3",
-                             "coordinator-endpoints: []",
-                             "coordinator-endpoints: [bad-address]",
-                             "coordinator-endpoints: coordinator:9\ncpu-budget: 2\nio-threads: 2",
-                             "coordinator-endpoints: coordinator:9\ncpu-budget: 2\nio-threads: 3",
-                             "coordinator-endpoints: coordinator:9\ncpu-budget: 1\nmax-memory-bytes: 128",
-                             "coordinator-endpoints: coordinator:9\ncpu-budget: -1",
-                             "coordinator-endpoints: coordinator:9\nio-threads: 999",
-                             "io-threads: 1\nio-threads: 2",
-                             "coordinator-endpoints: coordinator:9\n---\n{}",
-                             "io-threads: [1]",
-                             "- not-a-mapping",
-                             "coordinator-endpoints: 'coordinator:9'\nconnections-per-disk: -1",
-                             "coordinator-endpoints: 'coordinator:9'\ntransport-protocol: UDP",
-                             "coordinator-endpoints: 'coordinator:9'\nconnection-idle-timeout-ms: -1",
-                             "coordinator-endpoints: 'coordinator:9'\nconnection-idle-timeout-ms: 4294967296",
-                             "coordinator-endpoints: 'coordinator:9'\nread-timeout-ms: 4294967296",
-                             "coordinator-endpoints: 'coordinator:9'\nrdma-max-sge: -1",
-                             "coordinator-endpoints: 'coordinator:9'\nrdma-direct-depth: 4294967296",
-                             "coordinator-endpoints: 'coordinator:9'\nrdma-direct-depth: many"}) {
+  for (const auto invalid :
+       {"unknown: 3", "coordinator-endpoints: []", "coordinator-endpoints: [bad-address]",
+        "coordinator-endpoints: coordinator:9\ncpu-budget: 2\nio-threads: 3",
+        "coordinator-endpoints: coordinator:9\ncpu-budget: 1\nmax-memory-bytes: 128",
+        "coordinator-endpoints: coordinator:9\ncpu-budget: -1", "coordinator-endpoints: coordinator:9\nio-threads: 999",
+        "io-threads: 1\nio-threads: 2", "coordinator-endpoints: coordinator:9\n---\n{}", "io-threads: [1]",
+        "- not-a-mapping", "coordinator-endpoints: 'coordinator:9'\nconnections-per-disk: -1",
+        "coordinator-endpoints: 'coordinator:9'\ntransport-protocol: UDP",
+        "coordinator-endpoints: 'coordinator:9'\nconnection-idle-timeout-ms: -1",
+        "coordinator-endpoints: 'coordinator:9'\nconnection-idle-timeout-ms: 4294967296",
+        "coordinator-endpoints: 'coordinator:9'\nread-timeout-ms: 4294967296",
+        "coordinator-endpoints: 'coordinator:9'\nrdma-max-sge: -1",
+        "coordinator-endpoints: 'coordinator:9'\nrdma-direct-depth: 4294967296",
+        "coordinator-endpoints: 'coordinator:9'\nrdma-direct-depth: many"}) {
     std::ofstream(path) << invalid;
     assert(sdk.InitializeFromFile(path).code == KYTESTORE_INVALID_ARGUMENT);
   }
@@ -68,12 +62,16 @@ int Entry(int argc, char** argv) {
   assert(json.find(R"("name":"connections-per-disk","value":"8")") != json.npos);
   assert(json.find(R"("name":"connection-idle-timeout-ms","value":"1000")") != json.npos);
   std::ofstream(path, std::ios::app) << "cpu-budget: 4\nconnection-idle-timeout-ms: 0\n";
+  Sdk implicit;
+  assert(implicit.InitializeFromFile(path).ok() && implicit.GetConfigJson(json).ok());
+  assert(json.find(R"("name":"io-threads","value":"4")") != json.npos);
+  std::ofstream(path, std::ios::app) << "io-threads: 4\n";
   Sdk budget;
   assert(budget.InitializeFromFile(path).ok());
   assert(budget.GetConfigJson(json).ok());
-  assert(json.find(R"("name":"control-threads","value":"1")") != json.npos);
+  assert(json.find(R"("name":"control-threads","value":"0")") != json.npos);
   assert(json.find(R"("name":"worker-limit","value":"4")") != json.npos);
-  assert(json.find(R"("name":"connections-per-disk","value":"18")") != json.npos);
+  assert(json.find(R"("name":"connections-per-disk","value":"24")") != json.npos);
   assert(json.find(R"("name":"connection-idle-timeout-ms","value":"1000")") != json.npos);
   std::ofstream(path) << "coordinator-endpoints: '127.0.0.1:1'\nconnection-idle-timeout-ms: 4567\n"
                       << "cpu-budget: 6\nmax-memory-bytes: 536870912\nmax-inflight-rpcs: 3\nconnections-per-disk: 2\n";
