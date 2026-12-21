@@ -22,10 +22,10 @@ from postgres_fixture import private_database
 from temporary_postgres import TemporaryPostgres
 
 
-def parallel_trial(client, address, dest):
+def parallel_trial(client, address, dest, io_bytes):
     """Use the distributed launcher with two small SDKs and a shared wall clock."""
     profile = dict(shards=3, processes=2, file_mib=32, slot_seconds=20, trace_every=32,
-                   sdk=dict(SDK_CPUS=2, SDK_MEMORY_MIB=1024, READ_WORKERS=2))
+                   sdk=dict(SDK_CPUS=2, SDK_MEMORY_MIB=1024, IO_BYTES=io_bytes))
     params = argparse.Namespace(binary=client, coordinator=address, report=dest, client=0, run="parallel",
                                 ip="127.0.0.1")
     for name, depth in (("seed", 1), ("randread", 8), ("seqread", 1), ("randwrite", 4),
@@ -51,7 +51,8 @@ def run(args, work):
     dest.mkdir(parents=True, exist_ok=False)
     with ExitStack() as stack:
         env = stack.enter_context(private_database(stack.enter_context(TemporaryPostgres()).env))
-        env.update(NEOFS_BENCH_SDK_CPUS="2", NEOFS_BENCH_SDK_MEMORY_MIB="1536", NEOFS_BENCH_READ_WORKERS="2",
+        env.update(NEOFS_BENCH_SDK_CPUS="2", NEOFS_BENCH_SDK_MEMORY_MIB="1536",
+                   NEOFS_BENCH_IO_BYTES=str(args.random_io_kib << 10),
                    NEOFS_DIRECT_TRACE_EVERY="64", TMPDIR=str(work))
         if args.async_write_depth:
             env["NEOFS_BENCH_ASYNC_WRITES"] = "1"
@@ -86,7 +87,7 @@ def run(args, work):
         else:
             raise RuntimeError("NM readiness deadline")
         if args.parallel:
-            parallel_trial(client, cluster.address, dest)
+            parallel_trial(client, cluster.address, dest, args.random_io_kib << 10)
             cluster.check_live()
             return
         env["NEOFS_BENCH_NM_STATS"] = "1"
@@ -148,6 +149,8 @@ if __name__ == "__main__":
     parser.add_argument("--parallel", action="store_true", help="two SDK processes using 32 MiB files")
     parser.add_argument("--rtc-workers", type=int, choices=(1, 2), default=1,
                         help="RTC workers per local CS, with eight partitions for the two-worker run")
+    parser.add_argument("--random-io-kib", type=int, choices=(4, 64), default=4,
+                        help="block size for random read and write only (default 4 KiB)")
     parser.add_argument("--read-depth", type=int, choices=range(1, 129), metavar="1..128",
                         help="outstanding PReadAsync requests in the random read window (default 16)")
     parser.add_argument("--async-write-depth", type=int, choices=range(1, 65), metavar="1..64",

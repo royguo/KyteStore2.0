@@ -295,8 +295,8 @@ def parse_args(argv=None):
             args.batch = 16
     if args.async_read_windows is not None and (not args.async_read or not 1 <= args.async_read_windows <= 100):
         parser.error("--async-read-windows requires --async-read and 1..100 windows")
-    if args.async_read_workers is not None and (not args.async_read or not 1 <= args.async_read_workers <= 16):
-        parser.error("--async-read-workers requires --async-read and 1..16 workers")
+    if args.async_read_workers is not None and (not args.async_read or not 1 <= args.async_read_workers <= 32):
+        parser.error("--async-read-workers requires --async-read and 1..32 workers")
     if args.async_read:
         jobs, depth, seconds = args.async_read
         if (args.streams not in (*INGEST_MODES, "append") or not 1 <= args.files <= 256 or

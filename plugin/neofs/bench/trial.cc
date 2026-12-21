@@ -19,7 +19,7 @@
 namespace neofs::sdk::bench {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
-static constexpr unsigned block = 4096;
+static constexpr unsigned stamp = 4096;
 static constexpr unsigned large = 1 << 20;
 static constexpr unsigned small = 16 << 10;
 static uint64_t Us(Clock::time_point from) {
@@ -86,7 +86,7 @@ struct Sample {
 // Repeated writes of one block in a phase have identical bytes.
 static void Fill(std::string& bytes, uint64_t file, uint64_t offset, uint32_t size, uint64_t generation) {
   bytes.assign(size, static_cast<char>(31 + (file + generation) % 193));
-  for (uint32_t i = 0; i < size; i += block) {
+  for (uint32_t i = 0; i < size; i += stamp) {
     uint64_t tag[] = {file, offset + i, generation};
     std::memcpy(bytes.data() + i, tag, std::min<size_t>(sizeof(tag), size - i));
   }
@@ -104,6 +104,9 @@ static int Trial(int argc, char** argv) {
              seconds = std::stoul(argv[7]), batch = std::stoul(argv[8]);
   const auto epoch = std::stoll(argv[9]);
   const bool seed = phase == "seed", ingest = phase == "ingest", rw = phase == "randwrite", rr = phase == "randread";
+  // Keep seed data and its verification stamps identical between IO sizes.
+  const auto block = rr || rw ? EnvironmentNumber("NEOFS_BENCH_IO_BYTES", stamp) : stamp;
+  Require(block == stamp || block == 65536, "io-bytes");
   const bool seqr = phase == "seqread", seqw = phase == "seqwrite";
   Require((seed || ingest || rw || rr || seqr || seqw) && jobs && jobs <= 64 && depth && depth <= (rr ? 128 : 64) &&
               (!rr || jobs * depth <= kMaxReadBatch) && (rw || rr || depth == 1) && mib && mib <= 16384 && seconds &&
@@ -131,6 +134,7 @@ static int Trial(int argc, char** argv) {
   const auto width = rw && !queued ? jobs * depth : jobs;
   Require(rr || width <= sdk.GetClientStats().max_calls, "synchronous admission");
   uint64_t size = mib * large;
+  Require(!rw || queued || size / block >= depth, "write-depth");
   std::vector<FileHandle> handles(jobs);
   if (seed || ingest)
     Check(sdk.MkdirAll(dir, {.stripe_count = fs.shard_count}), "mkdir");
@@ -316,6 +320,10 @@ static int Trial(int argc, char** argv) {
       phase.c_str(), wall, elapsed, jobs, depth, mib, sum.ops, sum.calls, sum.bytes, sum.total_us, sum.max_us);
   std::printf(",\"read_workers\":%u,\"write_workers\":%u,\"batch_parallelism\":%u", after.settings.async_read_workers,
               after.settings.async_write_workers, after.parallelism);
+  if (rr || rw) std::printf(",\"io_bytes\":%u", block);
+  std::printf(",\"blob_workers\":%u,\"blob_max_inflight_rpcs\":%u,\"publication_workers\":%u",
+              after.settings.connections.blob_io_threads, after.settings.connections.blob_max_inflight_rpcs,
+              after.settings.publication_workers);
   std::printf(",\"final_fsync_us\":%lu", rw || seqw ? elapsed - foreground : 0);
 #define NEOFS_FIELD(name) std::printf(",\"" #name "\":%lu", after.name - before.name)
   NEOFS_FIELD(peer_rpcs);

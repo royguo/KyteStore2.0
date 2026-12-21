@@ -25,8 +25,12 @@ def plan(profile):
     jobs = phases[0]["jobs"]
     for key in ("READ_WORKERS", "WRITE_WORKERS", "BATCH_PARALLELISM"):
         value = sdk.get(key, 0)
-        if type(value) is not int or not 0 <= value <= 16:
-            raise ValueError(f"{key} must be 0 (automatic) or 1..16")
+        maximum = 16 if key == "BATCH_PARALLELISM" else 32
+        if type(value) is not int or not 0 <= value <= maximum:
+            raise ValueError(f"{key} must be 0 (automatic) or 1..{maximum}")
+    io_bytes = sdk.get("IO_BYTES", 4096)
+    if type(io_bytes) is not int or io_bytes not in (4096, 65536):
+        raise ValueError("IO_BYTES must be 4096 or 65536")
     async_writes = str(sdk.get("ASYNC_WRITES", 0))
     # The NM shard count is fixed at format time. A single CS disk can
     # serve data from many metadata shards on both short and full trials.
@@ -53,7 +57,7 @@ def plan(profile):
             raise ValueError(f"invalid SDK admission for {phase}")
         out.append({**p, "offset_s": i * slot, "seconds": measurement,
                     "outstanding_per_host": workers * p["jobs"] * p["depth"]})
-    return dict(seed_gib=clients * workers * jobs * profile["file_mib"] // 1024,
+    return dict(random_io_bytes=io_bytes, seed_gib=clients * workers * jobs * profile["file_mib"] // 1024,
                 processes=workers * clients, seconds=len(out) * slot, windows=out)
 
 
