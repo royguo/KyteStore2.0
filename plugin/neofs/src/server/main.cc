@@ -65,6 +65,7 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   // A durable group may span several physical writes. Keep these bounded inside the peer timeout,
   // leaving time to fail closed on an ambiguous append rather than resubmitting it.
   options.write_timeout_ms = 3000;
+  registration::ObserveServer(registry, c, r);
   registry.Observe("blob-memory-bytes", options.max_memory_bytes, uint64_t{0}, "runtime", "Managed Blob SDK budget.")
       .Unit("bytes")
       .Default("auto")

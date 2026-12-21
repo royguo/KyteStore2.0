@@ -152,16 +152,11 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
   if (c.per_peer > c.max_outbound || c.max_outbound > kMaxSockets)
     return {KYTESTORE_INVALID_ARGUMENT, "per_peer must fit max_outbound and both must be at most 4096"};
 
-  const auto blob_mib = plan.work_bytes / (2 * kMiB);
   if (c.blob_connections_per_disk > KYTESTORE_BLOB_MAX_CONNECTIONS_PER_DISK ||
       (c.blob_max_inflight_rpcs && c.blob_connections_per_disk > c.blob_max_inflight_rpcs))
     return {KYTESTORE_INVALID_ARGUMENT, "blob_connections_per_disk must fit blob_max_inflight_rpcs (maximum 65536)"};
-  if (plan.server && !c.blob_io_threads) {
-    // NM keeps a smaller event loop pool for metadata. Blob owns the RPC
-    // budget for both clients, including explicitly limited NM deployments.
-    c.blob_io_threads = std::min<uint64_t>({lanes, std::max(2u, (lanes + 1) / 2), 4, blob_mib / 12});
-    if (c.blob_max_inflight_rpcs) c.blob_io_threads = std::min(c.blob_io_threads, c.blob_max_inflight_rpcs);
-  }
+  // Both roles use the same physical RPC window and disk lane planner.
+  // Shard count does not multiply the IO workers or the socket budget.
   plan.blob_cpu_budget = plan.cores;
   kytestore::SdkOptions opts;
   plan.ConfigureBlob(opts);
@@ -171,12 +166,11 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
   c.blob_io_threads = runtime.io_threads;
   // A per-disk override is also a minimum for an unspecified total.
   c.blob_max_inflight_rpcs = std::max(runtime.max_inflight_rpcs, c.blob_connections_per_disk);
+  if (!c.blob_connections_per_disk) c.blob_connections_per_disk = runtime.connections_per_disk;
   if (plan.server) {
-    if (!c.blob_connections_per_disk)
-      c.blob_connections_per_disk = std::min<uint64_t>({lanes * 4, 32, blob_mib / 4, c.blob_max_inflight_rpcs});
+    plan.parallelism = std::min({lanes, runtime.io_threads, c.blob_max_inflight_rpcs});
     return {};
   }
-  if (!c.blob_connections_per_disk) c.blob_connections_per_disk = runtime.connections_per_disk;
   return SizeQueues(runtime, plan);
 }
 
@@ -212,8 +206,7 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
   // Limit the shared pool by both CPU and native stack headroom. Calls can wait
   // for I/O, so more callers than compute lanes may be active at a time.
   const uint32_t ceiling = std::min<uint64_t>({cores, 16, bytes / (16 * kMiB)});
-  Resources plan{cores,     total, std::min(ceiling, server ? 4u : 8u), std::clamp(ceiling * 8, 16u, 32u),
-                 bytes / 2, server};
+  Resources plan{cores, total, std::min(ceiling, 8u), std::clamp(ceiling * 8, 16u, 32u), bytes / 2, server};
   if (!server) {
     if (options.batch_parallelism > 16 || options.async_read_workers > 32 || options.async_write_workers > 32)
       return {KYTESTORE_INVALID_ARGUMENT, "batch parallelism must be in 0..16 and queue workers in 0..32"};

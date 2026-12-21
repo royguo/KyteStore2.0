@@ -5,7 +5,6 @@ import re
 from contextlib import ExitStack
 from pathlib import Path
 import signal
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -86,7 +85,7 @@ def run(args, work):
                        env=env, check=True, timeout=45, stdout=subprocess.DEVNULL)
         out = stack.enter_context(args.report.open("x")) if args.report else sys.stdout
 
-        def owners(label, pages, window=None):
+        def owners(label, pages):
             recording = Counters(cluster, env) if (args.scale or args.streams) and args.metrics else None
             if recording:
                 before = recording.sample(True)
@@ -98,8 +97,6 @@ def run(args, work):
                              f"--segment-bytes={args.segment_bytes}", *args.server_option]
                 if pages is not None:
                     arguments.append(f"--cache-pages={pages}")
-                if window is not None:
-                    arguments.append(f"--read-window={window}")
                 if label == "pack":
                     arguments.append("--pack-on-open=on")
                 start = time.monotonic()
@@ -156,14 +153,13 @@ def run(args, work):
             return
         if args.scale:
             oracle = work / "expected.ids"
-            stages = [args.scale, *args.verify_windows]
+            stages = [args.scale, "cold"]
             if args.pack:
                 stages.extend(["pack", "reopen"])
             for stage in stages:
                 first = stage == args.scale
                 pages = args.cache_pages if first else args.reopen_cache_pages
-                window = args.verify_windows[-1] if stage in ("pack", "reopen") else stage
-                active = owners(stage, pages, None if first else window)
+                active = owners(stage, pages)
                 workload([args.client.resolve(), cluster.address, str(args.shards), str(args.files), str(args.threads),
                           str(args.batch), args.scale if first else "verify", oracle, str(args.rounds), str(args.bytes),
                           str(args.stripes or args.shards), args.read_order])
@@ -188,13 +184,6 @@ def run(args, work):
         if args.parallelism is not None:
             command.append(str(args.parallelism))
         workload(command)
-
-
-def windows(value):
-    result = [int(item) for item in value.split(",")]
-    if any(n < 1 or n > 64 for n in result):
-        raise argparse.ArgumentTypeError("read windows must be in 1..64")
-    return result
 
 
 def parse_args(argv=None):
@@ -227,8 +216,8 @@ def parse_args(argv=None):
     parser.add_argument("--stripes", type=int, help="directory width for --scale, defaults to all formatted shards")
     parser.add_argument("--reopen-cache-pages", type=reopen_pages, default=0,
                         help="retained 8 KiB units after restart, auto for the owner default, 0 for cold verification")
-    parser.add_argument("--pack", action="store_true", help="verify dense restart and normal reopen with the final read window")
-    parser.add_argument("--verify-windows", type=windows, default=[1, 32], help="read windows for cold validation")
+    parser.add_argument("--pack", action="store_true", help="verify dense restart and normal reopen")
+
     parser.add_argument("--extent-cache", choices=("on", "off"), default="on",
                         help="reuse positioned-read mappings in the SDK (default on)")
     parser.add_argument("--extent-cache-mib", type=int, default=0,
@@ -240,8 +229,6 @@ def parse_args(argv=None):
     parser.add_argument("--clients", type=int)
     parser.add_argument("--files", type=int, default=256)
     parser.add_argument("--parallelism", type=int, choices=range(1, 17), help="concurrent owner calls per SDK")
-    parser.add_argument("--compare-commits", type=int, metavar="PAIRS",
-                        help="run 64 vs 128 queued items in fresh clusters and report per-phase medians")
     rename = parser.add_mutually_exclusive_group()
     rename.add_argument("--batch-rename", action="store_true", help="use RenameMany with the regular --batch width")
     rename.add_argument("--rename-batch", type=int, help="pairs per RenameMany call, independent of --batch (1..65536)")
@@ -288,7 +275,7 @@ def parse_args(argv=None):
     if args.bytes is None:
         args.bytes = 4096 if args.all_apis else 0
     if args.all_apis:
-        if (args.scale or args.streams or args.compare_commits is not None or args.neighbor_stride is not None or
+        if (args.scale or args.streams or args.neighbor_stride is not None or
                 args.read_batch or args.rename_batch is not None or not args.bytes or args.files > 65536):
             parser.error("--all-apis requires 1..65536 nonempty files and cannot be combined with another workload")
         if args.batch is None:
@@ -318,7 +305,7 @@ def parse_args(argv=None):
         parser.error("use --random-rescans 1..100 with --streams random")
     if args.streams:
         if (args.scale or args.pack or args.stripes or args.rename_batch is not None or args.neighbor_stride is not None or
-                args.parallelism is not None or args.read_batch or args.compare_commits is not None or
+                args.parallelism is not None or args.read_batch or
                 args.rounds != 1 or args.clients not in (None, 1)):
             parser.error("--streams uses one SDK and a separate, fresh cluster")
         if not 1 <= args.bytes <= (2**63-1) // max(args.passes * args.files, 1):
@@ -351,7 +338,7 @@ def parse_args(argv=None):
         args.clients = 1 if args.scale else min(2, args.threads)
     if args.batch is None:
         args.batch = 4096 if args.scale == "ingest" else 64 if args.scale else 1
-    if args.read_batch is not None and (args.scale or args.neighbor_stride or args.compare_commits or
+    if args.read_batch is not None and (args.scale or args.neighbor_stride or
                                         not 2 <= args.batch < args.read_batch <= 4096 or
                                         args.files % args.read_batch or args.files // args.read_batch < args.threads):
         parser.error("use regular mode, 2 <= batch < read-batch <= 4096 and an integral number of windows >= threads")
@@ -383,13 +370,6 @@ def parse_args(argv=None):
         parser.error("choose 1..100 passes, 1..100000 rounds and at most a million files")
     if args.report and args.report.exists():
         parser.error("choose a new report path")
-    if args.compare_commits is not None:
-        if args.compare_commits < 1 or args.rounds != 1 or args.scale or args.neighbor_stride is not None:
-            parser.error("commit comparison needs at least one pair, the regular workload and --rounds 1")
-        if any(option.startswith("--commit-items=") for option in args.server_option):
-            parser.error("commit comparison sets --commit-items for both runs")
-        if args.segment_bytes < 2 << 20:
-            parser.error("segments smaller than 2 MiB always use the 64-item limit")
     return args
 
 
@@ -399,10 +379,7 @@ def main():
     if not args.core.is_dir():
         raise SystemExit(f"Core build directory missing: {args.core}. Pass --core PATH to select a build.")
     sys.path[:0] = [str(ROOT / "tests/chaos"), str(ROOT / "tests/ut/integration")]
-    if args.compare_commits is not None:
-        compare_commits(args)
-    else:
-        run_once(args)
+    run_once(args)
 
 
 def run_once(args):
@@ -417,38 +394,6 @@ def run_once(args):
                         print(line[:800], file=sys.stderr)
                 print(path.name, text[-750:], file=sys.stderr)
             raise
-
-
-def compare_commits(args):
-    """Alternate which limit runs first, isolating every sample in a fresh cluster."""
-    groups = {}
-    with ExitStack() as stack:
-        out = stack.enter_context(args.report.open("x")) if args.report else sys.stdout
-        work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="neofs-commit-pairs-")))
-        for trial in range(1, args.compare_commits + 1):
-            for limit in ((64, 128) if trial % 2 else (128, 64)):
-                sample = argparse.Namespace(**vars(args))
-                sample.metrics = True
-                sample.report = work / f"{trial}-{limit}.jsonl"
-                sample.server_option = [*args.server_option, f"--commit-items={limit}"]
-                print(f"NeoFS trial {trial}/{args.compare_commits}, commit limit {limit}", file=sys.stderr)
-                run_once(sample)
-                rows = [json.loads(line) for line in sample.report.read_text().splitlines()]
-                if len(rows) != 9 or len({row["phase"] for row in rows}) != 9:
-                    raise RuntimeError("incomplete commit comparison")
-                for row in rows:
-                    print(json.dumps(dict(row, trial=trial, commit_items=limit)), file=out, flush=True)
-                    rpc = row["rpc"]
-                    groups.setdefault((row["phase"], limit), []).append((
-                        row["entries_s"], row["p99_us"], row["appended"], row["read_calls"],
-                        rpc.get("cs.read.requests", 0), rpc.get("ms.sync", 0)))
-        fields = ("entries_s", "p99_us", "appended", "read_calls", "cs.read.requests", "ms.sync")
-        for (phase, limit), samples in groups.items():
-            if len(samples) != args.compare_commits:
-                raise RuntimeError(f"missing {phase} sample")
-            summary = dict(event="median", phase=phase, commit_items=limit, samples=len(samples))
-            summary.update(zip(fields, map(statistics.median, zip(*samples))))
-            print(json.dumps(summary), file=out, flush=True)
 
 
 if __name__ == "__main__":

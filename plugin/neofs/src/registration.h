@@ -26,7 +26,7 @@ inline void Address(Registry& r, const char* key, uint32_t& address, const char*
 
 // Both the client and NM report the actual output of SizeResources. Keep the
 // requested budget intact so a cgroup cap is visible to operators.
-inline void Common(Registry& r, Options& o, const Resources& plan) {
+inline void Common(Registry& r, Options& o, const Resources& plan, bool server = false) {
   r.Bind("coordinator", o.coordinator_endpoints, "network", "Coordinator seed list.").Required();
   r.Bind("namespace", o.namespace_id, "filesystem", "Filesystem namespace ID.").Range(1, UINT16_MAX);
   Address(r, "ip", o.ipv4, "Peer bind and advertised IPv4 address.");
@@ -56,11 +56,16 @@ inline void Common(Registry& r, Options& o, const Resources& plan) {
         .DependsOn({"cpus", "memory-mib"})
         .Effective([&plan, field] { return std::to_string(plan.connections.*field); }, "resource budget");
   };
-  connection("peer-workers", &sdk::ConnectionSettings::peer_workers,
-             "Maximum concurrent inbound Peer handlers on Blob IO workers.");
+  if (!server)
+    connection("peer-workers", &sdk::ConnectionSettings::peer_workers,
+               "Maximum concurrent inbound Peer handlers on Blob IO workers.");
   connection("connections-per-peer", &sdk::ConnectionSettings::per_peer, "Connections to one peer.");
   connection("peer-max-outbound", &sdk::ConnectionSettings::max_outbound, "Outgoing peer connection limit.");
   connection("peer-max-inbound", &sdk::ConnectionSettings::max_inbound, "Incoming peer connection limit.");
+  if (server) {
+    connection("max-inflight-rpcs", &sdk::ConnectionSettings::blob_max_inflight_rpcs, "Maximum physical Blob RPCs.");
+    return;
+  }
   connection("blob-io-threads", &sdk::ConnectionSettings::blob_io_threads, "Blob network threads.");
   connection("blob-max-inflight-rpcs", &sdk::ConnectionSettings::blob_max_inflight_rpcs, "Maximum physical Blob RPCs.");
   connection("blob-connections-per-disk", &sdk::ConnectionSettings::blob_connections_per_disk,

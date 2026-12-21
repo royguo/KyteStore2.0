@@ -179,11 +179,11 @@ Use the same 4 KiB files for both overloads. Each run starts a fresh cluster, re
 
 Compare `ingest-files` (callbacks) and `ingest-files-local` (paths). Use `--metrics` to sample the underlying MS and CS counters. To vary the maximum number of 4 KiB files per request, set `--ingest-rpc-files` to 64, 128 or 256. With 256 entries, file contents fill at most 1 MiB even with the default 4 MiB byte budget. Each owner and each SDK call can have its own partial final request.
 
-To isolate the effect of grouping queued creates, repeat the same run with a lower commit target. A full 256-file RPC will then commit alone. Keep the CS configuration and input directory on the same storage across runs.
+Compare SDK request widths at the same owner memory budget. Each NM derives its commit target at startup.
 
 ```bash
 ./bench.sh --streams ingest --shards 2 --threads 8 --files 16384 --bytes 4096 --batch 1024 --metrics
-./bench.sh --streams ingest --shards 2 --threads 8 --files 16384 --bytes 4096 --batch 1024 --metrics --server-option=--commit-items=128
+./bench.sh --streams ingest --shards 2 --threads 8 --files 16384 --bytes 4096 --batch 1024 --metrics --ingest-rpc-files 128
 ```
 
 Compare `create_rpcs` with `data_appends`, `rpc.ms.sync` and `rpc.cs.append.requests`. Grouping can reduce Blob operations without changing the number of SDK create calls. The `data_syncs` counter counts published data batches, including those finished by `CloseAsync` at rollover. Only explicit sync calls contribute to `rpc.ms.sync`.
@@ -271,10 +271,10 @@ Use the private-directory workload below to measure grouping. Run it once with t
 
 ## Concurrent clients
 
-Use `--compare-commits 3` to compare the two owner commit limits. Each pair uses a new private cluster per configuration. The order alternates to reduce timing bias. Six runs produce per-phase samples and medians in one JSON Lines file. The public SDK call size stays fixed. Metrics are enabled automatically. Use a fresh report path for each invocation.
+Measure several clients on one owner with the same budget. Use a fresh report path on each run.
 
 ```sh
-plugin/neofs/bench.sh --core build-release-libcxx-ut --files 4096 --threads 16 --clients 4 --batch 64 --batch-rename --bytes 4096 --cache-pages 4 --passes 1 --compare-commits 3 --report /tmp/neofs-commits.jsonl
+plugin/neofs/bench.sh --core build-release-libcxx-ut --files 4096 --threads 16 --clients 4 --batch 64 --batch-rename --bytes 4096 --cache-pages 4 --passes 1 --metrics --report /tmp/neofs-commits.jsonl
 ```
 
 Compare `entries_s`, `p99_us`, `appended`, `rpc.ms.sync` and `rpc.cs.read.requests`. For small cache budgets, compare the post-scan point reads separately from the scan. A single Blob gather can still produce several CS RPCs. Longer groups may increase the time before the first caller receives its reply.
@@ -296,31 +296,31 @@ Use these three modes to compare independent, exclusive creates. Each uses a sin
 Use `--batch` to adjust the window, and `--bytes` for the payload size from 0 (default) to 4,096. Keep the thread count, cache size, shard count and payload size fixed across comparisons. The last window per thread may be shorter.
 
 ```sh
-plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --threads 8 --files 32768 --bytes 128 --metrics --verify-windows 32
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --threads 8 --files 32768 --bytes 128 --metrics
 ```
 
 For nonempty files, the separate `verify-content` phase reads **every** file after each reopen, checking its name, inode and binary contents. Compare `entries_s`, `create_rpcs` (including retries), `syncs`, `appended`, `page_reads` and `rpc.ms.sync`. The `append_us` and `sync_us` fields are totals across owners and may exceed wall time. When `cs.append.failed` rises, check `cs.errors.busy` and `cs.admission_decisions.bandwidth`. These are cluster-wide attempt counters for the sampled interval. File success is checked independently through the SDK and the reopened data.
 
-By default, the test verifies every name and inode using both whole-directory listing and parallel independent shard walks. It checks a further 4,096 point samples with 25% missing names. It then restarts **every** NeoFS process, opens a new SDK and repeats the checks for each entry in `--verify-windows` (default `1,32`). The reopened cache defaults to zero pages. `--reopen-cache-pages` changes this independently of the ingest cache. To increase the number of cold repetitions, set `--rounds`. Choose `--disk-mib` per CS and `--timeout` per client run for larger experiments. The owner has to stay within the configured segment and temporary image capacity.
+By default, the test verifies every name and inode using both whole-directory listing and parallel independent shard walks. It checks a further 4,096 point samples with 25% missing names. It then restarts **every** NeoFS process, opens a new SDK and repeats the checks using the owner’s computed read window. The reopened cache defaults to zero pages. `--reopen-cache-pages` changes this independently of the ingest cache. To increase the number of cold repetitions, set `--rounds`. Choose `--disk-mib` per CS and `--timeout` per client run for larger experiments. The owner has to stay within the configured segment and temporary image capacity.
 
 Use `--stripes N` with `--scale` to choose a fixed directory width from one through `--shards`. The default uses all formatted shards. The `stripe-placement` row reports file counts by physical shard, including zeroes. Both phases check the stored inode of every file against the participating owners and the name hash. Parallel scans contact only the selected shards.
 
 ```sh
-plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --stripes 3 --threads 8 --files 32768 --bytes 128 --verify-windows 32 --read-order hash
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --stripes 3 --threads 8 --files 32768 --bytes 128 --read-order hash
 ```
 
 Use `--stripes 1` for an ordinary directory on one owner. The `stripe-placement` phase checks each file against its expected shard before and after restart. The single-owner workload verifies the full directory walk and omits the parallel striped walk.
 
 ```sh
-plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --stripes 1 --shards 2 --threads 8 --files 320000 --bytes 128 --cache-pages 8192 --reopen-cache-pages 8192 --verify-windows 32 --metrics
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --stripes 1 --shards 2 --threads 8 --files 320000 --bytes 128 --cache-pages 8192 --reopen-cache-pages 8192 --metrics
 ```
 
 Add `--read-order hash` to compare `ReadOrder::kDirectoryHash` against the default input order during post-restart verification. The `verify-content-hash` phase submits the same 4,096-name windows and validates the same data. Compare `ranges`, `read_calls`, `cs.read.requests`, `cs.read.io_bytes` and wall time. Each invocation uses a fresh cluster.
 
-Compare `--read-rpc-items 64`, `128` and `256` with the same input order, import batch size and cache budget. This flag sets the SDK read limit for `--scale`, `--read-batch` and `--all-apis`. In the scale verification rows, `read_rpcs` counts SDK read attempts, `read_calls` counts calls to Blob storage and `rpc.cs.read.requests` counts CS attempts with `--metrics`. The owner groups compatible queued reads separately. Use `--server-option=--read-group-items=1` for a control run without that grouping.
+Compare `--read-rpc-items 64`, `128` and `256` with the same input order, import batch size and cache budget. This flag sets the SDK read limit for `--scale`, `--read-batch` and `--all-apis`. In the scale verification rows, `read_rpcs` counts SDK read attempts, `read_calls` counts calls to Blob storage and `rpc.cs.read.requests` counts CS attempts with `--metrics`. The owner groups compatible queued reads separately. The owner combines compatible requests that are already waiting.
 
 ```sh
-plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --threads 1 --files 4096 --bytes 4096 --batch 256 --read-order hash --read-rpc-items 128 --verify-windows 64 --reopen-cache-pages 128 --metrics
+plugin/neofs/bench.sh --core build-release-libcxx-ut --scale ingest --shards 4 --threads 1 --files 4096 --bytes 4096 --batch 256 --read-order hash --read-rpc-items 128 --reopen-cache-pages 128 --metrics
 ```
 
 To compare both sequential and parallel walks after a directory has been reordered on storage, use
@@ -329,7 +329,7 @@ To compare both sequential and parallel walks after a directory has been reorder
 plugin/neofs/bench.sh --core build-release-libcxx-ut --scale hash --files 1000000 --shards 2 --threads 4 --segment-bytes 67108864 --server-option=--segments=4 --disk-mib 1536 --metrics --pack --rounds 3
 ```
 
-The `pack` phase explicitly starts the owners with `--pack-on-open=on`. The `reopen` phase starts them again with normal checkpointing. Both use the final read window. Compare `startup_io` across stages and the subsequent `list`, `list-shards` and `sample` phases separately. A reduced number of CS calls does not imply lower total bytes across the maintenance cycle.
+The `pack` phase explicitly starts the owners with `--pack-on-open=on`. The `reopen` phase starts them again with normal checkpointing. Both use the computed read window. Compare `startup_io` across stages and the subsequent `list`, `list-shards` and `sample` phases separately. A reduced number of CS calls does not imply lower total bytes across the maintenance cycle.
 
 ## Reading the output
 

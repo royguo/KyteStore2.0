@@ -24,7 +24,8 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
         # participants and FIFO leaders must progress on that same worker.
         args = [*base, *placement, f"--lease-ms={ttl}", "--verify-on-open=on", "--cache-pages=0"]
         if slot == 1:
-            args += ["--blob-io-threads=1", f"--metrics-port={metrics_port}"]
+            args = ["--cpus=1" if str(a).startswith("--cpus=") else a for a in args]
+            args.append(f"--metrics-port={metrics_port}")
         with log.open("w") as output:
             p = subprocess.Popen(args, env=env, stdout=output, stderr=output)
         stack.callback(stop, p)

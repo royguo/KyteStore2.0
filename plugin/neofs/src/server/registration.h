@@ -58,7 +58,7 @@ inline void RegisterNode(Registry& r, NodeOptions& node) {
   Switch(r, "takeover", node.takeover, "Serve vacant shard slots temporarily.");
 }
 inline void Server(Registry& r, Config& c, ServerTuning& tuning, NodeOptions& node, bool mkfs, const Resources& plan) {
-  Common(r, c.options, plan);
+  Common(r, c.options, plan, true);
   if (!mkfs)
     RegisterNode(r, node);
   else
@@ -94,25 +94,28 @@ inline void Server(Registry& r, Config& c, ServerTuning& tuning, NodeOptions& no
   Switch(r, "deltas", c.deltas, "Allow delta records in the page cache.");
   Switch(r, "verify-on-open", c.verify_on_open, "Check forward data references on mount.");
   Switch(r, "pack-on-open", c.pack_on_open, "Create a packed checkpoint on mount.");
-  auto tune = [&](const char* key, auto& requested, const uint32_t& effective, const char* help) -> Registry::Field& {
-    return Optional(r, key, requested, help)
-        .DependsOn({"cpus", "memory-mib"})
-        .Effective([&effective] { return std::to_string(effective); }, "resource budget");
+  Optional(r, "cache-pages", tuning.cache_pages, "Retained 8 KiB pages. Zero disables cache and new deltas.")
+      .Unit("pages")
+      .DependsOn({"cpus", "memory-mib"})
+      .Effective([&c] { return std::to_string(c.cache_pages); }, "resource budget");
+}
+
+// Keep the resolved plan visible to operators without reintroducing CLI
+// overrides for the internal queues. Observe snapshots after SizeServer.
+inline void ObserveServer(Registry& r, const Config& c, const Resources& plan) {
+  auto derived = [&](const char* name, uint32_t value, const char* description) -> Registry::Field& {
+    return r.Observe(name, value, value, "runtime", description)
+        .Default("auto")
+        .Source("derived")
+        .DependsOn({"cpus", "memory-mib", "max-inflight-rpcs"});
   };
-  tune("cache-pages", tuning.cache_pages, c.cache_pages, "Retained 8 KiB pages. Zero disables cache and new deltas.")
-      .Unit("pages");
-  tune("read-parallelism", tuning.read_parallelism, c.read_parallelism,
-       "Lanes per segment read, including the caller. Extra lanes are shared by all shards and directory transactions.")
-      .Range(1, 16);
-  tune("read-window", tuning.read_window, c.read_window, "Physical ranges per gather.").Range(1, kMaxBatch);
-  if (!mkfs)
-    tune("read-group-items", tuning.read_group_items, c.read_group_items, "Files per owner read group.")
-        .Range(1, kMaxReadGroupItems);
-  tune("commit-bytes", tuning.commit_bytes, c.commit_bytes, "Combined payload for queued writes.")
-      .Unit("bytes")
-      .Range(kMaxRangeBytes, kMaxIngestRpcBytes);
-  tune("commit-items", tuning.commit_items, c.commit_items, "Maximum creates or ranges per publication.")
-      .Range(kMaxBatch, kMaxCommitItems)
-      .DependsOn({"commit-bytes"});
+  derived("blob-io-threads", plan.connections.blob_io_threads, "Shared Blob IO workers.");
+  derived("blob-connections-per-disk", plan.connections.blob_connections_per_disk, "Lazy connections per disk.");
+  derived("peer-workers", plan.connections.peer_workers, "Inbound Peer concurrency limit.");
+  derived("read-parallelism", c.read_parallelism, "Shared read lanes, including the caller.");
+  derived("read-window", c.read_window, "Physical ranges per gather.");
+  derived("read-group-items", c.read_group_items, "Files per queued owner read group.");
+  derived("commit-bytes", c.commit_bytes, "Combined queued bytes.").Unit("bytes");
+  derived("commit-items", c.commit_items, "Creates or ranges per publication.").DependsOn({"commit-bytes"});
 }
 }  // namespace neofs::registration
