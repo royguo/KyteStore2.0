@@ -15,11 +15,16 @@ bool Runtime::Configure(Options& o, bool background) {
 }
 bool Runtime::Live() const { return !stopping_ && SystemUtil::MonotonicMillis() < expires_.load(); }
 Status Runtime::Start(bool background, kytestore_shard_placement_t placement, bool shared) {
-  auto* runtime = shared ? client_.runtime.get() : nullptr;
+  // Ordinary listeners may execute blocking application callbacks. Keep
+  // their isolation while all framework-owned loops share the SDK pool.
+  auto* runtime = client_.runtime.get();
+#ifndef KYTE_BLOB_DATA_CLIENT
+  if (!shared) runtime = nullptr;
+#endif
   background_ = background;
   // Bind before publishing an address. Workers refuse traffic until the grant is visible locally.
   if (auto s = listener_.Start(
-          options_, [this](int fd) { return Receive(fd); }, runtime);
+          options_, [this](int fd) { return Receive(fd); }, shared ? runtime : nullptr);
       s.code)
     return s;
   auto start = SystemUtil::MonotonicMillis();
@@ -35,9 +40,7 @@ Status Runtime::Start(bool background, kytestore_shard_placement_t placement, bo
   }
   // Shared start may suspend. Start before exposing the peer, never under
   // the submission mutex that other coroutines on this worker might need.
-  if (shared) {
-    if (auto s = async_.Start(runtime); s.code) return s;
-  }
+  if (auto s = async_.Start(runtime, !background); s.code) return s;
   return heartbeat_.Start(runtime, [this, start] { Heartbeat(start); });
 }
 void Runtime::StopHeartbeat() noexcept {

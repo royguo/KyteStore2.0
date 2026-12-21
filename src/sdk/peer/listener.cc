@@ -35,7 +35,13 @@ Status Listener::Start(const Options& options, Handler handler, BlobRuntime* run
       fd = receiver.alias.fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
       if (fd < 0) return {KYTESTORE_UNAVAILABLE, 0};
     }
-    if (auto s = receiver.worker.Start(runtime, [this, fd] { Serve(fd); }); s.code) return s;
+    // Each receiver is an independent ingress loop. A peer opened on a
+    // worker must not pin every receiver to its opening coroutine. Assign
+    // lanes once here so requests stay on their accepting worker.
+    if (auto s = receiver.worker.Start(
+            runtime, [this, fd] { Serve(fd); }, i);
+        s.code)
+      return s;
   }
   return {};
 }

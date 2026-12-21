@@ -2,6 +2,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cassert>
 #include <future>
 #include <thread>
@@ -19,7 +20,9 @@ using Deadline = kyte::v2::local::IoDeadline;
 
 struct Pending final : PeerCompletion {
   std::promise<std::pair<Status, PeerResponse>> ready;  // Double delivery fails the test.
+  const BlobSdkRuntime* single = nullptr;               // Optional single-worker expectation, borrowed through Get.
   void Done(Status status, PeerResponse bytes) noexcept override {
+    if (single) assert(single->CurrentWorker() == 0);
     ready.set_value({std::move(status), std::move(bytes)});
   }
   auto Get() {
@@ -250,10 +253,82 @@ static void SharedPeer(uint16_t coordinator, PeerOptions o) {
   close(partial);
   BlobSdkRuntime::Stats stats{};
   assert(runtime.GetStats(stats).ok() && stats.io_threads == 1 && stats.control_threads == 0);
+  // Ordinary Open supports blocking application code. Discovery on the
+  // first call and the reactor share the SDK worker even in that mode.
+  PeerConnection native;
+  TopologyScope on_demand{1, "peer-on-demand", 1};
+  assert(native
+             .Open(sdk, on_demand, o,
+                   [&](auto, auto request, std::string& out) {
+                     assert(runtime.CurrentWorker() == BlobSdkRuntime::kAnyWorker);
+                     out = request;
+                     return Status{};
+                   },
+                   {{0}})
+             .ok());
+  Pending resolved;
+  resolved.single = &runtime;
+  assert(native.CallAsync(native.Info().sdk_id, "discover", resolved).ok());
+  auto [discovered, body] = resolved.Get();
+  assert(discovered.ok() && body.View() == "discover");
+  native.Close();
   Shutdown(sdk, o, false, true);
   Shutdown(sdk, o, true, true);
 #endif
 }
+
+#ifdef KYTE_HAS_PHOTON
+// Opening on a worker must not convert every independent listener into a
+// child of that worker. Park each receiver until the next one is running
+// so the test checks placement without relying on load or timing.
+static void ListenerPlacement(uint16_t coordinator, PeerOptions options) {
+  const auto endpoint = "127.0.0.1:" + std::to_string(coordinator);
+  Sdk sdk;
+  SdkOptions budget{endpoint, 2000};
+  budget.cpu_budget = budget.io_threads = 3;
+  assert(sdk.Initialize(budget).ok());
+  BlobSdkRuntime runtime;
+  assert(sdk.GetRuntime(runtime).ok());
+  PeerConnection peer;
+  options.workers = options.max_per_peer = options.max_outbound = 3;
+  options.max_inbound = 6;
+  options.timeout_ms = 5000;
+  BlobSdkEvent opened, release, ready[3];
+  std::atomic<unsigned> seen{0}, arrived{0};
+  auto handler = [&](auto, auto request, std::string& out) {
+    const auto worker = runtime.CurrentWorker();
+    assert(worker < 3);
+    seen.fetch_or(1u << worker);
+    ready[arrived.fetch_add(1)].Signal();
+    assert(release.WaitFor(3s).ok());
+    assert(runtime.CurrentWorker() == worker);
+    out = request;
+    return Status{};
+  };
+  assert(runtime
+             .Post(
+                 [&](auto code) noexcept {
+                   assert(!code && runtime.CurrentWorker() == 1);
+                   assert(peer.OpenOnRuntime(sdk, {1, "listener-placement", 1}, options, handler, {{0}}).ok());
+                   opened.Signal();
+                 },
+                 1)
+             .ok());
+  assert(opened.WaitFor(3s).ok());
+  Pending calls[3];
+  for (size_t n = 0; n < 3; ++n) {
+    assert(peer.CallAsync(peer.Info().sdk_id, "request", calls[n]).ok());
+    assert(ready[n].WaitFor(2s).ok());
+  }
+  release.Signal();
+  for (auto& call : calls) {
+    auto [status, reply] = call.Get();
+    assert(status.ok() && reply.View() == "request");
+  }
+  peer.Close();
+  assert(seen == 7);
+}
+#endif
 
 void RunAsync(uint16_t coordinator) {
   Sdk sdk;
@@ -263,6 +338,9 @@ void RunAsync(uint16_t coordinator) {
   o.max_outbound = 1;
   o.timeout_ms = 2500;
   SharedPeer(coordinator, o);
+#ifdef KYTE_HAS_PHOTON
+  ListenerPlacement(coordinator, o);
+#endif
   Pipeline(sdk, o);
   IndependentPeers(sdk, o);
   ResponseStorage(sdk, o);

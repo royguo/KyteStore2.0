@@ -59,8 +59,8 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_reply_take(kytest
 // Validate local settings before committing a plugin's durable configuration.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_validate_options(kytestore_peer_options_t);
 // Pass a nonempty shard set. Set background to 1 to warm the directory on open and refresh
-// on the membership renewal thread. In that mode missing or expired routes return UNAVAILABLE without waiting on
-// Coordinator.
+// during membership renewal. Missing or expired background routes return UNAVAILABLE immediately.
+// Ordinary inbound handlers have dedicated threads. The Photon runtime runs outbound completion callbacks.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_open(
     kytestore_blob_client_t*, kytestore_topology_scope_t, kytestore_peer_options_t, kytestore_shard_placement_t,
     uint8_t background, kytestore_peer_handler_t, void* context, kytestore_peer_t**);

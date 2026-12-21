@@ -9,7 +9,7 @@
 #include "sdk/peer/runtime.h"
 
 namespace kytestore::blob::peer {
-Status Async::Start(BlobRuntime* runtime) {
+Status Async::Start(BlobRuntime* runtime, bool on_demand) {
   Socket poller(epoll_create1(EPOLL_CLOEXEC)), wake(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
   epoll_event event{};
   event.events = EPOLLIN;
@@ -17,7 +17,9 @@ Status Async::Start(BlobRuntime* runtime) {
     return {KYTESTORE_UNAVAILABLE, 0};
   std::swap(poller_.fd, poller.fd);
   std::swap(wake_.fd, wake.fd);
-  return io_.Start(runtime, [this] { Run(); });
+  if (auto s = io_.Start(runtime, [this] { Run(); }); s.code) return s;
+  if (on_demand) return resolver_.Start(runtime, [this] { Discover(); });
+  return {};
 }
 void Async::Wake() const {
   const uint64_t one = 1;
@@ -29,10 +31,7 @@ Status Async::Submit(const Member& member, Message message, std::string_view dat
   std::unique_lock lock(mutex_);
   if (stopped_) return {KYTESTORE_CLOSED, 0};
   if (count_ >= std::min<size_t>(4096, owner_.options_.max_outbound * kDepth)) return {KYTESTORE_BUSY, 0};
-  if (!io_.Joinable()) {
-    if (auto s = Start(); s.code) return s;
-  }
-  if (!member.sdk_id && !resolver_.joinable()) resolver_ = std::thread(&Async::Discover, this);
+  if (!member.sdk_id && !resolver_.Joinable()) return {KYTESTORE_UNAVAILABLE, 0};
   Queue& queue = member.sdk_id ? ready_ : unresolved_;
   bool notify = queue.empty();
   message.id = owner_.pool_.NextId();
@@ -54,7 +53,7 @@ void Async::Interrupt() noexcept {
   lookup_.notify_all();
 }
 void Async::Join() noexcept {
-  if (resolver_.joinable()) resolver_.join();
+  resolver_.Join();
   io_.Join();
 }
 
