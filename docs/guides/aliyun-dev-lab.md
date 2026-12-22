@@ -46,7 +46,21 @@ Use the [matching NeoFS workload](../../plugin/neofs/bench/runtime-five.json) wi
 [trial launcher](../../plugin/neofs/bench/README.md#five-node-runtime-trial) once the services are online.
 Keep disk formatting in the initial provisioning step. A service manager can restart a process during
 an OS update. Its saved command must reopen existing storage without `--format-spdk`. Check all
-service PIDs, renewals and readback before resuming a measurement after any restart.
+service PIDs, renewals and readback before resuming a measurement after any restart. On the
+single-owner profile, wait for `kytestore_neofs_assigned_shards` to reach four. The metrics
+listener can respond while journal recovery is still in progress.
+
+Check for image initialization and package upgrades on all five hosts before timing.
+Correlate connection failures with network, PostgreSQL and service restarts in the system journal.
+If the machine restarted a dependency during a measurement, keep the logs and repeat the
+interrupted phase only after all expected shards are serving again.
+
+Plan disk image capacity for the cumulative bytes across all passes. Include replicas, new write
+sets, metadata and data awaiting GC. Check each CS with `kytestore_chunkserver_disk_free_bytes`
+and `kytestore_chunkserver_disk_physical_used_bytes` before another write phase. The write
+watermark applies to the image even when the host filesystem has free space. Keep failed phases
+out of throughput samples and retain their logs. On `OUTCOME_UNKNOWN` with cause `NO_SPACE`,
+check the affected files after recovery before resuming or switching to a fresh workload directory.
 
 Use `--role client=1@ecs.c9i.16xlarge` to change the client where available.
 The built-in step records CPU, memory, disks and network devices without writing to the local disks.

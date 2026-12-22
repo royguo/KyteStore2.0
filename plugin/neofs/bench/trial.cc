@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <random>
 #include <thread>
 #include <utility>
@@ -189,6 +190,16 @@ static int Trial(int argc, char** argv) {
             }
           }
           if (queue.empty()) break;
+          // Keep one bounded window per job. An earlier slow request must
+          // not leave already completed IO occupying all of its slots.
+          // If none is ready, wait for the oldest once instead of spinning.
+          if (queue.size() > 1) {
+            auto ready = std::ranges::find_if(queue, [&](auto& p) {
+              auto state = queued ? p.write.wait_for(0us) : p.read.wait_for(0us);
+              return state == std::future_status::ready;
+            });
+            if (ready != queue.end() && ready != queue.begin()) std::iter_swap(ready, queue.begin());
+          }
           auto& p = queue.front();
           if (queued) {
             Check(p.write.get(), "randwrite-async");

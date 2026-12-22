@@ -24,7 +24,8 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
         # participants and FIFO leaders must progress on that same worker.
         args = [*base, *placement, f"--lease-ms={ttl}", "--verify-on-open=on", "--cache-pages=0"]
         if slot == 1:
-            args += ["--blob-io-threads=1", f"--metrics-port={metrics_port}"]
+            args = ["--cpus=1" if str(a).startswith("--cpus=") else a for a in args]
+            args.append(f"--metrics-port={metrics_port}")
         with log.open("w") as output:
             p = subprocess.Popen(args, env=env, stdout=output, stderr=output)
         stack.callback(stop, p)
@@ -59,35 +60,45 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
     # and directory transactions. Include all OS threads, even unnamed ones.
     tasks = Path(f"/proc/{second.pid}/task")
     counts = []
-    last_completed = last_requests = 0
+    last_ticks = last_requests = 0
     budget = next(int(str(arg).split("=")[1]) for arg in base if str(arg).startswith("--cpus="))
     allowed = os.sched_getaffinity(second.pid)
     assert 0 < len(allowed) <= budget
 
     def sample(shards):
-        nonlocal last_completed, last_requests
+        nonlocal last_ticks, last_requests
         assert second.poll() is None
         snapshot = metrics()
         assert snapshot["kytestore_neofs_assigned_shards"] == shards
         assert snapshot["kytestore_neofs_nm_blob_io_threads"] == 1
         assert snapshot["kytestore_neofs_nm_blob_plugin_rejections_total"] == 0
-        completed = snapshot["kytestore_neofs_nm_blob_plugin_completions_total"]
-        # With the cache disabled, every phase must actually run helpers,
-        # even when shard zero is on a different NM.
-        assert completed > last_completed, "no new work reached the shared Blob runtime"
-        last_completed = completed
+        # The ownership coroutine stays live until shutdown. Count its
+        # actual passes and maintenance calls, not coroutine destruction.
+        ticks = snapshot["kytestore_neofs_nm_runtime_ticks_total"]
+        assert ticks > last_ticks and snapshot["kytestore_neofs_nm_blob_plugin_tasks"] > 0
+        assert snapshot["kytestore_neofs_nm_runtime_maintenance_total"] > 0
+        last_ticks = ticks
         requests = snapshot["kytestore_neofs_nm_peer_runtime_requests_total"]
         assert requests > last_requests, "no incoming Peer requests reached the NM runtime"
         last_requests = requests
         controls = snapshot["kytestore_neofs_nm_blob_control_threads"]
+        get = lambda name: snapshot["kytestore_neofs_nm_" + name]
+        assert 0 < get("fifo_groups_total") <= get("fifo_requests_total")
+        assert get("fifo_wait_us_total") >= 0 and get("publish_failures_total") == 0
+        assert get("blob_inflight_rpcs_peak") <= get("blob_inflight_rpcs_limit")
+        assert 0 < get("blob_memory_reserved_bytes") <= get("blob_memory_limit_bytes")
         handlers = snapshot["kytestore_neofs_nm_peer_workers"]
+        assert snapshot["kytestore_neofs_nm_peer_callback_threads"] == 0
+        assert 0 < snapshot["kytestore_neofs_nm_peer_peak_exchanges"] <= handlers
+        assert snapshot["kytestore_neofs_nm_peer_dispatch_total"] > 0
+        assert snapshot["kytestore_neofs_nm_peer_rejections_total"] == 0
         assert controls == 0 and handlers > 0 and snapshot["kytestore_neofs_nm_peer_active"] <= handlers
         threads = list(tasks.iterdir())
         # The CPU budget constrains aggregate execution. Management
         # and the monitoring threads can legitimately outnumber the CPUs.
         assert all(os.sched_getaffinity(int(t.name)) <= allowed for t in threads)
         counts.append(len(threads))
-        print(f"NM pid={second.pid} shards={shards} threads={counts[-1]} cpus={len(allowed)} handlers={handlers} controls={controls} requests={requests} completed={completed}", flush=True)
+        print(f"NM pid={second.pid} shards={shards} threads={counts[-1]} cpus={len(allowed)} handlers={handlers} controls={controls} requests={requests} ticks={ticks}", flush=True)
         assert counts[-1] == counts[0], f"NM thread counts changed with ownership 2/3/2/6: {counts}"
 
     until("pause")

@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "codec.h"
+#include "format/direct.h"
 #include "memory.h"
 #include "sdk/io/batch.h"
 #include "sdk/lease/recovery.h"
@@ -17,9 +18,9 @@
 #include "storage/append.h"
 
 namespace neofs::test {
-static Reply Call(Service& service, Request request, kytestore_status_t code = KYTESTORE_OK) {
+static Reply Call(Service& service, Request request, kytestore_status_t code = KYTESTORE_OK, uint64_t sender = 0) {
   std::string wire;
-  OK(service.Handle(EncodeRequest(request), wire));
+  OK(service.Handle(EncodeRequest(request), wire, false, sender));
   Reply reply;
   auto status = DecodeReply(wire, reply, BatchLimit(request.op), request.op == Op::ReadRanges, false,
                             request.op == Op::SyncTokens || (request.op == Op::RenewFile && request.limit)
@@ -64,6 +65,106 @@ static void SharedFifo() {
   }));
   OK(committed.WaitFor(std::chrono::seconds(5)));
   OK(observed.WaitFor(std::chrono::seconds(5)));
+}
+
+// Hold an earlier journal append on the sole worker. Each publication
+// reaches the same shard FIFO before the worker resumes the original edit.
+static void SharedPublications() {
+  auto runtime = OneWorker();
+  Memory disk;
+  Telemetry::Scheduling stats;
+  Service service({}, disk, {}, &stats);
+  OK(service.Start(1, {}));
+  std::array<Job, 3> jobs;
+  std::array<Inode, 3> files;
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    OpenToken file;
+    auto r = Call(service, {Op::OpenFile, kRoot, std::to_string(i), 0, {}, kOpenCreate | kOpenSingleWriter},
+                  KYTESTORE_OK, i + 1);
+    CHECK(DecodeHandle(r.data, file));
+    files[i] = file.inode;
+    auto stream = Call(service, {Op::AllocateData, kRoot, "", 0, "", kDeferred}, KYTESTORE_OK, i + 1);
+    Decoder d(stream.data);
+    CHECK(d.U32() == direct::kVersion);
+    direct::AlignedBatch batch{{d.U64(), d.U64()}, 0, {}};
+    batch.blocks.push_back({file.inode, 0, kMaxFileBytes, file.token & ~kSingleWriterToken});
+    Encoder e;
+    batch.blocks.back().Append(e);
+    e.bytes.append(kMaxFileBytes, 'a' + i);
+    *disk.objects.at(batch.id) += e.bytes;
+    batch.published_end = batch.End();
+    jobs[i].request = {Op::PublishData, kRoot, "", 0, batch.Encode(), kDeferred};
+  }
+  auto *a = &jobs[0], *b = &jobs[1], *c = &jobs[2];
+  GroupPolicy policy;
+  CHECK(policy.Count({a, b, a, c}) == 2);
+  CHECK(policy.Count({a, b, c}) == 3);
+  CHECK(GroupPolicy(2).Count({a, b, c}) == 2);
+  CHECK(GroupPolicy(3, a->request.Bytes().size() * 2 - 1).Count({a, b, c}) == 1);
+  b->revoked = true;
+  CHECK(policy.Count({a, b, c}) == 1 && policy.Count({b, c}) == 1);
+  b->revoked = false;
+  Job barrier;
+  for (auto op : {Op::Read, Op::Maintain, Op::PublishData, Op::ReleaseData, Op::RenewFile, Op::Transaction}) {
+    barrier.request.op = op;
+    CHECK(policy.Count({a, &barrier, c}) == 1);
+  }
+  barrier.request = b->request;
+  barrier.request.data.pop_back();
+  CHECK(policy.Count({a, &barrier, c}) == 1 && policy.Count({&barrier, c}) == 1);
+
+  Call(service, {Op::Create, kRoot, "before"});
+  auto before = Call(service, {Op::SyncTokens}).data;
+  ReaderProof previous;
+  CHECK(previous.Decode(before));
+  kytestore::BlobSdkEvent writing, resume, committed;
+  std::array<kytestore::BlobSdkEvent, 3> queued, done;
+  std::atomic<unsigned> appends = 0;
+  disk.faults.before_append = [&](SegmentId, uint64_t) -> Status {
+    if (++appends != 1) return {};
+    writing.Signal();
+    return resume.WaitFor(std::chrono::seconds(5));
+  };
+  OK(runtime.Post([&](auto code) noexcept {
+    CHECK(!code);
+    Call(service, {Op::OpenFile, kRoot, "gate", 0, {}, kOpenCreate});
+    committed.Signal();
+  }));
+  OK(writing.WaitFor(std::chrono::seconds(5)));
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    OK(runtime.Post([&, i](auto code) noexcept {
+      CHECK(!code);
+      queued[i].Signal();
+      // The middle stream has a wrong sender. It must not advance or
+      // reject either adjacent publication in the same durable commit.
+      Call(service, jobs[i].request, i == 1 ? KYTESTORE_CONFLICT : KYTESTORE_OK, i == 1 ? 17 : i + 1);
+      done[i].Signal();
+    }));
+    OK(queued[i].WaitFor(std::chrono::seconds(5)));
+  }
+  OK(runtime.Post([&](auto code) noexcept {
+    CHECK(!code && appends == 1);
+    resume.Signal();
+  }));
+  OK(committed.WaitFor(std::chrono::seconds(5)));
+  for (auto& signal : done) OK(signal.WaitFor(std::chrono::seconds(5)));
+  CHECK(appends == 2);
+  CHECK(stats.batches == 1 && stats.publishes == 3 && !stats.failures);
+  CHECK(stats.groups + 2 == stats.jobs && stats.wait_us > 0);
+  disk.faults.before_append = {};
+  auto delta = Call(service, {Op::SyncTokens, kRoot, "", 0, before, kRenewChanges}).data;
+  ReaderProof next;
+  CHECK(next.Decode(std::string_view(delta).substr(0, kReaderProofBytes)));
+  ChangedInodes changed;
+  uint64_t base = 0;
+  CHECK(next.Changes(std::string_view(delta).substr(kReaderProofBytes), base, changed));
+  CHECK(previous.SameHead(next) && previous.end == base && next.end > base);
+  CHECK(changed.Files().size() == 2 && changed.Files()[0] == files[0] && changed.Files()[1] == files[2]);
+  CHECK(Call(service, {Op::Read, kRoot, "1"}).data.empty());
+  for (size_t i = 0; i < jobs.size(); ++i) {
+    Call(service, jobs[i].request, KYTESTORE_OK, i + 1);
+    CHECK(Call(service, {Op::Read, kRoot, std::to_string(i)}).data == std::string(kMaxFileBytes, 'a' + i));
+  }
 }
 
 // A parked validation must neither admit a competing cold request nor
@@ -664,6 +765,10 @@ static void ConcurrentAppends(unsigned length) {
     OK(owner.Start(1, {}));
     Call(owner, File(Op::Create));
     bool more = true, contended = true;
+    OK(owner.Maintain(&more, &contended));
+    // The create already completed before the tick and the queue is empty.
+    // Apply the slower follow-up cadence only to the next maintenance turn.
+    CHECK(!more && contended);
     OK(owner.Maintain(&more, &contended));
     CHECK(!more && !contended);
     std::barrier ready(writers);
@@ -1874,6 +1979,7 @@ int main() {
   TokenHeartbeat();
   WideLookup();
   SharedFifo();
+  SharedPublications();
   SharedConfirmation();
   SharedParticipants();
   InterruptedLinks();

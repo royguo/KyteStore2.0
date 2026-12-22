@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <fstream>
 
+#include "kytestore/config/peer.h"
 #include "protocol.h"
 
 namespace neofs {
@@ -127,16 +128,33 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
   constexpr uint32_t kMaxSockets = 4096;  // Peer runtime limit per pool.
   auto& c = plan.connections;
   c = requested;
+  if (c.blob_connections_per_disk > KYTESTORE_BLOB_MAX_CONNECTIONS_PER_DISK ||
+      (c.blob_max_inflight_rpcs && c.blob_connections_per_disk > c.blob_max_inflight_rpcs))
+    return {KYTESTORE_INVALID_ARGUMENT, "blob_connections_per_disk must fit blob_max_inflight_rpcs (maximum 65536)"};
+  // Both roles use the same physical RPC window and disk lane planner.
+  // Shard count does not multiply the IO workers or the socket budget.
+  plan.blob_cpu_budget = plan.cores;
+  kytestore::SdkOptions opts;
+  plan.ConfigureBlob(opts);
+  kytestore::BlobSdkRuntime::Plan runtime{};
+  if (!kytestore::Sdk::PlanRuntime(opts, runtime).ok())
+    return {KYTESTORE_INVALID_ARGUMENT, "Blob worker or RPC budget exceeds the SDK limits"};
+  c.blob_io_threads = runtime.io_threads;
+  // A per-disk override is also a minimum for an unspecified total.
+  c.blob_max_inflight_rpcs = std::max(runtime.max_inflight_rpcs, c.blob_connections_per_disk);
+  if (!c.blob_connections_per_disk) c.blob_connections_per_disk = runtime.connections_per_disk;
   const auto mib = plan.work_bytes / (kMiB / 2);
   if (!c.peer_workers) {
     // SDKs register as read-only peers and never execute namespace edits.
     // Handlers park on shard queues and storage. Keep enough frames in
     // flight to form durable groups while earlier groups publish to MS.
-    c.peer_workers = plan.server ? std::min<uint64_t>({16, lanes * 8, mib / 64}) : 1;
+    c.peer_workers =
+        plan.server ? kytestore::config::CooperativePeerLimit(runtime.io_threads, opts.max_memory_bytes, c.max_inbound)
+                    : 1;
     if (c.max_inbound) c.peer_workers = std::min(c.peer_workers, c.max_inbound);
   }
-  if (c.peer_workers > std::min<uint64_t>(16, mib / 32))
-    return {KYTESTORE_INVALID_ARGUMENT, "peer_workers requires 1..16 workers and 32 MiB per worker"};
+  if (c.peer_workers > std::min<uint64_t>(plan.server ? 32 : 16, mib / 32))
+    return {KYTESTORE_INVALID_ARGUMENT, "peer_workers exceeds the handler or memory budget"};
   if (!c.max_inbound) c.max_inbound = 16 * c.peer_workers;
   if (c.max_inbound < c.peer_workers || c.max_inbound > kMaxSockets)
     return {KYTESTORE_INVALID_ARGUMENT, "max_inbound must cover peer_workers and cannot exceed 4096"};
@@ -152,31 +170,10 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
   if (c.per_peer > c.max_outbound || c.max_outbound > kMaxSockets)
     return {KYTESTORE_INVALID_ARGUMENT, "per_peer must fit max_outbound and both must be at most 4096"};
 
-  const auto blob_mib = plan.work_bytes / (2 * kMiB);
-  if (c.blob_connections_per_disk > KYTESTORE_BLOB_MAX_CONNECTIONS_PER_DISK ||
-      (c.blob_max_inflight_rpcs && c.blob_connections_per_disk > c.blob_max_inflight_rpcs))
-    return {KYTESTORE_INVALID_ARGUMENT, "blob_connections_per_disk must fit blob_max_inflight_rpcs (maximum 65536)"};
-  if (plan.server && !c.blob_io_threads) {
-    // NM keeps a smaller event loop pool for metadata. Blob owns the RPC
-    // budget for both clients, including explicitly limited NM deployments.
-    c.blob_io_threads = std::min<uint64_t>({lanes, std::max(2u, (lanes + 1) / 2), 4, blob_mib / 12});
-    if (c.blob_max_inflight_rpcs) c.blob_io_threads = std::min(c.blob_io_threads, c.blob_max_inflight_rpcs);
-  }
-  plan.blob_cpu_budget = plan.cores;
-  kytestore::SdkOptions opts;
-  plan.ConfigureBlob(opts);
-  kytestore::BlobSdkRuntime::Plan runtime{};
-  if (!kytestore::Sdk::PlanRuntime(opts, runtime).ok())
-    return {KYTESTORE_INVALID_ARGUMENT, "Blob worker or RPC budget exceeds the SDK limits"};
-  c.blob_io_threads = runtime.io_threads;
-  // A per-disk override is also a minimum for an unspecified total.
-  c.blob_max_inflight_rpcs = std::max(runtime.max_inflight_rpcs, c.blob_connections_per_disk);
   if (plan.server) {
-    if (!c.blob_connections_per_disk)
-      c.blob_connections_per_disk = std::min<uint64_t>({lanes * 4, 32, blob_mib / 4, c.blob_max_inflight_rpcs});
+    plan.parallelism = std::min({lanes, runtime.io_threads, c.blob_max_inflight_rpcs});
     return {};
   }
-  if (!c.blob_connections_per_disk) c.blob_connections_per_disk = runtime.connections_per_disk;
   return SizeQueues(runtime, plan);
 }
 
@@ -212,8 +209,7 @@ Status SizeResources(const Options& options, ResourceLimits available, bool serv
   // Limit the shared pool by both CPU and native stack headroom. Calls can wait
   // for I/O, so more callers than compute lanes may be active at a time.
   const uint32_t ceiling = std::min<uint64_t>({cores, 16, bytes / (16 * kMiB)});
-  Resources plan{cores,     total, std::min(ceiling, server ? 4u : 8u), std::clamp(ceiling * 8, 16u, 32u),
-                 bytes / 2, server};
+  Resources plan{cores, total, std::min(ceiling, 8u), std::clamp(ceiling * 8, 16u, 32u), bytes / 2, server};
   if (!server) {
     if (options.batch_parallelism > 16 || options.async_read_workers > 32 || options.async_write_workers > 32)
       return {KYTESTORE_INVALID_ARGUMENT, "batch parallelism must be in 0..16 and queue workers in 0..32"};

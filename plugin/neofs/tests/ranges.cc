@@ -20,7 +20,7 @@ void WriteContract() {
   second.request.parent += 65536;
   partial.request.batch.front().name = WriteOffset(1);
   barrier.request = {Op::PRead, kRoot, "barrier"};
-  GroupPolicy policy(0, 2 * kMaxBatch);
+  GroupPolicy policy(2 * kMaxBatch);
   CHECK(policy.Count({&first, &second, &first}) == 2);
   CHECK(policy.Count({&first, &partial}) == 1);
   CHECK(policy.Count({&partial, &first}) == 1);
@@ -233,7 +233,7 @@ void QueuedRanges() {
   b.request.batch[1] = {"sample", RangeSpec(8190, 4096)};
   b.request.batch[2] = {"sample", RangeSpec(8192, 4096)};
   barrier.request = {Op::PWrite, kRoot, "sample", 0, "new"};
-  GroupPolicy policy(0);
+  GroupPolicy policy;
   auto prefix = [&](std::array<Job*, 3> jobs, size_t expected) {
     CHECK(policy.Count({jobs.begin(), jobs.end()}) == expected);
     CHECK(CompatiblePrefix(jobs) == expected);

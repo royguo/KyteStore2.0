@@ -14,7 +14,7 @@
 #include "storage/blob.h"
 
 namespace neofs {
-// The main thread changes placement. Peer workers take a reference to just
+// The ownership coroutine changes placement. Peer workers take a reference to just
 // their shard. Quiescing a departing shard never holds the table lock over I/O.
 class ShardManager {
  public:
@@ -27,15 +27,16 @@ class ShardManager {
  private:
   using Clock = std::chrono::steady_clock;
   struct Shard {
-    Shard(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c, const components::Fanout& helpers)
-        : backend(sdk, leases, c), service(c, backend, helpers) {}
+    Shard(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c, const components::Fanout& helpers,
+          Telemetry::Scheduling& counters)
+        : backend(sdk, leases, c), service(c, backend, helpers, &counters) {}
     BlobBackend backend;                        // Released only after the service and the last active RPC have drained.
     std::unique_ptr<space::Registry> registry;  // Only for the mounted shard zero.
     std::mutex sample_mutex;                    // Guards the metrics cache below, never held over a storage call.
     Stats snapshot;                             // Published for HTTP scrapes by the single reporting worker.
     uint64_t sampled = 0;                       // Time of the local snapshot in steady milliseconds.
     Service service;                            // Independent journal, FIFO, directory transactions and cache.
-    Clock::time_point maintain{};               // Next background pass, main thread only.
+    Clock::time_point maintain{};               // Updated by one maintenance coroutine per pass.
     Clock::time_point report{};                 // Next GC report.
     Clock::time_point error_log{};              // Limit repeated maintenance diagnostics.
   };
@@ -49,7 +50,7 @@ class ShardManager {
   Status Reconcile();
   Status Mount(uint16_t id, bool preferred);
   void Retire(uint16_t id);
-  void Maintain(uint16_t id, Shard& shard, std::chrono::milliseconds& delay);
+  void Maintain(uint16_t id, Shard& shard);
   const kytestore::Sdk& sdk_;          // One Blob client and one memory budget for the process.
   const Config& config_;               // Resolved geometry and total cache budget.
   const NodeOptions& node_;            // Validated, sorted preferred shards.
@@ -63,14 +64,14 @@ class ShardManager {
   // thread. Only serialize admission and retirement, never an RPC.
   std::mutex admission_;                        // Protects accepting_ and active_.
   std::condition_variable drained_;             // Only the native shutdown thread waits.
-  uint32_t peer_workers_ = 0;                   // Configured handler concurrency across all shards.
   uint64_t runtime_calls_ = 0;                  // Incoming requests admitted on this runtime, protected by admission_.
   size_t active_ = 0;                           // Admitted handlers, including suspended cross-shard calls.
   bool accepting_ = false;                      // Guarded by admission_.
   std::mutex table_;                            // Protects publication and lookup of shard references.
-  std::vector<std::shared_ptr<Shard>> shards_;  // Indexed by logical shard. Only Tick mutates the table.
-  std::vector<Clock::time_point> retry_;        // First eligible takeover or lease retry per shard.
   Telemetry telemetry_;                         // Monotonic operation counters for the lifetime of the process.
+  std::vector<std::shared_ptr<Shard>> shards_;  // Indexed by logical shard. Only Tick mutates the table.
+  std::vector<uint16_t> due_;                   // Reused by Tick, immutable until all maintenance callbacks finish.
+  std::vector<Clock::time_point> retry_;        // First eligible takeover or lease retry per shard.
   std::optional<components::TimerQueue<components::RuntimeLoop>>
       reporter_;                           // A blocked peer cannot stall ownership checks or GC.
   Clock::time_point next_report_{};        // Scheduled by Tick only.

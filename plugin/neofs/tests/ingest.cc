@@ -187,7 +187,7 @@ void UploadLimits() {
     frames[i] = EncodeRequest(oversized);
     CHECK(DecodePeerRequest(frames[i], jobs[i].request));
   }
-  CHECK(GroupPolicy(0).Count({&jobs[0], &jobs[1]}) == 1);
+  CHECK(GroupPolicy().Count({&jobs[0], &jobs[1]}) == 1);
 }
 
 void PackedTransfer() {
@@ -227,7 +227,7 @@ void PackedTransfer() {
     job.request = {Op::Ingest, kRoot, "x", 0, std::string(kLegacyUploadBytes, 'x')};
     queue.push_back(&job);
   }
-  CHECK(GroupPolicy(0).Count(queue) == 4);
+  CHECK(GroupPolicy().Count(queue) == 4);
 }
 void MixedDispatch() {
   Owner owner;
@@ -699,11 +699,11 @@ void IngestGroupLimits() {
   b.request.batch.resize(kCreateItems);
   tiny.request.batch.resize(1);
   const Config defaults;
-  GroupPolicy groups(defaults.commit_wait_us, defaults.commit_items, defaults.commit_bytes);
+  GroupPolicy groups(defaults.commit_items, defaults.commit_bytes);
   std::deque<Job*> queue{&a, &b, &tiny};
-  CHECK(groups.Count(queue) == 2 && !groups.Wait(queue).count());
-  CHECK(GroupPolicy(0, kMaxBatch).Count(queue) == 1);
-  CHECK(GroupPolicy(0, kMaxCommitItems).Count(queue) == 3);
+  CHECK(groups.Count(queue) == 2);
+  CHECK(GroupPolicy(kMaxBatch).Count(queue) == 1);
+  CHECK(GroupPolicy(kMaxCommitItems).Count(queue) == 3);
   std::array<Job*, 2> admitted{&a, &b};
   CHECK(CompatiblePrefix(admitted) == 1);  // Preserve independent request validation and rollback.
   b.request.parent = 65536;
@@ -722,8 +722,8 @@ void IngestGroupLimits() {
   a.request.op = b.request.op = Op::Create;
   for (auto& item : a.request.batch) item.data.resize(4096);
   for (auto& item : b.request.batch) item.data.resize(4096);
-  CHECK(GroupPolicy(0, kMaxCommitItems, 2 * kMaxBatch * 4096 - 1).Count({&a, &b}) == 1);
-  CHECK(GroupPolicy(0, kMaxCommitItems, 2 * kMaxBatch * 4096).Count({&a, &b}) == 2);
+  CHECK(GroupPolicy(kMaxCommitItems, 2 * kMaxBatch * 4096 - 1).Count({&a, &b}) == 1);
+  CHECK(GroupPolicy(kMaxCommitItems, 2 * kMaxBatch * 4096).Count({&a, &b}) == 2);
 }
 
 void GroupBytes() {
@@ -733,14 +733,14 @@ void GroupBytes() {
   b.request = {Op::Create, kRoot, "b", 0, "b"};
   std::array<Job*, 2> group{&a, &b};
   CHECK(CompatiblePrefix(group) == 2);
-  CHECK(GroupPolicy(0, kMaxBatch, kChunk).Count({&a, &b}) == 1);
-  CHECK(GroupPolicy(0, kMaxBatch, kChunk + 1).Count({&a, &b}) == 2);
+  CHECK(GroupPolicy(kMaxBatch, kChunk).Count({&a, &b}) == 1);
+  CHECK(GroupPolicy(kMaxBatch, kChunk + 1).Count({&a, &b}) == 2);
   a.request.batch.clear();
   for (unsigned i = 0; i < kCreateBytes / kMaxRpcMergeFileSizeUpperLimit; ++i)
     a.request.batch.push_back({std::to_string(i), std::string(kMaxRpcMergeFileSizeUpperLimit, 'x')});
   CHECK(CompatiblePrefix(group) == 1);
   std::deque<Job*> queue{&a, &b};
-  CHECK(GroupPolicy(0).Count(queue) == 1);
+  CHECK(GroupPolicy().Count(queue) == 1);
 }
 }  // namespace
 }  // namespace neofs::test

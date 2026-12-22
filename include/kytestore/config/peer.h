@@ -6,6 +6,13 @@
 #include "registry.h"
 
 namespace kytestore::config {
+// Admission ceiling, never a preallocation. Parked network exchanges
+// consume stacks and may each carry a multi-MiB frame. This window must
+// remain independent of the physical CS slots needed by those handlers.
+inline uint32_t CooperativePeerLimit(uint32_t threads, uint64_t memory, uint32_t inbound) {
+  return std::max<uint64_t>(1, std::min<uint64_t>({uint64_t{threads} * 8, memory >> 24, 32, inbound ? inbound : 4096}));
+}
+
 // Keep plugin diagnostics and the SDK's connection pool on one sizing policy.
 // This function only fills defaults. Runtime validates the resulting limits.
 inline kytestore_peer_options_t ResolvePeer(kytestore_peer_options_t o, bool background) {

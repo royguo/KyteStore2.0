@@ -172,8 +172,8 @@ static void GroupedWholeFiles() {
   std::array<Job*, 6> jobs{&first, &batch, &missing, &last, &writer, &first};
   std::deque<Job*> queue(jobs.begin(), jobs.end());
   auto count = [&](uint32_t target, size_t expected) {
-    GroupPolicy group(250, kMaxBatch, kMaxIngestRpcBytes, target);
-    CHECK(!group.Wait(queue).count() && group.Count(queue) == expected);
+    GroupPolicy group(kMaxBatch, kMaxIngestRpcBytes, target);
+    CHECK(group.Count(queue) == expected);
     CHECK(CompatiblePrefix(jobs, target) == expected);
   };
   count(1, 1);
@@ -316,7 +316,7 @@ static void GroupedRanges() {
   missing.request = {Op::PRead, kRoot, "missing", 0, "", 1};
   barrier.request = {Op::PWrite, kRoot, "f", 0, "x"};
   std::array<Job*, 5> group{&a, &b, &missing, &cross, &barrier};
-  GroupPolicy policy(250);
+  GroupPolicy policy;
   CHECK(policy.Count({group.begin(), group.end()}) == 4 && CompatiblePrefix(group) == 4);
   uint32_t mutations = 0;
   auto reads = fs.Counters().content_ranges;

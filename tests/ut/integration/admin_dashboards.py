@@ -164,6 +164,19 @@ def verify_queries(promtool, work):
         series("kytestore_neofs_assigned_shards", nm, "3+0x4")
         series("kytestore_neofs_rpc_requests_total", dict(nm, op="lookup"), "0+30x4")
         series("kytestore_neofs_rpc_duration_us_total", dict(nm, op="lookup"), "0+3000x4")
+        for key, increment in (("fifo_groups", 10), ("fifo_requests", 40), ("fifo_wait_us", 2400),
+                               ("publish_groups", 4), ("publish_requests", 6), ("publish_apply_us", 80),
+                               ("publish_commit_us", 2048)):
+            series(f"kytestore_neofs_nm_{key}_total", nm, f"0+{increment}x4")
+        series("kytestore_neofs_nm_peer_workers", nm, "16+0x4")
+        series("kytestore_neofs_nm_blob_inflight_rpcs_limit", nm, "96+0x4")
+    for title, index, expected in (("NM Peer concurrency", 1, 16), ("NM Blob RPC pressure", 1, 96),
+                                   ("NM FIFO grouping", 0, 4), ("NM FIFO grouping", 1, 1.5),
+                                   ("NM queue and publication latency", 0, 60),
+                                   ("NM queue and publication latency", 1, 20),
+                                   ("NM queue and publication latency", 2, 512)):
+        check(title, index, [('{instance="nm-0"}', expected)], nm="0")
+        check(title, index, [], fs_host="nm-2")
     check("NeoFS scrape health", 0, value(100), fs_host="nm-0")
     check("Mounted shards", 0, value(6))
     check("Mounted shards", 0, [], fs_namespace="100")

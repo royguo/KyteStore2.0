@@ -8,20 +8,22 @@
 #include "index/filesystem.h"
 #include "server/group.h"
 #include "server/reader_history.h"
+#include "server/telemetry.h"
 
 namespace neofs {
 class Service {
  public:
-  Service(const Config& c, LeasedBackend& backend, components::Fanout helpers = {})
+  Service(const Config& c, LeasedBackend& backend, components::Fanout helpers = {},
+          Telemetry::Scheduling* counters = nullptr)
       : helpers_(std::move(helpers)),
+        counters_(counters),
         shard_(c.shard),
         count_(c.options.shard_count),
         backend_(backend),
         config_(c),
         directory_(std::make_unique<FileSystem>(c, backend, helpers_)),
         // A small experimental segment may have insufficient room for a second batch.
-        policy_(c.commit_wait_us, c.capacity < 2 * kStripeBytes ? kMaxBatch : c.commit_items, c.commit_bytes,
-                c.read_group_items) {}
+        policy_(c.capacity < 2 * kStripeBytes ? kMaxBatch : c.commit_items, c.commit_bytes, c.read_group_items) {}
   using ConfirmRemote = std::function<Status(Inode)>;
   using SendCommand = std::function<Status(uint16_t, const Request&, Reply&)>;
   Status Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchange = {});
@@ -63,6 +65,7 @@ class Service {
   bool UpdatesReadView(const Request&) const;
   ReaderProof Proof(const PublishedPrefix& p) const { return {shard_, p.head.high, p.head.low, p.length}; }
   void RecordChanges(std::span<Job*> jobs, ChangedInodes& published, const PublishedPrefix& previous);
+  Telemetry::Scheduling* const counters_;  // Process lifetime. Optional on standalone in-memory backends.
   const uint16_t shard_;                   // Local writer partition.
   const uint16_t count_;                   // Fixed shard count for validation before contacting another owner.
   kytestore::BlobSdkCondition confirmed_;  // Stop waits for checking_ to clear before releasing the callback.
@@ -74,8 +77,8 @@ class Service {
   ReaderHistory readers_;                  // Committed changes only, owned by the shard FIFO.
   std::atomic<bool> ready_{false};         // Permanently false after losing ownership or failing recovery.
   std::mutex mutex_;                       // Guards the queue and confirmations, never held over storage I/O.
-  bool gathering_ = false;                 // True only while the FIFO leader releases mutex_ for its bounded wait.
-  GroupPolicy policy_;                     // FIFO grouping budget and previous contention, protected by mutex_.
+  bool foreground_since_tick_ = false;     // Under mutex_. Remember traffic between maintenance passes.
+  GroupPolicy policy_;                     // Fixed per-shard publication and read budgets.
   std::deque<Job*> queue_;                 // FIFO includes the in-flight group, bounded by peer worker count.
 };
 }  // namespace neofs

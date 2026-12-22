@@ -111,8 +111,23 @@ Status Runtime::Resolve(uint64_t id, const Deadline& d, Member& result, bool cac
     return {KYTESTORE_UNAVAILABLE, 0};
   }
   if (cached_only) return {KYTESTORE_BUSY, 0};
-  std::unique_lock refresh(refresh_, std::defer_lock);
-  if (!refresh.try_lock_for(std::chrono::microseconds(d.Remaining()))) return {KYTESTORE_DEADLINE_EXCEEDED, 0};
+  // The refresher itself can park on CO. A native timed_mutex here
+  // would prevent it resuming on the same single-worker runtime.
+  {
+    std::unique_lock lock(mutex_);
+    if (!changed_.wait_for(lock, std::chrono::microseconds(d.Remaining()), [&] { return !refreshing_ || stopping_; }))
+      return {KYTESTORE_DEADLINE_EXCEEDED, 0};
+    if (stopping_) return {KYTESTORE_CLOSED, 0};
+    refreshing_ = true;
+  }
+  struct Release {
+    Runtime& owner;
+    ~Release() {
+      std::lock_guard lock(owner.mutex_);
+      owner.refreshing_ = false;
+      owner.changed_.notify_all();
+    }
+  } release{*this};
   if (auto hit = cached(false); hit.code != KYTESTORE_BUSY) return hit;
   if (auto s = LoadRoutes(d); s.code) return s;
   return cached(true);

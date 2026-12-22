@@ -2,6 +2,8 @@
 
 #include <sys/socket.h>
 
+#include <array>
+
 #include "kytestore/config/peer.h"
 #include "protocol/topology/types.h"
 #include "sdk/core/blob_runtime.h"
@@ -24,7 +26,7 @@ Status Runtime::Start(bool background, kytestore_shard_placement_t placement, bo
   background_ = background;
   // Bind before publishing an address. Workers refuse traffic until the grant is visible locally.
   if (auto s = listener_.Start(
-          options_, [this](int fd) { return Receive(fd); }, shared ? runtime : nullptr);
+          options_, [this](int fd) { return Receive(fd); }, runtime, shared);
       s.code)
     return s;
   auto start = SystemUtil::MonotonicMillis();
@@ -199,11 +201,22 @@ bool Runtime::Reply(int fd, Wire::Frame& header, const Deadline& d) {
   Member sender{};
   auto route = Resolve(msg.source, d, sender);
   if (route.code && (!background_ || route.code != KYTESTORE_UNAVAILABLE)) return false;
-  auto data = std::make_unique_for_overwrite<char[]>(msg.size);
-  if (!Socket::Read(fd, {data.get(), msg.size}, d) || d.Expired() || !Live()) return false;
+  // A short request fits in the already charged exchange stack. Account
+  // larger frames until the handler and its borrowed reply both finish.
+  std::array<char, 1024> local;
+  memory::InstanceBudget::Lease input;
+  std::unique_ptr<char[]> large;
+  auto* data = local.data();
+  if (msg.size > local.size()) {
+    input = client_.runtime->base.Sibling();
+    if (!input.TryGrow(msg.size)) return false;
+    large = std::make_unique_for_overwrite<char[]>(msg.size);
+    data = large.get();
+  }
+  if (!Socket::Read(fd, {data, msg.size}, d) || d.Expired() || !Live()) return false;
   kytestore_peer_reply_t reply(options_.max_message_bytes);
   // A newly registered sender may outrun the local snapshot. Reject explicitly without dispatching.
-  auto status = route.code ? route : handler_(context_, msg.source, {data.get(), msg.size}, &reply);
+  auto status = route.code ? route : handler_(context_, msg.source, {data, msg.size}, &reply);
   if (!client::IsValidCode(status.code) || !client::IsValidCode(status.cause_code)) status = {KYTESTORE_INTERNAL, 0};
   if (status.code) reply.bytes = {};
   Wire::EncodeResponse(header, msg.id, status, reply.bytes.size());

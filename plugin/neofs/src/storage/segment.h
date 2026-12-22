@@ -19,13 +19,12 @@ struct Config {
   uint16_t shard = 0;                                              // Logical partition of this service instance.
   uint64_t capacity = uint64_t{4} << 30;                           // Segment byte limit, including stripe frames.
   uint32_t rpc_merge_filesize_upper_limit =
-      kDefaultRpcMergeFileSizeUpperLimit;  // Per-file RPC merge limit in bytes, persisted at mkfs.
-  uint32_t cache_pages = 1024;             // Cache budget in 8 KiB page units. Zero disables all read caching.
-  uint32_t commit_wait_us = 250;           // Maximum delay to gather overlapping single writes, zero disables waiting.
-  uint32_t commit_bytes = kMaxIngestRpcBytes;          // Maximum payload for coalescing multiple queued writes.
-  uint32_t commit_items = kDefaultCommitItems;         // Queued batch creates and aligned write ranges.
-  uint32_t lease_ms = 15000;                           // MS ownership lifetime in milliseconds.
-  uint32_t read_window = kMaxBatch;                    // Page slots or coalesced content ranges per gather, 1..64.
+      kDefaultRpcMergeFileSizeUpperLimit;       // Per-file RPC merge limit in bytes, persisted at mkfs.
+  uint32_t cache_pages = 1024;                  // Cache budget in 8 KiB page units. Zero disables all read caching.
+  uint32_t commit_bytes = kMaxIngestRpcBytes;   // Maximum payload for coalescing multiple queued writes.
+  uint32_t commit_items = kDefaultCommitItems;  // Queued batch creates and aligned write ranges.
+  uint32_t lease_ms = 15000;                    // MS ownership lifetime in milliseconds.
+  uint32_t read_window = kMaxBatch;             // Page slots or coalesced content ranges per gather, 1..64.
   uint32_t read_group_items = kDefaultReadGroupItems;  // Whole files across queued name reads, 1..512.
   uint32_t read_parallelism = 1;  // Independent segments gathered concurrently. Set at owner startup.
   // Largest file in bytes to inline on write. Zero disables nonempty inline data.

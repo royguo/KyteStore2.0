@@ -53,7 +53,8 @@ class DataWriter {
   struct Delivery;
   using Timers = components::TimerQueue<components::RuntimeLoop>;
   using Publishers = components::BatchQueue<Delivery, QueueWorkers, true>;
-  void Publish(uint16_t, Flight&) noexcept;
+  void CompleteSync(uint16_t, Flight&) noexcept;
+  void Publish(uint16_t, std::span<Flight*>) noexcept;
   Status Seal(uint16_t, Lane&);
   Status Collect(Lane&, bool all = false);
   Status AppendRecords(uint16_t, Lane&, std::span<const Request* const>, size_t count, bool more);

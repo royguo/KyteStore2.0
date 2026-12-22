@@ -6,7 +6,7 @@
     "kytestore-ops"
   ],
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "timezone": "browser",
   "editable": false,
   "refresh": "15s",
@@ -1319,6 +1319,235 @@
           "refId": "D",
           "expr": "sum by(instance,sdk_id) (rate(kytestore_neofs_sdk_space_incomplete_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
           "legendFormat": "Partial reports · {{instance}} / {{sdk_id}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "title": "NM Peer concurrency",
+      "type": "timeseries",
+      "description": "Busy connections include suspended handlers. The admission limit does not allocate one thread per exchange.",
+      "gridPos": {
+        "x": 0,
+        "y": 76,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance) (kytestore_neofs_nm_peer_exchanges{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Active · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(instance) (kytestore_neofs_nm_peer_workers{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Limit · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "sum by(instance) (kytestore_neofs_nm_peer_inbound{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Inbound · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "title": "NM Blob RPC pressure",
+      "type": "timeseries",
+      "description": "Compare active physical Blob RPCs with the process budget. Peer traffic uses separate admission.",
+      "gridPos": {
+        "x": 12,
+        "y": 76,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance) (kytestore_neofs_nm_blob_inflight_rpcs{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Active · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(instance) (kytestore_neofs_nm_blob_inflight_rpcs_limit{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Limit · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "sum by(instance) (kytestore_neofs_nm_blob_inflight_rpcs_peak{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Peak · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "title": "NM FIFO grouping",
+      "type": "timeseries",
+      "description": "Requests per group. Deferred publication groups contain independent streams in one shard. This includes requests rejected during validation.",
+      "gridPos": {
+        "x": 0,
+        "y": 84,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_fifo_requests_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) / (sum by(instance) (rate(kytestore_neofs_nm_fifo_groups_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) > 0)",
+          "legendFormat": "All · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_publish_requests_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) / (sum by(instance) (rate(kytestore_neofs_nm_publish_groups_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) > 0)",
+          "legendFormat": "Deferred publishes · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "title": "NM queue and publication latency",
+      "type": "timeseries",
+      "description": "Wait is per dispatched request. Apply and commit are per deferred publication group. Use the journal panel to split append and sync time.",
+      "gridPos": {
+        "x": 12,
+        "y": 84,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "µs",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_fifo_wait_us_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) / (sum by(instance) (rate(kytestore_neofs_nm_fifo_requests_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) > 0)",
+          "legendFormat": "Queue · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_publish_apply_us_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) / (sum by(instance) (rate(kytestore_neofs_nm_publish_groups_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) > 0)",
+          "legendFormat": "Apply · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_publish_commit_us_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) / (sum by(instance) (rate(kytestore_neofs_nm_publish_groups_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) > 0)",
+          "legendFormat": "Commit · {{instance}}",
           "instant": false,
           "range": true
         }

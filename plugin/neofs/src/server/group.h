@@ -1,18 +1,21 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <deque>
 
+#include "format/aligned_batch.h"
 #include "index/directory.h"
 #include "kytestore/cpp/runtime.h"
 
 namespace neofs {
 struct Job {
-  Request request;                                  // Peer worker owns the descriptor until group completion.
-  Reply reply;                                      // Private response withheld until publication succeeds.
-  kytestore_status_t code = KYTESTORE_UNAVAILABLE;  // Application result independent of delivery status.
-  kytestore::BlobSdkCondition wake;                 // Only the leader and completed followers are signaled.
+  std::chrono::steady_clock::time_point enqueued{};  // Local timestamp, never encoded on the wire.
+  Request request;                                   // Peer worker owns the descriptor until group completion.
+  Reply reply;                                       // Private response withheld until publication succeeds.
+  kytestore_status_t code = KYTESTORE_UNAVAILABLE;   // Application result independent of delivery status.
+  kytestore::BlobSdkCondition wake;                  // Only the leader and completed followers are signaled.
   bool revoked = false;  // Parent confirmation invalidated before the FIFO executed this job.
   bool done = false;     // Protected by the shard queue mutex.
 };
@@ -22,19 +25,13 @@ inline bool SameList(const Request& a, const Request& b) {
   return a.op == Op::List && b.op == Op::List && a.parent == b.parent && a.name == b.name && a.limit == b.limit;
 }
 
-// Called under the shard queue mutex. Only a previous group with overlapping writers can arm the next
-// wait. A solo transaction disarms the timer after one miss. A queued read always ends a write group.
+// The shard leader snapshots only the compatible FIFO prefix already
+// present at dispatch. Reads, edits and release barriers keep their order.
 class GroupPolicy {
  public:
-  explicit GroupPolicy(uint32_t wait_us, uint32_t commit_items = kMaxBatch, uint32_t commit_bytes = kMaxIngestRpcBytes,
+  explicit GroupPolicy(uint32_t commit_items = kMaxBatch, uint32_t commit_bytes = kMaxIngestRpcBytes,
                        uint32_t read_group_items = kDefaultReadGroupItems)
-      : wait_(wait_us), commit_bytes_(commit_bytes), commit_items_(commit_items), read_group_items_(read_group_items) {}
-  std::chrono::microseconds Wait(const std::deque<Job*>& queue) const {
-    if (queue.size() >= writers_) return {};
-    for (auto* job : queue)
-      if (!SingleWrite(*job)) return {};
-    return wait_;
-  }
+      : commit_bytes_(commit_bytes), commit_items_(commit_items), read_group_items_(read_group_items) {}
   static constexpr size_t kMaxJobs = 16;
   // Gather already queued range reads only. Never wait for this budget to fill.
   static bool JoinRange(const Request& first, const Request& next, size_t& bytes) {
@@ -57,6 +54,7 @@ class GroupPolicy {
   size_t Count(const std::deque<Job*>& queue) const {
     size_t items = 0, count = 0, requested = 0, payload = 0;
     const auto& first = queue.front()->request;
+    if (first.op == Op::PublishData && first.limit == kDeferred) return PublicationPrefix(queue);
     const bool reads = first.op == Op::Read || first.op == Op::Lookup;
     // Batch creates and full-block MultiPWrite calls can share a larger
     // publication window. Each write still stages separately in FIFO order.
@@ -79,7 +77,7 @@ class GroupPolicy {
       } else if (!Mutates(job->request.op))
         break;
       // Bound queued payload coalescing. The first RPC is indivisible and
-      // can exceed a lower operator-selected group target.
+      // can exceed a lower resource-derived group target.
       if (Mutates(next.op)) {
         payload += next.Bytes().size();
         aligned_writes &= next.WriteBatch();
@@ -106,26 +104,29 @@ class GroupPolicy {
     }
     return std::max<size_t>(1, count);
   }
-  // The queue still includes the completed prefix. Only count consecutive
-  // writers that actually overlapped, never extrapolate from a busy reader
-  // or a large batch. One solo completion resets the target to one.
-  void Completed(const std::deque<Job*>& queue) {
-    writers_ = 0;
-    for (auto* job : queue) {
-      if (writers_ == kMaxJobs || !SingleWrite(*job)) break;
-      ++writers_;
-    }
-  }
 
  private:
-  static bool SingleWrite(const Job& job) {
-    const auto& r = job.request;
-    return Mutates(r.op) && r.op < Op::Ingest && r.batch.empty();
+  // Separate SDK streams can share a journal sync. Never combine two
+  // receipts on the same stream in a commit. A lost reply must still be
+  // retriable against that stream's last confirmed descriptor sequence.
+  size_t PublicationPrefix(const std::deque<Job*>& queue) const {
+    std::array<SegmentId, kMaxJobs> seen;
+    size_t count = 0, blocks = 0, bytes = 0;
+    for (auto* job : queue) {
+      const auto& r = job->request;
+      if (count == kMaxJobs || job->revoked || r.op != Op::PublishData || r.limit != kDeferred) break;
+      size_t n;
+      SegmentId id;
+      if (!direct::AlignedBatch::Inspect(r.Bytes(), id, n) || (blocks += n) > commit_items_ ||
+          (bytes += r.Bytes().size()) > commit_bytes_ ||
+          std::find(seen.begin(), seen.begin() + count, id) != seen.begin() + count)
+        break;
+      seen[count++] = id;
+    }
+    return std::max<size_t>(1, count);
   }
-  std::chrono::microseconds wait_;  // Maximum total gather time per leader.
-  uint32_t commit_bytes_;           // Limit for coalescing already queued requests.
-  uint32_t commit_items_;           // Upper bound on a homogeneous write group, independent of the RPC limit.
-  uint32_t read_group_items_;       // Target number of whole files across consecutive queued reads.
-  size_t writers_ = 0;              // Last observed overlapping single writers, capped at kMaxJobs.
+  uint32_t commit_bytes_;      // Limit for coalescing already queued requests.
+  uint32_t commit_items_;      // Upper bound on a homogeneous write group, independent of the RPC limit.
+  uint32_t read_group_items_;  // Target number of whole files across consecutive queued reads.
 };
 }  // namespace neofs

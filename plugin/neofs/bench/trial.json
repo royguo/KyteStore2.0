@@ -10,9 +10,7 @@
   "shards": 12,
   "format": ["--shards=12", "--segments=32", "--segment-bytes=4294967296"],
   "owner": ["--cpus=48", "--memory-mib=393216", "--nm-id=0", "--nm-count=1",
-            "--peer-workers=16", "--peer-max-inbound=4096", "--blob-io-threads=8",
-            "--blob-max-inflight-rpcs=1024", "--blob-connections-per-disk=32",
-            "--commit-wait-us=100", "--gc-ms=1000"],
+            "--peer-max-inbound=4096", "--max-inflight-rpcs=1024", "--gc-ms=1000"],
   "processes": 8,
   "file_mib": 2048,
   "sdk": {

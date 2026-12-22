@@ -75,7 +75,7 @@ Open **Plugins → NeoFS** at `/plugins/neofs`. Start every NM with a private me
 ./bin/kytestore-admin plugin-targets --plugin neofs 10.0.0.8:9109 10.0.0.9:9109
 ```
 
-This replaces only the NeoFS target list. The `kytestore-neofs` job watches `admin-data/plugin-targets/neofs.json`. Include every potential owner of shard zero. Restrict the unauthenticated HTTP endpoints to the management network. For application metrics and troubleshooting see [Monitor NeoFS](../docs/guides/cluster-admin.md#monitor-neofs).
+This replaces only the NeoFS target list. The `kytestore-neofs` job watches `admin-data/plugin-targets/neofs.json`. Include every potential owner of shard zero. Restrict the unauthenticated HTTP endpoints to the management network. Use **Metrics → NeoFS** to compare Peer concurrency, physical Blob RPC pressure, FIFO grouping and publication latency on one NM. For application metrics and troubleshooting see [Monitor NeoFS](../docs/guides/cluster-admin.md#monitor-neofs).
 
 ## Monitor KiteCache applications
 

@@ -51,9 +51,9 @@ def exercise(core, build, work, shards, installed, limited=False):
                                      env=env, capture_output=True, timeout=10)
             assert invalid.returncode == 1 and b"512 MiB" in invalid.stderr, invalid
         base = [server, endpoint, *budget]
-        for flags, reason in ((["--peer-workers=5", "--peer-max-inbound=4"], b"max_inbound"),
+        for flags, reason in ((["--peer-max-inbound=4097"], b"max_inbound"),
                               (["--connections-per-peer=9", "--peer-max-outbound=8"], b"per_peer"),
-                              (["--blob-connections-per-disk=7", "--blob-max-inflight-rpcs=6"], b"per_disk")):
+                              (["--max-inflight-rpcs=65537"], b"RPC budget")):
             invalid = subprocess.run([*base, *flags], env=env, capture_output=True, timeout=10)
             assert invalid.returncode == 1 and reason in invalid.stderr, invalid
         missing = subprocess.run(base, env=env, capture_output=True, timeout=25)
@@ -119,15 +119,12 @@ def exercise(core, build, work, shards, installed, limited=False):
                 # expiration and recovery continue with periodic cleaning off.
                 args.append("--gc-ms=0")
             if shards == 2:
-                args += ["--inlined_filesize_upper_limit=512", "--read-group-items=512", "--peer-workers=6",
-                         "--read-parallelism=1", "--peer-max-outbound=39", "--peer-max-inbound=82",
-                         "--blob-io-threads=1", "--blob-max-inflight-rpcs=33", "--blob-connections-per-disk=5"]
+                args += ["--inlined_filesize_upper_limit=512", "--peer-max-outbound=39", "--peer-max-inbound=82",
+                         "--max-inflight-rpcs=33"]
                 if shard == 1:
                     args.append("--connections-per-peer=11")
             if shards == 4 and shard == 0:
                 args += [f"--metrics-port={metrics_port}", "--trace-every=1000"]
-            if shards == 4:
-                args += ["--read-group-items=1" if restart else "--read-group-items=256"]
             if shards == 1:
                 # Require cold reads and at least one rotation independent of queue timing.
                 # The 96 initial contents and 46 overwrites alone exceed this segment.
@@ -156,10 +153,9 @@ def exercise(core, build, work, shards, installed, limited=False):
                     inline_limit = 512 if shards == 2 else 1024
                     values = {"cache-pages": 0 if shards == 1 else 1}
                     if shards == 2:
-                        values.update({"peer-workers": 6, "read-parallelism": 1,
-                                       "connections-per-peer": 11 if shard else 7, "peer-max-outbound": 39,
-                                       "peer-max-inbound": 82, "blob-io-threads": 1, "blob-max-inflight-rpcs": 33,
-                                       "blob-connections-per-disk": 5})
+                        values.update({"peer-max-outbound": 39, "peer-max-inbound": 82, "max-inflight-rpcs": 33})
+                        if shard:
+                            values["connections-per-peer"] = 11
                     for key, value in values.items():
                         assert messages.count(f"config {key}={value} source=") == 1, (key, value, messages)
                     assert f"inlined_filesize_upper_limit={inline_limit}" in messages

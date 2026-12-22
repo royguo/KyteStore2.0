@@ -81,9 +81,10 @@ void Service::RecordChanges(std::span<Job*> jobs, ChangedInodes& published, cons
     const auto& r = job->request;
     if (!UpdatesReadView(r)) continue;
     changed = true;
-    // These jobs run alone. The filesystem records validated transfers or
-    // live GC relocations. An empty or overflowing list still resets the
-    // shard, including maintenance turns that replay a crashed writer.
+    // Apply collects only successfully installed blocks. Rejected
+    // descriptors cannot alter a stream. An empty or overflowing list
+    // still forces a shard reset, including recovery during maintenance.
+    if (r.op == Op::PublishData && r.limit == kDeferred) continue;
     if ((r.op == Op::PublishData || r.op == Op::Maintain) && jobs.size() == 1 && !job->code) break;
     if (!EditsOneFile(r)) return readers_.Reset(next);
     published.Add(r.parent);
@@ -153,6 +154,17 @@ void Service::Run(Job** jobs, size_t n) noexcept {
     jobs[0]->code = KYTESTORE_BUSY;
     return;
   }
+  using Clock = std::chrono::steady_clock;
+  auto micros = [](auto elapsed) { return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count(); };
+  const bool publish = jobs[0]->request.op == Op::PublishData && jobs[0]->request.limit == kDeferred;
+  const auto dispatched = counters_ ? Clock::now() : Clock::time_point{};
+  uint64_t wait_us = 0, apply_us = 0, commit_us = 0;
+  if (counters_) {
+    for (size_t i = 0; i < n; ++i) wait_us += micros(dispatched - jobs[i]->enqueued);
+    counters_->wait_us.fetch_add(wait_us, std::memory_order_relaxed);
+    counters_->jobs.fetch_add(n, std::memory_order_relaxed);
+    counters_->groups.fetch_add(1, std::memory_order_relaxed);
+  }
   uint32_t mutations = 0;
   kytestore_status_t failure = KYTESTORE_OK;
   bool recovered = false;
@@ -215,7 +227,12 @@ void Service::Run(Job** jobs, size_t n) noexcept {
       stage = "commit";
       auto expected = directory_->Prefix();
       const auto op = jobs[0]->request.op;
+      auto begin = publish && counters_ ? Clock::now() : Clock::time_point{};
       auto s = directory_->Commit(op == Op::Maintain || op == Op::Transaction ? 0 : mutations);
+      if (publish && counters_) {
+        apply_us = micros(begin - dispatched);
+        commit_us = micros(Clock::now() - begin);
+      }
       failure = s.code;
       if (failure)
         recovered = Recover(s, expected);
@@ -242,6 +259,19 @@ void Service::Run(Job** jobs, size_t n) noexcept {
     }
   } catch (...) {
     failure = KYTESTORE_INTERNAL;
+  }
+  if (publish && counters_) {
+    if (!mutations) apply_us = micros(Clock::now() - dispatched);
+    const auto sample = counters_->batches.fetch_add(1, std::memory_order_relaxed);
+    counters_->publishes.fetch_add(n, std::memory_order_relaxed);
+    counters_->apply_us.fetch_add(apply_us, std::memory_order_relaxed);
+    counters_->commit_us.fetch_add(commit_us, std::memory_order_relaxed);
+    if (failure) counters_->failures.fetch_add(1, std::memory_order_relaxed);
+    if (failure || (counters_->trace_every && sample % counters_->trace_every == 0))
+      std::fprintf(stderr,
+                   "NeoFS nm_write stage=group shard=%u requests=%zu successful=%u queue_sum_us=%lu "
+                   "apply_us=%lu commit_us=%lu status=%d\n",
+                   shard_, n, mutations, wait_us, apply_us, commit_us, failure);
   }
   if (failure) {
     // No result in the group can safely expose tentative state, including dependent negative lookups.
@@ -390,9 +420,18 @@ Status Service::Submit(Job& local, bool* contended) {
     if (s.ok() && HasTargetName(local.request.op)) s = Confirm(local.request.destination, local, lock);
     if (!s.ok()) return s;
   }
-  if (contended) *contended = !queue_.empty();
+  // A short publish can arrive and finish between two maintenance passes.
+  // Sampling the queue alone would run the cleaner at its idle rate in every
+  // gap. Consume one bit per pass under the existing shard mutex. No clocks
+  // or additional atomics on the request path.
+  if (local.request.op == Op::Maintain) {
+    if (contended) *contended = foreground_since_tick_ || !queue_.empty();
+    foreground_since_tick_ = false;
+  } else {
+    foreground_since_tick_ = true;
+  }
+  if (counters_) local.enqueued = std::chrono::steady_clock::now();
   queue_.push_back(&local);
-  if (gathering_ && !policy_.Wait(queue_).count()) queue_.front()->wake.notify_all();
   local.wake.wait(lock, [&] { return local.done || queue_.front() == &local; });
   if (!local.done) {
     // A cross-shard rename may temporarily block unrelated file operations.
@@ -406,23 +445,14 @@ Status Service::Submit(Job& local, bool* contended) {
       if (!queue_.empty()) queue_.front()->wake.notify_all();
       return Error(KYTESTORE_UNAVAILABLE);
     }
-    // Wait at most once, releasing the mutex. A read wakes the leader as well, but cannot join the
-    // write group. Only the leader enters Directory and nobody receives a reply before Sync succeeds.
-    auto budget = policy_.Wait(queue_);
-    if (budget.count()) {
-      gathering_ = true;
-      const auto until = std::chrono::steady_clock::now() + budget;
-      while (policy_.Wait(queue_).count() && std::chrono::steady_clock::now() < until)
-        local.wake.wait_until(lock, until);
-      gathering_ = false;
-    }
+    // Never sleep to fill a batch. New arrivals can queue while this
+    // prefix runs. No follower is released before its journal sync.
     std::array<Job*, GroupPolicy::kMaxJobs> group{};
     const size_t n = policy_.Count(queue_);
     std::copy_n(queue_.begin(), n, group.begin());
     lock.unlock();
     Run(group.data(), n);
     lock.lock();
-    policy_.Completed(queue_);
     for (size_t i = 0; i < n; i++) {
       group[i]->done = true;
       queue_.pop_front();

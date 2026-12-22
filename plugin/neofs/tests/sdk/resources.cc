@@ -242,7 +242,8 @@ static void Connections() {
   CHECK(!owner.route_cache_ms && owner.timeout_ms == kTimeoutMs && owner.max_message_bytes == kMessageBytes);
   kytestore::SdkOptions blob;
   r.ConfigureBlob(blob);
-  CHECK(blob.cpu_budget == 2 && blob.io_threads == 2 && blob.max_inflight_rpcs == 64 && blob.connections_per_disk == 8);
+  CHECK(blob.cpu_budget == 2 && blob.io_threads == 2 && blob.max_inflight_rpcs == 64 &&
+        blob.connections_per_disk == 12);
   // Both client workers can run control and data operations.
   OK(SizeResources(o, host, false, r));
   r.ConfigureBlob(blob);
@@ -264,7 +265,7 @@ static void Connections() {
   OK(SizeResources(o, {1, 512 * kMiB}, true, r));
   CHECK(r.connections.peer_workers == 8 && r.connections.per_peer == 9 && r.connections.max_outbound == 32);
   OK(SizeResources(o, host, true, r));
-  CHECK(r.connections.peer_workers == 16 && r.connections.per_peer == 17 && r.connections.max_outbound == 512);
+  CHECK(r.connections.peer_workers == 32 && r.connections.per_peer == 33 && r.connections.max_outbound == 512);
   o.connections.peer_workers = 7;
   OK(SizeResources(o, host, true, r));
   CHECK(r.connections.per_peer == 8 && r.connections.max_inbound == 112);
@@ -288,7 +289,7 @@ static void Connections() {
     if (!server) CHECK(r.client.connections.per_peer == 5 && r.client.connections.blob_io_threads == 3);
   }
   for (auto invalid :
-       std::initializer_list<sdk::ConnectionSettings>{{.peer_workers = 17},
+       std::initializer_list<sdk::ConnectionSettings>{{.peer_workers = 33},
                                                       {.peer_workers = 4, .max_inbound = 3},
                                                       {.per_peer = 4097},
                                                       {.max_inbound = 4097},
@@ -336,14 +337,12 @@ static void TrialProfile() {
   Config server;
   server.options.shard_count = 12;
   server.options.resources = {48, 384ull << 30};
-  server.options.connections = {.peer_workers = 16,
-                                .max_inbound = 4096,
-                                .blob_io_threads = 8,
-                                .blob_max_inflight_rpcs = 1024,
-                                .blob_connections_per_disk = 32};
+  server.options.connections = {.max_inbound = 4096, .blob_max_inflight_rpcs = 1024};
   Resources r;
   OK(SizeServer(server, {}, host, r));
-  CHECK(r.connections.max_inbound == 4096 && r.connections.peer_workers == 16);
+  CHECK(r.connections.max_inbound == 4096 && r.connections.peer_workers == 32);
+  CHECK(r.connections.blob_io_threads == 48 && r.connections.blob_max_inflight_rpcs == 1024);
+  CHECK(r.connections.blob_connections_per_disk == 24);
   Options o;
   o.resources = {8, 32ull << 30};
   o.async_read_depth = 128;
@@ -372,22 +371,29 @@ static void Owner() {
   CHECK(c.read_group_items == 128 && c.commit_items == 256 && c.commit_bytes == 2 * kMiB);
   c.options.resources = {32, 8192 * kMiB};
   OK(SizeServer(c, {}, host, r));
-  CHECK(r.cores == 8 && r.bytes == 4096 * kMiB && c.cache_pages == 65536 && c.read_parallelism == 4);
+  CHECK(r.cores == 8 && r.bytes == 4096 * kMiB && c.cache_pages == 65536 && c.read_parallelism == 8);
   CHECK(c.read_group_items == kMaxReadGroupItems && c.commit_bytes == kMaxIngestRpcBytes);
-  c.options.connections.peer_workers = 7;
-  ServerTuning t{0, 6, 3, 20, 128, 524288};
+  ServerTuning t{0};
+  for (auto cores : {1u, 3u, 4u, 6u, 8u, 24u}) {
+    c.options.resources = {cores, 8192 * kMiB};
+    OK(SizeServer(c, t, c.options.resources, r));
+    CHECK(r.connections.blob_io_threads == cores && r.connections.blob_max_inflight_rpcs == cores * 32);
+    CHECK(c.cache_pages == 0 && c.read_parallelism == std::min(cores, 16u));
+    Resources client;
+    OK(SizeResources(c.options, c.options.resources, false, client));
+    CHECK(client.connections.blob_connections_per_disk == r.connections.blob_connections_per_disk);
+  }
+  c.options.connections.blob_max_inflight_rpcs = 1;
   OK(SizeServer(c, t, host, r));
-  CHECK(r.connections.peer_workers == 7 && c.cache_pages == 0 && c.read_window == 3 && c.read_parallelism == 6);
-  CHECK(c.read_group_items == 20 && c.commit_items == 128 && c.commit_bytes == 524288);
+  CHECK(c.read_parallelism == 1 && r.connections.blob_io_threads == 1 && r.connections.blob_connections_per_disk == 1);
+  c.options.connections = {};
   t.cache_pages = 131073;
   CHECK(!SizeServer(c, t, host, r).ok());
   t.cache_pages = 131072;
   OK(SizeServer(c, t, host, r));
-  c.options.connections.peer_workers = 17;
+  c.options.connections.peer_workers = 33;
   CHECK(!SizeServer(c, t, host, r).ok());
   c.options.connections.peer_workers = 16;
-  t.read_parallelism = 9;
-  CHECK(!SizeServer(c, t, host, r).ok());
   CHECK(!SizeServer(c, {}, {1, 511 * kMiB}, r).ok());
   c.options.resources = {UINT32_MAX, UINT64_MAX};
   OK(SizeServer(c, {}, {UINT32_MAX, UINT64_MAX}, r));

@@ -8,12 +8,60 @@
 #include "resources.h"
 #include "runtime.h"
 #include "sdk/io/blob_io.h"
+#include "sdk/io/publish_window.h"
 #include "sdk/io/write_queue.h"
 
 namespace neofs::test {
 using namespace std::chrono_literals;
 using sdk::internal::PendingWrites;
 using sdk::internal::WriteQueue;
+
+// Exercise the same selection used under BatchQueue's scheduling mutex.
+// Other shards can interleave. A pending or rejected receipt, a hole or a
+// stream change terminates the prefix without skipping later work.
+static void PublicationPrefix() {
+  struct Receipt {
+    uint64_t end;
+    bool Confirmed(uint64_t expected) const { return end == expected; }
+  };
+  struct Flight {
+    direct::AlignedBatch batch;
+    Receipt sync;
+  };
+  struct Delivery {
+    uint16_t key;
+    Flight* flight;
+  };
+  Flight a{}, b{}, c{};
+  uint64_t start = 0;
+  for (auto* f : {&a, &b, &c}) {
+    f->batch.id = {1, 2};
+    f->batch.begin = start;
+    f->batch.blocks.resize(2);
+    f->sync.end = start = f->batch.End();
+  }
+  std::array<Delivery, 4> queue{{{0, &a}, {1, &a}, {0, &b}, {0, &c}}};
+  auto count = [&] { return sdk::internal::ConfirmedPrefix(queue.begin(), queue.end()); };
+  CHECK(count() == 3);
+  a.sync.end = 0;
+  CHECK(count() == 1);
+  a.sync.end = a.batch.End();
+  b.sync.end++;
+  CHECK(count() == 1);
+  b.sync.end--;
+  b.batch.begin++;
+  CHECK(count() == 1);
+  b.batch.begin--;
+  c.batch.id.low++;
+  CHECK(count() == 2);
+  c.batch.id.low--;
+  c.batch.blocks.resize(direct::AlignedBatch::kPublishBlocks - 4);
+  c.sync.end = c.batch.End();
+  CHECK(count() == 3);
+  c.batch.blocks.emplace_back();
+  c.sync.end = c.batch.End();
+  CHECK(count() == 2);
+}
 
 // Complete in reverse order. The submitter must issue the whole window
 // before waiting, drain accepted outputs on refusal, and never retry a suffix.
@@ -69,6 +117,46 @@ static void AppendReceipts() {
     });
   });
   CHECK(rc.code == KYTESTORE_OUTCOME_UNKNOWN && rc.cause_code == KYTESTORE_BUSY && delivered);
+}
+
+// A CS can cross its write watermark between two ordered appends. The
+// caller may retry a rejected window only if nothing was accepted.
+static void AppendWatermark() {
+  using sdk::internal::AppendOrdered;
+  const std::array<std::string_view, 3> rows{"a", "bc", "def"};
+  for (size_t fail_at : {0u, 1u, 2u}) {
+    size_t submitted = 0;
+    uint64_t offset = 101;
+    auto status = AppendOrdered(offset, rows, [&](auto bytes, auto& receipt, auto& done) -> Status {
+      CHECK(submitted < rows.size() && bytes == rows[submitted]);
+      if (submitted++ == fail_at) return Error(KYTESTORE_NO_SPACE);
+      receipt.offset = offset;
+      receipt.length = bytes.size();
+      offset += bytes.size();
+      done.Done({});
+      return {};
+    });
+    CHECK(submitted == fail_at + 1);
+    CHECK(status.code == (fail_at ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_NO_SPACE));
+    if (fail_at) CHECK(status.cause_code == KYTESTORE_NO_SPACE);
+  }
+  // Preserve an ambiguous completion from Blob, even if later requests
+  // complete first. Do not replace the underlying capacity error.
+  std::array<kytestore::BlobCompletion*, 3> callbacks{};
+  size_t submitted = 0;
+  auto status = AppendOrdered(0, rows, [&](auto, auto& receipt, auto& done) -> Status {
+    CHECK(submitted < callbacks.size());
+    if (!submitted) receipt.length = 1;
+    callbacks[submitted++] = &done;
+    if (submitted == callbacks.size()) {
+      callbacks[2]->Done(Error(KYTESTORE_NO_SPACE));
+      callbacks[1]->Done(Status{KYTESTORE_OUTCOME_UNKNOWN, {}, KYTESTORE_NO_SPACE});
+      callbacks[0]->Done({});
+    }
+    return {};
+  });
+  CHECK(submitted == rows.size() && status.code == KYTESTORE_OUTCOME_UNKNOWN);
+  CHECK(status.cause_code == KYTESTORE_NO_SPACE);
 }
 
 static ClientStats Limits() {
@@ -271,7 +359,9 @@ static void DroppedFuture() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::PublicationPrefix();
   neofs::test::AppendReceipts();
+  neofs::test::AppendWatermark();
   neofs::test::ShardWindow();
   neofs::test::Closed();
   neofs::test::Timer();
