@@ -15,6 +15,7 @@ ShardManager::ShardManager(const kytestore::Sdk& sdk, const Config& config, cons
       routes_(peer_),
       shards_(config.options.shard_count),
       retry_(shards_.size()) {
+  telemetry_.scheduling.trace_every = node.trace_every;
   routes_.SetCount(config.options.shard_count);
 }
 ShardManager::~ShardManager() {
@@ -130,7 +131,7 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
   auto selected = routes_.Owner(id, target);
   if (!selected.ok()) return selected;
   if (target != info_.sdk_id) return Error(KYTESTORE_UNAVAILABLE);
-  auto local = std::make_shared<Shard>(sdk_, leases_, c, helpers_);
+  auto local = std::make_shared<Shard>(sdk_, leases_, c, helpers_, telemetry_.scheduling);
   auto s = local->service.Start(
       info_.sdk_id,
       [this](Inode inode) {

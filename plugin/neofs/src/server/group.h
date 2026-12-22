@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <deque>
 
 #include "format/aligned_batch.h"
@@ -10,10 +11,11 @@
 
 namespace neofs {
 struct Job {
-  Request request;                                  // Peer worker owns the descriptor until group completion.
-  Reply reply;                                      // Private response withheld until publication succeeds.
-  kytestore_status_t code = KYTESTORE_UNAVAILABLE;  // Application result independent of delivery status.
-  kytestore::BlobSdkCondition wake;                 // Only the leader and completed followers are signaled.
+  std::chrono::steady_clock::time_point enqueued{};  // Local timestamp, never encoded on the wire.
+  Request request;                                   // Peer worker owns the descriptor until group completion.
+  Reply reply;                                       // Private response withheld until publication succeeds.
+  kytestore_status_t code = KYTESTORE_UNAVAILABLE;   // Application result independent of delivery status.
+  kytestore::BlobSdkCondition wake;                  // Only the leader and completed followers are signaled.
   bool revoked = false;  // Parent confirmation invalidated before the FIFO executed this job.
   bool done = false;     // Protected by the shard queue mutex.
 };

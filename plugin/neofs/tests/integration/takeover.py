@@ -82,6 +82,11 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
         assert requests > last_requests, "no incoming Peer requests reached the NM runtime"
         last_requests = requests
         controls = snapshot["kytestore_neofs_nm_blob_control_threads"]
+        get = lambda name: snapshot["kytestore_neofs_nm_" + name]
+        assert 0 < get("fifo_groups_total") <= get("fifo_requests_total")
+        assert get("fifo_wait_us_total") >= 0 and get("publish_failures_total") == 0
+        assert get("blob_inflight_rpcs_peak") <= get("blob_inflight_rpcs_limit")
+        assert 0 < get("blob_memory_reserved_bytes") <= get("blob_memory_limit_bytes")
         handlers = snapshot["kytestore_neofs_nm_peer_workers"]
         assert snapshot["kytestore_neofs_nm_peer_callback_threads"] == 0
         assert 0 < snapshot["kytestore_neofs_nm_peer_peak_exchanges"] <= handlers

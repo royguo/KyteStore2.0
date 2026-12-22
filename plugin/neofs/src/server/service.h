@@ -8,12 +8,15 @@
 #include "index/filesystem.h"
 #include "server/group.h"
 #include "server/reader_history.h"
+#include "server/telemetry.h"
 
 namespace neofs {
 class Service {
  public:
-  Service(const Config& c, LeasedBackend& backend, components::Fanout helpers = {})
+  Service(const Config& c, LeasedBackend& backend, components::Fanout helpers = {},
+          Telemetry::Scheduling* counters = nullptr)
       : helpers_(std::move(helpers)),
+        counters_(counters),
         shard_(c.shard),
         count_(c.options.shard_count),
         backend_(backend),
@@ -62,6 +65,7 @@ class Service {
   bool UpdatesReadView(const Request&) const;
   ReaderProof Proof(const PublishedPrefix& p) const { return {shard_, p.head.high, p.head.low, p.length}; }
   void RecordChanges(std::span<Job*> jobs, ChangedInodes& published, const PublishedPrefix& previous);
+  Telemetry::Scheduling* const counters_;  // Process lifetime. Optional on standalone in-memory backends.
   const uint16_t shard_;                   // Local writer partition.
   const uint16_t count_;                   // Fixed shard count for validation before contacting another owner.
   kytestore::BlobSdkCondition confirmed_;  // Stop waits for checking_ to clear before releasing the callback.

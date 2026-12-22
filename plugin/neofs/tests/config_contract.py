@@ -33,7 +33,9 @@ for key in ("blob-io-threads", "peer-workers", "blob-connections-per-disk", "rea
             "commit-items", "commit-bytes", "read-group-items"):
     assert int(explicit[key]["value"]) > 0 and explicit[key]["source"] == "derived"
     run(*base, "--check-config", f"--{key}=1", ok=False)
-run(*base, "--check-config", "--blob-max-inflight-rpcs=1", ok=False)
+for removed in ("blob-max-inflight-rpcs", "commit-wait-us"):
+    assert removed not in auto
+    run(*base, "--check-config", f"--{removed}=1", ok=False)
 assert report("mkfs", *base, "--capacity-bytes=8192")["capacity-bytes"]["value"] == "8192"
 for invalid in (["--cache-pages=1", "--cache-pages=2"], ["--cache-pages=4294967295"],
                 ["--read-parallelism=2"], ["--nm-id=3", "--nm-count=3"], ["--shard=0,0"],

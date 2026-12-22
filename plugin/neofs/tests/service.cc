@@ -72,7 +72,8 @@ static void SharedFifo() {
 static void SharedPublications() {
   auto runtime = OneWorker();
   Memory disk;
-  Service service({}, disk);
+  Telemetry::Scheduling stats;
+  Service service({}, disk, {}, &stats);
   OK(service.Start(1, {}));
   std::array<Job, 3> jobs;
   std::array<Inode, 3> files;
@@ -148,6 +149,8 @@ static void SharedPublications() {
   OK(committed.WaitFor(std::chrono::seconds(5)));
   for (auto& signal : done) OK(signal.WaitFor(std::chrono::seconds(5)));
   CHECK(appends == 2);
+  CHECK(stats.batches == 1 && stats.publishes == 3 && !stats.failures);
+  CHECK(stats.groups + 2 == stats.jobs && stats.wait_us > 0);
   disk.faults.before_append = {};
   auto delta = Call(service, {Op::SyncTokens, kRoot, "", 0, before, kRenewChanges}).data;
   ReaderProof next;

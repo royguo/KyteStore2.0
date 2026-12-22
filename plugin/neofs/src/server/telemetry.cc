@@ -66,7 +66,22 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
     metrics.Gauge("nm_peer_active", active_);
     metrics.Counter("nm_peer_runtime_requests", runtime_calls_);
   }
+  metrics.Gauge("nm_blob_inflight_rpcs", runtime.inflight_rpcs);
+  metrics.Gauge("nm_blob_inflight_rpcs_peak", runtime.peak_inflight_rpcs);
+  metrics.Gauge("nm_blob_inflight_rpcs_limit", runtime.plan.max_inflight_rpcs);
+  metrics.Gauge("nm_blob_memory_reserved_bytes", runtime.memory_reserved_bytes);
+  metrics.Gauge("nm_blob_memory_limit_bytes", runtime.plan.max_memory_bytes);
+  metrics.Gauge("nm_blob_plugin_task_limit", runtime.plan.plugin_task_limit);
   metrics.Gauge("nm_blob_plugin_tasks", runtime.plugin_tasks);
+  const auto& queue = telemetry_.scheduling;
+  metrics.Counter("nm_fifo_requests", queue.jobs);
+  metrics.Counter("nm_fifo_groups", queue.groups);
+  metrics.Counter("nm_fifo_wait_us", queue.wait_us);
+  metrics.Counter("nm_publish_requests", queue.publishes);
+  metrics.Counter("nm_publish_groups", queue.batches);
+  metrics.Counter("nm_publish_apply_us", queue.apply_us);
+  metrics.Counter("nm_publish_commit_us", queue.commit_us);
+  metrics.Counter("nm_publish_failures", queue.failures);
   metrics.Counter("nm_blob_plugin_completions", runtime.plugin_completed);
   metrics.Counter("nm_blob_plugin_rejections", runtime.plugin_rejected);
   std::vector<uint16_t> active;
