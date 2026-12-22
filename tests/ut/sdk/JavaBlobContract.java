@@ -279,6 +279,7 @@ public class JavaBlobContract {
         var topology = client.topology(ns, group, 3);
         try (var writer = topology.openPeer(writerOptions, placement, echo)) {
             self.set(writer);
+            check(writer.ingress().limit() == 2 && writer.ingress().active() == 0);
             long destination = writer.info().sdkId();
             check(writer.info().port() > 0 && writer.info().shardId() == 0);
             fails(BlobStatus.BUSY, client::close);
@@ -337,6 +338,11 @@ public class JavaBlobContract {
                 check(entered.await(3, TimeUnit.SECONDS));
                 var closing = CompletableFuture.runAsync(reader::close);
                 try {
+                    var incoming = writer.ingress();
+                    check(incoming.connections() >= 1 && incoming.active() >= 1);
+                    check(incoming.peak() >= incoming.active() && incoming.peak() <= incoming.limit());
+                    check(incoming.callbackThreads() >= 1 && incoming.callbackThreads() <= incoming.limit());
+                    check(incoming.dispatched() > 0 && incoming.rejected() == 0);
                     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
                     for (;;) {
                         try { reader.info(); }
@@ -354,6 +360,7 @@ public class JavaBlobContract {
                 closing.get(3, TimeUnit.SECONDS);
             }
             fails(BlobStatus.CLOSED, reader::info);
+            fails(BlobStatus.CLOSED, reader::ingress);
             fails(BlobStatus.CLOSED, () -> reader.callAsync(destination, new byte[0]));
             writer.stopHeartbeat();
             writer.stopHeartbeat();

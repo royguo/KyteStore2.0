@@ -65,7 +65,7 @@ class Runtime {
   Pool pool_;                             // Exclusive to this peer instance.
   Async async_{*this};                    // Shares the connection pool with synchronous calls.
   Listener listener_;                     // Starts only on explicit peer_open.
-  kytestore_topology_ticket_t ticket_{};  // Private registration ticket, renewed by the heartbeat thread alone.
+  kytestore_topology_ticket_t ticket_{};  // Private registration ticket, renewed by the heartbeat loop alone.
   std::atomic<uint64_t> expires_{0};      // Conservative lease cutoff in local monotonic milliseconds.
   std::mutex mutex_;                      // Protects route snapshot and shutdown notification.
   BlobCondition changed_;

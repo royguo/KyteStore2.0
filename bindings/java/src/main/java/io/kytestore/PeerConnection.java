@@ -28,6 +28,10 @@ public final class PeerConnection implements AutoCloseable {
     }
     public record Info(long sdkId, int shardId, int port, int pooledOutbound, long connectionsOpened) {}
 
+    /** One inbound exchange can handle several ready frames. Idle sockets count only as connections. */
+    public record Ingress(int connections, int limit, int active, int peak, int callbackThreads,
+                          long dispatched, long throttled, long rejected) {}
+
     /** Called concurrently on native workers. Throw BlobException to return an SDK error and its cause. */
     @FunctionalInterface public interface Handler {
         byte[] handle(long sourceSdkId, byte[] request);
@@ -89,6 +93,15 @@ public final class PeerConnection implements AutoCloseable {
         return use(p -> {
             Native.peerInfo(p, fields);
             return new Info(fields[0], (int)fields[1], (int)fields[2], (int)fields[3], fields[4]);
+        });
+    }
+    /** Read the local listener counters without polling the Coordinator or remote peers. */
+    public Ingress ingress() {
+        return use(p -> {
+            var fields = new long[8];
+            Native.peerIngress(p, fields);
+            return new Ingress((int)fields[0], (int)fields[1], (int)fields[2], (int)fields[3],
+                               (int)fields[4], fields[5], fields[6], fields[7]);
         });
     }
     public byte[] call(long destinationSdkId, byte[] request) {

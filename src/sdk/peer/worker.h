@@ -12,8 +12,7 @@ struct BlobRuntime;
 namespace peer {
 // A single-owner service loop. Start and Join are serialized by its owner.
 // Framework loops charge coroutine stacks to BlobRuntime independently of
-// user job admission. Native service threads
-// provide the fallback in builds without Photon.
+// user job admission. Builds without Photon use native service threads.
 class Worker {
  public:
   Status Start(BlobRuntime*, std::function<void()>);

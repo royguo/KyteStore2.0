@@ -5,7 +5,7 @@
 #include "topology.h"
 
 namespace kytestore::jni {
-// The listener owns ordinary native threads. Attach each worker once, then detach when that worker exits.
+// Blocking Java callbacks run on native threads. Attach each worker once, then detach when that worker exits.
 // Never detach a thread which the JVM already owns.
 class Worker {
  public:
@@ -167,6 +167,18 @@ JNIEXPORT void JNICALL Java_io_kytestore_Native_peerInfo(JNIEnv* env, jclass, jl
   const jlong fields[] = {static_cast<jlong>(info.sdk_id), info.shard_id, info.port, info.pooled_outbound,
                           static_cast<jlong>(info.connections_opened)};
   env->SetLongArrayRegion(output, 0, 5, fields);
+}
+JNIEXPORT void JNICALL Java_io_kytestore_Native_peerIngress(JNIEnv* env, jclass, jlong peer, jlongArray output) {
+  const auto s = kytestore_blob_peer_ingress(Connection(peer)->runtime);
+  const jlong fields[] = {s.connections,
+                          s.limit,
+                          s.active,
+                          s.peak,
+                          s.callback_threads,
+                          static_cast<jlong>(s.dispatched),
+                          static_cast<jlong>(s.throttled),
+                          static_cast<jlong>(s.rejected)};
+  env->SetLongArrayRegion(output, 0, 8, fields);
 }
 JNIEXPORT jbyteArray JNICALL Java_io_kytestore_Native_peerCall(JNIEnv* env, jclass, jlong peer, jlong destination,
                                                                jbyteArray request) {

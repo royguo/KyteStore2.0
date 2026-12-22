@@ -59,6 +59,7 @@ final class Native {
     static native long openPeer(long client, int ns, byte[] group, int shards, int[] options, char[] placement,
                                  int capabilities, boolean background, PeerConnection.Dispatcher dispatcher);
     static native void peerInfo(long peer, long[] info);
+    static native void peerIngress(long peer, long[] snapshot);
     static native void cachedWriters(long peer, int first, long[] ids);
     static native void cachedWriterMembers(long peer, int first, int count, PluginTopology.Members members);
     static native void cachedTopology(long peer, PluginTopology.Members members);

@@ -19,7 +19,7 @@ typedef struct {
   uint32_t max_outbound;       // Pooled sockets across all destinations. Default 32.
   uint32_t max_per_peer;       // Concurrent sockets to one SDK. Default two, bounded by max_outbound.
   uint32_t max_inbound;        // Admitted inbound sockets including idle connections. Default 64.
-  uint32_t workers;            // Concurrent inbound handlers. Default four, bounded by max_inbound.
+  uint32_t workers;            // Inbound limit. Zero selects four native handlers or a runtime-derived limit.
   uint32_t max_message_bytes;  // Maximum request or response size. Default 1 MiB, hard limit 16 MiB.
 } kytestore_peer_options_t;
 typedef struct {
@@ -37,7 +37,7 @@ typedef struct {
   uint32_t peak;              // Peak concurrent exchanges since Open.
   uint32_t callback_threads;  // Native isolation workers, zero for cooperative callbacks.
   uint64_t dispatched;        // One exchange may drain several ready frames.
-  uint64_t throttled;         // Times dispatch parked at the concurrency limit.
+  uint64_t throttled;         // Admission saturation events. A saturated exchange need not fail.
   uint64_t rejected;          // Connection or scheduling failures before dispatch.
 } kytestore_peer_ingress_t;
 typedef struct {
