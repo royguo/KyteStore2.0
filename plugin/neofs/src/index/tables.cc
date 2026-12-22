@@ -6,7 +6,7 @@ namespace neofs {
 // Pin no page across a visit. Copy each selected value once, including
 // repeated positions in overlapping reads. Missing sparse blocks are cached
 // only in this operation, never in the journal or a writable leaf.
-Status Tables::Prefetch(Inode table, std::span<const Position> keys, std::span<const PageKey> extra) {
+Status Tables::Prefetch(Inode table, std::span<const Position> keys, std::span<const RowKey> extra) {
   using Row = decltype(selected_)::iterator;
   std::vector<Row> pending;
   pending.reserve(keys.size() + extra.size());
@@ -24,7 +24,7 @@ Status Tables::Prefetch(Inode table, std::span<const Position> keys, std::span<c
   for (auto& key : keys) add(table, key);
   for (auto& [id, key] : extra) add(id, key);
   return ProbeRows(
-      journal_, pending.size(), [&](size_t i) -> const PageKey& { return pending[i]->first; },
+      journal_, pending.size(), [&](size_t i) -> const RowKey& { return pending[i]->first; },
       [&](size_t i, const RecordView* row) {
         if (row) pending[i]->second = Own(*row);
       });
@@ -37,7 +37,7 @@ Status Tables::Find(Inode table, const Position& key, Record& row) {
   return {};
 }
 Status Tables::Fetch(Inode table, const Position& key, const Record*& out) {
-  PageKey k{table, key};
+  RowKey k{table, key};
   auto local = edits_.find(k);
   if (local != edits_.end()) {
     out = local->second ? &*local->second : nullptr;
@@ -62,7 +62,7 @@ Status Tables::Get(Table table, uint64_t id, uint64_t offset, std::string& value
   if (auto s = Fetch(table, NumberKey(id, offset), row); !s.ok()) return s;
   if (!row) return Error(KYTESTORE_NOT_FOUND);
   if (!row->embedded || row->inode != table) return Corrupt();
-  value = std::get<std::string>(row->data);
+  value = row->data;
   return {};
 }
 Status Tables::Put(Table table, uint64_t id, uint64_t offset, std::string value) {
@@ -92,7 +92,7 @@ Status Tables::Set(Inode table, Position key, std::optional<Record> row) {
       directories_.insert({table, key});
     }
   }
-  edits_.insert_or_assign(PageKey{table, std::move(key)}, std::move(row));
+  edits_.insert_or_assign(RowKey{table, std::move(key)}, std::move(row));
   return {};
 }
 
@@ -127,11 +127,11 @@ Status Tables::Floor(Inode id, uint64_t block, uint64_t& start, std::string& val
   // Compare the committed predecessor with the closest private mutation.
   // A tombstone masks exactly one start, never the run before it.
   while (block) {
-    PageKey key{kExtents, NumberKey(id, block)};
+    RowKey key{kExtents, NumberKey(id, block)};
     auto it = edits_.upper_bound(key);
     while (it != edits_.begin()) {
       --it;
-      if (it->first.directory != kExtents || it->first.low.rank != id) {
+      if (it->first.directory != kExtents || it->first.position.rank != id) {
         it = edits_.end();
         break;
       }
@@ -142,23 +142,23 @@ Status Tables::Floor(Inode id, uint64_t block, uint64_t& start, std::string& val
       }
     }
     const auto candidate = it != edits_.end() && it->first <= key && it->first.directory == kExtents &&
-                                   it->first.low.rank == id && it->second
-                               ? NumberAt(it->first.low.name, 9)
+                                   it->first.position.rank == id && it->second
+                               ? NumberAt(it->first.position.name, 9)
                                : 0;
     if (candidate == block) {
       start = candidate;
-      value = std::get<std::string>(it->second->data);
+      value = it->second->data;
       return {};
     }
     auto found = floors_.find(key);
     if (found == floors_.end()) {
-      if (auto s = PrefetchFloors({&key.low, 1}); !s.ok()) return s;
+      if (auto s = PrefetchFloors({&key.position, 1}); !s.ok()) return s;
       found = floors_.find(key);
     }
     const auto& base = found->second;
     if (candidate && candidate >= base.start) {
       start = candidate;
-      value = std::get<std::string>(it->second->data);
+      value = it->second->data;
       return {};
     }
     if (!base.start) break;
@@ -193,12 +193,12 @@ Status Tables::Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pa
   if (auto s = journal_.Rows().Scan(table, first, count, rows, false, &last); !s.ok()) return s;
   for (auto it = begin; it != end; ++it) {
     if (it->second)
-      rows[it->first.low] = *it->second;
+      rows[it->first.position] = *it->second;
     else
-      rows.erase(it->first.low);
+      rows.erase(it->first.position);
   }
   for (auto& [key, row] : rows) {
-    out.emplace_back(NumberAt(key.name, 9), std::move(std::get<std::string>(row.data)));
+    out.emplace_back(NumberAt(key.name, 9), std::move(row.data));
     if (out.size() == limit) break;
   }
   return {};

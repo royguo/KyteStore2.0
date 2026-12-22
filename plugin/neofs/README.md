@@ -1153,7 +1153,7 @@ Run the [public SDK workload](bench/README.md#every-public-sdk-method) to measur
 
 The [filesystem tests](tests/filesystem.cc) cover sparse writes, truncate and re-extension, two inline thresholds, handle expiry, Blob checksum failures, relocation and an inconsistent catalog. The [IO model](tests/io_model.cc) verifies exact barrier counts with an in-memory backend. Run `plugin/neofs/build/neofs_io_model --full` for 4,096 files per configuration. The output measures owner CPU and local test backend work. It excludes transport, device and replication costs.
 
-For 4,096 independent 2 KiB files in a 128 MiB segment, one file per commit requires 4,096 Data Appends and 4,096 Meta Syncs. With groups of 128, both counts become 32. For 1 KiB files at the default inline threshold, grouping by 128 uses 32 Meta Syncs and zero Data Appends. The [raw index fixture](tests/raw_index.cc) exercises the lower-level journal with out-of-page values in test binaries only.
+For 4,096 independent 2 KiB files in a 128 MiB segment, one file per commit requires 4,096 Data Appends and 4,096 Meta Syncs. With groups of 128, both counts become 32. For 1 KiB files at the default inline threshold, grouping by 128 uses 32 Meta Syncs and zero Data Appends. The [randomized model](tests/model.cc) checks the NM against an independent namespace and content model through remounts and changing cache budgets. The [storage tests](tests/storage.cc) run the same KyteTree adapter as the server. They check page read failures, head validation and Data Blob retention after a failed checkpoint. See the [operator guide](../../docs/guides/plugin-neofs.md#check-metadata-commits-with-nm_bench) for a full mapping check.
 
 ### Plugin and cluster tests
 
@@ -1184,7 +1184,7 @@ The [layout tests](tests/layout.cc) run format validation, truncation, failed Sy
 plugin/neofs/build/neofs_layout_ut --scale
 ```
 
-The optional scale test checks the raw page index with page caching disabled. The [cluster probe](tests/integration/probe.cc) separately exercises real SDKs, three replicas, sparse IO, cross-shard directory moves and two clients reading a moved file. It validates a three-way directory on four shards before and after an unrelated owner goes offline, then after replay.
+The optional scale test moves a 320,000-entry directory through the NM with the page cache disabled. It repeats the move in both directions, reports WAL bytes and checkpoint traffic separately, reopens the shard and enumerates every child. The first move can trigger a checkpoint for the preceding creates. The [cluster probe](tests/integration/probe.cc) separately exercises real SDKs, three replicas, sparse IO, cross-shard directory moves and two clients reading a moved file. It validates a three-way directory on four shards before and after an unrelated owner goes offline, then after replay.
 
 ### Regression tests for observed failures
 
@@ -1228,10 +1228,11 @@ The [Blob contract tests](tests/blob_contract.cc) use link-time wrappers around 
 | A directory replacement loses a Prepare, Apply or Release reply | `InterruptedDirectoryReplace` | Check abort or replay on both owners, removal of the victim and preservation of descendants and cycle checks. |
 | A directory link has no local parent record | `RecoverParentLinks` | Reject an orphan on recovery while accepting a parent owned by a different shard. |
 | An open reader lost its source chunk during GC | `Relocation`, `FaultsAndValidation`, `neofs_token_cluster` | Drop all stale slices, refresh the mapping once, then read directly. Keep integrity failures visible. |
-| A checkpoint spans several relocation batches | `MultiBatchCheckpoint` | Reopen, validate parent links, check repeated probes and misses, then read every relocated payload. |
+| Checkpoints run under changing cache budgets | `TreeStorage`, `TreePageFailure` | Verify every file after remount and preserve the authoritative head on a page read failure. |
+| A replacement head fails to publish | `RestoreForeignData`, `ValidateHead` | Keep the previous head and referenced Data Blob usable. Reject damaged head records. |
 | A direct range timed out during concurrent unaligned reads | `TransientFailures`, `neofs_data_reader_ut` | Retry the same immutable location twice and never treat a checksum failure as relocation. |
 | A paused parent directory owner blocked all HDFS path probes | `test_paused_parent`, `pause` in the mixed workload | Keep checking healthy shards through the open directory while path lookups wait. |
-| Raw index moves 8,192 entries with page caching disabled | `LargeDirectoryRename` | Keep the child index and payloads in place. |
+| The NM moves a directory containing 8,192 files with page caching disabled | `LargeDirectoryRename` | Use one small WAL frame, avoid Data Blob writes and verify child identities after restart. |
 | An owner receives four consecutive renewal `BUSY` replies during ingest | `RenewalBackoff` | A fifth attempt can succeed before the original deadline. Reject late replies and changed fences. |
 | A replacement hits a serialization conflict | `SerializationRetry`, `LeaseAcquisition`, `RenewalBackoff` | Distinguish a backend abort from a held lease and keep the same owner identity. |
 | An exclusive writer races renewal, expiry, replacement or a lost recovery reply | `WriterRecovery`, `RecoveryBoundary`, `UncertainRecovery`, `RecoveryRace`, `ConcurrentRecoveries` | Preserve committed bytes and readers, retry against the original grant and reject a successor. |

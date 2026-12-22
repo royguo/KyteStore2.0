@@ -1057,7 +1057,7 @@ static void AuditBeforeSweep(bool overlap) {
   auto id = SegmentId{1, disk.next + 1};
   RequestFile(fs, {Op::Create, kRoot, "data", 0, std::string(2048, 'x')});
   // A syntactically valid usage record can still be wrong.
-  // Inject that state through the raw journal and forbid a new publication.
+  // Inject the inconsistent catalog row through Tables and forbid a new publication.
   {
     Journal journal(c, disk);
     Parents parents(0);

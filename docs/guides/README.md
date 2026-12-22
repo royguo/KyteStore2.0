@@ -10,6 +10,6 @@
 | [Run the cluster console](cluster-admin.md) | Inspect nodes and processes, compare disk usage and failures in embedded Grafana, and inspect a process log, KiteCache SDK or [NeoFS filesystem](cluster-admin.md#monitor-neofs). |
 | [Open a server dashboard](process-dashboard.md) | Connect to one ChunkServer, MetaServer or Coordinator and inspect its queues, capacity, settings, metrics and recent logs. |
 | [Use the Java Blob SDK](java-sdk.md) | Build the Java 17 binding and use Blob I/O, cache settings, leases, topology and Peer connections. |
-| [Use the NeoFS plugin](plugin-neofs.md) | Format a namespace, set a soft capacity, start shard owners, [inspect space reports](plugin-neofs.md#check-filesystem-space), read training data and recover a writer. |
+| [Use the NeoFS plugin](plugin-neofs.md) | Format a namespace, set a soft capacity, start shard owners, [inspect space reports](plugin-neofs.md#check-filesystem-space), read training data, recover a writer and [check KyteTree commits](plugin-neofs.md#check-metadata-commits-with-nm_bench). |
 | [Use the KiteCache Plugin](plugin-kitecache.md) | Choose writer and follower shards, trace a forwarded key, configure TTL and LRU, recover a damaged bucket and [restart a stopped writer](plugin-kitecache.md#restart-a-stopped-writer). |
 | [Use the RocksDB plugin](plugin-rocksdb.md) | Write a key with a Primary, read it from a Secondary and inspect a live database with the packaged RocksDB tools. [Explore a 2,048-shard service](plugin-rocksdb.md#example-deployment-with-2048-shards) |

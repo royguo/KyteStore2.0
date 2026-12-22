@@ -9,7 +9,7 @@
 
 namespace neofs {
 inline Status Corrupt() { return {KYTESTORE_CORRUPTION, kytestore_status_label(KYTESTORE_CORRUPTION)}; }
-inline constexpr size_t kStripeBytes = 1u << 20;  // Upper bound on one metadata append.
+inline constexpr size_t kSegmentIoBytes = 1u << 20;  // Bound one metadata transfer or group of Data Blob ranges.
 
 inline constexpr uint32_t kMaxSegments = 64;
 inline constexpr uint32_t kMaxInlinedFileSize = 1024;                    // On-disk inode format limit in bytes.
@@ -20,7 +20,7 @@ inline constexpr uint32_t kMaxReadGroupItems = 2 * kMaxReadRpcItems;     // Two 
 struct Config {
   Options options{.coordinator_endpoints = {}, .shard_count = 1};  // Filesystem identity and membership scope.
   uint16_t shard = 0;                                              // Logical partition of this service instance.
-  uint64_t capacity = uint64_t{4} << 30;                           // Segment byte limit, including stripe frames.
+  uint64_t capacity = uint64_t{4} << 30;  // Limit in bytes per Meta or Data Blob, including record headers.
   uint32_t rpc_merge_filesize_upper_limit =
       kDefaultRpcMergeFileSizeUpperLimit;       // Per-file RPC merge limit in bytes, persisted at mkfs.
   uint32_t cache_pages = 1024;                  // Cache budget in 8 KiB page units. Zero disables all read caching.

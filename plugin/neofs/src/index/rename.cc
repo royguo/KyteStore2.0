@@ -65,7 +65,7 @@ Status FileSystem::Rename(const Request& r, Reply& out) {
       parents_.Contains(r.destination)) {
     Tables t(journal_, Tables::Access::Edit, Now());
     std::vector<Position> keys;
-    std::vector<PageKey> targets;
+    std::vector<RowKey> targets;
     keys.reserve(r.batch.size());
     targets.reserve(r.batch.size());
     for (const auto& item : r.batch) {

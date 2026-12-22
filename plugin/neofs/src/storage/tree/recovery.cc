@@ -15,7 +15,7 @@ Status Index::Rebuild(Parents& parents, uint64_t next) {
   std::string begin(1, kEdge);
   for (;;) {
     std::vector<kytestore::tree::Record> rows;
-    if (auto s = view.Scan(begin, std::string(1, kEdge + 1), kMaxPageEntries, rows, true); !s.ok()) return s;
+    if (auto s = view.Scan(begin, std::string(1, kEdge + 1), kScanRows, rows, true); !s.ok()) return s;
     for (const auto& item : rows) {
       if (item.key.size() <= 17) return Bad();
       auto parent = NumberAt(item.key, 1);
@@ -28,13 +28,13 @@ Status Index::Rebuild(Parents& parents, uint64_t next) {
         return Bad();
       if (!parents.Remote(id) && !edge(id, parent)) return Bad();
     }
-    if (rows.size() < kMaxPageEntries) break;
+    if (rows.size() < kScanRows) break;
     begin = std::move(rows.back().key);
   }
   begin.assign(1, kRemote);
   for (;;) {
     std::vector<kytestore::tree::Record> rows;
-    if (auto s = view.Scan(begin, std::string(1, kRemote + 1), kMaxPageEntries, rows, true); !s.ok()) return s;
+    if (auto s = view.Scan(begin, std::string(1, kRemote + 1), kScanRows, rows, true); !s.ok()) return s;
     for (const auto& item : rows) {
       if (item.key.size() != 9) return Bad();
       auto parent = NumberAt(item.key, 1);
@@ -45,7 +45,7 @@ Status Index::Rebuild(Parents& parents, uint64_t next) {
         return Bad();
       parents.Remember(parent);
     }
-    if (rows.size() < kMaxPageEntries) break;
+    if (rows.size() < kScanRows) break;
     begin = std::move(rows.back().key);
   }
   CatalogDelta usage;
@@ -53,10 +53,10 @@ Status Index::Rebuild(Parents& parents, uint64_t next) {
     Position after;
     for (;;) {
       ScanRows rows;
-      if (auto s = Scan(table, after, kMaxPageEntries, rows, true); !s.ok()) return s;
+      if (auto s = Scan(table, after, kScanRows, rows, true); !s.ok()) return s;
       for (auto& [key, row] : rows) {
         auto sub = NumberAt(key.name, 9);
-        auto& bytes = std::get<std::string>(row.data);
+        auto& bytes = row.data;
         if (table == kRetiredFiles) {
           ++usage.retired;
         } else if (table == kParentLinks) {
@@ -85,7 +85,7 @@ Status Index::Rebuild(Parents& parents, uint64_t next) {
           }
         }
       }
-      if (rows.size() < kMaxPageEntries) break;
+      if (rows.size() < kScanRows) break;
       after = rows.rbegin()->first;
     }
   }

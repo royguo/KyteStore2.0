@@ -16,7 +16,7 @@ namespace neofs::metadata {
 inline uint64_t ContentBudget(const Config& config) {
   return config.cache_pages ? std::max<uint64_t>(kPageBytes, uint64_t(config.cache_pages) * kPageBytes / 8) : 0;
 }
-using Edits = std::map<PageKey, std::optional<Record>>;
+using Edits = std::map<RowKey, std::optional<Record>>;
 using Results = kytestore::tree::ReadView::Results;
 class Index {
  public:
@@ -25,11 +25,11 @@ class Index {
   Status Open(Parents& parents, uint64_t& next, InodeUsage& usage, uint64_t confirmed);
   Status Activate();
   Status Lookup(Inode table, const Position& pos, Record& out);
-  Status Probe(std::span<const PageKey> keys, std::vector<std::optional<Record>>& out);
+  Status Probe(std::span<const RowKey> keys, std::vector<std::optional<Record>>& out);
   Status Floors(std::span<const Position> keys, Results& out);
   Status Scan(Inode table, const Position& begin, size_t limit, ScanRows& rows, bool exclusive = false,
               const Position* through = nullptr);
-  Status Stage(const Edits& edits, const std::set<PageKey>& directories, const std::map<Inode, int64_t>& names,
+  Status Stage(const Edits& edits, const std::set<RowKey>& directories, const std::map<Inode, int64_t>& names,
                bool preview);
   Status Commit(uint64_t next, InodeUsage usage, uint32_t mutations);
   Status Checkpoint();

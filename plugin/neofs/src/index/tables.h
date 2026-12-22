@@ -30,7 +30,7 @@ class Tables {
   Status Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pair<uint64_t, std::string>>& rows,
               size_t limit = SIZE_MAX, uint64_t through = UINT64_MAX);
   // Gather all keys together, including local parent timestamps for edits.
-  Status Prefetch(Inode table, std::span<const Position> keys, std::span<const PageKey> extra = {});
+  Status Prefetch(Inode table, std::span<const Position> keys, std::span<const RowKey> extra = {});
   Status Stage(uint64_t capacity, bool preview = false);
   void RevokeOnStage(folly::F14ValueSet<Inode>& writers, Inode id) {
     writers_ = &writers;
@@ -40,7 +40,7 @@ class Tables {
  private:
   metadata::Edits edits_;                         // Private writes and tombstones, ordered within this operation.
   std::map<Inode, int64_t> names_;                // Net occupancy changes of striped parents in this atomic edit.
-  std::set<PageKey> directories_;                 // Name bindings whose directory-only index must change.
+  std::set<RowKey> directories_;                  // Name bindings whose directory-only index must change.
   folly::F14ValueSet<Inode>* writers_ = nullptr;  // Borrowed exclusive membership hint for the current edit.
   std::vector<Inode> revoked_;                    // Erased only after durable-row changes pass admission.
   InodeUsage inodes_;                             // Previous and new sizes of edited inodes, published on admission.
@@ -48,11 +48,11 @@ class Tables {
   Journal& journal_;                              // Borrowed for the duration of a sequential operation.
   Access access_;                                 // Stable throughout the owner's read or edit.
   uint64_t now_;  // One Unix millisecond sample per foreground edit, never taken during replay.
-  std::map<PageKey, std::optional<Record>> selected_;  // Exact point results, including holes.
+  std::map<RowKey, std::optional<Record>> selected_;  // Exact point results, including holes.
   struct FloorRow {
     uint64_t start = 0;  // Matched block number. Zero denotes a miss, as block zero lives in the inode.
     std::string value;   // Encoded extent owned until the read finishes.
   };
-  std::map<PageKey, FloorRow> floors_;  // Requested positions, scoped to a single point-read batch.
+  std::map<RowKey, FloorRow> floors_;  // Requested positions, scoped to a single point-read batch.
 };
 }  // namespace neofs

@@ -64,7 +64,7 @@ Status FileSystem::ReapFile(bool& changed) {
     id = key.rank;
     if (!NumericKey(key.name) || NumberAt(key.name, 9) || !Local(id) || !Sequence(id) || IsStriped(id) || !row.embedded)
       return InvalidRetirement();
-    Decoder d(std::get<std::string>(row.data));
+    Decoder d(row.data);
     size = d.U64();
     if (!d.Done()) return InvalidRetirement();
   }

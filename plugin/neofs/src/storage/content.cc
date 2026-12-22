@@ -65,16 +65,15 @@ std::span<ContentRead> Journal::CacheMisses(std::span<ContentRead> requests) {
   }
   return requests.first(misses);
 }
-Status Journal::ReadRecords(std::span<ContentRead> requests, bool demand, const std::map<SegmentId, Segment*>& data,
-                            size_t header, uint64_t budget) {
+Status Journal::ReadContents(std::span<ContentRead> requests, const std::map<SegmentId, Segment*>& data) {
   if (requests.empty()) return {};
-  auto start = demand ? Micros() : 0;
+  const auto start = Micros();
+  const auto budget = metadata::ContentBudget(config_);
   std::sort(requests.begin(), requests.end(), [](const ContentRead& a, const ContentRead& b) {
     return std::tie(a.ref.segment, a.ref.offset) < std::tie(b.ref.segment, b.ref.offset);
   });
-  // Bound scratch by one caller group. Keep relocation single-stream and reuse
-  // the same path without cache admission or extra buffers during rotation.
-  const size_t parallelism = demand ? std::max(1u, config_.read_parallelism) : 1;
+  // Bound scratch by one group and the number of independent Data Blobs.
+  const size_t parallelism = std::max(1u, config_.read_parallelism);
   std::vector<SegmentRead> wave;
   wave.reserve(std::min(parallelism, requests.size()));
   while (!requests.empty()) {
@@ -83,8 +82,7 @@ Status Journal::ReadRecords(std::span<ContentRead> requests, bool demand, const 
     while (!pending.empty() && wave.size() < parallelism) {
       const auto id = pending.front().ref.segment;
       auto& read = wave.emplace_back(*data.at(id));
-      // Apply the window to physical ranges, not names. One contiguous run can span an entire
-      // SDK batch. Bound cleaner scratch even when a checkpoint gathers across many leaves.
+      // Duplicate names and adjacent payloads can share one physical range.
       auto& ranges = read.ranges;
       const size_t max_ranges = std::min<size_t>(config_.read_window, pending.size());
       ranges.reserve(max_ranges);
@@ -100,26 +98,24 @@ Status Journal::ReadRecords(std::span<ContentRead> requests, bool demand, const 
           auto& last = ranges.back();
           const auto end = last.offset + last.length;
           if (ref.offset < end) return Corrupt();
-          if (ref.offset - end == header) {
-            if (bytes + header + ref.length > kStripeBytes) break;
-            if (demand) stats_.gap_bytes += header;
-            last.length += header + ref.length;
-            bytes += header + ref.length;
+          if (ref.offset - end == kDataHeader) {
+            if (bytes + kDataHeader + ref.length > kSegmentIoBytes) break;
+            stats_.gap_bytes += kDataHeader;
+            last.length += kDataHeader + ref.length;
+            bytes += kDataHeader + ref.length;
             continue;
           }
         }
-        if (ranges.size() == max_ranges || bytes + ref.length > kStripeBytes) break;
+        if (ranges.size() == max_ranges || bytes + ref.length > kSegmentIoBytes) break;
         bytes += ref.length;
         ranges.push_back({ref.offset, ref.length, nullptr});
       }
       if (!count) return Corrupt();
       read.items = count;
       pending = pending.subspan(count);
-      if (demand) {
-        ++stats_.read_calls;
-        stats_.read_ranges += ranges.size();
-        stats_.content_ranges += ranges.size();
-      }
+      ++stats_.read_calls;
+      stats_.read_ranges += ranges.size();
+      stats_.content_ranges += ranges.size();
       if (!pending.empty() && pending.front().ref.segment == id) break;
     }
     auto s = ReadSegments(helpers_, parallelism, wave);
@@ -129,8 +125,6 @@ Status Journal::ReadRecords(std::span<ContentRead> requests, bool demand, const 
       auto window = requests.first(count);
       requests = requests.subspan(count);
       auto& ranges = read.ranges;
-      if (!demand)
-        for (const auto& extent : ranges) stats_.relocation_read_bytes += extent.length;
       auto range = ranges.begin();
       for (size_t i = 0; i < count;) {
         const auto& ref = window[i].ref;
@@ -142,7 +136,7 @@ Status Journal::ReadRecords(std::span<ContentRead> requests, bool demand, const 
         size_t end = i + 1;
         bool admit = window[i].admit;
         while (end < count && ref == window[end].ref) admit |= window[end++].admit;
-        if (demand && admit) contents_.Put(ref, bytes, budget);
+        if (admit) contents_.Put(ref, bytes, budget);
         if (ref.length == range->length && end == i + 1 && !window[i].count) {
           *window[i].out = std::move(*range->out);
           ++i;
@@ -152,7 +146,7 @@ Status Journal::ReadRecords(std::span<ContentRead> requests, bool demand, const 
       }
     }
   }
-  if (demand) stats_.read_us += Micros() - start;
+  stats_.read_us += Micros() - start;
   return {};
 }
 }  // namespace neofs

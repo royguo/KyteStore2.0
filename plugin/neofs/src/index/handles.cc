@@ -40,14 +40,14 @@ Status FileSystem::RecoverWriters() {
   Position cursor;
   for (;;) {
     ScanRows rows;
-    auto s = journal_.Rows().Scan(kOpenFiles, cursor, kMaxPageEntries, rows, true);
+    auto s = journal_.Rows().Scan(kOpenFiles, cursor, kScanRows, rows, true);
     if (!s.ok()) return s;
     for (auto& [key, row] : rows) {
       const auto token = NumberAt(key.name, 9);
       if (!(token & kSingleWriterToken)) continue;
       if ((token & kReadOnlyPin) || !single_writers_.insert(key.rank).second) return Corrupt();
     }
-    if (rows.size() < kMaxPageEntries) break;
+    if (rows.size() < kScanRows) break;
     cursor = rows.rbegin()->first;
   }
   return {};
@@ -149,9 +149,8 @@ Status FileSystem::RenewBatch(const Request& request, Reply& reply) {
     if (!s.ok()) return s;
     uint64_t until = 0, peer = 0;
     if (row) {
-      auto value = std::get_if<std::string>(&row->data);
-      if (!row->embedded || row->inode != kOpenFiles || !value) return Error(KYTESTORE_CORRUPTION);
-      s = Expiration(*value, until, false, &peer);
+      if (!row->embedded || row->inode != kOpenFiles) return Error(KYTESTORE_CORRUPTION);
+      s = Expiration(row->data, until, false, &peer);
       if (!s.ok()) return s;
     }
     if (now >= until || (peer && peer != request.sender))
@@ -228,7 +227,7 @@ Status FileSystem::CreateAndOpen(Tables& t, const Request& r, Reply& out) {
 
 Status FileSystem::Expire(bool& changed) {
   ScanRows rows;
-  auto s = journal_.Rows().Scan(kOpenFiles, expiration_cursor_, kMaxPageEntries, rows, true);
+  auto s = journal_.Rows().Scan(kOpenFiles, expiration_cursor_, kScanRows, rows, true);
   if (!s.ok()) return s;
   Position next;
   const auto now = Now();
@@ -237,12 +236,12 @@ Status FileSystem::Expire(bool& changed) {
   for (auto& [key, r] : rows) {
     next = key;
     uint64_t deadline, peer = 0;
-    s = Expiration(std::get<std::string>(r.data), deadline, NumberAt(key.name, 9) == 0, &peer);
+    s = Expiration(r.data, deadline, NumberAt(key.name, 9) == 0, &peer);
     if (!s.ok()) return s;
     if (deadline <= now && !DrainWriter(peer)) expired.emplace_back(key.rank, NumberAt(key.name, 9));
     if (expired.size() == 16) break;
   }
-  if (rows.size() < kMaxPageEntries && expired.size() < 16) next = {};
+  if (rows.size() < kScanRows && expired.size() < 16) next = {};
   if (!expired.empty()) {
     Tables t(journal_);
     for (auto [id, token] : expired) {

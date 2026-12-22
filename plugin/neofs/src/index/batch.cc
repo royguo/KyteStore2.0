@@ -3,7 +3,7 @@
 
 namespace neofs {
 Status Directory::GatherNames(const Config& config, const Parents& parents, std::span<const Request* const> requests,
-                              std::vector<PageKey>& keys) {
+                              std::vector<RowKey>& keys) {
   if (requests.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
   const auto& first = *requests.front();
   if (first.op != Op::Read && first.op != Op::Lookup && first.op != Op::PRead) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -29,12 +29,12 @@ Status Directory::GatherNames(const Config& config, const Parents& parents, std:
   return {};
 }
 Status Directory::ReadGroup(std::span<const Request* const> requests, Reply& reply) {
-  std::vector<PageKey> keys;
+  std::vector<RowKey> keys;
   if (auto s = Directory::GatherNames(config_, parents_, requests, keys); !s.ok()) return s;
   reply.results.resize(keys.size());
   const auto& first = *requests.front();
   return ProbeRows(
-      journal_, keys.size(), [&](size_t i) -> const PageKey& { return keys[i]; },
+      journal_, keys.size(), [&](size_t i) -> const RowKey& { return keys[i]; },
       [&](size_t i, const RecordView* row) {
         auto& item = reply.results[i];
         if (!row)
@@ -42,7 +42,7 @@ Status Directory::ReadGroup(std::span<const Request* const> requests, Reply& rep
         else if (first.op == Op::Read && row->directory)
           item.status = Error(KYTESTORE_INVALID_ARGUMENT);
         else {
-          item.entry = row->Describe(keys[i].low.name);
+          item.entry = row->Describe(keys[i].position.name);
         }
       });
 }

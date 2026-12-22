@@ -119,7 +119,7 @@ static void NestedPlacement() {
   Config c;
   c.options.shard_count = 4;
   Memory disk;
-  RawIndex db(c, disk);
+  FileSystem db(c, disk);
   OK(db.Open());
   const auto name = OnShard(kRoot, "parent", 0, 4);
   const auto ancestor = Run(db, {Op::Mkdir, kRoot, name}).entries[0].inode;
@@ -132,8 +132,11 @@ static void NestedPlacement() {
   mkdir.stripe_count = 2;
   Run(db, mkdir, KYTESTORE_ALREADY_EXISTS);
   Run(db, {Op::Rmdir, child, "nested"}, KYTESTORE_UNSUPPORTED);
-  Run(db, {Op::Rename, child, "nested", child, "new"}, KYTESTORE_UNSUPPORTED);
   CHECK(db.Counters().appends == before);
+  // A same-parent rename does not change the placement of the directory.
+  Run(db, {Op::Rename, child, "nested", child, "new"});
+  CHECK(Run(db, {Op::Lookup, child, "new"}).entries[0].inode == striped);
+  Run(db, {Op::Rename, child, "new", child, "nested"});
 
   // A remote anchor can be below our subtree on another shard. Losing its
   // ancestry on replay must not turn a potential cycle into a successful move.
@@ -143,26 +146,24 @@ static void NestedPlacement() {
   db.Attach(hazard);
   Run(db, hazard, KYTESTORE_UNSUPPORTED);
   db.Attach({Op::Lookup});
-  RawIndex recovered(c, disk);
+  FileSystem recovered(c, disk);
   OK(recovered.Open());
   CHECK(Run(recovered, {Op::Lookup, child, "nested"}).entries[0].inode == striped);
   recovered.Attach(hazard);
   Run(recovered, hazard, KYTESTORE_UNSUPPORTED);
   auto dest_name = OnShard(kRoot, "dest", 0, 4);
   auto dest = Run(recovered, {Op::Mkdir, kRoot, dest_name}).entries[0].inode;
-  Run(recovered, {Op::Rename, ancestor, "child", dest, "moved"});
-  Run(recovered, {Op::Rename, kRoot, dest_name, remote, target}, KYTESTORE_UNSUPPORTED);
-  // Only the moved branch needs protection. Its former parent is now empty.
-  Run(recovered, hazard);
-  CHECK(Run(recovered, {Op::Lookup, remote, target}).entries[0].inode == ancestor);
-  CHECK(Run(recovered, {Op::Lookup, dest, "moved"}).entries[0].inode == child);
-  Run(recovered, {Op::Rename, kRoot, dest_name, child, "cycle"}, KYTESTORE_INVALID_ARGUMENT);
-  RawIndex again(c, disk);
+  // A parent change on a multi-shard filesystem requires the distributed
+  // transaction coordinator, even for two names local to this owner.
+  Run(recovered, {Op::Rename, ancestor, "child", dest, "moved"}, KYTESTORE_UNSUPPORTED);
+  CHECK(Run(recovered, {Op::Lookup, ancestor, "child"}).entries[0].inode == child);
+  Run(recovered, {Op::Lookup, dest, "moved"}, KYTESTORE_NOT_FOUND);
+  FileSystem again(c, disk);
   OK(again.Open());
-  CHECK(again.Confirmed(remote));
+  CHECK(!again.Confirmed(remote));
   CHECK(Run(again, {Op::Lookup, child, "nested"}).entries[0].inode == striped);
   again.Attach(hazard);
-  Run(again, {Op::Rename, kRoot, dest_name, remote, target}, KYTESTORE_UNSUPPORTED);
+  Run(again, hazard, KYTESTORE_UNSUPPORTED);
 }
 
 static void Spread() {
@@ -170,7 +171,7 @@ static void Spread() {
   Config c;
   c.options.shard_count = 7;
   Memory disk;
-  RawIndex db(c, disk);
+  FileSystem db(c, disk);
   OK(db.Open());
   const auto parent = Run(db, {Op::Mkdir, kRoot, OnShard(kRoot, "sibling", 0, 7)}).entries[0].inode;
   std::array<unsigned, 7> usage{};
@@ -267,7 +268,7 @@ static void LocalMoves(bool cached) {
   Config c;
   c.cache_pages = cached ? 32 : 0;
   Memory disk;
-  RawIndex db(c, disk);
+  FileSystem db(c, disk);
   OK(db.Open());
   auto dir = Run(db, {Op::Mkdir, kRoot, "d"}).entries.front().inode;
   auto other = Run(db, {Op::Mkdir, kRoot, "other"}).entries.front().inode;
@@ -288,8 +289,7 @@ static void LocalMoves(bool cached) {
   auto before = db.Counters();
   Run(db, {Op::Create, dir, last, 0, "e"});
   CHECK(db.Counters().appends == before.appends + 1 && db.Counters().syncs == before.syncs + 1);
-  CHECK(db.Counters().content_ranges == before.content_ranges &&
-        db.Counters().relocated_bytes == before.relocated_bytes);
+  CHECK(db.Counters().content_ranges == before.content_ranges && db.Counters().data_appends == before.data_appends);
   CHECK(Run(db, {Op::List, other, "", 0, "", 10}).entries.empty());
   auto resumed = Run(db, {Op::List, dir, cursor, 0, "", 10});
   for (const auto& row : resumed.entries) CHECK(Key(row.name) > Key(cursor));
@@ -301,7 +301,7 @@ static void LocalMoves(bool cached) {
   Run(db, {Op::Lookup, dir, last}, KYTESTORE_NOT_FOUND);
   CHECK(Run(db, {Op::Read, dir, high}).data == "e");
   Run(db, {Op::Rename, kRoot, "d", other, "moved"});
-  RawIndex reopened(c, disk);
+  FileSystem reopened(c, disk);
   OK(reopened.Open());
   for (auto id : {dir, other}) CHECK(Run(reopened, {Op::List, id, "", 0, "", 10}).entries.size() == 2);
   Run(reopened, {Op::Lookup, kRoot, "d"}, KYTESTORE_NOT_FOUND);
@@ -313,7 +313,7 @@ static void LocalMoves(bool cached) {
   Run(reopened, {Op::Unlink, dir, high});
   CHECK(Run(reopened, {Op::List, dir, "", 0, "", 10}).entries.empty());
   c.pack_on_open = true;
-  RawIndex packed(c, disk);
+  FileSystem packed(c, disk);
   OK(packed.Open());
   CHECK(Run(packed, {Op::List, dir, "", 0, "", 10}).entries.empty());
   Run(packed, {Op::Create, dir, high, 0, "x"});
@@ -322,7 +322,7 @@ static void LocalMoves(bool cached) {
   Run(packed, {Op::Unlink, dir, high});
   Run(packed, {Op::Unlink, dir, last});
   Run(packed, {Op::Rmdir, other, "moved"});
-  RawIndex cleared(c, disk);
+  FileSystem cleared(c, disk);
   OK(cleared.Open());
   Run(cleared, {Op::List, dir, "", 0, "", 1}, KYTESTORE_NOT_FOUND);
 }
@@ -332,7 +332,7 @@ static void LocalMoves(bool cached) {
 static void FailedMove(bool uncertain) {
   Config c;
   Memory disk;
-  RawIndex db(c, disk);
+  FileSystem db(c, disk);
   OK(db.Open());
   const auto a = Run(db, {Op::Mkdir, kRoot, "a"}).entries[0].inode;
   const auto b = Run(db, {Op::Mkdir, kRoot, "b"}).entries[0].inode;
@@ -343,13 +343,15 @@ static void FailedMove(bool uncertain) {
   OK(db.Apply({Op::Replace, a, "src", b, "dst"}, r));
   disk.faults.fail_sync = !uncertain;
   disk.faults.lose_sync = uncertain;
-  CHECK(db.Commit(1).code == (uncertain ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_IO_ERROR));
+  auto status = db.Commit(1);
+  CHECK(status.code == KYTESTORE_OUTCOME_UNKNOWN);
+  CHECK(status.cause_code == (uncertain ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_IO_ERROR));
   disk.faults = {};
   CHECK((disk.head->size() > begin) == uncertain);
   for (size_t end = begin; end <= disk.head->size(); ++end) {
     Memory torn = disk;
     torn.objects[torn.active] = torn.head = std::make_shared<std::string>(disk.head->substr(0, end));
-    RawIndex recovered(c, torn);
+    FileSystem recovered(c, torn);
     OK(recovered.Open());
     const bool committed = uncertain && end == disk.head->size();
     if (committed) {
@@ -368,7 +370,7 @@ static void CrossShardMoves() {
   Config c;
   c.options.shard_count = 4;
   Memory disk;
-  RawIndex db(c, disk);
+  FileSystem db(c, disk);
   OK(db.Open());
   const auto src = OnShard(kRoot, "before", 0, 4);
   const auto local = OnShard(kRoot, "after", 0, 4);
@@ -390,35 +392,20 @@ static void CrossShardMoves() {
   CHECK(Run(db, {Op::Lookup, kRoot, src}).entries[0].inode == id);
   // A striped parent and a local parent can share an owner for this name.
   Run(db, {Op::Rename, kRoot, src, dir, remote});
-  RawIndex reopened(c, disk);
+  FileSystem reopened(c, disk);
   OK(reopened.Open());
   Run(reopened, {Op::Lookup, kRoot, src}, KYTESTORE_NOT_FOUND);
   CHECK(Run(reopened, {Op::Lookup, dir, remote}).entries[0].inode == id);
   CHECK(Run(reopened, {Op::Read, dir, remote}).data == "value");
 }
-// Decode the exact stripe appended by a successful namespace operation. Even a
-// single-byte file must retain its original address through a batch move.
-static void MetadataOnly(std::string_view stripe) {
-  CHECK(stripe.size() >= kFixed);
-  Decoder d(stripe.substr(kFixed));
-  while (d.Left()) {
-    auto item = static_cast<Item>(d.U8());
-    if (item == Item::Reference) {
-      PageKey key;
-      Location ref;
-      CHECK(DecodeReference(d, key, ref));
-    } else {
-      CHECK(item == Item::Page || item == Item::Delta);
-      d.String(kPageBytes);
-    }
-  }
-  CHECK(d.Done());
-}
+
+// A batch move changes the bindings only. Verify inode identity and content
+// after a cold remount, with both inline and external file data.
 static void NoCopy() {
   Config c;
   c.cache_pages = 0;
   Memory disk;
-  RawIndex db(c, disk);
+  FileSystem db(c, disk);
   OK(db.Open());
   auto from = Run(db, {Op::Mkdir, kRoot, "a"}).entries.front().inode;
   auto to = Run(db, {Op::Mkdir, kRoot, "b"}).entries.front().inode;
@@ -431,15 +418,15 @@ static void NoCopy() {
   }
   auto rows = Run(db, create);
   auto prior = db.Counters();
-  auto start = disk.head->size();
   auto moved = Run(db, move);
   CHECK(Run(db, {Op::List, from, "", 0, "", kMaxList}).entries.empty());
   CHECK(Run(db, {Op::List, to, "", 0, "", kMaxList}).entries.size() == create.batch.size());
   for (const auto& result : moved.results) OK(result.status);
   CHECK(db.Counters().content_ranges == prior.content_ranges &&
-        db.Counters().relocation_read_bytes == prior.relocation_read_bytes);
-  MetadataOnly(std::string_view(*disk.head).substr(start));
-  RawIndex recovered(c, disk);
+        db.Counters().data_gc_read_bytes == prior.data_gc_read_bytes);
+  CHECK(db.Counters().data_appends == prior.data_appends);
+  CHECK(db.Counters().data_syncs == prior.data_syncs);
+  FileSystem recovered(c, disk);
   OK(recovered.Open());
   for (unsigned i = 0; i < move.batch.size(); ++i) {
     Run(recovered, {Op::Read, from, move.batch[i].name}, KYTESTORE_NOT_FOUND);
@@ -454,33 +441,22 @@ static void FullHead(uint32_t segments) {
   c.cache_pages = 0;
   c.segments = segments;
   Memory disk;
-  RawIndex db(c, disk);
+  FileSystem db(c, disk);
   OK(db.Open());
   const std::string bytes(4096, 'z');
   std::string a = "a", b = "b";
   auto inode = Run(db, {Op::Create, kRoot, a, 0, bytes}).entries[0].inode;
   auto old = disk.active;
+  const auto data = db.Counters().data_appends;
   for (size_t i = 0; i < 1024 && old == disk.active; ++i) {
-    Reply r;
-    auto s = db.Apply({Op::Rename, kRoot, a, kRoot, b}, r);
-    if (s.code == KYTESTORE_NO_SPACE) {
-      CHECK(segments == 1 && db.Counters().tail_bytes > 32000);
-      break;
-    }
-    OK(s);
-    OK(db.Commit(1));
-    a.swap(b);
+    Run(db, {Op::Rename, kRoot, a, kRoot, b});
+    std::swap(a, b);
   }
-  CHECK(db.Counters().content_ranges == 0 && db.Counters().relocation_read_bytes == 0);
-  if (segments == 2) {
-    CHECK(old != disk.active && disk.objects.contains(old));
-    MetadataOnly(*disk.head);
-  } else {
-    CHECK(old == disk.active && db.Counters().tail_bytes > 32000);
-  }
+  CHECK(old != disk.active && db.Counters().collections > 0);
+  CHECK(db.Counters().data_appends == data && db.Counters().content_ranges == 0);
   CHECK(Run(db, {Op::Read, kRoot, a}).data == bytes);
   Run(db, {Op::Lookup, kRoot, b}, KYTESTORE_NOT_FOUND);
-  RawIndex reopened(c, disk);
+  FileSystem reopened(c, disk);
   OK(reopened.Open());
   CHECK(Run(reopened, {Op::Lookup, kRoot, a}).entries[0].inode == inode);
   CHECK(Run(reopened, {Op::Read, kRoot, a}).data == bytes);
@@ -490,7 +466,7 @@ static void LargeDirectory() {
   Config c;
   c.cache_pages = 0;
   Memory disk;
-  RawIndex db(c, disk);
+  FileSystem db(c, disk);
   OK(db.Open());
   auto dir = Run(db, {Op::Mkdir, kRoot, "large"}).entries[0].inode;
   auto dest = Run(db, {Op::Mkdir, kRoot, "dest"}).entries[0].inode;
@@ -505,19 +481,28 @@ static void LargeDirectory() {
     auto created = Run(db, batch);
     for (const auto& r : created.results) OK(r.status);
   }
-  const auto before = db.Counters();
-  const auto offset = disk.head->size();
-  Run(db, {Op::Rename, kRoot, "large", dest, "published"});
-  const auto after = db.Counters();
-  CHECK(after.page_reads - before.page_reads == 2 && after.content_ranges == before.content_ranges);
-  CHECK(after.relocated_bytes == before.relocated_bytes);
-  CHECK(after.appends == before.appends + 1 && after.syncs == before.syncs + 1);
-  MetadataOnly(std::string_view(*disk.head).substr(offset));
-  std::printf("move files=%zu pages=%lu page_reads=%lu append_bytes=%lu appends=%lu syncs=%lu relocated_bytes=%lu\n",
-              ordered.size(), after.pages, after.page_reads - before.page_reads,
-              after.appended_bytes - before.appended_bytes, after.appends - before.appends, after.syncs - before.syncs,
-              after.relocated_bytes - before.relocated_bytes);
-  RawIndex reopened(c, disk);
+  // The first move can pay for a checkpoint left by the preceding creates.
+  // Repeat the move to distinguish repacking from scanning the child index.
+  auto move = [&](Request request) {
+    const auto before = db.Counters();
+    Run(db, request);
+    const auto after = db.Counters();
+    CHECK(after.data_appends == before.data_appends && after.content_ranges == before.content_ranges);
+    CHECK(after.data_gc_bytes == before.data_gc_bytes && after.data_gc_read_bytes == before.data_gc_read_bytes);
+    CHECK(after.appends == before.appends + 1 && after.syncs == before.syncs + 1);
+    CHECK(after.appended_bytes - before.appended_bytes < kPageBytes);
+    if (after.collections == before.collections) CHECK(after.page_reads - before.page_reads < before.pages);
+    std::printf(
+        "move files=%zu pages=%lu page_reads=%lu append_bytes=%lu appends=%lu syncs=%lu checkpoint_bytes_written=%lu "
+        "collections=%lu\n",
+        ordered.size(), after.pages, after.page_reads - before.page_reads, after.appended_bytes - before.appended_bytes,
+        after.appends - before.appends, after.syncs - before.syncs, after.copied_bytes - before.copied_bytes,
+        after.collections - before.collections);
+  };
+  move({Op::Rename, kRoot, "large", dest, "published"});
+  move({Op::Rename, dest, "published", kRoot, "large"});
+  move({Op::Rename, kRoot, "large", dest, "published"});
+  FileSystem reopened(c, disk);
   OK(reopened.Open());
   Run(reopened, {Op::Lookup, kRoot, "large"}, KYTESTORE_NOT_FOUND);
   CHECK(Run(reopened, {Op::Lookup, dest, "published"}).entries[0].inode == dir);
