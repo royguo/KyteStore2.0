@@ -29,20 +29,26 @@ struct AlignedBatch {
     for (const auto& block : blocks) block.Append(e);
     return std::move(e.bytes);
   }
-  bool Decode(std::string_view data, uint64_t capacity, uint16_t shard) {
-    constexpr size_t header = 4 + 4 * 8;
-    if (data.size() <= header || (data.size() - header) % kDataHeader) return false;
-    const auto n = (data.size() - header) / kDataHeader;
-    Decoder d(data.substr(0, header));
+  // The queue only needs the stream and descriptor count. Inspect the
+  // fixed header under its mutex. Decode validates every block outside it.
+  static constexpr size_t kHeader = 4 + 4 * 8;
+  static bool Inspect(std::string_view data, SegmentId& id, size_t& n) {
+    if (data.size() <= kHeader || (data.size() - kHeader) % kDataHeader) return false;
+    n = (data.size() - kHeader) / kDataHeader;
+    Decoder d(data.substr(0, kHeader));
     if (d.U32() != kTag) return false;
     id = {d.U64(), d.U64()};
+    return id.high && id.low && n <= kPublishBlocks;
+  }
+  bool Decode(std::string_view data, uint64_t capacity, uint16_t shard) {
+    size_t n;
+    if (!Inspect(data, id, n)) return false;
+    Decoder d(data.substr(kHeader - 16, 16));
     begin = d.U64();
     published_end = d.U64();
-    if (!id.high || !id.low || !d.Done() || n > kPublishBlocks || begin % kStride || begin > capacity ||
-        n * kStride > capacity - begin)
-      return false;
+    if (!d.Done() || begin % kStride || begin > capacity || n * kStride > capacity - begin) return false;
     blocks.resize(n);
-    data.remove_prefix(header);
+    data.remove_prefix(kHeader);
     for (auto& b : blocks) {
       if (!b.Decode(data.substr(0, kDataHeader)) || !b.grant || static_cast<uint16_t>(b.inode) != shard) return false;
       data.remove_prefix(kDataHeader);

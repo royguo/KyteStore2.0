@@ -81,9 +81,10 @@ void Service::RecordChanges(std::span<Job*> jobs, ChangedInodes& published, cons
     const auto& r = job->request;
     if (!UpdatesReadView(r)) continue;
     changed = true;
-    // These jobs run alone. The filesystem records validated transfers or
-    // live GC relocations. An empty or overflowing list still resets the
-    // shard, including maintenance turns that replay a crashed writer.
+    // Apply collects only successfully installed blocks. Rejected
+    // descriptors cannot alter a stream. An empty or overflowing list
+    // still forces a shard reset, including recovery during maintenance.
+    if (r.op == Op::PublishData && r.limit == kDeferred) continue;
     if ((r.op == Op::PublishData || r.op == Op::Maintain) && jobs.size() == 1 && !job->code) break;
     if (!EditsOneFile(r)) return readers_.Reset(next);
     published.Add(r.parent);
@@ -392,7 +393,6 @@ Status Service::Submit(Job& local, bool* contended) {
   }
   if (contended) *contended = !queue_.empty();
   queue_.push_back(&local);
-  if (gathering_ && !policy_.Wait(queue_).count()) queue_.front()->wake.notify_all();
   local.wake.wait(lock, [&] { return local.done || queue_.front() == &local; });
   if (!local.done) {
     // A cross-shard rename may temporarily block unrelated file operations.
@@ -406,23 +406,14 @@ Status Service::Submit(Job& local, bool* contended) {
       if (!queue_.empty()) queue_.front()->wake.notify_all();
       return Error(KYTESTORE_UNAVAILABLE);
     }
-    // Wait at most once, releasing the mutex. A read wakes the leader as well, but cannot join the
-    // write group. Only the leader enters Directory and nobody receives a reply before Sync succeeds.
-    auto budget = policy_.Wait(queue_);
-    if (budget.count()) {
-      gathering_ = true;
-      const auto until = std::chrono::steady_clock::now() + budget;
-      while (policy_.Wait(queue_).count() && std::chrono::steady_clock::now() < until)
-        local.wake.wait_until(lock, until);
-      gathering_ = false;
-    }
+    // Never sleep to fill a batch. New arrivals can queue while this
+    // prefix runs. No follower is released before its journal sync.
     std::array<Job*, GroupPolicy::kMaxJobs> group{};
     const size_t n = policy_.Count(queue_);
     std::copy_n(queue_.begin(), n, group.begin());
     lock.unlock();
     Run(group.data(), n);
     lock.lock();
-    policy_.Completed(queue_);
     for (size_t i = 0; i < n; i++) {
       group[i]->done = true;
       queue_.pop_front();

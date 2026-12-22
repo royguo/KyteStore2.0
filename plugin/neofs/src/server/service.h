@@ -20,8 +20,7 @@ class Service {
         config_(c),
         directory_(std::make_unique<FileSystem>(c, backend, helpers_)),
         // A small experimental segment may have insufficient room for a second batch.
-        policy_(c.commit_wait_us, c.capacity < 2 * kStripeBytes ? kMaxBatch : c.commit_items, c.commit_bytes,
-                c.read_group_items) {}
+        policy_(c.capacity < 2 * kStripeBytes ? kMaxBatch : c.commit_items, c.commit_bytes, c.read_group_items) {}
   using ConfirmRemote = std::function<Status(Inode)>;
   using SendCommand = std::function<Status(uint16_t, const Request&, Reply&)>;
   Status Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchange = {});
@@ -74,8 +73,7 @@ class Service {
   ReaderHistory readers_;                  // Committed changes only, owned by the shard FIFO.
   std::atomic<bool> ready_{false};         // Permanently false after losing ownership or failing recovery.
   std::mutex mutex_;                       // Guards the queue and confirmations, never held over storage I/O.
-  bool gathering_ = false;                 // True only while the FIFO leader releases mutex_ for its bounded wait.
-  GroupPolicy policy_;                     // FIFO grouping budget and previous contention, protected by mutex_.
+  GroupPolicy policy_;                     // Fixed per-shard publication and read budgets.
   std::deque<Job*> queue_;                 // FIFO includes the in-flight group, bounded by peer worker count.
 };
 }  // namespace neofs

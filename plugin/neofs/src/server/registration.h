@@ -90,7 +90,6 @@ inline void Server(Registry& r, Config& c, ServerTuning& tuning, NodeOptions& no
   r.Bind("gc-ms", c.gc_ms, "server", "Maintenance interval. Zero disables periodic cleaning.")
       .Unit("ms")
       .Range(0, 600000);
-  r.Bind("commit-wait-us", c.commit_wait_us, "writes", "Maximum coalescing delay.").Unit("us").Range(0, 5000);
   Switch(r, "deltas", c.deltas, "Allow delta records in the page cache.");
   Switch(r, "verify-on-open", c.verify_on_open, "Check forward data references on mount.");
   Switch(r, "pack-on-open", c.pack_on_open, "Create a packed checkpoint on mount.");

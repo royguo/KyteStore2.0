@@ -210,7 +210,7 @@ static void QueuedWrites() {
       CHECK(EncodeRequest(decoded) == frames[i]);
       queue[i] = &jobs[i];
     }
-    CHECK(GroupPolicy(0, kMaxBatch, kBlock * 4).Count({queue.begin(), queue.end()}) == 4);
+    CHECK(GroupPolicy(kMaxBatch, kBlock * 4).Count({queue.begin(), queue.end()}) == 4);
     CHECK(WritePrefix(queue) == queue.size());
     bool staged = false;
     OK(TryQueuedWrites(fs, queue, staged));
