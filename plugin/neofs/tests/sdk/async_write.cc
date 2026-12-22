@@ -119,6 +119,46 @@ static void AppendReceipts() {
   CHECK(rc.code == KYTESTORE_OUTCOME_UNKNOWN && rc.cause_code == KYTESTORE_BUSY && delivered);
 }
 
+// A CS can cross its write watermark between two ordered appends. The
+// caller may retry a rejected window only if nothing was accepted.
+static void AppendWatermark() {
+  using sdk::internal::AppendOrdered;
+  const std::array<std::string_view, 3> rows{"a", "bc", "def"};
+  for (size_t fail_at : {0u, 1u, 2u}) {
+    size_t submitted = 0;
+    uint64_t offset = 101;
+    auto status = AppendOrdered(offset, rows, [&](auto bytes, auto& receipt, auto& done) -> Status {
+      CHECK(submitted < rows.size() && bytes == rows[submitted]);
+      if (submitted++ == fail_at) return Error(KYTESTORE_NO_SPACE);
+      receipt.offset = offset;
+      receipt.length = bytes.size();
+      offset += bytes.size();
+      done.Done({});
+      return {};
+    });
+    CHECK(submitted == fail_at + 1);
+    CHECK(status.code == (fail_at ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_NO_SPACE));
+    if (fail_at) CHECK(status.cause_code == KYTESTORE_NO_SPACE);
+  }
+  // Preserve an ambiguous completion from Blob, even if later requests
+  // complete first. Do not replace the underlying capacity error.
+  std::array<kytestore::BlobCompletion*, 3> callbacks{};
+  size_t submitted = 0;
+  auto status = AppendOrdered(0, rows, [&](auto, auto& receipt, auto& done) -> Status {
+    CHECK(submitted < callbacks.size());
+    if (!submitted) receipt.length = 1;
+    callbacks[submitted++] = &done;
+    if (submitted == callbacks.size()) {
+      callbacks[2]->Done(Error(KYTESTORE_NO_SPACE));
+      callbacks[1]->Done(Status{KYTESTORE_OUTCOME_UNKNOWN, {}, KYTESTORE_NO_SPACE});
+      callbacks[0]->Done({});
+    }
+    return {};
+  });
+  CHECK(submitted == rows.size() && status.code == KYTESTORE_OUTCOME_UNKNOWN);
+  CHECK(status.cause_code == KYTESTORE_NO_SPACE);
+}
+
 static ClientStats Limits() {
   ClientStats limits;
   limits.work_bytes = 16 << 20;
@@ -321,6 +361,7 @@ static void DroppedFuture() {
 int main() {
   neofs::test::PublicationPrefix();
   neofs::test::AppendReceipts();
+  neofs::test::AppendWatermark();
   neofs::test::ShardWindow();
   neofs::test::Closed();
   neofs::test::Timer();
