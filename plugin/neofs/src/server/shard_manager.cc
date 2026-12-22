@@ -203,20 +203,19 @@ Status ShardManager::Reconcile() {
   }
   return {};
 }
-void ShardManager::Maintain(uint16_t id, Shard& shard, std::chrono::milliseconds& delay) {
+void ShardManager::Maintain(uint16_t id, Shard& shard) {
   const auto now = Clock::now();
-  if (now >= shard.maintain) {
-    bool more = false, contended = false;
-    auto s = shard.service.Maintain(&more, &contended);
-    if (!s.ok() && now >= shard.error_log) {
-      std::fprintf(stderr, "NeoFS maintenance namespace=%u shard=%u status=%d cause=%d\n", config_.options.namespace_id,
-                   id, s.code, s.cause_code);
-      shard.error_log = now + 5s;
-    }
-    shard.maintain = Clock::now() + (more ? (contended ? 20ms : 2ms)
-                                          : std::chrono::milliseconds(config_.gc_ms ? config_.gc_ms : 1000));
+  bool more = false, contended = false;
+  auto s = shard.service.Maintain(&more, &contended);
+  if (runtime_.CurrentWorker() != kytestore::BlobSdkRuntime::kAnyWorker)
+    telemetry_.maintenance.fetch_add(1, std::memory_order_relaxed);
+  if (!s.ok() && now >= shard.error_log) {
+    std::fprintf(stderr, "NeoFS maintenance namespace=%u shard=%u status=%d cause=%d\n", config_.options.namespace_id,
+                 id, s.code, s.cause_code);
+    shard.error_log = now + 5s;
   }
-  delay = std::min(delay, std::chrono::duration_cast<std::chrono::milliseconds>(shard.maintain - Clock::now()));
+  shard.maintain = Clock::now() +
+                   (more ? (contended ? 20ms : 2ms) : std::chrono::milliseconds(config_.gc_ms ? config_.gc_ms : 1000));
 }
 Status ShardManager::Tick(std::chrono::milliseconds& delay) {
   if (Clock::now() >= refresh_) {
@@ -228,7 +227,8 @@ Status ShardManager::Tick(std::chrono::milliseconds& delay) {
     ScheduleReport();
     refresh_ = Clock::now() + 250ms;
   }
-  delay = 100ms;
+  auto deadline = Clock::now() + 100ms;
+  due_.clear();
   for (size_t i = 0; i < shards_.size(); ++i) {
     if (!shards_[i]) continue;
     if (!shards_[i]->service.Healthy()) {
@@ -238,9 +238,25 @@ Status ShardManager::Tick(std::chrono::milliseconds& delay) {
                    shards_[i]->backend.Fence());
       return Error(KYTESTORE_UNAVAILABLE);
     }
-    Maintain(i, *shards_[i], delay);
+    auto next = shards_[i]->maintain;
+    if (next <= Clock::now())
+      due_.push_back(i);
+    else
+      deadline = std::min(deadline, next);
   }
-  delay = std::max(1ms, delay);
+  // Tick alone changes ownership. Join before reconciliation can retire
+  // a shard. Borrow spare shared lanes without allocating a pool per shard.
+  // A saturated process runs inline and always makes progress.
+  if (!due_.empty()) {
+    helpers_.Run(due_.size(), config_.read_parallelism, [&](size_t slot) {
+      const auto id = due_[slot];
+      Maintain(id, *shards_[id]);
+    });
+    for (auto id : due_) deadline = std::min(deadline, shards_[id]->maintain);
+  }
+  if (runtime_.CurrentWorker() != kytestore::BlobSdkRuntime::kAnyWorker)
+    telemetry_.ticks.fetch_add(1, std::memory_order_relaxed);
+  delay = std::max(1ms, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()));
   return {};
 }
 }  // namespace neofs

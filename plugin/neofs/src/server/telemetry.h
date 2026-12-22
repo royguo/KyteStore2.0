@@ -14,6 +14,8 @@ struct Telemetry {
     std::atomic<uint64_t> slow{0};    // Handlers taking at least 100 ms.
   };
   std::array<Counter, static_cast<size_t>(Op::ReleaseData) + 1> rpc{};  // Zero is malformed or unknown.
+  std::atomic<uint64_t> ticks{0};            // Completed ownership passes on the shared runtime.
+  std::atomic<uint64_t> maintenance{0};      // Shard maintenance attempts on that runtime.
   std::atomic<uint64_t> unmounted{0};        // Calls routed before mount or after retirement.
   std::atomic<uint64_t> takeovers{0};        // Mounted non-preferred shards.
   std::atomic<uint64_t> deferred{0};         // Mounts delayed by leases, recovery or topology.

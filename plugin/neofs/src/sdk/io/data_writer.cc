@@ -14,6 +14,7 @@
 #include "format/direct.h"
 #include "resources.h"
 #include "sdk/io/blob_io.h"
+#include "sdk/io/publish_window.h"
 #include "sdk/lease/token_renewal.h"
 #include "storage/publication.h"
 
@@ -94,10 +95,14 @@ DataWriter::DataWriter(const kytestore::BlobSdkRuntime& runtime, const kytestore
   // Two independent shards must be able to publish even on a one-core
   // client. These workers sleep on IO and are created only on demand.
   publishers_ = std::make_unique<Publishers>(
-      resources.client.publication_workers, 512, resources.work_bytes / 8, [](auto, auto) { return 1; },
+      resources.client.publication_workers, 512, resources.work_bytes / 8,
+      [](auto first, auto last) { return ConfirmedPrefix(first, last); },
       [this](Publishers::Group& group) {
-        auto& item = group.front();
-        Publish(*item.key, *item.flight);
+        // The lane seals at most kMaxFlights before waiting on its oldest receipt.
+        std::array<Flight*, Lane::kMaxFlights> flights;
+        size_t count = 0;
+        for (auto& item : group) flights[count++] = item.flight.get();
+        Publish(*group.front().key, {flights.data(), count});
       },
       0, components::KeyOrder::Serial, QueueWorkers(runtime));
 }
@@ -441,49 +446,70 @@ Status DataWriter::Commit(uint16_t shard, const Request& request, Reply& reply, 
   return {};
 }
 
-// Each sealed prefix queues its MS sync on the same Blob FIFO as the
-// appends. Only the SDK-wide publisher waits for that callback and the
-// subsequent NM receipt. A failed predecessor fences every later delivery.
-void DataWriter::Publish(uint16_t shard, Flight& flight) noexcept {
+// Each sealed prefix queues its MS sync behind its own appends. A group
+// never waits for an extra receipt. A queued follower is already confirmed.
+void DataWriter::CompleteSync(uint16_t shard, Flight& flight) noexcept {
+  if (!flight.status.ok()) return;
   auto& batch = flight.batch;
-  auto& status = flight.status;
-  auto& failed = flight.stream->failed;
+  flight.status = flight.sync.Wait(batch.End());
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::microseconds>(flight.sync.Completed() - flight.started).count();
+  sync_us_ += elapsed;
+  batch.published_end = flight.sync.Published();
+  if (!flight.status.ok() || Trace())
+    std::fprintf(stderr, "NeoFS sdk_write stage=sync shard=%u blob=%lu end=%lu elapsed_us=%ld status=%d cause=%d\n",
+                 shard, batch.id.low, batch.published_end, static_cast<long>(elapsed), flight.status.code,
+                 flight.status.cause_code);
+  if (flight.status.ok()) ++syncs_;
+}
+
+void DataWriter::Publish(uint16_t shard, std::span<Flight*> group) noexcept {
+  auto& first = *group.front();
+  auto& failed = first.stream->failed;
+  auto& status = first.status;
+  // Drain each accepted callback even if a preceding delivery failed.
+  for (auto* flight : group) {
+    CompleteSync(shard, *flight);
+    if (flight != &first && !flight->status.ok()) status = {flight->status.code, {}, flight->status.cause_code};
+  }
+  if (failed) status = {failed, {}};
+  const auto& batch = first.batch;
   try {
     if (status.ok()) {
-      status = flight.sync.Wait(batch.End());
-      const auto elapsed =
-          std::chrono::duration_cast<std::chrono::microseconds>(flight.sync.Completed() - flight.started).count();
-      sync_us_ += elapsed;
-      batch.published_end = flight.sync.Published();
-      if (!status.ok() || Trace())
-        std::fprintf(stderr, "NeoFS sdk_write stage=sync shard=%u blob=%lu end=%lu elapsed_us=%ld status=%d cause=%d\n",
-                     shard, batch.id.low, batch.published_end, static_cast<long>(elapsed), status.code,
-                     status.cause_code);
-      if (status.ok()) ++syncs_;
-    }
-    if (failed) status = Error(failed);
-    if (status.ok()) {
-      Reply reply;
-      // The SDK already owns these descriptors. Pass the exact set through the
-      // synchronous metadata call without decoding the wire frame a second time.
+      // Flush reads the original block lists under the append gate. Only
+      // concatenate descriptors on the wire, leaving those lists immutable.
       ChangedInodes changes;
-      changes.Collect(batch.blocks);
-      flight.sent = WriteClock::now();
-      status = Commit(shard, {Op::PublishData, kRoot, "", 0, batch.Encode(), kDeferred}, reply, batch.id.low,
-                      batch.End(), batch.blocks.size(), changes.Files());
+      const auto end = group.back()->batch.published_end;
+      Encoder e;
+      const size_t rows = (end - batch.begin) / direct::AlignedBatch::kStride;
+      e.bytes.reserve(direct::AlignedBatch::kHeader + rows * kDataHeader);
+      batch.AppendHeader(e, end);
+      for (const auto* part : group) {
+        changes.Collect(part->batch.blocks);
+        for (const auto& block : part->batch.blocks) block.Append(e);
+      }
+      Reply reply;
+      first.sent = WriteClock::now();
+      status = Commit(shard, {Op::PublishData, kRoot, "", 0, std::move(e.bytes), kDeferred}, reply, batch.id.low, end,
+                      rows, changes.Files());
       if (status.ok() && (!reply.results.empty() || !reply.entries.empty() || !reply.data.empty() || reply.more))
         status = Error(KYTESTORE_PROTOCOL_ERROR);
     }
   } catch (...) {
-    status = Error(KYTESTORE_OUTCOME_UNKNOWN);
+    status = {KYTESTORE_OUTCOME_UNKNOWN, {}};
   }
   if (!status.ok()) {
     if (!failed) {
       ++errors_;
       std::fprintf(stderr, "NeoFS publish failed shard=%u blob=%lu ack=%lu synced=%lu status=%d cause=%d\n", shard,
-                   batch.id.low, batch.begin, batch.published_end, status.code, status.cause_code);
+                   batch.id.low, batch.begin, group.back()->batch.published_end, status.code, status.cause_code);
     }
     failed = status.code;
+  }
+  // BatchQueue signals each barrier after returning the entire group.
+  for (auto* follower : group.subspan(1)) {
+    follower->sent = first.sent;
+    follower->status = {status.code, {}, status.cause_code};
   }
 }
 
@@ -512,7 +538,8 @@ Status DataWriter::Seal(uint16_t shard, Lane& lane) {
   // Admission pressure must never discard a CS acknowledgement. Join the
   // preceding job before publishing inline, preserving the per-Blob FIFO.
   if (lane.sealed.size() > 1) lane.sealed[lane.sealed.size() - 2]->published.Wait();
-  Publish(shard, *flight);
+  auto* one = flight.get();
+  Publish(shard, {&one, 1});
   item.Publish();
   return Collect(lane, true);
 }

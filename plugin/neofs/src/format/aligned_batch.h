@@ -19,13 +19,16 @@ struct AlignedBatch {
   std::vector<BackPointer> blocks;  // Append order, including overwritten blocks.
   uint64_t published_end = 0;       // MS-confirmed absolute EOF at the sync ordered immediately after these blocks.
   uint64_t End() const { return begin + blocks.size() * kStride; }
-  std::string Encode() const {
-    Encoder e;
+  void AppendHeader(Encoder& e, uint64_t end) const {
     e.U32(kTag);
     e.U64(id.high);
     e.U64(id.low);
     e.U64(begin);
-    e.U64(published_end);
+    e.U64(end);
+  }
+  std::string Encode() const {
+    Encoder e;
+    AppendHeader(e, published_end);
     for (const auto& block : blocks) block.Append(e);
     return std::move(e.bytes);
   }

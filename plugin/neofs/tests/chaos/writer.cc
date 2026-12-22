@@ -112,7 +112,8 @@ static void Burst(Client& c, const FileHandle& h, uint64_t seed) {
   }
   auto stats = c.GetClientStats();
   CHECK(stats.async_writes == 19 * 64 + 2 && stats.write_groups < stats.async_writes);
-  CHECK(stats.direct_syncs == stats.direct_publishes && stats.direct_syncs < stats.async_writes);
+  CHECK(stats.direct_publishes > 0 && stats.direct_publishes <= stats.direct_syncs &&
+        stats.direct_syncs < stats.async_writes);
   CHECK(!stats.direct_errors && !stats.write_rejected);
 }
 
@@ -186,8 +187,15 @@ static void Writer(Client& c, const Path& dir, const std::string& mode, uint64_t
     auto barrier = std::async(std::launch::async, [&] { return c.FSync(h); });
     CHECK(barrier.wait_for(50ms) == std::future_status::timeout);
     OK(c.PWriteAsync(neighbor, 0, std::string(kMaxFileBytes, 'b')).get());
+    // Force a second barrier on this same stream. If both MS receipts
+    // are already available the publisher can group them. Neither file
+    // may cross its barrier before the stopped NM acknowledges the group.
+    auto second = std::async(std::launch::async, [&] { return c.FSync(neighbor); });
+    CHECK(second.wait_for(50ms) == std::future_status::timeout);
+    CHECK(barrier.wait_for(0ms) == std::future_status::timeout);
     Mark(dir, "neighbor");
     s = barrier.get();
+    OK(second.get());
   } else {
     s = c.FSync(h);
   }

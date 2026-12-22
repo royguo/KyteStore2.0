@@ -8,12 +8,60 @@
 #include "resources.h"
 #include "runtime.h"
 #include "sdk/io/blob_io.h"
+#include "sdk/io/publish_window.h"
 #include "sdk/io/write_queue.h"
 
 namespace neofs::test {
 using namespace std::chrono_literals;
 using sdk::internal::PendingWrites;
 using sdk::internal::WriteQueue;
+
+// Exercise the same selection used under BatchQueue's scheduling mutex.
+// Other shards can interleave. A pending or rejected receipt, a hole or a
+// stream change terminates the prefix without skipping later work.
+static void PublicationPrefix() {
+  struct Receipt {
+    uint64_t end;
+    bool Confirmed(uint64_t expected) const { return end == expected; }
+  };
+  struct Flight {
+    direct::AlignedBatch batch;
+    Receipt sync;
+  };
+  struct Delivery {
+    uint16_t key;
+    Flight* flight;
+  };
+  Flight a{}, b{}, c{};
+  uint64_t start = 0;
+  for (auto* f : {&a, &b, &c}) {
+    f->batch.id = {1, 2};
+    f->batch.begin = start;
+    f->batch.blocks.resize(2);
+    f->sync.end = start = f->batch.End();
+  }
+  std::array<Delivery, 4> queue{{{0, &a}, {1, &a}, {0, &b}, {0, &c}}};
+  auto count = [&] { return sdk::internal::ConfirmedPrefix(queue.begin(), queue.end()); };
+  CHECK(count() == 3);
+  a.sync.end = 0;
+  CHECK(count() == 1);
+  a.sync.end = a.batch.End();
+  b.sync.end++;
+  CHECK(count() == 1);
+  b.sync.end--;
+  b.batch.begin++;
+  CHECK(count() == 1);
+  b.batch.begin--;
+  c.batch.id.low++;
+  CHECK(count() == 2);
+  c.batch.id.low--;
+  c.batch.blocks.resize(direct::AlignedBatch::kPublishBlocks - 4);
+  c.sync.end = c.batch.End();
+  CHECK(count() == 3);
+  c.batch.blocks.emplace_back();
+  c.sync.end = c.batch.End();
+  CHECK(count() == 2);
+}
 
 // Complete in reverse order. The submitter must issue the whole window
 // before waiting, drain accepted outputs on refusal, and never retry a suffix.
@@ -271,6 +319,7 @@ static void DroppedFuture() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::PublicationPrefix();
   neofs::test::AppendReceipts();
   neofs::test::ShardWindow();
   neofs::test::Closed();

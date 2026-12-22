@@ -1,8 +1,8 @@
 #include <pthread.h>
 
+#include <atomic>
 #include <csignal>
 #include <cstdio>
-#include <thread>
 
 #include "../../../common/metrics_listener.h"
 #include "components/runtime_call.h"
@@ -12,8 +12,9 @@
 #include "server/shard_manager.h"
 
 namespace neofs {
-static volatile std::sig_atomic_t stopped = 0;
-static void Stop(int) { stopped = 1; }
+static_assert(std::atomic<bool>::is_always_lock_free);
+static std::atomic<bool> stopped{false};
+static void Stop(int) { stopped.store(true, std::memory_order_relaxed); }
 namespace cfg = kytestore::config;
 // The offline planner must not contact the cluster. Only a successful mount
 // can turn inherited geometry into actual values and select preferred shards.
@@ -110,12 +111,19 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
     std::fprintf(stderr, "NeoFS metrics namespace=%u port=%u report_ms=%u status=%d\n", c.options.namespace_id,
                  node.metrics_port, node.space_report_ms, s.code);
   }
-  while (s.ok() && !stopped) {
-    std::chrono::milliseconds delay{};
-    s = components::RuntimeCall(runtime, [&] { return manager.Tick(delay); });
-    if (s.ok()) std::this_thread::sleep_for(delay);
-  }
-  return s;
+  if (!s.ok()) return s;
+  // Keep the ownership loop on one coroutine. The native process boundary
+  // only joins it and drains Peer, metrics and the shard leases on shutdown.
+  return components::RuntimeCall(runtime, [&]() -> Status {
+    kytestore::BlobSdkEvent timer;
+    while (!stopped.load(std::memory_order_relaxed)) {
+      std::chrono::milliseconds delay{};
+      if (auto status = manager.Tick(delay); !status.ok()) return status;
+      auto wait = timer.WaitFor(delay);
+      if (wait.code != KYTESTORE_DEADLINE_EXCEEDED) return wait;
+    }
+    return {};
+  });
 }
 }  // namespace neofs
 

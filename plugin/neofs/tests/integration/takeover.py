@@ -60,23 +60,24 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
     # and directory transactions. Include all OS threads, even unnamed ones.
     tasks = Path(f"/proc/{second.pid}/task")
     counts = []
-    last_completed = last_requests = 0
+    last_ticks = last_requests = 0
     budget = next(int(str(arg).split("=")[1]) for arg in base if str(arg).startswith("--cpus="))
     allowed = os.sched_getaffinity(second.pid)
     assert 0 < len(allowed) <= budget
 
     def sample(shards):
-        nonlocal last_completed, last_requests
+        nonlocal last_ticks, last_requests
         assert second.poll() is None
         snapshot = metrics()
         assert snapshot["kytestore_neofs_assigned_shards"] == shards
         assert snapshot["kytestore_neofs_nm_blob_io_threads"] == 1
         assert snapshot["kytestore_neofs_nm_blob_plugin_rejections_total"] == 0
-        completed = snapshot["kytestore_neofs_nm_blob_plugin_completions_total"]
-        # With the cache disabled, every phase must actually run helpers,
-        # even when shard zero is on a different NM.
-        assert completed > last_completed, "no new work reached the shared Blob runtime"
-        last_completed = completed
+        # The ownership coroutine stays live until shutdown. Count its
+        # actual passes and maintenance calls, not coroutine destruction.
+        ticks = snapshot["kytestore_neofs_nm_runtime_ticks_total"]
+        assert ticks > last_ticks and snapshot["kytestore_neofs_nm_blob_plugin_tasks"] > 0
+        assert snapshot["kytestore_neofs_nm_runtime_maintenance_total"] > 0
+        last_ticks = ticks
         requests = snapshot["kytestore_neofs_nm_peer_runtime_requests_total"]
         assert requests > last_requests, "no incoming Peer requests reached the NM runtime"
         last_requests = requests
@@ -92,7 +93,7 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
         # and the monitoring threads can legitimately outnumber the CPUs.
         assert all(os.sched_getaffinity(int(t.name)) <= allowed for t in threads)
         counts.append(len(threads))
-        print(f"NM pid={second.pid} shards={shards} threads={counts[-1]} cpus={len(allowed)} handlers={handlers} controls={controls} requests={requests} completed={completed}", flush=True)
+        print(f"NM pid={second.pid} shards={shards} threads={counts[-1]} cpus={len(allowed)} handlers={handlers} controls={controls} requests={requests} ticks={ticks}", flush=True)
         assert counts[-1] == counts[0], f"NM thread counts changed with ownership 2/3/2/6: {counts}"
 
     until("pause")

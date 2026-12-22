@@ -35,7 +35,7 @@ class ShardManager {
     Stats snapshot;                             // Published for HTTP scrapes by the single reporting worker.
     uint64_t sampled = 0;                       // Time of the local snapshot in steady milliseconds.
     Service service;                            // Independent journal, FIFO, directory transactions and cache.
-    Clock::time_point maintain{};               // Next background pass, main thread only.
+    Clock::time_point maintain{};               // Updated by one maintenance coroutine per pass.
     Clock::time_point report{};                 // Next GC report.
     Clock::time_point error_log{};              // Limit repeated maintenance diagnostics.
   };
@@ -49,7 +49,7 @@ class ShardManager {
   Status Reconcile();
   Status Mount(uint16_t id, bool preferred);
   void Retire(uint16_t id);
-  void Maintain(uint16_t id, Shard& shard, std::chrono::milliseconds& delay);
+  void Maintain(uint16_t id, Shard& shard);
   const kytestore::Sdk& sdk_;          // One Blob client and one memory budget for the process.
   const Config& config_;               // Resolved geometry and total cache budget.
   const NodeOptions& node_;            // Validated, sorted preferred shards.
@@ -68,6 +68,7 @@ class ShardManager {
   bool accepting_ = false;                      // Guarded by admission_.
   std::mutex table_;                            // Protects publication and lookup of shard references.
   std::vector<std::shared_ptr<Shard>> shards_;  // Indexed by logical shard. Only Tick mutates the table.
+  std::vector<uint16_t> due_;                   // Reused by Tick, immutable until all maintenance callbacks finish.
   std::vector<Clock::time_point> retry_;        // First eligible takeover or lease retry per shard.
   Telemetry telemetry_;                         // Monotonic operation counters for the lifetime of the process.
   std::optional<components::TimerQueue<components::RuntimeLoop>>

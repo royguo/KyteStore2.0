@@ -48,6 +48,8 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   // multiply them by the number of mounted shards.
   kytestore::BlobSdkRuntime::Stats runtime{};
   if (auto s = runtime_.GetStats(runtime); !s.ok()) return s;
+  metrics.Counter("nm_runtime_ticks", telemetry_.ticks);
+  metrics.Counter("nm_runtime_maintenance", telemetry_.maintenance);
   metrics.Gauge("nm_blob_io_threads", runtime.io_threads);
   metrics.Gauge("nm_blob_control_threads", runtime.control_threads);
   const auto ingress = peer_.Ingress();
