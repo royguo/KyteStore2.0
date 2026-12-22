@@ -766,6 +766,10 @@ static void ConcurrentAppends(unsigned length) {
     Call(owner, File(Op::Create));
     bool more = true, contended = true;
     OK(owner.Maintain(&more, &contended));
+    // The create already completed before the tick and the queue is empty.
+    // Apply the slower follow-up cadence only to the next maintenance turn.
+    CHECK(!more && contended);
+    OK(owner.Maintain(&more, &contended));
     CHECK(!more && !contended);
     std::barrier ready(writers);
     std::vector<std::thread> clients;

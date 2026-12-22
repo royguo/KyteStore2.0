@@ -420,7 +420,16 @@ Status Service::Submit(Job& local, bool* contended) {
     if (s.ok() && HasTargetName(local.request.op)) s = Confirm(local.request.destination, local, lock);
     if (!s.ok()) return s;
   }
-  if (contended) *contended = !queue_.empty();
+  // A short publish can arrive and finish between two maintenance passes.
+  // Sampling the queue alone would run the cleaner at its idle rate in every
+  // gap. Consume one bit per pass under the existing shard mutex. No clocks
+  // or additional atomics on the request path.
+  if (local.request.op == Op::Maintain) {
+    if (contended) *contended = foreground_since_tick_ || !queue_.empty();
+    foreground_since_tick_ = false;
+  } else {
+    foreground_since_tick_ = true;
+  }
   if (counters_) local.enqueued = std::chrono::steady_clock::now();
   queue_.push_back(&local);
   local.wake.wait(lock, [&] { return local.done || queue_.front() == &local; });

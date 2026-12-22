@@ -77,6 +77,7 @@ class Service {
   ReaderHistory readers_;                  // Committed changes only, owned by the shard FIFO.
   std::atomic<bool> ready_{false};         // Permanently false after losing ownership or failing recovery.
   std::mutex mutex_;                       // Guards the queue and confirmations, never held over storage I/O.
+  bool foreground_since_tick_ = false;     // Under mutex_. Remember traffic between maintenance passes.
   GroupPolicy policy_;                     // Fixed per-shard publication and read budgets.
   std::deque<Job*> queue_;                 // FIFO includes the in-flight group, bounded by peer worker count.
 };
