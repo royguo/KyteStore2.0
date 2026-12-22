@@ -13,6 +13,39 @@ The diagram illustrates [erasure coding (EC) in KyteStore](../design/sdk.md#redu
 * **Storage.** Meta Blobs hold directory entries, inodes and extent indexes. A small file can reside inline in metadata (up to 1 KiB by default). Each external extent maps a logical file range to a Data Blob ID, offset and length. The NeoFS SDK uses its Blob SDK to read and append external data directly on CS. It sends the resulting extent descriptors to the shard owner. The NM serializes metadata changes, commits the journal to Meta Blobs and enforces writer exclusion. Durable writer tokens survive an NM restart. Reader tokens used for extent caching live in memory and depend on the current owner and metadata revision.
 * **Reads and maintenance.** With a valid cached extent and reader token, the SDK can read the Data Blob directly. Otherwise it asks NM for the mapping or inline bytes. Rename changes metadata without copying external file contents. NM reclaims obsolete space in both kinds of Blob.
 
+## How each shard stores metadata
+
+Each active shard has one [KyteTree](../../src/core/kytetree/README.md). The NM runs it on the shard's FIFO queue in the Blob SDK runtime. A single tree holds names, inodes, extents, Data Blob references, durable writer state and usage counters. The SDK's extent cache is private to the client. Increasing the NM page budget helps repeated metadata lookups. It does not increase the client's cache.
+
+The [NM storage adapter](../../plugin/neofs/src/storage/tree/index.cc) maps logical pages to base pages and newer deltas in Meta Blobs. Reads combine the base with applicable changes. The owner keeps hot pages in memory and can reload persisted pages on demand. External file contents stay in Data Blobs.
+
+### Commit and restart
+
+The [shard queue](../../plugin/neofs/src/server/group.h) takes compatible requests already waiting when the owner starts a group. Deferred publications from distinct Data Blob streams can share a commit. Only one publication per stream enters a group so the sender can retry its last receipt. Each operation sees preceding successful edits in FIFO order. Rejected edits contribute no changes.
+
+```mermaid
+sequenceDiagram
+    participant Q as NM shard queue
+    participant T as KyteTree
+    participant B as Meta Blob
+    participant M as KyteStore MS
+    Q->>T: Commit staged edits after required Data Blob receipts
+    T->>B: Append one write-ahead log (WAL) frame
+    T->>B: Sync the head
+    alt Sync confirmed
+        B-->>T: Durable prefix
+        T-->>Q: Publish the new tree view
+        Q-->>Q: Complete the group's successful replies
+    else Storage outcome unknown
+        Q->>M: Resolve the authoritative shard head during recovery
+        Q->>T: Reopen the checkpoint and replay the durable suffix
+    end
+```
+
+[One commit](../../plugin/neofs/src/storage/commit.cc) keeps extent changes, live-byte accounting and the stream's acknowledged end offset together. The publication acknowledgement can arrive after the foreground [data append](#publish-writes-and-recover-a-tail). Use a successful `FSync`, `FDataSync` or `CloseFile` as the writer's publication barrier. If a reply is lost, check the recovered state before repeating a mutation.
+
+Under WAL or memory pressure the shard writes a checkpoint. It synchronizes the page segments and replacement head before [publishing the head](../../plugin/neofs/src/storage/tree/store.cc) under its MS lease. Only a published head authorizes reclamation. On takeover, the new owner validates the previous committed prefix and rebuilds its indexes before serving the shard. Never delete segments by age. A current checkpoint may still reference older pages.
+
 ## Start a filesystem
 
 Start Coordinator (CO), MS and enough eligible ChunkServers (CS) for three replicas. Use a new, dedicated namespace. The example uses namespace 10 and a local CO on port 9000. Reserve the `neofs.superblock.` and `neofs.shard.` Blob prefixes for this filesystem. Cleanup may unlink unreachable segments under these prefixes.
@@ -285,9 +318,23 @@ Compare counter deltas over the same workload interval. Use `GetClientStats()` i
 | Rapid `extent_invalidations` | Check `token_failures`, ownership changes, concurrent writes and long pauses. Check `extent_cache_bytes` against the effective budget before increasing it. |
 | Rising `data_blob_retries` | Correlate obsolete mappings with NM GC logs. Check the final read status and CS health if replay also fails. |
 | High `page_reads` on the NM | Compare `page_hits` and `content_ranges`. The NM page cache and the SDK mapping cache have separate budgets. |
+| Slow metadata commits | Compare the increases in `appended_bytes`, `syncs` and `sync_us`. Divide added WAL bytes by successful syncs to see the average frame size when syncs succeed. |
+| Latency spikes during checkpoints | Compare `collections`, `copied_bytes` and `cleaning_us`. Checkpoint output is counted separately from ordinary WAL appends. |
+| Slow owner restart | Compare `replay_bytes` (previous head including its manifest) with `recovery_page_bytes` (additional pages read during recovery). |
 | Slow direct writes | Compare `direct_appends`, `direct_syncs`, `direct_publishes`, `direct_prefetches` and `direct_prefetch_hits`. Set `NEOFS_DIRECT_TRACE_EVERY` on NM to a positive sampling interval to trace publications. |
 | Delayed Blob allocation | Inspect NM `data_ready` for empty reserve Blobs and `data_writing` for allocated streams. `data_unpublished` counts streams that have not published a first prefix. A zero reserve on an idle shard is normal. |
 | Writer recovery returns `BUSY` | Match `recovery_wait` and `recovery_stage` by shard and Blob. Check the previous session and watch the staged position approach EOF. A staged position is only durable after the journal commit. |
 | One shard is unavailable | Check CO membership, NM recovery logs, the shard's MS lease and peer reachability. Do not run `mkfs` to repair an outage. |
 
 Use the [API workload driver](../../plugin/neofs/bench/README.md) to measure a disposable filesystem. It creates and deletes test files. Keep its namespace separate from production.
+
+### Check metadata commits with nm_bench
+
+Build the matching KyteStore SDK with `KyteStore::tree`. From the repository root, run the [NM benchmark](../../plugin/neofs/bench/nm/README.md). The first command exercises the production NM request path with an in-memory storage model. The second starts a disposable loopback cluster with PostgreSQL, CO, MS and three AIO ChunkServers. It requires core test binaries and about 7 GiB free in `TMPDIR` for the smaller example.
+
+```sh
+./plugin/neofs/nm_bench.sh --file-mib=2048 --operations=262144 --batch-blocks=256 --verify=524288 --probe-failures=true
+./plugin/neofs/nm_bench.sh --local-blob --file-mib=256 --operations=32768 --batch-blocks=256 --verify=65536
+```
+
+Check for a successful exit, `"nm_index":"kyte_tree"` and a final `"phase":"verified"`. The first run checks every 4 KiB mapping before and after remount and after the failure probes. Compare `publishes` with `publish_groups` and `syncs` in the timed samples. `ops_per_s` counts block mapping updates. File data preparation and client transport are outside timing. Use the [SDK trial](../../plugin/neofs/bench/README.md#direct-io-trial) to measure application writes.
