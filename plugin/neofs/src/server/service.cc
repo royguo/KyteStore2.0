@@ -235,7 +235,9 @@ void Service::Run(Job** jobs, size_t n) noexcept {
       }
       failure = s.code;
       if (failure)
-        recovered = Recover(s, expected);
+        // A pressure checkpoint may have advanced the durable head just
+        // before the failed WAL frame. Only a confirmed tail can raise the witness.
+        recovered = Recover(s, directory_->Prefix());
       else
         RecordChanges({jobs, n}, published, expected);
     }

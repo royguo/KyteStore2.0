@@ -1,7 +1,7 @@
 #pragma once
 
 #include "components/segmented_cache.h"
-#include "index/page.h"
+#include "index/rows.h"
 
 namespace neofs {
 // The immutable extent identity survives renames but changes on an overwrite.

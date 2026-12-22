@@ -888,8 +888,9 @@ static void LostReplicaDuringCommit() {
       return ++checkpoint_calls == 1 ? Error(KYTESTORE_UNAVAILABLE) : Status{};
     };
     Call(service, File(Op::Write, "tentative"), KYTESTORE_OUTCOME_UNKNOWN);
-    CHECK(active_calls == 1 && checkpoint_calls == 2);
-    CHECK(service.Healthy() && disk.active != active && disk.next == 3);
+    // One failed page write followed by the page and head of the successful retry.
+    CHECK(active_calls == 1 && checkpoint_calls == 3);
+    CHECK(service.Healthy() && disk.active != active && disk.next == active.low + 3);
     disk.faults = {};
     CHECK(Call(service, File(Op::Read)).data == "durable");
     Call(service, File(Op::Write, "after"));
@@ -945,7 +946,7 @@ static void MetaserverOutageBeforeRenewal() {
   disk.faults.before_replay = [&] { ++attempts; };
   Call(service, File(Op::Write, "durable"), KYTESTORE_OUTCOME_UNKNOWN);
   CHECK(attempts == 3 && !service.Healthy() && disk.Live());
-  CHECK(disk.active == head && disk.next == 1);
+  CHECK(disk.active == head && disk.next == head.low);
   Reject(service, File(Op::Read));
   Reject(service, File(Op::Write, "late"));
   disk.faults = {};
@@ -1106,10 +1107,12 @@ static void DurableUnknownBatch() {
     for (size_t i = batch.batch.size(); i < kCreateItems; ++i)
       batch.batch.push_back({"bulk-" + std::to_string(i), std::string(129, static_cast<char>(i))});
     Call(service, batch, KYTESTORE_OUTCOME_UNKNOWN);
-    CHECK(service.Healthy() && syncs == failed + 1 && disk.active != before);
+    // A durable WAL also needs a page flush on replay. The replacement
+    // head is the only Sync when the data barrier itself failed.
+    CHECK(service.Healthy() && syncs == failed + (failed == 1 ? 1 : 2) && disk.active != before);
     if (failed == 1) {
       for (auto& item : batch.batch) Call(service, {Op::Lookup, kRoot, item.name}, KYTESTORE_NOT_FOUND);
-      CHECK(disk.objects.size() == 1);
+      CHECK(disk.objects.size() == 2 && !disk.objects.contains(disk.data_ids.front()));
       auto retry = Call(service, batch);
       for (auto& item : retry.results) OK(item.status);
     }
@@ -1460,7 +1463,9 @@ static void UncertainPublish() {
     disk.faults = {};
     Service next(config, disk);
     OK(next.Start(2, {}));
-    CHECK(Call(next, File(Op::Read)).data == (lost ? attempted : committed));
+    // This is a pre-commit checkpoint. Even a successful head switch
+    // cannot contain the next WAL record.
+    CHECK(Call(next, File(Op::Read)).data == committed);
   }
 }
 
@@ -1475,7 +1480,7 @@ static void BoundedReopen() {
     CHECK(service.Healthy() == (i < 4));
     if (service.Healthy()) CHECK(Call(service, File(Op::Read)).data == "ack");
   }
-  CHECK(disk.next == 4);
+  CHECK(disk.next == 6);  // Initial page + head, one replay page and three new heads.
   Reject(service, File(Op::Read));
 }
 
@@ -1493,7 +1498,7 @@ static void ReopenFailure() {
     Call(service, File(Op::Unlink), KYTESTORE_OUTCOME_UNKNOWN);
     CHECK(!service.Healthy());
     CHECK((disk.active != head) == (fault == 0));
-    CHECK(disk.next == (fault == 0 ? 2 : 1));
+    CHECK(disk.next == head.low + (fault == 0 ? 2 : 0));
     Reject(service, File(Op::Read));
   }
 }
@@ -1513,7 +1518,7 @@ static void RejectRollback() {
       if (fault == 2) ++disk.active.low;
     };
     Call(service, File(Op::Unlink), KYTESTORE_OUTCOME_UNKNOWN);
-    CHECK(!service.Healthy() && disk.next == 1);
+    CHECK(!service.Healthy() && disk.next == 2);
     Reject(service, File(Op::Read));
   }
 }

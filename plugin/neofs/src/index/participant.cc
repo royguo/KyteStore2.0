@@ -84,7 +84,9 @@ Status FileSystem::StageNamespaceEdit(const NamespaceEdit& m, bool preview) {
   const size_t slot = EditSlot(m.serial);
   const auto directory = m.VictimDirectory();
   if (preview && intents_.Conflicts(m)) return Error(KYTESTORE_BUSY);
-  if (directory && !freeze && !Empty(directory)) return Error(KYTESTORE_BUSY);
+  if (directory && !freeze) {
+    if (auto s = RequireEmpty(directory); !s.ok()) return s;
+  }
   for (auto id : {r.parent, r.destination})
     if (id && id != kRoot && Local(id) && !parents_.Contains(id)) return Error(KYTESTORE_NOT_FOUND);
   auto verify = [&](Inode parent, const std::string& name, Inode expected) -> Status {

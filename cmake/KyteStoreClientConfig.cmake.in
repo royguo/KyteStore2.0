@@ -2,4 +2,5 @@
 include("${CMAKE_CURRENT_LIST_DIR}/KyteStoreClientTargets.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/KyteStoreInternalClientTargets.cmake" OPTIONAL)
 set(KyteStoreClient_config_FOUND TRUE)
+set(KyteStoreClient_tree_FOUND TRUE)
 check_required_components(KyteStoreClient)

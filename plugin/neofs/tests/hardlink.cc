@@ -50,8 +50,8 @@ static void SharedContents() {
   const auto before = o.fs->Counters();
   o.Call({Op::Link, kRoot, "a", kRoot, "same-page"});
   const auto after = o.fs->Counters();
-  // One name leaf and the inode leaf, no third read to insert the new name.
-  CHECK(after.page_reads - before.page_reads == 2);
+  // The name and inode may share an active delta. No third lookup IO to insert the alias.
+  CHECK(after.page_reads - before.page_reads <= 2);
   o.Call({Op::Unlink, kRoot, "same-page"});
   o.Call({Op::Link, kRoot, "a", dir.inode, "nested"});
   o.Call({Op::Link, dir.inode, "nested", kRoot, "b"});

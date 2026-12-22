@@ -125,7 +125,10 @@ class Memory final : public LeasedBackend {
   }
   Status Create(std::unique_ptr<Segment>& out) override {
     SegmentId id{1, ++next};
-    out = std::make_unique<MemorySegment>(id, std::make_shared<std::string>(), faults, frozen);
+    // A checkpoint can allocate page Blobs *before* the lease head. Like a
+    // real CreateBlob, those identities remain openable across a restart.
+    objects[id] = std::make_shared<std::string>();
+    out = std::make_unique<MemorySegment>(id, objects[id], faults, frozen);
     return {};
   }
   Status CreateData(std::unique_ptr<Segment>& out) override {

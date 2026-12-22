@@ -81,16 +81,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(neofs_c PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/c_api/exports.map")
   set_property(TARGET neofs_c APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/c_api/exports.map")
 endif()
-add_library(neofs_metadata STATIC src/index/page.cc src/index/page_view.cc src/index/delta.cc src/index/directory.cc
+add_library(neofs_metadata_core OBJECT src/index/directory.cc
   src/index/direct.cc src/index/aligned.cc src/index/recover_data.cc src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
   src/index/write_ranges.cc
   src/index/link.cc src/index/namespace_edit.cc src/index/directory_transaction/intents.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/data_blob_manager.cc src/storage/content.cc
-  src/storage/journal.cc src/storage/stripe.cc src/storage/cleaner.cc src/storage/gather.cc)
-target_include_directories(neofs_metadata PUBLIC src)
-target_link_libraries(neofs_metadata PUBLIC neofs_sdk neofs_folly)
-add_executable(neofs_metaserver src/server/main.cc src/server/shard_manager.cc src/server/space.cc src/server/telemetry.cc src/server/service.cc src/server/transaction.cc src/storage/blob.cc src/storage/shard_leases.cc)
-target_link_libraries(neofs_metaserver PRIVATE neofs_metadata Threads::Threads)
+  src/storage/tree/store.cc src/storage/tree/index.cc src/storage/tree/recovery.cc
+  src/storage/journal.cc src/storage/segment.cc)
+target_include_directories(neofs_metadata_core PUBLIC src)
+target_link_libraries(neofs_metadata_core PUBLIC neofs_sdk neofs_folly KyteStore::tree)
+add_library(neofs_metadata STATIC src/storage/commit.cc)
+target_link_libraries(neofs_metadata PUBLIC neofs_metadata_core)
+add_library(neofs_server OBJECT src/server/main.cc src/server/shard_manager.cc src/server/space.cc
+  src/server/telemetry.cc src/server/service.cc src/server/transaction.cc src/storage/blob.cc src/storage/shard_leases.cc)
+target_link_libraries(neofs_server PUBLIC neofs_sdk neofs_folly Threads::Threads)
+target_include_directories(neofs_server PRIVATE src)
+add_executable(neofs_metaserver src/storage/meta_head.cc)
+target_link_libraries(neofs_metaserver PRIVATE neofs_server neofs_metadata)
 # Retain the selected SDK layout after moving output/ to another host. A custom prefix uses the loader search path.
 foreach(profile release debug)
   cmake_path(GET CMAKE_INSTALL_PREFIX PARENT_PATH output_dir)
@@ -135,7 +142,10 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME neofs_components_ut COMMAND neofs_components_ut)
   set_tests_properties(neofs_components_ut PROPERTIES TIMEOUT 60)
-  add_library(neofs_raw_index STATIC tests/raw_index.cc)
+  # The raw stripe fault tests are intentionally excluded from both NM targets.
+  add_library(neofs_raw_index STATIC src/index/page.cc src/index/page_view.cc src/index/extent_leaf.cc src/index/delta.cc
+    tests/raw_index.cc tests/raw/batch.cc tests/raw/directory.cc
+    tests/raw/journal.cc tests/raw/commit.cc tests/raw/cleaner.cc tests/raw/gather.cc tests/raw/content.cc tests/raw/stripe.cc)
   target_link_libraries(neofs_raw_index PUBLIC neofs_metadata)
   # Exercise the decision layer without a storage engine or SDK runtime.
   add_executable(neofs_gc_policy_ut tests/gc_policy.cc)
@@ -161,6 +171,9 @@ if(BUILD_TESTING)
   add_executable(neofs_extent_index_ut tests/extent_index.cc)
   target_link_libraries(neofs_extent_index_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_extent_index_ut COMMAND neofs_extent_index_ut)
+  add_executable(neofs_extent_leaf_ut tests/extent_leaf.cc)
+  target_link_libraries(neofs_extent_leaf_ut PRIVATE neofs_raw_index)
+  add_test(NAME neofs_extent_leaf_ut COMMAND neofs_extent_leaf_ut)
   add_executable(neofs_extent_model tests/extent_model.cc)
   target_link_libraries(neofs_extent_model PRIVATE neofs_metadata)
   add_test(NAME neofs_extent_model COMMAND neofs_extent_model)
@@ -218,7 +231,7 @@ if(BUILD_TESTING)
   endforeach()
   add_test(NAME neofs_format_contract_ut COMMAND neofs_format_contract_ut)
   set_tests_properties(neofs_format_contract_ut PROPERTIES TIMEOUT 30)
-  add_executable(neofs_blob_contract_ut tests/blob_contract.cc src/storage/blob.cc src/storage/shard_leases.cc)
+  add_executable(neofs_blob_contract_ut tests/blob_contract.cc src/storage/meta_head.cc src/storage/blob.cc src/storage/shard_leases.cc)
   target_link_libraries(neofs_blob_contract_ut PRIVATE neofs_metadata)
   foreach(call change_lease batch_renew_leases create stat list_in_namespace unlink open close close_async handle_release append_with_timeout sync_meta sync_meta_async)
     target_link_options(neofs_blob_contract_ut PRIVATE "LINKER:--wrap=kytestore_blob_${call}")
@@ -261,6 +274,16 @@ if(BUILD_TESTING)
     add_test(NAME ${target} COMMAND ${target})
     set_tests_properties(${target} PROPERTIES TIMEOUT 20)
   endforeach()
+  # Isolate metadata I/O and journal encoding separately. No volatile code
+  # or runtime switch is linked into the installed server.
+  add_executable(neofs_nm_memory_trial EXCLUDE_FROM_ALL bench/volatile_head.cc)
+  target_link_libraries(neofs_nm_memory_trial PRIVATE neofs_server neofs_metadata)
+  add_executable(neofs_nm_index_trial EXCLUDE_FROM_ALL bench/volatile_head.cc bench/volatile_commit.cc)
+  target_link_libraries(neofs_nm_index_trial PRIVATE neofs_server neofs_metadata_core)
+  add_executable(neofs_blob_append_trial EXCLUDE_FROM_ALL bench/blob_append_trial.cc)
+  target_include_directories(neofs_blob_append_trial PRIVATE src)
+  target_link_libraries(neofs_blob_append_trial PRIVATE neofs_sdk)
+  add_subdirectory(bench/nm)
   add_executable(neofs_trial bench/trial.cc)
   target_link_libraries(neofs_trial PRIVATE neofs_sdk)
   add_executable(neofs_takeover_cluster tests/integration/takeover.cc)

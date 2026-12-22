@@ -195,10 +195,6 @@ Status BlobBackend::Acquire(uint64_t owner) {
   token_ = leases_.Watch(config_.shard, resource_, grant_, start + config_.lease_ms);
   return Live() ? Status{} : Error(KYTESTORE_UNAVAILABLE);
 }
-Status BlobBackend::Previous(std::unique_ptr<Segment>& out) {
-  if (!head_.low) return {};
-  return Open({head_.high, head_.low}, out);
-}
 Status BlobBackend::Open(SegmentId id, std::unique_ptr<Segment>& out) {
   if (id.high != head_.high || (id.low >> KYTESTORE_BLOB_SEQUENCE_BITS) != config_.options.namespace_id)
     return Error(KYTESTORE_CONFLICT);
@@ -285,7 +281,7 @@ void BlobBackend::Sweep(const std::set<SegmentId>& retained) {
     after = page.entries.back().name;
   }
 }
-Status BlobBackend::PublishHead(Segment& segment, const std::set<SegmentId>& retained) {
+Status BlobBackend::CommitHead(Segment& segment, const std::set<SegmentId>& retained) {
   if (!Live()) return Error(KYTESTORE_UNAVAILABLE);
   auto id = segment.Id();
   BlobId blob{id.high, id.low};

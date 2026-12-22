@@ -1,15 +1,15 @@
 #include <algorithm>
 
-#include "storage/journal.h"
+#include "journal.h"
 #include "storage/reads.h"
 
-namespace neofs {
-size_t Journal::Entries(Index::const_iterator it) const {
+namespace neofs::test {
+size_t RawJournal::Entries(Index::const_iterator it) const {
   if (auto p = dirty_.find(it->first); p != dirty_.end()) return p->second.size();
   if (auto p = deltas_.find(it->first); p != deltas_.end()) return p->second.image.size();
   return it->second.entries;
 }
-Status Journal::VisitBatch(std::span<Index::const_iterator> keys, const Visitor& consume) {
+Status RawJournal::VisitBatch(std::span<Index::const_iterator> keys, const Visitor& consume) {
   // A fill in one window could evict a hit needed in the next. Resolve resident pages
   // before any I/O, copying results out while their images are still valid. Keep
   // cursor-ordered scans on Visit, which already checks all hits within one window.
@@ -35,7 +35,7 @@ Status Journal::VisitBatch(std::span<Index::const_iterator> keys, const Visitor&
   });
   return Visit(keys, consume);
 }
-Status Journal::Visit(std::span<const Index::const_iterator> keys, const Visitor& consume, PageAccess access) {
+Status RawJournal::Visit(std::span<const Index::const_iterator> keys, const Visitor& consume, PageAccess access) {
   while (!keys.empty()) {
     auto window = keys.first(std::min<size_t>(config_.read_window, keys.size()));
     keys = keys.subspan(window.size());
@@ -122,4 +122,4 @@ Status Journal::Visit(std::span<const Index::const_iterator> keys, const Visitor
   }
   return {};
 }
-}  // namespace neofs
+}  // namespace neofs::test

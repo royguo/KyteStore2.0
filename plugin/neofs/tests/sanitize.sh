@@ -27,7 +27,7 @@ if [[ $sanitizers == *address* ]]; then flags+=(-DFOLLY_LIBRARY_SANITIZE_ADDRESS
 objects=()
 sources=("${folly_sources[@]/#/third_party/folly/}" tests/raw_index.cc src/sdk/io/local_file.cc
          src/format/superblock.cc src/protocol.cc src/index/*.cc src/index/directory_transaction/*.cc src/gc/*.cc
-         src/storage/{cleaner,content,data,data_blob_manager,gather,journal,stripe}.cc)
+         src/storage/tree/*.cc src/storage/{commit,content,data,data_blob_manager,journal,segment}.cc tests/raw/*.cc)
 for source in "${sources[@]}"; do
     object="$build/${source//\//_}.o"
     extra=()
@@ -43,7 +43,7 @@ export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 sdk_lib="$sdk/lib"
 if [[ -f "$sdk/libs/libkytestore_sdk.so" ]]; then sdk_lib="$sdk/libs"; fi
 "$compiler" "${flags[@]}" -c src/components/fanout.cc -o "$build/sdk_fanout.o"
-sdk_dispatch=("$build/sdk_fanout.o" -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkytestore_sdk)
+sdk_dispatch=("$build/sdk_fanout.o" -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkyte_tree -lkytestore_sdk)
 "$compiler" "${flags[@]}" tests/sdk/rename.cc "$build/src_protocol.cc.o" "${sdk_dispatch[@]}" -o "$build/rename"
 "$build/rename"
 "$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/transaction.cc "${objects[@]}" \

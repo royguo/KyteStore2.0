@@ -32,7 +32,8 @@ Status FileSystem::LocalMove(const Request& r, Tables& t, bool defer) {
     if (!Local(dest->inode) || IsStriped(dest->inode)) return Error(KYTESTORE_UNSUPPORTED);
     removed = dest->inode;
     if (moved.directory) {
-      if (intents_.ParentInUse(removed) || !Empty(removed)) return Error(KYTESTORE_BUSY);
+      if (intents_.ParentInUse(removed)) return Error(KYTESTORE_BUSY);
+      if (auto empty = RequireEmpty(removed); !empty.ok()) return empty;
       s = t.Drop(kDirectoryTimes, removed);
       if (!s.ok()) return s;
     } else {

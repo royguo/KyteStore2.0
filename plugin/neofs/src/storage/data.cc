@@ -207,7 +207,7 @@ Status DataLog::Gather(std::span<ContentRead> requests) {
     } else
       requests[misses++] = req;
   }
-  return journal_.ReadContents(requests.first(misses), true, &sources);
+  return journal_.ReadContents(requests.first(misses), sources);
 }
 Status DataLog::StartFlush(WriteGroup& writes) {
   for (auto& writers : streams_) {

@@ -12,12 +12,14 @@ class DeltaPlan {
   // bytes turn into immutable extents. Only that substitution is allowed before Encode.
   DeltaPlan(const CompactPage& before, const Page& after);
   size_t Bytes(const PageKey& key) const;
+  void AppendTo(Encoder& e, const PageKey& key) const;
   std::string Encode(const PageKey& key) const;
 
  private:
   struct Edit {
-    std::string name;      // Own deleted names independently of the cache entry.
-    const Record* record;  // Borrowed after-image record, null for a deletion.
+    std::string name;                         // Own deleted names independently of the cache entry.
+    const Record* record;                     // Both pointers null means deletion.
+    const ExtentLeaf::Row* extent = nullptr;  // Borrowed final embedded value, never a pending payload.
   };
   std::vector<Edit> edits_;  // Changed positions in original cursor order.
 };

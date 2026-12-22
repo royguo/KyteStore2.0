@@ -17,11 +17,12 @@ class BlobBackend final : public LeasedBackend {
   Status Previous(std::unique_ptr<Segment>& out) override;
   Status Open(SegmentId id, std::unique_ptr<Segment>& out) override;
   Status RecoverData(SegmentId id, std::unique_ptr<Segment>& out) override;
-  Status Create(std::unique_ptr<Segment>& out) override { return Allocate(false, out); }
+  Status Create(std::unique_ptr<Segment>& out) override;
   Status CreateData(std::unique_ptr<Segment>& out) override { return Allocate(true, out); }
 
  private:
   Status PublishHead(Segment& segment, const std::set<SegmentId>& retained) override;
+  Status CommitHead(Segment& segment, const std::set<SegmentId>& retained);
   Status Allocate(bool data, std::unique_ptr<Segment>& out);
   void Sweep(const std::set<SegmentId>& retained);
   const kytestore::Sdk& sdk_;        // Outlives all segment handles and heartbeats.

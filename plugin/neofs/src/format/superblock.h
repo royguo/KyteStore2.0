@@ -8,7 +8,8 @@ class Sdk;
 namespace neofs::format {
 inline constexpr uint16_t kVersion = 9;
 inline constexpr uint16_t kReplicas = kDefaultReplication;
-inline constexpr uint8_t kSegmentVersion = 21;
+// Owners writing KyteTree must reject old stripe journals before acquiring a shard.
+inline constexpr uint8_t kSegmentVersion = 22;
 inline constexpr size_t kSuperblockBytes = 68;
 
 inline bool ValidRpcMergeFileSizeUpperLimit(uint32_t n) {

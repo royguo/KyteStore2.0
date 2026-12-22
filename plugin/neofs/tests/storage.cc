@@ -6,8 +6,8 @@
 #include <thread>
 
 #include "index/delta.h"
-#include "index/probe.h"
 #include "memory.h"
+#include "raw/probe.h"
 #include "sdk/runtime.h"
 #include "storage/reads.h"
 #include "storage/renewal.h"
@@ -226,7 +226,7 @@ static void SharedJournalWorkers() {
       requests.push_back({{handle.Id(), 0, 4}, &out[i]});
       data.emplace(handle.Id(), &handle);
     }
-    OK(journal.ReadContents(requests, true, &data));
+    OK(journal.ReadContents(requests, data));
     for (unsigned i = 0; i < lanes; ++i) {
       CHECK(out[i] == std::string(4, char(shard * lanes + i + 1)));
       CHECK(handles[i].calls == 1);
@@ -556,7 +556,7 @@ static void MultiBatchCheckpoint() {
   }
   {
     Parents parents(c.shard);
-    Journal journal(c, disk);
+    RawJournal journal(c, disk);
     OK(journal.Recover(parents, {}));
     CHECK(journal.Metrics().relocated_bytes >= count * kMaxFileBytes);
     CHECK(parents.Links().size() == count + 1);

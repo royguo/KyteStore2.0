@@ -12,6 +12,15 @@ static constexpr uint16_t kDirectoryTag = UINT16_MAX;
 static constexpr size_t kExtentBytes = 8 + 5;  // Low Blob ID and 40-bit offset.
 static_assert(kNameLimit <= UINT8_MAX && kMaxFileBytes < kDirectoryTag);
 static_assert(kPageHeader + 2 + 10 + 2 + 2 * kNameLimit + kExtentBytes <= kPageBytes);
+Page::Rows& Page::Materialize() const { return data_.emplace<Rows>(ExpandExtents(Edits()->Image())); }
+Page::Rows Page::ExpandExtents(const ExtentLeaf& leaf) {
+  Rows rows;
+  rows.reserve(leaf.size());
+  for (const auto& row : leaf.Rows())
+    rows.emplace(NumberKey(leaf.Owner(), row.block), Record{kExtents, false, std::string(row.Value()), true});
+  return rows;
+}
+
 uint64_t NameBits(uint64_t rank, size_t entries) {
   // Shard routing and hash splits can fix the low and high bits respectively. Mix the whole rank
   // before selecting independent bits. Dense leaves use fewer probes to avoid saturating the filter.
@@ -22,6 +31,7 @@ uint64_t NameBits(uint64_t rank, size_t entries) {
   return bits;
 }
 uint64_t NameFilter(const Page& page) {
+  if (auto* edit = page.Edits()) return page.empty() ? 0 : NameBits(edit->Image().Owner(), page.size());
   uint64_t filter = 0;
   for (const auto& [pos, record] : page) filter |= NameBits(pos.rank, page.size());
   return filter;
@@ -53,6 +63,11 @@ size_t RecordBytes(const Record& record) {
 }
 size_t PageBytes(const PageKey& key, const Page& page) {
   size_t size = kPageHeader + key.low.name.size();
+  if (auto* edit = page.Edits()) {
+    auto& leaf = edit->Image();
+    if (leaf.size()) size += NameBytes(key.low.name, NumberKey(leaf.Owner(), leaf.Rows().front().block).name);
+    return size + leaf.BodyBytes();
+  }
   std::string_view previous = key.low.name;
   for (const auto& [pos, r] : page) {
     size += NameBytes(previous, pos.name) + RecordBytes(r);
@@ -61,15 +76,21 @@ size_t PageBytes(const PageKey& key, const Page& page) {
   return size;
 }
 size_t PayloadBytes(const Page& page) {
+  if (page.Edits()) return 0;
   size_t size = 0;
   for (const auto& [pos, r] : page)
     if (r.External()) size += kItemHeader + r.Size();
   return size;
 }
+void EncodeEmbedded(Encoder& e, Inode id, std::string_view value) {
+  e.VarUInt(id);
+  e.U16(value.size() | 0x8000U);
+  e.bytes.append(value);
+}
 void EncodeRecord(Encoder& e, const Record& r) {
+  if (r.embedded) return EncodeEmbedded(e, r.inode, std::get<std::string>(r.data));
   e.VarUInt(r.inode);
-  e.U16(r.directory ? kDirectoryTag : r.Size() | (r.embedded ? 0x8000U : 0U));
-  if (r.embedded) e.bytes.append(std::get<std::string>(r.data));
+  e.U16(r.directory ? kDirectoryTag : r.Size());
   if (r.External()) {
     const auto& ref = std::get<Payload>(r.data);
     e.U64(ref.segment.low);
@@ -102,19 +123,43 @@ bool DecodeRecord(Decoder& d, RecordView& record, SegmentId segment, uint64_t of
   }
   return d.Left() || d.Done();
 }
-std::string EncodePage(const PageKey& key, const Page& page) {
-  Encoder e;
-  e.bytes.reserve(PageBytes(key, page));
+void AppendPage(Encoder& e, const PageKey& key, const Page& page) {
   e.U64(key.directory);
   e.U8(key.low.name.size());
   e.bytes.append(key.low.name);
   e.U16(page.size());
+  if (auto* edit = page.Edits()) {
+    const auto& leaf = edit->Image();
+    const auto& rows = leaf.Rows();
+    if (rows.empty()) return;
+    // The first record may have an empty or unrelated page boundary.
+    auto previous = rows.front().block;
+    EncodeName(e, key.low.name, NumberKey(leaf.Owner(), previous).name);
+    EncodeEmbedded(e, kExtents, rows.front().Value());
+    // All remaining names share the type byte and owner. Emit only the
+    // differing big-endian suffix of the block number, exactly as EncodeName.
+    for (size_t i = 1; i < rows.size(); ++i) {
+      const auto& row = rows[i];
+      const auto suffix = 8 - std::countl_zero(previous ^ row.block) / 8;
+      e.U8(17 - suffix);
+      e.U8(suffix);
+      for (int j = suffix; j; --j) e.U8(row.block >> ((j - 1) * 8));
+      EncodeEmbedded(e, kExtents, row.Value());
+      previous = row.block;
+    }
+    return;
+  }
   std::string_view previous = key.low.name;
   for (const auto& [pos, r] : page) {
     EncodeName(e, previous, pos.name);
     EncodeRecord(e, r);
     previous = pos.name;
   }
+}
+std::string EncodePage(const PageKey& key, const Page& page) {
+  Encoder e;
+  e.bytes.reserve(PageBytes(key, page));
+  AppendPage(e, key, page);
   return std::move(e.bytes);
 }
 bool DecodePage(std::string_view data, PageKey& key, Page& page, SegmentId segment, uint64_t offset) {

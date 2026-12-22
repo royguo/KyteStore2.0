@@ -1,0 +1,58 @@
+#pragma once
+
+#include <optional>
+
+#include "index/inode_usage.h"
+#include "index/parents.h"
+#include "kytestore/tree/tree.h"
+#include "storage/tree/store.h"
+
+namespace neofs::metadata {
+// Values stay in the existing file/extent codecs. Numeric keys have one
+// type byte followed by two big-endian numbers. Names keep their full bytes
+// after the (parent, reversed hash) tuple, so collisions remain distinct.
+// Reserve a bounded fraction for immutable Data Blob reads. Very small
+// experimental owners still have room for one hot data block.
+inline uint64_t ContentBudget(const Config& config) {
+  return config.cache_pages ? std::max<uint64_t>(kPageBytes, uint64_t(config.cache_pages) * kPageBytes / 8) : 0;
+}
+using Edits = std::map<PageKey, std::optional<Record>>;
+using Results = kytestore::tree::ReadView::Results;
+class Index {
+ public:
+  Index(const Config& config, Backend& backend, Stats& stats, DataBlobManager& grants,
+        std::unique_ptr<Segment> previous);
+  Status Open(Parents& parents, uint64_t& next, InodeUsage& usage, uint64_t confirmed);
+  Status Activate();
+  Status Lookup(Inode table, const Position& pos, Record& out);
+  Status Probe(std::span<const PageKey> keys, std::vector<std::optional<Record>>& out);
+  Status Floors(std::span<const Position> keys, Results& out);
+  Status Scan(Inode table, const Position& begin, size_t limit, ScanRows& rows, bool exclusive = false,
+              const Position* through = nullptr);
+  Status Stage(const Edits& edits, const std::set<PageKey>& directories, const std::map<Inode, int64_t>& names,
+               bool preview);
+  Status Commit(uint64_t next, InodeUsage usage, uint32_t mutations);
+  Status Checkpoint();
+  SegmentId Head() const { return store_->Head(); }
+  kytestore::tree::Statistics Usage() const { return tree_->Stats(); }
+
+ private:
+  Status Visible(kytestore::tree::ReadView&);
+  Status Rebuild(Parents& parents, uint64_t next);
+  void Observe();
+  const Config& config_;                           // Borrowed until the owning journal closes.
+  Stats& stats_;                                   // Shared with the storage adapter on the same FIFO.
+  DataBlobManager& grants_;                        // Restored before authorizing any cleanup.
+  std::shared_ptr<Store> store_;                   // One fenced backend for this shard.
+  std::unique_ptr<kytestore::tree::Tree> tree_;    // Sole metadata WAL and page directory.
+  kytestore::tree::WriteBatch group_;              // Successful edits awaiting one data barrier.
+  std::optional<kytestore::tree::ReadView> view_;  // Lazily constructed when another operation follows a Stage.
+  size_t applied_ = 0;                             // Number of pending edits reflected in view_.
+  size_t pending_bytes_ = 0;                       // Admission estimate before changing grouped state.
+  std::map<SegmentId, bool> catalog_;              // Deletes take effect only after a confirmed commit.
+  static constexpr char kState = 0;                // Allocator high watermark and logical usage.
+  static constexpr char kRemote = 12;              // Nonzero directory entry counts for remote striped parents.
+  static constexpr char kEdge = 11;                // Local directory bindings, separate from remote parent links.
+  std::map<SegmentId, bool> stream_changes_;       // Grant transitions held through pre-commit checkpoints.
+};
+}  // namespace neofs::metadata

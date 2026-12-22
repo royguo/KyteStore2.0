@@ -244,29 +244,29 @@ typedef struct {
 
 typedef struct {
   uint64_t pages;                  // Live metadata pages across all index types.
-  uint64_t tail_bytes;             // Published bytes in the current segment, including obsolete versions.
-  uint64_t live_bytes;             // Live metadata, including inline contents and headers.
-  uint64_t page_reads;             // Page lookup misses, including inode checks during Data GC.
+  uint64_t tail_bytes;             // Published head bytes including the manifest and WAL.
+  uint64_t live_bytes;             // Encoded live bases and deltas, including inline contents.
+  uint64_t page_reads;             // Base and delta fragments fetched from storage.
   uint64_t read_ranges;            // Number of physical extents submitted across demand read calls.
   uint64_t gap_bytes;              // Extra bytes read to join adjacent extents.
   uint64_t read_calls;             // Demand Blob SDK PRead and MultiPRead groups, excluding retries.
-  uint64_t page_hits;              // Demand reads satisfied by the cache.
+  uint64_t page_hits;              // Point probes in batches served without a storage read.
   uint64_t appends;                // Successful journal appends excluding checkpoint outputs.
   uint64_t syncs;                  // Successful journal Sync calls excluding checkpoint outputs.
   uint64_t mutations;              // Committed namespace or file changes, including those folded into a GC.
-  uint64_t collections;            // Completed space-driven segment replacements since startup.
-  uint64_t copied_bytes;           // Bytes written by space-driven GC, including the triggering change.
+  uint64_t collections;            // KyteTree checkpoint publications since mount.
+  uint64_t copied_bytes;           // Bytes written for checkpoint pages and replacement heads.
   uint64_t replay_bytes;           // Length of the previous head on startup.
   uint64_t segments;               // Published Meta Blob count including the active head.
   uint64_t storage_bytes;          // Bytes in reachable Meta Blobs, before replication.
-  uint64_t checkpoint_bytes;       // Bytes written for the current checkpoint, including references.
-  uint64_t recovery_page_bytes;    // Additional bytes for directory parents and delta base images.
+  uint64_t checkpoint_bytes;       // Head header, segment map and manifest bytes.
+  uint64_t recovery_page_bytes;    // Additional page bytes read during tree recovery.
   uint64_t relocation_read_bytes;  // Page and content read bytes for relocation, including coalescing gaps.
   uint64_t relocated_bytes;        // Previously committed page and content bytes copied during recovery or cleaning.
-  uint64_t delta_pages;            // Pages with durable deltas, pinned inside the cache budget.
-  uint64_t delta_records;          // Number of delta records in confirmed foreground stripes.
-  uint64_t delta_bytes;            // Encoded delta records, including the tag and length.
-  uint64_t append_us;              // Time in normal stripe serialization to Blob and Append, in microseconds.
+  uint64_t delta_pages;            // Leaves with at least one persisted delta.
+  uint64_t delta_records;          // Persisted delta page frames since opening the tree.
+  uint64_t delta_bytes;            // Encoded bytes of persisted delta frames.
+  uint64_t append_us;              // Time spent appending WAL frames, in microseconds.
   uint64_t sync_us;                // Normal foreground Blob Sync time, in microseconds.
   uint64_t read_us;                // Demand miss service time including page checks, in microseconds.
   uint64_t recovery_us;            // Startup through publication of a new lease head, in microseconds.
@@ -298,5 +298,5 @@ typedef struct {
   uint64_t data_gc_us;        // Time spent on data scan and staging in microseconds, excluding the durability barrier.
   uint64_t gc_sweep_unlinks;  // Segment names removed after publication, including old heads.
   uint64_t gc_sweep_errors;   // List or unlink failures during best-effort cleanup since backend startup.
-  uint64_t appended_bytes;    // Cumulative normal foreground stripes, including frame envelopes.
+  uint64_t appended_bytes;    // Cumulative appended WAL bytes including frame headers.
 } neofs_stats_t;

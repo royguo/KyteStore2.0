@@ -65,10 +65,8 @@ std::span<ContentRead> Journal::CacheMisses(std::span<ContentRead> requests) {
   }
   return requests.first(misses);
 }
-Status Journal::ReadContents(std::span<ContentRead> requests, bool demand, const std::map<SegmentId, Segment*>* data) {
-  const size_t header = data ? kDataHeader : kItemHeader;
-  // DataLog filters its misses before opening immutable Data Blobs.
-  if (demand && !data) requests = CacheMisses(requests);
+Status Journal::ReadRecords(std::span<ContentRead> requests, bool demand, const std::map<SegmentId, Segment*>& data,
+                            size_t header, uint64_t budget) {
   if (requests.empty()) return {};
   auto start = demand ? Micros() : 0;
   std::sort(requests.begin(), requests.end(), [](const ContentRead& a, const ContentRead& b) {
@@ -84,7 +82,7 @@ Status Journal::ReadContents(std::span<ContentRead> requests, bool demand, const
     auto pending = requests;
     while (!pending.empty() && wave.size() < parallelism) {
       const auto id = pending.front().ref.segment;
-      auto& read = wave.emplace_back(data ? *data->at(id) : Source(id));
+      auto& read = wave.emplace_back(*data.at(id));
       // Apply the window to physical ranges, not names. One contiguous run can span an entire
       // SDK batch. Bound cleaner scratch even when a checkpoint gathers across many leaves.
       auto& ranges = read.ranges;
@@ -144,7 +142,7 @@ Status Journal::ReadContents(std::span<ContentRead> requests, bool demand, const
         size_t end = i + 1;
         bool admit = window[i].admit;
         while (end < count && ref == window[end].ref) admit |= window[end++].admit;
-        if (demand && admit) CacheContent(ref, bytes);
+        if (demand && admit) contents_.Put(ref, bytes, budget);
         if (ref.length == range->length && end == i + 1 && !window[i].count) {
           *window[i].out = std::move(*range->out);
           ++i;
@@ -155,47 +153,6 @@ Status Journal::ReadContents(std::span<ContentRead> requests, bool demand, const
     }
   }
   if (demand) stats_.read_us += Micros() - start;
-  return {};
-}
-// With no victim chosen yet, a staged update only needs its new contents and page image.
-// After segment selection add precisely the existing extents that must be relocated.
-size_t Journal::CheckpointBytes(const PageKey& key, const Page& page, const std::set<SegmentId>* keep) {
-  size_t bytes = kItemHeader + PageBytes(key, page);
-  for (const auto& [pos, record] : page) {
-    if (!record.External()) continue;
-    const auto* ref = std::get_if<Payload>(&record.data);
-    if (!ref || (keep && !keep->contains(ref->segment))) bytes += kItemHeader + record.Size();
-  }
-  return bytes;
-}
-
-// A foreground write preserves every immutable extent. A checkpoint moves only contents whose
-// source will be retired. Keeping the descriptor never requires reading the file bytes.
-size_t Journal::CollectContents(const std::set<SegmentId>* keep, Page& page, std::vector<Record*>& pending) {
-  size_t bytes = 0;
-  for (auto& [pos, r] : page) {
-    if (!r.External()) continue;
-    if (auto ref = std::get_if<Payload>(&r.data); ref && (!keep || keep->contains(ref->segment))) continue;
-    pending.push_back(&r);
-    bytes += kItemHeader + r.Size();
-  }
-  return bytes;
-}
-Status Journal::WriteContents(Stripe& stripe, std::vector<Record*>& pending) {
-  if (pending.empty()) return {};
-  // Batch creates allocate consecutive inodes. Keep their contents contiguous even across hash splits.
-  std::sort(pending.begin(), pending.end(), [](auto a, auto b) { return a->inode < b->inode; });
-  std::vector<ContentRead> old;
-  for (auto* r : pending) {
-    if (auto ref = std::get_if<Payload>(&r->data)) {
-      if (keep_contents_) return Error(KYTESTORE_INTERNAL);
-      auto source = *ref;
-      old.push_back({source, &r->data.emplace<std::string>()});
-    }
-  }
-  auto s = ReadContents(old, false);
-  if (!s.ok()) return s;
-  for (auto* r : pending) r->data = stripe.AddPayload(std::get<std::string>(r->data));
   return {};
 }
 }  // namespace neofs

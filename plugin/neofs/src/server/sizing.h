@@ -3,7 +3,7 @@
 #include <limits>
 #include <optional>
 
-#include "index/page.h"
+#include "index/rows.h"
 #include "resources.h"
 #include "storage/segment.h"
 

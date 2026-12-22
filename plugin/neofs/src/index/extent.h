@@ -1,6 +1,6 @@
 #pragma once
 
-#include "index/page.h"
+#include "index/rows.h"
 
 namespace neofs {
 // One mapping covers full blocks and at most one short final block. The key

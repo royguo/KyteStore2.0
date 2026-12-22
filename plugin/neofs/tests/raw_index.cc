@@ -73,7 +73,7 @@ Status RawIndex::Rename(const Request& r, const Changes* prefetched) {
     changes[source] = std::move(page);
   other.emplace(std::move(target), record);
   Split(std::move(dest), std::move(other), changes, PayloadLimit(config_.capacity));
-  auto s = journal_.Stage(std::move(changes), Journal::Edit::Move);
+  auto s = journal_.Stage(std::move(changes), RawJournal::Edit::Move);
   if (s.ok() && record.directory) {
     if (removed) parents_.Erase(removed);
     parents_.Move(record.inode, r.destination);

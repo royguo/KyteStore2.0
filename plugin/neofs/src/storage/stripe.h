@@ -2,10 +2,12 @@
 
 #include "codec.h"
 #include "index/inode_usage.h"
+#include "index/page.h"
 #include "kytestore/c/blob.h"
 #include "storage/segment.h"
 
 namespace neofs {
+class DeltaPlan;
 // A location always refers directly to an immutable page image. Checkpoints never link to older checkpoints.
 struct Location {
   // These widths apply only to the resident index. Durable values are validated at full width before
@@ -33,14 +35,12 @@ struct Location {
   size_t MovingBytes(const std::set<SegmentId>& keep) const;
   size_t Stored() const { return kItemHeader + bytes + payload; }
 };
-inline constexpr size_t kStripeBytes = 1u << 20;
 inline constexpr size_t kHeader = 16;
 // Frame kind, three placement IDs, allocator cursor, linked file count and 128-bit length sum.
 inline constexpr size_t kFixed = kHeader + 1 + 6 + 8 + 8 + 16;
 enum class Frame : uint8_t { Part = 1, Last, Commit };
 enum class Item : uint8_t { Page = 1, Reference, Delta, Payload };
 
-inline Status Corrupt() { return Error(KYTESTORE_CORRUPTION); }
 inline constexpr size_t kSourceBytes = 8 + 4;
 inline size_t RefBytes(const PageKey& key, size_t sources) {
   return 1 + 8 + 4 + key.low.name.size() + 16 + 8 + 4 + 1 + 2 + 4 + 8 + 1 + kSourceBytes * sources;
@@ -62,7 +62,7 @@ class Stripe {
   Payload AddPayload(std::string_view bytes);
   Location Add(std::string_view page, bool has_dirs, uint16_t entries, uint64_t filter);
   Location Add(const PageKey& key, const Page& page);
-  void Delta(std::string_view bytes);
+  void Delta(const PageKey& key, const DeltaPlan& plan);
   void Reference(const PageKey& key, const Location& loc);
   Status Flush(Segment& segment, Frame kind);
 

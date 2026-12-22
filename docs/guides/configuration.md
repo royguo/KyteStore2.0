@@ -160,3 +160,22 @@ For the C accessors, first query with a null buffer and zero capacity. The requi
 ## Size the Blob SDK
 
 Set `cpu-budget` and `max-memory-bytes` on the Blob SDK. Leave `max-inflight-rpcs` at zero for automatic sizing. With a CPU budget the SDK allows 32 physical CS RPCs per resolved IO worker, capped at 4,096 and one per 2 MiB of managed memory. Without a CPU budget the default is 128. A positive override applies across the SDK's handles and disks. Control and Peer RPCs have separate limits. Compare the effective configuration with the current and peak in-flight counters before increasing the limit.
+
+## Inspect KyteTree settings
+
+Run `kyte_tree_bench --dump-config=json` in a build with Photon and benchmarks enabled. The [local metadata driver](../../tools/bench_tool/README.md#kytetree-local-metadata) shares its tree settings with `kytestore::tree::Options`. Use `--memory-bytes` for decoded pages and `--cpus` for the SDK runtime in the driver. Reserve at least eight pages. Include snapshot, routing and recovery memory separately when sizing the process. Keep `--page-bytes` unchanged when reopening an existing tree.
+
+The local driver accepts `--batch-blocks` from 1 to 4,096, with a default of 256. Use `--interval=0` if the batch size does not divide the sampling interval. A larger batch amortizes one durable WAL sync over more operations and increases the latency of a single commit. Increasing `--checkpoint-bytes` reduces repeated page writes under random overwrites and permits a longer WAL replay after failure. Dirty memory can still trigger an earlier checkpoint.
+
+The [KyteTree Blob backend](../../src/core/kytetree/README.md#choose-a-storage-backend) takes an
+existing SDK, namespace ID and tree name. Register `kytestore::tree::BlobOptions` alongside the tree
+options. The SDK owns the worker and RPC budgets. The tree's page budget does not cap process RSS.
+
+| Registry key | API field | Default | Scope |
+| --- | --- | --- | --- |
+| `tree-lease-ms` | `lease_ms` | 30,000 ms | Exclusive MS lease, 300 to 86,400,000 ms. Renew every third of the TTL. |
+| `tree-replicas` | `replicas` | 3 | Copies of new metadata Blobs, 1 to 64. Existing Blobs retain their original layout. |
+
+Run `./nm_bench.sh --tree=local --dump-config=json` from `plugin/neofs` to check the effective
+settings offline. The [paired replay](../../plugin/neofs/bench/nm/README.md#compare-kytetree-backends)
+uses `--tree=both` with a disposable cluster. The default `--tree=off` runs only the NM benchmark.

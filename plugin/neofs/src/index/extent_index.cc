@@ -29,26 +29,21 @@ Status ExtentIndex::Seek(Journal& journal, Inode id, const FileExtent& first, ui
 
   // Seek straight to the leaf containing the predecessor of the requested
   // block. Hold only one decoded leaf even for a highly fragmented file.
-  const auto key = NumberKey(id, cursor / kMaxFileBytes);
-  const auto& pages = journal.Pages();
-  auto page = pages.upper_bound({kExtents, key});
-  if (page != pages.begin() && std::prev(page)->first.directory == kExtents) --page;
+  Tables tables(journal, Tables::Access::Scan);
+  uint64_t from = std::max<uint64_t>(1, cursor / kMaxFileBytes), floor = 0;
+  std::string value;
+  auto prior = tables.Floor(id, from, floor, value);
+  if (prior.ok())
+    from = floor;
+  else if (prior.code != KYTESTORE_NOT_FOUND)
+    return prior;
   uint64_t next = first.End();
-  for (; page != pages.end() && page->first.directory == kExtents && page->first.low.rank <= id; ++page) {
-    Page scratch;
-    PageView view;
-    auto s = journal.View(page->first, scratch, view);
-    if (!s.ok()) return s;
-    const auto& rows = view.Rows(scratch);
-    auto row = rows.upper_bound(key);
-    if (row != rows.begin() && std::prev(row)->first.rank == id) --row;
-    for (; row != rows.end() && row->first.rank == id; ++row) {
-      const auto& [pos, record] = *row;
-      const auto* bytes = std::get_if<std::string>(&record.data);
-      if (!NumericKey(pos.name) || !bytes || record.inode != kExtents || !record.embedded) return InvalidExtent();
-      const auto block = NumberAt(pos.name, 9);
+  for (;;) {
+    std::vector<std::pair<uint64_t, std::string>> rows;
+    if (auto s = tables.Scan(kExtents, id, from, rows, kMaxBatch); !s.ok()) return s;
+    for (auto& [block, bytes] : rows) {
       FileExtent run;
-      if (!block || block < next || !run.Decode(block, *bytes) || !run.Fits(size)) return InvalidExtent();
+      if (!block || block < next || !run.Decode(block, bytes) || !run.Fits(size)) return InvalidExtent();
       next = run.End();
       const uint64_t begin = block * kMaxFileBytes;
       const uint64_t end = begin + run.length;
@@ -64,6 +59,8 @@ Status ExtentIndex::Seek(Journal& journal, Inode id, const FileExtent& first, ui
         return {};
       }
     }
+    if (rows.size() < kMaxBatch) break;
+    from = rows.back().first + 1;
   }
   if (data) return Error(KYTESTORE_NOT_FOUND);
   result = cursor;

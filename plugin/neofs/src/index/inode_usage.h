@@ -1,7 +1,7 @@
 #pragma once
 
 #include "codec.h"
-#include "index/page.h"
+#include "index/rows.h"
 
 namespace neofs {
 // Shared prefix of every inode encoding. Accounting never decodes the extent
