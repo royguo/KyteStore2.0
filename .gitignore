@@ -18,6 +18,8 @@ __pycache__/
 core
 core.*
 !/src/sdk/core/
+!/src/core/
+!/tests/ut/core/
 # Test runs write disposable output.
 /tests/**/results/
 

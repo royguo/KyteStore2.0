@@ -163,6 +163,7 @@ add_library(kytestore_sdk SHARED
   src/sdk/core/blob_read_queue.cc src/sdk/core/blob_pread.cc src/sdk/core/blob_multipread.cc src/sdk/core/blob_read_columns.cc src/sdk/core/blob_reader.cc
   src/sdk/core/blob_recovery_read.cc src/sdk/core/blob_read_batch.cc src/sdk/core/blob_read_maps.cc)
 add_library(KyteStore::sdk ALIAS kytestore_sdk)
+add_subdirectory(src/core/kytetree)
 target_compile_features(kytestore_sdk PUBLIC cxx_std_17)
 target_include_directories(kytestore_sdk PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<BUILD_INTERFACE:${kyte_version_include}>
@@ -493,7 +494,7 @@ if(KYTE_ENABLE_SPDK)
     PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
   install(TARGETS kytestore_chunkserver RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(TARGETS chunk_tools kyte_chunk_demo kyte_spdk_demo RUNTIME DESTINATION ${KYTE_INSTALL_TOOLSDIR})
-  add_custom_target(kytestore_bundle_targets DEPENDS kytestore_chunkserver chunk_tools kytestore_client kytestore_sdk kyte_chunk_demo kyte_spdk_demo)
+  add_custom_target(kytestore_bundle_targets DEPENDS kyte_tree kytestore_chunkserver chunk_tools kytestore_client kytestore_sdk kyte_chunk_demo kyte_spdk_demo)
   if(TARGET kytestore_coordinator)
     add_dependencies(kytestore_bundle_targets kytestore_coordinator kytestore_metaserver)
   endif()

@@ -190,3 +190,20 @@ Preloading creates existing names and receipts through the service, closes those
 Select `--workloads create_contended` to send four independent operations per name. Throughput in this scenario counts all durable decisions. The `created` and `already_exists` columns distinguish successful creates from rejected operations. After timing, a peer verifies every binding and replays every operation. Startup contracts also drop a successful Create reply, reopen the catalog on fresh adapters and verify that a previously rejected operation stays rejected after the name is released.
 
 The MS comparison also accepts `--workloads delete prepare_group commit_group`. Each sample owns a different Blob and times one acknowledged service call. Preparation times a successor of an active Group. Commit publishes a staged initial Group. The fixture creates the physical identities before timing. FDB profiles distinguish exact-key insertion probes from reads that resolve a stored receipt.
+
+## KyteTree local metadata
+
+With Photon and `KYTE_BUILD_BENCHMARKS=ON` in a configured build, use an existing local disk directory for `$scratch` and a new directory for `$results`. The Python 3 driver runs three repetitions of each case.
+
+```sh
+cmake --build "$build" --target kyte_tree_bench
+python3 tools/bench_tool/kyte_tree/run.py "$build/kyte_tree_bench" "$scratch" "$results"
+```
+
+The [KyteTree](../../src/core/kytetree/README.md) driver starts a local SDK runtime without a cluster. Each trial owns a temporary child directory. It measures metadata for 4 KiB overwrites inside a logical 2 GiB file, sequential writes, a 16 MiB hot range, smaller batches, cache pressure and the directory operations for 16 KiB samples. The overwrite path updates extents, inode, live bytes and acknowledged offset in one durable batch. The benchmark omits file payloads and service RPCs. It verifies every mapping before and after reopening.
+
+Append `--throughput` to the Python command to run the batch and checkpoint sweep. It compares 256 and 4,096 logical overwrites per commit at both 8 MiB and 32 MiB of WAL. The two sustained runs perform 1,048,576 overwrites each to compare 1 MiB and 4 MiB flushes across multiple checkpoints. Sequential writes and namespace operations use groups of 2,048. These groups model work already available at submission. KyteTree does not delay individual commits to fill them.
+
+Inspect `medians.csv`, the effective configuration for each case and the per-run JSON lines. Throughput counts logical operations and includes the final checkpoint for writes. Latency percentiles and `batch_max_us` describe whole batches. The final drain is measured separately as `final_checkpoint_us`. Bytes per operation include WAL, copied WAL suffix, pages and manifest. The first lookup pass starts with an empty tree cache. The operating system may retain data across reopen.
+
+Run `"$build/kyte_tree_bench" --help` for individual overrides or `--dump-config=json` for the resolved settings without performing disk I/O.
