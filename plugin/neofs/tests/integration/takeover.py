@@ -82,6 +82,10 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
         last_requests = requests
         controls = snapshot["kytestore_neofs_nm_blob_control_threads"]
         handlers = snapshot["kytestore_neofs_nm_peer_workers"]
+        assert snapshot["kytestore_neofs_nm_peer_callback_threads"] == 0
+        assert 0 < snapshot["kytestore_neofs_nm_peer_peak_exchanges"] <= handlers
+        assert snapshot["kytestore_neofs_nm_peer_dispatch_total"] > 0
+        assert snapshot["kytestore_neofs_nm_peer_rejections_total"] == 0
         assert controls == 0 and handlers > 0 and snapshot["kytestore_neofs_nm_peer_active"] <= handlers
         threads = list(tasks.iterdir())
         # The CPU budget constrains aggregate execution. Management

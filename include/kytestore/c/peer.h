@@ -29,6 +29,17 @@ typedef struct {
   uint32_t pooled_outbound;     // Idle and in-use sockets reserved against the outbound cap.
   uint64_t connections_opened;  // Successful outbound TCP connects since opening this instance.
 } kytestore_peer_info_t;
+// Separate from peer_info so existing C and JNI callers retain the original ABI.
+typedef struct {
+  uint32_t connections;       // Admitted inbound sockets including idle sockets.
+  uint32_t limit;             // Maximum concurrent socket exchanges.
+  uint32_t active;            // Running or suspended exchanges.
+  uint32_t peak;              // Peak concurrent exchanges since Open.
+  uint32_t callback_threads;  // Native isolation workers, zero for cooperative callbacks.
+  uint64_t dispatched;        // One exchange may drain several ready frames.
+  uint64_t throttled;         // Times dispatch parked at the concurrency limit.
+  uint64_t rejected;          // Connection or scheduling failures before dispatch.
+} kytestore_peer_ingress_t;
 typedef struct {
   const char* data;  // SDK-owned response, may contain any bytes. Release with peer_bytes_free.
   size_t size;       // Response length in bytes.
@@ -99,6 +110,7 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_call_async(kytest
 // An in-flight renewal can still commit. The registration expires naturally unless closed first.
 // Safe from a handler. The owner must still close the handle after draining its callers.
 KYTESTORE_BLOB_API void kytestore_blob_peer_stop_heartbeat(kytestore_peer_t*);
+KYTESTORE_BLOB_API kytestore_peer_ingress_t kytestore_blob_peer_ingress(kytestore_peer_t*);
 KYTESTORE_BLOB_API kytestore_peer_info_t kytestore_blob_peer_info(kytestore_peer_t*);
 KYTESTORE_BLOB_API void kytestore_blob_peer_bytes_free(kytestore_peer_bytes_t*);
 // Stop admitting calls and wait for all application calls to return before closing. Close drains accepted asynchronous

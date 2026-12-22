@@ -52,7 +52,6 @@ Status ShardManager::Open(kytestore::PeerOptions options) {
   if (!s.ok()) return s;
   {
     std::unique_lock lock(admission_);
-    peer_workers_ = options.workers;
     info_ = peer_.Info();
     accepting_ = true;
   }

@@ -1,6 +1,8 @@
 #include <memory>
 
+#include "kytestore/config/peer.h"
 #include "protocol/topology/types.h"
+#include "sdk/core/blob_runtime.h"
 #include "sdk/peer/runtime.h"
 
 struct kytestore_peer {
@@ -28,11 +30,15 @@ static Status OpenPeer(bool shared, kytestore_blob_client_t* client, kytestore_t
                        kytestore_shard_placement_t placement, uint8_t background, kytestore_peer_handler_t handler,
                        void* context, kytestore_peer_t** out) {
   if (!client) return {KYTESTORE_CLOSED, 0};
+  const bool automatic = shared && !options.workers;
   if (!handler || !out || *out || !scope.shard_count || !scope.group.data || !scope.group.size ||
       scope.group.size > 128 || background > 1 ||
       !kyte::coordinator::topology::ValidPlacement(scope.shard_count, options.read_only, placement) ||
       !Runtime::Configure(options, background))
     return {KYTESTORE_INVALID_ARGUMENT, 0};
+  if (automatic)
+    options.workers = kytestore::config::CooperativePeerLimit(client->runtime->scheduler.Threads(),
+                                                              client->runtime->memory.Limit(), options.max_inbound);
   return Guard([&]() -> Status {
     kytestore::TopologyScope group{scope.namespace_id ? scope.namespace_id : uint16_t(KYTESTORE_DEFAULT_NAMESPACE_ID),
                                    std::string(scope.group.data, scope.group.size), scope.shard_count};
@@ -123,6 +129,9 @@ Status kytestore_blob_peer_call_async(kytestore_peer_t* peer, uint64_t id, kytes
 }
 void kytestore_blob_peer_stop_heartbeat(kytestore_peer_t* peer) {
   if (peer) peer->runtime.StopHeartbeat();
+}
+kytestore_peer_ingress_t kytestore_blob_peer_ingress(kytestore_peer_t* peer) {
+  return peer ? peer->runtime.Ingress() : kytestore_peer_ingress_t{};
 }
 kytestore_peer_info_t kytestore_blob_peer_info(kytestore_peer_t* peer) {
   return peer ? peer->runtime.Info() : kytestore_peer_info_t{};

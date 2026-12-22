@@ -78,6 +78,7 @@ class PeerConnection {
   }
   // Terminal, nonblocking withdrawal. Close still owns callback teardown and explicit Coordinator leave.
   void StopHeartbeat() const noexcept { kytestore_blob_peer_stop_heartbeat(peer_); }
+  kytestore_peer_ingress_t Ingress() const { return kytestore_blob_peer_ingress(peer_); }
   PeerInfo Info() const { return kytestore_blob_peer_info(peer_); }
   Status Call(uint64_t sdk_id, std::string_view request, std::string& response) const {
     std::string buffer;

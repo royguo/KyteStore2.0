@@ -227,6 +227,7 @@ static void SharedPeer(uint16_t coordinator, PeerOptions o) {
 #else
   assert(peer.OpenOnRuntime(sdk, group, o, echo, {{0}}).ok());
   auto id = peer.Info().sdk_id;
+  assert(peer.Ingress().active == 0 && !peer.Ingress().callback_threads);
   int partial = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -266,18 +267,78 @@ static void SharedPeer(uint16_t coordinator, PeerOptions o) {
                    },
                    {{0}})
              .ok());
+  assert(!native.Ingress().callback_threads && !native.Ingress().dispatched);
   Pending resolved;
   resolved.single = &runtime;
   assert(native.CallAsync(native.Info().sdk_id, "discover", resolved).ok());
   auto [discovered, body] = resolved.Get();
   assert(discovered.ok() && body.View() == "discover");
+  assert(native.Ingress().callback_threads == 1);
   native.Close();
+  assert(!native.Ingress().connections);
   Shutdown(sdk, o, false, true);
   Shutdown(sdk, o, true, true);
 #endif
 }
 
 #ifdef KYTE_HAS_PHOTON
+// Exhaust handler admission on a one-worker SDK. Even while every
+// callback is suspended, the IO loop must run a separate job and the
+// next ready socket must stay queued without allocating another stack.
+static void IngressBound(uint16_t coordinator, PeerOptions options, bool isolated) {
+  const auto endpoint = "127.0.0.1:" + std::to_string(coordinator);
+  Sdk sdk;
+  SdkOptions budget{endpoint, 2000};
+  budget.cpu_budget = 1;
+  budget.max_inflight_rpcs = 1;
+  budget.max_memory_bytes = 128ull << 20;
+  assert(sdk.Initialize(budget).ok());
+  BlobSdkRuntime runtime;
+  assert(sdk.GetRuntime(runtime).ok());
+  PeerConnection peer;
+  TopologyScope group{1, isolated ? "isolated-inbound" : "runtime-inbound", 1};
+  options.workers = 2;
+  options.max_per_peer = options.max_outbound = options.max_inbound = 4;
+  options.timeout_ms = 5000;
+  BlobSdkEvent saturated, progress, release;
+  std::atomic<int> entered{0};
+  auto handler = [&](auto, auto request, std::string& out) {
+    assert(runtime.CurrentWorker() == (isolated ? BlobSdkRuntime::kAnyWorker : 0));
+    if (++entered == 2) saturated.Signal();
+    assert(release.WaitFor(3s).ok());
+    out = request;
+    return Status{};
+  };
+  auto open = isolated ? peer.OpenWithBackgroundRoutes(sdk, group, options, handler, {{0}})
+                       : peer.OpenOnRuntime(sdk, group, options, handler, {{0}});
+  assert(open.ok());
+  assert(peer.Ingress().active == 0 && peer.Ingress().callback_threads == 0);
+  Pending calls[4];
+  for (auto& call : calls) assert(peer.CallAsync(peer.Info().sdk_id, "bounded", call).ok());
+  assert(saturated.WaitFor(3s).ok());
+  assert(runtime
+             .Post([&](auto code) noexcept {
+               assert(!code);
+               progress.Signal();
+             })
+             .ok());
+  assert(progress.WaitFor(1s).ok());
+  auto stats = peer.Ingress();
+  assert(entered == 2 && stats.active == 2 && stats.limit == 2 && stats.peak == 2);
+  assert(stats.callback_threads == (isolated ? 2u : 0u) && stats.throttled > 0);
+  release.Signal();
+  for (auto& call : calls) {
+    auto [status, reply] = call.Get();
+    assert(status.ok() && reply.View() == "bounded");
+  }
+  assert(entered == 4 && !peer.Ingress().rejected);
+  peer.Close();
+  options.workers = 0;
+  assert(peer.OpenOnRuntime(sdk, group, options, handler, {{0}}).ok());
+  assert(peer.Ingress().limit == 4 && !peer.Ingress().active);
+  peer.Close();
+}
+
 // Opening on a worker must not convert every independent listener into a
 // child of that worker. Park each receiver until the next one is running
 // so the test checks placement without relying on load or timing.
@@ -340,6 +401,7 @@ void RunAsync(uint16_t coordinator) {
   SharedPeer(coordinator, o);
 #ifdef KYTE_HAS_PHOTON
   ListenerPlacement(coordinator, o);
+  for (bool isolated : {false, true}) IngressBound(coordinator, o, isolated);
 #endif
   Pipeline(sdk, o);
   IndependentPeers(sdk, o);

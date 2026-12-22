@@ -50,7 +50,15 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   if (auto s = runtime_.GetStats(runtime); !s.ok()) return s;
   metrics.Gauge("nm_blob_io_threads", runtime.io_threads);
   metrics.Gauge("nm_blob_control_threads", runtime.control_threads);
-  metrics.Gauge("nm_peer_workers", peer_workers_);
+  const auto ingress = peer_.Ingress();
+  metrics.Gauge("nm_peer_workers", ingress.limit);
+  metrics.Gauge("nm_peer_inbound", ingress.connections);
+  metrics.Gauge("nm_peer_exchanges", ingress.active);
+  metrics.Gauge("nm_peer_peak_exchanges", ingress.peak);
+  metrics.Gauge("nm_peer_callback_threads", ingress.callback_threads);
+  metrics.Counter("nm_peer_dispatch", ingress.dispatched);
+  metrics.Counter("nm_peer_throttle", ingress.throttled);
+  metrics.Counter("nm_peer_rejections", ingress.rejected);
   {
     std::lock_guard lock(admission_);
     metrics.Gauge("nm_peer_active", active_);

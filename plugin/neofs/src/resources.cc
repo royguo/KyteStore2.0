@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <fstream>
 
+#include "kytestore/config/peer.h"
 #include "protocol.h"
 
 namespace neofs {
@@ -127,31 +128,6 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
   constexpr uint32_t kMaxSockets = 4096;  // Peer runtime limit per pool.
   auto& c = plan.connections;
   c = requested;
-  const auto mib = plan.work_bytes / (kMiB / 2);
-  if (!c.peer_workers) {
-    // SDKs register as read-only peers and never execute namespace edits.
-    // Handlers park on shard queues and storage. Keep enough frames in
-    // flight to form durable groups while earlier groups publish to MS.
-    c.peer_workers = plan.server ? std::min<uint64_t>({16, lanes * 8, mib / 64}) : 1;
-    if (c.max_inbound) c.peer_workers = std::min(c.peer_workers, c.max_inbound);
-  }
-  if (c.peer_workers > std::min<uint64_t>(16, mib / 32))
-    return {KYTESTORE_INVALID_ARGUMENT, "peer_workers requires 1..16 workers and 32 MiB per worker"};
-  if (!c.max_inbound) c.max_inbound = 16 * c.peer_workers;
-  if (c.max_inbound < c.peer_workers || c.max_inbound > kMaxSockets)
-    return {KYTESTORE_INVALID_ARGUMENT, "max_inbound must cover peer_workers and cannot exceed 4096"};
-
-  // Each NM worker can hold one synchronous participant call to the same
-  // owner. Maintenance can finish a previous decision concurrently. On the
-  // client, admitted callers and shared helpers can overlap token renewal.
-  if (!c.per_peer) {
-    c.per_peer = plan.server ? c.peer_workers + 1 : plan.max_calls + plan.parallelism;
-    if (c.max_outbound) c.per_peer = std::min(c.per_peer, c.max_outbound);
-  }
-  if (!c.max_outbound) c.max_outbound = std::max(c.per_peer, lanes * 32);
-  if (c.per_peer > c.max_outbound || c.max_outbound > kMaxSockets)
-    return {KYTESTORE_INVALID_ARGUMENT, "per_peer must fit max_outbound and both must be at most 4096"};
-
   if (c.blob_connections_per_disk > KYTESTORE_BLOB_MAX_CONNECTIONS_PER_DISK ||
       (c.blob_max_inflight_rpcs && c.blob_connections_per_disk > c.blob_max_inflight_rpcs))
     return {KYTESTORE_INVALID_ARGUMENT, "blob_connections_per_disk must fit blob_max_inflight_rpcs (maximum 65536)"};
@@ -167,6 +143,33 @@ static Status SizeConnections(const sdk::ConnectionSettings& requested, uint32_t
   // A per-disk override is also a minimum for an unspecified total.
   c.blob_max_inflight_rpcs = std::max(runtime.max_inflight_rpcs, c.blob_connections_per_disk);
   if (!c.blob_connections_per_disk) c.blob_connections_per_disk = runtime.connections_per_disk;
+  const auto mib = plan.work_bytes / (kMiB / 2);
+  if (!c.peer_workers) {
+    // SDKs register as read-only peers and never execute namespace edits.
+    // Handlers park on shard queues and storage. Keep enough frames in
+    // flight to form durable groups while earlier groups publish to MS.
+    c.peer_workers =
+        plan.server ? kytestore::config::CooperativePeerLimit(runtime.io_threads, opts.max_memory_bytes, c.max_inbound)
+                    : 1;
+    if (c.max_inbound) c.peer_workers = std::min(c.peer_workers, c.max_inbound);
+  }
+  if (c.peer_workers > std::min<uint64_t>(plan.server ? 32 : 16, mib / 32))
+    return {KYTESTORE_INVALID_ARGUMENT, "peer_workers exceeds the handler or memory budget"};
+  if (!c.max_inbound) c.max_inbound = 16 * c.peer_workers;
+  if (c.max_inbound < c.peer_workers || c.max_inbound > kMaxSockets)
+    return {KYTESTORE_INVALID_ARGUMENT, "max_inbound must cover peer_workers and cannot exceed 4096"};
+
+  // Each NM worker can hold one synchronous participant call to the same
+  // owner. Maintenance can finish a previous decision concurrently. On the
+  // client, admitted callers and shared helpers can overlap token renewal.
+  if (!c.per_peer) {
+    c.per_peer = plan.server ? c.peer_workers + 1 : plan.max_calls + plan.parallelism;
+    if (c.max_outbound) c.per_peer = std::min(c.per_peer, c.max_outbound);
+  }
+  if (!c.max_outbound) c.max_outbound = std::max(c.per_peer, lanes * 32);
+  if (c.per_peer > c.max_outbound || c.max_outbound > kMaxSockets)
+    return {KYTESTORE_INVALID_ARGUMENT, "per_peer must fit max_outbound and both must be at most 4096"};
+
   if (plan.server) {
     plan.parallelism = std::min({lanes, runtime.io_threads, c.blob_max_inflight_rpcs});
     return {};

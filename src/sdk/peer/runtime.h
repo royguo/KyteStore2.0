@@ -42,6 +42,7 @@ class Runtime {
   Status CallAsync(uint64_t destination, std::string_view request, kytestore_peer_completion_t);
   void StopHeartbeat() noexcept;
   kytestore_peer_info_t Info();
+  kytestore_peer_ingress_t Ingress() { return listener_.Inspect(); }
 
  private:
   friend class Async;
@@ -70,7 +71,7 @@ class Runtime {
   BlobCondition changed_;
   std::atomic<bool> stopping_{false};
   Worker heartbeat_;
-  std::timed_mutex refresh_;  // Single in-flight Coordinator snapshot refresh.
+  bool refreshing_ = false;  // Single in-flight Coordinator snapshot refresh.
   std::shared_ptr<const TopologySnapshot>
       routes_;                   // Cached endpoints and the matching writer index, replaced together.
   bool background_ = false;      // Fixed before listener startup. Disables synchronous discovery on both ends.

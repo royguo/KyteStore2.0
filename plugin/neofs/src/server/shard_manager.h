@@ -63,7 +63,6 @@ class ShardManager {
   // thread. Only serialize admission and retirement, never an RPC.
   std::mutex admission_;                        // Protects accepting_ and active_.
   std::condition_variable drained_;             // Only the native shutdown thread waits.
-  uint32_t peer_workers_ = 0;                   // Configured handler concurrency across all shards.
   uint64_t runtime_calls_ = 0;                  // Incoming requests admitted on this runtime, protected by admission_.
   size_t active_ = 0;                           // Admitted handlers, including suspended cross-shard calls.
   bool accepting_ = false;                      // Guarded by admission_.
