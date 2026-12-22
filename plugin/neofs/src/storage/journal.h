@@ -1,25 +1,23 @@
 #pragma once
-
 #include <chrono>
 #include <functional>
 
-#include "components/block_map.h"
 #include "components/fanout.h"
+#include "format/records.h"
+#include "index/inode_usage.h"
 #include "index/parents.h"
+#include "protocol.h"
 #include "storage/content_cache.h"
 #include "storage/data_blob_manager.h"
-#include "storage/page_cache.h"
-#include "storage/stripe.h"
+#include "storage/tree/index.h"
 #include "storage/write_group.h"
 
 namespace neofs {
-using Index = components::BlockMap<PageKey, Location, 64>;
-
 // A snapshot of retained cache charges. It excludes the routing index, scratch
 // allocations for the active request and the allocator's own bookkeeping.
 struct CacheUsage {
-  uint64_t pins;      // Non-evictable delta images, including their minimum charge.
-  uint64_t pages;     // Clean images, sparse search data and recency nodes.
+  uint64_t pins;      // Dirty bases and deltas awaiting checkpoint.
+  uint64_t pages;     // Clean KyteTree images.
   uint64_t contents;  // Immutable file buffers with both index and recency nodes.
   uint64_t Total() const { return pins + pages + contents; }
 };
@@ -46,109 +44,52 @@ struct PublishedPrefix {
   uint64_t length = 0;  // Synced EOF, excluding all tentative bytes.
 };
 
+// A shard has exactly one KyteTree. Content reads use separate Data
+// Blobs and share only the shard budget and sequencer with the tree.
 class Journal {
  public:
   Journal(const Config& config, Backend& backend, components::Fanout helpers = {})
-      : config_(config),
-        backend_(backend),
-        cache_(config.cache_pages * uint64_t{kPageBytes}),
-        helpers_(std::move(helpers)) {}
+      : config_(config), backend_(backend), helpers_(std::move(helpers)) {}
   Status Recover(Parents& parents, PublishedPrefix expected, std::function<Status()> verify = {});
-  PublishedPrefix Prefix() const { return {segment_->Id(), segment_->Size()}; }
-  // The returned page is borrowed until the next journal operation. A miss without caching uses scratch.
-  Status View(const PageKey& key, Page& scratch, PageView& page, const Changes* prefetched = nullptr);
-  using Visitor = std::function<void(const PageKey&, PageView)>;
-  // Scatter to caller-owned slots in arbitrary order. Reorders and compacts the supplied scratch space.
-  // The visitor receives the original boundary by reference. No index edits are allowed during visitation.
-  Status VisitBatch(std::span<Index::const_iterator> keys, const Visitor& consume);
-  // Group misses by segment, then visit in the original order. Callbacks must not re-enter the journal.
-  Status Visit(std::span<const Index::const_iterator> keys, const Visitor& consume,
-               PageAccess access = PageAccess::Demand);
+  metadata::Index& Rows() const { return *rows_; }
+  PublishedPrefix Prefix() const { return {Rows().Head(), stats_.tail_bytes}; }
   bool ForgetContent(const Payload& old) { return contents_.Forget(old); }
-  void CacheContent(const Payload& ref, std::string_view data) { contents_.Put(ref, data, SpareBytes()); }
-  std::span<ContentRead> CacheMisses(std::span<ContentRead>);
-  Status ReadContents(std::span<ContentRead> requests, bool demand = true,
-                      const std::map<SegmentId, Segment*>* data = nullptr);
-  Status Checkpoint();
-  uint64_t PhysicalBytes(uint64_t length) const { return backend_.PhysicalBytes(length); }
-  InodeUsage inodes;  // Shard-local totals committed in the same frame as the admitted mutations.
-  Stats& Metrics() { return stats_; }
-  Index::const_iterator Range(Inode table, const Position& key) const {
-    auto it = index_.upper_bound({table, key});
-    if (it == index_.begin() || std::prev(it)->first.directory != table) return index_.end();
-    return std::prev(it);
+  void CacheContent(const Payload& ref, std::string_view data) {
+    contents_.Put(ref, data, metadata::ContentBudget(config_));
   }
-  bool MayContain(Index::const_iterator page, const Position& pos) const;
-  size_t Entries(Index::const_iterator it) const;
-  const Index& Pages() const { return index_; }
-  // Stage all pages of one mutation or none. Later requests in the group observe earlier successful changes.
-  enum class Edit { Ordinary, Move };
-  Status Stage(Changes changes, Edit edit = Edit::Ordinary, bool preview = false);
+  std::span<ContentRead> CacheMisses(std::span<ContentRead>);
+  Status ReadContents(std::span<ContentRead> requests, const std::map<SegmentId, Segment*>& data) {
+    return ReadRecords(requests, true, data, kDataHeader, metadata::ContentBudget(config_));
+  }
+  Status Checkpoint() { return Rows().Checkpoint(); }
   Status Commit(uint32_t mutations, WriteGroup* data = nullptr);
+  uint64_t PhysicalBytes(uint64_t length) const { return backend_.PhysicalBytes(length); }
+  InodeUsage inodes;      // Shard totals in the same WAL frame as the admitted mutations.
   DataBlobManager blobs;  // Allocation and retention share the checkpoint boundary.
+  Stats& Metrics() { return stats_; }
   Backend& Storage() { return backend_; }
   uint64_t Next() const { return next_; }
   void AdvanceTo(uint64_t next) { next_ = next; }
-  CacheUsage Usage() const { return {delta_charge_, cache_.Bytes(), contents_.Bytes()}; }
+  CacheUsage Usage() const {
+    auto budget = Rows().Usage();
+    return {budget.dirty_bytes, budget.cache_bytes, contents_.Bytes()};
+  }
   const Stats& Counters() const { return stats_; }
 
- private:
+ protected:
+  Status ReadRecords(std::span<ContentRead>, bool demand, const std::map<SegmentId, Segment*>&, size_t header,
+                     uint64_t budget);
   static uint64_t Micros() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
   }
-  uint64_t CacheBytes() const { return config_.cache_pages * uint64_t{kPageBytes}; }
-  uint64_t SpareBytes() const { return CacheBytes() - delta_charge_ - cache_.Bytes(); }
-  struct Pinned {
-    CompactPage image;  // Current logical image, including all durable deltas.
-    size_t charge;      // Retained bytes including index and boundary, with a 512-byte floor.
-    size_t bytes;       // Durable image length for checkpoint admission.
-    size_t payload;     // External file bytes including item headers.
-  };
-  using Pins = std::pmr::map<PageKey, Pinned>;
-  PageView GetPage(const PageKey& key, PageAccess access);
-  void Remember(const PageKey& key, const Page& page);
-  static size_t CheckpointBytes(const PageKey& key, const Page& page, const std::set<SegmentId>* keep = nullptr);
-  static size_t CollectContents(const std::set<SegmentId>* keep, Page& page, std::vector<Record*>& pending);
-  Status WriteContents(Stripe& stripe, std::vector<Record*>& pending);
-  Status Replay(Parents& parents);
-  Status RecoverPage(const StripeReader& reader, const PageKey& key, const Location& loc, Page& page);
-  Status RecoverParents(const StripeReader& reader, Parents& parents);
-  Status Replace(bool startup);
-  Status DecodeFrame(StripeReader& reader, std::string_view body, uint64_t end, bool& complete);
-  Status ReplayDelta(const StripeReader& reader, std::string_view bytes, uint64_t offset);
-  size_t MaxDeltas() const;
-  const CompactPage* Resident(const PageKey& key) const;
-  void Materialize();
-  bool ValidRecords(const PageKey& key, const Page& page) const;
-  Status Pin(SegmentId id);
-  uint64_t ReserveCost(const PageKey& key, size_t bytes, size_t payload, size_t entries) const;
-  Segment& Source(SegmentId id) const;
-  bool Fits(uint64_t bytes) const;
-  bool CanKeepContents(const Changes& changes, uint64_t dirty) const;
-  bool ShouldRotate() const;
-  std::set<SegmentId> Retain(uint64_t& sparse) const;
-  Status PackCheckpoint(Segment& fresh);
-  Status BuildCheckpoint(Segment& fresh, const std::set<SegmentId>& keep);
-  Status CheckPage(const PageKey& key, const Location& ref, std::string_view bytes, Page& page) const;
-  Status ReadPage(const PageKey& key, const Location& ref, Page& out);
-  const Config config_;                                   // Fixed for the lifetime of this shard.
-  Backend& backend_;                                      // Owns the lease and the durable head.
-  std::unique_ptr<Segment> segment_;                      // Read-only on recovery, appendable after replacement.
-  uint64_t next_ = 1;                                     // Next local inode sequence, before adding shard bits.
-  std::map<SegmentId, std::unique_ptr<Segment>> sealed_;  // Directly reachable images from previous heads.
-  uint64_t reservation_ = 0;  // Scaled checkpoint reservation, including dependency rewrites.
-  uint64_t dirty_bytes_ =
-      0;  // Changed images and newly supplied contents. Existing extents are charged to their source.
-  bool keep_contents_ = false;             // A move in this commit forbids evacuating any payload.
-  Index index_;                            // One entry per live page including staged pages.
-  components::AllocationMeter pin_meter_;  // Shared by tentative and confirmed pins.
-  Pins deltas_{&pin_meter_};               // Synced pages with outstanding deltas, never evicted.
-  Changes dirty_;                          // Latest image per changed range, empty pages are tombstones.
-  uint64_t delta_charge_ = 0;              // Retained allocations pinned against the cache for outstanding redo.
-  PageCache cache_;                        // Immutable page images with a sparse restart index.
-  ContentCache contents_;                  // Holds immutable file bytes only when metadata leaves room.
-  components::Fanout helpers_;             // Shared NM budget. Each read joins before releasing pinned segments.
-  Stats stats_;                            // Local counters updated only by the shard sequencer.
+  const Config config_;         // Fixed for this shard.
+  Backend& backend_;            // Owns the lease and the durable head.
+  uint64_t next_ = 1;           // Next local inode sequence before adding shard bits.
+  ContentCache contents_;       // Immutable Data Blob ranges.
+  components::Fanout helpers_;  // Shared NM workers. Join before releasing segments.
+  Stats stats_;                 // Updated only by the shard sequencer.
+ private:
+  std::unique_ptr<metadata::Index> rows_;  // Mounted once, after the fence has been checked.
 };
 }  // namespace neofs

@@ -50,7 +50,7 @@ def plan(profile):
         # Only blocking writes consume a synchronous admission slot per request.
         queued = phase == "randread" or (phase == "randwrite" and async_writes == "1")
         limit = 4096 if queued else min(32, max(16, sdk["SDK_CPUS"] * 8))
-        max_depth = 128 if phase == "randread" else 64
+        max_depth = 128 if phase == "randread" else (512 if queued else 64)
         if (not 1 <= p["depth"] <= max_depth or not 1 <= p["jobs"] <= 32 or p["depth"] * p["jobs"] > limit or
                 (phase != "ingest" and p["jobs"] != jobs) or (not phase.startswith("rand") and p["depth"] != 1)
                 or not 1 <= p.get("batch", 1) <= 4096):

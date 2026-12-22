@@ -11,23 +11,17 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
   // retired ranges, and the exact live budget must be consumed at the end.
   std::map<SegmentId, UsageRecord> totals;
   auto bad = []() { return Error(KYTESTORE_CORRUPTION); };
-  auto& pages = journal.Pages();
-  // Extents and inodes are in the same ID order. Keep only one inode
-  // leaf while checking that runs are disjoint and stop at or below EOF.
   InodeUsage verified;
-  Page inodes;
-  auto owner = pages.end();
   Inode previous = 0;
   uint64_t end = 0, size = 0;
   for (auto table : {kDataCatalog, kInodes, kExtents}) {
-    for (auto it = pages.lower_bound({table, {}}); it != pages.end() && it->first.directory == table; ++it) {
-      Page scratch;
-      PageView view;
-      auto s = journal.View(it->first, scratch, view);
+    Position after;
+    for (;;) {
+      ScanRows rows;
+      auto s = journal.Rows().Scan(table, after, kMaxPageEntries, rows, true);
       if (!s.ok()) return s;
-      // Looking up an owner below may invalidate a borrowed extent page.
-      if (table == kExtents) view.CopyTo(scratch);
-      const auto& rows = table == kExtents ? scratch : view.Rows(scratch);
+      if (rows.empty()) break;
+      after = rows.rbegin()->first;
       for (auto& [key, row] : rows) {
         if (!NumericKey(key.name) || !row.embedded) return bad();
         auto sub = NumberAt(key.name, 9);
@@ -54,20 +48,11 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
           p = f.first;
         } else {
           if (previous != key.rank) {
-            auto pos = NumberKey(key.rank);
-            auto leaf = journal.Range(kInodes, pos);
-            if (leaf == pages.end()) return bad();
-            if (leaf != owner) {
-              owner = leaf;
-              inodes = {};
-              PageView image;
-              s = journal.View(owner->first, inodes, image);
-              if (!s.ok()) return s;
-              image.CopyTo(inodes);
-            }
-            auto inode = inodes.find(pos);
+            Record inode;
+            s = journal.Rows().Lookup(kInodes, NumberKey(key.rank), inode);
+            if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? bad() : s;
             File f;
-            if (inode == inodes.end() || !f.Decode(std::get<std::string>(inode->second.data))) return bad();
+            if (!f.Decode(std::get<std::string>(inode.data))) return bad();
             previous = key.rank;
             end = f.first.End();
             size = f.size;

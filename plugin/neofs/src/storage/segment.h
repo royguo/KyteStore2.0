@@ -8,6 +8,9 @@
 #include "model.h"
 
 namespace neofs {
+inline Status Corrupt() { return {KYTESTORE_CORRUPTION, kytestore_status_label(KYTESTORE_CORRUPTION)}; }
+inline constexpr size_t kStripeBytes = 1u << 20;  // Upper bound on one metadata append.
+
 inline constexpr uint32_t kMaxSegments = 64;
 inline constexpr uint32_t kMaxInlinedFileSize = 1024;                    // On-disk inode format limit in bytes.
 inline constexpr uint32_t kDefaultCommitItems = 2 * kMaxIngestRpcFiles;  // Two full queued create requests.
@@ -31,10 +34,10 @@ struct Config {
   uint32_t inlined_filesize_upper_limit = kMaxInlinedFileSize;
   uint32_t gc_ms = 1000;        // Delay between background maintenance ticks. Zero disables periodic cleaning.
   bool verify_on_open = false;  // Audit all forward data references before the first publication.
-  bool deltas = true;           // Allow smaller redo records for up to half of the cache budget.
-  bool pack_on_open = false;    // Opt in to a dense, ordered checkpoint at startup. Requires one segment of live data.
+  bool deltas = true;           // Allow persisted KyteTree delta pages between consolidations.
+  bool pack_on_open = false;    // Repack the shard into an ordered checkpoint generation at mount.
   uint64_t capacity_bytes = 0;  // Advisory filesystem limit. Never participates in admission.
-  uint32_t segments = 8;        // Meta segment limit and maximum idle Data Blob readers.
+  uint32_t segments = 8;        // Repack threshold in generations and maximum idle Data Blob readers.
 };
 struct SegmentId {
   uint64_t high = 0;  // Cluster ID in production.
@@ -72,6 +75,7 @@ class Segment {
 class Backend {
  public:
   virtual ~Backend() = default;
+  virtual bool OwnsShard() const { return true; }
   // A pure layout calculation. In-memory test segments occupy their exact length.
   virtual uint64_t PhysicalBytes(uint64_t length) const { return length; }
   struct SweepStats {
@@ -95,6 +99,7 @@ class LeasedBackend : public Backend {
  public:
   virtual Status Acquire(uint64_t owner) = 0;
   virtual bool Live() const = 0;
+  bool OwnsShard() const override { return Live(); }
   bool HeadConfirmed() const { return confirmed_; }
   Status Publish(Segment& segment, const std::set<SegmentId>& retained) final {
     confirmed_ = false;

@@ -9,13 +9,14 @@ namespace neofs {
 Status FileSystem::Commit(uint32_t mutations) {
   // Keep the data buffers stable through the journal's publication barrier. On any error the group
   // drains before the service can destroy this filesystem and reopen the previous confirmed prefix.
-  auto collections = journal_.Counters().collections;
   WriteGroup writes;
   auto s = data_.StartFlush(writes);
   if (s.ok()) s = journal_.Commit(mutations, &writes);
   if (!s.ok()) return s;
   data_.Committed();
-  return gc::AfterCommit(gc_, journal_, journal_.Counters().collections != collections);
+  // A pressure checkpoint may have run *before* this frame. It cannot
+  // authorize disposal of Data Blobs retired by this very frame.
+  return gc::AfterCommit(gc_, journal_, false);
 }
 static bool DecodeInode(const RecordView& row, FileView& file) {
   auto* bytes = std::get_if<std::string_view>(&row.data);
@@ -442,7 +443,8 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
     if (!r.data.empty() && id != ExpectedInode(r.data)) return Error(KYTESTORE_CONFLICT);
     if (!row->directory) return Error(KYTESTORE_INVALID_ARGUMENT);
     if (!Local(id) || IsStriped(id) || intents_.Draining(id)) return Error(KYTESTORE_UNSUPPORTED);
-    if (intents_.ParentInUse(id) || !Empty(id)) return Error(KYTESTORE_BUSY);
+    if (intents_.ParentInUse(id)) return Error(KYTESTORE_BUSY);
+    if (auto empty = RequireEmpty(id); !empty.ok()) return empty;
     s = t.Drop(kDirectoryTimes, id);
     if (s.ok()) s = t.Set(r.parent, std::move(key), std::nullopt);
     if (s.ok()) s = t.Stage(config_.capacity);

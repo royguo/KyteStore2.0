@@ -153,7 +153,7 @@ if __name__ == "__main__":
                         help="block size for random read and write only (default 4 KiB)")
     parser.add_argument("--read-depth", type=int, choices=range(1, 129), metavar="1..128",
                         help="outstanding PReadAsync requests in the random read window (default 16)")
-    parser.add_argument("--async-write-depth", type=int, choices=range(1, 65), metavar="1..64",
+    parser.add_argument("--async-write-depth", type=int, choices=range(1, 513), metavar="1..512",
                         help="submit random writes with PWriteAsync at this queue depth instead of blocking threads")
     parser.add_argument("--file-mib", type=int, default=2048, choices=(32, 2048))
     with tempfile.TemporaryDirectory(prefix="neofs-trial-") as tmp:

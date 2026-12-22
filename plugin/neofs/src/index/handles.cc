@@ -37,27 +37,18 @@ static std::string Deadline(uint64_t now, uint64_t peer = 0) {
 // or atomically replaced by the next writer.
 Status FileSystem::RecoverWriters() {
   single_writers_.clear();
-  const auto& pages = journal_.Pages();
-  auto it = pages.lower_bound({kOpenFiles, {}});
-  while (it != pages.end() && it->first.directory == kOpenFiles) {
-    std::vector<Index::const_iterator> window;
-    while (it != pages.end() && it->first.directory == kOpenFiles && window.size() < kMaxBatch) window.push_back(it++);
-    bool valid = true;
-    auto s = journal_.Visit(
-        window,
-        [&](const PageKey&, PageView view) {
-          Page scratch;
-          for (const auto& [key, row] : view.Rows(scratch)) {
-            const auto token = NumberAt(key.name, 9);
-            if (!(token & kSingleWriterToken)) continue;
-            if ((token & kReadOnlyPin) || !row.embedded || row.inode != kOpenFiles ||
-                !single_writers_.insert(key.rank).second)
-              valid = false;
-          }
-        },
-        PageAccess::Scan);
+  Position cursor;
+  for (;;) {
+    ScanRows rows;
+    auto s = journal_.Rows().Scan(kOpenFiles, cursor, kMaxPageEntries, rows, true);
     if (!s.ok()) return s;
-    if (!valid) return Error(KYTESTORE_CORRUPTION);
+    for (auto& [key, row] : rows) {
+      const auto token = NumberAt(key.name, 9);
+      if (!(token & kSingleWriterToken)) continue;
+      if ((token & kReadOnlyPin) || !single_writers_.insert(key.rank).second) return Corrupt();
+    }
+    if (rows.size() < kMaxPageEntries) break;
+    cursor = rows.rbegin()->first;
   }
   return {};
 }
@@ -236,28 +227,22 @@ Status FileSystem::CreateAndOpen(Tables& t, const Request& r, Reply& out) {
 }
 
 Status FileSystem::Expire(bool& changed) {
-  auto& pages = journal_.Pages();
-  auto it = pages.lower_bound({kOpenFiles, expiration_cursor_});
-  if (it == pages.end() || it->first.directory != kOpenFiles) {
-    expiration_cursor_ = {};
-    return {};
-  }
-  Page scratch;
-  PageView view;
-  auto s = journal_.View(it->first, scratch, view);
+  ScanRows rows;
+  auto s = journal_.Rows().Scan(kOpenFiles, expiration_cursor_, kMaxPageEntries, rows, true);
   if (!s.ok()) return s;
+  Position next;
   const auto now = Now();
   std::vector<std::pair<Inode, uint64_t>> expired;
   // Never borrow the page across another cache access.
-  for (auto& [key, r] : view.Rows(scratch)) {
+  for (auto& [key, r] : rows) {
+    next = key;
     uint64_t deadline, peer = 0;
     s = Expiration(std::get<std::string>(r.data), deadline, NumberAt(key.name, 9) == 0, &peer);
     if (!s.ok()) return s;
     if (deadline <= now && !DrainWriter(peer)) expired.emplace_back(key.rank, NumberAt(key.name, 9));
     if (expired.size() == 16) break;
   }
-  ++it;
-  auto next = it != pages.end() && it->first.directory == kOpenFiles ? it->first.low : Position{};
+  if (rows.size() < kMaxPageEntries && expired.size() < 16) next = {};
   if (!expired.empty()) {
     Tables t(journal_);
     for (auto [id, token] : expired) {

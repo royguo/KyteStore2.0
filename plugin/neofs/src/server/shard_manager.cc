@@ -4,6 +4,7 @@
 
 #include "components/peer_call.h"
 #include "peer_bootstrap.h"
+#include "server/receive.h"
 
 namespace neofs {
 using namespace std::chrono_literals;
@@ -81,24 +82,20 @@ Status ShardManager::HandlePeer(uint64_t sender, std::string_view frame, std::st
 Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::string& response) {
   if (frame.starts_with(space::kQuery) || frame.starts_with(space::kReport))
     return ReceiveSpace(sender, frame, response);
-  uint16_t id;
-  if (!RequestShard(frame, shards_.size(), id)) return Error(KYTESTORE_PROTOCOL_ERROR);
-  auto local = Lookup(id);
-  if (!local) {
-    ++telemetry_.unmounted;
-    return Error(KYTESTORE_UNAVAILABLE);
-  }
-  bool trusted = false;
-  if (IsParticipantCommand(frame)) {
-    uint64_t coordinator = 0;
-    trusted = routes_.Owner(0, coordinator).ok() && sender == coordinator;
-  }
-  if (!node_.metrics_port && !node_.trace_every) return local->service.Handle(frame, response, trusted, sender);
-  const auto start = Clock::now();
-  auto s = local->service.Handle(frame, response, trusted, sender);
-  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
-  telemetry_.Observe(id, sender, frame, response, s, us, node_.trace_every);
-  return s;
+  return ReceiveShard(
+      sender, frame, shards_.size(), telemetry_, [this](uint16_t id) { return Lookup(id); },
+      [this](uint64_t peer) {
+        uint64_t coordinator = 0;
+        return routes_.Owner(0, coordinator).ok() && peer == coordinator;
+      },
+      [&](uint16_t id, Service& service, bool trusted) {
+        if (!node_.metrics_port && !node_.trace_every) return service.Handle(frame, response, trusted, sender);
+        const auto start = Clock::now();
+        auto s = service.Handle(frame, response, trusted, sender);
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+        telemetry_.Observe(id, sender, frame, response, s, us, node_.trace_every);
+        return s;
+      });
 }
 Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply) {
   uint64_t owner = 0;

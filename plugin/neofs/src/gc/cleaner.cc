@@ -14,29 +14,25 @@ static Status Usage(Tables& t, SegmentId id, UsageRecord& usage) {
 // Decode only a bounded catalog window. Commit its cursor after all page
 // reads succeed. The policy sees no Journal, tables, clock or cache.
 static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force, SegmentId active, uint64_t now_ms) {
-  auto& pages = journal.Pages();
   ++journal.Metrics().data_gc_catalog_scans;
   window.writer = scan.writer;
-  auto it = pages.lower_bound({kDataCatalog, scan.cursor});
-  for (unsigned n = 0; n < kCatalogPages && it != pages.end() && it->first.directory == kDataCatalog; ++n, ++it) {
-    Page scratch;
-    PageView view;
-    auto s = journal.View(it->first, scratch, view);
-    if (!s.ok()) return s;
-    for (const auto& [key, row] : view.Rows(scratch)) {
-      UsageRecord usage;
-      if (!NumericKey(key.name) || !row.embedded || !usage.Decode(std::get<std::string>(row.data))) return BadRecord();
-      const SegmentId id{NumberAt(key.name, 9), key.rank};
-      if (!id.high || !id.low) return BadRecord();
-      const auto grant = journal.blobs.writing.find(id);
-      if (grant != journal.blobs.writing.end() && (grant->second.durable || !force)) continue;
-      Consider(window, {id, usage.end, usage.live}, active, force, now_ms);
-      if (window.Full()) break;
-    }
+  ScanRows rows;
+  constexpr auto limit = kCatalogPages * kMaxBatch;
+  if (auto s = journal.Rows().Scan(kDataCatalog, scan.cursor, limit, rows, true); !s.ok()) return s;
+  Position next;
+  for (const auto& [key, row] : rows) {
+    next = key;
+    UsageRecord usage;
+    if (!NumericKey(key.name) || !row.embedded || !usage.Decode(std::get<std::string>(row.data))) return BadRecord();
+    const SegmentId id{NumberAt(key.name, 9), key.rank};
+    if (!id.high || !id.low) return BadRecord();
+    const auto grant = journal.blobs.writing.find(id);
+    if (grant != journal.blobs.writing.end() && (grant->second.durable || !force)) continue;
+    Consider(window, {id, usage.end, usage.live}, active, force, now_ms);
     if (window.Full()) break;
   }
   scan.writer = window.writer;
-  scan.cursor = (it != pages.end() && it->first.directory == kDataCatalog) ? it->first.low : Position{};
+  scan.cursor = (rows.size() == limit || window.Full()) ? std::move(next) : Position{};
   scan.victim = window.Victim();
   scan.another = window.More();
   scan.found |= scan.victim.low || window.count || window.deferred;

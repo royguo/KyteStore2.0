@@ -640,9 +640,11 @@ static void AcrossLeaves(bool cache) {
     for (uint64_t i = 1; i < 1601; i += 4) OK(index.Insert(first, RunAt(i, 2 * kBlock), 0));
     OK(create.Stage(c.capacity));
     OK(journal.Commit(1));
-    auto it = journal.Pages().upper_bound({kExtents, {}});
-    CHECK(it != journal.Pages().end() && it->first.directory == kExtents);
-    fence = NumberAt(it->first.low.name, 9);
+    OK(journal.Checkpoint());
+    CHECK(journal.Counters().pages > 1);
+    // The 1,600 probes below span every separator, including a bridge
+    // deleted and reinserted in the same private edit.
+    fence = 801;
     Tables edit(journal);
     ExtentIndex join(edit, id);
     OK(join.Insert(first, RunAt(fence - 2, 2 * kBlock), 1601));

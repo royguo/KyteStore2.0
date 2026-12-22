@@ -7,12 +7,11 @@
 #include "storage/usage.h"
 
 namespace neofs {
-// A sequencer-local view of one mutation. Keep original intervals until the last
-// change, then split once and admit the entire write set through Journal::Stage.
+// A sequencer-local view of one mutation. An edit sees both earlier
+// admissions in the current FIFO group and its own private writes.
 class Tables {
  public:
-  // Short reads only need matching rows. Long scans reuse a decoded extent
-  // leaf across consecutive blocks. Only an edit may publish a page.
+  // Only an edit can admit changes into the atomic KyteTree group.
   enum class Access { Edit, Point, Scan };
   explicit Tables(Journal& j, Access access = Access::Edit, uint64_t now = 0)
       : journal_(j), access_(access), now_(now) {}
@@ -30,8 +29,7 @@ class Tables {
   Status Drop(Table table, uint64_t id, uint64_t offset = 0);
   Status Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pair<uint64_t, std::string>>& rows,
               size_t limit = SIZE_MAX, uint64_t through = UINT64_MAX);
-  // Gather the primary keys and any other tables' keys together. Edits
-  // copy each original leaf once even if several names map to it.
+  // Gather all keys together, including local parent timestamps for edits.
   Status Prefetch(Inode table, std::span<const Position> keys, std::span<const PageKey> extra = {});
   Status Stage(uint64_t capacity, bool preview = false);
   void RevokeOnStage(folly::F14ValueSet<Inode>& writers, Inode id) {
@@ -40,15 +38,9 @@ class Tables {
   }
 
  private:
-  struct Leaf {
-    Page rows;           // Copy of the visible records in one interval.
-    bool dirty = false;  // Dirty leaves are admitted as a unit.
-  };
-  bool Selective(Inode table) const {
-    return access_ == Access::Point || (access_ == Access::Scan && table != kExtents);
-  }
-  Status Select(Inode table, std::span<const Position> keys, std::span<const PageKey> extra);
-  Status Load(Inode table, const Position& key, Leaf*& leaf);
+  metadata::Edits edits_;                         // Private writes and tombstones, ordered within this operation.
+  std::map<Inode, int64_t> names_;                // Net occupancy changes of striped parents in this atomic edit.
+  std::set<PageKey> directories_;                 // Name bindings whose directory-only index must change.
   folly::F14ValueSet<Inode>* writers_ = nullptr;  // Borrowed exclusive membership hint for the current edit.
   std::vector<Inode> revoked_;                    // Erased only after durable-row changes pass admission.
   InodeUsage inodes_;                             // Previous and new sizes of edited inodes, published on admission.
@@ -62,6 +54,5 @@ class Tables {
     std::string value;   // Encoded extent owned until the read finishes.
   };
   std::map<PageKey, FloorRow> floors_;  // Requested positions, scoped to a single point-read batch.
-  std::map<PageKey, Leaf> leaves_;      // Private images, indexed by original boundaries.
 };
 }  // namespace neofs

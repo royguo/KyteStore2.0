@@ -3,40 +3,13 @@
 #include <algorithm>
 
 #include "format/superblock.h"
+#include "index/delta.h"
 #include "storage/read_retry.h"
 
 namespace neofs {
-Status Segment::Read(uint64_t offset, size_t length, std::string& bytes) {
-  Extent extent{offset, length, &bytes};
-  return Gather({&extent, 1});
-}
-Status Segment::GatherOnce(std::span<Extent> extents) {
-  for (auto& part : extents) {
-    auto s = ReadOnce(part.offset, part.length, *part.out);
-    if (!s.ok()) return s;
-  }
-  return {};
-}
-Status Segment::Gather(std::span<Extent> extents) {
-  if (extents.empty()) return {};
-  for (auto& e : extents)
-    if (!e.out || e.offset > Size() || e.length > Size() - e.offset) return Corrupt();
-  // Pinned extents never change, including during recovery. A missing backing Blob is a storage error.
-  return RetryImmutableRead([&]() -> Status {
-    auto& first = extents.front();
-    auto s = extents.size() == 1 ? ReadOnce(first.offset, first.length, *first.out) : GatherOnce(extents);
-    if (s.ok()) {
-      for (const auto& e : extents)
-        if (e.out->size() != e.length) return Corrupt();
-      return {};
-    }
-    if (s.code == KYTESTORE_NOT_FOUND || s.code == KYTESTORE_READ_PAST_END)
-      return {KYTESTORE_CORRUPTION, "missing segment extent", s.code};
-    return s;
-  });
-}
-static constexpr uint32_t kMagic = 0x53464e | (uint32_t{format::kSegmentVersion} << 24);
+static constexpr uint32_t kMagic = 0x53464e | (uint32_t{21} << 24);
 bool HasDirectories(const Page& page) {
+  if (page.Edits()) return false;
   return std::any_of(page.begin(), page.end(), [](const auto& entry) { return entry.second.directory; });
 }
 Stripe::Stripe(const Config& c, uint64_t next, const Segment& segment, InodeUsage totals)
@@ -60,6 +33,7 @@ Payload Stripe::AddPayload(std::string_view bytes) {
 void Location::DescribeContents(const Page& page) {
   payload = 0;
   remote.reset();
+  if (page.Edits()) return;
   for (const auto& [pos, record] : page) {
     if (auto ref = std::get_if<Payload>(&record.data)) {
       const auto size = kItemHeader + ref->length;
@@ -87,8 +61,23 @@ size_t Location::MovingBytes(const std::set<SegmentId>& keep) const {
     if (!keep.contains(id)) copy += size;
   return moving || copy ? kItemHeader + bytes + copy : 0;
 }
+// Encode directly in the reserved stripe. Backfill the same U32 length as
+// Encoder::String from the actual bytes, without a second sizing pass or
+// a temporary allocation. Keep the offset across possible reallocations.
+static uint32_t AppendItem(Encoder& e, Item type, auto emit) {
+  e.U8(static_cast<uint8_t>(type));
+  const auto length = e.bytes.size();
+  e.U32(0);
+  emit();
+  const auto size = static_cast<uint32_t>(e.bytes.size() - length - 4);
+  for (unsigned i = 0; i < 4; ++i) e.bytes[length + i] = static_cast<char>(size >> (8 * i));
+  return size;
+}
 Location Stripe::Add(const PageKey& key, const Page& page) {
-  auto loc = Add(EncodePage(key, page), HasDirectories(page), page.size(), NameFilter(page));
+  const auto offset = offset_ + Size() + kItemHeader;
+  const auto size = AppendItem(frame_, Item::Page, [&] { AppendPage(frame_, key, page); });
+  Location loc{id_, offset, size, HasDirectories(page), static_cast<uint16_t>(page.size())};
+  loc.filter = NameFilter(page);
   loc.DescribeContents(page);
   return loc;
 }
@@ -100,9 +89,8 @@ Location Stripe::Add(std::string_view page, bool has_dirs, uint16_t entries, uin
   loc.filter = filter;
   return loc;
 }
-void Stripe::Delta(std::string_view bytes) {
-  frame_.U8(static_cast<uint8_t>(Item::Delta));
-  frame_.String(bytes);
+void Stripe::Delta(const PageKey& key, const DeltaPlan& plan) {
+  AppendItem(frame_, Item::Delta, [&] { plan.AppendTo(frame_, key); });
 }
 void Stripe::Reference(const PageKey& key, const Location& loc) {
   frame_.U8(static_cast<uint8_t>(Item::Reference));

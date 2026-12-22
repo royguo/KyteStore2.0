@@ -1,7 +1,7 @@
 #pragma once
 
 #include "components/retired_ranges.h"
-#include "index/page.h"
+#include "index/rows.h"
 
 namespace neofs {
 // Only bytes in complete, committed records contribute to live. The journal

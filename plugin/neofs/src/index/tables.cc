@@ -3,24 +3,10 @@
 #include "index/probe.h"
 #include "index/times.h"
 namespace neofs {
-Status Tables::Load(Inode table, const Position& key, Leaf*& leaf) {
-  auto it = journal_.Range(table, key);
-  bool found = it != journal_.Pages().end();
-  auto [p, add] = leaves_.try_emplace(found ? it->first : PageKey{table, {}});
-  leaf = &p->second;
-  if (!add || !found) return {};
-  PageView view;
-  auto s = journal_.View(p->first, leaf->rows, view);
-  if (s.ok())
-    view.CopyTo(leaf->rows);
-  else
-    leaves_.erase(p);
-  return s;
-}
 // Pin no page across a visit. Copy each selected value once, including
 // repeated positions in overlapping reads. Missing sparse blocks are cached
 // only in this operation, never in the journal or a writable leaf.
-Status Tables::Select(Inode table, std::span<const Position> keys, std::span<const PageKey> extra) {
+Status Tables::Prefetch(Inode table, std::span<const Position> keys, std::span<const PageKey> extra) {
   using Row = decltype(selected_)::iterator;
   std::vector<Row> pending;
   pending.reserve(keys.size() + extra.size());
@@ -28,6 +14,13 @@ Status Tables::Select(Inode table, std::span<const Position> keys, std::span<con
     auto [row, added] = selected_.try_emplace({id, key});
     if (added) pending.push_back(row);
   };
+  if (access_ == Access::Edit) {
+    auto parent = [&](Inode id) {
+      if (!Internal(id) && !IsStriped(id)) add(kDirectoryTimes, NumberKey(id));
+    };
+    parent(table);
+    for (auto& item : extra) parent(item.directory);
+  }
   for (auto& key : keys) add(table, key);
   for (auto& [id, key] : extra) add(id, key);
   return ProbeRows(
@@ -36,165 +29,41 @@ Status Tables::Select(Inode table, std::span<const Position> keys, std::span<con
         if (row) pending[i]->second = Own(*row);
       });
 }
-Status Tables::Prefetch(Inode table, std::span<const Position> keys, std::span<const PageKey> extra) {
-  if (Selective(table)) {
-    for (const auto& key : extra)
-      if (!Selective(key.directory)) return Error(KYTESTORE_INTERNAL);
-    return Select(table, keys, extra);
-  }
-  if (access_ != Access::Edit && !extra.empty()) return Error(KYTESTORE_INTERNAL);
-  std::vector<Index::const_iterator> reads;
-  auto add = [&](Inode id, const Position& key) {
-    auto it = journal_.Range(id, key);
-    if (it != journal_.Pages().end() && leaves_.try_emplace(it->first).second) reads.push_back(it);
-  };
-  // Read any affected local directory times in the same gather as the names.
-  auto parent = [&](Inode id) {
-    if (!Internal(id) && !IsStriped(id)) add(kDirectoryTimes, NumberKey(id));
-  };
-  parent(table);
-  for (const auto& key : keys) add(table, key);
-  auto prior = table;
-  for (const auto& [id, key] : extra) {
-    if (id != prior) parent(id);
-    prior = id;
-    add(id, key);
-  }
-  return journal_.VisitBatch(reads, [&](const PageKey& k, PageView v) { v.CopyTo(leaves_.at(k).rows); });
-}
 Status Tables::Find(Inode table, const Position& key, Record& row) {
-  return ProbeRow(journal_, table, key, [&](const RecordView& view) {
-    row = Own(view);
-    return Status{};
-  });
-}
-Status Tables::Fetch(Inode table, const Position& key, const Record*& out) {
-  Leaf* leaf;
-  auto s = Load(table, key, leaf);
-  if (!s.ok()) return s;
-  auto it = leaf->rows.find(key);
-  out = it == leaf->rows.end() ? nullptr : &it->second;
+  const Record* found;
+  if (auto s = Fetch(table, key, found); !s.ok()) return s;
+  if (!found) return Error(KYTESTORE_NOT_FOUND);
+  row = *found;
   return {};
 }
-Status Tables::Set(Inode table, Position key, std::optional<Record> record) {
-  if (access_ != Access::Edit) return Error(KYTESTORE_INTERNAL);
-  Leaf* leaf;
-  auto s = Load(table, key, leaf);
-  if (!s.ok()) return s;
-  if (table == kInodes) {
-    auto before = leaf->rows.find(key);
-    if ((before != leaf->rows.end() && !inodes_.Account(before->second, false)) ||
-        (record && !inodes_.Account(*record, true)))
-      return Error(KYTESTORE_CORRUPTION);
-  } else if (table == kDataCatalog || table == kRetiredFiles) {
-    auto before = leaf->rows.find(key);
-    if (table == kRetiredFiles)
-      usage_.retired += int(record.has_value()) - int(before != leaf->rows.end());
-    else if ((before != leaf->rows.end() && !usage_.Account(before->second, -1, journal_)) ||
-             (record && !usage_.Account(*record, 1, journal_)))
-      return Error(KYTESTORE_CORRUPTION);
+Status Tables::Fetch(Inode table, const Position& key, const Record*& out) {
+  PageKey k{table, key};
+  auto local = edits_.find(k);
+  if (local != edits_.end()) {
+    out = local->second ? &*local->second : nullptr;
+    return {};
   }
-  if (record)
-    leaf->rows[std::move(key)] = std::move(*record);
-  else if (!leaf->rows.erase(key))
-    return Error(KYTESTORE_NOT_FOUND);
-  leaf->dirty = true;
+  auto [it, added] = selected_.try_emplace(k);
+  if (added) {
+    Record value;
+    auto s = journal_.Rows().Lookup(table, key, value);
+    if (s.ok())
+      it->second = std::move(value);
+    else if (s.code != KYTESTORE_NOT_FOUND) {
+      selected_.erase(it);
+      return s;
+    }
+  }
+  out = it->second ? &*it->second : nullptr;
   return {};
 }
 Status Tables::Get(Table table, uint64_t id, uint64_t offset, std::string& value) {
-  if (Selective(table)) {
-    auto key = NumberKey(id, offset);
-    if (!selected_.empty()) {
-      auto it = selected_.find({table, key});
-      if (it != selected_.end()) {
-        if (!it->second) return Error(KYTESTORE_NOT_FOUND);
-        auto& row = *it->second;
-        if (!row.embedded || row.inode != table) return Error(KYTESTORE_CORRUPTION);
-        value = std::get<std::string>(row.data);
-        return {};
-      }
-    }
-    Record one;
-    auto s = Find(table, key, one);
-    if (!s.ok()) return s;
-    if (!one.embedded || one.inode != table) return Error(KYTESTORE_CORRUPTION);
-    value = std::get<std::string>(std::move(one.data));
-    return {};
-  }
   const Record* row;
-  auto s = Fetch(table, NumberKey(id, offset), row);
-  if (!s.ok()) return s;
+  if (auto s = Fetch(table, NumberKey(id, offset), row); !s.ok()) return s;
   if (!row) return Error(KYTESTORE_NOT_FOUND);
-  if (!row->embedded || row->inode != table) return Error(KYTESTORE_CORRUPTION);
+  if (!row->embedded || row->inode != table) return Corrupt();
   value = std::get<std::string>(row->data);
   return {};
-}
-Status Tables::PrefetchFloors(std::span<const Position> keys) {
-  if (!Selective(kExtents)) return Prefetch(kExtents, keys);
-  std::vector<decltype(floors_)::iterator> pending;
-  pending.reserve(keys.size());
-  for (const auto& key : keys) {
-    auto [it, added] = floors_.try_emplace({kExtents, key});
-    if (added) pending.push_back(it);
-  }
-  Status decoded;
-  auto s = ProbePages(
-      journal_, pending.size(), [&](size_t i) -> const PageKey& { return pending[i]->first; },
-      [&](size_t i, PageView view) {
-        auto& [key, result] = *pending[i];
-        RecordView row;
-        if (!view || !view.NumericFloor(key.low, result.start, row)) return;
-        auto data = std::get_if<std::string_view>(&row.data);
-        if (!result.start || !data || !row.embedded || row.inode != kExtents)
-          decoded = Error(KYTESTORE_CORRUPTION);
-        else
-          result.value = *data;
-      });
-  return s.ok() ? decoded : s;
-}
-
-Status Tables::Floor(Inode id, uint64_t block, uint64_t& start, std::string& value) {
-  auto key = NumberKey(id, block);
-  if (Selective(kExtents)) {
-    auto it = floors_.find({kExtents, key});
-    if (it == floors_.end()) {
-      auto s = PrefetchFloors({&key, 1});
-      if (!s.ok()) return s;
-      it = floors_.find({kExtents, key});
-    }
-    if (!it->second.start) return Error(KYTESTORE_NOT_FOUND);
-    start = it->second.start;
-    value = it->second.value;
-    return {};
-  }
-
-  // An edit may have consumed the first row of a neighboring page. Only
-  // these private, dirty leaves can have a stale lower bound. Stage fixes
-  // all such bounds together, keeping subsequent reads on a single page.
-  auto page = journal_.Range(kExtents, key);
-  auto& pages = journal_.Pages();
-  for (;;) {
-    Leaf* leaf;
-    auto s = Load(kExtents, page == pages.end() ? Position{} : page->first.low, leaf);
-    if (!s.ok()) return s;
-    auto row = leaf->rows.upper_bound(key);
-    if (row != leaf->rows.begin()) {
-      --row;
-      if (row->first.rank != id) break;
-      if (!row->second.embedded || row->second.inode != kExtents) return Error(KYTESTORE_CORRUPTION);
-      start = NumberAt(row->first.name, 9);
-      value = std::get<std::string>(row->second.data);
-      return {};
-    }
-    if (!leaf->dirty || page == pages.end() || page->first.low.name.empty()) break;
-    if (page == pages.begin())
-      page = pages.end();
-    else {
-      --page;
-      if (page->first.directory != kExtents) page = pages.end();
-    }
-  }
-  return Error(KYTESTORE_NOT_FOUND);
 }
 Status Tables::Put(Table table, uint64_t id, uint64_t offset, std::string value) {
   if (value.size() > kMaxFileBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
@@ -203,60 +72,135 @@ Status Tables::Put(Table table, uint64_t id, uint64_t offset, std::string value)
 Status Tables::Drop(Table table, uint64_t id, uint64_t offset) {
   return Set(table, NumberKey(id, offset), std::nullopt);
 }
-Status Tables::Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pair<uint64_t, std::string>>& rows,
-                    size_t limit, uint64_t through) {
-  auto key = NumberKey(id, from);
-  const auto& pages = journal_.Pages();
-  auto it = pages.upper_bound({table, key});
-  do {
-    Leaf* leaf;
-    auto s = Load(table, key, leaf);
-    if (!s.ok()) return s;
-    for (auto r = leaf->rows.lower_bound(key); r != leaf->rows.end() && r->first.rank == id && rows.size() < limit;
-         ++r) {
-      auto sub = NumberAt(r->first.name, 9);
-      if (sub > through) return {};
-      rows.emplace_back(sub, std::get<std::string>(r->second.data));
+Status Tables::Set(Inode table, Position key, std::optional<Record> row) {
+  if (access_ != Access::Edit) return Error(KYTESTORE_INTERNAL);
+  // Only accounting, name bindings and deletes require a preimage. Do not
+  // fetch a leaf merely to install a new extent start.
+  if (!row || !Internal(table) || table == kInodes || table == kDataCatalog || table == kRetiredFiles) {
+    const Record* before;
+    if (auto s = Fetch(table, key, before); !s.ok()) return s;
+    if (!row && !before) return Error(KYTESTORE_NOT_FOUND);
+    if (table != kRoot && IsStriped(table) && bool(row) != bool(before)) names_[table] += row ? 1 : -1;
+    if (table == kInodes) {
+      if ((before && !inodes_.Account(*before, false)) || (row && !inodes_.Account(*row, true))) return Corrupt();
+    } else if (table == kDataCatalog) {
+      if ((before && !usage_.Account(*before, -1, journal_)) || (row && !usage_.Account(*row, 1, journal_)))
+        return Corrupt();
+    } else if (table == kRetiredFiles) {
+      usage_.retired += int(bool(row)) - int(bool(before));
+    } else if (!Internal(table) && ((before && before->directory) || (row && row->directory))) {
+      directories_.insert({table, key});
     }
-    if (rows.size() >= limit || it == pages.end() || it->first.directory != table || it->first.low.rank != id ||
-        NumberAt(it->first.low.name, 9) > through)
-      break;
-    key = it->first.low;
-    ++it;
-  } while (true);
+  }
+  edits_.insert_or_assign(PageKey{table, std::move(key)}, std::move(row));
   return {};
 }
-Status Tables::Stage(uint64_t capacity, bool preview) {
-  // Only name changes touch a parent. Fold all its changed leaves into one
-  // timestamp edit. Striped parents would require a cross-owner write.
+
+Status Tables::Stage(uint64_t, bool preview) {
   Inode previous = 0;
-  for (const auto& [key, leaf] : leaves_) {
-    const auto id = key.directory;
-    if (!leaf.dirty || id == previous || Internal(id) || IsStriped(id)) continue;
+  for (auto& [key, row] : edits_) {
+    auto id = key.directory;
+    if (id == previous || Internal(id) || IsStriped(id)) continue;
     previous = id;
-    auto s = UpdateDirectoryTime(*this, id, now_);
-    if (!s.ok()) return s;
+    if (auto s = UpdateDirectoryTime(*this, id, now_); !s.ok()) return s;
   }
-  Changes out;
-  for (auto& [key, leaf] : leaves_) {
-    if (!leaf.dirty) continue;
-    auto boundary = key;
-    // Removing a leading start can extend its predecessor across the old
-    // fence. Retire that fence and publish the new one in the same edit.
-    if (key.directory == kExtents && !key.low.name.empty() && !leaf.rows.empty() &&
-        key.low != leaf.rows.begin()->first) {
-      out.try_emplace(key);
-      boundary.low = leaf.rows.begin()->first;
-    }
-    Split(std::move(boundary), std::move(leaf.rows), out, PayloadLimit(capacity));
-  }
-  if (out.empty()) return {};
-  auto s = journal_.Stage(std::move(out), Journal::Edit::Ordinary, preview);
+  auto s = journal_.Rows().Stage(edits_, directories_, names_, preview);
   if (s.ok() && !preview) {
     usage_.Apply(journal_.Metrics());
     journal_.inodes.Merge(inodes_);
     for (auto id : revoked_) writers_->erase(id);
   }
   return s;
+}
+
+Status Tables::PrefetchFloors(std::span<const Position> keys) {
+  metadata::Results rows;
+  if (auto s = journal_.Rows().Floors(keys, rows); !s.ok()) return s;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    auto& result = floors_[{kExtents, keys[i]}];
+    if (rows[i]) result = {NumberAt(rows[i]->key, 9), std::move(rows[i]->value)};
+  }
+  return {};
+}
+
+Status Tables::Floor(Inode id, uint64_t block, uint64_t& start, std::string& value) {
+  // Compare the committed predecessor with the closest private mutation.
+  // A tombstone masks exactly one start, never the run before it.
+  while (block) {
+    PageKey key{kExtents, NumberKey(id, block)};
+    auto it = edits_.upper_bound(key);
+    while (it != edits_.begin()) {
+      --it;
+      if (it->first.directory != kExtents || it->first.low.rank != id) {
+        it = edits_.end();
+        break;
+      }
+      if (it->second) break;
+      if (it == edits_.begin()) {
+        it = edits_.end();
+        break;
+      }
+    }
+    const auto candidate = it != edits_.end() && it->first <= key && it->first.directory == kExtents &&
+                                   it->first.low.rank == id && it->second
+                               ? NumberAt(it->first.low.name, 9)
+                               : 0;
+    if (candidate == block) {
+      start = candidate;
+      value = std::get<std::string>(it->second->data);
+      return {};
+    }
+    auto found = floors_.find(key);
+    if (found == floors_.end()) {
+      if (auto s = PrefetchFloors({&key.low, 1}); !s.ok()) return s;
+      found = floors_.find(key);
+    }
+    const auto& base = found->second;
+    if (candidate && candidate >= base.start) {
+      start = candidate;
+      value = std::get<std::string>(it->second->data);
+      return {};
+    }
+    if (!base.start) break;
+    if (!edits_.empty() && edits_.contains({kExtents, NumberKey(id, base.start)})) {
+      block = base.start - 1;
+      continue;
+    }
+    start = base.start;
+    value = base.value;
+    return {};
+  }
+  return Error(KYTESTORE_NOT_FOUND);
+}
+Status Tables::Scan(Table table, uint64_t id, uint64_t from, std::vector<std::pair<uint64_t, std::string>>& out,
+                    size_t limit, uint64_t through) {
+  if (from > through || out.size() >= limit) return {};
+  auto first = NumberKey(id, from), last = NumberKey(id, through);
+  // A bounded scan must account for tombstones ahead of its last result.
+  // Most sparse writes scan a singleton, so keep those on the point path.
+  if (from == through) {
+    std::string value;
+    auto s = Get(table, id, from, value);
+    if (s.ok()) out.emplace_back(from, std::move(value));
+    return s.code == KYTESTORE_NOT_FOUND ? Status{} : s;
+  }
+  auto begin = edits_.lower_bound({table, first});
+  auto end = edits_.upper_bound({table, last});
+  size_t count = limit - out.size();
+  for (auto it = begin; it != end && count < SIZE_MAX; ++it)
+    if (!it->second) ++count;
+  ScanRows rows;
+  if (auto s = journal_.Rows().Scan(table, first, count, rows, false, &last); !s.ok()) return s;
+  for (auto it = begin; it != end; ++it) {
+    if (it->second)
+      rows[it->first.low] = *it->second;
+    else
+      rows.erase(it->first.low);
+  }
+  for (auto& [key, row] : rows) {
+    out.emplace_back(NumberAt(key.name, 9), std::move(std::get<std::string>(row.data)));
+    if (out.size() == limit) break;
+  }
+  return {};
 }
 }  // namespace neofs

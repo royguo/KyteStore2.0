@@ -66,7 +66,8 @@ inline void Server(Registry& r, Config& c, ServerTuning& tuning, NodeOptions& no
         .Unit("bytes");
   r.Bind("shards", c.options.shard_count, "filesystem", "Logical shard count. Use the superblock on mount.")
       .Range(1, UINT16_MAX);
-  r.Bind("segments", c.segments, "filesystem", "Meta segment count and idle Data Blob reader limit.")
+  r.Bind("segments", c.segments, "filesystem",
+         "Repack threshold in checkpoint generations (minimum effective 2) and idle Data Blob reader limit.")
       .Range(1, kMaxSegments);
   r.Bind("segment-bytes", c.capacity, "filesystem", "Maximum bytes per segment including framing.")
       .Unit("bytes")
@@ -90,10 +91,11 @@ inline void Server(Registry& r, Config& c, ServerTuning& tuning, NodeOptions& no
   r.Bind("gc-ms", c.gc_ms, "server", "Maintenance interval. Zero disables periodic cleaning.")
       .Unit("ms")
       .Range(0, 600000);
-  Switch(r, "deltas", c.deltas, "Allow delta records in the page cache.");
+  Switch(r, "deltas", c.deltas, "Persist KyteTree delta pages between consolidations.");
   Switch(r, "verify-on-open", c.verify_on_open, "Check forward data references on mount.");
   Switch(r, "pack-on-open", c.pack_on_open, "Create a packed checkpoint on mount.");
-  Optional(r, "cache-pages", tuning.cache_pages, "Retained 8 KiB pages. Zero disables cache and new deltas.")
+  Optional(r, "cache-pages", tuning.cache_pages,
+           "Page budget in 8 KiB units. Zero disables clean caching. WAL edits use at least 64 KiB of working space.")
       .Unit("pages")
       .DependsOn({"cpus", "memory-mib"})
       .Effective([&c] { return std::to_string(c.cache_pages); }, "resource budget");

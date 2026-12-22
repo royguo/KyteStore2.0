@@ -4,6 +4,12 @@ Use the repository build that produced the installed KyteStore SDK and server pr
 
 The launcher gives each owner `--nm-cpus 4 --nm-memory-mib 1024` and each SDK instance `--sdk-cpus 4 --sdk-memory-mib 128` by default. Override these independently. The owner derives its retained page budget unless `--cache-pages` is supplied. Zero forces cold reads. The separate `--reopen-cache-pages` verification profile defaults to zero. For direct binary runs, set `NEOFS_BENCH_SDK_CPUS` and `NEOFS_BENCH_SDK_MEMORY_MIB` explicitly. These budgets apply to each instance, even when several share one host.
 
+## NM metadata benchmark
+
+Run `./nm_bench.sh --interval=32768` from `plugin/neofs` for a 2 GiB file with 4 KiB random overwrites.
+The [NM benchmark guide](nm/README.md) covers isolated memory, delayed storage and a disposable Blob
+cluster. It distinguishes metadata publication throughput from SDK IOPS.
+
 ## Direct IO trial
 
 Use a disposable filesystem. The launcher creates files and overwrites them. It never provisions machines or formats a filesystem. Use one unique run ID and an empty output directory for each run. The [15-minute profile](trial.json) budgets one 64-vCPU host for CO, MS, PostgreSQL and a single 12-shard NM, three storage hosts with four CS disks each, and four 160 Gbit/s TCP client hosts. Every CS on one physical host must advertise the same node ID. Check that each three-copy group spans the three storage hosts.
@@ -29,7 +35,7 @@ For the distributed launcher set `sdk.IO_BYTES` to 4096 or 65536 in the profile.
 and IngestFiles keep their own sizes. The trial records the resolved Blob worker and RPC limits
 and the number of publication coroutines. The report rejects mixed random IO sizes.
 
-To measure asynchronous random writes, use a fresh report directory and add `--async-write-depth 64` to the single-client command. Values from 1 to 64 select one submitter with that many outstanding futures. Omitting the flag uses eight blocking callers. Both modes include the final `FSync` in throughput. Each process reports the total time spent in that last write barrier in `final_fsync_us` for random and sequential writes. The request histograms measure calls or future completion before that barrier. Compare `ops / direct_appends` for CS batching and `ops / direct_publishes` for NM batching. Inspect `direct_sync_us` separately from `direct_publish_us`. Stage totals can overlap foreground requests.
+To measure asynchronous random writes, use a fresh report directory and add `--async-write-depth 64` to the single-client command. Values from 1 to 512 select one submitter with that many outstanding futures. Omitting the flag uses eight blocking callers. Both modes include the final `FSync` in throughput. Each process reports the total time spent in that last write barrier in `final_fsync_us` for random and sequential writes. The request histograms measure calls or future completion before that barrier. Compare `ops / direct_appends` for CS batching and `ops / direct_publishes` for NM batching. Inspect `direct_sync_us` separately from `direct_publish_us`. Stage totals can overlap foreground requests.
 
 The random IO driver reclaims a completed future before blocking on the oldest one. This keeps delayed requests from holding up the next submission when another slot is ready. For a comparison, build both trials from the same driver source, keep the filesystem geometry and queue depths fixed, alternate the versions and use independent write datasets. Report the random IO size, requests per second, latency distribution and final sync time together.
 
@@ -382,3 +388,48 @@ In mixed mode, two of the eight workers keep 64 fixed names across both shards. 
 The all-API workload includes `Link.path` for absolute paths, `Link` for names under an open directory and `Link.cross` for a remote target on a multi-shard filesystem. The cross-shard phase issues one transaction at a time. Setup and alias removal run outside the timing window.
 
 JSON results include the end-of-phase `data_obsolete_bytes`, `data_gc_pending_bytes`, `meta_physical_bytes`, `data_physical_bytes`, `reachable_logical_bytes` and `reachable_physical_bytes`. Cleaner work, gross retirement and sweep counts are phase differences. See [GC and space usage](../README.md#inspecting-gc-and-space-usage) for the distinction between publication and physical reclamation.
+
+## Single-file write controls
+
+Use a local build configured with `BUILD_TESTING=ON`. Run from the NeoFS plugin directory.
+Each case gets a fresh private PostgreSQL database and disposable CS images. Use an empty report
+path. The launcher never takes an existing cluster endpoint.
+
+```bash
+cmake --build build --target neofs_metaserver neofs_trial neofs_nm_memory_trial neofs_nm_index_trial neofs_blob_append_trial
+python3 bench/write_limits.py ../../build-release-libcxx-ut build /tmp/neofs-write-check --quick
+python3 bench/write_limits.py ../../build-release-libcxx-ut build /tmp/neofs-write-64 --depth 64
+python3 bench/write_limits.py ../../build-release-libcxx-ut build /tmp/neofs-write-512 --depth 512
+```
+
+Each SDK uses the same four-core, 2 GiB sizing inputs. Each NM runs four shards with two cores
+and 2 GiB. These processes share one host with the three CS processes, CO, MS and PostgreSQL.
+Allow at least 12 GiB free. `--quick` checks the workflow with 32 MiB files. Use the default
+2 GiB files for measurement. `--io-kib 64` selects the larger random IO size.
+
+The three NeoFS cases seed one file and replay the same 1 GiB of aligned random overwrites
+through one exclusive writer. The driver sets `NEOFS_BENCH_WRITES_PER_FILE` to keep the offset
+sequence identical. Throughput includes the final FSync. The caller latency histogram stops
+at future completion. Check `results.jsonl` for the observed operation counts and timings.
+
+| Mode | What the timed operation includes |
+| --- | --- |
+| durable | Regular NM with the persistent journal and index |
+| memory-log | Same NM and journal encoding with the metadata segment held in RAM |
+| memory-index | Index updates only, with no commit log or recovery |
+| blob | One bare AppendAsync per block, up to 128 outstanding appends and a final SyncBlobMeta |
+| packed-sync | Approximate physical append sizes, reverse header space and periodic SyncBlobMeta |
+| packed | Same packed input with a single final SyncBlobMeta |
+
+The two volatile servers are local test targets excluded from installation. They require a
+new lease with no published head. They reserve empty Blob IDs and leave file data on real
+three-replica Data Blobs. They cannot recover, fail over or reopen the filesystem.
+The index-only control requires direct writes and stops on cache exhaustion.
+
+The Blob controls measure append throughput. They do not implement random overwrites.
+The packed controls reuse a prepared buffer and report equivalent user operations per
+second alongside the actual append count. At 4 KiB they use 32 records per append,
+depth one and a periodic barrier every seven appends. At depth 512 the 4 KiB controls instead use 64 records
+per append, depth four and a periodic barrier every four appends. At 64 KiB they use four records
+per append, depth four and a periodic barrier every four appends. The unpacked Blob control
+limits the selected depth to 128 to leave room under the per-handle admission limit. Use `--modes durable memory-index` for a shorter comparison.

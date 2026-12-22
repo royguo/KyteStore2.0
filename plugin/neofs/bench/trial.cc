@@ -105,13 +105,17 @@ static int Trial(int argc, char** argv) {
              seconds = std::stoul(argv[7]), batch = std::stoul(argv[8]);
   const auto epoch = std::stoll(argv[9]);
   const bool seed = phase == "seed", ingest = phase == "ingest", rw = phase == "randwrite", rr = phase == "randread";
+  const bool queued = rw && EnvironmentNumber("NEOFS_BENCH_ASYNC_WRITES", 0);
+  // Fix the overwrite trace across server variants, including repeated offsets.
+  const auto writes = queued ? EnvironmentNumber("NEOFS_BENCH_WRITES_PER_FILE", 0) : 0;
   // Keep seed data and its verification stamps identical between IO sizes.
   const auto block = rr || rw ? EnvironmentNumber("NEOFS_BENCH_IO_BYTES", stamp) : stamp;
   Require(block == stamp || block == 65536, "io-bytes");
   const bool seqr = phase == "seqread", seqw = phase == "seqwrite";
-  Require((seed || ingest || rw || rr || seqr || seqw) && jobs && jobs <= 64 && depth && depth <= (rr ? 128 : 64) &&
-              (!rr || jobs * depth <= kMaxReadBatch) && (rw || rr || depth == 1) && mib && mib <= 16384 && seconds &&
-              seconds <= 900 && batch && batch <= 4096 && dir.starts_with("/trial-") &&
+  const unsigned max_depth = rr ? 128 : (queued ? 512 : 64);
+  Require((seed || ingest || rw || rr || seqr || seqw) && jobs && jobs <= 64 && depth && depth <= max_depth &&
+              (!(queued || rr) || jobs * depth <= kMaxReadBatch) && (rw || rr || depth == 1) && mib && mib <= 16384 &&
+              seconds && seconds <= 900 && batch && batch <= 4096 && dir.starts_with("/trial-") &&
               dir.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", 1) ==
                   std::string::npos,
           "geometry");
@@ -131,7 +135,6 @@ static int Trial(int argc, char** argv) {
   FilesystemInfo fs;
   Check(sdk.GetFilesystemInfo(fs), "filesystem");
   Require(fs.shard_count == EnvironmentNumber("NEOFS_BENCH_SHARDS", fs.shard_count), "shard-count");
-  const bool queued = rw && EnvironmentNumber("NEOFS_BENCH_ASYNC_WRITES", 0);
   const auto width = rw && !queued ? jobs * depth : jobs;
   Require(rr || width <= sdk.GetClientStats().max_calls, "synchronous admission");
   uint64_t size = mib * large;
@@ -180,7 +183,7 @@ static int Trial(int argc, char** argv) {
         };
         std::deque<Pending> queue;
         while (true) {
-          while (queue.size() < depth && Clock::now() < stop) {
+          while (queue.size() < depth && (writes ? sample.ops + queue.size() < writes : Clock::now() < stop)) {
             auto off = random() % (size / block) * block;
             if (queued) {
               Fill(bytes, file, off, block, 1);

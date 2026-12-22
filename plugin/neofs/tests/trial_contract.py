@@ -100,7 +100,16 @@ kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
                 trial.plan(config)
         config["sdk"]["ASYNC_WRITES"] = 1
         self.assertEqual(trial.plan(config)["windows"][2]["outstanding_per_host"], 4096)
-        config["phases"][2]["depth"] = 65
+        for phase in config["phases"][:4]:
+            phase["jobs"] = 1
+        config["phases"][2]["depth"] = 512
+        trial.plan(config)
+        config["phases"][2]["depth"] = 513
+        with self.assertRaises(ValueError):
+            trial.plan(config)
+        for phase in config["phases"][:4]:
+            phase["jobs"] = 9
+        config["phases"][2]["depth"] = 512
         with self.assertRaises(ValueError):
             trial.plan(config)
 

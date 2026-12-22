@@ -4,19 +4,19 @@
 #include <array>
 
 #include "gc/policy.h"
-#include "storage/journal.h"
+#include "journal.h"
 #include "storage/usage.h"
 
-namespace neofs {
-bool Journal::Fits(uint64_t bytes) const {
+namespace neofs::test {
+bool RawJournal::Fits(uint64_t bytes) const {
   // Every non-final frame is full except for less than one maximum-sized item.
   constexpr size_t payload = kStripeBytes - kFixed - kPageBytes - kItemHeader - kMaxPagePayload;
   return bytes + (bytes / payload + 1) * kFixed <= config_.capacity;
 }
-bool Journal::ShouldRotate() const { return gc::Rotate(segment_->Size(), stats_.live_bytes, index_.size()); }
+bool RawJournal::ShouldRotate() const { return gc::Rotate(segment_->Size(), stats_.live_bytes, index_.size()); }
 // Most groups append directly. A conservative bound covers full images and tombstones.
 // Only an imminent rollover needs to inspect the reference table.
-bool Journal::CanKeepContents(const Changes& changes, uint64_t dirty) const {
+bool RawJournal::CanKeepContents(const Changes& changes, uint64_t dirty) const {
   const auto tail = std::min<uint64_t>(kStripeBytes, config_.capacity - segment_->Size());
   constexpr size_t max_tombstone = kItemHeader + 8 + 1 + kNameLimit + 2;
   if (kFixed + dirty + (changes.size() + dirty_.size()) * max_tombstone <= tail) return true;
@@ -56,7 +56,7 @@ bool Journal::CanKeepContents(const Changes& changes, uint64_t dirty) const {
   return kept.size() < config_.segments && Fits(projected);
 }
 
-std::set<SegmentId> Journal::Retain(uint64_t& sparse) const {
+std::set<SegmentId> RawJournal::Retain(uint64_t& sparse) const {
   std::map<SegmentId, gc::MetaSegment> usage;
   uint64_t projected = dirty_bytes_;
   for (const auto& [key, loc] : index_) {
@@ -92,7 +92,7 @@ std::set<SegmentId> Journal::Retain(uint64_t& sparse) const {
   sparse = plan.sparse;
   return std::move(plan.keep);
 }
-Status Journal::BuildCheckpoint(Segment& fresh, const std::set<SegmentId>& keep) {
+Status RawJournal::BuildCheckpoint(Segment& fresh, const std::set<SegmentId>& keep) {
   Stripe stripe(config_, next_, fresh, inodes);
   // Adjacent payloads can belong to unrelated hash leaves. Plan these leaves together and
   // allocate all relocated contents before writing the corresponding page images. Staged
@@ -194,7 +194,7 @@ Status Journal::BuildCheckpoint(Segment& fresh, const std::set<SegmentId>& keep)
 // A bulk ingestion can leave neighboring directory ranges scattered over many append groups.
 // This optional maintenance pass rewrites them in cursor order and bounds RAM to a read window
 // plus one stripe. The old published set remains authoritative until the final fenced switch.
-Status Journal::PackCheckpoint(Segment& fresh) {
+Status RawJournal::PackCheckpoint(Segment& fresh) {
   // Place all contents at the front of each frame. Metadata ranges then remain sequential for ListFiles.
   Changes block;
   size_t planned = kFixed;
@@ -242,7 +242,7 @@ Status Journal::PackCheckpoint(Segment& fresh) {
   }
   return flush(Frame::Last);
 }
-Status Journal::Checkpoint() {
+Status RawJournal::Checkpoint() {
   if (!dirty_.empty()) return Error(KYTESTORE_BUSY);
   Materialize();
   auto s = Replace(false);
@@ -258,7 +258,7 @@ Status Journal::Checkpoint() {
   }
   return s;
 }
-Status Journal::Replace(bool startup) {
+Status RawJournal::Replace(bool startup) {
   // A single head authorizes retirement in both streams. Read the final catalog,
   // including staged edits and materialized redo, before mutating page offsets.
   CatalogDelta recovered;
@@ -374,4 +374,4 @@ Status Journal::Replace(bool startup) {
   }
   return {};
 }
-}  // namespace neofs
+}  // namespace neofs::test

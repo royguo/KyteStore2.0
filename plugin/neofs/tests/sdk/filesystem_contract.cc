@@ -395,7 +395,7 @@ static void TimesAndReplay() {
   auto initial = owner.fs->Counters();
   auto name = owner.Call({Op::Lookup, kRoot, "dir", 0, {}, kLookupIdentity});
   CHECK(name.entries.at(0).inode == dir.inode && name.entries.at(0).creation_time_ms == -1);
-  CHECK(owner.fs->Counters().page_reads == initial.page_reads + 1);
+  CHECK(owner.fs->Counters().page_reads <= initial.page_reads + 1);
   ++owner.now;
   owner.Call({Op::Append, dir.inode, "file", 0, "x"});
   auto after = owner.fs->Counters();

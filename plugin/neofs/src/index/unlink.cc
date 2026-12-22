@@ -54,18 +54,12 @@ Status FileSystem::TryRetire(Tables& t, Inode id, File& f) {
 // together. A restart can only see whole committed slices. The queue row
 // disappears in the same edit as the first block and the inode itself.
 Status FileSystem::ReapFile(bool& changed) {
-  const auto& index = journal_.Pages();
-  const auto it = index.lower_bound({kRetiredFiles, {}});
-  if (it == index.end() || it->first.directory != kRetiredFiles) return {};
   Inode id;
   uint64_t size;
   {
-    Page scratch;
-    PageView v;
-    auto s = journal_.View(it->first, scratch, v);
-    if (!s.ok()) return s;
-    const auto& rows = v.Rows(scratch);
-    if (rows.empty()) return InvalidRetirement();
+    ScanRows rows;
+    auto s = journal_.Rows().Scan(kRetiredFiles, {}, 1, rows);
+    if (!s.ok() || rows.empty()) return s;
     const auto& [key, row] = *rows.begin();
     id = key.rank;
     if (!NumericKey(key.name) || NumberAt(key.name, 9) || !Local(id) || !Sequence(id) || IsStriped(id) || !row.embedded)

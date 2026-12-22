@@ -218,7 +218,7 @@ The default mapping budget is one eighth of the effective SDK memory limit. To c
 
 ## Publish writes and recover a tail
 
-Use a matching SDK and NM. New filesystems use superblock format 9 and segment format 21. Keep existing format 8/20 filesystems on their matching binaries. There is no in-place upgrade. Use a fresh namespace for a new filesystem. Never reformat to change the capacity.
+Use a matching SDK and NM. New filesystems use superblock format 9 and segment format 22 with [KyteTree metadata](../../plugin/neofs/README.md#storage-and-publication). Keep existing format 9/21 and 8/20 filesystems on their matching binaries. There is no in-place upgrade. Use a fresh namespace for a new filesystem. Never reformat to change the capacity.
 
 An automatically renewed exclusive handle can defer publication for `PWrite` and [`PWriteAsync`](../../plugin/neofs/README.md#queued-positioned-writes) covering whole 4 KiB blocks at an aligned offset. The asynchronous call copies its input on submission. Check each future for the append result before issuing dependent reads. After setup, the foreground call returns once the Blob SDK acknowledges the append. The caller can reuse its buffer. Another SDK may still see the previous mapping. Wait for a successful `FSync`, `FDataSync` or `CloseFile` before handing the file to another job. A reader with cached extents may also need its next token refresh.
 
