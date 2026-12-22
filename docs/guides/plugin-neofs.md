@@ -32,13 +32,13 @@ Format the unused namespace once. Check the printed `NeoFS superblock` ID, names
 output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000 --namespace=10 --shards=1 --cpus=4 --memory-mib=1024
 ```
 
-Start the owner and wait for `NeoFS ready namespace=10 shard=0/1`. For restarts, run this command again without formatting.
+Start the owner and wait for `NeoFS ready namespace=10 shard=0/1`. For restarts, run this command again without formatting. On a multi-shard owner, wait for each expected shard to report ready before sending a workload. The metrics endpoint can respond while the NM is still recovering its shards.
 
 ```sh
 output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --namespace=10 --shard=0 --cpus=4 --memory-mib=1024
 ```
 
-Start with the CPU and memory budgets alone. The NM prints its effective Peer and Blob settings in the `NeoFS resources` log. For example, an owner with two effective cores and 1 GiB uses eight workers and allows nine connections to the same participant. The extra capacity lets recovery overlap foreground work. Follow the [connection limits](../../plugin/neofs/README.md#connection-limits) to override individual settings. For a client, inspect `GetClientStats().settings.connections` in C++ or `getConnectionSettings()` in Java.
+Start with `--cpus` and `--memory-mib`. Use `--max-inflight-rpcs` only to override the shared limit on physical ChunkServer RPCs. Run with `--dump-config=json` to inspect the derived plan offline. An NM with two effective cores and 1 GiB uses two Blob workers, up to 64 physical RPCs and up to 16 simultaneous Peer exchanges. It allows 17 outbound sockets per participant. See [connection limits](../../plugin/neofs/README.md#connection-limits) for the separate socket settings. Inspect client settings with `GetClientStats().settings.connections` in C++ or `getConnectionSettings()` in Java.
 
 In another terminal, build the [external C++ example](../../plugin/neofs/examples/list.cc) against the installed package and list the root.
 

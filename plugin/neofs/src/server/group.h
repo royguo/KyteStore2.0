@@ -77,7 +77,7 @@ class GroupPolicy {
       } else if (!Mutates(job->request.op))
         break;
       // Bound queued payload coalescing. The first RPC is indivisible and
-      // can exceed a lower operator-selected group target.
+      // can exceed a lower resource-derived group target.
       if (Mutates(next.op)) {
         payload += next.Bytes().size();
         aligned_writes &= next.WriteBatch();

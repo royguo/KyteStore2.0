@@ -31,6 +31,8 @@ and the number of publication coroutines. The report rejects mixed random IO siz
 
 To measure asynchronous random writes, use a fresh report directory and add `--async-write-depth 64` to the single-client command. Values from 1 to 64 select one submitter with that many outstanding futures. Omitting the flag uses eight blocking callers. Both modes include the final `FSync` in throughput. Each process reports the total time spent in that last write barrier in `final_fsync_us` for random and sequential writes. The request histograms measure calls or future completion before that barrier. Compare `ops / direct_appends` for CS batching and `ops / direct_publishes` for NM batching. Inspect `direct_sync_us` separately from `direct_publish_us`. Stage totals can overlap foreground requests.
 
+The random IO driver reclaims a completed future before blocking on the oldest one. This keeps delayed requests from holding up the next submission when another slot is ready. For a comparison, build both trials from the same driver source, keep the filesystem geometry and queue depths fixed, alternate the versions and use independent write datasets. Report the random IO size, requests per second, latency distribution and final sync time together.
+
 The single-client trial records NM journal counters before and after the timed phase. Compare `nm_append_us`, `nm_sync_us` and `nm_appended_bytes` with SDK publication time. For a standalone `neofs_trial` run, set `NEOFS_BENCH_NM_STATS=1` on one observer only. These measurements cover all shards and include concurrent activity. Summing them across clients would count the same work multiple times.
 
 Use `--parallel` with a fresh destination to exercise the multi-process launcher on two SDKs with smaller files. This checks the common start, per-worker logs, histogram merge and all five measurement windows without waiting 15 minutes.
@@ -54,6 +56,11 @@ Use [runtime-five.json](runtime-five.json) on a disposable filesystem with the
 The metadata host runs one NM with four shards. The three CS hosts each serve one disk.
 The client runs one SDK with 24 CPUs and 16 GiB. The plan reserves 32 GiB of logical seed data,
 with additional space needed for replication, overwrites, ingestion, metadata and GC.
+
+Before starting the client, wait for all four `NeoFS ready` records from the current NM start. When
+metrics are enabled, check that `kytestore_neofs_assigned_shards` is four on this single owner.
+A successful metrics scrape alone can precede completion of journal recovery. Record any failed
+startup checks separately from timed results.
 
 Run `python3 bench/trial.py --profile bench/runtime-five.json` from the plugin directory to inspect
 the plan offline. For a live run, pass the same profile to both steps below, selecting a fresh run ID
@@ -267,7 +274,7 @@ Use the same geometry with `--bytes 1024`, `--bytes 1025` and `--bytes 4096` to 
 plugin/neofs/bench.sh --core build-release-libcxx-ut --files 512 --bytes 4096 --threads 4 --clients 2 --batch 32 --passes 3 --rounds 2 --cache-pages 4 --metrics
 ```
 
-Use the private-directory workload below to measure grouping. Run it once with the default policy and once with `--server-option=--commit-wait-us=0`. Compare the `syncs` and `rpc.ms.sync` counts alongside P99. A group may contain several successful operations. A segment replacement has its own Sync and fenced publication.
+Use the private-directory workload below to measure grouping. Compare one client with concurrent clients on the same owner. NM takes the compatible requests already queued when it dispatches the group. Compare `syncs`, `rpc.ms.sync`, P99 and the rates of `kytestore_neofs_nm_fifo_requests_total` and `kytestore_neofs_nm_fifo_groups_total`. A segment replacement has its own Sync and fenced publication.
 
 ## Concurrent clients
 

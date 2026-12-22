@@ -151,6 +151,8 @@ try (var writer = topology.openPeer(new PeerConnection.Options(loopback, false),
 
 `openPeer` resolves routes on demand. The background variant loads routes before returning and refreshes them on a worker. Its `cachedTopology`, `cachedWriter`, `cachedWriters` and `cachedWriterMembers` use local snapshots. A vacant shard returns `NOT_FOUND` for a single lookup or a zero SDK ID in a range. Expired routes return `UNAVAILABLE`.
 
+Use `peer.ingress()` to inspect the local inbound limit, open connections, active and peak exchanges, callback thread count, dispatches, saturation and rejections. One exchange can process several ready frames. An idle connection uses no handler slot. The listener and membership tasks share Blob SDK IO workers in Photon builds. Potentially blocking Java handlers run on separate native threads created on demand up to the configured limit.
+
 Handlers can run concurrently. Throw `BlobException` to send a status and cause. Unexpected handler exceptions return `INTERNAL`. Use `stopHeartbeat()` for terminal withdrawal, including from a handler. Close outside handlers to drain calls, leave the group and release worker references. An open peer keeps its client busy.
 
 ## Run the installed example

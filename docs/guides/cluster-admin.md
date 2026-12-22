@@ -166,6 +166,17 @@ Open **Plugins → NeoFS** at `/plugins/neofs`. The live page reads local Promet
 | Physical usage stays high after deletion | Check obsolete bytes, pending GC, writing Blobs and open handles. Compare with an explicit `StatFS` audit if the difference persists. |
 | Low NM throughput while a job is busy | Check the SDK graphs. Cached extent reads and direct writes reach CS without carrying the data through NM. |
 
+Use the four **Metrics → NeoFS** panels below with a single NM selected. The rates describe work completed over the graph window. Gauges show the scrape instant and can miss a short burst.
+
+| Panel | Interpretation |
+| --- | --- |
+| NM Peer concurrency | Compare active exchanges with the handler limit and inbound connections. Idle sockets use no handler slots. A suspended handler still holds its slot. A rise in `kytestore_neofs_nm_peer_throttle_total` records saturation. Check rejections separately. |
+| NM Blob RPC pressure | Compare live and peak physical CS requests with the shared RPC limit. Use `kytestore_neofs_nm_blob_memory_reserved_bytes` and `kytestore_neofs_nm_blob_memory_limit_bytes` to check the managed memory budget. The process also uses memory outside that budget. |
+| NM FIFO grouping | Compare requests per group for all queued operations and for deferred publications. Near one is expected with a single eligible stream. Only ready neighbors can merge. |
+| NM queue and publication latency | Queue time is per request. Metadata application and commit times are per publication group. Compare them with SDK sync time and final `FSync` before changing the RPC limit. |
+
+For a short diagnostic run, set NM `--trace-every` to a positive sampling interval. Search for `NeoFS nm_write stage=group` and compare the shard, request count, summed queue time, apply time, commit time and status. Use zero to disable sampling. Check `kytestore_neofs_nm_publish_failures_total` and lease logs before attributing a slow publication to storage.
+
 ## Monitor KiteCache applications
 
 Open **Plugins → KiteCache** or go to `/plugins/kitecache`. The live view needs the monitoring package. It reads from local Prometheus and works independently of Grafana. Without any targets it shows connection instructions. The core cluster dashboards need no plugin configuration.
