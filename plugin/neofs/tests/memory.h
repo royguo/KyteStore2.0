@@ -6,12 +6,14 @@
 #include <utility>
 
 #include "check.h"
-#include "raw_index.h"
+#include "index/filesystem.h"
 
 namespace neofs::test {
-inline Reply Run(RawIndex& d, const Request& r, int code = KYTESTORE_OK) {
+inline Reply Run(FileSystem& d, const Request& r, int code = KYTESTORE_OK) {
   Reply out;
   auto s = d.Apply(r, out);
+  if (s.code != code)
+    std::fprintf(stderr, "op=%u name=%s status=%d expected=%d\n", unsigned(r.op), r.name.c_str(), int(s.code), code);
   CHECK(s.code == code);
   if (s.ok() && Mutates(r.op)) OK(d.Commit(1));
   return out;

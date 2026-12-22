@@ -17,9 +17,8 @@ struct InodeUsage {
   uint64_t files = 0;     // Distinct linked inodes, not names.
 
   bool Account(const Record& record, bool adding) {
-    auto* value = std::get_if<std::string>(&record.data);
-    if (!record.embedded || !value) return false;
-    Decoder d(*value);
+    if (!record.embedded) return false;
+    Decoder d(record.data);
     uint64_t size;
     uint8_t kind;
     if (!DecodeFilePrefix(d, size, kind)) return false;

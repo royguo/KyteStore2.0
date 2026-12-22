@@ -45,7 +45,7 @@ Status TakeRecord(Inode table, std::string& bytes, Record& out) {
 }
 void Save(kt::WriteBatch& batch, std::string key, const std::optional<Record>& row) {
   if (!row) return batch.Delete(std::move(key));
-  if (row->embedded) return batch.Put(std::move(key), std::get<std::string>(row->data));
+  if (row->embedded) return batch.Put(std::move(key), row->data);
   Encoder e;
   e.U64(row->inode);
   e.U8(row->directory);
@@ -129,12 +129,12 @@ Status Index::Lookup(Inode table, const Position& pos, Record& out) {
   if (s.ok() && reads == stats_.page_reads) ++stats_.page_hits;
   return s.ok() ? TakeRecord(table, value, out) : s;
 }
-Status Index::Probe(std::span<const PageKey> keys, std::vector<std::optional<Record>>& out) {
+Status Index::Probe(std::span<const RowKey> keys, std::vector<std::optional<Record>>& out) {
   kt::ReadView view;
   if (auto s = Visible(view); !s.ok()) return s;
   std::vector<std::string> encoded;
   encoded.reserve(keys.size());
-  for (auto& key : keys) encoded.push_back(Encode(key.directory, key.low));
+  for (auto& key : keys) encoded.push_back(Encode(key.directory, key.position));
   Results results;
   const auto reads = stats_.page_reads;
   if (auto s = view.MultiGet(encoded, results); !s.ok()) return s;
@@ -197,19 +197,19 @@ Status Index::Scan(Inode table, const Position& begin, size_t limit, ScanRows& r
   return {};
 }
 
-Status Index::Stage(const Edits& edits, const std::set<PageKey>& directories, const std::map<Inode, int64_t>& names,
+Status Index::Stage(const Edits& edits, const std::set<RowKey>& directories, const std::map<Inode, int64_t>& names,
                     bool preview) {
   size_t bytes = 0;
   for (auto& [key, row] : edits) {
-    if (Internal(key.directory) != NumericKey(key.low.name) ||
-        (row && (row->embedded != Internal(key.directory) || row->External() ||
+    if (Internal(key.directory) != NumericKey(key.position.name) ||
+        (row && (row->embedded != Internal(key.directory) || (!row->embedded && !row->data.empty()) ||
                  (row->embedded && (row->inode != key.directory || row->directory || row->Size() > kMaxFileBytes)))))
       return Bad();
     // Two length fields precede each WAL row. A directory binding adds
     // the table, parent, hash, inode and kind beside the original name.
-    bytes += Internal(key.directory) ? 25 + (row ? row->Size() : 0) : 25 + key.low.name.size() + (row ? 9 : 0);
+    bytes += Internal(key.directory) ? 25 + (row ? row->Size() : 0) : 25 + key.position.name.size() + (row ? 9 : 0);
   }
-  for (auto& key : directories) bytes += 40 + key.low.name.size();
+  for (auto& key : directories) bytes += 40 + key.position.name.size();
   // Each non-home owner must be able to serve populated stripes after
   // restart even if the home is offline. Do not trust a stale positive
   // after the last name disappears. Commit counts alongside the names.
@@ -249,15 +249,15 @@ Status Index::Stage(const Edits& edits, const std::set<PageKey>& directories, co
   }
   for (auto& [key, row] : edits) {
     if (key.directory == kDataCatalog || key.directory == kWritingBlobs) {
-      SegmentId id{NumberAt(key.low.name, 9), key.low.rank};
+      SegmentId id{NumberAt(key.position.name, 9), key.position.rank};
       (key.directory == kDataCatalog ? catalog_ : stream_changes_)[id] = row.has_value();
     }
-    Save(group_, Encode(key.directory, key.low), row);
+    Save(group_, Encode(key.directory, key.position), row);
   }
   // A narrow directory-only secondary index lets a restart rebuild Parents
   // without scanning file names, inode contents or extent mappings.
   for (auto& key : directories) {
-    auto encoded = Encode(key.directory, key.low);
+    auto encoded = Encode(key.directory, key.position);
     encoded[0] = kEdge;
     auto& row = edits.at(key);
     if (row && row->directory)

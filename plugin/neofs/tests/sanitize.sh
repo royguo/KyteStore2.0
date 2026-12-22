@@ -25,9 +25,9 @@ mapfile -t folly_sources <third_party/folly.sources
 flags+=(-isystem third_party/folly -DFOLLY_NO_CONFIG=1 -DFOLLY_HAVE_WEAK_SYMBOLS=1)
 if [[ $sanitizers == *address* ]]; then flags+=(-DFOLLY_LIBRARY_SANITIZE_ADDRESS=1); fi
 objects=()
-sources=("${folly_sources[@]/#/third_party/folly/}" tests/raw_index.cc src/sdk/io/local_file.cc
+sources=("${folly_sources[@]/#/third_party/folly/}" src/sdk/io/local_file.cc
          src/format/superblock.cc src/protocol.cc src/index/*.cc src/index/directory_transaction/*.cc src/gc/*.cc
-         src/storage/tree/*.cc src/storage/{commit,content,data,data_blob_manager,journal,segment}.cc tests/raw/*.cc)
+         src/storage/tree/*.cc src/storage/{commit,content,data,data_blob_manager,journal,segment}.cc)
 for source in "${sources[@]}"; do
     object="$build/${source//\//_}.o"
     extra=()
@@ -68,7 +68,7 @@ fi
 "$build/tokens"
 "$build/data-reader"
 "$compiler" "${flags[@]}" tests/ingest.cc "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/ingest"
-for test in unit filesystem hardlink space layout storage model stream_model extent_index extent_model; do
+for test in unit filesystem hardlink space layout storage model stream_model extent_index extent_leaf extent_model; do
     "$compiler" "${flags[@]}" "tests/$test.cc" "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/$test"
 done
 "$build/unit"
@@ -81,5 +81,6 @@ done
 "$build/ranges"
 "$build/stream_model"
 "$build/extent_index"
+"$build/extent_leaf"
 "$build/extent_model"
 "$build/model" "${1:-6}" "${2:-150}"

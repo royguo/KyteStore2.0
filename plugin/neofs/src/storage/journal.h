@@ -23,8 +23,8 @@ struct CacheUsage {
 };
 
 struct ContentRead {
-  Payload ref;          // Stable even after eviction of the source directory page.
-  std::string* out;     // Borrowed from a reply slot or a moving page for the duration of the request.
+  Payload ref;          // Data Blob location copied from the extent.
+  std::string* out;     // Reply buffer borrowed for the duration of this read.
   uint32_t begin = 0;   // First byte wanted within this record.
   uint32_t target = 0;  // First byte of the pre-sized reply to fill.
   uint32_t count = 0;   // Slice length. Zero replaces the entire output string.
@@ -58,9 +58,7 @@ class Journal {
     contents_.Put(ref, data, metadata::ContentBudget(config_));
   }
   std::span<ContentRead> CacheMisses(std::span<ContentRead>);
-  Status ReadContents(std::span<ContentRead> requests, const std::map<SegmentId, Segment*>& data) {
-    return ReadRecords(requests, true, data, kDataHeader, metadata::ContentBudget(config_));
-  }
+  Status ReadContents(std::span<ContentRead> requests, const std::map<SegmentId, Segment*>& data);
   Status Checkpoint() { return Rows().Checkpoint(); }
   Status Commit(uint32_t mutations, WriteGroup* data = nullptr);
   uint64_t PhysicalBytes(uint64_t length) const { return backend_.PhysicalBytes(length); }
@@ -76,20 +74,17 @@ class Journal {
   }
   const Stats& Counters() const { return stats_; }
 
- protected:
-  Status ReadRecords(std::span<ContentRead>, bool demand, const std::map<SegmentId, Segment*>&, size_t header,
-                     uint64_t budget);
+ private:
   static uint64_t Micros() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
   }
-  const Config config_;         // Fixed for this shard.
-  Backend& backend_;            // Owns the lease and the durable head.
-  uint64_t next_ = 1;           // Next local inode sequence before adding shard bits.
-  ContentCache contents_;       // Immutable Data Blob ranges.
-  components::Fanout helpers_;  // Shared NM workers. Join before releasing segments.
-  Stats stats_;                 // Updated only by the shard sequencer.
- private:
+  const Config config_;                    // Fixed for this shard.
+  Backend& backend_;                       // Owns the lease and the durable head.
+  uint64_t next_ = 1;                      // Next local inode sequence before adding shard bits.
+  ContentCache contents_;                  // Immutable Data Blob ranges.
+  components::Fanout helpers_;             // Shared NM workers. Join before releasing segments.
+  Stats stats_;                            // Updated only by the shard sequencer.
   std::unique_ptr<metadata::Index> rows_;  // Mounted once, after the fence has been checked.
 };
 }  // namespace neofs

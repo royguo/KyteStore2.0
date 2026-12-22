@@ -19,7 +19,7 @@ uint64_t Micros() {
 }
 Status AppendBytes(Segment& segment, std::string_view bytes) {
   while (!bytes.empty()) {
-    auto part = bytes.substr(0, kStripeBytes);
+    auto part = bytes.substr(0, kSegmentIoBytes);
     if (auto s = segment.Append(part); !s.ok()) return s;
     bytes.remove_prefix(part.size());
   }
@@ -28,7 +28,7 @@ Status AppendBytes(Segment& segment, std::string_view bytes) {
 Status ReadBytes(Segment& head, uint64_t offset, size_t length, std::string& out) {
   out.clear();
   while (length) {
-    const auto n = std::min(length, kStripeBytes);
+    const auto n = std::min(length, kSegmentIoBytes);
     std::string bytes;
     if (auto s = head.Read(offset, n, bytes); !s.ok()) return s;
     out += bytes;

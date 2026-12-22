@@ -19,12 +19,11 @@ Status FileSystem::Commit(uint32_t mutations) {
   return gc::AfterCommit(gc_, journal_, false);
 }
 static bool DecodeInode(const RecordView& row, FileView& file) {
-  auto* bytes = std::get_if<std::string_view>(&row.data);
-  return row.embedded && row.inode == kInodes && bytes && file.Decode(*bytes);
+  return row.embedded && row.inode == kInodes && file.Decode(row.data);
 }
 Status FileSystem::Describe(Reply& reply, Op op, bool direct, bool locate) {
   struct Target {
-    PageKey key;        // Stable lookup key until every page has been visited.
+    RowKey key;         // Stable lookup key until every page has been visited.
     Entry& entry;       // Caller-owned attribute slot.
     std::string& data;  // Destination for a whole-file read.
     Status* status;     // Null for a directory listing, which fails as a unit.
@@ -53,8 +52,7 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct, bool locate) {
         return;
       }
       Times times;
-      auto value = row ? std::get_if<std::string_view>(&row->data) : nullptr;
-      if (!value || !row->embedded || row->inode != kDirectoryTimes || !times.DecodeDirectory(*value))
+      if (!row || !row->embedded || row->inode != kDirectoryTimes || !times.DecodeDirectory(row->data))
         failure = Error(KYTESTORE_CORRUPTION);
       else
         times.Describe(e);
@@ -91,7 +89,7 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct, bool locate) {
       target.data = f.small;
   };
   auto s = ProbeRows(
-      journal_, targets.size(), [&](size_t i) -> const PageKey& { return targets[i].key; }, describe);
+      journal_, targets.size(), [&](size_t i) -> const RowKey& { return targets[i].key; }, describe);
   if (!s.ok()) return s;
   if (!failure.ok()) return failure;
   if (op != Op::Read) return {};
@@ -206,7 +204,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       // Both keys are known before the first read. A gather still checks
       // the lease before using any address from the inode.
       auto inode = NumberKey(id);
-      PageKey token{kOpenFiles, NumberKey(id, r.token)};
+      RowKey token{kOpenFiles, NumberKey(id, r.token)};
       auto s = t.Prefetch(kInodes, {&inode, 1}, {&token, 1});
       if (!s.ok()) return s;
     }

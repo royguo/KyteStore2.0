@@ -28,7 +28,7 @@ struct CatalogDelta {
 
   bool Account(const Record& record, int sign, const auto& layout) {
     UsageRecord usage;
-    if (!record.embedded || !usage.Decode(std::get<std::string>(record.data))) return false;
+    if (!record.embedded || !usage.Decode(record.data)) return false;
     blobs += sign;
     bytes += sign * static_cast<int64_t>(usage.end);
     physical += sign * static_cast<int64_t>(layout.PhysicalBytes(usage.end));

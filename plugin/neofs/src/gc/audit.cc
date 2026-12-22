@@ -18,14 +18,14 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
     Position after;
     for (;;) {
       ScanRows rows;
-      auto s = journal.Rows().Scan(table, after, kMaxPageEntries, rows, true);
+      auto s = journal.Rows().Scan(table, after, kScanRows, rows, true);
       if (!s.ok()) return s;
       if (rows.empty()) break;
       after = rows.rbegin()->first;
       for (auto& [key, row] : rows) {
         if (!NumericKey(key.name) || !row.embedded) return bad();
         auto sub = NumberAt(key.name, 9);
-        auto& bytes = std::get<std::string>(row.data);
+        auto& bytes = row.data;
         if (table == kDataCatalog) {
           UsageRecord u;
           if (!u.Decode(bytes) || u.end > config.capacity) return bad();
@@ -52,7 +52,7 @@ Status VerifyCatalog(Journal& journal, const Config& config) {
             s = journal.Rows().Lookup(kInodes, NumberKey(key.rank), inode);
             if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? bad() : s;
             File f;
-            if (!f.Decode(std::get<std::string>(inode.data))) return bad();
+            if (!f.Decode(inode.data)) return bad();
             previous = key.rank;
             end = f.first.End();
             size = f.size;

@@ -25,7 +25,7 @@ class Directory {
     if (op == Op::ReadRanges || op == Op::PRead) return kMaxRangeItems;
     return op == Op::Read ? read_group_items : kMaxLookupItems;
   }
-  static Status GatherNames(const Config&, const Parents&, std::span<const Request* const>, std::vector<PageKey>&);
+  static Status GatherNames(const Config&, const Parents&, std::span<const Request* const>, std::vector<RowKey>&);
   Status ReadGroup(std::span<const Request* const> requests, Reply& reply);
   Status Commit(uint32_t mutations) { return journal_.Commit(mutations); }
   CacheUsage Usage() const { return journal_.Usage(); }

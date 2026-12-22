@@ -5,7 +5,7 @@
 #include <sdsl/int_vector.hpp>
 
 #include "check.h"
-#include "index/page.h"
+#include "index/rows.h"
 
 namespace neofs::test {
 class PackedBoundaries {
@@ -25,7 +25,7 @@ class PackedBoundaries {
     }
   }
 
-  // Like Journal::Range, take the predecessor in this table, even if a page starts on an earlier inode.
+  // Like the extent index, take the predecessor in this table, even if a page starts on an earlier inode.
   // An upper bound of zero means that no page can cover this key.
   size_t UpperBound(uint64_t inode, uint64_t block) const {
     size_t lo = 0, hi = ids_.size();

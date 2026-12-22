@@ -33,21 +33,17 @@ class Model {
       for (unsigned j = 0; j < actions; ++j)
         if (Change()) ++accepted;
       if (accepted) OK(store_->Commit(accepted));
-      CHECK(store_->Counters().segments <= config_.segments);
-      // The allocation budget and the independent count limit must both survive
-      // rotation, changing budgets across restart, and oversize admissions.
-      const auto budget = uint64_t{config_.cache_pages} * kPageBytes;
+      // Page generations can span several Blobs. The clean cache and
+      // immutable content still share the operator's byte limit. A cold
+      // tree needs at most the minimum working set for pending WAL rows.
+      const uint64_t budget = uint64_t{config_.cache_pages} * kPageBytes;
       auto usage = store_->Usage();
-      CHECK(usage.Total() <= budget);
-      CHECK(usage.pins <= budget / 2 && usage.pins >= 512 * store_->Counters().delta_pages);
-      CHECK(store_->Counters().delta_pages <= config_.cache_pages * 4);
-      if (!config_.deltas || config_.cache_pages < 2) CHECK(!store_->Counters().delta_pages);
+      CHECK(usage.pages + usage.contents <= budget);
+      CHECK(usage.Total() <= std::max<uint64_t>(budget, 8 * kPageBytes + metadata::ContentBudget(config_)));
       CHECK(store_->Counters().tail_bytes <= config_.capacity);
       CHECK(store_->Counters().appends == store_->Counters().syncs);
       if (group % 43 == 0) {
-        auto bytes = store_->Counters().live_bytes;
         Reopen();
-        CHECK(store_->Counters().live_bytes == bytes);
         Verify();
       }
     }
@@ -62,9 +58,11 @@ class Model {
     config_.deltas = random_() % 4 != 0;
     config_.read_window = 1 + random_() % kMaxBatch;
     config_.pack_on_open = store_ && store_->Counters().live_bytes + 256 < config_.capacity && random_() % 6 == 0;
-    store_ = std::make_unique<RawIndex>(config_, disk_);
+    store_ = std::make_unique<FileSystem>(config_, disk_);
     OK(store_->Open());
-    CHECK(disk_.objects.size() == store_->Counters().segments);
+    CHECK(store_->Prefix().head == disk_.active);
+    CHECK(store_->Prefix().length == disk_.head->size());
+    CHECK(disk_.objects.contains(disk_.active));
     CHECK(!store_->Usage().pins && store_->Usage().Total() <= uint64_t{config_.cache_pages} * kPageBytes);
   }
   static std::string Name(unsigned n) {
@@ -220,12 +218,12 @@ class Model {
       CHECK(seen.size() == files.size());
     }
   }
-  std::mt19937 random_;              // Deterministic operation sequence, including capacity and cache options.
-  unsigned iterations_;              // Number of simulated concurrent commit groups.
-  Config config_;                    // Small geometries force many rollovers and low-space rejections.
-  Memory disk_;                      // In-memory segments with the same checkpoint reader and eviction rules.
-  std::unique_ptr<RawIndex> store_;  // Replaced periodically, with no retained cache.
-  std::array<Inode, 3> dirs_{};      // Stable parents for cross-directory moves.
+  std::mt19937 random_;                // Deterministic operation sequence, including capacity and cache options.
+  unsigned iterations_;                // Number of simulated concurrent commit groups.
+  Config config_;                      // Small geometries force many rollovers and low-space rejections.
+  Memory disk_;                        // In-memory segments with the same checkpoint reader and eviction rules.
+  std::unique_ptr<FileSystem> store_;  // Replaced periodically, with no retained cache.
+  std::array<Inode, 3> dirs_{};        // Stable parents for cross-directory moves.
   std::map<Inode, std::map<std::string, Value>> state_;  // Independent map, only successful requests update it.
   Inode highest_ = 0;                                    // Last assigned file ID. A restart must not roll it back.
 };

@@ -80,7 +80,7 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
     }
     if (Local(item.entry.inode)) keys.push_back(NumberKey(item.entry.inode));
   }
-  std::vector<PageKey> tokens;
+  std::vector<RowKey> tokens;
   for (auto* r : requests)
     if (r->token) tokens.push_back({kOpenFiles, NumberKey(r->parent, r->token)});
   auto s = tables.Prefetch(kInodes, keys, tokens);

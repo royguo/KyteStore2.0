@@ -58,10 +58,10 @@ static void Observe(const Options& options, const sdk::internal::InodeClient& sd
     std::printf(
         "shard=%u replicas=%u capacity=%lu pages=%lu live=%lu tail=%lu misses=%lu hits=%lu "
         "mutations=%lu appends=%lu syncs=%lu gc=%lu copied=%lu replay=%lu segments=%lu storage=%lu checkpoint=%lu "
-        "relocated=%lu recovery_read=%lu\n",
+        "data_gc_bytes=%lu recovery_read=%lu\n",
         i, stat.replica_count, stat.capacity_bytes, stats.pages, stats.live_bytes, stats.tail_bytes, stats.page_reads,
         stats.page_hits, stats.mutations, stats.appends, stats.syncs, stats.collections, stats.copied_bytes,
-        stats.replay_bytes, stats.segments, stats.storage_bytes, stats.checkpoint_bytes, stats.relocated_bytes,
+        stats.replay_bytes, stats.segments, stats.storage_bytes, stats.checkpoint_bytes, stats.data_gc_bytes,
         stats.recovery_page_bytes);
   }
 }

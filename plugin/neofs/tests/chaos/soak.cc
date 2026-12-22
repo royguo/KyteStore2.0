@@ -721,12 +721,12 @@ class Soak {
       CHECK(s.appends == s.syncs);
       std::printf(
           "{\"phase\":\"stats\",\"shard\":%u,\"files\":%zu,\"pages\":%lu,\"segments\":%lu,\"collections\":%lu,"
-          "\"tail\":%lu,\"live\":%lu,\"storage\":%lu,\"replay\":%lu,\"checkpoint\":%lu,\"relocated\":%lu,\"recovery_"
-          "reads\":%lu,\"relocation_read_bytes\":%lu,\"sparse_segments\":%lu,\"reclaimed_bytes\":%lu,\"content_"
+          "\"tail\":%lu,\"live\":%lu,\"storage\":%lu,\"replay\":%lu,\"checkpoint\":%lu,\"copied_bytes\":%lu,\"recovery_"
+          "reads\":%lu,\"data_gc_read_bytes\":%lu,\"data_gc_bytes\":%lu,\"reclaimed_bytes\":%lu,\"content_"
           "ranges\":%lu}\n",
           i, listed.size(), s.pages, s.segments, s.collections, s.tail_bytes, s.live_bytes, s.storage_bytes,
-          s.replay_bytes, s.checkpoint_bytes, s.relocated_bytes, s.recovery_page_bytes, s.relocation_read_bytes,
-          s.sparse_segments, s.reclaimed_bytes, s.content_ranges);
+          s.replay_bytes, s.checkpoint_bytes, s.copied_bytes, s.recovery_page_bytes, s.data_gc_read_bytes,
+          s.data_gc_bytes, s.reclaimed_bytes, s.content_ranges);
     }
   }
   void Report(const char* phase) {

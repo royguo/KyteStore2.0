@@ -261,8 +261,8 @@ typedef struct {
   uint64_t storage_bytes;          // Bytes in reachable Meta Blobs, before replication.
   uint64_t checkpoint_bytes;       // Head header, segment map and manifest bytes.
   uint64_t recovery_page_bytes;    // Additional page bytes read during tree recovery.
-  uint64_t relocation_read_bytes;  // Page and content read bytes for relocation, including coalescing gaps.
-  uint64_t relocated_bytes;        // Previously committed page and content bytes copied during recovery or cleaning.
+  uint64_t relocation_read_bytes;  // Reserved for ABI compatibility. Use data_gc_read_bytes for Data Blob GC.
+  uint64_t relocated_bytes;        // Reserved for ABI compatibility. Use copied_bytes and data_gc_bytes.
   uint64_t delta_pages;            // Leaves with at least one persisted delta.
   uint64_t delta_records;          // Persisted delta page frames since opening the tree.
   uint64_t delta_bytes;            // Encoded bytes of persisted delta frames.
@@ -287,7 +287,7 @@ typedef struct {
   uint64_t data_gc_pending;        // Data Blobs logically retired since the last checkpoint.
   uint64_t data_gc_catalog_scans;  // Calls that actually searched the Data Blob catalog.
   uint64_t data_gc_retired;        // Data Blobs removed from the reachable set.
-  uint64_t sparse_segments;        // Additional low-utilization segments evacuated on confirmed head switches.
+  uint64_t sparse_segments;        // Reserved for ABI compatibility. KyteTree reports checkpoint collections.
   uint64_t reclaimed_bytes;        // Net decrease in reachable segment bytes during head switches.
   uint64_t meta_physical_bytes;    // Estimated bytes in reachable Meta Blobs after page rounding and replication.
   uint64_t data_physical_bytes;    // Estimated bytes in reachable Data Blobs after page rounding and replication.

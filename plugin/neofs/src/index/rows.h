@@ -4,7 +4,6 @@
 #include <compare>
 #include <map>
 #include <utility>
-#include <variant>
 
 #include "codec.h"
 #include "components/flat_map.h"
@@ -14,10 +13,10 @@
 
 namespace neofs {
 inline constexpr uint32_t kPageBytes = 8192;
-inline constexpr uint32_t kMaxPageEntries = 512;  // Bound decoded nodes even for long runs of shared prefixes.
+inline constexpr uint32_t kScanRows = 512;  // Maximum metadata rows requested by one scan window.
 struct Payload {
-  SegmentId segment;  // Blob containing the immutable file bytes. Its cluster ID comes from the directory page.
-  uint64_t offset;    // Absolute byte offset. Local payloads always precede the page image.
+  SegmentId segment;  // Data Blob ID from the file extent.
+  uint64_t offset;    // Absolute offset of the file bytes after the Data Blob record header.
   uint32_t length;    // Immutable record length in bytes.
   auto operator<=>(const Payload&) const = default;
 };
@@ -26,39 +25,30 @@ struct Position {
   std::string name;   // Raw bytes. Empty only at the beginning of a directory.
   auto operator<=>(const Position&) const = default;
 };
-struct PageKey {
-  Inode directory = 0;  // Parent of every record on the page.
-  Position low;         // Inclusive lower bound. Extent leaves track their first surviving start.
-  auto operator<=>(const PageKey&) const = default;
+struct RowKey {
+  Inode directory = 0;  // Parent directory inode or internal table ID.
+  Position position;    // Exact key within this directory or table.
+  auto operator<=>(const RowKey&) const = default;
 };
-// An uncommitted field owns its bytes or borrows the input of a staged edit.
-// Extent addresses are always copied, so a content read never pins the page.
+// Directory rows bind names to inodes. Internal rows carry encoded metadata.
+// Only the inode and extent codecs interpret references to Data Blob records.
 template <class Bytes>
 struct BasicRecord {
-  Inode inode;                        // Persistent child ID, with its shard in the low 16 bits.
-  bool directory;                     // Directories have no payload.
-  std::variant<Bytes, Payload> data;  // Empty or pending bytes, or an immutable extent after commit.
-  bool embedded = false;              // Tagged metadata value. Kept inside the leaf, including in redo records.
-  uint32_t Size() const {
-    if (auto ref = std::get_if<Payload>(&data)) return ref->length;
-    return std::get<Bytes>(data).size();
-  }
+  Inode inode;            // Persistent child ID, with its shard in the low 16 bits.
+  bool directory;         // Directories have no payload.
+  Bytes data;             // Owned or borrowed metadata bytes. Always empty for a name binding.
+  bool embedded = false;  // True for a typed internal row, including an empty value.
+  size_t Size() const { return data.size(); }
   bool operator==(const BasicRecord&) const = default;
-  // Embedded metadata rows are serialized in the page, including small file bytes.
-  bool External() const { return !embedded && Size() != 0; }
   Entry Describe(const std::string& name) const { return {name, inode, directory, Size()}; }
 };
 using Record = BasicRecord<std::string>;
 using RecordView = BasicRecord<std::string_view>;
 inline Record Own(const RecordView& view) {
-  if (auto ref = std::get_if<Payload>(&view.data)) return {view.inode, view.directory, *ref};
-  return {view.inode, view.directory, std::string(std::get<std::string_view>(view.data)), view.embedded};
+  return {view.inode, view.directory, std::string(view.data), view.embedded};
 }
-inline RecordView Borrow(const Record& row) {
-  if (auto ref = std::get_if<Payload>(&row.data)) return {row.inode, row.directory, *ref};
-  return {row.inode, row.directory, std::string_view(std::get<std::string>(row.data)), row.embedded};
-}
-// Sequence zero is never issued. These page domains cannot be addressed as user directories.
+inline RecordView Borrow(const Record& row) { return {row.inode, row.directory, row.data, row.embedded}; }
+// Sequence zero is never issued. These tables cannot be addressed as user directories.
 // Internal keys start with a NUL (forbidden in names), followed by two big-endian integers.
 enum Table : Inode {
   kInodes = 2,

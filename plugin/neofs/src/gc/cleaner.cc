@@ -23,7 +23,7 @@ static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force,
   for (const auto& [key, row] : rows) {
     next = key;
     UsageRecord usage;
-    if (!NumericKey(key.name) || !row.embedded || !usage.Decode(std::get<std::string>(row.data))) return BadRecord();
+    if (!NumericKey(key.name) || !row.embedded || !usage.Decode(row.data)) return BadRecord();
     const SegmentId id{NumberAt(key.name, 9), key.rank};
     if (!id.high || !id.low) return BadRecord();
     const auto grant = journal.blobs.writing.find(id);
