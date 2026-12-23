@@ -39,7 +39,7 @@ def exercise(args, work):
         stack.callback(cluster.close)
         cluster.bootstrap()
         budget = ["--cpus=2" if args.limited else "--cpus=4", "--memory-mib=1024"]
-        if args.shard_handoff:
+        if args.shard_handoff or args.read_failover:
             from shard_handoff import exercise_handoff
             return exercise_handoff(args, stack, work, env, cluster, budget, stop)
         if args.shard_isolation:
@@ -378,6 +378,13 @@ def main():
     parser.add_argument("--deltas", choices=("on", "off"), default="on")
     parser.add_argument("--interrupt-ingest", action="store_true",
                         help="also kill an owner with concurrent imports pending and reconcile all names")
+    parser.add_argument("--read-failover", choices=("off", "on", "healthy"),
+                        help="continuous reads with takeover off, on, or without a fault")
+    parser.add_argument("--read-reference", type=Path,
+                        help="alternate two compatible reader binaries on the same cluster with --read-failover healthy")
+    parser.add_argument("--read-workers", type=int, default=0, help="read queue coroutines for --read-failover")
+    parser.add_argument("--caller-retry", action="store_true",
+                        help="retry transient reads in the test application for up to 15 seconds")
     parser.add_argument("--shard-handoff", action="store_true",
                         help="withdraw one position on two live NMs, verify cold takeover and preferred handback")
     parser.add_argument("--shard-isolation", action="store_true",
@@ -391,7 +398,14 @@ def main():
     parser.add_argument("--seed", type=int, default=192)
     parser.add_argument("--report", type=Path, help="new JSON lines report, defaults to stdout")
     args = parser.parse_args()
-    if sum(map(bool, (args.shard_handoff, args.shard_isolation, args.writer_rounds, args.stream_rounds))) > 1:
+    if args.read_reference and (args.read_failover != "healthy" or not args.read_reference.is_file()
+                                or args.caller_retry or args.read_workers):
+        parser.error("read-reference needs an existing driver and --read-failover healthy with default settings")
+    if args.read_workers and (not args.read_failover or not 1 <= args.read_workers <= 32):
+        parser.error("read-workers requires --read-failover and a value in 1..32")
+    if args.caller_retry and args.read_failover not in ("off", "on"):
+        parser.error("caller-retry requires --read-failover off or on")
+    if sum(map(bool, (args.read_failover, args.shard_handoff, args.shard_isolation, args.writer_rounds, args.stream_rounds))) > 1:
         parser.error("choose one dedicated fault scenario")
     if not 0 <= args.writer_rounds <= 16 or (args.writer_rounds and
             (args.stream_rounds or not 1 << 20 <= args.segment_bytes <= 4 << 20)):
@@ -403,7 +417,7 @@ def main():
     if not 0 <= args.per_mille <= 1000:
         parser.error("choose --per-mille in [0, 1000]")
     try:
-        args.plan = [] if (args.shard_handoff or args.shard_isolation or args.stream_rounds or args.writer_rounds) else schedule(args.seconds, args.interval, args.faults.split(","), args.seed, args.jitter_ms)
+        args.plan = [] if (args.read_failover or args.shard_handoff or args.shard_isolation or args.stream_rounds or args.writer_rounds) else schedule(args.seconds, args.interval, args.faults.split(","), args.seed, args.jitter_ms)
     except ValueError as error:
         parser.error(str(error))
     if args.report and args.report.exists():

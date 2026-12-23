@@ -65,6 +65,8 @@ class InodeClient {
   Status Flush(OpenToken handle) const;
   Status CloseFile(OpenToken handle) const;
   Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;
+  // Local READY grant, or zero while the inode shard has no usable owner.
+  uint64_t ReadFence(Inode inode) const;
   Status ReadStream(OpenToken handle, uint64_t start, size_t length, std::string& out, uint32_t limit) const;
   Status ReadRanges(OpenToken handle, std::span<const ReadRange> ranges, std::vector<std::string>& out) const;
   Status PWrite(OpenToken handle, uint64_t offset, std::string_view data, bool more = false) const;

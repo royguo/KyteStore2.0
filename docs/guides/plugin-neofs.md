@@ -110,6 +110,12 @@ For a custom mapping, use `--shard=0,3` in place of both NM flags. Set `--takeov
 
 Wait for a `NeoFS ready` line per preferred shard. Check `peer`, `role` and `fence`. The SDK and NMs compute temporary owners from the same CO snapshot. After CO drops a missing peer or records its withdrawal from a shard, an eligible survivor waits three seconds before attempting recovery. It can serve only after obtaining an exclusive MS grant, recovering the journal and Data Blob tails, checking its assignment and publishing the new fence in CO. A `mount deferred` message with a busy lease is expected while the old grant remains valid. Requests can fail during this interval. Retry reads after recovery and reconcile any mutation with an unknown outcome. Restart the failed NM with its original settings for automatic handback. Never force-delete a lease or reformat during recovery.
 
+### Retry reads during takeover
+
+The SDK uses the routing snapshot refreshed by its background heartbeat. It briefly retries a route miss or a pre-execution Peer rejection. A known vacancy or a reply from a retired grant returns `UNAVAILABLE`. The SDK discards stale prefetch data and preserves the application cursor on a failed refill.
+
+Use one retry policy at the application boundary. For side-effect-free reads, retry the same range with jittered backoff until your deadline. Preserve the read-only handle if the file could be replaced. On `BUSY`, reduce concurrency. Check individual batch results before resubmitting. Java exposes these statuses through `NeoIOException.getStatus()`. Never replay a write or a failed writer flush as a read. See the [takeover test](../../plugin/neofs/README.md#read-availability-during-takeover) for a reproducible comparison.
+
 ### Recover an isolated shard
 
 A `NeoFS shard isolated` message identifies the namespace, shard, peer, fence, reason and status. A single lost grant, failed journal recovery or corrupt checkpoint can leave the NM running. Operations on other shards can continue. Requests that depend on the failed shard can return `UNAVAILABLE`. If shard zero is isolated, cross-shard decisions and global capacity reporting can also be unavailable.

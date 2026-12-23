@@ -23,6 +23,7 @@ struct FileStream::State {
   unsigned consecutive = 0;            // Saturates after two successful sequential reads.
   internal::StreamReservation window;  // Charge retained input to the client.
   std::string ahead;                   // Descriptor cursor is at the end of this window.
+  uint64_t fence = 0;                  // Grant that supplied the retained read-ahead bytes.
   size_t consumed = 0;                 // First unread byte of the window.
   internal::WriteBuffer output;        // Prefix not yet sent to the descriptor.
   bool buffered = false;               // Preserve the first barrier failure after buffered acceptance.
@@ -32,7 +33,21 @@ struct FileStream::State {
   void Discard() {
     std::string{}.swap(ahead);
     consumed = 0;
+    fence = 0;
     window.Resize(0);
+  }
+  // This descriptor belongs to this stream alone. Rewind its local
+  // offset to the first byte not yet delivered. Seek(Current) does no IO.
+  Status Rewind(size_t refill = 0) {
+    uint64_t position;
+    auto s = client.Seek(file, -static_cast<int64_t>(Remaining() + refill), SeekWhence::kCurrent, position);
+    if (s.ok()) Discard();
+    return s;
+  }
+  uint64_t Grant() const { return client.impl_->ops.ReadFence(file.inode); }
+  Status CheckWindow() {
+    if (Remaining() && (!fence || fence != Grant())) return Rewind();
+    return {};
   }
   Status Submit(std::string_view bytes) {
     size_t confirmed;
@@ -113,6 +128,7 @@ Status FileStream::Read(uint32_t length, std::string& data) {
   auto& f = *state_;
   if (!f.reading) return Invalid();
   std::lock_guard lock(f.cursor);
+  if (auto s = f.CheckWindow(); !s.ok()) return s;
   const auto cached = f.Remaining();
   if (length <= cached) {
     data.assign(f.ahead, f.consumed, length);
@@ -126,10 +142,16 @@ Status FileStream::Read(uint32_t length, std::string& data) {
   const bool prefetch = needed < target && f.window.Resize(std::max(charge, target));
   std::string next;
   // Keep the old tail and both cursor positions intact on a failed refill.
+  const auto before = cached ? f.fence : prefetch ? f.Grant() : 0;
   auto s = f.client.ReadStream(f.file, prefetch ? target : needed, next, f.limit);
   if (!s.ok()) {
     f.window.Resize(charge);
     return s;
+  }
+  if (cached && before != f.Grant()) {
+    // The descriptor advanced, but no bytes from this call were delivered.
+    if (auto rewind = f.Rewind(next.size()); !rewind.ok()) return rewind;
+    return Error(KYTESTORE_UNAVAILABLE);
   }
   if (next.empty())
     f.consecutive = 0;
@@ -142,6 +164,7 @@ Status FileStream::Read(uint32_t length, std::string& data) {
   } else {
     data.assign(f.ahead, f.consumed, cached);
     data.append(next.data(), needed);
+    f.fence = before;
     f.ahead = std::move(next);
     f.consumed = needed;
   }
@@ -168,6 +191,7 @@ Status FileStream::Available(uint64_t& bytes) const {
   if (!state_) return Closed();
   auto& f = *state_;
   std::lock_guard lock(f.cursor);
+  if (auto s = f.CheckWindow(); !s.ok()) return s;
   auto s = f.client.Available(f.file, bytes);
   if (s.ok()) bytes += f.Remaining();
   return s;
@@ -177,6 +201,7 @@ Status FileStream::Skip(int64_t count, uint64_t& skipped) {
   auto& f = *state_;
   if (!f.reading) return Invalid();
   std::lock_guard lock(f.cursor);
+  if (auto s = f.CheckWindow(); !s.ok()) return s;
   const auto n = std::min<int64_t>(f.Remaining(), std::max<int64_t>(0, count));
   uint64_t extra = 0;
   if (count > n) {

@@ -414,6 +414,30 @@ static void HandleWidth(uint32_t length, size_t expected) {
   CHECK(stats.read_groups == expected && stats.grouped_reads == 48 && stats.queue_rejected == 0);
 }
 
+static void ReusedReadSlot() {
+  sdk::internal::ReadRpc rpc;
+  unsigned barriers = 0;
+  auto flush = [&] {
+    ++barriers;
+    return Error(KYTESTORE_UNAVAILABLE);
+  };
+  for (bool batch : {false, true}) {
+    // A previous cache hit is not evidence the next operation can be
+    // dispatched. A publication failure is final, even if it is transient.
+    rpc.prepared = rpc.single_only = rpc.ticket.hit = true;
+    rpc.missing.rows.push_back(1);
+    rpc.mapped.data = "stale";
+    rpc.request.handle_ranges = batch;
+    rpc.request.token = batch ? 0 : kSingleWriterToken;
+    CHECK(rpc.Begin(flush).code == KYTESTORE_UNAVAILABLE);
+    CHECK(!rpc.prepared && !rpc.single_only && !rpc.ticket.hit);
+    CHECK(rpc.missing.rows.empty() && rpc.mapped.data.empty());
+  }
+  rpc.request = {};
+  OK(rpc.Begin(flush));
+  CHECK(barriers == 2);
+}
+
 static void LegacyOwner() {
   sdk::internal::ReadRpc rpc;
   uint64_t owner = 0;
@@ -497,6 +521,7 @@ int main() {
   neofs::test::SmallReadLimits();
   neofs::test::HandleWidth(neofs::sdk::kMaxFileBytes, 3);
   neofs::test::HandleWidth(neofs::sdk::kMaxFileBytes + 1, 1);
+  neofs::test::ReusedReadSlot();
   neofs::test::LegacyOwner();
   neofs::test::Closed();
   neofs::test::Groups();

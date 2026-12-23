@@ -2060,6 +2060,19 @@ static void RetryBeforeDispatch() {
         pause);
     CHECK(status.code == code && calls == 1 && delays == 8);
   }
+  // A prior async dispatch already spent attempt one. Retrying a known
+  // vacancy stops at once, and all other retries share the original bound.
+  for (bool asynchronous : {false, true}) {
+    unsigned attempts = asynchronous ? 1 : 0, waited = 0;
+    auto s = sdk::internal::Dispatch(
+        ready,
+        [&](uint64_t) {
+          ++attempts;
+          return Error(KYTESTORE_UNAVAILABLE);
+        },
+        [&](auto delay) { waited += delay.count(); }, asynchronous);
+    CHECK(s.code == KYTESTORE_UNAVAILABLE && attempts == 12 && waited == 1515);
+  }
   for (auto code : {KYTESTORE_NOT_FOUND, KYTESTORE_UNAVAILABLE}) {
     auto missing = [code](uint64_t&) { return Error(code); };
     unsigned waited = 0;

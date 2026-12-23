@@ -6,6 +6,7 @@
 #include "components/admission.h"
 #include "components/batch_plan.h"
 #include "components/fanout.h"
+#include "format/open.h"
 #include "protocol.h"
 #include "sdk/io/extent_cache.h"
 
@@ -20,7 +21,7 @@ struct ReadRpc final : kytestore::PeerCompletion {
   uint64_t epoch = 0;                // Exact MS grant used by this lookup, including extent cache hits.
   uint16_t shard = 0;                // Owner of this slice in the formatted filesystem.
   std::string wire;                  // Loan to Peer until Done.
-  bool vacant = false;               // A cached vacancy has no owner to retry.
+  bool prepared = false;             // A failed writer flush or a known vacancy must not enter transport retry.
   bool single_only = false;          // A cached owner lacks handle batches. No frame reached that owner.
   bool locate = false;               // Negotiated on the same cached route as the peer ID.
   ExtentTicket ticket{};             // Local generation captured before async dispatch.
@@ -29,6 +30,16 @@ struct ReadRpc final : kytestore::PeerCompletion {
   Status status;                     // Submission or transport result, before decoding the application status.
   kytestore::PeerResponse response;  // Original receive buffer, independent of connection lifetime.
   std::function<void()> ready;       // Posts the completed slot back to its sole consumer.
+  // ReadWindow reuses slots. Discard the previous proof before any
+  // early return, especially a failed barrier on a writable handle.
+  Status Begin(auto flush) {
+    prepared = single_only = false;
+    ticket = {};
+    missing.rows.clear();
+    mapped = {};
+    if (request.handle_ranges || (request.token & kSingleWriterToken)) return flush();
+    return {};
+  }
   // Resolve both the capability and peer ID from one snapshot, including on
   // a route retry. A malformed reply must never trigger a downgrade.
   Status HandleOwner(const kytestore::TopologyMember& member, uint64_t& owner) {

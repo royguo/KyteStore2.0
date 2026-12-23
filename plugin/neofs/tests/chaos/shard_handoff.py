@@ -7,10 +7,38 @@ import subprocess
 import sys
 import time
 
-from chaos_checks import check_inspection
+from chaos_checks import check_inspection, check_reads
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import neofs_doctor
+
+
+def read_rows(path):
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.startswith('{"event":')]
+    reads = [row for row in rows if row["event"] == "reads"]
+    expected = {(shard, op) for shard in (1, 4) for op in ("ReadFile", "PReadAsync", "PReadBatchAsync")}
+    if len(reads) != len(expected) or {(r["shard"], r["api"]) for r in reads} != expected:
+        raise RuntimeError(f"missing read results in {path}")
+    client, = [row for row in rows if row["event"] == "client"]
+    return reads, client
+
+
+def compare_readers(args, work, cluster, env, event):
+    """Keep the same three NMs and files for both SDKs. Alternate order to limit warm-cache bias."""
+    current = args.build.resolve() / "neofs_read_failover"
+    reference = args.read_reference.resolve()
+    duration = 8
+    for run, tag in enumerate(("reference", "current", "current", "reference") * 3):
+        driver = reference if tag == "reference" else current
+        log = work / f"read-{run}.log"
+        with log.open("w") as output:
+            subprocess.run([driver, cluster.address, "default", str(duration), "reuse" if run else "create"],
+                           cwd=work, env=env, stdout=output, stderr=output, timeout=duration + 30, check=True)
+        reads, stats = read_rows(log)
+        if any(r["errors"] or r.get("sdk_errors") for r in reads):
+            raise RuntimeError(f"non-healthy comparison {reads} {stats}")
+        event("paired", run=run, sdk=tag, duration=duration, reads=reads, client=stats)
+        cluster.check_live()
 
 
 def exercise_handoff(args, stack, work, env, cluster, budget, stop):
@@ -49,6 +77,8 @@ def exercise_handoff(args, stack, work, env, cluster, budget, stop):
         return [tuple(map(int, row)) for row in re.findall(
             rf"NeoFS ready namespace=1 shard={shard}/6 peer=(\d+).*? fence=(\d+)", log(i))]
 
+    takeover = "off" if args.read_failover == "off" else "on"
+
     def mount(i, name):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -57,7 +87,7 @@ def exercise_handoff(args, stack, work, env, cluster, budget, stop):
         names[i] = name
         nodes[i] = launch(name, [build / "neofs_isolation_nm", *common, *geometry, f"--shard={2*i},{2*i+1}",
                                  "--lease-ms=3000", "--verify-on-open=on", f"--cache-pages={args.cache_pages}",
-                                 "--space-report-ms=1000", f"--metrics-port={port}", "--takeover=on",
+                                 "--space-report-ms=1000", f"--metrics-port={port}", f"--takeover={takeover}",
                                  f"--deltas={args.deltas}"])
 
     def coverage(target, zero=0):
@@ -79,6 +109,62 @@ def exercise_handoff(args, stack, work, env, cluster, budget, stop):
         mount(i, f"nm-{i}")
     wait("six preferred grants", lambda: all(grants(i//2, i) for i in range(6)))
     wait("all space reports", lambda: coverage(0))
+
+    def measure_reads():
+        duration = 12 if args.read_failover == "healthy" else 36
+        event("workload", mode=args.read_failover, caller_retry=args.caller_retry, duration=duration)
+        policy = "retry" if args.caller_retry else "default"
+        command = [build / "neofs_read_failover", cluster.address, policy, str(duration), "create"]
+        if args.read_workers:
+            command.append(str(args.read_workers))
+        nodes["reader"] = launch("reader", command)
+        wait("reader startup", lambda: (work / "client-started").exists())
+        if args.read_failover != "healthy":
+            time.sleep(5)
+            tmp = work / "marker"
+            tmp.write_text("neofs.shard.1")
+            tmp.replace(work / "isolate.request")
+            wait("one local withdrawal", lambda: "shard isolated namespace=1 shard=1 " in log(0))
+            event("withdrawn", shard=1)
+            # Give both configurations the same outage, independent of client progress.
+            returning = time.monotonic() + 18
+            if takeover == "on":
+                wait("backup ready", lambda: grants(1, 1) and coverage(1), 17)
+                event("takeover", shard=1, fence=grants(1, 1)[-1][1])
+            time.sleep(max(0, returning - time.monotonic()))
+            if takeover == "off" and (grants(1, 1) or grants(2, 1)):
+                raise RuntimeError("unexpected takeover")
+            old = nodes.pop(0)
+            stop(old)
+            if old.returncode:
+                raise RuntimeError("preferred NM did not drain")
+            mount(0, "return")
+            wait("preferred ready", lambda: grants(0, 1) and coverage(0))
+            event("returned", shard=1, fence=grants(0, 1)[-1][1])
+        if nodes.pop("reader").wait(duration + 30):
+            raise RuntimeError("reader failed")
+        reads, client_stats = read_rows(work / "reader.log")
+        for row in [*reads, client_stats]:
+            print(json.dumps(row), file=output, flush=True)
+        check_reads(reads, args.read_failover, args.caller_retry)
+        return reads
+
+    if args.read_failover:
+        if args.read_reference:
+            compare_readers(args, work, cluster, env, event)
+            reads = []
+        else:
+            reads = measure_reads()
+        for p in nodes.values():
+            stop(p)
+            if p.returncode:
+                raise RuntimeError("NM did not drain")
+        check = subprocess.run([build / "neofs_fsck", *common], capture_output=True, text=True, timeout=180, env=env)
+        row = json.loads(check.stdout.strip().splitlines()[-1])
+        check_inspection(check.returncode, row, False, shards=6)
+        event("fsck", code=check.returncode, **row)
+        event("complete", errors=sum(r["errors"] for r in reads))
+        return
     stable = [grants(i//2, i) for i in range(2, 6)]
     peer, fence = grants(0, 1)[0]
     event("ready", owner=peer, fence=fence, sibling_grants=stable)
@@ -126,8 +212,10 @@ def exercise_handoff(args, stack, work, env, cluster, budget, stop):
         event("takeover" if target else "handback", step=step, owner=new_peer, fence=new_fence,
               previous=peer, previous_fence=fence, invalidations=int(marker.read_text().split()[0]))
         if step == 1:
-            event("delayed_replies", mutation="outcome_unknown", stale_read=False,
+            event("delayed_replies", mutation="outcome_unknown", stale_read=False, late_read="unavailable", caller_retry="ok",
                   withdrawal_failed_before_commit=True, withdrawal_receipt_lost=True)
+        if step == 2:
+            event("delayed_refill", status="unavailable", preserved_offset=1, retried_offset=4097)
         if step == 4:
             event("same_peer", retired_grant=grants(2, 1)[0][1], new_grant=new_fence, lost_ready_receipt=True)
         owner, peer, fence = target, new_peer, new_fence

@@ -555,6 +555,14 @@ The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/sdk/ty
 
 For a temporary route cache miss or an explicit Peer rejection before execution, the SDK retries against the local route snapshot while background refresh runs. For example, during a cross-shard rename, a participant can reject a queued file operation before it starts. This releases the Peer worker so that the transaction can finish. Ordinary writer conflicts still return `BUSY`. The [dispatch loop](src/sdk/rpc/dispatch.h) permits at most 12 attempts and 1,515 ms of backoff in total, in addition to time spent inside transport calls. A known vacant shard returns `UNAVAILABLE` immediately. An application error, a timeout or an ambiguous send ends the attempt. Check the outcome of a mutation before deciding whether to retry it.
 
+### Reading during a shard handoff
+
+The SDK uses the current local routing snapshot. It discards a late reply if the MS grant has changed. When a stream or vectored read spans several requests, the SDK checks the grant before publishing the combined bytes. A failed refill preserves the application's stream position. Unread bytes from the previous grant are discarded before the next read, skip or availability check.
+
+* On `UNAVAILABLE`, retry a side-effect-free read at the same offset if the application deadline allows it. Use bounded exponential backoff with jitter. The SDK does not wait for NM recovery. Reuse the read-only handle when a replacement file at the same path would be incorrect.
+* On `BUSY`, reduce outstanding reads before retrying. For a batch, inspect both the call status and individual rows. Keep valid rows and retry only the affected reads when possible.
+* Keep publication failures, expired handles, checksum errors and confirmed missing files visible to the caller. Reconcile writes with unknown outcomes before issuing more writes.
+
 ### POSIX compatibility
 
 The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes) exposes a mounted filesystem with selectable page cache modes. NeoFS applications call the native C++ or C SDK directly. Applications that require an ordinary Linux mount cannot use this SDK unchanged.
@@ -1287,6 +1295,18 @@ This separate [workload](tests/chaos/stream_chaos.py) kills a producer after 2 M
 
 The [isolation scenario](tests/chaos/shard_isolation.py) runs one four-shard NM. A test-only executable submits a mismatched fence for one grant to MS, then for shard zero. Two other shards serve 4 KiB Data Blob writes and inline writes with immediate readback through both failures. The test checks admission, isolation metrics, loss of the whole renewal batch, a wrong WAL receipt and a failed checkpoint read. It restarts the normal NM with fresh grants, verifies the data from a new SDK and requires a clean four-shard offline check. The [test hooks](tests/chaos/renewal_fault.cc) are linked only into the test executable.
 
+### Read availability during takeover
+
+Run from `plugin/neofs` with fresh report paths. Each [test client](tests/chaos/read_failover.cc) reads 4 KiB files through synchronous reads, asynchronous handle reads and duplicate-name batches. The runner withdraws shard 1, keeps shard 4 healthy and brings back the preferred NM after 18 seconds. Three NMs serve six shards.
+
+```bash
+./test-chaos.sh ../../build-release-libcxx-ut --build build --read-failover on --report /tmp/neofs-raw.jsonl
+./test-chaos.sh ../../build-release-libcxx-ut --build build --read-failover on --caller-retry --report /tmp/neofs-retry.jsonl
+./test-chaos.sh ../../build-release-libcxx-ut --build build --read-failover off --caller-retry --report /tmp/neofs-off.jsonl
+```
+
+`--caller-retry` enables backoff in the test application only. It starts at 25–50 ms and doubles up to 250–500 ms with a 15 second budget per logical read. Compare `sdk_errors` (transient SDK responses), `retries` (additional calls), `recovered` (logical reads rescued) and `errors` (final failures). Check `max_us` and `gap_us` for the longest call and interval without success. Use `--read-workers 1` to exercise a single consumer. With `--read-failover healthy`, add `--read-reference PATH` to alternate versions of the test client against the same files without fault injection.
+
 ### Writer recovery chaos
 
 ```bash
@@ -1321,7 +1341,7 @@ The short MS outage tests lease expiry and recovery after the old registration h
 
 Eight workers share two clients. Four use the open directory for shard-local operations. The other four also sample HDFS path lookups. A suspended parent directory owner can stall those path probes for the full 15-second Peer timeout. During an 11-second pause, the runner still requires independent progress on each healthy shard. The workers create, ingest, overwrite, rename, unlink and read files, including batches of up to 16 names on one shard. A concurrent cursor walk checks ordering and the immutable subset across page boundaries. A separate worker repeatedly creates nested striped directories, ingests 133 files and uses another SDK for recursive cleanup. The runner checks the deleted path before reuse and after a cold restart. The report records completed trees and cleanup retries. A failed mutation is compared with its exact before and after states without issuing another write. The all-or-none assertion applies to the test's same-shard, single-commit batches with known valid preconditions. Other callers must handle per-item errors and independent shard outcomes.
 
-The runner samples HDFS file types and attributes during faults and checks the HDFS listing, logical blocks, exact range reads and stream positions after recovery and again after a cold restart. An independent client revokes a writer on each shard, opens a successor and checks that a stale recovery retry leaves it writable. The cold restart verifies the committed bytes and absence of writers. It compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient failures, including expected outages. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
+The runner samples HDFS file types and attributes during faults and checks the HDFS listing, logical blocks, exact range reads and stream positions after recovery and again after a cold restart. An independent client revokes a writer on each shard, opens a successor and checks that a stale recovery retry leaves it writable. The cold restart verifies the committed bytes and absence of writers. It compares both names, inode identity, size, file contents and the full listing against a separate reference, including a 4,096-name hash-ordered metadata lookup and a whole-file read with duplicates and misses. It then kills both owners and repeats verification with a new client process. `read_errors` counts transient SDK failures, including expected outages. Each `read_failure` event records the API, elapsed milliseconds, call latency in microseconds, status and cause. `unknown` counts ambiguous mutation calls and must match `unknown_resolved` after verification. Reconciled before and after counts are per item. The [contract tests](tests/chaos/chaos_contract.py) reject missing evidence, stalled shards, wrong fencing diagnostics and partial reconciliation.
 
 Override the seed, duration, fault cycle or storage options through the script. For example, these shorter runs isolate replica availability and lease expiry. Use `--per-mille 0` for read-only traffic after population and `--interval 0` for a run without fault injection.
 
