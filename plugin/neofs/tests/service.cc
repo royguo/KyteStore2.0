@@ -15,6 +15,7 @@
 #include "sdk/lease/recovery.h"
 #include "sdk/rpc/dispatch.h"
 #include "sdk/runtime.h"
+#include "server/isolation.h"
 #include "storage/append.h"
 
 namespace neofs::test {
@@ -128,13 +129,53 @@ static void WalAdmission() {
         read.Signal();
       }));
       OK(read.WaitFor(5s));
-      if (stop) service.Stop();
+      if (stop) {
+        service.Stop();
+        // The other owner still holds the entire budget. Stop must wake
+        // the cancelled request without borrowing or freeing those bytes.
+        OK(done.WaitFor(5s));
+        CHECK(!budget.Stats().waiting && budget.Stats().used == budget.Bytes());
+      }
     }
-    OK(done.WaitFor(5s));
+    if (!stop) OK(done.WaitFor(5s));
     CHECK(!budget.Stats().used && budget.Stats().peak == budget.Bytes());
     CHECK(!budget.Stats().waiting && budget.Stats().wait_us > 0 && budget.Stats().rejected == 1);
     if (!stop) CHECK(Call(service, {Op::Read, kRoot, "0"}).data == std::string(kMaxFileBytes, 'a'));
   }
+}
+
+static void WithdrawBudgetWaiter() {
+  using namespace std::chrono_literals;
+  auto rt = OneWorker();
+  WalBudget budget(WalBudget::Charge(1));
+  std::array<kytestore::BlobSdkEvent, 3> done;
+  std::atomic<bool> active{true};
+  std::atomic<unsigned> sequence{0};
+  {
+    WalBudget::Reservation holder;
+    CHECK(holder.Acquire(budget, 1));
+    for (unsigned i = 0; i < 3; ++i) {
+      OK(rt.Post([&, i](auto code) noexcept {
+        CHECK(!code);
+        {
+          WalBudget::Reservation wait;
+          CHECK(wait.Acquire(budget, 1, i == 1 ? &active : nullptr) == (i != 1));
+          if (i != 1) CHECK(sequence++ == i / 2);
+        }
+        done[i].Signal();
+      }));
+      const auto limit = std::chrono::steady_clock::now() + 5s;
+      while (budget.Stats().waiting <= i && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(1ms);
+      CHECK(budget.Stats().waiting == i + 1);
+    }
+    active = false;
+    budget.WakeWaiters();
+    OK(done[1].WaitFor(5s));
+    CHECK(budget.Stats().waiting == 2 && !sequence);
+  }
+  OK(done[0].WaitFor(5s));
+  OK(done[2].WaitFor(5s));
+  CHECK(sequence == 2 && !budget.Stats().waiting);
 }
 
 // Sequence A, B, read, C on one file and one stream. B must see A's
@@ -251,6 +292,10 @@ static void PipelinedPublications(Cut cut, bool replay) {
     CHECK(stats.discarded == (cut == Cut::None ? 0 : 2));
     CHECK(stats.wal_groups == (cut == Cut::None ? 2 : 1));
     CHECK(service.Healthy() == (cut != Cut::LoseOwner));
+    if (cut == Cut::LoseOwner) {
+      CHECK(syncs == 0 && appends == 1);
+      CHECK(service.Failure() == KYTESTORE_OUTCOME_UNKNOWN);
+    }
     disk.faults.before_append = {};
     disk.faults.after_sync = {};
     service.Stop();
@@ -260,8 +305,9 @@ static void PipelinedPublications(Cut cut, bool replay) {
     Service reopened({}, disk, components::Fanout(runtime));
     OK(reopened.Start(2, {}));
     for (size_t i = 0; i < jobs.size(); ++i) {
-      const bool committed =
-          replay || cut == Cut::None || (i == 0 && cut != Cut::RejectAppend && cut != Cut::RejectSync);
+      // Losing the grant before Sync does not commit the staged WAL.
+      // Recovering published data streams is an independent source.
+      const bool committed = replay || cut == Cut::None || (i == 0 && cut == Cut::LoseSync);
       const std::string data(kMaxFileBytes, 'a' + i);
       CHECK(Call(reopened, {Op::Read, kRoot, std::to_string(i)}).data == (committed ? data : ""));
       // Retry only the unacknowledged tail. An exact receipt retry on the
@@ -366,9 +412,91 @@ static void SharedPublications() {
   }
 }
 
+// Revocation after durable sync but before the receipt returns. One
+// speculative publication borrows a caller's frame. Two more requests
+// are queued behind it and must return without waiting for the stalled IO.
+static void ShardFailureBoundary() {
+  using namespace std::chrono_literals;
+  ShardIsolation ids;
+  CHECK(!ids.StopNode(0) && !ids.Blocked(0));
+  CHECK(ids.Block(0) && !ids.Block(0) && ids.Block(65534));
+  CHECK(ids.StopNode(0) && !ids.StopNode(1) && !ids.Blocked(1));
+  CHECK(ids.BlockedShards().size() == 2);
+  CHECK(ids.Local(KYTESTORE_CRC_FAILED) && ids.Local(KYTESTORE_NO_SPACE));
+  CHECK(!ids.Local(KYTESTORE_INTERNAL) && !ids.Local(KYTESTORE_PROTOCOL_ERROR));
+
+  auto rt = OneWorker();
+  Memory disk, sibling;
+  Telemetry::Scheduling stats;
+  WalBudget budget(WalBudget::Charge(1) * 3);
+  {
+    Service victim({}, disk, components::Fanout(rt), &stats, &budget);
+    Service other({}, sibling, components::Fanout(rt), nullptr, &budget);
+    OK(victim.Start(1, {}));
+    OK(other.Start(1, {}));
+    std::array<Job, 2> jobs;
+    std::array<Inode, 2> files;
+    MakePublications(disk, victim, jobs, files);
+    kytestore::BlobSdkEvent entered, resume, isolated;
+    std::array<kytestore::BlobSdkEvent, 4> started, done;
+    std::atomic<unsigned> syncs = 0, delayed = 0;
+    disk.faults.after_sync = [&]() -> Status {
+      ++syncs;
+      entered.Signal();
+      return resume.WaitFor(5s);
+    };
+    std::array<Request, 4> requests = {jobs[0].request, jobs[1].request,
+                                       Request{Op::Create, kRoot, "untouched", 0, "no"}, Request{Op::Read, kRoot, "0"}};
+    for (size_t i = 0; i < requests.size(); ++i) {
+      OK(rt.Post([&, i](auto code) noexcept {
+        CHECK(!code);
+        started[i].Signal();
+        Call(victim, requests[i], i < 2 ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_UNAVAILABLE, i + 1);
+        if (i < 2) ++delayed;
+        done[i].Signal();
+      }));
+      OK(started[i].WaitFor(5s));
+      if (!i) OK(entered.WaitFor(5s));
+      if (i == 1) {
+        const auto limit = std::chrono::steady_clock::now() + 5s;
+        while (!stats.overlap_jobs && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(1ms);
+        CHECK(stats.overlap_jobs == 1);
+      }
+    }
+    OK(rt.Post([&](auto code) noexcept {
+      CHECK(!code);
+      disk.live = false;
+      victim.Withdraw();
+      victim.Withdraw();
+      std::string reply;
+      CHECK(victim.Handle(EncodeRequest(requests[2]), reply).code == KYTESTORE_UNAVAILABLE && reply.empty());
+      Call(other, {Op::Create, kRoot, "ok", 0, "alive"});
+      CHECK(Call(other, {Op::Read, kRoot, "ok"}).data == "alive");
+      isolated.Signal();
+    }));
+    OK(isolated.WaitFor(5s));
+    OK(done[2].WaitFor(5s));
+    OK(done[3].WaitFor(5s));
+    CHECK(!delayed && !victim.Healthy() && other.Healthy());
+    resume.Signal();
+    OK(done[0].WaitFor(5s));
+    OK(done[1].WaitFor(5s));
+    CHECK(syncs == 1 && delayed == 2 && stats.discarded == 1 && !budget.Stats().used);
+    disk.faults.after_sync = {};
+    victim.Stop();
+    other.Stop();
+  }
+  disk.live = true;
+  Service reopened({}, disk, components::Fanout(rt));
+  OK(reopened.Start(2, {}));
+  CHECK(Call(reopened, {Op::Read, kRoot, "0"}).data == std::string(kMaxFileBytes, 'a'));
+  Call(reopened, {Op::Read, kRoot, "untouched"}, KYTESTORE_NOT_FOUND);
+  reopened.Stop();
+}
+
 // A parked validation must neither admit a competing cold request nor
 // call into a retired shard after its confirmation finally arrives.
-static void SharedConfirmation() {
+static void SharedConfirmation(bool isolate = false) {
   auto runtime = OneWorker();
   Memory disk;
   Config c;
@@ -397,6 +525,7 @@ static void SharedConfirmation() {
   OK(runtime.Post([&](auto code) noexcept {
     CHECK(!code);
     attempt();
+    if (isolate) service.Withdraw();
     stopping.Signal();
     service.Stop();
     stopped.Signal();
@@ -2290,9 +2419,12 @@ int main() {
   SharedPublications();
   PublicationReadBarrier();
   WalAdmission();
+  WithdrawBudgetWaiter();
   for (auto cut : {Cut::None, Cut::RejectAppend, Cut::RejectSync, Cut::LoseSync, Cut::LoseOwner})
     for (bool replay : {false, true}) PipelinedPublications(cut, replay);
   SharedConfirmation();
+  SharedConfirmation(true);
+  ShardFailureBoundary();
   SharedParticipants();
   InterruptedLinks();
   RetryDuringRename();

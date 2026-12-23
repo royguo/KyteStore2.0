@@ -148,7 +148,7 @@ def check_ms_exit(text, shard):
     raise RuntimeError(f"owner {shard} exited without ownership loss or evidence of failed MS I/O")
 
 
-def check_inspection(code, row, live, abandoned=False):
+def check_inspection(code, row, live, abandoned=False, shards=2):
     """An inconclusive offline pass must never count as a successful run."""
     if live:
         if (code != 2 or row.get("result") != "incomplete" or row.get("stage") != "inspect" or
@@ -156,9 +156,9 @@ def check_inspection(code, row, live, abandoned=False):
             raise RuntimeError(f"fsck did not reject a live owner: {row}")
     elif abandoned:
         if (code != 3 or row.get("result") != "recovery_required" or row.get("stage") != "complete" or
-                row.get("checked") != 2 or row.get("streams", 0) < 2 or row.get("status") != 0):
+                row.get("checked") != shards or row.get("streams", 0) < 2 or row.get("status") != 0):
             raise RuntimeError(f"fsck missed abandoned writers: {row}")
     elif (code or row.get("result") != "clean" or row.get("stage") != "complete" or
-          row.get("checked") != 2 or row.get("meta_blobs", 0) < 2 or row.get("files", 0) <= 0 or
+          row.get("checked") != shards or row.get("meta_blobs", 0) < shards or row.get("files", 0) <= 0 or
           any(row.get(field) != 0 for field in ("transactions", "unpublished_records", "streams", "status", "counter_drift"))):
         raise RuntimeError(f"offline fsck failed: {row}")

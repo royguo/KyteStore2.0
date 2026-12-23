@@ -31,12 +31,12 @@ def parse(text):
     """Decode the NM's fixed numeric gauges. Preserve all bits of the identity."""
     if not text.endswith("# EOF\n"):
         raise ValueError("incomplete OpenMetrics response")
-    row, ranges = {}, []
+    row, assigned, isolated = {}, [], []
     for line in text.splitlines():
         if not line.startswith(PREFIX):
             continue
         key, _, rest = line[len(PREFIX):].partition("{")
-        if key not in LOCAL and key not in GLOBAL and key != "shard_assignment":
+        if key not in LOCAL and key not in GLOBAL and key not in ("shard_assignment", "shard_isolation", "nm_isolated_shards"):
             continue
         labels, _, value = rest.partition("} ")
         if not re.fullmatch(r'[a-z_]+="[0-9,\-]+"(?:,[a-z_]+="[0-9,\-]+")*', labels) or not re.fullmatch(r"[0-9]{1,20}", value):
@@ -49,7 +49,8 @@ def parse(text):
             part = tags.pop(tag, "")
             if not re.fullmatch(r"[0-9]{1,20}", part) or row.setdefault(tag, part) != part:
                 raise ValueError("missing or inconsistent filesystem identity")
-        if key == "shard_assignment":
+        if key in ("shard_assignment", "shard_isolation"):
+            ranges = assigned if key == "shard_assignment" else isolated
             count = 0
             for part in tags.pop("shard_ids", "").split(","):
                 if not re.fullmatch(r"[0-9]{1,5}(-[0-9]{1,5})?", part):
@@ -72,13 +73,19 @@ def parse(text):
         raise ValueError("missing required NeoFS NM gauges or invalid shard count")
     # Bound subsequent per-ID work by the filesystem size, even with an
     # inconsistent scrape that repeats a large range many times.
-    if (row["assigned_shards"] > row["shard_count"] or
-            sum(b - a + 1 for a, b in ranges) != row["assigned_shards"] or
-            any(b >= row["shard_count"] for a, b in ranges)):
-        raise ValueError("inconsistent shard assignments")
-    if GLOBAL.intersection(row) and not (GLOBAL <= row.keys() and row["space_fence"] > 0 and any(a == 0 for a, _ in ranges)):
+    for ranges, count in ((assigned, row["assigned_shards"]), (isolated, row.get("nm_isolated_shards", 0))):
+        if (count > row["shard_count"] or sum(b - a + 1 for a, b in ranges) != count or
+                any(b >= row["shard_count"] for a, b in ranges)):
+            raise ValueError("inconsistent shard assignments")
+    blocked = [i for lo, hi in isolated for i in range(lo, hi + 1)]
+    if blocked:
+        seen = set(blocked)
+        if len(seen) != len(blocked) or any(i in seen for a, b in assigned for i in range(a, b + 1)):
+            raise ValueError("inconsistent isolated shards")
+    row["isolated"] = blocked
+    if GLOBAL.intersection(row) and not (GLOBAL <= row.keys() and row["space_fence"] > 0 and any(a == 0 for a, _ in assigned)):
         raise ValueError("invalid shard 0 report")
-    return row, ranges
+    return row, assigned
 
 
 def scrape(target, timeout):
@@ -118,7 +125,9 @@ def check(targets, timeout=3):
                 failures[host] = "inconsistent shard count or duplicate NM identity"
                 continue
             peers.add(values["nm_id"])
-            nodes[host] = {k: values[k] for k in sorted(LOCAL | {"nm_id"})}
+            nodes[host] = {k: values[k] for k in sorted(LOCAL | {"nm_id", "isolated"})}
+            if values["isolated"]:
+                issues.append(f"{host} isolated {len(values['isolated'])} shards {values['isolated'][:24]}")
             for start, end in ranges:
                 for shard in range(start, end + 1):
                     counts[shard] += 1

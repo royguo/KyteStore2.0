@@ -4,6 +4,24 @@
 #include "server/shard_manager.h"
 
 namespace neofs {
+static void Ranges(monitoring::OpenMetrics& metrics, const char* name, const std::vector<uint16_t>& ids) {
+  metrics.Type(name, false);
+  // Match the compact range convention used by KiteCache. Bound label
+  // size even on 65,535 interleaved shards with alternating owners.
+  for (size_t i = 0; i < ids.size();) {
+    const auto first = i;
+    std::string range = ",shard_ids=\"";
+    for (unsigned n = 0; n < 128 && i < ids.size(); ++n) {
+      if (n) range += ',';
+      const auto start = ids[i++];
+      range += std::to_string(start);
+      while (i < ids.size() && ids[i] == ids[i - 1] + 1) ++i;
+      if (ids[i - 1] != start) range += "-" + std::to_string(ids[i - 1]);
+    }
+    metrics.Sample(name, i - first, range + '"');
+  }
+}
+
 // Prometheus scrapes use only the last FIFO snapshot, counters and cached
 // placement. No calls to MS, Blob listing, journal reads or queued shard jobs.
 Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
@@ -67,6 +85,12 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   metrics.Counter("nm_publish_failures", queue.failures);
   metrics.Counter("nm_blob_plugin_completions", runtime.plugin_completed);
   metrics.Counter("nm_blob_plugin_rejections", runtime.plugin_rejected);
+  std::vector<uint16_t> isolated;
+  {
+    std::lock_guard lock(table_);
+    const auto& blocked = isolation_.BlockedShards();
+    isolated.assign(blocked.begin(), blocked.end());
+  }
   std::vector<uint16_t> active;
   uint64_t backups = 0, age = 0, sampled = 0;
   Stats sum;
@@ -94,21 +118,9 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   metrics.Gauge("sampled_shards", sampled);
   metrics.Gauge("local_sample_age_ms", age);
   metrics.Gauge("report_interval_ms", node_.space_report_ms);
-  metrics.Type("shard_assignment", false);
-  // Match the compact range convention used by KiteCache. Bound label
-  // size even on 65,535 interleaved shards with alternating owners.
-  for (size_t i = 0; i < active.size();) {
-    const auto first = i;
-    std::string range = ",shard_ids=\"";
-    for (unsigned n = 0; n < 128 && i < active.size(); ++n) {
-      if (n) range += ',';
-      const auto start = active[i++];
-      range += std::to_string(start);
-      while (i < active.size() && active[i] == active[i - 1] + 1) ++i;
-      if (active[i - 1] != start) range += "-" + std::to_string(active[i - 1]);
-    }
-    metrics.Sample("shard_assignment", i - first, range + '"');
-  }
+  metrics.Gauge("nm_isolated_shards", isolated.size());
+  Ranges(metrics, "shard_assignment", active);
+  Ranges(metrics, "shard_isolation", isolated);
   metrics.Gauge("local_user_bytes", sum.user_bytes);
   metrics.Gauge("local_files", sum.file_count);
   metrics.Gauge("local_directories", sum.directory_count);

@@ -125,11 +125,18 @@ Each [NM](src/server/shard_manager.cc) shares one Peer endpoint, Blob client and
 
 1. CO reserves all preferred slots of an NM atomically. On a vacancy, the [assignment policy](src/components/shard_assignment.h) first counts each surviving NM's preferred shards. It assigns vacant IDs in ascending order to the eligible NM with the fewest assignments, breaking ties by lowest preferred ID. An opted-out NM still contributes to directory width.
 2. NMs and SDKs use the local CO snapshot. Only the preferred registrations appear in CO. Every peer request carries its logical destination in a versioned header, including token renewals and shard-zero transaction messages. Colocated participants use the same service validation and FIFO without a second network hop. Use matching NM and SDK builds.
-3. CO membership expires after nine seconds by default. An NM waits three seconds after observing a vacancy before attempting a temporary mount. It cannot force a live MS lease open. After acquisition, the NM replays the last published head and checks the route and lease again before accepting calls. A paused NM that loses its grant stops serving. An expired process registration or lost active grant is terminal for that NM.
+3. CO membership expires after nine seconds by default. An NM waits three seconds after observing a vacancy before attempting a temporary mount. It cannot force a live MS lease open. After acquisition, the NM replays the last published head and checks the route and lease again before accepting calls. A lost CO registration stops the whole NM. A single MS grant failure closes admission on the affected shard.
 4. When a preferred NM returns, the temporary NM removes the shard from admission. Active callbacks retain the previous grant until drained or expired. The preferred NM waits for a new MS fence and reopens the shard. The old fence cannot renew, release or publish the new head.
 
 The two lease periods can overlap. Recovery time also depends on route refresh, process scheduling and replay. During a gap, operations requiring that shard can fail, including cross-shard edits coordinated by shard zero. Reconcile ambiguous writes before retrying. A takeover changes the process serving the shard and leaves directory hashes and Data Blob references intact.
 
+### Isolating a failed shard
+
+The [shard manager](src/server/shard_manager.cc) removes a shard after a rejected renewal, a missed individual deadline, a corrupt checkpoint under a live grant or an unrecoverable local journal failure. A normal handback, a busy mount and a successful same-grant recovery leave no isolation record. Losing the registration, an ambiguous batch renewal failure, an unclassified terminal error or loss of the last healthy shard stops the NM.
+
+The [service](src/server/service.cc) wakes requests waiting for WAL memory and rejects untouched requests with `UNAVAILABLE`. A suspended writer retains its descriptor and reservation until its IO completes. Mutations whose outcome cannot be established return `OUTCOME_UNKNOWN`. A late reply cannot reopen admission or authorize a new sweep. NMs keep serving unrelated shards. Operations involving the isolated shard may fail, including transactions coordinated by shard zero.
+
+The [isolation set](src/server/isolation.h) belongs to one Peer registration. A placement refresh cannot remount a blocked ID. CO can still advertise this NM for that ID. Correct the cause, restart the NM and verify a new peer and a higher MS fence before retrying. Treat cached direct reads according to the existing Reader Token renewal window.
 
 ### Resource limits
 
@@ -1268,6 +1275,14 @@ Run all standalone tests again with `ctest --test-dir plugin/neofs/build --outpu
 ```
 
 This separate [workload](tests/chaos/stream_chaos.py) kills a producer after 2 MiB, restarts an owner at an acknowledged boundary, interrupts an in-flight batch, verifies all names and retries only confirmed misses. It continuously checks unaligned single and grouped reads of a stable file during repeated mixed-size imports and deletes. It then waits for the abandoned lease to expire, checks the live record count and drains pending retirements. Both owners restart before a final listing and byte comparison. The space check uses reachable Data Blob bytes per copy. The separate timed matrix below checks faults in the storage services.
+
+### Single-shard isolation chaos
+
+```bash
+./test-chaos.sh ../../build-release-libcxx-ut --build build --shard-isolation --disk-mib 512 --report /tmp/neofs-isolation.jsonl
+```
+
+The [isolation scenario](tests/chaos/shard_isolation.py) runs one four-shard NM. A test-only executable submits a mismatched fence for one grant to MS, then for shard zero. Two other shards serve 4 KiB Data Blob writes and inline writes with immediate readback through both failures. The test checks admission, isolation metrics, loss of the whole renewal batch, a wrong WAL receipt and a failed checkpoint read. It restarts the normal NM with fresh grants, verifies the data from a new SDK and requires a clean four-shard offline check. The [test hooks](tests/chaos/renewal_fault.cc) are linked only into the test executable.
 
 ### Writer recovery chaos
 

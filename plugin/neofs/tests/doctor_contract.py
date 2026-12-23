@@ -69,6 +69,19 @@ class Doctor(unittest.TestCase):
             with self.assertRaises(ValueError):
                 doctor.endpoint(target)
 
+    def test_isolation(self):
+        row = sample(ids="0-2,5", count=4, nm_isolated_shards=2)
+        row = row.replace("# EOF", row.splitlines()[0].replace("_shard_count", "_shard_isolation")
+                          .replace("} 6", ',shard_ids="3-4"} 2') + "\n# EOF")
+        code, result = self.check(row)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["nodes"]["0"]["isolated"], [3, 4])
+        self.assertEqual(result["missing"], [3, 4])
+        self.assertNotIn("space", result)
+        for ids in ("2-3", "4-6", "3,3", "3"):
+            self.assertEqual(self.check(row.replace('"3-4"', f'"{ids}"'))[0], 2)
+        self.assertEqual(self.check(sample(nm_isolated_shards=1))[0], 2)
+
     def test_cli(self):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):

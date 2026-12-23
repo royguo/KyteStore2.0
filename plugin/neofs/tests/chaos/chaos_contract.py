@@ -31,6 +31,14 @@ class FaultPlan(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             check_inspection(3, clean, False)
 
+    def test_four_shard_check_requires_every_head(self):
+        clean = dict(stage="complete", result="clean", status=0, checked=4, files=5, meta_blobs=4,
+                     transactions=0, unpublished_records=0, counter_drift=0, streams=0)
+        check_inspection(0, clean, False, shards=4)
+        for missing in ({"checked": 2}, {"checked": 3}, {"meta_blobs": 3}):
+            with self.assertRaises(RuntimeError):
+                check_inspection(0, {**clean, **missing}, False, shards=4)
+
     def test_directional_co_outage(self):
         with socket.socket() as server:
             server.bind(("127.0.0.1", 0))
