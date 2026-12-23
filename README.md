@@ -59,7 +59,7 @@ To [unlink names by prefix](docs/guides/blob-namespaces.md#unlink-names-by-prefi
 
 ## Benchmarks
 
-The local MetaStore comparison runs the same MetaServer operations on PostgreSQL and FoundationDB. The measurements include Blob creation, map reads, writer publication and Seal processing. [Single-host measurements](docs/benchmarks/single/2026-12-06-metastore.md)
+[Multi-file benchmark and selected results](docs/benchmarks/README.md) · [Local workloads](tests/README.md#benchmarks) · [Packaged workload examples](tools/bench_tool/README.md)
 
 ### Five-node Blob SDK
 
@@ -92,16 +92,6 @@ On 2026-12-21, one C++ client ran three 20-second trials per workload on five Al
 | Append | 64 KiB | 24 × 16 | 8 | 16 | 128 |
 
 </details>
-
-### EC_UAW mini-cluster
-
-| Role | Alibaba Cloud instances | Deployment |
-|---|---|---|
-| Storage | 8 × `ecs.i5.2xlarge` (8 vCPU, 64 GiB each) | One ChunkServer per local NVMe SSD, 20 Gbit/s per host |
-| Clients | 4 × `ecs.c9ae.24xlarge` (96 vCPU, 192 GiB each) | 4 clients × 4 SDKs, 50 Gbit/s per host |
-| Control | 1 × `ecs.g8i.4xlarge` (16 vCPU, 64 GiB) | Coordinator, MetaServer and PostgreSQL on tmpfs |
-
-With EC_UAW 4+2 and 512 KiB I/O, the four clients sustained **8.631 GiB/s sequential append** and **15.919 GiB/s random read** over separate five-minute windows. A fresh-SDK read replay reached **15.779 GiB/s**. [Full report (2026-12-05)](docs/benchmarks/mini-cluster/2026-12-05-013753-CST.md) · [Reproduce the benchmark](docs/design/aliyun-lab.md) · [Local workloads](tests/README.md#benchmarks) · [Packaged workload examples](tools/bench_tool/README.md)
 
 ## Build from source
 
