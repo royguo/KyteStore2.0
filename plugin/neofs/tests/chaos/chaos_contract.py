@@ -5,11 +5,20 @@ import unittest
 
 from co_link import CoordinatorLink
 
-from chaos_checks import (ACTIONS, OUTAGE_SECONDS, check_fencing, check_gc_sample, check_inspection, check_ms_exit, check_quiet, check_reads,
+from chaos_checks import (ACTIONS, OUTAGE_SECONDS, check_alias_observation, check_fencing, check_gc_sample, check_inspection, check_ms_exit, check_quiet, check_reads,
                           check_verified, ms_options, progress, schedule)
 
 
 class FaultPlan(unittest.TestCase):
+    def test_ordered_alias_reads(self):
+        sample = dict(name="not_found", home="ok", inode=8, nlink=2)
+        self.assertTrue(check_alias_observation(sample, 8))
+        for change in ({"nlink": 1}, {"name": "ok"}, {"name": "busy"}, {"home": "unavailable"}):
+            self.assertFalse(check_alias_observation({**sample, **change}, 8))
+        for change in ({"home": "not_found"}, {"name": "conflict"}, {"nlink": 0}, {"inode": 9}):
+            with self.assertRaises(RuntimeError):
+                check_alias_observation({**sample, **change}, 8)
+
     def test_offline_exit_codes_and_coverage(self):
         busy = dict(stage="inspect", result="incomplete", checked=0, status=8)
         clean = dict(stage="complete", result="clean", status=0, checked=2, files=1, meta_blobs=2,

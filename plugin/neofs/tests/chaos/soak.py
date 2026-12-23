@@ -39,6 +39,9 @@ def exercise(args, work):
         stack.callback(cluster.close)
         cluster.bootstrap()
         budget = ["--cpus=2" if args.limited else "--cpus=4", "--memory-mib=1024"]
+        if args.transactions:
+            from transaction_recovery import exercise_transactions
+            return exercise_transactions(args, stack, work, env, cluster, budget, stop)
         if args.shard_handoff or args.read_failover:
             from shard_handoff import exercise_handoff
             return exercise_handoff(args, stack, work, env, cluster, budget, stop)
@@ -385,6 +388,8 @@ def main():
     parser.add_argument("--read-workers", type=int, default=0, help="read queue coroutines for --read-failover")
     parser.add_argument("--caller-retry", action="store_true",
                         help="retry transient reads in the test application for up to 15 seconds")
+    parser.add_argument("--transactions", choices=("slot", "handoff", "visibility"),
+                        help="isolate an edit participant or crash the coordinator during cross-shard edits")
     parser.add_argument("--shard-handoff", action="store_true",
                         help="withdraw one position on two live NMs, verify cold takeover and preferred handback")
     parser.add_argument("--shard-isolation", action="store_true",
@@ -405,7 +410,9 @@ def main():
         parser.error("read-workers requires --read-failover and a value in 1..32")
     if args.caller_retry and args.read_failover not in ("off", "on"):
         parser.error("caller-retry requires --read-failover off or on")
-    if sum(map(bool, (args.read_failover, args.shard_handoff, args.shard_isolation, args.writer_rounds, args.stream_rounds))) > 1:
+    dedicated = (args.transactions, args.read_failover, args.shard_handoff, args.shard_isolation,
+                 args.writer_rounds, args.stream_rounds)
+    if sum(map(bool, dedicated)) > 1:
         parser.error("choose one dedicated fault scenario")
     if not 0 <= args.writer_rounds <= 16 or (args.writer_rounds and
             (args.stream_rounds or not 1 << 20 <= args.segment_bytes <= 4 << 20)):
@@ -417,7 +424,8 @@ def main():
     if not 0 <= args.per_mille <= 1000:
         parser.error("choose --per-mille in [0, 1000]")
     try:
-        args.plan = [] if (args.read_failover or args.shard_handoff or args.shard_isolation or args.stream_rounds or args.writer_rounds) else schedule(args.seconds, args.interval, args.faults.split(","), args.seed, args.jitter_ms)
+        args.plan = [] if any(dedicated) else schedule(args.seconds, args.interval, args.faults.split(","),
+                                                      args.seed, args.jitter_ms)
     except ValueError as error:
         parser.error(str(error))
     if args.report and args.report.exists():
