@@ -2002,22 +2002,35 @@ static void ReaderWindow() {
   }
 }
 
-// The durable writer token and the volatile mapping authorization have
-// different lifetimes. Dropping a renewal reply must not change that rule.
+static Config CleanerConfig() {
+  Config config;
+  config.capacity = 256 * (kMaxFileBytes + kDataHeader);
+  config.verify_on_open = true;
+  return config;
+}
+
+// Fill one Data Blob. Replacing its final quarter makes it eligible for GC.
+static void SeedCleaner(Service& service) {
+  for (auto name : {"first", "second", "tail", "other"}) {
+    Call(service, {Op::Create, kRoot, name});
+    Call(service, {Op::PWrite, kRoot, name, 0, std::string(kMaxRangeBytes, name[0])});
+  }
+  Call(service, {Op::PWrite, kRoot, "other", 0, std::string(kMaxRangeBytes, 'b')});
+}
+static void CheckCleanerFiles(Service& service) {
+  for (auto name : {"first", "second", "tail", "other"}) {
+    auto reply = Call(service, {Op::PRead, kRoot, name, 0, {}, kMaxRangeBytes});
+    CHECK(reply.data == std::string(kMaxRangeBytes, name[0] == 'o' ? 'b' : name[0]));
+  }
+}
+
 // The first cleaner window covers two files. The tail is still live, and
 // "other" was overwritten into a different Blob. Neither belongs in this delta.
 static void CleanerReaderProof() {
   Memory disk;
-  Config config;
-  config.capacity = 256 * (kMaxFileBytes + kDataHeader);
-  Service service(config, disk);
+  Service service(CleanerConfig(), disk);
   OK(service.Start(7, {}));
-  const std::string block(kMaxRangeBytes, 'a');
-  for (auto name : {"first", "second", "tail", "other"}) {
-    Call(service, {Op::Create, kRoot, name});
-    Call(service, {Op::PWrite, kRoot, name, 0, block});
-  }
-  Call(service, {Op::PWrite, kRoot, "other", 0, std::string(kMaxRangeBytes, 'b')});
+  SeedCleaner(service);
   const auto first = Call(service, {Op::Lookup, kRoot, "first"}).entries.at(0).inode;
   const auto second = Call(service, {Op::Lookup, kRoot, "second"}).entries.at(0).inode;
   auto before = Call(service, {Op::SyncTokens}).data;
@@ -2039,10 +2052,43 @@ static void CleanerReaderProof() {
   // A checkpoint replaces the head. The old proof cannot grant any handles.
   auto reset = Call(service, {Op::SyncTokens, kRoot, "", 0, before, kRenewChanges}).data;
   CHECK(next.Decode(reset) && !previous.SameHead(next));
-  CHECK(Call(service, {Op::PRead, kRoot, "first", 0, {}, kMaxRangeBytes}).data == block);
-  CHECK(Call(service, {Op::PRead, kRoot, "second", 0, {}, kMaxRangeBytes}).data == block);
-  CHECK(Call(service, {Op::PRead, kRoot, "other", 0, {}, kMaxRangeBytes}).data == std::string(kMaxRangeBytes, 'b'));
+  CheckCleanerFiles(service);
 }
+
+// A CS can cross its write watermark between copying live data and publishing
+// the new addresses. Recovery must still follow the old durable mappings.
+static void CleanerWalNoSpace() {
+  Memory disk;
+  const auto config = CleanerConfig();
+  {
+    Service owner(config, disk);
+    OK(owner.Start(7, {}));
+    SeedCleaner(owner);
+    const auto head = disk.active;
+    const auto end = disk.head->size();
+    const auto old_count = disk.data_ids.size();
+    bool rejected = false;
+    disk.faults.before_append = [&](SegmentId id, uint64_t offset) -> Status {
+      if (id != head) return {};
+      CHECK(offset == end && disk.data_ids.size() > old_count);
+      CHECK(!disk.objects.at(disk.data_ids.back())->empty());
+      rejected = true;
+      return Error(KYTESTORE_NO_SPACE);
+    };
+    CHECK(owner.Maintain().code == KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(rejected && !owner.Healthy() && disk.active == head && disk.head->size() == end);
+    Reject(owner, {Op::PRead, kRoot, "first", 0, {}, kMaxRangeBytes});
+    disk.faults.before_append = {};
+  }
+  Service next(config, disk);
+  OK(next.Start(8, {}));
+  CheckCleanerFiles(next);
+  for (int i = 0; i < 3; ++i) OK(next.Maintain());
+  CheckCleanerFiles(next);
+}
+
+// The durable writer token and the volatile mapping authorization have
+// different lifetimes. Dropping a renewal reply must not change that rule.
 static void TokenHeartbeat() {
   for (bool durable : {false, true}) {
     Config config;
@@ -2177,6 +2223,7 @@ int main() {
   using namespace neofs::test;
   ReaderWindow();
   CleanerReaderProof();
+  CleanerWalNoSpace();
   TokenHeartbeat();
   WideLookup();
   SharedFifo();
