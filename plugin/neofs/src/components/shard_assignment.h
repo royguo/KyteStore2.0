@@ -18,9 +18,11 @@ struct ShardMember {
 };
 struct ShardAssignment {
   std::vector<uint16_t> source;  // Preferred slot supplying the endpoint for each shard. Unassigned slots map to self.
-  uint16_t nodes = 0;            // Distinct live processes, excluding clients and holes.
+  static constexpr uint16_t kBlocked = UINT16_MAX;  // Withdrawn primary without a replacement.
+  uint16_t nodes = 0;                               // Distinct live processes, excluding clients and holes.
 };
-inline ShardAssignment AssignShards(std::span<const ShardMember> slots) {
+using Withdrawals = std::set<std::pair<uint64_t, uint16_t>>;
+inline ShardAssignment AssignShards(std::span<const ShardMember> slots, const Withdrawals& blocked = {}) {
   ShardAssignment result;
   result.source.resize(slots.size());
   struct Load {
@@ -33,7 +35,10 @@ inline ShardAssignment AssignShards(std::span<const ShardMember> slots) {
     result.source[i] = i;
     if (!slots[i].id) continue;
     auto& load = loads.try_emplace(slots[i].id, Load{0, static_cast<uint16_t>(i)}).first->second;
-    ++load.shards;
+    if (!blocked.contains({slots[i].id, i}))
+      ++load.shards;
+    else
+      result.source[i] = ShardAssignment::kBlocked;
   }
   result.nodes = loads.size();
   std::set<Load> eligible;
@@ -42,8 +47,11 @@ inline ShardAssignment AssignShards(std::span<const ShardMember> slots) {
     if (slots[load.first].takeover) eligible.insert(load);
   }
   for (size_t i = 0; i < slots.size() && !eligible.empty(); ++i) {
-    if (slots[i].id) continue;
-    auto lightest = eligible.extract(eligible.begin());
+    if (slots[i].id && result.source[i] != ShardAssignment::kBlocked) continue;
+    auto it = eligible.begin();
+    while (it != eligible.end() && blocked.contains({slots[it->first].id, i})) ++it;
+    if (it == eligible.end()) continue;
+    auto lightest = eligible.extract(it);
     result.source[i] = lightest.value().first;
     ++lightest.value().shards;
     eligible.insert(std::move(lightest));

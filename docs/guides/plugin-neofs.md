@@ -106,9 +106,9 @@ output/neofs/bin/neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --
 | 1 | 1, 4 | Also serves 0 |
 | 2 | 2, 5 | Also serves 3 |
 
-For a custom mapping, use `--shard=0,3` in place of both NM flags. Set `--takeover=off` on any NM that must only serve its preferred shards. A full deployment covers every shard exactly once. CO rejects overlapping preferred claims. Allow TCP between peers on a trusted private network. Upgrade clients and NMs together for the shard-addressed peer protocol. Existing superblocks, directories and file contents keep their layout.
+For a custom mapping, use `--shard=0,3` in place of both NM flags. Set `--takeover=off` on any NM that must only serve its preferred shards. A full deployment covers every shard exactly once. CO rejects overlapping preferred claims. Allow TCP between peers on a trusted private network. Upgrade CO, the Blob SDK, NMs and NeoFS clients together. All must understand position updates and the new peer request format. Drain the old group before switching. Existing superblocks, directories and file contents keep their layout.
 
-Wait for a `NeoFS ready` line per preferred shard. Check `peer`, `role` and `fence`. The SDK and NMs compute temporary owners from the same CO snapshot. After CO drops a missing peer, a survivor can only serve a shard after MS grants a fresh fence and the NM recovers the journal. A `mount deferred` message with a busy lease is expected while the old grant remains valid. Requests can fail during this interval. Retry reads after recovery and reconcile any mutation with an unknown outcome. Restart the failed NM with its original settings for automatic handback. Never force-delete a lease or reformat during recovery.
+Wait for a `NeoFS ready` line per preferred shard. Check `peer`, `role` and `fence`. The SDK and NMs compute temporary owners from the same CO snapshot. After CO drops a missing peer or records its withdrawal from a shard, an eligible survivor waits three seconds before attempting recovery. It can serve only after obtaining an exclusive MS grant, recovering the journal and Data Blob tails, checking its assignment and publishing the new fence in CO. A `mount deferred` message with a busy lease is expected while the old grant remains valid. Requests can fail during this interval. Retry reads after recovery and reconcile any mutation with an unknown outcome. Restart the failed NM with its original settings for automatic handback. Never force-delete a lease or reformat during recovery.
 
 ### Recover an isolated shard
 
@@ -118,7 +118,11 @@ A `NeoFS shard isolated` message identifies the namespace, shard, peer, fence, r
 2. Preserve the logs and resolve the fault. For suspected corruption, [check the filesystem offline](#check-published-metadata-and-file-data-offline) before resuming writes. Never delete a Blob or force a lease release to clear isolation.
 3. Restart the affected NM with its original placement. Expect a brief interruption to its other shards. Verify a new peer, a higher fence for the recovered shard and complete reporting before resuming dependent operations. Check the recovered state of any mutation that returned `OUTCOME_UNKNOWN` before deciding whether to retry.
 
-The same NM registration cannot remount an isolated shard. CO can still route to that NM until the registration changes. A failed shared renewal RPC, a lost CO registration, an unclassified terminal failure or loss of all healthy shards stops the process.
+Check the substitute NM for a `NeoFS ready` line with `role=takeover`. The original process can still report the shard as isolated. Check `missing` and `overlapping` across all NMs to distinguish an uncovered shard from one being served by a backup. A `NeoFS position pending` message means the NM will retry the update to CO. Without a fresh assignment and an eligible NM the shard remains unavailable.
+
+The same NM registration cannot remount an isolated shard. Restarting the preferred NM triggers automatic handback. The temporary owner drains its in-flight operations before releasing its MS grant. Confirm `role=preferred` with a higher fence. Clients refresh through their existing Peer heartbeat. Until they observe the change, cached reads remain subject to the Reader Token freshness window. After refresh, old Extent mappings and old Data Blob publications cannot be reused under the new fence.
+
+A failed shared renewal RPC, a lost CO registration, an unclassified terminal failure or loss of all healthy shards stops the process.
 
 ### Choose a directory width
 

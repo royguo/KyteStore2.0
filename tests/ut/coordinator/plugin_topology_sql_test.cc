@@ -127,6 +127,85 @@ static void ResourceFaults(Catalog& db, SqlCoordinatorStore& first, SqlCoordinat
   db.Damage(scope + "v", "V1/invalid");
   assert(first.ResourceTopology(read, reply).code == Code::kCorruption);
 }
+static void PositionHandoff(Catalog& db, SqlCoordinatorStore& a, SqlCoordinatorStore& b) {
+  using topology::Op;
+  using topology::Request;
+  Request writer{Op::Join, 42, 11, "live-positions", UINT16_MAX, std::string(32, 'd'), {0, 1, 9001, 1, 0, 0}, 1000};
+  topology::Reply reply;
+  assert(a.PluginTopology(writer, reply).ok());
+  Request list{Op::List, 42, 11, writer.group, writer.shards};
+  Request update{Op::PositionUpdate, 42, 11, writer.group, writer.shards, writer.incarnation};
+  update.member.sdk_id = 1;
+  update.member.shard_id = 1;
+  update.sequence = 9;
+  update.position_state = KYTESTORE_POSITION_READY;
+  db.fail_write_after = 2;
+  assert(!a.PluginTopology(update, reply).ok() && !db.fail_write_after);
+  assert(b.PluginTopology(list, reply).ok() && reply.revision == 1 && reply.positions.empty());
+  db.abort_commit = true;
+  assert(b.PluginTopology(update, reply).ok() && !db.abort_commit);
+  assert(a.PluginTopology(update, reply).ok());
+  auto poll = writer;
+  poll.op = Op::Renew;
+  poll.member.sdk_id = 1;
+  auto refresh = [&](uint64_t previous, uint64_t expected) {
+    poll.known_revision = previous;
+    ++poll.sequence;
+    assert(a.PluginTopology(poll, reply).ok());
+    a.AttachRoutes(poll, reply);
+    assert(reply.revision == expected);
+  };
+  refresh(1, 2);
+  assert(reply.positions.size() == 1 && reply.positions.front().epoch == 9);
+  update.position_state = KYTESTORE_POSITION_WITHDRAWN;
+  assert(b.PluginTopology(update, reply).ok() && a.PluginTopology(update, reply).ok());
+  refresh(2, 3);
+  assert(reply.positions.size() == 1 && reply.positions.front().state == KYTESTORE_POSITION_WITHDRAWN);
+  update.position_state = KYTESTORE_POSITION_READY;
+  assert(a.PluginTopology(update, reply).code == Code::kConflict);
+  ++update.sequence;
+  assert(a.PluginTopology(update, reply).ok());
+  update.position_state = KYTESTORE_POSITION_WITHDRAWN;
+  --update.sequence;
+  assert(b.PluginTopology(update, reply).code == Code::kConflict);
+  update.member.shard_id = UINT16_MAX - 1;
+  assert(b.PluginTopology(update, reply).ok());
+  refresh(3, 5);
+  assert(reply.positions.size() == 2 && reply.positions[0].epoch == 10 &&
+         reply.positions[1].shard_id == UINT16_MAX - 1);
+  refresh(5, 5);
+  assert(reply.positions.empty() && reply.members.empty());
+  update.incarnation.assign(32, 'e');
+  assert(b.PluginTopology(update, reply).code == Code::kConflict);
+  update.incarnation = writer.incarnation;
+  poll.op = Op::Leave;
+  poll.known_revision = 0;
+  assert(b.PluginTopology(poll, reply).ok());
+  assert(a.PluginTopology(update, reply).code == Code::kClosed);
+  assert(a.PluginTopology(list, reply).ok() && reply.revision == 6 && reply.positions.empty());
+
+  // Expiry hides temporary claims immediately. A later join prunes the
+  // pages, including positions outside the member's preferred set.
+  writer.incarnation.assign(32, 'e');
+  assert(a.PluginTopology(writer, reply).ok());
+  update.incarnation = writer.incarnation;
+  update.member.sdk_id = reply.member.sdk_id;
+  assert(b.PluginTopology(update, reply).ok());
+  auto now = db.now.load();
+  db.now = now + 1000000;
+  assert(a.PluginTopology(update, reply).code == Code::kClosed);
+  assert(b.PluginTopology(list, reply).ok() && reply.positions.empty());
+  writer.incarnation.assign(32, 'f');
+  writer.member.read_only = 1;
+  assert(a.PluginTopology(writer, reply).ok());
+  update.member.sdk_id = reply.member.sdk_id;
+  update.incarnation = writer.incarnation;
+  assert(b.PluginTopology(update, reply).code == Code::kConflict);
+  assert(a.PluginTopology(list, reply).ok() && reply.positions.empty());
+  db.Damage(topology::Directory::Prefix(list) + "h/positions", "KTP1/7/1");
+  assert(a.PluginTopology(list, reply).code == Code::kCorruption);
+  db.now = now;
+}
 static void ConditionalRoutes(Catalog& db, SqlCoordinatorStore& a, SqlCoordinatorStore& b) {
   using topology::Op;
   using topology::Request;
@@ -231,6 +310,7 @@ void Run() {
   SqlCoordinatorStore a(peer.Options(), 42), b(peer.Options(), 42);
   PluginTopologyContract(a, b);
   ConditionalRoutes(db, a, b);
+  PositionHandoff(db, a, b);
   MisplacedMember(db, a, b);
   ResourceTopologyContract(a, b);
   ResourceFaults(db, a, b);

@@ -154,8 +154,9 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   // Export one global set only while serving the actual shard-zero grant.
   // The admin page treats two reporting owners as ambiguous during failover.
   auto zero = Lookup(0);
-  uint64_t owner = 0;
-  if (zero && zero->service.Healthy() && routes_.Owner(0, owner).ok() && owner == info_.sdk_id) {
+  uint64_t owner = 0, serving = 0;
+  if (zero && zero->service.Healthy() && routes_.Owner(0, owner, &serving).ok() && owner == info_.sdk_id &&
+      serving == zero->backend.Fence()) {
     const auto u = zero->registry->Snapshot(ShardLeases::Now());
     metrics.Gauge("space_fence", zero->backend.Fence());
     metrics.Gauge("space_reported_shards", u.reported_shards);

@@ -147,6 +147,31 @@ static void BackgroundRoutes(Sdk& sdk, PeerOptions o, std::atomic<bool>& fail_li
   Until([&] { return reader.CachedWriter(0, owner).ok() && owner == id; });
   assert(reader.CachedWriterMembers(0, &member, 1).ok());
   assert(member.sdk_id == id && !member.shard_id);
+  assert(reader.PublishPosition(0, 5, KYTESTORE_POSITION_READY).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(writer.PublishPosition(0, 0, KYTESTORE_POSITION_READY).code == KYTESTORE_INVALID_ARGUMENT);
+  assert(writer.PublishPosition(1, 5, KYTESTORE_POSITION_READY).code == KYTESTORE_INVALID_ARGUMENT);
+  uint64_t revision = 0;
+  auto expect = [&](uint64_t epoch, uint8_t state) {
+    assert(writer.PublishPosition(0, epoch, state).ok());
+    Until([&] {
+      PeerPlacementView fresh;
+      if (!reader.CachedPlacement(revision, fresh).ok() || !fresh.position_count) return false;
+      assert(fresh.position_count == 1 && fresh.positions[0].sdk_id == id);
+      assert(fresh.writers[0].sdk_id == id && fresh.shard_count == 1);
+      if (fresh.positions[0].epoch != epoch || fresh.positions[0].state != state) return false;
+      assert(fresh.revision > revision);
+      revision = fresh.revision;
+      assert(reader.CachedPlacement(0, fresh).code == KYTESTORE_INVALID_ARGUMENT);
+      return true;
+    });
+    PeerPlacementView same;
+    assert(reader.CachedPlacement(revision, same).ok() && same.revision == revision && !same.writers &&
+           !same.positions && !same.position_count);
+  };
+  expect(5, KYTESTORE_POSITION_READY);
+  expect(5, KYTESTORE_POSITION_WITHDRAWN);
+  assert(writer.PublishPosition(0, 5, KYTESTORE_POSITION_READY).code == KYTESTORE_CONFLICT);
+  expect(7, KYTESTORE_POSITION_READY);
   std::string out = "untouched";
   assert(reader.Call(999, "missing", out).code == KYTESTORE_UNAVAILABLE && out == "untouched");
   assert(reader.Call(id, "active", out).ok() && out == "active" && handled == 1);

@@ -25,6 +25,7 @@ Status Runtime::LoadRoutes(const Deadline& d) {
 void Runtime::PublishRoutes(kyte::coordinator::topology::Reply& reply, uint64_t start) {
   // Only the heartbeat (or the startup List before it) publishes background routes.
   // An unchanged revision extends the deadline without reallocating the writer index.
+  if (background_ && revision_ > reply.revision) return;
   if (background_ && revision_ == reply.revision) {
     std::lock_guard lock(mutex_);
     cached_until_ = start + options_.route_cache_ms;
@@ -35,10 +36,12 @@ void Runtime::PublishRoutes(kyte::coordinator::topology::Reply& reply, uint64_t 
   next->masks_ = std::move(reply.masks);
   next->IndexWriters(scope_.shard_count);
   std::shared_ptr<const TopologySnapshot> ready = std::move(next);
+  auto positions = std::make_shared<const std::vector<kytestore_topology_position_t>>(std::move(reply.positions));
   // Never hold the lookup lock across network I/O, allocation or destruction of the old snapshot.
   {
     std::lock_guard lock(mutex_);
     routes_.swap(ready);
+    positions_.swap(positions);
     revision_ = reply.revision;
     cached_until_ = start + options_.route_cache_ms;
     negative_until_ = 0;
@@ -50,6 +53,60 @@ void Runtime::RequestRefresh() {
   if (requested_) return;
   requested_ = true;
   changed_.notify_all();
+}
+
+Status Runtime::PublishPosition(uint16_t shard, uint64_t epoch, uint8_t state) {
+  if (!Live()) return {KYTESTORE_CLOSED, 0};
+  if (options_.read_only || shard >= scope_.shard_count || !epoch || state < KYTESTORE_POSITION_READY ||
+      state > KYTESTORE_POSITION_WITHDRAWN)
+    return {KYTESTORE_INVALID_ARGUMENT, 0};
+  // The join identity is immutable. Never read or update the heartbeat's
+  // sequence or deadline here. Position updates cannot extend the ticket.
+  kyte::coordinator::topology::Request r{};
+  r.op = kyte::coordinator::topology::Op::PositionUpdate;
+  r.ns = scope_.namespace_id;
+  r.shards = scope_.shard_count;
+  r.group = scope_.group;
+  r.member.sdk_id = ticket_.sdk_id;
+  r.incarnation = ticket_.incarnation;
+  r.member.shard_id = shard;
+  r.sequence = epoch;
+  r.position_state = state;
+  kyte::coordinator::topology::Reply reply;
+  auto s = client_.runtime->directory.Coordinators().PluginTopology(r, reply, uint64_t(options_.timeout_ms) * 1000);
+  if (!s.ok()) return {static_cast<kytestore_status_t>(s.code), static_cast<kytestore_status_t>(s.cause)};
+  if (background_) RequestRefresh();
+  return {};
+}
+
+Status Runtime::CachedPlacement(uint64_t known, kytestore_peer_placement_view_t& out) {
+  if (!background_) return {KYTESTORE_UNSUPPORTED, 0};
+  if (!Live()) return {KYTESTORE_CLOSED, 0};
+  std::shared_ptr<const TopologySnapshot> view;
+  std::shared_ptr<const std::vector<kytestore_topology_position_t>> positions;
+  uint64_t revision;
+  {
+    std::lock_guard lock(mutex_);
+    if (SystemUtil::MonotonicMillis() < cached_until_) {
+      revision = revision_;
+      if (revision == known) {
+        out.revision = revision;
+        return {};
+      }
+      view = routes_;
+      positions = positions_;
+    }
+  }
+  if (!view) {
+    RequestRefresh();
+    return {KYTESTORE_UNAVAILABLE, 0};
+  }
+  auto writers = std::make_unique<Member[]>(view->writers_.size());
+  std::copy(view->writers_.begin(), view->writers_.end(), writers.get());
+  auto declarations = std::make_unique<kytestore_topology_position_t[]>(positions->size());
+  std::copy(positions->begin(), positions->end(), declarations.get());
+  out = {revision, view->writers_.size(), writers.release(), positions->size(), declarations.release()};
+  return {};
 }
 
 Status Runtime::CachedTopology(kytestore_topology_snapshot_t* output) {

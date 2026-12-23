@@ -22,6 +22,21 @@ typedef struct {
   uint8_t read_only;     // One for a shared reader, zero for the exclusive writer.
   uint8_t capabilities;  // Advertised by the plugin. Coordinator never interprets these bits.
 } kytestore_topology_member_t;
+// Optional serving state, distinct from the immutable preferred placement.
+// Epochs are supplied by the plugin's authority. A higher epoch may restore
+// eligibility. At one epoch transitions only advance in the order below.
+enum {
+  KYTESTORE_POSITION_READY = 1,     // Serving at this epoch.
+  KYTESTORE_POSITION_RELEASED = 2,  // Eligible candidate without a serving claim.
+  KYTESTORE_POSITION_WITHDRAWN = 3  // Ineligible for this position, even as a temporary owner.
+};
+typedef struct {
+  uint64_t sdk_id;    // Member making this declaration, including temporary positions.
+  uint64_t epoch;     // Nonzero generation, ordered within a position.
+  uint16_t shard_id;  // Logical position in this topology group.
+  uint8_t state;      // One of KYTESTORE_POSITION_*.
+} kytestore_topology_position_t;
+
 typedef struct {
   char incarnation[33];   // Opaque registration attempt, initialized by the SDK. Start with a zeroed ticket.
   uint64_t sdk_id;        // Assigned by Coordinator on the first successful join.

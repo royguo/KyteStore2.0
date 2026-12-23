@@ -65,6 +65,23 @@ Status kytestore_blob_peer_open_on_runtime(kytestore_blob_client_t* client, kyte
                                            kytestore_peer_handler_t handler, void* context, kytestore_peer_t** out) {
   return OpenPeer(true, client, scope, options, placement, 1, handler, context, out);
 }
+Status kytestore_blob_peer_publish_position(kytestore_peer_t* peer, uint16_t shard, uint64_t epoch, uint8_t state) {
+  if (!peer) return {KYTESTORE_CLOSED, 0};
+  return Guard([&] { return peer->runtime.PublishPosition(shard, epoch, state); });
+}
+Status kytestore_blob_peer_cached_placement(kytestore_peer_t* peer, uint64_t known,
+                                            kytestore_peer_placement_view_t* out) {
+  if (!peer) return {KYTESTORE_CLOSED, 0};
+  if (!out || out->revision || out->shard_count || out->writers || out->position_count || out->positions)
+    return {KYTESTORE_INVALID_ARGUMENT, 0};
+  return Guard([&] { return peer->runtime.CachedPlacement(known, *out); });
+}
+void kytestore_blob_peer_placement_free(kytestore_peer_placement_view_t* view) {
+  if (!view) return;
+  delete[] view->writers;
+  delete[] view->positions;
+  *view = {};
+}
 Status kytestore_blob_peer_cached_topology(kytestore_peer_t* peer, kytestore_topology_snapshot_t* output) {
   if (!peer) return {KYTESTORE_CLOSED, 0};
   if (!output || output->count || output->members || output->shard_masks) return {KYTESTORE_INVALID_ARGUMENT, 0};

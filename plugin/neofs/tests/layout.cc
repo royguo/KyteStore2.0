@@ -5,6 +5,7 @@
 #include "format/superblock.h"
 #include "memory.h"
 #include "server/node_options.h"
+#include "shard_routes.h"
 
 namespace neofs::test {
 static void MultiShardPlacement() {
@@ -44,6 +45,45 @@ static void MultiShardPlacement() {
   assignment = AssignShards(slots);
   CHECK(assignment.nodes == 1 && assignment.source[0] == 65534 && assignment.source.back() == 65534);
 }
+static void Handoff() {
+  // A and B can fail on the same slot without losing their other slots.
+  std::array<kytestore::TopologyMember, 6> primaries{};
+  for (size_t i = 0; i < 6; ++i) {
+    primaries[i].sdk_id = 20 - i / 2;
+    primaries[i].capabilities = kTakeover;
+  }
+  ShardMap map;
+  std::vector<kytestore_topology_position_t> terms{{20, 7, 1, KYTESTORE_POSITION_READY},
+                                                   {20, 8, 0, KYTESTORE_POSITION_READY}};
+  map.Build(primaries, terms, 3);
+  CHECK(map.Preferred(1) && map.Epoch(1) == 7 && map.Owner(1).sdk_id == 20);
+  terms[0].state = KYTESTORE_POSITION_WITHDRAWN;
+  map.Build(primaries, terms, 4);
+  CHECK(map.Registered(1) == 20 && !map.Preferred(1) && map.Owner(1).sdk_id == 19 && !map.Epoch(1));
+  CHECK(map.Preferred(0) && map.Epoch(0) == 8);
+  terms.push_back({19, 6, 1, KYTESTORE_POSITION_READY});
+  map.Build(primaries, terms, 5);
+  CHECK(!map.Epoch(1));
+  terms.back().epoch = 9;
+  map.Build(primaries, terms, 6);
+  CHECK(map.Epoch(1) == 9);
+  terms.back().state = KYTESTORE_POSITION_RELEASED;
+  map.Build(primaries, terms, 7);
+  CHECK(map.Owner(1).sdk_id == 19 && !map.Epoch(1));
+  terms.back().state = KYTESTORE_POSITION_WITHDRAWN;
+  map.Build(primaries, terms, 8);
+  CHECK(map.Owner(1).sdk_id == 18 && !map.Epoch(1));
+  terms.push_back({18, 10, 1, KYTESTORE_POSITION_WITHDRAWN});
+  map.Build(primaries, terms, 9);
+  CHECK(!map.Owner(1).sdk_id && !map.Epoch(1));
+  terms[0] = {20, 11, 1, KYTESTORE_POSITION_READY};
+  map.Build(primaries, terms, 10);
+  CHECK(map.Preferred(1) && map.Epoch(1) == 11 && map.Epoch(0) == 8);
+  // Conflict at the maximum fence must not depend on ordering.
+  terms.push_back({18, 11, 1, KYTESTORE_POSITION_READY});
+  map.Build(primaries, terms, 11);
+  CHECK(!map.Epoch(1));
+}
 static void AddressedRequests() {
   Request decoded;
   uint16_t shard;
@@ -64,6 +104,27 @@ static void AddressedRequests() {
   CHECK(RequestShard(data, 65535, shard) && shard == 65534);
   CHECK(DecodePeerRequest(data, decoded) && decoded.Bytes() == "payload");
   CHECK(data.find(decoded.Bytes()) != std::string::npos);
+  uint64_t target, source;
+  std::string_view wire = data;
+  CHECK(!TakeGrant(wire, target, source));
+  BindGrant(data, UINT64_MAX);
+  wire = data;
+  CHECK(TakeGrant(wire, target, source) && target == UINT64_MAX && !source);
+  CHECK(RequestShard(wire, UINT16_MAX, shard) && shard == UINT16_MAX - 1);
+  CHECK(DecodePeerRequest(wire, decoded) && decoded.Bytes() == "payload" && !DecodeRequest(wire, decoded));
+  BindGrant(command, 11, 27);
+  wire = command;
+  CHECK(TakeGrant(wire, target, source) && target == 11 && source == 27 && IsParticipantCommand(wire));
+  for (size_t n = 0; n < 21; ++n) {
+    wire = std::string_view(command).substr(0, n);
+    CHECK(!TakeGrant(wire, target, source));
+  }
+  for (auto op : {Op::Stats, Op::Transaction}) {
+    auto missing = EncodeForShard(0, {op});
+    BindGrant(missing, op == Op::Stats ? 0 : 1, 0);
+    wire = missing;
+    CHECK(!TakeGrant(wire, target, source));
+  }
 }
 // Exercise sharding independent of transport, including non-power-of-two widths and exhausted IDs.
 static void FixedPlacement() {
@@ -523,6 +584,7 @@ static void LargeDirectory() {
 int main(int argc, char** argv) {
   using namespace neofs::test;
   MultiShardPlacement();
+  Handoff();
   AddressedRequests();
   Superblock();
   FixedPlacement();

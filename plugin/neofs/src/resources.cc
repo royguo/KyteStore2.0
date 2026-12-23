@@ -271,7 +271,7 @@ kytestore::PeerOptions Resources::MakePeerOptions(const Options& o) const {
   p.max_inbound = connections.max_inbound;
   p.max_outbound = connections.max_outbound;
   p.max_per_peer = connections.per_peer;
-  p.max_message_bytes = kMessageBytes;
+  p.max_message_bytes = kPeerBytes;
   // Keep the Peer default so route validation and membership renewal share a heartbeat.
   return p;
 }

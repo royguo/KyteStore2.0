@@ -30,6 +30,13 @@ class PeerCompletion {
   // Runs on the peer I/O thread. Move the response to a consumer for lengthy work.
   virtual void Done(Status status, PeerResponse response) noexcept = 0;
 };
+// The arrays remain valid across further heartbeats until this view is destroyed.
+struct PeerPlacementView : kytestore_peer_placement_view_t {
+  PeerPlacementView() : kytestore_peer_placement_view_t{} {}
+  PeerPlacementView(const PeerPlacementView&) = delete;
+  PeerPlacementView& operator=(const PeerPlacementView&) = delete;
+  ~PeerPlacementView() { kytestore_blob_peer_placement_free(this); }
+};
 class PeerConnection {
  public:
   using Handler = std::function<Status(uint64_t source_sdk_id, std::string_view request, std::string& response)>;
@@ -51,6 +58,14 @@ class PeerConnection {
   Status OpenOnRuntime(const Sdk& sdk, const TopologyScope& scope, PeerOptions options, Handler handler,
                        const ShardPlacement& placement) {
     return Start(true, sdk, scope, options, std::move(handler), placement, true);
+  }
+  // An epoch must come from the plugin's own authority. CO only distributes it.
+  Status PublishPosition(uint16_t shard, uint64_t epoch, uint8_t state) const {
+    return detail::BlobStatus(kytestore_blob_peer_publish_position(peer_, shard, epoch, state));
+  }
+  // A fresh view is required on entry. Equal revision returns no arrays.
+  Status CachedPlacement(uint64_t known, PeerPlacementView& view) const {
+    return detail::BlobStatus(kytestore_blob_peer_cached_placement(peer_, known, &view));
   }
   // Exact, zero-based shard lookup. A fresh snapshot with no writer returns NOT_FOUND. Errors
   // preserve the caller's ID. Neither this method nor CachedWriters waits for Coordinator.

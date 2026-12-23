@@ -37,10 +37,18 @@ Result Request::Validate() const {
     return {Code::kInvalidArgument, "invalid topology scope"};
   if (known_revision && op != Op::Renew) return {Code::kInvalidArgument, "unexpected topology revision"};
   if (op != Op::Join && !mask.empty()) return {Code::kInvalidArgument, "unexpected placement"};
+  if (op != Op::PositionUpdate && position_state) return {Code::kInvalidArgument, "unexpected position"};
   if (op == Op::List) return {};
   uint64_t high, low;
   if (!SystemUtil::ParseStorageId(incarnation, high, low) || !(high || low))
     return {Code::kInvalidArgument, "invalid registration incarnation"};
+  if (op == Op::PositionUpdate) {
+    if (!member.sdk_id || !sequence || member.shard_id >= shards || position_state < KYTESTORE_POSITION_READY ||
+        position_state > KYTESTORE_POSITION_WITHDRAWN || member.read_only || member.ipv4 || member.port ||
+        member.capabilities || ttl_ms)
+      return {Code::kInvalidArgument, "invalid position update"};
+    return {};
+  }
   if (op == Op::Join) {
     if (member.sdk_id || !member.ipv4 || !member.port || !ttl_ms || ttl_ms > kMaxLeaseMs || sequence ||
         !ValidMask(member, shards, mask))

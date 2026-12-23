@@ -109,6 +109,7 @@ static void OwnerReads(Client& sdk, kytestore::PeerConnection& peer, const Grant
       for (auto i : files) request.batch.emplace_back("part-" + std::to_string(i));
       std::string bytes;
       auto request_bytes = EncodeForShard(id, request);
+      BindGrant(request_bytes, owners[id].fence);
       // New read-only peers can precede the NM's next CO snapshot. Only
       // retry the pre-admission refusal, never a decoded row or a lost reply.
       Wait([&] {

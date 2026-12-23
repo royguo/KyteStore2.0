@@ -23,7 +23,7 @@ class TokenRenewal;
 // full-block writes may leave a bounded descriptor batch for the publisher.
 class DataWriter {
  public:
-  using Send = std::function<Status(uint16_t, const Request&, Reply&, std::span<const Inode>)>;
+  using Send = std::function<Status(uint16_t, const Request&, Reply&, std::span<const Inode>, uint64_t)>;
   DataWriter(const kytestore::BlobSdkRuntime& runtime, const kytestore::Sdk& sdk, const FilesystemInfo& fs,
              const ShardRoutes& routes, TokenRenewal&, const Resources&, Send send);
   ~DataWriter();
@@ -46,9 +46,10 @@ class DataWriter {
   bool Trace() const;
   Status Append(uint16_t, Stream&, uint64_t begin, std::span<const std::string_view> slices);
   Status Sync(uint16_t, Stream&, uint64_t expected);
-  Status Commit(uint16_t, const Request&, Reply&, uint64_t blob, uint64_t end, size_t count, std::span<const Inode>);
+  Status Commit(uint16_t, const Request&, Reply&, uint64_t blob, uint64_t end, size_t count, std::span<const Inode>,
+                uint64_t epoch);
   Status Submit(uint16_t, Lane&, std::span<Job*>, bool inspect);
-  Status Start(uint16_t, Lane&, uint64_t owner, bool durable = false);
+  Status Start(uint16_t, Lane&, uint64_t epoch, bool durable = false);
   struct Flight;
   struct Delivery;
   using Timers = components::TimerQueue<components::RuntimeLoop>;
@@ -63,13 +64,13 @@ class DataWriter {
   Status Drain(uint16_t, Lane&);
   void Schedule(uint16_t, Lane&);
   void IdleClose(uint16_t, Lane&);
-  Status Open(uint16_t, uint64_t owner, std::unique_ptr<Stream>&, bool durable);
+  Status Open(uint16_t, uint64_t epoch, std::unique_ptr<Stream>&, bool durable);
   void Prefetch(uint16_t, Lane&);
   void Release(uint16_t, Stream&);
   kytestore::BlobSdkRuntime runtime_;              // Same worker for nested append, publication and recovery IO.
   const kytestore::Sdk& sdk_;                      // Same namespace and resource budget as reads.
   const FilesystemInfo& fs_;                       // Verified superblock, immutable.
-  const ShardRoutes& routes_;                      // Cached owner only, no additional CO RPC.
+  const ShardRoutes& routes_;                      // Cached grant only, no additional CO RPC.
   TokenRenewal& opens_;                            // Grant lifetime and sticky errors, shared with the renewal loop.
   std::atomic<bool> deferred_{false};              // Read-only clients never need to look up a writer lane.
   Send send_;                                      // Metadata-only RPC through the existing peer pool.

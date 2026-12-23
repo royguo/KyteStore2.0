@@ -36,6 +36,8 @@ class Runtime {
   ~Runtime() { Stop(); }
   static bool Configure(Options&, bool background = false);
   Status Start(bool background, kytestore_shard_placement_t placement, bool shared = false);
+  Status PublishPosition(uint16_t shard, uint64_t epoch, uint8_t state);
+  Status CachedPlacement(uint64_t known, kytestore_peer_placement_view_t&);
   Status CachedTopology(kytestore_topology_snapshot_t*);
   Status CachedWriters(uint16_t first, uint64_t* ids, Member* members, size_t count);
   Status Call(uint64_t destination, std::string_view request, kytestore_peer_sink_t reply);
@@ -73,7 +75,8 @@ class Runtime {
   Worker heartbeat_;
   bool refreshing_ = false;  // Single in-flight Coordinator snapshot refresh.
   std::shared_ptr<const TopologySnapshot>
-      routes_;                   // Cached endpoints and the matching writer index, replaced together.
+      routes_;  // Cached endpoints and the matching writer index, replaced together.
+  std::shared_ptr<const std::vector<kytestore_topology_position_t>> positions_;  // Same revision as routes_.
   bool background_ = false;      // Fixed before listener startup. Disables synchronous discovery on both ends.
   uint64_t revision_ = 0;        // Snapshot validated by the background worker, or zero before its initial List.
   bool requested_ = false;       // A routing miss woke the heartbeat. Coalesced under mutex_.

@@ -7,7 +7,8 @@ Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, st
   ++heartbeats_;
   if (!handles.empty()) ++renewal_batches_;
   kytestore::TopologyMember member{};
-  auto status = routes_.Member(shard, member);
+  uint64_t epoch = 0;
+  auto status = routes_.Member(shard, member, &epoch);
   if (!status.ok() || !member.sdk_id) {
     Forget(shard);
     ++failures_;
@@ -30,18 +31,19 @@ Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, st
   // A heartbeat is already a bounded retry. Never wait for a route
   // refresh or acquire a foreground admission slot here.
   const bool changes = reader && (member.capabilities & kReaderChangesV1);
-  const auto poll = reader ? cache_->Begin(shard, owner, changes ? &req.data : nullptr) : ExtentCache::Poll{};
+  const auto poll = reader ? cache_->Begin(shard, epoch, changes ? &req.data : nullptr) : ExtentCache::Poll{};
   if (!req.data.empty()) req.limit = kRenewChanges;
   const auto sent = TokenRenewal::Clock::now();
   kytestore::PeerResponse response;
-  status = components::PeerCall(peer_, owner, EncodeForShard(shard, req), response);
+  auto wire = EncodeForShard(shard, req);
+  BindGrant(wire, epoch);
+  status = components::PeerCall(peer_, owner, wire, response);
   Reply result;
   const auto proof = !reader ? 0 : req.limit == kRenewChanges ? kRenewChanges : kRenewReader;
   if (status.ok()) status = DecodeReply(response.View(), result, handles.size(), false, false, proof);
   if (status.ok() && (result.results.size() != handles.size() || !result.entries.empty() || result.more))
     status = Error(KYTESTORE_PROTOCOL_ERROR);
-  uint64_t current = 0;
-  if (status.ok() && (!routes_.Owner(shard, current).ok() || current != owner)) status = Error(KYTESTORE_UNAVAILABLE);
+  if (status.ok() && !routes_.Matches(shard, epoch)) status = Error(KYTESTORE_UNAVAILABLE);
   if (!status.ok()) {
     ++failures_;
     Forget(shard);
@@ -50,7 +52,7 @@ Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, st
   for (size_t i = 0; i < codes.size(); ++i) codes[i] = result.results[i].status.code;
   // A durable renewal is independent of whether this SDK can still
   // use the reader proof returned by the same RPC.
-  if (reader) cache_->Confirm(shard, owner, poll, result.data, sent);
+  if (reader) cache_->Confirm(shard, epoch, poll, result.data, sent);
   return {};
 }
 ExtentTicket ClientTokens::Probe(uint16_t shard, uint64_t owner, const Request& r, Reply& reply,

@@ -7,6 +7,25 @@ extern "C" {
 enum { KYTESTORE_PEER_DEFAULT_MESSAGE_BYTES = 1u << 20 };
 typedef struct kytestore_peer kytestore_peer_t;
 typedef struct kytestore_peer_reply kytestore_peer_reply_t;
+// Preferred writers and optional per-member declarations from one cached CO revision.
+// Initialize with zeros and release with kytestore_blob_peer_placement_free.
+// Pass zero for the first revision. On a revision hit both arrays stay empty.
+// Only peers with background routes support this locally cached view.
+typedef struct {
+  uint64_t revision;
+  size_t shard_count;
+  const kytestore_topology_member_t* writers;
+  size_t position_count;
+  const kytestore_topology_position_t* positions;
+} kytestore_peer_placement_view_t;
+// Publish only for this registration. Replays are idempotent. This declaration
+// grants no storage authority and does not release a preferred reservation.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_publish_position(kytestore_peer_t*, uint16_t shard_id,
+                                                                                uint64_t epoch, uint8_t state);
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_peer_cached_placement(kytestore_peer_t*,
+                                                                                uint64_t known_revision,
+                                                                                kytestore_peer_placement_view_t*);
+KYTESTORE_BLOB_API void kytestore_blob_peer_placement_free(kytestore_peer_placement_view_t*);
 typedef struct {
   uint32_t advertise_ipv4;     // Required host-order IPv4 address reachable by other SDKs.
   uint32_t bind_ipv4;          // Local host-order address. Zero listens on all IPv4 interfaces.
