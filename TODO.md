@@ -8,7 +8,7 @@
 
 - [ ] **1. Small random reads.** Reconcile SDK bytes, foreground SPDK bytes, background reads and device sectors for
   4 and 32 KiB PRead. Use the result to decide whether to prototype a different page layout.
-  - [x] Establish the [single-disk baseline](docs/benchmarks/single/2026-12-05-114605-CST.md) and the
+  - [x] Establish the single-disk baseline and the
     [4,082-byte payload per physical page](docs/design/chunk-layout.md).
   - [ ] **Deferred.** Evaluate 4 KiB payload pages with the 14-byte page headers stored in groups inside
     `device.img`. Compare cold and warm header-cache reads on sealed Chunks. Revisit native NVMe per-LBA
@@ -22,8 +22,8 @@
   - [x] Verify Append and readback across eight or fourteen disks within the default SDK memory budget.
     The SDK tracks each live connection's 1 MiB virtual stack separately from that budget.
     [EC_UAW fan-out regression](tests/ut/integration/blob_cluster_test.cc)
-- [ ] **3. Full-stripe EC writes.** Attribute the throughput gap in the
-  [mini-cluster report](docs/benchmarks/mini-cluster/2026-12-05-013753-CST.md) to SDK queueing, network transfer
+- [ ] **3. Full-stripe EC writes.** Attribute the [mini-cluster](docs/design/aliyun-lab.md) throughput gap
+  to SDK queueing, network transfer
   or storage completion under sustained load. Account for all six shard acknowledgements in the 4+2 workload.
   - [x] Reuse the caller's data and encode complete stripes into one [parity buffer](src/sdk/core/stripe_encoder.cc).
     [Batch adjacent complete stripes](src/sdk/core/blob_write_planner.h) within one Append.

@@ -121,10 +121,8 @@ class BlobConnections {
   uint32_t PerDiskLimit() const { return lanes_; }
   uint32_t WorkersPerDisk() const { return workers_per_disk_; }
   size_t RpcLimit() const { return depth_; }
-  static constexpr size_t kMaxReadBatches = 16;
-  // Allow a second batch per network thread while the first waits for a reply. The disk
-  // stream limit already includes the SDK-wide RPC limit, which also applies to inner fan-out.
-  size_t ReadBatchLimit() const { return std::min<size_t>({kMaxReadBatches, 2 * threads_, lanes_}); }
+  static constexpr size_t kMaxReadBatches = BlobIoPlan::kReadWindowCapacity;
+  size_t ReadBatchLimit() const { return BlobIoPlan::ReadBatches(threads_, depth_, lanes_, memory_.Limit()); }
   void RejectRedoRange(const kyte::meta::ReadSlice::Unit& source, uint64_t at, size_t length) {
     health_.Finish({}, source, at, length, KYTESTORE_CRC_FAILED);
   }

@@ -415,6 +415,13 @@ int Entry(int, char**) {
   ConflictedTailCut();
   WriterOpenDuringDiskReturn();
   using Plan = blob::BlobIoPlan;
+  static_assert(Plan::ReadBatches(24, 768, 24, 8ULL << 30) == 32);
+  static_assert(Plan::ReadBatches(32, 1024, 11, 8ULL << 30) == 22);
+  static_assert(Plan::ReadBatches(32, 1024, 64, UINT64_MAX) == Plan::kReadWindowCapacity);
+  static_assert(Plan::ReadBatches(32, 1, 24, 8ULL << 30) == 1);
+  static_assert(Plan::ReadBatches(32, 512, 24, 24ULL << 20) == 12);
+  static_assert(Plan::ReadBatches(32, 512, 24, 1) == 1);
+  static_assert(Plan::ReadBatches(1, 128, 24, 1ULL << 30) == 2);
   static_assert(Plan::Resolve(0, 0, 0, 0, 0).threads == 2);
   constexpr auto constrained = Plan::Resolve(8, 64ULL << 20, 8ULL << 20, 128, 0);
   static_assert(constrained.threads == 3);

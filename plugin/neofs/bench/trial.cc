@@ -18,24 +18,9 @@
 
 #include "budget.h"
 #include "neofs/sdk.h"
+#include "trial_sample.h"
 
 namespace neofs::sdk::bench {
-using Clock = std::chrono::steady_clock;
-using namespace std::chrono_literals;
-static constexpr unsigned stamp = 4096;
-static constexpr unsigned large = 1 << 20;
-static constexpr unsigned small = 16 << 10;
-static uint64_t Us(Clock::time_point from) {
-  return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - from).count();
-}
-static void Require(bool ok, const char* stage, int code = 0) {
-  if (!ok) {
-    std::fprintf(stderr, "trial failed stage=%s code=%d\n", stage, code);
-    std::exit(1);
-  }
-}
-static void Check(const Status& s, const char* stage) { Require(s.ok(), stage, s.code); }
-
 // NM counters belong to the entire shard. Only the designated observer
 // samples them, outside both the latency window and client RPC deltas.
 static constexpr std::pair<const char*, uint64_t Stats::*> kOwnerCounters[] = {
@@ -68,38 +53,6 @@ static OwnerSample ReadOwners(Client& sdk, uint16_t shards) {
   return total;
 }
 
-struct Sample {
-  uint64_t ops = 0, bytes = 0, total_us = 0, calls = 0, max_us = 0;  // Logical completions, bytes and caller latency.
-  std::array<uint64_t, 512> hist{};  // Lower 16 bins are exact microseconds, then 16 per power of two.
-  void Add(Clock::time_point start, uint64_t n, uint64_t count = 1) {
-    auto us = Us(start);
-    auto shift = std::max<int>(std::bit_width(us), 5) - 5;
-    auto i = std::min<uint64_t>(hist.size() - 1, (us >> shift) + shift * 16);
-    ++hist[i];
-    max_us = std::max(max_us, us);
-    total_us += us;
-    ops += count;
-    bytes += n;
-    ++calls;
-  }
-  void Merge(const Sample& row) {
-    for (size_t i = 0; i < hist.size(); i++) hist[i] += row.hist[i];
-    ops += row.ops;
-    bytes += row.bytes;
-    total_us += row.total_us;
-    calls += row.calls;
-    max_us = std::max(max_us, row.max_us);
-  }
-};
-// Deterministic nonzero data with an address stamp in every block.
-// Fixed traces can also identify which overwrite of a repeated offset won.
-static void Fill(std::string& bytes, uint64_t file, uint64_t offset, uint32_t size, uint64_t generation) {
-  bytes.assign(size, static_cast<char>(31 + (file + generation) % 193));
-  for (uint32_t i = 0; i < size; i += stamp) {
-    uint64_t tag[] = {file, offset + i, generation};
-    std::memcpy(bytes.data() + i, tag, std::min<size_t>(sizeof(tag), size - i));
-  }
-}
 static FileSource Source(uint64_t file, uint64_t size) {
   return {"part-" + std::to_string(file), size, [file](uint64_t offset, uint32_t n, std::string& bytes) {
             Fill(bytes, file, offset, n, 0);
@@ -112,19 +65,23 @@ static int Trial(int argc, char** argv) {
   const auto jobs = std::stoul(argv[4]), depth = std::stoul(argv[5]), mib = std::stoul(argv[6]),
              seconds = std::stoul(argv[7]), batch = std::stoul(argv[8]);
   const auto epoch = std::stoll(argv[9]);
-  const bool seed = phase == "seed", ingest = phase == "ingest", rw = phase == "randwrite", rr = phase == "randread";
-  const bool queued = rw && EnvironmentNumber("NEOFS_BENCH_ASYNC_WRITES", 0);
+  // A file pass has a fixed EOF. Never wrap a write over live data to fill
+  // a time window. Each producer advances only its own exclusive handle.
+  const bool grow = phase == "file-append", scan = phase == "file-read";
+  const bool seed = phase == "seed", ingest = phase == "ingest", rw = grow || phase == "randwrite",
+             rr = scan || phase == "randread";
+  const bool queued = grow || (rw && EnvironmentNumber("NEOFS_BENCH_ASYNC_WRITES", 0));
   // Fix the overwrite trace across server variants, including repeated offsets.
-  const auto writes = queued ? EnvironmentNumber("NEOFS_BENCH_WRITES_PER_FILE", 0) : 0;
-  const auto reads = rr ? EnvironmentNumber("NEOFS_BENCH_READS_PER_FILE", 0) : 0;
-  const auto after_writes = rr ? EnvironmentNumber("NEOFS_BENCH_AFTER_WRITES", 0) : 0;
+  const auto writes = !grow && queued ? EnvironmentNumber("NEOFS_BENCH_WRITES_PER_FILE", 0) : 0;
+  const auto reads = !scan && rr ? EnvironmentNumber("NEOFS_BENCH_READS_PER_FILE", 0) : 0;
+  const auto after_writes = !scan && rr ? EnvironmentNumber("NEOFS_BENCH_AFTER_WRITES", 0) : 0;
   const bool ordered = (writes || after_writes) && EnvironmentNumber("NEOFS_BENCH_STAMP_WRITES", 0);
   const bool verify_all = rr && EnvironmentNumber("NEOFS_BENCH_VERIFY_ALL", 0);
   // Keep seed data and its verification stamps identical between IO sizes.
   const auto block = rr || rw ? EnvironmentNumber("NEOFS_BENCH_IO_BYTES", stamp) : stamp;
   Require(block == stamp || block == 65536, "io-bytes");
   const bool seqr = phase == "seqread", seqw = phase == "seqwrite";
-  const unsigned max_depth = rr || queued ? 512 : 64;
+  const unsigned max_depth = rr ? kMaxReadBatch : queued ? 512 : 64;
   Require((seed || ingest || rw || rr || seqr || seqw) && jobs && jobs <= 64 && depth && depth <= max_depth &&
               (!(queued || rr) || jobs * depth <= kMaxReadBatch) && (rw || rr || depth == 1) && mib && mib <= 16384 &&
               seconds && seconds <= 900 && batch && batch <= 4096 && dir.starts_with("/trial-") &&
@@ -164,6 +121,7 @@ static int Trial(int argc, char** argv) {
   // blocks after an exclusive writer closes. Reconstruct the trace outside
   // the timed region. The read trace is independent of the write trace.
   const auto positions = size / block;
+  const uint64_t random_seed = EnvironmentNumber("NEOFS_BENCH_RANDOM_SEED", 7289);
   // This permutation is just a verifier. Never compare its throughput with
   // the independent uniform random trace. The stride is coprime to all
   // supported file sizes, even when they are not a power of two.
@@ -175,18 +133,19 @@ static int Trial(int argc, char** argv) {
     for (size_t file = 0; file < jobs; ++file) {
       auto& marks = overwritten[file];
       marks.resize(positions);
-      std::mt19937_64 rng(7289 + file);
+      std::mt19937_64 rng(random_seed + file);
       for (uint64_t i = 0; i < trace_length; ++i) marks[rng() % positions] = ordered ? i + 1 : 1;
     }
   }
   auto generation = [&](size_t file, uint64_t off) { return trace_length ? overwritten[file][off / block] : 0; };
   std::vector<FileHandle> handles(jobs);
-  if (seed || ingest)
-    Check(sdk.MkdirAll(dir, {.stripe_count = fs.shard_count}), "mkdir");
-  else
+  if (seed || ingest || grow) Check(sdk.MkdirAll(dir, {.stripe_count = fs.shard_count}), "mkdir");
+  if (!seed && !ingest)
     for (size_t i = 0; i < jobs; i++) {
       Check(sdk.OpenFile(dir + "/part-" + std::to_string(i), handles[i],
                          {.access = rw || seqw ? FileAccess::kReadWrite : FileAccess::kReadOnly,
+                          .create = grow,
+                          .exclusive = grow,
                           .writer_mode = rw || seqw ? WriterMode::kExclusive : WriterMode::kShared}),
             "open-file");
     }
@@ -211,7 +170,7 @@ static int Trial(int argc, char** argv) {
     threads.emplace_back([&, id] {
       auto& sample = metrics[id];
       const size_t file = rw && !queued ? id / depth : id;
-      std::mt19937_64 random((after_writes ? 30937 : 7289) + id);
+      std::mt19937_64 random((after_writes ? 30937 : random_seed) + id);
       std::string bytes, expected;
       ready.arrive_and_wait();
       const auto stop = start + std::chrono::seconds(seconds);
@@ -223,15 +182,15 @@ static int Trial(int argc, char** argv) {
           std::future<Status> write;     // Set for a positioned write.
         };
         std::deque<Pending> queue;
-        const auto operations = queued ? writes : reads;
+        const auto operations = grow || scan ? positions : (queued ? writes : reads);
         while (true) {
           while (queue.size() < depth && (operations ? sample.ops + queue.size() < operations : Clock::now() < stop)) {
             // Draining ready completions out of order does not change this
             // submission index. It includes all outstanding futures.
             const auto issued = sample.ops + queue.size();
-            auto off = (verify_all ? issued * stride : random()) % positions * block;
+            const auto off = (grow || scan ? issued : (verify_all ? issued * stride : random()) % positions) * block;
             if (queued) {
-              Fill(bytes, file, off, block, ordered ? issued + 1 : 1);
+              Fill(bytes, file, off, block, grow ? 0 : ordered ? issued + 1 : 1);
               queue.push_back({Clock::now(), off, {}, sdk.PWriteAsync(handles[file], off, bytes)});
             } else {
               queue.push_back({Clock::now(), off, sdk.PReadAsync(handles[file], off, block), {}});
@@ -365,9 +324,17 @@ static int Trial(int argc, char** argv) {
   Sample sum;
   for (auto& x : metrics) sum.Merge(x);
   Require(sum.calls && sum.ops == progress, "empty-window");
+  if (grow || scan) {
+    Require(sum.ops == jobs * positions && sum.bytes == jobs * size, "file-pass");
+    for (auto& handle : handles) {
+      FileInfo info;
+      Check(sdk.FStat(handle, info), "file-stat");
+      Require(info.size == size, "file-size");
+    }
+  }
   if (rw)
     for (size_t i = 0; i < width; i++)
-      for (auto off : verify[i]) read(queued ? i : i / depth, off, ordered ? generation(i, off) : 1);
+      for (auto off : verify[i]) read(queued ? i : i / depth, off, grow ? 0 : ordered ? generation(i, off) : 1);
   if (seqw)
     for (size_t i = 0; i < jobs; i++) read(i, 0, 2);
   if (!seed && !ingest)

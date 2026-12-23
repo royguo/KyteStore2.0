@@ -10,6 +10,59 @@ Run `./nm_bench.sh --interval=32768` from `plugin/neofs` for a 2 GiB file with 4
 The [NM benchmark guide](nm/README.md) covers isolated memory, delayed storage and a disposable Blob
 cluster. It distinguishes metadata publication throughput from SDK IOPS.
 
+## Multi-file baseline
+
+Use [file_matrix.py](file_matrix.py) on a dedicated Linux client in a disposable lab.
+The [baseline](../../../docs/benchmarks/README.md) uses 48 independent 256 MiB files,
+four processes with one SDK each and three replicas. Run the commands from
+`plugin/neofs` after the plugin test build. Set `CO` to the reachable Coordinator
+endpoint and `CLIENT_IP` to the client's private IPv4 address. Start the three
+ChunkServers, CO, MS and a formatted four-shard NM first.
+
+```bash
+cmake --build build --target neofs_trial neofs_blob_read_trial
+python3 bench/file_matrix.py --coordinator "$CO" --ip "$CLIENT_IP" --bin build \
+    --output /tmp/neofs-files-01 --run files01 --plan
+```
+
+Review the plan, then omit `--plan` to run it. The default three rounds need at
+least 32 allowed logical CPUs and a 64 GiB total SDK memory budget. The client
+selects one CPU from each physical core before using SMT siblings. All SDKs
+share that mask. Use `--clients`, `--cores` (per process) and `--files` together
+to fit a different host. The file count must divide evenly among clients. Each
+SDK gets 2 GiB per requested CPU. Use a new run ID and output path every time.
+The runner never purchases or releases hosts, formats storage or deletes files.
+Allow for 216 GiB of logical writes over three rounds, plus replication, file
+headers, metadata and allocation overhead. Tear down the disposable lab after
+collecting results.
+
+| Size and layer | Append depth | Sequential read depth | Random read depth | Overwrite depth |
+|---|---:|---:|---:|---:|
+| 4 KiB NeoFS | 32 | 16 | 64 | 32 |
+| 4 KiB KyteStore | 32 | 32 | 48 | N/A |
+| 64 KiB NeoFS | 8 | 2 | 4 | 8 |
+| 64 KiB KyteStore | 8 | 2 | 1 | N/A |
+
+Depth counts logical blocks per file. KyteStore reads use four ranges per
+sequential call and eight per random call at 4 KiB. Other calls submit one
+block. The 4 KiB and 64 KiB NeoFS random reads use 12 connections per disk.
+The 64 KiB sequential reads and the 64 KiB KyteStore random read use six.
+Remaining cases use SDK connection sizing.
+
+One producer grows each NeoFS file with `PWriteAsync` at successive EOF offsets.
+KyteStore uses `AppendAsync` and checks the returned offsets. Both include final
+publication in the write time. Read phases open new handles, sample one block
+every 16 MiB to resolve mappings, then check every completed block. Random
+reads run for ten seconds by default. Random overwrites issue a file's worth
+of writes per file. A separate process replays the offset trace and validates
+the last stamp at every block, including untouched blocks.
+
+Each case stores a plan, client logs, per-process samples and the combined
+result. The final `summary.json` reports median IOPS, range, median MiB/s and
+median round P99 in microseconds. A failed phase stops the run. Preserve the
+failed plan and logs when diagnosing it. The two single-host SDK controls
+below have separate argument lists and cleanup rules.
+
 ## Direct IO trial
 
 Use a disposable filesystem. The launcher creates files and overwrites them. It never provisions machines or formats a filesystem. Use one unique run ID and an empty output directory for each run. The [15-minute profile](trial.json) budgets one 64-vCPU host for CO, MS, PostgreSQL and a single 12-shard NM, three storage hosts with four CS disks each, and four 160 Gbit/s TCP client hosts. Every CS on one physical host must advertise the same node ID. Check that each three-copy group spans the three storage hosts.
@@ -21,7 +74,7 @@ python3 bench/local_trial.py ../../build-release-libcxx-ut build /tmp/neofs-chec
 python3 bench/trial_report.py /tmp/neofs-check --workers 1
 ```
 
-For a multi-RTC run, use a fresh directory. Each local CS runs two RTC workers over eight logical partitions. The default run uses one RTC worker. Random read depth defaults to 16 and accepts 1 through 128 outstanding requests per file. Allow 16 GiB of free space on fast hosts. The launcher uses available space to reserve up to 3 GiB per CS beyond the seed file for overwrites, metadata and ingestion.
+For a multi-RTC run, use a fresh directory. Each local CS runs two RTC workers over eight logical partitions. The default run uses one RTC worker. Allow 16 GiB of free space on fast hosts. The launcher uses available space to reserve up to 3 GiB per CS beyond the seed file for overwrites, metadata and ingestion.
 
 ```bash
 python3 bench/local_trial.py ../../build-release-libcxx-ut build /tmp/neofs-rtc \
@@ -37,8 +90,32 @@ and the number of publication coroutines. The report rejects mixed random IO siz
 
 To measure asynchronous random writes, use a fresh report directory and add `--async-write-depth 64` to the single-client command. Values from 1 to 512 select one submitter with that many outstanding futures. Omitting the flag uses eight blocking callers. Both modes include the final `FSync` in throughput. Each process reports the total time spent in that last write barrier in `final_fsync_us` for random and sequential writes. The request histograms measure calls or future completion before that barrier. Compare `ops / direct_appends` for CS batching and `ops / direct_publishes` for NM batching. Inspect `direct_sync_us` separately from `direct_publish_us`. Stage totals can overlap foreground requests.
 
-Read depth accepts 1 through 512 outstanding futures per job. The default for a local run is 16.
-The distributed profile still limits asynchronous IO to 4,096 requests per SDK process.
+A single read job can use the full SDK window of 4,096 outstanding futures. The local default is 16.
+All jobs in an SDK process share the 4,096-request limit. Asynchronous writes accept up to 512 per job.
+
+### Compare random reads with the Blob SDK
+
+Build the optional `neofs_blob_read_trial` target in the plugin test build. Use a disposable cluster
+with three storage nodes. This control creates fresh Blobs, verifies every returned byte and removes
+the objects after a successful run. It runs without a NeoFS mount or an NM. For example, with a local
+Coordinator on port 9700 and a unique trial name, run the following from the plugin directory.
+
+```bash
+cmake --build build --target neofs_blob_read_trial
+NEOFS_BENCH_SDK_CPUS=16 NEOFS_BENCH_SDK_MEMORY_MIB=32768 \
+  build/neofs_blob_read_trial 127.0.0.1:9700 trial-control 2048 10 4096 512 16 24 1 1 3
+```
+
+The arguments after the name specify total MiB, seconds, logical range bytes (4096 or 65536),
+total outstanding ranges, ranges per call, padding bytes per 4 KiB, handles, Blobs and replicas.
+A pack of one uses `PReadAsync`. Larger packs use `MultiPReadAsync` and record latency once per call.
+Use zero padding for plain data or 24 to reproduce the current external record layout.
+Use the same total size, depth and CPU budget when varying handles or Blobs. Each handle has one
+producer that resubmits completed slots in callback order. Depth must divide evenly between
+handles and packs, with fewer than 256 outstanding calls per handle.
+Random offsets use the same seed and content stamps as the NeoFS driver for a single file.
+The measured window includes completion processing, verification and drain. Creation,
+map warmup and cleanup run outside the window.
 
 For a repeatable restart check with the standalone `neofs_trial` driver, seed a fresh directory.
 Set `NEOFS_BENCH_ASYNC_WRITES=1`, `NEOFS_BENCH_WRITES_PER_FILE=262144` and

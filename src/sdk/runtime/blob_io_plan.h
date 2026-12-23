@@ -51,6 +51,18 @@ struct BlobIoPlan {
     return std::max<uint32_t>(threads, std::min<uint64_t>({threads * 32, memory >> 21, 4096}));
   }
 
+  // A logical batch can issue RPCs to several disks. Allow one executing
+  // and one waiting batch per worker without consuming the physical RPC
+  // slots up front. As with Inflight(), assume two MiB of planning room
+  // per batch. The shared budget charges real buffers and stacks separately.
+  // A handle delivers callbacks serially. Bound the number of contenders
+  // even on large hosts, where short gathers can finish in tight bursts.
+  static constexpr uint32_t kReadWindowCapacity = 32;
+  static constexpr uint32_t ReadBatches(uint32_t threads, uint32_t depth, uint32_t lanes, uint64_t memory) {
+    const auto fit = std::max<uint64_t>(1, memory >> 21);
+    return std::min<uint64_t>({kReadWindowCapacity, 2ULL * threads, depth, 2ULL * lanes, fit});
+  }
+
   struct Disk {
     uint32_t lanes;         // Concurrent RPC ceiling shared by every handle targeting one disk.
     uint64_t idle_us;       // Positive reuse interval for idle lanes and additional RTC sockets.

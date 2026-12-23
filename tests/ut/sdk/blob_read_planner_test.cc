@@ -102,6 +102,9 @@ static void CheckSparseWindows() {
 // A scan may rotate its first source only within the committed mask.
 static void BulkReplicas() {
   using kyte::protocol::ReadSources;
+  static_assert(!BlobReadPlanner::SpreadReplica(1, 65535));
+  static_assert(BlobReadPlanner::SpreadReplica(1, 65536));
+  static_assert(BlobReadPlanner::SpreadReplica(2, 4096));
   const uint64_t mask = ReadSources::Bit(0) | ReadSources::Bit(7) | ReadSources::Bit(63);
   uint64_t seen = 0;
   for (uint64_t i = 0; i < 128; ++i) {

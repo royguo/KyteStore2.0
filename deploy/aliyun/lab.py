@@ -186,7 +186,7 @@ def bench(args):
             receipt = folder / "result.json"
             if receipt.is_file():
                 result = load(receipt)
-                if path := report.write(args.report_dir or artifacts.ROOT / "docs/benchmarks" / p["layout"]["mode"], p, result):
+                if path := report.write(args.report_dir or folder, p, result):
                     print(f"Report: {path}")
                 print(f"Raw receipt: {receipt}")
 
@@ -243,7 +243,7 @@ def main():
     run.add_argument("--budget", help="per-round CNY ceiling, bounded by the selected preset")
     run.add_argument("--campaign-budget", help="cumulative CNY ceiling for this campaign")
     run.add_argument("--campaign", default=date.today().isoformat(), help="shared local accounting key for all retries")
-    run.add_argument("--report-dir", type=Path, help="default: docs/benchmarks/<approved mode>")
+    run.add_argument("--report-dir", type=Path, help="default: private run directory alongside result.json")
     run.add_argument("--state-dir", type=Path, default=state_root())
     args = parser.parse_args()
     if args.action == "init":
