@@ -18,6 +18,39 @@ static_assert(HasLookup<sdk::internal::InodeClient> && HasLookupMany<sdk::intern
 static_assert(!std::is_constructible_v<DirectoryRef, Inode>);
 static_assert(!std::is_constructible_v<DirectoryHandle, Inode>);
 
+static void SplitReadGrant() {
+  // Each fragment can succeed independently on its own owner. A user
+  // read must still discard the entire result if the grant changed.
+  uint64_t grant = 41;
+  unsigned calls = 0;
+  std::string out = "unchanged";
+  auto read = [&](uint64_t next, kytestore_status_t fail) {
+    std::string staged;
+    auto s =
+        sdk::internal::ReadUnderGrant([&] { return grant; },
+                                      [&] {
+                                        return sdk::internal::ReadStream(
+                                            {}, 0, 8, staged, 4, 1,
+                                            [&](uint64_t offset, uint32_t, std::string& part) {
+                                              ++calls;
+                                              if (offset) grant = next;
+                                              part.assign(4, grant == 41 ? 'a' : 'b');
+                                              return offset && fail ? Error(fail) : Status{};
+                                            },
+                                            [](const Request&, size_t, Reply&) { return Error(KYTESTORE_INTERNAL); });
+                                      });
+    if (s.ok()) out.swap(staged);
+    return s;
+  };
+  CHECK(read(42, KYTESTORE_OK).code == KYTESTORE_UNAVAILABLE && calls == 2 && out == "unchanged");
+  CHECK(read(0, KYTESTORE_OK).code == KYTESTORE_UNAVAILABLE && calls == 4 && out == "unchanged");
+  CHECK(read(42, KYTESTORE_OK).code == KYTESTORE_UNAVAILABLE && calls == 4 && out == "unchanged");
+  grant = 42;
+  CHECK(read(43, KYTESTORE_IO_ERROR).code == KYTESTORE_IO_ERROR && calls == 6 && out == "unchanged");
+  OK(read(43, KYTESTORE_OK));
+  CHECK(calls == 8 && out == "bbbbbbbb");
+}
+
 static void StreamFragments() {
   std::string out = "unchanged";
   unsigned calls = 0;
@@ -420,6 +453,7 @@ static void ReadRedirects() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::SplitReadGrant();
   neofs::test::StreamFragments();
   neofs::test::StreamWindows();
   neofs::test::LogicalBlocks();

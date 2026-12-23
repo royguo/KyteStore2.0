@@ -144,6 +144,18 @@ class Soak {
   }
 
  private:
+  void FailedRead(const Status& s, const char* api, Clock::time_point begin) {
+    const auto now = Clock::now();
+    ++unavailable_;
+    // Count SDK calls that actually returned a transient failure to the application.
+    // No path, token or file contents are included in the report.
+    std::printf(
+        "{\"phase\":\"read_failure\",\"api\":\"%s\",\"ms\":%lld,\"latency_us\":%lld,"
+        "\"code\":\"%s\",\"cause\":\"%s\"}\n",
+        api, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - start_).count()),
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(now - begin).count()),
+        kytestore_status_label(s.code), kytestore_status_label(s.cause_code));
+  }
   void ChooseNames() {
     for (unsigned i = 0; i < kFiles; ++i) {
       for (unsigned n = 0, side = 0; side < 2; ++n) {
@@ -245,6 +257,7 @@ class Soak {
     Status s;
     // These names are unique and small enough for one RPC on either create path.
     const bool bulk = op == Operation::Create && (base / kWorkers) % 2;
+    const auto begin = Clock::now();
     switch (op) {
       case Operation::Read:
         if ((base / kWorkers) % 2) {
@@ -271,7 +284,7 @@ class Soak {
     if (!s.ok()) {
       if (!Transient(s)) OK(s);
       if (op == Operation::Read) {
-        ++unavailable_;
+        FailedRead(s, (base / kWorkers) % 2 ? "PReadBatchAsync" : "PReadBatch", begin);
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         return;
       }
@@ -433,9 +446,10 @@ class Soak {
           }
         }
         std::string value;
+        const auto begin = Clock::now();
         auto s = clients_[rng() % 2].ReadFile(dir_, name, value);
         if (Transient(s)) {
-          ++unavailable_;
+          FailedRead(s, "ReadFile", begin);
           std::this_thread::sleep_for(std::chrono::milliseconds(25));
           continue;
         }

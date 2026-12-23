@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "../check.h"
+#include "neofs/sdk/stream.h"
 #include "resources.h"
 #include "shard_routes.h"
 
@@ -142,8 +143,18 @@ static void Run(const char* endpoint, bool cold) {
     Wait([&] { return hit(other, 6); });
     std::ofstream("checked-" + std::to_string(step)) << reader.GetClientStats().extent_invalidations;
   };
+  FileStream buffered;
+  OK(buffered.Open(reader, path, 4096, 4096));
+  std::string prefix;
+  OK(buffered.Read(1, prefix));  // Leave 4095 bytes of the first grant in the read-ahead window.
+  CHECK(prefix == "A");
   Client delayed;
-  OK(delayed.Open(options));
+  auto uncached = options;
+  uncached.cache_extents = false;  // Always send the refill RPC that this test intercepts.
+  OK(delayed.Open(uncached));
+  FileStream refill;
+  std::string refill_bytes = "untouched";
+  std::future<Status> outstanding;
   FileHandle old;
   OK(delayed.OpenFile(path, old, {.access = FileAccess::kReadOnly}));
   lookup.armed = true;
@@ -223,11 +234,37 @@ static void Run(const char* endpoint, bool cold) {
       CHECK(old_write.get().code == KYTESTORE_OUTCOME_UNKNOWN);
       lookup.Deliver();
       auto result = old_read.get();
-      CHECK((result.status.ok() && result.data == Value(1).substr(0, kMaxFileBytes)) ||
-            result.status.code == KYTESTORE_UNAVAILABLE);
+      CHECK(result.status.code == KYTESTORE_UNAVAILABLE && result.data.empty());
+      // The application owns the next attempt. The old response must
+      // neither populate the cache nor escape through the read handle.
+      auto retried = delayed.PReadAsync(old, 0, kMaxFileBytes).get();
+      OK(retried.status);
+      CHECK(retried.data == Value(1).substr(0, kMaxFileBytes));
       OK(reader.ReadFile(pending, bytes));
       CHECK(bytes == "one");
       OK(delayed.CloseFile(old));
+
+      // Hold the refill for a read that would combine 4095 cached bytes
+      // with one newly requested byte. A handoff must invalidate both.
+      OK(refill.Open(delayed, path, 4096, 4096));
+      OK(refill.Read(1, prefix));
+      CHECK(prefix == "B");
+      lookup.arrived = false;
+      lookup.armed = true;
+      outstanding = std::async(std::launch::async, [&] { return refill.Read(4096, refill_bytes); });
+      Wait([] { return lookup.arrived.load(); });
+    } else if (step == 2) {
+      Stats stats;
+      Wait([&] { return delayed.GetStats(1, stats).ok(); });
+      lookup.Deliver();
+      CHECK(outstanding.get().code == KYTESTORE_UNAVAILABLE);
+      uint64_t pos;
+      OK(refill.GetPos(pos));
+      CHECK(pos == 1 && refill_bytes == "untouched");
+      OK(refill.Read(4096, refill_bytes));
+      OK(refill.GetPos(pos));
+      CHECK(pos == 4097 && refill_bytes == std::string(4096, 'C'));
+      OK(refill.Close());
     }
     OK(writer.PRead(w, 0, Value(step).size(), bytes));
     CHECK(bytes == Value(step));
@@ -236,6 +273,13 @@ static void Run(const char* endpoint, bool cold) {
       CHECK(bytes == Value(step) || bytes == Value(step - 1));
       return bytes == Value(step);
     });
+    // The read-ahead cursor and the extent cache must both follow the
+    // new grant. A cached prefix from the old owner cannot be replayed.
+    OK(buffered.Read(1, bytes));
+    CHECK(bytes == std::string(1, static_cast<char>('A' + step)));
+    uint64_t cursor;
+    OK(buffered.GetPos(cursor));
+    CHECK(cursor == 1 + step);
     CHECK(reader.ReadFile(stale, bytes).code == KYTESTORE_NOT_FOUND);
     previous = current;
     warm(step);
@@ -251,6 +295,7 @@ static void Run(const char* endpoint, bool cold) {
   CHECK(next.active && next.exclusive && next.lease_id != original.lease_id);
   CHECK(writer.RecoverLease(path, original.lease_id).code == KYTESTORE_CONFLICT);
   OK(contender.CloseFile(successor));
+  OK(buffered.Close());
   OK(reader.CloseFile(pin));
   OK(reader.CloseFile(other));
   // Shard zero hosts the decision log and the space registry. Lose only

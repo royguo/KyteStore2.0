@@ -5,6 +5,17 @@
 #include "sdk/io/ranges.h"
 
 namespace neofs::sdk::internal {
+// Per-RPC checks cannot detect a handoff between two successful slices.
+// Keep the result private until all slices share one READY grant. Never
+// replay the operation here: a failure may come from a writer flush.
+inline Status ReadUnderGrant(auto fence, auto read) {
+  const auto before = fence();
+  if (!before) return Error(KYTESTORE_UNAVAILABLE);
+  auto s = read();
+  if (!s.ok()) return s;
+  return before == fence() ? Status{} : Error(KYTESTORE_UNAVAILABLE);
+}
+
 // Only read bytes the caller requested. Combine up to one reply of
 // full-sized slices. Preserve an explicitly smaller stream buffer and
 // downgrade to point IO when the owner lacks handle batches.

@@ -5,7 +5,7 @@ import unittest
 
 from co_link import CoordinatorLink
 
-from chaos_checks import (ACTIONS, OUTAGE_SECONDS, check_fencing, check_gc_sample, check_inspection, check_ms_exit, check_quiet,
+from chaos_checks import (ACTIONS, OUTAGE_SECONDS, check_fencing, check_gc_sample, check_inspection, check_ms_exit, check_quiet, check_reads,
                           check_verified, ms_options, progress, schedule)
 
 
@@ -110,6 +110,23 @@ class FaultPlan(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_read_attempts_and_application_errors(self):
+        ok = dict(calls=10, shard=1, errors=0, sdk_errors=3, retries=3, recovered=1, gap_us=7000000)
+        check_reads([ok], "on", True)
+        raw = dict(ok, errors=3, retries=0, recovered=0)
+        check_reads([raw], "off", False)
+        for row, mode, retry in [(ok, "on", False), (ok, "healthy", True), (raw, "on", True),
+                                 (dict(ok, retries=4), "on", True), (dict(ok, recovered=-1), "on", True),
+                                 (dict(ok, shard=4), "on", True), (dict(ok, calls=0), "on", True)]:
+            with self.subTest(row=row), self.assertRaises(RuntimeError):
+                check_reads([row], mode, retry)
+
+    def test_healthy_shard_makes_progress(self):
+        healthy = dict(calls=10, shard=4, errors=0, sdk_errors=0, retries=0, recovered=0, gap_us=5000001)
+        with self.assertRaises(RuntimeError):
+            check_reads([healthy], "on", True)
+        check_reads([dict(healthy, gap_us=1000)], "on", True)
+
     def setUp(self):
         self.row = dict(ms=1000, reads0=3, reads1=4, writes0=2, writes1=3, confirmed=5,
                         unknown=2, unknown_resolved=2, reconciled_before=1, reconciled_after=1,

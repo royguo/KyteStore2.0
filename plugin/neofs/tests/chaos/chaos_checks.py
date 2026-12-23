@@ -47,6 +47,22 @@ def schedule(seconds, interval, actions, seed, jitter_ms):
     return plan
 
 
+def check_reads(reads, mode, retry):
+    """Count failed SDK attempts separately from final application errors."""
+    for r in reads:
+        if (any(r[k] < 0 for k in ("sdk_errors", "retries", "recovered", "errors"))
+                or not r["calls"] or r["errors"] >= r["calls"] or r["sdk_errors"] != r["retries"] + r["errors"]
+                or r["recovered"] > r["retries"] or r["recovered"] + r["errors"] > r["calls"]
+                or (not retry and r["retries"])):
+            raise RuntimeError(f"inconsistent read counters {r}")
+        if (r["shard"] == 4 or mode == "healthy") and r["sdk_errors"]:
+            raise RuntimeError(f"healthy read failed {r}")
+        if mode == "on" and retry and r["errors"]:
+            raise RuntimeError(f"application could not recover after takeover {r}")
+        if mode != "healthy" and r["shard"] == 4 and r["gap_us"] > 5000000:
+            raise RuntimeError(f"healthy shard stopped making progress {r}")
+
+
 def progress(before, after, shards, mixed, rate):
     """Return gains only for an entire sample interval after the fault boundary."""
     if after["ms"] <= before["ms"]:

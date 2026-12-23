@@ -331,26 +331,17 @@ class InodeClient::Impl : public ReadTransport {
     return s;
   }
   Status Prepare(ReadRpc& rpc, uint64_t& owner) const {
-    if (rpc.request.handle_ranges || (rpc.request.token & kSingleWriterToken)) {
-      auto s = writer->Flush(rpc.shard, rpc.request);
-      if (!s.ok()) return s;
-    }
-    // ReadWindow may reuse a slot for another owner, including an older one
-    // without reader proofs. Never send the previous slot's missing row IDs.
-    rpc.missing.rows.clear();
-    rpc.mapped = {};
-    rpc.vacant = rpc.single_only = false;
     const auto& req = rpc.request;
+    if (auto s = rpc.Begin([&] { return writer->Flush(rpc.shard, req); }); !s.ok()) return s;
     if (req.op != Op::Read && req.op != Op::Lookup && req.op != Op::PRead && req.op != Op::ReadRanges)
       return Error(KYTESTORE_INVALID_ARGUMENT);
     if (auto s = Validate(req, rpc.shard, options.shard_count); !s.ok()) return s;
     Mapping mapping;
-    rpc.ticket = {};
     auto s = Owner(rpc.shard, owner, rpc.epoch, req, rpc.locate, mapping, &rpc);
-    rpc.vacant = s.code == KYTESTORE_NOT_FOUND;
+    rpc.prepared = s.code != KYTESTORE_NOT_FOUND;
     if (!s.ok()) {
       tokens->Forget(rpc.shard);
-      return s;
+      return rpc.prepared ? s : Error(KYTESTORE_UNAVAILABLE);
     }
     if (mapping.reusable) {
       rpc.ticket = tokens->Probe(rpc.shard, rpc.epoch, req, rpc.mapped, &rpc.missing);
@@ -380,11 +371,13 @@ class InodeClient::Impl : public ReadTransport {
   Status Finish(ReadRpc& rpc, Reply& result) const override {
     const auto& req = rpc.request;
     auto s = std::move(rpc.status);
-    if (rpc.vacant) return Error(KYTESTORE_UNAVAILABLE);
+    if (!rpc.prepared) return s;
     if (s.ok() && !routes.Matches(rpc.shard, rpc.epoch)) {
       rpc.response = {};
       tokens->Forget(rpc.shard);
-      s = Error(KYTESTORE_UNAVAILABLE);
+      // The RPC already completed on a retired grant. Only a failure
+      // before dispatch qualifies for the short transport retry below.
+      return Error(KYTESTORE_UNAVAILABLE);
     }
     if (s.code == KYTESTORE_UNAVAILABLE)
       s = Send(rpc.shard, req.op, !req.batch.empty(), {}, result, &req, &rpc);
@@ -1046,16 +1039,27 @@ Status InodeClient::CloseFile(OpenToken h) const {
 Status InodeClient::PRead(OpenToken h, uint64_t offset, uint32_t length, std::string& out) const {
   return impl_ ? impl_->Handle(h, {Op::PRead, h.inode, "", offset, "", length}, &out) : Error(KYTESTORE_CLOSED);
 }
+uint64_t InodeClient::ReadFence(Inode inode) const {
+  uint64_t fence = 0;
+  return impl_ && impl_->routes.Epoch(static_cast<uint16_t>(inode), fence).ok() ? fence : 0;
+}
 Status InodeClient::ReadStream(OpenToken h, uint64_t start, size_t length, std::string& out, uint32_t limit) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
-  return internal::ReadStream(
-      h, start, length, out, limit, impl_->RpcItems(Op::ReadRanges),
-      [&](uint64_t offset, uint32_t n, std::string& part) { return PRead(h, offset, n, part); },
-      [&](const Request& request, size_t bytes, Reply& reply) -> std::optional<Status> {
-        auto ticket = impl_->admission.Try(Impl::kCallBytes + bytes + 1024 * request.batch.size());
-        if (!ticket) return std::nullopt;
-        return impl_->Call(static_cast<uint16_t>(h.inode), request, reply);
-      });
+  auto read = [&](std::string& data) {
+    return internal::ReadStream(
+        h, start, length, data, limit, impl_->RpcItems(Op::ReadRanges),
+        [&](uint64_t offset, uint32_t n, std::string& part) { return PRead(h, offset, n, part); },
+        [&](const Request& request, size_t bytes, Reply& reply) -> std::optional<Status> {
+          auto ticket = impl_->admission.Try(Impl::kCallBytes + bytes + 1024 * request.batch.size());
+          if (!ticket) return std::nullopt;
+          return impl_->Call(static_cast<uint16_t>(h.inode), request, reply);
+        });
+  };
+  if (!limit || length <= std::min(limit, kMaxRangeBytes)) return read(out);
+  std::string result;
+  auto s = ReadUnderGrant([&] { return ReadFence(h.inode); }, [&] { return read(result); });
+  if (s.ok()) out.swap(result);
+  return s;
 }
 Status InodeClient::PWrite(OpenToken h, uint64_t offset, std::string_view bytes, bool more) const {
   if (bytes.size() > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
@@ -1281,9 +1285,12 @@ Status InodeClient::ReadRanges(OpenToken handle, std::span<const ReadRange> rang
     }
     return {};
   };
-  s = impl_->batches.Read(
-      groups, build, [&](uint16_t owner, const Request& req, Reply& reply) { return impl_->Call(owner, req, reply); },
-      apply);
+  auto read = [&] {
+    return impl_->batches.Read(
+        groups, build, [&](uint16_t owner, const Request& req, Reply& reply) { return impl_->Call(owner, req, reply); },
+        apply);
+  };
+  s = groups.size() < 2 ? read() : ReadUnderGrant([&] { return ReadFence(handle.inode); }, read);
   if (!s.ok()) return s;
   out.swap(result);
   return {};
