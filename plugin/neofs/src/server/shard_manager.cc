@@ -83,20 +83,23 @@ Status ShardManager::HandlePeer(uint64_t sender, std::string_view frame, std::st
 Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::string& response) {
   if (frame.starts_with(space::kQuery) || frame.starts_with(space::kReport))
     return ReceiveSpace(sender, frame, response);
-  return ReceiveShard(
+  // Time the entire admission path, including unavailable and malformed
+  // requests. Bypass timing completely when neither exporter nor tracing runs.
+  const bool observe = node_.metrics_port || node_.trace_every;
+  const auto start = observe ? Clock::now() : Clock::time_point{};
+  auto result = ReceiveShard(
       sender, frame, shards_.size(), telemetry_, [this](uint16_t id) { return Lookup(id); },
       [this](uint64_t peer) {
         uint64_t coordinator = 0;
         return routes_.Owner(0, coordinator).ok() && peer == coordinator;
       },
-      [&](uint16_t id, Service& service, bool trusted) {
-        if (!node_.metrics_port && !node_.trace_every) return service.Handle(frame, response, trusted, sender);
-        const auto start = Clock::now();
-        auto s = service.Handle(frame, response, trusted, sender);
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
-        telemetry_.Observe(id, sender, frame, response, s, us, node_.trace_every);
-        return s;
-      });
+      [&](uint16_t, Service& service, bool trusted) { return service.Handle(frame, response, trusted, sender); });
+  if (observe) {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+    telemetry_.Observe(config_.options.namespace_id, info_.sdk_id, sender, frame, response, result, us,
+                       node_.trace_every);
+  }
+  return result;
 }
 Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply) {
   uint64_t owner = 0;
@@ -164,10 +167,22 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
 Status ShardManager::Reconcile() {
   ShardMap next;
   auto s = next.Load(peer_, config_.options.shard_count);
-  if (s.code == KYTESTORE_UNAVAILABLE) return {};  // An expired snapshot cannot authorize a takeover.
+  if (s.code == KYTESTORE_UNAVAILABLE) {
+    // An expired snapshot cannot authorize a takeover. An old live lease
+    // still protects the shard, but operators must see the stale placement.
+    if (telemetry_.topology_ms.exchange(-1) != -1) {
+      ++telemetry_.topology_losses;
+      std::fprintf(stderr, "NeoFS nm_topology namespace=%u nm=%lu current=0 status=%d cause=%d\n",
+                   config_.options.namespace_id, info_.sdk_id, s.code, s.cause_code);
+    }
+    return {};
+  }
   if (!s.ok()) return s;
   for (auto id : node_.preferred)
     if (!next.Preferred(id) || next.Owner(id).sdk_id != info_.sdk_id) return Error(KYTESTORE_CLOSED);
+  if (telemetry_.topology_ms.exchange(ShardLeases::Now()) == -1)
+    std::fprintf(stderr, "NeoFS nm_topology namespace=%u nm=%lu current=1 status=0\n", config_.options.namespace_id,
+                 info_.sdk_id);
   // Withdraw before trying new assignments. This also permits two live
   // temporary owners to exchange shards without waiting on each other.
   for (size_t i = 0; i < shards_.size(); ++i) {
@@ -208,6 +223,7 @@ void ShardManager::Maintain(uint16_t id, Shard& shard) {
   auto s = shard.service.Maintain(&more, &contended);
   if (runtime_.CurrentWorker() != kytestore::BlobSdkRuntime::kAnyWorker)
     telemetry_.maintenance.fetch_add(1, std::memory_order_relaxed);
+  if (!s.ok()) ++telemetry_.maintenance_failures;
   if (!s.ok() && now >= shard.error_log) {
     std::fprintf(stderr, "NeoFS maintenance namespace=%u shard=%u status=%d cause=%d\n", config_.options.namespace_id,
                  id, s.code, s.cause_code);

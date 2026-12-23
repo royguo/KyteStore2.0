@@ -1,5 +1,6 @@
 """Check stale NM eviction, colocated transactions, failback and a second loss."""
 from pathlib import Path
+import json
 import os
 import signal
 import subprocess
@@ -103,6 +104,17 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
 
     until("pause")
     sample(2)
+
+    def diagnose():
+        tool = Path(__file__).resolve().parents[2] / "tools/neofs_doctor.py"
+        result = subprocess.run([tool, "--json", f"127.0.0.1:{metrics_port}"], capture_output=True,
+                                text=True, timeout=6, env=env)
+        assert result.returncode in (0, 1), (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    # A single scrape covers only two of six shards before takeover.
+    partial = diagnose()
+    assert partial["status"] == "degraded" and len(partial["missing"]) == 4
     primary.send_signal(signal.SIGSTOP)
     start_time = time.monotonic()
 
@@ -134,5 +146,15 @@ def exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port
     resume("kill")
     until("alone")
     sample(6)
+    # After the same NM acquires every lease, its shard-zero report must
+    # converge without restarting the monitoring endpoint.
+    # This fixture deliberately writes much more than its 4 KiB soft target.
+    # It must report the overage independently of a successful handoff.
+    wait(lambda: "space" in diagnose(), "complete diagnostics after takeover", 12)
+    full = diagnose()
+    assert full["issues"] == ["above soft capacity"], full
+    assert full["space"]["user_bytes"] > full["space"]["capacity_bytes"] == 4096
+    assert full["space"]["space_reported_shards"] == 6 and not full["failures"]
+    print("Full diagnostics after takeover with only the expected capacity warning", flush=True)
     resume("alone")
     assert client.wait(timeout=65) == 0

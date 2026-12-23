@@ -1,6 +1,6 @@
 import { by, clock, link, make, number, ratio, shell, showSummary, size, table } from "./shell.mjs";
 import { metricsLink } from "./grafana.mjs";
-import { parseSpace, spaceView } from "./neofs_metrics.mjs";
+import { freshSample, parseSpace, spaceView } from "./neofs_metrics.mjs";
 
 shell("plugins");
 const selector = by("filesystem");
@@ -19,8 +19,9 @@ function processRow(p) {
   const shards = make("details");
   shards.append(make("summary", number(v.assigned_shards) + " shards"), make("span", ids, "shard-list"));
   const metrics = metricsLink("neofs", { ...p.scope, fs_host: p.host, nm: p.id });
-  const stale = v.sampled_shards !== v.assigned_shards || v.local_sample_age_ms >= 3 * v.report_interval_ms;
+  const stale = !freshSample(v);
   return [link(p.host, metrics), p.id, ids.length > 22 ? shards : ids || "—", number(v.takeover_shards),
+    v.nm_topology_current === 1 ? "Current" : make("span", "Unavailable", "warn"), number(v.nm_wal_queue_waiters),
     make("span", stale ? "Incomplete" : age(v.local_sample_age_ms), stale ? "warn" : ""),
     size(v.local_user_bytes), number(v.local_files), number(v.local_writing_blobs), number(v.local_pending_unlinks),
     size(v.local_gc_pending_bytes), number(v.local_gc_errors), number(v.report_failures_total + v.snapshot_errors_total)];
@@ -28,7 +29,7 @@ function processRow(p) {
 
 function render() {
   const rows = parsed.groups.get(selector.value) ?? [];
-  const { owner, u, state, ready, visible } = spaceView(rows, by("shard-id").value.trim());
+  const { owner, u, state, ready, visible, observed } = spaceView(rows, by("shard-id").value.trim());
   by("history").href = metricsLink("neofs", rows[0]?.scope);
   const missing = [...parsed.endpoints].filter(([, up]) => !up).map(([host]) => host);
   by("down").hidden = !missing.length;
@@ -37,6 +38,10 @@ function render() {
   by("space-state").replaceChildren(make("strong", state, state === "Current" ? "ok" : "warn"),
     make("small", owner ? "Shard 0 · NM " + owner.id + " · " + owner.host + " · oldest report " + age(u.space_oldest_report_ms)
       : "Global totals are unavailable until a single owner reports."));
+  if (observed.valid) {
+    by("space-state").append(make("small", "Observed assignments · " + (observed.total - observed.missing) + "/" +
+      observed.total + " shards · " + observed.missing + " missing · " + observed.overlap + " overlapping"));
+  }
   const limit = u.capacity_bytes === 0 ? "Unlimited" : size(u.capacity_bytes);
   const note = !ready ? "Waiting for fresh reports" : !u.capacity_bytes ? "No configured limit"
     : ratio(u.user_bytes, u.capacity_bytes) + " used · " + size(Math.max(0, u.capacity_bytes - u.user_bytes)) + " remaining";
@@ -54,7 +59,7 @@ function render() {
   by("prev").disabled = page === 0;
   by("next").disabled = page + 1 >= pages;
   by("page").textContent = pages ? (page + 1) + " / " + pages : "—";
-  by("rows").replaceChildren(visible.length ? table(["Endpoint", "NM ID", "Shard IDs", "Taken over", "Sample age",
+  by("rows").replaceChildren(visible.length ? table(["Endpoint", "NM ID", "Shard IDs", "Taken over", "Topology", "WAL waiters", "Sample age",
     "User bytes", "Files", "Writing blobs", "Unlinks", "Pending GC", "GC errors", "Report errors"],
     visible.slice(page * pageSize, (page + 1) * pageSize).map(processRow)) :
     make("p", rows.length ? "No server reports this shard." : "No current samples for this filesystem.", "muted"));

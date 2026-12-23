@@ -166,14 +166,23 @@ Open **Plugins → NeoFS** at `/plugins/neofs`. The live page reads local Promet
 | Physical usage stays high after deletion | Check obsolete bytes, pending GC, writing Blobs and open handles. Compare with an explicit `StatFS` audit if the difference persists. |
 | Low NM throughput while a job is busy | Check the SDK graphs. Cached extent reads and direct writes reach CS without carrying the data through NM. |
 
-Use the four **Metrics → NeoFS** panels below with a single NM selected. The rates describe work completed over the graph window. Gauges show the scrape instant and can miss a short burst.
+**Plugins → NeoFS** compares the reported shard ranges from live NM targets with the configured shard count before showing **Current**. Missing and overlapping ranges can occur in the same scrape. The display also checks local sample freshness and the latest Coordinator view. A previously complete shard-zero report alone cannot establish coverage. Use [neofs_doctor](plugin-neofs.md#check-nm-ownership-and-reporting) to list individual IDs.
+
+Use the **Metrics → NeoFS** panels below with a single NM selected. The rates describe work completed over the graph window. Gauges show the scrape instant and can miss a short burst.
 
 | Panel | Interpretation |
 | --- | --- |
+| NM handler P99 | The histogram includes admission and handler time. It excludes client networking and direct CS transfers. The highest finite bucket is 5 seconds. Check slow RPC logs for longer requests. |
+| NM service faults | Compare `kytestore_neofs_rpc_faults_total` with `kytestore_neofs_rpc_errors_total`. The latter includes expected top-level misses and conflicts. Inspect per-item errors in batched replies separately. |
+| NM topology status | Zero means the NM has no recent usable Coordinator view. Check reachability and the `nm_topology` transition logs. A failed scrape is a separate condition. |
+| NM WAL admission and NM WAL admission delay | Compare live waiters with mean delay for completed waits. The delay series can be empty while reservations remain blocked. Check used bytes against the NM WAL budget. |
+| NM admission and maintenance failures | Separate requests too large for the WAL budget, invalid shard envelopes and scheduled maintenance failures. Check configuration, client versions and storage errors respectively. |
 | NM Peer concurrency | Compare active exchanges with the handler limit and inbound connections. Idle sockets use no handler slots. A suspended handler still holds its slot. A rise in `kytestore_neofs_nm_peer_throttle_total` records saturation. Check rejections separately. |
 | NM Blob RPC pressure | Compare live and peak physical CS requests with the shared RPC limit. Use `kytestore_neofs_nm_blob_memory_reserved_bytes` and `kytestore_neofs_nm_blob_memory_limit_bytes` to check the managed memory budget. The process also uses memory outside that budget. |
 | NM FIFO grouping | Compare requests per group for all queued operations and for deferred publications. Near one is expected with a single eligible stream. Only ready neighbors can merge. |
 | NM queue and publication latency | Queue time is per request. Metadata application and commit times are per publication group. Compare them with SDK sync time and final `FSync` before changing the RPC limit. |
+
+With metrics or tracing enabled, the NM logs RPCs taking at least 100 ms and top-level service faults under `nm_rpc stage=handle`. Each operation has separate ten-second log limits for slow successes and service faults. Explicit trace samples bypass these limits. Match namespace, NM, shard, peer and operation with the status and elapsed microseconds. These records contain byte counts and omit paths and payloads.
 
 For a short diagnostic run, set NM `--trace-every` to a positive sampling interval. Search for `NeoFS nm_write stage=group` and compare the shard, request count, summed queue time, apply time, commit time and status. Use zero to disable sampling. Check `kytestore_neofs_nm_publish_failures_total` and lease logs before attributing a slow publication to storage.
 

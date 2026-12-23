@@ -10,11 +10,17 @@ tests:
     values: '222 stale _'
   - series: 'kytestore_neofs_user_bytes{instance="nm",job="kytestore-plugin",kyte_plugin="kitecache"}'
     values: '111 111 111'
+  - series: 'kytestore_neofs_nm_topology_current{instance="nm",job="kytestore-neofs",kyte_plugin="neofs",namespace_id="7",nm_id="1"}'
+    values: '1 stale _'
+  - series: 'kytestore_neofs_nm_wal_queue_waiters{instance="nm",job="kytestore-neofs",kyte_plugin="neofs",namespace_id="7",nm_id="1"}'
+    values: '4 stale _'
+  - series: 'kytestore_neofs_rpc_latency_seconds_bucket{instance="nm",job="kytestore-neofs",kyte_plugin="neofs",op="read",le="1.0"}'
+    values: '100 200 300'
   promql_expr_test:
   - expr: 'count(@QUERY@)'
     eval_time: 0s
     exp_samples:
-    - {labels: '{}', value: 3}
+    - {labels: '{}', value: 5}
   - expr: '@QUERY@'
     eval_time: 30s
     exp_samples:

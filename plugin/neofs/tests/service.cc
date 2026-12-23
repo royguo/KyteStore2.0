@@ -108,6 +108,7 @@ static void WalAdmission() {
     {
       WalBudget::Reservation other;
       CHECK(!other.Acquire(budget, 2));
+      CHECK(budget.Stats().rejected == 1 && !budget.Stats().waiting);
       CHECK(other.Acquire(budget, 1));
       CHECK(!other.Acquire(budget, 1));
       OK(runtime.Post([&](auto code) noexcept {
@@ -120,6 +121,7 @@ static void WalAdmission() {
       const auto until = std::chrono::steady_clock::now() + 5s;
       while (!budget.Stats().waits && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
       CHECK(budget.Stats().waits == 1 && budget.Stats().used == budget.Bytes());
+      CHECK(budget.Stats().waiting == 1 && !budget.Stats().wait_us);
       kytestore::BlobSdkEvent read;
       OK(runtime.Post([&](auto code) noexcept {
         CHECK(!code && Call(service, {Op::Read, kRoot, "0"}).data.empty());
@@ -130,6 +132,7 @@ static void WalAdmission() {
     }
     OK(done.WaitFor(5s));
     CHECK(!budget.Stats().used && budget.Stats().peak == budget.Bytes());
+    CHECK(!budget.Stats().waiting && budget.Stats().wait_us > 0 && budget.Stats().rejected == 1);
     if (!stop) CHECK(Call(service, {Op::Read, kRoot, "0"}).data == std::string(kMaxFileBytes, 'a'));
   }
 }

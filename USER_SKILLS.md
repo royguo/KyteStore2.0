@@ -94,6 +94,8 @@ Use [AdminServer](docs/guides/cluster-admin.md) for cluster inventory, shard cov
 
 The process `/metrics` endpoint exposes OpenMetrics. Check `kytestore_coordinator_ready` for a value of 1 and compare RPC error counts with the request rate over the incident window. In AdminServer, open **Metrics**, select the affected service and filter by node, disk or SDK. When Grafana is unavailable, collect the process metrics directly.
 
+For [NeoFS diagnostics](docs/guides/plugin-neofs.md#check-nm-ownership-and-reporting), run `output/neofs/bin/neofs_doctor --json` with every private NM metrics address for one filesystem. Report missing or overlapping IDs, stale reports, and soft capacity warnings separately. Check the supplied endpoint list before treating incomplete coverage as an outage. Never initiate lease recovery from a scrape failure alone.
+
 An agent that produces structured requests can use the installed AIOps helper. List the supported actions first. A health query uses the configured Coordinator seeds.
 
 ```sh

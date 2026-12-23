@@ -319,12 +319,36 @@ Native writers default to shared access. Request `WriterMode::kExclusive` for a 
 
 See [HDFS writer recovery](../../plugin/neofs/README.md#recovering-an-abandoned-writer) for stream-specific results.
 
+## Check NM ownership and reporting
+
+Enable a private metrics listener on each NM with `--metrics-ip` and `--metrics-port`. For example, set `--metrics-ip=10.0.0.8 --metrics-port=9109` on the first NM. From a management host with Python 3.9 or later, supply the addresses of all NMs serving **one** filesystem. The command needs no Coordinator or Blob credentials.
+
+```sh
+output/neofs/bin/neofs_doctor 10.0.0.8:9109 10.0.0.9:9109
+```
+
+Add `--json` for the complete missing and overlapping shard ID lists. If the [AdminServer target file](cluster-admin.md#monitor-neofs) contains only those NMs, reuse it directly. With a mixed list of SDK endpoints and NMs, pass the NM addresses explicitly.
+
+```sh
+output/neofs/bin/neofs_doctor --json --targets-file admin-data/plugin-targets/neofs.json
+```
+
+| Exit | Meaning | Action |
+| --- | --- | --- |
+| 0 | All supplied NMs report one filesystem, complete assignments and fresh local and global samples within the soft limit. | Compare observed takeovers and WAL waiters with recent trends. |
+| 1 | Coverage is incomplete or overlaps, the topology or samples are stale, or the soft limit is exceeded. | Recheck after a report interval. A capacity warning alone allows writes. Inspect the reported IDs and owner logs before intervening. |
+| 2 | Invalid arguments, an unreachable endpoint, inconsistent identities or a malformed response prevent a complete check. | Check endpoint addresses, `GET /metrics`, the management network and deployed plugin versions. |
+
+The tool only reads monitoring data. Scrapes can straddle an ownership change. A gap can also mean a missing monitoring target. This check cannot prove that every CS can serve reads or that a writer has lost its lease. During a shard-zero outage, other NMs continue sampling their local shards. Global space is available again once one owner receives all current reports.
+
 ## Diagnose throughput and recovery
 
 Compare counter deltas over the same workload interval. Use `GetClientStats()` in the SDK and `GetStats` for owner statistics.
 
 | Observation | Check |
 | --- | --- |
+| High NM RPC P99 | Compare the per-operation histogram with FIFO delay, WAL admission and commit time in [Metrics → NeoFS](cluster-admin.md#monitor-neofs). Check the NM log for `nm_rpc stage=handle`. |
+| NM ownership stops changing during an outage | Check `nm_topology` transitions and the ages of local reports. Confirm the Coordinator is reachable before taking recovery action. |
 | Many `extent_cache_hits` and slow reads | Compare `data_blob_reads` and `data_blob_bytes` with client CPU, CS disk latency and network utilization. |
 | Rapid `extent_invalidations` | Check `token_failures`, ownership changes, concurrent writes and long pauses. Check `extent_cache_bytes` against the effective budget before increasing it. |
 | Rising `data_blob_retries` | Correlate obsolete mappings with NM GC logs. Check the final read status and CS health if replay also fails. |

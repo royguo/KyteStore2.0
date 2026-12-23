@@ -105,8 +105,12 @@ def exercise(core, build, work, shards, installed, limited=False):
                 assert response.status == 200
                 body = response.read().decode()
                 assert body.endswith("# EOF\n")
+                assert "# TYPE kytestore_neofs_rpc_latency_seconds histogram" in body
+                assert 'le="+Inf"' in body
+                # Keep integer precision for IDs and counters. Operation histograms
+                # have fractional second sums and multiple samples per metric name.
                 return {line.split("{")[0]: int(line.rsplit(" ", 1)[1]) for line in body.splitlines()
-                        if line.startswith("kytestore_neofs_")}
+                        if line.startswith("kytestore_neofs_") and ',op="' not in line}
             finally:
                 connection.close()
 

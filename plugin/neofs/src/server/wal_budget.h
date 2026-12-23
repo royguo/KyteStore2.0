@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 
@@ -13,9 +14,12 @@ namespace neofs {
 class WalBudget {
  public:
   struct Sample {
-    uint64_t used = 0;   // Charges held until the group replies or is discarded.
-    uint64_t peak = 0;   // High water mark across all mounted shards.
-    uint64_t waits = 0;  // Number of requests parked before entering any shard.
+    uint64_t used = 0;      // Charges held until the group replies or is discarded.
+    uint64_t peak = 0;      // High water mark across all mounted shards.
+    uint64_t waiting = 0;   // Live reservations stalled before entering a shard.
+    uint64_t wait_us = 0;   // Total admission delay of previously stalled reservations.
+    uint64_t rejected = 0;  // Requests that could never fit, even on an idle NM.
+    uint64_t waits = 0;     // Number of requests parked before entering any shard.
   };
   static constexpr uint64_t Limit(uint64_t memory) { return memory / 64; }
   static constexpr uint32_t GroupItems(uint64_t limit) { return std::clamp<uint64_t>(limit / (32u << 10), 256, 4096); }
@@ -57,13 +61,22 @@ class WalBudget {
 
  private:
   bool Take(uint64_t bytes) {
-    if (bytes > limit_) return false;
     std::unique_lock lock(mutex_);
+    if (bytes > limit_) {
+      ++sample_.rejected;
+      return false;
+    }
     const auto turn = next_++;
     auto fits = [&] { return turn == serving_ && bytes <= limit_ - sample_.used; };
     if (!fits()) {
+      // Avoid a clock read on the uncontended path.
+      const auto start = std::chrono::steady_clock::now();
       ++sample_.waits;
+      ++sample_.waiting;
       changed_.wait(lock, fits);
+      --sample_.waiting;
+      sample_.wait_us +=
+          std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
     }
     sample_.used += bytes;
     sample_.peak = std::max(sample_.peak, sample_.used);
