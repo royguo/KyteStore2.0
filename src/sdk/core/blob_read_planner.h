@@ -52,7 +52,7 @@ class BlobReadPlanner {
   // A single warm connection otherwise wins every large read in a
   // replicated scan. Vary its first choice by immutable physical range,
   // with no cursor shared by the workers. Small IO retains disk affinity.
-  static constexpr size_t kBulkReadBytes = 256u << 10;
+  static constexpr bool SpreadReplica(size_t groups, size_t bytes) { return groups > 1 || bytes >= (64u << 10); }
   static constexpr unsigned BulkReplica(uint64_t eligible, uint64_t affinity, uint64_t group, uint64_t offset) {
     return kyte::protocol::ReadSources::Select(eligible, SplitMix64::Mix(affinity ^ group ^ offset));
   }

@@ -66,12 +66,16 @@ class OutputRanges {
       return;
     }
     ranges_[count_++] = {begin, begin + size};
+    high_ = std::max(high_, begin + size);
   }
   void Sort() {
     std::sort(ranges_.begin(), ranges_.begin() + count_, [](Range a, Range b) { return a.begin < b.begin; });
   }
   bool Conflicts(const OutputRanges& other) const {
     if (exclusive_ || other.exclusive_) return true;
+    // Separate buffer pools often have disjoint bounds. The last sorted
+    // range need not have the largest end when descriptors overlap.
+    if (!count_ || !other.count_ || high_ <= other.ranges_[0].begin || other.high_ <= ranges_[0].begin) return false;
     size_t i = 0, j = 0;
     while (i < count_ && j < other.count_) {
       auto a = ranges_[i], b = other.ranges_[j];
@@ -91,6 +95,7 @@ class OutputRanges {
     uintptr_t end;    // Exclusive end of this output.
   };
   std::array<Range, Capacity> ranges_;  // Initialized prefix contains the destination intervals.
+  uintptr_t high_ = 0;                  // Largest exclusive end across populated ranges.
   size_t count_ = 0;                    // Number of intervals in the initialized prefix.
   bool exclusive_ = false;              // A control operation or an unrepresentable output occupies the whole window.
 };

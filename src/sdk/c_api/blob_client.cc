@@ -266,10 +266,12 @@ kytestore_blob_status_t kytestore::blob::StartClient(kytestore_blob_sdk_options_
         .Default("auto")
         .DependsOn({"max-memory-bytes"});
     const auto batches = runtime->disks.ReadBatchLimit();
-    registered.Observe("read-batch-limit", batches, batches, "runtime", "Maximum simultaneous sparse read batches.")
+    registered
+        .Observe("read-batch-limit", batches, batches, "runtime",
+                 "Maximum concurrent read batches per read-only handle.")
         .Source("derived")
         .Default("auto")
-        .DependsOn({"io-threads", "connections-per-disk", "max-inflight-rpcs"});
+        .DependsOn({"io-threads", "connections-per-disk", "max-inflight-rpcs", "max-memory-bytes"});
     *client = new kytestore_blob_client{config::Json(registered.Rows()), std::move(runtime)};
     return BlobClient::Ok;
   } catch (const std::length_error&) {

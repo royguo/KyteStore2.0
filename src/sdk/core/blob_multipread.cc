@@ -489,22 +489,28 @@ class BlobIo::MultiReadPass {
     }
   }
 
-  // One hot Blob can span many groups on the same replica set. Balance small
-  // scatter reads across eligible copies, keeping each group's fragments on
-  // one source for MultiReadChunk. Affinity still wins for scans, cached data
-  // and degraded disks. The normal range and disk checks run before dispatch.
+  // Keep one source per group so that sparse ranges can share one frame.
+  // Choosing a healthy replica is independent of widening the RPC fan-out.
+  // Large ranges still obey the byte budget even when all replicas are hot.
   void RouteReplicas(std::span<Fragment> parts, BlobReadPlanner::Policy& policy) {
-    const bool spread = !io_.writer_ && group_count_ > 1 && parts.size() > BlobExecutor::kGroupsPerRead &&
-                        io_.disks_.CanMultiReadChunk() && !io_.disks_.HasCoolingDisks() &&
-                        std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
-                          return part.length <= policy_.parallel_bytes / BlobExecutor::kMaxParallelUnits;
-                        });
-    if (spread) policy.parallelism = std::min(BlobExecutor::kMaxParallelUnits, io_.disks_.RpcLimit());
+    const bool healthy = !io_.writer_ && io_.disks_.CanMultiReadChunk() && !io_.disks_.HasCoolingDisks();
+    const bool small = healthy && group_count_ > 1 && parts.size() > BlobExecutor::kGroupsPerRead &&
+                       std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
+                         return part.length <= policy_.parallel_bytes / BlobExecutor::kMaxParallelUnits;
+                       });
+    if (small) policy.parallelism = std::min(BlobExecutor::kMaxParallelUnits, io_.disks_.RpcLimit());
     for (size_t i = 0; i < group_count_; ++i) {
       auto& g = groups_[i];
       const auto eligible = g.slice.eligible_slots & ReadSources::Mask(g.slots);
-      g.preferred = 0;
-      if (eligible) g.preferred = spread ? ReadSources::Select(eligible, i) : io_.disks_.Prefer(g.slice, eligible);
+      if (!eligible)
+        g.preferred = 0;
+      else if (small)
+        g.preferred = ReadSources::Select(eligible, i);
+      else if (healthy && BlobReadPlanner::SpreadReplica(group_count_, g.slice.length))
+        g.preferred =
+            BlobReadPlanner::BulkReplica(eligible, io_.disks_.ReadAffinity(), g.slice.group_id, g.slice.offset);
+      else
+        g.preferred = io_.disks_.Prefer(g.slice, eligible);
     }
     for (auto& part : parts) part.slot = groups_[part.group].preferred;
   }
