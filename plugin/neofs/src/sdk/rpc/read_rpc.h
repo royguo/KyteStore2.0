@@ -17,6 +17,7 @@ using Plan = components::BatchPlan<uint16_t>;
 struct ReadRpc final : kytestore::PeerCompletion {
   std::optional<components::Admission::Ticket> charge;  // Deferred point groups keep their own reservation.
   Request request{};                 // Owned name or inode slice, retained for validation and scattering.
+  uint64_t epoch = 0;                // Exact MS grant used by this lookup, including extent cache hits.
   uint16_t shard = 0;                // Owner of this slice in the formatted filesystem.
   std::string wire;                  // Loan to Peer until Done.
   bool vacant = false;               // A cached vacancy has no owner to retry.

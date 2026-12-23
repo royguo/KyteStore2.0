@@ -52,7 +52,7 @@ class InodeClient::Impl : public ReadTransport {
       space_incomplete{0};                          // Diagnostic counters.
   components::RuntimeMutex space_mutex;             // Collapse simultaneous refreshes without locking file operations.
   SpaceUsage cached_space;                          // Only complete reports are eligible for reuse.
-  uint64_t space_owner = 0;                         // Invalidate immediately when the local CO snapshot changes.
+  uint64_t space_epoch = 0;                         // Invalidate immediately when the local CO snapshot changes.
   std::chrono::steady_clock::time_point sampled{};  // Local monotonic receipt time.
   FilesystemInfo filesystem;                        // Verified before opening the peer transport.
   std::unique_ptr<kytestore::Sdk> blob;             // Outlives the peer transport.
@@ -291,13 +291,13 @@ class InodeClient::Impl : public ReadTransport {
       return EncodeForShard(shard, req, locate, reusable, changes ? ticket.base : 0);
     }
   };
-  Status Owner(uint16_t shard, uint64_t& owner, const Request& req, bool& locate, Mapping& mapping,
+  Status Owner(uint16_t shard, uint64_t& owner, uint64_t& epoch, const Request& req, bool& locate, Mapping& mapping,
                ReadRpc* read) const {
     mapping = {};
     locate = false;
-    if (!CanLocate(req.op)) return routes.Owner(shard, owner);
+    if (!CanLocate(req.op)) return routes.Owner(shard, owner, &epoch);
     kytestore::TopologyMember member{};
-    auto s = routes.Member(shard, member);
+    auto s = routes.Member(shard, member, &epoch);
     if (!s.ok()) return s;
     if (!member.sdk_id) return Error(KYTESTORE_NOT_FOUND);
     locate = member.capabilities & kReadExtentsV1;
@@ -346,20 +346,21 @@ class InodeClient::Impl : public ReadTransport {
     if (auto s = Validate(req, rpc.shard, options.shard_count); !s.ok()) return s;
     Mapping mapping;
     rpc.ticket = {};
-    auto s = Owner(rpc.shard, owner, req, rpc.locate, mapping, &rpc);
+    auto s = Owner(rpc.shard, owner, rpc.epoch, req, rpc.locate, mapping, &rpc);
     rpc.vacant = s.code == KYTESTORE_NOT_FOUND;
     if (!s.ok()) {
       tokens->Forget(rpc.shard);
       return s;
     }
     if (mapping.reusable) {
-      rpc.ticket = tokens->Probe(rpc.shard, owner, req, rpc.mapped, &rpc.missing);
+      rpc.ticket = tokens->Probe(rpc.shard, rpc.epoch, req, rpc.mapped, &rpc.missing);
       if (rpc.ticket.hit) return {};
     }
     if (!rpc.missing.rows.empty())
       rpc.wire = mapping.Encode(rpc.shard, rpc.missing.Select(req), rpc.locate, rpc.ticket);
     else
       rpc.wire = mapping.Encode(rpc.shard, req, rpc.locate, rpc.ticket);
+    BindGrant(rpc.wire, rpc.epoch);
     return {};
   }
   Status Issue(ReadRpc& rpc, uint64_t owner) const {
@@ -380,6 +381,11 @@ class InodeClient::Impl : public ReadTransport {
     const auto& req = rpc.request;
     auto s = std::move(rpc.status);
     if (rpc.vacant) return Error(KYTESTORE_UNAVAILABLE);
+    if (s.ok() && !routes.Matches(rpc.shard, rpc.epoch)) {
+      rpc.response = {};
+      tokens->Forget(rpc.shard);
+      s = Error(KYTESTORE_UNAVAILABLE);
+    }
     if (s.code == KYTESTORE_UNAVAILABLE)
       s = Send(rpc.shard, req.op, !req.batch.empty(), {}, result, &req, &rpc);
     else if (s.ok()) {
@@ -399,31 +405,44 @@ class InodeClient::Impl : public ReadTransport {
         }
       }
       if (s.ok()) s = ReadData(rpc.shard, req, result, rpc.ticket, false, rpc.missing.rows);
+      if (s.ok() && !routes.Matches(rpc.shard, rpc.epoch)) {
+        tokens->Forget(rpc.shard);
+        return Error(KYTESTORE_UNAVAILABLE);
+      }
     }
     return s.ok() && !req.direct ? Resolve(rpc.shard, req, result) : s;
   }
-  Status Send(uint16_t shard, Op op, bool batch, const std::string& wire, Reply& result, const Request* read = nullptr,
-              ReadRpc* retry = nullptr, ClientTokens::Edit edit = {}, bool refresh = false) const {
+  Status Send(uint16_t shard, Op op, bool batch, std::string&& wire, Reply& result, const Request* read = nullptr,
+              ReadRpc* retry = nullptr, ClientTokens::Edit edit = {}, bool refresh = false,
+              uint64_t required = 0) const {
+    uint64_t epoch = 0;
     kytestore::PeerResponse response;
     bool locate = false;
     Mapping mapping;
     ExtentTicket ticket;
     auto s = internal::Dispatch(
         [&](uint64_t& owner) {
-          if (read) return Owner(shard, owner, *read, locate, mapping, retry);
-          if (op != Op::Ingest || wire.size() <= kLegacyUploadBytes) return routes.Owner(shard, owner);
+          if (read) return Owner(shard, owner, epoch, *read, locate, mapping, retry);
+          if (op != Op::Ingest || wire.size() <= kLegacyUploadBytes) return routes.Owner(shard, owner, &epoch);
           kytestore::TopologyMember member{};
-          auto status = routes.Member(shard, member);
+          auto status = routes.Member(shard, member, &epoch);
           return status.ok() ? UploadOwner(member, wire, owner) : status;
         },
         [&](uint64_t owner) {
+          // Never redirect a delayed publication or a prefetched stream into
+          // the next owner's session. Recovery owns the old data tail.
+          if (required && epoch != required) return Error(KYTESTORE_OUTCOME_UNKNOWN);
           if (read) {
-            ticket = mapping.reusable && !refresh ? tokens->Probe(shard, owner, *read, result) : ExtentTicket{};
+            ticket = mapping.reusable && !refresh ? tokens->Probe(shard, epoch, *read, result) : ExtentTicket{};
             if (ticket.hit) return Status{};
           }
           Count(op, batch);
-          if (read) return components::PeerCall(peer, owner, mapping.Encode(shard, *read, locate, ticket), response);
-          return components::PeerCall(peer, owner, wire, response);
+          if (read) wire = mapping.Encode(shard, *read, locate, ticket);
+          const auto size = wire.size();
+          BindGrant(wire, epoch);
+          auto status = components::PeerCall(peer, owner, wire, response);
+          wire.resize(size);
+          return status;
         },
         [](auto delay) { kytestore::BlobSdkEvent{}.WaitFor(delay); }, retry != nullptr);
     if (!s.ok()) {
@@ -433,6 +452,11 @@ class InodeClient::Impl : public ReadTransport {
         tokens->Edited(shard, op, edit, false);
       return s;
     }
+    if (!routes.Matches(shard, epoch)) {
+      if (!read) tokens->Edited(shard, op, edit, false);
+      tokens->Forget(shard);
+      return Error(Mutates(op) ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_UNAVAILABLE);
+    }
     if (!ticket.hit)
       s = DecodeReply(response.View(), result,
                       op == Op::PublishData ? kCreateItems
@@ -441,7 +465,13 @@ class InodeClient::Impl : public ReadTransport {
                       op == Op::ReadRanges, locate);
     if (!read) tokens->Edited(shard, op, edit, s.ok());
     response = {};
-    if (s.ok() && read) return ReadData(shard, *read, result, ticket, refresh);
+    if (s.ok() && read) {
+      s = ReadData(shard, *read, result, ticket, refresh);
+      if (s.ok() && !routes.Matches(shard, epoch)) {
+        tokens->Forget(shard);
+        return Error(KYTESTORE_UNAVAILABLE);
+      }
+    }
     if (s.code == KYTESTORE_PROTOCOL_ERROR && Mutates(op)) return Error(KYTESTORE_OUTCOME_UNKNOWN);
     return s;
   }
@@ -511,7 +541,7 @@ class InodeClient::Impl : public ReadTransport {
               ++create_rpcs;
               return writer->Write(shard, request, reply);
             }
-            return Send(shard, op, op == Op::Create, wire, reply);
+            return Send(shard, op, op == Op::Create, std::move(wire), reply);
           },
           tuning, filesystem.rpc_merge_filesize_upper_limit, stride, reserve_lane,
           [&](uint16_t shard) {
@@ -701,9 +731,9 @@ Status InodeClient::Open(const Options& o) {
                                        });
     next->writer = std::make_unique<DataWriter>(
         impl->runtime, *impl->blob, impl->filesystem, impl->routes, impl->tokens->Opens(), r,
-        [impl](uint16_t shard, const Request& req, Reply& reply, std::span<const Inode> files) {
-          return impl->Send(shard, req.op, false, EncodeForShard(shard, req), reply, nullptr, nullptr,
-                            {.files = files});
+        [impl](uint16_t shard, const Request& req, Reply& reply, std::span<const Inode> files, uint64_t epoch) {
+          return impl->Send(shard, req.op, false, EncodeForShard(shard, req), reply, nullptr, nullptr, {.files = files},
+                            false, epoch);
         });
     if (o.auto_renew_files || r.client.extent_cache_capacity_bytes) s = next->tokens->Start();
   }
@@ -764,9 +794,9 @@ Status InodeClient::GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   using namespace std::chrono;
   std::lock_guard lock(impl_->space_mutex);
-  kytestore::TopologyMember member{};
+  uint64_t epoch = 0;
   const auto start = steady_clock::now();
-  if (max_age_ms && impl_->space_owner && impl_->routes.Member(0, member).ok() && member.sdk_id == impl_->space_owner) {
+  if (max_age_ms && impl_->routes.Matches(0, impl_->space_epoch)) {
     auto elapsed = duration_cast<milliseconds>(start - impl_->sampled).count();
     auto copy = impl_->cached_space;
     copy.oldest_report_ms = space::Add(copy.oldest_report_ms, elapsed);
@@ -782,7 +812,7 @@ Status InodeClient::GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const {
   uint64_t target = 0;
   SpaceUsage value;
   auto s = QuerySpace(
-      impl_->filesystem, sequence, [&](auto& current) { return impl_->routes.Member(0, current); },
+      impl_->filesystem, sequence, [&](auto& current) { return impl_->routes.Member(0, current, &epoch); },
       [&](uint64_t owner, const auto& request, std::string& reply) {
         ++impl_->peer_rpcs;
         return components::PeerCall(impl_->peer, owner, request, reply);
@@ -799,14 +829,15 @@ Status InodeClient::GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const {
                  impl_->filesystem.namespace_id, PeerId(), target, sequence,
                  static_cast<long>(duration_cast<microseconds>(steady_clock::now() - start).count()), s.code,
                  value.reported_shards, value.total_shards, value.stale_shards, value.oldest_report_ms);
+  if (s.ok() && !impl_->routes.Matches(0, epoch)) s = Error(KYTESTORE_UNAVAILABLE);
   if (!s.ok()) {
-    impl_->space_owner = 0;
+    impl_->space_epoch = 0;
     ++impl_->space_failures;
     return s;
   }
   if (!value.Complete()) ++impl_->space_incomplete;
   impl_->cached_space = value;
-  impl_->space_owner = target;
+  impl_->space_epoch = epoch;
   impl_->sampled = start;
   out = value;
   return {};

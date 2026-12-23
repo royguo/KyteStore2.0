@@ -23,7 +23,9 @@ void EachShard(const Member& m, std::string_view mask, F emit) {
       if (static_cast<uint8_t>(mask[i]) & (1u << bit)) emit(static_cast<uint16_t>(8 * i + bit));
   }
 }
-enum class Op : uint8_t { Join, Renew, Leave, List };
+using Position = kytestore_topology_position_t;
+inline constexpr size_t kMaxPositions = 1u << 20;
+enum class Op : uint8_t { Join, Renew, Leave, List, PositionUpdate };
 struct Request {
   Result Validate() const;
   Op op{};                      // Directory operation.
@@ -35,17 +37,19 @@ struct Request {
   Member member{};              // Address and role on join, assigned ID on subsequent requests.
   uint32_t ttl_ms = 0;          // Membership lifetime on join, in milliseconds.
   std::string mask{};           // Multi-shard joins only. Bit i identifies shard i, low bit first.
-  uint64_t sequence = 0;        // Consecutive renewal number, zero for other operations.
+  uint64_t sequence = 0;        // Renewal sequence, or the external epoch for a position update.
   uint64_t known_revision = 0;  // Renew only. Zero requests membership renewal without routing data.
+  uint8_t position_state = 0;   // PositionUpdate only. Uses member.shard_id and sequence.
 };
 struct Reply {
-  Member member{};                   // Assigned member for join and renew.
-  uint32_t remaining_ms = 0;         // Time remaining at the authoritative store clock.
-  std::vector<std::string> masks;    // One optional shard bitmap for each member returned by List.
-  std::vector<Member> members;       // Ordered live membership for a single snapshot.
-  uint64_t revision = 0;             // Live topology at List or Renew. Zero means the response cannot validate routes.
-  uint64_t generation = 0;           // Store only. Changes on every member insertion and removal.
-  uint64_t observed_us = 0;          // Store only. Authoritative clock at the start of the transaction.
-  uint64_t expires_us = UINT64_MAX;  // Store only. Earliest possible expiry in a complete live snapshot.
+  Member member{};                    // Assigned member for join and renew.
+  uint32_t remaining_ms = 0;          // Time remaining at the authoritative store clock.
+  std::vector<std::string> masks;     // One optional shard bitmap for each member returned by List.
+  std::vector<Member> members;        // Ordered live membership for a single snapshot.
+  std::vector<Position> positions{};  // Ordered by member and position in the same snapshot.
+  uint64_t revision = 0;              // Live topology at List or Renew. Zero means the response cannot validate routes.
+  uint64_t generation = 0;            // Store only. Tracks membership and serving position changes.
+  uint64_t observed_us = 0;           // Store only. Authoritative clock at the start of the transaction.
+  uint64_t expires_us = UINT64_MAX;   // Store only. Earliest possible expiry in a complete live snapshot.
 };
 }  // namespace kyte::coordinator::topology

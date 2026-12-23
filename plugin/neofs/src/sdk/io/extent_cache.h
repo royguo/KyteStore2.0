@@ -28,7 +28,7 @@ class ExtentCache {
   using Time = Clock::time_point;
   static constexpr auto kLifetime = 3 * TokenRenewal::kPoll;
   explicit ExtentCache(uint64_t bytes) : files_(bytes) {}
-  // The owner ID comes from the cached CO route. Only a successful NM
+  // The grant comes from the cached CO route. Only a successful NM
   // heartbeat may extend the local deadline, measured from the send time.
   struct Poll {
     uint64_t generation = 0;  // Proof revision when this request left the SDK.
@@ -50,7 +50,7 @@ class ExtentCache {
 
  private:
   struct Grant {
-    uint64_t owner = 0;       // CO-assigned NM peer ID.
+    uint64_t owner = 0;       // MS grant for this shard, including handback to the same peer.
     uint64_t generation = 0;  // Reject heartbeats issued before an owner or proof transition.
     uint64_t handles = 0;     // Revision shared by handles across complete inode deltas.
     uint64_t edits = 0;       // Fence outstanding fills and all path keys after any local edit.

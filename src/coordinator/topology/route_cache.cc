@@ -7,6 +7,7 @@ static bool Fits(const Reply& snapshot) {
   // Count capacities, including placement masks. Larger snapshots still travel
   // to the caller, but cannot permanently occupy a slot.
   size_t bytes = snapshot.members.capacity() * sizeof(Member) + snapshot.masks.capacity() * sizeof(std::string);
+  bytes += snapshot.positions.capacity() * sizeof(Position);
   for (const auto& mask : snapshot.masks) bytes += mask.capacity();
   return bytes <= (2u << 20);
 }
@@ -37,6 +38,7 @@ void RouteCache::Attach(CoordinatorStore& store, const Request& r, Reply& renewa
       if (fresh.revision != r.known_revision) {
         renewal.members = std::move(fresh.members);
         renewal.masks = std::move(fresh.masks);
+        renewal.positions = std::move(fresh.positions);
       }
       renewal.revision = fresh.revision;
       return;
@@ -47,6 +49,7 @@ void RouteCache::Attach(CoordinatorStore& store, const Request& r, Reply& renewa
   if (cached.revision != r.known_revision) {
     renewal.members = cached.members;
     renewal.masks = cached.masks;
+    renewal.positions = cached.positions;
   }
   renewal.revision = cached.revision;
 }

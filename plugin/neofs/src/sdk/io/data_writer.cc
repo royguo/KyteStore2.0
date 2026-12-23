@@ -23,7 +23,7 @@ using WriteClock = std::chrono::steady_clock;
 struct DataWriter::Stream {
   SegmentId id;                              // NM-issued segment, bound to a peer and shard.
   bool durable = false;                      // This stream accepts only replayable full blocks.
-  uint64_t owner = 0;                        // CO identity at allocation.
+  uint64_t epoch = 0;                        // MS grant at allocation.
   uint64_t next = 0, last = 0;               // Reserved inode sequence interval.
   kytestore_status_t failed = KYTESTORE_OK;  // Publisher only. Never install a prefix after a failed predecessor.
   uint64_t end = 0;                          // Frontier published to NM.
@@ -158,13 +158,14 @@ void DataWriter::Release(uint16_t shard, Stream& stream) {
   stream.id = {};
   Reply ignored;
   // A lost release costs one idle timeout. It never changes a file result.
-  send_(shard, {Op::ReleaseData, kRoot, "", 0, std::move(e.bytes), stream.durable ? kDeferred : 0}, ignored, {});
+  send_(shard, {Op::ReleaseData, kRoot, "", 0, std::move(e.bytes), stream.durable ? kDeferred : 0}, ignored, {},
+        stream.epoch);
 }
-Status DataWriter::Start(uint16_t shard, Lane& lane, uint64_t owner, bool durable) {
+Status DataWriter::Start(uint16_t shard, Lane& lane, uint64_t epoch, bool durable) {
   // A foreground rollover must never wait for a timer blocked on this lane.
   if (lane.ready.valid() && lane.ready.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
     auto candidate = lane.ready.get();
-    if (candidate && candidate->owner == owner) {
+    if (candidate && candidate->epoch == epoch) {
       if (candidate->durable == durable && WriteClock::now() - candidate->touched < std::chrono::seconds(45)) {
         lane.stream = std::move(candidate);
         ++used_;
@@ -173,7 +174,7 @@ Status DataWriter::Start(uint16_t shard, Lane& lane, uint64_t owner, bool durabl
       Release(shard, *candidate);
     }
   }
-  return Open(shard, owner, lane.stream, durable);
+  return Open(shard, epoch, lane.stream, durable);
 }
 
 void DataWriter::Prefetch(uint16_t shard, Lane& lane) {
@@ -183,10 +184,10 @@ void DataWriter::Prefetch(uint16_t shard, Lane& lane) {
     return;
   auto promise = std::make_shared<std::promise<std::unique_ptr<Stream>>>();
   auto future = promise->get_future();
-  if (background_.Post([this, shard, owner = current.owner, durable = current.durable, promise] {
+  if (background_.Post([this, shard, epoch = current.epoch, durable = current.durable, promise] {
         std::unique_ptr<Stream> stream;
         try {
-          auto s = Open(shard, owner, stream, durable);
+          auto s = Open(shard, epoch, stream, durable);
           if (s.ok()) ++prefetched_;
         } catch (...) {
           stream.reset();
@@ -196,12 +197,12 @@ void DataWriter::Prefetch(uint16_t shard, Lane& lane) {
     lane.ready = std::move(future);
 }
 
-Status DataWriter::Open(uint16_t shard, uint64_t owner, std::unique_ptr<Stream>& out, bool durable) {
+Status DataWriter::Open(uint16_t shard, uint64_t epoch, std::unique_ptr<Stream>& out, bool durable) {
   Reply reply;
   auto stream = std::make_unique<Stream>();
   stream->touched = WriteClock::now();
   stream->durable = durable;
-  auto s = send_(shard, {Op::AllocateData, kRoot, "", 0, "", durable ? kDeferred : 0}, reply, {});
+  auto s = send_(shard, {Op::AllocateData, kRoot, "", 0, "", durable ? kDeferred : 0}, reply, {}, epoch);
   if (!s.ok()) return s;
   Decoder d(reply.data);
   if (d.U32() != direct::kVersion) return Error(KYTESTORE_PROTOCOL_ERROR);
@@ -212,7 +213,7 @@ Status DataWriter::Open(uint16_t shard, uint64_t owner, std::unique_ptr<Stream>&
       kytestore_blob_namespace_id({high, low}) != fs_.namespace_id || stream->limit > kMaxInlinedFileSize ||
       !stream->next || stream->next >= kSequenceLimit - direct::kReserved)
     return Error(KYTESTORE_PROTOCOL_ERROR);
-  stream->owner = owner;
+  stream->epoch = epoch;
   stream->last = stream->next + direct::kReserved;
   s = sdk_.OpenBlob({high, low}, kytestore::BlobOpenMode::Append, stream->blob);
   if (!s.ok()) return s;
@@ -403,6 +404,7 @@ Status DataWriter::Append(uint16_t shard, Stream& stream, uint64_t begin, std::s
         "NeoFS sdk_write stage=append shard=%u blob=%lu begin=%lu bytes=%zu elapsed_us=%lu status=%d cause=%d\n", shard,
         stream.id.low, begin, n, append_time, st.code, st.cause_code);
   if (!st.ok()) return st;
+  if (!routes_.Matches(shard, stream.epoch)) return Error(KYTESTORE_OUTCOME_UNKNOWN);
   bytes_ += n;
   appends_ += slices.size();
   return {};
@@ -424,15 +426,15 @@ Status DataWriter::Sync(uint16_t shard, Stream& stream, uint64_t expected) {
 }
 
 Status DataWriter::Commit(uint16_t shard, const Request& request, Reply& reply, uint64_t blob, uint64_t end,
-                          size_t count, std::span<const Inode> files) {
+                          size_t count, std::span<const Inode> files, uint64_t epoch) {
   metadata_ += request.Bytes().size();
   auto tick = WriteClock::now();
-  auto s = send_(shard, request, reply, files);
+  auto s = send_(shard, request, reply, files, epoch);
   // Only the deferred protocol records the exact descriptor receipt.
   // Replaying a normal append on an ambiguous response could duplicate it.
   if (request.limit == kDeferred && (s.code == KYTESTORE_OUTCOME_UNKNOWN || s.code == KYTESTORE_IO_TIMEOUT)) {
     reply = {};
-    s = send_(shard, request, reply, files);
+    s = send_(shard, request, reply, files, epoch);
   }
   auto publish_time = ElapsedUs(tick);
   publish_us_ += publish_time;
@@ -490,7 +492,7 @@ void DataWriter::Publish(uint16_t shard, std::span<Flight*> group) noexcept {
       Reply reply;
       first.sent = WriteClock::now();
       status = Commit(shard, {Op::PublishData, kRoot, "", 0, std::move(e.bytes), kDeferred}, reply, batch.id.low, end,
-                      rows, changes.Files());
+                      rows, changes.Files(), first.stream->epoch);
       if (status.ok() && (!reply.results.empty() || !reply.entries.empty() || !reply.data.empty() || reply.more))
         status = Error(KYTESTORE_PROTOCOL_ERROR);
     }
@@ -728,8 +730,8 @@ std::optional<Status> DataWriter::TryAppend(uint16_t shard, std::span<const Requ
   }
   Collect(*lane);
   auto& stream = lane->stream;
-  uint64_t owner = 0;
-  if (!stream || !stream->durable || !routes_.Owner(shard, owner).ok() || owner != stream->owner ||
+  uint64_t epoch = 0;
+  if (!stream || !stream->durable || !routes_.Epoch(shard, epoch).ok() || epoch != stream->epoch ||
       WriteClock::now() - stream->touched >= std::chrono::seconds(45))
     return std::nullopt;
   std::array<const Request*, AlignedBatch::kBurstBlocks> requests;
@@ -761,15 +763,15 @@ std::optional<Status> DataWriter::TryAppend(uint16_t shard, std::span<const Requ
 Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<const Request* const> rows, size_t count,
                                  bool more) {
   using direct::AlignedBatch;
-  uint64_t owner = 0;
-  auto s = routes_.Owner(shard, owner);
+  uint64_t epoch = 0;
+  auto s = routes_.Epoch(shard, epoch);
   if (!s.ok()) return s;
   auto& batch = lane.pending;
   auto& stream = lane.stream;
   const auto bytes = count * AlignedBatch::kStride;
   if (count > AlignedBatch::kBurstBlocks || bytes > fs_.segment_bytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   if (stream &&
-      (!stream->durable || stream->owner != owner || WriteClock::now() - stream->touched >= std::chrono::seconds(45) ||
+      (!stream->durable || stream->epoch != epoch || WriteClock::now() - stream->touched >= std::chrono::seconds(45) ||
        batch.End() + bytes > fs_.segment_bytes)) {
     s = Drain(shard, lane);
     if (!s.ok()) return s;
@@ -777,7 +779,7 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<const Req
     stream.reset();
   }
   if (!stream) {
-    s = Start(shard, lane, owner, true);
+    s = Start(shard, lane, epoch, true);
     if (!s.ok()) return s;
     batch.id = stream->id;
     batch.begin = 0;
@@ -799,7 +801,7 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<const Req
   }
   if (!check.bytes.empty()) {
     Reply confirmed;
-    s = send_(shard, {Op::InspectData, kRoot, "", 0, std::move(check.bytes), kDeferred}, confirmed, {});
+    s = send_(shard, {Op::InspectData, kRoot, "", 0, std::move(check.bytes), kDeferred}, confirmed, {}, epoch);
     if (!s.ok()) {
       if (stream->admitted.empty()) {
         Release(shard, *stream);
@@ -927,8 +929,8 @@ static Status Patch(const kytestore::Sdk& sdk, const FilesystemInfo& fs, const d
 Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool inspect) {
   const auto& req = jobs.front()->req;
   auto& reply = jobs.front()->reply;
-  uint64_t owner = 0;
-  auto s = routes_.Owner(shard, owner);
+  uint64_t epoch = 0;
+  auto s = routes_.Epoch(shard, epoch);
   if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? Error(KYTESTORE_UNAVAILABLE) : s;
   const auto start = WriteClock::now();
   const bool create = req.op == Op::Create;
@@ -937,13 +939,13 @@ Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool
   const size_t count = named_batch ? req.batch.size() : jobs.size();
   if (named_batch && !create && jobs.front()->targets.size() != count) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (auto& p = lane.stream;
-      p && (p->owner != owner || start - p->touched >= std::chrono::seconds(45) ||
+      p && (p->epoch != epoch || start - p->touched >= std::chrono::seconds(45) ||
             (fresh && p->next + count > p->last) || p->end + kMaxFileBytes + kDataHeader > fs_.segment_bytes)) {
-    if (p->owner == owner) Release(shard, *p);
+    if (p->epoch == epoch) Release(shard, *p);
     p.reset();
   }
   if (!lane.stream) {
-    s = Start(shard, lane, owner);
+    s = Start(shard, lane, epoch);
     if (!s.ok()) return s;
   }
   direct::Transfer t;
@@ -993,7 +995,7 @@ Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool
     }
     if (t.Inspect(row, inspect)) {
       Reply plan;
-      s = send_(shard, {Op::InspectData, parent, "", 0, t.Encode()}, plan, {});
+      s = send_(shard, {Op::InspectData, parent, "", 0, t.Encode()}, plan, {}, epoch);
       if (!s.ok()) return s;
       Decoder d(plan.data);
       row.inode = d.U64();
@@ -1012,7 +1014,7 @@ Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool
         s = flush();
         if (!s.ok()) return s;
         finished.push_back(std::move(lane.stream));
-        s = Start(shard, lane, owner);
+        s = Start(shard, lane, epoch);
         if (!s.ok()) return s;
       }
       BackPointer{row.inode, block, b.length}.Append(payload);
@@ -1030,7 +1032,7 @@ Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool
   ChangedInodes changes;
   if (t.EditsHandles()) changes.Collect(t.rows);
   s = Commit(shard, {Op::PublishData, parent, "", 0, std::move(desc)}, reply, t.parts.back().id.low, t.parts.back().end,
-             count, changes.Files());
+             count, changes.Files(), epoch);
   if (!s.ok()) return s;
   if (fresh) first.next += count;
   lane.stream->end = t.parts.back().end;

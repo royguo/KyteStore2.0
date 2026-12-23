@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "kytestore/c/lease.h"
+#include "kytestore/c/peer.h"
 
 extern "C" decltype(kytestore_blob_batch_renew_leases) __real_kytestore_blob_batch_renew_leases;
 extern "C" kytestore_blob_status_t __wrap_kytestore_blob_batch_renew_leases(
@@ -99,6 +100,26 @@ extern "C" Result __wrap_kytestore_blob_sync_meta(kytestore_blob_handle_t* handl
   if (writer != writers.end() && writer->second == committed_head && !std::remove("wrong-end")) {
     std::fprintf(stderr, "NeoFS chaos WAL receipt shard=1 blob=%lu end=%lu\n", writer->second, *end);
     --*end;  // The actual WAL is durable. Only the receipt is inconsistent.
+  }
+  return s;
+}
+
+// In the three-NM case, lose the withdrawal before it reaches CO, then
+// lose a real response after commit. Neither failure changes the MS grant.
+extern "C" decltype(kytestore_blob_peer_publish_position) __real_kytestore_blob_peer_publish_position;
+extern "C" Result __wrap_kytestore_blob_peer_publish_position(kytestore_peer_t* peer, uint16_t shard, uint64_t epoch,
+                                                              uint8_t state) {
+  const bool withdraw = shard == 1 && state == KYTESTORE_POSITION_WITHDRAWN;
+  if (withdraw && !std::remove("skip-withdraw")) {
+    std::fprintf(stderr, "NeoFS chaos skipped withdrawal fence=%lu\n", epoch);
+    return {KYTESTORE_UNAVAILABLE, KYTESTORE_OK};
+  }
+  auto s = __real_kytestore_blob_peer_publish_position(peer, shard, epoch, state);
+  if (s.code || shard != 1) return s;
+  if ((withdraw && !std::remove("drop-withdraw")) ||
+      (state == KYTESTORE_POSITION_READY && !std::remove("drop-ready"))) {
+    std::fprintf(stderr, "NeoFS chaos lost position receipt state=%u fence=%lu\n", state, epoch);
+    return {KYTESTORE_OUTCOME_UNKNOWN, KYTESTORE_OK};
   }
   return s;
 }

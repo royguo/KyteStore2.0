@@ -1,6 +1,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <optional>
 
@@ -46,11 +47,18 @@ class ShardManager {
   Status ReceiveSpace(uint64_t sender, std::string_view frame, std::string& response);
   Status HandlePeer(uint64_t sender, std::string_view frame, std::string& response);
   Status Receive(uint64_t sender, std::string_view frame, std::string& response);
-  Status Call(uint16_t shard, const Request& req, Reply& reply);
+  Status Call(uint16_t shard, const Request& req, Reply& reply, uint64_t coordinator = 0);
   std::shared_ptr<Shard> Lookup(uint16_t id);
   Status Reconcile();
   Status Mount(uint16_t id, bool preferred);
-  void Retire(uint16_t id);
+  void Retire(uint16_t id, bool announce = true);
+  void Notify();
+  struct Notice {
+    uint16_t id;
+    uint64_t fence;
+    uint8_t state;
+  };
+  std::deque<Notice> notices_;  // Only the ownership coroutine. Retry after a CO outage.
   void Isolate(uint16_t id, uint64_t fence, const char* reason, kytestore_status_t error);
   void Maintain(uint16_t id, Shard& shard);
   const kytestore::Sdk& sdk_;          // One Blob client and one memory budget for the process.
@@ -73,6 +81,7 @@ class ShardManager {
   std::mutex table_;                            // Protects publication and lookup of shard references.
   Telemetry telemetry_;                         // Monotonic operation counters for the lifetime of the process.
   std::vector<std::shared_ptr<Shard>> shards_;  // Indexed by logical shard. Only Tick mutates the table.
+  ShardMap election_;                           // Reuse assignment across unchanged CO snapshots.
   ShardIsolation isolation_;                    // Permanent until this NM registers again with a new peer ID.
   std::vector<uint16_t> due_;                   // Reused by Tick, immutable until all maintenance callbacks finish.
   std::vector<Clock::time_point> retry_;        // First eligible takeover or lease retry per shard.

@@ -271,7 +271,7 @@ static void Connections() {
   CHECK(!owner.read_only && owner.workers == 16 && owner.max_per_peer == 17);
   CHECK(owner.max_outbound == 64 && owner.max_inbound == 256);
   CHECK(owner.port == o.port && owner.bind_ipv4 == o.ipv4 && owner.advertise_ipv4 == o.ipv4);
-  CHECK(!owner.route_cache_ms && owner.timeout_ms == kTimeoutMs && owner.max_message_bytes == kMessageBytes);
+  CHECK(!owner.route_cache_ms && owner.timeout_ms == kTimeoutMs && owner.max_message_bytes == kPeerBytes);
   kytestore::SdkOptions blob;
   r.ConfigureBlob(blob);
   CHECK(blob.cpu_budget == 2 && blob.io_threads == 2 && blob.max_inflight_rpcs == 64 &&

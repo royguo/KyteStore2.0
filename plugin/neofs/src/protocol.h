@@ -23,8 +23,9 @@ inline constexpr uint32_t kRangeReplyBytes = 4 * kMaxRangeBytes;
 inline constexpr size_t kCreateHeaderBytes = 35;  // Fixed prefix, empty name and data, limits and count.
 inline constexpr size_t kMessageBytes = kCreateBytes + kCreateItems * (kNameLimit + 8) + kCreateHeaderBytes;
 inline constexpr size_t kResultHeaderBytes =
-    45;                                     // Status, inode, type, size, links, two timestamps and payload length.
-static_assert(kMessageBytes <= 16u << 20);  // Blob Peer transport limit.
+    45;  // Status, inode, type, size, links, two timestamps and payload length.
+inline constexpr size_t kPeerBytes = kMessageBytes + 16;
+static_assert(kPeerBytes <= 16u << 20);  // Blob Peer transport limit.
 static_assert(kRangeReplyBytes + kResultHeaderBytes * kMaxReadRpcItems + 19 <= kMessageBytes);
 static_assert(19 + (kMaxFileBytes + kResultHeaderBytes) * kMaxReadRpcItems <= kMessageBytes);
 static_assert(kCreateHeaderBytes + (kNameLimit + 8) * kMaxReadRpcItems <= kMessageBytes);
@@ -217,6 +218,10 @@ bool DecodePeerRequest(std::string_view bytes, Request& req);
 // Peer envelope v1 stores the destination in the fixed header. Journal
 // records and nested transaction commands keep their unaddressed encoding.
 void AddressRequest(uint16_t shard, std::string& frame);
+// Peer-only envelope. Neither the persisted commands nor the WAL contain
+// these transient grants. Only transactions also carry the shard-zero grant.
+void BindGrant(std::string& frame, uint64_t target, uint64_t coordinator = 0);
+bool TakeGrant(std::string_view& frame, uint64_t& target, uint64_t& coordinator);
 bool RequestShard(std::string_view frame, uint16_t count, uint16_t& shard);
 std::string EncodeForShard(uint16_t shard, const Request& r, bool locate = false, bool reusable = false,
                            uint64_t base = 0);

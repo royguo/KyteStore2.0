@@ -32,7 +32,7 @@ ShardManager::~ShardManager() {
     drained_.wait(lock, [this] { return !active_; });
   }
   for (size_t i = 0; i < shards_.size(); ++i)
-    if (shards_[i]) Retire(i);
+    if (shards_[i]) Retire(i, false);
   peer_.Close();
 }
 Status ShardManager::Open(kytestore::PeerOptions options) {
@@ -83,15 +83,24 @@ Status ShardManager::HandlePeer(uint64_t sender, std::string_view frame, std::st
 Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::string& response) {
   if (frame.starts_with(space::kQuery) || frame.starts_with(space::kReport))
     return ReceiveSpace(sender, frame, response);
+  uint64_t target, source;
+  if (!TakeGrant(frame, target, source)) {
+    ++telemetry_.malformed;
+    return Error(KYTESTORE_PROTOCOL_ERROR);
+  }
   // Time the entire admission path, including unavailable and malformed
   // requests. Bypass timing completely when neither exporter nor tracing runs.
   const bool observe = node_.metrics_port || node_.trace_every;
   const auto start = observe ? Clock::now() : Clock::time_point{};
   auto result = ReceiveShard(
-      sender, frame, shards_.size(), telemetry_, [this](uint16_t id) { return Lookup(id); },
-      [this](uint64_t peer) {
-        uint64_t coordinator = 0;
-        return routes_.Owner(0, coordinator).ok() && peer == coordinator;
+      sender, frame, shards_.size(), telemetry_,
+      [&](uint16_t id) {
+        auto local = Lookup(id);
+        return local && local->backend.Fence() == target && local->backend.Live() ? local : nullptr;
+      },
+      [&](uint64_t peer) {
+        uint64_t coordinator = 0, epoch = 0;
+        return routes_.Owner(0, coordinator, &epoch).ok() && peer == coordinator && epoch == source;
       },
       [&](uint16_t, Service& service, bool trusted) { return service.Handle(frame, response, trusted, sender); });
   if (observe) {
@@ -101,24 +110,40 @@ Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::strin
   }
   return result;
 }
-Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply) {
-  uint64_t owner = 0;
-  auto s = routes_.Owner(id, owner);
+Status ShardManager::Call(uint16_t id, const Request& req, Reply& reply, uint64_t coordinator) {
+  uint64_t owner = 0, epoch = 0;
+  auto s = routes_.Owner(id, owner, &epoch);
   if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? Error(KYTESTORE_UNAVAILABLE) : s;
   auto frame = EncodeForShard(id, req);
+  BindGrant(frame, epoch, coordinator);
   std::string response;
   // Never consume a second listener worker to reach a colocated participant.
   // Use the same validation and FIFO, including the shard-zero sender check.
   s = owner == info_.sdk_id ? Receive(owner, frame, response) : components::PeerCall(peer_, owner, frame, response);
+  if (s.ok() && !routes_.Matches(id, epoch)) return Error(KYTESTORE_UNAVAILABLE);
   return s.ok() ? DecodeReply(response, reply) : s;
 }
-void ShardManager::Retire(uint16_t id) {
+void ShardManager::Notify() {
+  for (unsigned n = 0; n < 16 && !notices_.empty(); ++n) {
+    const auto& notice = notices_.front();
+    auto s = peer_.PublishPosition(notice.id, notice.fence, notice.state);
+    // A newer epoch has already superseded a delayed release.
+    if (!s.ok() && s.code != KYTESTORE_CONFLICT) {
+      std::fprintf(stderr, "NeoFS position pending shard=%u peer=%lu fence=%lu state=%u status=%d\n", notice.id,
+                   info_.sdk_id, notice.fence, notice.state, s.code);
+      return;
+    }
+    notices_.pop_front();
+  }
+}
+void ShardManager::Retire(uint16_t id, bool announce) {
   std::shared_ptr<Shard> retired;
   {
     std::lock_guard lock(table_);
     retired.swap(shards_[id]);
   }
   retired->service.Stop();
+  if (announce) notices_.push_back({id, retired->backend.Fence(), KYTESTORE_POSITION_RELEASED});
   ++telemetry_.retirements;
   std::fprintf(stderr, "NeoFS retiring shard=%u peer=%lu fence=%lu\n", id, info_.sdk_id, retired->backend.Fence());
   // A concurrent handler still holds its own reference. The MS grant stays
@@ -135,6 +160,7 @@ void ShardManager::Isolate(uint16_t id, uint64_t fence, const char* reason, kyte
   // No table lock, no waiting on a remote directory confirmation. In-flight
   // handlers retain their own reference, including any outstanding WAL IO.
   if (retired) retired->service.Withdraw();
+  notices_.push_back({id, fence, KYTESTORE_POSITION_WITHDRAWN});
   if (auto zero = Lookup(0)) zero->registry->Withdraw(id, fence);
   std::fprintf(stderr, "NeoFS shard isolated namespace=%u shard=%u peer=%lu fence=%lu reason=%s status=%d\n",
                config_.options.namespace_id, id, info_.sdk_id, fence, reason, error);
@@ -144,7 +170,7 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
   c.shard = id;
   c.cache_pages = node_.CachePages(c.cache_pages, c.options.shard_count, preferred);
   uint64_t target = 0;
-  auto selected = routes_.Owner(id, target);
+  auto selected = routes_.Candidate(id, target);
   if (!selected.ok()) return selected;
   if (target != info_.sdk_id) return Error(KYTESTORE_UNAVAILABLE);
   auto local = std::make_shared<Shard>(sdk_, leases_, c, helpers_, telemetry_.scheduling, wal_);
@@ -154,7 +180,11 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
         Reply reply;
         return Call(static_cast<uint16_t>(inode), {Op::CheckDirectory, inode}, reply);
       },
-      [this](uint16_t target, const Request& req, Reply& reply) { return Call(target, req, reply); });
+      [this, source = local.get()](uint16_t target, const Request& req, Reply& reply) {
+        // The callback belongs to this Service. Never borrow the fence of a
+        // later incarnation from the live shard table.
+        return Call(target, req, reply, source->backend.Fence());
+      });
   if (!s.ok()) {
     // A corrupt checkpoint identified after successful acquisition belongs
     // to this shard. Never quarantine an ordinary BUSY mount or a bootstrap
@@ -165,12 +195,20 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
   }
   // Acquiring the MS lease is the eviction barrier. Recheck placement after
   // potentially slow checkpoint replay, before publishing the service.
-  selected = routes_.Owner(id, target);
+  selected = routes_.Candidate(id, target);
   if (!selected.ok()) return selected;
   if (target != info_.sdk_id || !local->service.Healthy()) return Error(KYTESTORE_UNAVAILABLE);
   if (!id)
     local->registry =
         std::make_unique<space::Registry>(c.options.shard_count, c.capacity_bytes, 3 * node_.space_report_ms);
+  const auto fence = local->backend.Fence();
+  s = peer_.PublishPosition(id, fence, KYTESTORE_POSITION_READY);
+  // The response can be lost, membership can change or MS can expire
+  // while CO is processing the update. Fail closed and retire that epoch.
+  if (!s.ok() || !routes_.Candidate(id, target).ok() || target != info_.sdk_id || !local->service.Healthy()) {
+    notices_.push_back({id, fence, KYTESTORE_POSITION_RELEASED});
+    return Error(KYTESTORE_UNAVAILABLE);
+  }
   if (!preferred) ++telemetry_.takeovers;
   next_report_ = {};
   local->maintain = Clock::now() + std::chrono::milliseconds(c.gc_ms ? c.gc_ms : 1000);
@@ -187,7 +225,8 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
   return {};
 }
 Status ShardManager::Reconcile() {
-  ShardMap next;
+  Notify();
+  auto& next = election_;
   auto s = next.Load(peer_, config_.options.shard_count);
   if (s.code == KYTESTORE_UNAVAILABLE) {
     // An expired snapshot cannot authorize a takeover. An old live lease
@@ -201,7 +240,7 @@ Status ShardManager::Reconcile() {
   }
   if (!s.ok()) return s;
   for (auto id : node_.preferred)
-    if (!next.Preferred(id) || next.Owner(id).sdk_id != info_.sdk_id) return Error(KYTESTORE_CLOSED);
+    if (next.Registered(id) != info_.sdk_id) return Error(KYTESTORE_CLOSED);
   if (telemetry_.topology_ms.exchange(ShardLeases::Now()) == -1)
     std::fprintf(stderr, "NeoFS nm_topology namespace=%u nm=%lu current=1 status=0\n", config_.options.namespace_id,
                  info_.sdk_id);

@@ -382,7 +382,9 @@ static void EncodeHeader(Encoder& e, const Request& r, uint16_t count, bool loca
 }
 void BeginUpload(Encoder& e, const Request& r, uint32_t count) {
   e.bytes.clear();
-  e.bytes.reserve(count + 51 + r.name.size());
+  // Leave room for the Peer grant trailer while building a large upload.
+  // Otherwise appending eight bytes can copy the entire user buffer.
+  e.bytes.reserve(count + 51 + r.name.size() + sizeof(uint64_t));
   EncodePrefix(e, r);
   e.U32(count);
 }
@@ -395,7 +397,7 @@ std::string EncodeRequest(const Request& r, bool locate, bool reusable, uint64_t
   if (r.op == Op::PWrite || r.op == Op::Append) {
     size_t bytes = kCreateHeaderBytes + (r.direct ? sizeof(r.token) : 0) + r.name.size() + r.Bytes().size();
     for (const auto& item : r.batch) bytes += 8 + item.name.size() + item.Bytes().size();
-    e.bytes.reserve(bytes);
+    e.bytes.reserve(bytes + sizeof(uint64_t));
   }
   EncodeHeader(e, r, r.batch.size(), locate, reusable, base ? base : r.reader_base);
   for (const auto& item : r.batch) {
@@ -405,7 +407,7 @@ std::string EncodeRequest(const Request& r, bool locate, bool reusable, uint64_t
   return std::move(e.bytes);
 }
 size_t BeginCreate(Encoder& e, Inode parent, size_t body_bytes) {
-  e.bytes.reserve(kCreateHeaderBytes + body_bytes);
+  e.bytes.reserve(kCreateHeaderBytes + body_bytes + sizeof(uint64_t));
   EncodeHeader(e, {Op::Create, parent}, 0);
   return e.bytes.size() - 2;
 }
@@ -417,13 +419,14 @@ void EndCreate(Encoder& e, size_t count_offset, uint16_t files) {
 // byte remains the version of the payload. This avoids another allocation
 // or payload copy even for a full-sized ingest frame.
 static constexpr uint8_t kShardEnvelopeV1 = 'S';
+static constexpr uint8_t kGrantEnvelope = 'G';
 void AddressRequest(uint16_t shard, std::string& frame) {
   frame[0] = static_cast<char>(shard);
   frame[1] = static_cast<char>(shard >> 8);
   frame[2] = kShardEnvelopeV1;
 }
 bool RequestShard(std::string_view frame, uint16_t count, uint16_t& shard) {
-  if (frame.size() < 5 || frame[2] != kShardEnvelopeV1) return false;
+  if (frame.size() < 5 || (frame[2] != kShardEnvelopeV1 && frame[2] != kGrantEnvelope)) return false;
   Decoder d(frame);
   shard = d.U16();
   return shard < count;
@@ -434,11 +437,32 @@ std::string EncodeForShard(uint16_t shard, const Request& r, bool locate, bool r
   return frame;
 }
 static uint32_t PeerVersion(uint32_t wire) {
-  return static_cast<uint8_t>(wire >> 16) == kShardEnvelopeV1 ? (wire & 0xff000000) | (kWire & 0xffffff) : wire;
+  const auto tag = static_cast<uint8_t>(wire >> 16);
+  return tag == kShardEnvelopeV1 || tag == kGrantEnvelope ? (wire & 0xff000000) | (kWire & 0xffffff) : wire;
 }
 bool IsParticipantCommand(std::string_view bytes) {
   Decoder d(bytes);
   return PeerVersion(d.U32()) == kWire && d.U8() == static_cast<uint8_t>(Op::Transaction);
+}
+void BindGrant(std::string& frame, uint64_t target, uint64_t coordinator) {
+  frame[2] = kGrantEnvelope;
+  auto put = [&](uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) frame.push_back(static_cast<char>(v >> (8 * i)));
+  };
+  put(target);
+  if (IsParticipantCommand(frame)) put(coordinator);
+}
+bool TakeGrant(std::string_view& frame, uint64_t& target, uint64_t& coordinator) {
+  if (frame.size() < 5 || frame[2] != kGrantEnvelope) return false;
+  const bool command = IsParticipantCommand(frame);
+  const size_t bytes = command ? 16 : 8;
+  if (frame.size() < 5 + bytes) return false;
+  Decoder d(frame.substr(frame.size() - bytes));
+  target = d.U64();
+  coordinator = command ? d.U64() : 0;
+  if (!target || (command && !coordinator)) return false;
+  frame.remove_suffix(bytes);
+  return true;
 }
 static bool DecodeFrame(std::string_view bytes, Request& r, bool borrow_writes) {
   if (bytes.size() > kMessageBytes) return false;

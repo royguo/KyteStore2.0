@@ -87,8 +87,9 @@ void ShardManager::ReportSpace(uint64_t target) {
 
 Status ShardManager::ReceiveSpace(uint64_t sender, std::string_view frame, std::string& response) {
   auto zero = Lookup(0);
-  uint64_t owner = 0;
-  if (!zero || !zero->service.Healthy() || !routes_.Owner(0, owner).ok() || owner != info_.sdk_id)
+  uint64_t owner = 0, serving = 0;
+  if (!zero || !zero->service.Healthy() || !routes_.Owner(0, owner, &serving).ok() || owner != info_.sdk_id ||
+      serving != zero->backend.Fence())
     return Error(KYTESTORE_UNAVAILABLE);
   if (frame.starts_with(space::kQuery)) {
     Decoder d(frame.substr(space::kQuery.size()));
@@ -109,7 +110,8 @@ Status ShardManager::ReceiveSpace(uint64_t sender, std::string_view frame, std::
   // SDK readers cannot populate the table. Validate the whole batch using
   // cached topology before accepting any counters, including local reports.
   for (const auto& row : samples) {
-    if (!routes_.Owner(row.shard, owner).ok() || owner != sender) {
+    uint64_t epoch = 0;
+    if (!routes_.Owner(row.shard, owner, &epoch).ok() || owner != sender || epoch != row.fence) {
       ++telemetry_.rejected;
       return Error(KYTESTORE_CONFLICT);
     }
