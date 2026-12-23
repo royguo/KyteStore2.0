@@ -125,6 +125,17 @@ kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
                 with self.assertRaisesRegex(ValueError, key):
                     trial.plan(config)
 
+    def test_queue_depth_policy(self):
+        config = json.loads(trial.PROFILE.read_text())
+        fixed = trial.plan(config)
+        for n in (0, 1):
+            config["sdk"]["AUTO_DEPTH"] = n
+            self.assertEqual(trial.plan(config), fixed)
+        for n in (True, "0", -1, 2, 0.5):
+            config["sdk"]["AUTO_DEPTH"] = n
+            with self.assertRaisesRegex(ValueError, "AUTO_DEPTH"):
+                trial.plan(config)
+
     def test_random_io(self):
         config = json.loads(trial.PROFILE.read_text())
         for size in (0, 8192, "65536", False):
@@ -150,7 +161,14 @@ kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
         config = json.loads(trial.PROFILE.read_text())
         config["phases"][0]["depth"] = 128
         self.assertEqual(trial.plan(config)["windows"][0]["outstanding_per_host"], 8192)
-        config["phases"][0]["depth"] = 129
+        config["phases"][0]["depth"] = 512
+        self.assertEqual(trial.plan(config)["windows"][0]["outstanding_per_host"], 32768)
+        config["phases"][0]["depth"] = 513
+        with self.assertRaises(ValueError):
+            trial.plan(config)
+        for phase in config["phases"][:4]:
+            phase["jobs"] = 9
+        config["phases"][0]["depth"] = 512
         with self.assertRaises(ValueError):
             trial.plan(config)
 

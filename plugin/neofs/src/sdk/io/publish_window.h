@@ -3,6 +3,15 @@
 #include "format/aligned_batch.h"
 
 namespace neofs::sdk::internal {
+// Pending and sealed descriptors form one consecutive Blob prefix. Keep
+// the original 8 MiB payload budget even if a sync now covers more blocks.
+// The independent receipt limit also bounds a stream of tiny timed flushes.
+inline constexpr size_t kMaxFlights = 8;
+inline constexpr uint64_t kUnpublishedBytes = (8u << 20) / kMaxFileBytes * direct::AlignedBatch::kStride;
+constexpr bool PublicationFull(size_t receipts, uint64_t first, uint64_t next) {
+  return receipts >= kMaxFlights || next - first > kUnpublishedBytes;
+}
+
 // The first receipt is mandatory. Only append already confirmed neighbors
 // from its own stream. An unrelated shard has an independent FIFO.
 template <class Iterator>

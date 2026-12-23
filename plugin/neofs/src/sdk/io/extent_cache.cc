@@ -179,17 +179,25 @@ bool ExtentCache::Identify(const Request& r, uint16_t row, Address& key, uint64_
   // Redirects without an open description still need the name owner's lookup.
   return length && offset <= uint64_t{INT64_MAX} - length && (!r.direct || key.token);
 }
-bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewal& leases, Reply& out) {
+bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewal& leases, Reply& out,
+                         MissingRanges* missing) {
   const size_t count = std::max<size_t>(1, r.batch.size());
+  // One probe holds the cache lock throughout. Consecutive rows for the exact
+  // same open description share the token check and LRU lookup. Release
+  // drops that description under this lock before it can be reused.
+  const File* previous = nullptr;
+  OpenToken live;
   for (uint16_t i = 0; i < count; ++i) {
     Address key;
     uint64_t offset;
     uint32_t length;
     if (!Identify(r, i, key, offset, length)) return false;
-    auto* file = files_.GetIf(key, [&](const File& f) {
+    const auto mark = out.extents.size();
+    const bool repeat = previous && key.token && live.inode == key.parent && live.token == key.token;
+    auto locate = [&](const File& f) {
       if (f.revision != (key.token ? grant.handles : grant.edits) || (!r.batch.empty() && !f.attributes)) return false;
       const Run* run = f.runs.Find(offset / kMaxFileBytes);
-      if (!run || (key.token && !leases.Live({key.parent, key.token}))) return false;
+      if (!run || (!repeat && key.token && !leases.Live({key.parent, key.token}))) return false;
       // Estimate equal-width rows from the first hit. Bound mixed batches
       // by the reply budget plus unaligned edges, even for a large first row.
       if (i == 0) {
@@ -198,8 +206,8 @@ bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewa
         out.results.reserve(r.batch.size());
       }
       // Same file and grant throughout. A physical discontinuity needs a
-      // new address, not another NM lookup. Any gap discards the entire
-      // private reply, including rows from earlier in this request.
+      // new address. A gap invalidates the entire row, including any
+      // preceding fragments already added to the private reply.
       for (uint32_t done = 0; done < length;) {
         const auto block = (offset + done) / kMaxFileBytes;
         if (block == run->End()) {
@@ -212,31 +220,54 @@ bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewa
         done += n;
       }
       return true;
-    });
-    if (!file) return false;
+    };
+    const File* file = repeat ? (locate(*previous) ? previous : nullptr) : files_.GetIf(key, locate);
+    previous = file;
+    live = {key.parent, key.token};
+    if (!file) {
+      if (!missing) return false;
+      out.extents.resize(mark);
+      missing->rows.push_back(i);
+      out.results.emplace_back();
+      continue;
+    }
     if (!r.batch.empty()) out.results.push_back({{}, file->attributes->Restore(), {}});
   }
   return true;
 }
 ExtentTicket ExtentCache::Probe(uint16_t shard, uint64_t owner, const Request& r, const TokenRenewal& leases,
-                                Reply& out, Time now) {
+                                Reply& out, Time now, MissingRanges* missing) {
+  if (missing) missing->rows.clear();
+  if (!r.handle_ranges || r.batch.size() < 2) missing = nullptr;
   std::lock_guard lock(mutex_);
   auto& g = Route(shard, owner);
   auto count = std::max<size_t>(1, r.batch.size());
   if (g.until <= now && g.proof.end) Revoke(g);
   if (g.proof.end && !g.observed) {
     Reply mapped;
-    if (Lookup(r, g, leases, mapped)) {
-      hits_ += count;
-      out = std::move(mapped);
-      return {g.edits, true};
+    if (Lookup(r, g, leases, mapped, missing)) {
+      if (!missing || missing->rows.empty()) {
+        hits_ += count;
+        out = std::move(mapped);
+        return {g.edits, true};
+      }
+      if (missing->rows.size() < count) {
+        Encoder proof;
+        g.proof.Encode(proof);
+        mapped.mapping_proof = std::move(proof.bytes);
+        out = std::move(mapped);
+        hits_ += count - missing->rows.size();
+        misses_ += missing->rows.size();
+        return {g.edits, false, g.proof.end};
+      }
     }
+    if (missing) missing->rows.clear();
   }
   misses_ += count;
   return {g.proof.end && !g.observed ? g.edits : 0, false, g.observed ? 0 : g.proof.end};
 }
 void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply,
-                        uint64_t segment_bytes, const TokenRenewal& leases) {
+                        uint64_t segment_bytes, const TokenRenewal& leases, std::span<const uint16_t> fetched) {
   if (ticket.hit || !ticket.generation) return;
   std::lock_guard lock(mutex_);
   auto& g = grants_.at(shard);
@@ -259,8 +290,16 @@ void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, c
   if (segment_bytes > KYTESTORE_BLOB_MAX_CAPACITY_BYTES) return;
   std::optional<Run> previous;
   uint16_t previous_row = 0;
-  std::optional<uint16_t> live_row;
+  OpenToken live;
+  // Rows are still in logical order here. The mapping for a hit came
+  // from this cache, so do not restore a copy of it after eviction.
+  const bool partial = !fetched.empty();
   for (const auto& x : reply.extents) {
+    if (partial) {
+      while (!fetched.empty() && fetched.front() < x.row) fetched = fetched.subspan(1);
+      if (fetched.empty()) break;
+      if (x.row != fetched.front()) continue;
+    }
     if (x.length != kMaxFileBytes || !x.cluster || !x.blob) continue;
     Address key;
     uint64_t offset;
@@ -282,10 +321,10 @@ void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, c
     }
     // Deregistration removes the lease before taking the cache mutex.
     // It either precedes this check or erases the entry after insertion.
-    // All fragments of a row use the same token under this lock.
-    if (key.token && live_row != x.row) {
+    // Repeated rows for one handle have the same lifetime under this lock.
+    if (key.token && (live.token != key.token || live.inode != key.parent)) {
       if (!leases.Live({key.parent, key.token})) continue;
-      live_row = x.row;
+      live = {key.parent, key.token};
     }
     if (g.cluster && g.cluster != x.cluster) {
       Revoke(g);

@@ -37,18 +37,37 @@ and the number of publication coroutines. The report rejects mixed random IO siz
 
 To measure asynchronous random writes, use a fresh report directory and add `--async-write-depth 64` to the single-client command. Values from 1 to 512 select one submitter with that many outstanding futures. Omitting the flag uses eight blocking callers. Both modes include the final `FSync` in throughput. Each process reports the total time spent in that last write barrier in `final_fsync_us` for random and sequential writes. The request histograms measure calls or future completion before that barrier. Compare `ops / direct_appends` for CS batching and `ops / direct_publishes` for NM batching. Inspect `direct_sync_us` separately from `direct_publish_us`. Stage totals can overlap foreground requests.
 
+Read depth accepts 1 through 512 outstanding futures per job. The default for a local run is 16.
+The distributed profile still limits asynchronous IO to 4,096 requests per SDK process.
+
+For a repeatable restart check with the standalone `neofs_trial` driver, seed a fresh directory.
+Set `NEOFS_BENCH_ASYNC_WRITES=1`, `NEOFS_BENCH_WRITES_PER_FILE=262144` and
+`NEOFS_BENCH_STAMP_WRITES=1` for a fixed 4 KiB overwrite trace. Every block records its
+submission number so repeated writes to one offset can be distinguished. Start a new reader
+with the same file geometry, `NEOFS_BENCH_STAMP_WRITES=1` and
+`NEOFS_BENCH_AFTER_WRITES=262144`. The reader reconstructs the final value of each
+block before starting the timer. For a 2 GiB file, set `NEOFS_BENCH_READS_PER_FILE=524288`
+and `NEOFS_BENCH_VERIFY_ALL=1` to visit every block exactly once. This permutation checks
+recovery. Leave `NEOFS_BENCH_VERIFY_ALL` unset for uniform random reads with replacement.
+The JSON field `client_cpu_us` measures CPU time across the whole client process during
+the timed phase. Elapsed time includes a final write barrier.
+
 The random IO driver reclaims a completed future before blocking on the oldest one. This keeps delayed requests from holding up the next submission when another slot is ready. For a comparison, build both trials from the same driver source, keep the filesystem geometry and queue depths fixed, alternate the versions and use independent write datasets. Report the random IO size, requests per second, latency distribution and final sync time together.
 
 The single-client trial records NM journal counters before and after the timed phase. Compare `nm_append_us`, `nm_sync_us` and `nm_appended_bytes` with SDK publication time. For a standalone `neofs_trial` run, set `NEOFS_BENCH_NM_STATS=1` on one observer only. These measurements cover all shards and include concurrent activity. Summing them across clients would count the same work multiple times.
 
+Each one-second `trial_sample` reports cumulative read RPCs, extent hits, misses and invalidations from local SDK counters. Difference consecutive samples to separate initial cache fill from sustained misses. `extent_bytes` is the current memory estimate for mappings. The observer also records the change in data GC steps, errors, bytes read, scanned, copied and retired between the two existing NM snapshots. `nm_data_gc_bytes` counts live payload copied. These counters include work on other files in the same shards.
+
 Use `--parallel` with a fresh destination to exercise the multi-process launcher on two SDKs with smaller files. This checks the common start, per-worker logs, histogram merge and all five measurement windows without waiting 15 minutes.
 
-For a distributed asynchronous write trial, set `sdk.ASYNC_WRITES` to `1` in a copy of the profile and set the `randwrite` depth to at most 64. The launcher checks the total outstanding requests per SDK against the asynchronous queue limit. The standard profile uses blocking writers.
+For a distributed asynchronous write trial, set `sdk.ASYNC_WRITES` to `1` in a copy of the profile and set the `randwrite` depth to at most 512. The product of jobs and depth must fit 4,096 slots. The launcher checks the total outstanding requests per SDK against the asynchronous queue limit. The standard profile uses blocking writers.
 
 Use `sdk.READ_WORKERS`, `sdk.WRITE_WORKERS` and `sdk.BATCH_PARALLELISM` to test the two SDK queues and their shared concurrency limit.
-Each accepts 0 for automatic sizing or 1–16 for an override. The resource budget can lower these limits.
-Each trial records the resolved `read_workers`, `write_workers` and `batch_parallelism` alongside its counters.
+Use 0 for automatic sizing, 1–32 for reader and writer overrides, and 1–16 for batch parallelism. The resource budget can lower these limits.
+The trial records the resolved `read_workers`, `write_workers` and `batch_parallelism` alongside its counters.
 These values count concurrent operations on the shared runtime. They do not allocate additional CPU cores.
+
+The benchmark normally sizes each SDK queue to `max(32, jobs × depth)`. Set `sdk.AUTO_DEPTH` to `1` (or `NEOFS_BENCH_AUTO_DEPTH=1` for a standalone trial) to use the SDK's normal resource-based queue sizes with the same offered depth. An asynchronous phase fails before its timed section if the offered depth exceeds the selected queue. Compare `async_read_depth` and `async_write_depth` in the output before attributing a change to the storage path.
 
 For 4 KiB random reads, compare completed file reads with
 `cs.read.request.bytes / 4096` over the same interval. One CS RPC can carry several ranges. Use

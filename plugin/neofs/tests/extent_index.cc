@@ -55,6 +55,42 @@ static Reply Execute(FileSystem& fs, const Request& request) {
   return out;
 }
 
+// Only the first surviving record of an append may extend the previous
+// publication. A skipped physical block must never become visible.
+static void AppendBoundary() {
+  Config c;
+  Memory disk;
+  Journal journal(c, disk);
+  Parents parents(0);
+  OK(journal.Recover(parents, {}));
+  journal.AdvanceTo(50);
+  constexpr Inode id = 19ULL << 16;
+  FileExtent first;
+  Tables edit(journal);
+  ExtentIndex index(edit, id);
+  OK(index.Insert(first, RunAt(0, 3 * kBlock), 0, 0));
+  OK(index.Insert(first, RunAt(3, 2 * kBlock), 5, 3 * kStride));
+  CHECK(first == RunAt(0, 5 * kBlock));
+  FileExtent repeated = RunAt(6, kBlock);
+  repeated.block = 5;
+  OK(index.Insert(first, repeated, 5, 5 * kStride));
+  CHECK(first == RunAt(0, 5 * kBlock));
+  FileExtent found;
+  OK(index.Find(first, 5, found));
+  CHECK(found == repeated);
+  auto invalid = RunAt(7, kBlock);
+  CHECK(index.Insert(first, invalid, 7, 8 * kStride).code == KYTESTORE_CORRUPTION);
+  OK(edit.Stage(c.capacity));
+  OK(journal.Commit(1));
+  Tables next(journal);
+  ExtentIndex suffix(next, id);
+  auto last = RunAt(7, 3 * kBlock);
+  last.block = 6;
+  OK(suffix.Insert(first, last, 6, 7 * kStride));
+  OK(suffix.Find(first, 8, found));
+  CHECK(found.block == 5 && found.Blocks() == 4 && found.offset == repeated.offset);
+}
+
 static void SeekHoles(bool cold) {
   Config c;
   c.cache_pages = cold ? 0 : 64;
@@ -664,6 +700,7 @@ static void AcrossLeaves(bool cache) {
 
 int main() {
   neofs::test::Arithmetic();
+  neofs::test::AppendBoundary();
   neofs::test::QueuedWrites();
   neofs::test::QueueBarriers();
   neofs::test::RepeatedRanges();

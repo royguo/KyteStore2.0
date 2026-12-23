@@ -211,8 +211,10 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   CHECK(text.find("extent-cache-capacity-bytes") != text.npos && text.find("blob-max-inflight-rpcs") != text.npos);
   CHECK(text.find("blob-workers-per-disk") != text.npos && text.find("blob-worker-limit") != text.npos);
   CHECK(text.find("publication-workers") != text.npos);
+  CHECK(text.find("small-handle-batch") != text.npos);
   OK(a.GetMetricsText(text));
   CHECK(text.find("kytestore_neofs_sdk_publication_workers_limit{") != text.npos);
+  CHECK(text.find("kytestore_neofs_sdk_small_handle_batch_limit{") != text.npos);
   CHECK(text.find("kytestore_neofs_sdk_blob_io_threads{") != text.npos);
   CHECK(text.find("kytestore_neofs_sdk_blob_dispatchers_per_disk_peak{") != text.npos);
   CHECK(text.ends_with("# EOF\n") && text.find("kytestore_neofs_sdk_space_queries_total{") != std::string::npos);

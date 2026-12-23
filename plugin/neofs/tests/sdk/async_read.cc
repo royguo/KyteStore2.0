@@ -1,3 +1,4 @@
+#include <array>
 #include <future>
 #include <stdexcept>
 
@@ -5,6 +6,7 @@
 #include "protocol.h"
 #include "runtime.h"
 #include "sdk/io/read_queue.h"
+#include "sdk/io/read_window.h"
 
 namespace neofs::test {
 static void Closed() {
@@ -361,6 +363,57 @@ static void HandleGroups() {
   CHECK(stats.read_groups == 4 && stats.queue_rejected == 0);
 }
 
+static void SmallReadLimits() {
+  using sdk::internal::SmallHandleBatch;
+  auto settings = QueueLimits(3, 64u << 20).settings;
+  CHECK(SmallHandleBatch(settings) == 128);
+  settings.async_read_workers = 4;
+  CHECK(SmallHandleBatch(settings) == 32);
+  settings.async_read_depth = 95;
+  CHECK(SmallHandleBatch(settings) == 23);
+  settings.async_read_depth = 128;
+  settings.async_read_workers = 8;
+  CHECK(SmallHandleBatch(settings) == 16);
+  settings.async_read_workers = 16;
+  CHECK(SmallHandleBatch(settings) == 16);
+  settings.async_read_depth = 512;
+  CHECK(SmallHandleBatch(settings) == 32);
+  settings.max_reads_per_rpc = 7;
+  CHECK(SmallHandleBatch(settings) == 7);
+  settings.max_reads_per_rpc = 1;
+  CHECK(SmallHandleBatch(settings) == 1);
+}
+
+// Block every reader in a separate path walk. All 48 handle reads are then
+// visible before any can run, even on a single Photon worker.
+static void HandleWidth(uint32_t length, size_t expected) {
+  sdk::internal::InodeClient ops;
+  auto limits = QueueLimits(4, 64u << 20);
+  limits.settings.async_read_depth = 64;
+  std::array<std::promise<void>, 4> arrived;
+  std::array<kytestore::BlobSdkEvent, 4> resume;
+  size_t next = 0;
+  sdk::internal::ReadQueue queue(OneWorker(), ops, limits, 1, [&](DirectoryRef, Inode&) -> Status {
+    auto slot = next++;
+    CHECK(slot < arrived.size());
+    arrived[slot].set_value();
+    CHECK(resume[slot].WaitFor(std::chrono::seconds(5)).ok());
+    return Error(KYTESTORE_NOT_FOUND);
+  });
+  std::vector<std::future<ReadResult>> gates, pending;
+  for (auto& ready : arrived) {
+    gates.push_back(queue.Point("/gate", "pending", 0, 1, false));
+    CHECK(ready.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  }
+  for (size_t i = 0; i < 48; ++i) pending.push_back(queue.Handle({65536, i + 1}, i, length));
+  for (auto& event : resume) event.Signal();
+  for (auto& gate : gates) CHECK(gate.get().status.code == KYTESTORE_NOT_FOUND);
+  for (auto& f : pending) CHECK(f.get().status.code == KYTESTORE_CLOSED);
+  ClientStats stats;
+  queue.Statistics(stats);
+  CHECK(stats.read_groups == expected && stats.grouped_reads == 48 && stats.queue_rejected == 0);
+}
+
 static void LegacyOwner() {
   sdk::internal::ReadRpc rpc;
   uint64_t owner = 0;
@@ -441,6 +494,9 @@ int main() {
   neofs::test::MappedWindow();
   neofs::test::Suspend();
   neofs::test::HandleGroups();
+  neofs::test::SmallReadLimits();
+  neofs::test::HandleWidth(neofs::sdk::kMaxFileBytes, 3);
+  neofs::test::HandleWidth(neofs::sdk::kMaxFileBytes + 1, 1);
   neofs::test::LegacyOwner();
   neofs::test::Closed();
   neofs::test::Groups();

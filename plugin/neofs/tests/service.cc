@@ -67,16 +67,7 @@ static void SharedFifo() {
   OK(observed.WaitFor(std::chrono::seconds(5)));
 }
 
-// Hold an earlier journal append on the sole worker. Each publication
-// reaches the same shard FIFO before the worker resumes the original edit.
-static void SharedPublications() {
-  auto runtime = OneWorker();
-  Memory disk;
-  Telemetry::Scheduling stats;
-  Service service({}, disk, {}, &stats);
-  OK(service.Start(1, {}));
-  std::array<Job, 3> jobs;
-  std::array<Inode, 3> files;
+static void MakePublications(Memory& disk, Service& service, std::span<Job> jobs, std::span<Inode> files) {
   for (size_t i = 0; i < jobs.size(); ++i) {
     OpenToken file;
     auto r = Call(service, {Op::OpenFile, kRoot, std::to_string(i), 0, {}, kOpenCreate | kOpenSingleWriter},
@@ -95,6 +86,211 @@ static void SharedPublications() {
     batch.published_end = batch.End();
     jobs[i].request = {Op::PublishData, kRoot, "", 0, batch.Encode(), kDeferred};
   }
+}
+
+// A waiting publisher takes no shard lock. The same Photon worker must
+// continue serving control requests and release permits held by other owners.
+static void WalAdmission() {
+  using namespace std::chrono_literals;
+  CHECK(WalBudget::Limit(4ull << 30) == (64ull << 20));
+  CHECK(WalBudget::GroupItems(8u << 20) == 256 && WalBudget::GroupItems(64u << 20) == 2048);
+  CHECK(WalBudget::GroupItems(1ull << 36) == 4096);
+  auto runtime = OneWorker();
+  for (bool stop : {false, true}) {
+    Memory disk;
+    WalBudget budget(WalBudget::Charge(1));
+    Service service({}, disk, components::Fanout(runtime), nullptr, &budget);
+    OK(service.Start(1, {}));
+    std::array<Job, 1> jobs;
+    std::array<Inode, 1> files;
+    MakePublications(disk, service, jobs, files);
+    kytestore::BlobSdkEvent done;
+    {
+      WalBudget::Reservation other;
+      CHECK(!other.Acquire(budget, 2));
+      CHECK(other.Acquire(budget, 1));
+      CHECK(!other.Acquire(budget, 1));
+      OK(runtime.Post([&](auto code) noexcept {
+        CHECK(!code);
+        std::string response;
+        auto s = service.Handle(EncodeRequest(jobs[0].request), response, false, 1);
+        CHECK(s.code == (stop ? KYTESTORE_UNAVAILABLE : KYTESTORE_OK));
+        done.Signal();
+      }));
+      const auto until = std::chrono::steady_clock::now() + 5s;
+      while (!budget.Stats().waits && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
+      CHECK(budget.Stats().waits == 1 && budget.Stats().used == budget.Bytes());
+      kytestore::BlobSdkEvent read;
+      OK(runtime.Post([&](auto code) noexcept {
+        CHECK(!code && Call(service, {Op::Read, kRoot, "0"}).data.empty());
+        read.Signal();
+      }));
+      OK(read.WaitFor(5s));
+      if (stop) service.Stop();
+    }
+    OK(done.WaitFor(5s));
+    CHECK(!budget.Stats().used && budget.Stats().peak == budget.Bytes());
+    if (!stop) CHECK(Call(service, {Op::Read, kRoot, "0"}).data == std::string(kMaxFileBytes, 'a'));
+  }
+}
+
+// Sequence A, B, read, C on one file and one stream. B must see A's
+// tentative catalog cursor. C may not leap over the intervening reader.
+static void PublicationReadBarrier() {
+  using namespace std::chrono_literals;
+  auto rt = OneWorker();
+  Memory disk;
+  Telemetry::Scheduling stats;
+  Service service({}, disk, components::Fanout(rt), &stats);
+  OK(service.Start(1, {}));
+  std::array<Job, 1> seed;
+  std::array<Inode, 1> files;
+  MakePublications(disk, service, seed, files);
+  direct::AlignedBatch batch;
+  CHECK(batch.Decode(seed[0].request.Bytes(), Config{}.capacity, 0));
+  std::array<Request, 4> requests;
+  requests[0] = seed[0].request;
+  requests[2] = {Op::Read, kRoot, "0"};
+  for (size_t i : {1, 3}) {
+    batch.begin = batch.End();
+    Encoder e;
+    batch.blocks.front().Append(e);
+    e.bytes.append(kMaxFileBytes, i == 1 ? 'b' : 'c');
+    *disk.objects.at(batch.id) += e.bytes;
+    batch.published_end = batch.End();
+    requests[i] = {Op::PublishData, kRoot, "", 0, batch.Encode(), kDeferred};
+  }
+  std::array<kytestore::BlobSdkEvent, 4> started, done;
+  std::array<kytestore::BlobSdkEvent, 2> entered, resume;
+  std::atomic<unsigned> syncs = 0, replies = 0;
+  disk.faults.after_sync = [&]() -> Status {
+    auto i = syncs++;
+    if (i >= 2) return {};
+    entered[i].Signal();
+    return resume[i].WaitFor(5s);
+  };
+  for (size_t i = 0; i < requests.size(); ++i) {
+    OK(rt.Post([&, i](auto code) noexcept {
+      CHECK(!code);
+      started[i].Signal();
+      auto reply = Call(service, requests[i], KYTESTORE_OK, 1);
+      if (i == 2) CHECK(reply.data == std::string(kMaxFileBytes, 'b'));
+      ++replies;
+      done[i].Signal();
+    }));
+    OK(started[i].WaitFor(5s));
+    if (!i) OK(entered[0].WaitFor(5s));
+  }
+  auto until = std::chrono::steady_clock::now() + 5s;
+  while (!stats.overlap_jobs && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
+  CHECK(!replies && stats.overlap_jobs == 1);
+  resume[0].Signal();
+  OK(entered[1].WaitFor(5s));
+  OK(done[0].WaitFor(5s));
+  CHECK(replies == 1 && stats.overlap_jobs == 1);
+  resume[1].Signal();
+  for (auto& signal : done) OK(signal.WaitFor(5s));
+  disk.faults.after_sync = {};
+  CHECK(syncs == 3 && replies == 4 && stats.overlap_jobs == 1);
+  CHECK(Call(service, {Op::Read, kRoot, "0"}).data == std::string(kMaxFileBytes, 'c'));
+}
+
+enum class Cut { None, RejectAppend, RejectSync, LoseSync, LoseOwner };
+
+// One worker, a blocked WAL, two independent streams in the next
+// group. Even if the first append succeeded, losing
+// its receipt must not publish dependent rows or reply prematurely.
+static void PipelinedPublications(Cut cut, bool replay) {
+  using namespace std::chrono_literals;
+  auto runtime = OneWorker();
+  Memory disk;
+  Telemetry::Scheduling stats;
+  std::array<Job, 3> jobs;
+  std::array<Inode, 3> files;
+  disk.faults.writers_busy = !replay;
+  WalBudget budget(WalBudget::Charge(1) * 3);
+  {
+    Service service({}, disk, components::Fanout(runtime), &stats, &budget);
+    OK(service.Start(1, {}));
+    MakePublications(disk, service, jobs, files);
+    kytestore::BlobSdkEvent entered, resume;
+    std::array<kytestore::BlobSdkEvent, 3> done;
+    std::atomic<unsigned> replies = 0, appends = 0, syncs = 0;
+    disk.faults.before_append = [&](SegmentId, uint64_t) -> Status {
+      CHECK(runtime.CurrentWorker() == 0);
+      if (++appends != 1) return {};
+      entered.Signal();
+      OK(resume.WaitFor(5s));
+      if (cut == Cut::LoseOwner) disk.live = false;
+      if (cut == Cut::RejectSync) disk.faults.reject_one_sync = true;
+      return cut == Cut::RejectAppend ? Error(KYTESTORE_IO_ERROR) : Status{};
+    };
+    disk.faults.after_sync = [&] {
+      if (++syncs == 1 && cut == Cut::LoseSync) return Error(KYTESTORE_IO_TIMEOUT);
+      return Status{};
+    };
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      OK(runtime.Post([&, i](auto code) noexcept {
+        CHECK(!code);
+        Call(service, jobs[i].request, cut == Cut::None ? KYTESTORE_OK : KYTESTORE_OUTCOME_UNKNOWN, i + 1);
+        ++replies;
+        done[i].Signal();
+      }));
+      if (!i) OK(entered.WaitFor(5s));
+    }
+    const auto until = std::chrono::steady_clock::now() + 5s;
+    while (stats.overlap_jobs < 2 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
+    CHECK(stats.overlap_jobs == 2 && !replies && appends == 1 && !syncs);
+    resume.Signal();
+    for (auto& signal : done) OK(signal.WaitFor(5s));
+    CHECK(replies == 3 && stats.overlap_groups == 1);
+    CHECK(budget.Stats().peak == budget.Bytes() && budget.Stats().used == 0);
+    CHECK(stats.discarded == (cut == Cut::None ? 0 : 2));
+    CHECK(stats.wal_groups == (cut == Cut::None ? 2 : 1));
+    CHECK(service.Healthy() == (cut != Cut::LoseOwner));
+    disk.faults.before_append = {};
+    disk.faults.after_sync = {};
+    service.Stop();
+  }
+  disk.live = true;
+  {
+    Service reopened({}, disk, components::Fanout(runtime));
+    OK(reopened.Start(2, {}));
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      const bool committed =
+          replay || cut == Cut::None || (i == 0 && cut != Cut::RejectAppend && cut != Cut::RejectSync);
+      const std::string data(kMaxFileBytes, 'a' + i);
+      CHECK(Call(reopened, {Op::Read, kRoot, std::to_string(i)}).data == (committed ? data : ""));
+      // Retry only the unacknowledged tail. An exact receipt retry on the
+      // same owner must not append another WAL frame.
+      if (!committed) {
+        Call(reopened, jobs[i].request, KYTESTORE_OK, i + 1);
+        const auto end = disk.head->size();
+        Call(reopened, jobs[i].request, KYTESTORE_OK, i + 1);
+        CHECK(disk.head->size() == end);
+      }
+      CHECK(Call(reopened, {Op::Read, kRoot, std::to_string(i)}).data == data);
+    }
+    reopened.Stop();
+  }
+  disk.faults.writers_busy = false;
+  Service last({}, disk);
+  OK(last.Start(3, {}));
+  for (size_t i = 0; i < jobs.size(); ++i)
+    CHECK(Call(last, {Op::Read, kRoot, std::to_string(i)}).data == std::string(kMaxFileBytes, 'a' + i));
+}
+
+// Hold an earlier journal append on the sole worker. Each publication
+// reaches the same shard FIFO before the worker resumes the original edit.
+static void SharedPublications() {
+  auto runtime = OneWorker();
+  Memory disk;
+  Telemetry::Scheduling stats;
+  Service service({}, disk, {}, &stats);
+  OK(service.Start(1, {}));
+  std::array<Job, 3> jobs;
+  std::array<Inode, 3> files;
+  MakePublications(disk, service, jobs, files);
   auto *a = &jobs[0], *b = &jobs[1], *c = &jobs[2];
   GroupPolicy policy;
   CHECK(policy.Count({a, b, a, c}) == 2);
@@ -1806,22 +2002,35 @@ static void ReaderWindow() {
   }
 }
 
-// The durable writer token and the volatile mapping authorization have
-// different lifetimes. Dropping a renewal reply must not change that rule.
+static Config CleanerConfig() {
+  Config config;
+  config.capacity = 256 * (kMaxFileBytes + kDataHeader);
+  config.verify_on_open = true;
+  return config;
+}
+
+// Fill one Data Blob. Replacing its final quarter makes it eligible for GC.
+static void SeedCleaner(Service& service) {
+  for (auto name : {"first", "second", "tail", "other"}) {
+    Call(service, {Op::Create, kRoot, name});
+    Call(service, {Op::PWrite, kRoot, name, 0, std::string(kMaxRangeBytes, name[0])});
+  }
+  Call(service, {Op::PWrite, kRoot, "other", 0, std::string(kMaxRangeBytes, 'b')});
+}
+static void CheckCleanerFiles(Service& service) {
+  for (auto name : {"first", "second", "tail", "other"}) {
+    auto reply = Call(service, {Op::PRead, kRoot, name, 0, {}, kMaxRangeBytes});
+    CHECK(reply.data == std::string(kMaxRangeBytes, name[0] == 'o' ? 'b' : name[0]));
+  }
+}
+
 // The first cleaner window covers two files. The tail is still live, and
 // "other" was overwritten into a different Blob. Neither belongs in this delta.
 static void CleanerReaderProof() {
   Memory disk;
-  Config config;
-  config.capacity = 256 * (kMaxFileBytes + kDataHeader);
-  Service service(config, disk);
+  Service service(CleanerConfig(), disk);
   OK(service.Start(7, {}));
-  const std::string block(kMaxRangeBytes, 'a');
-  for (auto name : {"first", "second", "tail", "other"}) {
-    Call(service, {Op::Create, kRoot, name});
-    Call(service, {Op::PWrite, kRoot, name, 0, block});
-  }
-  Call(service, {Op::PWrite, kRoot, "other", 0, std::string(kMaxRangeBytes, 'b')});
+  SeedCleaner(service);
   const auto first = Call(service, {Op::Lookup, kRoot, "first"}).entries.at(0).inode;
   const auto second = Call(service, {Op::Lookup, kRoot, "second"}).entries.at(0).inode;
   auto before = Call(service, {Op::SyncTokens}).data;
@@ -1843,10 +2052,43 @@ static void CleanerReaderProof() {
   // A checkpoint replaces the head. The old proof cannot grant any handles.
   auto reset = Call(service, {Op::SyncTokens, kRoot, "", 0, before, kRenewChanges}).data;
   CHECK(next.Decode(reset) && !previous.SameHead(next));
-  CHECK(Call(service, {Op::PRead, kRoot, "first", 0, {}, kMaxRangeBytes}).data == block);
-  CHECK(Call(service, {Op::PRead, kRoot, "second", 0, {}, kMaxRangeBytes}).data == block);
-  CHECK(Call(service, {Op::PRead, kRoot, "other", 0, {}, kMaxRangeBytes}).data == std::string(kMaxRangeBytes, 'b'));
+  CheckCleanerFiles(service);
 }
+
+// A CS can cross its write watermark between copying live data and publishing
+// the new addresses. Recovery must still follow the old durable mappings.
+static void CleanerWalNoSpace() {
+  Memory disk;
+  const auto config = CleanerConfig();
+  {
+    Service owner(config, disk);
+    OK(owner.Start(7, {}));
+    SeedCleaner(owner);
+    const auto head = disk.active;
+    const auto end = disk.head->size();
+    const auto old_count = disk.data_ids.size();
+    bool rejected = false;
+    disk.faults.before_append = [&](SegmentId id, uint64_t offset) -> Status {
+      if (id != head) return {};
+      CHECK(offset == end && disk.data_ids.size() > old_count);
+      CHECK(!disk.objects.at(disk.data_ids.back())->empty());
+      rejected = true;
+      return Error(KYTESTORE_NO_SPACE);
+    };
+    CHECK(owner.Maintain().code == KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(rejected && !owner.Healthy() && disk.active == head && disk.head->size() == end);
+    Reject(owner, {Op::PRead, kRoot, "first", 0, {}, kMaxRangeBytes});
+    disk.faults.before_append = {};
+  }
+  Service next(config, disk);
+  OK(next.Start(8, {}));
+  CheckCleanerFiles(next);
+  for (int i = 0; i < 3; ++i) OK(next.Maintain());
+  CheckCleanerFiles(next);
+}
+
+// The durable writer token and the volatile mapping authorization have
+// different lifetimes. Dropping a renewal reply must not change that rule.
 static void TokenHeartbeat() {
   for (bool durable : {false, true}) {
     Config config;
@@ -1981,10 +2223,15 @@ int main() {
   using namespace neofs::test;
   ReaderWindow();
   CleanerReaderProof();
+  CleanerWalNoSpace();
   TokenHeartbeat();
   WideLookup();
   SharedFifo();
   SharedPublications();
+  PublicationReadBarrier();
+  WalAdmission();
+  for (auto cut : {Cut::None, Cut::RejectAppend, Cut::RejectSync, Cut::LoseSync, Cut::LoseOwner})
+    for (bool replay : {false, true}) PipelinedPublications(cut, replay);
   SharedConfirmation();
   SharedParticipants();
   InterruptedLinks();

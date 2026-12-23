@@ -1,6 +1,7 @@
 #include "monitoring/openmetrics.h"
 #include "registration.h"
 #include "sdk/client_impl.h"
+#include "sdk/io/read_window.h"
 
 namespace neofs::sdk {
 Status Client::GetConfigJson(std::string& text) const {
@@ -46,6 +47,10 @@ Status Client::GetConfigJson(std::string& text) const {
         effective.async_read_workers)
       .DependsOn({"blob-io-threads", "blob-max-inflight-rpcs", "async-read-depth", "max-reads-per-rpc", "max-calls",
                   "blob-plugin-task-limit"});
+  r.Observe("small-handle-batch", internal::SmallHandleBatch(effective), 0u, "reads",
+            "Maximum group led by an asynchronous handle read of one extent block or less.")
+      .Source("derived")
+      .DependsOn({"async-read-depth", "async-read-workers", "max-reads-per-rpc"});
   input("async-write-workers", o.async_write_workers, "writes", "Write coroutines on Blob workers.",
         effective.async_write_workers)
       .DependsOn(
@@ -112,6 +117,7 @@ Status Client::GetMetricsText(std::string& text) const {
   metrics.Gauge("sdk_read_workers", impl_->reads ? impl_->reads->WorkersStarted() : 0);
   metrics.Gauge("sdk_write_workers", impl_->writes ? impl_->writes->WorkersStarted() : 0);
   metrics.Gauge("sdk_read_workers_limit", s.settings.async_read_workers);
+  metrics.Gauge("sdk_small_handle_batch_limit", internal::SmallHandleBatch(s.settings));
   metrics.Gauge("sdk_write_workers_limit", s.settings.async_write_workers);
   metrics.Gauge("sdk_publication_workers_limit", s.settings.publication_workers);
   metrics.Gauge("sdk_blob_io_threads", runtime.io_threads);

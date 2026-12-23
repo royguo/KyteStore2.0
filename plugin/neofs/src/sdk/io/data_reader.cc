@@ -21,6 +21,7 @@ static bool Obsolete(kytestore_status_t code) {
 // before opening even one Blob. Redirects cannot supply their own locations.
 static bool Matches(const FilesystemInfo& fs, uint16_t shard, const Request& r, const Reply& reply) {
   if (!CanLocate(r.op) || reply.results.size() != r.batch.size()) return false;
+  const ReadExtent* previous = nullptr;
   for (const auto& x : reply.extents) {
     if (x.cluster != fs.cluster_id || x.blob == fs.filesystem_id ||
         kytestore_blob_namespace_id({x.cluster, x.blob}) != fs.namespace_id || x.offset < kDataHeader ||
@@ -30,6 +31,11 @@ static bool Matches(const FilesystemInfo& fs, uint16_t shard, const Request& r, 
       if (x.size > (r.op == Op::Read ? kMaxFileBytes : r.limit) || r.destination > INT64_MAX - x.size) return false;
       continue;
     }
+    // The decoder already checked the geometry of every slice. The order
+    // and requested size are per caller, even when one row covers 16 blocks.
+    if (previous && x.row == previous->row && x.size == previous->size) continue;
+    if (x.row >= reply.results.size()) return false;
+    previous = &x;
     const auto& item = reply.results[x.row];
     if (static_cast<uint16_t>(item.entry.inode) != shard) return false;
     if (r.direct) {

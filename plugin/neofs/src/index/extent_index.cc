@@ -143,8 +143,17 @@ Status ExtentIndex::Cut(FileExtent& first, uint64_t begin, uint64_t end, std::ve
   return {};
 }
 
-Status ExtentIndex::Insert(FileExtent& first, FileExtent incoming, uint64_t old_end) {
+Status ExtentIndex::Insert(FileExtent& first, FileExtent incoming, uint64_t old_end,
+                           std::optional<uint64_t> append_begin) {
   if (!incoming.length || incoming.block < first.End()) return InvalidExtent();
+  if (append_begin) {
+    // An aligned publication contains the complete new physical suffix.
+    // Place has already joined neighbours within it. The only old record
+    // that can touch a new run is the one ending at the old Blob EOF.
+    if (incoming.offset < *append_begin + kDataHeader) return InvalidExtent();
+    if (!*append_begin || incoming.offset != *append_begin + kDataHeader) return Set(first, incoming);
+    old_end = 0;  // Only check for a left neighbour across the publication boundary.
+  }
   if (incoming.block) {
     FileExtent left;
     auto s = Find(first, incoming.block - 1, left);

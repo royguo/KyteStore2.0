@@ -93,8 +93,30 @@ class ReadView {
 
  private:
   friend class Tree;
+  friend class detail::Engine;
   std::shared_ptr<detail::Context> context_;  // Cache and storage shared with other readers.
   std::shared_ptr<const detail::Root> root_;  // One publication, stable across coroutine waits.
+};
+
+// A move-only mutation prepared on an externally sequenced tree. The
+// owner may use View() privately while CommitPrepared waits for storage.
+// Discarding the object performs no write. Never acknowledge a private view.
+class PreparedCommit {
+ public:
+  PreparedCommit() = default;
+  PreparedCommit(PreparedCommit&&) = default;
+  PreparedCommit& operator=(PreparedCommit&&) = default;
+  ReadView View() const { return working_; }
+  size_t Bytes() const { return frame_.size(); }
+  bool RequiresCheckpoint() const { return spill_; }
+
+ private:
+  friend class detail::Engine;
+  friend class Tree;
+  std::shared_ptr<const detail::Root> base_;  // Exact parent, also invalidated by a checkpoint.
+  ReadView working_;                          // Candidate immutable root pinned through the storage barrier.
+  std::string frame_;                         // Existing WAL encoding, including the next LSN and checksum.
+  bool spill_ = false;  // Oversized batches must complete alone, including the pressure checkpoint.
 };
 
 // One ordered writer, concurrent readers. No worker or coroutine is created at open.
@@ -111,6 +133,10 @@ class Tree {
   Tree& operator=(const Tree&) = delete;
   ReadView Read() const;
   Status Commit(const WriteBatch& batch, std::optional<uint64_t> expected_lsn = {});
+  // OpenSequenced only. Prepare may first checkpoint already committed rows.
+  // Submit a nonempty batch, then consume its token once on the same tree.
+  Status Prepare(const WriteBatch& batch, PreparedCommit& out);
+  Status CommitPrepared(PreparedCommit pending);
   Status Flush();                           // Join the writer. Every successful commit has already synced its WAL.
   Status Checkpoint(bool compact = false);  // Incremental by default. Compact repacks all live rows.
   void Evict();                             // Drop only clean fragments, keeping all dirty overlays.

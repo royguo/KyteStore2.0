@@ -34,6 +34,8 @@ struct Faults {
   const std::string* damaged = nullptr;  // Blob reports a failed checksum on reads overlapping bad_offset.
   uint64_t bad_offset = 0;               // Affected byte in the durable image.
   bool missing = false;                  // Simulate an unlinked backing object.
+  bool writers_busy = false;             // Prevent Data Blob tail recovery while checking only the durable WAL.
+  bool reject_one_sync = false;          // Discard the volatile append, then allow the recovery checkpoint.
   bool fail_sync = false;                // Reject the next requested durability barrier.
   bool lose_sync = false;                // Sync is durable, but the simulated owner never receives its result.
   bool fail_publish = false;             // Reject a replacement without switching the head.
@@ -70,7 +72,7 @@ class MemorySegment final : public Segment {
     return {};
   }
   Status Sync() override {
-    if (faults_.fail_sync) return Error(KYTESTORE_IO_ERROR);
+    if (faults_.fail_sync || std::exchange(faults_.reject_one_sync, false)) return Error(KYTESTORE_IO_ERROR);
     *image += buffer_;
     buffer_.clear();
     if (faults_.after_sync) return faults_.after_sync();
@@ -117,7 +119,7 @@ class Memory final : public LeasedBackend {
     return {};
   }
   Status RecoverData(SegmentId id, std::unique_ptr<Segment>& out) override {
-    return id == faults.busy_data ? Error(KYTESTORE_BUSY) : Open(id, out);
+    return faults.writers_busy || id == faults.busy_data ? Error(KYTESTORE_BUSY) : Open(id, out);
   }
   Status Open(SegmentId id, std::unique_ptr<Segment>& out) override {
     if (!objects.contains(id)) return Error(KYTESTORE_NOT_FOUND);

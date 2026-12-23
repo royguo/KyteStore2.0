@@ -68,7 +68,6 @@ struct DataWriter::Delivery {
 };
 struct DataWriter::Lane : std::enable_shared_from_this<Lane> {
   components::RuntimeMutex io;  // Foreground order, timer handoff and barriers only. Never taken by a publisher.
-  static constexpr size_t kMaxFlights = 8;     // At most eight 1 MiB payloads, retained as descriptors only.
   std::deque<std::shared_ptr<Flight>> sealed;  // Oldest first, pinned until collection under io.
   WriteClock::time_point first;                // First successful append in the current unsealed prefix.
   bool more = false;                           // An in-progress sequential Write can coalesce up to the size cap.
@@ -99,7 +98,7 @@ DataWriter::DataWriter(const kytestore::BlobSdkRuntime& runtime, const kytestore
       [](auto first, auto last) { return ConfirmedPrefix(first, last); },
       [this](Publishers::Group& group) {
         // The lane seals at most kMaxFlights before waiting on its oldest receipt.
-        std::array<Flight*, Lane::kMaxFlights> flights;
+        std::array<Flight*, kMaxFlights> flights;
         size_t count = 0;
         for (auto& item : group) flights[count++] = item.flight.get();
         Publish(*group.front().key, {flights.data(), count});
@@ -714,7 +713,7 @@ void DataWriter::Schedule(uint16_t shard, Lane& lane) {
 // Never return nullopt once the first append might have been submitted.
 std::optional<Status> DataWriter::TryAppend(uint16_t shard, std::span<const Request> rows) {
   using direct::AlignedBatch;
-  if (rows.empty() || rows.size() > AlignedBatch::kPublishBlocks) return std::nullopt;
+  if (rows.empty() || rows.size() > AlignedBatch::kBurstBlocks) return std::nullopt;
   std::shared_ptr<Lane> lane;
   {
     std::lock_guard held(mutex_);
@@ -733,7 +732,7 @@ std::optional<Status> DataWriter::TryAppend(uint16_t shard, std::span<const Requ
   if (!stream || !stream->durable || !routes_.Owner(shard, owner).ok() || owner != stream->owner ||
       WriteClock::now() - stream->touched >= std::chrono::seconds(45))
     return std::nullopt;
-  std::array<const Request*, AlignedBatch::kPublishBlocks> requests;
+  std::array<const Request*, AlignedBatch::kBurstBlocks> requests;
   size_t n = 0, blocks = 0;
   uint64_t previous = 0;
   for (const auto& r : rows) {
@@ -746,7 +745,7 @@ std::optional<Status> DataWriter::TryAppend(uint16_t shard, std::span<const Requ
     previous = r.token;
     requests[n++] = &r;
   }
-  if (blocks > AlignedBatch::kPublishBlocks || lane->pending.End() + blocks * AlignedBatch::kStride > fs_.segment_bytes)
+  if (blocks > AlignedBatch::kBurstBlocks || lane->pending.End() + blocks * AlignedBatch::kStride > fs_.segment_bytes)
     return std::nullopt;
   try {
     auto s = AppendRecords(shard, *lane, {requests.data(), n}, blocks, false);
@@ -768,7 +767,7 @@ Status DataWriter::AppendAligned(uint16_t shard, Lane& lane, std::span<const Req
   auto& batch = lane.pending;
   auto& stream = lane.stream;
   const auto bytes = count * AlignedBatch::kStride;
-  if (count > AlignedBatch::kPublishBlocks || bytes > fs_.segment_bytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+  if (count > AlignedBatch::kBurstBlocks || bytes > fs_.segment_bytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   if (stream &&
       (!stream->durable || stream->owner != owner || WriteClock::now() - stream->touched >= std::chrono::seconds(45) ||
        batch.End() + bytes > fs_.segment_bytes)) {
@@ -825,7 +824,10 @@ Status DataWriter::AppendRecords(uint16_t shard, Lane& lane, std::span<const Req
     s = Seal(shard, lane);
     if (!s.ok()) return s;
   }
-  if (lane.sealed.size() >= Lane::kMaxFlights) {
+  // A large burst may need more than one small receipt to retire. The
+  // publisher never takes lane.io, so this wait cannot stall its own ACK.
+  while (!lane.sealed.empty() &&
+         PublicationFull(lane.sealed.size(), lane.sealed.front()->batch.begin, batch.End() + bytes)) {
     lane.sealed.front()->published.Wait();
     s = Collect(lane);
     if (!s.ok()) return s;

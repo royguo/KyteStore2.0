@@ -18,6 +18,11 @@ Cover every reproduced development defect with a regression that runs in the sta
 
 During large local builds and after test runs, check available disk space and periodically remove obsolete build directories and temporary test data. Before retiring a local experiment worktree or branch, check for uncommitted files and commits unique to the experiment. Keep the small reports needed for review.
 
+## Server benchmark budgets
+
+- Use 2 GiB of memory per budgeted CPU core as the baseline for server performance tests. Record the effective CPU, memory and cache budgets for each process. Account for shared host limits when colocating services.
+- When the test requires an index larger than available memory, deliberately reduce the memory budget to match the target working set. If the index still fits, reduce the index cache allowance or enlarge the working set. Verify sustained page reads or evictions after warmup. Keep CPU, workload, seed and concurrency fixed for paired comparisons, and report the constrained run separately.
+
 ## Configuration registration
 
 - Register every operator or application configuration parameter in its owning module with [`kytestore::config::Registry`](include/kytestore/config/registry.h). This applies to services, storage providers, the console, SDKs and plugins. Installed plugins link `KyteStore::config`. Keep command verbs and per-request data separate from instance configuration.

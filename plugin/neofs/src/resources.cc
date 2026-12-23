@@ -13,6 +13,7 @@
 
 #include "kytestore/config/peer.h"
 #include "protocol.h"
+#include "sdk/io/read_window.h"
 
 namespace neofs {
 static bool SingleThreaded() {
@@ -92,11 +93,8 @@ static Status SizeQueues(const kytestore::BlobSdkRuntime::Plan& runtime, Resourc
   const auto window = calls > 4 ? calls - 2 : 2u;
   const auto write_share = std::max(1u, window / 3);
   const auto io = plan.connections.blob_max_inflight_rpcs;
-  // Preserve aggregation on shallow queues. Extra consumers would split
-  // small random reads before MultiPRead can combine them. Never wait to fill a batch.
-  const auto group = std::min(c.max_reads_per_rpc, 64u);
   const auto automatic_reads =
-      std::min({window - write_share, 2 * runtime.io_threads, std::max(2u, c.async_read_depth / group)});
+      std::min({window - write_share, 2 * runtime.io_threads, sdk::internal::AutomaticReaders(c, runtime.io_threads)});
   const auto automatic_writes = std::min(write_share, std::max(2u, runtime.io_threads));
   auto& readers = c.async_read_workers;
   auto& writers = c.async_write_workers;

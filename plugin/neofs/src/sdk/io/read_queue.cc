@@ -2,6 +2,7 @@
 
 #include "components/batch_index.h"
 #include "sdk/io/ranges.h"
+#include "sdk/io/read_window.h"
 #include "sdk/path/path.h"
 
 namespace neofs::sdk::internal {
@@ -11,6 +12,7 @@ ReadQueue::ReadQueue(kytestore::BlobSdkRuntime runtime, const InodeClient& ops, 
       ops_(ops),
       resolve_(std::move(resolve)),
       shards_(shards),
+      small_batch_(SmallHandleBatch(limits.settings)),
       limit_(limits.settings.max_reads_per_rpc),
       queue_(
           limits.settings.async_read_workers, limits.settings.async_read_depth, limits.work_bytes / 8,
@@ -165,8 +167,11 @@ size_t ReadQueue::Select(Queue::Iterator it, Queue::Iterator end) const {
   size_t bytes = 0, count = 0;
   // Interleaved owners should not turn a random read burst into one RPC
   // per file. Bound the scan under the queue lock and preserve per-key FIFO.
-  size_t scan = 4 * limit_;
-  for (; it != end && count < limit_ && scan; ++it, --scan) {
+  const bool small = first.kind == Kind::Handle && first.point.length <= kMaxFileBytes &&
+                     !std::holds_alternative<Waiter*>(first.completion);
+  const auto take = small ? small_batch_ : limit_;
+  size_t scan = 4 * take;
+  for (; it != end && count < take && scan; ++it, --scan) {
     const auto& job = *it;
     if (first.key != job.key) continue;
     if (job.single_only || first.kind != job.kind || first.parent != job.parent) break;
@@ -193,9 +198,14 @@ void ReadQueue::Launch(Queue::Group& jobs, Request request, uint16_t shard, uint
   rpc = std::make_unique<ReadRpc>();
   rpc->request = std::move(request);
   rpc->shard = shard;
+  // Yield the worker only when an owner lookup was submitted. A hit
+  // can start the Blob gather directly on the current coroutine.
+  uint64_t owner = 0;
+  rpc->status = ops_.PrepareRead(*rpc, bytes, owner);
+  if (!rpc->status.ok() || rpc->ticket.hit) return Complete(jobs);
   queue_.Suspend(jobs, [&](auto notify) {
     rpc->ready = std::move(notify);
-    auto s = ops_.StartRead(*rpc, bytes);
+    auto s = ops_.StartRead(*rpc, owner);
     if (!s.ok()) rpc->Done(std::move(s), {});
     // Success may have already resumed and destroyed the group.
   });
@@ -253,27 +263,30 @@ bool ReadQueue::LaunchBatch(Queue::Group& jobs, Inode parent) {
   return true;
 }
 
+void ReadQueue::Complete(Queue::Group& jobs) {
+  auto& first = jobs.front();
+  auto rpc = std::move(first.rpc);
+  Reply reply;
+  auto s = ops_.FinishRead(*rpc, reply, first.ranges);
+  if (rpc->single_only) {
+    // An old owner was selected before dispatch, possibly during a retry.
+    // Return the group reservation before resubmitting independent calls.
+    rpc.reset();
+    for (auto& job : jobs) job.single_only = true;
+    return queue_.Requeue(jobs);
+  }
+  if (rpc->request.handle_ranges) {
+    ++groups_;
+    grouped_ += jobs.size();
+  }
+  if (rpc->request.batch.empty()) return first.Finish(std::move(s), std::move(reply.data));
+  return Distribute(jobs, std::move(s), std::move(reply.results));
+}
+
 void ReadQueue::Execute(Queue::Group& jobs) {
   auto& first = jobs.front();
   auto& point = first.point;
-  if (first.rpc) {
-    auto rpc = std::move(first.rpc);
-    Reply reply;
-    auto s = ops_.FinishRead(*rpc, reply, first.ranges);
-    if (rpc->single_only) {
-      // An old owner was selected before dispatch, possibly during a retry.
-      // Return the group reservation before resubmitting independent calls.
-      rpc.reset();
-      for (auto& job : jobs) job.single_only = true;
-      return queue_.Requeue(jobs);
-    }
-    if (rpc->request.handle_ranges) {
-      ++groups_;
-      grouped_ += jobs.size();
-    }
-    if (rpc->request.batch.empty()) return first.Finish(std::move(s), std::move(reply.data));
-    return Distribute(jobs, std::move(s), std::move(reply.results));
-  }
+  if (first.rpc) return Complete(jobs);
   if (first.kind == Kind::Handle) return LaunchHandles(jobs);
   Inode id;
   auto s = std::visit([&](const auto& parent) { return resolve_(parent, id); }, first.parent);

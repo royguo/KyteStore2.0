@@ -53,9 +53,10 @@ Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, st
   if (reader) cache_->Confirm(shard, owner, poll, result.data, sent);
   return {};
 }
-ExtentTicket ClientTokens::Probe(uint16_t shard, uint64_t owner, const Request& r, Reply& reply) {
+ExtentTicket ClientTokens::Probe(uint16_t shard, uint64_t owner, const Request& r, Reply& reply,
+                                 MissingRanges* missing) {
   if (!enabled_ || (r.op != Op::PRead && r.op != Op::ReadRanges)) return {};
-  auto ticket = cache_->Probe(shard, owner, r, renewal_, reply);
+  auto ticket = cache_->Probe(shard, owner, r, renewal_, reply, ExtentCache::Clock::now(), missing);
   renewal_.Observe(shard, !ticket.generation);
   return ticket;
 }

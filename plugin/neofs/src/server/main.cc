@@ -102,7 +102,7 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   std::fputs(cfg::Text(Settings(registry, mkfs, true)).c_str(), stderr);
   if (mkfs) return {};
   c.shard = node.preferred.front();
-  ShardManager manager(sdk, c, node);
+  ShardManager manager(sdk, c, node, r.bytes);
   s = components::RuntimeCall(runtime, [&] { return manager.Open(r.MakePeerOptions(c.options)); });
   kytestore::plugin::MetricsListener listener;
   if (s.ok() && node.metrics_port) {

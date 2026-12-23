@@ -27,6 +27,12 @@ class FileSystem final : public Directory {
   // A successful call with staged=false leaves the original FIFO untouched.
   Status TryWriteRanges(std::span<const Request* const>, std::span<uint64_t> offsets, bool& staged);
   Status Commit(uint32_t mutations);
+  // Deferred publishes reference only MS-confirmed SDK data. No NM
+  // DataLog buffer can be added between Prepare and Complete.
+  using Frame = metadata::Index::Frame;
+  Status PreparePublication(Frame& frame, uint32_t mutations);
+  Status WritePublication(Frame frame) { return journal_.Rows().Write(std::move(frame)); }
+  void CompletePublication(uint32_t mutations) { journal_.Rows().Complete(mutations); }
 
  private:
   Status DataRequest(const Request&, Reply&, ChangedInodes*);

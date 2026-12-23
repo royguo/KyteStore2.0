@@ -28,6 +28,9 @@ def plan(profile):
         maximum = 16 if key == "BATCH_PARALLELISM" else 32
         if type(value) is not int or not 0 <= value <= maximum:
             raise ValueError(f"{key} must be 0 (automatic) or 1..{maximum}")
+    auto_depth = sdk.get("AUTO_DEPTH", 0)
+    if type(auto_depth) is not int or auto_depth not in (0, 1):
+        raise ValueError("AUTO_DEPTH must be 0 or 1")
     io_bytes = sdk.get("IO_BYTES", 4096)
     if type(io_bytes) is not int or io_bytes not in (4096, 65536):
         raise ValueError("IO_BYTES must be 4096 or 65536")
@@ -50,7 +53,7 @@ def plan(profile):
         # Only blocking writes consume a synchronous admission slot per request.
         queued = phase == "randread" or (phase == "randwrite" and async_writes == "1")
         limit = 4096 if queued else min(32, max(16, sdk["SDK_CPUS"] * 8))
-        max_depth = 128 if phase == "randread" else (512 if queued else 64)
+        max_depth = 512 if queued else 64
         if (not 1 <= p["depth"] <= max_depth or not 1 <= p["jobs"] <= 32 or p["depth"] * p["jobs"] > limit or
                 (phase != "ingest" and p["jobs"] != jobs) or (not phase.startswith("rand") and p["depth"] != 1)
                 or not 1 <= p.get("batch", 1) <= 4096):

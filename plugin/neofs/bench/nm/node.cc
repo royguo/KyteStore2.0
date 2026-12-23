@@ -4,7 +4,7 @@
 #include "server/receive.h"
 
 namespace neofs::bench {
-Node::Node(const Settings& settings) : settings_(settings) {
+Node::Node(const Settings& settings) : settings_(settings), wal_(WalBudget::Limit(settings.resources.bytes)) {
   auto& c = settings.config;
   if (settings.backend == "blob") {
     kytestore::SdkOptions options;
@@ -15,28 +15,39 @@ Node::Node(const Settings& settings) : settings_(settings) {
     std::unique_ptr<kytestore::Sdk> client;
     Check(format::Connect(options, ns, client, nullptr), "connect");
     sdk_ = std::move(client);
-    // Never attach to a formatted or user-owned namespace. Only a confirmed,
-    // fresh creation authorizes formatting, acquiring leases and sweeping.
-    Check(sdk_->CreateNamespace(ns, "nm-bench-" + std::to_string(ns)), "create fresh namespace");
-    FilesystemInfo fs;
-    Check(format::Initialize(*sdk_, c, fs), "initialize");
-    leases_ = std::make_unique<ShardLeases>(*sdk_, ns, c.lease_ms);
+  } else {
+    kytestore::SdkOptions options{"127.0.0.1:1"};
+    settings.resources.ConfigureBlob(options);
+    sdk_ = std::make_shared<kytestore::Sdk>();
+    Check(sdk_->Initialize(options), "offline runtime");
   }
-  Mount();
+  Check(sdk_->GetRuntime(runtime_), "get NM runtime");
+  helpers_ = components::Fanout(runtime_);
+  OnRuntime([&] {
+    if (settings.backend == "blob") {
+      auto ns = c.options.namespace_id;
+      // Only a confirmed fresh namespace authorizes formatting and sweeping.
+      Check(sdk_->CreateNamespace(ns, "nm-bench-" + std::to_string(ns)), "create fresh namespace");
+      FilesystemInfo fs;
+      Check(format::Initialize(*sdk_, c, fs), "initialize");
+      leases_ = std::make_unique<ShardLeases>(*sdk_, ns, c.lease_ms);
+    }
+    Mount();
+  });
 }
 
 void Node::Mount() {
   for (auto& owner : owners_) owner->service.Stop();
   owners_.clear();
   // Reacquire actual MS leases on restart. Memory images remain in the harness.
-  if (sdk_) disks_.clear();
+  if (leases_) disks_.clear();
   auto c = settings_.config;
   for (c.shard = 0; c.shard < c.options.shard_count; ++c.shard) {
-    if (sdk_)
+    if (leases_)
       disks_.push_back(std::make_unique<BlobBackend>(*sdk_, *leases_, c));
     else if (disks_.size() == c.shard)
       disks_.push_back(std::make_unique<MemoryStorage>(c.shard));
-    owners_.push_back(std::make_shared<Owner>(c, *disks_[c.shard], telemetry_.scheduling));
+    owners_.push_back(std::make_shared<Owner>(c, *disks_[c.shard], telemetry_.scheduling, helpers_, wal_));
   }
   auto exchange = [this](uint16_t shard, const Request& req, Reply& reply) {
     std::string result;
@@ -70,11 +81,12 @@ void Node::ProbeFailures() {
 }
 
 void Node::Timing(Delays delays) {
-  if (!sdk_)
+  if (!leases_)
     for (auto& disk : disks_) static_cast<MemoryStorage&>(*disk).Timing(delays);
 }
 
 Status Node::Receive(uint64_t sender, std::string_view frame, std::string& response) {
+  if (runtime_.CurrentWorker() == kytestore::BlobSdkRuntime::kAnyWorker) return Error(KYTESTORE_INTERNAL);
   return ReceiveShard(
       sender, frame, owners_.size(), telemetry_, [this](uint16_t id) { return owners_[id]; },
       [](uint64_t peer) { return peer == kOwner; },

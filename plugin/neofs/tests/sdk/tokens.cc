@@ -435,6 +435,89 @@ static std::string Delta(uint64_t base, uint64_t end, std::initializer_list<Inod
   ReaderProof::AppendChanges(e, base, files);
   return std::move(e.bytes);
 }
+// Cached fragments are usable only as whole rows. A caller whose second
+// block is missing must retain neither the first fragment nor its old EOF.
+static void PartialHandleRanges() {
+  constexpr Inode inode = 3ull << 16;
+  TokenRenewal leases({});
+  OpenToken handle{inode, 5};
+  auto pin = leases.Track(handle);
+  ExtentCache cache(4096);
+  const auto now = Clock::now();
+  CHECK(cache.Confirm(0, 11, cache.Begin(0, 11), Proof(0, 10), now));
+  Request req{Op::ReadRanges};
+  req.direct = req.handle_ranges = true;
+  req.batch = {{EncodeHandle(handle), RangeSpec(4096, 4096)}};
+  Reply mapped;
+  auto ticket = cache.Probe(0, 11, req, leases, mapped);
+  mapped.mapping_proof = Proof(0, 10);
+  mapped.results.push_back({{}, {{}, inode, false, 16384, 1}, {}});
+  mapped.extents = {{0, 4096, 0, 1, 71, kDataHeader, 4096}};
+  cache.Learn(0, ticket, req, mapped, 65536, leases);
+  req.batch.emplace_back(EncodeHandle(handle), RangeSpec(4096, 8192));
+  req.batch.emplace_back(EncodeHandle(handle), RangeSpec(4096, 4096));
+  req.batch.emplace_back(EncodeHandle(handle), RangeSpec(0, 4096));
+  sdk::internal::MissingRanges missing;
+  Reply local;
+  auto part = cache.Probe(0, 11, req, leases, local, now, &missing);
+  CHECK(!part.hit && part.base == 10 && local.results.size() == 4);
+  CHECK(local.extents.size() == 2 && local.extents[0].row == 0 && local.extents[1].row == 2);
+  CHECK(missing.rows.size() == 2 && missing.rows[0] == 1 && missing.rows[1] == 3);
+  auto wire = missing.Select(req);
+  CHECK(wire.direct && wire.handle_ranges && wire.batch.size() == 2);
+  CHECK(wire.batch[0].data == req.batch[1].data && wire.batch[1].data == req.batch[3].data);
+  Reply remote;
+  remote.results.assign(2, mapped.results[0]);
+  remote.extents = {{0, 8192, 0, 1, 71, kDataHeader, 4096},
+                    {0, 8192, 4096, 1, 81, kDataHeader, 4096},
+                    {1, 4096, 0, 1, 82, kDataHeader, 4096}};
+  for (auto proof : {std::string{}, Proof(1, 10), Proof(0, 11)}) {
+    remote.mapping_proof = proof;
+    CHECK(missing.Join(local, remote).code == KYTESTORE_CONFLICT);
+  }
+  remote.mapping_proof = Proof(0, 10);
+  auto bad = remote;
+  bad.extents.back().row = 2;
+  CHECK(missing.Join(local, bad).code == KYTESTORE_PROTOCOL_ERROR);
+  bad = remote;
+  bad.results.pop_back();
+  CHECK(missing.Join(local, bad).code == KYTESTORE_PROTOCOL_ERROR);
+  auto invalid = missing;
+  invalid.rows.back() = static_cast<uint16_t>(req.batch.size());
+  CHECK(invalid.Join(local, remote).code == KYTESTORE_PROTOCOL_ERROR);
+  invalid.rows.back() = invalid.rows.front();
+  CHECK(invalid.Join(local, remote).code == KYTESTORE_PROTOCOL_ERROR);
+  OK(missing.Join(local, remote));
+  CHECK(remote.results.size() == 4 && remote.extents.size() == 5);
+  for (size_t i = 0; i < remote.extents.size(); ++i) {
+    CHECK(remote.extents[i].row == (i < 2 ? i : i - 1));
+  }
+  // A cached row may have been evicted while the lookup was in flight.
+  // Learn only the specified rows, even if the assembled result contains
+  // other valid full blocks. A later miss can always fetch those again.
+  cache.Learn(0, part, req, remote, 65536, leases, std::span(missing.rows).last(1));
+  Reply subset;
+  sdk::internal::MissingRanges still_missing;
+  CHECK(!cache.Probe(0, 11, req, leases, subset, now, &still_missing).hit);
+  CHECK(still_missing.rows.size() == 1 && still_missing.rows.front() == 1);
+  CHECK(subset.extents.size() == 3 && subset.extents.back().blob == 82);
+  cache.Learn(0, part, req, remote, 65536, leases, missing.rows);
+  Reply hit;
+  CHECK(cache.Probe(0, 11, req, leases, hit, now, &missing).hit && missing.rows.empty());
+  CHECK(hit.extents.size() == 5 && hit.extents[2].blob == 81 && hit.extents[4].blob == 82);
+  // Matching offsets and even an identical inode are insufficient. An
+  // adjacent handle has its own lifetime and must ask the owner.
+  auto other = req;
+  other.batch[1].name = EncodeHandle({inode, handle.token + 1});
+  hit = {};
+  CHECK(!cache.Probe(0, 11, other, leases, hit, now, &missing).hit);
+  CHECK(missing.rows.size() == 1 && missing.rows[0] == 1);
+  CHECK(hit.extents.size() == 3 && hit.extents[1].row == 2);
+  cache.Edited(0, {&inode, 1});
+  hit = {};
+  CHECK(!cache.Probe(0, 11, req, leases, hit, now, &missing).hit && missing.rows.empty() && hit.extents.empty());
+}
+
 static void SelectiveInvalidation() {
   // Equal low bits, different files. Two independent opens of A may include a hard link.
   constexpr Inode a = 1ULL << 16, b = 257ULL << 16;
@@ -759,6 +842,7 @@ int main() {
   neofs::test::ManyLeaves();
   neofs::test::OpenPins();
   neofs::test::HandleChurn();
+  neofs::test::PartialHandleRanges();
   neofs::test::SelectiveInvalidation();
   neofs::test::RefreshOnDemand();
   neofs::test::Polling();

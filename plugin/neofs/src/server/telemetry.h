@@ -10,15 +10,19 @@ struct Telemetry {
   // Cumulative NM totals survive local shard retirement. No shard, file
   // or peer labels are added to the monitoring series.
   struct Scheduling {
-    uint32_t trace_every = 0;            // Immutable after the ownership manager starts.
-    std::atomic<uint64_t> jobs{0};       // Requests dispatched from shard FIFOs, including maintenance.
-    std::atomic<uint64_t> groups{0};     // Contiguous runs selected at dispatch.
-    std::atomic<uint64_t> wait_us{0};    // Sum over individual requests, excluding validation.
-    std::atomic<uint64_t> publishes{0};  // Deferred PublishData requests dispatched.
-    std::atomic<uint64_t> batches{0};    // Groups of independent deferred streams.
-    std::atomic<uint64_t> apply_us{0};   // Descriptor validation and staging, once per deferred group.
-    std::atomic<uint64_t> commit_us{0};  // Journal commit attempt, excluding failure recovery.
-    std::atomic<uint64_t> failures{0};   // Groups ending in an ambiguous outcome.
+    uint32_t trace_every = 0;                 // Immutable after the ownership manager starts.
+    std::atomic<uint64_t> jobs{0};            // Requests dispatched from shard FIFOs, including maintenance.
+    std::atomic<uint64_t> groups{0};          // Contiguous runs selected at dispatch.
+    std::atomic<uint64_t> wait_us{0};         // Sum over individual requests, excluding validation.
+    std::atomic<uint64_t> publishes{0};       // Deferred PublishData requests dispatched.
+    std::atomic<uint64_t> batches{0};         // Groups of independent deferred streams.
+    std::atomic<uint64_t> wal_groups{0};      // Actual grouped WAL attempts, excluding receipt retries.
+    std::atomic<uint64_t> overlap_groups{0};  // Following groups started before WAL completion.
+    std::atomic<uint64_t> overlap_jobs{0};    // Descriptors RPCs staged while a WAL was pending.
+    std::atomic<uint64_t> discarded{0};       // Tentative requests discarded with their predecessor.
+    std::atomic<uint64_t> apply_us{0};        // Descriptor validation and staging, once per deferred group.
+    std::atomic<uint64_t> commit_us{0};       // Journal commit attempt, excluding failure recovery.
+    std::atomic<uint64_t> failures{0};        // Groups ending in an ambiguous outcome.
   } scheduling;
   struct Counter {
     std::atomic<uint64_t> calls{0};   // Peer RPCs by operation, including failures.

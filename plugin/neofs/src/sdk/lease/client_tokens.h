@@ -27,9 +27,10 @@ class ClientTokens {
   bool Live(OpenToken key) const { return renewal_.Live(key); }
   Status Start() { return renewal_.Start(runtime_); }
   std::shared_ptr<void> Track(OpenToken key, TokenRenewal::Clock::time_point sent) { return renewal_.Track(key, sent); }
-  ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, Reply&);
-  void Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply, uint64_t segment_bytes) {
-    cache_->Learn(shard, ticket, r, reply, segment_bytes, renewal_);
+  ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, Reply&, MissingRanges* = nullptr);
+  void Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply, uint64_t segment_bytes,
+             std::span<const uint16_t> fetched) {
+    cache_->Learn(shard, ticket, r, reply, segment_bytes, renewal_, fetched);
   }
   void FailedRead(uint16_t shard, const Request& r, std::span<const ReadExtent> failed) {
     if (enabled_) cache_->FailedRead(shard, r, failed);

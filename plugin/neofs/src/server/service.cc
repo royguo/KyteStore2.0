@@ -171,9 +171,20 @@ void Service::Run(Job** jobs, size_t n) noexcept {
   const char* stage = "apply";
   try {
     if (!Healthy()) failure = KYTESTORE_UNAVAILABLE;
-    ChangedInodes published;
+    Publication group;
+    if (publish) {
+      group = std::exchange(ahead_, {});
+      if (!failure) failure = group.failure;
+      if (counters_) apply_us = group.apply_us;
+      for (; group.count < n && !failure;) {
+        StagePublication(*jobs[group.count], group);
+        failure = group.failure;
+      }
+      mutations = group.mutations;
+    }
+    auto& published = group.published;
     size_t individual_until = 0;
-    for (size_t i = 0; i < n && !failure;) {
+    for (size_t i = 0; !publish && i < n && !failure;) {
       std::span<Job*> remaining(jobs + i, n - i);
       const auto writes = i < individual_until ? 0 : WritePrefix(remaining);
       const auto count = writes ? writes : CompatiblePrefix(remaining, config_.read_group_items);
@@ -228,9 +239,11 @@ void Service::Run(Job** jobs, size_t n) noexcept {
       auto expected = directory_->Prefix();
       const auto op = jobs[0]->request.op;
       auto begin = publish && counters_ ? Clock::now() : Clock::time_point{};
-      auto s = directory_->Commit(op == Op::Maintain || op == Op::Transaction ? 0 : mutations);
+      auto s = publish && helpers_.Runtime()
+                   ? CommitPublications(n, mutations)
+                   : directory_->Commit(op == Op::Maintain || op == Op::Transaction ? 0 : mutations);
       if (publish && counters_) {
-        apply_us = micros(begin - dispatched);
+        apply_us += micros(begin - dispatched);
         commit_us = micros(Clock::now() - begin);
       }
       failure = s.code;
@@ -263,7 +276,7 @@ void Service::Run(Job** jobs, size_t n) noexcept {
     failure = KYTESTORE_INTERNAL;
   }
   if (publish && counters_) {
-    if (!mutations) apply_us = micros(Clock::now() - dispatched);
+    if (!mutations) apply_us += micros(Clock::now() - dispatched);
     const auto sample = counters_->batches.fetch_add(1, std::memory_order_relaxed);
     counters_->publishes.fetch_add(n, std::memory_order_relaxed);
     counters_->apply_us.fetch_add(apply_us, std::memory_order_relaxed);
@@ -276,6 +289,11 @@ void Service::Run(Job** jobs, size_t n) noexcept {
                    shard_, n, mutations, wait_us, apply_us, commit_us, failure);
   }
   if (failure) {
+    // Reopening replaces the whole directory, including the private prefix.
+    // Never re-execute dependent requests against the recovered root.
+    discarded_ = ahead_.count;
+    ahead_ = {};
+    if (counters_) counters_->discarded.fetch_add(discarded_, std::memory_order_relaxed);
     // No result in the group can safely expose tentative state, including dependent negative lookups.
     if (!recovered && ready_.exchange(false))
       std::fprintf(stderr,
@@ -415,6 +433,14 @@ Status Service::Maintain(bool* more, bool* contended) {
   return job.code ? Error(job.code) : recovery;
 }
 Status Service::Submit(Job& local, bool* contended) {
+  WalBudget::Reservation reservation;
+  if (budget_ && local.request.op == Op::PublishData && local.request.limit == kDeferred) {
+    size_t blocks;
+    SegmentId id;
+    if (!direct::AlignedBatch::Inspect(local.request.Bytes(), id, blocks)) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (!reservation.Acquire(*budget_, blocks)) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+    // The lease may have expired while admission was parked.
+  }
   std::unique_lock lock(mutex_);
   if (!Healthy() || !directory_) return Error(KYTESTORE_UNAVAILABLE);
   if (local.request.op != Op::Transaction) {
@@ -434,6 +460,7 @@ Status Service::Submit(Job& local, bool* contended) {
   }
   if (counters_) local.enqueued = std::chrono::steady_clock::now();
   queue_.push_back(&local);
+  if (awaiting_jobs_) wal_wake_.notify_all();
   local.wake.wait(lock, [&] { return local.done || queue_.front() == &local; });
   if (!local.done) {
     // A cross-shard rename may temporarily block unrelated file operations.
@@ -460,6 +487,14 @@ Status Service::Submit(Job& local, bool* contended) {
       queue_.pop_front();
       if (i) group[i]->wake.notify_all();
     }
+    for (size_t i = 0; i < discarded_; ++i) {
+      auto* job = queue_.front();
+      queue_.pop_front();
+      job->code = KYTESTORE_OUTCOME_UNKNOWN;
+      job->done = true;
+      job->wake.notify_all();
+    }
+    discarded_ = 0;
     if (!queue_.empty()) queue_.front()->wake.notify_all();
   }
   if (contended) *contended |= !queue_.empty();

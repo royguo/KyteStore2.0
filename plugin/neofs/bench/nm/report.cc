@@ -1,7 +1,7 @@
 #include <sys/resource.h>
 
 #include <algorithm>
-#include <future>
+#include <exception>
 #include <iostream>
 #include <latch>
 #include <sstream>
@@ -24,9 +24,18 @@ static uint64_t Cpu(const rusage& u) {
 
 static Counters Scheduling(const Node& node) {
   const auto& s = node.Scheduling();
-  return {{"jobs", s.jobs},           {"groups", s.groups},          {"queue_us", s.wait_us},
-          {"publishes", s.publishes}, {"publish_groups", s.batches}, {"apply_us", s.apply_us},
-          {"commit_us", s.commit_us}, {"failures", s.failures}};
+  return {{"jobs", s.jobs},
+          {"groups", s.groups},
+          {"queue_us", s.wait_us},
+          {"publishes", s.publishes},
+          {"publish_groups", s.batches},
+          {"apply_us", s.apply_us},
+          {"wal_groups", s.wal_groups},
+          {"overlap_groups", s.overlap_groups},
+          {"overlap_jobs", s.overlap_jobs},
+          {"discarded", s.discarded},
+          {"commit_us", s.commit_us},
+          {"failures", s.failures}};
 }
 static Counters Storage(const std::vector<Stats>& stats) {
   Counters totals;
@@ -38,6 +47,8 @@ static Counters Storage(const std::vector<Stats>& stats) {
     totals["delta_bytes"] += s.delta_bytes;
     totals["page_hits"] += s.page_hits;
     totals["page_reads"] += s.page_reads;
+    totals["read_calls"] += s.read_calls;
+    totals["read_ranges"] += s.read_ranges;
     totals["read_us"] += s.read_us;
     totals["append_us"] += s.append_us;
     totals["sync_us"] += s.sync_us;
@@ -83,41 +94,56 @@ static Counters Measure(Node& node, const Settings& o, std::vector<Stream>& stre
                {"injected_sync_us", o.delays.sync_us}};
   // Snapshot itself uses a FIFO job. Exclude both probes from scheduling
   // counters. No setup, frame generation or thread creation is timed.
-  auto storage = Storage(node.Snapshot());
+  Counters storage;
+  node.OnRuntime([&] { storage = Storage(node.Snapshot()); });
   auto scheduling = Scheduling(node);
-  std::latch ready(streams.size()), start(1), done(streams.size());
-  std::vector<std::future<void>> peers;
-  peers.reserve(streams.size());
-  try {
-    for (auto& stream : streams) {
-      peers.emplace_back(std::async(std::launch::async, [&stream, from, end, &ready, &start, &done] {
-        ready.count_down();
-        start.wait();
-        struct Finish {
-          std::latch& done;  // Signal on failure as well so the control thread can report the exception.
-          ~Finish() { done.count_down(); }
-        } finish{done};
-        stream.Issue(from, end);
-      }));
+  auto waits = node.Budget().Stats().waits;
+  // Only the native driver waits on latches. Issuers park on the start
+  // event so even one Photon worker can admit every stream before timing.
+  std::latch ready(streams.size()), done(streams.size());
+  kytestore::BlobSdkEvent start;
+  std::vector<std::exception_ptr> errors(streams.size());
+  for (size_t i = 0; i < streams.size(); ++i) {
+    const auto posted = node.Runtime().Post([&, i](auto code) noexcept {
+      ready.count_down();
+      try {
+        Check({code, {}}, "start issuer");
+        Check(start.Wait(), "start gate");
+        streams[i].Issue(from, end);
+      } catch (...) {
+        errors[i] = std::current_exception();
+      }
+      done.count_down();
+    });
+    if (!posted.ok()) {
+      start.Signal();
+      done.count_down(streams.size() - i);
+      done.wait();
+      Check(posted, "post issuer");
     }
-  } catch (...) {
-    start.count_down();
-    throw;
   }
   ready.wait();
   node.Timing(o.delays);
   auto cpu = Cpu(Usage());
   auto t = Clock::now();
-  start.count_down();
+  start.Signal();
   done.wait();
   row["elapsed_us"] = std::max<uint64_t>(1, Micros(Clock::now() - t));
   const auto u = Usage();
   row["cpu_us"] = Cpu(u) - cpu;
   row["max_rss_kib"] = u.ru_maxrss;
-  for (auto& f : peers) f.get();
+  for (auto& error : errors)
+    if (error) std::rethrow_exception(error);
+  row["runtime_issuers"] = streams.size();
   node.Timing({});
   Difference(row, Scheduling(node), scheduling);
-  auto after = node.Snapshot();
+  auto budget = node.Budget().Stats();
+  Require(!budget.used, "leaked WAL reservation");
+  row["wal_queue_limit_bytes"] = node.Budget().Bytes();
+  row["wal_queue_peak_bytes"] = budget.peak;
+  row["wal_queue_waits"] = budget.waits - waits;
+  std::vector<Stats> after;
+  node.OnRuntime([&] { after = node.Snapshot(); });
   Difference(row, Storage(after), storage);
   row["meta_bytes"] = row["journal_bytes"] + row["copied_bytes"];
   std::vector<uint64_t> times;
@@ -158,7 +184,9 @@ void Run(const Settings& o) {
   streams.reserve(o.writers);
   for (size_t i = 0; i < o.writers; ++i) streams.emplace_back(node, o, i);
   auto t = Clock::now();
-  for (auto& stream : streams) stream.Prepare();
+  node.OnRuntime([&] {
+    for (auto& stream : streams) stream.Prepare();
+  });
   Counters check{{"setup_us", Micros(Clock::now() - t)}, {"restart", o.restart}};
   std::vector<std::string> rows;
   const auto step = o.interval ? o.interval : o.operations;
@@ -166,23 +194,25 @@ void Run(const Settings& o) {
     auto end = std::min<size_t>(i + step, o.operations);
     rows.push_back(Json(o, "sample", Measure(node, o, streams, i, end)));
   }
-  for (auto& stream : streams) stream.Finish();
-  for (auto& stream : streams) check["verified"] += stream.Verify();
-  if (o.restart) {
-    t = Clock::now();
-    node.Mount();
-    check["remount_us"] = Micros(Clock::now() - t);
-    for (auto& stats : node.Snapshot()) {
-      check["replay_bytes"] += stats.replay_bytes;
-      check["recovery_page_bytes"] += stats.recovery_page_bytes;
+  node.OnRuntime([&] {
+    for (auto& stream : streams) stream.Finish();
+    for (auto& stream : streams) check["verified"] += stream.Verify();
+    if (o.restart) {
+      t = Clock::now();
+      node.Mount();
+      check["remount_us"] = Micros(Clock::now() - t);
+      for (auto& stats : node.Snapshot()) {
+        check["replay_bytes"] += stats.replay_bytes;
+        check["recovery_page_bytes"] += stats.recovery_page_bytes;
+      }
+      for (auto& stream : streams) check["verified_after_restart"] += stream.Verify();
     }
-    for (auto& stream : streams) check["verified_after_restart"] += stream.Verify();
-  }
-  if (o.probe_failures) {
-    node.ProbeFailures();
-    check["failure_probes"] = 2;
-    for (auto& stream : streams) check["verified_after_faults"] += stream.Verify();
-  }
+    if (o.probe_failures) {
+      node.ProbeFailures();
+      check["failure_probes"] = 2;
+      for (auto& stream : streams) check["verified_after_faults"] += stream.Verify();
+    }
+  });
   if (o.tree != "off") streams.front().ReplayTree(rows);
   // A failed check must not leave a successful-looking throughput row.
   for (const auto& row : rows) std::cout << row << '\n';

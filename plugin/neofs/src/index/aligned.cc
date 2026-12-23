@@ -43,7 +43,7 @@ Status FileSystem::InstallAligned(SegmentId id, uint64_t begin, std::span<const 
     std::vector<DataLog::Pending> refs;
     refs.reserve(u.offsets.size());
     for (auto& [block, payload] : u.offsets) refs.push_back({inode, block, {}, &payload});
-    s = files.Install(inode, file, refs, (refs.back().index + 1) * kMaxFileBytes, false);
+    s = files.Install(inode, file, refs, (refs.back().index + 1) * kMaxFileBytes, false, begin);
     if (!s.ok()) return s;
     live += refs.size() * AlignedBatch::kStride;
   }

@@ -18,7 +18,7 @@ namespace neofs {
 // their shard. Quiescing a departing shard never holds the table lock over I/O.
 class ShardManager {
  public:
-  ShardManager(const kytestore::Sdk& sdk, const Config& config, const NodeOptions& node);
+  ShardManager(const kytestore::Sdk& sdk, const Config& config, const NodeOptions& node, uint64_t memory);
   ~ShardManager();
   Status Open(kytestore::PeerOptions options);
   Status Metrics(const FilesystemInfo& info, std::string& text);
@@ -28,8 +28,8 @@ class ShardManager {
   using Clock = std::chrono::steady_clock;
   struct Shard {
     Shard(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c, const components::Fanout& helpers,
-          Telemetry::Scheduling& counters)
-        : backend(sdk, leases, c), service(c, backend, helpers, &counters) {}
+          Telemetry::Scheduling& counters, WalBudget& budget)
+        : backend(sdk, leases, c), service(c, backend, helpers, &counters, &budget) {}
     BlobBackend backend;                        // Released only after the service and the last active RPC have drained.
     std::unique_ptr<space::Registry> registry;  // Only for the mounted shard zero.
     std::mutex sample_mutex;                    // Guards the metrics cache below, never held over a storage call.
@@ -54,6 +54,7 @@ class ShardManager {
   const kytestore::Sdk& sdk_;          // One Blob client and one memory budget for the process.
   const Config& config_;               // Resolved geometry and total cache budget.
   const NodeOptions& node_;            // Validated, sorted preferred shards.
+  WalBudget wal_;                      // Shared admission for every local owner.
   kytestore::BlobSdkRuntime runtime_;  // Borrowed from sdk_ once at Open, also used for local metrics.
   components::Fanout helpers_;         // Constructed once, shared by every preferred and takeover shard.
   kytestore::PeerConnection peer_;     // One CO registration and listener on runtime_.

@@ -89,6 +89,7 @@ class ReadQueue {
   size_t Select(Queue::Iterator it, Queue::Iterator end) const;
   void Run(Queue::Group& jobs);
   void Execute(Queue::Group& jobs);
+  void Complete(Queue::Group& jobs);
   void Launch(Queue::Group& jobs, Request request, uint16_t shard, uint64_t bytes);
   void LaunchHandles(Queue::Group& jobs);
   bool LaunchBatch(Queue::Group& jobs, Inode parent);
@@ -97,7 +98,8 @@ class ReadQueue {
   const InodeClient& ops_;             // Outlives the queue and all worker RPCs.
   Resolve resolve_;                    // Checks handle identity and resolves a path once per compatible group.
   const uint16_t shards_;              // Formatted shard count, also the key for requests covering multiple shards.
-  uint32_t limit_;                     // Maximum point reads to gather for one RPC.
+  const uint16_t small_batch_;         // Fair share for short asynchronous handle reads.
+  const uint32_t limit_;               // Maximum point reads to gather for one RPC.
   std::atomic<uint64_t> grouped_{0};   // Point submissions sharing a group.
   std::atomic<uint64_t> groups_{0};    // Multi-submission groups dispatched.
   std::atomic<uint64_t> rejected_{0};  // Admission failures before any path lookup.
