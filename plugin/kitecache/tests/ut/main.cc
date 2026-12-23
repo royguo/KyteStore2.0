@@ -14,6 +14,7 @@ int main(int argc, char** argv) {
     std::printf("PASS KiteCache %s\n", name.data());
     ran = true;
   };
+  run("resources", ResourceTests);
   run("entry", EntryTests);
   run("follower", FollowerTests);
   run("monitoring", MonitoringTests);

@@ -71,6 +71,24 @@ struct FollowerStats {
   uint64_t fallbacks = 0;            // Requests sent to writer routing after a local failure.
 };
 
+// Local to one KiteCache handle, including its Blob SDK. These limits never enter the namespace descriptor.
+struct ResourceLimits {
+  uint32_t cpu_cores = 4;              // CPU sizing budget, subject to host affinity and quota.
+  uint64_t memory_bytes = 1ULL << 30;  // Managed memory for Blob, Peer exchanges and RocksDB, at least 64 MiB.
+  uint32_t max_inflight_rpcs = 0;      // Physical CS RPC ceiling. Zero uses the SDK plan.
+};
+
+struct ResourcePlan {
+  ResourceLimits limits{};          // Effective limits after host and runtime checks.
+  BlobSdkRuntime::Plan blob{};      // Single Blob runtime used by every bucket and peer on this handle.
+  uint64_t work_bytes = 0;          // Temporary request and reply allowance, in bytes.
+  uint64_t rocksdb_bytes = 0;       // Shared block cache including charged MemTables, in bytes.
+  uint64_t memtable_bytes = 0;      // Per-CF target in bytes, zero on a follower.
+  uint32_t compaction_threads = 0;  // Concurrent compactions across all local buckets, zero on a follower.
+  uint32_t max_calls = 0;           // Concurrent application KV calls, independent of incoming peer handlers.
+  PeerOptions peer{};               // Effective Peer limits. Zero port still requests ephemeral bind.
+};
+
 struct KiteCacheOptions {
   uint64_t capacity_bytes = 0;  // Maximum live key + value bytes. Split evenly, remainder to lowest bucket IDs.
   uint16_t shard_count = 0;     // Required immutable shard count, 1 through 65,535.
@@ -86,10 +104,9 @@ struct KiteCacheOptions {
   uint16_t replica_count = 0;  // Data copies 1..64. Zero selects one for Replica and is required for EC.
   EcLayout ec{};               // EC stripe geometry, zero selects the Blob SDK defaults. Leave empty for Replica.
   // Local writer settings can change on reopen. They do not change the namespace's capacity.
-  uint64_t memtable_bytes = 128ULL << 20;  // Per-CF write buffer target, 64 KiB through 64 GiB.
-  // Soft budget shared by MemTables, blocks, indexes and values. At least 4 MiB and twice memtable_bytes.
-  // Pinned entries and in-flight writes can exceed the budget. Process and transport overhead are separate.
-  uint64_t max_memory_bytes = 512ULL << 20;
+  uint64_t memtable_bytes = 0;  // Zero sizes from the RocksDB share up to 128 MiB. Explicit range 64 KiB..64 GiB.
+  uint64_t max_memory_bytes =
+      0;  // Optional RocksDB sublimit (bytes). Zero uses the remainder of resources.memory_bytes.
   uint64_t sst_bytes = 128ULL << 20;  // SST and separated value file target in bytes, 64 KiB through 64 GiB.
   uint32_t num_levels = 4;            // Total LSM levels including L0, 2..16. A reopen must cover all populated levels.
   Compression compression = Compression::kSnappy;  // Codec for new SST blocks and separated values.
@@ -98,7 +115,7 @@ struct KiteCacheOptions {
   // Only the active writer runs compaction. It uses the writer's CPU and streams directly
   // between Blobs without a local database directory. Deletion-heavy SSTs can trigger earlier.
   uint32_t l0_file_trigger = 8;         // RocksDB L0 compaction threshold per column family, 1..65535 files.
-  uint32_t compaction_threads = 2;      // Concurrent compaction jobs across all buckets on this writer, 1..128.
+  uint32_t compaction_threads = 0;      // Zero sizes from CPU. Explicit writer limit 1..128 across all buckets.
   EvictionOptions eviction{};           // Local writer maintenance, independent of the namespace descriptor.
   HouseCleanerOptions house_cleaner{};  // Reclaim unreachable remote files, independent of TTL and capacity.
   // Periodically publish small writes for followers even if the MemTable never fills. Zero disables this timer.
@@ -109,6 +126,7 @@ struct KiteCacheOptions {
   // Required for writers and readers. Nonempty, distinct IDs in [0, shard_count).
   // Bucket i always belongs to shard i % shard_count. Membership never changes this mapping.
   std::vector<uint16_t> shard_ids;
+  ResourceLimits resources{};  // Per-handle totals, including a caller-supplied SDK at its full configured limits.
 };
 // Estimated current occupancy of a single bucket. All sizes are in bytes.
 struct BucketUsage {
@@ -136,6 +154,11 @@ class KiteCache {
   ~KiteCache();
   KiteCache(const KiteCache&) = delete;
   KiteCache& operator=(const KiteCache&) = delete;
+  // Plan the managed instance offline. No descriptor, services, workers or sockets are touched.
+  static Status PlanResources(const KiteCacheOptions&, ResourcePlan&);
+  Status GetResourcePlan(ResourcePlan&) const;
+  // Own a single SDK sized from the total budget. Coordinator seeds are borrowed only during Initialize.
+  Status Initialize(std::string_view coordinator_endpoints, const KiteCacheOptions&);
   // The caller owns sdk through Close. Serialize Initialize/Close with all uses of this instance.
   // A writer must register and acquire every requested shard. A conflict leaves no partial serving set.
   // Readers may overlap each other and a writer. Only run_as_read_follower selects the reader role.
@@ -192,6 +215,7 @@ class KiteCache {
   Status Flush() const;
 
  private:
+  Status Open(const Sdk* borrowed, std::string_view endpoints, const KiteCacheOptions&);
   struct Instance;
   std::unique_ptr<Instance> instance_;  // Set only after descriptor verification and peer registration.
 };

@@ -50,6 +50,7 @@ target_compile_definitions(rocksdb-kitecache PRIVATE ROCKSDB_NAMESPACE=kitecache
 
 add_library(kitecache STATIC
   src/kitecache.cc
+  src/resources.cc
   src/follower/follower.cc
   src/follower/view.cc
   src/monitoring/metrics.cc

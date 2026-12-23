@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "file_faults.h"
+#include "kytestore/cpp/process_limits.h"
 #include "kytestore/kitecache/kitecache.h"
 #include "kytestore/kitecache/metrics_endpoint.h"
 using namespace kytestore;
@@ -36,7 +37,13 @@ int main(int argc, char** argv) {
   Sdk sdk;
   KiteCache cache;
   KiteCacheOptions o;
-  assert(sdk.Initialize({argv[1], 3000}).ok());
+  // A managed cache must work without any external SDK allocated by its caller.
+  const bool managed = std::string_view(argv[5]) == "managed";
+  if (managed) {
+    assert(kytestore::process::SetLimits({1, 1ULL << 30}).ok());
+  } else {
+    assert(sdk.Initialize({argv[1], 3000}).ok());
+  }
   o.namespace_id = std::stoul(argv[2]);
   o.capacity_bytes = std::stoull(argv[3]);
   o.shard_count = std::stoul(argv[6]);
@@ -150,12 +157,48 @@ int main(int argc, char** argv) {
   if (mode == "block-native") assert(ArmFileFault("block"));
   if (mode == "fail-restore") assert(ArmFileFault("unavailable"));
   if (mode == "fail-refresh") assert(ArmFileFault("directory-refresh-timeout"));
-  auto s = cache.Initialize(sdk, o);
+  // Observe the authoritative directory around a lost Append response during single-bucket repair.
+  const auto current_head = [&] {
+    kytestore_lease_state_t descriptor{}, bucket{};
+    assert(sdk.InspectLease(o.namespace_id, group, descriptor).ok());
+    std::string text;
+    assert(descriptor.head.low && FormatBlobId(descriptor.head, text).ok());
+    assert(sdk.InspectLease(o.namespace_id, "kitecache-bucket/" + text + "/0", bucket).ok());
+    return bucket.head;
+  };
+  BlobId before{};
+  if (mode == "timeout-replacement") {
+    before = current_head();
+    assert(before.low && ArmFileFault(mode));
+  }
+  if (managed) o.resources = {1, 128ULL << 20, 4};
+  if (mode == "over-budget") o.resources.memory_bytes = 512ULL << 20;
+  auto s = managed ? cache.Initialize(argv[1], o) : cache.Initialize(sdk, o);
+  if (mode == "timeout-replacement") {
+    assert(s.code == KYTESTORE_UNAVAILABLE && s.cause_code == KYTESTORE_IO_TIMEOUT);
+    const auto after = current_head();
+    assert(before.high == after.high && before.low == after.low);
+  }
   if (!s.ok()) {
     std::cerr << "initialize ns=" << o.namespace_id << " status=" << s.code << " cause=" << s.cause_code << " "
               << s.message << "\n";
     std::cout << "error " << s.code << std::endl;
     return 0;
+  }
+  ResourcePlan applied;
+  assert(cache.GetResourcePlan(applied).ok());
+  assert(applied.blob.max_memory_bytes + applied.rocksdb_bytes + applied.work_bytes <= applied.limits.memory_bytes);
+  if (managed) {
+    ResourcePlan offline;
+    assert(KiteCache::PlanResources(o, offline).ok());
+    assert(applied.blob.io_threads == 1 && applied.blob.max_inflight_rpcs == 4);
+    assert(applied.rocksdb_bytes == offline.rocksdb_bytes && applied.rocksdb_bytes == (80ULL << 20));
+    assert(applied.compaction_threads == !o.run_as_read_follower);
+    assert(kytestore::process::Available().cpu_cores == 1);
+    assert(kytestore::process::SetLimits({1, 0}).code == KYTESTORE_BUSY);
+    std::string config;
+    assert(cache.GetConfigJson(config).ok());
+    assert(config.find(R"("name":"max-memory-bytes","value":"83886080")") != std::string::npos);
   }
   MetricsEndpoint endpoint;
   BucketUsage usage{11, 22, 66};

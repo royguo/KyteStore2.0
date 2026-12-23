@@ -153,6 +153,26 @@ Status Metrics::Render(Gauges g, const EvictionStats& eviction, const HouseClean
   out.reserve(24000);
   KiteCacheDocument doc(out, ns_, sdk_, shard_);
   doc.Placement(g);
+  {
+    const auto& p = g.plan;
+    doc.Gauge("cpu_cores", p.limits.cpu_cores);
+    doc.Gauge("memory_budget_bytes", p.limits.memory_bytes);
+    doc.Gauge("blob_memory_budget_bytes", p.blob.max_memory_bytes);
+    doc.Gauge("blob_max_inflight_rpcs", p.blob.max_inflight_rpcs);
+    doc.Gauge("blob_io_threads", p.blob.io_threads);
+    doc.Gauge("blob_memory_reserved_bytes", g.blob_reserved_bytes);
+    doc.Gauge("blob_inflight_rpcs", g.blob_rpcs);
+    doc.Gauge("blob_peak_inflight_rpcs", g.peak_blob_rpcs);
+    doc.Gauge("work_budget_bytes", p.work_bytes);
+    doc.Gauge("rocksdb_memory_budget_bytes", p.rocksdb_bytes);
+    doc.Gauge("rocksdb_compaction_threads", p.compaction_threads);
+    doc.Gauge("rocksdb_cache_usage_bytes", g.cache_bytes);
+    doc.Gauge("rocksdb_memtable_usage_bytes", g.memtable_bytes);
+    doc.Gauge("max_calls", p.max_calls);
+    doc.Gauge("active_calls", g.calls);
+    doc.Type("admission_rejections", "counter");
+    doc.Sample("admission_rejections_total", {}, std::to_string(g.rejected));
+  }
   doc.Gauge("active_writer", g.active_writer);
   doc.Gauge("owned_buckets", g.active_writer ? g.owned_buckets : 0);
   doc.Gauge("follower", g.follower);

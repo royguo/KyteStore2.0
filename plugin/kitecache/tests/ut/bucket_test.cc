@@ -980,7 +980,7 @@ static void TestWriterCompactionThreads() {
     kytestore::kitecache::KiteCacheOptions options;
     options.l0_file_trigger = 3;
     options.compaction_threads = limit;
-    kytestore::kitecache::BucketResources shared(options.max_memory_bytes, options.compaction_threads);
+    kytestore::kitecache::BucketResources shared(32u << 20, options.compaction_threads);
     auto probe = std::make_shared<CompactionProbe>(shared, limit);
     BucketStore first(1024, NowMs), second(1024, NowMs);
     for (auto* bucket : {&first, &second}) {
@@ -999,7 +999,7 @@ static void TestWriterCompactionThreads() {
 static void TestAutomaticCompaction() {
   kytestore::kitecache::KiteCacheOptions options;
   options.l0_file_trigger = 3;
-  kytestore::kitecache::BucketResources budget(options.max_memory_bytes, 1);
+  kytestore::kitecache::BucketResources budget(32u << 20, 1);
   now_ms = 100;
   BucketStore db(1 << 20, NowMs), other(1 << 20, NowMs);
   assert(db.Open({}, false, options, &budget).ok() && other.Open({}, false, options, &budget).ok());

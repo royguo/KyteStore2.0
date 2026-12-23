@@ -32,12 +32,12 @@ The driver installs the header, static archives and CMake package under `output/
 
 ## Open a distributed instance
 
-Pass an initialized `kytestore::Sdk` and `kytestore::kitecache::KiteCacheOptions` to `KiteCache::Initialize`. Keep the SDK alive through `Close`. Serialize initialization and shutdown with application calls. An ordinary Blob SDK client opens no peer listener. KiteCache starts its listener, bounded connection pool and route refresh during initialization. Use mutually trusted hosts on a private network.
+Pass Coordinator seeds and `kytestore::kitecache::KiteCacheOptions` to `KiteCache::Initialize`. The cache sizes and owns its Blob SDK. You can also supply an initialized `kytestore::Sdk` and keep it alive through `Close`. Serialize initialization and shutdown with application calls. An ordinary Blob SDK client opens no peer listener. KiteCache starts its listener, bounded connection pool and route refresh during initialization. Use mutually trusted hosts on a private network.
 
 ```cpp
 #include <kytestore/kitecache/kitecache.h>
 
-kytestore::Status Join(const kytestore::Sdk& sdk, uint32_t local_ipv4, uint16_t shard,
+kytestore::Status Join(std::string_view coordinator, uint32_t local_ipv4, uint16_t shard,
                        kytestore::kitecache::KiteCache& cache) {
   kytestore::kitecache::KiteCacheOptions options;
   options.namespace_id = 8;
@@ -45,8 +45,9 @@ kytestore::Status Join(const kytestore::Sdk& sdk, uint32_t local_ipv4, uint16_t 
   options.shard_count = 2;
   options.shard_ids = {shard};
   options.bucket_count = 128;
+  options.resources = {4, 1ULL << 30, 0};  // CPU cores, total managed bytes, automatic CS RPC limit.
   options.peer.advertise_ipv4 = local_ipv4;
-  return cache.Initialize(sdk, options);
+  return cache.Initialize(coordinator, options);
 }
 ```
 
@@ -95,6 +96,33 @@ The writer serves shards 0 and 2. The reader subscribes to 1 and 3. To accept wr
 | No live writer for a shard | Mutations return `UNAVAILABLE` once cached routes expire. Subscribed readers can still use published views. |
 | Writer exits | Start a replacement with explicit IDs after shutdown or lease expiry. No other process changes its list. |
 | One writer grant is lost | All shards on that writer stop serving. The peer stops renewing its Coordinator registration. [Diagnose and restart the writer](#restart-a-stopped-writer). |
+
+## Size one KiteCache instance
+
+`options.resources` applies to one handle and all its Shards and Buckets. Keep `capacity_bytes` separate. It limits live user data in the distributed cache. Reopening with different local resource settings leaves the namespace descriptor and data readable.
+
+| Input | Default | Scope |
+|---|---:|---|
+| `resources.cpu_cores` | 4 | Logical CPUs for sizing Blob workers, Peer handlers and Writer compaction. |
+| `resources.memory_bytes` | 1 GiB | Total managed bytes. Minimum 64 MiB. |
+| `resources.max_inflight_rpcs` | 0 | Automatic physical CS RPC depth across all disks. A positive value sets a ceiling. |
+
+Call `KiteCache::PlanResources(options, plan)` to check the managed configuration offline. It validates the usual geometry, Shard IDs and advertised address. After opening, `GetResourcePlan(plan)` and `GetConfigJson(text)` report the applied limits without network calls. Check host affinity, cgroup v2 quotas and the address-space limit if the effective budget is smaller than requested.
+
+With 4 cores and 1 GiB available, the managed Writer normally gets two Blob IO workers, one concurrent compaction and four Peer handlers. The handlers can wait for IO. Thread count can exceed the CPU budget. Each target can use up to eight lazy TCP connections in this example. The application call window covers local and forwarded operations. Incoming handlers run independently so that peers can serve each other at saturation. Exceeding a window can return `BUSY` before execution.
+
+| Memory share | Managed Writer | Writer borrowing a 512 MiB SDK |
+|---|---:|---:|
+| Blob SDK including transport | 256 MiB | 512 MiB |
+| Request and reply allowance | 128 MiB | 128 MiB |
+| Shared RocksDB cache | 640 MiB | 384 MiB |
+| MemTable target per CF, included in RocksDB | 128 MiB | 96 MiB |
+
+The managed SDK takes one quarter of the total with a 32 MiB minimum. Exchanges get one eighth up to 256 MiB. The remaining memory backs one shared RocksDB block cache. Its write buffer manager charges MemTables to that same cache and starts flushing at half the RocksDB share. A Follower uses the cache for reads and schedules no Writer compactions. A borrowed SDK counts at its full planned allocation on each handle. Budget other handles in the process separately. Reduce the SDK's limits before creating it if they leave too little room. Incompatible settings fail before cache creation or Peer registration.
+
+RocksDB pins, temporary IO, thread stacks, open database state and caller-owned results can increase process memory above these targets. Leave headroom. Use cgroups for process-wide CPU and resident memory isolation. A dedicated Linux application can also call `kytestore::process::SetLimits({4, 2ULL << 30})` from `<kytestore/cpp/process_limits.h>` before starting any threads. Check the returned status. This restricts inherited CPU affinity and lowers the hard virtual address-space limit for the entire process, including the application and RocksDB. Ordinary initialization never applies these process-wide changes.
+
+Inspect `kytestore_kitecache_rocksdb_cache_usage_bytes` against `kytestore_kitecache_rocksdb_memory_budget_bytes`. MemTable usage is already charged to the cache. Compare `active_calls`, `max_calls` and `admission_rejections_total` under the same prefix when diagnosing `BUSY`.
 
 ## Routing and ownership
 
@@ -305,12 +333,12 @@ These settings can change at reopen. All sizes are bytes in the [public options]
 
 | Field | Default | Effect |
 |---|---|---|
-| `memtable_bytes` | 128 MiB | Target per column-family buffer. |
-| `max_memory_bytes` | 512 MiB | Shared soft budget, at least twice the buffer size. Pinned data and in-flight work can exceed it. |
+| `memtable_bytes` | Auto | One quarter of the RocksDB share up to 128 MiB per CF. Overrides must fit half the share. |
+| `max_memory_bytes` | Auto | Optional RocksDB sublimit within the total, at least 4 MiB. |
 | `num_levels` and `sst_bytes` | 4 levels and 128 MiB | L0 through L3 and file size target. Preserve all populated levels on reopen. |
 | `compression` | `Compression::kSnappy` | Compress new data, policy and separated values. `kNone` disables compression. |
 | `blob_threshold_bytes` | 16 KiB | Separate values at or above this size on flush. Zero keeps new values inline. |
-| `l0_file_trigger` and `compaction_threads` | 8 and 2 | L0 threshold per column family and a shared per-writer job limit. RocksDB selects files by overlap and deletion density. |
+| `l0_file_trigger` and `compaction_threads` | 8 and auto | L0 threshold per column family and a shared Writer job limit. Automatic sizing uses one job per four CPU cores, at least one. RocksDB selects files by overlap and deletion density. |
 | `eviction` | 1,000 ms interval and 30,000 ms delete flush interval | Control visits, batch size, watermarks and how often idle deletes request publication. |
 
 ## Recovery and retries

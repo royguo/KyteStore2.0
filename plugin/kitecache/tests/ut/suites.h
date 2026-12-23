@@ -1,6 +1,7 @@
 #pragma once
 
 namespace kytestore::kitecache::tests {
+void ResourceTests();
 void EntryTests();
 void FollowerTests();
 void MonitoringTests();

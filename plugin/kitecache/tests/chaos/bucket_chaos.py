@@ -438,10 +438,17 @@ def exercise_data_plane(start, cluster, new_namespace):
         assert damaged.ask("put k 51") == damaged.ask("flush") == ok
         assert damaged.ask("damage-" + file) == ok
         damaged.crash()
+        if file == "blob":
+            # The replacement directory append succeeds but its receipt times out. The failed
+            # opener checks that the old head is still authoritative before a fresh open retries.
+            failed = start(ns=damaged_ns, shards=1, buckets=1, mode="timeout-replacement")
+            assert failed.line() == ("error", 11)
+            assert failed.p.wait(timeout=8) == 0
         recovered = client(ns=damaged_ns)
         eventually(recovered, "get k", ("get", 2, 0))
         assert recovered.ask("sst-ids") == ("sst",)
         recovered.close()
+    print("PASS replacement timeout leaves the old directory authoritative and a fresh opener repairs it", flush=True)
     recovered = client(ns=damaged_ns)
     assert recovered.ask("put k 53") == ok
     ms = cluster.live["ms"]

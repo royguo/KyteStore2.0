@@ -6,21 +6,25 @@ KiteCache runs a distributed key-value cache inside application processes. Each 
 
 Install the Snappy development package with its CMake config, build the core SDK, then run `./build.sh --plugin kitecache`. The driver compiles and tests the plugin against the installed SDK and installs the static library, public header and CMake package in `output/kitecache/`. When using a host-linked SDK without a package manifest, use the same C++ standard library flags as the application. An ordinary KyteStore build leaves KiteCache disabled.
 
-An application links `KyteStore::kitecache` from `find_package(KiteCache CONFIG REQUIRED)`. Supply both the SDK and KiteCache install prefixes to CMake. The application also needs the Snappy development package. Keep the initialized Blob SDK alive through `KiteCache::Close()`.
+An application links `KyteStore::kitecache` from `find_package(KiteCache CONFIG REQUIRED)`. Supply both the SDK and KiteCache install prefixes to CMake. The application also needs the Snappy development package. Pass Coordinator seeds to let KiteCache size and own a Blob SDK. When supplying an existing SDK, keep it alive through `KiteCache::Close()`.
 
 ```cpp
 #include <kytestore/kitecache/kitecache.h>
 
-kytestore::Status OpenOrders(const kytestore::Sdk& blobs, kytestore::kitecache::KiteCache& cache) {
+kytestore::Status OpenOrders(std::string_view coordinator, kytestore::kitecache::KiteCache& cache) {
   kytestore::kitecache::KiteCacheOptions options;
   options.namespace_id = 1;
   options.capacity_bytes = 1ull << 30;
   options.shard_count = 2;
+  options.shard_ids = {0};
   options.bucket_count = 128;
+  options.resources = {4, 1ULL << 30, 0};  // CPU cores, total managed bytes, automatic CS RPC limit.
   options.peer.advertise_ipv4 = 0x7f000001;  // Loopback for one host. Set a reachable IPv4 for multiple hosts.
-  return cache.Initialize(blobs, options);
+  return cache.Initialize(coordinator, options);
 }
 ```
+
+Use `KiteCache::PlanResources(options, plan)` before connecting. See [resource budgets](../../docs/guides/plugin-kitecache.md#size-one-kitecache-instance) for the Blob, Peer and RocksDB shares and optional process limits.
 
 ## Initialize and route requests
 

@@ -1,6 +1,7 @@
 # Plugin tests are opt-in with KiteCache. The core UT binary never links RocksDB or this plugin.
 add_executable(kitecache_ut
   ut/main.cc
+  ut/resources_test.cc
   ut/follower_test.cc
   ut/monitoring_test.cc
   ut/metrics_endpoint_test.cc
@@ -21,7 +22,7 @@ target_compile_definitions(kitecache_ut PRIVATE ROCKSDB_NAMESPACE=kitecache_engi
 target_compile_features(kitecache_ut PRIVATE cxx_std_20)
 target_compile_options(kitecache_ut PRIVATE -UNDEBUG -fno-rtti)
 set_target_properties(kitecache_ut PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
-foreach(suite entry follower monitoring metrics_endpoint bucket wire ownership placement encoding recovery house_cleaner)
+foreach(suite resources entry follower monitoring metrics_endpoint bucket wire ownership placement encoding recovery house_cleaner)
   add_test(NAME kitecache_${suite} COMMAND kitecache_ut ${suite})
   set_tests_properties(kitecache_${suite} PROPERTIES TIMEOUT 90 LABELS "kitecache;ut")
 endforeach()

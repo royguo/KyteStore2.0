@@ -82,6 +82,11 @@ void RecoveryTests() {
     auto pending = Unpublished({KYTESTORE_OUTCOME_UNKNOWN, "", code});
     assert(!pending.ok() && !ConfirmedFileLoss(pending));
   }
+  // A timeout on the replacement directory precedes the lease-head switch. Preserve the
+  // original head and report a retryable activation failure, never confirmed data loss.
+  const auto timeout = Unpublished({KYTESTORE_OUTCOME_UNKNOWN, "", KYTESTORE_IO_TIMEOUT});
+  assert(timeout.code == KYTESTORE_UNAVAILABLE && timeout.cause_code == KYTESTORE_IO_TIMEOUT);
+  assert(RetryRestore(timeout) && !ConfirmedFileLoss(timeout));
   assert(FileStatus({KYTESTORE_BUSY}).IsBusy());
   assert(FileStatus({KYTESTORE_NO_SPACE}).IsNoSpace());
   assert(FileStatus({KYTESTORE_UNAVAILABLE}).IsTimedOut());

@@ -3,6 +3,7 @@
 #include "descriptor.h"
 #include "kytestore/kitecache/kitecache.h"
 #include "registration.h"
+#include "resources.h"
 #include "suites.h"
 
 namespace kytestore::kitecache::tests {
@@ -22,7 +23,9 @@ static void ReaderBucketLimit() {
   auto normalized = o;
   TopologyScope scope{};
   assert(Descriptor::Prepare(normalized, scope).ok());
-  config = ConfigJson(o, normalized);
+  ResourcePlan plan;
+  assert(SizeResources(normalized, {}, nullptr, plan).ok());
+  config = ConfigJson(o, normalized, plan);
   assert(config.find(R"("name":"replica-count","value":"1")") != config.npos);
   assert(config.find(R"("name":"peer-read-only","value":"true")") != config.npos);
   assert(config.find(R"("name":"peer-route-cache-ms","value":"6000")") != config.npos);
@@ -133,7 +136,7 @@ void EntryTests() {
   options.peer.read_only = false;
   assert(cache.Initialize(blob, options).code == KYTESTORE_CLOSED);
   assert(options.replica_type == ReplicaType::Replica && !options.replica_count);
-  assert(options.memtable_bytes == (128u << 20) && options.max_memory_bytes == (512u << 20));
+  assert(!options.memtable_bytes && !options.max_memory_bytes);
   assert(options.blob_threshold_bytes == (16u << 10) && options.compression == Compression::kSnappy);
   // A closed Blob SDK distinguishes local validation errors from configurations that reach descriptor lookup.
   auto invalid = [&](const KiteCacheOptions& candidate) {
@@ -170,7 +173,7 @@ void EntryTests() {
   for (auto field : {&KiteCacheOptions::l0_file_trigger, &KiteCacheOptions::compaction_threads}) {
     local = options;
     local.*field = 0;
-    invalid(local);
+    if (field == &KiteCacheOptions::l0_file_trigger) invalid(local);
     local.*field = 65536;
     invalid(local);
   }
@@ -196,7 +199,7 @@ void EntryTests() {
   local.sst_bytes = 64u << 10;
   local.compression = Compression::kNone;
   assert(cache.Initialize(blob, local).code == KYTESTORE_CLOSED);
-  assert(options.l0_file_trigger == 8 && options.compaction_threads == 2 &&
+  assert(options.l0_file_trigger == 8 && !options.compaction_threads &&
          options.eviction.delete_flush_interval_ms == 30000);
   local = options;
   local.eviction.keys_per_batch = 65537;

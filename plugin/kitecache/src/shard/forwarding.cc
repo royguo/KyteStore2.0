@@ -29,6 +29,8 @@ Status Shard::LocalUsage(uint32_t bucket, BucketUsage& result) const {
 }
 
 Status Shard::Usage(uint32_t bucket, BucketUsage& result) const try {
+  CallWindow::Permit permit(calls_);
+  if (!permit) return {KYTESTORE_BUSY};
   auto s = LocalUsage(bucket, result);
   if (s.code != KYTESTORE_BUSY) return s;
   // Consult the local routing snapshot only. A peer never forwards again on a stale route.
@@ -112,7 +114,8 @@ Status Shard::Execute(Bucket& bucket, const Request& request, std::string& resul
 
 Status Shard::Apply(const Request& request, std::string& result) {
   const auto started = Metrics::Clock::now();
-  auto s = Route(request, result);
+  CallWindow::Permit permit(calls_);
+  auto s = permit ? Route(request, result) : Status{KYTESTORE_BUSY};
   metrics_.Complete(request.op, s.code, started, s.ok() && request.op == Operation::Exist && result == "0");
   return s;
 }

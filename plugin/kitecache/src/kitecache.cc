@@ -2,12 +2,17 @@
 
 #include "descriptor.h"
 #include "registration.h"
+#include "resources.h"
 #include "shard/shard.h"
 namespace kytestore::kitecache {
 struct KiteCache::Instance {
   ~Instance() {
     if (shard) shard->Stop();  // Reject new peer requests and flush before leaving the Coordinator membership.
   }
+  // Reverse destruction order drains Peer callbacks, then releases buckets, then the managed SDK.
+  std::unique_ptr<Sdk> owned;    // Empty when the application supplies a live SDK.
+  BlobSdkRuntime runtime;        // Retains the one scheduler used by this SDK for local metrics.
+  ResourcePlan plan;             // Applied resource limits, independent of persistent cache geometry.
   std::unique_ptr<Shard> shard;  // Owns the local serving set and lease.
   PeerConnection peer;           // Destroyed before the shard, after its last callback returns.
   std::string config_json;       // Resolved startup options for this handle only.
@@ -45,26 +50,68 @@ Status KiteCache::GetConfigJson(std::string& text) const {
   return {};
 }
 Status KiteCache::GetMetricsText(std::string& text) const {
-  return instance_ ? instance_->shard->Describe(text) : Status{KYTESTORE_CLOSED};
+  if (!instance_) return {KYTESTORE_CLOSED};
+  BlobSdkRuntime::Stats stats{};
+  auto s = instance_->runtime.GetStats(stats);
+  return s.ok() ? instance_->shard->Describe(instance_->plan, stats, text) : s;
 }
 Status KiteCache::GetBucketUsage(uint32_t bucket_id, BucketUsage& usage) const {
   return instance_ ? instance_->shard->Usage(bucket_id, usage) : Status{KYTESTORE_CLOSED};
 }
-Status KiteCache::Initialize(const Sdk& sdk, const KiteCacheOptions& requested) try {
+Status KiteCache::PlanResources(const KiteCacheOptions& requested, ResourcePlan& out) try {
+  auto options = requested;
+  TopologyScope scope{};
+  auto s = Descriptor::Prepare(options, scope);
+  return s.ok() ? SizeResources(options, AvailableResources(), nullptr, out) : s;
+} catch (const std::bad_alloc&) {
+  return {KYTESTORE_OUT_OF_MEMORY};
+}
+Status KiteCache::GetResourcePlan(ResourcePlan& out) const {
+  if (!instance_) return {KYTESTORE_CLOSED};
+  out = instance_->plan;
+  return {};
+}
+Status KiteCache::Initialize(std::string_view endpoints, const KiteCacheOptions& requested) {
+  return Open(nullptr, endpoints, requested);
+}
+Status KiteCache::Initialize(const Sdk& sdk, const KiteCacheOptions& requested) { return Open(&sdk, {}, requested); }
+Status KiteCache::Open(const Sdk* borrowed, std::string_view endpoints, const KiteCacheOptions& requested) try {
   if (instance_) return {KYTESTORE_ALREADY_EXISTS, "cache handle is already open"};
   KiteCacheOptions o = requested;
   TopologyScope scope{};
   auto s = Descriptor::Prepare(o, scope);
   if (!s.ok()) return s;
   auto next = std::make_unique<Instance>();
+  // Validate before touching the namespace. An existing runtime cannot shrink once it has started.
+  BlobSdkRuntime::Stats stats{};
+  if (borrowed) {
+    s = borrowed->GetRuntime(next->runtime);
+    if (s.ok()) s = next->runtime.GetStats(stats);
+    if (!s.ok()) return s;
+  }
+  s = SizeResources(o, AvailableResources(), borrowed ? &stats.plan : nullptr, next->plan);
+  if (!s.ok()) return s;
+  if (!borrowed) {
+    next->owned = std::make_unique<Sdk>();
+    s = next->owned->Initialize(BlobOptions(endpoints, next->plan));
+    if (s.ok()) s = next->owned->GetRuntime(next->runtime);
+    if (s.ok()) s = next->runtime.GetStats(stats);
+    if (!s.ok()) return s;
+    const auto& expected = next->plan.blob;
+    if (stats.plan.max_memory_bytes != expected.max_memory_bytes || stats.plan.io_threads != expected.io_threads ||
+        stats.plan.max_inflight_rpcs != expected.max_inflight_rpcs)
+      return {KYTESTORE_INVALID_ARGUMENT, "Blob runtime limits differ from the KiteCache resource plan"};
+    next->plan.blob = stats.plan;
+  }
+  const auto& sdk = borrowed ? *borrowed : *next->owned;
+  next->config_json = ConfigJson(requested, o, next->plan);
   s = Descriptor(sdk, scope, o).Open(next->descriptor);
   if (!s.ok()) return s;
   // Only peers that agree on the namespace configuration may join this instance.
   std::string identity;
   s = FormatBlobId(next->descriptor, identity);
   if (!s.ok()) return s;
-  next->config_json = ConfigJson(requested, o);
-  next->shard = std::make_unique<Shard>(sdk, next->peer, o, std::move(identity));
+  next->shard = std::make_unique<Shard>(sdk, next->peer, o, std::move(identity), next->plan.max_calls);
   s = next->peer.OpenWithBackgroundRoutes(
       sdk, scope, o.peer,
       [shard = next->shard.get()](uint64_t source, std::string_view req, std::string& out) {

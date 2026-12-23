@@ -50,6 +50,7 @@ enum class Fault {
   Busy,
   RepeatedBusy,
   LostAppend,
+  TimeoutReplacement,
   LostSecondAppend
 };
 static std::atomic<Fault> fault{Fault::None};
@@ -137,6 +138,8 @@ bool ArmFileFault(std::string_view name) {
     fault = Fault::RepeatedBusy;
   else if (name == "lost-second-append")
     fault = Fault::LostSecondAppend;
+  else if (name == "timeout-replacement")
+    fault = Fault::TimeoutReplacement;
   else if (name == "lost-append")
     fault = Fault::LostAppend;
   else if (name == "directory-refresh-timeout")
@@ -261,6 +264,8 @@ extern "C" kytestore_blob_status_t __wrap_kytestore_blob_append_with_timeout(kyt
     mode = Fault::LostSecondAppend;
     if (result->offset && fault.compare_exchange_strong(mode, Fault::None))
       return {KYTESTORE_OUTCOME_UNKNOWN, KYTESTORE_IO_ERROR};
+    mode = Fault::TimeoutReplacement;
+    if (fault.compare_exchange_strong(mode, Fault::None)) return {KYTESTORE_OUTCOME_UNKNOWN, KYTESTORE_IO_TIMEOUT};
     mode = Fault::LostAppend;
     if (fault.compare_exchange_strong(mode, Fault::None)) return {KYTESTORE_OUTCOME_UNKNOWN, KYTESTORE_IO_ERROR};
   }

@@ -104,7 +104,7 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
         log = stack.enter_context((work / "clients.log").open("a"))
 
         def start(cap=1048576, ns=1, role="writer", mode="open", shards=2, buckets=128,
-                  copies=0, layout="replica", memtable=128 << 20, memory=512 << 20, threshold=16 << 10, eviction=(), ids=None,
+                  copies=0, layout="replica", memtable=0, memory=0, threshold=16 << 10, eviction=(), ids=None,
                   max_open_buckets=None):
             # Each test deployment supplies its exact shard list, including single-process fixtures.
             placement = range(shards) if ids is None else ids
@@ -135,6 +135,37 @@ def exercise(core, probe, work, large_files, forwarding, recovery, house_cleaner
             exercise_large_files(start, new_namespace)
             return
 
+        if not (forwarding or recovery or house_cleaner or follower):
+            ns = new_namespace()
+            # Fail before descriptor creation, then open different geometry on the same namespace.
+            assert start(ns=ns, mode="over-budget", shards=1, buckets=1).line() == ("error", 1)
+            owner = start(ns=ns, mode="managed", shards=2, buckets=8)
+            opened = owner.line()
+            assert opened[0] == "open", opened
+            for i in range(32):
+                assert owner.ask(f"put sample{i} {i}") == ("status", 0)
+            stats = owner.metrics(f'namespace_id="{ns}",sdk_id="{opened[3]}",shard_id="0"')
+            assert stats("memory_budget_bytes") == 128 << 20
+            assert stats("rocksdb_memory_budget_bytes") == 80 << 20
+            assert stats("blob_memory_budget_bytes") == 32 << 20
+            assert stats("work_budget_bytes") == 16 << 20
+            assert 0 < stats("blob_memory_reserved_bytes") <= stats("blob_memory_budget_bytes")
+            assert 0 <= stats("blob_peak_inflight_rpcs") <= stats("blob_max_inflight_rpcs") == 4
+            assert stats("max_calls") == 4 and stats("active_calls") == 0
+            assert stats("rocksdb_compaction_threads") == 1 and stats("rocksdb_memtable_usage_bytes") > 0
+            assert owner.ask("flush") == ("status", 0)
+            replica = start(ns=ns, mode="managed", role="follower", shards=2, buckets=8)
+            assert replica.line()[1:3] == opened[1:3]
+            wait_for(replica, "get sample1", lambda v: v == ("get", 0, 1))
+            replica.close()
+            owner.close()
+            # Resource limits are local. Reopen all buckets with a borrowed SDK and different settings.
+            owner = start(ns=ns, shards=2, buckets=8)
+            assert owner.line()[1:3] == opened[1:3]
+            for i in range(32):
+                assert owner.ask(f"get sample{i}") == ("get", 0, i)
+            owner.close()
+            print("PASS managed writer and follower budgets, rejected startup and borrowed SDK reopen", flush=True)
         if not forwarding and not recovery and not house_cleaner:
             exercise_followers(start, new_namespace, cluster)
         if follower:

@@ -69,12 +69,12 @@ Status Descriptor::Prepare(KiteCacheOptions& o, TopologyScope& out) {
     if (o.shard_count != 1 || o.bucket_count != 1) return {KYTESTORE_UNSUPPORTED, "clean start requires one bucket"};
   }
   if (!NormalizeProtection(o)) return {KYTESTORE_INVALID_ARGUMENT, "invalid cache redundancy policy"};
-  if (o.memtable_bytes < (64U << 10) || o.memtable_bytes > (64ULL << 30) || o.max_memory_bytes < (4U << 20) ||
-      o.max_memory_bytes > SIZE_MAX / 4 || o.memtable_bytes > o.max_memory_bytes / 2 ||
-      o.blob_threshold_bytes > UINT32_MAX)
+  if ((o.memtable_bytes && o.memtable_bytes < (64U << 10)) || o.memtable_bytes > (64ULL << 30) ||
+      (o.max_memory_bytes && (o.max_memory_bytes < (4U << 20) || o.memtable_bytes > o.max_memory_bytes / 2)) ||
+      o.max_memory_bytes > SIZE_MAX / 4 || o.blob_threshold_bytes > UINT32_MAX)
     return {KYTESTORE_INVALID_ARGUMENT, "invalid cache memory or value separation settings"};
-  if (!o.l0_file_trigger || o.l0_file_trigger > UINT16_MAX || !o.compaction_threads || o.compaction_threads > 128 ||
-      o.num_levels < 2 || o.num_levels > kMaxLevels || o.sst_bytes < (64U << 10) || o.sst_bytes > (64ULL << 30) ||
+  if (!o.l0_file_trigger || o.l0_file_trigger > UINT16_MAX || o.compaction_threads > 128 || o.num_levels < 2 ||
+      o.num_levels > kMaxLevels || o.sst_bytes < (64U << 10) || o.sst_bytes > (64ULL << 30) ||
       (o.compression != Compression::kNone && o.compression != Compression::kSnappy))
     return {KYTESTORE_INVALID_ARGUMENT, "invalid cache compaction settings"};
   const auto& cleaner = o.house_cleaner;
