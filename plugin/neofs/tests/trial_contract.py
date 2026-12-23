@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 import trial
+import file_matrix as files
 from counters import Counters
 from trial_report import UNIT, percentile, summarize, validate
 
@@ -23,6 +24,85 @@ def rows():
                        direct_write_bytes=amount, direct_publishes=1, direct_syncs=1, direct_appends=1,
                        direct_metadata_bytes=100, direct_append_us=1, direct_sync_us=1, direct_publish_us=1,
                        max_us=34, total_us=(client+1)*33, peer_rpcs=1, extent_cache_hits=0, extent_cache_misses=1)
+
+
+class FileMatrix(unittest.TestCase):
+    def setUp(self):
+        self.plans = list(files.matrix(24, 2, 16, 10, "contract", 1))
+        self.example = self.plans[0]
+
+    def test_complete_matrix_and_distinct_files(self):
+        for engine, modes in (("neofs", (*files.CASES, "verify")), ("kytestore", files.CASES[:3])):
+            for b in files.BLOCKS:
+                parts = [p for p in self.plans if p["engine"] == engine and p["block"] == b]
+                self.assertEqual([p["mode"] for p in parts], list(modes))
+                self.assertEqual(len({p["dataset"] for p in parts}), 1)
+                self.assertTrue(all(p["mib"] == 256 and p["replicas"] == 3 for p in parts))
+                runs = [files.command(parts[0], Path("."), "co", "ip", i, 7000) for i in range(2)]
+                self.assertNotEqual(runs[0][0][2], runs[1][0][2])
+                for i, (cmd, env) in enumerate(runs):
+                    self.assertIn("file-append", cmd)
+                    self.assertEqual(cmd[-1], "7000")
+                    self.assertEqual(env["NEOFS_BENCH_RANDOM_SEED"], str(7289 + 12*i))
+                    self.assertEqual(env["NEOFS_BENCH_WRITES_PER_FILE"], str((256 << 20) // b))
+
+    def test_baseline_and_independent_rounds(self):
+        plans = list(files.matrix(48, 4, 8, 10, "repeat", 3))
+        self.assertEqual(len(plans), 48)
+        self.assertEqual(len({p["dataset"] for p in plans}), 12)
+        self.assertEqual([plans[i]["engine"] for i in (0, 16, 32)], ["neofs", "kytestore", "neofs"])
+        cases = {(p["engine"], p["block"], p["mode"]): p for p in plans}
+        self.assertEqual(cases["neofs", 4096, "random"]["depth"], 64)
+        self.assertEqual(cases["kytestore", 4096, "random"]["pack"], 8)
+        raw64 = cases["kytestore", 65536, "random"]
+        self.assertEqual((raw64["pack"], raw64["depth"], raw64["connections"]), (1, 1, 6))
+        rows = [dict(case=p, iops=rate, mib_s=rate, p99_us=rate)
+                for p, rate in zip(plans, [100]*16 + [900]*16 + [200]*16)]
+        summary = files.summarize(rows, 3)
+        self.assertEqual(len(summary), 14)
+        self.assertTrue(all((r["min_iops"], r["iops"], r["max_iops"]) == (100, 200, 900)
+                            for r in summary))
+        for bad in (rows[:-1], [r for r in rows if r["case"]["mode"] != "verify"],
+                    [r for r in rows if r["case"]["mode"] != "overwrite"], rows + [rows[0]]):
+            with self.assertRaises(ValueError):
+                files.summarize(bad, 3)
+
+    def test_batched_ranges_and_cpu_mask(self):
+        p = dict(self.example, engine="kytestore", mode="random", pack=8, seconds=1)
+        row = dict(io_bytes=4096, ops=16, hist=[0, 2] + [0]*510, start_ms=1000,
+                   elapsed_us=1000000, client_cpu_us=350000)
+        self.assertEqual(files.combine(p, [row, row])["iops"], 32)
+        with self.assertRaises(ValueError):
+            files.combine(p, [row, dict(row, ops=2)])
+        with self.assertRaises(ValueError):
+            files.cpu_selection([2, 4], 3)
+        self.assertEqual(set(files.cpu_selection([2, 4], 2)), {2, 4})
+
+    def test_invalid_layouts(self):
+        for bad in (dict(files=25), dict(files=0), dict(files=256, clients=2),
+                    dict(clients=0), dict(depth=0), dict(depth=129), dict(cores=0), dict(block=8192),
+                    dict(pack=3), dict(mib=257), dict(dataset="../other"), dict(replicas=1),
+                    dict(engine="kytestore", mode="overwrite")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                files.validate({**self.example, **bad})
+
+    def test_count_wall_time_once_and_reject_partial_results(self):
+        p = dict(self.example, files=2)
+        ops = (256 << 20) // p["block"]
+        row = dict(io_bytes=p["block"], ops=ops, hist=[0, ops] + [0]*510, start_ms=1000,
+                   elapsed_us=1000000, client_cpu_us=750000, async_writes=ops)
+        second = dict(row, start_ms=1050, elapsed_us=1950000, hist=[0, 0, ops] + [0]*509)
+        result = files.combine(p, [row, second])
+        self.assertEqual((result["iops"], result["bytes"], result["p99_us"]), (ops, 512 << 20, 2))
+        for bad in (dict(start_ms=1101), dict(ops=ops-1), dict(async_writes=ops-1), dict(hist=[0]*512),
+                    dict(queue_rejected=1), dict(direct_errors=1), dict(elapsed_us=0),
+                    dict(bytes=4095), dict(calls=ops-1)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                files.combine(p, [row, {**second, **bad}])
+        with self.assertRaises(ValueError):
+            files.combine(p, [row])
+        with self.assertRaises(ValueError):
+            files.combine(dict(p, mode="random"), [row, second])
 
 
 class Trial(unittest.TestCase):
@@ -156,6 +236,16 @@ kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
         records[0]["io_bytes"] = 8192
         with self.assertRaisesRegex(ValueError, "invalid random"):
             validate(records[0])
+
+    def test_single_file_window(self):
+        config = json.loads(trial.PROFILE.read_text())
+        for phase in config["phases"][:4]:
+            phase["jobs"] = 1
+        config["phases"][0]["depth"] = 4096
+        self.assertEqual(trial.plan(config)["windows"][0]["outstanding_per_host"], config["processes"] * 4096)
+        config["phases"][0]["depth"] = 4097
+        with self.assertRaisesRegex(ValueError, "invalid SDK admission"):
+            trial.plan(config)
 
     def test_read_depth(self):
         config = json.loads(trial.PROFILE.read_text())
