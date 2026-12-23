@@ -18,6 +18,22 @@ static void RpcLabels() {
     }
   }
 }
+static void WithdrawSample() {
+  space::Registry registry(1, 0, 3000);
+  Sample value = Sample::From(0, 5, 1, {});
+  auto update = [&] { return registry.Update({&value, 1}, 10); };
+  CHECK(update() && registry.Snapshot(10).Complete());
+  registry.Withdraw(0, 5);
+  CHECK(!registry.Snapshot(10).reported_shards);
+  ++value.sequence;
+  CHECK(!update() && !registry.Snapshot(11).Complete());
+  value.fence = 6;
+  value.sequence = 1;
+  CHECK(update());
+  registry.Withdraw(0, 5);
+  CHECK(registry.Snapshot(12).Complete());
+}
+
 static void Reports() {
   space::Registry registry(2, 100, 3000);
   auto empty = registry.Snapshot(1);
@@ -157,6 +173,7 @@ static void AccountFiles(bool verify) {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::WithdrawSample();
   using namespace neofs::test;
   RpcLabels();
   Reports();

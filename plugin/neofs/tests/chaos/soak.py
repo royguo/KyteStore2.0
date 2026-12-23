@@ -39,6 +39,9 @@ def exercise(args, work):
         stack.callback(cluster.close)
         cluster.bootstrap()
         budget = ["--cpus=2" if args.limited else "--cpus=4", "--memory-mib=1024"]
+        if args.shard_isolation:
+            from shard_isolation import exercise_isolation
+            return exercise_isolation(args, stack, work, env, cluster, budget, stop)
         subprocess.run([args.build.resolve() / "neofs_metaserver", "mkfs", "--coordinator=" + cluster.address, *budget,
                         "--shards=2", f"--segment-bytes={args.segment_bytes}",
                         f"--segments={args.segments}"],
@@ -372,6 +375,8 @@ def main():
     parser.add_argument("--deltas", choices=("on", "off"), default="on")
     parser.add_argument("--interrupt-ingest", action="store_true",
                         help="also kill an owner with concurrent imports pending and reconcile all names")
+    parser.add_argument("--shard-isolation", action="store_true",
+                        help="lose individual MS grants while two sibling shards serve IO in the same NM")
     parser.add_argument("--writer-rounds", type=int, default=0,
                         help="exercise asynchronous writers, publication failures, takeover and cold verification")
     parser.add_argument("--stream-rounds", type=int, default=0,
@@ -381,6 +386,8 @@ def main():
     parser.add_argument("--seed", type=int, default=192)
     parser.add_argument("--report", type=Path, help="new JSON lines report, defaults to stdout")
     args = parser.parse_args()
+    if args.shard_isolation and (args.writer_rounds or args.stream_rounds):
+        parser.error("choose one dedicated fault scenario")
     if not 0 <= args.writer_rounds <= 16 or (args.writer_rounds and
             (args.stream_rounds or not 1 << 20 <= args.segment_bytes <= 4 << 20)):
         parser.error("use 1..16 writer rounds, 1..4 MiB segments and no stream rounds")
@@ -391,7 +398,7 @@ def main():
     if not 0 <= args.per_mille <= 1000:
         parser.error("choose --per-mille in [0, 1000]")
     try:
-        args.plan = [] if (args.stream_rounds or args.writer_rounds) else schedule(args.seconds, args.interval, args.faults.split(","), args.seed, args.jitter_ms)
+        args.plan = [] if (args.shard_isolation or args.stream_rounds or args.writer_rounds) else schedule(args.seconds, args.interval, args.faults.split(","), args.seed, args.jitter_ms)
     except ValueError as error:
         parser.error(str(error))
     if args.report and args.report.exists():

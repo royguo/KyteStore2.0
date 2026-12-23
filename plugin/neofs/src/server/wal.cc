@@ -21,7 +21,9 @@ Status Service::CommitPublications(size_t count, uint32_t mutations) {
   // there is no second unbounded queue or coroutine parked on an idle shard.
   bool started = false, done = false;
   Status result;
-  auto write = [&] { return directory_->WritePublication(std::move(frame)); };
+  auto write = [&] {
+    return Healthy() ? directory_->WritePublication(std::move(frame)) : Error(KYTESTORE_UNAVAILABLE);
+  };
   if (frame.RequiresCheckpoint()) {
     result = write();
   } else {
@@ -62,6 +64,7 @@ Status Service::CommitPublications(size_t count, uint32_t mutations) {
         if (job->revoked || job->request.op != Op::PublishData || job->request.limit != kDeferred ||
             policy_.PublicationPrefix(queue_, count) <= ahead_.count)
           break;
+        ++claimed_;  // Withdraw must retain the borrowed descriptor until the leader rejoins.
         lock.unlock();
         const auto start = counters_ ? Clock::now() : Clock::time_point{};
         try {
@@ -79,6 +82,7 @@ Status Service::CommitPublications(size_t count, uint32_t mutations) {
       wal_wake_.wait(lock, [&] { return done; });
     }
   }
+  if (result.ok() && !Healthy()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
   if (result.ok()) directory_->CompletePublication(mutations);
   return result;
 }

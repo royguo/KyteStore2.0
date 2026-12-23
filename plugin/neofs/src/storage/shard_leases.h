@@ -30,19 +30,23 @@ class ShardLeases {
   ShardLeases(const kytestore::Sdk& sdk, uint16_t ns, uint32_t ttl_ms);
   ~ShardLeases();
   static int64_t Now();
+  // A failed RPC has no trustworthy per-shard outcomes. Stop the registration
+  // even if it also owns grants in a different renewal batch.
+  kytestore_status_t Failure() const { return failure_.load(); }
   Token Watch(uint16_t shard, const std::string& resource, const kytestore_lease_state_t& grant, int64_t deadline);
 
  private:
   void Run();
   bool Wait(std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline);
   void Refresh(std::span<const Token> tokens);
-  const kytestore::Sdk& sdk_;                        // Process-wide SDK outlives the heartbeat.
-  const uint16_t ns_;                                // Shared business namespace.
-  const uint32_t ttl_ms_;                            // Common MS TTL required for batched renewal.
-  std::mutex mutex_;                                 // Protects the registry and shutdown, never held over MS RPC.
-  kytestore::BlobSdkCondition wake_;                 // Interrupts periodic waits and serialization backoff.
-  bool stopped_ = false;                             // No further renewal attempts during shutdown.
-  std::map<uint16_t, std::weak_ptr<Grant>> grants_;  // At most one current incarnation per shard.
+  const kytestore::Sdk& sdk_;         // Process-wide SDK outlives the heartbeat.
+  const uint16_t ns_;                 // Shared business namespace.
+  const uint32_t ttl_ms_;             // Common MS TTL required for batched renewal.
+  std::mutex mutex_;                  // Protects the registry and shutdown, never held over MS RPC.
+  kytestore::BlobSdkCondition wake_;  // Interrupts periodic waits and serialization backoff.
+  std::atomic<kytestore_status_t> failure_{KYTESTORE_OK};  // Sticky across subsequent batches.
+  bool stopped_ = false;                                   // No further renewal attempts during shutdown.
+  std::map<uint16_t, std::weak_ptr<Grant>> grants_;        // At most one current incarnation per shard.
   components::RuntimeLoop worker_;  // Sole renewal issuer, including while a newly acquired shard recovers.
 };
 }  // namespace neofs

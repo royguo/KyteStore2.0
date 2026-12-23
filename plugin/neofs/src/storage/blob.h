@@ -11,6 +11,10 @@ class BlobBackend final : public LeasedBackend {
   ~BlobBackend() override;
   Status Acquire(uint64_t owner) override;
   bool Live() const override;
+  // Invalidate the exact watched grant. A late renewal cannot rearm it.
+  void Invalidate() {
+    if (token_) token_->expires = 0;
+  }
   uint64_t Fence() const { return grant_.fence; }
   uint64_t PhysicalBytes(uint64_t length) const override;
   SweepStats Sweeps() const override { return sweeps_; }

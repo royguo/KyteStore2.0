@@ -147,7 +147,9 @@ Status Store::Switch(std::string_view manifest, std::string_view suffix) {
   e.bytes += suffix;
   std::unique_ptr<Segment> fresh;
   if (auto s = backend_.Create(fresh); !s.ok()) return s;
+  if (!backend_.OwnsShard()) return Error(KYTESTORE_UNAVAILABLE);
   if (auto s = AppendBytes(*fresh, e.bytes); !s.ok()) return s;
+  if (!backend_.OwnsShard()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
   if (auto s = fresh->Sync(); !s.ok()) return s;
   if (head_) head_->Freeze();
   // PublishHead is the sole authority for both metadata and data reclamation.
@@ -189,14 +191,19 @@ void Store::Protect(const std::map<SegmentId, bool>& catalog, const std::map<Seg
 Status Store::Commit(std::string_view frame) {
   if (!active_ || frame.size() > config_.capacity - head_->Size()) return Error(KYTESTORE_NO_SPACE);
   auto start = Micros();
+  if (!backend_.OwnsShard()) return Error(KYTESTORE_UNAVAILABLE);
   auto s = AppendBytes(*head_, frame);
   stats_.append_us += Micros() - start;
   if (!s.ok()) return s;
   ++stats_.appends;
+  if (!backend_.OwnsShard()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
   start = Micros();
   s = head_->Sync();
   stats_.sync_us += Micros() - start;
   if (!s.ok()) return s;
+  // A delayed successful WAL completion must never release tentative
+  // protection for GC or advance our witness after losing this grant.
+  if (!backend_.OwnsShard()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
   // An oversized FIFO group can checkpoint immediately on return, before
   // Tree::Commit returns to Index. Its new head must see the post-WAL set.
   for (auto id : drop_data_) data.erase(id);

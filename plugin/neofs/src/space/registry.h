@@ -20,11 +20,23 @@ class Registry {
       const auto& last = slot.sample;
       // A duplicate must not reset the stale timer. A new grant starts at sequence one.
       if (s.fence < last.fence || (s.fence == last.fence && s.sequence <= last.sequence)) continue;
-      slot = {s, now_ms};
+      slot = {false, s, now_ms};
       ++accepted;
     }
     if (accepted) valid_ = false;
     return accepted;
+  }
+
+  // Shard zero can immediately withdraw a failed colocated sample. Keep
+  // its fence so an already queued report cannot make totals complete again.
+  void Withdraw(uint16_t shard, uint64_t fence) {
+    std::lock_guard lock(mutex_);
+    if (shard >= slots_.size() || !fence || slots_[shard].sample.fence > fence) return;
+    auto& slot = slots_[shard];
+    slot.sample.fence = fence;
+    slot.sample.sequence = UINT64_MAX;
+    slot.withdrawn = true;
+    valid_ = false;
   }
 
   SpaceUsage Snapshot(uint64_t now_ms) {
@@ -42,7 +54,7 @@ class Registry {
     out.stale_after_ms = stale_ms_;
     expires_ = UINT64_MAX;
     for (const auto& slot : slots_) {
-      if (!slot.sample.fence) continue;
+      if (!slot.sample.fence || slot.withdrawn) continue;
       const auto age = now_ms - std::min(now_ms, slot.received);
       ++out.reported_shards;
       if (age >= stale_ms_)
@@ -59,8 +71,9 @@ class Registry {
 
  private:
   struct Slot {
-    Sample sample;          // Last accepted absolute counters.
-    uint64_t received = 0;  // Monotonic milliseconds on this NM only.
+    bool withdrawn = false;  // Tombstone applies only to this or an older fence.
+    Sample sample;           // Last accepted absolute counters.
+    uint64_t received = 0;   // Monotonic milliseconds on this NM only.
   };
   std::mutex mutex_;         // No network or storage under the lock.
   std::vector<Slot> slots_;  // One entry per formatted shard.

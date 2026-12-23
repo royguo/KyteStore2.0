@@ -124,6 +124,21 @@ void ShardManager::Retire(uint16_t id) {
   // A concurrent handler still holds its own reference. The MS grant stays
   // exclusive until that reference drains or the grant expires.
 }
+void ShardManager::Isolate(uint16_t id, uint64_t fence, const char* reason, kytestore_status_t error) {
+  std::shared_ptr<Shard> retired;
+  {
+    std::lock_guard lock(table_);
+    if (!isolation_.Block(id)) return;
+    retired.swap(shards_[id]);
+    if (retired) retired->backend.Invalidate();
+  }
+  // No table lock, no waiting on a remote directory confirmation. In-flight
+  // handlers retain their own reference, including any outstanding WAL IO.
+  if (retired) retired->service.Withdraw();
+  if (auto zero = Lookup(0)) zero->registry->Withdraw(id, fence);
+  std::fprintf(stderr, "NeoFS shard isolated namespace=%u shard=%u peer=%lu fence=%lu reason=%s status=%d\n",
+               config_.options.namespace_id, id, info_.sdk_id, fence, reason, error);
+}
 Status ShardManager::Mount(uint16_t id, bool preferred) {
   Config c = config_;
   c.shard = id;
@@ -140,7 +155,14 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
         return Call(static_cast<uint16_t>(inode), {Op::CheckDirectory, inode}, reply);
       },
       [this](uint16_t target, const Request& req, Reply& reply) { return Call(target, req, reply); });
-  if (!s.ok()) return s;
+  if (!s.ok()) {
+    // A corrupt checkpoint identified after successful acquisition belongs
+    // to this shard. Never quarantine an ordinary BUSY mount or a bootstrap
+    // error from the shared SDK.
+    if (local->backend.Live() && (s.code == KYTESTORE_CORRUPTION || s.code == KYTESTORE_CRC_FAILED))
+      Isolate(id, local->backend.Fence(), "replay", s.code);
+    return s;
+  }
   // Acquiring the MS lease is the eviction barrier. Recheck placement after
   // potentially slow checkpoint replay, before publishing the service.
   selected = routes_.Owner(id, target);
@@ -187,14 +209,16 @@ Status ShardManager::Reconcile() {
   // temporary owners to exchange shards without waiting on each other.
   for (size_t i = 0; i < shards_.size(); ++i) {
     if (next.Owner(i).sdk_id == info_.sdk_id) continue;
-    if (shards_[i]) Retire(i);
+    // Let Tick record a failed grant even when placement changed on the
+    // same pass. A later vacancy must not resurrect this incarnation.
+    if (shards_[i] && shards_[i]->service.Healthy()) Retire(i);
     retry_[i] = {};
   }
   const auto now = Clock::now();
   // Recheck membership and give GC a turn between recovery batches.
   unsigned mounts = 0;
   for (size_t i = 0; i < shards_.size() && mounts < 16; ++i) {
-    if (shards_[i] || next.Owner(i).sdk_id != info_.sdk_id) continue;
+    if (shards_[i] || next.Owner(i).sdk_id != info_.sdk_id || isolation_.Blocked(i)) continue;
     const bool preferred = next.Preferred(i);
     // Let concurrent starters register their own slots before opening
     // temporary journals. A missing heartbeat alone never breaks an MS lease.
@@ -206,6 +230,7 @@ Status ShardManager::Reconcile() {
       retry_[i] = {};
       continue;
     }
+    if (isolation_.Blocked(i)) continue;
     ++telemetry_.deferred;
     std::fprintf(stderr, "NeoFS mount deferred shard=%zu peer=%lu preferred=%d status=%d cause=%d\n", i, info_.sdk_id,
                  preferred, s.code, s.cause_code);
@@ -233,6 +258,11 @@ void ShardManager::Maintain(uint16_t id, Shard& shard) {
                    (more ? (contended ? 20ms : 2ms) : std::chrono::milliseconds(config_.gc_ms ? config_.gc_ms : 1000));
 }
 Status ShardManager::Tick(std::chrono::milliseconds& delay) {
+  if (auto error = leases_.Failure()) {
+    std::fprintf(stderr, "NeoFS ownership lost shard=%u peer=%lu batch_status=%d\n", config_.shard, info_.sdk_id,
+                 error);
+    return Error(error);
+  }
   if (Clock::now() >= refresh_) {
     auto s = Reconcile();
     if (!s.ok()) {
@@ -244,20 +274,32 @@ Status ShardManager::Tick(std::chrono::milliseconds& delay) {
   }
   auto deadline = Clock::now() + 100ms;
   due_.clear();
+  size_t healthy = 0;
+  uint16_t last = config_.shard;
   for (size_t i = 0; i < shards_.size(); ++i) {
     if (!shards_[i]) continue;
     if (!shards_[i]->service.Healthy()) {
-      // A lost grant is terminal for this registration. Do not let an old
-      // instance reacquire under the same identity and revive cached tokens.
-      std::fprintf(stderr, "NeoFS ownership lost shard=%zu peer=%lu fence=%lu\n", i, info_.sdk_id,
-                   shards_[i]->backend.Fence());
-      return Error(KYTESTORE_UNAVAILABLE);
+      const auto error = shards_[i]->service.Failure();
+      if (auto common = leases_.Failure(); common || !ShardIsolation::Local(error)) {
+        std::fprintf(stderr, "NeoFS ownership lost shard=%zu peer=%lu status=%d batch_status=%d\n", i, info_.sdk_id,
+                     error, common);
+        return Error(common ? common : error);
+      }
+      auto& backend = shards_[i]->backend;
+      last = i;
+      Isolate(i, backend.Fence(), backend.Live() ? "journal" : "lease", error ? error : KYTESTORE_UNAVAILABLE);
+      continue;
     }
+    ++healthy;
     auto next = shards_[i]->maintain;
     if (next <= Clock::now())
       due_.push_back(i);
     else
       deadline = std::min(deadline, next);
+  }
+  if (isolation_.StopNode(healthy)) {
+    std::fprintf(stderr, "NeoFS ownership lost shard=%u peer=%lu reason=no_healthy_shards\n", last, info_.sdk_id);
+    return Error(KYTESTORE_UNAVAILABLE);
   }
   // Tick alone changes ownership. Join before reconciliation can retire
   // a shard. Borrow spare shared lanes without allocating a pool per shard.

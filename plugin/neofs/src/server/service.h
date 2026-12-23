@@ -30,7 +30,11 @@ class Service {
   using ConfirmRemote = std::function<Status(Inode)>;
   using SendCommand = std::function<Status(uint16_t, const Request&, Reply&)>;
   Status Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchange = {});
+  // The manager holds one shared reference per call. Withdraw closes
+  // admission without waiting for storage or a suspended peer confirmation.
+  void Withdraw();
   void Stop();
+  kytestore_status_t Failure() const { return failure_.load(); }
   Status Snapshot(Stats& out);
   Status Maintain(bool* more = nullptr, bool* contended = nullptr);
   bool Healthy() const { return ready_ && backend_.Live(); }
@@ -61,6 +65,7 @@ class Service {
   components::Fanout helpers_;  // One NM-wide reservation counter for reads and transaction participants.
   SendCommand exchange_;        // Authenticated NM peer calls. Immutable after Start.
   bool Recover(const Status& reason, PublishedPrefix expected);
+  void RejectPendingLocked();
   void Run(Job** jobs, size_t n) noexcept;
   struct Publication {
     ChangedInodes published{};                  // For the reader proof after the durability barrier.
@@ -93,10 +98,12 @@ class Service {
   components::LeaseClock lease_clock_;     // FIFO time survives a transient reopen under this MS grant.
   std::unique_ptr<FileSystem> directory_;  // FIFO-owned directory with separately synchronized confirmations.
   ReaderHistory readers_;                  // Committed changes only, owned by the shard FIFO.
-  std::atomic<bool> ready_{false};         // Permanently false after losing ownership or failing recovery.
-  std::mutex mutex_;                       // Guards the queue and confirmations, never held over storage I/O.
-  bool foreground_since_tick_ = false;     // Under mutex_. Remember traffic between maintenance passes.
-  GroupPolicy policy_;                     // Fixed per-shard publication and read budgets.
-  std::deque<Job*> queue_;                 // FIFO includes the in-flight group, bounded by peer worker count.
+  std::atomic<kytestore_status_t> failure_{KYTESTORE_OK};  // Terminal error before withdrawing this owner.
+  std::atomic<bool> ready_{false};      // Permanently false after losing ownership or failing recovery.
+  std::mutex mutex_;                    // Guards the queue and confirmations, never held over storage I/O.
+  bool foreground_since_tick_ = false;  // Under mutex_. Remember traffic between maintenance passes.
+  GroupPolicy policy_;                  // Fixed per-shard publication and read budgets.
+  size_t claimed_ = 0;                  // FIFO prefix borrowed by Run or speculative WAL staging, under mutex_.
+  std::deque<Job*> queue_;              // FIFO includes the in-flight group, bounded by peer worker count.
 };
 }  // namespace neofs

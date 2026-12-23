@@ -6,6 +6,7 @@
 
 #include "components/runtime_loop.h"
 #include "components/timed_worker.h"
+#include "server/isolation.h"
 #include "server/node_options.h"
 #include "server/service.h"
 #include "server/telemetry.h"
@@ -50,6 +51,7 @@ class ShardManager {
   Status Reconcile();
   Status Mount(uint16_t id, bool preferred);
   void Retire(uint16_t id);
+  void Isolate(uint16_t id, uint64_t fence, const char* reason, kytestore_status_t error);
   void Maintain(uint16_t id, Shard& shard);
   const kytestore::Sdk& sdk_;          // One Blob client and one memory budget for the process.
   const Config& config_;               // Resolved geometry and total cache budget.
@@ -71,6 +73,7 @@ class ShardManager {
   std::mutex table_;                            // Protects publication and lookup of shard references.
   Telemetry telemetry_;                         // Monotonic operation counters for the lifetime of the process.
   std::vector<std::shared_ptr<Shard>> shards_;  // Indexed by logical shard. Only Tick mutates the table.
+  ShardIsolation isolation_;                    // Permanent until this NM registers again with a new peer ID.
   std::vector<uint16_t> due_;                   // Reused by Tick, immutable until all maintenance callbacks finish.
   std::vector<Clock::time_point> retry_;        // First eligible takeover or lease retry per shard.
   std::optional<components::TimerQueue<components::RuntimeLoop>>

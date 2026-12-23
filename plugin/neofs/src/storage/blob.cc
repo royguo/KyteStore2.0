@@ -163,7 +163,7 @@ static void LeaseDelay(uint64_t delay) { kytestore::BlobSdkEvent{}.WaitFor(std::
 BlobBackend::BlobBackend(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c)
     : sdk_(sdk), config_(c), resource_(ShardResource(c.shard)), prefix_(SegmentPrefix(c.shard)), leases_(leases) {}
 BlobBackend::~BlobBackend() {
-  if (token_) token_->expires = 0;
+  Invalidate();
   if (grant_.owner) {
     auto s = RetryLeaseTransaction(grant_.owner, LeaseDelay,
                                    [&] { return sdk_.ReleaseLease(config_.options.namespace_id, resource_, grant_); });
@@ -172,7 +172,7 @@ BlobBackend::~BlobBackend() {
                    s.cause_code);
   }
 }
-bool BlobBackend::Live() const { return token_ && token_->Live(); }
+bool BlobBackend::Live() const { return token_ && token_->Live() && !leases_.Failure(); }
 Status BlobBackend::Acquire(uint64_t owner) {
   int64_t start = 0;
   auto s = RetryLeaseTransaction(owner, LeaseDelay, [&] {
@@ -284,9 +284,14 @@ Status BlobBackend::CommitHead(Segment& segment, const std::set<SegmentId>& reta
   BlobId blob{id.high, id.low};
   auto s = sdk_.PublishLeaseHead(config_.options.namespace_id, resource_, grant_, blob);
   if (!s.ok()) return Failure("publish_head", blob, std::move(s));
+  // The MS update may have committed even though we lost ownership while
+  // waiting. Leave the verdict and the sweep to a new, fenced owner.
+  if (!Live()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
   head_ = blob;
   // Older checkpoint references can pin Blobs across many fences. Only sweep a confirmed, complete reachability set.
   Sweep(retained);
-  return {};
+  // Listing may suspend over a deadline too. A new owner decides the
+  // active head even if the old owner already completed part of a sweep.
+  return Live() ? Status{} : Error(KYTESTORE_OUTCOME_UNKNOWN);
 }
 }  // namespace neofs

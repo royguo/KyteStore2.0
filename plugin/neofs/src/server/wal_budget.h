@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <set>
 
 #include "kytestore/cpp/runtime.h"
 
@@ -35,6 +37,13 @@ class WalBudget {
     return sample_;
   }
 
+  // The service clears its admission flag first. Synchronize with Take's
+  // predicate so a waiter cannot miss the withdrawal before it parks.
+  void WakeWaiters() {
+    std::lock_guard lock(mutex_);
+    if (sample_.waiting) changed_.notify_all();
+  }
+
   class Reservation {
    public:
     Reservation() = default;
@@ -45,10 +54,10 @@ class WalBudget {
     }
     // Acquire before any shard mutex or transaction slot. Existing
     // reservations never wait for a second reservation to commit.
-    bool Acquire(WalBudget& owner, size_t blocks) {
+    bool Acquire(WalBudget& owner, size_t blocks, const std::atomic<bool>* ready = nullptr) {
       if (owner_) return false;
       const auto bytes = Charge(blocks);
-      if (!owner.Take(bytes)) return false;
+      if (!owner.Take(bytes, ready)) return false;
       owner_ = &owner;
       bytes_ = bytes;
       return true;
@@ -60,7 +69,12 @@ class WalBudget {
   };
 
  private:
-  bool Take(uint64_t bytes) {
+  void Advance() {
+    ++serving_;
+    while (!cancelled_.empty() && cancelled_.erase(serving_)) ++serving_;
+    if (serving_ != next_) changed_.notify_all();
+  }
+  bool Take(uint64_t bytes, const std::atomic<bool>* ready) {
     std::unique_lock lock(mutex_);
     if (bytes > limit_) {
       ++sample_.rejected;
@@ -73,14 +87,23 @@ class WalBudget {
       const auto start = std::chrono::steady_clock::now();
       ++sample_.waits;
       ++sample_.waiting;
-      changed_.wait(lock, fits);
+      changed_.wait(lock, [&] { return (ready && !ready->load()) || fits(); });
       --sample_.waiting;
       sample_.wait_us +=
           std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+      // A withdrawn waiter can be anywhere in the FIFO. Skip its
+      // ticket even if older healthy waiters are still blocked.
+      if (ready && !ready->load()) {
+        if (turn == serving_)
+          Advance();
+        else
+          cancelled_.insert(turn);
+        return false;
+      }
     }
     sample_.used += bytes;
     sample_.peak = std::max(sample_.peak, sample_.used);
-    if (++serving_ != next_) changed_.notify_all();
+    Advance();
     return true;
   }
   void Release(uint64_t bytes) {
@@ -93,6 +116,7 @@ class WalBudget {
   mutable std::mutex mutex_;             // Short accounting sections only.
   kytestore::BlobSdkCondition changed_;  // Park the requesting coroutine without blocking its worker.
   uint64_t next_ = 0, serving_ = 0;      // FIFO admission prevents large requests starving.
+  std::set<uint64_t> cancelled_;         // Allocated only on out-of-order withdrawal.
   Sample sample_;                        // Protected by mutex_.
 };
 }  // namespace neofs

@@ -14,28 +14,30 @@ static constexpr Result kAborted{KYTESTORE_BUSY, KYTESTORE_CONFLICT};
 static constexpr Result kAmbiguous{KYTESTORE_OUTCOME_UNKNOWN, KYTESTORE_IO_ERROR};
 
 struct Calls {
-  std::deque<Result> acquire;             // Ordered MS responses while registering the owner.
-  std::deque<Result> release;             // Ordered MS responses while relinquishing the same grant.
-  std::deque<Result> stats;               // Stat responses when reopening a prior head.
-  kytestore_blob_stat_t published{};      // Visible metadata of that head after successful Stat.
-  std::deque<Result> append;              // Scripted CS results for a single writer.
-  Result reject_publication{};            // Admission failure while chaining the next operation.
-  Result publication{};                   // Final status for async SyncBlobMeta or Close.
-  unsigned async_syncs = 0;               // Requests to publish and continue writing.
-  unsigned async_closes = 0;              // Terminal publication requests.
-  bool defer = false;                     // Return to the sequencer before delivering the scripted callback.
-  kytestore_blob_completion_t pending{};  // Outstanding callback borrowed from BlobWrite.
-  Result reply{};                         // Result for the outstanding callback.
-  Result head_status = kAmbiguous;        // Only acknowledged heads permit a sweep.
-  unsigned lists = 0;                     // First sweep fails to list.
-  unsigned unlinks = 0;                   // First unlink fails before reaching MS.
-  unsigned publishes = 0;                 // Unconfirmed head changes must never be repeated here.
-  unsigned opened = 0;                    // A fresh placement retry must reuse the original handle.
-  unsigned closed = 0;                    // The old writer must be closed on retirement.
-  unsigned destroyed = 0;                 // Each opened handle releases its SDK resources.
-  uint64_t eof = 0;                       // End of accepted bytes in the simulated Blob.
-  bool wrong_offset = false;              // Inject a bad append acknowledgement.
-  bool wrong_end = false;                 // Inject a mismatched Sync watermark.
+  std::deque<Result> acquire;              // Ordered MS responses while registering the owner.
+  std::deque<Result> release;              // Ordered MS responses while relinquishing the same grant.
+  std::deque<Result> stats;                // Stat responses when reopening a prior head.
+  kytestore_blob_stat_t published{};       // Visible metadata of that head after successful Stat.
+  std::deque<Result> append;               // Scripted CS results for a single writer.
+  Result reject_publication{};             // Admission failure while chaining the next operation.
+  Result publication{};                    // Final status for async SyncBlobMeta or Close.
+  unsigned async_syncs = 0;                // Requests to publish and continue writing.
+  unsigned async_closes = 0;               // Terminal publication requests.
+  bool defer = false;                      // Return to the sequencer before delivering the scripted callback.
+  kytestore_blob_completion_t pending{};   // Outstanding callback borrowed from BlobWrite.
+  Result reply{};                          // Result for the outstanding callback.
+  BlobBackend* lose_on_publish = nullptr;  // Expire while the MS reply is outstanding.
+  BlobBackend* lose_on_list = nullptr;     // Expire with a valid deletion candidate on the way.
+  Result head_status = kAmbiguous;         // Only acknowledged heads permit a sweep.
+  unsigned lists = 0;                      // First sweep fails to list.
+  unsigned unlinks = 0;                    // First unlink fails before reaching MS.
+  unsigned publishes = 0;                  // Unconfirmed head changes must never be repeated here.
+  unsigned opened = 0;                     // A fresh placement retry must reuse the original handle.
+  unsigned closed = 0;                     // The old writer must be closed on retirement.
+  unsigned destroyed = 0;                  // Each opened handle releases its SDK resources.
+  uint64_t eof = 0;                        // End of accepted bytes in the simulated Blob.
+  bool wrong_offset = false;               // Inject a bad append acknowledgement.
+  bool wrong_end = false;                  // Inject a mismatched Sync watermark.
 };
 static Calls calls;
 
@@ -64,6 +66,7 @@ extern "C" Result __wrap_kytestore_blob_change_lease(kytestore_blob_client_t*, u
   if (op == KYTESTORE_LEASE_RELEASE) return Take(calls.release);
   CHECK(op == KYTESTORE_LEASE_PUBLISH && head.low == kId);
   ++calls.publishes;
+  if (calls.lose_on_publish) calls.lose_on_publish->Invalidate();
   return calls.head_status;
 }
 
@@ -75,6 +78,7 @@ extern "C" Result __wrap_kytestore_blob_list_in_namespace(kytestore_blob_client_
   CHECK(ns == 1 && std::string_view(prefix.data, prefix.size) == "neofs.shard.0.segment." && !after.size && limit >= 3);
   CHECK(calls.publishes && !calls.head_status.code);
   *more = *count = 0;
+  if (calls.lose_on_list) calls.lose_on_list->Invalidate();
   if (!calls.lists++) return {KYTESTORE_UNAVAILABLE, 0};
   auto add = [&](std::string_view name, uint64_t id) {
     auto& row = rows[(*count)++];
@@ -251,12 +255,14 @@ static void FailedDataPublication() {
 // for the old incarnation nor a mismatch in another row may revive it.
 static kytestore::BlobSdkEvent sent, deliver;
 static std::atomic<unsigned> batches{0};
+static std::atomic<bool> fail_batch{false};
 extern "C" Result __wrap_kytestore_blob_batch_renew_leases(kytestore_blob_client_t*, uint16_t ns,
                                                            const kytestore_lease_renewal_t* rows, size_t count,
                                                            uint32_t ttl_ms, uint32_t timeout,
                                                            kytestore_lease_renewal_result_t* results) {
   CHECK(ns == 1 && ttl_ms == 3000 && timeout && timeout <= 1000 && count > 0 && count <= 256);
   const auto call = ++batches;
+  if (fail_batch) return {KYTESTORE_IO_TIMEOUT, KYTESTORE_OK};
   if (call == 1) {
     CHECK(count == 256);
     sent.Signal();
@@ -296,6 +302,13 @@ static void MultiShardRenewal() {
   for (unsigned i = 0; i < 4; ++i) CHECK(!active[i]->Live());
   CHECK(active[5]->expires == 0 && active[6]->expires > limit);
   CHECK(active[4]->Live() && replacement->Live() && replacement->state.fence == 999);
+  CHECK(!leases.Failure());
+  fail_batch = true;
+  const auto until = ShardLeases::Now() + 3000;
+  while (!leases.Failure() && ShardLeases::Now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  CHECK(leases.Failure() == KYTESTORE_IO_TIMEOUT);
+  CHECK(!leases.Watch(3, "3", {7, 22, 0, {}}, until));
+  fail_batch = false;
 }
 static void LeaseAcquisition() {
   kytestore::Sdk sdk;
@@ -371,6 +384,36 @@ static void SweepRetry() {
   }
 }
 
+static void LoseGrantDuringCheckpoint() {
+  kytestore::Sdk sdk;
+  CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
+  ShardLeases leases(sdk, 1, 15000);
+  for (bool during_list : {false, true}) {
+    calls = {};
+    calls.acquire = calls.release = {{}};
+    calls.head_status = {};
+    BlobBackend backend(sdk, leases, {});
+    OK(backend.Acquire(7));
+    std::unique_ptr<Segment> head;
+    OK(backend.Create(head));
+    if (during_list) {
+      calls.lose_on_list = &backend;
+      calls.lists = 1;  // Return the page with a real retired candidate.
+    } else {
+      calls.lose_on_publish = &backend;
+    }
+    CHECK(backend.Publish(*head, {}).code == KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(!backend.Live() && !backend.HeadConfirmed());
+    CHECK(calls.lists == (during_list ? 2 : 0) && !calls.unlinks);
+    CHECK(backend.Publish(*head, {}).code == KYTESTORE_UNAVAILABLE);
+    CHECK(calls.publishes == 1 && !calls.unlinks);
+    std::unique_ptr<Segment> candidate;
+    CHECK(backend.Create(candidate).code == KYTESTORE_UNAVAILABLE && !candidate);
+    CHECK(backend.CreateData(candidate).code == KYTESTORE_UNAVAILABLE && !candidate);
+    CHECK(backend.RecoverData(head->Id(), candidate).code == KYTESTORE_UNAVAILABLE && !candidate);
+  }
+}
+
 static void FailedWriter() {
   kytestore::Sdk sdk;
   CHECK(sdk.Initialize({"127.0.0.1:1"}).ok());
@@ -436,6 +479,7 @@ int main() {
   neofs::test::LeaseAcquisition();
   neofs::test::PublishedHead();
   neofs::test::SweepRetry();
+  neofs::test::LoseGrantDuringCheckpoint();
   neofs::test::FailedWriter();
   neofs::test::BadReceipts();
   neofs::test::DataPublication();

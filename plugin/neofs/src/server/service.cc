@@ -23,8 +23,28 @@ Status Service::Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchang
   ready_ = s.ok();
   return s;
 }
+void Service::Withdraw() {
+  {
+    std::lock_guard lock(mutex_);
+    ready_ = false;
+    RejectPendingLocked();
+  }
+  if (budget_) budget_->WakeWaiters();
+}
+void Service::RejectPendingLocked() {
+  // The first claimed_ jobs may be referenced from a suspended coroutine.
+  // Leave those to their leader. Return untouched requests immediately,
+  // including their shared WAL reservation, without waiting for that IO.
+  while (queue_.size() > claimed_) {
+    auto* job = queue_.back();
+    queue_.pop_back();
+    job->code = KYTESTORE_UNAVAILABLE;
+    job->done = true;
+    job->wake.notify_all();
+  }
+}
 void Service::Stop() {
-  ready_ = false;
+  Withdraw();
   std::unique_lock lock(mutex_);
   confirmed_.wait(lock, [this] { return !checking_; });
   confirm_ = {};
@@ -138,6 +158,7 @@ bool Service::Recover(const Status& reason, PublishedPrefix expected) {
     auto s = fresh->Open(expected);
     if (s.ok() && Healthy()) {
       std::lock_guard lock(mutex_);
+      if (!ready_) return false;
       readers_.Reset(Proof(fresh->Prefix()));
       directory_ = std::move(fresh);
       std::fprintf(stderr, "NeoFS recovered shard=%u elapsed_ms=%lld\n", shard_,
@@ -166,7 +187,7 @@ void Service::Run(Job** jobs, size_t n) noexcept {
     counters_->groups.fetch_add(1, std::memory_order_relaxed);
   }
   uint32_t mutations = 0;
-  kytestore_status_t failure = KYTESTORE_OK;
+  kytestore_status_t failure = KYTESTORE_OK, cause = KYTESTORE_OK;
   bool recovered = false;
   const char* stage = "apply";
   try {
@@ -234,6 +255,7 @@ void Service::Run(Job** jobs, size_t n) noexcept {
           for (const auto& item : job.reply.results) mutations += item.status.ok();
       }
     }
+    if (!failure && mutations && !Healthy()) failure = KYTESTORE_UNAVAILABLE;
     if (!failure && mutations) {
       stage = "commit";
       auto expected = directory_->Prefix();
@@ -247,6 +269,7 @@ void Service::Run(Job** jobs, size_t n) noexcept {
         commit_us = micros(Clock::now() - begin);
       }
       failure = s.code;
+      cause = s.cause_code;
       if (failure)
         // A pressure checkpoint may have advanced the durable head just
         // before the failed WAL frame. Only a confirmed tail can raise the witness.
@@ -295,6 +318,7 @@ void Service::Run(Job** jobs, size_t n) noexcept {
     ahead_ = {};
     if (counters_) counters_->discarded.fetch_add(discarded_, std::memory_order_relaxed);
     // No result in the group can safely expose tentative state, including dependent negative lookups.
+    if (!recovered) failure_ = cause ? cause : failure;
     if (!recovered && ready_.exchange(false))
       std::fprintf(stderr,
                    "NeoFS stopped serving after group failure shard=%u stage=%s status=%d mutations=%u lease_live=%d\n",
@@ -355,6 +379,7 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
     }
     if (!selected) return Error(KYTESTORE_UNAVAILABLE);
     auto result = Coordinate(slot, &edit, expected, admission);
+    if (result.ok() && !Healthy()) result = Error(KYTESTORE_OUTCOME_UNKNOWN);
     response = EncodeReply({}, result.code);
     return {};
   }
@@ -438,7 +463,8 @@ Status Service::Submit(Job& local, bool* contended) {
     size_t blocks;
     SegmentId id;
     if (!direct::AlignedBatch::Inspect(local.request.Bytes(), id, blocks)) return Error(KYTESTORE_INVALID_ARGUMENT);
-    if (!reservation.Acquire(*budget_, blocks)) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+    if (!reservation.Acquire(*budget_, blocks, &ready_))
+      return Error(ready_ ? KYTESTORE_REQUEST_TOO_LARGE : KYTESTORE_UNAVAILABLE);
     // The lease may have expired while admission was parked.
   }
   std::unique_lock lock(mutex_);
@@ -479,13 +505,26 @@ Status Service::Submit(Job& local, bool* contended) {
     std::array<Job*, GroupPolicy::kMaxJobs> group{};
     const size_t n = policy_.Count(queue_);
     std::copy_n(queue_.begin(), n, group.begin());
+    claimed_ = n;
     lock.unlock();
     Run(group.data(), n);
     lock.lock();
+    // Serialize completion with Withdraw. A previously admitted write
+    // may have reached storage even when its receipt arrived too late.
+    const bool withdrawn = !ready_;
     for (size_t i = 0; i < n; i++) {
+      if (withdrawn && !group[i]->code)
+        group[i]->code = Mutates(group[i]->request.op) ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_UNAVAILABLE;
       group[i]->done = true;
       queue_.pop_front();
       if (i) group[i]->wake.notify_all();
+    }
+    // Withdraw can race with a successful return from Run, before this
+    // leader takes the lock. Never hand staged work to a new leader then.
+    if (withdrawn && ahead_.count) {
+      if (counters_) counters_->discarded.fetch_add(ahead_.count, std::memory_order_relaxed);
+      discarded_ += ahead_.count;
+      ahead_ = {};
     }
     for (size_t i = 0; i < discarded_; ++i) {
       auto* job = queue_.front();
@@ -495,6 +534,8 @@ Status Service::Submit(Job& local, bool* contended) {
       job->wake.notify_all();
     }
     discarded_ = 0;
+    claimed_ = ahead_.count;
+    if (withdrawn) RejectPendingLocked();
     if (!queue_.empty()) queue_.front()->wake.notify_all();
   }
   if (contended) *contended |= !queue_.empty();

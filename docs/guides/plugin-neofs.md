@@ -51,7 +51,7 @@ sequenceDiagram
 
 [One commit](../../plugin/neofs/src/storage/commit.cc) keeps extent changes, live-byte accounting and the stream's acknowledged end offset together. The publication acknowledgement can arrive after the foreground [data append](#publish-writes-and-recover-a-tail). Use a successful `FSync`, `FDataSync` or `CloseFile` as the writer's publication barrier. If a reply is lost, check the recovered state before repeating a mutation.
 
-The [WAL writer](../../plugin/neofs/src/server/wal.cc) runs on the existing runtime. It starts as soon as a group is ready. During the write the owner may prepare one following group of confirmed publications. A read, lease change, maintenance job or transaction ends this overlap. A failed WAL discards dependent work. The published WAL prefix and independently recoverable Data Blob tails determine which writes survive a restart. If ownership expires, the former owner stops serving.
+The [WAL writer](../../plugin/neofs/src/server/wal.cc) runs on the existing runtime. It starts as soon as a group is ready. During the write the owner may prepare one following group of confirmed publications. A read, lease change, maintenance job or transaction ends this overlap. A failed WAL discards dependent work. The published WAL prefix and independently recoverable Data Blob tails determine which writes survive a restart. If the MS lease for a shard expires, the former owner stops serving that shard.
 
 All shards on an NM share an [admission budget](../../plugin/neofs/src/server/wal_budget.h) of 1/64 of the effective NM memory. At 2 cores and 4 GiB this reserves up to 64 MiB of estimated publication work. An overloaded caller parks before acquiring the shard lock. Check the derived settings `wal-queue-bytes` and `wal-group-blocks`, then compare `nm_wal_queue_peak_bytes` and `nm_wal_queue_waits` with the request rate.
 
@@ -109,6 +109,16 @@ output/neofs/bin/neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --
 For a custom mapping, use `--shard=0,3` in place of both NM flags. Set `--takeover=off` on any NM that must only serve its preferred shards. A full deployment covers every shard exactly once. CO rejects overlapping preferred claims. Allow TCP between peers on a trusted private network. Upgrade clients and NMs together for the shard-addressed peer protocol. Existing superblocks, directories and file contents keep their layout.
 
 Wait for a `NeoFS ready` line per preferred shard. Check `peer`, `role` and `fence`. The SDK and NMs compute temporary owners from the same CO snapshot. After CO drops a missing peer, a survivor can only serve a shard after MS grants a fresh fence and the NM recovers the journal. A `mount deferred` message with a busy lease is expected while the old grant remains valid. Requests can fail during this interval. Retry reads after recovery and reconcile any mutation with an unknown outcome. Restart the failed NM with its original settings for automatic handback. Never force-delete a lease or reformat during recovery.
+
+### Recover an isolated shard
+
+A `NeoFS shard isolated` message identifies the namespace, shard, peer, fence, reason and status. A single lost grant, failed journal recovery or corrupt checkpoint can leave the NM running. Operations on other shards can continue. Requests that depend on the failed shard can return `UNAVAILABLE`. If shard zero is isolated, cross-shard decisions and global capacity reporting can also be unavailable.
+
+1. Run [the online check](#check-nm-ownership-and-reporting) and compare the isolated IDs with the NM log. Check MS renewal, storage and checkpoint errors for the reported fence.
+2. Preserve the logs and resolve the fault. For suspected corruption, [check the filesystem offline](#check-published-metadata-and-file-data-offline) before resuming writes. Never delete a Blob or force a lease release to clear isolation.
+3. Restart the affected NM with its original placement. Expect a brief interruption to its other shards. Verify a new peer, a higher fence for the recovered shard and complete reporting before resuming dependent operations. Check the recovered state of any mutation that returned `OUTCOME_UNKNOWN` before deciding whether to retry.
+
+The same NM registration cannot remount an isolated shard. CO can still route to that NM until the registration changes. A failed shared renewal RPC, a lost CO registration, an unclassified terminal failure or loss of all healthy shards stops the process.
 
 ### Choose a directory width
 
@@ -336,8 +346,10 @@ output/neofs/bin/neofs_doctor --json --targets-file admin-data/plugin-targets/ne
 | Exit | Meaning | Action |
 | --- | --- | --- |
 | 0 | All supplied NMs report one filesystem, complete assignments and fresh local and global samples within the soft limit. | Compare observed takeovers and WAL waiters with recent trends. |
-| 1 | Coverage is incomplete or overlaps, the topology or samples are stale, or the soft limit is exceeded. | Recheck after a report interval. A capacity warning alone allows writes. Inspect the reported IDs and owner logs before intervening. |
+| 1 | A shard is isolated, coverage is incomplete or overlaps, the topology or samples are stale, or the soft limit is exceeded. | Recheck after a report interval. A capacity warning alone allows writes. Inspect the reported IDs and owner logs before intervening. |
 | 2 | Invalid arguments, an unreachable endpoint, inconsistent identities or a malformed response prevent a complete check. | Check endpoint addresses, `GET /metrics`, the management network and deployed plugin versions. |
+
+Check `nodes[endpoint].isolated` in the JSON output. The NM exports `kytestore_neofs_nm_isolated_shards` and labels the affected IDs in `kytestore_neofs_shard_isolation{shard_ids="..."}`. A missing shard without an isolation record may be moving or absent from the supplied targets. Treat partial capacity reports as incomplete.
 
 The tool only reads monitoring data. Scrapes can straddle an ownership change. A gap can also mean a missing monitoring target. This check cannot prove that every CS can serve reads or that a writer has lost its lease. During a shard-zero outage, other NMs continue sampling their local shards. Global space is available again once one owner receives all current reports.
 
@@ -386,7 +398,7 @@ Compare counter deltas over the same workload interval. Use `GetClientStats()` i
 | Slow direct writes | Compare `direct_appends`, `direct_syncs`, `direct_publishes`, `direct_prefetches` and `direct_prefetch_hits`. Set `NEOFS_DIRECT_TRACE_EVERY` on NM to a positive sampling interval to trace publications. |
 | Delayed Blob allocation | Inspect NM `data_ready` for empty reserve Blobs and `data_writing` for allocated streams. `data_unpublished` counts streams that have not published a first prefix. A zero reserve on an idle shard is normal. |
 | Writer recovery returns `BUSY` | Match `recovery_wait` and `recovery_stage` by shard and Blob. Check the previous session and watch the staged position approach EOF. A staged position is only durable after the journal commit. |
-| One shard is unavailable | Check CO membership, NM recovery logs, the shard's MS lease and peer reachability. Do not run `mkfs` to repair an outage. |
+| One shard is unavailable | Check [isolated shards](#recover-an-isolated-shard), CO membership, NM recovery logs, the shard's MS lease and peer reachability. Do not run `mkfs` to repair an outage. |
 
 Use the [API workload driver](../../plugin/neofs/bench/README.md) to measure a disposable filesystem. It creates and deletes test files. Keep its namespace separate from production.
 
