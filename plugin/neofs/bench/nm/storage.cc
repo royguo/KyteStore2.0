@@ -1,7 +1,6 @@
 #include "storage.h"
 
-#include <thread>
-
+#include "kytestore/cpp/runtime.h"
 #include "protocol.h"
 
 namespace neofs::bench {
@@ -82,7 +81,8 @@ class MemoryStorage::Handle final : public Segment {
 
  private:
   static void Delay(uint32_t us) {
-    if (us) std::this_thread::sleep_for(std::chrono::microseconds(us));
+    if (us && kytestore::BlobSdkEvent{}.WaitFor(std::chrono::microseconds(us)).code != KYTESTORE_DEADLINE_EXCEEDED)
+      throw std::runtime_error("delay timer failed");
   }
   std::shared_ptr<Object> object_;  // Pinned across head replacement.
   MemoryStorage& backend_;          // Owned by the per-shard backend.

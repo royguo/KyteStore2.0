@@ -22,7 +22,7 @@ class ExtentIndex {
              size_t limit = SIZE_MAX);
   // Insert into a hole left by Cut or beyond EOF. The old logical end
   // bounds the successor probe so that appends never look ahead.
-  Status Insert(FileExtent& first, FileExtent incoming, uint64_t old_end);
+  Status Insert(FileExtent& first, FileExtent incoming, uint64_t old_end, std::optional<uint64_t> append_begin = {});
 
  private:
   Status Set(FileExtent& first, const FileExtent& extent);

@@ -30,8 +30,11 @@ inline bool SameList(const Request& a, const Request& b) {
 class GroupPolicy {
  public:
   explicit GroupPolicy(uint32_t commit_items = kMaxBatch, uint32_t commit_bytes = kMaxIngestRpcBytes,
-                       uint32_t read_group_items = kDefaultReadGroupItems)
-      : commit_bytes_(commit_bytes), commit_items_(commit_items), read_group_items_(read_group_items) {}
+                       uint32_t read_group_items = kDefaultReadGroupItems, uint32_t publish_items = 0)
+      : commit_bytes_(commit_bytes),
+        commit_items_(commit_items),
+        read_group_items_(read_group_items),
+        publish_items_(publish_items ? publish_items : commit_items) {}
   static constexpr size_t kMaxJobs = 16;
   // Gather already queued range reads only. Never wait for this budget to fill.
   static bool JoinRange(const Request& first, const Request& next, size_t& bytes) {
@@ -105,19 +108,19 @@ class GroupPolicy {
     return std::max<size_t>(1, count);
   }
 
- private:
   // Separate SDK streams can share a journal sync. Never combine two
   // receipts on the same stream in a commit. A lost reply must still be
   // retriable against that stream's last confirmed descriptor sequence.
-  size_t PublicationPrefix(const std::deque<Job*>& queue) const {
+  size_t PublicationPrefix(const std::deque<Job*>& queue, size_t start = 0) const {
     std::array<SegmentId, kMaxJobs> seen;
     size_t count = 0, blocks = 0, bytes = 0;
-    for (auto* job : queue) {
+    for (size_t i = start; i < queue.size(); ++i) {
+      auto* job = queue[i];
       const auto& r = job->request;
       if (count == kMaxJobs || job->revoked || r.op != Op::PublishData || r.limit != kDeferred) break;
       size_t n;
       SegmentId id;
-      if (!direct::AlignedBatch::Inspect(r.Bytes(), id, n) || (blocks += n) > commit_items_ ||
+      if (!direct::AlignedBatch::Inspect(r.Bytes(), id, n) || (blocks += n) > publish_items_ ||
           (bytes += r.Bytes().size()) > commit_bytes_ ||
           std::find(seen.begin(), seen.begin() + count, id) != seen.begin() + count)
         break;
@@ -125,8 +128,11 @@ class GroupPolicy {
     }
     return std::max<size_t>(1, count);
   }
+
+ private:
   uint32_t commit_bytes_;      // Limit for coalescing already queued requests.
   uint32_t commit_items_;      // Upper bound on a homogeneous write group, independent of the RPC limit.
   uint32_t read_group_items_;  // Target number of whole files across consecutive queued reads.
+  uint32_t publish_items_;     // Already synced data descriptors, independent of ordinary mutations.
 };
 }  // namespace neofs

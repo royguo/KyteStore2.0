@@ -18,15 +18,7 @@ static uint64_t TimeUs(Clock::time_point begin) {
 // an offline alternative extent index, isolated from the live NM journal.
 void Stream::ReplayTree(std::vector<std::string>& rows) const {
   auto client = node_.Client();
-  if (!client) {
-    auto local = std::make_shared<kytestore::Sdk>();
-    kytestore::SdkOptions opts{"127.0.0.1:1"};
-    options_.resources.ConfigureBlob(opts);
-    Check(local->Initialize(opts), "tree runtime");
-    client = std::move(local);
-  }
-  kytestore::BlobSdkRuntime runtime;
-  Check(client->GetRuntime(runtime), "get tree runtime");
+  auto runtime = node_.Runtime();
   model::Settings params;
   params.ops = options_.operations;
   params.file_mib = options_.file_mib;

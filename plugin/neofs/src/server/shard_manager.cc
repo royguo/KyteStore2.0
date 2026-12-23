@@ -8,10 +8,11 @@
 
 namespace neofs {
 using namespace std::chrono_literals;
-ShardManager::ShardManager(const kytestore::Sdk& sdk, const Config& config, const NodeOptions& node)
+ShardManager::ShardManager(const kytestore::Sdk& sdk, const Config& config, const NodeOptions& node, uint64_t memory)
     : sdk_(sdk),
       config_(config),
       node_(node),
+      wal_(WalBudget::Limit(memory)),
       leases_(sdk, config.options.namespace_id, config.lease_ms),
       routes_(peer_),
       shards_(config.options.shard_count),
@@ -128,7 +129,7 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
   auto selected = routes_.Owner(id, target);
   if (!selected.ok()) return selected;
   if (target != info_.sdk_id) return Error(KYTESTORE_UNAVAILABLE);
-  auto local = std::make_shared<Shard>(sdk_, leases_, c, helpers_, telemetry_.scheduling);
+  auto local = std::make_shared<Shard>(sdk_, leases_, c, helpers_, telemetry_.scheduling, wal_);
   auto s = local->service.Start(
       info_.sdk_id,
       [this](Inode inode) {

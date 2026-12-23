@@ -141,7 +141,7 @@ Status Files::PlanRead(Inode id, const File& f, uint64_t offset, size_t n, std::
 // Coalesce the whole write before editing any index page. A new Blob,
 // a logical gap or a short record closes the current range. Insert also
 // checks starts from earlier appends and neighboring leaves.
-Status Files::Place(File& file, std::span<const DataLog::Pending> writes) {
+Status Files::Place(File& file, std::span<const DataLog::Pending> writes, std::optional<uint64_t> append_begin) {
   while (!writes.empty()) {
     auto id = writes.front().inode;
     auto range = FileExtent::Single(writes.front().index, *writes.front().address);
@@ -149,7 +149,7 @@ Status Files::Place(File& file, std::span<const DataLog::Pending> writes) {
     while (!writes.empty() && writes.front().inode == id &&
            range.Merge(FileExtent::Single(writes.front().index, *writes.front().address)))
       writes = writes.subspan(1);
-    auto s = ExtentIndex(t_, id).Insert(file.first, range, file.Blocks());
+    auto s = ExtentIndex(t_, id).Insert(file.first, range, file.Blocks(), append_begin);
     if (!s.ok()) return s;
   }
   return {};
@@ -161,6 +161,21 @@ Status Files::CutWrites(Inode id, File& file, std::span<const DataLog::Pending> 
                         std::vector<FileExtent>& retired) {
   ExtentIndex index(t_, id);
   const auto blocks = file.Blocks();
+  // Gather the displaced mappings before the first cut. Floor still
+  // consults private edits first when a later cut hits the same old run.
+  if (writes.size() > 1 && writes.front().index < blocks &&
+      writes.back().index - writes.front().index + 1 > writes.size()) {
+    std::vector<Position> keys;
+    keys.reserve(writes.size());
+    const auto first = std::max<uint64_t>(1, file.first.End());
+    for (auto& write : writes) {
+      if (write.index >= blocks) break;
+      if (write.index >= first) keys.push_back(NumberKey(id, write.index));
+    }
+    if (!keys.empty()) {
+      if (auto s = t_.PrefetchFloors(keys); !s.ok()) return s;
+    }
+  }
   for (size_t i = 0; i < writes.size() && writes[i].index < blocks;) {
     const auto begin = writes[i++].index;
     auto end = begin + 1;

@@ -31,12 +31,20 @@ class Index {
               const Position* through = nullptr);
   Status Stage(const Edits& edits, const std::set<RowKey>& directories, const std::map<Inode, int64_t>& names,
                bool preview);
-  Status Commit(uint64_t next, InodeUsage usage, uint32_t mutations);
+  // Only Write runs on the WAL coroutine. The FIFO owns every other
+  // method, including staging the following group against the private root.
+  using Frame = kytestore::tree::PreparedCommit;
+  // With an output frame, the caller must Write and Complete a nonempty
+  // frame before exposing the result. The index-only trial completes inline.
+  Status Commit(uint64_t next, InodeUsage usage, uint32_t mutations, Frame* prepared = nullptr);
+  Status Write(Frame frame) { return tree_->CommitPrepared(std::move(frame)); }
+  void Complete(uint32_t mutations);
   Status Checkpoint();
   SegmentId Head() const { return store_->Head(); }
   kytestore::tree::Statistics Usage() const { return tree_->Stats(); }
 
  private:
+  void ClearGroup();
   Status Visible(kytestore::tree::ReadView&);
   Status Rebuild(Parents& parents, uint64_t next);
   void Observe();

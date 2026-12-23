@@ -9,21 +9,24 @@
 #include "server/group.h"
 #include "server/reader_history.h"
 #include "server/telemetry.h"
+#include "server/wal_budget.h"
 
 namespace neofs {
 class Service {
  public:
   Service(const Config& c, LeasedBackend& backend, components::Fanout helpers = {},
-          Telemetry::Scheduling* counters = nullptr)
+          Telemetry::Scheduling* counters = nullptr, WalBudget* budget = nullptr)
       : helpers_(std::move(helpers)),
         counters_(counters),
+        budget_(budget),
         shard_(c.shard),
         count_(c.options.shard_count),
         backend_(backend),
         config_(c),
         directory_(std::make_unique<FileSystem>(c, backend, helpers_)),
         // A small experimental segment may have insufficient room for a second batch.
-        policy_(c.capacity < 2 * kSegmentIoBytes ? kMaxBatch : c.commit_items, c.commit_bytes, c.read_group_items) {}
+        policy_(c.capacity < 2 * kSegmentIoBytes ? kMaxBatch : c.commit_items, c.commit_bytes, c.read_group_items,
+                budget && c.capacity >= 2 * kSegmentIoBytes ? WalBudget::GroupItems(budget->Bytes()) : 0) {}
   using ConfirmRemote = std::function<Status(Inode)>;
   using SendCommand = std::function<Status(uint16_t, const Request&, Reply&)>;
   Status Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchange = {});
@@ -59,6 +62,19 @@ class Service {
   SendCommand exchange_;        // Authenticated NM peer calls. Immutable after Start.
   bool Recover(const Status& reason, PublishedPrefix expected);
   void Run(Job** jobs, size_t n) noexcept;
+  struct Publication {
+    ChangedInodes published{};                  // For the reader proof after the durability barrier.
+    size_t count = 0;                           // Consecutive jobs already applied, never replied.
+    uint32_t mutations = 0;                     // Successful requests, including exact retries.
+    uint64_t apply_us = 0;                      // Staging time borrowed from the previous WAL wait.
+    kytestore_status_t failure = KYTESTORE_OK;  // Fatal staging error, handled on this group's turn.
+  };
+  void StagePublication(Job&, Publication&);
+  Status CommitPublications(size_t count, uint32_t mutations);
+  Publication ahead_;                     // At most one dependent prefix, owned by the current FIFO leader.
+  size_t discarded_ = 0;                  // Suffix to complete with unknown outcome after failed publication.
+  kytestore::BlobSdkCondition wal_wake_;  // New FIFO work or WAL completion.
+  bool awaiting_jobs_ = false;            // Protected by mutex_.
   Status Confirm(Inode id, Job&, std::unique_lock<std::mutex>&);
   void Revoke(Inode id);
   Job* checking_ = nullptr;  // Single outstanding remote confirmation, protected by mutex_.
@@ -66,6 +82,7 @@ class Service {
   ReaderProof Proof(const PublishedPrefix& p) const { return {shard_, p.head.high, p.head.low, p.length}; }
   void RecordChanges(std::span<Job*> jobs, ChangedInodes& published, const PublishedPrefix& previous);
   Telemetry::Scheduling* const counters_;  // Process lifetime. Optional on standalone in-memory backends.
+  WalBudget* const budget_;                // Shared across all shards on the node, including takeover shards.
   const uint16_t shard_;                   // Local writer partition.
   const uint16_t count_;                   // Fixed shard count for validation before contacting another owner.
   kytestore::BlobSdkCondition confirmed_;  // Stop waits for checking_ to clear before releasing the callback.

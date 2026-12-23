@@ -8,8 +8,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <future>
+#include <numeric>
 #include <random>
 #include <thread>
 #include <utility>
@@ -84,7 +86,7 @@ struct Sample {
   }
 };
 // Deterministic nonzero data with an address stamp in every block.
-// Repeated writes of one block in a phase have identical bytes.
+// Fixed traces can also identify which overwrite of a repeated offset won.
 static void Fill(std::string& bytes, uint64_t file, uint64_t offset, uint32_t size, uint64_t generation) {
   bytes.assign(size, static_cast<char>(31 + (file + generation) % 193));
   for (uint32_t i = 0; i < size; i += stamp) {
@@ -108,11 +110,15 @@ static int Trial(int argc, char** argv) {
   const bool queued = rw && EnvironmentNumber("NEOFS_BENCH_ASYNC_WRITES", 0);
   // Fix the overwrite trace across server variants, including repeated offsets.
   const auto writes = queued ? EnvironmentNumber("NEOFS_BENCH_WRITES_PER_FILE", 0) : 0;
+  const auto reads = rr ? EnvironmentNumber("NEOFS_BENCH_READS_PER_FILE", 0) : 0;
+  const auto after_writes = rr ? EnvironmentNumber("NEOFS_BENCH_AFTER_WRITES", 0) : 0;
+  const bool ordered = (writes || after_writes) && EnvironmentNumber("NEOFS_BENCH_STAMP_WRITES", 0);
+  const bool verify_all = rr && EnvironmentNumber("NEOFS_BENCH_VERIFY_ALL", 0);
   // Keep seed data and its verification stamps identical between IO sizes.
   const auto block = rr || rw ? EnvironmentNumber("NEOFS_BENCH_IO_BYTES", stamp) : stamp;
   Require(block == stamp || block == 65536, "io-bytes");
   const bool seqr = phase == "seqread", seqw = phase == "seqwrite";
-  const unsigned max_depth = rr ? 128 : (queued ? 512 : 64);
+  const unsigned max_depth = rr || queued ? 512 : 64;
   Require((seed || ingest || rw || rr || seqr || seqw) && jobs && jobs <= 64 && depth && depth <= max_depth &&
               (!(queued || rr) || jobs * depth <= kMaxReadBatch) && (rw || rr || depth == 1) && mib && mib <= 16384 &&
               seconds && seconds <= 900 && batch && batch <= 4096 && dir.starts_with("/trial-") &&
@@ -139,6 +145,26 @@ static int Trial(int argc, char** argv) {
   Require(rr || width <= sdk.GetClientStats().max_calls, "synchronous admission");
   uint64_t size = mib * large;
   Require(!rw || queued || size / block >= depth, "write-depth");
+  // A second SDK can check random reads against both changed and untouched
+  // blocks after an exclusive writer closes. Reconstruct the trace outside
+  // the timed region. The read trace is independent of the write trace.
+  const auto positions = size / block;
+  // This permutation is just a verifier. Never compare its throughput with
+  // the independent uniform random trace. The stride is coprime to all
+  // supported file sizes, even when they are not a power of two.
+  constexpr uint64_t stride = 104729;
+  Require(!verify_all || (reads == positions && std::gcd(stride, positions) == 1), "full-readback");
+  std::vector<std::vector<uint32_t>> overwritten(jobs);
+  const auto trace_length = rr ? after_writes : (ordered ? writes : 0);
+  if (trace_length) {
+    for (size_t file = 0; file < jobs; ++file) {
+      auto& marks = overwritten[file];
+      marks.resize(positions);
+      std::mt19937_64 rng(7289 + file);
+      for (uint64_t i = 0; i < trace_length; ++i) marks[rng() % positions] = ordered ? i + 1 : 1;
+    }
+  }
+  auto generation = [&](size_t file, uint64_t off) { return trace_length ? overwritten[file][off / block] : 0; };
   std::vector<FileHandle> handles(jobs);
   if (seed || ingest)
     Check(sdk.MkdirAll(dir, {.stripe_count = fs.shard_count}), "mkdir");
@@ -158,7 +184,7 @@ static int Trial(int argc, char** argv) {
   if (rr || seqr) {
     // Warm immutable extent mappings. No content is retained by this SDK.
     for (size_t i = 0; i < jobs; i++)
-      for (uint64_t pos = 0; pos < size; pos += 16 * large) read(i, pos, 0);
+      for (uint64_t pos = 0; pos < size; pos += 16 * large) read(i, pos, generation(i, pos));
   }
   std::vector<Sample> metrics(width);
   std::vector<std::vector<uint64_t>> verify(width);
@@ -170,7 +196,7 @@ static int Trial(int argc, char** argv) {
     threads.emplace_back([&, id] {
       auto& sample = metrics[id];
       const size_t file = rw && !queued ? id / depth : id;
-      std::mt19937_64 random(7289 + id);
+      std::mt19937_64 random((after_writes ? 30937 : 7289) + id);
       std::string bytes, expected;
       ready.arrive_and_wait();
       const auto stop = start + std::chrono::seconds(seconds);
@@ -182,11 +208,15 @@ static int Trial(int argc, char** argv) {
           std::future<Status> write;     // Set for a positioned write.
         };
         std::deque<Pending> queue;
+        const auto operations = queued ? writes : reads;
         while (true) {
-          while (queue.size() < depth && (writes ? sample.ops + queue.size() < writes : Clock::now() < stop)) {
-            auto off = random() % (size / block) * block;
+          while (queue.size() < depth && (operations ? sample.ops + queue.size() < operations : Clock::now() < stop)) {
+            // Draining ready completions out of order does not change this
+            // submission index. It includes all outstanding futures.
+            const auto issued = sample.ops + queue.size();
+            auto off = (verify_all ? issued * stride : random()) % positions * block;
             if (queued) {
-              Fill(bytes, file, off, block, 1);
+              Fill(bytes, file, off, block, ordered ? issued + 1 : 1);
               queue.push_back({Clock::now(), off, {}, sdk.PWriteAsync(handles[file], off, bytes)});
             } else {
               queue.push_back({Clock::now(), off, sdk.PReadAsync(handles[file], off, block), {}});
@@ -212,7 +242,7 @@ static int Trial(int argc, char** argv) {
             auto result = p.read.get();
             Check(result.status, "randread");
             sample.Add(p.tick, block);
-            Fill(expected, file, p.offset, block, 0);
+            Fill(expected, file, p.offset, block, generation(file, p.offset));
             Require(result.data == expected, "random-content");
           }
           queue.pop_front();
@@ -280,6 +310,7 @@ static int Trial(int argc, char** argv) {
     std::this_thread::sleep_until(std::chrono::system_clock::time_point(std::chrono::milliseconds(epoch)));
   }
   auto wall = now_ms();
+  auto cpu = std::clock();
   start = Clock::now();
   ready.arrive_and_wait();
   std::atomic<bool> finished = false;
@@ -305,6 +336,7 @@ static int Trial(int argc, char** argv) {
   if (rw || seqw)
     for (auto& h : handles) Check(sdk.FSync(h), "publish-writes");
   auto elapsed = Us(start);
+  const auto cpu_us = static_cast<uint64_t>((std::clock() - cpu) * 1e6 / CLOCKS_PER_SEC);
   auto after = sdk.GetClientStats();
   if (queued) Require(after.async_writes - before.async_writes == progress.load(), "async-submissions");
   finished = true;
@@ -315,7 +347,7 @@ static int Trial(int argc, char** argv) {
   Require(sum.calls && sum.ops == progress, "empty-window");
   if (rw)
     for (size_t i = 0; i < width; i++)
-      for (auto off : verify[i]) read(queued ? i : i / depth, off, 1);
+      for (auto off : verify[i]) read(queued ? i : i / depth, off, ordered ? generation(i, off) : 1);
   if (seqw)
     for (size_t i = 0; i < jobs; i++) read(i, 0, 2);
   if (!seed && !ingest)
@@ -338,6 +370,9 @@ static int Trial(int argc, char** argv) {
   std::printf(",\"blob_workers\":%u,\"blob_max_inflight_rpcs\":%u,\"publication_workers\":%u",
               after.settings.connections.blob_io_threads, after.settings.connections.blob_max_inflight_rpcs,
               after.settings.publication_workers);
+  std::printf(",\"client_cpu_us\":%lu,\"ordered_stamps\":%d,\"full_readback\":%d", cpu_us, int(ordered),
+              int(verify_all));
+  if (rr) std::printf(",\"after_writes\":%u", after_writes);
   std::printf(",\"final_fsync_us\":%lu", rw || seqw ? elapsed - foreground : 0);
 #define NEOFS_FIELD(name) std::printf(",\"" #name "\":%lu", after.name - before.name)
   NEOFS_FIELD(peer_rpcs);
@@ -346,6 +381,8 @@ static int Trial(int argc, char** argv) {
   NEOFS_FIELD(read_groups);
   NEOFS_FIELD(extent_cache_hits);
   NEOFS_FIELD(extent_cache_misses);
+  NEOFS_FIELD(extent_invalidations);
+  std::printf(",\"extent_cache_bytes\":%lu", after.extent_cache_bytes);
   NEOFS_FIELD(data_blob_opens);
   NEOFS_FIELD(data_blob_retries);
   NEOFS_FIELD(data_blob_reads);

@@ -311,7 +311,8 @@ class InodeClient::Impl : public ReadTransport {
     owner = member.sdk_id;
     return {};
   }
-  Status ReadData(uint16_t shard, const Request& req, Reply& result, ExtentTicket ticket, bool refresh = false) const {
+  Status ReadData(uint16_t shard, const Request& req, Reply& result, ExtentTicket ticket, bool refresh = false,
+                  std::span<const uint16_t> fetched = {}) const {
     if (result.extents.empty()) return {};
     // The SDK queue waits for Blob IO after the Peer completion callback returns.
     // A retired address gets exactly one fresh location lookup and direct CS read.
@@ -322,24 +323,27 @@ class InodeClient::Impl : public ReadTransport {
             if (refresh) return Error(KYTESTORE_UNAVAILABLE);
             return Send(shard, req.op, !req.batch.empty(), {}, fresh, &req, nullptr, {}, true);
           },
-          [&](const Reply& checked) { tokens->Learn(shard, ticket, req, checked, filesystem.segment_bytes); },
+          [&](const Reply& checked) { tokens->Learn(shard, ticket, req, checked, filesystem.segment_bytes, fetched); },
           [&](std::span<const ReadExtent> failed) { tokens->FailedRead(shard, req, failed); });
     });
     // An invalid frame can never identify the affected handles reliably.
     if (s.code == KYTESTORE_PROTOCOL_ERROR) tokens->Forget(shard);
     return s;
   }
-  Status Start(ReadRpc& rpc) const override {
+  Status Prepare(ReadRpc& rpc, uint64_t& owner) const {
     if (rpc.request.handle_ranges || (rpc.request.token & kSingleWriterToken)) {
       auto s = writer->Flush(rpc.shard, rpc.request);
       if (!s.ok()) return s;
     }
+    // ReadWindow may reuse a slot for another owner, including an older one
+    // without reader proofs. Never send the previous slot's missing row IDs.
+    rpc.missing.rows.clear();
+    rpc.mapped = {};
     rpc.vacant = rpc.single_only = false;
     const auto& req = rpc.request;
     if (req.op != Op::Read && req.op != Op::Lookup && req.op != Op::PRead && req.op != Op::ReadRanges)
       return Error(KYTESTORE_INVALID_ARGUMENT);
     if (auto s = Validate(req, rpc.shard, options.shard_count); !s.ok()) return s;
-    uint64_t owner = 0;
     Mapping mapping;
     rpc.ticket = {};
     auto s = Owner(rpc.shard, owner, req, rpc.locate, mapping, &rpc);
@@ -349,17 +353,28 @@ class InodeClient::Impl : public ReadTransport {
       return s;
     }
     if (mapping.reusable) {
-      rpc.ticket = tokens->Probe(rpc.shard, owner, req, rpc.mapped);
-      if (rpc.ticket.hit) {
-        rpc.Done({}, {});
-        return {};
-      }
+      rpc.ticket = tokens->Probe(rpc.shard, owner, req, rpc.mapped, &rpc.missing);
+      if (rpc.ticket.hit) return {};
     }
-    rpc.wire = mapping.Encode(rpc.shard, req, rpc.locate, rpc.ticket);
-    Count(req.op, !req.batch.empty());
+    if (!rpc.missing.rows.empty())
+      rpc.wire = mapping.Encode(rpc.shard, rpc.missing.Select(req), rpc.locate, rpc.ticket);
+    else
+      rpc.wire = mapping.Encode(rpc.shard, req, rpc.locate, rpc.ticket);
+    return {};
+  }
+  Status Issue(ReadRpc& rpc, uint64_t owner) const {
+    Count(rpc.request.op, !rpc.request.batch.empty());
     auto status = peer.CallAsync(owner, rpc.wire, rpc);
     if (status.ok()) asynchronous.fetch_add(1, std::memory_order_relaxed);
     return status;
+  }
+  Status Start(ReadRpc& rpc) const override {
+    uint64_t owner = 0;
+    auto s = Prepare(rpc, owner);
+    if (!s.ok()) return s;
+    if (!rpc.ticket.hit) return Issue(rpc, owner);
+    rpc.Done({}, {});
+    return {};
   }
   Status Finish(ReadRpc& rpc, Reply& result) const override {
     const auto& req = rpc.request;
@@ -374,7 +389,16 @@ class InodeClient::Impl : public ReadTransport {
         s = DecodeReply(rpc.response.View(), result, req.batch.empty() ? 0 : BatchLimit(req.op),
                         req.op == Op::ReadRanges, rpc.locate);
       rpc.response = {};
-      if (s.ok()) s = ReadData(rpc.shard, req, result, rpc.ticket);
+      if (s.ok() && !rpc.missing.rows.empty()) {
+        s = rpc.missing.Join(rpc.mapped, result);
+        if (s.code == KYTESTORE_CONFLICT) {
+          // The smaller reply cannot authorize earlier hits across a change.
+          // Never replay the compact request as the original caller batch.
+          result = {};
+          return Send(rpc.shard, req.op, true, {}, result, &req, &rpc, {}, true);
+        }
+      }
+      if (s.ok()) s = ReadData(rpc.shard, req, result, rpc.ticket, false, rpc.missing.rows);
     }
     return s.ok() && !req.direct ? Resolve(rpc.shard, req, result) : s;
   }
@@ -686,12 +710,13 @@ Status InodeClient::Open(const Options& o) {
   if (s.ok()) impl_ = std::move(next);
   return s;
 }
-Status InodeClient::StartRead(ReadRpc& rpc, uint64_t bytes) const {
+Status InodeClient::PrepareRead(ReadRpc& rpc, uint64_t bytes, uint64_t& owner) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   rpc.charge.emplace(impl_->admission.Try(Impl::kCallBytes + bytes));
   if (!*rpc.charge) return impl_->Reject();
-  return impl_->Start(rpc);
+  return impl_->Prepare(rpc, owner);
 }
+Status InodeClient::StartRead(ReadRpc& rpc, uint64_t owner) const { return impl_->Issue(rpc, owner); }
 Status InodeClient::FinishRead(ReadRpc& rpc, Reply& reply, std::span<const RangeInput> ranges) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   Reply checked;

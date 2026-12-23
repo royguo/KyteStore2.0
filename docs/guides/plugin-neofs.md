@@ -27,22 +27,33 @@ The [shard queue](../../plugin/neofs/src/server/group.h) takes compatible reques
 sequenceDiagram
     participant Q as NM shard queue
     participant T as KyteTree
+    participant W as WAL writer
     participant B as Meta Blob
     participant M as KyteStore MS
-    Q->>T: Commit staged edits after required Data Blob receipts
-    T->>B: Append one write-ahead log (WAL) frame
-    T->>B: Sync the head
-    alt Sync confirmed
-        B-->>T: Durable prefix
-        T-->>Q: Publish the new tree view
-        Q-->>Q: Complete the group's successful replies
+    Q->>T: Prepare group A after Data Blob receipts
+    T-->>Q: Private root and one encoded frame
+    Q->>W: Post frame A on the shared runtime
+    par One WAL in flight
+        W->>B: Append A and sync the head
+    and Optional work on the FIFO
+        Q->>Q: Stage compatible requests for B against the private root
+    end
+    alt Sync confirmed and ownership valid
+        B-->>W: Durable prefix
+        W->>T: Publish root A
+        W-->>Q: Complete A and continue with B
     else Storage outcome unknown
+        W-->>Q: Discard B and withhold success for A and B
         Q->>M: Resolve the authoritative shard head during recovery
         Q->>T: Reopen the checkpoint and replay the durable suffix
     end
 ```
 
 [One commit](../../plugin/neofs/src/storage/commit.cc) keeps extent changes, live-byte accounting and the stream's acknowledged end offset together. The publication acknowledgement can arrive after the foreground [data append](#publish-writes-and-recover-a-tail). Use a successful `FSync`, `FDataSync` or `CloseFile` as the writer's publication barrier. If a reply is lost, check the recovered state before repeating a mutation.
+
+The [WAL writer](../../plugin/neofs/src/server/wal.cc) runs on the existing runtime. It starts as soon as a group is ready. During the write the owner may prepare one following group of confirmed publications. A read, lease change, maintenance job or transaction ends this overlap. A failed WAL discards dependent work. The published WAL prefix and independently recoverable Data Blob tails determine which writes survive a restart. If ownership expires, the former owner stops serving.
+
+All shards on an NM share an [admission budget](../../plugin/neofs/src/server/wal_budget.h) of 1/64 of the effective NM memory. At 2 cores and 4 GiB this reserves up to 64 MiB of estimated publication work. An overloaded caller parks before acquiring the shard lock. Check the derived settings `wal-queue-bytes` and `wal-group-blocks`, then compare `nm_wal_queue_peak_bytes` and `nm_wal_queue_waits` with the request rate.
 
 Under WAL or memory pressure the shard writes a checkpoint. It synchronizes the page segments and replacement head before [publishing the head](../../plugin/neofs/src/storage/tree/store.cc) under its MS lease. Only a published head authorizes reclamation. On takeover, the new owner validates the previous committed prefix and rebuilds its indexes before serving the shard. Never delete segments by age. A current checkpoint may still reference older pages.
 
@@ -290,7 +301,7 @@ sequenceDiagram
     end
 ```
 
-An append carries up to 64 full blocks. Background publication groups up to 256 blocks (1 MiB of user data), normally on a 5 ms timer. The SDK can keep intermediate parts of a single sequential write together for up to 100 ms before scheduling publication. The timer gives no upper bound under load. Eight outstanding batches on one stream or pressure on the SDK queue can delay the next append. The same Blob handle orders MS syncs with appends, while a previous NM acknowledgement can overlap the next append.
+An append carries up to 64 full blocks. The SDK issues ready bursts immediately and requests a Data Blob sync at up to 1,024 blocks (4 MiB of user data), on a 5 ms timer, on rollover or at an explicit barrier. One NM publication may combine up to 1,024 consecutive block descriptors on the same Blob if all included syncs have already succeeded. The publisher sends the available prefix immediately. The SDK can keep intermediate parts of a single sequential write together for up to 100 ms before scheduling publication. The timer gives no upper bound under load. The next append waits if it would exceed 8 MiB of unpublished data per stream, if eight acknowledgements are outstanding or if the SDK queue is under pressure. The same Blob handle orders MS syncs with appends, while a previous NM acknowledgement can overlap the next append.
 
 The NM trusts the owning SDK's MS-confirmed end offset for this operation. Opening the Data Blob for every publication could observe an already longer prefix. The NM still checks the actual length at stream release and during recovery.
 

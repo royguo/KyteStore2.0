@@ -89,6 +89,7 @@ class ReadQueue {
   size_t Select(Queue::Iterator it, Queue::Iterator end) const;
   void Run(Queue::Group& jobs);
   void Execute(Queue::Group& jobs);
+  void Complete(Queue::Group& jobs);
   void Launch(Queue::Group& jobs, Request request, uint16_t shard, uint64_t bytes);
   void LaunchHandles(Queue::Group& jobs);
   bool LaunchBatch(Queue::Group& jobs, Inode parent);

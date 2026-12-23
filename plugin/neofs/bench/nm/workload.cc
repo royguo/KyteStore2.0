@@ -56,7 +56,7 @@ void Stream::PrepareData(bool seed) {
   Require(blob->Size() == 0, "new Data Blob is not empty");
   const auto blocks = options_.Blocks();
   const auto total = seed ? blocks : options_.operations;
-  const auto width = seed ? Batch::kPublishBlocks : options_.batch;
+  const auto width = seed ? Batch::kBurstBlocks : options_.batch;
   const auto window = options_.window ? options_.window : blocks;
   std::mt19937_64 rng(seed_);
   Batch batch{id, 0, {}};
@@ -73,7 +73,14 @@ void Stream::PrepareData(bool seed) {
       payload.bytes.append(kMaxFileBytes, '\0');
       batch.blocks.push_back(record);
     }
-    Check(blob->Append(payload.bytes), "prepare data append");
+    // A wide receipt models several contiguous confirmed flights. Keep
+    // the prefill and physical append size independent of that wire limit.
+    std::string_view bytes = payload.bytes;
+    while (!bytes.empty()) {
+      auto part = bytes.substr(0, Batch::kBurstBlocks * Batch::kStride);
+      Check(blob->Append(part), "prepare data append");
+      bytes.remove_prefix(part.size());
+    }
     batch.published_end = batch.End();
     Require(blob->Size() == batch.End(), "append prefix mismatch");
     Request req{Op::PublishData, kRoot, "", 0, batch.Encode(), kDeferred};

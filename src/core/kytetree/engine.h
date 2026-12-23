@@ -36,7 +36,8 @@ class Engine : public std::enable_shared_from_this<Engine> {
   Engine(BlobSdkRuntime runtime, std::shared_ptr<Context> context, bool sequenced)
       : context(std::move(context)), runtime_(std::move(runtime)), sequenced_(sequenced) {}
   Status Recover();
-  Status Submit(const Rows& rows, std::optional<uint64_t> expected);
+  Status Submit(const Rows& rows, std::optional<uint64_t> expected, PreparedCommit* prepare = nullptr);
+  Status Finish(PreparedCommit& pending);
   Status Checkpoint(bool compact, bool exclusive = false);
   Status Flush();
   Status Close();
@@ -46,6 +47,7 @@ class Engine : public std::enable_shared_from_this<Engine> {
  private:
   Status State() const;  // Caller holds mutex_.
   Status Unknown(Status error);
+  Status Install(Snapshot next, std::string_view frame);  // Requires the writer permit.
   void Schedule();
   void Done(Status status);
   void Collect();

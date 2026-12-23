@@ -18,6 +18,12 @@ Status FileSystem::Commit(uint32_t mutations) {
   // authorize disposal of Data Blobs retired by this very frame.
   return gc::AfterCommit(gc_, journal_, false);
 }
+Status FileSystem::PreparePublication(Frame& frame, uint32_t mutations) {
+  // Keep GC's checkpoint barrier and data retirement on the serial path.
+  if (gc_.flush || gc_.staged.blobs || gc_.pending.blobs) return Commit(mutations);
+  return journal_.Rows().Commit(journal_.Next(), journal_.inodes, mutations, &frame);
+}
+
 static bool DecodeInode(const RecordView& row, FileView& file) {
   return row.embedded && row.inode == kInodes && file.Decode(row.data);
 }

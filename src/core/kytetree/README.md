@@ -20,6 +20,8 @@ Call the methods from a runtime coroutine. The tree creates no threads. It posts
 3. A successful commit has synced one WAL frame and published one complete root. `Flush` waits for earlier writers. `Checkpoint()` also persists the page table and reclaims covered WAL bytes. `Checkpoint(true)` repacks all live records.
 4. Release views promptly. Call `Close` to stop admission and drain maintenance. Release the tree, all views and the storage before shutting down the dispatcher or the SDK. A successful close can leave committed batches to replay.
 
+For an externally sequenced owner, `OpenSequenced` also supports `Prepare` followed by `CommitPrepared`. The move-only result holds an encoded frame and a private snapshot. The owner may use that snapshot to compute dependent edits during the WAL write. Ordinary readers observe only committed roots. A replaced root (including a checkpoint) invalidates a prepared frame. Discard all dependent work on failure and reopen on an unknown outcome. Keep checkpoint work serialized when `RequiresCheckpoint()` is true.
+
 ### Hosts with an existing write sequencer
 
 [NeoFS](../../../plugin/neofs/src/storage/tree/index.cc) uses `Tree::OpenSequenced`. The host runs

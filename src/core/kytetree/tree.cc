@@ -80,6 +80,12 @@ Status Tree::Commit(const WriteBatch& batch, std::optional<uint64_t> expected) {
   if (auto s = detail::Validate(batch, engine_->context->options.page_bytes); !s.ok()) return s;
   return engine_->Submit(detail::Normalize(batch.Changes()), expected);
 }
+Status Tree::Prepare(const WriteBatch& batch, PreparedCommit& out) {
+  if (batch.Changes().empty() || out.base_) return {KYTESTORE_INVALID_ARGUMENT, {}};
+  if (auto s = detail::Validate(batch, engine_->context->options.page_bytes); !s.ok()) return s;
+  return engine_->Submit(detail::Normalize(batch.Changes()), {}, &out);
+}
+Status Tree::CommitPrepared(PreparedCommit pending) { return engine_->Finish(pending); }
 }  // namespace kytestore::tree
 
 namespace kytestore::tree::detail {
@@ -104,7 +110,51 @@ Status Engine::Flush() {
   return State();
 }
 
-Status Engine::Submit(const Rows& rows, std::optional<uint64_t> expected) {
+Status Engine::Install(Snapshot next, std::string_view frame) {
+  const auto& o = context->options;
+  const auto io_start = std::chrono::steady_clock::now();
+  try {
+    if (auto s = context->store->Commit(frame); !s.ok()) return Unknown(std::move(s));
+  } catch (...) {
+    // No exception after entering the storage adapter proves that the bytes were rejected.
+    return Unknown({KYTESTORE_INTERNAL, {}});
+  }
+  auto io_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - io_start).count();
+  context->Resize(next->dirty);
+  bool due;
+  {
+    std::lock_guard lock(mutex_);
+    live_ = std::move(next);
+    tail_ += frame.size();
+    stats_.wal_commit_us += io_us;
+    stats_.wal_bytes += frame.size();
+    due = tail_ >= o.checkpoint_bytes || live_->dirty >= o.memory_bytes / 2;
+  }
+  if (due && !sequenced_) Schedule();
+  return {};
+}
+
+Status Engine::Finish(PreparedCommit& pending) {
+  if (!sequenced_ || !pending.base_ || pending.working_.context_ != context) return {KYTESTORE_INVALID_ARGUMENT, {}};
+  {
+    Gate::Guard turn(writer_);
+    {
+      std::lock_guard lock(mutex_);
+      if (auto s = State(); !s.ok()) return s;
+      if (live_ != pending.base_) return {KYTESTORE_CONFLICT, "stale prepared root"};
+    }
+    pending.base_.reset();
+    if (auto s = Install(std::move(pending.working_.root_), pending.frame_); !s.ok()) return s;
+  }
+  if (pending.spill_) {
+    if (auto s = Checkpoint(false, true); !s.ok()) return Unknown(std::move(s));
+  }
+  return {};
+}
+
+Status Engine::Submit(const Rows& rows, std::optional<uint64_t> expected, PreparedCommit* prepare) {
+  if (prepare && !sequenced_) return {KYTESTORE_UNSUPPORTED, {}};
   auto& o = context->options;
   for (;;) {
     bool spill = false;
@@ -131,22 +181,15 @@ Status Engine::Submit(const Rows& rows, std::optional<uint64_t> expected) {
           // No allocation or storage read is required to publish after the WAL
           // barrier. Readers see exactly one of the two immutable directories.
           auto frame = WalFrame(next->lsn, rows);
-          const auto io_start = std::chrono::steady_clock::now();
-          if (auto s = context->store->Commit(frame); !s.ok()) return Unknown(s);
-          auto io_us =
-              std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - io_start)
-                  .count();
-          context->Resize(next->dirty);
-          bool due;
-          {
-            std::lock_guard lock(mutex_);
-            live_ = std::move(next);
-            tail_ += frame.size();
-            stats_.wal_commit_us += io_us;
-            stats_.wal_bytes += frame.size();
-            due = tail_ >= o.checkpoint_bytes || live_->dirty >= o.memory_bytes / 2;
+          if (prepare) {
+            prepare->base_ = current;
+            prepare->working_.context_ = context;
+            prepare->working_.root_ = std::move(next);
+            prepare->frame_ = std::move(frame);
+            prepare->spill_ = spill;
+            return {};
           }
-          if (due && !sequenced_) Schedule();
+          if (auto s = Install(std::move(next), frame); !s.ok()) return s;
           if (!spill) return {};
         }
         if (!spill && !current->dirty) return {KYTESTORE_OUT_OF_MEMORY, "batch exceeds decoded page budget"};

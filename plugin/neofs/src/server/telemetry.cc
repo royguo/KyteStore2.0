@@ -79,6 +79,15 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   metrics.Counter("nm_fifo_wait_us", queue.wait_us);
   metrics.Counter("nm_publish_requests", queue.publishes);
   metrics.Counter("nm_publish_groups", queue.batches);
+  const auto wal = wal_.Stats();
+  metrics.Gauge("nm_wal_queue_limit_bytes", wal_.Bytes());
+  metrics.Gauge("nm_wal_queue_used_bytes", wal.used);
+  metrics.Gauge("nm_wal_queue_peak_bytes", wal.peak);
+  metrics.Counter("nm_wal_queue_waits", wal.waits);
+  metrics.Counter("nm_publish_wal_groups", queue.wal_groups);
+  metrics.Counter("nm_publish_overlap_groups", queue.overlap_groups);
+  metrics.Counter("nm_publish_overlap_requests", queue.overlap_jobs);
+  metrics.Counter("nm_publish_discarded_requests", queue.discarded);
   metrics.Counter("nm_publish_apply_us", queue.apply_us);
   metrics.Counter("nm_publish_commit_us", queue.commit_us);
   metrics.Counter("nm_publish_failures", queue.failures);

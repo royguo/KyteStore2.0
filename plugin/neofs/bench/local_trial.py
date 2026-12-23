@@ -151,7 +151,7 @@ if __name__ == "__main__":
                         help="RTC workers per local CS, with eight partitions for the two-worker run")
     parser.add_argument("--random-io-kib", type=int, choices=(4, 64), default=4,
                         help="block size for random read and write only (default 4 KiB)")
-    parser.add_argument("--read-depth", type=int, choices=range(1, 129), metavar="1..128",
+    parser.add_argument("--read-depth", type=int, choices=range(1, 513), metavar="1..512",
                         help="outstanding PReadAsync requests in the random read window (default 16)")
     parser.add_argument("--async-write-depth", type=int, choices=range(1, 513), metavar="1..512",
                         help="submit random writes with PWriteAsync at this queue depth instead of blocking threads")

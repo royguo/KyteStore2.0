@@ -10,6 +10,7 @@
 #include "components/interval_index.h"
 #include "components/segmented_cache.h"
 #include "protocol.h"
+#include "sdk/io/missing_ranges.h"
 #include "sdk/lease/token_renewal.h"
 
 namespace neofs::sdk::internal {
@@ -42,8 +43,9 @@ class ExtentCache {
   void FailedRead(uint16_t shard, const Request&, std::span<const ReadExtent>);
   void ForgetAll();
   ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, const TokenRenewal&, Reply&,
-                     Time now = Clock::now());
-  void Learn(uint16_t shard, ExtentTicket, const Request&, const Reply&, uint64_t segment_bytes, const TokenRenewal&);
+                     Time now = Clock::now(), MissingRanges* missing = nullptr);
+  void Learn(uint16_t shard, ExtentTicket, const Request&, const Reply&, uint64_t segment_bytes, const TokenRenewal&,
+             std::span<const uint16_t> fetched = {});
   void Statistics(ClientStats&) const;
 
  private:
@@ -144,7 +146,7 @@ class ExtentCache {
     }
   };
   static bool Identify(const Request&, uint16_t row, Address&, uint64_t& offset, uint32_t& length);
-  bool Lookup(const Request&, const Grant&, const TokenRenewal&, Reply&);
+  bool Lookup(const Request&, const Grant&, const TokenRenewal&, Reply&, MissingRanges*);
   void Revoke(Grant&);
   bool Advance(Grant&, const ReaderProof&, std::string_view, uint64_t expected_base);
   void EraseHandles(Grant&, std::span<const Inode>);

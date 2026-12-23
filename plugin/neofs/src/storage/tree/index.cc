@@ -268,6 +268,19 @@ Status Index::Stage(const Edits& edits, const std::set<RowKey>& directories, con
   return {};
 }
 
+void Index::ClearGroup() {
+  group_ = {};
+  applied_ = pending_bytes_ = 0;
+  catalog_.clear();
+  stream_changes_.clear();
+}
+
+void Index::Complete(uint32_t mutations) {
+  if (group_.Changes().empty()) view_.reset();
+  stats_.mutations += mutations;
+  Observe();
+}
+
 void Index::Observe() {
   auto stats = tree_->Stats();
   stats_.pages = stats.pages;

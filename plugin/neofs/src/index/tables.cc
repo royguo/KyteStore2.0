@@ -45,6 +45,17 @@ Status Tables::Fetch(Inode table, const Position& key, const Record*& out) {
   }
   auto [it, added] = selected_.try_emplace(k);
   if (added) {
+    // A predecessor at exactly the requested position also answers Get
+    // and Drop. The private edit above always wins over this snapshot.
+    if (table == kExtents && NumericKey(key.name)) {
+      auto base = floors_.find(k);
+      if (base != floors_.end()) {
+        if (base->second.start && base->second.start == NumberAt(key.name, 9))
+          it->second = Record{kExtents, false, base->second.value, true};
+        out = it->second ? &*it->second : nullptr;
+        return {};
+      }
+    }
     Record value;
     auto s = journal_.Rows().Lookup(table, key, value);
     if (s.ok())

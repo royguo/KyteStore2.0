@@ -46,10 +46,10 @@ if [[ -f "$sdk/libs/libkytestore_sdk.so" ]]; then sdk_lib="$sdk/libs"; fi
 sdk_dispatch=("$build/sdk_fanout.o" -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkyte_tree -lkytestore_sdk)
 "$compiler" "${flags[@]}" tests/sdk/rename.cc "$build/src_protocol.cc.o" "${sdk_dispatch[@]}" -o "$build/rename"
 "$build/rename"
-"$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/transaction.cc "${objects[@]}" \
+"$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/wal.cc src/server/transaction.cc "${objects[@]}" \
     "${sdk_dispatch[@]}" -o "$build/service"
 timeout 60 "$build/service"
-"$compiler" "${flags[@]}" tests/directory_transaction.cc src/server/service.cc src/server/transaction.cc \
+"$compiler" "${flags[@]}" tests/directory_transaction.cc src/server/service.cc src/server/wal.cc src/server/transaction.cc \
     "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/directory-transaction"
 timeout 60 "$build/directory-transaction"
 "$compiler" "${flags[@]}" tests/sdk/filesystem_contract.cc src/sdk/lease/token_renewal.cc \

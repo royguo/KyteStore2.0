@@ -1,5 +1,7 @@
 #include "format/direct.h"
 
+#include <random>
+
 #include "format/aligned_batch.h"
 #include "index/filesystem.h"
 #include "memory.h"
@@ -243,6 +245,56 @@ static void ScatteredRetirement() {
     publish({8, 4, 0, 2, 6, 1, 4}, 'p');
     verify(fs);
     CHECK(fs.Counters().data_storage_bytes == 18 * length);
+  }
+  FileSystem recovered(config, disk);
+  OK(recovered.Open());
+  verify(recovered);
+}
+
+// The preimage for a sparse batch may contain one long extent, many
+// singleton rows, and holes on either side of the inode-resident extent.
+// Use an independent block oracle, including duplicates across publications.
+static void RandomReplacements() {
+  Config config;
+  config.cache_pages = 16;
+  Memory disk;
+  constexpr size_t blocks = 1537;
+  std::array<char, blocks> expected{};
+  auto verify = [&](FileSystem& fs) {
+    for (size_t i = 0; i < blocks; ++i) {
+      auto r = Execute(fs, {Op::PRead, kRoot, "target", i * kMaxFileBytes, {}, kMaxFileBytes});
+      CHECK(r.data == std::string(kMaxFileBytes, expected[i]));
+    }
+    const auto live = blocks - std::count(expected.begin(), expected.end(), 0);
+    CHECK(fs.Counters().data_live_bytes == live * length);
+  };
+  {
+    FileSystem fs(config, disk);
+    OK(fs.Open());
+    auto writer = Exclusive(fs, "target");
+    std::mt19937_64 rng(7289);
+    auto batch = NewStream(fs);
+    for (size_t pass = 0; pass < 9; ++pass) {
+      auto put = [&](size_t i) {
+        expected[i] = static_cast<char>(1 + rng() % 126);
+        WriteBlock(disk, batch, writer, i, expected[i]);
+      };
+      if (!pass) {
+        for (size_t i = 0; i < 512; ++i) put(i);
+        put(blocks - 1);
+      } else {
+        put(0);
+        put(blocks - 1);
+        for (size_t i = 0; i < 288; ++i) put(rng() % (blocks - 1));
+        put(0);
+      }
+      Execute(fs, CommitBatch(batch));
+      Execute(fs, CommitBatch(batch));
+      if (pass == 1 || pass == 8) verify(fs);
+      batch.begin = batch.End();
+      batch.blocks.clear();
+    }
+    Execute(fs, ReleaseBatch(batch));
   }
   FileSystem recovered(config, disk);
   OK(recovered.Open());
@@ -576,6 +628,7 @@ int main() {
   neofs::test::BlobPool();
   neofs::test::Aligned();
   neofs::test::ScatteredRetirement();
+  neofs::test::RandomReplacements();
   neofs::test::PipelinedPrefixes();
   for (bool prefix : {false, true})
     for (bool lost : {false, true}) neofs::test::RestartAligned(prefix, lost);

@@ -61,6 +61,42 @@ static void PublicationPrefix() {
   c.batch.blocks.emplace_back();
   c.sync.end = c.batch.End();
   CHECK(count() == 2);
+
+  // Four full, confirmed flights can share a receipt. Never wait for a
+  // fifth, skip an unconfirmed middle flight or cross a stream rotation.
+  using Batch = direct::AlignedBatch;
+  static_assert(Batch::kBurstBlocks == 256 && Batch::kPublishBlocks == 1024);
+  using sdk::internal::PublicationFull;
+  constexpr uint64_t origin = 97 * Batch::kStride;
+  constexpr uint64_t end = origin + 2 * Batch::kPublishBlocks * Batch::kStride;
+  // The limit applies to the span, not the absolute Blob offset. Two
+  // large syncs can fill it, as can eight single-block receipts.
+  static_assert(!PublicationFull(2, origin, end));
+  static_assert(PublicationFull(2, origin, end + Batch::kStride));
+  static_assert(PublicationFull(8, origin, origin + 9 * Batch::kStride));
+  static_assert(!PublicationFull(7, origin, origin + 8 * Batch::kStride));
+  // Collecting one short receipt can still leave no room for a burst.
+  constexpr uint64_t next = end + 2 * Batch::kStride;
+  static_assert(PublicationFull(3, origin + Batch::kStride, next));
+  static_assert(!PublicationFull(2, origin + 2 * Batch::kStride, next));
+  std::array<Flight, 5> full{};
+  std::array<Delivery, 5> ordered{};
+  uint64_t offset = 0;
+  for (size_t i = 0; i < full.size(); ++i) {
+    auto& flight = full[i];
+    ordered[i] = {1, &flight};
+    flight.batch.id = {1, 7};
+    flight.batch.begin = offset;
+    flight.batch.blocks.resize(Batch::kBurstBlocks);
+    flight.sync.end = offset = flight.batch.End();
+  }
+  auto prefix = [&] { return sdk::internal::ConfirmedPrefix(ordered.begin(), ordered.end()); };
+  CHECK(prefix() == 4);
+  full[2].sync.end = 0;
+  CHECK(prefix() == 2);
+  full[2].sync.end = full[2].batch.End();
+  full[3].batch.id.low++;
+  CHECK(prefix() == 3);
 }
 
 // Complete in reverse order. The submitter must issue the whole window

@@ -41,6 +41,7 @@ class Fanout {
   // share one reservation counter, including newly mounted and recovering shards.
   Fanout() = default;
   explicit Fanout(kytestore::BlobSdkRuntime runtime) : state_(std::make_shared<State>(std::move(runtime))) {}
+  const kytestore::BlobSdkRuntime* Runtime() const { return state_ ? &state_->runtime : nullptr; }
   void Run(size_t count, size_t limit, const std::function<void(size_t)>& invoke,
            const std::function<bool()>& reserve_helper = {}, FanoutGroup* caller_group = nullptr) const;
 

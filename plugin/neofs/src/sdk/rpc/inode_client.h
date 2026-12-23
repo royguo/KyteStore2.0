@@ -28,9 +28,11 @@ class InodeClient {
   InodeClient(const InodeClient&) = delete;
   InodeClient& operator=(const InodeClient&) = delete;
   Status Open(const Options& options);
-  // A single owner-local asynchronous group. The caller owns the request
-  // and consumes the response on a worker after the ready notification.
-  Status StartRead(ReadRpc& rpc, uint64_t bytes) const;
+  // Prepare acquires admission and checks the local mapping. Complete
+  // hits on the caller's coroutine. Only a miss needs a ready callback
+  // and StartRead on the exact owner selected by PrepareRead.
+  Status PrepareRead(ReadRpc& rpc, uint64_t bytes, uint64_t& owner) const;
+  Status StartRead(ReadRpc& rpc, uint64_t owner) const;
   Status FinishRead(ReadRpc& rpc, Reply& reply, std::span<const RangeInput> ranges) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;
   Status GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const;

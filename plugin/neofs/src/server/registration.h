@@ -3,6 +3,7 @@
 #include "format/bootstrap.h"
 #include "server/node_options.h"
 #include "server/sizing.h"
+#include "server/wal_budget.h"
 
 namespace neofs::registration {
 inline void Switch(Registry& r, const char* key, bool& enabled, const char* help) {
@@ -118,5 +119,14 @@ inline void ObserveServer(Registry& r, const Config& c, const Resources& plan) {
   derived("read-group-items", c.read_group_items, "Files per queued owner read group.");
   derived("commit-bytes", c.commit_bytes, "Combined queued bytes.").Unit("bytes");
   derived("commit-items", c.commit_items, "Creates or ranges per publication.").DependsOn({"commit-bytes"});
+  auto bytes = WalBudget::Limit(plan.bytes);
+  r.Observe("wal-queue-bytes", bytes, uint64_t{0}, "runtime", "Shared estimated descriptor and WAL working space.")
+      .Unit("bytes")
+      .Default("auto")
+      .DependsOn({"memory-mib"})
+      .Source("derived");
+  derived("wal-group-blocks", c.capacity < 2 * kSegmentIoBytes ? kMaxBatch : WalBudget::GroupItems(bytes),
+          "Target descriptors per deferred group. The first RPC is indivisible.")
+      .DependsOn({"wal-queue-bytes"});
 }
 }  // namespace neofs::registration

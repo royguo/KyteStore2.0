@@ -52,13 +52,39 @@ class ReplayTest(unittest.TestCase):
     def test_independent_fifos_and_shared_shard(self):
         for shards in (1, 2):
             sample, checked = run_bench("--operations=1025", "--file-mib=2", "--writers=4",
-                                        f"--shards={shards}", "--batch-blocks=16", "--verify=512",
+                                        f"--shards={shards}", "--batch-blocks=16", "--cpus=1", "--verify=512",
                                         "--backend=delay", "--sync-us=25", "--append-us=10")
             self.assertEqual(sample["requests"], 4 * 65)
             self.assertEqual(sample["file_bytes"], 8 << 20)
             self.assertGreater(sample["sync_us"], 0)
-            self.assertLessEqual(sample["publish_groups"], sample["requests"])
+            self.assertEqual(sample["runtime_issuers"], 4)
+            self.assertLess(sample["publish_groups"], sample["requests"])
+            self.assertEqual(sample["wal_groups"], sample["publish_groups"])
+            self.assertGreater(sample["overlap_groups"], 0)
+            self.assertEqual(sample["discarded"], 0)
+            self.assertEqual(sample["wal_queue_limit_bytes"], sample["memory_budget"] // 64)
+            self.assertGreater(sample["wal_queue_peak_bytes"], 0)
+            self.assertLessEqual(sample["wal_queue_peak_bytes"], sample["wal_queue_limit_bytes"])
             self.assertEqual(checked["verified_after_restart"], 2048)
+
+    def test_wide_receipts_with_short_tail(self):
+        for width in (257, 1024):
+            sample, checked = run_bench(f"--batch-blocks={width}", "--file-mib=8", "--operations=2049",
+                                        "--window-blocks=1", "--probe-failures=true", "--verify=2048")
+            self.assertEqual(sample["requests"], (2049 + width - 1) // width)
+            self.assertEqual(sample["syncs"], sample["requests"])
+            self.assertEqual(checked["verified_after_faults"], 2048)
+            self.assertEqual(checked["verified_after_restart"], 2048)
+
+    def test_queue_budget_across_owners(self):
+        sample, checked = run_bench("--operations=1024", "--file-mib=2", "--writers=48", "--shards=4",
+                                    "--batch-blocks=256", "--cpus=1", "--memory-mib=512", "--verify=512",
+                                    "--backend=delay", "--sync-us=500", "--append-us=120")
+        self.assertEqual(sample["wal_queue_limit_bytes"], 8 << 20)
+        self.assertLessEqual(sample["wal_queue_peak_bytes"], 8 << 20)
+        self.assertGreater(sample["wal_queue_waits"], 0)
+        self.assertEqual(sample["failures"], 0)
+        self.assertEqual(checked["verified_after_restart"], 48 * 512)
 
     def test_namespace_and_file_requests(self):
         for name in ("create", "lookup", "stat", "renew", "list", "read", "rename", "move", "unlink", "sequential"):
@@ -100,7 +126,7 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(config["memory-bytes"], str(128 << 20))
 
     def test_no_network_or_timing_on_bad_inputs(self):
-        for flags in (["--batch-blocks=0"], ["--batch-blocks=257"], ["--operations=0"], ["--file-mib=4096"],
+        for flags in (["--batch-blocks=0"], ["--batch-blocks=1025"], ["--operations=0"], ["--file-mib=4096"],
                       ["--file-mib=1", "--window-blocks=257"], ["--shards=0"], ["--interval=17"],
                       ["--workload=move"], ["--append-us=1"], ["--backend=delay"], ["--backend=blob"],
                       ["--backend=blob", "--coordinator=127.0.0.1:1", "--namespace=1"],

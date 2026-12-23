@@ -37,6 +37,21 @@ and the number of publication coroutines. The report rejects mixed random IO siz
 
 To measure asynchronous random writes, use a fresh report directory and add `--async-write-depth 64` to the single-client command. Values from 1 to 512 select one submitter with that many outstanding futures. Omitting the flag uses eight blocking callers. Both modes include the final `FSync` in throughput. Each process reports the total time spent in that last write barrier in `final_fsync_us` for random and sequential writes. The request histograms measure calls or future completion before that barrier. Compare `ops / direct_appends` for CS batching and `ops / direct_publishes` for NM batching. Inspect `direct_sync_us` separately from `direct_publish_us`. Stage totals can overlap foreground requests.
 
+Read depth accepts 1 through 512 outstanding futures per job. The default for a local run is 16.
+The distributed profile still limits asynchronous IO to 4,096 requests per SDK process.
+
+For a repeatable restart check with the standalone `neofs_trial` driver, seed a fresh directory.
+Set `NEOFS_BENCH_ASYNC_WRITES=1`, `NEOFS_BENCH_WRITES_PER_FILE=262144` and
+`NEOFS_BENCH_STAMP_WRITES=1` for a fixed 4 KiB overwrite trace. Every block records its
+submission number so repeated writes to one offset can be distinguished. Start a new reader
+with the same file geometry, `NEOFS_BENCH_STAMP_WRITES=1` and
+`NEOFS_BENCH_AFTER_WRITES=262144`. The reader reconstructs the final value of each
+block before starting the timer. For a 2 GiB file, set `NEOFS_BENCH_READS_PER_FILE=524288`
+and `NEOFS_BENCH_VERIFY_ALL=1` to visit every block exactly once. This permutation checks
+recovery. Leave `NEOFS_BENCH_VERIFY_ALL` unset for uniform random reads with replacement.
+The JSON field `client_cpu_us` measures CPU time across the whole client process during
+the timed phase. Elapsed time includes a final write barrier.
+
 The random IO driver reclaims a completed future before blocking on the oldest one. This keeps delayed requests from holding up the next submission when another slot is ready. For a comparison, build both trials from the same driver source, keep the filesystem geometry and queue depths fixed, alternate the versions and use independent write datasets. Report the random IO size, requests per second, latency distribution and final sync time together.
 
 The single-client trial records NM journal counters before and after the timed phase. Compare `nm_append_us`, `nm_sync_us` and `nm_appended_bytes` with SDK publication time. For a standalone `neofs_trial` run, set `NEOFS_BENCH_NM_STATS=1` on one observer only. These measurements cover all shards and include concurrent activity. Summing them across clients would count the same work multiple times.

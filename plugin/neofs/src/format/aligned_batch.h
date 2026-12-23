@@ -11,8 +11,10 @@ namespace neofs::direct {
 // and length follow from the validated contiguous prefix, including repeats.
 struct AlignedBatch {
   static constexpr uint64_t kStride = kMaxFileBytes + kDataHeader;
-  // The wire batch is independent of both the CS append size and the recovery window.
-  static constexpr size_t kPublishBlocks = (1u << 20) / kMaxFileBytes;
+  // A burst encodes ready writes for CS. The publication carries headers
+  // only and can include multiple bursts that share a single MS sync.
+  static constexpr size_t kBurstBlocks = (1u << 20) / kMaxFileBytes;
+  static constexpr size_t kPublishBlocks = 4 * kBurstBlocks;
   static constexpr uint32_t kTag = 0x02414e44;
   SegmentId id;                     // A replayable SDK stream in this shard.
   uint64_t begin = 0;               // Exclusive end of the preceding batch.

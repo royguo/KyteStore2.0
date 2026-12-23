@@ -23,6 +23,7 @@ struct ReadRpc final : kytestore::PeerCompletion {
   bool single_only = false;          // A cached owner lacks handle batches. No frame reached that owner.
   bool locate = false;               // Negotiated on the same cached route as the peer ID.
   ExtentTicket ticket{};             // Local generation captured before async dispatch.
+  MissingRanges missing;             // Handle rows requiring an owner lookup under the same proof.
   Reply mapped;                      // Cache hits still finish on the SDK worker, never on the reactor.
   Status status;                     // Submission or transport result, before decoding the application status.
   kytestore::PeerResponse response;  // Original receive buffer, independent of connection lifetime.

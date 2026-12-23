@@ -29,7 +29,8 @@ static Status DescribeEdges(Files& files, const File& file, Op op, const direct:
 
 // A single journal edit installs the new addresses and retires precisely the
 // old runs they cover. Sparse gaps outside that set survive MultiPWrite.
-Status Files::Install(Inode id, File& file, std::span<const DataLog::Pending> writes, uint64_t end, bool replace) {
+Status Files::Install(Inode id, File& file, std::span<const DataLog::Pending> writes, uint64_t end, bool replace,
+                      std::optional<uint64_t> append_begin) {
   if (replace) {
     auto s = Discard(id, file, 0, file.Blocks());
     if (!s.ok()) return s;
@@ -43,7 +44,7 @@ Status Files::Install(Inode id, File& file, std::span<const DataLog::Pending> wr
   }
   if (!file.small.empty() && (writes.empty() || writes.front().index != 0)) return Error(KYTESTORE_CONFLICT);
   file.small.clear();
-  auto s = Place(file, writes);
+  auto s = Place(file, writes, append_begin);
   if (!s.ok()) return s;
   file.size = std::max(end, file.size);
   file.times.modified = t_.EditTime();

@@ -32,7 +32,8 @@ class Files {
     Inode inode;             // Unique within the admitted edit.
     std::string_view bytes;  // Owned by the caller until Assign returns.
   };
-  Status Install(Inode, File&, std::span<const DataLog::Pending>, uint64_t end, bool replace);
+  Status Install(Inode, File&, std::span<const DataLog::Pending>, uint64_t end, bool replace,
+                 std::optional<uint64_t> append_begin = {});
   Status Assign(std::span<const Contents> input, Op operation);
   Status Write(Inode inode, File& f, uint64_t offset, std::string_view data);
   Status WriteMany(Inode inode, File& f, std::span<const BatchItem> ranges);
@@ -45,7 +46,7 @@ class Files {
   Status Relocate(std::span<const Payload> old, std::span<const DataLog::Pending> writes);
 
  private:
-  Status Place(File& file, std::span<const DataLog::Pending> blocks);
+  Status Place(File& file, std::span<const DataLog::Pending> blocks, std::optional<uint64_t> append_begin = {});
   Status CutWrites(Inode inode, File& file, std::span<const DataLog::Pending> writes, std::vector<FileExtent>& retired);
   Status ReleaseWrites(std::span<FileExtent> retired);
   Status Discard(Inode inode, File& file, uint64_t begin, uint64_t end);

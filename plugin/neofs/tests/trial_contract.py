@@ -150,7 +150,14 @@ kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
         config = json.loads(trial.PROFILE.read_text())
         config["phases"][0]["depth"] = 128
         self.assertEqual(trial.plan(config)["windows"][0]["outstanding_per_host"], 8192)
-        config["phases"][0]["depth"] = 129
+        config["phases"][0]["depth"] = 512
+        self.assertEqual(trial.plan(config)["windows"][0]["outstanding_per_host"], 32768)
+        config["phases"][0]["depth"] = 513
+        with self.assertRaises(ValueError):
+            trial.plan(config)
+        for phase in config["phases"][:4]:
+            phase["jobs"] = 9
+        config["phases"][0]["depth"] = 512
         with self.assertRaises(ValueError):
             trial.plan(config)
 

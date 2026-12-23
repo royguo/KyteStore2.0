@@ -755,6 +755,73 @@ static void Sequenced() {
   Same(tree->Read(), Key(700), std::string(100, 'x'));
   assert(tree->Stats().lsn == 3 && !tree->Stats().background_runs);
 }
+static void PreparedWrites(BlobSdkRuntime rt) {
+  auto store = std::make_shared<TestStore>();
+  std::unique_ptr<Tree> tree;
+  Options o;
+  o.memory_bytes = 65536;
+  Check(Tree::OpenSequenced(store, o, tree));
+  {
+    WriteBatch batch;
+    PreparedCommit pending, stale;
+    assert(tree->Prepare(batch, pending).code == KYTESTORE_INVALID_ARGUMENT);
+    batch.Put("a", "tentative");
+    Check(tree->Prepare(batch, pending));
+    Check(tree->Prepare(batch, stale));
+    assert(tree->Prepare(batch, pending).code == KYTESTORE_INVALID_ARGUMENT);
+    auto view = pending.View();
+    assert(view.Sequence() == 1 && !tree->Read().Sequence() && store->wal.empty() && pending.Bytes());
+    Same(view, "a", "tentative");
+    WriteBatch next;
+    next.Put("b", "private");
+    ReadView child;
+    Check(view.Overlay(next, child));
+    Same(child, "b", "private");
+    store->pause_commit = true;
+    BlobSdkEvent done;
+    Check(rt.Post([&](auto code) noexcept {
+      assert(!code);
+      Check(tree->CommitPrepared(std::move(pending)));
+      done.Signal();
+    }));
+    Check(store->entered.WaitFor(2s));
+    assert(tree->Read().Sequence() == 0);
+    Same(view, "a", "tentative");
+    store->release.Signal();
+    Check(done.WaitFor(2s));
+    const auto bytes = store->wal.size();
+    assert(tree->CommitPrepared(std::move(pending)).code == KYTESTORE_INVALID_ARGUMENT);
+    assert(tree->CommitPrepared(std::move(stale)).code == KYTESTORE_CONFLICT);
+    assert(store->wal.size() == bytes);
+    std::string value;
+    assert(tree->Read().Get("b", value).code == KYTESTORE_NOT_FOUND);
+    Same(tree->Read(), "a", "tentative");
+    Check(tree->Prepare(next, pending));
+    Check(tree->Checkpoint());
+    assert(tree->CommitPrepared(std::move(pending)).code == KYTESTORE_CONFLICT);
+  }
+  WriteBatch large;
+  for (unsigned i = 0; i < 1000; ++i) large.Put(Key(i), std::string(128, 'a'));
+  PreparedCommit big;
+  Check(tree->Prepare(large, big));
+  assert(big.RequiresCheckpoint());
+  Check(tree->CommitPrepared(std::move(big)));
+  assert(tree->Stats().lsn == 2 && tree->Stats().checkpoint_lsn == 2);
+  WriteBatch edit;
+  edit.Put("a", "durable");
+  PreparedCommit lost;
+  Check(tree->Prepare(edit, lost));
+  store->lose_commit = true;
+  auto error = tree->CommitPrepared(std::move(lost));
+  assert(error.code == KYTESTORE_OUTCOME_UNKNOWN && error.cause_code == KYTESTORE_IO_TIMEOUT);
+  assert(tree->Stats().lsn == 2);
+  assert(tree->Commit(edit).code == KYTESTORE_OUTCOME_UNKNOWN);
+  tree.reset();
+  store->lose_commit = false;
+  Check(Tree::OpenSequenced(store, o, tree));
+  Same(tree->Read(), "a", "durable");
+  assert(tree->Stats().lsn == 3);
+}
 static int Run() {
   Sequenced();
   std::string path = std::filesystem::temp_directory_path().string() + "/kyte-tree-crash-XXXXXX";
@@ -791,6 +858,7 @@ static int Run() {
     RecoveryBudget(rt);
     Boundaries(rt);
     Failure(rt);
+    PreparedWrites(rt);
     ConditionalWriters(rt);
     Races(rt);
     Disk(rt, loop.Dispatcher(), tmp);
