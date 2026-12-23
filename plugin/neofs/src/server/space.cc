@@ -7,7 +7,9 @@ using namespace std::chrono_literals;
 
 void ShardManager::ScheduleReport() {
   uint64_t target = 0;
-  if (!routes_.Owner(0, target).ok()) return;
+  // Keep local diagnostics fresh even when no aggregator can be reached.
+  // A newly visible owner triggers an immediate report on the next pass.
+  if (!routes_.Owner(0, target).ok()) target = 0;
   const auto now = Clock::now();
   if (retry_report_.exchange(false)) next_report_ = std::min(next_report_, now + 1s);
   if (target == target_ && now < next_report_) return;
@@ -64,6 +66,7 @@ void ShardManager::ReportSpace(uint64_t target) {
       std::fprintf(stderr, "%s\n", gc::Report(config_.options.namespace_id, id, stats).c_str());
       local->report = Clock::now() + 1min;
     }
+    if (!target) continue;
     batch.push_back(space::Sample::From(id, local->backend.Fence(), seq, stats));
     local.reset();  // Do not pin a retiring shard across a peer call.
     if (batch.size() == space::kBatch) flush();

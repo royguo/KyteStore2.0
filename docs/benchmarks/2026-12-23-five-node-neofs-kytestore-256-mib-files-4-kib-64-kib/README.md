@@ -1,19 +1,19 @@
 # 2026-12-23 · Five-node NeoFS and KyteStore on 256 MiB files with parallel 4 KiB and 64 KiB random overwrite, sequential append, random read and sequential read
 
-## 4 KiB performance per Core
+## IOPS per server core
 
-![Logical IO per provisioned client CPU for NeoFS, KyteStore and the published WEKA and JuiceFS workloads](01-4kib-per-core.png)
+![Five-node results, 4 KiB IOPS per server core and NeoFS deployment topology](01-4kib-per-core.png)
 
-This figure divides logical IOPS by all provisioned CPUs on one client host, including idle CPUs. It excludes storage and metadata hosts. It measures client host capacity. Estimating the CPU time per request would require comparable process measurements on all systems. The published figures use different file sizes, write acknowledgements, protection and hardware.
+Each value divides logical IOPS by the total provisioned logical CPUs on the storage and metadata servers, including idle CPUs. The node count in each label includes the client hosts. Client CPUs are excluded from the divisor. For example, the five-node NeoFS run delivered 815,606 random reads per second, or 25,488 per server vCPU after rounding. This measures throughput per unit of provisioned capacity. It cannot establish the CPU time consumed by each operation.
 
-| Product | Source and workload | Client configuration |
+| System | Server CPUs | Clients and workload |
 |---|---|---|
-| NeoFS | Median of three five-node runs below. One asynchronous request per 4 KiB block. Final `FSync` is timed. | One 64-vCPU host, four SDKs sharing a 32-CPU mask |
-| KyteStore | Same cluster and file geometry. Random reads submit eight independent ranges per call. Sequential reads submit four. Appends include `SyncBlobMeta`. | Same 64-vCPU host and shared mask |
-| WEKA | [Single-client AWS results and fio jobs](https://docs.weka.io/performance/testing-weka-system-performance) report 393,333 random read and 302,333 random write IOPS. Direct IO, 30 s, 64 jobs, 2 GiB files, depth 8. [Eight i3en.12xlarge storage hosts, 4+2 stripes and DPDK](https://docs.weka.io/performance/testing-weka-system-performance/test-environment-details). | One [c5n.18xlarge with 72 vCPUs](https://docs.aws.amazon.com/ec2/latest/instancetypes/co.html), four dedicated frontend cores |
-| JuiceFS | [Official Cloud benchmarks](https://juicefs.com/docs/cloud/benchmark/performance_data) report peaks of 258,000 random read and 57,000 random write IOPS. The read test uses 12 jobs on one 10 GiB file at depth 8. The write test uses 512 MiB per job, depth 1 and local NVMe writeback. Both use fio direct IO for 20 s. | Read on JuiceFS 5.4 with 32 CPUs and 64 GiB. Write on 5.2 with 64 CPUs and 128 GiB. Both use 40 Gbit/s networking. |
+| NeoFS | Three storage nodes and one metadata node, each with 8 vCPUs, for 32 in total | One client runs four SDK processes. Each 4 KiB block uses one asynchronous request. Write timings include the final `FSync`. |
+| KyteStore | Same 32 server vCPUs | Same client and files. Each 4 KiB random read call requests eight ranges. Sequential reads request four. Appends include `SyncBlobMeta`. |
+| WEKA on AWS | Eight [i3en.12xlarge](https://docs.aws.amazon.com/ec2/latest/instancetypes/so.html) servers with 48 vCPUs each, for 384 in total | One or eight c5n.18xlarge clients. WEKA reserves seven dedicated cores per server. |
+| WEKA on Supermicro | Eight dual Xeon Gold 6126 servers with 48 logical CPUs each, for 384 in total | One or eight Supermicro clients. WEKA reserves 19 dedicated cores per server. |
 
-Only NeoFS and KyteStore ran in this lab. The figure uses 64 client CPUs for each, 72 for WEKA and 32 for JuiceFS reads or 64 for JuiceFS writes. Values are rounded to the nearest whole IOPS per CPU. No comparable 4 KiB sequential result appears in the cited vendor tables. A dash leaves that value unspecified. KyteStore has no random overwrite operation on an existing Blob.
+We measured NeoFS and KyteStore on the cluster below. The WEKA bars use its [published single-client and aggregate IOPS](https://docs.weka.io/performance/testing-weka-system-performance) and [test configurations](https://docs.weka.io/performance/testing-weka-system-performance/test-environment-details). WEKA ran fio with 2 GiB files, 64 jobs, depth 8, direct IO, 30 seconds and 4+2 stripes. File sizes, hardware, redundancy and write acknowledgement differ across tests. A dash indicates an unavailable measurement.
 
 ## Five-node configuration
 

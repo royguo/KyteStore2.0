@@ -4,41 +4,6 @@
 #include "server/shard_manager.h"
 
 namespace neofs {
-static constexpr std::string_view names[] = {"unknown",       "lookup",       "list",
-                                             "read",          "stats",        "check_directory",
-                                             "pread",         "read_ranges",  "mkdir",
-                                             "mkdir_striped", "create",       "write",
-                                             "unlink",        "rmdir",        "link",
-                                             "rename",        "replace",      "append",
-                                             "pwrite",        "truncate",     "open",
-                                             "renew",         "close",        "ingest",
-                                             "set_times",     "maintain",     "transaction",
-                                             "coordinate",    "seek_extent",  "get_writer_lease",
-                                             "recover_lease", "sync_tokens",  "freeze_directory",
-                                             "allocate_data", "inspect_data", "publish_data",
-                                             "release_data"};
-static_assert(std::size(names) == static_cast<size_t>(Op::ReleaseData) + 1);
-
-void Telemetry::Observe(uint16_t shard, uint64_t peer, std::string_view request, std::string_view reply,
-                        const Status& result, uint64_t us, uint32_t trace_every) {
-  // The addressed header precedes the operation byte. Check only the reply
-  // status prefix so large, already serialized payloads stay untouched.
-  const auto op = Operation(request);
-  auto& c = rpc[op];
-  auto status = static_cast<uint32_t>(result.code);
-  if (result.ok())
-    status = reply.size() >= 8 ? Decoder(reply.substr(4, 4)).U32() : static_cast<uint32_t>(KYTESTORE_PROTOCOL_ERROR);
-  auto n = c.calls.fetch_add(1, std::memory_order_relaxed);
-  c.micros.fetch_add(us, std::memory_order_relaxed);
-  if (status) ++c.errors;
-  if (us >= 100000) ++c.slow;
-  if (trace_every && n % trace_every == 0)
-    std::fprintf(stderr,
-                 "NeoFS nm_rpc stage=handle shard=%u peer=%lu op=%s sample=%lu request_bytes=%zu "
-                 "response_bytes=%zu elapsed_us=%lu status=%u cause=%d\n",
-                 shard, peer, names[op].data(), n + 1, request.size(), reply.size(), us, status, result.cause_code);
-}
-
 // Prometheus scrapes use only the last FIFO snapshot, counters and cached
 // placement. No calls to MS, Blob listing, journal reads or queued shard jobs.
 Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
@@ -48,6 +13,11 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   // multiply them by the number of mounted shards.
   kytestore::BlobSdkRuntime::Stats runtime{};
   if (auto s = runtime_.GetStats(runtime); !s.ok()) return s;
+  metrics.Gauge("nm_topology_current", telemetry_.TopologyCurrent(now, config_.lease_ms));
+  metrics.Counter("nm_topology_losses", telemetry_.topology_losses);
+  metrics.Counter("nm_maintenance_failures", telemetry_.maintenance_failures);
+  metrics.Counter("nm_invalid_envelopes", telemetry_.malformed);
+  metrics.Gauge("preferred_shards", node_.preferred.size());
   metrics.Counter("nm_runtime_ticks", telemetry_.ticks);
   metrics.Counter("nm_runtime_maintenance", telemetry_.maintenance);
   metrics.Gauge("nm_blob_io_threads", runtime.io_threads);
@@ -84,6 +54,10 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   metrics.Gauge("nm_wal_queue_used_bytes", wal.used);
   metrics.Gauge("nm_wal_queue_peak_bytes", wal.peak);
   metrics.Counter("nm_wal_queue_waits", wal.waits);
+  metrics.Counter("nm_wal_queue_wait_completions", wal.waits - wal.waiting);
+  metrics.Gauge("nm_wal_queue_waiters", wal.waiting);
+  metrics.Counter("nm_wal_queue_wait_us", wal.wait_us);
+  metrics.Counter("nm_wal_queue_rejections", wal.rejected);
   metrics.Counter("nm_publish_wal_groups", queue.wal_groups);
   metrics.Counter("nm_publish_overlap_groups", queue.overlap_groups);
   metrics.Counter("nm_publish_overlap_requests", queue.overlap_jobs);
@@ -146,7 +120,7 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   metrics.Gauge("local_unpublished_blobs", sum.data_unpublished);
   metrics.Gauge("local_pending_unlinks", sum.pending_unlinks);
   metrics.Gauge("local_gc_pending_bytes", sum.data_gc_pending_bytes);
-  metrics.Gauge("local_gc_errors", sum.data_gc_errors + sum.gc_sweep_errors);
+  metrics.Gauge("local_gc_errors", space::Add(sum.data_gc_errors, sum.gc_sweep_errors));
   metrics.Gauge("local_gc_reclaimed_bytes", space::Add(sum.reclaimed_bytes, sum.data_gc_retired_bytes));
   metrics.Gauge("local_recovery_us", sum.recovery_us);
   metrics.Gauge("local_append_us", sum.append_us);
@@ -163,17 +137,7 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   metrics.Counter("reports_ignored", t.ignored);
   metrics.Counter("report_failures", t.send_failures);
   metrics.Counter("snapshot_errors", t.snapshot_errors);
-  auto ops = [&](std::string name, auto field) {
-    metrics.Type(name, true);
-    for (size_t i = 0; i < t.rpc.size(); ++i) {
-      metrics.Sample(name + "_total", (t.rpc[i].*field).load(std::memory_order_relaxed),
-                     ",op=\"" + std::string(names[i]) + "\"");
-    }
-  };
-  ops("rpc_requests", &Telemetry::Counter::calls);
-  ops("rpc_errors", &Telemetry::Counter::errors);
-  ops("rpc_duration_us", &Telemetry::Counter::micros);
-  ops("rpc_slow", &Telemetry::Counter::slow);
+  t.ExportRpc(metrics);
 
   // Export one global set only while serving the actual shard-zero grant.
   // The admin page treats two reporting owners as ambiguous during failover.

@@ -168,15 +168,30 @@ def verify_queries(promtool, work):
                                ("publish_groups", 4), ("publish_requests", 6), ("publish_apply_us", 80),
                                ("publish_commit_us", 2048)):
             series(f"kytestore_neofs_nm_{key}_total", nm, f"0+{increment}x4")
+        for le in ("1.0", "+Inf"):
+            series("kytestore_neofs_rpc_latency_seconds_bucket", dict(nm, op="lookup", le=le), "0+30x4")
+        series("kytestore_neofs_rpc_latency_seconds_count", dict(nm, op="lookup"), "0+30x4")
+        series("kytestore_neofs_rpc_faults_total", dict(nm, op="lookup"), "0+30x4")
+        series("kytestore_neofs_nm_topology_current", nm, "1+0x4")
+        series("kytestore_neofs_nm_wal_queue_waiters", nm, "3+0x4")
+        series("kytestore_neofs_nm_wal_queue_wait_completions_total", nm, "0+15x4")
+        series("kytestore_neofs_nm_wal_queue_wait_us_total", nm, "0+15000x4")
+        series("kytestore_neofs_nm_wal_queue_rejections_total", nm, "0+30x4")
         series("kytestore_neofs_nm_peer_workers", nm, "16+0x4")
         series("kytestore_neofs_nm_blob_inflight_rpcs_limit", nm, "96+0x4")
-    for title, index, expected in (("NM Peer concurrency", 1, 16), ("NM Blob RPC pressure", 1, 96),
+    for title, index, expected in (("NM topology status", 0, 1), ("NM WAL admission", 0, 3),
+                                   ("NM WAL admission delay", 0, 0.001), ("NM admission and maintenance failures", 0, 1),
+                                   ("NM Peer concurrency", 1, 16), ("NM Blob RPC pressure", 1, 96),
                                    ("NM FIFO grouping", 0, 4), ("NM FIFO grouping", 1, 1.5),
                                    ("NM queue and publication latency", 0, 60),
                                    ("NM queue and publication latency", 1, 20),
                                    ("NM queue and publication latency", 2, 512)):
         check(title, index, [('{instance="nm-0"}', expected)], nm="0")
         check(title, index, [], fs_host="nm-2")
+    check("NM handler P99", 0, [('{op="lookup"}', 0.99)])
+    check("NM handler P99", 0, [], nm="2")
+    check("NM service faults", 0, [('{op="lookup"}', 2)])
+    check("NM service faults", 0, [], fs_namespace="100")
     check("NeoFS scrape health", 0, value(100), fs_host="nm-0")
     check("Mounted shards", 0, value(6))
     check("Mounted shards", 0, [], fs_namespace="100")

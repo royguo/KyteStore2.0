@@ -10,7 +10,10 @@ namespace neofs {
 inline Status ReceiveShard(uint64_t sender, std::string_view frame, uint16_t count, Telemetry& telemetry, auto&& lookup,
                            auto&& coordinator, auto&& dispatch) {
   uint16_t id;
-  if (!RequestShard(frame, count, id)) return Error(KYTESTORE_PROTOCOL_ERROR);
+  if (!RequestShard(frame, count, id)) {
+    telemetry.malformed.fetch_add(1, std::memory_order_relaxed);
+    return Error(KYTESTORE_PROTOCOL_ERROR);
+  }
   auto local = lookup(id);
   if (!local) {
     ++telemetry.unmounted;

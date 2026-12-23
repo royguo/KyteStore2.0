@@ -23,6 +23,7 @@ The build runs the component, resource, superblock, placement, directory, storag
 ```text
 output/neofs/
 ├── bin/neofs_metaserver
+├── bin/neofs_doctor
 ├── share/licenses/neofs/folly/LICENSE
 ├── include/neofs/
 │   ├── sdk.h
@@ -173,6 +174,8 @@ Each NM obtains one [Blob SDK runtime](../../docs/design/plugin-runtime.md#shari
 The owner runs one maintenance pass per due shard. With a backlog, the next pass is due in 2 ms on an idle shard or 20 ms when foreground traffic arrived between or during passes. A short request counts even if it finished before the next check. With no backlog, the normal GC interval applies. This pacing affects cleanup only. A foreground commit never sleeps to fill a group.
 
 The NM sets affinity before creating threads. Each ready Peer connection gets a bounded turn on one worker. Suspended handlers count against a process-wide concurrency limit, idle sockets do not. The default ceiling is the smallest of 32, eight per IO worker, one per 16 MiB of managed Blob budget and the inbound socket limit. This ceiling is independent of the physical IO slots its handlers need to complete.
+
+Run [neofs_doctor](tools/neofs_doctor.py) with every NM metrics address for one filesystem. The installed command requires Python 3.9 or newer and its standard library. It reads monitoring snapshots without opening files or acquiring grants. See [diagnostic exit codes and examples](../../docs/guides/plugin-neofs.md#check-nm-ownership-and-reporting).
 
 The [NM metrics endpoint](src/server/telemetry.cc) exposes `kytestore_neofs_nm_peer_workers` as the admission limit, `nm_peer_peak_exchanges` as the observed peak and `nm_peer_runtime_requests_total` as the count served on the runtime. Here and below use the `kytestore_neofs_` prefix. During takeover compare `assigned_shards`, `nm_blob_io_threads`, `nm_runtime_ticks_total` and `nm_runtime_maintenance_total`. Long-lived coroutines can continue working without incrementing `nm_blob_plugin_completions_total`. The [monitoring guide](../../docs/guides/cluster-admin.md#monitor-neofs) explains how to distinguish Peer admission, physical RPC pressure and commit latency.
 
