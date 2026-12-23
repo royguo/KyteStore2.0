@@ -16,6 +16,18 @@ ACTIONS = {"co_partition", "co_reply", "kill", "pause", "both", "restart", "ms",
 OUTAGE_SECONDS = 11  # Outlast the 9 s Peer ticket and 5 s shard lease before replacement.
 
 
+def check_alias_observation(row, inode):
+    """Return True only for a successful, contradictory pair of ordered reads."""
+    transient = ("unavailable", "busy", "io_timeout")
+    if row["name"] not in ("not_found", "ok", *transient) or row["home"] not in ("ok", *transient):
+        raise RuntimeError(f"unexpected alias status {row}")
+    if row["home"] != "ok":
+        return False
+    if row["inode"] != inode or row["nlink"] not in (1, 2):
+        raise RuntimeError(f"wrong surviving inode or link count {row}")
+    return row["name"] == "not_found" and row["nlink"] == 2
+
+
 def ms_options(plan):
     """Expire the dead MS registration at CO before reusing its endpoint."""
     if not any(f.action == "ms" for f in plan):

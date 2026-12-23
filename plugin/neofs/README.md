@@ -1286,6 +1286,30 @@ Run all standalone tests again with `ctest --test-dir plugin/neofs/build --outpu
 
 This separate [workload](tests/chaos/stream_chaos.py) kills a producer after 2 MiB, restarts an owner at an acknowledged boundary, interrupts an in-flight batch, verifies all names and retries only confirmed misses. It continuously checks unaligned single and grouped reads of a stable file during repeated mixed-size imports and deletes. It then waits for the abandoned lease to expire, checks the live record count and drains pending retirements. Both owners restart before a final listing and byte comparison. The space check uses reachable Data Blob bytes per copy. The separate timed matrix below checks faults in the storage services.
 
+### Cross-shard transaction recovery
+
+Build the plugin with `BUILD_TESTING=ON` and run from `plugin/neofs`. Use a new report path for each run.
+
+```bash
+ctest --test-dir build -R 'neofs_(directory_transaction|transaction_recovery)_ut' --output-on-failure
+./build/neofs_transaction_recovery_ut --visibility
+./test-chaos.sh ../../build-release-libcxx-ut --transactions slot --disk-mib 512 --report /tmp/neofs-slot.jsonl
+./test-chaos.sh ../../build-release-libcxx-ut --transactions visibility --disk-mib 512 --report /tmp/neofs-visibility.jsonl
+./test-chaos.sh ../../build-release-libcxx-ut --transactions handoff --disk-mib 512 --report /tmp/neofs-txn-handoff.jsonl
+```
+
+The separate `--visibility` probe is a strict reproducer. It exits nonzero when the removed name is already missing while its surviving link still reports two links. This known failure is outside the default CTest suite.
+
+The [test coordinator](tests/chaos/transaction_fault.cc) intercepts selected Peer messages in a test-only NM. The [runner](tests/chaos/transaction_recovery.py) starts three NMs, two shards each, and uses a fresh SDK process for each operation or check. It leaves CO placement, MS grants and the on-disk format untouched.
+
+| Scenario | Checks |
+|---|---|
+| `slot` | Compare an offline NM with and without an unfinished edit. Interrupt Apply and Release separately. Check unrelated operations, coordinator restart and lost replies. |
+| `visibility` | Hold the inode update for a remote unlink and look up the removed name before checking the surviving link count. |
+| `handoff` | Kill the coordinator at transaction boundaries, exercise takeover and handback, reject a delayed request and lose a second owner during recovery. Probe both participants with a no-replace rename onto an existing name. |
+
+The runner checks the recovered namespace before and after a cold restart with the standard NM and runs offline `neofs_fsck` both times. A `verified_all` record includes any transient inconsistencies observed earlier. Only a final `complete` record and exit code zero indicate success. Never replay an ambiguous mutation based on the offline check alone.
+
 ### Single-shard isolation chaos
 
 ```bash
