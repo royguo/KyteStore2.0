@@ -48,7 +48,7 @@ static std::map<std::string, std::string> Samples(std::string_view text) {
     key += line.substr(labels, value - labels);
     assert(samples.emplace(key, line.substr(value + 2)).second);
   }
-  assert(types.size() == 24);
+  assert(types.size() == 40);
   return samples;
 }
 
@@ -62,7 +62,16 @@ static auto Scrape(const Metrics& m, Metrics::Gauges g = {}, EvictionStats evict
 static void RequestHistogram() {
   Metrics m(nullptr);
   m.Identify(UINT16_MAX, UINT64_MAX, 65534);
-  const auto initial = Scrape(m);
+  Metrics::Gauges gauges;
+  gauges.plan.limits.cpu_cores = 7;
+  gauges.plan.rocksdb_bytes = 128u << 20;
+  gauges.cache_bytes = 2345;
+  gauges.memtable_bytes = 1111;
+  gauges.rejected = 19;
+  const auto initial = Scrape(m, gauges);
+  assert(initial.at("cpu_cores") == "7" && initial.at("rocksdb_memory_budget_bytes") == "134217728");
+  assert(initial.at("rocksdb_cache_usage_bytes") == "2345" && initial.at("rocksdb_memtable_usage_bytes") == "1111");
+  assert(initial.at("admission_rejections_total") == "19");
   for (auto op : {"get", "put", "delete", "touch", "exist"}) {
     const std::string label = std::string(",op=\"") + op + "\"";
     for (auto result : {"ok", "miss", "error"})

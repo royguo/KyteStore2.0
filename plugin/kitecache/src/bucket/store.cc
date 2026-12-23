@@ -1,5 +1,6 @@
 #include "bucket/store.h"
 
+#include <rocksdb/advanced_cache.h>
 #include <rocksdb/cache.h>
 #include <rocksdb/concurrent_task_limiter.h>
 #include <rocksdb/filter_policy.h>
@@ -8,6 +9,8 @@
 #include <rocksdb/write_buffer_manager.h>
 
 #include <algorithm>
+
+#include "resources.h"
 
 namespace kytestore::kitecache {
 static uint64_t Deadline(uint64_t now, uint64_t ttl_ms) {
@@ -50,13 +53,16 @@ Status BucketStore::Prepare(std::shared_ptr<engine::FileSystem> fs) {
 }
 
 BucketResources::BucketResources(uint64_t bytes, uint32_t compaction_threads)
-    : limiter(engine::NewConcurrentTaskLimiter("kitecache", compaction_threads)),
+    : limiter(compaction_threads ? engine::NewConcurrentTaskLimiter("kitecache", compaction_threads) : nullptr),
       compactions(std::make_shared<std::atomic<uint64_t>>(0)) {
   engine::LRUCacheOptions options;
   options.capacity = bytes;
   blocks = options.MakeSharedCache();
-  buffers = std::make_shared<engine::WriteBufferManager>(bytes / 2, blocks);
+  if (compaction_threads) buffers = std::make_shared<engine::WriteBufferManager>(bytes / 2, blocks);
 }
+
+uint64_t BucketResources::CacheUsage() const { return blocks->GetUsage(); }
+uint64_t BucketResources::MemtableUsage() const { return buffers ? buffers->memory_usage() : 0; }
 
 engine::BlockBasedTableOptions BucketStore::BlockTable(const BucketResources& shared) {
   engine::BlockBasedTableOptions table;
@@ -86,13 +92,12 @@ Status BucketStore::Open(std::shared_ptr<engine::EventListener> listener, bool r
   options_.num_levels = static_cast<int>(local.num_levels);
   // Reserve flush workers separately. RocksDB normally assigns one quarter of the job budget to flushes.
   // Its shared LOW pool can grow for another writer. The per-writer limiter still bounds this SDK.
-  const auto threads = static_cast<int>(local.compaction_threads);
+  const auto threads = static_cast<int>(std::max(1u, local.compaction_threads));
   options_.max_background_jobs = threads + std::max(1, threads / 3);
   env_->IncBackgroundThreadsIfNeeded(threads, engine::Env::LOW);
   options_.compaction_readahead_size = kFragmentBytes;
   options_.paranoid_checks = true;
   options_.avoid_flush_during_shutdown = true;
-  options_.write_buffer_size = local.memtable_bytes;
   options_.target_file_size_base = local.sst_bytes;
   options_.max_bytes_for_level_base = local.sst_bytes * local.l0_file_trigger;
 
@@ -100,11 +105,15 @@ Status BucketStore::Open(std::shared_ptr<engine::EventListener> listener, bool r
   // at half the budget, leaving room for hot reads. Pinned data and in-flight writes can exceed the target.
   std::unique_ptr<BucketResources> single;
   if (!shared) {
-    single = std::make_unique<BucketResources>(local.max_memory_bytes, local.compaction_threads);
+    // Standalone in-memory stores do not have a shard planner or a Blob runtime.
+    single = std::make_unique<BucketResources>(
+        local.max_memory_bytes ? local.max_memory_bytes : ResourceLimits{}.memory_bytes / 2, threads);
     shared = single.get();
   }
   // Backpressure comes from the per-CF buffer limit. Waiting here for all pinned MemTables to be freed
   // can deadlock a policy promotion while its data iterator still owns the row being returned.
+  options_.write_buffer_size =
+      local.memtable_bytes ? local.memtable_bytes : AutomaticMemtable(shared->blocks->GetCapacity());
   options_.max_write_buffer_number = 2;
   options_.write_buffer_manager = shared->buffers;
   auto table = BlockTable(*shared);

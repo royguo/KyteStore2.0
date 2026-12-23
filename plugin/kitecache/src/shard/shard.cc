@@ -7,12 +7,14 @@
 #include "follower/view.h"
 
 namespace kytestore::kitecache {
-Shard::Shard(const Sdk& sdk, const PeerConnection& peer, KiteCacheOptions options, std::string identity)
+Shard::Shard(const Sdk& sdk, const PeerConnection& peer, KiteCacheOptions options, std::string identity,
+             uint32_t max_calls)
     : sdk_(sdk),
       peer_(peer),
       roles_(std::exchange(options.shard_ids, {})),
       options_(std::move(options)),
       identity_(std::move(identity)),
+      calls_(max_calls),
       ownership_(sdk, peer, options_, identity_, metrics_),
       turns_(options_.shard_count),
       cleaner_(options_.house_cleaner),
@@ -63,8 +65,16 @@ void Shard::Stop() {
   if (self_.sdk_id) metrics_.Log(Metrics::Event::kStopped);
 }
 
-Status Shard::Describe(std::string& out) const {
+Status Shard::Describe(const ResourcePlan& plan, const BlobSdkRuntime::Stats& runtime, std::string& out) const {
   Metrics::Gauges gauges;
+  gauges.plan = plan;
+  gauges.blob_reserved_bytes = runtime.memory_reserved_bytes;
+  gauges.blob_rpcs = runtime.inflight_rpcs;
+  gauges.peak_blob_rpcs = runtime.peak_inflight_rpcs;
+  gauges.calls = plan.max_calls - calls_.Available();
+  gauges.rejected = calls_.Rejected();
+  gauges.cache_bytes = resources_->CacheUsage();
+  gauges.memtable_bytes = resources_->MemtableUsage();
   // Placement survives grant loss. Borrow the immutable IDs without copying buckets or consulting Coordinator or MS.
   gauges.shard_count = options_.shard_count;
   gauges.bucket_count = options_.bucket_count;

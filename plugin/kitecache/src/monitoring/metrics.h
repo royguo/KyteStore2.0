@@ -25,6 +25,14 @@ class Metrics {
     uint16_t shard_count = 0;               // Total shards configured for the namespace.
     uint32_t bucket_count = 0;              // Total buckets striped across the namespace's shards.
     std::span<const uint16_t> shard_ids{};  // Sorted, distinct configured IDs, borrowed for this scrape only.
+    uint64_t blob_reserved_bytes = 0;       // SDK memory in use, shared with other handles on a borrowed SDK.
+    uint32_t blob_rpcs = 0;                 // Physical CS requests currently consuming slots on the SDK.
+    uint32_t peak_blob_rpcs = 0;            // Largest simultaneous physical CS request count since SDK startup.
+    ResourcePlan plan{};                    // A snapshot of the effective local budget.
+    uint32_t calls = 0;                     // Currently admitted application operations.
+    uint64_t rejected = 0;                  // Local call window rejections since initialization.
+    uint64_t cache_bytes = 0;               // Shared RocksDB cache charge including MemTable reservations.
+    uint64_t memtable_bytes = 0;            // Writer MemTable bytes, already charged to the shared cache.
   };
 
   enum class Event : uint8_t {

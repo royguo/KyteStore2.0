@@ -5,13 +5,14 @@
 #include "bucket/bucket.h"
 #include "eviction/worker.h"
 #include "follower/follower.h"
+#include "resources.h"
 #include "shard/plan.h"
 
 namespace kytestore::kitecache {
 // The SDK uses one controller, one renewal thread and one eviction worker for all its active shard grants.
 class Shard {
  public:
-  Shard(const Sdk&, const PeerConnection&, KiteCacheOptions, std::string identity);
+  Shard(const Sdk&, const PeerConnection&, KiteCacheOptions, std::string identity, uint32_t max_calls);
   ~Shard() { Stop(); }
   Status Start(PeerInfo);
   void Stop();
@@ -28,7 +29,7 @@ class Shard {
   }
   HouseCleanerStats CleaningStats() const { return cleaner_.Stats(); }
   FollowerStats Following() const { return follower_ ? follower_->Stats() : FollowerStats{}; }
-  Status Describe(std::string&) const;
+  Status Describe(const ResourcePlan&, const BlobSdkRuntime::Stats&, std::string&) const;
   Status Apply(const Request&, std::string& result);
   Status Handle(uint64_t source, std::string_view request, std::string& result);
   Status Flush();
@@ -47,13 +48,14 @@ class Shard {
   void Maintain();
   void Wake();
   Status Publish(Buckets&, bool manual, bool periodic = false);
-  const Sdk& sdk_;                              // Borrowed through final release.
-  const PeerConnection& peer_;                  // Peer registration and route snapshots outlive Stop.
-  const std::vector<uint16_t> roles_;           // Kept once per SDK, separate from copied bucket options.
-  const KiteCacheOptions options_;              // Immutable geometry and local engine settings.
-  const std::string identity_;                  // Formatted descriptor ID, immutable for this instance.
-  Metrics metrics_;                             // Outlives the renewal thread and the writer failure log.
-  Ownership ownership_;                         // Separate parent grants for the installed writer roles.
+  const Sdk& sdk_;                     // Borrowed through final release.
+  const PeerConnection& peer_;         // Peer registration and route snapshots outlive Stop.
+  const std::vector<uint16_t> roles_;  // Kept once per SDK, separate from copied bucket options.
+  const KiteCacheOptions options_;     // Immutable geometry and local engine settings.
+  const std::string identity_;         // Formatted descriptor ID, immutable for this instance.
+  mutable CallWindow calls_;           // Local API admission. Peer handlers use their own reserved worker capacity.
+  Metrics metrics_;                    // Outlives the renewal thread and the writer failure log.
+  Ownership ownership_;                // Separate parent grants for the installed writer roles.
   std::unique_ptr<BucketResources> resources_;  // Shared across the SDK's local RocksDB instances.
   std::unique_ptr<Follower> follower_;          // Published views only. Destroy before the shared block cache.
   PeerInfo self_{};                             // Stable Coordinator member and role after registration.

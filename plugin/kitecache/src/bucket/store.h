@@ -22,7 +22,9 @@ inline constexpr std::string_view kBucketPath = "/db";
 inline constexpr std::string_view kPolicyPath = "/policy";  // Virtual CF path, never a host filesystem location.
 
 struct BucketResources {
-  explicit BucketResources(uint64_t bytes, uint32_t compaction_threads = KiteCacheOptions{}.compaction_threads);
+  explicit BucketResources(uint64_t bytes, uint32_t compaction_threads = 1);
+  uint64_t CacheUsage() const;
+  uint64_t MemtableUsage() const;
   std::shared_ptr<engine::ConcurrentTaskLimiter> limiter;  // One background job budget across both CFs and all buckets.
   std::shared_ptr<std::atomic<uint64_t>> compactions;      // Successful jobs, including those in previous grants.
   mutable std::atomic<uint64_t> rebuilds{0};               // Successful loss recovery across owned buckets and grants.

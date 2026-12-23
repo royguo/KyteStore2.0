@@ -5,9 +5,32 @@
 namespace kytestore::kitecache {
 // Descriptor::Prepare owns geometry and data protection normalization. Only
 // inspect the prepared copy and retain the redacted snapshot before moving IDs.
-inline std::string ConfigJson(const KiteCacheOptions& input, const KiteCacheOptions& o) {
+inline std::string ConfigJson(const KiteCacheOptions& input, const KiteCacheOptions& o, const ResourcePlan& plan) {
   const KiteCacheOptions defaults;
   config::Registry r;
+  r.Observe("cpu-cores", input.resources.cpu_cores, defaults.resources.cpu_cores, "resources",
+            "Total CPU sizing budget including the Blob SDK and compaction.")
+      .Unit("cores")
+      .Effective([&] { return std::to_string(plan.limits.cpu_cores); }, "CPU affinity and cgroup quota");
+  r.Observe("memory-bytes", input.resources.memory_bytes, defaults.resources.memory_bytes, "resources",
+            "Total managed memory including Blob, Peer work and RocksDB.")
+      .Unit("bytes")
+      .Effective([&] { return std::to_string(plan.limits.memory_bytes); }, "address space and cgroup limits");
+  r.Observe("max-inflight-rpcs", input.resources.max_inflight_rpcs, defaults.resources.max_inflight_rpcs, "resources",
+            "Maximum physical CS RPCs across local buckets.")
+      .Default("auto")
+      .DependsOn({"cpu-cores", "memory-bytes"})
+      .Effective([&] { return std::to_string(plan.blob.max_inflight_rpcs); }, "Blob runtime plan");
+  auto report = [&](std::string key, auto value, std::string description) -> config::Registry::Field& {
+    return r.Observe(key, decltype(value){}, decltype(value){}, "resources", description)
+        .Default("auto")
+        .DependsOn({"cpu-cores", "memory-bytes", "max-inflight-rpcs"})
+        .Effective([value] { return std::to_string(value); }, "KiteCache resource plan");
+  };
+  report("blob-io-threads", plan.blob.io_threads, "Shared Photon workers.");
+  report("blob-memory-bytes", plan.blob.max_memory_bytes, "Full managed allocation of the Blob runtime.").Unit("bytes");
+  report("work-bytes", plan.work_bytes, "Allowance for request and reply buffers.").Unit("bytes");
+  report("max-calls", plan.max_calls, "Concurrent application calls including outbound peer requests.");
   auto shards = [](const auto& ids) {
     std::string text;
     for (auto id : ids) {
@@ -62,9 +85,15 @@ inline std::string ConfigJson(const KiteCacheOptions& input, const KiteCacheOpti
       .Unit("bytes");
   r.Observe("memtable-bytes", input.memtable_bytes, defaults.memtable_bytes, "engine",
             "Target bytes per MemTable per column family.")
+      .Default("auto")
+      .DependsOn({"max-memory-bytes", "run-as-read-follower"})
+      .Effective([&] { return std::to_string(plan.memtable_bytes); }, "writer MemTable target")
       .Unit("bytes");
   r.Observe("max-memory-bytes", input.max_memory_bytes, defaults.max_memory_bytes, "engine",
-            "Soft shared RocksDB memory budget.")
+            "Optional RocksDB sublimit shared by all buckets, including MemTables.")
+      .Default("auto")
+      .DependsOn({"memory-bytes", "blob-memory-bytes", "work-bytes"})
+      .Effective([&] { return std::to_string(plan.rocksdb_bytes); }, "available after Blob and work allowances")
       .Unit("bytes");
   r.Observe("sst-bytes", input.sst_bytes, defaults.sst_bytes, "engine", "Target SST and separated file size.")
       .Unit("bytes");
@@ -75,7 +104,10 @@ inline std::string ConfigJson(const KiteCacheOptions& input, const KiteCacheOpti
   r.Observe("l0-file-trigger", input.l0_file_trigger, defaults.l0_file_trigger, "engine",
             "L0 files before automatic compaction.");
   r.Observe("compaction-threads", input.compaction_threads, defaults.compaction_threads, "engine",
-            "Concurrent compaction jobs across buckets.");
+            "Concurrent compaction jobs across buckets.")
+      .Default("auto")
+      .DependsOn({"cpu-cores", "run-as-read-follower"})
+      .Effective([&] { return std::to_string(plan.compaction_threads); }, "writer CPU share");
   r.Observe("publish-interval-ms", input.publish_interval_ms, defaults.publish_interval_ms, "engine",
             "Publish small writes to followers. Zero disables timer.")
       .Unit("ms");
@@ -117,7 +149,19 @@ inline std::string ConfigJson(const KiteCacheOptions& input, const KiteCacheOpti
             "follower", "Open bucket limit per reader.");
   r.Observe("follower-fallback-to-writer", input.follower.fallback_to_writer, defaults.follower.fallback_to_writer,
             "follower", "Forward unavailable reads to the writer.");
-  config::RegisterPeer(r, o.peer, true);
+  config::RegisterPeer(r, input.peer, true);
+  r.At("peer-read-only")
+      .Effective([&] { return o.peer.read_only ? "true" : "false"; }, "KiteCache role")
+      .DependsOn({"run-as-read-follower"});
+  r.At("peer-workers")
+      .Effective([&] { return std::to_string(o.peer.workers); }, "inbound CPU and frame allowance")
+      .DependsOn({"cpu-cores", "peer-max-inbound", "work-bytes", "peer-max-message-bytes"});
+  r.At("peer-max-outbound")
+      .Effective([&] { return std::to_string(o.peer.max_outbound); }, "outbound call window")
+      .DependsOn({"max-calls"});
+  r.At("peer-max-per-peer")
+      .Effective([&] { return std::to_string(o.peer.max_per_peer); }, "per-owner concurrency")
+      .DependsOn({"peer-max-outbound", "peer-workers"});
   return config::Json(r.Rows());
 }
 }  // namespace kytestore::kitecache
