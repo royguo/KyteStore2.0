@@ -412,10 +412,10 @@ if(KYTE_ENABLE_PHOTON)
   set_target_properties(kyte_coordinator_client_photon PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_link_libraries(kytestore_client PRIVATE kyte_coordinator_client_photon)
   target_link_libraries(kyte_coordinator_client_photon PUBLIC kyte_coordinator_client PRIVATE kyte_photon_runtime)
-  add_library(kytestore_chunkserver_runtime STATIC src/service/store_identity.cc src/service/chunkserver_membership.cc src/client/meta_heartbeat_client.cc src/client/meta_repair_topology.cc src/client/replica_client.cc src/service/mock_repair_topology.cc src/common/photon_memory.cc
+  add_library(kytestore_chunkserver_runtime STATIC src/service/chunkserver_membership.cc src/client/meta_heartbeat_client.cc src/client/meta_repair_topology.cc src/client/replica_client.cc src/service/mock_repair_topology.cc src/common/photon_memory.cc
     src/transport/photon_chunk_server.cc src/transport/rpc_connection_pool.cc src/chunkserver/photon_chunk_meta_checkpoint.cc
     src/chunkserver/chunk_journal.cc src/chunkserver/chunk_journal_reader.cc src/chunkserver/chunk_recovery.cc
-    src/service/chunkserver_host.cc src/service/partition/layout.cc src/service/partition/runtime.cc src/service/maintenance_scheduler.cc src/service/process_resources.cc
+    src/service/chunkserver_host.cc src/service/partition/runtime.cc src/service/maintenance_scheduler.cc src/service/process_resources.cc
     src/service/cpu/topology.cc src/service/cpu/placement.cc src/service/cpu/reservation.cc)
   if(KYTE_ENABLE_RDMA)
     target_sources(kytestore_chunkserver_runtime PRIVATE src/transport/rdma/chunk_payload.cc)
@@ -536,8 +536,12 @@ if(KYTE_ENABLE_IO_ENGINE_EXPERIMENTS)
 endif()
 target_link_libraries(kyte_server_config PUBLIC kyte_admission)
 
+# Disk preflight also runs in the basic configuration tests without Photon or SPDK.
+add_library(kyte_disk_layout STATIC src/service/partition/layout.cc src/service/store_identity.cc)
+target_link_libraries(kyte_disk_layout PUBLIC kyte_server_config PRIVATE kytestore_util)
+
 if(KYTE_ENABLE_PHOTON)
-  target_link_libraries(kytestore_chunkserver_runtime PUBLIC kyte_admission kyte_server_config)
+  target_link_libraries(kytestore_chunkserver_runtime PUBLIC kyte_disk_layout)
 endif()
 
 

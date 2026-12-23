@@ -73,7 +73,7 @@ target_compile_definitions(kytestore_ut PRIVATE
   KYTE_TEST_IO_ENGINES="$<BOOL:${KYTE_ENABLE_IO_ENGINE_EXPERIMENTS}>"
   KYTE_TEST_PYTHON="${Python3_EXECUTABLE}" KYTE_TEST_NM="${CMAKE_NM}")
 target_link_libraries(kytestore_ut PRIVATE kytestore_sdk kyte_metastore kyte_coordinator kyte_metaserver kyte_chunkserver
-  kyte_local_chunk kyte_admission kyte_server_config kytestore_process_allocator ${CMAKE_DL_LIBS})
+  kyte_local_chunk kyte_disk_layout kytestore_process_allocator ${CMAKE_DL_LIBS})
 if(KYTE_ENABLE_PHOTON)
   target_sources(kytestore_ut PRIVATE
     chunkserver/journal/chunk_journal_test.cc
@@ -346,6 +346,18 @@ if(KYTE_ENABLE_PHOTON)
   add_dependencies(kytestore_ut kyte_tree_ut)
   add_test(NAME kyte_tree_ut COMMAND kyte_tree_ut)
   set_tests_properties(kyte_tree_ut PROPERTIES TIMEOUT 90 LABELS core)
+  # Keep the Blob fault script private to this binary. The SDK runtime and tree are real.
+  add_executable(kyte_tree_blob_recovery_ut core/kytetree/blob_recovery_test.cc)
+  target_compile_options(kyte_tree_blob_recovery_ut PRIVATE -UNDEBUG)
+  target_link_libraries(kyte_tree_blob_recovery_ut PRIVATE KyteStore::tree)
+  foreach(call change_lease inspect_lease create list_in_namespace unlink open close handle_release
+               append_with_timeout sync_meta stat pread_with_timeout multipread_with_timeout)
+    target_link_options(kyte_tree_blob_recovery_ut PRIVATE "LINKER:--wrap=kytestore_blob_${call}")
+  endforeach()
+  add_dependencies(kytestore_ut kyte_tree_blob_recovery_ut)
+  add_test(NAME kyte_tree_blob_recovery_ut COMMAND kyte_tree_blob_recovery_ut)
+  set_tests_properties(kyte_tree_blob_recovery_ut PROPERTIES TIMEOUT 30 LABELS core)
+
   if(KYTE_TEST_POSTGRES_INTEGRATION AND KYTE_ENABLE_SPDK)
     add_executable(kyte_tree_blob_ut core/kytetree/blob_test.cc)
     target_compile_options(kyte_tree_blob_ut PRIVATE -UNDEBUG)
