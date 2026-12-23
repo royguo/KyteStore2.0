@@ -50,7 +50,13 @@ static constexpr std::pair<const char*, uint64_t Stats::*> kOwnerCounters[] = {
     {"page_reads", &Stats::page_reads},
     {"delta_bytes", &Stats::delta_bytes},
     {"cleaning_us", &Stats::cleaning_us},
-    {"data_gc_us", &Stats::data_gc_us}};
+    {"data_gc_us", &Stats::data_gc_us},
+    {"data_gc_steps", &Stats::data_gc_steps},
+    {"data_gc_errors", &Stats::data_gc_errors},
+    {"data_gc_read_bytes", &Stats::data_gc_read_bytes},
+    {"data_gc_scanned", &Stats::data_gc_scanned},
+    {"data_gc_bytes", &Stats::data_gc_bytes},
+    {"data_gc_retired_bytes", &Stats::data_gc_retired_bytes}};
 using OwnerSample = std::array<uint64_t, std::size(kOwnerCounters)>;
 static OwnerSample ReadOwners(Client& sdk, uint16_t shards) {
   OwnerSample total{};
@@ -131,8 +137,14 @@ static int Trial(int argc, char** argv) {
   o.connections.blob_io_threads = EnvironmentNumber("NEOFS_BENCH_IO_THREADS", 0);
   o.connections.blob_max_inflight_rpcs = EnvironmentNumber("NEOFS_BENCH_INFLIGHT", 0);
   o.connections.blob_connections_per_disk = EnvironmentNumber("NEOFS_BENCH_DISK_CONNECTIONS", 0);
-  o.async_read_depth = std::max<uint32_t>(32, jobs * depth);
-  o.async_write_depth = std::max<uint32_t>(32, jobs * depth);
+  // Separate the application's offered load from the queue capacity that
+  // a normal SDK would derive from its CPU and memory budget.
+  const auto auto_depth = EnvironmentNumber("NEOFS_BENCH_AUTO_DEPTH", 0);
+  Require(auto_depth <= 1, "auto-depth");
+  if (!auto_depth) {
+    o.async_read_depth = std::max<uint32_t>(32, jobs * depth);
+    o.async_write_depth = std::max<uint32_t>(32, jobs * depth);
+  }
   o.async_read_workers = EnvironmentNumber("NEOFS_BENCH_READ_WORKERS", 0);
   o.async_write_workers = EnvironmentNumber("NEOFS_BENCH_WRITE_WORKERS", 0);
   o.batch_parallelism = EnvironmentNumber("NEOFS_BENCH_BATCH_PARALLELISM", 0);
@@ -142,7 +154,10 @@ static int Trial(int argc, char** argv) {
   Check(sdk.GetFilesystemInfo(fs), "filesystem");
   Require(fs.shard_count == EnvironmentNumber("NEOFS_BENCH_SHARDS", fs.shard_count), "shard-count");
   const auto width = rw && !queued ? jobs * depth : jobs;
-  Require(rr || width <= sdk.GetClientStats().max_calls, "synchronous admission");
+  const auto limits = sdk.GetClientStats();
+  Require(rr || width <= limits.max_calls, "synchronous admission");
+  Require(!rr || jobs * depth <= limits.settings.async_read_depth, "read queue depth");
+  Require(!queued || jobs * depth <= limits.settings.async_write_depth, "write queue depth");
   uint64_t size = mib * large;
   Require(!rw || queued || size / block >= depth, "write-depth");
   // A second SDK can check random reads against both changed and untouched
@@ -321,13 +336,18 @@ static int Trial(int argc, char** argv) {
       auto elapsed = Us(start);
       if (elapsed < last + 1000000 || finished) continue;
       last = elapsed;
+      // Cumulative process-local samples separate a cold file from repeated
+      // mapping misses. Do not poll the NM while timing the data path.
       auto x = sdk.GetClientStats();
       std::fprintf(stderr,
                    "trial_sample phase=%s epoch_ms=%ld ops=%lu peer=%lu blob_reads=%lu direct_bytes=%lu publish=%lu "
-                   "errors=%lu\n",
+                   "errors=%lu read_rpcs=%lu extent_hits=%lu extent_misses=%lu extent_bytes=%lu invalidations=%lu\n",
                    phase.c_str(), now_ms(), progress.load(), x.peer_rpcs - before.peer_rpcs,
                    x.data_blob_reads - before.data_blob_reads, x.direct_write_bytes - before.direct_write_bytes,
-                   x.direct_publishes - before.direct_publishes, x.direct_errors - before.direct_errors);
+                   x.direct_publishes - before.direct_publishes, x.direct_errors - before.direct_errors,
+                   x.read_rpcs - before.read_rpcs, x.extent_cache_hits - before.extent_cache_hits,
+                   x.extent_cache_misses - before.extent_cache_misses, x.extent_cache_bytes,
+                   x.extent_invalidations - before.extent_invalidations);
     }
   });
   for (auto& worker : threads) worker.join();
@@ -366,6 +386,8 @@ static int Trial(int argc, char** argv) {
       phase.c_str(), wall, elapsed, jobs, depth, mib, sum.ops, sum.calls, sum.bytes, sum.total_us, sum.max_us);
   std::printf(",\"read_workers\":%u,\"write_workers\":%u,\"batch_parallelism\":%u", after.settings.async_read_workers,
               after.settings.async_write_workers, after.parallelism);
+  std::printf(",\"async_read_depth\":%u,\"async_write_depth\":%u", after.settings.async_read_depth,
+              after.settings.async_write_depth);
   if (rr || rw) std::printf(",\"io_bytes\":%u", block);
   std::printf(",\"blob_workers\":%u,\"blob_max_inflight_rpcs\":%u,\"publication_workers\":%u",
               after.settings.connections.blob_io_threads, after.settings.connections.blob_max_inflight_rpcs,

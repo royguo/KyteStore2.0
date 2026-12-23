@@ -28,6 +28,9 @@ def plan(profile):
         maximum = 16 if key == "BATCH_PARALLELISM" else 32
         if type(value) is not int or not 0 <= value <= maximum:
             raise ValueError(f"{key} must be 0 (automatic) or 1..{maximum}")
+    auto_depth = sdk.get("AUTO_DEPTH", 0)
+    if type(auto_depth) is not int or auto_depth not in (0, 1):
+        raise ValueError("AUTO_DEPTH must be 0 or 1")
     io_bytes = sdk.get("IO_BYTES", 4096)
     if type(io_bytes) is not int or io_bytes not in (4096, 65536):
         raise ValueError("IO_BYTES must be 4096 or 65536")

@@ -125,6 +125,17 @@ kytestore_chunkserver_rtc_data_bytes_total{worker="0"} 4096
                 with self.assertRaisesRegex(ValueError, key):
                     trial.plan(config)
 
+    def test_queue_depth_policy(self):
+        config = json.loads(trial.PROFILE.read_text())
+        fixed = trial.plan(config)
+        for n in (0, 1):
+            config["sdk"]["AUTO_DEPTH"] = n
+            self.assertEqual(trial.plan(config), fixed)
+        for n in (True, "0", -1, 2, 0.5):
+            config["sdk"]["AUTO_DEPTH"] = n
+            with self.assertRaisesRegex(ValueError, "AUTO_DEPTH"):
+                trial.plan(config)
+
     def test_random_io(self):
         config = json.loads(trial.PROFILE.read_text())
         for size in (0, 8192, "65536", False):

@@ -2,6 +2,7 @@
 
 #include "components/batch_index.h"
 #include "sdk/io/ranges.h"
+#include "sdk/io/read_window.h"
 #include "sdk/path/path.h"
 
 namespace neofs::sdk::internal {
@@ -11,6 +12,7 @@ ReadQueue::ReadQueue(kytestore::BlobSdkRuntime runtime, const InodeClient& ops, 
       ops_(ops),
       resolve_(std::move(resolve)),
       shards_(shards),
+      small_batch_(SmallHandleBatch(limits.settings)),
       limit_(limits.settings.max_reads_per_rpc),
       queue_(
           limits.settings.async_read_workers, limits.settings.async_read_depth, limits.work_bytes / 8,
@@ -165,8 +167,11 @@ size_t ReadQueue::Select(Queue::Iterator it, Queue::Iterator end) const {
   size_t bytes = 0, count = 0;
   // Interleaved owners should not turn a random read burst into one RPC
   // per file. Bound the scan under the queue lock and preserve per-key FIFO.
-  size_t scan = 4 * limit_;
-  for (; it != end && count < limit_ && scan; ++it, --scan) {
+  const bool small = first.kind == Kind::Handle && first.point.length <= kMaxFileBytes &&
+                     !std::holds_alternative<Waiter*>(first.completion);
+  const auto take = small ? small_batch_ : limit_;
+  size_t scan = 4 * take;
+  for (; it != end && count < take && scan; ++it, --scan) {
     const auto& job = *it;
     if (first.key != job.key) continue;
     if (job.single_only || first.kind != job.kind || first.parent != job.parent) break;

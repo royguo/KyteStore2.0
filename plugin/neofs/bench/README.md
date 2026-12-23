@@ -56,14 +56,18 @@ The random IO driver reclaims a completed future before blocking on the oldest o
 
 The single-client trial records NM journal counters before and after the timed phase. Compare `nm_append_us`, `nm_sync_us` and `nm_appended_bytes` with SDK publication time. For a standalone `neofs_trial` run, set `NEOFS_BENCH_NM_STATS=1` on one observer only. These measurements cover all shards and include concurrent activity. Summing them across clients would count the same work multiple times.
 
+Each one-second `trial_sample` reports cumulative read RPCs, extent hits, misses and invalidations from local SDK counters. Difference consecutive samples to separate initial cache fill from sustained misses. `extent_bytes` is the current memory estimate for mappings. The observer also records the change in data GC steps, errors, bytes read, scanned, copied and retired between the two existing NM snapshots. `nm_data_gc_bytes` counts live payload copied. These counters include work on other files in the same shards.
+
 Use `--parallel` with a fresh destination to exercise the multi-process launcher on two SDKs with smaller files. This checks the common start, per-worker logs, histogram merge and all five measurement windows without waiting 15 minutes.
 
-For a distributed asynchronous write trial, set `sdk.ASYNC_WRITES` to `1` in a copy of the profile and set the `randwrite` depth to at most 64. The launcher checks the total outstanding requests per SDK against the asynchronous queue limit. The standard profile uses blocking writers.
+For a distributed asynchronous write trial, set `sdk.ASYNC_WRITES` to `1` in a copy of the profile and set the `randwrite` depth to at most 512. The product of jobs and depth must fit 4,096 slots. The launcher checks the total outstanding requests per SDK against the asynchronous queue limit. The standard profile uses blocking writers.
 
 Use `sdk.READ_WORKERS`, `sdk.WRITE_WORKERS` and `sdk.BATCH_PARALLELISM` to test the two SDK queues and their shared concurrency limit.
-Each accepts 0 for automatic sizing or 1–16 for an override. The resource budget can lower these limits.
-Each trial records the resolved `read_workers`, `write_workers` and `batch_parallelism` alongside its counters.
+Use 0 for automatic sizing, 1–32 for reader and writer overrides, and 1–16 for batch parallelism. The resource budget can lower these limits.
+The trial records the resolved `read_workers`, `write_workers` and `batch_parallelism` alongside its counters.
 These values count concurrent operations on the shared runtime. They do not allocate additional CPU cores.
+
+The benchmark normally sizes each SDK queue to `max(32, jobs × depth)`. Set `sdk.AUTO_DEPTH` to `1` (or `NEOFS_BENCH_AUTO_DEPTH=1` for a standalone trial) to use the SDK's normal resource-based queue sizes with the same offered depth. An asynchronous phase fails before its timed section if the offered depth exceeds the selected queue. Compare `async_read_depth` and `async_write_depth` in the output before attributing a change to the storage path.
 
 For 4 KiB random reads, compare completed file reads with
 `cs.read.request.bytes / 4096` over the same interval. One CS RPC can carry several ranges. Use
