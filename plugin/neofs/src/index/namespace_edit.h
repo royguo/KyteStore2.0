@@ -11,6 +11,8 @@ namespace neofs {
 inline constexpr size_t kEditSlots = 17;
 inline constexpr uint64_t kEditSerialMask = (uint64_t{1} << 56) - 1;
 inline constexpr size_t EditSlot(uint64_t serial) { return serial >> 56; }
+// Row families in the durable transaction table.
+inline constexpr uint64_t kParticipant = 1, kDecision = 2, kFrozen = 3;
 inline bool Removal(Op op) { return op == Op::Rmdir || op == Op::Unlink || op == Op::FreezeDirectory; }
 enum class Phase : uint32_t { Inspect = 1, Parent, Prepare, Apply, Release, LoadDecision, SaveDecision };
 enum class Decision : uint8_t { Idle, Preparing, Committed };

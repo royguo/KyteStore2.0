@@ -1606,6 +1606,63 @@ static void SyncFailureAndLeaseLoss() {
   }
 }
 
+// Fail a real append at the Data Blob, WAL and replacement checkpoint
+// boundaries. Only remove the simulated capacity limit after a cold stop.
+static void ExhaustStorage() {
+  enum class Cut { Data, Wal, Checkpoint };
+  for (auto cut : {Cut::Data, Cut::Wal, Cut::Checkpoint}) {
+    Memory disk;
+    Config config;
+    config.verify_on_open = true;
+    const std::string saved(kMaxFileBytes, 'a'), update(kMaxFileBytes, 'b');
+    SegmentId head;
+    uint64_t size = 0;
+    bool full = false;
+    {
+      Service first(config, disk);
+      OK(first.Start(1, {}));
+      Call(first, File(Op::Create, saved));
+      head = disk.active;
+      size = disk.head->size();
+      disk.faults.before_append = [&](SegmentId id, uint64_t) {
+        const bool data = std::find(disk.data_ids.begin(), disk.data_ids.end(), id) != disk.data_ids.end();
+        if ((cut == Cut::Data && data) || (cut == Cut::Wal && id == head) ||
+            (cut == Cut::Checkpoint && !data && id != head)) {
+          full = true;
+          return Error(KYTESTORE_NO_SPACE);
+        }
+        return Status{};
+      };
+      if (cut != Cut::Checkpoint) {
+        std::string bytes;
+        OK(first.Handle(EncodeRequest(File(Op::Write, update)), bytes, false));
+        Reply failed;
+        const auto s = DecodeReply(bytes, failed);
+        CHECK(s.code == KYTESTORE_OUTCOME_UNKNOWN || s.code == KYTESTORE_NO_SPACE);
+        if (first.Healthy())
+          CHECK(Call(first, File(Op::Read)).data == saved);
+        else
+          Reject(first, File(Op::Read));
+      }
+    }
+    if (cut == Cut::Checkpoint) {
+      Service blocked(config, disk);
+      CHECK(blocked.Start(2, {}).code == KYTESTORE_NO_SPACE && !blocked.Healthy());
+    }
+    CHECK(full && disk.active == head && disk.head->size() == size);
+    disk.faults.before_append = {};
+    {
+      Service recovered(config, disk);
+      OK(recovered.Start(3, {}));
+      CHECK(Call(recovered, File(Op::Read)).data == saved);
+      Call(recovered, File(Op::Write, update));
+    }
+    Service final(config, disk);
+    OK(final.Start(4, {}));
+    CHECK(Call(final, File(Op::Read)).data == update);
+  }
+}
+
 static void FatalErrors() {
   for (auto status : {Error(KYTESTORE_CORRUPTION), Error(KYTESTORE_CRC_FAILED), Error(KYTESTORE_OFFSET_MISMATCH),
                       Error(KYTESTORE_INTERNAL), Error(KYTESTORE_NO_SPACE),
@@ -2266,6 +2323,7 @@ int main() {
   UncertainRecovery();
   UncertainReplacement();
   SyncFailureAndLeaseLoss();
+  ExhaustStorage();
   FatalErrors();
   UncertainPublish();
   BoundedReopen();

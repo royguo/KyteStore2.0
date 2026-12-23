@@ -27,6 +27,8 @@ AdminServer uses JSON and keeps the existing `configure` workflow. Inspect it wi
 
 For NeoFS, use the flags accepted by the installed `neofs_metaserver`. Its generated template is a reference for CLI options. Choose `mkfs --help` for format-only parameters. For example, inspect the plan for one member of a two-NM deployment with eight logical shards.
 
+The [offline NeoFS checker](plugin-neofs.md#check-published-metadata-and-file-data-offline) accepts `--coordinator`, `--namespace`, `--cpus` and `--memory-mib`. Inspect `neofs_fsck --coordinator=127.0.0.1:9000 --dump-config=json` to see its link census limit without contacting the cluster.
+
 ```sh
 neofs_metaserver --coordinator=127.0.0.1:9700 --cpus=2 --memory-mib=1024 --shards=8 --nm-id=1 --nm-count=2 --dump-config=json
 ```

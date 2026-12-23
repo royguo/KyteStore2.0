@@ -12,7 +12,7 @@ class Fault:
     shard: int  # Victim for a single-owner outage, ignored for cluster-wide faults.
 
 
-ACTIONS = {"kill", "pause", "both", "restart", "ms", "disk"}
+ACTIONS = {"co_partition", "co_reply", "kill", "pause", "both", "restart", "ms", "disk"}
 OUTAGE_SECONDS = 11  # Outlast the 9 s Peer ticket and 5 s shard lease before replacement.
 
 
@@ -146,3 +146,19 @@ def check_ms_exit(text, shard):
         elif failure and stop.fullmatch(line):
             return "ms_stop", f"commit stopped after unavailable {failure}"
     raise RuntimeError(f"owner {shard} exited without ownership loss or evidence of failed MS I/O")
+
+
+def check_inspection(code, row, live, abandoned=False):
+    """An inconclusive offline pass must never count as a successful run."""
+    if live:
+        if (code != 2 or row.get("result") != "incomplete" or row.get("stage") != "inspect" or
+                row.get("checked") != 0 or row.get("status") != 8):  # KYTESTORE_BUSY
+            raise RuntimeError(f"fsck did not reject a live owner: {row}")
+    elif abandoned:
+        if (code != 3 or row.get("result") != "recovery_required" or row.get("stage") != "complete" or
+                row.get("checked") != 2 or row.get("streams", 0) < 2 or row.get("status") != 0):
+            raise RuntimeError(f"fsck missed abandoned writers: {row}")
+    elif (code or row.get("result") != "clean" or row.get("stage") != "complete" or
+          row.get("checked") != 2 or row.get("meta_blobs", 0) < 2 or row.get("files", 0) <= 0 or
+          any(row.get(field) != 0 for field in ("transactions", "unpublished_records", "streams", "status", "counter_drift"))):
+        raise RuntimeError(f"offline fsck failed: {row}")

@@ -8,7 +8,7 @@ import time
 from chaos_checks import OUTAGE_SECONDS
 
 
-def exercise_writers(args, work, env, cluster, owners, start, event, diagnostics):
+def exercise_writers(args, work, env, cluster, owners, start, event, diagnostics, inspect):
     binary = args.build.resolve() / "neofs_writer_chaos"
     serial = 0
     verified = []
@@ -50,12 +50,14 @@ def exercise_writers(args, work, env, cluster, owners, start, event, diagnostics
         cluster.check_live()
         diagnostics()
 
-    def restart(shards):
+    def restart(shards, point="before_restart"):
         diagnostics()
         for shard in shards:
             owners[shard].kill()
             owners[shard].wait(5)
         time.sleep(OUTAGE_SECONDS)
+        if len(shards) == 2:
+            inspect(point)
         for shard in shards:
             start(shard)
 
@@ -97,7 +99,11 @@ def exercise_writers(args, work, env, cluster, owners, start, event, diagnostics
                             wait_marker(writers, "independent", 1)
                             wait_marker(writers, "neighbor", 3)
                             event("append_during_fsync", shard=shard, cycle=cycle)
-                    if action in ("lost", "both"):
+                    if action == "both":
+                        # No SDK or owner remains. The checker must see both
+                        # grants before normal recovery gets to fence them.
+                        restart([0, 1], "abandoned")
+                    elif action == "lost":
                         restart([shard])
                         for _, d in writers:
                             (d / "replaced").touch()
@@ -120,4 +126,4 @@ def exercise_writers(args, work, env, cluster, owners, start, event, diagnostics
     restart([0, 1])
     for seed, shard, task in verified:
         run(task, seed, shard)
-    event("passed", writer_rounds=args.writer_rounds, cold_files=len(verified))
+    return len(verified)

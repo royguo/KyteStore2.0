@@ -3,7 +3,6 @@
 namespace neofs {
 using directory_transaction::Lock;
 using directory_transaction::Receipt;
-static constexpr uint64_t kParticipant = 1, kDecision = 2, kFrozen = 3;
 static Status Conflict() { return Error(KYTESTORE_CONFLICT); }
 
 Status FileSystem::Open(PublishedPrefix expected) {

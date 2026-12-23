@@ -123,7 +123,9 @@ Status FileSystem::Maintain(bool force, Reply& out, ChangedInodes* published) {
   }
   release_turns_ = 0;
   const auto start = std::chrono::steady_clock::now();
-  auto s = gc::Step(gc_, config_, journal_, data_, force, Now(), published);
+  // Growth grace is an elapsed interval, independent of persistent lease deadlines.
+  const auto sample = std::chrono::duration_cast<std::chrono::milliseconds>(start.time_since_epoch()).count();
+  auto s = gc::Step(gc_, config_, journal_, data_, force, clock_ ? clock_() : sample, published);
   auto& stats = journal_.Metrics();
   ++stats.data_gc_steps;
   if (!s.ok()) ++stats.data_gc_errors;

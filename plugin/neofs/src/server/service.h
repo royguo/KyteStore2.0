@@ -23,7 +23,7 @@ class Service {
         count_(c.options.shard_count),
         backend_(backend),
         config_(c),
-        directory_(std::make_unique<FileSystem>(c, backend, helpers_)),
+        directory_(std::make_unique<FileSystem>(c, backend, helpers_, lease_clock_)),
         // A small experimental segment may have insufficient room for a second batch.
         policy_(c.capacity < 2 * kSegmentIoBytes ? kMaxBatch : c.commit_items, c.commit_bytes, c.read_group_items,
                 budget && c.capacity >= 2 * kSegmentIoBytes ? WalBudget::GroupItems(budget->Bytes()) : 0) {}
@@ -90,6 +90,7 @@ class Service {
   LeasedBackend& backend_;                 // Checks local expiry without an MS round trip.
   const Config config_;                    // Rebuild the entire directory with the original geometry and limits.
   std::deque<std::chrono::steady_clock::time_point> recoveries_;  // Recent attempts, accessed only by the leader.
+  components::LeaseClock lease_clock_;     // FIFO time survives a transient reopen under this MS grant.
   std::unique_ptr<FileSystem> directory_;  // FIFO-owned directory with separately synchronized confirmations.
   ReaderHistory readers_;                  // Committed changes only, owned by the shard FIFO.
   std::atomic<bool> ready_{false};         // Permanently false after losing ownership or failing recovery.

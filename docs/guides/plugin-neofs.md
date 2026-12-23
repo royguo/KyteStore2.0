@@ -341,6 +341,33 @@ output/neofs/bin/neofs_doctor --json --targets-file admin-data/plugin-targets/ne
 
 The tool only reads monitoring data. Scrapes can straddle an ownership change. A gap can also mean a missing monitoring target. This check cannot prove that every CS can serve reads or that a writer has lost its lease. During a shard-zero outage, other NMs continue sampling their local shards. Global space is available again once one owner receives all current reports.
 
+## Check published metadata and file data offline
+
+Use `neofs_doctor` first for online ownership and capacity checks. Schedule a maintenance window for `neofs_fsck`. The offline checker reads all published metadata and all live data extents. It can generate substantial storage traffic.
+
+1. Stop application writes, flush and close clients, then stop **all** NMs for the namespace. Disable automatic NM restarts during the check. Leave CO, MS and CS running. After a crash wait for the MS grants to expire.
+2. Run the checker from the same release as the filesystem. Replace the seed and namespace with the deployment values.
+3. Save the JSON report and the exit status. Keep stderr for configuration and error details.
+
+```sh
+output/neofs/bin/neofs_fsck --coordinator=127.0.0.1:9000 --namespace=1
+```
+
+| Exit | JSON result | Interpretation and next action |
+| --- | --- | --- |
+| 0 | `clean` | Every published shard passed. Inspect `candidates` and `counter_drift` separately. |
+| 1 | `corrupt` | An invariant or Blob checksum failed on a stable snapshot. Preserve the data and logs. Investigate the reported stage, shard, inode, Blob and offset before restarting writers. |
+| 2 | `incomplete` | An owner is live, a head changed, a shard has never published a head, a read failed or a resource limit was reached. Resolve the cause and repeat the complete check. Invalid CLI arguments also return 2. |
+| 3 | `recovery_required` | The checker found pending transaction records or durable writing grants, even if the published EOF already matches the acknowledgement. Let the normal NM recovery finish, stop the owners again and repeat. |
+
+The checker reads the superblock and every shard's MS lease state. It replays the published KyteTree checkpoint and WAL without activation or suffix repair. A second pass compares fences, head IDs and published sizes. A published head that stays missing across both observations is corruption. A change during inspection requires another check. It never claims a lease, opens an append session, updates a head, reclaims a Blob or repairs data. Low-memory replay may use temporary files on the checker host. Keep local scratch space available.
+
+The scan counts hard links across shards, validates directory ownership and ancestry, and checks open pins, uploads, pending retirements, GC accounting and every live record's reverse address. Unfinished namespace operations defer the global link verdict until recovery. `unpublished_records` counts records visible in a Data Blob but missing from the NM acknowledgement. Bytes beyond the Blob's published EOF can only be discovered by normal fenced recovery. A clean report covers the published state and cannot attest to every physical replica, application payload or unsynced write.
+
+`candidates` counts segment IDs outside the published references, including possible preallocations and objects awaiting collection. **Never unlink candidates manually.** `counter_drift` counts shards with advisory usage counters that differ from the inode scan. Investigation starts with the first reported location. Counts on a failed or interrupted pass can be partial.
+
+The defaults are two logical CPUs and 1,024 MiB. Set `--cpus` and `--memory-mib` to change the resource plan. One quarter of the effective memory budget sizes the cross-shard census at an estimated 128 bytes per unique inode. Check `--dump-config=json` for `max-inodes`. This limit protects the census, and the remaining process memory depends on the WAL, segment count and page cache.
+
 ## Diagnose throughput and recovery
 
 Compare counter deltas over the same workload interval. Use `GetClientStats()` in the SDK and `GetStats` for owner statistics.

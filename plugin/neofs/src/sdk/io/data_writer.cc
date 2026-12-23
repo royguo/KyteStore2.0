@@ -962,7 +962,8 @@ Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool
     const std::string_view bytes = payload.bytes;
     auto st = Append(shard, stream, stream.end, {&bytes, 1});
     const auto end = stream.end + n;
-    if (st.ok()) st = Sync(shard, stream, end);
+    if (!st.ok()) return OrdinaryAppendStatus(std::move(st), stream.end, inspect);
+    st = Sync(shard, stream, end);
     if (!st.ok()) return st;
     t.parts.push_back({stream.id, stream.end, end});
     payload.bytes.clear();

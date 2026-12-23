@@ -11,10 +11,11 @@ import time
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path[:0] = [str(ROOT / "tests/chaos"), str(ROOT / "tests/ut/integration")]
+from co_link import CoordinatorLink
 from cluster_chaos import Cluster
 from postgres_fixture import private_database
 from temporary_postgres import TemporaryPostgres
-from chaos_checks import (OUTAGE_SECONDS, check_fencing, check_gc_sample, check_ms_exit, check_quiet, check_verified,
+from chaos_checks import (OUTAGE_SECONDS, check_fencing, check_gc_sample, check_inspection, check_ms_exit, check_quiet, check_verified,
                           ms_options, progress, schedule)
 
 
@@ -47,6 +48,9 @@ def exercise(args, work):
         owners = {}
         logs = {}
         epoch = [0, 0]
+        links = {f.shard: None for f in args.plan if f.action in ("co_partition", "co_reply")}
+        for shard in links:
+            links[shard] = stack.enter_context(CoordinatorLink(cluster.ports["coordinator"]))
 
         def event(name, **kwargs):
             print(json.dumps(dict(event=name, seconds=round(time.monotonic() - origin, 3), **kwargs)),
@@ -55,7 +59,8 @@ def exercise(args, work):
         def start(shard):
             log = work / f"neofs-{shard}-{epoch[shard]}.log"
             epoch[shard] += 1
-            argv = [args.build.resolve() / "neofs_metaserver", "--coordinator=" + cluster.address, *budget,
+            address = links[shard].address if shard in links else cluster.address
+            argv = [args.build.resolve() / "neofs_metaserver", "--coordinator=" + address, *budget,
                     "--shards=2", "--takeover=off", f"--shard={shard}", "--lease-ms=5000", f"--cache-pages={args.cache_pages}",
                     f"--segment-bytes={args.segment_bytes}", f"--segments={args.segments}", f"--deltas={args.deltas}", "--verify-on-open=on"]
             before = time.monotonic()
@@ -75,6 +80,29 @@ def exercise(args, work):
                     return
                 time.sleep(0.05)
             raise RuntimeError(f"shard {shard} failed to start, exit {p.poll()}")
+
+        def inspect(point):
+            cluster.check_live()
+            cmd = [args.build.resolve() / "neofs_fsck", "--coordinator=" + cluster.address, *budget]
+            check = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env)
+            if not check.stdout.strip():
+                raise RuntimeError(f"fsck exited {check.returncode}: {check.stderr[-400:]}")
+            row = json.loads(check.stdout.strip().splitlines()[-1])
+            event("fsck", point=point, code=check.returncode, **row)
+            check_inspection(check.returncode, row, point == "live", point == "abandoned")
+
+        def finish(**summary):
+            # Verify refusal with active leases, then check both published
+            # images independently of the public SDK and NM's volatile state.
+            inspect("live")
+            for owner in owners.values():
+                if owner.poll() is not None:
+                    raise RuntimeError("lost an owner before offline verification")
+                stop(owner)
+                if owner.returncode:
+                    raise RuntimeError("unclean shutdown before offline verification")
+            inspect("offline")
+            event("passed", **summary)
 
         client_log = work / "client.jsonl"
         oracle = work / "verified.state"
@@ -147,11 +175,13 @@ def exercise(args, work):
         start(1)
         if args.writer_rounds:
             from writer_chaos import exercise_writers
-            exercise_writers(args, work, env, cluster, owners, start, event, diagnostics)
+            files = exercise_writers(args, work, env, cluster, owners, start, event, diagnostics, inspect)
+            finish(writer_rounds=args.writer_rounds, cold_files=files)
             return
         if args.stream_rounds:
             from stream_chaos import exercise_streams
-            exercise_streams(args, work, env, cluster, owners, start, event, diagnostics)
+            exercise_streams(args, work, env, cluster, owners, start, event, diagnostics, inspect)
+            finish(stream_rounds=args.stream_rounds)
             return
         load = launch(args.seconds)
         timeout = time.monotonic() + 60
@@ -216,7 +246,29 @@ def exercise(args, work):
             nonlocal disk_index
             shard, action = fault.shard, fault.action
             old = owners[shard]
-            if action == "disk":
+            if action in ("co_partition", "co_reply"):
+                link = links[shard]
+                event(action, shard=shard)
+                link.cut("request" if action == "co_partition" else "reply")
+                # Only this NM loses its CO path. MS and the four CSs stay up.
+                # A transient lost reply must be retryable under the same grant.
+                if action == "co_reply":
+                    if not link.dropped.wait(6):
+                        raise RuntimeError("no CO reply within two renewal intervals")
+                    link.restore()
+                    check([0, 1], OUTAGE_SECONDS)
+                else:
+                    deadline = time.monotonic() + OUTAGE_SECONDS
+                    traffic([1 - shard], deadline, "continued")
+                    check([1 - shard], max(0, deadline - time.monotonic()))
+                    check_exit(shard, old)
+                    before = recent.get("progress")
+                    check([1 - shard], 3)
+                    check_quiet(before, recent.get("progress"), [shard])
+                    link.restore()
+                    start(shard)
+                event("co_restored", shard=shard)
+            elif action == "disk":
                 disk = cluster.disks[disk_index % len(cluster.disks)]
                 disk_index += 1
                 event("disk", victim=disk)
@@ -289,6 +341,7 @@ def exercise(args, work):
         else:
             for owner in owners.values():
                 stop(owner)
+        inspect("before_restart")
         start(0)
         start(1)
         rc = launch(0).wait(timeout=90)
@@ -298,7 +351,7 @@ def exercise(args, work):
         cluster.check_live()
         if any(owner.poll() is not None for owner in owners.values()):
             raise RuntimeError("owner stopped during cold verification")
-        event("passed", faults=len(args.plan))
+        finish(faults=len(args.plan))
 
 
 def main():
@@ -309,7 +362,7 @@ def main():
     parser.add_argument("--seconds", type=int, default=75)
     parser.add_argument("--interval", type=int, default=32, help="time between faults, zero for no faults")
     parser.add_argument("--faults", default="kill,pause,pause,kill",
-                        help="cycle of kill,pause,both,restart,ms,disk")
+                        help="cycle of kill,pause,both,restart,ms,disk,co_partition,co_reply")
     parser.add_argument("--jitter-ms", type=int, default=0, help="seeded extra delay before each fault, up to 2000 ms")
     parser.add_argument("--limited", action="store_true", help="limit each owner and the SDK process to 2 CPUs and 1 GiB")
     parser.add_argument("--cache-pages", type=int, default=128)

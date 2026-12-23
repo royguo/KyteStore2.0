@@ -132,6 +132,44 @@ static Request Admit(const direct::AlignedBatch& batch, OpenToken file) {
   return r;
 }
 
+// Expiration is a one-way decision. A time correction before the next
+// maintenance sweep must not make a closed lease usable again.
+static void LeaseClockRollback() {
+  components::LeaseClock projected;
+  CHECK(projected.Observe(100000, 100) == 100000);
+  CHECK(projected.Observe(500, 200) == 100100);
+  CHECK(projected.Observe(500, 200 + kFileLeaseMs) == 100100 + kFileLeaseMs);
+  CHECK(projected.Observe(900000, 70000) == 900000);
+  CHECK(projected.Observe(5, 70001) == 900001);
+  Config cfg;
+  Memory disk;
+  uint64_t now = 100000;
+  FileSystem fs(cfg, disk, [&] { return now; });
+  OK(fs.Open());
+  const auto file = Exclusive(fs, "clock");
+  Request renew{Op::RenewFile, file.inode, "_"};
+  renew.direct = true;
+  renew.token = file.token;
+  Request write{Op::PWrite, file.inode, "_", 0, "late"};
+  write.direct = true;
+  write.token = file.token;
+  const auto stream = NewStream(fs);
+  Execute(fs, Admit(stream, file));
+  now += kFileLeaseMs;
+  Execute(fs, renew, KYTESTORE_CLOSED);
+  Execute(fs, Admit(stream, file), KYTESTORE_CONFLICT);
+  now -= kFileLeaseMs;
+  Execute(fs, renew, KYTESTORE_CLOSED);
+  Execute(fs, write, KYTESTORE_CLOSED);
+  Execute(fs, Admit(stream, file), KYTESTORE_CONFLICT);
+  CHECK(Execute(fs, {Op::Read, kRoot, "clock"}).data.empty());
+  Execute(fs, ReleaseBatch(stream));
+  const auto replacement = Exclusive(fs, "clock");
+  CHECK(replacement.token != file.token);
+  Execute(fs, renew, KYTESTORE_CLOSED);
+  Execute(fs, write, KYTESTORE_CLOSED);
+}
+
 static void RevokedWriter() {
   Config config;
   Memory disk;
@@ -444,6 +482,62 @@ static void IndependentTails() {
   CHECK(Execute(owner, {Op::Read, kRoot, "a"}).data == std::string(kMaxFileBytes, 'A'));
 }
 
+// A burst spans several replay turns. Damage beyond an already recovered
+// prefix must never let a later retry skip records or reapply old overwrites.
+static void InterruptedTail() {
+  for (bool space : {false, true}) {
+    Config cfg;
+    cfg.verify_on_open = true;
+    Memory disk;
+    direct::AlignedBatch stream;
+    {
+      FileSystem fs(cfg, disk);
+      OK(fs.Open());
+      auto file = Exclusive(fs, "tail");
+      stream = NewStream(fs);
+      WriteBlock(disk, stream, file, 0, 'a');
+      Execute(fs, CommitBatch(stream));
+      for (unsigned i = 0; i < kMaxBatch; ++i) WriteBlock(disk, stream, file, 0, 'b');
+      WriteBlock(disk, stream, file, 0, 'c');
+    }
+    auto image = disk.objects.at(stream.id);
+    const auto snapshot = *image;
+    const auto ack = (1 + kMaxBatch) * length;
+    if (space) {
+      // Allow the activation checkpoint and one replay group, then run
+      // out of space in the WAL for the second group.
+      unsigned frames = 0;
+      disk.faults.before_append = [&, frames](SegmentId id, uint64_t offset) mutable {
+        if (id == disk.active && offset && ++frames == 2) return Error(KYTESTORE_NO_SPACE);
+        return Status{};
+      };
+    } else {
+      disk.faults.damaged = image.get();
+      disk.faults.bad_offset = ack;
+    }
+    {
+      FileSystem fs(cfg, disk);
+      auto s = fs.Open();
+      if (space) {
+        CHECK(s.code == KYTESTORE_OUTCOME_UNKNOWN && s.cause_code == KYTESTORE_NO_SPACE);
+      } else {
+        CHECK(s.code == KYTESTORE_CRC_FAILED);
+      }
+      CHECK(disk.objects.contains(stream.id) && *image == snapshot);
+    }
+    disk.faults.before_append = {};
+    disk.faults.damaged = nullptr;
+    for (int reboot = 0; reboot < 2; ++reboot) {
+      FileSystem fs(cfg, disk);
+      OK(fs.Open());
+      CHECK(Execute(fs, {Op::Read, kRoot, "tail"}).data == std::string(kMaxFileBytes, 'c'));
+      Stats usage;
+      CHECK(DecodeStats(Execute(fs, {Op::Stats}).data, usage));
+      CHECK(usage.data_live_bytes == length && !usage.data_writing && usage.data_storage_bytes == snapshot.size());
+    }
+  }
+}
+
 static void DamagedTail() {
   for (int fault : {0, 1, 2, 3}) {
     Config cfg;
@@ -632,9 +726,11 @@ int main() {
   neofs::test::PipelinedPrefixes();
   for (bool prefix : {false, true})
     for (bool lost : {false, true}) neofs::test::RestartAligned(prefix, lost);
+  neofs::test::LeaseClockRollback();
   neofs::test::RevokedWriter();
   neofs::test::FencedTail();
   neofs::test::IndependentTails();
+  neofs::test::InterruptedTail();
   neofs::test::DamagedTail();
   neofs::test::Publication();
   neofs::test::CompareBeforePublish();

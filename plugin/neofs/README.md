@@ -24,6 +24,7 @@ The build runs the component, resource, superblock, placement, directory, storag
 output/neofs/
 ├── bin/neofs_metaserver
 ├── bin/neofs_doctor
+├── bin/neofs_fsck
 ├── share/licenses/neofs/folly/LICENSE
 ├── include/neofs/
 │   ├── sdk.h
@@ -176,6 +177,13 @@ The owner runs one maintenance pass per due shard. With a backlog, the next pass
 The NM sets affinity before creating threads. Each ready Peer connection gets a bounded turn on one worker. Suspended handlers count against a process-wide concurrency limit, idle sockets do not. The default ceiling is the smallest of 32, eight per IO worker, one per 16 MiB of managed Blob budget and the inbound socket limit. This ceiling is independent of the physical IO slots its handlers need to complete.
 
 Run [neofs_doctor](tools/neofs_doctor.py) with every NM metrics address for one filesystem. The installed command requires Python 3.9 or newer and its standard library. It reads monitoring snapshots without opening files or acquiring grants. See [diagnostic exit codes and examples](../../docs/guides/plugin-neofs.md#check-nm-ownership-and-reporting).
+
+Use [neofs_fsck](../../docs/guides/plugin-neofs.md#check-published-metadata-and-file-data-offline) during offline maintenance. It uses the [independent consistency checker](src/fsck/check.h) and the published Blob SDK state. Its [standalone test](tests/fsck.cc) needs no running service.
+
+```sh
+cmake --build plugin/neofs/build --target neofs_fsck_ut
+ctest --test-dir plugin/neofs/build -R '^neofs_fsck_ut$' --output-on-failure
+```
 
 The [NM metrics endpoint](src/server/telemetry.cc) exposes `kytestore_neofs_nm_peer_workers` as the admission limit, `nm_peer_peak_exchanges` as the observed peak and `nm_peer_runtime_requests_total` as the count served on the runtime. Here and below use the `kytestore_neofs_` prefix. During takeover compare `assigned_shards`, `nm_blob_io_threads`, `nm_runtime_ticks_total` and `nm_runtime_maintenance_total`. Long-lived coroutines can continue working without incrementing `nm_blob_plugin_completions_total`. The [monitoring guide](../../docs/guides/cluster-admin.md#monitor-neofs) explains how to distinguish Peer admission, physical RPC pressure and commit latency.
 
@@ -1273,6 +1281,10 @@ The [writer test](tests/chaos/writer_chaos.py) uses two NM processes and rotates
 
 Run [test-chaos.sh](test-chaos.sh) from a checkout with the test tree and plugin already built. The default workload runs for 20 minutes plus startup and cold verification. Allow at least 8 GiB for the four disk images plus database and log space. The script uses a private PostgreSQL instance, one CO, one MS, four CS processes, two NeoFS owners and two SDK clients in a separate workload process. The workload creates a nested directory with a fixed width of two and checks its identity after both owners restart. Each owner and the workload process has a two-CPU and 1 GiB address-space limit. The plugin uses three replicas. The test creates its own cluster and destroys it on exit.
 
+The mixed run also forces a closed cached Data Blob during setup on both shards. The second SDK must see the exact bytes after replanning. The writer run stops both NMs with two abandoned SDK streams. It requires exit 3 from the independent checker before normal recovery and exit 0 after cold verification.
+
+Each mixed, writer and large-file run checks the published state before cold restart, verifies that a live owner blocks inspection, then stops both owners and requires a clean two-shard scan. The JSON lines with `event=fsck` include the check point, exit code and coverage counts. The SDK verifies bytes against its external reference independently.
+
 The seeded schedule uses `--takeover=off` to measure availability with no replacement and rotates through the following failures. The [six-shard integration test](tests/integration/takeover.py) exercises automatic takeover, stale fences and handback with live SDKs. Run it separately by appending `--takeover-only` to the cluster test command. Each injection requires fresh progress on both shards after recovery. During an owner outage, two samples after lease expiry must show no successful reads or writes on the offline shard before replacement. A failure aborts the run. The JSON Lines report must use a new path and finish with a `passed` event.
 
 | Action | Required evidence |
@@ -1281,7 +1293,11 @@ The seeded schedule uses `--takeover=off` to measure availability with no replac
 | `kill`, `pause` | Kill or suspend a shard owner for 11 seconds. Its peer must keep serving. A suspended owner must exit with an ownership or lease diagnostic after its replacement takes over. |
 | `both` | Kill both owners, wait for their tickets to expire and reopen both shards. |
 | `ms` | Stop MS for 11 seconds. When injecting this fault the fixture starts MS with a 4-second CO heartbeat, so its previous endpoint registration expires within 8 seconds. Other workloads keep the production heartbeat. Require a lease or ownership loss diagnostic from each owner. A busy writer can stop earlier if the same outage causes a logged MS storage error followed by a failed commit. Record that separately as `ms_stop`. A read-only workload always requires fencing. |
+| `co_partition` | Isolate one NM from CO while the other shard serves reads and writes. Check fencing and no successes on the isolated shard before replacement. |
+| `co_reply` | Drop one CO reply on a single NM connection and require both owners to keep serving beyond a full ticket lifetime. |
 | `restart` | Require a clean exit before restarting one owner. |
+
+[Direct-write tests](tests/direct.cc) exercise forward and backward clock changes and interrupted recovery across multiple WAL groups. A live shard advances its lease clock with elapsed time during wall-clock rollback. Keep host clocks synchronized across restarts and transfers. [Service tests](tests/service.cc) inject insufficient space at Data Blob, WAL and checkpoint writes without filling the host disk.
 
 The short MS outage tests lease expiry and recovery after the old registration has expired. In production, the default 60-second MS heartbeat can leave a dead endpoint registered for up to 120 seconds. Reusing its address sooner can leave a replacement temporarily unable to register. Check the MS log for `another control service instance holds this endpoint` and verify the new instance in CO before relying on it. An NM that loses its lease stops serving and needs a restart.
 

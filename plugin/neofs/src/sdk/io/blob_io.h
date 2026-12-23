@@ -59,6 +59,16 @@ inline Status ReadRangesAsync(auto& handle, std::span<kytestore::BlobReadRange> 
   return io.Wait();
 }
 
+// Only the ordinary copy-on-write path can replan a rejected append.
+// A closed cached Blob says nothing about the file token. No PublishData
+// has run, so the existing conflict loop may discard this handle and
+// re-inspect the inode once. Never translate an NM or durable-stream error.
+inline Status OrdinaryAppendStatus(Status status, uint64_t begin, bool replanned) {
+  if (status.code == KYTESTORE_CLOSED && status.cause_code == KYTESTORE_OK && begin && !replanned)
+    return {KYTESTORE_CONFLICT, "cached Data Blob writer closed before publication", KYTESTORE_CLOSED};
+  return status;
+}
+
 // All slices refer to complete ordered writes to one handle. Only an
 // isolated first append may retry a definitive placement failure. Replaying
 // any part of a window could put a later record before its predecessor.

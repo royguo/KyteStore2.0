@@ -3,6 +3,7 @@
 
 #include <functional>
 
+#include "components/lease_clock.h"
 #include "gc/cleaner.h"
 #include "index/directory.h"
 #include "index/directory_transaction/intents.h"
@@ -17,6 +18,11 @@ class FileSystem final : public Directory {
       : FileSystem(c, b, components::Fanout{}, std::move(clock)) {}
   FileSystem(const Config& c, Backend& b, components::Fanout helpers, std::function<uint64_t()> clock = {})
       : Directory(c, b, std::move(helpers)), clock_(std::move(clock)), data_(config_, b, journal_) {}
+  // Keep time with the service when its volatile directory is replaced.
+  FileSystem(const Config& c, Backend& b, components::Fanout helpers, components::LeaseClock& time)
+      : FileSystem(c, b, std::move(helpers)) {
+    time_ = &time;
+  }
   Status Open(PublishedPrefix expected = {});
   const auto& PendingAtOpen(size_t slot) const { return recovery_[slot]; }
   // Only the FIFO leader may check this. A transaction needs its own
@@ -72,8 +78,10 @@ class FileSystem final : public Directory {
                std::optional<uint64_t> eof = std::nullopt);
   Status RenewBatch(const Request&, Reply&);
   Status UpdateLease(Tables&, Inode, uint64_t token, uint64_t peer);
-  std::function<uint64_t()> clock_;  // Test clock in Unix milliseconds. Empty selects system time.
-  Position expiration_cursor_;       // Next open-file leaf to visit. Recovery may safely reset it.
+  std::function<uint64_t()> clock_;              // Test clock in Unix milliseconds. Empty selects system time.
+  mutable components::LeaseClock local_time_;    // Standalone and deterministic test clocks.
+  components::LeaseClock* time_ = &local_time_;  // Service clock outlives journal replacements.
+  Position expiration_cursor_;                   // Next open-file leaf to visit. Recovery may safely reset it.
   Status Participate(const Request&, Reply&);
   Status StageNamespaceEdit(const NamespaceEdit&, bool preview);
   // One source binding per unresolved decision at service startup. No completed history.

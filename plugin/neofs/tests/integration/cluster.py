@@ -4,6 +4,7 @@ from pathlib import Path
 import signal
 import socket
 import http.client
+import json
 import os
 import resource
 import subprocess
@@ -59,6 +60,18 @@ def exercise(core, build, work, shards, installed, limited=False):
         missing = subprocess.run(base, env=env, capture_output=True, timeout=25)
         assert missing.returncode == 1 and b"mkfs first" in missing.stderr, missing
         mkfs = [server, "mkfs", *base[1:], f"--shards={shards}"]
+
+        def inspect(code, result, checked):
+            checker = server.with_name("neofs_fsck")
+            run = subprocess.run([checker, endpoint, *budget], env=env, capture_output=True, text=True, timeout=90)
+            assert run.returncode == code, (run.returncode, run.stdout, run.stderr[-500:])
+            row = json.loads(run.stdout.strip().splitlines()[-1])
+            assert (row["result"], row["checked"]) == (result, checked), row
+            print(f"fsck shards={shards} result={result} checked={checked} files={row['files']}", flush=True)
+            return row
+
+        if shards == 1:
+            assert inspect(2, "incomplete", 0)["stage"] == "superblock"
         if shards == 6:
             # A six-way stripe has over 100 files per owner. Make each
             # owner's batch span several Data Blobs even on the first read.
@@ -222,6 +235,9 @@ def exercise(core, build, work, shards, installed, limited=False):
             print(result.stdout, end="")
             return result.stdout
 
+        if shards == 1:
+            # Formatting alone must never let a checker fabricate an empty shard.
+            assert inspect(2, "incomplete", 0)["stage"] == "inspect"
         if shards == 6:
             exercise_takeover(stack, stop, base, build, cluster, env, work, metrics_port, metrics)
             return
@@ -275,6 +291,9 @@ def exercise(core, build, work, shards, installed, limited=False):
             check_sdk("offline")
             for proc in owners:
                 stop(proc)
+            # Cross-check the actual C, C++ and HDFS results while every owner is down.
+            audit = inspect(0, "clean", shards)
+            assert audit["files"] > 0 and not audit["counter_drift"], audit
             # fixed-read asserts *zero* journal appends and syncs across a
             # rejected rename. A cleaner can append independently after replay.
             # Keep this strict check isolated and leave GC on for failover.
