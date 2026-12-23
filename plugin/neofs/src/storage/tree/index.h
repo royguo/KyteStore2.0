@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 
 #include "index/inode_usage.h"
@@ -24,6 +25,8 @@ class Index {
         std::unique_ptr<Segment> previous);
   Status Open(Parents& parents, uint64_t& next, InodeUsage& usage, uint64_t confirmed);
   Status Activate();
+  // Offline traversal includes names whose parent is missing. A walk from root would skip them.
+  Status VisitBindings(const std::function<Status(Inode, const Record&)>& visit) const;
   Status Lookup(Inode table, const Position& pos, Record& out);
   Status Probe(std::span<const RowKey> keys, std::vector<std::optional<Record>>& out);
   Status Floors(std::span<const Position> keys, Results& out);

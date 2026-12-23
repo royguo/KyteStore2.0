@@ -10,6 +10,7 @@
 #include "storage/append.h"
 #include "storage/publication.h"
 #include "storage/renewal.h"
+#include "storage/shard_names.h"
 
 namespace neofs {
 using format::kReplicas;
@@ -160,11 +161,7 @@ class BlobSegment final : public Segment {
 };
 static void LeaseDelay(uint64_t delay) { kytestore::BlobSdkEvent{}.WaitFor(std::chrono::milliseconds(delay)); }
 BlobBackend::BlobBackend(const kytestore::Sdk& sdk, ShardLeases& leases, const Config& c)
-    : sdk_(sdk),
-      config_(c),
-      resource_("neofs.shard." + std::to_string(c.shard)),
-      prefix_(resource_ + ".segment."),
-      leases_(leases) {}
+    : sdk_(sdk), config_(c), resource_(ShardResource(c.shard)), prefix_(SegmentPrefix(c.shard)), leases_(leases) {}
 BlobBackend::~BlobBackend() {
   if (token_) token_->expires = 0;
   if (grant_.owner) {

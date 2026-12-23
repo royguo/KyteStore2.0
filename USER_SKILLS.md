@@ -96,6 +96,8 @@ The process `/metrics` endpoint exposes OpenMetrics. Check `kytestore_coordinato
 
 For [NeoFS diagnostics](docs/guides/plugin-neofs.md#check-nm-ownership-and-reporting), run `output/neofs/bin/neofs_doctor --json` with every private NM metrics address for one filesystem. Report missing or overlapping IDs, stale reports, and soft capacity warnings separately. Check the supplied endpoint list before treating incomplete coverage as an outage. Never initiate lease recovery from a scrape failure alone.
 
+Use [neofs_fsck](docs/guides/plugin-neofs.md#check-published-metadata-and-file-data-offline) for a read-only scan of published state during an authorized maintenance window with all clients and NMs stopped. Keep CO, MS and CS running. Preserve the exit status and JSON. An incomplete scan or pending recovery cannot certify integrity. Never delete a reported candidate manually.
+
 An agent that produces structured requests can use the installed AIOps helper. List the supported actions first. A health query uses the configured Coordinator seeds.
 
 ```sh

@@ -286,11 +286,15 @@ static void MultiShardRenewal() {
   for (unsigned i = 0; i < 257; ++i) active.push_back(leases.Watch(i, std::to_string(i), {7, i + 11, 0, {}}, limit));
   CHECK(sent.WaitFor(std::chrono::seconds(3)).ok());
   active.front()->expires = 0;
+  // Let a different row expire after the RPC was sent, before its
+  // successful response arrives. Neighbors in this batch must still renew.
+  active[5]->expires = ShardLeases::Now();
   auto replacement = leases.Watch(0, "0", {8, 999, 0, {}}, limit);
   deliver.Signal();
   while (active.back()->expires.load() == limit && ShardLeases::Now() < limit) std::this_thread::yield();
   CHECK(batches >= 2 && active.back()->expires > limit);
   for (unsigned i = 0; i < 4; ++i) CHECK(!active[i]->Live());
+  CHECK(active[5]->expires == 0 && active[6]->expires > limit);
   CHECK(active[4]->Live() && replacement->Live() && replacement->state.fence == 999);
 }
 static void LeaseAcquisition() {

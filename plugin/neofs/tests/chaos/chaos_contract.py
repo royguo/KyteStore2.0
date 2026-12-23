@@ -1,12 +1,60 @@
 """Negative controls for the process-level chaos assertions."""
 
+import socket
 import unittest
 
-from chaos_checks import (ACTIONS, OUTAGE_SECONDS, check_fencing, check_gc_sample, check_ms_exit, check_quiet,
+from co_link import CoordinatorLink
+
+from chaos_checks import (ACTIONS, OUTAGE_SECONDS, check_fencing, check_gc_sample, check_inspection, check_ms_exit, check_quiet,
                           check_verified, ms_options, progress, schedule)
 
 
 class FaultPlan(unittest.TestCase):
+    def test_offline_exit_codes_and_coverage(self):
+        busy = dict(stage="inspect", result="incomplete", checked=0, status=8)
+        clean = dict(stage="complete", result="clean", status=0, checked=2, files=1, meta_blobs=2,
+                     transactions=0, unpublished_records=0, counter_drift=0, streams=0)
+        check_inspection(2, busy, True)
+        check_inspection(0, clean, False)
+        abandoned = {**clean, "streams": 2, "result": "recovery_required"}
+        check_inspection(3, abandoned, False, True)
+        with self.assertRaises(RuntimeError):
+            check_inspection(0, clean, False, True)
+        with self.assertRaises(RuntimeError):
+            check_inspection(3, abandoned, False)
+        with self.assertRaises(RuntimeError):
+            check_inspection(0, clean, True)
+        for change in (busy, {"checked": 1}, {"unpublished_records": 1}, {"transactions": 1},
+                       {"counter_drift": 1}, {"result": "corrupt"}, {"files": 0}):
+            with self.assertRaises(RuntimeError):
+                check_inspection(0, {**clean, **change}, False)
+        with self.assertRaises(RuntimeError):
+            check_inspection(3, clean, False)
+
+    def test_directional_co_outage(self):
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            server.settimeout(3)
+            with CoordinatorLink(server.getsockname()[1]) as link:
+                link.cut("reply")
+                with self.assertRaises(RuntimeError):
+                    link.restore()
+                for direction in ("request", "reply", None):
+                    if direction:
+                        link.cut(direction)
+                    with socket.create_connection(link.server_address, timeout=3) as nm, server.accept()[0] as co:
+                        co.settimeout(3)
+                        nm.sendall(b"x")
+                        if direction == "request":
+                            self.assertEqual(co.recv(1), b"")
+                        else:
+                            self.assertEqual(co.recv(1), b"x")
+                            co.sendall(b"y")
+                        self.assertEqual(nm.recv(1), b"" if direction else b"y")
+                        if direction:
+                            link.restore()
+
     def test_ms_replacement_owns_its_discovery_endpoint(self):
         self.assertEqual(ms_options(schedule(180, 32, ["disk", "pause"], 321, 1500)), ())
         plan = schedule(180, 32, ["disk", "kill", "pause", "ms", "restart"], 321, 1500)
@@ -34,7 +82,7 @@ class FaultPlan(unittest.TestCase):
                 check_gc_sample(line, shard)
 
     def test_seeded_cycle(self):
-        actions = ["disk", "kill", "pause", "ms", "restart", "both", "kill"]
+        actions = ["disk", "kill", "pause", "ms", "restart", "both", "kill", "co_partition", "co_reply"]
         faults = schedule(1200, 32, actions, 8646, 1500)
         self.assertEqual(schedule(1200, 32, actions, 8646, 1500), faults)
         self.assertEqual({f.action for f in faults}, ACTIONS)

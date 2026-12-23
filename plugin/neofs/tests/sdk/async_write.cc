@@ -101,6 +101,35 @@ static void PublicationPrefix() {
 
 // Complete in reverse order. The submitter must issue the whole window
 // before waiting, drain accepted outputs on refusal, and never retry a suffix.
+static void ClosedCachedWriter() {
+  using namespace sdk::internal;
+  const std::string_view slice[] = {"-after"};
+  size_t calls = 0;
+  auto send = [&](uint64_t begin, bool retry) {
+    auto s = AppendOrdered(begin, slice, [&](auto bytes, auto& result, auto& callback) {
+      if (!calls++) {
+        callback.Done(Error(KYTESTORE_CLOSED));
+      } else {
+        result.offset = begin;
+        result.length = bytes.size();
+        callback.Done({});
+      }
+      return Status{};
+    });
+    return OrdinaryAppendStatus(std::move(s), begin, retry);
+  };
+  auto first = send(645289, false);
+  CHECK(first.code == KYTESTORE_CONFLICT && first.cause_code == KYTESTORE_CLOSED);
+  OK(send(0, true));
+  CHECK(calls == 2);
+  CHECK(OrdinaryAppendStatus(Error(KYTESTORE_CLOSED), 0, false).code == KYTESTORE_CLOSED);
+  CHECK(OrdinaryAppendStatus(Error(KYTESTORE_CLOSED), 36, true).code == KYTESTORE_CLOSED);
+  for (auto code : {KYTESTORE_OUTCOME_UNKNOWN, KYTESTORE_DEADLINE_EXCEEDED, KYTESTORE_IO_TIMEOUT, KYTESTORE_UNAVAILABLE,
+                    KYTESTORE_CRC_FAILED, KYTESTORE_NO_SPACE})
+    CHECK(OrdinaryAppendStatus(Error(code), 36, false).code == code);
+  CHECK(OrdinaryAppendStatus({KYTESTORE_CLOSED, {}, KYTESTORE_IO_ERROR}, 36, false).code == KYTESTORE_CLOSED);
+}
+
 static void AppendReceipts() {
   using sdk::internal::AppendOrdered;
   std::array<std::string_view, 4> rows{"a", "bc", "def", "ghij"};
@@ -396,6 +425,7 @@ static void DroppedFuture() {
 
 int main() {
   neofs::test::PublicationPrefix();
+  neofs::test::ClosedCachedWriter();
   neofs::test::AppendReceipts();
   neofs::test::AppendWatermark();
   neofs::test::ShardWindow();

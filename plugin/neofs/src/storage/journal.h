@@ -50,6 +50,8 @@ class Journal {
  public:
   Journal(const Config& config, Backend& backend, components::Fanout helpers = {})
       : config_(config), backend_(backend), helpers_(std::move(helpers)) {}
+  // Replay a published prefix without activating a writer or running maintenance.
+  Status Replay(Parents& parents, PublishedPrefix expected);
   Status Recover(Parents& parents, PublishedPrefix expected, std::function<Status()> verify = {});
   metadata::Index& Rows() const { return *rows_; }
   PublishedPrefix Prefix() const { return {Rows().Head(), stats_.tail_bytes}; }

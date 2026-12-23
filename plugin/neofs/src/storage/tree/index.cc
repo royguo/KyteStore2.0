@@ -1,11 +1,11 @@
 #include "storage/tree/index.h"
 
+#include "storage/tree/encoding.h"
 #include "storage/usage.h"
 
 namespace neofs::metadata {
 namespace kt = kytestore::tree;
 namespace {
-constexpr char kName = 32;
 static_assert(kWritingBlobs < 11);
 Status Bad() { return Error(KYTESTORE_CORRUPTION); }
 void Big(std::string& key, uint64_t number) {
@@ -29,19 +29,6 @@ std::string Encode(Inode table, const Position& pos) {
     key += pos.name;
   }
   return key;
-}
-Status TakeRecord(Inode table, std::string& bytes, Record& out) {
-  if (Internal(table)) {
-    if (bytes.size() > kMaxFileBytes) return Bad();
-    out = {table, false, std::move(bytes), true};
-    return {};
-  }
-  Decoder d(bytes);
-  const auto id = d.U64();
-  const auto directory = d.U8();
-  if (!Sequence(id) || directory > 1 || (!directory && IsStriped(id)) || !d.Done()) return Bad();
-  out = {id, bool(directory), {}};
-  return {};
 }
 void Save(kt::WriteBatch& batch, std::string key, const std::optional<Record>& row) {
   if (!row) return batch.Delete(std::move(key));

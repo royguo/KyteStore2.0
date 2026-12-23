@@ -5,7 +5,7 @@ import time
 from chaos_checks import OUTAGE_SECONDS
 
 
-def exercise_streams(args, work, env, cluster, owners, start, event, diagnostics):
+def exercise_streams(args, work, env, cluster, owners, start, event, diagnostics, inspect):
     def run(mode, timeout=120):
         path = work / f"client-{mode}.log"
         argv = [args.build.resolve() / "neofs_stream_soak", cluster.address, mode, str(args.stream_rounds),
@@ -76,6 +76,7 @@ def exercise_streams(args, work, env, cluster, owners, start, event, diagnostics
         owner.kill()
         owner.wait(timeout=5)
     time.sleep(OUTAGE_SECONDS)
+    inspect("before_restart")
     for shard in (0, 1):
         start(shard)
     run("verify")

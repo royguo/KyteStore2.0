@@ -12,9 +12,27 @@
 
 #include "../check.h"
 #include "../link_audit.h"
+#include "kytestore/c/blob.h"
 #include "neofs/hdfs/filesystem.h"
 
 namespace neofs::test {
+// Only armed during single-threaded setup. Reject a real SDK append before
+// submission, without touching the MS lease or the NM file token.
+static std::atomic<bool> reject_append{false};
+extern "C" decltype(kytestore_blob_append_with_timeout) __real_kytestore_blob_append_with_timeout;
+extern "C" kytestore_blob_status_t __wrap_kytestore_blob_append_with_timeout(kytestore_blob_handle_t* handle,
+                                                                             const void* bytes, size_t n,
+                                                                             kytestore_blob_append_result_t* result,
+                                                                             uint32_t timeout,
+                                                                             kytestore_blob_completion_t completion) {
+  if (reject_append.exchange(false)) {
+    CHECK(completion.done);
+    completion.done(completion.context, {KYTESTORE_CLOSED, KYTESTORE_OK});
+    return {};
+  }
+  return __real_kytestore_blob_append_with_timeout(handle, bytes, n, result, timeout, completion);
+}
+
 using Clock = std::chrono::steady_clock;
 static constexpr unsigned kWorkers = 8;
 static constexpr unsigned kFiles = 256;
@@ -464,7 +482,13 @@ class Soak {
     auto& stream = writers_[owner];
     if (create) {
       OK(fs.Create(path, stream.emplace()));
-      OK(stream->Write("before"));
+      OK(stream->Write("be"));
+      reject_append = true;
+      OK(stream->Write("fore"));
+      CHECK(!reject_append);
+      std::string actual;
+      OK(clients_[1].ReadFile(path, actual));
+      CHECK(actual == "before");
       return;
     }
     hdfs::OutputStream other;
