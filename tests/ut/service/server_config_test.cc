@@ -97,6 +97,13 @@ class ConfigTest {
       c.spdk.device_bytes = 2ULL << 40;
       assert(DiskLayout::Inspect(c).ok() && c.partitions == 4 && c.placement.rtc_workers == 4);
       assert(c.spdk.memory_mib == 1024 && c.spdk.max_inflight_io == 96);
+      // Preflight must preserve an explicit worker count when the disk is one byte short of two partitions.
+      assert(Parse({"0", "--cpus=3", "--memory-limit-mib=4096", "--rtc-workers=2"}, c).ok());
+      c.spdk.format = true;
+      c.spdk.device_bytes = (uint64_t{2} * c.partition_gib << 30) - 1;
+      assert(DiskLayout::Inspect(c).code == Code::kInvalidArgument && c.placement.rtc_workers == 2);
+      ++c.spdk.device_bytes;
+      assert(DiskLayout::Inspect(c).ok() && c.partitions == 2 && c.placement.rtc_workers == 2);
       // Explicit overrides are independent of each other and of the automatic caps.
       assert(Parse({"0", "--cpus=13", "--memory-limit-mib=16384", "--partition-count=24"}, c).ok());
       assert(c.partitions == 24 && c.placement.rtc_workers == 6);
