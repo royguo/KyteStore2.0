@@ -271,6 +271,48 @@ static void DuringProbe(std::string_view change) {
   }
 }
 
+static void NeoFSInspection() {
+  Endpoint server;
+  auto dir = (fs::temp_directory_path() / "neofs-inspect-XXXXXX").string();
+  assert(mkdtemp(dir.data()));
+  Config cfg;
+  cfg.monitoring = true;
+  Console console(cfg);
+  Api api(console, dir);
+  const auto base =
+      "/api/v1/plugins/neofs/inspect?cluster=17&ns=2&filesystem=9007199254740993&nm=11&target=" + server.Address();
+  const auto query = base + "&view=path&path=%2Fa%2Bb%20c";
+  assert(Get(api, query).status == 503);
+  SetPluginTargets(dir, {server.Address()}, false, Plugin::NeoFS);
+  for (const auto& bad : {"&view=delete", "&view=path&path=relative", "&view=files", "&view=files&shard=65536",
+                          "&view=files&shard=1&after=3", "&view=directory&inode=1&shard=1",
+                          "&view=inode&shard=0&inode=65537", "&view=path&path=/x&nm=12", "&view=path&path=/x&extra=1"})
+    assert(Get(api, base + bad).status == 400);
+  const std::string hit = R"({"cluster":"17","ns":"2","filesystem":"9007199254740993","nm":"11","owner":"12",)"
+                          R"("shard":"1","fence":"9","inode":"65537","directory":false})";
+  auto resolved = server.Reply(hit, [](const auto& request) {
+    assert(request.starts_with("GET /inspect/neofs/v1/17/2/9007199254740993/11/0/0/0/0/path/2f612b622063 HTTP/"));
+    assert(request.find("private") == request.npos);
+  });
+  auto response = api.Handle({"GET", query, {{"cookie", "private"}, {"authorization", "private"}}, {}});
+  assert(response.status == 200 && response.body == hit && response.Header("Cache-Control") == "no-store");
+  resolved.get();
+  auto wrong_owner = server.Reply(hit);
+  assert(Get(api, base + "&view=inode&inode=65537&shard=1").status == 502);
+  wrong_owner.get();
+  for (int code : {404, 409, 429, 503}) {
+    auto error = server.Reply(R"({"error":"not_found"})", {}, code);
+    assert(Get(api, query).status == code);
+    error.get();
+  }
+  auto disabled = server.Reply("", {}, 404);
+  assert(Get(api, query).status == 503);
+  disabled.get();
+  SetPluginTargets(dir, {}, true, Plugin::NeoFS);
+  assert(Get(api, query).status == 409);
+  fs::remove_all(dir);
+}
+
 static void MonitoringApi() {
   Endpoint server;
   Config cfg;
@@ -282,12 +324,24 @@ static void MonitoringApi() {
   assert(Get(plain, "/api/v1/plugins/kitecache").status == 404);
   assert(Get(plain, "/plugins/neofs").body.find("plugin-targets --plugin neofs") != std::string::npos);
   assert(Get(plain, "/api/v1/plugins/neofs").status == 404);
+  assert(Get(plain, "/api/v1/plugins/neofs/inspect").status == 404);
+  assert(Get(plain, "/api/v1/plugins/neofs/history").status == 404);
   assert(Get(plain, "/grafana/").status == 404);
   assert(plain.Handle({"POST", "/", {}, {}}).status == 405);
   cfg.monitoring = true;
   Console console(cfg);
   Api api(console);
   console.Install(Directory(Clock::now(), Disk(Clock::now())), true);
+  const std::string history = "/api/v1/plugins/neofs/history?cluster=17&ns=2&filesystem=9007199254740993&window=";
+  for (auto bad : {"", "1", "900&query=x", "604801", "300&ns=1", "0300"}) assert(Get(api, history + bad).status == 400);
+  auto range = server.Reply(R"({"status":"success","data":{"resultType":"matrix","result":[]}})", [](auto& req) {
+    assert(req.starts_with("GET /api/v1/query_range?start="));
+    assert(req.find("&step=30&query=") != std::string::npos);
+    assert(req.find(Escape("filesystem_id=\"9007199254740993\"")) != std::string::npos);
+    assert(req.find("nm_gc_completed_bytes_total") != std::string::npos);
+  });
+  assert(Get(api, history + "3600").status == 200);
+  range.get();
   for (std::string method : {"GET", "POST"}) {
     auto reply =
         server.Reply("grafana", [&](auto& req) { assert(req.starts_with(method + " /grafana/api/ds/query ")); });
@@ -333,6 +387,7 @@ void TestNetwork() {
   Diagnostics();
   BlobQueries();
   for (auto change : {"renew", "move", "expired", "restart", "withdraw"}) DuringProbe(change);
+  NeoFSInspection();
   MonitoringApi();
 }
 }  // namespace kyte::admin::tests

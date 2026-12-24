@@ -378,6 +378,7 @@ Status AfterCommit(Progress& p, Journal& journal, bool rotated) {
     // can still lag, so report dropped lengths separately from unlink IO.
     metrics.data_gc_retired += p.pending.blobs;
     metrics.data_gc_retired_bytes += p.pending.bytes;
+    if (auto* activity = journal.Storage().GC()) activity->retired_bytes += p.pending.bytes;
     metrics.data_gc_pending = metrics.data_gc_pending_bytes = 0;
     p.pending = {};
   }

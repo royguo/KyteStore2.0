@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { parseSpace, spaceView } from "./web/neofs_metrics.mjs";
+import { component, folderParent, identity, ranges, resolveOwner, shardIds } from "./web/neofs_metadata.mjs";
 import { grafanaPath } from "./web/grafana.mjs";
+import { amplification, breakdown, forecast, history, trend } from "./web/neofs_capacity.mjs";
 
 const samples = [];
 const add = (metric, n) => samples.push({ metric, value: [1, String(n)] });
@@ -82,3 +84,75 @@ const q = new URLSearchParams({ ...rows[0].scope, nm: rows[0].id, fs_host: "firs
 const href = grafanaPath("neofs", q, "1h", "dark", true, false);
 assert.ok(!href.includes("bad") && href.includes("var-nm=9007199254740993"));
 for (const v of board.templating.list) assert.ok(href.includes("var-" + v.name + "="));
+
+const home = { key: "7/1/9007199254740993", id: "12", host: "localhost", values: { shard_count: 9, nm_inspection_enabled: 1, nm_topology_current: 1 },
+  blocks: [{ ids: "5,7-8", count: 3 }, { ids: "0-1", count: 2 }] };
+home.shards = shardIds(home);
+assert.deepEqual(home.shards, ["0", "1", "5", "7", "8"]);
+assert.deepEqual(shardIds({ ...home, blocks: [{ ids: "1-5,3", count: 6 }] }), []);
+assert.deepEqual(shardIds({ ...home, blocks: [{ ids: "1-9", count: 9 }] }), []);
+assert.equal(identity(home).filesystem, "9007199254740993");
+const target = { owner: "12", shard: "7" };
+assert.equal(resolveOwner([home], target), home);
+assert.throws(() => resolveOwner([home, home], target));
+assert.throws(() => resolveOwner([home], { ...target, shard: "3" }));
+const run = { offset: "9007199254740992", length: "1" };
+const detail = { items: [{ size: "9007199254741000", inline_bytes: "0" }], next: "0", extents: [run] };
+assert.deepEqual(ranges(detail, "9007199254740990"), [
+  { offset: "9007199254740990", length: "2", hole: true }, run, { offset: "9007199254740993", length: "7", hole: true },
+]);
+assert.deepEqual(ranges({ ...detail, next: "9007199254740993" }, run.offset), [run]);
+assert.deepEqual(ranges({ ...detail, items: [{ inline_bytes: "7" }] }, "0"), []);
+assert.equal(component("e69687e4bbb6"), "文件");
+assert.equal(component("203c2b2609"), null);
+assert.equal(component("ff"), null);
+assert.equal(component("3c2b2620"), "<+& ");
+assert.throws(() => component("abc"));
+assert.equal(folderParent("/"), "");
+assert.equal(folderParent("/file"), "/");
+assert.equal(folderParent("/data/train"), "/data");
+
+// The 12 bytes awaiting a checkpoint are absent from both reachable
+// lengths. Adding all 102 backlog bytes to this bar would count them twice.
+const amounts = { ...complete, meta_bytes: 10, data_bytes: 210 };
+assert.deepEqual(breakdown(amounts), { live: 120, obsolete: 90, meta: 10, overhead: 580 });
+assert.equal(breakdown({ ...amounts, data_bytes: 211 }), null);
+assert.equal(breakdown({ ...amounts, physical_bytes: 200 }), null);
+assert.equal(breakdown({}), null);
+assert.equal(amplification(8, 0), null);
+assert.equal(amplification(25, 100), .25);
+assert.equal(amplification(0, 8), 0);
+assert.equal(forecast({ user_bytes: 100, capacity_bytes: 0 }, 1), "Unlimited");
+assert.equal(forecast(amounts, 0), "Target reached");
+const below = { user_bytes: 1, capacity_bytes: 172801 };
+assert.equal(forecast(below, 1), "2 d");
+assert.equal(forecast(below, -1), "No growth");
+assert.equal(forecast(below, null), "Insufficient history");
+
+const zero = { id: "1", host: "nm", values: { space_fence: 9, report_interval_ms: 60000 } };
+const others = [zero, { ...zero, id: "2" }];
+const series = [];
+for (const [field, n] of Object.entries({ space_complete: () => 1, space_fence: () => 9,
+  user_bytes: t => 2 * t, physical_bytes: t => 6 * t, gc_backlog_bytes: t => t + 10,
+  nm_gc_completed_bytes_total: t => 2 * t })) {
+  const metric = { instance: "nm", __name__: "kytestore_neofs_" + field, cluster_id: "7",
+    namespace_id: "1", filesystem_id: "9007199254740993", nm_id: "1" };
+  const values = Array.from({ length: 121 }, (_, i) => [i * 30, String(n(i * 30))]);
+  series.push({ metric, values });
+  if (field.endsWith("_total")) series.push({ metric: { ...metric, nm_id: "2" }, values });
+}
+const points = history(series, home.key);
+assert.equal(points[0].amplification, null);
+assert.equal(points.at(-1).amplification, 3);
+assert.deepEqual(trend(points, 3600, zero, others), { span: 3600, growth: 2, completed: 4, generated: 5 });
+assert.deepEqual(history(series, "7/1/9007199254740992"), []);
+assert.equal(trend(points.slice(100), 3600, zero, others).growth, undefined);
+assert.equal(trend(points, 3600, zero, [zero]).generated, undefined);
+const overlap = [...series, { ...series[0], metric: { ...series[0].metric, instance: "revived" } }];
+assert.deepEqual(trend(history(overlap, home.key), 3600, zero, others), {});
+const missing = points.slice(0, -2).concat(points.at(-1));
+assert.deepEqual(trend(missing, 3600, zero, others), {});
+points[55].counters.set("nm/2", 0);
+assert.equal(trend(points, 3600, zero, others).completed, undefined);
+points[120].grant = "nm/1/10";
+assert.deepEqual(trend(points, 3600, zero, others), {});

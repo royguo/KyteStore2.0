@@ -56,6 +56,7 @@ inline void RegisterNode(Registry& r, NodeOptions& node) {
   Address(r, "metrics-ip", node.metrics_ip, "Metrics listener on the management network.");
   r.Bind("metrics-port", node.metrics_port, "monitoring", "Metrics HTTP port. Zero disables the listener.");
   r.Bind("trace-every", node.trace_every, "monitoring", "Trace every N metadata RPCs. Zero disables tracing.");
+  Switch(r, "inspect", node.inspection, "Allow read-only filesystem metadata inspection on the metrics port.");
   Switch(r, "takeover", node.takeover, "Serve vacant shard slots temporarily.");
 }
 inline void Server(Registry& r, Config& c, ServerTuning& tuning, NodeOptions& node, bool mkfs, const Resources& plan) {

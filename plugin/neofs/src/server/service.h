@@ -36,6 +36,7 @@ class Service {
   void Withdraw();
   void Stop();
   kytestore_status_t Failure() const { return failure_.load(); }
+  Status Inspect(inspection::Page&);
   Status Snapshot(Stats& out);
   Status Maintain(bool* more = nullptr, bool* contended = nullptr);
   bool Healthy() const { return ready_ && backend_.Live(); }

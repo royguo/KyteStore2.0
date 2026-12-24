@@ -201,6 +201,7 @@ def verify_queries(promtool, work):
         series("kytestore_neofs_assigned_shards", nm, "3+0x4")
         series("kytestore_neofs_space_complete", nm, "0+0x4" if i == 1 else "1+0x4")
         series("kytestore_neofs_gc_backlog_bytes", nm, "4100+0x4")
+        series("kytestore_neofs_nm_gc_completed_bytes_total", nm, "0+3000x8")
         for key, increment in (("discard_calls", 3), ("discard_requested_bytes", 6000),
                                ("discard_committed_bytes", 3000), ("discard_us", 6000),
                                ("discard_wait_ms", 60), ("sweep_us", 15000), ("sweep_calls", 3),
@@ -227,6 +228,18 @@ def verify_queries(promtool, work):
     check("Data waiting for collection", 2, [
         ('kytestore_neofs_gc_backlog_bytes{cluster_id="9",filesystem_id="10001",instance="nm-0",'
          'job="kytestore-neofs",kyte_plugin="neofs",namespace_id="42",nm_id="0"}', 4100)])
+    # A separate filesystem has one owner. Neither a zero denominator nor
+    # an ambiguous owner should produce a physical/logical ratio.
+    solo = dict(target, cluster_id="9", namespace_id="42", filesystem_id="500", instance="nm-0", nm_id="0")
+    series("kytestore_neofs_user_bytes", solo, "0 10 10 10 10")
+    series("kytestore_neofs_physical_bytes", solo, "35+0x4")
+    series("kytestore_neofs_space_complete", solo, "1+0x4")
+    check("NeoFS space amplification", 0, [], at="0s", filesystem="500")
+    label = '{cluster_id="9",filesystem_id="500",instance="nm-0",job="kytestore-neofs",kyte_plugin="neofs",namespace_id="42",nm_id="0"}'
+    check("NeoFS space amplification", 0, [(label, 3.5)], filesystem="500")
+    check("NeoFS space amplification", 0, [], filesystem="10001")
+    check("NM logical GC throughput", 0, [('{instance="nm-0"}', 200)], at="2m", nm="0")
+    check("NM logical GC throughput", 0, [], at="2m", nm="2")
     # Evaluate GC rates with a full two-minute sample window.
     for title, index, expected in (("NM Discard throughput", 0, 400), ("NM Discard throughput", 1, 200),
                                    ("NM GC mean duration", 0, 0.02), ("NM GC mean duration", 1, 0.002),
@@ -263,6 +276,23 @@ def verify_queries(promtool, work):
     check("SDK extent cache hit rate", 0, [(label, 75)], nm="0")
     check("SDK direct throughput", 1, [(label, 1200)], at="2m")
     check("SDK direct throughput", 1, [], fs_namespace="100")
+    cases = [{"interval": "15s", "input_series": fixtures, "promql_expr_test": checks}]
+    fixtures, checks = [], []
+    for disk, used in (("growing", "0+15x1440"), ("flat", "100+0x1440"), ("changed", "0+15x1440")):
+        sample = dict(job="kytestore-admin", kyte_cluster="7", kyte_node="growth", kyte_disk=disk)
+        series("kytestore_admin_disk_capacity_sampled", sample, "1+0x1440")
+        series("kytestore_admin_disk_used_bytes", sample, used)
+        series("kytestore_admin_disk_usable_bytes", sample,
+               "43200+0x1440" if disk != "changed" else "43200+0x1439 86400")
+    check("Estimated time to full", 0, [], at="1m", node="growth")
+    check("Estimated time to full", 0, [
+        ('{job="kytestore-admin",kyte_cluster="7",kyte_node="growth",kyte_disk="growing"}', 21600)
+    ], at="6h", node="growth")
+    cs = dict(job="kytestore", kyte_role="cs", kyte_node="reclaim", kyte_disk="disk", instance="cs-1")
+    series("up", cs, "1+0x8")
+    series("kytestore_chunkserver_reclaim_unmapped_bytes_total", cs, "0+1500x8")
+    check("CS physical reclamation", 0, [('{kyte_node="reclaim"}', 100)], at="2m", node="reclaim")
     spec = work / "dashboard-values.json"
-    spec.write_text(json.dumps({"tests": [{"interval": "15s", "input_series": fixtures, "promql_expr_test": checks}]}))
+    cases.append({"interval": "15s", "input_series": fixtures, "promql_expr_test": checks})
+    spec.write_text(json.dumps({"tests": cases}))
     subprocess.run([promtool, "test", "rules", spec], check=True)

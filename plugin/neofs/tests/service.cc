@@ -10,6 +10,7 @@
 
 #include "codec.h"
 #include "format/direct.h"
+#include "inspection/page.h"
 #include "memory.h"
 #include "sdk/io/batch.h"
 #include "sdk/lease/recovery.h"
@@ -33,6 +34,65 @@ static Reply Call(Service& service, Request request, kytestore_status_t code = K
   CHECK(status.code == code);
   if (code) CHECK(reply.data.empty() && reply.entries.empty() && reply.results.empty());
   return reply;
+}
+static void Inspection() {
+  Memory disk;
+  Service service({}, disk);
+  OK(service.Start(1, {}));
+  inspection::Query q;
+  q.cluster = UINT64_MAX;
+  q.filesystem = q.nm = q.ns = 1;
+  q.view = "path";
+  q.path = "/x +#?/data";
+  inspection::Query parsed;
+  CHECK(inspection::Query::Parse(q.Target(), parsed) && parsed.path == q.path && parsed.cluster == q.cluster);
+  CHECK(!inspection::Query::Parse(q.Target() + "a", parsed));
+  CHECK(!inspection::Query::Parse(q.Target() + "00", parsed));
+  q.path.clear();
+  q.view = "directories";
+  inspection::Page roots(q);
+  OK(service.Inspect(roots));
+  CHECK(roots.items.size() == 1 && roots.items[0].id == kRoot && roots.items[0].width == 1);
+  const auto first = Call(service, {Op::Create, kRoot, "alpha", 0, "private"}).entries[0].inode;
+  for (unsigned i = 0; i < inspection::kPage; ++i) Call(service, {Op::Create, kRoot, std::to_string(i)});
+  q.view = "files";
+  inspection::Page files(q);
+  OK(service.Inspect(files));
+  CHECK(files.items.size() == inspection::kPage && files.items.front().inline_bytes == 7 &&
+        files.items.front().id == first);
+  q.after = files.next;
+  CHECK(q.after == files.items.back().id && !q.Valid());
+  q.fence = 1;
+  inspection::Page tail(q);
+  OK(service.Inspect(tail));
+  CHECK(tail.items.size() == 1 && tail.items[0].id > q.after && !tail.next);
+  q.after = 0;
+  q.view = "inode";
+  q.inode = first;
+  inspection::Page small(q);
+  OK(service.Inspect(small));
+  CHECK(small.items[0].inline_bytes == 7 && small.extents.empty());
+  q.inode = tail.items[0].id;
+  // A leading hole and a hole between every two blocks prevent coalescing.
+  for (size_t i = 0; i <= inspection::kPage; ++i)
+    Call(service, {Op::PWrite, kRoot, std::to_string(inspection::kPage - 1), (2 * i + 1) * kMaxFileBytes,
+                   std::string(kMaxFileBytes, 'a')});
+  inspection::Page page(q);
+  OK(service.Inspect(page));
+  CHECK(page.extents.size() == inspection::kPage && page.next == (2 * inspection::kPage + 1) * kMaxFileBytes);
+  for (size_t i = 0; i < page.extents.size(); ++i) {
+    const auto& e = page.extents[i];
+    CHECK(e.block == 2 * i + 1 && e.length == kMaxFileBytes && e.offset >= kDataHeader &&
+          e.Stored() == kMaxFileBytes + kDataHeader);
+  }
+  q.after = page.next + 1;
+  inspection::Page end(q);
+  OK(service.Inspect(end));
+  CHECK(end.extents.size() == 1 && !end.next && end.extents[0].block == 2 * inspection::kPage + 1);
+  q.inode += 65536;
+  inspection::Page absent(q);
+  CHECK(service.Inspect(absent).code == KYTESTORE_NOT_FOUND);
+  CHECK(service.Healthy());
 }
 // All participants share one IO worker. An OS wait by a queued reader
 // would keep the third coroutine from ever releasing the in-flight writer.
@@ -2428,6 +2488,7 @@ int main() {
   CleanerWalNoSpace();
   TokenHeartbeat();
   WideLookup();
+  Inspection();
   SharedFifo();
   SharedPublications();
   PublicationReadBarrier();

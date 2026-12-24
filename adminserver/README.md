@@ -41,7 +41,7 @@ Live deployment checks the console port, the selected monitoring binaries and po
 | Topology | Start with one row per storage node. Select a node to see its disks, or choose **Disk (CS)** to list all registered disks. Expired registrations stay visible. |
 | MetaServer and Coordinator | Each has its own endpoint list. Select any process for its queues, effective settings, historical metrics, raw OpenMetrics and log tail. Refresh the tail after log rotation or process replacement. |
 | Plugins → KiteCache | Scrape health, SDK roles, Shard grants, follower views, Get hit rate, operation errors, key removal and House Cleaner activity. |
-| Plugins → NeoFS | Soft capacity, report ages, file counts, replicated storage, shard owners, takeovers and GC backlog. |
+| Plugins → NeoFS | [Storage capacity](../docs/guides/cluster-admin.md#read-the-capacity-dashboard), file browser, NM and shard ownership, GC and Grafana trends. |
 | Metrics | Select one of six embedded Grafana dashboards and a time range. **Open Grafana** opens the selected dashboard in a new tab with its filters. |
 
 Use **T** to switch between dark and light themes and **R** to refresh. In a directory, press **/** to search, move with the arrow keys and press **Enter** to open a row. Automatic refresh follows the selected entry when rows move. If that entry leaves the page, use an arrow key to select a new row. Filtering a list changes its footer totals. The top strip always covers the cluster.
@@ -75,7 +75,7 @@ The read-only endpoint accepts `GET /api/v1/blobs/inspect?id=<32-hex-digits>` or
 
 ## Monitor NeoFS
 
-Open **Plugins → NeoFS** at `/plugins/neofs`. Start every NM with a private metrics endpoint, for example `--metrics-ip=10.0.0.8 --metrics-port=9109`. Run the following in the AdminServer installation with monitoring enabled.
+Open **Plugins → NeoFS** at `/plugins/neofs`. **Storage capacity** opens by default. **File browser** and the shard heatmap require `--inspect=on` on a trusted management network. Start every NM with a private metrics endpoint, for example `--metrics-ip=10.0.0.8 --metrics-port=9109`. Run the following in the AdminServer installation with monitoring enabled.
 
 ```sh
 ./bin/kytestore-admin plugin-targets --plugin neofs 10.0.0.8:9109 10.0.0.9:9109

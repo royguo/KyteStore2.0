@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -21,6 +22,10 @@
 
 namespace kytestore::plugin {
 using RenderMetrics = std::function<Status(std::string&)>;
+// Optional read-only management requests run on the host runtime. A pending
+// response never holds up /metrics or requires a second listener thread.
+using Response = std::shared_future<std::string>;
+using ManagementGet = std::function<std::string(std::string_view, Response&)>;
 inline bool ManagementAddress(uint32_t ip) {
   return ip >> 24 == 127 || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8;
 }
@@ -33,14 +38,19 @@ inline std::string ErrorReply(std::string_view status) {
 }
 
 // One bodyless request per connection. No path normalization, redirects or reflection of request bytes.
-inline std::string Reply(const RenderMetrics& render, std::string_view request) {
+inline std::string Reply(const RenderMetrics& render, std::string_view request, const ManagementGet& get = {},
+                         Response* pending = nullptr) {
   const auto bad = [] { return ErrorReply("400 Bad Request"); };
   const auto eol = request.find("\r\n");
   const auto line = request.substr(0, eol);
   if (!line.starts_with("GET ")) return ErrorReply("405 Method Not Allowed");
-  if (!line.starts_with("GET /metrics ")) return ErrorReply("404 Not Found");
-  const bool http11 = line == "GET /metrics HTTP/1.1";
-  if (!http11 && line != "GET /metrics HTTP/1.0") return bad();
+  if (eol == request.npos) return bad();
+  const auto space = line.find(' ', 4);
+  const auto target = line.substr(4, space - 4);
+  if (target != "/metrics" && (!get || !pending)) return ErrorReply("404 Not Found");
+  if (space == line.npos) return bad();
+  const bool http11 = line.substr(space) == " HTTP/1.1";
+  if (!http11 && line.substr(space) != " HTTP/1.0") return bad();
   request.remove_prefix(eol + 2);
   bool host = false, length = false;
   while (request != "\r\n") {
@@ -68,6 +78,7 @@ inline std::string Reply(const RenderMetrics& render, std::string_view request) 
     request.remove_prefix(end + 2);
   }
   if (http11 && !host) return bad();
+  if (target != "/metrics") return get(target, *pending);
   std::string body;
   if (!render(body).ok()) return ErrorReply("503 Service Unavailable");
   return "HTTP/1.1 200 OK\r\nContent-Type: application/openmetrics-text; version=1.0.0; charset=utf-8\r\n"
@@ -80,33 +91,41 @@ inline std::string Reply(const RenderMetrics& render, std::string_view request) 
 struct MetricsListener {
   using Clock = std::chrono::steady_clock;
   struct Client {
-    int fd = -1;                    // Owned nonblocking connection, negative for a free slot.
-    Clock::time_point deadline{};   // Absolute limit for both the request and the reply.
-    std::array<char, 4096> header;  // Only bytes below received are initialized for this request.
-    size_t received = 0;            // Number of header bytes in this connection.
-    std::string reply;              // Nonempty while sending the sole response.
-    size_t sent = 0;                // Bytes already accepted by the socket.
+    int fd = -1;                   // Owned nonblocking connection, negative for a free slot.
+    Clock::time_point deadline{};  // Absolute limit for both the request and the reply.
+    Response pending;
+    std::array<char, 12288> header;  // Only bytes below received are initialized for this request.
+    size_t received = 0;             // Number of header bytes in this connection.
+    std::string reply;               // Nonempty while sending the sole response.
+    size_t sent = 0;                 // Bytes already accepted by the socket.
     ~Client() { Close(); }
     void Close() {
       if (fd >= 0) close(fd);
       fd = -1;
       received = sent = 0;
       reply.clear();
+      pending = {};
     }
     static bool Retry() { return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK; }
-    bool Advance(const RenderMetrics& render) {
-      if (reply.empty()) {
-        const auto n = recv(fd, header.data() + received, header.size() - received, 0);
+    bool Advance(const RenderMetrics& render, const ManagementGet& get) {
+      if (pending.valid()) {
+        if (pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return true;
+        reply = pending.get();
+        pending = {};
+      } else if (reply.empty()) {
+        const auto limit = get ? header.size() : 4096;
+        const auto n = recv(fd, header.data() + received, limit - received, 0);
         if (n <= 0) return n < 0 && Retry();
         received += size_t(n);
         const std::string_view request(header.data(), received);
         if (request.find("\r\n\r\n") != request.npos)
-          reply = Reply(render, request);
-        else if (received == header.size())
+          reply = Reply(render, request, get, &pending);
+        else if (received == limit)
           reply = ErrorReply("431 Request Header Fields Too Large");
         else
           return true;
       }
+      if (pending.valid()) return true;
       const auto n = send(fd, reply.data() + sent, reply.size() - sent, MSG_NOSIGNAL);
       if (n <= 0) return n < 0 && Retry();
       sent += size_t(n);
@@ -122,7 +141,7 @@ struct MetricsListener {
   MetricsListener() = default;
   MetricsListener(const MetricsListener&) = delete;
   MetricsListener& operator=(const MetricsListener&) = delete;
-  Status Start(RenderMetrics render, uint32_t ip, uint16_t bind_port);
+  Status Start(RenderMetrics render, uint32_t ip, uint16_t bind_port, ManagementGet get = {});
   ~MetricsListener() {
     if (worker.joinable()) {
       const uint64_t stop = 1;
@@ -134,7 +153,7 @@ struct MetricsListener {
     if (fd >= 0) close(fd);
   }
 
-  void Run(const RenderMetrics& render) noexcept {
+  void Run(const RenderMetrics& render, const ManagementGet& get) noexcept {
     // A slow receiver or a partial header consumes one bounded slot. It cannot hold up the other scrapes.
     std::array<Client, 8> clients;
     std::array<pollfd, clients.size() + 2> events{};
@@ -152,7 +171,8 @@ struct MetricsListener {
           const auto left = std::chrono::ceil<std::chrono::milliseconds>(c.deadline - now);
           timeout = timeout < 0 ? int(left.count()) : std::min(timeout, int(left.count()));
         }
-        events[i + 2] = {c.fd, short(c.reply.empty() ? POLLIN : POLLOUT), 0};
+        if (c.pending.valid()) timeout = std::min(5, timeout);
+        events[i + 2] = {c.fd, short(c.pending.valid() ? 0 : c.reply.empty() ? POLLIN : POLLOUT), 0};
       }
       events[1] = {available ? fd : -1, POLLIN, 0};
       if (poll(events.data(), events.size(), timeout) < 0) {
@@ -161,10 +181,12 @@ struct MetricsListener {
       }
       if (events[0].revents || (events[1].revents & (POLLHUP | POLLNVAL))) return;
       for (size_t i = 0; i < clients.size(); ++i) {
-        if (!events[i + 2].revents) continue;
+        if (!events[i + 2].revents && !clients[i].pending.valid()) continue;
         auto& c = clients[i];
         try {
-          if (Clock::now() >= c.deadline || !c.Advance(render)) c.Close();
+          if (Clock::now() >= c.deadline || (events[i + 2].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+              !c.Advance(render, get))
+            c.Close();
         } catch (...) {
           c.Close();  // A scrape allocation failure must never terminate the host application.
         }
@@ -186,7 +208,7 @@ struct MetricsListener {
   }
 };
 
-inline Status MetricsListener::Start(RenderMetrics render, uint32_t ip, uint16_t bind_port) try {
+inline Status MetricsListener::Start(RenderMetrics render, uint32_t ip, uint16_t bind_port, ManagementGet get) try {
   if (fd >= 0 || wake >= 0) return {KYTESTORE_ALREADY_EXISTS, {}};
   if (!ManagementAddress(ip)) return {KYTESTORE_INVALID_ARGUMENT, {}};
   fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -203,7 +225,7 @@ inline Status MetricsListener::Start(RenderMetrics render, uint32_t ip, uint16_t
   socklen_t size = sizeof(address);
   if (listen(fd, 16) || getsockname(fd, addr, &size)) return {KYTESTORE_IO_ERROR, {}};
   port = ntohs(address.sin_port);
-  worker = std::thread([this, render = std::move(render)] { Run(render); });
+  worker = std::thread([this, render = std::move(render), get = std::move(get)] { Run(render, get); });
   return {};
 } catch (const std::bad_alloc&) {
   return {KYTESTORE_OUT_OF_MEMORY, {}};

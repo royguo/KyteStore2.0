@@ -17,6 +17,9 @@
 #include "transaction/authority.h"
 
 namespace neofs {
+namespace inspection {
+struct Query;
+}
 // The ownership coroutine changes placement. Peer workers take a reference to just
 // their shard. Quiescing a departing shard never holds the table lock over I/O.
 class ShardManager {
@@ -24,6 +27,7 @@ class ShardManager {
   ShardManager(const kytestore::Sdk& sdk, const Config& config, const NodeOptions& node, uint64_t memory);
   ~ShardManager();
   Status Open(kytestore::PeerOptions options);
+  Status Inspect(const FilesystemInfo&, const inspection::Query&, std::string&);
   Status Metrics(const FilesystemInfo& info, std::string& text);
   Status Tick(std::chrono::milliseconds& delay);
 

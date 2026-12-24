@@ -3,6 +3,8 @@
 #include "assets.h"
 
 namespace kyte::admin {
+static constexpr std::string_view kHistory = "/api/v1/plugins/neofs/history";
+static constexpr std::string_view kNeoFS = "/api/v1/plugins/neofs/inspect";
 static std::string Decode(std::string_view encoded) {
   std::string result;
   for (size_t i = 0; i < encoded.size(); ++i) {
@@ -112,6 +114,14 @@ Response Api::Dispatch(const Request& req, const std::string& path, Query& query
   if (req.method != "GET" && req.method != "HEAD")
     return {405, "Method not allowed", "text/plain", {{"Allow", "GET, HEAD"}}};
   if (path == "/grafana" && cfg.monitoring) return {301, "", "text/plain", {{"Location", "/grafana/"}}};
+  if (path == kHistory && cfg.monitoring) {
+    Slot slot(active_);
+    return NeoFSHistory(query);
+  }
+  if (path == kNeoFS && cfg.monitoring) {
+    Slot slot(active_);
+    return InspectNeoFS(query);
+  }
   if (path == "/api/v1/blobs/inspect") {
     Slot slot(active_);
     return Blob(query);
@@ -148,7 +158,8 @@ Response Api::Handle(const Request& req) {
       auto path = Decode(std::string_view(req.target).substr(0, pos));
       Query q = pos == std::string::npos
                     ? Query{}
-                    : ParseQuery(std::string_view(req.target).substr(pos + 1), path == "/api/v1/blobs/inspect");
+                    : ParseQuery(std::string_view(req.target).substr(pos + 1),
+                                 path == "/api/v1/blobs/inspect" || path == kNeoFS || path == kHistory);
       r = Dispatch(req, path, q);
     }
   } catch (const HttpError& e) {

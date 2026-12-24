@@ -197,7 +197,7 @@ sequenceDiagram
     NM-->>P: Local NM counters and shard IDs
 ```
 
-Use [Plugins → NeoFS](cluster-admin.md#monitor-neofs) to check the owner, coverage, capacity and GC together. See the [report definitions](../../plugin/neofs/README.md#filesystem-space-reports) for timing, sampling and trace fields.
+Open [Plugins → NeoFS → Storage capacity](cluster-admin.md#read-the-capacity-dashboard) to check shard coverage, amplification and GC. Select **NM & Shards** to locate an owner. See the [report definitions](../../plugin/neofs/README.md#filesystem-space-reports) for timing, sampling and trace fields.
 
 ## Remove a job directory
 
@@ -342,6 +342,10 @@ Native writers default to shared access. Request `WriterMode::kExclusive` for a 
 3. On an uncertain result, reuse the observed ID. On `CONFLICT`, inspect the new inode or grant before acting. Open a new handle after recovery. Never reuse the fenced handle.
 
 See [HDFS writer recovery](../../plugin/neofs/README.md#recovering-an-abandoned-writer) for stream-specific results.
+
+## Inspect a file or directory
+
+Open **Plugins → NeoFS** in AdminServer. Select the filesystem by cluster, Namespace and filesystem ID. Select **File browser** and choose **Browse /** to walk directories, or enter a file or directory path and select **Inspect path**. The [AdminServer guide](cluster-admin.md#browse-neofs-files-and-extents) covers the optional NM listener, directory pagination, inode ownership and the mapping from a file offset to a Data Blob and its replicas.
 
 ## Check NM ownership and reporting
 

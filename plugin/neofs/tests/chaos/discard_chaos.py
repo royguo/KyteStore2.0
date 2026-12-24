@@ -55,7 +55,7 @@ def exercise_discard(args, env, cluster, owners, start, event, diagnostics, insp
                      "nm_gc_discard_requested_bytes_total", "nm_gc_discard_errors_total", "nm_gc_discard_ranges_total",
                      "nm_gc_discard_wait_ms_total", "nm_gc_discard_us_total", "nm_gc_sweep_calls_total",
                      "nm_gc_sweep_entries_total", "nm_gc_sweep_lists_total", "nm_gc_sweep_us_total",
-                     "local_gc_backlog_bytes")
+                     "local_gc_backlog_bytes", "nm_gc_completed_bytes_total")
             totals = {n: sum(r[n] for r in samples) for n in names}
             held = point == "grant"
             backlog = kept if held else 0
@@ -67,6 +67,7 @@ def exercise_discard(args, env, cluster, owners, start, event, diagnostics, insp
                 expected = int(point == "unmapped")
                 assert totals["nm_gc_discard_calls_total"] == totals["nm_gc_discard_ranges_total"] == expected, totals
                 assert totals["nm_gc_discard_committed_bytes_total"] == expected * kept, totals
+                assert totals["nm_gc_completed_bytes_total"] == expected * kept, totals
                 assert totals["nm_gc_discard_requested_bytes_total"] == expected * kept, totals
                 assert not totals["nm_gc_discard_errors_total"] and bool(age) == held, totals
                 assert totals["nm_gc_sweep_lists_total"] >= totals["nm_gc_sweep_calls_total"] >= 2, totals

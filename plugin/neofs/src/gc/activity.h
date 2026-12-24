@@ -14,6 +14,7 @@ struct Activity {
   Count discard_ranges{0};  // Intervals submitted, including previously confirmed holes.
   Count discard_requested_bytes{0};  // Sum of submitted range lengths, including replay.
   Count discard_committed_bytes{0};  // New logical gaps acknowledged in successful local WAL commits.
+  Count retired_bytes{0};            // Logical Data Blob bytes released at confirmed checkpoint publication.
   Count discard_errors{0};           // Attempts without a trusted success, including lost ownership.
   Count discard_wait_ms{0};          // Plan selection through the submitting turn, including the checkpoint.
   Count discard_us{0};               // Time in DiscardData, summed over all attempts.

@@ -4,7 +4,7 @@
   "description": "Physical allocation, storage-node balance, per-disk pressure and RPC latency. Filter by storage node or disk. Select a disk in a ranked panel to open its log tail.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
-  "version": 4,
+  "version": 5,
   "timezone": "browser",
   "editable": false,
   "refresh": "30s",
@@ -371,6 +371,90 @@
         {"refId": "A", "expr": "sum(kytestore_chunkserver_disk_image_allocated_bytes{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Image blocks", "instant": false, "range": true},
         {"refId": "B", "expr": "sum(kytestore_chunkserver_disk_admission_bytes{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Admission capacity", "instant": false, "range": true},
         {"refId": "C", "expr": "sum(kytestore_chunkserver_disk_filesystem_available_bytes{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "Available on mount", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 25,
+      "title": "Estimated time to full",
+      "type": "bargauge",
+      "description": "Ten shortest estimates at the six-hour net growth rate. Requires a stable usable size and at least 80% of 15-second samples. Write admission can stop before the disk is full.",
+      "gridPos": {
+        "x": 0,
+        "y": 84,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "bottomk(10, (clamp_min(kytestore_admin_disk_usable_bytes{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"} - kytestore_admin_disk_used_bytes{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}, 0) / (deriv(kytestore_admin_disk_used_bytes{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[6h]) > 0)) and (kytestore_admin_disk_used_bytes{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"} offset 6h) and (count_over_time(kytestore_admin_disk_used_bytes{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[6h]) >= 1152) and (changes(kytestore_admin_disk_usable_bytes{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[6h]) == 0) and (min_over_time(kytestore_admin_disk_capacity_sampled{job=\"kytestore-admin\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[6h]) == 1))",
+          "legendFormat": "{{kyte_node}} · {{kyte_disk}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "title": "CS physical reclamation",
+      "type": "timeseries",
+      "description": "Completed device unmaps on selected disks across all workloads. Pending or partly occupied clusters can delay reclamation.",
+      "gridPos": {
+        "x": 12,
+        "y": 84,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (kyte_node) (rate(kytestore_chunkserver_reclaim_unmapped_bytes_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore\",kyte_role=\"cs\"} == 1))",
+          "legendFormat": "Unmapped · {{kyte_node}}",
+          "instant": false,
+          "range": true
+        }
       ]
     }
   ]

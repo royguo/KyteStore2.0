@@ -8,6 +8,7 @@
 #include "components/runtime_call.h"
 #include "format/bootstrap.h"
 #include "resources.h"
+#include "server/inspect.h"
 #include "server/registration.h"
 #include "server/shard_manager.h"
 
@@ -104,10 +105,11 @@ static Status Serve(Config& c, bool mkfs, const format::Overrides& requested, co
   c.shard = node.preferred.front();
   ShardManager manager(sdk, c, node, r.bytes);
   s = components::RuntimeCall(runtime, [&] { return manager.Open(r.MakePeerOptions(c.options)); });
+  inspection::Endpoint inspection(runtime, manager, fs_info);
   kytestore::plugin::MetricsListener listener;
   if (s.ok() && node.metrics_port) {
     s = listener.Start([&](std::string& text) { return manager.Metrics(fs_info, text); }, node.metrics_ip,
-                       node.metrics_port);
+                       node.metrics_port, inspection.Handler(node.inspection));
     std::fprintf(stderr, "NeoFS metrics namespace=%u port=%u report_ms=%u status=%d\n", c.options.namespace_id,
                  node.metrics_port, node.space_report_ms, s.code);
   }

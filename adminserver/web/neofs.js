@@ -1,18 +1,14 @@
-import { by, clock, link, make, number, ratio, shell, showSummary, size, table } from "./shell.mjs";
+import { by, clock, link, make, number, shell, showSummary, size, table } from "./shell.mjs";
 import { metricsLink } from "./grafana.mjs";
 import { freshSample, parseSpace, spaceView } from "./neofs_metrics.mjs";
+import { inspector, openShard } from "./neofs_inspector.mjs";
+import { capacity } from "./neofs_dashboard.mjs";
 
 shell("plugins");
 const selector = by("filesystem");
 const pageSize = 25;
 let parsed = parseSpace([]), page = 0;
 const age = ms => Number.isFinite(ms) ? number(ms / 1000, 1) + " s" : "—";
-function card(title, value, note) {
-  const node = make("article");
-  node.append(make("small", title), make("strong", value), make("span", note));
-  return node;
-}
-
 function processRow(p) {
   const v = p.values;
   const ids = p.blocks.map(b => b.ids).join(", ");
@@ -28,9 +24,18 @@ function processRow(p) {
     number(v.local_gc_errors), number(v.report_failures_total + v.snapshot_errors_total)];
 }
 
-function render() {
+function render(update = false) {
   const rows = parsed.groups.get(selector.value) ?? [];
-  const { owner, u, state, ready, visible, observed } = spaceView(rows, by("shard-id").value.trim());
+  const selection = spaceView(rows, by("shard-id").value.trim());
+  const { owner, u, state, visible, observed } = selection;
+  const tabs = by("fs-tabs").querySelectorAll('a[href^="#"]');
+  const current = [...tabs].find(a => a.hash === location.hash) ?? tabs[0];
+  for (const tab of tabs) {
+    if (tab === current) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+    by(tab.hash.slice(1) + "-view").hidden = tab !== current;
+  }
+  inspector(selector.value, rows);
   by("history").href = metricsLink("neofs", rows[0]?.scope);
   const missing = [...parsed.endpoints].filter(([, up]) => !up).map(([host]) => host);
   by("down").hidden = !missing.length;
@@ -40,22 +45,14 @@ function render() {
     make("small", owner ? "Shard 0 · NM " + owner.id + " · " + owner.host + " · oldest report " + age(u.space_oldest_report_ms)
       : "Global totals are unavailable until a single owner reports."));
   if (observed.valid) {
-    by("space-state").append(make("small", "Observed assignments · " + (observed.total - observed.missing) + "/" +
-      observed.total + " shards · " + observed.missing + " missing · " + observed.overlap + " overlapping"));
+    const coverage = "Shard reports " + number(u.space_reported_shards) + "/" + observed.total;
+    by("space-state").append(make("small", coverage + " · " + number(u.space_stale_shards) + " stale · " +
+      observed.missing + " missing · " + observed.overlap + " overlapping"));
   }
-  const limit = u.capacity_bytes === 0 ? "Unlimited" : size(u.capacity_bytes);
-  const note = !ready ? "Waiting for fresh reports" : !u.capacity_bytes ? "No configured limit"
-    : ratio(u.user_bytes, u.capacity_bytes) + " used · " + size(Math.max(0, u.capacity_bytes - u.user_bytes)) + " remaining";
-  by("space").replaceChildren(
-    card("Logical file size", size(u.user_bytes), "Distinct inodes including holes"),
-    card("Soft capacity", limit, note),
-    card("Physical estimate", size(u.physical_bytes), "Reachable blobs with replicas"),
-    card("Shard reports", number(u.space_reported_shards) + " / " + number(u.shard_count), number(u.space_stale_shards) + " stale"),
-    card("Files", number(u.files), number(u.directories) + " directories"),
-    card("Meta Blobs", size(u.meta_bytes), "Single copy · includes inline data"),
-    card("Data Blobs", size(u.data_bytes), size(u.live_data_bytes) + " live · includes record headers"),
-    card("GC backlog", size(u.gc_backlog_bytes), size(u.obsolete_data_bytes) + " obsolete · " +
-      size(u.pending_gc_bytes) + " retired"));
+  capacity(current.hash === "#capacity", selector.value, rows, selection, update, (id, owner) => {
+    location.hash = "files";
+    openShard(id, owner);
+  });
   const pages = Math.ceil(visible.length / pageSize);
   page = Math.max(0, Math.min(page, pages - 1));
   by("prev").disabled = page === 0;
@@ -96,12 +93,13 @@ async function refresh() {
   } finally {
     if (!parsed.groups.size) by("setup").open = true;
     by("refresh").disabled = false;
-    render();
+    render(true);
   }
 }
 selector.onchange = by("shard-id").oninput = () => { page = 0; render(); };
 by("prev").onclick = () => { page--; render(); };
 by("next").onclick = () => { page++; render(); };
+window.addEventListener("hashchange", () => render(true));
 by("refresh").onclick = refresh;
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 15000);
