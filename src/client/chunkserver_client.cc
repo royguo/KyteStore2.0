@@ -246,8 +246,7 @@ struct ChunkServerClient::Impl {
       return {};
     }
     photon::scoped_lock guard(lock);
-    if (!explicitly_bound && (recovery_mode || op == Operation::TrimRanges || op == Operation::Inventory ||
-                              (op == Operation::Delete && offset == uint64_t(DeleteMode::Notify))))
+    if (!explicitly_bound && (recovery_mode || op == Operation::TrimRanges || op == Operation::Inventory))
       return {Code::kInvalidArgument, "physical notification or recovery requires an expected node and disk"};
     if (!stream) return {Code::kUnavailable, "client disconnected", true, false};
     const auto now = SystemUtil::MonotonicMicros();
@@ -712,9 +711,8 @@ Result ChunkServerClient::MarkReadOnly(uint64_t id, uint64_t unique_id, uint64_t
   std::string out;
   return impl_->Call(Operation::MarkReadOnly, id, observed_eof, unique_id, {}, out);
 }
-Result ChunkServerClient::Delete(uint64_t id, uint64_t uid, bool notify) {
-  return impl_->MutateInstance(Operation::Delete, id, uid, uint64_t(notify ? DeleteMode::Notify : DeleteMode::Confirm),
-                               0);
+Result ChunkServerClient::Delete(uint64_t id, uint64_t uid) {
+  return impl_->MutateInstance(Operation::Delete, id, uid, 0, 0);
 }
 Result ChunkServerClient::SyncChunk(uint64_t id, uint64_t uid, uint64_t end) {
   return impl_->MutateInstance(Operation::Sync, id, uid, end, 0);

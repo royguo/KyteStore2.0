@@ -374,12 +374,12 @@ void FileChain(const std::string& directory) {
   const auto new_uid = kytestore::tests::ObservedUid(internal, 42);
   Check(internal.Append(42, new_uid, 0, data));
   assert(internal.Seal(42, seal).code == Code::kConflict && seal.server_replied && seal.observed_eof == UINT64_MAX);
-  Check(bound.Delete(42, target.unique_id, true));
+  assert(bound.Delete(42, target.unique_id).code == Code::kConflict);
   ChunkInfo current;
   Check(bound.GetInfo(42, current));
   assert(current.unique_id == new_uid && current.disposition.phase == ChunkPhase::Unsealed);
   Check(internal.Append(42, new_uid, data.size(), "!"));
-  Check(bound.Delete(42, new_uid, true));
+  Check(bound.Delete(42, new_uid));
   Check(bound.GetInfo(42, current));
   assert(current.unique_id == new_uid && current.disposition.phase == ChunkPhase::LogicalDeleted);
   internal.Close();

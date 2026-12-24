@@ -213,9 +213,6 @@ class ChunkSdk {
       result.message = error.message;
     return result;
   }
-  Status NotifyDelete(uint64_t id, uint64_t uid) {
-    return Invoke([&](auto* error) { return kytestore_chunk_notify_delete(client_, id, uid, error); });
-  }
   Status DeleteChunk(uint64_t id, uint64_t unique_id) {
     return Invoke([&](auto* e) { return kytestore_chunk_delete(client_, id, unique_id, e); });
   }

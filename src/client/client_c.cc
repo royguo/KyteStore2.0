@@ -453,11 +453,6 @@ kytestore_status_t kytestore_chunk_seal_frozen(kytestore_client_t* client, uint6
                : ClientCUtil::Invalid();
   });
 }
-kytestore_status_t kytestore_chunk_notify_delete(kytestore_client_t* client, uint64_t id, uint64_t uid,
-                                                 kytestore_error_t* error) {
-  return ClientCUtil::Guard(error,
-                            [&] { return client ? client->core->Delete(id, uid, true) : ClientCUtil::Invalid(); });
-}
 kytestore_status_t kytestore_chunk_delete(kytestore_client_t* client, uint64_t id, uint64_t unique_id,
                                           kytestore_error_t* error) {
   return ClientCUtil::Guard(error,

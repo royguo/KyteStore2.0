@@ -340,9 +340,6 @@ KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_seal_frozen(kytestore_cl
                                                                     uint64_t seal_time, uint64_t unique_id,
                                                                     uint64_t writer_epoch, uint64_t freeze_operation_id,
                                                                     kytestore_seal_info_t*, kytestore_error_t*);
-// Deliver a UID-bound deletion after MS commits a range release. No response frame is expected.
-KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_notify_delete(kytestore_client_t*, uint64_t id, uint64_t uid,
-                                                                      kytestore_error_t*);
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_delete(kytestore_client_t*, uint64_t id, uint64_t unique_id,
                                                                kytestore_error_t*);
 

@@ -581,8 +581,7 @@ struct PhotonChunkServer::Impl {
           invalid = kytestore::client::ValidateRange(offset, length).code;
         else if ((op == Operation::Append || op == Operation::Read) && length > KYTESTORE_CHUNK_IO_LIMIT)
           invalid = Code::kRequestTooLarge;
-        else if ((op == Operation::Info && (length || offset)) ||
-                 (op == Operation::Delete && (length || offset > uint64_t(DeleteMode::Notify))) ||
+        else if ((op == Operation::Info && (length || offset)) || (op == Operation::Delete && (length || offset)) ||
                  (op == Operation::Create && (!create_options.SetFlags(length) || (!offset && length))))
           invalid = Code::kInvalidArgument;
         else if (op == Operation::Inventory &&

@@ -72,7 +72,7 @@ class ChunkServerClient {
   Result Read(std::uint64_t id, std::uint64_t offset, std::size_t length, std::string& output);
   Result TrimClusters(uint64_t id, uint64_t uid, std::string_view body);
   Result Trim(std::uint64_t id, std::uint64_t unique_id, std::uint64_t offset, std::uint64_t length);
-  Result Delete(std::uint64_t id, std::uint64_t unique_id, bool notify = false);
+  Result Delete(std::uint64_t id, std::uint64_t unique_id);
   void Close();
 
  private:

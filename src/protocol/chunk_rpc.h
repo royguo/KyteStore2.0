@@ -27,8 +27,6 @@ enum class AppendSlot : size_t {
 inline constexpr size_t kMaxAppendPrefix = AppendFields{}.size() + KYTESTORE_NODE_ID_MAX + KYTESTORE_DISK_ID_MAX;
 using InstanceFields = std::array<unsigned char, 8>;
 enum class InstanceSlot : size_t { UniqueId };
-// Delete stores its delivery mode in the Offset word. The UID remains in the CRC-protected request body.
-enum class DeleteMode : uint64_t { Confirm, Notify };
 enum class SealMode : uint64_t { FinalizeAtSize, FreezeAtLocalEnd, PhysicalBatch, NotifyBatch };
 using SealFields = std::array<unsigned char, 40>;
 enum class SealSlot : size_t {
@@ -225,8 +223,7 @@ class FrameCodec {
   }
   static bool OneWay(const Header& request) {
     const auto op = GetOperation(Decode(request, HeaderSlot::OperationOrStatus));
-    return (op == Operation::Seal && Decode(request, HeaderSlot::SealMode) == uint64_t(SealMode::NotifyBatch)) ||
-           (op == Operation::Delete && Decode(request, HeaderSlot::Offset) == uint64_t(DeleteMode::Notify));
+    return op == Operation::Seal && Decode(request, HeaderSlot::SealMode) == uint64_t(SealMode::NotifyBatch);
   }
   static bool ValidOperation(uint64_t word) {
     const auto op = GetOperation(word);
