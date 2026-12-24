@@ -4,7 +4,9 @@ import io.kytestore.neofs.NeoFileSystem;
 import java.io.IOException;
 import java.net.URI;
 import java.util.Map;
+import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.fs.Path;
 import org.apache.flink.core.fs.FileSystem;
 import org.apache.flink.core.fs.FileSystemFactory;
 import org.apache.flink.core.fs.RecoverableWriter;
@@ -21,7 +23,12 @@ public final class NeoFlinkFactory implements FileSystemFactory {
 
     @Override public FileSystem create(URI uri) throws IOException {
         var fs = NeoFileSystem.connect(uri, HadoopUtils.getHadoopConfiguration(config));
+        long budget = MkdirRetry.budgetMillis(config.get(CheckpointingOptions.CHECKPOINTING_TIMEOUT));
         return new HadoopFileSystem(fs) {
+            @Override public boolean mkdirs(Path path) throws IOException {
+                return MkdirRetry.run(() -> super.mkdirs(path), budget);
+            }
+
             @Override public RecoverableWriter createRecoverableWriter() {
                 return new NeoRecoverableWriter(fs);
             }

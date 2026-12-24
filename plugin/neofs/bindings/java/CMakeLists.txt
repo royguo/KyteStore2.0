@@ -41,6 +41,12 @@ install(PROGRAMS examples/list.sh DESTINATION java/examples)
 
 if(BUILD_TESTING)
   file(GLOB_RECURSE tests CONFIGURE_DEPENDS "${src}/test/java/*.java")
+  # The optional adapter's mkdir policy depends only on the Java SDK.
+  set(flink_src "${CMAKE_CURRENT_SOURCE_DIR}/../flink/src")
+  list(APPEND tests
+    "${flink_src}/main/java/io/kytestore/neofs/flink/MkdirRetry.java"
+    "${flink_src}/test/java/io/kytestore/neofs/DirectoryErrors.java"
+    "${flink_src}/test/java/io/kytestore/neofs/flink/MkdirRetryTest.java")
   add_custom_command(OUTPUT "${out}/test.stamp"
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "${out}/tests"
     COMMAND "${javac}" --release 17 -encoding UTF-8 -Xlint:all -Werror -cp "${jar}:${hadoop_cp}"
@@ -51,5 +57,7 @@ if(BUILD_TESTING)
   add_dependencies(neofs_java_tests neofs_java)
   configure_file(contract.sh.in contract.sh @ONLY)
   add_test(NAME neofs_java_ut COMMAND bash "${out}/contract.sh" unit)
-  set_tests_properties(neofs_java_ut PROPERTIES TIMEOUT 40)
+  add_test(NAME neofs_flink_mkdir_ut COMMAND "${Java_JAVA_EXECUTABLE}" -ea -cp "${out}/tests:${jar}"
+    io.kytestore.neofs.flink.MkdirRetryTest)
+  set_tests_properties(neofs_java_ut neofs_flink_mkdir_ut PROPERTIES TIMEOUT 40)
 endif()

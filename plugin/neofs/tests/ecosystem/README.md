@@ -4,13 +4,19 @@ Use these opt-in tests to check real Java libraries against the installed NeoFS 
 
 ## Run locally
 
-Use a Linux development host with a JDK 17 or 21, Python 3, Maven 3.9, PostgreSQL server and client tools, and the [NeoFS cluster test prerequisites](../../README.md#plugin-and-cluster-tests). Allow space for four 512 MiB disk images, temporary PostgreSQL data, logs and the Maven cache. The runner starts a private CO, MS, four CS processes and two NMs serving four shards. Each suite uses a private `core-site.xml` and a fresh directory on the same filesystem. No deployed cluster or framework service is required.
+Use a Linux development host with a JDK 17 or 21, Python 3, Maven 3.9, PostgreSQL server and client tools, and the [NeoFS cluster test prerequisites](../../README.md#plugin-and-cluster-tests). Allow space for four 512 MiB disk images, temporary PostgreSQL data, logs and the Maven cache. The runner starts a private CO, MS, four CS processes and two NMs serving four shards. Each suite uses a private `core-site.xml` and a fresh directory on the same filesystem. The two table suites stop and restart only the NMs and JVMs in this fixture. No deployed cluster or framework service is required.
 
 From the repository root, use an existing full KyteStore UT build and installed SDK, or run `./build.sh` once to prepare them. Then run
 
 ```sh
 ./build_plugins.sh --plugin neofs --with-java
 ./plugin/neofs/test-ecosystem.sh
+```
+
+To run only the combined engine and table tests, use
+
+```sh
+./plugin/neofs/test-ecosystem.sh --suite spark-iceberg,flink-paimon
 ```
 
 To prepare just the selected tests on a connected machine and rerun them locally without Maven or javac, use
@@ -24,7 +30,7 @@ To prepare just the selected tests on a connected machine and rerun them locally
 
 | Option | Default | Use |
 | --- | --- | --- |
-| `--suite` | `all` | Comma-separated subset of the six names below |
+| `--suite` | `all` | Comma-separated subset of the eight names below |
 | `--core-build` | `build-release-libcxx-ut` | Full core test tree with PostgreSQL, Photon, SPDK and fault injection |
 | `--neofs-root` | `NEOFS_ROOT` or `output/neofs` | Installed NeoFS prefix with the JAR, JNI library and `neofs_metaserver` |
 | `--sdk-root` | `KYTESTORE_SDK_ROOT` or `output/release/sdk` | Blob SDK prefix for native libraries. Falls back to `output/debug/sdk` when appropriate |
@@ -33,7 +39,7 @@ To prepare just the selected tests on a connected machine and rerun them locally
 
 ## Coverage
 
-The [test POM](pom.xml) pins Hadoop 3.4.2. Each suite runs in its own JVM to keep framework dependency versions separate. Iceberg starts a second JVM to race two independent catalog commits without sharing a process-wide lock. The [shared harness](Harness.java) checks Hadoop service registration, opens an independent NeoFS client, verifies nonempty output and checks recursive removal. The framework jobs run locally against real NeoFS storage. These tests do not measure multi-host throughput or cover framework cluster deployment.
+The [test POM](pom.xml) pins Hadoop 3.4.2. Each suite has its own classpath. The table suites launch separate JVMs for publication, recovery and verification. Iceberg starts a second JVM to race two independent catalog commits without sharing a process-wide lock. For the six individual suites, the [shared harness](Harness.java) checks Hadoop service registration, opens an independent NeoFS client, verifies nonempty output and checks recursive removal. The framework jobs run locally against real NeoFS storage. These tests do not measure multi-host throughput or cover framework cluster deployment.
 
 | Suite | Library | What must succeed |
 | --- | --- | --- |
@@ -43,8 +49,32 @@ The [test POM](pom.xml) pins Hadoop 3.4.2. Each suite runs in its own JVM to kee
 | [flink](FlinkCase.java) | Flink 2.3.1 | Read NeoFS files with FileSource, ignore a hidden marker, verify a completed checkpoint with 4 MiB plus 19 bytes of random state on NeoFS, fail the job once, resume at the exact next record and verify all 8,193 ordered FileSink rows in one part |
 | [paimon](PaimonCase.java) | Paimon 2.1.1 | Check visibility before commit, upsert keys, replay a checkpoint with the same writer identity, compact four buckets, delete 256 keys and reopen to verify all 768 surviving values |
 | [spark](SparkCase.java) | Spark SQL 4.0.1 | Retry one failed task, write partitioned Parquet with FileOutputCommitter v1, overwrite with v2, replace just one partition dynamically and verify distinct keys, values, filtered counts, commit markers and removal of staging paths |
+| [spark-iceberg](SparkIcebergCase.java) | Spark SQL 4.0.1 and Iceberg 1.12.0 | Insert two 1,024-row batches into HadoopCatalog through Spark SQL. Validate all keys, values, snapshot ancestry and historical reads after uncertain commits |
+| [flink-paimon](FlinkPaimonCase.java) | Flink 2.2.2 and Paimon 2.1.1 | Stream to the Paimon Flink sink. Restart from a completed NeoFS checkpoint, check commit identity, snapshot totals and 4,096 distinct rows in an append-only table |
+
+## Table commit failures
+
+The Paimon connector is built for Flink 2.2. Use its own `flink-paimon/neofs-flink.jar`. The separate `flink` profile continues to target Flink 2.3.1. Keep the two classpaths separate. The [Flink adapter guide](../../bindings/flink/README.md) describes deployment and transient directory errors.
+
+Each table suite uses four separate warehouses. A [test-only Hadoop wrapper](CommitProbe.java) delegates real IO to NeoFS and injects each fault at the exact publication rename. The [runner](commit_faults.py) validates the table path and identifies the temporary file's home shard from the low 16 bits of its inode. This can differ from the destination directory entry's shard. Only the publishing JVM uses the wrapper. A missing barrier fails the suite.
+
+| Cut | Injected failure | Required result |
+| --- | --- | --- |
+| `before` | Kill the writer JVM immediately before publishing the new metadata file | Only the seed rows are visible. Spark checks the previous snapshot before reissuing the known batch. Flink restores its pending commit and source position. |
+| `after` | Kill the JVM after successful rename and before the connector receives the result. Kill the inode owner as well. | A fresh reader sees the same published inode on the substitute. Spark skips the completed batch. Flink replays its checkpoint without adding duplicate rows. |
+| `live` | Pause publication, kill the NM, then resume the original writer after takeover | The live writer completes the publication. If the connector replaces an unsuccessful temporary file, verify the inode from the successful rename. |
+| `lost` | Let NeoFS complete the rename, then throw one `IOException` to the connector instead of returning the result | Without a process restart, the framework resolves the uncertain outcome. The original published inode survives and the batch appears exactly once. |
+| `cold` | Once the preferred owners have returned, kill both NMs without a graceful shutdown | All four leases advance and another JVM reopens every warehouse and validates the committed rows. |
+
+The test confirms ownership through NM metrics and new peer IDs and fences in server logs. It uses real process exits and leaves the RPCs, leases, WAL and metadata intact. Each Spark test is the only writer to its table. In production, use a unique batch identifier to reconcile uncertain appends before resubmitting. Counting snapshots alone cannot identify a batch from concurrent writers.
+
+The Flink test uses a bounded sequence in streaming mode. A short per-record delay allows a checkpoint while rows remain. It rejects end-of-input commits as substitutes for the interrupted checkpoint. Only the completed checkpoint on NeoFS supplies the source offset and sink state. The test disables automatic job restarts and permits zero failed checkpoints. Its independent recovery process explicitly starts a new job. The append-only table has no primary key that could hide a duplicate by merging rows.
+
+Keep the table data until the offline `neofs_fsck` pass. Require a complete clean result for all four shards with no pending transactions, open streams, unpublished data or counter drift. A clean check can still include unreferenced application files. A staged file left by a killed writer is not evidence of a corrupt filesystem. Apply each table format's retention rules before deleting orphan files.
 
 ## Interpret results
+
+For the joint suites, check `faults.json` for publication phases, ownership changes and fences. Check `fsck.json` and the process exit status in addition to `results.json`. A suite that passed before the offline inspection cannot establish filesystem consistency by itself.
 
 A successful run prints `PASS` for each selected suite. Inspect `results.json` in the printed log directory for individual results, durations and capability limitations. JVM failures leave the remaining suites runnable while the cluster is healthy and produce a nonzero exit status. The runner preserves per-suite logs and server logs including sampled NM RPCs, then stops the processes and removes the disposable storage.
 
