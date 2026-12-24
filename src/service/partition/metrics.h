@@ -18,6 +18,15 @@ inline void AddHistogram(Histogram& x, const Histogram& y) {
   x.sum_us += y.sum_us;
   for (size_t j = 0; j < x.buckets.size(); ++j) x.buckets[j] += y.buckets[j];
 }
+inline void AddTrimReads(TrimReadMetrics& x, const TrimReadMetrics& y) {
+  x.blocked_ranges += y.blocked_ranges;
+  x.guards += y.guards;
+  x.guard_us += y.guard_us;
+  x.drain_us += y.drain_us;
+  AddHistogram(x.contended, y.contended);
+  x.active += y.active;
+  x.oldest_us = std::max(x.oldest_us, y.oldest_us);
+}
 inline void AddMetadata(MetadataStats& x, const MetadataStats& y) {
   x.logical_used_bytes += y.logical_used_bytes;
   x.logical_capacity_bytes += y.logical_capacity_bytes;
@@ -105,6 +114,7 @@ inline void AddRpc(RpcAdmissionStats& a, const RpcAdmissionStats& b) {
 }
 inline void AddWorker(RpcMetricsSnapshot& x, const RpcMetricsSnapshot& y, unsigned w) {
   AddStore(x.resources, y.resources);
+  AddTrimReads(x.trim_reads, y.trim_reads);
   x.mounted_reclaim.Add(y.mounted_reclaim);
   x.store_fenced |= y.store_fenced;
 

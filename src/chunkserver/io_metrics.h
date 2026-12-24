@@ -40,6 +40,17 @@ struct IoHistogram {
     sum_us += us;
   }
 };
+// Count ranges at the CS, before any SDK retry. Times measure per-Chunk
+// protection windows. A rejected read returns BUSY without waiting for Trim.
+struct TrimReadMetrics {
+  uint64_t blocked_ranges = 0;  // Logical read ranges rejected while a Trim guard was held.
+  uint64_t guards = 0;          // Finished guards, including errors after acquiring protection.
+  uint64_t guard_us = 0;        // Sum of all finished guard durations in microseconds.
+  uint64_t drain_us = 0;        // Portion spent waiting for existing reads, in microseconds.
+  IoHistogram contended;        // Full duration of each finished guard that rejected at least one read.
+  uint64_t active = 0;          // Chunks currently protected by Trim.
+  uint64_t oldest_us = 0;       // Age of the oldest active guard in microseconds, zero when idle.
+};
 // Successful RPC payloads and submitted page IO have different denominators.
 // Count both even when timing is disabled. Keep the buckets local to the RTC.
 enum class IoSize : size_t { Request, MultiReadRange, BackendRead, BackendWrite, Count };

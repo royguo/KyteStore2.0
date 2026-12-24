@@ -51,6 +51,8 @@ Free and usable capacity come from the last storage report. For an SPDK blobstor
 
 To trace an individual Blob, open [AdminServer → Blobs](cluster-admin.md#inspect-a-blob). The disk observations expose the SPDK allocation size when known, the number of Chunks awaiting physical deletion and their logical lengths. A large allocated-to-live ratio with few pending deletions can mean overhead from many small Chunks. Use a disk's log to match `logical_deleted` to `physical_deleted` by Chunk ID, UID and the logical deletion journal sequence.
 
+If reads return `BUSY` during space reclamation, open **Metrics** and filter for `kytestore_chunkserver_trim_`. Check whether `blocked_read_ranges_total` is increasing. Compare the [Trim protection times](../design/observability.md#trim-and-foreground-reads) with the time spent waiting for existing readers. SDK retries can hide some rejections from the application.
+
 ### MetaServer
 
 Compare busy RPC workers and the TCP accept backlog with background physical RPCs and the three PostgreSQL pools. A pool's **connections** row counts slots in use. Its **waiters** row counts callers waiting for a slot. Check both rows to distinguish a busy pool from one where callers are already waiting.

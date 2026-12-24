@@ -279,6 +279,7 @@ class LocalChunkStore {
   void SetLifecycle(ChunkLifecycle* lifecycle) noexcept { lifecycle_ = lifecycle; }
   void SetStopWritingCapacityRate(unsigned percent) { stop_writing_capacity_rate_ = percent; }
   IoResourceMetrics GetIoResources(bool include_disk_allocation = true) const;
+  TrimReadMetrics GetTrimReadMetrics() const noexcept;
   Code CheckAppendTarget(uint64_t id, uint64_t unique_id, uint64_t expect_offset, AppendObservation& observation);
   Result Create(std::uint64_t id, ChunkCreateProfile options = {}, uint64_t* created_uid = nullptr);
   Result Seal(std::uint64_t id, std::uint64_t uid, std::uint64_t seal_time);
@@ -378,7 +379,8 @@ class LocalChunkStore {
   };
   Result ReadData(uint64_t id, uint64_t offset, size_t length, ChunkBuffer& output, IoTrace* trace, IoDeadline deadline,
                   bool repair_source, uint64_t uid = 0, ReadPagesLoan loan = {});
-  Result Load(std::uint64_t id, ChunkState& state, bool reading = false);
+  // Zero for non-read operations. A failed merged lookup rejects every range in its request.
+  Result Load(std::uint64_t id, ChunkState& state, size_t read_ranges = 0);
   bool ReadUnavailable(uint64_t id) const;
   Result ClassifyFailure(uint64_t id, const ChunkState& state, Result error, uint64_t page = UINT64_MAX);
   struct ExceptionFence;
@@ -417,7 +419,12 @@ class LocalChunkStore {
   std::map<std::uint64_t, ActiveFence> fenced_;
   std::set<std::uint64_t> deleting_;
   std::optional<uint64_t> recovering_id_;
-  std::set<std::uint64_t> trimming_;
+  struct ActiveTrim {
+    uint64_t started_us;     // Monotonic time at guard acquisition, in microseconds.
+    bool contended = false;  // At least one read has returned BUSY because of this guard.
+  };
+  std::map<uint64_t, ActiveTrim> trimming_;  // One guard per logical Chunk on this owner.
+  TrimReadMetrics trim_reads_;               // Partition-local counters since store startup.
   // Borrowed from an active writer until the owner receives its completion.
   std::set<uint64_t> marking_;
   std::unordered_map<std::uint64_t, const TailSnapshot*> pending_tails_;

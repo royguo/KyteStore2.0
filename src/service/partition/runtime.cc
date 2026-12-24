@@ -258,7 +258,10 @@ struct PartitionRuntime::Impl {
         for (auto& p : mounts) {
           s.store_fenced |= p->store->IsFenced();
           s.mounted_reclaim.Add(p->recovery.reclaim);
-          if (!index || p != mounts.front()) partition::AddStore(s.resources, p->store->GetIoResources(false));
+          if (!index || p != mounts.front()) {
+            partition::AddStore(s.resources, p->store->GetIoResources(false));
+            partition::AddTrimReads(s.trim_reads, p->store->GetTrimReadMetrics());
+          }
         }
       }
       void Maintain() noexcept try {

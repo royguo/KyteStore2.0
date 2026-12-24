@@ -21,6 +21,8 @@ class Disk final : public storage_fixture::MemoryFS {
   bool busy_once = false;             // Fail only the speculative allocation.
   std::vector<Command> commands;      // Physical page start and page count in submission order.
   std::function<void()> during_read;  // One action during the first submission.
+  std::function<void()> during_trim;  // Issue sparse reads under a live Trim guard.
+  bool refuse_trim = false;           // Reject Trim after exercising contention in the backend.
   size_t BatchPages() const override { return limit; }
   bool DeviceFailure(Code code) const override { return device && IsDeviceIoError(code); }
   Result AcquireBuffer(uint64_t offset, size_t length, ChunkBuffer& out, IoTrace* trace) override {
@@ -37,6 +39,8 @@ class Disk final : public storage_fixture::MemoryFS {
   }
   Result Seal(ChunkObjectKey, uint64_t, uint64_t, uint64_t) override { return {}; }
   Result Trim(ChunkObjectKey id, uint64_t offset, uint64_t length) override {
+    if (auto hook = std::exchange(during_trim, {})) hook();
+    if (refuse_trim) return {Code::kUnsupported, "injected backend refusal"};
     for (size_t i = 0; i < length; i += kPageBytes) chunks.at(id).at((offset + i) / kPageBytes) = {};
     return {};
   }
@@ -181,7 +185,32 @@ static void SnapshotAndTrim() {
   BatchReader pinned;
   f.Run(pinned, kGap);
   assert(pinned.Status(0) == Code::kOk && pinned.Status(1) == Code::kOk);
+  const auto aborted = f.store.GetTrimReadMetrics();
+  assert(aborted.guards == 1 && !aborted.active && !aborted.blocked_ranges && aborted.guard_us == aborted.drain_us);
+  f.disk.during_trim = [&] {
+    // Adjacent intervals qualify for a single lookup, while independent reads each call Load.
+    const Range ranges[] = {{0, k}, {k, k}, {3 * k, k}};
+    for (bool merge : {true, false}) {
+      BatchReader busy;
+      ReadMergeOptions options;
+      if (!merge) options.max_bytes = 0;
+      f.Run(busy, ranges, options);
+      for (size_t i = 0; i < std::size(ranges); ++i) assert(busy.Status(i) == Code::kBusy);
+      assert(f.store.GetTrimReadMetrics().blocked_ranges == (merge ? 3 : 6));
+    }
+  };
   assert(f.store.Trim(1, f.uid, 2 * k, k).ok());
+  const auto completed = f.store.GetTrimReadMetrics();
+  assert(completed.guards == 2 && completed.blocked_ranges == 6 && completed.contended.count == 1);
+  f.disk.refuse_trim = true;
+  f.disk.during_trim = [&] {
+    std::string out;
+    assert(f.store.Read(1, 0, 1, out).code == Code::kBusy);
+  };
+  assert(f.store.Trim(1, f.uid, 2 * k, k).code == Code::kUnsupported);
+  const auto refused = f.store.GetTrimReadMetrics();
+  assert(!refused.active && !refused.oldest_us && refused.guards == 3);
+  assert(refused.blocked_ranges == 7 && refused.contended.count == 2 && refused.drain_us == aborted.drain_us);
   BatchReader trimmed;
   f.Run(trimmed, kGap);
   assert(trimmed.Status(0) == Code::kOk && trimmed.Status(1) == Code::kOk);

@@ -373,6 +373,7 @@ class Workload:
             deadline = time.monotonic() + 8
             while True:
                 actual = {}
+                guards = {}
                 for disk in c.disks:
                     text = c.log_path(disk).read_text()
                     port = re.search(r"dashboard_ready .*?port=(\d+)", text)[1]
@@ -384,14 +385,25 @@ class Workload:
                         error.close()
                         continue  # Newly restarted CS has not published its first metrics window.
                     with sample as response:
-                        values = [int(float(line.split()[1])) for line in response.read().decode().splitlines()
-                                  if line.startswith("kytestore_chunkserver_reclaim_unmapped_bytes_total{")]
+                        lines = response.read().decode().splitlines()
+                    values = [int(float(line.split()[1])) for line in lines
+                              if line.startswith("kytestore_chunkserver_reclaim_unmapped_bytes_total{")]
                     if len(values) == 1:
                         actual[disk] = values[0]
-                if actual == expected:
+                    # Physical progress can precede the final Flush. Wait for the completed
+                    # guard on each owner. A retry may create more than one guard per replica.
+                    metrics = {line.split("{", 1)[0]: float(line.split()[1]) for line in lines
+                               if line.startswith("kytestore_chunkserver_trim_")}
+                    count = metrics.get("kytestore_chunkserver_trim_guards_total")
+                    seconds = metrics.get("kytestore_chunkserver_trim_guard_seconds_total")
+                    if count is not None and seconds is not None and not metrics.get("kytestore_chunkserver_trim_active_guards", 1):
+                        if (expected[disk] and count > 0 and seconds > 0) or (not expected[disk] and count == seconds == 0):
+                            guards[disk] = {"completed": int(count), "seconds": seconds}
+                if actual == expected and len(guards) == len(c.disks):
+                    row.setdefault("trim_guards", {})[str(clusters)] = guards
                     return actual
                 if time.monotonic() >= deadline or any(v > expected[k] for k, v in actual.items()):
-                    raise RuntimeError(f"expected reclaimed bytes {expected}, observed {actual}")
+                    raise RuntimeError(f"expected reclaimed bytes {expected}, observed {actual}, verified guards {guards}")
                 time.sleep(.2)
 
         def await_claims(completed):
