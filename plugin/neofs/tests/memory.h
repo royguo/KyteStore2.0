@@ -20,7 +20,10 @@ inline Reply Run(FileSystem& d, const Request& r, int code = KYTESTORE_OK) {
 }
 
 struct Faults {
-  SegmentId busy_data{};                              // An older SDK still holds the MS append lease on this Blob.
+  using Ranges = std::vector<kytestore::BlobRange>;
+  std::function<Status(SegmentId, const Ranges&)> discard;  // Optional MS response, including ambiguous success.
+  std::map<SegmentId, Ranges> holes;  // Reads into physically absent records must fail even after reopening.
+  SegmentId busy_data{};              // An older SDK still holds the MS append lease on this Blob.
   std::function<Status(SegmentId, bool)> start_data;  // Defer accepted data writes to FinishWrite when installed.
   std::function<Status(SegmentId, uint64_t)> before_append;  // Fail a specific handle and offset.
   unsigned unavailable_stats = 0;                            // Reject this many attempts to read the published head.
@@ -58,6 +61,9 @@ class MemorySegment final : public Segment {
       return Error(KYTESTORE_CRC_FAILED);
     if (faults_.missing) return Error(KYTESTORE_NOT_FOUND);
     CHECK(offset + length <= image->size());
+    if (auto it = faults_.holes.find(id_); it != faults_.holes.end())
+      for (auto r : it->second)
+        if (offset < r.offset + r.length && r.offset < offset + length) return Error(KYTESTORE_RANGE_DISCARDED);
     out = image->substr(offset, length);
     return {};
   }
@@ -134,6 +140,13 @@ class Memory final : public LeasedBackend {
     objects[id] = std::make_shared<std::string>();
     out = std::make_unique<MemorySegment>(id, objects[id], faults, frozen);
     return {};
+  }
+  bool SupportsDiscard() const override { return bool(faults.discard); }
+  Status DiscardData(SegmentId id, const Faults::Ranges& ranges) override {
+    CHECK(HeadConfirmed() && live && id != active && objects.contains(id) && !ranges.empty());
+    CHECK(std::find(data_ids.begin(), data_ids.end(), id) != data_ids.end());
+    for (auto r : ranges) CHECK(r.length && r.offset + r.length <= objects.at(id)->size());
+    return faults.discard(id, ranges);
   }
   Status CreateData(std::unique_ptr<Segment>& out) override {
     if (!faults.create_data_error.ok()) return std::exchange(faults.create_data_error, {});

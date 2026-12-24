@@ -285,7 +285,7 @@ Status FileSystem::DataRequest(const Request& r, Reply& out, ChangedInodes* publ
       std::string bytes;
       auto s = tables.Get(kDataCatalog, p.id.low, p.id.high, bytes);
       if (!s.ok()) return s;
-      if (!u.Decode(bytes) || u.end != p.begin) return Error(KYTESTORE_CONFLICT);
+      if (!u.Decode(bytes) || u.discarded || u.end != p.begin) return Error(KYTESTORE_CONFLICT);
     }
     u.end = p.end;
     u.live += live[i];

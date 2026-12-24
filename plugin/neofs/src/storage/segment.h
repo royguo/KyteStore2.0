@@ -5,6 +5,7 @@
 #include <set>
 #include <span>
 
+#include "kytestore/cpp/blob_types.h"
 #include "model.h"
 
 namespace neofs {
@@ -90,6 +91,12 @@ class Backend {
   virtual Status RecoverData(SegmentId id, std::unique_ptr<Segment>& out) { return Open(id, out); }
   virtual Status Create(std::unique_ptr<Segment>& out) = 0;
   virtual Status CreateData(std::unique_ptr<Segment>& out) { return Create(out); }
+  // Only the owner may punch immutable, checkpointed Data Blob ranges.
+  // Replaying the same ranges must be safe after a lost response.
+  virtual bool SupportsDiscard() const { return false; }
+  virtual Status DiscardData(SegmentId, const std::vector<kytestore::BlobRange>&) {
+    return {KYTESTORE_UNSUPPORTED, {}};
+  }
   virtual Status Publish(Segment& segment, const std::set<SegmentId>& retained) = 0;
 };
 

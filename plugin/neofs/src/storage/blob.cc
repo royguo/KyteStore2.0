@@ -204,6 +204,17 @@ Status BlobBackend::Open(SegmentId id, std::unique_ptr<Segment>& out) {
   out = std::make_unique<BlobSegment>(sdk_, blob, st.used_size_bytes);
   return {};
 }
+Status BlobBackend::DiscardData(SegmentId id, const std::vector<kytestore::BlobRange>& ranges) {
+  if (!Live() || !HeadConfirmed()) return Error(KYTESTORE_UNAVAILABLE);
+  if (id.high != head_.high || id.low == head_.low ||
+      (id.low >> KYTESTORE_BLOB_SEQUENCE_BITS) != config_.options.namespace_id)
+    return Error(KYTESTORE_CONFLICT);
+  // MS owns the map version, the physical layout and the eventual trim.
+  // In particular, never round a Data Blob offset out to a device boundary.
+  auto s = sdk_.DiscardBlob({id.high, id.low}, ranges);
+  if (!Live()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
+  return s;
+}
 Status BlobBackend::RecoverData(SegmentId id, std::unique_ptr<Segment>& out) {
   if (!Live()) return Error(KYTESTORE_UNAVAILABLE);
   if (id.high != head_.high || (id.low >> KYTESTORE_BLOB_SEQUENCE_BITS) != config_.options.namespace_id)

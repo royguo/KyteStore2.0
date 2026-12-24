@@ -184,29 +184,31 @@ static void Relocation() {
   CHECK(old.results[0].data == std::string(4096, 'x') && old.results[1].data == "xxx");
   // An already open handle can see a retired chunk through a per-range status.
   // Only one owner replay is allowed, including when that replay itself fails.
-  auto retired = m.Query(r);
-  const auto source = retired.extents.front().blob;
-  unsigned replays = 0, invalidated = 0;
-  auto result = m.reader.Complete(
-      m.info, 0, r, retired, m.dispatcher,
-      [](auto, auto ranges) {
-        ranges.front().status.code = KYTESTORE_CHUNK_DELETED;
-        return Status{};
-      },
-      [&](Reply& fresh) {
-        CHECK(fresh.results.empty() && fresh.extents.empty());
-        CHECK(invalidated == 2);
-        ++replays;
-        return Error(KYTESTORE_CHUNK_DELETED);
-      },
-      {},
-      [&](auto failed) {
-        for (const auto& x : failed) {
-          CHECK(x.blob == source);
-          ++invalidated;
-        }
-      });
-  CHECK(replays == 1 && result.code == KYTESTORE_CHUNK_DELETED && retired.results.empty());
+  for (auto missing : {KYTESTORE_CHUNK_DELETED, KYTESTORE_RANGE_DISCARDED}) {
+    auto retired = m.Query(r);
+    const auto source = retired.extents.front().blob;
+    unsigned replays = 0, invalidated = 0;
+    auto result = m.reader.Complete(
+        m.info, 0, r, retired, m.dispatcher,
+        [missing](auto, auto ranges) {
+          ranges.front().status.code = missing;
+          return Status{};
+        },
+        [&](Reply& fresh) {
+          CHECK(fresh.results.empty() && fresh.extents.empty());
+          CHECK(invalidated == 2);
+          ++replays;
+          return Error(KYTESTORE_CHUNK_DELETED);
+        },
+        {},
+        [&](auto failed) {
+          for (const auto& x : failed) {
+            CHECK(x.blob == source);
+            ++invalidated;
+          }
+        });
+    CHECK(replays == 1 && result.code == KYTESTORE_CHUNK_DELETED && retired.results.empty());
+  }
   auto expired = m.Query(r);
   o.now += kFileLeaseMs;
   OK(m.reader.Complete(
@@ -359,7 +361,8 @@ static void SplitReplies() {
 static void TransientFailures() {
   Mapped m;
   Request r{Op::PRead, kRoot, "slow", 0, {}, 4096};
-  for (auto code : {KYTESTORE_IO_TIMEOUT, KYTESTORE_DEADLINE_EXCEEDED, KYTESTORE_UNAVAILABLE, KYTESTORE_CRC_FAILED}) {
+  for (auto code : {KYTESTORE_BUSY, KYTESTORE_IO_TIMEOUT, KYTESTORE_DEADLINE_EXCEEDED, KYTESTORE_UNAVAILABLE,
+                    KYTESTORE_CRC_FAILED}) {
     for (bool recover : {false, true}) {
       Reply map;
       map.extents = {{0, 4096, 0, 1, kNamespace + 4, kDataHeader, 4096}};
@@ -387,6 +390,24 @@ static void TransientFailures() {
         CHECK(s.code == code && map.data.empty());
       }
     }
+  }
+}
+
+static void BusyWithCause() {
+  Mapped m;
+  Request r{Op::PRead, kRoot, "busy", 0, {}, 4096};
+  for (auto cause : {KYTESTORE_CONFLICT, KYTESTORE_CRC_FAILED}) {
+    Reply map;
+    map.extents = {{0, 4096, 0, 1, kNamespace + 4, kDataHeader, 4096}};
+    unsigned calls = 0;
+    auto s = m.reader.Complete(m.info, 0, r, map, m.dispatcher,
+                               [&](auto, auto) {
+                                 ++calls;
+                                 return Status{KYTESTORE_BUSY, {}, cause};
+                               },
+                               {});
+    CHECK(calls == 1 && map.data.empty());
+    CHECK(s.code == (cause == KYTESTORE_CRC_FAILED ? KYTESTORE_CRC_FAILED : KYTESTORE_BUSY));
   }
 }
 
@@ -429,8 +450,8 @@ static void FaultsAndValidation() {
     CHECK(m.reader.Complete(m.info, 0, spec, wrong, m.dispatcher, {}, {}).code == KYTESTORE_PROTOCOL_ERROR);
   }
 
-  for (auto code : {KYTESTORE_NOT_FOUND, KYTESTORE_CHUNK_DELETED, KYTESTORE_READ_PAST_END, KYTESTORE_CRC_FAILED,
-                    KYTESTORE_IO_TIMEOUT}) {
+  for (auto code : {KYTESTORE_NOT_FOUND, KYTESTORE_CHUNK_DELETED, KYTESTORE_RANGE_DISCARDED, KYTESTORE_READ_PAST_END,
+                    KYTESTORE_CRC_FAILED, KYTESTORE_IO_TIMEOUT}) {
     auto pending = map;
     unsigned retries = 0;
     auto s = m.reader.Complete(
@@ -470,5 +491,6 @@ int main() {
   neofs::test::GatherLimits();
   neofs::test::SplitReplies();
   neofs::test::TransientFailures();
+  neofs::test::BusyWithCause();
   neofs::test::FaultsAndValidation();
 }

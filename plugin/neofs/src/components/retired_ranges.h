@@ -6,9 +6,9 @@
 #include <vector>
 
 namespace neofs::components {
-// Bounded hints for an append-only address space. A gap can always be
-// forgotten. No two ranges may be joined across a single unretired byte.
-template <size_t Limit>
+// Bounded gaps in an append-only address space. Never join across even
+// one unretired byte. A large gap may describe physically missing data.
+template <size_t Limit, uint64_t PinBytes = UINT64_MAX>
 class RetiredRanges {
  public:
   struct Interval {
@@ -50,7 +50,9 @@ class RetiredRanges {
       auto smallest = added;
       for (auto p = ranges_.begin(); p != ranges_.end(); ++p)
         if (p->Size() < smallest->Size() || (smallest == added && p->Size() == smallest->Size())) smallest = p;
-      ranges_.erase(smallest);
+      // A new disjoint run can be forgotten before anyone observes it.
+      // Existing protected runs can grow or coalesce, but never disappear.
+      ranges_.erase(smallest->Size() >= PinBytes ? added : smallest);
     }
     return true;
   }

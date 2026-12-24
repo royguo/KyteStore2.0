@@ -19,9 +19,10 @@ inline constexpr unsigned kReleaseTurns = 16;
 inline constexpr uint64_t kGrowthGraceMs = 3000;
 
 struct DataSegment {
-  SegmentId id{};     // Complete Data Blob identity.
-  uint64_t end = 0;   // Committed end, including reverse headers.
-  uint64_t live = 0;  // Referenced bytes including reverse headers. Must not exceed end.
+  SegmentId id{};        // Complete Data Blob identity.
+  uint64_t end = 0;      // Stored bytes including reverse headers, excluding acknowledged holes.
+  uint64_t live = 0;     // Referenced bytes including reverse headers. Must not exceed end.
+  bool discard = false;  // A large gap can be reclaimed without reading the rest of this Blob.
 };
 struct Observation {
   SegmentId id{};      // Last foreground writer sampled for idle detection.
@@ -50,7 +51,7 @@ inline void Consider(DataWindow& out, DataSegment row, SegmentId active, bool fo
     return;
   }
   const auto obsolete = row.end - row.live;
-  if (!obsolete || (!force && obsolete < (row.end + 3) / 4)) return;
+  if (!obsolete || (!row.discard && !force && obsolete < (row.end + 3) / 4)) return;
   if (!force && row.id == active && row.end >= kMaxRangeBytes) {
     auto& seen = out.writer;
     if (seen.id != row.id || seen.end != row.end) seen = {row.id, row.end, now_ms};

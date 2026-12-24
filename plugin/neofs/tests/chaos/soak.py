@@ -35,6 +35,7 @@ def exercise(args, work):
     with ExitStack() as stack:
         env = stack.enter_context(private_database(stack.enter_context(TemporaryPostgres()).env))
         cluster = Cluster(args.core.resolve(), env, work, work, disk_count=4, second_metaserver=False,
+                          disk_options=("--dashboard-port=0", "--metrics-interval-seconds=1") if args.discard_gc else (),
                           default_chunks=True, image_mib=args.disk_mib, ms_options=ms_options(args.plan))
         stack.callback(cluster.close)
         cluster.bootstrap()
@@ -144,7 +145,7 @@ def exercise(args, work):
                             check_gc_sample(line, shard)
                         if line.startswith(("NeoFS recovered ", "NeoFS recovering ", "NeoFS lease lost ",
                                             "NeoFS recovery_wait ", "NeoFS recovery_stage ", "NeoFS publish failed ",
-                                            "NeoFS gc ", "NeoFS gc_sweep ", "NeoFS gc_snapshot ")):
+                                            "NeoFS gc ", "NeoFS gc_discard ", "NeoFS gc_sweep ", "NeoFS gc_snapshot ")):
                             event("owner", shard=shard, epoch=epoch[shard], diagnostic=line.strip())
 
         read_offset = 0
@@ -186,6 +187,11 @@ def exercise(args, work):
               jitter_ms=args.jitter_ms, disk_mib=args.disk_mib)
         start(0)
         start(1)
+        if args.discard_gc:
+            from discard_chaos import exercise_discard
+            exercise_discard(args, env, cluster, owners, start, event, diagnostics, inspect)
+            finish(discard_gc=True)
+            return
         if args.writer_rounds:
             from writer_chaos import exercise_writers
             files = exercise_writers(args, work, env, cluster, owners, start, event, diagnostics, inspect)
@@ -402,6 +408,8 @@ def main():
                         help="lose individual MS grants while two sibling shards serve IO in the same NM")
     parser.add_argument("--writer-rounds", type=int, default=0,
                         help="exercise asynchronous writers, publication failures, takeover and cold verification")
+    parser.add_argument("--discard-gc", action="store_true",
+                        help="truncate a shared Data Blob, verify replica UNMAP and cold restart (64 MiB segments)")
     parser.add_argument("--stream-rounds", type=int, default=0,
                         help="run the large-file kill, resume, concurrent read and GC test instead of timed faults")
     parser.add_argument("--mixed", action="store_true", help="include batch reads, creates, ingests, overwrites, renames, deletes and live pagination")
@@ -416,7 +424,9 @@ def main():
         parser.error("read-workers requires --read-failover and a value in 1..32")
     if args.caller_retry and args.read_failover not in ("off", "on"):
         parser.error("caller-retry requires --read-failover off or on")
-    dedicated = (args.transactions, args.read_failover, args.shard_handoff, args.shard_isolation,
+    if args.discard_gc:
+        args.segment_bytes = 64 << 20
+    dedicated = (args.discard_gc, args.transactions, args.read_failover, args.shard_handoff, args.shard_isolation,
                  args.writer_rounds, args.stream_rounds)
     if sum(map(bool, dedicated)) > 1:
         parser.error("choose one dedicated fault scenario")

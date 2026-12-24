@@ -20,6 +20,8 @@ class BlobBackend final : public LeasedBackend {
   SweepStats Sweeps() const override { return sweeps_; }
   Status Previous(std::unique_ptr<Segment>& out) override;
   Status Open(SegmentId id, std::unique_ptr<Segment>& out) override;
+  bool SupportsDiscard() const override { return true; }
+  Status DiscardData(SegmentId id, const std::vector<kytestore::BlobRange>& ranges) override;
   Status RecoverData(SegmentId id, std::unique_ptr<Segment>& out) override;
   Status Create(std::unique_ptr<Segment>& out) override;
   Status CreateData(std::unique_ptr<Segment>& out) override { return Allocate(true, out); }

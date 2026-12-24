@@ -40,7 +40,7 @@ class DataLog {
   Status Reader(SegmentId id, Segment*& source);
   uint64_t Invalidations() const { return invalidations_; }
   void ReconsiderGarbage() { ++invalidations_; }
-  void Seal(SegmentId id);
+  bool Seal(SegmentId id);
   SegmentId Active() const;
   void Evict(SegmentId id) { readers_.Erase(id); }
 
