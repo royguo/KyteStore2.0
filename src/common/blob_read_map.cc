@@ -105,12 +105,22 @@ bool ReadSlice::Discarded(uint64_t at, uint64_t bytes) const noexcept {
 
 ReadSlice BlobReadMap::Locate(uint64_t at, uint64_t length) const {
   if (at < info.first || at >= info.eof) return {};
-  const auto next_block = std::upper_bound(blocks.begin(), blocks.end(), at, [](uint64_t pos, const ReadMapBlock& b) {
-    return pos < b.groups.front().start;
-  });
+  // Valid() guarantees strictly increasing starts. Estimate the index for
+  // uniform appends, but check both bounds before using it. Early seals and
+  // truncations can change the stride anywhere in the map.
+  const auto upper = [at](const auto& entries, auto start) {
+    if (entries.size() == 1) return entries.end();
+    const auto first = start(entries.front());
+    const auto guess = (at - first) / (start(entries[1]) - first);
+    if (guess < entries.size() && start(entries[guess]) <= at &&
+        (guess + 1 == entries.size() || at < start(entries[guess + 1])))
+      return entries.begin() + guess + 1;
+    return std::upper_bound(entries.begin() + 1, entries.end(), at,
+                            [&](uint64_t pos, const auto& entry) { return pos < start(entry); });
+  };
+  const auto next_block = upper(blocks, [](const ReadMapBlock& b) { return b.groups.front().start; });
   const auto& block = *std::prev(next_block);
-  const auto next = std::upper_bound(block.groups.begin(), block.groups.end(), at,
-                                     [](uint64_t pos, const ReadGroup& g) { return pos < g.start; });
+  const auto next = upper(block.groups, [](const ReadGroup& g) { return g.start; });
   const auto group = std::prev(next);
   const uint64_t end = next != block.groups.end()   ? next->start
                        : next_block != blocks.end() ? next_block->groups.front().start
@@ -124,8 +134,10 @@ ReadSlice BlobReadMap::Locate(uint64_t at, uint64_t length) const {
   slice.block = &block;
   const auto group_index = group - block.groups.begin();
   slice.base = group_index * info.Slots();
-  slice.discarded = block.discarded;
-  if (!block.chunk_ids[slice.base]) return slice;  // Explicit hole has no physical source.
+  if (!block.discarded.empty()) [[unlikely]] {
+    slice.discarded = block.discarded;
+    if (!block.chunk_ids[slice.base]) return slice;  // Explicit hole has no physical source.
+  }
   if (!block.tails.empty()) {
     auto t = std::lower_bound(block.tails.begin(), block.tails.end(), group_index,
                               [](const ReadTail& tail, size_t index) { return tail.group_index < index; });
