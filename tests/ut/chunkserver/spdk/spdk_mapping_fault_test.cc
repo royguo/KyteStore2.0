@@ -79,6 +79,7 @@ int Entry(int argc, char** argv) {
     assert(fs.GetDiskAllocation(initial).ok() && initial.unit_bytes == cluster);
     assert(fs.TrimClusters(sparse, 0, cluster).code == Code::kInvalidArgument);
     assert(fs.TrimClusters(sparse, start, cluster - kPageBytes).code == Code::kInvalidArgument);
+    const auto released = fs.GetIoResources().unmapped_bytes;
     Once("spdk.cluster_unmap");
     assert(!fs.TrimClusters(sparse, start, cluster).ok());
     kytestore::fault::Reset();
@@ -88,6 +89,7 @@ int Entry(int argc, char** argv) {
     kytestore::fault::Reset();
     assert(fs.TrimClusters(sparse, start, cluster).ok());
     assert(fs.GetDiskAllocation(after).ok() && after.free_units == initial.free_units + 1);
+    assert(fs.GetIoResources().unmapped_bytes == released + cluster);
     assert(fs.ReadPage(sparse, n - 2, back).ok() && back == bytes);
     assert(fs.ReadPage(sparse, n - 1, back).ok() && back == Page{});
     assert(fs.ReadPage(sparse, 2 * n - 2, back).ok() && back == Page{});

@@ -36,6 +36,7 @@ inline void AddMetadata(MetadataStats& x, const MetadataStats& y) {
 // accounting live on the first store of an RTC and must only be counted once.
 inline void AddStore(IoResourceMetrics& x, const IoResourceMetrics& y) {
   AddMetadata(x.metadata, y.metadata);
+  x.unmapped_bytes += y.unmapped_bytes;
   AddQueue(x.tail_wait, y.tail_wait);
   x.watermark_rejections += y.watermark_rejections;
   auto& h = x.handles;

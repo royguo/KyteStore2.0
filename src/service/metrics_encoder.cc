@@ -252,6 +252,7 @@ void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
   gauge("kytestore_chunkserver_recovery_pending_chunks", metadata.recovery_pending);
   gauge("kytestore_chunkserver_reclaim_pending_chunks", metadata.reclaim_pending);
   gauge("kytestore_chunkserver_reclaim_pending_logical_bytes", metadata.reclaim_bytes);
+  counter("kytestore_chunkserver_reclaim_unmapped_bytes_total", s.rpc.resources.unmapped_bytes);
   counter("kytestore_chunkserver_metadata_rejected_total", metadata.rejected);
   for (size_t i = 0; i < kChunkStatusNames.size(); ++i)
     emit("kytestore_chunkserver_metadata_state_records", "gauge", metadata.states[i],

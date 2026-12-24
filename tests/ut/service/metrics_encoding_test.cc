@@ -41,6 +41,7 @@ int Entry(int, char**) {
   snapshot.rpc.resources.queue_coverage = IoResourceMetrics::QueueCoverage::Spdk;
   snapshot.rpc.resources.io_wait.depth = 2;
   snapshot.rpc.resources.metadata.reclaim_bytes = 123;
+  snapshot.rpc.resources.unmapped_bytes = 1048576;
   snapshot.recovery.reclaim.bytes = 16384;
   snapshot.recovery.reclaim.recent = 4;
   auto& retention = snapshot.maintenance.tasks[size_t(MaintenanceTask::Retention)];
@@ -135,6 +136,7 @@ int Entry(int, char**) {
     }
     for (const auto& [name, expected] : std::initializer_list<std::pair<const char*, double>>{
              {"kytestore_chunkserver_reclaim_pending_logical_bytes", 123},
+             {"kytestore_chunkserver_reclaim_unmapped_bytes_total", 1048576},
              {"kytestore_chunkserver_reclaim_logical_bytes_total", 16384},
              {"kytestore_chunkserver_reclaim_recent_attempts_total", 4}}) {
       if (labels.at("__name__") == name) {
@@ -194,9 +196,9 @@ int Entry(int, char**) {
     }
   }
   assert(sizes == size_series && payload_series == IoSizeHistogram::kBounds.size() + 2);
-  assert(reclaim_series == 3);
+  assert(reclaim_series == 4);
   assert(batch_series == 4 && connection_series == 11 && found && running && pruned && wait_reported &&
-         size_t(request.timeseries_size()) < 586 + 3 + 4 + size_series + batch_series);
+         size_t(request.timeseries_size()) < 586 + reclaim_series + 4 + size_series + batch_series);
   const auto stale = MetricsEncoder::RemoteWrite(snapshot, options, true);
   assert(snappy::Uncompress(stale.data(), stale.size(), &decoded));
   assert(request.ParseFromString(decoded));

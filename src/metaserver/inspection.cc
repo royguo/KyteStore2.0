@@ -1,5 +1,6 @@
 #include "common/dashboard.h"
 #include "metaserver/blob_usage.h"
+#include "metaserver/gc/ranges.h"
 #include "metaserver/replica_health.h"
 #include "metaserver/service.h"
 #include "protocol/blob_inspection.h"
@@ -335,13 +336,21 @@ static std::string GroupJson(const GroupRecord& g) {
   json.Decimal("seal_length", c.seal_length);
   json.Decimal("seal_revision", c.seal_revision);
   json.Decimal("trim_revision", c.trim.revision);
-  uint64_t discarded = 0;
-  for (const auto& range : c.trim.ranges) discarded += range.count;
-  json.Decimal("trimmed_pages", discarded);
+  // These values describe the catalog projection, not freed device capacity.
+  // Count explicit discards only inside the surviving prefix after a tail cut.
+  uint64_t discarded = 0, eligible = 0, scheduled = 0;
+  for (auto r : c.discarded)
+    if (r.offset < c.mapped_length) discarded += std::min(r.length, c.mapped_length - r.offset);
+  for (auto r : DiscardRanges::Clusters(c)) eligible += r.count;
+  for (auto r : c.trim.ranges) scheduled += r.count;
+  json.Decimal("discarded_bytes", discarded);
+  json.Decimal("tail_cut_bytes", sealed && c.seal_length > c.mapped_length ? c.seal_length - c.mapped_length : 0);
+  json.Decimal("eligible_clusters", eligible / kytestore::protocol::kReclaimClusterPages);
+  json.Decimal("planned_clusters", scheduled / kytestore::protocol::kReclaimClusterPages);
   json.Decimal("placement", p.key.placement_revision);
   json.Decimal("binding", g.binding_revision);
   json.Decimal("epoch", p.writer_epoch);
-  json.Text("state", sealed ? "sealed" : "active");
+  json.Text("state", c.Hole() ? "hole" : sealed ? "sealed" : "active");
   json.Array("units", p.replicas, [&](const auto& u) { return UnitJson(g, u); });
   return json.Finish();
 }

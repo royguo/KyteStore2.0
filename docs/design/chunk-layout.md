@@ -138,7 +138,9 @@ The directory accounts for live logical EOF bytes and declared live capacity on 
 
 Periodic `disk_space` logs and the `kytestore_chunkserver_disk_logical_used_bytes`, `kytestore_chunkserver_disk_logical_capacity_bytes` and `kytestore_chunkserver_disk_physical_used_bytes` gauges report these values per disk. An unavailable physical sample omits that gauge and sets `physical_known=0` in the log. [Metrics](../../src/service/metrics_encoder.cc)
 
-Trim preserves the sealed EOF and declared capacity. The default SPDK engine consults the spdk blob allocation map, writes zeroes to the allocated portions of the requested range and flushes. Existing clusters stay allocated and holes in a thin replica stay sparse, including on repeated Trim. The physical usage and write watermark therefore stay the same for this operation. A whole repair can create a thinner replacement by skipping entire discarded clusters. The old instance counts toward physical usage until reclamation. [SPDK Trim and cluster accounting](../../src/chunkserver/spdk_chunk.cc)
+The standalone single-replica `TrimChunk` preserves the sealed EOF and declared capacity. The default SPDK engine consults the spdk blob allocation map, writes zeroes to the allocated portions of the requested range and flushes. Existing clusters stay allocated and holes in a thin replica stay sparse, including on repeated Trim. The physical usage and write watermark therefore stay the same for this operation. A whole repair can create a thinner replacement by skipping entire discarded clusters. The old instance counts toward physical usage until reclamation. [SPDK Trim and cluster accounting](../../src/chunkserver/spdk_chunk.cc)
+
+For a managed Blob use [DiscardBlob](sdk.md). Only MS issues `TrimRanges` for fully covered Clusters, with the replica UID and a bounded list of payload page runs. CS checks the header shift and recovery tail before submitting anything. Each successful thin UNMAP removes a Blobstore mapping. Replayed holes remain sparse. Use the disk allocation gauges to measure net space after concurrent writes and reclamation.
 
 ## Disk inventory
 

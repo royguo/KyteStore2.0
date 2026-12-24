@@ -114,7 +114,13 @@ function showGroup(g) {
   if (!g) return;
   by("selected").append(pair("Group", g.id), pair("State", g.state), pair("Offset", exact(g.start)),
     pair("Capacity", dataSize(g.capacity)), pair("Placement", g.placement), pair("Binding", g.binding),
-    pair("Seal rev.", g.seal_revision), pair("Trimmed pages", g.trimmed_pages));
+    pair("Seal rev.", g.seal_revision), pair("Discarded", dataSize(g.discarded_bytes)), pair("Tail cut", dataSize(g.tail_cut_bytes)),
+    pair("Eligible clusters", g.eligible_clusters), pair("MS plan / replica", g.planned_clusters));
+  if (g.state === "hole") {
+    by("eligibility").textContent = "Discarded range";
+    by("unit-notes").textContent = "No live replicas. The previous group is reclaimed asynchronously.";
+    return;
+  }
   const rows = g.units.map(u => {
     const d = binding(b, u), s = d?.sample;
     const disk = "/?page=topology&view=disks&key=" + encodeURIComponent(u.disk);

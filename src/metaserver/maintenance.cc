@@ -291,6 +291,12 @@ Status Service::Maintain(const Call& c, uint32_t limit, ReclaimTurn& turn, bool 
       detached_groups_.fetch_add(next.detached_groups, std::memory_order_relaxed);
       prefix_bytes_.fetch_add(next.prefix_bytes, std::memory_order_relaxed);
       detached_bytes_.fetch_add(next.detached_bytes, std::memory_order_relaxed);
+      trim_batches_.fetch_add(next.trim_batches, std::memory_order_relaxed);
+      trim_bytes_.fetch_add(next.trim_bytes, std::memory_order_relaxed);
+      if (next.trim_batches)
+        LOG_EVERY_N_SECONDS(INFO, 30, "event=ms_gc_trim cluster_id=%llu replica_batches=%llu eligible_bytes=%llu",
+                            (unsigned long long)c.cluster_id, (unsigned long long)next.trim_batches,
+                            (unsigned long long)next.trim_bytes);
     }
   }
   return status;

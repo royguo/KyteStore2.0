@@ -302,8 +302,9 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   std::array<std::atomic<uint64_t>, StageCount> work_stage_us_{}, work_stage_calls_{};
   std::atomic<uint64_t> busy_tasks_{}, busy_groups_{}, pressure_yields_{};
   std::atomic<uint64_t> claimed_tickets_{};
-  GcPressure pressure_;                    // Volatile CS free-space samples, never reclamation authority.
-  std::atomic<uint64_t> reclaim_turns_{};  // Committed nonempty maintenance transactions.
+  GcPressure pressure_;                                  // Volatile CS free-space samples, never reclamation authority.
+  std::atomic<uint64_t> trim_batches_{}, trim_bytes_{};  // Committed releases by replica, before device IO.
+  std::atomic<uint64_t> reclaim_turns_{};                // Committed nonempty maintenance transactions.
   std::atomic<uint64_t> prefix_groups_{}, detached_groups_{};  // Retired Groups by source.
   std::atomic<uint64_t> prefix_bytes_{}, detached_bytes_{};    // Retired logical bytes by source.
   std::atomic<uint64_t> delete_batches_{}, delete_receipts_{};

@@ -1592,6 +1592,7 @@ Result PhotonSpdkChunkFS::TrimClusters(ChunkObjectKey id, uint64_t offset, uint6
     if (const int rc = done.Wait()) return UnknownMutation(SpdkRuntime::Error("unmap discarded cluster", rc));
     if (spdk_blob_get_next_allocated_io_unit(blob, pos) == pos)
       return {Code::kBusy, "cluster mapping still present after unmap"};
+    p.resources.unmapped_bytes += cluster;
   }
   // A previous caller may have lost the flush result. Even a no-op replay must
   // complete the device barrier before acknowledging a durable batch to MS.

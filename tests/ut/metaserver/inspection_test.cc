@@ -242,7 +242,31 @@ static void InspectionNamespaces() {
   assert(body.find(ById(first).key) != body.npos && body.find(ById(second).key) == body.npos);
 }
 
+static void SparseInspection() {
+  Fixture f;
+  f.options.unit_capacity = 8U << 20;
+  f.Restart();
+  constexpr uint64_t n = 256, page = 4082;
+  const auto id = f.SeedSealedGroup("sparse-inspection", 4U << 20);
+  auto discard = [&](BlobRange range) {
+    Decision<AdoptedEnd> receipt;
+    RequireCatalogSuccess(f.b->DiscardBlob(f.Mut(), id, f.Guard(id).map_version, {&range, 1}, receipt));
+  };
+  std::string body;
+  discard({(n - 1) * page, n * page});
+  RequireCatalogSuccess(f.a->InspectBlob(ById(id), body));
+  assert(body.find(R"("discarded_bytes":"1044992")") != body.npos &&
+         body.find(R"("eligible_clusters":"1")") != body.npos && body.find(R"("planned_clusters":"0")") != body.npos);
+  RequireCatalogSuccess(f.a->Maintain(f.call, 16));
+  RequireCatalogSuccess(f.a->InspectBlob(ById(id), body));
+  assert(body.find(R"("planned_clusters":"1")") != body.npos);
+  discard({0, 4U << 20});
+  RequireCatalogSuccess(f.a->InspectBlob(ById(id), body));
+  assert(body.find(R"("state":"hole")") != body.npos && body.find(R"("units":[])") != body.npos);
+}
+
 void BlobInspectionContract() {
+  SparseInspection();
   InspectionNamespaces();
   SingleUnitObservation();
   InspectionWireContract();

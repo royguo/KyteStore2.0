@@ -591,6 +591,9 @@ struct Cases {
     assert(claim().empty());
     Ok(f.a->Maintain(f.call, 16));
     auto original = claim();
+    const auto metrics = f.a->WorkMetricsText();
+    assert(metrics.find("kytestore_metaserver_reclaim_trim_batches_total 3\n") != metrics.npos);
+    assert(metrics.find("kytestore_metaserver_reclaim_trim_bytes_total 3145728\n") != metrics.npos);
     assert(original.size() == 3);
     for (auto& w : original) {
       assert((std::get<TrimDecision>(w.action).ranges == std::vector<DiscardedPages>{{n - 1, n}}));
