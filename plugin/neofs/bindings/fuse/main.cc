@@ -15,6 +15,9 @@ static int Main(std::vector<std::string_view> args) {
   cfg::Registry registry;
   registration::Common(registry, options, plan);
   registry.At("namespace").Alias("namespace-id");
+  bool immutable_dataset = false;
+  registry.Bind("immutable-dataset", immutable_dataset, "filesystem",
+                "Mount a published, unchanging dataset read-only and reuse names and attributes for 60 seconds.");
   std::string path;
   registry
       .Custom(
@@ -40,6 +43,7 @@ static int Main(std::vector<std::string_view> args) {
     if (mode == cfg::Action::Help)
       std::puts(
           "Usage: neofs_mount --coordinator=IP:PORT --cpus=N --memory-mib=N [--namespace=1] --mount-target=PATH\n"
+          "            [--immutable-dataset=true]\n"
           "Mount an existing filesystem in the foreground. Unmount with fusermount3 -u MOUNTPOINT.");
     std::fputs(cfg::Report(mode, registry.Rows()).c_str(), stdout);
     return 0;
@@ -80,7 +84,7 @@ static int Main(std::vector<std::string_view> args) {
                  kytestore_status_label(status.code), status.message.c_str());
     return 1;
   }
-  return Mount(client).Run(path.c_str());
+  return Mount(client, immutable_dataset).Run(path.c_str());
 }
 }  // namespace neofs::mount
 

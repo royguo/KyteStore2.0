@@ -75,11 +75,18 @@ enum class Op : uint8_t {
   AllocateData,
   InspectData,
   PublishData,
-  ReleaseData
+  ReleaseData,
+  Symlink,
+  ReadLink
 };
+inline constexpr auto kLastOperation = Op::ReadLink;
+inline bool DataOperation(Op op) { return op >= Op::AllocateData && op <= Op::ReleaseData; }
+inline bool ValidLinkTarget(std::string_view target) {
+  return !target.empty() && target.size() <= sdk::kMaxSymlinkBytes && target.find('\0') == target.npos;
+}
 // The direct-address bit is orthogonal to the operation, including in RPC telemetry.
 inline constexpr uint8_t kDirectFlag = 0x80;
-static_assert(static_cast<uint8_t>(Op::ReleaseData) < kDirectFlag);
+static_assert(static_cast<uint8_t>(kLastOperation) < kDirectFlag);
 constexpr Op DecodeOperation(uint8_t tag) { return static_cast<Op>(tag & ~kDirectFlag); }
 // Lookup flags in the request limit field. Identity-only requests resolve
 // a path component without an inode fetch or an owner redirect.
@@ -98,14 +105,15 @@ inline bool HasTargetName(Op op) { return op == Op::Link || IsRename(op); }
 inline bool RangeIO(Op op) { return op == Op::PRead || op == Op::Append || op == Op::PWrite || op == Op::Truncate; }
 inline bool WriterLeaseOp(Op op) { return op == Op::GetWriterLease || op == Op::RecoverLease; }
 inline bool Addressable(Op op) {
-  return WriterLeaseOp(op) || op == Op::SetTimes || op == Op::SeekExtent || op == Op::OpenFile || op == Op::RenewFile ||
-         op == Op::CloseFile || RangeIO(op) || op == Op::Lookup || op == Op::Read || op == Op::Write;
+  return op == Op::ReadLink || WriterLeaseOp(op) || op == Op::SetTimes || op == Op::SeekExtent || op == Op::OpenFile ||
+         op == Op::RenewFile || op == Op::CloseFile || RangeIO(op) || op == Op::Lookup || op == Op::Read ||
+         op == Op::Write;
 }
 inline bool HandleWrite(Op op) { return op == Op::PWrite || op == Op::Append || op == Op::Write || op == Op::Truncate; }
 // The durable mode is reserved for exclusive, block-aligned positioned writes.
 inline constexpr uint32_t kDeferred = 1;
 inline bool Mutates(Op op) {
-  return op == Op::AllocateData || op == Op::ReleaseData || op == Op::PublishData ||
+  return op == Op::Symlink || op == Op::AllocateData || op == Op::ReleaseData || op == Op::PublishData ||
          (op >= Op::Mkdir && op <= Op::Coordinate) || op == Op::RecoverLease;
 }
 

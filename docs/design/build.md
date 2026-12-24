@@ -1,6 +1,6 @@
 # Build and install KyteStore
 
-Use `./build.sh --release` to produce separate relocatable server and SDK packages for compatible Linux hosts. The Ubuntu 24.04 x86-64 source build in the README also supports a host-linked installation for local deployment. That installation places the services, SDK and tools under one prefix and needs the dependency build paths on the host. [Build from source](../../README.md#build-from-source) · [Deploy a single-node cluster](../../README.md#deploy-a-single-node-cluster)
+Use `./build.sh --release` to produce separate relocatable server and SDK packages for compatible Linux hosts. The [Quick Start](../../README.md#quick-start) uses the unpacked files in `output/release/`. For a host-linked installation of the services, SDK and tools under one prefix, run `./build.sh --install-only --output "$KYTESTORE_PREFIX"` after setting `KYTESTORE_PREFIX` to your installation directory. Keep the dependency build paths on the host. [Deploy a single-node cluster](quickstart.md)
 
 Build the cluster administration console independently with `./build_admin_server.sh`. Its C++20 CMake project shares the Coordinator wire codec and uses Boost.Beast, Boost.JSON, libcurl and libpq. The [console build requirements](../../adminserver/README.md#build) are separate from the storage engines. Add `--with-monitoring` for a Linux x86-64 package containing Prometheus and Grafana OSS. Both variants ship a deployment script and write the archive and checksum under `output/release/adminserver/`. [Run the cluster console](../guides/cluster-admin.md)
 
@@ -45,7 +45,7 @@ export CMAKE_GENERATOR=Ninja
 export CMAKE_PREFIX_PATH="$deps/prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 ```
 
-These paths apply to both the unit-test and production build trees. Run `./build.sh` as a regular user to start a private PostgreSQL instance and run the full local UT before packaging. Pass additional native dependency paths after `--` to apply them to both trees. Keep the dependency paths available when running a host-linked installation. Use `./build.sh --rdma` to package the RDMA-enabled SDK and server. Use a separate build directory for a different compiler or standard library. [Build and install](../../README.md#build-from-source)
+These paths apply to both the unit-test and production build trees. Run `./build.sh` as a regular user to start a private PostgreSQL instance and run the full local UT before packaging. Pass additional native dependency paths after `--` to apply them to both trees. Keep the dependency paths available when running a host-linked installation. Use `./build.sh --rdma` to package the RDMA-enabled SDK and server. Use a separate build directory for a different compiler or standard library. [Build and install](../../README.md#quick-start)
 
 ## Prerequisites
 

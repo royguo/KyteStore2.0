@@ -1,3 +1,4 @@
+#include "../bench/warmup.h"
 #include "owner.h"
 #include "sdk/rpc/space_query.h"
 #include "server/telemetry.h"
@@ -10,13 +11,34 @@ static void RpcLabels() {
   CHECK(Telemetry::Operation("abcd") == 0);
   CHECK(Telemetry::Operation("abcd\xff") == 0);
   Request req{};
-  for (const auto op : {Op::Lookup, Op::ReadRanges, Op::PublishData, Op::ReleaseData}) {
+  for (const auto op : {Op::Lookup, Op::ReadRanges, Op::PublishData, Op::ReleaseData, Op::Symlink, Op::ReadLink}) {
     req.op = op;
     for (bool direct : {false, true}) {
       req.direct = direct;
       CHECK(Telemetry::Operation(EncodeRequest(req)) == static_cast<size_t>(op));
     }
   }
+}
+static void BenchmarkStartup() {
+  unsigned calls = 0;
+  auto sample = [&](SpaceUsage& usage) {
+    usage.total_shards = 2;
+    usage.reported_shards = ++calls == 1 ? 1 : 2;
+    usage.stale_after_ms = 3000;
+    return Status{};
+  };
+  int waits = 0;
+  OK(bench::InitialSpaceReports(sample, [&] { return ++waits == 1; }));
+  CHECK(calls == 2 && waits == 1);
+  calls = 0;
+  CHECK(bench::InitialSpaceReports(sample, [] { return false; }).code == KYTESTORE_UNAVAILABLE);
+  CHECK(bench::InitialSpaceReports([](SpaceUsage&) { return Error(KYTESTORE_CORRUPTION); },
+                                   [&] {
+                                     ++waits;
+                                     return true;
+                                   })
+            .code == KYTESTORE_CORRUPTION);
+  CHECK(waits == 1);
 }
 static void WithdrawSample() {
   space::Registry registry(1, 0, 3000);
@@ -218,6 +240,7 @@ int main() {
   neofs::test::WithdrawSample();
   using namespace neofs::test;
   RpcLabels();
+  BenchmarkStartup();
   StorageTotals();
   Reports();
   RetryQuery();

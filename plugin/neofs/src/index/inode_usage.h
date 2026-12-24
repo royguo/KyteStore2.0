@@ -9,7 +9,7 @@ namespace neofs {
 inline bool DecodeFilePrefix(Decoder& d, uint64_t& size, uint8_t& kind) {
   size = d.VarUInt();
   kind = d.U8();
-  return size <= INT64_MAX && kind <= 31 && (kind & 15) <= 10 && d.Left();
+  return size <= INT64_MAX && kind <= 31 && (kind & 15) <= 11 && (kind & 15) != 7 && d.Left();
 }
 
 struct InodeUsage {

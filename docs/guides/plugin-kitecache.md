@@ -16,7 +16,7 @@ Below the Blob SDK, blue lines show metadata RPCs and green lines show Blob I/O.
 
 ## Run the example
 
-Use a KyteStore cluster with Coordinator, MetaServer (MS) and at least three writable ChunkServer placements. Create a dedicated [business namespace](../../README.md#blob-namespaces) first. The example below assumes that its ID is 7. It creates a persistent cache configuration with 1 GiB of user capacity, one shard and eight buckets. The peer endpoint uses loopback for this single-host example.
+Use a KyteStore cluster with Coordinator, MetaServer (MS) and at least three writable ChunkServer placements. Create a dedicated [business namespace](blob-namespaces.md) first. The example below assumes that its ID is 7. It creates a persistent cache configuration with 1 GiB of user capacity, one shard and eight buckets. The peer endpoint uses loopback for this single-host example.
 
 Install the [build prerequisites](../design/build.md) including the Snappy development package with CMake support. From the checkout root, build the SDK once, then build KiteCache separately.
 

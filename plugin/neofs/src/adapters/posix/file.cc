@@ -84,6 +84,7 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
   return error;
 }
 
+bool File::ReadOnly() const { return handle_.inode && (flags_ & O_ACCMODE) == O_RDONLY; }
 int File::Stat(FileInfo& out) const { return handle_.inode ? Errno(client_.FStat(handle_, out)) : EBADF; }
 int File::Read(int64_t offset, size_t count, std::string& data) const {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_WRONLY) return EBADF;
@@ -91,6 +92,12 @@ int File::Read(int64_t offset, size_t count, std::string& data) const {
   if (count > kMaxRangeBytes) return EFBIG;
   data.clear();
   return count ? Errno(client_.PRead(handle_, offset, count, data)) : 0;
+}
+int File::ReadAsync(int64_t offset, size_t count, Client::ReadCallback done) const {
+  if (!handle_.inode || (flags_ & O_ACCMODE) == O_WRONLY) return EBADF;
+  if (offset < 0) return EINVAL;
+  if (count > kMaxRangeBytes) return EFBIG;
+  return Errno(client_.PReadAsync(handle_, offset, count, std::move(done)));
 }
 int File::Write(int64_t offset, std::string_view data) {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;

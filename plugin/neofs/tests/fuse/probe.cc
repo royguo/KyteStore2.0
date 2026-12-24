@@ -1,17 +1,19 @@
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <set>
+#include <thread>
 
 #include "../check.h"
 #include "neofs/posix/file.h"
 
 namespace neofs::test {
-static constexpr size_t kChildren = 160;  // Span both SDK and kernel directory buffers.
+static constexpr size_t kChildren = 544;  // Span both SDK and kernel directory buffers.
 static std::string Payload() {
   std::string data((1 << 20) + 17, 0);
   for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i * 67 + i / 233);
@@ -30,6 +32,51 @@ static void Seed(Client& client) {
   DirectoryHandle root, dir;
   FileInfo info;
   OK(client.OpenDir("/", root));
+  // The cluster fixture has two owners. A move can put the name and the
+  // link inode on different owners. READLINK must validate the original ID.
+  uint16_t home, next;
+  OK(client.ShardFor(root, "old-link", home));
+  std::string dest;
+  for (unsigned i = 0; i < 128; ++i) {
+    dest = "moved-" + std::to_string(i);
+    OK(client.ShardFor(root, dest, next));
+    if (next != home) break;
+  }
+  CHECK(next != home);
+  OK(client.Symlink("../missing", "/old-link", info));
+  const auto original = info.inode;
+  OK(client.Rename(root, "old-link", root, dest));
+  std::string target;
+  OK(client.ReadLink("/" + dest, target));
+  CHECK(target == "../missing");
+  OK(client.ReadLink(root, dest, target, original));
+  OK(client.Unlink(root, dest));
+  OK(client.Symlink("replacement", root, dest, info));
+  CHECK(client.ReadLink(root, dest, target, original).code == KYTESTORE_CLOSED && target == "../missing");
+  OK(client.Unlink(root, dest));
+  const std::string longest(kMaxSymlinkBytes, 'x');
+  OK(client.Symlink(longest, "/long-link", info));
+  uint16_t owner;
+  OK(client.ShardFor(root, "long-link", owner));
+  const std::string same = owner == home ? "old-link" : dest;
+  OK(client.CreateFile(root, same, info, "before"));
+  for (size_t n : {17u, kMaxFileBytes}) {
+    const std::string replacement(n, 'b');
+    std::vector<BatchResult> statuses;
+    OK(client.WriteFiles(root, {{"long-link", replacement}, {same, replacement}}, statuses));
+    CHECK(statuses.size() == 2 && statuses[0].status.code == KYTESTORE_UNSUPPORTED);
+    OK(statuses[1].status);
+    OK(client.ReadLink("/long-link", target));
+    CHECK(target == longest);
+    OK(client.PRead(root, same, 0, n, target));
+    CHECK(target == replacement);
+  }
+  const std::string data(8192, 'c');
+  CHECK(client.PWrite(root, "long-link", 0, data).code == KYTESTORE_UNSUPPORTED);
+  OK(client.PWrite(root, same, 0, data));
+  OK(client.PRead(root, same, 0, data.size(), target));
+  CHECK(target == data);
+  OK(client.Unlink(root, same));
   OK(client.MkdirAll("/input"));
   OK(client.Stat(root, "input", info, dir));
   CHECK(info.directory);
@@ -146,6 +193,43 @@ static void Namespace(const std::string& root) {
   std::puts("FUSE namespace verified rename, open descriptors, timestamps, directory sync and removal");
 }
 
+static void Links(const std::string& root, bool first) {
+  const auto latest = root + "/latest";
+  const auto previous = root + "/alias";
+  if (first) {
+    CHECK(symlink("missing", previous.c_str()) == 0);
+    struct stat missing {};
+    CHECK(lstat(previous.c_str(), &missing) == 0 && S_ISLNK(missing.st_mode) && missing.st_size == 7);
+    CHECK(stat(previous.c_str(), &missing) == -1 && errno == ENOENT);
+    CHECK(symlink("input", previous.c_str()) == -1 && errno == EEXIST);
+    CHECK(unlink(previous.c_str()) == 0);
+    CHECK(symlink("input/source", previous.c_str()) == 0);
+    CHECK(rename(previous.c_str(), latest.c_str()) == 0);
+    CHECK(symlink("../latest", (root + "/input/back").c_str()) == 0);
+    CHECK(symlink("cycle", (root + "/cycle").c_str()) == 0);
+    CHECK(stat((root + "/cycle").c_str(), &missing) == -1 && errno == ELOOP);
+    CHECK(unlink((root + "/cycle").c_str()) == 0);
+  }
+  char buf[64]{};
+  struct stat link {
+  }, regular{};
+  CHECK(lstat(latest.c_str(), &link) == 0 && S_ISLNK(link.st_mode));
+  CHECK(readlink(latest.c_str(), buf, sizeof(buf)) == 12 && std::string_view(buf, 12) == "input/source");
+  CHECK(readlink(latest.c_str(), buf, 3) == 3 && std::string_view(buf, 3) == "inp");
+  CHECK(stat(latest.c_str(), &regular) == 0 && S_ISREG(regular.st_mode) && regular.st_ino != link.st_ino);
+  auto via = root + "/input/back";
+  int fd = open(via.c_str(), O_RDONLY);
+  CHECK(fd >= 0 && read(fd, buf, sizeof(buf)) == 11 && std::string_view(buf, 11) == "replacement");
+  CHECK(close(fd) == 0);
+  CHECK(open(via.c_str(), O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+  if (!first) {
+    CHECK(unlink(via.c_str()) == 0);
+    CHECK(unlink(latest.c_str()) == 0);
+    CHECK(stat((root + "/input/source").c_str(), &regular) == 0 && S_ISREG(regular.st_mode));
+  }
+  std::puts("FUSE symlinks verified");
+}
+
 // This side only uses Linux syscalls, including an independent open after remount.
 static void Mounted(const std::string& directory, bool first) {
   struct statvfs volume {};
@@ -154,6 +238,7 @@ static void Mounted(const std::string& directory, bool first) {
   CHECK(volume.f_bavail == volume.f_bfree && volume.f_bfree <= volume.f_blocks);
   std::printf("FUSE statfs verified %llu blocks of %lu bytes\n", (unsigned long long)volume.f_blocks, volume.f_frsize);
   if (first) Namespace(directory);
+  Links(directory, first);
   struct stat absent {};
   CHECK(stat((directory + "/right").c_str(), &absent) == -1 && errno == ENOENT);
   auto input = directory + "/input/";
@@ -198,6 +283,19 @@ static void Mounted(const std::string& directory, bool first) {
   const auto copy = directory + "/range";
   int output = open(copy.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
   CHECK(output >= 0);
+  // Exercise repeat requests too. The kernel must never cache a fallback
+  // to local-only locking after the first rejection.
+  for (int i = 0; i < 2; ++i) {
+    CHECK(flock(output, LOCK_EX | LOCK_NB) == -1 && errno == EOPNOTSUPP);
+    CHECK(flock(output, LOCK_SH | LOCK_NB) == -1 && errno == EOPNOTSUPP);
+    struct flock lk {};
+    lk.l_type = F_WRLCK;
+    lk.l_whence = SEEK_SET;
+    lk.l_start = 8;
+    lk.l_len = 1024;
+    for (int op : {F_GETLK, F_SETLK, F_SETLKW}) CHECK(fcntl(output, op, &lk) == -1 && errno == EOPNOTSUPP);
+  }
+  CHECK(fcntl(output, F_GETFL) >= 0);
   off_t from = 13, to = 4;
   while (from < end) {
     auto count = copy_file_range(fd, &from, output, &to, end - from, 0);
@@ -213,10 +311,53 @@ static void Mounted(const std::string& directory, bool first) {
   CHECK(dir);
   std::set<std::string> names;
   while (auto* item = readdir(dir)) CHECK(names.insert(item->d_name).second);
-  CHECK(names.size() == kChildren + 4 && names.contains("result") && names.contains("source"));
+  CHECK(names.size() == kChildren + 4 + first && names.contains("result") && names.contains("source"));
   rewinddir(dir);
   CHECK(readdir(dir) != nullptr && closedir(dir) == 0);
   std::printf("FUSE %s verified %zu bytes, %zu names\n", first ? "write" : "remount", got.size(), names.size());
+}
+
+static void Immutable(const std::string& root) {
+  CHECK(open((root + "/forbidden").c_str(), O_CREAT | O_WRONLY, 0600) < 0 && errno == EROFS);
+  auto* dir = opendir((root + "/input").c_str());
+  CHECK(dir);
+  std::set<std::string> names;
+  long checkpoint = -1;
+  std::string resume;
+  while (const auto* item = readdir(dir)) {
+    if (names.size() == 258) resume = item->d_name;
+    CHECK(names.insert(item->d_name).second);
+    if (names.size() == 258) checkpoint = telldir(dir);
+    struct stat st {};
+    CHECK(fstatat(dirfd(dir), item->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0);
+    CHECK(st.st_ino == item->d_ino);
+    if (std::string_view(item->d_name).starts_with("item-")) CHECK(st.st_size == 4 && S_ISREG(st.st_mode));
+  }
+  CHECK(names.size() == kChildren + 4 && checkpoint >= 0);
+  seekdir(dir, checkpoint);
+  const auto* item = readdir(dir);
+  CHECK(item && item->d_name == resume);
+  rewinddir(dir);
+  CHECK(readdir(dir) != nullptr && closedir(dir) == 0);
+
+  const auto expected = Expected();
+  int fd = open((root + "/input/result").c_str(), O_RDONLY);
+  CHECK(fd >= 0);
+  std::vector<std::thread> workers;
+  for (unsigned i = 0; i < 8; ++i) {
+    workers.emplace_back([&, i] {
+      for (unsigned j = 0; j < 16; ++j) {
+        std::string got(j % 4 ? 4096 : 65536, 0);
+        const size_t pos = (i * 99713 + j * 137179) % expected.size();
+        const auto n = pread(fd, got.data(), got.size(), pos);
+        CHECK(n >= 0 && std::string_view(got).substr(0, n) == std::string_view(expected).substr(pos, got.size()));
+        CHECK(static_cast<size_t>(n) == std::min(expected.size() - pos, got.size()));
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  CHECK(close(fd) == 0);
+  std::puts("FUSE immutable dataset verified pagination, seek, attributes and concurrent reads");
 }
 }  // namespace neofs::test
 
@@ -224,6 +365,10 @@ int main(int argc, char** argv) {
   using namespace neofs::test;
   CHECK(argc == 3);
   std::string_view action(argv[1]);
+  if (action == "immutable") {
+    Immutable(argv[2]);
+    return 0;
+  }
   if (action == "write" || action == "remount") {
     Mounted(argv[2], action == "write");
     return 0;
@@ -237,6 +382,9 @@ int main(int argc, char** argv) {
     Seed(client);
   } else {
     CHECK(action == "verify");
+    std::string link;
+    OK(client.ReadLink("/long-link", link));
+    CHECK(link == std::string(kMaxSymlinkBytes, 'x'));
     FileHandle handle;
     OK(client.OpenFile("/input/result", handle, {.access = FileAccess::kReadOnly}));
     std::string got;
@@ -248,6 +396,15 @@ int main(int argc, char** argv) {
     CHECK(position == Payload().size());
     OK(client.Seek(handle, position, SeekWhence::kData, position));
     CHECK(position == (expected.size() - 3) / kMaxFileBytes * kMaxFileBytes);
+    std::vector<std::promise<ReadResult>> results(32);
+    for (size_t i = 0; i < results.size(); ++i) {
+      OK(client.PReadAsync(handle, i * 40000, 4096, [&, i](ReadResult r) { results[i].set_value(std::move(r)); }));
+    }
+    for (size_t i = 0; i < results.size(); ++i) {
+      auto r = results[i].get_future().get();
+      OK(r.status);
+      CHECK(r.data == expected.substr(std::min(i * 40000, expected.size()), 4096));
+    }
     OK(client.CloseFile(handle));
     std::printf("Native reader verified %zu bytes\n", got.size());
   }

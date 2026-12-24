@@ -2,6 +2,7 @@
 
 #include <sys/uio.h>
 
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -62,6 +63,9 @@ class Client {
   Status GetDirHandle(const DirectoryStream& stream, DirectoryHandle& out) const;
   // Success with an empty entry denotes EOF. Failure preserves the cursor and output.
   Status ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry) const;
+  // Bind a listed child directory from this exact page without resolving the name again.
+  // Files, symlinks and EOF clear child on success.
+  Status ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry, DirectoryHandle& child) const;
   // Bookmarks survive rewind and pagination but not close or another open.
   Status TellDir(const DirectoryStream& stream, DirectoryPosition& out) const;
   Status SeekDir(DirectoryStream& stream, const DirectoryPosition& position) const;
@@ -131,6 +135,15 @@ class Client {
   Status ListShard(DirectoryRef directory, uint16_t shard, std::string_view cursor, uint32_t limit, Listing& out) const;
   Status GetDirectoryShards(DirectoryRef directory, std::vector<uint16_t>& out) const;
   Status ShardFor(DirectoryRef parent, std::string_view name, uint16_t& shard) const;
+
+  // Symbolic links. Stat and listings describe the link itself. Native paths
+  // never follow links. The OS resolves them when accessing the FUSE mount.
+  // Store the target verbatim (1..kMaxSymlinkBytes bytes, no NUL), even if
+  // it does not exist. A nonzero expected inode rejects a replaced link.
+  Status Symlink(std::string_view target, std::string_view path, FileInfo& out) const;
+  Status Symlink(std::string_view target, DirectoryRef parent, std::string_view name, FileInfo& out) const;
+  Status ReadLink(std::string_view path, std::string& target) const;
+  Status ReadLink(DirectoryRef parent, std::string_view name, std::string& target, Inode expected = 0) const;
 
   // Whole-file IO up to kMaxFileBytes. Create is exclusive. Write replaces an existing regular file.
   Status CreateFile(std::string_view path, Entry& out, std::string_view data = {}) const;
@@ -249,6 +262,11 @@ class Client {
   std::future<ReadResult> PReadAsync(DirectoryRef parent, std::string_view name, uint64_t offset,
                                      uint32_t length) const;
   std::future<ReadResult> PReadAsync(const FileHandle& handle, uint64_t offset, uint32_t length) const;
+  // A successful submission invokes done exactly once, possibly inline on
+  // overload. Other submissions return an error without invoking done.
+  // Keep the handle open until completion. Never block or reenter the SDK in done.
+  using ReadCallback = std::function<void(ReadResult)>;
+  Status PReadAsync(const FileHandle& handle, uint64_t offset, uint32_t length, ReadCallback done) const;
   Status PWrite(std::string_view path, uint64_t offset, std::string_view data) const;
   Status PWrite(DirectoryRef parent, std::string_view name, uint64_t offset, std::string_view data) const;
   // An aligned write through an automatically renewed exclusive handle may

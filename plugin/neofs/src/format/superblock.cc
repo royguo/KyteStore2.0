@@ -7,7 +7,9 @@
 namespace neofs::format {
 static constexpr uint32_t kMagic = 0x53464f4e;  // NOFS.
 static constexpr uint8_t kDirectoryHash = 1;    // Reversed mixed FNV-1a, ties broken by component bytes.
-static constexpr uint64_t kFeatures = 0;
+// Older owners reject a nonzero feature mask before opening the journal.
+// Existing volumes with a zero mask retain their original inode vocabulary.
+static constexpr uint64_t kSymbolicLinks = 1;
 FilesystemInfo Describe(const Config& c, SegmentId id) {
   return {id.high,
           id.low,
@@ -17,7 +19,8 @@ FilesystemInfo Describe(const Config& c, SegmentId id) {
           c.segments,
           c.capacity,
           c.rpc_merge_filesize_upper_limit,
-          c.capacity_bytes};
+          c.capacity_bytes,
+          c.symbolic_links};
 }
 std::string Encode(const FilesystemInfo& info) {
   Encoder e;
@@ -25,7 +28,7 @@ std::string Encode(const FilesystemInfo& info) {
   e.U16(info.version);
   e.U8(kSegmentVersion);
   e.U8(kDirectoryHash);
-  e.U64(kFeatures);
+  e.U64(info.symbolic_links ? kSymbolicLinks : 0);
   e.U64(info.cluster_id);
   e.U64(info.filesystem_id);
   e.U64(kRoot);
@@ -43,7 +46,12 @@ Status Decode(std::string_view bytes, SegmentId id, uint16_t ns, FilesystemInfo&
   if (d.U32() != kMagic) return {KYTESTORE_CORRUPTION, "invalid NeoFS superblock signature"};
   FilesystemInfo info;
   info.version = d.U16();
-  if (info.version != kVersion || d.U8() != kSegmentVersion || d.U8() != kDirectoryHash || d.U64() != kFeatures)
+  auto segment_version = d.U8();
+  auto hash = d.U8();
+  auto features = d.U64();
+  info.symbolic_links = features & kSymbolicLinks;
+  if (info.version != kVersion || segment_version != kSegmentVersion || hash != kDirectoryHash ||
+      (features & ~kSymbolicLinks))
     return {KYTESTORE_UNSUPPORTED, "unsupported NeoFS version, hash algorithm or feature flags"};
   info.cluster_id = d.U64();
   info.filesystem_id = d.U64();
@@ -71,6 +79,7 @@ Status Resolve(Config& c, const Overrides& r, const FilesystemInfo& stored) {
   c.options.shard_count = stored.shard_count;
   c.capacity = stored.segment_bytes;
   c.capacity_bytes = stored.capacity_bytes;
+  c.symbolic_links = stored.symbolic_links;
   c.segments = stored.segments;
   c.rpc_merge_filesize_upper_limit = stored.rpc_merge_filesize_upper_limit;
   return {};

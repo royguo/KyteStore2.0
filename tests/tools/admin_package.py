@@ -22,7 +22,7 @@ def verify(source):
         shutil.copy2(source / "build_admin_server.sh", root)
         # Supply only the shared wire sources and packaging helpers. No server build,
         # third-party checkout, generated SDK or parent Git repository is available.
-        shared = ["cmake/ClangLibcxx.cmake", "scripts/package-release.py"]
+        shared = ["cmake/ClangLibcxx.cmake", "scripts/package-release.py", "plugin/common/neofs_inspection.h"]
         shared += [f"src/common/{name}.cc" for name in ("control_frame", "control_socket", "coordinator_rpc", "membership")]
         shared += [p.relative_to(source) for folder in ("src", "include") for p in (source / folder).rglob("*.h")]
         for entry in shared:

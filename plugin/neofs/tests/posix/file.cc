@@ -65,6 +65,13 @@ int main() {
   CHECK(file.Open(parent, "x", 3, O_ACCMODE) == EINVAL);
   std::string data;
   CHECK(file.Read(0, 10, data) == EBADF);
+  int replies = 0;
+  auto count = [&](ReadResult) { ++replies; };
+  CHECK(file.ReadAsync(0, 10, count) == EBADF);
+  CHECK(client.PReadAsync(FileHandle{}, 0, 1, {}).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(client.PReadAsync(FileHandle{}, UINT64_MAX, 1, count).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(client.PReadAsync(FileHandle{}, 0, kMaxRangeBytes + 1, count).code == KYTESTORE_REQUEST_TOO_LARGE);
+  CHECK(!client.PReadAsync(FileHandle{}, 0, 1, count).ok() && !replies);
   CHECK(file.Write(0, "data") == EBADF);
   size_t copied = 99;
   CHECK(file.CopyRangeTo(0, file, 10, 3, copied) == EBADF && copied == 0);

@@ -97,8 +97,11 @@ static Status Existing(const Sdk& sdk, const Config& c, const kytestore_lease_st
   FilesystemInfo info;
   auto s = Load(sdk, c.options.namespace_id, state.head, info);
   if (!s.ok()) return s;
-  if (Describe(c, {state.head.high, state.head.low}) != info)
-    return {KYTESTORE_CONFLICT, "mkfs cannot replace an existing NeoFS geometry"};
+  // Repeating mkfs validates caller-selected geometry. It must neither
+  // upgrade an old feature mask nor reject an otherwise identical volume.
+  auto requested = Describe(c, {state.head.high, state.head.low});
+  requested.symbolic_links = info.symbolic_links;
+  if (requested != info) return {KYTESTORE_CONFLICT, "mkfs cannot replace an existing NeoFS geometry"};
   Collect(sdk, c.options.namespace_id, state);
   out = info;
   return {};

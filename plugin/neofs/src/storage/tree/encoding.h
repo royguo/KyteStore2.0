@@ -7,7 +7,7 @@ namespace neofs::metadata {
 inline constexpr char kName = 32;  // User bindings follow the numeric tables and recovery indexes.
 inline Status TakeRecord(Inode table, std::string& bytes, Record& out) {
   if (Internal(table)) {
-    if (bytes.size() > kMaxFileBytes) return Corrupt();
+    if (bytes.size() > MetadataLimit(table)) return Corrupt();
     out = {table, false, std::move(bytes), true};
     return {};
   }

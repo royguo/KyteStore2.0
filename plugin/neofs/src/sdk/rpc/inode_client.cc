@@ -204,6 +204,10 @@ class InodeClient::Impl : public ReadTransport {
       result.status = binding.status;
       if (!binding.status.ok()) continue;
       const auto id = binding.entry.inode;
+      if (binding.entry.symlink) {
+        result.status = Error(KYTESTORE_UNSUPPORTED);
+        continue;
+      }
       if (binding.entry.directory) {
         result.status = Error(IsStriped(id) ? KYTESTORE_UNSUPPORTED : KYTESTORE_INVALID_ARGUMENT);
         continue;
@@ -276,7 +280,7 @@ class InodeClient::Impl : public ReadTransport {
           x.status = EditName({req.op, req.parent, req.batch[i].name, req.destination, req.batch[i].data});
       }
     }
-    if (req.op == Op::Create || req.op == Op::Mkdir || req.op == Op::MkdirStriped) return {};
+    if (req.op == Op::Create || req.op == Op::Symlink || req.op == Op::Mkdir || req.op == Op::MkdirStriped) return {};
     return Resolve(shard, req, result);
   }
   void Count(Op op, bool batch) const {
@@ -892,6 +896,26 @@ Status InodeClient::Mkdir(Inode parent, std::string_view name, Entry& out, Direc
     return Error(KYTESTORE_INVALID_ARGUMENT);
   auto op = layout == DirectoryLayout::kStriped ? Op::MkdirStriped : Op::Mkdir;
   return impl_ ? impl_->Component({op, parent, name}, &out) : Error(KYTESTORE_CLOSED);
+}
+Status InodeClient::Symlink(Inode parent, std::string_view name, std::string_view target, Entry& out) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (!ValidLinkTarget(target)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (!impl_->filesystem.symbolic_links) return Error(KYTESTORE_UNSUPPORTED);
+  Entry created;
+  auto s = impl_->Component({Op::Symlink, parent, name, 0, target}, &created);
+  if (!s.ok()) return s;
+  if (!created.symlink || created.size != target.size()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
+  out = std::move(created);
+  return {};
+}
+Status InodeClient::ReadLink(Inode parent, std::string_view name, std::string& target, Inode expected) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  std::string result;
+  auto s = impl_->Component({Op::ReadLink, parent, name, expected}, nullptr, &result);
+  if (!s.ok()) return s;
+  if (!ValidLinkTarget(result)) return Error(KYTESTORE_PROTOCOL_ERROR);
+  target = std::move(result);
+  return {};
 }
 Status InodeClient::CreateFile(Inode parent, std::string_view name, Entry& out, std::string_view data) const {
   if (data.size() > kMaxFileBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);

@@ -80,8 +80,8 @@ bool Intents::Blocks(const Request& r) const {
   // Batched name edits validate each item separately. A conflict on one
   // name must never fail a different SDK's operation in the same FIFO group.
   if (r.direct || !r.batch.empty() ||
-      (r.op != Op::Create && r.op != Op::Ingest && r.op != Op::Mkdir && r.op != Op::MkdirStriped &&
-       r.op != Op::Unlink && r.op != Op::Rmdir && !HasTargetName(r.op) &&
+      (r.op != Op::Create && r.op != Op::Symlink && r.op != Op::Ingest && r.op != Op::Mkdir &&
+       r.op != Op::MkdirStriped && r.op != Op::Unlink && r.op != Op::Rmdir && !HasTargetName(r.op) &&
        !(r.op == Op::OpenFile && (r.limit & kOpenCreate))))
     return false;
   return BlocksItem(r.op, r.parent, r.name, r.Bytes()) ||

@@ -51,7 +51,7 @@ struct Telemetry {
     std::atomic<uint64_t> micros{0};  // Aggregate end-to-end NM handling time.
     std::atomic<uint64_t> slow{0};    // Handlers taking at least 100 ms.
   };
-  std::array<Counter, static_cast<size_t>(Op::ReleaseData) + 1> rpc{};  // Zero is malformed or unknown.
+  std::array<Counter, static_cast<size_t>(kLastOperation) + 1> rpc{};  // Zero is malformed or unknown.
   std::atomic<int64_t> topology_ms{0};            // Last usable CO snapshot check, zero until checked, -1 on loss.
   std::atomic<uint64_t> topology_losses{0};       // Transitions into an unavailable CO view.
   std::atomic<uint64_t> maintenance_failures{0};  // Unsuccessful scheduled shard maintenance attempts.
@@ -71,7 +71,7 @@ struct Telemetry {
   static size_t Operation(std::string_view frame) {
     if (frame.size() <= sizeof(uint32_t)) return 0;
     const auto op = DecodeOperation(static_cast<uint8_t>(frame[sizeof(uint32_t)]));
-    return op <= Op::ReleaseData ? static_cast<size_t>(op) : 0;
+    return op <= kLastOperation ? static_cast<size_t>(op) : 0;
   }
   bool TopologyCurrent(int64_t now, uint32_t lease_ms) const {
     const auto last = topology_ms.load(std::memory_order_relaxed);

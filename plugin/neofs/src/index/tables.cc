@@ -77,7 +77,7 @@ Status Tables::Get(Table table, uint64_t id, uint64_t offset, std::string& value
   return {};
 }
 Status Tables::Put(Table table, uint64_t id, uint64_t offset, std::string value) {
-  if (value.size() > kMaxFileBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+  if (value.size() > MetadataLimit(table)) return Error(KYTESTORE_REQUEST_TOO_LARGE);
   return Set(table, NumberKey(id, offset), Record{table, false, std::move(value), true});
 }
 Status Tables::Drop(Table table, uint64_t id, uint64_t offset) {

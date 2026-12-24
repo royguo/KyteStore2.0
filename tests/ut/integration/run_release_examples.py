@@ -1,4 +1,4 @@
-"""Build the installed README and SDK guide examples and check their bytes on a live cluster."""
+"""Build the installed Blob SDK guide examples and check their bytes on a live cluster."""
 import json
 import os
 from pathlib import Path
@@ -38,12 +38,14 @@ def exercise_java(sdk, build, address, env):
 def exercise(server, sdk, work):
     docs = sdk / "share/doc/kytestore"
     guide = (docs / "sdk-examples.md").read_text()
-    readme = (server / "share/doc/kytestore/getting-started.md").read_text()
     examples = work / "examples"
     examples.mkdir()
-    for document, language, filename in ((guide, "c", "blob.c"), (guide, "cpp", "blob.cc"),
-                                         (guide, "cmake", "CMakeLists.txt"), (readme, "cpp", "random_read.cc")):
-        blocks = re.findall(rf"^```{language}\n(.*?)^```$", document, re.M | re.S)
+    # Each program can span several blocks, and two different programs use C++.
+    for section, language, filename in (("C11", "c", "blob.c"), ("C++17", "cpp", "blob.cc"),
+                                        ("Asynchronous random read", "cpp", "random_read.cc"),
+                                        ("Build and run", "cmake", "CMakeLists.txt")):
+        body = guide.partition(f"\n## {section}\n")[2].partition("\n## ")[0]
+        blocks = re.findall(rf"^```{language}\n(.*?)^```$", body, re.M | re.S)
         if not blocks:
             raise ValueError(f"installed documentation has no source for {filename}")
         (examples / filename).write_text("\n".join(blocks))

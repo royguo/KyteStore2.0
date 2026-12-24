@@ -262,6 +262,16 @@ def exercise(core, build, work, shards, installed, limited=False, fuse=False):
             other = start(1)
             binary = prefix / "bin/neofs_mount" if installed else build / "neofs_mount"
             check_mount(binary, build / "neofs_fuse_probe", cluster.address, work, env)
+            if "--fuse-pytorch" in sys.argv[3:]:
+                from smoke import check_training
+                check_training(binary, cluster.address, work, env)
+            # Rebuild both owners from Blob before checking the saved link
+            # target and data again through a fresh native client.
+            stop(other)
+            stop(owner)
+            owner = start(0, restart=1)
+            other = start(1, restart=1)
+            subprocess.run([build / "neofs_fuse_probe", "verify", cluster.address], env=env, check=True, timeout=90)
             stop(other)
             stop(owner)
             inspect(0, "clean", shards)
@@ -404,7 +414,7 @@ def exercise(core, build, work, shards, installed, limited=False, fuse=False):
 
 if __name__ == "__main__":
     core, build = [Path(p).resolve() for p in sys.argv[1:3]]
-    fuse = "--fuse-only" in sys.argv[3:]
+    fuse = "--fuse-only" in sys.argv[3:] or "--fuse-pytorch" in sys.argv[3:]
     counts = (2,) if fuse or "--tail-only" in sys.argv[3:] else (6,) if "--takeover-only" in sys.argv[3:] else (1, 2, 4, 6)
     for count in counts:
         with tempfile.TemporaryDirectory(prefix="neofs-") as tmp:

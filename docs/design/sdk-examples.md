@@ -1,6 +1,6 @@
 # Blob SDK examples
 
-These programs use the installed C11 and C++17 interfaces. Each writer publishes a message with SyncBlobMeta and reads it through a handle opened before the write. The release smoke test builds the examples and verifies their output against a running cluster. [SDK contract](sdk.md) · [Local cluster setup](../../README.md#deploy-a-single-node-cluster)
+These programs use the installed C11 and C++17 interfaces. Each writer publishes a message with `SyncBlobMeta` and reads it through a handle opened before the write. The release smoke test builds the examples and verifies their output against a running cluster. For local cluster setup, see `docs/design/quickstart.md` in the server package. [SDK contract](sdk.md)
 
 ## C11
 
@@ -226,9 +226,60 @@ int main(int argc, char **argv) {
 
 </details>
 
+## Asynchronous random read
+
+Save this C++17 example as `random_read.cc`. It reads two bytes at randomly selected offsets in an existing Blob with one `MultiPReadAsync` call. Pass the Coordinator endpoints and a Blob name. The program prints each offset and its byte value.
+
+```cpp
+#include <kytestore/cpp/sdk.h>
+
+#include <future>
+#include <iostream>
+#include <random>
+#include <utility>
+
+class Completion final : public kytestore::BlobCompletion {
+ public:
+  std::promise<kytestore::Status> result;
+  void Done(kytestore::Status status) noexcept override {
+    auto signal = std::move(result);
+    signal.set_value(std::move(status));
+  }
+};
+
+int main(int argc, char** argv) {
+  if (argc != 3) return 2;
+  kytestore::Sdk sdk;
+  kytestore::BlobId id{};
+  kytestore::BlobStat stat{};
+  kytestore::BlobHandle reader;
+  auto s = sdk.Initialize({argv[1]});
+  if (s.ok()) s = sdk.LookupBlobId(argv[2], id);
+  if (s.ok()) s = sdk.StatBlob(id, stat);
+  if (s.ok()) s = sdk.OpenBlob(id, kytestore::BlobOpenMode::ReadOnly, reader);
+  if (!s.ok()) return 1;
+  if (stat.first_valid_offset == stat.used_size_bytes) return 0;
+
+  std::random_device rng;
+  std::uniform_int_distribution<uint64_t> pick(stat.first_valid_offset, stat.used_size_bytes - 1);
+  unsigned char bytes[2]{};
+  kytestore::BlobReadRange ranges[] = {{pick(rng), &bytes[0], 1, 0, {}}, {pick(rng), &bytes[1], 1, 0, {}}};
+  Completion done;
+  auto finished = done.result.get_future();
+  s = reader.MultiPReadAsync(ranges, 2, done);
+  if (!s.ok()) return 1;  // Only admitted requests deliver a callback.
+  if (!finished.get().ok()) return 1;
+  for (size_t i = 0; i < 2; ++i) {
+    if (ranges[i].bytes_read != 1) return 1;  // The retained range may have changed since StatBlob.
+    std::cout << ranges[i].offset << ' ' << static_cast<unsigned>(bytes[i]) << '\n';
+  }
+}
+```
+
+
 ## Build and run
 
-To build the random reader on its own, save the example as `random_read.cc` next to this `CMakeLists.txt`. [README random-read example](../../README.md#asynchronous-random-read)
+To build the [random reader](#asynchronous-random-read) on its own, save this `CMakeLists.txt` next to `random_read.cc`.
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)

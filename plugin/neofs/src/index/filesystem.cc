@@ -118,6 +118,12 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct, bool locate) {
       }
       return;
     }
+    if (f.symlink && op == Op::Read) {
+      (target.status ? *target.status : failure) = Error(KYTESTORE_UNSUPPORTED);
+      e = {};
+      return;
+    }
+    e.symlink = f.symlink;
     e.size = f.size;
     e.nlink = f.nlink;
     f.times.Describe(e);
@@ -271,7 +277,9 @@ Status FileSystem::Single(const Request& r, Reply& out) {
   }
   if (r.op == Op::Write) {
     const Files::Contents input{id, r.data};
-    auto s = files.Assign({&input, 1}, Op::Write);
+    FileView original;
+    auto s = files.PrepareReplacement(id, original);
+    if (s.ok()) s = files.Assign({&input, 1}, Op::Write, {&original, 1});
     return s.ok() ? t.Stage(config_.capacity) : s;
   }
   if (r.op == Op::Lookup && !r.token) {
@@ -282,6 +290,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       if (!DecodeInode(row, file)) return Error(KYTESTORE_CORRUPTION);
       if (!file.nlink) return Error(KYTESTORE_NOT_FOUND);
       out.entries.push_back({r.name, id, false, file.size, file.nlink});
+      out.entries.back().symlink = file.symlink;
       file.times.Describe(out.entries.back());
       return Status{};
     });
@@ -290,6 +299,15 @@ Status FileSystem::Single(const Request& r, Reply& out) {
   auto s = files.Load(id, file);
   if (!s.ok()) return s;
   if (!file.nlink && !r.token) return Error(KYTESTORE_NOT_FOUND);
+  if (r.op == Op::ReadLink) {
+    // A name may have been rebound between FUSE LOOKUP and READLINK. Only
+    // the inode owner may supply the target for the original lookup.
+    if (r.destination && id != r.destination) return Error(KYTESTORE_CLOSED);
+    if (!file.symlink) return Error(KYTESTORE_INVALID_ARGUMENT);
+    out.data = std::move(file.small);
+    return {};
+  }
+  if (file.symlink) return Error(KYTESTORE_UNSUPPORTED);
   if (WriterLeaseOp(r.op)) return InspectWriters(t, id, r, out);
   if (r.op == Op::Lookup) {
     // An open lease still pins this identity after replacement or unlink.
@@ -375,6 +393,8 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
   auto next = journal_.Next();
   std::vector<BatchResult> results(n);
   std::vector<Files::Contents> writes;
+  std::vector<FileView> originals;
+  if (r.op == Op::Write) originals.reserve(n);
   folly::F14ValueMap<Inode, size_t> replaced;
   if (r.op != Op::Unlink) writes.reserve(n);
   if (r.op != Op::Create && many) {
@@ -450,17 +470,28 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
         if (!s.ok()) return s;
         // All rows in this edit are whole-file overwrites. A repeated
         // destination has no intervening reader, so store only its last value.
-        auto [pos, added] = replaced.try_emplace(id, writes.size());
-        if (added)
-          writes.push_back({id, bytes});
-        else
+        if (auto pos = replaced.find(id); pos != replaced.end()) {
           writes[pos->second].bytes = bytes;
+          continue;
+        }
+        // A link rejects only its own row, even if an unrelated SDK's
+        // replacement shares this owner's batch. The inode is prefetched.
+        FileView old;
+        s = files.PrepareReplacement(id, old);
+        if (s.code == KYTESTORE_UNSUPPORTED) {
+          result.status = s;
+          continue;
+        }
+        if (!s.ok()) return s;
+        replaced.emplace(id, writes.size());
+        originals.push_back(old);
+        writes.push_back({id, bytes});
       }
     }
     if (!s.ok()) return s;
   }
   if (!writes.empty()) {
-    s = files.Assign(writes, r.op);
+    s = files.Assign(writes, r.op, originals);
     if (!s.ok()) return s;
   }
   s = t.Stage(config_.capacity);
@@ -478,7 +509,8 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
 Status FileSystem::EditDirectory(const Request& r, Reply& out) {
   if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
   if (r.op == Op::CheckDirectory) return {};
-  if (r.op != Op::Rmdir && r.op != Op::Mkdir && r.op != Op::MkdirStriped) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.op != Op::Rmdir && r.op != Op::Mkdir && r.op != Op::MkdirStriped && r.op != Op::Symlink)
+    return Error(KYTESTORE_INVALID_ARGUMENT);
   Tables t(journal_, Tables::Access::Edit, Now());
   const Record* row;
   auto key = Key(r.name);
@@ -508,6 +540,21 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
   if (sequence >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
   auto id = (sequence << 16) | config_.shard | (striped ? kStriped : 0);
   const auto times = Times::New(t.EditTime());
+  if (r.op == Op::Symlink) {
+    if (!config_.symbolic_links) return Error(KYTESTORE_UNSUPPORTED);
+    // Publish the name and the complete target in a single ordinary WAL edit.
+    // Targets are opaque, may dangle, and never allocate a data extent.
+    FileView link{r.Bytes().size(), times, r.Bytes(), {}, 1, true};
+    s = t.Put(kInodes, id, 0, link.Encode());
+    if (s.ok()) s = t.Set(r.parent, std::move(key), Record{id, false, {}});
+    if (s.ok()) s = t.Stage(config_.capacity);
+    if (!s.ok()) return s;
+    journal_.AdvanceTo(sequence + 1);
+    out.entries.push_back({r.name, id, false, link.size, 1});
+    out.entries.back().symlink = true;
+    times.Describe(out.entries.back());
+    return {};
+  }
   s = t.Put(kDirectoryTimes, id, 0, times.EncodeDirectory());
   if (s.ok()) s = t.Set(r.parent, std::move(key), Record{id, true, {}});
   if (s.ok()) s = t.Stage(config_.capacity);
@@ -532,7 +579,7 @@ Status FileSystem::Apply(const Request& r, Reply& out, ChangedInodes* published)
   }
   auto valid = Validate(r, config_.shard, config_.options.shard_count);
   if (!valid.ok()) return valid;
-  if (r.op >= Op::AllocateData) return DataRequest(r, out, published);
+  if (DataOperation(r.op)) return DataRequest(r, out, published);
   if ((Mutates(r.op) || r.op == Op::CheckDirectory) && intents_.Blocks(r)) return Error(KYTESTORE_BUSY);
   if (r.op == Op::SyncTokens) return {};  // The FIFO leader stamps the committed group.
   if (r.op == Op::RenewFile && !r.batch.empty()) return RenewBatch(r, out);

@@ -1,5 +1,7 @@
 #include "sdk/io/read_queue.h"
 
+#include <cstdio>
+
 #include "components/batch_index.h"
 #include "sdk/io/ranges.h"
 #include "sdk/io/read_window.h"
@@ -35,7 +37,15 @@ void ReadQueue::Job::Publish() {
     one->set_value({std::move(status), std::move(data)});
   else if (auto* many = std::get_if<std::promise<ReadBatchResult>>(&completion))
     many->set_value({std::move(status), std::move(rows)});
-  else {
+  else if (auto* done = std::get_if<Client::ReadCallback>(&completion)) {
+    // The queue released admission before publication. A throwing consumer
+    // must not strand the rest of the completed batch.
+    try {
+      (*done)({std::move(status), std::move(data)});
+    } catch (...) {
+      std::fputs("NeoFS read callback threw an exception\n", stderr);
+    }
+  } else {
     auto* caller = std::get<Waiter*>(completion);
     std::lock_guard lock(caller->mutex);
     caller->row.emplace(ReadResult{std::move(status), std::move(data)});
@@ -139,6 +149,13 @@ std::future<ReadResult> ReadQueue::Handle(OpenToken handle, uint64_t offset, uin
   job.handle = handle;
   job.point = {{}, offset, length};
   return Submit<ReadResult>(std::move(job), DirectoryHandle{}, 0);
+}
+void ReadQueue::Handle(OpenToken handle, uint64_t offset, uint32_t length, Client::ReadCallback done) {
+  Job job(Kind::Handle);
+  job.handle = handle;
+  job.point = {{}, offset, length};
+  job.completion = std::move(done);
+  Enqueue(std::move(job), DirectoryHandle{}, 0);
 }
 std::future<ReadBatchResult> ReadQueue::Files(DirectoryRef parent, const std::vector<std::string>& names,
                                               ReadOrder order) {

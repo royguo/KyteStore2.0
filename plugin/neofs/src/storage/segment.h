@@ -37,6 +37,7 @@ struct Config {
   uint32_t gc_ms = 1000;        // Delay between background maintenance ticks. Zero disables periodic cleaning.
   bool verify_on_open = false;  // Audit all forward data references before the first publication.
   bool deltas = true;           // Allow persisted KyteTree delta pages between consolidations.
+  bool symbolic_links = true;   // Inode format capability selected at mkfs, never a mount option.
   bool pack_on_open = false;    // Repack the shard into an ordered checkpoint generation at mount.
   uint64_t capacity_bytes = 0;  // Advisory filesystem limit. Never participates in admission.
   uint32_t segments = 8;        // Repack threshold in generations and maximum idle Data Blob readers.

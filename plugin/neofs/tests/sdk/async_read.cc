@@ -1,4 +1,5 @@
 #include <array>
+#include <atomic>
 #include <future>
 #include <stdexcept>
 
@@ -363,6 +364,42 @@ static void HandleGroups() {
   CHECK(stats.read_groups == 4 && stats.queue_rejected == 0);
 }
 
+// Fill the queue behind one suspended call. A rejected submission can
+// complete inline. A failed callback must not prevent the next reply.
+static void HandleCallbacks() {
+  sdk::internal::InodeClient ops;
+  auto limits = QueueLimits(1, 64u << 20);
+  limits.settings.async_read_depth = 4;
+  kytestore::BlobSdkEvent resume;
+  std::promise<void> entered;
+  std::atomic<unsigned> replies = 0;
+  {
+    sdk::internal::ReadQueue queue(OneWorker(), ops, limits, 1, [&](DirectoryRef, Inode&) -> Status {
+      entered.set_value();
+      CHECK(resume.WaitFor(std::chrono::seconds(5)).ok());
+      return Error(KYTESTORE_NOT_FOUND);
+    });
+    auto gate = queue.Point("/gate", "blocked", 0, 1, false);
+    entered.get_future().wait();
+    for (unsigned n = 0; n < 3; ++n) {
+      queue.Handle({65536, 1}, n * 4096, 4096, [&, n](ReadResult result) {
+        CHECK(result.status.code == KYTESTORE_CLOSED && result.data.empty());
+        CHECK(!(replies.fetch_or(1u << n) & (1u << n)));
+        if (!n) throw std::runtime_error("callback");
+      });
+    }
+    queue.Handle({65536, 1}, 0, 1, [&](ReadResult result) {
+      CHECK(result.status.code == KYTESTORE_BUSY && result.data.empty());
+      CHECK(replies.fetch_or(8) == 0);
+    });
+    CHECK(replies == 8);
+    resume.Signal();
+    CHECK(gate.get().status.code == KYTESTORE_NOT_FOUND);
+    // No explicit wait here. Destruction must drain all accepted jobs.
+  }
+  CHECK(replies == 15);
+}
+
 static void SmallReadLimits() {
   using sdk::internal::SmallHandleBatch;
   auto settings = QueueLimits(3, 64u << 20).settings;
@@ -518,6 +555,7 @@ int main() {
   neofs::test::MappedWindow();
   neofs::test::Suspend();
   neofs::test::HandleGroups();
+  neofs::test::HandleCallbacks();
   neofs::test::SmallReadLimits();
   neofs::test::HandleWidth(neofs::sdk::kMaxFileBytes, 3);
   neofs::test::HandleWidth(neofs::sdk::kMaxFileBytes + 1, 1);
