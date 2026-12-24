@@ -19,7 +19,11 @@ inline Status ReceiveShard(uint64_t sender, std::string_view frame, uint16_t cou
     ++telemetry.unmounted;
     return Error(KYTESTORE_UNAVAILABLE);
   }
-  const bool trusted = IsParticipantCommand(frame) && coordinator(sender);
+  const bool trusted = IsParticipantCommand(frame);
+  if (trusted) {
+    auto s = coordinator(sender);
+    if (!s.ok()) return s;
+  }
   return dispatch(id, local->service, trusted);
 }
 }  // namespace neofs

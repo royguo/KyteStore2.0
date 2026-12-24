@@ -24,7 +24,7 @@ class FileSystem final : public Directory {
     time_ = &time;
   }
   Status Open(PublishedPrefix expected = {});
-  const auto& PendingAtOpen(size_t slot) const { return recovery_[slot]; }
+  const auto& PendingAtOpen() const { return recovery_; }
   // Only the FIFO leader may check this. A transaction needs its own
   // prepare/apply/release commands to keep making progress.
   bool BlockedByGlobalEdit(Op op) const { return intents_.Global() && op != Op::Transaction && op != Op::Stats; }
@@ -50,6 +50,7 @@ class FileSystem final : public Directory {
   Status Ingest(const Request&, Reply&);
   Status Single(const Request&, Reply&);
   Status RangeBatch(std::span<const Request* const>, Reply&);
+  Status ReadNames(std::span<const Request* const>, Reply&);
   Status ReadRanges(std::span<const Request* const>, Reply&);
   Status Describe(Reply&, Op, bool direct = false, bool locate = false);
   Status Batch(const Request&, Reply&);
@@ -83,12 +84,14 @@ class FileSystem final : public Directory {
   components::LeaseClock* time_ = &local_time_;  // Service clock outlives journal replacements.
   Position expiration_cursor_;                   // Next open-file leaf to visit. Recovery may safely reset it.
   Status Participate(const Request&, Reply&);
-  Status StageNamespaceEdit(const NamespaceEdit&, bool preview);
+  Status BuildNamespaceEdit(Tables&, const NamespaceEdit&, bool preview, uint64_t admission);
+  Status PublishNamespaceEdit(const NamespaceEdit&);
   // One source binding per unresolved decision at service startup. No completed history.
-  std::array<std::optional<directory_transaction::Binding>, kEditSlots> recovery_{};
-  directory_transaction::Intents intents_;  // FIFO-owned, restored before accepting peer traffic.
-  unsigned release_turns_ = 0;              // Consecutive expiry and unlink edits since data GC last ran.
-  gc::Progress gc_;                         // Disposable scan hints and the commit boundary of this owner.
-  DataLog data_;                            // Immutable file ranges referenced by the metadata head.
+  transaction::Pending recovery_{};                       // Bootstrap hints from shard zero's decision rows.
+  transaction::Participant participant_;                  // All protocol state expires with this FIFO.
+  directory_transaction::Intents intents_{participant_};  // FIFO-owned, restored before accepting peer traffic.
+  unsigned release_turns_ = 0;                            // Consecutive expiry and unlink edits since data GC last ran.
+  gc::Progress gc_;  // Disposable scan hints and the commit boundary of this owner.
+  DataLog data_;     // Immutable file ranges referenced by the metadata head.
 };
 }  // namespace neofs

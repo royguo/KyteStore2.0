@@ -10,6 +10,7 @@
 #include "server/reader_history.h"
 #include "server/telemetry.h"
 #include "server/wal_budget.h"
+#include "transaction/manager.h"
 
 namespace neofs {
 class Service {
@@ -28,7 +29,7 @@ class Service {
         policy_(c.capacity < 2 * kSegmentIoBytes ? kMaxBatch : c.commit_items, c.commit_bytes, c.read_group_items,
                 budget && c.capacity >= 2 * kSegmentIoBytes ? WalBudget::GroupItems(budget->Bytes()) : 0) {}
   using ConfirmRemote = std::function<Status(Inode)>;
-  using SendCommand = std::function<Status(uint16_t, const Request&, Reply&)>;
+  using SendCommand = transaction::Exchange;
   Status Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchange = {});
   // The manager holds one shared reference per call. Withdraw closes
   // admission without waiting for storage or a suspended peer confirmation.
@@ -43,25 +44,7 @@ class Service {
  private:
   Status Submit(Job&, bool* contended = nullptr);
   Status Exchange(uint16_t shard, const Request&, Reply&);
-  Status Save(const NamespaceEdit&);
-  Status Finish(NamespaceEdit&);
-  // Caller owns one coordinator slot through decision recovery and participant release.
-  Status Coordinate(size_t slot, const Request*, Inode expected = 0, uint32_t admission = 0);
-  Status Broadcast(const NamespaceEdit&, Phase, uint32_t admission = 0);
-  // Decision ownership crosses RPC and journal waits. A second coroutine
-  // on the same OS thread must be able to try the slot without reentering
-  // a native mutex. Contention is reported before the first participant.
-  struct SlotGate {
-    bool try_lock() noexcept { return !busy.test_and_set(std::memory_order_acquire); }
-    void unlock() noexcept { busy.clear(std::memory_order_release); }
-    std::atomic_flag busy{};  // Protects one pending binding through release.
-  };
-  struct CoordinatorSlot {
-    SlotGate gate;  // Try only, never park a peer behind another edit.
-    // Source name of an unresolved decision, cleared only after durable release.
-    std::optional<directory_transaction::Binding> pending;
-  };
-  std::array<CoordinatorSlot, kEditSlots> edits_;  // Slot zero orders moves, the others serve concurrent removals.
+  std::unique_ptr<transaction::TransactionManager> transactions_;  // Only the shard-zero grant owns decisions.
   components::Fanout helpers_;  // One NM-wide reservation counter for reads and transaction participants.
   SendCommand exchange_;        // Authenticated NM peer calls. Immutable after Start.
   bool Recover(const Status& reason, PublishedPrefix expected);

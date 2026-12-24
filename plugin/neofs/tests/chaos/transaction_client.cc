@@ -1,6 +1,7 @@
 // Fresh SDK processes for both the mutating request and the read-only
 // oracle. No mutation is retried after a lost receipt.
 #include <chrono>
+#include <cstdlib>
 #include <string>
 
 #include "../check.h"
@@ -18,10 +19,18 @@ std::string Path(Client& client, uint16_t shard, std::string stem) {
 }
 
 struct Scenario {
-  Client& c;
-  std::string op, src, dst, keep;
-  const std::string bytes = std::string(4096, 'x');
-  const std::string previous = std::string(4096, 'y');
+  static std::string Content(std::string identity, char fill) {
+    // Detect a wrong extent even when every source has the same size.
+    identity.resize(4096, fill);
+    return identity;
+  }
+  Client& c;                                       // Fresh instance for each mutation or observation.
+  std::string op;                                  // Operation under test.
+  std::string src;                                 // Original binding and stable test-case identifier.
+  std::string dst;                                 // Destination or alias.
+  std::string keep;                                // Surviving hard link or destination parent.
+  const std::string bytes = Content(src, 'x');     // Payload retained after success.
+  const std::string previous = Content(src, 'y');  // Independent victim payload.
 
   void Seed() {
     Entry first, old, child;
@@ -130,13 +139,19 @@ void Run(int argc, char** argv) {
     t.Observe();
   else if (action == "seed")
     t.Seed();
-  else if (action == "issue") {
+  else if (action == "issue" || action == "ack") {
     const auto start = std::chrono::steady_clock::now();
     auto s = t.Execute();
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
     std::printf(R"({"event":"result","status":"%s","cause":"%s","us":%lld})"
                 "\n",
                 kytestore_status_label(s.code), kytestore_status_label(s.cause_code), static_cast<long long>(us));
+    // Let the harness kill all owners immediately after a successful
+    // response. No SDK close, destructor or retry may complete the edit.
+    if (action == "ack") {
+      CHECK(std::fflush(stdout) == 0);
+      std::_Exit(0);
+    }
   } else {
     CHECK(argc == 10 && (action == "committed" || action == "aborted"));
     t.Verify(action == "committed", std::stoull(argv[7]), std::stoull(argv[8]), std::stoull(argv[9]));

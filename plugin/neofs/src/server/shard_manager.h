@@ -14,6 +14,7 @@
 #include "shard_routes.h"
 #include "space/registry.h"
 #include "storage/blob.h"
+#include "transaction/authority.h"
 
 namespace neofs {
 // The ownership coroutine changes placement. Peer workers take a reference to just
@@ -61,16 +62,17 @@ class ShardManager {
   std::deque<Notice> notices_;  // Only the ownership coroutine. Retry after a CO outage.
   void Isolate(uint16_t id, uint64_t fence, const char* reason, kytestore_status_t error);
   void Maintain(uint16_t id, Shard& shard);
-  const kytestore::Sdk& sdk_;          // One Blob client and one memory budget for the process.
-  const Config& config_;               // Resolved geometry and total cache budget.
-  const NodeOptions& node_;            // Validated, sorted preferred shards.
-  WalBudget wal_;                      // Shared admission for every local owner.
-  kytestore::BlobSdkRuntime runtime_;  // Borrowed from sdk_ once at Open, also used for local metrics.
-  components::Fanout helpers_;         // Constructed once, shared by every preferred and takeover shard.
-  kytestore::PeerConnection peer_;     // One CO registration and listener on runtime_.
-  ShardLeases leases_;                 // One MS renewal worker for all acquired shards.
-  ShardRoutes routes_;                 // Same resolver as SDK foreground requests.
-  kytestore::PeerInfo info_{};         // Stable identity after successful Open.
+  const kytestore::Sdk& sdk_;                        // One Blob client and one memory budget for the process.
+  const Config& config_;                             // Resolved geometry and total cache budget.
+  const NodeOptions& node_;                          // Validated, sorted preferred shards.
+  WalBudget wal_;                                    // Shared admission for every local owner.
+  kytestore::BlobSdkRuntime runtime_;                // Borrowed from sdk_ once at Open, also used for local metrics.
+  components::Fanout helpers_;                       // Constructed once, shared by every preferred and takeover shard.
+  kytestore::PeerConnection peer_;                   // One CO registration and listener on runtime_.
+  ShardLeases leases_;                               // One MS renewal worker for all acquired shards.
+  transaction::CoordinatorFence coordinator_fence_;  // Shared by local transaction participants only.
+  ShardRoutes routes_;                               // Same resolver as SDK foreground requests.
+  kytestore::PeerInfo info_{};                       // Stable identity after successful Open.
   // A Photon handler can yield while another handler enters on the same
   // thread. Only serialize admission and retirement, never an RPC.
   std::mutex admission_;                        // Protects accepting_ and active_.

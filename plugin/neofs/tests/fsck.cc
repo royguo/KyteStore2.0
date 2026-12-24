@@ -251,12 +251,12 @@ void CrossShard() {
     OK(t.Put(kInodes, file, 0, f.Encode()));
   });
   CHECK(src.Check(Result::Clean).checked == 2);
-  directory_transaction::Receipt pending;
+  transaction::Receipt pending;
   pending.serial = 1;
-  pending.lock = directory_transaction::Lock::Prepared;
+  pending.lock = transaction::Lock::Prepared;
   Edit(right, b, [&](Tables& t) { OK(t.Put(kTransactions, kParticipant, 0, pending.Encode())); });
   CHECK(src.Check(Result::RecoveryRequired).transactions == 1);
-  pending.lock = directory_transaction::Lock::Released;
+  pending.lock = transaction::Lock::Released;
   Edit(right, b, [&](Tables& t) { OK(t.Put(kTransactions, kParticipant, 0, pending.Encode())); });
   src.Check(Result::Clean);
   Edit(right, b, [&](Tables& t) { OK(t.Put(kTransactions, kParticipant, 0, "invalid")); });

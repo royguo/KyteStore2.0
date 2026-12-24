@@ -26,7 +26,7 @@ flags+=(-isystem third_party/folly -DFOLLY_NO_CONFIG=1 -DFOLLY_HAVE_WEAK_SYMBOLS
 if [[ $sanitizers == *address* ]]; then flags+=(-DFOLLY_LIBRARY_SANITIZE_ADDRESS=1); fi
 objects=()
 sources=("${folly_sources[@]/#/third_party/folly/}" src/sdk/io/local_file.cc
-         src/format/superblock.cc src/protocol.cc src/index/*.cc src/index/directory_transaction/*.cc src/gc/*.cc
+         src/format/superblock.cc src/protocol.cc src/index/*.cc src/index/directory_transaction/*.cc src/transaction/*.cc src/gc/*.cc
          src/storage/tree/*.cc src/storage/{commit,content,data,data_blob_manager,journal,segment}.cc)
 for source in "${sources[@]}"; do
     object="$build/${source//\//_}.o"
@@ -46,12 +46,21 @@ if [[ -f "$sdk/libs/libkytestore_sdk.so" ]]; then sdk_lib="$sdk/libs"; fi
 sdk_dispatch=("$build/sdk_fanout.o" -L"$sdk_lib" "-Wl,-rpath,$sdk_lib" -lkyte_tree -lkytestore_sdk)
 "$compiler" "${flags[@]}" tests/sdk/rename.cc "$build/src_protocol.cc.o" "${sdk_dispatch[@]}" -o "$build/rename"
 "$build/rename"
-"$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/wal.cc src/server/transaction.cc "${objects[@]}" \
+"$compiler" "${flags[@]}" tests/service.cc src/server/service.cc src/server/wal.cc "${objects[@]}" \
     "${sdk_dispatch[@]}" -o "$build/service"
 timeout 60 "$build/service"
-"$compiler" "${flags[@]}" tests/directory_transaction.cc src/server/service.cc src/server/wal.cc src/server/transaction.cc \
+"$compiler" "${flags[@]}" tests/directory_transaction.cc src/server/service.cc src/server/wal.cc \
     "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/directory-transaction"
 timeout 60 "$build/directory-transaction"
+for part in manager participant; do
+    "$compiler" "${flags[@]}" "tests/transaction/$part.cc" "${objects[@]}" "${sdk_dispatch[@]}" \
+        -o "$build/transaction-$part"
+    timeout 60 "$build/transaction-$part"
+done
+"$compiler" "${flags[@]}" tests/transaction_recovery.cc src/server/service.cc src/server/wal.cc \
+    "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/transaction-recovery"
+timeout 60 "$build/transaction-recovery"
+timeout 60 "$build/transaction-recovery" --visibility
 "$compiler" "${flags[@]}" tests/sdk/filesystem_contract.cc src/sdk/lease/token_renewal.cc \
     "${objects[@]}" "${sdk_dispatch[@]}" -o "$build/hdfs_contract"
 timeout 30 "$build/hdfs_contract"

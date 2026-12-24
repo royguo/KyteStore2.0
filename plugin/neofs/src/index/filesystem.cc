@@ -6,6 +6,46 @@
 #include "index/probe.h"
 
 namespace neofs {
+Status FileSystem::Open(PublishedPrefix expected) {
+  auto s = journal_.Recover(
+      parents_, expected, [this] { return config_.verify_on_open ? gc::VerifyCatalog(journal_, config_) : Status{}; });
+  if (!s.ok()) return s;
+  s = RecoverWriters();
+  if (!s.ok()) return s;
+  Tables t(journal_);
+  s = participant_.Restore(t, config_, recovery_);
+  if (!s.ok()) return s;
+  std::vector<std::pair<uint64_t, std::string>> rows;
+  uint64_t start = 0;
+  do {
+    rows.clear();
+    s = t.Scan(kTransactions, kFrozen, start, rows, kMaxBatch);
+    if (!s.ok()) return s;
+    for (const auto& [id, bytes] : rows) {
+      NamespaceEdit m;
+      if (!m.Decode(bytes, config_.options.shard_count) || m.edit.op != Op::FreezeDirectory ||
+          m.state != Decision::Committed || m.source != id ||
+          !m.Participates(config_.shard, config_.options.shard_count) ||
+          !intents_.Freeze(id, {m.edit.parent, m.edit.name}))
+        return Error(KYTESTORE_CORRUPTION);
+      if (id == UINT64_MAX) return {};
+      start = id + 1;
+    }
+  } while (rows.size() == kMaxBatch);
+  // Service startup can finish while MS is still fencing an old SDK.
+  // Process short tails now and yield the rest to normal maintenance.
+  if (!intents_.Global()) {
+    for (unsigned i = 0; i < 8 && !journal_.blobs.writing.empty(); ++i) {
+      bool changed = false;
+      s = RecoverStreams(changed);
+      if (!s.ok() || !changed) return s;
+      s = Commit(0);
+      if (!s.ok()) return s;
+    }
+  }
+  return {};
+}
+
 Status FileSystem::Commit(uint32_t mutations) {
   // Keep the data buffers stable through the journal's publication barrier. On any error the group
   // drains before the service can destroy this filesystem and reopen the previous confirmed prefix.
@@ -122,12 +162,17 @@ Status FileSystem::ReadGroup(std::span<const Request* const> requests, Reply& ou
   if (intents_.Global()) return Error(KYTESTORE_BUSY);
   if (!requests.empty() && requests.front()->op == Op::PRead) return ReadRanges(requests, out);
   if (!requests.empty() && requests.front()->op == Op::ReadRanges) return RangeBatch(requests, out);
+  auto s = ReadNames(requests, out);
+  if (!s.ok() || requests.front()->limit == kLookupIdentity) return s;
+  return Describe(out, requests.front()->op, false, requests.front()->locate);
+}
+Status FileSystem::ReadNames(std::span<const Request* const> requests, Reply& out) {
   auto s = Directory::ReadGroup(requests, out);
   if (!s.ok()) return s;
-  if (requests.front()->op == Op::Lookup && intents_.Replacing(requests.front()->parent)) {
+  if (intents_.NamePending(requests.front()->parent)) {
     size_t i = 0;
     auto check = [&](const std::string& name) {
-      if (intents_.Replacing(requests.front()->parent, &name)) out.results[i] = {Error(KYTESTORE_BUSY), {}, {}};
+      if (intents_.NamePending(requests.front()->parent, &name)) out.results[i] = {Error(KYTESTORE_BUSY), {}, {}};
       ++i;
     };
     for (auto* request : requests) {
@@ -137,12 +182,10 @@ Status FileSystem::ReadGroup(std::span<const Request* const> requests, Reply& ou
         for (const auto& row : request->batch) check(row.name);
     }
   }
-  if (requests.front()->limit == kLookupIdentity) return s;
-  return Describe(out, requests.front()->op, false, requests.front()->locate);
+  return {};
 }
 Status FileSystem::Single(const Request& r, Reply& out) {
-  if (!r.direct && (r.op == Op::Lookup || r.op == Op::SetTimes) && intents_.Replacing(r.parent, &r.name))
-    return Error(KYTESTORE_BUSY);
+  if (!r.direct && intents_.NamePending(r.parent, &r.name)) return Error(KYTESTORE_BUSY);
   auto access = Mutates(r.op) ? Tables::Access::Edit : Tables::Access::Point;
   if (r.op == Op::PRead && r.limit > kMaxFileBytes) access = Tables::Access::Scan;
   Tables t(journal_, access, Mutates(r.op) ? Now() : 0);
@@ -514,7 +557,7 @@ Status FileSystem::Apply(const Request& r, Reply& out, ChangedInodes* published)
   if (r.op == Op::List) {
     // An empty index is also the on-disk state of a removed directory.
     if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
-    if (intents_.Replacing(r.parent)) return Error(KYTESTORE_BUSY);
+    if (intents_.NamePending(r.parent)) return Error(KYTESTORE_BUSY);
     auto s = List(r, out);
     return s.ok() ? Describe(out, Op::Lookup) : s;
   }

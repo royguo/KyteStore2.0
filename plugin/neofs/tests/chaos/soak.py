@@ -388,7 +388,7 @@ def main():
     parser.add_argument("--read-workers", type=int, default=0, help="read queue coroutines for --read-failover")
     parser.add_argument("--caller-retry", action="store_true",
                         help="retry transient reads in the test application for up to 15 seconds")
-    parser.add_argument("--transactions", choices=("slot", "handoff", "visibility"),
+    parser.add_argument("--transactions", choices=("slot", "handoff", "visibility", "acknowledged"),
                         help="isolate an edit participant or crash the coordinator during cross-shard edits")
     parser.add_argument("--shard-handoff", action="store_true",
                         help="withdraw one position on two live NMs, verify cold takeover and preferred handback")

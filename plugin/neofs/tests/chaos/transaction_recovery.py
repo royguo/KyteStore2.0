@@ -85,7 +85,7 @@ def exercise_transactions(args, stack, work, env, cluster, budget, stop):
             if kind != "seed" or not row["inode"]:
                 raise RuntimeError(f"missing seed for {case}")
             checks[case] = [(row["inode"], row["victim"], row["child"]), False]
-        elif action == "issue":
+        elif action in ("issue", "ack"):
             if kind != "result":
                 raise RuntimeError(f"missing result for {case}")
             event("issue", tag=tag, op=op, shards=[a, b], **row)
@@ -217,6 +217,56 @@ def exercise_transactions(args, stack, work, env, cluster, budget, stop):
             arm(0, "watch", "release", 4)
             wait("alias count applied", lambda: log(0).count("txn fault watch phase=release") > seen)
             verify(case)
+
+    def acknowledged():
+        # One externally observed OK per fault. The oracle survives outside
+        # the cluster. It never repairs state by reissuing a failed mutation.
+        ops = ("rename", "replace", "link", "unlink", "directory", "rmdir")
+        cases = [(op, "ack-" + op, 2, 4) for op in ops]
+        for case in cases:
+            client("seed", case)
+        for i, case in enumerate(cases):
+            before = [grant(s // 2, s)[1] for s in range(6)]
+            result = client("ack", case)
+            if result["status"] != "ok":
+                raise RuntimeError(f"no positive acknowledgement for {case}: {result}")
+            checks[case][1] = True
+            order = [(i + offset) % 3 for offset in range(3)]
+            for n in order:
+                nodes[n].kill()
+            for n in order:
+                if nodes.pop(n).wait(timeout=15) != -signal.SIGKILL:
+                    raise RuntimeError(f"expected abrupt exit of NM {n}")
+            event("ack_crash", tag=case[1], order=order, fences=before)
+            for n in reversed(order):
+                mount(n)
+            # A killed owner cannot release its placement or MS lease.
+            # Retry only an explicit pre-admission grant conflict. A replay
+            # failure or a crash after admission must fail the test.
+            deadline = time.monotonic() + 45
+            delay = 0.5
+            while not preferred():
+                if time.monotonic() > deadline:
+                    raise RuntimeError("expired waiting for new owner grants")
+                for n in reversed(order):
+                    code = nodes[n].poll()
+                    if code is None:
+                        continue
+                    failure = log(n)
+                    if code != 1 or "NeoFS ready " in failure or not re.search(
+                            r"NeoFS stopped shard=\d+ status=4 cause=0 conflict", failure):
+                        raise RuntimeError(f"unexpected restart failure for NM {n}: {failure[-600:]}")
+                    event("grant_conflict", nm=n, tag=case[1])
+                    mount(n)
+                time.sleep(delay)
+                delay = min(3, delay * 2)
+            after = [grant(s // 2, s)[1] for s in range(6)]
+            if any(new <= old for old, new in zip(before, after)):
+                raise RuntimeError(f"grant reused after crash: {before} -> {after}")
+            # Check earlier successes and untouched future cases as well.
+            for known in cases:
+                verify(known)
+            event("ack_restored", tag=case[1], acknowledgements=i + 1, fences=after)
 
     def handoff():
         # Root names on 2 and 4 give a stable two-member order. Stop only
@@ -355,6 +405,8 @@ def exercise_transactions(args, stack, work, env, cluster, budget, stop):
     event("ready", mode=args.transactions)
     if args.transactions == "visibility":
         visibility()
+    elif args.transactions == "acknowledged":
+        acknowledged()
     elif takeover:
         handoff()
     else:
