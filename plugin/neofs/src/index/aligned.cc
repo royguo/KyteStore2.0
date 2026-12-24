@@ -52,7 +52,7 @@ Status FileSystem::InstallAligned(SegmentId id, uint64_t begin, std::span<const 
     std::string bytes;
     auto s = t.Get(kDataCatalog, id.low, id.high, bytes);
     if (!s.ok()) return s;
-    if (!usage.Decode(bytes) || usage.end != begin) return Error(KYTESTORE_CORRUPTION);
+    if (!usage.Decode(bytes) || usage.discarded || usage.end != begin) return Error(KYTESTORE_CORRUPTION);
   }
   usage.end = end;
   usage.live += live;

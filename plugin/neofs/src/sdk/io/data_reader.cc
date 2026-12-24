@@ -11,9 +11,9 @@
 
 namespace neofs::sdk::internal {
 static bool Obsolete(kytestore_status_t code) {
-  // A retired Blob can fail at open (NOT_FOUND) or on a previously opened chunk (CHUNK_DELETED).
+  // A cached extent can outlive its Blob, its chunk, or just one discarded range.
   return code == KYTESTORE_NOT_FOUND || code == KYTESTORE_CHUNK_DELETED || code == KYTESTORE_READ_PAST_END ||
-         code == KYTESTORE_CONFLICT || code == KYTESTORE_OUT_OF_RANGE;
+         code == KYTESTORE_CONFLICT || code == KYTESTORE_OUT_OF_RANGE || code == KYTESTORE_RANGE_DISCARDED;
 }
 
 // DecodeReply verified shape, ordering, overlap and aggregate size. Bind the

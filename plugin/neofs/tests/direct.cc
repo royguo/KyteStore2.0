@@ -192,6 +192,39 @@ static void RevokedWriter() {
   Execute(owner, ReleaseBatch(batch));
 }
 
+// A live SDK stream can have a large fully superseded prefix. Keep the
+// stream intact until the writer has explicitly published its last offset.
+static void DiscardAfterRelease() {
+  Config c;
+  Memory disk;
+  FileSystem fs(c, disk);
+  OK(fs.Open());
+  auto file = Exclusive(fs, "growing");
+  auto batch = NewStream(fs);
+  unsigned calls = 0;
+  disk.faults.discard = [&](SegmentId id, const Faults::Ranges& ranges) {
+    CHECK(id == batch.id && ranges.size() == 1);
+    CHECK(ranges[0].offset == 0 && ranges[0].length == 1024 * length);
+    disk.faults.holes[id] = ranges;
+    ++calls;
+    return Status{};
+  };
+  for (unsigned i = 0; i < 1024 + 64; ++i) {
+    WriteBlock(disk, batch, file, i % 64, i >= 1024 ? 'z' : 'a');
+    if (batch.blocks.size() == 64) {
+      Execute(fs, CommitBatch(batch));
+      batch.begin = batch.End();
+      batch.blocks.clear();
+    }
+  }
+  for (int i = 0; i < 4; ++i) Execute(fs, {Op::Maintain});
+  CHECK(!calls && fs.Counters().data_live_bytes == 64 * length);
+  Execute(fs, ReleaseBatch(batch));
+  for (int i = 0; i < 4; ++i) Execute(fs, {Op::Maintain});
+  CHECK(calls == 1 && fs.Counters().data_storage_bytes == 64 * length);
+  CHECK(Execute(fs, {Op::PRead, kRoot, "growing", 0, "", kMaxRangeBytes}).data == std::string(kMaxRangeBytes, 'z'));
+}
+
 static void Aligned() {
   for (uint64_t sequence :
        std::array<uint64_t, 5>{1, UINT32_MAX, uint64_t{1} << 32, uint64_t{1} << 45, kSequenceLimit - 1}) {
@@ -721,6 +754,7 @@ void Bounds() {
 int main() {
   neofs::test::BlobPool();
   neofs::test::Aligned();
+  neofs::test::DiscardAfterRelease();
   neofs::test::ScatteredRetirement();
   neofs::test::RandomReplacements();
   neofs::test::PipelinedPrefixes();

@@ -1,5 +1,7 @@
 #include "gc/cleaner.h"
 
+#include <cstdio>
+
 #include "gc/window.h"
 
 namespace neofs::gc {
@@ -16,6 +18,7 @@ static Status Usage(Tables& t, SegmentId id, UsageRecord& usage) {
 static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force, SegmentId active, uint64_t now_ms) {
   ++journal.Metrics().data_gc_catalog_scans;
   window.writer = scan.writer;
+  const bool sparse = journal.Storage().SupportsDiscard();
   ScanRows rows;
   constexpr auto limit = kCatalogPages * kMaxBatch;
   if (auto s = journal.Rows().Scan(kDataCatalog, scan.cursor, limit, rows, true); !s.ok()) return s;
@@ -28,7 +31,13 @@ static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force,
     if (!id.high || !id.low) return BadRecord();
     const auto grant = journal.blobs.writing.find(id);
     if (grant != journal.blobs.writing.end() && (grant->second.durable || !force)) continue;
-    Consider(window, {id, usage.end, usage.live}, active, force, now_ms);
+    const bool discard = sparse && usage.live && grant == journal.blobs.writing.end() &&
+                         usage.Discardable() - usage.discarded.value_or(0) >= UsageRecord::kMinDiscard;
+    if (discard && !force && now_ms < scan.retry_ms) {
+      window.deferred = true;
+      continue;
+    }
+    Consider(window, {id, usage.Stored(), usage.live, discard}, active, force, now_ms);
     if (window.Full()) break;
   }
   scan.writer = window.writer;
@@ -39,6 +48,72 @@ static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force,
   scan.offset = scan.buffered_at = 0;
   scan.buffer.clear();
   return {};
+}
+
+// A maximum of one plan is outstanding per shard. The next maintenance
+// turn can only submit the frozen subset, even if more releases intervened.
+// The catalog itself is sufficient for a retry after any crash.
+static Status Discard(Scan& scan, const Config& config, Journal& journal, DataLog& data, uint64_t now_ms) {
+  const auto id = scan.victim;
+  if (!journal.Storage().OwnsShard()) return Error(KYTESTORE_UNAVAILABLE);
+  if (journal.blobs.writing.contains(id) || !data.Seal(id)) return BadRecord();
+  Tables t(journal);
+  UsageRecord usage;
+  if (auto s = Usage(t, id, usage); !s.ok()) return s;
+  auto& plan = scan.discard;
+  if (!usage.live) {
+    // The last extent disappeared between turns. Let the normal whole-Blob
+    // path remove the catalog entry and sweep it after publication.
+    plan = {};
+    scan.victim = {};
+    scan.another = true;
+    return {};
+  }
+  if (!plan.published) {
+    for (auto interval : usage.gaps.Entries()) {
+      if (interval.Size() < UsageRecord::kMinDiscard) continue;
+      plan.ranges.push_back({interval.start, interval.Size()});
+      plan.bytes += interval.Size();
+    }
+    if (plan.bytes <= usage.discarded.value_or(0)) return BadRecord();
+    if (usage.discarded) return {};
+    usage.discarded = 0;
+  } else {
+    if (!usage.discarded || plan.bytes <= *usage.discarded) return BadRecord();
+    // A concurrent release can grow or join gaps. Verify containment,
+    // not just the total size, before submitting the original intervals.
+    auto gaps = usage.gaps.Entries();
+    for (auto r : plan.ranges) {
+      while (!gaps.empty() && gaps.front().end <= r.offset) gaps = gaps.subspan(1);
+      if (gaps.empty() || gaps.front().start > r.offset || gaps.front().end < r.offset + r.length) return BadRecord();
+    }
+    // A reader opened under an older Blob map must not survive the RPC,
+    // even when MS committed but the response was lost.
+    data.Evict(id);
+    if (!journal.Storage().OwnsShard()) return Error(KYTESTORE_UNAVAILABLE);
+    auto s = journal.Storage().DiscardData(id, plan.ranges);
+    if (!journal.Storage().OwnsShard()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
+    std::fprintf(stderr, "NeoFS gc_discard shard=%u blob=%lu ranges=%zu bytes=%lu status=%d cause=%d\n", config.shard,
+                 id.low, plan.ranges.size(), plan.bytes - *usage.discarded, s.code, s.cause_code);
+    const auto confirmed = plan.bytes;
+    plan = {};
+    if (!s.ok()) {
+      if (s.code == KYTESTORE_CORRUPTION || s.code == KYTESTORE_CRC_FAILED || s.code == KYTESTORE_INTERNAL) return s;
+      ++journal.Metrics().data_gc_errors;
+      // Unsupported layouts or a request exceeding MS's group limit can
+      // still use the normal bounded relocation on the next turn.
+      if (s.code != KYTESTORE_UNSUPPORTED && s.code != KYTESTORE_REQUEST_TOO_LARGE &&
+          s.code != KYTESTORE_METADATA_LIMIT_EXCEEDED) {
+        scan.victim = {};
+        scan.retry_ms = now_ms + config.gc_ms;
+      }
+      return {};
+    }
+    scan.victim = {};
+    usage.discarded = confirmed;
+  }
+  auto s = t.Put(kDataCatalog, id.low, id.high, usage.Encode());
+  return s.ok() ? t.Stage(config.capacity) : s;
 }
 
 struct Relocation {
@@ -122,6 +197,7 @@ static Status Move(const Scan& scan, const Config& config, Tables& t, DataLog& d
 static Status Stage(Progress& progress, const Config& config, Journal& journal, DataLog& data, bool force,
                     uint64_t now_ms, ChangedInodes* moved) {
   auto& scan = progress.scan;
+  if (scan.discard.published) return Discard(scan, config, journal, data, now_ms);
   if (!scan.victim.low) {
     if (!scan.cursor.rank && scan.cursor.name.empty()) {
       // Appends cannot increase the obsolete fraction. Skip an unchanged
@@ -143,7 +219,7 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
       uint64_t bytes = 0;
       for (const auto& row : dead) {
         journal.blobs.writing.erase(row.id);
-        data.Seal(row.id);
+        if (!data.Seal(row.id)) return BadRecord();
         s = batch.Drop(kDataCatalog, row.id.low, row.id.high);
         if (!s.ok()) return s;
         bytes += row.end;
@@ -155,9 +231,10 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
       return {};
     }
     if (!scan.victim.low) return {};
+    if (window.candidate.discard) return Discard(scan, config, journal, data, now_ms);
   }
   journal.blobs.writing.erase(scan.victim);
-  data.Seal(scan.victim);
+  if (!data.Seal(scan.victim)) return BadRecord();
   struct Pending {
     DataLog& data;        // Roll back only bytes appended after sealing the source.
     DataLog::Mark mark;   // Complete output boundary for this scan window.
@@ -222,7 +299,7 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
   journal.Metrics().data_gc_scanned += work.scanned;
   journal.Metrics().data_gc_bytes += work.copied;
   if (!usage.live) {
-    progress.staged = {1, usage.end};
+    progress.staged = {1, usage.Stored()};
     data.Evict(scan.victim);
   }
   return {};
@@ -252,11 +329,16 @@ Status AfterCommit(Progress& p, Journal& journal, bool rotated) {
     metrics.data_gc_pending = p.pending.blobs;
     metrics.data_gc_pending_bytes = p.pending.bytes;
   }
-  const auto action = Publish(p.pending.blobs, p.flush, rotated);
-  if (action == Publication::Checkpoint) {
-    auto s = journal.Checkpoint();
-    if (!s.ok()) return s;
+  auto& discard = p.scan.discard;
+  const bool authorize = discard.bytes && !discard.published;
+  const auto action = Publish(p.pending.blobs, p.flush || authorize, rotated);
+  if (action == Publication::Checkpoint || (authorize && !rotated)) {
+    if (auto s = journal.Checkpoint(); !s.ok()) {
+      p.scan = {};
+      return s;
+    }
   }
+  if (authorize) discard.published = true;
   if (action != Publication::Wait) {
     // The new head no longer references these Blobs. Physical cleanup
     // can still lag, so report dropped lengths separately from unlink IO.

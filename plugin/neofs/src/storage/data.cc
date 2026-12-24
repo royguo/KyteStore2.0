@@ -2,6 +2,10 @@
 
 namespace neofs {
 static Status CorruptData() { return Error(KYTESTORE_CORRUPTION); }
+static constexpr uint64_t kSparseVersion = 1;
+// The reverse scanner must always seek around every hole submitted to MS.
+static_assert(UsageRecord::kMinDiscard >= UsageRecord::kMinSeek);
+static_assert(UsageRecord::kMaxGaps <= KYTESTORE_BLOB_DISCARD_MAX_RANGES);
 std::string UsageRecord::Encode() const {
   Encoder e;
   e.U64(end);
@@ -21,6 +25,13 @@ std::string UsageRecord::Encode() const {
     e.VarUInt(gap.start);
     e.VarUInt(gap.Size());
   }
+  if (discarded) {
+    // A zero-length interval cannot occur in the legacy format. Write
+    // this marker before punching holes so older cleaners fail closed.
+    e.VarUInt(kSparseVersion);
+    e.VarUInt(0);
+    e.VarUInt(*discarded);
+  }
   return std::move(e.bytes);
 }
 bool UsageRecord::Decode(std::string_view bytes) {
@@ -28,11 +39,18 @@ bool UsageRecord::Decode(std::string_view bytes) {
   end = d.U64();
   live = d.U64();
   gaps = {};
+  discarded.reset();
   if (!end || end > KYTESTORE_BLOB_MAX_CAPACITY_BYTES || live > end) return false;
   uint64_t previous = 0, allowance = end - live;
   while (d.Left()) {
     auto start = d.VarUInt();
     auto n = d.VarUInt();
+    if (!n) {
+      if (start != kSparseVersion) return false;
+      discarded = d.VarUInt();
+      auto total = Discardable();
+      return d.Done() && total && *discarded <= total && (!*discarded || *discarded >= kMinDiscard);
+    }
     if (gaps.Entries().size() == kMaxGaps || (previous && start <= previous) || n <= kDataHeader || n > allowance ||
         start > end - n || !gaps.Add(start, start + n))
       return false;
@@ -84,7 +102,7 @@ Status DataLog::AppendMany(Tables& t, std::span<const Pending> pending, Stream s
       std::string record;
       auto s = t.Get(kDataCatalog, id.low, id.high, record);
       if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? CorruptData() : s;
-      if (!usage.Decode(record) || usage.end != begin) return CorruptData();
+      if (!usage.Decode(record) || usage.discarded || usage.end != begin) return CorruptData();
     }
     size_t n = 0;
     auto end = begin;
@@ -249,10 +267,11 @@ SegmentId DataLog::Active() const {
   const auto& active = *writers.back().segment;
   return active.Size() + kDataHeader < config_.capacity ? active.Id() : SegmentId{};
 }
-void DataLog::Seal(SegmentId id) {
+bool DataLog::Seal(SegmentId id) {
   // Maintenance runs alone in the FIFO, after the previous group synced.
   for (auto& writers : streams_) {
     if (!writers.empty() && writers.back().segment->Id() == id && writers.back().buffer.bytes.empty()) writers.clear();
   }
+  return !Writer(id);
 }
 }  // namespace neofs

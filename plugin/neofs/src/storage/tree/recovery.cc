@@ -79,7 +79,7 @@ Status Index::Rebuild(Parents& parents, uint64_t next) {
                 !store_->data.insert(id).second)
               return Bad();
             if (auto it = grants_.writing.find(id); it != grants_.writing.end()) {
-              if (record.end % (kDataHeader + kMaxFileBytes)) return Bad();
+              if (record.discarded || record.end % (kDataHeader + kMaxFileBytes)) return Bad();
               it->second.end = record.end;
             }
           }

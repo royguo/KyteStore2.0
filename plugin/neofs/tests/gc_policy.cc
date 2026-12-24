@@ -10,6 +10,9 @@ static void DataSelection() {
   using namespace gc;
   constexpr SegmentId a{1, 1}, b{1, 2};
   DataWindow w;
+  DataWindow sparse;
+  Consider(sparse, {a, 100, 95, true}, {}, false, 0);
+  CHECK(sparse.Victim() == a && sparse.candidate.discard);
   Consider(w, {a, 100, 76}, {}, false, 0);
   CHECK(!w.Victim().low && !w.More());
   Consider(w, {a, 100, 75}, {}, false, 0);

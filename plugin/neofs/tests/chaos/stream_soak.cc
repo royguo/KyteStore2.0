@@ -1,5 +1,7 @@
 // A remote producer pauses at an acknowledged chunk boundary. The harness can
 // kill the producer or restart its owner without injecting a test RPC.
+#include <poll.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -317,6 +319,75 @@ void VerifySurvivors(Client& sdk) {
   OK(sdk.Unlink("/", kRetire));
 }
 
+// One sealed, replicated Data Blob. Truncating on a record boundary
+// leaves the surviving half on its original physical addresses.
+void SparseBlob(Client& sdk, std::string_view mode) {
+  constexpr uint64_t keep = 16u << 20;
+  constexpr auto kept = (keep / kMaxFileBytes) * (kMaxFileBytes + kDataHeader);
+  constexpr unsigned seed = 24;
+  constexpr auto name = "discard-target";
+  uint16_t shard;
+  OK(sdk.ShardFor("/", name, shard));
+  Stats s;
+  if (mode == "discard-seed") {
+    FileSource file{name, 2 * keep, [](uint64_t p, uint32_t n, std::string& out) {
+                      out = Pattern(seed, p, n);
+                      return Status{};
+                    }};
+    std::vector<BatchResult> results;
+    OK(sdk.IngestFiles("/", {file}, results));
+    CHECK(results.size() == 1);
+    OK(results[0].status);
+    OK(sdk.GetStats(shard, s));
+    CHECK(s.data_segments == 1 && s.data_live_bytes == 2 * kept);
+    Verify(sdk, name, seed, 2 * keep);
+    return;
+  }
+  if (mode == "discard-watch") {
+    // Keep a different SDK's pre-truncate handle hot at the exact boundary
+    // until the driver has observed the final CS trim guard close.
+    FileHandle h;
+    OK(sdk.OpenFile("/", name, h));
+    const auto offset = keep - kMaxFileBytes;
+    auto expected = Pattern(seed, offset, kMaxFileBytes);
+    unsigned reads = 0;
+    pollfd stop{0, POLLIN, 0};
+    for (;;) {
+      std::string data;
+      OK(sdk.PRead(h, offset, kMaxFileBytes, data));
+      CHECK(data == expected);
+      if (!reads++) {
+        std::puts("watching");
+        std::fflush(stdout);
+      }
+      int ready = poll(&stop, 1, 5);
+      CHECK(ready >= 0);
+      if (ready) break;
+    }
+    OK(sdk.CloseFile(h));
+    std::printf("verified %u\n", reads);
+    return;
+  }
+  if (mode == "discard-cut") {
+    FileHandle h;
+    OK(sdk.OpenFile("/", name, h));
+    Verify(sdk, name, seed, 2 * keep, &h);
+    OK(sdk.Truncate("/", name, keep));
+    auto deadline = Clock::now() + std::chrono::seconds(95);
+    for (;;) {
+      OK(sdk.GetStats(shard, s));
+      CHECK(!s.data_gc_bytes && !s.data_gc_read_bytes && s.data_live_bytes == kept);
+      if (s.data_storage_bytes == kept) break;
+      CHECK(Clock::now() < deadline);
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    Verify(sdk, name, seed, keep, &h);
+    OK(sdk.CloseFile(h));
+  }
+  OK(sdk.GetStats(shard, s));
+  CHECK(s.data_segments == 1 && s.data_live_bytes == kept && s.data_storage_bytes == kept);
+  Verify(sdk, name, seed, keep);
+}
 void Drain(Client& sdk, bool cold) {
   auto started = Clock::now();
   auto until = started + std::chrono::seconds(cold ? 5 : 180);
@@ -362,7 +433,9 @@ int Streams(int argc, char** argv) {
   opts.shard_count = 2;
   OK(sdk.Open(opts));
   std::string mode = argv[2];
-  if (mode == "abandon")
+  if (mode == "discard-seed" || mode == "discard-cut" || mode == "discard-verify" || mode == "discard-watch")
+    SparseBlob(sdk, mode);
+  else if (mode == "abandon")
     Pause(sdk, kOrphan);
   else if (mode == "resume")
     Pause(sdk, kAnchor);
