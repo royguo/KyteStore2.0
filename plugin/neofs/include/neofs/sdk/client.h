@@ -48,7 +48,8 @@ class Client {
   Status GetContentSummary(std::string_view path, ContentSummary& out) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;  // Cached at Open.
 
-  // Explicit paginated catalog query. Usage is approximate and may span concurrent commits.
+  // Query shard zero without the SDK cache. Return reachable Meta and Data Blob bytes
+  // after confirmed discards. Missing or stale shard reports return UNAVAILABLE.
   Status StatFS(FilesystemUsage& out) const;
   Status FStatFS(const FileHandle& handle, FilesystemUsage& out) const;  // Verify the lease before querying usage.
 

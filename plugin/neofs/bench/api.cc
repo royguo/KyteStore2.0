@@ -108,7 +108,7 @@ void Workload::Paths(const std::string& prefix) {
       "StatFS", 1,
       [&](Client& s, size_t) {
         FilesystemUsage usage;
-        Verify(s.StatFS(usage), "namespace usage");
+        Verify(s.StatFS(usage), "reachable storage");
         Require(usage.logical_bytes && usage.physical_bytes >= usage.logical_bytes, "retained bytes");
       },
       1, 1);
@@ -441,7 +441,7 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
       "FStatFS", 1,
       [&](Client& s, size_t i) {
         FilesystemUsage usage;
-        Verify(s.FStatFS(handles[i], usage), "namespace usage by handle");
+        Verify(s.FStatFS(handles[i], usage), "reachable storage by handle");
         Require(usage.logical_bytes && usage.physical_bytes >= usage.logical_bytes, "retained bytes");
       },
       1, 1);

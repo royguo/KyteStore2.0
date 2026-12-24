@@ -37,11 +37,12 @@ class ShardManager {
     std::unique_ptr<space::Registry> registry;  // Only for the mounted shard zero.
     std::mutex sample_mutex;                    // Guards the metrics cache below, never held over a storage call.
     Stats snapshot;                             // Published for HTTP scrapes by the single reporting worker.
-    uint64_t sampled = 0;                       // Time of the local snapshot in steady milliseconds.
-    Service service;                            // Independent journal, FIFO, directory transactions and cache.
-    Clock::time_point maintain{};               // Updated by one maintenance coroutine per pass.
-    Clock::time_point report{};                 // Next GC report.
-    Clock::time_point error_log{};              // Limit repeated maintenance diagnostics.
+    uint64_t backlog_since = 0;     // First consecutive nonempty GC sample in steady milliseconds, zero when clear.
+    uint64_t sampled = 0;           // Time of the local snapshot in steady milliseconds.
+    Service service;                // Independent journal, FIFO, directory transactions and cache.
+    Clock::time_point maintain{};   // Updated by one maintenance coroutine per pass.
+    Clock::time_point report{};     // Next GC report.
+    Clock::time_point error_log{};  // Limit repeated maintenance diagnostics.
   };
   void ScheduleReport();
   void ReportSpace(uint64_t target);

@@ -30,7 +30,10 @@ static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force,
     const SegmentId id{NumberAt(key.name, 9), key.rank};
     if (!id.high || !id.low) return BadRecord();
     const auto grant = journal.blobs.writing.find(id);
-    if (grant != journal.blobs.writing.end() && (grant->second.durable || !force)) continue;
+    if (grant != journal.blobs.writing.end() && (grant->second.durable || !force)) {
+      if (auto* activity = journal.Storage().GC(); activity && usage.Stored() > usage.live) ++activity->grant_skips;
+      continue;
+    }
     const bool discard = sparse && usage.live && grant == journal.blobs.writing.end() &&
                          usage.Discardable() - usage.discarded.value_or(0) >= UsageRecord::kMinDiscard;
     if (discard && !force && now_ms < scan.retry_ms) {
@@ -53,7 +56,8 @@ static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force,
 // A maximum of one plan is outstanding per shard. The next maintenance
 // turn can only submit the frozen subset, even if more releases intervened.
 // The catalog itself is sufficient for a retry after any crash.
-static Status Discard(Scan& scan, const Config& config, Journal& journal, DataLog& data, uint64_t now_ms) {
+static Status Discard(Progress& progress, const Config& config, Journal& journal, DataLog& data, uint64_t now_ms) {
+  auto& scan = progress.scan;
   const auto id = scan.victim;
   if (!journal.Storage().OwnsShard()) return Error(KYTESTORE_UNAVAILABLE);
   if (journal.blobs.writing.contains(id) || !data.Seal(id)) return BadRecord();
@@ -61,6 +65,7 @@ static Status Discard(Scan& scan, const Config& config, Journal& journal, DataLo
   UsageRecord usage;
   if (auto s = Usage(t, id, usage); !s.ok()) return s;
   auto& plan = scan.discard;
+  uint64_t newly_confirmed = 0;
   if (!usage.live) {
     // The last extent disappeared between turns. Let the normal whole-Blob
     // path remove the catalog entry and sweep it after publication.
@@ -76,6 +81,7 @@ static Status Discard(Scan& scan, const Config& config, Journal& journal, DataLo
       plan.bytes += interval.Size();
     }
     if (plan.bytes <= usage.discarded.value_or(0)) return BadRecord();
+    plan.selected_ms = now_ms;
     if (usage.discarded) return {};
     usage.discarded = 0;
   } else {
@@ -91,10 +97,29 @@ static Status Discard(Scan& scan, const Config& config, Journal& journal, DataLo
     // even when MS committed but the response was lost.
     data.Evict(id);
     if (!journal.Storage().OwnsShard()) return Error(KYTESTORE_UNAVAILABLE);
+    const auto wait_ms = now_ms - std::min(now_ms, plan.selected_ms);
+    auto* activity = journal.Storage().GC();
+    if (activity) ++activity->discard_active;
+    const auto start = std::chrono::steady_clock::now();
     auto s = journal.Storage().DiscardData(id, plan.ranges);
-    if (!journal.Storage().OwnsShard()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
-    std::fprintf(stderr, "NeoFS gc_discard shard=%u blob=%lu ranges=%zu bytes=%lu status=%d cause=%d\n", config.shard,
-                 id.low, plan.ranges.size(), plan.bytes - *usage.discarded, s.code, s.cause_code);
+    const auto elapsed = MicrosSince(start);
+    const bool lost = !journal.Storage().OwnsShard();
+    if (lost) s = Error(KYTESTORE_OUTCOME_UNKNOWN);
+    if (activity) {
+      --activity->discard_active;
+      ++activity->discard_calls;
+      activity->discard_ranges += plan.ranges.size();
+      activity->discard_requested_bytes += plan.bytes;
+      activity->discard_wait_ms += wait_ms;
+      activity->discard_us += elapsed;
+      if (!s.ok()) ++activity->discard_errors;
+    }
+    std::fprintf(stderr,
+                 "NeoFS gc_discard shard=%u blob=%lu ranges=%zu bytes=%lu requested_bytes=%lu "
+                 "wait_ms=%lu rpc_us=%lu status=%d cause=%d\n",
+                 config.shard, id.low, plan.ranges.size(), plan.bytes - *usage.discarded, plan.bytes, wait_ms, elapsed,
+                 s.code, s.cause_code);
+    if (lost) return s;
     const auto confirmed = plan.bytes;
     plan = {};
     if (!s.ok()) {
@@ -110,10 +135,13 @@ static Status Discard(Scan& scan, const Config& config, Journal& journal, DataLo
       return {};
     }
     scan.victim = {};
+    newly_confirmed = confirmed - *usage.discarded;
     usage.discarded = confirmed;
   }
   auto s = t.Put(kDataCatalog, id.low, id.high, usage.Encode());
-  return s.ok() ? t.Stage(config.capacity) : s;
+  if (s.ok()) s = t.Stage(config.capacity);
+  if (s.ok()) progress.staged_discard = newly_confirmed;
+  return s;
 }
 
 struct Relocation {
@@ -197,7 +225,7 @@ static Status Move(const Scan& scan, const Config& config, Tables& t, DataLog& d
 static Status Stage(Progress& progress, const Config& config, Journal& journal, DataLog& data, bool force,
                     uint64_t now_ms, ChangedInodes* moved) {
   auto& scan = progress.scan;
-  if (scan.discard.published) return Discard(scan, config, journal, data, now_ms);
+  if (scan.discard.published) return Discard(progress, config, journal, data, now_ms);
   if (!scan.victim.low) {
     if (!scan.cursor.rank && scan.cursor.name.empty()) {
       // Appends cannot increase the obsolete fraction. Skip an unchanged
@@ -231,7 +259,7 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
       return {};
     }
     if (!scan.victim.low) return {};
-    if (window.candidate.discard) return Discard(scan, config, journal, data, now_ms);
+    if (window.candidate.discard) return Discard(progress, config, journal, data, now_ms);
   }
   journal.blobs.writing.erase(scan.victim);
   if (!data.Seal(scan.victim)) return BadRecord();
@@ -319,6 +347,12 @@ Status Step(Progress& progress, const Config& config, Journal& journal, DataLog&
 
 Status AfterCommit(Progress& p, Journal& journal, bool rotated) {
   auto& metrics = journal.Metrics();
+  // Count new gaps only once the local accounting record is durable. A
+  // lost MS reply or a failed WAL write can cause the same RPC to replay.
+  if (p.staged_discard) {
+    if (auto* activity = journal.Storage().GC()) activity->discard_committed_bytes += p.staged_discard;
+    p.staged_discard = 0;
+  }
   if (p.staged.blobs) {
     p.pending.blobs += p.staged.blobs;
     p.pending.bytes += p.staged.bytes;

@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 
+#include "gc/activity.h"
 #include "protocol.h"
 
 namespace neofs {
@@ -10,6 +11,7 @@ namespace monitoring {
 class OpenMetrics;
 }  // namespace monitoring
 struct Telemetry {
+  gc::Activity gc;  // Cumulative process activity survives shard handoff and remount.
   // Cumulative NM totals survive local shard retirement. No shard, file
   // or peer labels are added to the monitoring series.
   struct Scheduling {

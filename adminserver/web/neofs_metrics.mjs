@@ -104,5 +104,9 @@ export function spaceView(rows, shard = "") {
       return start <= +shard && +shard <= end && end < row.values.shard_count;
     }))));
   visible.sort((a, b) => a.host.localeCompare(b.host, "en", { numeric: true }));
-  return { owner, state, ready, u, visible, observed };
+  // Preserve coverage and the formatted limit for diagnosis. Never show a
+  // partial or stale sample as the current size of the entire filesystem.
+  const { capacity_bytes, shard_count, space_reported_shards, space_stale_shards, space_oldest_report_ms } = u;
+  const usage = ready ? u : { capacity_bytes, shard_count, space_reported_shards, space_stale_shards, space_oldest_report_ms };
+  return { owner, state, ready, u: usage, visible, observed };
 }

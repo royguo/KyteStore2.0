@@ -61,6 +61,11 @@ void ShardManager::ReportSpace(uint64_t target) {
       std::lock_guard lock(local->sample_mutex);
       local->snapshot = stats;
       local->sampled = ShardLeases::Now();
+      if (!stats.ObsoleteDataBytes() && !stats.data_gc_pending_bytes) {
+        local->backlog_since = 0;
+      } else if (!local->backlog_since) {
+        local->backlog_since = local->sampled;
+      }
     }
     if (Clock::now() >= local->report) {
       std::fprintf(stderr, "%s\n", gc::Report(config_.options.namespace_id, id, stats).c_str());
@@ -77,11 +82,10 @@ void ShardManager::ReportSpace(uint64_t target) {
     std::fprintf(stderr,
                  "NeoFS space namespace=%u peer=%lu reported=%u total=%u stale=%u oldest_ms=%lu files=%lu "
                  "directories=%lu user_bytes=%lu capacity_bytes=%lu meta_bytes=%lu data_bytes=%lu physical_bytes=%lu "
-                 "over_capacity=%d\n",
+                 "gc_backlog_bytes=%lu complete=%d over_capacity=%d\n",
                  config_.options.namespace_id, info_.sdk_id, u.reported_shards, u.total_shards, u.stale_shards,
                  u.oldest_report_ms, u.file_count, u.directory_count, u.user_bytes, u.capacity_bytes, u.meta_bytes,
-                 u.data_bytes, space::Add(u.meta_physical_bytes, u.data_physical_bytes),
-                 u.capacity_bytes && u.user_bytes > u.capacity_bytes);
+                 u.data_bytes, space::Physical(u), space::Backlog(u), u.Complete(), space::OverCapacity(u));
   }
 }
 

@@ -44,10 +44,10 @@ struct FilesystemInfo {
   bool operator==(const FilesystemInfo&) const = default;
 };
 
-// Estimated usage of the dedicated Blob namespace, including metadata,
-// obsolete versions pending GC and open, unlinked files.
+// StatFS counts reachable Meta and Data Blobs, including obsolete records
+// and open unlinked files. GetStatus uses linked file lengths instead.
 struct FilesystemUsage {
-  uint64_t logical_bytes = 0;   // Retained Blob bytes before replication.
+  uint64_t logical_bytes = 0;   // Logical bytes in the scope of the calling API.
   uint64_t physical_bytes = 0;  // Estimated allocated bytes including replicas and page rounding.
 };
 
@@ -64,7 +64,7 @@ struct SpaceUsage {
   uint64_t file_count = 0;           // Visible file inodes including empty files.
   uint64_t directory_count = 0;      // Directories including the filesystem root.
   uint64_t meta_bytes = 0;           // Reachable Meta Blob lengths including obsolete records.
-  uint64_t data_bytes = 0;           // Published Data Blob lengths in the catalog.
+  uint64_t data_bytes = 0;           // Published Data Blob bytes less confirmed discards.
   uint64_t meta_physical_bytes = 0;  // Estimated replicated and page-rounded Meta Blob allocation.
   uint64_t data_physical_bytes = 0;  // Estimated replicated and page-rounded Data Blob allocation.
   uint64_t obsolete_data_bytes = 0;  // Unreferenced records in reachable Data Blobs.

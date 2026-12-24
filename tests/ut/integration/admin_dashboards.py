@@ -197,8 +197,15 @@ def verify_queries(promtool, work):
     for i in range(3):
         target = {"job": "kytestore-neofs", "kyte_plugin": "neofs", "instance": f"nm-{i}"}
         nm = dict(target, cluster_id="9", namespace_id="42", filesystem_id="10001", nm_id=str(i))
-        series("up", target, "0+0x4" if i == 2 else "1+0x4")
+        series("up", target, "0+0x8" if i == 2 else "1+0x8")
         series("kytestore_neofs_assigned_shards", nm, "3+0x4")
+        series("kytestore_neofs_space_complete", nm, "0+0x4" if i == 1 else "1+0x4")
+        series("kytestore_neofs_gc_backlog_bytes", nm, "4100+0x4")
+        for key, increment in (("discard_calls", 3), ("discard_requested_bytes", 6000),
+                               ("discard_committed_bytes", 3000), ("discard_us", 6000),
+                               ("discard_wait_ms", 60), ("sweep_us", 15000), ("sweep_calls", 3),
+                               ("grant_skips", 15), ("sweep_entries", 60)):
+            series(f"kytestore_neofs_nm_gc_{key}_total", nm, f"0+{increment}x8")
         series("kytestore_neofs_rpc_requests_total", dict(nm, op="lookup"), "0+30x4")
         series("kytestore_neofs_rpc_duration_us_total", dict(nm, op="lookup"), "0+3000x4")
         for key, increment in (("fifo_groups", 10), ("fifo_requests", 40), ("fifo_wait_us", 2400),
@@ -216,6 +223,17 @@ def verify_queries(promtool, work):
         series("kytestore_neofs_nm_wal_queue_rejections_total", nm, "0+30x4")
         series("kytestore_neofs_nm_peer_workers", nm, "16+0x4")
         series("kytestore_neofs_nm_blob_inflight_rpcs_limit", nm, "96+0x4")
+    # Only the complete, up owner contributes. An incomplete report is not zero.
+    check("Data waiting for collection", 2, [
+        ('kytestore_neofs_gc_backlog_bytes{cluster_id="9",filesystem_id="10001",instance="nm-0",'
+         'job="kytestore-neofs",kyte_plugin="neofs",namespace_id="42",nm_id="0"}', 4100)])
+    # Evaluate GC rates with a full two-minute sample window.
+    for title, index, expected in (("NM Discard throughput", 0, 400), ("NM Discard throughput", 1, 200),
+                                   ("NM GC mean duration", 0, 0.02), ("NM GC mean duration", 1, 0.002),
+                                   ("NM GC mean duration", 2, 0.005), ("NM GC deferrals and errors", 0, 1),
+                                   ("NM sweep activity", 1, 4)):
+        check(title, index, [('{instance="nm-0"}', expected)], at="2m", nm="0")
+        check(title, index, [], at="2m", fs_host="nm-2")
     for title, index, expected in (("NM topology status", 0, 1), ("NM WAL admission", 0, 3),
                                    ("NM WAL admission delay", 0, 0.001), ("NM admission and maintenance failures", 0, 1),
                                    ("NM Peer concurrency", 1, 16), ("NM Blob RPC pressure", 1, 96),

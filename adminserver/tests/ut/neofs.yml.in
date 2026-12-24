@@ -8,6 +8,14 @@ tests:
     values: '6 stale _'
   - series: 'kytestore_neofs_user_bytes{instance="nm",job="kytestore-neofs",kyte_plugin="neofs",namespace_id="7",nm_id="1"}'
     values: '222 stale _'
+  - series: 'kytestore_neofs_local_gc_backlog_bytes{instance="nm",job="kytestore-neofs",kyte_plugin="neofs",namespace_id="7",nm_id="1"}'
+    values: '222 stale _'
+  - series: 'kytestore_neofs_local_gc_backlog_age_ms{instance="nm",job="kytestore-neofs",kyte_plugin="neofs",namespace_id="7",nm_id="1"}'
+    values: '222 stale _'
+  - series: 'kytestore_neofs_live_data_bytes{instance="nm",job="kytestore-neofs",kyte_plugin="neofs",namespace_id="7",nm_id="1"}'
+    values: '222 stale _'
+  - series: 'kytestore_neofs_gc_backlog_bytes{instance="nm",job="kytestore-neofs",kyte_plugin="neofs",namespace_id="7",nm_id="1"}'
+    values: '222 stale _'
   - series: 'kytestore_neofs_user_bytes{instance="nm",job="kytestore-plugin",kyte_plugin="kitecache"}'
     values: '111 111 111'
   - series: 'kytestore_neofs_nm_topology_current{instance="nm",job="kytestore-neofs",kyte_plugin="neofs",namespace_id="7",nm_id="1"}'
@@ -20,7 +28,7 @@ tests:
   - expr: 'count(@QUERY@)'
     eval_time: 0s
     exp_samples:
-    - {labels: '{}', value: 5}
+    - {labels: '{}', value: 9}
   - expr: '@QUERY@'
     eval_time: 30s
     exp_samples:

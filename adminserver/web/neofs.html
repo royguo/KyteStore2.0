@@ -52,7 +52,9 @@
         </div>
         <p id="down" class="warn" hidden></p>
         <div id="rows" class="scroll"></div>
-        <p class="notes">Select an endpoint for its RPC and GC history. Local counts reflect mounted shards.
+        <p class="notes">Select an endpoint for its RPC and GC history. Backlog counts obsolete records and retired Blobs once, before replication.
+          Age starts at the first nonempty sample and resets when the shard drains or remounts.
+          Check the CS disk metrics to confirm physical reclamation.
           A missing scrape does not prove lease loss. Check the Coordinator and NM logs before restarting a process.</p>
       </section>
       <details id="setup" class="panel plugin-setup">

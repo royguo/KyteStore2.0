@@ -92,7 +92,7 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
     isolated.assign(blocked.begin(), blocked.end());
   }
   std::vector<uint16_t> active;
-  uint64_t backups = 0, age = 0, sampled = 0;
+  uint64_t backups = 0, age = 0, sampled = 0, backlog_age = 0, obsolete = 0;
   Stats sum;
   for (size_t id = 0; id < shards_.size(); ++id) {
     auto local = Lookup(id);
@@ -104,6 +104,9 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
     ++sampled;
     if (local->sampled < static_cast<uint64_t>(now)) age = std::max<uint64_t>(age, now - local->sampled);
     const auto& s = local->snapshot;
+    obsolete = space::Add(obsolete, s.ObsoleteDataBytes());
+    if (local->backlog_since && local->backlog_since < static_cast<uint64_t>(now))
+      backlog_age = std::max(backlog_age, now - local->backlog_since);
     for (auto field :
          {&Stats::user_bytes, &Stats::file_count, &Stats::directory_count, &Stats::pages, &Stats::page_reads,
           &Stats::page_hits, &Stats::data_writing, &Stats::data_ready, &Stats::data_unpublished,
@@ -132,6 +135,10 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   metrics.Gauge("local_unpublished_blobs", sum.data_unpublished);
   metrics.Gauge("local_pending_unlinks", sum.pending_unlinks);
   metrics.Gauge("local_gc_pending_bytes", sum.data_gc_pending_bytes);
+  metrics.Gauge("local_gc_obsolete_bytes", obsolete);
+  metrics.Gauge("local_gc_backlog_bytes", space::Add(obsolete, sum.data_gc_pending_bytes));
+  metrics.Help("local_gc_backlog_age_ms", "Longest continuous nonempty sampled backlog on a mounted shard.");
+  metrics.Gauge("local_gc_backlog_age_ms", backlog_age);
   metrics.Gauge("local_gc_errors", space::Add(sum.data_gc_errors, sum.gc_sweep_errors));
   metrics.Gauge("local_gc_reclaimed_bytes", space::Add(sum.reclaimed_bytes, sum.data_gc_retired_bytes));
   metrics.Gauge("local_recovery_us", sum.recovery_us);
@@ -150,6 +157,26 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   metrics.Counter("report_failures", t.send_failures);
   metrics.Counter("snapshot_errors", t.snapshot_errors);
   t.ExportRpc(metrics);
+  const auto& gc = t.gc;
+  metrics.Counter("nm_gc_grant_skips", gc.grant_skips);
+  metrics.Counter("nm_gc_discard_calls", gc.discard_calls);
+  metrics.Counter("nm_gc_discard_ranges", gc.discard_ranges);
+  metrics.Help("nm_gc_discard_requested_bytes", "Submitted interval lengths including retries and repeated holes.");
+  metrics.Counter("nm_gc_discard_requested_bytes", gc.discard_requested_bytes);
+  metrics.Help("nm_gc_discard_committed_bytes", "New discarded bytes confirmed by the NM WAL, before device cleanup.");
+  metrics.Counter("nm_gc_discard_committed_bytes", gc.discard_committed_bytes);
+  metrics.Counter("nm_gc_discard_errors", gc.discard_errors);
+  metrics.Help("nm_gc_discard_wait_ms", "Elapsed milliseconds from candidate selection to the submitting turn.");
+  metrics.Counter("nm_gc_discard_wait_ms", gc.discard_wait_ms);
+  metrics.Counter("nm_gc_discard_us", gc.discard_us);
+  metrics.Gauge("nm_gc_discard_active", gc.discard_active);
+  metrics.Counter("nm_gc_sweep_calls", gc.sweep_calls);
+  metrics.Counter("nm_gc_sweep_lists", gc.sweep_lists);
+  metrics.Counter("nm_gc_sweep_entries", gc.sweep_entries);
+  metrics.Counter("nm_gc_sweep_unlinks", gc.sweep_unlinks);
+  metrics.Counter("nm_gc_sweep_errors", gc.sweep_errors);
+  metrics.Counter("nm_gc_sweep_us", gc.sweep_us);
+  metrics.Gauge("nm_gc_sweep_active", gc.sweep_active);
 
   // Export one global set only while serving the actual shard-zero grant.
   // The admin page treats two reporting owners as ambiguous during failover.
@@ -165,16 +192,21 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
     metrics.Gauge("space_oldest_report_ms", u.oldest_report_ms);
     metrics.Gauge("capacity_bytes", u.capacity_bytes);
     metrics.Gauge("user_bytes", u.user_bytes);
-    metrics.Gauge("over_capacity", u.capacity_bytes && u.user_bytes > u.capacity_bytes);
+    metrics.Gauge("over_capacity", space::OverCapacity(u));
     metrics.Gauge("files", u.file_count);
     metrics.Gauge("directories", u.directory_count);
     metrics.Gauge("meta_bytes", u.meta_bytes);
     metrics.Gauge("data_bytes", u.data_bytes);
     metrics.Gauge("meta_physical_bytes", u.meta_physical_bytes);
     metrics.Gauge("data_physical_bytes", u.data_physical_bytes);
-    metrics.Gauge("physical_bytes", space::Add(u.meta_physical_bytes, u.data_physical_bytes));
+    metrics.Help("physical_bytes", "Reachable Meta and Data Blob estimate after page rounding and replication.");
+    metrics.Gauge("physical_bytes", space::Physical(u));
+    metrics.Gauge("live_data_bytes", u.data_bytes - u.obsolete_data_bytes);
     metrics.Gauge("obsolete_data_bytes", u.obsolete_data_bytes);
+    metrics.Help("pending_gc_bytes", "Whole retired Data Blobs waiting for checkpoint publication.");
     metrics.Gauge("pending_gc_bytes", u.pending_gc_bytes);
+    metrics.Help("gc_backlog_bytes", "Obsolete records plus pending whole Data Blobs, before replication.");
+    metrics.Gauge("gc_backlog_bytes", space::Backlog(u));
   }
   metrics.Finish(text);
   return {};

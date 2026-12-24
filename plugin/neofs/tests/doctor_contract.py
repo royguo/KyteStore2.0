@@ -59,6 +59,19 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.check(sample(ids="0-5", count=6, local_sample_age_ms=2999,
                                            takeover_shards=4, nm_wal_queue_waiters=2))[0], 0)
 
+    def test_gc_coverage(self):
+        owner = sample(meta_bytes=2, data_bytes=18, live_data_bytes=12, obsolete_data_bytes=6,
+                       pending_gc_bytes=3, gc_backlog_bytes=9, local_gc_backlog_bytes=3, local_gc_backlog_age_ms=42)
+        other = sample("2", "2-4", owner=False)
+        code, result = self.check(owner, other)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["space"]["gc_backlog_bytes"], 9)
+        self.assertEqual(result["nodes"]["0"]["local_gc_backlog_age_ms"], 42)
+        self.assertNotIn("local_gc_backlog_bytes", result["nodes"]["1"])
+        self.assertNotIn("space", self.check(owner)[1])
+        self.assertNotIn("gc_backlog_bytes", self.check(sample(), other)[1]["space"])
+        self.assertEqual(self.check(owner, sample("2", "2-4", owner=False, gc_backlog_bytes=2))[0], 2)
+
     def test_invalid_scrapes(self):
         for text in (sample()[:-5], sample(ids="1-3"), sample(ids="0-3"), sample(ids="0,5-6"),
                      sample(ids="0,3-2"), sample(ids="0-1,999999999"), sample(ids="0-5,0-5", count=12),

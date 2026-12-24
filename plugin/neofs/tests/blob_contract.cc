@@ -372,7 +372,9 @@ static void SweepRetry() {
   calls.acquire = {{}};
   calls.release = {{}};
   calls.head_status = {};
+  gc::Activity activity;
   BlobBackend backend(sdk, leases, {});
+  backend.ObserveGC(activity);
   OK(backend.Acquire(7));
   std::unique_ptr<Segment> head;
   OK(backend.Create(head));
@@ -381,6 +383,9 @@ static void SweepRetry() {
     const auto stats = backend.Sweeps();
     CHECK(backend.HeadConfirmed() && calls.lists == i && calls.unlinks == i - 1);
     CHECK(stats.errors == (i == 1 ? 1 : 2) && stats.unlinks == (i == 3 ? 1 : 0));
+    CHECK(activity.sweep_calls == i && !activity.sweep_active && activity.sweep_lists == i);
+    CHECK(activity.sweep_entries == 3 * (i - 1) && activity.sweep_unlinks == stats.unlinks);
+    CHECK(activity.sweep_errors == stats.errors);
   }
 }
 
@@ -392,7 +397,9 @@ static void LoseGrantDuringCheckpoint() {
     calls = {};
     calls.acquire = calls.release = {{}};
     calls.head_status = {};
+    gc::Activity activity;
     BlobBackend backend(sdk, leases, {});
+    backend.ObserveGC(activity);
     OK(backend.Acquire(7));
     std::unique_ptr<Segment> head;
     OK(backend.Create(head));
@@ -405,6 +412,8 @@ static void LoseGrantDuringCheckpoint() {
     CHECK(backend.Publish(*head, {}).code == KYTESTORE_OUTCOME_UNKNOWN);
     CHECK(!backend.Live() && !backend.HeadConfirmed());
     CHECK(calls.lists == (during_list ? 2 : 0) && !calls.unlinks);
+    CHECK(!activity.sweep_active && activity.sweep_calls == during_list);
+    CHECK(!activity.sweep_unlinks && activity.sweep_lists == during_list);
     CHECK(backend.Publish(*head, {}).code == KYTESTORE_UNAVAILABLE);
     CHECK(calls.publishes == 1 && !calls.unlinks);
     std::unique_ptr<Segment> candidate;

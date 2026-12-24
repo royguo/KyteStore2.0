@@ -36,7 +36,6 @@ class InodeClient {
   Status FinishRead(ReadRpc& rpc, Reply& reply, std::span<const RangeInput> ranges) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;
   Status GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const;
-  Status StatFS(FilesystemUsage& out) const;
   Status SyncDir(Inode directory) const;
 
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;

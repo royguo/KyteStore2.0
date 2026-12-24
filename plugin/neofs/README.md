@@ -544,7 +544,7 @@ The installed [C++ SDK](include/neofs/sdk.h), [value types](include/neofs/sdk/ty
 | `ListFiles`, `ListShard` | Direct children only. Request 1–512 entries. Start with an empty cursor, then pass back the last successful binary cursor. Empty `next` ends the walk. A failure preserves the caller's previous output. |
 | `StatPaths` | Full paths grouped by parent, using one working directory and up to 4,096 inputs per window. |
 | `StatMany` | 1–4,096 names for one parent. Repeated names share one result. No snapshot across RPCs. |
-| `StatFS`, `FStatFS` | Query approximate logical and physical Blob usage across the dedicated namespace. `FStatFS` first verifies an open file. |
+| `StatFS`, `FStatFS` | Query shard zero for reachable Meta and Data Blob bytes and a replicated physical estimate. `FStatFS` first verifies an open file. |
 | `GetFilesystemInfo` | Cached identity, format version and immutable geometry. No network access. |
 | `GetDirectoryShards` | Compute logical shard IDs in listing order locally after resolving the directory. |
 | `GetClientStats` | Local total Peer attempts, read and create subsets, duplicate read names, admission rejections and effective queue limits. |
@@ -606,7 +606,9 @@ Set `--capacity-bytes=1099511627776` on the initial `mkfs` for a 1 TiB target. T
 
 For capacity alerts and optional local SDK metrics see [Monitor NeoFS](../../docs/guides/cluster-admin.md#monitor-neofs). To correlate space queries, set `NEOFS_SPACE_TRACE_EVERY=100` in the SDK process and `--trace-every=100` on the NMs. Match `sdk_space` and `nm_space` by namespace, peer, NM and sequence. Use `1` at both ends during a short investigation to see every request. Cache hits use no RPC.
 
-`StatFS` explicitly queries the Blob catalog through `GetNamespaceUsage`. `FStatFS(handle, usage)` first checks the file lease through its owner, then performs the same namespace query. Logical bytes include file and metadata Blobs, including retained segments awaiting GC. Physical bytes estimate storage across replicas. The namespace can change during a scan. The SDK cannot report available space or reserve capacity from these counters. Avoid polling them on the IO path.
+`StatFS` fetches the latest aggregate from shard zero, bypassing the SDK cache. `FStatFS(handle, usage)` first verifies the lease. Both return `UNAVAILABLE` for missing or stale reports and leave the output unchanged. Neither forces a new sample. Their logical total is `meta_bytes + data_bytes`. `GetStatus` uses `user_bytes` for the soft capacity. All three use `meta_physical_bytes + data_physical_bytes` for the physical estimate of the same sample.
+
+For a separate inventory, the Blob SDK's `GetNamespaceUsage` scans names and published lengths. This can include the superblock, unswept names and the full length of sparse Blobs after Discard. Use CS disk metrics to check available space.
 
 ### Fixed directory width
 
@@ -1163,7 +1165,7 @@ The optional [startup audit](src/gc/audit.cc) derives referenced bytes and the f
 
 The [data policy](src/gc/policy.h) selects Data Blob victims, orders the copy window and decides when to publish. KyteTree controls metadata repacking. It receives the current inventory, budgets and time as inputs. The shard FIFO owns the [scan position](src/gc/cleaner.h) and one read buffer. Recovery may discard both. A durable catalog removal remains safe across a restart because only a confirmed head permits the [sweep](src/gc/sweep.h). A failed sweep leaves unreachable names for a later publication.
 
-Use `GetStats(shard, stats)` for a local sample. Each NeoFS MetaServer emits a `NeoFS gc` line for each mounted shard at startup and on the first reporting cycle after each minute. The sample uses its own FIFO and performs no Namespace scan. Use `StatFS` on demand to compare with all published Blob names in the dedicated namespace. The two calls have independent sampling times.
+Use `GetStats(shard, stats)` for a local sample. Each NeoFS MetaServer emits a `NeoFS gc` line for each mounted shard at startup and on the first reporting cycle after each minute. The sample uses its own FIFO and performs no namespace scan. `StatFS` aggregates the same scope across shards. A shard sample and the filesystem report can have different timestamps.
 
 | SDK metric | Interpretation |
 | --- | --- |
@@ -1175,7 +1177,18 @@ Use `GetStats(shard, stats)` for a local sample. Each NeoFS MetaServer emits a `
 | `data_gc_retired_bytes` | Cumulative remaining source bytes retired by checkpoints, excluding previously confirmed holes. This is gross retirement. Subtracting copied payload alone ignores headers and metadata. |
 | `gc_sweep_unlinks`, `gc_sweep_errors` | Acknowledged name removals and failed list or unlink operations since backend startup. Check `NeoFS gc_sweep` logs and the writer lease if errors rise. The namespace can also contain the superblock and unswept segments. |
 
-Use `NeoFS gc_discard` to identify the shard, Data Blob, number of ranges, newly requested bytes and MS status. Only CS can confirm a physical release. Compare deltas of `kytestore_chunkserver_reclaim_unmapped_bytes_total` on the replicas with `kytestore_chunkserver_disk_free_bytes` across the cluster. The latter includes unrelated allocations. Blob namespace totals can still include the full EOF.
+The NM exposes the following OpenMetrics series with the `kytestore_neofs_` prefix. Process counters reset on NM restart. Scraping reads in-memory samples and performs no Blob requests.
+
+| Series | Interpretation |
+| --- | --- |
+| `live_data_bytes`, `gc_backlog_bytes` | The shard-zero owner reports live Data records including headers. Backlog adds obsolete records in reachable Blobs to bytes of retired Blobs waiting for checkpoint publication. It excludes live data pinned by open handles and later MS or CS cleanup. |
+| `local_gc_backlog_bytes`, `local_gc_backlog_age_ms` | Local backlog and the longest time a mounted shard has continuously reported nonzero backlog. Age starts at the first such sample and resets on drain or remount. Check sample freshness before using it. |
+| `nm_gc_grant_skips_total`, `nm_gc_discard_active`, `nm_gc_discard_{calls,ranges,errors}_total` | Repeated observations of protected Blobs, current RPCs and completed work. An attempt that loses ownership counts as an error. |
+| `nm_gc_discard_{requested_bytes,committed_bytes}_total` | Requested interval lengths include repeated holes and retries. Committed bytes count only newly confirmed gaps after the local WAL commit. |
+| `nm_gc_discard_{wait_ms,us}_total` | Cumulative time from plan selection to submission in milliseconds, including the checkpoint, and time inside the backend call in microseconds. The first interval excludes the preceding SDK grant delay. |
+| `nm_gc_sweep_active`, `nm_gc_sweep_{calls,lists,entries,unlinks,errors,us}_total` | Concurrent sweeps and totals for passes, catalog list calls, names scanned, acknowledged removals, errors and elapsed microseconds. Passes include interrupted scans. |
+
+Use `NeoFS gc_discard` to correlate shard, Data Blob, ranges, candidate bytes, requested bytes, wait time, RPC time and status. A successful RPC can precede the WAL commit. Compare deltas of `kytestore_chunkserver_reclaim_unmapped_bytes_total` on the replicas with `kytestore_chunkserver_disk_free_bytes`. Only complete physical clusters can be unmapped. These disk-level counters include activity from other filesystems.
 
 **Upgrade** — Existing usage rows remain readable. Once a shard has written a sparse usage row, older NMs and offline checkers reject it. Use a matching NM and `neofs_fsck` for recovery.
 

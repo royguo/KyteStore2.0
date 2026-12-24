@@ -182,7 +182,7 @@ static void Observability() {
   stats.gc_sweep_errors = 1;
   const auto line = gc::Report(7, 3, stats);
   for (auto text : {"namespace=7 shard=3", "reachable_logical_bytes=400 ", "estimated_physical_bytes=36864 ",
-                    "data_obsolete_bytes=290 ", "pending_bytes=200 ", "sweep_errors_total=1"})
+                    "data_obsolete_bytes=290 ", "pending_bytes=200 ", "backlog_bytes=490 ", "sweep_errors_total=1"})
     CHECK(line.find(text) != line.npos);
 }
 }  // namespace neofs::test

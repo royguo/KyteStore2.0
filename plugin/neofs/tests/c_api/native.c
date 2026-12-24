@@ -197,6 +197,9 @@ static void exercise(const char* endpoint) {
   neofs_space_usage_t space;
   OK(neofs_get_space_usage(c, 0, &space));
   CHECK(space.reported_shards == 4 && !space.stale_shards && space.meta_physical_bytes >= space.meta_bytes);
+  neofs_usage_t retained;
+  OK(neofs_stat_fs(c, &retained));
+  CHECK(retained.logical_bytes && retained.physical_bytes >= retained.logical_bytes);
   size_t metrics_bytes = 0;
   char metrics[16384];
   CHECK(neofs_get_config_json(c, NULL, 0, &metrics_bytes) == KYTESTORE_OUT_OF_RANGE && metrics_bytes > 1);

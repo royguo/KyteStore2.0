@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,7 @@ def exercise(args, work):
         output = stack.enter_context(args.report.open("x")) if args.report else sys.stdout
         origin = time.monotonic()
         owners = {}
+        metrics_ports = {}
         logs = {}
         epoch = [0, 0]
         links = {f.shard: None for f in args.plan if f.action in ("co_partition", "co_reply")}
@@ -73,6 +75,11 @@ def exercise(args, work):
             argv = [args.build.resolve() / "neofs_metaserver", "--coordinator=" + address, *budget,
                     "--shards=2", "--takeover=off", f"--shard={shard}", "--lease-ms=5000", f"--cache-pages={args.cache_pages}",
                     f"--segment-bytes={args.segment_bytes}", f"--segments={args.segments}", f"--deltas={args.deltas}", "--verify-on-open=on"]
+            if args.discard_gc:
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    metrics_ports[shard] = sock.getsockname()[1]
+                argv.extend(["--space-report-ms=1000", f"--metrics-port={metrics_ports[shard]}"])
             before = time.monotonic()
             with log.open("w") as f:
                 p = subprocess.Popen(argv, env=env, stdout=f, stderr=f)
@@ -189,7 +196,7 @@ def exercise(args, work):
         start(1)
         if args.discard_gc:
             from discard_chaos import exercise_discard
-            exercise_discard(args, env, cluster, owners, start, event, diagnostics, inspect)
+            exercise_discard(args, env, cluster, owners, start, event, diagnostics, inspect, metrics_ports)
             finish(discard_gc=True)
             return
         if args.writer_rounds:

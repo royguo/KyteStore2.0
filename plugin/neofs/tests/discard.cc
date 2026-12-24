@@ -40,6 +40,7 @@ static void BoundedRanges() {
 
 struct Fixture {
   Config c;                                    // One shard, no content cache, full catalog checks on recovery.
+  gc::Activity activity;                       // One NM lifetime across reopen attempts.
   Memory disk;                                 // Durable images and holes, retained across owner changes.
   uint64_t now = 1000;                         // Simulated lease and maintenance clock in milliseconds.
   std::unique_ptr<FileSystem> fs;              // Current owner, replaced on restart.
@@ -49,11 +50,12 @@ struct Fixture {
   kytestore_status_t response = KYTESTORE_OK;  // Injected outcome of MS admission.
   Faults::Ranges last;                         // Absolute byte ranges in the latest submission.
   Fixture() {
+    disk.ObserveGC(activity);
     c.verify_on_open = true;
     c.cache_pages = 0;
     c.capacity = 32u << 20;
     disk.faults.discard = [&](SegmentId target, const Faults::Ranges& ranges) {
-      CHECK(id == target);
+      CHECK(id == target && activity.discard_active == 1);
       ++calls;
       last = ranges;
       if (response == KYTESTORE_OK || response == KYTESTORE_OUTCOME_UNKNOWN)
@@ -107,16 +109,22 @@ static void FrozenPlan() {
   const auto head = f.disk.active;
   f.Tick();
   CHECK(head != f.disk.active && !f.calls);
+  f.now += 17;
   f.Remove("later");
   f.Call({Op::Create, kRoot, "dead", 0, "different inode"});
   f.Tick();
   CHECK(f.calls == 1 && f.last.size() == 1 && f.last.front().offset == kBlock && f.last.front().length == kGap);
   CHECK(f.fs->Counters().data_storage_bytes == kGap + 3 * kBlock);
+  CHECK(f.activity.discard_calls == 1 && f.activity.discard_active == 0);
+  CHECK(f.activity.discard_wait_ms == 17 && f.activity.discard_committed_bytes == kGap);
   f.Verify();
   f.Restart();
   f.Tick();
   f.Tick();
   CHECK(f.calls == 2 && f.last.size() == 2);
+  // The second request includes the first hole. Charge the new gap once.
+  CHECK(f.activity.discard_ranges == 3 && f.activity.discard_requested_bytes == 3 * kGap);
+  CHECK(f.activity.discard_committed_bytes == 2 * kGap && !f.activity.discard_errors);
   CHECK(f.last[1].offset == 2 * kBlock + kGap && f.last[1].length == kGap);
   CHECK(f.fs->Counters().data_storage_bytes == 3 * kBlock && !f.fs->Counters().data_gc_bytes);
   f.Restart();
@@ -176,6 +184,8 @@ static void Recovery() {
     }
     f.Restart();
     f.Verify();
+    CHECK(!f.activity.discard_committed_bytes && !f.activity.discard_active);
+    CHECK(f.activity.discard_calls == f.calls && f.activity.discard_errors == (cut >= 5));
     auto previous = f.calls;
     f.Tick();
     f.Tick();
@@ -184,6 +194,8 @@ static void Recovery() {
     f.Restart();
     f.Verify();
     CHECK(f.fs->Counters().data_storage_bytes == 2 * kBlock);
+    CHECK(f.activity.discard_committed_bytes == kGap);
+    CHECK(f.activity.discard_requested_bytes == kGap * (previous + 1));
   }
 }
 
@@ -258,6 +270,7 @@ static void WholeBlob(bool planned) {
   f.Remove("right");
   for (int i = 0; i < 5; ++i) f.Tick();
   CHECK(!f.calls && !f.disk.objects.contains(f.id));
+  CHECK(!f.activity.discard_calls && !f.activity.discard_committed_bytes);
 }
 }  // namespace neofs::test::discard
 

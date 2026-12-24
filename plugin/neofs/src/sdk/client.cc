@@ -1,5 +1,5 @@
 #include "sdk/client_impl.h"
-#include "space/protocol.h"
+#include "space/usage.h"
 
 namespace neofs::sdk {
 bool FileInfo::IsStriped() const { return directory && neofs::IsStriped(inode); }
@@ -67,7 +67,11 @@ Status Client::MakeQualified(std::string_view path, std::string& out) const {
   return {};
 }
 Status Client::GetFilesystemInfo(FilesystemInfo& out) const { return impl_->ops.GetFilesystemInfo(out); }
-Status Client::StatFS(FilesystemUsage& out) const { return impl_->ops.StatFS(out); }
+Status Client::StatFS(FilesystemUsage& out) const {
+  SpaceUsage usage;
+  auto s = GetSpaceUsage(usage, 0);
+  return s.ok() ? space::Reachable(usage, out) : s;
+}
 Status Client::GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const {
   return impl_->ops.GetSpaceUsage(out, max_age_ms);
 }
@@ -75,9 +79,10 @@ Status Client::GetStatus(FilesystemStatus& out) const {
   SpaceUsage usage;
   auto s = GetSpaceUsage(usage);
   if (!s.ok()) return s;
-  if (!usage.Complete()) return {KYTESTORE_UNAVAILABLE, "NeoFS space reports are missing or stale"};
   FilesystemStatus status;
-  status.used = {usage.user_bytes, space::Add(usage.meta_physical_bytes, usage.data_physical_bytes)};
+  if (auto ready = space::Reachable(usage, status.used); !ready.ok()) return ready;
+  // Only visible file lengths count towards the soft capacity.
+  status.used.logical_bytes = usage.user_bytes;
   if (usage.capacity_bytes) {
     status.capacity_bytes = usage.capacity_bytes;
     status.remaining_bytes = usage.capacity_bytes - std::min(usage.capacity_bytes, usage.user_bytes);

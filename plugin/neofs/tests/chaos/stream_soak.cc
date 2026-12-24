@@ -387,6 +387,26 @@ void SparseBlob(Client& sdk, std::string_view mode) {
   OK(sdk.GetStats(shard, s));
   CHECK(s.data_segments == 1 && s.data_live_bytes == kept && s.data_storage_bytes == kept);
   Verify(sdk, name, seed, keep);
+  // The namespace EOF stays at the old length. Both APIs must use a
+  // complete post-discard NM sample, even after both owners restarted.
+  auto deadline = Clock::now() + std::chrono::seconds(15);
+  SpaceUsage space;
+  for (;;) {
+    OK(sdk.GetSpaceUsage(space, 0));
+    if (space.Complete() && space.user_bytes == keep && space.data_bytes == kept) break;
+    CHECK(Clock::now() < deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  CHECK(!space.obsolete_data_bytes && !space.pending_gc_bytes);
+  FilesystemUsage usage;
+  OK(sdk.StatFS(usage));
+  // Compare the same sample, even if another reporting turn ran during StatFS.
+  OK(sdk.GetSpaceUsage(space));
+  CHECK(usage.logical_bytes == kept + space.meta_bytes);
+  CHECK(usage.physical_bytes == space.data_physical_bytes + space.meta_physical_bytes);
+  FilesystemStatus status;
+  OK(sdk.GetStatus(status));
+  CHECK(status.used.logical_bytes == keep && status.used.physical_bytes == usage.physical_bytes);
 }
 void Drain(Client& sdk, bool cold) {
   auto started = Clock::now();
