@@ -256,10 +256,7 @@ Status Service::Maintain(const Call& c, uint32_t limit, ReclaimTurn& turn, bool 
   auto status = Transact(c, Access::CatalogMaintenance, [&](Transaction& tx) -> Status {
     next = {turn.prefix, turn.detached};
     if (expire_sessions) ExpireSessions(tx, limit);
-    // Keep the ticket fan-out and the duration of any catalog row lock bounded in every transaction.
-    const auto groups = std::min<uint32_t>(limit, 4);
-    ReclaimPrefix(tx, groups, next);
-    ReclaimDetached(tx, groups, next);
+    GcManager(*this).Sweep(tx, limit, next);
     return {};
   });
   // A failed commit publishes neither the cursor nor an apparent reduction in live mappings.

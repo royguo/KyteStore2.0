@@ -11,6 +11,7 @@
 #include "metaserver/cache/read_map_cache.h"
 #include "metaserver/client.h"
 #include "metaserver/creation_authority.h"
+#include "metaserver/gc/manager.h"
 #include "metaserver/group_grant_policy.h"
 #include "metaserver/id_allocator.h"
 #include "metaserver/metadata_gc.h"
@@ -23,27 +24,11 @@ struct BlobInspection;
 }  // namespace kyte::protocol
 
 namespace kyte::meta {
-// One catalog worker owns this volatile cursor. Restarting at zero rediscovers all durable work.
-struct ReclaimSweep {
-  uint64_t after = 0;  // Last visited Blob ID in this queue. Zero starts a sweep.
-  uint64_t end = 0;    // Highest eligible Blob ID when this pass began. Zero opens a new pass.
-};
-
 // Each catalog worker uses the durable cursor in the shared store. This hint suppresses idle SQL polls.
 struct OfflineScanPoll {
   Digest generation{};         // Last published Coordinator restriction set seen by this worker.
   uint64_t next_check_us = 0;  // Local monotonic time when this worker should check the shared cursor again.
 };
-struct ReclaimTurn {
-  ReclaimSweep prefix;           // Position in the queue of released Blob prefixes.
-  ReclaimSweep detached;         // Independent position in the queue of detached Groups.
-  bool progressed = false;       // The last committed turn consumed a marker or retired a Group.
-  uint32_t prefix_groups = 0;    // Released mappings retired in this transaction.
-  uint32_t detached_groups = 0;  // Detached suffix Groups retired in this transaction.
-  uint64_t prefix_bytes = 0;     // Released logical bytes before protection, excluding in-Group cuts.
-  uint64_t detached_bytes = 0;   // Formerly mapped suffix bytes before protection.
-};
-
 // The three injected dependencies outlive the service. All authoritative state belongs to the store.
 class Service final : public BlobMetadataClient, public MaintenanceClient, public PhysicalWorkQueue {
  public:
@@ -145,6 +130,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   Status ReportResults(const Call&, std::span<WorkResult>) override;
 
  private:
+  friend class GcManager;
   struct ReceiptCounts {
     size_t seals = 0;    // Newly completed ordinary Seal tickets in the committed batch.
     size_t deletes = 0;  // Newly completed UID-bound Delete tickets in the committed batch.
@@ -269,9 +255,6 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
                           uint64_t cap_us = ServiceOptions::kWorkRetryMaxUs);
   static void RecheckFence(Transaction&, const GroupRecord&, size_t slot, uint64_t redo_end, bool backoff);
   bool RecoverUaw(Transaction&, GroupRecord&);
-  void ReclaimDetached(Transaction&, size_t group_limit, ReclaimTurn&);
-  void ReclaimPrefix(Transaction&, size_t group_limit, ReclaimTurn&);
-  static StorePage NextReclaimJobs(Transaction&, Table, ReclaimSweep&, size_t limit);
   static std::vector<GroupRecord> ReadReferencedGroups(Transaction&, const StorePage&);
   void Seal(Transaction&, BlobRecord&, uint64_t mapped_length, std::vector<GroupSealNotice>* notices = nullptr);
   void FinalizeActiveGroup(Transaction&, BlobRecord&, GroupRecord&, uint64_t mapped, std::vector<GroupSealNotice>*);

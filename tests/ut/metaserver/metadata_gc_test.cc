@@ -319,6 +319,16 @@ static void ReclaimPrefixChecksOwner() {
     assert(tx.Required<uint64_t>({Table::Mapping, blob, 0}) == first);
     auto g = tx.Required<GroupRecord>({Table::Group, second});
     g.blob.low = blob;
+    g.chunk.mapped_length = 4097;
+    tx.Put({Table::Group, second}, g);
+    return {};
+  }));
+  // A stale or damaged marker cutting through even one retained byte must roll back the entire batch.
+  assert(f.a->Maintain(f.call, 16).code == KYTESTORE_CORRUPTION);
+  RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    assert(tx.Required<GroupRecord>({Table::Group, first}).state == GroupState::Sealed);
+    auto g = tx.Required<GroupRecord>({Table::Group, second});
+    g.chunk.mapped_length = 4096;
     tx.Put({Table::Group, second}, g);
     return {};
   }));
