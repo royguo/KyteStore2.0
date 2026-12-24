@@ -144,10 +144,20 @@ static void Accounting() {
   second.io[0].sampled_requests = 1;
   second.io[0].stages[0].Observe(771);
   second.rtc[1].bytes = 9123;
+  first.trim_reads = {.blocked_ranges = 3, .guards = 1, .guard_us = 20, .drain_us = 5, .active = 1, .oldest_us = 11};
+  first.trim_reads.contended.Observe(20);
+  second.trim_reads = {.blocked_ranges = 2, .guards = 2, .guard_us = 40, .drain_us = 7, .active = 1, .oldest_us = 9};
+  second.trim_reads.contended.Observe(10);
   IoResourceMetrics third = second.resources;
   // The third partition shares the second worker's poller and DMA pool.
   partition::AddStore(second.resources, third);
+  partition::AddTrimReads(second.trim_reads, {.guards = 1, .guard_us = 30, .active = 1, .oldest_us = 15});
   partition::AddWorker(first, second, 1);
+  const auto& trim = first.trim_reads;
+  assert(trim.blocked_ranges == 5 && trim.guards == 4 && trim.guard_us == 90 && trim.drain_us == 12);
+  assert(trim.active == 3 && trim.oldest_us == 15);
+  assert(trim.contended.count == 2 && trim.contended.sum_us == 30);
+  assert(trim.contended.buckets[1] == 1 && trim.contended.buckets[2] == 1);
   assert(first.resources.metadata.reclaim_bytes == UINT64_MAX);
   assert(first.mounted_reclaim.bytes == 203 && first.mounted_reclaim.recent == 3);
   assert(first.resources.metadata.records == 21 && first.resources.handles.resident == 27);

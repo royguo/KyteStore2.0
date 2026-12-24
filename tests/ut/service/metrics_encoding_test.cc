@@ -42,6 +42,10 @@ int Entry(int, char**) {
   snapshot.rpc.resources.io_wait.depth = 2;
   snapshot.rpc.resources.metadata.reclaim_bytes = 123;
   snapshot.rpc.resources.unmapped_bytes = 1048576;
+  snapshot.rpc.trim_reads = {
+      .blocked_ranges = 8, .guards = 3, .guard_us = 500000, .drain_us = 250, .active = 2, .oldest_us = 1500};
+  snapshot.rpc.trim_reads.contended.Observe(1000);
+  snapshot.rpc.trim_reads.contended.Observe(125000);
   snapshot.recovery.reclaim.bytes = 16384;
   snapshot.recovery.reclaim.recent = 4;
   auto& retention = snapshot.maintenance.tasks[size_t(MaintenanceTask::Retention)];
@@ -134,7 +138,20 @@ int Entry(int, char**) {
       } else
         assert(value == 0);
     }
+    if (labels.at("__name__") == "kytestore_chunkserver_trim_contended_guard_seconds_bucket") {
+      const auto& bound = labels.at("le");
+      assert(series.samples(0).value() == (bound == "+Inf" ? 2 : std::stod(bound) >= 0.001 ? 1 : 0));
+      ++reclaim_series;
+    }
     for (const auto& [name, expected] : std::initializer_list<std::pair<const char*, double>>{
+             {"kytestore_chunkserver_trim_blocked_read_ranges_total", 8},
+             {"kytestore_chunkserver_trim_guards_total", 3},
+             {"kytestore_chunkserver_trim_guard_seconds_total", 0.5},
+             {"kytestore_chunkserver_trim_reader_drain_seconds_total", 0.00025},
+             {"kytestore_chunkserver_trim_active_guards", 2},
+             {"kytestore_chunkserver_trim_oldest_guard_seconds", 0.0015},
+             {"kytestore_chunkserver_trim_contended_guard_seconds_count", 2},
+             {"kytestore_chunkserver_trim_contended_guard_seconds_sum", 0.126},
              {"kytestore_chunkserver_reclaim_pending_logical_bytes", 123},
              {"kytestore_chunkserver_reclaim_unmapped_bytes_total", 1048576},
              {"kytestore_chunkserver_reclaim_logical_bytes_total", 16384},
@@ -196,7 +213,7 @@ int Entry(int, char**) {
     }
   }
   assert(sizes == size_series && payload_series == IoSizeHistogram::kBounds.size() + 2);
-  assert(reclaim_series == 4);
+  assert(reclaim_series == 4 + 8 + IoHistogram::kBoundsUs.size());
   assert(batch_series == 4 && connection_series == 11 && found && running && pruned && wait_reported &&
          size_t(request.timeseries_size()) < 586 + reclaim_series + 4 + size_series + batch_series);
   const auto stale = MetricsEncoder::RemoteWrite(snapshot, options, true);
@@ -209,6 +226,9 @@ int Entry(int, char**) {
   assert(text.find("kytestore_chunkserver_backpressure_waits_total") != text.npos);
   assert(text.find("kytestore_chunkserver_backpressure_limit_bytes") != text.npos);
   assert(text.find("# TYPE kytestore_chunkserver_io_size_bytes histogram\n") != text.npos);
+  assert(text.find("# TYPE kytestore_chunkserver_trim_blocked_read_ranges counter\n") != text.npos);
+  assert(text.find("# TYPE kytestore_chunkserver_trim_contended_guard_seconds histogram\n") != text.npos);
+  assert(text.find("# TYPE kytestore_chunkserver_trim_oldest_guard_seconds gauge\n") != text.npos);
   assert(text.find(R"(operation="read",stage="request",le="8192"} 3)") != text.npos);
   assert(text.ends_with("# EOF\n"));
   assert(text.find("# TYPE kytestore_chunkserver_requests counter\n") != text.npos);

@@ -240,7 +240,11 @@ class MetricsProcess:
             for record in records:
                 assert record[3]["Authorization"] == "Bearer test-token"
             series = Wire.decode(records[0][1])
-            assert 100 < len(series) <= 586 + 1 + 2 * 13  # One unmap counter and two heartbeat tasks.
+            trim = [(labels, value) for labels, _, value in series
+                    if labels["__name__"].startswith("kytestore_chunkserver_trim_")]
+            # Six fixed series and nine histogram series must exist before the first Trim.
+            assert len(trim) == 15 and all(value == 0 for _, value in trim)
+            assert 100 < len(series) <= 586 + 1 + 2 * 13 + len(trim)
             assert sum(labels["__name__"] == "kytestore_chunkserver_reclaim_unmapped_bytes_total"
                        for labels, _, _ in series) == 1
             assert all(labels["instance"] == "test-node" for labels, _, _ in series)

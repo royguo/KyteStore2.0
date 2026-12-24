@@ -14,6 +14,25 @@ With no trace ID, an ordinary request performs no detailed trace clock reads, st
 
 Log lines carry `node_id`, `disk_id` and `unique_id`. During bootstrap or outside a request, an unavailable disk or node is rendered as `-` and an unknown local instance as `0`. A nonzero `trace_id` is included when the scope has one. The process identity provides a fallback for the reporting and maintenance helpers. Repeated operational warnings can be rate-limited per call site. The bounded RTC thread-placement recorder used by tests is enabled explicitly in the test process. [Structured logger](../../src/common/log.cc) · [RTC event recorder](../../src/chunkserver/rtc_events.h)
 
+## Trim and foreground reads
+
+While a Chunk is under Trim, CS waits for earlier reads to finish and rejects new reads of that Chunk with `BUSY`, even outside the released range. The SDK can try another eligible replica within its deadline. Open the disk's [Metrics tab](../guides/process-dashboard.md#inspect-settings-metrics-and-logs) and filter for `kytestore_chunkserver_trim_`. These metrics cover both managed and standalone Trim, independent of IO sampling.
+
+| Metric suffix | Interpretation |
+|---|---|
+| `blocked_read_ranges_total` | Read ranges rejected by this guard at the CS. A batch counts each rejected range once. Retries are separate attempts. A blocked range can still succeed on another replica. |
+| `guards_total`, `guard_seconds_total` | Completed protection windows and their cumulative duration, including failed attempts after acquisition. One multi-range Trim holds a single guard. |
+| `contended_guard_seconds` | Histogram of the full duration of completed guards that rejected at least one read. Ten rejections under one guard produce ten blocked ranges and one duration observation. |
+| `reader_drain_seconds_total` | Portion of completed guard time spent waiting for earlier reads. Compare it with total guard time to separate reader drain from the remaining work, including backend IO and Flush. |
+| `active_guards`, `oldest_guard_seconds` | Number of protected Chunks and age of the oldest active guard at sampling time. Both return to zero when idle. |
+
+Durations measure protection on each Chunk. Concurrent windows can add up to more than one second per second on a disk. The CS returns `BUSY` immediately, so these durations cannot measure end-to-end client latency. To find the mean contended window in milliseconds per disk, use the following PromQL query. A disk with no completed contended windows has no mean for the interval.
+
+```promql
+1000 * rate(kytestore_chunkserver_trim_contended_guard_seconds_sum[5m])
+  / (rate(kytestore_chunkserver_trim_contended_guard_seconds_count[5m]) > 0)
+```
+
 ## SPDK blob handle cache
 
 A disk process opens SPDK blob handles on demand. The default `--max-open-handles=131072` allows

@@ -1310,6 +1310,7 @@ RpcMetricsSnapshot PhotonChunkServer::GetMetricsSnapshot(bool include_disk_alloc
   result.sample_every = impl_->options.metrics_sample_every;
   result.store_fenced = impl_->store.IsFenced();
   result.resources = impl_->store.GetIoResources(include_disk_allocation);
+  result.trim_reads = impl_->store.GetTrimReadMetrics();
   result.writer_wait = impl_->writer_waiters.Snapshot();
   result.writer_chunks = impl_->locks.size();
   result.repair_rpc = impl_->repair_requests.Snapshot();

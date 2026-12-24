@@ -36,7 +36,7 @@ Result BatchReader::Prepare(LocalChunkStore& store, uint64_t id, uint64_t uid, s
     previous_end = first + ranges_state_[i].count;
   }
   if (candidate && options.max_bytes && !deadline.Expired()) {
-    auto result = store.Load(id, state_, true);
+    auto result = store.Load(id, state_, ranges.size());
     if (!result.ok() || uid != state_.unique_id) {
       for (auto& range : ranges_state_) range.code = result.ok() ? Code::kConflict : result.code;
       merged_ = ranges.size();

@@ -220,6 +220,18 @@ struct LocalChunkStore::WriteReservation {
   }
 };
 
+// Service snapshots run on the owner. Keep this scan out of GetIoResources(),
+// which also feeds foreground admission on every request.
+TrimReadMetrics LocalChunkStore::GetTrimReadMetrics() const noexcept {
+  auto result = trim_reads_;
+  if (!trimming_.empty()) {
+    result.active = trimming_.size();
+    const auto now = kytestore::SystemUtil::MonotonicMicros();
+    for (const auto& [id, trim] : trimming_) result.oldest_us = std::max(result.oldest_us, now - trim.started_us);
+  }
+  return result;
+}
+
 IoResourceMetrics LocalChunkStore::GetIoResources(bool include_disk_allocation) const {
   auto r = fs_.GetIoResources();
   r.tail_wait = tail_waiters_.Snapshot();
@@ -653,19 +665,25 @@ Result LocalChunkStore::MarkReadOnly(uint64_t id, uint64_t unique_id, uint64_t o
     return {Code::kBusy, "isolation journal pending"};
   return Fence(id, state, {}, ChunkStatus::BrokenReadOnly);
 }
-Result LocalChunkStore::Load(std::uint64_t id, ChunkState& state, bool reading) {
+Result LocalChunkStore::Load(std::uint64_t id, ChunkState& state, size_t read_ranges) {
   if (lifecycle_failed_) return {Code::kJournalUnavailable, "lifecycle journal unavailable; server fenced"};
-  if (trimming_.contains(id)) return {Code::kBusy, "chunk discard in progress"};
+  if (auto trim = trimming_.find(id); trim != trimming_.end()) {
+    if (read_ranges) {
+      trim_reads_.blocked_ranges += read_ranges;
+      trim->second.contended = true;
+    }
+    return {Code::kBusy, "chunk discard in progress"};
+  }
   const auto fence = fenced_.find(id);
   auto result = GetState(id, state);
   if (!result.ok()) return result;
   if (state.status == ChunkStatus::LogicalDeleted) return {Code::kChunkDeleted, "deleted chunk"};
-  if (!reading && deleting_.contains(id)) return {Code::kBusy, "chunk deletion in progress"};
+  if (!read_ranges && deleting_.contains(id)) return {Code::kBusy, "chunk deletion in progress"};
   if (fence != fenced_.end()) {
     state.SetStatus(fence->second.status);
     state.LimitReads(fence->second.read_end);
   }
-  if (state.status == ChunkStatus::BrokenNotAvailable || (!reading && state.status == ChunkStatus::BrokenReadOnly))
+  if (state.status == ChunkStatus::BrokenNotAvailable || (!read_ranges && state.status == ChunkStatus::BrokenReadOnly))
     return {Code::kChunkBroken, kChunkStatusNames[size_t(state.status.Summary())]};
   if (!ChunkFormat::ValidExtent(state.options.capacity, state.length)) {
     return Fence(id, state, {Code::kCorruption, "invalid chunk metadata"});
@@ -1546,18 +1564,33 @@ Result LocalChunkStore::TrimPages(uint64_t id, uint64_t unique_id, std::span<con
     if (clusters && ((first + 1) % n || count % n))
       return {Code::kInvalidArgument, "discard cannot release a partial cluster"};
   }
-  trimming_.insert(id);
+  // Keep the original whole-Chunk exclusion. The map entry stays stable while
+  // other Chunks acquire or release their own guards during cooperative waits.
+  const auto [slot, inserted] = trimming_.try_emplace(id, ActiveTrim{kytestore::SystemUtil::MonotonicMicros()});
+  if (!inserted) return {Code::kBusy, "chunk discard in progress"};
   struct TrimGuard {
-    std::set<std::uint64_t>& set;  // Chunks with an active trim.
-    std::uint64_t id;              // Chunk released when this trim finishes.
-    ~TrimGuard() { set.erase(id); }
-  } guard{trimming_, id};
+    LocalChunkStore& store;                   // RTC-local owner of the guard and counters.
+    decltype(trimming_)::iterator entry;      // Protected Chunk until backend completion or failure.
+    std::optional<uint64_t> drained_us = {};  // Unset if we exited before finishing the reader drain.
+    ~TrimGuard() {
+      auto& stats = store.trim_reads_;
+      const auto duration = kytestore::SystemUtil::MonotonicMicros() - entry->second.started_us;
+      ++stats.guards;
+      stats.guard_us += duration;
+      stats.drain_us += drained_us.value_or(duration);
+      if (entry->second.contended) stats.contended.Observe(duration);
+      store.trimming_.erase(entry);
+    }
+  } guard{*this, slot};
   // Trim is exceptional maintenance, unlike Append: drain existing readers and
   // return BUSY to new ones so a read cannot race an extent deallocation.
+  bool waited = false;
   while (active_reads_.contains(state.Object(id))) {
     if (!cooperative_yield_) return {Code::kConflict, "discard waiting for readers"};
+    waited = true;
     cooperative_yield_();
   }
+  guard.drained_us = waited ? kytestore::SystemUtil::MonotonicMicros() - slot->second.started_us : 0;
   effects.armed = true;
   for (auto [first, count] : pages) {
     result = clusters ? fs_.TrimClusters(state.Object(id), first * kPageBytes, count * kPageBytes)
@@ -1653,7 +1686,7 @@ Result LocalChunkStore::FinishRead(const ReadPin& pin, const ChunkState& state, 
   if (lifecycle_failed_) return {Code::kJournalUnavailable, "lifecycle journal unavailable; server fenced"};
   if (pin.readers.overlapped || state.status == ChunkStatus::BrokenReadOnly || fenced_.contains(id)) {
     ChunkState latest;
-    auto result = Load(id, latest, true);
+    auto result = Load(id, latest, 1);
     if (!result.ok()) return result;
     if (latest.unique_id == state.unique_id) {
       result = CheckReadEnd(latest, offset, length);
@@ -1673,7 +1706,7 @@ Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, Ch
   auto size = kytestore::client::ValidatePayload(length);
   if (!size.ok()) return size;
   ChunkState state;
-  auto result = Load(id, state, true);
+  auto result = Load(id, state, 1);
   if (!result.ok()) return result;
   if (uid && uid != state.unique_id) return {Code::kConflict, "read source instance changed"};
   result = CheckReadEnd(state, offset, length);
@@ -1689,7 +1722,7 @@ Result LocalChunkStore::ReadData(uint64_t id, uint64_t offset, size_t length, Ch
     if (!result.ok()) return ClassifyFailure(id, state, std::move(result));
     if (identity.status == ChunkStatus::BrokenNotAvailable)
       return Fence(id, state, {Code::kChunkBroken, "physical identity verification failed"});
-    result = Load(id, state, true);
+    result = Load(id, state, 1);
     if (!result.ok()) return result;
     if (state.unique_id != identity.unique_id) return {Code::kConflict, "read identity changed during inspection"};
     result = CheckReadEnd(state, offset, length);

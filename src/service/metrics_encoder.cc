@@ -253,6 +253,23 @@ void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
   gauge("kytestore_chunkserver_reclaim_pending_chunks", metadata.reclaim_pending);
   gauge("kytestore_chunkserver_reclaim_pending_logical_bytes", metadata.reclaim_bytes);
   counter("kytestore_chunkserver_reclaim_unmapped_bytes_total", s.rpc.resources.unmapped_bytes);
+  const auto& trim = s.rpc.trim_reads;
+  counter("kytestore_chunkserver_trim_blocked_read_ranges_total", trim.blocked_ranges);
+  counter("kytestore_chunkserver_trim_guards_total", trim.guards);
+  counter("kytestore_chunkserver_trim_guard_seconds_total", trim.guard_us / 1000000.0);
+  counter("kytestore_chunkserver_trim_reader_drain_seconds_total", trim.drain_us / 1000000.0);
+  gauge("kytestore_chunkserver_trim_active_guards", trim.active);
+  gauge("kytestore_chunkserver_trim_oldest_guard_seconds", trim.oldest_us / 1000000.0);
+  // Keep zero buckets visible even if the first contention event is hours after startup.
+  uint64_t blocked = 0;
+  for (size_t i = 0; i < trim.contended.buckets.size(); ++i) {
+    blocked += trim.contended.buckets[i];
+    const auto bound = IoHistogram::kBoundsUs[i];
+    const auto le = bound == UINT64_MAX ? "+Inf" : std::to_string(bound / 1000000.0);
+    emit("kytestore_chunkserver_trim_contended_guard_seconds_bucket", "histogram", blocked, {{"le", le}});
+  }
+  emit("kytestore_chunkserver_trim_contended_guard_seconds_count", "histogram", trim.contended.count, {});
+  emit("kytestore_chunkserver_trim_contended_guard_seconds_sum", "histogram", trim.contended.sum_us / 1000000.0, {});
   counter("kytestore_chunkserver_metadata_rejected_total", metadata.rejected);
   for (size_t i = 0; i < kChunkStatusNames.size(); ++i)
     emit("kytestore_chunkserver_metadata_state_records", "gauge", metadata.states[i],

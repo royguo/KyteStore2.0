@@ -39,6 +39,7 @@ class RaceFS final : public ChunkFS {
   bool fail_delete = false;
   bool fail_write = false, apply_failed_write = false;
   unsigned trims = 0, seals = 0;
+  bool pause_trim = false;  // Hold backend completion after the drain until the test releases it.
   Result Create(ChunkObjectKey, ChunkCreateProfile, uint64_t) override { return {}; }
   Result SyncCreated(ChunkObjectKey) override { return {}; }
   Result Seal(ChunkObjectKey, uint64_t, uint64_t, uint64_t) override {
@@ -58,6 +59,7 @@ class RaceFS final : public ChunkFS {
   Result Trim(ChunkObjectKey, std::uint64_t offset, std::uint64_t length) override {
     assert(offset == 0 && length == kPageBytes);
     ++trims;
+    while (pause_trim) Yield();
     return {};
   }
   Result ReadPage(ChunkObjectKey, std::uint64_t index, Page& output, IoTrace* = nullptr) override {
@@ -496,23 +498,47 @@ void TestTrimDrainsReaders() {
   Check(kv.Get(1, sealed));
   sealed.status = ChunkStatus::Sealed;
   Check(kv.Put(1, sealed));
+  assert(store.Trim(1, sealed.unique_id, 1, kPayloadBytes).code == Code::kInvalidArgument);
+  assert(!store.GetTrimReadMetrics().guards);
   fs.pause_read = true;
+  fs.pause_trim = true;
   RaceOp reader{&store, false};
   auto* r = StartRace(reader);
   WaitRace(fs.read_started);
   TrimRace trim{&store};
   auto* t = photon::thread_enable_join(photon::thread_create11(&TrimRace::Run, &trim));
-  photon::thread_usleep(1000);
+  for (int i = 0; !store.GetTrimReadMetrics().oldest_us && i < 100000; ++i) Yield();
+  const auto draining = store.GetTrimReadMetrics();
+  assert(draining.active == 1 && draining.oldest_us && !draining.guards && !draining.blocked_ranges);
   assert(!trim.done && fs.trims == 0);
   std::string out;
   assert(store.Read(1, 0, 1, out).code == Code::kBusy);
   assert(store.Append(1, kytestore::tests::ObservedUid(store, 1), 2 * kPayloadBytes, "x").code == Code::kBusy);
+  assert(store.Trim(1, sealed.unique_id, 0, kPayloadBytes).code == Code::kBusy);
+  assert(store.GetTrimReadMetrics().blocked_ranges == 1);
   fs.release_read = true;
   photon::thread_join(r);
+  for (int i = 0; !fs.trims && i < 100000; ++i) Yield();
+  assert(fs.trims == 1 && !trim.done);
+  // The second page is outside the discard. The whole-Chunk exclusion still applies.
+  assert(store.Read(1, kPayloadBytes, 1, out).code == Code::kBusy);
+  const auto backend = store.GetTrimReadMetrics();
+  assert(backend.active == 1 && backend.blocked_ranges == 2 && !backend.contended.count);
+  fs.pause_trim = false;
   photon::thread_join(t);
   Check(reader.result);
   Check(trim.result);
   assert(fs.trims == 1);
+  const auto done = store.GetTrimReadMetrics();
+  assert(done.guards == 1 && !done.active && !done.oldest_us && done.blocked_ranges == 2);
+  assert(done.contended.count == 1 && done.contended.sum_us == done.guard_us);
+  assert(done.drain_us >= draining.oldest_us && done.drain_us <= backend.oldest_us &&
+         done.guard_us >= backend.oldest_us);
+  Check(store.Read(1, kPayloadBytes, 1, out));
+  Check(store.Trim(1, sealed.unique_id, 0, kPayloadBytes));
+  const auto quiet = store.GetTrimReadMetrics();
+  assert(quiet.guards == 2 && quiet.contended.count == 1 && quiet.blocked_ranges == 2);
+  assert(quiet.drain_us == done.drain_us && quiet.contended.sum_us == done.guard_us);
 }
 static void RecentReclaimHints() {
   RecoverySchedule schedule;
