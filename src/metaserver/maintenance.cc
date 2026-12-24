@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "common/log.h"
+#include "metaserver/gc/ranges.h"
 #include "metaserver/service.h"
 
 namespace kyte::meta {
@@ -75,7 +76,12 @@ bool Service::TaskCurrent(const GroupRecord& g, const ReplicaWork& w) {
            g.chunk.plan.writer_epoch == fence->writer_epoch && w.ticket.decision_revision == g.freeze_operation_id;
   if (g.state != GroupState::Sealed || g.RetiringBinding(slot)) return false;
   if (std::holds_alternative<SealWork>(w.action)) return w.ticket.decision_revision == g.chunk.seal_revision;
-  if (std::holds_alternative<TrimDecision>(w.action)) return w.ticket.decision_revision == g.chunk.trim.revision;
+  if (const auto* trim = std::get_if<TrimDecision>(&w.action)) {
+    // A newer byte decision never restores a discarded cluster. Keep earlier immutable
+    // tickets valid only on this binding and only for a subset of the current authority.
+    return w.ticket.decision_revision == trim->revision && trim->revision && trim->revision <= g.chunk.trim.revision &&
+           !trim->ranges.empty() && DiscardRanges::Covers(g.chunk.trim.ranges, trim->ranges, g.chunk.seal_length);
+  }
   const auto* repair = std::get_if<RepairWork>(&w.action);
   if (repair && repair->observe_installation)
     return (g.installation_watches & (UINT64_C(1) << slot)) && w.ticket.decision_revision == g.chunk.seal_revision;
@@ -114,6 +120,16 @@ Status Service::RecordWork(const Call& c, const WorkTicket& ticket, const Replic
       task.state = TaskState::Completed;
       tx.SaveTask(original, std::move(task));
       *outcome = Obsolete;
+      return {};
+    }
+    if (execution.code == KYTESTORE_UNSUPPORTED && w.Operation() == ReplicaWork::Trim) {
+      // A non-reclaimable layout cannot benefit from unbounded RPC retries. Keep the
+      // negative result in the task ledger for inspection until whole-Group retirement.
+      task.state = TaskState::Completed;
+      task.last_error = execution.code;
+      tx.SaveTask(original, std::move(task));
+      LOG(WARNING, "event=trim_unsupported group=%llu task=%llu", (unsigned long long)target.chunk.chunk_id,
+          (unsigned long long)ticket.task_id);
       return {};
     }
     if (execution.code == KYTESTORE_CHUNK_FROZEN && w.Operation() == ReplicaWork::Delete && g.freeze_operation_id &&
@@ -254,7 +270,7 @@ Status Service::Maintain(const Call& c, uint32_t limit, ReclaimTurn& turn, bool 
   if (!limit || limit > 256) return {KYTESTORE_INVALID_ARGUMENT, "invalid maintenance batch size"};
   ReclaimTurn next;
   auto status = Transact(c, Access::CatalogMaintenance, [&](Transaction& tx) -> Status {
-    next = {turn.prefix, turn.detached};
+    next = {turn.prefix, turn.detached, turn.trim};
     if (expire_sessions) ExpireSessions(tx, limit);
     GcManager(*this).Sweep(tx, limit, next);
     return {};

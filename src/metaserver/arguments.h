@@ -27,7 +27,6 @@ class Arguments {
     for (auto r : ranges) Add(r.offset).Add(r.length);
     return *this;
   }
-  Arguments& Add(std::span<const DiscardedPages>);
   Digest Hash() const;
 
  private:

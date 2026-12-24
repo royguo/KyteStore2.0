@@ -14,6 +14,9 @@ struct ReclaimSweep {
 struct ReclaimTurn {
   ReclaimSweep prefix;           // Position in the queue of released Blob prefixes.
   ReclaimSweep detached;         // Independent position in the queue of detached Groups.
+  ReclaimSweep trim;             // Independent cursor over Groups with full clusters pending.
+  uint32_t trim_batches = 0;     // Immutable per-instance work tickets issued this turn.
+  uint64_t trim_bytes = 0;       // Eligible physical cluster bytes, counting replicas.
   bool progressed = false;       // The last committed turn consumed a marker or retired a Group.
   uint32_t prefix_groups = 0;    // Released mappings retired in this transaction.
   uint32_t detached_groups = 0;  // Detached suffix Groups retired in this transaction.
@@ -29,6 +32,7 @@ class GcManager {
   void Sweep(Transaction&, uint32_t limit, ReclaimTurn&);
 
  private:
+  void ReclaimClusters(Transaction&, size_t limit, ReclaimTurn&);
   void ReclaimDetached(Transaction&, size_t limit, ReclaimTurn&);
   void ReclaimPrefix(Transaction&, size_t limit, ReclaimTurn&);
   static StorePage NextReclaimJobs(Transaction&, Table, ReclaimSweep&, size_t limit);

@@ -216,8 +216,6 @@ class MaintenanceClient {
                                    const ReplicaRevisions&) = 0;
   virtual Status GetRepairTopology(const Call&, uint64_t chunk_id, uint16_t target_slot,
                                    const std::optional<ReplicaRevisions>& known, RepairView&) = 0;
-  virtual Status RecordChunkTrim(const Mutation&, uint64_t chunk_id, uint64_t seal_revision,
-                                 std::span<const DiscardedPages>, TrimDecision&) = 0;
   virtual Status ClaimWork(const Call&, std::string_view worker, uint32_t limit, std::vector<ReplicaWork>&) = 0;
   // A report is adopted only if the claim, decision and observed instance still match.
   virtual Status ReportWork(const Call&, const WorkTicket&, const ReplicaWorkTarget&, const Status& execution,

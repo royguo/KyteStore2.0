@@ -141,6 +141,8 @@ class RecordFormat {
       io(v.offset, v.length);
     else if constexpr (std::is_same_v<U, DiscardedPages>)
       io(v.first, v.count);
+    else if constexpr (std::is_same_v<U, TrimProgress>)
+      io(v.task, v.issued);
     else if constexpr (std::is_same_v<U, TrimDecision>)
       io(v.revision, v.ranges);
     else if constexpr (std::is_same_v<U, SealedChunk>) {
@@ -299,6 +301,8 @@ class RecordFormat {
         return 8;
       case Table::LeaseHead:
         return 13;
+      case Table::TrimProgress:
+        return 15;
       case Table::LeaseRenewal:
         return 14;
       case Table::NamedLease:

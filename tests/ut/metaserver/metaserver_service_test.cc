@@ -442,13 +442,12 @@ struct Cases {
     auto stale = d;
     ++stale.session_id;
     assert(f.a->Heartbeat(f.call, stale).code == KYTESTORE_CONFLICT);
-    TrimDecision trim;
-    DiscardedPages range{0, 1};
-    Ok(f.a->RecordChunkTrim(f.Mut(), first.key.chunk_id, view.chunks[0].seal_revision, {&range, 1}, trim));
-    assert(trim.revision && trim.ranges.size() == 1);
+    Decision<AdoptedEnd> discarded;
+    const BlobRange range{0, 1};
+    Ok(f.a->DiscardBlob(f.Mut(), id, f.Guard(id).map_version, {&range, 1}, discarded));
     RepairView repair;
     Ok(f.a->GetRepairTopology(f.call, first.key.chunk_id, 0, {}, repair));
-    assert(repair.sources.size() == 2 && repair.chunk.trim.ranges == trim.ranges);
+    assert(repair.sources.size() == 2 && repair.chunk.trim.ranges.empty() && repair.chunk.discarded.size() == 1);
     auto revisions = repair.revisions;
     Ok(f.b->GetRepairTopology(f.call, first.key.chunk_id, 0, revisions, repair));
     assert(repair.unchanged);
@@ -556,6 +555,92 @@ struct Cases {
     assert(f.b->DiscardBlob(f.Mut(), ec, f.Guard(ec).map_version, {&one, 1}, result).code == KYTESTORE_UNSUPPORTED);
   }
 
+  static void IndependentTrimClaims() {
+    Fixture f;
+    f.options.unit_capacity = 8U << 20;
+    f.Restart();
+    const auto id = f.SeedSealedGroup("incremental", 6U << 20);
+    Ok(f.Pump());
+    constexpr uint64_t n = protocol::kReclaimClusterPages;
+    constexpr uint64_t page = protocol::kPayloadBytes;
+    constexpr uint64_t start = (n - 1) * page, length = n * page;
+    auto discard = [&](uint64_t at, uint64_t size) {
+      BlobRange range{at, size};
+      Decision<AdoptedEnd> receipt;
+      Ok(f.b->DiscardBlob(f.Mut(), id, f.Guard(id).map_version, {&range, 1}, receipt));
+    };
+    auto claim = [&] {
+      std::vector<ReplicaWork> work;
+      Ok(f.a->ClaimWork(f.call, "gc", 16, work));
+      return work;
+    };
+    auto complete = [&](const ReplicaWork& w) {
+      const UnitWorkReceipt receipt{w.target, w.ticket.decision_revision, 0, true};
+      return f.b->ReportWork(f.call, w.ticket, w.target, {}, receipt);
+    };
+    // The first and last byte arrive in different catalog transactions. A partial
+    // Cluster cannot trigger even a probe to the disk.
+    discard(start + 1, length - 1);
+    Ok(f.a->Maintain(f.call, 16));
+    assert(claim().empty());
+    discard(start, 1);
+    assert(claim().empty());
+    f.Restart();
+    f.faults.Once("ms.store.before_commit", KYTESTORE_UNAVAILABLE);
+    assert(f.a->Maintain(f.call, 16).code == KYTESTORE_UNAVAILABLE);
+    assert(claim().empty());
+    Ok(f.a->Maintain(f.call, 16));
+    auto original = claim();
+    assert(original.size() == 3);
+    for (auto& w : original) {
+      assert((std::get<TrimDecision>(w.action).ranges == std::vector<DiscardedPages>{{n - 1, n}}));
+    }
+    Ok(complete(original[1]));
+    Ok(complete(original[2]));
+    discard(start + length, length);
+    discard(start + 3 * length, length);
+    Ok(f.a->Maintain(f.call, 16));
+    auto fast = claim();
+    assert(fast.size() == 2);
+    auto incorrect = original[0];
+    ++incorrect.target.replica.unique_id;
+    assert(complete(incorrect).code == KYTESTORE_CONFLICT);
+    for (auto& w : fast) {
+      assert(w.target.replica.slot != original[0].target.replica.slot);
+      assert((std::get<TrimDecision>(w.action).ranges == std::vector<DiscardedPages>{{2 * n - 1, n}, {4 * n - 1, n}}));
+      Ok(complete(w));
+    }
+    f.Restart();
+    f.ExpireClaims();
+    auto replay = claim();
+    assert(replay.size() == 1 && replay[0].ticket.task_id == original[0].ticket.task_id &&
+           replay[0].ticket.claim_generation != original[0].ticket.claim_generation);
+    assert(complete(original[0]).code == KYTESTORE_CONFLICT);
+    Ok(complete(replay[0]));
+    Ok(f.b->Maintain(f.call, 16));
+    auto delayed = claim();
+    assert(delayed.size() == 1 && delayed[0].target.replica == original[0].target.replica);
+    assert(std::get<TrimDecision>(delayed[0].action).ranges == std::get<TrimDecision>(fast[0].action).ranges);
+    Ok(complete(delayed[0]));
+    // Fill the gap. Advancing a contiguous projection must not repeat either side.
+    discard(start + 2 * length, length);
+    Ok(f.a->Maintain(f.call, 16));
+    auto gap = claim();
+    assert(gap.size() == 3);
+    for (auto& w : gap)
+      assert((std::get<TrimDecision>(w.action).ranges == std::vector<DiscardedPages>{{3 * n - 1, n}}));
+    discard(0, 6U << 20);
+    Ok(f.b->Maintain(f.call, 16));
+    assert(complete(gap[0]).code == KYTESTORE_CONFLICT);
+    auto deletes = claim();
+    assert(deletes.size() == 3);
+    for (const auto& w : deletes) assert(w.Operation() == ReplicaWork::Delete);
+    Ok(f.store.Run(f.call, false, [&](Transaction& tx) -> Status {
+      assert(tx.Keys({Table::TrimProgress}, {Table::TrimProgress, UINT64_MAX, UINT64_MAX}, 1).empty());
+      assert(tx.Keys({Table::PendingTrim}, {Table::PendingTrim, UINT64_MAX, UINT64_MAX}, 1).empty());
+      return {};
+    }));
+  }
   static void ClusterProjection() {
     using namespace kytestore::protocol;
     constexpr auto n = kReclaimClusterPages, bytes = n * kPayloadBytes;
@@ -1102,11 +1187,14 @@ struct Cases {
   static void Isolation(IsolationOutcome outcome) {
     Fixture f;
     if (outcome != IsolationOutcome::Installed) f.options.missing_chunk_grace_us = 2000;
+    const bool trim = outcome == IsolationOutcome::Trimmed;
+    if (trim) f.options.unit_capacity = 4U << 20;
     f.Restart();
-    const auto id = Create(f, "isolated");
+    BlobId id;
+    Ok(f.a->CreateBlob(f.Mut(), {4U << 20, ReplicaType::Replica, "isolated", {}, 3}, id));
     auto w = Open(f, id, Session(f).session_id);
     const auto plan = w.view.state.open_tail->plan;
-    auto data = f.chunks.Write(plan, std::string(16000, 'k'));
+    auto data = f.chunks.Write(plan, std::string(trim ? 3U << 20 : 16000, 'k'));
     Decision<AdoptedEnd> closed;
     Ok(f.a->CloseWriter(f.Mut(), {Position(w), data}, closed));
     Ok(f.Pump());
@@ -1227,9 +1315,10 @@ struct Cases {
       return;
     }
     if (outcome == IsolationOutcome::Trimmed) {
-      const DiscardedPages discard{1, 1};
-      TrimDecision trim;
-      Ok(f.a->RecordChunkTrim(f.Mut(), plan.key.chunk_id, rev.seal, {&discard, 1}, trim));
+      const BlobRange discard{0, 2U << 20};
+      Decision<AdoptedEnd> receipt;
+      Ok(f.a->DiscardBlob(f.Mut(), id, f.Guard(id).map_version, {&discard, 1}, receipt));
+      Ok(f.b->Maintain(f.call, 16));
       assert(f.b->ReportWork(f.call, staging.ticket, staging.target, {}, installed).code == KYTESTORE_CONFLICT);
       assert(f.b->AuthorizeInstall(f.call, spare.unit_chunk_id, spare.target, installed.info.unique_id, rev).code ==
              KYTESTORE_NOT_FOUND);
@@ -2006,6 +2095,7 @@ int Entry(int, char**) {
   PrivateGroupContract();
   Fixture replicated;
   ReplicaContract(replicated);
+  Cases::IndependentTrimClaims();
   Cases::ClusterProjection();
   Cases::DiscardContract();
   Cases::OwnedRangeRelease();

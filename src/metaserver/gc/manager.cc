@@ -1,5 +1,6 @@
 #include "metaserver/gc/manager.h"
 
+#include "metaserver/gc/ranges.h"
 #include "metaserver/service.h"
 
 namespace kyte::meta {
@@ -8,6 +9,7 @@ void GcManager::Sweep(Transaction& tx, uint32_t limit, ReclaimTurn& turn) {
   const auto groups = std::min<uint32_t>(limit, 4);
   ReclaimPrefix(tx, groups, turn);
   ReclaimDetached(tx, groups, turn);
+  ReclaimClusters(tx, groups, turn);
 }
 
 StorePage GcManager::NextReclaimJobs(Transaction& tx, Table table, ReclaimSweep& sweep, size_t limit) {
@@ -81,8 +83,86 @@ void GcManager::ReclaimDetached(Transaction& tx, size_t limit, ReclaimTurn& turn
   turn.detached_groups = groups.size();
 }
 
+void GcManager::ReclaimClusters(Transaction& tx, size_t limit, ReclaimTurn& turn) {
+  for (const auto& [marker, seal] : NextReclaimJobs(tx, Table::PendingTrim, turn.trim, limit)) {
+    const auto id = marker.owner;
+    const auto* stored = tx.Get<GroupRecord>({Table::Group, id});
+    if (!stored || stored->state != GroupState::Sealed) {
+      // The mapping may have been detached, or an independent GC pass has already removed it.
+      tx.Erase(marker);
+      turn.progressed = true;
+      continue;
+    }
+    auto g = *stored;
+    auto& c = g.chunk;
+    const auto& plan = c.plan;
+    if (!id || marker.index || g.blob.high != service_.cluster_id_ || id != plan.key.chunk_id || !c.seal_revision ||
+        c.seal_revision != std::get<uint64_t>(seal) ||
+        tx.Required<uint64_t>({Table::Mapping, g.blob.low, plan.blob_start}) != id)
+      throw StoreFailure{{KYTESTORE_CORRUPTION, "invalid discard marker"}};
+    auto projection = DiscardRanges::Clusters(c);
+    if (projection.empty() || !DiscardRanges::Covers(projection, c.trim.ranges, c.seal_length))
+      throw StoreFailure{{KYTESTORE_CORRUPTION, "non-monotonic discard projection"}};
+    if (projection != c.trim.ranges) {
+      // Invalidate a stale repair before any CS can punch the new holes.
+      c.trim = {g.NextDecision(), std::move(projection)};
+      service_.CancelInstalls(tx, g);
+      for (const auto& r : plan.replicas) {
+        g.repair_revisions.at(r.slot) = 0;
+        service_.ScheduleRepair(tx, g, r.slot);
+      }
+      Service::Save(tx, g);
+    }
+
+    bool pending = false;
+    for (const auto& r : plan.replicas) {
+      if (g.RetiringBinding(r.slot)) continue;
+      if (!r.unique_id) {
+        pending = true;
+        continue;
+      }  // Private creation must be confirmed first.
+      StoreKey key{Table::TrimProgress, id, r.slot};
+      std::span<const DiscardedPages> issued;
+      if (const auto* last = tx.Get<TrimProgress>(key)) {
+        const auto& prior = tx.Required<TaskRecord>({Table::Work, last->task});
+        const auto& work = prior.work;
+        if (work.ticket.task_id != last->task || work.Operation() != ReplicaWork::Trim ||
+            work.target.chunk != plan.key || work.target.replica.slot != r.slot)
+          throw StoreFailure{{KYTESTORE_CORRUPTION, "invalid trim progress binding"}};
+        if (work.target.replica == r) {
+          if (last->issued == c.trim.ranges) continue;
+          if (!prior.Completed()) {
+            // A single durable marker absorbs further releases while an immutable claim
+            // is running or in backoff. Other replicas can advance independently.
+            pending = true;
+            continue;
+          }
+          issued = last->issued;
+        }
+      }
+      auto delta = DiscardRanges::Difference(c.trim.ranges, issued);
+      if (delta.empty() || !DiscardRanges::Covers(c.trim.ranges, delta, c.seal_length))
+        throw StoreFailure{{KYTESTORE_CORRUPTION, "invalid trim delta"}};
+      for (auto r : delta) turn.trim_bytes += r.count * kytestore::protocol::kPageBytes;
+      const auto ticket = service_.Enqueue(tx, g, r, TrimDecision{c.trim.revision, std::move(delta)}, c.trim.revision);
+      tx.Put(key, TrimProgress{ticket, c.trim.ranges});
+      ++turn.trim_batches;
+      turn.progressed = true;
+    }
+    if (!pending) {
+      tx.Erase(marker);
+      turn.progressed = true;
+    }
+  }
+}
+
 void Service::Retire(Transaction& tx, GroupRecord& g, bool batch_deletes) {
   if (g.state == GroupState::Retired) return;
+  const auto group = g.chunk.plan.key.chunk_id;
+  if (g.chunk.trim.revision || !g.chunk.discarded.empty() || g.chunk.mapped_length < g.chunk.seal_length)
+    tx.Erase({Table::PendingTrim, group});
+  if (g.chunk.trim.revision)
+    for (const auto& slot : g.chunk.plan.replicas) tx.Erase({Table::TrimProgress, group, slot.slot});
   const bool frozen_tail = g.freeze_operation_id && g.state == GroupState::Active;
   g.state = GroupState::Retired;
   MetadataGc::Member(tx, g.blob.low, g.chunk.plan.key.chunk_id, 0);

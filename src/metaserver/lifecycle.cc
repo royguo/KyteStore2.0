@@ -91,58 +91,6 @@ void Service::FinalizeActiveGroup(Transaction& tx, BlobRecord& b, GroupRecord& g
   g.fence_tasks.clear();
   tx.Put({Table::Mapping, b.state.blob.low, g.chunk.plan.blob_start}, g.chunk.plan.key.chunk_id);
 }
-Status Service::RecordChunkTrim(const Mutation& m, uint64_t id, uint64_t revision,
-                                std::span<const DiscardedPages> ranges, TrimDecision& out) {
-  if (ranges.empty() || ranges.size() > 1024) {
-    out = {};
-    return {KYTESTORE_INVALID_ARGUMENT, "invalid trim batch"};
-  }
-  // Chunk IDs and Blob IDs have separate domains. Trim operations use the cluster operation scope.
-  return Decide(m, MutationMethod::RecordChunkTrim, 0, Arguments().Add(id).Add(revision).Add(ranges), out,
-                [&](Transaction& tx, Change& change) -> Status {
-                  const auto* row = tx.Get<GroupRecord>({Table::Group, id});
-                  if (!row || row->state == GroupState::Retired || row->state == GroupState::Detached)
-                    return {KYTESTORE_NOT_FOUND, "unknown retained chunk"};
-                  auto g = *row;
-                  if (g.state != GroupState::Sealed || revision != g.chunk.seal_revision)
-                    return {KYTESTORE_CONFLICT, "seal decision changed"};
-                  BlobRecord b;
-                  auto s = Load(tx, g.blob, b);
-                  if (!s.ok()) return s;
-                  const auto limit = DiscardedPages::InteriorPages(g.chunk.seal_length);
-                  auto combined = g.chunk.trim.ranges;
-                  for (auto r : ranges) {
-                    if (!r.count || r.first >= limit || r.count > limit - r.first)
-                      return {KYTESTORE_OUT_OF_RANGE, "trim exceeds sealed interior"};
-                    combined.push_back(r);
-                  }
-                  std::sort(combined.begin(), combined.end(), [](auto a, auto z) { return a.first < z.first; });
-                  std::vector<DiscardedPages> merged;
-                  for (auto r : combined) {
-                    if (merged.empty() || r.first > merged.back().first + merged.back().count)
-                      merged.push_back(r);
-                    else
-                      merged.back().count = std::max(merged.back().count, r.first + r.count - merged.back().first);
-                  }
-                  if (merged.size() > 1024) return {KYTESTORE_METADATA_LIMIT_EXCEEDED, "too many disjoint trim ranges"};
-                  if (merged != g.chunk.trim.ranges) {
-                    g.chunk.trim = {g.NextDecision(), std::move(merged)};
-                    CancelInstalls(tx, g);
-                    ++b.state.map_version;
-                    for (const auto& r : g.chunk.plan.replicas) {
-                      // UAW parity and redo may still cover retained bytes. Physical discard is best effort.
-                      if (r.role == UnitRole::Replica) Enqueue(tx, g, r, g.chunk.trim, g.chunk.trim.revision);
-                      g.repair_revisions[r.slot] = 0;
-                      ScheduleRepair(tx, g, r.slot);
-                    }
-                    Save(tx, g);
-                    Save(tx, b);
-                  }
-                  change.value = g.chunk.trim;
-                  return {};
-                });
-}
-
 void Service::ReleaseWriter(Transaction& tx, BlobRecord& b) {
   // The final mapping and adopted EOF are installed before ownership is released, including after takeover.
   b.state.published_end = b.state.sealed_prefix_end;

@@ -477,18 +477,19 @@ void Scenario::Trial(unsigned trial) {
             "published read and repair routes disagree on the reported slot");
     };
     check_routes(false);
-    const auto seal_revision = view.chunk.seal_revision;
-    const DiscardedPages range{0, 1};
-    TrimDecision trim;
+    TailCutGuard guard;
+    Run("observe discard map", [&](Service& ms) { return ms.GetTailCutGuard(f_.call, id, guard); });
+    const BlobRange range{0, 1};
+    Decision<AdoptedEnd> result;
     m = f_.Mut();
-    Run("record authoritative trim", [&](Service& ms) {
-      return ms.RecordChunkTrim(m, original.key.chunk_id, seal_revision, {&range, 1}, trim);
+    Run("record authoritative discard", [&](Service& ms) {
+      return ms.DiscardBlob(m, id, guard.map_version, {&range, 1}, result);
     });
-    Run("repair with current trim decision", [&](Service& ms) {
+    Run("repair with a partial cluster", [&](Service& ms) {
       auto status = ms.GetRepairTopology(f_.call, original.key.chunk_id, 1, {}, view);
       if (!status.ok()) return status;
-      Check(view.chunk.trim.ranges == trim.ranges && view.chunk.trim.revision == trim.revision,
-            "repair lost trim decision");
+      Check(view.chunk.trim.ranges.empty() && view.chunk.discarded.size() == 1,
+            "repair lost byte discard or authorized a partial cluster");
       if (donor_mask() & (UINT64_C(1) << damaged.slot)) return Status{};
       f_.Pump();
       return Status{KYTESTORE_BUSY, "waiting for repair installation"};

@@ -137,7 +137,7 @@ struct Fixture {
     return RetryConcurrentUpdate([&] { return operation(mutation); });
   }
   TailCutGuard Guard(BlobId id);
-  BlobId SeedSealedGroup(const std::string& name);
+  BlobId SeedSealedGroup(const std::string& name, size_t length = 4096);
   Status Pump();
   Faults faults;                  // Injected errors shared by the service dependencies.
   MemoryStore store;              // In-memory transactional metadata backend.

@@ -465,7 +465,7 @@ enum class MutationMethod {
   CloseWriter,
   TruncateBlob,
   FTruncateBlob,
-  RecordChunkTrim,
+  ReservedTrim,  // Preserve the durable numbering of subsequent mutation receipts.
   PrepareChunkGroup,
   CommitChunkGroup,
   RefillGroups,

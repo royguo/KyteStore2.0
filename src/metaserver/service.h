@@ -101,8 +101,6 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
                                RepairView&) override;
   Status GetRepairTopology(const Call&, uint64_t chunk_id, uint16_t target_slot,
                            const std::optional<ReplicaRevisions>& known, RepairView&) override;
-  Status RecordChunkTrim(const Mutation&, uint64_t chunk_id, uint64_t seal_revision, std::span<const DiscardedPages>,
-                         TrimDecision&) override;
   Status ClaimWork(const Call&, std::string_view worker, uint32_t limit, std::vector<ReplicaWork>&) override;
   Status ReportWork(const Call&, const WorkTicket&, const ReplicaWorkTarget&, const Status& execution,
                     const WorkEvidence&) override;

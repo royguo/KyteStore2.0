@@ -21,6 +21,41 @@ class DiscardRanges {
     ranges.resize(count);
   }
 
+  static bool Covers(std::span<const DiscardedPages> coverage, std::span<const DiscardedPages> ranges, uint64_t seal) {
+    const auto limit = DiscardedPages::InteriorPages(seal);
+    const auto n = kytestore::protocol::kReclaimClusterPages;
+    size_t i = 0;
+    uint64_t previous = 0;
+    for (const auto r : ranges) {
+      if (!r.count || r.first < previous || r.first >= limit || r.count > limit - r.first || (r.first + 1) % n ||
+          r.count % n)
+        return false;
+      while (i < coverage.size() && coverage[i].first + coverage[i].count <= r.first) ++i;
+      previous = r.first + r.count;
+      if (i == coverage.size() || coverage[i].first > r.first || coverage[i].first + coverage[i].count < previous)
+        return false;
+    }
+    return true;
+  }
+
+  // Both inputs are sorted full-cluster projections. Never replay the covered prefixes
+  // of a newly joined interval. The output may include a gap between two older runs.
+  static std::vector<DiscardedPages> Difference(std::span<const DiscardedPages> current,
+                                                std::span<const DiscardedPages> issued) {
+    std::vector<DiscardedPages> fresh;
+    size_t i = 0;
+    for (auto [first, count] : current) {
+      const auto end = first + count;
+      while (i < issued.size() && issued[i].first < end) {
+        auto old = issued[i++];
+        if (first < old.first) fresh.push_back({first, old.first - first});
+        first = std::max(first, old.first + old.count);
+      }
+      if (first < end) fresh.push_back({first, end - first});
+    }
+    return fresh;
+  }
+
   static bool Full(const SealedChunk& c) {
     return !c.discarded.empty() && !c.discarded.front().offset && c.discarded.front().length >= c.mapped_length;
   }

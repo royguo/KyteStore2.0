@@ -1161,31 +1161,13 @@ class Cluster {
     Service catalog(id.high, store, coordinators, disks, options);
     const Call call{id.high, 2'000'000};
     VerifyDelayedTruncate(catalog, call);
-    const auto key = group.plan.key.chunk_id;
-    const std::array<DiscardedPages, 2> ranges{{{1, 1}, {3, 1}}};
-    TrimDecision trim;
-    // The Seal worker can win a Serializable conflict against this direct catalog caller. Reuse the
-    // exact decision ID after a rejected transaction, so the test commits these ranges only once.
-    const Mutation trim_request{call, {id.low, 913}};
-    Ok(meta_fixture::RetryConcurrentUpdate(
-        [&] { return catalog.RecordChunkTrim(trim_request, key, group.seal_revision, ranges, trim); }));
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    for (;;) {
-      size_t complete = 0;
-      // Observe one committed page without taking shared locks on tickets the physical worker is completing.
-      Ok(store.ReadMapSnapshot(call, [&](Transaction& tx) -> kyte::meta::Status {
-        for (const auto& [member, value] :
-             tx.Range(MetadataGc::MemberKey(id.low, key, 1), MetadataGc::MemberKey(id.low, key, UINT64_MAX), 32)) {
-          const auto& task = tx.Required<TaskRecord>({Table::Work, std::get<uint64_t>(value)});
-          if (task.work.Operation() == ReplicaWork::Trim && task.Completed() && task.last_error == KYTESTORE_OK)
-            ++complete;
-        }
-        return {};
-      }));
-      if (complete == group.plan.replicas.size()) break;
-      assert(std::chrono::steady_clock::now() < until);
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    // This fixture deliberately uses 128 KiB units. Discard must not send a CS command
+    // for a partial cluster, even after coalescing several non-adjacent intervals.
+    Ok(sdk_.DiscardBlob(id, {{page, page}, {3 * page, page}}));
+    Ok(catalog.Maintain(call, 16));
+    ReadView current;
+    Ok(catalog.GetChunks(call, id, {0, bytes.size()}, current));
+    assert(current.chunks.at(0).trim.ranges.empty() && current.chunks[0].discarded.size() == 2);
     for (const auto& slot : group.plan.replicas) {
       ChunkSdkOptions options;
       options.host = slot.endpoint.ip;
@@ -1193,18 +1175,9 @@ class Cluster {
       options.target = slot.target;
       ChunkSdk disk;
       Ok(disk.Open(options));
-      // A discarded CS page can return zeros or a CRC failure. Every retained page still has its original bytes.
-      for (size_t i = 0; i < bytes.size() / page; ++i) {
-        std::string found;
-        const auto status = disk.ReadChunk(slot.unit_chunk_id, i * page, page, found);
-        if (i == 1 || i == 3) {
-          assert((status.ok() && found == std::string(page, '\0')) ||
-                 (status.code == KYTESTORE_CRC_FAILED && found.empty()));
-        } else {
-          Ok(status);
-          assert(found == bytes.substr(i * page, page));
-        }
-      }
+      std::string found;
+      Ok(disk.ReadChunk(slot.unit_chunk_id, 0, bytes.size(), found));
+      assert(found == bytes);
       ChunkInfo info;
       Ok(disk.GetChunkInfo(slot.unit_chunk_id, info));
       assert(info.health == KYTESTORE_HEALTH_HEALTHY && info.observed_size == bytes.size());
