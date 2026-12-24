@@ -16,7 +16,7 @@ class ReadMapBuilder {
     if (group.state != state || group.blob.high != info.blob.high || group.blob.low != info.blob.low ||
         p.key.chunk_id != id || p.blob_start != info.eof || info.eof > limit || length > limit - info.eof ||
         length > p.capacity_bytes || p.replica_type != info.replica_type || p.replica_count != info.replica_count ||
-        !BlobValidation::SameLayout(p.ec, info.ec) || !BlobValidation::ValidatePlan(p).ok())
+        !BlobValidation::SameLayout(p.ec, info.ec) || (!group.chunk.Hole() && !BlobValidation::ValidatePlan(p).ok()))
       return {KYTESTORE_CORRUPTION, "inconsistent group in Blob read map"};
     if (!length) return state == GroupState::Active ? Status{} : Status{KYTESTORE_CORRUPTION, "empty sealed mapping"};
     if (out_.blocks.empty() || out_.blocks.back().groups.size() == ReadMapBlock::kMaxGroups) {
@@ -42,6 +42,16 @@ class ReadMapBuilder {
         block.tails.push_back(ReadTail::From(uint16_t(block.groups.size()), p, proof));
     }
     block.groups.push_back({p.blob_start, id, ReplicaHealthPolicy::ReadableSlots(group)});
+    for (auto r : group.chunk.discarded) {
+      if (r.offset >= length) break;  // Bytes clipped by Truncate are outside this snapshot.
+      block.discarded.push_back({p.blob_start + r.offset, std::min(r.length, length - r.offset)});
+    }
+    if (group.chunk.Hole()) {
+      block.groups.back().eligible_slots = 0;
+      block.chunk_ids.resize(block.chunk_ids.size() + info.Slots());
+      block.unique_ids.resize(block.unique_ids.size() + info.Slots());
+      block.target_indices.resize(block.target_indices.size() + info.Slots());
+    }
     for (const auto& slot : p.replicas) {
       if (!slot.unique_id && (block.groups.back().eligible_slots & (UINT64_C(1) << slot.slot)))
         return {KYTESTORE_CORRUPTION, "published read route has no bound instance"};

@@ -154,11 +154,6 @@ Arguments& Arguments::Add(const ReplicaObservation& o) {
     Add(i.damaged_pages[n].first).Add(i.damaged_pages[n].count);
   return *this;
 }
-Arguments& Arguments::Add(std::span<const DiscardedPages> ranges) {
-  Add(ranges.size());
-  for (auto r : ranges) Add(r.first).Add(r.count);
-  return *this;
-}
 Digest Arguments::Hash() const {
   Digest hash{};
   SHA256(reinterpret_cast<const unsigned char*>(bytes_.data()), bytes_.size(), hash.data());

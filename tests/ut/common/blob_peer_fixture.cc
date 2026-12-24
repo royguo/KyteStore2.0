@@ -546,7 +546,7 @@ void BlobPeers::WriterReply(int fd, const MapWire::Header& h, std::string_view i
       ++hits_;
       return;
     }
-    body(ResizeReply<AdoptedEnd>{AdoptedEnd{end, 3}, {}, {}});
+    body(ResizeReply<AdoptedEnd>{AdoptedEnd{end, 3}, {}});
   } else if (h.op == Op::CloseHandle) {
     WriterProgress w;
     RowReader reader(input);

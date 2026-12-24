@@ -159,12 +159,8 @@ void MetadataGcContract(Fixture& f, MetadataStore& store) {
   RequireCatalogSuccess(f.b->Collector().Run(f.call, "other", pass));
   assert(!pass.examined);
   for (unsigned i = 0; i < 32; ++i) run();
-  // Dependency backoff is 60 seconds. Signal an additional eligible check after physical children have drained.
-  RequireCatalogSuccess(store.Run(f.call, true, [&](Transaction& tx) -> Status {
-    MetadataGc::Schedule(tx, Table::Blob, id.low);
-    return {};
-  }));
-  for (unsigned i = 0; i < 3; ++i) run();
+  const auto logs = capture.Finish();
+  // The final Group must wake its parent without a manual schedule or a 60-second clock jump.
   bool derived = false;
   RequireCatalogSuccess(store.Run(f.call, false, [&](Transaction& tx) -> Status {
     derived = tx.DerivedTaskIndexes();
@@ -174,7 +170,6 @@ void MetadataGcContract(Fixture& f, MetadataStore& store) {
     assert(tx.Find(saved) && tx.Find({Table::Blob, live.low}) && tx.Find({Table::Session, session.session_id}));
     return {};
   }));
-  const auto logs = capture.Finish();
   for (const auto* family :
        {"name", "alias", "mapping", "reclaim", "group", "blob", "physical", "work", "gc_due", "gc_member"})
     assert(logs.find(" family=" + std::string(family) + " ") != logs.npos);
@@ -290,10 +285,22 @@ static void TruncatedLiveGroup() {
   }));
 }
 
+static void SeedReclaimOwner(Transaction& tx, uint64_t cluster, uint64_t id, uint64_t before) {
+  BlobRecord record;
+  auto& s = record.state;
+  s.blob = {cluster, id};
+  record.deleted = before == UINT64_MAX;
+  s.first_valid_offset = record.deleted ? 0 : before;
+  s.sealed_prefix_end = s.first_valid_offset;
+  s.link_count = record.deleted ? 0 : 1;
+  tx.Put({Table::Blob, id}, record);
+}
+
 static void ReclaimPrefixChecksOwner() {
   Fixture f;
   constexpr uint64_t blob = 51, first = 120, second = 121;
   RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    SeedReclaimOwner(tx, f.call.cluster_id, blob, 8192);
     tx.Put({Table::Reclaim, blob}, uint64_t{0});
     for (const auto id : {first, second}) {
       GroupRecord g;
@@ -324,7 +331,31 @@ static void ReclaimPrefixChecksOwner() {
     assert(tx.Required<uint64_t>({Table::Mapping, blob, 0}) == first);
     auto g = tx.Required<GroupRecord>({Table::Group, second});
     g.blob.low = blob;
+    g.chunk.mapped_length = 4097;
     tx.Put({Table::Group, second}, g);
+    return {};
+  }));
+  // A stale or damaged marker cutting through even one retained byte must roll back the entire batch.
+  assert(f.a->Maintain(f.call, 16).code == KYTESTORE_CORRUPTION);
+  RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    assert(tx.Required<GroupRecord>({Table::Group, first}).state == GroupState::Sealed);
+    auto g = tx.Required<GroupRecord>({Table::Group, second});
+    g.chunk.mapped_length = 4096;
+    tx.Put({Table::Group, second}, g);
+    return {};
+  }));
+  for (auto bad : {uint64_t{8192}, UINT64_MAX}) {
+    RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+      SeedReclaimOwner(tx, f.call.cluster_id, blob, 4096);
+      tx.Put({Table::Reclaim, blob}, bad);
+      return {};
+    }));
+    assert(f.b->Maintain(f.call, 16).code == KYTESTORE_CORRUPTION);
+  }
+  RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    assert(tx.Required<GroupRecord>({Table::Group, second}).state == GroupState::Sealed);
+    SeedReclaimOwner(tx, f.call.cluster_id, blob, 8192);
+    tx.Put({Table::Reclaim, blob}, uint64_t{8192});
     return {};
   }));
   const auto reads = f.store.group_read_batches.load();
@@ -337,10 +368,66 @@ static void ReclaimPrefixChecksOwner() {
     return {};
   }));
 }
+// A page can include many small Blobs or end inside a large Blob. Never skip a job
+// that was read ahead, and never expose the cursor of a transaction that aborted.
+static void ReclaimSmallBlobsInOneTurn() {
+  Fixture f;
+  RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    for (uint64_t blob = 1; blob <= 6; ++blob) {
+      SeedReclaimOwner(tx, f.call.cluster_id, blob, UINT64_MAX);
+      tx.Put({Table::Reclaim, blob}, uint64_t{UINT64_MAX});
+      const auto count = blob == 4 ? 3 : blob == 6 ? 0 : 1;
+      for (int i = 0; i < count; ++i) {
+        GroupRecord g;
+        g.blob = {f.call.cluster_id, blob};
+        g.state = GroupState::Sealed;
+        const auto id = blob * 10 + i;
+        g.chunk.plan.key.chunk_id = id;
+        g.chunk.plan.blob_start = i * 4096;
+        g.chunk.mapped_length = 4096;
+        tx.Put({Table::Mapping, blob, g.chunk.plan.blob_start}, id);
+        tx.Put({Table::Group, id}, g);
+      }
+    }
+    return {};
+  }));
+  ReclaimTurn cursor;
+  f.faults.Once("ms.store.before_commit", KYTESTORE_UNAVAILABLE);
+  assert(f.a->Maintain(f.call, 16, cursor, false).code == KYTESTORE_UNAVAILABLE);
+  assert(!cursor.progressed && !cursor.prefix.after);
+  assert(f.a->WorkMetricsText().find("kytestore_metaserver_reclaim_turns_total 0\n") != std::string::npos);
+  const auto reads = f.store.group_read_batches.load();
+  RequireCatalogSuccess(f.a->Maintain(f.call, 16, cursor, false));
+  assert(cursor.prefix.after == 4 && f.store.group_read_batches == reads + 1);
+  assert(cursor.prefix_groups == 4 && cursor.prefix_bytes == 16384 && !cursor.detached_bytes);
+  const auto metrics = f.a->WorkMetricsText();
+  assert(metrics.find("kytestore_metaserver_reclaim_turns_total 1\n") != metrics.npos);
+  assert(metrics.find(R"(kytestore_metaserver_reclaim_mapped_bytes_total{source="prefix"} 16384)") != metrics.npos);
+  RequireCatalogSuccess(f.store.Run(f.call, false, [&](Transaction& tx) -> Status {
+    for (uint64_t i = 1; i <= 6; ++i) assert(bool(tx.Find({Table::Reclaim, i})) == (i >= 4));
+    assert(!tx.Find({Table::Mapping, 4, 0}));
+    assert(tx.Find({Table::Mapping, 4, 4096}));
+    assert(tx.Required<GroupRecord>({Table::Group, 40}).state == GroupState::Retired);
+    return {};
+  }));
+  RequireCatalogSuccess(f.b->Maintain(f.call, 16, cursor, false));
+  assert(cursor.prefix.after == 6);
+  RequireCatalogSuccess(f.b->Maintain(f.call, 16, cursor, false));
+  assert(cursor.prefix.after == 4);
+  RequireCatalogSuccess(f.a->Maintain(f.call, 16, cursor, false));
+  assert(!cursor.progressed && !cursor.prefix.after);
+  RequireCatalogSuccess(f.store.Run(f.call, false, [&](Transaction& tx) -> Status {
+    assert(tx.Keys({Table::Mapping}, {Table::Mapping, UINT64_MAX, UINT64_MAX}, 1).empty());
+    assert(tx.Keys({Table::Reclaim}, {Table::Reclaim, UINT64_MAX}, 1).empty());
+    return {};
+  }));
+}
+
 static void ReclaimRotatesBlobs() {
   Fixture f;
   RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
     for (uint64_t blob : {51, 52}) {
+      SeedReclaimOwner(tx, f.call.cluster_id, blob, 3);
       tx.Put({Table::Reclaim, blob}, uint64_t{3});
       for (uint64_t i = 0; i < 3; ++i) {
         for (bool detached : {false, true}) {
@@ -366,6 +453,7 @@ static void ReclaimRotatesBlobs() {
     if (i == 0) {
       // A newly released higher ID joins the next sweep after both older Blobs have been revisited.
       RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+        SeedReclaimOwner(tx, f.call.cluster_id, 53, 1);
         tx.Put({Table::Reclaim, 53}, uint64_t{1});
         return {};
       }));
@@ -426,7 +514,29 @@ static void SessionExpiryHandoff() {
   assert(f.a->CloseSession(f.Mut(), id).code == KYTESTORE_NOT_FOUND);
 }
 
+static void PressureSchedule() {
+  using namespace std::chrono_literals;
+  GcPressure pressure;
+  assert(MetadataGc::kDefaultIntervalSeconds == 10 && pressure.Interval(10, 1) == 10);
+  pressure.Observe(30, 1);
+  assert(pressure.Interval(10, 1) == 6);
+  pressure.Observe(17, 2);
+  assert(pressure.Interval(10, 2) == 3 && pressure.Interval(2, 2) == 2);
+  pressure.Observe(6, 3);
+  pressure.Observe(99, 4);
+  pressure.Observe(20, 10);
+  assert(pressure.Interval(10, 10) == 1 && pressure.Interval(10, 3 + GcPressure::kHoldUs) == 3);
+  assert(pressure.Interval(10, 10 + GcPressure::kHoldUs) == 10);
+  GcTimer::Time now{};
+  GcTimer timer(now);
+  assert(timer.Remaining(now + 1s, 10s) == 9s && timer.Remaining(now + 1s, 1s) == 0ms);
+  timer.Finish(now + 1s, 250ms);
+  assert(timer.Remaining(now + 1050ms, 1s) == 200ms);
+  timer.Finish(now + 1500ms);
+  assert(timer.Remaining(now + 2s, 10s) == 9500ms);
+}
 void MetadataGcRecoveryAndFaults() {
+  PressureSchedule();
   using namespace std::chrono_literals;
   GcRound idle, active;
   active.busy = true;
@@ -445,6 +555,7 @@ void MetadataGcRecoveryAndFaults() {
   TruncatedLiveGroup();
   ReclaimPrefixChecksOwner();
   ReclaimRotatesBlobs();
+  ReclaimSmallBlobsInOneTurn();
   Fixture f;
   const uint64_t blob = 810, group = 715, session = 62;
   RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {

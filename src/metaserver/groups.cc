@@ -59,8 +59,8 @@ PreparedChunkGroup Service::Allocate(Transaction& tx, BlobRecord& b, const Group
   p.blob_start = b.state.sealed_prefix_end;
   p.replica_type = b.state.replica_type;
   p.replica_count = b.state.replica_count;
-  p.unit_capacity_bytes = options_.unit_capacity;
   if (ec) {
+    p.unit_capacity_bytes = options_.unit_capacity;
     p.layout_version = BlobValidation::EcLayoutVersion(p.replica_type);
     p.ec = b.state.ec;
     p.packet_bytes = p.ec.stripe_size_bytes / p.ec.data_units;
@@ -68,6 +68,11 @@ PreparedChunkGroup Service::Allocate(Transaction& tx, BlobRecord& b, const Group
   }
   p.capacity_bytes =
       std::min(GroupGrantPolicy::PayloadBytes(b.state, options_.unit_capacity), b.state.CapacityEnd() - p.blob_start);
+  // A replica can only hold this grant's logical range. Putting a short
+  // grant in a full-size thin SPDK Blob would allocate a distant cluster
+  // just for the seal footer. Later publication may narrow this range,
+  // but never widens a granted plan, even after a front truncation.
+  if (!ec) p.unit_capacity_bytes = p.capacity_bytes;
   p.replicas.reserve(targets.size());
   StorePage rows;
   rows.reserve(ec ? targets.size() + 1 : 2);

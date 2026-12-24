@@ -23,7 +23,8 @@ uint64_t ReadMapCache::Charge(const BlobReadMap& map) {
   for (const auto& b : map.blocks) {
     bytes += b.groups.capacity() * sizeof(ReadGroup) + b.targets.capacity() * sizeof(ReadTarget) +
              (b.chunk_ids.capacity() + b.unique_ids.capacity()) * sizeof(uint64_t) +
-             b.tails.capacity() * sizeof(ReadTail) + b.target_indices.capacity() * sizeof(uint16_t) + 192;
+             b.discarded.capacity() * sizeof(BlobRange) + b.tails.capacity() * sizeof(ReadTail) +
+             b.target_indices.capacity() * sizeof(uint16_t) + 192;
     for (const auto& t : b.targets)
       bytes += t.target.node_id.capacity() + t.target.disk_id.capacity() + t.endpoint.ip.capacity() + 96;
   }

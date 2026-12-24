@@ -251,6 +251,8 @@ void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
   gauge("kytestore_chunkserver_metadata_locators", metadata.locators);
   gauge("kytestore_chunkserver_recovery_pending_chunks", metadata.recovery_pending);
   gauge("kytestore_chunkserver_reclaim_pending_chunks", metadata.reclaim_pending);
+  gauge("kytestore_chunkserver_reclaim_pending_logical_bytes", metadata.reclaim_bytes);
+  counter("kytestore_chunkserver_reclaim_unmapped_bytes_total", s.rpc.resources.unmapped_bytes);
   counter("kytestore_chunkserver_metadata_rejected_total", metadata.rejected);
   for (size_t i = 0; i < kChunkStatusNames.size(); ++i)
     emit("kytestore_chunkserver_metadata_state_records", "gauge", metadata.states[i],
@@ -356,6 +358,8 @@ void MetricsEncoder::Visit(const MetricsSnapshot& s, const Visitor& emit) {
        {});
   progress("repair", s.recovery.repair);
   progress("reclaim", s.recovery.reclaim);
+  counter("kytestore_chunkserver_reclaim_logical_bytes_total", s.recovery.reclaim.bytes);
+  counter("kytestore_chunkserver_reclaim_recent_attempts_total", s.recovery.reclaim.recent);
   if (s.maintenance.tasks[size_t(MaintenanceTask::BlobAudit)].interval_us) {
     const auto& audit = s.blob_audit;
     counter("kytestore_chunkserver_blob_audit_passes_total", audit.passes);

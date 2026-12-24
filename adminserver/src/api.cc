@@ -24,13 +24,15 @@ static std::string Decode(std::string_view encoded) {
   }
   return result;
 }
-static Query ParseQuery(std::string_view text) {
+static Query ParseQuery(std::string_view text, bool unique) {
   Query query;
   while (!text.empty()) {
     auto end = text.find('&');
     auto field = text.substr(0, end);
     auto eq = field.find('=');
-    query.emplace(Decode(field.substr(0, eq)), eq == text.npos ? "" : Decode(field.substr(eq + 1)));
+    if (!query.emplace(Decode(field.substr(0, eq)), eq == text.npos ? "" : Decode(field.substr(eq + 1))).second &&
+        unique)
+      throw HttpError(400, "Duplicate lookup parameter");
     if (end == text.npos) break;
     text.remove_prefix(end + 1);
   }
@@ -110,6 +112,10 @@ Response Api::Dispatch(const Request& req, const std::string& path, Query& query
   if (req.method != "GET" && req.method != "HEAD")
     return {405, "Method not allowed", "text/plain", {{"Allow", "GET, HEAD"}}};
   if (path == "/grafana" && cfg.monitoring) return {301, "", "text/plain", {{"Location", "/grafana/"}}};
+  if (path == "/api/v1/blobs/inspect") {
+    Slot slot(active_);
+    return Blob(query);
+  }
   if (path == "/api/v1/config") return {200, kytestore::config::Json(cfg.startup), "application/json"};
   if (path == "/api/v1/cluster") return Response::Json(console_.Summary(query));
   if (path == "/metrics") return {200, console_.View()->Metrics(), "text/plain; version=0.0.4; charset=utf-8"};
@@ -119,7 +125,8 @@ Response Api::Dispatch(const Request& req, const std::string& path, Query& query
     return Process(path.substr(std::string_view("/api/v1/process/").size()), query);
   if (path == "/api/v1/plugins/kitecache" && cfg.monitoring) return PluginMetrics(Plugin::KiteCache);
   if (path == "/api/v1/plugins/neofs" && cfg.monitoring) return PluginMetrics(Plugin::NeoFS);
-  auto file = path == "/"                    ? "/index.html"
+  auto file = path == "/blobs"               ? "/blobs.html"
+              : path == "/"                  ? "/index.html"
               : path == "/plugins/kitecache" ? "/kitecache.html"
               : path == "/plugins/neofs"     ? "/neofs.html"
                                              : path;
@@ -138,8 +145,11 @@ Response Api::Handle(const Request& req) {
       r = Grafana(req);
     else {
       auto pos = req.target.find('?');
-      Query q = pos == std::string::npos ? Query{} : ParseQuery(std::string_view(req.target).substr(pos + 1));
-      r = Dispatch(req, Decode(std::string_view(req.target).substr(0, pos)), q);
+      auto path = Decode(std::string_view(req.target).substr(0, pos));
+      Query q = pos == std::string::npos
+                    ? Query{}
+                    : ParseQuery(std::string_view(req.target).substr(pos + 1), path == "/api/v1/blobs/inspect");
+      r = Dispatch(req, path, q);
     }
   } catch (const HttpError& e) {
     r = {e.status, grafana ? "Grafana is starting or unavailable" : e.what()};

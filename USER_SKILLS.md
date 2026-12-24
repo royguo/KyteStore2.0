@@ -109,6 +109,8 @@ Keep the command exit status, time range and returned IDs. The helper checks act
 
 ### Find and inspect a Blob
 
+In AdminServer, open [Blobs](docs/guides/cluster-admin.md#inspect-a-blob). Resolve the exact name once, then follow its ID and absolute offset. Record the map version, Group, disk, UID and sample time. **Check** reads one CS metadata record without starting a repair. An unavailable observation does not establish loss. Export only the required evidence and protect workload names and endpoints.
+
 For the example request, confirm that 42 is the intended ID, run the first two commands, then set `BLOB_ID` to the ID returned by lookup.
 
 ```sh

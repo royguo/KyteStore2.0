@@ -46,7 +46,9 @@ enum class Table : uint8_t {
   NamedLease = 25,     // Named resource lease and fenced pointer, scoped by business namespace.
   LeaseHead = 26,      // (namespace, slot ID, directory) -> parent grant and persistent pointer.
   LeaseRenewal = 27,   // (namespace, resource) -> last accepted heartbeat for one named lease.
-  Last = LeaseRenewal  // Highest durable catalog table tag.
+  PendingTrim = 28,    // Group ID -> seal revision with newly disposable whole Clusters.
+  TrimProgress = 29,   // (Group, replica slot) -> last immutable ticket and projection.
+  Last = TrimProgress  // Highest durable catalog table tag.
 };
 struct StoreKey {
   Table table;         // Logical MS table determining key interpretation.
@@ -276,9 +278,16 @@ struct LeaseHeadRecord {
   uint64_t fence = 0;  // Exact parent generation. A new grant must explicitly bind the slot.
   BlobId head{};       // Independent durable pointer, zero until the first successful publication.
 };
-using StoreRow = std::variant<uint64_t, SessionRecord, BlobRecord, GroupRecord, OperationRecord, TaskRecord, DiskRecord,
-                              GcStateRecord, DiskInventoryRecord, CreationKeyRecord, OfflineScanRecord,
-                              kytestore::BlobNamespace, kytestore_lease_state_t, LeaseHeadRecord, LeaseRenewalRecord>;
+// A slot advances independently. The ticket owns retries until completion. New byte
+// decisions accumulate in the Group and need only a single pending marker.
+struct TrimProgress {
+  uint64_t task = 0;                   // Stable ID of the last attempt (including completed tickets).
+  std::vector<DiscardedPages> issued;  // Cumulative full clusters submitted to that incarnation.
+};
+using StoreRow =
+    std::variant<uint64_t, SessionRecord, BlobRecord, GroupRecord, OperationRecord, TaskRecord, DiskRecord,
+                 GcStateRecord, DiskInventoryRecord, CreationKeyRecord, OfflineScanRecord, kytestore::BlobNamespace,
+                 kytestore_lease_state_t, LeaseHeadRecord, LeaseRenewalRecord, TrimProgress>;
 using StorePage = std::vector<std::pair<StoreKey, StoreRow>>;
 
 struct BlobCreateRows {

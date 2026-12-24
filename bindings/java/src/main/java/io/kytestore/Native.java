@@ -34,6 +34,7 @@ final class Native {
                                          boolean[] deleted);
     static native void stat(long client, long high, long low, long[] fields);
     static native void truncate(long client, long high, long low, long length);
+    static native void discard(long client, long high, long low, long[] ranges);
     static native long ftruncate(long client, long high, long low, long before);
     static native void delete(long client, long high, long low);
     static native byte[] configJson(long client);

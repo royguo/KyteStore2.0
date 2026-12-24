@@ -305,6 +305,10 @@ KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_get_info(kytestore_clien
 // Flush this exact healthy, writable physical instance at its confirmed EOF.
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_sync(kytestore_client_t*, uint64_t id, uint64_t unique_id,
                                                              uint64_t end, kytestore_error_t*);
+// MS maintenance only. Each run must cover whole physical clusters in a sealed instance.
+KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_trim_clusters(kytestore_client_t*, uint64_t id,
+                                                                      uint64_t unique_id, const kytestore_page_range_t*,
+                                                                      size_t count, kytestore_error_t*);
 // Supply the local unique_id observed when deciding to discard or delete.
 // A different instance returns CONFLICT. Trim accepts bytes within the sealed EOF
 // and discards only wholly covered interior data pages. An empty effective range succeeds.
@@ -336,9 +340,6 @@ KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_seal_frozen(kytestore_cl
                                                                     uint64_t seal_time, uint64_t unique_id,
                                                                     uint64_t writer_epoch, uint64_t freeze_operation_id,
                                                                     kytestore_seal_info_t*, kytestore_error_t*);
-// Deliver a UID-bound deletion after MS commits a range release. No response frame is expected.
-KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_notify_delete(kytestore_client_t*, uint64_t id, uint64_t uid,
-                                                                      kytestore_error_t*);
 KYTESTORE_CLIENT_API kytestore_status_t kytestore_chunk_delete(kytestore_client_t*, uint64_t id, uint64_t unique_id,
                                                                kytestore_error_t*);
 

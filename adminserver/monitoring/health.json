@@ -4,13 +4,14 @@
   "description": "Disk lease incidents, service errors, data integrity and repair. Lease loss is observed by Coordinator; network partitions, process stops and hardware faults can produce the same symptom.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "timezone": "browser",
   "editable": false,
   "refresh": "30s",
   "time": {"from": "now-1h", "to": "now"},
   "links": [
     {"type": "dashboards", "title": "Monitoring", "tags": ["kytestore-ops"], "asDropdown": false, "includeVars": true, "keepTime": true},
+    {"type": "link", "title": "Inspect a Blob", "url": "${KYTE_ADMIN_ORIGIN}/blobs", "targetBlank": true},
     {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": true}
   ],
   "templating": {
@@ -262,6 +263,59 @@
       "targets": [
         {"refId": "A", "expr": "sum(rate(kytestore_chunkserver_scrub_pages_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[$__rate_interval]))", "legendFormat": "Pages inspected", "instant": false, "range": true},
         {"refId": "B", "expr": "sum(rate(kytestore_chunkserver_scrub_chunks_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[$__rate_interval]))", "legendFormat": "Chunks inspected", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Logical bytes waiting for reclaim",
+      "type": "timeseries",
+      "description": "Committed CS tombstone lengths on the ten disks with the largest pending totals. Allocation rounding can make the actual occupied space larger.",
+      "gridPos": {"x": 0, "y": 52, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "topk(10, kytestore_chunkserver_reclaim_pending_logical_bytes{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"})", "legendFormat": "{{kyte_disk}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 18,
+      "title": "Logical bytes reclaimed",
+      "type": "timeseries",
+      "description": "Total length of physically released Chunks per second. This counts every replica and EC unit, including pages that may have been sparse.",
+      "gridPos": {"x": 12, "y": 52, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "Bps"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(kytestore_chunkserver_reclaim_logical_bytes_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[$__rate_interval]))", "legendFormat": "Reclaimed", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 19,
+      "title": "Reclamation attempts",
+      "type": "timeseries",
+      "description": "Recent deletion hints and all attempts including restart recovery, queue overflow and IO retries.",
+      "gridPos": {"x": 0, "y": 60, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(kytestore_chunkserver_reclaim_recent_attempts_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"}[$__rate_interval]))", "legendFormat": "Recent", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_chunkserver_recovery_attempts_total{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\",action=\"reclaim\"}[$__rate_interval]))", "legendFormat": "All attempts", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 20,
+      "title": "Disk allocation per live Chunk byte",
+      "type": "timeseries",
+      "description": "Compares matching samples per disk with a positive denominator. Both sides already include replicas. Pending deletes and allocation granularity can increase this ratio.",
+      "gridPos": {"x": 12, "y": 60, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "suffix:×"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "topk(10, kytestore_chunkserver_disk_physical_used_bytes{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"} / (kytestore_chunkserver_disk_logical_used_bytes{job=\"kytestore\",kyte_role=\"cs\",kyte_node=~\"${node:regex}\",kyte_disk=~\"${disk:regex}\"} > 0))", "legendFormat": "{{kyte_disk}}", "instant": false, "range": true}
       ]
     }
   ]

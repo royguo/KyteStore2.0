@@ -18,7 +18,7 @@ Sample Sample::Parse(const Target& t, std::string_view body, const Sample* previ
   result.received = previous && result.at == previous->at ? previous->received : now;
   if (auto* phase = obj.if_contains("phase")) result.phase = phase->as_string();
   for (auto key : {"role", "sample_ms", "phase", "sample_current", "node_id", "disk_id", "used_bytes", "usable_bytes",
-                   "free_bytes"}) {
+                   "free_bytes", "logical_bytes", "allocation_bytes", "reclaim_pending", "reclaim_bytes"}) {
     if (auto* v = obj.if_contains(key))
       result.fields[key] = *v;
     else
@@ -31,6 +31,9 @@ Sample Sample::Parse(const Target& t, std::string_view body, const Sample* previ
   };
   result.used = bytes("used_bytes");
   result.usable = bytes("usable_bytes");
+  result.logical = bytes("logical_bytes");
+  result.reclaim = bytes("reclaim_pending");
+  result.pending_bytes = bytes("reclaim_bytes");
   return result;
 }
 void Console::RunSampler() {

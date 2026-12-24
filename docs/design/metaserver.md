@@ -9,13 +9,13 @@ MetaServer owns Blob names, writer leases, mappings, seal decisions, authoritati
 | Reads | `OpenRead`, `RefreshReadMap` (wire), `StatBlob`, `GetChunks` | OpenRead returns a complete read-routing snapshot through the last confirmed active-tail byte. RefreshReadMap checks the Blob ID, retained start, EOF and map revision in one snapshot. It returns an unchanged indication or the complete new map in the same RPC. Large maps use consecutive CRC-checked frames after commit. GetChunks pages detailed group records. Stat reports the visible boundaries. |
 | Writer publication | `OpenWrite`, `CheckinChunk`, `SyncWriter`, `ConfirmSync`, `CloseWriter` | One writer epoch controls an active group. Checkin validates per-slot evidence. Rotation records a boundary and successor together. Sync validates the acknowledged writer prefix and atomically publishes its read map and EOF. ConfirmSync revalidates the live writer, active Group and unchanged published EOF in one read-only transaction. A close with an uncertain append starts tail recovery. |
 | Per-Group publication mode | `PrepareChunkGroup`, `CommitChunkGroup` | Stage at most one private candidate. Commit validates the previous group and atomically installs the successor. It can retain the sealed predecessor with its protected tail or adopt a verified copy of the tail in the successor. |
-| Range changes and retries | `TruncateBlob`, `FTruncateBlob`, `QueryOperation` | Tail truncation uses an absolute EOF. Front truncation keeps the target group and its predecessor and returns the actual retained start. Query recovers a control decision by operation identity and arguments. |
-| Disk observations and repair | `Heartbeat`, `RequestChunkCheck`, `ReportReplicaState`, `GetRepairTopology`, `GetDiskRepairTopology`, `WatchInstallation`, `AuthorizeInstall`, `RecordChunkTrim` | Validate disk sessions, report sequence, seal and trim revisions and target identity. Repair consumes the current sealed plan, eligible sources and complete trim ranges. |
+| Range changes and retries | `TruncateBlob`, `FTruncateBlob`, `DiscardBlob`, `QueryOperation` | Tail truncation uses an absolute EOF. Front truncation keeps the target group and its predecessor and returns the actual retained start. Query recovers a control decision by operation identity and arguments. |
+| Disk observations and repair | `Heartbeat`, `RequestChunkCheck`, `ReportReplicaState`, `GetRepairTopology`, `GetDiskRepairTopology`, `WatchInstallation`, `AuthorizeInstall` | Validate disk sessions, report sequence, seal and trim revisions and target identity. Repair consumes the current sealed plan, eligible sources and complete trim ranges. |
 | In-process work control | `ClaimWork`, `ReportWork` | An embedded caller can lease a ticket and record evidence for its generation. The standalone MS drives claiming and recording internally. |
 
 The SDK-facing control contract covers catalog, sessions, reads, writer progress and atomic group changes. Ordinary Append and PRead use a cached plan and contact CS. The control API carries metadata and receipts. [Blob Client](../../src/metaserver/client.h) · [Maintenance Client](../../src/metaserver/maintenance.h) · [Shared types](../../src/metaserver/types.h)
 
-`RecordChunkTrim` is an in-process catalog operation. Its authoritative ranges are available to repair. For a replicated sealed Group, the standalone physical adapter currently returns `Unsupported` on the generated Trim tickets, which remain queued for retry. `TruncateBlob` and `FTruncateBlob` have their own Group reclamation path. [Trim decision](../../src/metaserver/lifecycle.cc) · [Physical adapter](../../src/metaserver/chunk_control.cc) · [Range reclamation](../../src/metaserver/resize.cc)
+MS GC turns committed range changes into conditional deletion or complete Cluster release. The SDK sends no cleanup RPC. See [range reclamation](#range-publication-and-physical-reclamation) for scheduling and recovery.
 
 ### Choosing disks for a new group
 
@@ -415,6 +415,8 @@ SELECT COALESCE((
 
 ### Range publication and physical reclamation
 
+The sparse read map and range responses require the `KBI25` MS protocol. Upgrade SDKs, MetaServers, AdminServer and ChunkServers together before allowing discards. Older MS frames fail version checks. Stop instances running an older collector before opening a catalog with sparse records.
+
 A healthy writer owner can submit its progress and relinquish its epoch in the same transaction as a shortening tail cut. MS checks the lease, epoch, Group placement and write receipts. A foreign or unresolved writer goes through the existing fence protocol. A front cut advances the first valid offset and leaves the owner and EOF in place. The published interval determines logical available capacity immediately.
 
 ```mermaid
@@ -423,18 +425,26 @@ sequenceDiagram
     participant M as MS
     participant P as PostgreSQL
     participant C as CS
-    A->>M: Truncate with owner receipts or FTruncate with absolute offset
+    A->>M: Submit the cut or Discard (SDK pins the version for Discard)
     M->>P: Commit boundary, operation result and cleanup identities or prefix cursor
     P-->>M: Commit confirmed
-    M-->>A: Boundary and bounded UID-bound cleanup hints
-    A--)C: Best-effort physical notices on SDK workers
+    M-->>A: Committed logical result
+    Note over M: Periodic GC turn
     M->>P: Claim pending cleanup
     M->>C: Conditional physical work on the recorded instance
     C-->>M: Result
     M->>P: Confirm completion or retain outstanding work
 ```
 
-A suffix can immediately reuse the same Blob offsets. MS removes the old mappings in the foreground transaction and records their original Group IDs for reclamation. PostgreSQL deletes exact mapping keys in pages of up to 128 within that transaction. Each removed mapping retains its own post-commit audit event. A short Close also removes unused private grant keys together, after accounting for every dispatched Create. A partial boundary Group retains all physical bytes needed for replica or EC reads. A front cut needs one monotonic cursor per Blob and examines at most four released Groups for optional SDK delivery. A reply carries at most 64 UID-bound Delete hints. Replay can omit every hint. The MS worker expands discarded Groups into durable per-slot tasks independently of SDK delivery. Each catalog turn processes up to four prefix Groups and four detached Groups. Each queue rotates between Blob IDs up to an upper bound sampled for that sweep. A successful turn with work schedules the next check after 5 ms. The worker checks foreground pool pressure before an extra turn, defers for 100 ms under pressure and keeps the regular one-second Session expiry tick. A failed turn backs off for one second. Cursors advance only after a confirmed transaction and can restart from zero. The CS maintainer reclaims disk blocks after logical deletion.
+A suffix can immediately reuse the same Blob offsets. MS removes the old mappings in the foreground transaction and records their original Group IDs for reclamation. PostgreSQL deletes exact mapping keys in pages of up to 128 within that transaction. Each removed mapping retains its own post-commit audit event. A short Close also removes unused private grant keys together, after accounting for every dispatched Create. A partial boundary Group retains all physical bytes needed for replica or EC reads.
+
+A front cut advances a monotonic cursor. A tail cut detaches the removed Groups and contributes the missing suffix of its boundary Group to the discard coverage. A full interior discard replaces a sealed replica Group with an empty mapping under a new Group ID. Reads of the hole return `RANGE_DISCARDED`. The previous Group is reclaimed by its old ID, even after immediate offset reuse. A GC sweep checks the state, Blob identity and release boundary before publishing per-slot work. The catalog transaction publishes the task and its progress together. The CS deletion receipt confirms a durable tombstone and local maintenance completes physical removal.
+
+MS retains byte ranges relative to each Group. For each physical Cluster it counts only fully covered pages after excluding the header and the final recovery page. With the current 4,096-byte page and 4,082-byte payload, the first releasable 1 MiB Cluster spans payload pages 255 through 510 inclusive. One missing byte prevents release. A second request can close that gap across an MS restart. Partial coverage creates no Trim RPC. Repair sees the cumulative physical projection. EC does not participate in partial physical reclamation.
+
+One immutable Trim ticket carries all newly covered runs for a replica. A newer marker waits behind unfinished work for that replica while other replicas advance. A new claim generation fences late replies. MS retains an unsupported Trim result on its ticket, logs `trim_unsupported` and stops retrying that ticket. The logical discard remains visible. Whole-Group retirement can still release the space. Before accepting a batch the CS checks the UID, sealed length, all bounds and alignment. A replay skips already absent thin mappings. SPDK returns each mapping to Blobstore and verifies its removal. The bdev must guarantee a zeroed suffix on reuse. Sparse Linux AIO images use hole punching. Other devices clear the range before returning the mapping. Net free space can also change due to concurrent allocations.
+
+The inspection page reports discarded bytes, clipped tail bytes and eligible versus planned Clusters per replica. `kytestore_metaserver_reclaim_trim_batches_total` and `kytestore_metaserver_reclaim_trim_bytes_total` count committed work with replicas. `kytestore_chunkserver_reclaim_unmapped_bytes_total` counts actual thin mappings removed on a server. Check disk free space separately. Replays of an absent mapping add no bytes.
 
 ## Catalog storage
 
@@ -656,11 +666,17 @@ the Session available for rechecking. The same statement removes the locked bodi
 checks both deletion counts. A rollback preserves both rows. If the commit reply is lost, the next
 scan observes the durable result. [Session collection](../../src/metaserver/sql/session_gc.cc)
 
+The [range GC manager](../../src/metaserver/gc/manager.cc) can use spare capacity within one prefix retirement transaction to retire Groups from several small Blobs. It examines at most four markers and takes at most four mapped Groups in total. It advances the cursor after the last marker visited and publishes progress only after commit. A separate bounded pass handles detached suffixes.
+
+The [GC worker](../../src/metaserver/metaserver.cc) schedules range reclamation and catalog collection independently. No foreground range change wakes it. Accepted CS heartbeats report the percentage of free disk units. The [pressure policy](../../src/metaserver/gc/policy.h) uses the lowest reported free percentage over 30 seconds. With the default interval, GC checks for new work every 10 seconds above 30% free, every 6 seconds at 21–30%, every 3 seconds at 11–20%, and once per second at 10% or below. A shorter configured interval takes precedence. Old observations expire. Deadline checks read memory only. A successful range sweep with work can continue its backlog in bounded slices after at least 5 ms, yielding for one second under foreground pressure. An unsuccessful sweep retains its cursors and backs off for one second. Session expiry and offline disk processing run independently.
+
+After removing the final membership anchor of a deleted Blob, the collector schedules that parent again in the same transaction. The Blob sweep still rechecks every dependency and owner. A duplicate hint or a candidate that outlives its object is safe to consume.
+
 A retired Group keeps a catalog membership anchor until GC has checked its mappings and outstanding physical obligations. Within each bounded page, GC retires all parked creation probes covered by a completed inventory that started after their handoff. It commits their ticket removals and slot revisions together. A disk without covering evidence keeps its decision. Back up the three tables together with the catalog, allocator and schema metadata. [Physical storage](../../src/metaserver/sql/physical_tasks.cc) · [Catalog and GC storage](../../src/metaserver/sql/catalog_tasks.cc)
 
 | Setting or limit | Behavior |
 |---|---|
-| `--metadata-gc-interval-seconds=60` | Idle and persistent-error interval in seconds, configurable at startup from 1 through 86400. Busy or timed-out GC retries after one second. A successful Session batch schedules a short follow-up. |
+| `--metadata-gc-interval-seconds=10` | Idle and persistent-error interval in seconds, configurable at startup from 1 through 86400. Busy or timed-out GC retries after one second. A successful Session batch schedules a short follow-up. |
 | Foreground isolation | One maintenance SQL connection per participating MS, shared with catalog expiry and reclamation. Discovery locks the coordinator lease. PostgreSQL can collect expired, ownerless Sessions on that connection at READ COMMITTED. The immutable closed body must match the cluster, key, expiry, renewal sequence and checksum. Blob and Group dependency checks use separate serializable transactions. Contended rows yield to foreground work. A saturated local foreground connection pool makes GC yield. |
 | Scheduling | One five-second lease per cluster. The due index supplies up to 256 candidates. Eligible closed Sessions share one PostgreSQL transaction. The remaining candidates receive individual checks, up to 32 per slice and eight tickets per Group. The worker yields between individual checks after 20 ms. A ticket walk yields after about 256 KiB of decoded bodies at record boundaries. With a backlog and spare foreground connections, a slice rests for its elapsed duration or 5 ms, whichever is longer. A saturated pool or a contended record extends the rest to nine times the elapsed duration with a 50 ms floor. A single large record or lock wait can exceed the slice target. |
 | Dependencies | Final unlink or delete schedules the old Blob ID. Final physical receipts, detached mappings, private placements, completed work and closed writer sessions have separate owners. A blocked object is rechecked after 60 seconds. An unreachable UID or unresolved creation tag preserves its own evidence. After either truncate operation a live Blob can release retired groups. A CS deletion receipt acknowledges the durable deletion decision for the physical instance. The CS maintainer returns its storage blocks to the disk independently. |

@@ -14,14 +14,16 @@ using kytestore::ChunkServerEndpoint;
 class MetaServerClient {
  public:
   virtual ~MetaServerClient() = default;
-  virtual Result Heartbeat(std::string_view node, std::string_view disk, uint64_t session) = 0;
+  virtual Result Heartbeat(std::string_view node, std::string_view disk, uint64_t session,
+                           unsigned free_percent = 100) = 0;
 };
 class NetworkMetaServerClient final : public MetaServerClient {
  public:
   explicit NetworkMetaServerClient(coordinator::CoordinatorService& coordinators, control::RetryOptions retries = {})
       : coordinators_(coordinators), peers_(control::Service::Meta, retries) {}
   control::RetryStats Stats() const { return peers_.Stats(); }
-  Result Heartbeat(std::string_view node, std::string_view disk, uint64_t session) override;
+  Result Heartbeat(std::string_view node, std::string_view disk, uint64_t session,
+                   unsigned free_percent = 100) override;
 
  private:
   coordinator::CoordinatorService& coordinators_;
@@ -67,8 +69,10 @@ class MockCoordinatorClient final : public coordinator::Membership {
 };
 class MockMetaServerClient final : public MetaServerClient {
  public:
-  Result Heartbeat(std::string_view node, std::string_view disk, uint64_t session) override;
+  Result Heartbeat(std::string_view node, std::string_view disk, uint64_t session,
+                   unsigned free_percent = 100) override;
   uint64_t reports = 0, last_session = 0;
+  unsigned last_free_percent = 100;  // Last free-space hint delivered by the host.
   std::string last_node, last_disk;
 };
 class ChunkServerMembership {
@@ -78,7 +82,7 @@ class ChunkServerMembership {
   static kytestore_status_t ResolveTarget(void* context, const char* node, const char* disk, uint64_t timeout_us,
                                           kytestore_target_endpoint_t* endpoint, kytestore_error_t* error);
   Result CoordinatorHeartbeat(bool accepts_new_groups = true);
-  Result MetaHeartbeat();
+  Result MetaHeartbeat(unsigned free_percent = 100);
   void SetBoundPort(uint16_t tcp, uint16_t rdma = 0) {
     report_.endpoint.port = tcp;
     report_.endpoint.rdma_port = rdma;

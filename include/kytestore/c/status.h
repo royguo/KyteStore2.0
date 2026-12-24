@@ -42,7 +42,8 @@ typedef int32_t kytestore_status_t;
   X(kClusterMismatch, CLUSTER_MISMATCH, 33, "cluster_mismatch")                     \
   X(kChunkFrozen, CHUNK_FROZEN, 34, "chunk_frozen")                                 \
   X(kCancelled, CANCELLED, 35, "cancelled")                                         \
-  X(kNamespaceNotFound, NAMESPACE_NOT_FOUND, 36, "namespace_not_found")
+  X(kNamespaceNotFound, NAMESPACE_NOT_FOUND, 36, "namespace_not_found")             \
+  X(kRangeDiscarded, RANGE_DISCARDED, 37, "range_discarded")
 
 enum {
 #define KYTESTORE_C_STATUS(cpp, c, number, label) KYTESTORE_##c = number,

@@ -37,22 +37,28 @@ struct Queue {
 };
 struct Sample {
   static constexpr size_t kQueues = 12;
-  std::array<Queue, kQueues> queues{};    // Live queues in stable module-defined order.
-  std::optional<uint64_t> usable_bytes;   // Device capacity managed by the backend allocation units.
-  std::optional<uint64_t> free_bytes;     // Bytes in backend allocation units that can still be allocated.
-  std::optional<uint64_t> logical_bytes;  // Total logical bytes in live Chunks on this disk.
-  std::optional<uint64_t> used_bytes;     // Physical bytes in allocated backend units, including their overhead.
-  bool writes_fenced = false;             // True when the storage owner has fenced local mutations.
-  uint64_t timestamp_ms = 0;              // Unix milliseconds when the owner sampled this state. Zero means pending.
+  std::array<Queue, kQueues> queues{};       // Live queues in stable module-defined order.
+  std::optional<uint64_t> usable_bytes;      // Device capacity managed by the backend allocation units.
+  std::optional<uint64_t> free_bytes;        // Bytes in backend allocation units that can still be allocated.
+  std::optional<uint64_t> logical_bytes;     // Total logical bytes in live Chunks on this disk.
+  std::optional<uint64_t> used_bytes;        // Physical bytes in allocated backend units, including their overhead.
+  std::optional<uint64_t> allocation_bytes;  // Disk allocation quantum in bytes for a dedicated backend.
+  std::optional<uint64_t> reclaim_bytes;     // Previous logical lengths still waiting for physical removal.
+  std::optional<uint64_t> reclaim_pending;   // Logically deleted Chunks awaiting local reclamation.
+  bool writes_fenced = false;                // True when the storage owner has fenced local mutations.
+  uint64_t timestamp_ms = 0;                 // Unix milliseconds when the owner sampled this state. Zero means pending.
 };
 class ProcessDashboard {
  public:
   static constexpr unsigned kIntervalSeconds = 5, kHistorySamples = 120;
   using Collect = std::function<void(Sample&, std::string&, std::string&)>;
+  // Optional read-only diagnostic. Returns HTTP status and replaces the JSON body.
+  using Inspect = std::function<int(std::string_view, std::string&)>;
   ProcessDashboard();
   ~ProcessDashboard();
   // A control module can supply a process-local collector. The storage owner uses Offer and PublishMetrics.
-  v2::Status Start(const Options&, std::string role, std::vector<Setting> settings, Collect collect = {});
+  v2::Status Start(const Options&, std::string role, std::vector<Setting> settings, Collect collect = {},
+                   Inspect inspect = {});
   void Stop() noexcept;
   // Returns the reachable listener address and its boot identity for cluster discovery.
   std::string Advertisement(std::string_view advertised_ip) const;

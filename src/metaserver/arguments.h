@@ -22,7 +22,11 @@ class Arguments {
   Arguments& Add(const WriterProgress&);
   Arguments& Add(const UawProgress&);
   Arguments& Add(const ReplicaObservation&);
-  Arguments& Add(std::span<const DiscardedPages>);
+  Arguments& Add(std::span<const BlobRange> ranges) {
+    Add(ranges.size());
+    for (auto r : ranges) Add(r.offset).Add(r.length);
+    return *this;
+  }
   Digest Hash() const;
 
  private:

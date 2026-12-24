@@ -105,6 +105,13 @@ def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, unti
         assert 'kytestore_admin_registered_targets{kyte_cluster="7411",kyte_role="coordinator"} 1' in admin_metrics
         assert admin_metrics.count("kytestore_admin_disk_used_bytes{") == 2
         assert "Cluster overview" in response(origin + "/")[1]
+        assert "Blob inspector" in response(origin + "/blobs")[1]
+        # Exercise the real AdminServer -> MS management path. Only a live MS
+        # may report absence. An offline directory must fail the same lookup.
+        lookup = origin + "/api/v1/blobs/inspect?namespace_id=1&name=nested%2Fmissing%2Bblob"
+        assert response(lookup)[0] == 404
+        assert response(lookup + "&slot=0")[0] == 400
+        assert response(origin + "/api/v1/blobs/inspect?id=00000000000000010001000000000001")[0] == 400
         page = json.loads(response(origin + "/api/v1/cluster?role=cs&offset=1")[1])
         assert page["matches"] == 2 and len(page["catalog"]["targets"]) == 1 and page["counts"]["cs"] == 2
         assert response(origin + "/api/v1/cluster?offset=-1")[0] == 400
@@ -244,4 +251,5 @@ def verify_console(path, binary, coordinator_process, rpc_port, disks, ids, unti
         assert 'kytestore_admin_registered_targets{kyte_cluster="7411",kyte_role="cs"} 2' in admin_metrics
         assert "kytestore_admin_disk_lease_live{" not in admin_metrics
         assert json.loads(response(origin + "/api/v1/prometheus/targets")[1]) == []
+        assert response(lookup)[0] == 503
         assert response(origin + "/api/v1/process/cs/" + victim + "/logs")[0] == 503

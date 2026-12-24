@@ -11,6 +11,8 @@
 #include "metaserver/cache/read_map_cache.h"
 #include "metaserver/client.h"
 #include "metaserver/creation_authority.h"
+#include "metaserver/gc/manager.h"
+#include "metaserver/gc/policy.h"
 #include "metaserver/group_grant_policy.h"
 #include "metaserver/id_allocator.h"
 #include "metaserver/metadata_gc.h"
@@ -18,30 +20,22 @@
 #include "metaserver/placement_directory.h"
 #include "metaserver/service_options.h"
 #include "metaserver/store.h"
+namespace kyte::protocol {
+struct BlobInspection;
+}  // namespace kyte::protocol
 
 namespace kyte::meta {
-// One catalog worker owns this volatile cursor. Restarting at zero rediscovers all durable work.
-struct ReclaimSweep {
-  uint64_t after = 0;  // Last visited Blob ID in this queue. Zero starts a sweep.
-  uint64_t end = 0;    // Highest eligible Blob ID when this pass began. Zero opens a new pass.
-};
-
 // Each catalog worker uses the durable cursor in the shared store. This hint suppresses idle SQL polls.
 struct OfflineScanPoll {
   Digest generation{};         // Last published Coordinator restriction set seen by this worker.
   uint64_t next_check_us = 0;  // Local monotonic time when this worker should check the shared cursor again.
 };
-struct ReclaimTurn {
-  ReclaimSweep prefix;      // Position in the queue of released Blob prefixes.
-  ReclaimSweep detached;    // Independent position in the queue of detached Groups.
-  bool progressed = false;  // The last committed turn consumed a marker or retired a Group.
-};
-
 // The three injected dependencies outlive the service. All authoritative state belongs to the store.
 class Service final : public BlobMetadataClient, public MaintenanceClient, public PhysicalWorkQueue {
  public:
   Service(uint64_t cluster_id, MetadataStore&, coordinator::Membership&, ChunkControlClient&, ServiceOptions);
   std::string WorkMetricsText() const;
+  Status InspectBlob(const protocol::BlobInspection&, std::string& body);
   PhysicalWorkSnapshot PhysicalSnapshot() const noexcept;
   void WorkMetrics(protocol::OpenMetricsCounters&) const;
   Status ResolveCreate(const Mutation&, const kytestore::BlobCreateOptions&, BlobId&) override;
@@ -92,6 +86,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   Status GetTailCutGuard(const Call&, BlobId, TailCutGuard&) override;
   Status TruncateBlob(const Mutation&, BlobId, uint64_t new_length, TailCutGuard, Decision<AdoptedEnd>&) override;
   Status Truncate(const Mutation&, BlobId, uint64_t, const TailCutAuthority&, ResizeReply<AdoptedEnd>&);
+  Status DiscardBlob(const Mutation&, BlobId, uint64_t version, std::span<const BlobRange>, Decision<AdoptedEnd>&);
   Status FTruncate(const Mutation&, BlobId, uint64_t, ResizeReply<RetainedStart>&);
   Status FTruncateBlob(const Mutation&, BlobId, uint64_t before_offset, Decision<RetainedStart>&) override;
   Status QueryOperation(const Call&, const OperationQuery&, OperationState&) override;
@@ -107,13 +102,13 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
                                RepairView&) override;
   Status GetRepairTopology(const Call&, uint64_t chunk_id, uint16_t target_slot,
                            const std::optional<ReplicaRevisions>& known, RepairView&) override;
-  Status RecordChunkTrim(const Mutation&, uint64_t chunk_id, uint64_t seal_revision, std::span<const DiscardedPages>,
-                         TrimDecision&) override;
   Status ClaimWork(const Call&, std::string_view worker, uint32_t limit, std::vector<ReplicaWork>&) override;
   Status ReportWork(const Call&, const WorkTicket&, const ReplicaWorkTarget&, const Status& execution,
                     const WorkEvidence&) override;
 
   // Expire writer sessions and expand released mappings into bounded physical work in one catalog transaction.
+  Status ExpireWriterSessions(const Call&, uint32_t limit);
+  GcPressure& Pressure() noexcept { return pressure_; }
   Status Maintain(const Call&, uint32_t limit);
   Status Maintain(const Call&, uint32_t limit, ReclaimTurn&, bool expire_sessions);
   Status LoadCreationAuthority(const Call& c) {
@@ -137,6 +132,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   Status ReportResults(const Call&, std::span<WorkResult>) override;
 
  private:
+  friend class GcManager;
   struct ReceiptCounts {
     size_t seals = 0;    // Newly completed ordinary Seal tickets in the committed batch.
     size_t deletes = 0;  // Newly completed UID-bound Delete tickets in the committed batch.
@@ -155,7 +151,6 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
     OperationValue value;     // Result to persist for replay.
     bool pending = false;     // Deferred decision awaiting completion.
     uint64_t fence_blob = 0;  // Local ID of a displaced writer to fence. Zero uses the operation's own Blob.
-    RangeRelease release;     // Optional UID-bound deletion hints, discarded on rollback and replay.
     std::vector<GroupSealNotice> notices;  // First delivery from the committed transaction attempt only.
   };
   using Action = std::function<Status(Transaction&, Change&)>;
@@ -261,9 +256,6 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
                           uint64_t cap_us = ServiceOptions::kWorkRetryMaxUs);
   static void RecheckFence(Transaction&, const GroupRecord&, size_t slot, uint64_t redo_end, bool backoff);
   bool RecoverUaw(Transaction&, GroupRecord&);
-  void ReclaimDetached(Transaction&, size_t group_limit, ReclaimTurn&);
-  void ReclaimPrefix(Transaction&, size_t group_limit, ReclaimTurn&);
-  static StorePage NextReclaimJobs(Transaction&, Table, ReclaimSweep&, size_t limit);
   static std::vector<GroupRecord> ReadReferencedGroups(Transaction&, const StorePage&);
   void Seal(Transaction&, BlobRecord&, uint64_t mapped_length, std::vector<GroupSealNotice>* notices = nullptr);
   void FinalizeActiveGroup(Transaction&, BlobRecord&, GroupRecord&, uint64_t mapped, std::vector<GroupSealNotice>*);
@@ -277,7 +269,9 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
     ChunkKey key{};    // Bound group identity.
     uint64_t end = 0;  // Exclusive extent boundary in bytes.
   };
-  void Cut(Transaction&, BlobRecord&, uint64_t end, RangeRelease* release = nullptr);
+  void ReplaceWithHole(Transaction&, GroupRecord&);
+  void ClipGroup(Transaction&, GroupRecord&, uint64_t keep);
+  void Cut(Transaction&, BlobRecord&, uint64_t end);
   void FinishPending(Transaction&, BlobRecord&);
   void RemoveBinding(Transaction&, BlobRecord&, const StoreKey& name, const StoreKey& operation, Change&);
   Status Remove(const Mutation&, BlobId, std::optional<std::string_view>, Decision<std::monostate>&);
@@ -308,6 +302,11 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   std::array<std::atomic<uint64_t>, StageCount> work_stage_us_{}, work_stage_calls_{};
   std::atomic<uint64_t> busy_tasks_{}, busy_groups_{}, pressure_yields_{};
   std::atomic<uint64_t> claimed_tickets_{};
+  GcPressure pressure_;                                  // Volatile CS free-space samples, never reclamation authority.
+  std::atomic<uint64_t> trim_batches_{}, trim_bytes_{};  // Committed releases by replica, before device IO.
+  std::atomic<uint64_t> reclaim_turns_{};                // Committed nonempty maintenance transactions.
+  std::atomic<uint64_t> prefix_groups_{}, detached_groups_{};  // Retired Groups by source.
+  std::atomic<uint64_t> prefix_bytes_{}, detached_bytes_{};    // Retired logical bytes by source.
   std::atomic<uint64_t> delete_batches_{}, delete_receipts_{};
   std::atomic<uint64_t> healthy_batches_{}, healthy_receipts_{}, last_due_age_us_{};
   MetadataStore& store_;

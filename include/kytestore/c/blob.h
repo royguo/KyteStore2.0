@@ -24,6 +24,12 @@ typedef struct {
   uint64_t low;   // Business namespace (upper 16 bits) and cluster-allocated sequence (lower 48 bits).
 } kytestore_blob_id_t;
 typedef struct {
+  uint64_t offset;  // Absolute byte offset in a Blob.
+  uint64_t length;  // Nonzero length, exclusive end must fit in uint64_t.
+} kytestore_blob_range_t;
+#define KYTESTORE_BLOB_DISCARD_MAX_RANGES 256
+
+typedef struct {
   const char* data;  // Borrowed string bytes, which need no NUL terminator.
   size_t size;       // Length in bytes excluding any terminator.
 } kytestore_blob_string_view_t;
@@ -392,6 +398,11 @@ KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_close(kytestore_blob_h
 // but gives up the ability to retry. Closing an empty or already closed handle succeeds.
 KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_close_async(kytestore_blob_handle_t*,
                                                                       kytestore_blob_completion_t);
+
+// Atomically discard up to 256 byte ranges in up to 16 sealed replicated Groups.
+// Stop using old snapshots before reclamation. EOF and the append offset do not change.
+KYTESTORE_BLOB_API kytestore_blob_status_t kytestore_blob_discard(kytestore_blob_client_t*, kytestore_blob_id_t,
+                                                                  const kytestore_blob_range_t*, size_t count);
 
 #ifdef __cplusplus
 }

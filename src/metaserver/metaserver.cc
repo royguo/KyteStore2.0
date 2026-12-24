@@ -203,7 +203,6 @@ void MetaServer::RunCatalogLoop() {
   auto last_us = kytestore::SystemUtil::MonotonicMicros();
   meta::ForegroundRpcMetrics::TotalsSnapshot last_rpc;
   meta::PhysicalWorkSnapshot last_work;
-  meta::ReclaimTurn turn;
   meta::OfflineScanPoll offline;
   auto next_expiry = std::chrono::steady_clock::now();
   std::chrono::milliseconds delay;
@@ -214,22 +213,16 @@ void MetaServer::RunCatalogLoop() {
       try {
         const auto now = std::chrono::steady_clock::now();
         const bool expiry_due = now >= next_expiry;
-        // Under foreground pressure reserve one normal tick for expiry and retirement. Extra turns
-        // run only while there is a committed backlog and spare foreground database capacity.
-        if (!expiry_due && service->YieldToForeground()) {
-          delay = std::chrono::milliseconds(100);
-          continue;
+        // Expiring writers must not wait for the reclamation timer.
+        meta::Status s;
+        if (expiry_due) {
+          s = service->ExpireWriterSessions({cluster_id_, 1'000'000}, 16);
+          if (s.ok()) next_expiry = now + std::chrono::seconds(1);
         }
-        auto s = service->Maintain({cluster_id_, 1'000'000}, 16, turn, expiry_due);
-        if (s.ok()) {
-          if (expiry_due) next_expiry = now + std::chrono::seconds(1);
-          if (turn.progressed)
-            delay = std::chrono::milliseconds(5);
-          else
-            delay =
-                std::max(std::chrono::milliseconds(1),
-                         std::chrono::ceil<std::chrono::milliseconds>(next_expiry - std::chrono::steady_clock::now()));
-        }
+        if (s.ok())
+          delay =
+              std::max(std::chrono::milliseconds(1),
+                       std::chrono::ceil<std::chrono::milliseconds>(next_expiry - std::chrono::steady_clock::now()));
         if (s.ok() && !service->YieldToForeground()) {
           bool more = false;
           s = service->ReconcileOffline({cluster_id_, 1'000'000}, offline, more);
@@ -338,27 +331,53 @@ void MetaServer::RunInventoryLoop() {
   }
 }
 void MetaServer::RunGcLoop() {
-  for (;;) {
-    auto wait = std::chrono::milliseconds(1000);
+  using namespace std::chrono;
+  using Clock = steady_clock;
+  meta::GcTimer reclaim(Clock::now()), metadata(Clock::now());
+  meta::ReclaimTurn turn;
+  while (!stopping_.load()) {
+    milliseconds wait{1000};  // Sample local pressure once per second without polling the catalog.
     if (auto* service = Api()) {
-      const auto started = std::chrono::steady_clock::now();
-      meta::GcRound round;
-      const auto s = service->Collector().Run({cluster_id_, 1'500'000}, report_.instance_id, round);
-      if (!s.ok()) {
-        LOG_EVERY_N_SECONDS(WARNING, 30, "MS metadata GC cluster_id=%llu code=%s detail=%s",
-                            static_cast<unsigned long long>(cluster_id_), kytestore_status_label(s.code),
-                            s.message.c_str());
-      } else if (round.examined) {
-        LOG_EVERY_N_SECONDS(INFO, 60, "MS metadata GC cluster_id=%llu examined=%u collected=%u deferred=%u",
-                            static_cast<unsigned long long>(cluster_id_), round.examined, round.collected,
-                            round.deferred);
+      const seconds idle(service->Pressure().Interval(network_->metadata_gc_interval_seconds,
+                                                      kytestore::SystemUtil::MonotonicMicros()));
+      if (!reclaim.Remaining(Clock::now(), idle).count()) {
+        const auto started = Clock::now();
+        auto s = service->Maintain({cluster_id_, 1'000'000}, 16, turn, false);
+        const auto now = Clock::now();
+        milliseconds resume{};
+        if (!s.ok()) {
+          LOG_EVERY_N_SECONDS(WARNING, 30, "MS reclaim code=%s detail=%s", kytestore_status_label(s.code),
+                              s.message.c_str());
+          resume = seconds(1);
+        } else if (turn.progressed) {
+          // One normal slice is always available. Bound follow-up work under DB load.
+          resume = service->YieldToForeground() ? milliseconds(1000)
+                                                : std::max(milliseconds(5), ceil<milliseconds>(now - started));
+        }
+        reclaim.Finish(now, resume);
       }
-      wait = meta::MetadataGc::NextDelay(
-          s, round, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started),
-          std::chrono::seconds(network_->metadata_gc_interval_seconds), round.busy && service->YieldToForeground());
+      if (!metadata.Remaining(Clock::now(), idle).count()) {
+        const auto started = Clock::now();
+        meta::GcRound round;
+        const auto s = service->Collector().Run({cluster_id_, 1'500'000}, report_.instance_id, round);
+        if (!s.ok())
+          LOG_EVERY_N_SECONDS(WARNING, 30, "MS metadata GC cluster_id=%llu code=%s detail=%s",
+                              static_cast<unsigned long long>(cluster_id_), kytestore_status_label(s.code),
+                              s.message.c_str());
+        else if (round.examined)
+          LOG_EVERY_N_SECONDS(INFO, 60, "MS metadata GC cluster_id=%llu examined=%u collected=%u deferred=%u",
+                              static_cast<unsigned long long>(cluster_id_), round.examined, round.collected,
+                              round.deferred);
+        const auto now = Clock::now();
+        auto resume = meta::MetadataGc::NextDelay(s, round, duration_cast<microseconds>(now - started), idle,
+                                                  round.busy && service->YieldToForeground());
+        metadata.Finish(now, resume == idle ? milliseconds(0) : resume);
+      }
+      const auto now = Clock::now();
+      wait = std::min({wait, reclaim.Remaining(now, idle), metadata.Remaining(now, idle)});
     }
     std::unique_lock lock(stop_mutex_);
-    if (stop_cv_.wait_for(lock, wait, [this] { return stopping_.load(); })) return;
+    stop_cv_.wait_for(lock, wait, [&] { return stopping_.load(); });
   }
 }
 void MetaServer::SetDashboardRoute(std::string route) {

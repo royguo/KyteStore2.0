@@ -21,6 +21,7 @@
 #include "chunkserver/disk_space.h"
 #include "chunkserver/io_metrics.h"
 #include "chunkserver/metadata_budget.h"
+#include "chunkserver/reclaim_queue.h"
 #include "chunkserver/repair_bandwidth.h"
 #include "common/crc32c.h"
 #include "common/memory.h"
@@ -108,6 +109,7 @@ class MemoryLocalKV final : public LocalKV {
   // ID field. No additional per-record storage is needed for Create rollback.
   std::deque<KVRecord, MetadataAllocator<KVRecord>> records_;
   LogicalSpaceTotals logical_space_;
+  unsigned __int128 reclaim_bytes_ = 0;  // Sum of pending tombstone lengths, including saturated gauge excess.
   std::optional<uint64_t> physical_used_bytes_;
   size_t free_head_ = SIZE_MAX, preparing_ = 0, committed_ = 0, recovery_pending_ = 0, reclaim_pending_ = 0;
   std::array<uint64_t, KYTESTORE_CHUNK_STATE_COUNT> states_{};
@@ -181,6 +183,7 @@ class ChunkFS {
   virtual Result Trim(ChunkObjectKey, std::uint64_t, std::uint64_t) {
     return {Code::kInvalidArgument, "discard unsupported"};
   }
+  virtual Result TrimClusters(ChunkObjectKey id, uint64_t offset, uint64_t length) { return Trim(id, offset, length); }
   // Transfer exactly one full physical page or return an error.
   virtual Result ReadPage(ChunkObjectKey id, std::uint64_t index, Page& page, IoTrace* trace = nullptr) = 0;
   virtual Result WritePage(ChunkObjectKey id, std::uint64_t index, const Page& page, IoTrace* trace = nullptr) = 0;
@@ -263,6 +266,7 @@ class LocalChunkStore {
     if (IsFenced()) return {Code::kJournalUnavailable, "directory lifecycle is fenced"};
     return kv_->Inventory(cursor, limit, out);
   }
+  unsigned FreeSpacePercent() const;
   bool AcceptsNewGroups() const;
   Result AttachDisk(DiskSpace&, uint64_t);
   void RefreshDisk(uint64_t release = 0);
@@ -285,6 +289,7 @@ class LocalChunkStore {
   Result SealAt(uint64_t id, uint64_t uid, uint64_t expected_eof, uint64_t seal_time, uint64_t& actual_eof);
   Result Delete(std::uint64_t id, std::uint64_t unique_id);
   // Discard full payload pages, preserving length and the final data page.
+  Result TrimClusters(uint64_t id, uint64_t unique_id, std::span<const DiscardedPages> pages);
   Result Trim(std::uint64_t id, std::uint64_t unique_id, std::uint64_t offset, std::uint64_t length);
   Result Append(std::uint64_t id, uint64_t unique_id, std::uint64_t expect_offset, std::string_view data,
                 IoTrace* trace = nullptr);
@@ -319,6 +324,9 @@ class LocalChunkStore {
   Result ReclaimDeleted(uint64_t id);
 
  private:
+  Result TrimPages(uint64_t id, uint64_t unique_id, std::span<const DiscardedPages> pages, bool clusters);
+  friend class ChunkRecovery;
+  ReclaimQueue recent_deletes_;  // Optional first attempts, validated again on the partition owner.
   friend class ChunkRepairer;
   friend class ChunkScrubber;
   ChunkRepairOptions repair_options_;

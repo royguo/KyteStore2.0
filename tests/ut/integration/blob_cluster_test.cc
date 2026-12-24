@@ -1087,7 +1087,7 @@ class Cluster {
     Ok(successor.Close());
     ResizeReply<AdoptedEnd> reply;
     assert(peer.Truncate({call, {id.low, 914}}, id, 3, old, reply).code == KYTESTORE_CONFLICT);
-    assert(reply.seals.empty() && reply.release.units.empty());
+    assert(reply.seals.empty());
     FreshRead(id, "old-new");
     BlobHandle next;
     OpenWriterWithRetry(id, next);
@@ -1098,6 +1098,43 @@ class Cluster {
     assert(receipt.offset == 7 && receipt.length == 1);
     Ok(next.Close());
     FreshRead(id, "old-new!");
+    const BlobRange obsolete{3, 1};
+    Decision<AdoptedEnd> ignored;
+    assert(peer.DiscardBlob({call, {id.low, 918}}, id, old.map_version, {&obsolete, 1}, ignored).code ==
+           KYTESTORE_CONFLICT);
+    FreshRead(id, "old-new!");
+    assert(sdk_.DiscardBlob(id, UINT64_MAX, 1).code == KYTESTORE_INVALID_ARGUMENT);
+    assert(sdk_.DiscardBlob(id, 1, 0).code == KYTESTORE_INVALID_ARGUMENT);
+    assert(sdk_.DiscardBlob(id, {{1, 1}, {7, 2}}).code == KYTESTORE_OUT_OF_RANGE);
+    FreshRead(id, "old-new!");
+    Ok(sdk_.DiscardBlob(id, {{5, 1}, {1, 1}, {4, 1}, {4, 2}}));
+    Ok(sdk_.DiscardBlob(id, 4, 1));
+    BlobHandle snapshot;
+    Ok(sdk_.OpenBlob(id, BlobOpenMode::ReadOnly, snapshot));
+    char data[16]{};
+    size_t got = 10;
+    assert(snapshot.PRead(0, data, 2, got).code == KYTESTORE_RANGE_DISCARDED && !got);
+    BlobReadRange requests[] = {{0, data, 1}, {1, data + 1, 1}, {2, data + 2, 2}, {3, data + 4, 3}, {6, data + 7, 2}};
+    assert(snapshot.MultiPRead(requests, 5).code == KYTESTORE_RANGE_DISCARDED);
+    assert(data[0] == 'o' && requests[0].bytes_read == 1 && requests[2].bytes_read == 2 &&
+           std::string_view(data + 2, 2) == "d-" && std::string_view(data + 7, 2) == "w!");
+    for (auto i : {1, 3}) assert(!requests[i].bytes_read && requests[i].status.code == KYTESTORE_RANGE_DISCARDED);
+    Ok(snapshot.Close());
+    Ok(sdk_.DiscardBlob(id, 0, 8));
+    BlobHandle empty;
+    Ok(sdk_.OpenBlob(id, BlobOpenMode::ReadOnly, empty));
+    assert(empty.PRead(7, data, 1, got).code == KYTESTORE_RANGE_DISCARDED && !got);
+    Ok(empty.Close());
+    Ok(sdk_.TruncateBlob(id, 2));
+    BlobHandle appended;
+    OpenWriterWithRetry(id, appended);
+    Write(appended, "next", 2);
+    Ok(appended.Close());
+    BlobHandle reopened;
+    Ok(sdk_.OpenBlob(id, BlobOpenMode::ReadOnly, reopened));
+    Read(reopened, 2, "next");
+    assert(reopened.PRead(1, data, 2, got).code == KYTESTORE_RANGE_DISCARDED && !got);
+    Ok(reopened.Close());
     Ok(sdk_.DeleteBlob(id));
   }
 
@@ -1124,31 +1161,13 @@ class Cluster {
     Service catalog(id.high, store, coordinators, disks, options);
     const Call call{id.high, 2'000'000};
     VerifyDelayedTruncate(catalog, call);
-    const auto key = group.plan.key.chunk_id;
-    const std::array<DiscardedPages, 2> ranges{{{1, 1}, {3, 1}}};
-    TrimDecision trim;
-    // The Seal worker can win a Serializable conflict against this direct catalog caller. Reuse the
-    // exact decision ID after a rejected transaction, so the test commits these ranges only once.
-    const Mutation trim_request{call, {id.low, 913}};
-    Ok(meta_fixture::RetryConcurrentUpdate(
-        [&] { return catalog.RecordChunkTrim(trim_request, key, group.seal_revision, ranges, trim); }));
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    for (;;) {
-      size_t complete = 0;
-      // Observe one committed page without taking shared locks on tickets the physical worker is completing.
-      Ok(store.ReadMapSnapshot(call, [&](Transaction& tx) -> kyte::meta::Status {
-        for (const auto& [member, value] :
-             tx.Range(MetadataGc::MemberKey(id.low, key, 1), MetadataGc::MemberKey(id.low, key, UINT64_MAX), 32)) {
-          const auto& task = tx.Required<TaskRecord>({Table::Work, std::get<uint64_t>(value)});
-          if (task.work.Operation() == ReplicaWork::Trim && task.Completed() && task.last_error == KYTESTORE_OK)
-            ++complete;
-        }
-        return {};
-      }));
-      if (complete == group.plan.replicas.size()) break;
-      assert(std::chrono::steady_clock::now() < until);
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    // This fixture deliberately uses 128 KiB units. Discard must not send a CS command
+    // for a partial cluster, even after coalescing several non-adjacent intervals.
+    Ok(sdk_.DiscardBlob(id, {{page, page}, {3 * page, page}}));
+    Ok(catalog.Maintain(call, 16));
+    ReadView current;
+    Ok(catalog.GetChunks(call, id, {0, bytes.size()}, current));
+    assert(current.chunks.at(0).trim.ranges.empty() && current.chunks[0].discarded.size() == 2);
     for (const auto& slot : group.plan.replicas) {
       ChunkSdkOptions options;
       options.host = slot.endpoint.ip;
@@ -1156,18 +1175,9 @@ class Cluster {
       options.target = slot.target;
       ChunkSdk disk;
       Ok(disk.Open(options));
-      // A discarded CS page can return zeros or a CRC failure. Every retained page still has its original bytes.
-      for (size_t i = 0; i < bytes.size() / page; ++i) {
-        std::string found;
-        const auto status = disk.ReadChunk(slot.unit_chunk_id, i * page, page, found);
-        if (i == 1 || i == 3) {
-          assert((status.ok() && found == std::string(page, '\0')) ||
-                 (status.code == KYTESTORE_CRC_FAILED && found.empty()));
-        } else {
-          Ok(status);
-          assert(found == bytes.substr(i * page, page));
-        }
-      }
+      std::string found;
+      Ok(disk.ReadChunk(slot.unit_chunk_id, 0, bytes.size(), found));
+      assert(found == bytes);
       ChunkInfo info;
       Ok(disk.GetChunkInfo(slot.unit_chunk_id, info));
       assert(info.health == KYTESTORE_HEALTH_HEALTHY && info.observed_size == bytes.size());

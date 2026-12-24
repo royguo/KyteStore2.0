@@ -67,6 +67,34 @@ int Entry(int argc, char** argv) {
     assert(fs.Trim(written, 0, kPageBytes).ok());
     assert(fs.ReadPage(written, 0, back).ok() && back == Page{});
     assert(fs.VerifyGarbage(written, true).code == Code::kConflict);  // Geometry changed even though the data are zero.
+    // Three real clusters: header and data, reclaimable middle, and retained tail.
+    const ChunkObjectKey sparse{16, 117};
+    const ChunkCreateProfile thin{4U << 20, false};
+    assert(fs.Create(sparse, thin, 117).ok());
+    constexpr auto cluster = RuntimeDefaults::kSpdkClusterBytes;
+    constexpr auto n = cluster / kPageBytes, start = cluster - kPageBytes;
+    for (auto page : {n - 2, n - 1, n, 2 * n - 2, 2 * n - 1}) assert(fs.WritePage(sparse, page, bytes).ok());
+    assert(fs.SyncData(sparse).ok());
+    DiskAllocationSpace initial, after;
+    assert(fs.GetDiskAllocation(initial).ok() && initial.unit_bytes == cluster);
+    assert(fs.TrimClusters(sparse, 0, cluster).code == Code::kInvalidArgument);
+    assert(fs.TrimClusters(sparse, start, cluster - kPageBytes).code == Code::kInvalidArgument);
+    const auto released = fs.GetIoResources().unmapped_bytes;
+    Once("spdk.cluster_unmap");
+    assert(!fs.TrimClusters(sparse, start, cluster).ok());
+    kytestore::fault::Reset();
+    assert(fs.GetDiskAllocation(after).ok() && after.free_units == initial.free_units);
+    Once("spdk.flush");
+    assert(!fs.TrimClusters(sparse, start, cluster).ok());
+    kytestore::fault::Reset();
+    assert(fs.TrimClusters(sparse, start, cluster).ok());
+    assert(fs.GetDiskAllocation(after).ok() && after.free_units == initial.free_units + 1);
+    assert(fs.GetIoResources().unmapped_bytes == released + cluster);
+    assert(fs.ReadPage(sparse, n - 2, back).ok() && back == bytes);
+    assert(fs.ReadPage(sparse, n - 1, back).ok() && back == Page{});
+    assert(fs.ReadPage(sparse, 2 * n - 2, back).ok() && back == Page{});
+    assert(fs.ReadPage(sparse, 2 * n - 1, back).ok() && back == bytes);
+    assert(fs.Delete(sparse).ok());
     Once("spdk.delete_flush");
     assert(!fs.Delete(written).ok());
     kytestore::fault::Reset();

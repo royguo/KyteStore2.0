@@ -92,15 +92,21 @@ Status ChunkControl::ApplyWork(const Call& call, const ReplicaWork& work, WorkEv
   }
   UnitWorkReceipt receipt{work.target, work.ticket.decision_revision, 0, true};
   if (trim) {
-    constexpr uint64_t payload = kytestore::protocol::kPayloadBytes;
-    for (const auto& pages : trim->ranges) {
-      if (!pages.count || pages.first > UINT64_MAX / payload || pages.count > UINT64_MAX / payload - pages.first)
-        return {KYTESTORE_OUT_OF_RANGE, "invalid logical Trim range"};
-      if (!attempt.limit.Remaining()) return {KYTESTORE_DEADLINE_EXCEEDED, "replica Trim deadline"};
-      // Replaying after a partial trim is harmless for this UID. A receipt covers every decided range.
-      s = disk->TrimChunk(slot.unit_chunk_id, slot.unique_id, pages.first * payload, pages.count * payload);
-      if (!s.ok()) return s;
+    std::vector<kytestore_page_range_t> ranges;
+    ranges.reserve(trim->ranges.size());
+    uint64_t previous = 0;
+    for (const auto& r : trim->ranges) {
+      constexpr auto n = kytestore::protocol::kReclaimClusterPages;
+      constexpr uint64_t limit = UINT64_MAX / kytestore::protocol::kPayloadBytes;
+      if (r.first > limit || r.count > limit - r.first)
+        return {KYTESTORE_OUT_OF_RANGE, "trim range exceeds addressable payload"};
+      if (!r.count || r.first < previous || (r.first + 1) % n || r.count % n)
+        return {KYTESTORE_CONFLICT, "partial cluster in MS trim ticket"};
+      ranges.push_back({r.first, r.count});
+      previous = r.first + r.count;
     }
+    s = disk->TrimClusters(slot.unit_chunk_id, slot.unique_id, ranges);
+    if (!s.ok()) return s;
   } else if (remove && remove->creation_tag) {
     if (slot.unique_id) return {KYTESTORE_CONFLICT, "creation probe target already bound"};
     kytestore::ChunkInfo info{};

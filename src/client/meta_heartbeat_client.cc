@@ -3,14 +3,15 @@
 #include "service/chunkserver_membership.h"
 
 namespace kyte::v2::local {
-Result NetworkMetaServerClient::Heartbeat(std::string_view node, std::string_view disk, uint64_t session) {
+Result NetworkMetaServerClient::Heartbeat(std::string_view node, std::string_view disk, uint64_t session,
+                                          unsigned free_percent) {
   protocol::MetaHeartbeatWire::Frame request{}, reply{};
   auto budget = peers_.Budget(MembershipOptions::kRpcTimeoutUs);
   coordinator::ServiceDirectory view;
   auto result = coordinators_.Discover(view, budget);
   if (!result.ok()) return result;
-  result =
-      protocol::MetaHeartbeatWire::Encode({std::string(node), std::string(disk), session, view.cluster_id}, request);
+  result = protocol::MetaHeartbeatWire::Encode(
+      {std::string(node), std::string(disk), session, view.cluster_id, free_percent}, request);
   if (!result.ok()) return result;
   peers_.ReplaceEndpoints(view.metaservers);
   return peers_.Call(

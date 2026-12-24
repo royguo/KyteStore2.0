@@ -87,8 +87,10 @@ void GroupDecisionContract(Fixture& f, MetadataStore& store) {
                                 return {};
                               })
              .ok());
-  const auto first = f.SeedSealedGroup("local-decision-a");
-  const auto second = f.SeedSealedGroup("local-decision-b");
+  f.options.unit_capacity = 4U << 20;
+  f.Restart();
+  const auto first = f.SeedSealedGroup("local-decision-a", 3U << 20);
+  const auto second = f.SeedSealedGroup("local-decision-b", 3U << 20);
   const auto group = [&](BlobId id) {
     ReadView view;
     assert(f.a->GetChunks(f.call, id, {0, 1}, view).ok());
@@ -124,15 +126,15 @@ void GroupDecisionContract(Fixture& f, MetadataStore& store) {
   assert(f.chunks.ApplyWork(f.call, *other, wrong).ok());
   assert(f.b->ReportWork(f.call, own[0].ticket, other->target, {}, wrong).code == KYTESTORE_CONFLICT);
   assert(f.b->ReportWork(f.call, own[0].ticket, own[0].target, {}, wrong).code == KYTESTORE_CONFLICT);
-  const DiscardedPages page{0, 1};
+  const BlobRange range{0, 2U << 20};
   const auto op = f.Mut();
-  TrimDecision trim;
-  // A concurrent Seal receipt can abort the Serializable trim transaction. Retry its original
-  // operation ID and compare the committed trim revision again after a service restart.
-  const auto record = [&] { return f.a->RecordChunkTrim(op, a, 1, {&page, 1}, trim); };
-  assert(RetryConcurrentUpdate(record).ok() && trim.revision == 2);
+  const auto version = f.Guard(first).map_version;
+  Decision<AdoptedEnd> receipt;
+  const auto record = [&] { return f.a->DiscardBlob(op, first, version, {&range, 1}, receipt); };
+  assert(RetryConcurrentUpdate(record).ok());
+  assert(RetryConcurrentUpdate([&] { return f.b->Maintain(f.call, 16); }).ok());
   f.Restart();
-  assert(f.b->RecordChunkTrim(op, a, 1, {&page, 1}, trim).ok() && trim.revision == 2);
+  assert(record().ok() && std::get<AdoptedEnd>(receipt).map_version == version + 1);
 
   // Both services may accept receipts for separate slots. Each newly durable donor advances the same group
   // exactly once, including a replay after a serializable transaction loses its race.
@@ -176,7 +178,8 @@ void GroupDecisionContract(Fixture& f, MetadataStore& store) {
                     return {};
                   })
              .ok());
-  assert(f.b->RecordChunkTrim(f.Mut(), b, 1, {&page, 1}, trim).code == KYTESTORE_METADATA_LIMIT_EXCEEDED);
+  assert(f.b->DiscardBlob(f.Mut(), second, f.Guard(second).map_version, {&range, 1}, receipt).ok());
+  assert(f.b->Maintain(f.call, 16).code == KYTESTORE_METADATA_LIMIT_EXCEEDED);
   assert(f.b->GetRepairTopology(f.call, b, 0, {}, right).ok() && right.revisions.seal == 1 && !right.revisions.trim);
   WorkEvidence last;
   assert(f.chunks.ApplyWork(f.call, own[2], last).ok());

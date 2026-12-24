@@ -38,7 +38,6 @@ struct BlobRuntime : std::enable_shared_from_this<BlobRuntime> {
                         kytestore_blob_unlink_result_t& result);
   Status Truncate(BlobId, uint64_t end);
   Status FTruncate(BlobId, uint64_t before, uint64_t& first);
-  void DeliverReleased(BlobId, kyte::meta::RangeRelease, BlobDirectory::Lease) noexcept;
   memory::InstanceBudget memory;             // Budget shared by all handles of this SDK.
   memory::InstanceBudget::Lease base;        // Base memory charged to the runtime.
   BlobMetrics metrics;                       // SDK-local counters.

@@ -34,7 +34,9 @@ class ClusterClient {
       step_ = Payload(seed_ ^ 0xc513e7, bytes);
     }
     // Cold allocation at the 64 MiB boundary exercises normal SDK semantics. Outage trials use shorter deadlines.
-    auto settings = action == "capacity-boundary" ? SdkOptions{address_} : SdkOptions{address_, 2200, 180, 250};
+    auto settings = (action == "capacity-boundary" || action.starts_with("discard-"))
+                        ? SdkOptions{address_}
+                        : SdkOptions{address_, 2200, 180, 250};
     settings.read_timeout_ms = settings.write_timeout_ms = settings.request_timeout_ms;
     if (retry_trial && options_.replica_type != ReplicaType::Replica)
       settings.max_ec_append_batch_bytes = (seed_ % 2 ? 3 : 1) * options_.ec.stripe_size_bytes;
@@ -49,6 +51,7 @@ class ClusterClient {
       settings.read_source_cooldown_ms = 1500;
     }
     Check(sdk_.Initialize(settings), "initialize");
+    if (action.starts_with("discard-")) return DiscardRestart(action, identity);
     if (action == "shared-disk-outage") return SharedDiskOutage();
     if (action == "business-namespace" || action == "verify-business-namespace")
       return BusinessNamespace(action == "business-namespace", identity);
@@ -490,6 +493,80 @@ class ClusterClient {
     ReadExactly(reader, first, data.substr(part, cut - first), true);
     ReadExactly(reader, cut, marker_, false);
     Check(reader.Close(), "close resized blob");
+  }
+
+  // Each command executes in a fresh SDK process. The oracle uses original bytes
+  // and physical geometry only. Never ask MS which ranges should still be readable.
+  void DiscardRestart(std::string_view action, std::string_view identity) {
+    constexpr size_t page = 4082, cluster = 256 * page, start = cluster - page, end = 6U << 20;
+    constexpr size_t other = start + 2 * cluster, cut = other + cluster + 131;
+    auto payload = Payload(seed_, end);
+    const std::string_view bytes(payload);
+    if (action == "discard-create") {
+      options_ = {8U << 20, ReplicaType::Replica, name_, {}, 3};
+      Check(sdk_.CreateBlob(options_, id_), "create sparse Blob");
+      auto writer = Writer();
+      Require(Write(writer, bytes, false) == 0, "initial sparse offset");
+      Check(writer.Close(), "seal sparse Blob");
+      Check(sdk_.DiscardBlob(id_, start + 1, cluster - 1), "leave one byte live");
+      std::string formatted;
+      Check(FormatBlobId(id_, formatted), "format sparse ID");
+      std::cout << "ID " << formatted << std::endl;
+      return;
+    }
+    Check(ParseBlobId(identity, id_), "parse sparse ID");
+    if (action == "discard-complete") {
+      Check(sdk_.DiscardBlob(id_, {{other, cluster}, {start, 1}, {other + 2, cluster - 2}}),
+            "complete nonadjacent clusters");
+      Check(sdk_.DiscardBlob(id_, start, cluster), "replay first cluster");
+      return;
+    }
+    if (action == "discard-reuse") {
+      Check(sdk_.TruncateBlob(id_, cut), "cut sparse tail");
+      auto writer = Writer();
+      Require(Write(writer, marker_, false) == cut, "reuse discarded suffix offsets");
+      Check(writer.Close(), "seal replacement suffix");
+      return;
+    }
+    if (action == "discard-hole") {
+      Check(sdk_.DiscardBlob(id_, 0, cut), "convert first group to hole");
+      return;
+    }
+    BlobHandle h;
+    Check(sdk_.OpenBlob(id_, BlobOpenMode::ReadOnly, h), "open sparse reader");
+    auto rejected = [&](size_t offset) {
+      char buf[2]{};
+      size_t n = 17;
+      Require(h.PRead(offset, buf, 2, n).code == KYTESTORE_RANGE_DISCARDED && !n, "discard returned data");
+    };
+    if (action == "discard-verify-hole") {
+      rejected(0);
+      rejected(cut - 1);
+      ReadExactly(h, cut, marker_, true);
+    } else if (action == "discard-verify-partial") {
+      ReadExactly(h, 0, bytes.substr(0, start + 1), true);
+      rejected(start);
+      ReadExactly(h, start + cluster, bytes.substr(start + cluster), false);
+    } else {
+      const bool replaced = action == "discard-verify-reused";
+      Require(replaced || action == "discard-verify", "unknown discard command");
+      ReadExactly(h, 0, bytes.substr(0, start), false);
+      rejected(start - 1);
+      rejected(start + cluster - 1);
+      ReadExactly(h, start + cluster, bytes.substr(start + cluster, cluster), true);
+      rejected(other);
+      ReadExactly(h, other + cluster, bytes.substr(other + cluster, (replaced ? cut : end) - other - cluster), false);
+      if (replaced) ReadExactly(h, cut, marker_, true);
+      char out[4]{};
+      BlobReadRange r[] = {
+          {start - 1, out, 1}, {start, out + 1, 1}, {other - 1, out + 2, 1}, {other + cluster, out + 3, 1}};
+      Require(h.MultiPRead(r, 4).code == KYTESTORE_RANGE_DISCARDED && !r[1].bytes_read &&
+                  r[1].status.code == KYTESTORE_RANGE_DISCARDED && r[0].bytes_read && r[2].bytes_read &&
+                  r[3].bytes_read && out[0] == bytes[start - 1] && out[2] == bytes[other - 1] &&
+                  out[3] == bytes[other + cluster],
+              "mixed sparse read");
+    }
+    Check(h.Close(), "close sparse reader");
   }
 
   void Resize(bool create, std::string_view identity) {

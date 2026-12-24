@@ -13,7 +13,8 @@ using metastore::SqlSession;
 using metastore::SqlTable;
 
 bool CatalogTasks::Owns(Table table) {
-  return table == Table::SessionExpiry || table == Table::Reclaim || table == Table::Detached || table == Table::GcDue;
+  return table == Table::SessionExpiry || table == Table::Reclaim || table == Table::PendingTrim ||
+         table == Table::Detached || table == Table::GcDue;
 }
 
 std::span<const SqlTable> CatalogTasks::Tables() {
@@ -55,6 +56,7 @@ struct CatalogTaskKey {
       case Table::Detached:
         if (!key.index) RecordFormat::Invalid();
         [[fallthrough]];
+      case Table::PendingTrim:
       case Table::Reclaim:
         if (!key.owner || !key.name.empty() || (key.table == Table::Reclaim && key.index)) RecordFormat::Invalid();
         return {uint64_t(key.table), key.owner, key.index, 0};

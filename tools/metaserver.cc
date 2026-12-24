@@ -10,8 +10,37 @@
 #include "metaserver/registration.h"
 #include "metastore/provider.h"
 #include "metastore/registration.h"
+#include "protocol/blob_inspection.h"
 #include "server_arguments.h"
 #include "version.h"
+
+// Only the optional management listener accepts this request. Stop the listener
+// before destroying the service. Keep store-specific diagnostics in the MS log.
+static int Inspect(kyte::v2::MetaServer& server, std::string_view target, std::string& body) {
+  kyte::protocol::BlobInspection query;
+  if (!kyte::protocol::BlobInspection::Parse(target, query)) return 400;
+  auto* service = server.Api();
+  if (!service) return 503;
+  const auto s = service->InspectBlob(query, body);
+  switch (s.code) {
+    case KYTESTORE_OK:
+      return 200;
+    case KYTESTORE_NOT_FOUND:
+      body = R"({"error":"not_found"})";
+      return 404;
+    case KYTESTORE_INVALID_ARGUMENT:
+      return 400;
+    case KYTESTORE_CONFLICT:
+      return 409;
+    case KYTESTORE_BUSY:
+      return 429;
+    default:
+      LOG_EVERY_N_SECONDS(WARNING, 10, "event=blob_inspection_failed cluster=%llu code=%s",
+                          static_cast<unsigned long long>(query.cluster), kytestore_status_label(s.code));
+      if (s.code == KYTESTORE_CORRUPTION) body = R"({"error":"inconsistent_catalog"})";
+      return 503;
+  }
+}
 
 int main(int argc, char** argv) {
   if (kytestore::tools::PrintVersion(argc, argv, "kytestore_metaserver")) return 0;
@@ -133,9 +162,10 @@ int main(int argc, char** argv) {
   auto rows = kytestore::tools::Startup(registry, server.port());
   dashboard::ProcessDashboard monitor;
   if (network.dashboard.port) {
-    auto started =
-        monitor.Start(network.dashboard, "MetaServer", std::move(rows),
-                      [&](auto& sample, auto& phase, auto& metrics) { server.Observe(sample, phase, metrics); });
+    auto started = monitor.Start(
+        network.dashboard, "MetaServer", std::move(rows),
+        [&](auto& sample, auto& phase, auto& metrics) { server.Observe(sample, phase, metrics); },
+        [&](std::string_view path, std::string& body) { return Inspect(server, path, body); });
     if (!started.ok()) {
       std::cerr << started.message << '\n';
       return 1;

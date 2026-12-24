@@ -49,19 +49,29 @@ Status BlobDirectory::Truncate(BlobId blob, uint64_t end, const kyte::meta::Writ
     return {KYTESTORE_OUTCOME_UNKNOWN, "truncate decision has a different EOF", KYTESTORE_PROTOCOL_ERROR};
   return s;
 }
-Status BlobDirectory::FTruncate(BlobId blob, uint64_t before, uint64_t& first, kyte::meta::RangeRelease& release,
-                                Lease& retained) {
+Status BlobDirectory::Discard(BlobId blob, const std::vector<BlobRange>& ranges) {
+  using namespace kyte::meta;
+  BlobDeadline scope(BlobDeadline::Current().Capped(timeout_us_));
+  TailCutGuard guard;
+  auto s = Request(Wire::Op::GetTailCutGuard, blob, guard, blob);
+  if (!s.ok()) return s;
+  // Pin the revision before the first attempt. A retry must never follow a cut into newly appended bytes.
+  OperationQuery query{
+      {}, MutationMethod::DiscardBlob, blob, Arguments().Add(blob).Add(guard.map_version).Add(ranges).Hash()};
+  Decision<AdoptedEnd> reply;
+  s = RequestWhenReady(query.operation_id, Wire::Op::Discard, blob, reply, blob, guard.map_version, ranges);
+  AdoptedEnd result;
+  return Complete(std::move(s), query, reply, result);
+}
+Status BlobDirectory::FTruncate(BlobId blob, uint64_t before, uint64_t& first) {
   using namespace kyte::meta;
   BlobDeadline scope(BlobDeadline::Current().Capped(timeout_us_));
   OperationQuery query{{}, MutationMethod::FTruncateBlob, blob, Arguments().Add(blob).Add(before).Hash()};
   ResizeReply<RetainedStart> reply;
-  auto s = DecodeWhenReady(query.operation_id, Wire::Op::FTruncate, blob, &retained, reply, blob, before);
+  auto s = RequestWhenReady(query.operation_id, Wire::Op::FTruncate, blob, reply, blob, before);
   RetainedStart result;
   s = Complete(std::move(s), query, reply.decision, result);
-  if (s.ok()) {
-    first = result.first_valid_offset;
-    release = std::move(reply.release);
-  }
+  if (s.ok()) first = result.first_valid_offset;
   return s;
 }
 Status BlobDirectory::Sync(const kyte::meta::WriterProgress& writer, uint64_t end, kyte::meta::OperationId& id,

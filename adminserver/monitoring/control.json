@@ -4,13 +4,14 @@
   "description": "RPC processing, worker and PostgreSQL saturation, and background work. Filter by service and its advertised RPC endpoint.",
   "tags": ["kytestore-ops"],
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "timezone": "browser",
   "editable": false,
   "refresh": "30s",
   "time": {"from": "now-1h", "to": "now"},
   "links": [
     {"type": "dashboards", "title": "Monitoring", "tags": ["kytestore-ops"], "asDropdown": false, "includeVars": true, "keepTime": true},
+    {"type": "link", "title": "Inspect a Blob", "url": "${KYTE_ADMIN_ORIGIN}/blobs", "targetBlank": true},
     {"type": "link", "title": "Live topology and logs", "url": "${KYTE_ADMIN_ORIGIN}/", "targetBlank": true}
   ],
   "templating": {
@@ -265,6 +266,61 @@
       "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
       "targets": [
         {"refId": "A", "expr": "kytestore_metaserver_last_due_page_age_microseconds{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / 1e6", "legendFormat": "{{instance}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Retired mappings by source",
+      "type": "timeseries",
+      "description": "Committed mapping lengths per second. Prefix includes whole Blob deletion and FTruncate. Detached tracks superseded mappings. Physical disk release can lag.",
+      "gridPos": {"x": 0, "y": 52, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "Bps"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (source) (rate(kytestore_metaserver_reclaim_mapped_bytes_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval]))", "legendFormat": "{{source}}", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 18,
+      "title": "Catalog retirement throughput",
+      "type": "timeseries",
+      "description": "Committed Groups and productive catalog turns per second. A turn spends its bounded Group budget across owners.",
+      "gridPos": {"x": 12, "y": 52, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (source) (rate(kytestore_metaserver_reclaim_groups_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval]))", "legendFormat": "Groups \u00b7 {{source}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_metaserver_reclaim_turns_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval]))", "legendFormat": "Turns", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 19,
+      "title": "Metadata GC decisions",
+      "type": "timeseries",
+      "description": "Candidate outcomes per second. The final Group can wake a deferred Blob. Errors include temporary connection pool contention.",
+      "gridPos": {"x": 0, "y": 60, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (result) (rate(kytestore_metaserver_metadata_gc_candidates_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval]))", "legendFormat": "{{result}}", "instant": false, "range": true},
+        {"refId": "B", "expr": "sum(rate(kytestore_metaserver_metadata_gc_parent_wakeups_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval]))", "legendFormat": "Parent wakeups", "instant": false, "range": true},
+        {"refId": "C", "expr": "sum(rate(kytestore_metaserver_metadata_gc_errors_total{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"}[$__rate_interval]))", "legendFormat": "Round errors", "instant": false, "range": true}
+      ]
+    },
+    {
+      "id": 20,
+      "title": "Metadata GC oldest due age",
+      "type": "timeseries",
+      "description": "Age at the last page read by the collector. A former collector can retain a previous observation after a lease transition.",
+      "gridPos": {"x": 12, "y": 60, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kytestore-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom", "calcs": []}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"refId": "A", "expr": "kytestore_metaserver_metadata_gc_oldest_due_age_microseconds{job=\"kytestore\",kyte_role=~\"${service:regex}\",instance=~\"${endpoint}\"} / 1e6", "legendFormat": "{{instance}}", "instant": false, "range": true}
       ]
     }
   ]

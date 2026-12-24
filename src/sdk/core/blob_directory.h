@@ -45,7 +45,8 @@ class BlobDirectory {
   };
   Status Truncate(BlobId, uint64_t end, const kyte::meta::WriterProgress*, TruncateAttempt&,
                   kyte::meta::ResizeReply<kyte::meta::AdoptedEnd>&, Lease&);
-  Status FTruncate(BlobId, uint64_t before, uint64_t& first, kyte::meta::RangeRelease&, Lease&);
+  Status Discard(BlobId, const std::vector<BlobRange>&);
+  Status FTruncate(BlobId, uint64_t before, uint64_t& first);
   Status Sync(const kyte::meta::WriterProgress&, uint64_t end, kyte::meta::OperationId&, kyte::meta::PublishedEnd&);
   template <class Output, class... Input>
   Status Request(Wire::Op op, BlobId blob, Output& out, const Input&... input) {

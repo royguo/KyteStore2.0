@@ -139,6 +139,7 @@ MetadataGc::Result MetadataGc::SweepGroup(Transaction& tx, uint64_t id, uint64_t
   if (!tx.Keys(first, end, 1).empty() ||
       std::ranges::any_of(g->delete_revisions, [](auto revision) { return revision != 0; }))
     return keep(Result::Blocked);
+  const bool deleted = b.deleted;
   if (b.last_frozen_group == id) {
     if (!b.deleted || b.pending) return keep(Result::Blocked);
     auto removed = b;
@@ -152,6 +153,13 @@ MetadataGc::Result MetadataGc::SweepGroup(Transaction& tx, uint64_t id, uint64_t
   }
   tx.Erase(anchor, {blob, id});
   tx.Erase({Table::Group, id}, {blob, id});
+  // The Blob ticket often ran before its Groups and is now in dependency backoff.
+  // Wake it only when the last anchor disappears. The ordinary Blob sweep still
+  // checks the lease, mappings, writer and every other dependency in its own transaction.
+  if (deleted && tx.Keys({Table::GcMember, blob}, MemberKey(blob, UINT64_MAX, UINT64_MAX), 1).empty()) {
+    Schedule(tx, Table::Blob, blob);
+    return Result::ParentDue;
+  }
   return Result::Done;
 }
 MetadataGc::Result MetadataGc::Sweep(Transaction& tx, Table type, uint64_t id, uint64_t& cursor) {
@@ -242,7 +250,7 @@ Status MetadataGc::Run(const Call& c, std::string_view worker, GcRound& round) {
         const Table type = static_cast<Table>(key.name.front());
         auto cursor = *value;
         result = Sweep(tx, type, key.index, cursor);
-        if (result == Result::Done) {
+        if (result == Result::Done || result == Result::ParentDue) {
           tx.Erase(key);
         } else {
           const auto next =
@@ -261,11 +269,12 @@ Status MetadataGc::Run(const Call& c, std::string_view worker, GcRound& round) {
       if (!s.ok()) return s;
       if (visited) {
         ++round.examined;
-        if (result == Result::Done)
+        if (result == Result::Done || result == Result::ParentDue)
           ++round.collected;
         else
           ++round.deferred;
-        if (result == Result::More) round.busy = true;
+        if (result == Result::ParentDue) parents_due_.fetch_add(1, std::memory_order_relaxed);
+        if (result == Result::More || result == Result::ParentDue) round.busy = true;
       }
     }
     return {};
@@ -290,6 +299,8 @@ Status MetadataGc::Run(const Call& c, std::string_view worker, GcRound& round) {
 }
 void MetadataGc::Metrics(protocol::OpenMetricsCounters& out) const {
   out.Gauge("kytestore_metaserver_metadata_gc_oldest_due_age_microseconds", oldest_due_age_us_.load());
+  out.Family("kytestore_metaserver_metadata_gc_parent_wakeups");
+  out.Sample(parents_due_.load());
   out.Family("kytestore_metaserver_metadata_gc_candidates");
   out.Sample(collected_.load(), {{"result", "collected"}});
   out.Sample(deferred_.load(), {{"result", "deferred"}});

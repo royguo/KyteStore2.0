@@ -30,11 +30,13 @@ Status BlobIo::WriterSlice(uint64_t at, uint64_t length, ReadSlice& slice, bool 
     if (it != private_history_.begin()) {
       const auto& c = std::prev(it)->group;
       find(c.plan, c.mapped_length, c.uaw, c.eligible_slots);
+      if (plan) slice.discarded = c.discarded;
     }
   }
   if (!plan) {
     for (const auto& c : view_.chunks) {
       find(c.plan, c.mapped_length, c.uaw, c.eligible_slots);
+      if (plan) slice.discarded = c.discarded;
       if (plan) break;
     }
     if (!plan) {
@@ -50,9 +52,14 @@ Status BlobIo::WriterSlice(uint64_t at, uint64_t length, ReadSlice& slice, bool 
       history_charge_ = std::move(page_charge);
       const auto& c = view_.chunks.front();
       find(c.plan, c.mapped_length, c.uaw, c.eligible_slots);
+      if (plan) slice.discarded = c.discarded;
       if (!plan) return {KYTESTORE_CORRUPTION, "missing readable extent"};
     }
   }
+  slice.group_start = plan->blob_start;
+  slice.group_end = plan->blob_start + mapped;
+  if (!slice.discarded.empty() && slice.Discarded(at, length))
+    return {KYTESTORE_RANGE_DISCARDED, "discarded Blob range"};
   // Activate validates the entire bound plan before publishing it to this handle.
   // Historical plans can arrive in a separate GetChunks reply.
   if (plan != &plan_) {
@@ -61,8 +68,6 @@ Status BlobIo::WriterSlice(uint64_t at, uint64_t length, ReadSlice& slice, bool 
   }
   const auto local = at - plan->blob_start;
   slice.plan = plan;
-  slice.group_start = plan->blob_start;
-  slice.group_end = plan->blob_start + mapped;
   slice.group_id = plan->key.chunk_id;
   slice.slot = slice.Position(plan->ec, local, std::min(length, mapped - local));
   if (tail_proof && tail_proof->protected_length > tail_proof->parity_prefix && !tail_proof->units.empty())
@@ -214,6 +219,8 @@ Status BlobIo::LocateSlice(const BlobReadMaps::View& view, uint64_t at, size_t l
     if (!status.ok()) return status;
   } else {
     slice = view->map.Locate(at, length);
+    if (!slice.discarded.empty() && slice.Discarded(at, length))
+      return {KYTESTORE_RANGE_DISCARDED, "discarded Blob range"};
   }
   if (!slice.length || slice.group_end <= at) return {KYTESTORE_CORRUPTION, "invalid Blob group boundary"};
   return {};

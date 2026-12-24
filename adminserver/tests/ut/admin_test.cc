@@ -30,6 +30,35 @@ static void SavedCatalog() {
   assert(Get(api, "/metrics").body.find("disk_lease_live{") == std::string::npos);
 }
 
+static void SpaceSamples() {
+  auto now = Clock::now();
+  auto s = std::make_shared<Snapshot>();
+  auto catalog = std::make_shared<Catalog>();
+  catalog->cluster = "7";
+  catalog->at = now;
+  for (unsigned i = 1; i <= 6; ++i) {
+    auto t = Disk(now, i);
+    auto doc = json::parse(Body(t));
+    auto& fields = doc.as_object();
+    if (i != 3) fields["logical_bytes"] = i == 2 ? 0 : 1;
+    if (i != 4) fields["reclaim_bytes"] = 3;
+    fields["reclaim_pending"] = 1;
+    fields["allocation_bytes"] = 1048576;
+    if (i == 5) t.expires = now;
+    catalog->Add(t);
+    s->samples[t.Key()] = Sample::Parse(t, json::serialize(doc), nullptr, i == 6 ? now - 15s : now);
+  }
+  s->catalog = catalog;
+  s->live = true;
+  s->problem.clear();
+  auto summary = Inventory(s, now, 10s).Page({{"view", "summary"}});
+  const auto& cs = summary.at("roles").at("cs");
+  // Disks with missing gauges are valid for the global capacity summary only.
+  assert(cs.at("sampled") == 4 && cs.at("accounted") == 2);
+  assert(cs.at("allocated_bytes") == 4 && cs.at("logical_bytes") == 1);
+  assert(cs.at("reclaim_pending") == 2 && cs.at("reclaim_bytes") == 6);
+}
+
 static void DirectoryPages() {
   auto now = Clock::now();
   auto s = std::make_shared<Snapshot>();
@@ -160,6 +189,7 @@ int main() {
   assert(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
   SavedCatalog();
   DirectoryPages();
+  SpaceSamples();
   Deadlines();
   PerformanceSamples();
   TestNetwork();

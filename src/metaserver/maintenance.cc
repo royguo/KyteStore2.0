@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "common/log.h"
+#include "metaserver/gc/ranges.h"
 #include "metaserver/service.h"
 
 namespace kyte::meta {
@@ -75,7 +76,16 @@ bool Service::TaskCurrent(const GroupRecord& g, const ReplicaWork& w) {
            g.chunk.plan.writer_epoch == fence->writer_epoch && w.ticket.decision_revision == g.freeze_operation_id;
   if (g.state != GroupState::Sealed || g.RetiringBinding(slot)) return false;
   if (std::holds_alternative<SealWork>(w.action)) return w.ticket.decision_revision == g.chunk.seal_revision;
-  if (std::holds_alternative<TrimDecision>(w.action)) return w.ticket.decision_revision == g.chunk.trim.revision;
+  if (const auto* trim = std::get_if<TrimDecision>(&w.action)) {
+    // Never let a ticket and a stale physical projection authorize each other.
+    // Recompute coverage from the logical ranges while the Group is locked.
+    if (!DiscardRanges::Covers(DiscardRanges::Clusters(g.chunk), trim->ranges, g.chunk.seal_length))
+      throw StoreFailure{{KYTESTORE_CORRUPTION, "trim ticket exceeds logical discard coverage"}};
+    // A newer byte decision never restores a discarded cluster. Keep earlier immutable
+    // tickets valid only on this binding and only for a subset of the current authority.
+    return w.ticket.decision_revision == trim->revision && trim->revision && trim->revision <= g.chunk.trim.revision &&
+           !trim->ranges.empty() && DiscardRanges::Covers(g.chunk.trim.ranges, trim->ranges, g.chunk.seal_length);
+  }
   const auto* repair = std::get_if<RepairWork>(&w.action);
   if (repair && repair->observe_installation)
     return (g.installation_watches & (UINT64_C(1) << slot)) && w.ticket.decision_revision == g.chunk.seal_revision;
@@ -114,6 +124,16 @@ Status Service::RecordWork(const Call& c, const WorkTicket& ticket, const Replic
       task.state = TaskState::Completed;
       tx.SaveTask(original, std::move(task));
       *outcome = Obsolete;
+      return {};
+    }
+    if (execution.code == KYTESTORE_UNSUPPORTED && w.Operation() == ReplicaWork::Trim) {
+      // A non-reclaimable layout cannot benefit from unbounded RPC retries. Keep the
+      // negative result in the task ledger for inspection until whole-Group retirement.
+      task.state = TaskState::Completed;
+      task.last_error = execution.code;
+      tx.SaveTask(original, std::move(task));
+      LOG(WARNING, "event=trim_unsupported group=%llu task=%llu", (unsigned long long)target.chunk.chunk_id,
+          (unsigned long long)ticket.task_id);
       return {};
     }
     if (execution.code == KYTESTORE_CHUNK_FROZEN && w.Operation() == ReplicaWork::Delete && g.freeze_operation_id &&
@@ -245,6 +265,13 @@ Status Service::RecordWork(const Call& c, const WorkTicket& ticket, const Replic
   }
   return recorded;
 }
+Status Service::ExpireWriterSessions(const Call& c, uint32_t limit) {
+  return Transact(c, Access::CatalogMaintenance, [&](Transaction& tx) -> Status {
+    ExpireSessions(tx, limit);
+    return {};
+  });
+}
+
 Status Service::Maintain(const Call& c, uint32_t limit) {
   ReclaimTurn turn;
   return Maintain(c, limit, turn, true);
@@ -254,16 +281,28 @@ Status Service::Maintain(const Call& c, uint32_t limit, ReclaimTurn& turn, bool 
   if (!limit || limit > 256) return {KYTESTORE_INVALID_ARGUMENT, "invalid maintenance batch size"};
   ReclaimTurn next;
   auto status = Transact(c, Access::CatalogMaintenance, [&](Transaction& tx) -> Status {
-    next = turn;
-    next.progressed = false;
+    next = {turn.prefix, turn.detached, turn.trim};
     if (expire_sessions) ExpireSessions(tx, limit);
-    // Keep the ticket fan-out and the duration of any catalog row lock bounded in every transaction.
-    const auto groups = std::min<uint32_t>(limit, 4);
-    ReclaimPrefix(tx, groups, next);
-    ReclaimDetached(tx, groups, next);
+    GcManager(*this).Sweep(tx, limit, next);
     return {};
   });
-  if (status.ok()) turn = next;
+  // A failed commit publishes neither the cursor nor an apparent reduction in live mappings.
+  if (status.ok()) {
+    turn = next;
+    if (next.progressed) {
+      reclaim_turns_.fetch_add(1, std::memory_order_relaxed);
+      prefix_groups_.fetch_add(next.prefix_groups, std::memory_order_relaxed);
+      detached_groups_.fetch_add(next.detached_groups, std::memory_order_relaxed);
+      prefix_bytes_.fetch_add(next.prefix_bytes, std::memory_order_relaxed);
+      detached_bytes_.fetch_add(next.detached_bytes, std::memory_order_relaxed);
+      trim_batches_.fetch_add(next.trim_batches, std::memory_order_relaxed);
+      trim_bytes_.fetch_add(next.trim_bytes, std::memory_order_relaxed);
+      if (next.trim_batches)
+        LOG_EVERY_N_SECONDS(INFO, 30, "event=ms_gc_trim cluster_id=%llu replica_batches=%llu eligible_bytes=%llu",
+                            (unsigned long long)c.cluster_id, (unsigned long long)next.trim_batches,
+                            (unsigned long long)next.trim_bytes);
+    }
+  }
   return status;
 }
 

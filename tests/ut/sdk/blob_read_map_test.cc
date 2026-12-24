@@ -13,6 +13,42 @@ using Wire = kyte::protocol::MetaIoWire;
 using Socket = kyte::protocol::ControlSocket;
 using Frame = kyte::protocol::ControlFrame::Frame;
 
+// Force both overestimates and underestimates at block and group boundaries.
+// Include a full hole at each block end and a singleton last block.
+static void CheckIrregularMap(const ReadMapInfo& info) {
+  constexpr uint64_t width = ReadMapBlock::kMaxGroups;
+  for (bool short_first : {false, true}) {
+    BlobReadMap map;
+    map.info = info;
+    map.info.eof = map.info.first;
+    std::vector<uint64_t> starts;
+    for (uint64_t i = 0; i <= width * 5; ++i) {
+      if (!(i % width)) map.blocks.emplace_back().targets.push_back({{"node", "disk"}, {}});
+      auto& b = map.blocks.back();
+      const auto at = map.info.eof;
+      const auto length = ((i < width || !(i % width)) == short_first) ? 1 : 13 + i % 7;
+      const bool hole = (i + 1) % width == 0;
+      starts.push_back(at);
+      b.groups.push_back({at, i + 100, uint64_t(!hole)});
+      b.chunk_ids.push_back(hole ? 0 : i + 7);
+      b.unique_ids.push_back(hole ? 0 : i + 23);
+      b.target_indices.push_back(0);
+      if (hole) b.discarded.push_back({at, length});
+      map.info.eof += length;
+    }
+    assert(map.Valid(info.blob));
+    starts.push_back(map.info.eof);
+    for (size_t i = 0; i + 1 < starts.size(); ++i) {
+      const bool hole = (i + 1) % width == 0;
+      for (auto at : {starts[i], starts[i + 1] - 1}) {
+        auto r = map.Locate(at, UINT64_MAX);
+        assert(r.group_id == i + 100 && r.offset == at - starts[i] && r.length == starts[i + 1] - at);
+        assert(r.Discarded(at, 1) == hole && bool(r.target) == !hole && r.chunk_id == (hole ? 0 : i + 7));
+      }
+    }
+  }
+}
+
 int Entry(int, char**) {
   Fixture f;
   BlobId id{};
@@ -55,6 +91,7 @@ int Entry(int, char**) {
              .ok());
   BlobReadMap map;
   assert(f.b->OpenRead(f.call, id, map).ok() && map.Valid(id));
+  CheckIrregularMap(map.info);
   assert(map.blocks.size() == 2 && map.blocks[0].targets.size() == 1 && map.blocks[1].targets.size() == 1);
   assert(map.info.eof == first + count && !map.Locate(first - 1, 1).target && !map.Locate(map.info.eof, 1).target);
   for (uint64_t i = count; i--;) {

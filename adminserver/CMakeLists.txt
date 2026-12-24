@@ -37,7 +37,7 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/assets.cc" CONTENT "${code}};\
 
 add_library(kyte_admin STATIC "${CMAKE_CURRENT_BINARY_DIR}/assets.cc"
   src/config.cc src/catalog.cc src/store.cc src/console.cc src/sampling.cc src/inventory.cc src/metrics.cc
-  src/http_client.cc src/grafana_live.cc src/api.cc src/performance.cc src/monitoring.cc src/server.cc)
+  src/http_client.cc src/grafana_live.cc src/api.cc src/blob.cc src/performance.cc src/monitoring.cc src/server.cc)
 target_include_directories(kyte_admin PUBLIC src)
 target_link_libraries(kyte_admin PUBLIC kyte_admin_json kyte_membership Threads::Threads PRIVATE CURL::libcurl PostgreSQL::PostgreSQL)
 add_executable(kytestore-admin src/main.cc)
@@ -52,6 +52,8 @@ if(BUILD_TESTING)
   set_tests_properties(adminserver_ut PROPERTIES LABELS "ut;adminserver" TIMEOUT 60)
   find_program(KYTE_ADMIN_NODE node)
   if(KYTE_ADMIN_NODE)
+    add_test(NAME adminserver_blob_view COMMAND "${KYTE_ADMIN_NODE}" "${CMAKE_CURRENT_SOURCE_DIR}/blob_view_test.mjs")
+    set_tests_properties(adminserver_blob_view PROPERTIES LABELS "ut;adminserver")
     foreach(plugin kitecache neofs)
       add_test(NAME adminserver_${plugin}_cards COMMAND "${KYTE_ADMIN_NODE}" "${CMAKE_CURRENT_SOURCE_DIR}/${plugin}_metrics_test.mjs")
       set_tests_properties(adminserver_${plugin}_cards PROPERTIES LABELS "ut;adminserver")

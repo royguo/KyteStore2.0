@@ -9,6 +9,7 @@
 
 namespace kytestore {
 using BlobId = kytestore_blob_id_t;
+using BlobRange = kytestore_blob_range_t;
 
 enum class RenameMode : uint32_t {
   NoReplace = KYTESTORE_BLOB_RENAME_NO_REPLACE,             // An occupied, distinct destination returns AlreadyExists.

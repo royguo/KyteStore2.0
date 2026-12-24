@@ -519,13 +519,15 @@ TailCutGuard Fixture::Guard(BlobId id) {
 }
 
 // Create and close one published Replica3 group. Its three seal tickets remain eligible for workers.
-BlobId Fixture::SeedSealedGroup(const std::string& name) {
+BlobId Fixture::SeedSealedGroup(const std::string& name, size_t length) {
   const auto mutate = [&](const auto& action) {
     const auto s = RetryMutation(action);
     if (!s.ok()) throw std::runtime_error(s.message);
   };
   BlobId id;
-  mutate([&](const Mutation& op) { return a->CreateBlob(op, {65536, ReplicaType::Replica, name, {}, 3}, id); });
+  mutate([&](const Mutation& op) {
+    return a->CreateBlob(op, {std::max<size_t>(65536, length), ReplicaType::Replica, name, {}, 3}, id);
+  });
   SessionLease lease;
   mutate([&](const Mutation& op) { return a->CreateSession(op, name, lease); });
   Decision<WriteView> opened;
@@ -539,7 +541,7 @@ BlobId Fixture::SeedSealedGroup(const std::string& name) {
   const auto units = chunks.CreateUnits(p);
   mutate([&](const Mutation& op) { return a->CommitChunkGroup(op, {{pos, {}}, p.plan.key, {}, units}, committed); });
   pos.map_version = committed.map_version;
-  auto proof = chunks.Write(committed.active, std::string(4096, 's'));
+  auto proof = chunks.Write(committed.active, std::string(length, 's'));
   Decision<AdoptedEnd> end;
   mutate([&](const Mutation& op) { return a->CloseWriter(op, {pos, proof}, end); });
   return id;

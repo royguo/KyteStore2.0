@@ -62,7 +62,8 @@ struct RpcRtcCounters {
   uint64_t bytes = 0;     // Successful data bytes, excluding framing.
 };
 struct RpcMetricsSnapshot {
-  unsigned rtc_count = 0;  // Active configuration, bounded to keep snapshots allocation-free.
+  RecoveryWorkStats::Reclaim mounted_reclaim;  // Owner-published counters for every partition except partition zero.
+  unsigned rtc_count = 0;                      // Active configuration, bounded to keep snapshots allocation-free.
   std::array<RpcRtcCounters, kytestore::wire::RtcRoute::kMaxWorkers> rtc{};  // Published by the disk owner.
   static constexpr std::array<std::string_view, 17> kOperations = {
       "invalid",    "create",    "append",        "read",         "sync",   "delete",       "trim",

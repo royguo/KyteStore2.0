@@ -240,7 +240,9 @@ class MetricsProcess:
             for record in records:
                 assert record[3]["Authorization"] == "Bearer test-token"
             series = Wire.decode(records[0][1])
-            assert 100 < len(series) < 586 + 2 * 13  # Two heartbeat tasks.
+            assert 100 < len(series) <= 586 + 1 + 2 * 13  # One unmap counter and two heartbeat tasks.
+            assert sum(labels["__name__"] == "kytestore_chunkserver_reclaim_unmapped_bytes_total"
+                       for labels, _, _ in series) == 1
             assert all(labels["instance"] == "test-node" for labels, _, _ in series)
             assert len({stamp for _, stamp, _ in series}) == 1
             receiver.delay = 0.5  # Greater than the configured 200 ms transfer deadline.

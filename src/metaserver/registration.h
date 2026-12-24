@@ -22,7 +22,8 @@ inline void RegisterOptions(kytestore::config::Registry& r, v2::MetaServerNetwor
          "Performance summary period, zero disables logging")
       .Unit("s")
       .Range(0, Network::kMaxMetricsLogIntervalSeconds);
-  r.Bind("metadata-gc-interval-seconds", n.metadata_gc_interval_seconds, "metadata", "Metadata GC wake interval")
+  r.Bind("metadata-gc-interval-seconds", n.metadata_gc_interval_seconds, "metadata",
+         "Idle MS reclaim and metadata GC period. Disk pressure reduces this to 1s")
       .Unit("s")
       .Range(1, MetadataGc::kMaxIntervalSeconds);
   auto millis = [&](const char* name, uint64_t& us, const char* help, uint64_t low, uint64_t high) {

@@ -40,12 +40,13 @@ class ClientCore {
   Result MultiReadChunk(uint64_t id, uint64_t uid, std::span<kytestore_chunk_read_range_t> ranges);
   Result ReadUnitIntoV(uint64_t id, uint64_t uid, uint64_t offset, std::span<const iovec> output);
   Result Read(std::uint64_t id, std::uint64_t offset, std::size_t length, std::string& output);
+  Result TrimClusters(uint64_t id, uint64_t uid, std::string_view body);
   Result Trim(std::uint64_t id, std::uint64_t unique_id, std::uint64_t offset, std::uint64_t length);
   Result SyncChunk(uint64_t id, uint64_t uid, uint64_t end);
   Result FreezeChunk(uint64_t id, uint64_t uid, ChunkFreezeToken token, ChunkInfo& observation);
   Result SealBatch(uint64_t id, uint64_t cluster_id, std::string_view body, uint64_t* mask);
   Result Seal(uint64_t id, kytestore_seal_info_t& decision, ChunkFreezeToken token = {});
-  Result Delete(std::uint64_t id, std::uint64_t unique_id, bool notify = false);
+  Result Delete(std::uint64_t id, std::uint64_t unique_id);
   ClientStats GetStats() const;
   kytestore_rdma_qp_info_t OpeningRdmaParams() const;
   ClientMetricsSnapshot GetMetrics() const;

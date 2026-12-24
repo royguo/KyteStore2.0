@@ -122,8 +122,10 @@ struct ProcessDashboard::Impl {
   std::array<Point, kHistorySamples> history{};      // The sampler alone owns the bounded ring.
   uint64_t points = 0;                               // Total distinct samples accepted by the ring.
   std::shared_ptr<const std::string> config, details, overview,
-      metrics;                                     // Immutable HTTP responses held until sends finish.
-  Collect collect;                                 // Control-plane collector, called only by the sampler.
+      metrics;            // Immutable HTTP responses held until sends finish.
+  Inspect inspect;        // Owned by the process listener until all HTTP workers stop.
+  std::mutex inspecting;  // Leave at least one HTTP worker available for status, logs and metrics.
+  Collect collect;        // Control-plane collector, called only by the sampler.
   std::atomic_flag reading = ATOMIC_FLAG_INIT;     // One log reader per process.
   uint64_t log_window_ms = 0;                      // Monotonic beginning of the current one-second log read budget.
   unsigned log_reads = 0;                          // Pages admitted in that window, protected by reading.
@@ -196,7 +198,9 @@ struct ProcessDashboard::Impl {
         ",\"started_ms\":" + std::to_string(started_ms) + ",\"sample_ms\":" + std::to_string(s.timestamp_ms) +
         ",\"sample_current\":" + (sample_current ? "true" : "false") + ",\"usable_bytes\":" + Number(s.usable_bytes) +
         ",\"free_bytes\":" + Number(s.free_bytes) + ",\"logical_bytes\":" + Number(s.logical_bytes) +
-        ",\"used_bytes\":" + Number(s.used_bytes) + UsageJson() + ",\"queues\":[";
+        ",\"allocation_bytes\":" + Number(s.allocation_bytes) + ",\"reclaim_pending\":" + Number(s.reclaim_pending) +
+        ",\"reclaim_bytes\":" + Number(s.reclaim_bytes) + ",\"used_bytes\":" + Number(s.used_bytes) + UsageJson() +
+        ",\"queues\":[";
     size_t count = 0;
     for (const auto& q : s.queues) {
       if (!q.name) continue;
@@ -249,6 +253,11 @@ struct ProcessDashboard::Impl {
     ++log_reads;
     return ProcessLog::Read(options.log_file, before);
   }
+  int InspectOne(std::string_view target, std::string& body) {
+    std::unique_lock guard(inspecting, std::try_to_lock);
+    if (!guard) return 429;
+    return inspect(target, body);
+  }
   void Handle(int fd) {
     const auto deadline = SystemUtil::MonotonicMillis() + 1500;
     char header[4096];
@@ -280,6 +289,8 @@ struct ProcessDashboard::Impl {
         content = kDashboardHtml;
       } else if (target == "/api/status")
         cached = std::atomic_load(&overview);
+      else if (inspect && target.starts_with("/api/blob/"))
+        code = InspectOne(target, body);
       else if (target == "/api/config/details")
         cached = std::atomic_load(&details);
       else if (target == "/api/config")
@@ -328,7 +339,8 @@ struct ProcessDashboard::Impl {
 };
 ProcessDashboard::ProcessDashboard() = default;
 ProcessDashboard::~ProcessDashboard() { Stop(); }
-v2::Status ProcessDashboard::Start(const Options& o, std::string role, std::vector<Setting> settings, Collect collect) {
+v2::Status ProcessDashboard::Start(const Options& o, std::string role, std::vector<Setting> settings, Collect collect,
+                                   Inspect inspect) {
   if (!o.port) return {};
   if (impl_) return v2::Status::InvalidState("dashboard already started");
   impl_ = std::make_unique<Impl>();
@@ -340,6 +352,7 @@ v2::Status ProcessDashboard::Start(const Options& o, std::string role, std::vect
   d.options = o;
   d.role = std::move(role);
   d.collect = std::move(collect);
+  d.inspect = std::move(inspect);
   d.SampleOnce();
   auto status = d.http.Start(
       o.address, *o.port, Options::kHttpWorkers, [&d](int fd, unsigned) { d.Handle(fd); },

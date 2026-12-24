@@ -88,6 +88,7 @@ struct BlobCreateMetrics {
   uint64_t rejected = 0;  // Creations denied admission.
 };
 struct IoResourceMetrics {
+  uint64_t unmapped_bytes = 0;  // Real thin mappings removed, including successful prefixes of failed requests.
   enum class QueueCoverage { None, DataOnly, Spdk };
   QueueCoverage queue_coverage = QueueCoverage::None;  // Backend queue measurements present in this sample.
   MetadataStats metadata;                              // Local metadata capacity snapshot.

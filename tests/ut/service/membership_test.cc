@@ -183,9 +183,9 @@ class MembershipTest {
    public:
     bool online = true;
     MockMetaServerClient target;
-    Result Heartbeat(std::string_view node, std::string_view disk, uint64_t session) override {
+    Result Heartbeat(std::string_view node, std::string_view disk, uint64_t session, unsigned free_percent) override {
       if (!online) return {Code::kUnavailable, "meta unavailable"};
-      return target.Heartbeat(node, disk, session);
+      return target.Heartbeat(node, disk, session, free_percent);
     }
   };
   static void RpcGate(const char* path) {
@@ -217,7 +217,7 @@ class MembershipTest {
     assert(membership.CoordinatorHeartbeat().ok() && membership.MetaHeartbeat().code == Code::kUnavailable);
     assert(!meta.target.reports);
     meta.online = true;
-    assert(membership.MetaHeartbeat().ok());
+    assert(membership.MetaHeartbeat(7).ok() && meta.target.last_free_percent == 7);
     assert(meta.target.last_node == report.node_id && meta.target.last_disk == report.disk_ids[0] &&
            meta.target.last_session);
     assert(client.Create(42).ok());

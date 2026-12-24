@@ -545,6 +545,17 @@ public class JavaBlobContract {
             check(Arrays.equals(inFlight.get(10, TimeUnit.SECONDS), expected));
             client.truncate(id, 4);
             check(client.stat(id).publishedEnd() == 4);
+            client.discard(id, List.of(new BlobClient.BlobRange(2, 1), new BlobClient.BlobRange(1, 1)));
+            client.discard(id, 1, 1);
+            try (var fresh = client.open(id, BlobClient.Mode.READ_ONLY)) {
+                check(fresh.pread(0, 1)[0] == 0 && fresh.pread(3, 1)[0] == 3);
+                fails(BlobStatus.RANGE_DISCARDED, () -> fresh.pread(0, 2));
+            }
+            client.discard(id, 0, 4);
+            check(client.stat(id).publishedEnd() == 4);
+            try (var fresh = client.open(id, BlobClient.Mode.READ_ONLY)) {
+                fails(BlobStatus.RANGE_DISCARDED, () -> fresh.pread(0, 1));
+            }
             client.delete(id);
             fails(BlobStatus.NOT_FOUND, () -> client.lookup(renamed));
 

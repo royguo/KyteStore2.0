@@ -293,6 +293,12 @@ void BlobRpc::Serve(int fd, const protocol::ControlFrame::Frame& request, Servic
                 return service->Truncate(m, id, end, authority, out);
               });
           break;
+        case Wire::Op::Discard:
+          s = InvokeBlobMethod<Decision<AdoptedEnd>, BlobId, uint64_t, std::vector<BlobRange>>(
+              r, output, [&](auto id, auto version, const auto& ranges, auto& out) {
+                return service->DiscardBlob(m, id, version, ranges, out);
+              });
+          break;
         case Wire::Op::FTruncate:
           s = InvokeBlobMethod<ResizeReply<RetainedStart>, BlobId, uint64_t>(
               r, output, [&](auto id, auto before, auto& out) { return service->FTruncate(m, id, before, out); });
@@ -373,7 +379,9 @@ void BlobRpc::Serve(int fd, const protocol::ControlFrame::Frame& request, Servic
        h.op == Wire::Op::DeleteBlob) &&
       kytestore::fault::Inject("ms.names.drop_reply", injected))
     return;
-  if (s.ok() && (h.op == Wire::Op::Sync || h.op == Wire::Op::Truncate || h.op == Wire::Op::FTruncate) &&
+  if (s.ok() &&
+      (h.op == Wire::Op::Sync || h.op == Wire::Op::Truncate || h.op == Wire::Op::FTruncate ||
+       h.op == Wire::Op::Discard) &&
       kytestore::fault::Inject("ms.extent.drop_reply", injected))
     return;
 #endif

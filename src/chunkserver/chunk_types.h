@@ -396,8 +396,19 @@ struct RecoveryWorkStats {
     uint64_t successes = 0;  // Attempts completed successfully.
     uint64_t failures = 0;   // Attempts that returned an error.
   };
-  Work repair;   // Background repair attempt totals.
-  Work reclaim;  // Physical reclaim attempt totals.
+  Work repair;  // Background repair attempt totals.
+  struct Reclaim : Work {
+    uint64_t bytes = 0;   // Logical lengths of tombstones successfully retired.
+    uint64_t recent = 0;  // Attempts from validated hints, including failed IO.
+    void Add(const Reclaim& other) {
+      attempts += other.attempts;
+      successes += other.successes;
+      failures += other.failures;
+      bytes += other.bytes;
+      recent += other.recent;
+    }
+  };
+  Reclaim reclaim;  // Physical reclaim attempt totals.
   struct ReplicaWork {
     uint64_t attempts = 0;             // Repair calls started.
     uint64_t completed = 0;            // Repairs completed successfully.

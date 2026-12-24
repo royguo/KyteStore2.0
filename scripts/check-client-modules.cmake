@@ -30,10 +30,10 @@ set(expected_blob_exports
   append append_with_timeout apply_assignments batch_renew_leases change_lease change_lease_heads client_init client_init_from_file client_init_with_cache_options
   client_init_with_connection_pool client_init_with_io_options client_init_with_rdma_params client_init_with_resources
   client_init_with_transport client_release close close_async config_json create
-  delete estimate_usage event_create event_release event_sequence event_signal event_timed_wait_after event_wait event_wait_after ftruncate handle_release hard_link id_format id_parse inspect_lease inspect_lease_heads list list_in_namespace list_names lookup_id
+  delete discard estimate_usage event_create event_release event_sequence event_signal event_timed_wait_after event_wait event_wait_after ftruncate handle_release hard_link id_format id_parse inspect_lease inspect_lease_heads list list_in_namespace list_names lookup_id
   lookup_id_in_namespace metrics_text multipread multipread_with_timeout namespace_create namespace_list
-  namespace_rename namespace_soft_delete namespace_usage open peer_bytes_free peer_cached_topology peer_cached_writer_members peer_cached_writers peer_call peer_call_async peer_call_into peer_close
-  peer_info peer_ingress peer_open peer_open_on_runtime peer_reply_set peer_reply_take peer_stop_heartbeat peer_validate_options pread pread_with_timeout
+  namespace_rename namespace_soft_delete namespace_usage open peer_bytes_free peer_cached_placement peer_cached_topology peer_cached_writer_members peer_cached_writers peer_call peer_call_async peer_call_into peer_close
+  peer_info peer_ingress peer_open peer_open_on_runtime peer_placement_free peer_publish_position peer_reply_set peer_reply_take peer_stop_heartbeat peer_validate_options pread pread_with_timeout
   probe_and_set_params read_assignments rename rename_with_mode
   resource_snapshot_free runtime_acquire runtime_plan runtime_post runtime_release runtime_stats runtime_worker
   stat sync_meta sync_meta_async topology_join topology_leave topology_list topology_renew topology_snapshot_free truncate
@@ -92,7 +92,7 @@ if(NOT exports EQUAL 69 OR NOT symbols MATCHES "kytestore_client_open_target_rdm
    NOT symbols MATCHES "kytestore_chunk_mark_readonly@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_sync@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_freeze@@KYTESTORE_CLIENT_8" OR
-   NOT symbols MATCHES "kytestore_chunk_notify_delete@@KYTESTORE_CLIENT_8" OR
+   NOT symbols MATCHES "kytestore_chunk_trim_clusters@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_seal_batch@@KYTESTORE_CLIENT_8" OR
    NOT symbols MATCHES "kytestore_chunk_seal_frozen@@KYTESTORE_CLIENT_8")
   message(FATAL_ERROR "Unexpected Client C ABI (found ${exports} exports): ${symbols}")

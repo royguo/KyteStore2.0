@@ -50,6 +50,42 @@ On **Cluster**, expand **AdminServer configuration** to see the console settings
 
 With monitoring enabled, one background query runs every 15 seconds for all open consoles. It computes each process's five-minute counter rates before summing them. The error rate divides failures by completions per operation. P99 comes from the combined histogram buckets for each operation. CS traffic includes replica work. A failed query clears these readings while discovery and process diagnostics continue.
 
+## Inspect a Blob
+
+Select **Blobs** or open `/blobs` on the AdminServer origin. This page works without Grafana. Keep it on a trusted management network. Blob names, host addresses and IDs in exported reports can identify workloads.
+
+1. Use a 32-digit hexadecimal **Blob ID** or select **Exact name** and supply its business namespace ID. The default namespace is `1`. To investigate an I/O error, enter the absolute byte offset from the failing request. **Inspect** seeks directly to the Group covering the byte, starting at the first retained byte after front truncation.
+2. Confirm the ID, links, layout, writer epoch, sealed prefix and published EOF. **Visible EOF** includes the confirmed part of an active tail. An SDK can still have newer unpublished appends. Compare **Writer & catalog** with **MS logs** before concluding that data is missing.
+3. Choose a **Chunk Group** to see its range, placement, binding and seal revision. Each row shows a replica or EC unit, the MS read decision, disk lease, Chunk ID and UID. **Full IDs** expands the identifiers. Open the disk or its **Logs** to investigate a failed request.
+4. Select **Check** on one row to query that CS for the current UID, health, phase, readable end, damage and journal sequence. This is a separate, later observation. A matching UID identifies the same physical instance. Payload integrity requires separate verification. If the binding changed, repeat **Inspect**. An unconfirmed result can mean that the target was unreachable.
+5. Expand **Verify data with the CLI**. Verify that `KYTE_COORDINATOR_ENDPOINTS` selects the same cluster before running a command. `blob_tool check` reads the entire retained, published range and can use other replicas or EC reconstruction. After a matching seal observation, `admin_tool chunk-verify` verifies up to the first 4 KiB on that particular unit. Compare the reported UID with the snapshot. These [read operations](../../tools/README.md#cluster-administration) consume data bandwidth only when you run them.
+6. Use **Copy link** to share the ID and the start of the selected Group, or **Export JSON** to preserve the current page and its explicit CS observations. The link resolves the latest state. Export before refreshing to retain evidence.
+
+![AdminServer Blob inspector with a selected Group, three replica locations, a single CS observation and the cluster space sample](images/blob-inspector.png)
+
+The page follows the resolved ID even if an application reuses the name. A lookup reads one bounded MS catalog snapshot. It returns at most eight mapped Groups, sixteen names and eight reclamation membership records per page, including retired Group markers and completed tickets. **First**, **Previous** and **Next** page through mappings. Under **Reclamation & repairs**, select **Next records** to inspect later tickets and their disk links. Each click reads a fresh snapshot. GC can remove records between requests. Return to **First records** to check newly scheduled work. A change to the map version or confirmed end invalidates pagination. A page of successful tickets alone cannot establish that a large Blob has no pending work.
+
+| Observation | Next check |
+|---|---|
+| Name lookup fails after unlink | Inspect the original ID. A deleted record can remain until the last mapping, ticket and lease retire. After collection, lookup by ID also reports absence. |
+| A slot is eligible but has no live disk observation | Compare the current disk lease and registration with the CS log. The catalog decision and sampled topology have separate timestamps. |
+| A seal or length disagrees | Refresh and check the same Group and UID. Inspect the reported seal revision, recovery flags and repair tickets before considering any intervention. |
+| The console reports a changed mapping, busy MS or unavailable directory | Refresh after the cluster stabilizes. Only an explicit absence from a live, matching MS gives a missing Blob result. |
+| Disk use stays high after deletion | Check **Reclamation & repairs**, then compare MS and CS progress below. A logical delete can complete before physical removal and catalog collection. |
+
+### Separate allocation overhead from delayed GC
+
+**Storage footprint** compares mapped bytes with encoded unit spans including protection, page framing and seal pages. The rounded estimate requires all Groups on one page, sealed units and fresh SPDK allocation samples. A seal can occupy a separate final cluster on a thin device. A partial page, active tail or missing measurement hides the corresponding estimate. Holes, trimming, replacement units and temporary repair copies can change measured use.
+
+**Cluster disk space** uses only live disks with comparable fresh observations. **Allocated / Live** divides disk allocation by the sum of live physical Chunk lengths on those same disks. Live lengths already include redundant units. A dash indicates missing coverage or a zero denominator. **Pending logical** sums the original lengths of tombstoned Chunks, so a zero-length Chunk can still consume storage. Disk totals cover every Blob on those disks.
+
+| Symptom | Interpretation and action |
+|---|---|
+| Many small, sealed Blobs, little queued work | Check per-disk allocation size and the declared Blob capacity. Size new immutable Blobs to their known maximum. On a 1 MiB SPDK allocation unit, a sealed 4 KiB replica can occupy one cluster when the declared capacity is 4 KiB, or two when a large reservation places the footer in another cluster. Pack related small records into fewer Blobs when their lifetime permits it. Allow room for future appends where required. |
+| A prefix remains pending or detached mappings persist | Check the control dashboard for retirement rates, the physical work queue, disk reachability and metadata GC age. Confirm there is no outstanding writer recovery or removal lease. |
+| CS pending bytes rise faster than reclaimed bytes | In **GC trends**, compare the affected disks. Check journal and device errors, active reads and repair work. A failed reclaim is eligible for a later sweep. Never delete a storage object by hand. |
+| CS allocation falls while the old Blob ID is still visible | Check Group receipts, catalog collection and the MS removal log. The metadata record has a separate lifetime from the disk object. |
+
 ## Use the historical dashboards
 
 Open **Metrics** at `/?page=metrics`. Choose a dashboard and a time range from 15 minutes to seven days. The default is one hour. AdminServer loads one dashboard at a time. The console's regular directory refresh leaves the embedded dashboard in place.

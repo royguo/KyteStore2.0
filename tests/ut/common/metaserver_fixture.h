@@ -137,7 +137,7 @@ struct Fixture {
     return RetryConcurrentUpdate([&] { return operation(mutation); });
   }
   TailCutGuard Guard(BlobId id);
-  BlobId SeedSealedGroup(const std::string& name);
+  BlobId SeedSealedGroup(const std::string& name, size_t length = 4096);
   Status Pump();
   Faults faults;                  // Injected errors shared by the service dependencies.
   MemoryStore store;              // In-memory transactional metadata backend.
@@ -177,6 +177,7 @@ void SdkCreateReceiptContract(meta_fixture::Fixture&);
 void CreationProbeHandoff(meta_fixture::Fixture&, kyte::meta::MetadataStore&);
 void PostgresCatalogTaskContract(meta_fixture::Fixture&, kyte::meta::MetadataStore&);
 void MetadataGcRecoveryAndFaults();
+void BlobInspectionContract();
 void ReplicaContract(meta_fixture::Fixture&);
 void UawContract(meta_fixture::Fixture&, const std::function<void()>& lose_reply);
 void ContentionContract(meta_fixture::Fixture&);

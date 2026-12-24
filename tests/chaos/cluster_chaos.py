@@ -17,6 +17,8 @@ import sys
 import tempfile
 import time
 import traceback
+from urllib.error import HTTPError
+from urllib.request import urlopen
 from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ut/integration"))
@@ -340,6 +342,103 @@ class Workload:
     def group_probe(self, action, *args):
         # The original creator closed the base group. The next append starts here.
         return self.probe(action, self.cluster.address, self.row["id"], str(self.row["base_bytes"]), *args)
+
+    def discard_restart(self, rng):
+        """Use physical work receipts independently of the SDK read oracle."""
+        c, row = self.cluster, self.row
+        row["id"] = self.run("discard-create")[-1].split()[1]
+        routes = self.routes()
+        victim = rng.choice(routes)
+        owners = {role for role, (_, disk) in c.ids.items() if disk in {x.disk for x in routes}}
+        if len(owners) != 3:
+            raise RuntimeError("discard oracle needs three distinct physical replicas")
+        row["replicas"] = sorted(owners)
+        role = next(name for name, (_, disk) in c.ids.items() if disk == victim.disk)
+        row["victim"] = role
+        blob, group = int(row["id"][16:], 16), int(victim.group)
+        # ReplicaWork::Trim is wire value 2. Completed tickets retain NULL due times
+        # for the lifetime of the group, including after MS claim leases are lost.
+        query = ("SELECT count(*) || ' ' || count(*) FILTER (WHERE available_at_us IS NULL) || ' ' || "
+                 "count(*) FILTER (WHERE claim_generation>0) || ' ' || coalesce(max(claim_generation),0) "
+                 f"FROM ms_task_chunk_lifecycle WHERE cluster_id={TEST_CLUSTER_ID} AND blob_id={blob} "
+                 f"AND group_id={group} AND action=2")
+        def progress():
+            c.check_live()
+            return list(map(int, postgres_fixture.sql(c.env, query).strip().split()))
+
+        def unmapped(clusters):
+            # Verify actual thin mapping changes on every disk, including zero on
+            # non-owners. A successful or obsolete task receipt alone proves neither.
+            expected = {disk: (clusters << 20) if disk in owners else 0 for disk in c.disks}
+            deadline = time.monotonic() + 8
+            while True:
+                actual = {}
+                for disk in c.disks:
+                    text = c.log_path(disk).read_text()
+                    port = re.search(r"dashboard_ready .*?port=(\d+)", text)[1]
+                    try:
+                        sample = urlopen(f"http://127.0.0.1:{port}/metrics", timeout=3)
+                    except HTTPError as error:
+                        if error.code != 503:
+                            raise
+                        error.close()
+                        continue  # Newly restarted CS has not published its first metrics window.
+                    with sample as response:
+                        values = [int(float(line.split()[1])) for line in response.read().decode().splitlines()
+                                  if line.startswith("kytestore_chunkserver_reclaim_unmapped_bytes_total{")]
+                    if len(values) == 1:
+                        actual[disk] = values[0]
+                if actual == expected:
+                    return actual
+                if time.monotonic() >= deadline or any(v > expected[k] for k, v in actual.items()):
+                    raise RuntimeError(f"expected reclaimed bytes {expected}, observed {actual}")
+                time.sleep(.2)
+
+        def await_claims(completed):
+            until = time.monotonic() + 32
+            while time.monotonic() < until:
+                counts = progress()
+                if counts[:3] == [3, completed, 3]:
+                    return counts
+                if counts[0] > 3:
+                    raise RuntimeError(f"unexpected duplicate trim ticket: {counts}")
+                time.sleep(.1)
+            raise TimeoutError(f"trim progress {counts}, expected {completed} completed replicas")
+
+        def restart(roles):
+            for name in roles:
+                c.crash(name)
+            for name in roles:
+                c.start(name)
+            for name in roles:
+                c.ready(name)
+
+        restart(["ms", "ms2"])
+        time.sleep(2.1)  # Two worker ticks after recovery. The first byte is still live.
+        if progress()[0]:
+            raise RuntimeError("a partially covered cluster produced physical work")
+        self.run("discard-verify-partial")
+        row["partial_unmapped_bytes"] = unmapped(0)
+        c.live[role].send_signal(signal.SIGSTOP)
+        try:
+            self.run("discard-complete")
+            row["stalled"] = await_claims(2)
+            restart(["ms2", "ms"])
+        finally:
+            c.live[role].send_signal(signal.SIGCONT)
+        row["replayed"] = await_claims(3)
+        row["discard_unmapped_bytes"] = unmapped(2)
+        restart(c.disks)
+        self.run("discard-verify")
+        self.run("discard-reuse")
+        restart(["ms", "ms2"])
+        self.run("discard-verify-reused")
+        row["suffix_unmapped_bytes"] = unmapped(1)
+        self.run("discard-hole")
+        time.sleep(2.1)
+        restart(["ms", "ms2", *c.disks])
+        self.run("discard-verify-hole")
+        row["final_readback"] = True
 
     def business_namespace_restart(self):
         c = self.cluster
@@ -823,6 +922,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=1, help="number of independently bootstrapped clusters")
     parser.add_argument("--trials", type=int, default=len(FAULTS), help="fault trials per cluster")
     parser.add_argument("--scale-directory", action="store_true", help="also verify cold MS placement over 131072 real Coordinator database rows")
+    parser.add_argument("--discard-restart", action="store_true",
+                        help="exercise actual replica cluster reclamation across worker and AIO process crashes")
     parser.add_argument("--default-chunk-boundary", action="store_true", help="also append and read across a full default-size replicated group")
     parser.add_argument("--require-fault-coverage", action="store_true")
     parser.add_argument("--soak-seconds", type=int, default=0,
@@ -843,7 +944,10 @@ def main():
         parser.error("return delay must be below 60 seconds; full coverage requires all faults")
     if not 0 <= args.retry_storm_seconds <= 60:
         parser.error("retry storm duration must be between 0 and 60 seconds")
-    faults = args.fault or FAULTS
+    if args.discard_restart and (args.backend != "postgres" or args.require_fault_coverage or args.fault or
+                                 args.soak_seconds or args.scale_directory or args.default_chunk_boundary):
+        parser.error("discard restart uses a dedicated PostgreSQL cluster and its own fault matrix")
+    faults = ["discard_restart"] if args.discard_restart else args.fault or FAULTS
     build = args.build_dir.resolve(strict=True)
     output = args.output.resolve()
     if args.soak_seconds < 0 or not 3 <= args.soak_clients <= 24:
@@ -884,7 +988,7 @@ def main():
         for n in range(args.rounds):
             seed = args.seed + n
             rng = random.Random(seed)
-            cases = shuffled_cycles(faults, rng, args.trials)
+            cases = [] if args.discard_restart else shuffled_cycles(faults, rng, args.trials)
             cases.sort(key=lambda fault: fault in PUBLISHED_ACTIVE_FAULTS)
             logs = output / f"round-{n}"
             logs.mkdir()
@@ -893,10 +997,21 @@ def main():
                 scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix="cluster-chaos.", dir=args.data_dir))
                 # Multi-Group resize trials can retain both old and new physical instances across a restart.
                 image_mib = 256 if any(fault.startswith("range_") for fault in cases) else None
-                cluster = Cluster(build, env, Path(scratch), logs, default_chunks=args.default_chunk_boundary and n == 0,
+                cluster = Cluster(build, env, Path(scratch), logs, default_chunks=args.discard_restart or (args.default_chunk_boundary and n == 0),
+                                  disk_options=("--dashboard-port=0", "--metrics-interval-seconds=1") if args.discard_restart else (),
                                   image_mib=image_mib)
                 resources.callback(cluster.close)
                 cluster.bootstrap()
+                if args.discard_restart:
+                    case = dict(round=n, seed=seed, trial="discard", layout="replica", name="discard-restart",
+                                fault="discard_restart", data_seed=seed, base_bytes=0, passed=False)
+                    manifest["trials"].append(case)
+                    evidence.write_text(json.dumps(manifest, indent=2) + "\n")
+                    cluster.workload(case).discard_restart(rng)
+                    cluster.check_live()
+                    case["passed"] = True
+                    print(f"PASS discard_restart round={n} victim={case['victim']}", flush=True)
+                    continue
                 if cluster.default_chunks:
                     probe = cluster.workload(dict(trial="capacity", layout="replica", name="default-capacity", data_seed=seed))
                     manifest["default_chunk_boundary"] = probe.default_capacity_boundary()

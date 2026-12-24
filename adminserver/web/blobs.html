@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Blobs · KyteStore</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/blobs.css" />
+    <script type="module" src="/blobs.js"></script>
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="/"><b aria-hidden="true">K</b>KyteStore <span>/ AdminServer</span></a>
+      <nav aria-label="Console">
+        <a href="/" data-page="cluster">Cluster</a>
+        <a href="/?page=topology" data-page="topology">Topology</a>
+        <a href="/blobs" data-page="blobs">Blobs</a>
+        <a href="/?page=ms" data-page="ms">MetaServer</a>
+        <a href="/?page=coordinator" data-page="coordinator">Coordinator</a>
+        <a href="/plugins/kitecache" data-page="plugins">Plugins</a>
+        <a href="/?page=metrics" data-page="metrics">Metrics</a>
+      </nav>
+      <div id="theme" role="group" aria-label="Theme">
+        <button data-theme="dark">Dark</button><button data-theme="light">Light</button>
+      </div>
+      <time id="clock"></time>
+    </header>
+    <div id="summary" class="summary" aria-label="Global cluster status"></div>
+    <main>
+      <div class="bar titlebar">
+        <h1>Blob inspector</h1>
+        <small id="snapshot">Read-only catalog lookup</small>
+        <button id="share" class="push" disabled>Copy link</button>
+        <button id="save" disabled>Export JSON</button>
+      </div>
+      <form id="lookup" aria-label="Inspect one Blob">
+        <label>Find by
+          <select id="mode"><option value="id">Blob ID</option><option value="name">Exact name</option></select>
+        </label>
+        <label id="scope-options" hidden>Namespace ID<input id="ns" value="1" inputmode="numeric" maxlength="5" /></label>
+        <label class="query"><span id="prompt">Blob ID</span>
+          <input id="query" placeholder="32 hexadecimal characters" autocomplete="off" spellcheck="false" required />
+        </label>
+        <label>Offset in bytes<input id="offset" inputmode="numeric" placeholder="First retained byte" maxlength="20" /></label>
+        <button id="submit" type="submit">Inspect ↵</button>
+      </form>
+      <p id="notice" role="status" hidden></p>
+      <div id="empty">
+        <div class="bar">
+          <h2>Find a Blob</h2>
+          <small>Press <kbd>/</kbd> to focus the lookup</small>
+        </div>
+        <div class="help-grid">
+          <section><strong>01　Locate</strong><p>Paste the ID from <code>blob_tool stat</code> or choose an exact name
+            and namespace. A removed name may already point to another Blob.</p></section>
+          <section><strong>02　Inspect placement</strong><p>Jump to a byte offset. Select a Group to match each physical
+            Chunk and UID to its disk, lease and last reported health.</p></section>
+          <section><strong>03　Trace reclamation</strong><p>Use a deleted ID while its record still exists.
+            Check the retained range, outstanding work and disk queues.</p></section>
+        </div>
+      </div>
+      <article id="result" hidden>
+        <div class="identity">
+          <span id="state" class="tag"></span>
+          <strong id="name"></strong>
+          <span id="scope" class="muted"></span>
+          <code id="identity" class="push"></code>
+          <button id="copy" aria-label="Copy Blob ID">Copy ID</button>
+        </div>
+        <div id="facts" class="facts"></div>
+        <div class="map-grid">
+          <section>
+            <div class="bar">
+              <h2>Chunk Groups</h2>
+              <small id="range"></small>
+              <button id="first" class="push">First</button><button id="prev">Previous</button><button id="next">Next</button>
+            </div>
+            <div id="map" aria-label="Choose a Group" role="group"></div>
+            <div id="axis" class="muted"></div>
+            <div id="selected" class="notes"></div>
+          </section>
+          <section>
+            <div class="bar"><h2>Storage footprint</h2><small id="coverage" class="push"></small></div>
+            <div id="footprint"></div>
+            <small id="projection"></small>
+          </section>
+        </div>
+        <div class="bar">
+          <h2>Physical placement</h2><span id="group-key"></span>
+          <small id="eligibility"></small>
+          <label class="push"><input type="checkbox" id="expand" /> Full IDs</label>
+        </div>
+        <div id="units" class="scroll"></div>
+        <div id="probe" class="notes" role="status" hidden></div>
+        <div id="unit-notes" class="notes"></div>
+        <details id="commands">
+          <summary>Verify data with the CLI</summary>
+          <p>Confirm KYTE_COORDINATOR_ENDPOINTS points to this cluster. The logical check reads all retained
+            published bytes via the SDK. It can use other copies or reconstruct data.</p>
+          <div id="logical-check"></div>
+          <p id="verify-note"></p>
+          <div id="unit-check"></div>
+        </details>
+        <div class="detail-grid">
+          <section>
+            <div class="bar"><h2>Writer &amp; catalog</h2><a class="push" id="mslogs">MS logs ↗</a></div>
+            <dl id="catalog"></dl>
+            <details><summary id="alias-count">Aliases</summary><ul id="aliases"></ul></details>
+          </section>
+          <section>
+            <div class="bar"><h2>Reclamation &amp; repairs</h2><small id="work-label" class="push"></small></div>
+            <div id="queue"></div>
+            <div class="bar" id="work-pages" hidden>
+              <button id="work-reset">First records</button>
+              <button id="work-next">Next records</button>
+            </div>
+            <details id="tickets"><summary id="ticket-count"></summary><div class="scroll" id="work"></div></details>
+          </section>
+        </div>
+      </article>
+      <section class="disks">
+        <div class="bar"><h2>Cluster disk space</h2><small id="sample"></small>
+          <a class="push" href="/?page=topology&amp;view=disks">Disk topology →</a>
+          <a href="/?page=metrics&amp;board=health" id="trends">GC trends →</a>
+        </div>
+        <div id="totals" class="facts"></div>
+        <small>Live Chunk bytes include protection units. Allocation includes backend rounding and pending reclamation.
+          Only disks with comparable, fresh samples contribute.</small>
+      </section>
+    </main>
+    <footer>
+      <span><kbd>/</kbd> Find</span><button id="refresh"><kbd>R</kbd> Refresh</button>
+      <button id="switch-theme"><kbd>T</kbd> Theme</button>
+      <span role="status" id="feedback"></span>
+      <strong class="push">READ ONLY</strong>
+    </footer>
+  </body>
+</html>

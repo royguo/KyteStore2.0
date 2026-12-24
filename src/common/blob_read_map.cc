@@ -47,6 +47,16 @@ bool BlobReadMap::Valid(BlobId expected) const noexcept {
       previous = g.start;
       first = false;
     }
+    const auto next = &b + 1;
+    if (next != blocks.data() + blocks.size() && next->groups.empty()) return false;
+    const auto block_end = next == blocks.data() + blocks.size() ? info.eof : next->groups.front().start;
+    auto stop = b.groups.front().start;
+    for (const auto& r : b.discarded) {
+      if (info.replica_type != ReplicaType::Replica || !r.length || r.offset < stop || r.offset >= block_end ||
+          r.length > block_end - r.offset)
+        return false;
+      stop = r.offset + r.length;
+    }
     int last_tail = -1;
     for (const auto& t : b.tails) {
       if (info.replica_type != ReplicaType::EcUaw || t.group_index >= b.groups.size() || t.group_index <= last_tail ||
@@ -57,10 +67,20 @@ bool BlobReadMap::Valid(BlobId expected) const noexcept {
         return false;
       last_tail = t.group_index;
     }
-    for (size_t i = 0; i < b.chunk_ids.size(); ++i)
-      if (!b.chunk_ids[i] || b.target_indices[i] >= b.targets.size() ||
-          (!b.unique_ids[i] && (b.groups[i / slots].eligible_slots & (UINT64_C(1) << (i % slots)))))
+    for (size_t i = 0; i < b.chunk_ids.size(); ++i) {
+      const auto index = i / slots;
+      const auto& group = b.groups[index];
+      if (!b.chunk_ids[i]) {
+        const auto end = index + 1 == b.groups.size() ? block_end : b.groups[index + 1].start;
+        auto hole = std::lower_bound(b.discarded.begin(), b.discarded.end(), group.start,
+                                     [](auto r, auto start) { return r.offset < start; });
+        if (group.eligible_slots || b.unique_ids[i] || hole == b.discarded.end() || hole->offset != group.start ||
+            hole->length != end - group.start)
+          return false;
+      } else if (b.target_indices[i] >= b.targets.size() ||
+                 (!b.unique_ids[i] && (group.eligible_slots & (UINT64_C(1) << (i % slots)))))
         return false;
+    }
   }
   return true;
 }
@@ -75,14 +95,32 @@ size_t ReadSlice::Position(kytestore::EcLayout ec, uint64_t local, uint64_t avai
   return (local % ec.stripe_size_bytes) / packet;
 }
 
+bool ReadSlice::Discarded(uint64_t at, uint64_t bytes) const noexcept {
+  const uint64_t begin = block ? at : at - group_start;
+  const uint64_t n = std::min(bytes, group_end - at);
+  auto r = std::lower_bound(discarded.begin(), discarded.end(), begin,
+                            [](auto range, auto pos) { return range.offset + range.length <= pos; });
+  return n && r != discarded.end() && r->offset < begin + n;
+}
+
 ReadSlice BlobReadMap::Locate(uint64_t at, uint64_t length) const {
   if (at < info.first || at >= info.eof) return {};
-  const auto next_block = std::upper_bound(blocks.begin(), blocks.end(), at, [](uint64_t pos, const ReadMapBlock& b) {
-    return pos < b.groups.front().start;
-  });
+  // Valid() guarantees strictly increasing starts. Estimate the index for
+  // uniform appends, but check both bounds before using it. Early seals and
+  // truncations can change the stride anywhere in the map.
+  const auto upper = [at](const auto& entries, auto start) {
+    if (entries.size() == 1) return entries.end();
+    const auto first = start(entries.front());
+    const auto guess = (at - first) / (start(entries[1]) - first);
+    if (guess < entries.size() && start(entries[guess]) <= at &&
+        (guess + 1 == entries.size() || at < start(entries[guess + 1])))
+      return entries.begin() + guess + 1;
+    return std::upper_bound(entries.begin() + 1, entries.end(), at,
+                            [&](uint64_t pos, const auto& entry) { return pos < start(entry); });
+  };
+  const auto next_block = upper(blocks, [](const ReadMapBlock& b) { return b.groups.front().start; });
   const auto& block = *std::prev(next_block);
-  const auto next = std::upper_bound(block.groups.begin(), block.groups.end(), at,
-                                     [](uint64_t pos, const ReadGroup& g) { return pos < g.start; });
+  const auto next = upper(block.groups, [](const ReadGroup& g) { return g.start; });
   const auto group = std::prev(next);
   const uint64_t end = next != block.groups.end()   ? next->start
                        : next_block != blocks.end() ? next_block->groups.front().start
@@ -96,6 +134,10 @@ ReadSlice BlobReadMap::Locate(uint64_t at, uint64_t length) const {
   slice.block = &block;
   const auto group_index = group - block.groups.begin();
   slice.base = group_index * info.Slots();
+  if (!block.discarded.empty()) [[unlikely]] {
+    slice.discarded = block.discarded;
+    if (!block.chunk_ids[slice.base]) return slice;  // Explicit hole has no physical source.
+  }
   if (!block.tails.empty()) {
     auto t = std::lower_bound(block.tails.begin(), block.tails.end(), group_index,
                               [](const ReadTail& tail, size_t index) { return tail.group_index < index; });

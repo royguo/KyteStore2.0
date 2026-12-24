@@ -429,8 +429,9 @@ def cs_before_coordinator(binary, client, coordinator):
                         with conn.makefile("rb") as stream:
                             frame = stream.read(384)
                         assert len(frame) == 384
-                        version, op, node, disk, session, cluster_id = frame.rstrip(b"\0").decode().split("\t")
+                        version, op, node, disk, session, cluster_id, free_percent = frame.rstrip(b"\0").decode().split("\t")
                         assert (version, op, node, disk) == ("KMS4", "HEARTBEAT", node_id, disk_id)
+                        assert 0 <= int(free_percent) <= 100
                         assert int(cluster_id) == TEST_CLUSTER_ID
                         cursor = f"{int(disk, 16)-1:032x}"
                         assert expect(coordinator_port, ["LIST", cursor, 1])[7][0][4] == int(session)

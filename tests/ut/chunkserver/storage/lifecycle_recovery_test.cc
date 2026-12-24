@@ -18,6 +18,7 @@
 #include "chunkserver/file_chunk_fs.h"
 #include "chunkserver/photon_chunk_meta_checkpoint.h"
 #include "common/fault_injection.h"
+#include "service/maintenance_types.h"
 #include "ut/common/chunk_instance.h"
 #include "ut/common/file_io_mock.h"
 namespace kytestore::tests::lifecycle_recovery {
@@ -513,6 +514,78 @@ void TestTrimDrainsReaders() {
   Check(trim.result);
   assert(fs.trims == 1);
 }
+static void RecentReclaimHints() {
+  RecoverySchedule schedule;
+  assert(schedule.FullSweepDue(123));
+  assert(!schedule.FullSweepDue(123 + MaintenanceSchedule::kRetryUs - 1));
+  assert(schedule.FullSweepDue(123 + MaintenanceSchedule::kRetryUs));
+  ReclaimQueue ring;
+  for (uint64_t i = 0; i < ReclaimQueue::kCapacity + 1; ++i) ring.Push({i, i + 1, i + 2});
+  assert(ring.Size() == ReclaimQueue::kCapacity);
+  ReclaimQueue::Hint hint;
+  assert(ring.Pop(hint) && hint.id == 0);
+  ring.Push({700, 701, 702});
+  for (uint64_t i = 1; i < ReclaimQueue::kCapacity; ++i) assert(ring.Pop(hint) && hint.id == i);
+  assert(ring.Pop(hint) && hint.sn == 702 && !ring.Pop(hint));
+
+  RaceFS fs;
+  RaceJournal journal;
+  MemoryLocalKV kv;
+  LocalChunkStore store(kv, fs);
+  store.SetLifecycle(&journal);
+  store.SetCooperativeYield(&Yield);
+  RecoveryWorkStats stats;
+  std::atomic<bool> stop{true};
+  const auto retire = [&](uint64_t id) {
+    Check(store.Create(id));
+    const auto uid = ObservedUid(store, id);
+    Check(store.Append(id, uid, 0, "ab"));
+    Check(store.Delete(id, uid));
+    Check(store.Delete(id, uid));
+  };
+  const auto recent = [&] { return ChunkRecovery::ReclaimRecent(store, kv, stop, stats); };
+  retire(1);
+  Check(recent());
+  assert(!fs.deletes && kv.Metadata().reclaim_bytes == 2);
+  stop = false;
+  fs.fail_delete = true;
+  assert(recent().code == Code::kIoError);
+  Check(recent());
+  assert(fs.deletes == 1 && stats.reclaim.recent == 1 && stats.reclaim.failures == 1 && stats.reclaim.bytes == 0);
+  fs.fail_delete = false;
+  Check(ChunkRecovery::RetryPending(store, kv, stop, &stats));
+  assert(stats.reclaim.bytes == 2 && stats.reclaim.successes == 1 && !kv.HasPendingRecovery());
+
+  // An explicit retry can remove and recreate a Chunk before a delayed hint runs.
+  retire(2);
+  Check(store.RetryRecovery(2));
+  Check(store.Create(2));
+  const auto uid = ObservedUid(store, 2);
+  Check(recent());
+  assert(fs.deletes == 3 && ObservedUid(store, 2) == uid);
+  Check(store.Delete(2, uid));
+  ChunkState state;
+  Check(kv.Get(2, state));
+  ++state.chunk_journal_sn;
+  Check(kv.Put(2, state));
+  Check(recent());
+  assert(fs.deletes == 3 && stats.reclaim.recent == 1);
+  --state.chunk_journal_sn;
+  Check(kv.Put(2, state));
+  Check(ChunkRecovery::RetryPending(store, kv, stop, &stats));
+
+  constexpr size_t n = ReclaimQueue::kCapacity + 5;
+  for (uint64_t i = 0; i < n; ++i) retire(100 + i);
+  assert(kv.Metadata().reclaim_bytes == 2 * n);
+  Check(recent());
+  assert(stats.reclaim.recent > 1 && stats.reclaim.recent <= 1 + ReclaimQueue::kBatch);
+  for (size_t i = 0; i < n; ++i) Check(recent());
+  assert(stats.reclaim.recent == ReclaimQueue::kCapacity + 1 && kv.Metadata().reclaim_pending == 5);
+  Check(ChunkRecovery::RetryPending(store, kv, stop, &stats));
+  assert(!kv.HasPendingRecovery() && !kv.Metadata().reclaim_bytes);
+  assert(stats.reclaim.bytes == 2 * (n + 1) && stats.reclaim.attempts == n + 3);
+}
+
 void TestDeleteRetriesPhysicalReclamation() {
   RaceFS fs;
   RaceJournal journal;
@@ -533,11 +606,12 @@ void TestDeleteRetriesPhysicalReclamation() {
   assert(store.Create(1).code == Code::kBusy);
   std::string output = "stale";
   assert(store.Read(1, 0, 1, output).code == Code::kChunkDeleted && output.empty());
-  assert(kv.HasPendingRecovery() && kv.Metadata().reclaim_pending == 1);
+  assert(kv.HasPendingRecovery() && kv.Metadata().reclaim_pending == 1 && kv.Metadata().reclaim_bytes == 4);
   assert(store.RetryRecovery(1).code == Code::kIoError && journal.physical_deletes == 0);
   fs.fail_delete = false;
   Check(store.RetryRecovery(1));
   assert(fs.deletes == 2 && journal.physical_deletes == 1 && !kv.HasPendingRecovery());
+  assert(kv.Metadata().reclaim_bytes == 0);
   assert(store.Delete(1, uid).code == Code::kNotFound);
 }
 void TestChunkMetaCheckpointCannotSeeUnjournaledBroken() {
@@ -873,6 +947,7 @@ int Entry(int argc, char** argv) {
   TestDamageDuringFreezePublication();
   TestTrimDrainsReaders();
   TestDeleteRetriesPhysicalReclamation();
+  RecentReclaimHints();
   TestDeleteFencesLateReadError();
   TestChunkMetaCheckpointCannotSeeUnjournaledBroken();
   TestJournalFailureFencesInflightRead();

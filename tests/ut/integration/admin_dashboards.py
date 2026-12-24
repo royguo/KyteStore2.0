@@ -125,6 +125,43 @@ def verify_queries(promtool, work):
     check("Waiting for a connection", 0, value(4))
     check("Ready endpoints", 0, value(100), service="coordinator")
 
+    # Only disk 0 has a positive denominator. An empty disk can still
+    # have tombstones, and a missing measurement must remain unknown.
+    for disk in ("0", "1", "2"):
+        target = dict(io, kyte_disk=disk)
+        series("kytestore_chunkserver_disk_physical_used_bytes", target, "12288+0x4")
+        if disk != "2":
+            series("kytestore_chunkserver_disk_logical_used_bytes", target, "4096+0x4" if disk == "0" else "0+0x4")
+    slot = '{job="kytestore",kyte_disk="0",kyte_node="n",kyte_role="cs"}'
+    check("Disk allocation per live Chunk byte", 0, [(slot, 3)])
+    check("Disk allocation per live Chunk byte", 0, [], disk="1")
+    series("kytestore_chunkserver_reclaim_pending_logical_bytes", io, "2048+0x4")
+    check("Logical bytes waiting for reclaim", 0, [("kytestore_chunkserver_reclaim_pending_logical_bytes" + slot, 2048)])
+    series("kytestore_chunkserver_reclaim_logical_bytes_total", io, "0+61440x8")
+    series("kytestore_chunkserver_reclaim_recent_attempts_total", io, "0+15x8")
+    series("kytestore_chunkserver_recovery_attempts_total", dict(io, action="reclaim"), "0+45x8")
+    series("kytestore_chunkserver_recovery_attempts_total", dict(io, action="repair"), "0+90x8")
+    check("Logical bytes reclaimed", 0, value(4096), at="2m")
+    check("Reclamation attempts", 0, value(1), at="2m")
+    check("Reclamation attempts", 1, value(3), at="2m")
+
+    ms = dict(job="kytestore", kyte_role="ms", instance="127.0.0.1:9800")
+    series("kytestore_metaserver_reclaim_turns_total", ms, "0+15x8")
+    series("kytestore_metaserver_reclaim_groups_total", dict(ms, source="prefix"), "0+60x8")
+    series("kytestore_metaserver_reclaim_mapped_bytes_total", dict(ms, source="prefix"), "0+61440x8")
+    check("Catalog retirement throughput", 0, [('{source="prefix"}', 4)], at="2m")
+    check("Catalog retirement throughput", 1, value(1), at="2m")
+    check("Retired mappings by source", 0, [('{source="prefix"}', 4096)], at="2m")
+    series("kytestore_metaserver_metadata_gc_candidates_total", dict(ms, result="deferred"), "0+30x8")
+    series("kytestore_metaserver_metadata_gc_parent_wakeups_total", ms, "0+15x8")
+    series("kytestore_metaserver_metadata_gc_errors_total", ms, "0+0x8")
+    series("kytestore_metaserver_metadata_gc_oldest_due_age_microseconds", ms, "2500000+0x4")
+    check("Metadata GC decisions", 0, [('{result="deferred"}', 2)], at="2m")
+    check("Metadata GC decisions", 1, value(1), at="2m")
+    check("Metadata GC decisions", 2, value(0), at="2m")
+    check("Metadata GC oldest due age", 0, [('{instance="127.0.0.1:9800",job="kytestore",kyte_role="ms"}', 2.5)])
+    check("Metadata GC oldest due age", 0, [], service="coordinator")
+
     # A down writer or follower can still have older samples. Exclude both from live gauges.
     for idx, (up, writer, views, age) in enumerate(((1, 1, 0, 0), (1, 0, 7, 42), (0, 1, 0, 0), (0, 0, 8, 99))):
         target = {"job": "kytestore-plugin", "kyte_plugin": "kitecache", "instance": f"host-{idx}"}

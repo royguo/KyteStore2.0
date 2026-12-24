@@ -52,7 +52,8 @@ class MetaIoWire {
     RenewNamedLease,    // Header ID is a heartbeat issuer and sequence scoped to the live grant.
     InspectLeaseHeads,  // Read a consistent batch of published pointers without acquiring or binding a grant.
     BatchRenewLeases,   // One heartbeat identity, independent decisions in request order.
-    Last = BatchRenewLeases
+    Discard,
+    Last = Discard
   };
   struct Header {
     Op op{};                  // Metadata data-path opcode.
@@ -89,7 +90,7 @@ class MetaIoWire {
                                                   kytestore::memory::InstanceBudget::Lease* retained = nullptr);
 
  private:
-  // Version 23 uses scoped lease heartbeats. Batch renewal appends an opcode without changing prior frames.
-  static constexpr std::string_view kMagic = "KBI23";
+  // Version 25 carries byte-precise discarded ranges in read maps.
+  static constexpr std::string_view kMagic = "KBI25";
 };
 }  // namespace kyte::protocol

@@ -73,14 +73,33 @@ void Totals::Add(const Totals& t) {
   sampled += t.sampled;
   used += t.used;
   usable += t.usable;
+  accounted += t.accounted;
+  logical += t.logical;
+  allocated += t.allocated;
+  reclaim += t.reclaim;
+  pending_bytes += t.pending_bytes;
   paused += t.paused;
   offline += t.offline;
   issues += t.issues;
 }
 json::object Totals::Json() const {
-  return {{"registered", registered}, {"live", live},       {"expired", expired}, {"pending", pending},
-          {"serving", serving},       {"unknown", unknown}, {"sampled", sampled}, {"used_bytes", used},
-          {"usable_bytes", usable},   {"paused", paused},   {"offline", offline}, {"issues", issues}};
+  return {{"registered", registered},
+          {"live", live},
+          {"expired", expired},
+          {"pending", pending},
+          {"serving", serving},
+          {"unknown", unknown},
+          {"sampled", sampled},
+          {"used_bytes", used},
+          {"usable_bytes", usable},
+          {"accounted", accounted},
+          {"logical_bytes", logical},
+          {"allocated_bytes", allocated},
+          {"reclaim_pending", reclaim},
+          {"reclaim_bytes", pending_bytes},
+          {"paused", paused},
+          {"offline", offline},
+          {"issues", issues}};
 }
 Totals Inventory::Measure(const Target& t) const {
   Totals s;
@@ -101,6 +120,14 @@ Totals Inventory::Measure(const Target& t) const {
         s.sampled = 1;
         s.used = *sample->used;
         s.usable = *sample->usable;
+        // Never divide a cluster-wide allocation by live bytes sampled from only some disks.
+        if (sample->logical && sample->reclaim && sample->pending_bytes) {
+          s.accounted = 1;
+          s.logical = *sample->logical;
+          s.allocated = *sample->used;
+          s.reclaim = *sample->reclaim;
+          s.pending_bytes = *sample->pending_bytes;
+        }
       }
     }
   }

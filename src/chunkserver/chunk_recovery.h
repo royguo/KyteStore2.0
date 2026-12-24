@@ -131,6 +131,9 @@ class ChunkRecovery {
     }
     return {};
   }
+  // Single owner, bounded first pass. Busy readers, failed IO and lost hints
+  // are covered by the periodic retry scan without spinning on a single UID.
+  static Result ReclaimRecent(LocalChunkStore&, MemoryLocalKV&, const std::atomic<bool>&, RecoveryWorkStats&);
   static Result RetryPending(LocalChunkStore& store, MemoryLocalKV& directory, const std::atomic<bool>& stopping,
                              RecoveryWorkStats* stats = nullptr);
 

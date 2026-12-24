@@ -40,6 +40,10 @@ int Entry(int, char**) {
   snapshot.rpc.connections.fd_rejections = 1;
   snapshot.rpc.resources.queue_coverage = IoResourceMetrics::QueueCoverage::Spdk;
   snapshot.rpc.resources.io_wait.depth = 2;
+  snapshot.rpc.resources.metadata.reclaim_bytes = 123;
+  snapshot.rpc.resources.unmapped_bytes = 1048576;
+  snapshot.recovery.reclaim.bytes = 16384;
+  snapshot.recovery.reclaim.recent = 4;
   auto& retention = snapshot.maintenance.tasks[size_t(MaintenanceTask::Retention)];
   retention.interval_us = 30000000;
   retention.started = 3;
@@ -87,6 +91,7 @@ int Entry(int, char**) {
   assert(request.ParseFromString(decoded));
   bool found = false, running = false, pruned = false, wait_reported = false;
   unsigned connection_series = 0;
+  unsigned reclaim_series = 0;
   size_t sizes = 0, payload_series = 0;
   for (const auto& series : request.timeseries()) {
     std::map<std::string, std::string> labels;
@@ -128,6 +133,16 @@ int Entry(int, char**) {
           assert(value == 4);
       } else
         assert(value == 0);
+    }
+    for (const auto& [name, expected] : std::initializer_list<std::pair<const char*, double>>{
+             {"kytestore_chunkserver_reclaim_pending_logical_bytes", 123},
+             {"kytestore_chunkserver_reclaim_unmapped_bytes_total", 1048576},
+             {"kytestore_chunkserver_reclaim_logical_bytes_total", 16384},
+             {"kytestore_chunkserver_reclaim_recent_attempts_total", 4}}) {
+      if (labels.at("__name__") == name) {
+        assert(series.samples(0).value() == expected);
+        ++reclaim_series;
+      }
     }
     assert(labels.at("disk_id") == std::string(32, 'd'));
     assert(labels.at("instance") == "node-1" && labels.at("job") == "kytestore_chunkserver");
@@ -181,8 +196,9 @@ int Entry(int, char**) {
     }
   }
   assert(sizes == size_series && payload_series == IoSizeHistogram::kBounds.size() + 2);
+  assert(reclaim_series == 4);
   assert(batch_series == 4 && connection_series == 11 && found && running && pruned && wait_reported &&
-         size_t(request.timeseries_size()) < 586 + 3 + 4 + size_series + batch_series);
+         size_t(request.timeseries_size()) < 586 + reclaim_series + 4 + size_series + batch_series);
   const auto stale = MetricsEncoder::RemoteWrite(snapshot, options, true);
   assert(snappy::Uncompress(stale.data(), stale.size(), &decoded));
   assert(request.ParseFromString(decoded));
@@ -260,7 +276,7 @@ int Entry(int, char**) {
   // Five gauges, seven counters and the extra admission decision.
   constexpr size_t backpressure_series = 5 + 7 + 1;
   assert(size_t(request.timeseries_size()) < 587 + 6 * 8 + kytestore::client::kRepairNames.size() * 4 + scrub_series +
-                                                 heartbeat_series + backpressure_series + size_series +
+                                                 heartbeat_series + backpressure_series + size_series + reclaim_series +
                                                  max_batch_series + 3 * snapshot.rpc.rtc.size() + 3);
   std::cout << "saturated series=" << request.timeseries_size() << " remote_write_bytes=" << decoded.size() << '\n';
   options.node = "writer\"\\rack\n7";
