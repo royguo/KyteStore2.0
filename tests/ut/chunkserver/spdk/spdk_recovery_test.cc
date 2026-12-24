@@ -96,6 +96,49 @@ void AuditMaintenance(LocalChunkStore& store, PhotonSpdkChunkFS& fs, MemoryLocal
             << " same_request_fiber_returns=64 owner_switches=" << photon::get_vcpu()->switch_count - switches
             << " chunk_meta_checkpoint_passes=" << cp.completed << std::endl;
 }
+#ifdef KYTE_ENABLE_FAULT_INJECTION
+// Phase zero exits the process immediately after a partially applied batch. The
+// next owner can see any durable prefix. Phase two replays a lost success reply.
+void TrimAcrossRestart(LocalChunkStore& store, PhotonSpdkChunkFS& fs, int phase) {
+  constexpr uint64_t id = 73, n = protocol::kReclaimClusterPages;
+  const DiscardedPages batch[] = {{n - 1, n}, {3 * n - 1, n}};
+  constexpr auto length = 4 * n * kPayloadBytes;
+  if (!phase) {
+    uint64_t uid = 0;
+    Check(store.Create(id, {length, false}, &uid));
+    Check(store.Append(id, uid, 0, std::string(length, 'b')));
+    Check(store.Seal(id, uid, 73));
+    fault::Configure(id, {{"spdk.cluster_unmap", 1000000, 1, 1, Code::kBusy}});
+    const auto rejected = store.TrimClusters(id, uid, batch);
+    assert(rejected.code == Code::kOutcomeUnknown && rejected.cause == Code::kBusy);
+    assert(fs.GetIoResources().unmapped_bytes == RuntimeDefaults::kSpdkClusterBytes);
+    return;
+  }
+
+  ChunkState state;
+  Check(store.Stat(id, state));
+  assert(state.status == ChunkStatus::Sealed && state.length == length);
+  const auto verify_kept = [&] {
+    for (const auto index : {n - 2, 2 * n - 1, 3 * n - 2, 4 * n - 1}) {
+      std::string data;
+      Check(store.Read(id, index * kPayloadBytes, kPayloadBytes, data));
+      assert(data == std::string(kPayloadBytes, 'b'));
+    }
+  };
+  verify_kept();
+  fault::Configure(id, {{"spdk.flush"}});
+  Check(store.TrimClusters(id, state.unique_id, batch));
+  assert(fault::Snapshot().front().calls == 1);
+  fault::Reset();
+  if (phase == 2) assert(fs.GetIoResources().unmapped_bytes == 0);
+  for (const auto index : {n - 1, 2 * n - 2, 3 * n - 1, 4 * n - 2}) {
+    Page data{};
+    Check(fs.ReadPage(state.Object(id), index, data));
+    assert(data == Page{});
+  }
+  verify_kept();
+}
+#endif
 void Run(const std::string& image, const std::string& path, int phase) {
   PhotonFileChunkFS meta(path);
   Check(meta.Ready());
@@ -246,9 +289,15 @@ void Run(const std::string& image, const std::string& path, int phase) {
     Check(fs.Create(41, {4096, false}));
     SetMapping(fs, 42, SpdkMappingFormat::Encode(41, 123));
     SetMapping(fs, 43, {});  // Durable but undecodable physical xattr.
-    ::_exit(0);              // Abrupt process exit: no Blobstore unload, chunk_meta_checkpoint or journal destructor.
+#ifdef KYTE_ENABLE_FAULT_INJECTION
+    TrimAcrossRestart(store, fs, phase);
+#endif
+    ::_exit(0);  // Abrupt process exit: no Blobstore unload, chunk_meta_checkpoint or journal destructor.
 
   } else {
+#ifdef KYTE_ENABLE_FAULT_INJECTION
+    TrimAcrossRestart(store, fs, phase);
+#endif
     // After an abrupt exit, inventory must still identify both a checkpointed EC unit and
     // a journal-only unit. A replicated default here leaves a managed orphan on disk indefinitely.
     protocol::ChunkInventoryPage inventory;

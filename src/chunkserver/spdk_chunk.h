@@ -39,7 +39,7 @@ class PhotonSpdkChunkFS final : public ChunkFS {
   Result SyncCreated(ChunkObjectKey id) override;
   Result Seal(ChunkObjectKey id, uint64_t length, uint64_t seal_time, uint64_t unique_id) override;
   Result Delete(ChunkObjectKey id) override;
-  Result TrimClusters(ChunkObjectKey id, uint64_t offset, uint64_t length) override;
+  Result TrimClusters(ChunkObjectKey id, std::span<const DiscardedPages> pages) override;
   Result Trim(ChunkObjectKey id, uint64_t offset, uint64_t length) override;
   Result AuditMappings(MemoryLocalKV&, const std::atomic<bool>&, BlobAuditStats&) override;
   Result Recover(MemoryLocalKV& directory, RecoveryStats& stats) override;

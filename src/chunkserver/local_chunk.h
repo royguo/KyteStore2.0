@@ -183,7 +183,15 @@ class ChunkFS {
   virtual Result Trim(ChunkObjectKey, std::uint64_t, std::uint64_t) {
     return {Code::kInvalidArgument, "discard unsupported"};
   }
-  virtual Result TrimClusters(ChunkObjectKey id, uint64_t offset, uint64_t length) { return Trim(id, offset, length); }
+  // The caller holds the Chunk guard until the entire batch is durable. A replay of
+  // already released clusters must still complete the backend durability barrier.
+  virtual Result TrimClusters(ChunkObjectKey, std::span<const DiscardedPages>) {
+    return {Code::kUnsupported, "cluster release unsupported"};
+  }
+  // Both bounds exclude the header. Check the sealed payload before taking the
+  // guard and the backing object's geometry before the first destructive IO.
+  static Result ValidateTrimPages(std::span<const DiscardedPages> pages, uint64_t full_pages, uint64_t interior_pages,
+                                  bool clusters);
   // Transfer exactly one full physical page or return an error.
   virtual Result ReadPage(ChunkObjectKey id, std::uint64_t index, Page& page, IoTrace* trace = nullptr) = 0;
   virtual Result WritePage(ChunkObjectKey id, std::uint64_t index, const Page& page, IoTrace* trace = nullptr) = 0;

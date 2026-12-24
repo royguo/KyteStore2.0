@@ -33,6 +33,7 @@ class PhotonFileChunkFS final : public ChunkFS {
   Result Seal(ChunkObjectKey id, uint64_t length, uint64_t seal_time, uint64_t unique_id) override;
   Result Delete(ChunkObjectKey id) override;
   Result Trim(ChunkObjectKey id, uint64_t offset, uint64_t length) override;
+  Result TrimClusters(ChunkObjectKey id, std::span<const DiscardedPages> pages) override;
   Result ReadPage(ChunkObjectKey id, uint64_t index, Page& page, IoTrace* trace = nullptr) override;
   Result ReadPages(ChunkObjectKey id, uint64_t index, std::span<Page> pages, IoTrace* trace = nullptr,
                    IoDeadline deadline = {}) override;
@@ -45,6 +46,7 @@ class PhotonFileChunkFS final : public ChunkFS {
   const std::vector<RtcEvent>& CaptureRtcEvents();
 
  private:
+  Result PunchHoles(ChunkObjectKey id, std::span<const DiscardedPages> pages, bool clusters);
   Result PersistWriteSeqLimit(uint64_t upper) override;
   struct Impl;
   std::unique_ptr<Impl> impl_;

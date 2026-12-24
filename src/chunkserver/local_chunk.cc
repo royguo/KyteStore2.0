@@ -1528,6 +1528,21 @@ Result LocalChunkStore::Delete(std::uint64_t id, std::uint64_t unique_id) try {
 } catch (...) {
   return {Code::kInternal, {}};
 }
+Result ChunkFS::ValidateTrimPages(std::span<const DiscardedPages> pages, uint64_t full_pages, uint64_t interior_pages,
+                                  bool clusters) {
+  if (pages.empty()) return {Code::kInvalidArgument, "empty discard batch"};
+  uint64_t end = 0;
+  for (auto [first, count] : pages) {
+    constexpr auto n = kytestore::protocol::kReclaimClusterPages;
+    if (!count || first < end || first > full_pages || count > full_pages - first)
+      return {Code::kOutOfRange, "invalid or unordered discard pages"};
+    end = first + count;
+    if (end > interior_pages) return {Code::kInvalidArgument, "discard must preserve the final data page"};
+    if (clusters && ((first + 1) % n || count % n))
+      return {Code::kInvalidArgument, "discard cannot release a partial cluster"};
+  }
+  return {};
+}
 Result LocalChunkStore::Trim(uint64_t id, uint64_t unique_id, uint64_t offset, uint64_t length) {
   const auto range = kytestore::client::ValidateRange(offset, length);
   if (!range.ok()) return range;
@@ -1553,17 +1568,9 @@ Result LocalChunkStore::TrimPages(uint64_t id, uint64_t unique_id, std::span<con
   if (state.NeedsWriteRecovery()) return {Code::kConflict, "chunk writes require tail recovery"};
   // Validate the entire batch before touching storage, including the header shift and the
   // original sealed tail. Replaying a partial device completion is safe for this UID.
-  uint64_t end = 0;
-  for (auto [first, count] : pages) {
-    constexpr auto n = kytestore::protocol::kReclaimClusterPages;
-    if (!count || first < end || first > state.length / kPayloadBytes || count > state.length / kPayloadBytes - first)
-      return {Code::kOutOfRange, "invalid or unordered discard pages"};
-    end = first + count;
-    if (end > DiscardedPages::InteriorPages(state.length))
-      return {Code::kInvalidArgument, "discard must preserve the final data page"};
-    if (clusters && ((first + 1) % n || count % n))
-      return {Code::kInvalidArgument, "discard cannot release a partial cluster"};
-  }
+  result = ChunkFS::ValidateTrimPages(pages, state.length / kPayloadBytes, DiscardedPages::InteriorPages(state.length),
+                                      clusters);
+  if (!result.ok()) return result;
   // Keep the original whole-Chunk exclusion. The map entry stays stable while
   // other Chunks acquire or release their own guards during cooperative waits.
   const auto [slot, inserted] = trimming_.try_emplace(id, ActiveTrim{kytestore::SystemUtil::MonotonicMicros()});
@@ -1592,14 +1599,16 @@ Result LocalChunkStore::TrimPages(uint64_t id, uint64_t unique_id, std::span<con
   }
   guard.drained_us = waited ? kytestore::SystemUtil::MonotonicMicros() - slot->second.started_us : 0;
   effects.armed = true;
-  for (auto [first, count] : pages) {
-    result = clusters ? fs_.TrimClusters(state.Object(id), first * kPageBytes, count * kPageBytes)
-                      : fs_.Trim(state.Object(id), first * kPageBytes, count * kPageBytes);
-    if (clusters) RefreshDisk();  // Publish freed units even when the final durability barrier failed.
-    if (result.code == Code::kUnsupported) return result;
-    if (!result.ok()) return ClassifyFailure(id, state, std::move(result));
+  if (clusters) {
+    result = fs_.TrimClusters(state.Object(id), pages);
+    // Partial completion also changes allocation. Reconcile once, even if Flush failed.
+    RefreshDisk();
+  } else {
+    const auto [first, count] = pages.front();
+    result = fs_.Trim(state.Object(id), first * kPageBytes, count * kPageBytes);
   }
-  return {};
+  if (result.ok() || result.code == Code::kUnsupported) return result;
+  return ClassifyFailure(id, state, std::move(result));
 } catch (const std::bad_alloc&) {
   return {Code::kOutOfMemory, {}};
 } catch (...) {

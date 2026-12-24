@@ -7,6 +7,7 @@
 
 #include "chunkserver/spdk_chunk.h"
 #include "common/fault_injection.h"
+#include "ut/chunkserver/storage/trim_batch.h"
 #include "ut/common/file_io_mock.h"
 
 namespace kytestore::tests::spdk_mapping_fault {
@@ -67,33 +68,61 @@ int Entry(int argc, char** argv) {
     assert(fs.Trim(written, 0, kPageBytes).ok());
     assert(fs.ReadPage(written, 0, back).ok() && back == Page{});
     assert(fs.VerifyGarbage(written, true).code == Code::kConflict);  // Geometry changed even though the data are zero.
-    // Three real clusters: header and data, reclaimable middle, and retained tail.
+    CheckTrimBatch(fs, "spdk.flush");
+    // Physical clusters 1, 3 and 4 are removable. Keep 0, 2 and 5 intact.
     const ChunkObjectKey sparse{16, 117};
-    const ChunkCreateProfile thin{4U << 20, false};
-    assert(fs.Create(sparse, thin, 117).ok());
+    assert(fs.Create(sparse, {6U << 20, false}, 117).ok());
     constexpr auto cluster = RuntimeDefaults::kSpdkClusterBytes;
-    constexpr auto n = cluster / kPageBytes, start = cluster - kPageBytes;
-    for (auto page : {n - 2, n - 1, n, 2 * n - 2, 2 * n - 1}) assert(fs.WritePage(sparse, page, bytes).ok());
+    constexpr auto n = cluster / kPageBytes;
+    const DiscardedPages batch[] = {{n - 1, n}, {3 * n - 1, 2 * n}};
+    for (auto page : {n - 2, n - 1, 2 * n - 2, 2 * n - 1, 3 * n - 2, 3 * n - 1, 4 * n - 1, 5 * n - 2, 5 * n - 1})
+      assert(fs.WritePage(sparse, page, bytes).ok());
     assert(fs.SyncData(sparse).ok());
     DiskAllocationSpace initial, after;
     assert(fs.GetDiskAllocation(initial).ok() && initial.unit_bytes == cluster);
-    assert(fs.TrimClusters(sparse, 0, cluster).code == Code::kInvalidArgument);
-    assert(fs.TrimClusters(sparse, start, cluster - kPageBytes).code == Code::kInvalidArgument);
     const auto released = fs.GetIoResources().unmapped_bytes;
+    const auto check_space = [&](size_t freed) {
+      assert(fs.GetDiskAllocation(after).ok() && after.free_units == initial.free_units + freed);
+      assert(fs.GetIoResources().unmapped_bytes == released + freed * cluster);
+    };
+    // Invalid suffixes must never punch a valid prefix, even on direct backend calls.
+    for (auto bad : {DiscardedPages{3 * n, n}, DiscardedPages{3 * n - 1, n - 1}, batch[0],
+                     DiscardedPages{UINT64_MAX, n}, DiscardedPages{3 * n - 1, UINT64_MAX}}) {
+      const DiscardedPages invalid[] = {batch[0], bad};
+      assert(!fs.TrimClusters(sparse, invalid).ok());
+    }
     Once("spdk.cluster_unmap");
-    assert(!fs.TrimClusters(sparse, start, cluster).ok());
+    assert(!fs.TrimClusters(sparse, batch).ok());
     kytestore::fault::Reset();
-    assert(fs.GetDiskAllocation(after).ok() && after.free_units == initial.free_units);
-    Once("spdk.flush");
-    assert(!fs.TrimClusters(sparse, start, cluster).ok());
+    check_space(0);
+
+    // Fail at the start of the second run. No partial success or prefix Flush.
+    kytestore::fault::Configure(117, {{"spdk.cluster_unmap", 1000000, 1, 1}, {"spdk.flush"}});
+    auto result = fs.TrimClusters(sparse, batch);
+    assert(result.code == Code::kOutcomeUnknown && result.cause == Code::kIoError);
+    for (const auto& s : kytestore::fault::Snapshot()) assert(s.calls == (s.site == "spdk.flush" ? 0u : 2u));
     kytestore::fault::Reset();
-    assert(fs.TrimClusters(sparse, start, cluster).ok());
-    assert(fs.GetDiskAllocation(after).ok() && after.free_units == initial.free_units + 1);
-    assert(fs.GetIoResources().unmapped_bytes == released + cluster);
-    assert(fs.ReadPage(sparse, n - 2, back).ok() && back == bytes);
+    check_space(1);
     assert(fs.ReadPage(sparse, n - 1, back).ok() && back == Page{});
-    assert(fs.ReadPage(sparse, 2 * n - 2, back).ok() && back == Page{});
-    assert(fs.ReadPage(sparse, 2 * n - 1, back).ok() && back == bytes);
+    assert(fs.ReadPage(sparse, 3 * n - 1, back).ok() && back == bytes);
+
+    // A retry must finish the entire suffix before it reaches the only barrier.
+    Once("spdk.flush");
+    result = fs.TrimClusters(sparse, batch);
+    assert(result.code == Code::kOutcomeUnknown && result.cause == Code::kIoError);
+    kytestore::fault::Reset();
+    check_space(3);
+    for (int replay = 0; replay < 2; ++replay) {
+      kytestore::fault::Configure(118, {{"spdk.cluster_unmap"}, {"spdk.flush"}});
+      assert(fs.TrimClusters(sparse, batch).ok());
+      for (const auto& s : kytestore::fault::Snapshot()) assert(s.calls == (s.site == "spdk.flush" ? 1u : 0u));
+      kytestore::fault::Reset();
+      check_space(3);
+    }
+    for (auto page : {n - 2, 2 * n - 1, 3 * n - 2, 5 * n - 1})
+      assert(fs.ReadPage(sparse, page, back).ok() && back == bytes);
+    for (auto page : {n - 1, 2 * n - 2, 3 * n - 1, 4 * n - 1, 5 * n - 2})
+      assert(fs.ReadPage(sparse, page, back).ok() && back == Page{});
     assert(fs.Delete(sparse).ok());
     Once("spdk.delete_flush");
     assert(!fs.Delete(written).ok());

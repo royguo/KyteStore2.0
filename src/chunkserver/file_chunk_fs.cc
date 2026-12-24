@@ -87,18 +87,18 @@ class FileIo {
   // ExecuteLifecycle serializes these operations per store. Data IO stays on the owner.
   struct DurableTask {
     enum class Action { SyncCreated, SyncFile, Unlink, Trim, Reserve, RecoverTail, ReserveWriteSequence };
-    Action action;                  // File operation for the worker.
-    int fd;                         // File descriptor for the requested operation.
-    int directory_fd;               // Parent directory descriptor for namespace changes.
-    std::string filename;           // Relative file name for the operation.
-    Result result;                  // Final I/O status published to the submitter.
-    std::atomic<bool> done{false};  // Worker has finished accessing the task.
-    uint64_t offset = 0;            // File byte offset of the requested extent.
-    uint64_t length = 0;            // Size of the requested extent in bytes.
-    bool retryable_sync = false;    // Sync failure is eligible for another attempt.
-    std::string_view disk_id{};     // Stable disk identity used by identity operations.
-    std::string_view node_id{};     // Expected owning node identity.
-    uint64_t write_seq_upper = 0;   // Reserved upper bound of the page write sequence.
+    Action action;                            // File operation for the worker.
+    int fd;                                   // File descriptor for the requested operation.
+    int directory_fd;                         // Parent directory descriptor for namespace changes.
+    std::string filename;                     // Relative file name for the operation.
+    Result result;                            // Final I/O status published to the submitter.
+    std::atomic<bool> done{false};            // Worker has finished accessing the task.
+    std::span<const DiscardedPages> pages{};  // Borrowed until Execute joins the lifecycle worker.
+    uint64_t length = 0;                      // Size of the requested extent in bytes.
+    bool retryable_sync = false;              // Sync failure is eligible for another attempt.
+    std::string_view disk_id{};               // Stable disk identity used by identity operations.
+    std::string_view node_id{};               // Expected owning node identity.
+    uint64_t write_seq_upper = 0;             // Reserved upper bound of the page write sequence.
     static Result SyncFile(int fd) {
       KYTE_FAULT_RETURN("file.sync_data");
       int rc;
@@ -106,6 +106,22 @@ class FileIo {
         rc = ::fdatasync(fd);
       } while (rc < 0 && errno == EINTR);
       return rc < 0 ? IoUtil::Error("sync chunk data") : Result{};
+    }
+    Result PunchHoles() const {
+      bool changed = false;
+      for (const auto [first, count] : pages) {
+        if (::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (first + 1) * kPageBytes, count * kPageBytes) !=
+            0) {
+          const int error = errno;
+          auto failure = IoUtil::Error("discard chunk range");
+          if (changed || (error != EINVAL && error != EOPNOTSUPP && error != ENOSYS))
+            return UnknownMutation(std::move(failure));
+          return failure;
+        }
+        changed = true;
+      }
+      auto synced = SyncFile(fd);
+      return synced.ok() ? synced : UnknownMutation(std::move(synced));
     }
     static void Run(DurableTask* task) {
       try {
@@ -119,15 +135,7 @@ class FileIo {
           if (::fallocate(task->fd, FALLOC_FL_KEEP_SIZE, 0, task->length) != 0)
             task->result = IoUtil::Error("reserve chunk storage");
         } else if (task->action == Action::Trim) {
-          if (::fallocate(task->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, task->offset, task->length) != 0) {
-            const int error = errno;
-            task->result = IoUtil::Error("discard chunk range");
-            if (error != EINVAL && error != EOPNOTSUPP && error != ENOSYS)
-              task->result = UnknownMutation(std::move(task->result));
-          } else {
-            task->result = SyncFile(task->fd);
-            if (!task->result.ok()) task->result = UnknownMutation(std::move(task->result));
-          }
+          task->result = task->PunchHoles();
         } else if (task->action == Action::Unlink) {
           if (::unlinkat(task->directory_fd, task->filename.c_str(), 0) != 0 && errno != ENOENT)
             task->result = IoUtil::Error("unlink chunk");
@@ -516,6 +524,15 @@ Result PhotonFileChunkFS::Delete(ChunkObjectKey id) {
   return result;
 }
 Result PhotonFileChunkFS::Trim(ChunkObjectKey id, uint64_t offset, uint64_t length) {
+  if (!length || offset % kPageBytes || length % kPageBytes)
+    return {Code::kInvalidArgument, "invalid physical discard range"};
+  const DiscardedPages range{offset / kPageBytes, length / kPageBytes};
+  return PunchHoles(id, {&range, 1}, false);
+}
+Result PhotonFileChunkFS::TrimClusters(ChunkObjectKey id, std::span<const DiscardedPages> pages) {
+  return PunchHoles(id, pages, true);
+}
+Result PhotonFileChunkFS::PunchHoles(ChunkObjectKey id, std::span<const DiscardedPages> pages, bool clusters) {
   kytestore::tracing::StageTimer device(IoStage::StorageMeta);
   KYTE_FAULT_RETURN("file.trim");
   Impl::FilePin pin;
@@ -523,18 +540,15 @@ Result PhotonFileChunkFS::Trim(ChunkObjectKey id, uint64_t offset, uint64_t leng
   if (!result.ok()) return result;
   const int fd = pin.get();
   if (!impl_->discard_supported) return {Code::kInvalidArgument, "filesystem discard/hole detection unsupported"};
-  if (!length || offset % kPageBytes || length % kPageBytes)
-    return {Code::kInvalidArgument, "invalid physical discard range"};
-  constexpr uint64_t limit = std::numeric_limits<off_t>::max() - kPageBytes;
-  if (offset > limit || length > limit - offset) return {Code::kOutOfRange, "discard range overflow"};
-  offset += kPageBytes;
   struct stat st {};
   if (::fstat(fd, &st) != 0) return IoUtil::Error("stat before discard");
-  if (st.st_size < 0 || offset + length >= uint64_t(st.st_size))
+  if (st.st_size < static_cast<off_t>(2 * kPageBytes))
     return {Code::kOutOfRange, "discard must preserve final physical page"};
+  const auto physical_pages = static_cast<uint64_t>(st.st_size) / kPageBytes;
+  result = ValidateTrimPages(pages, physical_pages - 1, physical_pages - 2, clusters);
+  if (!result.ok()) return result;
   FileIo::DurableTask task{FileIo::DurableTask::Action::Trim, fd, impl_->directory_fd, {}, {}};
-  task.offset = offset;
-  task.length = length;
+  task.pages = pages;
   return impl_->ExecuteLifecycle(task);
 }
 Result PhotonFileChunkFS::Recover(MemoryLocalKV& kv, RecoveryStats& stats) {
