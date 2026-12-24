@@ -246,6 +246,8 @@ Run [optional ecosystem tests](../../plugin/neofs/tests/ecosystem/README.md) wit
 
 For Flink 2.3.1 FileSink, build the [optional NeoFS Flink adapter](../../plugin/neofs/bindings/flink/README.md) with `./plugin/neofs/test-ecosystem.sh --suite flink --build-only`. Load the resulting `neofs-flink.jar` alongside the matching `neofs-hadoop.jar` and JNI libraries on all Flink processes. Use a separate output directory per job. Other Hadoop clients only need the regular Java SDK.
 
+For combined Spark SQL and Iceberg or Flink and Paimon tests, run `./plugin/neofs/test-ecosystem.sh --suite spark-iceberg,flink-paimon`. This exercises interrupted table commits, NM takeover, handback and cold recovery on a disposable cluster. The [fault matrix](../../plugin/neofs/tests/ecosystem/README.md#table-commit-failures) explains the assertions and log files. Use the Flink 2.2.2 adapter built by the `flink-paimon` profile with the Paimon 2.1.1 connector.
+
 ## Read a training dataset
 
 Use [IngestFiles](../../plugin/neofs/README.md#ingesting-files) for bulk loading and [positioned reads](../../plugin/neofs/README.md#asynchronous-data-reads) for random samples. Reuse an open directory or file handle for repeated accesses to deep paths. Budget CPU and memory per SDK with `Options::resources`.
