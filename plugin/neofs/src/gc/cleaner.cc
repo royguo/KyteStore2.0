@@ -41,8 +41,14 @@ static Status Pick(Scan& scan, DataWindow& window, Journal& journal, bool force,
   return {};
 }
 
+struct Relocation {
+  uint64_t scanned = 0;   // Whole input records in bytes, including their reverse headers.
+  uint64_t copied = 0;    // Live payload bytes staged for relocation.
+  bool deferred = false;  // A retired inode still maps the source. No writes were staged.
+};
+
 static Status Move(const Scan& scan, const Config& config, Tables& t, DataLog& data, std::string_view chunk,
-                   uint64_t& scanned, uint64_t& copied, ChangedInodes* moved) {
+                   Relocation& work, ChangedInodes* moved) {
   RecordWindow window;
   if (!ParseWindow(chunk, config.shard, window)) return BadRecord();
   // Gather each distinct inode leaf in one bounded batch. Retain those
@@ -76,16 +82,27 @@ static Status Move(const Scan& scan, const Config& config, Tables& t, DataLog& d
       Payload current;
       auto s = files.Block(p.inode, f, p.index, current);
       if (!s.ok()) return s;
-      if (current.segment == scan.victim && current.offset == scan.offset + scanned + kDataHeader) {
-        auto bytes = chunk.substr(kDataHeader, p.length);
+      if (current.segment == scan.victim && current.offset == scan.offset + work.scanned + kDataHeader) {
         if (current.length != p.length) return BadRecord();
+        if (!f.nlink) {
+          // Unlinked readers and incomplete uploads still need their data.
+          // Only the durable queue can defer copying. The reaper checks all
+          // pins and removes mappings in its own edit, never from this scan.
+          const Record* retired;
+          if (auto status = t.Fetch(kRetiredFiles, NumberKey(p.inode), retired); !status.ok()) return status;
+          if (retired) {
+            work.deferred = true;
+            return {};
+          }
+        }
+        auto bytes = chunk.substr(kDataHeader, p.length);
         const auto n = writes.size();
         output[n] = current;
         writes.push_back({p.inode, p.index, bytes, &output[n]});
-        copied += p.length;
+        work.copied += p.length;
       }
     }
-    scanned += p.length + kDataHeader;
+    work.scanned += p.length + kDataHeader;
     chunk.remove_prefix(p.length + kDataHeader);
   }
   if (writes.empty()) return {};
@@ -153,7 +170,7 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
   UsageRecord usage;
   auto s = Usage(t, scan.victim, usage);
   if (!s.ok()) return s;
-  uint64_t scanned = 0, copied = 0;
+  Relocation work;
   if (usage.live) {
     if (scan.offset >= usage.end) return BadRecord();
     const auto range = usage.gaps.Window(scan.offset, usage.end, kScanBytes, UsageRecord::kMinSeek);
@@ -178,11 +195,19 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
       journal.Metrics().data_gc_read_bytes += scan.buffer.size();
     }
     auto bytes = std::string_view(scan.buffer).substr(scan.offset - scan.buffered_at, range.Size());
-    s = Move(scan, config, t, data, bytes, scanned, copied, moved);
+    s = Move(scan, config, t, data, bytes, work, moved);
     if (!s.ok()) return s;
+    if (work.deferred) {
+      // Do not advance past a still-referenced record or pin this victim
+      // across the backlog. A later pass will recheck the surviving mappings.
+      scan.victim = {};
+      scan.buffer.clear();
+      scan.another = true;
+      return {};
+    }
     s = Usage(t, scan.victim, usage);
     if (!s.ok()) return s;
-    if (usage.live && scan.offset + scanned >= usage.end) return BadRecord();
+    if (usage.live && scan.offset + work.scanned >= usage.end) return BadRecord();
   }
   // Live is exact, including each record header, and updated in the same
   // atomic edit as every extent. Dead segments require no payload reads.
@@ -193,9 +218,9 @@ static Status Stage(Progress& progress, const Config& config, Journal& journal, 
   s = t.Stage(config.capacity);
   if (!s.ok()) return s;
   pending.staged = true;
-  scan.offset += scanned;
-  journal.Metrics().data_gc_scanned += scanned;
-  journal.Metrics().data_gc_bytes += copied;
+  scan.offset += work.scanned;
+  journal.Metrics().data_gc_scanned += work.scanned;
+  journal.Metrics().data_gc_bytes += work.copied;
   if (!usage.live) {
     progress.staged = {1, usage.end};
     data.Evict(scan.victim);

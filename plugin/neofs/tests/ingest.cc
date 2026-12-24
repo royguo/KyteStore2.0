@@ -328,8 +328,10 @@ void LargeUnlink() {
     owner.disk.faults = {};
     owner.Reopen();
     auto after = Get(owner);
-    CHECK(after.pending_unlinks == 1);
-    CHECK(queued.data_live_bytes - after.data_live_bytes == (durable ? 256 * (kMaxFileBytes + kDataHeader) : 0));
+    // All four extents fit in a single edit. An unacknowledged sync can
+    // leave the whole edit durable, never just a subset of the mappings.
+    CHECK(after.pending_unlinks == (durable ? 0u : 1u));
+    CHECK(after.data_live_bytes == (durable ? 0 : queued.data_live_bytes));
     owner.Expire();
     CHECK(!Get(owner).pending_unlinks && !Get(owner).data_live_bytes);
     for (auto seg : owner.disk.data_ids) CHECK(!owner.disk.objects.contains(seg));
@@ -397,19 +399,147 @@ void PartialVictims() {
   run({Op::Maintain});
   for (auto seg : disk.data_ids) CHECK(!disk.objects.contains(seg));
 }
+// A long contiguous run and a sparse tail with a short last record must
+// cost exactly one WAL edit. A different inode in the same Blob must survive.
+void WholeRuns() {
+  Owner owner(16u << 20);
+  owner.Run({Op::Create, kRoot, "victim"});
+  for (unsigned i = 0; i < 24; ++i) owner.Run({Op::Append, kRoot, "victim", 0, std::string(kChunk, 'a')});
+  owner.Run({Op::Create, kRoot, "keep", 0, std::string(kMaxFileBytes, 'b')});
+  owner.Run({Op::PWrite, kRoot, "victim", (1ull << 38) + 11, "tail"});
+  owner.Run({Op::Unlink, kRoot, "victim"});
+  auto before = Get(owner);
+  CHECK(before.pending_unlinks == 1 && before.data_segments == 1);
+  owner.Run({Op::Maintain});
+  auto after = Get(owner);
+  CHECK(!after.pending_unlinks && after.syncs == before.syncs + 1);
+  CHECK(after.data_live_bytes == kMaxFileBytes + kDataHeader);
+  CHECK(!after.data_gc_read_bytes && !after.data_gc_bytes && after.data_syncs == before.data_syncs);
+  owner.Reopen();
+  owner.Run({Op::Maintain, kRoot, "", 0, "", 1});
+  owner.Reopen();
+  CHECK(owner.Run({Op::Read, kRoot, "keep"}).data == std::string(kMaxFileBytes, 'b'));
+  owner.Run({Op::Lookup, kRoot, "victim"}, KYTESTORE_NOT_FOUND);
+}
+
+// Sparse, unmergeable runs exercise the exact batch boundary, both with
+// and without an inode-resident prefix. Crash before or after WAL durability.
+void FragmentedRetirement() {
+  constexpr uint64_t stride = kMaxFileBytes + kDataHeader;
+  for (unsigned count : {255, 256, 257, 513}) {
+    for (bool durable : {false, true}) {
+      Owner owner(8u << 20);
+      owner.Run({Op::Create, kRoot, "f"});
+      for (unsigned i = 0; i < count; ++i)
+        owner.Run({Op::PWrite, kRoot, "f", (2 * i + (count & 1)) * kMaxFileBytes, std::string(kMaxFileBytes, 'x')});
+      owner.Run({Op::Unlink, kRoot, "f"});
+      owner.Run({Op::Create, kRoot, "f", 0, std::string(kMaxFileBytes, 'y')});
+      owner.disk.faults.fail_sync = !durable;
+      owner.disk.faults.lose_sync = durable;
+      Reply ignored;
+      CHECK(!owner.Apply({Op::Maintain}, ignored).ok());
+      owner.disk.faults = {};
+      owner.Reopen();
+      auto left = durable ? count - std::min(256u, count) : count;
+      for (;;) {
+        auto stats = Get(owner);
+        CHECK(stats.pending_unlinks == (left ? 1u : 0u));
+        CHECK(stats.data_live_bytes == (left + 1) * stride);
+        CHECK(owner.Run({Op::Read, kRoot, "f"}).data == std::string(kMaxFileBytes, 'y'));
+        if (!left) break;
+        owner.Run({Op::Maintain});
+        owner.Reopen();
+        left -= std::min(256u, left);
+      }
+    }
+  }
+}
+
+// Even a few extent keys may touch many cold catalog rows. The last source
+// stays reachable across a restart after the first bounded edit.
+void ManySourceBlobs() {
+  constexpr uint64_t packed = 8 * (kMaxFileBytes + kDataHeader);
+  Owner owner(packed);
+  owner.Run({Op::Create, kRoot, "runs"});
+  for (unsigned i = 0; i < 65; ++i) owner.Run({Op::Append, kRoot, "runs", 0, std::string(8 * kMaxFileBytes, 'r')});
+  CHECK(Get(owner).data_segments == 65);
+  owner.Run({Op::Unlink, kRoot, "runs"});
+  owner.Run({Op::Maintain});
+  owner.Reopen();
+  CHECK(Get(owner).pending_unlinks == 1 && Get(owner).data_live_bytes == packed);
+  owner.Run({Op::Maintain});
+  CHECK(!Get(owner).pending_unlinks && !Get(owner).data_live_bytes);
+  for (int i = 0; i < 4; ++i) owner.Run({Op::Maintain});
+  CHECK(!Get(owner).data_segments && !Get(owner).data_gc_read_bytes);
+}
+
+// Pause GC after reading the first window, then queue a file in the next
+// window. The fairness turn must not copy it or retire the shared source.
+void RetireDuringScan() {
+  Owner owner(8u << 20);
+  for (unsigned i = 0; i < gc::kReleaseTurns; ++i) {
+    auto name = std::to_string(i);
+    owner.Run({Op::Create, kRoot, name});
+    owner.Run({Op::Truncate, kRoot, name, 3 * (1u << 20)});
+  }
+  owner.Run({Op::Create, kRoot, "pin"});
+  for (int i = 0; i < 3; ++i) owner.Run({Op::Append, kRoot, "pin", 0, std::string(kChunk, 'a' + i)});
+  owner.Run({Op::Create, kRoot, "victim"});
+  for (int i = 0; i < 5; ++i) owner.Run({Op::Append, kRoot, "victim", 0, std::string(kChunk, 'z')});
+  owner.Run({Op::Create, kRoot, "hole", 0, std::string(kMaxFileBytes, 'd')});
+  owner.Run({Op::Unlink, kRoot, "hole"});
+  OpenToken h;
+  CHECK(DecodeHandle(owner.Run({Op::OpenFile, kRoot, "pin"}).data, h));
+  owner.Run({Op::Unlink, kRoot, "pin"});
+  // An unlinked but open file remains movable and readable.
+  owner.Run({Op::Maintain, kRoot, "", 0, "", 1});
+  auto moved = Get(owner).data_gc_bytes;
+  CHECK(moved == gc::kMaxRecords * kMaxFileBytes);
+  for (unsigned i = 0; i < gc::kReleaseTurns; ++i) owner.Run({Op::Unlink, kRoot, std::to_string(i)});
+  owner.Run({Op::Unlink, kRoot, "victim"});
+  owner.Run({Op::Create, kRoot, "victim", 0, "replacement"});
+  for (unsigned i = 0; i < gc::kReleaseTurns; ++i) owner.Run({Op::Maintain});
+  auto before = Get(owner);
+  CHECK(before.pending_unlinks == 1);
+  owner.Run({Op::Maintain});
+  auto held = Get(owner);
+  CHECK(held.pending_unlinks == 1 && held.data_gc_bytes == moved && held.data_live_bytes == before.data_live_bytes);
+  CHECK(held.data_gc_read_bytes > before.data_gc_read_bytes);
+  owner.Reopen();
+  for (int i = 0; i < 6; ++i) owner.Run({Op::Maintain, kRoot, "", 0, "", 1});
+  owner.Reopen();
+  CHECK(!Get(owner).pending_unlinks && Get(owner).data_live_bytes == 192 * (kMaxFileBytes + kDataHeader));
+  CHECK(owner.Run({Op::Read, kRoot, "victim"}).data == "replacement");
+  Request read{Op::PRead, h.inode, "_", 0, "", kChunk};
+  read.direct = true;
+  read.token = h.token;
+  for (unsigned i = 0; i < 3; ++i) {
+    read.destination = i * kChunk;
+    CHECK(owner.Run(read).data == std::string(kChunk, 'a' + i));
+  }
+  read.op = Op::CloseFile;
+  read.destination = read.limit = 0;
+  owner.Run(read);
+  CHECK(!Get(owner).data_live_bytes);
+}
+
 void UnlinkBacklog() {
   Owner owner;
-  for (unsigned i = 0; i < 14; ++i) {
+  // Each file now fits in one edit. Keep a genuine backlog across the
+  // reserved cleaner turn, with unrelated whole Blobs ready to unlink.
+  constexpr auto count = gc::kReleaseTurns + 4;
+  for (unsigned i = 0; i < count; ++i) {
     auto name = std::to_string(i);
     owner.Run({Op::Create, kRoot, name});
     for (unsigned block = 0; block < 5; ++block)
       owner.Run({Op::Append, kRoot, name, 0, std::string(kChunk, char(i + 1))});
     owner.Run({Op::Unlink, kRoot, name});
   }
-  CHECK(Get(owner).pending_unlinks == 14);
-  for (unsigned i = 0; i < 17; ++i) CHECK(owner.Run({Op::Maintain}).data == "more");
+  CHECK(Get(owner).pending_unlinks == count);
+  for (unsigned i = 0; i <= gc::kReleaseTurns; ++i) CHECK(owner.Run({Op::Maintain}).data == "more");
   auto busy = Get(owner);
-  CHECK(busy.pending_unlinks > 0 && busy.data_gc_retired + busy.data_gc_pending > 0);
+  CHECK(busy.pending_unlinks == 4 && busy.data_gc_retired + busy.data_gc_pending > 0);
+  CHECK(!busy.data_gc_bytes);
   owner.Reopen();
   for (unsigned i = 0; i < 64; ++i) owner.Run({Op::Maintain});
   auto done = Get(owner);
@@ -752,6 +882,10 @@ int main() {
   UploadLimits();
   PackedTransfer();
   MixedDispatch();
+  WholeRuns();
+  FragmentedRetirement();
+  ManySourceBlobs();
+  RetireDuringScan();
   UnlinkBacklog();
   GrowingVictim();
   GroupBytes();

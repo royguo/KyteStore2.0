@@ -18,8 +18,10 @@ class ExtentIndex {
   Status Find(const FileExtent& first, uint64_t block, FileExtent& result);
   // Remove [begin, end) in block units, preserving the untouched sides.
   // Each removed slice retains its exact physical range for GC accounting.
-  Status Cut(FileExtent& first, uint64_t begin, uint64_t end, std::vector<FileExtent>& removed,
-             size_t limit = SIZE_MAX);
+  Status Cut(FileExtent& first, uint64_t begin, uint64_t end, std::vector<FileExtent>& removed);
+  // Drain a retired inode by whole extents. The caller stages the inode and
+  // usage rows in the same edit. A bounded scan includes one lookahead row.
+  Status Drain(FileExtent& first, uint64_t size, size_t limit, std::vector<FileExtent>& removed, bool& complete);
   // Insert into a hole left by Cut or beyond EOF. The old logical end
   // bounds the successor probe so that appends never look ahead.
   Status Insert(FileExtent& first, FileExtent incoming, uint64_t old_end, std::optional<uint64_t> append_begin = {});

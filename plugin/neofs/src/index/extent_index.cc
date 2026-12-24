@@ -1,6 +1,7 @@
 #include "index/extent_index.h"
 
 #include <iterator>
+#include <set>
 
 namespace neofs {
 static Status InvalidExtent() { return Error(KYTESTORE_CORRUPTION); }
@@ -91,16 +92,13 @@ Status ExtentIndex::Set(FileExtent& first, const FileExtent& extent) {
   return {};
 }
 
-Status ExtentIndex::Cut(FileExtent& first, uint64_t begin, uint64_t end, std::vector<FileExtent>& removed,
-                        size_t limit) {
-  if (begin >= end || !limit) return {};
+Status ExtentIndex::Cut(FileExtent& first, uint64_t begin, uint64_t end, std::vector<FileExtent>& removed) {
+  if (begin >= end) return {};
   auto cut = [&](FileExtent old) -> Status {
     const auto left = std::max(begin, old.block);
-    const auto stop = std::min(end, old.End());
-    if (left >= stop) return InvalidExtent();
-    const auto right = left + std::min<uint64_t>(limit, stop - left);
+    const auto right = std::min(end, old.End());
+    if (left >= right) return InvalidExtent();
     removed.push_back(old.Slice(left, right));
-    limit -= right - left;
     Status s;
     if (old.block < left)
       s = Set(first, old.Slice(old.block, left));
@@ -129,16 +127,53 @@ Status ExtentIndex::Cut(FileExtent& first, uint64_t begin, uint64_t end, std::ve
       begin = prior.End();
     }
   }
-  if (!limit || begin >= end || end <= 1) return {};
+  if (begin >= end || end <= 1) return {};
   std::vector<std::pair<uint64_t, std::string>> rows;
-  auto s = tables_.Scan(kExtents, id_, std::max<uint64_t>(1, begin), rows, limit, end - 1);
+  auto s = tables_.Scan(kExtents, id_, std::max<uint64_t>(1, begin), rows, SIZE_MAX, end - 1);
   if (!s.ok()) return s;
   for (auto& [start, bytes] : rows) {
     FileExtent old;
     if (start < begin || !old.Decode(start, bytes)) return InvalidExtent();
     s = cut(old);
-    if (!s.ok() || !limit) return s;
+    if (!s.ok()) return s;
     begin = old.End();
+  }
+  return {};
+}
+
+Status ExtentIndex::Drain(FileExtent& first, uint64_t size, size_t limit, std::vector<FileExtent>& removed,
+                          bool& complete) {
+  // One long run costs one usage update, regardless of the number of data
+  // blocks. Bound scattered catalog reads separately from extent tombstones.
+  constexpr size_t kMaxCatalogRows = 64;
+  if (!limit || limit == SIZE_MAX || !removed.empty() || first.block || !first.Fits(size)) return InvalidExtent();
+  complete = true;
+  std::set<SegmentId> sources;
+  auto next = first.End();
+  if (first.length) {
+    removed.push_back(first);
+    sources.insert(first.segment);
+    first = {};
+  }
+  std::vector<std::pair<uint64_t, std::string>> rows;
+  if (auto s = tables_.Scan(kExtents, id_, 0, rows, limit - removed.size() + 1); !s.ok()) return s;
+  for (const auto& [block, bytes] : rows) {
+    FileExtent run;
+    if (!block || block < next || !run.Decode(block, bytes) || !run.Fits(size)) return InvalidExtent();
+    if (removed.size() == limit || (sources.size() == kMaxCatalogRows && !sources.contains(run.segment))) {
+      complete = false;
+      break;
+    }
+    sources.insert(run.segment);
+    removed.push_back(run);
+    next = run.End();
+    if (auto s = tables_.Drop(kExtents, id_, block); !s.ok()) return s;
+  }
+  if (sources.size() > 1) {
+    std::vector<Position> keys;
+    keys.reserve(sources.size());
+    for (auto id : sources) keys.push_back(NumberKey(id.low, id.high));
+    return tables_.Prefetch(kDataCatalog, keys);
   }
   return {};
 }

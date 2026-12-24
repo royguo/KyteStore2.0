@@ -47,6 +47,42 @@ static void Arithmetic() {
   CHECK(!decoded.Decode(1, large.Encode()));  // The record headers also consume space.
 }
 
+// Validate the lookahead before staging a prefix. A malformed next row
+// must not let a previous extent release an overlapping physical range.
+static void DrainBounds() {
+  Config c;
+  Memory disk;
+  Journal journal(c, disk);
+  Parents parents(0);
+  OK(journal.Recover(parents, {}));
+  constexpr Inode id = 19ULL << 16;
+  constexpr Inode neighbor = 20ULL << 16;
+  journal.AdvanceTo(50);
+  for (uint64_t block : {0, 1, 4, 5}) {
+    Tables edit(journal);
+    auto row = RunAt(block, kBlock);
+    OK(edit.Put(kExtents, id, block, row.Encode()));
+    OK(edit.Put(kExtents, neighbor, block, row.Encode()));
+    FileExtent first = RunAt(0, 2 * kBlock);
+    std::vector<FileExtent> removed;
+    bool complete = false;
+    ExtentIndex index(edit, id);
+    auto s = index.Drain(first, 5 * kBlock, 1, removed, complete);
+    if (block != 4) {
+      CHECK(s.code == KYTESTORE_CORRUPTION);  // Reserved key, overlap or beyond EOF.
+      continue;
+    }
+    OK(s);
+    CHECK(!complete && !first.length && removed.size() == 1 && removed[0] == RunAt(0, 2 * kBlock));
+    removed.clear();
+    OK(index.Drain(first, 5 * kBlock, 1, removed, complete));
+    CHECK(complete && removed.size() == 1 && removed[0] == row);
+    std::string bytes;
+    OK(edit.Get(kExtents, neighbor, block, bytes));
+    CHECK(bytes == row.Encode());
+  }
+}
+
 static Reply Execute(FileSystem& fs, const Request& request) {
   Reply out;
   fs.Attach(request);
@@ -700,6 +736,7 @@ static void AcrossLeaves(bool cache) {
 
 int main() {
   neofs::test::Arithmetic();
+  neofs::test::DrainBounds();
   neofs::test::AppendBoundary();
   neofs::test::QueuedWrites();
   neofs::test::QueueBarriers();

@@ -99,6 +99,10 @@ def exercise(args, work):
             row = json.loads(check.stdout.strip().splitlines()[-1])
             event("fsck", point=point, code=check.returncode, **row)
             check_inspection(check.returncode, row, point == "live", point == "abandoned")
+            if point == "during_reap" and row.get("retired") != 1:
+                raise RuntimeError(f"missed interrupted retirement: {row}")
+            if point == "offline" and args.interrupt_reap and row.get("retired") != 0:
+                raise RuntimeError(f"retirement did not drain after restart: {row}")
 
         def finish(**summary):
             # Verify refusal with active leases, then check both published
@@ -379,6 +383,8 @@ def main():
     parser.add_argument("--segments", type=int, default=4)
     parser.add_argument("--disk-mib", type=int, default=1024)
     parser.add_argument("--deltas", choices=("on", "off"), default="on")
+    parser.add_argument("--interrupt-reap", action="store_true",
+                        help="kill the owner mid-retirement and verify hard links and a reused name after restart")
     parser.add_argument("--interrupt-ingest", action="store_true",
                         help="also kill an owner with concurrent imports pending and reconcile all names")
     parser.add_argument("--read-failover", choices=("off", "on", "healthy"),
@@ -417,6 +423,8 @@ def main():
     if not 0 <= args.writer_rounds <= 16 or (args.writer_rounds and
             (args.stream_rounds or not 1 << 20 <= args.segment_bytes <= 4 << 20)):
         parser.error("use 1..16 writer rounds, 1..4 MiB segments and no stream rounds")
+    if args.interrupt_reap and not args.stream_rounds:
+        parser.error("--interrupt-reap requires --stream-rounds")
     if args.interrupt_ingest and not args.stream_rounds:
         parser.error("--interrupt-ingest requires --stream-rounds")
     if not 0 <= args.stream_rounds <= 10000:
