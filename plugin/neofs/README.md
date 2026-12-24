@@ -1,6 +1,6 @@
 # NeoFS plugin
 
-NeoFS provides [native and HDFS-style interfaces](#client-contract) in C++ and C on the public KyteStore Blob SDK. Both accept absolute paths, relative paths and qualified NeoFS URIs. The native interface also provides reusable directory handles, bulk ingest, sparse files and asynchronous IO. An NM is a NeoFS MetaServer process. The plugin has no mount daemon, VFS adapter or WEKA wire compatibility.
+NeoFS provides [native and HDFS-style interfaces](#client-contract) in C++ and C on the public KyteStore Blob SDK. Both accept absolute paths, relative paths and qualified NeoFS URIs. The native interface also provides reusable directory handles, bulk ingest, sparse files and asynchronous IO. An NM is a NeoFS MetaServer process. The optional [Linux FUSE client](../../docs/guides/plugin-neofs.md#mount-neofs-on-linux) exposes basic file IO through a mountpoint.
 
 ## Build and run
 
@@ -14,6 +14,8 @@ From the repository root, with a matching SDK installed under `output/release/sd
 ./build.sh --plugin neofs
 ```
 
+Add `--with-fuse` to build `neofs_mount` with pkg-config and libfuse3 development files (3.10 or later). Only the mount executable links libfuse3.
+
 Add `--with-java` for the [optional Hadoop Java SDK](bindings/java/README.md). It installs `java/neofs-hadoop.jar`, `lib/libneofs_java.so` and a runnable directory listing example. The native build has no JDK dependency.
 
 The driver requires Git, CMake 3.20+, Ninja, Python 3, Boost headers (`libboost-dev` on Ubuntu), a C11 compiler and a C++20 compiler matching the Blob SDK runtime on Linux. It initializes the pinned [Folly submodule](third_party/folly) on first use. The NM links only the [container support sources](third_party/folly.sources). Applications using the installed C or C++ SDK need neither Folly nor Boost headers.
@@ -25,6 +27,7 @@ output/neofs/
 ├── bin/neofs_metaserver
 ├── bin/neofs_doctor
 ├── bin/neofs_fsck
+├── bin/neofs_mount          # --with-fuse
 ├── share/licenses/neofs/folly/LICENSE
 ├── include/neofs/
 │   ├── sdk.h
@@ -36,6 +39,7 @@ output/neofs/
 │   │   ├── directory.h
 │   │   ├── batch.h
 │   │   └── statistics.h
+│   ├── posix/file.h
 │   ├── hdfs/
 │   │   ├── filesystem.h
 │   │   ├── types.h
@@ -566,13 +570,15 @@ The SDK uses the current local routing snapshot. It discards a late reply if the
 
 ### POSIX compatibility
 
-The [WEKA Linux client](https://docs.weka.io/weka-system-overview/weka-client-and-mount-modes) exposes a mounted filesystem with selectable page cache modes. NeoFS applications call the native C++ or C SDK directly. Applications that require an ordinary Linux mount cannot use this SDK unchanged.
+The optional [FUSE client](bindings/fuse) mounts an existing namespace in the foreground. Use [`--mount-target=~/neofs`](../../docs/guides/plugin-neofs.md#mount-neofs-on-linux) to select an empty directory. The mount supports directory traversal, creation and removal, atomic rename, unlink, regular file IO, append, truncate, `copy_file_range`, sparse seeks, mtime, file and directory sync, and `statfs`. The table below describes the broader **native SDK**, including operations outside the mount's first release.
+
+The [POSIX file adapter](src/adapters/posix/file.cc) uses shared file handles. It checks the inode observed at lookup before truncating an existing file. Directory lookups bind a child handle from the same SDK result. A lookup alone holds no lease. An open after an external rename can fail with `ESTALE` or `ENOENT`. After open, IO uses the leased handle. An uncertain write returns `EIO` without replay.
 
 | POSIX area | SDK support | What full support requires |
 | --- | --- | --- |
 | Open, close and `fcntl` flags | Creation, exclusive open, truncation, access modes, append, `Dup`, `GetFileFlags` and `SetAppend`. The opening SDK renews live handles by default. | Numeric file descriptors, `dup2`, `dup3` and close-on-exec need a process descriptor table. |
-| File IO and synchronization | Sequential, positioned, vectored and sparse IO. Writes wait for publication. File and directory barriers check the relevant owners. | Applications must order concurrent calls and reconcile ambiguous writes. There is no filesystem-wide snapshot or global write barrier. |
-| Name lookup and iteration | Qualified, relative and absolute paths, directory handles, opaque positions, named temporary objects and hash-ordered listings. Rename requires explicit `kReplace` for replacement. | Removing or replacing striped directories needs a distributed emptiness check and invalidation of cached directory identities. |
+| File IO and synchronization | Sequential, positioned, vectored and sparse IO. Shared handle writes wait for publication. File and directory barriers check the relevant owners. | Applications must order concurrent calls and reconcile ambiguous writes. There is no filesystem-wide snapshot or global write barrier. |
+| Name lookup and iteration | Qualified, relative and absolute paths, directory handles, opaque positions, named temporary objects and hash-ordered listings. Rename requires explicit `kReplace` for replacement. | The mount does not exchange two names or replace a striped directory. |
 | Links and special files | Regular files, directories and hard links to regular files, including across shards. | Symbolic links need a stored target and bounded path traversal including dangling links. FIFOs, devices and sockets need a host runtime. |
 | File attributes and `xattr` | `Stat` returns name, inode, type, length, link count, creation time and modification time. `FStat` uses the open inode and leaves its name empty. | Access time, change time, extended attributes and precise modification times on striped directories are unavailable. |
 | Permissions, ownership and [ACLs](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client) | The SDK checks handle access modes. `Exists` only checks presence. | `access`, `chmod`, `chown` and `umask` require trusted caller identities, persistent mode bits and checks by the owner on every access path. |
@@ -1241,6 +1247,8 @@ plugin/neofs/test-chaos.sh build-release-libcxx-ut --report /tmp/neofs-chaos.jso
 plugin/neofs/tests/sanitize.sh
 plugin/neofs/tests/sanitize.sh --thread
 ```
+
+With `--with-fuse`, run `./plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --fuse-only --limited` on a Linux host that allows FUSE mounts. Add `--installed` to use the installed mount and NM. The [mount test](tests/fuse/smoke.py) creates an isolated filesystem, seeds it through the SDK, checks directory edits, open files across replacement and unlink, space reporting and sparse IO across unmount and remount, reads the result through a fresh SDK and runs offline fsck. Mount failures fail this test. The regular build runs its unit tests without mounting.
 
 The [six-shard takeover test](tests/integration/takeover.py) measures the same surviving NM while its assignment changes from two shards to three, back to two and finally to six. It limits this process to one Blob IO worker. Each round checks direct SDK reads, requests file contents from the NM across multiple Data Blobs and removes striped directories. The test compares Linux thread counts and checks that the shared runtime completed more work in each round without rejecting a task.
 

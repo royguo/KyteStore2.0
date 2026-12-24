@@ -1,6 +1,6 @@
 # Use the NeoFS plugin
 
-NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). It provides a native C++ client, a C ABI, an optional [Java SDK](#use-the-java-sdk) and [HDFS-style adapters](../../plugin/neofs/README.md#hdfs-adapter). Applications link the SDK and do not need a mount. One NeoFS MetaServer (NM) can manage several logical shards. The KyteStore MetaServer (MS) still manages Blobs and the leases used to publish shard heads.
+NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). It provides a native C++ client, a C ABI, an optional [Java SDK](#use-the-java-sdk) and [HDFS-style adapters](../../plugin/neofs/README.md#hdfs-adapter). Linux applications can also use the optional [FUSE mount](#mount-neofs-on-linux). One NeoFS MetaServer (NM) can manage several logical shards. The KyteStore MetaServer (MS) still manages Blobs and the leases used to publish shard heads.
 
 ## Architecture
 
@@ -136,9 +136,53 @@ A new directory defaults to the number of distinct NMs in the SDK's cached CO me
 
 For many temporary files, interleave the preferred shard IDs as above and choose a formatted shard count divisible by the planned NM count. Then a default-width directory reaches every NM while all preferred owners are present. To override the width, use `client.MkdirAll("/job/staging", {.stripe_count = 6})` in C++, `neofs_mkdir_all(c, "/job/staging", 6)` in C or `fs.mkdirs(new Path("/job/staging"), 6)` on Java `NeoFileSystem`. A width of 1 keeps entries on one shard. Repeating an idempotent mkdir leaves the existing placement intact.
 
+## Mount NeoFS on Linux
+
+Use a running, already formatted NeoFS filesystem. The mount never runs `mkfs`. Build against the matching Blob SDK with pkg-config and libfuse3 development headers (3.10 or later). On Debian or Ubuntu install `pkg-config`, `libfuse3-dev` and `fuse3`. Check that the mounting user can access `/dev/fuse` and run `fusermount3`. Containers must also permit FUSE mounts.
+
+From the repository root, start the mount in the foreground using the [example namespace](#start-a-filesystem). Choose an empty directory owned by the mounting user. For a remote cluster, replace the Coordinator address and add `--ip` with the client's reachable IPv4 address.
+
+```sh
+./build_plugins.sh --plugin neofs --with-fuse
+mkdir -p "$HOME/neofs"
+output/neofs/bin/neofs_mount --coordinator=127.0.0.1:9000 --namespace=10 \
+  --cpus=2 --memory-mib=256 --mount-target=~/neofs
+```
+
+`--mount-target` is required. The client expands a leading `~/` using `HOME`. For a path with spaces, quote the argument, for example `--mount-target="$HOME/NeoFS data"`. Use `--check-config` to validate options offline. A live mount requires an existing empty directory.
+
+Wait for `NeoFS mounted`. In a second terminal, confirm the mount before creating a private scratch directory. The commands remove only the sample and its empty directory.
+
+```sh
+cd "$HOME/neofs" && mountpoint -q . || exit 1
+work="sample-$$"
+mkdir "$work" || exit 1
+printf 'NeoFS\n' > "$work/file"
+printf 'append\n' >> "$work/file"
+mv "$work/file" "$work/saved"
+cat "$work/saved"
+ls -l "$work"
+df -h .
+rm "$work/saved"
+rmdir "$work"
+cd "$HOME"
+fusermount3 -u "$HOME/neofs"
+```
+
+Expect two lines, `NeoFS` and `append`. Unmounting stops the foreground client. To check persistence, keep the sample until after a second mount. If mounting fails with `Operation not permitted`, check the host's mount policy. The presence of `/dev/fuse` alone is insufficient.
+
+| Operation | Behavior |
+| --- | --- |
+| Directory and file names | `mkdir` inherits the SDK's shard placement. `mknod` accepts regular files only. `rmdir` removes only empty directories. Removing or replacing a file keeps already open descriptors valid. |
+| Rename and move | A single SDK rename publishes the move, including across shards. Linux `RENAME_NOREPLACE` refuses an existing target. Exchange, whiteout and replacement of a striped directory are unsupported. |
+| File IO | Positioned IO, append, truncate, `copy_file_range`, sparse `SEEK_DATA` and `SEEK_HOLE`, file and directory sync. Range copies can return a short count after 256 KiB. Advance by the returned count until EOF or completion. Regular-file modification timestamps use milliseconds. Ordinary `touch` updates mtime. Explicit atime is unsupported. |
+| Space | `df` shows the soft logical capacity and estimated headroom in 4 KiB units. No configured limit yields zero block counts. Incomplete or stale reports return an error. The SDK may reuse complete reports for up to 30 seconds. |
+
+Use a trusted namespace. This single-user mount reports owner-only modes. It has no permission changes, link creation, extended attributes, distributed locks or shared writable mappings. Coordinate concurrent writers with readers. The foreground dispatcher processes one FUSE request at a time and uses direct IO with no kernel writeback or SDK extent caching. A large write can span multiple 256 KiB requests. Check `fsync` and close errors before publishing files. See [POSIX compatibility](../../plugin/neofs/README.md#posix-compatibility).
+
 ## Use the HDFS adapter
 
-Include `<neofs/hdfs/filesystem.h>` and pass an open native client to `neofs::sdk::hdfs::FileSystem`. The adapter shares the client's connections, working directory and leases. In C, include `<neofs/c/hdfs.h>` and pass the same `neofs_client_t*` to both API families. No Java connector, HDFS wire service or POSIX mount is installed.
+Include `<neofs/hdfs/filesystem.h>` and pass an open native client to `neofs::sdk::hdfs::FileSystem`. The adapter shares the client's connections, working directory and leases. In C, include `<neofs/c/hdfs.h>` and pass the same `neofs_client_t*` to both API families. These adapters use the native SDK directly. They require neither a mount nor an HDFS wire service.
 
 **HDFS `Create` overwrites by default.** The example rejects accidental replacement and requires an existing parent for the job directory. It assumes a fresh job name. A failed write or close can leave an output behind. Inspect it before retrying.
 

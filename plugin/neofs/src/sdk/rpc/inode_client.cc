@@ -941,6 +941,17 @@ Status InodeClient::Append(Inode p, std::string_view n, std::string_view data, u
 Status InodeClient::SetTimes(Inode p, std::string_view name, uint64_t time) const {
   return impl_ ? impl_->Component({Op::SetTimes, p, name, time}) : Error(KYTESTORE_CLOSED);
 }
+Status InodeClient::SetModificationTime(Inode file, uint64_t modified) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  auto ticket = impl_->admission.Try(Impl::kCallBytes);
+  if (!ticket) return impl_->Reject();
+  // Use the same direct RPC as a cross-shard SetTimes redirect. Resolving the
+  // old name again could change the timestamp of a replacement inode.
+  Request edit{Op::SetTimes, file, "_", modified};
+  edit.direct = true;
+  Reply reply;
+  return impl_->Call(static_cast<uint16_t>(file), edit, reply);
+}
 Status InodeClient::Truncate(Inode p, std::string_view n, uint64_t size, bool shrink_only) const {
   return impl_ ? impl_->Component({Op::Truncate, p, n, size, {}, 0, shrink_only ? kShrinkOnly : 0})
                : Error(KYTESTORE_CLOSED);

@@ -159,6 +159,10 @@ Call the accessor after initialization and before closing the instance. It reads
 
 For the C accessors, first query with a null buffer and zero capacity. The required byte count includes the trailing NUL. Blob returns `KYTESTORE_OK` on the size query and NeoFS returns `KYTESTORE_OUT_OF_RANGE` in keeping with its text API. Allocate that size and repeat the call. The RocksDB plugin reports its own open options and the resolved MANIFEST limit. The application controls access to embedded client diagnostics. The metrics endpoints continue to serve counters only.
 
+## Check a NeoFS mount
+
+The [Linux mount](plugin-neofs.md#mount-neofs-on-linux) uses the SDK's registered Coordinator, namespace, peer and resource settings. `--namespace-id` is an alias for `--namespace` (default 1). Specify the directory with `--mount-target=~/neofs` or an explicit path. The program expands a leading `~/` using the mounting user's absolute `HOME`. It rejects positional paths and `~user`. Run `output/neofs/bin/neofs_mount --coordinator=127.0.0.1:9000 --cpus=2 --memory-mib=256 --mount-target=~/neofs --dump-config=json` to inspect the resolved path and resource plan offline. Only a live mount checks that the directory exists and is empty.
+
 ## Size KiteCache
 
 Set `KiteCacheOptions::resources` to the per-handle CPU budget, total managed memory and physical CS RPC ceiling. Use `KiteCache::PlanResources` before connecting and `GetResourcePlan` after opening. The [KiteCache sizing guide](plugin-kitecache.md#size-one-kitecache-instance) explains the shared RocksDB cache, borrowed SDK accounting and optional Linux process limits.

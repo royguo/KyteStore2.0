@@ -1,0 +1,30 @@
+#pragma once
+
+#include <cerrno>
+#include <new>
+
+#include "mount.h"
+
+namespace neofs::mount {
+inline Mount& State(fuse_req_t req) { return *static_cast<Mount*>(fuse_req_userdata(req)); }
+
+// No C++ exception may escape a libfuse callback.
+template <auto Fn>
+struct Request;
+template <typename... Args, void (*Fn)(fuse_req_t, Args...)>
+struct Request<Fn> {
+  static void Run(fuse_req_t req, Args... args) noexcept {
+    try {
+      Fn(req, args...);
+    } catch (const std::bad_alloc&) {
+      fuse_reply_err(req, ENOMEM);
+    } catch (...) {
+      fuse_reply_err(req, EIO);
+    }
+  }
+};
+
+struct stat Attributes(const FileInfo& info);
+fuse_entry_param Entry(const FileInfo& info);
+void InstallDirectoryOps(fuse_lowlevel_ops& ops);
+}  // namespace neofs::mount

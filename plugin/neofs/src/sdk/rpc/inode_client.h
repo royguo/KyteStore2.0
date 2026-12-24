@@ -52,6 +52,7 @@ class InodeClient {
   Status PWrite(Inode parent, std::string_view name, uint64_t offset, std::string_view bytes) const;
   Status Append(Inode parent, std::string_view name, std::string_view bytes, uint64_t& offset) const;
   Status SetTimes(Inode parent, std::string_view name, uint64_t modified) const;
+  Status SetModificationTime(Inode file, uint64_t modified) const;
   Status Truncate(Inode parent, std::string_view name, uint64_t size, bool shrink_only = false) const;
   Status GetWriterLease(Inode parent, std::string_view name, WriterLease& out) const;
   Status RecoverLease(Inode parent, std::string_view name, Inode inode, uint64_t grant) const;

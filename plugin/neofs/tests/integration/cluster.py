@@ -21,7 +21,7 @@ from takeover import exercise_takeover
 from inspection_checks import check_inspection
 
 
-def exercise(core, build, work, shards, installed, limited=False):
+def exercise(core, build, work, shards, installed, limited=False, fuse=False):
     with ExitStack() as stack:
         pg = stack.enter_context(TemporaryPostgres())
         env = stack.enter_context(private_database(pg.env))
@@ -77,6 +77,8 @@ def exercise(core, build, work, shards, installed, limited=False):
             # A six-way stripe has over 100 files per owner. Make each
             # owner's batch span several Data Blobs even on the first read.
             mkfs += ["--capacity-bytes=4096", "--segment-bytes=262144", "--segments=32"]
+        if fuse:
+            mkfs.append("--capacity-bytes=67108864")  # Verify the soft limit through statvfs.
         if shards == 1:
             mkfs.append("--segment-bytes=65536")
         if shards == 2:
@@ -254,6 +256,16 @@ def exercise(core, build, work, shards, installed, limited=False):
             return
 
         owner = start()
+        if fuse:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fuse"))
+            from smoke import check_mount
+            other = start(1)
+            binary = prefix / "bin/neofs_mount" if installed else build / "neofs_mount"
+            check_mount(binary, build / "neofs_fuse_probe", cluster.address, work, env)
+            stop(other)
+            stop(owner)
+            inspect(0, "clean", shards)
+            return
         if shards == 4:
             owners = [owner, *(start(i) for i in range(1, shards))]
             report = probe("fixed-write")
@@ -392,10 +404,12 @@ def exercise(core, build, work, shards, installed, limited=False):
 
 if __name__ == "__main__":
     core, build = [Path(p).resolve() for p in sys.argv[1:3]]
-    for count in ((2,) if "--tail-only" in sys.argv[3:] else (6,) if "--takeover-only" in sys.argv[3:] else (1, 2, 4, 6)):
+    fuse = "--fuse-only" in sys.argv[3:]
+    counts = (2,) if fuse or "--tail-only" in sys.argv[3:] else (6,) if "--takeover-only" in sys.argv[3:] else (1, 2, 4, 6)
+    for count in counts:
         with tempfile.TemporaryDirectory(prefix="neofs-") as tmp:
             try:
-                exercise(core, build, Path(tmp), count, "--installed" in sys.argv[3:], "--limited" in sys.argv[3:])
+                exercise(core, build, Path(tmp), count, "--installed" in sys.argv[3:], "--limited" in sys.argv[3:], fuse)
             except BaseException:
                 for path in sorted(Path(tmp).glob("*.log")):
                     print(path.name, path.read_text(errors="replace")[-1000:], file=sys.stderr)
