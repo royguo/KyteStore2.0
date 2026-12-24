@@ -18,8 +18,8 @@ static constexpr std::string_view names[] = {"unknown",       "lookup",       "l
                                              "coordinate",    "seek_extent",  "get_writer_lease",
                                              "recover_lease", "sync_tokens",  "freeze_directory",
                                              "allocate_data", "inspect_data", "publish_data",
-                                             "release_data"};
-static_assert(std::size(names) == static_cast<size_t>(Op::ReleaseData) + 1);
+                                             "release_data",  "symlink",      "readlink"};
+static_assert(std::size(names) == static_cast<size_t>(kLastOperation) + 1);
 
 // ENOENT and conflicts are ordinary filesystem responses. Keep the existing
 // all-error series intact and expose service faults separately for alerting.

@@ -8,9 +8,17 @@
 
 namespace neofs::mount {
 void Mount::Remember(const FileInfo& info, Inode parent, const DirectoryHandle& directory) {
-  auto containing = nodes.at(parent).directory;
-  auto& node = nodes[info.inode];
-  node = {containing, directory, parent, info.name, node.lookups + 1};
+  Remember(info, parent, directory, nodes.at(parent).directory);
+}
+void Mount::Remember(const FileInfo& info, Inode parent, const DirectoryHandle& directory,
+                     const DirectoryHandle& containing) {
+  // Allocate the name before changing the lookup table, including on a failed PLUS reply.
+  Node next{containing, directory, parent, info.name, 1};
+  auto [it, inserted] = nodes.try_emplace(info.inode, std::move(next));
+  if (!inserted) {
+    next.lookups += it->second.lookups;
+    it->second = std::move(next);
+  }
 }
 void Mount::Forget(Inode id, uint64_t count) {
   auto it = nodes.find(id);
@@ -33,8 +41,9 @@ int Mount::Run(const char* path) {
   nodes.emplace(FUSE_ROOT_ID, Node{root, root, FUSE_ROOT_ID, "/", 1});
 
   const auto ops = Operations();
-  const auto options =
+  std::string options =
       "-odefault_permissions,fsname=neofs,subtype=neofs,max_read=" + std::to_string(sdk::kMaxRangeBytes);
+  if (immutable) options += ",ro";
   fuse_args args = FUSE_ARGS_INIT(0, nullptr);
   int result = 1;
   if (fuse_opt_add_arg(&args, "neofs_mount") == 0 && fuse_opt_add_arg(&args, options.c_str()) == 0) {
@@ -43,6 +52,17 @@ int Mount::Run(const char* path) {
         if (fuse_session_mount(session, path) == 0) {
           std::fprintf(stderr, "NeoFS mounted at %s (foreground, direct IO)\n", path);
           const int rc = fuse_session_loop(session);
+          // SDK completions still own fuse_req_t and issue exactly one reply,
+          // even when the connection closes before the read finishes.
+          reads.Drain();
+          const auto stats = client.GetClientStats();
+          std::fprintf(stderr,
+                       "NeoFS mount read_peak=%u read_limit=%u grouped_reads=%llu read_groups=%llu "
+                       "queue_rejected=%llu\n",
+                       reads.Peak(), reads.Limit(), (unsigned long long)stats.grouped_reads,
+                       (unsigned long long)stats.read_groups, (unsigned long long)stats.queue_rejected);
+          std::fprintf(stderr, "NeoFS mount readdirplus_entries=%llu lookup=%llu getattr=%llu\n",
+                       (unsigned long long)plus_entries, (unsigned long long)lookups, (unsigned long long)getattr);
           fuse_session_unmount(session);
           if (rc == 0 || rc == SIGINT || rc == SIGTERM) result = 0;
         }

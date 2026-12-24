@@ -180,12 +180,23 @@ static Status ValidateWrites(const Request& r, uint16_t shard, uint16_t count) {
 }
 Status Validate(const Request& r, uint16_t shard, uint16_t count) {
   if (!count || shard >= count || !r.parent || r.op < Op::Lookup || r.op == Op::FreezeDirectory ||
-      r.op > Op::ReleaseData)
+      r.op > kLastOperation)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.locate && !CanLocate(r.op)) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
-  if (r.op >= Op::AllocateData) {
+  if (r.op == Op::Symlink || r.op == Op::ReadLink) {
+    if (!ValidName(r.name) || !ValidDirectory(r.parent, count) || r.token || r.limit || r.stripe_count ||
+        !r.batch.empty() || r.input_size || (!r.direct && Route(r.parent, r.name, count) != shard))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (r.op == Op::Symlink)
+      return !r.direct && !r.destination && ValidLinkTarget(r.Bytes()) ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
+    if (!r.Bytes().empty() ||
+        (r.direct && (!Sequence(r.parent) || IsStriped(r.parent) || static_cast<uint16_t>(r.parent) != shard)))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (DataOperation(r.op)) {
     if (r.limit && (r.limit != kDeferred || r.parent != kRoot)) return Error(KYTESTORE_INVALID_ARGUMENT);
     if (!ValidDirectory(r.parent, count) || r.direct || r.token || r.stripe_count || r.destination || !r.name.empty() ||
         !r.batch.empty() || r.Bytes().size() > kMaxRangeBytes || ((r.op == Op::AllocateData) != r.Bytes().empty()))
@@ -518,7 +529,7 @@ bool DecodePeerRequest(std::string_view bytes, Request& r) { return DecodeFrame(
 // The caller validates the row identity. Only a batch may omit an inode.
 static void EncodeAttributes(Encoder& e, const Entry& x) {
   e.U64(x.inode);
-  e.U8(x.directory);
+  e.U8(x.symlink ? 2 : x.directory);
   e.U64(x.size);
   e.U32(x.nlink);
   e.U64(x.creation_time_ms);
@@ -526,14 +537,16 @@ static void EncodeAttributes(Encoder& e, const Entry& x) {
 }
 static bool DecodeAttributes(Decoder& d, Entry& x) {
   x.inode = d.U64();
-  auto dir = d.U8();
-  x.directory = dir != 0;
+  auto kind = d.U8();
+  x.directory = kind == 1;
+  x.symlink = kind == 2;
   x.size = d.U64();
   x.nlink = d.U32();
   x.creation_time_ms = static_cast<int64_t>(d.U64());
   x.modification_time_ms = static_cast<int64_t>(d.U64());
-  return dir <= 1 && x.size <= INT64_MAX && (!dir || (!x.size && !x.nlink)) && x.creation_time_ms >= -1 &&
-         x.modification_time_ms >= -1;
+  return kind <= 2 && x.size <= INT64_MAX && (!x.directory || (!x.size && !x.nlink)) &&
+         (!x.symlink || (x.nlink && x.size && x.size <= sdk::kMaxSymlinkBytes && !IsStriped(x.inode))) &&
+         x.creation_time_ms >= -1 && x.modification_time_ms >= -1;
 }
 std::string EncodeReply(const Reply& r, kytestore_status_t status, bool reusable) {
   Encoder e;

@@ -38,6 +38,7 @@ class ReadQueue {
   ReadResult WaitPoint(DirectoryRef parent, std::string_view name, uint64_t offset, uint32_t length, bool whole);
   ReadResult WaitHandle(OpenToken handle, uint64_t offset, uint32_t length);
   std::future<ReadResult> Handle(OpenToken handle, uint64_t offset, uint32_t length);
+  void Handle(OpenToken handle, uint64_t offset, uint32_t length, Client::ReadCallback done);
   std::future<ReadBatchResult> Files(DirectoryRef parent, const std::vector<std::string>& names, ReadOrder order);
   std::future<ReadBatchResult> Ranges(DirectoryRef parent, const std::vector<RangeInput>& ranges);
 
@@ -69,8 +70,8 @@ class ReadQueue {
     std::vector<RangeInput> ranges;                     // Explicit extent window, in caller order.
     ReadOrder order = ReadOrder::kInput;                // Whole-file window packing.
     uint64_t weight = 0;                                // Input reservation including the request, path and promise.
-    std::variant<Waiter*, std::promise<ReadResult>, std::promise<ReadBatchResult>>
-        completion;                 // A blocking caller or an owned promise.
+    std::variant<Waiter*, std::promise<ReadResult>, std::promise<ReadBatchResult>, Client::ReadCallback>
+        completion;                 // A blocking caller, owned promise or completion callback.
     std::optional<uint32_t> key;    // Single known shard, or the shared key for unresolved and multi-shard reads.
     std::unique_ptr<ReadRpc> rpc;   // Only the first job owns a suspended group.
     Status status;                  // Final status staged until admission has been released.

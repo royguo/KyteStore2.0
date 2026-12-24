@@ -41,6 +41,8 @@ class InodeClient {
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryLayout layout) const;
   Status GetDirectoryShards(Inode parent, std::vector<uint16_t>& out) const;
+  Status Symlink(Inode parent, std::string_view name, std::string_view target, Entry& out) const;
+  Status ReadLink(Inode parent, std::string_view name, std::string& target, Inode expected) const;
   Status CreateFile(Inode parent, std::string_view name, Entry& out, std::string_view data = {}) const;
   Status ShardFor(Inode parent, std::string_view name, uint16_t& shard) const;
   Status ResolveName(Inode parent, std::string_view name, Entry& out) const;

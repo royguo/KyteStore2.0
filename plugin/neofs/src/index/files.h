@@ -9,11 +9,12 @@ namespace neofs {
 // order, so a sparse write allocates no metadata for the intervening hole.
 template <class Bytes>
 struct BasicFile {
-  uint64_t size = 0;   // Logical EOF in bytes, bounded by INT64_MAX.
-  Times times{};       // Shared by all names of this inode.
-  Bytes small;         // Inode-resident content when nonempty.
-  FileExtent first{};  // Contiguous range starting at block zero. Empty for inline files or leading holes.
-  uint32_t nlink = 1;  // Visible names. Zero while uploading, open after unlink, or awaiting bounded deletion.
+  uint64_t size = 0;     // Logical EOF in bytes, bounded by INT64_MAX.
+  Times times{};         // Shared by all names of this inode.
+  Bytes small;           // Inode-resident content when nonempty.
+  FileExtent first{};    // Contiguous range starting at block zero. Empty for inline files or leading holes.
+  uint32_t nlink = 1;    // Visible names. Zero while uploading, open after unlink, or awaiting bounded deletion.
+  bool symlink = false;  // Type 3. The immutable target is always in small, regardless of the file inline limit.
   uint64_t Blocks() const { return (size + kMaxFileBytes - 1) / kMaxFileBytes; }
   std::string Encode() const;
   bool Decode(std::string_view bytes);
@@ -34,7 +35,10 @@ class Files {
   };
   Status Install(Inode, File&, std::span<const DataLog::Pending>, uint64_t end, bool replace,
                  std::optional<uint64_t> append_begin = {});
-  Status Assign(std::span<const Contents> input, Op operation);
+  // Validate each name before grouping overwrites. The returned metadata
+  // borrows its contents from the edit, only until Assign replaces that row.
+  Status PrepareReplacement(Inode id, FileView& image);
+  Status Assign(std::span<const Contents> input, Op operation, std::span<FileView> originals = {});
   Status Write(Inode inode, File& f, uint64_t offset, std::string_view data);
   Status WriteMany(Inode inode, File& f, std::span<const BatchItem> ranges);
   Status WriteAligned(Inode inode, File& f, const components::WritePlan& plan);

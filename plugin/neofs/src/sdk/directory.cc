@@ -78,6 +78,14 @@ Status Client::ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry) 
     return {};
   });
 }
+Status Client::ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry, DirectoryHandle& child) const {
+  auto status = ReadDir(stream, entry);
+  if (status.ok()) {
+    child = {};
+    if (entry && entry->directory) BindDirectory(entry->inode, child);
+  }
+  return status;
+}
 Status Client::TellDir(const DirectoryStream& stream, DirectoryPosition& out) const {
   if (!stream.limit_) return Error(KYTESTORE_CLOSED);
   return impl_->At(stream.directory_, [&](Inode id) {

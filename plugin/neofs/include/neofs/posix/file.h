@@ -20,8 +20,12 @@ class File {
   int Create(const DirectoryHandle& parent, std::string_view name, int flags);
   int Open(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags);
   Inode Id() const { return handle_.inode; }  // Zero before open or after close.
+  bool ReadOnly() const;  // Access mode captured at open, independent of flags on individual FUSE requests.
   int Stat(FileInfo& out) const;
   int Read(int64_t offset, size_t count, std::string& data) const;
+  // Serialize Close and mutations after all outstanding callbacks. Returns
+  // a positive errno without invoking done for invalid submissions.
+  int ReadAsync(int64_t offset, size_t count, Client::ReadCallback done) const;
   int Write(int64_t offset, std::string_view data);
   // At most one SDK read/write pair per call. A short count leaves the next range to the caller.
   int CopyRangeTo(int64_t from, File& target, int64_t to, size_t count, size_t& copied) const;

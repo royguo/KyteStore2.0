@@ -190,7 +190,8 @@ Status Index::Stage(const Edits& edits, const std::set<RowKey>& directories, con
   for (auto& [key, row] : edits) {
     if (Internal(key.directory) != NumericKey(key.position.name) ||
         (row && (row->embedded != Internal(key.directory) || (!row->embedded && !row->data.empty()) ||
-                 (row->embedded && (row->inode != key.directory || row->directory || row->Size() > kMaxFileBytes)))))
+                 (row->embedded &&
+                  (row->inode != key.directory || row->directory || row->Size() > MetadataLimit(key.directory))))))
       return Bad();
     // Two length fields precede each WAL row. A directory binding adds
     // the table, parent, hash, inode and kind beside the original name.

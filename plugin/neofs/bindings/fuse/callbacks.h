@@ -25,6 +25,6 @@ struct Request<Fn> {
 };
 
 struct stat Attributes(const FileInfo& info);
-fuse_entry_param Entry(const FileInfo& info);
+fuse_entry_param Entry(const FileInfo& info, double ttl);
 void InstallDirectoryOps(fuse_lowlevel_ops& ops);
 }  // namespace neofs::mount

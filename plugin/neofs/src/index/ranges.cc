@@ -127,6 +127,10 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
       item.status = Error(KYTESTORE_NOT_FOUND);
       continue;
     }
+    if (f.symlink) {
+      item.status = Error(KYTESTORE_UNSUPPORTED);
+      continue;
+    }
     item.entry.size = f.size;
     item.entry.nlink = f.nlink;
     f.times.Describe(item.entry);

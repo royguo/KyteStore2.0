@@ -153,6 +153,22 @@ static void VerifyCatalog() {
   CHECK(state.creates == 1 && state.publishes == 1 && !state.unlinks && state.releases == 1);
   CHECK(info.filesystem_id == kObject.low && info.segment_bytes == c.capacity && info.version == format::kVersion);
   const auto good = info;
+  CHECK(good.symbolic_links);
+  auto plain = info;
+  plain.symbolic_links = false;
+  FilesystemInfo restored;
+  OK(format::Decode(format::Encode(plain), {kObject.high, kObject.low}, 1, restored));
+  CHECK(restored == plain);
+  Config old = c;
+  OK(format::Resolve(old, {}, restored));
+  CHECK(!old.symbolic_links);
+  state.object = format::Encode(plain);
+  OK(format::Initialize(sdk, c, restored));
+  CHECK(restored == plain && state.object == format::Encode(plain));
+  state.object = format::Encode(good);
+  auto invalid = format::Encode(info);
+  invalid[8] |= 2;
+  CHECK(format::Decode(invalid, {kObject.high, kObject.low}, 1, restored).code == KYTESTORE_UNSUPPORTED);
   auto legacy = format::Encode(info);
   legacy[6] = 21;  // Previous on-disk NM journal.
   FilesystemInfo mismatch;

@@ -61,6 +61,11 @@ enum Table : Inode {
   kDirectoryTimes,
   kWritingBlobs
 };
+// The longest Linux link target needs room for EOF, type, two timestamps
+// and a link count. Preserve the existing ceiling for other metadata tables.
+inline constexpr size_t MetadataLimit(Inode table) {
+  return table == kInodes ? sdk::kMaxSymlinkBytes + 32 : kMaxFileBytes;
+}
 inline bool Internal(Inode id) { return id >= kInodes && id <= kWritingBlobs; }
 inline bool NumericKey(std::string_view key) { return key.size() == 17 && !key.front(); }
 inline uint64_t NumberAt(std::string_view name, size_t start) {

@@ -12,7 +12,8 @@ namespace neofs::sdk {
 using Status = kytestore::Status;
 using Inode = uint64_t;
 
-inline constexpr size_t kMaxPathBytes = 4096;  // Including slashes, excluding any string terminator.
+inline constexpr size_t kMaxPathBytes = 4096;                  // Including slashes, excluding any string terminator.
+inline constexpr size_t kMaxSymlinkBytes = kMaxPathBytes - 1;  // Linux PATH_MAX includes the terminating NUL.
 inline constexpr uint32_t kMaxFileBytes =
     4096;  // Whole-file IO bound and extent block size. Ingest supports larger inputs.
 inline constexpr uint32_t kMaxRangeBytes = 256u << 10;  // Max bytes in a single positioned or append request.
@@ -41,6 +42,7 @@ struct FilesystemInfo {
   uint32_t rpc_merge_filesize_upper_limit =
       kDefaultRpcMergeFileSizeUpperLimit;  // Largest file in bytes eligible for RPC merging, set at mkfs.
   uint64_t capacity_bytes = 0;             // Advisory logical file byte limit set at mkfs. Zero means unbounded.
+  bool symbolic_links = false;             // The immutable superblock permits typed, inode-resident link targets.
   bool operator==(const FilesystemInfo&) const = default;
 };
 
@@ -104,12 +106,14 @@ struct FileInfo {
   bool IsStriped() const;  // Whether this directory has a fixed distributed layout.
   std::string name;        // Final component, "/" for root, or empty for FStat on an open handle.
   Inode inode = 0;         // Stable across moves, including cross-shard rename. Zero means unset.
-  bool directory = false;  // True for directories, false for regular files.
+  bool directory = false;  // True for directories. Mutually exclusive with symlink.
   uint64_t size = 0;       // File length in bytes, zero for directories.
   uint32_t nlink = 0;      // Regular-file names. Zero for directories and handles surviving the last unlink.
   int64_t creation_time_ms = kTimeUnavailable;      // Unix milliseconds. Unavailable on the implicit root.
   int64_t modification_time_ms = kTimeUnavailable;  // Unix milliseconds. Unavailable on striped directories.
+  bool symlink = false;  // The final component is a symbolic link. Size is its target length in bytes.
   void CopyAttributes(const FileInfo& other) {
+    symlink = other.symlink;
     size = other.size;
     nlink = other.nlink;
     creation_time_ms = other.creation_time_ms;

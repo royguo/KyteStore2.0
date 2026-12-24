@@ -213,6 +213,7 @@ Status FileSystem::DataRequest(const Request& r, Reply& out, ChangedInodes* publ
       }
       auto s = files.Load(row.inode, file);
       if (!s.ok()) return s;
+      if (file.symlink) return Error(KYTESTORE_UNSUPPORTED);
       if (ingest && (file.nlink || file.size != slice.offset)) return Error(KYTESTORE_OFFSET_MISMATCH);
       Basis current;
       s = DescribeEdges(files, file, op, row, current);
@@ -228,8 +229,9 @@ Status FileSystem::DataRequest(const Request& r, Reply& out, ChangedInodes* publ
     };
     auto s = resolve();
     if (inspect) return s;
-    if (!s.ok() && ((s.code != KYTESTORE_BUSY && s.code != KYTESTORE_ALREADY_EXISTS && s.code != KYTESTORE_CLOSED &&
-                     s.code != KYTESTORE_NOT_FOUND && s.code != KYTESTORE_CONFLICT)))
+    if (!s.ok() && !(replace_batch && s.code == KYTESTORE_UNSUPPORTED) &&
+        ((s.code != KYTESTORE_BUSY && s.code != KYTESTORE_ALREADY_EXISTS && s.code != KYTESTORE_CLOSED &&
+          s.code != KYTESTORE_NOT_FOUND && s.code != KYTESTORE_CONFLICT)))
       return s;
     result.status = s;
     Layout layout;

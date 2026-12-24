@@ -1,40 +1,59 @@
-"""Exercise the real Linux mount on the cluster runner's disposable namespace."""
+"""Exercise the Linux mount on the cluster runner's disposable namespace."""
+from contextlib import contextmanager
+from pathlib import Path
 import os
 import subprocess
+import sys
 import time
 
 
-def check_mount(binary, probe, address, work, env):
-    directory = work / "mnt"
-    directory.mkdir()
+@contextmanager
+def mounted(binary, address, work, env, phase, name, immutable=False):
+    directory = work / name
+    directory.mkdir(exist_ok=True)
+    target = f"~/{name}" if phase == "write" else str(directory)
+    args = [binary, f"--coordinator={address}", "--cpus=2", "--memory-mib=256", f"--mount-target={target}"]
+    if immutable:
+        args.append("--immutable-dataset=true")
+    with (work / f"mount-{phase}.log").open("w") as output:
+        proc = subprocess.Popen(args, stdout=output, stderr=output, env={**env, "HOME": str(work)})
+        try:
+            deadline = time.monotonic() + 30
+            while not os.path.ismount(directory):
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("NeoFS mount failed. Check /dev/fuse and fusermount3 permissions.")
+                time.sleep(.05)
+            yield directory
+            subprocess.run(["fusermount3", "-u", directory], check=True, timeout=15)
+            if proc.wait(timeout=15) != 0:
+                raise RuntimeError("mount process failed during shutdown")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if os.path.ismount(directory):
+                subprocess.run(["fusermount3", "-uz", directory], check=True, timeout=15)
 
+
+def check_mount(binary, probe, address, work, env):
     def check(phase, target):
         subprocess.run([probe, phase, target], check=True, timeout=90, env=env)
 
     check("seed", address)
-    for phase in ("write", "remount"):
-        with (work / f"mount-{phase}.log").open("w") as output:
-            target = "~/mnt" if phase == "write" else str(directory)
-            args = [binary, f"--coordinator={address}", "--cpus=2", "--memory-mib=256", f"--mount-target={target}"]
-            proc = subprocess.Popen(args, stdout=output, stderr=output, env={**env, "HOME": str(work)})
-            try:
-                deadline = time.monotonic() + 30
-                while not os.path.ismount(directory):
-                    if proc.poll() is not None or time.monotonic() >= deadline:
-                        raise RuntimeError("NeoFS mount failed. Check /dev/fuse and fusermount3 permissions.")
-                    time.sleep(.05)
-                check(phase, directory)
-                subprocess.run(["fusermount3", "-u", directory], check=True, timeout=15)
-                if proc.wait(timeout=15) != 0:
-                    raise RuntimeError("mount process failed during shutdown")
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
-                if os.path.ismount(directory):
-                    subprocess.run(["fusermount3", "-uz", directory], check=True, timeout=15)
+    for phase in ("write", "remount", "immutable"):
+        with mounted(binary, address, work, env, phase, "mnt", phase == "immutable") as directory:
+            check(phase, directory)
     check("verify", address)
+
+
+def check_training(binary, address, work, env):
+    # The training subprocess exits before unmount so that every worker,
+    # mmap and duplicated descriptor has released its kernel references.
+    script = Path(__file__).with_name("training.py")
+    with mounted(binary, address, work, env, "producer", "producer") as left:
+        with mounted(binary, address, work, env, "consumer", "consumer") as right:
+            subprocess.run([sys.executable, script, left, right], env=env, check=True, timeout=360)

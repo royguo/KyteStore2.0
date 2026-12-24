@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include "warmup.h"
 #include "workload.h"
 
 namespace neofs::sdk::bench {
@@ -116,6 +117,14 @@ void Workload::Paths(const std::string& prefix) {
     Entry e;
     Verify(s.CreateFile(paths[i], e, value_), "create by path");
   });
+  const auto deadline = Clock::now() + std::chrono::seconds(10);
+  Verify(InitialSpaceReports([&](SpaceUsage& u) { return clients_.front()->GetSpaceUsage(u, 0); },
+                             [&] {
+                               if (Clock::now() >= deadline) return false;
+                               std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                               return true;
+                             }),
+         "initial space reports");
   Phase(
       "StatFS", 1,
       [&](Client& s, size_t) {
@@ -308,6 +317,12 @@ void Workload::Paths(const std::string& prefix) {
   Phase("TellDir", n, [&](Client& s, size_t i) { Verify(s.TellDir(walks[i], positions[i]), "save cursor"); });
   Phase("SeekDir", n, [&](Client& s, size_t i) { Verify(s.SeekDir(walks[i], positions[i]), "restore cursor"); });
   Phase("RewindDir", n, [&](Client& s, size_t i) { Verify(s.RewindDir(walks[i]), "rewind"); });
+  Phase("ReadDir.child", n, [&](Client& s, size_t i) {
+    std::optional<FileInfo> entry;
+    DirectoryHandle child;
+    Verify(s.ReadDir(walks[i], entry, child), "directory entry and child handle");
+    Require(entry && entry->directory == (child != DirectoryHandle{}), "listed child identity");
+  });
   Phase("CloseDir", n, [&](Client& s, size_t i) { Verify(s.CloseDir(walks[i]), "close walk"); });
   Phase("OpenDir.handle", n,
         [&](Client& s, size_t i) { Verify(s.OpenDir(resolved[i], walks[i]), "walk from handle"); });
@@ -349,6 +364,33 @@ void Workload::Paths(const std::string& prefix) {
   std::vector<FileHandle> handles(n);
   Phase("OpenFile.path", n, [&](Client& s, size_t i) { Verify(s.OpenFile(paths[i], handles[i]), "open by path"); });
   for (auto h : handles) Verify(clients_.front()->CloseFile(h), "release file");
+  FilesystemInfo format;
+  Verify(clients_.front()->GetFilesystemInfo(format), "link support");
+  if (format.symbolic_links) {
+    Phase("Symlink.path", n, [&](Client& s, size_t i) {
+      FileInfo info;
+      Verify(s.Symlink("item", dirs[i] + "/link", info), "create symbolic link by path");
+      Require(info.symlink && info.size == 4, "link attributes");
+    });
+    Phase("ReadLink.path", n, [&](Client& s, size_t i) {
+      std::string target;
+      Verify(s.ReadLink(dirs[i] + "/link", target), "read symbolic link by path");
+      Require(target == "item", "link target");
+    });
+    for (auto dir : resolved) Verify(clients_.front()->Unlink(dir, "link"), "remove symbolic link");
+    std::vector<Inode> links(n);
+    Phase("Symlink.name", n, [&](Client& s, size_t i) {
+      FileInfo info;
+      Verify(s.Symlink("missing", resolved[i], "link", info), "create dangling link by name");
+      links[i] = info.inode;
+    });
+    Phase("ReadLink.name", n, [&](Client& s, size_t i) {
+      std::string target;
+      Verify(s.ReadLink(resolved[i], "link", target, links[i]), "read dangling link by name");
+      Require(target == "missing", "dangling target");
+    });
+    for (auto dir : resolved) Verify(clients_.front()->Unlink(dir, "link"), "remove dangling link");
+  }
   Phase("Link.path", n, [&](Client& s, size_t i) { Verify(s.Link(paths[i], moved[i]), "link by path"); });
   for (auto& link : moved) Verify(clients_.front()->Unlink(link), "remove alias");
   Phase("Rename.path", n, [&](Client& s, size_t i) { Verify(s.Rename(paths[i], moved[i]), "rename by path"); });
@@ -574,6 +616,15 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     auto read = s.PReadAsync(handles[i], 0, value_.size() + 1).get();
     Verify(read.status, "async handle read");
     Require(read.data == expected, "async handle bytes");
+  });
+  Phase("PReadAsync.callback", count_ * passes_, [&](Client& s, size_t i) {
+    std::promise<ReadResult> reply;
+    auto result = reply.get_future();
+    Verify(s.PReadAsync(handles[i], 0, value_.size() + 1, [&](ReadResult r) { reply.set_value(std::move(r)); }),
+           "submit callback read");
+    auto read = result.get();
+    Verify(read.status, "callback read");
+    Require(read.data == expected, "callback contents");
   });
   // Queue independent handle reads before collecting any result, even with
   // one caller. Keep the original one-at-a-time phase for comparison.

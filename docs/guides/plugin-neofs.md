@@ -160,25 +160,38 @@ mkdir "$work" || exit 1
 printf 'NeoFS\n' > "$work/file"
 printf 'append\n' >> "$work/file"
 mv "$work/file" "$work/saved"
-cat "$work/saved"
+ln -s saved "$work/latest"
+cat "$work/latest"
 ls -l "$work"
 df -h .
-rm "$work/saved"
+rm "$work/latest" "$work/saved"
 rmdir "$work"
 cd "$HOME"
 fusermount3 -u "$HOME/neofs"
 ```
 
-Expect two lines, `NeoFS` and `append`. Unmounting stops the foreground client. To check persistence, keep the sample until after a second mount. If mounting fails with `Operation not permitted`, check the host's mount policy. The presence of `/dev/fuse` alone is insufficient.
+Expect two lines, `NeoFS` and `append`. On volumes formatted before symbolic links were added, read `"$work/saved"` directly and omit the link commands. Unmounting stops the foreground client. To check persistence, keep the sample until after a second mount. If mounting fails with `Operation not permitted`, check the host's mount policy. The presence of `/dev/fuse` alone is insufficient.
 
 | Operation | Behavior |
 | --- | --- |
 | Directory and file names | `mkdir` inherits the SDK's shard placement. `mknod` accepts regular files only. `rmdir` removes only empty directories. Removing or replacing a file keeps already open descriptors valid. |
+| Symbolic links | `ln -s`, `lstat` and `readlink` preserve the target bytes. The kernel resolves relative and absolute paths, reports dangling links as `ENOENT` on open and detects cycles. Moving or removing the link leaves its target intact. |
+| Advisory locks | `flock`, `F_GETLK`, `F_SETLK` and `F_SETLKW` return `EOPNOTSUPP` on regular files. The mount requires kernel support for forwarding both lock families. Applications can still create files exclusively with `O_CREAT` together with `O_EXCL`. |
 | Rename and move | A single SDK rename publishes the move, including across shards. Linux `RENAME_NOREPLACE` refuses an existing target. Exchange, whiteout and replacement of a striped directory are unsupported. |
 | File IO | Positioned IO, append, truncate, `copy_file_range`, sparse `SEEK_DATA` and `SEEK_HOLE`, file and directory sync. Range copies can return a short count after 256 KiB. Advance by the returned count until EOF or completion. Regular-file modification timestamps use milliseconds. Ordinary `touch` updates mtime. Explicit atime is unsupported. |
 | Space | `df` shows the soft logical capacity and estimated headroom in 4 KiB units. No configured limit yields zero block counts. Incomplete or stale reports return an error. The SDK may reuse complete reports for up to 30 seconds. |
 
-Use a trusted namespace. This single-user mount reports owner-only modes. It has no permission changes, link creation, extended attributes, distributed locks or shared writable mappings. Coordinate concurrent writers with readers. The foreground dispatcher processes one FUSE request at a time and uses direct IO with no kernel writeback or SDK extent caching. A large write can span multiple 256 KiB requests. Check `fsync` and close errors before publishing files. See [POSIX compatibility](../../plugin/neofs/README.md#posix-compatibility).
+Use a trusted namespace. An absolute link can point outside the mount. Prefer relative links for datasets mounted in different locations. New filesystems record support for symbolic links in the superblock. Upgrade the NM, SDK and offline tools together. Older binaries reject this feature flag. Existing volumes keep their format and reject link creation with `EOPNOTSUPP`.
+
+### Training datasets and checkpoints
+
+For changing files, keep the default mount. The kernel revalidates names and attributes on access. A single dispatcher owns the file and directory handles. Reads on read-only descriptors can run concurrently in the SDK and complete out of order, including reads on the same open file. IO on writable descriptors stays ordered. The client drains outstanding reads before closing their handles or destroying the mount.
+
+For a published dataset with no concurrent modifications, add `--immutable-dataset=true` to the mount command. Linux enforces read-only access through this mount. On kernels supporting `readdirplus`, directory scans supply names, types and attributes together. Linux can reuse these entries for up to 60 seconds. Changes from other clients may be hidden for that interval. Use a separate default mount for checkpoint writes. On unmount, check the reported read concurrency, grouped reads, queue rejections, `readdirplus` entries, lookups and attribute requests.
+
+For PyTorch distributed checkpoints use TCP rendezvous. A lock-based `file://` rendezvous cannot rely on this mount. To publish a checkpoint, sync and close a temporary file, check both results, rename it and sync the parent directory. Coordinate writers with readers. A large write can span multiple 256 KiB requests.
+
+The mount uses direct IO without kernel writeback or SDK extent caching. This single-user client exposes owner-only access to regular files and directories. Hard-link creation through FUSE, permission changes, extended attributes and shared writable mappings remain unsupported. See [POSIX compatibility](../../plugin/neofs/README.md#posix-compatibility).
 
 ## Use the HDFS adapter
 

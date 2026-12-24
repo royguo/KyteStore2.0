@@ -10,8 +10,18 @@
 namespace neofs::mount {
 using sdk::posix::Errno;
 
-static void Init(void*, fuse_conn_info* conn) {
+static void Init(void* userdata, fuse_conn_info* conn) {
+  // Both lock protocols must reach our callbacks. Without them Linux can
+  // silently grant a separate exclusive lock on each mount. Libfuse fails
+  // the handshake if the kernel cannot negotiate a required capability.
+  conn->want |= FUSE_CAP_POSIX_LOCKS | FUSE_CAP_FLOCK_LOCKS;
   conn->want &= ~FUSE_CAP_WRITEBACK_CACHE;
+  // Mutable mounts must revalidate names on every lookup. Sending PLUS
+  // attributes there only creates references the kernel cannot reuse.
+  if (static_cast<Mount*>(userdata)->immutable)
+    conn->want &= ~FUSE_CAP_READDIRPLUS_AUTO;
+  else
+    conn->want &= ~(FUSE_CAP_READDIRPLUS_AUTO | FUSE_CAP_READDIRPLUS);
   conn->max_write = std::min(conn->max_write, sdk::kMaxRangeBytes);
   conn->max_read = sdk::kMaxRangeBytes;
   conn->time_gran = 1000000;  // NeoFS timestamps use milliseconds.
@@ -20,7 +30,7 @@ static void Init(void*, fuse_conn_info* conn) {
 struct stat Attributes(const FileInfo& entry) {
   struct stat attr {};
   attr.st_ino = entry.inode;
-  attr.st_mode = entry.directory ? S_IFDIR | 0700 : S_IFREG | 0600;
+  attr.st_mode = entry.directory ? S_IFDIR | 0700 : entry.symlink ? S_IFLNK | 0777 : S_IFREG | 0600;
   attr.st_nlink = entry.directory ? 2 : entry.nlink;
   attr.st_uid = getuid();
   attr.st_gid = getgid();
@@ -33,8 +43,9 @@ struct stat Attributes(const FileInfo& entry) {
   }
   return attr;
 }
-fuse_entry_param Entry(const FileInfo& info) {
-  fuse_entry_param e{};  // Zero timeouts. Other clients may replace a binding at any time.
+fuse_entry_param Entry(const FileInfo& info, double ttl) {
+  fuse_entry_param e{};
+  e.attr_timeout = e.entry_timeout = ttl;
   e.ino = info.inode;
   e.attr = Attributes(info);
   return e;
@@ -49,12 +60,13 @@ static void ForgetMany(fuse_req_t req, size_t count, fuse_forget_data* rows) {
 }
 static void GetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   auto& mount = State(req);
+  ++mount.getattr;
   FileInfo info;
   const auto file = fi ? mount.files.find(fi->fh) : mount.files.end();
   auto error = file != mount.files.end() ? file->second.Stat(info) : mount.Attributes(id, info);
   if (error) return (void)fuse_reply_err(req, error);
   auto attr = Attributes(info);
-  fuse_reply_attr(req, &attr, 0);
+  fuse_reply_attr(req, &attr, mount.MetadataTTL());
 }
 static int ChangeFile(File& file, const struct stat& attr, int mask) {
   if (mask & FUSE_SET_ATTR_SIZE) return file.Truncate(attr.st_size);
@@ -130,17 +142,43 @@ static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t, 
   }
   info.name = name;
   mount.Remember(info, parent);
-  auto entry = Entry(info);
+  auto entry = Entry(info, mount.MetadataTTL());
   if (fuse_reply_create(req, &entry, fi) != 0) {
     mount.Forget(info.inode, 1);
     mount.files.erase(file);
   }
 }
 static void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t offset, fuse_file_info* fi) {
-  std::string bytes;
-  int error = State(req).files.at(fi->fh).Read(offset, size, bytes);
-  if (error) return (void)fuse_reply_err(req, error);
-  fuse_reply_buf(req, bytes.data(), bytes.size());
+  auto& mount = State(req);
+  auto& file = mount.files.at(fi->fh);
+  // Keep reads on writable descriptions ordered with writes and truncate.
+  // For read-only opens submit to the existing SDK queue without waiting
+  // for a batch. The kernel owns req until the terminal reply.
+  if (!file.ReadOnly() || !size) {
+    std::string bytes;
+    int error = file.Read(offset, size, bytes);
+    if (error) return (void)fuse_reply_err(req, error);
+    return (void)fuse_reply_buf(req, bytes.data(), bytes.size());
+  }
+  mount.reads.Start(file.pending);
+  int error;
+  try {
+    error = file.ReadAsync(offset, size, [req, &file](sdk::ReadResult result) noexcept {
+      auto& window = State(req).reads;
+      if (result.status.ok())
+        fuse_reply_buf(req, result.data.data(), result.data.size());
+      else
+        fuse_reply_err(req, Errno(result.status));
+      window.Finish(file.pending);
+    });
+  } catch (...) {
+    mount.reads.Finish(file.pending);
+    throw;
+  }
+  if (error) {
+    mount.reads.Finish(file.pending);
+    fuse_reply_err(req, error);
+  }
 }
 static void Write(fuse_req_t req, fuse_ino_t, const char* data, size_t size, off_t offset, fuse_file_info* fi) {
   auto error = State(req).files.at(fi->fh).Write(offset, {data, size});
@@ -164,13 +202,27 @@ static void Sync(fuse_req_t req, fuse_ino_t, int data_only, fuse_file_info* fi) 
   fuse_reply_err(req, State(req).files.at(fi->fh).Sync(data_only != 0));
 }
 static void Release(fuse_req_t req, fuse_ino_t, fuse_file_info* fi) {
-  auto file = State(req).files.extract(fi->fh);
-  fuse_reply_err(req, file.empty() ? EBADF : file.mapped().Close());
+  auto& mount = State(req);
+  auto it = mount.files.find(fi->fh);
+  if (it == mount.files.end()) return (void)fuse_reply_err(req, EBADF);
+  mount.reads.Wait(it->second.pending);
+  auto file = mount.files.extract(it);
+  fuse_reply_err(req, file.mapped().Close());
+}
+
+// ENOSYS can select a kernel fallback. Reject even the first request
+// explicitly until the filesystem can arbitrate locks across clients.
+template <typename... Args>
+static void UnsupportedLock(fuse_req_t req, Args...) {
+  fuse_reply_err(req, EOPNOTSUPP);
 }
 
 fuse_lowlevel_ops Mount::Operations() {
   fuse_lowlevel_ops ops{};
   ops.init = Init;
+  ops.getlk = UnsupportedLock;
+  ops.setlk = UnsupportedLock;
+  ops.flock = UnsupportedLock;
   ops.forget = ForgetOne;
   ops.forget_multi = ForgetMany;
   ops.getattr = Request<GetAttr>::Run;

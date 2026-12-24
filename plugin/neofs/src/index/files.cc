@@ -15,7 +15,8 @@ std::string BasicFile<Bytes>::Encode() const {
        (!nlink      ? 4
         : nlink > 1 ? 8
                     : 0) |
-       (first.length     ? 2
+       (symlink          ? 3
+        : first.length   ? 2
         : !small.empty() ? 1
                          : 0));
   times.Encode(e);
@@ -44,8 +45,12 @@ bool BasicFile<Bytes>::Decode(std::string_view bytes) {
   } else if ((kind & 3) == 1) {
     if (!size || size > kMaxInlinedFileSize) return false;
     small = d.Take(size);
-  } else if (kind & 3)
-    return false;
+  } else if ((kind & 3) == 3) {
+    if (size > sdk::kMaxSymlinkBytes || !nlink || size != d.Left()) return false;
+    symlink = true;
+    small = d.Take(size);
+    if (!ValidLinkTarget(small)) return false;
+  }
   return d.Done();
 }
 template struct BasicFile<std::string>;
@@ -284,11 +289,23 @@ Status Files::Resize(Inode id, File& f, uint64_t size) {
   f.times.modified = t_.EditTime();
   return Store(id, f);
 }
+Status Files::PrepareReplacement(Inode id, FileView& image) {
+  const Record* row;
+  auto s = t_.Fetch(kInodes, NumberKey(id), row);
+  if (!s.ok()) return s;
+  if (!row) return Error(KYTESTORE_NOT_FOUND);
+  if (!row->embedded || row->inode != kInodes || !image.Decode(row->data)) return Damage();
+  if (!image.nlink) return Error(KYTESTORE_NOT_FOUND);
+  if (image.symlink) return Error(KYTESTORE_UNSUPPORTED);
+  return {};
+}
 // Whole-file creates and overwrites share one append plan. Each source
 // Blob can release a run of old records in one usage edit. A failed plan
 // discards the private tables and the unsent tail together.
-Status Files::Assign(std::span<const Contents> input, Op operation) {
-  if (operation != Op::Create && operation != Op::Write) return Error(KYTESTORE_INTERNAL);
+Status Files::Assign(std::span<const Contents> input, Op operation, std::span<FileView> originals) {
+  if ((operation != Op::Create && operation != Op::Write) ||
+      originals.size() != (operation == Op::Write ? input.size() : 0))
+    return Error(KYTESTORE_INTERNAL);
   std::vector<FileExtent> previous;
   std::vector<File> images(input.size());
   for (auto& f : images) f.times = Times::New(t_.EditTime());
@@ -296,10 +313,7 @@ Status Files::Assign(std::span<const Contents> input, Op operation) {
     previous.reserve(input.size());
     for (size_t i = 0; i < input.size(); ++i) {
       const auto& item = input[i];
-      File old;
-      auto s = Load(item.inode, old);
-      if (!s.ok()) return s;
-      if (!old.nlink) return Error(KYTESTORE_NOT_FOUND);
+      auto& old = originals[i];
       // Replacing contents preserves all directory bindings of this inode.
       images[i].nlink = old.nlink;
       images[i].times.created = old.times.created;
@@ -308,7 +322,7 @@ Status Files::Assign(std::span<const Contents> input, Op operation) {
       if (old.size <= kMaxFileBytes) {
         if (old.first.length) previous.push_back(old.first);
       } else {
-        s = ExtentIndex(t_, item.inode).Cut(old.first, 0, old.Blocks(), previous);
+        auto s = ExtentIndex(t_, item.inode).Cut(old.first, 0, old.Blocks(), previous);
         if (!s.ok()) return s;
       }
     }

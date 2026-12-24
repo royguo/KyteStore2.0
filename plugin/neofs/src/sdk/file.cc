@@ -1,6 +1,25 @@
 #include "sdk/client_impl.h"
 
 namespace neofs::sdk {
+Status Client::Symlink(std::string_view target, std::string_view path, FileInfo& out) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return Symlink(target, leaf.parent, leaf.name, out);
+}
+Status Client::Symlink(std::string_view target, DirectoryRef parent, std::string_view name, FileInfo& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Symlink(id, name, target, out); });
+}
+Status Client::ReadLink(std::string_view path, std::string& target) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return ReadLink(leaf.parent, leaf.name, target);
+}
+Status Client::ReadLink(DirectoryRef parent, std::string_view name, std::string& target, Inode expected) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.ReadLink(id, name, target, expected); });
+}
+
 Status Client::CreateFile(std::string_view path, Entry& out, std::string_view data) const {
   internal::Leaf leaf;
   std::string storage;
@@ -287,6 +306,14 @@ std::future<ReadResult> Client::PReadAsync(DirectoryRef parent, std::string_view
 std::future<ReadResult> Client::PReadAsync(const FileHandle& h, uint64_t offset, uint32_t length) const {
   auto s = impl_->Check(h, Impl::Use::Read);
   return s.ok() ? impl_->reads->Handle(h.state_->file->key, offset, length) : internal::ReadQueue::Failure(s.code);
+}
+Status Client::PReadAsync(const FileHandle& h, uint64_t offset, uint32_t length, ReadCallback done) const {
+  if (!done || offset > INT64_MAX) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (length > kMaxRangeBytes) return Error(KYTESTORE_REQUEST_TOO_LARGE);
+  auto s = impl_->Check(h, Impl::Use::Read);
+  if (!s.ok()) return s;
+  impl_->reads->Handle(h.state_->file->key, offset, length, std::move(done));
+  return {};
 }
 Status Client::PWrite(std::string_view path, uint64_t offset, std::string_view data) const {
   internal::Leaf leaf;
