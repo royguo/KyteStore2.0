@@ -36,6 +36,13 @@ void GcManager::ReclaimPrefix(Transaction& tx, size_t group_limit, ReclaimTurn& 
   for (const auto& [job, row] : jobs) {
     const auto end = std::get<uint64_t>(row);
     if (!end) throw StoreFailure{{KYTESTORE_CORRUPTION, "zero prefix reclamation end"}};
+    // A validly aligned stale marker could still name a whole live Group. Read
+    // the authoritative Blob once per job, before expanding any physical work.
+    const auto& owner = tx.Required<BlobRecord>({Table::Blob, job.owner});
+    const auto& b = owner.state;
+    if (job.index || b.blob.high != service_.cluster_id_ || b.blob.low != job.owner ||
+        (end == UINT64_MAX ? (!owner.deleted || b.link_count) : end > b.first_valid_offset))
+      throw StoreFailure{{KYTESTORE_CORRUPTION, "reclaim marker exceeds Blob authority"}};
     const size_t remaining = group_limit - mappings.size();
     auto part = tx.Range({Table::Mapping, job.owner}, {Table::Mapping, job.owner, end - 1}, remaining + 1);
     if (part.size() <= remaining)
@@ -76,6 +83,10 @@ void GcManager::ReclaimDetached(Transaction& tx, size_t limit, ReclaimTurn& turn
     if (g.chunk.plan.key.chunk_id != key.index || g.blob.high != service_.cluster_id_ || g.blob.low != key.owner ||
         g.state != GroupState::Detached)
       throw StoreFailure{{KYTESTORE_CORRUPTION, "detached group identity changed"}};
+    // A new Group may already occupy the same absolute offset. Only the old
+    // ID is disposable. A still reachable instance must never enter deletion.
+    const auto* live = tx.Get<uint64_t>({Table::Mapping, key.owner, g.chunk.plan.blob_start});
+    if (live && *live == key.index) throw StoreFailure{{KYTESTORE_CORRUPTION, "detached Group is still mapped"}};
     service_.Retire(tx, g, true);
     tx.Erase(key);
     turn.detached_bytes += g.chunk.mapped_length;

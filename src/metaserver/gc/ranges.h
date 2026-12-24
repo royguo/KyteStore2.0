@@ -56,6 +56,19 @@ class DiscardRanges {
     return fresh;
   }
 
+  static bool Valid(const SealedChunk& c) {
+    if (c.discarded.size() > SealedChunk::kMaxRanges || c.mapped_length > c.seal_length ||
+        c.seal_length > c.plan.capacity_bytes)
+      return false;
+    uint64_t previous = 0;
+    for (auto [start, size] : c.discarded) {
+      if (!size || (previous && start <= previous) || start >= c.mapped_length || size > c.mapped_length - start)
+        return false;
+      previous = start + size;
+    }
+    return true;
+  }
+
   static bool Full(const SealedChunk& c) {
     return !c.discarded.empty() && !c.discarded.front().offset && c.discarded.front().length >= c.mapped_length;
   }
@@ -65,9 +78,7 @@ class DiscardRanges {
   static std::vector<DiscardedPages> Clusters(const SealedChunk& c) {
     using namespace kytestore::protocol;
     std::vector<DiscardedPages> result;
-    if (c.Hole() || c.plan.replica_type != ReplicaType::Replica || !c.mapped_length ||
-        c.mapped_length > c.seal_length || c.seal_length > c.plan.capacity_bytes)
-      return result;
+    if (c.Hole() || c.plan.replica_type != ReplicaType::Replica || !c.mapped_length || !Valid(c)) return result;
     const auto project = [&](uint64_t start, uint64_t end) {
       const uint64_t first = start / kPayloadBytes + (start % kPayloadBytes != 0);
       const auto last = std::min(end / kPayloadBytes, DiscardedPages::InteriorPages(c.seal_length));

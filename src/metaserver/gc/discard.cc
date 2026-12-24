@@ -86,7 +86,7 @@ Status Service::DiscardBlob(const Mutation& m, BlobId id, uint64_t version, std:
                         c.plan.key.chunk_id != key || c.plan.blob_start != start ||
                         c.plan.replica_type != ReplicaType::Replica || !c.seal_revision ||
                         c.mapped_length > state.sealed_prefix_end - start || at - start >= c.mapped_length ||
-                        c.mapped_length > c.seal_length || c.seal_length > c.plan.capacity_bytes)
+                        !DiscardRanges::Valid(c))
                       return {KYTESTORE_CORRUPTION, "invalid discard mapping"};
                     const auto stop = start + c.mapped_length;
                     auto merged = c.discarded;

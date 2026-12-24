@@ -285,10 +285,22 @@ static void TruncatedLiveGroup() {
   }));
 }
 
+static void SeedReclaimOwner(Transaction& tx, uint64_t cluster, uint64_t id, uint64_t before) {
+  BlobRecord record;
+  auto& s = record.state;
+  s.blob = {cluster, id};
+  record.deleted = before == UINT64_MAX;
+  s.first_valid_offset = record.deleted ? 0 : before;
+  s.sealed_prefix_end = s.first_valid_offset;
+  s.link_count = record.deleted ? 0 : 1;
+  tx.Put({Table::Blob, id}, record);
+}
+
 static void ReclaimPrefixChecksOwner() {
   Fixture f;
   constexpr uint64_t blob = 51, first = 120, second = 121;
   RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    SeedReclaimOwner(tx, f.call.cluster_id, blob, 8192);
     tx.Put({Table::Reclaim, blob}, uint64_t{0});
     for (const auto id : {first, second}) {
       GroupRecord g;
@@ -332,6 +344,20 @@ static void ReclaimPrefixChecksOwner() {
     tx.Put({Table::Group, second}, g);
     return {};
   }));
+  for (auto bad : {uint64_t{8192}, UINT64_MAX}) {
+    RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+      SeedReclaimOwner(tx, f.call.cluster_id, blob, 4096);
+      tx.Put({Table::Reclaim, blob}, bad);
+      return {};
+    }));
+    assert(f.b->Maintain(f.call, 16).code == KYTESTORE_CORRUPTION);
+  }
+  RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+    assert(tx.Required<GroupRecord>({Table::Group, second}).state == GroupState::Sealed);
+    SeedReclaimOwner(tx, f.call.cluster_id, blob, 8192);
+    tx.Put({Table::Reclaim, blob}, uint64_t{8192});
+    return {};
+  }));
   const auto reads = f.store.group_read_batches.load();
   RequireCatalogSuccess(f.b->Maintain(f.call, 16));
   assert(f.store.group_read_batches == reads + 1);
@@ -348,6 +374,7 @@ static void ReclaimSmallBlobsInOneTurn() {
   Fixture f;
   RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
     for (uint64_t blob = 1; blob <= 6; ++blob) {
+      SeedReclaimOwner(tx, f.call.cluster_id, blob, UINT64_MAX);
       tx.Put({Table::Reclaim, blob}, uint64_t{UINT64_MAX});
       const auto count = blob == 4 ? 3 : blob == 6 ? 0 : 1;
       for (int i = 0; i < count; ++i) {
@@ -400,6 +427,7 @@ static void ReclaimRotatesBlobs() {
   Fixture f;
   RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
     for (uint64_t blob : {51, 52}) {
+      SeedReclaimOwner(tx, f.call.cluster_id, blob, 3);
       tx.Put({Table::Reclaim, blob}, uint64_t{3});
       for (uint64_t i = 0; i < 3; ++i) {
         for (bool detached : {false, true}) {
@@ -425,6 +453,7 @@ static void ReclaimRotatesBlobs() {
     if (i == 0) {
       // A newly released higher ID joins the next sweep after both older Blobs have been revisited.
       RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+        SeedReclaimOwner(tx, f.call.cluster_id, 53, 1);
         tx.Put({Table::Reclaim, 53}, uint64_t{1});
         return {};
       }));

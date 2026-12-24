@@ -1,6 +1,7 @@
 #include <barrier>
 #include <cassert>
 #include <iostream>
+#include <random>
 #include <thread>
 
 #include "metaserver/gc/ranges.h"
@@ -590,6 +591,22 @@ struct Cases {
     assert(f.a->Maintain(f.call, 16).code == KYTESTORE_UNAVAILABLE);
     assert(claim().empty());
     Ok(f.a->Maintain(f.call, 16));
+    // Simulate a mismatched logical row while both the work row and its
+    // materialized projection still agree. No worker may acquire that ticket.
+    auto change_mask = [&](bool withdrawn) {
+      RequireCatalogSuccess(f.store.Run(f.call, true, [&](Transaction& tx) -> Status {
+        const auto group = tx.Required<uint64_t>({Table::Mapping, id.low, 0});
+        auto g = tx.Required<GroupRecord>({Table::Group, group});
+        assert(g.chunk.discarded.size() == 1);
+        g.chunk.discarded.front().length = length - (withdrawn ? 1 : 0);
+        tx.Put({Table::Group, group}, g);
+        return {};
+      }));
+    };
+    change_mask(true);
+    std::vector<ReplicaWork> denied;
+    assert(f.b->ClaimWork(f.call, "stale", 16, denied).code == KYTESTORE_CORRUPTION && denied.empty());
+    change_mask(false);
     auto original = claim();
     const auto metrics = f.a->WorkMetricsText();
     assert(metrics.find("kytestore_metaserver_reclaim_trim_batches_total 3\n") != metrics.npos);
@@ -643,6 +660,50 @@ struct Cases {
       assert(tx.Keys({Table::PendingTrim}, {Table::PendingTrim, UINT64_MAX, UINT64_MAX}, 1).empty());
       return {};
     }));
+  }
+  static void RandomClusterProjection() {
+    // Independent oracle: cover fixed payload segments, then check every
+    // physical cluster. Include exact page boundaries and one-byte holes.
+    constexpr uint64_t n = 256, page = 4082, size = n * page;
+    std::mt19937_64 rng(0x631a);
+    for (int run = 0; run != 512; ++run) {
+      SealedChunk c;
+      const uint64_t limit = (4 + rng() % 9) * size - page;
+      c.mapped_length = c.seal_length = c.plan.capacity_bytes = limit + rng() % 3;
+      c.plan.replicas.resize(1);
+      std::vector<DiscardedPages> previous;
+      // Segment lengths deliberately differ across page and cluster boundaries.
+      std::vector<uint64_t> points{0};
+      for (uint64_t k = size - page; k < limit; k += size) {
+        points.push_back(k - 1);
+        points.push_back(k);
+        points.push_back(k + 1);
+        points.push_back(k + page - 1);
+        points.push_back(k + size / 2);
+      }
+      points.push_back(c.seal_length);
+      std::vector<bool> released(points.size() - 1);
+      for (unsigned step = 0; step < 32; ++step) {
+        auto a = rng() % released.size(), b = std::min(released.size(), a + 1 + rng() % 7);
+        c.discarded.push_back({points[a], points[b] - points[a]});
+        DiscardRanges::Merge(c.discarded);
+        std::fill(released.begin() + a, released.begin() + b, true);
+        const auto plan = DiscardRanges::Clusters(c);
+        assert(DiscardRanges::Covers(plan, previous, c.seal_length));
+        const auto delta = DiscardRanges::Difference(plan, previous);
+        auto contains = [](const auto& runs, uint64_t k) {
+          return std::ranges::any_of(runs, [&](auto r) { return r.first <= k && k < r.first + r.count; });
+        };
+        for (uint64_t first = n - 1; first * page < c.seal_length; first += n) {
+          bool eligible = (first + n) * page < c.seal_length;  // Keep the final data page.
+          for (size_t i = 0; eligible && i < released.size(); ++i)
+            if (points[i] < (first + n) * page && points[i + 1] > first * page && !released[i]) eligible = false;
+          assert(contains(plan, first) == eligible);
+          assert(contains(delta, first) == (eligible && !contains(previous, first)));
+        }
+        previous = plan;
+      }
+    }
   }
   static void ClusterProjection() {
     using namespace kytestore::protocol;
@@ -2099,6 +2160,7 @@ int Entry(int, char**) {
   Fixture replicated;
   ReplicaContract(replicated);
   Cases::IndependentTrimClaims();
+  Cases::RandomClusterProjection();
   Cases::ClusterProjection();
   Cases::DiscardContract();
   Cases::OwnedRangeRelease();

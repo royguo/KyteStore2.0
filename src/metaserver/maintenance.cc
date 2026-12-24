@@ -77,6 +77,10 @@ bool Service::TaskCurrent(const GroupRecord& g, const ReplicaWork& w) {
   if (g.state != GroupState::Sealed || g.RetiringBinding(slot)) return false;
   if (std::holds_alternative<SealWork>(w.action)) return w.ticket.decision_revision == g.chunk.seal_revision;
   if (const auto* trim = std::get_if<TrimDecision>(&w.action)) {
+    // Never let a ticket and a stale physical projection authorize each other.
+    // Recompute coverage from the logical ranges while the Group is locked.
+    if (!DiscardRanges::Covers(DiscardRanges::Clusters(g.chunk), trim->ranges, g.chunk.seal_length))
+      throw StoreFailure{{KYTESTORE_CORRUPTION, "trim ticket exceeds logical discard coverage"}};
     // A newer byte decision never restores a discarded cluster. Keep earlier immutable
     // tickets valid only on this binding and only for a subset of the current authority.
     return w.ticket.decision_revision == trim->revision && trim->revision && trim->revision <= g.chunk.trim.revision &&
