@@ -188,6 +188,15 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
         return status(client.use(h -> Native.stat(h, path(path))));
     }
 
+    /** Inodes survive rename and are scoped to the formatted filesystem in getUri(). */
+    public record FileIdentity(long inode, long length, boolean directory) {}
+
+    /** Look up identity and length in one native stat, including after an uncertain rename. */
+    public FileIdentity getFileIdentity(Path file) throws IOException {
+        long[] row = client.use(h -> Native.identity(h, path(file)));
+        return new FileIdentity(row[0], row[1], row[2] != 0);
+    }
+
     /**
      * Resolve sibling names in bounded batches. Results keep input order and duplicates. Directories
      * return their own attributes. There is no cross-call cache or snapshot across owners.
@@ -384,6 +393,16 @@ public final class NeoFileSystem extends FileSystem implements LeaseRecoverable 
     /** Explicitly revoke the observed exclusive writer. This can fence a healthy process. */
     @Override public boolean recoverLease(Path path) throws IOException {
         return client.use(h -> Native.recover(h, path(path)));
+    }
+
+    /** An opaque token for the current exclusive writer, or null if absent. Keep it intact for recovery. */
+    public byte[] getExclusiveWriterLeaseId(Path file) throws IOException {
+        return client.use(h -> Native.exclusiveLease(h, path(file)));
+    }
+
+    /** Revoke only the observed grant. A replacement inode or a new active writer causes a conflict. */
+    public void recoverLease(Path file, byte[] expected) throws IOException {
+        client.use(h -> { Native.recoverObserved(h, path(file), expected); return null; });
     }
 
     @Override public NeoFSDataInputStream open(Path file, int bufferSize) throws IOException {

@@ -1,10 +1,16 @@
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
@@ -49,6 +55,52 @@ public final class IcebergCase extends Harness {
         check(seen.size() == count, "snapshot " + snapshot + " rows=" + seen.size());
     }
 
+    private static boolean compete(TableOperations ops, TableMetadata base, String name) {
+        try {
+            ops.commit(base, base.replaceProperties(Map.of("winner", name)));
+            return true;
+        } catch (CommitFailedException conflict) {
+            return false;
+        }
+    }
+
+    // HadoopCatalog uses a process-wide lock manager. A second JVM forces both
+    // catalogs to rely on the filesystem to publish exactly one metadata version.
+    public static final class Rival {
+        public static void main(String[] args) throws Exception {
+            var config = new org.apache.hadoop.conf.Configuration();
+            check(args[0].equals(config.get("fs.neofs.coordinator")), "wrong rival configuration");
+            try (var catalog = new HadoopCatalog(config, args[1])) {
+                var ops = ((HasTableOperations) catalog.loadTable(ID)).operations();
+                var base = ops.current();
+                System.out.println("READY " + base.metadataFileLocation());
+                check(System.in.read() == 1, "parent stopped");
+                System.out.println(compete(ops, base, "rival") ? "WON" : "LOST");
+            } finally {
+                org.apache.hadoop.fs.FileSystem.closeAll();
+            }
+        }
+    }
+
+    private String race(String warehouse) throws Exception {
+        try (var catalog = new HadoopCatalog(conf, warehouse)) {
+            var ops = ((HasTableOperations) catalog.loadTable(ID)).operations();
+            var base = ops.current();
+            var child = peer(Rival.class, warehouse).start();
+            try (var input = new BufferedReader(new InputStreamReader(child.getInputStream(), StandardCharsets.UTF_8))) {
+                check(("READY " + base.metadataFileLocation()).equals(input.readLine()), "different Iceberg bases");
+                child.getOutputStream().write(1);
+                child.getOutputStream().flush();
+                boolean won = compete(ops, base, "parent");
+                check(child.waitFor(30, TimeUnit.SECONDS) && child.exitValue() == 0, "rival process failed");
+                check((won ? "LOST" : "WON").equals(input.readLine()), "expected exactly one Iceberg commit");
+                return won ? "parent" : "rival";
+            } finally {
+                if (child.isAlive()) child.destroyForcibly().waitFor();
+            }
+        }
+    }
+
     @Override void exercise() throws Exception {
         String warehouse = new Path(root, "warehouse").toString();
         long before, after;
@@ -70,13 +122,15 @@ public final class IcebergCase extends Harness {
             }
             table.newDelete().deleteFile(first).commit();
         }
+        var winner = race(warehouse);
         try (var catalog = new HadoopCatalog(conf, warehouse)) {
             var reopened = catalog.loadTable(ID);
+            check(winner.equals(reopened.properties().get("winner")), "winning metadata was not published");
             check(!reopened.properties().containsKey("lost"), "stale metadata escaped");
             verify(reopened, before, 0, 1024);
             verify(reopened, after, 0, 2048);
             verify(reopened, reopened.currentSnapshot().snapshotId(), 1024, 1024);
-            System.out.println("Iceberg snapshot counts 1024 -> 2048 -> 1024, stale writer rejected");
+            System.out.println("Iceberg snapshot counts 1024 -> 2048 -> 1024, stale writer rejected and one winner across two JVMs");
         }
     }
 }

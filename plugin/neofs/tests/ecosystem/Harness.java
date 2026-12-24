@@ -1,5 +1,7 @@
 import io.kytestore.neofs.NeoFileSystem;
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
@@ -11,6 +13,17 @@ abstract class Harness {
 
     static void check(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
+    }
+
+    /** Share the isolated classpath, configuration and native libraries, never JVM-local clients or locks. */
+    final ProcessBuilder peer(Class<?> entry, String... args) {
+        var command = new ArrayList<>(List.of(System.getProperty("java.home") + "/bin/java",
+                "-ea", "-Xmx512m", "-XX:ActiveProcessorCount=2", "-Djava.net.preferIPv4Stack=true",
+                "-Djava.io.tmpdir=" + System.getProperty("java.io.tmpdir"),
+                "-Djava.library.path=" + System.getProperty("java.library.path"),
+                "-cp", System.getProperty("java.class.path"), entry.getName(), conf.get("fs.neofs.coordinator")));
+        command.addAll(List.of(args));
+        return new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT);
     }
 
     abstract void exercise() throws Exception;

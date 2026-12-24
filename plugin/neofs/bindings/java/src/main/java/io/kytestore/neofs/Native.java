@@ -44,6 +44,7 @@ final class Native {
     static native long[] defaults(long client) throws IOException;
     static native void release(long handle, int type) throws IOException;
     static native Entry stat(long client, byte[] path) throws IOException;
+    static native long[] identity(long client, byte[] path) throws IOException;
     static native byte[] resolve(long client, byte[] path) throws IOException;
     static native boolean capability(long client, byte[] path, byte[] name) throws IOException;
     static native Entry[] statPaths(long client, byte[][] paths) throws IOException;
@@ -67,6 +68,8 @@ final class Native {
     static native void truncate(long client, byte[] path, long length) throws IOException;
     static native boolean closed(long client, byte[] path) throws IOException;
     static native boolean recover(long client, byte[] path) throws IOException;
+    static native byte[] exclusiveLease(long client, byte[] path) throws IOException;
+    static native void recoverObserved(long client, byte[] path, byte[] lease) throws IOException;
     static native long openWithHint(long client, byte[] path, int hint) throws IOException;
     static native long create(long client, byte[] path, boolean overwrite, boolean recursive) throws IOException;
     static native long append(long client, byte[] path) throws IOException;

@@ -4,7 +4,7 @@ Use these opt-in tests to check real Java libraries against the installed NeoFS 
 
 ## Run locally
 
-Use a Linux development host with a JDK 17 or 21, Python 3, Maven 3.9, PostgreSQL server and client tools, and the [NeoFS cluster test prerequisites](../../README.md#plugin-and-cluster-tests). Allow space for four 512 MiB disk images, temporary PostgreSQL data, logs and the Maven cache. The runner starts a private CO, MS, four CS processes and two NMs serving four shards. Each JVM uses a private `core-site.xml` and a fresh directory on the same filesystem. No deployed cluster or framework service is required.
+Use a Linux development host with a JDK 17 or 21, Python 3, Maven 3.9, PostgreSQL server and client tools, and the [NeoFS cluster test prerequisites](../../README.md#plugin-and-cluster-tests). Allow space for four 512 MiB disk images, temporary PostgreSQL data, logs and the Maven cache. The runner starts a private CO, MS, four CS processes and two NMs serving four shards. Each suite uses a private `core-site.xml` and a fresh directory on the same filesystem. No deployed cluster or framework service is required.
 
 From the repository root, use an existing full KyteStore UT build and installed SDK, or run `./build.sh` once to prepare them. Then run
 
@@ -33,16 +33,16 @@ To prepare just the selected tests on a connected machine and rerun them locally
 
 ## Coverage
 
-The [test POM](pom.xml) pins Hadoop 3.4.2. Each suite runs in its own JVM to keep framework dependency versions separate. The [shared harness](Harness.java) checks Hadoop service registration, opens an independent NeoFS client, verifies nonempty output and checks recursive removal. The framework jobs run locally against real NeoFS storage. These tests do not measure multi-host throughput or cover framework cluster deployment.
+The [test POM](pom.xml) pins Hadoop 3.4.2. Each suite runs in its own JVM to keep framework dependency versions separate. Iceberg starts a second JVM to race two independent catalog commits without sharing a process-wide lock. The [shared harness](Harness.java) checks Hadoop service registration, opens an independent NeoFS client, verifies nonempty output and checks recursive removal. The framework jobs run locally against real NeoFS storage. These tests do not measure multi-host throughput or cover framework cluster deployment.
 
 | Suite | Library | What must succeed |
 | --- | --- | --- |
 | [parquet](ParquetCase.java) | Parquet 1.17.1 | Write nullable columns, read row groups in reverse, read disjoint ranges through Hadoop, preserve stream position and seek after EOF |
 | [orc](OrcCase.java) | ORC 2.1.3 | Write multiple stripes with a 16 MiB block hint, verify every row and seek across index boundaries |
-| [iceberg](IcebergCase.java) | Iceberg 1.12.0 | Append Parquet files in HadoopCatalog, reject a stale commit, delete a file from the current snapshot and read historical snapshots after reopening |
-| [flink](FlinkCase.java) | Flink 2.3.1 | Read NeoFS files with FileSource, ignore a hidden marker, verify a completed checkpoint with 4 MiB plus 19 bytes of random state on NeoFS, fail the job once and resume at the exact next record |
-| [paimon](PaimonCase.java) | Paimon 2.1.1 | Check visibility before commit, upsert keys, replay a checkpoint with the same writer identity, compact and verify the resulting snapshot |
-| [spark](SparkCase.java) | Spark SQL 4.0.1 | Retry one failed task, write partitioned Parquet with FileOutputCommitter v1, overwrite with v2, verify distinct keys, values, filtered counts, commit markers and removal of staging paths |
+| [iceberg](IcebergCase.java) | Iceberg 1.12.0 | Append Parquet files in HadoopCatalog, reject a stale commit, publish exactly one of two competing updates from the same metadata version, delete a file from the current snapshot and read historical snapshots after reopening |
+| [flink](FlinkCase.java) | Flink 2.3.1 | Read NeoFS files with FileSource, ignore a hidden marker, verify a completed checkpoint with 4 MiB plus 19 bytes of random state on NeoFS, fail the job once, resume at the exact next record and verify all 8,193 ordered FileSink rows in one part |
+| [paimon](PaimonCase.java) | Paimon 2.1.1 | Check visibility before commit, upsert keys, replay a checkpoint with the same writer identity, compact four buckets, delete 256 keys and reopen to verify all 768 surviving values |
+| [spark](SparkCase.java) | Spark SQL 4.0.1 | Retry one failed task, write partitioned Parquet with FileOutputCommitter v1, overwrite with v2, replace just one partition dynamically and verify distinct keys, values, filtered counts, commit markers and removal of staging paths |
 
 ## Interpret results
 
@@ -52,4 +52,4 @@ Spark and Flink deliberately log a task failure. Spark counts failed attempts so
 
 Flink 2.3.1 may log `Trying to open gateway for unseen checkpoint` in `notifyCheckpointAborted` when a checkpoint overlaps shutdown. This also reproduced with a local filesystem delaying only checkpoint directory creation. Inspect the checkpoint ID, job outcome, restored sequence and payload verification before diagnosing a storage error. A successful run still requires the exact recovered state and successful cleanup.
 
-**Flink FileSink limitation.** The Flink 2.3.1 Hadoop bridge only enables its recoverable writer for `hdfs` and `viewfs`. The Flink suite reports this rejection separately as `LIMITATION`. A passing checkpoint recovery test covers FileSource and filesystem checkpoints. Applications using FileSink with recoverable writes need a Flink-specific adapter or a different sink.
+The Flink suite builds the [optional NeoFS FileSink adapter](../../bindings/flink/README.md) in the selected build directory under `flink/neofs-flink.jar`. Missing recoverable writer support fails the suite. The checks include lease fencing, a competing writer, checkpoint truncation, an interrupted resume, a repeated commit, an unrelated destination of the same length and exact Unicode names. A separate JVM stops without closing its writer after syncing a 65,539-byte suffix. Recovery verifies the original 1,048,593 bytes, replaces the suffix and reads through EOF. The MiniCluster shuts down before recursive test cleanup so its own checkpoint disposal can finish first.

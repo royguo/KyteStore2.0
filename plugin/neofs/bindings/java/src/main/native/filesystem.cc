@@ -190,6 +190,13 @@ JNIEXPORT jboolean JNICALL NEOFS_JNI(capability)(JNIEnv* env, jclass cls, jlong 
     return result;
   });
 }
+JNIEXPORT jlongArray JNICALL NEOFS_JNI(identity)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
+  return Invoke(env, cls, [&] {
+    neofs_file_info_t info;
+    Check(neofs_stat(Client(ptr), Text(env, path).c_str(), &info));
+    return Longs(env, {info.inode, info.size, info.directory});
+  });
+}
 JNIEXPORT jobject JNICALL NEOFS_JNI(stat)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
   return Invoke(env, cls, [&] {
     neofs_hdfs_file_status_t row;
@@ -324,6 +331,26 @@ JNIEXPORT void JNICALL NEOFS_JNI(truncate)(JNIEnv* env, jclass cls, jlong ptr, j
 }
 JNIEXPORT jboolean JNICALL NEOFS_JNI(closed)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
   return Predicate(env, cls, ptr, path, neofs_hdfs_is_file_closed);
+}
+JNIEXPORT jbyteArray JNICALL NEOFS_JNI(exclusiveLease)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
+  return Invoke(env, cls, [&]() -> jbyteArray {
+    neofs_writer_lease_info_t info;
+    Check(neofs_get_writer_lease(Client(ptr), Text(env, path).c_str(), &info));
+    if (!info.exclusive) return nullptr;
+    auto data = env->NewByteArray(sizeof(info.lease_id));
+    if (data) env->SetByteArrayRegion(data, 0, sizeof(info.lease_id), reinterpret_cast<const jbyte*>(&info.lease_id));
+    return data;
+  });
+}
+JNIEXPORT void JNICALL NEOFS_JNI(recoverObserved)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path,
+                                                  jbyteArray data) {
+  Invoke(env, cls, [&] {
+    neofs_writer_lease_id_t id;
+    Require(data && env->GetArrayLength(data) == static_cast<jsize>(sizeof(id)));
+    env->GetByteArrayRegion(data, 0, sizeof(id), reinterpret_cast<jbyte*>(&id));
+    CheckJava(env);
+    Check(neofs_recover_lease(Client(ptr), Text(env, path).c_str(), &id));
+  });
 }
 JNIEXPORT jboolean JNICALL NEOFS_JNI(recover)(JNIEnv* env, jclass cls, jlong ptr, jbyteArray path) {
   return Predicate(env, cls, ptr, path, neofs_hdfs_recover_lease);

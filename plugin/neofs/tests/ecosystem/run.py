@@ -65,6 +65,12 @@ def prepare(args, suite):
     folder.mkdir(parents=True, exist_ok=True)
     jar = args.neofs_root / "java/neofs-hadoop.jar"
     inputs = [HERE / "pom.xml", HERE / "Harness.java", HERE / (class_name(suite) + ".java"), jar]
+    if suite == "flink":
+        # Only this classpath loads the optional FileSystemFactory. Never bundle Flink in the Hadoop JAR.
+        src = PLUGIN / "bindings/flink/src/main"
+        adapter = folder / "neofs-flink.jar"
+        sources = sorted((src / "java").rglob("*.java"))
+        inputs.extend([*sources, src / "resources/META-INF/services/org.apache.flink.core.fs.FileSystemFactory"])
     signature = hashlib.sha256(b"".join(f.read_bytes() for f in inputs)).hexdigest()
     stamp, cp = folder / "compiled", folder / "classpath"
     if not args.test_only:
@@ -78,6 +84,17 @@ def prepare(args, suite):
     if not cp.exists() or not all(Path(f).is_file() for f in cp.read_text().strip().split(os.pathsep)):
         raise RuntimeError(f"{suite}: missing dependencies, run --build-only first")
     dependencies = os.pathsep.join([str(jar), cp.read_text().strip()])
+    if suite == "flink":
+        if not args.test_only:
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                subprocess.run(["javac", "--release", "17", "-encoding", "UTF-8", "-proc:none", "-Xlint:all",
+                                "-Werror", "-cp", dependencies, "-d", tmp, *sources], check=True)
+                subprocess.run(["jar", "--create", "--file", adapter, "-C", tmp, ".",
+                                "-C", src / "resources", "."], check=True)
+            print(f"Flink adapter: {adapter}", flush=True)
+        if not adapter.is_file():
+            raise RuntimeError("missing NeoFS Flink adapter, run --build-only --suite flink first")
+        dependencies += os.pathsep + str(adapter)
     classes = folder / "classes"
     if not args.test_only:
         classes.mkdir(exist_ok=True)
@@ -234,6 +251,8 @@ def main():
     if not (args.neofs_root / "java/neofs-hadoop.jar").is_file():
         raise RuntimeError("run ./build_plugins.sh --plugin neofs --with-java or set --neofs-root")
     required = [] if args.test_only else ["mvn", "javac"]
+    if "flink" in args.suite and not args.test_only:
+        required.append("jar")
     if not args.build_only:
         required.append("java")
         if not (args.neofs_root / "bin/neofs_metaserver").is_file():

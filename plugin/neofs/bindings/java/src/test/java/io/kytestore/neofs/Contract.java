@@ -233,14 +233,24 @@ public final class Contract {
         assert old.getPos() == 4;
         old.hflush();
         assert !b.isFileClosed(file);
+        byte[] token = b.getExclusiveWriterLeaseId(file);
+        assert token != null && token.length > 0;
+        expect(IllegalArgumentException.class, () -> b.recoverLease(file, new byte[1]));
+        var identity = b.getFileIdentity(file);
+        assert !identity.directory() && identity.length() == 4;
         try (FSDataInputStream in = b.open(file)) { assert in.readInt() == 23; }
         old.writeInt(31);
         old.hsync();
         expect(NeoIOException.class, () -> b.append(file));
-        assert b.recoverLease(file) && b.isFileClosed(file);
+        b.recoverLease(file, token);
+        b.recoverLease(file, token);
+        assert b.isFileClosed(file) && b.getExclusiveWriterLeaseId(file) == null;
         assert b.truncate(file, 4);
         try (FSDataOutputStream resumed = b.append(file)) {
             assert resumed.getPos() == 4;
+            assert b.getFileIdentity(file).inode() == identity.inode();
+            expect(NeoIOException.class, () -> a.recoverLease(file, token));
+            assert !a.isFileClosed(file);
             old.writeInt(59);
             expect(IOException.class, old::hsync);
             expect(IOException.class, old::close);

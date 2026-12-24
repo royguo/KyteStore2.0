@@ -67,8 +67,23 @@ public final class SparkCase extends Harness {
             spark.range(0, 513, 1, 3).selectExpr("id", "id * 7 AS value", "CAST(id % 4 AS INT) AS p")
                     .write().mode("overwrite").partitionBy("p").parquet(output.toString());
             verify(spark, output, 513);
+            // Dynamic overwrite publishes one staged partition and preserves all other directories.
+            spark.range(0, 513, 1, 2).where("id % 4 = 2")
+                    .selectExpr("id", "-id - 1 AS value", "CAST(2 AS INT) AS p")
+                    .write().mode("overwrite").option("partitionOverwriteMode", "dynamic")
+                    .partitionBy("p").parquet(output.toString());
+            var totals = spark.read().parquet(output.toString()).selectExpr("count(*)", "count(distinct id)",
+                    "min(id)", "max(id)", "sum(if(p = 2, 1, 0))",
+                    "sum(if(p = id % 4 and value = if(p = 2, -id - 1, id * 7), 0, 1))").head();
+            check(totals.getLong(0) == 513 && totals.getLong(1) == 513 && totals.getLong(2) == 0
+                  && totals.getLong(3) == 512 && totals.getLong(4) == 128 && totals.getLong(5) == 0,
+                  "dynamic partition overwrite lost data " + totals);
+            for (var child : output.getFileSystem(conf).listStatus(output)) {
+                var name = child.getPath().getName();
+                check(!name.startsWith(".spark-staging") && !name.equals("_temporary"), "orphan " + name);
+            }
         }
         check(failures.get() == 1, "unexpected Spark task failures " + failures.get());
-        System.out.println("Spark retried one task, validated partitioned scans before and after overwrite");
+        System.out.println("Spark retried one task, validated partitioned scans after full and dynamic overwrite");
     }
 }
