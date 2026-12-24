@@ -69,6 +69,39 @@ struct Cases {
     Ok(f.a->OpenWrite(f.Mut(), id, session, w));
     return BindFirst(f, std::get<WriteView>(w));
   }
+  static void ReplicaUnitCapacity() {
+    for (const auto window : {0U, 4U}) {
+      Fixture f;
+      f.options.writer_group_window = window;
+      f.Restart();
+      const auto session = Session(f).session_id;
+      const uint64_t full = f.options.unit_capacity;
+      // Constrain only new replicas. The CS must never need to grow a short
+      // unit in order to contain any write the original grant authorized.
+      for (uint64_t capacity : {uint64_t{1}, full - 1, full, full + 1}) {
+        BlobId id;
+        Ok(f.a->CreateBlob(f.Mut(), {capacity, ReplicaType::Replica, std::to_string(capacity), {}, 3}, id));
+        Decision<WriteView> choice;
+        Ok(f.a->OpenWrite(f.Mut(), id, session, choice));
+        const auto& view = std::get<WriteView>(choice);
+        assert(view.candidate || (view.grant && !view.grant->groups.empty()));
+        const auto& plan = view.candidate ? view.candidate->plan : view.grant->groups.front().plan;
+        assert(plan.capacity_bytes == std::min(capacity, full));
+        assert(plan.unit_capacity_bytes == plan.capacity_bytes);
+        assert(plan.replicas.size() == 3);
+        if (view.grant)
+          for (const auto& g : view.grant->groups) assert(g.plan.unit_capacity_bytes == g.plan.capacity_bytes);
+      }
+      BlobId ec;
+      Ok(f.a->CreateBlob(f.Mut(), {4096, ReplicaType::EcUaw, "ec-tail", EcLayout{6, 3, 6144}}, ec));
+      Decision<WriteView> choice;
+      Ok(f.a->OpenWrite(f.Mut(), ec, session, choice));
+      const auto& view = std::get<WriteView>(choice);
+      assert(view.candidate || (view.grant && !view.grant->groups.empty()));
+      const auto& plan = view.candidate ? view.candidate->plan : view.grant->groups.front().plan;
+      assert(plan.unit_capacity_bytes == full && plan.redo_capacity_bytes == f.options.redo_capacity);
+    }
+  }
   static void WriterLeaseDuringPlacement() {
     Fixture f;
     f.options.writer_group_window = ServiceOptions{}.writer_group_window;
@@ -1858,9 +1891,11 @@ int Entry(int, char**) {
   Fixture replay;
   CatalogReplayContract(replay, &replay.store);
   MetadataGcRecoveryAndFaults();
+  BlobInspectionContract();
   Fixture probe;
   CreationProbeHandoff(probe, probe.store);
   Cases::Host();
+  Cases::ReplicaUnitCapacity();
   Cases::Catalog();
   Cases::ReplaceName();
   Cases::ReplaceActiveWriter(false);

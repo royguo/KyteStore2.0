@@ -93,6 +93,7 @@ class MetaServer {
   std::string dashboard_route_;  // Current listener advertisement, guarded by stop_mutex_.
   std::mutex stop_mutex_;
   std::condition_variable stop_cv_;
+  bool gc_requested_ = false;  // Coalesced retirement hint under stop_mutex_. Durable GC tickets remain authoritative.
   std::atomic<bool> stopping_{false};
 };
 }  // namespace kyte::v2

@@ -24,6 +24,7 @@ add_executable(kytestore_ut
   metaserver/namespace_test.cc
   metaserver/meta_rpc_receipt_test.cc
   metaserver/metadata_gc_test.cc
+  metaserver/inspection_test.cc
   metaserver/metaserver_api_test.cc
   metaserver/metaserver_group_claim_test.cc
   metaserver/metaserver_group_decision_test.cc

@@ -177,6 +177,7 @@ void SdkCreateReceiptContract(meta_fixture::Fixture&);
 void CreationProbeHandoff(meta_fixture::Fixture&, kyte::meta::MetadataStore&);
 void PostgresCatalogTaskContract(meta_fixture::Fixture&, kyte::meta::MetadataStore&);
 void MetadataGcRecoveryAndFaults();
+void BlobInspectionContract();
 void ReplicaContract(meta_fixture::Fixture&);
 void UawContract(meta_fixture::Fixture&, const std::function<void()>& lose_reply);
 void ContentionContract(meta_fixture::Fixture&);

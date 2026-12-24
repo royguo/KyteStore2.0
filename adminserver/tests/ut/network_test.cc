@@ -73,6 +73,104 @@ static void Cursor(bool change_cluster) {
 }
 static std::string Boot(const std::string& id) { return "X-Kyte-Dashboard-Instance: " + id + "\r\n"; }
 
+static void BlobQueries() {
+  Console console({});
+  Api api(console);
+  const std::string path = "/api/v1/blobs/inspect?";
+  const std::string id = "0000000000001cf30001000000000001";
+  assert(Get(api, "/blobs").body.find("Blob inspector") != std::string::npos);
+  for (const auto* file : {"/blobs.css", "/blobs.js", "/blob_view.mjs"}) assert(Get(api, file).status == 200);
+  auto now = Clock::now();
+  auto disk = Disk(now);
+  assert(Get(api, path + "id=" + id).status == 503);
+  assert(api.Handle({"POST", path + "id=" + id, {}, {}}).status == 405);
+  console.Install(Directory(now, disk), true);
+  for (auto bad : {"", "id=1", "name=a", "name=&namespace_id=1", "name=&name=x&namespace_id=1", "name=x&namespace_id=0",
+                   "name=x&namespace_id=65536", "name=x&namespace_id=1&stamp=4.5", "name=x&namespace_id=1&offset=-1",
+                   "id=00000000000000070001000000000001"})
+    assert(Get(api, path + bad).status == 400);
+  for (auto extra : {"&%69d=x", "&name=n", "&namespace_id=1", "&offset=18446744073709551616", "&stamp=.", "&x=1"})
+    assert(Get(api, path + "id=" + id + extra).status == 400);
+  assert(Get(api, path + "id=" + id).status == 503);
+
+  Endpoint server;
+  Target ms{"ms", {}, {}, "127.0.0.1:9501", {}, server.Address() + "/" + Id(5), now + 1min, now};
+  auto install = [&] {
+    auto cat = Directory(Clock::now(), disk);
+    cat.Add(ms);
+    console.Install(std::move(cat), true);
+  };
+  install();
+  auto response = [&](int code, std::string body, int expected, const std::string& boot) {
+    auto future = server.Reply(std::move(body), {}, code, Boot(boot));
+    auto reply = Get(api, path + "id=" + id);
+    future.get();
+    assert(reply.status == expected);
+  };
+  response(404, "Unknown path", 503, Id(5));
+  response(404, R"({"error":"not_found"})", 404, Id(5));
+  response(503, R"({"error":"inconsistent_catalog"})", 502, Id(5));
+  response(409, "", 409, Id(5));
+  response(429, "", 429, Id(5));
+  response(200, "broken", 502, Id(5));
+  response(200, R"({"id":"1"})", 502, Id(5));
+  response(200, "{}", 503, Id(6));
+  const auto doc = json::serialize(
+      json::object{{"cluster", "7411"},
+                   {"id", id},
+                   {"namespace_id", 1},
+                   {"stamp", "2.18446744073709551615"},
+                   {"groups", json::array{json::object{{"units", json::array{json::object{{"disk", disk.disk}}}}}}}});
+  auto reply = server.Reply(
+      doc, [](const auto& req) { assert(req.starts_with("GET /api/blob/v1/7411/23/-/1/612b26202f20 HTTP/")); }, 200,
+      Boot(Id(5)));
+  auto view = Get(api, path + "namespace_id=1&name=a%2B%26+%2F%20&offset=23");
+  reply.get();
+  assert(view.status == 200);
+  auto body = json::parse(view.body);
+  assert(body.at("id").as_string() == id && body.at("disks").at(disk.disk).at("node").as_string() == disk.node);
+  assert(body.at("instance").as_string() == Id(5) && body.at("source").as_string() == ms.rpc);
+  for (auto extra : {"&work_from=1.0", "&stamp=2.3&work_from=3", "&stamp=2.3&work_from=0.1",
+                     "&stamp=2.3&work_from=9.0&slot=1&group=9&binding=4"})
+    assert(Get(api, path + "id=" + id + extra).status == 400);
+  reply = server.Reply(
+      doc, [](const auto& req) { assert(req.find("/work/57.0 HTTP/") != req.npos); }, 200, Boot(Id(5)));
+  assert(Get(api, path + "id=" + id + "&stamp=2.18446744073709551615&work_from=57.0").status == 200);
+  reply.get();
+  reply = server.Reply(doc, {}, 200, Boot(Id(5)));
+  assert(Get(api, path + "id=" + id + "&stamp=1.2").status == 502);
+  reply.get();
+  const std::string check = path + "id=" + id + "&offset=23&stamp=2.4&group=9&binding=4&slot=0";
+  for (auto suffix :
+       {"&group=0", "&slot=0", "&binding=1", "&group=1&binding=4&slot=0", "&slot=64&group=1&binding=4&stamp=1.2"})
+    assert(Get(api, path + "id=" + id + suffix).status == 400);
+  const auto answer =
+      json::serialize(json::object{{"cluster", "7411"},
+                                   {"id", id},
+                                   {"namespace_id", 1},
+                                   {"stamp", "2.4"},
+                                   {"probe", json::object{{"slot", 0}, {"group", "9"}, {"binding", "4"}}}});
+  reply = server.Reply(
+      answer,
+      [&](const auto& req) { assert(req.starts_with("GET /api/blob/v1/7411/23/2.4/0/" + id + "/9/4/0 HTTP/")); }, 200,
+      Boot(Id(5)));
+  assert(Get(api, check).status == 200);
+  reply.get();
+  reply = server.Reply(answer, {}, 200, Boot(Id(5)));
+  assert(Get(api, check.substr(0, check.size() - 1) + "1").status == 502);
+  reply.get();
+  // A stale reply cannot survive a change in boot identity while the RPC is running.
+  reply = server.Reply(
+      doc,
+      [&](const auto&) {
+        ms.route = server.Address() + "/" + Id(23);
+        install();
+      },
+      200, Boot(Id(5)));
+  assert(Get(api, path + "id=" + id).status == 409);
+  reply.get();
+}
+
 static void Diagnostics() {
   Endpoint server;
   Console console({});
@@ -233,6 +331,7 @@ void TestNetwork() {
   Cursor(false);
   Cursor(true);
   Diagnostics();
+  BlobQueries();
   for (auto change : {"renew", "move", "expired", "restart", "withdraw"}) DuringProbe(change);
   MonitoringApi();
 }

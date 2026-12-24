@@ -289,6 +289,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
   const auto first_generation = std::max(generation, recovered_generation + 1);
   MaintenanceScheduler scheduler;
   RecoveryWorkStats recovery;
+  RecoverySchedule retry_schedule;
   BlobAuditStats audit;
   const auto periods = config.Maintenance();
   auto metrics_options = config.metrics;
@@ -357,6 +358,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
     snapshot.chunk_meta_checkpoint_code = scheduler.LastResult(MaintenanceTask::ChunkMetaCheckpoint).code;
     snapshot.maintenance = scheduler.Stats();
     snapshot.recovery = recovery;
+    snapshot.recovery.reclaim.Add(snapshot.rpc.mounted_reclaim);
     snapshot.recovery.scrub = scrubber.Stats();
     snapshot.recovery.traffic = store.RepairBudget().Stats();
     if (repairer) snapshot.recovery.replicas = repairer->Stats();
@@ -439,6 +441,8 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
         true},
        {Task::Recovery, periods[Task::Recovery],
         [&](const auto& stopping) {
+          if (!retry_schedule.FullSweepDue(kytestore::SystemUtil::MonotonicMicros()))
+            return ChunkRecovery::ReclaimRecent(store, directory, stopping, recovery);
           auto retry = ChunkRecovery::RetryPending(store, directory, stopping, &recovery);
           auto reclaim = store.ReclaimRepairObjects();
           if (partitions) {
@@ -492,7 +496,10 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
   if (!result.ok()) return result;
   scheduler.Notify(Task::CoordinatorHeartbeat);
   if (repairer) repairer->OnInstall([&] { scheduler.Notify(Task::RepairScrub); });
-  store.OnRepairGarbage([&] { scheduler.Notify(Task::Recovery); });
+  store.OnRepairGarbage([&] {
+    retry_schedule.next_us = 0;
+    scheduler.Notify(Task::Recovery);
+  });
   if (!fs.repair_garbage.empty() || (partitions && directory.HasPendingRecovery())) scheduler.Notify(Task::Recovery);
   journal.OnMaintenance([&] { scheduler.Notify(Task::ChunkMetaCheckpoint); },
                         [&] { scheduler.Notify(Task::Retention); });
@@ -541,12 +548,17 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
                      {},
                      m.connections.stack_bytes};
       s.logical_bytes = r.metadata.logical_used_bytes;
+      s.reclaim_pending = r.metadata.reclaim_pending;
+      s.reclaim_bytes = r.metadata.reclaim_bytes;
       if (const auto& disk = reported_space; disk && disk->free_units <= disk->total_units && disk->unit_bytes &&
                                              disk->total_units <= UINT64_MAX / disk->unit_bytes) {
         s.usable_bytes = disk->total_units * disk->unit_bytes;
         s.free_bytes = disk->free_units * disk->unit_bytes;
         // A filesystem can share its mount with other services. Physical use must be attributable to this disk.
-        if (!config.StoresChunksInFiles()) s.used_bytes = *s.usable_bytes - *s.free_bytes;
+        if (!config.StoresChunksInFiles()) {
+          s.used_bytes = *s.usable_bytes - *s.free_bytes;
+          s.allocation_bytes = disk->unit_bytes;
+        }
       }
       dashboard.Offer(s);
       dashboard.PublishMetrics(metrics.OpenMetrics());

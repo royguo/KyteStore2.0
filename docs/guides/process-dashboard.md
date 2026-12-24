@@ -49,6 +49,8 @@ Match the **Node** and **Disk** IDs to the disk you are investigating. Follow a 
 
 Free and usable capacity come from the last storage report. For an SPDK blobstore, their difference gives physical use. **Logical data** sums the live Chunk lengths on this disk. In the example, the blobstore has allocated 16 MiB for 68 KiB of logical data. The experimental file backend reports capacity for the shared mount and leaves per-process physical use blank.
 
+To trace an individual Blob, open [AdminServer → Blobs](cluster-admin.md#inspect-a-blob). The disk observations expose the SPDK allocation size when known, the number of Chunks awaiting physical deletion and their logical lengths. A large allocated-to-live ratio with few pending deletions can mean overhead from many small Chunks. Use a disk's log to match `logical_deleted` to `physical_deleted` by Chunk ID, UID and the logical deletion journal sequence.
+
 ### MetaServer
 
 Compare busy RPC workers and the TCP accept backlog with background physical RPCs and the three PostgreSQL pools. A pool's **connections** row counts slots in use. Its **waiters** row counts callers waiting for a slot. Check both rows to distinguish a busy pool from one where callers are already waiting.

@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <future>
 
 #include "common/dashboard.h"
 #include "coordinator/membership.h"
@@ -101,6 +102,31 @@ int Entry(int, char**) {
   assert(expect("GET /metrics?instance=" + next, 200, next) == "new_metric 2\n# EOF\n");
   auto overview = expect("GET /api/status", 200, next);
   assert(overview.find("\"sample_current\":true") != overview.npos && overview.find("\"store\"") != overview.npos);
+  expect("GET /api/blob/v1/example", 404, next);
+  dashboard.Stop();
+
+  // A slow management lookup must leave a worker for status and metrics.
+  // Block the first callback deterministically, then exercise the same listener.
+  std::promise<void> entered, release;
+  auto ready = entered.get_future();
+  auto barrier = release.get_future().share();
+  auto inspect = [&](std::string_view target, std::string& body) {
+    assert(target == "/api/blob/v1/example");
+    entered.set_value();
+    if (barrier.wait_for(std::chrono::seconds(10)) != std::future_status::ready) return 503;
+    body = R"({"ok":true})";
+    return 200;
+  };
+  assert(dashboard.Start(options, "metaserver", {}, {}, inspect).ok());
+  auto ms = dashboard.Advertisement("127.0.0.1");
+  ms.erase(0, ms.find('/') + 1);
+  auto pending = std::async(std::launch::async, [&] { return expect("GET /api/blob/v1/example", 200, ms); });
+  assert(ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  expect("GET /api/blob/v1/example", 429, ms);
+  expect("POST /api/blob/v1/example", 405, ms);
+  expect("GET /api/status", 200, ms);
+  release.set_value();
+  assert(pending.get() == R"({"ok":true})");
   dashboard.Stop();
   return 0;
 }

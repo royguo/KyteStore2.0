@@ -15,16 +15,17 @@
 
 namespace kyte::v2::local {
 struct MetadataStats : DiskSpaceUsage {
-  uint64_t bytes = 0;                                          // Current managed metadata bytes.
-  uint64_t peak_bytes = 0;                                     // Peak managed metadata bytes.
-  uint64_t byte_limit = 0;                                     // Metadata memory limit in bytes.
-  uint64_t record_limit = 0;                                   // Maximum number of admitted records.
-  uint64_t rejected = 0;                                       // Metadata reservations rejected.
-  uint64_t locators = 0;                                       // Physical locator records.
-  uint64_t records = 0;                                        // Logical Chunk records.
-  uint64_t preparing = 0;                                      // Records reserved for a pending create.
-  uint64_t recovery_pending = 0;                               // Records awaiting recovery.
-  uint64_t reclaim_pending = 0;                                // Records awaiting reclamation.
+  uint64_t bytes = 0;             // Current managed metadata bytes.
+  uint64_t peak_bytes = 0;        // Peak managed metadata bytes.
+  uint64_t byte_limit = 0;        // Metadata memory limit in bytes.
+  uint64_t record_limit = 0;      // Maximum number of admitted records.
+  uint64_t rejected = 0;          // Metadata reservations rejected.
+  uint64_t locators = 0;          // Physical locator records.
+  uint64_t records = 0;           // Logical Chunk records.
+  uint64_t preparing = 0;         // Records reserved for a pending create.
+  uint64_t recovery_pending = 0;  // Records awaiting recovery.
+  uint64_t reclaim_bytes = 0;     // Former logical lengths of tombstones. Excludes backend allocation overhead.
+  uint64_t reclaim_pending = 0;   // Records awaiting reclamation.
   std::array<uint64_t, KYTESTORE_CHUNK_STATE_COUNT> states{};  // Chunk counts indexed by disposition.
 };
 // Owner-thread sub-budget. Allocations still use ordinary new/delete, so the

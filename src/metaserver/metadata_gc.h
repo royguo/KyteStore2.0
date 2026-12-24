@@ -39,12 +39,13 @@ class MetadataGc {
   void Metrics(protocol::OpenMetricsCounters&) const;
 
  private:
-  enum class Result { Done, Blocked, More };
+  enum class Result { Done, ParentDue, Blocked, More };
   static bool Authorized(const GcStateRecord&, const GcStateRecord&, uint64_t now);
   static Result Sweep(Transaction&, Table, uint64_t id, uint64_t& cursor);
   static Result SweepGroup(Transaction&, uint64_t id, uint64_t& cursor);
   MetadataStore& store_;
   std::atomic<uint64_t> collected_{0}, deferred_{0}, contended_{0}, failed_{0}, elapsed_us_{0};
+  std::atomic<uint64_t> parents_due_{0};  // Last retired Group committed a fresh Blob eligibility check.
   std::atomic<uint64_t> oldest_due_age_us_{0};
 };
 }  // namespace kyte::meta

@@ -25,6 +25,7 @@ MetadataStats MemoryLocalKV::Metadata() const {
   static_cast<DiskSpaceUsage&>(s) = logical_space_.Usage(physical_used_bytes_);
   s.recovery_pending = recovery_pending_;
   s.reclaim_pending = reclaim_pending_;
+  s.reclaim_bytes = static_cast<uint64_t>(std::min<unsigned __int128>(reclaim_bytes_, UINT64_MAX));
   return s;
 }
 void MemoryLocalKV::Adopt(MemoryLocalKV& other) {
@@ -36,6 +37,7 @@ void MemoryLocalKV::Adopt(MemoryLocalKV& other) {
   std::swap(committed_, other.committed_);
   std::swap(recovery_pending_, other.recovery_pending_);
   std::swap(reclaim_pending_, other.reclaim_pending_);
+  std::swap(reclaim_bytes_, other.reclaim_bytes_);
   std::swap(logical_space_, other.logical_space_);
   std::swap(states_, other.states_);
   std::swap(snapshot_valid_, other.snapshot_valid_);
@@ -114,8 +116,14 @@ Result MemoryLocalKV::Put(std::uint64_t id, const ChunkState& state) {
   logical_space_.Add(state);
   if (record.version && record.state.NeedsLocalRecheck()) --recovery_pending_;
   if (state.NeedsLocalRecheck()) ++recovery_pending_;
-  if (record.version && record.state.NeedsReclaim()) --reclaim_pending_;
-  if (state.NeedsReclaim()) ++reclaim_pending_;
+  if (record.version && record.state.NeedsReclaim()) {
+    --reclaim_pending_;
+    reclaim_bytes_ -= record.state.length;
+  }
+  if (state.NeedsReclaim()) {
+    ++reclaim_pending_;
+    reclaim_bytes_ += state.length;
+  }
   if (!record.version) {
     --preparing_;
     ++committed_;
@@ -173,6 +181,7 @@ Result MemoryLocalKV::EraseDeleted(uint64_t id, uint64_t chunk_journal_sn) {
       record.state.chunk_journal_sn != chunk_journal_sn)
     return {Code::kConflict, "tombstone no longer matches delete chunk_journal_sn"};
   --reclaim_pending_;
+  reclaim_bytes_ -= record.state.length;
   --committed_;
   --states_[size_t(ChunkStatus::LogicalDeleted)];
   FreeSlot(it->second);

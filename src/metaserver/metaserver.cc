@@ -206,6 +206,7 @@ void MetaServer::RunCatalogLoop() {
   meta::ReclaimTurn turn;
   meta::OfflineScanPoll offline;
   auto next_expiry = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> gc_due;
   std::chrono::milliseconds delay;
   do {
     delay = std::chrono::seconds(1);
@@ -223,6 +224,17 @@ void MetaServer::RunCatalogLoop() {
         auto s = service->Maintain({cluster_id_, 1'000'000}, 16, turn, expiry_due);
         if (s.ok()) {
           if (expiry_due) next_expiry = now + std::chrono::seconds(1);
+          // Give CS cleanup receipts time to arrive. At most one early check per
+          // collector lease, with no new timer, foreground signal or idle DB poll.
+          if (turn.progressed && !gc_due) gc_due = now + std::chrono::microseconds(meta::MetadataGc::kLeaseUs);
+          if (gc_due && now >= *gc_due && !service->YieldToForeground()) {
+            gc_due.reset();
+            {
+              std::lock_guard lock(stop_mutex_);
+              gc_requested_ = true;
+            }
+            stop_cv_.notify_all();
+          }
           if (turn.progressed)
             delay = std::chrono::milliseconds(5);
           else
@@ -339,6 +351,7 @@ void MetaServer::RunInventoryLoop() {
 }
 void MetaServer::RunGcLoop() {
   for (;;) {
+    bool idle = false;
     auto wait = std::chrono::milliseconds(1000);
     if (auto* service = Api()) {
       const auto started = std::chrono::steady_clock::now();
@@ -353,12 +366,16 @@ void MetaServer::RunGcLoop() {
                             static_cast<unsigned long long>(cluster_id_), round.examined, round.collected,
                             round.deferred);
       }
+      idle = s.ok() && !round.busy;
       wait = meta::MetadataGc::NextDelay(
           s, round, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started),
           std::chrono::seconds(network_->metadata_gc_interval_seconds), round.busy && service->YieldToForeground());
     }
     std::unique_lock lock(stop_mutex_);
-    if (stop_cv_.wait_for(lock, wait, [this] { return stopping_.load(); })) return;
+    // A hint may shorten an idle wait, never a backoff or an active slice's rest period.
+    stop_cv_.wait_for(lock, wait, [&] { return stopping_.load() || (idle && gc_requested_); });
+    if (stopping_.load()) return;
+    gc_requested_ = false;
   }
 }
 void MetaServer::SetDashboardRoute(std::string route) {

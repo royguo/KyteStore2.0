@@ -254,8 +254,7 @@ Status Service::Maintain(const Call& c, uint32_t limit, ReclaimTurn& turn, bool 
   if (!limit || limit > 256) return {KYTESTORE_INVALID_ARGUMENT, "invalid maintenance batch size"};
   ReclaimTurn next;
   auto status = Transact(c, Access::CatalogMaintenance, [&](Transaction& tx) -> Status {
-    next = turn;
-    next.progressed = false;
+    next = {turn.prefix, turn.detached};
     if (expire_sessions) ExpireSessions(tx, limit);
     // Keep the ticket fan-out and the duration of any catalog row lock bounded in every transaction.
     const auto groups = std::min<uint32_t>(limit, 4);
@@ -263,7 +262,17 @@ Status Service::Maintain(const Call& c, uint32_t limit, ReclaimTurn& turn, bool 
     ReclaimDetached(tx, groups, next);
     return {};
   });
-  if (status.ok()) turn = next;
+  // A failed commit publishes neither the cursor nor an apparent reduction in live mappings.
+  if (status.ok()) {
+    turn = next;
+    if (next.progressed) {
+      reclaim_turns_.fetch_add(1, std::memory_order_relaxed);
+      prefix_groups_.fetch_add(next.prefix_groups, std::memory_order_relaxed);
+      detached_groups_.fetch_add(next.detached_groups, std::memory_order_relaxed);
+      prefix_bytes_.fetch_add(next.prefix_bytes, std::memory_order_relaxed);
+      detached_bytes_.fetch_add(next.detached_bytes, std::memory_order_relaxed);
+    }
+  }
   return status;
 }
 

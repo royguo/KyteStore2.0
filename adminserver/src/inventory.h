@@ -6,12 +6,15 @@
 
 namespace kyte::admin {
 struct Sample {
-  Time received{};                 // Local first observation of this owner sample timestamp.
-  int64_t at = 0;                  // Owner clock in milliseconds, used only for duplicate detection.
-  std::string phase;               // Process lifecycle phase from the status page.
-  std::optional<uint64_t> used;    // Allocated physical backend bytes if reported.
-  std::optional<uint64_t> usable;  // Total usable physical bytes if reported.
-  json::object fields;             // Bounded selection of status fields exposed on a directory page.
+  Time received{};                        // Local first observation of this owner sample timestamp.
+  int64_t at = 0;                         // Owner clock in milliseconds, used only for duplicate detection.
+  std::string phase;                      // Process lifecycle phase from the status page.
+  std::optional<uint64_t> used;           // Allocated physical backend bytes if reported.
+  std::optional<uint64_t> usable;         // Total usable physical bytes if reported.
+  std::optional<uint64_t> logical;        // Live lengths on this CS, including protection units.
+  std::optional<uint64_t> reclaim;        // Tombstones awaiting physical removal.
+  std::optional<uint64_t> pending_bytes;  // Former logical lengths of those tombstones.
+  json::object fields;                    // Bounded selection of status fields exposed on a directory page.
   static Sample Parse(const Target&, std::string_view body, const Sample* previous, Time now);
 };
 struct History {
@@ -37,18 +40,23 @@ using Publication = std::shared_ptr<const Snapshot>;
 using Query = std::map<std::string, std::string>;
 
 struct Totals {
-  uint64_t registered = 0;  // Processes in the most recent complete directory.
-  uint64_t live = 0;        // Leases valid at the evaluation timestamp.
-  uint64_t expired = 0;     // Expirations confirmed by the Coordinator.
-  uint64_t pending = 0;     // Local deadlines awaiting Coordinator confirmation.
-  uint64_t serving = 0;     // Live processes reporting a fresh serving phase.
-  uint64_t unknown = 0;     // Live processes without a fresh status.
-  uint64_t sampled = 0;     // Disks contributing to both physical byte sums.
-  uint64_t used = 0;        // Allocated physical bytes.
-  uint64_t usable = 0;      // Total usable physical bytes.
-  uint64_t paused = 0;      // Live disks not accepting new allocations.
-  uint64_t offline = 0;     // Disks administratively offline.
-  uint64_t issues = 0;      // Unavailable or unmeasured processes outside planned outages.
+  uint64_t registered = 0;     // Processes in the most recent complete directory.
+  uint64_t live = 0;           // Leases valid at the evaluation timestamp.
+  uint64_t expired = 0;        // Expirations confirmed by the Coordinator.
+  uint64_t pending = 0;        // Local deadlines awaiting Coordinator confirmation.
+  uint64_t serving = 0;        // Live processes reporting a fresh serving phase.
+  uint64_t unknown = 0;        // Live processes without a fresh status.
+  uint64_t sampled = 0;        // Disks contributing to both physical byte sums.
+  uint64_t used = 0;           // Allocated physical bytes.
+  uint64_t usable = 0;         // Total usable physical bytes.
+  uint64_t accounted = 0;      // Disks with all four comparable space and queue measurements.
+  uint64_t logical = 0;        // Live bytes on those disks, including protection.
+  uint64_t allocated = 0;      // Backend allocations for the same set of disks.
+  uint64_t reclaim = 0;        // Pending physical removals for the same set.
+  uint64_t pending_bytes = 0;  // Logical bytes in those pending removals.
+  uint64_t paused = 0;         // Live disks not accepting new allocations.
+  uint64_t offline = 0;        // Disks administratively offline.
+  uint64_t issues = 0;         // Unavailable or unmeasured processes outside planned outages.
   void Add(const Totals&);
   json::object Json() const;
 };

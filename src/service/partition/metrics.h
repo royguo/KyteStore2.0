@@ -29,6 +29,7 @@ inline void AddMetadata(MetadataStats& x, const MetadataStats& y) {
   x.preparing += y.preparing;
   x.recovery_pending += y.recovery_pending;
   x.reclaim_pending += y.reclaim_pending;
+  x.reclaim_bytes += std::min(UINT64_MAX - x.reclaim_bytes, y.reclaim_bytes);
   for (size_t i = 0; i < x.states.size(); ++i) x.states[i] += y.states[i];
 }
 // Each partition has its own cache and directory. Queue, DMA and poller
@@ -103,6 +104,7 @@ inline void AddRpc(RpcAdmissionStats& a, const RpcAdmissionStats& b) {
 }
 inline void AddWorker(RpcMetricsSnapshot& x, const RpcMetricsSnapshot& y, unsigned w) {
   AddStore(x.resources, y.resources);
+  x.mounted_reclaim.Add(y.mounted_reclaim);
   x.store_fenced |= y.store_fenced;
 
   x.rtc[w] = y.rtc[w];

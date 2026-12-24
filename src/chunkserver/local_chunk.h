@@ -21,6 +21,7 @@
 #include "chunkserver/disk_space.h"
 #include "chunkserver/io_metrics.h"
 #include "chunkserver/metadata_budget.h"
+#include "chunkserver/reclaim_queue.h"
 #include "chunkserver/repair_bandwidth.h"
 #include "common/crc32c.h"
 #include "common/memory.h"
@@ -108,6 +109,7 @@ class MemoryLocalKV final : public LocalKV {
   // ID field. No additional per-record storage is needed for Create rollback.
   std::deque<KVRecord, MetadataAllocator<KVRecord>> records_;
   LogicalSpaceTotals logical_space_;
+  unsigned __int128 reclaim_bytes_ = 0;  // Sum of pending tombstone lengths, including saturated gauge excess.
   std::optional<uint64_t> physical_used_bytes_;
   size_t free_head_ = SIZE_MAX, preparing_ = 0, committed_ = 0, recovery_pending_ = 0, reclaim_pending_ = 0;
   std::array<uint64_t, KYTESTORE_CHUNK_STATE_COUNT> states_{};
@@ -319,6 +321,8 @@ class LocalChunkStore {
   Result ReclaimDeleted(uint64_t id);
 
  private:
+  friend class ChunkRecovery;
+  ReclaimQueue recent_deletes_;  // Optional first attempts, validated again on the partition owner.
   friend class ChunkRepairer;
   friend class ChunkScrubber;
   ChunkRepairOptions repair_options_;

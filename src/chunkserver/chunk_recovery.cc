@@ -246,8 +246,60 @@ Result ChunkRecovery::Scan(ChunkFS& fs, MemoryLocalKV& directory, RecoveryStats&
   for (auto* fiber : workers) photon::thread_join(fiber);
   return failure;
 }
+static void RetryOne(LocalChunkStore& store, uint64_t id, const ChunkState& state, RecoveryWorkStats* stats,
+                     Result& last_error) {
+  auto* work = stats ? (state.NeedsReclaim() ? &stats->reclaim : &stats->repair) : nullptr;
+  if (work) ++work->attempts;
+  auto result = store.RetryRecovery(id);
+  if (stats && result.ok() && state.NeedsReclaim()) stats->reclaim.bytes += state.length;
+  if (work) {
+    if (result.ok())
+      ++work->successes;
+    else
+      ++work->failures;
+  }
+  if (!result.ok()) {
+    LOG_EVERY_N_SECONDS(WARNING, 5, kytestore::logging::Fields{state.unique_id},
+                        "chunk_recovery_retry_failed chunk=%llu code=%s detail=%s", (unsigned long long)id,
+                        kytestore::client::CodeName(result.code), result.message.c_str());
+    last_error = std::move(result);
+  }
+}
+
+Result ChunkRecovery::ReclaimRecent(LocalChunkStore& store, MemoryLocalKV& directory, const std::atomic<bool>& stopping,
+                                    RecoveryWorkStats& stats) {
+  auto& queue = store.recent_deletes_;
+  if (!queue.Size()) return {};
+  const auto start = kytestore::SystemUtil::MonotonicMicros();
+  const auto limit = std::min(queue.Size(), ReclaimQueue::kBatch);
+  Result last_error;
+  for (size_t i = 0; i < limit && !store.IsFenced() && !stopping.load(std::memory_order_relaxed); ++i) {
+    // Recheck after every yield. A newly arrived request takes priority over
+    // draining a backlog. An idle partition can use a longer bounded slice.
+    if (i) {
+      const auto budget =
+          store.mutations_ || !store.active_reads_.empty() ? ReclaimQueue::kBusyUs : ReclaimQueue::kIdleUs;
+      if (kytestore::SystemUtil::MonotonicMicros() - start >= budget) break;
+    }
+    ReclaimQueue::Hint hint;
+    if (!queue.Pop(hint)) break;
+    ChunkState state;
+    // A scan or an explicit retry can finish this delete before the hint runs.
+    // Never apply the old work to a replacement or to a different journal decision.
+    if (!directory.Get(hint.id, state).ok() || !state.NeedsReclaim() || state.unique_id != hint.uid ||
+        state.chunk_journal_sn != hint.sn)
+      continue;
+    ++stats.reclaim.recent;
+    RetryOne(store, hint.id, state, &stats, last_error);
+    photon::thread_yield();
+  }
+  return last_error;
+}
 Result ChunkRecovery::RetryPending(LocalChunkStore& store, MemoryLocalKV& directory, const std::atomic<bool>& stopping,
                                    RecoveryWorkStats* stats) {
+  if (stopping.load(std::memory_order_relaxed) || store.IsFenced()) return {};
+  // The scan covers the current directory. Deletes committed while it yields can queue new hints.
+  store.recent_deletes_.Clear();
   if (!directory.HasPendingRecovery()) return {};
   Result last_error;
   size_t cursor = 0;
@@ -264,21 +316,7 @@ Result ChunkRecovery::RetryPending(LocalChunkStore& store, MemoryLocalKV& direct
       if (store.IsFenced() || stopping.load(std::memory_order_relaxed)) return last_error;
       ChunkState state;
       if (!directory.Get(*id, state).ok()) continue;
-      auto* work = stats ? (state.NeedsReclaim() ? &stats->reclaim : &stats->repair) : nullptr;
-      if (work) ++work->attempts;
-      auto result = store.RetryRecovery(*id);
-      if (work) {
-        if (result.ok())
-          ++work->successes;
-        else
-          ++work->failures;
-      }
-      if (!result.ok()) {
-        LOG_EVERY_N_SECONDS(WARNING, 5, kytestore::logging::Fields{state.unique_id},
-                            "chunk_recovery_retry_failed chunk=%llu code=%s detail=%s", (unsigned long long)*id,
-                            kytestore::client::CodeName(result.code), result.message.c_str());
-        last_error = std::move(result);
-      }
+      RetryOne(store, *id, state, stats, last_error);
       photon::thread_yield();
     }
     photon::thread_yield();

@@ -71,6 +71,14 @@ std::string Service::WorkMetricsText() const {
 }
 void Service::WorkMetrics(protocol::OpenMetricsCounters& out) const {
   read_maps_.Metrics(out);
+  out.Family("kytestore_metaserver_reclaim_turns");
+  out.Sample(reclaim_turns_.load(std::memory_order_relaxed));
+  out.Family("kytestore_metaserver_reclaim_groups");
+  out.Sample(prefix_groups_.load(std::memory_order_relaxed), {{"source", "prefix"}});
+  out.Sample(detached_groups_.load(std::memory_order_relaxed), {{"source", "detached"}});
+  out.Family("kytestore_metaserver_reclaim_mapped_bytes");
+  out.Sample(prefix_bytes_.load(std::memory_order_relaxed), {{"source", "prefix"}});
+  out.Sample(detached_bytes_.load(std::memory_order_relaxed), {{"source", "detached"}});
   out.Family("kytestore_metaserver_offline_disk_scan_pages");
   out.Sample(offline_pages_.load(std::memory_order_relaxed));
   out.Family("kytestore_metaserver_offline_disk_checks");

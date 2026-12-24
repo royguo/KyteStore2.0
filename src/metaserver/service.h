@@ -18,6 +18,9 @@
 #include "metaserver/placement_directory.h"
 #include "metaserver/service_options.h"
 #include "metaserver/store.h"
+namespace kyte::protocol {
+struct BlobInspection;
+}  // namespace kyte::protocol
 
 namespace kyte::meta {
 // One catalog worker owns this volatile cursor. Restarting at zero rediscovers all durable work.
@@ -32,9 +35,13 @@ struct OfflineScanPoll {
   uint64_t next_check_us = 0;  // Local monotonic time when this worker should check the shared cursor again.
 };
 struct ReclaimTurn {
-  ReclaimSweep prefix;      // Position in the queue of released Blob prefixes.
-  ReclaimSweep detached;    // Independent position in the queue of detached Groups.
-  bool progressed = false;  // The last committed turn consumed a marker or retired a Group.
+  ReclaimSweep prefix;           // Position in the queue of released Blob prefixes.
+  ReclaimSweep detached;         // Independent position in the queue of detached Groups.
+  bool progressed = false;       // The last committed turn consumed a marker or retired a Group.
+  uint32_t prefix_groups = 0;    // Released mappings retired in this transaction.
+  uint32_t detached_groups = 0;  // Detached suffix Groups retired in this transaction.
+  uint64_t prefix_bytes = 0;     // Released logical bytes before protection, excluding in-Group cuts.
+  uint64_t detached_bytes = 0;   // Formerly mapped suffix bytes before protection.
 };
 
 // The three injected dependencies outlive the service. All authoritative state belongs to the store.
@@ -42,6 +49,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
  public:
   Service(uint64_t cluster_id, MetadataStore&, coordinator::Membership&, ChunkControlClient&, ServiceOptions);
   std::string WorkMetricsText() const;
+  Status InspectBlob(const protocol::BlobInspection&, std::string& body);
   PhysicalWorkSnapshot PhysicalSnapshot() const noexcept;
   void WorkMetrics(protocol::OpenMetricsCounters&) const;
   Status ResolveCreate(const Mutation&, const kytestore::BlobCreateOptions&, BlobId&) override;
@@ -308,6 +316,9 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   std::array<std::atomic<uint64_t>, StageCount> work_stage_us_{}, work_stage_calls_{};
   std::atomic<uint64_t> busy_tasks_{}, busy_groups_{}, pressure_yields_{};
   std::atomic<uint64_t> claimed_tickets_{};
+  std::atomic<uint64_t> reclaim_turns_{};                      // Committed nonempty maintenance transactions.
+  std::atomic<uint64_t> prefix_groups_{}, detached_groups_{};  // Retired Groups by source.
+  std::atomic<uint64_t> prefix_bytes_{}, detached_bytes_{};    // Retired logical bytes by source.
   std::atomic<uint64_t> delete_batches_{}, delete_receipts_{};
   std::atomic<uint64_t> healthy_batches_{}, healthy_receipts_{}, last_due_age_us_{};
   MetadataStore& store_;

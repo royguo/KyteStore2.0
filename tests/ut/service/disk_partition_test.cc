@@ -125,6 +125,11 @@ static void SharedMetadata() {
 static void Accounting() {
   RpcMetricsSnapshot first, second;
   first.resources.metadata.records = 3;
+  first.resources.metadata.reclaim_bytes = UINT64_MAX - 3;
+  first.mounted_reclaim.bytes = 101;
+  second.mounted_reclaim.bytes = 102;
+  second.mounted_reclaim.recent = 3;
+  second.resources.metadata.reclaim_bytes = 10;
   first.resources.dma_capacity = 32;
   first.resources.handles.resident = 5;
   first.resources.io_pending.depth = 7;
@@ -143,6 +148,8 @@ static void Accounting() {
   // The third partition shares the second worker's poller and DMA pool.
   partition::AddStore(second.resources, third);
   partition::AddWorker(first, second, 1);
+  assert(first.resources.metadata.reclaim_bytes == UINT64_MAX);
+  assert(first.mounted_reclaim.bytes == 203 && first.mounted_reclaim.recent == 3);
   assert(first.resources.metadata.records == 21 && first.resources.handles.resident == 27);
   assert(first.resources.dma_capacity == 64 && first.resources.io_pending.depth == 10);
   assert(first.resources.io_pending.oldest_us == 15 && first.rtc[1].bytes == 9123);

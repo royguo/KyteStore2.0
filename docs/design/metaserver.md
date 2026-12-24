@@ -656,6 +656,10 @@ the Session available for rechecking. The same statement removes the locked bodi
 checks both deletion counts. A rollback preserves both rows. If the commit reply is lost, the next
 scan observes the durable result. [Session collection](../../src/metaserver/sql/session_gc.cc)
 
+The [catalog worker](../../src/metaserver/resize.cc) can use spare capacity within one prefix retirement transaction to retire Groups from several small Blobs. It examines at most four markers and takes at most four mapped Groups in total. It advances the cursor after the last marker visited and publishes progress only after commit. A separate bounded pass handles detached suffixes.
+
+After retirement progress, the catalog worker requests one early collection after a five-second lease period if the foreground pool has room. This can shorten the collector's idle wait. It leaves error backoff, lease ownership and foreground yielding in effect. After removing the final membership anchor of a deleted Blob, the collector schedules that parent again in the same transaction. The Blob sweep still rechecks every dependency and owner. A duplicate hint or a candidate that outlives its object is safe to consume.
+
 A retired Group keeps a catalog membership anchor until GC has checked its mappings and outstanding physical obligations. Within each bounded page, GC retires all parked creation probes covered by a completed inventory that started after their handoff. It commits their ticket removals and slot revisions together. A disk without covering evidence keeps its decision. Back up the three tables together with the catalog, allocator and schema metadata. [Physical storage](../../src/metaserver/sql/physical_tasks.cc) · [Catalog and GC storage](../../src/metaserver/sql/catalog_tasks.cc)
 
 | Setting or limit | Behavior |

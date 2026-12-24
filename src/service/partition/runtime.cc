@@ -39,6 +39,7 @@ struct MountedPartition {
   std::string path;
   uint64_t generation = 0;
   RecoveryWorkStats recovery;
+  RecoverySchedule retry_schedule;
   BlobAuditStats audit;
   MountedPartition(const MetadataOptions& opts, MetadataBudget::Shared& shared) : budget(opts, &shared) {}
   Result Open(unsigned p, ChunkServerConfig config, const DiskLayout& layout, ChunkServerHost::BackendFactory& factory,
@@ -80,8 +81,11 @@ struct MountedPartition {
         return checkpoint->Dump(directory, generation, c.chunk_meta_checkpoint.batch_records);
       }
       case Task::Recovery: {
+        if (!retry_schedule.FullSweepDue(Clock::MonotonicMicros()))
+          return ChunkRecovery::ReclaimRecent(*store, directory, stop, recovery);
         auto r = ChunkRecovery::RetryPending(*store, directory, stop, &recovery);
         auto reclaimed = store->ReclaimRepairObjects();
+        store->RefreshDisk();
         return r.ok() ? reclaimed : r;
       }
       case Task::Retention:
@@ -253,6 +257,7 @@ struct PartitionRuntime::Impl {
       void IncludeMounts(RpcMetricsSnapshot& s) {
         for (auto& p : mounts) {
           s.store_fenced |= p->store->IsFenced();
+          s.mounted_reclaim.Add(p->recovery.reclaim);
           if (!index || p != mounts.front()) partition::AddStore(s.resources, p->store->GetIoResources(false));
         }
       }
@@ -296,7 +301,6 @@ struct PartitionRuntime::Impl {
                 continue;
               if (t == Task::RepairScrub && !host.membership->MayServe(Clock::MonotonicMicros())) continue;
               auto status = p->Maintain(t, host.draining, config);
-              if (t == Task::Recovery) p->store->RefreshDisk();
               if (!status.ok())
                 LOG_EVERY_N_SECONDS(ERROR, 5, "rtc=%u task=%u path=%s error=%s", index, unsigned(t), p->path.c_str(),
                                     status.message.c_str());

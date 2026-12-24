@@ -29,27 +29,41 @@ StorePage Service::NextReclaimJobs(Transaction& tx, Table table, ReclaimSweep& s
 }
 
 void Service::ReclaimPrefix(Transaction& tx, size_t group_limit, ReclaimTurn& turn) {
-  // A released prefix never becomes writable again. Coalesce front truncations
-  // per Blob and detach a bounded number of mappings in each maintenance turn.
-  const auto jobs = NextReclaimJobs(tx, Table::Reclaim, turn.prefix, 1);
+  // A single large prefix can fill the whole slice. Spend unused Group slots on the next
+  // small Blobs, bounding BOTH marker locks (including empty prefixes) and physical fan-out.
+  auto jobs = NextReclaimJobs(tx, Table::Reclaim, turn.prefix, group_limit);
   if (jobs.empty()) return;
-  turn.progressed = true;
-  const auto& [job, row] = jobs.front();
-  const auto end = std::get<uint64_t>(row);
-  if (!end) throw StoreFailure{{KYTESTORE_CORRUPTION, "zero prefix reclamation end"}};
-  auto mappings = tx.Range({Table::Mapping, job.owner}, {Table::Mapping, job.owner, end - 1}, group_limit + 1);
-  const bool finished = mappings.size() <= group_limit;
-  if (!finished) mappings.pop_back();
+  StorePage mappings;
+  std::vector<StoreKey> finished;
+  for (const auto& [job, row] : jobs) {
+    const auto end = std::get<uint64_t>(row);
+    if (!end) throw StoreFailure{{KYTESTORE_CORRUPTION, "zero prefix reclamation end"}};
+    const size_t remaining = group_limit - mappings.size();
+    auto part = tx.Range({Table::Mapping, job.owner}, {Table::Mapping, job.owner, end - 1}, remaining + 1);
+    if (part.size() <= remaining)
+      finished.push_back(job);
+    else
+      part.pop_back();
+    for (auto& entry : part) mappings.emplace_back(std::move(entry));
+    // NextReclaimJobs read ahead. Resume after the last owner actually visited. A
+    // partially processed owner will get another turn after the frozen pass wraps.
+    turn.prefix.after = job.owner;
+    if (mappings.size() == group_limit) break;
+  }
+
   auto groups = ReadReferencedGroups(tx, mappings);
   for (size_t i = 0; i < groups.size(); ++i) {
     const auto& key = mappings[i].first;
     auto& g = groups[i];
-    if (g.blob.high != cluster_id_ || g.blob.low != job.owner || g.chunk.plan.blob_start != key.index)
+    if (g.blob.high != cluster_id_ || g.blob.low != key.owner || g.chunk.plan.blob_start != key.index)
       throw StoreFailure{{KYTESTORE_CORRUPTION, "prefix mapping ownership changed"}};
     Retire(tx, g, true);
     tx.Erase(key);
+    turn.prefix_bytes += g.chunk.mapped_length;
   }
-  if (finished) tx.Erase(job);
+  for (const auto& job : finished) tx.Erase(job);
+  turn.prefix_groups = groups.size();
+  turn.progressed = true;
 }
 void Service::ReclaimDetached(Transaction& tx, size_t limit, ReclaimTurn& turn) {
   auto jobs = NextReclaimJobs(tx, Table::Detached, turn.detached, limit);
@@ -64,7 +78,9 @@ void Service::ReclaimDetached(Transaction& tx, size_t limit, ReclaimTurn& turn) 
       throw StoreFailure{{KYTESTORE_CORRUPTION, "detached group identity changed"}};
     Retire(tx, g, true);
     tx.Erase(key);
+    turn.detached_bytes += g.chunk.mapped_length;
   }
+  turn.detached_groups = groups.size();
 }
 void Service::Cut(Transaction& tx, BlobRecord& b, uint64_t end, RangeRelease* release) {
   // A boundary Group can still supply UAW parity and redo for retained bytes. Clip only its logical mapping.

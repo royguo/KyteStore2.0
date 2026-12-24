@@ -1490,6 +1490,7 @@ Result LocalChunkStore::Delete(std::uint64_t id, std::uint64_t unique_id) try {
     return {Code::kJournalUnavailable, "logical deletion committed; local directory fenced until replay"};
   fenced_.erase(id);
   DropTail(id);
+  recent_deletes_.Push({id, state.unique_id, state.chunk_journal_sn});
   LOG(INFO, kytestore::logging::Fields{state.unique_id},
       "logical_deleted chunk=%llu uid=%llu chunk_journal_sn=%llu length=%llu", (unsigned long long)id,
       (unsigned long long)unique_id, (unsigned long long)state.chunk_journal_sn, (unsigned long long)state.length);

@@ -21,6 +21,7 @@ enum class MaintenanceTask : size_t {
 };
 struct MaintenanceSchedule {
   static constexpr uint64_t kWatchdogUs = 100000, kRetryUs = 5000000;
+  static constexpr uint64_t kReclaimUs = 100000;  // Cheap first attempts only. Full retries remain at kRetryUs.
   static constexpr std::array<const char*, size_t(MaintenanceTask::Count)> kNames = {
       "chunk_meta_checkpoint", "recovery",      "metrics", "rpc_watchdog", "retention", "blob_audit", "repair_scrub",
       "coordinator_heartbeat", "meta_heartbeat"};
@@ -28,7 +29,7 @@ struct MaintenanceSchedule {
   static constexpr MaintenanceSchedule Host(uint64_t chunk_meta_checkpoint_us, uint64_t metrics_seconds, bool spdk,
                                             uint64_t scrub_us = ChunkRepairOptions{}.scrub_interval_us,
                                             uint64_t heartbeat_seconds = MembershipOptions::kDefaultIntervalSeconds) {
-    return {{chunk_meta_checkpoint_us, kRetryUs, metrics_seconds * 1000000, kWatchdogUs, 30000000,
+    return {{chunk_meta_checkpoint_us, kReclaimUs, metrics_seconds * 1000000, kWatchdogUs, 30000000,
              spdk ? 30000000ULL : 0, scrub_us, heartbeat_seconds * 1000000, heartbeat_seconds * 1000000}};
   }
   constexpr uint64_t operator[](MaintenanceTask task) const { return intervals[size_t(task)]; }
@@ -43,6 +44,16 @@ struct MaintenanceSchedule {
     return count;
   }
   constexpr size_t Fds() const { return 1 + 2 * Enabled(); }
+};
+// The existing owner coroutine runs both paths serially. A stream of new
+// tombstones cannot move the next full sweep into the future.
+struct RecoverySchedule {
+  uint64_t next_us = 0;  // Monotonic time of the next full scan. Zero also handles startup and forced repair cleanup.
+  bool FullSweepDue(uint64_t now) {
+    if (now < next_us) return false;
+    next_us = now + MaintenanceSchedule::kRetryUs;
+    return true;
+  }
 };
 struct MaintenanceStats {
   static constexpr auto kNames = MaintenanceSchedule::kNames;
