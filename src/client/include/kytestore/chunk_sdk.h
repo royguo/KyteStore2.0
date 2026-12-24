@@ -178,6 +178,10 @@ class ChunkSdk {
   Status SyncChunk(uint64_t id, uint64_t uid, uint64_t end) {
     return Invoke([&](auto* e) { return kytestore_chunk_sync(client_, id, uid, end, e); });
   }
+  Status TrimClusters(uint64_t id, uint64_t uid, std::span<const kytestore_page_range_t> ranges) {
+    return Invoke(
+        [&](auto* e) { return kytestore_chunk_trim_clusters(client_, id, uid, ranges.data(), ranges.size(), e); });
+  }
   Status TrimChunk(uint64_t id, uint64_t unique_id, uint64_t offset, uint64_t length) {
     return Invoke([&](auto* e) { return kytestore_chunk_trim(client_, id, unique_id, offset, length, e); });
   }

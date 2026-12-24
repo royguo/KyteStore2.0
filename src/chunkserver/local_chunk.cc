@@ -1500,26 +1500,42 @@ Result LocalChunkStore::Delete(std::uint64_t id, std::uint64_t unique_id) try {
 } catch (...) {
   return {Code::kInternal, {}};
 }
-Result LocalChunkStore::Trim(std::uint64_t id, std::uint64_t unique_id, std::uint64_t offset,
-                             std::uint64_t length) try {
-  if (!unique_id) return {Code::kInvalidArgument, "local unique_id is required"};
-  if (RepairMutationBlocked(id)) return {Code::kBusy, "chunk is in a repair task or source view"};
-  ExceptionFence effects{lifecycle_failed_};
-  auto range = kytestore::client::ValidateRange(offset, length);
+Result LocalChunkStore::Trim(uint64_t id, uint64_t unique_id, uint64_t offset, uint64_t length) {
+  const auto range = kytestore::client::ValidateRange(offset, length);
   if (!range.ok()) return range;
+  if (!length || offset % kPayloadBytes || length % kPayloadBytes)
+    return {Code::kInvalidArgument, "discard requires nonempty page-aligned bytes"};
+  const DiscardedPages pages{offset / kPayloadBytes, length / kPayloadBytes};
+  return TrimPages(id, unique_id, {&pages, 1}, false);
+}
+Result LocalChunkStore::TrimClusters(uint64_t id, uint64_t uid, std::span<const DiscardedPages> pages) {
+  return TrimPages(id, uid, pages, true);
+}
+Result LocalChunkStore::TrimPages(uint64_t id, uint64_t unique_id, std::span<const DiscardedPages> pages,
+                                  bool clusters) try {
+  if (!unique_id || pages.empty()) return {Code::kInvalidArgument, "trim requires an instance and ranges"};
+  if (RepairMutationBlocked(id) || trimming_.contains(id))
+    return {Code::kBusy, "chunk is being repaired, read by repair or trimmed"};
+  ExceptionFence effects{lifecycle_failed_};
   ChunkState state;
   auto result = Load(id, state);
   if (!result.ok()) return result;
   if (state.unique_id != unique_id) return {Code::kConflict, "trim target unique_id changed"};
   if (state.status != ChunkStatus::Sealed) return {Code::kConflict, "discard requires a sealed chunk"};
   if (state.NeedsWriteRecovery()) return {Code::kConflict, "chunk writes require tail recovery"};
-  if (!length || offset % kPayloadBytes || length % kPayloadBytes)
-    return {Code::kInvalidArgument,
-            "discard requires nonempty " + std::to_string(kPayloadBytes) + "-byte aligned range"};
-  if (offset > state.length || length > state.length - offset)
-    return {Code::kOutOfRange, "discard exceeds chunk length"};
-  const auto tail_begin = DiscardedPages::InteriorPages(state.length) * kPayloadBytes;
-  if (offset + length > tail_begin) return {Code::kInvalidArgument, "discard must preserve the final data page"};
+  // Validate the entire batch before touching storage, including the header shift and the
+  // original sealed tail. Replaying a partial device completion is safe for this UID.
+  uint64_t end = 0;
+  for (auto [first, count] : pages) {
+    constexpr auto n = kytestore::protocol::kReclaimClusterPages;
+    if (!count || first < end || first > state.length / kPayloadBytes || count > state.length / kPayloadBytes - first)
+      return {Code::kOutOfRange, "invalid or unordered discard pages"};
+    end = first + count;
+    if (end > DiscardedPages::InteriorPages(state.length))
+      return {Code::kInvalidArgument, "discard must preserve the final data page"};
+    if (clusters && ((first + 1) % n || count % n))
+      return {Code::kInvalidArgument, "discard cannot release a partial cluster"};
+  }
   trimming_.insert(id);
   struct TrimGuard {
     std::set<std::uint64_t>& set;  // Chunks with an active trim.
@@ -1533,8 +1549,13 @@ Result LocalChunkStore::Trim(std::uint64_t id, std::uint64_t unique_id, std::uin
     cooperative_yield_();
   }
   effects.armed = true;
-  result = fs_.Trim(state.Object(id), offset / kPayloadBytes * kPageBytes, length / kPayloadBytes * kPageBytes);
-  return result.ok() ? result : ClassifyFailure(id, state, std::move(result));
+  for (auto [first, count] : pages) {
+    result = clusters ? fs_.TrimClusters(state.Object(id), first * kPageBytes, count * kPageBytes)
+                      : fs_.Trim(state.Object(id), first * kPageBytes, count * kPageBytes);
+    if (result.code == Code::kUnsupported) return result;
+    if (!result.ok()) return ClassifyFailure(id, state, std::move(result));
+  }
+  return {};
 } catch (const std::bad_alloc&) {
   return {Code::kOutOfMemory, {}};
 } catch (...) {

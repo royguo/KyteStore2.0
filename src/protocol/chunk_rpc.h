@@ -84,6 +84,7 @@ enum class Operation : uint64_t {
   BindTarget = 16,
   MultiReadChunk = 17,  // UID-bound sparse read. Offset holds the range count and Length the sum of payload bytes.
   BatchRead = 18,       // One RTC, independent Chunk identities and status words in request order.
+  TrimRanges = 19,      // One sealed UID, an array of complete-cluster page ranges.
 };
 // The fixed header contains ten big-endian 64-bit words. Several replies reuse request slots. Interpret each
 // word only after checking direction and operation. The CRC calculation first zeros the checksum word.
@@ -162,6 +163,7 @@ class FrameCodec {
   }
   static constexpr uint64_t BodyBytes(Operation op, uint64_t length, uint64_t offset = 0) {
     if (op == Operation::BatchRead) return offset * 4 * sizeof(uint64_t);
+    if (op == Operation::TrimRanges) return length;
     if (op == Operation::MultiReadChunk) return offset * 2 * sizeof(uint64_t);
     if (RequiresInstance(op)) return InstanceFields{}.size();
     return op == Operation::Append || op == Operation::Repair || op == Operation::Seal ? length : 0;
@@ -217,8 +219,9 @@ class FrameCodec {
   static Operation GetOperation(uint64_t word) { return static_cast<Operation>(word & 0xff); }
   static uint64_t GetSource(uint64_t word) { return word >> 56; }
   static constexpr bool RequiresInternalSource(Operation op) {
-    return op == Operation::Inventory || op == Operation::OpenReplica || op == Operation::ReplicaInfo ||
-           op == Operation::Repair || op == Operation::Quarantine || op == Operation::ScheduleInstall;
+    return op == Operation::TrimRanges || op == Operation::Inventory || op == Operation::OpenReplica ||
+           op == Operation::ReplicaInfo || op == Operation::Repair || op == Operation::Quarantine ||
+           op == Operation::ScheduleInstall;
   }
   static bool OneWay(const Header& request) {
     const auto op = GetOperation(Decode(request, HeaderSlot::OperationOrStatus));
@@ -229,7 +232,8 @@ class FrameCodec {
     const auto op = GetOperation(word);
     if (GetSource(word) > 1 || (word & 0x00ffffffffffff00ULL & ~(kGroupedAppend | kDirectCountMask)) ||
         op < Operation::Create ||
-        (op > Operation::Seal && op != Operation::MultiReadChunk && op != Operation::BatchRead) ||
+        (op > Operation::Seal && op != Operation::MultiReadChunk && op != Operation::BatchRead &&
+         op != Operation::TrimRanges) ||
         ((op == Operation::MultiReadChunk || op == Operation::BatchRead) &&
          GetSource(word) != uint64_t(client::RequestOrigin::Sdk)))
       return false;

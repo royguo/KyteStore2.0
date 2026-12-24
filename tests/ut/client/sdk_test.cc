@@ -165,6 +165,42 @@ void AppendCapacity(kytestore::ChunkSdk& sdk, bool reopen) {
     }
   }
 }
+void ManagedDiscard(ChunkSdk& disk, bool reopened) {
+  constexpr uint64_t id = 597;
+  constexpr size_t n = (1U << 20) / 4096, bytes = (4 * n + 1) * kPagePayload;
+  const kytestore_page_range_t batch[] = {{n - 1, n}, {3 * n - 1, n}};
+  if (!reopened) Check(disk.CreateChunk(id, {bytes, false}));
+  const auto uid = ObservedUid(disk, id);
+  std::string output;
+  if (!reopened) {
+    const std::string payload(bytes, 'm');
+    Check(disk.AppendChunk(id, uid, 0, payload));
+    assert(disk.TrimClusters(id, uid, batch).code == KYTESTORE_CONFLICT);
+    Check(disk.SealChunk(id, {bytes, 1, 833, uid}));
+    assert(disk.TrimClusters(id, uid + 1, batch).code == KYTESTORE_CONFLICT);
+    const kytestore_page_range_t partial[] = {{n - 1, n}, {3 * n - 1, n - 1}};
+    assert(disk.TrimClusters(id, uid, partial).code == KYTESTORE_INVALID_ARGUMENT);
+    const kytestore_page_range_t overlap[] = {{n - 1, n}, {n - 1, n}};
+    assert(disk.TrimClusters(id, uid, overlap).code == KYTESTORE_OUT_OF_RANGE);
+    // Reject the entire request before punching even the first, otherwise valid run.
+    Check(disk.ReadChunk(id, 0, bytes, output));
+    assert(output == payload);
+  }
+  auto verify = [&] {
+    for (size_t i : {size_t(0), n - 2, 2 * n - 1, 3 * n - 2, 4 * n - 1, 4 * n}) {
+      Check(disk.ReadChunk(id, i * kPagePayload, kPagePayload, output));
+      assert(output == std::string(kPagePayload, 'm'));
+    }
+    ChunkInfo info;
+    Check(disk.GetChunkInfo(id, info));
+    assert(info.observed_size == bytes && info.health == KYTESTORE_HEALTH_HEALTHY);
+  };
+  if (reopened) verify();
+  Check(disk.TrimClusters(id, uid, batch));
+  Check(disk.TrimClusters(id, uid, batch));
+  verify();
+  if (reopened) Check(disk.DeleteChunk(id, uid));
+}
 void FrozenLifecycle(ChunkSdk& sdk, ChunkSdkOptions options, bool reopened) {
   constexpr uint64_t id = 596;
   constexpr ChunkFreezeToken token{11, 73};
@@ -183,6 +219,7 @@ void FrozenLifecycle(ChunkSdk& sdk, ChunkSdkOptions options, bool reopened) {
   options.target = {append.info.node_id, append.info.disk_id};
   ChunkSdk recovery;
   Check(recovery.Open(options));
+  ManagedDiscard(recovery, reopened);
   assert(recovery.FreezeChunk(id, uid, {11, 0}, info).code == KYTESTORE_INVALID_ARGUMENT);
   Check(recovery.FreezeChunk(id, uid, token, info));
   assert(info.phase == KYTESTORE_PHASE_FROZEN && info.state == KYTESTORE_CHUNK_FROZEN_STATE &&

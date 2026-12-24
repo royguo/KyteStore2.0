@@ -19,6 +19,7 @@
 #include "common/memory_budget.h"
 #include "common/photon_memory.h"
 #include "common/system_util.h"
+#include "protocol/trim_ranges.h"
 #include "service/chunkserver_membership.h"
 #include "service/maintenance_scheduler.h"
 #include "service/store_identity.h"
@@ -540,7 +541,7 @@ struct PhotonChunkServer::Impl {
       const bool reading = FrameCodec::IsRead(op);
       const bool sample_io = valid_operation && (op == Operation::Append || reading) && Sample();
       // Preserve one aggregate read request per frame in dashboards and expose the fan-in separately.
-      const auto metric_op = reading ? Operation::Read : op;
+      const auto metric_op = reading ? Operation::Read : op == Operation::TrimRanges ? Operation::Trim : op;
       RequestMetrics observed(metrics, valid_operation ? metric_op : Operation{}, sample_io, first_byte_us,
                               valid_operation && freezing);
       auto* trace = &observed.trace;
@@ -568,6 +569,9 @@ struct PhotonChunkServer::Impl {
         else if (multi &&
                  (stream.transport != kytestore::TransportProtocol::kTCP ||
                   !BatchReadFrame::ValidHeader(FrameCodec::Decode(request, HeaderSlot::UniqueId), offset, length)))
+          invalid = Code::kInvalidArgument;
+        else if (op == Operation::TrimRanges &&
+                 !TrimFrame::Header(FrameCodec::Decode(request, HeaderSlot::UniqueId), offset, length))
           invalid = Code::kInvalidArgument;
         else if (sparse &&
                  !MultiReadFrame::ValidHeader(FrameCodec::Decode(request, HeaderSlot::UniqueId), offset, length))
@@ -818,6 +822,11 @@ struct PhotonChunkServer::Impl {
           batch = std::make_unique<PhotonMultiRead>();
           if (!batch->Receive(stream, offset, crc, deadline, trace)) break;
         }
+        std::vector<TrimFrame::Pair> trims;
+        if (op == Operation::TrimRanges) {
+          trims.resize(offset);
+          if (!PhotonWireIO::Receive(stream, trims.data(), length, deadline, &crc, trace)) break;
+        }
         InstanceFields instance_fields{};
         if (FrameCodec::RequiresInstance(op) &&
             !PhotonWireIO::Receive(stream, instance_fields.data(), instance_fields.size(), deadline, &crc, trace))
@@ -848,6 +857,8 @@ struct PhotonChunkServer::Impl {
           context.unique_id = FrameCodec::Decode(instance_fields, InstanceSlot::UniqueId);
         else if (op == Operation::Seal)
           context.unique_id = FrameCodec::Decode(seal_fields, SealSlot::UniqueId);
+        else if (op == Operation::TrimRanges)
+          context.unique_id = FrameCodec::Decode(request, HeaderSlot::UniqueId);
         else if (op == Operation::MarkReadOnly)
           context.unique_id = length;
         kytestore::tracing::StageTimer dispatch(trace->detail(), IoStage::Dispatch);
@@ -1039,6 +1050,8 @@ struct PhotonChunkServer::Impl {
               result = store.Delete(id, FrameCodec::Decode(instance_fields, InstanceSlot::UniqueId));
             else if (op == Operation::MarkReadOnly)
               result = store.MarkReadOnly(id, length, offset);
+            else if (op == Operation::TrimRanges)
+              result = store.TrimClusters(id, context.unique_id, TrimFrame::Decode(trims));
             else if (op == Operation::Trim)
               result = store.Trim(id, FrameCodec::Decode(instance_fields, InstanceSlot::UniqueId), offset, length);
             else

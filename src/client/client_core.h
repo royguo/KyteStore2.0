@@ -40,6 +40,7 @@ class ClientCore {
   Result MultiReadChunk(uint64_t id, uint64_t uid, std::span<kytestore_chunk_read_range_t> ranges);
   Result ReadUnitIntoV(uint64_t id, uint64_t uid, uint64_t offset, std::span<const iovec> output);
   Result Read(std::uint64_t id, std::uint64_t offset, std::size_t length, std::string& output);
+  Result TrimClusters(uint64_t id, uint64_t uid, std::string_view body);
   Result Trim(std::uint64_t id, std::uint64_t unique_id, std::uint64_t offset, std::uint64_t length);
   Result SyncChunk(uint64_t id, uint64_t uid, uint64_t end);
   Result FreezeChunk(uint64_t id, uint64_t uid, ChunkFreezeToken token, ChunkInfo& observation);

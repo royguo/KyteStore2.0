@@ -14,6 +14,7 @@
 #include "common/log.h"
 #include "common/system_util.h"
 #include "protocol/multi_read_chunk.h"
+#include "protocol/trim_ranges.h"
 #include "transport/chunk_iovec.h"
 #include "transport/chunk_socket.h"
 #ifdef KYTE_ENABLE_RDMA
@@ -245,7 +246,7 @@ struct ChunkServerClient::Impl {
       return {};
     }
     photon::scoped_lock guard(lock);
-    if (!explicitly_bound && (recovery_mode || op == Operation::Inventory ||
+    if (!explicitly_bound && (recovery_mode || op == Operation::TrimRanges || op == Operation::Inventory ||
                               (op == Operation::Delete && offset == uint64_t(DeleteMode::Notify))))
       return {Code::kInvalidArgument, "physical notification or recovery requires an expected node and disk"};
     if (!stream) return {Code::kUnavailable, "client disconnected", true, false};
@@ -292,8 +293,10 @@ struct ChunkServerClient::Impl {
     const bool freezing = recovery_mode == SealMode::FreezeAtLocalEnd;
     if (recovery_mode) FrameCodec::Encode(request, HeaderSlot::SealMode, uint64_t(*recovery_mode));
     FrameCodec::Encode(request, HeaderSlot::Magic, kMagic);
-    FrameCodec::Encode(request, HeaderSlot::OperationOrStatus,
-                       FrameCodec::OperationWord(op, recovery_mode ? RequestOrigin::Internal : source, grouped));
+    FrameCodec::Encode(
+        request, HeaderSlot::OperationOrStatus,
+        FrameCodec::OperationWord(op, (recovery_mode || op == Operation::TrimRanges) ? RequestOrigin::Internal : source,
+                                  grouped));
     FrameCodec::Encode(request, HeaderSlot::ChunkId, id);
     FrameCodec::Encode(request, HeaderSlot::Offset, offset);
     FrameCodec::Encode(request, HeaderSlot::Length, length);
@@ -715,6 +718,13 @@ Result ChunkServerClient::Delete(uint64_t id, uint64_t uid, bool notify) {
 }
 Result ChunkServerClient::SyncChunk(uint64_t id, uint64_t uid, uint64_t end) {
   return impl_->MutateInstance(Operation::Sync, id, uid, end, 0);
+}
+Result ChunkServerClient::TrimClusters(uint64_t id, uint64_t uid, std::string_view body) {
+  const auto count = body.size() / sizeof(TrimFrame::Pair);
+  if (!TrimFrame::Header(uid, count, body.size())) return {Code::kInvalidArgument, "invalid trim frame"};
+  std::string unused;
+  return impl_->Call(Operation::TrimRanges, id, count, body.size(), {&body, 1}, unused, nullptr, nullptr, false,
+                     nullptr, nullptr, {}, 0, uid);
 }
 Result ChunkServerClient::Trim(uint64_t id, uint64_t uid, uint64_t offset, uint64_t length) {
   return impl_->MutateInstance(Operation::Trim, id, uid, offset, length);

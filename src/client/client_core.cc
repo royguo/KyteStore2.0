@@ -536,6 +536,12 @@ struct ClientCore::Impl : ClientCoreUtil {
     mutation_issued = Mutates(first.operation);
     switch (first.operation) {
       case Operation::Trim:
+        if (!first.input.empty()) {
+          // MS already projected the cumulative byte map. CS validates the batch under
+          // the local instance guard, avoiding a GetInfo RPC for each individual range.
+          result = Normalize(rpc.TrimClusters(first.id, first.unique_id, first.input));
+          break;
+        }
         mutation_issued = false;
         return IssueTrim(lane, mutation_issued);
       case Operation::MarkReadOnly:
@@ -1257,6 +1263,9 @@ Result ClientCore::Read(uint64_t id, uint64_t offset, size_t length, std::string
 }
 Result ClientCore::GetInfo(uint64_t id, ChunkInfo& info, uint64_t creation_tag) {
   return impl_->Submit(Operation::Info, id, 0, 0, {}, creation_tag, nullptr, &info);
+}
+Result ClientCore::TrimClusters(uint64_t id, uint64_t uid, std::string_view body) {
+  return impl_->Submit(Operation::Trim, id, 0, body.size(), body, uid);
 }
 Result ClientCore::Trim(uint64_t id, uint64_t uid, uint64_t offset, uint64_t length) {
   return impl_->Submit(Operation::Trim, id, offset, length, {}, uid);

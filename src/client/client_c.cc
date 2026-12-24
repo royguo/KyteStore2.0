@@ -9,6 +9,7 @@
 #include "kytestore/c/client.h"
 #include "protocol/chunk_rpc.h"
 #include "protocol/multi_read_chunk.h"
+#include "protocol/trim_ranges.h"
 #include "sdk_runtime.h"
 
 using kytestore::client::ClientCore;
@@ -404,6 +405,17 @@ kytestore_status_t kytestore_chunk_sync(kytestore_client_t* client, uint64_t id,
                                         kytestore_error_t* error) {
   return ClientCUtil::Guard(error,
                             [&] { return client ? client->core->SyncChunk(id, uid, end) : ClientCUtil::Invalid(); });
+}
+kytestore_status_t kytestore_chunk_trim_clusters(kytestore_client_t* client, uint64_t id, uint64_t uid,
+                                                 const kytestore_page_range_t* pages, size_t count,
+                                                 kytestore_error_t* error) {
+  return ClientCUtil::Guard(error, [&] {
+    using kytestore::wire::TrimFrame;
+    if (!client || !pages || !uid || !count || count > TrimFrame::kMaxRanges) return ClientCUtil::Invalid();
+    const auto encoded = TrimFrame::Encode({pages, count});
+    return client->core->TrimClusters(id, uid,
+                                      {reinterpret_cast<const char*>(encoded.data()), count * sizeof(TrimFrame::Pair)});
+  });
 }
 kytestore_status_t kytestore_chunk_trim(kytestore_client_t* client, uint64_t id, uint64_t unique_id, uint64_t offset,
                                         uint64_t length, kytestore_error_t* error) {
