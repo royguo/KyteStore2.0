@@ -266,6 +266,7 @@ class LocalChunkStore {
     if (IsFenced()) return {Code::kJournalUnavailable, "directory lifecycle is fenced"};
     return kv_->Inventory(cursor, limit, out);
   }
+  unsigned FreeSpacePercent() const;
   bool AcceptsNewGroups() const;
   Result AttachDisk(DiskSpace&, uint64_t);
   void RefreshDisk(uint64_t release = 0);

@@ -261,6 +261,13 @@ Status Service::RecordWork(const Call& c, const WorkTicket& ticket, const Replic
   }
   return recorded;
 }
+Status Service::ExpireWriterSessions(const Call& c, uint32_t limit) {
+  return Transact(c, Access::CatalogMaintenance, [&](Transaction& tx) -> Status {
+    ExpireSessions(tx, limit);
+    return {};
+  });
+}
+
 Status Service::Maintain(const Call& c, uint32_t limit) {
   ReclaimTurn turn;
   return Maintain(c, limit, turn, true);

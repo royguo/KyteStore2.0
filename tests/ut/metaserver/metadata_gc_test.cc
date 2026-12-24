@@ -485,7 +485,29 @@ static void SessionExpiryHandoff() {
   assert(f.a->CloseSession(f.Mut(), id).code == KYTESTORE_NOT_FOUND);
 }
 
+static void PressureSchedule() {
+  using namespace std::chrono_literals;
+  GcPressure pressure;
+  assert(MetadataGc::kDefaultIntervalSeconds == 10 && pressure.Interval(10, 1) == 10);
+  pressure.Observe(30, 1);
+  assert(pressure.Interval(10, 1) == 6);
+  pressure.Observe(17, 2);
+  assert(pressure.Interval(10, 2) == 3 && pressure.Interval(2, 2) == 2);
+  pressure.Observe(6, 3);
+  pressure.Observe(99, 4);
+  pressure.Observe(20, 10);
+  assert(pressure.Interval(10, 10) == 1 && pressure.Interval(10, 3 + GcPressure::kHoldUs) == 3);
+  assert(pressure.Interval(10, 10 + GcPressure::kHoldUs) == 10);
+  GcTimer::Time now{};
+  GcTimer timer(now);
+  assert(timer.Remaining(now + 1s, 10s) == 9s && timer.Remaining(now + 1s, 1s) == 0ms);
+  timer.Finish(now + 1s, 250ms);
+  assert(timer.Remaining(now + 1050ms, 1s) == 200ms);
+  timer.Finish(now + 1500ms);
+  assert(timer.Remaining(now + 2s, 10s) == 9500ms);
+}
 void MetadataGcRecoveryAndFaults() {
+  PressureSchedule();
   using namespace std::chrono_literals;
   GcRound idle, active;
   active.busy = true;

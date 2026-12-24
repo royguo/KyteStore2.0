@@ -1,5 +1,6 @@
 #include "blob_rpc.h"
 #include "common/fault_injection.h"
+#include "common/system_util.h"
 #include "metaserver/metaserver.h"
 #include "protocol/control_socket.h"
 #include "protocol/meta_catalog.h"
@@ -48,6 +49,7 @@ void MetaServer::Handle(int fd) {
       else {
         auto accepted = service->Heartbeat({cluster_id, deadline.Remaining(), 0, &status.control_hint},
                                            {{beat.node_id, beat.disk_id}, beat.session});
+        if (accepted.ok()) service->Pressure().Observe(beat.free_percent, kytestore::SystemUtil::MonotonicMicros());
         status.code = static_cast<coordinator::Code>(accepted.code);
         status.cause = static_cast<coordinator::Code>(accepted.cause_code);
       }

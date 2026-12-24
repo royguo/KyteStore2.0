@@ -159,6 +159,16 @@ void LocalChunkStore::RefreshDisk(uint64_t release) {
   shared_disk_->Reconcile(used, charged_units_, release);
   charged_units_ = used;
 }
+unsigned LocalChunkStore::FreeSpacePercent() const {
+  DiskAllocationSpace s;
+  if (shared_disk_)
+    s = shared_disk_->Admission();
+  else if (!fs_.GetDiskAllocation(s).ok())
+    return 100;
+  if (!s.total_units) return shared_disk_ ? 0 : 100;  // A blocked backing filesystem admits no growth.
+  if (s.free_units > s.total_units) return 100;
+  return static_cast<unsigned>(100.0 * s.free_units / s.total_units);
+}
 bool LocalChunkStore::AcceptsNewGroups() const {
   DiskAllocationSpace space;
   if (IsFenced() || !fs_.GetDiskAllocation(space).ok()) return false;

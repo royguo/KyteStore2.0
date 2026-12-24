@@ -6,19 +6,22 @@ namespace kyte::protocol {
 using coordinator::Code;
 using kytestore::SystemUtil;
 coordinator::Result MetaHeartbeatWire::Encode(const MetaHeartbeat& r, Frame& frame) {
-  if (!r.cluster_id || !r.session || !SystemUtil::ValidStorageId(r.node_id) || !SystemUtil::ValidStorageId(r.disk_id))
+  if (r.free_percent > 100 || !r.cluster_id || !r.session || !SystemUtil::ValidStorageId(r.node_id) ||
+      !SystemUtil::ValidStorageId(r.disk_id))
     return {Code::kInvalidArgument, "invalid MetaServer heartbeat"};
-  EncodeFields(frame, kPrefix, {"HEARTBEAT", r.node_id, r.disk_id, r.session, r.cluster_id});
+  EncodeFields(frame, kPrefix, {"HEARTBEAT", r.node_id, r.disk_id, r.session, r.cluster_id, r.free_percent});
   return {};
 }
 coordinator::Result MetaHeartbeatWire::Decode(const Frame& frame, MetaHeartbeat& out) {
   Fields f{};
-  uint64_t session, cluster_id;
-  if (Split(frame, f) != 6 || f[0] != kPrefix || f[1] != "HEARTBEAT" || !SystemUtil::ValidStorageId(f[2]) ||
+  uint64_t session, cluster_id, free = 100;
+  const auto count = Split(frame, f);
+  if ((count != 6 && count != 7) || (count == 7 && (!SystemUtil::ParseUnsigned(f[6], free) || free > 100)) ||
+      f[0] != kPrefix || f[1] != "HEARTBEAT" || !SystemUtil::ValidStorageId(f[2]) ||
       !SystemUtil::ValidStorageId(f[3]) || !SystemUtil::ParseUnsigned(f[4], session) || !session ||
       !SystemUtil::ParseUnsigned(f[5], cluster_id) || !cluster_id)
     return {Code::kProtocolError, "invalid MetaServer heartbeat frame"};
-  out = {std::string(f[2]), std::string(f[3]), session, cluster_id};
+  out = {std::string(f[2]), std::string(f[3]), session, cluster_id, free};
   return {};
 }
 void MetaHeartbeatWire::Reply(uint64_t cluster_id, uint64_t session, const coordinator::Result& status, Frame& frame) {

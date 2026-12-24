@@ -159,6 +159,18 @@ int Entry(int, char**) {
   kyte::protocol::MetaHeartbeat beat{disk.node_id, disk.disk_id, 23, 7}, received;
   assert(MetaHeartbeatWire::Encode(beat, frame).ok() && MetaHeartbeatWire::Decode(frame, received).ok());
   assert(received.session == beat.session && received.disk_id == beat.disk_id);
+  const auto pressure = std::string_view(frame.data()).rfind('\t');
+  assert(pressure != std::string_view::npos);
+  frame[pressure + 1] = '2';
+  assert(!MetaHeartbeatWire::Decode(frame, received).ok());
+  std::fill(frame.begin() + pressure, frame.end(), 0);
+  assert(MetaHeartbeatWire::Decode(frame, received).ok() && received.free_percent == 100);
+  beat.free_percent = 7;
+  assert(MetaHeartbeatWire::Encode(beat, frame).ok() && MetaHeartbeatWire::Decode(frame, received).ok() &&
+         received.free_percent == 7);
+  beat.free_percent = 101;
+  assert(MetaHeartbeatWire::Encode(beat, frame).code == Code::kInvalidArgument);
+  beat.free_percent = 100;
   MetaHeartbeatWire::Reply(7, 23, {}, frame);
   assert(MetaHeartbeatWire::CheckReply(7, 23, frame).ok() && !MetaHeartbeatWire::CheckReply(7, 42, frame).ok());
   MetaHeartbeatWire::Reply(7, 23, {Code::kUnavailable}, frame);

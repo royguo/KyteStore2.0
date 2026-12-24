@@ -5,10 +5,11 @@
 namespace kyte::protocol {
 // An MS acknowledges receipt of the CS observation; the Coordinator owns the lease.
 struct MetaHeartbeat {
-  std::string node_id;      // Stable identity of the reporting node.
-  std::string disk_id;      // Stable identity of its disk.
-  uint64_t session = 0;     // Current Coordinator registration session.
-  uint64_t cluster_id = 0;  // Cluster discovered through Coordinator.
+  std::string node_id;          // Stable identity of the reporting node.
+  std::string disk_id;          // Stable identity of its disk.
+  uint64_t session = 0;         // Current Coordinator registration session.
+  uint64_t cluster_id = 0;      // Cluster discovered through Coordinator.
+  uint64_t free_percent = 100;  // Physical free space, a volatile GC scheduling hint only.
 };
 class MetaHeartbeatWire : public ControlFrame {
  public:

@@ -471,7 +471,7 @@ Result ChunkServerHost::Serve(const ChunkServerConfig& config, ChunkFS& fs, Phot
         }},
        {Task::MetaHeartbeat, periods[Task::MetaHeartbeat],
         [&](const auto&) {
-          auto r = membership.MetaHeartbeat();
+          auto r = membership.MetaHeartbeat(store.FreeSpacePercent());
           const auto period = membership.IntervalUs();
           const auto delay = r.ok() ? period : std::min(period, MembershipOptions::kDependencyRetryUs);
           if (delay != scheduler.Stats().tasks[size_t(Task::MetaHeartbeat)].interval_us) {

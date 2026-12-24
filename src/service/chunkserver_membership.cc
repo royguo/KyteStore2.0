@@ -120,10 +120,12 @@ std::vector<std::string> MockCoordinatorClient::LiveDisks(std::string_view node)
     if (record.session && record.node == node && now <= record.expires_us) ids.push_back(disk);
   return ids;
 }
-Result MockMetaServerClient::Heartbeat(std::string_view node, std::string_view disk, uint64_t session) {
+Result MockMetaServerClient::Heartbeat(std::string_view node, std::string_view disk, uint64_t session,
+                                       unsigned free_percent) {
   last_node = node;
   last_disk = disk;
   last_session = session;
+  last_free_percent = free_percent;
   ++reports;
   return {};
 }
@@ -197,11 +199,11 @@ Result ChunkServerMembership::CoordinatorHeartbeat(bool accepts_new_groups) {
   if (remaining < next_coordinator_us_) next_coordinator_us_ = std::max<uint64_t>(1, remaining / 2);
   return {};
 }
-Result ChunkServerMembership::MetaHeartbeat() {
+Result ChunkServerMembership::MetaHeartbeat(unsigned free_percent) {
   if (access_ == coordinator::DiskAccess::Offline) return {};
   if (!MayServe(kytestore::SystemUtil::MonotonicMicros()))
     return {Code::kUnavailable, "awaiting coordinator registration"};
-  auto result = clients_.meta.Heartbeat(report_.node_id, report_.disk_ids.front(), session_);
+  auto result = clients_.meta.Heartbeat(report_.node_id, report_.disk_ids.front(), session_, free_percent);
   if (!result.ok())
     LOG_EVERY_N_SECONDS(WARNING, 5, "meta_heartbeat node=%s disk=%s code=%s detail=%s", report_.node_id.c_str(),
                         report_.disk_ids.front().c_str(), kytestore::client::CodeName(result.code),

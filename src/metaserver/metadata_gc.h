@@ -19,7 +19,7 @@ struct GcRound {
 class MetadataGc {
  public:
   explicit MetadataGc(MetadataStore& store) : store_(store) {}
-  static constexpr unsigned kDefaultIntervalSeconds = 60;
+  static constexpr unsigned kDefaultIntervalSeconds = 10;
   static constexpr unsigned kMaxIntervalSeconds = 86400;
   static constexpr size_t kCandidatePage = 32, kTaskPage = 8;
   static constexpr size_t kSessionBatch = 256;  // Maximum due entries inspected by one indexed batch.
