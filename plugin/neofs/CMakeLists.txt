@@ -84,7 +84,8 @@ endif()
 add_library(neofs_metadata_core OBJECT src/index/directory.cc
   src/index/direct.cc src/index/aligned.cc src/index/recover_data.cc src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
   src/index/write_ranges.cc
-  src/index/link.cc src/index/namespace_edit.cc src/index/directory_transaction/intents.cc src/index/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
+  src/index/link.cc src/index/namespace_edit.cc src/index/directory_transaction/intents.cc src/index/namespace_plan.cc
+  src/index/namespace_executor.cc src/transaction/manager.cc src/transaction/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/data_blob_manager.cc src/storage/content.cc
   src/storage/tree/store.cc src/storage/tree/index.cc src/storage/tree/recovery.cc
   src/storage/journal.cc src/storage/segment.cc)
@@ -93,7 +94,7 @@ target_link_libraries(neofs_metadata_core PUBLIC neofs_sdk neofs_folly KyteStore
 add_library(neofs_metadata STATIC src/storage/commit.cc src/storage/tree/inspect.cc)
 target_link_libraries(neofs_metadata PUBLIC neofs_metadata_core)
 add_library(neofs_server OBJECT src/server/main.cc src/server/shard_manager.cc src/server/space.cc
-  src/server/telemetry.cc src/server/rpc_telemetry.cc src/server/service.cc src/server/wal.cc src/server/transaction.cc src/storage/blob.cc src/storage/shard_leases.cc)
+  src/server/telemetry.cc src/server/rpc_telemetry.cc src/server/service.cc src/server/wal.cc src/storage/blob.cc src/storage/shard_leases.cc)
 target_link_libraries(neofs_server PUBLIC neofs_sdk neofs_folly Threads::Threads)
 target_include_directories(neofs_server PRIVATE src)
 add_library(neofs_integrity STATIC src/fsck/check.cc src/fsck/replay.cc src/fsck/namespace.cc src/fsck/data.cc)
@@ -221,18 +222,25 @@ if(BUILD_TESTING)
   target_link_libraries(neofs_storage_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_storage_ut COMMAND neofs_storage_ut)
   set_tests_properties(neofs_storage_ut PROPERTIES TIMEOUT 60)
-  add_executable(neofs_service_ut tests/service.cc src/server/service.cc src/server/wal.cc src/server/transaction.cc)
+  add_executable(neofs_service_ut tests/service.cc src/server/service.cc src/server/wal.cc)
   target_link_libraries(neofs_service_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_service_ut COMMAND neofs_service_ut)
   set_tests_properties(neofs_service_ut PROPERTIES TIMEOUT 30)
-  add_executable(neofs_directory_transaction_ut tests/directory_transaction.cc src/server/service.cc src/server/wal.cc src/server/transaction.cc)
+  add_executable(neofs_directory_transaction_ut tests/directory_transaction.cc src/server/service.cc src/server/wal.cc)
   target_link_libraries(neofs_directory_transaction_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_directory_transaction_ut COMMAND neofs_directory_transaction_ut)
   set_tests_properties(neofs_directory_transaction_ut PROPERTIES TIMEOUT 35)
-  add_executable(neofs_transaction_recovery_ut tests/transaction_recovery.cc src/server/service.cc src/server/wal.cc src/server/transaction.cc)
+  foreach(component IN ITEMS manager participant)
+    add_executable(neofs_transaction_${component}_ut tests/transaction/${component}.cc)
+    target_link_libraries(neofs_transaction_${component}_ut PRIVATE neofs_metadata)
+    add_test(NAME neofs_transaction_${component}_ut COMMAND neofs_transaction_${component}_ut)
+    set_tests_properties(neofs_transaction_${component}_ut PROPERTIES TIMEOUT 45)
+  endforeach()
+  add_executable(neofs_transaction_recovery_ut tests/transaction_recovery.cc src/server/service.cc src/server/wal.cc)
   target_link_libraries(neofs_transaction_recovery_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_transaction_recovery_ut COMMAND neofs_transaction_recovery_ut)
-  set_tests_properties(neofs_transaction_recovery_ut PROPERTIES TIMEOUT 45)
+  add_test(NAME neofs_transaction_visibility_ut COMMAND neofs_transaction_recovery_ut --visibility)
+  set_tests_properties(neofs_transaction_recovery_ut neofs_transaction_visibility_ut PROPERTIES TIMEOUT 45)
   add_executable(neofs_format_contract_ut tests/format_contract.cc)
   target_include_directories(neofs_format_contract_ut PRIVATE src)
   target_link_libraries(neofs_format_contract_ut PRIVATE neofs_sdk)

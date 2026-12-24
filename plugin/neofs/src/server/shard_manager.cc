@@ -100,7 +100,8 @@ Status ShardManager::Receive(uint64_t sender, std::string_view frame, std::strin
       },
       [&](uint64_t peer) {
         uint64_t coordinator = 0, epoch = 0;
-        return routes_.Owner(0, coordinator, &epoch).ok() && peer == coordinator && epoch == source;
+        auto route = routes_.Owner(0, coordinator, &epoch);
+        return coordinator_fence_.Check(peer, source, route, coordinator, epoch);
       },
       [&](uint16_t, Service& service, bool trusted) { return service.Handle(frame, response, trusted, sender); });
   if (observe) {

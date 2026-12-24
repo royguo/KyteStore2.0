@@ -65,7 +65,7 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
       out.results.push_back({{}, Entry{"", r->parent, false, 0}, {}});
     }
   } else {
-    auto s = Directory::ReadGroup(requests, out);
+    auto s = ReadNames(requests, out);
     if (!s.ok()) return s;
   }
 

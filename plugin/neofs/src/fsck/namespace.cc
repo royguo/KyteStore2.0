@@ -1,17 +1,15 @@
 #include "fsck/scan.h"
-#include "index/directory_transaction/intents.h"
 #include "index/lease_record.h"
+#include "transaction/participant.h"
 
 namespace neofs::fsck {
 Status Transactions(Journal& journal, const Config& config, Report& report) {
   const auto count = config.options.shard_count;
-  using namespace directory_transaction;
+  using namespace transaction;
   return Scan(journal, kTransactions, [&](uint64_t family, uint64_t key, std::string_view bytes) {
     if (family == kParticipant) {
       Receipt receipt;
-      if (!receipt.Decode(bytes, count) || EditSlot(receipt.serial) != key ||
-          (receipt.intent.serial && !receipt.intent.Participates(config.shard, count)))
-        return Corrupt();
+      if (!receipt.Restore(key, bytes, config)) return Corrupt();
       if (receipt.lock != Lock::Released) ++report.transactions;
     } else {
       NamespaceEdit edit;

@@ -1,5 +1,6 @@
 // Six independent shards. Faults only affect participant messages. Each
 // service reopens its own published journal, including the coordinator.
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <memory>
@@ -8,6 +9,7 @@
 
 #include "memory.h"
 #include "server/service.h"
+#include "transaction/authority.h"
 
 namespace neofs::test {
 namespace {
@@ -39,8 +41,9 @@ class Owners {
   }
   Status Invoke(uint16_t id, const Request& req, Reply& out) {
     std::string bytes;
-    auto s = services_[id]->Handle(EncodeRequest(req), bytes, req.op == Op::Transaction && id != stale);
-    return s.ok() ? DecodeReply(bytes, out) : s;
+    if (req.op == Op::Transaction && id == stale) return fence_.Check(2, 42, {}, 1, 41);
+    auto s = services_[id]->Handle(EncodeRequest(req), bytes, req.op == Op::Transaction);
+    return s.ok() ? DecodeReply(bytes, out, BatchLimit(req.op), req.op == Op::ReadRanges) : s;
   }
   Status Edit(const Request& req) {
     Reply out;
@@ -63,6 +66,7 @@ class Owners {
   std::function<void(uint16_t, const Request&)> after;
 
  private:
+  transaction::CoordinatorFence fence_;  // Simulates a delayed participant topology update.
   std::array<Memory, kShards> media_;
   std::array<std::unique_ptr<Service>, kShards> services_;
 };
@@ -303,9 +307,13 @@ void LostRepeatedApply() {
   const Request unrelated{Op::Rename, kRoot, x, kRoot, y};
   auto second = p.Edit(unrelated);
   p.offline = kShards;
-  p.after = {};
   CHECK(losses == 2 && p.independent_calls == 0);
-  CHECK(!second.ok());
+  // Same source, distinct destination. This proposal also never ran.
+  CHECK(p.Edit({Op::Rename, kRoot, src, kRoot, y}).code == KYTESTORE_BUSY);
+  p.offline = kShards;
+  p.after = {};
+  CHECK(losses == 3 && p.independent_calls == 0);
+  CHECK(second.code == KYTESTORE_BUSY);
   std::fprintf(stderr, "Repeated Apply receipt lost. New request status=%s, new participant calls=%u\n",
                kytestore_status_label(second.code), p.independent_calls);
   p.Restart(0);
@@ -335,7 +343,7 @@ void HandoffProbe() {
     auto s = p.Edit(collision);
     std::fprintf(stderr, "Unrecognized coordinator at participant %u. Inspect status=%s\n", id,
                  kytestore_status_label(s.code));
-    CHECK(s.code == KYTESTORE_INVALID_ARGUMENT || s.code == KYTESTORE_BUSY || s.code == KYTESTORE_UNAVAILABLE);
+    CHECK(s.code == KYTESTORE_UNAVAILABLE);
     p.stale = kShards;
     CHECK(p.Edit(collision).code == KYTESTORE_ALREADY_EXISTS);
     CHECK(p.Local(2, {Op::Read, kRoot, src}).data == "first");
@@ -373,10 +381,29 @@ bool UnlinkVisibility() {
   const auto inode = p.Local(2, {Op::Create, kRoot, a, 0, "kept"}).entries.at(0).inode;
   OK(p.Edit({Op::Link, kRoot, a, kRoot, b}));
   CHECK(p.Local(2, {Op::Lookup, kRoot, a}).entries.at(0).nlink == 2);
+  const auto sibling = Name(4, "neighbor");
+  p.Local(4, {Op::Create, kRoot, sibling, 0, "other"});
   bool observed = false, consistent = true;
   p.after = [&](uint16_t id, const Request& req) {
     if (id != 4 || req.limit != unsigned(Phase::Apply)) return;
     CHECK(!std::exchange(observed, true));
+    // A name lookup, grouped read and directory listing must agree.
+    // Unrelated rows in the same batch must still be usable.
+    p.Local(4, {Op::List, kRoot, "", 0, "", 8}, KYTESTORE_BUSY);
+    p.Local(4, {Op::Read, kRoot, b}, KYTESTORE_BUSY);
+    p.Local(4, {Op::OpenFile, kRoot, b, 0, "", kOpenReader}, KYTESTORE_BUSY);
+    for (auto op : {Op::Lookup, Op::Read}) {
+      Request group{op, kRoot};
+      group.batch = {{b}, {sibling}};
+      auto rows = p.Local(4, group).results;
+      CHECK(rows.size() == 2 && rows[0].status.code == KYTESTORE_BUSY && rows[1].status.ok());
+      if (op == Op::Read) CHECK(rows[1].data == "other");
+    }
+    Request ranges{Op::ReadRanges, kRoot};
+    ranges.batch = {{b, RangeSpec(0, 2)}, {sibling, RangeSpec(1, 2)}};
+    auto rows = p.Local(4, ranges).results;
+    CHECK(rows.size() == 2 && rows[0].status.code == KYTESTORE_BUSY && rows[1].status.ok());
+    CHECK(rows[1].data == "th");
     Reply removed, surviving;
     auto missing = p.Invoke(4, {Op::Lookup, kRoot, b}, removed);
     auto remaining = p.Invoke(2, {Op::Lookup, kRoot, a}, surviving);
@@ -401,7 +428,58 @@ bool UnlinkVisibility() {
   return consistent;
 }
 
+// An OK result must survive every restart order, even if a later transaction
+// reuses its slot and a peer redelivers all old messages in reverse order.
+static void Acknowledged() {
+  std::array<uint16_t, 3> order{0, 2, 4};
+  do {
+    Owners p;
+    const auto a = Name(2, "first"), b = Name(4, "second");
+    const std::string payload(4096, 'A'), replacement(4096, 'B');
+    auto first = p.Local(2, {Op::Create, kRoot, a, 0, payload}).entries.at(0).inode;
+    std::vector<std::pair<uint16_t, Request>> old;
+    p.after = [&](uint16_t id, const Request& cmd) {
+      if (cmd.limit >= unsigned(Phase::Prepare) && cmd.limit <= unsigned(Phase::Release)) old.emplace_back(id, cmd);
+    };
+    auto restart = [&] {
+      for (auto id : order) p.Restart(id);
+      OK(p.Recover());
+      OK(p.Recover());
+    };
+    OK(p.Edit({Op::Link, kRoot, a, kRoot, b}));
+    restart();
+    CHECK(p.Local(4, {Op::Lookup, kRoot, b}).entries.at(0).inode == first);
+    CHECK(p.Local(2, {Op::Lookup, kRoot, a}).entries.at(0).nlink == 2);
+    OK(p.Edit({Op::Unlink, kRoot, b}));
+    p.after = {};
+    restart();
+    p.Local(4, {Op::Lookup, kRoot, b}, KYTESTORE_NOT_FOUND);
+    CHECK(p.Local(2, {Op::Lookup, kRoot, a}).entries.at(0).nlink == 1);
+    CHECK(p.Local(2, {Op::Read, kRoot, a}).data == payload);
+    const auto second = p.Local(4, {Op::Create, kRoot, b, 0, replacement}).entries.at(0).inode;
+    OK(p.Edit({Op::Replace, kRoot, b, kRoot, a}));
+    restart();
+    CHECK(old.size() == 12);
+    for (auto it = old.rbegin(); it != old.rend(); ++it) {
+      Reply out;
+      auto s = p.Invoke(it->first, it->second, out);
+      CHECK(s.ok() || s.code == KYTESTORE_CONFLICT);
+    }
+    restart();
+    p.Local(4, {Op::Lookup, kRoot, b}, KYTESTORE_NOT_FOUND);
+    CHECK(p.Local(2, {Op::Lookup, kRoot, a}).entries.at(0).inode == second);
+    Request read{Op::Read, second, a};
+    read.direct = true;
+    auto r = p.Local(4, read);
+    CHECK(r.data == replacement);
+    read.op = Op::Lookup;
+    auto stat = p.Local(4, read);
+    CHECK(stat.entries.size() == 1 && stat.entries[0].nlink == 1 && stat.entries[0].size == replacement.size());
+  } while (std::next_permutation(order.begin(), order.end()));
+}
+
 void Transactions() {
+  Acknowledged();
   for (auto op : {Op::Rename, Op::Replace, Op::Link})
     for (auto cut : {Phase::Prepare, Phase::Apply, Phase::Release})
       for (uint16_t lost : {2, 4}) Interrupted(cut, lost, op);

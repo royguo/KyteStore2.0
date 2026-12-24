@@ -18,7 +18,10 @@ Status Service::Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchang
   if (s.ok()) {
     readers_.Reset(Proof(directory_->Prefix()));
     if (!shard_)
-      for (size_t i = 0; i < kEditSlots; ++i) edits_[i].pending = directory_->PendingAtOpen(i);
+      transactions_ = std::make_unique<transaction::TransactionManager>(
+          count_, config_.read_parallelism, helpers_,
+          [this](uint16_t shard, const Request& request, Reply& reply) { return Exchange(shard, request, reply); },
+          directory_->PendingAtOpen());
   }
   ready_ = s.ok();
   return s;
@@ -333,52 +336,13 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
   if (!DecodePeerRequest(bytes, local.request)) return Error(KYTESTORE_PROTOCOL_ERROR);
   local.request.sender = sender;
   if (local.request.op == Op::Coordinate) {
-    Request edit;
-    if (!DecodeRequest(local.request.data, edit)) return Error(KYTESTORE_INVALID_ARGUMENT);
-    Inode expected = 0;
-    if (Removal(edit.op) && !edit.data.empty()) {
-      // Keep the guard in the decision. Every participant must distinguish
-      // a recursive cleanup from an unconditional deletion after restart.
-      if (!ValidRemovalGuard(edit.data, count_, edit.op != Op::Unlink)) return Error(KYTESTORE_INVALID_ARGUMENT);
-      expected = ExpectedInode(edit.data);
-    }
-    // Only a guarded CreateOrReplace may attach admission flags to an
-    // exact replace. Older coordinators reject nonzero edit.limit.
-    uint32_t admission = 0;
-    if (edit.op == Op::Replace && edit.limit) {
-      expected = local.request.destination;
-      if (!Sequence(expected) || !ValidDirectory(expected, count_) || IsStriped(expected) ||
-          (edit.limit != kOpenReplace && edit.limit != (kOpenReplace | kOpenSingleWriter)))
-        return Error(KYTESTORE_INVALID_ARGUMENT);
-      admission = edit.limit;
-      edit.limit = 0;
-    } else if (local.request.destination)
-      return Error(KYTESTORE_INVALID_ARGUMENT);
-    if (!ValidNamespaceEdit(edit, count_)) return Error(KYTESTORE_INVALID_ARGUMENT);
-    // Contention with maintenance or a different edit occurs before the
-    // first command. Only this rejection is safe for transport retry.
-    const bool remove = Removal(edit.op);
-    std::unique_lock<SlotGate> selected;
-    size_t slot = 0;
-    for (size_t i = remove ? 1 : 0; i < (remove ? kEditSlots : 1); ++i) {
-      auto& candidate = edits_[i];
-      std::unique_lock guard(candidate.gate, std::try_to_lock);
-      if (!guard) continue;
-      // Repeated retries against one offline stripe must not consume every
-      // slot. Only a retry on the same binding can inherit its recovery work.
-      if (remove && candidate.pending) {
-        if (candidate.pending->parent != edit.parent || candidate.pending->name != edit.name) continue;
-        slot = i;
-        selected = std::move(guard);
-        break;
-      }
-      if (!selected) {
-        slot = i;
-        selected = std::move(guard);
-      }
-    }
-    if (!selected) return Error(KYTESTORE_UNAVAILABLE);
-    auto result = Coordinate(slot, &edit, expected, admission);
+    if (!transactions_) return Error(KYTESTORE_INVALID_ARGUMENT);
+    NamespacePlan plan;
+    auto s = plan.Parse(local.request, count_);
+    if (!s.ok()) return s;
+    Status result;
+    s = transactions_->Execute(plan, result);
+    if (!s.ok()) return s;
     if (result.ok() && !Healthy()) result = Error(KYTESTORE_OUTCOME_UNKNOWN);
     response = EncodeReply({}, result.code);
     return {};
@@ -424,6 +388,16 @@ Status Service::Handle(std::string_view bytes, std::string& response, bool coord
   response = EncodeReply(local.reply, local.code, local.request.reusable);
   return {};
 }
+Status Service::Exchange(uint16_t shard, const Request& r, Reply& out) {
+  if (!Healthy()) return Error(KYTESTORE_UNAVAILABLE);
+  if (shard != shard_) return exchange_ ? exchange_(shard, r, out) : Error(KYTESTORE_UNAVAILABLE);
+  Job job;
+  job.request = r;
+  auto s = Submit(job);
+  if (!s.ok()) return s;
+  out = std::move(job.reply);
+  return Error(job.code);
+}
 Status Service::Snapshot(Stats& out) {
   // Use the same FIFO boundary as SDK GetStats. Never inspect mutable
   // journal counters from the background thread during an in-flight edit.
@@ -435,20 +409,7 @@ Status Service::Snapshot(Stats& out) {
 Status Service::Maintain(bool* more, bool* contended) {
   if (more) *more = false;
   if (contended) *contended = false;
-  Status recovery;
-  if (!shard_) {
-    for (size_t slot = 0; slot < kEditSlots; ++slot) {
-      std::unique_lock guard(edits_[slot].gate, std::try_to_lock);
-      if (!guard) {
-        if (!slot) recovery = Error(KYTESTORE_BUSY);
-        continue;
-      }
-      if (!edits_[slot].pending) continue;
-      auto s = Coordinate(slot, nullptr);
-      if (!s.ok()) recovery = s;
-    }
-  }
-
+  auto recovery = transactions_ ? transactions_->Recover() : Status{};
   // An unavailable stripe must not prevent local token expiry or garbage collection.
   Job job;
   job.request.op = Op::Maintain;

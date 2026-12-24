@@ -89,7 +89,7 @@ Status Node::Receive(uint64_t sender, std::string_view frame, std::string& respo
   if (runtime_.CurrentWorker() == kytestore::BlobSdkRuntime::kAnyWorker) return Error(KYTESTORE_INTERNAL);
   return ReceiveShard(
       sender, frame, owners_.size(), telemetry_, [this](uint16_t id) { return owners_[id]; },
-      [](uint64_t peer) { return peer == kOwner; },
+      [](uint64_t peer) { return peer == kOwner ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT); },
       [&](uint16_t, Service& service, bool trusted) { return service.Handle(frame, response, trusted, sender); });
 }
 

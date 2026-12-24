@@ -398,7 +398,7 @@ C string queries for home, working directory and resolved paths also return URIs
 
 `CreateNewFile(path)` creates an empty file exclusively. Its boolean overload and `neofs_hdfs_create_if_absent` return `created=false` on collision. **HDFS `Create(path, stream)` and `neofs_hdfs_create` overwrite by default.** This matches Hadoop [FileSystem.create](https://hadoop.apache.org/docs/stable/api/org/apache/hadoop/fs/FileSystem.html#create-org.apache.hadoop.fs.Path-). Replacement allocates a fresh inode. Open readers and hard links retain the old inode. To reject a collision, use `Create(path, false, stream)` or `neofs_hdfs_create_with_overwrite(client, path, 0, &stream)`. Both `Create` and `CreateNewFile` make missing parents. `CreateNonRecursive` requires an existing parent and defaults to exclusive creation in C++. Native creation defaults are unchanged.
 
-The [owner](src/index/filesystem.cc) normally publishes the replacement and first lease in one edit. For a foreign inode after a move or link, the SDK opens a temporary `.neofs-create-` file in the destination directory. An identity-checked [rename transaction](src/server/transaction.cc) checks the victim's writers during prepare. Publication changes only metadata. Run matching owner and SDK versions. The temporary name can appear during a listing or remain after a crash. Quiesce creators and inspect the inode before removing a leftover. Never automatically delete the destination after a lost reply.
+The [owner](src/index/filesystem.cc) normally publishes the replacement and first lease in one edit. For a foreign inode after a move or link, the SDK opens a temporary `.neofs-create-` file in the destination directory. An identity-checked [rename transaction](src/transaction/manager.cc) checks the victim's writers during prepare. Publication changes only metadata. Run matching owner and SDK versions. The temporary name can appear during a listing or remain after a crash. Quiesce creators and inspect the inode before removing a leftover. Never automatically delete the destination after a lost reply.
 
 `Append` opens an existing writable file. The owner returns the initial EOF with the lease. Each sequential write takes its actual offset from the owner and advances the stream to the end of that write. HDFS output streams request `WriterMode::kExclusive` through the [native client](include/neofs/sdk/client.h). An existing writable descriptor blocks `Append` or overwrite with `BUSY`. Concurrent readers are allowed. `Truncate` checks for extension on the inode owner, permitting only a shorter or equal length. Native `Client::Truncate` also supports sparse extension. Truncation changes all hard links to the same file.
 
@@ -778,7 +778,7 @@ Each name removal commits independently. A crashed SDK can leave a partially del
 
 For a local batch of regular files with `kNoReplace`, the [owner](src/index/rename.cc) gathers both directories' index pages together. It copies each distinct leaf once, applies the name changes in order and stages the combined changes once. Missing files and existing destinations keep their individual errors. If a directory needs a new parent or the combined changes exceed capacity, the owner discards the private edit before processing pairs individually. This preserves directory cycle checks and lets individual moves that fit succeed.
 
-A local file move uses one journal edit. A parent change for a directory in a multi-owner filesystem always goes through the [coordinator on shard zero](src/server/transaction.cc), including cases where both names share an owner. This serializes ancestry checks. Cross-owner links and moves, replacement of foreign victims and unlink of a foreign file follow the same protocol. Here the coordinator is a NeoFS owner. KyteStore CO only supplies peer routes.
+A local file move uses one journal edit. A parent change for a directory in a multi-owner filesystem always goes through the [coordinator on shard zero](src/transaction/manager.cc), including cases where both names share an owner. This serializes ancestry checks. Cross-owner links and moves, replacement of foreign victims and unlink of a foreign file follow the same protocol. Here the coordinator is a NeoFS owner. KyteStore CO only supplies peer routes.
 
 ```text
 SDK             NM shard 0                 participating NMs
@@ -794,7 +794,19 @@ SDK             NM shard 0                 participating NMs
  |<-- result -------| clear decision              |
 ```
 
-A [participant](src/index/participant.cc) reserves individual names for removal and directory replacement. During replacement, lookups of the two affected names and listings of their parents can return `BUSY`. Other coordinated moves and links retain the original participant-wide lock for ancestry and link checks. A restart aborts undecided intents and replays committed decisions. A delayed Prepare cannot overtake a recorded release. No transaction spans multiple rename pairs or an entire directory walk.
+The [transaction manager](src/transaction/manager.h) belongs to the NM holding the Shard 0 grant. It borrows the NM runtime and sends commands through the local Shard FIFO or the existing Peer RPC path. The [namespace plan](src/index/namespace_plan.cc) checks names, orders participants and verifies directory ancestry. The [namespace executor](src/index/namespace_executor.cc) checks local preconditions and stages the edit. The transaction manager has no dedicated threads or additional log.
+
+Each Shard uses its existing KyteTree and WAL. The coordinator stores one decision per slot. Each [participant](src/transaction/participant.cc) stores its last serial and phase per slot. Apply stages the business rows and the `Applied` receipt in one local edit. The FIFO completes the WAL barrier before acknowledging that edit. A released receipt retains the serial so a delayed Prepare cannot run again.
+
+| Durable decision at recovery | Action |
+|---|---|
+| `Preparing` | Release reservations without applying the proposed change. |
+| `Committed` | Replay Apply until every participant confirms it, then release reservations. Repeated Apply does not repeat a link count change. |
+| `Idle` | No remaining work for this slot. Retain the serial for the next edit. |
+
+An acknowledged operation has passed the release and decision cleanup barriers. A lost response after a possible commit can return `OUTCOME_UNKNOWN`. Check both names and inode identities before retrying a mutation. An unrelated request that never reached its participants can return `BUSY` while the old decision recovers. A stale route can return `UNAVAILABLE` until the participant learns the new coordinator grant. The [coordinator fence](src/transaction/authority.h) remembers the highest confirmed grant and its owner on this NM. This pair can reject a delayed command while a route is missing. Execution always requires an exact match in the current route.
+
+Slot 0 still serializes cross-owner moves, replacements and links. An offline participant can hold up other edits using that slot, including edits on disjoint Shards. Removals use slots 1 through 16. A participant reserves individual names for removal and directory replacement. During a remote unlink, the removed name and its parent listing can return `BUSY` until the inode owner has applied the link count change. Other coordinated moves and links retain the participant-wide lock for ancestry and link checks. No transaction spans multiple rename pairs or an entire directory walk.
 
 The directory's home shard keeps its [parent inode](src/index/parents.h) in memory. After staging an Apply, the home updates that one link if the parent changed. The home of a replaced empty directory removes its link. A same-parent rename can still move a name off its home shard, so the journal records the parent explicitly when needed. [Recovery](src/storage/journal.cc) reconstructs links from local names and these explicit records, then verifies that each local parent exists. A live move checks the affected links and the destination ancestry without scanning unrelated directories.
 
@@ -1291,19 +1303,20 @@ This separate [workload](tests/chaos/stream_chaos.py) kills a producer after 2 M
 Build the plugin with `BUILD_TESTING=ON` and run from `plugin/neofs`. Use a new report path for each run.
 
 ```bash
-ctest --test-dir build -R 'neofs_(directory_transaction|transaction_recovery)_ut' --output-on-failure
-./build/neofs_transaction_recovery_ut --visibility
+ctest --test-dir build -R 'neofs_(directory_transaction|transaction_)' --output-on-failure
+./test-chaos.sh ../../build-release-libcxx-ut --transactions acknowledged --disk-mib 512 --report /tmp/neofs-ack.jsonl
 ./test-chaos.sh ../../build-release-libcxx-ut --transactions slot --disk-mib 512 --report /tmp/neofs-slot.jsonl
 ./test-chaos.sh ../../build-release-libcxx-ut --transactions visibility --disk-mib 512 --report /tmp/neofs-visibility.jsonl
 ./test-chaos.sh ../../build-release-libcxx-ut --transactions handoff --disk-mib 512 --report /tmp/neofs-txn-handoff.jsonl
 ```
 
-The separate `--visibility` probe is a strict reproducer. It exits nonzero when the removed name is already missing while its surviving link still reports two links. This known failure is outside the default CTest suite.
+The [manager tests](tests/transaction/manager.cc) inject failures before and after delivery of each command. The [participant tests](tests/transaction/participant.cc) interrupt the real KyteTree WAL barrier with a simulated device. The [recovery tests](tests/transaction_recovery.cc) use independent Shard backends and real service FIFOs. The default suite includes the strict remote unlink check. Run `./build/neofs_transaction_recovery_ut --visibility` to isolate it.
 
 The [test coordinator](tests/chaos/transaction_fault.cc) intercepts selected Peer messages in a test-only NM. The [runner](tests/chaos/transaction_recovery.py) starts three NMs, two shards each, and uses a fresh SDK process for each operation or check. It leaves CO placement, MS grants and the on-disk format untouched.
 
 | Scenario | Checks |
 |---|---|
+| `acknowledged` | Exit the SDK after success, kill all three NMs, restart in different orders, and check names, inode identities, bytes and link counts without reissuing the mutation. |
 | `slot` | Compare an offline NM with and without an unfinished edit. Interrupt Apply and Release separately. Check unrelated operations, coordinator restart and lost replies. |
 | `visibility` | Hold the inode update for a remote unlink and look up the removed name before checking the surviving link count. |
 | `handoff` | Kill the coordinator at transaction boundaries, exercise takeover and handback, reject a delayed request and lose a second owner during recovery. Probe both participants with a no-replace rename onto an existing name. |

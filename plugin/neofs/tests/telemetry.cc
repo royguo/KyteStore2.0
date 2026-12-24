@@ -15,8 +15,8 @@ static void Admission() {
   };
   auto receive = [&](std::string_view frame) {
     return ReceiveShard(
-        3, frame, 3, t, [](uint16_t) -> Local* { return nullptr; }, [](uint64_t) { return false; },
-        [](uint16_t, int, bool) { return Status{}; });
+        3, frame, 3, t, [](uint16_t) -> Local* { return nullptr; },
+        [](uint64_t) { return Error(KYTESTORE_INVALID_ARGUMENT); }, [](uint16_t, int, bool) { return Status{}; });
   };
   CHECK(receive("").code == KYTESTORE_PROTOCOL_ERROR);
   CHECK(receive(EncodeForShard(3, {Op::Lookup})).code == KYTESTORE_PROTOCOL_ERROR);

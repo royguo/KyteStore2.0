@@ -308,7 +308,7 @@ static void LastLink() {
   CHECK(p.Call(0, {Op::Read, kRoot, original}).data == "new");
 }
 static void ReplayValidation() {
-  using namespace directory_transaction;
+  using namespace transaction;
   constexpr auto id = kStriped | (1ull << 16);
   NamespaceEdit edit{(1ull << 56) + 1, Decision::Preparing, {Op::Rmdir, kRoot, "x", 0, RemovalGuard(id)}, id, 0, true};
   Receipt receipt{edit.serial, Lock::Prepared, edit}, restored;
