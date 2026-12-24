@@ -425,7 +425,7 @@ sequenceDiagram
     participant M as MS
     participant P as PostgreSQL
     participant C as CS
-    A->>M: Truncate, FTruncate or Discard with a pinned map version
+    A->>M: Submit the cut or Discard (SDK pins the version for Discard)
     M->>P: Commit boundary, operation result and cleanup identities or prefix cursor
     P-->>M: Commit confirmed
     M-->>A: Committed logical result
@@ -442,7 +442,7 @@ A front cut advances a monotonic cursor. A tail cut detaches the removed Groups 
 
 MS retains byte ranges relative to each Group. For each physical Cluster it counts only fully covered pages after excluding the header and the final recovery page. With the current 4,096-byte page and 4,082-byte payload, the first releasable 1 MiB Cluster spans payload pages 255 through 510 inclusive. One missing byte prevents release. A second request can close that gap across an MS restart. Partial coverage creates no Trim RPC. Repair sees the cumulative physical projection. EC does not participate in partial physical reclamation.
 
-One immutable Trim ticket carries all newly covered runs for a replica. A newer marker waits behind unfinished work for that replica while other replicas advance. A new claim generation fences late replies. Before accepting a batch the CS checks the UID, sealed length, all bounds and alignment. A replay skips already absent thin mappings. SPDK returns each mapping to Blobstore and verifies its removal. The bdev must guarantee a zeroed suffix on reuse. Sparse Linux AIO images use hole punching. Other devices clear the range before returning the mapping. Net free space can also change due to concurrent allocations.
+One immutable Trim ticket carries all newly covered runs for a replica. A newer marker waits behind unfinished work for that replica while other replicas advance. A new claim generation fences late replies. MS retains an unsupported Trim result on its ticket, logs `trim_unsupported` and stops retrying that ticket. The logical discard remains visible. Whole-Group retirement can still release the space. Before accepting a batch the CS checks the UID, sealed length, all bounds and alignment. A replay skips already absent thin mappings. SPDK returns each mapping to Blobstore and verifies its removal. The bdev must guarantee a zeroed suffix on reuse. Sparse Linux AIO images use hole punching. Other devices clear the range before returning the mapping. Net free space can also change due to concurrent allocations.
 
 The inspection page reports discarded bytes, clipped tail bytes and eligible versus planned Clusters per replica. `kytestore_metaserver_reclaim_trim_batches_total` and `kytestore_metaserver_reclaim_trim_bytes_total` count committed work with replicas. `kytestore_chunkserver_reclaim_unmapped_bytes_total` counts actual thin mappings removed on a server. Check disk free space separately. Replays of an absent mapping add no bytes.
 
@@ -666,9 +666,9 @@ the Session available for rechecking. The same statement removes the locked bodi
 checks both deletion counts. A rollback preserves both rows. If the commit reply is lost, the next
 scan observes the durable result. [Session collection](../../src/metaserver/sql/session_gc.cc)
 
-The [catalog worker](../../src/metaserver/resize.cc) can use spare capacity within one prefix retirement transaction to retire Groups from several small Blobs. It examines at most four markers and takes at most four mapped Groups in total. It advances the cursor after the last marker visited and publishes progress only after commit. A separate bounded pass handles detached suffixes.
+The [range GC manager](../../src/metaserver/gc/manager.cc) can use spare capacity within one prefix retirement transaction to retire Groups from several small Blobs. It examines at most four markers and takes at most four mapped Groups in total. It advances the cursor after the last marker visited and publishes progress only after commit. A separate bounded pass handles detached suffixes.
 
-The existing GC worker schedules range reclamation and catalog collection independently. No foreground range change wakes it. Accepted CS heartbeats report the percentage of free disk units. The strongest pressure seen in the previous 30 seconds sets the idle cap. At most 30%, 20% and 10% free cap the period at 6, 3 and 1 second respectively. Old observations expire. Deadline checks read memory only. A successful range sweep with work can continue its backlog in bounded slices after at least 5 ms, yielding for one second under foreground pressure. An unsuccessful sweep retains its cursors and backs off for one second. Session expiry and offline disk processing run independently.
+The [GC worker](../../src/metaserver/metaserver.cc) schedules range reclamation and catalog collection independently. No foreground range change wakes it. Accepted CS heartbeats report the percentage of free disk units. The [pressure policy](../../src/metaserver/gc/policy.h) uses the lowest reported free percentage over 30 seconds. With the default interval, GC checks for new work every 10 seconds above 30% free, every 6 seconds at 21–30%, every 3 seconds at 11–20%, and once per second at 10% or below. A shorter configured interval takes precedence. Old observations expire. Deadline checks read memory only. A successful range sweep with work can continue its backlog in bounded slices after at least 5 ms, yielding for one second under foreground pressure. An unsuccessful sweep retains its cursors and backs off for one second. Session expiry and offline disk processing run independently.
 
 After removing the final membership anchor of a deleted Blob, the collector schedules that parent again in the same transaction. The Blob sweep still rechecks every dependency and owner. A duplicate hint or a candidate that outlives its object is safe to consume.
 

@@ -154,7 +154,7 @@ A malformed batch, including repeated names, fails as a whole. A failed call lea
 
 MS reads the lease and renewal rows as a pair and commits both updates together. The next fence reuses the same receipt slot. The space bound applies to new heartbeats and scales with distinct resource names. Existing general operation records remain in place because they can also represent other durable decisions. SQL and FoundationDB use the same logical record format.
 
-**Deployment.** Batch renewal appends an opcode to MS wire version `KBI23`. Deploy MS with batch support before starting callers that use it. Existing message layouts and stored receipts are unchanged. Upgrade all MS instances and their clients together, including embedded SDKs and tools. Drain old participants before switching. Mixed `KBI22` and `KBI23` binaries reject each other's messages.
+**Deployment.** Batch renewal uses the shared [MS protocol](metaserver.md#range-publication-and-physical-reclamation). Upgrade the entire cluster and all its clients together, including embedded SDKs and tools. Drain old participants before switching. Mixed MS wire versions reject each other's messages.
 
 External consumers use the [public C ABI](../../include/kytestore/c/lease.h) or the lease methods on the [C++ SDK](../../include/kytestore/cpp/sdk.h). The [service contract](../../tests/ut/metaserver/lease_test.cc) exercises expiry, replay, takeover, stale publication and restart. The [host contract](../../tests/ut/coordinator/directory_host_test.cc) exercises the public operations through the SDK, Coordinator discovery and MS TCP protocol.
 
