@@ -1562,7 +1562,7 @@ Result PhotonSpdkChunkFS::Delete(ChunkObjectKey id) {
   p.RemoveLocator(found);
   return {};
 }
-Result PhotonSpdkChunkFS::TrimClusters(ChunkObjectKey id, uint64_t offset, uint64_t length) {
+Result PhotonSpdkChunkFS::TrimClusters(ChunkObjectKey id, std::span<const DiscardedPages> pages) {
   kytestore::tracing::StageTimer device(IoStage::StorageMeta);
   static_assert(RuntimeDefaults::kSpdkClusterBytes == kytestore::protocol::kReclaimClusterBytes);
   auto& p = *impl_;
@@ -1574,18 +1574,16 @@ Result PhotonSpdkChunkFS::TrimClusters(ChunkObjectKey id, uint64_t offset, uint6
   if (cluster != RuntimeDefaults::kSpdkClusterBytes || !p.io_unit || cluster % p.io_unit ||
       !spdk_blob_is_thin_provisioned(blob))
     return {Code::kUnsupported, "cluster release requires a matching thin Blobstore"};
-  const auto capacity = spdk_blob_get_num_clusters(blob) * cluster;
-  if (capacity < 2 * kPageBytes || !length || offset > capacity - 2 * kPageBytes ||
-      length > capacity - 2 * kPageBytes - offset || (offset + kPageBytes) % cluster || length % cluster)
-    return {Code::kInvalidArgument, "misaligned or out-of-bounds cluster release"};
+  const uint64_t capacity = spdk_blob_get_num_clusters(blob) * cluster;
+  const auto physical_pages = capacity / kPageBytes;
+  if (physical_pages < 2) return {Code::kInvalidArgument, "missing cluster release boundaries"};
+  result = ValidateTrimPages(pages, physical_pages - 1, physical_pages - 2, true);
+  if (!result.ok()) return result;
 
-  // SPDK releases a thin mapping only for one whole cluster. Submit on the owning
-  // RTC and wait for its metadata callback before testing the mapping or reusing it.
+  // The Blobstore updates one whole mapping at a time. Keep the handle pinned
+  // and verify each completion before submitting the next cluster on this RTC.
   const auto units = cluster / p.io_unit;
-  const auto begin = (offset + kPageBytes) / p.io_unit;
-  const auto limit = begin + length / p.io_unit;
-  for (auto pos = begin; pos < limit; pos += units) {
-    if (spdk_blob_get_next_allocated_io_unit(blob, pos) != pos) continue;
+  const auto unmap = [&](uint64_t pos) -> Result {
     KYTE_FAULT_RETURN("spdk.cluster_unmap");
     Impl::Completion done(&p);
     spdk_blob_io_unmap(blob, p.channel, pos, units, Impl::Completion::Done, &done);
@@ -1593,6 +1591,18 @@ Result PhotonSpdkChunkFS::TrimClusters(ChunkObjectKey id, uint64_t offset, uint6
     if (spdk_blob_get_next_allocated_io_unit(blob, pos) == pos)
       return {Code::kBusy, "cluster mapping still present after unmap"};
     p.resources.unmapped_bytes += cluster;
+    return {};
+  };
+  bool changed = false;
+  for (const auto [first, count] : pages) {
+    const auto begin = (first + 1) * kPageBytes / p.io_unit;
+    const auto limit = begin + count * kPageBytes / p.io_unit;
+    for (auto pos = begin; pos < limit; pos += units) {
+      if (spdk_blob_get_next_allocated_io_unit(blob, pos) != pos) continue;
+      result = unmap(pos);
+      if (!result.ok()) return changed ? UnknownMutation(std::move(result)) : result;
+      changed = true;
+    }
   }
   // A previous caller may have lost the flush result. Even a no-op replay must
   // complete the device barrier before acknowledging a durable batch to MS.
