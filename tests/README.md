@@ -95,9 +95,13 @@ cmake --build build-chaos --target sdk_chaos metaserver_chaos coordinator_chaos 
 build-chaos/sdk_chaos --output /tmp/kyte-sdk-run --seed 17001 --rounds 2 --trials 23 --require-fault-coverage
 build-chaos/chunkserver_chaos --data-dir "$KYTE_TEST_DATA" \
   --output /tmp/kyte-cs-run --seed 17001 --rounds 1 --trials 3 --smoke-only
+python3 tests/ut/with_postgres.py build-chaos/cluster_chaos --data-dir "$KYTE_TEST_DATA" \
+  --output /tmp/kyte-discard-run --discard-restart --seed 21874 --rounds 3
 python3 tests/ut/with_postgres.py build-chaos/cluster_chaos --data-dir "$KYTE_TEST_DATA" --output /tmp/kyte-cluster-run \
   --seed 17001 --rounds 3 --require-fault-coverage --scale-directory --default-chunk-boundary
 ```
+
+`--discard-restart` runs one dedicated scenario per round on a private PostgreSQL database and seven SPDK AIO images. It leaves one byte live, stops one replica while newly covered Clusters are claimed, kills both MS processes, then reuses the tail offsets and drops the old Group. The oracle checks independent SDK readback, mixed MultiPRead results, immutable per-replica tickets, exact SPDK unmap counters on every CS and the successor data after a full restart. Inspect the manifest and SDK logs for evidence.
 
 The cluster runner creates a private database on the supplied PostgreSQL service (`KYTE_TEST_PG_USER` and optional `KYTE_TEST_PG_HOST/PORT/PASSWORD`). Each CS has a private SPDK AIO image and node identity. Most rounds use 64 MiB images. Each full cluster round shuffles the registered faults. Three full cycles exercise every fault with replication, aligned EC and UAW EC. Increase `--rounds` for a longer run with fresh storage for each cluster. The SDK checks the exact content, ID, confirmed offsets and EOF from a fresh process after recovery. When a writer dies between submission and completion, the successor may retain an exact prefix of the offered suffix. Once the harness has seen the ACK, the full suffix must survive. A new append at the recovered offset and a final read of every Blob check that recovery can resume service. The manifest records seeds, observed receipts, binary hashes, layouts, faults and deferred APIs. Process logs identify the failing trial. The seed fixes input data and planned faults. Kernel scheduling determines which acknowledgements win a crash race.
 
