@@ -9,6 +9,9 @@
 #include "index/directory_transaction/intents.h"
 
 namespace neofs {
+namespace inspection {
+struct Page;
+}
 // Directory is the underlying ordered name index. Only the filesystem layer
 // joins names to files and publishes the two streams. All calls run on the
 // owner's FIFO, including maintenance and transaction participants.
@@ -27,6 +30,7 @@ class FileSystem final : public Directory {
   const auto& PendingAtOpen() const { return recovery_; }
   // Only the FIFO leader may check this. A transaction needs its own
   // prepare/apply/release commands to keep making progress.
+  Status Inspect(inspection::Page&);
   bool BlockedByGlobalEdit(Op op) const { return intents_.Global() && op != Op::Transaction && op != Op::Stats; }
   Status Apply(const Request&, Reply&, ChangedInodes* published = nullptr);
   Status ReadGroup(std::span<const Request* const>, Reply&);

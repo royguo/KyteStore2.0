@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>NeoFS · KyteStore plugins</title>
     <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/neofs.css" />
     <script type="module" src="/neofs.js"></script>
   </head>
   <body>
@@ -28,20 +29,92 @@
     <main>
       <section class="heading">
         <div>
-          <small>Plugins &nbsp; / &nbsp; <a href="/plugins/kitecache">KiteCache</a> &nbsp; · &nbsp; NeoFS</small>
-          <h1>NeoFS</h1>
+          <div class="plugin-label"><h1>NeoFS</h1><a href="/plugins/kitecache">Switch to KiteCache ↗</a></div>
           <p id="stamp" class="muted" aria-live="polite">Checking monitoring…</p>
         </div>
         <div class="filters">
           <label>Filesystem <select id="filesystem" aria-label="Cluster, namespace and filesystem"></select></label>
-          <a id="history" href="/?page=metrics&amp;board=neofs">NeoFS metrics →</a>
           <button id="refresh">Refresh view</button>
         </div>
       </section>
+      <nav id="fs-tabs" aria-label="NeoFS">
+        <a href="#capacity">Storage capacity</a>
+        <a href="#files">File browser</a>
+        <a href="#servers">NM &amp; Shards</a>
+        <a id="history" href="/?page=metrics&amp;board=neofs">NeoFS metrics ↗</a>
+      </nav>
       <p id="notice" role="status" hidden></p>
       <div id="space-state" class="bar" role="status"></div>
-      <section id="space" class="cards" aria-label="Filesystem space"></section>
-      <section class="panel">
+      <section id="capacity-view" aria-label="Storage capacity" hidden>
+        <div id="space" class="cards" aria-label="Filesystem space"></div>
+        <div class="capacity-panes">
+          <section aria-label="Storage breakdown">
+            <div class="cap-head"><h2>Space breakdown</h2><small>Reachable Blobs</small></div>
+            <div id="breakdown"></div>
+          </section>
+          <section aria-label="Storage history">
+            <div class="cap-head">
+              <h2>History</h2>
+              <div class="filters">
+                <select id="trend-kind" aria-label="History metric">
+                  <option value="space">Space</option><option value="amplification">Amplification</option>
+                </select>
+                <select id="trend-window" aria-label="History period">
+                  <option value="300">5 min</option><option value="900">15 min</option><option value="3600" selected>1 hour</option>
+                  <option value="21600">6 hours</option><option value="86400">24 hours</option><option value="604800">7 days</option>
+                </select>
+              </div>
+            </div>
+            <div id="usage-history"></div>
+          </section>
+        </div>
+        <div id="rates" class="cards" aria-label="Growth and garbage collection"></div>
+        <section id="heatmap" aria-label="Shard heatmap">
+          <div class="cap-head">
+            <h2>Shard heatmap</h2>
+            <div class="filters">
+              <select id="heat-kind" aria-label="Shard metric">
+                <option value="user">Logical size</option><option value="physical">Physical estimate</option>
+                <option value="gc">GC backlog</option><option value="files">File count</option>
+              </select>
+              <button id="heat-prev" aria-label="Previous shard page">Previous</button>
+              <small id="heat-count"></small>
+              <button id="heat-next" aria-label="Next shard page">Next</button>
+            </div>
+          </div>
+          <div id="heat-grid"></div>
+          <div id="heat-caption"></div>
+        </section>
+        <p class="notes">Estimates include replicas and page rounding. Confirm device reclamation on the CS disks.
+          <a href="/?page=metrics&amp;board=disks">Disk capacity ↗</a></p>
+      </section>
+      <div id="files-view" hidden>
+        <section id="inspector" aria-label="Filesystem inspector" hidden>
+          <form id="find-file" role="search">
+            <button type="button" id="fs-root">Browse /</button>
+            <button type="button" id="fs-parent" hidden>↑ Parent</button>
+            <label for="file-path">Path</label>
+            <input id="file-path" type="search" placeholder="Absolute file or directory path" required
+                   autocomplete="off" spellcheck="false" />
+            <button type="submit">Inspect path →</button>
+          </form>
+          <div id="fs-trail" aria-live="polite"></div>
+          <div class="fs-panes">
+            <section class="fs-nodes" aria-label="NM and shard selection">
+              <div class="fs-title"><span>01</span> Metadata servers <small id="nm-count"></small></div>
+              <input id="nm-search" type="search" placeholder="Filter NM or endpoint" aria-label="Filter metadata servers" />
+              <div class="scroll" id="nm-list"></div>
+              <div class="fs-title">Shards <small id="shard-count"></small></div>
+              <div id="shard-select"></div>
+            </section>
+            <section id="fs-folder" aria-label="Directory listing" hidden></section>
+            <section id="fs-index" aria-label="Shard and inode index"></section>
+            <section id="fs-mapping" aria-label="Inode and extent mappings"></section>
+          </div>
+          <div id="fs-blob" aria-label="Blob placement" role="region" hidden></div>
+        </section>
+      </div>
+      <section class="panel" id="servers-view" hidden>
         <div class="bar">
           <h2>Metadata servers</h2>
           <span id="targets" class="muted"></span>
@@ -61,7 +134,9 @@
         <summary>Connect NeoFS metadata servers</summary>
         <ol>
           <li>Enable bundled monitoring in AdminServer. On each NM, choose a private management IPv4 address and a dedicated port.
-            For example, add <code>--metrics-ip=10.0.0.8 --metrics-port=9109</code> to the NM launch command.</li>
+            Add <code>--metrics-ip=10.0.0.8 --metrics-port=9109</code> to the NM launch command.
+            For path and inode inspection, also set <code>--inspect=on</code> on each NM. Restrict access to trusted
+            operators. This exposes metadata on the management port without authentication.</li>
           <li>Register every NM in the installed AdminServer directory, including potential owners of shard zero.
             Use the same <code>--state</code> directory as <code>serve</code>.</li>
         </ol>

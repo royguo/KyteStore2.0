@@ -10,7 +10,11 @@
 #include "kytestore/cpp/runtime.h"
 
 namespace neofs {
+namespace inspection {
+struct Page;
+}
 struct Job {
+  inspection::Page* inspect = nullptr;               // Local, read-only job. Owned by the caller until Submit returns.
   std::chrono::steady_clock::time_point enqueued{};  // Local timestamp, never encoded on the wire.
   Request request;                                   // Peer worker owns the descriptor until group completion.
   Reply reply;                                       // Private response withheld until publication succeeds.

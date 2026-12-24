@@ -39,6 +39,21 @@ class Registry {
     valid_ = false;
   }
 
+  // A bounded copy of the last reports for the management heatmap. A
+  // missing, withdrawn or stale report has no value, even on an empty shard.
+  // Leave routing validation and serialization outside the registry lock.
+  void ReadPage(uint16_t first, std::span<Sample> page, uint64_t now_ms) {
+    std::lock_guard lock(mutex_);
+    now_ms = std::max(now_ms, when_);
+    for (size_t i = 0; i < page.size(); ++i) {
+      page[i] = {};
+      if (first + i >= slots_.size()) continue;
+      const auto& slot = slots_[first + i];
+      if (slot.sample.fence && !slot.withdrawn && now_ms - std::min(now_ms, slot.received) < stale_ms_)
+        page[i] = slot.sample;
+    }
+  }
+
   SpaceUsage Snapshot(uint64_t now_ms) {
     std::lock_guard lock(mutex_);
     // A request can capture the clock before a concurrent scrape enters the lock.

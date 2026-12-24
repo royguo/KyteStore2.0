@@ -6,7 +6,7 @@
     "kytestore-ops"
   ],
   "schemaVersion": 39,
-  "version": 4,
+  "version": 5,
   "timezone": "browser",
   "editable": false,
   "refresh": "15s",
@@ -2068,6 +2068,88 @@
           "refId": "C",
           "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_sweep_unlinks_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
           "legendFormat": "Unlinks · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 37,
+      "title": "NeoFS space amplification",
+      "type": "timeseries",
+      "description": "Physical estimate divided by linked file lengths. Excludes empty filesystems, incomplete samples and ambiguous owners. Holes can lower the ratio below one.",
+      "gridPos": {
+        "x": 0,
+        "y": 132,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:×",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(kytestore_neofs_physical_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} / (kytestore_neofs_user_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} > 0)) and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1) and on(cluster_id,namespace_id,filesystem_id) (count by (cluster_id,namespace_id,filesystem_id) (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) == 1)",
+          "legendFormat": "{{cluster_id}} / {{namespace_id}} / {{filesystem_id}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 38,
+      "title": "NM logical GC throughput",
+      "type": "timeseries",
+      "description": "Single-copy bytes removed by confirmed Discard or whole Data Blob retirement. Check ChunkServer reclamation separately.",
+      "gridPos": {
+        "x": 12,
+        "y": 132,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (rate(kytestore_neofs_nm_gc_completed_bytes_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Cleared · {{instance}}",
           "instant": false,
           "range": true
         }

@@ -14,6 +14,7 @@ def verify_admin_browser(executable, origin, targets, monitoring):
         page.on("pageerror", lambda error: errors.append(str(error)))
         verify_directory_refresh(browser, origin, errors)
         verify_kitecache(browser, origin, errors)
+        verify_neofs(browser, origin, errors)
         verify_manual_snapshots(browser, origin, disk, monitoring, errors)
         page.goto(origin)
         expect(page.locator("#summary")).to_contain_text("7411")
@@ -49,6 +50,129 @@ def verify_admin_browser(executable, origin, targets, monitoring):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert not errors, errors
         browser.close()
+
+
+def verify_neofs(browser, origin, errors):
+    """A name on shard 0 points at a file on shard 1. A later scrape withdraws that owner."""
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.clock.install()
+    samples, calls = [], []
+    for shard in (0, 1):
+        labels = dict(instance=f"nm-{shard}:9109", cluster_id="7411", namespace_id="1",
+                      filesystem_id="9007199254740993", nm_id=str(shard + 1))
+        samples.append(dict(metric=dict(instance=labels["instance"], __name__="up"), value=[123, "1"]))
+        for key in ("shard_count", "assigned_shards", "shard_assignment", "nm_topology_current", "nm_inspection_enabled"):
+            metric = dict(labels, __name__="kytestore_neofs_" + key)
+            if key == "shard_assignment":
+                metric["shard_ids"] = str(shard)
+            samples.append(dict(metric=metric, value=[123, "2" if key == "shard_count" else "1"]))
+
+    def inspect(route):
+        q = {k: v[0] for k, v in parse_qs(urlparse(route.request.url).query).items()}
+        calls.append(q["view"])
+        assert q["filesystem"] == "9007199254740993"
+        if q["view"] == "path":
+            assert q["path"] == "/"
+            route.fulfill(json=dict(owner="1", shard="0", inode="1", directory=True, fence="3"))
+        elif q["view"] == "children":
+            assert q["inode"] == "1" and q["fence"] == "3"
+            entry = dict(name=b"x + <1>".hex(), directory=False, inode="65537", name_shard="0", shard="1")
+            route.fulfill(json=dict(fence="3", entries=[entry], items=[dict(inode="1", created="0", width="2",
+                                                                         first_shard="0")]))
+        else:
+            assert q["shard"] == "1" and q["nm"] == "2" and q["target"] == "nm-1:9109"
+            entry = dict(inode="65537", size="7", inline_bytes="7", links="2", modified="0")
+            route.fulfill(json=dict(fence="8", items=[entry], extents=[], next="0", files="1", directories="0",
+                                    user_bytes="7", meta_bytes="4096", data_bytes="0", published="9", meta_blob="a"*32))
+
+    page.route("**/api/v1/plugins/neofs", lambda r: r.fulfill(json=dict(status="success", data=dict(result=samples))))
+    page.route("**/api/v1/plugins/neofs/inspect?*", inspect)
+    page.goto(origin + "/plugins/neofs")
+    expect(page.locator("#capacity-view")).to_be_visible()
+    expect(page.locator("#heat-grid button")).to_have_count(0)
+    page.locator('[href="#files"]').click()
+    page.locator("#fs-root").click()
+    expect(page.locator("#fs-folder")).to_contain_text("On open")
+    page.locator("#fs-folder .fs-file").click()
+    expect(page.locator("#fs-mapping")).to_contain_text("7 B inline")
+    expect(page.locator("#fs-trail")).to_contain_text("NM 2")
+    expect(page.locator("#file-path")).to_have_value("/x + <1>")
+    page.clock.fast_forward(15000)
+    expect(page.locator("#refresh")).to_be_enabled()
+    page.locator('[href="#servers"]').click()
+    expect(page.locator("#rows tbody tr")).to_have_count(2)
+    page.go_back()
+    expect(page.locator("#fs-mapping")).to_contain_text("7 B inline")
+    assert calls == ["path", "children", "inode", "files"]
+    samples[-6]["value"][1] = "0"
+    page.locator("#refresh").click()
+    expect(page.locator("#fs-trail")).to_contain_text("assignments changed")
+    expect(page.locator("#fs-mapping")).not_to_contain_text("65537")
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.close()
+    verify_capacity(browser, origin, errors)
+
+
+def verify_capacity(browser, origin, errors):
+    """Exercise 64 tiles per page, unavailable history and a stale report."""
+    page = browser.new_page(viewport={"width": 1536, "height": 1040})
+    page.clock.install()
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    labels = dict(instance="nm:9109", cluster_id="7411", namespace_id="1", filesystem_id="42", nm_id="11")
+    values = dict(shard_count=65, sampled_shards=65, assigned_shards=65, space_reported_shards=65,
+                  report_interval_ms=60000, local_sample_age_ms=0, space_complete=1, space_stale_shards=0,
+                  space_fence=7, user_bytes=100, data_bytes=160, meta_bytes=40, physical_bytes=600,
+                  live_data_bytes=95, obsolete_data_bytes=65, pending_gc_bytes=10, gc_backlog_bytes=75,
+                  capacity_bytes=200, nm_inspection_enabled=1, nm_topology_current=1)
+    calls = []
+
+    def summary(route):
+        samples = [dict(metric=dict(instance="nm:9109", __name__="up"), value=[0, "1"]),
+                   dict(metric=dict(labels, __name__="kytestore_neofs_shard_assignment", shard_ids="0-64"),
+                        value=[0, "65"])]
+        for name, n in values.items():
+            samples.append(dict(metric=dict(labels, __name__="kytestore_neofs_" + name), value=[0, str(n)]))
+        route.fulfill(json=dict(status="success", data=dict(result=samples)))
+
+    def reports(route):
+        args = parse_qs(urlparse(route.request.url).query)
+        assert args["view"] == ["space"] and args["fence"] == ["7"]
+        start = int(args["after"][0])
+        calls.append(start)
+        rows = [dict(shard=str(i), owner="11", user="100", physical="600", gc="75", files="1")
+                if i else None for i in range(start, 65)][:64]
+        route.fulfill(json=dict(total="65", fence="7", reports=rows))
+
+    page.route("**/api/v1/plugins/neofs", summary)
+    page.route("**/api/v1/plugins/neofs/inspect?*", reports)
+    page.route("**/api/v1/plugins/neofs/history?*", lambda r: r.fulfill(status=502, body="History offline"))
+    page.goto(origin + "/plugins/neofs#capacity")
+    expect(page.locator("#space")).to_contain_text("6×")
+    expect(page.locator("#breakdown")).to_contain_text("400 B")
+    expect(page.locator("#usage-history")).to_contain_text("History offline")
+    expect(page.locator("#heat-grid button")).to_have_count(64)
+    expect(page.locator("#heat-grid button").first).to_be_disabled()
+    page.select_option("#heat-kind", "gc")
+    page.locator("#heat-next").click()
+    expect(page.locator("#heat-grid button")).to_have_count(1)
+    expect(page.locator("#heat-grid")).to_contain_text("75 B")
+    page.locator("#heat-prev").click()
+    expect(page.locator("#heat-grid button")).to_have_count(64)
+    assert calls == [0, 64, 0]
+    values["space_stale_shards"] = 1
+    page.locator("#refresh").click()
+    expect(page.locator("#heat-grid button")).to_have_count(0)
+    expect(page.locator("#space")).not_to_contain_text("6×")
+    values.update(space_stale_shards=0, nm_inspection_enabled=0)
+    page.locator("#refresh").click()
+    expect(page.locator("#space")).to_contain_text("6×")
+    expect(page.locator("#heat-caption")).to_contain_text("--inspect=on")
+    assert calls == [0, 64, 0]
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.close()
 
 
 def verify_kitecache(browser, origin, errors):

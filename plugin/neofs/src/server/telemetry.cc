@@ -31,6 +31,7 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   // multiply them by the number of mounted shards.
   kytestore::BlobSdkRuntime::Stats runtime{};
   if (auto s = runtime_.GetStats(runtime); !s.ok()) return s;
+  metrics.Gauge("nm_inspection_enabled", node_.inspection);
   metrics.Gauge("nm_topology_current", telemetry_.TopologyCurrent(now, config_.lease_ms));
   metrics.Counter("nm_topology_losses", telemetry_.topology_losses);
   metrics.Counter("nm_maintenance_failures", telemetry_.maintenance_failures);
@@ -165,6 +166,8 @@ Status ShardManager::Metrics(const FilesystemInfo& info, std::string& text) {
   metrics.Counter("nm_gc_discard_requested_bytes", gc.discard_requested_bytes);
   metrics.Help("nm_gc_discard_committed_bytes", "New discarded bytes confirmed by the NM WAL, before device cleanup.");
   metrics.Counter("nm_gc_discard_committed_bytes", gc.discard_committed_bytes);
+  metrics.Help("nm_gc_completed_bytes", "Committed gaps plus checkpointed Data Blob retirements, before replication.");
+  metrics.Counter("nm_gc_completed_bytes", space::Add(gc.discard_committed_bytes, gc.retired_bytes));
   metrics.Counter("nm_gc_discard_errors", gc.discard_errors);
   metrics.Help("nm_gc_discard_wait_ms", "Elapsed milliseconds from candidate selection to the submitting turn.");
   metrics.Counter("nm_gc_discard_wait_ms", gc.discard_wait_ms);

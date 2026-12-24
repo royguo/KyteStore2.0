@@ -103,6 +103,7 @@ The SDK reads the superblock once during `Open`. Leave `Options::shard_count` at
 | `--capacity-bytes` | 0 | Optional soft limit for total linked file lengths. Set once with `mkfs`. Zero means unlimited. |
 | `--space-report-ms` | 60000 | NM reporting period in milliseconds, 1000 through 600000. Use the same value on all NMs. |
 | `--metrics-ip`, `--metrics-port` | 127.0.0.1, 0 | NM OpenMetrics endpoint at `/metrics`. Set a nonzero port on a private or loopback IPv4 interface to enable it. |
+| `--inspect` | off | Enable the [shard heatmap](../../docs/guides/cluster-admin.md#read-the-capacity-dashboard) and [read-only AdminServer inspection](../../docs/guides/cluster-admin.md#browse-neofs-files-and-extents) on this port. Only enable on a trusted management network. The listener exposes filenames and storage metadata without authentication. |
 | `--trace-every` | 0 | Set a positive sampling interval for NM requests and space queries. Enables batch report logs. |
 | `--segment-bytes` | 4294967296 | Per-segment Blob capacity in bytes, 32 KiB through the SDK maximum. Read from the superblock on takeover. |
 | `--segments` | 8 | Checkpoint generations per shard before a full repack (1–64, minimum effective value 2). Also bounds idle Data Blob readers. A generation can span multiple Blobs. Budget room for the new head, output pages and pending reclamation. |

@@ -220,7 +220,7 @@ void AtomicFile(const Path& path, std::string_view data, bool replace) {
   if (!ok) throw runtime_error("cannot publish private configuration");
 }
 
-static std::string ManagementAddress(std::string_view endpoint) {
+std::string ManagementAddress(std::string_view endpoint) {
   auto [host, port] = SplitAddress(endpoint);
   boost::system::error_code ec;
   auto addr = ip::make_address(host, ec);

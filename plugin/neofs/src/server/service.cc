@@ -178,6 +178,17 @@ void Service::Run(Job** jobs, size_t n) noexcept {
     jobs[0]->code = KYTESTORE_BUSY;
     return;
   }
+  // The stats barrier always dispatches alone. A diagnostic failure,
+  // including result allocation, must never trigger WAL recovery or
+  // withdraw a healthy shard.
+  if (n == 1 && jobs[0]->inspect) {
+    try {
+      jobs[0]->code = Healthy() ? directory_->Inspect(*jobs[0]->inspect).code : KYTESTORE_UNAVAILABLE;
+    } catch (...) {
+      jobs[0]->code = KYTESTORE_INTERNAL;
+    }
+    return;
+  }
   using Clock = std::chrono::steady_clock;
   auto micros = [](auto elapsed) { return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count(); };
   const bool publish = jobs[0]->request.op == Op::PublishData && jobs[0]->request.limit == kDeferred;
@@ -398,6 +409,15 @@ Status Service::Exchange(uint16_t shard, const Request& r, Reply& out) {
   out = std::move(job.reply);
   return Error(job.code);
 }
+Status Service::Inspect(inspection::Page& page) {
+  // Reuse the single-job stats barrier. No public filesystem RPC can
+  // manufacture the pointer, or observe tentative mutations.
+  Job job;
+  job.request.op = Op::Stats;
+  job.inspect = &page;
+  auto s = Submit(job);
+  return s.ok() ? Error(job.code) : s;
+}
 Status Service::Snapshot(Stats& out) {
   // Use the same FIFO boundary as SDK GetStats. Never inspect mutable
   // journal counters from the background thread during an in-flight edit.
@@ -443,7 +463,7 @@ Status Service::Submit(Job& local, bool* contended) {
     if (contended) *contended = foreground_since_tick_ || !queue_.empty();
     foreground_since_tick_ = false;
   } else {
-    foreground_since_tick_ = true;
+    if (!local.inspect) foreground_since_tick_ = true;
   }
   if (counters_) local.enqueued = std::chrono::steady_clock::now();
   queue_.push_back(&local);

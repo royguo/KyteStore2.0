@@ -122,7 +122,7 @@ class Listener {
 };
 void Serve(const Config& cfg, const Path& state, const Path& save_to) {
   Console console(cfg);
-  Api api(console);
+  Api api(console, state);
   asio::io_context io;
   asio::signal_set signals(io, SIGTERM, SIGINT);
   Listener server(io, api, cfg.listen);

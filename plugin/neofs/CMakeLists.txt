@@ -81,7 +81,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(neofs_c PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/c_api/exports.map")
   set_property(TARGET neofs_c APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/c_api/exports.map")
 endif()
-add_library(neofs_metadata_core OBJECT src/index/directory.cc
+add_library(neofs_metadata_core OBJECT src/inspection/page.cc src/index/directory.cc
   src/index/direct.cc src/index/aligned.cc src/index/recover_data.cc src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
   src/index/write_ranges.cc
   src/index/link.cc src/index/namespace_edit.cc src/index/directory_transaction/intents.cc src/index/namespace_plan.cc
@@ -94,7 +94,7 @@ target_link_libraries(neofs_metadata_core PUBLIC neofs_sdk neofs_folly KyteStore
 add_library(neofs_metadata STATIC src/storage/commit.cc src/storage/tree/inspect.cc)
 target_link_libraries(neofs_metadata PUBLIC neofs_metadata_core)
 add_library(neofs_server OBJECT src/server/main.cc src/server/shard_manager.cc src/server/space.cc
-  src/server/telemetry.cc src/server/rpc_telemetry.cc src/server/service.cc src/server/wal.cc src/storage/blob.cc src/storage/shard_leases.cc)
+  src/server/inspect.cc src/server/telemetry.cc src/server/rpc_telemetry.cc src/server/service.cc src/server/wal.cc src/storage/blob.cc src/storage/shard_leases.cc)
 target_link_libraries(neofs_server PUBLIC neofs_sdk neofs_folly Threads::Threads)
 target_include_directories(neofs_server PRIVATE src)
 add_library(neofs_integrity STATIC src/fsck/check.cc src/fsck/replay.cc src/fsck/namespace.cc src/fsck/data.cc)
@@ -160,6 +160,9 @@ if(BUILD_TESTING)
   add_executable(neofs_discard_ut tests/discard.cc)
   target_link_libraries(neofs_discard_ut PRIVATE neofs_integrity)
   add_test(NAME neofs_discard_ut COMMAND neofs_discard_ut)
+  add_executable(neofs_inspection_listener_ut tests/inspection_listener.cc)
+  target_link_libraries(neofs_inspection_listener_ut PRIVATE neofs_sdk Threads::Threads)
+  add_test(NAME neofs_inspection_listener_ut COMMAND neofs_inspection_listener_ut)
   add_executable(neofs_space_ut tests/space.cc)
   target_link_libraries(neofs_space_ut PRIVATE neofs_metadata)
   add_test(NAME neofs_space_ut COMMAND neofs_space_ut)

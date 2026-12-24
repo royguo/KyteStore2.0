@@ -182,7 +182,14 @@ The bounds include powers of two from 512 B through 8 MiB and extra page boundar
 
 ## Monitor NeoFS
 
-Open **Plugins → NeoFS** at `/plugins/neofs`. The live page reads local Prometheus. **Metrics → NeoFS** opens the historical Grafana dashboard. Select a filesystem by cluster ID, Namespace and filesystem ID. Select an NM for its own RPC and GC trends. Filesystem totals always follow the owner of shard zero.
+Open **Plugins → NeoFS** at `/plugins/neofs`. Select a filesystem by cluster ID, Namespace and filesystem ID. The selection stays in place when you switch tabs.
+
+| Tab | Operator task |
+| --- | --- |
+| [Storage capacity](#read-the-capacity-dashboard) | Compare file lengths, retained storage, amplification and GC. This is the default tab. |
+| [File browser](#browse-neofs-files-and-extents) | Browse directories or inspect a file by absolute path, inode and extent. |
+| NM & Shards | Filter by shard ID to find the current NM. Select its endpoint for RPC and GC history. |
+| NeoFS metrics | Open Grafana for the selected filesystem. The global reports come from the owner of shard zero. |
 
 1. Enable the AdminServer monitoring package. Set `--metrics-ip=10.0.0.8 --metrics-port=9109` on the first NM and choose the corresponding private address on each other NM. The default port is zero, which disables the listener. Allow Prometheus to reach `GET /metrics` only on the management network.
 2. Register every NM, including standby owners, with the same `--state` directory used by `serve`. Run this from the AdminServer installation.
@@ -229,6 +236,42 @@ Use the **Metrics → NeoFS** panels below with a single NM selected. The rates 
 With metrics or tracing enabled, the NM logs RPCs taking at least 100 ms and top-level service faults under `nm_rpc stage=handle`. Each operation has separate ten-second log limits for slow successes and service faults. Explicit trace samples bypass these limits. Match namespace, NM, shard, peer and operation with the status and elapsed microseconds. These records contain byte counts and omit paths and payloads.
 
 For a short diagnostic run, set NM `--trace-every` to a positive sampling interval. Search for `NeoFS nm_write stage=group` and compare the shard, request count, summed queue time, apply time, commit time and status. Use zero to disable sampling. Check `kytestore_neofs_nm_publish_failures_total` and lease logs before attributing a slow publication to storage.
+
+### Read the capacity dashboard
+
+Select **Storage capacity**. AdminServer reads current values and history from Prometheus. It hides incomplete totals when shard reports are missing, stale or ambiguous. Select **Space** or **Amplification** in the history chart and choose a time range from five minutes to seven days. The chart leaves gaps at incomplete samples and owner changes.
+
+| Reading | Meaning |
+| --- | --- |
+| Space breakdown | The bar sums live Data Blob records with headers, Meta Blob bytes including inline data, obsolete records, and the extra bytes for replication and page rounding. Retired Blobs awaiting a checkpoint are outside the bar. |
+| Space amplification | Estimated physical bytes of reachable Blobs divided by linked file lengths. Sparse holes can bring this below one. An empty filesystem has no ratio. |
+| GC cleared | Average logical bytes per second confirmed by NM Discard commits and whole Data Blob retirements at checkpoint. These bytes can still occupy physical clusters. |
+| Estimated GC inflow | Cleared bytes plus the change in backlog over the same uninterrupted sample period, divided by elapsed seconds. The rate is hidden on missing counters, observed counter resets or inconsistent samples. |
+| Time to soft limit | The remaining logical budget divided by the fitted growth rate. The estimate requires continuous history spanning at least 75% of the selected period, four report cycles and four minutes. A flat or declining trend has no exhaustion date. The soft limit allows further writes. |
+
+The optional **Shard heatmap** reads up to 64 cached reports at a time from the NM serving shard zero. Enable [inspection](#browse-neofs-files-and-extents) on that NM. Select logical size, physical estimate, GC backlog or file count. The color scale follows the largest value on the current page. Missing reports show a dash. Select a tile to open the shard index on its current owner. That NM must also have inspection enabled.
+
+Follow **Disk capacity** to **Metrics → ChunkServer I/O** for two checks across all workloads.
+
+- **Estimated time to full** ranks the ten disks with the shortest time remaining based on six hours of positive net growth. It requires a stable usable size, a baseline six hours ago and at least 80% of the expected 15-second samples. Write admission may stop earlier at the configured watermark.
+- **CS physical reclamation** shows completed unmaps per second in bytes. Compare it with NM logical cleanup and free space on the affected disks. Concurrent writes can hide reclaimed space.
+
+### Browse NeoFS files and extents
+
+Select **File browser**. After [registering the NM targets](#monitor-neofs), launch each NM with `--inspect=on` and its nonzero `--metrics-port`. The default is `off`. Restrict the management port and console to trusted operators. The NM listener has no authentication. Inspection exposes names, metadata and storage locations. It never returns file contents, including inline bytes. Limit access to HTTP request logs that may contain paths.
+
+| Starting point | Action | What to check |
+| --- | --- | --- |
+| Directory | Select **Browse /** or enter an absolute directory path. Open a name. Use **Parent** to return. | **Name shard** stores the directory entry. **Home shard** owns the inode. A move or hard link can put them on different shards. **On open** defers a remote size lookup until you select the file. |
+| File | Enter an absolute path and select **Inspect path**. | Compare the resolved NM, home shard, inode, link count and file size. An empty file, inline content and a sparse hole have no Data Blob for those bytes. |
+| NM or shard | Select an NM and a shard, then **Files** or **Directories**. | The index lists local inodes. Zero links can indicate an upload, an open unlinked file or pending deletion. **Meta Blob** opens the current journal head for the shard. |
+| Extent | Choose a run in **Extent map** or its Data Blob ID. | Compare the file offset, payload offset, record start and stored bytes including record headers. **Open Blob inspector** locates the group containing the first payload byte. Follow a disk to **Topology**. |
+
+Enable the MS dashboard on the same cluster for [Blob inspection](#inspect-a-blob). CS dashboards supply disk samples. Replica eligibility describes the MS mapping. Use the Blob inspector for explicit Chunk metadata checks.
+
+Each page contains up to 24 entries. Directory order follows shard placement and the name hash. **Filter this page** searches only the current results. A sparse directory can have an empty page with **Next** available, since one request visits at most 32 shards. Direct path lookup accepts at most 4,096 bytes and 256 components. Browse deeper directories one level at a time.
+
+The page shows live samples. A rename, overwrite or compaction may change the result between requests. **Inspect path** resolves the current name again. The console refreshes monitoring separately and clears selections on ownership changes. After a stale grant, wait for the next scrape and repeat the lookup. A busy NM limits concurrent inspection to one request while continuing to serve monitoring.
 
 ## Monitor KiteCache applications
 

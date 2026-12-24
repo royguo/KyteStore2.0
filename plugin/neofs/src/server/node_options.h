@@ -15,10 +15,12 @@ struct NodeOptions {
   uint32_t metrics_ip = 0x7f000001;  // IPv4 host order. Management network only.
   uint16_t metrics_port = 0;         // Zero disables the HTTP endpoint.
   uint32_t trace_every = 0;          // Emit one metadata RPC trace every N requests. Zero disables.
+  bool inspection = false;           // Opt in to metadata inspection on the management port.
   bool takeover = true;              // Serve vacant slots until their preferred NM returns.
 
   // Before mounting, check only the constraints independent of remote geometry.
   Status Validate(uint16_t shards = UINT16_MAX) const {
+    if (inspection && !metrics_port) return {KYTESTORE_INVALID_ARGUMENT, "--inspect=on requires --metrics-port"};
     if ((index || nodes) && (!index || !nodes || *index >= *nodes || *nodes > shards || !preferred.empty()))
       return {KYTESTORE_INVALID_ARGUMENT, "use --nm-id < --nm-count <= formatted shards, without --shard"};
     if (!shards || (!preferred.empty() && preferred.back() >= shards))

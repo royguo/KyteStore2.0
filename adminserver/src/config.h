@@ -46,6 +46,7 @@ inline Path PluginFile(const Path& state, Plugin plugin = Plugin::KiteCache) {
 inline std::string Loopback(int port) { return "127.0.0.1:" + std::to_string(port); }
 std::pair<std::string, std::string> SplitAddress(std::string_view);
 void AtomicFile(const Path&, std::string_view, bool replace = true);
+std::string ManagementAddress(std::string_view endpoint);
 void SetPluginTargets(const Path& state, const std::vector<std::string>& endpoints, bool clear,
                       Plugin plugin = Plugin::KiteCache);
 std::string Trim(std::string_view);

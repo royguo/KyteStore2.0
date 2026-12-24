@@ -18,6 +18,7 @@ from cluster_chaos import Cluster
 from postgres_fixture import private_database
 from temporary_postgres import TemporaryPostgres
 from takeover import exercise_takeover
+from inspection_checks import check_inspection
 
 
 def exercise(core, build, work, shards, installed, limited=False):
@@ -90,7 +91,9 @@ def exercise(core, build, work, shards, installed, limited=False):
         assert ids[0] == ids[1] and b"version=9 " in ids[0]
         expected = 131072 if shards == 2 else 262144
         assert f"rpc_merge_filesize_upper_limit={expected}".encode() in ids[0]
-        for flag in ("--space-report-ms=999", "--metrics-ip=0.0.0.0", "--capacity-bytes=100", "--shard=1,1", "--shard=1,", "--shard=,1", "--takeover=invalid", "--peer-workers=0", "--connections-per-peer=0", "--blob-io-threads=-1",
+        no_port = subprocess.run([*base, "--inspect=on"], env=env, capture_output=True, timeout=10)
+        assert no_port.returncode == 1 and b"requires --metrics-port" in no_port.stderr
+        for flag in ("--inspect=invalid", "--space-report-ms=999", "--metrics-ip=0.0.0.0", "--capacity-bytes=100", "--shard=1,1", "--shard=1,", "--shard=,1", "--takeover=invalid", "--peer-workers=0", "--connections-per-peer=0", "--blob-io-threads=-1",
                      "--rpc-merge-filesize-upper-limit=4095", "--rpc-merge-filesize-upper-limit=1048577",
                      "--inlined-filesize-upper-limit=1025", "--inlined_filesize_upper_limit=-1",
                      "--read-group-items=0", "--read-group-items=513",
@@ -127,6 +130,8 @@ def exercise(core, build, work, shards, installed, limited=False):
             finally:
                 connection.close()
 
+        ports = {0: metrics_port}
+
         def start(shard=0, restart=0, stable_head=False):
             log = work / f"neofs-{shard}-{restart}.log"
             args = [*base,
@@ -140,8 +145,14 @@ def exercise(core, build, work, shards, installed, limited=False):
                          "--max-inflight-rpcs=33"]
                 if shard == 1:
                     args.append("--connections-per-peer=11")
-            if shards == 4 and shard == 0:
-                args += [f"--metrics-port={metrics_port}", "--trace-every=1000"]
+            if shards == 4:
+                if shard not in ports:
+                    with socket.socket() as sock:
+                        sock.bind(("127.0.0.1", 0))
+                        ports[shard] = sock.getsockname()[1]
+                args += [f"--metrics-port={ports[shard]}", "--inspect=on"]
+                if not shard:
+                    args.append("--trace-every=1000")
             if shards == 1:
                 # Require cold reads and at least one rotation independent of queue timing.
                 # The 96 initial contents and 46 overwrites alone exceed this segment.
@@ -248,6 +259,8 @@ def exercise(core, build, work, shards, installed, limited=False):
             report = probe("fixed-write")
             layout = next(line for line in report.splitlines() if line.startswith("fixed_layout="))
             inode, unused = map(int, layout.split()[0].split("=")[1].split(","))
+            check_inspection(ports, inode)
+
             def check_sdk(mode):
                 subprocess.run([build / "neofs_sdk_cluster", cluster.address, mode, str(unused)],
                                env=env, check=True, timeout=140 if env.get("NEOFS_TEST_IDLE_LEASE") else 45)

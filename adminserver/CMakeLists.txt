@@ -37,7 +37,7 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/assets.cc" CONTENT "${code}};\
 
 add_library(kyte_admin STATIC "${CMAKE_CURRENT_BINARY_DIR}/assets.cc"
   src/config.cc src/catalog.cc src/store.cc src/console.cc src/sampling.cc src/inventory.cc src/metrics.cc
-  src/http_client.cc src/grafana_live.cc src/api.cc src/blob.cc src/performance.cc src/monitoring.cc src/server.cc)
+  src/http_client.cc src/grafana_live.cc src/api.cc src/blob.cc src/neofs.cc src/performance.cc src/monitoring.cc src/server.cc)
 target_include_directories(kyte_admin PUBLIC src)
 target_link_libraries(kyte_admin PUBLIC kyte_admin_json kyte_membership Threads::Threads PRIVATE CURL::libcurl PostgreSQL::PostgreSQL)
 add_executable(kytestore-admin src/main.cc)

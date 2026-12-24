@@ -23,7 +23,12 @@ static void WithdrawSample() {
   Sample value = Sample::From(0, 5, 1, {});
   auto update = [&] { return registry.Update({&value, 1}, 10); };
   CHECK(update() && registry.Snapshot(10).Complete());
+  std::array<Sample, 2> page;
+  registry.ReadPage(0, page, 10);
+  CHECK(page[0].fence == 5 && !page[1].fence);
   registry.Withdraw(0, 5);
+  registry.ReadPage(0, page, 10);
+  CHECK(!page[0].fence && !page[1].fence);
   CHECK(!registry.Snapshot(10).reported_shards);
   ++value.sequence;
   CHECK(!update() && !registry.Snapshot(11).Complete());
@@ -94,6 +99,11 @@ static void Reports() {
   u = registry.Snapshot(3008);
   CHECK(u.Complete() && u.file_count == 1 && u.user_bytes == 72);
   CHECK(registry.Snapshot(3007).Complete());  // A concurrent caller sampled the clock earlier.
+  std::array<Sample, 2> page;
+  registry.ReadPage(0, page, 3015);
+  CHECK(page[0].fence == 4 && !page[1].fence);
+  registry.ReadPage(1, page, 3015);
+  CHECK(!page[0].fence && !page[1].fence);
   CHECK(registry.Snapshot(3015).stale_shards == 1);
   CHECK(registry.Snapshot(6006).stale_shards == 2);
   b.sequence++;
