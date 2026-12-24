@@ -186,10 +186,11 @@ install(FILES docs/design/sdk.md docs/design/sdk-examples.md docs/design/service
 # Preserve the relative links an operator follows from the architecture and workload guides.
 install(FILES README.md USER_SKILLS.md CONTRIBUTING.md CODING_RULES.md LICENSE THIRD_PARTY.md TODO.md
         DESTINATION . COMPONENT ServerDocs)
+install(FILES cmake/release/getting-started.md DESTINATION share/doc/kytestore COMPONENT ServerDocs)
 install(DIRECTORY docs releases assets DESTINATION . COMPONENT ServerDocs
         PATTERN ".gitkeep" EXCLUDE PATTERN "docs/discussion" EXCLUDE PATTERN "docs/discussions" EXCLUDE)
 install(FILES tools/aiops/skills.md DESTINATION aiops COMPONENT ServerDocs)
-foreach(guide_dir IN ITEMS plugin/rocksdb plugin/rocksdb/examples tools tools/bench_tool tests)
+foreach(guide_dir IN ITEMS adminserver plugin/rocksdb plugin/rocksdb/examples tools tools/bench_tool tests)
   install(FILES "${guide_dir}/README.md" DESTINATION "${guide_dir}" COMPONENT ServerDocs)
 endforeach()
 set(kyte_client_config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/KyteStoreClient")
@@ -504,7 +505,6 @@ if(KYTE_ENABLE_SPDK)
   install(DIRECTORY releases assets DESTINATION share/doc/kytestore)
   install(FILES plugin/rocksdb/README.md DESTINATION share/doc/kytestore/plugin/rocksdb)
   install(FILES plugin/rocksdb/examples/README.md DESTINATION share/doc/kytestore/plugin/rocksdb/examples)
-  install(FILES README.md DESTINATION share/doc/kytestore RENAME getting-started.md)
 endif()
 
 if(KYTE_ENABLE_PHOTON)

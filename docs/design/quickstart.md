@@ -1,6 +1,6 @@
 # Deploy a single-node cluster
 
-Start from a source installation on Linux. The commands use one Coordinator, one MetaServer, one ChunkServer and an existing FoundationDB cluster. In the same shell, set `KYTESTORE_PREFIX` to your installation directory. [Build from source](../../README.md#build-from-source)
+Use the shell from the [Quick Start](../../README.md#quick-start) with the server binaries and tools on `PATH` and `KYTESTORE_PREFIX` set to the SDK directory. For a combined [host installation](build.md), set `KYTESTORE_PREFIX` to the installation directory instead. The commands start one Coordinator, one MetaServer and one ChunkServer.
 
 Provide the same readable FoundationDB cluster connection file to Coordinator and MS. For PostgreSQL, select `KYTE_METASTORE_BACKEND=postgres` and supply the database credentials described in the metastore settings. The commands below share one shell and use loopback addresses. [Metastore settings](metastore.md)
 

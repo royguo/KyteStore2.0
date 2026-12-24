@@ -169,13 +169,20 @@ def check(build, scratch):
     server = scratch / "installed server documentation"
     subprocess.run(["cmake", "--install", build, "--prefix", server, "--component", "ServerDocs"], check=True)
     for path in ("README.md", "CONTRIBUTING.md", "LICENSE", "THIRD_PARTY.md",
-                 "tools/README.md", "tools/bench_tool/README.md", "tests/README.md", "TODO.md", "assets/kytestore-architecture.png",
+                 "adminserver/README.md", "tools/README.md", "tools/bench_tool/README.md", "tests/README.md",
+                 "TODO.md", "assets/kytestore-architecture.png",
                  "releases/README.md", "plugin/rocksdb/README.md", "plugin/rocksdb/examples/README.md",
                  f"releases/v{version}.md"):
         assert (server / path).read_bytes() == (root / path).read_bytes(), path
     guide = server / pack["AGENT_GUIDE"]
     assert guide.read_bytes() == (root / "tools/aiops/skills.md").read_bytes()
     assert (server / pack["DOCS_INDEX"]).is_file()
+    # The project home page also ships as the entry point to the offline server guides.
+    for page in (server / "README.md", server / "share/doc/kytestore/getting-started.md"):
+        for link in re.findall(r"\]\(([^)]+)\)", page.read_text()):
+            path = link.partition("#")[0]
+            if path and "://" not in path:
+                assert (page.parent / path).exists(), (page, link)
     for reference in re.findall(r"`([\w./-]+\.md)`", guide.read_text()):
         assert (server / reference).is_file(), reference
     # Relative screenshots must open when the operator reads a guide from the installed package.
