@@ -6,14 +6,16 @@ output="$dir/output"
 sdk=
 sdsl_test=OFF
 java=OFF
+fuse=OFF
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-4}
 usage() {
-    echo "Usage: $0 --sdk PREFIX [--output DIR] [--build-dir DIR] [--jobs N] [--with-sdsl-test] [--with-java]"
+    echo "Usage: $0 --sdk PREFIX [--output DIR] [--build-dir DIR] [--jobs N] [--with-sdsl-test] [--with-java] [--with-fuse]"
 }
 while (($#)); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --with-java) java=ON; shift ;;
+        --with-fuse) fuse=ON; shift ;;
         --with-sdsl-test) sdsl_test=ON; shift ;;
         --sdk|--output|--build-dir|--jobs)
             [[ $# -ge 2 && -n $2 ]] || { usage >&2; exit 2; }
@@ -39,7 +41,7 @@ fi
 if [[ $sdsl_test == ON && ! -f "$dir/third_party/sdsl-lite/include/sdsl/int_vector.hpp" ]]; then
     git -C "$dir" submodule update --init --depth 1 -- third_party/sdsl-lite
 fi
-cmake -S "$dir" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DNEOFS_TEST_SDSL=$sdsl_test" "-DNEOFS_BUILD_JAVA=$java" \
+cmake -S "$dir" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DNEOFS_TEST_SDSL=$sdsl_test" "-DNEOFS_BUILD_JAVA=$java" "-DNEOFS_BUILD_FUSE=$fuse" \
     "-DKYTESTORE_SDK_ROOT=$(realpath "$sdk")" "-DCMAKE_INSTALL_PREFIX=$(realpath -m "$output")"
 cmake --build "$build" --parallel "$jobs"
 ctest --test-dir "$build" --output-on-failure --no-tests=error

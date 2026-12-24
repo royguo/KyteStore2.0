@@ -22,10 +22,13 @@ Status Client::OpenDir(std::string_view path, DirectoryHandle& out) const {
   Inode id;
   auto s = impl_->Resolve(path, id);
   if (!s.ok()) return s;
+  BindDirectory(id, out);
+  return {};
+}
+void Client::BindDirectory(Inode id, DirectoryHandle& out) const {
   out.cluster_ = impl_->info.cluster_id;
   out.filesystem_ = impl_->info.filesystem_id;
   out.directory_ = id;
-  return {};
 }
 Status Client::OpenDir(std::string_view path, DirectoryStream& out, uint32_t page_size) const {
   if (!page_size || page_size > kMaxList) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -212,6 +215,15 @@ Status Client::Stat(std::string_view path, FileInfo& out) const {
   if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return Stat(leaf.parent, leaf.name, out);
 }
+Status Client::Stat(DirectoryRef parent, std::string_view name, FileInfo& out, DirectoryHandle& child) const {
+  auto status = Stat(parent, name, out);
+  if (status.ok()) {
+    // A second path walk could open a replacement instead of this child.
+    child = {};
+    if (out.directory) BindDirectory(out.inode, child);
+  }
+  return status;
+}
 Status Client::Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const {
   return impl_->At(parent, [&](Inode id) { return impl_->ops.Lookup(id, name, out); });
 }
@@ -248,6 +260,12 @@ Status Client::Mkdir(DirectoryRef parent, std::string_view name, Entry& out, Dir
 }
 Status Client::Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryLayout layout) const {
   return impl_->At(parent, [&](Inode id) { return impl_->ops.Mkdir(id, name, out, layout); });
+}
+Status Client::Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryHandle& child,
+                     DirectoryOptions options) const {
+  auto status = Mkdir(parent, name, out, options);
+  if (status.ok()) BindDirectory(out.inode, child);
+  return status;
 }
 Status Client::Rmdir(std::string_view path) const {
   internal::Leaf leaf;

@@ -1,0 +1,157 @@
+#include "neofs/posix/file.h"
+
+#include <fcntl.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+
+namespace neofs::sdk::posix {
+int Errno(const Status& status) {
+  switch (status.code) {
+    case KYTESTORE_OK:
+      return 0;
+    case KYTESTORE_NOT_FOUND:
+      return ENOENT;
+    case KYTESTORE_ALREADY_EXISTS:
+      return EEXIST;
+    case KYTESTORE_INVALID_ARGUMENT:
+      return EINVAL;
+    case KYTESTORE_BUSY:
+      return EBUSY;
+    case KYTESTORE_CONFLICT:
+      return EAGAIN;
+    case KYTESTORE_CLOSED:
+      return ESTALE;
+    case KYTESTORE_UNSUPPORTED:
+      return EOPNOTSUPP;
+    case KYTESTORE_OUT_OF_MEMORY:
+      return ENOMEM;
+    case KYTESTORE_OUT_OF_RANGE:
+    case KYTESTORE_LENGTH_OVERFLOW:
+    case KYTESTORE_OFFSET_OVERFLOW:
+    case KYTESTORE_REQUEST_TOO_LARGE:
+      return EFBIG;
+    case KYTESTORE_NO_SPACE:
+    case KYTESTORE_METADATA_LIMIT_EXCEEDED:
+      return ENOSPC;
+    case KYTESTORE_IO_TIMEOUT:
+    case KYTESTORE_DEADLINE_EXCEEDED:
+      return ETIMEDOUT;
+    case KYTESTORE_UNAVAILABLE:
+      return EHOSTUNREACH;
+    default:
+      std::fprintf(stderr, "NeoFS file operation failed status=%s cause=%s %s\n", kytestore_status_label(status.code),
+                   kytestore_status_label(status.cause_code), status.message.c_str());
+      return EIO;
+  }
+}
+
+File::~File() {
+  if (handle_.inode) Close();
+}
+int File::Create(const DirectoryHandle& parent, std::string_view name, int flags) {
+  return Acquire(parent, name, 0, flags);
+}
+int File::Open(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags) {
+  return expected ? Acquire(parent, name, expected, flags) : EINVAL;
+}
+int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags) {
+  if (handle_.inode) return EBADF;
+  OpenOptions options;
+  switch (flags & O_ACCMODE) {
+    case O_RDONLY:
+      options.access = FileAccess::kReadOnly;
+      break;
+    case O_WRONLY:
+      options.access = FileAccess::kWriteOnly;
+      break;
+    case O_RDWR:
+      break;
+    default:
+      return EINVAL;
+  }
+  if ((flags & O_TRUNC) && options.access == FileAccess::kReadOnly) return EACCES;
+  options.create = options.exclusive = !expected;
+  // Never send O_TRUNC with a name-based open. A concurrent rename could
+  // otherwise truncate an unrelated replacement between lookup and open.
+  auto status = client_.OpenFile(parent, name, handle_, options);
+  if (!status.ok()) return Errno(status);
+  flags_ = flags;
+  if (!expected) return 0;
+  int error = handle_.inode != expected ? ESTALE : (flags & O_TRUNC) ? Truncate(0) : 0;
+  if (error) Close();
+  return error;
+}
+
+int File::Stat(FileInfo& out) const { return handle_.inode ? Errno(client_.FStat(handle_, out)) : EBADF; }
+int File::Read(int64_t offset, size_t count, std::string& data) const {
+  if (!handle_.inode || (flags_ & O_ACCMODE) == O_WRONLY) return EBADF;
+  if (offset < 0) return EINVAL;
+  if (count > kMaxRangeBytes) return EFBIG;
+  data.clear();
+  return count ? Errno(client_.PRead(handle_, offset, count, data)) : 0;
+}
+int File::Write(int64_t offset, std::string_view data) {
+  if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
+  if (offset < 0) return EINVAL;
+  if (data.size() > kMaxRangeBytes) return EFBIG;
+  if (data.empty()) return 0;
+  // The inode owner assigns the append offset. Never compute EOF locally.
+  uint64_t actual;
+  auto status = (flags_ & O_APPEND) ? client_.Append(handle_, data, actual) : client_.PWrite(handle_, offset, data);
+  if (!status.ok()) return Errno(status);
+  if (flags_ & O_DSYNC) return Sync((flags_ & O_SYNC) != O_SYNC);
+  return 0;
+}
+int File::CopyRangeTo(int64_t from, File& target, int64_t to, size_t count, size_t& copied) const {
+  copied = 0;
+  if (!Id() || !target.Id() || (flags_ & O_ACCMODE) == O_WRONLY || (target.flags_ & O_ACCMODE) == O_RDONLY ||
+      (target.flags_ & O_APPEND))
+    return EBADF;
+  if (&client_ != &target.client_) return EXDEV;
+  if (from < 0 || to < 0) return EINVAL;
+  if (Id() == target.Id() && count > static_cast<size_t>(std::max(from, to) - std::min(from, to))) return EINVAL;
+  // A large copy cannot monopolize the foreground FUSE loop. Bound each
+  // reply to one range, so there is no partial prefix on a failed write.
+  uint64_t progress;
+  auto status =
+      client_.CopyFileRange(handle_, from, target.handle_, to, std::min<size_t>(count, kMaxRangeBytes), progress);
+  if (!status.ok()) return Errno(status);
+  if (progress && (target.flags_ & O_DSYNC)) {
+    if (auto error = target.Sync((target.flags_ & O_SYNC) != O_SYNC)) return error;
+  }
+  copied = progress;
+  return 0;
+}
+int File::Truncate(int64_t size) {
+  if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
+  return size < 0 ? EINVAL : Errno(client_.Truncate(handle_, size));
+}
+int File::SetModificationTime(int64_t mtime_ms) {
+  return handle_.inode ? Errno(client_.SetModificationTime(handle_, mtime_ms)) : EBADF;
+}
+int File::SeekExtent(int64_t offset, int whence, int64_t& found) const {
+  if (!handle_.inode) return EBADF;
+  if (offset < 0 || (whence != SEEK_DATA && whence != SEEK_HOLE)) return EINVAL;
+  uint64_t position;
+  auto status = client_.Seek(handle_, offset, whence == SEEK_DATA ? SeekWhence::kData : SeekWhence::kHole, position);
+  if (!status.ok()) return status.code == KYTESTORE_NOT_FOUND ? ENXIO : Errno(status);
+  found = static_cast<int64_t>(position);
+  return 0;
+}
+int File::Flush() const {
+  if (!handle_.inode) return EBADF;
+  return (flags_ & O_ACCMODE) == O_RDONLY ? 0 : Errno(client_.Flush(handle_));
+}
+int File::Sync(bool data_only) const {
+  if (!handle_.inode) return EBADF;
+  return Errno(data_only ? client_.FDataSync(handle_) : client_.FSync(handle_));
+}
+int File::Close() {
+  if (!handle_.inode) return EBADF;
+  auto status = client_.CloseFile(handle_);
+  handle_ = {};
+  return Errno(status);
+}
+}  // namespace neofs::sdk::posix

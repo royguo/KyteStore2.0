@@ -153,6 +153,12 @@ Status Client::FStat(const FileHandle& h, FileInfo& out) const {
   auto s = impl_->Check(h);
   return s.ok() ? impl_->ops.FStat(h.state_->file->key, out) : s;
 }
+Status Client::SetModificationTime(const FileHandle& h, int64_t mtime_ms) const {
+  if (mtime_ms < 0) return Error(KYTESTORE_INVALID_ARGUMENT);
+  FileInfo file;
+  auto status = FStat(h, file);
+  return status.ok() ? impl_->ops.SetModificationTime(file.inode, mtime_ms) : status;
+}
 Status Client::FStatFS(const FileHandle& h, FilesystemUsage& out) const {
   FileInfo info;
   auto s = FStat(h, info);

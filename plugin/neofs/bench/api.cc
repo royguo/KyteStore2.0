@@ -39,7 +39,19 @@ void Workload::ApiRound(uint32_t round) {
     Require(e.directory && !e.IsStriped(), "local layout");
   });
   Phase("Rmdir", count_, [&](Client& s, size_t i) { Verify(s.Rmdir("/", names_[i]), "local removal"); });
-  // A striped directory is permanent on this disposable filesystem.
+  std::vector<DirectoryHandle> created(count_);
+  Phase("Mkdir.handle", count_, [&](Client& s, size_t i) {
+    Entry e;
+    Verify(s.Mkdir("/", names_[i], e, created[i], DirectoryOptions{1}), "create and bind directory");
+  });
+  Phase("Stat.handle", count_, [&](Client& s, size_t i) {
+    DirectoryHandle found;
+    FileInfo info;
+    Verify(s.Stat("/", names_[i], info, found), "look up and bind directory");
+    Require(info.directory && found == created[i], "stable directory binding");
+  });
+  Phase("Rmdir.handle", count_, [&](Client& s, size_t i) { Verify(s.Rmdir("/", names_[i]), "remove directory"); });
+  // Keep the striped directories as the rest of this round's working set.
   auto width = std::min(128u, count_);
   std::vector<Entry> dirs(width);
   const auto prefix = "api-" + std::to_string(round) + "-";
@@ -220,7 +232,9 @@ void Workload::Paths(const std::string& prefix) {
     Verify(s.Write(temporary[i], {}, bytes), "confirmed empty write");
     Require(!bytes, "empty write");
   });
-  for (const auto& handle : temporary) Verify(clients_.front()->CloseFile(handle), "close stream");
+  // Exclusive streams belong to the opening peer. Match the phase's worker
+  // assignment, even when the benchmark runs several SDKs in one process.
+  Phase("CloseFile.stream", n, [&](Client& s, size_t i) { Verify(s.CloseFile(temporary[i]), "close stream"); });
   std::vector<WriterLeaseInfo> leases(n);
   auto open_exclusive = [&] {
     for (size_t i = 0; i < n; ++i)
@@ -432,9 +446,12 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     Require(bytes == expected, "read fully contents");
   });
   Phase("RenewFile", count_, [&](Client& s, size_t i) { Verify(s.RenewFile(handles[i]), "renew"); });
+  Phase("SetModificationTime", count_,
+        [&](Client& s, size_t i) { Verify(s.SetModificationTime(handles[i], 1234), "handle mtime"); });
   Phase("FStat", count_, [&](Client& s, size_t i) {
     FileInfo info;
     Verify(s.FStat(handles[i], info), "handle stat");
+    Require(info.modification_time_ms == 1234, "handle mtime");
     Require(info.inode == ids_[i] && info.size == expected.size(), "handle identity and size");
   });
   Phase(

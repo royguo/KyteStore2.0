@@ -90,6 +90,8 @@ class Client {
   // caller order and duplicates. Any error leaves the output unchanged.
   Status StatPaths(std::span<const std::string> paths, std::vector<PathInfo>& out) const;
   Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const;
+  // Also return a directory handle bound to the same lookup, or an empty handle for a file.
+  Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out, DirectoryHandle& child) const;
   // Resolve the parent once. Duplicate names share one result. Inspect each status in input order.
   // Hash ordering improves page reuse across large random windows without changing result order.
   Status StatMany(DirectoryRef parent, const std::vector<std::string>& names, std::vector<StatResult>& out,
@@ -105,6 +107,9 @@ class Client {
   Status Mkdir(std::string_view path, Entry& out, DirectoryLayout layout) const;
   Status Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;
   Status Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryLayout layout) const;
+  // Bind the new directory directly from its create reply, even if the name is moved immediately.
+  Status Mkdir(DirectoryRef parent, std::string_view name, Entry& out, DirectoryHandle& child,
+               DirectoryOptions options = {}) const;
   Status Rmdir(std::string_view path) const;
   Status Rmdir(DirectoryRef parent, std::string_view name) const;
   // ListStatus visits direct children (or the named file). The recursive
@@ -186,6 +191,8 @@ class Client {
   Status CloseFile(const FileHandle& handle) const;
   // The open inode may no longer have a name. FStat leaves name empty.
   Status FStat(const FileHandle& handle, FileInfo& out) const;
+  // Set the mtime of the open file by its stable identity. The file must still have a name.
+  Status SetModificationTime(const FileHandle& handle, int64_t mtime_ms) const;
   // Wait for pending metadata on this writable descriptor. May perform IO.
   Status Flush(const FileHandle& handle) const;
   // Both calls drain the descriptor batch, wait for durable publication
@@ -321,6 +328,7 @@ class Client {
  private:
   friend class FileStream;
   Status HasType(std::string_view path, std::optional<bool> directory, bool& found) const;
+  void BindDirectory(Inode id, DirectoryHandle& out) const;
   enum class OpenMode { Standard, Replace, Append };
   Status OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode) const;
   Status Walk(std::string_view path, bool recursive, bool files_only, const Visitor& visit,
