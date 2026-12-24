@@ -169,9 +169,13 @@ For a 1 TiB soft capacity, add `--capacity-bytes=1099511627776` to the initial `
 | How much of the target has been used? | C++ `GetStatus`, Java `getStatus()` | Estimated file lengths including holes. Hard links count once. |
 | Is the report complete? | C++ `GetSpaceUsage`, C `neofs_get_space_usage`, Java `getSpaceUsage()` | Check shard coverage, stale reports and age. A partial response retains last known values. |
 | What accounts for physical storage? | The same space report | Meta and Data Blob estimates include page rounding and copies. Retired Data Blobs waiting for GC appear separately. |
-| What does the Blob catalog show? | `StatFS` | Explicit namespace scan including retained Blobs. Run on demand. |
+| How much storage is reachable? | `StatFS`, `FStatFS` | Logical bytes equal Meta plus Data after confirmed discards. Physical bytes estimate replicated allocation. `FStatFS` also checks the open file lease. |
+| How much data is waiting for GC? | `GetSpaceUsage` | Add `obsolete_data_bytes` and `pending_gc_bytes` once, before replication. The former is still in reachable Blobs. The latter awaits checkpoint publication. |
+| What does the Blob catalog show? | Blob SDK `GetNamespaceUsage` | A separate scan includes unswept names and can count discarded holes up to the published end of each Blob. |
 
-Each NM sends its shard totals to the current owner of shard zero every 60 seconds. A new owner collects fresh reports after takeover. `GetStatus` can temporarily return `UNAVAILABLE` until all shards report. Applications can cache complete results for 30 seconds. For a fresh query pass `0` as the cache age. Recent writes can still be waiting for publication or the next report.
+Each NM sends its shard totals to the current owner of shard zero every 60 seconds by default. After takeover the new owner collects fresh reports. `GetStatus`, `StatFS` and `FStatFS` return `UNAVAILABLE` if any shard is missing or stale. Use `GetSpaceUsage` for diagnosis. The SDK can reuse a complete report for 30 seconds. `GetSpaceUsage(usage, 0)` and `StatFS` query the owner directly. Recent writes can still be waiting for publication or the next report.
+
+For example, after truncating a file, its length drops first. Obsolete records can remain while a write grant is valid. The next published report after Discard confirms the smaller estimate. CS releases whole physical clusters independently. See [Monitor NeoFS](cluster-admin.md#monitor-neofs) to distinguish these stages.
 
 ```mermaid
 sequenceDiagram
@@ -346,6 +350,8 @@ Enable a private metrics listener on each NM with `--metrics-ip` and `--metrics-
 ```sh
 output/neofs/bin/neofs_doctor 10.0.0.8:9109 10.0.0.9:9109
 ```
+
+The tool prints each NM's current backlog and the longest continuously nonempty interval observed on its mounted shards. When the filesystem has complete reports, it also shows user bytes, the physical estimate and the split between obsolete and retired Data Blob bytes. A missing GC gauge on an older NM stays unknown.
 
 Add `--json` for the complete missing and overlapping shard ID lists. If the [AdminServer target file](cluster-admin.md#monitor-neofs) contains only those NMs, reuse it directly. With a mixed list of SDK endpoints and NMs, pass the NM addresses explicitly.
 

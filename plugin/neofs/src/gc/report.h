@@ -3,6 +3,7 @@
 #include <string>
 
 #include "model.h"
+#include "space/usage.h"
 
 namespace neofs::gc {
 // Keep the units and the scope of each gauge explicit. Neither checkpoint
@@ -35,6 +36,7 @@ inline std::string Report(uint16_t ns, uint16_t shard, const Stats& s) {
   field("pending_unlinks", s.pending_unlinks);
   field("pending_blobs", s.data_gc_pending);
   field("pending_bytes", s.data_gc_pending_bytes);
+  field("backlog_bytes", space::Add(s.ObsoleteDataBytes(), s.data_gc_pending_bytes));
   field("meta_collections_total", s.collections);
   field("meta_reclaimed_bytes_total", s.reclaimed_bytes);
   field("data_steps_total", s.data_gc_steps);

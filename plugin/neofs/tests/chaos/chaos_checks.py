@@ -120,6 +120,7 @@ def check_gc_sample(line, shard):
                 data["reachable_logical_bytes"] != data["meta_bytes"] + data["data_bytes"] or
                 data["estimated_physical_bytes"] != data["meta_physical_bytes"] + data["data_physical_bytes"] or
                 data["data_live_bytes"] + data["data_obsolete_bytes"] != data["data_bytes"] or
+                data["backlog_bytes"] != min(2**64 - 1, data["pending_bytes"] + data["data_obsolete_bytes"]) or
                 data["data_physical_bytes"] < 3 * data["data_bytes"] or
                 data["meta_physical_bytes"] < 3 * data["meta_bytes"]):
             raise ValueError

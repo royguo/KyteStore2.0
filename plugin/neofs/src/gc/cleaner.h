@@ -11,8 +11,9 @@ Status VerifyCatalog(Journal&, const Config&);
 // resume at zero because every relocation checks its exact forward address.
 struct DiscardPlan {
   std::vector<kytestore::BlobRange> ranges;  // Exact, immutable intervals from this victim's checkpoint.
-  uint64_t bytes = 0;      // Union length of these disjoint intervals, including previously confirmed holes.
-  bool published = false;  // Only AfterCommit can authorize the destructive RPC.
+  uint64_t bytes = 0;        // Union length of these disjoint intervals, including previously confirmed holes.
+  uint64_t selected_ms = 0;  // Monotonic time of the maintenance turn that selected these intervals.
+  bool published = false;    // Only AfterCommit can authorize the destructive RPC.
 };
 struct Scan {
   Observation writer{};      // Last observed growth of the foreground writer.
@@ -34,10 +35,11 @@ struct Retirements {
   uint64_t bytes = 0;  // Remaining stored bytes including obsolete records.
 };
 struct Progress {
-  Scan scan;            // Replaceable position and read cache.
-  Retirements staged;   // In the private edit, awaiting journal durability.
-  Retirements pending;  // Durable, awaiting a fenced checkpoint. Recovery sweeps from the new head.
-  bool flush = false;   // End of a pass or the last candidate in a window.
+  Scan scan;                    // Replaceable position and read cache.
+  Retirements staged;           // In the private edit, awaiting journal durability.
+  uint64_t staged_discard = 0;  // Newly acknowledged bytes pending this turn's WAL commit.
+  Retirements pending;          // Durable, awaiting a fenced checkpoint. Recovery sweeps from the new head.
+  bool flush = false;           // End of a pass or the last candidate in a window.
 };
 
 // Step borrows the owner's storage for a single turn. AfterCommit must also

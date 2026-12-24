@@ -1,15 +1,13 @@
 #pragma once
 
-#include <algorithm>
 #include <span>
 #include <vector>
 
 #include "codec.h"
 #include "model.h"
+#include "space/usage.h"
 
 namespace neofs::space {
-using sdk::SpaceUsage;
-
 // The same Peer transport and membership serve ordinary RPCs. Accounting
 // frames have a separate signature and never enter the mutation FIFO.
 inline constexpr std::string_view kQuery = "NSQ1";
@@ -38,7 +36,6 @@ struct Sample {
   }
 };
 
-inline uint64_t Add(uint64_t a, uint64_t b) { return a + std::min(UINT64_MAX - a, b); }
 inline constexpr uint64_t SpaceUsage::*kFields[] = {
     &SpaceUsage::user_bytes,          &SpaceUsage::file_count,          &SpaceUsage::directory_count,
     &SpaceUsage::meta_bytes,          &SpaceUsage::data_bytes,          &SpaceUsage::meta_physical_bytes,

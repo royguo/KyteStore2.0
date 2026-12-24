@@ -175,6 +175,7 @@ Status ShardManager::Mount(uint16_t id, bool preferred) {
   if (!selected.ok()) return selected;
   if (target != info_.sdk_id) return Error(KYTESTORE_UNAVAILABLE);
   auto local = std::make_shared<Shard>(sdk_, leases_, c, helpers_, telemetry_.scheduling, wal_);
+  local->backend.ObserveGC(telemetry_.gc);
   auto s = local->service.Start(
       info_.sdk_id,
       [this](Inode inode) {

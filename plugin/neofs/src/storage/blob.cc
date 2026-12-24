@@ -261,9 +261,11 @@ void BlobBackend::Sweep(const std::set<SegmentId>& retained) {
   // Only a confirmed publication can retire older fences. A timed-out publish may have become the live head.
   const gc::Sweep plan{prefix_, {head_.high, head_.low}, grant_.fence, serial_, retained};
   const auto previous = sweeps_.errors;
+  auto* activity = GC();
   std::string after;
   while (Live()) {
     kytestore::BlobListPage page;
+    if (activity) ++activity->sweep_lists;
     auto s = sdk_.ListBlobs(prefix_, after, 128, page, config_.options.namespace_id);
     if (!s.ok()) {
       ++sweeps_.errors;
@@ -271,6 +273,7 @@ void BlobBackend::Sweep(const std::set<SegmentId>& retained) {
                    config_.shard, s.code);
       return;
     }
+    if (activity) activity->sweep_entries += page.entries.size();
     for (const auto& entry : page.entries) {
       if (!Live() || !entry.name.starts_with(prefix_)) return;
       if (!plan.CanUnlink({entry.id.high, entry.id.low}, entry.name)) continue;
@@ -300,7 +303,20 @@ Status BlobBackend::CommitHead(Segment& segment, const std::set<SegmentId>& reta
   if (!Live()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
   head_ = blob;
   // Older checkpoint references can pin Blobs across many fences. Only sweep a confirmed, complete reachability set.
+  // Measure the synchronous scan separately from publishing the head.
+  // Include early exits on ownership loss and failed list operations.
+  auto* activity = GC();
+  if (activity) ++activity->sweep_active;
+  const auto before = sweeps_;
+  const auto start = std::chrono::steady_clock::now();
   Sweep(retained);
+  if (activity) {
+    --activity->sweep_active;
+    ++activity->sweep_calls;
+    activity->sweep_us += gc::MicrosSince(start);
+    activity->sweep_unlinks += sweeps_.unlinks - before.unlinks;
+    activity->sweep_errors += sweeps_.errors - before.errors;
+  }
   // Listing may suspend over a deadline too. A new owner decides the
   // active head even if the old owner already completed part of a sweep.
   return Live() ? Status{} : Error(KYTESTORE_OUTCOME_UNKNOWN);

@@ -49,8 +49,7 @@ struct ClientStats {
 };
 
 struct Stats {
-  // Per-owner committed catalogs. StatFS also counts the superblock and
-  // orphaned or retired Blobs whose names have not been swept yet.
+  // Per-owner committed catalogs. StatFS aggregates the same scope across shards.
   FilesystemUsage ReachableUsage() const {
     return {storage_bytes + data_storage_bytes, meta_physical_bytes + data_physical_bytes};
   }
@@ -92,7 +91,7 @@ struct Stats {
   uint64_t data_unpublished = 0;       // Granted streams with no published prefix.
   uint64_t data_writing = 0;           // All SDK append grants, including unpublished streams.
   uint64_t data_segments = 0;          // Reachable Data Blobs, separate from journal segments.
-  uint64_t data_storage_bytes = 0;     // Occupied bytes across reachable Data Blobs.
+  uint64_t data_storage_bytes = 0;     // Published Data Blob bytes less confirmed discards.
   uint64_t data_live_bytes = 0;        // Live record bytes including reverse headers.
   uint64_t data_appends = 0;           // Packed Data Blob append calls.
   uint64_t data_syncs = 0;             // Published Data Blob prefixes.

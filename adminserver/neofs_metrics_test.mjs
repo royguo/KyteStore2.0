@@ -14,7 +14,8 @@ function mount(host, cluster, nm, fields, up = 1, ids = "0-2,5", count = 4) {
   }
   add({ ...labels, __name__: "kytestore_neofs_shard_assignment", shard_ids: ids }, count);
 }
-const complete = { space_fence: 9, user_bytes: 101, capacity_bytes: 100, space_complete: 1,
+const complete = { physical_bytes: 800, live_data_bytes: 120, obsolete_data_bytes: 90, pending_gc_bytes: 12,
+  gc_backlog_bytes: 102, space_fence: 9, user_bytes: 101, capacity_bytes: 100, space_complete: 1,
   space_reported_shards: 6, space_stale_shards: 0 };
 mount("first", "9", "9007199254740993", complete);
 mount("other", "10", "9007199254740993", { ...complete, capacity_bytes: 0 }, 1, "0-5", 6);
@@ -27,6 +28,12 @@ const key = "9/1/9007199254740995";
 const rows = groups.get(key);
 assert.equal(rows.length, 2);
 assert.equal(spaceView(rows).state, "Above soft limit");
+assert.equal(spaceView(rows).u.gc_backlog_bytes, 102);
+assert.equal(spaceView(rows).u.live_data_bytes, 120);
+const query = fs.readFileSync(new URL("./monitoring/neofs.promql", import.meta.url), "utf8");
+for (const key of ["live_data_bytes", "gc_backlog_bytes", "local_gc_backlog_bytes", "local_gc_backlog_age_ms"]) {
+  assert.ok(query.includes("|" + key + "|"));
+}
 assert.equal(spaceView(groups.get("10/1/9007199254740995")).state, "Current");
 assert.equal(spaceView(rows, "5").visible.length, 1);
 assert.equal(spaceView(rows, "3").visible.length, 1);
@@ -60,6 +67,13 @@ assert.equal(handoff.owner, undefined);
 assert.equal(handoff.u.user_bytes, undefined);
 rows[0].values.space_stale_shards = 1;
 assert.equal(spaceView(rows).state, "Incomplete reports");
+const stale = spaceView(rows).u;
+assert.equal(stale.capacity_bytes, 100);
+assert.equal(stale.space_stale_shards, 1);
+for (const key of ["physical_bytes", "user_bytes", "live_data_bytes", "gc_backlog_bytes"]) {
+  assert.equal(stale[key], undefined);
+  assert.equal(partial({ sampled_shards: 0 }).u[key], undefined);
+}
 rows[0].values.space_stale_shards = 0;
 rows[0].values.space_reported_shards = 5;
 assert.equal(spaceView(rows).ready, false);

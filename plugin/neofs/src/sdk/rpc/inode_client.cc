@@ -835,16 +835,6 @@ Status InodeClient::GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const {
   out = value;
   return {};
 }
-Status InodeClient::StatFS(FilesystemUsage& out) const {
-  if (!impl_) return Error(KYTESTORE_CLOSED);
-  auto ticket = impl_->admission.Try(Impl::kCallBytes);
-  if (!ticket) return impl_->Reject();
-  kytestore::NamespaceUsage usage{};
-  auto s = components::RuntimeCall(
-      impl_->runtime, [&] { return impl_->blob->GetNamespaceUsage(impl_->filesystem.namespace_id, usage); });
-  if (s.ok()) out = {usage.logical_bytes, usage.physical_bytes};
-  return s;
-}
 Status InodeClient::SyncDir(Inode directory) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   const auto count = impl_->options.shard_count;

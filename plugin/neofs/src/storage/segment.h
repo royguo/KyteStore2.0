@@ -5,6 +5,7 @@
 #include <set>
 #include <span>
 
+#include "gc/activity.h"
 #include "kytestore/cpp/blob_types.h"
 #include "model.h"
 
@@ -76,6 +77,9 @@ class Segment {
 class Backend {
  public:
   virtual ~Backend() = default;
+  // Attach once before mount. Tests and offline tools need no collector.
+  void ObserveGC(gc::Activity& activity) { activity_ = &activity; }
+  gc::Activity* GC() const { return activity_; }
   virtual bool OwnsShard() const { return true; }
   // A pure layout calculation. In-memory test segments occupy their exact length.
   virtual uint64_t PhysicalBytes(uint64_t length) const { return length; }
@@ -98,6 +102,9 @@ class Backend {
     return {KYTESTORE_UNSUPPORTED, {}};
   }
   virtual Status Publish(Segment& segment, const std::set<SegmentId>& retained) = 0;
+
+ private:
+  gc::Activity* activity_ = nullptr;  // Borrowed for the backend lifetime from the NM.
 };
 
 // Only a live owner with a confirmed publication may reopen under the same grant.

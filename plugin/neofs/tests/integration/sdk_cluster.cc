@@ -1081,6 +1081,9 @@ int main(int argc, char** argv) {
     CHECK(!space.Complete() && space.stale_shards == 1);
     neofs::sdk::FilesystemStatus status;
     CHECK(a.GetStatus(status).code == KYTESTORE_UNAVAILABLE && a.GetClientStats().space_incomplete == 2);
+    neofs::sdk::FilesystemUsage storage{7, 19};
+    CHECK(a.StatFS(storage).code == KYTESTORE_UNAVAILABLE);
+    CHECK(storage.logical_bytes == 7 && storage.physical_bytes == 19);
   }
   auto settings = a.GetClientStats().settings;
   CHECK(settings.resources.cpu_cores && settings.resources.cpu_cores <= 4 &&

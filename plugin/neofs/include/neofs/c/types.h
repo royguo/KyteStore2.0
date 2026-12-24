@@ -102,7 +102,7 @@ typedef struct {
 } neofs_filesystem_info_t;
 
 typedef struct {
-  uint64_t logical_bytes;   // Single-copy namespace usage, including pending GC.
+  uint64_t logical_bytes;   // StatFS counts reachable Blobs. GetStatus counts linked file lengths.
   uint64_t physical_bytes;  // Estimated replicated storage.
 } neofs_usage_t;
 
@@ -114,7 +114,7 @@ typedef struct {
   uint64_t file_count;           // Distinct linked file inodes.
   uint64_t directory_count;      // Logical directories, including root.
   uint64_t meta_bytes;           // Reachable metadata length.
-  uint64_t data_bytes;           // Published data length.
+  uint64_t data_bytes;           // Published Data Blob bytes less confirmed discards.
   uint64_t meta_physical_bytes;  // Replicated metadata estimate.
   uint64_t data_physical_bytes;  // Replicated data estimate.
   uint64_t obsolete_data_bytes;  // Unreferenced catalog data.

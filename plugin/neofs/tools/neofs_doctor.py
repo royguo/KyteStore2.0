@@ -17,6 +17,11 @@ LOCAL = {"shard_count", "assigned_shards", "sampled_shards", "local_sample_age_m
          "nm_topology_current", "takeover_shards", "nm_wal_queue_waiters"}
 GLOBAL = {"space_fence", "space_complete", "space_reported_shards", "space_stale_shards",
           "capacity_bytes", "user_bytes", "physical_bytes"}
+# Older NMs can participate during a rolling upgrade. Preserve missing
+# gauges as unknown and never add data from two shard-zero reporters.
+LOCAL_GC = {"local_gc_backlog_bytes", "local_gc_backlog_age_ms"}
+SPACE_GC = {"meta_bytes", "data_bytes", "live_data_bytes", "obsolete_data_bytes", "pending_gc_bytes", "gc_backlog_bytes"}
+GAUGES = LOCAL | GLOBAL | LOCAL_GC | SPACE_GC | {"shard_assignment", "shard_isolation", "nm_isolated_shards"}
 
 
 def endpoint(value):
@@ -36,7 +41,7 @@ def parse(text):
         if not line.startswith(PREFIX):
             continue
         key, _, rest = line[len(PREFIX):].partition("{")
-        if key not in LOCAL and key not in GLOBAL and key not in ("shard_assignment", "shard_isolation", "nm_isolated_shards"):
+        if key not in GAUGES:
             continue
         labels, _, value = rest.partition("} ")
         if not re.fullmatch(r'[a-z_]+="[0-9,\-]+"(?:,[a-z_]+="[0-9,\-]+")*', labels) or not re.fullmatch(r"[0-9]{1,20}", value):
@@ -83,8 +88,9 @@ def parse(text):
         if len(seen) != len(blocked) or any(i in seen for a, b in assigned for i in range(a, b + 1)):
             raise ValueError("inconsistent isolated shards")
     row["isolated"] = blocked
-    if GLOBAL.intersection(row) and not (GLOBAL <= row.keys() and row["space_fence"] > 0 and any(a == 0 for a, _ in assigned)):
-        raise ValueError("invalid shard 0 report")
+    if (GLOBAL | SPACE_GC).intersection(row):
+        if not GLOBAL <= row.keys() or not row["space_fence"] or not any(a == 0 for a, _ in assigned):
+            raise ValueError("invalid shard 0 report")
     return row, assigned
 
 
@@ -125,7 +131,8 @@ def check(targets, timeout=3):
                 failures[host] = "inconsistent shard count or duplicate NM identity"
                 continue
             peers.add(values["nm_id"])
-            nodes[host] = {k: values[k] for k in sorted(LOCAL | {"nm_id", "isolated"})}
+            keys = (LOCAL | LOCAL_GC | {"nm_id", "isolated"}) & values.keys()
+            nodes[host] = {k: values[k] for k in sorted(keys)}
             if values["isolated"]:
                 issues.append(f"{host} isolated {len(values['isolated'])} shards {values['isolated'][:24]}")
             for start, end in ranges:
@@ -137,7 +144,7 @@ def check(targets, timeout=3):
                     values["local_sample_age_ms"] >= 3 * values["report_interval_ms"]):
                 issues.append(f"{host} has stale or incomplete local samples")
             if "space_fence" in values:
-                reports.append({k: values[k] for k in sorted(GLOBAL)})
+                reports.append({k: values[k] for k in sorted((GLOBAL | SPACE_GC) & values.keys())})
     missing = [i for i, n in enumerate(counts) if n == 0]
     duplicate = [i for i, n in enumerate(counts) if n > 1]
     result.update(shards=len(counts), missing=missing, overlapping=duplicate)
@@ -184,8 +191,12 @@ def main():
     else:
         print(f"{result['status']}  NMs {len(result['nodes'])}/{len(targets)}  shards {result['shards']}")
         for host, node in result["nodes"].items():
+            backlog = ""
+            if LOCAL_GC <= node.keys():
+                backlog = f"  GC backlog {node['local_gc_backlog_bytes']} B  age {node['local_gc_backlog_age_ms']} ms"
             print(f"{host}  NM {node['nm_id']}  assigned {node['assigned_shards']}  takeover {node['takeover_shards']}"
-                  f"  age {node['local_sample_age_ms']} ms  WAL waiters {node['nm_wal_queue_waiters']}")
+                  f"  age {node['local_sample_age_ms']} ms  WAL waiters {node['nm_wal_queue_waiters']}"
+                  f"{backlog}")
         for host, message in result["failures"].items():
             print(host, message)
         for issue in result["issues"]:
@@ -195,7 +206,12 @@ def main():
                 print(name, result[name][:24], "..." if len(result[name]) > 24 else "")
         if "space" in result:
             space = result["space"]
-            print(f"User {space['user_bytes']} B  physical {space['physical_bytes']} B  soft limit {space['capacity_bytes']} B")
+            print(f"User {space['user_bytes']} B  physical estimate {space['physical_bytes']} B"
+                  f"  soft limit {space['capacity_bytes']} B")
+            if SPACE_GC <= space.keys():
+                print(f"Meta {space['meta_bytes']} B  data {space['data_bytes']} B  live {space['live_data_bytes']} B"
+                      f"  GC backlog {space['gc_backlog_bytes']} B"
+                      f"  obsolete {space['obsolete_data_bytes']} B  retired {space['pending_gc_bytes']} B")
     return code
 
 

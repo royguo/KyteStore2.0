@@ -199,15 +199,23 @@ Open **Plugins → NeoFS** at `/plugins/neofs`. The live page reads local Promet
 | Missing or ambiguous totals | Verify scrape health and current ownership of shard zero. Check `space_route`, `space_report` and lease logs after an NM restart. |
 | Stale or partial reports | Compare the local sample age, report failures and shard coverage. After three missed reporting periods, last known values are marked stale. Recheck after takeover. |
 | User bytes above capacity | The [soft target](plugin-neofs.md#check-filesystem-space) allows writes. Review file lengths and separately inspect available CS space. |
-| Physical usage stays high after deletion | Check obsolete bytes, pending GC, writing Blobs and open handles. Compare with an explicit `StatFS` audit if the difference persists. |
+| Physical usage stays high after deletion | Check open handles, pending unlinks and write grants. Compare GC backlog, committed Discard bytes and CS reclamation in order. `StatFS` uses the same reachable storage estimate as the NM. |
 | Low NM throughput while a job is busy | Check the SDK graphs. Cached extent reads and direct writes reach CS without carrying the data through NM. |
 
-**Plugins → NeoFS** compares the reported shard ranges from live NM targets with the configured shard count before showing **Current**. Missing and overlapping ranges can occur in the same scrape. The display also checks local sample freshness and the latest Coordinator view. A previously complete shard-zero report alone cannot establish coverage. Use [neofs_doctor](plugin-neofs.md#check-nm-ownership-and-reporting) to list individual IDs.
+**Plugins → NeoFS** compares the reported shard ranges from live NM targets with the configured shard count before showing **Current**. Missing and overlapping ranges can occur in the same scrape. The display also checks local sample freshness and the latest Coordinator view. A previously complete shard-zero report alone cannot establish coverage. The live page hides usage totals while coverage is incomplete. Use [neofs_doctor](plugin-neofs.md#check-nm-ownership-and-reporting) to list individual IDs.
+
+**GC backlog** combines obsolete records in reachable Data Blobs and retired Blobs awaiting checkpoint publication, counted before replication. Backlog age is the longest continuously nonempty interval observed on a mounted shard. A remount resets its age. Data still pinned by a file handle or queued for unlink can take time to enter the backlog.
+
+After the NM clears the backlog, follow `kytestore_chunkserver_reclaim_unmapped_bytes_total` and `kytestore_chunkserver_disk_free_bytes` on the affected CS disks. A partially occupied physical cluster can stay allocated. Other workloads also change these disk-wide counters.
 
 Use the **Metrics → NeoFS** panels below with a single NM selected. The rates describe work completed over the graph window. Gauges show the scrape instant and can miss a short burst.
 
 | Panel | Interpretation |
 | --- | --- |
+| NM Discard throughput | Requests can repeat previously submitted holes. Committed bytes count the new gaps once the NM WAL commit succeeds. |
+| NM GC mean duration | Compare the wait from Discard plan selection through checkpoint publication, time inside Discard and time in the head sweep. Idle periods with no completions have no mean. |
+| NM GC deferrals and errors | Grant skips count observations, including repeats. Check `NeoFS gc_discard` and `NeoFS gc_sweep` if errors rise. |
+| NM sweep activity | Compare list calls and scanned names with acknowledged unlinks after checkpoint publication. A scan can find only live names. |
 | NM handler P99 | The histogram includes admission and handler time. It excludes client networking and direct CS transfers. The highest finite bucket is 5 seconds. Check slow RPC logs for longer requests. |
 | NM service faults | Compare `kytestore_neofs_rpc_faults_total` with `kytestore_neofs_rpc_errors_total`. The latter includes expected top-level misses and conflicts. Inspect per-item errors in batched replies separately. |
 | NM topology status | Zero means the NM has no recent usable Coordinator view. Check reachability and the `nm_topology` transition logs. A failed scrape is a separate condition. |

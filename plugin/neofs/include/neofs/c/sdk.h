@@ -53,6 +53,7 @@ uint16_t neofs_get_default_replication(void);
 neofs_status_t neofs_get_filesystem_info(neofs_client_t* c, neofs_filesystem_info_t* out);
 // Set max_age_ms to zero to bypass the SDK aggregate cache.
 neofs_status_t neofs_get_space_usage(neofs_client_t* c, uint32_t max_age_ms, neofs_space_usage_t* out);
+// Query shard zero for reachable storage. Both calls reject incomplete reports.
 neofs_status_t neofs_stat_fs(neofs_client_t* c, neofs_usage_t* out);
 neofs_status_t neofs_fstat_fs(neofs_client_t* c, const neofs_file_t* file, neofs_usage_t* out);
 neofs_status_t neofs_get_status(neofs_client_t* c, neofs_filesystem_status_t* out);

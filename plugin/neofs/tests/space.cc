@@ -34,6 +34,38 @@ static void WithdrawSample() {
   CHECK(registry.Snapshot(12).Complete());
 }
 
+static void StorageTotals() {
+  SpaceUsage u{.capacity_bytes = 100,
+               .user_bytes = 1ull << 40,
+               .meta_bytes = 100,
+               .data_bytes = 4096,
+               .meta_physical_bytes = 12288,
+               .data_physical_bytes = 24576,
+               .obsolete_data_bytes = 3072,
+               .pending_gc_bytes = 8192,
+               .stale_after_ms = 1000,
+               .total_shards = 2,
+               .reported_shards = 1};
+  FilesystemUsage result{1, 2};
+  CHECK(!space::OverCapacity(u));
+  CHECK(space::Reachable(u, result).code == KYTESTORE_UNAVAILABLE);
+  u.reported_shards = 2;
+  u.oldest_report_ms = u.stale_after_ms;
+  CHECK(space::Reachable(u, result).code == KYTESTORE_UNAVAILABLE);
+  CHECK(!space::OverCapacity(u));
+  CHECK(result.logical_bytes == 1 && result.physical_bytes == 2);
+  u.oldest_report_ms = 0;
+  OK(space::Reachable(u, result));
+  CHECK(result.logical_bytes == 4196 && result.physical_bytes == 36864);
+  CHECK(space::Backlog(u) == 11264 && space::OverCapacity(u));
+  u.capacity_bytes = 0;
+  CHECK(!space::OverCapacity(u));
+  u.data_bytes = u.data_physical_bytes = u.pending_gc_bytes = UINT64_MAX;
+  OK(space::Reachable(u, result));
+  CHECK(result.logical_bytes == UINT64_MAX && result.physical_bytes == UINT64_MAX);
+  CHECK(space::Backlog(u) == UINT64_MAX);
+}
+
 static void Reports() {
   space::Registry registry(2, 100, 3000);
   auto empty = registry.Snapshot(1);
@@ -176,6 +208,7 @@ int main() {
   neofs::test::WithdrawSample();
   using namespace neofs::test;
   RpcLabels();
+  StorageTotals();
   Reports();
   RetryQuery();
   AccountFiles(false);

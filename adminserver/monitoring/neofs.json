@@ -6,7 +6,7 @@
     "kytestore-ops"
   ],
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "timezone": "browser",
   "editable": false,
   "refresh": "15s",
@@ -377,7 +377,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "kytestore_neofs_user_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
+          "expr": "kytestore_neofs_user_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
           "legendFormat": "Linked files · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
           "instant": false,
           "range": true
@@ -429,22 +429,22 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "kytestore_neofs_meta_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
+          "expr": "kytestore_neofs_meta_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
           "legendFormat": "Meta · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
           "instant": false,
           "range": true
         },
         {
           "refId": "B",
-          "expr": "kytestore_neofs_data_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
+          "expr": "kytestore_neofs_data_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
           "legendFormat": "Data · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
           "instant": false,
           "range": true
         },
         {
           "refId": "C",
-          "expr": "kytestore_neofs_physical_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
-          "legendFormat": "Physical · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
+          "expr": "kytestore_neofs_physical_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
+          "legendFormat": "Physical estimate · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
           "instant": false,
           "range": true
         }
@@ -599,14 +599,14 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "kytestore_neofs_files{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
+          "expr": "kytestore_neofs_files{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
           "legendFormat": "File inodes · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
           "instant": false,
           "range": true
         },
         {
           "refId": "B",
-          "expr": "kytestore_neofs_directories{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
+          "expr": "kytestore_neofs_directories{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
           "legendFormat": "Directories · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
           "instant": false,
           "range": true
@@ -651,15 +651,22 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "kytestore_neofs_obsolete_data_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
+          "expr": "kytestore_neofs_obsolete_data_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
           "legendFormat": "Obsolete records · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
           "instant": false,
           "range": true
         },
         {
           "refId": "B",
-          "expr": "kytestore_neofs_pending_gc_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
+          "expr": "kytestore_neofs_pending_gc_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
           "legendFormat": "Retired blobs · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "kytestore_neofs_gc_backlog_bytes{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} and (kytestore_neofs_space_complete{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\"} == 1) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)",
+          "legendFormat": "Backlog · {{namespace_id}} / {{filesystem_id}} · NM {{nm_id}}",
           "instant": false,
           "range": true
         }
@@ -1832,6 +1839,235 @@
           "refId": "C",
           "expr": "sum by(instance) (rate(kytestore_neofs_nm_invalid_envelopes_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
           "legendFormat": "Invalid RPC · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 33,
+      "title": "NM Discard throughput",
+      "type": "timeseries",
+      "description": "Submitted ranges include retries and repeated holes. Committed bytes count new holes after the NM WAL commit. Check CS metrics for physical reclamation.",
+      "gridPos": {
+        "x": 0,
+        "y": 116,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_discard_requested_bytes_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Requested · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_discard_committed_bytes_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Committed · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "title": "NM GC mean duration",
+      "type": "timeseries",
+      "description": "Mean time per operation. Discard wait starts at plan selection and includes checkpoint publication. It excludes time waiting for an SDK write grant to expire.",
+      "gridPos": {
+        "x": 12,
+        "y": 116,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_discard_wait_ms_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) / (sum by(instance) (rate(kytestore_neofs_nm_gc_discard_calls_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) > 0) / 1e3",
+          "legendFormat": "Discard wait · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_discard_us_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) / (sum by(instance) (rate(kytestore_neofs_nm_gc_discard_calls_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) > 0) / 1e6",
+          "legendFormat": "Discard RPC · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_sweep_us_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) / (sum by(instance) (rate(kytestore_neofs_nm_gc_sweep_calls_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1)) > 0) / 1e6",
+          "legendFormat": "Head sweep · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 35,
+      "title": "NM GC deferrals and errors",
+      "type": "timeseries",
+      "description": "Repeated scans can observe the same active SDK write grant. Sweep errors count failed list and unlink calls.",
+      "gridPos": {
+        "x": 0,
+        "y": 124,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_grant_skips_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Skipped for grant · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_discard_errors_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Discard failures · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_sweep_errors_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Sweep failures · {{instance}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 36,
+      "title": "NM sweep activity",
+      "type": "timeseries",
+      "description": "Catalog traversal after head publication. A successful unlink removes the name before CS device cleanup completes.",
+      "gridPos": {
+        "x": 12,
+        "y": 124,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "kytestore-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_sweep_lists_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "List calls · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_sweep_entries_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Names scanned · {{instance}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "sum by(instance) (rate(kytestore_neofs_nm_gc_sweep_unlinks_total{job=\"kytestore-neofs\",kyte_plugin=\"neofs\",cluster_id=~\"${fs_cluster:regex}\",namespace_id=~\"${fs_namespace:regex}\",filesystem_id=~\"${filesystem:regex}\",instance=~\"${fs_host:regex}\",nm_id=~\"${nm:regex}\"}[$__rate_interval]) and on(instance) (up{job=\"kytestore-neofs\",kyte_plugin=\"neofs\"} == 1))",
+          "legendFormat": "Unlinks · {{instance}}",
           "instant": false,
           "range": true
         }

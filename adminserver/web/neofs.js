@@ -24,7 +24,8 @@ function processRow(p) {
     v.nm_topology_current === 1 ? "Current" : make("span", "Unavailable", "warn"), number(v.nm_wal_queue_waiters),
     make("span", stale ? "Incomplete" : age(v.local_sample_age_ms), stale ? "warn" : ""),
     size(v.local_user_bytes), number(v.local_files), number(v.local_writing_blobs), number(v.local_pending_unlinks),
-    size(v.local_gc_pending_bytes), number(v.local_gc_errors), number(v.report_failures_total + v.snapshot_errors_total)];
+    stale ? "—" : size(v.local_gc_backlog_bytes), stale ? "—" : age(v.local_gc_backlog_age_ms),
+    number(v.local_gc_errors), number(v.report_failures_total + v.snapshot_errors_total)];
 }
 
 function render() {
@@ -52,15 +53,16 @@ function render() {
     card("Shard reports", number(u.space_reported_shards) + " / " + number(u.shard_count), number(u.space_stale_shards) + " stale"),
     card("Files", number(u.files), number(u.directories) + " directories"),
     card("Meta Blobs", size(u.meta_bytes), "Single copy · includes inline data"),
-    card("Data Blobs", size(u.data_bytes), size(u.obsolete_data_bytes) + " obsolete"),
-    card("Awaiting GC", size(u.pending_gc_bytes), "Retired data awaiting checkpoint"));
+    card("Data Blobs", size(u.data_bytes), size(u.live_data_bytes) + " live · includes record headers"),
+    card("GC backlog", size(u.gc_backlog_bytes), size(u.obsolete_data_bytes) + " obsolete · " +
+      size(u.pending_gc_bytes) + " retired"));
   const pages = Math.ceil(visible.length / pageSize);
   page = Math.max(0, Math.min(page, pages - 1));
   by("prev").disabled = page === 0;
   by("next").disabled = page + 1 >= pages;
   by("page").textContent = pages ? (page + 1) + " / " + pages : "—";
   by("rows").replaceChildren(visible.length ? table(["Endpoint", "NM ID", "Shard IDs", "Taken over", "Topology", "WAL waiters", "Sample age",
-    "User bytes", "Files", "Writing blobs", "Unlinks", "Pending GC", "GC errors", "Report errors"],
+    "User bytes", "Files", "Writing blobs", "Unlinks", "GC backlog", "Backlog age", "GC errors", "Report errors"],
     visible.slice(page * pageSize, (page + 1) * pageSize).map(processRow)) :
     make("p", rows.length ? "No server reports this shard." : "No current samples for this filesystem.", "muted"));
 }

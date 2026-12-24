@@ -33,7 +33,50 @@ def disks(cluster):
     return sample
 
 
-def exercise_discard(args, env, cluster, owners, start, event, diagnostics, inspect):
+def counters(port):
+    with urlopen(f"http://127.0.0.1:{port}/metrics", timeout=3) as response:
+        lines = response.read().decode().splitlines()
+    prefix = "kytestore_neofs_"
+    return {line[len(prefix):].split("{", 1)[0]: int(line.rsplit(" ", 1)[1]) for line in lines
+            if line.startswith(prefix) and ',op="' not in line}
+
+
+def exercise_discard(args, env, cluster, owners, start, event, diagnostics, inspect, metrics_ports):
+    kept = 4096 * (4096 + 24)
+
+    def accounting(point):
+        # In this test alone each NM has one shard. Sum process counters
+        # once and take the filesystem gauges only from the owner of zero.
+        deadline = time.monotonic() + 16
+        while time.monotonic() < deadline:
+            samples = [counters(metrics_ports[i]) for i in (0, 1)]
+            fs = samples[0]
+            names = ("nm_gc_grant_skips_total", "nm_gc_discard_calls_total", "nm_gc_discard_committed_bytes_total",
+                     "nm_gc_discard_requested_bytes_total", "nm_gc_discard_errors_total", "nm_gc_discard_ranges_total",
+                     "nm_gc_discard_wait_ms_total", "nm_gc_discard_us_total", "nm_gc_sweep_calls_total",
+                     "nm_gc_sweep_entries_total", "nm_gc_sweep_lists_total", "nm_gc_sweep_us_total",
+                     "local_gc_backlog_bytes")
+            totals = {n: sum(r[n] for r in samples) for n in names}
+            held = point == "grant"
+            backlog = kept if held else 0
+            age = max(r["local_gc_backlog_age_ms"] for r in samples)
+            if (fs.get("space_complete") and fs["user_bytes"] == 16 << 20 and
+                    fs["data_bytes"] == kept + backlog and fs["live_data_bytes"] == kept and
+                    fs["gc_backlog_bytes"] == fs["obsolete_data_bytes"] == totals["local_gc_backlog_bytes"] == backlog and
+                    not fs["pending_gc_bytes"] and (not held or (age and totals["nm_gc_grant_skips_total"]))):
+                expected = int(point == "unmapped")
+                assert totals["nm_gc_discard_calls_total"] == totals["nm_gc_discard_ranges_total"] == expected, totals
+                assert totals["nm_gc_discard_committed_bytes_total"] == expected * kept, totals
+                assert totals["nm_gc_discard_requested_bytes_total"] == expected * kept, totals
+                assert not totals["nm_gc_discard_errors_total"] and bool(age) == held, totals
+                assert totals["nm_gc_sweep_lists_total"] >= totals["nm_gc_sweep_calls_total"] >= 2, totals
+                assert totals["nm_gc_sweep_entries_total"] and totals["nm_gc_sweep_us_total"], totals
+                event("gc-accounting", point=point, oldest_ms=age, physical_bytes=fs["physical_bytes"], **totals)
+                return
+            time.sleep(0.2)
+        raise RuntimeError(f"missing GC sample at {point}: {totals}")
+
+
     def client(mode):
         return [args.build.resolve() / "neofs_stream_soak", cluster.address, "discard-" + mode, "1",
                 "limited" if args.limited else "normal"]
@@ -71,8 +114,18 @@ def exercise_discard(args, env, cluster, owners, start, event, diagnostics, insp
         try:
             if not select.select([reader.stdout], [], [], 30)[0] or reader.stdout.readline().strip() != b"watching":
                 raise RuntimeError("second SDK did not open its read handle")
-            run("cut")
+            with subprocess.Popen(client("cut"), env=env) as cut:
+                try:
+                    accounting("grant")
+                    if cut.wait(timeout=120):
+                        raise RuntimeError(f"truncate failed: {cut.returncode}")
+                finally:
+                    if cut.poll() is None:
+                        cut.kill()
+            diagnostics()
+            event("discard-cut")
             reclaimed = wait(before)
+            accounting("unmapped")
             out, _ = reader.communicate(b"\n", timeout=15)
             match = re.fullmatch(rb"verified (\d+)", out.strip())
             if reader.returncode or not match or int(match[1]) < 2:
@@ -99,3 +152,4 @@ def exercise_discard(args, env, cluster, owners, start, event, diagnostics, insp
     for shard in (0, 1):
         start(shard)
     run("verify")
+    accounting("cold")
