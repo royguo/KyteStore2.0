@@ -242,7 +242,9 @@ The JAR registers `io.kytestore.neofs.NeoFileSystem` as a Hadoop service provide
 
 [Java configuration, supported operations, recovery and compatibility limits](../../plugin/neofs/bindings/java/README.md)
 
-Run [optional ecosystem tests](../../plugin/neofs/tests/ecosystem/README.md) with `./plugin/neofs/test-ecosystem.sh` on a development host. For example, `--suite parquet,orc` verifies just the two file formats. Check `results.json` for per-suite results and API limitations, including Flink FileSink recoverable writes.
+Run [optional ecosystem tests](../../plugin/neofs/tests/ecosystem/README.md) with `./plugin/neofs/test-ecosystem.sh` on a development host. For example, `--suite parquet,orc` verifies just the two file formats. Check `results.json` for per-suite results. The Flink test exercises FileSource, checkpoint recovery and FileSink output after a task failure.
+
+For Flink 2.3.1 FileSink, build the [optional NeoFS Flink adapter](../../plugin/neofs/bindings/flink/README.md) with `./plugin/neofs/test-ecosystem.sh --suite flink --build-only`. Load the resulting `neofs-flink.jar` alongside the matching `neofs-hadoop.jar` and JNI libraries on all Flink processes. Use a separate output directory per job. Other Hadoop clients only need the regular Java SDK.
 
 ## Read a training dataset
 

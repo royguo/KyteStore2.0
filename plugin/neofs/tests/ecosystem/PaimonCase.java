@@ -16,6 +16,7 @@ import org.apache.paimon.types.DataTypes;
 
 public final class PaimonCase extends Harness {
     private static final Identifier ID = Identifier.create("db", "events");
+    private static final int BUCKETS = 4;
     private static final String USER = "neofs-test-writer";
 
     public static void main(String[] args) throws Exception {
@@ -47,7 +48,7 @@ public final class PaimonCase extends Harness {
         try (var catalog = CatalogFactory.createCatalog(context)) {
             catalog.createDatabase("db", false);
             catalog.createTable(ID, Schema.newBuilder().column("id", DataTypes.INT().notNull())
-                    .column("value", DataTypes.BIGINT()).primaryKey("id").option("bucket", "1")
+                    .column("value", DataTypes.BIGINT()).primaryKey("id").option("bucket", Integer.toString(BUCKETS))
                     .option("file.format", "parquet").option("num-sorted-run.compaction-trigger", "8").build(), false);
             var table = catalog.getTable(ID);
             var builder = table.newStreamWriteBuilder().withCommitUser(USER);
@@ -68,14 +69,36 @@ public final class PaimonCase extends Harness {
             try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
                 check(commit.filterAndCommit(Map.of(2L, saved)) == 0, "duplicate checkpoint committed");
                 check(table.latestSnapshot().orElseThrow().id() == committed, "extra snapshot");
-                writer.compact(BinaryRow.EMPTY_ROW, 0, true);
+                for (int i = 0; i < BUCKETS; ++i) writer.compact(BinaryRow.EMPTY_ROW, i, true);
                 commit.commit(3, writer.prepareCommit(true, 3));
             }
             var compacted = table.latestSnapshot().orElseThrow();
             check(compacted.id() > committed && compacted.commitKind() == Snapshot.CommitKind.COMPACT,
                   "compaction did not publish a snapshot");
             verify(table, true);
-            System.out.println("Paimon checkpoint replay suppressed, compaction snapshot=" + compacted.id());
+            try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
+                for (int i = 0; i < 1024; i += 4) {
+                    var row = GenericRow.of(i, -i - 1L);
+                    row.setRowKind(org.apache.paimon.types.RowKind.DELETE);
+                    writer.write(row);
+                }
+                commit.commit(4, writer.prepareCommit(true, 4));
+            }
+            System.out.println("Paimon checkpoint replay suppressed, four buckets compacted at " + compacted.id());
+        }
+        try (var catalog = CatalogFactory.createCatalog(context)) {
+            var scan = catalog.getTable(ID).newReadBuilder();
+            var seen = new java.util.BitSet();
+            try (var rows = scan.newRead().createReader(scan.newScan().plan())) {
+                rows.forEachRemaining(row -> {
+                    int id = row.getInt(0);
+                    check(id >= 0 && id < 1024 && id % 4 != 0 && !seen.get(id), "stale or duplicate key " + id);
+                    check(row.getLong(1) == (id % 2 == 0 ? -id - 1L : id), "wrong surviving value");
+                    seen.set(id);
+                });
+            }
+            check(seen.cardinality() == 768, "Paimon delete lost unrelated rows");
+            System.out.println("Paimon reopened after 256 deletes with 768 verified keys");
         }
     }
 }
