@@ -149,8 +149,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
     OperationValue value;     // Result to persist for replay.
     bool pending = false;     // Deferred decision awaiting completion.
     uint64_t fence_blob = 0;  // Local ID of a displaced writer to fence. Zero uses the operation's own Blob.
-    RangeRelease release;     // Optional UID-bound deletion hints, discarded on rollback and replay.
-    std::vector<GroupSealNotice> notices;  // First delivery from the committed transaction attempt only.
+      std::vector<GroupSealNotice> notices;  // First delivery from the committed transaction attempt only.
   };
   using Action = std::function<Status(Transaction&, Change&)>;
   using Before = std::function<Status()>;                  // External work after returning the preflight connection.
@@ -268,7 +267,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
     ChunkKey key{};    // Bound group identity.
     uint64_t end = 0;  // Exclusive extent boundary in bytes.
   };
-  void Cut(Transaction&, BlobRecord&, uint64_t end, RangeRelease* release = nullptr);
+  void Cut(Transaction&, BlobRecord&, uint64_t end);
   void FinishPending(Transaction&, BlobRecord&);
   void RemoveBinding(Transaction&, BlobRecord&, const StoreKey& name, const StoreKey& operation, Change&);
   Status Remove(const Mutation&, BlobId, std::optional<std::string_view>, Decision<std::monostate>&);

@@ -1087,7 +1087,7 @@ class Cluster {
     Ok(successor.Close());
     ResizeReply<AdoptedEnd> reply;
     assert(peer.Truncate({call, {id.low, 914}}, id, 3, old, reply).code == KYTESTORE_CONFLICT);
-    assert(reply.seals.empty() && reply.release.units.empty());
+    assert(reply.seals.empty());
     FreshRead(id, "old-new");
     BlobHandle next;
     OpenWriterWithRetry(id, next);

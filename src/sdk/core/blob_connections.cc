@@ -153,16 +153,6 @@ Status BlobConnections::NotifySeals(BlobId blob, const ChunkServerTarget& target
   return disk.NotifySeals(blob.high, seals);
 }
 
-Status BlobConnections::NotifyDelete(BlobId blob, const kyte::meta::DetachedUnit& unit) {
-  std::shared_ptr<ChunkSdk> client;
-  auto status = Get(unit.target, unit.endpoint, blob, client);
-  if (!status.ok()) return status;
-  auto& disk = static_cast<BlobDiskConnection&>(*client);
-  BlobRpcSlots::Permit permit(&disk.notification_sends);
-  if (permit.Expired()) return {KYTESTORE_DEADLINE_EXCEEDED, "Delete notification deadline"};
-  return disk.NotifyDelete(unit.chunk, unit.uid);
-}
-
 unsigned BlobConnections::Prefer(const ReadSlice& slice, uint64_t candidates) {
   if (std::has_single_bit(candidates)) return std::countr_zero(candidates);
   unsigned winner = 64;

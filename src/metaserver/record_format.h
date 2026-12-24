@@ -183,15 +183,8 @@ class RecordFormat {
       io(v.adopted_end, v.map_version);
     else if constexpr (std::is_same_v<U, GroupSealNotice>)
       io(v.group_id, v.first_task, v.revision, v.time);
-    else if constexpr (std::is_same_v<U, DetachedUnit>)
-      io(v.target.node_id, v.target.disk_id, v.endpoint.ip, v.endpoint.port, v.endpoint.rdma_port, v.chunk, v.uid);
-    else if constexpr (std::is_same_v<U, RangeRelease>) {
-      io(v.units);
-      if (v.units.size() > RangeRelease::kUnits) Invalid();
-      for (const auto& unit : v.units)
-        if (!unit.chunk || !unit.uid || !unit.target.Valid()) Invalid();
-    } else if constexpr (std::is_same_v<U, ResizeReply<AdoptedEnd>> || std::is_same_v<U, ResizeReply<RetainedStart>>)
-      io(v.decision, v.release, v.seals);
+    else if constexpr (std::is_same_v<U, ResizeReply<AdoptedEnd>> || std::is_same_v<U, ResizeReply<RetainedStart>>)
+      io(v.decision, v.seals);
     else if constexpr (std::is_same_v<U, WriterCloseReply>)
       io(v.decision, v.seals);
     else if constexpr (std::is_same_v<U, PublishedEnd>)
@@ -557,7 +550,6 @@ class RowReader {
   void Read(std::vector<kytestore_lease_renewal_result_t>& results) {
     ReadBounded(results, KYTESTORE_LEASE_RENEW_BATCH_MAX);
   }
-  void Read(std::vector<DetachedUnit>& units) { ReadBounded(units, RangeRelease::kUnits); }
   void Read(std::vector<ReplicaSlot>& slots) { ReadBounded(slots, ReadMapInfo::kMaxSlots); }
   void Read(GroupGrant& v) {
     const auto prefix = bytes.substr(0, GroupGrant::kMaxEncodedBytes);

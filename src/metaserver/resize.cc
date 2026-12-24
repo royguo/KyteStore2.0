@@ -15,7 +15,7 @@ std::vector<GroupRecord> Service::ReadReferencedGroups(Transaction& tx, const St
       throw StoreFailure{{KYTESTORE_CORRUPTION, "group identity disagrees with reference"}};
   return groups;
 }
-void Service::Cut(Transaction& tx, BlobRecord& b, uint64_t end, RangeRelease* release) {
+void Service::Cut(Transaction& tx, BlobRecord& b, uint64_t end) {
   // A boundary Group can still supply UAW parity and redo for retained bytes. Clip only its logical mapping.
   const uint64_t id = b.state.blob.low;
   auto prior = tx.Range({Table::Mapping, id}, {Table::Mapping, id, end}, 1, true);
@@ -41,7 +41,6 @@ void Service::Cut(Transaction& tx, BlobRecord& b, uint64_t end, RangeRelease* re
       if ((g.blob.low != id || g.blob.high != b.state.blob.high) || g.state != GroupState::Sealed ||
           g.chunk.plan.blob_start != mappings[i].first.index)
         throw StoreFailure{{KYTESTORE_CORRUPTION, "invalid suffix mapping"}};
-      if (release) release->Include(g.chunk.plan);
       if (!g.incidents.empty() || std::ranges::any_of(g.delete_revisions, [](uint64_t r) { return r != 0; })) {
         // Retain the dependency order of replacement installs or existing conditional cleanup.
         Retire(tx, g, true);
@@ -174,7 +173,7 @@ Status Service::Truncate(const Mutation& m, BlobId id, uint64_t end, const TailC
     }
     if (end != b.state.sealed_prefix_end) {
       DropCandidate(tx, b);
-      Cut(tx, b, end, &change.release);
+      Cut(tx, b, end);
       if (b.owner) ReleaseWriter(tx, b);
       ++b.state.map_version;
       Save(tx, b);
@@ -192,7 +191,6 @@ Status Service::Truncate(const Mutation& m, BlobId id, uint64_t end, const TailC
   }
   if (status.ok()) {
     Output(committed, out.decision);
-    out.release = std::move(committed.release);
     out.seals = std::move(committed.notices);
   }
   return status;
@@ -224,21 +222,7 @@ Status Service::FTruncate(const Mutation& m, BlobId id, uint64_t before, ResizeR
                     if (rows.size() > preceding) {
                       const auto first = rows[preceding].first.index;
                       if (first > b.state.first_valid_offset) {
-                        // The prefix is monotonically released. Bound optional delivery work independently of the cut
-                        // size.
-                        auto dropped = tx.Range({Table::Mapping, id.low, b.state.first_valid_offset},
-                                                {Table::Mapping, id.low, first - 1}, RangeRelease::kGroups);
-                        if (!dropped.empty()) {
-                          const auto groups = ReadReferencedGroups(tx, dropped);
-                          for (size_t i = 0; i < groups.size(); ++i) {
-                            const auto& g = groups[i];
-                            if (g.state != GroupState::Sealed || g.blob.low != id.low || g.blob.high != id.high ||
-                                g.chunk.plan.blob_start != dropped[i].first.index ||
-                                g.chunk.mapped_length > first - g.chunk.plan.blob_start)
-                              throw StoreFailure{{KYTESTORE_CORRUPTION, "invalid released prefix"}};
-                            change.release.Include(g.chunk.plan);
-                          }
-                        }
+                        // The GC sweep validates full groups against this monotonic boundary.
                         tx.Put({Table::Reclaim, id.low}, first);
                         b.state.first_valid_offset = first;
                         ++b.state.map_version;
@@ -250,7 +234,6 @@ Status Service::FTruncate(const Mutation& m, BlobId id, uint64_t before, ResizeR
                   });
   if (status.ok()) {
     Output(committed, out.decision);
-    out.release = std::move(committed.release);
   }
   return status;
 }

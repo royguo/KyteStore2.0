@@ -501,7 +501,12 @@ struct Cases {
     ResizeReply<RetainedStart> head;
     Ok(f.b->FTruncate(f.Mut(), id, 8, head));
     assert(std::get<RetainedStart>(head.decision).first_valid_offset == 4);
-    assert(head.release.units.size() == groups.front().replicas.size());
+    // SDK exit must not strand GC. Both the marker and the data are still present before the sweep.
+    Ok(f.store.Run(f.call, false, [&](Transaction& tx) -> Status {
+      assert(tx.Required<uint64_t>({Table::Reclaim, id.low}) == 4);
+      assert(tx.Required<uint64_t>({Table::Mapping, id.low, 0}) == groups.front().key.chunk_id);
+      return {};
+    }));
     // Rotation published three groups before any Sync. Front truncation released the first one.
     // The namespace estimate includes the two retained groups and excludes the unconfirmed tail.
     NamespaceUsagePage usage;
@@ -510,16 +515,16 @@ struct Cases {
     ResizeReply<AdoptedEnd> tail;
     auto wrong = p;
     ++wrong.position.owner.epoch;
-    assert(f.a->Truncate(f.Mut(), id, 9, wrong, tail).code == KYTESTORE_CONFLICT && tail.release.units.empty());
+    assert(f.a->Truncate(f.Mut(), id, 9, wrong, tail).code == KYTESTORE_CONFLICT);
     assert(f.a->Truncate(f.Mut(), id, 17, p, tail).code == KYTESTORE_OUT_OF_RANGE);
     const auto cut = f.Mut();
     f.faults.Once("ms.store.before_commit", KYTESTORE_UNAVAILABLE);
-    assert(f.b->Truncate(cut, id, 9, p, tail).code == KYTESTORE_UNAVAILABLE && tail.release.units.empty());
+    assert(f.b->Truncate(cut, id, 9, p, tail).code == KYTESTORE_UNAVAILABLE);
     f.faults.Once("ms.store.after_commit", KYTESTORE_OUTCOME_UNKNOWN);
-    assert(f.a->Truncate(cut, id, 9, p, tail).code == KYTESTORE_OUTCOME_UNKNOWN && tail.release.units.empty());
+    assert(f.a->Truncate(cut, id, 9, p, tail).code == KYTESTORE_OUTCOME_UNKNOWN);
     f.Restart();
     Ok(f.b->Truncate(cut, id, 9, p, tail));
-    assert(std::get<AdoptedEnd>(tail.decision).adopted_end == 9 && tail.release.units.empty());
+    assert(std::get<AdoptedEnd>(tail.decision).adopted_end == 9);
     assert(f.a->Truncate(f.Mut(), id, 8, p, tail).code == KYTESTORE_CONFLICT);
     BlobReadMap map;
     Ok(f.b->OpenRead(f.call, id, map));

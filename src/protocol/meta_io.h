@@ -89,7 +89,7 @@ class MetaIoWire {
                                                   kytestore::memory::InstanceBudget::Lease* retained = nullptr);
 
  private:
-  // Version 23 uses scoped lease heartbeats. Batch renewal appends an opcode without changing prior frames.
-  static constexpr std::string_view kMagic = "KBI23";
+  // Version 24 removes physical deletion hints from both resize replies.
+  static constexpr std::string_view kMagic = "KBI24";
 };
 }  // namespace kyte::protocol

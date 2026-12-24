@@ -434,28 +434,9 @@ struct WriterCloseReply {
   Decision<AdoptedEnd> decision;       // Persistent Close outcome, including on replay.
   std::vector<GroupSealNotice> seals;  // Optional first delivery. The MS worker owns eventual completion.
 };
-// Only complete, irreversibly released Groups may supply a notification. A cut through a Group keeps its physical data.
-struct DetachedUnit {
-  kytestore::ChunkServerTarget target;      // Node and disk that own the retired instance.
-  kytestore::ChunkServerEndpoint endpoint;  // Last known address, checked against the target on connect.
-  uint64_t chunk = 0;                       // Physical Chunk ID on this disk.
-  uint64_t uid = 0;                         // Original incarnation required by conditional Delete.
-};
-struct RangeRelease {
-  static constexpr size_t kGroups = 4;  // Maximum Groups inspected for optional first delivery.
-  static constexpr size_t kUnits = 64;  // Maximum disk notifications carried in a reply.
-  std::vector<DetachedUnit> units;      // Bounded hints from this committed attempt. MS owns all reclamation.
-  void Include(const ChunkPlan& plan) {
-    for (const auto& slot : plan.replicas) {
-      if (units.size() >= kUnits) break;
-      if (slot.unique_id) units.push_back({slot.target, slot.endpoint, slot.unit_chunk_id, slot.unique_id});
-    }
-  }
-};
 template <class T>
 struct ResizeReply {
   Decision<T> decision;                // Replayable authoritative boundary or a pending writer fence.
-  RangeRelease release;                // Optional first delivery, independent of physical completion.
   std::vector<GroupSealNotice> seals;  // Newly finalized Groups for a cooperating writer's one-way Seal delivery.
 };
 enum class MutationMethod {
