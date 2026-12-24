@@ -437,24 +437,20 @@ Status Files::Write(Inode id, File& f, uint64_t offset, std::string_view bytes) 
   return Store(id, f);
 }
 Status Files::Reap(Inode id, File& f, size_t limit, bool& complete) {
-  complete = false;
-  if (f.first.length || f.size > kMaxFileBytes) {
-    std::vector<FileExtent> removed;
-    // Keep a long inode-resident prefix in place. Reaping from its tail
-    // avoids allocating a new extent page just to make progress on a full shard.
-    const auto end = f.first.Blocks() > limit ? f.first.Blocks() : f.Blocks();
-    const auto begin = f.first.Blocks() > limit ? end - limit : 0;
-    auto s = ExtentIndex(t_, id).Cut(f.first, begin, end, removed, limit);
-    if (s.ok()) s = log_.ReleaseMany(t_, removed);
-    if (!s.ok()) return s;
-    for (const auto& range : removed) limit -= range.Blocks();
-    if (!limit) return Store(id, f);
-  }
-  complete = true;
-  return t_.Drop(kInodes, id);
+  // Only the durable retirement queue uses this path. Keep the original EOF
+  // while draining, so the remaining sparse mappings survive a restart.
+  const bool had_first = f.first.length != 0;
+  std::vector<FileExtent> removed;
+  auto s = ExtentIndex(t_, id).Drain(f.first, f.size, limit, removed, complete);
+  if (s.ok()) s = ReleaseWrites(removed);
+  if (!s.ok()) return s;
+  if (complete) return t_.Drop(kInodes, id);
+  return had_first ? Store(id, f) : Status{};
 }
 Status Files::Remove(Inode id, File& f) {
-  bool complete = false;
-  return Reap(id, f, SIZE_MAX, complete);
+  if (f.first.length || f.size > kMaxFileBytes) {
+    if (auto s = Discard(id, f, 0, f.Blocks()); !s.ok()) return s;
+  }
+  return t_.Drop(kInodes, id);
 }
 }  // namespace neofs

@@ -236,6 +236,87 @@ void Mixed(Client& sdk, unsigned rounds) {
   std::printf("range-checks %lu\n", checked_ranges);
   std::printf("mix %lu %lu\n", total, reads.load());
 }
+constexpr char kRetire[] = "retire";
+constexpr char kAlias[] = "retire-alias";
+constexpr char kSurvivor[] = "surviving-link";
+
+// Sparse writes deliberately prevent coalescing. Hold the last handle across
+// unlink and name reuse. Stop the owner only after a *partial* committed edit.
+void InterruptReap(Client& sdk) {
+  constexpr uint64_t runs = 4096;
+  constexpr uint64_t stride = 2 * kMaxFileBytes;
+  const std::string block(kMaxFileBytes, 'v');
+  uint16_t shard;
+  OK(sdk.ShardFor("/", kRetire, shard));
+  Entry old, replacement;
+  OK(sdk.CreateFile("/", kRetire, old));
+  FileHandle h;
+  OK(sdk.OpenFile("/", kRetire, h));
+  for (uint64_t base = 0; base < runs; base += kMaxBatch) {
+    std::array<WriteRange, kMaxBatch> writes;
+    for (size_t i = 0; i < writes.size(); ++i) writes[i] = {(base + i) * stride, block};
+    OK(sdk.MultiPWrite(h, writes));
+  }
+  OK(sdk.FSync(h));
+  OK(sdk.Link("/", kAnchor, "/", kSurvivor));
+  OK(sdk.Link("/", kRetire, "/", kAlias));
+  OK(sdk.Unlink("/", kRetire));
+  OK(sdk.CreateFile("/", kRetire, replacement, Pattern(7, 0, kMaxFileBytes)));
+  CHECK(replacement.inode != old.inode);
+  OK(sdk.Unlink("/", kAlias));
+  std::string out;
+  OK(sdk.PRead(h, (runs - 1) * stride, kMaxFileBytes, out));
+  CHECK(out == block);
+  Stats before;
+  OK(sdk.GetStats(shard, before));
+  CHECK(!before.pending_unlinks);
+  OK(sdk.CloseFile(h));
+  const auto deadline = Clock::now() + std::chrono::seconds(30);
+  while (Clock::now() < deadline) {
+    Stats current;
+    OK(sdk.GetStats(shard, current));
+    if (current.pending_unlinks == 1 && current.data_live_bytes < before.data_live_bytes) {
+      const auto released = before.data_live_bytes - current.data_live_bytes;
+      CHECK(released < runs * (kMaxFileBytes + kDataHeader));
+      std::printf("paused %u %lu\n", shard, released);
+      std::fflush(stdout);
+      // A missed crash is a failed test. No client mutation can finish GC.
+      std::getchar();
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(false);
+}
+
+void CheckSurvivors(Client& sdk) {
+  Missing(sdk, kAlias);
+  Entry anchor, link;
+  OK(sdk.Stat("/", kAnchor, anchor));
+  OK(sdk.Stat("/", kSurvivor, link));
+  CHECK(anchor.inode == link.inode && anchor.nlink == 2 && link.nlink == 2);
+  Verify(sdk, kSurvivor, 0, kSize);
+  Verify(sdk, kRetire, 7, kMaxFileBytes);
+}
+
+void VerifySurvivors(Client& sdk) {
+  CheckSurvivors(sdk);
+  // Keep both sentinels alive until the former owner's queue has drained.
+  const auto deadline = Clock::now() + std::chrono::seconds(30);
+  for (uint16_t shard : {0, 1}) {
+    for (;;) {
+      Stats s;
+      OK(sdk.GetStats(shard, s));
+      if (!s.pending_unlinks) break;
+      CHECK(Clock::now() < deadline);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  CheckSurvivors(sdk);
+  OK(sdk.Unlink("/", kSurvivor));
+  OK(sdk.Unlink("/", kRetire));
+}
+
 void Drain(Client& sdk, bool cold) {
   auto started = Clock::now();
   auto until = started + std::chrono::seconds(cold ? 5 : 180);
@@ -289,7 +370,12 @@ int Streams(int argc, char** argv) {
     Interrupt(sdk);
   else if (mode == "mix")
     Mixed(sdk, std::stoul(argv[3]));
-  else if (mode == "drain" || mode == "verify")
+  else if (mode == "retire")
+    InterruptReap(sdk);
+  else if (mode == "survivors") {
+    VerifySurvivors(sdk);
+    Drain(sdk, false);
+  } else if (mode == "drain" || mode == "verify")
     Drain(sdk, mode == "verify");
   else
     CHECK(false);

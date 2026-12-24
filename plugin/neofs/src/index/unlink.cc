@@ -4,7 +4,7 @@
 
 namespace neofs {
 constexpr size_t kInlineUnlinkLimit = 1u << 20;
-constexpr size_t kReapLimit = 256;
+constexpr size_t kReapExtents = 256;
 static Status InvalidRetirement() { return Error(KYTESTORE_CORRUPTION); }
 
 // The caller removes exactly one directory entry in the same private edit.
@@ -52,7 +52,7 @@ Status FileSystem::TryRetire(Tables& t, Inode id, File& f) {
 
 // The surviving mappings are the cursor. Drop them and release their usage
 // together. A restart can only see whole committed slices. The queue row
-// disappears in the same edit as the first block and the inode itself.
+// disappears in the same edit as the last mapping and the inode itself.
 Status FileSystem::ReapFile(bool& changed) {
   Inode id;
   uint64_t size;
@@ -68,8 +68,9 @@ Status FileSystem::ReapFile(bool& changed) {
     size = d.U64();
     if (!d.Done()) return InvalidRetirement();
   }
-  // Very small experimental metadata segments may need a narrower edit.
-  for (size_t limit = kReapLimit; limit; limit /= 2) {
+  // Stage checks the actual WAL budget. A rejected edit is private, so a
+  // smaller attempt can start again from the same committed mappings.
+  for (size_t limit = kReapExtents; limit; limit /= 2) {
     Tables t(journal_);
     Files files(t, data_, config_.inlined_filesize_upper_limit);
     File file;

@@ -276,6 +276,43 @@ void Pins() {
   CHECK(src.Check(Result::Corrupt).inode == handle.inode);
 }
 
+// A stale queue entry alone must never authorize a release. Build well-framed
+// WALs to test both the offline checker and a new owner after replay.
+void RetirementGuards() {
+  enum class Damage { Linked, Pinned, WrongSize };
+  constexpr uint64_t offset = 2u << 20;
+  for (auto damage : {Damage::Linked, Damage::Pinned, Damage::WrongSize}) {
+    Owner o;
+    auto id = o.Call({Op::Create, kRoot, "live"}).entries.at(0).inode;
+    o.Call({Op::PWrite, kRoot, "live", offset, "kept"});
+    OpenToken h;
+    if (damage == Damage::Pinned)
+      CHECK(DecodeHandle(o.Call({Op::OpenFile, kRoot, "live", 0, {}, kOpenReader}).data, h));
+    if (damage == Damage::Linked) o.Call({Op::Link, kRoot, "live", kRoot, "alias"});
+    o.Call({Op::Unlink, kRoot, "live"});
+    o.fs.reset();
+    Edit(o.disk, o.config, [&](Tables& t) {
+      Encoder e;
+      e.U64(offset + 4 + (damage == Damage::WrongSize));
+      OK(t.Put(kRetiredFiles, id, 0, std::move(e.bytes)));
+    });
+    Offline src(o.disk);
+    CHECK(src.Check(Result::Corrupt).inode == id);
+    o.Restart();
+    auto images = src.Images();
+    o.Call({Op::Maintain}, KYTESTORE_CORRUPTION);
+    CHECK(images == src.Images());
+    if (damage == Damage::WrongSize) continue;
+    Request read{Op::PRead, kRoot, "alias", offset, "", 4};
+    if (damage == Damage::Pinned) {
+      read.direct = true;
+      read.parent = h.inode;
+      read.token = h.token;
+    }
+    CHECK(o.Call(read).data == "kept");
+  }
+}
+
 void ColdReplay() {
   Owner o;
   o.config.cache_pages = 4096;
@@ -299,5 +336,6 @@ int main() {
   neofs::test::NamespaceDamage();
   neofs::test::CrossShard();
   neofs::test::Pins();
+  neofs::test::RetirementGuards();
   neofs::test::ColdReplay();
 }

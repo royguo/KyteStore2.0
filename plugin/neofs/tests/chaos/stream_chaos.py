@@ -20,12 +20,19 @@ def exercise_streams(args, work, env, cluster, owners, start, event, diagnostics
                     cluster.check_live()
                     if any(owner.poll() is not None for owner in owners.values()):
                         raise RuntimeError(f"unexpected owner exit during {mode}")
-                    if mode in ("abandon", "resume", "interrupt") and not paused:
+                    if mode in ("abandon", "resume", "interrupt", "retire") and not paused:
                         for line in path.read_text().splitlines():
                             if not line.startswith("paused "):
                                 continue
                             paused = True
                             shard = int(line.split()[1])
+                            if mode == "retire":
+                                owners[shard].kill()
+                                p.kill()
+                                owners[shard].wait(timeout=5)
+                                p.wait(timeout=5)
+                                event(mode, shard=shard, released_bytes=int(line.split()[2]))
+                                return
                             event(mode, shard=shard, uploaded_bytes=2 << 20)
                             if mode == "abandon":
                                 p.kill()
@@ -43,8 +50,8 @@ def exercise_streams(args, work, env, cluster, owners, start, event, diagnostics
                             # The paused SDK checks its own cached route before resuming.
                             p.stdin.write(b"\n")
                             p.stdin.flush()
-                    time.sleep(0.005 if mode == "interrupt" and not paused else 0.1)
-                if p.returncode != 0 or (mode in ("abandon", "resume", "interrupt") and not paused):
+                    time.sleep(0.005 if mode in ("interrupt", "retire") and not paused else 0.1)
+                if p.returncode != 0 or (mode in ("abandon", "resume", "interrupt", "retire") and not paused):
                     raise RuntimeError(f"{mode} failed, exit={p.returncode}, trace={path.read_text()[-400:]}")
                 diagnostics()
                 for line in path.read_text().splitlines():
@@ -71,13 +78,18 @@ def exercise_streams(args, work, env, cluster, owners, start, event, diagnostics
         run("interrupt")
     run("mix", max(120, 12 * args.stream_rounds))
     run("drain", 200)
+    if args.interrupt_reap:
+        run("retire")
     # No open clients or in-memory catalog may be needed for verification.
     for owner in owners.values():
-        owner.kill()
-        owner.wait(timeout=5)
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=5)
     time.sleep(OUTAGE_SECONDS)
-    inspect("before_restart")
+    inspect("during_reap" if args.interrupt_reap else "before_restart")
     for shard in (0, 1):
         start(shard)
+    if args.interrupt_reap:
+        run("survivors", 200)
     run("verify")
     event("stream-complete", rounds=args.stream_rounds)
