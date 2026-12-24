@@ -94,11 +94,16 @@ Status ChunkControl::ApplyWork(const Call& call, const ReplicaWork& work, WorkEv
   if (trim) {
     std::vector<kytestore_page_range_t> ranges;
     ranges.reserve(trim->ranges.size());
+    uint64_t previous = 0;
     for (const auto& r : trim->ranges) {
       constexpr auto n = kytestore::protocol::kReclaimClusterPages;
-      if (!r.count || r.count > UINT64_MAX - r.first || (r.first + 1) % n || r.count % n)
+      constexpr uint64_t limit = UINT64_MAX / kytestore::protocol::kPayloadBytes;
+      if (r.first > limit || r.count > limit - r.first)
+        return {KYTESTORE_OUT_OF_RANGE, "trim range exceeds addressable payload"};
+      if (!r.count || r.first < previous || (r.first + 1) % n || r.count % n)
         return {KYTESTORE_CONFLICT, "partial cluster in MS trim ticket"};
       ranges.push_back({r.first, r.count});
+      previous = r.first + r.count;
     }
     s = disk->TrimClusters(slot.unit_chunk_id, slot.unique_id, ranges);
     if (!s.ok()) return s;

@@ -7,6 +7,7 @@
 #include "protocol/chunk_rpc.h"
 #include "protocol/control_listener.h"
 #include "protocol/control_socket.h"
+#include "protocol/trim_ranges.h"
 
 namespace kytestore::tests::physical_receipt_fault {
 using namespace kyte::meta;
@@ -97,23 +98,28 @@ class Disk {
         ++reads;
         std::lock_guard lock(mutex_);
         if (change_after_read.exchange(false)) ++info_.chunk_journal_sn;
+      } else if (op == wire::Operation::TrimRanges) {
+        // A single request binds the UID and both disjoint runs, even on replay.
+        const uint64_t n = protocol::kReclaimClusterPages;
+        std::array<wire::TrimFrame::Pair, 2> ranges;
+        assert(id == 3 && C::Decode(h, S::Offset) == 2 && C::Decode(h, S::Length) == sizeof(ranges));
+        assert(ControlSocket::Transfer(fd, {reinterpret_cast<char*>(ranges.data()), sizeof(ranges)}, false, deadline));
+        assert(
+            (wire::TrimFrame::Decode(ranges) == std::vector<protocol::DiscardedPages>{{n - 1, n}, {3 * n - 1, 2 * n}}));
+        const auto uid = C::Decode(h, S::UniqueId);
+        if (uid == 31)
+          C::Encode(reply, S::OperationOrStatus, KYTESTORE_CONFLICT);
+        else {
+          assert(uid == 32);
+          if (++trims == 1) C::Encode(reply, S::OperationOrStatus, KYTESTORE_NO_SPACE);
+        }
       } else {
         wire::InstanceFields instance{};
         assert(
             ControlSocket::Transfer(fd, {reinterpret_cast<char*>(instance.data()), instance.size()}, false, deadline));
-        if (op == wire::Operation::Trim) {
-          assert(C::Decode(instance, wire::InstanceSlot::UniqueId) == 32);
-          const auto n = ++trims;
-          const uint64_t page = protocol::kPayloadBytes;
-          const bool second = n % 2 == 0;
-          assert(id == 3 && C::Decode(h, S::Offset) == (second ? 7 : 1) * page &&
-                 C::Decode(h, S::Length) == (second ? 2 : 1) * page);
-          if (n == 2) C::Encode(reply, S::OperationOrStatus, KYTESTORE_NO_SPACE);
-        } else {
-          assert(op == wire::Operation::Delete && id == 1);
-          assert(C::Decode(instance, wire::InstanceSlot::UniqueId) == 31);
-          ++deletes;
-        }
+        assert(op == wire::Operation::Delete && id == 1);
+        assert(C::Decode(instance, wire::InstanceSlot::UniqueId) == 31);
+        ++deletes;
       }
       C::Encode(reply, S::Length, body.size());
       C::Encode(reply, S::Crc, kyte::v2::local::ExtendCrc32c(C::HeaderCrc(reply), body));
@@ -165,12 +171,16 @@ static void RepairAndTrim(Disk& disk, ChunkControl& control, const Call& call, R
   assert(control.ApplyWork(call, work, evidence).code == KYTESTORE_OUT_OF_RANGE && !disk.trims);
   work.action = TrimDecision{9, {{1, 1}, {7, 2}}};
   assert(control.ApplyWork(call, work, evidence).code == KYTESTORE_CONFLICT && !disk.trims);
+  constexpr uint64_t n = protocol::kReclaimClusterPages;
+  work.target.replica.unique_id = 31;
+  work.action = TrimDecision{9, {{n - 1, n}, {3 * n - 1, 2 * n}}};
+  assert(control.ApplyWork(call, work, evidence).code == KYTESTORE_CONFLICT && !disk.trims);
   work.target.replica.unique_id = 32;
-  info.capacity = info.length = info.final_size = info.readable_end = 10 * protocol::kPayloadBytes;
+  info.capacity = info.length = info.final_size = info.readable_end = 6 * n * protocol::kPayloadBytes;
   disk.SetInfo(info);
-  assert(control.ApplyWork(call, work, evidence).code == KYTESTORE_NO_SPACE && disk.trims == 2);
+  assert(control.ApplyWork(call, work, evidence).code == KYTESTORE_NO_SPACE && disk.trims == 1);
   assert(std::holds_alternative<std::monostate>(evidence));
-  assert(control.ApplyWork(call, work, evidence).ok() && disk.trims == 4);
+  assert(control.ApplyWork(call, work, evidence).ok() && disk.trims == 2);
   const auto& receipt = std::get<UnitWorkReceipt>(evidence);
   assert(receipt.durable && receipt.decision_revision == 9 && receipt.target.replica.unique_id == 32);
 }
