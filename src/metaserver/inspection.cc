@@ -43,7 +43,8 @@ Status InspectionPage::Mappings(Transaction& tx, const BlobInspection& q) {
   const auto valid = [&](const GroupRecord& g, uint64_t group, GroupState phase) {
     const auto& p = g.chunk.plan;
     return g.blob.high == q.cluster && g.blob.low == id && g.state == phase && p.key.chunk_id == group &&
-           BlobValidation::ValidatePlan(p, state).ok() && g.observations.size() <= p.replicas.size() &&
+           ((phase == GroupState::Sealed && g.chunk.Hole()) || BlobValidation::ValidatePlan(p, state).ok()) &&
+           g.observations.size() <= p.replicas.size() &&
            (!g.chunk.uaw || g.chunk.uaw->units.size() == p.replicas.size());
   };
   // A check-in can extend EOF without changing map_version. Include both in the

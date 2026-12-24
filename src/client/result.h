@@ -21,7 +21,7 @@ enum class Code : std::int32_t {
 inline constexpr const char* CodeName(Code code) noexcept {
   return kytestore_status_label(static_cast<kytestore_status_t>(code));
 }
-inline constexpr size_t kStatusCodeCount = static_cast<size_t>(Code::kNamespaceNotFound) + 1;
+inline constexpr size_t kStatusCodeCount = static_cast<size_t>(Code::kRangeDiscarded) + 1;
 inline constexpr bool IsValidCode(uint64_t value) noexcept { return value < kStatusCodeCount; }
 inline Code IoCode(int error) {
   if (error < 0) error = -error;

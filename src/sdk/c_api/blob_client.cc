@@ -615,6 +615,16 @@ kytestore_blob_status_t kytestore_blob_stat(kytestore_blob_client_t* client, kyt
   });
 }
 
+kytestore_blob_status_t kytestore_blob_discard(kytestore_blob_client_t* client, kytestore_blob_id_t id,
+                                               const kytestore_blob_range_t* ranges, size_t count) {
+  if (!ranges || !count || count > KYTESTORE_BLOB_DISCARD_MAX_RANGES) return BlobClient::Invalid;
+  for (size_t i = 0; i < count; ++i)
+    if (!ranges[i].length || ranges[i].length > UINT64_MAX - ranges[i].offset) return BlobClient::Invalid;
+  return BlobClient::Metadata(client, id, [&](auto& directory) {
+    return directory.Discard(id, {ranges, ranges + count});
+  });
+}
+
 kytestore_blob_status_t kytestore_blob_truncate(kytestore_blob_client_t* client, kytestore_blob_id_t id, uint64_t end) {
   return BlobClient::Metadata(client, id, [&](auto&) -> kytestore::Status {
     if (auto handle = client->runtime->sessions.Find(id)) {

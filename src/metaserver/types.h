@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -14,6 +15,7 @@
 
 namespace kyte::meta {
 using kytestore::BlobId;
+using kytestore::BlobRange;
 using kytestore::RenameMode;
 using kytestore::ReplicaType;
 using kytestore::Status;
@@ -140,6 +142,12 @@ struct SealedChunk {
   std::optional<UawProgress> uaw;  // Proof for a sealed partial UAW stripe.
   // The stored mask records EOF coverage. Published views also apply health and MS isolation.
   uint64_t eligible_slots = UINT64_MAX;  // Slots covering the published extent, one bit per physical slot.
+  static constexpr size_t kMaxRanges = 1024;
+  std::vector<BlobRange> discarded;  // Sorted disjoint byte ranges relative to this Group.
+  bool Hole() const noexcept {
+    return plan.replica_type == ReplicaType::Replica && plan.replicas.empty() && mapped_length &&
+           discarded.size() == 1 && discarded.front().offset == 0 && discarded.front().length == mapped_length;
+  }
 };
 
 struct OpenTail {
@@ -245,6 +253,7 @@ struct ReadGroup {
   uint64_t eligible_slots = UINT64_MAX;  // Bitmask of readable physical slots.
 };
 struct ReadMapBlock {
+  std::vector<BlobRange> discarded;  // Absolute intersections with mapped Groups. Empty for ordinary reads.
   // A block can name at most 128 * 64 distinct disks, even on a large cluster.
   static constexpr size_t kMaxGroups = 128;
   std::vector<ReadGroup> groups;    // Groups in Blob offset order.
@@ -256,6 +265,9 @@ struct ReadMapBlock {
   std::vector<uint16_t> target_indices;  // Indices into targets, parallel to chunk_ids.
 };
 struct ReadSlice {
+  std::span<const BlobRange> discarded;  // Borrowed from the block or the writer's historical Group.
+  bool Discarded(uint64_t at, uint64_t bytes) const noexcept;
+
   const kytestore::ChunkServerTarget* target = nullptr;      // Borrowed disk identity for the direct read.
   const kytestore::ChunkServerEndpoint* endpoint = nullptr;  // Borrowed address of that disk.
   uint64_t chunk_id = 0;                                     // Physical Chunk to read.
@@ -461,7 +473,8 @@ enum class MutationMethod {
   RenameNamespace,
   SoftDeleteNamespace,
   ChangeLease,
-  ChangeLeaseHeads
+  ChangeLeaseHeads,
+  DiscardBlob
 };
 
 struct OperationQuery {

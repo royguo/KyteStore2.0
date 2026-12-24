@@ -1098,6 +1098,43 @@ class Cluster {
     assert(receipt.offset == 7 && receipt.length == 1);
     Ok(next.Close());
     FreshRead(id, "old-new!");
+    const BlobRange obsolete{3, 1};
+    Decision<AdoptedEnd> ignored;
+    assert(peer.DiscardBlob({call, {id.low, 918}}, id, old.map_version, {&obsolete, 1}, ignored).code ==
+           KYTESTORE_CONFLICT);
+    FreshRead(id, "old-new!");
+    assert(sdk_.DiscardBlob(id, UINT64_MAX, 1).code == KYTESTORE_INVALID_ARGUMENT);
+    assert(sdk_.DiscardBlob(id, 1, 0).code == KYTESTORE_INVALID_ARGUMENT);
+    assert(sdk_.DiscardBlob(id, {{1, 1}, {7, 2}}).code == KYTESTORE_OUT_OF_RANGE);
+    FreshRead(id, "old-new!");
+    Ok(sdk_.DiscardBlob(id, {{5, 1}, {1, 1}, {4, 1}, {4, 2}}));
+    Ok(sdk_.DiscardBlob(id, 4, 1));
+    BlobHandle snapshot;
+    Ok(sdk_.OpenBlob(id, BlobOpenMode::ReadOnly, snapshot));
+    char data[16]{};
+    size_t got = 10;
+    assert(snapshot.PRead(0, data, 2, got).code == KYTESTORE_RANGE_DISCARDED && !got);
+    BlobReadRange requests[] = {{0, data, 1}, {1, data + 1, 1}, {2, data + 2, 2}, {3, data + 4, 3}, {6, data + 7, 2}};
+    assert(snapshot.MultiPRead(requests, 5).code == KYTESTORE_RANGE_DISCARDED);
+    assert(data[0] == 'o' && requests[0].bytes_read == 1 && requests[2].bytes_read == 2 &&
+           std::string_view(data + 2, 2) == "d-" && std::string_view(data + 7, 2) == "w!");
+    for (auto i : {1, 3}) assert(!requests[i].bytes_read && requests[i].status.code == KYTESTORE_RANGE_DISCARDED);
+    Ok(snapshot.Close());
+    Ok(sdk_.DiscardBlob(id, 0, 8));
+    BlobHandle empty;
+    Ok(sdk_.OpenBlob(id, BlobOpenMode::ReadOnly, empty));
+    assert(empty.PRead(7, data, 1, got).code == KYTESTORE_RANGE_DISCARDED && !got);
+    Ok(empty.Close());
+    Ok(sdk_.TruncateBlob(id, 2));
+    BlobHandle appended;
+    OpenWriterWithRetry(id, appended);
+    Write(appended, "next", 2);
+    Ok(appended.Close());
+    BlobHandle reopened;
+    Ok(sdk_.OpenBlob(id, BlobOpenMode::ReadOnly, reopened));
+    Read(reopened, 2, "next");
+    assert(reopened.PRead(1, data, 2, got).code == KYTESTORE_RANGE_DISCARDED && !got);
+    Ok(reopened.Close());
     Ok(sdk_.DeleteBlob(id));
   }
 

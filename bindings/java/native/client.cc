@@ -358,6 +358,22 @@ JNIEXPORT void JNICALL Java_io_kytestore_Native_truncate(JNIEnv* env, jclass, jl
                                                          jlong length) {
   Check(env, kytestore_blob_truncate(Client(peer), Id(high, low), length));
 }
+JNIEXPORT void JNICALL Java_io_kytestore_Native_discard(JNIEnv* env, jclass, jlong peer, jlong high, jlong low,
+                                                        jlongArray input) {
+  const auto n = input ? env->GetArrayLength(input) : 0;
+  if (!n || n % 2 || n > 2 * KYTESTORE_BLOB_DISCARD_MAX_RANGES) {
+    Check(env, {KYTESTORE_INVALID_ARGUMENT, 0});
+    return;
+  }
+  std::array<jlong, 2 * KYTESTORE_BLOB_DISCARD_MAX_RANGES> words;
+  env->GetLongArrayRegion(input, 0, n, words.data());
+  if (env->ExceptionCheck()) return;
+  std::array<kytestore_blob_range_t, KYTESTORE_BLOB_DISCARD_MAX_RANGES> ranges;
+  for (jsize i = 0; i < n; i += 2)
+    ranges[i / 2] = {static_cast<uint64_t>(words[i]), static_cast<uint64_t>(words[i + 1])};
+  Check(env, kytestore_blob_discard(Client(peer), Id(high, low), ranges.data(), n / 2));
+}
+
 JNIEXPORT jlong JNICALL Java_io_kytestore_Native_ftruncate(JNIEnv* env, jclass, jlong peer, jlong high, jlong low,
                                                            jlong before) {
   uint64_t first{};

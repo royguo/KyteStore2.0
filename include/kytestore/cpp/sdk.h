@@ -520,6 +520,14 @@ class Sdk {
   Status FTruncateBlob(BlobId id, uint64_t before_offset, uint64_t& first_valid_offset) const {
     return detail::BlobStatus(kytestore_blob_ftruncate(client_, id, before_offset, &first_valid_offset));
   }
+  // Discard keeps the append offset. Reopen readers to observe the new map.
+  Status DiscardBlob(BlobId id, uint64_t offset, uint64_t length) const {
+    const BlobRange range{offset, length};
+    return detail::BlobStatus(kytestore_blob_discard(client_, id, &range, 1));
+  }
+  Status DiscardBlob(BlobId id, const std::vector<BlobRange>& ranges) const {
+    return detail::BlobStatus(kytestore_blob_discard(client_, id, ranges.data(), ranges.size()));
+  }
   Status DeleteBlob(BlobId id) const { return detail::BlobStatus(kytestore_blob_delete(client_, id)); }
 
  private:

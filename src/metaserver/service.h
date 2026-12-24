@@ -85,6 +85,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
   Status GetTailCutGuard(const Call&, BlobId, TailCutGuard&) override;
   Status TruncateBlob(const Mutation&, BlobId, uint64_t new_length, TailCutGuard, Decision<AdoptedEnd>&) override;
   Status Truncate(const Mutation&, BlobId, uint64_t, const TailCutAuthority&, ResizeReply<AdoptedEnd>&);
+  Status DiscardBlob(const Mutation&, BlobId, uint64_t version, std::span<const BlobRange>, Decision<AdoptedEnd>&);
   Status FTruncate(const Mutation&, BlobId, uint64_t, ResizeReply<RetainedStart>&);
   Status FTruncateBlob(const Mutation&, BlobId, uint64_t before_offset, Decision<RetainedStart>&) override;
   Status QueryOperation(const Call&, const OperationQuery&, OperationState&) override;
@@ -149,7 +150,7 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
     OperationValue value;     // Result to persist for replay.
     bool pending = false;     // Deferred decision awaiting completion.
     uint64_t fence_blob = 0;  // Local ID of a displaced writer to fence. Zero uses the operation's own Blob.
-      std::vector<GroupSealNotice> notices;  // First delivery from the committed transaction attempt only.
+    std::vector<GroupSealNotice> notices;  // First delivery from the committed transaction attempt only.
   };
   using Action = std::function<Status(Transaction&, Change&)>;
   using Before = std::function<Status()>;                  // External work after returning the preflight connection.
@@ -267,6 +268,8 @@ class Service final : public BlobMetadataClient, public MaintenanceClient, publi
     ChunkKey key{};    // Bound group identity.
     uint64_t end = 0;  // Exclusive extent boundary in bytes.
   };
+  void ReplaceWithHole(Transaction&, GroupRecord&);
+  void ClipGroup(Transaction&, GroupRecord&, uint64_t keep);
   void Cut(Transaction&, BlobRecord&, uint64_t end);
   void FinishPending(Transaction&, BlobRecord&);
   void RemoveBinding(Transaction&, BlobRecord&, const StoreKey& name, const StoreKey& operation, Change&);

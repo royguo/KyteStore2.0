@@ -46,7 +46,8 @@ enum class Table : uint8_t {
   NamedLease = 25,     // Named resource lease and fenced pointer, scoped by business namespace.
   LeaseHead = 26,      // (namespace, slot ID, directory) -> parent grant and persistent pointer.
   LeaseRenewal = 27,   // (namespace, resource) -> last accepted heartbeat for one named lease.
-  Last = LeaseRenewal  // Highest durable catalog table tag.
+  PendingTrim = 28,    // Group ID -> seal revision with newly disposable whole Clusters.
+  Last = PendingTrim   // Highest durable catalog table tag.
 };
 struct StoreKey {
   Table table;         // Logical MS table determining key interpretation.

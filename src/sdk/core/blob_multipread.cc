@@ -195,7 +195,14 @@ class BlobIo::MultiReadPass {
   Group* Locate(size_t index, uint64_t at, size_t left) {
     for (size_t i = 0; i < group_count_; ++i) {
       auto& g = groups_[i];
-      if (at >= g.slice.group_start && at < g.slice.group_end) return &g;
+      if (at >= g.slice.group_start && at < g.slice.group_end) {
+        // A previous item in this Group may have been entirely live.
+        if (!g.slice.discarded.empty() && g.slice.Discarded(at, left)) {
+          Fail(index, {KYTESTORE_RANGE_DISCARDED, KYTESTORE_OK}, std::nullopt);
+          return nullptr;
+        }
+        return &g;
+      }
     }
     if (group_count_ == groups_.size()) return nullptr;
     auto& g = groups_[group_count_];

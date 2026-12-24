@@ -3,7 +3,9 @@
 #include <iostream>
 #include <thread>
 
+#include "metaserver/gc/ranges.h"
 #include "metaserver/metaserver.h"
+#include "metaserver/record_format.h"
 #include "protocol/uaw_redo.h"
 #include "ut/common/metaserver_fixture.h"
 
@@ -481,6 +483,98 @@ struct Cases {
     assert(map.info.first == 12300 && map.info.eof == 12301 && !map.Locate(12299, 1).target);
     Ok(f.b->GetChunks(f.call, id, {12300, 1}, view));
     assert(view.chunks.size() == 1 && view.chunks[0].mapped_length == 1 && view.chunks[0].seal_length == 2);
+  }
+  static void DiscardContract() {
+    Fixture f;
+    const auto id = Create(f, "sparse");
+    auto w = Open(f, id, Session(f).session_id);
+    auto current = w.view.state.open_tail->plan;
+    WriterProgress p{Position(w)};
+    std::vector<uint64_t> ids;
+    Decision<AdoptedEnd> result;
+    const BlobRange one{0, 1};
+    assert(f.b->DiscardBlob(f.Mut(), id, f.Guard(id).map_version, {&one, 1}, result).code == KYTESTORE_BUSY);
+    for (unsigned i = 0; i < 18; ++i) {
+      ids.push_back(current.key.chunk_id);
+      p.tail = f.chunks.Write(current, "abcd");
+      if (i == 17) break;
+      auto next = Rotate(f, p, current.key);
+      p.position = {w.owner, next.map_version, next.old_adopted_end};
+      current = next.active;
+    }
+    Ok(f.a->CloseWriter(f.Mut(), p, result));
+    Ok(f.Pump());
+    const auto v = f.Guard(id).map_version;
+    const BlobRange all{0, 72};
+    assert(f.a->DiscardBlob(f.Mut(), id, v, {&all, 1}, result).code == KYTESTORE_REQUEST_TOO_LARGE);
+    assert(f.Guard(id).map_version == v);
+    BlobReadMap map;
+    Ok(f.b->OpenRead(f.call, id, map));
+    for (size_t i = 0; i < ids.size(); ++i) assert(map.Locate(i * 4, 1).group_id == ids[i]);
+    const BlobRange intervals[] = {{6, 3}, {2, 3}, {3, 4}, {10, 1}};
+    auto m = f.Mut();
+    f.faults.Once("ms.store.before_commit", KYTESTORE_UNAVAILABLE);
+    assert(f.a->DiscardBlob(m, id, v, intervals, result).code == KYTESTORE_UNAVAILABLE);
+    assert(f.Guard(id).map_version == v);
+    f.faults.Once("ms.store.after_commit", KYTESTORE_OUTCOME_UNKNOWN);
+    assert(f.b->DiscardBlob(m, id, v, intervals, result).code == KYTESTORE_OUTCOME_UNKNOWN);
+    f.Restart();
+    Ok(f.a->DiscardBlob(m, id, v, intervals, result));
+    assert(f.Guard(id).map_version == v + 1);
+    assert(f.a->DiscardBlob(f.Mut(), id, v, {&one, 1}, result).code == KYTESTORE_CONFLICT);
+    Ok(f.b->DiscardBlob(f.Mut(), id, v + 1, intervals, result));
+    assert(f.Guard(id).map_version == v + 1);
+    Ok(f.b->OpenRead(f.call, id, map));
+    assert(map.Valid(id) && map.info.eof == 72 && map.info.first == 0);
+    assert(map.Locate(4, 1).group_id != ids[1] && !map.Locate(4, 1).target);
+    for (size_t at = 0; at < 72; ++at) {
+      const auto slice = map.Locate(at, 1);
+      assert(slice.Discarded(at, 1) == ((at >= 2 && at < 9) || at == 10));
+    }
+    auto broken = map;
+    broken.blocks[0].discarded.clear();
+    assert(!broken.Valid(id));
+    RowWriter encoded;
+    encoded(map.blocks[0]);
+    RowReader decoder(encoded.data);
+    ReadMapBlock decoded;
+    decoder(decoded);
+    assert(decoded.discarded.size() == 4 && decoder.bytes.empty());
+    Ok(f.Pump());
+    for (size_t i = 0; i < ids.size(); ++i) assert(f.chunks.units.contains({ids[i], 0}) == (i != 1));
+    // Cutting the last remaining live byte from a partially discarded Group makes a hole.
+    Ok(f.a->TruncateBlob(f.Mut(), id, 9, f.Guard(id), result));
+    Ok(f.b->OpenRead(f.call, id, map));
+    assert(map.Valid(id) && map.info.eof == 9 && !map.Locate(8, 1).target && map.Locate(0, 1).target);
+    Ok(f.a->DiscardBlob(m, id, v, intervals, result));
+    Ok(f.Pump());
+    assert(f.chunks.units.contains({ids[0], 0}) && !f.chunks.units.contains({ids[2], 0}));
+    Ok(f.a->TruncateBlob(f.Mut(), id, 5, f.Guard(id), result));
+    Ok(f.b->OpenRead(f.call, id, map));
+    assert(map.Valid(id) && map.info.eof == 5 && !map.Locate(4, 1).target);
+    const auto ec = Create(f, "ec-discard", ReplicaType::EcUaw);
+    assert(f.b->DiscardBlob(f.Mut(), ec, f.Guard(ec).map_version, {&one, 1}, result).code == KYTESTORE_UNSUPPORTED);
+  }
+
+  static void ClusterProjection() {
+    using namespace kytestore::protocol;
+    constexpr auto n = kReclaimClusterPages, bytes = n * kPayloadBytes;
+    const auto first = (n - 1) * kPayloadBytes;
+    SealedChunk c;
+    c.plan.capacity_bytes = c.mapped_length = c.seal_length = bytes * 5;
+    c.plan.replicas.resize(1);
+    c.discarded = {{first + 1, bytes - 1}, {0, first}};
+    assert(DiscardRanges::Clusters(c).empty());
+    c.discarded.push_back({first, 1});
+    DiscardRanges::Merge(c.discarded);
+    assert((DiscardRanges::Clusters(c) == std::vector<DiscardedPages>{{n - 1, n}}));
+    c.discarded = {{first, bytes - 1}};
+    c.mapped_length = first + bytes - 1;
+    assert((DiscardRanges::Clusters(c) == std::vector<DiscardedPages>{{n - 1, 4 * n}}));
+    c.seal_length = first + bytes;
+    assert(DiscardRanges::Clusters(c).empty());  // Exact last page must still survive.
+    c.seal_length++;
+    assert((DiscardRanges::Clusters(c) == std::vector<DiscardedPages>{{n - 1, n}}));
   }
   static void OwnedRangeRelease() {
     Fixture f;
@@ -1912,6 +2006,8 @@ int Entry(int, char**) {
   PrivateGroupContract();
   Fixture replicated;
   ReplicaContract(replicated);
+  Cases::ClusterProjection();
+  Cases::DiscardContract();
   Cases::OwnedRangeRelease();
   Cases::RetiredSuffix();
   Cases::DelayedCutOnActiveGroup();

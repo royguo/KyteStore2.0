@@ -13,6 +13,10 @@ inline constexpr std::size_t kPageWriteSeqOffset = sizeof(uint32_t) + sizeof(uin
 inline constexpr std::size_t kHeaderBytes = kPageWriteSeqOffset + sizeof(uint64_t);
 inline constexpr std::size_t kPayloadBytes = kPageBytes - kHeaderBytes;
 
+// The header occupies physical page zero. Managed reclamation excludes both it and
+// the final data page, which is needed to recover the sealed length.
+inline constexpr uint64_t kReclaimClusterBytes = 1ULL << 20;
+inline constexpr uint64_t kReclaimClusterPages = kReclaimClusterBytes / kPageBytes;
 struct DiscardedPages {
   uint64_t first = 0;  // First complete data-page index discarded.
   uint64_t count = 0;  // Number of consecutive discarded pages.

@@ -384,6 +384,32 @@ public final class BlobClient implements AutoCloseable {
             return new NamespaceUsage(bytes[0], bytes[1]);
         });
     }
+    /** Half-open range of bytes relative to the start of a Blob. */
+    public record BlobRange(long offset, long length) {
+        public BlobRange {
+            nonnegative(offset);
+            if (length <= 0 || length > Long.MAX_VALUE - offset)
+                throw new IllegalArgumentException("invalid discard range");
+        }
+    }
+
+    public void discard(BlobId id, long offset, long length) {
+        discard(id, List.of(new BlobRange(offset, length)));
+    }
+
+    /** Discard sealed replicated data atomically. Reopen readers to see the new map. */
+    public void discard(BlobId id, List<BlobRange> ranges) {
+        if (ranges.isEmpty() || ranges.size() > 256)
+            throw new IllegalArgumentException("expected 1 to 256 ranges");
+        long[] pairs = new long[2 * ranges.size()];
+        int n = 0;
+        for (var range : ranges) {
+            pairs[n++] = range.offset();
+            pairs[n++] = range.length();
+        }
+        use(p -> { Native.discard(p, id.high(), id.low(), pairs); return null; });
+    }
+
     public void truncate(BlobId id, long length) {
         nonnegative(length);
         use(p -> { Native.truncate(p, id.high(), id.low(), length); return null; });

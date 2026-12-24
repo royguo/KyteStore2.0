@@ -49,6 +49,20 @@ Status BlobDirectory::Truncate(BlobId blob, uint64_t end, const kyte::meta::Writ
     return {KYTESTORE_OUTCOME_UNKNOWN, "truncate decision has a different EOF", KYTESTORE_PROTOCOL_ERROR};
   return s;
 }
+Status BlobDirectory::Discard(BlobId blob, const std::vector<BlobRange>& ranges) {
+  using namespace kyte::meta;
+  BlobDeadline scope(BlobDeadline::Current().Capped(timeout_us_));
+  TailCutGuard guard;
+  auto s = Request(Wire::Op::GetTailCutGuard, blob, guard, blob);
+  if (!s.ok()) return s;
+  // Pin the revision before the first attempt. A retry must never follow a cut into newly appended bytes.
+  OperationQuery query{
+      {}, MutationMethod::DiscardBlob, blob, Arguments().Add(blob).Add(guard.map_version).Add(ranges).Hash()};
+  Decision<AdoptedEnd> reply;
+  s = RequestWhenReady(query.operation_id, Wire::Op::Discard, blob, reply, blob, guard.map_version, ranges);
+  AdoptedEnd result;
+  return Complete(std::move(s), query, reply, result);
+}
 Status BlobDirectory::FTruncate(BlobId blob, uint64_t before, uint64_t& first) {
   using namespace kyte::meta;
   BlobDeadline scope(BlobDeadline::Current().Capped(timeout_us_));

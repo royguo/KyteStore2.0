@@ -137,13 +137,33 @@ class RecordFormat {
       io(v.group, v.unit, v.writer_epoch, v.version, v.valid_end, v.tail_digest, v.durable);
     else if constexpr (std::is_same_v<U, UawProgress>)
       io(v.version, v.protected_length, v.parity_prefix, v.tail_digest, v.units, v.redo_window_start);
+    else if constexpr (std::is_same_v<U, BlobRange>)
+      io(v.offset, v.length);
     else if constexpr (std::is_same_v<U, DiscardedPages>)
       io(v.first, v.count);
     else if constexpr (std::is_same_v<U, TrimDecision>)
       io(v.revision, v.ranges);
-    else if constexpr (std::is_same_v<U, SealedChunk>)
-      io(v.plan, v.mapped_length, v.seal_length, v.seal_revision, v.seal_time, v.trim, v.uaw, v.eligible_slots);
-    else if constexpr (std::is_same_v<U, OpenTail>)
+    else if constexpr (std::is_same_v<U, SealedChunk>) {
+      // Chunk lengths are bounded well below 2^63. Mark only extended records so ordinary Groups
+      // keep the original durable encoding. Older decoders cannot accept this as a valid mapping.
+      constexpr uint64_t extended = UINT64_C(1) << 63;
+      if (v.mapped_length & extended) Invalid();
+      uint64_t mapped = v.mapped_length | (v.discarded.empty() ? 0 : extended);
+      io(v.plan, mapped, v.seal_length, v.seal_revision, v.seal_time, v.trim, v.uaw, v.eligible_slots);
+      if constexpr (!std::is_const_v<T>) v.mapped_length = mapped & ~extended;
+      if (mapped & extended) {
+        io(v.discarded);
+        if (v.discarded.empty() || v.discarded.size() > SealedChunk::kMaxRanges ||
+            v.plan.replica_type != ReplicaType::Replica || !v.mapped_length || v.mapped_length > v.seal_length)
+          Invalid();
+        uint64_t end = 0;
+        for (auto r : v.discarded) {
+          if (!r.length || (end && r.offset <= end) || r.offset >= v.seal_length || r.length > v.seal_length - r.offset)
+            Invalid();
+          end = r.offset + r.length;
+        }
+      }
+    } else if constexpr (std::is_same_v<U, OpenTail>)
       io(v.plan, v.checkin_length, v.uaw, v.eligible_slots);
     else if constexpr (std::is_same_v<U, BlobState>)
       io(v.blob, v.capacity_bytes, v.first_valid_offset, v.sealed_prefix_end, v.map_version, v.replica_type,
@@ -162,7 +182,7 @@ class RecordFormat {
     else if constexpr (std::is_same_v<U, ReadTarget>)
       io(v.target, v.endpoint.ip, v.endpoint.port, v.endpoint.rdma_port);
     else if constexpr (std::is_same_v<U, ReadMapBlock>)
-      io(v.groups, v.targets, v.chunk_ids, v.target_indices, v.unique_ids, v.tails);
+      io(v.groups, v.targets, v.chunk_ids, v.target_indices, v.unique_ids, v.tails, v.discarded);
     else if constexpr (std::is_same_v<U, ReadView>)
       io(v.state, v.chunks, v.next);
     else if constexpr (std::is_same_v<U, RepairView>)
@@ -550,6 +570,7 @@ class RowReader {
   void Read(std::vector<kytestore_lease_renewal_result_t>& results) {
     ReadBounded(results, KYTESTORE_LEASE_RENEW_BATCH_MAX);
   }
+  void Read(std::vector<BlobRange>& ranges) { ReadBounded(ranges, SealedChunk::kMaxRanges); }
   void Read(std::vector<ReplicaSlot>& slots) { ReadBounded(slots, ReadMapInfo::kMaxSlots); }
   void Read(GroupGrant& v) {
     const auto prefix = bytes.substr(0, GroupGrant::kMaxEncodedBytes);
@@ -571,6 +592,7 @@ class RowReader {
     ReadBounded(v.target_indices, v.chunk_ids.size());
     ReadBounded(v.unique_ids, v.chunk_ids.size());
     ReadBounded(v.tails, v.groups.size());
+    ReadBounded(v.discarded, v.groups.size() * SealedChunk::kMaxRanges);
   }
   template <class T, size_t N>
   void Read(std::array<T, N>& v) {

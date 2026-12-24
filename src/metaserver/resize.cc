@@ -21,10 +21,12 @@ void Service::Cut(Transaction& tx, BlobRecord& b, uint64_t end) {
   auto prior = tx.Range({Table::Mapping, id}, {Table::Mapping, id, end}, 1, true);
   if (!prior.empty() && prior.front().first.index < end) {
     auto g = Group(tx, std::get<uint64_t>(prior.front().second));
-    if (g.chunk.mapped_length > end - g.chunk.plan.blob_start) {
-      g.chunk.mapped_length = end - g.chunk.plan.blob_start;
-      Save(tx, g);
-    }
+    const auto start = prior.front().first.index;
+    if (g.blob.high != b.state.blob.high || g.blob.low != id || g.state != GroupState::Sealed ||
+        g.chunk.plan.blob_start != start || g.chunk.plan.key.chunk_id != std::get<uint64_t>(prior.front().second) ||
+        g.chunk.mapped_length < end - start)
+      throw StoreFailure{{KYTESTORE_CORRUPTION, "invalid cut boundary"}};
+    if (g.chunk.mapped_length > end - start) ClipGroup(tx, g, end - start);
   }
   // Bind reclamation to the old Group IDs while offsets still name them. A subsequent writer may immediately
   // reuse the offsets. Expanding healthy Groups into per-disk work belongs to bounded background transactions.
