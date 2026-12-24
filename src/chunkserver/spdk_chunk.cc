@@ -1102,7 +1102,15 @@ Result PhotonSpdkChunkFS::Initialize(const SpdkChunkOptions& options, ImageOpene
   // partially covered filesystem blocks. Old blobs persist WRITE_ZEROES
   // as their clear method. Honor it with the same zero-preserving operation
   // as new blobs so both return space before SPDK reuses the clusters.
-  if (sparse) bs_device->write_zeroes = bs_device->unmap;
+  if (sparse && !open_image) {
+    bs_device->write_zeroes = bs_device->unmap;
+  } else {
+    // A bdev without UNMAP can report success without clearing a single byte.
+    // Other devices may return arbitrary data after deallocation. Force a
+    // zero-preserving operation before Blobstore releases the thin mapping:
+    // a reused cluster must have a canonical empty suffix during crash recovery.
+    bs_device->unmap = bs_device->write_zeroes;
+  }
   spdk_bs_opts bs_opts{};
   spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
   bs_opts.cluster_sz = RuntimeDefaults::kSpdkClusterBytes;
@@ -1553,6 +1561,42 @@ Result PhotonSpdkChunkFS::Delete(ChunkObjectKey id) {
   }
   p.RemoveLocator(found);
   return {};
+}
+Result PhotonSpdkChunkFS::TrimClusters(ChunkObjectKey id, uint64_t offset, uint64_t length) {
+  kytestore::tracing::StageTimer device(IoStage::StorageMeta);
+  static_assert(RuntimeDefaults::kSpdkClusterBytes == kytestore::protocol::kReclaimClusterBytes);
+  auto& p = *impl_;
+  Impl::BlobPin pin;
+  auto result = p.Open(id, pin);
+  if (!result.ok()) return result;
+  auto* blob = pin.get();
+  const uint64_t cluster = spdk_bs_get_cluster_size(p.bs);
+  if (cluster != RuntimeDefaults::kSpdkClusterBytes || !p.io_unit || cluster % p.io_unit ||
+      !spdk_blob_is_thin_provisioned(blob))
+    return {Code::kUnsupported, "cluster release requires a matching thin Blobstore"};
+  const auto capacity = spdk_blob_get_num_clusters(blob) * cluster;
+  if (capacity < 2 * kPageBytes || !length || offset > capacity - 2 * kPageBytes ||
+      length > capacity - 2 * kPageBytes - offset || (offset + kPageBytes) % cluster || length % cluster)
+    return {Code::kInvalidArgument, "misaligned or out-of-bounds cluster release"};
+
+  // SPDK releases a thin mapping only for one whole cluster. Submit on the owning
+  // RTC and wait for its metadata callback before testing the mapping or reusing it.
+  const auto units = cluster / p.io_unit;
+  const auto begin = (offset + kPageBytes) / p.io_unit;
+  const auto limit = begin + length / p.io_unit;
+  for (auto pos = begin; pos < limit; pos += units) {
+    if (spdk_blob_get_next_allocated_io_unit(blob, pos) != pos) continue;
+    KYTE_FAULT_RETURN("spdk.cluster_unmap");
+    Impl::Completion done(&p);
+    spdk_blob_io_unmap(blob, p.channel, pos, units, Impl::Completion::Done, &done);
+    if (const int rc = done.Wait()) return UnknownMutation(SpdkRuntime::Error("unmap discarded cluster", rc));
+    if (spdk_blob_get_next_allocated_io_unit(blob, pos) == pos)
+      return {Code::kBusy, "cluster mapping still present after unmap"};
+  }
+  // A previous caller may have lost the flush result. Even a no-op replay must
+  // complete the device barrier before acknowledging a durable batch to MS.
+  result = p.Flush();
+  return result.ok() ? result : UnknownMutation(std::move(result));
 }
 Result PhotonSpdkChunkFS::Trim(ChunkObjectKey id, uint64_t offset, uint64_t length) {
   kytestore::tracing::StageTimer device(IoStage::StorageMeta);

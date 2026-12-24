@@ -352,6 +352,8 @@ int Entry(int argc, char** argv) {
     std::cout << "PASS SDK: restart observed-length recovery, C/SDK interoperation, tombstone\n";
   } else {
     assert(std::string_view(argv[1]) == "exercise");
+    // Reuse both clusters released by ManagedDiscard before the forced process crash.
+    // An uncleared bdev would leave a nonzero suffix after these short writable tails.
     AppendCapacity(sdk, false);
     AppendReceipt(sdk, false);
     Check(sdk.CreateChunk(201));

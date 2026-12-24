@@ -1552,6 +1552,7 @@ Result LocalChunkStore::TrimPages(uint64_t id, uint64_t unique_id, std::span<con
   for (auto [first, count] : pages) {
     result = clusters ? fs_.TrimClusters(state.Object(id), first * kPageBytes, count * kPageBytes)
                       : fs_.Trim(state.Object(id), first * kPageBytes, count * kPageBytes);
+    if (clusters) RefreshDisk();  // Publish freed units even when the final durability barrier failed.
     if (result.code == Code::kUnsupported) return result;
     if (!result.ok()) return ClassifyFailure(id, state, std::move(result));
   }
