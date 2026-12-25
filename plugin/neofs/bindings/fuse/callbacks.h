@@ -21,12 +21,6 @@ struct Request<Fn> {
     State(req).metadata.Drain();
     Concurrent(req, args...);
   }
-  static void Change(fuse_req_t req, Args... args) noexcept {
-    // Drain first, so an older observation cannot refill an invalidated slot.
-    State(req).metadata.Drain();
-    State(req).names.Clear();
-    Concurrent(req, args...);
-  }
   static void Concurrent(fuse_req_t req, Args... args) noexcept {
     try {
       // Metadata, barriers and RELEASE must not race an outstanding

@@ -12,17 +12,33 @@ void Mount::Remember(const FileInfo& info, Inode parent, const DirectoryHandle& 
                      const DirectoryHandle& containing) {
   // Allocate the name before changing the lookup table, including on a failed PLUS reply.
   Node next{containing, directory, parent, info.name, 1};
+  next.published_size = info.size;
   auto [it, inserted] = nodes.try_emplace(info.inode, std::move(next));
   if (!inserted) {
     // A remote rename can leave the original inode reachable through
     // another name. A cached LOOKUP of the old name must never authorize
     // an OPEN (especially O_TRUNC) via that new binding.
     const auto& prev = it->second;
-    if (prev.binding == Node::Binding::Rebound ||
-        (prev.binding == Node::Binding::Cached && (prev.parent_id != parent || prev.name != next.name))) {
-      names.Erase(prev.parent_id, prev.name);
-      names.Erase(parent, next.name);
-      next.binding = Node::Binding::Rebound;
+    if (prev.binding == Node::Binding::Cached) {
+      if (prev.parent_id == parent && prev.name == next.name) {
+        next.binding = Node::Binding::Cached;
+      } else {
+        next.retiring = names.Retire(prev.parent_id, prev.name);
+        ++retirements;
+        next.binding = Node::Binding::Rebound;
+      }
+    } else if (prev.binding == Node::Binding::Rebound || prev.binding == Node::Binding::Retry) {
+      auto ticket = prev.retiring;
+      int error = ticket ? ticket->result.load() : 0;
+      if (error && error != EINPROGRESS) {
+        ticket = names.Retire(ticket->parent, ticket->name);
+        ++retirements;
+      }
+      // A lookup that raced the original OPEN cannot discharge its retry.
+      if (error || prev.binding != Node::Binding::Retry) {
+        next.retiring = std::move(ticket);
+        next.binding = prev.binding;
+      }
     }
     next.lookups += it->second.lookups;
     next.pages = it->second.pages;
@@ -38,12 +54,13 @@ int Mount::CheckEdit(Inode id) {
   if (it == nodes.end()) return 0;
   auto& node = it->second;
   if (node.NeedsLookup()) return ESTALE;
-  if (node.binding != Node::Binding::Cached || node.readers || writers.Contains(id)) return 0;
+  // A descriptor on the old inode is not proof for a path operation.
+  // SETATTR carrying an fh already uses the pin and bypasses this check.
+  if (node.binding != Node::Binding::Cached) return 0;
   FileInfo current;
   auto status = client.Stat(node.parent, node.name, current);
-  if (!status.ok()) return sdk::posix::Errno(status);
+  if (!status.ok()) return status.code == KYTESTORE_NOT_FOUND ? ESTALE : sdk::posix::Errno(status);
   if (current.inode != id) return ESTALE;
-  node.binding = Node::Binding::Fresh;
   return 0;
 }
 void Mount::Forget(Inode id, uint64_t count) {
@@ -85,6 +102,7 @@ int Mount::Run(const char* path) {
         if (fuse_session_mount(session, path) == 0) {
           std::fprintf(stderr, "NeoFS mounted at %s (foreground, page cache, %s)\n", path,
                        immutable ? "read-only" : "write-through");
+          names.Attach(session);
           const int rc = locks.Dispatch(*this, session);
           // SDK completions still own fuse_req_t and issue exactly one reply,
           // even when the connection closes before the read finishes.
@@ -119,9 +137,11 @@ int Mount::Run(const char* path) {
           std::fprintf(stderr, "NeoFS mount cache_reuse=%llu cache_cold=%llu fuse_reads=%llu fuse_read_bytes=%llu\n",
                        (unsigned long long)reuse, (unsigned long long)cold, (unsigned long long)read_calls,
                        (unsigned long long)read_bytes);
-          std::fprintf(stderr, "NeoFS mount name_hits=%llu attr_hits=%llu open_revalidations=%llu\n",
-                       (unsigned long long)name_hits, (unsigned long long)attr_hits, (unsigned long long)revalidations);
+          std::fprintf(stderr, "NeoFS mount cached_entries=%llu retirements=%llu open_revalidations=%llu\n",
+                       (unsigned long long)cached_entries, (unsigned long long)retirements,
+                       (unsigned long long)revalidations);
           fuse_session_unmount(session);
+          names.Stop();
           if (rc == 0 || rc == SIGINT || rc == SIGTERM) result = 0;
         }
         fuse_remove_signal_handlers(session);

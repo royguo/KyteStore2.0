@@ -123,8 +123,8 @@ static void RemoveXattr(fuse_req_t req, fuse_ino_t id, const char* name) {
 }
 void InstallAttributes(fuse_lowlevel_ops& ops) {
   ops.getxattr = Request<GetXattr>::Run;
-  ops.setxattr = Request<SetXattr>::Change;
-  ops.removexattr = Request<RemoveXattr>::Change;
+  ops.setxattr = Request<SetXattr>::Run;
+  ops.removexattr = Request<RemoveXattr>::Run;
   ops.listxattr = Request<ListXattr>::Run;
 }
 }  // namespace neofs::mount

@@ -23,11 +23,11 @@ static void Init(void* userdata, fuse_conn_info* conn) {
   // dispatches handle changes and namespace edits on its single owner.
   conn->want |= conn->capable & FUSE_CAP_PARALLEL_DIROPS;
   // Use the inode's shared page cache, but acknowledge ordinary writes only
-  // after the SDK write. Validate on open. With zero attribute TTL, AUTO_INVAL
-  // would fetch attributes from the owner even for every hot in-range read.
+  // after the SDK write. Validate on open. AUTO_INVAL would request
+  // fresh attributes on hot reads after the attribute timeout expires.
   conn->want &= ~(FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_AUTO_INVAL_DATA | FUSE_CAP_HANDLE_KILLPRIV);
-  // Mutable mounts must revalidate names on every lookup. Sending PLUS
-  // attributes there only creates references the kernel cannot reuse.
+  // Mutable mounts establish positive TTLs only from a point lookup.
+  // A directory scan may have observed an earlier namespace version.
   if (static_cast<Mount*>(userdata)->immutable)
     conn->want &= ~FUSE_CAP_READDIRPLUS_AUTO;
   else
@@ -114,6 +114,7 @@ static void SetAttr(fuse_req_t req, fuse_ino_t id, struct stat* attr, int mask, 
   auto& mount = State(req);
   int error;
   mount.reads.WaitInode(id);
+  if (resize) mount.DataChanged(id);
   if (fi) {
     error = ChangeFile(mount.files.at(fi->fh), *attr, mask);
   } else {
@@ -238,6 +239,7 @@ static void Write(fuse_req_t req, fuse_ino_t id, const char* data, size_t size, 
   }
   auto& file = it->second;
   mount.reads.WaitInode(id);
+  mount.DataChanged(id);
   mount.writes.Start(id);
   int error;
   try {
@@ -282,8 +284,11 @@ static void Allocate(fuse_req_t req, fuse_ino_t, int mode, off_t offset, off_t l
     default:
       return (void)fuse_reply_err(req, mode & FALLOC_FL_PUNCH_HOLE ? EINVAL : EOPNOTSUPP);
   }
-  State(req).reads.WaitInode(State(req).files.at(fi->fh).Id());
-  fuse_reply_err(req, State(req).files.at(fi->fh).Allocate(offset, length, action));
+  auto& mount = State(req);
+  auto& file = mount.files.at(fi->fh);
+  mount.reads.WaitInode(file.Id());
+  mount.DataChanged(file.Id());
+  fuse_reply_err(req, file.Allocate(offset, length, action));
 }
 static void CopyRange(fuse_req_t req, fuse_ino_t id, off_t from, fuse_file_info* input, fuse_ino_t, off_t to,
                       fuse_file_info* output, size_t size, int flags) {
@@ -294,6 +299,7 @@ static void CopyRange(fuse_req_t req, fuse_ino_t id, off_t from, fuse_file_info*
   auto& target = files.at(output->fh);
   State(req).writes.Wait(target.Id());
   State(req).reads.WaitInode(target.Id());
+  State(req).DataChanged(target.Id());
   int error = files.at(input->fh).CopyRangeTo(from, target, to, size, copied);
   // Argument rejection can cause a normal userspace copy fallback.
   if (error && error != EINVAL && error != EBADF && error != EOPNOTSUPP) target.WriteResult(error);
@@ -322,12 +328,12 @@ fuse_lowlevel_ops Mount::Operations() {
   ops.forget = ForgetOne;
   ops.forget_multi = ForgetMany;
   InstallMetadata(ops);
-  ops.setattr = Request<SetAttr>::Change;
-  ops.create = Request<Create>::Change;
+  ops.setattr = Request<SetAttr>::Run;
+  ops.create = Request<Create>::Run;
   ops.read = Request<Read>::Concurrent;
-  ops.write = Request<Write>::Change;
-  ops.fallocate = Request<Allocate>::Change;
-  ops.copy_file_range = Request<CopyRange>::Change;
+  ops.write = Request<Write>::Run;
+  ops.fallocate = Request<Allocate>::Run;
+  ops.copy_file_range = Request<CopyRange>::Run;
   ops.flush = Request<Flush>::Concurrent;
   ops.fsync = Request<Sync>::Run;
   ops.lseek = Request<Seek>::Run;

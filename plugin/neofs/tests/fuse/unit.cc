@@ -68,61 +68,19 @@ static void PositiveLookups() {
   Mount mount(client), strict(client, false, false, 0), shared(client, false, true), frozen(client, true);
   CHECK(!strict.names.Enabled() && !shared.names.Enabled() && !frozen.names.Enabled());
   auto& cache = mount.names;
-  CHECK(cache.Seconds() == 1.0);
   const LookupCache::Clock::time_point start{};
+  CHECK(cache.Remaining(start, start) == 10.0);
+  CHECK(cache.Remaining(start, start + 9s) == 1.0);
+  CHECK(cache.Remaining(start, start + 9999ms) > 0);
+  CHECK(cache.Remaining(start, start + 10s) == 0);
+  CHECK(cache.Remaining(start, start + 11s) == 0);
+  CHECK(strict.names.Remaining(start, start) == 0);
   auto attr = Attributes(FileInfo{"a", 65536, false, 4096, 1});
-  cache.Remember(21, "a", attr, start);
-  CHECK(!cache.Lookup(21, "b", start) && !cache.Lookup(22, "a", start));
-  auto hit = cache.Lookup(21, "a", start + 999ms);
-  CHECK(hit && LookupCache::Matches(*hit, attr));
-  CHECK(!cache.Lookup(21, "a", start + 1s));  // A hit cannot extend the deadline.
-  // Linux used the hint just before expiry. OPEN can still compare a
-  // fresh grant, without making the name visible to another lookup.
-  auto snapshot = cache.SnapshotForOpen(21, "a", attr.st_ino);
-  CHECK(snapshot && LookupCache::Matches(*snapshot, attr));
-  CHECK(!cache.Lookup(21, "a", start + 1s));
-  CHECK(!cache.SnapshotForOpen(21, "b", attr.st_ino));
-  CHECK(!cache.SnapshotForOpen(22, "a", attr.st_ino));
-  CHECK(!strict.names.SnapshotForOpen(21, "a", attr.st_ino));
-  for (int field = 0; field < 9; ++field) {
-    auto changed = attr;
-    if (field == 0) ++changed.st_ino;
-    if (field == 1) ++changed.st_size;
-    if (field == 2) ++changed.st_nlink;
-    if (field == 3) ++changed.st_mode;
-    if (field == 4) ++changed.st_uid;
-    if (field == 5) ++changed.st_mtim.tv_nsec;
-    if (field == 6) ++changed.st_gid;
-    if (field == 7) ++changed.st_ctim.tv_nsec;
-    if (field == 8) ++changed.st_atim.tv_nsec;
-    CHECK(!LookupCache::Matches(*snapshot, changed));
-  }
-  cache.Erase(21, "a");
-  CHECK(!cache.Lookup(21, "a", start));
-  CHECK(!cache.SnapshotForOpen(21, "a", attr.st_ino));
-  cache.Remember(21, "a", attr, start);
-  cache.Clear();
-  CHECK(!cache.Lookup(21, "a", start));
-  CHECK(!cache.SnapshotForOpen(21, "a", attr.st_ino));
-
-  // Replacing the name during an in-flight OPEN cannot change what
-  // that request compares, or validate the old inode for the next OPEN.
-  auto replacement = attr;
-  ++replacement.st_ino;
-  cache.Remember(21, "a", replacement, start + 2s);
-  CHECK(!cache.SnapshotForOpen(21, "a", attr.st_ino));
-  CHECK(!LookupCache::Matches(*snapshot, replacement));
-  CHECK(LookupCache::Matches(*snapshot, attr));
-  // Same slot and inode, different parent. Never validate the old name.
-  cache.Remember(21 + 4096, "a", replacement, start + 2s);
-  CHECK(!cache.SnapshotForOpen(21, "a", replacement.st_ino));
-  CHECK(cache.SnapshotForOpen(21 + 4096, "a", replacement.st_ino).has_value());
+  CHECK(LookupCache::Eligible(attr));
   for (auto mode : {S_IFDIR, S_IFLNK, S_IFIFO, S_IFREG}) {
     attr.st_mode = mode;
     attr.st_nlink = mode == S_IFREG ? 2 : 1;
-    cache.Remember(21, "a", attr, start);
-    CHECK(!cache.Lookup(21, "a", start));
-    CHECK(!cache.SnapshotForOpen(21, "a", attr.st_ino));
+    CHECK(!LookupCache::Eligible(attr));
   }
 }
 
@@ -178,13 +136,23 @@ static void ReboundLookup() {
     if (parent == 1) next.name = "b";
     mount.Remember(old, 1, {}, {});
     auto& node = mount.nodes.at(old.inode);
+    CHECK(node.Matches(old));
+    CHECK(!node.pages.Open(80, {1, 2, 3, 4}));
+    node.pages.Read(80);
+    CHECK(node.pages.Open(81, {1, 2, 3, 4}));
+    mount.DataChanged(old.inode);
+    CHECK(!node.pages.Open(82, {1, 2, 3, 4}) && !node.Matches(old));
+    node.published_size = old.size;
+    auto resized = old;
+    resized.size = 0;
+    CHECK(!node.Matches(resized));
+    resized.size = old.size;
+    resized.symlink = true;
+    CHECK(!node.Matches(resized));
     node.binding = Node::Binding::Cached;  // A hit just handed Linux the former inode.
-    auto now = LookupCache::Clock::now();
-    mount.names.Remember(1, old.name, Attributes(old), now);
-    mount.names.Remember(parent, next.name, Attributes(next), now);
     mount.Remember(next, parent, {}, {});
     mount.Remember(next, parent, {}, {});  // An unrelated lookup cannot clear the barrier.
-    CHECK(!mount.names.Lookup(1, old.name, now) && !mount.names.Lookup(parent, next.name, now));
+    CHECK(node.binding == Node::Binding::Rebound);
     for (auto flags : {O_RDONLY, O_WRONLY | O_TRUNC}) {
       fuse_file_info fi{};
       fi.flags = flags;
@@ -192,12 +160,59 @@ static void ReboundLookup() {
       CHECK(std::exchange(last_reply, 0) == ESTALE);
       CHECK(!fi.fh && !mount.metadata.Pending() && mount.files.empty());
     }
+    ops.link(req, old.inode, old.inode, "new-link");
+    CHECK(std::exchange(last_reply, 0) == ESTALE);
     CHECK(mount.CheckEdit(old.inode) == ESTALE);
     mount.Remember(next, parent, {}, {});  // Fresh resolution after ESTALE.
     CHECK(node.binding == Node::Binding::Fresh && !mount.CheckEdit(old.inode));
     mount.Forget(old.inode, 4);
     CHECK(mount.nodes.empty());
   }
+}
+
+// A directory lock can delay notification past both the original OPEN
+// and its forced retry. No intervening LOOKUP may authorize the wrong name.
+static void DelayedRetirement() {
+  struct Kernel {
+    std::latch started{1}, release{1};
+    std::atomic<int> attempts{0};
+  } kernel;
+  sdk::Client client;
+  Mount mount(client);
+  mount.names.Attach(reinterpret_cast<fuse_session*>(&kernel),
+                     [](fuse_session* se, fuse_ino_t id, const char* name, size_t len) {
+                       auto& state = *reinterpret_cast<Kernel*>(se);
+                       CHECK(id == 21 && std::string_view(name, len) == "old");
+                       if (++state.attempts == 1) {
+                         state.started.count_down();
+                         state.release.wait();
+                         return -EIO;
+                       }
+                       return -ENOENT;  // Kernel had already dropped the old name.
+                     });
+  FileInfo file{"old", 65536, false, 4, 1};
+  mount.Remember(file, 21, {}, {});
+  auto& node = mount.nodes.at(file.inode);
+  node.binding = Node::Binding::Cached;
+  file.name = "rebound";
+  mount.Remember(file, 22, {}, {});
+  kernel.started.wait();
+  CHECK(node.NeedsLookup());
+  mount.Remember(file, 22, {}, {});
+  CHECK(node.NeedsLookup() && node.retiring && kernel.attempts == 1);
+  kernel.release.count_down();
+  auto completed = [&] {
+    auto until = LookupCache::Clock::now() + std::chrono::seconds(3);
+    while (node.retiring->result == EINPROGRESS && LookupCache::Clock::now() < until) std::this_thread::yield();
+    return node.retiring->result.load();
+  };
+  CHECK(completed() == EIO);
+  mount.Remember(file, 22, {}, {});
+  CHECK(node.NeedsLookup() && completed() == 0);
+  mount.Remember(file, 22, {}, {});
+  CHECK(!node.NeedsLookup() && !node.retiring && kernel.attempts == 2);
+  CHECK(node.name == "rebound" && node.parent_id == 22);
+  mount.names.Stop();
 }
 
 static void DirectoryReferences() {
@@ -387,6 +402,7 @@ int main() {
   neofs::mount::CloseErrors();
   neofs::mount::MountedWriters();
   neofs::mount::ReboundLookup();
+  neofs::mount::DelayedRetirement();
   neofs::mount::DirectoryReferences();
   neofs::mount::PositionedWrites();
   neofs::mount::BoundedReplies();

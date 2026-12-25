@@ -34,10 +34,24 @@ struct Node {
   // LOOKUP of the new name completed in the meantime.
   enum class Binding { Fresh, Cached, Rebound, Retry };
   Binding binding = Binding::Fresh;  // Dispatcher only.
+  LookupCache::Ticket retiring{};    // Only present while changing a previously cached name.
   bool NeedsLookup() {
     if (binding != Binding::Rebound && binding != Binding::Retry) return false;
     binding = Binding::Retry;
     return true;
+  }
+  // OPEN cannot replace i_size. Keep the last published length for the
+  // kernel inode, even when its positive dentry expires before OPEN.
+  uint64_t published_size = 0;  // Bytes in the most recent reply for this inode.
+  // A positioned write can extend EOF, and append/mmap do not report the
+  // final length. The dispatcher invalidates before submission, including
+  // ambiguous failures. Only a new attribute reply can prove the length.
+  void DataChanged() {
+    published_size = UINT64_MAX;
+    pages = {};
+  }
+  bool Matches(const FileInfo& info) const {
+    return !info.directory && !info.symlink && !info.special.Valid() && published_size == info.size;
   }
   CachedPages pages{};  // Lives until the kernel forgets this inode.
 };
@@ -107,14 +121,17 @@ class Mount {
                 const DirectoryHandle& containing);
   void Forget(Inode id, uint64_t count);
   int CheckEdit(Inode id);
+  void DataChanged(Inode id) {
+    if (auto it = nodes.find(id); it != nodes.end()) it->second.DataChanged();
+  }
   sdk::Client& client;
   std::unordered_map<Inode, Node> nodes;
   bool inode_attributes = false;  // Volume understands the optional per-inode attributes.
   const bool other_users;         // Explicit Linux allow_other. Kernel mode checks remain mandatory.
-  const bool immutable;    // Caller guarantees all publishers leave this dataset unchanged. Forces a read-only mount.
-  LookupCache names;       // No mutable name hints on multi-user mounts.
-  uint64_t attr_hits = 0;  // Duplicate GETATTRs answered from the same name observation.
-  uint64_t name_hits = 0;  // Successful positive LOOKUPs answered on the dispatcher.
+  const bool immutable;  // Caller guarantees all publishers leave this dataset unchanged. Forces a read-only mount.
+  LookupCache names;     // Kernel TTL and retirement of obsolete bindings.
+  uint64_t cached_entries = 0;      // Positive name TTLs issued to Linux.
+  uint64_t retirements = 0;         // Obsolete dentries submitted for invalidation.
   uint64_t revalidations = 0;       // OPENs requiring a fresh Linux path walk.
   Locks locks;                      // POSIX close tracking and deferred blocking syscalls.
   sdk::posix::WriterTable writers;  // One data lease per writable inode, outlives all open descriptions.

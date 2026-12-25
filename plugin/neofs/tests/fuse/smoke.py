@@ -17,11 +17,13 @@ def mounted(*args, **kwargs):
 
 @contextmanager
 def mounted_process(binary, address, work, env, phase, name, immutable=False, allow_other=False, *, crash=False,
-                    cache_extents=None, profile_dispatch=False):
+                    cache_extents=None, profile_dispatch=False, metadata_ttl_ms=None):
     directory = work / name
     directory.mkdir(exist_ok=True)
     target = f"~/{name}" if phase == "write" else str(directory)
     args = [binary, f"--coordinator={address}", "--cpus=2", "--memory-mib=256", f"--mount-target={target}"]
+    if metadata_ttl_ms is not None:
+        args.append(f"--metadata-ttl-ms={metadata_ttl_ms}")
     if profile_dispatch:
         args.append("--profile-dispatch=true")
     if cache_extents is not None:
