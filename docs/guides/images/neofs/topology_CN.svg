@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="512" viewBox="0 0 1248 512" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400">
+<title id="title">NeoFS · 五节点部署</title><desc id="desc">一台元数据节点、一台客户端和三台存储节点，文件数据直传。</desc>
+<defs><linearGradient id="navy" x2="1" y2=".8"><stop stop-color="#10273f"/><stop offset="1" stop-color="#081626"/></linearGradient><linearGradient id="blue"><stop stop-color="#3986e8"/><stop offset="1" stop-color="#87caff"/></linearGradient><linearGradient id="mint"><stop stop-color="#159e95"/><stop offset="1" stop-color="#58e0be"/></linearGradient><pattern id="dots" patternUnits="userSpaceOnUse" width="17" height="17"><circle cx="4" cy="4" r="1" fill="#678eab" opacity=".15"/></pattern><clipPath id="bounds"><rect width="1248" height="512" rx="20"/></clipPath><marker id="m" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#55e1c2" d="M0 0L6 3 0 6Z"/></marker><marker id="b" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#81c6ff" d="M0 0L6 3 0 6Z"/></marker><marker id="a" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#ffd392" d="M0 0L6 3 0 6Z"/></marker></defs>
+<rect x="0" y="0" width="1248" height="512" fill="url(#navy)" stroke="none" rx="20"/>
+<g clip-path="url(#bounds)"><rect x="0" y="83" width="1248" height="429" fill="url(#dots)" stroke="none" rx="0"/>
+<g transform="translate(42 24)"><path fill="#3084de" d="M0 24l18 -9 18 9 -18 9z"/><path fill="#81c6ff" stroke="#102236" stroke-width="1.5" d="M0 16l18 -9 18 9 -18 9z"/><path fill="#55e1c2" stroke="#102236" stroke-width="1.5" d="M0 8l18 -9 18 9 -18 9z"/></g>
+<text x="96" y="52" font-size="31" fill="#eef6ff" text-anchor="start">NeoFS</text>
+<path d="M212 27v30" fill="none" stroke="#3a617b" stroke-width="2"/>
+<text x="234" y="52" font-size="27" fill="#eef6ff" text-anchor="start">五节点部署</text>
+<text x="1206" y="50" font-size="20" fill="#b2c8dc" text-anchor="end">阿里云 ECS   ·   TCP   ·   NVMe</text>
+<path d="M42 82H1206" fill="none" stroke="#2a485e" stroke-width="2"/>
+<g transform="translate(179 173)"><path d="M0 0L11 -10H83L72 0Z" fill="#365c79" stroke="#9fc6de"/><path d="M72 0L83 -10V6L72 16Z" fill="#17344b" stroke="#9fc6de"/><rect width="72" height="16" fill="#21425d" stroke="#9fc6de" rx="2"/><circle cx="61" cy="8" r="2.7" fill="#50dfbd"/><circle cx="52" cy="8" r="2" fill="#afd6eb"/><path d="M7 4v8m5 0v-8m5 0v8m5 0v-8" stroke="#95bad6" stroke-width="2"/></g><g transform="translate(179 153)"><path d="M0 0L11 -10H83L72 0Z" fill="#365c79" stroke="#9fc6de"/><path d="M72 0L83 -10V6L72 16Z" fill="#17344b" stroke="#9fc6de"/><rect width="72" height="16" fill="#21425d" stroke="#9fc6de" rx="2"/><circle cx="61" cy="8" r="2.7" fill="#50dfbd"/><circle cx="52" cy="8" r="2" fill="#afd6eb"/><path d="M7 4v8m5 0v-8m5 0v8m5 0v-8" stroke="#95bad6" stroke-width="2"/></g><g transform="translate(568 137)" stroke="#a7c7e1" stroke-width="2"><rect x="3" width="78" height="53" rx="6" fill="#24435e"/><rect x="8" y="5" width="68" height="43" rx="4" fill="#102840" stroke="#5282a8"/><path d="M3 53l-9 7H90L81 53Z" fill="#416381"/><path d="M20 16l12 10 -12 10m18 0h17" fill="none" stroke="#55e1c2" stroke-width="4"/></g><g transform="translate(978 180)"><path d="M0 0L11 -10H83L72 0Z" fill="#365c79" stroke="#9fc6de"/><path d="M72 0L83 -10V6L72 16Z" fill="#17344b" stroke="#9fc6de"/><rect width="72" height="16" fill="#21425d" stroke="#9fc6de" rx="2"/><circle cx="61" cy="8" r="2.7" fill="#50dfbd"/><circle cx="52" cy="8" r="2" fill="#afd6eb"/><path d="M7 4v8m5 0v-8m5 0v8m5 0v-8" stroke="#95bad6" stroke-width="2"/></g><g transform="translate(978 160)"><path d="M0 0L11 -10H83L72 0Z" fill="#365c79" stroke="#9fc6de"/><path d="M72 0L83 -10V6L72 16Z" fill="#17344b" stroke="#9fc6de"/><rect width="72" height="16" fill="#21425d" stroke="#9fc6de" rx="2"/><circle cx="61" cy="8" r="2.7" fill="#50dfbd"/><circle cx="52" cy="8" r="2" fill="#afd6eb"/><path d="M7 4v8m5 0v-8m5 0v8m5 0v-8" stroke="#95bad6" stroke-width="2"/></g><g transform="translate(978 140)"><path d="M0 0L11 -10H83L72 0Z" fill="#365c79" stroke="#9fc6de"/><path d="M72 0L83 -10V6L72 16Z" fill="#17344b" stroke="#9fc6de"/><rect width="72" height="16" fill="#21425d" stroke="#9fc6de" rx="2"/><circle cx="61" cy="8" r="2.7" fill="#50dfbd"/><circle cx="52" cy="8" r="2" fill="#afd6eb"/><path d="M7 4v8m5 0v-8m5 0v8m5 0v-8" stroke="#95bad6" stroke-width="2"/></g><path d="M408 164 L308 164" fill="none" stroke="#81c6ff" stroke-width="2.3" stroke-dasharray="6 6" marker-end="url(#b)"/>
+<path d="M408 164 L510 164" fill="none" stroke="#81c6ff" stroke-width="2.3" stroke-dasharray="6 6" marker-end="url(#b)"/>
+<text x="406" y="142" font-size="19" fill="#b2c8dc" text-anchor="middle">元数据</text>
+<path d="M706 149 L933 149" fill="none" stroke="#55e1c2" stroke-width="2.3" marker-end="url(#m)"/>
+<path d="M933 188 L706 188" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<text x="820" y="133" font-size="20" fill="#55e1c2" text-anchor="middle">37.69 Gbit/s</text>
+<text x="820" y="216" font-size="20" fill="#81c6ff" text-anchor="middle">36.10 Gbit/s</text>
+<text x="215" y="269" font-size="25" fill="#eef6ff" text-anchor="middle">1 台元数据节点</text>
+<text x="215" y="304" font-size="20" fill="#81c6ff" text-anchor="middle">ecs.c9i.2xlarge</text>
+<text x="215" y="339" font-size="20" fill="#b2c8dc" text-anchor="middle">8 vCPU</text>
+<text x="215" y="374" font-size="20" fill="#b2c8dc" text-anchor="middle">CO · MS · PostgreSQL</text>
+<text x="215" y="409" font-size="20" fill="#b2c8dc" text-anchor="middle">1 个 NM  /  4 个分片</text>
+<text x="611" y="269" font-size="25" fill="#eef6ff" text-anchor="middle">1 台客户端</text>
+<text x="611" y="304" font-size="20" fill="#81c6ff" text-anchor="middle">ecs.g9i.16xlarge</text>
+<text x="611" y="339" font-size="20" fill="#b2c8dc" text-anchor="middle">64 vCPU</text>
+<text x="611" y="374" font-size="20" fill="#b2c8dc" text-anchor="middle">neofs_fio  /  FUSE</text>
+<text x="611" y="409" font-size="20" fill="#b2c8dc" text-anchor="middle">每个 SDK 配额 16 vCPU  /  8 GiB</text>
+<text x="1021" y="269" font-size="25" fill="#eef6ff" text-anchor="middle">3 台 ChunkServer</text>
+<text x="1021" y="304" font-size="20" fill="#81c6ff" text-anchor="middle">ecs.i4.2xlarge</text>
+<text x="1021" y="339" font-size="20" fill="#b2c8dc" text-anchor="middle">每台 8 vCPU  /  6 个 RTC</text>
+<text x="1021" y="374" font-size="20" fill="#b2c8dc" text-anchor="middle">1,788 GiB NVMe</text>
+<text x="1021" y="409" font-size="20" fill="#b2c8dc" text-anchor="middle">每台数据区 512 GiB</text>
+<rect x="0" y="445" width="1248" height="67" fill="#112c41" stroke="none" rx="0"/>
+<path d="M0 445h1248" fill="none" stroke="#2a485e" stroke-width="2"/>
+<text x="624" y="487" font-size="20" fill="#b2c8dc" text-anchor="middle">带宽来自一台客户端与三台存储节点之间的 iperf3 实测。单 NM 部署无法接管。</text>
+</g></svg>

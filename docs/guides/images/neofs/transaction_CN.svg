@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="786" viewBox="0 0 1248 786" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400">
+<title id="title">NeoFS · 跨分片变更</title><desc id="desc">持久化决议决定重放方式。参与分片用执行记录识别重复请求。</desc>
+<defs><linearGradient id="navy" x2="1" y2=".8"><stop stop-color="#10273f"/><stop offset="1" stop-color="#081626"/></linearGradient><linearGradient id="blue"><stop stop-color="#3986e8"/><stop offset="1" stop-color="#87caff"/></linearGradient><linearGradient id="mint"><stop stop-color="#159e95"/><stop offset="1" stop-color="#58e0be"/></linearGradient><pattern id="dots" patternUnits="userSpaceOnUse" width="17" height="17"><circle cx="4" cy="4" r="1" fill="#678eab" opacity=".15"/></pattern><clipPath id="bounds"><rect width="1248" height="786" rx="20"/></clipPath><marker id="m" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#55e1c2" d="M0 0L6 3 0 6Z"/></marker><marker id="b" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#81c6ff" d="M0 0L6 3 0 6Z"/></marker><marker id="a" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#ffd392" d="M0 0L6 3 0 6Z"/></marker></defs>
+<rect x="0" y="0" width="1248" height="786" fill="url(#navy)" stroke="none" rx="20"/>
+<g clip-path="url(#bounds)"><rect x="0" y="83" width="1248" height="703" fill="url(#dots)" stroke="none" rx="0"/>
+<g transform="translate(42 24)"><path fill="#3084de" d="M0 24l18 -9 18 9 -18 9z"/><path fill="#81c6ff" stroke="#102236" stroke-width="1.5" d="M0 16l18 -9 18 9 -18 9z"/><path fill="#55e1c2" stroke="#102236" stroke-width="1.5" d="M0 8l18 -9 18 9 -18 9z"/></g>
+<text x="96" y="52" font-size="31" fill="#eef6ff" text-anchor="start">NeoFS</text>
+<path d="M212 27v30" fill="none" stroke="#3a617b" stroke-width="2"/>
+<text x="234" y="52" font-size="27" fill="#eef6ff" text-anchor="start">跨分片变更</text>
+<text x="1206" y="50" font-size="20" fill="#b2c8dc" text-anchor="end">成功路径   ·   复用各分片 WAL</text>
+<path d="M42 82H1206" fill="none" stroke="#2a485e" stroke-width="2"/>
+<rect x="28" y="105" width="224" height="48" fill="#173953" stroke="none" rx="7"/>
+<text x="140" y="137" font-size="21" fill="#81c6ff" text-anchor="middle">调用方</text>
+<path d="M140 153V702" fill="none" stroke="#3d6076" stroke-width="1.8" stroke-dasharray="4 6"/>
+<rect x="350.6666666666667" y="105" width="224" height="48" fill="#173953" stroke="none" rx="7"/>
+<text x="462.6666666666667" y="137" font-size="21" fill="#81c6ff" text-anchor="middle">分片 0</text>
+<path d="M462.6666666666667 153V702" fill="none" stroke="#3d6076" stroke-width="1.8" stroke-dasharray="4 6"/>
+<rect x="673.3333333333334" y="105" width="224" height="48" fill="#173953" stroke="none" rx="7"/>
+<text x="785.3333333333334" y="137" font-size="21" fill="#81c6ff" text-anchor="middle">参与分片 A</text>
+<path d="M785.3333333333334 153V702" fill="none" stroke="#3d6076" stroke-width="1.8" stroke-dasharray="4 6"/>
+<rect x="996" y="105" width="224" height="48" fill="#173953" stroke="none" rx="7"/>
+<text x="1108" y="137" font-size="21" fill="#81c6ff" text-anchor="middle">参与分片 B</text>
+<path d="M1108 153V702" fill="none" stroke="#3d6076" stroke-width="1.8" stroke-dasharray="4 6"/>
+<path d="M140 204 L462.6666666666667 204" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<rect x="165.33333333333337" y="169" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="301.33333333333337" y="191" font-size="19" fill="#81c6ff" text-anchor="middle">提交变更</text>
+<path d="M462.6666666666667 271 L785.3333333333334 271" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<rect x="488" y="236" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="624" y="258" font-size="19" fill="#81c6ff" text-anchor="middle">准备 A</text>
+<path d="M462.6666666666667 338 L1108 338" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<rect x="649.3333333333334" y="303" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="785.3333333333334" y="325" font-size="19" fill="#81c6ff" text-anchor="middle">准备 B</text>
+<path d="M785.3333333333334 405 L462.6666666666667 405" fill="none" stroke="#81c6ff" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#b)"/>
+<rect x="488" y="370" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="624" y="392" font-size="19" fill="#81c6ff" text-anchor="middle">准备完成</text>
+<path d="M1108 472 L462.6666666666667 472" fill="none" stroke="#81c6ff" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#b)"/>
+<rect x="649.3333333333334" y="437" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="785.3333333333334" y="459" font-size="19" fill="#81c6ff" text-anchor="middle">准备完成</text>
+<path d="M462.6666666666667 539 L785.3333333333334 539" fill="none" stroke="#55e1c2" stroke-width="2.3" marker-end="url(#m)"/>
+<rect x="488" y="504" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="624" y="526" font-size="19" fill="#55e1c2" text-anchor="middle">决议落盘后应用 A</text>
+<path d="M462.6666666666667 606 L1108 606" fill="none" stroke="#55e1c2" stroke-width="2.3" marker-end="url(#m)"/>
+<rect x="649.3333333333334" y="571" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="785.3333333333334" y="593" font-size="19" fill="#55e1c2" text-anchor="middle">应用 B</text>
+<path d="M462.6666666666667 673 L140 673" fill="none" stroke="#55e1c2" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#m)"/>
+<rect x="165.33333333333337" y="638" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="301.33333333333337" y="660" font-size="19" fill="#55e1c2" text-anchor="middle">全部释放后返回成功</text>
+<rect x="0" y="719" width="1248" height="67" fill="#112c41" stroke="none" rx="0"/>
+<path d="M0 719h1248" fill="none" stroke="#2a485e" stroke-width="2"/>
+<text x="624" y="761" font-size="20" fill="#b2c8dc" text-anchor="middle">持久化决议决定重放方式。参与分片用执行记录识别重复请求。</text>
+</g></svg>

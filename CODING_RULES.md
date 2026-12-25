@@ -18,6 +18,40 @@ Cover every reproduced development defect with a regression that runs in the sta
 
 During large local builds and after test runs, check available disk space and periodically remove obsolete build directories and temporary test data. Before retiring a local experiment worktree or branch, check for uncommitted files and commits unique to the experiment. Keep the small reports needed for review.
 
+## NeoFS guides and illustrations
+
+Maintain the [English guide](docs/guides/plugin-neofs.md) and [Simplified Chinese white paper](docs/guides/plugin-neofs_CN.md) in the same change. Use the original basename followed by `_CN.md` for Chinese companions. Both editions must stand on their own. Translate explanations, table headers, caveats, captions and alternative text. Keep public identifiers, literal UI controls, commands, code comments, units, status codes and example values aligned. Link the editions in both directions, including the corresponding chapter. List both in the [guide index](docs/guides/README.md). The repository README and source comments remain in English.
+
+Keep these 18 chapter numbers and stable links (`#ch01` through `#ch18`) in both editions. Update all applicable chapters with the implementation.
+
+| Chapter | Maintain when changing |
+| --- | --- |
+| 01 Introduction | Target workloads, readiness, access paths or the first successful IO |
+| 02 Features and Compatibility | A public operation, supported binding or tested application |
+| 03 Limitations | Any limit, missing capability, failure mode, workaround or resolved restriction |
+| 04 Architecture | Ownership, routing, data layout, runtime, WAL or transaction paths |
+| 05 Installation and Deployment | Dependencies, packages, topology, ports, startup or shutdown |
+| 06 Configuration and Tuning | Registered options, automatic calculations, override precedence or resource budgets |
+| 07 Filesystem Management | Formatting, fixed geometry, placement, namespace and directory operations |
+| 08 Native SDK | C++ or C APIs, async completion, batching or lifetime |
+| 09 HDFS API and Java SDK | Adapters, stream semantics, JNI or Hadoop integration |
+| 10 Linux FUSE | Mount flags, Linux semantics, locks, mappings or cache validity |
+| 11 Application Integration | Application examples, verified versions, commit and recovery tests |
+| 12 Consistency and Reliability | Visibility, durability, retry, leases, transactions or failover |
+| 13 Storage Management and Garbage Collection | Capacity definitions, accounting, discard or reclamation |
+| 14 Monitoring and Observability | Metrics, traces, logs, dashboards or alerts |
+| 15 Administration and Troubleshooting | Operator tools, diagnostics, errors and recovery procedures |
+| 16 Performance Benchmarks | Benchmark methodology, workloads or measurements approved for the guide |
+| 17 Upgrade and Compatibility | Persistent formats, feature bits, wire, ABI, mixed versions or rollback |
+| 18 Technical Reference | Definitions, flags, CLI, errors, metric and API references |
+
+- Cross-check contracts against the public header or binding, implementation and tests for each entry point. For a new or fixed limitation, update chapter 03, the affected chapters and their examples together. Revise compatibility and recovery guidance when behavior changes. Distinguish format maxima, per-call bounds, tunable defaults, measured scale and unverified workloads. State the failure and safe next action. Keep proposed behavior out of the contract.
+- Keep chapters 06 and 18 aligned with the configuration registry. Link to the canonical flags, public APIs, error codes and metrics. For operational changes include the symptom, checks, recovery and verification. Retain useful inbound anchors when reorganizing sections.
+- For benchmark claims record revision, date, hardware and network, software, resource and cache settings, data protection, dataset, operation, block size, concurrency, repetitions, aggregation, timing boundaries, errors, exclusions and correctness checks. Include IOPS, throughput and latency percentiles when measured. Identify missing fields. Compare equivalent cases and keep historical setups distinct. Do not publish raw experiment files with the guide.
+- Use the [five-node README figure](assets/blob-sdk-benchmark.svg) as the visual reference for new architecture, sequence, topology and performance graphics. Use a dark navy background, fine dividers, light regular-weight labels and blue and mint accents. Use a compact header, clear grouping, labeled directions and units. Avoid oversized headings. Show the actual replica policy and separate control and data paths. Use consistent scales within each series and label any scale changes.
+- Prefer editable, self-contained SVGs next to the guide. Pair localized diagrams as `name.svg` and `name_CN.svg`. Keep identifiers intact and values, arrows and topology identical. UI screenshots may be shared where the controls are identical. Preserve the actual interface and use safe sample data. Supply local relative links and meaningful alt text in each language. Check each rendered diagram at reading width for clipping, contrast and legibility.
+- Before handoff, verify both tables of contents and chapter links, inbound anchors, examples and image references. Compare every limit, command, table, figure and measurement across languages. Exercise offline configuration and relevant tests where available. Distinguish previously measured results from tests run for the current change.
+
 ## Server benchmark budgets
 
 - Use 2 GiB of memory per budgeted CPU core as the baseline for server performance tests. Record the effective CPU, memory and cache budgets for each process. Account for shared host limits when colocating services.
