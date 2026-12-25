@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "codec.h"
+#include "format/open_layout.h"
 #include "format/records.h"
 
 namespace neofs::sdk::internal {
@@ -18,22 +19,39 @@ bool ExtentCache::Run::Merge(const Run& other) {
   *this = Run(first.Begin(), std::max(End(), other.End()), blob_, first.Offset(first.Begin()));
   return true;
 }
+ExtentCache::File::File(const OpenLayout& layout, const Entry& entry, uint64_t revision)
+    : content(layout.small), attributes(std::make_unique<Attributes>(entry)), revision(revision) {
+  const auto& first = layout.first;
+  if (first.length) {
+    attributes->prefix = first.length;
+    content.emplace<Runs>(Run(0, first.Blocks(), first.segment.low, first.offset));
+  }
+}
 bool ExtentCache::File::Add(Run run, const Entry* entry) {
+  auto* runs = std::get_if<Runs>(&content);
+  if (!runs) return false;
   if (attributes) {
-    if (run.End() * kMaxFileBytes > attributes->size) return false;
+    const auto end = run.End() * kMaxFileBytes;
+    if (end > attributes->size || attributes->CrossesGap(run.Begin() * kMaxFileBytes, end)) return false;
     if (entry && (entry->inode != attributes->inode || entry->size != attributes->size)) return false;
   } else if (entry) {
-    if (runs.End() * kMaxFileBytes > entry->size) return false;
+    if (runs->End() * kMaxFileBytes > entry->size) return false;
     attributes = std::make_unique<Attributes>(*entry);
   }
-  return runs.Add(run);
+  return runs->Add(run);
 }
 void ExtentCache::Revoke(Grant& grant) {
   if (grant.proof.end) ++invalidations_;
   grant.proof = {};
   grant.until = {};
   grant.cluster = grant.observed = 0;
-  grant.handles = grant.edits = grant.generation = ++sequence_;
+  grant.handles = grant.opens = grant.edits = grant.generation = ++sequence_;
+}
+void ExtentCache::Observe(Grant& g, uint64_t end) {
+  // Keep the old proof as the delta base, but fence cached reads and
+  // outstanding requests until a heartbeat covers the intervening edits.
+  g.observed = end;
+  g.generation = g.opens = g.edits = ++sequence_;
 }
 void ExtentCache::Release(OpenToken key) {
   // The open sequence is never reused. Even after an owner change there
@@ -63,11 +81,13 @@ void ExtentCache::FailedRead(uint16_t shard, const Request& r, std::span<const R
     const Identity id(key);
     auto* file = files_.Peek(id);
     if (!file || file->revision != g.handles) continue;
-    auto* run = file->runs.Find((offset + part.target) / kMaxFileBytes);
+    auto* runs = std::get_if<File::Runs>(&file->content);
+    if (!runs) continue;
+    auto* run = runs->Find((offset + part.target) / kMaxFileBytes);
     if (run && run->Blob() == part.blob) files_.Erase(id);
   }
   // Reject fills in flight and name-based entries without an open token.
-  g.edits = ++sequence_;
+  g.opens = g.edits = ++sequence_;
 }
 void ExtentCache::Edited(uint16_t shard, std::span<const Inode> files) {
   std::lock_guard lock(mutex_);
@@ -77,6 +97,7 @@ void ExtentCache::Edited(uint16_t shard, std::span<const Inode> files) {
   // Do not advance the renewal proof on a local acknowledgement. An earlier
   // remote write may be waiting for the same heartbeat.
   EraseHandles(it->second, files);
+  it->second.opens = it->second.edits;
 }
 ExtentCache::Grant& ExtentCache::Route(uint16_t shard, uint64_t owner) {
   auto& g = grants_[shard];
@@ -85,6 +106,66 @@ ExtentCache::Grant& ExtentCache::Route(uint16_t shard, uint64_t owner) {
     g.owner = owner;
   }
   return g;
+}
+uint64_t ExtentCache::BeginOpen(uint16_t shard, uint64_t epoch) {
+  std::lock_guard lock(mutex_);
+  return Route(shard, epoch).opens;
+}
+bool ExtentCache::InstallOpen(uint64_t epoch, uint64_t generation, OpenToken key, const Entry& info,
+                              const OpenLayout& layout, const TokenRenewal& leases, Time sent, bool reopen, Time now) {
+  std::lock_guard lock(mutex_);
+  const auto shard = static_cast<uint16_t>(key.inode);
+  auto it = grants_.find(shard);
+  if (it == grants_.end()) return false;
+  auto& g = it->second;
+  // The mount serializes OPENs for one inode. Retire its aliases and
+  // outstanding read fills even if we cannot use this new mapping. Keep
+  // simultaneous OPENs of other inodes in the same shard eligible.
+  if (reopen) EraseHandles(g, {&key.inode, 1});
+  const auto& proof = layout.proof;
+  if (!epoch || epoch != g.owner || generation != g.opens || now < sent || now >= sent + kLifetime || !proof.high ||
+      !proof.low || !proof.end || proof.shard != shard || info.inode != key.inode || info.directory || info.symlink ||
+      info.special.kind != NodeKind::kNone || (key.token & ~(kSequenceLimit - 1)) != kReadOnlyPin || !leases.Live(key))
+    return false;
+  if (g.proof.end) {
+    // OPENs can finish out of order. Even if the grant has just expired,
+    // never install an earlier offset or trust a concurrent, different head.
+    const auto latest = std::max(g.proof.end, g.observed);
+    if (proof.SameHead(g.proof)) {
+      if (proof.end < latest) return false;
+    } else if (sent < g.until) {
+      Revoke(g);
+      return false;
+    }
+    if (g.until <= now) {
+      // Discard expired mappings. Other OPENs have their own send times
+      // and must independently match the new proof.
+      Revoke(g);
+      g.opens = generation;
+    } else if (proof.end != g.proof.end) {
+      if (proof.end > latest) Observe(g, proof.end);
+      return false;
+    }
+  }
+
+  // The decoder checked the Blob namespace and physical bounds. A leading
+  // hole supplies neither representation and requires an ordinary lookup.
+  const auto& first = layout.first;
+  if (first.length) {
+    if (first.block || !first.Fits(info.size) || !layout.small.empty() ||
+        (g.cluster && g.cluster != first.segment.high))
+      return false;
+  } else if (layout.small.size() != info.size) {
+    return false;
+  }
+  // Only a cold grant acquires a deadline here. Even an identical OPEN
+  // proof must never prolong the lifetime of another cached mapping.
+  if (!g.proof.end) {
+    g.proof = proof;
+    g.until = sent + kLifetime;
+  }
+  if (first.length) g.cluster = first.segment.high;
+  return files_.Put(Identity({key.inode, key.token, {}}), File(layout, info, g.handles));
 }
 ExtentCache::Poll ExtentCache::Begin(uint16_t shard, uint64_t owner, std::string* previous) {
   std::lock_guard lock(mutex_);
@@ -105,7 +186,7 @@ bool ExtentCache::Advance(Grant& g, const ReaderProof& next, std::string_view by
       base != expected_base || base > g.proof.end)
     return false;
   EraseHandles(g, changes.Files());
-  g.generation = g.edits;
+  g.generation = g.opens = g.edits;
   g.observed = 0;
   g.proof = next;
   return true;
@@ -194,10 +275,24 @@ bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewa
     if (!Identify(r, i, key, offset, length)) return false;
     const auto mark = out.extents.size();
     const bool repeat = previous && key.token && live.inode == key.parent && live.token == key.token;
+    std::string_view data;
     auto locate = [&](const File& f) {
       if (f.revision != (key.token ? grant.handles : grant.edits) || (!r.batch.empty() && !f.attributes)) return false;
-      const Run* run = f.runs.Find(offset / kMaxFileBytes);
-      if (!run || (!repeat && key.token && !leases.Live({key.parent, key.token}))) return false;
+      if (!repeat && key.token && !leases.Live({key.parent, key.token})) return false;
+      const auto* runs = std::get_if<File::Runs>(&f.content);
+      if (!runs) {
+        const auto& small = std::get<std::string>(f.content);
+        if (offset < small.size()) data = std::string_view(small).substr(offset, length);
+        return true;
+      }
+      if (f.attributes && f.attributes->prefix) {
+        const auto& attrs = *f.attributes;
+        if (offset >= attrs.size) return true;
+        length = std::min<uint64_t>(length, attrs.size - offset);
+        if (attrs.CrossesGap(offset, offset + length)) return false;
+      }
+      const Run* run = runs->Find(offset / kMaxFileBytes);
+      if (!run) return false;
       // Estimate equal-width rows from the first hit. Bound mixed batches
       // by the reply budget plus unaligned edges, even for a large first row.
       if (i == 0) {
@@ -211,7 +306,7 @@ bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewa
       for (uint32_t done = 0; done < length;) {
         const auto block = (offset + done) / kMaxFileBytes;
         if (block == run->End()) {
-          run = f.runs.Find(block);
+          run = runs->Find(block);
           if (!run) return false;
         }
         const auto within = static_cast<uint32_t>((offset + done) % kMaxFileBytes);
@@ -232,6 +327,7 @@ bool ExtentCache::Lookup(const Request& r, const Grant& grant, const TokenRenewa
       continue;
     }
     if (!r.batch.empty()) out.results.push_back({{}, file->attributes->Restore(), {}});
+    if (!data.empty()) (r.batch.empty() ? out.data : out.results.back().data) = data;
   }
   return true;
 }
@@ -279,10 +375,7 @@ void ExtentCache::Learn(uint16_t shard, ExtentTicket ticket, const Request& r, c
   if (proof.size() > kReaderProofBytes) {
     if (!Advance(g, mapped, proof, ticket.base)) return Revoke(g);
   } else if (mapped.end > g.proof.end) {
-    // This reply cannot describe intervening edits. Keep the old proof as
-    // the delta base, but fence both cached reads and already issued polls.
-    g.observed = mapped.end;
-    g.generation = g.edits = ++sequence_;
+    Observe(g, mapped.end);
     return;
   }
   // DataReader has validated the requested slices. Independently bound

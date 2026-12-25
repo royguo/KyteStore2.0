@@ -12,9 +12,11 @@ namespace neofs::test {
 template <typename T>
 concept HasLookup = requires(T sdk, Inode id, Entry entry) { sdk.Lookup(id, "name", entry); };
 template <typename T>
+concept HasResolveFile = requires(T sdk, Inode id, Entry entry) { sdk.ResolveFile(id, "name", {&entry}); };
+template <typename T>
 concept HasLookupMany = requires(T sdk, Inode id, std::vector<BatchResult> out) { sdk.LookupMany(id, {"name"}, out); };
-static_assert(!HasLookup<Client> && !HasLookupMany<Client>);
-static_assert(HasLookup<sdk::internal::InodeClient> && HasLookupMany<sdk::internal::InodeClient>);
+static_assert(!HasLookup<Client> && !HasResolveFile<Client> && !HasLookupMany<Client>);
+static_assert(HasResolveFile<sdk::internal::InodeClient> && HasLookupMany<sdk::internal::InodeClient>);
 static_assert(!std::is_constructible_v<DirectoryRef, Inode>);
 static_assert(!std::is_constructible_v<DirectoryHandle, Inode>);
 

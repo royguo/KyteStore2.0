@@ -69,6 +69,61 @@ static void Abandon(std::string endpoint, const std::filesystem::path& work, boo
   OK(sdk.Unlink(path));
 }
 
+static void FirstRead(const std::string& endpoint) {
+  Options options;
+  options.coordinator_endpoints = endpoint;
+  options.resources = {2, 128ull << 20};
+  Client writer;
+  OK(writer.Open(options));
+  // Keep both shards stable while comparing the first cold read. Each
+  // descriptor is a new pin, so an older mapping cannot explain a hit.
+  std::vector<std::pair<std::string, std::string>> values;
+  for (auto size : {0u, 127u, 1024u, 1025u, 4095u, 4096u, 4097u, 65536u}) {
+    auto path = "/first-read-" + std::to_string(size);
+    std::string bytes(size, 'a' + size % 17);
+    FileHandle file;
+    OK(writer.CreateStream(path, file, false, false));
+    if (size) OK(writer.PWrite(file, 0, bytes));
+    OK(writer.CloseFile(file));
+    values.emplace_back(path, bytes);
+  }
+  for (auto mode : {0, 1, 2}) {
+    options.cache_extents = mode != 0;
+    options.auto_renew_files = mode != 1;
+    Client sdk;
+    OK(sdk.Open(options));
+    // Establish both peer connections before counting RPCs. GetStats
+    // touches neither the file handles nor their cached mappings.
+    Stats stats;
+    for (uint16_t shard : {0, 1}) OK(sdk.GetStats(shard, stats));
+    for (auto& [path, bytes] : values) {
+      FileHandle file;
+      FileInfo info;
+      sdk::InodeAttributes fields;
+      const auto before = sdk.GetClientStats();
+      // The path can borrow the attribute output. Replacing the map
+      // must not invalidate the name before OpenRead copies it.
+      fields.extended["user.path"] = path;
+      OK(sdk.OpenRead(fields.extended.at("user.path"), file, info, &fields));
+      CHECK(fields.extended.empty());
+      CHECK(info.size == bytes.size() && info.inode == file.inode && info.name == path.substr(1));
+      CHECK(sdk.GetClientStats().peer_rpcs == before.peer_rpcs + 1);
+      auto result = sdk.PReadAsync(file, 0, 4096).get();
+      OK(result.status);
+      CHECK(result.data == bytes.substr(0, 4096));
+      const auto after = sdk.GetClientStats();
+      CHECK(after.peer_rpcs == before.peer_rpcs + (mode == 2 ? 1 : 2));
+      CHECK(after.extent_cache_hits == before.extent_cache_hits + (mode == 2));
+      std::string actual;
+      OK(sdk.PRead(file, 1, 65536, actual));
+      CHECK(actual == (bytes.empty() ? bytes : bytes.substr(1)));
+      OK(sdk.CloseFile(file));
+      CHECK(!sdk.GetClientStats().extent_cache_bytes);
+    }
+  }
+  for (auto& [path, _] : values) OK(writer.Unlink(path));
+}
+
 // Two SDKs, three independent reader pins on one inode and an unrelated hot
 // file on the same owner. Count physical metadata requests, not peer traffic
 // that also includes the writer publications and reader heartbeats.
@@ -364,7 +419,10 @@ int main(int argc, char** argv) {
   if (argc == 4) {
     const std::string_view mode = argv[3];
     if (mode == "handles") {
+      // Exercise selective invalidation before the first-read fixture
+      // unlinks its data. Reclaiming dead Blobs can reset shard history.
       neofs::test::HandleIsolation(argv[1]);
+      neofs::test::FirstRead(argv[1]);
       std::puts("local and remote handle invalidation verified");
       return 0;
     }

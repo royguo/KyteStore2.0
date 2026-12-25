@@ -5,6 +5,7 @@
 #include "codec.h"
 #include "format/advisory_lock.h"
 #include "format/attributes.h"
+#include "format/open_layout.h"
 
 namespace neofs {
 static constexpr uint32_t kWire = 0x1a4f454e;  // NEO, version 26 includes inode timestamps.
@@ -651,6 +652,46 @@ static bool DecodeAttributes(Decoder& d, Entry& x) {
          (!x.symlink || (x.nlink && x.size && x.size <= sdk::kMaxSymlinkBytes && !IsStriped(x.inode))) &&
          x.creation_time_ms >= -1 && x.modification_time_ms >= -1;
 }
+std::string EncodeOpenInfo(const Entry& info, std::string_view header) {
+  Encoder e;
+  e.U8(1);
+  EncodeAttributes(e, info);
+  if (!header.empty()) e.String(header);
+  return std::move(e.bytes);
+}
+
+bool DecodeOpenInfo(std::string_view bytes, uint16_t shards, uint32_t flags, OpenToken& out, ReaderProof& revision,
+                    Entry& info, sdk::InodeAttributes* fields, OpenLayout* layout) {
+  if (bool(flags & kOpenLayout) != bool(layout) || !(flags & kOpenInfo) || !ValidOpenFlags(flags, false) ||
+      bool(flags & kOpenAttributes) != bool(fields))
+    return false;
+  Decoder d(bytes);
+  OpenToken key;
+  ReaderProof stamp;
+  Entry entry;
+  if (!DecodeOpenReply(d.Take(16), shards, kOpenReader, key) || d.U8() != 1 || !DecodeAttributes(d, entry) ||
+      entry.inode != key.inode || entry.directory || entry.symlink || entry.special.kind != sdk::NodeKind::kNone ||
+      !entry.nlink)
+    return false;
+  sdk::InodeAttributes header;
+  if (fields && (!attributes::DecodeReply(d.String(attributes::kMaxBytes + 8), header) || !header.extended.empty() ||
+                 header.subdirectories))
+    return false;
+  OpenLayout hint;
+  if (layout && !hint.Decode(d, entry.size)) return false;
+  if (!stamp.Decode(d.Take(kReaderProofBytes)) || stamp.shard != static_cast<uint16_t>(key.inode)) return false;
+  if (layout &&
+      (!hint.proof.Decode(d.Take(kReaderProofBytes)) || !hint.proof.SameHead(stamp) || hint.proof.end < stamp.end))
+    return false;
+  if (!d.Done()) return false;
+  if (layout) *layout = std::move(hint);
+  if (fields) *fields = std::move(header);
+  info = std::move(entry);
+  out = key;
+  revision = stamp;
+  return true;
+}
+
 std::string EncodeReply(const Reply& r, kytestore_status_t status, bool reusable) {
   Encoder e;
   // Reserve the exact frame once. Growing a string geometrically copies

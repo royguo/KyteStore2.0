@@ -119,7 +119,7 @@ static void Verify(sdk::internal::InodeClient& sdk, Inode dir) {
     CHECK(data == Contents(i));
   }
   Entry e;
-  CHECK(sdk.Lookup(dir, Name(7), e).code == KYTESTORE_NOT_FOUND);
+  CHECK(sdk.ResolveFile(dir, Name(7), {&e}).code == KYTESTORE_NOT_FOUND);
   CHECK(sdk.Rmdir(kRoot, "train").code == KYTESTORE_BUSY);
 }
 static void Batch(sdk::internal::InodeClient& sdk, Inode dir) {
@@ -137,7 +137,7 @@ static void Batch(sdk::internal::InodeClient& sdk, Inode dir) {
   CHECK(sdk.CreateFiles(dir, {{"partial", "x"}, {"large", std::string(kMaxFileBytes + 1, 'x')}}, results).code ==
         KYTESTORE_REQUEST_TOO_LARGE);
   Entry e;
-  CHECK(sdk.Lookup(dir, "partial", e).code == KYTESTORE_NOT_FOUND);
+  CHECK(sdk.ResolveFile(dir, "partial", {&e}).code == KYTESTORE_NOT_FOUND);
   OK(sdk.CreateFiles(dir, create, results));
   CHECK(results.size() == names.size());
   for (size_t i = 0; i < results.size(); ++i) {
@@ -368,7 +368,7 @@ static void PublishDirectory(sdk::internal::InodeClient& sdk, bool recovered) {
     CHECK(!other.empty());
     OK(sdk.Rename(parent.inode, "loading", kRoot, other));
     Entry moved;
-    OK(sdk.Lookup(kRoot, other, moved));
+    OK(sdk.ResolveFile(kRoot, other, {&moved}));
     CHECK(moved.inode == tree.inode);
     CHECK(sdk.Rename(kRoot, other, tree.inode, "cycle").code == KYTESTORE_INVALID_ARGUMENT);
     Stats before, after;
@@ -381,12 +381,12 @@ static void PublishDirectory(sdk::internal::InodeClient& sdk, bool recovered) {
                 after.page_reads - before.page_reads, after.appends - before.appends, after.syncs - before.syncs,
                 after.appended_bytes - before.appended_bytes);
   } else {
-    OK(sdk.Lookup(kRoot, "dataset", parent));
-    OK(sdk.Lookup(parent.inode, "ready", dst));
+    OK(sdk.ResolveFile(kRoot, "dataset", {&parent}));
+    OK(sdk.ResolveFile(parent.inode, "ready", {&dst}));
   }
   Entry current;
-  CHECK(sdk.Lookup(parent.inode, "loading", current).code == KYTESTORE_NOT_FOUND);
-  OK(sdk.Lookup(dst.inode, "training", current));
+  CHECK(sdk.ResolveFile(parent.inode, "loading", {&current}).code == KYTESTORE_NOT_FOUND);
+  OK(sdk.ResolveFile(dst.inode, "training", {&current}));
   CHECK(current.directory && (recovered || current.inode == tree.inode));
   OK(sdk.PRead(current.inode, names, results));
   CHECK(results.size() == names.size());
@@ -447,7 +447,7 @@ static void LocalIngest(sdk::internal::InodeClient& sdk, bool recovered) {
     for (auto& r : results) CHECK(r.status.code == KYTESTORE_ALREADY_EXISTS);
     std::filesystem::remove_all(root);
   } else
-    OK(sdk.Lookup(kRoot, "local-ingest", dir));
+    OK(sdk.ResolveFile(kRoot, "local-ingest", {&dir}));
   for (const auto& f : rows) {
     std::string bytes;
     for (size_t offset = 0; offset <= f.data.size(); offset += kMaxRangeBytes) {
@@ -493,7 +493,7 @@ static void PartialMove(const sdk::internal::InodeClient& sdk, bool recovered) {
     for (size_t i = 0; i < out.size(); ++i) CHECK(out[i].status.ok() == (i != gap));
     return;
   }
-  OK(sdk.Lookup(kRoot, name, src));
+  OK(sdk.ResolveFile(kRoot, name, {&src}));
   OK(sdk.PRead(kRoot, targets, out));
   CHECK(out.size() == moves.size() && out[gap].status.code == KYTESTORE_NOT_FOUND);
   for (size_t i = 0; i < out.size(); ++i)
@@ -532,9 +532,9 @@ static void MoveAcrossParents(const sdk::internal::InodeClient& sdk, Inode dir) 
   CHECK(out.size() == moves.size() && out[2].status.code == KYTESTORE_ALREADY_EXISTS);
   for (unsigned i : {0, 1, 3, 4}) {
     OK(out[i].status);
-    CHECK(sdk.Lookup(dir, moves[i].name, file).code == KYTESTORE_NOT_FOUND);
+    CHECK(sdk.ResolveFile(dir, moves[i].name, {&file}).code == KYTESTORE_NOT_FOUND);
   }
-  OK(sdk.Lookup(kRoot, moves[1].target, file));
+  OK(sdk.ResolveFile(kRoot, moves[1].target, {&file}));
   CHECK(file.directory && file.inode == sub.inode);
   std::string bytes;
   OK(sdk.ReadFile(sub.inode, "child", bytes));
@@ -570,8 +570,8 @@ static void RenameChain(const sdk::internal::InodeClient& sdk, Inode dir) {
     CHECK(results.size() == pairs.size());
     for (const auto& r : results) OK(r.status);
     Entry e;
-    CHECK(sdk.Lookup(dir, pairs.front().name, e).code == KYTESTORE_NOT_FOUND);
-    OK(sdk.Lookup(dir, pairs.back().target, e));
+    CHECK(sdk.ResolveFile(dir, pairs.front().name, {&e}).code == KYTESTORE_NOT_FOUND);
+    OK(sdk.ResolveFile(dir, pairs.back().target, {&e}));
     CHECK(e.inode == original.inode);
     std::string bytes;
     OK(sdk.ReadFile(dir, pairs.back().target, bytes));
@@ -687,7 +687,7 @@ static void Striped(sdk::internal::InodeClient& a, const Options& options, std::
       }
     }
     Entry original;
-    OK(a.Lookup(root.inode, keys[0], original));
+    OK(a.ResolveFile(root.inode, keys[0], {&original}));
     std::string baseline_data;
     OK(a.ReadFile(root.inode, keys[0], baseline_data));
     OK(a.RenameMany(root.inode, root.inode, {{keys[0], pairs[1].target}}, moved));
@@ -732,7 +732,7 @@ static void Striped(sdk::internal::InodeClient& a, const Options& options, std::
       CHECK(moved[i].entry.name == pairs[1].target && moved[i].data.empty());
     }
     OK(b.Truncate(root.inode, pairs[1].target, baseline_data.size()));
-    OK(b.Lookup(root.inode, pairs[1].target, e));
+    OK(b.ResolveFile(root.inode, pairs[1].target, {&e}));
     CHECK(e.inode == original.inode && e.size == baseline_data.size());
     OK(a.Rename(root.inode, pairs[1].target, root.inode, keys[0]));
     OK(b.PRead(handle, 0, kMaxRangeBytes, bytes));
@@ -741,12 +741,12 @@ static void Striped(sdk::internal::InodeClient& a, const Options& options, std::
     CHECK(b.PRead(handle, 0, 4, bytes).code == KYTESTORE_CLOSED);
     CHECK(a.RenameMany(root.inode, root.inode, {pairs[0], {keys[1], "bad/name"}}, moved).code ==
           KYTESTORE_INVALID_ARGUMENT);
-    for (auto& pair : pairs) OK(b.Lookup(root.inode, pair.name, e));
+    for (auto& pair : pairs) OK(b.ResolveFile(root.inode, pair.name, {&e}));
     OK(a.RenameMany(root.inode, root.inode, pairs, moved));
     CHECK(moved.size() == 2);
     for (auto& item : moved) OK(item.status);
     for (auto& pair : pairs) {
-      OK(b.Lookup(root.inode, pair.target, e));
+      OK(b.ResolveFile(root.inode, pair.target, {&e}));
       std::swap(pair.name, pair.target);
     }
     OK(b.RenameMany(root.inode, root.inode, pairs, moved, RenameMode::kReplace));
@@ -759,7 +759,7 @@ static void Striped(sdk::internal::InodeClient& a, const Options& options, std::
     OK(b.CreateFile(child, "tmp", e, "nested"));
     auto source = e.inode;
     OK(a.Rename(child, "tmp", child, "leaf", RenameMode::kReplace));
-    OK(b.Lookup(child, "leaf", e));
+    OK(b.ResolveFile(child, "leaf", {&e}));
     CHECK(e.inode == source);
   } else if (mode.starts_with("stripe-recovered-")) {
     // Only the non-home shard has restarted. A live confirmation RPC cannot succeed.
@@ -793,7 +793,7 @@ static void Striped(sdk::internal::InodeClient& a, const Options& options, std::
     PartialIngest(a, true);
     PartialMove(a, true);
     PublishDirectory(a, true);
-    OK(a.Lookup(kRoot, "shared", root));
+    OK(a.ResolveFile(kRoot, "shared", {&root}));
     CHECK(IsStriped(root.inode));
   }
   auto names = Walk(a, root.inode, 7);
@@ -805,7 +805,7 @@ static void Striped(sdk::internal::InodeClient& a, const Options& options, std::
     OK(a.ReadFile(root.inode, Name(i), data));
     CHECK(data == Contents(i));
   }
-  OK(a.Lookup(root.inode, "child", e));
+  OK(a.ResolveFile(root.inode, "child", {&e}));
   CHECK(IsStriped(e.inode) && Placement(e.inode, options.shard_count).Size() == 2);
   std::string data;
   OK(a.ReadFile(e.inode, "leaf", data));
@@ -832,12 +832,12 @@ static void FixedWidth(const Options& options, sdk::internal::InodeClient& a, st
     CHECK(home == std::vector<uint16_t>{static_cast<uint16_t>(parent.inode)});
     for (unsigned invalid : {0, 5, 65536}) {
       CHECK(b.Mkdir(parent.inode, "corpus", dir, {.stripe_count = invalid}).code == KYTESTORE_INVALID_ARGUMENT);
-      CHECK(a.Lookup(parent.inode, "corpus", dir).code == KYTESTORE_NOT_FOUND);
+      CHECK(a.ResolveFile(parent.inode, "corpus", {&dir}).code == KYTESTORE_NOT_FOUND);
     }
     OK(a.Mkdir(parent.inode, "corpus", dir, {.stripe_count = kWidth}));
     Entry duplicate;
     CHECK(b.Mkdir(parent.inode, "corpus", duplicate, {.stripe_count = 2}).code == KYTESTORE_ALREADY_EXISTS);
-    OK(b.Lookup(parent.inode, "corpus", duplicate));
+    OK(b.ResolveFile(parent.inode, "corpus", {&duplicate}));
     CHECK(duplicate.inode == dir.inode);
     // The directory home may own none of the child names. Warm both remote
     // confirmations, then delete and reuse the binding from the other SDK.
@@ -863,8 +863,8 @@ static void FixedWidth(const Options& options, sdk::internal::InodeClient& a, st
   } else if (mode.starts_with("fixed-partial-")) {
     dir.inode = std::stoull(std::string(mode.substr(std::string_view("fixed-partial-").size())));
   } else {
-    OK(b.Lookup(kRoot, "dataset", parent));
-    OK(b.Lookup(parent.inode, "corpus", dir));
+    OK(b.ResolveFile(kRoot, "dataset", {&parent}));
+    OK(b.ResolveFile(parent.inode, "corpus", {&dir}));
   }
   std::vector<uint16_t> owners;
   OK(b.GetDirectoryShards(dir.inode, owners));
@@ -1070,17 +1070,17 @@ static void Exercise(const Options& options, std::string_view mode) {
     // 46 whole-file replacements exceed the inline limit. Each uses a temporary writer open and close.
     CHECK(after.mutations == 150 + 2 * 46 && after.data_appends > 0 && after.data_syncs == after.data_appends);
   } else if (mode == "read") {
-    OK(a.Lookup(kRoot, "train", dir));
+    OK(a.ResolveFile(kRoot, "train", {&dir}));
     Stats after;
     OK(a.GetStats(static_cast<uint16_t>(dir.inode), after));
     CHECK(after.replay_bytes);
   } else if (mode == "resume") {
-    OK(a.Lookup(kRoot, "train", dir));
+    OK(a.ResolveFile(kRoot, "train", {&dir}));
     OK(a.CreateFile(dir.inode, "after-failover", dir, "new session"));
     Observe(options, a);
     return;
   } else if (mode == "check-resume") {
-    OK(a.Lookup(kRoot, "train", dir));
+    OK(a.ResolveFile(kRoot, "train", {&dir}));
     std::string data;
     OK(a.ReadFile(dir.inode, "after-failover", data));
     CHECK(data == "new session");

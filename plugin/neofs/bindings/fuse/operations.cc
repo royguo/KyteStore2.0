@@ -95,7 +95,7 @@ static void SetAttr(fuse_req_t req, fuse_ino_t id, struct stat* attr, int mask, 
   if (int error = State(req).writers.Publish(id)) return (void)fuse_reply_err(req, error);
   if (State(req).inode_attributes && !(mask & FUSE_SET_ATTR_SIZE)) {
     if (int error = SetFields(req, id, *attr, mask)) return (void)fuse_reply_err(req, error);
-    return GetAttr(req, id, fi);
+    return ReplySetAttr(req, id, fi);
   }
   // A normal touch asks the kernel for both timestamps. Like a noatime mount,
   // only record mtime. Never claim to have stored a caller-specified atime.
@@ -122,7 +122,7 @@ static void SetAttr(fuse_req_t req, fuse_ino_t id, struct stat* attr, int mask, 
     }
   }
   if (error) return (void)fuse_reply_err(req, error);
-  GetAttr(req, id, fi);
+  ReplySetAttr(req, id, fi);
 }
 
 static void Seek(fuse_req_t req, fuse_ino_t id, off_t offset, int whence, fuse_file_info* fi) {

@@ -194,6 +194,22 @@ static void HardLinks(Client& a, Client& b) {
   }
   CHECK(aliases == 2);
   CheckLinkCounts(b);
+  // The caller may reuse the FileInfo that provided the name. Read-only
+  // Open obtains attributes from the inode owner, even across redirects.
+  FileHandle projection;
+  info.name = third;
+  const auto before = a.GetClientStats().peer_rpcs;
+  OK(a.OpenRead(root, info.name, projection, info));
+  CHECK(a.GetClientStats().peer_rpcs == before + 2);
+  CHECK(info.inode == original.inode && projection.inode == original.inode && info.name == third);
+  CHECK(info.nlink == 4 && info.size == 8 && !info.directory);
+  CHECK(a.PWrite(projection, 0, "no").code == KYTESTORE_INVALID_ARGUMENT);
+  OK(a.CloseFile(projection));
+  const auto before_local = a.GetClientStats().peer_rpcs;
+  OK(a.OpenRead("/" + src, projection, info));
+  CHECK(a.GetClientStats().peer_rpcs == before_local + 1);
+  CHECK(info.name == src && info.inode == original.inode && info.size == 8);
+  OK(a.CloseFile(projection));
   FileHandle handle;
   OK(a.OpenFile(root, third, handle));
   OK(b.WriteFile(root, fourth, "shared"));

@@ -12,14 +12,20 @@ using sdk::posix::Errno;
 class StatRequest final : public MetadataRequest {
  public:
   StatRequest(fuse_req_t req, Inode id, Inode parent, DirectoryHandle directory, std::string name,
-              const File* file = nullptr)
+              const File* file = nullptr, bool directory_stat = false)
       : MetadataRequest(req, id),
         client_(State(req).client),
         parent_(parent),
         directory_(directory),
         name_(std::move(name)),
         file_(file),
+        directory_stat_(directory_stat),
         extra_(State(req).inode_attributes ? &fields_ : nullptr) {}
+
+  std::optional<DirectoryBinding> Directory() const override {
+    if (!directory_stat_) return {};
+    return DirectoryBinding{directory_, parent_, name_};
+  }
 
   int Execute() override {
     if (file_) return file_->Stat(info_, extra_);
@@ -32,7 +38,7 @@ class StatRequest final : public MetadataRequest {
     return Errno(client_.Stat(directory_, name_, info_, child_, extra_));
   }
 
-  void Reply(int error) override {
+  void Reply(fuse_req_t req, int error) override {
     auto& mount = State(req);
     if (!inode) {
       // The target was unknown at submission. Another request may have
@@ -67,6 +73,7 @@ class StatRequest final : public MetadataRequest {
   DirectoryHandle directory_;    // Copied before the kernel can forget the parent.
   std::string name_;             // libfuse reuses the receive buffer immediately.
   const File* file_;             // Optional stable description. RELEASE waits for this inode.
+  bool directory_stat_;          // No LOOKUP, file, or descriptor may share this result.
   FileInfo info_;                // Returned attributes and inode identity.
   DirectoryHandle child_;        // Directory identity from the same lookup.
   sdk::InodeAttributes fields_;  // Optional extended attributes.
@@ -82,7 +89,7 @@ static void Lookup(fuse_req_t req, fuse_ino_t parent, const char* name) {
   mount.metadata.Submit(std::make_unique<StatRequest>(req, 0, parent, it->second.directory, name));
 }
 
-void GetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
+static void SubmitAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi, bool group) {
   auto& mount = State(req);
   if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
   ++mount.getattr;
@@ -95,9 +102,18 @@ void GetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   auto node = mount.nodes.find(id);
   if (node == mount.nodes.end())
     mount.metadata.Submit(std::make_unique<StatRequest>(req, id, 0, DirectoryHandle{}, ""));
-  else
-    mount.metadata.Submit(
-        std::make_unique<StatRequest>(req, id, node->second.parent_id, node->second.parent, node->second.name));
+  else {
+    const auto& n = node->second;
+    const bool directory = group && !fi && (id == FUSE_ROOT_ID || n.directory != DirectoryHandle{});
+    mount.metadata.Submit(std::make_unique<StatRequest>(req, id, n.parent_id, n.parent, n.name, nullptr, directory));
+  }
+}
+
+static void GetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) { SubmitAttr(req, id, fi, true); }
+
+void ReplySetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
+  // The result belongs to a mutation, even when it targets a directory.
+  SubmitAttr(req, id, fi, false);
 }
 
 // An OpenFile is non-movable. Keep its map node private until OPEN succeeds
@@ -116,7 +132,7 @@ class OpenRequest final : public MetadataRequest {
   int Execute() override {
     return file_.mapped().Acquire(parent_, name_, inode, fi_.flags, validate_ ? &revision_ : nullptr);
   }
-  void Reply(int error) override {
+  void Reply(fuse_req_t req, int error) override {
     auto& mount = State(req);
     auto& pages = mount.nodes.at(inode).pages;
     if (error) {
@@ -164,7 +180,7 @@ static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   } else {
     // Write pins, truncation and the per-inode writer table stay serialized.
     OpenRequest request(req, id, node->second, *fi);
-    request.Reply(request.Execute());
+    request.Reply(req, request.Execute());
   }
 }
 
@@ -172,7 +188,7 @@ class ReleaseRequest final : public MetadataRequest {
  public:
   ReleaseRequest(fuse_req_t req, Description file) : MetadataRequest(req, file.mapped().Id()), file_(std::move(file)) {}
   int Execute() override { return file_.mapped().Close(); }
-  void Reply(int error) override {
+  void Reply(fuse_req_t req, int error) override {
     // A rejected post never ran Execute. The kernel will not send RELEASE
     // again. Close the pin here only when the SDK has not yet been called.
     if (file_.mapped().Id()) error = file_.mapped().Close();

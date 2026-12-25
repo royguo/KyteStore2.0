@@ -56,6 +56,7 @@ Choose the [native SDK](#ch08) to control placement, batch operations and asynch
 | Capability | Native C++ | Native C | HDFS C++ | HDFS C | Java | FUSE |
 | --- | --- | --- | --- | --- | --- | --- |
 | Create, open, read, append and sync | Supported | Supported | Supported | Supported | Supported | Supported |
+| Return file attributes with a read-only open (`OpenRead`) | Supported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
 | Seek and positioned reads | Supported | Supported | Supported | Supported | Supported | Supported |
 | Positioned writes | Supported | Supported | Unsupported | Unsupported | Unsupported | Supported |
 | Shrink or extend by truncating | Supported | Supported | Partial | Partial | Partial | Supported |
@@ -132,7 +133,9 @@ The current [format](../../plugin/neofs/src/format/superblock.h) uses superblock
 
 ### Consistency and publication
 
-A valid open file handle pins the inode. A read overlapping a write or truncate can fail or return old data or a mixture of versions. A path walk, paginated listing or batch across owners has no common snapshot. The [extent cache](../../plugin/neofs/src/sdk/io/extent_cache.h) normally polls active shards every second and expires unconfirmed mappings after three seconds. Another SDK can see older mappings until refresh. Disabling `cache_extents` forces an owner lookup for each positioned read. Kernel and stream caches can still hold data.
+A valid handle pins the inode. `OpenRead` reports its attributes at open time. Later reads can observe changes. A read overlapping a write or truncate can fail or return old data or a mixture of versions. A path walk, paginated listing or batch across owners has no common snapshot.
+
+The [SDK cache](../../plugin/neofs/src/sdk/io/extent_cache.h) normally polls active shards every second. Cached inline bytes and mappings expire after three seconds without confirmation. An existing reader can see an older version until refresh. Disabling `cache_extents` forces an owner lookup for each SDK positioned read. Kernel and stream caches can still hold data.
 
 An aligned write through an automatically renewed exclusive handle can return before metadata publication. Wait for and check every future, then check `FSync` and `CloseFile`. Publish a closed temporary file by rename. For a multi-file version, publish a manifest last and have consumers read it once. A directory sync does not flush open children.
 
@@ -176,6 +179,7 @@ Use a trusted client network. The [mount](../../plugin/neofs/bindings/fuse/mount
 | More writers add latency on one mount | Writes to the same inode serialize, including aliases | Give each worker a separate file and publish a manifest. |
 | Random small writes lag | Partial blocks can require reading the original bytes and waiting for publication | Combine adjacent changes into aligned 4 KiB blocks where practical. Keep required sync points. |
 | A directory dominates one NM | Its original width still limits placement | Create a wider directory and ingest new files there. Reuse listing attributes to avoid extra lookups. |
+| Each sample requires a stat and a read-only open | Separate calls add a round trip and can resolve different inodes after a rename | Use C++ [`OpenRead`](#ch08) on a [compatible owner](#ch17). Compare [training IO](#ch16) with the same file sizes and cache settings. |
 | Bursts return `BUSY` | [Admission limits](../../plugin/neofs/src/resources.cc) constrain jobs and bytes separately | Bound outstanding jobs and bytes. Check queue rejections before increasing depth. |
 | Space use stays high after deletion | Open handles, obsolete records and pending GC delay reclamation | Close unused handles and track [space and GC](#ch13) across fresh reports. |
 
@@ -228,11 +232,13 @@ Under pressure, checkpointing writes page segments and synchronizes the replacem
 
 For an existing file, the [inode owner](../../plugin/neofs/src/index/handles.cc) opens, renews and closes ordinary read-only handles in memory. It records the upper bound of each batch of up to 65,536 reader sequence numbers in the WAL before acknowledging the first grant. This prevents token reuse after recovery. Creating a file, granting a lock or removing the last link can still require a commit.
 
+For a read-only open that returns attributes, the [shard queue](../../plugin/neofs/src/server/group.h) groups consecutive such opens separately from edits. The inode owner takes the attributes and optional [initial layout](../../plugin/neofs/src/format/open_layout.h) from the same inode. It returns the file revision after commit. A separate short-lived shard grant controls SDK reuse of the layout. The file revision controls Linux page reuse.
+
 ### From a system call to storage
 
 ![A cold lookup returns the mapping and a reader token. The SDK reads the external bytes from CS.](images/neofs/read.svg)
 
-* **Read.** A Linux page-cache hit can satisfy a mounted read or mapped access locally. On a miss the mount calls the SDK. A valid [extent cache](../../plugin/neofs/src/sdk/io/extent_cache.cc) hit saves a mapping RPC but still reads the external bytes. The NM can return inline bytes directly. First-touch faults and readahead can fetch more than the requested range.
+* **Read.** Linux can serve a mounted read or mapped access from the page cache. On a miss the mount calls the SDK. A valid [SDK cache](../../plugin/neofs/src/sdk/io/extent_cache.cc) hit supplies inline bytes directly or gives the SDK the addresses for a Data Blob read. Otherwise the SDK asks the NM. First-touch faults and readahead can fetch more than the requested range.
 * **Write.** An overwrite appends new bytes and changes the mapping. [The SDK](../../plugin/neofs/src/sdk/io/data_writer.cc) can defer metadata publication on eligible exclusive writes. A Data Blob acknowledgement and a file publication barrier have different meanings. See [consistency](#ch12) for the exact handoff sequence.
 * **Transactions.** Operations that need agreement across shards use the [transaction manager](../../plugin/neofs/src/transaction/manager.cc) and each shard's existing WAL. A move edits names and parent information. Payloads stay at their original locations.
 
@@ -434,6 +440,8 @@ These are [derived NM defaults](../../plugin/neofs/src/server/sizing.h) for effe
 
 For a client inspect `GetClientStats().settings`, `GetConfigJson(text)` or Java `getConnectionSettings()`. At 4 effective cores and 128 MiB, the [SDK defaults](../../plugin/neofs/include/neofs/sdk/options.h) allow 32 foreground calls, 128 reads or 256 lookups per RPC, 256 queued and running submissions per direction, and a 16 MiB Extent cache. Memory admission can reject work earlier. A larger mapping cache must leave 56 MiB for other allocations.
 
+The [cache budget](../../plugin/neofs/src/resources.cc) covers both extent mappings and retained inline data. `extent_cache_capacity_bytes = 0` selects automatic sizing. The SDK prefetches the initial layout on eligible read-only opens by default. Setting either `auto_renew_files = false` or `cache_extents = false` skips this prefetch. The former requires manual [file renewal](#ch08). The latter disables the SDK extent cache.
+
 ### Starting points by workload
 
 These are trial settings. Keep hardware, data and durability boundaries fixed. Compare the same interval before and after each change on a [disposable filesystem](#ch16). Revert changes that increase tail latency or recovery time without improving useful throughput.
@@ -550,7 +558,7 @@ Use the [C++20 client](../../plugin/neofs/include/neofs/sdk/client.h) for explic
 
 Open one client and share it across application threads. Give each SDK its own [CPU and memory budget](../../plugin/neofs/include/neofs/sdk/options.h). When adapting the example, replace the CO address and set `options.ipv4` to a reachable local IPv4 address in host byte order. Leave `shard_count` at zero for discovery. Check `GetUri` and `GetFilesystemInfo` against the intended filesystem before starting production work.
 
-This function targets namespace 10 on the [five-host cluster](#ch05). It creates a fresh file under `/train`, checks both write completion and publication, closes the writer and reopens the file read-only. Expect success and 4,096 bytes of `x`. Repeating it with the same name should return `ALREADY_EXISTS`.
+This function targets namespace 10 on the [five-host cluster](#ch05). It creates a fresh file under `/train`, checks both write completion and publication, closes the writer and uses `OpenRead` to verify the inode and size before reading. Expect success and 4,096 bytes of `x`. Repeating it with the same name should return `ALREADY_EXISTS`.
 
 ```cpp
 #include <neofs/sdk.h>
@@ -574,6 +582,7 @@ neofs::sdk::Status VerifySample() {
   s = sdk.OpenFile(dir, "sample-01", file,
                    {.create = true, .exclusive = true, .writer_mode = WriterMode::kExclusive});
   if (!s.ok()) return s;
+  const auto written_inode = file.inode;
   const std::string expected(4096, 'x');
   auto pending = sdk.PWriteAsync(file, 0, expected);
   s = pending.get();
@@ -582,10 +591,14 @@ neofs::sdk::Status VerifySample() {
   if (!s.ok()) return s;
   if (!closed.ok()) return closed;
   FileHandle reader;
-  s = sdk.OpenFile(dir, "sample-01", reader, {.access = FileAccess::kReadOnly});
+  FileInfo info;
+  s = sdk.OpenRead(dir, "sample-01", reader, info);
   if (!s.ok()) return s;
   std::string actual;
-  s = sdk.ReadFully(reader, 0, expected.size(), actual);
+  if (info.inode != written_inode || info.size != expected.size())
+    s = {KYTESTORE_IO_ERROR, "sample identity or size changed"};
+  else
+    s = sdk.ReadFully(reader, 0, expected.size(), actual);
   closed = sdk.CloseFile(reader);
   if (!s.ok()) return s;
   if (!closed.ok()) return closed;
@@ -605,8 +618,11 @@ The example returns the first error. In a service, log secondary close errors to
 | Manage names | `Mkdir(path)` accepts an existing directory. The overload returning an entry creates exclusively. `MkdirAll` can leave completed ancestors after failure. `Link` adds an alias, `Rename` defaults to no replacement and `Unlink` removes a name. See [directory operations](#ch07) before recursive removal. |
 | Read or replace a small file | `CreateFile` requires an unused name, `ReadFile` reads the whole file and `WriteFile` updates an existing file. These calls have a 4 KiB bound. `CreateOrReplace` opens a fresh inode at the name. Readers and hard links to the previous inode keep that identity. |
 | Keep a file open | `OpenFile` defaults to read/write on an existing file. Use `FileAccess::kReadOnly` for consumers. `FStat` follows the open inode. Ordinary C++ copies close together. `Dup` adds an independently closable descriptor sharing the lease, offset and append flag. Separate opens have independent offsets. |
+| Open and inspect a regular file | C++ `OpenRead(path, reader, info)` or `OpenRead(dir, name, reader, info)` returns a read-only handle and `FileInfo` from the same grant. The SDK fills in the final component name. Close the handle with `CloseFile`. |
 | Stream or seek | `Read` and `Write` advance a cursor. `Seek` and `Tell` manage it. `PRead`, `PWrite`, explicit `Append` and `Truncate` leave it unchanged. `Append` returns the owner-assigned offset. The append flag changes sequential writes only. Sparse holes read as zeros. |
 | Transfer ranges | Individual positioned calls handle up to 256 KiB. A short read at EOF succeeds. `ReadFully` spans requests and returns `READ_PAST_END` on short input. `ReadRanges` accepts 1–4,096 disjoint nonempty ranges up to 16 MiB total. `MultiPWrite` makes one atomic edit on one open file, up to 64 ranges and 256 KiB total. Later ranges win overlaps. |
+
+For an optional POSIX header, call [`OpenRead`](../../plugin/neofs/include/neofs/sdk/client.h) with `&fields` as the last argument. The [`InodeAttributes`](../../plugin/neofs/include/neofs/sdk/attributes.h) header includes mode, ownership and timestamps. It requires `inode_attributes`. The `extended` map is empty. Request `user.*` values separately with `GetAttributes(info.inode, fields)`. An [owner without open-time attribute support](#ch17) or a volume without the requested header returns `UNSUPPORTED`.
 
 ### Select the writer and completion boundary
 
@@ -640,15 +656,17 @@ Record `Status.code`, `message` and `cause_code` or the C thread-local `neofs_la
 
 Use [IngestFiles](../../plugin/neofs/README.md#ingesting-files) for bulk loading and [positioned reads](../../plugin/neofs/README.md#asynchronous-data-reads) for random samples. Reuse an open directory or file handle for repeated accesses to deep paths. Budget CPU and memory per SDK with `Options::resources`.
 
-See the [read path](#ch04) and [direct reader](../../plugin/neofs/src/sdk/io/data_reader.cc). When a mapped source is gone or a range is short, the SDK discards all slices and resolves the original read once more at the owner.
+For existing regular files, [`OpenRead` and ordinary read-only `OpenFile`](../../plugin/neofs/src/sdk/file.cc) can prefetch the full inline contents or the first contiguous extent starting at offset zero. The [inode owner](../../plugin/neofs/src/index/filesystem.cc) already has this information. Open does no extra extent-tree traversal or Data Blob read. A [remote hard link](../../plugin/neofs/tests/integration/sdk_cluster.cc) can still require a redirect to the inode owner.
 
-The SDK caches extent mappings. The file data stays in storage. A hit skips the NM lookup for that range. It can still require a Blob read. A checksum or protocol error is returned to the caller. A retired source can report `NOT_FOUND` at open or `CHUNK_DELETED` after open. Both qualify for this single replay.
+A covered `PRead` or `PReadAsync` can skip the NM lookup. Inline data can satisfy it locally. External data still requires a Blob read. A leading hole, a request beyond the cached extent, an expired grant or insufficient cache space can require an ordinary owner lookup. The SDK does not repeat a successful open when it cannot cache the layout.
 
-The SDK refreshes active shards about once a second and stops polling after ten idle seconds. After a write through an open handle, the SDK drops cached mappings for all handles of that file, including hard links. Other SDKs can receive the changed inode list on their next refresh or mapping lookup and keep mappings for unrelated files. A change of owner or metadata head, an incomplete change history, a failed refresh or three seconds without confirmation invalidates the shard's mappings. A concurrent reader may see the previous version until refresh. Coordinate readers and writers at the application layer before publishing a training dataset. Set `cache_extents = false` for an owner lookup on each positioned read. Calls can still observe different versions. See the [extent cache](../../plugin/neofs/src/sdk/io/extent_cache.cc) and [client isolation tests](../../plugin/neofs/tests/integration/tokens.cc).
+See the [read path](#ch04) and [direct reader](../../plugin/neofs/src/sdk/io/data_reader.cc). When a mapped source is gone or a range is short, the SDK discards all slices and resolves the original read once more at the owner. A retired source can report `NOT_FOUND` at open or `CHUNK_DELETED` after open. Both qualify for this single replay. A checksum or protocol error is returned to the caller.
 
-Close each file when the application finishes reading it. `Dup` shares the original token and cached mappings. Closing the last duplicate releases that token's cached mappings immediately. Independent opens of the same inode keep their own mappings. `GetClientStats().extent_cache_bytes` includes both handle and path entries, so it can remain positive after all handles close.
+The SDK refreshes active shards about once a second and stops polling after ten idle seconds. After a write through a handle it drops cached inline data and mappings for all its handles to that inode, including hard links. Other SDKs can see the previous version until refresh. A complete list of changed inodes lets them keep unrelated entries. Owner or metadata head changes, incomplete history, failed refresh or three seconds without confirmation invalidate the shard grant. Opening another file cannot extend that deadline. See the [extent cache](../../plugin/neofs/src/sdk/io/extent_cache.cc) and [client isolation tests](../../plugin/neofs/tests/integration/tokens.cc).
 
-The default mapping budget is one eighth of the effective SDK memory limit. To change it, set `extent_cache_capacity_bytes` before opening the client. Allow space for foreground buffers. The [resource limits](../../plugin/neofs/README.md#resource-limits) and [cache rules](../../plugin/neofs/README.md#reader-tokens-and-cached-extents) describe sizing and invalidation.
+Close each file when done. `Dup` shares the open token and its cache entry. Closing the last duplicate releases that entry. Independent native opens can keep separate entries. `GetClientStats().extent_cache_bytes` includes handle and path entries, so it can remain positive after all handles close.
+
+The default cache budget is one eighth of effective SDK memory. To change it, set `extent_cache_capacity_bytes` before opening the client. Allow space for foreground buffers. See [cache options](#ch06), [resource limits](../../plugin/neofs/README.md#resource-limits) and [cache rules](../../plugin/neofs/README.md#reader-tokens-and-cached-extents).
 
 [Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch08)
 
@@ -807,7 +825,9 @@ The mount can run `LOOKUP` and `GETATTR` RPCs concurrently with `OPEN` and `RELE
 
 Only the mount thread manages the handle tables, validates cached pages and replies to these requests in order. A slow request can delay later replies. Namespace changes wait for outstanding metadata requests to finish. The mount still publishes pending writes before returning file attributes and waits for reads on the same inode before invalidating pages on reopen.
 
-The [metadata queue](../../plugin/neofs/bindings/fuse/metadata_window.cc) takes up to half the SDK call budget, rounded down, with a minimum of one slot and a cap at the asynchronous read depth. On unmount, compare `metadata_peak` with `metadata_limit`. The peak includes requests waiting for an earlier reply. `metadata_submitted` counts submissions and `metadata_rejected` counts refused runtime posts. Check `sdk_rejected` for admission failures across the SDK.
+Consecutive directory `GETATTR` requests already waiting in the kernel can share one observation if they refer to the same inode, parent and name. The mount never waits for more requests. Dispatch seals the group. A later request cannot reuse an in-flight or completed result. File attributes, descriptor queries, `LOOKUP` and `OPEN` keep separate replies and checks.
+
+The [metadata queue](../../plugin/neofs/bindings/fuse/metadata_window.cc) takes up to half the SDK call budget, rounded down, with a minimum of one slot and a cap at the asynchronous read depth. On unmount, compare `metadata_peak` with `metadata_limit`. The peak includes requests waiting for an earlier reply. `metadata_submitted` counts submissions and `metadata_rejected` counts requests affected by a refused runtime post. `metadata_merged` counts directory requests that shared an earlier unsent query. Each still consumes one queue slot. Check `sdk_rejected` for admission failures across the SDK.
 
 ### Writers on a mutable mount
 
@@ -837,7 +857,7 @@ There is room for 128 lock records per inode and 1,024 pending calls per mount. 
 
 The default mount supports shared read-only, shared writable and private mappings. Linux manages file pages outside the SDK memory budget. On a page miss both read-only and read/write descriptors use the SDK's bounded asynchronous read queue. The kernel sends ordinary writes to the mount with FUSE writeback caching disabled. The SDK can still [publish aligned writes in the background](#ch12). Independent inodes can publish concurrently on the existing SDK workers.
 
-The SDK caches extent maps by default. On a mutable reopen the mount drains pending reads of that inode and invalidates the SDK mappings for its open handles, including hard links. This prevents another handle from refilling invalidated Linux pages from an old mapping. For diagnostics, `--cache-extents=false` makes each SDK read consult the owner. This flag leaves the Linux page cache enabled.
+For close-to-open consistency, a mutable mount waits for pending reads of the inode and invalidates older SDK entries across its open handles, including hard links. This keeps an older descriptor from refilling a Linux page with stale inline bytes or an obsolete extent after a fresh open. A new handle can use its own [prefetched data or mapping](#ch08). For diagnostics, `--cache-extents=false` disables this SDK cache while leaving Linux page caching enabled.
 
 | Operation | What the application can rely on |
 | --- | --- |
@@ -848,9 +868,9 @@ The SDK caches extent maps by default. On a mutable reopen the mount drains pend
 | Replace by rename | Existing descriptions and mappings keep the old inode. An open by name after replacement resolves the new inode. A racing lookup can fail with `ESTALE`. |
 | NM unavailable or changing owners | A new open can fail. An existing read-only descriptor can return `ESTALE`. Close it, [verify the reopened file](#ch12) and remap if needed. Existing pages and `mmap` regions may remain readable. Never treat an IO error as EOF or replay an uncertain write blindly. |
 
-The default mount revalidates names and attributes without a TTL. On a read-only open, the NM returns a revision with the handle. The mount permits page reuse only for the same inode with a matching revision. A change of metadata head, an uncovered change history or a different file revision forces a cold open. A hot in-range read needs no extra version RPC. Upgrade NM processes before deploying the new mount. Older NMs can reject the revision request. The open revision is transient and adds no persistent revision field.
+The default mount revalidates names and attributes without a TTL. Each read-only open obtains a transient file revision. Linux page reuse requires the same inode and a matching revision. Equal size and mtime are insufficient. A new metadata head or incomplete change history can force a cold open. An independent [shard grant](../../plugin/neofs/src/sdk/io/extent_cache.cc) controls SDK cache hits. Neither check requires an extra RPC on a Linux page hit. Upgrade [NMs before the mount](#ch17). Older NMs can reject the revision request.
 
-On unmount, `cache_reuse` counts opens allowed to keep pages and `cache_cold` counts opens requiring fresh pages. These are open decisions, independent of page residency. `fuse_reads` and `fuse_read_bytes` count kernel read requests and requested bytes including readahead and page faults. Compare `owner_reads` and `extent_hits` with `fuse_reads` to distinguish owner lookups from SDK mapping hits. `read_peak` and `write_peak` are high-water marks against `read_limit` and `write_limit`. Check queue rejections, grouped reads, publishes and syncs alongside these counts.
+On unmount, `cache_reuse` counts opens allowed to keep pages and `cache_cold` counts opens requiring fresh pages. These are open decisions, independent of page residency. `fuse_reads` and `fuse_read_bytes` count kernel read requests and requested bytes including readahead and page faults. Compare `owner_reads` and `extent_hits` with `fuse_reads` to distinguish owner lookups from SDK hits on inline bytes and mappings. `read_peak` and `write_peak` are high-water marks against `read_limit` and `write_limit`. Check queue rejections, grouped reads, publishes and syncs alongside these counts.
 
 ### Training datasets and checkpoints
 
@@ -866,6 +886,8 @@ On a Linux development host with the [cluster test prerequisites](../../plugin/n
 ./plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --fuse-only --limited
 ./plugin/neofs/test-chaos.sh build-release-libcxx-ut --build plugin/neofs/build --fuse-coherence --disk-mib 512
 ```
+
+The [small-file cases](../../plugin/neofs/tests/fuse/metadata_races.py) overwrite 1,024-byte inline files and 4,096-byte single-extent files through hard links and restore the same mtime. Check the first read after reopening across mounts, including takeover, return and restart. Recreating a name must leave the previous hard link pointing to its original bytes.
 
 Check [writer contention](../../plugin/neofs/tests/fuse/writers.py), [lock ownership](../../plugin/neofs/tests/fuse/locking.py), [mapped writes](../../plugin/neofs/tests/fuse/mapped_write.py) and [page reuse](../../plugin/neofs/tests/fuse/page_cache.py). The [coherence test](../../plugin/neofs/tests/chaos/fuse_coherence.py) keeps mappings open through takeover and recovery. Expect fresh opens to fail during a complete outage, new fences on both shards and a clean offline check. For implementation details see the [mount options](../../plugin/neofs/bindings/fuse/main.cc), [kernel callbacks](../../plugin/neofs/bindings/fuse/operations.cc), [writer table](../../plugin/neofs/src/adapters/posix/writers.h), [POSIX compatibility](../../plugin/neofs/README.md#posix-compatibility) and [plugin test scripts](../../plugin/neofs/README.md).
 
@@ -989,7 +1011,7 @@ The joint Spark test controls one writer per table. In a concurrent deployment, 
 | A writer successfully synchronizes or closes | Earlier confirmed writes covered by that barrier have been published. | For cross-mount handoff, open after the barrier. Reopen and remap any existing view. |
 | A single rename commits | The target name resolves to the moved inode. Open references to a replaced file keep their old identity. | For a multi-file checkpoint, publish a manifest only after every file has succeeded. |
 
-An existing native reader with cached extents can lag until token refresh. A Linux mapping on another mount provides neither live updates nor snapshot isolation. To hand off a mapped file, finish writes, check `msync(MS_SYNC)` and `fsync`, then reopen and remap on the consumer. Follow the [mount rules](#ch10) for append, locking and immutable datasets.
+An existing native reader with cached inline bytes or extents can lag until token refresh. A Linux mapping on another mount provides neither live updates nor snapshot isolation. To hand off a mapped file, finish writes, check `msync(MS_SYNC)` and `fsync`, then reopen and remap on the consumer. Follow the [mount rules](#ch10) for append, locking and immutable datasets.
 
 ### Publish writes and recover a tail
 
@@ -1023,7 +1045,7 @@ A route change can invalidate cached mappings. The SDK briefly retries a route m
 | `UNAVAILABLE` or `IO_TIMEOUT` | Retry a side-effect-free read on the same handle at the original offset, with bounded backoff and jitter. Reduce concurrency on `BUSY`. A failed refill is never EOF. |
 | `CLOSED` or FUSE `ESTALE` | Discard the stale handle and buffered input. Open a fresh handle explicitly. The SDK cannot safely rebind the old handle to the same name. |
 
-Save the filesystem ID, inode, expected version and next unread offset when processing a file. Compare the new handle's `FStat` result or the mounted descriptor's `fstat` result with the saved identity. The same inode can change in place, so check the version against a trusted manifest or checksum as well. Resume at the saved offset only after both checks pass. If the last link disappeared or the name now points elsewhere, stop and resolve the intended input. See the [NM restart](../../plugin/neofs/tests/integration/tokens.cc) and [stream handoff](../../plugin/neofs/tests/chaos/handoff_client.cc) tests.
+Save the filesystem ID, inode, expected version and next unread offset when processing a file. Check the reopened identity against the saved one. In C++, use `OpenRead` or `FStat` to obtain `FileInfo`. On the mount use `fstat` on the new descriptor. The same inode can change in place, so check the version against a trusted manifest or checksum as well. Resume at the saved offset only after both checks pass. If the last link disappeared or the name now points elsewhere, stop and resolve the intended input. See the [NM restart](../../plugin/neofs/tests/integration/tokens.cc) and [stream handoff](../../plugin/neofs/tests/chaos/handoff_client.cc) tests.
 
 ### Recover a writer
 
@@ -1093,6 +1115,8 @@ curl -fsS http://10.0.0.11:9109/metrics | tail -n 1
 ```
 
 Allow two 15-second intervals for discovery and scraping. Prometheus job `kytestore-neofs` watches `admin-data/plugin-targets/neofs.json`. For an external Prometheus instance, scrape those same HTTP endpoints at `/metrics`. SDKs start no listener. An application can expose `Client::GetMetricsText`, `neofs_get_metrics_text` or `NeoFileSystem.getMetricsText()` at that path as OpenMetrics 1.0 and include its endpoint in the target list.
+
+Compare changes in [`GetClientStats()`](../../plugin/neofs/include/neofs/sdk/statistics.h) over the same interval. `extent_cache_hits` counts ranges, including inline hits. `data_blob_reads` counts SDK calls to read external data. `peer_rpcs` includes redirects and retries. A cache hit can save a mapping request while a Blob read still takes time.
 
 ### Inspect a file or directory
 
@@ -1436,6 +1460,22 @@ python3 plugin/neofs/bench/training/local.py --with-fuse --files=4096 --file-byt
 
 Omit `--with-fuse` for a native comparison with and without file handles. With a mount, add `--immutable-dataset` to evaluate a stable read-only dataset. Compare the first pass with repeated passes separately. Use `--lookup=false` to remove the explicit attribute query before each open. The output includes stage latency in `latency_us`, completed NM handlers in `nm.rpc_requests_by_op` and grouped journal writes in `wal.appends` and `wal.syncs`. A hot Linux page cache can eliminate data reads while handle operations still reach the NM. Ordinary reader operations do not each append to the WAL. Include [sequence reservations](#ch04) and background maintenance when interpreting the counts.
 
+To compare C++ `Stat` followed by `OpenFile` with `OpenRead`, run the [local SDK benchmark](../../plugin/neofs/bench/training/local.py) twice per size. `--stat-on-open=true` requires `--engine=sdk` and `--lookup=false`. Each command creates a fresh cluster. Keep the seed, cache setting and concurrency fixed. The default NM inlines the smaller files.
+
+```bash
+set -e
+for size in 1024 4096; do
+  common=(--engine=sdk --files=4096 --file-bytes="$size" --workers=4 --batch-size=8
+          --epochs=2 --seed=42 --cache-extents=true)
+  python3 plugin/neofs/bench/training/local.py "${common[@]}" \
+    --lookup=true --stat-on-open=false >"separate-$size.jsonl"
+  python3 plugin/neofs/bench/training/local.py "${common[@]}" \
+    --lookup=false --stat-on-open=true >"combined-$size.jsonl"
+done
+```
+
+Compare matching epochs using `files_s` and `latency_us.file`. With `stat_on_open` enabled, `latency_us.open` includes checking inode, type and size, and `latency_us.lookup` is `null`. Both paths can prefetch. Compare `sdk_peer_rpcs`, `extent_hits` and `data_blob_reads`. To measure the effect of the SDK cache, repeat both cases with `--cache-extents=false` and save to different files.
+
 ### Measure small-file ingest
 
 From the repository root, use [`bench.sh`](../../plugin/neofs/bench/README.md#small-file-ingest) with matching installed SDK and NM builds, local PostgreSQL and core test binaries in `build-release-libcxx-ut` (or pass `--core PATH`). Each run creates a disposable loopback cluster with four AIO ChunkServers. The local-file case needs an additional 64 MiB and 16,384 local inodes.
@@ -1478,6 +1518,8 @@ Check for a successful exit, `"nm_index":"kyte_tree"` and a final `"phase":"veri
 
 The storage version, product version and C++ ABI answer different questions. Save the Git revision and package manifests, compiler and C++ runtime, effective configuration, filesystem identity and shard assignments before changing anything. Inspect [format tests](../../plugin/neofs/tests/format_contract.cc) for publication failure and concurrent creation coverage. They do not establish mixed-version rolling upgrade support.
 
+**Read-only open negotiation.** The [SDK](../../plugin/neofs/src/sdk/rpc/inode_client.cc) checks [owner capabilities](../../plugin/neofs/src/protocol.h) before sending a request, including after a redirect. Without `kOpenInfoV1`, `OpenRead` returns `UNSUPPORTED`. Ordinary read-only `OpenFile` can use the previous request format. A mutable mount still requires the file revision. Without either `kReadExtentsV1` or `kReaderTokensV1` the SDK omits layout prefetch. Failure to retain a valid layout only affects caching. A malformed grant can return `OUTCOME_UNKNOWN`. These are wire changes and require no volume conversion.
+
 **Reader compatibility.** A prior build can leave durable read pins that remain valid until closed or expired. New ordinary readers lose their pins when the owner restarts. Drain readers as well as writers before switching versions. The [orphan marker](../../plugin/neofs/src/index/lease_record.h) can persist on a zero-link inode. An earlier NM or [offline checker](../../plugin/neofs/src/fsck/namespace.cc) can reject this record even with the same superblock version. Verify downgrade compatibility on a copy before starting older software.
 
 ### Maintenance window
@@ -1510,7 +1552,7 @@ If verification fails, stop the rollout and keep both copies. Restart the previo
 | Meta Blob / Data Blob | The former stores metadata including small inline content. The latter stores external records and recovery headers. |
 | KyteTree / WAL | Per-shard metadata index and its write-ahead log. A checkpoint records a recoverable state from which later commits can be replayed. |
 | Grant / fence | A lease authorizes one owner. The fence distinguishes successive grants so old messages cannot reuse a newer owner's authority. |
-| Reader token / open pin / writer lease | A reader token validates cached mappings. An open pin keeps an inode alive. Ordinary reader pins live in the owner’s memory. A writer lease authorizes mutation. |
+| File revision / shard read grant / open pin | A revision validates Linux pages for one inode. A short-lived grant validates SDK mappings and inline bytes for a shard. An open pin keeps the inode alive. Ordinary reader pins live in the owner’s memory. A writer lease authorizes mutation. |
 | ACK position | End of the contiguous Data Blob prefix whose mappings are committed. A physical append may already extend beyond it. |
 
 ### Status codes and retry decisions
@@ -1534,6 +1576,7 @@ Use the [status definitions](../../include/kytestore/c/status.h) and the [POSIX 
 | --- | --- | --- |
 | Format or start NM | [Commands](#ch07) · [registered options](../../plugin/neofs/src/server/registration.h) | [Configuration](../../plugin/neofs/tests/config_contract.py) · [format](../../plugin/neofs/tests/format_contract.cc) |
 | Native file and batch APIs | [C++](../../plugin/neofs/include/neofs/sdk/client.h) · [C](../../plugin/neofs/include/neofs/c/sdk.h) · [options](../../plugin/neofs/include/neofs/sdk/options.h) | [Contracts](../../plugin/neofs/tests/sdk/filesystem_contract.cc) · [async writes](../../plugin/neofs/tests/sdk/async_write.cc) |
+| Read-only open and first read | [`OpenRead`](../../plugin/neofs/include/neofs/sdk/client.h) · [attributes](../../plugin/neofs/include/neofs/sdk/attributes.h) · [layout](../../plugin/neofs/src/format/open_layout.h) | [Owner protocol](../../plugin/neofs/tests/service.cc) · [cache validity](../../plugin/neofs/tests/sdk/tokens.cc) · [first-read checks](../../plugin/neofs/tests/integration/tokens.cc) |
 | HDFS streams and applications | [C++](../../plugin/neofs/include/neofs/hdfs/filesystem.h) · [C](../../plugin/neofs/include/neofs/c/hdfs.h) · [Java](../../plugin/neofs/bindings/java/README.md) | [HDFS](../../plugin/neofs/tests/hdfs) · [ecosystem tests](../../plugin/neofs/tests/ecosystem) |
 | Mount and recover | [Linux mount](#ch10) · [writer policy](../../plugin/neofs/src/adapters/posix/writers.h) | [Writer tests](../../plugin/neofs/tests/fuse/writers.py) · [handoff](../../plugin/neofs/tests/chaos/fuse_coherence.py) |
 | Metrics and checks | [NM](../../plugin/neofs/src/server/telemetry.cc) · [SDK](../../plugin/neofs/src/sdk/metrics.cc) · [doctor and fsck](#ch15) | [Metrics](../../plugin/neofs/tests/telemetry.cc) · [consistency](../../plugin/neofs/tests/fsck.cc) |

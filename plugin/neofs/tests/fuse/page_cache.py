@@ -168,7 +168,7 @@ def check_failover(left, right, transition):
     """Keep both clients and populated mappings alive across owner changes."""
     from contextlib import ExitStack
     from locking import check_conflict, verify_conflict
-    from metadata_races import check_replacements, check_transition, check_writer_eof
+    from metadata_races import SmallReopen, check_replacements, check_transition, check_writer_eof, migrating_file
     from writers import after_release, expect_busy
     import errno
     import time
@@ -224,14 +224,7 @@ def check_failover(left, right, transition):
         rival = pins.enter_context((right / by_shard[0].name).open("r+b", buffering=0))
         # Drop the final link on one mount, then reuse its name. Keep the
         # last page cold so a kernel cache hit cannot mask a stale NM grant.
-        for i in range(128):
-            victim = left / f"unlinked-{i}"
-            victim.touch()
-            if not victim.stat().st_ino & 0xffff:
-                break
-            victim.unlink()
-        else:
-            raise AssertionError("no victim on the migrating shard")
+        victim = migrating_file(left, "unlinked")
         tail = 4 << 20
         with victim.open("r+b", buffering=0) as old:
             assert old.write(b"original") == 8
@@ -250,6 +243,7 @@ def check_failover(left, right, transition):
                 assert os.fstat(new.fileno()).st_ino != identity
                 assert os.pread(new.fileno(), 4096, tail) == b"b" * 4096
 
+        small = [SmallReopen(left, right, size) for size in (1024, 4096)]
         acknowledged = {}
         readers = {}
         for step, phase in enumerate(("warm", "takeover", "return", "offline", "restart")):
@@ -258,7 +252,7 @@ def check_failover(left, right, transition):
             elif step:
                 transition(phase)
             if phase == "offline":
-                for path in by_shard.values():
+                for path in list(by_shard.values()) + [sample.path for sample in small]:
                     try:
                         with (right / path.name).open("rb"):
                             raise AssertionError("cached OPEN succeeded without an owner")
@@ -283,6 +277,16 @@ def check_failover(left, right, transition):
 
                 ready(stale_read)
                 print(f"TEST {phase} stale descriptor rejected, replacement intact PASS", flush=True)
+            for sample in small:
+                ready(sample.reopen, pins)
+                # Refresh the writer mount's route before a non-retriable edit.
+                if step:
+                    assert ready(sample.alias.stat).st_ino == sample.inode
+                if phase == "restart":
+                    sample.recreate()
+                else:
+                    sample.overwrite(3 + step)
+            print(f"TEST {phase} inline and single-extent reopens, equal size and mtime PASS", flush=True)
             for shard, path in by_shard.items():
                 peer = right / path.name
                 if step:

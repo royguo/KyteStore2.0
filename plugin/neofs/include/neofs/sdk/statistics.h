@@ -38,7 +38,7 @@ struct ClientStats {
   uint64_t data_blob_retries = 0;      // Owner requests replayed after an obsolete physical location.
   uint64_t extent_cache_hits = 0;      // Ranges served without an owner RPC, excluding physical retries.
   uint64_t extent_cache_misses = 0;    // Ranges submitted to the owner, including mixed hit/miss batches.
-  uint64_t extent_cache_bytes = 0;     // Index nodes and owned keys. Never includes file contents.
+  uint64_t extent_cache_bytes = 0;     // Retained mappings and inline bytes from OPEN.
   uint64_t extent_invalidations = 0;   // Shard proofs discarded by this client.
   uint64_t token_heartbeats = 0;       // Reader-only probes and batches renewing open descriptions.
   uint64_t token_renewal_batches = 0;  // Heartbeats that carry open descriptions.

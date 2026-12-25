@@ -22,6 +22,7 @@ struct Workload {
   uint32_t epochs = 2;         // Passes on this dataset, without clearing caches.
   uint32_t seed = 42;          // Base for a distinct permutation per epoch.
   bool lookup = true;          // Explicit Stat or fstatat before the natural open path.
+  bool stat_on_open = false;   // Obtain FileInfo from the SDK reader open, timed as one operation.
   bool striped = true;         // Place the private directory on all formatted shards or only its home.
   bool barrier = false;        // Handshake with the external NM counter sampler.
 
@@ -36,11 +37,18 @@ struct Workload {
   std::string Validate() const {
     if (!Mounted() && engine != "sdk" && engine != "named" && engine != "sdk-pair")
       return "expected --engine=sdk, fuse, both, named, sdk-pair or all";
+    if (stat_on_open && (engine != "sdk" || lookup))
+      return "--stat-on-open=true requires --engine=sdk and --lookup=false";
     if (Mounted() && !mount.starts_with('/')) return "mounted comparisons require an absolute --mount-target";
     if (!files || !batch || !workers || (files - 1) / batch + 1 < workers)
       return "provide at least one batch per worker";
     if (bytes < 64 || bytes > sdk::kMaxRangeBytes) return "file size outside 64..262144";
     return {};
+  }
+
+  bool MatchesOpen(sdk::Inode inode, const sdk::FileInfo& info) const {
+    return inode && inode == info.inode && info.size == bytes && !info.directory && !info.symlink &&
+           info.special.kind == sdk::NodeKind::kNone;
   }
 
   // Like a shuffled map-style DataLoader, batch assignment is independent of IO completion order.

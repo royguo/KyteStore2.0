@@ -2,6 +2,7 @@
 #include <atomic>
 #include <memory>
 
+#include "format/open_layout.h"
 #include "kytestore/cpp/runtime.h"
 #include "sdk/io/extent_cache.h"
 #include "shard_routes.h"
@@ -26,6 +27,13 @@ class ClientTokens {
   TokenRenewal& Opens() { return renewal_; }
   bool Live(OpenToken key) const { return renewal_.Live(key); }
   Status Start() { return renewal_.Start(runtime_); }
+  uint64_t BeginOpen(uint16_t shard, uint64_t epoch) { return cache_->BeginOpen(shard, epoch); }
+  void InstallOpen(uint64_t epoch, uint64_t generation, OpenToken key, const Entry& info, const OpenLayout& hint,
+                   ExtentCache::Time sent, bool reopen) {
+    const auto shard = static_cast<uint16_t>(key.inode);
+    if (!routes_.Matches(shard, epoch)) return Forget(shard);
+    cache_->InstallOpen(epoch, generation, key, info, hint, renewal_, sent, reopen);
+  }
   ExtentTicket Probe(uint16_t shard, uint64_t owner, const Request&, Reply&, MissingRanges* = nullptr);
   void Learn(uint16_t shard, ExtentTicket ticket, const Request& r, const Reply& reply, uint64_t segment_bytes,
              std::span<const uint16_t> fetched) {

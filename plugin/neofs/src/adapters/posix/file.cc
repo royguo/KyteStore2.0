@@ -93,13 +93,16 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
   // separate data lease is only needed when the application first writes.
   const bool pin = writers_ && options.access != FileAccess::kReadOnly;
   if (pin) options.access = FileAccess::kReadOnly;
-  auto status = client_.OpenAt(parent, name, handle_, options,
-                               pin ? Client::OpenMode::WritePin : Client::OpenMode::Standard, revision);
+  const bool reader = expected && !pin && options.access == FileAccess::kReadOnly;
+  auto mode = pin ? Client::OpenMode::WritePin : reader ? Client::OpenMode::MountRead : Client::OpenMode::Standard;
+  auto status = client_.OpenAt(parent, name, handle_, options, mode, revision);
   if (!status.ok()) return Errno(status);
   // A hard-link alias or an older descriptor may fault the newly
   // invalidated Linux pages. Drop mappings on all handles for this inode
   // before returning OPEN, without waiting for the next token heartbeat.
-  if (expected) client_.impl_->ops.Reopen(handle_.inode);
+  // Readers fence old aliases inside the cache before installing the
+  // newly granted run. A second invalidation here would evict it too.
+  if (expected && !reader) client_.impl_->ops.Reopen(handle_.inode);
   flags_ = flags;
   int error = expected && handle_.inode != expected ? ESTALE : 0;
   if (!error && pin) writer_ = &writers_->Attach(handle_.inode);

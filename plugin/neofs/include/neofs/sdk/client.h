@@ -212,6 +212,12 @@ class Client {
   // Readers may coexist. The final duplicate close or owner-side expiry releases the lease.
   Status OpenFile(std::string_view path, FileHandle& out, OpenOptions options = {}) const;
   Status OpenFile(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options = {}) const;
+  // Open an existing regular file for reading. Return stat fields from the
+  // same inode grant. Optional POSIX headers require inode_attributes and
+  // exclude xattrs. The caller closes the returned handle as for OpenFile.
+  Status OpenRead(std::string_view path, FileHandle& out, FileInfo& info, InodeAttributes* fields = nullptr) const;
+  Status OpenRead(DirectoryRef parent, std::string_view name, FileHandle& out, FileInfo& info,
+                  InodeAttributes* fields = nullptr) const;
   // Exclusive streams. Missing parents are optional. Empty creation returns false on an existing name.
   Status CreateStream(std::string_view path, FileHandle& out, bool overwrite, bool create_parents) const;
   Status CreateEmptyFile(std::string_view path, bool& created) const;
@@ -375,12 +381,12 @@ class Client {
   Status HasType(std::string_view path, std::optional<bool> directory, bool& found) const;
   Status ReadNext(DirectoryStream& stream, std::optional<FileInfo>& entry, InodeAttributes* fields) const;
   void BindDirectory(Inode id, DirectoryHandle& out) const;
-  enum class OpenMode { Standard, Replace, Append, WritePin };
+  enum class OpenMode { Standard, Replace, Append, WritePin, MountRead };
   // Mounts retain independent open descriptions. A live writable pin can
   // acquire a data lease without resolving the name a second time.
   Status AcquireWriter(const FileHandle& pin, WriterMode mode, FileHandle& out) const;
   Status OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode,
-                ReaderProof* revision = nullptr) const;
+                ReaderProof* revision = nullptr, FileInfo* info = nullptr, InodeAttributes* fields = nullptr) const;
   Status Walk(std::string_view path, bool recursive, bool files_only, const Visitor& visit,
               ContentSummary* counts) const;
   class Impl;

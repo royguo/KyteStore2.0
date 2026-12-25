@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <utility>
 
 #include "neofs/posix/file.h"
 
@@ -22,15 +23,34 @@ MetadataWindow::~MetadataWindow() {
 }
 
 void MetadataWindow::Submit(std::unique_ptr<MetadataRequest> request) {
-  while (queue_.size() >= limit_) Collect();
-  auto* job = request.get();
-  queue_.push_back(std::move(request));
-  peak_ = std::max(peak_, queue_.size());
+  while (retained_ >= limit_) Collect();
+  auto binding = request->Directory();
+  if (binding && staged_ && request->inode == staged_->inode && binding == staged_->Directory()) {
+    staged_->followers_.push_back(request->req);
+    ++merged_;
+  } else {
+    Flush();
+    auto* job = request.get();
+    queue_.push_back(std::move(request));
+    if (binding)
+      staged_ = job;
+    else
+      Post(job);
+  }
   ++submitted_;
+  peak_ = std::max(peak_, ++retained_);
+  if (retained_ == limit_) Flush();
+}
+
+void MetadataWindow::Flush() {
+  if (staged_) Post(std::exchange(staged_, nullptr));
+}
+
+void MetadataWindow::Post(MetadataRequest* job) {
   auto status = runtime_.Post([this, job](kytestore_status_t code) noexcept { Complete(job, code); });
   // Post rejection never invokes its callback. Retire the error in order too.
   if (!status.ok()) {
-    ++rejected_;
+    rejected_ += 1 + job->followers_.size();
     Complete(job, status.code);
   }
 }
@@ -54,6 +74,7 @@ void MetadataWindow::Complete(MetadataRequest* request, kytestore_status_t statu
 }
 
 void MetadataWindow::Collect() {
+  Flush();
   // One read consumes all accumulated notifications. A completion racing
   // this read may leave an extra wakeup, so always check the FIFO itself.
   eventfd_t count;
@@ -66,17 +87,23 @@ void MetadataWindow::Collect() {
     }
     auto job = std::move(queue_.front());
     queue_.pop_front();
-    try {
-      job->Reply(job->result_);
-    } catch (const std::bad_alloc&) {
-      fuse_reply_err(job->req, ENOMEM);
-    } catch (...) {
-      fuse_reply_err(job->req, EIO);
-    }
+    retained_ -= 1 + job->followers_.size();
+    auto reply = [&](fuse_req_t target) {
+      try {
+        job->Reply(target, job->result_);
+      } catch (const std::bad_alloc&) {
+        fuse_reply_err(target, ENOMEM);
+      } catch (...) {
+        fuse_reply_err(target, EIO);
+      }
+    };
+    reply(job->req);
+    for (auto target : job->followers_) reply(target);
   }
 }
 
 void MetadataWindow::Wait(fuse_ino_t inode) {
+  Flush();
   while (std::any_of(queue_.begin(), queue_.end(), [inode](const auto& job) { return job->inode == inode; })) Collect();
 }
 

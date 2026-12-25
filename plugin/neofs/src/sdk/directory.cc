@@ -246,7 +246,7 @@ Status Client::Stat(std::string_view path, FileInfo& out) const {
 }
 Status Client::Stat(DirectoryRef parent, std::string_view name, FileInfo& out, DirectoryHandle& child,
                     InodeAttributes* fields) const {
-  auto status = impl_->At(parent, [&](Inode id) { return impl_->ops.Lookup(id, name, out, fields); });
+  auto status = impl_->At(parent, [&](Inode id) { return impl_->ops.ResolveFile(id, name, {&out, fields}); });
   if (status.ok()) {
     // A second path walk could open a replacement instead of this child.
     child = {};
@@ -255,7 +255,7 @@ Status Client::Stat(DirectoryRef parent, std::string_view name, FileInfo& out, D
   return status;
 }
 Status Client::Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const {
-  return impl_->At(parent, [&](Inode id) { return impl_->ops.Lookup(id, name, out); });
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.ResolveFile(id, name, {&out}); });
 }
 Status Client::Mkdir(std::string_view path) const {
   if (!impl_->info.filesystem_id) return Error(KYTESTORE_CLOSED);

@@ -127,7 +127,16 @@ class Dataset {
     } else {
       sdk::FileHandle h;
       auto start = Clock::now();
-      Check(client_.OpenFile(parent_, name, h, {.access = sdk::FileAccess::kReadOnly}), "open file");
+      if (w_.stat_on_open) {
+        sdk::FileInfo info;
+        Check(client_.OpenRead(parent_, name, h, info), "open read");
+        if (!w_.MatchesOpen(h.inode, info)) {
+          Check(client_.CloseFile(h), "close file");
+          throw std::runtime_error("incorrect SDK open attributes");
+        }
+      } else {
+        Check(client_.OpenFile(parent_, name, h, {.access = sdk::FileAccess::kReadOnly}), "open file");
+      }
       times[kOpen].Add(start, 0);
       start = Clock::now();
       auto s = client_.PRead(h, 0, w_.bytes, data);
@@ -236,9 +245,9 @@ static void Measure(Client& client, const sdk::FilesystemInfo& fs, const Dataset
   std::ostringstream row;
   row << R"({"engine":")" << engine << R"(","files":)" << w.files << R"(,"file_bytes":)" << w.bytes << R"(,"workers":)"
       << w.workers << R"(,"batch_size":)" << w.batch << R"(,"epoch":)" << epoch << R"(,"seed":)" << w.seed
-      << R"(,"lookup":)" << std::boolalpha << w.lookup << R"(,"striped":)" << w.striped << R"(,"elapsed_s":)" << seconds
-      << R"(,"files_s":)" << w.files / seconds << R"(,"mib_s":)" << total[kFile].bytes / seconds / kMiB
-      << R"(,"shards":)" << fs.shard_count;
+      << R"(,"lookup":)" << std::boolalpha << w.lookup << R"(,"stat_on_open":)" << w.stat_on_open << R"(,"striped":)"
+      << w.striped << R"(,"elapsed_s":)" << seconds << R"(,"files_s":)" << w.files / seconds << R"(,"mib_s":)"
+      << total[kFile].bytes / seconds / kMiB << R"(,"shards":)" << fs.shard_count;
   if (engine != "fuse") {
     row << R"(,"cache_extents":)" << (first.settings.extent_cache_capacity_bytes != 0) << R"(,"sdk_peer_rpcs":)"
         << last.peer_rpcs - first.peer_rpcs << R"(,"data_blob_reads":)" << last.data_blob_reads - first.data_blob_reads
@@ -310,6 +319,8 @@ static int Main(std::vector<std::string_view> args) {
   r.Bind("striped", w.striped, "training", "Stripe the directory across all shards. False uses one shard.");
   r.Bind("cache-extents", options.cache_extents, "sdk", "Enable SDK extent caching. Mount settings are independent.");
   r.Bind("lookup", w.lookup, "training", "Time an explicit stat before each read.");
+  r.Bind("stat-on-open", w.stat_on_open, "training",
+         "Time FileInfo with OpenRead. Requires --engine=sdk --lookup=false.");
   r.Bind("seed", w.seed, "training", "Shuffle seed for the first epoch.");
   r.Bind("metrics-barrier", w.barrier, "training", "Wait for run.py to sample the NM counters.");
   auto action = cfg::Action::Run;

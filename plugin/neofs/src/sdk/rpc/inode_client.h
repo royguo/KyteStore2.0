@@ -22,6 +22,16 @@ struct WriterLease;
 }  // namespace neofs
 namespace neofs::sdk::internal {
 struct ReadRpc;
+// Only an explicit reader output may acquire a lease. Name-only probes
+// (including FUSE LOOKUP) never pin a file that might not be opened.
+struct FileQuery {
+  Entry* info = nullptr;                     // File identity and stat fields for the resolved name.
+  InodeAttributes* attributes = nullptr;     // Optional POSIX header, without xattrs.
+  OpenToken* reader = nullptr;               // Read-only lease on the resolved regular file.
+  ReaderProof* revision = nullptr;           // Optional content revision for validating kernel pages.
+  std::shared_ptr<void>* renewal = nullptr;  // Registration of the granted reader, shared by Dup.
+  bool reopen = false;                       // Fence older descriptions before exposing pages on this mount.
+};
 // RPC boundary. Each name is a single component under an already resolved parent.
 // The installed SDK resolves paths and checks filesystem identity before entering this layer.
 class InodeClient {
@@ -55,7 +65,7 @@ class InodeClient {
   Status CreateFile(Inode parent, std::string_view name, Entry& out, std::string_view data = {}) const;
   Status ShardFor(Inode parent, std::string_view name, uint16_t& shard) const;
   Status ResolveName(Inode parent, std::string_view name, Entry& out) const;
-  Status Lookup(Inode parent, std::string_view name, Entry& out, sdk::InodeAttributes* fields = nullptr) const;
+  Status ResolveFile(Inode parent, std::string_view name, FileQuery query) const;
   Status ReadFile(Inode parent, std::string_view name, std::string& data) const;
   Status WriteFile(Inode parent, std::string_view name, std::string_view data) const;
   Status PRead(Inode parent, std::string_view name, uint64_t offset, uint32_t length, std::string& out) const;

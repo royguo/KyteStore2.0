@@ -11,6 +11,13 @@
 
 namespace neofs::test {
 static void Closed() {
+  sdk::internal::InodeClient ops;
+  Entry entry;
+  sdk::InodeAttributes header;
+  OpenToken reader;
+  CHECK(ops.ResolveFile(kRoot, "file", {&entry, &header}).code == KYTESTORE_CLOSED);
+  CHECK(ops.ResolveFile(kRoot, "file", {.reader = &reader}).code == KYTESTORE_CLOSED);
+  CHECK(!entry.inode && !reader.token);
   Client sdk;
   CHECK(sdk.ReadFileAsync("/file").get().status.code == KYTESTORE_CLOSED);
   CHECK(sdk.PReadAsync("/", "file", 0, 1).get().status.code == KYTESTORE_CLOSED);

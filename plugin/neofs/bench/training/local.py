@@ -65,8 +65,8 @@ def execute(args, flags, work):
     if shutil.disk_usage(work).free < ((4 * args.disk_mib + 256) << 20):
         raise RuntimeError("insufficient space for four AIO images and logs in the temporary directory")
     build = args.build.resolve()
-    client = [build / "neofs_training", "--cpus=2", "--memory-mib=256",
-              "--engine=all" if args.with_fuse else "--engine=sdk-pair"]
+    engine = "all" if args.with_fuse else args.engine
+    client = [build / "neofs_training", "--cpus=2", "--memory-mib=256", f"--engine={engine}"]
     # Reject malformed options before bootstrapping or formatting anything.
     check = ["--mount-target=/mnt/neofs"] if args.with_fuse else []
     subprocess.run([*client, "--check-config", "--coordinator=127.0.0.1:1", *check, *flags], check=True,
@@ -104,14 +104,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--core", type=Path, default=ROOT / "build-release-libcxx-ut")
     parser.add_argument("--build", type=Path, default=PLUGIN / "build")
-    parser.add_argument("--with-fuse", action="store_true", help="require Linux FUSE and compare a real mount")
+    engines = parser.add_mutually_exclusive_group()
+    engines.add_argument("--with-fuse", action="store_true", help="require Linux FUSE and compare a real mount")
+    engines.add_argument("--engine", choices=("sdk", "sdk-pair"), default="sdk-pair",
+                         help="use sdk with --stat-on-open=true --lookup=false")
     parser.add_argument("--immutable-dataset", action="store_true", help="mount the prepared dataset read-only")
     parser.add_argument("--disk-mib", type=int, default=512, help="MiB per temporary AIO image")
     args, flags = parser.parse_known_args()
     if args.immutable_dataset and not args.with_fuse:
         parser.error("--immutable-dataset requires --with-fuse")
     allowed = {"--workers", "--files", "--file-bytes", "--batch-size", "--epochs", "--seed", "--lookup", "--striped",
-               "--cache-extents"}
+               "--cache-extents", "--stat-on-open"}
     if args.disk_mib < 512 or any(flag.partition("=")[0] not in allowed for flag in flags):
         parser.error("use --disk-mib >= 512 and workload flags in --key=value form only")
     with tempfile.TemporaryDirectory(prefix="neofs-training-") as tmp:

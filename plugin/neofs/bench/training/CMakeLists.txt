@@ -13,6 +13,8 @@ if(BUILD_TESTING)
   set(check --check-config --coordinator=127.0.0.1:1 --cpus=2 --memory-mib=256)
   add_test(NAME neofs_training_config COMMAND neofs_training ${check} --engine=all --files=19
            --batch-size=4 --mount-target=/not-mounted --lookup=false --file-bytes=262144)
+  add_test(NAME neofs_training_stat_on_open COMMAND neofs_training ${check}
+           --engine=sdk --lookup=false --stat-on-open=true)
   add_test(NAME neofs_training_no_mount COMMAND neofs_training ${check} --engine=both)
   add_test(NAME neofs_training_invalid_size COMMAND neofs_training ${check} --file-bytes=262145)
   add_test(NAME neofs_training_idle_worker COMMAND neofs_training ${check} --files=24 --workers=4 --batch-size=8)

@@ -62,6 +62,9 @@ class GroupPolicy {
     size_t items = 0, count = 0, requested = 0, payload = 0;
     const auto& first = queue.front()->request;
     if (first.op == Op::PublishData && first.limit == kDeferred) return PublicationPrefix(queue);
+    // An Open projection is sampled before commit and stamped afterwards.
+    // No other edit may replace that view while its reply is pending.
+    const auto projected = [](const Request& r) { return r.op == Op::OpenFile && (r.limit & kOpenInfo); };
     const bool reads = first.op == Op::Read || first.op == Op::Lookup;
     // Batch creates and full-block MultiPWrite calls can share a larger
     // publication window. Each write still stages separately in FIFO order.
@@ -71,6 +74,7 @@ class GroupPolicy {
     for (auto* job : queue) {
       if (count == kMaxJobs || job->revoked) break;
       const auto& next = job->request;
+      if (projected(first) != projected(next)) break;
       if (first.op >= Op::Maintain || next.op >= Op::Maintain) return std::max<size_t>(1, count);
       homogeneous &= next.op == first.op && next.parent == first.parent && next.destination == first.destination;
       creates &= !next.batch.empty();
