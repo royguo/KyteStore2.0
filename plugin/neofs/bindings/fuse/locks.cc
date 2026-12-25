@@ -151,6 +151,7 @@ int Locks::Wait(Mount& mount) {
 
 int Locks::Dispatch(Mount& mount, fuse_session* session) {
   auto* profile = mount.metadata.Profile();
+  auto* trace = profile ? profile->trace.get() : nullptr;
   fuse_buf buf{};
   pollfd fds[] = {{fuse_session_fd(session), POLLIN, 0}, {mount.metadata.Fd(), POLLIN, 0}};
   // An INTERRUPT can disappear from the kernel queue between poll and
@@ -182,7 +183,9 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
       int ready;
       {
         DispatchProfile::Scope wait(profile, full ? DispatchProfile::kCapacity : DispatchProfile::kPoll);
+        auto begin = full && trace ? DispatchProfile::Now() : 0;
         ready = poll(fds, 2, timeout);
+        if (begin) trace->Pause(begin, DispatchProfile::Now());
       }
       if (!ready || (ready < 0 && errno == EINTR)) continue;
       if (ready < 0) {
@@ -206,10 +209,12 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
       status = n;
       break;
     }
+    if (trace) trace->Receive(buf, DispatchProfile::Now());
     --remaining;
     DispatchProfile::Scope process(profile, DispatchProfile::kProcess);
     const auto before = mount.metadata.Submitted();
     fuse_session_process_buf(session, &buf);
+    if (trace) trace->Processed(DispatchProfile::Now());
     mount.metadata.EndDispatch(before);
     // INIT can change the negotiated receive buffer size. The public
     // libfuse receive API allocates external buffers with malloc.

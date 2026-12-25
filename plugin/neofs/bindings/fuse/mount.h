@@ -84,7 +84,7 @@ struct Directory {
 class Mount {
  public:
   explicit Mount(sdk::Client& client, bool immutable = false, bool other_users = false,
-                 uint32_t ttl_ms = LookupCache::kDefaultMs, bool profile_dispatch = false)
+                 uint32_t ttl_ms = LookupCache::kDefaultMs, bool profile_dispatch = false, uint32_t trace_requests = 0)
       : client(client),
         other_users(other_users),
         immutable(immutable),
@@ -92,7 +92,7 @@ class Mount {
         writers(client),
         writes(client.GetClientStats()),
         reads(client.GetClientStats()),
-        metadata(OpenFile::Runtime(client), client.GetClientStats(), profile_dispatch) {}
+        metadata(OpenFile::Runtime(client), client.GetClientStats(), profile_dispatch, trace_requests) {}
   double MetadataTTL() const { return immutable ? 60.0 : 0.0; }
   void ConfigureFile(fuse_file_info& fi, bool reuse = false) const {
     // A cold open discards older pages. Both CREATE and OPEN must allow

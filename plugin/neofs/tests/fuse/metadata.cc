@@ -1,4 +1,5 @@
 #include <fcntl.h>
+#include <linux/fuse.h>
 #include <poll.h>
 
 #include <array>
@@ -458,6 +459,71 @@ static void DispatchTimings() {
                     "reply_ns=4") != report.npos);
 }
 
+static void RequestTimings(const kytestore::BlobSdkRuntime& runtime) {
+  sdk::ClientStats limits;
+  limits.max_calls = 8;
+  limits.settings.async_read_depth = 4;
+  MetadataWindow window(runtime, limits, false, 2);
+  auto& trace = *window.Profile()->trace;
+  fuse_in_header header{};
+  header.opcode = FUSE_OPEN;
+  header.pid = 271;
+  header.unique = 711;
+  header.nodeid = 64;
+  fuse_buf buffer{};
+  buffer.mem = &header;
+  buffer.size = sizeof(header);
+  trace.Receive(buffer, DispatchProfile::Now());
+  auto* first = trace.Current();
+  kytestore::BlobSdkEvent gate;
+  window.Submit(std::make_unique<RequestProbe>(
+      64,
+      [&] {
+        OK(gate.WaitFor(5s));
+        return 0;
+      },
+      [](int status) { CHECK(status == 0); }));
+  trace.Processed(DispatchProfile::Now());
+  CHECK(!trace.Current());
+  // Force reuse of the input buffer while the first request is outstanding.
+  header.opcode = FUSE_READ;
+  header.unique++;
+  trace.Receive(buffer, DispatchProfile::Now());
+  CHECK(trace.Current() && trace.Current() != first);
+  trace.Processed(DispatchProfile::Now());
+  trace.Receive(buffer, DispatchProfile::Now());
+  CHECK(!trace.Current());
+  header.opcode = FUSE_WRITE;
+  trace.Receive(buffer, DispatchProfile::Now());
+  CHECK(!trace.Current());
+  buffer.flags = FUSE_BUF_IS_FD;
+  trace.Receive(buffer, DispatchProfile::Now());
+  CHECK(!trace.Current());
+  buffer.flags = {};
+  buffer.size--;
+  trace.Receive(buffer, DispatchProfile::Now());
+  CHECK(!trace.Current());
+  trace.Pause(5, 10);
+  trace.Pause(13, 17);
+  trace.Pause(18, 19);
+  gate.Signal();
+  window.Drain();
+  CHECK(first && first->tid == 271 && first->unique == 711 && first->inode == 64 && first->worker == 0);
+  CHECK(first->received <= first->submit && first->submit <= first->post && first->post <= first->start);
+  CHECK(first->processed <= first->ready && first->ready <= first->retire && first->retire <= first->end);
+  auto* out = std::tmpfile();
+  CHECK(out);
+  trace.Report(out);
+  std::rewind(out);
+  char buf[1024];
+  const size_t n = std::fread(buf, 1, sizeof(buf), out);
+  std::fclose(out);
+  const std::string_view report(buf, n);
+  CHECK(report.find("NeoFS request 711 64 271 14 ") != report.npos);
+  CHECK(report.find("NeoFS pause 5 10") != report.npos);
+  CHECK(report.find("NeoFS trace v1 requests=2 pauses=2 lost=4") != report.npos);
+}
+
 static void RebindBarrier() {
   sdk::Client client;
   Mount mount(client);
@@ -525,6 +591,7 @@ int main() {
   neofs::mount::FailureAndDrain(runtime);
   neofs::mount::DirectoryGetattr(runtime);
   neofs::mount::DispatchTimings();
+  neofs::mount::RequestTimings(runtime);
   neofs::mount::RebindBarrier();
   neofs::mount::RejectedOpen();
 }

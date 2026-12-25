@@ -56,7 +56,8 @@ class MetadataWindow {
   // One copied request, including the name and an optional unopened fd.
   // Deferred entries have no RPC, coroutine, payload or directory followers.
   static constexpr size_t kDeferredBytes = 2048;
-  MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::ClientStats& stats, bool profile = false);
+  MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::ClientStats& stats, bool profile = false,
+                 uint32_t trace_requests = 0);
   DispatchProfile* Profile() const { return profile_.get(); }
   ~MetadataWindow();
   void Submit(std::unique_ptr<MetadataRequest> request);

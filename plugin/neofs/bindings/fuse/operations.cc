@@ -188,7 +188,8 @@ static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_
   mount.reads.Start(file.pending, id);
   int error;
   try {
-    auto reply = [req, &file](sdk::ReadResult result, DispatchProfile::Tick submit = 0) noexcept {
+    auto reply = [req, &file](sdk::ReadResult result, DispatchProfile::Tick submit = 0,
+                              RequestTrace::Request* row = nullptr) noexcept {
       auto& state = State(req);
       auto* profile = state.metadata.Profile();
       auto callback = profile ? DispatchProfile::Now() : 0;
@@ -196,14 +197,25 @@ static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_
         fuse_reply_buf(req, result.data.data(), result.data.size());
       else
         fuse_reply_err(req, Errno(result.status));
-      if (profile) profile->Read(submit, callback, DispatchProfile::Now());
+      if (profile) {
+        const auto end = DispatchProfile::Now();
+        profile->Read(submit, callback, end);
+        if (row) {
+          row->submit = submit;
+          row->ready = callback;
+          row->end = end;
+        }
+      }
       state.reads.Finish(file.pending);
     };
     // Keep the normal callback small enough for inline storage.
-    if (mount.metadata.Profile()) {
-      error = file.ReadAsync(offset, size, [reply, submit = DispatchProfile::Now()](sdk::ReadResult result) noexcept {
-        reply(std::move(result), submit);
-      });
+    if (auto* profile = mount.metadata.Profile()) {
+      // The next receive may reuse the libfuse buffer before this callback.
+      auto* row = profile->trace ? profile->trace->Current() : nullptr;
+      error =
+          file.ReadAsync(offset, size, [reply, row, submit = DispatchProfile::Now()](sdk::ReadResult result) noexcept {
+            reply(std::move(result), submit, row);
+          });
     } else {
       error = file.ReadAsync(offset, size, reply);
     }

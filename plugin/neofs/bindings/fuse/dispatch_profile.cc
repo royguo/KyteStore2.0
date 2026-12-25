@@ -18,6 +18,15 @@ void DispatchProfile::Record(Op op, const Job& job, bool independent, size_t rep
   // A later job that bypassed this one had to be ready before this one.
   auto required = independent ? name_ready_ : prior_ready_;
   if (required > job.ready) m.ordered += required - job.ready;
+  if (auto* r = job.row) {
+    r->submit = job.submit;
+    r->post = job.post;
+    r->start = job.start;
+    r->ready = job.ready;
+    r->retire = job.retire;
+    r->end = end;
+    r->ordered = required > job.ready ? required - job.ready : 0;
+  }
   prior_ready_ = std::max(prior_ready_, job.ready);
   if (op == kLookup) name_ready_ = std::max(name_ready_, job.ready);
 }
@@ -29,6 +38,7 @@ void DispatchProfile::Read(Tick submit, Tick callback, Tick end) noexcept {
 }
 
 void DispatchProfile::Report(FILE* output) const noexcept {
+  if (trace) trace->Report(output);
   static constexpr const char* names[] = {"poll",     "receive", "process", "collect", "notification",
                                           "capacity", "inode",   "drain",   "reply"};
   static constexpr const char* ops[] = {"lookup", "getattr", "open", "release"};
