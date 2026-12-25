@@ -1,6 +1,7 @@
 """Exercise the Linux mount on the cluster runner's disposable namespace."""
 from contextlib import contextmanager
 from pathlib import Path
+import json
 import os
 import subprocess
 import sys
@@ -48,6 +49,21 @@ def mounted(binary, address, work, env, phase, name, immutable=False, allow_othe
                 subprocess.run(["fusermount3", "-uz", directory], check=True, timeout=15)
 
 
+def check_fio(binary, address, directory, env):
+    # Exercise the packaged benchmark against a real mount. Each pair of
+    # jobs shares a file and verifies the other job's writes after reopen.
+    for bs, rw, passes in ((4096, "randread", 2), (65536, "randwrite", 1)):
+        args = [Path(binary).with_name("neofs_fio"), f"--coordinator={address}", "--cpus=2",
+                "--memory-mib=256", "--engine=all", f"--mount-target={directory}", "--jobs=4",
+                "--files=2", "--file-mib=1", "--operations=8", f"--bs={bs}", f"--rw={rw}",
+                f"--passes={passes}"]
+        proc = subprocess.run(args, env=env, stdout=subprocess.PIPE, text=True, check=True, timeout=120)
+        rows = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith('{"engine":')]
+        expected = [(engine, n, 16) for engine in ("sdk", "fuse", "mmap") for n in range(1, passes + 1)]
+        if [(r["engine"], r["pass"], r["ops"]) for r in rows] != expected:
+            raise RuntimeError(f"Unexpected benchmark output {rows}")
+
+
 def check_mount(binary, probe, address, work, env):
     from page_cache import check_local, check_remote
     from mapped_write import check_mapped_writes
@@ -72,6 +88,7 @@ def check_mount(binary, probe, address, work, env):
                     check_concurrent_append(directory, peer)
                     check_mapped_writes(directory, peer)
                     check_sparse(directory, peer)
+                check_fio(binary, address, directory, env)
             if phase == "remount":
                 verify_attributes(directory)
     check("verify", address)

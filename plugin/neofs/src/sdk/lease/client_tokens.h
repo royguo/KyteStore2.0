@@ -35,6 +35,9 @@ class ClientTokens {
   void FailedRead(uint16_t shard, const Request& r, std::span<const ReadExtent> failed) {
     if (enabled_) cache_->FailedRead(shard, r, failed);
   }
+  void Reopen(Inode id) {
+    if (enabled_) cache_->Edited(static_cast<uint16_t>(id), {&id, 1});
+  }
   void Forget(uint16_t shard) {
     if (enabled_) cache_->Forget(shard);
   }

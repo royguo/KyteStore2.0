@@ -118,6 +118,9 @@ class InodeClient {
   components::Admission& WorkBudget();  // Only after a successful Open.
   uint64_t PeerId() const;
   // Take a copy when constructing a component. All copies retain the same SDK pool.
+  // Linux can refill the same page through any open description after a
+  // reopen. Fence older mapping replies for this inode across all aliases.
+  void Reopen(Inode id) const;
   kytestore::BlobSdkRuntime Runtime() const;
   ClientStats GetClientStats() const;  // Local snapshot, all zeros before Open. No network traffic.
 

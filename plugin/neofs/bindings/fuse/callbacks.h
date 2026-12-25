@@ -2,6 +2,8 @@
 
 #include <cerrno>
 #include <new>
+#include <tuple>
+#include <type_traits>
 
 #include "mount.h"
 
@@ -15,6 +17,10 @@ template <typename... Args, void (*Fn)(fuse_req_t, Args...)>
 struct Request<Fn> {
   static void Run(fuse_req_t req, Args... args) noexcept {
     try {
+      // Metadata, barriers and RELEASE must not race an outstanding
+      // write to this inode. Unrelated inodes can continue immediately.
+      if constexpr (std::is_same_v<std::tuple_element_t<0, std::tuple<Args...>>, fuse_ino_t>)
+        State(req).writes.Wait(std::get<0>(std::tie(args...)));
       Fn(req, args...);
     } catch (const std::bad_alloc&) {
       fuse_reply_err(req, ENOMEM);

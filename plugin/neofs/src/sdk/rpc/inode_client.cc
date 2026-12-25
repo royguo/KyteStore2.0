@@ -1551,6 +1551,7 @@ Status InodeClient::GetStats(uint16_t shard, Stats& out) const {
   out = next;
   return {};
 }
+void InodeClient::Reopen(Inode id) const { impl_->tokens->Reopen(id); }
 kytestore::BlobSdkRuntime InodeClient::Runtime() const { return impl_ ? impl_->runtime : kytestore::BlobSdkRuntime{}; }
 
 uint64_t InodeClient::PeerId() const { return impl_ ? impl_->peer.Info().sdk_id : 0; }

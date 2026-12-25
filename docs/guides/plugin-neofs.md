@@ -1,6 +1,17 @@
-# Use the NeoFS plugin
+# NeoFS architecture and operations guide
 
 NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). It provides a native C++ client, a C ABI, an optional [Java SDK](#use-the-java-sdk) and [HDFS-style adapters](../../plugin/neofs/README.md#hdfs-adapter). Linux applications can also use the optional [FUSE mount](#mount-neofs-on-linux). One NeoFS MetaServer (NM) can manage several logical shards. The KyteStore MetaServer (MS) still manages Blobs and the leases used to publish shard heads.
+
+Platform engineers can use the deployment and recovery procedures to operate a cluster. Application teams can start with a working namespace, choose a client and check their workload against the consistency guarantees.
+
+| Task | Where to start |
+| --- | --- |
+| Plan placement and fault tolerance | [Architecture](#architecture) · [KyteTree and WAL](#how-each-shard-stores-metadata) · [Cluster configuration](#configure-the-cluster) |
+| Bring a filesystem online | [Format and start](#start-a-filesystem) · [Multiple owners](#deploy-multiple-nms) · [Directory width](#choose-a-directory-width) |
+| Run an existing application | [Linux mount](#mount-neofs-on-linux) · [Application compatibility](#application-compatibility) · [Java](#use-the-java-sdk) · [HDFS](#use-the-hdfs-adapter) |
+| Publish and consume data | [Visibility](#page-cache-and-visibility) · [Training datasets](#training-datasets-and-checkpoints) · [Writer recovery](#recover-a-writer) |
+| Measure performance | [Run neofs_fio](#compare-native-and-mounted-io) · [Interpret the measurements](#performance-measurements) · [Metadata benchmarks](#check-metadata-commits-with-nm_bench) |
+| Operate and troubleshoot | [Space](#check-filesystem-space) · [Health and ownership](#check-nm-ownership-and-reporting) · [Offline verification](#check-published-metadata-and-file-data-offline) · [Diagnostics](#diagnose-throughput-and-recovery) |
 
 ## Architecture
 
@@ -12,6 +23,43 @@ The diagram illustrates [erasure coding (EC) in KyteStore](../design/sdk.md#redu
 * **Shard owners.** Each shard has one active NM. Every SDK discovers shard owners through CO and can send peer RPCs to any of them. Each NM serializes metadata changes independently for each shard, manages open handles and publishes shard heads under MS leases. Each client process and NM uses its own KyteStore Blob SDK.
 * **Storage.** Meta Blobs hold directory entries, inodes and extent indexes. A small file can reside inline in metadata (up to 1 KiB by default). Each external extent maps a logical file range to a Data Blob ID, offset and length. The NeoFS SDK uses its Blob SDK to read and append external data directly on CS. It sends the resulting extent descriptors to the shard owner. The NM serializes metadata changes, commits the journal to Meta Blobs and enforces writer exclusion. Durable writer tokens survive an NM restart. Reader tokens used for extent caching live in memory and depend on the current owner and metadata revision.
 * **Reads and maintenance.** With a valid cached extent and reader token, the SDK can read the Data Blob directly. Otherwise it asks NM for the mapping or inline bytes. Rename changes metadata without copying external file contents. NM reclaims obsolete space in both kinds of Blob.
+
+### From a system call to storage
+
+The Linux mount embeds a NeoFS SDK. A page miss crosses the local FUSE boundary. The mount process then talks to the same owners and ChunkServers as a native program. It does not require a separate network gateway. The diagram below follows an external file on a regular read/write mount.
+
+```mermaid
+sequenceDiagram
+    participant A as Application
+    participant K as Linux page cache
+    participant F as neofs_mount + NeoFS SDK
+    participant N as Shard owner (NM)
+    participant C as ChunkServers
+    A->>K: pread or mapped access
+    alt Page already present
+        K-->>A: Copy into a read buffer or map the page
+    else Page absent
+        K->>F: FUSE READ
+        F->>N: Resolve the file range
+        N-->>F: Extent locations
+        F->>C: Read Data Blob ranges
+        C-->>F: External data
+        F-->>K: Fill pages
+        K-->>A: Complete read or resume instruction
+    end
+    A->>K: Positioned write
+    K->>F: FUSE WRITE
+    F->>C: Append new bytes to a Data Blob
+    C-->>F: Append result
+    F->>F: Publish Blob length through KyteStore MS
+    F->>N: Publish the extent changes
+    N->>C: Commit the shard journal in a Meta Blob
+    N-->>F: Shared write confirmed
+    F-->>K: Complete write
+    K-->>A: Return byte count
+```
+
+A mapping can avoid a system call and a copy on a resident page. A first touch can fault, trigger readahead and fetch more bytes than the application uses. A native SDK extent hit skips the mapping request but still fetches external file data. These are two distinct caches.
 
 ## How each shard stores metadata
 
@@ -57,16 +105,124 @@ All shards on an NM share an [admission budget](../../plugin/neofs/src/server/wa
 
 Under WAL or memory pressure the shard writes a checkpoint. It synchronizes the page segments and replacement head before [publishing the head](../../plugin/neofs/src/storage/tree/store.cc) under its MS lease. Only a published head authorizes reclamation. On takeover, the new owner validates the previous committed prefix and rebuilds its indexes before serving the shard. Never delete segments by age. A current checkpoint may still reference older pages.
 
-## Start a filesystem
+## Configure the cluster
 
-Start Coordinator (CO), MS and enough eligible ChunkServers (CS) for three replicas. Use a new, dedicated namespace. The example uses namespace 10 and a local CO on port 9000. Reserve the `neofs.superblock.` and `neofs.shard.` Blob prefixes for this filesystem. Cleanup may unlink unreachable segments under these prefixes.
+### Size the deployment
 
-Build KyteStore and then the plugin from the repository root. With a matching SDK already in `output/release/sdk`, only the second command is needed.
+| Role | Placement | What to budget and verify |
+| --- | --- | --- |
+| Coordinator (CO) and MetaServer (MS) | Use the same persistent MetaStore and cluster ID. Advertise private addresses reachable from all participants. | Health of the database, leases, discovery and registration. Failure here affects more than one filesystem. |
+| ChunkServer (CS) | One process per disk. Provide at least three eligible placements on independent hosts for production. | Allow for three copies, storage metadata, new versions awaiting publication and space awaiting GC. Measure per-disk utilization. |
+| NeoFS MetaServer (NM) | One preferred owner per logical shard. An NM can own multiple shards. Place spare capacity on other NMs for takeover. | Start with 2 GiB per budgeted CPU as a sizing example. Monitor WAL queueing, page reads, ownership and recovery time. |
+| Application hosts | Install the matching SDK or run a mount per host. Use a private network with bidirectional peer connectivity. | Reserve separate memory for the application, its loader workers and the Linux page cache. SDK budgets cover managed allocations. |
+
+```mermaid
+flowchart TB
+  subgraph Clients["Application hosts"]
+    N1["Native and Java clients"]
+    N2["Linux processes · FUSE mount"]
+  end
+  subgraph Control["Shared KyteStore services"]
+    CO["CO · discovery and ownership"]
+    MS["MS · Blob catalog and leases"]
+    DB[("Persistent MetaStore")]
+    CO --> DB
+    MS --> DB
+  end
+  subgraph Owners["NeoFS namespace 10 · six logical shards"]
+    A["NM 0 · shards 0 and 3"]
+    B["NM 1 · shards 1 and 4"]
+    D["NM 2 · shards 2 and 5"]
+  end
+  subgraph Disks["Three independent storage hosts"]
+    R1[("CS 1 · RTC workers")]
+    R2[("CS 2 · RTC workers")]
+    R3[("CS 3 · RTC workers")]
+  end
+  Clients -. discovery .-> CO
+  Clients -->|Names, tokens, extents| Owners
+  Owners -. ownership grants .-> MS
+  Clients ==>|Data Blobs| Disks
+  Owners -->|Meta Blobs and recovery| Disks
+```
+
+For a first deployment, run the following sequence. On an existing KyteStore cluster, skip schema and disk initialization. Check health and proceed directly to **Register the namespace**. The example uses TCP, Coordinator port 9000 and namespace 10 throughout. Run services in separate terminals or supervise each with a service manager.
+
+### Build and install
+
+Use the [Linux build prerequisites](../design/build.md#prepare-a-linux-build), Boost headers and a matching C++ runtime. Linux mounts also require `pkg-config`, `libfuse3-dev` and `fuse3` on Debian or Ubuntu. Build on a development host as a regular user.
 
 ```sh
 ./build.sh
-./build.sh --plugin neofs
+./build_plugins.sh --plugin neofs --with-fuse
+export PATH="$PWD/output/release/server/bin:$PWD/output/release/server/tools:$PWD/output/neofs/bin:$PATH"
 ```
+
+Deploy matching binaries and SDK libraries together. Preserve the relative paths below when moving an output tree. Use the [Java build](#use-the-java-sdk) for Hadoop applications. Native SDK clients and the benchmark do not link libfuse3.
+
+```text
+output/
+├── release/
+│   ├── server/       bin/ and tools/ for KyteStore
+│   └── sdk/          matching Blob shared libraries and headers
+└── neofs/
+    ├── bin/          neofs_metaserver, neofs_fsck, neofs_doctor, neofs_fio
+    │                 neofs_mount when built with --with-fuse
+    ├── include/      public SDK headers
+    └── lib/          NeoFS libraries and CMake package
+```
+
+### Bring up the storage services
+
+Use the same [MetaStore settings](../design/metastore.md) on CO and MS. For PostgreSQL, supply the password through the service's secret configuration. Use a database prepared for KyteStore with schema creation privileges for initialization. Replace the example addresses with reachable addresses. Keep the physical cluster ID stable across restarts.
+
+```sh
+export KYTE_METASTORE_BACKEND=postgres
+export KYTE_PG_HOST=10.0.0.9 KYTE_PG_DATABASE=kytestore KYTE_PG_USER=kytestore
+export KYTE_COORDINATOR_CLUSTER_ID=7401 KYTE_COORDINATOR_ENDPOINTS=10.0.0.10:9000
+kytestore_coordinator schema apply
+kytestore_coordinator serve --listen=10.0.0.10 --port=9000
+```
+
+After `Coordinator membership ready`, run the following on the MS host with those environment settings. Check for `MetaServer bound cluster_id=`.
+
+```sh
+kytestore_metaserver schema apply --coordinator-endpoints="$KYTE_COORDINATOR_ENDPOINTS"
+kytestore_metaserver serve --listen=10.0.0.10 --port=9800 --coordinator-endpoints="$KYTE_COORDINATOR_ENDPOINTS"
+```
+
+For a **fresh** SPDK AIO installation, repeat the next step on three storage hosts with distinct `CS_IP` values and separate data disks. Use a persistent filesystem supporting direct IO. Confirm the disk is mounted at the chosen path. Set the size to fit the disk. The example creates a 32 GiB image. `--format-spdk` initializes that image exactly once.
+
+```sh
+export KYTE_COORDINATOR_ENDPOINTS=10.0.0.10:9000
+export CS_IP=10.0.0.21
+export KYTE_DISK_DATA_DIR=/srv/kyte/data KYTE_DISK_META_DIR=/srv/kyte/meta KYTE_NODE_CONFIG_DIR=/srv/kyte/node
+mkdir -p "$KYTE_DISK_DATA_DIR" "$KYTE_DISK_META_DIR" "$KYTE_NODE_CONFIG_DIR"
+test ! -e "$KYTE_DISK_DATA_DIR/device.img" || exit 1
+fallocate -l 32G "$KYTE_DISK_DATA_DIR/device.img" || exit 1
+kytestore_chunkserver 19000 --coordinator-endpoints="$KYTE_COORDINATOR_ENDPOINTS" \
+  --listen-address="$CS_IP" --advertise-address="$CS_IP" --admin-port=19001 --format-spdk
+```
+
+Wait for `registered node=` on each CS. Check locally with `chunk_tools status --admin 127.0.0.1:19001` and verify placement in the [cluster console](cluster-admin.md). Keep the same directories and omit `--format-spdk` on every restart. The [single-node storage tutorial](../design/quickstart.md) explains the underlying disk layout. A single disk alone cannot provide three independent placements.
+
+### Register the namespace
+
+Choose an unused ID and name, then run this once from an operator host. Record the association between the cluster, namespace ID and superblock ID. Namespace boundaries separate catalogs. Restrict network and host access to trusted participants.
+
+```sh
+export KYTE_COORDINATOR_ENDPOINTS=10.0.0.10:9000
+blob_tool namespace-create --namespace-id 10 --name neofs --description "Training and analytics"
+blob_tool list --namespace-id 10
+```
+
+On an existing namespace, verify its purpose before proceeding. Never run a destructive Blob command on NeoFS-managed names. Use a separate namespace for performance testing.
+
+## Start a filesystem
+
+Start Coordinator (CO), MS and enough eligible ChunkServers (CS) for three replicas. Use a new, dedicated namespace. The example below uses namespace 10 and a CO on the same host, port 9000. For the multi-host example above use `--coordinator=10.0.0.10:9000` and the node’s own reachable `--ip`. Reserve the `neofs.superblock.` and `neofs.shard.` Blob prefixes for this filesystem. Cleanup may unlink unreachable segments under these prefixes.
+
+Use the [installed NeoFS package](#build-and-install). A native-only installation can omit `--with-fuse`.
 
 The plugin driver needs Boost headers (`libboost-dev` on Ubuntu). It initializes the pinned Folly submodule and tests the server and SDK. Folly is linked into the server. Installed SDK consumers need no Folly headers. The optional `--with-sdsl-test` checks an experimental read-only page index without changing the deployed format.
 
@@ -199,7 +355,9 @@ There is room for 128 lock records per inode and 1,024 pending calls per mount. 
 
 ### Page cache and visibility
 
-The ordinary read/write mount supports shared read-only, shared writable and private memory mappings. Linux manages file pages outside the SDK memory budget. Ordinary writes reach the SDK before acknowledgement. FUSE writeback caching and the SDK extent cache stay off. Reads on read-only descriptors use the SDK's bounded asynchronous queue on a page miss.
+The default mount supports shared read-only, shared writable and private mappings. Linux manages file pages outside the SDK memory budget. On a page miss both read-only and read/write descriptors use the SDK's bounded asynchronous read queue. Ordinary writes use write-through mode. Independent inodes can publish concurrently on the existing SDK workers. Writes to the same inode wait for each other, including writes through hard links.
+
+The SDK caches extent maps by default. On a mutable reopen the mount drains pending reads of that inode and invalidates the SDK mappings for its open handles, including hard links. This prevents another handle from refilling invalidated Linux pages from an old mapping. For diagnostics, `--cache-extents=false` makes each SDK read consult the owner. This flag leaves the Linux page cache enabled.
 
 | Operation | What the application can rely on |
 | --- | --- |
@@ -212,7 +370,7 @@ The ordinary read/write mount supports shared read-only, shared writable and pri
 
 The default mount revalidates names and attributes without a TTL. On a read-only open, the NM returns a revision with the handle. The mount permits page reuse only for the same inode with a matching revision. A change of metadata head, an uncovered change history or a different file revision forces a cold open. A hot in-range read needs no extra version RPC. Upgrade NM processes before deploying the new mount. Older NMs can reject the revision request. The open revision is transient and adds no persistent revision field.
 
-On unmount, `cache_reuse` counts opens allowed to keep pages and `cache_cold` counts opens requiring fresh pages. These are open decisions, independent of page residency. `fuse_reads` and `fuse_read_bytes` count kernel read requests and requested bytes including readahead and page faults. Check these alongside read concurrency, grouped reads, queue rejections, lookups and attribute requests.
+On unmount, `cache_reuse` counts opens allowed to keep pages and `cache_cold` counts opens requiring fresh pages. These are open decisions, independent of page residency. `fuse_reads` and `fuse_read_bytes` count kernel read requests and requested bytes including readahead and page faults. Compare `owner_reads` and `extent_hits` with `fuse_reads` to distinguish owner lookups from SDK mapping hits. `read_peak` and `write_peak` are high-water marks against `read_limit` and `write_limit`. Check queue rejections, grouped reads, publishes and syncs alongside these counts.
 
 ### Training datasets and checkpoints
 
@@ -221,6 +379,50 @@ Read an existing NumPy dataset with `np.load(path, mmap_mode="r")` or use `torch
 For a dataset that all publishers leave unchanged, `--immutable-dataset=true` optionally forces a read-only mount, allows unconditional page reuse and lets Linux reuse names and attributes for up to 60 seconds. On kernels supporting `readdirplus`, directory scans supply names, types and attributes together. This optimization opts out of close-to-open revalidation. Keep the default for changing files.
 
 For implementation limits and commands to run the two-mount tests, see [POSIX compatibility](../../plugin/neofs/README.md#posix-compatibility) and the [plugin test scripts](../../plugin/neofs/README.md).
+
+## Application compatibility
+
+Use the mount for applications that open Linux paths. A native client gives the application direct control over asynchronous IO, ingest and writer modes. For Java jobs that use streams and directory operations, see [Use the Java SDK](#use-the-java-sdk).
+
+| Workload | Access pattern | Evidence and limits |
+| --- | --- | --- |
+| PyTorch DataLoader | Give each worker its own read-only descriptor. Keep a file open across samples. | PyTorch 2.9.1 CPU tests used ImageFolder, symlinks, 0, 2 and 4 workers, two epochs, NumPy mappings and mapped PyTorch checkpoints. |
+| Distributed Checkpoint | Assign separate files to each rank. Publish the checkpoint after all ranks have finished. | Two Gloo ranks saved and reloaded two checkpoints across independent mounts. Use a fresh rendezvous path. GPU communication and multi-host training require separate validation. |
+| Safetensors and vLLM | Mount a versioned model directory. Start with the mapped loader. Test eager loading if spare memory permits. | A four-shard fixture verifies concurrent slices and full tensors against known values. It covers weight-file access. Model initialization, CUDA transfers, GPU Direct Storage and inference remain unverified. |
+| NumPy and mapped datasets | Use read-only mappings for immutable arrays. Close and remap to switch versions. | Linux can serve repeated touches from memory. A first fault can block on remote IO. Truncating a mapped file can cause `SIGBUS`. |
+| Hugging Face datasets and models | Stage a complete snapshot, including link targets. Give consumers a stable directory. | Symlinks, replacement, exclusive creation and FileLock have mount tests. Test the actual downloader, cache eviction and locking policy before sharing a mutable repository. |
+| Spark, Flink, Iceberg and Paimon | Use the [Java SDK](#use-the-java-sdk) with an application adapter. | The mount exposes Linux paths. Validate the stream, commit, retry and recovery behavior of the framework versions in use. |
+
+The [vLLM weight loader](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/model_loader/weight_utils.py) can map files or load a shard into memory. Prefetch decisions depend on the version and filesystem detection. Check which loader runs on the mount. Measure model startup separately from steady-state token throughput. Keep compiler caches and frequently rewritten scratch files local when possible.
+
+### Publish a checkpoint
+
+For a single file, write a unique temporary name in the destination directory. Check sync and close before replacing the published name. The following example assumes the parent directory already exists on a writable mount.
+
+```python
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import torch
+
+def publish(state, target):
+    target = Path(target)
+    with NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+        torch.save(state, tmp)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, target)
+    parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+```
+
+After publication, have readers reopen the name. If a call fails, inspect both names and verify the checkpoint identity before retrying. A failure after replacement can leave the new file visible.
+
+For a sharded model, write every shard under a new version directory and wait for all writers to sync and close. Publish a small index naming that version last. Keep earlier versions until consumers have released their mappings. Independent shard writes are separate operations. A reader should select its version once, from the published index.
 
 ## Use the HDFS adapter
 
@@ -489,6 +691,112 @@ The scan counts hard links across shards, validates directory ownership and ance
 `candidates` counts segment IDs outside the published references, including possible preallocations and objects awaiting collection. **Never unlink candidates manually.** `counter_drift` counts shards with advisory usage counters that differ from the inode scan. Investigation starts with the first reported location. Counts on a failed or interrupted pass can be partial.
 
 The defaults are two logical CPUs and 1,024 MiB. Set `--cpus` and `--memory-mib` to change the resource plan. One quarter of the effective memory budget sizes the cross-shard census at an estimated 128 bytes per unique inode. Check `--dump-config=json` for `max-inodes`. This limit protects the census, and the remaining process memory depends on the WAL, segment count and page cache.
+
+## Compare native and mounted IO
+
+`neofs_fio` is a standalone Linux program included in the NeoFS package. It runs the same file layout and access sequence through the C++ SDK, system calls on the mount or shared mappings. It has no external fio dependency. The SDK prepares and checks files for every engine. Use a test namespace with enough space for replicas and delayed reclamation. The program prints the names of its private `/neofs-fio-*` directories on standard error. Successful runs remove them. Inspect a failed run before cleaning up.
+
+### Run the comparison
+
+Start a writable mount and leave it running. In a second Bash terminal from the repository root, use the same Coordinator and namespace. For a remote Coordinator, set `--ip` on both the mount and benchmark to a reachable client IPv4 address. Adapt both process budgets to the host. Run one test process at a time.
+
+```bash
+set -e
+mount_path="$HOME/neofs"
+mountpoint -q "$mount_path"
+bench=(output/neofs/bin/neofs_fio --coordinator=127.0.0.1:9000 --namespace=10
+       --cpus=6 --memory-mib=12288 --engine=all --mount-target="$mount_path"
+       --jobs=8 --files=8 --file-mib=4)
+"${bench[@]}" --check-config
+for seed in 42 43 44; do
+  "${bench[@]}" --seed="$seed" --bs=4096 --rw=randread --advice=random --operations=512 --passes=2
+  "${bench[@]}" --seed="$seed" --bs=4096 --rw=randwrite --operations=192
+  "${bench[@]}" --seed="$seed" --bs=65536 --rw=randread --operations=48 --passes=2
+  "${bench[@]}" --seed="$seed" --bs=65536 --rw=randwrite --operations=32
+done
+```
+
+| Setting | Effect |
+| --- | --- |
+| `--engine=sdk`, `fuse`, `mmap`, `all` | Native `PRead/PWrite`, mounted `pread/pwrite`, `MAP_SHARED`, or each in that order. Mounted runs check the filesystem type, inode number and file size. SDK-only runs need no mount. |
+| `--rw=read`, `write`, `randread`, `randwrite` | Sequential or shuffled access to **prefilled** files. Writes overwrite existing ranges. Creation and append are outside this workload. |
+| `--bs=4096` or `65536` | Aligned operation size in bytes. Every read checks the complete payload. One large mapped read can cause multiple page faults. |
+| `--jobs` and `--files` | Each job has one operation in flight. Use a multiple of the file count. Set `--files=1` to measure contention on a shared file. Jobs use disjoint offsets per pass. |
+| `--file-mib` | Logical MiB per file. Limit the aggregate to 16 GiB per engine. Choose the size before selecting the operation count. |
+| `--operations` and `--passes` | Operations per file per pass. Zero traverses the whole file. Passes reuse the same open descriptors and offsets. |
+| `--advice=normal`, `random`, `sequential` | Linux `posix_fadvise` or `madvise` hint. Use normal readahead for the sequential comparison. The native SDK ignores this hint. |
+| `--cache-extents` | Configures the benchmark's SDK. Set the mount's flag independently when testing extent caching. |
+
+### Read the results
+
+Each JSON record on standard output describes one pass. Each engine starts with fresh files seeded and synced through the SDK. Preparation, opening, closing and final write verification are outside the timed interval. The native engine uses a shared writer like the mount. After the last write pass, the tool reopens each file through the SDK and checks the whole file, including untouched blocks. Keep the process exit status with the output.
+
+* `iops` and `mib_s` use total elapsed time. Writes include a final `fsync` per file and, for mappings, `msync(MS_SYNC)` first. `submit_ms` and `sync_ms` separate the two intervals.
+* `p50_us`, `p95_us` and `p99_us` measure individual calls, including read verification. For mapped writes they measure memory copies and any faults. They exclude the final sync. Use total time to compare completed write workloads.
+* `sdk_read_rpcs`, `sdk_extent_hits` and `sdk_publishes` describe the in-process SDK. For mounted IO, inspect the mount process's [counters](#page-cache-and-visibility).
+* A fresh inode starts with cold **client file pages**. The metadata service and backing storage may already have data in memory. A repeat pass on the same offsets measures page reuse when the data fits.
+
+## Performance measurements
+
+This short experiment measured client overhead on two Alibaba Cloud `ecs.t6-c1m4.2xlarge` burstable hosts on 2026-12-25. The tested build used the FUSE changes based on KyteStore revision `70def42`. Each host had 8 vCPUs, 32 GiB of RAM, Intel Xeon Platinum 8269CY processors and Ubuntu 24.04 with Linux 6.8. The mount and the benchmark each had a 6 vCPU, 12 GiB SDK budget. Only one engine issued timed operations at once.
+
+```mermaid
+flowchart LR
+    subgraph Client["Client host"]
+        B["neofs_fio · 8 jobs"]
+        S["Native SDK"]
+        K["Linux page cache"]
+        F["neofs_mount + SDK"]
+        B -->|PRead / PWrite| S
+        B -->|pread / pwrite / mmap| K
+        K -->|FUSE| F
+    end
+    subgraph Storage["Storage host"]
+        N["1 NM · 4 shards"]
+        M["CO · MS · PostgreSQL"]
+        C["3 CS processes · 1 RTC each"]
+        N --> M
+        N -->|Meta Blobs| C
+    end
+    S -->|Mappings and commits| N
+    F -->|Mappings and commits| N
+    S -->|File data| C
+    F -->|File data| C
+```
+
+The NM used 3 vCPUs and 6 GiB. The storage host also ran PostgreSQL 16 and three CS processes with separate 3,900 MiB memory-backed AIO images. All three replicas shared one physical failure domain. The results describe this client comparison. They cannot establish production storage bandwidth, media durability or redundancy across machines.
+
+### Eight jobs on eight files
+
+The following values are medians of the three seeds in the [comparison script](#run-the-comparison). Random reads show first access to fresh files. Each file is 4 MiB. Percentages compare FUSE to the native SDK. The latency column shows the median of the three FUSE P99 measurements.
+
+| Workload | SDK IOPS | FUSE IOPS | FUSE / SDK | FUSE P99, ms | Shared mapping IOPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB random read | 12,702 | 12,126 | 95% | 1.39 | 11,682 |
+| 4 KiB random overwrite | 397 | 398 | 100% | 49.81 | 122 |
+| 64 KiB random read | 3,673 | 3,597 | 98% | 7.48 | 3,563 |
+| 64 KiB random overwrite | 88 | 96 | 110% | 118.48 | 140 |
+
+On a second 4 KiB read pass, the mount reached 857,038 IOPS and shared mappings reached 1,318,243 IOPS. Linux could serve the 32 MiB working set from memory. The SDK read through the storage client again and reached 13,216 IOPS. These repeat-pass rates should not be used to size storage or network throughput.
+
+### Sequential IO and contention
+
+The following are individual diagnostic runs. Sequential tests used the same file sizes and operation counts with `--advice=normal`. The shared-file tests used one 32 MiB file, eight jobs, and 768 or 128 operations in total at 4 or 64 KiB respectively.
+
+| Workload | SDK IOPS | FUSE IOPS | Shared mapping IOPS |
+| --- | ---: | ---: | ---: |
+| 4 KiB sequential read | 10,516 | 39,510 | 49,802 |
+| 4 KiB sequential overwrite | 381 | 268 | 2,730 |
+| 64 KiB sequential read | 2,277 | 1,588 | 3,856 |
+| 64 KiB sequential overwrite | 68 | 77 | 183 |
+| 4 KiB random overwrite, one file | 383 | 102 | 104 |
+| 64 KiB random overwrite, one file | 93 | 92 | 105 |
+
+* **Parallel writers.** Shard a checkpoint across files. The mount queues independent inodes on SDK workers, taking one local copy of the borrowed kernel request. Each reply waits for the SDK's publication result. Writes to a single inode remain ordered across all handles, including hard links. The shared-file run reached only one outstanding mount write.
+* **Repeated reads.** A Linux page hit avoids a call into the mount. Mapped access can also avoid copying the data to a separate user buffer. Budget for initial faults during model startup. A random-access hint on a 64 KiB mapping can produce sixteen 4 KiB faults per operation.
+* **Publication latency.** Mapped stores can complete quickly while sync is still expensive. Include sync and check its return code before announcing a checkpoint. Monitor the entire publication interval in production.
+
+These tests verified returned bytes and completed an offline check of all four shards after cleanup. The small data set, CPU credits and short samples can change the relative ranking. Repeat with the target checkpoint sizes, number of ranks and working set before sizing a deployment.
 
 ## Diagnose throughput and recovery
 

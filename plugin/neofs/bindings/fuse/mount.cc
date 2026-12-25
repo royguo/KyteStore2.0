@@ -77,6 +77,7 @@ int Mount::Run(const char* path) {
           const int rc = locks.Dispatch(*this, session);
           // SDK completions still own fuse_req_t and issue exactly one reply,
           // even when the connection closes before the read finishes.
+          writes.Drain();
           reads.Drain();
           const auto stats = client.GetClientStats();
           std::fprintf(stderr,
@@ -84,6 +85,12 @@ int Mount::Run(const char* path) {
                        "queue_rejected=%llu\n",
                        reads.Peak(), reads.Limit(), (unsigned long long)stats.grouped_reads,
                        (unsigned long long)stats.read_groups, (unsigned long long)stats.queue_rejected);
+          std::fprintf(stderr,
+                       "NeoFS mount write_peak=%zu write_limit=%zu publishes=%llu syncs=%llu owner_reads=%llu "
+                       "extent_hits=%llu\n",
+                       writes.Peak(), writes.Limit(), (unsigned long long)stats.direct_publishes,
+                       (unsigned long long)stats.direct_syncs, (unsigned long long)stats.read_rpcs,
+                       (unsigned long long)stats.extent_cache_hits);
           std::fprintf(stderr, "NeoFS mount readdirplus_entries=%llu lookup=%llu getattr=%llu\n",
                        (unsigned long long)plus_entries, (unsigned long long)lookups, (unsigned long long)getattr);
           std::fprintf(stderr, "NeoFS mount cache_reuse=%llu cache_cold=%llu fuse_reads=%llu fuse_read_bytes=%llu\n",
