@@ -215,7 +215,129 @@ def check_cached_opens(left, right):
         held.unlink()
         path.write_bytes(b"ok")
     path.unlink()
+    check_cached_aliases(left, right)
+    check_local_size_change(left, right)
+    check_cached_ancestor(left, right)
+    check_cached_overwrite(left, right)
     print("TEST cached opens revalidate size, replacement, deletion and writable identity PASS", flush=True)
+
+
+def check_cached_ancestor(left, right):
+    """No cached directory binding may hide replacement of the whole subtree."""
+    original, moved = left / "epoch", left / "moved-epoch"
+    child = original / "sample"
+    peer = right / original.name / child.name
+    original.mkdir()
+    child.write_bytes(b"x" * 4096)
+    with peer.open("rb", buffering=0) as held:
+        old = os.fstat(held.fileno()).st_ino
+        assert held.read() == b"x" * 4096
+        original.rename(moved)
+        original.mkdir()
+        child.write_bytes(b"y" * 4096)
+        with peer.open("rb", buffering=0) as fresh:
+            assert fresh.read() == b"y" * 4096
+            assert os.fstat(fresh.fileno()).st_ino != old
+        assert os.pread(held.fileno(), 4096, 0) == b"x" * 4096
+        assert (right / moved.name / child.name).read_bytes() == b"x" * 4096
+    child.unlink()
+    (moved / child.name).unlink()
+    original.rmdir()
+    moved.rmdir()
+    print("TEST renamed and recreated ancestor with a warm cached child PASS", flush=True)
+
+
+def check_cached_overwrite(left, right):
+    """A positive single-link dentry must not turn equal attributes into page reuse."""
+    path, peer = left / "ttl-single", right / "ttl-single"
+    stamp = (SmallReopen.stamp, SmallReopen.stamp)
+    for i in range(3):
+        expected = bytes([i + 1]) * 4096
+        path.write_bytes(expected)
+        os.utime(path, ns=stamp)
+        inode = path.stat().st_ino
+
+        def reopen(_):
+            with peer.open("rb", buffering=0) as f:
+                assert os.pread(f.fileno(), 4097, 0) == expected
+                assert os.fstat(f.fileno()).st_ino == inode
+
+        if i:
+            burst(range(32), reopen)
+        else:
+            reopen(0)
+    path.unlink()
+    print("TEST repeated 32 concurrent reopens after equal-size equal-mtime single-link overwrite PASS", flush=True)
+
+
+def check_local_size_change(left, right):
+    """Remote A, local B, remote A again. No fstat may repair EOF before pread."""
+    for i, (initial, local) in enumerate(((0, 17), (1, 12289), (16384, 3), (4097, 0))):
+        path = left / f"cached-resize-{i}"
+        peer = right / path.name
+        path.write_bytes(b"a" * initial)
+        assert peer.read_bytes() == b"a" * initial
+        with peer.open("r+b", buffering=0) as first, peer.open("r+b", buffering=0) as second:
+            if local < initial:
+                first.truncate(local)
+            elif local:
+                assert os.pwrite(second.fileno(), b"x", local - 1) == 1
+        expected = b"z" * initial
+        path.write_bytes(expected)
+        with peer.open("rb", buffering=0) as reader:
+            actual = os.pread(reader.fileno(), max(initial, local) + 1, 0)
+            assert actual == expected, (i, len(actual), len(expected))
+            assert os.fstat(reader.fileno()).st_size == initial
+        path.unlink()
+    print("TEST local write or truncate then remote close restoring the previous length PASS", flush=True)
+
+
+def check_cached_aliases(left, right):
+    """Exercise the order new name first, old cached name second, with no stat in between."""
+    folder = left / "cached-other"
+    folder.mkdir()
+    stamp = (SmallReopen.stamp, SmallReopen.stamp)
+    for scenario in ("rename", "hardlink", "last-link", "move"):
+        for truncate in (False, True):
+            key = f"cached-{scenario}-{int(truncate)}"
+            path, peer = left / key, right / key
+            alias = (folder if scenario == "move" else left) / (key + "-alias")
+            new_name = right / alias.relative_to(left)
+            original, replacement = b"A" * 4096, b"B" * 4096
+            path.write_bytes(original)
+            os.utime(path, ns=stamp)
+            with peer.open("rb", buffering=0) as pin:
+                inode = os.fstat(pin.fileno()).st_ino
+                assert pin.read() == original
+                if scenario == "hardlink":
+                    os.link(path, alias)
+                    assert new_name.read_bytes() == original
+                    path.unlink()
+                elif scenario == "last-link":
+                    path.unlink()
+                else:
+                    path.rename(alias)
+                path.write_bytes(replacement)
+                os.utime(path, ns=stamp)
+                # Opening the former inode through a surviving name must not
+                # authorize a second operation through the old cached dentry.
+                if scenario != "last-link":
+                    assert new_name.read_bytes() == original
+                if truncate:
+                    with peer.open("wb", buffering=0) as writer:
+                        assert writer.write(b"C") == 1
+                    replacement = b"C"
+                with peer.open("rb", buffering=0) as current:
+                    assert current.read() == replacement
+                    assert os.fstat(current.fileno()).st_ino != inode
+                assert os.pread(pin.fileno(), 8192, 0) == original
+                assert os.fstat(pin.fileno()).st_ino == inode
+                if scenario != "last-link":
+                    assert alias.read_bytes() == original
+                    alias.unlink()
+            path.unlink()
+    folder.rmdir()
+    print("TEST positive entry TTL, surviving alias first, same-name recreation and O_TRUNC PASS", flush=True)
 
 
 def check_parallel_directory(left, right):
@@ -308,7 +430,15 @@ def check_parallel_directory(left, right):
     print("TEST parallel sibling LOOKUP, READDIR, replacement, hard link and last unlink PASS", flush=True)
 
 
-def check_replacements(left, right):
+def check_replacements(left, right, *, strict=False):
+    def missing(target):
+        # Only zero-TTL stat observes removal immediately. In both modes a
+        # NEW open must fail even with warm pages and a retained descriptor.
+        if strict:
+            rejected(errno.ENOENT, target.stat)
+        rejected(errno.ENOENT, os.open, target, os.O_RDONLY)
+        rejected(errno.ENOENT, target.stat)
+
     assert left.stat().st_dev != right.stat().st_dev
     directory = left / "metadata-race"
     peer = right / directory.name
@@ -330,7 +460,7 @@ def check_replacements(left, right):
             def replace():
                 if remove:
                     path.unlink()
-                    rejected(errno.ENOENT, target.stat)
+                    missing(target)
                 os.replace(staged, path)
 
             def probe(op):
@@ -354,9 +484,11 @@ def check_replacements(left, right):
 
             burst(("stat", "fstat", "open") * 2, probe, replace)
             check_fd(pin, before, 0)
-            check_stat(target.stat(), after)
+            if strict:
+                check_stat(target.stat(), after)
             with target.open("rb", buffering=0) as warm:
                 check_fd(warm, after, 1)
+                check_stat(target.stat(), after)
                 # Retain the warm pages across a same-size overwrite. Every
                 # new description opened after remote close must see the edit.
                 edit = bytes([5 + remove]) * len(new)
@@ -372,7 +504,7 @@ def check_replacements(left, right):
         # Invalidate both cached dentries before reusing the parent and
         # child names. Linux decides when to deliver the matching FORGETs.
         path.unlink()
-        rejected(errno.ENOENT, target.stat)
+        missing(target)
         directory.rmdir()
         rejected(errno.ENOENT, peer.stat)
     print("TEST concurrent stat/fstat/open, rename, unlink, directory reuse and remote close PASS", flush=True)

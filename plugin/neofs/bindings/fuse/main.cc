@@ -61,7 +61,7 @@ static int Main(std::vector<std::string_view> args) {
     if (mode == cfg::Action::Help)
       std::puts(
           "Usage: neofs_mount --coordinator=IP:PORT --cpus=N --memory-mib=N [--namespace=1] --mount-target=PATH\n"
-          "            [--immutable-dataset=true] [--allow-other=true] [--metadata-ttl-ms=1000] "
+          "            [--immutable-dataset=true] [--allow-other=true] [--metadata-ttl-ms=10000] "
           "[--profile-dispatch=true] [--trace-requests=N]\n"
           "Mount an existing filesystem in the foreground. Unmount with fusermount3 -u MOUNTPOINT.");
     std::fputs(cfg::Report(mode, registry.Rows()).c_str(), stdout);

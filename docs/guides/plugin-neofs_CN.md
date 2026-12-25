@@ -144,7 +144,7 @@ Data Blob 写入授权的上限按分片计算，不能据此推算客户端能�
 
 | 范围 | 限制与处理方法 |
 | --- | --- |
-| [路径属性](#ch10) | 私有可写挂载点的 `stat` 最多可能比远端变更落后 `--metadata-ttl-ms` 指定的时长，默认 1,000 ms。依赖轮询时设为 `--metadata-ttl-ms=0`。重命名导致缓存绑定不明确时，`OPEN` 可能返回 `ESTALE`，此时应重新解析路径。若要检查实际将读取的文件，请先打开再调用 `fstat`。 |
+| [路径属性](#ch10) | 私有可写挂载点的 `stat` 最多可能比远端变更落后 `--metadata-ttl-ms` 指定的时长，默认 10,000 ms。依赖轮询时设为 `--metadata-ttl-ms=0`。重命名导致缓存绑定不明确时，`OPEN` 可能返回 `ESTALE`，此时应重新解析路径。若要检查实际将读取的文件，请先打开再调用 `fstat`。 |
 | [写入方](../../plugin/neofs/src/adapters/posix/writers.h) | 两个挂载点都可能成功以写模式打开同一文件。定位写入或截断争用数据租约时可能返回 `EBUSY`。通过可写描述符追加或成功获取建议锁后，该挂载点采用共享写入模式，直至最后一个相关引用释放。 |
 | [内存映射](../../plugin/neofs/tests/fuse/mapped_write.py) | 共享映射写入后检查 `msync(MS_SYNC)`、`fsync` 和关闭结果。发布后，其他挂载点应重新打开并映射文件。并发截断可能引发 `SIGBUS`。仅在发布方保证数据不变时使用 `--immutable-dataset=true`。 |
 | [属性](../../plugin/neofs/src/format/attributes.h) | 扩展属性仅支持 `user.*`，名称最长 255 字节。单个 inode 的全部属性编码后合计不能超过 4 KiB。时间戳精确到毫秒。读取不更新 atime。 |
@@ -444,7 +444,7 @@ neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --cpus=2 --memory-m
 
 [缓存预算](../../plugin/neofs/src/resources.cc)同时涵盖 extent 映射和缓存的内联数据。`extent_cache_capacity_bytes = 0` 表示自动计算容量。默认情况下，SDK 在符合条件的只读打开中预取起始数据布局。设置 `auto_renew_files = false` 或 `cache_extents = false` 都会跳过此次预取。前者要求应用手动[续租文件句柄](#ch08)，后者会关闭 SDK 的 extent 缓存。
 
-`neofs_mount` 的 [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) 取值为 0–1,000 ms，私有可写挂载点默认 1,000 ms。在可变数据挂载点，设为零或使用 `--allow-other=true` 即关闭这项复用。[不可变数据集模式](#ch10)使用独立的固定策略。此参数不改变 SDK 的 extent 缓存和 Linux 页面校验策略。
+`neofs_mount` 的 [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) 取值为 0–10,000 ms，私有可写挂载点默认 10,000 ms。在可变数据挂载点，设为零或使用 `--allow-other=true` 即关闭这项复用。[不可变数据集模式](#ch10)使用独立的固定策略。此参数不改变 SDK 的 extent 缓存和 Linux 页面校验策略。
 
 挂载参数 `--profile-dispatch` 默认关闭。诊断[小文件读取](#ch16)时可以设为 `true`，正常卸载后查看[分阶段耗时](#ch14)。计时需要额外的时钟采样，请用关闭计时的相同负载验证吞吐。
 
@@ -885,7 +885,7 @@ BSD 锁属于打开文件描述，直到最后一个重复描述符关闭。进�
 
 为保证关闭后重新打开的一致性，可变数据挂载点会等待该 inode 的未完成读取结束，并使所有打开句柄的旧 SDK 缓存条目失效，包括通过硬链接打开的句柄。这样，重新打开后旧描述符就无法用过期的内联数据或 extent 映射重新填充 Linux 页面。新句柄可使用自己[预取的数据或映射](#ch08)。诊断时可用 `--cache-extents=false` 关闭这一 SDK 缓存，Linux 页缓存仍然启用。
 
-私有可写挂载点的[调度器](../../plugin/neofs/bindings/fuse/lookup_cache.h)最多保留 4,096 项成功的名称查询结果。只有父目录和名称的绑定仍有效、只有一个链接且本地没有读写句柄的普通文件才能命中。有效期从原始查询开始计算，命中不续期。缓存本身不持有读令牌。未找到的名称、目录、符号链接、已知硬链接别名和按描述符执行的 `fstat` 均不复用这项缓存。Linux 的目录项和文件属性 TTL 都为零，仅非根目录的属性可以使用配置的内核 TTL。
+私有可写挂载点默认允许 Linux 复用单链接普通文件的名称（`entry_timeout`）和属性（`attr_timeout`），最长 **10 秒**。[调度器](../../plugin/neofs/bindings/fuse/metadata.cc)只在重新查询时、且本地没有活跃读写句柄时授予该有效期，从查询开始计时。非根目录只缓存属性。目录、符号链接、特殊文件和已知硬链接不授予正向名称缓存时间，未找到的名称也不缓存。挂载程序收到基于描述符的属性查询时，回复的属性 TTL 为零。Linux 仍可在先前的有效期内直接使用已有属性。需要即时检查属性或权限时，请设置 `--metadata-ttl-ms=0`。
 
 | 操作 | 应用可以依赖的行为 |
 | --- | --- |
@@ -896,7 +896,9 @@ BSD 锁属于打开文件描述，直到最后一个重复描述符关闭。进�
 | 通过重命名替换 | 已有的打开文件描述和映射保留旧 inode。替换后按名称打开会解析到新 inode。发生竞争的查找可能返回 `ESTALE`。 |
 | NM 不可用或更换属主 | 新的打开操作可能失败，已有只读描述符可能返回 `ESTALE`。关闭旧描述符，[核对重新打开的文件](#ch12)，必要时重新映射。已有缓存页和 `mmap` 区域仍可能可读。不要把 IO 错误当成 EOF，也不要盲目重放结果不确定的写入。 |
 
-命中缓存可省去名称或属性查询。在可变数据挂载点，[`OPEN`](../../plugin/neofs/bindings/fuse/metadata.cc) 针对目标名称和 inode 向 NM 取得新授权。只读打开命中缓存时，还要比较大小、链接数、权限模式、属主、属组和时间戳。若缓存恰好在名称查询与打开之间到期，原属性仍可用于和新授权核对。该操作不会延长 TTL，下一次查询仍须遵守原来的到期时间。若缓存项被替换或主动失效，则需重新解析路径。若缓存命中后，另一次查询将同一 inode 绑定到其他名称或父目录，挂载程序会在打开或截断前返回 `ESTALE`，让 Linux 重新解析路径。若应用仍收到 `ESTALE`，应重新解析路径。可写打开和截断操作命中缓存后，会先向 NM 查询当前属性。缓存项失效或属性不一致时，挂载程序可在修改前返回 `ESTALE`，让 Linux 重新解析路径并检查权限。按路径修改权限或扩展属性时，也会核对名称是否仍指向预期的 inode。
+可变数据挂载点命中缓存时可以跳过 `LOOKUP` 和 `GETATTR`。只读 [`OPEN`](../../plugin/neofs/bindings/fuse/metadata.cc) 仍按父目录和名称向 NM 取得新授权，在同一回复中获得 inode、长度和版本。命中名称缓存时，核对文件长度无需额外的 `Stat` RPC。若 inode 或长度不符，Linux 必须重新解析路径，因为打开操作的回复无法更新内核中的文件长度。权限和时间戳可以在 TTL 内短暂滞后，等长覆盖仍须检查版本。
+
+若同一缓存 inode 出现在另一个名称下，挂载程序会[使旧目录项失效](../../plugin/neofs/bindings/fuse/lookup_cache.cc)，并要求重新查询。Linux 处理通知时可能等待父目录锁，因此挂载程序按需启动一个辅助线程发送通知。该线程不执行 SDK 请求。名称绑定不明确或通知失败时，应用可能收到 `ESTALE`，此时请重新解析路径。可写打开可能需要单独核对长度，截断操作则先核对已固定的 inode。本地写入、区间修改和截断会使记录的长度和页缓存版本证明失效。
 
 只有 inode 和版本均相同，才允许 Linux 复用页面。仅大小和修改时间相同不足以复用。元数据头变化或变更历史不完整时，可能需要冷打开。SDK 的缓存命中由独立的[分片授权](../../plugin/neofs/src/sdk/io/extent_cache.cc)控制。Linux 页缓存命中时，两项检查都无需额外的 RPC。请[先升级 NM 再升级挂载程序](#ch17)。旧版 NM 可能拒绝版本请求。
 
@@ -1161,7 +1163,7 @@ curl -fsS http://10.0.0.11:9109/metrics | tail -n 1
 
 [NM 计数器](../../plugin/neofs/src/server/rpc_telemetry.cc)分别记录 RPC 次数和处理项数。`kytestore_neofs_rpc_requests_total` 统计已完成的请求，包括失败请求。`kytestore_neofs_nm_stat_nodes_total` 统计成功 `StatNode` 回复的结果行数，包括批内单个名称查询失败的行。`kytestore_neofs_nm_closed_tokens_total` 按令牌统计成功关闭的数量。在无错误的时段内，用各项计数增量除以对应的 `stat_node` 或 `close` RPC 次数增量，可得到每次 RPC 的平均项数。分母为零时跳过。
 
-[卸载日志](../../plugin/neofs/bindings/fuse/mount.cc)的 `name_hits` 和 `attr_hits` 分别统计挂载程序从缓存回复 `LOOKUP` 和 `GETATTR` 的次数。`open_revalidations` 统计使用缓存后因需要重新解析路径而返回 `ESTALE` 的打开次数。请对照 `lookup` 和 `getattr` 解读。可查看[完成通知计数](#ch10)，了解元数据请求共用唤醒通知及队首阻塞时提前回复的情况。这些计数不含 Linux 未请求 FUSE 就完成的操作。[页面复用](#ch10)需单独检查。
+[卸载日志](../../plugin/neofs/bindings/fuse/mount.cc)中，`cached_entries` 统计授予正向名称 TTL 的回复次数，`retirements` 统计提交失效通知的旧名称数，`open_revalidations` 统计要求重新解析路径的打开次数。授予缓存有效期不代表发生了缓存命中。可对比多轮读取中每个文件的 `lookup` 和 `getattr` 次数。Linux 自行完成的请求不会到达 FUSE。请另行检查[页面复用和完成通知计数](#ch10)。
 
 ### 检查文件或目录
 
@@ -1608,7 +1610,7 @@ done
 | KyteTree / WAL | 每个分片的元数据索引及其预写日志。检查点记录可恢复状态，重启后从该状态继续重放后续提交。 |
 | Grant / Fence | 租约授予所有者操作权。租约序号区分先后授权，旧消息无法借用新所有者的授权。 |
 | 文件版本 / 分片读授权 / 打开文件的保留记录 | 文件版本用于验证同一 inode 的 Linux 缓存页。分片短期授权用于验证 SDK 缓存的映射和内联数据。打开文件的保留记录维持 inode 的生命周期。普通读者的记录只保存在属主内存中。写租约授权变更。 |
-| [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) | 仅适用于私有可写挂载点。取值 0–1,000 ms，默认 1,000。零关闭[名称和属性的短时复用](#ch10)，不关闭 Linux 页缓存。 |
+| [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) | 仅适用于私有可写挂载点。取值 0–10,000 ms，默认 10,000。零关闭[名称和属性的短时复用](#ch10)，不关闭 Linux 页缓存。 |
 | [`--profile-dispatch`](../../plugin/neofs/bindings/fuse/main.cc) | 默认 `false`。设为 `true` 后在正常卸载时报告 [FUSE 各阶段耗时](#ch14)。 |
 | [`--trace-requests`](../../plugin/neofs/bindings/fuse/main.cc) | 默认 0。每次挂载最多采集 65,536 条请求，用于[内核与挂载进程分段计时](#ch14)。 |
 | ACK 位置 | Data Blob 中已提交映射的连续前缀末尾。实际追加数据可能超过此位置。 |

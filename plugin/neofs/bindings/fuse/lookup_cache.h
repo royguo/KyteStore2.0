@@ -1,85 +1,60 @@
 #pragma once
 
-#include <sys/stat.h>
+#include <fuse_lowlevel.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
-#include <functional>
-#include <optional>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <string>
-#include <vector>
-
-#include "neofs/sdk/types.h"
+#include <thread>
 
 namespace neofs::mount {
-// Keep the positive name cache in the dispatcher. Linux OPEN carries only
-// an inode, so caching multiple names in the kernel could silently select
-// the wrong hard link. Each LOOKUP here still identifies the actual name.
-// The table never owns an inode, page or lease and never renews on a hit.
+// Linux is the only positive name cache. LOOKUP_REVAL must never hit
+// another user-space hint after OPEN rejected a stale kernel dentry.
 class LookupCache {
  public:
   using Clock = std::chrono::steady_clock;
-  static constexpr uint32_t kDefaultMs = 1000;
-  explicit LookupCache(uint32_t ms) : lifetime_(ms), entries_(ms ? 4096 : 0) {}
-  bool Enabled() const { return !entries_.empty(); }
-  double Seconds() const { return lifetime_.count() / 1000.0; }
-  void Clear() { ++generation_; }
-  void Erase(sdk::Inode parent, std::string_view name) {
-    if (Enabled()) Find(parent, name).parent = 0;
+  static constexpr uint32_t kDefaultMs = 10000;
+  explicit LookupCache(uint32_t ms) : lifetime_(ms) {}
+  ~LookupCache() { Stop(); }
+  bool Enabled() const { return lifetime_.count() != 0; }
+  double Remaining(Clock::time_point started, Clock::time_point now) const {
+    return std::max(0.0, std::chrono::duration<double>(started + lifetime_ - now).count());
   }
+  static bool Eligible(const struct stat& attr) { return S_ISREG(attr.st_mode) && attr.st_nlink == 1; }
 
-  void Remember(sdk::Inode parent, std::string_view name, const struct stat& attr, Clock::time_point started) {
-    if (!Enabled()) return;
-    auto& slot = Find(parent, name);
-    slot.parent = 0;
-    if (!S_ISREG(attr.st_mode) || attr.st_nlink != 1) return;
-    slot.name = name;
-    slot.attr = attr;
-    slot.deadline = started + lifetime_;
-    slot.generation = generation_;
-    slot.parent = parent;
+  // An inode can outlive a cached name. Before authorizing OPEN through
+  // another name we must retire the old dentry, including if its inode is
+  // still reachable through the new name. No kernel locks on SDK workers.
+  struct Retirement {
+    fuse_ino_t parent;                     // Old directory node ID.
+    std::string name;                      // Snapshot independent of FORGET.
+    std::atomic<int> result{EINPROGRESS};  // Zero once Linux discarded the name.
+    Retirement(fuse_ino_t parent, const std::string& name) : parent(parent), name(name) {}
+  };
+  using Ticket = std::shared_ptr<Retirement>;
+  using Notify = decltype(&fuse_lowlevel_notify_inval_entry);
+  void Attach(fuse_session* session, Notify notify = fuse_lowlevel_notify_inval_entry) {
+    session_ = session;
+    notify_ = notify;
   }
-  const struct stat* Lookup(sdk::Inode parent, std::string_view name, Clock::time_point now) {
-    const auto* slot = Binding(parent, name);
-    return slot && now < slot->deadline ? &slot->attr : nullptr;
-  }
-  // A positive LOOKUP may expire while Linux prepares OPEN. Keep the
-  // attributes Linux saw solely for comparison with a fresh NM grant.
-  // Copy before dispatch because another LOOKUP can reuse this slot.
-  std::optional<struct stat> SnapshotForOpen(sdk::Inode parent, std::string_view name, sdk::Inode inode) {
-    const auto* slot = Binding(parent, name);
-    if (!slot || slot->attr.st_ino != inode) return {};
-    return slot->attr;
-  }
-  // OPEN cannot update Linux i_size or ownership. When these changed,
-  // ESTALE makes Linux repeat name resolution and permission checks before
-  // it can use the descriptor. Page reuse has a separate revision check.
-  static bool Matches(const struct stat& a, const struct stat& b) {
-    return a.st_ino == b.st_ino && a.st_size == b.st_size && a.st_mode == b.st_mode && a.st_uid == b.st_uid &&
-           a.st_gid == b.st_gid && a.st_nlink == b.st_nlink && a.st_mtim.tv_sec == b.st_mtim.tv_sec &&
-           a.st_mtim.tv_nsec == b.st_mtim.tv_nsec && a.st_ctim.tv_sec == b.st_ctim.tv_sec &&
-           a.st_ctim.tv_nsec == b.st_ctim.tv_nsec && a.st_atim.tv_sec == b.st_atim.tv_sec &&
-           a.st_atim.tv_nsec == b.st_atim.tv_nsec;
-  }
+  Ticket Retire(fuse_ino_t parent, const std::string& name);
+  void Stop();
 
  private:
-  struct Slot {
-    sdk::Inode parent = 0;       // Zero invalidates this slot.
-    std::string name;            // A hash collision is a miss, never a match.
-    struct stat attr {};         // No variable-size xattrs or payloads.
-    Clock::time_point deadline;  // From the beginning of the original request.
-    uint64_t generation = 0;     // Mutation barrier on this mount.
-  };
-  Slot& Find(sdk::Inode parent, std::string_view name) {
-    return entries_[(std::hash<std::string_view>{}(name) ^ parent ^ (parent >> 16)) % entries_.size()];
-  }
-  const Slot* Binding(sdk::Inode parent, std::string_view name) {
-    if (!Enabled() || !parent) return nullptr;
-    const auto& slot = Find(parent, name);
-    if (slot.parent != parent || slot.name != name || slot.generation != generation_) return nullptr;
-    return &slot;
-  }
-  const std::chrono::milliseconds lifetime_;  // Zero disables all mutable metadata caching.
-  std::vector<Slot> entries_;                 // Direct mapped. Bounded independently of the file count.
-  uint64_t generation_ = 1;                   // Constant-time invalidation before local mutations.
+  void Run();
+  const std::chrono::milliseconds lifetime_;  // Zero disables mutable metadata caching.
+  fuse_session* session_ = nullptr;           // Stop before destroying the session.
+  Notify notify_ = nullptr;                   // Injectable for tests without a kernel mount.
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::deque<Ticket> pending_;  // Only name changes enqueue work.
+  bool stopping_ = false;       // Guarded by mutex_.
+  std::thread notifier_;        // Lazy, at most one per mount.
 };
 }  // namespace neofs::mount

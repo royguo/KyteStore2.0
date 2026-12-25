@@ -53,18 +53,25 @@ class StatRequest final : public MetadataRequest {
       if (error) return (void)fuse_reply_err(req, error);
       auto entry = Entry(info_, mount.MetadataTTL());
       if (int e = CompleteStat(mount, entry.attr, extra_)) return (void)fuse_reply_err(req, e);
-      if (mount.names.Enabled()) {
-        // No positive directory dentries. A path walk must still discover
-        // a renamed ancestor. Its permissions can be reused on a live dirfd.
-        if (info_.directory) entry.attr_timeout = mount.names.Seconds();
-        const auto previous = mount.nodes.find(info_.inode);
-        if (mount.writers.Contains(info_.inode) || (previous != mount.nodes.end() && previous->second.readers))
-          mount.names.Erase(parent_, name_);
-        else
-          mount.names.Remember(parent_, name_, entry.attr, started_);
-      }
       mount.Remember(info_, parent_, child_, directory_);
-      if (fuse_reply_entry(req, &entry) != 0) mount.Forget(info_.inode, 1);
+      auto& node = mount.nodes.at(info_.inode);
+      if (mount.names.Enabled()) {
+        const double ttl = mount.names.Remaining(started_, LookupCache::Clock::now());
+        // Keep path traversal authoritative for directories, symlinks and
+        // hard links. Only a unique, idle regular file can skip a LOOKUP.
+        if (info_.directory) entry.attr_timeout = ttl;
+        if (ttl > 0 && LookupCache::Eligible(entry.attr) && !node.readers && !mount.writers.Contains(info_.inode) &&
+            (node.binding == Node::Binding::Fresh || node.binding == Node::Binding::Cached)) {
+          entry.attr_timeout = entry.entry_timeout = ttl;
+          node.binding = Node::Binding::Cached;
+          ++mount.cached_entries;
+        }
+      }
+      if (fuse_reply_entry(req, &entry) != 0) {
+        // An interrupted reply may leave an earlier dentry and EOF live.
+        node.DataChanged();
+        mount.Forget(info_.inode, 1);
+      }
       return;
     }
     if (!file_ && inode != FUSE_ROOT_ID && (error || info_.inode != inode)) {
@@ -75,10 +82,14 @@ class StatRequest final : public MetadataRequest {
     if (error) return (void)fuse_reply_err(req, error);
     auto attr = Attributes(info_);
     if (int e = CompleteStat(mount, attr, extra_)) return (void)fuse_reply_err(req, e);
-    if (!file_ && parent_) mount.names.Erase(parent_, name_);
-    const double ttl =
-        info_.directory && mount.names.Enabled() && inode != FUSE_ROOT_ID ? mount.names.Seconds() : mount.MetadataTTL();
-    fuse_reply_attr(req, &attr, ttl);
+    auto ttl = mount.MetadataTTL();
+    if (auto it = mount.nodes.find(inode); it != mount.nodes.end()) {
+      it->second.published_size = info_.size;
+      if (mount.names.Enabled() && !file_ && inode != FUSE_ROOT_ID &&
+          (info_.directory || (LookupCache::Eligible(attr) && !it->second.readers && !mount.writers.Contains(inode))))
+        ttl = mount.names.Remaining(started_, LookupCache::Clock::now());
+    }
+    if (fuse_reply_attr(req, &attr, ttl) != 0) mount.DataChanged(inode);
   }
 
  private:
@@ -101,22 +112,6 @@ static void Lookup(fuse_req_t req, fuse_ino_t parent, const char* name) {
   if (std::string_view(name).size() > 255) return (void)fuse_reply_err(req, ENAMETOOLONG);
   auto it = mount.nodes.find(parent);
   if (it == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
-  if (auto hit = mount.names.Lookup(parent, name, LookupCache::Clock::now())) {
-    auto node = mount.nodes.find(hit->st_ino);
-    if (node != mount.nodes.end() && node->second.parent_id == parent && node->second.name == name &&
-        !node->second.readers && !mount.writers.Contains(node->first)) {
-      // A cache slot cannot resurrect a forgotten binding or take the
-      // place of a file pin. OPEN still obtains its own fresh NM grant.
-      fuse_entry_param entry{};
-      entry.ino = node->first;
-      entry.attr = *hit;
-      node->second.binding = Node::Binding::Cached;
-      ++node->second.lookups;
-      ++mount.name_hits;
-      if (fuse_reply_entry(req, &entry) != 0) mount.Forget(entry.ino, 1);
-      return;
-    }
-  }
   mount.metadata.Submit(std::make_unique<StatRequest>(req, 0, parent, it->second.directory, name));
 }
 
@@ -135,15 +130,6 @@ static void SubmitAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi, bool g
     mount.metadata.Submit(std::make_unique<StatRequest>(req, id, 0, DirectoryHandle{}, ""));
   else {
     const auto& n = node->second;
-    // With a live descriptor even a GETATTR without fh may be fstat of
-    // an unlinked inode. Never give Linux a positive file attribute TTL.
-    if (group && !fi && !n.readers && !mount.writers.Contains(id)) {
-      auto hit = mount.names.Lookup(n.parent_id, n.name, LookupCache::Clock::now());
-      if (hit && hit->st_ino == id) {
-        ++mount.attr_hits;
-        return (void)fuse_reply_attr(req, hit, 0);
-      }
-    }
     const bool directory = group && !fi && (id == FUSE_ROOT_ID || n.directory != DirectoryHandle{});
     mount.metadata.Submit(std::make_unique<StatRequest>(req, id, n.parent_id, n.parent, n.name, nullptr, directory));
   }
@@ -164,11 +150,9 @@ class OpenRequest final : public MetadataRequest {
   OpenRequest(fuse_req_t req, Inode id, const Node& node, fuse_file_info fi)
       : MetadataRequest(req, id), parent_(node.parent), name_(node.name), fi_(fi) {
     auto& mount = State(req);
-    if (node.binding == Node::Binding::Cached) {
-      cached_ = mount.names.SnapshotForOpen(node.parent_id, node.name, inode);
-      stale_ = !cached_;
-    }
-    fields_ = mount.inode_attributes;
+    // Request size and identity in the reader grant, including for the
+    // first open. A remote close may race the original LOOKUP.
+    check_ = mount.names.Enabled() && (fi.flags & O_ACCMODE) == O_RDONLY;
     fi_.fh = mount.next_handle++;
     validate_ = !mount.immutable && (fi.flags & O_ACCMODE) == O_RDONLY;
     file_ = mount.files.extract(mount.files.try_emplace(fi_.fh, mount.client, &mount.writers).first);
@@ -178,29 +162,24 @@ class OpenRequest final : public MetadataRequest {
   // Only reader opens are submitted to the asynchronous window.
   bool IndependentReply() const override { return true; }
   int Execute() override {
-    if (!cached_ && !stale_)
-      return file_.mapped().Acquire(parent_, name_, inode, fi_.flags, validate_ ? &revision_ : nullptr);
-    if (stale_) return ESTALE;
-    FileInfo info;
-    sdk::InodeAttributes header;
-    auto* fields = fields_ ? &header : nullptr;
-    auto error = file_.mapped().Acquire(parent_, name_, inode, fi_.flags, &revision_, {}, &info, fields);
-    if (error) return error == ENOENT || error == EINVAL || error == EOPNOTSUPP ? ESTALE : error;
-    auto attr = Attributes(info);
-    if (fields) ApplyFields(attr, *fields);
-    if (LookupCache::Matches(*cached_, attr)) return 0;
-    if (!file_.mapped().TryReleaseReader()) file_.mapped().Close();
-    return ESTALE;
+    auto error = file_.mapped().Acquire(parent_, name_, inode, fi_.flags, validate_ ? &revision_ : nullptr, {},
+                                        check_ ? &info_ : nullptr);
+    if (error == ENOENT || (check_ && (error == EINVAL || error == EISDIR || error == EOPNOTSUPP))) return ESTALE;
+    return error;
   }
   void Reply(fuse_req_t req, int error) override {
     auto& mount = State(req);
-    auto& pages = mount.nodes.at(inode).pages;
+    auto& node = mount.nodes.at(inode);
+    auto& pages = node.pages;
+    if (!error && check_ && (node.parent != parent_ || node.name != name_ || !node.Matches(info_))) {
+      // Let Linux refresh the inode before retrying OPEN. A cold page
+      // cache alone would leave the previous EOF in the kernel.
+      if (!file_.mapped().TryReleaseReader()) file_.mapped().Close();
+      error = ESTALE;
+    }
     if (error) {
       pages = {};
-      if (error == ESTALE && (cached_ || stale_)) {
-        mount.names.Erase(mount.nodes.at(inode).parent_id, name_);
-        ++mount.revalidations;
-      }
+      if (error == ESTALE) ++mount.revalidations;
       return (void)fuse_reply_err(req, error);
     }
     mount.files.insert(std::move(file_));
@@ -223,15 +202,14 @@ class OpenRequest final : public MetadataRequest {
   }
 
  private:
-  DirectoryHandle parent_;             // Snapshot of the name binding before admission.
-  std::string name_;                   // Validated against inode by File::Acquire.
-  fuse_file_info fi_;                  // Private copy, including the reserved handle.
-  Description file_;                   // Retains the pin even on interrupted opens.
-  bool validate_;                      // Mutable read-only OPEN needs a fresh proof.
-  std::optional<struct stat> cached_;  // Attributes actually used by Linux for this lookup.
-  bool stale_ = false;                 // The slot was invalidated or replaced before OPEN.
-  bool fields_ = false;                // Whether the NM can supply POSIX attributes.
-  ReaderProof revision_{};             // Compared with the last cold read on the dispatcher.
+  DirectoryHandle parent_;  // Snapshot of the name binding before admission.
+  std::string name_;        // Validated against inode by File::Acquire.
+  fuse_file_info fi_;       // Private copy, including the reserved handle.
+  Description file_;        // Retains the pin even on interrupted opens.
+  bool validate_;           // Mutable read-only OPEN needs a fresh proof.
+  FileInfo info_{};         // Inode fields read in the grant operation.
+  bool check_ = false;      // Mutable private mount with cached attributes.
+  ReaderProof revision_{};  // Compared with the last cold read on the dispatcher.
 };
 
 static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
@@ -261,30 +239,20 @@ static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   } else {
     // Write pins, truncation and the per-inode writer table stay serialized.
     auto& current = node->second;
-    if (current.binding == Node::Binding::Cached) {
-      // An unconditional ESTALE can exhaust Linux's single retry when
-      // multiple callers race to append. Validate before any mutation.
-      auto hint = mount.names.Lookup(current.parent_id, current.name, LookupCache::Clock::now());
+    // A write pin has no projected size. Validate a possibly cached EOF
+    // before read/write or append. O_TRUNC checks identity in Acquire
+    // before the truncate and sets the kernel EOF to zero itself.
+    if (current.binding == Node::Binding::Cached && !(fi->flags & O_TRUNC)) {
       FileInfo info;
-      DirectoryHandle child;
-      sdk::InodeAttributes header;
-      auto* fields = mount.inode_attributes ? &header : nullptr;
-      auto status = mount.client.Stat(current.parent, current.name, info, child, fields);
-      if (!status.ok()) {
-        mount.names.Erase(current.parent_id, current.name);
-        return (void)fuse_reply_err(req, Errno(status));
-      }
-      auto attr = Attributes(info);
-      if (fields) ApplyFields(attr, header);
-      if (!hint || !LookupCache::Matches(*hint, attr)) {
-        mount.names.Erase(current.parent_id, current.name);
+      auto status = mount.client.Stat(current.parent, current.name, info);
+      if (!status.ok() && Errno(status) != ENOENT) return (void)fuse_reply_err(req, Errno(status));
+      if (!status.ok() || info.inode != id || !current.Matches(info)) {
         ++mount.revalidations;
         return (void)fuse_reply_err(req, ESTALE);
       }
-      current.binding = Node::Binding::Fresh;
     }
+    if (fi->flags & O_TRUNC) current.DataChanged();
     OpenRequest request(req, id, current, *fi);
-    mount.names.Erase(current.parent_id, current.name);
     request.Reply(req, request.Execute());
   }
 }

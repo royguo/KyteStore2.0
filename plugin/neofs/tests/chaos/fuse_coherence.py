@@ -14,6 +14,7 @@ from chaos_checks import OUTAGE_SECONDS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fuse"))
 from locking import check_conflict, verify_conflict
+from metadata_races import check_replacements
 from page_cache import check_failover
 from smoke import mounted
 from writers import after_release, expect_busy
@@ -66,9 +67,16 @@ def expire_mount(binary, address, work, env, survivor):
 
 def exercise_mounts(binary, address, work, env, transition):
     with mounted(binary, address, work, env, "left", "left") as left:
+        with mounted(binary, address, work, env, "strict", "strict", metadata_ttl_ms=0) as strict:
+            check_replacements(left, strict, strict=True)
         with mounted(binary, address, work, env, "right", "right") as right:
             check_failover(left, right, transition)
             expire_mount(binary, address, work, env, right)
+    assert "cached_entries=0 " in (work / "mount-strict.log").read_text()
+    report = (work / "mount-right.log").read_text()
+    cache = re.search(r"cached_entries=(\d+) retirements=(\d+) open_revalidations=(\d+)", report)
+    assert cache and min(map(int, cache.groups())) > 0, "test must exercise positive entries and name retirement"
+    print("TEST", cache.group(), flush=True)
     for side in ("left", "right"):
         report = (work / f"mount-{side}.log").read_text()
         window = re.search(r"metadata_peak=(\d+) metadata_limit=(\d+) metadata_submitted=(\d+) metadata_rejected=(\d+)", report)

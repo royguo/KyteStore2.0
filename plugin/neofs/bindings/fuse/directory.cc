@@ -56,7 +56,10 @@ static void Link(fuse_req_t req, fuse_ino_t id, fuse_ino_t parent, const char* n
   auto& mount = State(req);
   auto from = mount.nodes.find(id), to = mount.nodes.find(parent);
   if (from == mount.nodes.end() || to == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
-  const Node& node = from->second;
+  auto& node = from->second;
+  // LINK carries only the source inode. The target name cannot resolve
+  // an outstanding change of the source binding.
+  if (node.NeedsLookup()) return (void)fuse_reply_err(req, ESTALE);
   if (node.directory != DirectoryHandle{}) return (void)fuse_reply_err(req, EPERM);
   const auto& dest = to->second.directory;
   if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
@@ -171,7 +174,9 @@ static void Rename(fuse_req_t req, fuse_ino_t parent, const char* name, fuse_ino
     }
     return (void)fuse_reply_err(req, item.directory ? DirectoryError(mount, dst, target, status) : Errno(status));
   }
-  if (node != mount.nodes.end()) {
+  // A rename of a different hard link does not move the cached name.
+  // Linux moves the source dentry on success, including its positive TTL.
+  if (node != mount.nodes.end() && node->second.parent_id == parent && node->second.name == name) {
     node->second.parent = dst;
     node->second.parent_id = dest;
     node->second.name = std::move(next);
@@ -268,14 +273,14 @@ static void SyncDir(fuse_req_t req, fuse_ino_t, int, fuse_file_info* fi) {
   fuse_reply_err(req, Errno(status));
 }
 void InstallDirectoryOps(fuse_lowlevel_ops& ops) {
-  ops.symlink = Request<Symlink>::Change;
+  ops.symlink = Request<Symlink>::Run;
   ops.readlink = Request<ReadLink>::Run;
-  ops.link = Request<Link>::Change;
-  ops.mknod = Request<MakeNode>::Change;
-  ops.mkdir = Request<MakeDir>::Change;
-  ops.unlink = Request<Unlink>::Change;
-  ops.rmdir = Request<RemoveDir>::Change;
-  ops.rename = Request<Rename>::Change;
+  ops.link = Request<Link>::Run;
+  ops.mknod = Request<MakeNode>::Run;
+  ops.mkdir = Request<MakeDir>::Run;
+  ops.unlink = Request<Unlink>::Run;
+  ops.rmdir = Request<RemoveDir>::Run;
+  ops.rename = Request<Rename>::Run;
   ops.statfs = Request<StatFS>::Run;
   ops.fsyncdir = Request<SyncDir>::Run;
   ops.opendir = Request<OpenDir>::Run;
