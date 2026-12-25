@@ -4,6 +4,44 @@ Use the repository build that produced the installed KyteStore SDK and server pr
 
 The launcher gives each owner `--nm-cpus 4 --nm-memory-mib 1024` and each SDK instance `--sdk-cpus 4 --sdk-memory-mib 128` by default. Override these independently. The owner derives its retained page budget unless `--cache-pages` is supplied. Zero forces cold reads. The separate `--reopen-cache-pages` verification profile defaults to zero. For direct binary runs, set `NEOFS_BENCH_SDK_CPUS` and `NEOFS_BENCH_SDK_MEMORY_MIB` explicitly. These budgets apply to each instance, even when several share one host.
 
+## Compare shared and exclusive SDK writers
+
+On a disposable Linux test filesystem, run the [writer comparison](fio/compare_writers.py)
+from the plugin directory. Use the installed `bin/neofs_fio` in place of `build/neofs_fio`
+to test a release package. The test requires a running owner for every shard and no mount.
+
+```bash
+python3 bench/fio/compare_writers.py build/neofs_fio \
+  --coordinator=127.0.0.1:9000 --namespace=10 --cpus=2 --memory-mib=4096 >writer-results.jsonl
+```
+
+The script prints median IOPS and the ratio of medians to stderr. It writes 64 verified JSON
+records to stdout, covering four seeds, two access patterns, two IO sizes, two file counts
+and two lease modes. It creates temporary files and requires space for rewrites, metadata,
+replication and delayed GC. Each pair reuses the same inodes and resets their contents.
+The full matrix writes about 2.7 GiB of payload before replication. Use a separate test
+namespace and reserve enough space for cleanup.
+
+| Workload | 4 KiB | 64 KiB |
+| --- | ---: | ---: |
+| Jobs | 8 | 8 |
+| File layout | 1 × 32 MiB or 8 × 4 MiB | 1 × 32 MiB or 8 × 4 MiB |
+| Overwrites per mode and case | 1,536 | 256 |
+| Bytes overwritten per case | 6 MiB | 16 MiB |
+
+Each job calls blocking `PWrite` on disjoint offsets. Eight jobs on one file share
+one handle. With eight files, each job owns one handle. Sequential runs partition the
+ordered block list among jobs, so completion order can differ. Neither workload appends.
+The two modes use the same data and offsets, with a final `FSync` per file inside the
+timed interval. The test checks the complete image after reopening each file. Timing
+differences depend on shard placement, background load and the storage backend.
+
+For a single pair, use the [neofs_fio options and counters](../../../docs/guides/plugin-neofs.md#compare-native-and-mounted-io).
+Compare `sdk_appends`, `sdk_syncs` and `sdk_publishes` to distinguish aggregation
+of Data Blob appends from deferred metadata publication. Use `sync_ms` to check how
+much work remains at the final barrier. Compare lease modes separately from thread count
+and async queue depth.
+
 ## NM metadata benchmark
 
 Run `./nm_bench.sh --interval=32768` from `plugin/neofs` for a 2 GiB file with 4 KiB random overwrites.

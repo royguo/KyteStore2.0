@@ -22,6 +22,7 @@ namespace cfg = kytestore::config;
 using Clock = std::chrono::steady_clock;
 using sdk::Client;
 using sdk::FileHandle;
+using sdk::WriterMode;
 static void Require(bool ok, const std::string& why) {
   if (!ok) throw std::runtime_error(why);
 }
@@ -46,9 +47,13 @@ class File {
     if (handle_.inode) client_.CloseFile(handle_);
   }
   void Prepare() {
+    // Restore the original image before each mode while keeping the same
+    // inodes and shard placement. Exclude preparation from timed counters.
+    const bool create = !inode_;
     Check(client_.OpenFile(path_, handle_,
-                           {.create = true, .exclusive = true, .writer_mode = sdk::WriterMode::kExclusive}),
-          "create");
+                           {.create = create, .exclusive = create, .writer_mode = WriterMode::kExclusive}),
+          "open for seeding");
+    Require(create || handle_.inode == inode_, "replaced benchmark inode before reseed");
     inode_ = handle_.inode;
     std::string chunk(sdk::kMaxRangeBytes, 0);
     for (uint64_t at = 0; at < w_.Bytes(); at += chunk.size()) {
@@ -58,12 +63,16 @@ class File {
     Check(client_.FSync(handle_), "seed sync");
     Close();
   }
-  void Open(std::string_view engine) {
+  void Open(std::string_view engine, WriterMode mode) {
     if (engine == "sdk") {
-      Check(client_.OpenFile(path_, handle_,
-                             {.access = w_.Write() ? sdk::FileAccess::kReadWrite : sdk::FileAccess::kReadOnly}),
+      Check(client_.OpenFile(
+                path_, handle_,
+                {.access = w_.Write() ? sdk::FileAccess::kReadWrite : sdk::FileAccess::kReadOnly, .writer_mode = mode}),
             "open");
       Require(handle_.inode == inode_, "replaced benchmark inode");
+      sdk::FileFlags flags;
+      Check(client_.GetFileFlags(handle_, flags), "get file flags");
+      Require(flags.writer_mode == mode, "unexpected benchmark writer mode");
       return;
     }
     fd_ = open((w_.mount + path_).c_str(), (w_.Write() ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
@@ -166,7 +175,8 @@ class File {
 };
 
 using Files = std::vector<std::unique_ptr<File>>;
-static std::string Measure(const Workload& w, Files& files, Client& client, std::string engine, uint32_t pass) {
+static std::string Measure(const Workload& w, Files& files, Client& client, const std::string& engine, WriterMode mode,
+                           uint32_t pass) {
   std::vector<std::vector<double>> samples(w.jobs);
   std::vector<std::exception_ptr> errors(w.jobs);
   std::latch start(1), ready(w.jobs);
@@ -197,6 +207,8 @@ static std::string Measure(const Workload& w, Files& files, Client& client, std:
   for (const auto& e : errors)
     if (e) std::rethrow_exception(e);
   double issued = Micros(begin);
+  // Exclusive PWrite may return before publication. Include the final
+  // barrier on every inode in IOPS and in the SDK statistics snapshot.
   if (w.Write())
     for (auto& file : files) file->Sync();
   auto elapsed = Micros(begin);
@@ -207,15 +219,26 @@ static std::string Measure(const Workload& w, Files& files, Client& client, std:
   Require(all.size() == w.files * w.Count(), "incomplete workload");
   std::sort(all.begin(), all.end());
   auto pct = [&](size_t p) { return all[(all.size() * p - 1) / 100]; };
+  const char* writer = "null";
+  if (engine == "sdk" && w.Write()) writer = mode == WriterMode::kExclusive ? R"("exclusive")" : R"("shared")";
   char line[1024];
   int len = std::snprintf(
       line, sizeof(line),
-      R"({"engine":"%s","rw":"%s","bs":%u,"jobs":%u,"files":%u,"file_mib":%u,"advice":"%s","seed":%u,"pass":%u,"ops":%zu,"iops":%.2f,"mib_s":%.2f,"p50_us":%.2f,"p95_us":%.2f,"p99_us":%.2f,"submit_ms":%.3f,"sync_ms":%.3f,"sdk_read_rpcs":%llu,"sdk_extent_hits":%llu,"sdk_publishes":%llu})",
-      engine.c_str(), w.rw.c_str(), w.bs, w.jobs, w.files, w.file_mib, w.advice.c_str(), w.seed, pass, all.size(),
-      1e6 * all.size() / elapsed, 1e6 * all.size() * w.bs / elapsed / kMiB, pct(50), pct(95), pct(99), issued / 1000,
-      (elapsed - issued) / 1000, (unsigned long long)(stats.read_rpcs - before.read_rpcs),
+      R"({"engine":"%s","writer_mode":%s,"rw":"%s","bs":%u,"jobs":%u,"files":%u,"file_mib":%u,)"
+      R"("advice":"%s","seed":%u,"pass":%u,"ops":%zu,"iops":%.2f,"mib_s":%.2f,)"
+      R"("p50_us":%.2f,"p95_us":%.2f,"p99_us":%.2f,"submit_ms":%.3f,"sync_ms":%.3f,)"
+      R"("sdk_read_rpcs":%llu,"sdk_extent_hits":%llu,"sdk_appends":%llu,"sdk_syncs":%llu,"sdk_publishes":%llu,)"
+      R"("sdk_append_us":%llu,"sdk_sync_us":%llu,"sdk_publish_us":%llu})",
+      engine.c_str(), writer, w.rw.c_str(), w.bs, w.jobs, w.files, w.file_mib, w.advice.c_str(), w.seed, pass,
+      all.size(), 1e6 * all.size() / elapsed, 1e6 * all.size() * w.bs / elapsed / kMiB, pct(50), pct(95), pct(99),
+      issued / 1000, (elapsed - issued) / 1000, (unsigned long long)(stats.read_rpcs - before.read_rpcs),
       (unsigned long long)(stats.extent_cache_hits - before.extent_cache_hits),
-      (unsigned long long)(stats.direct_publishes - before.direct_publishes));
+      (unsigned long long)(stats.direct_appends - before.direct_appends),
+      (unsigned long long)(stats.direct_syncs - before.direct_syncs),
+      (unsigned long long)(stats.direct_publishes - before.direct_publishes),
+      (unsigned long long)(stats.direct_append_us - before.direct_append_us),
+      (unsigned long long)(stats.direct_sync_us - before.direct_sync_us),
+      (unsigned long long)(stats.direct_publish_us - before.direct_publish_us));
   Require(len > 0 && size_t(len) < sizeof(line), "could not encode result");
   return line;
 }
@@ -238,19 +261,18 @@ static void Run(const Workload& w, sdk::Options options) {
     Check(client.Mkdir(dir, scratch), "create private run directory");
     std::fprintf(stderr, "Temporary NeoFS directory %s\n", dir.c_str());
     Files files;
-    for (uint32_t i = 0; i < w.files; i++) {
-      auto file = std::make_unique<File>(client, w, i, dir);
-      file->Prepare();
-      files.push_back(std::move(file));
-    }
-    for (auto& f : files) f->Open(engine);
+    for (uint32_t i = 0; i < w.files; i++) files.push_back(std::make_unique<File>(client, w, i, dir));
     std::vector<std::string> results;
-    for (uint32_t pass = 1; pass <= w.passes; pass++) {
-      results.push_back(Measure(w, files, client, engine, pass));
+    for (auto mode : w.WriterModes()) {
+      for (auto& f : files) f->Prepare();
+      for (auto& f : files) f->Open(engine, mode);
+      for (uint32_t pass = 1; pass <= w.passes; pass++)
+        results.push_back(Measure(w, files, client, engine, mode, pass));
+      for (auto& f : files) f->Close();
+      if (w.Write())
+        for (auto& f : files) f->Verify(w.passes);
     }
-    for (auto& f : files) f->Close();
-    if (w.Write())
-      for (auto& f : files) f->Verify(w.passes);
+    // Report a pair only after both modes have passed the complete readback.
     for (const auto& line : results) std::puts(line.c_str());
 
     for (auto& f : files) f->Remove();
@@ -264,6 +286,8 @@ static int Main(std::vector<std::string_view> args) {
   cfg::Registry r;
   registration::Common(r, options, resources);
   r.Bind("engine", w.engine, "workload", "sdk, fuse, mmap or all. Each engine uses fresh files.");
+  r.Bind("writer-mode", w.writer_mode, "workload",
+         "Writer lease for SDK write and randwrite. Use shared, exclusive or both on the same files.");
   r.Bind("mount-target", w.mount, "workload", "Absolute path to the mounted root. Required for fuse, mmap and all.");
   r.Bind("rw", w.rw, "workload", "read, randread, write or randwrite. Writes overwrite prefilled files.");
   r.Bind("bs", w.bs, "workload", "Aligned IO size, 4096 or 65536 bytes.").Unit("bytes");

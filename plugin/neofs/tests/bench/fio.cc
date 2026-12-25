@@ -1,7 +1,48 @@
 #include "check.h"
 #include "workload.h"
 
+static void WriterModes() {
+  using enum neofs::sdk::WriterMode;
+  neofs::fio::Workload w;
+  w.rw = "randwrite";
+  CHECK(w.Validate().empty());
+  CHECK(w.WriterModes() == std::vector{kShared});
+  w.writer_mode = "exclusive";
+  CHECK(w.Validate().empty());
+  CHECK(w.WriterModes() == std::vector{kExclusive});
+  w.writer_mode = "both";
+  for (auto bs : {4096u, 65536u}) {
+    w.bs = bs;
+    for (auto files : {1u, 8u}) {
+      w.files = files;
+      w.seed = 42;
+      CHECK(w.Validate().empty());
+      CHECK((w.WriterModes() == std::vector{kShared, kExclusive}));
+      w.seed++;
+      CHECK((w.WriterModes() == std::vector{kExclusive, kShared}));
+    }
+  }
+  for (auto mode : {"exclusive", "both"}) {
+    w.writer_mode = mode;
+    for (auto rw : {"read", "randread"}) {
+      w.rw = rw;
+      CHECK(!w.Validate().empty());
+    }
+    w.rw = "write";
+    CHECK(w.Validate().empty());
+    w.mount = "/mnt/neofs";
+    for (auto engine : {"all", "fuse", "mmap"}) {
+      w.engine = engine;
+      CHECK(!w.Validate().empty());
+    }
+    w.engine = "sdk";
+  }
+  w.writer_mode = "unknown";
+  CHECK(!w.Validate().empty());
+}
+
 int main() {
+  WriterModes();
   neofs::fio::Workload w;
   w.files = 2;
   w.operations = 17;
