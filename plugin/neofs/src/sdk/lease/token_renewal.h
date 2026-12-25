@@ -13,10 +13,14 @@
 #include "components/runtime_loop.h"
 #include "format/open.h"
 
+namespace neofs {
+struct Request;
+struct Reply;
+}  // namespace neofs
 namespace neofs::sdk::internal {
 // One pull loop per SDK. A reader follows an owner revision. An open
 // description additionally pins an inode, including after unlink. Only
-// acknowledged, still registered opens are eligible for durable renewal.
+// acknowledged, still registered opens are eligible for renewal.
 class TokenRenewal {
  public:
   using Clock = std::chrono::steady_clock;
@@ -36,9 +40,12 @@ class TokenRenewal {
   ~TokenRenewal();
   Status Start(const kytestore::BlobSdkRuntime& runtime);
   // Last Dup releases the registration. A handle can outlive this SDK.
-  std::shared_ptr<void> Track(OpenToken key, Clock::time_point sent = Clock::now());
+  std::shared_ptr<void> Track(OpenToken key, Clock::time_point sent = Clock::now(), bool automatic = true);
   bool Live(OpenToken key) const;
-  // Fail only the grants whose acknowledged appends now need NM recovery.
+  // A terminal owner rejection fences cached reads and late renewals.
+  void ObserveReply(const Request&, kytestore_status_t code, const Reply&);
+  bool ReaderClosed(OpenToken key) const;
+  Status CheckRead(const Request&, Reply&) const;
   void Fail(OpenToken key, kytestore_status_t code);
   kytestore_status_t Failure(OpenToken key) const;
   void Observe(uint16_t shard, bool missing_grant);

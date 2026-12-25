@@ -4,6 +4,90 @@ Use the repository build that produced the installed KyteStore SDK and server pr
 
 The launcher gives each owner `--nm-cpus 4 --nm-memory-mib 1024` and each SDK instance `--sdk-cpus 4 --sdk-memory-mib 128` by default. Override these independently. The owner derives its retained page budget unless `--cache-pages` is supplied. Zero forces cold reads. The separate `--reopen-cache-pages` verification profile defaults to zero. For direct binary runs, set `NEOFS_BENCH_SDK_CPUS` and `NEOFS_BENCH_SDK_MEMORY_MIB` explicitly. These budgets apply to each instance, even when several share one host.
 
+## Measure small-file training IO
+
+[neofs_training](training/main.cc) models the IO of a shuffled, map-style PyTorch
+DataLoader. C++ threads share a client or a Linux mount. Each thread receives whole
+batches in round-robin order and reads one file at a time. There is no GPU work,
+image decoding, process startup or tensor collation. Use this test to isolate storage
+costs before measuring a real training job.
+
+From `plugin/neofs`, run a disposable two-shard cluster with PostgreSQL, CO, MS,
+four AIO ChunkServers and two NMs. Use the core test build and the NeoFS build
+directory containing the executables. Override them with `--core` and `--build`.
+The example needs permission to mount FUSE, a build with `--with-fuse` and space
+in `TMPDIR` for four 512 MiB images plus logs. Increase `--disk-mib` per image for
+larger datasets. Each NM uses two CPUs and 4096 MiB. The client and mount each use
+two CPUs and 256 MiB.
+
+```bash
+python3 bench/training/local.py --with-fuse --files=4096 --file-bytes=4096 \
+  --workers=4 --batch-size=8 --epochs=2 --lookup=true >training.jsonl
+```
+
+Omit `--with-fuse` to compare two native SDK paths. Add `--immutable-dataset` with
+`--with-fuse` to measure a read-only training mount. Keep the dataset unchanged
+throughout the reads. The local script checks the options before starting the cluster,
+then requires a clean two-shard offline check after removing the dataset. It passes
+`--cache-extents=false` to both clients when specified. The Linux page cache remains active.
+
+For an existing, **isolated test filesystem**, use [run.py](training/run.py) with
+the metrics address of every NM and a mount of the same root. Reserve room for
+replication, metadata and delayed GC. Run from the source tree. The binary can also
+come from the installed Linux package.
+
+```bash
+python3 bench/training/run.py --binary=build/neofs_training \
+  --nm=127.0.0.1:9109 --nm=127.0.0.1:9110 \
+  --coordinator=127.0.0.1:9000 --namespace=10 --cpus=2 --memory-mib=4096 \
+  --engine=all --mount-target="$HOME/neofs" --files=4096 --file-bytes=4096 \
+  --workers=4 --batch-size=8 --epochs=2 --lookup=false >training.jsonl
+```
+
+The benchmark creates a private directory, ingests deterministic files through
+the SDK, reuses one open parent and checks every byte. It checks the directory
+identity before removing it. An interrupted run may leave the directory printed
+on stderr. Each epoch uses one permutation without replacement across all engines.
+The seed starts at 42 and increments each epoch. Paired runs reverse the order of
+the first two engines on even epochs. Compare the first and repeated passes separately.
+No cache is flushed between passes.
+
+| Engine | Per-sample operation after the optional lookup |
+| --- | --- |
+| `sdk` | Read-only `OpenFile`, one `PRead`, then `CloseFile` |
+| `fuse` | `openat`, one `pread`, then `close` on the mounted directory |
+| `named` | SDK `PRead(parent, name, ...)` without a file handle. Batching and lifetime guarantees differ. Use this control on stable data only. |
+| `both`, `sdk-pair`, `all` | SDK and FUSE, SDK and named, or SDK and FUSE followed by named |
+
+Use `--lookup=true` to time a separate SDK `Stat` or Linux `fstatat` before opening.
+With `--lookup=false`, the time for implicit name and attribute checks stays in
+the operation that triggers them. Compare `--striped=true` (all shards) and
+`--striped=false` (one shard). Allow at least one batch per worker and choose
+64 to 262144 bytes per file. Check the remaining flags with `neofs_training --help`.
+
+Each JSON line describes one engine and epoch.
+
+- `files_s` and `mib_s` include verification. Setup, cleanup and NM counter
+  collection run outside the timer. `latency_us` reports caller time per stage,
+  file and worker batch. Only the batch includes verification. Missing stages are
+  null. Percentiles use the lower edge of each merged histogram bucket.
+- `nm.rpc_requests_by_op` and `nm.rpc_us_by_op` count completed NM handlers and
+  their cumulative elapsed time. Background requests can contribute. Concurrent
+  calls overlap. These counters cannot measure network packets or CPU consumption.
+- `wal.mutations` counts logical metadata changes. Shard `GetStats` deltas report
+  grouped journal `appends`, `syncs`, `bytes`, `append_us` and `sync_us`, alongside
+  index `page_reads` and `checkpoints`. Divide counts by `files` for per-file costs.
+  These are NM operations above replication and physical disk IO. Ordinary
+  [reader leases](../src/index/handles.cc) use memory. A shard may append once
+  to reserve up to 65,536 new handle IDs. A later pass can consume the same
+  reservation, so zero appends during that pass is expected. Use the RPC
+  counters to verify that each file was still opened and closed.
+- Use the Python runner for NM deltas. Linux may deliver FUSE RELEASE after
+  `close` returns. The runner waits up to five seconds for the matching close
+  completions before the final WAL snapshot. It rejects missing owners, counter
+  resets, RPC errors and unexpected open or close counts. Configure an external
+  mount separately from the benchmark SDK.
+
 ## Compare shared and exclusive SDK writers
 
 On a disposable Linux test filesystem, run the [writer comparison](fio/compare_writers.py)

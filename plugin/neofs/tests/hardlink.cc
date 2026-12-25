@@ -1,6 +1,7 @@
 #include <map>
 #include <random>
 
+#include "format/advisory_lock.h"
 #include "owner.h"
 
 namespace neofs::test {
@@ -195,6 +196,185 @@ static void LastPin(bool expire) {
   CHECK(o.Call({Op::Read, kRoot, "alias"}).data == "fresh");
 }
 
+static OpenToken OpenFile(Owner& o, uint32_t flags = kOpenReader) {
+  Request r{Op::OpenFile, kRoot, "file", 0, {}, flags};
+  r.sender = 17;
+  OpenToken h;
+  CHECK(DecodeHandle(o.Call(r).data, h));
+  return h;
+}
+
+static Request ByToken(OpenToken h, Op op, std::string data = {}) {
+  Request r{op, h.inode, "_", 0, std::move(data)};
+  r.direct = true;
+  r.sender = 17;
+  r.token = h.token;
+  if (op == Op::PRead) r.limit = 3;
+  return r;
+}
+
+static void ReaderRollover() {
+  Owner o;
+  o.Call({Op::Create, kRoot, "file", 0, "old"});
+  const auto before = o.fs->Counters().appends;
+  auto first = OpenFile(o), last = first;
+  for (unsigned i = 1; i < 65536; ++i) {
+    auto h = OpenFile(o);
+    CHECK(h.token == last.token + 1);
+    o.Call(ByToken(h, Op::CloseFile));
+    last = h;
+  }
+  CHECK(o.fs->Counters().appends == before + 1);
+  auto next = OpenFile(o);
+  CHECK(next.token > last.token && o.fs->Counters().appends == before + 2);
+  CHECK(o.Call(ByToken(first, Op::PRead)).data == "old");
+  o.Restart();
+  auto fresh = OpenFile(o);
+  CHECK(fresh.token > next.token);
+  o.Call(ByToken(first, Op::PRead), KYTESTORE_CLOSED);
+  o.Call(ByToken(next, Op::CloseFile), KYTESTORE_CLOSED);
+  CHECK(o.Call(ByToken(fresh, Op::PRead)).data == "old");
+}
+
+static void ReaderEdits() {
+  Owner o;
+  o.Call({Op::Create, kRoot, "file", 0, "old"});
+  // Allow one initial sequence reservation before measuring ordinary opens.
+  auto a = OpenFile(o);
+  const auto before = o.fs->Counters();
+  auto b = OpenFile(o);
+  CHECK(a.inode == b.inode && a.token != b.token && (b.token & kReadOnlyPin) && !IsWritePin(b.token));
+  o.now += kFileLeaseMs - 1;
+  o.Call(ByToken(a, Op::RenewFile));
+  o.Call(ByToken(b, Op::CloseFile));
+  o.now += 2;
+  CHECK(o.Call(ByToken(a, Op::PRead)).data == "old");
+  auto c = OpenFile(o);
+  CHECK(c.token != b.token && c.token != a.token);
+  Request renew{Op::RenewFile, a.inode};
+  renew.direct = true;
+  renew.sender = 17;
+  renew.batch = {{EncodeHandle(b)}, {EncodeHandle(c)}};
+  o.now += kFileLeaseMs - 2;
+  auto rows = o.Call(renew).results;
+  CHECK(rows.size() == 2 && rows[0].status.code == KYTESTORE_CLOSED && rows[1].status.ok());
+  o.now += 2;
+  o.Call(ByToken(a, Op::PRead), KYTESTORE_CLOSED);
+  o.Call(ByToken(a, Op::RenewFile), KYTESTORE_CLOSED);
+  CHECK(o.Call(ByToken(c, Op::PRead)).data == "old");
+  o.Call(ByToken(c, Op::CloseFile));
+  o.Call(ByToken(c, Op::PRead), KYTESTORE_CLOSED);
+  const auto after = o.fs->Counters();
+  CHECK(after.appends == before.appends && after.syncs == before.syncs && after.mutations == before.mutations);
+  CHECK(after.tail_bytes == before.tail_bytes && after.collections == before.collections);
+}
+
+// No namespace edit separates the two opens. A late read, renewal or close
+// from the previous owner must not act on a new reader of the same inode.
+static void ReaderRestart() {
+  Owner o;
+  o.Call({Op::Create, kRoot, "file", 0, "old"});
+  auto writer = OpenFile(o, 0);
+  auto mount = OpenFile(o, kOpenReader | kOpenWritePin);
+  auto stale = OpenFile(o);
+  o.Restart();
+  auto fresh = OpenFile(o);
+  CHECK(fresh.inode == stale.inode && fresh.token != stale.token);
+  o.Call(ByToken(writer, Op::PWrite, "new"));
+  Request renew{Op::RenewFile, fresh.inode};
+  renew.direct = true;
+  renew.sender = 17;
+  renew.batch = {{EncodeHandle(stale)}, {EncodeHandle(mount)}, {EncodeHandle(fresh)}};
+  auto rows = o.Call(renew).results;
+  CHECK(rows.size() == 3 && rows[0].status.code == KYTESTORE_CLOSED && rows[1].status.ok() && rows[2].status.ok());
+  for (auto op : {Op::PRead, Op::Lookup, Op::RenewFile, Op::CloseFile}) o.Call(ByToken(stale, op), KYTESTORE_CLOSED);
+  CHECK(o.Call(ByToken(fresh, Op::PRead)).data == "new");
+  for (auto h : {writer, mount, fresh}) o.Call(ByToken(h, Op::CloseFile));
+}
+
+enum class ReleaseReader { Close, Expire, Restart };
+static void ReaderOrphan(ReleaseReader release) {
+  Owner o;
+  o.Call({Op::Create, kRoot, "file", 0, std::string(4096, 'x')});
+  auto a = OpenFile(o), b = OpenFile(o);
+  if (release == ReleaseReader::Expire) {
+    o.Call({Op::Create, kRoot, "other", 0, "new"});
+    o.Call({Op::Replace, kRoot, "other", kRoot, "file"});
+  } else {
+    o.Call({Op::Unlink, kRoot, "file"});
+    o.Call({Op::Create, kRoot, "file", 0, "new"});
+  }
+  CHECK(o.Stat("file").inode != a.inode && o.Call(ByToken(a, Op::Lookup)).entries.at(0).nlink == 0);
+  o.Call(ByToken(a, Op::CloseFile));
+  o.Call(ByToken(a, Op::PRead), KYTESTORE_CLOSED);
+  CHECK(o.Call(ByToken(b, Op::PRead)).data == "xxx");
+  if (release == ReleaseReader::Restart) {
+    o.Restart();
+    o.Call(ByToken(b, Op::PRead), KYTESTORE_CLOSED);
+    CHECK(o.fs->Counters().data_live_bytes);
+  } else {
+    // A renewal can outlive the protection installed by the last unlink.
+    o.now += kFileLeaseMs - 1;
+    o.Call(ByToken(b, Op::RenewFile));
+    o.now += 2;
+    o.Call({Op::Maintain});
+    CHECK(o.Call(ByToken(b, Op::PRead)).data == "xxx");
+    if (release == ReleaseReader::Close) o.Call(ByToken(b, Op::CloseFile));
+  }
+  o.now += kFileLeaseMs + 1;
+  o.Call(ByToken(b, Op::RenewFile), KYTESTORE_CLOSED);
+  for (int i = 0; i < 8; ++i) o.Call({Op::Maintain});
+  o.Restart();
+  CHECK(!o.fs->Counters().data_live_bytes);
+  CHECK(o.Call({Op::Read, kRoot, "file"}).data == "new");
+}
+
+static void OrphanBatch() {
+  Owner o;
+  std::vector<OpenToken> pinned;
+  // Fill several expiration batches with multiple extents per inode.
+  for (unsigned i = 0; i < 37; ++i) {
+    o.Call({Op::Create, kRoot, "file", 0, std::string(4096, 'a' + i % 26)});
+    o.Call({Op::PWrite, kRoot, "file", 8192, "end"});
+    auto h = OpenFile(o);
+    o.Call({Op::Unlink, kRoot, "file"});
+    if (i % 4 == 0)
+      pinned.push_back(h);
+    else
+      o.Call(ByToken(h, Op::CloseFile));
+  }
+  o.Call({Op::Create, kRoot, "file", 0, "new"});
+  for (unsigned pass = 0; pass < 50; ++pass) o.Call({Op::Maintain});
+  CHECK(o.fs->Counters().data_live_bytes);
+  for (size_t i = 0; i < pinned.size(); ++i) {
+    CHECK(o.Call(ByToken(pinned[i], Op::PRead)).data == std::string(3, 'a' + 4 * i % 26));
+    o.Call(ByToken(pinned[i], Op::CloseFile));
+  }
+  o.Call({Op::Maintain});
+  o.Restart();  // The last orphans are in the bounded retirement queue.
+  for (unsigned pass = 0; pass < 50; ++pass) o.Call({Op::Maintain});
+  CHECK(!o.fs->Counters().data_live_bytes);
+  CHECK(o.Call({Op::Read, kRoot, "file"}).data == "new");
+}
+
+static void ReaderLock() {
+  Owner o;
+  o.Call({Op::Create, kRoot, "file", 0, "old"});
+  auto held = OpenFile(o), rejected = OpenFile(o);
+  auto lock = [](OpenToken h, LockType type) { return ByToken(h, Op::SetLock, locks::Encode({type, true})); };
+  o.Call(lock(held, LockType::kRead));
+  o.Call(lock(rejected, LockType::kWrite), KYTESTORE_CONFLICT);
+  o.Restart();
+  // Only the granted lock needs a durable lease.
+  o.Call(ByToken(rejected, Op::PRead), KYTESTORE_CLOSED);
+  CHECK(o.Call(ByToken(held, Op::PRead)).data == "old");
+  auto next = OpenFile(o);
+  o.Call(lock(next, LockType::kWrite), KYTESTORE_CONFLICT);
+  o.Call(ByToken(held, Op::CloseFile));
+  o.Call(lock(next, LockType::kWrite));
+  o.Call(ByToken(next, Op::CloseFile));
+}
+
 // Compare the entire visible namespace to independent bindings after each
 // edit. Restart frequently to check compact counts and data GC together.
 static void Model() {
@@ -265,5 +445,11 @@ int main() {
   RetryRelocation();
   LastPin(false);
   LastPin(true);
+  ReaderRollover();
+  ReaderEdits();
+  ReaderRestart();
+  for (auto release : {ReleaseReader::Close, ReleaseReader::Expire, ReleaseReader::Restart}) ReaderOrphan(release);
+  OrphanBatch();
+  ReaderLock();
   Model();
 }

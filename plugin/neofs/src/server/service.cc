@@ -16,6 +16,7 @@ Status Service::Start(uint64_t owner, ConfirmRemote confirm, SendCommand exchang
   if (s.ok()) s = directory_->Open();
   if (s.ok() && !backend_.Live()) return Error(KYTESTORE_UNAVAILABLE);
   if (s.ok()) {
+    directory_->DrainPreviousMappings();
     readers_.Reset(Proof(directory_->Prefix()));
     if (!shard_)
       transactions_ = std::make_unique<transaction::TransactionManager>(
@@ -162,6 +163,7 @@ bool Service::Recover(const Status& reason, PublishedPrefix expected) {
     if (s.ok() && Healthy()) {
       std::lock_guard lock(mutex_);
       if (!ready_) return false;
+      fresh->DrainPreviousMappings();
       readers_.Reset(Proof(fresh->Prefix()));
       directory_ = std::move(fresh);
       std::fprintf(stderr, "NeoFS recovered shard=%u elapsed_ms=%lld\n", shard_,

@@ -147,6 +147,10 @@ def exercise_handoff(args, stack, work, env, cluster, budget, stop):
         for row in [*reads, client_stats]:
             print(json.dumps(row), file=output, flush=True)
         check_reads(reads, args.read_failover, args.caller_retry)
+        handles, = [r for r in reads if r["api"] == "PReadAsync" and r["shard"] == 1]
+        expected = {"healthy": 0, "off": 1, "on": 2}[args.read_failover]
+        if handles["closed"] != expected or handles["reopened"] != expected:
+            raise RuntimeError(f"wrong number of reader recoveries {handles}")
         return reads
 
     if args.read_failover:
@@ -212,10 +216,12 @@ def exercise_handoff(args, stack, work, env, cluster, budget, stop):
         event("takeover" if target else "handback", step=step, owner=new_peer, fence=new_fence,
               previous=peer, previous_fence=fence, invalidations=int(marker.read_text().split()[0]))
         if step == 1:
-            event("delayed_replies", mutation="outcome_unknown", stale_read=False, late_read="unavailable", caller_retry="ok",
+            event("delayed_replies", mutation="outcome_unknown", stale_read=False, late_read="unavailable",
+                  caller_retry="closed", fresh_open="ok",
                   withdrawal_failed_before_commit=True, withdrawal_receipt_lost=True)
         if step == 2:
-            event("delayed_refill", status="unavailable", preserved_offset=1, retried_offset=4097)
+            event("delayed_refill", status="unavailable", preserved_offset=1, caller_retry="closed",
+                  fresh_open="ok", retried_offset=4097)
         if step == 4:
             event("same_peer", retired_grant=grants(2, 1)[0][1], new_grant=new_fence, lost_ready_receipt=True)
         owner, peer, fence = target, new_peer, new_fence

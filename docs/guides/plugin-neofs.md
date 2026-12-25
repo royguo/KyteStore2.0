@@ -99,7 +99,7 @@ The [Java ecosystem tests](../../plugin/neofs/tests/ecosystem/README.md#coverage
 | Directory pages and batch reads | 1–512 entries per page. Up to 4,096 names per `StatMany` or whole-file read window. Up to 256 items per lookup or read RPC and 1 MiB of read payload. | Continue with the returned cursor. Page size does not cap directory size. |
 | Batch edits | 64 items per `CreateFiles`, `WriteFiles` or `UnlinkMany` call. Up to 65,536 pairs per `RenameMany`. | Check each result. Each source and destination pair commits separately. |
 | [Ingest](../../plugin/neofs/src/sdk/io/batch.h) | 1–4,096 distinct files in one parent per call. Up to 256 files and 4 MiB of payload per merged RPC. | Larger files upload in parts. Check the status of each file even if the call succeeds. |
-| [Inode allocation](../../plugin/neofs/src/index/placement.h) and [links](../../plugin/neofs/src/index/link.cc) | 47-bit sequence per shard. Up to `UINT32_MAX` names per linked file. | [Open leases](../../plugin/neofs/src/index/handles.cc) consume sequence numbers too. Striped directories can skip numbers. Sequence exhaustion returns `NO_SPACE`. Link overflow returns `METADATA_LIMIT_EXCEEDED`. |
+| [Inode allocation](../../plugin/neofs/src/index/placement.h) and [links](../../plugin/neofs/src/index/link.cc) | 47-bit sequence per shard. Up to `UINT32_MAX` names per linked file. | [Reader pins](../../plugin/neofs/src/index/handles.cc) reserve up to 65,536 numbers per batch. Recovery skips the unused tail. Writers share the sequence space. Striped directories can skip numbers. Sequence exhaustion returns `NO_SPACE`. Link overflow returns `METADATA_LIMIT_EXCEEDED`. |
 | [Data Blob grants](../../plugin/neofs/src/storage/data_blob_manager.h) | Up to 4,096 Data Blobs open for writing per shard | [Allocation](../../plugin/neofs/src/storage/data_blob_manager.cc) returns `BUSY` at the limit. One Blob can serve many files. |
 | [Topology](../../src/protocol/topology/types.h) | Up to 65,535 live members per [Coordinator group](../../src/coordinator/topology/directory.cc), including SDK peers and NMs | Leave membership capacity for clients. The [preferred NM count](../../plugin/neofs/src/server/node_options.h) cannot exceed the formatted shard count. |
 
@@ -158,7 +158,10 @@ NeoFS exposes Hadoop-style APIs under `neofs://`. Applications requiring the HDF
 
 [Shard takeover](../../plugin/neofs/src/server/shard_manager.cc) needs an eligible NM, a new ownership lease and successful recovery. The default NM ownership lease is 15 seconds. [File leases](../../plugin/neofs/include/neofs/sdk/file.h) last 60 seconds with automatic renewal by default. Neither duration bounds downtime. Loss of shard 0 can also interrupt cross-shard transactions and global space reports. Other healthy shards can continue [independent operations](../../plugin/neofs/tests/chaos/isolation_client.cc).
 
+The inode owner keeps ordinary [read-only handles](../../plugin/neofs/src/lease/readers.h) in memory. Recovery on the same NM, restart, takeover or return to the preferred owner can invalidate them before the lease expires. Writer grants and writable FUSE pins are durable. When the owner [grants an advisory lock](../../plugin/neofs/src/index/advisory_locks.cc) to a reader, it persists the reader pin with the lock. A lock query or failed attempt leaves it in memory. Reader memory grows with the number of open descriptions. Close each handle promptly. After a client crash, the owner reclaims expired registrations in batches.
+
 - On `UNAVAILABLE`, retry a side-effect-free read at the same offset with bounded backoff. On `BUSY`, reduce concurrency or resolve writer contention. A failed read is never EOF.
+- On `CLOSED` or FUSE `ESTALE`, stop using that handle. [Reopen and verify identity](#ch12) before resuming. Existing cached bytes and `mmap` pages can remain visible.
 - On `OUTCOME_UNKNOWN`, stop dependent writes. Compare inode identities, lengths and expected bytes before replay. [FUSE](../../plugin/neofs/src/adapters/posix/file.cc) can report `EIO` for such a failure. Java exposes `NeoIOException.isOutcomeUnknown()`.
 - Recovering an exclusive lease can revoke a live writer. Keep the observed lease ID for conditional recovery. After losing a lease, reopen and reacquire any required locks.
 
@@ -222,6 +225,8 @@ The [WAL writer](../../plugin/neofs/src/server/wal.cc) runs on the shared Blob S
 The [shared admission budget](../../plugin/neofs/src/server/wal_budget.h) reserves up to 1/64 of effective NM memory for estimated WAL work across all shards. For example, 4 GiB allows 64 MiB. A caller can suspend before entering the shard queue. Monitor `wal-queue-bytes`, `wal-group-blocks`, `nm_wal_queue_peak_bytes` and `nm_wal_queue_waits`. This budget does not bound total process memory.
 
 Under pressure, checkpointing writes page segments and synchronizes the replacement head before [publishing it under the shard lease](../../plugin/neofs/src/storage/tree/store.cc). On recovery, load that checkpoint and replay its committed WAL suffix. Existing pages can outlive multiple checkpoints. Never delete a segment by age.
+
+For an existing file, the [inode owner](../../plugin/neofs/src/index/handles.cc) opens, renews and closes ordinary read-only handles in memory. It records the upper bound of each batch of up to 65,536 reader sequence numbers in the WAL before acknowledging the first grant. This prevents token reuse after recovery. Creating a file, granting a lock or removing the last link can still require a commit.
 
 ### From a system call to storage
 
@@ -294,7 +299,7 @@ output/
 │   ├── server/       bin/, libs/, tools/, manifest.json
 │   └── sdk/          include/, libs/, share/, manifest.json
 └── neofs/
-    ├── bin/          neofs_metaserver, neofs_fsck, neofs_doctor, neofs_fio
+    ├── bin/          neofs_metaserver, neofs_fsck, neofs_doctor, neofs_fio, neofs_training
     │                 neofs_mount when built with --with-fuse
     ├── include/      public SDK headers
     └── lib/          NeoFS libraries and CMake package
@@ -530,7 +535,7 @@ For directories with many names, interleave the preferred shards and choose a sh
 ### Remove a job directory
 
 1. Stop producers and record the job directory's inode. For an empty directory use native `client.Rmdir("/job-42")` or HDFS `fs.Delete("/job-42", false)`. A nonempty directory returns `BUSY`. The root is protected.
-2. For recursive deletion call `client.RemoveTree("/job-42")` or `fs.Delete("/job-42", true)`. The walk freezes each directory as it reaches it. Creates, moves, links and upload publication there can return `BUSY`. Removing the last link revokes an exclusive HDFS writer. Pinned readers can continue until close or lease expiry. Other hard links keep the file alive.
+2. For recursive deletion call `client.RemoveTree("/job-42")` or `fs.Delete("/job-42", true)`. The walk freezes each directory as it reaches it. Creates, moves, links and upload publication there can return `BUSY`. Removing the last link revokes an exclusive HDFS writer. Readers keep access while their handles are valid. [Owner recovery](#ch12) can end that access. Other hard links keep the file alive.
 3. Each removal commits separately. After interruption a freeze can persist indefinitely. Once owners recover, compare the current inode with the saved one before resuming the same recursive call from a healthy SDK. An NM restart alone cannot resume the walk. Stop on a changed binding. Confirm the original path is absent before reuse. [Deletion and recovery protocol](../../plugin/neofs/README.md#deleting-a-directory)
 
 [Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch07)
@@ -626,7 +631,8 @@ Record `Status.code`, `message` and `cause_code` or the C thread-local `neofs_la
 | --- | --- |
 | Local queue admission returns `BUSY` | Drain futures, lower concurrency and resubmit only the rejected work. |
 | Writer contention or a frozen directory returns `BUSY` | Check `GetWriterLease` or the active tree operation. Wait with bounded backoff. Recovery can revoke a live grant. |
-| Read fails with `UNAVAILABLE` during takeover | Retry within a deadline after discovery updates. Reopen a `CLOSED` handle and verify identity. An error proves neither EOF nor absence. |
+| Read fails with `UNAVAILABLE` during takeover | Retry at the same offset within a deadline after discovery updates. An error proves neither EOF nor absence. |
+| Read-only handle returns `CLOSED` | Open a fresh handle and use `FStat` to compare the inode with the saved identity. Verify the content version before [resuming](#ch12). |
 | Mutation returns `OUTCOME_UNKNOWN` | Stop dependent writes. Compare inode, names, length and affected bytes after recovery. An acknowledged prefix can omit a committed final fragment. Avoid replaying an append or replacement on the strength of a timeout. |
 | Integrity or protocol error | Preserve the status, path, offset, owner and logs. Investigate through [diagnostics](#ch15) before consuming the result. |
 
@@ -683,7 +689,7 @@ The [C++ view](../../plugin/neofs/include/neofs/hdfs/filesystem.h) borrows a cli
 | `getUri`, `makeQualified`, `resolvePath` | `GetUri`, `MakeQualified`, `ResolvePath` | Start with `neofs:///` in Java. Qualify paths using the discovered identity. Resolution requires an existing entry. The default C++ view returns escaped URIs. C status records use raw absolute paths. |
 | `mkdirs`, `listStatusIterator`, `listFiles` | `Mkdirs`, `ListStatusIterator`, `ListFiles` | Page through results. A concurrent rename can change later pages. Exhaust Java iterators or close them via `Closeable` when stopping early. |
 | `create`, `createNewFile` | `Create`, `CreateNewFile` | Default overwrite installs a fresh inode. Prior readers and hard links retain the old one. Use `create(path, false)` to reject replacement and `createNewFile` for an atomic empty-file claim. `CreateNonRecursive` needs an existing parent. |
-| `open`, `seek`, `readFully`, `readVectored` | `Open`, `Seek`, `ReadFully`, `ReadVectored` | Exact reads past EOF fail. Positioned reads preserve the sequential cursor. C++ vectored reads accept up to 4,096 disjoint ranges and 16 MiB. Await all Java range futures before closing. |
+| `open`, `seek`, `readFully`, `readVectored` | `Open`, `Seek`, `ReadFully`, `ReadVectored` | Exact reads past EOF fail. Positioned reads preserve the sequential cursor. C++ vectored reads accept up to 4,096 disjoint ranges and 16 MiB. Await all Java range futures before closing. After losing an input handle, verify the file version and seek a newly opened stream to the last confirmed offset. See [read recovery](#ch12). |
 | `append`, `truncate` | `Append`, `Truncate` | Outputs take exclusive writer leases. Append starts at the leased EOF. Truncate can retain or shrink the length. A competing writer can return `BUSY`. |
 | `write`, `flush`, `hflush`, `hsync`, `close` | `WriteBuffered`, `Flush`, `HFlush`, `HSync`, `Close` | Small Java writes can remain in native memory. Flush drains buffers and pending descriptors. Both Hadoop sync barriers also verify the lease. A large write spans independent fragments. Check close even after a failure. |
 | `rename`, `delete` | `Rename`, `Delete` | Two-argument rename moves into an existing directory. Check the Java boolean for absence or collision. For one atomic exact destination use `NeoFileSystem.rename` with `Options.Rename.NONE` or `OVERWRITE`. See [recursive deletion](#ch07) before reusing a path. |
@@ -832,7 +838,7 @@ The SDK caches extent maps by default. On a mutable reopen the mount drains pend
 | Publish to a different mount | Check the results of writes and of `close`, `fsync` or `fdatasync`. After a successful barrier, open the file on the other mount to see the published bytes and length. Check every result, including close after a failed write. |
 | Existing FD or mapping on a different mount | Reopen and remap before consuming a new version. An old mapping has neither a live-update guarantee nor snapshot isolation. Concurrent truncate can raise `SIGBUS` on a later page fault beyond EOF. |
 | Replace by rename | Existing descriptions and mappings keep the old inode. An open by name after replacement resolves the new inode. A racing lookup can fail with `ESTALE`. |
-| NM unavailable or changing owners | A new open must reach the owner and can fail. Retry the open after recovery. Never treat an IO error as EOF or replay an uncertain write blindly. |
+| NM unavailable or changing owners | A new open can fail. An existing read-only descriptor can return `ESTALE`. Close it, [verify the reopened file](#ch12) and remap if needed. Existing pages and `mmap` regions may remain readable. Never treat an IO error as EOF or replay an uncertain write blindly. |
 
 The default mount revalidates names and attributes without a TTL. On a read-only open, the NM returns a revision with the handle. The mount permits page reuse only for the same inode with a matching revision. A change of metadata head, an uncovered change history or a different file revision forces a cold open. A hot in-range read needs no extra version RPC. Upgrade NM processes before deploying the new mount. Older NMs can reject the revision request. The open revision is transient and adds no persistent revision field.
 
@@ -867,7 +873,7 @@ Use the [mount](#ch10) for applications that open Linux paths. A [native client]
 
 | Workload | Access pattern | Evidence and limits |
 | --- | --- | --- |
-| PyTorch DataLoader | Give each worker its own read-only descriptor. Keep a file open across samples. | The CPU test exercises ImageFolder, symlinks, 0, 2 and 4 workers, two epochs, NumPy mappings and mapped PyTorch checkpoints. |
+| PyTorch DataLoader | Give each worker its own read-only descriptor. Reuse it across samples. On `ESTALE`, verify the dataset version before restarting the affected worker. | The CPU test exercises ImageFolder, symlinks, 0, 2 and 4 workers, two epochs, NumPy mappings and mapped PyTorch checkpoints. |
 | Distributed Checkpoint | Assign separate files to each rank. Publish the checkpoint after all ranks have finished. | Two Gloo ranks saved and reloaded two checkpoints across independent mounts. Use a fresh rendezvous path. GPU communication and multi-host training require separate validation. |
 | Safetensors and vLLM | Mount a versioned model directory. Start with the mapped loader. Test eager loading if spare memory permits. | A four-shard fixture verifies concurrent slices and full tensors against known values. It covers weight-file access. Model initialization, CUDA transfers, GPUDirect Storage and inference remain unverified. |
 | NumPy and mapped datasets | Use read-only mappings for immutable arrays. Close and remap to switch versions. | Linux can serve repeated touches from memory. A first fault can block on remote IO. Truncating a mapped file can cause `SIGBUS`. |
@@ -1002,7 +1008,14 @@ The [manager](../../plugin/neofs/src/transaction/manager.cc) persists a preparin
 
 The [shard manager](../../plugin/neofs/src/server/shard_manager.cc) withdraws a failed shard. On loss of a member or a withdrawal, eligible NMs compute temporary assignments. The winner must hold the MS lease, recover metadata and Data Blob tails, recheck its assignment and publish its fence. An old owner cannot use its previous grant. On return the preferred owner waits for the temporary owner to drain and release. See [isolated shard recovery](#ch15) and the [handoff tests](../../plugin/neofs/tests/chaos/shard_handoff.py).
 
-A new owner changes the validity of cached mappings. The SDK briefly retries a route miss or rejection before execution. It can still return `UNAVAILABLE`. Retry side-effect-free reads with bounded backoff and jitter at the original offset. Preserve the reader handle when a pathname may have been replaced. Reduce concurrency on `BUSY`. Check each batch item independently. Never treat a failed refill as EOF.
+A route change can invalidate cached mappings. The SDK briefly retries a route miss or rejection before execution. Decide what to do next from the result of each request or batch item.
+
+| Read result | Application action |
+| --- | --- |
+| `UNAVAILABLE` or `IO_TIMEOUT` | Retry a side-effect-free read on the same handle at the original offset, with bounded backoff and jitter. Reduce concurrency on `BUSY`. A failed refill is never EOF. |
+| `CLOSED` or FUSE `ESTALE` | Discard the stale handle and buffered input. Open a fresh handle explicitly. The SDK cannot safely rebind the old handle to the same name. |
+
+Save the filesystem ID, inode, expected version and next unread offset when processing a file. Compare the new handle's `FStat` result or the mounted descriptor's `fstat` result with the saved identity. The same inode can change in place, so check the version against a trusted manifest or checksum as well. Resume at the saved offset only after both checks pass. If the last link disappeared or the name now points elsewhere, stop and resolve the intended input. See the [NM restart](../../plugin/neofs/tests/integration/tokens.cc) and [stream handoff](../../plugin/neofs/tests/chaos/handoff_client.cc) tests.
 
 ### Recover a writer
 
@@ -1038,6 +1051,10 @@ The SDK may cache a complete report for 30 seconds. `GetSpaceUsage(usage, 0)` an
 ![The cleaner selects whole-Blob retirement, Discard or relocation according to live references and eligible gaps.](images/neofs/reclaim.svg)
 
 Suppose two files share one Data Blob. Overwriting one file appends a new record. Publishing its mapping makes the replaced record obsolete. Removing the last name reduces the user byte count, but a pinned inode can still hold valid ranges. Deleting a name never authorizes deleting the other file's bytes.
+
+When an [unlink or replacement](../../plugin/neofs/src/index/unlink.cc) removes the last name of a file with ordinary readers, the owner commits one orphan marker for the inode in the same edit. Coordinated last-link removals of regular files also include this marker, even if no reader remains. After replay, the owner can protect old mappings for [3 seconds](../../plugin/neofs/src/lease/readers.h). This delays reclamation without restoring old handles.
+
+[Background maintenance](../../plugin/neofs/src/index/handles.cc) removes the marker once reader protection ends. If no other pin remains, that edit releases mappings for files up to 4 KiB and queues larger files for incremental cleanup. When the last link or durable pin disappears without a marker, the immediate limit is 1 MiB. Closing the last reader need not free space immediately.
 
 1. **Retire.** The [GC policy](../../plugin/neofs/src/gc/policy.h) prefers Blobs without live references. The owner retires a candidate and publishes a fenced checkpoint before sweeping obsolete storage. It protects streams with unresolved recovery work.
 2. **Discard.** For a sealed Blob without a writer grant, the [cleaner](../../plugin/neofs/src/gc/cleaner.cc) can submit exact retired intervals at least 4 MiB long if the backend supports it. It rechecks the planned intervals against the current gaps and confirms ownership. Only confirmed discards reduce the estimate. Blob length stays unchanged. MS schedules physical work and CS releases eligible whole clusters later.
@@ -1400,6 +1417,17 @@ Repeated reads can hit the Linux page cache. Mapping can save a copy, but a rand
 
 The tests verified returned bytes and completed an offline check of all four shards after cleanup. The small dataset, CPU credits and short samples can change the ranking. Repeat with the target checkpoint sizes, rank count and working set.
 
+### Measure small-file training IO
+
+Use [neofs_training](../../plugin/neofs/bench/README.md#measure-small-file-training-io) to measure opening and closing each sample. A shuffled set of independent files models the storage work of a PyTorch DataLoader. Worker threads share a client or mount. The benchmark verifies every byte and excludes decoding and GPU work. Run from the repository root with the core test binaries, the NeoFS build, PostgreSQL and permission to mount FUSE.
+
+```bash
+python3 plugin/neofs/bench/training/local.py --with-fuse --files=4096 --file-bytes=4096 \
+  --workers=4 --batch-size=8 --epochs=2 --lookup=true >training.jsonl
+```
+
+Omit `--with-fuse` for a native comparison with and without file handles. With a mount, add `--immutable-dataset` to evaluate a stable read-only dataset. Compare the first pass with repeated passes separately. Use `--lookup=false` to remove the explicit attribute query before each open. The output includes stage latency in `latency_us`, completed NM handlers in `nm.rpc_requests_by_op` and grouped journal writes in `wal.appends` and `wal.syncs`. A hot Linux page cache can eliminate data reads while handle operations still reach the NM. Ordinary reader operations do not each append to the WAL. Include [sequence reservations](#ch04) and background maintenance when interpreting the counts.
+
 ### Measure small-file ingest
 
 From the repository root, use [`bench.sh`](../../plugin/neofs/bench/README.md#small-file-ingest) with matching installed SDK and NM builds, local PostgreSQL and core test binaries in `build-release-libcxx-ut` (or pass `--core PATH`). Each run creates a disposable loopback cluster with four AIO ChunkServers. The local-file case needs an additional 64 MiB and 16,384 local inodes.
@@ -1442,6 +1470,8 @@ Check for a successful exit, `"nm_index":"kyte_tree"` and a final `"phase":"veri
 
 The storage version, product version and C++ ABI answer different questions. Save the Git revision and package manifests, compiler and C++ runtime, effective configuration, filesystem identity and shard assignments before changing anything. Inspect [format tests](../../plugin/neofs/tests/format_contract.cc) for publication failure and concurrent creation coverage. They do not establish mixed-version rolling upgrade support.
 
+**Reader compatibility.** A prior build can leave durable read pins that remain valid until closed or expired. New ordinary readers lose their pins when the owner restarts. Drain readers as well as writers before switching versions. The [orphan marker](../../plugin/neofs/src/index/lease_record.h) can persist on a zero-link inode. An earlier NM or [offline checker](../../plugin/neofs/src/fsck/namespace.cc) can reject this record even with the same superblock version. Verify downgrade compatibility on a copy before starting older software.
+
 ### Maintenance window
 
 1. Test a representative copy first. Keep a verified recovery copy of critical application data and the old packages. Three replicas do not protect against a client deleting a file.
@@ -1472,7 +1502,7 @@ If verification fails, stop the rollout and keep both copies. Restart the previo
 | Meta Blob / Data Blob | The former stores metadata including small inline content. The latter stores external records and recovery headers. |
 | KyteTree / WAL | Per-shard metadata index and its write-ahead log. A checkpoint records a recoverable state from which later commits can be replayed. |
 | Grant / fence | A lease authorizes one owner. The fence distinguishes successive grants so old messages cannot reuse a newer owner's authority. |
-| Reader token / writer lease | A reader token covers cached mappings under an owner. A writer lease authorizes mutation. An open pin preserves an inode's lifetime. |
+| Reader token / open pin / writer lease | A reader token validates cached mappings. An open pin keeps an inode alive. Ordinary reader pins live in the owner’s memory. A writer lease authorizes mutation. |
 | ACK position | End of the contiguous Data Blob prefix whose mappings are committed. A physical append may already extend beyond it. |
 
 ### Status codes and retry decisions
@@ -1483,7 +1513,7 @@ Use the [status definitions](../../include/kytestore/c/status.h) and the [POSIX 
 | --- | --- | --- |
 | `NOT_FOUND` / `ALREADY_EXISTS` | `ENOENT` / `EEXIST` | Check both names after a lost rename response. |
 | `BUSY` / `CONFLICT` | `EBUSY` / `EAGAIN` | Check queue depth, competing writers and the observed grant. Retry only a known rejection. |
-| `CLOSED` | `ESTALE` | Revalidate identity and open a new handle. |
+| `CLOSED` | `ESTALE` | Discard the stale handle. For reads, [reopen and verify the inode and content version](#ch12) before resuming. |
 | `UNAVAILABLE` / `IO_TIMEOUT` | `EHOSTUNREACH` / `ETIMEDOUT` | Check ownership. Retry safe reads within a deadline. Reconcile mutations. |
 | `OUTCOME_UNKNOWN` | `EIO` | Stop dependent mutations and [recover the writer](#ch12) if necessary. |
 | `REQUEST_TOO_LARGE` / `UNSUPPORTED` | `EFBIG` / `EOPNOTSUPP` | Check [limits and alternatives](#ch03) before changing the operation. |
@@ -1499,7 +1529,7 @@ Use the [status definitions](../../include/kytestore/c/status.h) and the [POSIX 
 | HDFS streams and applications | [C++](../../plugin/neofs/include/neofs/hdfs/filesystem.h) · [C](../../plugin/neofs/include/neofs/c/hdfs.h) · [Java](../../plugin/neofs/bindings/java/README.md) | [HDFS](../../plugin/neofs/tests/hdfs) · [ecosystem tests](../../plugin/neofs/tests/ecosystem) |
 | Mount and recover | [Linux mount](#ch10) · [writer policy](../../plugin/neofs/src/adapters/posix/writers.h) | [Writer tests](../../plugin/neofs/tests/fuse/writers.py) · [handoff](../../plugin/neofs/tests/chaos/fuse_coherence.py) |
 | Metrics and checks | [NM](../../plugin/neofs/src/server/telemetry.cc) · [SDK](../../plugin/neofs/src/sdk/metrics.cc) · [doctor and fsck](#ch15) | [Metrics](../../plugin/neofs/tests/telemetry.cc) · [consistency](../../plugin/neofs/tests/fsck.cc) |
-| Benchmarks | [neofs_fio](../../plugin/neofs/bench/README.md) · [nm_bench](../../plugin/neofs/bench/nm/README.md) | [File IO](../../plugin/neofs/tests/bench_contract.py) · [NM](../../plugin/neofs/tests/nm_bench_contract.py) |
+| Benchmarks | [neofs_fio](../../plugin/neofs/bench/README.md) · [neofs_training](../../plugin/neofs/bench/training/main.cc) · [nm_bench](../../plugin/neofs/bench/nm/README.md) | [File IO](../../plugin/neofs/tests/bench_contract.py) · [Training](../../plugin/neofs/tests/bench/training.cc) · [NM](../../plugin/neofs/tests/nm_bench_contract.py) |
 
 For component builds, cluster tests and fault-injection commands, see the [developer reference](../../plugin/neofs/README.md#validation). Run disruptive tests only in a disposable environment. Return to the [guide index](README.md).
 

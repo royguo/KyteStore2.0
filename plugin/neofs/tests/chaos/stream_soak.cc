@@ -192,11 +192,17 @@ void Mixed(Client& sdk, unsigned rounds) {
       CHECK(result[i].entry.size == sizes[i]);
       Verify(sdk, names[i], r * std::size(sizes) + i + 1, sizes[i]);
     }
-    FileHandle h;
+    FileHandle h, reader;
     OK(sdk.OpenFile("/", names[3], h));
+    // This large inode has only a volatile pin. Force the last unlink to
+    // protect it while the reaper and cleaner process its neighbors.
+    OK(sdk.OpenFile("/", names[4], reader, {.access = FileAccess::kReadOnly}));
     OK(sdk.UnlinkMany("/", names, result));
     CHECK(result.size() == src.size());
     for (auto& row : result) OK(row.status);
+    Entry replacement;
+    OK(sdk.CreateFile("/", names[4], replacement, "new"));
+    CHECK(replacement.inode != reader.inode);
     const auto id = r * std::size(sizes) + 4;
     Verify(sdk, names[3], id, sizes[3], &h);
     FileInfo info;
@@ -230,6 +236,15 @@ void Mixed(Client& sdk, unsigned rounds) {
     CHECK(n == 2 && std::string(bytes.data(), n) == Pattern(id, sizes[3] - 2, 1) + "!" && bytes[2] == 'x');
     OK(sdk.FSync(retained));
     OK(sdk.CloseFile(retained));
+    OK(sdk.FStat(reader, info));
+    CHECK(info.inode == reader.inode && !info.nlink && info.size == sizes[4]);
+    Verify(sdk, names[4], id + 1, sizes[4], &reader);
+    OK(sdk.CloseFile(reader));
+    CHECK(sdk.PReadAsync(reader, 0, 1).get().status.code == KYTESTORE_CLOSED);
+    std::string current;
+    OK(sdk.ReadFile("/", names[4], current));
+    CHECK(current == "new");
+    OK(sdk.Unlink("/", names[4]));
   }
   done = true;
   for (auto& t : readers) t.join();

@@ -219,6 +219,34 @@ def check_failover(left, right, transition):
         # sequence. Its data grant is distinct from the lock sentinels.
         held = pins.enter_context(by_shard[0].open("r+b", buffering=0))
         rival = pins.enter_context((right / by_shard[0].name).open("r+b", buffering=0))
+        # Drop the final link on one mount, then reuse its name. Keep the
+        # last page cold so a kernel cache hit cannot mask a stale NM grant.
+        for i in range(128):
+            victim = left / f"unlinked-{i}"
+            victim.touch()
+            if not victim.stat().st_ino & 0xffff:
+                break
+            victim.unlink()
+        else:
+            raise AssertionError("no victim on the migrating shard")
+        tail = 4 << 20
+        with victim.open("r+b", buffering=0) as old:
+            assert old.write(b"original") == 8
+            assert os.pwrite(old.fileno(), b"a" * 4096, tail) == 4096
+        target = right / victim.name
+        stale = pins.enter_context(target.open("rb", buffering=0))
+        identity = os.fstat(stale.fileno()).st_ino
+        victim.unlink()
+        with victim.open("wb", buffering=0) as new:
+            assert os.pwrite(new.fileno(), b"b" * 4096, tail) == 4096
+        assert victim.stat().st_ino != identity
+        assert os.pread(stale.fileno(), 8, 0) == b"original"
+
+        def replacement():
+            with target.open("rb", buffering=0) as new:
+                assert os.fstat(new.fileno()).st_ino != identity
+                assert os.pread(new.fileno(), 4096, tail) == b"b" * 4096
+
         acknowledged = {}
         for step, phase in enumerate(("warm", "takeover", "return", "offline", "restart")):
             if step:
@@ -236,6 +264,19 @@ def check_failover(left, right, transition):
                         print(f"TEST offline open errno={e.errno}", flush=True)
                 print("TEST unavailable owners reject cached opens PASS", flush=True)
                 continue
+            ready(replacement)
+            if step:
+                def stale_read():
+                    try:
+                        data = os.pread(stale.fileno(), 4096, tail)
+                    except OSError as error:
+                        if error.errno == errno.ESTALE:
+                            return
+                        raise
+                    raise AssertionError(f"stale handle returned {len(data)} bytes")
+
+                ready(stale_read)
+                print(f"TEST {phase} stale descriptor rejected, replacement intact PASS", flush=True)
             for shard, path in by_shard.items():
                 peer = right / path.name
                 if step:

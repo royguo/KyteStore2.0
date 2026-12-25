@@ -99,7 +99,7 @@ NeoFS 是构建在 KyteStore 上的分布式文件系统。文件可以追加、
 | 目录分页和批量读取 | 每页 1–512 项。每次 `StatMany` 或每个整文件读取窗口最多 4,096 个名称。单次查询或读取 RPC 最多 256 项，读取载荷最多 1 MiB。 | 使用返回的游标继续读取。分页大小不限制目录项总数。 |
 | 批量修改 | `CreateFiles`、`WriteFiles` 或 `UnlinkMany` 每次最多 64 项。`RenameMany` 每次最多 65,536 对名称。 | 逐项检查结果。每一对源名称和目标名称单独原子提交。 |
 | [批量导入](../../plugin/neofs/src/sdk/io/batch.h) | 每次调用可在同一父目录下导入 1–4,096 个名称各异的文件。每次合并 RPC 最多 256 个文件，数据载荷最多 4 MiB。 | 更大的文件分段上传。即使调用成功，也要逐个检查文件状态。 |
-| [inode 分配](../../plugin/neofs/src/index/placement.h)和[链接](../../plugin/neofs/src/index/link.cc) | 每个分片使用 47 位序列号。每个文件最多有 `UINT32_MAX` 个名称。 | [打开文件的租约](../../plugin/neofs/src/index/handles.cc)也消耗序列号。创建条带化目录可能跳过部分序列号。序列号耗尽返回 `NO_SPACE`。链接数超限返回 `METADATA_LIMIT_EXCEEDED`。 |
+| [inode 分配](../../plugin/neofs/src/index/placement.h)和[链接](../../plugin/neofs/src/index/link.cc) | 每个分片使用 47 位序列号。每个文件最多有 `UINT32_MAX` 个名称。 | [只读句柄](../../plugin/neofs/src/index/handles.cc)每批预留最多 65,536 个序列号，恢复时跳过本批未用的号码。写者也使用同一序列号空间。创建条带化目录可能跳过部分序列号。序列号耗尽返回 `NO_SPACE`。链接数超限返回 `METADATA_LIMIT_EXCEEDED`。 |
 | [Data Blob 写入授权](../../plugin/neofs/src/storage/data_blob_manager.h) | 每个分片同时处于写入状态的 Data Blob 最多 4,096 个 | 达到上限时，[分配请求](../../plugin/neofs/src/storage/data_blob_manager.cc)返回 `BUSY`。一个 Blob 可以承载多个文件。 |
 | [拓扑](../../src/protocol/topology/types.h) | 每个 [Coordinator 成员组](../../src/coordinator/topology/directory.cc)最多有 65,535 个活跃成员，包括 SDK 对等节点和 NM | 为客户端预留成员名额。[首选 NM 数量](../../plugin/neofs/src/server/node_options.h)不能超过格式化时指定的分片数。 |
 
@@ -158,7 +158,10 @@ NeoFS 通过 `neofs://` 提供 Hadoop 风格的 API。依赖 HDFS 网络协议�
 
 [分片接管](../../plugin/neofs/src/server/shard_manager.cc)需要有资格接管的 NM、有效的新所有权租约以及成功的数据恢复。NM 的分片所有权租约默认为 15 秒。[文件租约](../../plugin/neofs/include/neofs/sdk/file.h)为 60 秒，默认自动续租。两者均不能作为服务中断时间的上限。分片 0 不可用还可能影响跨分片事务和全局空间报告。其他健康分片仍可处理[独立操作](../../plugin/neofs/tests/chaos/isolation_client.cc)。
 
+普通[只读句柄](../../plugin/neofs/src/lease/readers.h)保存在 inode 所属分片的内存中。同一 NM 原地恢复、进程重启、分片接管或回切到首选属主，都可能使句柄在租约到期前失效。写租约和 FUSE 可写描述符的保留记录会持久化。属主为读者[授予建议锁](../../plugin/neofs/src/index/advisory_locks.cc)时，会把读句柄的保留记录与锁一起持久化。仅查询锁或加锁失败时，记录仍只保存在内存中。同时打开的文件越多，读句柄占用的内存越大。使用后应及时关闭句柄。客户端崩溃后，分片属主会分批清理过期记录。
+
 - 收到 `UNAVAILABLE` 时，可在限定时间内退避并从原偏移重试无副作用的读取。收到 `BUSY` 时，降低并发度或解决写入方之间的冲突。读取失败不能视为文件结束。
+- 收到 `CLOSED` 或 FUSE `ESTALE` 时，停止使用旧句柄。[重新打开并核对身份](#ch12)后再继续读取。已缓存的数据和 `mmap` 页面仍可能可见。
 - 收到 `OUTCOME_UNKNOWN` 时，暂停依赖前一步结果的写入。重试前核对 inode、长度和预期内容。[FUSE](../../plugin/neofs/src/adapters/posix/file.cc) 可能将这类故障报告为 `EIO`。Java 可通过 `NeoIOException.isOutcomeUnknown()` 判断。
 - 恢复独占租约可能使仍在工作的写入方失去写入资格。保存观测到的租约 ID 以便执行条件恢复。丢失租约后，应重新打开文件并重新获取所需的锁。
 
@@ -220,6 +223,8 @@ Cluster ID 标识物理集群。Namespace ID 选择该集群中的命名空间�
 所有分片共享的 [WAL 准入预算](../../plugin/neofs/src/server/wal_budget.h)上限为 NM 有效内存的 1/64，按预估工作量计费。例如 4 GiB 对应 64 MiB。调用方可能在进入分片队列前挂起。观察 `wal-queue-bytes`、`wal-group-blocks`、`nm_wal_queue_peak_bytes` 和 `nm_wal_queue_waits`。此预算不代表整个进程的内存上限。
 
 出现压力时，检查点流程先写页段并同步替代头记录，再[凭分片租约发布](../../plugin/neofs/src/storage/tree/store.cc)。恢复时加载检查点并重放其后已提交的 WAL。旧页可能跨多个检查点仍被引用。切勿按创建时间手工删除数据段。
+
+打开已有文件时，[inode 属主](../../plugin/neofs/src/index/handles.cc)在内存中管理普通只读句柄的打开、续租和关闭。属主每批最多预留 65,536 个读句柄序列号，在确认本批首次授权前将序列号上界写入 WAL，防止恢复后重复发放令牌。创建文件、授予锁或删除最后一个链接仍可能需要提交日志。
 
 ### 从系统调用到存储
 
@@ -292,7 +297,7 @@ output/
 │   ├── server/       bin/, libs/, tools/, manifest.json
 │   └── sdk/          include/, libs/, share/, manifest.json
 └── neofs/
-    ├── bin/          neofs_metaserver, neofs_fsck, neofs_doctor, neofs_fio
+    ├── bin/          neofs_metaserver, neofs_fsck, neofs_doctor, neofs_fio, neofs_training
     │                 neofs_mount when built with --with-fuse
     ├── include/      public SDK headers
     └── lib/          NeoFS libraries and CMake package
@@ -528,7 +533,7 @@ neofs::sdk::Status PrepareStaging(neofs::sdk::Client& client, std::vector<uint16
 ### 删除作业目录
 
 1. 停止写入作业并记录作业目录的 inode。删除空目录使用原生 `client.Rmdir("/job-42")` 或 HDFS `fs.Delete("/job-42", false)`。非空目录返回 `BUSY`。根目录受保护。
-2. 递归删除使用 `client.RemoveTree("/job-42")` 或 `fs.Delete("/job-42", true)`。遍历到每个目录时将其冻结。此时创建、移动、链接和发布上传可返回 `BUSY`。删除最后一个链接会撤销独占 HDFS 写入者的权限。已持有读句柄的客户端可继续读取，直至关闭或租约到期。其他硬链接会保留文件。
+2. 递归删除使用 `client.RemoveTree("/job-42")` 或 `fs.Delete("/job-42", true)`。遍历到每个目录时将其冻结。此时创建、移动、链接和发布上传可返回 `BUSY`。删除最后一个链接会撤销独占 HDFS 写入者的权限。读句柄有效期间可继续读取原文件。[属主恢复](#ch12)可能使读句柄失效。其他硬链接会保留文件。
 3. 每次删除独立提交。中断后冻结状态可一直保留。所有者恢复后，先核对当前 inode 与记录一致，再用健康的 SDK 重新发起同一递归调用。仅重启 NM 无法继续遍历。路径指向变化时应停止操作。确认原路径已不存在后才能复用。参阅[删除与恢复协议](../../plugin/neofs/README.md#deleting-a-directory)。
 
 [返回目录](#contents) · [English](plugin-neofs.md#ch07)
@@ -624,7 +629,8 @@ neofs::sdk::Status VerifySample() {
 | --- | --- |
 | 本地队列拒绝接收并返回 `BUSY` | 收齐待处理的 future，降低并发度，仅重新提交被拒绝的请求。 |
 | 写者冲突或目录冻结返回 `BUSY` | 检查 `GetWriterLease` 或正在执行的目录树操作。在有限时间内退避等待。恢复操作可能撤销仍在使用的授权。 |
-| 接管期间读取返回 `UNAVAILABLE` | 服务发现更新后在截止时间内重试。句柄返回 `CLOSED` 时重新打开并核对身份。出错无法证明已到 EOF 或文件不存在。 |
+| 接管期间读取返回 `UNAVAILABLE` | 服务发现更新后，在截止时间内从原偏移重试。出错无法证明已到 EOF 或文件不存在。 |
+| 只读句柄返回 `CLOSED` | 获取新句柄，用 `FStat` 将 inode 与保存的身份比对。核实内容版本后再[继续读取](#ch12)。 |
 | 修改返回 `OUTCOME_UNKNOWN` | 暂停依赖该操作的写入。恢复后核对 inode、名称、长度和受影响的字节。最后一段数据可能已经提交，即使它未计入已确认的前缀。避免仅凭超时重放追加或替换操作。 |
 | 完整性或协议错误 | 保留状态、路径、偏移量、属主和日志。使用结果前先按[诊断流程](#ch15)排查。 |
 
@@ -681,7 +687,7 @@ neofs::sdk::Status WritePart(neofs::sdk::Client& client, std::string_view data) 
 | `getUri`、`makeQualified`、`resolvePath` | `GetUri`、`MakeQualified`、`ResolvePath` | Java 客户端可从 `neofs:///` 开始，使用发现的文件系统身份生成限定路径。解析要求条目已存在。默认 C++ 视图返回转义后的 URI，C 状态记录使用原始绝对路径。 |
 | `mkdirs`、`listStatusIterator`、`listFiles` | `Mkdirs`、`ListStatusIterator`、`ListFiles` | 分页获取结果，并发重命名可能改变后续页面。Java 迭代器需读完，提前停止时应通过 `Closeable` 关闭。 |
 | `create`、`createNewFile` | `Create`、`CreateNewFile` | 默认覆盖会换用新 inode，旧读者和硬链接保留原 inode。用 `create(path, false)` 拒绝覆盖，用 `createNewFile` 原子创建空文件以占用名称。`CreateNonRecursive` 需要已有父目录。 |
-| `open`、`seek`、`readFully`、`readVectored` | `Open`、`Seek`、`ReadFully`、`ReadVectored` | 要求精确长度的读取越过 EOF 时失败。定位读取保留顺序游标。C++ 向量读取最多支持 4,096 个互不重叠的区间，共 16 MiB。关闭前等待 Java 所有区间的 future 完成。 |
+| `open`、`seek`、`readFully`、`readVectored` | `Open`、`Seek`、`ReadFully`、`ReadVectored` | 要求精确长度的读取越过 EOF 时失败。定位读取保留顺序游标。C++ 向量读取最多支持 4,096 个互不重叠的区间，共 16 MiB。关闭前等待 Java 所有区间的 future 完成。输入句柄失效后，核实文件版本，将新打开的流定位到上次确认的偏移。参见[读取恢复](#ch12)。 |
 | `append`、`truncate` | `Append`、`Truncate` | 输出流申请独占写租约。追加从获得租约时的 EOF 开始。截断只允许保持或缩短文件长度。写者竞争可能返回 `BUSY`。 |
 | `write`、`flush`、`hflush`、`hsync`、`close` | `WriteBuffered`、`Flush`、`HFlush`、`HSync`、`Close` | Java 的小块写入可能暂留在原生内存中。刷新会排空缓冲区和待发布的描述符。两种 Hadoop 同步屏障还会校验租约。一次大写入包含多个独立片段。即使失败也要检查关闭结果。 |
 | `rename`、`delete` | `Rename`、`Delete` | 双参数重命名遇到已有目录时会移入该目录。检查 Java 布尔结果以发现源缺失或名称冲突。若要原子操作一个精确的目标路径，使用 `NeoFileSystem.rename` 并指定 `Options.Rename.NONE` 或 `OVERWRITE`。复用路径前请参阅[递归删除](#ch07)。 |
@@ -830,7 +836,7 @@ SDK 默认缓存 extent 映射。在可变数据挂载点重新打开文件时�
 | 发布给另一个挂载点 | 检查写入以及 `close`、`fsync` 或 `fdatasync` 的结果。屏障成功后，在另一个挂载点打开文件即可看到已发布的字节和长度。检查每个结果，包括写入失败之后的关闭结果。 |
 | 另一个挂载点已有描述符或映射 | 消费新版本前重新打开并重新映射。旧映射不保证实时更新或快照隔离。并发截断后，在 EOF 之外发生缺页时可能触发 `SIGBUS`。 |
 | 通过重命名替换 | 已有的打开文件描述和映射保留旧 inode。替换后按名称打开会解析到新 inode。发生竞争的查找可能返回 `ESTALE`。 |
-| NM 不可用或更换属主 | 新的打开操作必须访问属主，可能失败。恢复后重试打开。不要把 IO 错误当成 EOF，也不要盲目重放结果不确定的写入。 |
+| NM 不可用或更换属主 | 新的打开操作可能失败，已有只读描述符可能返回 `ESTALE`。关闭旧描述符，[核对重新打开的文件](#ch12)，必要时重新映射。已有缓存页和 `mmap` 区域仍可能可读。不要把 IO 错误当成 EOF，也不要盲目重放结果不确定的写入。 |
 
 默认挂载对名称和属性逐次重新验证，不设置缓存有效期。只读打开时，NM 随句柄返回修订信息。挂载程序仅在 inode 相同且修订匹配时允许复用页面。元数据头变化、变更历史无法覆盖或文件修订不同，都会要求冷打开。缓存命中且未超出文件范围的读取无需额外的版本 RPC。部署新挂载程序前先升级 NM，旧 NM 可能拒绝修订请求。打开时返回的修订信息仅临时使用，无需增加持久化修订字段。
 
@@ -865,7 +871,7 @@ SDK 默认缓存 extent 映射。在可变数据挂载点重新打开文件时�
 
 | 工作负载 | 访问模式 | 验证依据和限制 |
 | --- | --- | --- |
-| PyTorch DataLoader | 每个工作进程使用独立的只读描述符。读取多个样本时保持文件打开。 | CPU 测试覆盖 ImageFolder、符号链接、0、2 和 4 个工作进程、两个训练轮次、NumPy 映射和映射读取 PyTorch 检查点。 |
+| PyTorch DataLoader | 每个工作进程使用独立的只读描述符。读取多个样本时复用描述符。收到 `ESTALE` 时，先核对数据集版本，再重启受影响的工作进程。 | CPU 测试覆盖 ImageFolder、符号链接、0、2 和 4 个工作进程、两个训练轮次、NumPy 映射和映射读取 PyTorch 检查点。 |
 | 分布式检查点 | 为每个进程分配独立文件。所有进程完成后再发布检查点。 | 两个 Gloo 进程通过独立挂载点保存并重新加载了两次检查点。每次使用新的会合路径。GPU 通信和多机训练需要另行验证。 |
 | Safetensors 和 vLLM | 挂载按版本组织的模型目录。先用映射加载，内存充足时再测试一次性读入。 | 四个分片的测试按已知数值校验并发读取的切片和完整张量，覆盖权重文件访问。模型初始化、CUDA 传输、GPUDirect Storage 和推理仍未验证。 |
 | NumPy 和映射数据集 | 对不可变数组使用只读映射。切换版本时关闭并重新映射。 | Linux 可从内存响应重复访问。首次缺页可能等待远程 IO。截断已映射文件可能触发 `SIGBUS`。 |
@@ -1000,7 +1006,14 @@ Spark 联合测试对每张表只安排一个写者。并发部署时，在重�
 
 [分片管理器](../../plugin/neofs/src/server/shard_manager.cc)撤下故障分片。成员丢失或分片撤下后，符合条件的 NM 计算临时分配。接管方须持有 MS 租约、恢复元数据和 Data Blob 尾部、复核分配并发布新租约序号。旧所有者无法沿用原授权。首选所有者恢复后需等待临时所有者排空并释放。参见[隔离分片恢复](#ch15)与[接管测试](../../plugin/neofs/tests/chaos/shard_handoff.py)。
 
-所有权变化会影响缓存映射的有效性。路由缺失或执行前遭拒时，SDK 会进行短暂重试，仍可能返回 `UNAVAILABLE`。对无副作用的读取，在原偏移按带抖动的退避策略限时重试。路径可能已被替换时，保留原读句柄。收到 `BUSY` 时降低并发。批量操作逐项检查结果，切勿把填充缓冲区失败当作 EOF。
+路由变化可能导致缓存映射失效。路由缺失或执行前遭拒时，SDK 会短暂重试。应用应根据每个请求或批量操作中各项的结果分别处理。
+
+| 读取结果 | 应用处理方式 |
+| --- | --- |
+| `UNAVAILABLE` 或 `IO_TIMEOUT` | 对无副作用的读取，在限定时间内加入随机抖动并退避，使用同一句柄从原偏移重试。收到 `BUSY` 时降低并发度。填充缓冲区失败不能视为 EOF。 |
+| `CLOSED` 或 FUSE `ESTALE` | 丢弃失效的句柄及其输入缓冲区，显式获取新句柄。SDK 无法安全地按原名称自动重新绑定旧句柄。 |
+
+处理文件时保存文件系统 ID、inode、预期版本和下一个未读字节的偏移量。对新句柄调用 `FStat`，或对挂载点上的新描述符调用 `fstat`，与保存的身份比对。同一 inode 的内容也可能被原地修改，还需根据可信清单或校验和核实版本。两项检查都通过后，才能从保存的偏移量继续读取。如果最后一个链接已删除，或原名称已指向其他文件，停止读取并确认应使用的输入。参见 [NM 重启测试](../../plugin/neofs/tests/integration/tokens.cc)和[流切换测试](../../plugin/neofs/tests/chaos/handoff_client.cc)。
 
 ### 恢复写入者
 
@@ -1036,6 +1049,10 @@ SDK 最多缓存完整报告 30 秒。`GetSpaceUsage(usage, 0)` 和 `StatFS` 绕
 ![清理器依据存活引用和可用空洞，在整 Blob 退役、Discard 和搬迁之间选择。](images/neofs/reclaim_CN.svg)
 
 假设两个文件共享一个 Data Blob。覆盖其中一个文件会追加新记录，发布映射后原记录才失效。删除最后一个名字会减少用户字节数，但被打开句柄保留的 Inode 仍可能拥有有效区间。删除一个名字不能据此删除另一个文件的数据。
+
+[删除或替换](../../plugin/neofs/src/index/unlink.cc)最后一个名称时，如果文件仍有普通读者，属主在同一次提交中为该 inode 写入一个孤儿标记。通过协调事务删除普通文件的最后一个链接时，即使没有读者，也会写入标记。重放后，属主可将旧映射保留 [3 秒](../../plugin/neofs/src/lease/readers.h)。这段时间会延迟回收，旧句柄仍然失效。
+
+读者保护结束后，[后台维护](../../plugin/neofs/src/index/handles.cc)会移除标记。若无其他句柄保留该 inode，属主在同一次提交中释放不超过 4 KiB 的文件映射，将更大的文件排队分批清理。没有孤儿标记时，删除最后一个链接或移除最后一条持久保留记录可立即清理的文件上限为 1 MiB。最后一个读者关闭文件后，空间可能不会立即释放。
 
 1. **退役。** [GC 策略](../../plugin/neofs/src/gc/policy.h)优先选择无存活引用的 Blob。所有者将候选退役，在有效租约保护下发布检查点，之后再清扫失效存储。尚待恢复的写入流受到保护。
 2. **区间丢弃。** 对已封存且无写授权的 Blob，若后端支持，[清理器](../../plugin/neofs/src/gc/cleaner.cc)可提交至少 4 MiB 的精确失效区间。执行前复核区间仍在空洞内，并检查所有权。只有已确认的 Discard 才会减少估算值。Blob 长度不变。MS 调度物理回收，CS 随后释放符合条件的完整分配单元。
@@ -1398,6 +1415,17 @@ SDK 和 FUSE 两列分别取九轮结果的中位数。FUSE 指测试版本 `f83
 
 这些测试校验了返回数据，并在清理后对全部四个分片完成离线检查。小数据集、CPU 积分和短时间采样均可能影响相对排名。请按目标检查点大小、并行进程数和工作集复测。
 
+### 测量小文件训练读取
+
+使用 [neofs_training](../../plugin/neofs/bench/README.md#measure-small-file-training-io) 测量逐个打开和关闭样本的成本。基准将独立文件打乱，模拟 PyTorch DataLoader 的存储访问。多个工作线程共享客户端或挂载点，逐字节校验读取内容，测试不含解码和 GPU 计算。请在仓库根目录运行，提前准备好核心测试程序、NeoFS 构建产物、PostgreSQL 和 FUSE 挂载权限。
+
+```bash
+python3 plugin/neofs/bench/training/local.py --with-fuse --files=4096 --file-bytes=4096 \
+  --workers=4 --batch-size=8 --epochs=2 --lookup=true >training.jsonl
+```
+
+省略 `--with-fuse` 可对比原生客户端使用和不使用文件句柄的开销。使用挂载点时，可加上 `--immutable-dataset` 评估固定只读数据集。请分别观察首次读取和重复读取。使用 `--lookup=false` 可跳过每次打开前的显式属性查询。输出中的 `latency_us` 记录各阶段耗时，`nm.rpc_requests_by_op` 记录各类已完成的 NM 请求，`wal.appends` 和 `wal.syncs` 记录合并提交后的日志追加和同步次数。Linux 页缓存命中后可以免去数据读取，句柄操作仍可能访问 NM。普通只读句柄操作不会逐次追加 WAL。解读计数时，要考虑[序列号预留](#ch04)和后台维护的影响。
+
 ### 测量小文件导入性能
 
 在仓库根目录使用 [`bench.sh`](../../plugin/neofs/bench/README.md#small-file-ingest)。请安装匹配版本的 SDK 和 NM，准备本地 PostgreSQL 和 `build-release-libcxx-ut` 中的核心测试程序（也可通过 `--core PATH` 指定目录）。每次运行都会在本机回环网络上创建临时集群，包含四个 AIO ChunkServer。本地文件测试还需额外的 64 MiB 空间和 16,384 个本地 inode。
@@ -1440,6 +1468,8 @@ done
 
 存储版本、产品版本与 C++ ABI 解决不同的兼容性问题。变更前保存 Git 版本、安装包清单、编译器和 C++ 运行库、有效配置、文件系统标识与分片分配。[格式化测试](../../plugin/neofs/tests/format_contract.cc)覆盖发布失败和并发创建，不能据此推断支持混合版本滚动升级。
 
+**读句柄兼容性。** 旧版本已持久化的读句柄可保持有效，直至关闭或租约到期。新版本的普通读句柄会在属主重启时失效。切换版本前，应关闭所有读写句柄。零链接 inode 上可能保留[孤儿标记](../../plugin/neofs/src/index/lease_record.h)。即使超级块版本相同，旧版 NM 或[离线检查工具](../../plugin/neofs/src/fsck/namespace.cc)也可能拒绝该记录。启动旧版软件前，应先在副本上验证降级兼容性。
+
 ### 维护窗口
 
 1. 先用有代表性的数据副本演练。保留经过恢复验证的关键业务数据副本和旧安装包。三副本无法抵御客户端误删。
@@ -1470,7 +1500,7 @@ done
 | Meta Blob / Data Blob | 前者保存元数据和内联的小文件内容。后者保存外部记录及其恢复头。 |
 | KyteTree / WAL | 每个分片的元数据索引及其预写日志。检查点记录可恢复状态，重启后从该状态继续重放后续提交。 |
 | Grant / Fence | 租约授予所有者操作权。租约序号区分先后授权，旧消息无法借用新所有者的授权。 |
-| 读 Token / 写租约 | 读 Token 用于验证某个所有者管理的缓存映射。写租约授权变更。打开文件时的保留标记用于维持 Inode 生命周期。 |
+| 读令牌 / 打开文件的保留记录 / 写租约 | 读令牌验证缓存映射。打开文件的保留记录维持 inode 的生命周期。普通读者的记录只保存在属主内存中。写租约授权变更。 |
 | ACK 位置 | Data Blob 中已提交映射的连续前缀末尾。实际追加数据可能超过此位置。 |
 
 ### 状态码与重试决策
@@ -1481,7 +1511,7 @@ done
 | --- | --- | --- |
 | `NOT_FOUND` / `ALREADY_EXISTS` | `ENOENT` / `EEXIST` | 重命名回执丢失后核对两个名字。 |
 | `BUSY` / `CONFLICT` | `EBUSY` / `EAGAIN` | 检查队列深度、竞争写入者和已观测授权。仅在确认被拒时重试变更。 |
-| `CLOSED` | `ESTALE` | 重新核实身份并获取新句柄。 |
+| `CLOSED` | `ESTALE` | 停用失效句柄。读取时，[重新打开并核对 inode 和内容版本](#ch12)后再继续。 |
 | `UNAVAILABLE` / `IO_TIMEOUT` | `EHOSTUNREACH` / `ETIMEDOUT` | 检查所有权，限时重试安全读取。核实变更结果。 |
 | `OUTCOME_UNKNOWN` | `EIO` | 暂停有依赖的变更，必要时[恢复写入者](#ch12)。 |
 | `REQUEST_TOO_LARGE` / `UNSUPPORTED` | `EFBIG` / `EOPNOTSUPP` | 修改操作前查看[限制和替代方式](#ch03)。 |
@@ -1497,7 +1527,7 @@ done
 | HDFS 流与应用 | [C++](../../plugin/neofs/include/neofs/hdfs/filesystem.h) · [C](../../plugin/neofs/include/neofs/c/hdfs.h) · [Java](../../plugin/neofs/bindings/java/README.md) | [HDFS](../../plugin/neofs/tests/hdfs) · [生态测试](../../plugin/neofs/tests/ecosystem) |
 | 挂载与恢复 | [Linux 挂载](#ch10) · [写入策略](../../plugin/neofs/src/adapters/posix/writers.h) | [写入测试](../../plugin/neofs/tests/fuse/writers.py) · [接管](../../plugin/neofs/tests/chaos/fuse_coherence.py) |
 | 指标和检查 | [NM](../../plugin/neofs/src/server/telemetry.cc) · [SDK](../../plugin/neofs/src/sdk/metrics.cc) · [诊断与离线检查](#ch15) | [指标](../../plugin/neofs/tests/telemetry.cc) · [一致性](../../plugin/neofs/tests/fsck.cc) |
-| 性能基准 | [neofs_fio](../../plugin/neofs/bench/README.md) · [nm_bench](../../plugin/neofs/bench/nm/README.md) | [文件 IO](../../plugin/neofs/tests/bench_contract.py) · [NM](../../plugin/neofs/tests/nm_bench_contract.py) |
+| 性能基准 | [neofs_fio](../../plugin/neofs/bench/README.md) · [neofs_training](../../plugin/neofs/bench/training/main.cc) · [nm_bench](../../plugin/neofs/bench/nm/README.md) | [文件 IO](../../plugin/neofs/tests/bench_contract.py) · [训练](../../plugin/neofs/tests/bench/training.cc) · [NM](../../plugin/neofs/tests/nm_bench_contract.py) |
 
 组件编译、集群测试和故障注入命令见[开发者参考](../../plugin/neofs/README.md#validation)。破坏性测试仅在可丢弃的实验环境中执行。返回[使用指南目录](README.md)。
 

@@ -317,12 +317,21 @@ static void LastLink() {
   p.Restart();
   p.Recover();
   p.Call(0, by_handle(writer, Op::RenewFile));
+  p.Call(0, by_handle(reader, Op::PRead), KYTESTORE_CLOSED);
+  // The alias still names this inode on the other shard. Follow the
+  // redirect to its owner before committing the last unlink.
+  Request reopen{Op::OpenFile, id, "_", 0, {}, kOpenReader};
+  reopen.direct = true;
+  OpenToken current;
+  CHECK(DecodeHandle(p.Call(0, reopen).data, current));
+  CHECK(current.inode == id && current.token != reader.token);
   p.Coordinate(drop);
+  CHECK(p.Call(0, by_handle(current, Op::PRead)).data == "abc");
   p.Restart();
   p.Call(0, by_handle(writer, Op::RenewFile), KYTESTORE_CLOSED);
   p.Call(0, by_handle(writer, Op::Append), KYTESTORE_CLOSED);
-  CHECK(p.Call(0, by_handle(reader, Op::PRead)).data == "abc");
-  p.Call(0, by_handle(reader, Op::CloseFile));
+  p.Call(0, by_handle(current, Op::PRead), KYTESTORE_CLOSED);
+  p.Call(0, by_handle(current, Op::CloseFile), KYTESTORE_CLOSED);
   p.Call(0, {Op::Create, kRoot, original, 0, "new"});
   p.Call(0, by_handle(writer, Op::Append), KYTESTORE_CLOSED);
   CHECK(p.Call(0, {Op::Read, kRoot, original}).data == "new");

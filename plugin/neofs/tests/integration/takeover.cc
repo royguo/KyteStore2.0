@@ -1,5 +1,5 @@
-// Retain the same SDK sessions and open handles through a primary failure,
-// a cold replacement and a second failure on another machine.
+// Retain the SDK sessions and a shared writer through each owner change.
+// A plain reader must fail closed until the application reopens it.
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -189,11 +189,29 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   const std::string payload(4096, 'A');
   OK(a.CreateFile(zero, info, payload));
   OK(a.CreateFile(three, info, "other"));
-  FileHandle handle;
+  FileHandle handle, shared;
+  OK(a.OpenFile(zero, shared));
   OK(a.OpenFile(zero, handle, {.access = FileAccess::kReadOnly}));
   std::string bytes;
   OK(a.PRead(handle, 0, 4096, bytes));
   CHECK(bytes == payload);
+  auto check_handoff = [&](std::string_view expected) {
+    OK(a.PRead(shared, 0, 4096, bytes));
+    CHECK(bytes == expected);
+    FileHandle fresh;
+    OK(a.OpenFile(zero, fresh, {.access = FileAccess::kReadOnly}));
+    CHECK(fresh.inode == handle.inode && fresh.token != handle.token);
+    // Delay the stale operations until a new pin exists on the same inode.
+    auto old = a.PReadAsync(handle, 0, 4096).get();
+    CHECK(old.status.code == KYTESTORE_CLOSED && old.data.empty());
+    FileHandle stale_dup;
+    CHECK(a.Dup(handle, stale_dup).code == KYTESTORE_CLOSED && !stale_dup.token);
+    CHECK(a.RenewFile(handle).code == KYTESTORE_CLOSED);
+    CHECK(a.CloseFile(handle).code == KYTESTORE_CLOSED);
+    handle = std::move(fresh);
+    OK(a.PRead(handle, 0, 4096, bytes));
+    CHECK(bytes == expected);
+  };
   // Keep writing and checking a healthy shard while both candidates are
   // waiting for MS. The two sessions must not need a reconnect or a retry.
   const auto stable = Key(a, 4);
@@ -248,8 +266,7 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   OK(b.Mkdir("/during"));
   Width(a, "/during", 2);
   Width(a, "/parts", 3);
-  OK(a.PRead(handle, 0, 4096, bytes));
-  CHECK(bytes == payload);
+  check_handoff(payload);
   OK(b.WriteFile(zero, "after-fence"));
   OK(a.Rename(three, Key(a, 1)));
   OK(b.ReadFile(Key(b, 1), bytes));
@@ -265,11 +282,12 @@ static void Takeover(const char* endpoint, const std::filesystem::path& work) {
   CHECK(restored[0].fence > failed[0].fence && restored[3].fence > failed[3].fence);
   CHECK(restored[0].owner == restored[3].owner && restored[0].owner != initial[0].owner);
   Width(a, "/during", 2);
-  OK(a.PRead(handle, 0, 4096, bytes));
-  CHECK(bytes == "after-fence");
-  OK(a.CloseFile(handle));
+  check_handoff("after-fence");
   barrier("kill");
   auto alone = Owners(a, blob, 1);
+  check_handoff("after-fence");
+  OK(a.CloseFile(handle));
+  OK(a.CloseFile(shared));
   OwnerReads(a, peer, alone);
   ConcurrentWork(a, b, "alone");
   OK(b.Mkdir("/alone"));

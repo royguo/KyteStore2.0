@@ -276,8 +276,8 @@ class InodeClient::Impl : public ReadTransport {
       const bool read = CanLocate(req.op);
       ClientTokens::Edit edit{.flags = req.limit};
       if (EditsOneFile(req)) edit.files = {&req.parent, 1};
-      s = Send(shard, req.op, !req.batch.empty(), read ? std::string{} : EncodeForShard(shard, req), result,
-               read ? &req : nullptr, nullptr, edit);
+      s = Send(shard, req.op, !req.batch.empty(), read ? std::string{} : EncodeForShard(shard, req), result, &req,
+               nullptr, edit);
     }
     if (s.ok() && WriterLeaseOp(req.op) && !ValidLeaseReply(shard, options.shard_count, req, result))
       return Error(Mutates(req.op) ? KYTESTORE_OUTCOME_UNKNOWN : KYTESTORE_PROTOCOL_ERROR);
@@ -384,7 +384,7 @@ class InodeClient::Impl : public ReadTransport {
   }
   Status ReadData(uint16_t shard, const Request& req, Reply& result, ExtentTicket ticket, bool refresh = false,
                   std::span<const uint16_t> fetched = {}) const {
-    if (result.extents.empty()) return {};
+    if (result.extents.empty()) return tokens->Opens().CheckRead(req, result);
     // The SDK queue waits for Blob IO after the Peer completion callback returns.
     // A retired address gets exactly one fresh location lookup and direct CS read.
     auto s = components::RuntimeCall(runtime, [&] {
@@ -399,7 +399,7 @@ class InodeClient::Impl : public ReadTransport {
     });
     // An invalid frame can never identify the affected handles reliably.
     if (s.code == KYTESTORE_PROTOCOL_ERROR) tokens->Forget(shard);
-    return s;
+    return s.ok() ? tokens->Opens().CheckRead(req, result) : s;
   }
   Status Prepare(ReadRpc& rpc, uint64_t& owner) const {
     const auto& req = rpc.request;
@@ -468,6 +468,8 @@ class InodeClient::Impl : public ReadTransport {
           return Send(rpc.shard, req.op, true, {}, result, &req, &rpc, {}, true);
         }
       }
+      // Join restores original row numbers before associating a rejection with its token.
+      if (!rpc.ticket.hit) tokens->Opens().ObserveReply(req, s.code, result);
       if (s.ok()) s = ReadData(rpc.shard, req, result, rpc.ticket, false, rpc.missing.rows);
       if (s.ok() && !routes.Matches(rpc.shard, rpc.epoch)) {
         tokens->Forget(rpc.shard);
@@ -476,9 +478,10 @@ class InodeClient::Impl : public ReadTransport {
     }
     return s.ok() && !req.direct ? Resolve(rpc.shard, req, result) : s;
   }
-  Status Send(uint16_t shard, Op op, bool batch, std::string&& wire, Reply& result, const Request* read = nullptr,
+  Status Send(uint16_t shard, Op op, bool batch, std::string&& wire, Reply& result, const Request* request = nullptr,
               ReadRpc* retry = nullptr, ClientTokens::Edit edit = {}, bool refresh = false,
               uint64_t required = 0) const {
+    const auto* read = CanLocate(op) ? request : nullptr;
     uint64_t epoch = 0;
     kytestore::PeerResponse response;
     bool locate = false;
@@ -527,6 +530,7 @@ class InodeClient::Impl : public ReadTransport {
                       : batch               ? BatchLimit(op)
                                             : 0,
                       op == Op::ReadRanges, locate);
+    if (request && !ticket.hit) tokens->Opens().ObserveReply(*request, s.code, result);
     if (!read) tokens->Edited(shard, op, edit, s.ok());
     response = {};
     if (s.ok() && read) {
@@ -1197,8 +1201,9 @@ Status InodeClient::FStat(OpenToken h, FileInfo& out, sdk::InodeAttributes* fiel
   return impl_ ? impl_->Handle(h, {Op::Lookup}, nullptr, &out) : Error(KYTESTORE_CLOSED);
 }
 std::shared_ptr<void> InodeClient::Track(OpenToken key, std::chrono::steady_clock::time_point sent) const {
-  return impl_ && impl_->options.auto_renew_files ? impl_->tokens->Track(key, sent) : nullptr;
+  return impl_ ? impl_->tokens->Opens().Track(key, sent, impl_->options.auto_renew_files) : nullptr;
 }
+bool InodeClient::ReaderClosed(OpenToken h) const { return impl_ && impl_->tokens->Opens().ReaderClosed(h); }
 Status InodeClient::RenewFile(OpenToken h) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   // Explicit renewals must respect the same recovery fence as the timer.

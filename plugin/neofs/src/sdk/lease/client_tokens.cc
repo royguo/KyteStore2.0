@@ -50,7 +50,7 @@ Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, st
     return status;
   }
   for (size_t i = 0; i < codes.size(); ++i) codes[i] = result.results[i].status.code;
-  // A durable renewal is independent of whether this SDK can still
+  // A descriptor renewal is independent of whether this SDK can still
   // use the reader proof returned by the same RPC.
   if (reader) cache_->Confirm(shard, epoch, poll, result.data, sent);
   return {};

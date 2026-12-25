@@ -3,6 +3,8 @@
 #include "index/upload.h"
 
 namespace neofs {
+// A versioned internal marker cannot decode as an expiring user lease.
+inline constexpr std::string_view kOrphanValue = "ORP1";
 // The owner and the offline checker decode the same wire image. Only
 // exclusive writers and writable descriptor pins carry a peer. Token zero holds an upload instead.
 inline Status Expiration(std::string_view bytes, uint64_t& deadline, bool ingest = false, uint64_t* owner = nullptr) {

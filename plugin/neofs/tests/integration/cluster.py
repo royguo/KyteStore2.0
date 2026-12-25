@@ -214,6 +214,31 @@ def exercise(core, build, work, shards, installed, limited=False, fuse=False):
             diagnostics = [line for line in log.read_text(errors="replace").splitlines() if "NeoFS" in line]
             raise RuntimeError(f"startup failed {p.poll()} at shard {shard}: {diagnostics[-6:]}")
 
+        def check_token_restart(victim):
+            # A writer with automatic renewal disabled, a new contender,
+            # and an active SDK reader must span the entire outage.
+            client = subprocess.Popen([build / "neofs_token_cluster", cluster.address, work], env=env)
+            stack.callback(stop, client)
+
+            def wait_signal(name):
+                deadline = time.monotonic() + 30
+                while not (work / name).exists():
+                    if client.poll() is not None or time.monotonic() > deadline:
+                        raise AssertionError(f"token test failed waiting for {name}, exit={client.poll()}")
+                    time.sleep(0.05)
+
+            wait_signal("warm")
+            victim.kill()
+            victim.wait()
+            time.sleep(11)
+            (work / "offline").touch()
+            wait_signal("checked")
+            active = start(0, restart=2)
+            (work / "replaced").touch()
+            if client.wait(timeout=40) != 0:
+                raise AssertionError("token verification failed after replacement")
+            return active
+
         def recover_tail(nm, restart):
             ready, write = work / "tail-ready", work / "tail-write"
             ready.unlink(missing_ok=True)
@@ -340,6 +365,9 @@ def exercise(core, build, work, shards, installed, limited=False, fuse=False):
             return
         if shards == 2:
             second = start(1)
+            if "--tokens-only" in sys.argv[3:]:
+                check_token_restart(owner)
+                return
             if "--tail-only" in sys.argv[3:]:
                 recover_tail(owner, False)
                 recover_tail(owner, True)
@@ -366,28 +394,7 @@ def exercise(core, build, work, shards, installed, limited=False, fuse=False):
             probe(f"stripe-recovered-{anchor}")
             recovered[home] = start(home, restart=1)
             probe("stripe-read")
-            # A writer with automatic renewal disabled, a new contender,
-            # and an active SDK reader must span the entire outage.
-            client = subprocess.Popen([build / "neofs_token_cluster", cluster.address, work], env=env)
-            stack.callback(stop, client)
-
-            def wait_signal(name):
-                deadline = time.monotonic() + 30
-                while not (work / name).exists():
-                    if client.poll() is not None or time.monotonic() > deadline:
-                        raise AssertionError(f"token test failed waiting for {name}, exit={client.poll()}")
-                    time.sleep(0.05)
-
-            wait_signal("warm")
-            recovered[0].kill()
-            recovered[0].wait()
-            time.sleep(11)
-            (work / "offline").touch()
-            wait_signal("checked")
-            active = start(0, restart=2)
-            (work / "replaced").touch()
-            if client.wait(timeout=40) != 0:
-                raise AssertionError("token verification failed after replacement")
+            active = check_token_restart(recovered[0])
             recover_tail(active, False)
             stop(recover_tail(active, True))
             start(0, restart=4, stable_head=True)
@@ -415,7 +422,10 @@ def exercise(core, build, work, shards, installed, limited=False, fuse=False):
 if __name__ == "__main__":
     core, build = [Path(p).resolve() for p in sys.argv[1:3]]
     fuse = "--fuse-only" in sys.argv[3:] or "--fuse-pytorch" in sys.argv[3:]
-    counts = (2,) if fuse or "--tail-only" in sys.argv[3:] else (6,) if "--takeover-only" in sys.argv[3:] else (1, 2, 4, 6)
+    if fuse or "--tail-only" in sys.argv[3:] or "--tokens-only" in sys.argv[3:]:
+        counts = (2,)
+    else:
+        counts = (6,) if "--takeover-only" in sys.argv[3:] else (1, 2, 4, 6)
     for count in counts:
         with tempfile.TemporaryDirectory(prefix="neofs-") as tmp:
             try:

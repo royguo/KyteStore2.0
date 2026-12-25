@@ -83,7 +83,8 @@ Status FileSystem::ReadRanges(std::span<const Request* const> requests, Reply& o
   }
   std::vector<RowKey> tokens;
   for (auto* r : requests)
-    if (r->token) tokens.push_back({kOpenFiles, NumberKey(r->parent, r->token)});
+    if (r->token && !readers_.Deadline(r->parent, r->token))
+      tokens.push_back({kOpenFiles, NumberKey(r->parent, r->token)});
   auto s = tables.Prefetch(kInodes, keys, tokens);
   if (!s.ok()) return s;
   Files files(tables, data_, config_.inlined_filesize_upper_limit);

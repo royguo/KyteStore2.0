@@ -26,7 +26,8 @@ class ExtentCache {
  public:
   using Clock = TokenRenewal::Clock;
   using Time = Clock::time_point;
-  static constexpr auto kLifetime = 3 * TokenRenewal::kPoll;
+  static constexpr auto kLifetime = kReaderMappingLifetime;
+  static_assert(kLifetime == 3 * TokenRenewal::kPoll);
   explicit ExtentCache(uint64_t bytes) : files_(bytes) {}
   // The grant comes from the cached CO route. Only a successful NM
   // heartbeat may extend the local deadline, measured from the send time.

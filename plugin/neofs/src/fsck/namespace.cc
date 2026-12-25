@@ -34,6 +34,11 @@ Status Namespace::Pins(Journal& journal) {
   return Scan(journal, kOpenFiles, [&](Inode id, uint64_t token, std::string_view bytes) {
     return Mark(id, false, [&](Node& n) {
       if (!n.file || n.retired || static_cast<uint16_t>(id) != out_.shard) return Corrupt();
+      if (token == kOrphanPin) {
+        if (n.nlink || n.upload || bytes != kOrphanValue) return Corrupt();
+        n.pinned = true;
+        return Status{};
+      }
       uint64_t deadline = 0, peer = 0;
       if (auto s = Expiration(bytes, deadline, !token, &peer); !s.ok()) return s;
       if (!token) {
@@ -136,7 +141,7 @@ Status Namespace::Collect(Journal& journal, const Config& config, const Parents&
       return Corrupt();
     for (const auto& grant : grants.Rows()) {
       Record pin;
-      if (grant.token & kSingleWriterToken) return Corrupt();
+      if ((grant.token & kSingleWriterToken) || grant.token == kOrphanPin) return Corrupt();
       auto status = journal.Rows().Lookup(kOpenFiles, NumberKey(id, grant.token), pin);
       if (status.code == KYTESTORE_NOT_FOUND) return Corrupt();
       if (!status.ok()) return status;

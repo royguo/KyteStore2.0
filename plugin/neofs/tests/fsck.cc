@@ -264,8 +264,20 @@ void CrossShard() {
 }
 
 void Pins() {
+  {
+    // The offline image must explain a zero-link inode even though the
+    // reader that kept it alive existed only in the previous owner's memory.
+    Owner o;
+    o.Call({Op::Create, kRoot, "file", 0, "old"});
+    o.Call({Op::OpenFile, kRoot, "file", 0, {}, kOpenReader});
+    o.Call({Op::Unlink, kRoot, "file"});
+    o.fs.reset();
+    Offline src(o.disk);
+    CHECK(src.Check(Result::Clean).files == 1);
+  }
   Owner o;
-  auto opened = o.Call({Op::OpenFile, kRoot, "open", 0, {}, kOpenCreate | kOpenReader});
+  // A shared writer still owns a durable pin with the exact handle key.
+  auto opened = o.Call({Op::OpenFile, kRoot, "open", 0, {}, kOpenCreate});
   o.Call({Op::Unlink, kRoot, "open"});
   Offline src(o.disk);
   CHECK(src.Check(Result::Clean).files == 1);
@@ -286,8 +298,7 @@ void RetirementGuards() {
     auto id = o.Call({Op::Create, kRoot, "live"}).entries.at(0).inode;
     o.Call({Op::PWrite, kRoot, "live", offset, "kept"});
     OpenToken h;
-    if (damage == Damage::Pinned)
-      CHECK(DecodeHandle(o.Call({Op::OpenFile, kRoot, "live", 0, {}, kOpenReader}).data, h));
+    if (damage == Damage::Pinned) CHECK(DecodeHandle(o.Call({Op::OpenFile, kRoot, "live"}).data, h));
     if (damage == Damage::Linked) o.Call({Op::Link, kRoot, "live", kRoot, "alias"});
     o.Call({Op::Unlink, kRoot, "live"});
     o.fs.reset();

@@ -16,9 +16,10 @@ struct Samples {
   std::vector<int64_t> times;                // Microseconds per user call, including all SDK attempts and failed calls.
   std::vector<int64_t> successes, failures;  // The same timings split by application outcome, in microseconds.
   int64_t gap = 0;                           // Longest interval without a verified result, in microseconds.
-  unsigned sdk_errors = 0;                   // Individual transient responses returned by the SDK.
+  unsigned sdk_errors = 0;                   // Failed SDK attempts, including lost reader pins.
   unsigned retries = 0;                      // New calls issued by the application after backoff.
   unsigned recovered = 0;                    // Logical reads that succeeded on a later attempt.
+  unsigned closed = 0, reopened = 0;         // Explicit descriptor recovery in the handle lane only.
   void Print(int shard, const char* api) {
     CHECK(!times.empty());
     auto p99 = [](auto& v) -> int64_t {
@@ -27,24 +28,28 @@ struct Samples {
       return v[(v.size() * 99 - 1) / 100];
     };
     const auto all = p99(times);
-    std::printf(R"({"event":"reads","sdk_errors":%u,"retries":%u,"recovered":%u,)"
+    std::printf(R"({"event":"reads","sdk_errors":%u,"retries":%u,"recovered":%u,"closed":%u,"reopened":%u,)"
                 "\"shard\":%d,\"api\":\"%s\",\"calls\":%zu,\"errors\":%u,"
                 "\"p50_us\":%ld,\"p99_us\":%ld,\"max_us\":%ld,\"gap_us\":%ld,"
                 "\"ok_p99_us\":%ld,\"error_p99_us\":%ld}\n",
-                sdk_errors, retries, recovered, shard, api, times.size(), static_cast<unsigned>(failures.size()),
-                times[(times.size() - 1) / 2], all, times.back(), gap, p99(successes), p99(failures));
+                sdk_errors, retries, recovered, closed, reopened, shard, api, times.size(),
+                static_cast<unsigned>(failures.size()), times[(times.size() - 1) / 2], all, times.back(), gap,
+                p99(successes), p99(failures));
   }
 };
 
-// Application policy for this experiment only. The three read operations
-// are side-effect free. Never use this loop to replay an ambiguous write.
+// Application policy for these reads only, including explicit reopens
+// of a fixed dataset. Never use this loop to replay an ambiguous write.
 static Status CallerRead(auto read, bool retry, Samples& out, Clock::time_point start, std::mt19937& random) {
   auto s = read();
   if (s.ok()) return s;
   const auto until = start + 15s;
   for (unsigned cap = 50;; cap = std::min(500u, cap * 2)) {
     const auto code = s.code == KYTESTORE_OUTCOME_UNKNOWN ? s.cause_code : s.code;
-    if (code != KYTESTORE_UNAVAILABLE && code != KYTESTORE_IO_TIMEOUT && code != KYTESTORE_DEADLINE_EXCEEDED) OK(s);
+    const bool lost_pin = s.code == KYTESTORE_CLOSED && out.closed > out.reopened;
+    const bool transient =
+        code == KYTESTORE_UNAVAILABLE || code == KYTESTORE_IO_TIMEOUT || code == KYTESTORE_DEADLINE_EXCEEDED;
+    if (!lost_pin && !transient) OK(s);
     ++out.sdk_errors;
     if (!retry || Clock::now() >= until) return s;
     auto delay = std::chrono::milliseconds(std::uniform_int_distribution<unsigned>(cap / 2, cap)(random));
@@ -68,7 +73,7 @@ static std::string Choose(Client& client, uint16_t target) {
   }
 }
 
-// Sample the same live handles before, during and after both grant changes.
+// Keep the SDK alive before, during and after both grant changes.
 // A batch counts as one submission even when the same name occurs twice.
 static void Measure(Client& client, int shard, Clock::time_point start, Clock::time_point end, bool create,
                     bool retry) {
@@ -80,6 +85,7 @@ static void Measure(Client& client, int shard, Clock::time_point start, Clock::t
   }
   FileHandle file;
   OK(client.OpenFile("/", name, file, {.access = FileAccess::kReadOnly}));
+  std::array<Samples, 3> rows;
   std::vector<std::string> names{name, name};
   auto sample = [&](int kind) -> Status {
     if (kind == 0) {
@@ -89,8 +95,29 @@ static void Measure(Client& client, int shard, Clock::time_point start, Clock::t
       return s;
     }
     if (kind == 1) {
+      auto& counts = rows[kind];
+      if (counts.closed > counts.reopened) {
+        // This fixture never replaces the name. Check its original inode
+        // before resuming, even when the preferred NM has returned.
+        FileHandle fresh;
+        auto s = client.OpenFile("/", name, fresh, {.access = FileAccess::kReadOnly});
+        if (!s.ok()) {
+          CHECK(s.code != KYTESTORE_CLOSED);
+          return s;
+        }
+        CHECK(fresh.inode == file.inode && fresh.token != file.token);
+        file = std::move(fresh);
+        ++counts.reopened;
+      }
       auto r = client.PReadAsync(file, 0, 4096).get();
-      if (r.status.ok()) CHECK(r.data == value);
+      if (r.status.ok())
+        CHECK(r.data == value);
+      else
+        CHECK(r.data.empty());
+      if (r.status.code == KYTESTORE_CLOSED) {
+        CHECK(shard == 1);
+        ++counts.closed;
+      }
       return r.status;
     }
     auto r = client.PReadAsync("/", names).get();
@@ -103,7 +130,6 @@ static void Measure(Client& client, int shard, Clock::time_point start, Clock::t
     }
     return r.status;
   };
-  std::array<Samples, 3> rows;
   std::array<std::thread, 3> lanes;
   for (int i = 0; i < 3; ++i)
     lanes[i] = std::thread([&, i] {
@@ -130,6 +156,7 @@ static void Measure(Client& client, int shard, Clock::time_point start, Clock::t
       OK(sample(i));
     });
   for (auto& t : lanes) t.join();
+  CHECK(rows[1].closed == rows[1].reopened);
   OK(client.CloseFile(file));
   rows[0].Print(shard, "ReadFile");
   rows[1].Print(shard, "PReadAsync");
