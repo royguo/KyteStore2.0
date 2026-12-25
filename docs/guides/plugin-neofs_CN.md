@@ -446,6 +446,8 @@ neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --cpus=2 --memory-m
 
 `neofs_mount` 的 [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) 取值为 0–1,000 ms，私有可写挂载点默认 1,000 ms。在可变数据挂载点，设为零或使用 `--allow-other=true` 即关闭这项复用。[不可变数据集模式](#ch10)使用独立的固定策略。此参数不改变 SDK 的 extent 缓存和 Linux 页面校验策略。
 
+挂载参数 `--profile-dispatch` 默认关闭。诊断[小文件读取](#ch16)时可以设为 `true`，正常卸载后查看[分阶段耗时](#ch14)。计时需要额外的时钟采样，请用关闭计时的相同负载验证吞吐。
+
 ### 按负载选择起始配置
 
 以下是试验起点。保持硬件、数据和持久化时机一致，在[独立测试文件系统](#ch16)上比较变更前后相同时间段的表现。若有效吞吐量未提高，尾延迟或恢复耗时却上升，则回退变更。
@@ -1119,6 +1121,12 @@ SDK 最多缓存完整报告 30 秒。`GetSpaceUsage(usage, 0)` 和 `StatFS` 绕
 
 ## 14. 监控与可观测性
 
+### FUSE 请求调度耗时
+
+打开 `--profile-dispatch=true` 后，正常卸载时标准错误流会输出 [`NeoFS dispatch`](../../plugin/neofs/bindings/fuse/dispatch_profile.cc)。`phase` 按接收、处理、等待和回复统计调度线程各阶段的墙钟时间，嵌套操作只计一次。`poll` 包含空闲时间。`capacity` 记录[元数据队列](#ch10)已满时等待完成通知的时间。
+
+`op` 按异步操作累计纳秒数。用各阶段的总时间除以非零的 `jobs` 可得均值。`execute_ns` 包括 SDK 和 RPC，`ordered_min_ns` 是 `ready_ns` 中能确定由回复顺序造成的等待下限。读请求单独统计到回调入口的 `callback_ns` 和回复内核的 `reply_ns`。任务之间可以重叠，不能与调度线程耗时相加。详见[指标定义](../../plugin/neofs/bench/README.md#profile-fuse-dispatch)。
+
 ### 接入 Prometheus 和 Grafana
 
 1. 在每个 NM 上启用可达的回环或内网 IPv4 监听地址。[三台 NM](#ch07) 中第一台使用 `--metrics-ip=10.0.0.11 --metrics-port=9109`。默认端口 0 表示关闭。仅需只读浏览和热力图时才加 `--inspect=on`。限制为管理网络访问。此端口**不提供身份验证**。检查接口会显示名称、路径和存储位置，不返回文件内容或内联字节。也要保护 HTTP 日志。
@@ -1262,6 +1270,7 @@ cat fsck.exit fsck.json
 | --- | --- | --- |
 | 未出现 `NeoFS ready` | 检查 `stage=initialize`、`read_superblock` 和 `peer_open`。核实 CO 种子、MS 就绪状态、命名空间、布局和重复所有者。注册直接返回 `CONFLICT` 可能表示已有在线所有者。 | 原超级块匹配，每个分片有一个就绪所有者。 |
 | `BUSY` 或 RPC P99 偏高 | 检查 SDK 的 `rejected`、`queue_rejected`、`write_rejected`、NM Peer 限流、FIFO 延迟和 WAL 等待数。减少在途调用或批次大小。 | 在同等请求负载下比较完成数、拒绝数和 P99。 |
+| FUSE 并发增加后吞吐不再增长 | 对比调度线程 CPU、`capacity`、`queue_ns`、`ready_ns` 和 NM 耗时。若排队增加，先降低读取并发度。 | 关闭计时并复测文件数/秒和 P99，确认没有拒绝请求。 |
 | 路径仍显示旧大小或旧权限 | 检查挂载 TTL 和 `open_revalidations`。等写入方关闭后重新打开，用 `fstat` 核对。如需轮询，请使用 `--metadata-ttl-ms=0` 重新挂载。 | 通过新描述符核对已发布的 inode、大小及内容。 |
 | `extent_cache_hits` 较多但读慢 | 检查 `data_blob_reads`、`data_blob_bytes`、CS 延迟、客户端 CPU 和网络。对照 `extent_invalidations` 检查 `token_failures`、并发写和所有权变化。将 `data_blob_retries` 与 GC 对照。 | 校验数据、最终状态和吞吐量。另查 NM 的 `page_reads`、`page_hits` 和 `content_ranges`。 |
 | 元数据提交或检查点缓慢 | 比较 `appended_bytes`、`syncs` 和 `sync_us`。同步成功时计算每次成功同步的新增 WAL 字节。单独检查 `collections`、`copied_bytes` 和 `cleaning_us`。 | 缓解存储压力后比较同步耗时和检查点开销。 |
@@ -1480,6 +1489,8 @@ python3 plugin/neofs/bench/training/local.py --with-fuse --files=4096 --file-byt
   --workers=4 --batch-size=8 --epochs=2 --lookup=true >training.jsonl
 ```
 
+在上面的命令中增加 `--profile-dispatch` 并改用 `--epochs=1`，即可同时取得每轮 FUSE 的 `mount_cpu` 和覆盖整个挂载周期的[计时日志](#ch14)。调度线程平均使用的核数为 `dispatcher_ticks / ticks_per_second / (window_ns / 1e9)`，进程总量 `process_ticks` 已包含该线程。已有挂载可将前台进程的 `--mount-pid=PID` 传给 [run.py](../../plugin/neofs/bench/training/run.py)。
+
 省略 `--with-fuse` 可对比原生客户端使用和不使用文件句柄的开销。使用挂载点时，可加上 `--immutable-dataset` 评估固定只读数据集。请分别观察首次读取和重复读取。使用 `--lookup=false` 可跳过每次打开前的显式属性查询。输出中的 `latency_us` 记录各阶段耗时，`nm.rpc_requests_by_op` 记录各类已完成的 NM 请求，`wal.appends` 和 `wal.syncs` 记录合并提交后的日志追加和同步次数。Linux 页缓存命中后可以免去数据读取，句柄操作仍可能访问 NM。普通只读句柄操作不会逐次追加 WAL。解读计数时，要考虑[序列号预留](#ch04)和后台维护的影响。
 
 [测试程序](../../plugin/neofs/bench/training/run.py)计算完整一轮的 NM 计数器增量，等待逐个令牌的关闭确认后再接受样本，包括后台释放的令牌。请将 `nm.nm_stat_nodes` 与 `nm.rpc_requests_by_op.stat_node` 对照，将 `nm.nm_closed_tokens` 与 `nm.rpc_requests_by_op.close` 对照。缺少某个操作键表示该操作次数为零。`nm.rpc_requests` 可能包含后台操作、重定向和续租。报告中请注明挂载模式和 TTL，将这些计数与前台 `latency_us.close` 分开解读。重新打开时，若名称缓存命中且预取布局覆盖读取范围，路径最后一级可能只需一次前台 NM 调用。inode 重定向、缓存未命中或属性变更都可能增加调用。
@@ -1580,6 +1591,7 @@ done
 | Grant / Fence | 租约授予所有者操作权。租约序号区分先后授权，旧消息无法借用新所有者的授权。 |
 | 文件版本 / 分片读授权 / 打开文件的保留记录 | 文件版本用于验证同一 inode 的 Linux 缓存页。分片短期授权用于验证 SDK 缓存的映射和内联数据。打开文件的保留记录维持 inode 的生命周期。普通读者的记录只保存在属主内存中。写租约授权变更。 |
 | [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) | 仅适用于私有可写挂载点。取值 0–1,000 ms，默认 1,000。零关闭[名称和属性的短时复用](#ch10)，不关闭 Linux 页缓存。 |
+| [`--profile-dispatch`](../../plugin/neofs/bindings/fuse/main.cc) | 默认 `false`。设为 `true` 后在正常卸载时报告 [FUSE 各阶段耗时](#ch14)。 |
 | ACK 位置 | Data Blob 中已提交映射的连续前缀末尾。实际追加数据可能超过此位置。 |
 
 ### 状态码与重试决策

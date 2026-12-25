@@ -448,6 +448,8 @@ The [cache budget](../../plugin/neofs/src/resources.cc) covers both extent mappi
 
 For `neofs_mount`, [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) accepts 0–1,000 ms. The default is 1,000 ms for a private writable mount. Zero or `--allow-other=true` disables this reuse on a mutable mount. The [immutable dataset mode](#ch10) has its own fixed policy. Changing this option does not change the SDK extent cache or Linux page validation.
 
+The mount option `--profile-dispatch` defaults to `false`. Set it to `true` for a [small-file read test](#ch16) and inspect the [stage timings](#ch14) after clean unmount. Repeat with profiling disabled to check throughput without the extra clock samples.
+
 ### Starting points by workload
 
 These are trial settings. Keep hardware, data and durability boundaries fixed. Compare the same interval before and after each change on a [disposable filesystem](#ch16). Revert changes that increase tail latency or recovery time without improving useful throughput.
@@ -1121,6 +1123,12 @@ For 1 TiB of dense external file payload, three replicas alone require about 3 T
 
 ## 14. Monitoring and Observability
 
+### FUSE dispatch timing
+
+With `--profile-dispatch=true`, a clean unmount prints [`NeoFS dispatch`](../../plugin/neofs/bindings/fuse/dispatch_profile.cc) to stderr. The `phase` rows split dispatcher wall time across receive, processing, waits and replies, charging nested intervals once. `poll` includes idle time. `capacity` measures time waiting for completion notifications at a full [metadata queue](#ch10).
+
+The `op` rows accumulate nanoseconds per asynchronous operation. Divide a stage total by nonzero `jobs` for the mean. `execute_ns` includes SDK and RPC work. `ordered_min_ns` is the portion of `ready_ns` known to depend on reply order. Reads separate time to callback entry (`callback_ns`) from the kernel reply (`reply_ns`). Jobs can overlap. Keep their times separate from dispatcher intervals. See the [counter definitions](../../plugin/neofs/bench/README.md#profile-fuse-dispatch).
+
 ### Connect Prometheus and Grafana
 
 1. On every NM, enable a reachable loopback or private IPv4 listener. Add `--metrics-ip=10.0.0.11 --metrics-port=9109` on the first of the [three NMs](#ch07). The default port 0 disables it. Add `--inspect=on` only for read-only browsing and the heatmap. Restrict access to the management network. The listener has **no authentication**. Inspection exposes names, paths and storage locations but omits file contents, including inline bytes. Protect HTTP logs as well.
@@ -1264,6 +1272,7 @@ Compare counter deltas over the same workload interval using [`GetClientStats()`
 | --- | --- | --- |
 | No `NeoFS ready` | Check `stage=initialize`, `read_superblock` and `peer_open`. Verify CO seeds, MS readiness, namespace, geometry and duplicate owners. A plain registration `CONFLICT` can mean a live owner. | Match the original superblock and one ready owner per shard. |
 | `BUSY` or high RPC P99 | Check SDK `rejected`, `queue_rejected`, `write_rejected`, NM Peer throttling, FIFO delay and WAL waiters. Reduce outstanding calls or batch size. | Compare completed calls, rejections and P99 at the same offered load. |
+| FUSE throughput levels off | Compare dispatcher CPU, `capacity`, `queue_ns`, `ready_ns` and NM duration. Reduce read concurrency if queues grow. | Disable profiling and recheck files/s, P99 and rejected requests. |
 | A path still reports an old size or mode | Check the mount TTL and `open_revalidations`. Compare `fstat` on a freshly opened descriptor after the writer has closed. If polling matters, remount with `--metadata-ttl-ms=0`. | Compare the published inode, size and content through the new descriptor. |
 | Reads slow despite `extent_cache_hits` | Check `data_blob_reads`, `data_blob_bytes`, CS latency, client CPU and network. For `extent_invalidations` inspect `token_failures`, concurrent writes and ownership. Correlate `data_blob_retries` with GC. | Verify payload, final status and throughput. Check NM `page_reads`, `page_hits` and `content_ranges` separately. |
 | Slow metadata commit or checkpoint | Compare `appended_bytes`, `syncs` and `sync_us`. Use added WAL bytes per successful sync when syncs succeed. Separate `collections`, `copied_bytes` and `cleaning_us`. | Compare sync time and checkpoint cost after relieving storage pressure. |
@@ -1482,6 +1491,8 @@ python3 plugin/neofs/bench/training/local.py --with-fuse --files=4096 --file-byt
   --workers=4 --batch-size=8 --epochs=2 --lookup=true >training.jsonl
 ```
 
+Add `--profile-dispatch` to the example and change to `--epochs=1` for `mount_cpu` per FUSE pass and [timing logs](#ch14) covering the entire mount. Average dispatcher cores equal `dispatcher_ticks / ticks_per_second / (window_ns / 1e9)`. The process total `process_ticks` includes the dispatcher. For an existing mount, pass its foreground `--mount-pid=PID` to [run.py](../../plugin/neofs/bench/training/run.py).
+
 Omit `--with-fuse` for a native comparison with and without file handles. With a mount, add `--immutable-dataset` to evaluate a stable read-only dataset. Compare the first pass with repeated passes separately. Use `--lookup=false` to remove the explicit attribute query before each open. The output includes stage latency in `latency_us`, completed NM handlers in `nm.rpc_requests_by_op` and grouped journal writes in `wal.appends` and `wal.syncs`. A hot Linux page cache can eliminate data reads while handle operations still reach the NM. Ordinary reader operations do not each append to the WAL. Include [sequence reservations](#ch04) and background maintenance when interpreting the counts.
 
 The [runner](../../plugin/neofs/bench/training/run.py) measures the change in NM counters over a complete pass. It waits for individual close acknowledgements, including background releases, before accepting the sample. Read `nm.nm_stat_nodes` alongside `nm.rpc_requests_by_op.stat_node` and `nm.nm_closed_tokens` alongside `nm.rpc_requests_by_op.close`. Missing operation keys indicate zero. `nm.rpc_requests` can include background work, redirects and renewals. Report the mount mode and TTL and keep these counts separate from foreground `latency_us.close`. A cached reopen may need just one foreground NM call for the final component when the layout is covered. A redirected inode, a cache miss or stale attributes can cost more.
@@ -1582,6 +1593,7 @@ If verification fails, stop the rollout and keep both copies. Restart the previo
 | Grant / fence | A lease authorizes one owner. The fence distinguishes successive grants so old messages cannot reuse a newer owner's authority. |
 | File revision / shard read grant / open pin | A revision validates Linux pages for one inode. A short-lived grant validates SDK mappings and inline bytes for a shard. An open pin keeps the inode alive. Ordinary reader pins live in the owner’s memory. A writer lease authorizes mutation. |
 | [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) | Private writable mount only. 0–1,000 ms, default 1,000. Zero disables [temporary name and attribute reuse](#ch10). It does not disable the Linux page cache. |
+| [`--profile-dispatch`](../../plugin/neofs/bindings/fuse/main.cc) | Default `false`. Set `true` to report [FUSE stage timings](#ch14) at clean unmount. |
 | ACK position | End of the contiguous Data Blob prefix whose mappings are committed. A physical append may already extend beyond it. |
 
 ### Status codes and retry decisions

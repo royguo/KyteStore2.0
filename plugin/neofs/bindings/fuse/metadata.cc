@@ -174,6 +174,7 @@ class OpenRequest final : public MetadataRequest {
     file_ = mount.files.extract(mount.files.try_emplace(fi_.fh, mount.client, &mount.writers).first);
   }
 
+  DispatchProfile::Op Operation() const override { return DispatchProfile::kOpen; }
   // Only reader opens are submitted to the asynchronous window.
   bool IndependentReply() const override { return true; }
   int Execute() override {
@@ -291,6 +292,7 @@ static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
 class ReleaseRequest final : public MetadataRequest {
  public:
   ReleaseRequest(fuse_req_t req, Description file) : MetadataRequest(req, file.mapped().Id()), file_(std::move(file)) {}
+  DispatchProfile::Op Operation() const override { return DispatchProfile::kRelease; }
   int Execute() override { return file_.mapped().Close(); }
   void Reply(fuse_req_t req, int error) override {
     // A rejected post never ran Execute. The kernel will not send RELEASE

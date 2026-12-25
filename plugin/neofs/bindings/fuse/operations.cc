@@ -188,14 +188,25 @@ static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_
   mount.reads.Start(file.pending, id);
   int error;
   try {
-    error = file.ReadAsync(offset, size, [req, &file](sdk::ReadResult result) noexcept {
-      auto& window = State(req).reads;
+    auto reply = [req, &file](sdk::ReadResult result, DispatchProfile::Tick submit = 0) noexcept {
+      auto& state = State(req);
+      auto* profile = state.metadata.Profile();
+      auto callback = profile ? DispatchProfile::Now() : 0;
       if (result.status.ok())
         fuse_reply_buf(req, result.data.data(), result.data.size());
       else
         fuse_reply_err(req, Errno(result.status));
-      window.Finish(file.pending);
-    });
+      if (profile) profile->Read(submit, callback, DispatchProfile::Now());
+      state.reads.Finish(file.pending);
+    };
+    // Keep the normal callback small enough for inline storage.
+    if (mount.metadata.Profile()) {
+      error = file.ReadAsync(offset, size, [reply, submit = DispatchProfile::Now()](sdk::ReadResult result) noexcept {
+        reply(std::move(result), submit);
+      });
+    } else {
+      error = file.ReadAsync(offset, size, reply);
+    }
   } catch (...) {
     mount.reads.Finish(file.pending);
     throw;

@@ -90,6 +90,7 @@ int Mount::Run(const char* path) {
           // even when the connection closes before the read finishes.
           writes.Drain();
           reads.Drain();
+          if (auto* profile = metadata.Profile()) profile->Report(stderr);
           const auto stats = client.GetClientStats();
           std::fprintf(stderr,
                        "NeoFS mount metadata_peak=%zu metadata_limit=%zu metadata_submitted=%llu "

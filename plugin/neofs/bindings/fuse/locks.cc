@@ -150,6 +150,7 @@ int Locks::Wait(Mount& mount) {
 }
 
 int Locks::Dispatch(Mount& mount, fuse_session* session) {
+  auto* profile = mount.metadata.Profile();
   fuse_buf buf{};
   pollfd fds[] = {{fuse_session_fd(session), POLLIN, 0}, {mount.metadata.Fd(), POLLIN, 0}};
   // An INTERRUPT can disappear from the kernel queue between poll and
@@ -173,7 +174,11 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
       // Seal any accumulated observations before sleeping. O_NONBLOCK
       // below also ends a short burst immediately on EAGAIN.
       mount.metadata.Flush();
-      auto ready = poll(fds, 2, timeout);
+      int ready;
+      {
+        DispatchProfile::Scope wait(profile, DispatchProfile::kPoll);
+        ready = poll(fds, 2, timeout);
+      }
       if (!ready || (ready < 0 && errno == EINTR)) continue;
       if (ready < 0) {
         status = -errno;
@@ -182,7 +187,11 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
       if (fds[1].revents & POLLIN) mount.metadata.Collect();
       if (!fds[0].revents) continue;
     }
-    auto n = fuse_session_receive_buf(session, &buf);
+    int n;
+    {
+      DispatchProfile::Scope receive(profile, DispatchProfile::kReceive);
+      n = fuse_session_receive_buf(session, &buf);
+    }
     exhausted = n == -EAGAIN;
     if (exhausted || n == -EINTR) {
       mount.metadata.Flush();
@@ -193,6 +202,7 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
       break;
     }
     --remaining;
+    DispatchProfile::Scope process(profile, DispatchProfile::kProcess);
     const auto before = mount.metadata.Submitted();
     fuse_session_process_buf(session, &buf);
     mount.metadata.EndDispatch(before);

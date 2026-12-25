@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "dispatch_profile.h"
 #include "kytestore/cpp/runtime.h"
 #include "neofs/sdk/directory.h"
 #include "neofs/sdk/statistics.h"
@@ -30,6 +31,7 @@ class MetadataRequest {
  public:
   explicit MetadataRequest(fuse_req_t req, fuse_ino_t inode = 0) : req(req), inode(inode) {}
   virtual ~MetadataRequest() = default;
+  virtual DispatchProfile::Op Operation() const { return inode ? DispatchProfile::kGetattr : DispatchProfile::kLookup; }
   virtual int Execute() = 0;                             // SDK coroutine.
   virtual void Reply(fuse_req_t target, int error) = 0;  // Mount dispatcher, including startup failures.
   // Only opt in if reply effects are confined to a known inode and handle.
@@ -40,9 +42,10 @@ class MetadataRequest {
 
  private:
   friend class MetadataWindow;
-  std::vector<fuse_req_t> followers_;  // Separate kernel replies for one directory observation.
-  int result_ = 0;                     // Positive errno on failure.
-  bool ready_ = false;                 // Published under mutex_ after the last SDK access.
+  std::vector<fuse_req_t> followers_;             // Separate kernel replies for one directory observation.
+  int result_ = 0;                                // Positive errno on failure.
+  std::unique_ptr<DispatchProfile::Job> timing_;  // Only on profiled mounts, published with ready_.
+  bool ready_ = false;                            // Published under mutex_ after the last SDK access.
 };
 
 // Run independent RPCs concurrently. Retire in order for the same inode
@@ -50,7 +53,8 @@ class MetadataRequest {
 // never publish an obsolete EOF after a reopen.
 class MetadataWindow {
  public:
-  MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::ClientStats& stats);
+  MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::ClientStats& stats, bool profile = false);
+  DispatchProfile* Profile() const { return profile_.get(); }
   ~MetadataWindow();
   void Submit(std::unique_ptr<MetadataRequest> request);
   bool Staged() const { return staged_ != nullptr; }
@@ -65,7 +69,7 @@ class MetadataWindow {
   uint64_t Merged() const { return merged_; }
   int Fd() const { return wake_; }
   bool Pending() const { return !queue_.empty(); }
-  void Collect();
+  void Collect(DispatchProfile::Phase reason = DispatchProfile::kNotification);
   void Wait(fuse_ino_t inode);
   void Drain();
   size_t Limit() const { return limit_; }
@@ -77,10 +81,11 @@ class MetadataWindow {
   size_t NextReply() const;
   void Post(MetadataRequest* job);
   void Complete(MetadataRequest* request, kytestore_status_t status) noexcept;
-  kytestore::BlobSdkRuntime runtime_;  // Borrow the client's existing pool.
-  const size_t limit_;                 // Bounded by SDK call admission and async queue depth.
-  const int wake_;                     // Polled together with /dev/fuse, single consumer.
-  std::mutex mutex_;                   // Only completion publication. Never held during RPC or FUSE replies.
+  kytestore::BlobSdkRuntime runtime_;         // Borrow the client's existing pool.
+  const size_t limit_;                        // Bounded by SDK call admission and async queue depth.
+  std::unique_ptr<DispatchProfile> profile_;  // Optional totals, reported after all asynchronous replies.
+  const int wake_;                            // Polled together with /dev/fuse, single consumer.
+  std::mutex mutex_;                          // Only completion publication. Never held during RPC or FUSE replies.
   std::deque<std::unique_ptr<MetadataRequest>> queue_;  // Sole owner, touched only by the dispatcher.
   bool notified_ = false;              // One outstanding eventfd write covers all completions until Collect.
   uint64_t wakeups_ = 0;               // Successful writes, protected by mutex_ while jobs are outstanding.

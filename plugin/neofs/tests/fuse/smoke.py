@@ -10,12 +10,20 @@ import time
 
 
 @contextmanager
-def mounted(binary, address, work, env, phase, name, immutable=False, allow_other=False, *, crash=False,
-            cache_extents=None):
+def mounted(*args, **kwargs):
+    with mounted_process(*args, **kwargs) as (directory, _):
+        yield directory
+
+
+@contextmanager
+def mounted_process(binary, address, work, env, phase, name, immutable=False, allow_other=False, *, crash=False,
+                    cache_extents=None, profile_dispatch=False):
     directory = work / name
     directory.mkdir(exist_ok=True)
     target = f"~/{name}" if phase == "write" else str(directory)
     args = [binary, f"--coordinator={address}", "--cpus=2", "--memory-mib=256", f"--mount-target={target}"]
+    if profile_dispatch:
+        args.append("--profile-dispatch=true")
     if cache_extents is not None:
         args.append(f"--cache-extents={cache_extents}")
     if allow_other:
@@ -30,7 +38,7 @@ def mounted(binary, address, work, env, phase, name, immutable=False, allow_othe
                 if proc.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("NeoFS mount failed. Check /dev/fuse and fusermount3 permissions.")
                 time.sleep(.05)
-            yield directory
+            yield directory, proc.pid
             if crash:
                 # Keep the test's file description open while the FUSE
                 # process disappears. No FLUSH or RELEASE can reach NM.
@@ -82,7 +90,8 @@ def check_mount(binary, probe, address, work, env):
 
     check("seed", address)
     for phase in ("write", "remount", "immutable"):
-        with mounted(binary, address, work, env, phase, "mnt", phase == "immutable") as directory:
+        with mounted(binary, address, work, env, phase, "mnt", phase == "immutable",
+                     profile_dispatch=phase == "remount") as directory:
             check(phase, directory)
             if phase == "write":
                 check_local(directory)
@@ -99,6 +108,18 @@ def check_mount(binary, probe, address, work, env):
                 check_fio(binary, address, directory, env)
             if phase == "remount":
                 verify_attributes(directory)
+        log = (work / f"mount-{phase}.log").read_text(errors="replace")
+        if phase == "remount":
+            assert re.search(r"NeoFS dispatch phase=receive calls=[1-9]", log)
+            assert re.search(r"NeoFS dispatch op=read jobs=[1-9]", log)
+            assert re.search(r"NeoFS dispatch op=open jobs=[1-9]", log)
+            submitted = int(re.search(r"metadata_submitted=(\d+)", log)[1])
+            assert sum(map(int, re.findall(r"NeoFS dispatch op=\w+ jobs=\d+ replies=(\d+)", log))) == submitted
+            for ready, ordered in re.findall(r"ready_ns=(\d+) ordered_min_ns=(\d+)", log):
+                assert int(ordered) <= int(ready)
+            print("TEST dispatch timings account for remount metadata and reads PASS", flush=True)
+        else:
+            assert "NeoFS dispatch " not in log
     check("verify", address)
     # An ordinary Shared writer may outlive the last write by hours.
     # Retire the append stream without revoking the open description.
