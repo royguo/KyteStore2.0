@@ -1,6 +1,7 @@
 #include "index/advisory_locks.h"
 
 #include "index/filesystem.h"
+#include "index/lease_record.h"
 
 namespace neofs {
 Status FileSystem::RecoverLocks() {
@@ -95,7 +96,18 @@ Status FileSystem::LockFile(const Request& r, Reply& out) {
     if (image == before) return {};
     s = t.Put(kFileLocks, id, 0, std::move(image));
   }
+  // A durable lock must always have a durable description with the same
+  // identity. A query, conflict or unlock never promotes a volatile reader.
+  auto until = readers_.Deadline(id, r.token);
+  if (until && request.range.type != sdk::LockType::kUnlock) {
+    Encoder e;
+    e.U64(until);
+    if (s.ok()) s = t.Put(kOpenFiles, id, r.token, std::move(e.bytes));
+  } else {
+    until = 0;
+  }
   if (s.ok()) s = t.Stage(config_.capacity);
+  if (s.ok() && until) readers_.Remove(id, r.token);
   if (s.ok() && !exists) locks_.insert(id);
   return s;
 }

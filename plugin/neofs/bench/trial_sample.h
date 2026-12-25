@@ -25,7 +25,7 @@ static void Require(bool ok, const char* stage, int code = 0) {
     std::exit(1);
   }
 }
-static void Check(const Status& s, const char* stage) { Require(s.ok(), stage, s.code); }
+[[maybe_unused]] static void Check(const Status& s, const char* stage) { Require(s.ok(), stage, s.code); }
 
 struct Sample {
   uint64_t ops = 0, bytes = 0, total_us = 0, calls = 0, max_us = 0;  // Logical completions, bytes and caller latency.

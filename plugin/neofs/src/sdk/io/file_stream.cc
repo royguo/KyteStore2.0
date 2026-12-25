@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 
+#include "format/reader_proof.h"
 #include "neofs/sdk/stream.h"
 #include "sdk/client_impl.h"
 
@@ -11,6 +13,7 @@ Status Invalid() { return {KYTESTORE_INVALID_ARGUMENT, {}}; }
 }  // namespace
 
 struct FileStream::State {
+  using Clock = std::chrono::steady_clock;
   State(Client& owner, bool input)
       : client(owner), reading(input), window(owner.impl_->input_budget), output(owner.impl_->output_budget) {}
 
@@ -24,6 +27,7 @@ struct FileStream::State {
   internal::StreamReservation window;  // Charge retained input to the client.
   std::string ahead;                   // Descriptor cursor is at the end of this window.
   uint64_t fence = 0;                  // Grant that supplied the retained read-ahead bytes.
+  Clock::time_point until{};           // Bound reuse across recovery on the same grant.
   size_t consumed = 0;                 // First unread byte of the window.
   internal::WriteBuffer output;        // Prefix not yet sent to the descriptor.
   bool buffered = false;               // Preserve the first barrier failure after buffered acceptance.
@@ -46,7 +50,9 @@ struct FileStream::State {
   }
   uint64_t Grant() const { return client.impl_->ops.ReadFence(file.inode); }
   Status CheckWindow() {
-    if (Remaining() && (!fence || fence != Grant())) return Rewind();
+    if (!Remaining()) return {};
+    if (client.impl_->ops.ReaderClosed({file.inode, file.token})) return Closed();
+    if (!fence || fence != Grant() || Clock::now() >= until) return Rewind();
     return {};
   }
   Status Submit(std::string_view bytes) {
@@ -143,6 +149,7 @@ Status FileStream::Read(uint32_t length, std::string& data) {
   std::string next;
   // Keep the old tail and both cursor positions intact on a failed refill.
   const auto before = cached ? f.fence : prefetch ? f.Grant() : 0;
+  const auto sent = State::Clock::now();
   auto s = f.client.ReadStream(f.file, prefetch ? target : needed, next, f.limit);
   if (!s.ok()) {
     f.window.Resize(charge);
@@ -165,6 +172,7 @@ Status FileStream::Read(uint32_t length, std::string& data) {
     data.assign(f.ahead, f.consumed, cached);
     data.append(next.data(), needed);
     f.fence = before;
+    f.until = sent + kReaderMappingLifetime;
     f.ahead = std::move(next);
     f.consumed = needed;
   }

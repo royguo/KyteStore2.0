@@ -79,6 +79,7 @@ static void SharedLockFanout() {
   Owner o;
   using sdk::LockType;
   auto writer = OpenLease(o, kOpenCreate);
+  const auto unlocked = OpenLease(o, kOpenReader);
   auto record = [&](OpenToken file, uint64_t owner, LockType type, kytestore_status_t code) {
     auto r = ByLease(file, Op::SetLock, locks::Encode({type, false, owner, 0, INT64_MAX}));
     r.sender = 1;
@@ -90,6 +91,7 @@ static void SharedLockFanout() {
     record(pins.back(), i + 1, LockType::kRead, KYTESTORE_OK);
   }
   o.Restart();
+  o.Call(ByLease(unlocked, Op::RenewFile), KYTESTORE_CLOSED);
   record(writer, 500, LockType::kWrite, KYTESTORE_CONFLICT);
   for (size_t i = 1; i < pins.size(); ++i) o.Call(ByLease(pins[i], Op::CloseFile));
   record(writer, 500, LockType::kWrite, KYTESTORE_CONFLICT);
@@ -105,7 +107,7 @@ static void AdvisoryLocks() {
   Owner o;
   const auto a = OpenLease(o, kOpenCreate);
   const auto b = OpenLease(o, 0);
-  const auto reader = OpenLease(o, kOpenReader);
+  const auto ungranted = OpenLease(o, kOpenReader);
   auto operation = [&](OpenToken h, uint64_t peer, const AdvisoryLock& lock, Op op,
                        kytestore_status_t expected = KYTESTORE_OK) {
     auto r = ByLease(h, op, locks::Encode(lock));
@@ -117,8 +119,9 @@ static void AdvisoryLocks() {
   const AdvisoryLock exclusive{LockType::kWrite, true};
   operation(a, 1, first, Op::SetLock);
   operation(a, 1, exclusive, Op::SetLock);
-  operation(reader, 2, first, Op::SetLock, KYTESTORE_INVALID_ARGUMENT);
-  operation(reader, 2, shared, Op::SetLock, KYTESTORE_CONFLICT);
+  operation(ungranted, 2, first, Op::SetLock, KYTESTORE_INVALID_ARGUMENT);
+  operation(ungranted, 2, shared, Op::SetLock, KYTESTORE_CONFLICT);
+  operation(ungranted, 2, shared, Op::GetLock);
   o.Restart();
   operation(b, 2, exclusive, Op::SetLock, KYTESTORE_CONFLICT);
   AdvisoryLock conflict;
@@ -127,6 +130,9 @@ static void AdvisoryLocks() {
   auto unlock = shared;
   unlock.type = LockType::kUnlock;
   operation(b, 1, unlock, Op::SetLock);
+  // Only a granted lock promotes a plain reader to a durable pin.
+  operation(ungranted, 2, shared, Op::SetLock, KYTESTORE_CLOSED);
+  const auto reader = OpenLease(o, kOpenReader);
   operation(reader, 2, shared, Op::SetLock);
   operation(b, 2, shared, Op::SetLock);
   operation(a, 1, first, Op::SetLock, KYTESTORE_CONFLICT);
@@ -326,6 +332,7 @@ static void WriterAdmission() {
   fake.token &= ~kReadOnlyPin;
   o.Call(ByLease(fake, Op::Append, "x"), KYTESTORE_CLOSED);
   o.Restart();
+  o.Call(ByLease(reader, Op::Lookup), KYTESTORE_CLOSED);
   auto before = o.fs->Counters().syncs;
   for (auto flags : {0u, kOpenTruncate, kOpenSingleWriter, kOpenAtEnd, kOpenCreate | kOpenReplace,
                      kOpenCreate | kOpenReplace | kOpenSingleWriter})
@@ -353,12 +360,17 @@ static void WriterAdmission() {
   o.Call({Op::OpenFile, kRoot, "file", 0, {}, kOpenSingleWriter | kOpenCreate | kOpenReplace}, KYTESTORE_BUSY);
   o.Call(ByLease(b, Op::CloseFile));
   const auto next = OpenLease(o, kOpenSingleWriter);
+  const auto fresh = OpenLease(o, kOpenReader);
+  CHECK(fresh.inode == reader.inode && fresh.token != reader.token);
   o.Call(ByLease(next, Op::Append, "!"));
   auto read = ByLease(reader, Op::PRead);
   read.limit = 12;
+  o.Call(read, KYTESTORE_CLOSED);
+  o.Call(ByLease(reader, Op::CloseFile), KYTESTORE_CLOSED);
+  read.token = fresh.token;
   CHECK(o.Call(read).data == "original!");
   o.Call(ByLease(next, Op::CloseFile));
-  o.Call(ByLease(reader, Op::CloseFile));
+  o.Call(ByLease(fresh, Op::CloseFile));
 }
 
 static void MountWriterPins() {
@@ -405,6 +417,7 @@ static void MountWriterPins() {
   call(a, 42, Op::RenewFile, 0, KYTESTORE_CLOSED);
   call(a, 42, Op::CloseFile, 0, KYTESTORE_CLOSED);
   o.Restart();
+  call(reader, 41, Op::RenewFile, 0, KYTESTORE_CLOSED);
   call(b, 42, Op::OpenFile, 0, KYTESTORE_BUSY);
   call(b, 42, Op::OpenFile, kOpenSingleWriter, KYTESTORE_BUSY);
   call(other, 41, Op::OpenFile, kOpenSingleWriter, KYTESTORE_BUSY);
@@ -506,7 +519,6 @@ static void WriterRecovery() {
   o.Call({Op::GetWriterLease, kRoot, "dir"}, KYTESTORE_INVALID_ARGUMENT);
   auto writer = OpenLease(o, kOpenCreate | kOpenSingleWriter);
   o.Call({Op::Link, kRoot, "file", kRoot, "alias"});
-  auto reader = OpenLease(o, kOpenReader);
   o.Call(ByLease(writer, Op::Append, "committed"));
   auto before = o.Stat("file");
   ++o.now;
@@ -517,10 +529,12 @@ static void WriterRecovery() {
   o.Call(ByLease(writer, Op::RenewFile));
   o.Restart();
   CHECK(Inspect(o).grant == observed.grant && Inspect(o).remaining_ms == kFileLeaseMs);
+  const auto prior = OpenLease(o, kOpenReader);
   const auto syncs = o.fs->Counters().syncs;
   o.Call(recover);
   o.Call(recover);
   CHECK(o.fs->Counters().syncs == syncs + 1);
+  o.Call(ByLease(prior, Op::Lookup));
   o.Restart();
   auto closed = Inspect(o, "alias");
   CHECK(!closed.grant && !closed.remaining_ms && closed.inode == writer.inode);
@@ -530,9 +544,11 @@ static void WriterRecovery() {
     o.Call(ByLease(writer, op, op == Op::Append || op == Op::PWrite ? "bad" : ""), KYTESTORE_CLOSED);
   Request renew{Op::RenewFile, writer.inode};
   renew.direct = true;
-  renew.batch = {{EncodeHandle(writer)}, {EncodeHandle(reader)}};
+  const auto reader = OpenLease(o, kOpenReader);
+  renew.batch = {{EncodeHandle(writer)}, {EncodeHandle(prior)}, {EncodeHandle(reader)}};
   auto result = o.Call(renew);
-  CHECK(result.results[0].status.code == KYTESTORE_CLOSED && result.results[1].status.ok());
+  CHECK(result.results.size() == 3 && result.results[0].status.code == KYTESTORE_CLOSED &&
+        result.results[1].status.code == KYTESTORE_CLOSED && result.results[2].status.ok());
   auto read = ByLease(reader, Op::PRead);
   read.limit = 32;
   CHECK(o.Call(read).data == "committed");

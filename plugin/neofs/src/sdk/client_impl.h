@@ -58,14 +58,14 @@ class Client::Impl {
     }
     return s;
   }
-  enum class Use { Metadata, Read, Write };
+  enum class Use { Metadata, Read, Write, Close };
   Status Check(const FileHandle& h, Use use = Use::Metadata) const {
     if (!info.filesystem_id) return Error(KYTESTORE_CLOSED);
     const auto& state = h.state_;
     if (!state || state->file->cluster != info.cluster_id || state->file->filesystem != info.filesystem_id ||
         state->file->key.inode != h.inode || state->file->key.token != h.token)
       return {KYTESTORE_INVALID_ARGUMENT, "invalid file handle for this filesystem"};
-    if (state->closed) return Error(KYTESTORE_CLOSED);
+    if (state->closed || (use != Use::Close && ops.ReaderClosed(state->file->key))) return Error(KYTESTORE_CLOSED);
     if ((use == Use::Write && state->file->access == FileAccess::kReadOnly) ||
         (use == Use::Read && state->file->access == FileAccess::kWriteOnly))
       return {KYTESTORE_INVALID_ARGUMENT, "operation conflicts with file access mode"};

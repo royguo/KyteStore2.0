@@ -17,9 +17,9 @@ static void Eventually(auto condition, std::chrono::seconds timeout = 10s) {
     std::this_thread::sleep_for(50ms);
   }
 }
-static std::string Path(Client& client, uint16_t shard) {
+static std::string Path(Client& client, uint16_t shard, const char* prefix = "token-test-") {
   for (int i = 0;; ++i) {
-    auto name = "token-test-" + std::to_string(i);
+    auto name = prefix + std::to_string(i);
     uint16_t home;
     OK(client.ShardFor("/", name, home));
     if (home == shard) return "/" + name;
@@ -217,6 +217,31 @@ static void CheckRestart(std::string endpoint, const std::filesystem::path& work
   OK(a.CreateFile(neighbor, entry));
   OK(a.PWrite(neighbor, 0, original));
   OK(reader.OpenFile(path, pin, {.access = FileAccess::kReadOnly}));
+  // Replace across shards, then unlink the moved file. Each inode is
+  // retained only by a reader. Only the source owner will be restarted.
+  const auto source = Path(a, 0, "pin-source-"), moved = Path(a, 1, "pin-moved-");
+  const std::string prior(kMaxFileBytes, 'U');
+  OK(b.CreateFile(source, entry, prior));
+  OK(b.CreateFile(moved, entry, "victim"));
+  FileHandle orphan, victim;
+  OK(reader.OpenFile(source, orphan, {.access = FileAccess::kReadOnly}));
+  OK(reader.OpenFile(moved, victim, {.access = FileAccess::kReadOnly}));
+  OK(b.Rename(source, moved, RenameMode::kReplace));
+  FileInfo old_info;
+  OK(reader.FStat(victim, old_info));
+  CHECK(old_info.inode == victim.inode && !old_info.nlink);
+  OK(reader.FStat(orphan, old_info));
+  CHECK(old_info.inode == orphan.inode && old_info.nlink == 1);
+  OK(b.Unlink(moved));
+  Entry rebound;
+  OK(b.CreateFile(source, rebound, "recreated"));
+  CHECK(rebound.inode != orphan.inode);
+  OK(reader.RenewFile(orphan));
+  OK(reader.FStat(orphan, old_info));
+  CHECK(old_info.inode == orphan.inode && !old_info.nlink);
+  auto saved = reader.PReadAsync(orphan, 0, kMaxFileBytes).get();
+  OK(saved.status);
+  CHECK(saved.data == prior);
   WriterLeaseInfo lease;
   OK(a.GetWriterLease(path, lease));
   CHECK(lease.active && lease.exclusive);
@@ -272,6 +297,26 @@ static void CheckRestart(std::string endpoint, const std::filesystem::path& work
   // The first independent reader requires a published mapping. The next
   // overwrite below separately exercises timer publication without a barrier.
   OK(b.FSync(next));
+  // A fresh owner cannot authenticate either volatile descriptor, even
+  // if the name still exists or a different file now occupies that name.
+  CHECK(reader.PRead(pin, 0, 4096, data).code == KYTESTORE_CLOSED);
+  CHECK(reader.CloseFile(pin).code == KYTESTORE_CLOSED);
+  auto lost = reader.PReadAsync(orphan, 0, kMaxFileBytes).get();
+  CHECK(lost.status.code == KYTESTORE_CLOSED && lost.data.empty());
+  CHECK(reader.FStat(orphan, old_info).code == KYTESTORE_CLOSED);
+  CHECK(reader.CloseFile(orphan).code == KYTESTORE_CLOSED);
+  OK(reader.RenewFile(victim));
+  OK(reader.PRead(victim, 0, kMaxFileBytes, data));
+  CHECK(data == "victim");
+  OK(reader.CloseFile(victim));
+  FileHandle fresh;
+  OK(reader.OpenFile(source, fresh, {.access = FileAccess::kReadOnly}));
+  CHECK(fresh.inode == rebound.inode);
+  OK(reader.PRead(fresh, 0, kMaxFileBytes, data));
+  CHECK(data == "recreated");
+  OK(reader.CloseFile(fresh));
+  OK(b.Unlink(source));
+  OK(reader.OpenFile(path, pin, {.access = FileAccess::kReadOnly}));
   OK(reader.PRead(pin, 0, 4096, data));
   CHECK(data == replacement.substr(0, 4096));
   warm(pin, 'B');

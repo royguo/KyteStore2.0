@@ -149,7 +149,9 @@ struct FileHandle::State {
     // Only the final descriptor may release the lease. Leave it usable
     // for reconciliation if the owner cannot confirm the outcome.
     Status s;
-    if (file->descriptors == 1)
+    if (ops.ReaderClosed(file->key))
+      s = Error(KYTESTORE_CLOSED);
+    else if (file->descriptors == 1)
       s = ops.CloseFile(file->key);
     else
       s = ops.Flush(file->key);

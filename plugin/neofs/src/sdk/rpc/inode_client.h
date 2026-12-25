@@ -74,6 +74,7 @@ class InodeClient {
   Status FStat(OpenToken handle, FileInfo& out, sdk::InodeAttributes* fields = nullptr) const;
   Status RenewFile(OpenToken handle) const;
   std::shared_ptr<void> Track(OpenToken key, std::chrono::steady_clock::time_point sent) const;
+  bool ReaderClosed(OpenToken handle) const;
   Status Flush(OpenToken handle) const;
   Status CloseFile(OpenToken handle) const;
   Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;

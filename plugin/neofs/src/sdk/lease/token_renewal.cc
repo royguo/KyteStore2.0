@@ -4,6 +4,8 @@
 #include <array>
 #include <cstdio>
 
+#include "protocol.h"
+
 namespace neofs::sdk::internal {
 TokenRenewal::~TokenRenewal() {
   {
@@ -33,16 +35,21 @@ TokenRenewal::Ticket::~Ticket() {
     if (!failed && s->retire) s->retire({key.first, key.second});
   }
 }
-std::shared_ptr<void> TokenRenewal::Track(OpenToken key, Time sent) {
+static bool ReaderPin(OpenToken key) { return (key.token & kReadOnlyPin) && !IsWritePin(key.token); }
+std::shared_ptr<void> TokenRenewal::Track(OpenToken key, Time sent, bool automatic) {
+  if (!automatic && !ReaderPin(key)) return {};
   auto ticket = std::make_shared<Ticket>();
   std::lock_guard lock(state_->mutex);
   // Dup shares an existing ticket. A second registration must never
   // replace a live token or leave an extra wakeup for the same open.
-  auto [it, inserted] = state_->active.try_emplace(
-      Key{key.inode, key.token}, Open{Schedule::kAbsent, KYTESTORE_OK, sent + Milliseconds(kFileLeaseMs)});
+  // Manual readers share terminal rejections across Dup. They never become
+  // eligible for a cached mapping or a background renewal.
+  const auto expires = automatic ? sent + Milliseconds(kFileLeaseMs) : Time::min();
+  auto [it, inserted] =
+      state_->active.try_emplace(Key{key.inode, key.token}, Open{Schedule::kAbsent, KYTESTORE_OK, expires});
   if (!inserted) return {};
   // Neither network delay nor a retry can extend the advertised lifetime.
-  const auto next = sent + period_;
+  const auto next = automatic ? sent + period_ : Time::max();
   const auto earlier = next < state_->schedule.Next();
   // If the heap allocation fails, destruction runs after lock release
   // and removes the unqueued entry through the normal close path.
@@ -56,6 +63,38 @@ bool TokenRenewal::Live(OpenToken key) const {
   std::lock_guard lock(state_->mutex);
   auto it = state_->active.find({key.inode, key.token});
   return it != state_->active.end() && Clock::now() < it->second.expires;
+}
+bool TokenRenewal::ReaderClosed(OpenToken key) const { return ReaderPin(key) && Failure(key) == KYTESTORE_CLOSED; }
+void TokenRenewal::ObserveReply(const Request& r, kytestore_status_t code, const Reply& reply) {
+  // Only a decoded NM reply is authoritative. A transport or Blob CLOSED
+  // says nothing about an open file. A batch rejects individual rows.
+  if (!r.direct) return;
+  OpenToken key{r.parent, r.token};
+  if (code == KYTESTORE_CLOSED && ReaderPin(key)) Fail(key, code);
+  if (!r.handle_ranges || code != KYTESTORE_OK || reply.results.size() != r.batch.size()) return;
+  for (size_t i = 0; i < reply.results.size(); ++i)
+    if (reply.results[i].status.code == KYTESTORE_CLOSED && DecodeHandle(r.batch[i].name, key) && ReaderPin(key))
+      Fail(key, KYTESTORE_CLOSED);
+}
+Status TokenRenewal::CheckRead(const Request& r, Reply& reply) const {
+  // A cache hit or Blob fetch can complete after a concurrent rejection.
+  // Keep independent successful reads in the same async group intact.
+  if (!r.direct || !state_->failures.load()) return {};
+  if (ReaderClosed({r.parent, r.token})) {
+    reply = {};
+    return Error(KYTESTORE_CLOSED);
+  }
+  if (r.handle_ranges && reply.results.size() == r.batch.size()) {
+    for (size_t i = 0; i < reply.results.size(); ++i) {
+      OpenToken key;
+      auto& row = reply.results[i];
+      if (row.status.ok() && DecodeHandle(r.batch[i].name, key) && ReaderClosed(key)) {
+        row = {};
+        row.status = Error(KYTESTORE_CLOSED);
+      }
+    }
+  }
+  return {};
 }
 void TokenRenewal::Fail(OpenToken key, kytestore_status_t code) {
   if (!code) return;
@@ -188,7 +227,7 @@ void TokenRenewal::Sync(uint16_t shard, const std::vector<Key>& keys) {
     for (size_t j = 0; j < count; ++j) {
       Key key{batch[j].inode, batch[j].token};
       auto it = state.active.find(key);
-      // Publication can fail while this RPC is in flight. A late reply
+      // An open can fail while this RPC is in flight. A late reply
       // cannot revive that grant or attach its error to a replacement.
       // There is one synchronous dispatch round at a time. A replacement
       // registration is queued and cannot have been taken by this round.

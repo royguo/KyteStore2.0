@@ -10,11 +10,14 @@ import time
 
 
 @contextmanager
-def mounted(binary, address, work, env, phase, name, immutable=False, allow_other=False, *, crash=False):
+def mounted(binary, address, work, env, phase, name, immutable=False, allow_other=False, *, crash=False,
+            cache_extents=None):
     directory = work / name
     directory.mkdir(exist_ok=True)
     target = f"~/{name}" if phase == "write" else str(directory)
     args = [binary, f"--coordinator={address}", "--cpus=2", "--memory-mib=256", f"--mount-target={target}"]
+    if cache_extents is not None:
+        args.append(f"--cache-extents={cache_extents}")
     if allow_other:
         args.append("--allow-other=true")
     if immutable:

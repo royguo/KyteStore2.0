@@ -44,6 +44,15 @@ Status FileSystem::DropLink(Tables& t, Inode id, uint64_t transaction) {
   if (!f.nlink) return InvalidRetirement();
   if (auto status = TouchLinks(t, id); !status.ok()) return status;
   if (--f.nlink) return files.Store(id, f);
+  // A last unlink must protect volatile readers before any writer-specific
+  // early return or inline removal. The one marker shares the name edit,
+  // including its participant receipt on a cross-shard replacement.
+  // Keep Prepare and Apply identical even if a reader opens, closes or
+  // loses its lease between them. Non-data nodes can never have a reader.
+  if (!f.NonData() && (transaction || readers_.Protects(id))) {
+    s = t.Put(kOpenFiles, id, kOrphanPin, std::string(kOrphanValue));
+    if (!s.ok()) return s;
+  }
   // Revoke a native exclusive writer, preserving mount-pinned descriptions.
   // A failed preview cannot change the live hint.
   if (single_writers_.contains(id)) {
@@ -66,14 +75,17 @@ Status FileSystem::DropLink(Tables& t, Inode id, uint64_t transaction) {
 
 // Only the last name or last lease can retire an inode. Keep the zero count
 // durable while pinned. Large files enter the queue with the same atomic edit.
-Status FileSystem::TryRetire(Tables& t, Inode id, File& f) {
+Status FileSystem::TryRetire(Tables& t, Inode id, File& f, bool orphan) {
   if (f.nlink) return InvalidRetirement();
   Files files(t, data_, config_.inlined_filesize_upper_limit);
   std::vector<std::pair<uint64_t, std::string>> handles;
   auto s = t.Scan(kOpenFiles, id, 0, handles, 1);
   if (!s.ok()) return s;
   if (handles.empty()) {
-    if (f.size <= kInlineUnlinkLimit) return files.Remove(id, f);
+    // A single expiration batch can release many orphans. Leave multi-block
+    // extents to the bounded, restartable reaper instead of expanding all
+    // their mapping deletions into the same WAL frame.
+    if (f.size <= (orphan ? kMaxFileBytes : kInlineUnlinkLimit)) return files.Remove(id, f);
     Encoder e;
     e.U64(f.size);
     s = t.Put(kRetiredFiles, id, 0, std::move(e.bytes));

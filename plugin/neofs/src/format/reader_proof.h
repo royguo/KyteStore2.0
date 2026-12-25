@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <span>
 
 #include "codec.h"
 #include "index/placement.h"
 
 namespace neofs {
+// Both the SDK proof deadline and the new owner's retirement barrier use this bound.
+inline constexpr auto kReaderMappingLifetime = std::chrono::milliseconds(3000);
 inline constexpr size_t kReaderProofBytes = 2 + 8 + 8 + 8;  // Shard, immutable head, confirmed length.
 inline constexpr uint32_t kRenewReader = 1;                 // Return the fixed-size reader proof with a writer renewal.
 inline constexpr uint32_t kRenewChanges = 2;  // Include the previous proof and request exact invalidations.

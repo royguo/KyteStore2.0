@@ -134,7 +134,7 @@ Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& ou
   if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return impl_->At(parent, [&](Inode id) {
     // Allocate the cursor before the mutation. Publish it to the caller
-    // only after the owner has durably granted a valid token.
+    // only after the owner has granted a valid token.
     auto state = std::make_shared<FileHandle::State>(impl_->info, options);
     const auto sent = std::chrono::steady_clock::now();
     auto s = impl_->ops.OpenFile(id, name, state->file->key, options, mode == OpenMode::Replace,
@@ -193,7 +193,7 @@ Status Client::RenewFile(const FileHandle& h) const {
   return s.ok() ? impl_->ops.RenewFile(h.state_->file->key) : s;
 }
 Status Client::CloseFile(const FileHandle& h) const {
-  auto s = impl_->Check(h);
+  auto s = impl_->Check(h, Impl::Use::Close);
   return s.ok() ? h.state_->Close(impl_->ops) : s;
 }
 Status Client::FStat(const FileHandle& h, FileInfo& out, InodeAttributes* fields) const {

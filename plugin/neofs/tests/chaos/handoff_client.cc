@@ -1,5 +1,5 @@
-// Keep the writer, reader, their handles and an independent CO observer
-// alive across every handoff. Python controls processes, not SDK state.
+// Keep the writer, reader and independent CO observer alive across every
+// handoff. The application explicitly replaces each lost read-only handle.
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -207,8 +207,13 @@ static void Run(const char* endpoint, bool cold) {
     OK(reader.GetWriterLease(path, observed));
     CHECK(observed.active && observed.exclusive && observed.lease_id == original.lease_id);
     CHECK(hit(other, 6));
-    // This is the first read of this handle since the switch. A peer
-    // that discarded its old grant cannot serve it from the old mapping.
+    // The old grant cannot serve even a hot extent. Only the application
+    // may rebind the name, and a fresh pin must learn its own mapping.
+    auto stale_read = reader.PReadAsync(pin, 0, kMaxFileBytes).get();
+    CHECK(stale_read.status.code == KYTESTORE_CLOSED && stale_read.data.empty());
+    CHECK(reader.CloseFile(pin).code == KYTESTORE_CLOSED);
+    OK(reader.OpenFile(path, pin, {.access = FileAccess::kReadOnly}));
+    CHECK(pin.inode == w.inode);
     CHECK(!hit(pin, step - 1));
     FileHandle rival;
     CHECK(reader.OpenFile(path, rival, {.writer_mode = WriterMode::kExclusive}).code == KYTESTORE_BUSY);
@@ -235,9 +240,12 @@ static void Run(const char* endpoint, bool cold) {
       lookup.Deliver();
       auto result = old_read.get();
       CHECK(result.status.code == KYTESTORE_UNAVAILABLE && result.data.empty());
-      // The application owns the next attempt. The old response must
-      // neither populate the cache nor escape through the read handle.
+      // The delayed reply did not populate the cache or revive the pin.
       auto retried = delayed.PReadAsync(old, 0, kMaxFileBytes).get();
+      CHECK(retried.status.code == KYTESTORE_CLOSED && retried.data.empty());
+      CHECK(delayed.CloseFile(old).code == KYTESTORE_CLOSED);
+      OK(delayed.OpenFile(path, old, {.access = FileAccess::kReadOnly}));
+      retried = delayed.PReadAsync(old, 0, kMaxFileBytes).get();
       OK(retried.status);
       CHECK(retried.data == Value(1).substr(0, kMaxFileBytes));
       OK(reader.ReadFile(pending, bytes));
@@ -261,6 +269,11 @@ static void Run(const char* endpoint, bool cold) {
       uint64_t pos;
       OK(refill.GetPos(pos));
       CHECK(pos == 1 && refill_bytes == "untouched");
+      CHECK(refill.Read(4096, refill_bytes).code == KYTESTORE_CLOSED);
+      CHECK(refill_bytes == "untouched");
+      CHECK(refill.Close().code == KYTESTORE_CLOSED);
+      OK(refill.Open(delayed, path, 4096, 4096));
+      OK(refill.Seek(pos));
       OK(refill.Read(4096, refill_bytes));
       OK(refill.GetPos(pos));
       CHECK(pos == 4097 && refill_bytes == std::string(4096, 'C'));
@@ -273,11 +286,19 @@ static void Run(const char* endpoint, bool cold) {
       CHECK(bytes == Value(step) || bytes == Value(step - 1));
       return bytes == Value(step);
     });
-    // The read-ahead cursor and the extent cache must both follow the
-    // new grant. A cached prefix from the old owner cannot be replayed.
+    // A cached prefix from the old owner must not escape. Resume from
+    // the last delivered offset only after explicitly reopening the file.
+    uint64_t cursor;
+    OK(buffered.GetPos(cursor));
+    CHECK(cursor == step);
+    bytes = "untouched";
+    CHECK(buffered.Read(1, bytes).code == KYTESTORE_CLOSED);
+    CHECK(bytes == "untouched");
+    CHECK(buffered.Close().code == KYTESTORE_CLOSED);
+    OK(buffered.Open(reader, path, 4096, 4096));
+    OK(buffered.Seek(cursor));
     OK(buffered.Read(1, bytes));
     CHECK(bytes == std::string(1, static_cast<char>('A' + step)));
-    uint64_t cursor;
     OK(buffered.GetPos(cursor));
     CHECK(cursor == 1 + step);
     CHECK(reader.ReadFile(stale, bytes).code == KYTESTORE_NOT_FOUND);

@@ -771,7 +771,7 @@ static void RenewalCancellation() {
 
 static void RenewalRevocation() {
   ExtentCache cache(4096);
-  const OpenToken h{65536, 11};
+  const OpenToken h{65536, kReadOnlyPin | 11};
   std::promise<void> retired;
   std::atomic<int> calls{0};
   TokenRenewal leases(
@@ -799,13 +799,84 @@ static void RenewalRevocation() {
   CHECK(probe().hit);
   OK(leases.Start(OneWorker()));
   CHECK(retired.get_future().wait_for(3s) == std::future_status::ready);
-  CHECK(leases.Failure(h) == KYTESTORE_CLOSED && !leases.Live(h));
+  CHECK(leases.ReaderClosed(h) && !leases.Live(h));
   cache.Learn(0, miss, r, mapped, 65536, leases);
   ClientStats stats;
   cache.Statistics(stats);
   CHECK(stats.extent_cache_bytes == 0 && !probe().hit);
   pin.reset();
   CHECK(leases.Failure(h) == KYTESTORE_OK);
+}
+
+static void ReaderRejection() {
+  ExtentCache cache(4096);
+  TokenRenewal leases({}, 1s, {}, 1s, [&](OpenToken h) { cache.Release(h); });
+  const OpenToken old{65536, kReadOnlyPin | 7}, fresh{65536, kReadOnlyPin | 8};
+  auto pin = leases.Track(old), duplicate = pin, other = leases.Track(fresh);
+  Request r{Op::PRead, old.inode, "_", 0, {}, 4096};
+  r.direct = true;
+  r.token = old.token;
+  Reply mapped, hit;
+  mapped.mapping_proof = Proof(0, 1);
+  mapped.extents = {{0, 4096, 0, 1, 100, kDataHeader, 4096}};
+  CHECK(cache.Confirm(0, 1, cache.Begin(0, 1), mapped.mapping_proof, Clock::now()));
+  auto probe = [&] { return cache.Probe(0, 1, r, leases, hit); };
+  auto pending = probe();
+  cache.Learn(0, pending, r, mapped, 65536, leases);
+  CHECK(probe().hit);
+
+  // In-place recovery changes the head even with the same route and WAL end.
+  auto poll = cache.Begin(0, 1);
+  Encoder next;
+  ReaderProof{0, 1, 3, 1}.Encode(next);
+  CHECK(cache.Confirm(0, 1, poll, next.bytes, Clock::now()));
+  CHECK(!cache.Confirm(0, 1, poll, mapped.mapping_proof, Clock::now()));
+  cache.Learn(0, pending, r, mapped, 65536, leases);
+  CHECK(!probe().hit);
+  mapped.mapping_proof = next.bytes;
+  r.token = fresh.token;
+  cache.Learn(0, probe(), r, mapped, 65536, leases);
+  CHECK(probe().hit);
+
+  // A delayed read and close for the old open cannot affect its replacement.
+  Request batch{Op::ReadRanges};
+  batch.direct = batch.handle_ranges = true;
+  batch.batch = {{EncodeHandle(fresh), RangeSpec(0, 1)}, {EncodeHandle(old), RangeSpec(0, 1)}};
+  Reply reply;
+  reply.results.resize(2);
+  reply.results[1].status = Error(KYTESTORE_CLOSED);
+  leases.ObserveReply(batch, KYTESTORE_UNAVAILABLE, reply);
+  CHECK(leases.Live(old));
+  leases.ObserveReply(batch, KYTESTORE_OK, reply);
+  pin.reset();
+  CHECK(leases.ReaderClosed(old) && !leases.Live(old) && leases.Live(fresh) && probe().hit);
+  reply.results[0].data = "a";
+  reply.results[1] = {{}, {}, "b"};
+  OK(leases.CheckRead(batch, reply));
+  CHECK(reply.results[0].status.ok() && reply.results[0].data == "a");
+  CHECK(reply.results[1].status.code == KYTESTORE_CLOSED && reply.results[1].data.empty());
+  r.token = old.token;
+  Reply late;
+  late.data = "old";
+  CHECK(leases.CheckRead(r, late).code == KYTESTORE_CLOSED && late.data.empty());
+  r.op = Op::CloseFile;
+  leases.ObserveReply(r, KYTESTORE_CLOSED, {});
+  duplicate.reset();
+  CHECK(!leases.ReaderClosed(old) && leases.Live(fresh));
+  r.token = fresh.token;
+  leases.ObserveReply(r, KYTESTORE_CLOSED, {});
+  CHECK(leases.ReaderClosed(fresh));
+  ClientStats stats;
+  cache.Statistics(stats);
+  CHECK(stats.extent_cache_bytes == 0);
+
+  const OpenToken manual{65536, kReadOnlyPin | 9};
+  auto explicit_renewal = leases.Track(manual, Clock::now(), false);
+  CHECK(explicit_renewal && !leases.Live(manual) && !leases.ReaderClosed(manual));
+  r.op = Op::RenewFile;
+  r.token = manual.token;
+  leases.ObserveReply(r, KYTESTORE_CLOSED, {});
+  CHECK(leases.ReaderClosed(manual));
 }
 
 static void Polling() {
@@ -848,5 +919,6 @@ int main() {
   neofs::test::Polling();
   neofs::test::RenewalCancellation();
   neofs::test::RenewalRevocation();
+  neofs::test::ReaderRejection();
   neofs::test::FailedGrant();
 }

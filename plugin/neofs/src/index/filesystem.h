@@ -7,6 +7,7 @@
 #include "gc/cleaner.h"
 #include "index/directory.h"
 #include "index/directory_transaction/intents.h"
+#include "lease/readers.h"
 
 namespace neofs {
 namespace inspection {
@@ -27,6 +28,9 @@ class FileSystem final : public Directory {
     time_ = &time;
   }
   Status Open(PublishedPrefix expected = {});
+  void DrainPreviousMappings() {
+    if (journal_.Counters().replay_bytes) readers_.DrainMappings();
+  }
   const auto& PendingAtOpen() const { return recovery_; }
   // Only the FIFO leader may check this. A transaction needs its own
   // prepare/apply/release commands to keep making progress.
@@ -69,7 +73,7 @@ class FileSystem final : public Directory {
   Status Link(const Request&);
   Status AddLink(Tables&, Inode);
   Status DropLink(Tables&, Inode, uint64_t transaction = 0);
-  Status TryRetire(Tables&, Inode, File&);
+  Status TryRetire(Tables&, Inode, File&, bool orphan = false);
   Status ReapFile(bool& changed);
   Status Maintain(bool force, Reply& out, ChangedInodes* published);
   uint64_t Now() const;
@@ -84,6 +88,8 @@ class FileSystem final : public Directory {
   // Negative lookup for path writes. Only single-writer inodes need a slot.
   // The lease rows own expiry and recovery, including pending FIFO edits.
   folly::F14ValueSet<Inode> single_writers_;
+  lease::Readers readers_;                     // Volatile pins are discarded on every owner reconstruction.
+  uint64_t reader_next_ = 0, reader_end_ = 0;  // Unissued suffix of the current reserved token range.
   Status InspectWriters(Tables&, Inode, const Request&, Reply&);
   Status ReleaseLease(Tables&, Inode, uint64_t token);
   Status CheckOpen(Tables&, Inode, uint64_t token, uint64_t sender = 0);

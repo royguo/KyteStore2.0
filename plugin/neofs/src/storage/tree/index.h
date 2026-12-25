@@ -43,6 +43,8 @@ class Index {
   using Frame = kytestore::tree::PreparedCommit;
   // With an output frame, the caller must Write and Complete a nonempty
   // frame before exposing the result. The index-only trial completes inline.
+  // Even a group with no row edits must publish a reserved token range.
+  void ReserveSequence() { reserve_sequence_ = true; }
   Status Commit(uint64_t next, InodeUsage usage, uint32_t mutations, Frame* prepared = nullptr);
   Status Write(Frame frame) { return tree_->CommitPrepared(std::move(frame)); }
   void Complete(uint32_t mutations);
@@ -65,6 +67,7 @@ class Index {
   std::unique_ptr<kytestore::tree::Tree> tree_;    // Sole metadata WAL and page directory.
   kytestore::tree::WriteBatch group_;              // Successful edits awaiting one data barrier.
   std::optional<kytestore::tree::ReadView> view_;  // Lazily constructed when another operation follows a Stage.
+  bool reserve_sequence_ = false;                  // Clear only after the frame has been accepted.
   size_t applied_ = 0;                             // Number of pending edits reflected in view_.
   size_t pending_bytes_ = 0;                       // Admission estimate before changing grouped state.
   std::map<SegmentId, bool> catalog_;              // Deletes take effect only after a confirmed commit.

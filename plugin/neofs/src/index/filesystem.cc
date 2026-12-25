@@ -263,7 +263,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     }
   }
   if (r.token) {
-    if (r.op == Op::PRead || r.op == Op::Lookup || r.op == Op::SeekExtent) {
+    if ((r.op == Op::PRead || r.op == Op::Lookup || r.op == Op::SeekExtent) && !readers_.Deadline(id, r.token)) {
       // Both keys are known before the first read. A gather still checks
       // the lease before using any address from the inode.
       auto inode = NumberKey(id);

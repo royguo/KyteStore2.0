@@ -1354,6 +1354,74 @@ static void InterruptCommit(Memory& disk, bool durable) {
   }
 }
 
+static Request ReaderRequest(OpenToken h, Op op) {
+  Request r{op, h.inode, "_"};
+  r.direct = true;
+  r.token = h.token;
+  if (op == Op::PRead) r.limit = 3;
+  return r;
+}
+
+// The first read-only open reserves sequence numbers. Interrupt either
+// before append or after Sync and lose the reply to the entire reservation.
+static void InterruptedReaderReservation() {
+  for (bool durable : {false, true}) {
+    Memory disk;
+    Service service({}, disk);
+    OK(service.Start(1, {}));
+    const auto id = Call(service, File(Op::Create, "old")).entries.at(0).inode;
+    const OpenToken tentative{id, kReadOnlyPin | (Sequence(id) + 1)};
+    Request open{Op::OpenFile, kRoot, "sample", 0, {}, kOpenReader};
+    InterruptCommit(disk, durable);
+    // Call also checks that the failure reply contains no handle.
+    Call(service, open, KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(service.Healthy());
+    Call(service, ReaderRequest(tentative, Op::PRead), KYTESTORE_CLOSED);
+    Call(service, ReaderRequest(tentative, Op::RenewFile), KYTESTORE_CLOSED);
+    OpenToken retry;
+    CHECK(DecodeHandle(Call(service, open).data, retry) && retry.inode == id);
+    if (durable) CHECK(retry.token > tentative.token);
+    CHECK(Call(service, ReaderRequest(retry, Op::PRead)).data == "old");
+    Call(service, ReaderRequest(retry, Op::CloseFile));
+  }
+}
+
+// Dropping the last name and protecting its open inode share one WAL edit.
+// In-place recovery discards the reader in both possible durable outcomes.
+static void InterruptedReaderUnlink() {
+  for (bool durable : {false, true}) {
+    Memory disk;
+    Service service({}, disk);
+    OK(service.Start(1, {}));
+    const auto id = Call(service, File(Op::Create, std::string(kMaxFileBytes, 'x'))).entries.at(0).inode;
+    Request open{Op::OpenFile, kRoot, "sample", 0, {}, kOpenReader};
+    OpenToken stale, fresh;
+    CHECK(DecodeHandle(Call(service, open).data, stale) && stale.inode == id);
+    const auto head = disk.active;
+    const auto drop = File(Op::Unlink, RemovalGuard(id));
+    InterruptCommit(disk, durable);
+    Call(service, drop, KYTESTORE_OUTCOME_UNKNOWN);
+    CHECK(service.Healthy() && disk.active != head);
+    Stats usage;
+    CHECK(DecodeStats(Call(service, {Op::Stats}).data, usage));
+    CHECK(usage.file_count == (durable ? 0u : 1u) && usage.data_live_bytes == kMaxFileBytes + kDataHeader);
+    if (durable) {
+      Call(service, File(Op::Lookup), KYTESTORE_NOT_FOUND);
+      // The orphan marker can never stand in for an open description.
+      for (auto op : {Op::PRead, Op::RenewFile, Op::CloseFile})
+        Call(service, ReaderRequest({id, kOrphanPin}, op), KYTESTORE_CLOSED);
+      Call(service, File(Op::Create, "new"));
+      Call(service, drop, KYTESTORE_CONFLICT);
+    }
+    const auto entry = Call(service, File(Op::Lookup)).entries.at(0);
+    CHECK(entry.nlink == 1 && (entry.inode != id) == durable);
+    CHECK(DecodeHandle(Call(service, open).data, fresh) && fresh.inode == entry.inode && fresh.token != stale.token);
+    for (auto op : {Op::PRead, Op::RenewFile, Op::CloseFile}) Call(service, ReaderRequest(stale, op), KYTESTORE_CLOSED);
+    CHECK(Call(service, ReaderRequest(fresh, Op::PRead)).data == (durable ? "new" : "xxx"));
+    Call(service, ReaderRequest(fresh, Op::CloseFile));
+  }
+}
+
 // Interrupt one local commit spanning two directories. Never disclose the
 // tentative per-item replies, including the rejected conflicting name.
 static void InterruptedFileMoves() {
@@ -2340,7 +2408,9 @@ static void ReopenRevision() {
   auto updated = open(owner);
   CHECK(updated != old && updated == open(owner));
   disk.faults.append_error = Error(KYTESTORE_CLOSED);
-  Call(owner, {Op::OpenFile, kRoot, "a", 0, {}, flags}, KYTESTORE_OUTCOME_UNKNOWN);
+  // A read-only reopen and close leave the fault for the next durable edit.
+  CHECK(open(owner) == updated);
+  Call(owner, {Op::OpenFile, kRoot, "a"}, KYTESTORE_OUTCOME_UNKNOWN);
   auto recovered = open(owner);
   CHECK(!recovered.SameHead(updated));
   owner.Stop();
@@ -2605,6 +2675,8 @@ int main() {
   ClosedBatchWriter();
   LostReplicaDuringCommit();
   MetaserverOutageBeforeRenewal();
+  InterruptedReaderReservation();
+  InterruptedReaderUnlink();
   InterruptedDirectoryMove();
   InterruptedFileMoves();
   InterruptedIngest();

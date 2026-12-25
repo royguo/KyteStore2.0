@@ -2,7 +2,7 @@
 
 namespace neofs::metadata {
 Status Index::Commit(uint64_t next, InodeUsage usage, uint32_t mutations, Frame* prepared) {
-  if (group_.Changes().empty()) return {};  // Includes an exact, already durable retry.
+  if (group_.Changes().empty() && !reserve_sequence_) return {};  // Includes an exact, already durable retry.
   Encoder e;
   e.U64(next);
   e.U64(usage.files);
@@ -25,6 +25,7 @@ Status Index::Commit(uint64_t next, InodeUsage usage, uint32_t mutations, Frame*
   } else if (auto s = tree_->Commit(group_); !s.ok()) {
     return s;
   }
+  reserve_sequence_ = false;
   ClearGroup();
   if (!prepared) Complete(mutations);
   return {};

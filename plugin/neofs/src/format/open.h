@@ -37,9 +37,10 @@ inline constexpr uint32_t kOpenMask =
 // only 47 bits. Untagged tokens, including older opens, are shared writers.
 // Ordering places every writer before every reader within one inode's lease range.
 inline constexpr uint64_t kSingleWriterToken = uint64_t{1} << 62;
-// This durable descriptor pin keeps an unlinked inode reachable. It does
-// not authorize the SDK to reuse a location. Reader grants are volatile.
+// Ordinary read descriptions live in the owner FIFO until promoted by a lock.
+// Sequence zero in this range is an internal zero-link inode marker, never a grant.
 inline constexpr uint64_t kReadOnlyPin = uint64_t{1} << 63;
+inline constexpr uint64_t kOrphanPin = kReadOnlyPin;
 // Keep descriptor pins above the complete writer scan. Like plain readers,
 // these keys never authorize a range mutation or a deferred publication.
 inline constexpr uint64_t kWritePin = kReadOnlyPin | (uint64_t{1} << 61);

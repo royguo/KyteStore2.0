@@ -73,6 +73,9 @@ static void Lifecycle() {
   owner.Call({Op::Symlink, kRoot, "moved", 0, "original"});
   owner.Call({Op::ReadLink, kRoot, "moved", link.inode}, KYTESTORE_CLOSED);
   owner.Call({Op::Unlink, kRoot, "moved"});
+  // A recently fenced owner may have cached data handles but never
+  // descriptors for symlinks or special nodes. Neither admits nlink=0.
+  owner.fs->DrainPreviousMappings();
   owner.Call({Op::Unlink, kRoot, "long"});
   owner.Restart();
   CHECK(owner.Call({Op::Read, kRoot, "original"}).data == "preserved");
@@ -98,6 +101,7 @@ static void SpecialFiles() {
     owner.Restart();
     auto after = owner.Stat("alias");
     CHECK(after.special == spec && after.inode == created.inode && after.nlink == 1);
+    owner.fs->DrainPreviousMappings();
     owner.Call({Op::Unlink, kRoot, "alias"});
     auto invalid = args;
     invalid.destination = UINT64_MAX;

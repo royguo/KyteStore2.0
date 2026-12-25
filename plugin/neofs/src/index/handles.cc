@@ -110,18 +110,25 @@ Status FileSystem::RenewBatch(const Request& request, Reply& reply) {
   // leaves together. A closed or expired slot cannot recreate its token
   // or prevent renewal of a live neighbor in this same publication.
   Tables t(journal_);
+  std::vector<OpenToken> handles;
   std::vector<Position> keys;
   for (const auto& item : request.batch) {
-    OpenToken key;
-    if (!DecodeHandle(item.name, key)) return Error(KYTESTORE_INVALID_ARGUMENT);
-    keys.push_back(NumberKey(key.inode, key.token));
+    auto& key = handles.emplace_back();
+    if (!DecodeHandle(item.name, key) || key.token == kOrphanPin) return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (!readers_.Deadline(key.inode, key.token)) keys.push_back(NumberKey(key.inode, key.token));
   }
-  auto s = t.Prefetch(kOpenFiles, keys);
+  auto s = keys.empty() ? Status{} : t.Prefetch(kOpenFiles, keys);
   if (!s.ok()) return s;
   auto now = Now();
   const auto deadline = Deadline(now);
   std::vector<BatchResult> rows;
-  for (const auto& key : keys) {
+  size_t stored = 0;
+  for (const auto& h : handles) {
+    if (auto until = readers_.Deadline(h.inode, h.token)) {
+      rows.push_back({now < until ? Status{} : Error(KYTESTORE_CLOSED), {}});
+      continue;
+    }
+    const auto& key = keys[stored++];
     const Record* row;
     s = t.Fetch(kOpenFiles, key, row);
     if (!s.ok()) return s;
@@ -139,11 +146,20 @@ Status FileSystem::RenewBatch(const Request& request, Reply& reply) {
       rows.emplace_back();
     }
   }
-  s = t.Stage(config_.capacity);
-  if (s.ok()) reply.results = std::move(rows);
+  // A mixed renewal must pass durable admission before extending memory leases.
+  if (!keys.empty()) s = t.Stage(config_.capacity);
+  if (s.ok()) {
+    for (size_t i = 0; i < handles.size(); ++i) {
+      const auto& h = handles[i];
+      if (rows[i].status.ok() && readers_.Deadline(h.inode, h.token)) readers_.Renew(h.inode, h.token, now);
+    }
+    reply.results = std::move(rows);
+  }
   return s;
 }
 Status FileSystem::CheckOpen(Tables& t, Inode id, uint64_t token, uint64_t sender) {
+  if (token == kOrphanPin) return Error(KYTESTORE_CLOSED);
+  if (auto deadline = readers_.Deadline(id, token)) return Now() < deadline ? Status{} : Error(KYTESTORE_CLOSED);
   std::string bytes;
   auto s = t.Get(kOpenFiles, id, token, bytes);
   if (!s.ok()) return s.code == KYTESTORE_NOT_FOUND ? Error(KYTESTORE_CLOSED) : s;
@@ -160,9 +176,15 @@ Status FileSystem::Close(Tables& t, Inode inode, uint64_t token) {
   // Lease expiry (including the hidden upload token) releases a pin, never a name.
   File f;
   if (s.ok()) s = Files(t, data_, config_.inlined_filesize_upper_limit).Load(inode, f);
-  return s.ok() && !f.nlink ? TryRetire(t, inode, f) : s;
+  if (s.ok() && token == kOrphanPin && (f.nlink || f.NonData())) return Corrupt();
+  return s.ok() && !f.nlink ? TryRetire(t, inode, f, token == kOrphanPin) : s;
 }
 Status FileSystem::ReleaseLease(Tables& t, Inode inode, uint64_t token) {
+  if (readers_.Deadline(inode, token)) {
+    readers_.Remove(inode, token);
+    // An unlinked file already has an orphan marker. Maintenance owns reclamation.
+    return {};
+  }
   auto s = Close(t, inode, token);
   if (s.ok()) s = t.Stage(config_.capacity);
   if (s.ok() && (token & kSingleWriterToken)) single_writers_.erase(inode);
@@ -170,6 +192,10 @@ Status FileSystem::ReleaseLease(Tables& t, Inode inode, uint64_t token) {
 }
 Status FileSystem::UpdateLease(Tables& t, Inode id, uint64_t token, uint64_t peer) {
   if (!token) return Error(KYTESTORE_NO_SPACE);
+  if (readers_.Deadline(id, token)) {
+    readers_.Renew(id, token, Now());
+    return {};
+  }
   auto s = t.Put(kOpenFiles, id, token, Deadline(Now(), (token & kSingleWriterToken) || IsWritePin(token) ? peer : 0));
   return s.ok() ? t.Stage(config_.capacity) : s;
 }
@@ -180,6 +206,27 @@ Status FileSystem::Grant(Tables& t, Inode id, uint64_t sequence, uint32_t flags,
   // No sequence is consumed if admission fails. The owner holds the
   // response until the commit covering the entire group is durable.
   if (!sequence || sequence >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
+  if (LeaseTag(flags) == kReadOnlyPin) {
+    // O_CREAT can include a new inode (sequence is then one past it).
+    // Only stage that edit. Opening an existing file normally writes nothing.
+    if (sequence != journal_.Next()) {
+      if (auto s = t.Stage(config_.capacity); !s.ok()) return s;
+      journal_.AdvanceTo(sequence);
+    }
+    if (reader_next_ == reader_end_) {
+      // The FIFO withholds its replies until the durable high watermark
+      // covers this range. A replacement owner skips its entire unused tail.
+      constexpr uint64_t kRange = 65536;
+      reader_next_ = sequence;
+      reader_end_ = std::min(sequence + kRange, kSequenceLimit);
+      journal_.AdvanceTo(reader_end_);
+      journal_.Rows().ReserveSequence();
+    }
+    const uint64_t token = kReadOnlyPin | reader_next_++;
+    readers_.Add(id, token, Now());
+    out.data = EncodeHandle({id, token}, eof);
+    return {};
+  }
   const auto token = sequence | LeaseTag(flags);
   auto s = UpdateLease(t, id, token, peer);
   if (!s.ok()) return s;
@@ -212,29 +259,43 @@ Status FileSystem::Expire(bool& changed) {
   if (!s.ok()) return s;
   Position next;
   const auto now = Now();
+  readers_.Expire(now);
   std::vector<std::pair<Inode, uint64_t>> expired;
   // Never borrow the page across another cache access.
   for (auto& [key, r] : rows) {
     next = key;
-    uint64_t deadline, peer = 0;
-    s = Expiration(r.data, deadline, NumberAt(key.name, 9) == 0, &peer);
-    if (!s.ok()) return s;
     const auto token = NumberAt(key.name, 9);
-    if (deadline <= now && (IsWritePin(token) || !DrainWriter(peer))) expired.emplace_back(key.rank, token);
+    if (token == kOrphanPin) {
+      if (r.data != kOrphanValue) return Corrupt();
+      if (!readers_.Protects(key.rank)) expired.emplace_back(key.rank, token);
+    } else {
+      uint64_t deadline, peer = 0;
+      s = Expiration(r.data, deadline, token == 0, &peer);
+      if (!s.ok()) return s;
+      if (deadline <= now && (IsWritePin(token) || !DrainWriter(peer))) expired.emplace_back(key.rank, token);
+    }
     if (expired.size() == 16) break;
   }
   if (rows.size() < kScanRows && expired.size() < 16) next = {};
-  if (!expired.empty()) {
+  while (!expired.empty()) {
     Tables t(journal_);
     for (auto [id, token] : expired) {
       s = Close(t, id, token);
       if (!s.ok()) return s;
     }
     s = t.Stage(config_.capacity);
+    // The expiration cursor advances only over an admitted prefix. A
+    // crowded segment can still make progress on a smaller private edit.
+    if (s.code == KYTESTORE_NO_SPACE && expired.size() > 1) {
+      expired.resize(expired.size() / 2);
+      next = NumberKey(expired.back().first, expired.back().second);
+      continue;
+    }
     if (!s.ok()) return s;
     for (auto [id, token] : expired)
       if (token & kSingleWriterToken) single_writers_.erase(id);
     changed = true;
+    break;
   }
   expiration_cursor_ = std::move(next);
   return {};

@@ -257,7 +257,7 @@ std::string EncodeReply(const Reply& reply, kytestore_status_t status, bool reus
 Status DecodeReply(std::string_view bytes, Reply& reply, size_t max_items = kMaxBatch, bool ranges = false,
                    bool allow_extents = false, uint32_t reader_proof = 0);
 inline bool ValidHandle(OpenToken handle, uint16_t shards) {
-  return handle.token && Sequence(handle.inode) && !IsStriped(handle.inode) &&
+  return handle.token && handle.token != kOrphanPin && Sequence(handle.inode) && !IsStriped(handle.inode) &&
          static_cast<uint16_t>(handle.inode) < shards;
 }
 // Only kOpenAtEnd appends the size. All queued reads and renewals use the original token.
