@@ -78,6 +78,7 @@ static void ForgetMany(fuse_req_t req, size_t count, fuse_forget_data* rows) {
 }
 static void GetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   auto& mount = State(req);
+  if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
   ++mount.getattr;
   FileInfo info;
   const auto file = fi ? mount.files.find(fi->fh) : mount.files.end();
@@ -101,6 +102,7 @@ static int ChangeFile(File& file, const struct stat& attr, int mask) {
   return file.SetModificationTime(time.tv_sec * 1000 + ms);
 }
 static void SetAttr(fuse_req_t req, fuse_ino_t id, struct stat* attr, int mask, fuse_file_info* fi) {
+  if (int error = State(req).writers.Publish(id)) return (void)fuse_reply_err(req, error);
   if (State(req).inode_attributes && !(mask & FUSE_SET_ATTR_SIZE)) {
     if (int error = SetFields(req, id, *attr, mask)) return (void)fuse_reply_err(req, error);
     return GetAttr(req, id, fi);
@@ -121,7 +123,7 @@ static void SetAttr(fuse_req_t req, fuse_ino_t id, struct stat* attr, int mask, 
     auto node = mount.nodes.find(id);
     if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
     if (node->second.directory != DirectoryHandle{}) return (void)fuse_reply_err(req, EOPNOTSUPP);
-    File temp(mount.client);
+    File temp(mount.client, &mount.writers);
     error = temp.Open(node->second.parent, node->second.name, id, resize ? O_WRONLY : O_RDONLY);
     if (!error) {
       error = ChangeFile(temp, *attr, mask);
@@ -133,7 +135,8 @@ static void SetAttr(fuse_req_t req, fuse_ino_t id, struct stat* attr, int mask, 
   GetAttr(req, id, fi);
 }
 
-static void Seek(fuse_req_t req, fuse_ino_t, off_t offset, int whence, fuse_file_info* fi) {
+static void Seek(fuse_req_t req, fuse_ino_t id, off_t offset, int whence, fuse_file_info* fi) {
+  if (int error = State(req).writers.Publish(id)) return (void)fuse_reply_err(req, error);
   int64_t found;
   int error = State(req).files.at(fi->fh).SeekExtent(offset, whence, found);
   if (error) return (void)fuse_reply_err(req, error);
@@ -144,8 +147,11 @@ static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   auto& mount = State(req);
   auto node = mount.nodes.find(id);
   if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
+  // Reopen can invalidate all Linux pages. Publish the local writer before
+  // obtaining the revision, even when this open refers to a hard link.
+  if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
   fi->fh = mount.next_handle++;
-  auto file = mount.files.try_emplace(fi->fh, mount.client).first;
+  auto file = mount.files.try_emplace(fi->fh, mount.client, &mount.writers).first;
   if (!mount.immutable) mount.reads.WaitInode(id);
   const bool validate = !mount.immutable && (fi->flags & O_ACCMODE) == O_RDONLY;
   ReaderProof revision;
@@ -172,7 +178,7 @@ static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t m
   if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
   mount.ConfigureFile(*fi);
   fi->fh = mount.next_handle++;
-  auto file = mount.files.try_emplace(fi->fh, mount.client).first;
+  auto file = mount.files.try_emplace(fi->fh, mount.client, &mount.writers).first;
   auto error = file->second.Create(node->second.directory, name, fi->flags, Creation(req, mode));
   FileInfo info;
   sdk::InodeAttributes fields;
@@ -196,6 +202,7 @@ static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t m
 }
 static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_file_info* fi) {
   auto& mount = State(req);
+  if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
   auto& file = mount.files.at(fi->fh);
   ++mount.read_calls;
   mount.read_bytes += size;
@@ -241,13 +248,14 @@ static void Write(fuse_req_t req, fuse_ino_t id, const char* data, size_t size, 
   try {
     // MAP_SHARED dirty pages are always positioned writes, even on an
     // O_APPEND pin. Hand off the borrowed bytes before the next receive.
-    error = file.SubmitWrite(offset, {data, size}, fi->writepage, [req, id, size, &file, &mount](int result) noexcept {
-      if (result)
-        fuse_reply_err(req, file.WriteResult(result));
-      else
-        fuse_reply_write(req, size);
-      mount.writes.Finish(id);
-    });
+    error = file.SubmitWrite(offset, {data, size}, fi->writepage, fi->flags,
+                             [req, id, size, page = fi->writepage, &file, &mount](int result) noexcept {
+                               if (result)
+                                 fuse_reply_err(req, file.WriteResult(result, page));
+                               else
+                                 fuse_reply_write(req, size);
+                               mount.writes.Finish(id);
+                             });
   } catch (const std::bad_alloc&) {
     error = ENOMEM;
   } catch (...) {
@@ -282,10 +290,11 @@ static void Allocate(fuse_req_t req, fuse_ino_t, int mode, off_t offset, off_t l
   State(req).reads.WaitInode(State(req).files.at(fi->fh).Id());
   fuse_reply_err(req, State(req).files.at(fi->fh).Allocate(offset, length, action));
 }
-static void CopyRange(fuse_req_t req, fuse_ino_t, off_t from, fuse_file_info* input, fuse_ino_t, off_t to,
+static void CopyRange(fuse_req_t req, fuse_ino_t id, off_t from, fuse_file_info* input, fuse_ino_t, off_t to,
                       fuse_file_info* output, size_t size, int flags) {
   if (flags) return (void)fuse_reply_err(req, EINVAL);
   auto& files = State(req).files;
+  if (int error = State(req).writers.Publish(id)) return (void)fuse_reply_err(req, error);
   size_t copied;
   auto& target = files.at(output->fh);
   State(req).writes.Wait(target.Id());
@@ -303,8 +312,11 @@ static void Flush(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   const int unlock = mount.locks.Flush(mount, id, *fi);
   fuse_reply_err(req, error ? error : unlock);
 }
-static void Sync(fuse_req_t req, fuse_ino_t, int data_only, fuse_file_info* fi) {
+static void Sync(fuse_req_t req, fuse_ino_t id, int data_only, fuse_file_info* fi) {
   auto& file = State(req).files.at(fi->fh);
+  if (file.ReadOnly()) {
+    if (int error = State(req).writers.Publish(id)) return (void)fuse_reply_err(req, error);
+  }
   fuse_reply_err(req, file.Barrier(file.Sync(data_only != 0)));
 }
 static void Release(fuse_req_t req, fuse_ino_t, fuse_file_info* fi) {

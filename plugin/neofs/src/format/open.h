@@ -1,5 +1,6 @@
 #pragma once
 
+#include "index/placement.h"
 #include "model.h"
 
 namespace neofs {
@@ -25,7 +26,10 @@ inline constexpr uint32_t kOpenSingleWriter = 1u << 6;
 // Read-only reopen. The inode owner appends a fixed-size page-cache
 // revision to the handle only after the FIFO group has committed.
 inline constexpr uint32_t kOpenRevision = 1u << 7;
-inline constexpr uint32_t kOpenLeaseMask = kOpenReader | kOpenSingleWriter;
+// A writable mount description pins the inode without excluding a writer.
+// Only its original peer may use it to request a separate data lease.
+inline constexpr uint32_t kOpenWritePin = 1u << 8;
+inline constexpr uint32_t kOpenLeaseMask = kOpenReader | kOpenSingleWriter | kOpenWritePin;
 inline constexpr uint32_t kOpenMask =
     kOpenCreate | kOpenExclusive | kOpenTruncate | kOpenReplace | kOpenAtEnd | kOpenLeaseMask | kOpenRevision;
 
@@ -36,11 +40,17 @@ inline constexpr uint64_t kSingleWriterToken = uint64_t{1} << 62;
 // This durable descriptor pin keeps an unlinked inode reachable. It does
 // not authorize the SDK to reuse a location. Reader grants are volatile.
 inline constexpr uint64_t kReadOnlyPin = uint64_t{1} << 63;
+// Keep descriptor pins above the complete writer scan. Like plain readers,
+// these keys never authorize a range mutation or a deferred publication.
+inline constexpr uint64_t kWritePin = kReadOnlyPin | (uint64_t{1} << 61);
+inline bool IsWritePin(uint64_t token) { return (token & ~(kSequenceLimit - 1)) == kWritePin; }
 inline uint64_t LeaseTag(uint32_t flags) {
+  if (flags & kOpenWritePin) return kWritePin;
   if (flags & kOpenReader) return kReadOnlyPin;
   return flags & kOpenSingleWriter ? kSingleWriterToken : 0;
 }
 inline bool ValidOpenFlags(uint32_t flags, bool direct) {
+  if ((flags & kOpenWritePin) && !(flags & kOpenReader)) return false;
   if (flags & kOpenRevision) return flags == (kOpenRevision | kOpenReader);
   if ((flags & kOpenReader) && (flags & (kOpenSingleWriter | kOpenTruncate | kOpenAtEnd | kOpenReplace))) return false;
   flags &= ~kOpenLeaseMask;

@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -70,6 +71,7 @@ def check_mount(binary, probe, address, work, env):
     from locking import check_concurrent_append, check_locks
     from attributes import check_attributes, check_namespace_metadata, verify_attributes
     from sparse import check_sparse
+    from writers import check_writers
 
     def check(phase, target):
         subprocess.run([probe, phase, target], check=True, timeout=90, env=env)
@@ -81,6 +83,7 @@ def check_mount(binary, probe, address, work, env):
             if phase == "write":
                 check_local(directory)
                 with mounted(binary, address, work, env, "other", "other") as peer:
+                    check_writers(directory, peer)
                     check_remote(directory, peer, lambda path: check("rewrite", path))
                     check_attributes(directory, peer)
                     check_namespace_metadata(directory, peer)
@@ -92,6 +95,19 @@ def check_mount(binary, probe, address, work, env):
             if phase == "remount":
                 verify_attributes(directory)
     check("verify", address)
+    # An ordinary Shared writer may outlive the last write by hours.
+    # Retire the append stream without revoking the open description.
+    with mounted(binary, address, work, env, "idle", "idle") as directory:
+        path = directory / "idle-shared"
+        with path.open("ab", buffering=0) as fd:
+            assert fd.write(b"a" * 4096) == 4096
+            time.sleep(7)  # Idle checks are scheduled every three seconds.
+            assert fd.write(b"b" * 4096) == 4096
+        assert path.read_bytes() == b"a" * 4096 + b"b" * 4096
+        path.unlink()
+    log = (work / "mount-idle.log").read_text(errors="replace")
+    assert re.search(r"\bidle_closes=[1-9]\d*\b", log), "idle shared writer retained the Blob"
+    print("TEST idle shared stream closes and the same fd resumes append PASS", flush=True)
 
 
 def check_training(binary, address, work, env):

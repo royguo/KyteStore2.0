@@ -4,7 +4,7 @@
 
 namespace neofs {
 // The owner and the offline checker decode the same wire image. Only
-// writer grants can carry a peer. Token zero holds an upload instead.
+// exclusive writers and writable descriptor pins carry a peer. Token zero holds an upload instead.
 inline Status Expiration(std::string_view bytes, uint64_t& deadline, bool ingest = false, uint64_t* owner = nullptr) {
   if (ingest) {
     UploadBinding binding;

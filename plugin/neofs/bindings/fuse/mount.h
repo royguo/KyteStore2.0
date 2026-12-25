@@ -4,6 +4,7 @@
 
 #include <unordered_map>
 
+#include "adapters/posix/writers.h"
 #include "cached_pages.h"
 #include "locks.h"
 #include "neofs/posix/file.h"
@@ -39,12 +40,15 @@ struct OpenFile final : File {
   // RELEASE may run after close(2) returned, and Linux ignores its status.
   // Keep the first failed submission visible at all barriers, including a
   // second FLUSH from dup/fork. Still drain later submissions on error.
-  int WriteResult(int error) {
+  int WriteResult(int error, bool writeback = false) {
+    // A denied grant accepts no bytes. An application can retry it on
+    // this same fd. A dirty page has no synchronous caller to notify.
+    if (error == EBUSY && !writeback) return error;
     if (error && !write_error) write_error = error;
     return error;
   }
   int Barrier(int error) {
-    WriteResult(error);
+    WriteResult(error, true);
     return write_error;
   }
 
@@ -70,6 +74,7 @@ class Mount {
       : client(client),
         other_users(other_users),
         immutable(immutable),
+        writers(client),
         writes(client.GetClientStats()),
         reads(client.GetClientStats()) {}
   double MetadataTTL() const { return immutable ? 60.0 : 0.0; }
@@ -92,8 +97,9 @@ class Mount {
   const bool other_users;         // Explicit Linux allow_other. Kernel mode checks remain mandatory.
   const bool immutable;  // Caller guarantees all publishers leave this dataset unchanged. Forces a read-only mount.
   Locks locks;           // POSIX close tracking and deferred blocking syscalls.
-  WriteWindow writes;    // Distinct inodes can publish concurrently on the shared runtime.
-  ReadWindow reads;      // Admission and shutdown barrier shared by all open files.
+  sdk::posix::WriterTable writers;  // One data lease per writable inode, outlives all open descriptions.
+  WriteWindow writes;               // Distinct inodes can publish concurrently on the shared runtime.
+  ReadWindow reads;                 // Admission and shutdown barrier shared by all open files.
   std::unordered_map<uint64_t, OpenFile> files;
   std::unordered_map<uint64_t, Directory> directories;
   uint64_t next_handle = 1;

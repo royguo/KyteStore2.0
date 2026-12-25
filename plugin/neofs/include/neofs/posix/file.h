@@ -6,12 +6,14 @@ namespace neofs::sdk::posix {
 // POSIX adapters return a positive errno, zero on success. Never replay an
 // uncertain mutation. Keep the original SDK status for diagnostics at this boundary.
 int Errno(const Status& status);
+class WriterTable;
+struct Writer;
 
 // One open file description. The client outlives the file. The caller serializes
 // operations, calls Close to observe errors, and uses a new File for each open.
 class File {
  public:
-  explicit File(Client& client) : client_(client) {}
+  explicit File(Client& client, WriterTable* writers = nullptr) : client_(client), writers_(writers) {}
   ~File();
   File(const File&) = delete;
   File& operator=(const File&) = delete;
@@ -37,9 +39,7 @@ class File {
   int SetModificationTime(int64_t mtime_ms);
   // Resolve SEEK_DATA or SEEK_HOLE against the inode owner's extent map.
   int SeekExtent(int64_t offset, int whence, int64_t& found) const;
-  int Lock(const AdvisoryLock& lock, AdvisoryLock* conflict = nullptr) const {
-    return Errno(client_.FileLock(handle_, lock, conflict));
-  }
+  int Lock(const AdvisoryLock& lock, AdvisoryLock* conflict = nullptr) const;
   int Flush() const;
   int Sync(bool data_only) const;
   int Close();
@@ -47,14 +47,21 @@ class File {
  protected:
   // The mount retains this description and serializes its operations
   // until done. A rejected post returns errno without invoking done.
-  int SubmitWrite(int64_t offset, std::string_view data, bool writeback, std::function<void(int)> done);
+  int SubmitWrite(int64_t offset, std::string_view data, bool writeback, int request_flags,
+                  std::function<void(int)> done);
   // Only the mount requests an inode revision with a read-only open.
   int Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags,
               ReaderProof* revision = nullptr, CreationAttributes attributes = {});
 
  private:
+  int WriteAt(int64_t offset, std::string_view data, bool append);
+  int PrepareWriter(bool shared = false) const;
+  const FileHandle& DataHandle() const;
+  void Written();
   Client& client_;
   FileHandle handle_;
   int flags_ = 0;
+  WriterTable* writers_;      // Optional mount-owned table. Standalone POSIX files retain shared writer behavior.
+  Writer* writer_ = nullptr;  // Stable until this writable description closes.
 };
 }  // namespace neofs::sdk::posix

@@ -15,6 +15,7 @@
 #include "resources.h"
 #include "sdk/io/blob_io.h"
 #include "sdk/io/publish_window.h"
+#include "sdk/io/write_prefix.h"
 #include "sdk/lease/token_renewal.h"
 #include "storage/publication.h"
 
@@ -109,7 +110,7 @@ DataWriter::~DataWriter() {
   background_.Stop();
   for (auto& [shard, lane] : lanes_) {
     try {
-      if (Drain(shard, *lane).ok() && lane->stream && lane->stream->durable) Release(shard, *lane->stream);
+      if (Drain(shard, *lane).ok() && lane->stream) Release(shard, *lane->stream);
       if (lane->ready.valid() && lane->ready.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
         if (auto unused = lane->ready.get()) Release(shard, *unused);
       }
@@ -139,6 +140,7 @@ void DataWriter::Statistics(ClientStats& s) const {
   s.direct_syncs = syncs_;
   s.direct_publishes = commits_;
   s.direct_errors = errors_;
+  s.direct_idle_closes = idle_closes_;
   s.direct_append_us = append_us_;
   s.direct_sync_us = sync_us_;
   s.direct_publish_us = publish_us_;
@@ -241,10 +243,6 @@ static size_t FullBlocks(const Request& r) {
   return aligned ? blocks : 0;
 }
 
-static bool Joinable(const Request& r) {
-  return r.op == Op::PWrite && r.direct && r.token && r.batch.empty() && r.destination % kMaxFileBytes == 0 &&
-         r.Bytes().size() == kMaxFileBytes;
-}
 Status DataWriter::Write(uint16_t shard, const Request& req, Reply& reply, std::span<const Inode> targets, bool defer,
                          bool more) {
   return components::RuntimeCall(runtime_, [&] { return WriteOnRuntime(shard, req, reply, targets, defer, more); });
@@ -276,22 +274,8 @@ Status DataWriter::WriteOnRuntime(uint16_t shard, const Request& req, Reply& rep
   lane->wake.wait(guard, [&] { return job.done || lane->queue.front() == &job; });
   if (job.done) return job.status;
   std::array<Job*, kMaxBatch> jobs{&job};
-  size_t count = 1;
-  if (Joinable(req)) {
-    // Gather overlapping callers, never wait for a group or reorder an
-    // overlapping overwrite. Each file token is checked independently.
-    for (; count < jobs.size() && count < lane->queue.size() &&
-           (!defer || (count + 1) * direct::AlignedBatch::kStride <= fs_.segment_bytes);
-         ++count) {
-      auto* next = lane->queue[count];
-      if ((next->blocks != 0) != defer || !Joinable(next->req) ||
-          std::any_of(jobs.begin(), jobs.begin() + count, [&](Job* j) {
-            return j->req.parent == next->req.parent && j->req.destination == next->req.destination;
-          }))
-        break;
-      jobs[count] = next;
-    }
-  }
+  size_t count = WritePrefix(lane->queue, fs_.segment_bytes);
+  for (size_t i = 1; i < count; ++i) jobs[i] = lane->queue[i];
   guard.unlock();
   std::unique_lock io(lane->io);
   Status s;
@@ -316,7 +300,16 @@ Status DataWriter::WriteOnRuntime(uint16_t shard, const Request& req, Reply& rep
     for (size_t i = 0; i < count && aligned; i++) {
       const auto& r = jobs[i]->req;
       const auto first = r.WriteBatch() ? WriteOffset(r.batch.front()) : r.destination;
-      if (first && !lane->external.contains(r.token)) aligned = false;
+      if (!first || lane->external.contains(r.token)) continue;
+      // Synchronous inline conversion can only group single blocks.
+      // Complete an eligible prefix first and retain the cold caller
+      // at the head for its own conversion, before submitting any IO.
+      if (count > 1 && std::any_of(jobs.begin(), jobs.begin() + count, [](const auto* j) { return j->blocks > 1; })) {
+        count = std::max<size_t>(1, i);
+        aligned = i != 0;
+        break;
+      }
+      aligned = false;
     }
     if (s.ok() && aligned) {
       deferred_ = true;
@@ -671,13 +664,17 @@ void DataWriter::IdleClose(uint16_t shard, Lane& lane) {
         keep->idle_check = false;
         Collect(*keep);
         auto& stream = keep->stream;
-        if (stream && stream->durable) {
+        if (stream) {
+          // Shared and partial writes also hold a renewable Blob append
+          // handle. Close it before NM can expire the idle allocation
+          // and try to unlink the segment during its next checkpoint.
           if (keep->dirty || WriteClock::now() - stream->touched < std::chrono::seconds(3)) {
             IdleClose(shard, *keep);
-            return;
+            if (keep->idle_check || keep->dirty) return;
           }
           Release(shard, *stream);
           stream.reset();
+          ++idle_closes_;
         }
         // A speculative open must not pin the same SDK's recovery either.
         if (keep->ready.valid() && keep->ready.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -1037,7 +1034,14 @@ Status DataWriter::Submit(uint16_t shard, Lane& lane, std::span<Job*> jobs, bool
   if (fresh) first.next += count;
   lane.stream->end = t.parts.back().end;
   lane.stream->touched = start;
-  Prefetch(shard, lane);
+  IdleClose(shard, lane);
+  if (lane.idle_check) {
+    Prefetch(shard, lane);
+  } else {
+    // No timer slot. The synchronous commit is already confirmed.
+    Release(shard, *lane.stream);
+    lane.stream.reset();
+  }
   for (auto& p : finished) Release(shard, *p);
   if (jobs.size() == 1 && !t.many && !reply.results.empty()) {
     if (reply.results.size() != 1 || reply.results.front().status.ok()) return Error(KYTESTORE_OUTCOME_UNKNOWN);

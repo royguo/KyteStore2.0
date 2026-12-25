@@ -147,6 +147,57 @@ static void CloseErrors() {
   CHECK(!second.Barrier(0));
   CHECK(second.Barrier(EIO) == EIO);
   CHECK(second.Barrier(0) == EIO);
+  OpenFile denied(client), dirty(client);
+  CHECK(denied.WriteResult(EBUSY) == EBUSY && !denied.Barrier(0));
+  CHECK(dirty.WriteResult(EBUSY, true) == EBUSY && dirty.Barrier(0) == EBUSY);
+  CHECK(denied.Barrier(EBUSY) == EBUSY && denied.Barrier(0) == EBUSY);
+}
+
+static void MountedWriters() {
+  sdk::Client client;
+  using sdk::posix::ClassifyWrite;
+  using sdk::posix::WriteKind;
+  CHECK(ClassifyWrite(false, O_WRONLY | O_APPEND) == WriteKind::Append);
+  CHECK(ClassifyWrite(false, O_WRONLY) == WriteKind::Positioned);
+  CHECK(ClassifyWrite(true, O_RDWR | O_APPEND) == WriteKind::Writeback);
+  sdk::posix::Writer denied;
+  size_t grants = 0;
+  auto acquire = [&](sdk::WriterMode mode, sdk::FileHandle& out) {
+    if (!grants++) {
+      CHECK(mode == sdk::WriterMode::kShared);
+      return EBUSY;
+    }
+    CHECK(mode == sdk::WriterMode::kExclusive);
+    out.inode = 17;
+    return 0;
+  };
+  CHECK(denied.Prepare(client, true, acquire) == EBUSY && !denied.shared && !denied.handle.inode);
+  CHECK(!denied.Prepare(client, false, acquire) && denied.handle.inode == 17 && !denied.shared);
+  CHECK(!denied.Prepare(client, false, acquire) && grants == 2);
+  CHECK(denied.AcquireLock(client, [] { return EAGAIN; }) == EAGAIN);
+  CHECK(denied.handle.inode == 17 && !denied.shared);
+  sdk::posix::Writer cooperative;
+  CHECK(!cooperative.AcquireLock(client, [] { return 0; }) && cooperative.shared && !cooperative.handle.inode);
+  CHECK(!cooperative.Prepare(client, false, [](sdk::WriterMode mode, sdk::FileHandle& out) {
+    CHECK(mode == sdk::WriterMode::kShared);
+    out.inode = 19;
+    return 0;
+  }));
+  sdk::posix::WriterTable table(client);
+  auto& original = table.Attach(1);
+  auto& alias = table.Attach(1);
+  CHECK(&original == &alias && alias.references == 2);
+  CHECK(!alias.handle.inode && !alias.shared && !alias.pending && !table.Publish(1));
+  for (Inode id = 2; id < 400; ++id) table.Attach(id);
+  // A failed publication is visible to all descriptions and survives
+  // rehash, partial release, and another barrier on the same inode.
+  original.failure = EIO;
+  CHECK(table.Publish(1) == EIO && !table.Publish(2));
+  CHECK(table.Detach(1) == EIO && alias.references == 1);
+  CHECK(table.Publish(1) == EIO && table.Detach(1) == EIO);
+  CHECK(!table.Publish(1));
+  CHECK(!table.Attach(1).failure && !table.Detach(1));
+  for (Inode id = 2; id < 400; ++id) CHECK(!table.Detach(id));
 }
 
 static void PositionedWrites() {
@@ -181,7 +232,7 @@ static void PositionedWrites() {
   sdk::Client client;
   OpenFile closed(client);
   bool called = false;
-  CHECK(closed.SubmitWrite(0, "x", false, [&](int) { called = true; }) == EBADF);
+  CHECK(closed.SubmitWrite(0, "x", false, O_APPEND, [&](int) { called = true; }) == EBADF);
   CHECK(!called);
 }
 
@@ -231,6 +282,7 @@ int main() {
   neofs::mount::Locks();
   neofs::mount::PageCache();
   neofs::mount::CloseErrors();
+  neofs::mount::MountedWriters();
   neofs::mount::DirectoryReferences();
   neofs::mount::PositionedWrites();
   neofs::mount::BoundedReplies();

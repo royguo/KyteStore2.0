@@ -87,10 +87,11 @@ int Mount::Run(const char* path) {
                        (unsigned long long)stats.read_groups, (unsigned long long)stats.queue_rejected);
           std::fprintf(stderr,
                        "NeoFS mount write_peak=%zu write_limit=%zu publishes=%llu syncs=%llu owner_reads=%llu "
-                       "extent_hits=%llu\n",
+                       "extent_hits=%llu appends=%llu idle_closes=%llu\n",
                        writes.Peak(), writes.Limit(), (unsigned long long)stats.direct_publishes,
                        (unsigned long long)stats.direct_syncs, (unsigned long long)stats.read_rpcs,
-                       (unsigned long long)stats.extent_cache_hits);
+                       (unsigned long long)stats.extent_cache_hits, (unsigned long long)stats.direct_appends,
+                       (unsigned long long)stats.direct_idle_closes);
           std::fprintf(stderr, "NeoFS mount readdirplus_entries=%llu lookup=%llu getattr=%llu\n",
                        (unsigned long long)plus_entries, (unsigned long long)lookups, (unsigned long long)getattr);
           std::fprintf(stderr, "NeoFS mount cache_reuse=%llu cache_cold=%llu fuse_reads=%llu fuse_read_bytes=%llu\n",

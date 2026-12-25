@@ -55,6 +55,9 @@ def check_attributes(left: Path, right: Path):
         race_create(file, alias)
         os.fchmod(fd, 0o750)
         assert stat.S_IMODE(alias.stat().st_mode) == 0o750
+        os.utime(fd)
+        touched = alias.stat()
+        assert touched.st_atime_ns == touched.st_mtime_ns == touched.st_ctime_ns
         os.setxattr(fd, "user.binary", b"\x00\xff\x80", os.XATTR_CREATE)
         assert os.getxattr(alias, "user.binary") == b"\x00\xff\x80"
         rejected(errno.EEXIST, os.setxattr, alias, "user.binary", b"x", os.XATTR_CREATE)

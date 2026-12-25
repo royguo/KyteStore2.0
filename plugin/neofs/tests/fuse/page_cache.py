@@ -168,6 +168,7 @@ def check_failover(left, right, transition):
     """Keep both clients and populated mappings alive across owner changes."""
     from contextlib import ExitStack
     from locking import check_conflict, verify_conflict
+    from writers import after_release, expect_busy
     import errno
     import time
 
@@ -197,7 +198,6 @@ def check_failover(left, right, transition):
             if len(by_shard) == 2:
                 break
         assert sorted(by_shard) == [0, 1]
-        size = 65536 + 17
         # POSIX close of *any* fd on the same process/inode releases all
         # record locks. Use a distinct sentinel per shard so the regular
         # close-to-open workload cannot release its own lock before a kill.
@@ -215,6 +215,10 @@ def check_failover(left, right, transition):
             holder = pins.enter_context(path.open("r+b", buffering=0))
             probes[shard] = pins.enter_context((right / path.name).open("r+b", buffering=0))
             check_conflict(holder, probes[shard])
+        # Keep an ordinary positioned writer alive across the entire owner
+        # sequence. Its data grant is distinct from the lock sentinels.
+        held = pins.enter_context(by_shard[0].open("r+b", buffering=0))
+        rival = pins.enter_context((right / by_shard[0].name).open("r+b", buffering=0))
         acknowledged = {}
         for step, phase in enumerate(("warm", "takeover", "return", "offline", "restart")):
             if step:
@@ -241,9 +245,14 @@ def check_failover(left, right, transition):
                 assert ready(os.getxattr, peer, "user.shard") == bytes([shard])
                 # Do not retry a grant. Any false success is a test failure.
                 verify_conflict(probes[shard])
+                # Exercise deferred full blocks on the migrating shard
+                # and a synchronous partial tail on its neighbor.
+                size = 65536 if shard == 0 else 65536 + 17
                 data = bytes([2 * step + shard + 1]) * size
                 with ready(path.open, "r+b", 0) as writer:
                     assert writer.write(data) == size
+                if not shard:
+                    expect_busy(os.pwrite, rival.fileno(), b"forbidden", 0)
                 check_reopen(peer, data)
                 reader = pins.enter_context(peer.open("rb"))
                 pinned = pins.enter_context(shared(reader))
@@ -257,3 +266,8 @@ def check_failover(left, right, transition):
                 verify_conflict(probes[shard])
             print(f"TEST {phase} both shards, committed data, xattrs, locks and new mappings PASS retries={retries}",
                   flush=True)
+        held.close()
+        after_release(rival.fileno(), b"b" * 4096)
+        rival.close()
+        assert by_shard[0].read_bytes()[:4096] == b"b" * 4096
+        print("TEST writer exclusion through takeover, return, cold restart and handoff PASS", flush=True)

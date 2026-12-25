@@ -125,7 +125,7 @@ bool DecodeOpenReply(std::string_view bytes, uint16_t shards, uint32_t flags, Op
   OpenToken h;
   uint64_t size;
   if (!DecodeHandle(bytes, h, eof ? &size : nullptr) || !ValidHandle(h, shards) ||
-      (h.token & (kReadOnlyPin | kSingleWriterToken)) != LeaseTag(flags) ||
+      (h.token & ~(kSequenceLimit - 1)) != LeaseTag(flags) || !(h.token & (kSequenceLimit - 1)) ||
       (revision && static_cast<uint16_t>(h.inode) != stamp.shard))
     return false;
   if (revision) *revision = stamp;
@@ -226,7 +226,8 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
         (r.token & kSingleWriterToken) || r.name != "_" || r.stripe_count || r.input_size || r.handle_ranges ||
         r.limit || r.destination || !r.batch.empty() || !locks::Decode(r.Bytes(), l) ||
         (r.op == Op::GetLock && l.type == sdk::LockType::kUnlock) ||
-        (r.op == Op::SetLock && !l.whole_file && l.type == sdk::LockType::kWrite && (r.token & kReadOnlyPin)))
+        (r.op == Op::SetLock && !l.whole_file && l.type == sdk::LockType::kWrite && (r.token & kReadOnlyPin) &&
+         !IsWritePin(r.token)))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     return {};
   }
@@ -351,6 +352,15 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
           (&item == &r.batch.front() && r.parent != key.inode) || !item.Bytes().empty())
         return Error(KYTESTORE_INVALID_ARGUMENT);
     }
+    return {};
+  }
+  // Reopen the pinned identity, even after rename or unlink. No name lookup,
+  // creation, truncation or replacement is legal in this request.
+  if (r.op == Op::OpenFile && r.token) {
+    if (!r.direct || !ValidHandle({r.parent, r.token}, count) || uint16_t(r.parent) != shard || !IsWritePin(r.token) ||
+        r.name != "_" || r.destination || r.stripe_count || !r.batch.empty() || !r.Bytes().empty() ||
+        (r.limit && r.limit != kOpenSingleWriter))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
     return {};
   }
   // A reader can coexist with a single writer. Its lease can never authorize

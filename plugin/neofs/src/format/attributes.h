@@ -15,6 +15,10 @@ inline bool ValidName(std::string_view name) {
   return name.starts_with("user.") && name.size() > 5 && name.size() <= kMaxName && name.find('\0') == name.npos;
 }
 inline bool ValidTime(int64_t time) { return time >= 0 || time == sdk::kTimeUnavailable; }
+// Request only. Resolve UTIME_NOW using the inode owner's clock. A
+// persisted attribute or a reply may never contain this marker.
+inline constexpr int64_t kNow = -2;
+inline bool ValidEditTime(int64_t time) { return time == kNow || ValidTime(time); }
 inline void WriteOwner(Encoder& e, const sdk::CreationAttributes& a) {
   e.U32(a.mode);
   e.U32(a.uid);
@@ -38,7 +42,7 @@ inline bool DecodeCreation(std::string_view data, sdk::CreationAttributes& out) 
 inline bool Valid(const sdk::AttributeChange& c) {
   if (c.op == sdk::AttributeOp::kSetFields)
     return c.name.empty() && c.value.empty() && (c.owner.mode == UINT32_MAX || c.owner.mode <= 07777) &&
-           ValidTime(c.access_time_ms) && ValidTime(c.modification_time_ms);
+           ValidEditTime(c.access_time_ms) && ValidEditTime(c.modification_time_ms);
   return c.op <= sdk::AttributeOp::kRemove && c.owner.Empty() && c.access_time_ms == sdk::kTimeUnavailable &&
          c.modification_time_ms == sdk::kTimeUnavailable && ValidName(c.name) && c.value.size() <= kMaxBytes &&
          (c.op != sdk::AttributeOp::kRemove || c.value.empty());

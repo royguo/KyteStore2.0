@@ -175,6 +175,23 @@ static void AttributeEdits() {
   o.Call({Op::OpenFile, kRoot, "file", 0, attributes::Creation({0600, 4, 5}), kOpenCreate | kOpenExclusive},
          KYTESTORE_ALREADY_EXISTS);
   CHECK(get(o.Stat("alias").inode) == image);
+  AttributeChange touch;
+  touch.access_time_ms = touch.modification_time_ms = attributes::kNow;
+  o.now += 1000;
+  edit(h.inode, touch);
+  o.Restart();
+  CHECK(get(h.inode).access_time_ms == int64_t(o.now));
+  CHECK(o.Stat("alias").modification_time_ms == int64_t(o.now));
+  touch.access_time_ms = sdk::kTimeUnavailable;
+  o.now += 1000;
+  edit(h.inode, touch);
+  CHECK(get(h.inode).access_time_ms == int64_t(o.now - 1000));
+  CHECK(o.Stat("alias").modification_time_ms == int64_t(o.now));
+  touch.modification_time_ms = -3;
+  edit(h.inode, touch, KYTESTORE_INVALID_ARGUMENT);
+  auto stored = image;
+  stored.access_time_ms = attributes::kNow;
+  CHECK(!attributes::Decode(attributes::Encode(stored), stored));
   AttributeChange patch;
   patch.owner.mode = 0701;
   patch.access_time_ms = 123;
@@ -342,6 +359,90 @@ static void WriterAdmission() {
   CHECK(o.Call(read).data == "original!");
   o.Call(ByLease(next, Op::CloseFile));
   o.Call(ByLease(reader, Op::CloseFile));
+}
+
+static void MountWriterPins() {
+  Owner o;
+  const auto flags = kOpenReader | kOpenWritePin;
+  auto pin = [&](uint64_t peer, uint32_t extra = 0) {
+    Request r{Op::OpenFile, kRoot, "file", 0, {}, flags | extra};
+    r.sender = peer;
+    OpenToken h;
+    CHECK(DecodeHandle(o.Call(r).data, h) && IsWritePin(h.token));
+    return h;
+  };
+  auto call = [&](OpenToken h, uint64_t peer, Op op, uint32_t options = 0, kytestore_status_t expected = KYTESTORE_OK,
+                  std::string bytes = {}) {
+    auto r = ByLease(h, op, std::move(bytes));
+    r.sender = peer;
+    r.limit = options;
+    return o.Call(r, expected);
+  };
+  auto grant = [&](OpenToken h, uint64_t peer, uint32_t mode) {
+    OpenToken w;
+    CHECK(DecodeHandle(call(h, peer, Op::OpenFile, mode).data, w));
+    CHECK(w.inode == h.inode && (w.token & kSingleWriterToken) == LeaseTag(mode));
+    return w;
+  };
+  o.Call({Op::OpenFile, kRoot, "file", 0, {}, kOpenWritePin}, KYTESTORE_INVALID_ARGUMENT);
+  o.Call({Op::OpenFile, kRoot, "file", 0, {}, flags | kOpenCreate}, KYTESTORE_INVALID_ARGUMENT);
+  auto a = pin(41, kOpenCreate | kOpenExclusive);
+  auto b = pin(42);
+  auto reader = OpenLease(o, kOpenReader);
+  call(reader, 41, Op::OpenFile, kOpenSingleWriter, KYTESTORE_INVALID_ARGUMENT);
+  call(a, 41, Op::PWrite, 0, KYTESTORE_INVALID_ARGUMENT, "no");
+  call(a, 41, Op::OpenFile, kOpenTruncate, KYTESTORE_INVALID_ARGUMENT);
+  call(a, 42, Op::OpenFile, kOpenSingleWriter, KYTESTORE_CLOSED);
+  call(a, 41, Op::RenewFile);
+  const auto w = grant(a, 41, kOpenSingleWriter);
+  auto other = pin(41);
+  Request renew{Op::RenewFile, w.inode};
+  renew.direct = true;
+  renew.sender = 41;
+  renew.batch = {{EncodeHandle(a)}, {EncodeHandle(w)}, {EncodeHandle(b)}};
+  auto rows = o.Call(renew).results;
+  CHECK(rows.size() == 3 && rows[0].status.ok() && rows[1].status.ok() && rows[2].status.code == KYTESTORE_CLOSED);
+  call(a, 42, Op::RenewFile, 0, KYTESTORE_CLOSED);
+  call(a, 42, Op::CloseFile, 0, KYTESTORE_CLOSED);
+  o.Restart();
+  call(b, 42, Op::OpenFile, 0, KYTESTORE_BUSY);
+  call(b, 42, Op::OpenFile, kOpenSingleWriter, KYTESTORE_BUSY);
+  call(other, 41, Op::OpenFile, kOpenSingleWriter, KYTESTORE_BUSY);
+  call(a, 41, Op::CloseFile);
+  call(a, 41, Op::OpenFile, 0, KYTESTORE_CLOSED);
+  o.Call({Op::Unlink, kRoot, "file"});
+  o.Call({Op::Create, kRoot, "file", 0, "replacement"});
+  o.Restart();
+  call(w, 41, Op::PWrite, 0, KYTESTORE_OK, "old");
+  call(w, 41, Op::CloseFile);
+  const auto next = grant(b, 42, kOpenSingleWriter);
+  CHECK(next.token != w.token);
+  call(w, 41, Op::PWrite, 0, KYTESTORE_CLOSED, "bad");
+  CHECK(call(next, 42, Op::PRead, 4).data == "old");
+  CHECK(o.Call({Op::Read, kRoot, "file"}).data == "replacement");
+  call(next, 42, Op::CloseFile);
+  const auto first = grant(other, 41, 0);
+  const auto second = grant(b, 42, 0);
+  call(first, 41, Op::CloseFile);
+  call(second, 42, Op::CloseFile);
+  o.now += kFileLeaseMs;
+  call(b, 42, Op::OpenFile, 0, KYTESTORE_CLOSED);
+  o.Restart();
+  call(other, 41, Op::OpenFile, kOpenSingleWriter, KYTESTORE_CLOSED);
+
+  // A different peer's writable description must not change the normal
+  // last-unlink behavior for a native writer.
+  auto unrelated = pin(42);
+  Request native{Op::OpenFile, kRoot, "file", 0, {}, kOpenSingleWriter};
+  native.sender = 43;
+  OpenToken plain;
+  CHECK(DecodeHandle(o.Call(native).data, plain));
+  o.Call({Op::Unlink, kRoot, "file"});
+  o.Restart();
+  call(plain, 43, Op::PWrite, 0, KYTESTORE_CLOSED, "bad");
+  auto usable = grant(unrelated, 42, kOpenSingleWriter);
+  call(usable, 42, Op::CloseFile);
+  call(unrelated, 42, Op::CloseFile);
 }
 
 static void WriterExpiry() {
@@ -918,6 +1019,7 @@ int main() {
   neofs::test::SharedLockFanout();
   neofs::test::AttributeEdits();
   neofs::test::WriterAdmission();
+  neofs::test::MountWriterPins();
   neofs::test::WriterExpiry();
   neofs::test::WriterRecovery();
   neofs::test::RecoveryBoundary();

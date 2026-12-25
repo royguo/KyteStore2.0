@@ -78,6 +78,8 @@ static void Flock(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi, int op) {
 }
 
 int Locks::Try(Mount& mount, const Pending& request) {
+  // Deferred lock retries bypass the ordinary request dispatcher.
+  mount.writes.Wait(request.inode);
   auto file = mount.files.find(request.fh);
   if (file == mount.files.end()) return EBADF;
   auto& lock = request.lock;

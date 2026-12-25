@@ -9,12 +9,50 @@
 #include "runtime.h"
 #include "sdk/io/blob_io.h"
 #include "sdk/io/publish_window.h"
+#include "sdk/io/write_prefix.h"
 #include "sdk/io/write_queue.h"
 
 namespace neofs::test {
 using namespace std::chrono_literals;
 using sdk::internal::PendingWrites;
 using sdk::internal::WriteQueue;
+
+static void AlignedWritePrefix() {
+  using sdk::internal::WritePrefix;
+  struct Job {
+    Request req{Op::PWrite};
+    size_t blocks = 16;
+  };
+  constexpr auto segment = 256 * direct::AlignedBatch::kStride;
+  std::array<Job, 5> rows;
+  std::array<Job*, 5> queue;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    queue[i] = &rows[i];
+    auto& r = rows[i].req;
+    r.direct = true;
+    r.token = kSingleWriterToken | 1;
+    r.destination = i * (64 << 10);
+    r.data.resize(64 << 10);
+  }
+  CHECK(WritePrefix(queue, segment) == 4);
+  CHECK(WritePrefix(queue, 47 * direct::AlignedBatch::kStride) == 2);
+  auto& third = rows[2].req;
+  third.destination = kMaxFileBytes;
+  CHECK(WritePrefix(queue, segment) == 2);
+  third.parent++;
+  CHECK(WritePrefix(queue, segment) == 4);
+  rows[0].req.destination = 80 << 10;
+  CHECK(WritePrefix(queue, segment) == 1);
+  rows[0].req.destination = 0;
+  rows[1].blocks = 0;
+  CHECK(WritePrefix(queue, segment) == 1);
+  rows[0].blocks = 0;
+  CHECK(WritePrefix(queue, segment) == 1);
+  for (auto& row : rows) row.req.data.resize(kMaxFileBytes);
+  CHECK(WritePrefix(queue, segment) == 2);
+  rows[1].req.destination++;
+  CHECK(WritePrefix(queue, segment) == 1);
+}
 
 // Exercise the same selection used under BatchQueue's scheduling mutex.
 // Other shards can interleave. A pending or rejected receipt, a hole or a
@@ -424,6 +462,7 @@ static void DroppedFuture() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::AlignedWritePrefix();
   neofs::test::PublicationPrefix();
   neofs::test::ClosedCachedWriter();
   neofs::test::AppendReceipts();
