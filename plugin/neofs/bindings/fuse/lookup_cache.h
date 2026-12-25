@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,10 +39,16 @@ class LookupCache {
     slot.parent = parent;
   }
   const struct stat* Lookup(sdk::Inode parent, std::string_view name, Clock::time_point now) {
-    if (!Enabled() || !parent) return {};
-    const auto& slot = Find(parent, name);
-    if (slot.parent != parent || slot.name != name || slot.generation != generation_ || now >= slot.deadline) return {};
-    return &slot.attr;
+    const auto* slot = Binding(parent, name);
+    return slot && now < slot->deadline ? &slot->attr : nullptr;
+  }
+  // A positive LOOKUP may expire while Linux prepares OPEN. Keep the
+  // attributes Linux saw solely for comparison with a fresh NM grant.
+  // Copy before dispatch because another LOOKUP can reuse this slot.
+  std::optional<struct stat> SnapshotForOpen(sdk::Inode parent, std::string_view name, sdk::Inode inode) {
+    const auto* slot = Binding(parent, name);
+    if (!slot || slot->attr.st_ino != inode) return {};
+    return slot->attr;
   }
   // OPEN cannot update Linux i_size or ownership. When these changed,
   // ESTALE makes Linux repeat name resolution and permission checks before
@@ -64,6 +71,12 @@ class LookupCache {
   };
   Slot& Find(sdk::Inode parent, std::string_view name) {
     return entries_[(std::hash<std::string_view>{}(name) ^ parent ^ (parent >> 16)) % entries_.size()];
+  }
+  const Slot* Binding(sdk::Inode parent, std::string_view name) {
+    if (!Enabled() || !parent) return nullptr;
+    const auto& slot = Find(parent, name);
+    if (slot.parent != parent || slot.name != name || slot.generation != generation_) return nullptr;
+    return &slot;
   }
   const std::chrono::milliseconds lifetime_;  // Zero disables all mutable metadata caching.
   std::vector<Slot> entries_;                 // Direct mapped. Bounded independently of the file count.

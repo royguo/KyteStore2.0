@@ -22,6 +22,7 @@ class StatRequest final : public MetadataRequest {
         directory_stat_(directory_stat),
         extra_(State(req).inode_attributes ? &fields_ : nullptr) {}
 
+  bool IndependentReply() const override { return file_ != nullptr; }
   std::optional<DirectoryBinding> Directory() const override {
     if (!directory_stat_) return {};
     return DirectoryBinding{directory_, parent_, name_};
@@ -109,7 +110,7 @@ static void Lookup(fuse_req_t req, fuse_ino_t parent, const char* name) {
       fuse_entry_param entry{};
       entry.ino = node->first;
       entry.attr = *hit;
-      node->second.cached_lookup = true;
+      node->second.binding = Node::Binding::Cached;
       ++node->second.lookups;
       ++mount.name_hits;
       if (fuse_reply_entry(req, &entry) != 0) mount.Forget(entry.ino, 1);
@@ -163,12 +164,9 @@ class OpenRequest final : public MetadataRequest {
   OpenRequest(fuse_req_t req, Inode id, const Node& node, fuse_file_info fi)
       : MetadataRequest(req, id), parent_(node.parent), name_(node.name), fi_(fi) {
     auto& mount = State(req);
-    if (node.cached_lookup) {
-      auto hit = mount.names.Lookup(node.parent_id, node.name, LookupCache::Clock::now());
-      if (hit && hit->st_ino == inode)
-        cached_ = *hit;
-      else
-        stale_ = true;
+    if (node.binding == Node::Binding::Cached) {
+      cached_ = mount.names.SnapshotForOpen(node.parent_id, node.name, inode);
+      stale_ = !cached_;
     }
     fields_ = mount.inode_attributes;
     fi_.fh = mount.next_handle++;
@@ -176,6 +174,8 @@ class OpenRequest final : public MetadataRequest {
     file_ = mount.files.extract(mount.files.try_emplace(fi_.fh, mount.client, &mount.writers).first);
   }
 
+  // Only reader opens are submitted to the asynchronous window.
+  bool IndependentReply() const override { return true; }
   int Execute() override {
     if (!cached_ && !stale_)
       return file_.mapped().Acquire(parent_, name_, inode, fi_.flags, validate_ ? &revision_ : nullptr);
@@ -228,7 +228,7 @@ class OpenRequest final : public MetadataRequest {
   Description file_;                   // Retains the pin even on interrupted opens.
   bool validate_;                      // Mutable read-only OPEN needs a fresh proof.
   std::optional<struct stat> cached_;  // Attributes actually used by Linux for this lookup.
-  bool stale_ = false;                 // The slot expired or changed before OPEN.
+  bool stale_ = false;                 // The slot was invalidated or replaced before OPEN.
   bool fields_ = false;                // Whether the NM can supply POSIX attributes.
   ReaderProof revision_{};             // Compared with the last cold read on the dispatcher.
 };
@@ -242,37 +242,48 @@ static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
     mount.metadata.Drain();
   auto node = mount.nodes.find(id);
   if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
+  if (node->second.binding == Node::Binding::Rebound) {
+    // LOOKUPs already queued cannot be the kernel's retry of this OPEN.
+    // Finish them before arming the retry. Their replies can rehash nodes.
+    mount.metadata.Drain();
+    node = mount.nodes.find(id);
+    if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
+  }
+  if (node->second.NeedsLookup()) {
+    ++mount.revalidations;
+    return (void)fuse_reply_err(req, ESTALE);
+  }
   if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
   if (!mount.immutable) mount.reads.WaitInode(id);
   if (reader) {
     mount.metadata.Submit(std::make_unique<OpenRequest>(req, id, node->second, *fi));
   } else {
     // Write pins, truncation and the per-inode writer table stay serialized.
-    auto& binding = node->second;
-    if (binding.cached_lookup) {
+    auto& current = node->second;
+    if (current.binding == Node::Binding::Cached) {
       // An unconditional ESTALE can exhaust Linux's single retry when
       // multiple callers race to append. Validate before any mutation.
-      auto hint = mount.names.Lookup(binding.parent_id, binding.name, LookupCache::Clock::now());
+      auto hint = mount.names.Lookup(current.parent_id, current.name, LookupCache::Clock::now());
       FileInfo info;
       DirectoryHandle child;
       sdk::InodeAttributes header;
       auto* fields = mount.inode_attributes ? &header : nullptr;
-      auto status = mount.client.Stat(binding.parent, binding.name, info, child, fields);
+      auto status = mount.client.Stat(current.parent, current.name, info, child, fields);
       if (!status.ok()) {
-        mount.names.Erase(binding.parent_id, binding.name);
+        mount.names.Erase(current.parent_id, current.name);
         return (void)fuse_reply_err(req, Errno(status));
       }
       auto attr = Attributes(info);
       if (fields) ApplyFields(attr, header);
       if (!hint || !LookupCache::Matches(*hint, attr)) {
-        mount.names.Erase(binding.parent_id, binding.name);
+        mount.names.Erase(current.parent_id, current.name);
         ++mount.revalidations;
         return (void)fuse_reply_err(req, ESTALE);
       }
-      binding.cached_lookup = false;
+      current.binding = Node::Binding::Fresh;
     }
-    OpenRequest request(req, id, binding, *fi);
-    mount.names.Erase(binding.parent_id, binding.name);
+    OpenRequest request(req, id, current, *fi);
+    mount.names.Erase(current.parent_id, current.name);
     request.Reply(req, request.Execute());
   }
 }

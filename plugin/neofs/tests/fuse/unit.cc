@@ -33,9 +33,14 @@ static void Locks() {
   ops.init(&mount, &conn);
   CHECK(!mount.MetadataTTL() && !(conn.want & (FUSE_CAP_READDIRPLUS | FUSE_CAP_READDIRPLUS_AUTO)));
   CHECK(!(conn.want & (FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_AUTO_INVAL_DATA)));
+  CHECK(!(conn.want & FUSE_CAP_PARALLEL_DIROPS));
+  conn.capable |= FUSE_CAP_PARALLEL_DIROPS;
+  ops.init(&mount, &conn);
+  CHECK((conn.want & FUSE_CAP_PARALLEL_DIROPS) && !(conn.want & FUSE_CAP_READDIRPLUS));
   Mount dataset(client, true);
   conn.want |= FUSE_CAP_READDIRPLUS | FUSE_CAP_READDIRPLUS_AUTO;
   ops.init(&dataset, &conn);
+  CHECK(conn.want & FUSE_CAP_PARALLEL_DIROPS);
   CHECK(dataset.MetadataTTL() > 0 && (conn.want & FUSE_CAP_READDIRPLUS) && !(conn.want & FUSE_CAP_READDIRPLUS_AUTO));
   conn.capable = FUSE_CAP_FLOCK_LOCKS | FUSE_CAP_POSIX_LOCKS;
   CHECK((conn.want & conn.capable) == conn.capable && !(conn.want & FUSE_CAP_WRITEBACK_CACHE));
@@ -71,7 +76,15 @@ static void PositiveLookups() {
   auto hit = cache.Lookup(21, "a", start + 999ms);
   CHECK(hit && LookupCache::Matches(*hit, attr));
   CHECK(!cache.Lookup(21, "a", start + 1s));  // A hit cannot extend the deadline.
-  for (int field = 0; field < 6; ++field) {
+  // Linux used the hint just before expiry. OPEN can still compare a
+  // fresh grant, without making the name visible to another lookup.
+  auto snapshot = cache.SnapshotForOpen(21, "a", attr.st_ino);
+  CHECK(snapshot && LookupCache::Matches(*snapshot, attr));
+  CHECK(!cache.Lookup(21, "a", start + 1s));
+  CHECK(!cache.SnapshotForOpen(21, "b", attr.st_ino));
+  CHECK(!cache.SnapshotForOpen(22, "a", attr.st_ino));
+  CHECK(!strict.names.SnapshotForOpen(21, "a", attr.st_ino));
+  for (int field = 0; field < 9; ++field) {
     auto changed = attr;
     if (field == 0) ++changed.st_ino;
     if (field == 1) ++changed.st_size;
@@ -79,18 +92,37 @@ static void PositiveLookups() {
     if (field == 3) ++changed.st_mode;
     if (field == 4) ++changed.st_uid;
     if (field == 5) ++changed.st_mtim.tv_nsec;
-    CHECK(!LookupCache::Matches(*hit, changed));
+    if (field == 6) ++changed.st_gid;
+    if (field == 7) ++changed.st_ctim.tv_nsec;
+    if (field == 8) ++changed.st_atim.tv_nsec;
+    CHECK(!LookupCache::Matches(*snapshot, changed));
   }
   cache.Erase(21, "a");
   CHECK(!cache.Lookup(21, "a", start));
+  CHECK(!cache.SnapshotForOpen(21, "a", attr.st_ino));
   cache.Remember(21, "a", attr, start);
   cache.Clear();
   CHECK(!cache.Lookup(21, "a", start));
+  CHECK(!cache.SnapshotForOpen(21, "a", attr.st_ino));
+
+  // Replacing the name during an in-flight OPEN cannot change what
+  // that request compares, or validate the old inode for the next OPEN.
+  auto replacement = attr;
+  ++replacement.st_ino;
+  cache.Remember(21, "a", replacement, start + 2s);
+  CHECK(!cache.SnapshotForOpen(21, "a", attr.st_ino));
+  CHECK(!LookupCache::Matches(*snapshot, replacement));
+  CHECK(LookupCache::Matches(*snapshot, attr));
+  // Same slot and inode, different parent. Never validate the old name.
+  cache.Remember(21 + 4096, "a", replacement, start + 2s);
+  CHECK(!cache.SnapshotForOpen(21, "a", replacement.st_ino));
+  CHECK(cache.SnapshotForOpen(21 + 4096, "a", replacement.st_ino).has_value());
   for (auto mode : {S_IFDIR, S_IFLNK, S_IFIFO, S_IFREG}) {
     attr.st_mode = mode;
     attr.st_nlink = mode == S_IFREG ? 2 : 1;
     cache.Remember(21, "a", attr, start);
     CHECK(!cache.Lookup(21, "a", start));
+    CHECK(!cache.SnapshotForOpen(21, "a", attr.st_ino));
   }
 }
 
@@ -133,6 +165,39 @@ static void PageCache() {
   CHECK(!pages.Open(9, {}));
   pages.Read(9);
   CHECK(!pages.Open(10, {}));
+}
+
+static void ReboundLookup() {
+  sdk::Client client;
+  Mount mount(client);
+  const auto req = reinterpret_cast<fuse_req_t>(&mount);
+  auto ops = Mount::Operations();
+  const FileInfo old{"a", 65536, false, 4096, 1};
+  for (auto parent : {1, 2}) {
+    auto next = old;
+    if (parent == 1) next.name = "b";
+    mount.Remember(old, 1, {}, {});
+    auto& node = mount.nodes.at(old.inode);
+    node.binding = Node::Binding::Cached;  // A hit just handed Linux the former inode.
+    auto now = LookupCache::Clock::now();
+    mount.names.Remember(1, old.name, Attributes(old), now);
+    mount.names.Remember(parent, next.name, Attributes(next), now);
+    mount.Remember(next, parent, {}, {});
+    mount.Remember(next, parent, {}, {});  // An unrelated lookup cannot clear the barrier.
+    CHECK(!mount.names.Lookup(1, old.name, now) && !mount.names.Lookup(parent, next.name, now));
+    for (auto flags : {O_RDONLY, O_WRONLY | O_TRUNC}) {
+      fuse_file_info fi{};
+      fi.flags = flags;
+      ops.open(req, old.inode, &fi);
+      CHECK(std::exchange(last_reply, 0) == ESTALE);
+      CHECK(!fi.fh && !mount.metadata.Pending() && mount.files.empty());
+    }
+    CHECK(mount.CheckEdit(old.inode) == ESTALE);
+    mount.Remember(next, parent, {}, {});  // Fresh resolution after ESTALE.
+    CHECK(node.binding == Node::Binding::Fresh && !mount.CheckEdit(old.inode));
+    mount.Forget(old.inode, 4);
+    CHECK(mount.nodes.empty());
+  }
 }
 
 static void DirectoryReferences() {
@@ -321,6 +386,7 @@ int main() {
   neofs::mount::PageCache();
   neofs::mount::CloseErrors();
   neofs::mount::MountedWriters();
+  neofs::mount::ReboundLookup();
   neofs::mount::DirectoryReferences();
   neofs::mount::PositionedWrites();
   neofs::mount::BoundedReplies();

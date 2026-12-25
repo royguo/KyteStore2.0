@@ -18,6 +18,10 @@ static void Init(void* userdata, fuse_conn_info* conn) {
   // silently grant a separate exclusive lock on each mount. Libfuse fails
   // the handshake if the kernel cannot negotiate a required capability.
   conn->want |= FUSE_CAP_POSIX_LOCKS | FUSE_CAP_FLOCK_LOCKS;
+  // Without PARALLEL_DIROPS Linux serializes first lookups under one
+  // directory before they can reach the metadata window. The mount still
+  // dispatches handle changes and namespace edits on its single owner.
+  conn->want |= conn->capable & FUSE_CAP_PARALLEL_DIROPS;
   // Use the inode's shared page cache, but acknowledge ordinary writes only
   // after the SDK write. Validate on open. With zero attribute TTL, AUTO_INVAL
   // would fetch attributes from the owner even for every hot in-range read.

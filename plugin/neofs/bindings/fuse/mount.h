@@ -23,14 +23,23 @@ using sdk::posix::File;
 // directory handles are stable across parent renames. Recheck the inode
 // before using a name. Never reconstruct a path from kernel dentries.
 struct Node {
-  DirectoryHandle parent;      // Containing directory, unused for the root.
-  DirectoryHandle directory;   // Child directory for relative operations, empty for regular files.
-  Inode parent_id;             // Value reported for "..".
-  std::string name;            // Last observed binding under parent.
-  uint64_t lookups;            // Successful entry/create replies minus FORGET counts.
-  uint64_t readers = 0;        // Linux GETATTR can omit fh for fstat. Do not reuse a name while a reader is pinned.
-  bool cached_lookup = false;  // Last LOOKUP used a positive name hint. Validate before accepting OPEN.
-  CachedPages pages{};         // Lives until the kernel forgets this inode.
+  DirectoryHandle parent;     // Containing directory, unused for the root.
+  DirectoryHandle directory;  // Child directory for relative operations, empty for regular files.
+  Inode parent_id;            // Value reported for "..".
+  std::string name;           // Last observed binding under parent.
+  uint64_t lookups;           // Successful entry/create replies minus FORGET counts.
+  uint64_t readers = 0;       // Linux GETATTR can omit fh for fstat. Do not reuse a name while a reader is pinned.
+  // Linux OPEN only carries an inode. If a cached name was rebound,
+  // require a fresh path walk after returning ESTALE, even if another
+  // LOOKUP of the new name completed in the meantime.
+  enum class Binding { Fresh, Cached, Rebound, Retry };
+  Binding binding = Binding::Fresh;  // Dispatcher only.
+  bool NeedsLookup() {
+    if (binding != Binding::Rebound && binding != Binding::Retry) return false;
+    binding = Binding::Retry;
+    return true;
+  }
+  CachedPages pages{};  // Lives until the kernel forgets this inode.
 };
 
 struct OpenFile final : File {

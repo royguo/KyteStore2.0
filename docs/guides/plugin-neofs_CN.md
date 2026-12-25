@@ -144,7 +144,7 @@ Data Blob 写入授权的上限按分片计算，不能据此推算客户端能�
 
 | 范围 | 限制与处理方法 |
 | --- | --- |
-| [路径属性](#ch10) | 私有可写挂载点的 `stat` 最多可能比远端变更落后 `--metadata-ttl-ms` 指定的时长，默认 1,000 ms。依赖轮询时设为 `--metadata-ttl-ms=0`。若要检查实际将读取的文件，请先打开再调用 `fstat`。 |
+| [路径属性](#ch10) | 私有可写挂载点的 `stat` 最多可能比远端变更落后 `--metadata-ttl-ms` 指定的时长，默认 1,000 ms。依赖轮询时设为 `--metadata-ttl-ms=0`。重命名导致缓存绑定不明确时，`OPEN` 可能返回 `ESTALE`，此时应重新解析路径。若要检查实际将读取的文件，请先打开再调用 `fstat`。 |
 | [写入方](../../plugin/neofs/src/adapters/posix/writers.h) | 两个挂载点都可能成功以写模式打开同一文件。定位写入或截断争用数据租约时可能返回 `EBUSY`。通过可写描述符追加或成功获取建议锁后，该挂载点采用共享写入模式，直至最后一个相关引用释放。 |
 | [内存映射](../../plugin/neofs/tests/fuse/mapped_write.py) | 共享映射写入后检查 `msync(MS_SYNC)`、`fsync` 和关闭结果。发布后，其他挂载点应重新打开并映射文件。并发截断可能引发 `SIGBUS`。仅在发布方保证数据不变时使用 `--immutable-dataset=true`。 |
 | [属性](../../plugin/neofs/src/format/attributes.h) | 扩展属性仅支持 `user.*`，名称最长 255 字节。单个 inode 的全部属性编码后合计不能超过 4 KiB。时间戳精确到毫秒。读取不更新 atime。 |
@@ -660,7 +660,7 @@ neofs::sdk::Status VerifySample() {
 
 批量加载可使用 [IngestFiles](../../plugin/neofs/README.md#ingesting-files)，随机抽样可使用[定位读取](../../plugin/neofs/README.md#asynchronous-data-reads)。反复访问深层路径时，复用已打开的目录或文件句柄。通过 `Options::resources` 分别设置各 SDK 的 CPU 和内存预算。
 
-在支持 inode 属性的卷上，同一客户端并发调用具名 `Stat` 查询 POSIX 字段时，同一父目录、同一名称分片的请求可以共用一次 [`StatNode` RPC](../../plugin/neofs/src/sdk/rpc/inode_client.cc)。单个查询直接发给属主。SDK 只合并尚未发送的请求，数量上限取 `max_lookups_per_rpc` 与 64 中的较小值，不设等待定时器。[NM](../../plugin/neofs/src/index/attributes.cc) 按名称分别返回状态和本地 inode 属性，不携带扩展属性的值。跨分片 inode 可单独重定向，分片目录可能需要额外查询。若下一步就是打开文件，建议直接使用 `OpenRead`。
+在支持 inode 属性的卷上，同一客户端并发调用具名 `Stat` 查询 POSIX 字段时，同一父目录、同一名称分片的请求可以共用一次 [`StatNode` RPC](../../plugin/neofs/src/sdk/rpc/inode_client.cc)。单个查询直接发给属主。运行时只在同一工作线程内聚合，普通线程的请求单独分组。发送时若组内只有一个名称，仍使用单名称 RPC。SDK 只合并尚未发送的请求，数量上限取 `max_lookups_per_rpc` 与 64 中的较小值，不设等待定时器。[NM](../../plugin/neofs/src/index/attributes.cc) 按名称分别返回状态和本地 inode 属性，不携带扩展属性的值。跨分片 inode 可单独重定向，分片目录可能需要额外查询。若下一步就是打开文件，建议直接使用 `OpenRead`。
 
 打开已有普通文件时，[`OpenRead` 和普通只读 `OpenFile`](../../plugin/neofs/src/sdk/file.cc) 都可预取完整内联数据或从偏移量零开始的首段连续 extent 映射。[inode 属主](../../plugin/neofs/src/index/filesystem.cc)已持有这些信息。打开时无需额外遍历 extent 树或读取 Data Blob。[跨分片硬链接](../../plugin/neofs/tests/integration/sdk_cluster.cc)仍可能需要重定向到 inode 属主。
 
@@ -827,13 +827,15 @@ fusermount3 -u "$HOME/neofs"
 
 ### 元数据请求的并发处理
 
+Linux 支持 `FUSE_CAP_PARALLEL_DIROPS` 时，挂载程序会启用同一目录内的并行查询和目录读取。旧内核保持原有行为。挂载线程每次最多接收 8 个已排队的请求，随后检查已完成的操作和锁重试。队列为空时立即结束本轮接收。
+
 挂载程序执行 `LOOKUP`、`GETATTR` 以及只读句柄的 `OPEN` 和 `RELEASE` 时，复用 `BlobSdkRuntime` 的工作线程。[SDK](#ch08) 可以把不同名称的待发 POSIX 属性查询合并到一次 RPC 中，无需等待凑批。
 
-挂载线程管理句柄表、验证缓存页，并按序回复元数据队列中的请求。慢请求可能延迟后续排队的回复。变更命名空间前，挂载程序会等待未完成的元数据请求结束。返回文件属性前需要发布待处理的本地写入。重新打开文件时，先等待同一 inode 上的读取完成，再使缓存页失效。
+挂载线程管理句柄表并验证缓存页。队首阻塞时，它最多检查包含队首在内的 8 个请求。已完成的只读 `OPEN` 和基于文件描述符的 `GETATTR` 可以先于其他已知 inode 的请求回复。若前面有相同 inode 的请求（包括硬链接），或有尚未确定 inode 的 `LOOKUP`，则保留原有顺序。变更命名空间前，挂载程序会等待未完成的元数据请求结束。返回文件属性前需要发布待处理的本地写入。重新打开文件时，先等待同一 inode 上的读取完成，再使缓存页失效。
 
 挂载程序可以在发送前合并 inode、父目录和名称都相同的排队目录 `GETATTR` 请求。后续请求不能加入已经发出的批次。文件属性查询、文件描述符查询、`LOOKUP` 和 `OPEN` 各自独立校验。
 
-[元数据队列](../../plugin/neofs/bindings/fuse/metadata_window.cc) 使用 SDK 并发调用预算的一半，向下取整，至少保留一个槽位，上限为异步读队列深度。卸载时对比 `metadata_peak` 和 `metadata_limit`。峰值包括已完成但仍在等待前序回复的请求。`metadata_submitted` 统计提交次数，`metadata_rejected` 统计因运行时拒绝调度而失败的请求数。`metadata_merged` 统计共享同一笔待发查询的额外目录请求数，每个请求仍占用一个队列槽位。通过 `sdk_rejected` 检查整个 SDK 的请求准入失败次数。
+[元数据队列](../../plugin/neofs/bindings/fuse/metadata_window.cc) 使用 SDK 并发调用预算的一半，向下取整，至少保留一个槽位，上限为异步读队列深度。卸载时对比 `metadata_peak` 和 `metadata_limit`。峰值包括已完成但仍在等待前序回复的请求。`metadata_submitted` 统计提交次数，`metadata_rejected` 统计因运行时拒绝调度而失败的请求数。`metadata_merged` 统计共享同一笔待发查询的额外目录请求数，每个请求仍占用一个队列槽位。`metadata_wakeups` 统计完成通知次数，多个请求可共用一次通知。`metadata_bypassed` 统计队首阻塞时提前发出的回复次数。通过 `sdk_rejected` 检查整个 SDK 的请求准入失败次数。
 
 在读取和元数据操作完成后，`RELEASE` 可以把普通只读令牌交给 [SDK 队列](../../plugin/neofs/src/sdk/lease/reader_releases.h)。Linux 收到成功回复时，NM 可能尚未确认释放。发送中的批次后面最多再排一批，每批最多 64 个令牌。SDK 按 inode 分片分组，在关闭前处理完已接收的任务并记录失败。若回复丢失，未释放的令牌会到期失效。队列拒绝接收、尝试过加锁或文件描述符可写时，仍走等待确认的关闭流程。原生显式调用 `CloseFile` 仍等待操作结果。
 
@@ -878,7 +880,7 @@ BSD 锁属于打开文件描述，直到最后一个重复描述符关闭。进�
 | 通过重命名替换 | 已有的打开文件描述和映射保留旧 inode。替换后按名称打开会解析到新 inode。发生竞争的查找可能返回 `ESTALE`。 |
 | NM 不可用或更换属主 | 新的打开操作可能失败，已有只读描述符可能返回 `ESTALE`。关闭旧描述符，[核对重新打开的文件](#ch12)，必要时重新映射。已有缓存页和 `mmap` 区域仍可能可读。不要把 IO 错误当成 EOF，也不要盲目重放结果不确定的写入。 |
 
-命中缓存可省去名称或属性查询。在可变数据挂载点，[`OPEN`](../../plugin/neofs/bindings/fuse/metadata.cc) 针对目标名称和 inode 向 NM 取得新授权。只读打开命中缓存时，还要比较大小、链接数、权限模式、属主、属组和时间戳。可写打开和截断操作命中缓存后，会先向 NM 查询当前属性。缓存项失效或属性不一致时，挂载程序可在修改前返回 `ESTALE`，让 Linux 重新解析路径并检查权限。按路径修改权限或扩展属性时，也会核对名称是否仍指向预期的 inode。
+命中缓存可省去名称或属性查询。在可变数据挂载点，[`OPEN`](../../plugin/neofs/bindings/fuse/metadata.cc) 针对目标名称和 inode 向 NM 取得新授权。只读打开命中缓存时，还要比较大小、链接数、权限模式、属主、属组和时间戳。若缓存恰好在名称查询与打开之间到期，原属性仍可用于和新授权核对。该操作不会延长 TTL，下一次查询仍须遵守原来的到期时间。若缓存项被替换或主动失效，则需重新解析路径。若缓存命中后，另一次查询将同一 inode 绑定到其他名称或父目录，挂载程序会在打开或截断前返回 `ESTALE`，让 Linux 重新解析路径。若应用仍收到 `ESTALE`，应重新解析路径。可写打开和截断操作命中缓存后，会先向 NM 查询当前属性。缓存项失效或属性不一致时，挂载程序可在修改前返回 `ESTALE`，让 Linux 重新解析路径并检查权限。按路径修改权限或扩展属性时，也会核对名称是否仍指向预期的 inode。
 
 只有 inode 和版本均相同，才允许 Linux 复用页面。仅大小和修改时间相同不足以复用。元数据头变化或变更历史不完整时，可能需要冷打开。SDK 的缓存命中由独立的[分片授权](../../plugin/neofs/src/sdk/io/extent_cache.cc)控制。Linux 页缓存命中时，两项检查都无需额外的 RPC。请[先升级 NM 再升级挂载程序](#ch17)。旧版 NM 可能拒绝版本请求。
 
@@ -1135,7 +1137,7 @@ curl -fsS http://10.0.0.11:9109/metrics | tail -n 1
 
 [NM 计数器](../../plugin/neofs/src/server/rpc_telemetry.cc)分别记录 RPC 次数和处理项数。`kytestore_neofs_rpc_requests_total` 统计已完成的请求，包括失败请求。`kytestore_neofs_nm_stat_nodes_total` 统计成功 `StatNode` 回复的结果行数，包括批内单个名称查询失败的行。`kytestore_neofs_nm_closed_tokens_total` 按令牌统计成功关闭的数量。在无错误的时段内，用各项计数增量除以对应的 `stat_node` 或 `close` RPC 次数增量，可得到每次 RPC 的平均项数。分母为零时跳过。
 
-[卸载日志](../../plugin/neofs/bindings/fuse/mount.cc)的 `name_hits` 和 `attr_hits` 分别统计挂载程序从缓存回复 `LOOKUP` 和 `GETATTR` 的次数。`open_revalidations` 统计使用缓存后因需要重新解析路径而返回 `ESTALE` 的打开次数。请对照 `lookup` 和 `getattr` 解读。这些计数不含 Linux 未请求 FUSE 就完成的操作。[页面复用](#ch10)需单独检查。
+[卸载日志](../../plugin/neofs/bindings/fuse/mount.cc)的 `name_hits` 和 `attr_hits` 分别统计挂载程序从缓存回复 `LOOKUP` 和 `GETATTR` 的次数。`open_revalidations` 统计使用缓存后因需要重新解析路径而返回 `ESTALE` 的打开次数。请对照 `lookup` 和 `getattr` 解读。可查看[完成通知计数](#ch10)，了解元数据请求共用唤醒通知及队首阻塞时提前回复的情况。这些计数不含 Linux 未请求 FUSE 就完成的操作。[页面复用](#ch10)需单独检查。
 
 ### 检查文件或目录
 

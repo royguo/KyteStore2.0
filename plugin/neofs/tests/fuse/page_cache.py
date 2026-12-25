@@ -168,8 +168,8 @@ def check_failover(left, right, transition):
     """Keep both clients and populated mappings alive across owner changes."""
     from contextlib import ExitStack
     from locking import check_conflict, verify_conflict
-    from metadata_races import (SmallReopen, check_cached_opens, check_replacements, check_transition,
-                                check_writer_eof, migrating_file)
+    from metadata_races import (SmallReopen, check_cached_opens, check_parallel_directory, check_replacements,
+                                check_transition, check_writer_eof, migrating_file)
     from writers import after_release, expect_busy
     import errno
     import time
@@ -192,6 +192,7 @@ def check_failover(left, right, transition):
                 time.sleep(0.1)
 
     check_cached_opens(left, right)
+    check_parallel_directory(left, right)
     check_writer_eof(left)
     check_replacements(left, right)
     with ExitStack() as pins:
