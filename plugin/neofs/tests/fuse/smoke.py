@@ -71,6 +71,7 @@ def check_fio(binary, address, directory, env):
 def check_mount(binary, probe, address, work, env):
     from page_cache import check_local, check_remote
     from mapped_write import check_mapped_writes
+    from metadata_races import check_parallel_directory
     from locking import check_concurrent_append, check_locks
     from attributes import check_attributes, check_namespace_metadata, verify_attributes
     from sparse import check_sparse
@@ -86,6 +87,7 @@ def check_mount(binary, probe, address, work, env):
             if phase == "write":
                 check_local(directory)
                 with mounted(binary, address, work, env, "other", "other") as peer:
+                    check_parallel_directory(directory, peer)
                     check_writers(directory, peer)
                     check_remote(directory, peer, lambda path: check("rewrite", path))
                     check_attributes(directory, peer)

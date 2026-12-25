@@ -24,6 +24,8 @@ class RequestProbe final : public MetadataRequest {
  public:
   RequestProbe(Inode id, std::function<int()> work, std::function<void(int)> reply)
       : MetadataRequest(nullptr, id), work_(std::move(work)), reply_(std::move(reply)) {}
+  bool independent = false;  // Opt in explicitly, like an OPEN for a known inode.
+  bool IndependentReply() const override { return independent; }
   int Execute() override { return work_(); }
   void Reply(fuse_req_t, int error) override { reply_(error); }
 
@@ -74,6 +76,67 @@ static void CompletionOrder(const kytestore::BlobSdkRuntime& runtime) {
   CHECK(!window.Pending() && window.Submitted() == 2 && !window.Rejected());
 }
 
+static void IndependentReplies(const kytestore::BlobSdkRuntime& runtime) {
+  sdk::ClientStats limits;
+  limits.max_calls = 8;
+  limits.settings.async_read_depth = 4;
+  for (Inode first : {0, 17, 21}) {
+    MetadataWindow window(runtime, limits);
+    std::vector<int> replies;
+    auto record = [&](int result) { replies.push_back(result); };
+    kytestore::BlobSdkEvent gate;
+    window.Submit(std::make_unique<RequestProbe>(
+        first,
+        [&] {
+          OK(gate.WaitFor(5s));
+          return ESTALE;
+        },
+        record));
+    auto other = std::make_unique<RequestProbe>(
+        21, [] { return ENOENT; }, record);
+    other->independent = true;
+    window.Submit(std::move(other));
+    pollfd fd{window.Fd(), POLLIN, 0};
+    CHECK(poll(&fd, 1, 3000) == 1);
+    window.Collect();
+    // An unresolved LOOKUP might be an alias, as might a different name
+    // with the same inode. A known distinct inode can complete immediately.
+    const bool bypass = first == 17;
+    CHECK(replies.size() == size_t(bypass) && window.Bypassed() == size_t(bypass));
+    if (bypass) window.Wait(21);
+    CHECK(window.Pending());
+    gate.Signal();
+    window.Drain();
+    if (bypass)
+      CHECK((replies == std::vector<int>{ENOENT, ESTALE}));
+    else
+      CHECK((replies == std::vector<int>{ESTALE, ENOENT}));
+  }
+}
+
+static void CoalescedWakeups() {
+  // A closed runtime rejects posts inline. This makes the burst and
+  // rearming deterministic without any assumptions about coroutine timing.
+  sdk::ClientStats limits;
+  limits.max_calls = 16;
+  limits.settings.async_read_depth = 8;
+  MetadataWindow window({}, limits);
+  unsigned replied = 0;
+  for (unsigned round = 1; round <= 4; ++round) {
+    for (int i = 0; i < 8; ++i) {
+      window.Submit(std::make_unique<RequestProbe>(
+          9 + i, [] { return 0; },
+          [&](int error) {
+            CHECK(error == ESTALE);
+            ++replied;
+          }));
+    }
+    pollfd fd{window.Fd(), POLLIN, 0};
+    CHECK(poll(&fd, 1, 0) == 1);
+    window.Drain();
+    CHECK(poll(&fd, 1, 0) == 0 && replied == round * 8 && window.Wakeups() == round);
+  }
+}
 static void FailureAndDrain(const kytestore::BlobSdkRuntime& runtime) {
   sdk::ClientStats limits;
   limits.max_calls = 8;
@@ -183,6 +246,34 @@ static void DirectoryGetattr(const kytestore::BlobSdkRuntime& runtime) {
   CHECK(closed.Rejected() == 2 && closed.Merged() == 1 && calls == 7 && replies.size() == 11);
 }
 
+static void RebindBarrier() {
+  sdk::Client client;
+  Mount mount(client);
+  auto req = reinterpret_cast<fuse_req_t>(&mount);
+  FileInfo info{"old", 65536, false, 1, 1};
+  mount.Remember(info, 1, {}, {});
+  mount.nodes.at(info.inode).binding = Node::Binding::Cached;
+  info.name = "new";
+  mount.Remember(info, 1, {}, {});
+  // A LOOKUP was already in flight when OPEN arrived. Completing it
+  // must not discharge the retry, even if it rehashes the mount table.
+  mount.metadata.Submit(std::make_unique<RequestProbe>(
+      0, [] { return 0; },
+      [&](int) {
+        mount.nodes.rehash(123);
+        mount.Remember(info, 1, {}, {});
+      }));
+  fuse_file_info fi{};
+  fi.flags = O_RDONLY;
+  Mount::Operations().open(req, info.inode, &fi);
+  CHECK(!mount.metadata.Pending() && mount.files.empty() && !fi.fh);
+  CHECK(errors == std::vector<int>{ESTALE});
+  CHECK(mount.nodes.at(info.inode).binding == Node::Binding::Retry);
+  mount.Remember(info, 1, {}, {});
+  CHECK(mount.nodes.at(info.inode).binding == Node::Binding::Fresh);
+  errors.clear();
+}
+
 static void RejectedOpen() {
   sdk::Client client;
   Mount mount(client);
@@ -209,7 +300,10 @@ static void RejectedOpen() {
 int main() {
   auto runtime = neofs::test::OneWorker();
   neofs::mount::CompletionOrder(runtime);
+  neofs::mount::IndependentReplies(runtime);
+  neofs::mount::CoalescedWakeups();
   neofs::mount::FailureAndDrain(runtime);
   neofs::mount::DirectoryGetattr(runtime);
+  neofs::mount::RebindBarrier();
   neofs::mount::RejectedOpen();
 }

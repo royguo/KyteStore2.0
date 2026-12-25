@@ -69,24 +69,54 @@ void MetadataWindow::Complete(MetadataRequest* request, kytestore_status_t statu
   std::lock_guard lock(mutex_);
   request->result_ = error;
   request->ready_ = true;
+  if (notified_) return;
   while (eventfd_write(wake_, 1) < 0 && errno == EINTR) {
   }
+  notified_ = true;
+  ++wakeups_;
+}
+
+// Called under mutex_. The common FIFO case only checks the first bit.
+// Bound work on the dispatcher independently of the configured queue size.
+size_t MetadataWindow::NextReply() const {
+  if (queue_.front()->ready_) return 0;
+  constexpr size_t kLookahead = 8;
+  const size_t end = std::min(queue_.size(), kLookahead);
+  for (size_t i = 1; i < end; ++i) {
+    if (!queue_[i - 1]->inode) break;  // An unresolved name could be a hard link to any inode.
+    const auto& job = queue_[i];
+    if (!job->inode || !job->ready_ || !job->IndependentReply()) continue;
+    if (std::none_of(queue_.begin(), queue_.begin() + i, [&](const auto& prior) { return prior->inode == job->inode; }))
+      return i;
+  }
+  return queue_.size();
 }
 
 void MetadataWindow::Collect() {
   Flush();
-  // One read consumes all accumulated notifications. A completion racing
-  // this read may leave an extra wakeup, so always check the FIFO itself.
   eventfd_t count;
   while (eventfd_read(wake_, &count) < 0 && errno == EINTR) {
   }
+  // Clear before inspecting the queue. A completion between read and
+  // rearming is already visible here. Later completions must signal again.
+  {
+    std::lock_guard lock(mutex_);
+    notified_ = false;
+  }
   while (Pending()) {
+    size_t index;
     {
       std::lock_guard lock(mutex_);
-      if (!queue_.front()->ready_) break;
+      index = NextReply();
     }
-    auto job = std::move(queue_.front());
-    queue_.pop_front();
+    if (index == queue_.size()) break;
+    auto job = std::move(queue_[index]);
+    if (index == 0) {
+      queue_.pop_front();
+    } else {
+      queue_.erase(queue_.begin() + index);
+      ++bypassed_;
+    }
     retained_ -= 1 + job->followers_.size();
     auto reply = [&](fuse_req_t target) {
       try {

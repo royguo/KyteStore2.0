@@ -160,11 +160,78 @@ static void AdvisoryLocks() {
 // waiting when dispatch starts, never on how fast a test machine happens to run.
 struct StatRuntime {
   mutable std::vector<std::function<void(kytestore_status_t)>> jobs;  // Accepted sends, in scheduling order.
-  Status Post(auto job) const {
+  mutable std::vector<uint32_t> workers;                              // Explicit affinity of each send.
+  Status Post(auto job, uint32_t worker) const {
+    workers.push_back(worker);
     jobs.emplace_back(std::move(job));
     return {};
   }
 };
+
+static void StatDispatch() {
+  using Window = sdk::internal::StatWindow;
+  Window window;
+  StatRuntime runtime;
+  const Request point{Op::StatNode, kRoot, "sample"};
+  auto start = [&](uint32_t worker, auto send) { return window.Start(0, point, 4, runtime, worker, send); };
+  auto scalar = [&](uint16_t, const Request& request, Reply& reply) {
+    CHECK(request.name == point.name && request.batch.empty());
+    reply.data = "after";
+    return Status{};
+  };
+  // Even the same name must use separate windows on two workers. A
+  // lookup arriving during the send must observe a new scheduling edge.
+  std::optional<Window::Slot> later;
+  auto first = start(3, [&](uint16_t, const Request& request, Reply& reply) {
+    CHECK(request.batch.size() == 2 && request.name.empty());
+    later = start(3, scalar);
+    reply.results.resize(2);
+    reply.results[0].data = "before";
+    reply.results[1].data = "before";
+    return Status{};
+  });
+  auto other = start(7, scalar);
+  auto same = start(3, scalar);
+  CHECK(runtime.workers == std::vector<uint32_t>({3, 7}));
+  auto dispatch = std::move(runtime.jobs.front());  // The nested Start can reallocate the job array.
+  dispatch(KYTESTORE_OK);
+  CHECK(later && runtime.workers == std::vector<uint32_t>({3, 7, 3}));
+  runtime.jobs[2](KYTESTORE_OK);
+  runtime.jobs[1](KYTESTORE_OK);
+  for (auto* slot : {&first, &same, &other, &*later}) {
+    Reply out;
+    OK(slot->Finish(out).value());
+    CHECK(out.data == (slot == &first || slot == &same ? "before" : "after"));
+  }
+  // A rejected startup releases all waiters before any wire request.
+  auto left = start(3, scalar);
+  auto right = start(3, scalar);
+  runtime.jobs.back()(KYTESTORE_BUSY);
+  Reply out;
+  CHECK(!left.Finish(out) && !right.Finish(out));
+  // A scalar RPC rejected by NM is final, unlike an old NM rejecting
+  // the shape of a batch. Never issue the same point request twice.
+  auto invalid = start(3, [](uint16_t, const Request&, Reply&) { return Status{KYTESTORE_UNSUPPORTED, {}}; });
+  runtime.jobs.back()(KYTESTORE_OK);
+  CHECK(invalid.Finish(out)->code == KYTESTORE_UNSUPPORTED);
+
+  // The caller and its posted send share a single real Photon worker.
+  // Finish must park only this coroutine, leaving the send runnable.
+  auto one = OneWorker();
+  kytestore::BlobSdkEvent done;
+  OK(one.Post([&](auto code) noexcept {
+    CHECK(!code && one.CurrentWorker() == 0);
+    auto slot = window.Start(0, point, 4, one, one.CurrentWorker(), [&](auto shard, const auto& req, auto& reply) {
+      CHECK(one.CurrentWorker() == 0);
+      return scalar(shard, req, reply);
+    });
+    Reply result;
+    OK(slot.Finish(result).value());
+    CHECK(result.data == "after");
+    done.Signal();
+  }));
+  OK(done.WaitFor(std::chrono::seconds(5)));
+}
 
 static void StatProjectionBatch() {
   Owner owner;
@@ -178,13 +245,20 @@ static void StatProjectionBatch() {
   StatRuntime runtime;
   size_t calls = 0;
   auto send = [&](uint16_t shard, const Request& request, Reply& reply) {
-    CHECK(!shard && request.op == Op::StatNode && request.batch.size() == 4);
-    ++calls;
+    CHECK(request.op == Op::StatNode);
+    if (shard) {
+      CHECK(request.batch.empty() && request.name == "x");
+      return Status{KYTESTORE_NOT_FOUND, {}};
+    }
+    if (!request.batch.empty()) {
+      CHECK(request.batch.size() == 4);
+      ++calls;
+    }
     reply = owner.Call(request);
     return Status{};
   };
   auto start = [&](Inode parent, std::string name, uint16_t shard = 0) {
-    return window.Start(shard, {Op::StatNode, parent, std::move(name)}, 4, runtime, send);
+    return window.Start(shard, {Op::StatNode, parent, std::move(name)}, 4, runtime, 0, send);
   };
   auto a = start(kRoot, "alias");
   auto b = start(kRoot, "missing");
@@ -196,7 +270,12 @@ static void StatProjectionBatch() {
   CHECK(runtime.jobs.size() == 4);
   for (auto& job : runtime.jobs) job(KYTESTORE_OK);
   Reply reply;
-  CHECK(calls == 1 && !c.Finish(reply) && !f.Finish(reply) && !g.Finish(reply));
+  CHECK(calls == 1 && g.Finish(reply)->code == KYTESTORE_NOT_FOUND);
+  Reply child, scalar;
+  OK(c.Finish(child).value());
+  OK(f.Finish(scalar).value());
+  CHECK(child.entries.at(0).directory && child.entries.front().name == "child");
+  CHECK(scalar.entries.at(0).inode == file && scalar.entries.front().name == "file");
   CHECK(b.Finish(reply)->code == KYTESTORE_NOT_FOUND && reply.entries.empty());
   OK(d.Finish(reply).value());
   sdk::InodeAttributes fields;
@@ -228,7 +307,7 @@ static void StatProjectionBatch() {
   // transport failure must surface to every waiter instead of being replayed.
   for (auto code : {KYTESTORE_OK, KYTESTORE_INVALID_ARGUMENT, KYTESTORE_UNAVAILABLE}) {
     auto next = [&] {
-      return window.Start(0, {Op::StatNode, kRoot, "file"}, 3, runtime, [code](uint16_t, const Request&, Reply&) {
+      return window.Start(0, {Op::StatNode, kRoot, "file"}, 3, runtime, 0, [code](uint16_t, const Request&, Reply&) {
         return Status{code, {}};
       });
     };
@@ -241,12 +320,12 @@ static void StatProjectionBatch() {
     else
       CHECK(x && y && x->code == (code ? code : KYTESTORE_PROTOCOL_ERROR) && y->code == x->code);
   }
-  auto rejected = window.Start(0, {Op::StatNode, kRoot, "file"}, 4, kytestore::BlobSdkRuntime{}, send);
+  auto rejected = window.Start(0, {Op::StatNode, kRoot, "file"}, 4, kytestore::BlobSdkRuntime{}, 0, send);
   CHECK(!rejected.Finish(reply));
   struct ThrowingPost {
-    Status Post(std::function<void(kytestore_status_t)>) const { throw std::bad_alloc(); }
+    Status Post(std::function<void(kytestore_status_t)>, uint32_t) const { throw std::bad_alloc(); }
   };
-  auto failed = window.Start(0, {Op::StatNode, kRoot, "file"}, 4, ThrowingPost{}, send);
+  auto failed = window.Start(0, {Op::StatNode, kRoot, "file"}, 4, ThrowingPost{}, 0, send);
   CHECK(!failed.Finish(reply));
   // One event wakes all blocked callers, even on a single runtime worker.
   auto one = OneWorker();
@@ -1253,6 +1332,7 @@ int main() {
   neofs::test::AdvisoryLocks();
   neofs::test::SharedLockFanout();
   neofs::test::AttributeEdits();
+  neofs::test::StatDispatch();
   neofs::test::StatProjectionBatch();
   neofs::test::WriterAdmission();
   neofs::test::MountWriterPins();

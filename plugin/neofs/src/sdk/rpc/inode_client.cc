@@ -66,7 +66,7 @@ class InodeClient::Impl : public ReadTransport {
   mutable DataReader data;                          // Releases cached readers before the Blob SDK.
 
   std::unique_ptr<DataWriter> writer;            // Drained before peer and Blob shutdown.
-  mutable components::Overlap<64> stat_readers;  // Only contended StatNode calls need scheduling.
+  mutable components::Overlap<64> stat_readers;  // Only overlapping StatNode queries need scheduling.
   mutable StatWindow stat_window;                // Unsent projections, never handles or mutations.
   mutable internal::Dispatcher batches;          // Drains before peer teardown.
 
@@ -768,11 +768,17 @@ class InodeClient::Impl : public ReadTransport {
               std::vector<std::optional<sdk::InodeAttributes>>* headers = nullptr) const;
   Status Stat(uint16_t shard, const Request& point, Reply& reply) const {
     const auto limit = std::min(RpcItems(Op::Lookup), BatchLimit(Op::StatNode));
-    auto active = stat_readers.Track(shard);
-    if (active.Shared() && limit > 1) {
-      auto slot = stat_window.Start(shard, point, limit, runtime, [this](uint16_t owner, const Request& r, Reply& out) {
-        return Send(owner, Op::StatNode, true, EncodeForShard(owner, r), out, &r);
-      });
+    if (limit <= 1) return Call(shard, point, reply);
+    const auto worker = runtime.CurrentWorker();
+    // Mix the worker into the low bits used by Overlap. A native thread
+    // cannot share a frame with a coroutine. Keep isolated calls off the
+    // scheduler so they do not reserve a second job stack just to send.
+    auto active = stat_readers.Track(uint64_t{worker} * 65537 + shard);
+    if (active.Shared()) {
+      auto slot =
+          stat_window.Start(shard, point, limit, runtime, worker, [this](uint16_t owner, const Request& r, Reply& out) {
+            return Send(owner, Op::StatNode, !r.batch.empty(), EncodeForShard(owner, r), out, &r);
+          });
       if (auto status = slot.Finish(reply)) {
         // Each caller follows its own foreign binding. A slow, failed or
         // redirected inode owner cannot delay unrelated successful rows.

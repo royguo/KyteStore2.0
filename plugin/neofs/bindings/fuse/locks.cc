@@ -158,20 +158,23 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
   int flags = fcntl(fds[0].fd, F_GETFL);
   if (flags < 0 || fcntl(fds[0].fd, F_SETFL, flags | O_NONBLOCK) < 0) return -errno;
   int status = 0;
+  // Read only work already queued in the kernel. Bound the burst so a
+  // continuously readable device cannot starve replies or lock retries.
+  constexpr unsigned kBurst = 8;
+  unsigned remaining = kBurst;
   bool exhausted = false;
   bool init = true;
   while (!fuse_session_exited(session)) {
     // A single process may be asleep on the only outstanding LOOKUP.
     // Its completion must wake the dispatcher even without another request.
     const int timeout = pending_.empty() ? -1 : Wait(mount);
-    if (exhausted || mount.metadata.Pending() || !pending_.empty()) {
-      // Reuse a directory stat only for requests already waiting in the
-      // kernel. Never sleep to form a group or join an RPC in flight.
-      auto ready = poll(fds, 2, mount.metadata.Staged() ? 0 : timeout);
-      if (!ready || (ready < 0 && errno == EINTR)) {
-        mount.metadata.Flush();
-        continue;
-      }
+    if (exhausted || !remaining || !pending_.empty()) {
+      remaining = kBurst;
+      // Seal any accumulated observations before sleeping. O_NONBLOCK
+      // below also ends a short burst immediately on EAGAIN.
+      mount.metadata.Flush();
+      auto ready = poll(fds, 2, timeout);
+      if (!ready || (ready < 0 && errno == EINTR)) continue;
       if (ready < 0) {
         status = -errno;
         break;
@@ -189,6 +192,7 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
       status = n;
       break;
     }
+    --remaining;
     const auto before = mount.metadata.Submitted();
     fuse_session_process_buf(session, &buf);
     mount.metadata.EndDispatch(before);

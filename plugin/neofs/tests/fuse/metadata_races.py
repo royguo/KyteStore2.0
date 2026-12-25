@@ -1,4 +1,4 @@
-"""Concurrent LOOKUP, GETATTR and read-only OPEN on mutable Linux mounts."""
+"""Concurrent LOOKUP, READDIR, GETATTR and read-only OPEN on mutable Linux mounts."""
 
 from concurrent.futures import ThreadPoolExecutor
 import errno
@@ -198,8 +198,93 @@ def check_cached_opens(left, right):
         assert file.write(b"ok") == 2
     assert path.read_bytes() == b"ok" and held.read_bytes() == b"new"
     held.unlink()
+    # The next LOOKUP can use a different name for the same inode
+    # before Linux sends OPEN. A rewalk must let both names open again.
+    for truncate in (False, True):
+        original = peer.stat().st_ino
+        assert peer.stat().st_ino == original
+        path.rename(held)
+        path.write_bytes(b"xx")
+        alias = right / held.name
+        assert alias.stat().st_ino == original
+        if truncate:
+            with peer.open("wb") as file:
+                assert file.write(b"yy") == 2
+        assert alias.read_bytes() == b"ok"
+        assert peer.read_bytes() == (b"yy" if truncate else b"xx")
+        held.unlink()
+        path.write_bytes(b"ok")
     path.unlink()
     print("TEST cached opens revalidate size, replacement, deletion and writable identity PASS", flush=True)
+
+
+def check_parallel_directory(left, right):
+    """Race cold sibling lookups and separate directory streams against publication."""
+    directory = left / "parallel-lookup"
+    peer = right / directory.name
+    directory.mkdir()
+    # Matching size and mtime rule out using either to choose a reader grant.
+    versions = {}
+    for i in range(8):
+        path = directory / f"sample-{i}"
+        data = bytes([i + 1]) * 4096
+        path.write_bytes(data)
+        os.utime(path, ns=(SmallReopen.stamp, SmallReopen.stamp))
+        versions[path.name] = {path.stat().st_ino: data}
+    target, staged, alias = "sample-0", "sample-1", "retained"
+    os.link(directory / target, directory / alias)
+    versions[alias] = versions[target]
+    old, new = versions[target], versions[staged]
+    versions[target] = {**old, **new}
+
+    def probe(name):
+        if name is None:
+            # A scan across shards has no atomic snapshot. Check each
+            # returned binding and only require names untouched by the edit.
+            with os.scandir(peer) as scan:
+                entries = [(e.name, e.inode()) for e in scan]
+            seen = set()
+            for key, inode in entries:
+                assert key not in seen and inode in versions[key], (key, inode)
+                seen.add(key)
+            assert set(siblings) <= seen, seen
+            return seen
+        with (peer / name).open("rb", buffering=0) as sample:
+            check_fd(sample, versions[name])
+
+    def race_probe(name):
+        try:
+            return probe(name)
+        except OSError as error:
+            # A pending name intent blocks LIST for that directory only.
+            # Require every unrelated OPEN and every post-edit scan to work.
+            if name is not None or error.errno != errno.EBUSY:
+                raise
+
+    # Leave six siblings cold until the same barrier starts two READDIRs.
+    siblings = tuple(k for k in versions if k not in (target, staged, alias))
+    with (peer / target).open("rb", buffering=0) as pin:
+        check_fd(pin, old, 2)
+        burst((*siblings, None, None), race_probe, lambda: os.replace(directory / staged, directory / target))
+        del versions[staged]
+        versions[target] = new
+        check_fd(pin, old, 1)
+        # A fresh grant on the replacement must not alias the original,
+        # even when the last surviving hard link is opened concurrently.
+        tasks = (*versions, None, None)
+        results = burst(tasks, probe)
+        assert results[-2:] == [set(versions)] * 2
+        rejected(errno.ENOENT, os.open, peer / staged, os.O_RDONLY)
+        burst((*siblings, target, None), race_probe, lambda: (directory / alias).unlink())
+        del versions[alias]
+        check_fd(pin, old, 0)
+        rejected(errno.ENOENT, os.open, peer / alias, os.O_RDONLY)
+        assert probe(None) == set(versions)
+        probe(target)
+    for name in versions:
+        (directory / name).unlink()
+    directory.rmdir()
+    print("TEST parallel sibling LOOKUP, READDIR, replacement, hard link and last unlink PASS", flush=True)
 
 
 def check_replacements(left, right):
@@ -284,7 +369,11 @@ def check_transition(phase, transition, readers, transient):
         path, pin, inode, data = readers[shard]
         expected = {inode: data}
         try:
-            if op == "stat":
+            if op == "scan":
+                with os.scandir(path.parent) as scan:
+                    matches = [entry.inode() for entry in scan if entry.name == path.name]
+                assert matches == [inode], (path, matches, inode)
+            elif op == "stat":
                 check_stat(path.stat(), expected)
             elif op == "fstat":
                 check_stat(os.fstat(pin.fileno()), expected)
@@ -300,7 +389,7 @@ def check_transition(phase, transition, readers, transient):
             return errno.errorcode[error.errno]
         return "OK"
 
-    tasks = [(shard, op) for shard in sorted(readers) for op in ("stat", "fstat", "open")]
+    tasks = [(shard, op) for shard in sorted(readers) for op in ("stat", "fstat", "open", "scan")]
     results = burst(tasks, probe, None if offline else lambda: transition(phase))
     summary = " ".join(f"{shard}.{op}={result}" for (shard, op), result in zip(tasks, results))
     print(f"TEST {phase} concurrent metadata {summary} PASS", flush=True)

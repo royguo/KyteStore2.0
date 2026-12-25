@@ -3,6 +3,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <tuple>
 
 #include "kytestore/cpp/runtime.h"
 #include "protocol.h"
@@ -12,7 +13,9 @@ namespace neofs::sdk::internal {
 // Only requests queued before the runtime starts the send may share a frame.
 // Never join an in-flight query, including a second query for the same name.
 class StatWindow {
-  using Key = std::pair<Inode, uint16_t>;
+  // A nested runtime job belongs to its submitting worker. Native callers
+  // have no worker affinity and share only the separate kAnyWorker lane.
+  using Key = std::tuple<Inode, uint16_t, uint32_t>;
   struct Frame {
     explicit Frame(Inode parent) : request{Op::StatNode, parent} {}
     Request request;               // Owned names, one parent and one target shard.
@@ -24,12 +27,15 @@ class StatWindow {
  public:
   class Slot {
    public:
-    // A single name, a refused runtime post or an older owner uses the
-    // original point request. Never replay a transport or decoding error.
+    // A failed post or a rejected batch can fall back to a point request.
+    // A dispatched singleton has already used the scalar wire format.
     std::optional<Status> Finish(Reply& reply) {
       frame_->done.Wait();
-      if (frame_->request.batch.size() == 1 || frame_->status.code == KYTESTORE_INVALID_ARGUMENT ||
-          frame_->status.code == KYTESTORE_UNSUPPORTED)
+      if (frame_->request.batch.empty()) {
+        reply = std::move(frame_->reply);
+        return std::move(frame_->status);
+      }
+      if (frame_->status.code == KYTESTORE_INVALID_ARGUMENT || frame_->status.code == KYTESTORE_UNSUPPORTED)
         return std::nullopt;
       if (!frame_->status.ok()) return frame_->status;
       auto& row = frame_->reply.results[index_];
@@ -47,8 +53,8 @@ class StatWindow {
     size_t index_;                  // Stable ordinal even when a name occurs more than once.
   };
 
-  Slot Start(uint16_t shard, const Request& point, size_t limit, const auto& runtime, auto send) {
-    const Key key{point.parent, shard};
+  Slot Start(uint16_t shard, const Request& point, size_t limit, const auto& runtime, uint32_t worker, auto send) {
+    const Key key{point.parent, shard, worker};
     std::shared_ptr<Frame> frame;
     {
       std::lock_guard lock(mutex_);
@@ -75,9 +81,16 @@ class StatWindow {
         if (code) {
           // No wire request was attempted. Reuse each caller's own lane.
           frame->status.code = KYTESTORE_UNSUPPORTED;
-        } else if (frame->request.batch.size() > 1) {
-          frame->status = send(key.second, frame->request, frame->reply);
-          if (frame->status.ok() && frame->request.batch.size() != frame->reply.results.size())
+        } else {
+          // Issue a lone name directly here. Waking the original caller
+          // only to send the same point request adds another scheduling hop.
+          auto& request = frame->request;
+          if (request.batch.size() == 1) {
+            request.name = std::move(request.batch.front().name);
+            request.batch.clear();
+          }
+          frame->status = send(std::get<1>(key), request, frame->reply);
+          if (frame->status.ok() && request.batch.size() != frame->reply.results.size())
             frame->status.code = KYTESTORE_PROTOCOL_ERROR;
         }
       } catch (const std::bad_alloc&) {
@@ -90,7 +103,7 @@ class StatWindow {
     // Admission may already have published this frame to other callers.
     // If allocating the runtime job fails before handoff, wake them too.
     try {
-      auto posted = runtime.Post(run);
+      auto posted = runtime.Post(run, worker);
       if (!posted.ok()) run(posted.code);
     } catch (...) {
       run(KYTESTORE_OUT_OF_MEMORY);
@@ -100,6 +113,6 @@ class StatWindow {
 
  private:
   std::mutex mutex_;                               // Only protects unsent frames. Never held over IO or a post.
-  std::map<Key, std::shared_ptr<Frame>> pending_;  // At most one frame per parent and shard, bounded by admission.
+  std::map<Key, std::shared_ptr<Frame>> pending_;  // Only one pending frame per parent, shard and worker.
 };
 }  // namespace neofs::sdk::internal

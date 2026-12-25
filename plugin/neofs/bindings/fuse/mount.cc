@@ -14,6 +14,16 @@ void Mount::Remember(const FileInfo& info, Inode parent, const DirectoryHandle& 
   Node next{containing, directory, parent, info.name, 1};
   auto [it, inserted] = nodes.try_emplace(info.inode, std::move(next));
   if (!inserted) {
+    // A remote rename can leave the original inode reachable through
+    // another name. A cached LOOKUP of the old name must never authorize
+    // an OPEN (especially O_TRUNC) via that new binding.
+    const auto& prev = it->second;
+    if (prev.binding == Node::Binding::Rebound ||
+        (prev.binding == Node::Binding::Cached && (prev.parent_id != parent || prev.name != next.name))) {
+      names.Erase(prev.parent_id, prev.name);
+      names.Erase(parent, next.name);
+      next.binding = Node::Binding::Rebound;
+    }
     next.lookups += it->second.lookups;
     next.pages = it->second.pages;
     next.readers = it->second.readers;
@@ -25,13 +35,15 @@ void Mount::Remember(const FileInfo& info, Inode parent, const DirectoryHandle& 
 // Live descriptions keep their own identity even after the last unlink.
 int Mount::CheckEdit(Inode id) {
   auto it = nodes.find(id);
-  if (it == nodes.end() || !it->second.cached_lookup || it->second.readers || writers.Contains(id)) return 0;
+  if (it == nodes.end()) return 0;
   auto& node = it->second;
+  if (node.NeedsLookup()) return ESTALE;
+  if (node.binding != Node::Binding::Cached || node.readers || writers.Contains(id)) return 0;
   FileInfo current;
   auto status = client.Stat(node.parent, node.name, current);
   if (!status.ok()) return sdk::posix::Errno(status);
   if (current.inode != id) return ESTALE;
-  node.cached_lookup = false;
+  node.binding = Node::Binding::Fresh;
   return 0;
 }
 void Mount::Forget(Inode id, uint64_t count) {
@@ -81,10 +93,12 @@ int Mount::Run(const char* path) {
           const auto stats = client.GetClientStats();
           std::fprintf(stderr,
                        "NeoFS mount metadata_peak=%zu metadata_limit=%zu metadata_submitted=%llu "
-                       "metadata_rejected=%llu sdk_rejected=%llu metadata_merged=%llu\n",
+                       "metadata_rejected=%llu sdk_rejected=%llu metadata_merged=%llu metadata_wakeups=%llu "
+                       "metadata_bypassed=%llu\n",
                        metadata.Peak(), metadata.Limit(), (unsigned long long)metadata.Submitted(),
                        (unsigned long long)metadata.Rejected(), (unsigned long long)stats.rejected,
-                       (unsigned long long)metadata.Merged());
+                       (unsigned long long)metadata.Merged(), (unsigned long long)metadata.Wakeups(),
+                       (unsigned long long)metadata.Bypassed());
           std::fprintf(stderr,
                        "NeoFS mount read_peak=%u read_limit=%u grouped_reads=%llu read_groups=%llu "
                        "queue_rejected=%llu\n",
