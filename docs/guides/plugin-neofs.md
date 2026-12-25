@@ -1,170 +1,298 @@
 # NeoFS architecture and operations guide
 
-NeoFS stores a filesystem in one existing [Blob namespace](blob-namespaces.md). It provides a native C++ client, a C ABI, an optional [Java SDK](#use-the-java-sdk) and [HDFS-style adapters](../../plugin/neofs/README.md#hdfs-adapter). Linux applications can also use the optional [FUSE mount](#mount-neofs-on-linux). One NeoFS MetaServer (NM) can manage several logical shards. The KyteStore MetaServer (MS) still manages Blobs and the leases used to publish shard heads.
+<a id="contents"></a>
 
-Platform engineers can use the deployment and recovery procedures to operate a cluster. Application teams can start with a working namespace, choose a client and check their workload against the consistency guarantees.
+[简体中文](plugin-neofs_CN.md) · [Guide index](README.md) · [Plugin source](../../plugin/neofs)
 
-| Task | Where to start |
+**Choosing an interface?** Start with [capabilities](#ch02) and [limitations](#ch03). **Bringing up a cluster?** Follow [deployment](#ch05) through [first mount](#ch10). **Responding to an incident?** Start with [online diagnosis](#ch15) before stopping services.
+
+| Plan and deploy | Access and consistency | Operate and verify |
+| --- | --- | --- |
+| [01. Introduction](#ch01) | [07. Filesystem Management](#ch07) | [13. Storage Management and Garbage Collection](#ch13) |
+| [02. Features and Compatibility](#ch02) | [08. Native SDK](#ch08) | [14. Monitoring and Observability](#ch14) |
+| [03. Limitations](#ch03) | [09. HDFS API and Java SDK](#ch09) | [15. Administration and Troubleshooting](#ch15) |
+| [04. Architecture](#ch04) | [10. Linux FUSE](#ch10) | [16. Performance Benchmarks](#ch16) |
+| [05. Installation and Deployment](#ch05) | [11. Application Integration](#ch11) | [17. Upgrade and Compatibility](#ch17) |
+| [06. Configuration and Tuning](#ch06) | [12. Consistency and Reliability](#ch12) | [18. Technical Reference](#ch18) |
+
+<a id="ch01"></a>
+
+## 01. Introduction
+
+NeoFS is a distributed filesystem built on KyteStore. A file can grow through appends, receive random overwrites and move between directories. Clients read and append external data directly on ChunkServers. NeoFS MetaServers (NMs) own the file index and publish the changes that make a write visible to other clients.
+
+> NeoFS is under active development. Evaluate it on a dedicated namespace before entrusting it with the only copy of a dataset. Review [limitations](#ch03), [failure handling](#ch12) and [upgrade requirements](#ch17) first.
+
+![Native applications, Linux mounts and HDFS clients use NeoFS SDK processes. Multiple NMs own shards. The SDK accesses Data Blobs directly and NMs journal metadata on Meta Blobs.](images/neofs/architecture.svg)
+
+### Choose how to connect
+
+| Workload | Start here | First decision |
+| --- | --- | --- |
+| Parallel import and random reads | [Native C++ and C](#ch08) | Use bounded concurrency. Choose C++ for the broader asynchronous API. |
+| Data lake jobs | [HDFS adapters and Java](#ch09) | Adapt stream creation and commit handling in the application. |
+| Training, model weights and checkpoints | [Linux FUSE](#ch10) and [application examples](#ch11) | Publish completed versions. Give each parallel writer its own file when possible. |
+
+In a [five-node NVMe test](#ch16), 8 jobs writing 8 files reached 19,956 mounted 4 KiB random overwrite IOPS including final sync. The same 8 jobs sharing one file reached 5,227 IOPS. Choose a benchmark that matches how many files your application can write independently.
+
+### First successful IO
+
+1. [Build and start KyteStore](#ch05) or verify an existing cluster. Check that three eligible storage placements are available. Register a dedicated [Blob namespace](blob-namespaces.md).
+2. On a **new, empty** namespace run [format and start](#ch07) once. On an existing filesystem start its matching NMs with the original placement. Wait for every shard to be ready.
+3. [Mount](#ch10) or [open a native client](#ch08). Write a test file, check the close result, reopen and compare the bytes. Confirm the same filesystem ID and shard coverage in [AdminServer](#ch14).
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch01)
+
+<a id="ch02"></a>
+
+## 02. Features and Compatibility
+
+Choose the [native SDK](#ch08) to control placement, batch operations and asynchronous writes. Use the [HDFS adapters](#ch09) for stream and directory APIs. Use the [Linux mount](#ch10) for applications that need file descriptors, advisory locks or memory mapping. All access paths share the same files and writer leases.
+
+### Capability matrix
+
+**Supported** means the interface implements the named operation. **Partial** identifies a restriction described below. **Unsupported** means that interface offers no such operation or rejects it. **Unverified** means the available tests do not establish the behavior. **—** means the question does not apply to that interface. Each column describes the public interface on a newly formatted volume.
+
+| Capability | Native C++ | Native C | HDFS C++ | HDFS C | Java | FUSE |
+| --- | --- | --- | --- | --- | --- | --- |
+| Create, open, read, append and sync | Supported | Supported | Supported | Supported | Supported | Supported |
+| Seek and positioned reads | Supported | Supported | Supported | Supported | Supported | Supported |
+| Positioned writes | Supported | Supported | Unsupported | Unsupported | Unsupported | Supported |
+| Shrink or extend by truncating | Supported | Supported | Partial | Partial | Partial | Supported |
+| List directories and rename across shards | Supported | Supported | Supported | Supported | Supported | Supported |
+| Create hard links | Supported | Supported | Unsupported | Unsupported | Unsupported | Supported |
+| Create, read and follow symbolic links | Partial | Unsupported | Unsupported | Unsupported | Unsupported | Supported |
+| Set mode, ownership and `user.*` attributes | Supported | Unsupported | Unsupported | Unsupported | Unsupported | Supported |
+| BSD and POSIX advisory locks | Supported | Unsupported | Unsupported | Unsupported | Unsupported | Supported |
+| Punch holes and zero ranges | Supported | Unsupported | Unsupported | Unsupported | Unsupported | Supported |
+| Batch ingest and async positioned writes | Supported | Supported | Unsupported | Unsupported | Unsupported | — |
+| Recover an exclusive writer lease | Supported | Supported | Supported | Supported | Supported | — |
+| Block locations and replica hosts | Partial | Partial | Partial | Partial | Partial | — |
+| Linux `mmap` and `msync` | — | — | — | — | — | Supported |
+| End-to-end multi-host GPU training through the mount | — | — | — | — | — | Unverified |
+
+Native C++ stores and reads link targets. Linux resolves them through FUSE. HDFS truncation can only shrink files or retain their length. Native and HDFS APIs report logical input splits without replica hosts. The C adapters share a client, so a C application can switch to the native API for positioned writes after closing the HDFS writer.
+
+### Compatibility checks
+
+Check the [native C++](../../plugin/neofs/include/neofs/sdk/client.h), [native C](../../plugin/neofs/include/neofs/c/sdk.h), [HDFS C++](../../plugin/neofs/include/neofs/hdfs/filesystem.h) and [HDFS C](../../plugin/neofs/include/neofs/c/hdfs.h) interfaces separately. The [Java binding](../../plugin/neofs/bindings/java/README.md) implements Hadoop `FileSystem` and `LeaseRecoverable` through JNI. Keep the JAR and native libraries from the same build together.
+
+The [Java ecosystem tests](../../plugin/neofs/tests/ecosystem/README.md#coverage) exercise specific versions of Parquet, ORC, Spark, Flink, Iceberg and Paimon on local engines. The [mount tests](../../plugin/neofs/tests/fuse/training.py) cover dataset and checkpoint access. Before rollout, repeat the application's publish, reopen and recovery sequence on the intended hosts with the actual client versions.
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch02)
+
+<a id="ch03"></a>
+
+## 03. Limitations
+
+### Scale and capacity
+
+**Hard limits.** The [SDK constants](../../plugin/neofs/include/neofs/sdk/types.h), [client contract](../../plugin/neofs/include/neofs/sdk/client.h) and [request checks](../../plugin/neofs/src/sdk/rpc/inode_client.cc) distinguish the size of a file, a call and an individual RPC. Count names and paths in bytes after URI decoding.
+
+| Scope | Limit | Consequence |
+| --- | --- | --- |
+| [Path](../../plugin/neofs/src/sdk/path/paths.h) and [name](../../plugin/neofs/src/protocol.cc) | 4,096 bytes for the native path including slashes, excluding the terminator. Each name is 1–255 bytes. A symlink target is 1–4,095 bytes. | A component cannot contain slash or NUL, or equal `.` or `..`. Relative paths must fit after resolving the working directory. Linux can impose a shorter limit. |
+| [File length](../../plugin/neofs/src/index/files.cc) | `INT64_MAX` bytes (8 EiB minus 1 byte) including holes | A [write beyond this length](../../plugin/neofs/tests/filesystem.cc) fails with `INVALID_ARGUMENT`. Sparse growth reserves no physical space. |
+| Whole-file calls | 4 KiB per file for `CreateFile`, `ReadFile` and `WriteFile` | Oversized inputs or reads return `REQUEST_TOO_LARGE`. Use streams, range IO or ingest for larger files. |
+| Single native range | 256 KiB for `PRead`, `PWrite` or `Append`. Up to 1,024 [vector slices](../../plugin/neofs/src/sdk/io/vectored.cc) sharing 256 KiB per contiguous vector call. | Split larger requests. A stream can transfer more using multiple requests. |
+| Multiple ranges | `ReadRanges` accepts 1–4,096 nonempty disjoint ranges totaling up to 16 MiB. `MultiPRead` accepts up to 4,096 named ranges, each up to 256 KiB and 16 MiB in total. | [Exact reads](../../plugin/neofs/src/sdk/io/exact_ranges.h) can span requests. A short exact read returns `READ_PAST_END`. Named reads can succeed with fewer bytes at EOF. |
+| Directory pages and batch reads | 1–512 entries per page. Up to 4,096 names per `StatMany` or whole-file read window. Up to 256 items per lookup or read RPC and 1 MiB of read payload. | Continue with the returned cursor. Page size does not cap directory size. |
+| Batch edits | 64 items per `CreateFiles`, `WriteFiles` or `UnlinkMany` call. Up to 65,536 pairs per `RenameMany`. | Check each result. Each source and destination pair commits separately. |
+| [Ingest](../../plugin/neofs/src/sdk/io/batch.h) | 1–4,096 distinct files in one parent per call. Up to 256 files and 4 MiB of payload per merged RPC. | Larger files upload in parts. Check the status of each file even if the call succeeds. |
+| [Inode allocation](../../plugin/neofs/src/index/placement.h) and [links](../../plugin/neofs/src/index/link.cc) | 47-bit sequence per shard. Up to `UINT32_MAX` names per linked file. | [Open leases](../../plugin/neofs/src/index/handles.cc) consume sequence numbers too. Striped directories can skip numbers. Sequence exhaustion returns `NO_SPACE`. Link overflow returns `METADATA_LIMIT_EXCEEDED`. |
+| [Data Blob grants](../../plugin/neofs/src/storage/data_blob_manager.h) | Up to 4,096 Data Blobs open for writing per shard | [Allocation](../../plugin/neofs/src/storage/data_blob_manager.cc) returns `BUSY` at the limit. One Blob can serve many files. |
+| [Topology](../../src/protocol/topology/types.h) | Up to 65,535 live members per [Coordinator group](../../src/coordinator/topology/directory.cc), including SDK peers and NMs | Leave membership capacity for clients. The [preferred NM count](../../plugin/neofs/src/server/node_options.h) cannot exceed the formatted shard count. |
+
+**Settings and defaults.** A business namespace can hold one NeoFS filesystem. Choose the format settings before loading data. Conflicting geometry supplied at startup returns `CONFLICT`. Check the [format](../../plugin/neofs/src/format/superblock.cc), [server settings](../../plugin/neofs/src/server/registration.h), [defaults](../../plugin/neofs/src/storage/segment.h) and [resource plan](../../plugin/neofs/src/resources.cc) for the deployed build.
+
+| Setting | When selected | Accepted range | Default |
+| --- | --- | --- | --- |
+| `--shards` | Format | 1–65,535 logical metadata shards | 1. SDK value 0 discovers the formatted count. |
+| Directory width | Creation | 1 through the formatted shard count | Distinct NMs in the client's topology snapshot. Root spans all shards. |
+| `--segment-bytes` | Format | 32 KiB–[128 GiB](../../include/kytestore/c/blob.h) per Blob including framing | 4 GiB |
+| `--segments` | Format | 1–64 checkpoint generations before repacking, effective minimum 2. Also limits idle Data Blob readers. | 8 |
+| `--rpc-merge-filesize-upper-limit` | Format | 4 KiB–1 MiB per file eligible for ingest merging | 256 KiB |
+| `--capacity-bytes` | Format | Advisory user byte target | 0 means unlimited. Exceeding it does not reject writes. |
+| `--inlined-filesize-upper-limit` | NM startup | 0–1,024 bytes | 1,024 bytes |
+| Effective CPU and memory | Each NM or SDK | At least one logical CPU and 512 MiB per NM or 64 MiB per native SDK | Both required |
+| [Async read and write depths](../../plugin/neofs/include/neofs/sdk/options.h) | SDK open | 1–4,096 each, including running and queued jobs | Automatic within the resource budget |
+
+**Verified scope.** The [sparse file test](../../plugin/neofs/tests/sdk/filesystem_contract.cc) extends a file to 1 TiB, punches a hole and verifies the length and reads back zeros after restart. The [five-host writer run](#ch16) used one NM, four shards and three replicas. Neither establishes a production ceiling for stored bytes, files, names per directory or simultaneous clients. Test those dimensions with representative file sizes, directory layouts, churn and recovery time. A [checkpoint generation](../../plugin/neofs/src/storage/tree/store.cc) can span several Blobs. Budget separately for replicas, metadata, allocation rounding and delayed reclamation. Monitor [space reports](#ch13). The logical usage figure counts holes and counts each linked file once. A subtree summary counts every hard link.
+
+The Data Blob grant limit applies to a shard. It gives no estimate of how many files a client can keep open. Size that workload separately. For FUSE, check the application’s file descriptor limit, the number of live leases and the resources available for renewal.
+
+### Filesystem semantics
+
+- Directory width stays fixed across NM changes. Entries arrive in stripe and hash order. Sort explicitly when an application needs lexical order.
+- A [rename](../../plugin/neofs/tests/directory_transaction.cc) commits one pair within one filesystem, including across shards. Native `Rename` defaults to no replacement. Replacing a directory requires an empty destination directory. Open readers and hard links retain the old inode when a name is replaced.
+- Recursive deletion freezes each directory before processing its children. A failure can leave part of the tree frozen indefinitely. Confirm the original inode before resuming. The root cannot be removed. Concurrent operations on a frozen directory can return `BUSY`.
+- Holes read as zeros. A successful [`MultiPWrite`](../../plugin/neofs/tests/integration/sdk_cluster.cc) applies 1–64 nonempty ranges totaling at most 256 KiB to one open file atomically. Later ranges win overlaps. This guarantee does not extend across files.
+
+The current [format](../../plugin/neofs/src/format/superblock.h) uses superblock version 9 and segment version 22. A version mismatch or unknown feature bit returns `UNSUPPORTED`. Existing volumes retain their feature flags. Use `GetFilesystemInfo` to check `symbolic_links` and `inode_attributes` before relying on symbolic links, attributes, special nodes or locks.
+
+### Consistency and publication
+
+A valid open file handle pins the inode. A read overlapping a write or truncate can fail or return old data or a mixture of versions. A path walk, paginated listing or batch across owners has no common snapshot. The [extent cache](../../plugin/neofs/src/sdk/io/extent_cache.h) normally polls active shards every second and expires unconfirmed mappings after three seconds. Another SDK can see older mappings until refresh. Disabling `cache_extents` forces an owner lookup for each positioned read. Kernel and stream caches can still hold data.
+
+An aligned write through an automatically renewed exclusive handle can return before metadata publication. Wait for and check every future, then check `FSync` and `CloseFile`. Publish a closed temporary file by rename. For a multi-file version, publish a manifest last and have consumers read it once. A directory sync does not flush open children.
+
+### POSIX and FUSE
+
+| Area | Boundary and action |
 | --- | --- |
-| Plan placement and fault tolerance | [Architecture](#architecture) · [KyteTree and WAL](#how-each-shard-stores-metadata) · [Cluster configuration](#configure-the-cluster) |
-| Bring a filesystem online | [Format and start](#start-a-filesystem) · [Multiple owners](#deploy-multiple-nms) · [Directory width](#choose-a-directory-width) |
-| Run an existing application | [Linux mount](#mount-neofs-on-linux) · [Application compatibility](#application-compatibility) · [Java](#use-the-java-sdk) · [HDFS](#use-the-hdfs-adapter) |
-| Publish and consume data | [Visibility](#page-cache-and-visibility) · [Training datasets](#training-datasets-and-checkpoints) · [Writer recovery](#recover-a-writer) |
-| Measure performance | [Run neofs_fio](#compare-native-and-mounted-io) · [Five-node FUSE results](#exclusive-writers-on-five-nodes) · [Two-node baseline](#earlier-shared-writers-on-two-nodes) · [Metadata benchmarks](#check-metadata-commits-with-nm_bench) |
-| Operate and troubleshoot | [Space](#check-filesystem-space) · [Health and ownership](#check-nm-ownership-and-reporting) · [Offline verification](#check-published-metadata-and-file-data-offline) · [Diagnostics](#diagnose-throughput-and-recovery) |
+| [Writers](../../plugin/neofs/src/adapters/posix/writers.h) | Two mounts can open the same file for writing. A competing positioned write or truncate can receive `EBUSY` when acquiring the data lease. Append or a successful advisory lock on a writable descriptor selects shared writes until final release. |
+| [Mappings](../../plugin/neofs/tests/fuse/mapped_write.py) | Check `msync(MS_SYNC)`, `fsync` and close for shared writes. Reopen and remap on other mounts after publication. Concurrent truncation can cause `SIGBUS`. Use `--immutable-dataset=true` only while publishers leave the data unchanged. |
+| [Attributes](../../plugin/neofs/src/format/attributes.h) | Only `user.*` extended attributes, with names up to 255 bytes. All encoded inode attributes together must fit in 4 KiB. Timestamps have millisecond precision. Reads do not update atime. |
+| [Locks](../../plugin/neofs/bindings/fuse/locks.cc) | BSD whole-file locks and POSIX process locks are independent. The limits are [128 grants per inode](../../plugin/neofs/src/format/advisory_lock.h) and 1,024 pending requests per mount. Excess requests return `ENOLCK`. Order locks in the application to avoid deadlock. |
+| [Linux operations](../../plugin/neofs/bindings/fuse/directory.cc) | Rename exchange and whiteout return `EOPNOTSUPP`. Hole punching and zeroing are logical. Physical reservation, range collapse and insertion are unavailable. FIFO and Unix socket traffic stays local. |
 
-## Architecture
+In the [five-node test](#ch16), the mounted filesystem ran 238 Linux `pjdfstest` scripts. The suite recorded 8,770 passing checks and 28 failures marked `TODO` by the suite, 27 in `chown/00.t` and 1 in `unlink/08.t`. No other checks failed. These results cover the tested Linux configuration. They do not establish full POSIX conformance.
 
-![NeoFS SDKs read and write Data Blobs directly on ChunkServers. Each NM coordinates its shards and persists inodes, extent mappings, the journal and writer tokens in Meta Blobs. Reader tokens stay in memory.](images/neofs-plugin-architecture.png)
+### HDFS API
 
-The diagram illustrates [erasure coding (EC) in KyteStore](../design/sdk.md#redundancy-at-blob-creation). Each stripe has K data fragments and P parity fragments on separate ChunkServers. The current NeoFS plugin requires three replicas for both Meta Blobs and Data Blobs.
+NeoFS exposes Hadoop-style APIs under `neofs://`. Applications requiring the HDFS wire protocol, `DistributedFileSystem` or `HdfsDataInputStream` need adaptation. Block locations describe 128 MiB logical splits with no hosts or racks. The [Java client](../../plugin/neofs/bindings/java/src/main/java/io/kytestore/neofs/NeoFileSystem.java) accepts positive block-size hints and rejects custom replication, permissions, ownership, checksums and atime updates.
 
-* **Client processes.** Each process can run its own NeoFS SDK with independent file handles and an extent cache. The HDFS adapter (`neofs::sdk::hdfs::FileSystem` or `neofs_hdfs_*`) and POSIX operations such as `OpenFile`, `PRead` and `PWrite` share the native client within that process.
-* **Shard owners.** Each shard has one active NM. Every SDK discovers shard owners through CO and can send peer RPCs to any of them. Each NM serializes metadata changes independently for each shard, manages open handles and publishes shard heads under MS leases. Each client process and NM uses its own KyteStore Blob SDK.
-* **Storage.** Meta Blobs hold directory entries, inodes and extent indexes. A small file can reside inline in metadata (up to 1 KiB by default). Each external extent maps a logical file range to a Data Blob ID, offset and length. The NeoFS SDK uses its Blob SDK to read and append external data directly on CS. It sends the resulting extent descriptors to the shard owner. The NM serializes metadata changes, commits the journal to Meta Blobs and enforces writer exclusion. Durable writer tokens survive an NM restart. Reader tokens used for extent caching live in memory and depend on the current owner and metadata revision.
-* **Reads and maintenance.** With a valid cached extent and reader token, the SDK can read the Data Blob directly. Otherwise it asks NM for the mapping or inline bytes. Rename changes metadata without copying external file contents. NM reclaims obsolete space in both kinds of Blob.
+[`Create`](../../plugin/neofs/tests/hdfs/filesystem.cc) overwrites by default with a fresh inode. Pass `false` to reject an existing name. Create and append hold an exclusive writer lease. Extending by truncate returns `INVALID_ARGUMENT`. For buffered output, check [`HFlush` or `HSync`](../../plugin/neofs/src/adapters/hdfs/output_stream.cc) and close. Java [vectored reads](../../plugin/neofs/bindings/java/src/main/java/io/kytestore/neofs/VectorReads.java) group up to 256 ranges and 4 MiB per JNI batch. Wait for all futures before closing.
+
+### Availability and failures
+
+[Shard takeover](../../plugin/neofs/src/server/shard_manager.cc) needs an eligible NM, a new ownership lease and successful recovery. The default NM ownership lease is 15 seconds. [File leases](../../plugin/neofs/include/neofs/sdk/file.h) last 60 seconds with automatic renewal by default. Neither duration bounds downtime. Loss of shard 0 can also interrupt cross-shard transactions and global space reports. Other healthy shards can continue [independent operations](../../plugin/neofs/tests/chaos/isolation_client.cc).
+
+- On `UNAVAILABLE`, retry a side-effect-free read at the same offset with bounded backoff. On `BUSY`, reduce concurrency or resolve writer contention. A failed read is never EOF.
+- On `OUTCOME_UNKNOWN`, stop dependent writes. Compare inode identities, lengths and expected bytes before replay. [FUSE](../../plugin/neofs/src/adapters/posix/file.cc) can report `EIO` for such a failure. Java exposes `NeoIOException.isOutcomeUnknown()`.
+- Recovering an exclusive lease can revoke a live writer. Keep the observed lease ID for conditional recovery. After losing a lease, reopen and reacquire any required locks.
+
+### Security and isolation
+
+Use a trusted client network. The [mount](../../plugin/neofs/bindings/fuse/mount.cc) restricts access to the mounting user by default and uses `default_permissions`, `nosuid` and `nodev`. Sharing through `--allow-other=true` requires inode attributes and consistent numeric IDs. Native clients can bypass Linux mode checks. NeoFS provides no distributed POSIX ACL enforcement. Absolute symlinks can lead outside the mount. Restrict metrics and [unauthenticated metadata inspection](../../plugin/neofs/README.md#filesystem-initialization) to a private management network.
+
+### Performance limits and mitigations
+
+| Symptom | Likely cause | First change to test |
+| --- | --- | --- |
+| More writers add latency on one mount | Writes to the same inode serialize, including aliases | Give each worker a separate file and publish a manifest. |
+| Random small writes lag | Partial blocks can require reading the original bytes and waiting for publication | Combine adjacent changes into aligned 4 KiB blocks where practical. Keep required sync points. |
+| A directory dominates one NM | Its original width still limits placement | Create a wider directory and ingest new files there. Reuse listing attributes to avoid extra lookups. |
+| Bursts return `BUSY` | [Admission limits](../../plugin/neofs/src/resources.cc) constrain jobs and bytes separately | Bound outstanding jobs and bytes. Check queue rejections before increasing depth. |
+| Space use stays high after deletion | Open handles, obsolete records and pending GC delay reclamation | Close unused handles and track [space and GC](#ch13) across fresh reports. |
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch03)
+
+<a id="ch04"></a>
+
+<a id="architecture"></a>
+
+## 04. Architecture
+
+### Services and ownership
+
+The [overview](#ch01) shows two clients and two NMs. Either client can use any ready shard. Each process has its own Blob SDK. All access paths ultimately use the native NeoFS client. A Linux mount embeds that client and adds a local kernel boundary. The HDFS adapters need no FUSE gateway.
+
+| Component | Persistent responsibility | Request path |
+| --- | --- | --- |
+| Coordinator (CO) | Cluster directory and plugin membership through the shared MetaStore | SDKs and NMs use topology snapshots to find shard owners. |
+| KyteStore MetaServer (MS) | Blob catalog, locations and grants | Protects shard ownership and confirms Blob metadata such as the published length. |
+| NeoFS MetaServer (NM) | Names, inodes, extent maps, leases and transaction decisions in Meta Blobs | One active owner per shard. An NM can own multiple shards. |
+| ChunkServer (CS) | Replicated Blob data on disks | Run-to-completion (RTC) workers handle disk partitions. Clients and NMs both access CS. |
+
+[NeoFS placement](../../plugin/neofs/src/storage/blob.cc) uses **three replicas** for Meta Blobs and Data Blobs. [KyteStore EC](../design/sdk.md#redundancy-at-blob-creation) is a capability of the underlying Blob service. NeoFS does not offer EC as a filesystem format option.
+
+### From a pathname to an extent
+
+The physical cluster ID selects a cluster. A namespace ID selects an isolated naming scope inside it. One NeoFS [superblock](../../plugin/neofs/src/format/superblock.cc) records the filesystem identity and fixed geometry in that scope. An inode number is meaningful inside that filesystem. Keep the full cluster, namespace and filesystem identity with incident reports.
+
+![Directory entries in two shards refer to one inode whose extents point to two Data Blobs.](images/neofs/placement.svg)
+
+1. Resolve each name using the parent directory's [fixed placement](../../plugin/neofs/src/index/placement.h) and the component's hash rank. The root covers every logical shard. A name can refer to an inode on a different shard.
+2. Follow the stable inode to its home shard. A hard link adds a name. Renaming a directory changes the parent relationship while its descendants keep their identities. Moving a file across shards changes metadata without copying external file contents.
+3. Small values may fit in the inode, up to 1 KiB by default. Otherwise the [extent index](../../plugin/neofs/src/index/extent_index.cc) resolves logical ranges to Data Blob IDs and offsets. Contiguous mappings can coalesce. A file can span Blobs, and one Blob can contain records from many files. Sparse holes read as zeros.
+
+### How each shard stores metadata
+
+Each active shard has one [KyteTree](../../src/core/kytetree/README.md). Its [storage adapter](../../plugin/neofs/src/storage/tree/index.cc) locates base pages and deltas in Meta Blobs. A lookup combines the relevant changes. Hot decoded pages stay in memory. The page budget on an NM and the extent cache in each client are separate.
+
+![The FIFO prepares a root. The WAL writer confirms the prefix before that root becomes visible. A checkpoint preserves later commits.](images/neofs/kytetree.svg)
+
+#### Commit and restart
+
+The [shard queue](../../plugin/neofs/src/server/group.h) selects a compatible prefix of already queued work. Deferred updates from different streams can share a group. At most one publication per stream enters it, preserving the last receipt for retries. Successful edits are ordered. Rejected edits add no changes.
+
+The [WAL writer](../../plugin/neofs/src/server/wal.cc) runs on the shared Blob SDK coroutine runtime. During a WAL write the owner can stage one dependent group against the private root. Reads, lease changes, maintenance and transactions stop that overlap. Ordinary readers see only committed roots. Failure discards dependent work. If the storage outcome is uncertain the owner must resolve the published head before continuing.
+
+The [shared admission budget](../../plugin/neofs/src/server/wal_budget.h) reserves up to 1/64 of effective NM memory for estimated WAL work across all shards. For example, 4 GiB allows 64 MiB. A caller can suspend before entering the shard queue. Monitor `wal-queue-bytes`, `wal-group-blocks`, `nm_wal_queue_peak_bytes` and `nm_wal_queue_waits`. This budget does not bound total process memory.
+
+Under pressure, checkpointing writes page segments and synchronizes the replacement head before [publishing it under the shard lease](../../plugin/neofs/src/storage/tree/store.cc). On recovery, load that checkpoint and replay its committed WAL suffix. Existing pages can outlive multiple checkpoints. Never delete a segment by age.
 
 ### From a system call to storage
 
-The Linux mount embeds a NeoFS SDK. A page miss crosses the local FUSE boundary. The mount process then talks to the same owners and ChunkServers as a native program. It does not require a separate network gateway. The diagram below follows an external file on a regular read/write mount.
+![A cold lookup returns the mapping and a reader token. The SDK reads the external bytes from CS.](images/neofs/read.svg)
 
-```mermaid
-sequenceDiagram
-    participant A as Application
-    participant K as Linux page cache
-    participant F as neofs_mount + NeoFS SDK
-    participant N as Shard owner (NM)
-    participant C as ChunkServers
-    A->>K: pread or mapped access
-    alt Page already present
-        K-->>A: Copy into a read buffer or map the page
-    else Page absent
-        K->>F: FUSE READ
-        F->>N: Resolve the file range
-        N-->>F: Extent locations
-        F->>C: Read Data Blob ranges
-        C-->>F: External data
-        F-->>K: Fill pages
-        K-->>A: Complete read or resume instruction
-    end
-    A->>K: Positioned write
-    K->>F: FUSE WRITE
-    F->>C: Append new bytes to a Data Blob
-    C-->>F: Append result
-    F->>F: Publish Blob length through KyteStore MS
-    F->>N: Publish the extent changes
-    N->>C: Commit the shard journal in a Meta Blob
-    N-->>F: Shared write confirmed
-    F-->>K: Complete write
-    K-->>A: Return byte count
-```
+* **Read.** A Linux page-cache hit can satisfy a mounted read or mapped access locally. On a miss the mount calls the SDK. A valid [extent cache](../../plugin/neofs/src/sdk/io/extent_cache.cc) hit saves a mapping RPC but still reads the external bytes. The NM can return inline bytes directly. First-touch faults and readahead can fetch more than the requested range.
+* **Write.** An overwrite appends new bytes and changes the mapping. [The SDK](../../plugin/neofs/src/sdk/io/data_writer.cc) can defer metadata publication on eligible exclusive writes. A Data Blob acknowledgement and a file publication barrier have different meanings. See [consistency](#ch12) for the exact handoff sequence.
+* **Transactions.** Operations that need agreement across shards use the [transaction manager](../../plugin/neofs/src/transaction/manager.cc) and each shard's existing WAL. A move edits names and parent information. Payloads stay at their original locations.
 
-A mapping can avoid a system call and a copy on a resident page. A first touch can fault, trigger readahead and fetch more bytes than the application uses. A native SDK extent hit skips the mapping request but still fetches external file data. These are two distinct caches.
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch04)
 
-## How each shard stores metadata
+<a id="ch05"></a>
 
-Each active shard has one [KyteTree](../../src/core/kytetree/README.md). The NM runs it on the shard's FIFO queue in the Blob SDK runtime. A single tree holds names, inodes, extents, Data Blob references, durable writer state and usage counters. The SDK's extent cache is private to the client. Increasing the NM page budget helps repeated metadata lookups. It does not increase the client's cache.
+## 05. Installation and Deployment
 
-The [NM storage adapter](../../plugin/neofs/src/storage/tree/index.cc) maps logical pages to base pages and newer deltas in Meta Blobs. Reads combine the base with applicable changes. The owner keeps hot pages in memory and can reload persisted pages on demand. External file contents stay in Data Blobs.
+### Configure the cluster
 
-### Commit and restart
-
-The [shard queue](../../plugin/neofs/src/server/group.h) takes compatible requests already waiting when the owner starts a group. Deferred publications from distinct Data Blob streams can share a commit. Only one publication per stream enters a group so the sender can retry its last receipt. Each operation sees preceding successful edits in FIFO order. Rejected edits contribute no changes.
-
-```mermaid
-sequenceDiagram
-    participant Q as NM shard queue
-    participant T as KyteTree
-    participant W as WAL writer
-    participant B as Meta Blob
-    participant M as KyteStore MS
-    Q->>T: Prepare group A after Data Blob receipts
-    T-->>Q: Private root and one encoded frame
-    Q->>W: Post frame A on the shared runtime
-    par One WAL in flight
-        W->>B: Append A and sync the head
-    and Optional work on the FIFO
-        Q->>Q: Stage compatible requests for B against the private root
-    end
-    alt Sync confirmed and ownership valid
-        B-->>W: Durable prefix
-        W->>T: Publish root A
-        W-->>Q: Complete A and continue with B
-    else Storage outcome unknown
-        W-->>Q: Discard B and withhold success for A and B
-        Q->>M: Resolve the authoritative shard head during recovery
-        Q->>T: Reopen the checkpoint and replay the durable suffix
-    end
-```
-
-[One commit](../../plugin/neofs/src/storage/commit.cc) keeps extent changes, live-byte accounting and the stream's acknowledged end offset together. The publication acknowledgement can arrive after the foreground [data append](#publish-writes-and-recover-a-tail). Use a successful `FSync`, `FDataSync` or `CloseFile` as the writer's publication barrier. If a reply is lost, check the recovered state before repeating a mutation.
-
-The [WAL writer](../../plugin/neofs/src/server/wal.cc) runs on the existing runtime. It starts as soon as a group is ready. During the write the owner may prepare one following group of confirmed publications. A read, lease change, maintenance job or transaction ends this overlap. A failed WAL discards dependent work. The published WAL prefix and independently recoverable Data Blob tails determine which writes survive a restart. If the MS lease for a shard expires, the former owner stops serving that shard.
-
-All shards on an NM share an [admission budget](../../plugin/neofs/src/server/wal_budget.h) of 1/64 of the effective NM memory. At 2 cores and 4 GiB this reserves up to 64 MiB of estimated publication work. An overloaded caller parks before acquiring the shard lock. Check the derived settings `wal-queue-bytes` and `wal-group-blocks`, then compare `nm_wal_queue_peak_bytes` and `nm_wal_queue_waits` with the request rate.
-
-Under WAL or memory pressure the shard writes a checkpoint. It synchronizes the page segments and replacement head before [publishing the head](../../plugin/neofs/src/storage/tree/store.cc) under its MS lease. Only a published head authorizes reclamation. On takeover, the new owner validates the previous committed prefix and rebuilds its indexes before serving the shard. Never delete segments by age. A current checkpoint may still reference older pages.
-
-## Configure the cluster
+For an existing healthy KyteStore cluster, verify versions and placement, then skip to namespace registration. On a fresh cluster use separate Bash terminals or service units for the foreground commands. Examples use TCP, cluster `7401` and namespace `10`. Replace all addresses with your private IPv4 addresses.
 
 ### Size the deployment
 
-| Role | Placement | What to budget and verify |
+![Five-node test topology. The client exchanges metadata with the NM and transfers data directly to three CS nodes. The metadata host is a single point of failure.](images/neofs/topology.svg)
+
+This figure shows the measured setup in [chapter 16](#ch16). The commands below use smaller demonstration images and budgets.
+
+| Layout | Process placement | Failure boundary |
 | --- | --- | --- |
-| Coordinator (CO) and MetaServer (MS) | Use the same persistent MetaStore and cluster ID. Advertise private addresses reachable from all participants. | Health of the database, leases, discovery and registration. Failure here affects more than one filesystem. |
-| ChunkServer (CS) | One process per disk. Provide at least three eligible placements on independent hosts for production. | Allow for three copies, storage metadata, new versions awaiting publication and space awaiting GC. Measure per-disk utilization. |
-| NeoFS MetaServer (NM) | One preferred owner per logical shard. An NM can own multiple shards. Place spare capacity on other NMs for takeover. | Start with 2 GiB per budgeted CPU as a sizing example. Monitor WAL queueing, page reads, ownership and recovery time. |
-| Application hosts | Install the matching SDK or run a mount per host. Use a private network with bidirectional peer connectivity. | Reserve separate memory for the application, its loader workers and the Linux page cache. SDK budgets cover managed allocations. |
+| Minimum for a functional test | One PostgreSQL database, Coordinator (CO), MetaServer (MS), NeoFS MetaServer (NM) and client can share a host. Provide three eligible ChunkServer (CS) nodes, one CS per disk. | A single NM serves shard 0. A single disk cannot satisfy the three-replica policy. |
+| Five hosts | `10.0.0.10` runs PostgreSQL, CO, MS and NM. `.21`, `.22` and `.23` run CS. `.14` runs the application. | Separates client traffic from storage. The metadata host remains a single point of failure. See [measured configurations](#ch16) for different budgets and disks. |
+| High availability | Use a highly available [MetaStore](../design/metastore.md), multiple CO and MS instances sharing the catalog and cluster ID, and [three NMs](#ch07) on `.11`–`.13` with six shards. Give each service and client multiple CO seeds. | Separate hosts and power domains. Keep spare eligible storage nodes for replacement and reserve NM CPU, memory and bandwidth for takeover. Test [failover](#ch12) before production. |
 
-```mermaid
-flowchart TB
-  subgraph Clients["Application hosts"]
-    N1["Native and Java clients"]
-    N2["Linux processes · FUSE mount"]
-  end
-  subgraph Control["Shared KyteStore services"]
-    CO["CO · discovery and ownership"]
-    MS["MS · Blob catalog and leases"]
-    DB[("Persistent MetaStore")]
-    CO --> DB
-    MS --> DB
-  end
-  subgraph Owners["NeoFS namespace 10 · six logical shards"]
-    A["NM 0 · shards 0 and 3"]
-    B["NM 1 · shards 1 and 4"]
-    D["NM 2 · shards 2 and 5"]
-  end
-  subgraph Disks["Three independent storage hosts"]
-    R1[("CS 1 · RTC workers")]
-    R2[("CS 2 · RTC workers")]
-    R3[("CS 3 · RTC workers")]
-  end
-  Clients -. discovery .-> CO
-  Clients -->|Names, tokens, extents| Owners
-  Owners -. ownership grants .-> MS
-  Clients ==>|Data Blobs| Disks
-  Owners -->|Meta Blobs and recovery| Disks
-```
+Budget for three copies of each 64 MiB logical Chunk, plus allocation overhead, storage metadata, unpublished versions, repair and delayed GC. Check actual disk occupancy separately. For instance, 16 × 8 TiB per node gives 128 TiB raw per node. Three such nodes give a 128 TiB logical upper bound before these deductions.
 
-For a first deployment, run the following sequence. On an existing KyteStore cluster, skip schema and disk initialization. Check health and proceed directly to **Register the namespace**. The example uses TCP, Coordinator port 9000 and namespace 10 throughout. Run services in separate terminals or supervise each with a service manager.
+| TCP endpoint in this guide | Who needs access |
+| --- | --- |
+| PostgreSQL `5432`, CO `9000`, MS `9800` | CO and MS use PostgreSQL. Storage processes, NMs and clients must reach CO and discovered service addresses. |
+| CS `19000`, local admin `19001` | MS, CS peers, NMs and SDKs need the data port. Run `chunk_tools` locally on loopback. |
+| NM Peer `19100`, SDK Peer dynamic | Allow bidirectional Peer traffic on a trusted network. The default `--ip=127.0.0.1 --port=0` is local with an OS-selected port. Set explicit peer addresses and ports when filtering traffic. |
+| Optional NM HTTP `9109`, AdminServer `9900` | Restrict to the [management network](#ch14). The NM listener has no authentication. |
 
 ### Build and install
 
-Use the [Linux build prerequisites](../design/build.md#prepare-a-linux-build), Boost headers and a matching C++ runtime. Linux mounts also require `pkg-config`, `libfuse3-dev` and `fuse3` on Debian or Ubuntu. Build on a development host as a regular user.
+From a fresh checkout on Ubuntu 24.04 x86-64, install Git, Ninja, CMake 3.20+, a C11/C++20 toolchain, Boost headers, Python and the [pinned dependencies](../design/build.md#prepare-a-linux-build). Use an empty dependency destination. Run the builds as an ordinary user. The tests start a private PostgreSQL instance.
 
 ```sh
-./build.sh
-./build_plugins.sh --plugin neofs --with-fuse
+sudo bash scripts/ci/install-ubuntu-deps.sh --with-tests
+sudo apt-get install -y fuse3 libfuse3-dev
+deps="$HOME/.local/kytestore-deps"
+CMAKE_BUILD_PARALLEL_LEVEL=8 bash scripts/ci/build-ut-deps.sh "$deps"
+export PHOTON_ROOT="$deps/photon" SPDK_ROOT="$deps/spdk" KYTE_FDB_ROOT="$deps/fdb/usr"
+export LIBAIO_LIBRARY="/usr/lib/$(gcc -print-multiarch)/libaio.so"
+export PKG_CONFIG_PATH="$SPDK_ROOT/dpdk/build/lib/pkgconfig:$PKG_CONFIG_PATH"
+export KYTE_LICENSE_DIR="$deps/licenses" KYTE_BUILD_DIR="$PWD/build-release"
+export CMAKE_GENERATOR=Ninja CMAKE_PREFIX_PATH="$deps/prefix:$CMAKE_PREFIX_PATH"
+./build.sh --release
+./build_plugins.sh --plugin neofs --release --with-fuse
 export PATH="$PWD/output/release/server/bin:$PWD/output/release/server/tools:$PWD/output/neofs/bin:$PATH"
+kytestore_coordinator --version
+kytestore_metaserver --version
+kytestore_chunkserver --version
+grep KYTESTORE_VERSION_STRING output/release/sdk/include/kytestore/version.h
+neofs_metaserver --help
 ```
 
-Deploy matching binaries and SDK libraries together. Preserve the relative paths below when moving an output tree. Use the [Java build](#use-the-java-sdk) for Hadoop applications. Native SDK clients and the benchmark do not link libfuse3.
+The [plugin build](../../plugin/neofs/build.sh) initializes pinned Folly and runs tests before installation. Omit the FUSE packages and `--with-fuse` for a native build. Only `neofs_mount` requires libfuse3 ≥ 3.10. Add `--with-java` for [Hadoop](../../plugin/neofs/bindings/java/README.md) with JDK 17+. `--with-sdsl-test` only adds an experimental index test.
 
 ```text
 output/
 ├── release/
-│   ├── server/       bin/ and tools/ for KyteStore
-│   └── sdk/          matching Blob shared libraries and headers
+│   ├── server/       bin/, libs/, tools/, manifest.json
+│   └── sdk/          include/, libs/, share/, manifest.json
 └── neofs/
     ├── bin/          neofs_metaserver, neofs_fsck, neofs_doctor, neofs_fio
     │                 neofs_mount when built with --with-fuse
@@ -172,136 +300,456 @@ output/
     └── lib/          NeoFS libraries and CMake package
 ```
 
+Deploy matching outputs from one revision. Copy the unpacked server package to storage hosts and the NeoFS and SDK trees to NM and application hosts. Preserve the relative directories, resolving any packaging symlinks when copying. Set `PATH` in each service shell. Compare the server and SDK manifests, C++ runtime and service versions. This checkout declares KyteStore 2.2.0 and NeoFS 0.1.0 in CMake. Record the revision too. The [storage versions](../../plugin/neofs/src/format/superblock.h) are superblock 9 and segment 22. See [upgrades](#ch17) before mixing releases.
+
 ### Bring up the storage services
 
-Use the same [MetaStore settings](../design/metastore.md) on CO and MS. For PostgreSQL, supply the password through the service's secret configuration. Use a database prepared for KyteStore with schema creation privileges for initialization. Replace the example addresses with reachable addresses. Keep the physical cluster ID stable across restarts.
+For the five-host example, prepare PostgreSQL on `.10` with a new database and role. The role needs schema creation rights for initialization. Use the service's secret store for `KYTE_PG_PASSWORD`. For remote CO or MS use the same reachable, fenced database endpoint in place of loopback. [Database configuration](../design/metastore.md)
 
 ```sh
-export KYTE_METASTORE_BACKEND=postgres
-export KYTE_PG_HOST=10.0.0.9 KYTE_PG_DATABASE=kytestore KYTE_PG_USER=kytestore
+sudo apt-get install -y postgresql postgresql-client
+sudo systemctl start postgresql
+sudo -u postgres createuser --pwprompt kytestore
+sudo -u postgres createdb --owner=kytestore kytestore
+```
+
+Set these variables on **both CO and MS**. The interactive prompt is for shells without a service-provided password. Keep the physical cluster ID stable. Apply each schema once during initial provisioning.
+
+```sh
+export KYTE_METASTORE_BACKEND=postgres KYTE_PG_HOST=127.0.0.1
+export KYTE_PG_DATABASE=kytestore KYTE_PG_USER=kytestore
+if [ -z "${KYTE_PG_PASSWORD:-}" ]; then
+  read -rs -p "PostgreSQL password for kytestore " KYTE_PG_PASSWORD
+  printf '\n'
+  export KYTE_PG_PASSWORD
+fi
 export KYTE_COORDINATOR_CLUSTER_ID=7401 KYTE_COORDINATOR_ENDPOINTS=10.0.0.10:9000
+```
+
+Start CO and wait for `Coordinator membership ready`.
+
+```sh
 kytestore_coordinator schema apply
 kytestore_coordinator serve --listen=10.0.0.10 --port=9000
 ```
 
-After `Coordinator membership ready`, run the following on the MS host with those environment settings. Check for `MetaServer bound cluster_id=`.
+Start MS and confirm `MetaServer bound cluster_id=7401`.
 
 ```sh
 kytestore_metaserver schema apply --coordinator-endpoints="$KYTE_COORDINATOR_ENDPOINTS"
 kytestore_metaserver serve --listen=10.0.0.10 --port=9800 --coordinator-endpoints="$KYTE_COORDINATOR_ENDPOINTS"
 ```
 
-For a **fresh** SPDK AIO installation, repeat the next step on three storage hosts with distinct `CS_IP` values and separate data disks. Use a persistent filesystem supporting direct IO. Confirm the disk is mounted at the chosen path. Set the size to fit the disk. The example creates a 32 GiB image. `--format-spdk` initializes that image exactly once.
+On `.21`, `.22` and `.23` set `CS_IP` to the local address. Mount a fresh persistent disk supporting direct IO at `/srv/kyte` and grant the service account write access. Use one [node configuration directory](../design/build.md#chunkserver-storage-target) per host. Each additional disk needs its own data and metadata directories and port pair.
 
 ```sh
-export KYTE_COORDINATOR_ENDPOINTS=10.0.0.10:9000
-export CS_IP=10.0.0.21
+export KYTE_COORDINATOR_ENDPOINTS=10.0.0.10:9000 CS_IP=10.0.0.21
 export KYTE_DISK_DATA_DIR=/srv/kyte/data KYTE_DISK_META_DIR=/srv/kyte/meta KYTE_NODE_CONFIG_DIR=/srv/kyte/node
-mkdir -p "$KYTE_DISK_DATA_DIR" "$KYTE_DISK_META_DIR" "$KYTE_NODE_CONFIG_DIR"
+mountpoint -q /srv/kyte || exit 1
+mkdir -p "$KYTE_DISK_DATA_DIR" "$KYTE_DISK_META_DIR" "$KYTE_NODE_CONFIG_DIR" || exit 1
 test ! -e "$KYTE_DISK_DATA_DIR/device.img" || exit 1
 fallocate -l 32G "$KYTE_DISK_DATA_DIR/device.img" || exit 1
 kytestore_chunkserver 19000 --coordinator-endpoints="$KYTE_COORDINATOR_ENDPOINTS" \
   --listen-address="$CS_IP" --advertise-address="$CS_IP" --admin-port=19001 --format-spdk
 ```
 
-Wait for `registered node=` on each CS. Check locally with `chunk_tools status --admin 127.0.0.1:19001` and verify placement in the [cluster console](cluster-admin.md). Keep the same directories and omit `--format-spdk` on every restart. The [single-node storage tutorial](../design/quickstart.md) explains the underlying disk layout. A single disk alone cannot provide three independent placements.
+**Use `--format-spdk` only on a new image.** This example allocates 32 GiB per disk. Wait for `registered node=`, run `chunk_tools status --admin 127.0.0.1:19001` locally and check [Topology](cluster-admin.md#read-the-cluster-overview) for three distinct live nodes accepting placement.
 
 ### Register the namespace
 
-Choose an unused ID and name, then run this once from an operator host. Record the association between the cluster, namespace ID and superblock ID. Namespace boundaries separate catalogs. Restrict network and host access to trusted participants.
+From an operator host choose an unused [namespace ID and name](blob-namespaces.md). Check the registry before creating the namespace, then verify its Blob listing succeeds and is empty. Namespace IDs separate catalogs and provide no access control. Reserve `neofs.superblock.` and `neofs.shard.` for the filesystem. Never mutate plugin-managed Blobs directly. Use separate namespaces for test workloads.
 
 ```sh
 export KYTE_COORDINATOR_ENDPOINTS=10.0.0.10:9000
+blob_tool namespace-list
 blob_tool namespace-create --namespace-id 10 --name neofs --description "Training and analytics"
 blob_tool list --namespace-id 10
 ```
 
-On an existing namespace, verify its purpose before proceeding. Never run a destructive Blob command on NeoFS-managed names. Use a separate namespace for performance testing.
+Choose [resource budgets](#ch06) and [format once, start the NM and list the root](#ch07). Check a write and read with the [native SDK](#ch08) before serving jobs.
 
-## Start a filesystem
+### Stop and restart safely
 
-Start Coordinator (CO), MS and enough eligible ChunkServers (CS) for three replicas. Use a new, dedicated namespace. The example below uses namespace 10 and a CO on the same host, port 9000. For the multi-host example above use `--coordinator=10.0.0.10:9000` and the node’s own reachable `--ip`. Reserve the `neofs.superblock.` and `neofs.shard.` Blob prefixes for this filesystem. Cleanup may unlink unreachable segments under these prefixes.
+1. Quiesce jobs, wait for pending IO, verify sync and close results, unmount FUSE and close clients. Preserve any uncertain write offsets for [reconciliation](#ch12).
+2. For a full outage, stop the NMs with `SIGTERM` or `Ctrl+C` and wait for exit. Stop CS, MS and CO in that order only if shutting down the entire storage cluster and all other users have drained. Stop the database last.
+3. Restart the database, CO, MS and CS with their saved identities and directories. Run only the service commands without `--format-spdk`. Restart NMs without `mkfs`. Verify the same filesystem ID, all expected ready shards, a [healthy report](#ch15) and previously saved data.
 
-Use the [installed NeoFS package](#build-and-install). A native-only installation can omit `--with-fuse`.
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch05)
 
-The plugin driver needs Boost headers (`libboost-dev` on Ubuntu). It initializes the pinned Folly submodule and tests the server and SDK. Folly is linked into the server. Installed SDK consumers need no Folly headers. The optional `--with-sdsl-test` checks an experimental read-only page index without changing the deployed format.
+<a id="ch06"></a>
 
-Format the unused namespace once. Check the printed `NeoFS superblock` ID, namespace and shard count before starting any owners.
+## 06. Configuration and Tuning
 
-```sh
-output/neofs/bin/neofs_metaserver mkfs --coordinator=127.0.0.1:9000 --namespace=10 --shards=1 --cpus=4 --memory-mib=1024
-```
+### Inspect the effective plan
 
-Start the owner and wait for `NeoFS ready namespace=10 shard=0/1`. For restarts, run this command again without formatting. On a multi-shard owner, wait for each expected shard to report ready before sending a workload. The metrics endpoint can respond while the NM is still recovering its shards.
-
-```sh
-output/neofs/bin/neofs_metaserver --coordinator=127.0.0.1:9000 --namespace=10 --shard=0 --cpus=4 --memory-mib=1024
-```
-
-Start with `--cpus` and `--memory-mib`. Use `--max-inflight-rpcs` only to override the shared limit on physical ChunkServer RPCs. Run with `--dump-config=json` to inspect the derived plan offline. An NM with two effective cores and 1 GiB uses two Blob workers, up to 64 physical RPCs and up to 16 simultaneous Peer exchanges. It allows 17 outbound sockets per participant. See [connection limits](../../plugin/neofs/README.md#connection-limits) for the separate socket settings. Inspect client settings with `GetClientStats().settings.connections` in C++ or `getConnectionSettings()` in Java.
-
-In another terminal, build the [external C++ example](../../plugin/neofs/examples/list.cc) against the installed package and list the root.
+Both `mkfs` and the NM require `--coordinator`, `--cpus` and `--memory-mib`. Supply `--namespace` explicitly because it defaults to 1. Use unique `--name=value` options. These commands validate settings and show their sources without opening the filesystem. Run them in the same container or service environment as the intended process.
 
 ```sh
-plugin/neofs/examples/list.sh 127.0.0.1:9000 127.0.0.1 10 2 128 1
+neofs_metaserver mkfs --generate-config
+neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --cpus=2 --memory-mib=1024 --check-config
+neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --cpus=2 --memory-mib=1024 --dump-config=json
 ```
 
-Arguments are CO endpoint, local peer IPv4, namespace ID, SDK CPU cores, memory in MiB and an optional expected shard count. An empty root prints no entries. Each returned row contains inode, type, size and name. Iterate until the cursor is empty, including when a single page has no entries. Listing follows shard and name hash order.
+Read each `settings` row's `requested`, `value`, `source` and `dependencies`. Values marked `superblock` and `at mount` require an actual open. For an offline placement check add the expected `--shards`. Verify the mounted settings in stderr. [Configuration tests](../../plugin/neofs/tests/config_contract.py) distinguish flags from derived fields.
+
+### Budget each process and client
+
+The [planner](../../plugin/neofs/src/resources.cc) clips the request to visible CPU and memory limits, including Linux affinity, address-space limits and cgroup v2. It plans once at startup. Size every instance separately. Leave room for process stacks, mappings, page cache, the application and loader workers.
+
+| Scope | Required budget | What it covers |
+| --- | --- | --- |
+| NM or formatter | At least 1 logical CPU and 512 MiB | Restricts CPU affinity and lowers soft and hard `RLIMIT_AS`. Virtual allocations can fail while resident memory is low. Start planning at 2 GiB per core for a loaded owner and measure during recovery. |
+| Native SDK | `Options::resources = {cores, bytes}`, minimum 1 core and 64 MiB | Managed concurrency and memory per `Client::Open`. Application buffers and other SDKs are separate. `SetProcessLimits` is optional for a dedicated process before starting threads. |
+| Java | `fs.neofs.cpu.cores` and `fs.neofs.memory.mib` per native client | Add JVM heap, direct buffers and executor threads. [Hadoop properties](../../plugin/neofs/bindings/java/README.md#configure-one-client) use MiB for the overall budget. |
+
+These are [derived NM defaults](../../plugin/neofs/src/server/sizing.h) for effective budgets with automatic connection sizing. The embedded Blob SDK normally gets one quarter of the budget. [WAL admission](../../plugin/neofs/src/server/wal_budget.h) shares one sixty-fourth across mounted shards. The page cache reserves up to one quarter of its own pages for possible takeovers.
+
+| NM setting | 1 CPU, 512 MiB | 2 CPUs, 1 GiB | 4 CPUs, 1 GiB |
+| --- | ---: | ---: | ---: |
+| Blob IO workers / physical RPCs / connections per disk | 1 / 32 / 6 | 2 / 64 / 12 | 4 / 128 / 24 |
+| Peer handlers / read parallelism | 8 / 1 | 16 / 2 | 16 / 4 |
+| Sockets per peer / outbound / inbound | 9 / 32 / 128 | 17 / 64 / 256 | 17 / 128 / 256 |
+| Page cache / WAL admission | 64 / 8 MiB | 128 / 16 MiB | 128 / 16 MiB |
+| Read window / group items | 32 / 128 | 64 / 256 | 64 / 256 |
+| Commit payload / items | 2 MiB / 256 | 4 MiB / 512 | 4 MiB / 512 |
+
+### Change one limit at a time
+
+| NM startup option | Default and trade-off |
+| --- | --- |
+| `--max-inflight-rpcs` | Automatic shared physical CS RPC limit. Raising it may increase queueing on a saturated disk. |
+| `--connections-per-peer`, `--peer-max-outbound`, `--peer-max-inbound` | Automatic. Outbound limits apply per transport pool. The per-peer limit must fit the pool. Inbound includes idle sockets. Each pool caps at 4,096. |
+| `--cache-pages` | One eighth of memory in 8 KiB units, at most one quarter. Zero disables clean caching. Dirty work still requires memory. |
+| `--inlined-filesize-upper-limit`, `--deltas` | 1,024 bytes (0–1,024) and `on`. Zero disables new nonempty inline writes. Turning deltas off consolidates changed leaves at checkpoint. WAL remains active. |
+| `--gc-ms`, `--space-report-ms` | 1,000 and 60,000 ms. Zero stops periodic Data GC. Use the same reporting period across NMs (1,000–600,000 ms). |
+| `--verify-on-open`, `--pack-on-open` | Both `off`. A forward-reference scan or a packed checkpoint adds startup IO. Reserve time and storage for maintenance. |
+| `--lease-ms`, `--takeover` | 15,000 ms and `on`. Allow for renewal latency and pauses before changing [ownership policy](#ch12). |
+
+`peer-workers`, `blob-io-threads`, `read-parallelism`, `read-window`, `read-group-items`, `commit-items` and `commit-bytes` are NM diagnostic fields. Passing them as NM flags fails. `--commit-wait-us` is obsolete. [Filesystem geometry](#ch07) belongs to the superblock.
+
+For a client inspect `GetClientStats().settings`, `GetConfigJson(text)` or Java `getConnectionSettings()`. At 4 effective cores and 128 MiB, the [SDK defaults](../../plugin/neofs/include/neofs/sdk/options.h) allow 32 foreground calls, 128 reads or 256 lookups per RPC, 256 queued and running submissions per direction, and a 16 MiB Extent cache. Memory admission can reject work earlier. A larger mapping cache must leave 56 MiB for other allocations.
+
+### Starting points by workload
+
+These are trial settings. Keep hardware, data and durability boundaries fixed. Compare the same interval before and after each change on a [disposable filesystem](#ch16). Revert changes that increase tail latency or recovery time without improving useful throughput.
+
+| Workload | First trial | Watch |
+| --- | --- | --- |
+| Many small files | Start with inline writes enabled, automatic directory width and batched ingest. Reduce per-call files on `BUSY`. | Files/s, WAL waiters, create P99 and NM page reads |
+| Sequential training reads | Keep the 64 KiB stream read-ahead. Try 256 KiB for long scans. For random ranges test `streams.read_ahead_bytes = 0`. | Useful bytes/s, extra Blob bytes, mapping hits and client CPU |
+| Parallel checkpoints | Give each worker its own file, retain the 256 KiB stream write target, bound `async_write_depth` and verify final sync. | Pending bytes, publish failures, CS pressure and sync P99 |
+| Metadata-heavy scans | Compare automatic page caching against a larger `--cache-pages` within budget. Allow headroom for takeover. | `page_hits`, `page_reads`, virtual size and restart time |
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch06)
+
+<a id="ch07"></a>
+
+## 07. Filesystem Management
+
+### Start a filesystem
+
+Use a [registered, unused namespace](#ch05) with three eligible storage nodes. Choose **either** the one-shard layout below **or** the six-shard layout later in this chapter. Both examples use namespace 10. Format once before starting any owners.
+
+```sh
+neofs_metaserver mkfs --coordinator=10.0.0.10:9000 --namespace=10 --shards=1 --cpus=4 --memory-mib=1024
+```
+
+Save the `NeoFS superblock id=` line. Check the cluster ID, filesystem ID, namespace, format version and shard count. On the five-host layout start the NM on `.10`. Use this same service command after a restart.
+
+```sh
+neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --ip=10.0.0.10 --port=19100 \
+  --shard=0 --cpus=4 --memory-mib=1024 --metrics-ip=10.0.0.10 --metrics-port=9109
+```
+
+Wait for `NeoFS ready namespace=10 shard=0/1` with `role=preferred`, `peer` and `fence`. The HTTP endpoint can respond during recovery. From the repository root on the client host compile and run the [external C++ example](../../plugin/neofs/examples/list.cc).
+
+```sh
+plugin/neofs/examples/list.sh 10.0.0.10:9000 10.0.0.14 10 2 128 1
+```
+
+Pass CO seeds, local Peer IPv4, namespace, SDK cores, memory in MiB and optionally the expected shard count. An empty root gives exit 0 and no listing rows. Later rows show inode, type, size and name. For a custom installation set `NEOFS_ROOT` and `KYTESTORE_SDK_ROOT` first.
+
+### Read the superblock
+
+The [formatter](../../plugin/neofs/src/format/catalog.cc) writes a three-replica Blob, syncs its metadata, closes it and publishes its ID under an MS fence. The [superblock](../../plugin/neofs/src/format/superblock.cc) binds the filesystem to this ID, the cluster and namespace. It records the root inode, name hash algorithm, format and segment versions, feature flags and these settings.
+
+| Format option | Default | Meaning |
+| --- | ---: | --- |
+| `--shards` | 1 | 1–65,535 logical shards. Changing the NM count does not reshard the filesystem. |
+| `--capacity-bytes` | 0 | Soft limit on linked file lengths, unlimited at zero. Check [physical space](#ch13) separately. |
+| `--segment-bytes` | 4,294,967,296 | Maximum bytes per Meta or Data Blob including framing, 32 KiB–128 GiB. |
+| `--segments` | 8 | Checkpoint generations before repacking, 1–64 with an effective minimum of two. Also bounds idle Data Blob readers. One generation can span multiple Blobs. |
+| `--rpc-merge-filesize-upper-limit` | 262,144 | Inclusive file size for merged ingest RPCs, 4,096–1,048,576 bytes. Larger files can still be ingested. |
+
+`Client::Open` reads the superblock and `GetFilesystemInfo` returns the cached result. Leave `Options::shard_count` at zero to discover the count. An explicit count or supplied startup geometry must match. Only `mkfs` accepts `--capacity-bytes`. Repeating `mkfs` with the same geometry preserves the ID and data. Conflicting geometry or existing shards without a published superblock return `CONFLICT`. **Never format to repair or upgrade.** Restore access to the original metadata and check [compatibility](#ch17).
 
 ### Deploy multiple NMs
 
-Choose the [logical shard count at format time](../../plugin/neofs/README.md#filesystem-initialization). For a fresh six-shard filesystem on three NMs, use `--shards=6` at format time. Start one process on each host with a distinct `--nm-id`, from 0 through 2, and the same `--nm-count=3`. For example, run the following on the first host with reachable CO and local peer addresses.
+For a **fresh** six-shard filesystem, run the format command once. Each NM needs the same CO seeds. Here `.10` and `.15` run CO for the high-availability layout. Adjust the seed list to match the deployed services.
 
 ```sh
-output/neofs/bin/neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --ip=10.0.0.11 --nm-id=0 --nm-count=3 --cpus=4 --memory-mib=1024
+neofs_metaserver mkfs --coordinator=10.0.0.10:9000,10.0.0.15:9000 --namespace=10 \
+  --shards=6 --cpus=4 --memory-mib=1024
 ```
 
-| NM ID | Preferred shards | If NM 0 is offline |
-| --- | --- | --- |
-| 0 | 0, 3 | Unavailable until takeover |
-| 1 | 1, 4 | Also serves 0 |
-| 2 | 2, 5 | Also serves 3 |
+Run the following on each NM host, setting `NM_IP` and `NM_ID` from the table. Each process takes the shards whose IDs modulo `--nm-count` equal its `--nm-id`.
 
-For a custom mapping, use `--shard=0,3` in place of both NM flags. Set `--takeover=off` on any NM that must only serve its preferred shards. A full deployment covers every shard exactly once. CO rejects overlapping preferred claims. Allow TCP between peers on a trusted private network. Upgrade CO, the Blob SDK, NMs and NeoFS clients together. All must understand position updates and the new peer request format. Drain the old group before switching. Existing superblocks, directories and file contents keep their layout.
+```sh
+export NM_IP=10.0.0.11 NM_ID=0
+neofs_metaserver --coordinator=10.0.0.10:9000,10.0.0.15:9000 --namespace=10 \
+  --ip="$NM_IP" --port=19100 --nm-id="$NM_ID" --nm-count=3 --cpus=4 --memory-mib=8192 \
+  --metrics-ip="$NM_IP" --metrics-port=9109
+```
 
-Wait for a `NeoFS ready` line per preferred shard. Check `peer`, `role` and `fence`. The SDK and NMs compute temporary owners from the same CO snapshot. After CO drops a missing peer or records its withdrawal from a shard, an eligible survivor waits three seconds before attempting recovery. It can serve only after obtaining an exclusive MS grant, recovering the journal and Data Blob tails, checking its assignment and publishing the new fence in CO. A `mount deferred` message with a busy lease is expected while the old grant remains valid. Requests can fail during this interval. Retry reads after recovery and reconcile any mutation with an unknown outcome. Restart the failed NM with its original settings for automatic handback. Never force-delete a lease or reformat during recovery.
+| NM IP | NM ID | Preferred shards | After NM 0 fails and takeover completes |
+| --- | ---: | --- | --- |
+| `10.0.0.11` | 0 | 0, 3 | Offline |
+| `10.0.0.12` | 1 | 1, 4 | 0, 1, 4 |
+| `10.0.0.13` | 2 | 2, 5 | 2, 3, 5 |
 
-### Retry reads during takeover
-
-The SDK uses the routing snapshot refreshed by its background heartbeat. It briefly retries a route miss or a pre-execution Peer rejection. A known vacancy or a reply from a retired grant returns `UNAVAILABLE`. The SDK discards stale prefetch data and preserves the application cursor on a failed refill.
-
-Use one retry policy at the application boundary. For side-effect-free reads, retry the same range with jittered backoff until your deadline. Preserve the read-only handle if the file could be replaced. On `BUSY`, reduce concurrency. Check individual batch results before resubmitting. Java exposes these statuses through `NeoIOException.getStatus()`. Never replay a write or a failed writer flush as a read. See the [takeover test](../../plugin/neofs/README.md#read-availability-during-takeover) for a reproducible comparison.
-
-### Recover an isolated shard
-
-A `NeoFS shard isolated` message identifies the namespace, shard, peer, fence, reason and status. A single lost grant, failed journal recovery or corrupt checkpoint can leave the NM running. Operations on other shards can continue. Requests that depend on the failed shard can return `UNAVAILABLE`. If shard zero is isolated, cross-shard decisions and global capacity reporting can also be unavailable.
-
-1. Run [the online check](#check-nm-ownership-and-reporting) and compare the isolated IDs with the NM log. Check MS renewal, storage and checkpoint errors for the reported fence.
-2. Preserve the logs and resolve the fault. For suspected corruption, [check the filesystem offline](#check-published-metadata-and-file-data-offline) before resuming writes. Never delete a Blob or force a lease release to clear isolation.
-3. Restart the affected NM with its original placement. Expect a brief interruption to its other shards. Verify a new peer, a higher fence for the recovered shard and complete reporting before resuming dependent operations. Check the recovered state of any mutation that returned `OUTCOME_UNKNOWN` before deciding whether to retry.
-
-Check the substitute NM for a `NeoFS ready` line with `role=takeover`. The original process can still report the shard as isolated. Check `missing` and `overlapping` across all NMs to distinguish an uncovered shard from one being served by a backup. A `NeoFS position pending` message means the NM will retry the update to CO. Without a fresh assignment and an eligible NM the shard remains unavailable.
-
-The same NM registration cannot remount an isolated shard. Restarting the preferred NM triggers automatic handback. The temporary owner drains its in-flight operations before releasing its MS grant. Confirm `role=preferred` with a higher fence. Clients refresh through their existing Peer heartbeat. Until they observe the change, cached reads remain subject to the Reader Token freshness window. After refresh, old Extent mappings and old Data Blob publications cannot be reused under the new fence.
-
-A failed shared renewal RPC, a lost CO registration, an unclassified terminal failure or loss of all healthy shards stops the process.
+For explicit placement replace **both** NM options with a list such as `--shard=0,3`. Assign every preferred shard exactly once. CO rejects overlapping claims. `--takeover=off` excludes that NM from temporary assignments. Wait for a ready line per shard, check [all NM reports](#ch15), then run the listing example with the new seeds and `6` as its final argument. See [ownership changes](#ch12) before moving owners.
 
 ### Choose a directory width
 
-A new directory defaults to the number of distinct NMs in the SDK's cached CO membership at creation. This includes missing parents created by `MkdirAll`. A directory created during an outage may therefore stay narrower after recovery. The root always spans all logical shards. Use `GetDirectoryShards` to inspect the fixed placement.
+A width of 1 keeps names on the home shard. The root spans all logical shards. A new directory normally uses the number of distinct NM writers in the SDK's cached CO view. Directories created during an outage can remain narrower after recovery. Each missing parent created by `MkdirAll` uses automatic placement. The supplied width applies to the final directory. If names need to be redistributed, create a new directory with the required width, move the entries and verify them before retiring the original directory.
 
-For many temporary files, interleave the preferred shard IDs as above and choose a formatted shard count divisible by the planned NM count. Then a default-width directory reaches every NM while all preferred owners are present. To override the width, use `client.MkdirAll("/job/staging", {.stripe_count = 6})` in C++, `neofs_mkdir_all(c, "/job/staging", 6)` in C or `fs.mkdirs(new Path("/job/staging"), 6)` on Java `NeoFileSystem`. A width of 1 keeps entries on one shard. Repeating an idempotent mkdir leaves the existing placement intact.
+This C++20 example requests six stripes on the six-shard filesystem. Check the returned IDs even on success because an existing directory keeps its width. C uses `neofs_mkdir_all(c, "/job/staging", 6)` and Java uses `fs.mkdirs(new Path("/job/staging"), 6)`.
 
-## Mount NeoFS on Linux
+```cpp
+#include <neofs/sdk.h>
+
+neofs::sdk::Status PrepareStaging(neofs::sdk::Client& client, std::vector<uint16_t>& shards) {
+  auto s = client.MkdirAll("/job/staging", {.stripe_count = 6});
+  if (!s.ok()) return s;
+  return client.GetDirectoryShards("/job/staging", shards);
+}
+```
+
+For directories with many names, interleave the preferred shards and choose a shard count divisible by the planned NM count. Wider directories distribute names but add work to full listings and removal. `ShardFor` locates one name. `ListFiles` visits stripes in placement order and names within a stripe in hash order. Continue until the opaque cursor is empty, even after an empty page. A concurrent rename can change later pages. A [directory handle](../../plugin/neofs/include/neofs/sdk/directory.h) follows the inode across renames without pinning it against deletion.
+
+### Remove a job directory
+
+1. Stop producers and record the job directory's inode. For an empty directory use native `client.Rmdir("/job-42")` or HDFS `fs.Delete("/job-42", false)`. A nonempty directory returns `BUSY`. The root is protected.
+2. For recursive deletion call `client.RemoveTree("/job-42")` or `fs.Delete("/job-42", true)`. The walk freezes each directory as it reaches it. Creates, moves, links and upload publication there can return `BUSY`. Removing the last link revokes an exclusive HDFS writer. Pinned readers can continue until close or lease expiry. Other hard links keep the file alive.
+3. Each removal commits separately. After interruption a freeze can persist indefinitely. Once owners recover, compare the current inode with the saved one before resuming the same recursive call from a healthy SDK. An NM restart alone cannot resume the walk. Stop on a changed binding. Confirm the original path is absent before reuse. [Deletion and recovery protocol](../../plugin/neofs/README.md#deleting-a-directory)
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch07)
+
+<a id="ch08"></a>
+
+## 08. Native SDK
+
+Use the [C++20 client](../../plugin/neofs/include/neofs/sdk/client.h) for explicit placement, batch ingest, asynchronous IO and lease control. The [C11 API](../../plugin/neofs/include/neofs/c/sdk.h) exposes opaque handles. Point CMake's `CMAKE_PREFIX_PATH` at both installation prefixes (`output/neofs` and `output/release/sdk` in this build), use `find_package(NeoFS CONFIG REQUIRED)` and link `NeoFS::neofs_sdk` or `NeoFS::neofs_c`. The [HDFS interfaces](#ch09) use the same libraries.
+
+### Open a client and verify a write
+
+Open one client and share it across application threads. Give each SDK its own [CPU and memory budget](../../plugin/neofs/include/neofs/sdk/options.h). When adapting the example, replace the CO address and set `options.ipv4` to a reachable local IPv4 address in host byte order. Leave `shard_count` at zero for discovery. Check `GetUri` and `GetFilesystemInfo` against the intended filesystem before starting production work.
+
+This function targets namespace 10 on the [five-host cluster](#ch05). It creates a fresh file under `/train`, checks both write completion and publication, closes the writer and reopens the file read-only. Expect success and 4,096 bytes of `x`. Repeating it with the same name should return `ALREADY_EXISTS`.
+
+```cpp
+#include <neofs/sdk.h>
+
+neofs::sdk::Status VerifySample() {
+  using namespace neofs::sdk;
+  Options options;
+  options.coordinator_endpoints = "10.0.0.10:9000";
+  options.ipv4 = 0x0a00000e;  // 10.0.0.14 in host byte order.
+  options.namespace_id = 10;
+  options.resources = {2, 256ull << 20};
+  Client sdk;
+  auto s = sdk.Open(options);
+  if (!s.ok()) return s;
+  s = sdk.MkdirAll("/train");
+  if (!s.ok()) return s;
+  DirectoryHandle dir;
+  s = sdk.OpenDir("/train", dir);
+  if (!s.ok()) return s;
+  FileHandle file;
+  s = sdk.OpenFile(dir, "sample-01", file,
+                   {.create = true, .exclusive = true, .writer_mode = WriterMode::kExclusive});
+  if (!s.ok()) return s;
+  const std::string expected(4096, 'x');
+  auto pending = sdk.PWriteAsync(file, 0, expected);
+  s = pending.get();
+  if (s.ok()) s = sdk.FSync(file);
+  auto closed = sdk.CloseFile(file);
+  if (!s.ok()) return s;
+  if (!closed.ok()) return closed;
+  FileHandle reader;
+  s = sdk.OpenFile(dir, "sample-01", reader, {.access = FileAccess::kReadOnly});
+  if (!s.ok()) return s;
+  std::string actual;
+  s = sdk.ReadFully(reader, 0, expected.size(), actual);
+  closed = sdk.CloseFile(reader);
+  if (!s.ok()) return s;
+  if (!closed.ok()) return closed;
+  if (actual != expected) return {KYTESTORE_IO_ERROR, "sample mismatch"};
+  return {};
+}
+```
+
+The example returns the first error. In a service, log secondary close errors too. Stop new calls, collect outstanding results and close the files before destroying the client. In C, call `neofs_options_init` before filling in the seeds and budgets. Initialize output pointers to `NULL`, check `neofs_open`, consume each future once with `neofs_future_get` and call `neofs_close_file` before `neofs_file_free`. Release all wrappers, including partial batches, with the matching free function. Finish with `neofs_client_free`. See the [C lifecycle test](../../plugin/neofs/tests/c_api/native.c).
+
+### Choose names, handles and IO operations
+
+| Need | Operation and lifetime |
+| --- | --- |
+| Resolve a parent once | `OpenDir` returns a [DirectoryHandle](../../plugin/neofs/include/neofs/sdk/directory.h) that follows renames, holds no lease and requires no close. It cannot keep a deleted directory alive. Pass one raw child name per parent lookup. Native paths never follow symbolic links. |
+| Walk a directory | Open a `DirectoryStream`, call `ReadDir` until success with an empty optional, then `CloseDir`. A failed fetch preserves the cursor. `TellDir` bookmarks work only on this open stream. Use separate streams or `ListShard` cursors for parallel scans. A walk can observe concurrent changes. |
+| Manage names | `Mkdir(path)` accepts an existing directory. The overload returning an entry creates exclusively. `MkdirAll` can leave completed ancestors after failure. `Link` adds an alias, `Rename` defaults to no replacement and `Unlink` removes a name. See [directory operations](#ch07) before recursive removal. |
+| Read or replace a small file | `CreateFile` requires an unused name, `ReadFile` reads the whole file and `WriteFile` updates an existing file. These calls have a 4 KiB bound. `CreateOrReplace` opens a fresh inode at the name. Readers and hard links to the previous inode keep that identity. |
+| Keep a file open | `OpenFile` defaults to read/write on an existing file. Use `FileAccess::kReadOnly` for consumers. `FStat` follows the open inode. Ordinary C++ copies close together. `Dup` adds an independently closable descriptor sharing the lease, offset and append flag. Separate opens have independent offsets. |
+| Stream or seek | `Read` and `Write` advance a cursor. `Seek` and `Tell` manage it. `PRead`, `PWrite`, explicit `Append` and `Truncate` leave it unchanged. `Append` returns the owner-assigned offset. The append flag changes sequential writes only. Sparse holes read as zeros. |
+| Transfer ranges | Individual positioned calls handle up to 256 KiB. A short read at EOF succeeds. `ReadFully` spans requests and returns `READ_PAST_END` on short input. `ReadRanges` accepts 1–4,096 disjoint nonempty ranges up to 16 MiB total. `MultiPWrite` makes one atomic edit on one open file, up to 64 ranges and 256 KiB total. Later ranges win overlaps. |
+
+### Select the writer and completion boundary
+
+[OpenOptions](../../plugin/neofs/include/neofs/sdk/file.h) separates `exclusive = true`, which requires `create` and rejects an occupied **name**, from `WriterMode::kExclusive`, which excludes other writers on the **inode** across hard links. The native default is `kShared`. Order overlapping writes in the application. Readers can coexist with either mode. The SDK renews live opens automatically by default. With `auto_renew_files = false` call `RenewFile` well before the 60-second lease expires.
+
+* Submit independent `PReadAsync`, `ReadFileAsync` or `MultiPReadAsync` calls before waiting. Read results own their data. Check `status` and each batch row even after a successful call. For the callback form of `PReadAsync`, a successful submission invokes the callback once, possibly inline. A failed submission invokes none. Avoid blocking or reentering the SDK from the callback.
+* `PWriteAsync` copies its input and orders accepted submissions on the handle. Inspect **every** future. Dropping it leaves the request active. Wait before a dependent read, rename or close. Tune `async_read_depth` and `async_write_depth` only after measuring queue rejections and memory. See the [read](../../plugin/neofs/tests/sdk/async_read.cc) and [write](../../plugin/neofs/tests/sdk/async_write.cc) tests.
+* A shared or partial-block write waits for publication. With an automatically renewed exclusive handle, aligned whole 4 KiB blocks can complete `PWrite` or its future after CS append. `Flush` drains pending descriptors. `FSync` and `FDataSync` also check the lease. Require successful sync or `CloseFile` before other clients consume the data. Directory `FSync` checks the directory and placement shards without flushing child files. See [publication and recovery](#ch12).
+
+### Ingest files and resume a job
+
+1. Save a manifest with names, sizes and expected contents or checksums. Use a private directory. For each `IngestFiles` call, supply a fresh `std::vector<BatchResult>`. Each window accepts 1–4,096 distinct names under one existing parent. Ingest creates files exclusively.
+2. Pass stable local regular files by path. Missing inputs, final symlinks and duplicate basenames fail preflight. Alternatively supply [FileSource](../../plugin/neofs/include/neofs/sdk/batch.h) callbacks that fill exactly the requested count, up to 256 KiB, at increasing offsets per file. Empty files need no reader.
+3. Inspect the call and every result in input order. Independent requests can commit even if another fails. Keep verified successes. For collisions or uncertain outcomes, check the original parent, inode, length and bytes using `Stat` and `PRead` or `MultiPRead`. Retry only confirmed missing entries. An incomplete large upload remains unnamed and can expire. A replacement producer cannot resume it by name.
+4. Verify the entire manifest, then rename the staging directory to an unused final name. This gives readers one publication point. For packing limits and sample code see [ingest options](../../plugin/neofs/README.md#ingesting-files), [local input validation](../../plugin/neofs/src/sdk/io/local_file.cc) and [ingest tests](../../plugin/neofs/tests/ingest.cc).
+
+### Decide when to retry
+
+Record `Status.code`, `message` and `cause_code` or the C thread-local `neofs_last_error` and `neofs_last_cause` before making more calls.
+
+| Observation | Next action |
+| --- | --- |
+| Local queue admission returns `BUSY` | Drain futures, lower concurrency and resubmit only the rejected work. |
+| Writer contention or a frozen directory returns `BUSY` | Check `GetWriterLease` or the active tree operation. Wait with bounded backoff. Recovery can revoke a live grant. |
+| Read fails with `UNAVAILABLE` during takeover | Retry within a deadline after discovery updates. Reopen a `CLOSED` handle and verify identity. An error proves neither EOF nor absence. |
+| Mutation returns `OUTCOME_UNKNOWN` | Stop dependent writes. Compare inode, names, length and affected bytes after recovery. An acknowledged prefix can omit a committed final fragment. Avoid replaying an append or replacement on the strength of a timeout. |
+| Integrity or protocol error | Preserve the status, path, offset, owner and logs. Investigate through [diagnostics](#ch15) before consuming the result. |
+
+### Read a training dataset
+
+Use [IngestFiles](../../plugin/neofs/README.md#ingesting-files) for bulk loading and [positioned reads](../../plugin/neofs/README.md#asynchronous-data-reads) for random samples. Reuse an open directory or file handle for repeated accesses to deep paths. Budget CPU and memory per SDK with `Options::resources`.
+
+See the [read path](#ch04) and [direct reader](../../plugin/neofs/src/sdk/io/data_reader.cc). When a mapped source is gone or a range is short, the SDK discards all slices and resolves the original read once more at the owner.
+
+The SDK caches extent mappings. The file data stays in storage. A hit skips the NM lookup for that range. It can still require a Blob read. A checksum or protocol error is returned to the caller. A retired source can report `NOT_FOUND` at open or `CHUNK_DELETED` after open. Both qualify for this single replay.
+
+The SDK refreshes active shards about once a second and stops polling after ten idle seconds. After a write through an open handle, the SDK drops cached mappings for all handles of that file, including hard links. Other SDKs can receive the changed inode list on their next refresh or mapping lookup and keep mappings for unrelated files. A change of owner or metadata head, an incomplete change history, a failed refresh or three seconds without confirmation invalidates the shard's mappings. A concurrent reader may see the previous version until refresh. Coordinate readers and writers at the application layer before publishing a training dataset. Set `cache_extents = false` for an owner lookup on each positioned read. Calls can still observe different versions. See the [extent cache](../../plugin/neofs/src/sdk/io/extent_cache.cc) and [client isolation tests](../../plugin/neofs/tests/integration/tokens.cc).
+
+Close each file when the application finishes reading it. `Dup` shares the original token and cached mappings. Closing the last duplicate releases that token's cached mappings immediately. Independent opens of the same inode keep their own mappings. `GetClientStats().extent_cache_bytes` includes both handle and path entries, so it can remain positive after all handles close.
+
+The default mapping budget is one eighth of the effective SDK memory limit. To change it, set `extent_cache_capacity_bytes` before opening the client. Allow space for foreground buffers. The [resource limits](../../plugin/neofs/README.md#resource-limits) and [cache rules](../../plugin/neofs/README.md#reader-tokens-and-cached-extents) describe sizing and invalidation.
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch08)
+
+<a id="ch09"></a>
+
+## 09. HDFS API and Java SDK
+
+### Use the HDFS adapter
+
+Include `<neofs/hdfs/filesystem.h>` and pass an open native client to `neofs::sdk::hdfs::FileSystem`. The adapter shares the client's connections, working directory and leases. In C, include `<neofs/c/hdfs.h>` and pass the same `neofs_client_t*` to both API families. These adapters use the native SDK directly. They require neither a mount nor an HDFS wire service.
+
+**HDFS `Create` overwrites by default.** The example rejects accidental replacement and requires an existing parent for the job directory. It assumes a fresh job name. A failed write or close can leave an output behind. Inspect it before retrying.
+
+```cpp
+#include <neofs/hdfs/filesystem.h>
+
+neofs::sdk::Status WritePart(neofs::sdk::Client& client, std::string_view data) {
+  neofs::sdk::hdfs::FileSystem fs(client);
+  auto s = fs.Mkdir("/job-42");
+  if (!s.ok()) return s;
+  neofs::sdk::hdfs::OutputStream stream;
+  s = fs.Create("/job-42/part-00000", false, stream);
+  if (!s.ok()) return s;
+  s = stream.Write(data);
+  auto closed = stream.Close();
+  return s.ok() ? closed : s;
+}
+```
+
+On success, `GetFileStatus` returns a path like `neofs://<cluster>-<namespace>-<filesystem>/job-42/part-00000`. `GetHomeDirectory` returns that filesystem's root. `GetVisibleLength` reports the open file's length even after rename. `GetUsed("/job-42", bytes)` sums file lengths by name. Use `GetStatus` for the filesystem soft limit and estimated logical usage. See [Check filesystem space](#ch13) for replicated storage estimates. See the [HDFS path and stream contracts](../../plugin/neofs/README.md#paths-and-logical-usage) for URI escaping, C result buffers and retries.
+
+### Port a Hadoop workload
+
+The [C++ view](../../plugin/neofs/include/neofs/hdfs/filesystem.h) borrows a client. Keep the client alive through all streams and iterators. In [C](../../plugin/neofs/include/neofs/c/hdfs.h) close each stream explicitly to see errors, then free it. The [Java implementation](../../plugin/neofs/bindings/java/src/main/java/io/kytestore/neofs/NeoFileSystem.java) exposes Hadoop `FileSystem` and `LeaseRecoverable` through JNI and the C adapter. Review dependencies on `DistributedFileSystem`, `HdfsDataInputStream`, the `hdfs` scheme and NameNode services before migrating.
+
+| Hadoop operation | NeoFS C++ equivalent | What changes during migration |
+| --- | --- | --- |
+| `getUri`, `makeQualified`, `resolvePath` | `GetUri`, `MakeQualified`, `ResolvePath` | Start with `neofs:///` in Java. Qualify paths using the discovered identity. Resolution requires an existing entry. The default C++ view returns escaped URIs. C status records use raw absolute paths. |
+| `mkdirs`, `listStatusIterator`, `listFiles` | `Mkdirs`, `ListStatusIterator`, `ListFiles` | Page through results. A concurrent rename can change later pages. Exhaust Java iterators or close them via `Closeable` when stopping early. |
+| `create`, `createNewFile` | `Create`, `CreateNewFile` | Default overwrite installs a fresh inode. Prior readers and hard links retain the old one. Use `create(path, false)` to reject replacement and `createNewFile` for an atomic empty-file claim. `CreateNonRecursive` needs an existing parent. |
+| `open`, `seek`, `readFully`, `readVectored` | `Open`, `Seek`, `ReadFully`, `ReadVectored` | Exact reads past EOF fail. Positioned reads preserve the sequential cursor. C++ vectored reads accept up to 4,096 disjoint ranges and 16 MiB. Await all Java range futures before closing. |
+| `append`, `truncate` | `Append`, `Truncate` | Outputs take exclusive writer leases. Append starts at the leased EOF. Truncate can retain or shrink the length. A competing writer can return `BUSY`. |
+| `write`, `flush`, `hflush`, `hsync`, `close` | `WriteBuffered`, `Flush`, `HFlush`, `HSync`, `Close` | Small Java writes can remain in native memory. Flush drains buffers and pending descriptors. Both Hadoop sync barriers also verify the lease. A large write spans independent fragments. Check close even after a failure. |
+| `rename`, `delete` | `Rename`, `Delete` | Two-argument rename moves into an existing directory. Check the Java boolean for absence or collision. For one atomic exact destination use `NeoFileSystem.rename` with `Options.Rename.NONE` or `OVERWRITE`. See [recursive deletion](#ch07) before reusing a path. |
+| `getFileBlockLocations`, `getDefaultReplication` | `GetFileBlockLocations`, `GetDefaultReplication` | Logical 128 MiB splits carry no host or rack affinity. A positive block-size hint leaves placement unchanged. Keep replication at the filesystem default of 3. |
+| `setTimes`, `setPermission`, `setOwner` | `SetTimes` for mtime | Use `setTimes(path, mtime, -1)`. Java permissions are placeholders. Custom modes, ownership changes, access-time updates, custom checksums and per-file replication changes are unsupported. |
+
+For a migration rehearsal, run a job in an isolated destination, close and verify each part, publish by rename and reopen from a separate JVM. Compare contents, listing, failure recovery and cleanup with the job's expectations. See the mixed [C](../../plugin/neofs/tests/c_api/hdfs.c) and [C++](../../plugin/neofs/tests/hdfs/filesystem.cc) tests.
+
+### Use the Java SDK
+
+Build the optional Hadoop client on Linux with JDK 17 or newer. This uses the same installed Blob SDK as the native plugin. A normal NeoFS build skips Java. The first Java build downloads checksum-pinned Hadoop 3.4.2 build and test dependencies from Maven Central. For offline builds set `NEOFS_HADOOP_CLASSPATH` to a local Hadoop client classpath including its runtime and logging libraries.
+
+```sh
+./build_plugins.sh --plugin neofs --with-java
+```
+
+With Hadoop on PATH or `NEOFS_HADOOP_CLASSPATH` set, list the root of the running namespace from the earlier example. The arguments are the CO endpoint, local SDK IPv4 address, namespace ID, CPU budget, native memory budget in MiB and directory.
+
+```sh
+./output/neofs/java/examples/list.sh 10.0.0.10:9000 10.0.0.14 10 2 512 /
+```
+
+Expect the filesystem URI followed by the length and qualified path of each entry. For remote nodes supply a reachable SDK address. Each JVM needs the application's Hadoop libraries and `output/neofs/java/neofs-hadoop.jar` on its classpath. Include `output/neofs/lib` in `java.library.path` and retain the matching Blob SDK layout. A custom SDK prefix must be on the native loader search path.
+
+To read the previous example's output, pass at least four bytes to `WritePart`. Use `java.net.URI`, Hadoop's `Configuration` and `org.apache.hadoop.fs` types. For remote clients set `fs.neofs.bind.address` on each host and budget native memory separately from heap and direct buffers.
+
+```java
+Configuration conf = new Configuration();
+conf.set("fs.neofs.coordinator", "10.0.0.10:9000");
+conf.set("fs.neofs.bind.address", "10.0.0.14");
+conf.setInt("fs.neofs.namespace.id", 10);
+conf.setInt("fs.neofs.cpu.cores", 2);
+conf.setInt("fs.neofs.memory.mib", 512);
+try (FileSystem fs = FileSystem.newInstance(URI.create("neofs:///"), conf);
+     FSDataInputStream input = fs.open(new Path("/job-42/part-00000"))) {
+    byte[] header = new byte[4];
+    input.readFully(0, header);
+}
+```
+
+The JAR registers `io.kytestore.neofs.NeoFileSystem` as a Hadoop service provider. Applications that discard service descriptors when packaging a JAR can set `fs.neofs.impl` to that class. Use the URI returned by `fs.getUri()` for subsequent lookups. Hadoop caches clients by URI and user, so keep separate namespaces on distinct qualified URIs or use independent `newInstance` clients.
+
+[Java configuration, supported operations, recovery and compatibility limits](../../plugin/neofs/bindings/java/README.md)
+
+### Recover a Hadoop output stream
+
+If [NeoIOException](../../plugin/neofs/bindings/java/src/main/java/io/kytestore/neofs/NeoIOException.java) reports `isOutcomeUnknown()`, stop submitting writes. Keep the qualified path, file identity and last confirmed offset. Compare the destination and any temporary name through `getFileIdentity` and verify the actual bytes. A successful later barrier cannot settle an earlier ambiguous write.
+
+Only recover a writer that should lose access. `isFileClosed` checks for live writers. Ordinary `recoverLease(path)` can revoke a healthy writer. Retry an uncertain call on the same client and absolute path. For conditional recovery across restarts, save the non-null bytes from `getExclusiveWriterLeaseId(path)` with the checkpoint and call `recoverLease(path, expected)` with those same bytes. A changed inode or a new active exclusive grant causes a conflict. With sole ownership of the job, verify the confirmed prefix, shrink an unwanted suffix and check the append position before resuming. See [lease recovery](../../plugin/neofs/README.md#recovering-an-abandoned-writer), the [Java contract tests](../../plugin/neofs/bindings/java/src/test/java/io/kytestore/neofs/Contract.java) and [framework tests](#ch11).
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch09)
+
+<a id="ch10"></a>
+
+## 10. Linux FUSE
+
+### Mount NeoFS on Linux
 
 Use a running, already formatted NeoFS filesystem. The mount never runs `mkfs`. Build against the matching Blob SDK with pkg-config and libfuse3 development headers (3.10 or later). On Debian or Ubuntu install `pkg-config`, `libfuse3-dev` and `fuse3`. Check that the mounting user can access `/dev/fuse` and run `fusermount3`. Containers must also permit FUSE mounts.
 
-From the repository root, start the mount in the foreground using the [example namespace](#start-a-filesystem). Choose an empty directory owned by the mounting user. For a remote cluster, replace the Coordinator address and add `--ip` with the client's reachable IPv4 address.
+From the repository root, start the mount in the foreground on the client host for the [example namespace](#ch07). Choose an empty directory owned by the mounting user. Replace the Coordinator address and set `--ip` to the client's reachable IPv4 address.
 
 ```sh
 ./build_plugins.sh --plugin neofs --with-fuse
 mkdir -p "$HOME/neofs"
-output/neofs/bin/neofs_mount --coordinator=127.0.0.1:9000 --namespace=10 \
+output/neofs/bin/neofs_mount --coordinator=10.0.0.10:9000 --ip=10.0.0.14 --namespace=10 \
   --cpus=2 --memory-mib=256 --mount-target=~/neofs
 ```
 
@@ -326,17 +774,17 @@ cd "$HOME"
 fusermount3 -u "$HOME/neofs"
 ```
 
-Expect two lines, `NeoFS` and `append`. On volumes formatted before symbolic links were added, read `"$work/saved"` directly and omit the link commands. Unmounting stops the foreground client. To check persistence, keep the sample until after a second mount. If mounting fails with `Operation not permitted`, check the host's mount policy. The presence of `/dev/fuse` alone is insufficient.
+Expect two lines, `NeoFS` and `append`. On older volumes without symbolic links, skip `ln`, read `"$work/saved"` directly and remove only `"$work/saved"` before `rmdir`. Unmounting stops the foreground client. To check persistence, keep the sample until after a second mount. If mounting fails with `Operation not permitted`, check the host's mount policy. The presence of `/dev/fuse` alone is insufficient.
 
 | Operation | Behavior |
 | --- | --- |
 | Directory and file names | `mkdir` inherits the SDK's shard placement. `rmdir` removes only empty directories. Unlink and rename preserve open descriptors. Hard links share the same data, owner, attributes and locks. |
 | Symbolic links | `ln -s`, `lstat` and `readlink` preserve the target bytes. The kernel resolves relative and absolute paths, reports dangling links as `ENOENT` on open and detects cycles. Moving or removing the link leaves its target intact. |
 | Advisory locks | BSD `flock` and POSIX `F_GETLK`, `F_SETLK`, `F_SETLKW` arbitrate across mounts. The families are independent. Nonblocking conflict returns `EAGAIN`. |
-| Rename and move | A single SDK rename publishes the move, including across shards. Linux `RENAME_NOREPLACE` refuses an existing target. A directory can replace an empty directory, including a striped destination. An occupied destination returns `ENOTEMPTY`. Exchange and whiteout return `EOPNOTSUPP`. |
+| Rename and move | A single SDK rename publishes the move, including across shards. Linux `RENAME_NOREPLACE` refuses an existing target. A directory can replace an empty directory, including a striped destination. A nonempty destination directory returns `ENOTEMPTY`. Exchange and whiteout return `EOPNOTSUPP`. |
 | File IO | Positioned IO, append, truncate, `copy_file_range`, sparse `SEEK_DATA` and `SEEK_HOLE`, file and directory sync. Range copies can return short after 256 KiB. Advance by the returned count until EOF or completion. |
 | Attributes | Linux checks mode bits. `chmod`, `chown` and explicit `utimensat` are persistent. Timestamps use milliseconds. The inode owner supplies the time for `UTIME_NOW`. Reads leave atime unchanged. A striped directory aggregates activity across reachable stripes. |
-| Extended attributes | Binary `user.*` names and values with create, replace, list and remove. The 4 KiB bound includes all names, values and fixed fields for one inode. Oversize values return `E2BIG`. Exhausting the aggregate space returns `ENOSPC`. |
+| Extended attributes | `user.*` names and binary values with create, replace, list and remove. The 4 KiB bound includes all names, values and fixed fields for one inode. Oversize values return `E2BIG`. Exhausting the aggregate space returns `ENOSPC`. |
 | Allocation | `fallocate` can extend a sparse file, zero a range or punch a hole with `KEEP_SIZE`. Partial edge blocks retain neighboring bytes. There is no physical space reservation. Insert and collapse return `EOPNOTSUPP`. |
 | Special files | Linux can use a FIFO or Unix socket on one mount. Other mounts see the inode. The data channel stays on the local machine. Device nodes are metadata only. |
 | Space | `df` shows the soft logical capacity and estimated headroom in 4 KiB units. No configured limit yields zero block counts. Incomplete or stale reports return an error. The SDK may reuse complete reports for up to 30 seconds. |
@@ -373,7 +821,7 @@ There is room for 128 lock records per inode and 1,024 pending calls per mount. 
 
 ### Page cache and visibility
 
-The default mount supports shared read-only, shared writable and private mappings. Linux manages file pages outside the SDK memory budget. On a page miss both read-only and read/write descriptors use the SDK's bounded asynchronous read queue. The kernel sends ordinary writes to the mount with FUSE writeback caching disabled. The SDK can still [publish aligned writes in the background](#writers-on-a-mutable-mount). Independent inodes can publish concurrently on the existing SDK workers.
+The default mount supports shared read-only, shared writable and private mappings. Linux manages file pages outside the SDK memory budget. On a page miss both read-only and read/write descriptors use the SDK's bounded asynchronous read queue. The kernel sends ordinary writes to the mount with FUSE writeback caching disabled. The SDK can still [publish aligned writes in the background](#ch12). Independent inodes can publish concurrently on the existing SDK workers.
 
 The SDK caches extent maps by default. On a mutable reopen the mount drains pending reads of that inode and invalidates the SDK mappings for its open handles, including hard links. This prevents another handle from refilling invalidated Linux pages from an old mapping. For diagnostics, `--cache-extents=false` makes each SDK read consult the owner. This flag leaves the Linux page cache enabled.
 
@@ -396,20 +844,35 @@ Read an existing NumPy dataset with `np.load(path, mmap_mode="r")` or use `torch
 
 For a dataset that all publishers leave unchanged, `--immutable-dataset=true` optionally forces a read-only mount, allows unconditional page reuse and lets Linux reuse names and attributes for up to 60 seconds. On kernels supporting `readdirplus`, directory scans supply names, types and attributes together. This optimization opts out of close-to-open revalidation. Keep the default for changing files.
 
-For implementation limits and commands to run the two-mount tests, see [POSIX compatibility](../../plugin/neofs/README.md#posix-compatibility) and the [plugin test scripts](../../plugin/neofs/README.md).
+### Verify two mounts
 
-## Application compatibility
+On a Linux development host with the [cluster test prerequisites](../../plugin/neofs/README.md#plugin-and-cluster-tests) and a FUSE-enabled build, run the two-mount suite. Use the second command separately for failure recovery with the fault-enabled core test build.
 
-Use the mount for applications that open Linux paths. A native client gives the application direct control over asynchronous IO, ingest and writer modes. For Java jobs that use streams and directory operations, see [Use the Java SDK](#use-the-java-sdk).
+```sh
+./plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --fuse-only --limited
+./plugin/neofs/test-chaos.sh build-release-libcxx-ut --build plugin/neofs/build --fuse-coherence --disk-mib 512
+```
+
+Check [writer contention](../../plugin/neofs/tests/fuse/writers.py), [lock ownership](../../plugin/neofs/tests/fuse/locking.py), [mapped writes](../../plugin/neofs/tests/fuse/mapped_write.py) and [page reuse](../../plugin/neofs/tests/fuse/page_cache.py). The [coherence test](../../plugin/neofs/tests/chaos/fuse_coherence.py) keeps mappings open through takeover and recovery. Expect fresh opens to fail during a complete outage, new fences on both shards and a clean offline check. For implementation details see the [mount options](../../plugin/neofs/bindings/fuse/main.cc), [kernel callbacks](../../plugin/neofs/bindings/fuse/operations.cc), [writer table](../../plugin/neofs/src/adapters/posix/writers.h), [POSIX compatibility](../../plugin/neofs/README.md#posix-compatibility) and [plugin test scripts](../../plugin/neofs/README.md).
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch10)
+
+<a id="ch11"></a>
+
+## 11. Application Integration
+
+### Application compatibility
+
+Use the [mount](#ch10) for applications that open Linux paths. A [native client](#ch08) gives the application direct control over asynchronous IO, ingest and writer modes. For Java jobs that use streams and directory operations, see [Use the Java SDK](#ch09).
 
 | Workload | Access pattern | Evidence and limits |
 | --- | --- | --- |
-| PyTorch DataLoader | Give each worker its own read-only descriptor. Keep a file open across samples. | PyTorch 2.9.1 CPU tests used ImageFolder, symlinks, 0, 2 and 4 workers, two epochs, NumPy mappings and mapped PyTorch checkpoints. |
+| PyTorch DataLoader | Give each worker its own read-only descriptor. Keep a file open across samples. | The CPU test exercises ImageFolder, symlinks, 0, 2 and 4 workers, two epochs, NumPy mappings and mapped PyTorch checkpoints. |
 | Distributed Checkpoint | Assign separate files to each rank. Publish the checkpoint after all ranks have finished. | Two Gloo ranks saved and reloaded two checkpoints across independent mounts. Use a fresh rendezvous path. GPU communication and multi-host training require separate validation. |
-| Safetensors and vLLM | Mount a versioned model directory. Start with the mapped loader. Test eager loading if spare memory permits. | A four-shard fixture verifies concurrent slices and full tensors against known values. It covers weight-file access. Model initialization, CUDA transfers, GPU Direct Storage and inference remain unverified. |
+| Safetensors and vLLM | Mount a versioned model directory. Start with the mapped loader. Test eager loading if spare memory permits. | A four-shard fixture verifies concurrent slices and full tensors against known values. It covers weight-file access. Model initialization, CUDA transfers, GPUDirect Storage and inference remain unverified. |
 | NumPy and mapped datasets | Use read-only mappings for immutable arrays. Close and remap to switch versions. | Linux can serve repeated touches from memory. A first fault can block on remote IO. Truncating a mapped file can cause `SIGBUS`. |
 | Hugging Face datasets and models | Stage a complete snapshot, including link targets. Give consumers a stable directory. | Symlinks, replacement, exclusive creation and FileLock have mount tests. Test the actual downloader, cache eviction and locking policy before sharing a mutable repository. |
-| Spark, Flink, Iceberg and Paimon | Use the [Java SDK](#use-the-java-sdk) with an application adapter. | The mount exposes Linux paths. Validate the stream, commit, retry and recovery behavior of the framework versions in use. |
+| Spark, Flink, Iceberg and Paimon | Use the [Java SDK](#ch09) with an application adapter. | The optional tests below cover local jobs on NeoFS. Validate your framework versions, distributed deployment and recovery policy separately. |
 
 The [vLLM weight loader](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/model_loader/weight_utils.py) can map files or load a shard into memory. Prefetch decisions depend on the version and filesystem detection. Check which loader runs on the mount. Measure model startup separately from steady-state token throughput. Keep compiler caches and frequently rewritten scratch files local when possible.
 
@@ -442,281 +905,317 @@ After publication, have readers reopen the name. If a call fails, inspect both n
 
 For a sharded model, write every shard under a new version directory and wait for all writers to sync and close. Publish a small index naming that version last. Keep earlier versions until consumers have released their mappings. Independent shard writes are separate operations. A reader should select its version once, from the published index.
 
-## Use the HDFS adapter
+### Check the training workflow
 
-Include `<neofs/hdfs/filesystem.h>` and pass an open native client to `neofs::sdk::hdfs::FileSystem`. The adapter shares the client's connections, working directory and leases. In C, include `<neofs/c/hdfs.h>` and pass the same `neofs_client_t*` to both API families. These adapters use the native SDK directly. They require neither a mount nor an HDFS wire service.
+Use a FUSE-enabled development host and the [cluster test prerequisites](../../plugin/neofs/README.md#plugin-and-cluster-tests). Install matching CPU PyTorch and torchvision packages with Gloo, plus Pillow, NumPy, safetensors and filelock. The earlier CPU example used PyTorch 2.9.1. The [training test](../../plugin/neofs/tests/fuse/training.py) reports the actual Python and PyTorch versions. Run it with two independent mounts.
 
-**HDFS `Create` overwrites by default.** The example rejects accidental replacement and requires an existing parent for the job directory. It assumes a fresh job name. A failed write or close can leave an output behind. Inspect it before retrying.
-
-```cpp
-#include <neofs/hdfs/filesystem.h>
-
-neofs::sdk::Status WritePart(neofs::sdk::Client& client, std::string_view data) {
-  neofs::sdk::hdfs::FileSystem fs(client);
-  auto s = fs.Mkdir("/job-42");
-  if (!s.ok()) return s;
-  neofs::sdk::hdfs::OutputStream stream;
-  s = fs.Create("/job-42/part-00000", false, stream);
-  if (!s.ok()) return s;
-  s = stream.Write(data);
-  auto closed = stream.Close();
-  return s.ok() ? closed : s;
-}
+```sh
+./plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --fuse-pytorch --limited
 ```
 
-On success, `GetFileStatus` returns a path like `neofs://<cluster>-<namespace>-<filesystem>/job-42/part-00000`. `GetHomeDirectory` returns that filesystem's root. `GetVisibleLength` reports the open file's length even after rename. `GetUsed("/job-42", bytes)` sums file lengths by name. Use `GetStatus` for the filesystem soft limit and estimated logical usage. See [Check filesystem space](#check-filesystem-space) for replicated storage estimates. See the [HDFS path and stream contracts](../../plugin/neofs/README.md#paths-and-logical-usage) for URI escaping, C result buffers and retries.
+Look for `PASS` on the mapped checkpoint reload, the four concurrent weight reads, all three NumPy generations, each DataLoader worker count and both distributed checkpoint rounds. Confirm that a previously mapped checkpoint retains the old values after replacement. Measure cold startup and hot reads separately using the [IO comparison](#ch16).
 
-## Check filesystem space
+### Test data formats, engines and table commits
 
-For a 1 TiB soft capacity, add `--capacity-bytes=1099511627776` to the initial `mkfs` command. Omit it for unlimited space. The target is fixed at creation. Above the target `GetStatus` reports zero remaining bytes and writes continue while storage is available.
-
-| Question | Interface | Interpretation |
-| --- | --- | --- |
-| How much of the target has been used? | C++ `GetStatus`, Java `getStatus()` | Estimated file lengths including holes. Hard links count once. |
-| Is the report complete? | C++ `GetSpaceUsage`, C `neofs_get_space_usage`, Java `getSpaceUsage()` | Check shard coverage, stale reports and age. A partial response retains last known values. |
-| What accounts for physical storage? | The same space report | Meta and Data Blob estimates include page rounding and copies. Retired Data Blobs waiting for GC appear separately. |
-| How much storage is reachable? | `StatFS`, `FStatFS` | Logical bytes equal Meta plus Data after confirmed discards. Physical bytes estimate replicated allocation. `FStatFS` also checks the open file lease. |
-| How much data is waiting for GC? | `GetSpaceUsage` | Add `obsolete_data_bytes` and `pending_gc_bytes` once, before replication. The former is still in reachable Blobs. The latter awaits checkpoint publication. |
-| What does the Blob catalog show? | Blob SDK `GetNamespaceUsage` | A separate scan includes unswept names and can count discarded holes up to the published end of each Blob. |
-
-Each NM sends its shard totals to the current owner of shard zero every 60 seconds by default. After takeover the new owner collects fresh reports. `GetStatus`, `StatFS` and `FStatFS` return `UNAVAILABLE` if any shard is missing or stale. Use `GetSpaceUsage` for diagnosis. The SDK can reuse a complete report for 30 seconds. `GetSpaceUsage(usage, 0)` and `StatFS` query the owner directly. Recent writes can still be waiting for publication or the next report.
-
-For example, after truncating a file, its length drops first. Obsolete records can remain while a write grant is valid. The next published report after Discard confirms the smaller estimate. CS releases whole physical clusters independently. See [Monitor NeoFS](cluster-admin.md#monitor-neofs) to distinguish these stages.
-
-```mermaid
-sequenceDiagram
-    participant NM as Shard owners
-    participant Z as Owner of shard 0
-    participant SDK as NeoFS SDK
-    participant P as Prometheus
-    NM->>Z: Report absolute totals, lease fence and sequence
-    Z-->>NM: Acknowledge batch
-    SDK->>Z: GetSpaceUsage on cache miss
-    alt Every shard has a fresh report
-        Z-->>SDK: Complete totals
-    else Collecting reports after takeover or a missed update
-        Z-->>SDK: Known totals, coverage and age
-    end
-    P->>Z: GET /metrics
-    Z-->>P: Global totals and local NM counters
-    P->>NM: GET /metrics
-    NM-->>P: Local NM counters and shard IDs
-```
-
-Open [Plugins → NeoFS → Storage capacity](cluster-admin.md#read-the-capacity-dashboard) to check shard coverage, amplification and GC. Select **NM & Shards** to locate an owner. See the [report definitions](../../plugin/neofs/README.md#filesystem-space-reports) for timing, sampling and trace fields.
-
-## Remove a job directory
-
-Use `fs.Delete("/job-42", false)` to remove an empty directory. A nonempty directory returns `BUSY`. Use `fs.Delete("/job-42", true)` for recursive cleanup. Both forms work with local and striped directories. The filesystem root is protected.
-
-* Stop publishing files into the job directory before cleanup. NeoFS freezes each directory as it reaches it. Attempts to create a child, move a name in or out, or publish an upload there return `BUSY`. Reads in other directories on the same shards continue.
-* Deleting the last name revokes an exclusive HDFS writer. Its next write or renewal fails. An existing reader can finish on the original inode while its pin is valid. A remaining hard link keeps the file and writer alive.
-* A failed recursive delete can leave frozen directories and completed deletions. Check that the path still refers to the original job. Retry the same recursive operation from any healthy SDK after the NMs recover. Leave the path unused until absence is confirmed. An NM restart alone does not resume the tree walk.
-
-See [directory deletion and recovery](../../plugin/neofs/README.md#deleting-a-directory) for the participant protocol and the limits of a retry by path.
-
-## Use the Java SDK
-
-Build the optional Hadoop client on Linux with JDK 17 or newer. This uses the same installed Blob SDK as the native plugin. A normal NeoFS build skips Java. The first Java build downloads checksum-pinned Hadoop 3.4.2 build and test dependencies from Maven Central. For offline builds set `NEOFS_HADOOP_CLASSPATH` to a local Hadoop client classpath including its runtime and logging libraries.
+The [optional ecosystem tests](../../plugin/neofs/tests/ecosystem/README.md) use real libraries with local engines and a disposable NeoFS cluster. The [Maven profiles](../../plugin/neofs/tests/ecosystem/pom.xml) pin Hadoop 3.4.2 and isolate each suite's dependencies. They are separate from the normal Java build. Use a Linux development host with JDK 17 or 21, Python 3, Maven 3.9, PostgreSQL client and server tools, a full core test build and the installed Java SDK. Allow for four 512 MiB disk images, logs, database files and the Maven cache.
 
 ```sh
 ./build_plugins.sh --plugin neofs --with-java
+./plugin/neofs/test-ecosystem.sh --suite parquet,orc
+./plugin/neofs/test-ecosystem.sh --suite spark-iceberg,flink-paimon
 ```
 
-With Hadoop on PATH or `NEOFS_HADOOP_CLASSPATH` set, list the root of the running namespace from the earlier example. The arguments are the CO endpoint, local SDK IPv4 address, namespace ID, CPU budget, native memory budget in MiB and directory.
+Run `./plugin/neofs/test-ecosystem.sh` without a suite selector for all eight. Choose a matching adapter for each Flink profile.
+
+| Test and version | What the test verifies |
+| --- | --- |
+| [Parquet 1.17.1](../../plugin/neofs/tests/ecosystem/ParquetCase.java) | Nullable columns, reverse row-group reads, disjoint ranges, cursor preservation and seek after EOF. |
+| [ORC 2.1.3](../../plugin/neofs/tests/ecosystem/OrcCase.java) | Multiple stripes, a 16 MiB block hint, row contents and seeks across index boundaries. |
+| [Spark SQL 4.0.1](../../plugin/neofs/tests/ecosystem/SparkCase.java) | Retry one failed task. Write partitioned Parquet with FileOutputCommitter v1, overwrite with v2, replace one partition dynamically and check values, markers and staging cleanup. |
+| [Iceberg 1.12.0](../../plugin/neofs/tests/ecosystem/IcebergCase.java) | HadoopCatalog rejects stale metadata, two JVMs competing from one base yield one winner and historical snapshots remain readable after removing a file from the current snapshot. |
+| [Flink 2.3.1](../../plugin/neofs/tests/ecosystem/FlinkCase.java) | FileSource, a completed NeoFS checkpoint, recovery after an injected task failure and 8,193 ordered FileSink rows. |
+| [Paimon 2.1.1](../../plugin/neofs/tests/ecosystem/PaimonCase.java) | Visibility before commit, upserts, replay with the same writer, compaction, deletion and the 768 surviving values after reopening. |
+| [Spark SQL 4.0.1 + Iceberg 1.12.0](../../plugin/neofs/tests/ecosystem/SparkIcebergCase.java) | Two batches of 1,024 rows, exact keys and values, snapshot ancestry and historical reads through interrupted publication. |
+| [Flink 2.2.2 + Paimon 2.1.1](../../plugin/neofs/tests/ecosystem/FlinkPaimonCase.java) | Restore a streaming sink from a completed checkpoint. Check commit identity, snapshot totals and 4,096 distinct rows in an append-only table. |
+
+### Deploy the Flink adapter
+
+Flink 2.3.1's default Hadoop recoverable writer checks the scheme and expects HDFS classes. Use the [NeoFS adapter](../../plugin/neofs/bindings/flink/README.md) for recoverable FileSink output. FileSource and filesystem checkpoints can use the Hadoop bridge with qualified paths. Build the profile matching the deployed runtime.
 
 ```sh
-./output/neofs/java/examples/list.sh 127.0.0.1:9000 127.0.0.1 10 2 512 /
+./plugin/neofs/test-ecosystem.sh --suite flink --build-only
+./plugin/neofs/test-ecosystem.sh --suite flink-paimon --build-only
 ```
 
-Expect the filesystem URI followed by the length and qualified path of each entry. For remote nodes supply a reachable SDK address. Each JVM needs the application's Hadoop libraries and `output/neofs/java/neofs-hadoop.jar` on its classpath. Include `output/neofs/lib` in `java.library.path` and retain the matching Blob SDK layout. A custom SDK prefix must be on the native loader search path.
+Use `plugin/neofs/build-ecosystem/flink/neofs-flink.jar` for Flink 2.3.1 or `plugin/neofs/build-ecosystem/flink-paimon/neofs-flink.jar` for Flink 2.2.2 with Paimon 2.1.1. Install only the matching adapter with `neofs-hadoop.jar`, Hadoop and the matching `flink-hadoop-fs` on the submitting client, JobManager and every TaskManager. Supply the JNI and Blob SDK libraries on every host. Configure the local bind address, qualified filesystem URI and a private output directory per job. Enable checkpointing for streaming jobs.
 
-```java
-Configuration conf = new Configuration();
-conf.set("fs.neofs.coordinator", "127.0.0.1:9000");
-conf.setInt("fs.neofs.namespace.id", 10);
-conf.setInt("fs.neofs.cpu.cores", 2);
-conf.setInt("fs.neofs.memory.mib", 512);
-try (FileSystem fs = FileSystem.newInstance(URI.create("neofs:///"), conf);
-     FSDataInputStream input = fs.open(new Path("/job-42/part-00000"))) {
-    byte[] header = new byte[4];
-    input.readFully(0, header);
-}
-```
+The [recoverable writer](../../plugin/neofs/bindings/flink/src/main/java/io/kytestore/neofs/flink/NeoRecoverableWriter.java) uses a hidden sibling per part. It records the inode, lease and synchronized offset at checkpoint time. Recovery fences that grant, removes any uncommitted suffix and verifies the resumed position. Publication uses an exact no-replace rename. After a lost reply, verify inode **and** length. Keep hidden parts while any retained checkpoint can reference them. The adapter [retries directory creation](../../plugin/neofs/bindings/flink/src/main/java/io/kytestore/neofs/flink/MkdirRetry.java) on typed busy and unavailable errors. Table commits remain the connector's responsibility.
 
-The JAR registers `io.kytestore.neofs.NeoFileSystem` as a Hadoop service provider. Applications that discard service descriptors when packaging a JAR can set `fs.neofs.impl` to that class. Use the URI returned by `fs.getUri()` for subsequent lookups. Hadoop caches clients by URI and user, so keep separate namespaces on distinct qualified URIs or use independent `newInstance` clients.
+### Interpret recovery evidence
 
-[Java configuration, supported operations, recovery and compatibility limits](../../plugin/neofs/bindings/java/README.md)
+The two joint suites inject faults immediately before and after the metadata rename, during NM takeover and after a successful rename whose result the caller loses. After handback they restart both NMs from cold state and verify all warehouses in a fresh JVM. The [fault matrix](../../plugin/neofs/tests/ecosystem/README.md#table-commit-failures) and [controller](../../plugin/neofs/tests/ecosystem/commit_faults.py) specify the required observations at each point.
 
-Run [optional ecosystem tests](../../plugin/neofs/tests/ecosystem/README.md) with `./plugin/neofs/test-ecosystem.sh` on a development host. For example, `--suite parquet,orc` verifies just the two file formats. Check `results.json` for per-suite results. The Flink test exercises FileSource, checkpoint recovery and FileSink output after a task failure.
+Check that the process exits with status zero and `results.json` shows `PASS` for every selected suite. For joint suites, check the expected ownership changes in `faults.json` and a clean four-shard offline report in `fsck.json`. Spark and Flink deliberately log task failures. Inspect the recovered rows and checkpoint identity before interpreting those messages. A clean filesystem can still hold orphaned staging files. Apply the table format's retention policy.
 
-For Flink 2.3.1 FileSink, build the [optional NeoFS Flink adapter](../../plugin/neofs/bindings/flink/README.md) with `./plugin/neofs/test-ecosystem.sh --suite flink --build-only`. Load the resulting `neofs-flink.jar` alongside the matching `neofs-hadoop.jar` and JNI libraries on all Flink processes. Use a separate output directory per job. Other Hadoop clients only need the regular Java SDK.
+The joint Spark test controls one writer per table. In a concurrent deployment, reconcile a unique batch ID before repeating an uncertain append. Snapshot counts alone cannot identify a batch. The joint Flink test restarts explicitly from a completed checkpoint with a bounded source. Rehearse your own restart policy, checkpoint retention, network failures and multi-host load before production.
 
-For combined Spark SQL and Iceberg or Flink and Paimon tests, run `./plugin/neofs/test-ecosystem.sh --suite spark-iceberg,flink-paimon`. This exercises interrupted table commits, NM takeover, handback and cold recovery on a disposable cluster. The [fault matrix](../../plugin/neofs/tests/ecosystem/README.md#table-commit-failures) explains the assertions and log files. Use the Flink 2.2.2 adapter built by the `flink-paimon` profile with the Paimon 2.1.1 connector.
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch11)
 
-## Read a training dataset
+<a id="ch12"></a>
 
-Use [IngestFiles](../../plugin/neofs/README.md#ingesting-files) for bulk loading and [positioned reads](../../plugin/neofs/README.md#asynchronous-data-reads) for random samples. Reuse an open directory or file handle for repeated accesses to deep paths. Budget CPU and memory per SDK with `Options::resources`.
+## 12. Consistency and Reliability
 
-```mermaid
-sequenceDiagram
-    participant A as Application
-    participant S as NeoFS SDK
-    participant C as Coordinator
-    participant N as NM owner
-    participant B as Blob SDK and CS
-    S->>C: Renew membership with cached route revision
-    C-->>S: Confirm revision or return changed owners
-    A->>S: PRead
-    alt Mapping missing or expired
-        S->>N: Resolve range under the owner FIFO
-        N-->>S: Extents and reader token, or inline bytes
-    end
-    opt External data ranges
-        S->>B: Read immutable Blob ranges
-        B-->>S: Bytes or status
-        opt Retired location or short range
-            S->>S: Discard all slices and invalidate mappings
-            S->>N: Replay original read once
-            N-->>S: Bytes or final error
-        end
-    end
-    S-->>A: Return data or error
-    S->>N: Refresh active reader tokens and renew due opens
-    N-->>S: Revision, changed inodes when available, and renewal results
-```
+### What a successful call means
 
-The SDK caches Extent mappings, not file data. A hit skips the NM lookup for that range. It can still require a Blob read. A checksum or protocol error is returned to the caller. A retired source can report `NOT_FOUND` at open or `CHUNK_DELETED` after open. Both allow one replay at the owner.
-
-The SDK refreshes active shards about once a second and stops polling after ten idle seconds. After a write through an open handle, the SDK drops cached mappings for all handles of that file, including hard links. Other SDKs can receive the changed inode list on their next refresh or mapping lookup and keep mappings for unrelated files. A change of owner or metadata head, an incomplete change history, a failed refresh or three seconds without confirmation invalidates the shard's mappings. A concurrent reader may see the previous version until refresh. Coordinate readers and writers at the application layer before publishing a training dataset. Set `cache_extents = false` for an owner lookup on each positioned read. This does not provide a snapshot across calls.
-
-Close each file when the application finishes reading it. `Dup` shares the original token and cached mappings. Closing the last duplicate releases that token's cached mappings immediately. Independent opens of the same inode keep their own mappings. `GetClientStats().extent_cache_bytes` includes both handle and path entries, so it can remain positive after all handles close.
-
-The default mapping budget is one eighth of the effective SDK memory limit. To change it, set `extent_cache_capacity_bytes` before opening the client. Allow space for foreground buffers. The [resource limits](../../plugin/neofs/README.md#resource-limits) and [cache rules](../../plugin/neofs/README.md#reader-tokens-and-cached-extents) describe sizing and invalidation.
-
-## Publish writes and recover a tail
-
-Use a matching SDK and NM. New filesystems use superblock format 9 and segment format 22 with [KyteTree metadata](../../plugin/neofs/README.md#storage-and-publication). Keep existing format 9/21 and 8/20 filesystems on their matching binaries. There is no in-place upgrade. Use a fresh namespace for a new filesystem. Never reformat to change the capacity.
-
-An automatically renewed exclusive handle can defer publication for `PWrite` and [`PWriteAsync`](../../plugin/neofs/README.md#queued-positioned-writes) covering whole 4 KiB blocks at an aligned offset. The asynchronous call copies its input on submission. Check each future for the append result before issuing dependent reads. After setup, the foreground call returns once the Blob SDK acknowledges the append. The caller can reuse its buffer. Another SDK may still see the previous mapping. Wait for a successful `FSync`, `FDataSync` or `CloseFile` before handing the file to another job. A reader with cached extents may also need its next token refresh.
-
-```mermaid
-sequenceDiagram
-    participant SDK as NeoFS SDK
-    participant NM as Shard owner
-    participant Meta as Meta Blob
-    participant MS as KyteStore MS
-    participant CS as CS / Data Blob
-    SDK->>NM: AllocateData
-    NM->>Meta: Journal Blob ID and SDK identity
-    NM-->>SDK: Data Blob ID
-    SDK->>MS: Open append session
-    SDK->>NM: Check each new writer token on this stream
-    loop Aligned writes
-        SDK->>CS: Append reverse headers and payload
-        CS-->>SDK: Append acknowledged
-    end
-    alt Batch deadline, size limit, rollover or barrier
-        SDK->>MS: SyncBlobMetaAsync in append order
-        MS-->>SDK: Confirm the published end offset
-        par Publish metadata in the background
-            SDK->>NM: Publish descriptors and confirmed end offset
-            NM->>NM: Validate writer, stream and contiguous prefix
-            NM->>Meta: Commit extents, live bytes and ACK position together
-            NM-->>SDK: Publication confirmed
-        and Continue appending
-            SDK->>CS: Append the next group
-            CS-->>SDK: Append acknowledged
-        end
-    else Writer crashes before publication
-        NM->>MS: Acquire append session after the old session ends
-        NM->>CS: Read from committed ACK position to stable EOF
-        NM->>Meta: Replay mappings and advance ACK together
-    end
-```
-
-An append carries up to 64 full blocks. The SDK issues ready bursts immediately and requests a Data Blob sync at up to 1,024 blocks (4 MiB of user data), on a 5 ms timer, on rollover or at an explicit barrier. One NM publication may combine up to 1,024 consecutive block descriptors on the same Blob if all included syncs have already succeeded. The publisher sends the available prefix immediately. The SDK can keep intermediate parts of a single sequential write together for up to 100 ms before scheduling publication. The timer gives no upper bound under load. The next append waits if it would exceed 8 MiB of unpublished data per stream, if eight acknowledgements are outstanding or if the SDK queue is under pressure. The same Blob handle orders MS syncs with appends, while a previous NM acknowledgement can overlap the next append.
-
-The NM trusts the owning SDK's MS-confirmed end offset for this operation. Opening the Data Blob for every publication could observe an already longer prefix. The NM still checks the actual length at stream release and during recovery.
-
-The ACK position is the first byte whose mapping is still outstanding. A restart uses the last journaled position, including zero for a newly issued Blob. NM processes at most 64 records per recovery turn. It keeps the Blob out of GC until the tail is accounted for. An incomplete record, an invalid writer or an EOF below the committed position stops recovery. Preserve the Blob and the logs for diagnosis.
-
-If a deferred append or publication fails, the SDK stops renewing the affected Writer Tokens and reports the error at a barrier. The outcome can be uncertain. Preserve the SDK logs, discard the affected handles and [recover the writer](#recover-a-writer). Check the affected file range before writing through a new handle. Recovery can drain other streams of the same SDK on the shard. A new grant can use the existing SDK.
-
-## Recover a writer
-
-Native writers default to shared access. Request `WriterMode::kExclusive` for a single writer per inode, including across hard links. HDFS output streams already request it. Readers can remain open. The owner persists open leases and recovers them before serving new requests. The default SDK renews open handles automatically. A reader cache token alone grants no write access.
-
-1. On `BUSY`, inspect the open writer with `GetWriterLease`. Check whether its process is still healthy.
-2. If the writer is abandoned, wait for its 60-second lease to expire or call `RecoverLease(path, lease.lease_id)` with the observed exclusive grant. Recovery can interrupt a live writer. If the old SDK still owns a Blob append session or the NM is processing outstanding records, recovery can return `BUSY`. Wait and retry with the same grant. A restarting SDK can request this recovery without the old process's memory.
-3. On an uncertain result, reuse the observed ID. On `CONFLICT`, inspect the new inode or grant before acting. Open a new handle after recovery. Never reuse the fenced handle.
-
-See [HDFS writer recovery](../../plugin/neofs/README.md#recovering-an-abandoned-writer) for stream-specific results.
-
-## Inspect a file or directory
-
-Open **Plugins → NeoFS** in AdminServer. Select the filesystem by cluster, Namespace and filesystem ID. Select **File browser** and choose **Browse /** to walk directories, or enter a file or directory path and select **Inspect path**. The [AdminServer guide](cluster-admin.md#browse-neofs-files-and-extents) covers the optional NM listener, directory pagination, inode ownership and the mapping from a file offset to a Data Blob and its replicas.
-
-## Check NM ownership and reporting
-
-Enable a private metrics listener on each NM with `--metrics-ip` and `--metrics-port`. For example, set `--metrics-ip=10.0.0.8 --metrics-port=9109` on the first NM. From a management host with Python 3.9 or later, supply the addresses of all NMs serving **one** filesystem. The command needs no Coordinator or Blob credentials.
-
-```sh
-output/neofs/bin/neofs_doctor 10.0.0.8:9109 10.0.0.9:9109
-```
-
-The tool prints each NM's current backlog and the longest continuously nonempty interval observed on its mounted shards. When the filesystem has complete reports, it also shows user bytes, the physical estimate and the split between obsolete and retired Data Blob bytes. A missing GC gauge on an older NM stays unknown.
-
-Add `--json` for the complete missing and overlapping shard ID lists. If the [AdminServer target file](cluster-admin.md#monitor-neofs) contains only those NMs, reuse it directly. With a mixed list of SDK endpoints and NMs, pass the NM addresses explicitly.
-
-```sh
-output/neofs/bin/neofs_doctor --json --targets-file admin-data/plugin-targets/neofs.json
-```
-
-| Exit | Meaning | Action |
+| Event | What can be relied on | What the application must still do |
 | --- | --- | --- |
-| 0 | All supplied NMs report one filesystem, complete assignments and fresh local and global samples within the soft limit. | Compare observed takeovers and WAL waiters with recent trends. |
-| 1 | A shard is isolated, coverage is incomplete or overlaps, the topology or samples are stale, or the soft limit is exceeded. | Recheck after a report interval. A capacity warning alone allows writes. Inspect the reported IDs and owner logs before intervening. |
-| 2 | Invalid arguments, an unreachable endpoint, inconsistent identities or a malformed response prevent a complete check. | Check endpoint addresses, `GET /metrics`, the management network and deployed plugin versions. |
+| An asynchronous submission returns | The caller has a future. | Check completion and the transferred length. Order dependent requests explicitly. |
+| An eligible exclusive overwrite completes | The Data Blob append was acknowledged. The new mapping can still be private to the writer. | Check every result, including the next sync or close. |
+| A mounted write succeeds | Other handles on that mount can see the written bytes. | Order overlapping writes. Dirty mapped stores require their own synchronization. |
+| A writer successfully synchronizes or closes | Earlier confirmed writes covered by that barrier have been published. | For cross-mount handoff, open after the barrier. Reopen and remap any existing view. |
+| A single rename commits | The target name resolves to the moved inode. Open references to a replaced file keep their old identity. | For a multi-file checkpoint, publish a manifest only after every file has succeeded. |
 
-Check `nodes[endpoint].isolated` in the JSON output. The NM exports `kytestore_neofs_nm_isolated_shards` and labels the affected IDs in `kytestore_neofs_shard_isolation{shard_ids="..."}`. A missing shard without an isolation record may be moving or absent from the supplied targets. Treat partial capacity reports as incomplete.
+An existing native reader with cached extents can lag until token refresh. A Linux mapping on another mount provides neither live updates nor snapshot isolation. To hand off a mapped file, finish writes, check `msync(MS_SYNC)` and `fsync`, then reopen and remap on the consumer. Follow the [mount rules](#ch10) for append, locking and immutable datasets.
 
-The tool only reads monitoring data. Scrapes can straddle an ownership change. A gap can also mean a missing monitoring target. This check cannot prove that every CS can serve reads or that a writer has lost its lease. During a shard-zero outage, other NMs continue sampling their local shards. Global space is available again once one owner receives all current reports.
+### Publish writes and recover a tail
 
-## Check published metadata and file data offline
+![An aligned exclusive overwrite returns after the CS append. MS confirms the Blob length, then NM commits the new extents and acknowledges publication.](images/neofs/write.svg)
 
-Use `neofs_doctor` first for online ownership and capacity checks. Schedule a maintenance window for `neofs_fsck`. The offline checker reads all published metadata and all live data extents. It can generate substantial storage traffic.
+1. The NM's [Data Blob manager](../../plugin/neofs/src/storage/data_blob_manager.cc) can prepare empty Blobs before demand. Allocation records the stream and SDK peer in the shard journal. The SDK opens an append session. A new writer token on the stream requires admission by the NM.
+2. With automatic renewal and an exclusive handle, aligned whole 4 KiB blocks can use deferred publication. The SDK appends recovery headers and data. Each header identifies the inode, block and writer. The [queue](../../plugin/neofs/src/sdk/io/write_prefix.h) groups compatible disjoint writes without waiting. Inline conversion, partial blocks and shared access can take a synchronous path.
+3. The SDK orders `SyncBlobMetaAsync` after the appends on the same Blob handle. Only contiguous, confirmed ranges can be published together. The NM checks the owner, authorization and prefix. It uses the MS-confirmed end supplied by the trusted SDK, avoiding another length query per publication. It checks the actual length at release and recovery.
+4. [One commit](../../plugin/neofs/src/storage/commit.cc) publishes the mappings, live-byte accounting and the stream's ACK position. The latter marks the first byte still awaiting publication. On restart, after fencing the old writer, the owner reads the stable Data Blob tail from that position and replays eligible records. It excludes that stream from reclamation while unresolved. An invalid record or an end below the committed prefix requires investigation. Preserve the Blob and logs.
 
-1. Stop application writes, flush and close clients, then stop **all** NMs for the namespace. Disable automatic NM restarts during the check. Leave CO, MS and CS running. After a crash wait for the MS grants to expire.
-2. Run the checker from the same release as the filesystem. Replace the seed and namespace with the deployment values.
-3. Save the JSON report and the exit status. Keep stderr for configuration and error details.
+The [publication window](../../plugin/neofs/src/sdk/io/publish_window.h) allows up to 8 outstanding receipts and 8 MiB of unpublished user data per stream. One [publication](../../plugin/neofs/src/format/aligned_batch.h) can describe up to 1,024 blocks (4 MiB). The [writer](../../plugin/neofs/src/sdk/io/data_writer.cc) checks a 5 ms timer and can hold intermediate sequential parts for up to 100 ms before scheduling publication. Size limits, rollover or a barrier can trigger earlier work. These are scheduling thresholds. Under load the foreground can wait for space, a prior acknowledgement or a barrier.
+
+### Cross-shard decisions
+
+![Shard 0 records a decision. Participants prepare, apply after commit, and release before success.](images/neofs/transaction.svg)
+
+The owner of **shard 0** coordinates cross-shard namespace edits. **Slot 0** is one of its [17 decision slots](../../plugin/neofs/src/transaction/types.h). It serializes moves and their cycle checks. Eligible removals can use slots 1–16. An unresolved move can hold up another move without occupying every removal slot. Edits sharing a binding or affected subtree can still conflict. An unavailable shard 0 prevents new coordinated edits even if their participant shards are healthy.
+
+The [manager](../../plugin/neofs/src/transaction/manager.cc) persists a preparing decision before participant preparation. Once validation succeeds it records the commit decision before applying it. Recovery releases undecided prepares and completes committed edits. [Participant receipts](../../plugin/neofs/src/transaction/participant.cc) make replay safe. A lost decision reply requires reloading the decision. The caller can receive `OUTCOME_UNKNOWN`, even if a rename has committed. Check both source and destination identities before any retry. See the [transaction tests](../../plugin/neofs/tests/transaction/manager.cc) and [restart scenarios](../../plugin/neofs/tests/chaos/transaction_recovery.py).
+
+### Retry reads during takeover
+
+![A survivor acquires a new MS lease and recovers the shard before advertising readiness. Clients refresh their routing snapshot.](images/neofs/takeover.svg)
+
+The [shard manager](../../plugin/neofs/src/server/shard_manager.cc) withdraws a failed shard. On loss of a member or a withdrawal, eligible NMs compute temporary assignments. The winner must hold the MS lease, recover metadata and Data Blob tails, recheck its assignment and publish its fence. An old owner cannot use its previous grant. On return the preferred owner waits for the temporary owner to drain and release. See [isolated shard recovery](#ch15) and the [handoff tests](../../plugin/neofs/tests/chaos/shard_handoff.py).
+
+A new owner changes the validity of cached mappings. The SDK briefly retries a route miss or rejection before execution. It can still return `UNAVAILABLE`. Retry side-effect-free reads with bounded backoff and jitter at the original offset. Preserve the reader handle when a pathname may have been replaced. Reduce concurrency on `BUSY`. Check each batch item independently. Never treat a failed refill as EOF.
+
+### Recover a writer
+
+1. On `BUSY` inspect `GetWriterLease`. Confirm the writer is abandoned. An exclusive native or HDFS writer normally renews a 60-second file lease. This lease is separate from the NM's ownership lease.
+2. Wait for expiry or use `RecoverLease(path, lease.lease_id)` with the observed grant. This can interrupt a live writer. Retry a busy recovery with that same ID. An old append session or unresolved records can delay completion.
+3. On `CONFLICT` inspect the current inode and grant again. Never switch to revoking the new writer automatically. After a failed publication discard the affected handles, reconcile the expected bytes with a fresh read and reopen. Do not replay uncertain writes blindly. See [conditional recovery](../../plugin/neofs/README.md#recovering-an-abandoned-writer) and [writer fault injection](../../plugin/neofs/tests/chaos/writer_chaos.py).
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch12)
+
+<a id="ch13"></a>
+
+## 13. Storage Management and Garbage Collection
+
+### Check filesystem space
+
+For a 1 TiB soft target, add `--capacity-bytes=1099511627776` to the **initial** `mkfs`. Zero means unlimited. When the target is exceeded, remaining logical bytes stay at zero but writes can continue as long as storage permits. Monitor available space on each CS separately.
+
+| Question | Interface | Interpretation |
+| --- | --- | --- |
+| How much has the application written? | `GetStatus` / Java `getStatus()` | `user_bytes` sums current linked file lengths including holes. Hard links count once. Overwrites do not accumulate. |
+| Is the aggregate complete? | `GetSpaceUsage` / `neofs_get_space_usage` / Java `getSpaceUsage()` | Check coverage, staleness and age. Partial values can include old samples. |
+| How many bytes remain reachable? | `StatFS` / `FStatFS` | `meta_bytes + data_bytes` counts published metadata and Data Blob bytes after confirmed discards. `FStatFS` also validates the file lease. |
+| How much physical space does that represent? | `GetSpaceUsage` | `meta_physical_bytes + data_physical_bytes` estimates reachable allocation with page rounding and copies. Excludes the superblock, unpublished writes, orphaned and retired Blobs. |
+| What is waiting for GC? | `GetSpaceUsage` | Add `obsolete_data_bytes` in reachable Blobs to `pending_gc_bytes` in retired Blobs once. Both are single-copy counts. |
+| What does the underlying catalog see? | Blob SDK `GetNamespaceUsage` | The independent name scan can include unswept Blobs and discarded holes up to the published end. |
+
+Each NM sends per-shard absolute totals to the owner of shard 0 every 60 seconds by default. The [registry](../../plugin/neofs/src/space/registry.h) checks the grant and sequence number. A duplicate cannot refresh the sample. A new owner rebuilds totals from fresh reports. `GetStatus`, `StatFS` and `FStatFS` return `UNAVAILABLE` for an incomplete aggregate. Use `GetSpaceUsage` to see coverage and check `Complete()` before using the totals.
+
+The SDK may cache a complete report for 30 seconds. `GetSpaceUsage(usage, 0)` and `StatFS` bypass that cache. Neither forces shards to sample again. Published changes can take another report cycle to appear. See the [space tests](../../plugin/neofs/tests/space.cc) and [report definitions](../../plugin/neofs/README.md#filesystem-space-reports).
+
+### Follow a deleted extent
+
+![The cleaner selects whole-Blob retirement, Discard or relocation according to live references and eligible gaps.](images/neofs/reclaim.svg)
+
+Suppose two files share one Data Blob. Overwriting one file appends a new record. Publishing its mapping makes the replaced record obsolete. Removing the last name reduces the user byte count, but a pinned inode can still hold valid ranges. Deleting a name never authorizes deleting the other file's bytes.
+
+1. **Retire.** The [GC policy](../../plugin/neofs/src/gc/policy.h) prefers Blobs without live references. The owner retires a candidate and publishes a fenced checkpoint before sweeping obsolete storage. It protects streams with unresolved recovery work.
+2. **Discard.** For a sealed Blob without a writer grant, the [cleaner](../../plugin/neofs/src/gc/cleaner.cc) can submit exact retired intervals at least 4 MiB long if the backend supports it. It rechecks the planned intervals against the current gaps and confirms ownership. Only confirmed discards reduce the estimate. Blob length stays unchanged. MS schedules physical work and CS releases eligible whole clusters later.
+3. **Relocate.** For other partially live candidates, normal background selection generally requires at least one quarter obsolete bytes. It favors a low live fraction in the scanned window. The owner checks extent references, copies live bytes and commits replacement mappings. Expect temporary extra space for both copies. See [discard regression](../../plugin/neofs/tests/discard.cc) and [crash tests](../../plugin/neofs/tests/chaos/discard_chaos.py).
+
+Metadata GC follows the published KyteTree root and WAL. A new checkpoint can still reference pages from older Meta Blobs. Only the owner can determine when the old segments are unreachable. Keep the retained set intact during recovery.
+
+### Capacity planning
+
+For 1 TiB of dense external file payload, three replicas alone require about 3 TiB. Add metadata, record headers, page rounding, checkpoint overlap, repair and GC headroom. Measure per-disk free space during sustained overwrites. Compute amplification as the physical estimate divided by `user_bytes` only for a complete, nonzero sample. Sparse holes can lower this ratio. A falling estimate need not coincide with more free disk space. Compare with [CS disk metrics](cluster-admin.md#read-the-capacity-dashboard).
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch13)
+
+<a id="ch14"></a>
+
+## 14. Monitoring and Observability
+
+### Connect Prometheus and Grafana
+
+1. On every NM, enable a reachable loopback or private IPv4 listener. Add `--metrics-ip=10.0.0.11 --metrics-port=9109` on the first of the [three NMs](#ch07). The default port 0 disables it. Add `--inspect=on` only for read-only browsing and the heatmap. Restrict access to the management network. The listener has **no authentication**. Inspection exposes names, paths and storage locations but omits file contents, including inline bytes. Protect HTTP logs as well.
+2. From the repository root run `./build_admin_server.sh --with-monitoring` on Linux x86-64. Extract the package and [deploy AdminServer](cluster-admin.md) with a separate PostgreSQL database, CO RPC seeds, monitoring enabled and the browser-facing origin. The [monitoring bundle](../../adminserver/README.md#deploy) includes Prometheus and Grafana OSS. For Blob and disk details set reachable MS and CS dashboards, for example `--dashboard-address=10.0.0.21 --dashboard-port=9810` on the first CS. Choose a separate management port per process on a shared host.
+3. From the extracted installation check that each `/metrics` response ends in `# EOF`. Register **all** potential owners with the same state directory as `serve`. The command replaces the entire NeoFS target list. Use just `10.0.0.10:9109` for the one-NM deployment.
 
 ```sh
-output/neofs/bin/neofs_fsck --coordinator=127.0.0.1:9000 --namespace=1
+curl -fsS http://10.0.0.11:9109/metrics | tail -n 1
+./bin/kytestore-admin plugin-targets --plugin neofs --state admin-data \
+  10.0.0.11:9109 10.0.0.12:9109 10.0.0.13:9109
+```
+
+Allow two 15-second intervals for discovery and scraping. Prometheus job `kytestore-neofs` watches `admin-data/plugin-targets/neofs.json`. For an external Prometheus instance, scrape those same HTTP endpoints at `/metrics`. SDKs start no listener. An application can expose `Client::GetMetricsText`, `neofs_get_metrics_text` or `NeoFileSystem.getMetricsText()` at that path as OpenMetrics 1.0 and include its endpoint in the target list.
+
+### Inspect a file or directory
+
+Open **Plugins → NeoFS** at `/plugins/neofs`. Under **Filesystem** match cluster ID, namespace and filesystem ID against the recorded superblock. The console displays live observations. The addresses and paths below are examples. Enter a path present in your deployment.
+
+| View | Action | Interpretation |
+| --- | --- | --- |
+| **Storage capacity** | Check **Current**, **Space breakdown**, **History** and **Shard heatmap**. Select a shard tile. | Missing or overlapping shard ranges and stale samples invalidate totals. Check [capacity and GC](#ch13). A heatmap page compares up to 64 shards. |
+| **NM & Shards** | Filter by shard ID. Select its NM endpoint for history, or use **Files**, **Directories** and **Meta Blob** in the shard index. | Check the current owner, local inode inventory and journal head. A zero-link inode can still have an open handle or pending cleanup. |
+| **File browser** | Select **Browse /**, open a directory and use **Parent** or **Next**. **Filter this page** searches only the current page. | **Name shard** stores the name. **Home shard** owns the inode. These can differ after a move or hard link. **On open** defers remote size lookup. |
+| **Inspect path** | Enter an absolute file path, such as `/train/part-0001`, and select **Inspect path**. Compare the NM, inode, links and file length. | Empty files, inline content and sparse holes have no corresponding Data Blob bytes. Resolve again after a rename or ownership change. |
+| **Extent map** | Choose the range covering the file offset. Follow its Data Blob and compare **Payload offset**, **Record start** and **Stored**. | The payload starts after the record header. **Open Blob inspector** seeks to the Chunk Group at the first payload byte. Compare bindings and UIDs, use **Check** for a replica and open the disk in **Topology**. |
+
+[Directory pages](cluster-admin.md#browse-neofs-files-and-extents) hold up to 24 entries. A page can be empty with **Next** available. Direct lookup accepts up to 4,096 bytes and 256 components. Browse deeper paths one level at a time. After a stale grant wait for the next scrape, select **Refresh view** and repeat the lookup. [Blob inspection](cluster-admin.md#inspect-a-blob) shows placement and point-in-time CS observations. Verify payloads separately.
+
+#### Walk through a sample filesystem
+
+The following AdminServer screenshots use a separate test installation. Match the IDs to your own namespace before drawing conclusions.
+
+![The capacity view shows 12 reported shards, logical size, estimated physical space, GC backlog and a per-shard heatmap.](images/neofs/admin-capacity.png)
+
+In this sample, all 12 shards have fresh reports. The 8.72 MiB of logical files account for an estimated 30.54 MiB of physical allocation. Select the highlighted shard 10 to inspect the files behind the concentration.
+
+![Inspecting a path on shard 10 reveals inode 65546 and the Data Blob holding the extent at file offset 512 KiB.](images/neofs/admin-file.png)
+
+At file offset 524,288 the selected extent starts at payload offset 12,566,664. The record header starts earlier. Use the payload offset in **Open Blob inspector**, then compare the three replica placements. An eligible placement does not establish payload integrity.
+
+### Read dashboards and set alerts
+
+Select **NeoFS metrics** or **Metrics → NeoFS** to open [Grafana panels](../../adminserver/monitoring/neofs.json). Filter by filesystem and NM. Compare **NM handler P99** with **NM WAL admission**, **NM Peer concurrency**, **NM Blob RPC pressure** and **NM queue and publication latency** over the same interval. Handler time excludes client networking and direct CS transfers. Inspect SDK metrics for those transfers.
+
+These example PromQL expressions use a five-minute window. The first returns handler P99 in seconds per operation. The second counts service faults. Ordinary misses and conflicts contribute to `kytestore_neofs_rpc_errors_total`. Check batch item statuses separately.
+
+```promql
+histogram_quantile(0.99, sum by (cluster_id, namespace_id, filesystem_id, nm_id, op, le) (
+  rate(kytestore_neofs_rpc_latency_seconds_bucket{job="kytestore-neofs"}[5m])
+))
+
+increase(kytestore_neofs_rpc_faults_total{job="kytestore-neofs"}[5m]) > 0
+```
+
+Adapt these suggested alerts to the workload and monitoring system. Always check for missing targets separately. A missing series can hide a failed owner.
+
+| Signal | First response |
+| --- | --- |
+| `up{job="kytestore-neofs"} == 0` for two scrapes, or expected instance absent | Check target registration, listener, network and process. Distinguish a failed scrape from failed ownership. |
+| `kytestore_neofs_nm_isolated_shards > 0` or `kytestore_neofs_nm_topology_current == 0` | Run [online diagnostics](#ch15), check CO and identify the affected shard and fence. |
+| `kytestore_neofs_space_complete == 0` or local sample age reaches three report periods | Check shard 0, reporting failures and live shard coverage before using totals. |
+| Sustained `kytestore_neofs_nm_wal_queue_waiters > 0` with rising P99 or new publication failures | Compare admission delay, group size, sync latency and CS errors. Check leases before increasing concurrency. |
+| Rising `kytestore_neofs_local_gc_backlog_bytes` and backlog age, or declining CS free bytes | Check active handles, Discard progress, physical reclamation and disk watermarks. |
+
+### Correlate logs and traces
+
+Capture stdout and stderr from the service manager. Match namespace, NM, peer, shard, fence, operation and time. With metrics or tracing enabled, `nm_rpc stage=handle` logs RPCs taking at least 100 ms and top-level service faults with separate rate limits per operation. Explicit samples bypass those limits. Use a short diagnostic window and restore normal settings afterwards.
+
+- NM `--trace-every=100` samples metadata requests and `nm_write stage=group`. Compare summed queue time with group apply and commit times. Zero disables sampling.
+- Set `NEOFS_DIRECT_TRACE_EVERY=100` in SDK and NM environments for direct writes. For space RPCs set `NEOFS_SPACE_TRACE_EVERY=100` on the SDK and enable NM sampling. Match `sdk_space` with `nm_space` by sequence. A client cache hit generates no RPC.
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch14)
+
+<a id="ch15"></a>
+
+## 15. Administration and Troubleshooting
+
+### Check NM ownership and reporting
+
+Start with [`neofs_doctor`](../../plugin/neofs/tools/neofs_doctor.py) from a management host with Python 3.9+. Supply the private or loopback IPv4 [metrics endpoints](#ch14) of every NM serving **one filesystem**. The tool only reads OpenMetrics. It needs no CO or Blob credentials. Choose one invocation. Use the target file only if it lists exactly those NMs and no application SDKs.
+
+```sh
+neofs_doctor 10.0.0.10:9109
+neofs_doctor --json 10.0.0.11:9109 10.0.0.12:9109 10.0.0.13:9109
+neofs_doctor --json --targets-file admin-data/plugin-targets/neofs.json
+```
+
+| Exit | JSON status | Next action |
+| --- | --- | --- |
+| 0 | `current` | Each shard has one observed owner. Local samples and the single global report from shard 0 are fresh and complete. Compare takeovers, WAL waiters and GC backlog with baseline. |
+| 1 | `degraded` | Check `issues`, `missing`, `overlapping` and `nodes[endpoint].isolated`. Recheck after a reporting interval. Exceeding the soft capacity alone allows writes. |
+| 2 | `incomplete` or CLI error | Review `failures` and stderr. Check addresses, duplicate NMs, filesystem identity, HTTP response and plugin versions. Invalid arguments can fail before JSON output. |
+
+Scrapes may span a handoff. Check the actual target set before treating a gap as an outage. Backlog age is the longest continuous nonempty interval observed on a currently mounted shard. Older NMs may omit GC gauges. A healthy report cannot prove data readability, replica integrity or expiry of a particular writer lease.
+
+### Recover an isolated shard
+
+1. Save the `NeoFS shard isolated` line with namespace, shard, peer, fence, reason and status. Correlate it with MS lease renewal, journal, storage and checkpoint errors. Check `kytestore_neofs_shard_isolation` and the doctor's assignment results. The original NM can still report the shard as isolated after a successful takeover.
+2. Look for `NeoFS ready` with `role=takeover` on a survivor. A candidate waits three seconds after observing a vacancy before attempting recovery. `NeoFS position pending` signals a CO update awaiting retry. `mount deferred` can mean the old MS grant is still valid. Unrelated shards can continue. Loss of shard 0 can interrupt cross-shard decisions and global reporting.
+3. Correct the underlying failure. For suspected corruption quiesce writes, retain evidence and schedule the offline check below. Never delete leases or Blobs, force a release or rerun `mkfs`. An isolated shard stays blocked for the current registration. If the whole NM exited, also check shared renewal failures, CO registration loss and remaining healthy shards.
+4. Restart the affected NM with its original placement. Plan for interruption to its other shards. Verify a new peer, `role=preferred`, a higher fence, full coverage and fresh reports. Read known data and reconcile every `OUTCOME_UNKNOWN` against committed state before resuming mutations. See [takeover and writer recovery](#ch12).
+
+### Check published metadata and file data offline
+
+[`neofs_fsck`](../../plugin/neofs/src/fsck/check.cc) reads published metadata and all live data extents. Schedule a maintenance window and allow for substantial storage traffic and local scratch space. It never acquires a shard lease, updates a head, repairs a suffix or removes a Blob.
+
+1. Stop producers, check sync and close results, unmount and stop all clients. Disable automatic NM restarts and stop **all NMs** for the namespace. Leave CO, MS and CS running. After a crash wait for MS grants to expire.
+2. Use the matching checker. It defaults to 2 CPUs and 1,024 MiB. `--dump-config=json` reports the derived `max-inodes`, one quarter of the effective memory budget divided by 128 bytes per unique inode. Increase `--memory-mib` if the cross-shard count exceeds the limit.
+3. In a new report directory save the JSON, stderr and exit code. The first invocation only inspects configuration.
+
+```sh
+neofs_fsck --coordinator=10.0.0.10:9000 --namespace=10 --dump-config=json
+rc=0
+neofs_fsck --coordinator=10.0.0.10:9000 --namespace=10 >fsck.json 2>fsck.log || rc=$?
+printf '%s\n' "$rc" >fsck.exit
+cat fsck.exit fsck.json
 ```
 
 | Exit | JSON result | Interpretation and next action |
 | --- | --- | --- |
-| 0 | `clean` | Every published shard passed. Inspect `candidates` and `counter_drift` separately. |
-| 1 | `corrupt` | An invariant or Blob checksum failed on a stable snapshot. Preserve the data and logs. Investigate the reported stage, shard, inode, Blob and offset before restarting writers. |
-| 2 | `incomplete` | An owner is live, a head changed, a shard has never published a head, a read failed or a resource limit was reached. Resolve the cause and repeat the complete check. Invalid CLI arguments also return 2. |
-| 3 | `recovery_required` | The checker found pending transaction records or durable writing grants, even if the published EOF already matches the acknowledgement. Let the normal NM recovery finish, stop the owners again and repeat. |
+| 0 | `clean` | All published shards passed. Review `candidates` and `counter_drift`, then restart owners and verify reads. |
+| 1 | `corrupt` | An invariant or checksum failed on a stable view. Preserve the data and logs. Investigate `stage`, `shard`, `inode`, `blob` and `offset` before restoring writes. |
+| 2 | `incomplete` | Live owner, changed head, never-published shard, failed read or resource limit. Resolve the cause and repeat the whole check. Invalid arguments also return 2. |
+| 3 | `recovery_required` | Pending transaction records or durable writing grants remain. Let normal fenced NM recovery finish, stop the owners again and repeat. |
 
-The checker reads the superblock and every shard's MS lease state. It replays the published KyteTree checkpoint and WAL without activation or suffix repair. A second pass compares fences, head IDs and published sizes. A published head that stays missing across both observations is corruption. A change during inspection requires another check. It never claims a lease, opens an append session, updates a head, reclaims a Blob or repairs data. Low-memory replay may use temporary files on the checker host. Keep local scratch space available.
+The checker replays KyteTree checkpoints and WAL, validates ancestry, links, pins, uploads, retirements, GC accounting and record addresses, then rechecks fences, head IDs and lengths. A published head still missing on the second observation indicates corruption. Pending namespace edits defer the global link verdict. A clean report covers published state. It cannot establish that every replica or application payload is correct.
 
-The scan counts hard links across shards, validates directory ownership and ancestry, and checks open pins, uploads, pending retirements, GC accounting and every live record's reverse address. Unfinished namespace operations defer the global link verdict until recovery. `unpublished_records` counts records visible in a Data Blob but missing from the NM acknowledgement. Bytes beyond the Blob's published EOF can only be discovered by normal fenced recovery. A clean report covers the published state and cannot attest to every physical replica, application payload or unsynced write.
+`unpublished_records` counts records visible inside a Data Blob but absent from the NM acknowledgement. Only normal recovery can discover bytes beyond the published Blob EOF. `candidates` can include preallocated segments and pending garbage. **Never unlink these manually.** `counter_drift` counts shards whose advisory counters disagree with the inode scan. Failed checks can report partial counts.
 
-`candidates` counts segment IDs outside the published references, including possible preallocations and objects awaiting collection. **Never unlink candidates manually.** `counter_drift` counts shards with advisory usage counters that differ from the inode scan. Investigation starts with the first reported location. Counts on a failed or interrupted pass can be partial.
+### Diagnose throughput and recovery
 
-The defaults are two logical CPUs and 1,024 MiB. Set `--cpus` and `--memory-mib` to change the resource plan. One quarter of the effective memory budget sizes the cross-shard census at an estimated 128 bytes per unique inode. Check `--dump-config=json` for `max-inodes`. This limit protects the census, and the remaining process memory depends on the WAL, segment count and page cache.
+Compare counter deltas over the same workload interval using [`GetClientStats()` and `GetStats(shard, out)`](../../plugin/neofs/include/neofs/sdk/statistics.h). Separate intervals at process restarts and handoffs. Keep the timestamp, release revision, IDs, effective settings, final status and cause with the [logs and metrics](#ch14).
 
-## Compare native and mounted IO
+| Symptom | Diagnose and recover | Verify |
+| --- | --- | --- |
+| No `NeoFS ready` | Check `stage=initialize`, `read_superblock` and `peer_open`. Verify CO seeds, MS readiness, namespace, geometry and duplicate owners. A plain registration `CONFLICT` can mean a live owner. | Match the original superblock and one ready owner per shard. |
+| `BUSY` or high RPC P99 | Check SDK `rejected`, `queue_rejected`, `write_rejected`, NM Peer throttling, FIFO delay and WAL waiters. Reduce outstanding calls or batch size. | Compare completed calls, rejections and P99 at the same offered load. |
+| Reads slow despite `extent_cache_hits` | Check `data_blob_reads`, `data_blob_bytes`, CS latency, client CPU and network. For `extent_invalidations` inspect `token_failures`, concurrent writes and ownership. Correlate `data_blob_retries` with GC. | Verify payload, final status and throughput. Check NM `page_reads`, `page_hits` and `content_ranges` separately. |
+| Slow metadata commit or checkpoint | Compare `appended_bytes`, `syncs` and `sync_us`. Use added WAL bytes per successful sync when syncs succeed. Separate `collections`, `copied_bytes` and `cleaning_us`. | Compare sync time and checkpoint cost after relieving storage pressure. |
+| Slow direct write or allocation | Compare `direct_appends`, `direct_syncs`, `direct_publishes`, `direct_prefetches` and `direct_prefetch_hits`. Check eligible CS disks and NM `data_ready`, `data_writing`, `data_unpublished`. An idle shard can have zero reserve. | Check final `FSync` and close, then reopen and read back. |
+| Slow restart or writer recovery `BUSY` | Compare `replay_bytes` and `recovery_page_bytes`. Match `recovery_wait` and `recovery_stage` by shard and Blob. Check the old session and follow [writer recovery](#ch12). | Confirm the staged offset reaches EOF and the journal commits before trusting recovered length. |
 
-`neofs_fio` is a standalone Linux program included in the NeoFS package. It runs the same file layout and access sequence through the C++ SDK, system calls on the mount or shared mappings. It has no external fio dependency. The SDK prepares and checks files for every engine. Use a test namespace with enough space for replicas and delayed reclamation. The program prints the names of its private `/neofs-fio-*` directories on standard error. Successful runs remove them. Inspect a failed run before cleaning up.
+[Startup discovery](../../plugin/neofs/src/format/bootstrap.h) allows up to 13 attempts across SDK initialization and superblock reads for transient errors, with up to 15.15 seconds of backoff plus RPC time. [Peer registration](../../plugin/neofs/src/peer_bootstrap.h) retries only a confirmed transaction abort (`BUSY` caused by `CONFLICT`). These retries do not replay filesystem mutations.
 
-### Run the comparison
+Use the [API workload driver](../../plugin/neofs/bench/README.md) only on a disposable filesystem. It creates and deletes files. See [benchmark procedures](#ch16) for commit and data-path measurements.
 
-Start a writable mount and leave it running. In a second Bash terminal from the repository root, use the same Coordinator and namespace. For a remote Coordinator, set `--ip` on both the mount and benchmark to a reachable client IPv4 address. Adapt both process budgets to the host. Run one test process at a time.
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch15)
+
+<a id="ch16"></a>
+
+## 16. Performance Benchmarks
+
+Use `neofs_fio` to compare application IO paths on an existing test filesystem, `bench.sh` to measure small-file ingest and `nm_bench` to isolate metadata publication. The historical results below identify the build, hardware and workload for each comparison. Record those details and the verification result for your own runs.
+
+### Compare native and mounted IO
+
+[`neofs_fio`](../../plugin/neofs/bench/fio/main.cc) is a standalone Linux program included in the NeoFS package. It runs the same file layout and access sequence through the C++ SDK, system calls on the mount or shared mappings. It has no external fio dependency. The SDK prepares and checks files for every engine. Use a test namespace with enough space for replicas and delayed reclamation. The program prints the names of its private `/neofs-fio-*` directories on standard error. Successful runs remove them. Inspect a failed run before cleaning up.
+
+#### Run the comparison
+
+Start a [writable mount](#ch10) and leave it running. In a second Bash terminal from the repository root, use the same Coordinator and namespace. For a remote Coordinator, set `--ip` on both the mount and benchmark to a reachable client IPv4 address. Adapt both process budgets to the host. Run one test process at a time.
 
 ```bash
 set -e
@@ -740,13 +1239,13 @@ done
 | `--writer-mode=shared`, `exclusive`, `both` | The default is `shared`. Use `exclusive` or `both` only with `--engine=sdk` and a write workload. These options cannot change a mount's writer lease. |
 | `--rw=read`, `write`, `randread`, `randwrite` | Sequential or shuffled access to **prefilled** files. Writes overwrite existing ranges. Creation and append are outside this workload. |
 | `--bs=4096` or `65536` | Aligned operation size in bytes. Every read checks the complete payload. One large mapped read can cause multiple page faults. |
-| `--jobs` and `--files` | Each job has one operation in flight. Use a multiple of the file count. Set `--files=1` to measure contention on a shared file. Jobs use disjoint offsets per pass. |
+| `--jobs` and `--files` | Each job has one operation in flight. Use 1–128 jobs. The job count must be a multiple of the file count. Set `--files=1` to measure contention on a shared file. Jobs use disjoint offsets per pass. |
 | `--file-mib` | Logical MiB per file. Limit the aggregate to 16 GiB per engine. Choose the size before selecting the operation count. |
-| `--operations` and `--passes` | Operations per file per pass. Zero traverses the whole file. Passes reuse the same open descriptors and offsets. |
+| `--operations` and `--passes` | Operations per file per pass. Zero traverses the whole file. Run 1–32 passes. Passes reuse the same open descriptors and offsets. |
 | `--advice=normal`, `random`, `sequential` | Linux `posix_fadvise` or `madvise` hint. Use normal readahead for the sequential comparison. The native SDK ignores this hint. |
 | `--cache-extents` | Configures the benchmark's SDK. Set the mount's flag independently when testing extent caching. |
 
-### Compare writer leases
+#### Compare writer leases
 
 Use the same native positioned write calls to compare lease modes. This command needs a running filesystem and no mount.
 
@@ -758,27 +1257,50 @@ output/neofs/bin/neofs_fio --coordinator=127.0.0.1:9000 --namespace=10 \
 
 With `both`, the tool restores the original data on the same inodes before each mode and replays the same offsets. Even seeds start with Shared and odd seeds start with Exclusive. All jobs assigned to a file use one open handle. Each mode must pass full-file verification before the pair is printed. See the [writer comparison script](../../plugin/neofs/bench/README.md#compare-shared-and-exclusive-sdk-writers) for the 4 and 64 KiB matrix.
 
-Shared writers wait for publication of each accepted group. An exclusive writer can return from an aligned full-block `PWrite` after the data append and publish the mapping in the background. Compare IOPS including the final sync. Per-call latency measures a different acknowledgement point in each mode. See [publication and recovery](#publish-writes-and-recover-a-tail) for the visibility rules.
+Shared writers wait for publication of each accepted group. An exclusive writer can return from an aligned full-block `PWrite` after the data append and publish the mapping in the background. Compare IOPS including the final sync. Per-call latency measures a different acknowledgement point in each mode. See [publication and recovery](#ch12) for the visibility rules.
 
-To compare the current mount against native exclusive writes, run the [mounted writer comparison](../../plugin/neofs/bench/README.md#compare-a-mounted-writer-with-the-exclusive-sdk). It checks the common inode, includes the final sync in IOPS and verifies the entire file after close.
+#### Reproduce the mounted writer comparison
 
-### Read the results
+Run [`compare_mount.py`](../../plugin/neofs/bench/fio/compare_mount.py) from the repository root with a writable mount on the same test filesystem. The example uses the client budgets from the five-host run. Set the mount's budget separately. For remote hosts, supply the correct Coordinator and add `--ip` for the reachable client address.
+
+```bash
+set -e
+mount_path="$HOME/neofs"
+mountpoint -q "$mount_path"
+results=$(mktemp -d)
+for run in 1 2 3; do
+  python3 plugin/neofs/bench/fio/compare_mount.py output/neofs/bin/neofs_fio \
+    --mount-target="$mount_path" --full --coordinator=127.0.0.1:9000 \
+    --namespace=10 --cpus=16 --memory-mib=8192 >"$results/run-$run.jsonl"
+done
+printf '%s\n' "$results"
+```
+
+Each invocation rotates the starting engine across eight cases, using seed 42, eight jobs, one or eight files, 4 or 64 KiB blocks and random or sequential overwrites. With `--full`, each pass covers the entire dataset of 16 MiB at 4 KiB or 64 MiB at 64 KiB. Each engine uses fresh files and verifies the same inode through the SDK after close. A successful invocation produces 48 JSON records for two engines and reports three-pass median IOPS on standard error.
+
+To match the sample counts below, pool the nine passes per engine and case across the three runs. Take the median of the nine IOPS values and the median of the nine per-pass P99 values separately. For the optional previous-client column, include `--baseline-mount=/path/to/old-mount` in one invocation only. Use a separate writable mount of the same filesystem with a compatible client. This adds three baseline passes per case.
+
+#### Read the results
 
 Each JSON record on standard output describes one pass. Each engine starts with fresh files seeded and synced through the SDK. Preparation, opening, closing and final write verification are outside the timed interval. The `writer_mode` field reports the verified SDK writer lease, or `null` for reads and mounted engines. After the last write pass, the tool reopens each file through the SDK and checks the whole file, including untouched blocks. Keep the process exit status with the output.
 
 * `iops` and `mib_s` use total elapsed time. Writes include a final `fsync` per file and, for mappings, `msync(MS_SYNC)` first. `submit_ms` and `sync_ms` separate the two intervals.
 * `p50_us`, `p95_us` and `p99_us` measure individual calls, including read verification. For mapped writes they measure memory copies and any faults. They exclude the final sync. Use total time to compare completed write workloads.
 * `sdk_appends`, `sdk_syncs` and `sdk_publishes` count Data Blob appends, confirmed MS length updates and acknowledged NM publication groups in the timed interval. Their stage times (`sdk_append_us`, `sdk_sync_us`, `sdk_publish_us`) can overlap. Do not sum them as wall time.
-* These counters, `sdk_read_rpcs` and `sdk_extent_hits` describe the in-process SDK. For mounted IO, inspect the mount process's [counters](#page-cache-and-visibility).
+* These counters, `sdk_read_rpcs` and `sdk_extent_hits` describe the in-process SDK. For mounted IO, inspect the mount process's [counters](#ch10).
 * A fresh inode starts with cold **client file pages**. The metadata service and backing storage may already have data in memory. A repeat pass on the same offsets measures page reuse when the data fits.
 
-## Performance measurements
+In the separate [direct SDK trial](../../plugin/neofs/bench/README.md#direct-io-trial), [`neofs_trial`](../../plugin/neofs/bench/trial.cc) includes the final `FSync` in random and sequential write throughput. It reports the total final barrier time in `final_fsync_us`. Call and future completion histograms stop before that barrier. Compare the full elapsed time when evaluating a checkpoint deadline.
 
-### Exclusive writers on five nodes
+### Performance measurements
 
-**For parallel checkpoints, give each worker a separate file.** With eight jobs writing eight files, FUSE reached 99.4% of native SDK throughput for 4 KiB random overwrites and 95.4% for 64 KiB. With all eight jobs writing one file, the ratios fell to 26.5% and 43.0%. The mount orders writes to the same inode, including through hard links. The native SDK can queue disjoint writes to one inode concurrently and combine them.
+#### Exclusive writers on five nodes
 
-#### Cluster and test method
+**For parallel checkpoints, give each worker a separate file.** With eight jobs writing eight files, FUSE throughput for 4 KiB random overwrites reached 99.4% of native SDK throughput. At 64 KiB it reached 95.4%. With all eight jobs writing one file, the ratios fell to 26.5% and 43.0%. The mount orders writes to the same inode, including through hard links. The native SDK can queue disjoint writes to one inode concurrently and combine them.
+
+![Eight-job random overwrite IOPS. Across eight files FUSE achieved 19,956 at 4 KiB and 6,618 at 64 KiB. Each column has its own scale.](images/neofs/writers.svg)
+
+##### Cluster and test method
 
 On 2026-12-25 we compared the NeoFS code in `f83befd` with the earlier shared-writer mount from `c79745a` on the same five Alibaba Cloud hosts. Both mounts used the same NM and storage services. The filesystem used three replicas over TCP.
 
@@ -786,19 +1308,21 @@ On 2026-12-25 we compared the NeoFS code in `f83befd` with the earlier shared-wr
 | --- | --- | --- |
 | Client | 1 × `ecs.g9i.16xlarge`, 64 vCPUs | Linux 6.8. The benchmark SDK and the mount each had a budget of 16 vCPUs and 8 GiB. One engine issued timed IO at a time. |
 | Metadata | 1 × `ecs.c9i.2xlarge`, 8 vCPUs | PostgreSQL, CO, MS and one NM. The NM managed four shards with 4 vCPUs and 8 GiB. |
-| Storage | 3 × `ecs.i4.2xlarge`, 8 vCPUs each | One CS with six RTC workers per host. Each used a 512 GiB data region on a 1,788 GiB local NVMe SSD. |
+| Storage | 3 × `ecs.i4.2xlarge`, 8 vCPUs each | One CS with six RTC workers per host. Each local NVMe SSD had 1,788 GiB, with 512 GiB allocated for CS data. |
 
 Concurrent `iperf3` tests between the client and the three storage hosts measured 37.69 Gbit/s outbound and 36.10 Gbit/s inbound at the client. File data traveled directly between the client and the CS hosts.
 
-To repeat the workload, run the [mounted writer comparison](../../plugin/neofs/bench/README.md#compare-a-mounted-writer-with-the-exclusive-sdk) with `--full`. Add `--baseline-mount` to include an earlier mount. Eight jobs shared one descriptor or wrote one file each. Every pass overwrote disjoint offsets across the entire prefilled dataset, in random order with seed 42 or in sequential order. The sequential workload used positioned writes. Append semantics were tested separately.
+Eight jobs shared one descriptor or wrote one file each. Every pass overwrote disjoint offsets across the entire prefilled dataset, in random order with seed 42 or in sequential order. The sequential workload used positioned writes. Append semantics were tested separately.
 
 * At 4 KiB each pass wrote 4,096 blocks (16 MiB). At 64 KiB each pass wrote 1,024 blocks (64 MiB).
 * IOPS includes the final `fsync` on each file. FUSE acquires its lease on the first write. The native SDK acquires it during open, outside the timer. P99 measures individual mounted `pwrite` calls and excludes the final sync.
 * After each three-pass run, the benchmark closed every file, reopened it through the SDK and verified every byte. Preparation, open, close and verification were outside the timed interval.
 
-#### Eight concurrent writers
+##### Eight concurrent writers
 
-The SDK and current FUSE columns use medians over nine passes each. The previous FUSE column uses three passes. The SDK used an exclusive writer. Speedup compares the current and previous mounts using unrounded medians. The P99 column gives the median of the per-pass P99 values.
+The SDK and FUSE columns use medians over nine passes each. FUSE refers to the mount tested at `f83befd`. The previous FUSE column uses three passes. The SDK used an exclusive writer. Speedup compares the current and previous mounts using unrounded medians. The P99 column gives the median of the per-pass P99 values.
+
+For random overwrites across 8 files, FUSE sustained 77.95 MiB/s at 4 KiB and 413.60 MiB/s at 64 KiB during the timed passes. Median per-pass P50 and P95 for mounted calls were 0.33 and 1.32 ms at 4 KiB, and 0.89 and 2.00 ms at 64 KiB.
 
 | Overwrite | Files | SDK IOPS | Previous FUSE IOPS | FUSE IOPS | FUSE / SDK | Speedup | FUSE P99, ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -811,7 +1335,7 @@ The SDK and current FUSE columns use medians over nine passes each. The previous
 | 64 KiB sequential | 1 | 7,425 | 353 | 2,975 | 40.1% | 8.4× | 6.85 |
 | 64 KiB sequential | 8 | 7,005 | 359 | 7,167 | 102.3% | 20.0× | 2.28 |
 
-#### Random overwrites across independent files
+##### Random overwrites across independent files
 
 Each job wrote one file. The eight-job row repeats the main test. The other rows use three passes each. Compare engines within a row because the working set changed with concurrency. These short runs measure client overhead. Size production systems with a sustained workload and the application's sync interval.
 
@@ -822,11 +1346,11 @@ Each job wrote one file. The eight-job row repeats the main test. The other rows
 | 16 / 16 | 32 / 128 | 32,439 | 30,339 | 6,479 | 6,488 |
 | 32 / 32 | 64 / 128 | 41,663 | 41,929 | 6,188 | 6,056 |
 
-For 64 KiB random writes, increasing concurrency beyond eight jobs yielded little additional throughput. Mounted P99 rose from 2.78 ms at eight jobs to 9.23 ms at 16 and 10.08 ms at 32. The 64-job trial hit the native SDK's configured limit of 32 concurrent calls and returned `BUSY`. It yielded no comparable throughput measurement.
+For 64 KiB random writes, increasing concurrency beyond eight jobs yielded little additional throughput. Mounted P99 was 2.78 ms at eight jobs. At 16 jobs it reached 9.23 ms and at 32 jobs it reached 10.08 ms. The 64-job trial hit the native SDK's configured limit of 32 concurrent calls and returned `BUSY`. It yielded no comparable throughput measurement.
 
-#### Effect of grouping queued writes
+##### Effect of grouping queued writes
 
-The previous mount waited for metadata publication on each write. The [current mount](#writers-on-a-mutable-mount) lets the SDK publish aligned full-block overwrites in the background. The SDK also combines queued disjoint writes on one shard, up to 256 KiB per group, without waiting for more requests.
+The previous mount waited for metadata publication on each write. The [exclusive writer path](#ch10) lets the SDK publish aligned full-block overwrites in the background. The SDK also combines queued disjoint writes on one shard, up to 256 KiB per group, without waiting for more requests.
 
 A separate three-pass test kept exclusive writes enabled and varied multi-block grouping for 64 KiB random overwrites. The append counts come from the paired native SDK runs. The mount could only benefit from grouping when multiple files had writes in flight.
 
@@ -836,45 +1360,19 @@ A separate three-pass test kept exclusive writes enabled and varied multi-block 
 | 8 / 8 | 512 | 3,301 | 7,050 | 512 → 129 |
 | 32 / 32 | 1,024 | 2,540 | 6,347 | 1,024 → 257 |
 
-#### Run exclusions and verification
+##### Run exclusions and verification
 
-Two early runs stopped during directory checks while the NM logged timeouts reclaiming old Blobs. Both incomplete runs were excluded. After the SDK began closing idle shared append streams, 457 paired attribute and directory checks succeeded over 92 seconds (P99 3.00 ms). The original descriptor then appended successfully. After unmount, [offline verification](#check-published-metadata-and-file-data-offline) reported `clean` across four shards and 8,224 extents, with zero unpublished records, pending transactions or counter drift.
+Two early runs stopped during directory checks while the NM logged timeouts reclaiming old Blobs. Both incomplete runs were excluded. After the SDK began closing idle shared append streams, 457 paired attribute and directory checks succeeded over 92 seconds (P99 3.00 ms). The original descriptor then appended successfully. After unmount, [offline verification](#ch15) reported `clean` across four shards and 8,224 extents, with zero unpublished records, pending transactions or counter drift.
 
-### Earlier shared writers on two nodes
+#### Earlier shared writers on two nodes
 
 This short experiment measured client overhead on two Alibaba Cloud `ecs.t6-c1m4.2xlarge` burstable hosts on 2026-12-25. The tested build used the FUSE changes based on KyteStore revision `70def42`. Each host had 8 vCPUs, 32 GiB of RAM, Intel Xeon Platinum 8269CY processors and Ubuntu 24.04 with Linux 6.8. The mount and the benchmark each had a 6 vCPU, 12 GiB SDK budget. Only one engine issued timed operations at once.
 
-```mermaid
-flowchart LR
-    subgraph Client["Client host"]
-        B["neofs_fio · 8 jobs"]
-        S["Native SDK"]
-        K["Linux page cache"]
-        F["neofs_mount + SDK"]
-        B -->|PRead / PWrite| S
-        B -->|pread / pwrite / mmap| K
-        K -->|FUSE| F
-    end
-    subgraph Storage["Storage host"]
-        N["1 NM · 4 shards"]
-        M["CO · MS · PostgreSQL"]
-        C["3 CS processes · 1 RTC each"]
-        N --> M
-        N -->|Meta Blobs| C
-    end
-    S -->|Mappings and commits| N
-    F -->|Mappings and commits| N
-    S -->|File data| C
-    F -->|File data| C
-```
+The storage host ran the four-shard NM with 3 vCPUs and 6 GiB, CO, MS, PostgreSQL 16 and three CS processes. Each CS used one RTC worker and a separate 3,900 MiB memory-backed AIO image. All three replicas shared one physical failure domain. These client measurements cannot establish production storage bandwidth, media durability or redundancy across machines.
 
-The NM used 3 vCPUs and 6 GiB. The storage host also ran PostgreSQL 16 and three CS processes with separate 3,900 MiB memory-backed AIO images. All three replicas shared one physical failure domain. The results describe this client comparison. They cannot establish production storage bandwidth, media durability or redundancy across machines.
+##### Eight jobs on eight files
 
-#### Eight jobs on eight files
-
-These tables record the earlier shared-writer mount and the SDK's default shared writer. Use the mounted writer comparison above to measure the current exclusive path on your own hardware.
-
-The following values are medians of the three seeds in the [comparison script](#run-the-comparison). Random reads show first access to fresh files. Each file is 4 MiB. Percentages compare FUSE to the native SDK. The latency column shows the median of the three FUSE P99 measurements.
+Both the mount and SDK used shared writers. The following values are medians of the three seeds in the comparison script above. Random reads show first access to fresh files. Each file is 4 MiB. Percentages compare FUSE to the native SDK. The latency column shows the median of the three FUSE P99 measurements.
 
 | Workload | SDK IOPS | FUSE IOPS | FUSE / SDK | FUSE P99, ms | Shared mapping IOPS |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -885,7 +1383,7 @@ The following values are medians of the three seeds in the [comparison script](#
 
 On a second 4 KiB read pass, the mount reached 857,038 IOPS and shared mappings reached 1,318,243 IOPS. Linux could serve the 32 MiB working set from memory. The SDK read through the storage client again and reached 13,216 IOPS. These repeat-pass rates should not be used to size storage or network throughput.
 
-#### Sequential IO and contention
+##### Sequential IO and contention
 
 The following are individual diagnostic runs. Sequential tests used the same file sizes and operation counts with `--advice=normal`. The shared-file tests used one 32 MiB file, eight jobs, and 768 or 128 operations in total at 4 or 64 KiB respectively.
 
@@ -898,33 +1396,24 @@ The following are individual diagnostic runs. Sequential tests used the same fil
 | 4 KiB random overwrite, one file | 383 | 102 | 104 |
 | 64 KiB random overwrite, one file | 93 | 92 | 105 |
 
-* **Parallel writers.** Shard a checkpoint across files. The mount queues independent inodes on SDK workers, taking one local copy of the borrowed kernel request. Writes to a single inode remain ordered across all handles, including hard links. The shared-file run reached only one outstanding mount write.
-* **Repeated reads.** A Linux page hit avoids a call into the mount. Mapped access can also avoid copying the data to a separate user buffer. Budget for initial faults during model startup. A random-access hint on a 64 KiB mapping can produce sixteen 4 KiB faults per operation.
-* **Publication latency.** Mapped stores can complete quickly while sync is still expensive. Include sync and check its return code before announcing a checkpoint. Monitor the entire publication interval in production.
+Repeated reads can hit the Linux page cache. Mapping can save a copy, but a random-access hint on a 64 KiB mapping can trigger sixteen 4 KiB faults. Include initial faults when measuring model startup. Mapped writes may complete quickly while sync remains expensive. Check sync results before publishing a checkpoint.
 
-These tests verified returned bytes and completed an offline check of all four shards after cleanup. The small data set, CPU credits and short samples can change the relative ranking. Repeat with the target checkpoint sizes, number of ranks and working set before sizing a deployment.
+The tests verified returned bytes and completed an offline check of all four shards after cleanup. The small dataset, CPU credits and short samples can change the ranking. Repeat with the target checkpoint sizes, rank count and working set.
 
-## Diagnose throughput and recovery
+### Measure small-file ingest
 
-Compare counter deltas over the same workload interval. Use `GetClientStats()` in the SDK and `GetStats` for owner statistics.
+From the repository root, use [`bench.sh`](../../plugin/neofs/bench/README.md#small-file-ingest) with matching installed SDK and NM builds, local PostgreSQL and core test binaries in `build-release-libcxx-ut` (or pass `--core PATH`). Each run creates a disposable loopback cluster with four AIO ChunkServers. The local-file case needs an additional 64 MiB and 16,384 local inodes.
 
-| Observation | Check |
-| --- | --- |
-| High NM RPC P99 | Compare the per-operation histogram with FIFO delay, WAL admission and commit time in [Metrics → NeoFS](cluster-admin.md#monitor-neofs). Check the NM log for `nm_rpc stage=handle`. |
-| NM ownership stops changing during an outage | Check `nm_topology` transitions and the ages of local reports. Confirm the Coordinator is reachable before taking recovery action. |
-| Many `extent_cache_hits` and slow reads | Compare `data_blob_reads` and `data_blob_bytes` with client CPU, CS disk latency and network utilization. |
-| Rapid `extent_invalidations` | Check `token_failures`, ownership changes, concurrent writes and long pauses. Check `extent_cache_bytes` against the effective budget before increasing it. |
-| Rising `data_blob_retries` | Correlate obsolete mappings with NM GC logs. Check the final read status and CS health if replay also fails. |
-| High `page_reads` on the NM | Compare `page_hits` and `content_ranges`. The NM page cache and the SDK mapping cache have separate budgets. |
-| Slow metadata commits | Compare the increases in `appended_bytes`, `syncs` and `sync_us`. Divide added WAL bytes by successful syncs to see the average frame size when syncs succeed. |
-| Latency spikes during checkpoints | Compare `collections`, `copied_bytes` and `cleaning_us`. Checkpoint output is counted separately from ordinary WAL appends. |
-| Slow owner restart | Compare `replay_bytes` (previous head including its manifest) with `recovery_page_bytes` (additional pages read during recovery). |
-| Slow direct writes | Compare `direct_appends`, `direct_syncs`, `direct_publishes`, `direct_prefetches` and `direct_prefetch_hits`. Set `NEOFS_DIRECT_TRACE_EVERY` on NM to a positive sampling interval to trace publications. |
-| Delayed Blob allocation | Inspect NM `data_ready` for empty reserve Blobs and `data_writing` for allocated streams. `data_unpublished` counts streams that have not published a first prefix. A zero reserve on an idle shard is normal. |
-| Writer recovery returns `BUSY` | Match `recovery_wait` and `recovery_stage` by shard and Blob. Check the previous session and watch the staged position approach EOF. A staged position is only durable after the journal commit. |
-| One shard is unavailable | Check [isolated shards](#recover-an-isolated-shard), CO membership, NM recovery logs, the shard's MS lease and peer reachability. Do not run `mkfs` to repair an outage. |
+```bash
+set -e
+for source in ingest ingest-local; do
+  ./plugin/neofs/bench.sh --streams "$source" --shards 2 --threads 4 \
+    --files 16384 --bytes 4096 --batch 1024 --range-batch 32 --passes 1 \
+    --reopen-cache-pages 4096 --metrics
+done
+```
 
-Use the [API workload driver](../../plugin/neofs/bench/README.md) to measure a disposable filesystem. It creates and deletes test files. Keep its namespace separate from production.
+Compare [`ingest-files` and `ingest-files-local`](../../plugin/neofs/bench/streams.cc). The first includes callback data generation. The second prepares files before timing and includes opening and reading them during timing. Local pages may be warm. Compare `files_s`, `mib_s`, `create_rpcs` and `syncs`. The `--batch` setting counts files per SDK call. Vary `--ingest-rpc-files` separately to change packing per RPC. Require a successful exit after [owner restart](../../plugin/neofs/bench/run.py) and both `many-sequential` and `many-random-4k` checks.
 
 ### Check metadata commits with nm_bench
 
@@ -936,3 +1425,82 @@ Build the matching KyteStore SDK with `KyteStore::tree`. From the repository roo
 ```
 
 Check for a successful exit, `"nm_index":"kyte_tree"` and a final `"phase":"verified"`. The first run checks every 4 KiB mapping before and after remount and after the failure probes. Compare `publishes` with `publish_groups` and `syncs` in the timed samples. `ops_per_s` counts block mapping updates. File data preparation and client transport are outside timing. Use the [SDK trial](../../plugin/neofs/bench/README.md#direct-io-trial) to measure application writes.
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch16)
+
+<a id="ch17"></a>
+
+## 17. Upgrade and Compatibility
+
+### Check three kinds of compatibility
+
+| Boundary | Check before changing a running system |
+| --- | --- |
+| Stored filesystem | The [decoder](../../plugin/neofs/src/format/superblock.cc) expects [superblock 9 and segment 22](../../plugin/neofs/src/format/superblock.h), the supported directory hash and known feature bits. Treat 9/21 and 8/20 volumes as requiring their original compatible builds. No in-place conversion is provided. |
+| Volume features | Symbolic links and inode attributes have separate feature bits. Upgrading binaries preserves the recorded bits. An older volume can keep working without the corresponding operations. Unknown bits cause an open failure. |
+| Processes and libraries | Use matching CO, MS, CS, Blob SDK and NeoFS packages. Keep NM, native client, FUSE, Java JAR and JNI, and offline tools on the tested revision. [Peer RPC encoding](../../plugin/neofs/src/protocol.cc) and [writable descriptor pins](../../plugin/neofs/src/format/open.h) can change independently of the superblock. |
+
+The storage version, product version and C++ ABI answer different questions. Save the Git revision and package manifests, compiler and C++ runtime, effective configuration, filesystem identity and shard assignments before changing anything. Inspect [format tests](../../plugin/neofs/tests/format_contract.cc) for publication failure and concurrent creation coverage. They do not establish mixed-version rolling upgrade support.
+
+### Maintenance window
+
+1. Test a representative copy first. Keep a verified recovery copy of critical application data and the old packages. Three replicas do not protect against a client deleting a file.
+2. Stop new jobs, drain futures and check all flush, sync and close results. Resolve uncertain writes. Unmount clients, stop every NM for the namespace and suspend automatic restarts. Keep the underlying KyteStore services available during [offline checks](#ch15). Record the outcome.
+3. For a compatible volume, install the matching set. Confirm the underlying cluster is healthy before starting the NMs against the original namespace. **Do not run `mkfs` during an upgrade.** Verify the original filesystem ID, one ready owner per shard and fresh complete reports before reconnecting clients.
+4. Reopen known files and check their lengths and contents. In a disposable directory, create, sync, close, rename, then read from another client. Check pending transactions and error counters. Release jobs gradually and compare latency and capacity with the pre-change sample.
+
+### Migration and rollback
+
+For incompatible formats, keep the original volume on its matching stack. Prepare a separate unused namespace with the target stack. Copy through supported file APIs, verify data and required metadata, then switch consumers after a final quiescent comparison. Explicitly check hard-link identity, symlink targets, sparse ranges, timestamps, modes and extended attributes. A byte copy alone can lose them.
+
+If verification fails, stop the rollout and keep both copies. Restart the previous software only when it can read **all** persisted changes. Once the target has accepted writes, switching traffic back without reconciliation can lose new data. Preserve logs and the latest authoritative copy. Never edit a feature mask, break a lease or remove a Blob to force startup.
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch17)
+
+<a id="ch18"></a>
+
+## 18. Technical Reference
+
+### Terminology
+
+| Term | Meaning in this guide |
+| --- | --- |
+| CO / MS / CS | KyteStore Coordinator, MetaServer and ChunkServer. They provide membership, Blob metadata and storage. |
+| NM / shard | A NeoFS MetaServer process can own several logical metadata partitions. A shard can change owners without changing its ID. |
+| RTC | A CS run-to-completion worker executes IO for the partitions assigned to it. This partitioning is independent of NeoFS shards. |
+| Inode / extent | Stable file identity inside one filesystem and a mapping for a logical byte range. An inode can have several names. |
+| Meta Blob / Data Blob | The former stores metadata including small inline content. The latter stores external records and recovery headers. |
+| KyteTree / WAL | Per-shard metadata index and its write-ahead log. A checkpoint records a recoverable state from which later commits can be replayed. |
+| Grant / fence | A lease authorizes one owner. The fence distinguishes successive grants so old messages cannot reuse a newer owner's authority. |
+| Reader token / writer lease | A reader token covers cached mappings under an owner. A writer lease authorizes mutation. An open pin preserves an inode's lifetime. |
+| ACK position | End of the contiguous Data Blob prefix whose mappings are committed. A physical append may already extend beyond it. |
+
+### Status codes and retry decisions
+
+Use the [status definitions](../../include/kytestore/c/status.h) and the [POSIX adapter](../../plugin/neofs/src/adapters/posix/file.cc). The table lists common translations. Individual operations and the Linux kernel can refine the errno. A generic `EIO` alone cannot identify whether a write committed.
+
+| SDK result | Typical errno | First action |
+| --- | --- | --- |
+| `NOT_FOUND` / `ALREADY_EXISTS` | `ENOENT` / `EEXIST` | Check both names after a lost rename response. |
+| `BUSY` / `CONFLICT` | `EBUSY` / `EAGAIN` | Check queue depth, competing writers and the observed grant. Retry only a known rejection. |
+| `CLOSED` | `ESTALE` | Revalidate identity and open a new handle. |
+| `UNAVAILABLE` / `IO_TIMEOUT` | `EHOSTUNREACH` / `ETIMEDOUT` | Check ownership. Retry safe reads within a deadline. Reconcile mutations. |
+| `OUTCOME_UNKNOWN` | `EIO` | Stop dependent mutations and [recover the writer](#ch12) if necessary. |
+| `REQUEST_TOO_LARGE` / `UNSUPPORTED` | `EFBIG` / `EOPNOTSUPP` | Check [limits and alternatives](#ch03) before changing the operation. |
+| `NO_SPACE` / `METADATA_LIMIT_EXCEEDED` | `ENOSPC` | Check metadata limits and actual CS free space separately. |
+| `CORRUPTION` / `CRC_FAILED` | `EIO` | Save the operation, path, IDs and logs. Follow [offline checks](#ch15). |
+
+### CLI, public contracts and tests
+
+| Task | Reference | Evidence |
+| --- | --- | --- |
+| Format or start NM | [Commands](#ch07) · [registered options](../../plugin/neofs/src/server/registration.h) | [Configuration](../../plugin/neofs/tests/config_contract.py) · [format](../../plugin/neofs/tests/format_contract.cc) |
+| Native file and batch APIs | [C++](../../plugin/neofs/include/neofs/sdk/client.h) · [C](../../plugin/neofs/include/neofs/c/sdk.h) · [options](../../plugin/neofs/include/neofs/sdk/options.h) | [Contracts](../../plugin/neofs/tests/sdk/filesystem_contract.cc) · [async writes](../../plugin/neofs/tests/sdk/async_write.cc) |
+| HDFS streams and applications | [C++](../../plugin/neofs/include/neofs/hdfs/filesystem.h) · [C](../../plugin/neofs/include/neofs/c/hdfs.h) · [Java](../../plugin/neofs/bindings/java/README.md) | [HDFS](../../plugin/neofs/tests/hdfs) · [ecosystem tests](../../plugin/neofs/tests/ecosystem) |
+| Mount and recover | [Linux mount](#ch10) · [writer policy](../../plugin/neofs/src/adapters/posix/writers.h) | [Writer tests](../../plugin/neofs/tests/fuse/writers.py) · [handoff](../../plugin/neofs/tests/chaos/fuse_coherence.py) |
+| Metrics and checks | [NM](../../plugin/neofs/src/server/telemetry.cc) · [SDK](../../plugin/neofs/src/sdk/metrics.cc) · [doctor and fsck](#ch15) | [Metrics](../../plugin/neofs/tests/telemetry.cc) · [consistency](../../plugin/neofs/tests/fsck.cc) |
+| Benchmarks | [neofs_fio](../../plugin/neofs/bench/README.md) · [nm_bench](../../plugin/neofs/bench/nm/README.md) | [File IO](../../plugin/neofs/tests/bench_contract.py) · [NM](../../plugin/neofs/tests/nm_bench_contract.py) |
+
+For component builds, cluster tests and fault-injection commands, see the [developer reference](../../plugin/neofs/README.md#validation). Run disruptive tests only in a disposable environment. Return to the [guide index](README.md).
+
+[Contents](#contents) · [本章中文版](plugin-neofs_CN.md#ch18)

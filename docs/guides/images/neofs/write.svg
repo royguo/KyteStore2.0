@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="920" viewBox="0 0 1248 920" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400">
+<title id="title">NeoFS · Publish an overwrite</title><desc id="desc">A successful fsync or close waits for publication. The append alone can precede visibility.</desc>
+<defs><linearGradient id="navy" x2="1" y2=".8"><stop stop-color="#10273f"/><stop offset="1" stop-color="#081626"/></linearGradient><linearGradient id="blue"><stop stop-color="#3986e8"/><stop offset="1" stop-color="#87caff"/></linearGradient><linearGradient id="mint"><stop stop-color="#159e95"/><stop offset="1" stop-color="#58e0be"/></linearGradient><pattern id="dots" patternUnits="userSpaceOnUse" width="17" height="17"><circle cx="4" cy="4" r="1" fill="#678eab" opacity=".15"/></pattern><clipPath id="bounds"><rect width="1248" height="920" rx="20"/></clipPath><marker id="m" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#55e1c2" d="M0 0L6 3 0 6Z"/></marker><marker id="b" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#81c6ff" d="M0 0L6 3 0 6Z"/></marker><marker id="a" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#ffd392" d="M0 0L6 3 0 6Z"/></marker></defs>
+<rect x="0" y="0" width="1248" height="920" fill="url(#navy)" stroke="none" rx="20"/>
+<g clip-path="url(#bounds)"><rect x="0" y="83" width="1248" height="837" fill="url(#dots)" stroke="none" rx="0"/>
+<g transform="translate(42 24)"><path fill="#3084de" d="M0 24l18 -9 18 9 -18 9z"/><path fill="#81c6ff" stroke="#102236" stroke-width="1.5" d="M0 16l18 -9 18 9 -18 9z"/><path fill="#55e1c2" stroke="#102236" stroke-width="1.5" d="M0 8l18 -9 18 9 -18 9z"/></g>
+<text x="96" y="52" font-size="31" fill="#eef6ff" text-anchor="start">NeoFS</text>
+<path d="M212 27v30" fill="none" stroke="#3a617b" stroke-width="2"/>
+<text x="234" y="52" font-size="27" fill="#eef6ff" text-anchor="start">Publish an overwrite</text>
+<text x="1206" y="50" font-size="20" fill="#b2c8dc" text-anchor="end">Exclusive   ·   aligned blocks</text>
+<path d="M42 82H1206" fill="none" stroke="#2a485e" stroke-width="2"/>
+<rect x="28" y="105" width="224" height="48" fill="#173953" stroke="none" rx="7"/>
+<text x="140" y="137" font-size="21" fill="#81c6ff" text-anchor="middle">Application</text>
+<path d="M140 153V836" fill="none" stroke="#3d6076" stroke-width="1.8" stroke-dasharray="4 6"/>
+<rect x="270" y="105" width="224" height="48" fill="#173953" stroke="none" rx="7"/>
+<text x="382" y="137" font-size="21" fill="#81c6ff" text-anchor="middle">NeoFS SDK</text>
+<path d="M382 153V836" fill="none" stroke="#3d6076" stroke-width="1.8" stroke-dasharray="4 6"/>
+<rect x="512" y="105" width="224" height="48" fill="#173953" stroke="none" rx="7"/>
+<text x="624" y="137" font-size="21" fill="#81c6ff" text-anchor="middle">CS</text>
+<path d="M624 153V836" fill="none" stroke="#3d6076" stroke-width="1.8" stroke-dasharray="4 6"/>
+<rect x="754" y="105" width="224" height="48" fill="#173953" stroke="none" rx="7"/>
+<text x="866" y="137" font-size="21" fill="#81c6ff" text-anchor="middle">MS</text>
+<path d="M866 153V836" fill="none" stroke="#3d6076" stroke-width="1.8" stroke-dasharray="4 6"/>
+<rect x="996" y="105" width="224" height="48" fill="#173953" stroke="none" rx="7"/>
+<text x="1108" y="137" font-size="21" fill="#81c6ff" text-anchor="middle">NM</text>
+<path d="M1108 153V836" fill="none" stroke="#3d6076" stroke-width="1.8" stroke-dasharray="4 6"/>
+<path d="M140 204 L382 204" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<rect x="125" y="169" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="261" y="191" font-size="19" fill="#81c6ff" text-anchor="middle">PWrite</text>
+<path d="M382 271 L624 271" fill="none" stroke="#55e1c2" stroke-width="2.3" marker-end="url(#m)"/>
+<rect x="367" y="236" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="503" y="258" font-size="19" fill="#55e1c2" text-anchor="middle">Append data</text>
+<path d="M624 338 L382 338" fill="none" stroke="#55e1c2" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#m)"/>
+<rect x="367" y="303" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="503" y="325" font-size="19" fill="#55e1c2" text-anchor="middle">Append ACK</text>
+<path d="M382 405 L140 405" fill="none" stroke="#55e1c2" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#m)"/>
+<rect x="125" y="370" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="261" y="392" font-size="19" fill="#55e1c2" text-anchor="middle">Write returns</text>
+<path d="M382 472 L866 472" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<rect x="488" y="437" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="624" y="459" font-size="19" fill="#81c6ff" text-anchor="middle">SyncBlobMetaAsync</text>
+<path d="M866 539 L382 539" fill="none" stroke="#81c6ff" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#b)"/>
+<rect x="488" y="504" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="624" y="526" font-size="19" fill="#81c6ff" text-anchor="middle">Confirmed end</text>
+<path d="M382 606 L1108 606" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<rect x="609" y="571" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="745" y="593" font-size="19" fill="#81c6ff" text-anchor="middle">Publish extent descriptors</text>
+<path d="M1108 673 L382 673" fill="none" stroke="#81c6ff" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#b)"/>
+<rect x="609" y="638" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="745" y="660" font-size="19" fill="#81c6ff" text-anchor="middle">WAL commit confirmed</text>
+<path d="M140 740 L382 740" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<rect x="125" y="705" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="261" y="727" font-size="19" fill="#81c6ff" text-anchor="middle">fsync</text>
+<path d="M382 807 L140 807" fill="none" stroke="#55e1c2" stroke-width="2.3" stroke-dasharray="7 5" marker-end="url(#m)"/>
+<rect x="125" y="772" width="272" height="29" fill="#0e2338" stroke="none" rx="5"/>
+<text x="261" y="794" font-size="19" fill="#55e1c2" text-anchor="middle">Barrier returns</text>
+<rect x="0" y="853" width="1248" height="67" fill="#112c41" stroke="none" rx="0"/>
+<path d="M0 853h1248" fill="none" stroke="#2a485e" stroke-width="2"/>
+<text x="624" y="895" font-size="20" fill="#b2c8dc" text-anchor="middle">A successful fsync or close waits for publication. The append alone can precede visibility.</text>
+</g></svg>

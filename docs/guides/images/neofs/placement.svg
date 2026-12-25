@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="476" viewBox="0 0 1248 476" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, Noto Sans CJK SC, Microsoft YaHei, sans-serif" font-weight="400">
+<title id="title">NeoFS · Path to file bytes</title><desc id="desc">Two names point to the same inode. Extents locate ranges in external Data Blobs.</desc>
+<defs><linearGradient id="navy" x2="1" y2=".8"><stop stop-color="#10273f"/><stop offset="1" stop-color="#081626"/></linearGradient><linearGradient id="blue"><stop stop-color="#3986e8"/><stop offset="1" stop-color="#87caff"/></linearGradient><linearGradient id="mint"><stop stop-color="#159e95"/><stop offset="1" stop-color="#58e0be"/></linearGradient><pattern id="dots" patternUnits="userSpaceOnUse" width="17" height="17"><circle cx="4" cy="4" r="1" fill="#678eab" opacity=".15"/></pattern><clipPath id="bounds"><rect width="1248" height="476" rx="20"/></clipPath><marker id="m" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#55e1c2" d="M0 0L6 3 0 6Z"/></marker><marker id="b" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#81c6ff" d="M0 0L6 3 0 6Z"/></marker><marker id="a" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path fill="#ffd392" d="M0 0L6 3 0 6Z"/></marker></defs>
+<rect x="0" y="0" width="1248" height="476" fill="url(#navy)" stroke="none" rx="20"/>
+<g clip-path="url(#bounds)"><rect x="0" y="83" width="1248" height="393" fill="url(#dots)" stroke="none" rx="0"/>
+<g transform="translate(42 24)"><path fill="#3084de" d="M0 24l18 -9 18 9 -18 9z"/><path fill="#81c6ff" stroke="#102236" stroke-width="1.5" d="M0 16l18 -9 18 9 -18 9z"/><path fill="#55e1c2" stroke="#102236" stroke-width="1.5" d="M0 8l18 -9 18 9 -18 9z"/></g>
+<text x="96" y="52" font-size="31" fill="#eef6ff" text-anchor="start">NeoFS</text>
+<path d="M212 27v30" fill="none" stroke="#3a617b" stroke-width="2"/>
+<text x="234" y="52" font-size="27" fill="#eef6ff" text-anchor="start">Path to file bytes</text>
+<text x="1206" y="50" font-size="20" fill="#b2c8dc" text-anchor="end">Illustrative file layout</text>
+<path d="M42 82H1206" fill="none" stroke="#2a485e" stroke-width="2"/>
+<rect x="42" y="116" width="362" height="91" fill="#112d48" stroke="#295475" rx="11"/>
+<text x="223" y="152" font-size="23" fill="#81c6ff" text-anchor="middle">/run/part-0</text>
+<text x="223" y="183" font-size="19" fill="#eef6ff" text-anchor="middle">Directory entry  ·  Shard 1</text>
+<rect x="443" y="116" width="362" height="91" fill="#112d48" stroke="#295475" rx="11"/>
+<text x="624" y="152" font-size="23" fill="#81c6ff" text-anchor="middle">Inode  X</text>
+<text x="624" y="183" font-size="19" fill="#eef6ff" text-anchor="middle">Home  ·  Shard 1</text>
+<rect x="844" y="116" width="362" height="91" fill="#112d48" stroke="#295475" rx="11"/>
+<text x="1025" y="152" font-size="23" fill="#81c6ff" text-anchor="middle">/latest/part-0</text>
+<text x="1025" y="183" font-size="19" fill="#eef6ff" text-anchor="middle">Hard link  ·  Shard 3</text>
+<path d="M404 161 L442 161" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<path d="M844 161 L806 161" fill="none" stroke="#81c6ff" stroke-width="2.3" marker-end="url(#b)"/>
+<path d="M624 207v43H223M624 250H1025" fill="none" stroke="#55e1c2" stroke-width="2"/>
+<path d="M223 250 L223 287" fill="none" stroke="#55e1c2" stroke-width="2.3" marker-end="url(#m)"/>
+<path d="M624 250 L624 287" fill="none" stroke="#55e1c2" stroke-width="2.3" marker-end="url(#m)"/>
+<path d="M1025 250 L1025 287" fill="none" stroke="#55e1c2" stroke-width="2.3" marker-end="url(#m)"/>
+<rect x="42" y="289" width="362" height="91" fill="#10363f" stroke="#226156" rx="11"/>
+<text x="223" y="325" font-size="23" fill="#55e1c2" text-anchor="middle">Extent  0</text>
+<text x="223" y="356" font-size="19" fill="#eef6ff" text-anchor="middle">Blob A  ·  offset  a</text>
+<rect x="443" y="289" width="362" height="91" fill="#10363f" stroke="#226156" rx="11"/>
+<text x="624" y="325" font-size="23" fill="#55e1c2" text-anchor="middle">Extent  1</text>
+<text x="624" y="356" font-size="19" fill="#eef6ff" text-anchor="middle">Blob B  ·  offset  b</text>
+<rect x="844" y="289" width="362" height="91" fill="#10363f" stroke="#226156" rx="11"/>
+<text x="1025" y="325" font-size="23" fill="#55e1c2" text-anchor="middle">Extent  2</text>
+<text x="1025" y="356" font-size="19" fill="#eef6ff" text-anchor="middle">Blob A  ·  offset  c</text>
+<rect x="0" y="409" width="1248" height="67" fill="#112c41" stroke="none" rx="0"/>
+<path d="M0 409h1248" fill="none" stroke="#2a485e" stroke-width="2"/>
+<text x="624" y="451" font-size="20" fill="#b2c8dc" text-anchor="middle">Rename changes a directory entry. The inode and its external data stay in place.</text>
+</g></svg>
