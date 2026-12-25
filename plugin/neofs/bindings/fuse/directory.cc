@@ -268,14 +268,14 @@ static void SyncDir(fuse_req_t req, fuse_ino_t, int, fuse_file_info* fi) {
   fuse_reply_err(req, Errno(status));
 }
 void InstallDirectoryOps(fuse_lowlevel_ops& ops) {
-  ops.symlink = Request<Symlink>::Run;
+  ops.symlink = Request<Symlink>::Change;
   ops.readlink = Request<ReadLink>::Run;
-  ops.link = Request<Link>::Run;
-  ops.mknod = Request<MakeNode>::Run;
-  ops.mkdir = Request<MakeDir>::Run;
-  ops.unlink = Request<Unlink>::Run;
-  ops.rmdir = Request<RemoveDir>::Run;
-  ops.rename = Request<Rename>::Run;
+  ops.link = Request<Link>::Change;
+  ops.mknod = Request<MakeNode>::Change;
+  ops.mkdir = Request<MakeDir>::Change;
+  ops.unlink = Request<Unlink>::Change;
+  ops.rmdir = Request<RemoveDir>::Change;
+  ops.rename = Request<Rename>::Change;
   ops.statfs = Request<StatFS>::Run;
   ops.fsyncdir = Request<SyncDir>::Run;
   ops.opendir = Request<OpenDir>::Run;

@@ -83,7 +83,7 @@ static bool Fault(uint32_t code) {
 
 void Telemetry::Observe(uint32_t ns, uint64_t nm, uint64_t peer, std::string_view request, std::string_view reply,
                         const Status& result, uint64_t us, uint32_t trace_every) {
-  // Only inspect fixed prefixes. A failed transport can leave an old reply in
+  // Only inspect fixed fields. A failed transport can leave an old reply in
   // the caller's buffer. Its bytes must never mask the transport status.
   const auto op = Operation(request);
   auto& c = rpc[op];
@@ -99,6 +99,10 @@ void Telemetry::Observe(uint32_t ns, uint64_t nm, uint64_t peer, std::string_vie
   if (status) c.errors.fetch_add(1, relaxed);
   if (fault) c.faults.fetch_add(1, relaxed);
   if (slow) c.slow.fetch_add(1, relaxed);
+  if (!status && op == static_cast<size_t>(Op::StatNode)) stat_nodes.fetch_add(StatNodes(reply), relaxed);
+  // The benchmark fences its final RPC sample on all acknowledged pins.
+  if (!status && op == static_cast<size_t>(Op::CloseFile))
+    closed_tokens.fetch_add(ClosedTokens(reply), std::memory_order_release);
   if (!trace_every || n % trace_every != 0) {
     if (!slow && !fault) return;
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -130,6 +134,10 @@ void Telemetry::ExportRpc(monitoring::OpenMetrics& metrics) const {
                      ",op=\"" + std::string(names[i]) + "\"");
     }
   };
+  metrics.Help("nm_stat_nodes", "Rows in successful StatNode RPCs, including per-name errors.");
+  metrics.Counter("nm_stat_nodes", stat_nodes.load(std::memory_order_relaxed));
+  metrics.Help("nm_closed_tokens", "Successfully closed file tokens, including each successful batch item.");
+  metrics.Counter("nm_closed_tokens", closed_tokens.load(std::memory_order_acquire));
   metrics.Help("rpc_requests", "Completed metadata RPCs, including admission errors.");
   ops("rpc_requests", &Telemetry::Counter::calls);
   metrics.Help("rpc_errors", "Unsuccessful metadata RPCs, including normal filesystem errors.");

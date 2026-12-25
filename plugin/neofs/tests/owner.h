@@ -32,8 +32,9 @@ struct Owner {
     CHECK(s.code == expected);
     if (s.ok() && Mutates(wire.op)) OK(fs->Commit(1));
     Reply decoded;
-    CHECK(DecodeReply(EncodeReply(out, s.code), decoded, BatchLimit(r.op), r.op == Op::ReadRanges, r.locate).code ==
-          expected);
+    CHECK(DecodeReply(EncodeReply(out, s.code), decoded, BatchLimit(r.op), r.op == Op::ReadRanges, r.locate, 0,
+                      r.op == Op::StatNode)
+              .code == expected);
     return decoded;
   }
   Entry Stat(std::string name) { return Call({Op::Lookup, kRoot, name}).entries.at(0); }

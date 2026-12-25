@@ -3,6 +3,51 @@
 #include "components/peer_call.h"
 
 namespace neofs::sdk::internal {
+Status ClientTokens::CloseReaders(uint16_t shard, std::span<const OpenToken> handles) {
+  uint64_t owner = 0, epoch = 0;
+  auto s = routes_.Owner(shard, owner, &epoch);
+  if (!s.ok()) return s;
+  auto send = [&](const Request& r, Reply& reply) {
+    auto wire = EncodeForShard(shard, r);
+    BindGrant(wire, epoch);
+    kytestore::PeerResponse response;
+    auto status = components::PeerCall(peer_, owner, wire, response);
+    if (!status.ok()) return status;
+    if (!routes_.Matches(shard, epoch)) return Error(KYTESTORE_UNAVAILABLE);
+    status = DecodeReply(response.View(), reply, r.batch.size());
+    if (status.ok() &&
+        (reply.results.size() != r.batch.size() || !reply.entries.empty() || !reply.data.empty() || reply.more))
+      return Error(KYTESTORE_PROTOCOL_ERROR);
+    return status;
+  };
+  if (handles.size() > 1) {
+    Request request{Op::CloseFile, handles.front().inode};
+    request.direct = true;
+    request.batch.reserve(handles.size());
+    for (auto h : handles) request.batch.emplace_back(EncodeHandle(h));
+    Reply reply;
+    s = send(request, reply);
+    if (s.ok()) {
+      for (const auto& item : reply.results) {
+        if (item.entry.inode || !item.data.empty()) return Error(KYTESTORE_PROTOCOL_ERROR);
+        if (!item.status.ok() && item.status.code != KYTESTORE_CLOSED) return item.status;
+      }
+      return {};
+    }
+    // Older NMs reject a batch in Validate, before changing any lease.
+    // Never split an ambiguous result into individual retries.
+    if (s.code != KYTESTORE_INVALID_ARGUMENT && s.code != KYTESTORE_UNSUPPORTED) return s;
+  }
+  for (auto h : handles) {
+    Request request{Op::CloseFile, h.inode, "_"};
+    request.direct = true;
+    request.token = h.token;
+    Reply reply;
+    s = send(request, reply);
+    if (!s.ok() && s.code != KYTESTORE_CLOSED) return s;
+  }
+  return {};
+}
 Status ClientTokens::Sync(uint16_t shard, std::span<const OpenToken> handles, std::span<kytestore_status_t> codes) {
   ++heartbeats_;
   if (!handles.empty()) ++renewal_batches_;

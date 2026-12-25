@@ -35,7 +35,7 @@ def measure(engine="sdk", epoch=1):
 """
 
 
-def sample(opened=0, closed=0, errors=0, faults=0):
+def sample(opened=0, closed=0, errors=0, faults=0, tokens=None):
     nodes = {}
     for i, host in enumerate(ENDPOINTS):
         labels = dict(cluster_id="7", namespace_id="1", filesystem_id="18446744073709551613", nm_id=str(i))
@@ -43,6 +43,8 @@ def sample(opened=0, closed=0, errors=0, faults=0):
         counts.update(rpc_requests=dict(open=opened if i == 0 else 0, close=closed if i == 0 else 0,
                                         sync_tokens=opened if i else 0),
                       rpc_duration_us={}, rpc_errors=dict(open=errors), rpc_faults=dict(open=faults))
+        if tokens is not None:
+            counts["nm_closed_tokens"] = tokens if i == 0 else 0
         nodes[host] = dict(labels=labels, shards=[i], counts=counts)
     return nodes
 
@@ -68,6 +70,13 @@ class Controller(unittest.TestCase):
         self.assertEqual(rows[1]["nm"]["rpc_requests_by_op"], dict(open=3, close=3, sync_tokens=3))
         self.assertEqual(rows[1]["wal"], {"syncs": 2})
         self.assertEqual(rows[2]["nm"]["rpc_requests_by_op"], {})
+
+    def test_reader_release_batches(self):
+        rows = self.invoke('measure("fuse")', sample(tokens=0), sample(3, 1, tokens=1), sample(3, 2, tokens=3))
+        self.assertEqual(rows[0]["nm"]["rpc_requests_by_op"]["close"], 2)
+        self.assertEqual(rows[0]["nm"]["nm_closed_tokens"], 3)
+        with self.assertRaisesRegex(ValueError, "closes"):
+            self.invoke('measure("fuse")', sample(tokens=0), sample(3, 1, tokens=4))
 
     def test_missing_extra_or_failed_rpcs(self):
         for after in [sample(2, 2), sample(4, 4), sample(3, 4), sample(3, 3, errors=1), sample(3, 3, faults=1)]:

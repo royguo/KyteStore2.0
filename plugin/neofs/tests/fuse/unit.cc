@@ -57,6 +57,43 @@ static void Locks() {
   }
 }
 
+static void PositiveLookups() {
+  using namespace std::chrono_literals;
+  sdk::Client client;
+  Mount mount(client), strict(client, false, false, 0), shared(client, false, true), frozen(client, true);
+  CHECK(!strict.names.Enabled() && !shared.names.Enabled() && !frozen.names.Enabled());
+  auto& cache = mount.names;
+  CHECK(cache.Seconds() == 1.0);
+  const LookupCache::Clock::time_point start{};
+  auto attr = Attributes(FileInfo{"a", 65536, false, 4096, 1});
+  cache.Remember(21, "a", attr, start);
+  CHECK(!cache.Lookup(21, "b", start) && !cache.Lookup(22, "a", start));
+  auto hit = cache.Lookup(21, "a", start + 999ms);
+  CHECK(hit && LookupCache::Matches(*hit, attr));
+  CHECK(!cache.Lookup(21, "a", start + 1s));  // A hit cannot extend the deadline.
+  for (int field = 0; field < 6; ++field) {
+    auto changed = attr;
+    if (field == 0) ++changed.st_ino;
+    if (field == 1) ++changed.st_size;
+    if (field == 2) ++changed.st_nlink;
+    if (field == 3) ++changed.st_mode;
+    if (field == 4) ++changed.st_uid;
+    if (field == 5) ++changed.st_mtim.tv_nsec;
+    CHECK(!LookupCache::Matches(*hit, changed));
+  }
+  cache.Erase(21, "a");
+  CHECK(!cache.Lookup(21, "a", start));
+  cache.Remember(21, "a", attr, start);
+  cache.Clear();
+  CHECK(!cache.Lookup(21, "a", start));
+  for (auto mode : {S_IFDIR, S_IFLNK, S_IFIFO, S_IFREG}) {
+    attr.st_mode = mode;
+    attr.st_nlink = mode == S_IFREG ? 2 : 1;
+    cache.Remember(21, "a", attr, start);
+    CHECK(!cache.Lookup(21, "a", start));
+  }
+}
+
 static void PageCache() {
   sdk::Client client;
   Mount mount(client), dataset(client, true);
@@ -280,6 +317,7 @@ static void BoundedReplies() {
 
 int main() {
   neofs::mount::Locks();
+  neofs::mount::PositiveLookups();
   neofs::mount::PageCache();
   neofs::mount::CloseErrors();
   neofs::mount::MountedWriters();

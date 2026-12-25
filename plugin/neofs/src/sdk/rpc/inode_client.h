@@ -87,6 +87,7 @@ class InodeClient {
   bool ReaderClosed(OpenToken handle) const;
   Status Flush(OpenToken handle) const;
   Status CloseFile(OpenToken handle) const;
+  bool ReleaseReader(OpenToken handle) const;  // Unlocked FUSE releases only. False leaves the pin with the caller.
   Status PRead(OpenToken handle, uint64_t offset, uint32_t length, std::string& out) const;
   // Local READY grant, or zero while the inode shard has no usable owner.
   uint64_t ReadFence(Inode inode) const;

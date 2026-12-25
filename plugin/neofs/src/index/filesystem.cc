@@ -637,6 +637,22 @@ Status FileSystem::Apply(const Request& r, Reply& out, ChangedInodes* published)
     return Attributes(r, out);
   if (r.op == Op::SyncTokens) return {};  // The FIFO leader stamps the committed group.
   if (r.op == Op::RenewFile && !r.batch.empty()) return RenewBatch(r, out);
+  if (r.op == Op::CloseFile && !r.batch.empty()) {
+    // Validate checked the entire batch before any pin is removed. Only a
+    // volatile reader can be retired here. Never touch durable descriptions
+    // (including a reader promoted by a lock) or an orphan marker.
+    out.results.resize(r.batch.size());
+    const auto now = Now();
+    for (size_t i = 0; i < r.batch.size(); ++i) {
+      OpenToken h;
+      DecodeHandle(r.batch[i].name, h);
+      if (readers_.Deadline(h.inode, h.token) > now)
+        readers_.Remove(h.inode, h.token);
+      else
+        out.results[i].status = Error(KYTESTORE_CLOSED);
+    }
+    return {};
+  }
   if (r.direct && !r.batch.empty() && !r.WriteBatch()) {
     for (auto& item : r.batch) {
       Decoder d(item.name);

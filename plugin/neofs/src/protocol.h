@@ -255,8 +255,12 @@ std::string EncodeForShard(uint16_t shard, const Request& r, bool locate = false
                            uint64_t base = 0);
 bool IsParticipantCommand(std::string_view bytes);
 std::string EncodeReply(const Reply& reply, kytestore_status_t status, bool reusable = false);
+// Count successful release receipts without allocating another Reply for telemetry.
+size_t ClosedTokens(std::string_view close_reply);
+// Successful StatNode frames count all result slots, including per-name misses.
+size_t StatNodes(std::string_view stat_reply);
 Status DecodeReply(std::string_view bytes, Reply& reply, size_t max_items = kMaxBatch, bool ranges = false,
-                   bool allow_extents = false, uint32_t reader_proof = 0);
+                   bool allow_extents = false, uint32_t reader_proof = 0, bool stat_nodes = false);
 inline bool ValidHandle(OpenToken handle, uint16_t shards) {
   return handle.token && handle.token != kOrphanPin && Sequence(handle.inode) && !IsStriped(handle.inode) &&
          static_cast<uint16_t>(handle.inode) < shards;

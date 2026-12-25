@@ -29,7 +29,8 @@ static Reply Call(Service& service, Request request, kytestore_status_t code = K
   auto status = DecodeReply(wire, reply, BatchLimit(request.op), request.op == Op::ReadRanges, false,
                             request.op == Op::SyncTokens || (request.op == Op::RenewFile && request.limit)
                                 ? std::max(request.limit, kRenewReader)
-                                : 0);
+                                : 0,
+                            request.op == Op::StatNode);
   if (status.code != code)
     std::fprintf(stderr, "bad op %u name %s status %d expected %d\n", (unsigned)request.op, request.name.c_str(),
                  status.code, code);
@@ -1388,6 +1389,35 @@ static void InterruptedReaderReservation() {
   }
 }
 
+// Reject malformed release windows atomically. Forgetting independent
+// volatile descriptions must leave every other grant and reader proof valid.
+static void ReaderBatchCloseProof() {
+  Memory disk;
+  Service service({}, disk);
+  OK(service.Start(1, {}));
+  const auto id = Call(service, File(Op::Create, "old")).entries.at(0).inode;
+  Request open{Op::OpenFile, kRoot, "sample", 0, {}, kOpenReader};
+  OpenToken first, second, held;
+  CHECK(DecodeHandle(Call(service, open).data, first));
+  CHECK(DecodeHandle(Call(service, open).data, second));
+  CHECK(DecodeHandle(Call(service, open).data, held));
+  const auto before = Call(service, {Op::SyncTokens}).data;
+  Request batch{Op::CloseFile, id};
+  batch.direct = true;
+  batch.batch = {{EncodeHandle(first)}, {EncodeHandle(second)}};
+  auto invalid = batch;
+  invalid.batch.back().name = EncodeHandle({id, kOrphanPin});
+  std::string wire;
+  CHECK(service.Handle(EncodeRequest(invalid), wire).code == KYTESTORE_INVALID_ARGUMENT);
+  auto rows = Call(service, batch).results;
+  CHECK(rows.size() == 2 && rows[0].status.ok() && rows[1].status.ok());
+  rows = Call(service, batch).results;
+  CHECK(rows.size() == 2 && rows[0].status.code == KYTESTORE_CLOSED && rows[1].status.code == KYTESTORE_CLOSED);
+  CHECK(Call(service, {Op::SyncTokens}).data == before);
+  CHECK(Call(service, ReaderRequest(held, Op::PRead)).data == "old");
+  Call(service, ReaderRequest(held, Op::CloseFile));
+}
+
 // Dropping the last name and protecting its open inode share one WAL edit.
 // In-place recovery discards the reader in both possible durable outcomes.
 static void InterruptedReaderUnlink() {
@@ -1418,6 +1448,12 @@ static void InterruptedReaderUnlink() {
     const auto entry = Call(service, File(Op::Lookup)).entries.at(0);
     CHECK(entry.nlink == 1 && (entry.inode != id) == durable);
     CHECK(DecodeHandle(Call(service, open).data, fresh) && fresh.inode == entry.inode && fresh.token != stale.token);
+    // A delayed batch from the previous owner cannot close a fresh grant.
+    Request delayed{Op::CloseFile, id};
+    delayed.direct = true;
+    delayed.batch = {{EncodeHandle(stale)}, {EncodeHandle(stale)}};
+    auto rows = Call(service, delayed).results;
+    CHECK(rows.size() == 2 && rows[0].status.code == KYTESTORE_CLOSED && rows[1].status.code == KYTESTORE_CLOSED);
     for (auto op : {Op::PRead, Op::RenewFile, Op::CloseFile}) Call(service, ReaderRequest(stale, op), KYTESTORE_CLOSED);
     CHECK(Call(service, ReaderRequest(fresh, Op::PRead)).data == (durable ? "new" : "xxx"));
     Call(service, ReaderRequest(fresh, Op::CloseFile));
@@ -2552,6 +2588,17 @@ static void OpenInfo() {
   CHECK(redirect.data.empty() && redirect.entries.size() == 1 && redirect.entries.front().inode == id);
   by_inode.request.parent = id;
   auto stat = Call(*p.owners[1], {Op::StatNode, kRoot, p.b});
+  // A local header must never be paired with the foreign hard link's
+  // inode. The SDK follows only that slot to its inode owner.
+  std::string local = p.a + "-local";
+  while (Route(kRoot, local, 2)) local += "x";
+  auto local_id = Call(*p.owners[0], {Op::Create, kRoot, local, 0, "mine"}).entries.at(0).inode;
+  Request group{Op::StatNode, kRoot};
+  group.batch = {{p.a}, {local}, {p.a}};
+  auto rows = Call(*p.owners[0], group).results;
+  CHECK(rows.size() == 3 && rows[0].entry.inode == id && rows[0].data.empty());
+  CHECK(rows[1].entry.inode == local_id && rows[1].data == Call(*p.owners[0], {Op::StatNode, kRoot, local}).data);
+  CHECK(rows[2].entry.inode == id && rows[2].data.empty());
   OpenToken h;
   ReaderProof stamp;
   OpenInfoWire(Call(*p.owners[1], by_inode.request).data, by_inode.request.limit, stat.entries.at(0), stat.data, h,
@@ -2872,6 +2919,7 @@ int main() {
   LostReplicaDuringCommit();
   MetaserverOutageBeforeRenewal();
   InterruptedReaderReservation();
+  ReaderBatchCloseProof();
   InterruptedReaderUnlink();
   InterruptedDirectoryMove();
   InterruptedFileMoves();

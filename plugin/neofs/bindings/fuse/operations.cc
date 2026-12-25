@@ -93,6 +93,9 @@ static int ChangeFile(File& file, const struct stat& attr, int mask) {
 }
 static void SetAttr(fuse_req_t req, fuse_ino_t id, struct stat* attr, int mask, fuse_file_info* fi) {
   if (int error = State(req).writers.Publish(id)) return (void)fuse_reply_err(req, error);
+  if (!fi) {
+    if (int error = State(req).CheckEdit(id)) return (void)fuse_reply_err(req, error);
+  }
   if (State(req).inode_attributes && !(mask & FUSE_SET_ATTR_SIZE)) {
     if (int error = SetFields(req, id, *attr, mask)) return (void)fuse_reply_err(req, error);
     return ReplySetAttr(req, id, fi);
@@ -159,6 +162,8 @@ static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t m
   if (fuse_reply_create(req, &entry, fi) != 0) {
     mount.Forget(info.inode, 1);
     mount.files.erase(file);
+  } else if (file->second.ReadOnly()) {
+    ++mount.nodes.at(info.inode).readers;
   }
 }
 static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_file_info* fi) {
@@ -290,12 +295,12 @@ fuse_lowlevel_ops Mount::Operations() {
   ops.forget = ForgetOne;
   ops.forget_multi = ForgetMany;
   InstallMetadata(ops);
-  ops.setattr = Request<SetAttr>::Run;
-  ops.create = Request<Create>::Run;
+  ops.setattr = Request<SetAttr>::Change;
+  ops.create = Request<Create>::Change;
   ops.read = Request<Read>::Concurrent;
-  ops.write = Request<Write>::Run;
-  ops.fallocate = Request<Allocate>::Run;
-  ops.copy_file_range = Request<CopyRange>::Run;
+  ops.write = Request<Write>::Change;
+  ops.fallocate = Request<Allocate>::Change;
+  ops.copy_file_range = Request<CopyRange>::Change;
   ops.flush = Request<Flush>::Concurrent;
   ops.fsync = Request<Sync>::Run;
   ops.lseek = Request<Seek>::Run;

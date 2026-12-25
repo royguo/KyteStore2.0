@@ -49,6 +49,9 @@ class File {
   int Close();
 
  protected:
+  // Only FUSE RELEASE after all operations on this description have drained.
+  // On refusal the caller still owns the pin and must issue a normal Close.
+  bool TryReleaseReader();
   // The mount schedules independent metadata RPCs on the same client workers as data IO.
   static kytestore::BlobSdkRuntime Runtime(Client& client);
   // The mount retains this description and serializes its operations
@@ -57,7 +60,8 @@ class File {
                   std::function<void(int)> done);
   // Only the mount requests an inode revision with a read-only open.
   int Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags,
-              ReaderProof* revision = nullptr, CreationAttributes attributes = {});
+              ReaderProof* revision = nullptr, CreationAttributes attributes = {}, FileInfo* info = nullptr,
+              InodeAttributes* fields = nullptr);
 
  private:
   int WriteAt(int64_t offset, std::string_view data, bool append);
@@ -67,6 +71,7 @@ class File {
   Client& client_;
   FileHandle handle_;
   int flags_ = 0;
+  mutable bool lock_attempted_ = false;  // A lock can promote a volatile reader even if its acknowledgement is lost.
   WriterTable* writers_;      // Optional mount-owned table. Standalone POSIX files retain shared writer behavior.
   Writer* writer_ = nullptr;  // Stable until this writable description closes.
 };

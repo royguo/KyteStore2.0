@@ -21,7 +21,7 @@ RPC = ("rpc_requests", "rpc_errors", "rpc_faults", "rpc_duration_us")
 GROUPS = ("nm_fifo_requests", "nm_fifo_groups", "nm_publish_requests", "nm_publish_groups",
           "nm_publish_wal_groups", "nm_publish_failures", "nm_wal_queue_waits")
 OWNERSHIP = ("takeovers", "retirements")
-COUNTERS = {name + "_total": name for name in RPC + GROUPS + OWNERSHIP}
+COUNTERS = {name + "_total": name for name in RPC + GROUPS + OWNERSHIP + ("nm_closed_tokens", "nm_stat_nodes")}
 
 
 def _parse(text):
@@ -115,6 +115,24 @@ def delta(before, after):
         old, new = start["counts"], end["counts"]
         if start["shards"] != end["shards"] or any(old[k] != new[k] for k in OWNERSHIP):
             raise ValueError(f"{host} shard ownership changed")
+        # Older NMs can acknowledge only a single CloseFile per RPC.
+        token_count = "nm_closed_tokens"
+        if (token_count in old) != (token_count in new):
+            raise ValueError(f"{host} changed close token accounting")
+        closed = new.get(token_count, new["rpc_requests"]["close"]) - old.get(token_count, old["rpc_requests"]["close"])
+        if closed < 0:
+            raise ValueError(f"{host} counter reset for closed tokens")
+        result[token_count] = result.get(token_count, 0) + closed
+        # Before automatic batching, each successful StatNode returned one row.
+        if ("nm_stat_nodes" in old) != ("nm_stat_nodes" in new):
+            raise ValueError(f"{host} changed StatNode accounting")
+        def rows(counters):
+            return counters.get("nm_stat_nodes", counters["rpc_requests"].get("stat_node", 0)
+                                - counters["rpc_errors"].get("stat_node", 0))
+        observed = rows(new) - rows(old)
+        if observed < 0:
+            raise ValueError(f"{host} counter reset for StatNode rows")
+        result["nm_stat_nodes"] = result.get("nm_stat_nodes", 0) + observed
         for key in GROUPS:
             if new[key] < old[key]:
                 raise ValueError(f"{host} counter reset for {key}")

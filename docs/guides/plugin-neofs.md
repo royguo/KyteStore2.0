@@ -98,6 +98,7 @@ The [Java ecosystem tests](../../plugin/neofs/tests/ecosystem/README.md#coverage
 | Single native range | 256 KiB for `PRead`, `PWrite` or `Append`. Up to 1,024 [vector slices](../../plugin/neofs/src/sdk/io/vectored.cc) sharing 256 KiB per contiguous vector call. | Split larger requests. A stream can transfer more using multiple requests. |
 | Multiple ranges | `ReadRanges` accepts 1–4,096 nonempty disjoint ranges totaling up to 16 MiB. `MultiPRead` accepts up to 4,096 named ranges, each up to 256 KiB and 16 MiB in total. | [Exact reads](../../plugin/neofs/src/sdk/io/exact_ranges.h) can span requests. A short exact read returns `READ_PAST_END`. Named reads can succeed with fewer bytes at EOF. |
 | Directory pages and batch reads | 1–512 entries per page. Up to 4,096 names per `StatMany` or whole-file read window. Up to 256 items per lookup or read RPC and 1 MiB of read payload. | Continue with the returned cursor. Page size does not cap directory size. |
+| POSIX metadata | Up to 64 names per `StatNode` RPC and 64 reader tokens per background close RPC. | Each call still has its own result. See [SDK batching](#ch08) and [mount behavior](#ch10). |
 | Batch edits | 64 items per `CreateFiles`, `WriteFiles` or `UnlinkMany` call. Up to 65,536 pairs per `RenameMany`. | Check each result. Each source and destination pair commits separately. |
 | [Ingest](../../plugin/neofs/src/sdk/io/batch.h) | 1–4,096 distinct files in one parent per call. Up to 256 files and 4 MiB of payload per merged RPC. | Larger files upload in parts. Check the status of each file even if the call succeeds. |
 | [Inode allocation](../../plugin/neofs/src/index/placement.h) and [links](../../plugin/neofs/src/index/link.cc) | 47-bit sequence per shard. Up to `UINT32_MAX` names per linked file. | [Reader pins](../../plugin/neofs/src/index/handles.cc) reserve up to 65,536 numbers per batch. Recovery skips the unused tail. Writers share the sequence space. Striped directories can skip numbers. Sequence exhaustion returns `NO_SPACE`. Link overflow returns `METADATA_LIMIT_EXCEEDED`. |
@@ -143,6 +144,7 @@ An aligned write through an automatically renewed exclusive handle can return be
 
 | Area | Boundary and action |
 | --- | --- |
+| [Path attributes](#ch10) | On a private writable mount, `stat` can lag a remote change by up to `--metadata-ttl-ms` (default 1,000 ms). Use `--metadata-ttl-ms=0` for polling. Open the file and use `fstat` to inspect the object you will read. |
 | [Writers](../../plugin/neofs/src/adapters/posix/writers.h) | Two mounts can open the same file for writing. A competing positioned write or truncate can receive `EBUSY` when acquiring the data lease. Append or a successful advisory lock on a writable descriptor selects shared writes until final release. |
 | [Mappings](../../plugin/neofs/tests/fuse/mapped_write.py) | Check `msync(MS_SYNC)`, `fsync` and close for shared writes. Reopen and remap on other mounts after publication. Concurrent truncation can cause `SIGBUS`. Use `--immutable-dataset=true` only while publishers leave the data unchanged. |
 | [Attributes](../../plugin/neofs/src/format/attributes.h) | Only `user.*` extended attributes, with names up to 255 bytes. All encoded inode attributes together must fit in 4 KiB. Timestamps have millisecond precision. Reads do not update atime. |
@@ -233,6 +235,8 @@ Under pressure, checkpointing writes page segments and synchronizes the replacem
 For an existing file, the [inode owner](../../plugin/neofs/src/index/handles.cc) opens, renews and closes ordinary read-only handles in memory. It records the upper bound of each batch of up to 65,536 reader sequence numbers in the WAL before acknowledging the first grant. This prevents token reuse after recovery. Creating a file, granting a lock or removing the last link can still require a commit.
 
 For a read-only open that returns attributes, the [shard queue](../../plugin/neofs/src/server/group.h) groups consecutive such opens separately from edits. The inode owner takes the attributes and optional [initial layout](../../plugin/neofs/src/format/open_layout.h) from the same inode. It returns the file revision after commit. A separate short-lived shard grant controls SDK reuse of the layout. The file revision controls Linux page reuse.
+
+The SDK can combine [pending attribute requests](../../plugin/neofs/src/sdk/rpc/stat_window.h) before sending them to a name shard. On a mutable mount, a cached name can save a query, but each read-only `OPEN` still reaches the NM for a fresh pin and revision. After the last local read the mount can [release the pin](../../plugin/neofs/src/sdk/lease/reader_releases.h) in the background.
 
 ### From a system call to storage
 
@@ -441,6 +445,8 @@ These are [derived NM defaults](../../plugin/neofs/src/server/sizing.h) for effe
 For a client inspect `GetClientStats().settings`, `GetConfigJson(text)` or Java `getConnectionSettings()`. At 4 effective cores and 128 MiB, the [SDK defaults](../../plugin/neofs/include/neofs/sdk/options.h) allow 32 foreground calls, 128 reads or 256 lookups per RPC, 256 queued and running submissions per direction, and a 16 MiB Extent cache. Memory admission can reject work earlier. A larger mapping cache must leave 56 MiB for other allocations.
 
 The [cache budget](../../plugin/neofs/src/resources.cc) covers both extent mappings and retained inline data. `extent_cache_capacity_bytes = 0` selects automatic sizing. The SDK prefetches the initial layout on eligible read-only opens by default. Setting either `auto_renew_files = false` or `cache_extents = false` skips this prefetch. The former requires manual [file renewal](#ch08). The latter disables the SDK extent cache.
+
+For `neofs_mount`, [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) accepts 0–1,000 ms. The default is 1,000 ms for a private writable mount. Zero or `--allow-other=true` disables this reuse on a mutable mount. The [immutable dataset mode](#ch10) has its own fixed policy. Changing this option does not change the SDK extent cache or Linux page validation.
 
 ### Starting points by workload
 
@@ -656,6 +662,8 @@ Record `Status.code`, `message` and `cause_code` or the C thread-local `neofs_la
 
 Use [IngestFiles](../../plugin/neofs/README.md#ingesting-files) for bulk loading and [positioned reads](../../plugin/neofs/README.md#asynchronous-data-reads) for random samples. Reuse an open directory or file handle for repeated accesses to deep paths. Budget CPU and memory per SDK with `Options::resources`.
 
+On volumes with inode attributes, concurrent named `Stat` calls requesting POSIX fields can share a [`StatNode` RPC](../../plugin/neofs/src/sdk/rpc/inode_client.cc) within one client, parent directory and name shard. A solitary call goes directly to the owner. The SDK groups only unsent requests, up to the smaller of `max_lookups_per_rpc` and 64. It adds no timer. The [NM](../../plugin/neofs/src/index/attributes.cc) returns a status for each name and the local inode fields, excluding extended attribute values. A foreign inode can require its own redirect. Striped directories can need extra queries. Use `OpenRead` when the next step is to open the file.
+
 For existing regular files, [`OpenRead` and ordinary read-only `OpenFile`](../../plugin/neofs/src/sdk/file.cc) can prefetch the full inline contents or the first contiguous extent starting at offset zero. The [inode owner](../../plugin/neofs/src/index/filesystem.cc) already has this information. Open does no extra extent-tree traversal or Data Blob read. A [remote hard link](../../plugin/neofs/tests/integration/sdk_cluster.cc) can still require a redirect to the inode owner.
 
 A covered `PRead` or `PReadAsync` can skip the NM lookup. Inline data can satisfy it locally. External data still requires a Blob read. A leading hole, a request beyond the cached extent, an expired grant or insufficient cache space can require an ordinary owner lookup. The SDK does not repeat a successful open when it cannot cache the layout.
@@ -821,13 +829,15 @@ Upgrade the NM, SDK, mount and offline tools together. New volumes record symbol
 
 ### Concurrent metadata requests
 
-The mount can run `LOOKUP` and `GETATTR` RPCs concurrently with `OPEN` and `RELEASE` RPCs for read-only handles. It limits the number of outstanding RPCs and uses the existing `BlobSdkRuntime` workers. This adds no threads and leaves cache TTLs unchanged.
+The mount runs `LOOKUP`, `GETATTR` and read-only `OPEN` and `RELEASE` work on existing `BlobSdkRuntime` workers. The [SDK](#ch08) can pack pending POSIX attribute queries for different names into one RPC. No worker waits to fill a batch.
 
-Only the mount thread manages the handle tables, validates cached pages and replies to these requests in order. A slow request can delay later replies. Namespace changes wait for outstanding metadata requests to finish. The mount still publishes pending writes before returning file attributes and waits for reads on the same inode before invalidating pages on reopen.
+The mount thread owns the handle tables, validates cached pages and replies to queued metadata requests in order. A slow request can delay later queued replies. Namespace changes wait for outstanding metadata requests. Pending local writes are published before returning file attributes. Reopening waits for reads on that inode before invalidating pages.
 
-Consecutive directory `GETATTR` requests already waiting in the kernel can share one observation if they refer to the same inode, parent and name. The mount never waits for more requests. Dispatch seals the group. A later request cannot reuse an in-flight or completed result. File attributes, descriptor queries, `LOOKUP` and `OPEN` keep separate replies and checks.
+The mount can combine queued directory `GETATTR` requests for the same inode, parent and name before dispatch. Later requests cannot join an in-flight group. File attributes, descriptor queries, `LOOKUP` and `OPEN` keep their own checks.
 
 The [metadata queue](../../plugin/neofs/bindings/fuse/metadata_window.cc) takes up to half the SDK call budget, rounded down, with a minimum of one slot and a cap at the asynchronous read depth. On unmount, compare `metadata_peak` with `metadata_limit`. The peak includes requests waiting for an earlier reply. `metadata_submitted` counts submissions and `metadata_rejected` counts requests affected by a refused runtime post. `metadata_merged` counts directory requests that shared an earlier unsent query. Each still consumes one queue slot. Check `sdk_rejected` for admission failures across the SDK.
+
+After draining reads and metadata operations, `RELEASE` can hand an ordinary read-only token to the [SDK queue](../../plugin/neofs/src/sdk/lease/reader_releases.h). Linux can receive success before the NM acknowledges the release. One batch of up to 64 tokens can wait behind the sending batch. The SDK groups these tokens by inode shard, drains accepted work before shutdown and logs failures. A lost reply leaves any outstanding pin to expire. Queue refusal, a lock attempt or a writable descriptor keeps the acknowledged close path. Explicit native `CloseFile` still waits for its result.
 
 ### Writers on a mutable mount
 
@@ -859,6 +869,8 @@ The default mount supports shared read-only, shared writable and private mapping
 
 For close-to-open consistency, a mutable mount waits for pending reads of the inode and invalidates older SDK entries across its open handles, including hard links. This keeps an older descriptor from refilling a Linux page with stale inline bytes or an obsolete extent after a fresh open. A new handle can use its own [prefetched data or mapping](#ch08). For diagnostics, `--cache-extents=false` disables this SDK cache while leaving Linux page caching enabled.
 
+On a private writable mount the [dispatcher](../../plugin/neofs/bindings/fuse/lookup_cache.h) stores up to 4,096 positive name lookups. A hit requires the same parent and name, a single-link regular file and no local reader or writer. The deadline runs from the original query and hits never extend it. The table holds no pin. Misses, directories, symbolic links, known hard-link aliases and descriptor-based `fstat` bypass this reuse. Linux gets a zero TTL for directory entries and regular file attributes. Only non-root directory attributes can use the configured kernel TTL.
+
 | Operation | What the application can rely on |
 | --- | --- |
 | Write, then read on the same mount | A successful write is visible through other handles and shared mappings of the same inode. Order overlapping IO. A large write can span several 256 KiB requests. |
@@ -868,7 +880,9 @@ For close-to-open consistency, a mutable mount waits for pending reads of the in
 | Replace by rename | Existing descriptions and mappings keep the old inode. An open by name after replacement resolves the new inode. A racing lookup can fail with `ESTALE`. |
 | NM unavailable or changing owners | A new open can fail. An existing read-only descriptor can return `ESTALE`. Close it, [verify the reopened file](#ch12) and remap if needed. Existing pages and `mmap` regions may remain readable. Never treat an IO error as EOF or replay an uncertain write blindly. |
 
-The default mount revalidates names and attributes without a TTL. Each read-only open obtains a transient file revision. Linux page reuse requires the same inode and a matching revision. Equal size and mtime are insufficient. A new metadata head or incomplete change history can force a cold open. An independent [shard grant](../../plugin/neofs/src/sdk/io/extent_cache.cc) controls SDK cache hits. Neither check requires an extra RPC on a Linux page hit. Upgrade [NMs before the mount](#ch17). Older NMs can reject the revision request.
+A cache hit can skip a name or attribute query. On a mutable mount [`OPEN`](../../plugin/neofs/bindings/fuse/metadata.cc) checks a new NM grant for the requested name and inode. For a cached read-only open, it also compares the size, link count, mode, owner, group and timestamps. After a cached lookup, a writable or truncating open first fetches the current attributes from the NM. If the hint has expired or the attributes differ, the mount can return `ESTALE` before any edit so Linux can repeat path resolution and permission checks. A path-based mode or extended attribute change also checks that the name still refers to the expected inode.
+
+Linux page reuse requires the same inode and a matching revision. Equal size and mtime are insufficient. A new metadata head or incomplete change history can force a cold open. An independent [shard grant](../../plugin/neofs/src/sdk/io/extent_cache.cc) controls SDK cache hits. Neither check requires an extra RPC on a Linux page hit. Upgrade [NMs before the mount](#ch17). Older NMs can reject the revision request.
 
 On unmount, `cache_reuse` counts opens allowed to keep pages and `cache_cold` counts opens requiring fresh pages. These are open decisions, independent of page residency. `fuse_reads` and `fuse_read_bytes` count kernel read requests and requested bytes including readahead and page faults. Compare `owner_reads` and `extent_hits` with `fuse_reads` to distinguish owner lookups from SDK hits on inline bytes and mappings. `read_peak` and `write_peak` are high-water marks against `read_limit` and `write_limit`. Check queue rejections, grouped reads, publishes and syncs alongside these counts.
 
@@ -1009,6 +1023,7 @@ The joint Spark test controls one writer per table. In a concurrent deployment, 
 | An eligible exclusive overwrite completes | The Data Blob append was acknowledged. The new mapping can still be private to the writer. | Check every result, including the next sync or close. |
 | A mounted write succeeds | Other handles on that mount can see the written bytes. | Order overlapping writes. Dirty mapped stores require their own synchronization. |
 | A writer successfully synchronizes or closes | Earlier confirmed writes covered by that barrier have been published. | For cross-mount handoff, open after the barrier. Reopen and remap any existing view. |
+| A path `stat` succeeds on a mutable mount | An eligible file or directory attribute can reflect a prior observation within the [metadata TTL](#ch06). | Use `--metadata-ttl-ms=0` when polling for remote changes. Open after the publication barrier before consuming bytes. |
 | A single rename commits | The target name resolves to the moved inode. Open references to a replaced file keep their old identity. | For a multi-file checkpoint, publish a manifest only after every file has succeeded. |
 
 An existing native reader with cached inline bytes or extents can lag until token refresh. A Linux mapping on another mount provides neither live updates nor snapshot isolation. To hand off a mapped file, finish writes, check `msync(MS_SYNC)` and `fsync`, then reopen and remap on the consumer. Follow the [mount rules](#ch10) for append, locking and immutable datasets.
@@ -1086,6 +1101,8 @@ When an [unlink or replacement](../../plugin/neofs/src/index/unlink.cc) removes 
 
 [Background maintenance](../../plugin/neofs/src/index/handles.cc) removes the marker once reader protection ends. If no other pin remains, that edit releases mappings for files up to 4 KiB and queues larger files for incremental cleanup. When the last link or durable pin disappears without a marker, the immediate limit is 1 MiB. Closing the last reader need not free space immediately.
 
+A [queued FUSE release](#ch10) can delay removal until the NM receives it or the reader lease expires. A cached name alone cannot delay reclamation.
+
 1. **Retire.** The [GC policy](../../plugin/neofs/src/gc/policy.h) prefers Blobs without live references. The owner retires a candidate and publishes a fenced checkpoint before sweeping obsolete storage. It protects streams with unresolved recovery work.
 2. **Discard.** For a sealed Blob without a writer grant, the [cleaner](../../plugin/neofs/src/gc/cleaner.cc) can submit exact retired intervals at least 4 MiB long if the backend supports it. It rechecks the planned intervals against the current gaps and confirms ownership. Only confirmed discards reduce the estimate. Blob length stays unchanged. MS schedules physical work and CS releases eligible whole clusters later.
 3. **Relocate.** For other partially live candidates, normal background selection generally requires at least one quarter obsolete bytes. It favors a low live fraction in the scanned window. The owner checks extent references, copies live bytes and commits replacement mappings. Expect temporary extra space for both copies. See [discard regression](../../plugin/neofs/tests/discard.cc) and [crash tests](../../plugin/neofs/tests/chaos/discard_chaos.py).
@@ -1117,6 +1134,10 @@ curl -fsS http://10.0.0.11:9109/metrics | tail -n 1
 Allow two 15-second intervals for discovery and scraping. Prometheus job `kytestore-neofs` watches `admin-data/plugin-targets/neofs.json`. For an external Prometheus instance, scrape those same HTTP endpoints at `/metrics`. SDKs start no listener. An application can expose `Client::GetMetricsText`, `neofs_get_metrics_text` or `NeoFileSystem.getMetricsText()` at that path as OpenMetrics 1.0 and include its endpoint in the target list.
 
 Compare changes in [`GetClientStats()`](../../plugin/neofs/include/neofs/sdk/statistics.h) over the same interval. `extent_cache_hits` counts ranges, including inline hits. `data_blob_reads` counts SDK calls to read external data. `peer_rpcs` includes redirects and retries. A cache hit can save a mapping request while a Blob read still takes time.
+
+The [NM counters](../../plugin/neofs/src/server/rpc_telemetry.cc) distinguish RPCs from items. `kytestore_neofs_rpc_requests_total` counts completed handlers, including errors. `kytestore_neofs_nm_stat_nodes_total` counts result rows in successful `StatNode` replies, including per-name failures. `kytestore_neofs_nm_closed_tokens_total` counts successfully closed tokens individually. On an error-free interval, divide each item delta by its corresponding `stat_node` or `close` RPC delta to find the mean items per RPC. Skip empty intervals.
+
+In the [unmount log](../../plugin/neofs/bindings/fuse/mount.cc), `name_hits` and `attr_hits` count `LOOKUP` and `GETATTR` replies served by the mount cache. `open_revalidations` counts cached opens that returned `ESTALE` to request a fresh path walk. Compare them with `lookup` and `getattr`. These counters exclude work Linux served without asking FUSE. Check [page reuse](#ch10) separately.
 
 ### Inspect a file or directory
 
@@ -1241,6 +1262,7 @@ Compare counter deltas over the same workload interval using [`GetClientStats()`
 | --- | --- | --- |
 | No `NeoFS ready` | Check `stage=initialize`, `read_superblock` and `peer_open`. Verify CO seeds, MS readiness, namespace, geometry and duplicate owners. A plain registration `CONFLICT` can mean a live owner. | Match the original superblock and one ready owner per shard. |
 | `BUSY` or high RPC P99 | Check SDK `rejected`, `queue_rejected`, `write_rejected`, NM Peer throttling, FIFO delay and WAL waiters. Reduce outstanding calls or batch size. | Compare completed calls, rejections and P99 at the same offered load. |
+| A path still reports an old size or mode | Check the mount TTL and `open_revalidations`. Compare `fstat` on a freshly opened descriptor after the writer has closed. If polling matters, remount with `--metadata-ttl-ms=0`. | Compare the published inode, size and content through the new descriptor. |
 | Reads slow despite `extent_cache_hits` | Check `data_blob_reads`, `data_blob_bytes`, CS latency, client CPU and network. For `extent_invalidations` inspect `token_failures`, concurrent writes and ownership. Correlate `data_blob_retries` with GC. | Verify payload, final status and throughput. Check NM `page_reads`, `page_hits` and `content_ranges` separately. |
 | Slow metadata commit or checkpoint | Compare `appended_bytes`, `syncs` and `sync_us`. Use added WAL bytes per successful sync when syncs succeed. Separate `collections`, `copied_bytes` and `cleaning_us`. | Compare sync time and checkpoint cost after relieving storage pressure. |
 | Slow direct write or allocation | Compare `direct_appends`, `direct_syncs`, `direct_publishes`, `direct_prefetches` and `direct_prefetch_hits`. Check eligible CS disks and NM `data_ready`, `data_writing`, `data_unpublished`. An idle shard can have zero reserve. | Check final `FSync` and close, then reopen and read back. |
@@ -1460,6 +1482,8 @@ python3 plugin/neofs/bench/training/local.py --with-fuse --files=4096 --file-byt
 
 Omit `--with-fuse` for a native comparison with and without file handles. With a mount, add `--immutable-dataset` to evaluate a stable read-only dataset. Compare the first pass with repeated passes separately. Use `--lookup=false` to remove the explicit attribute query before each open. The output includes stage latency in `latency_us`, completed NM handlers in `nm.rpc_requests_by_op` and grouped journal writes in `wal.appends` and `wal.syncs`. A hot Linux page cache can eliminate data reads while handle operations still reach the NM. Ordinary reader operations do not each append to the WAL. Include [sequence reservations](#ch04) and background maintenance when interpreting the counts.
 
+The [runner](../../plugin/neofs/bench/training/run.py) measures the change in NM counters over a complete pass. It waits for individual close acknowledgements, including background releases, before accepting the sample. Read `nm.nm_stat_nodes` alongside `nm.rpc_requests_by_op.stat_node` and `nm.nm_closed_tokens` alongside `nm.rpc_requests_by_op.close`. Missing operation keys indicate zero. `nm.rpc_requests` can include background work, redirects and renewals. Report the mount mode and TTL and keep these counts separate from foreground `latency_us.close`. A cached reopen may need just one foreground NM call for the final component when the layout is covered. A redirected inode, a cache miss or stale attributes can cost more.
+
 To compare C++ `Stat` followed by `OpenFile` with `OpenRead`, run the [local SDK benchmark](../../plugin/neofs/bench/training/local.py) twice per size. `--stat-on-open=true` requires `--engine=sdk` and `--lookup=false`. Each command creates a fresh cluster. Keep the seed, cache setting and concurrency fixed. The default NM inlines the smaller files.
 
 ```bash
@@ -1520,6 +1544,8 @@ The storage version, product version and C++ ABI answer different questions. Sav
 
 **Read-only open negotiation.** The [SDK](../../plugin/neofs/src/sdk/rpc/inode_client.cc) checks [owner capabilities](../../plugin/neofs/src/protocol.h) before sending a request, including after a redirect. Without `kOpenInfoV1`, `OpenRead` returns `UNSUPPORTED`. Ordinary read-only `OpenFile` can use the previous request format. A mutable mount still requires the file revision. Without either `kReadExtentsV1` or `kReaderTokensV1` the SDK omits layout prefetch. Failure to retain a valid layout only affects caching. A malformed grant can return `OUTCOME_UNKNOWN`. These are wire changes and require no volume conversion.
 
+**Batched requests.** Upgrade the NMs first. If an owner rejects a `StatNode` or reader `CloseFile` batch with `INVALID_ARGUMENT` or `UNSUPPORTED`, the SDK can send individual requests. A lost batch reply does not trigger this fallback. These extensions leave the storage format unchanged. On older NMs the [benchmark collector](../../plugin/neofs/bench/training/nm_metrics.py) uses successful attribute RPCs and close RPCs as single-item counts.
+
 **Reader compatibility.** A prior build can leave durable read pins that remain valid until closed or expired. New ordinary readers lose their pins when the owner restarts. Drain readers as well as writers before switching versions. The [orphan marker](../../plugin/neofs/src/index/lease_record.h) can persist on a zero-link inode. An earlier NM or [offline checker](../../plugin/neofs/src/fsck/namespace.cc) can reject this record even with the same superblock version. Verify downgrade compatibility on a copy before starting older software.
 
 ### Maintenance window
@@ -1553,6 +1579,7 @@ If verification fails, stop the rollout and keep both copies. Restart the previo
 | KyteTree / WAL | Per-shard metadata index and its write-ahead log. A checkpoint records a recoverable state from which later commits can be replayed. |
 | Grant / fence | A lease authorizes one owner. The fence distinguishes successive grants so old messages cannot reuse a newer owner's authority. |
 | File revision / shard read grant / open pin | A revision validates Linux pages for one inode. A short-lived grant validates SDK mappings and inline bytes for a shard. An open pin keeps the inode alive. Ordinary reader pins live in the owner’s memory. A writer lease authorizes mutation. |
+| [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) | Private writable mount only. 0–1,000 ms, default 1,000. Zero disables [temporary name and attribute reuse](#ch10). It does not disable the Linux page cache. |
 | ACK position | End of the contiguous Data Blob prefix whose mappings are committed. A physical append may already extend beyond it. |
 
 ### Status codes and retry decisions
@@ -1579,6 +1606,7 @@ Use the [status definitions](../../include/kytestore/c/status.h) and the [POSIX 
 | Read-only open and first read | [`OpenRead`](../../plugin/neofs/include/neofs/sdk/client.h) · [attributes](../../plugin/neofs/include/neofs/sdk/attributes.h) · [layout](../../plugin/neofs/src/format/open_layout.h) | [Owner protocol](../../plugin/neofs/tests/service.cc) · [cache validity](../../plugin/neofs/tests/sdk/tokens.cc) · [first-read checks](../../plugin/neofs/tests/integration/tokens.cc) |
 | HDFS streams and applications | [C++](../../plugin/neofs/include/neofs/hdfs/filesystem.h) · [C](../../plugin/neofs/include/neofs/c/hdfs.h) · [Java](../../plugin/neofs/bindings/java/README.md) | [HDFS](../../plugin/neofs/tests/hdfs) · [ecosystem tests](../../plugin/neofs/tests/ecosystem) |
 | Mount and recover | [Linux mount](#ch10) · [writer policy](../../plugin/neofs/src/adapters/posix/writers.h) | [Writer tests](../../plugin/neofs/tests/fuse/writers.py) · [handoff](../../plugin/neofs/tests/chaos/fuse_coherence.py) |
+| FUSE metadata and release | [Mount options](../../plugin/neofs/bindings/fuse/main.cc) · [name cache](../../plugin/neofs/bindings/fuse/lookup_cache.h) · [release queue](../../plugin/neofs/src/sdk/lease/reader_releases.h) | [Metadata races](../../plugin/neofs/tests/fuse/metadata_races.py) · [RPC accounting](../../plugin/neofs/tests/training_metrics.py) |
 | Metrics and checks | [NM](../../plugin/neofs/src/server/telemetry.cc) · [SDK](../../plugin/neofs/src/sdk/metrics.cc) · [doctor and fsck](#ch15) | [Metrics](../../plugin/neofs/tests/telemetry.cc) · [consistency](../../plugin/neofs/tests/fsck.cc) |
 | Benchmarks | [neofs_fio](../../plugin/neofs/bench/README.md) · [neofs_training](../../plugin/neofs/bench/training/main.cc) · [nm_bench](../../plugin/neofs/bench/nm/README.md) | [File IO](../../plugin/neofs/tests/bench_contract.py) · [Training](../../plugin/neofs/tests/bench/training.cc) · [NM](../../plugin/neofs/tests/nm_bench_contract.py) |
 

@@ -36,14 +36,14 @@ def records(pipe):
 
 def finish(endpoints, before, expected):
     # Linux can deliver FUSE RELEASE after close returns. Never advance to the next
-    # stats query until the completed RPCs account for all opens and closes.
+    # stats query until each individual pin is acknowledged, including batched closes.
     deadline = time.monotonic() + 5
     while True:
         diff = nm_metrics.delta(before, nm_metrics.snapshot(endpoints))
         if diff["rpc_errors"] or diff["rpc_faults"] or diff["nm_publish_failures"]:
             raise ValueError(f"NM errors or faults during benchmark {diff}")
         calls = diff["rpc_requests_by_op"]
-        opened, closed = calls.get("open", 0), calls.get("close", 0)
+        opened, closed = calls.get("open", 0), diff["nm_closed_tokens"]
         if opened == closed == expected:
             return diff
         if opened != expected or closed > expected or time.monotonic() >= deadline:

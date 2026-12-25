@@ -52,6 +52,29 @@ class TrainingMetrics(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reset"):
             metrics.delta(before, snapshot(sample(1, 0, 2, 2), sample(2, 1, 2, 70)))
 
+    def test_closed_token_delta(self):
+        def tokens(n):
+            row = next(line for line in sample().splitlines() if "nm_fifo_groups_total" in line)
+            extra = row.replace("nm_fifo_groups_total", "nm_closed_tokens_total").rsplit(" ", 1)[0] + f" {n}"
+            return snapshot(sample().replace(row, row + "\n" + extra))
+        start = tokens(2)
+        self.assertEqual(metrics.delta(start, tokens(9))["nm_closed_tokens"], 7)
+        with self.assertRaisesRegex(ValueError, "counter reset"):
+            metrics.delta(start, tokens(1))
+        with self.assertRaisesRegex(ValueError, "accounting"):
+            metrics.delta(start, snapshot(sample()))
+
+    def test_stat_projection_delta(self):
+        def projected(n):
+            row = next(line for line in sample().splitlines() if "nm_fifo_groups_total" in line)
+            extra = row.replace("nm_fifo_groups_total", "nm_stat_nodes_total").rsplit(" ", 1)[0] + f" {n}"
+            return snapshot(sample().replace(row, row + "\n" + extra))
+        self.assertEqual(metrics.delta(projected(2), projected(10))["nm_stat_nodes"], 8)
+        with self.assertRaisesRegex(ValueError, "counter reset"):
+            metrics.delta(projected(5), projected(1))
+        with self.assertRaisesRegex(ValueError, "accounting"):
+            metrics.delta(projected(5), snapshot(sample()))
+
     def test_invalid_pass(self):
         initial = snapshot(sample())
         for end in (sample(nm=2), sample(retirements=1), sample().replace('op="open"} 3', 'op="open"} 2'),

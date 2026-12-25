@@ -5,9 +5,11 @@
 #include "format/attributes.h"
 #include "index/advisory_locks.h"
 #include "runtime.h"
+#include "sdk/lease/reader_releases.h"
 #include "sdk/lease/recovery.h"
 #include "sdk/lease/token_renewal.h"
 #include "sdk/path/paths.h"
+#include "sdk/rpc/stat_window.h"
 
 namespace neofs::test {
 static Request ByLease(OpenToken handle, Op op, std::string bytes = {}) {
@@ -152,6 +154,125 @@ static void AdvisoryLocks() {
   o.now += sdk::kFileLeaseMs;
   o.Call({Op::Maintain});
   o.Restart();
+}
+
+// Hold the scheduling edge explicitly. Grouping depends on callers already
+// waiting when dispatch starts, never on how fast a test machine happens to run.
+struct StatRuntime {
+  mutable std::vector<std::function<void(kytestore_status_t)>> jobs;  // Accepted sends, in scheduling order.
+  Status Post(auto job) const {
+    jobs.emplace_back(std::move(job));
+    return {};
+  }
+};
+
+static void StatProjectionBatch() {
+  Owner owner;
+  const sdk::CreationAttributes permission{0640, 1000, 1001};
+  const auto dir = owner.Call({Op::Mkdir, kRoot, "dir", 0, attributes::Creation(permission)}).entries.at(0).inode;
+  owner.Call({Op::Mkdir, dir, "child"});
+  const auto file = owner.Call({Op::Create, kRoot, "file", 0, "abc"}).entries.at(0).inode;
+  owner.Call({Op::Link, kRoot, "file", kRoot, "alias"});
+  owner.Restart();
+  sdk::internal::StatWindow window;
+  StatRuntime runtime;
+  size_t calls = 0;
+  auto send = [&](uint16_t shard, const Request& request, Reply& reply) {
+    CHECK(!shard && request.op == Op::StatNode && request.batch.size() == 4);
+    ++calls;
+    reply = owner.Call(request);
+    return Status{};
+  };
+  auto start = [&](Inode parent, std::string name, uint16_t shard = 0) {
+    return window.Start(shard, {Op::StatNode, parent, std::move(name)}, 4, runtime, send);
+  };
+  auto a = start(kRoot, "alias");
+  auto b = start(kRoot, "missing");
+  auto c = start(dir, "child");
+  auto d = start(kRoot, "dir");
+  auto e = start(kRoot, "file");
+  auto f = start(kRoot, "file");  // The first four names already fill a frame.
+  auto g = start(kRoot, "x", 1);  // Same parent, different shard.
+  CHECK(runtime.jobs.size() == 4);
+  for (auto& job : runtime.jobs) job(KYTESTORE_OK);
+  Reply reply;
+  CHECK(calls == 1 && !c.Finish(reply) && !f.Finish(reply) && !g.Finish(reply));
+  CHECK(b.Finish(reply)->code == KYTESTORE_NOT_FOUND && reply.entries.empty());
+  OK(d.Finish(reply).value());
+  sdk::InodeAttributes fields;
+  CHECK(reply.entries.at(0).inode == dir && reply.entries[0].directory && reply.entries[0].name == "dir");
+  CHECK(attributes::DecodeReply(reply.data, fields) && fields.subdirectories == 1 && fields.owner == permission);
+  for (auto* slot : {&a, &e}) {
+    Reply result;
+    OK(slot->Finish(result).value());
+    const auto& item = result.entries.at(0);
+    CHECK(item.inode == file && item.size == 3 && item.nlink == 2 && item.name == (slot == &a ? "alias" : "file"));
+    CHECK(attributes::DecodeReply(result.data, fields) && fields.subdirectories == 0 && fields.extended.empty());
+  }
+  // Arrays of descriptors, invalid names and file payloads cannot use this operation.
+  Request bad{Op::StatNode, kRoot};
+  bad.batch.emplace_back("file", "payload");
+  owner.Call(bad, KYTESTORE_INVALID_ARGUMENT);
+  bad.batch.clear();
+  bad.batch.emplace_back("file");
+  bad.batch.emplace_back("bad/name");
+  owner.Call(bad, KYTESTORE_INVALID_ARGUMENT);
+  bad.batch.pop_back();
+  bad.direct = true;
+  owner.Call(bad, KYTESTORE_INVALID_ARGUMENT);
+  bad.direct = false;
+  bad.batch.resize(BatchLimit(Op::StatNode) + 1, {"file"});
+  CHECK(Validate(bad, 0, 1).code == KYTESTORE_INVALID_ARGUMENT);
+
+  // An old owner can reject an unknown batch shape. A bad reply or a
+  // transport failure must surface to every waiter instead of being replayed.
+  for (auto code : {KYTESTORE_OK, KYTESTORE_INVALID_ARGUMENT, KYTESTORE_UNAVAILABLE}) {
+    auto next = [&] {
+      return window.Start(0, {Op::StatNode, kRoot, "file"}, 3, runtime, [code](uint16_t, const Request&, Reply&) {
+        return Status{code, {}};
+      });
+    };
+    auto first = next();
+    auto second = next();
+    runtime.jobs.back()(KYTESTORE_OK);
+    auto x = first.Finish(reply), y = second.Finish(reply);
+    if (code == KYTESTORE_INVALID_ARGUMENT)
+      CHECK(!x && !y);
+    else
+      CHECK(x && y && x->code == (code ? code : KYTESTORE_PROTOCOL_ERROR) && y->code == x->code);
+  }
+  auto rejected = window.Start(0, {Op::StatNode, kRoot, "file"}, 4, kytestore::BlobSdkRuntime{}, send);
+  CHECK(!rejected.Finish(reply));
+  struct ThrowingPost {
+    Status Post(std::function<void(kytestore_status_t)>) const { throw std::bad_alloc(); }
+  };
+  auto failed = window.Start(0, {Op::StatNode, kRoot, "file"}, 4, ThrowingPost{}, send);
+  CHECK(!failed.Finish(reply));
+  // One event wakes all blocked callers, even on a single runtime worker.
+  auto one = OneWorker();
+  auto left = start(kRoot, "missing");
+  auto right = start(kRoot, "file");
+  auto third = start(kRoot, "file");
+  auto fourth = start(kRoot, "dir");
+  kytestore::BlobSdkEvent entered[4], done[4];
+  auto run = [&](size_t i, auto slot) {
+    OK(one.Post([&, i, slot](auto code) mutable noexcept {
+      CHECK(!code);
+      entered[i].Signal();
+      Reply out;
+      auto status = slot.Finish(out);
+      CHECK(status && status->code == (i == 0 ? KYTESTORE_NOT_FOUND : KYTESTORE_OK));
+      done[i].Signal();
+    }));
+  };
+  run(0, left);
+  run(1, right);
+  run(2, third);
+  run(3, fourth);
+  for (auto& event : entered) OK(event.WaitFor(std::chrono::seconds(5)));
+  runtime.jobs.back()(KYTESTORE_OK);
+  for (auto& event : done) OK(event.WaitFor(std::chrono::seconds(5)));
+  CHECK(calls == 2);
 }
 
 static void AttributeEdits() {
@@ -953,6 +1074,104 @@ static void Paths() {
   CHECK(!paths.Normalize(path, storage));
 }
 
+static void ReleaseBatches() {
+  Owner o;
+  o.Call({Op::Create, kRoot, "file", 0, "old"});
+  const auto old = OpenLease(o, kOpenReader);
+  const auto held = OpenLease(o, kOpenReader);
+  const auto promoted = OpenLease(o, kOpenReader);
+  auto lock = ByLease(promoted, Op::SetLock, locks::Encode({sdk::LockType::kRead, true}));
+  lock.sender = 9;
+  o.Call(lock);
+  const auto writer = OpenLease(o, kOpenSingleWriter);
+  Request close{Op::CloseFile, old.inode};
+  close.direct = true;
+  close.batch = {{EncodeHandle(old)}, {EncodeHandle(held)}};
+  // Validation must reject the entire frame before touching its valid prefix.
+  for (auto token : {kOrphanPin, writer.token, kWritePin | 1, uint64_t{1}, kReadOnlyPin | kSingleWriterToken | 1}) {
+    auto bad = close;
+    bad.batch.back().name = EncodeHandle({old.inode, token});
+    o.Call(bad, KYTESTORE_INVALID_ARGUMENT);
+  }
+  auto wrong = close;
+  wrong.batch.back().name = EncodeHandle({old.inode + 1, held.token});
+  CHECK(Validate(wrong, 0, 2).code == KYTESTORE_INVALID_ARGUMENT);
+  wrong = close;
+  wrong.limit = kRenewReader;
+  o.Call(wrong, KYTESTORE_INVALID_ARGUMENT);
+  wrong = close;
+  wrong.parent += 65536;
+  o.Call(wrong, KYTESTORE_INVALID_ARGUMENT);
+  o.Call(ByLease(writer, Op::CloseFile));
+  o.Call({Op::Unlink, kRoot, "file"});
+  o.Call({Op::Create, kRoot, "file", 0, "new"});
+  const auto fresh = OpenLease(o, kOpenReader);
+  const auto next = OpenLease(o, kOpenReader);
+  close.batch = {{EncodeHandle(old)}, {EncodeHandle(old)}, {EncodeHandle(promoted)}, {EncodeHandle(next)}};
+  auto syncs = o.fs->Counters().syncs;
+  const auto result = o.Call(close);
+  CHECK(result.results.size() == 4 && result.results[0].status.ok() &&
+        result.results[1].status.code == KYTESTORE_CLOSED && result.results[2].status.code == KYTESTORE_CLOSED &&
+        result.results[3].status.ok());
+  CHECK(o.fs->Counters().syncs == syncs);
+  o.Call(ByLease(old, Op::RenewFile), KYTESTORE_CLOSED);
+  o.Call(ByLease(next, Op::RenewFile), KYTESTORE_CLOSED);
+  o.Call(ByLease(promoted, Op::CloseFile));  // Still holds the durable lock.
+  o.Call({Op::Maintain});
+  auto read = ByLease(held, Op::PRead);
+  read.limit = 3;
+  CHECK(o.Call(read).data == "old");
+  read.token = fresh.token;
+  read.parent = fresh.inode;
+  CHECK(o.Call(read).data == "new");
+  o.Restart();
+  const auto after = OpenLease(o, kOpenReader);
+  close.parent = fresh.inode;
+  close.batch = {{EncodeHandle(fresh)}, {EncodeHandle(next)}};
+  for (auto& row : o.Call(close).results) CHECK(row.status.code == KYTESTORE_CLOSED);
+  o.Call({Op::Maintain});
+  read.token = after.token;
+  CHECK(o.Call(read).data == "new");
+}
+
+static void ReleaseWindow() {
+  using namespace std::chrono_literals;
+  using sdk::internal::ReaderReleases;
+  auto runtime = OneWorker();
+  kytestore::BlobSdkEvent entered, resume;
+  uint32_t groups = 0;
+  std::array<unsigned, kMaxBatch + 1> received{};
+  const OpenToken first{65536, kReadOnlyPin | 1};
+  {
+    ReaderReleases closed({}, [](auto, auto) -> Status { std::abort(); });
+    CHECK(!closed.Submit(first));
+    ReaderReleases queue(runtime, [&](uint16_t shard, auto keys) -> Status {
+      CHECK(runtime.CurrentWorker() == 0);
+      for (auto h : keys) {
+        CHECK(static_cast<uint16_t>(h.inode) == shard);
+        ++received.at((h.token & ~kReadOnlyPin) - 1);
+      }
+      if (++groups == 1) {
+        CHECK(keys.size() == 1);
+        entered.Signal();
+        OK(resume.WaitFor(3s));
+        return Error(KYTESTORE_IO_TIMEOUT);
+      }
+      CHECK(keys.size() == kMaxBatch / 2);
+      if (!shard) throw std::bad_alloc{};  // The other shard must still run.
+      return {};
+    });
+    CHECK(!queue.Submit({65536, kWritePin | 1}) && !queue.Submit({65536, kOrphanPin}));
+    CHECK(queue.Submit(first));
+    OK(entered.WaitFor(3s));
+    for (size_t i = 0; i < kMaxBatch; ++i) CHECK(queue.Submit({65536 + i % 2, kReadOnlyPin | (i + 2)}));
+    CHECK(!queue.Submit(first));
+    resume.Signal();
+  }
+  CHECK(groups == 3);
+  for (auto n : received) CHECK(n == 1);
+}
+
 static void OwnerRenewal() {
   Owner o;
   Request open{Op::OpenFile, kRoot, "leases"};
@@ -1034,6 +1253,7 @@ int main() {
   neofs::test::AdvisoryLocks();
   neofs::test::SharedLockFanout();
   neofs::test::AttributeEdits();
+  neofs::test::StatProjectionBatch();
   neofs::test::WriterAdmission();
   neofs::test::MountWriterPins();
   neofs::test::WriterExpiry();
@@ -1048,6 +1268,8 @@ int main() {
   neofs::test::TimeEncoding();
   neofs::test::TimesAndReplay();
   neofs::test::Paths();
+  neofs::test::ReleaseBatches();
+  neofs::test::ReleaseWindow();
   neofs::test::OwnerRenewal();
   neofs::test::Renewal();
 }

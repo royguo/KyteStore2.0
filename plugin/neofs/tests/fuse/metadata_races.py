@@ -137,6 +137,71 @@ def check_writer_eof(root):
     print("TEST alias lookup and reopen before explicit write publication PASS", flush=True)
 
 
+def check_cached_opens(left, right):
+    # Do not stat between the remote change and the new open. An OPEN
+    # response cannot update Linux i_size or change the kernel inode.
+    path, peer = left / "cached", right / "cached"
+    # CREATE can itself return a read-only description. Closing it
+    # must not drop the other FD's protection against stale link counts.
+    created = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with path.open("rb") as retained:
+        os.close(created)
+        assert path.stat().st_nlink == 1
+        peer.unlink()
+        assert os.fstat(retained.fileno()).st_nlink == 0
+    path.write_bytes(b"x")
+    original = path.stat().st_ino
+    for size in (8193, 7, 0, 4096):
+        peer.stat()  # No open FD on the observing mount.
+        expected = bytes([size % 251]) * size
+        path.write_bytes(expected)
+        with peer.open("rb", buffering=0) as file:
+            assert os.pread(file.fileno(), size + 1, 0) == expected
+            check_fd(file, {original: expected}, 1)
+
+    # The former inode remains reachable under another name. A stale
+    # OPEN by inode alone would succeed and return the wrong contents.
+    peer.stat()
+    held = left / "cached-held"
+    path.rename(held)
+    path.write_bytes(b"replacement")
+    assert peer.read_bytes() == b"replacement"
+    assert peer.stat().st_ino != original
+    assert (right / held.name).read_bytes() == expected
+    held.unlink()
+    peer.stat()
+    path.unlink()
+    rejected(errno.ENOENT, os.open, peer, os.O_RDONLY)
+    path.write_bytes(b"new")
+    assert peer.read_bytes() == b"new"
+    # SETATTR and SETXATTR can bypass OPEN entirely. They must not
+    # modify a renamed inode just because LOOKUP had observed it.
+    for operation in ("chmod", "xattr"):
+        path.chmod(0o640)
+        peer.stat()
+        path.rename(held)
+        path.write_bytes(b"new")
+        if operation == "chmod":
+            peer.chmod(0o600)
+            assert path.stat().st_mode & 0o777 == 0o600
+            assert held.stat().st_mode & 0o777 == 0o640
+        else:
+            os.setxattr(peer, "user.target", b"current")
+            assert os.getxattr(path, "user.target") == b"current"
+            rejected(errno.ENODATA, os.getxattr, held, "user.target")
+        held.unlink()
+    # Force a cached, writable reopen. Only the current binding can be truncated.
+    peer.stat()
+    path.rename(held)
+    path.write_bytes(b"victim")
+    with peer.open("wb") as file:
+        assert file.write(b"ok") == 2
+    assert path.read_bytes() == b"ok" and held.read_bytes() == b"new"
+    held.unlink()
+    path.unlink()
+    print("TEST cached opens revalidate size, replacement, deletion and writable identity PASS", flush=True)
+
+
 def check_replacements(left, right):
     assert left.stat().st_dev != right.stat().st_dev
     directory = left / "metadata-race"

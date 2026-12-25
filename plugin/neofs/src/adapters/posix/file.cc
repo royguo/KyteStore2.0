@@ -68,7 +68,7 @@ int File::Open(const DirectoryHandle& parent, std::string_view name, Inode expec
   return expected ? Acquire(parent, name, expected, flags) : EINVAL;
 }
 int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags,
-                  ReaderProof* revision, CreationAttributes attributes) {
+                  ReaderProof* revision, CreationAttributes attributes, FileInfo* info, InodeAttributes* fields) {
   if (handle_.inode) return EBADF;
   OpenOptions options;
   options.attributes = attributes;
@@ -95,7 +95,7 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
   if (pin) options.access = FileAccess::kReadOnly;
   const bool reader = expected && !pin && options.access == FileAccess::kReadOnly;
   auto mode = pin ? Client::OpenMode::WritePin : reader ? Client::OpenMode::MountRead : Client::OpenMode::Standard;
-  auto status = client_.OpenAt(parent, name, handle_, options, mode, revision);
+  auto status = client_.OpenAt(parent, name, handle_, options, mode, revision, info, fields);
   if (!status.ok()) return Errno(status);
   // A hard-link alias or an older descriptor may fault the newly
   // invalidated Linux pages. Drop mappings on all handles for this inode
@@ -104,6 +104,7 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
   // newly granted run. A second invalidation here would evict it too.
   if (expected && !reader) client_.impl_->ops.Reopen(handle_.inode);
   flags_ = flags;
+  lock_attempted_ = false;
   int error = expected && handle_.inode != expected ? ESTALE : 0;
   if (!error && pin) writer_ = &writers_->Attach(handle_.inode);
   if (!error && expected && (flags & O_TRUNC)) error = Truncate(0);
@@ -123,6 +124,7 @@ void File::Written() {
   if (writer_ && !writer_->shared) writer_->pending = true;
 }
 int File::Lock(const AdvisoryLock& lock, AdvisoryLock* conflict) const {
+  if (!conflict && lock.type != LockType::kUnlock) lock_attempted_ = true;
   auto apply = [&] { return Errno(client_.FileLock(handle_, lock, conflict)); };
   if (writer_ && !conflict && lock.type != LockType::kUnlock) return writer_->AcquireLock(client_, apply);
   return apply();
@@ -261,6 +263,14 @@ int File::Sync(bool data_only) const {
     if (error) writer_->failure = error;
   }
   return error;
+}
+bool File::TryReleaseReader() {
+  if (!ReadOnly() || !writers_ || lock_attempted_ || !client_.impl_->ops.ReleaseReader({handle_.inode, handle_.token}))
+    return false;
+  // The mount never duplicates the SDK handle. Its last reference removes
+  // the local renewal and mapping. The worker owns only the immutable key.
+  handle_ = {};
+  return true;
 }
 int File::Close() {
   if (!handle_.inode) return EBADF;
