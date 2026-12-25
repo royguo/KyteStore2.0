@@ -8,21 +8,34 @@
 #include <string>
 #include <vector>
 
+#include "neofs/sdk/file.h"
+
 namespace neofs::fio {
 struct Workload {
-  std::string engine = "sdk";     // sdk, fuse, mmap or all, run separately in that order.
-  std::string mount;              // Local root of the same NeoFS namespace for mounted engines.
-  std::string rw = "randread";    // read/write traverse in order, randread/randwrite shuffle without replacement.
-  std::string advice = "normal";  // Linux access hint. Never changes SDK options.
-  uint32_t bs = 4096;             // Bytes in each complete, aligned user operation.
-  uint32_t jobs = 8;              // Application threads, one blocking operation per thread.
-  uint32_t files = 8;             // Distinct files shared evenly by jobs.
-  uint32_t file_mib = 8;          // Prepopulated logical MiB per file.
-  uint32_t operations = 0;        // Blocks per file per pass. Zero visits all blocks.
-  uint32_t seed = 42;             // Initial seed for the per-file permutation.
-  uint32_t passes = 1;            // Repeat the same offsets on the same open files.
+  std::string engine = "sdk";          // sdk, fuse, mmap or all, run separately in that order.
+  std::string writer_mode = "shared";  // Lease for timed SDK writes. Both replays the same plan on the same inodes.
+  std::string mount;                   // Local root of the same NeoFS namespace for mounted engines.
+  std::string rw = "randread";         // read/write traverse in order, randread/randwrite shuffle without replacement.
+  std::string advice = "normal";       // Linux access hint. Never changes SDK options.
+  uint32_t bs = 4096;                  // Bytes in each complete, aligned user operation.
+  uint32_t jobs = 8;                   // Application threads, one blocking operation per thread.
+  uint32_t files = 8;                  // Distinct files shared evenly by jobs.
+  uint32_t file_mib = 8;               // Prepopulated logical MiB per file.
+  uint32_t operations = 0;             // Blocks per file per pass. Zero visits all blocks.
+  uint32_t seed = 42;                  // Initial seed for the per-file permutation.
+  uint32_t passes = 1;                 // Repeat the same offsets on the same open files.
 
   bool Write() const { return rw == "write" || rw == "randwrite"; }
+  std::vector<sdk::WriterMode> WriterModes() const {
+    using enum sdk::WriterMode;
+    if (writer_mode == "exclusive") return {kExclusive};
+    if (writer_mode == "both") {
+      // Consecutive seeds alternate which lease sees the first run.
+      if (seed % 2) return {kExclusive, kShared};
+      return {kShared, kExclusive};
+    }
+    return {kShared};
+  }
   uint64_t Bytes() const { return uint64_t{file_mib} << 20; }
   uint32_t Blocks() const { return Bytes() / bs; }
   uint32_t Count() const { return operations ? operations : Blocks(); }
@@ -31,6 +44,10 @@ struct Workload {
       return "expected sdk, fuse, mmap or all";
     if (engine != "sdk" && (mount.empty() || mount.front() != '/')) return "specify an absolute --mount-target";
     if (rw != "read" && rw != "randread" && !Write()) return "expected read, randread, write or randwrite";
+    if (writer_mode != "shared" && writer_mode != "exclusive" && writer_mode != "both")
+      return "--writer-mode must be shared, exclusive or both";
+    if (writer_mode != "shared" && (engine != "sdk" || !Write()))
+      return "exclusive and both require --engine=sdk and --rw=write or randwrite";
     if (advice != "normal" && advice != "random" && advice != "sequential") return "invalid access hint";
     if (bs != 4096 && bs != 65536) return "--bs must be 4096 or 65536";
     if (!files || !jobs || jobs > 128 || jobs % files) return "--jobs must be a multiple of --files and at most 128";

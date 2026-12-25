@@ -719,6 +719,7 @@ done
 | Setting | Effect |
 | --- | --- |
 | `--engine=sdk`, `fuse`, `mmap`, `all` | Native `PRead/PWrite`, mounted `pread/pwrite`, `MAP_SHARED`, or each in that order. Mounted runs check the filesystem type, inode number and file size. SDK-only runs need no mount. |
+| `--writer-mode=shared`, `exclusive`, `both` | The default is `shared`. Use `exclusive` or `both` only with `--engine=sdk` and a write workload. These options cannot change a mount's writer lease. |
 | `--rw=read`, `write`, `randread`, `randwrite` | Sequential or shuffled access to **prefilled** files. Writes overwrite existing ranges. Creation and append are outside this workload. |
 | `--bs=4096` or `65536` | Aligned operation size in bytes. Every read checks the complete payload. One large mapped read can cause multiple page faults. |
 | `--jobs` and `--files` | Each job has one operation in flight. Use a multiple of the file count. Set `--files=1` to measure contention on a shared file. Jobs use disjoint offsets per pass. |
@@ -727,13 +728,28 @@ done
 | `--advice=normal`, `random`, `sequential` | Linux `posix_fadvise` or `madvise` hint. Use normal readahead for the sequential comparison. The native SDK ignores this hint. |
 | `--cache-extents` | Configures the benchmark's SDK. Set the mount's flag independently when testing extent caching. |
 
+### Compare writer leases
+
+Use the same native positioned write calls to compare lease modes. This command needs a running filesystem and no mount.
+
+```bash
+output/neofs/bin/neofs_fio --coordinator=127.0.0.1:9000 --namespace=10 \
+  --cpus=2 --memory-mib=4096 --engine=sdk --rw=randwrite --writer-mode=both \
+  --bs=4096 --jobs=8 --files=1 --file-mib=32 --operations=1536 --seed=42
+```
+
+With `both`, the tool restores the original data on the same inodes before each mode and replays the same offsets. Even seeds start with Shared and odd seeds start with Exclusive. All jobs assigned to a file use one open handle. Each mode must pass full-file verification before the pair is printed. See the [writer comparison script](../../plugin/neofs/bench/README.md#compare-shared-and-exclusive-sdk-writers) for the 4 and 64 KiB matrix.
+
+Shared writers wait for publication of each accepted group. An exclusive writer can return from an aligned full-block `PWrite` after the data append and publish the mapping in the background. Compare IOPS including the final sync. Per-call latency measures a different acknowledgement point in each mode. See [publication and recovery](#publish-writes-and-recover-a-tail) for the visibility rules.
+
 ### Read the results
 
-Each JSON record on standard output describes one pass. Each engine starts with fresh files seeded and synced through the SDK. Preparation, opening, closing and final write verification are outside the timed interval. The native engine uses a shared writer like the mount. After the last write pass, the tool reopens each file through the SDK and checks the whole file, including untouched blocks. Keep the process exit status with the output.
+Each JSON record on standard output describes one pass. Each engine starts with fresh files seeded and synced through the SDK. Preparation, opening, closing and final write verification are outside the timed interval. The `writer_mode` field reports the verified SDK writer lease, or `null` for reads and mounted engines. After the last write pass, the tool reopens each file through the SDK and checks the whole file, including untouched blocks. Keep the process exit status with the output.
 
 * `iops` and `mib_s` use total elapsed time. Writes include a final `fsync` per file and, for mappings, `msync(MS_SYNC)` first. `submit_ms` and `sync_ms` separate the two intervals.
 * `p50_us`, `p95_us` and `p99_us` measure individual calls, including read verification. For mapped writes they measure memory copies and any faults. They exclude the final sync. Use total time to compare completed write workloads.
-* `sdk_read_rpcs`, `sdk_extent_hits` and `sdk_publishes` describe the in-process SDK. For mounted IO, inspect the mount process's [counters](#page-cache-and-visibility).
+* `sdk_appends`, `sdk_syncs` and `sdk_publishes` count Data Blob appends, confirmed MS length updates and acknowledged NM publication groups in the timed interval. Their stage times (`sdk_append_us`, `sdk_sync_us`, `sdk_publish_us`) can overlap. Do not sum them as wall time.
+* These counters, `sdk_read_rpcs` and `sdk_extent_hits` describe the in-process SDK. For mounted IO, inspect the mount process's [counters](#page-cache-and-visibility).
 * A fresh inode starts with cold **client file pages**. The metadata service and backing storage may already have data in memory. A repeat pass on the same offsets measures page reuse when the data fits.
 
 ## Performance measurements
