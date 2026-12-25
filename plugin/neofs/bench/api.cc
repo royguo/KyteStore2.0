@@ -366,6 +366,14 @@ void Workload::Paths(const std::string& prefix) {
   for (auto h : handles) Verify(clients_.front()->CloseFile(h), "release file");
   FilesystemInfo format;
   Verify(clients_.front()->GetFilesystemInfo(format), "link support");
+  if (format.inode_attributes) {
+    Phase("MakeNode", n, [&](Client& s, size_t i) {
+      FileInfo info;
+      Verify(s.MakeNode(resolved[i], "fifo", {NodeKind::kFifo}, {0600, 0, 0}, info), "create named pipe");
+      Require(info.special.kind == NodeKind::kFifo, "pipe attributes");
+    });
+    for (auto dir : resolved) Verify(clients_.front()->Unlink(dir, "fifo"), "remove pipe");
+  }
   if (format.symbolic_links) {
     Phase("Symlink.path", n, [&](Client& s, size_t i) {
       FileInfo info;
@@ -488,6 +496,28 @@ void Workload::FilesByHandle(DirectoryHandle dir) {
     Require(bytes == expected, "read fully contents");
   });
   Phase("RenewFile", count_, [&](Client& s, size_t i) { Verify(s.RenewFile(handles[i]), "renew"); });
+  Phase("AllocateRange", count_, [&](Client& s, size_t i) {
+    Verify(s.AllocateRange(handles[i], 0, expected.size(), RangeMode::kKeepSize), "verify range");
+  });
+  FilesystemInfo features;
+  Verify(clients_.front()->GetFilesystemInfo(features), "attributes capability");
+  if (features.inode_attributes) {
+    Phase("FileLock", count_, [&](Client& s, size_t i) {
+      AdvisoryLock request{LockType::kRead}, conflict;
+      Verify(s.FileLock(handles[i], request, &conflict), "query record lock");
+      Require(conflict.type == LockType::kUnlock, "unlocked file");
+    });
+    Phase("SetAttributes", count_, [&](Client& s, size_t i) {
+      AttributeChange change;
+      change.owner.mode = 0640;
+      Verify(s.SetAttributes(handles[i].inode, change), "set permissions");
+    });
+    Phase("GetAttributes", count_, [&](Client& s, size_t i) {
+      InodeAttributes record;
+      Verify(s.GetAttributes(handles[i].inode, record), "get permissions");
+      Require(record.owner.mode == 0640, "permissions");
+    });
+  }
   Phase("SetModificationTime", count_,
         [&](Client& s, size_t i) { Verify(s.SetModificationTime(handles[i], 1234), "handle mtime"); });
   Phase("FStat", count_, [&](Client& s, size_t i) {

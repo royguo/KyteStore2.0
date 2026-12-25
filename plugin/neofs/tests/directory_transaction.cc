@@ -265,6 +265,26 @@ static void ManyFrozenDirectories() {
   // Fully completed walks leave no reservation on the old names.
   for (auto& request : frozen) p.Call(0, {Op::Create, kRoot, request.name});
 }
+static void GuardedLink() {
+  for (uint16_t target : {0, 1}) {
+    DirectoryPair p;
+    auto src = p.Name(0, "source"), dst = p.Name(target, "linked");
+    auto stale = p.Call(0, {Op::Create, kRoot, src, 0, "old"}).entries.at(0).inode;
+    p.Call(0, {Op::Unlink, kRoot, src});
+    auto live = p.Call(0, {Op::Create, kRoot, src, 0, "live"}).entries.at(0).inode;
+    auto guard = [&](Inode id, kytestore_status_t status) {
+      p.Call(0, {Op::Coordinate, kRoot, "", id, EncodeRequest({Op::Link, kRoot, src, kRoot, dst})}, status);
+    };
+    guard(stale, KYTESTORE_CONFLICT);
+    p.Call(target, {Op::Lookup, kRoot, dst}, KYTESTORE_NOT_FOUND);
+    CHECK(p.Call(0, {Op::Lookup, kRoot, src}).entries.at(0).nlink == 1);
+    guard(live, KYTESTORE_OK);
+    guard(live, KYTESTORE_ALREADY_EXISTS);
+    p.Restart();
+    CHECK(p.Call(target, {Op::Lookup, kRoot, dst}).entries.at(0).inode == live);
+    CHECK(p.Call(0, {Op::Lookup, kRoot, src}).entries.at(0).nlink == 2);
+  }
+}
 static void LastLink() {
   DirectoryPair p;
   auto original = p.Name(0, "original"), alias = p.Name(1, "alias");
@@ -350,6 +370,7 @@ int main() {
   LateConfirmation();
   ResumeWalk();
   LastLink();
+  GuardedLink();
   ManyFrozenDirectories();
   ReplayValidation();
   ReplaceDirectory();

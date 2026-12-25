@@ -24,6 +24,7 @@ struct Owner {
     Request wire;
     CHECK(DecodeRequest(EncodeRequest(r), wire));
     Reply out;
+    wire.sender = r.sender;  // Membership is carried by the RPC envelope, never the operation bytes.
     fs->Attach(wire);
     auto s = fs->Apply(wire, out);
     if (s.code != expected)

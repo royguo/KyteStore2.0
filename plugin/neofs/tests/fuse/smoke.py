@@ -8,11 +8,13 @@ import time
 
 
 @contextmanager
-def mounted(binary, address, work, env, phase, name, immutable=False):
+def mounted(binary, address, work, env, phase, name, immutable=False, allow_other=False, *, crash=False):
     directory = work / name
     directory.mkdir(exist_ok=True)
     target = f"~/{name}" if phase == "write" else str(directory)
     args = [binary, f"--coordinator={address}", "--cpus=2", "--memory-mib=256", f"--mount-target={target}"]
+    if allow_other:
+        args.append("--allow-other=true")
     if immutable:
         args.append("--immutable-dataset=true")
     with (work / f"mount-{phase}.log").open("w") as output:
@@ -24,6 +26,13 @@ def mounted(binary, address, work, env, phase, name, immutable=False):
                     raise RuntimeError("NeoFS mount failed. Check /dev/fuse and fusermount3 permissions.")
                 time.sleep(.05)
             yield directory
+            if crash:
+                # Keep the test's file description open while the FUSE
+                # process disappears. No FLUSH or RELEASE can reach NM.
+                proc.kill()
+                proc.wait(timeout=10)
+                subprocess.run(["fusermount3", "-uz", directory], check=True, timeout=15)
+                return
             subprocess.run(["fusermount3", "-u", directory], check=True, timeout=15)
             if proc.wait(timeout=15) != 0:
                 raise RuntimeError("mount process failed during shutdown")
@@ -41,6 +50,10 @@ def mounted(binary, address, work, env, phase, name, immutable=False):
 
 def check_mount(binary, probe, address, work, env):
     from page_cache import check_local, check_remote
+    from mapped_write import check_mapped_writes
+    from locking import check_concurrent_append, check_locks
+    from attributes import check_attributes, check_namespace_metadata, verify_attributes
+    from sparse import check_sparse
 
     def check(phase, target):
         subprocess.run([probe, phase, target], check=True, timeout=90, env=env)
@@ -53,6 +66,14 @@ def check_mount(binary, probe, address, work, env):
                 check_local(directory)
                 with mounted(binary, address, work, env, "other", "other") as peer:
                     check_remote(directory, peer, lambda path: check("rewrite", path))
+                    check_attributes(directory, peer)
+                    check_namespace_metadata(directory, peer)
+                    check_locks(directory, peer)
+                    check_concurrent_append(directory, peer)
+                    check_mapped_writes(directory, peer)
+                    check_sparse(directory, peer)
+            if phase == "remount":
+                verify_attributes(directory)
     check("verify", address)
 
 

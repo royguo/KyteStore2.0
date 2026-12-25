@@ -24,7 +24,11 @@ Status NamespacePlan::Parse(const Request& request, uint16_t count) {
   // Only a guarded CreateOrReplace may attach admission flags to an
   // exact replace. Older coordinators reject nonzero edit.limit.
   admission_ = 0;
-  if (edit.op == Op::Replace && edit.limit) {
+  if (edit.op == Op::Link && request.destination) {
+    expected_ = request.destination;
+    if (!Sequence(expected_) || !ValidDirectory(expected_, count) || IsStriped(expected_))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+  } else if (edit.op == Op::Replace && edit.limit) {
     expected_ = request.destination;
     if (!Sequence(expected_) || !ValidDirectory(expected_, count) || IsStriped(expected_) ||
         (edit.limit != kOpenReplace && edit.limit != (kOpenReplace | kOpenSingleWriter)))

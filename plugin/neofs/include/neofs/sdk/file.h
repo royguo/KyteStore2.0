@@ -20,6 +20,14 @@ class FileHandle {
 };
 
 enum class FileAccess { kReadWrite, kReadOnly, kWriteOnly };
+// Allocation is logical. NeoFS never promises reserved physical space.
+enum class RangeMode : uint32_t {
+  kExtend = 1,    // Grow through the end of the range without overwriting existing data.
+  kKeepSize,      // Check the writable handle and leave EOF unchanged.
+  kPunchHole,     // Release covered blocks and keep EOF.
+  kZeroRange,     // Replace the range with zeros and grow as needed.
+  kZeroKeepSize,  // Zero only the intersection with the current file.
+};
 // A writer lease protects one inode across all names. Readers never conflict.
 enum class WriterMode { kShared, kExclusive };
 
@@ -60,6 +68,7 @@ struct OpenOptions {
   bool truncate = false;                       // Set the size to zero in the same edit as a writable open.
   bool append = false;  // Sequential Write uses the owner's current EOF. PWrite stays positioned.
   WriterMode writer_mode = WriterMode::kShared;  // kExclusive requires write access and excludes all other writers.
+  CreationAttributes attributes{};  // Optional initial metadata for exclusive create. Applied in the same edit.
 };
 
 struct ReadRange {

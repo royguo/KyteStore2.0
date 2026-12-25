@@ -1,4 +1,6 @@
+#include <fcntl.h>
 #include <linux/fs.h>
+#include <sys/sysmacros.h>
 
 #include "adapters/posix/attributes.h"
 #include "callbacks.h"
@@ -10,37 +12,77 @@ using sdk::posix::Errno;
 // All entry operations return one lookup reference. Bind a directory from
 // the same reply, without looking its name up again after creation.
 enum class EntryOp { Lookup, MakeDir, MakeFile, Symlink };
-static void ResolveEntry(fuse_req_t req, fuse_ino_t parent, const char* name, EntryOp op,
-                         std::string_view target = {}) {
+static void ResolveEntry(fuse_req_t req, fuse_ino_t parent, const char* name, EntryOp op, std::string_view target = {},
+                         mode_t mode = 0, sdk::SpecialNode special = {}) {
+  if (std::string_view(name).size() > 255) return (void)fuse_reply_err(req, ENAMETOOLONG);
   auto& mount = State(req);
   auto it = mount.nodes.find(parent);
   if (it == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
   const auto& directory = it->second.directory;
   FileInfo info;
   DirectoryHandle child;
+  sdk::InodeAttributes fields;
+  auto* extra = op == EntryOp::Lookup && mount.inode_attributes ? &fields : nullptr;
   sdk::Status status;
   switch (op) {
     case EntryOp::Symlink:
-      status = mount.client.Symlink(target, directory, name, info);
+      status = mount.client.Symlink(target, directory, name, info, Creation(req, 0777));
       break;
     case EntryOp::Lookup:
-      status = mount.client.Stat(directory, name, info, child);
+      status = mount.client.Stat(directory, name, info, child, extra);
       break;
-    case EntryOp::MakeDir:
-      status = mount.client.Mkdir(directory, name, info, child);
+    case EntryOp::MakeDir: {
+      sdk::DirectoryOptions options;
+      options.attributes = Creation(req, mode);
+      status = mount.client.Mkdir(directory, name, info, child, options);
       break;
-    case EntryOp::MakeFile:
-      status = mount.client.CreateFile(directory, name, info);
+    }
+    case EntryOp::MakeFile: {
+      if (special.Valid()) {
+        status = mount.client.MakeNode(directory, name, special, Creation(req, mode), info);
+        break;
+      }
+      File temp(mount.client);
+      int error = temp.Create(directory, name, O_WRONLY, Creation(req, mode));
+      if (!error) error = temp.Stat(info);
+      if (!error) error = temp.Close();
+      if (error) return (void)fuse_reply_err(req, error);
+      info.name = name;
       break;
+    }
   }
   if (!status.ok()) return (void)fuse_reply_err(req, Errno(status));
   auto entry = Entry(info, mount.MetadataTTL());
+  if (int e = CompleteStat(mount, entry.attr, extra)) return (void)fuse_reply_err(req, e);
   mount.Remember(info, parent, child);
   if (fuse_reply_entry(req, &entry) != 0) mount.Forget(info.inode, 1);
 }
 static void Lookup(fuse_req_t req, fuse_ino_t parent, const char* name) {
   ++State(req).lookups;
   ResolveEntry(req, parent, name, EntryOp::Lookup);
+}
+static void Link(fuse_req_t req, fuse_ino_t id, fuse_ino_t parent, const char* name) {
+  auto& mount = State(req);
+  auto from = mount.nodes.find(id), to = mount.nodes.find(parent);
+  if (from == mount.nodes.end() || to == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
+  const Node& node = from->second;
+  if (node.directory != DirectoryHandle{}) return (void)fuse_reply_err(req, EPERM);
+  const auto& dest = to->second.directory;
+  auto status = mount.client.Link(node.parent, node.name, dest, name, id);
+  if (!status.ok()) {
+    if (status.code == KYTESTORE_CONFLICT) return (void)fuse_reply_err(req, ESTALE);
+    return (void)fuse_reply_err(req, Errno(status));
+  }
+  // A different mount may have already replaced this new name. Never
+  // attribute a different inode to the kernel's original lookup.
+  FileInfo info;
+  status = mount.client.Stat(dest, name, info);
+  if (!status.ok()) return (void)fuse_reply_err(req, Errno(status));
+  if (info.inode != id) return (void)fuse_reply_err(req, ESTALE);
+  auto entry = Entry(info, mount.MetadataTTL());
+  if (int e = CompleteStat(mount, entry.attr)) return (void)fuse_reply_err(req, e);
+  mount.Remember(info, parent);
+  if (fuse_reply_entry(req, &entry) != 0) mount.Forget(id, 1);
 }
 static void Symlink(fuse_req_t req, const char* target, fuse_ino_t parent, const char* name) {
   if (std::string_view(target).size() > sdk::kMaxSymlinkBytes) return (void)fuse_reply_err(req, ENAMETOOLONG);
@@ -55,15 +97,35 @@ static void ReadLink(fuse_req_t req, fuse_ino_t id) {
   if (!s.ok()) return (void)fuse_reply_err(req, Errno(s));
   fuse_reply_readlink(req, target.c_str());
 }
-static void MakeDir(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t) {
-  ResolveEntry(req, parent, name, EntryOp::MakeDir);
+static void MakeDir(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode) {
+  ResolveEntry(req, parent, name, EntryOp::MakeDir, {}, mode);
 }
-static void MakeNode(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, dev_t) {
-  if (!S_ISREG(mode)) return (void)fuse_reply_err(req, EOPNOTSUPP);
-  ResolveEntry(req, parent, name, EntryOp::MakeFile);
+static void MakeNode(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, dev_t device) {
+  using sdk::NodeKind;
+  sdk::SpecialNode special;
+  switch (mode & S_IFMT) {
+    case S_IFREG:
+      break;
+    case S_IFIFO:
+      special.kind = NodeKind::kFifo;
+      break;
+    case S_IFSOCK:
+      special.kind = NodeKind::kSocket;
+      break;
+    case S_IFBLK:
+    case S_IFCHR:
+      if (major(device) > 4095 || minor(device) > 1048575) return (void)fuse_reply_err(req, EINVAL);
+      special.kind = S_ISBLK(mode) ? NodeKind::kBlock : NodeKind::kCharacter;
+      special.device = (major(device) << 20) | minor(device);
+      break;
+    default:
+      return (void)fuse_reply_err(req, EOPNOTSUPP);
+  }
+  ResolveEntry(req, parent, name, EntryOp::MakeFile, {}, mode, special);
 }
 
 static void Unlink(fuse_req_t req, fuse_ino_t parent, const char* name) {
+  if (std::string_view(name).size() > 255) return (void)fuse_reply_err(req, ENAMETOOLONG);
   auto& mount = State(req);
   auto it = mount.nodes.find(parent);
   if (it == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
@@ -84,6 +146,7 @@ static int DirectoryError(Mount& mount, const DirectoryHandle& parent, const cha
   return EBUSY;
 }
 static void RemoveDir(fuse_req_t req, fuse_ino_t parent, const char* name) {
+  if (std::string_view(name).size() > 255) return (void)fuse_reply_err(req, ENAMETOOLONG);
   auto& mount = State(req);
   auto it = mount.nodes.find(parent);
   if (it == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
@@ -171,7 +234,9 @@ static void ReadDir(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fu
         }
         dir.pending = FileInfo{dir.offset ? ".." : ".", dir.offset ? dir.parent : id, true};
       } else {
-        auto status = mount.client.ReadDir(dir.stream, dir.pending, dir.child);
+        dir.fields.reset();
+        auto* fields = Plus && mount.inode_attributes ? &dir.fields.emplace() : nullptr;
+        auto status = mount.client.ReadDir(dir.stream, dir.pending, dir.child, fields);
         if (!status.ok()) return (void)fuse_reply_err(req, Errno(status));
         if (!dir.pending) break;
       }
@@ -180,9 +245,13 @@ static void ReadDir(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fu
       const auto& item = *dir.pending;
       auto entry = Entry(item, mount.MetadataTTL());
       size_t n;
-      if constexpr (Plus)
+      if constexpr (Plus) {
+        if (dir.offset >= 2) {
+          if (int e = CompleteStat(mount, entry.attr, dir.fields ? &*dir.fields : nullptr))
+            return (void)fuse_reply_err(req, e);
+        }
         n = fuse_add_direntry_plus(req, buffer.data() + used, size - used, item.name.c_str(), &entry, dir.offset + 1);
-      else
+      } else
         n = fuse_add_direntry(req, buffer.data() + used, size - used, item.name.c_str(), &entry.attr, dir.offset + 1);
       if (n > size - used) break;
       if (Plus && dir.offset >= 2) refs.Remember(item, id, dir);
@@ -210,6 +279,7 @@ void InstallDirectoryOps(fuse_lowlevel_ops& ops) {
   ops.symlink = Request<Symlink>::Run;
   ops.readlink = Request<ReadLink>::Run;
   ops.lookup = Request<Lookup>::Run;
+  ops.link = Request<Link>::Run;
   ops.mknod = Request<MakeNode>::Run;
   ops.mkdir = Request<MakeDir>::Run;
   ops.unlink = Request<Unlink>::Run;

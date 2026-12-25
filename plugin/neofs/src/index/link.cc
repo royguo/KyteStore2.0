@@ -12,6 +12,7 @@ Status FileSystem::AddLink(Tables& t, Inode id) {
   if (!s.ok()) return s;
   if (!file.nlink) return Error(KYTESTORE_CONFLICT);
   if (file.nlink == UINT32_MAX) return Error(KYTESTORE_METADATA_LIMIT_EXCEEDED);
+  if (auto status = TouchLinks(t, id); !status.ok()) return status;
   ++file.nlink;
   return files.Store(id, file);
 }

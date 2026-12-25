@@ -1,6 +1,9 @@
 #include <future>
+#include <random>
 
 #include "../owner.h"
+#include "format/attributes.h"
+#include "index/advisory_locks.h"
 #include "runtime.h"
 #include "sdk/lease/recovery.h"
 #include "sdk/lease/token_renewal.h"
@@ -17,6 +20,270 @@ static OpenToken OpenLease(Owner& owner, uint32_t flags) {
   OpenToken handle;
   CHECK(DecodeHandle(owner.Call({Op::OpenFile, kRoot, "file", 0, {}, flags}).data, handle));
   return handle;
+}
+
+static void LockIntervals() {
+  using locks::Grant;
+  using sdk::AdvisoryLock;
+  using sdk::LockType;
+  locks::Grants held;
+  // Check the interval implementation against a byte-by-byte model.
+  std::mt19937 random(5771);
+  LockType model[5][64]{};
+  for (int step = 0; step < 3000; ++step) {
+    auto who = random() % 5;
+    auto first = random() % 64, last = random() % 64;
+    if (first > last) std::swap(first, last);
+    auto type = static_cast<LockType>(random() % 3);
+    Grant g{who + 1, who + 10, {type, false, 50, first, last, 100}};
+    bool blocked = false;
+    for (size_t i = 0; i < 5; ++i) {
+      if (i == who || type == LockType::kUnlock) continue;
+      for (size_t b = first; b <= last; ++b)
+        blocked |= model[i][b] != LockType::kUnlock && (type == LockType::kWrite || model[i][b] == LockType::kWrite);
+    }
+    CHECK(bool(held.Conflict(g)) == blocked);
+    if (blocked) continue;
+    CHECK(held.Apply(g));
+    for (size_t b = first; b <= last; ++b) model[who][b] = type;
+    if (!held.Rows().empty()) {
+      locks::Grants restored;
+      CHECK(restored.Restore(held.Encode()) && restored.Rows() == held.Rows());
+    }
+    for (size_t i = 0; i < 5; ++i) {
+      for (size_t b = 0; b < 64; ++b) {
+        auto actual = LockType::kUnlock;
+        for (auto& grant : held.Rows())
+          if (grant.peer == i + 1 && grant.range.first <= b && b <= grant.range.last) {
+            CHECK(actual == LockType::kUnlock);
+            actual = grant.range.type;
+          }
+        CHECK(actual == model[i][b]);
+      }
+    }
+  }
+  locks::Grants full;
+  for (size_t i = 0; i < locks::Grants::kLimit; ++i)
+    CHECK(full.Apply({1, 2, {LockType::kRead, false, 4, 2 * i, 2 * i}}));
+  auto original = full.Encode();
+  CHECK(!full.Apply({1, 2, {LockType::kRead, false, 4, 999, INT64_MAX}}));
+  CHECK(full.Encode() == original && original.size() == MetadataLimit(kFileLocks));
+  CHECK(!full.Restore(original.substr(0, original.size() - 1)) && !full.Restore(original + "z"));
+  CHECK(full.Apply({1, 2, {LockType::kWrite, false, 4}}) && full.Rows().size() == 1);
+}
+
+// The LTP record-lock workload opens one description per process. The
+// parent and a hundred children must be able to hold compatible read locks
+// concurrently, including across a cold restart of the inode owner.
+static void SharedLockFanout() {
+  Owner o;
+  using sdk::LockType;
+  auto writer = OpenLease(o, kOpenCreate);
+  auto record = [&](OpenToken file, uint64_t owner, LockType type, kytestore_status_t code) {
+    auto r = ByLease(file, Op::SetLock, locks::Encode({type, false, owner, 0, INT64_MAX}));
+    r.sender = 1;
+    o.Call(r, code);
+  };
+  std::vector<OpenToken> pins;
+  for (size_t i = 0; i <= 100; ++i) {
+    pins.push_back(OpenLease(o, kOpenReader));
+    record(pins.back(), i + 1, LockType::kRead, KYTESTORE_OK);
+  }
+  o.Restart();
+  record(writer, 500, LockType::kWrite, KYTESTORE_CONFLICT);
+  for (size_t i = 1; i < pins.size(); ++i) o.Call(ByLease(pins[i], Op::CloseFile));
+  record(writer, 500, LockType::kWrite, KYTESTORE_CONFLICT);
+  o.Call(ByLease(pins.front(), Op::CloseFile));
+  record(writer, 500, LockType::kWrite, KYTESTORE_OK);
+  o.Call(ByLease(writer, Op::CloseFile));
+  o.Restart();
+}
+
+static void AdvisoryLocks() {
+  using sdk::AdvisoryLock;
+  using sdk::LockType;
+  Owner o;
+  const auto a = OpenLease(o, kOpenCreate);
+  const auto b = OpenLease(o, 0);
+  const auto reader = OpenLease(o, kOpenReader);
+  auto operation = [&](OpenToken h, uint64_t peer, const AdvisoryLock& lock, Op op,
+                       kytestore_status_t expected = KYTESTORE_OK) {
+    auto r = ByLease(h, op, locks::Encode(lock));
+    r.sender = peer;
+    return o.Call(r, expected);
+  };
+  AdvisoryLock first{LockType::kWrite, false, 11, 0, 999, 11};
+  AdvisoryLock shared{LockType::kRead, false, 11, 300, 399, 20};
+  const AdvisoryLock exclusive{LockType::kWrite, true};
+  operation(a, 1, first, Op::SetLock);
+  operation(a, 1, exclusive, Op::SetLock);
+  operation(reader, 2, first, Op::SetLock, KYTESTORE_INVALID_ARGUMENT);
+  operation(reader, 2, shared, Op::SetLock, KYTESTORE_CONFLICT);
+  o.Restart();
+  operation(b, 2, exclusive, Op::SetLock, KYTESTORE_CONFLICT);
+  AdvisoryLock conflict;
+  CHECK(locks::Decode(operation(b, 2, shared, Op::GetLock).data, conflict));
+  CHECK(conflict.type == LockType::kWrite && conflict.pid == 11 && conflict.last == 999);
+  auto unlock = shared;
+  unlock.type = LockType::kUnlock;
+  operation(b, 1, unlock, Op::SetLock);
+  operation(reader, 2, shared, Op::SetLock);
+  operation(b, 2, shared, Op::SetLock);
+  operation(a, 1, first, Op::SetLock, KYTESTORE_CONFLICT);
+  shared.last = 400;
+  operation(b, 2, shared, Op::SetLock, KYTESTORE_CONFLICT);
+  o.Call({Op::Unlink, kRoot, "file"});
+  o.Call(ByLease(a, Op::CloseFile));
+  operation(a, 1, exclusive, Op::SetLock, KYTESTORE_CLOSED);
+  operation(reader, 2, exclusive, Op::SetLock);
+  o.Restart();
+  operation(b, 2, exclusive, Op::SetLock, KYTESTORE_CONFLICT);
+  o.now += sdk::kFileLeaseMs / 2;
+  o.Call(ByLease(b, Op::RenewFile));
+  o.now += sdk::kFileLeaseMs / 2;
+  operation(b, 2, exclusive, Op::SetLock);
+  o.Call(ByLease(b, Op::CloseFile));
+  o.now += sdk::kFileLeaseMs;
+  o.Call({Op::Maintain});
+  o.Restart();
+}
+
+static void AttributeEdits() {
+  using sdk::AttributeChange;
+  using sdk::AttributeOp;
+  Owner o;
+  const sdk::CreationAttributes owner{0640, 1000, 1001};
+  OpenToken h;
+  const auto raw = attributes::Creation(owner);
+  CHECK(DecodeHandle(o.Call({Op::OpenFile, kRoot, "file", 0, raw, kOpenCreate | kOpenExclusive}).data, h));
+  auto request = [](Inode id, std::string bytes = {}) {
+    Request r{bytes.empty() ? Op::GetAttributes : Op::SetAttributes, id, "_", 0, std::move(bytes)};
+    r.direct = true;
+    return r;
+  };
+  auto get = [&](Inode id) {
+    sdk::InodeAttributes a;
+    CHECK(attributes::DecodeReply(o.Call(request(id)).data, a));
+    return a;
+  };
+  auto edit = [&](Inode id, const AttributeChange& c, kytestore_status_t expected = KYTESTORE_OK) {
+    o.Call(request(id, attributes::Encode(c)), expected);
+  };
+  auto image = get(h.inode);
+  CHECK(image.owner == owner);
+  o.Call({Op::Link, kRoot, "file", kRoot, "alias"});
+  o.Call({Op::OpenFile, kRoot, "file", 0, attributes::Creation({0600, 4, 5}), kOpenCreate | kOpenExclusive},
+         KYTESTORE_ALREADY_EXISTS);
+  CHECK(get(o.Stat("alias").inode) == image);
+  AttributeChange patch;
+  patch.owner.mode = 0701;
+  patch.access_time_ms = 123;
+  patch.modification_time_ms = 456;
+  edit(h.inode, patch);
+  CHECK(o.Stat("alias").modification_time_ms == 456);
+  AttributeChange tag;
+  tag.op = AttributeOp::kCreate;
+  tag.name = "user.binary";
+  tag.value.assign("a\0b", 3);
+  edit(h.inode, tag);
+  edit(h.inode, tag, KYTESTORE_ALREADY_EXISTS);
+  o.Restart();
+  auto after = get(h.inode);
+  CHECK(after.owner.uid == 1000 && after.owner.gid == 1001 && after.owner.mode == 0701);
+  CHECK(after.access_time_ms == 123 && after.extended.at(tag.name) == tag.value);
+  // Both name and descriptor lookups must return the same owner snapshot
+  // in a single reply. Large xattr values never accompany ordinary stat.
+  for (auto read : {Request{Op::StatNode, kRoot, "alias"}, ByLease(h, Op::StatNode)}) {
+    auto result = o.Call(read);
+    CHECK(result.entries.size() == 1 && result.entries[0].inode == h.inode);
+    sdk::InodeAttributes header;
+    CHECK(attributes::DecodeReply(result.data, header));
+    CHECK(header.owner == after.owner && header.access_time_ms == 123 && header.extended.empty());
+  }
+  // The ordinary list retains its original budget and reply. READDIRPLUS
+  // emits one aligned projection per entry and never transmits the xattr.
+  Request list{Op::List, kRoot, "", 0, {}, 2};
+  CHECK(o.Call(list).data.empty());
+  list.limit |= kListWithAttributes;
+  auto page = o.Call(list);
+  CHECK(page.entries.size() == 2 && !page.more);
+  Decoder headers(page.data);
+  for (const auto& e : page.entries) {
+    sdk::InodeAttributes header;
+    CHECK(attributes::DecodeReply(headers.String(kMaxFileBytes), header));
+    CHECK(e.inode == h.inode && header.owner == after.owner && header.extended.empty());
+  }
+  CHECK(headers.Done());
+  list.limit = kListWithAttributes | 1;
+  CHECK(o.Call(list).more);
+  list.limit = kListWithAttributes;
+  o.Call(list, KYTESTORE_INVALID_ARGUMENT);
+  list.limit |= kMaxList + 1;
+  o.Call(list, KYTESTORE_INVALID_ARGUMENT);
+  o.Call({Op::StatNode, kRoot, "missing"}, KYTESTORE_NOT_FOUND);
+  o.Call({Op::StatNode, kRoot, "alias", 0, "payload"}, KYTESTORE_INVALID_ARGUMENT);
+  tag.op = AttributeOp::kReplace;
+  tag.value.resize(attributes::kMaxBytes, 'x');
+  edit(h.inode, tag, KYTESTORE_METADATA_LIMIT_EXCEEDED);
+  CHECK(get(h.inode) == after);
+  tag.value.clear();
+  tag.name = "trusted.bad";
+  edit(h.inode, tag, KYTESTORE_INVALID_ARGUMENT);
+  tag.name = "user.bad";
+  edit(h.inode, tag, KYTESTORE_NOT_FOUND);
+  tag.name = "user.binary";
+  edit(h.inode, tag);
+  CHECK(get(h.inode).extended.at(tag.name).empty());
+  tag.op = AttributeOp::kRemove;
+  o.Call({Op::Unlink, kRoot, "file"});
+  o.Call({Op::Unlink, kRoot, "alias"});
+  edit(h.inode, tag);
+  edit(h.inode, tag, KYTESTORE_NOT_FOUND);
+  o.Call(ByLease(h, Op::CloseFile));
+  o.Call(request(h.inode), KYTESTORE_NOT_FOUND);
+
+  for (auto op : {Op::Mkdir, Op::MkdirStriped}) {
+    auto id = o.Call({op, kRoot, "dir", 0, raw}).entries.front().inode;
+    CHECK(get(id).owner == owner);
+    CHECK(get(kRoot).subdirectories == 1 && get(id).subdirectories == 0);
+    o.Call({Op::Mkdir, id, "child"});
+    CHECK(get(id).subdirectories == 1);
+    edit(id, patch);
+    o.Restart();
+    CHECK(get(id).subdirectories == 1 && get(kRoot).subdirectories == 1);
+    o.Call({Op::Rmdir, id, "child"});
+    CHECK(get(id).subdirectories == 0);
+    CHECK(get(id).access_time_ms == 123);
+    // Striped removal requires the directory transaction coordinator.
+    if (IsStriped(id)) {
+      o.Call({Op::Rmdir, kRoot, "dir"}, KYTESTORE_UNSUPPORTED);
+      CHECK(get(id).owner.mode == 0701);
+      continue;
+    }
+    o.Call({Op::Rmdir, kRoot, "dir"});
+    o.Call(request(id), KYTESTORE_NOT_FOUND);
+  }
+  edit(kRoot, patch);
+  CHECK(get(kRoot).directory_time_ms == 456);
+  auto invalid = request(kRoot);
+  invalid.direct = false;
+  o.Call(invalid, KYTESTORE_INVALID_ARGUMENT);
+  invalid = request(h.inode);
+  CHECK(!Validate(invalid, 1, 2).ok());
+  auto bytes = attributes::Encode(after);
+  for (size_t n = 0; n < bytes.size(); ++n) CHECK(!attributes::Decode(std::string_view(bytes).substr(0, n), image));
+  CHECK(!attributes::Decode(bytes + "x", image));
+  auto observed = attributes::EncodeReply(after, 31);
+  for (size_t n = 0; n < observed.size(); ++n)
+    CHECK(!attributes::DecodeReply(std::string_view(observed).substr(0, n), image));
+  CHECK(attributes::DecodeReply(observed, image) && image.subdirectories == 31);
+  CHECK(attributes::Encode(image) == bytes);
+  Owner legacy;
+  legacy.config.inode_attributes = false;
+  legacy.Restart();
+  legacy.Call(request(kRoot), KYTESTORE_UNSUPPORTED);
+  legacy.Call({Op::Mkdir, kRoot, "legacy", 0, raw}, KYTESTORE_UNSUPPORTED);
+  legacy.Call({Op::Lookup, kRoot, "legacy"}, KYTESTORE_NOT_FOUND);
 }
 
 static void WriterAdmission() {
@@ -304,6 +571,73 @@ static void WriterGrouping() {
   o.Call({Op::Truncate, kRoot, "file"}, KYTESTORE_BUSY);
 }
 
+static void SparseAllocation() {
+  using sdk::RangeMode;
+  Owner o;
+  o.Call({Op::Create, kRoot, "file", 0, "tiny"});
+  auto h = OpenLease(o, 0);
+  auto change = [&](uint64_t at, uint64_t length, RangeMode mode) {
+    Request r = ByLease(h, Op::AllocateRange, WriteOffset(length));
+    r.destination = at;
+    r.limit = static_cast<uint32_t>(mode);
+    return r;
+  };
+  auto read = [&] {
+    Request r = ByLease(h, Op::PRead);
+    r.limit = kMaxRangeBytes;
+    return o.Call(r).data;
+  };
+  CHECK(!ValidAllocation(0, 0, RangeMode::kPunchHole));
+  CHECK(!ValidAllocation(INT64_MAX - 1, 2, RangeMode::kZeroRange));
+  auto cmd = change(1, 2, RangeMode::kPunchHole);
+  auto bad = cmd;
+  bad.token |= kReadOnlyPin;
+  CHECK(!Validate(bad, 0, 1).ok());
+  bad = cmd;
+  bad.data.pop_back();
+  CHECK(!Validate(bad, 0, 1).ok());
+  bad = cmd;
+  bad.direct = false;
+  CHECK(!Validate(bad, 0, 1).ok());
+  bad = cmd;
+  bad.limit = UINT32_MAX;
+  CHECK(!Validate(bad, 0, 1).ok());
+  o.Call(cmd);
+  CHECK(read() == std::string("t\0\0y", 4));
+  o.Call(change(0, 100, RangeMode::kPunchHole));
+  CHECK(read() == std::string(4, 0));
+
+  std::mt19937 random(5767);
+  std::string image(4, 0);
+  for (size_t i = 0; i < 220; ++i) {
+    const auto at = random() % 65000, n = random() % 16384 + 1;
+    const auto end = at + n;
+    if (i % 3 == 0) {
+      std::string data(n, char(i + 1));
+      Request r = ByLease(h, Op::PWrite, data);
+      r.destination = at;
+      o.Call(r);
+      if (end > image.size()) image.resize(end);
+      image.replace(at, n, data);
+    } else {
+      auto mode = static_cast<RangeMode>(1 + random() % 5);
+      o.Call(change(at, n, mode));
+      if ((mode == RangeMode::kExtend || mode == RangeMode::kZeroRange) && image.size() < end) image.resize(end);
+      if (mode >= RangeMode::kPunchHole && at < image.size())
+        std::fill(image.begin() + at, image.begin() + std::min<size_t>(end, image.size()), 0);
+    }
+    if (i % 29 == 0) o.Restart();
+    CHECK(read() == image);
+  }
+  // A huge sparse hole requires no buffer proportional to its length.
+  o.Call(change(0, 1ull << 40, RangeMode::kExtend));
+  o.Call(change(0, 1ull << 40, RangeMode::kPunchHole));
+  o.Restart();
+  CHECK(o.Stat("file").size == (1ull << 40) && read() == std::string(kMaxRangeBytes, 0));
+  o.Call(ByLease(h, Op::CloseFile));
+  o.Call(cmd, KYTESTORE_CLOSED);
+}
+
 static void AppendOpenAndShrink() {
   Owner o;
   o.Call({Op::Create, kRoot, "data", 0, "12345"});
@@ -579,6 +913,10 @@ static void Renewal() {
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::LockIntervals();
+  neofs::test::AdvisoryLocks();
+  neofs::test::SharedLockFanout();
+  neofs::test::AttributeEdits();
   neofs::test::WriterAdmission();
   neofs::test::WriterExpiry();
   neofs::test::WriterRecovery();
@@ -587,6 +925,7 @@ int main() {
   neofs::test::ConcurrentRecoveries();
   neofs::test::WriterGrouping();
   neofs::test::AppendOpenAndShrink();
+  neofs::test::SparseAllocation();
   neofs::test::ReplacementAndGuards();
   neofs::test::TimeEncoding();
   neofs::test::TimesAndReplay();

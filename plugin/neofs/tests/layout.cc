@@ -290,8 +290,8 @@ static void Superblock() {
   CHECK(format::Decode(format::Encode(bad), identity, 9, got).code == KYTESTORE_UNSUPPORTED);
   for (size_t offset : {6, 7, 8}) {
     auto incompatible = bytes;
-    // Bit zero of the feature mask now selects symbolic links.
-    incompatible[offset] ^= offset == 8 ? 2 : 1;
+    // Bits zero and one select symbolic links and inode attributes.
+    incompatible[offset] ^= offset == 8 ? 4 : 1;
     CHECK(format::Decode(incompatible, identity, 9, got).code == KYTESTORE_UNSUPPORTED);
   }
   for (unsigned i = 0; i < 6; ++i) {

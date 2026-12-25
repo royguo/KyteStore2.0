@@ -3,6 +3,8 @@
 #include <algorithm>
 
 #include "codec.h"
+#include "format/advisory_lock.h"
+#include "format/attributes.h"
 
 namespace neofs {
 static constexpr uint32_t kWire = 0x1a4f454e;  // NEO, version 26 includes inode timestamps.
@@ -204,14 +206,66 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
       r.op > kLastOperation)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.locate && !CanLocate(r.op)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.op == Op::DirectoryActivity) {
+    if (!r.direct || !ValidDirectory(r.parent, count) || !IsStriped(r.parent) ||
+        !Placement(r.parent, count).Contains(shard) || r.token || r.name != "_" || r.stripe_count || r.input_size ||
+        r.handle_ranges || r.limit || r.destination || !r.batch.empty() || !r.Bytes().empty())
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (r.op == Op::StatNode) {
+    if (!r.batch.empty() || !r.Bytes().empty() || r.limit > kLookupDirectory || r.destination)
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    auto lookup = r;
+    lookup.op = Op::Lookup;
+    return Validate(lookup, shard, count);
+  }
+  if (r.op == Op::GetLock || r.op == Op::SetLock) {
+    sdk::AdvisoryLock l;
+    if (!r.direct || !ValidHandle({r.parent, r.token}, count) || uint16_t(r.parent) != shard ||
+        (r.token & kSingleWriterToken) || r.name != "_" || r.stripe_count || r.input_size || r.handle_ranges ||
+        r.limit || r.destination || !r.batch.empty() || !locks::Decode(r.Bytes(), l) ||
+        (r.op == Op::GetLock && l.type == sdk::LockType::kUnlock) ||
+        (r.op == Op::SetLock && !l.whole_file && l.type == sdk::LockType::kWrite && (r.token & kReadOnlyPin)))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (r.op == Op::GetAttributes || r.op == Op::SetAttributes) {
+    if (!r.direct || !ValidDirectory(r.parent, count) || (r.parent == kRoot ? 0 : uint16_t(r.parent)) != shard ||
+        r.token || r.name != "_" || r.stripe_count || r.input_size || r.handle_ranges || r.limit || r.destination ||
+        !r.batch.empty() || r.Bytes().size() > attributes::kMaxBytes + attributes::kMaxName + 10 ||
+        ((r.op == Op::GetAttributes) != r.Bytes().empty()))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
+  if (r.op == Op::AllocateRange) {
+    if (!r.direct || !ValidHandle({r.parent, r.token}, count) || static_cast<uint16_t>(r.parent) != shard ||
+        (r.token & kReadOnlyPin) || r.name != "_" || r.stripe_count || r.input_size || r.handle_ranges ||
+        !r.batch.empty() || r.Bytes().size() != sizeof(uint64_t) ||
+        !ValidAllocation(r.destination, Decoder(r.Bytes()).U64(), static_cast<sdk::RangeMode>(r.limit)))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
   if (r.handle_ranges && (r.op != Op::ReadRanges || !r.direct || r.parent != kRoot))
     return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (r.op == Op::MakeNode) {
+    sdk::CreationAttributes owner;
+    sdk::SpecialNode node{static_cast<sdk::NodeKind>(r.limit), static_cast<uint32_t>(r.destination)};
+    if (!ValidName(r.name) || !ValidDirectory(r.parent, count) || r.direct || r.token || r.stripe_count ||
+        !r.batch.empty() || r.input_size || Route(r.parent, r.name, count) != shard || r.limit > UINT8_MAX ||
+        r.destination > UINT32_MAX || !node.Valid() || !attributes::DecodeCreation(r.Bytes(), owner))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    return {};
+  }
   if (r.op == Op::Symlink || r.op == Op::ReadLink) {
-    if (!ValidName(r.name) || !ValidDirectory(r.parent, count) || r.token || r.limit || r.stripe_count ||
+    const bool owner = r.op == Op::Symlink && r.limit == kSymlinkOwner && uint32_t(r.destination >> 32) != UINT32_MAX &&
+                       uint32_t(r.destination) != UINT32_MAX;
+    if (!ValidName(r.name) || !ValidDirectory(r.parent, count) || r.token || (r.limit && !owner) || r.stripe_count ||
         !r.batch.empty() || r.input_size || (!r.direct && Route(r.parent, r.name, count) != shard))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     if (r.op == Op::Symlink)
-      return !r.direct && !r.destination && ValidLinkTarget(r.Bytes()) ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
+      return !r.direct && (owner || !r.destination) && ValidLinkTarget(r.Bytes()) ? Status{}
+                                                                                  : Error(KYTESTORE_INVALID_ARGUMENT);
     if (!r.Bytes().empty() ||
         (r.direct && (!Sequence(r.parent) || IsStriped(r.parent) || static_cast<uint16_t>(r.parent) != shard)))
       return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -325,8 +379,12 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (r.op == Op::OpenFile || r.op == Op::RenewFile || r.op == Op::CloseFile) {
     const bool flags = r.op == Op::OpenFile ? ValidOpenFlags(r.limit, r.direct) : !r.limit;
-    if (!ValidName(r.name) || !ValidDirectory(r.parent, count) || !flags || !r.data.empty() || r.destination ||
-        !r.batch.empty() || r.stripe_count || (!r.direct && Route(r.parent, r.name, count) != shard) ||
+    sdk::CreationAttributes owner;
+    if (!r.Bytes().empty() &&
+        (r.op != Op::OpenFile || !(r.limit & kOpenExclusive) || !attributes::DecodeCreation(r.Bytes(), owner)))
+      return Error(KYTESTORE_INVALID_ARGUMENT);
+    if (!ValidName(r.name) || !ValidDirectory(r.parent, count) || !flags || r.destination || !r.batch.empty() ||
+        r.stripe_count || (!r.direct && Route(r.parent, r.name, count) != shard) ||
         ((r.op == Op::OpenFile) == bool(r.token)))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     return {};
@@ -374,8 +432,8 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return valid && r.name.empty() && r.data.empty() ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
   }
   if (r.op == Op::List) {
-    if (!r.limit || r.limit > kMaxList || (!r.name.empty() && !ValidName(r.name)))
-      return Error(KYTESTORE_INVALID_ARGUMENT);
+    const auto items = r.limit & ~kListWithAttributes;
+    if (!items || items > kMaxList || (!r.name.empty() && !ValidName(r.name))) return Error(KYTESTORE_INVALID_ARGUMENT);
     if (!r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
     if (r.name.empty())
       return Placement(r.parent, count).Contains(shard) ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
@@ -383,6 +441,10 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return Error(KYTESTORE_INVALID_ARGUMENT);
   if (Route(r.parent, r.name, count) != shard) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (HasTargetName(r.op)) return ValidateMoveTarget(r.destination, r.data, shard, count);
+  if ((r.op == Op::Mkdir || r.op == Op::MkdirStriped) && !r.Bytes().empty()) {
+    sdk::CreationAttributes owner;
+    return attributes::DecodeCreation(r.Bytes(), owner) ? Status{} : Error(KYTESTORE_INVALID_ARGUMENT);
+  }
   if ((r.op == Op::Unlink || r.op == Op::Rmdir) && ValidRemovalGuard(r.data, count, r.op == Op::Rmdir)) return {};
   if (r.op != Op::Write && r.op != Op::Create && !r.data.empty()) return Error(KYTESTORE_INVALID_ARGUMENT);
   return r.data.size() > kMaxFileBytes ? Error(KYTESTORE_REQUEST_TOO_LARGE) : Status{};
@@ -550,8 +612,11 @@ bool DecodePeerRequest(std::string_view bytes, Request& r) { return DecodeFrame(
 // The caller validates the row identity. Only a batch may omit an inode.
 static void EncodeAttributes(Encoder& e, const Entry& x) {
   e.U64(x.inode);
-  e.U8(x.symlink ? 2 : x.directory);
-  e.U64(x.size);
+  // Non-data nodes reuse the size slot for the device number. Ordinary
+  // replies retain the original width and encoding.
+  const bool special = x.special.kind != sdk::NodeKind::kNone;
+  e.U8(special ? 2 + static_cast<uint8_t>(x.special.kind) : x.symlink ? 2 : x.directory);
+  e.U64(special ? x.special.device : x.size);
   e.U32(x.nlink);
   e.U64(x.creation_time_ms);
   e.U64(x.modification_time_ms);
@@ -565,7 +630,14 @@ static bool DecodeAttributes(Decoder& d, Entry& x) {
   x.nlink = d.U32();
   x.creation_time_ms = static_cast<int64_t>(d.U64());
   x.modification_time_ms = static_cast<int64_t>(d.U64());
-  return kind <= 2 && x.size <= INT64_MAX && (!x.directory || (!x.size && !x.nlink)) &&
+  x.special = {};
+  if (kind > 2) {
+    if (x.size > UINT32_MAX || !x.nlink || IsStriped(x.inode)) return false;
+    x.special = {static_cast<sdk::NodeKind>(kind - 2), static_cast<uint32_t>(x.size)};
+    if (!x.special.Valid()) return false;
+    x.size = 0;
+  }
+  return x.size <= INT64_MAX && (!x.directory || (!x.size && !x.nlink)) &&
          (!x.symlink || (x.nlink && x.size && x.size <= sdk::kMaxSymlinkBytes && !IsStriped(x.inode))) &&
          x.creation_time_ms >= -1 && x.modification_time_ms >= -1;
 }

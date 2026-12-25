@@ -213,7 +213,7 @@ Status FileSystem::DataRequest(const Request& r, Reply& out, ChangedInodes* publ
       }
       auto s = files.Load(row.inode, file);
       if (!s.ok()) return s;
-      if (file.symlink) return Error(KYTESTORE_UNSUPPORTED);
+      if (file.NonData()) return Error(KYTESTORE_UNSUPPORTED);
       if (ingest && (file.nlink || file.size != slice.offset)) return Error(KYTESTORE_OFFSET_MISMATCH);
       Basis current;
       s = DescribeEdges(files, file, op, row, current);

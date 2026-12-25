@@ -1,6 +1,9 @@
 """Verify cached reopens across NM failure, takeover, failback and cold start."""
 
+import errno
+import fcntl
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,14 +13,50 @@ import time
 from chaos_checks import OUTAGE_SECONDS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fuse"))
+from locking import check_conflict, verify_conflict
 from page_cache import check_failover
 from smoke import mounted
+
+
+def expire_mount(binary, address, work, env, survivor):
+    path = survivor / "interrupted-writer"
+    expected = b"acknowledged-before-mount-loss"
+    path.touch()
+    with path.open("r+b", buffering=0) as observer:
+        with mounted(binary, address, work, env, "lost", "lost", crash=True) as lost:
+            started = time.monotonic()
+            fd = os.open(lost / path.name, os.O_RDWR)
+            check_conflict(fd, observer)
+            assert os.write(fd, expected) == len(expected)
+            os.fsync(fd)
+        try:
+            os.close(fd)
+        except OSError as e:
+            # A disconnected kernel mount can no longer run its flush.
+            if e.errno not in {errno.ENOTCONN, errno.EIO, errno.ENODEV}:
+                raise
+        verify_conflict(observer)
+        for lock in (fcntl.flock, fcntl.lockf):
+            while True:
+                try:
+                    lock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() - started > 95:
+                        raise AssertionError("an expired mount retained its lock")
+                    time.sleep(1)
+            # File leases live for 60s. Allow for the guest's clock skew.
+            assert time.monotonic() - started > 50, "released a still-live lease"
+    assert path.read_bytes() == expected
+    path.unlink()
+    print("TEST crashed mount, retained locks, lease expiry, data intact PASS", flush=True)
 
 
 def exercise_mounts(binary, address, work, env, transition):
     with mounted(binary, address, work, env, "left", "left") as left:
         with mounted(binary, address, work, env, "right", "right") as right:
             check_failover(left, right, transition)
+            expire_mount(binary, address, work, env, right)
     counters = re.search(r"cache_reuse=(\d+) cache_cold=(\d+)", (work / "mount-right.log").read_text())
     assert counters and min(map(int, counters.groups())) > 0, "test must exercise retention and invalidation"
     print("TEST reader", counters.group(), flush=True)

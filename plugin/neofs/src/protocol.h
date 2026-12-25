@@ -77,9 +77,21 @@ enum class Op : uint8_t {
   PublishData,
   ReleaseData,
   Symlink,
-  ReadLink
+  ReadLink,
+  AllocateRange,
+  GetAttributes,
+  SetAttributes,
+  GetLock,
+  SetLock,
+  MakeNode,
+  StatNode,
+  DirectoryActivity
 };
-inline constexpr auto kLastOperation = Op::ReadLink;
+inline constexpr auto kLastOperation = Op::DirectoryActivity;
+inline bool ValidAllocation(uint64_t offset, uint64_t length, sdk::RangeMode mode) {
+  return length && offset <= INT64_MAX && length <= INT64_MAX - offset && mode >= sdk::RangeMode::kExtend &&
+         mode <= sdk::RangeMode::kZeroKeepSize;
+}
 inline bool DataOperation(Op op) { return op >= Op::AllocateData && op <= Op::ReleaseData; }
 inline bool ValidLinkTarget(std::string_view target) {
   return !target.empty() && target.size() <= sdk::kMaxSymlinkBytes && target.find('\0') == target.npos;
@@ -90,8 +102,12 @@ static_assert(static_cast<uint8_t>(kLastOperation) < kDirectFlag);
 constexpr Op DecodeOperation(uint8_t tag) { return static_cast<Op>(tag & ~kDirectFlag); }
 // Lookup flags in the request limit field. Identity-only requests resolve
 // a path component without an inode fetch or an owner redirect.
+inline constexpr uint32_t kSymlinkOwner = 1;     // Symlink only. Numeric UID and GID occupy the destination slot.
 inline constexpr uint32_t kLookupDirectory = 1;  // Direct directory attributes at its home.
 inline constexpr uint32_t kLookupIdentity = 2;   // Name, inode and type only.
+// Listing flags share the existing item limit. Normal streams pay no extra
+// metadata reads and the server only joins requests with identical flags.
+inline constexpr uint32_t kListWithAttributes = 1u << 31;
 inline constexpr uint32_t kSeekData = 1;
 inline constexpr uint32_t kSeekHole = 2;
 inline constexpr uint32_t kShrinkOnly = 1;  // Truncate rejects extension in the inode owner's edit.
@@ -107,14 +123,15 @@ inline bool WriterLeaseOp(Op op) { return op == Op::GetWriterLease || op == Op::
 inline bool Addressable(Op op) {
   return op == Op::ReadLink || WriterLeaseOp(op) || op == Op::SetTimes || op == Op::SeekExtent || op == Op::OpenFile ||
          op == Op::RenewFile || op == Op::CloseFile || RangeIO(op) || op == Op::Lookup || op == Op::Read ||
-         op == Op::Write;
+         op == Op::Write || op == Op::AllocateRange || op == Op::StatNode;
 }
 inline bool HandleWrite(Op op) { return op == Op::PWrite || op == Op::Append || op == Op::Write || op == Op::Truncate; }
 // The durable mode is reserved for exclusive, block-aligned positioned writes.
 inline constexpr uint32_t kDeferred = 1;
 inline bool Mutates(Op op) {
   return op == Op::Symlink || op == Op::AllocateData || op == Op::ReleaseData || op == Op::PublishData ||
-         (op >= Op::Mkdir && op <= Op::Coordinate) || op == Op::RecoverLease;
+         (op >= Op::Mkdir && op <= Op::Coordinate) || op == Op::RecoverLease || op == Op::AllocateRange ||
+         op == Op::SetAttributes || op == Op::SetLock || op == Op::MakeNode;
 }
 
 // Include changes to attributes returned with range batches. Pure opens
@@ -165,7 +182,9 @@ struct Request {
   uint64_t reader_base = 0;  // Last known reader offset on a mapped miss. Zero requests the fixed proof.
   std::string_view Bytes() const { return frame.data() ? frame : std::string_view(data); }
 };
-inline bool EditsOneFile(const Request& r) { return r.direct && r.token && HandleWrite(r.op); }
+inline bool EditsOneFile(const Request& r) {
+  return r.direct && r.token && (HandleWrite(r.op) || r.op == Op::AllocateRange);
+}
 inline bool CanLocate(Op op) { return op == Op::Read || op == Op::PRead || op == Op::ReadRanges; }
 
 // A fragment of one read. Only complete blocks can carry a contiguous run.

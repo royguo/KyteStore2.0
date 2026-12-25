@@ -43,6 +43,7 @@ struct FilesystemInfo {
       kDefaultRpcMergeFileSizeUpperLimit;  // Largest file in bytes eligible for RPC merging, set at mkfs.
   uint64_t capacity_bytes = 0;             // Advisory logical file byte limit set at mkfs. Zero means unbounded.
   bool symbolic_links = false;             // The immutable superblock permits typed, inode-resident link targets.
+  bool inode_attributes = false;           // Additional per-inode records supported by every owner of this volume.
   bool operator==(const FilesystemInfo&) const = default;
 };
 
@@ -98,6 +99,27 @@ struct ContentSummary {
   uint64_t length = 0;           // Logical file bytes across these names, before replication.
 };
 
+struct CreationAttributes {
+  uint32_t mode = UINT32_MAX;  // Permission bits, including sticky and set-ID bits. UINT32_MAX omits this field.
+  uint32_t uid = UINT32_MAX;   // Numeric user ID. UINT32_MAX keeps the existing or mount default value.
+  uint32_t gid = UINT32_MAX;   // Numeric group ID, with the same sentinel.
+  bool Empty() const { return mode == UINT32_MAX && uid == UINT32_MAX && gid == UINT32_MAX; }
+  bool Complete() const { return mode <= 07777 && uid != UINT32_MAX && gid != UINT32_MAX; }
+  bool operator==(const CreationAttributes&) const = default;
+};
+
+// Special inodes are namespace objects. Data transport for FIFOs and Unix
+// sockets is local to the Linux kernel. Device numbers are metadata only.
+enum class NodeKind : uint8_t { kNone, kFifo, kSocket, kBlock, kCharacter };
+struct SpecialNode {
+  NodeKind kind = NodeKind::kNone;  // Ordinary files, symlinks and directories have kNone.
+  uint32_t device = 0;              // 12-bit major followed by 20-bit minor for device nodes.
+  bool Valid() const {
+    return kind >= NodeKind::kFifo && kind <= NodeKind::kCharacter &&
+           (!device || kind == NodeKind::kBlock || kind == NodeKind::kCharacter);
+  }
+  bool operator==(const SpecialNode&) const = default;
+};
 struct FileInfo {
   static constexpr int64_t access_time_ms = kTimeUnavailable;  // Reading never updates metadata.
   uint64_t BlockSize() const { return inode && !directory ? kDefaultBlockSize : 0; }
@@ -111,8 +133,10 @@ struct FileInfo {
   uint32_t nlink = 0;      // Regular-file names. Zero for directories and handles surviving the last unlink.
   int64_t creation_time_ms = kTimeUnavailable;      // Unix milliseconds. Unavailable on the implicit root.
   int64_t modification_time_ms = kTimeUnavailable;  // Unix milliseconds. Unavailable on striped directories.
-  bool symlink = false;  // The final component is a symbolic link. Size is its target length in bytes.
+  bool symlink = false;   // The final component is a symbolic link. Size is its target length in bytes.
+  SpecialNode special{};  // Node type and device identity for non-data objects.
   void CopyAttributes(const FileInfo& other) {
+    special = other.special;
     symlink = other.symlink;
     size = other.size;
     nlink = other.nlink;

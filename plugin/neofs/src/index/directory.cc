@@ -6,11 +6,12 @@ Status Directory::RequireEmpty(Inode dir) const {
   return first.empty() ? Status{} : Error(KYTESTORE_BUSY);
 }
 Status Directory::List(const Request& req, Reply& reply) {
+  const auto limit = req.limit & ~kListWithAttributes;
   ScanRows names;
   auto cursor = req.name.empty() ? Position{} : Key(req.name);
-  if (auto s = journal_.Rows().Scan(req.parent, cursor, size_t(req.limit) + 1, names, true); !s.ok()) return s;
+  if (auto s = journal_.Rows().Scan(req.parent, cursor, size_t(limit) + 1, names, true); !s.ok()) return s;
   for (auto& [key, row] : names) {
-    if (reply.entries.size() == req.limit) {
+    if (reply.entries.size() == limit) {
       reply.more = true;
       break;
     }

@@ -32,22 +32,19 @@ class Tables {
   // Gather all keys together, including local parent timestamps for edits.
   Status Prefetch(Inode table, std::span<const Position> keys, std::span<const RowKey> extra = {});
   Status Stage(uint64_t capacity, bool preview = false);
-  void RevokeOnStage(folly::F14ValueSet<Inode>& writers, Inode id) {
-    writers_ = &writers;
-    revoked_.push_back(id);
-  }
+  void RevokeOnStage(folly::F14ValueSet<Inode>& hint, Inode id) { revoked_.emplace_back(&hint, id); }
 
  private:
-  metadata::Edits edits_;                         // Private writes and tombstones, ordered within this operation.
-  std::map<Inode, int64_t> names_;                // Net occupancy changes of striped parents in this atomic edit.
-  std::set<RowKey> directories_;                  // Name bindings whose directory-only index must change.
-  folly::F14ValueSet<Inode>* writers_ = nullptr;  // Borrowed exclusive membership hint for the current edit.
-  std::vector<Inode> revoked_;                    // Erased only after durable-row changes pass admission.
-  InodeUsage inodes_;                             // Previous and new sizes of edited inodes, published on admission.
-  CatalogDelta usage_;                            // Discarded with the private edit on error or preview.
-  Journal& journal_;                              // Borrowed for the duration of a sequential operation.
-  Access access_;                                 // Stable throughout the owner's read or edit.
-  uint64_t now_;  // One Unix millisecond sample per foreground edit, never taken during replay.
+  metadata::Edits edits_;           // Private writes and tombstones, ordered within this operation.
+  std::map<Inode, int64_t> names_;  // Net occupancy changes of striped parents in this atomic edit.
+  metadata::Edges directories_;     // Whether a binding was a directory before the first edit.
+  // Borrowed membership hints may only be erased after successful staging, never on preview.
+  std::vector<std::pair<folly::F14ValueSet<Inode>*, Inode>> revoked_;
+  InodeUsage inodes_;   // Previous and new sizes of edited inodes, published on admission.
+  CatalogDelta usage_;  // Discarded with the private edit on error or preview.
+  Journal& journal_;    // Borrowed for the duration of a sequential operation.
+  Access access_;       // Stable throughout the owner's read or edit.
+  uint64_t now_;        // One Unix millisecond sample per foreground edit, never taken during replay.
   std::map<RowKey, std::optional<Record>> selected_;  // Exact point results, including holes.
   struct FloorRow {
     uint64_t start = 0;  // Matched block number. Zero denotes a miss, as block zero lives in the inode.

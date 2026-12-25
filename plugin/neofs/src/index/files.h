@@ -9,12 +9,14 @@ namespace neofs {
 // order, so a sparse write allocates no metadata for the intervening hole.
 template <class Bytes>
 struct BasicFile {
-  uint64_t size = 0;     // Logical EOF in bytes, bounded by INT64_MAX.
-  Times times{};         // Shared by all names of this inode.
-  Bytes small;           // Inode-resident content when nonempty.
-  FileExtent first{};    // Contiguous range starting at block zero. Empty for inline files or leading holes.
-  uint32_t nlink = 1;    // Visible names. Zero while uploading, open after unlink, or awaiting bounded deletion.
-  bool symlink = false;  // Type 3. The immutable target is always in small, regardless of the file inline limit.
+  uint64_t size = 0;           // Logical EOF in bytes, bounded by INT64_MAX.
+  Times times{};               // Shared by all names of this inode.
+  Bytes small;                 // Inode-resident content when nonempty.
+  FileExtent first{};          // Contiguous range starting at block zero. Empty for inline files or leading holes.
+  uint32_t nlink = 1;          // Visible names. Zero while uploading, open after unlink, or awaiting bounded deletion.
+  bool symlink = false;        // Type 3. The immutable target is always in small, regardless of the file inline limit.
+  sdk::SpecialNode special{};  // Non-data inode. It has no extents, inline bytes or file handles.
+  bool NonData() const { return symlink || special.kind != sdk::NodeKind::kNone; }
   uint64_t Blocks() const { return (size + kMaxFileBytes - 1) / kMaxFileBytes; }
   std::string Encode() const;
   bool Decode(std::string_view bytes);
@@ -43,6 +45,7 @@ class Files {
   Status WriteMany(Inode inode, File& f, std::span<const BatchItem> ranges);
   Status WriteAligned(Inode inode, File& f, const components::WritePlan& plan);
   Status Resize(Inode inode, File& f, uint64_t size);
+  Status AllocateRange(Inode inode, File& f, uint64_t offset, uint64_t length, sdk::RangeMode mode);
   Status Remove(Inode inode, File& f);
   Status Reap(Inode inode, File& f, size_t limit, bool& complete);
   Status Block(Inode inode, const File& f, uint64_t index, Payload& ref);

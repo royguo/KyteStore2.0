@@ -1,8 +1,10 @@
 #pragma once
 
+#include <optional>
 #include <variant>
 #include <vector>
 
+#include "neofs/sdk/attributes.h"
 #include "neofs/sdk/types.h"
 
 namespace neofs::sdk {
@@ -17,6 +19,7 @@ struct DirectoryOptions {
   static constexpr uint32_t kAutomatic = UINT32_MAX - 1;
   // Fixed for this inode. Use 1 for a local directory or an explicit width up to the formatted shard count.
   uint32_t stripe_count = kAutomatic;
+  CreationAttributes attributes{};  // Optional initial permissions and IDs for a newly created directory.
   bool Valid(uint16_t shards) const {
     return stripe_count == kAutomatic || stripe_count == kAllShards || (stripe_count && stripe_count <= shards);
   }
@@ -71,9 +74,11 @@ class DirectoryStream {
   uint64_t identity_ = 0;      // Changed by every successful OpenDir and cleared on close.
   DirectoryHandle directory_;  // Stable identity resolved by OpenDir.
   uint32_t limit_ = 0;         // Maximum entries per fetch. Zero denotes a closed stream.
-  Listing page_;               // Current page and opaque cursor to the next page.
-  size_t offset_ = 0;          // Next unread entry in the current page.
-  bool end_ = false;           // Last page fetched. Buffered entries may remain.
+  // Populated only for directory streams that request attributes.
+  std::vector<std::optional<InodeAttributes>> headers_;
+  Listing page_;       // Current page and opaque cursor to the next page.
+  size_t offset_ = 0;  // Next unread entry in the current page.
+  bool end_ = false;   // Last page fetched. Buffered entries may remain.
 };
 
 class Client;

@@ -59,7 +59,10 @@ Status FileSystem::CheckWriters(Tables& t, Inode id, std::optional<uint32_t> ope
                         if (t.EditTime() < deadline || DrainWriter(peer)) return Error(KYTESTORE_BUSY);
                         // Remove expired predecessors in the same edit as the new grant.
                         // Replacement grants a different inode and leaves the old pins alone.
-                        if (opening && !(flags & kOpenReplace)) return t.Drop(kOpenFiles, id, token);
+                        if (opening && !(flags & kOpenReplace)) {
+                          auto s = ReleaseLocks(t, id, token);
+                          return s.ok() ? t.Drop(kOpenFiles, id, token) : s;
+                        }
                         return {};
                       });
 }
@@ -151,7 +154,8 @@ Status FileSystem::CheckOpen(Tables& t, Inode id, uint64_t token, uint64_t sende
   return Now() < deadline ? Status{} : Error(KYTESTORE_CLOSED);
 }
 Status FileSystem::Close(Tables& t, Inode inode, uint64_t token) {
-  auto s = t.Drop(kOpenFiles, inode, token);
+  auto s = ReleaseLocks(t, inode, token);
+  if (s.ok()) s = t.Drop(kOpenFiles, inode, token);
   // Lease expiry (including the hidden upload token) releases a pin, never a name.
   File f;
   if (s.ok()) s = Files(t, data_, config_.inlined_filesize_upper_limit).Load(inode, f);
@@ -197,6 +201,7 @@ Status FileSystem::CreateAndOpen(Tables& t, const Request& r, Reply& out) {
   File file;
   file.times = Times::New(t.EditTime());
   if (s.ok()) s = t.Put(kInodes, id, 0, file.Encode());
+  if (s.ok()) s = InitialAttributes(t, id, r.Bytes());
   return s.ok() ? Grant(t, id, sequence + 1, r.limit, out, r.sender) : s;
 }
 

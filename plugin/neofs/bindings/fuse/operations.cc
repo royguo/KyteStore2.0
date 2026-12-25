@@ -1,4 +1,6 @@
 #include <fcntl.h>
+#include <linux/falloc.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -19,7 +21,7 @@ static void Init(void* userdata, fuse_conn_info* conn) {
   // Use the inode's shared page cache, but acknowledge ordinary writes only
   // after the SDK write. Validate on open. With zero attribute TTL, AUTO_INVAL
   // would fetch attributes from the owner even for every hot in-range read.
-  conn->want &= ~(FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_AUTO_INVAL_DATA);
+  conn->want &= ~(FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_AUTO_INVAL_DATA | FUSE_CAP_HANDLE_KILLPRIV);
   // Mutable mounts must revalidate names on every lookup. Sending PLUS
   // attributes there only creates references the kernel cannot reuse.
   if (static_cast<Mount*>(userdata)->immutable)
@@ -35,6 +37,15 @@ struct stat Attributes(const FileInfo& entry) {
   struct stat attr {};
   attr.st_ino = entry.inode;
   attr.st_mode = entry.directory ? S_IFDIR | 0700 : entry.symlink ? S_IFLNK | 0777 : S_IFREG | 0600;
+  if (entry.special.Valid()) {
+    using sdk::NodeKind;
+    const auto kind = entry.special.kind;
+    attr.st_mode = 0600 | (kind == NodeKind::kFifo     ? S_IFIFO
+                           : kind == NodeKind::kSocket ? S_IFSOCK
+                           : kind == NodeKind::kBlock  ? S_IFBLK
+                                                       : S_IFCHR);
+    attr.st_rdev = makedev(entry.special.device >> 20, entry.special.device & ((1u << 20) - 1));
+  }
   attr.st_nlink = entry.directory ? 2 : entry.nlink;
   attr.st_uid = getuid();
   attr.st_gid = getgid();
@@ -45,6 +56,9 @@ struct stat Attributes(const FileInfo& entry) {
     attr.st_mtim.tv_sec = entry.modification_time_ms / 1000;
     attr.st_mtim.tv_nsec = entry.modification_time_ms % 1000 * 1000000;
   }
+  if (entry.creation_time_ms >= 0)
+    attr.st_atim = {entry.creation_time_ms / 1000, entry.creation_time_ms % 1000 * 1000000};
+  attr.st_ctim = attr.st_mtim;
   return attr;
 }
 fuse_entry_param Entry(const FileInfo& info, double ttl) {
@@ -67,9 +81,12 @@ static void GetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   ++mount.getattr;
   FileInfo info;
   const auto file = fi ? mount.files.find(fi->fh) : mount.files.end();
-  auto error = file != mount.files.end() ? file->second.Stat(info) : mount.Attributes(id, info);
+  sdk::InodeAttributes fields;
+  auto* extra = mount.inode_attributes ? &fields : nullptr;
+  auto error = file != mount.files.end() ? file->second.Stat(info, extra) : mount.Attributes(id, info, extra);
   if (error) return (void)fuse_reply_err(req, error);
   auto attr = Attributes(info);
+  if (int e = CompleteStat(mount, attr, extra)) return (void)fuse_reply_err(req, e);
   fuse_reply_attr(req, &attr, mount.MetadataTTL());
 }
 static int ChangeFile(File& file, const struct stat& attr, int mask) {
@@ -84,6 +101,10 @@ static int ChangeFile(File& file, const struct stat& attr, int mask) {
   return file.SetModificationTime(time.tv_sec * 1000 + ms);
 }
 static void SetAttr(fuse_req_t req, fuse_ino_t id, struct stat* attr, int mask, fuse_file_info* fi) {
+  if (State(req).inode_attributes && !(mask & FUSE_SET_ATTR_SIZE)) {
+    if (int error = SetFields(req, id, *attr, mask)) return (void)fuse_reply_err(req, error);
+    return GetAttr(req, id, fi);
+  }
   // A normal touch asks the kernel for both timestamps. Like a noatime mount,
   // only record mtime. Never claim to have stored a caller-specified atime.
   bool resize = mask & FUSE_SET_ATTR_SIZE;
@@ -143,23 +164,29 @@ static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   if (error || fuse_reply_open(req, fi) != 0) mount.files.erase(file);
   if (error) fuse_reply_err(req, error);
 }
-static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t, fuse_file_info* fi) {
+static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi) {
   auto& mount = State(req);
   auto node = mount.nodes.find(parent);
   if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
   mount.ConfigureFile(*fi);
   fi->fh = mount.next_handle++;
   auto file = mount.files.try_emplace(fi->fh, mount.client).first;
-  auto error = file->second.Create(node->second.directory, name, fi->flags);
+  auto error = file->second.Create(node->second.directory, name, fi->flags, Creation(req, mode));
   FileInfo info;
-  if (!error) error = file->second.Stat(info);
+  sdk::InodeAttributes fields;
+  auto* extra = mount.inode_attributes ? &fields : nullptr;
+  if (!error) error = file->second.Stat(info, extra);
   if (error) {
     mount.files.erase(file);
     return (void)fuse_reply_err(req, error);
   }
   info.name = name;
-  mount.Remember(info, parent);
   auto entry = Entry(info, mount.MetadataTTL());
+  if (int e = CompleteStat(mount, entry.attr, extra)) {
+    mount.files.erase(file);
+    return (void)fuse_reply_err(req, e);
+  }
+  mount.Remember(info, parent);
   if (fuse_reply_create(req, &entry, fi) != 0) {
     mount.Forget(info.inode, 1);
     mount.files.erase(file);
@@ -204,13 +231,40 @@ static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_
   }
 }
 static void Write(fuse_req_t req, fuse_ino_t, const char* data, size_t size, off_t offset, fuse_file_info* fi) {
-  // Writable shared mappings are outside the mount contract. Never turn
-  // kernel writeback on an arbitrary handle into a user append.
-  if (fi->writepage) return (void)fuse_reply_err(req, EOPNOTSUPP);
-  auto& file = State(req).files.at(fi->fh);
-  auto error = file.WriteResult(file.Write(offset, {data, size}));
+  // Only MAP_SHARED pages take this path. WRITEBACK_CACHE remains off
+  // for ordinary writes. Linux supplies the dirty interval including any
+  // partial EOF page and pins the writable file until the callback returns.
+  auto& files = State(req).files;
+  auto it = files.find(fi->fh);
+  if (it == files.end()) return (void)fuse_reply_err(req, EBADF);
+  auto& file = it->second;
+  auto error =
+      file.WriteResult(fi->writepage ? file.Writeback(offset, {data, size}) : file.Write(offset, {data, size}));
   if (error) return (void)fuse_reply_err(req, error);
   fuse_reply_write(req, size);
+}
+static void Allocate(fuse_req_t req, fuse_ino_t, int mode, off_t offset, off_t length, fuse_file_info* fi) {
+  sdk::RangeMode action;
+  switch (mode) {
+    case 0:
+      action = sdk::RangeMode::kExtend;
+      break;
+    case FALLOC_FL_KEEP_SIZE:
+      action = sdk::RangeMode::kKeepSize;
+      break;
+    case FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE:
+      action = sdk::RangeMode::kPunchHole;
+      break;
+    case FALLOC_FL_ZERO_RANGE:
+      action = sdk::RangeMode::kZeroRange;
+      break;
+    case FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE:
+      action = sdk::RangeMode::kZeroKeepSize;
+      break;
+    default:
+      return (void)fuse_reply_err(req, mode & FALLOC_FL_PUNCH_HOLE ? EINVAL : EOPNOTSUPP);
+  }
+  fuse_reply_err(req, State(req).files.at(fi->fh).Allocate(offset, length, action));
 }
 static void CopyRange(fuse_req_t req, fuse_ino_t, off_t from, fuse_file_info* input, fuse_ino_t, off_t to,
                       fuse_file_info* output, size_t size, int flags) {
@@ -224,9 +278,12 @@ static void CopyRange(fuse_req_t req, fuse_ino_t, off_t from, fuse_file_info* in
   if (error) return (void)fuse_reply_err(req, error);
   fuse_reply_write(req, copied);
 }
-static void Flush(fuse_req_t req, fuse_ino_t, fuse_file_info* fi) {
-  auto& file = State(req).files.at(fi->fh);
-  fuse_reply_err(req, file.Barrier(file.Flush()));
+static void Flush(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
+  auto& mount = State(req);
+  auto& file = mount.files.at(fi->fh);
+  const int error = file.Barrier(file.Flush());
+  const int unlock = mount.locks.Flush(mount, id, *fi);
+  fuse_reply_err(req, error ? error : unlock);
 }
 static void Sync(fuse_req_t req, fuse_ino_t, int data_only, fuse_file_info* fi) {
   auto& file = State(req).files.at(fi->fh);
@@ -241,19 +298,10 @@ static void Release(fuse_req_t req, fuse_ino_t, fuse_file_info* fi) {
   fuse_reply_err(req, file.mapped().Close());
 }
 
-// ENOSYS can select a kernel fallback. Reject even the first request
-// explicitly until the filesystem can arbitrate locks across clients.
-template <typename... Args>
-static void UnsupportedLock(fuse_req_t req, Args...) {
-  fuse_reply_err(req, EOPNOTSUPP);
-}
-
 fuse_lowlevel_ops Mount::Operations() {
   fuse_lowlevel_ops ops{};
   ops.init = Init;
-  ops.getlk = UnsupportedLock;
-  ops.setlk = UnsupportedLock;
-  ops.flock = UnsupportedLock;
+  InstallLocks(ops);
   ops.forget = ForgetOne;
   ops.forget_multi = ForgetMany;
   ops.getattr = Request<GetAttr>::Run;
@@ -262,11 +310,13 @@ fuse_lowlevel_ops Mount::Operations() {
   ops.create = Request<Create>::Run;
   ops.read = Request<Read>::Run;
   ops.write = Request<Write>::Run;
+  ops.fallocate = Request<Allocate>::Run;
   ops.copy_file_range = Request<CopyRange>::Run;
   ops.flush = Request<Flush>::Run;
   ops.fsync = Request<Sync>::Run;
   ops.release = Request<Release>::Run;
   ops.lseek = Request<Seek>::Run;
+  InstallAttributes(ops);
   InstallDirectoryOps(ops);
   return ops;
 }

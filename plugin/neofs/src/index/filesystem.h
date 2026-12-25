@@ -53,6 +53,11 @@ class FileSystem final : public Directory {
   bool DrainWriter(uint64_t peer);
   Status Ingest(const Request&, Reply&);
   Status Single(const Request&, Reply&);
+  Status TouchLinks(Tables&, Inode);
+  Status StatNode(const Request&, Reply&);
+  Status ListAttributes(Reply&);
+  Status Attributes(const Request&, Reply&);
+  Status InitialAttributes(Tables& t, Inode id, std::string_view bytes);
   Status RangeBatch(std::span<const Request* const>, Reply&);
   Status ReadNames(std::span<const Request* const>, Reply&);
   Status ReadRanges(std::span<const Request* const>, Reply&);
@@ -68,6 +73,12 @@ class FileSystem final : public Directory {
   Status ReapFile(bool& changed);
   Status Maintain(bool force, Reply& out, ChangedInodes* published);
   uint64_t Now() const;
+  // Advisory locks are owned by the current shard FIFO. Only the set of
+  // inodes with grants is resident. Intervals live in bounded tree rows.
+  folly::F14ValueSet<Inode> locks_;
+  Status LockFile(const Request&, Reply&);
+  Status ReleaseLocks(Tables&, Inode, uint64_t token);
+  Status RecoverLocks();
   Status RecoverWriters();
   Status CheckWriters(Tables&, Inode, std::optional<uint32_t> opening = std::nullopt);
   // Negative lookup for path writes. Only single-writer inodes need a slot.

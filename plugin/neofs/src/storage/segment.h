@@ -34,13 +34,14 @@ struct Config {
   uint32_t read_parallelism = 1;  // Independent segments gathered concurrently. Set at owner startup.
   // Largest file in bytes to inline on write. Zero disables nonempty inline data.
   uint32_t inlined_filesize_upper_limit = kMaxInlinedFileSize;
-  uint32_t gc_ms = 1000;        // Delay between background maintenance ticks. Zero disables periodic cleaning.
-  bool verify_on_open = false;  // Audit all forward data references before the first publication.
-  bool deltas = true;           // Allow persisted KyteTree delta pages between consolidations.
-  bool symbolic_links = true;   // Inode format capability selected at mkfs, never a mount option.
-  bool pack_on_open = false;    // Repack the shard into an ordered checkpoint generation at mount.
-  uint64_t capacity_bytes = 0;  // Advisory filesystem limit. Never participates in admission.
-  uint32_t segments = 8;        // Repack threshold in generations and maximum idle Data Blob readers.
+  uint32_t gc_ms = 1000;         // Delay between background maintenance ticks. Zero disables periodic cleaning.
+  bool verify_on_open = false;   // Audit all forward data references before the first publication.
+  bool deltas = true;            // Allow persisted KyteTree delta pages between consolidations.
+  bool symbolic_links = true;    // Inode format capability selected at mkfs, never a mount option.
+  bool inode_attributes = true;  // Optional inode metadata and advisory lock rows enabled by mkfs.
+  bool pack_on_open = false;     // Repack the shard into an ordered checkpoint generation at mount.
+  uint64_t capacity_bytes = 0;   // Advisory filesystem limit. Never participates in admission.
+  uint32_t segments = 8;         // Repack threshold in generations and maximum idle Data Blob readers.
 };
 struct SegmentId {
   uint64_t high = 0;  // Cluster ID in production.
