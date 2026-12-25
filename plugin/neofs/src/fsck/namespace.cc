@@ -1,4 +1,6 @@
+#include "format/attributes.h"
 #include "fsck/scan.h"
+#include "index/advisory_locks.h"
 #include "index/lease_record.h"
 #include "transaction/participant.h"
 
@@ -87,6 +89,18 @@ Status Namespace::Collect(Journal& journal, const Config& config, const Parents&
     });
   });
   if (!s.ok()) return s;
+  out_.stage = "inode_attributes";
+  s = Scan(journal, kAttributes, [&](Inode id, uint64_t sub, std::string_view bytes) {
+    sdk::InodeAttributes attributes;
+    if (sub || !config.inode_attributes || (id == kRoot ? 0 : uint16_t(id)) != config.shard ||
+        !attributes::Decode(bytes, attributes) || (!IsStriped(id) && attributes.directory_time_ms >= 0))
+      return Corrupt();
+    if (id == kRoot) return Status{};
+    auto node = nodes_.find(id);
+    if (node == nodes_.end() || (!node->second.file && !node->second.times)) return Corrupt();
+    return Status{};
+  });
+  if (!s.ok()) return s;
   out_.stage = "retirement";
   s = Scan(journal, kRetiredFiles, [&](Inode id, uint64_t sub, std::string_view bytes) {
     return Mark(id, false, [&](Node& n) {
@@ -105,6 +119,31 @@ Status Namespace::Collect(Journal& journal, const Config& config, const Parents&
   if (!s.ok()) return s;
   out_.stage = "open_file";
   if (auto status = Pins(journal); !status.ok()) return status;
+  out_.stage = "directory_activity";
+  s = Scan(journal, kDirectoryActivity, [&](Inode id, uint64_t sub, std::string_view bytes) {
+    Decoder d(bytes);
+    const auto stamp = d.U64();
+    if (sub || !config.inode_attributes || !ValidDirectory(id, config.options.shard_count) || !IsStriped(id) ||
+        !Placement(id, config.options.shard_count).Contains(config.shard) || !d.Done() || !stamp || stamp > INT64_MAX)
+      return Corrupt();
+    return id == kRoot ? Status{} : Mark(id, true, [](Node&) { return Status{}; });
+  });
+  if (!s.ok()) return s;
+  out_.stage = "file_locks";
+  s = Scan(journal, kFileLocks, [&](Inode id, uint64_t sub, std::string_view bytes) {
+    locks::Grants grants;
+    if (sub || !config.inode_attributes || IsStriped(id) || uint16_t(id) != config.shard || !grants.Restore(bytes))
+      return Corrupt();
+    for (const auto& grant : grants.Rows()) {
+      Record pin;
+      if (grant.token & kSingleWriterToken) return Corrupt();
+      auto status = journal.Rows().Lookup(kOpenFiles, NumberKey(id, grant.token), pin);
+      if (status.code == KYTESTORE_NOT_FOUND) return Corrupt();
+      if (!status.ok()) return status;
+    }
+    return Status{};
+  });
+  if (!s.ok()) return s;
   out_.stage = "name_index";
   out_.inode = 0;
   return journal.Rows().VisitBindings([&](Inode parent, const Record& r) {

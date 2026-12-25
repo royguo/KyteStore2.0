@@ -1,14 +1,27 @@
 #include "sdk/client_impl.h"
 
 namespace neofs::sdk {
+Status Client::FileLock(const FileHandle& h, const AdvisoryLock& lock, AdvisoryLock* conflict) const {
+  auto s = impl_->Check(h);
+  return s.ok() ? impl_->ops.FileLock(h.state_->file->key, lock, conflict) : s;
+}
+Status Client::GetAttributes(Inode id, InodeAttributes& out) const { return impl_->ops.GetAttributes(id, out); }
+Status Client::SetAttributes(Inode id, const AttributeChange& change) const {
+  return impl_->ops.SetAttributes(id, change);
+}
+Status Client::MakeNode(DirectoryRef parent, std::string_view name, SpecialNode node, CreationAttributes owner,
+                        Entry& out) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.MakeNode(id, name, node, owner, out); });
+}
 Status Client::Symlink(std::string_view target, std::string_view path, FileInfo& out) const {
   internal::Leaf leaf;
   std::string storage;
   if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return Symlink(target, leaf.parent, leaf.name, out);
 }
-Status Client::Symlink(std::string_view target, DirectoryRef parent, std::string_view name, FileInfo& out) const {
-  return impl_->At(parent, [&](Inode id) { return impl_->ops.Symlink(id, name, target, out); });
+Status Client::Symlink(std::string_view target, DirectoryRef parent, std::string_view name, FileInfo& out,
+                       CreationAttributes owner) const {
+  return impl_->At(parent, [&](Inode id) { return impl_->ops.Symlink(id, name, target, out, owner); });
 }
 Status Client::ReadLink(std::string_view path, std::string& target) const {
   internal::Leaf leaf;
@@ -168,9 +181,9 @@ Status Client::CloseFile(const FileHandle& h) const {
   auto s = impl_->Check(h);
   return s.ok() ? h.state_->Close(impl_->ops) : s;
 }
-Status Client::FStat(const FileHandle& h, FileInfo& out) const {
+Status Client::FStat(const FileHandle& h, FileInfo& out, InodeAttributes* fields) const {
   auto s = impl_->Check(h);
-  return s.ok() ? impl_->ops.FStat(h.state_->file->key, out) : s;
+  return s.ok() ? impl_->ops.FStat(h.state_->file->key, out, fields) : s;
 }
 Status Client::SetModificationTime(const FileHandle& h, int64_t mtime_ms) const {
   if (mtime_ms < 0) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -378,6 +391,10 @@ Status Client::Truncate(DirectoryRef parent, std::string_view name, uint64_t siz
 Status Client::Truncate(const FileHandle& h, uint64_t size) const {
   auto s = impl_->Check(h, Impl::Use::Write);
   return s.ok() ? impl_->ops.Truncate(h.state_->file->key, size) : s;
+}
+Status Client::AllocateRange(const FileHandle& h, uint64_t offset, uint64_t length, RangeMode mode) const {
+  auto s = impl_->Check(h, Impl::Use::Write);
+  return s.ok() ? impl_->ops.AllocateRange(h.state_->file->key, offset, length, mode) : s;
 }
 Status Client::ReadRanges(const FileHandle& h, std::span<const ReadRange> ranges, std::vector<std::string>& out) const {
   auto s = impl_->Check(h, Impl::Use::Read);

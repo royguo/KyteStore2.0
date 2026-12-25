@@ -81,6 +81,12 @@ Status Tables::Put(Table table, uint64_t id, uint64_t offset, std::string value)
   return Set(table, NumberKey(id, offset), Record{table, false, std::move(value), true});
 }
 Status Tables::Drop(Table table, uint64_t id, uint64_t offset) {
+  // All removal paths (including replacement, transaction replay and the
+  // final GC pass for a pinned inode) converge on deletion of the owner row.
+  if (journal_.InodeAttributes() && (table == kInodes || table == kDirectoryTimes)) {
+    auto s = Drop(kAttributes, id);
+    if (!s.ok() && s.code != KYTESTORE_NOT_FOUND) return s;
+  }
   return Set(table, NumberKey(id, offset), std::nullopt);
 }
 Status Tables::Set(Inode table, Position key, std::optional<Record> row) {
@@ -100,7 +106,7 @@ Status Tables::Set(Inode table, Position key, std::optional<Record> row) {
     } else if (table == kRetiredFiles) {
       usage_.retired += int(bool(row)) - int(bool(before));
     } else if (!Internal(table) && ((before && before->directory) || (row && row->directory))) {
-      directories_.insert({table, key});
+      directories_.try_emplace(RowKey{table, key}, before && before->directory);
     }
   }
   edits_.insert_or_assign(RowKey{table, std::move(key)}, std::move(row));
@@ -111,15 +117,25 @@ Status Tables::Stage(uint64_t, bool preview) {
   Inode previous = 0;
   for (auto& [key, row] : edits_) {
     auto id = key.directory;
-    if (id == previous || Internal(id) || IsStriped(id)) continue;
+    if (id == previous || Internal(id)) continue;
     previous = id;
+    if (IsStriped(id)) {
+      // A name edit updates only its local stripe. No cross-owner work,
+      // no read/modify/write and at most one extra row per parent in a batch.
+      if (now_ && journal_.InodeAttributes()) {
+        Encoder e;
+        e.U64(now_);
+        if (auto s = Put(kDirectoryActivity, id, 0, std::move(e.bytes)); !s.ok()) return s;
+      }
+      continue;
+    }
     if (auto s = UpdateDirectoryTime(*this, id, now_); !s.ok()) return s;
   }
   auto s = journal_.Rows().Stage(edits_, directories_, names_, preview);
   if (s.ok() && !preview) {
     usage_.Apply(journal_.Metrics());
     journal_.inodes.Merge(inodes_);
-    for (auto id : revoked_) writers_->erase(id);
+    for (const auto& [hint, id] : revoked_) hint->erase(id);
   }
   return s;
 }

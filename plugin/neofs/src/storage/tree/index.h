@@ -18,6 +18,7 @@ inline uint64_t ContentBudget(const Config& config) {
   return config.cache_pages ? std::max<uint64_t>(kPageBytes, uint64_t(config.cache_pages) * kPageBytes / 8) : 0;
 }
 using Edits = std::map<RowKey, std::optional<Record>>;
+using Edges = std::map<RowKey, bool>;  // Touched names and whether their original target was a directory.
 using Results = kytestore::tree::ReadView::Results;
 class Index {
  public:
@@ -32,8 +33,11 @@ class Index {
   Status Floors(std::span<const Position> keys, Results& out);
   Status Scan(Inode table, const Position& begin, size_t limit, ScanRows& rows, bool exclusive = false,
               const Position* through = nullptr);
-  Status Stage(const Edits& edits, const std::set<RowKey>& directories, const std::map<Inode, int64_t>& names,
-               bool preview);
+  uint64_t Subdirectories(Inode parent) const {
+    auto it = subdirectories_.find(parent);
+    return it == subdirectories_.end() ? 0 : it->second;
+  }
+  Status Stage(const Edits& edits, const Edges& directories, const std::map<Inode, int64_t>& names, bool preview);
   // Only Write runs on the WAL coroutine. The FIFO owns every other
   // method, including staging the following group against the private root.
   using Frame = kytestore::tree::PreparedCommit;
@@ -51,6 +55,9 @@ class Index {
   Status Visible(kytestore::tree::ReadView&);
   Status Rebuild(Parents& parents, uint64_t next);
   void Observe();
+  // Only parents with subdirectories occupy space. Reconstructed from
+  // the directory edge scan already needed to rebuild parent pointers.
+  folly::F14ValueMap<Inode, uint64_t> subdirectories_;
   const Config& config_;                           // Borrowed until the owning journal closes.
   Stats& stats_;                                   // Shared with the storage adapter on the same FIFO.
   DataBlobManager& grants_;                        // Restored before authorizing any cleanup.

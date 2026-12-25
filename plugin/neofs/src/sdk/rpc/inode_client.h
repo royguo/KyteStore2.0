@@ -7,6 +7,8 @@
 #include "format/open.h"
 #include "index/placement.h"
 #include "kytestore/cpp/runtime.h"
+#include "neofs/sdk/advisory_lock.h"
+#include "neofs/sdk/attributes.h"
 #include "neofs/sdk/batch.h"
 
 namespace neofs::components {
@@ -36,18 +38,24 @@ class InodeClient {
   Status StartRead(ReadRpc& rpc, uint64_t owner) const;
   Status FinishRead(ReadRpc& rpc, Reply& reply, std::span<const RangeInput> ranges) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;
+  Status FileLock(OpenToken h, const sdk::AdvisoryLock&, sdk::AdvisoryLock*) const;
+  Status GetAttributes(Inode id, sdk::InodeAttributes& out) const;
+  Status SetAttributes(Inode id, const sdk::AttributeChange& change) const;
   Status GetSpaceUsage(SpaceUsage& out, uint32_t max_age_ms) const;
   Status SyncDir(Inode directory) const;
 
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options = {}) const;
   Status Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryLayout layout) const;
   Status GetDirectoryShards(Inode parent, std::vector<uint16_t>& out) const;
-  Status Symlink(Inode parent, std::string_view name, std::string_view target, Entry& out) const;
+  Status MakeNode(Inode parent, std::string_view name, sdk::SpecialNode node, sdk::CreationAttributes owner,
+                  Entry& out) const;
+  Status Symlink(Inode parent, std::string_view name, std::string_view target, Entry& out,
+                 sdk::CreationAttributes owner = {}) const;
   Status ReadLink(Inode parent, std::string_view name, std::string& target, Inode expected) const;
   Status CreateFile(Inode parent, std::string_view name, Entry& out, std::string_view data = {}) const;
   Status ShardFor(Inode parent, std::string_view name, uint16_t& shard) const;
   Status ResolveName(Inode parent, std::string_view name, Entry& out) const;
-  Status Lookup(Inode parent, std::string_view name, Entry& out) const;
+  Status Lookup(Inode parent, std::string_view name, Entry& out, sdk::InodeAttributes* fields = nullptr) const;
   Status ReadFile(Inode parent, std::string_view name, std::string& data) const;
   Status WriteFile(Inode parent, std::string_view name, std::string_view data) const;
   Status PRead(Inode parent, std::string_view name, uint64_t offset, uint32_t length, std::string& out) const;
@@ -62,7 +70,7 @@ class InodeClient {
   Status OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options = {}, bool replace = false,
                   uint64_t* eof = nullptr, ReaderProof* revision = nullptr) const;
   Status SeekExtent(OpenToken handle, uint64_t offset, SeekWhence whence, uint64_t& result) const;
-  Status FStat(OpenToken handle, FileInfo& out) const;
+  Status FStat(OpenToken handle, FileInfo& out, sdk::InodeAttributes* fields = nullptr) const;
   Status RenewFile(OpenToken handle) const;
   std::shared_ptr<void> Track(OpenToken key, std::chrono::steady_clock::time_point sent) const;
   Status Flush(OpenToken handle) const;
@@ -79,16 +87,19 @@ class InodeClient {
   Status MultiPWrite(OpenToken handle, std::span<const WriteRange> ranges, bool grouped = false) const;
   Status Append(OpenToken handle, std::string_view data, uint64_t& offset) const;
   Status Truncate(OpenToken handle, uint64_t size) const;
+  Status AllocateRange(OpenToken handle, uint64_t offset, uint64_t length, sdk::RangeMode mode) const;
   Status FreezeDirectory(Inode parent, const Entry& child) const;
   Status RemoveChecked(Inode parent, const Entry& child, bool frozen = false) const;
   Status UnlinkChecked(Inode parent, std::span<const Entry> entries) const;
   Status Unlink(Inode parent, std::string_view name) const;
   Status Rmdir(Inode parent, std::string_view name) const;
-  Status Link(Inode parent, std::string_view name, Inode new_parent, std::string_view new_name) const;
+  Status Link(Inode parent, std::string_view name, Inode new_parent, std::string_view new_name,
+              Inode expected = 0) const;
   Status Rename(Inode parent, std::string_view name, Inode new_parent, std::string_view new_name,
                 RenameMode mode = RenameMode::kNoReplace) const;
   std::string CursorAfter(Inode dir, std::string_view name) const;
-  Status ListFiles(Inode directory, std::string_view cursor, uint32_t limit, Listing& out) const;
+  Status ListFiles(Inode directory, std::string_view cursor, uint32_t limit, Listing& out,
+                   std::vector<std::optional<sdk::InodeAttributes>>* headers = nullptr) const;
   Status ListShard(Inode directory, uint16_t shard, std::string_view cursor, uint32_t limit, Listing& out) const;
   Status LookupMany(Inode parent, const std::vector<std::string>& names, std::vector<BatchResult>& out,
                     ReadOrder order = ReadOrder::kInput) const;

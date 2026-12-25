@@ -2,6 +2,7 @@
 
 #include <folly/container/F14Map.h>
 
+#include "format/attributes.h"
 #include "index/extent_index.h"
 #include "index/probe.h"
 
@@ -11,6 +12,7 @@ Status FileSystem::Open(PublishedPrefix expected) {
       parents_, expected, [this] { return config_.verify_on_open ? gc::VerifyCatalog(journal_, config_) : Status{}; });
   if (!s.ok()) return s;
   s = RecoverWriters();
+  if (s.ok()) s = RecoverLocks();
   if (!s.ok()) return s;
   Tables t(journal_);
   s = participant_.Restore(t, config_, recovery_);
@@ -118,12 +120,13 @@ Status FileSystem::Describe(Reply& reply, Op op, bool direct, bool locate) {
       }
       return;
     }
-    if (f.symlink && op == Op::Read) {
+    if (f.NonData() && op == Op::Read) {
       (target.status ? *target.status : failure) = Error(KYTESTORE_UNSUPPORTED);
       e = {};
       return;
     }
     e.symlink = f.symlink;
+    e.special = f.special;
     e.size = f.size;
     e.nlink = f.nlink;
     f.times.Describe(e);
@@ -291,6 +294,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
       if (!file.nlink) return Error(KYTESTORE_NOT_FOUND);
       out.entries.push_back({r.name, id, false, file.size, file.nlink});
       out.entries.back().symlink = file.symlink;
+      out.entries.back().special = file.special;
       file.times.Describe(out.entries.back());
       return Status{};
     });
@@ -307,7 +311,7 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     out.data = std::move(file.small);
     return {};
   }
-  if (file.symlink) return Error(KYTESTORE_UNSUPPORTED);
+  if (file.NonData()) return Error(KYTESTORE_UNSUPPORTED);
   if (WriterLeaseOp(r.op)) return InspectWriters(t, id, r, out);
   if (r.op == Op::Lookup) {
     // An open lease still pins this identity after replacement or unlink.
@@ -365,6 +369,9 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     case Op::Truncate:
       if (r.limit == kShrinkOnly && r.destination > file.size) return Error(KYTESTORE_INVALID_ARGUMENT);
       s = files.Resize(id, file, r.destination);
+      break;
+    case Op::AllocateRange:
+      s = files.AllocateRange(id, file, r.destination, Decoder(r.Bytes()).U64(), static_cast<sdk::RangeMode>(r.limit));
       break;
     default:
       return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -509,7 +516,7 @@ Status FileSystem::Batch(const Request& r, Reply& out) {
 Status FileSystem::EditDirectory(const Request& r, Reply& out) {
   if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
   if (r.op == Op::CheckDirectory) return {};
-  if (r.op != Op::Rmdir && r.op != Op::Mkdir && r.op != Op::MkdirStriped && r.op != Op::Symlink)
+  if (r.op != Op::Rmdir && r.op != Op::Mkdir && r.op != Op::MkdirStriped && r.op != Op::Symlink && r.op != Op::MakeNode)
     return Error(KYTESTORE_INVALID_ARGUMENT);
   Tables t(journal_, Tables::Access::Edit, Now());
   const Record* row;
@@ -540,11 +547,31 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
   if (sequence >= kSequenceLimit) return Error(KYTESTORE_NO_SPACE);
   auto id = (sequence << 16) | config_.shard | (striped ? kStriped : 0);
   const auto times = Times::New(t.EditTime());
+  if (r.op == Op::MakeNode) {
+    FileView file{};
+    file.times = times;
+    file.special = {static_cast<sdk::NodeKind>(r.limit), static_cast<uint32_t>(r.destination)};
+    s = InitialAttributes(t, id, r.Bytes());
+    if (s.ok()) s = t.Put(kInodes, id, 0, file.Encode());
+    if (s.ok()) s = t.Set(r.parent, std::move(key), Record{id, false, {}});
+    if (s.ok()) s = t.Stage(config_.capacity);
+    if (!s.ok()) return s;
+    journal_.AdvanceTo(sequence + 1);
+    out.entries.push_back({r.name, id, false, 0, 1});
+    out.entries.back().special = file.special;
+    times.Describe(out.entries.back());
+    return {};
+  }
   if (r.op == Op::Symlink) {
     if (!config_.symbolic_links) return Error(KYTESTORE_UNSUPPORTED);
     // Publish the name and the complete target in a single ordinary WAL edit.
     // Targets are opaque, may dangle, and never allocate a data extent.
     FileView link{r.Bytes().size(), times, r.Bytes(), {}, 1, true};
+    if (r.limit == kSymlinkOwner) {
+      s = InitialAttributes(t, id,
+                            attributes::Creation({0777, uint32_t(r.destination >> 32), uint32_t(r.destination)}));
+      if (!s.ok()) return s;
+    }
     s = t.Put(kInodes, id, 0, link.Encode());
     if (s.ok()) s = t.Set(r.parent, std::move(key), Record{id, false, {}});
     if (s.ok()) s = t.Stage(config_.capacity);
@@ -556,6 +583,7 @@ Status FileSystem::EditDirectory(const Request& r, Reply& out) {
     return {};
   }
   s = t.Put(kDirectoryTimes, id, 0, times.EncodeDirectory());
+  if (s.ok()) s = InitialAttributes(t, id, r.Bytes());
   if (s.ok()) s = t.Set(r.parent, std::move(key), Record{id, true, {}});
   if (s.ok()) s = t.Stage(config_.capacity);
   if (!s.ok()) return s;
@@ -581,6 +609,10 @@ Status FileSystem::Apply(const Request& r, Reply& out, ChangedInodes* published)
   if (!valid.ok()) return valid;
   if (DataOperation(r.op)) return DataRequest(r, out, published);
   if ((Mutates(r.op) || r.op == Op::CheckDirectory) && intents_.Blocks(r)) return Error(KYTESTORE_BUSY);
+  if (r.op == Op::StatNode) return StatNode(r, out);
+  if (r.op == Op::GetLock || r.op == Op::SetLock) return LockFile(r, out);
+  if (r.op == Op::GetAttributes || r.op == Op::SetAttributes || r.op == Op::DirectoryActivity)
+    return Attributes(r, out);
   if (r.op == Op::SyncTokens) return {};  // The FIFO leader stamps the committed group.
   if (r.op == Op::RenewFile && !r.batch.empty()) return RenewBatch(r, out);
   if (r.direct && !r.batch.empty() && !r.WriteBatch()) {
@@ -606,7 +638,8 @@ Status FileSystem::Apply(const Request& r, Reply& out, ChangedInodes* published)
     if (!parents_.Contains(r.parent)) return Error(KYTESTORE_NOT_FOUND);
     if (intents_.NamePending(r.parent)) return Error(KYTESTORE_BUSY);
     auto s = List(r, out);
-    return s.ok() ? Describe(out, Op::Lookup) : s;
+    if (s.ok()) s = Describe(out, Op::Lookup);
+    return s.ok() && (r.limit & kListWithAttributes) ? ListAttributes(out) : s;
   }
   if (r.op == Op::Link) return Link(r);
   if (IsRename(r.op)) return Rename(r, out);

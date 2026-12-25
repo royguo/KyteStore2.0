@@ -32,6 +32,12 @@ Status FileSystem::BuildNamespaceEdit(Tables& t, const NamespaceEdit& m, bool pr
   if (preview && intents_.Conflicts(m)) return Error(KYTESTORE_BUSY);
   if (directory && !freeze) {
     if (auto s = RequireEmpty(directory); !s.ok()) return s;
+    // Removal already prepares every stripe. Delete its timestamp in this
+    // same transaction, including on a stripe whose last child is gone.
+    if (config_.inode_attributes && IsStriped(directory)) {
+      auto s = t.Drop(kDirectoryActivity, directory);
+      if (!s.ok() && s.code != KYTESTORE_NOT_FOUND) return s;
+    }
   }
   for (auto id : {r.parent, r.destination})
     if (id && id != kRoot && Local(id) && !parents_.Contains(id)) return Error(KYTESTORE_NOT_FOUND);

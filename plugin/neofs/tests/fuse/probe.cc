@@ -1,5 +1,6 @@
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -46,6 +47,11 @@ static void Seed(Client& client) {
   OK(client.Symlink("../missing", "/old-link", info));
   const auto original = info.inode;
   OK(client.Rename(root, "old-link", root, dest));
+  InodeAttributes saved;
+  CHECK(client.GetAttributes(0, saved).code == KYTESTORE_INVALID_ARGUMENT);
+  CHECK(client.SetAttributes(UINT16_MAX, {}).code == KYTESTORE_INVALID_ARGUMENT);
+  OK(client.Stat(root, dest, info, dir, &saved));
+  CHECK(info.inode == original && info.symlink);
   std::string target;
   OK(client.ReadLink("/" + dest, target));
   CHECK(target == "../missing");
@@ -91,6 +97,27 @@ static void Seed(Client& client) {
   CHECK(result.size() == rows.size());
   for (const auto& item : result) OK(item.status);
   OK(client.CreateFile(dir, "source", info, "first"));
+  // Alternate ordinary and attribute-bearing pages. A rewind must not
+  // associate attributes from an old page with its new first name.
+  DirectoryStream stream;
+  OK(client.OpenDir(dir, stream, 5));
+  for (bool mixed : {true, false}) {
+    OK(client.RewindDir(stream));
+    DirectoryHandle child;
+    for (size_t i = 0; i < 14; ++i) {
+      std::optional<FileInfo> entry;
+      InodeAttributes fields;
+      const bool want = !mixed || i % 3;
+      OK(client.ReadDir(stream, entry, child, want ? &fields : nullptr));
+      CHECK(entry && !entry->directory);
+      if (want) {
+        InodeAttributes direct;
+        OK(client.GetAttributes(entry->inode, direct));
+        CHECK(direct == fields);
+      }
+    }
+  }
+  OK(client.CloseDir(stream));
   const auto old = info.inode;
   posix::File retained(client);
   CHECK(retained.Open(dir, "source", old, O_RDONLY) == 0);
@@ -150,14 +177,21 @@ static void Namespace(const std::string& root) {
   CHECK(dir >= 0);
   CHECK(mknodat(dir, "empty", S_IFREG | 0600, 0) == 0);
   CHECK(mknodat(dir, "empty", S_IFREG | 0600, 0) == -1 && errno == EEXIST);
-  CHECK(mkfifoat(dir, "fifo", 0600) == -1 && errno == EOPNOTSUPP);
+  CHECK(mkfifoat(dir, "fifo", 0600) == 0);
+  struct stat pipe {};
+  CHECK(fstatat(dir, "fifo", &pipe, 0) == 0 && S_ISFIFO(pipe.st_mode));
+  int channel = openat(dir, "fifo", O_RDWR | O_NONBLOCK);
+  char signal = 0;
+  CHECK(channel >= 0 && write(channel, "N", 1) == 1 && read(channel, &signal, 1) == 1 && signal == 'N');
+  CHECK(close(channel) == 0 && unlinkat(dir, "fifo", 0) == 0);
   CHECK(unlinkat(dir, "empty", 0) == 0);
   int source = openat(dir, "file", O_CREAT | O_RDWR | O_EXCL, 0600);
   CHECK(source >= 0 && write(source, "new", 3) == 3);
   CHECK(rmdir(left.c_str()) == -1 && errno == ENOTEMPTY);
   CHECK(rename(left.c_str(), moved.c_str()) == 0);
   CHECK(access(left.c_str(), F_OK) == -1 && errno == ENOENT);
-  CHECK(fsync(dir) == 0 && faccessat(dir, "file", R_OK, 0) == 0);
+  CHECK(fsync(dir) == 0);
+  CHECK(faccessat(dir, "file", R_OK, 0) == 0);
   struct stat parent {};
   CHECK(stat(right.c_str(), &parent) == 0);
   auto* walk = fdopendir(dup(dir));
@@ -189,8 +223,8 @@ static void Namespace(const std::string& root) {
   CHECK(stat(dst.c_str(), &st) == 0 && st.st_mtim.tv_sec == 1700000000 && st.st_mtim.tv_nsec == 123000000);
   times[0] = {1500000000, 0};
   times[1] = {1800000000, 0};
-  CHECK(utimensat(AT_FDCWD, dst.c_str(), times, 0) == -1 && errno == EOPNOTSUPP);
-  CHECK(stat(dst.c_str(), &st) == 0 && st.st_mtim.tv_sec == 1700000000);
+  CHECK(utimensat(AT_FDCWD, dst.c_str(), times, 0) == 0);
+  CHECK(stat(dst.c_str(), &st) == 0 && st.st_mtim.tv_sec == 1800000000 && st.st_atim.tv_sec == 1500000000);
   CHECK(unlink(dst.c_str()) == 0);
   CHECK(unlink(dst.c_str()) == -1 && errno == ENOENT);
   CHECK(pread(source, text, 3, 0) == 3 && std::string_view(text) == "new");
@@ -206,6 +240,38 @@ static void Namespace(const std::string& root) {
   CHECK(close(dir) == 0);
   CHECK(rmdir(moved.c_str()) == 0 && rmdir(right.c_str()) == 0);
   std::puts("FUSE namespace verified rename, open descriptors, timestamps, directory sync and removal");
+}
+
+static void AllocationAndLinks(const std::string& root) {
+  const auto a = root + "/punch", b = root + "/input/linked";
+  int fd = open(a.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  CHECK(fd >= 0);
+  std::string bytes = Payload().substr(0, 5 * 4096 + 7), got(bytes.size(), 0);
+  CHECK(write(fd, bytes.data(), bytes.size()) == ssize_t(bytes.size()));
+  CHECK(link(a.c_str(), b.c_str()) == 0);
+  CHECK(link(a.c_str(), b.c_str()) == -1 && errno == EEXIST);
+  struct stat x {
+  }, y{};
+  CHECK(stat(b.c_str(), &x) == 0 && fstat(fd, &y) == 0 && x.st_ino == y.st_ino && x.st_nlink == 2);
+  int pin = open(b.c_str(), O_RDONLY);
+  CHECK(pin >= 0 && pread(pin, got.data(), got.size(), 0) == ssize_t(bytes.size()) && got == bytes);
+  CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4093, 12294) == 0);
+  bytes.replace(4093, 12294, 12294, '\0');
+  CHECK(pread(pin, got.data(), got.size(), 0) == ssize_t(bytes.size()) && got == bytes);
+  CHECK(lseek(pin, 0, SEEK_HOLE) == 4096 && lseek(pin, 4096, SEEK_DATA) == 16384);
+  CHECK(unlink(a.c_str()) == 0 && fstat(fd, &y) == 0 && y.st_nlink == 1);
+  CHECK(fallocate(fd, FALLOC_FL_KEEP_SIZE, 65536, 4096) == 0);
+  CHECK(fstat(fd, &y) == 0 && y.st_size == ssize_t(bytes.size()));
+  CHECK(fallocate(fd, FALLOC_FL_ZERO_RANGE, 20480, 16384) == 0);
+  bytes.resize(20480);
+  bytes.resize(36864);
+  got.resize(bytes.size());
+  CHECK(pread(pin, got.data(), got.size(), 0) == ssize_t(bytes.size()) && got == bytes);
+  CHECK(fallocate(fd, 0, 1048576, 1) == 0);
+  CHECK(fstat(fd, &y) == 0 && y.st_size == 1048577);
+  CHECK(unlink(b.c_str()) == 0 && fstat(pin, &y) == 0 && !y.st_nlink);
+  CHECK(close(fd) == 0 && close(pin) == 0);
+  std::puts("FUSE hard links, sparse allocation, punch hole and zero range verified");
 }
 
 static void Links(const std::string& root, bool first) {
@@ -253,6 +319,7 @@ static void Mounted(const std::string& directory, bool first) {
   CHECK(volume.f_bavail == volume.f_bfree && volume.f_bfree <= volume.f_blocks);
   std::printf("FUSE statfs verified %llu blocks of %lu bytes\n", (unsigned long long)volume.f_blocks, volume.f_frsize);
   if (first) Namespace(directory);
+  if (first) AllocationAndLinks(directory);
   Links(directory, first);
   struct stat absent {};
   CHECK(stat((directory + "/right").c_str(), &absent) == -1 && errno == ENOENT);
@@ -298,17 +365,20 @@ static void Mounted(const std::string& directory, bool first) {
   const auto copy = directory + "/range";
   int output = open(copy.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
   CHECK(output >= 0);
-  // Exercise repeat requests too. The kernel must never cache a fallback
-  // to local-only locking after the first rejection.
+  // BSD and process-associated ranges use separate conflict domains.
   for (int i = 0; i < 2; ++i) {
-    CHECK(flock(output, LOCK_EX | LOCK_NB) == -1 && errno == EOPNOTSUPP);
-    CHECK(flock(output, LOCK_SH | LOCK_NB) == -1 && errno == EOPNOTSUPP);
+    CHECK(flock(output, LOCK_EX | LOCK_NB) == 0);
+    CHECK(flock(output, LOCK_SH | LOCK_NB) == 0);
     struct flock lk {};
     lk.l_type = F_WRLCK;
     lk.l_whence = SEEK_SET;
     lk.l_start = 8;
     lk.l_len = 1024;
-    for (int op : {F_GETLK, F_SETLK, F_SETLKW}) CHECK(fcntl(output, op, &lk) == -1 && errno == EOPNOTSUPP);
+    CHECK(fcntl(output, F_GETLK, &lk) == 0 && lk.l_type == F_UNLCK);
+    lk.l_type = F_WRLCK;
+    CHECK(fcntl(output, F_SETLK, &lk) == 0);
+    lk.l_type = F_UNLCK;
+    CHECK(fcntl(output, F_SETLKW, &lk) == 0 && flock(output, LOCK_UN) == 0);
   }
   CHECK(fcntl(output, F_GETFL) >= 0);
   off_t from = 13, to = 4;

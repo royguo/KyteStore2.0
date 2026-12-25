@@ -29,21 +29,42 @@ void Mount::Forget(Inode id, uint64_t count) {
   else
     it->second.lookups -= count;
 }
-int Mount::Attributes(Inode id, FileInfo& out) {
-  if (id == FUSE_ROOT_ID) return sdk::posix::Errno(client.Stat("/", out));
+int Mount::Attributes(Inode id, FileInfo& out, sdk::InodeAttributes* fields) {
+  using sdk::posix::Errno;
+  if (id == FUSE_ROOT_ID) {
+    auto status = client.Stat("/", out);
+    if (status.ok() && fields) status = client.GetAttributes(id, *fields);
+    return Errno(status);
+  }
   auto it = nodes.find(id);
-  int error = it == nodes.end() ? ESTALE : sdk::posix::Errno(client.Stat(it->second.parent, it->second.name, out));
-  return sdk::posix::ResolveAttributes(id, error, out, files);
+  DirectoryHandle directory;
+  int error =
+      it == nodes.end() ? ESTALE : Errno(client.Stat(it->second.parent, it->second.name, out, directory, fields));
+  if (!error && out.inode == id) return 0;
+  // A cached name may designate a replacement. If a surviving handle
+  // resolved the old inode, discard all attributes from the replacement.
+  error = sdk::posix::ResolveAttributes(id, error, out, files);
+  return error || !fields ? error : Errno(client.GetAttributes(id, *fields));
 }
 
 int Mount::Run(const char* path) {
+  sdk::FilesystemInfo info;
+  if (!client.GetFilesystemInfo(info).ok()) return 1;
+  inode_attributes = info.inode_attributes;
   DirectoryHandle root;
   if (!client.OpenDir("/", root).ok()) return 1;
   nodes.emplace(FUSE_ROOT_ID, Node{root, root, FUSE_ROOT_ID, "/", 1});
 
   const auto ops = Operations();
   std::string options =
-      "-odefault_permissions,fsname=neofs,subtype=neofs,max_read=" + std::to_string(sdk::kMaxRangeBytes);
+      "-odefault_permissions,nosuid,nodev,fsname=neofs,subtype=neofs,max_read=" + std::to_string(sdk::kMaxRangeBytes);
+  if (other_users) {
+    if (!inode_attributes) {
+      std::fputs("NeoFS allow-other requires a filesystem with inode attributes.\n", stderr);
+      return 1;
+    }
+    options += ",allow_other";
+  }
   if (immutable) options += ",ro";
   fuse_args args = FUSE_ARGS_INIT(0, nullptr);
   int result = 1;
@@ -53,7 +74,7 @@ int Mount::Run(const char* path) {
         if (fuse_session_mount(session, path) == 0) {
           std::fprintf(stderr, "NeoFS mounted at %s (foreground, page cache, %s)\n", path,
                        immutable ? "read-only" : "write-through");
-          const int rc = fuse_session_loop(session);
+          const int rc = locks.Dispatch(*this, session);
           // SDK completions still own fuse_req_t and issue exactly one reply,
           // even when the connection closes before the read finishes.
           reads.Drain();

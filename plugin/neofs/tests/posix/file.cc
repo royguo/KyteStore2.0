@@ -73,6 +73,7 @@ int main() {
   CHECK(client.PReadAsync(FileHandle{}, 0, kMaxRangeBytes + 1, count).code == KYTESTORE_REQUEST_TOO_LARGE);
   CHECK(!client.PReadAsync(FileHandle{}, 0, 1, count).ok() && !replies);
   CHECK(file.Write(0, "data") == EBADF);
+  CHECK(file.Writeback(0, "data") == EBADF);
   size_t copied = 99;
   CHECK(file.CopyRangeTo(0, file, 10, 3, copied) == EBADF && copied == 0);
   CHECK(file.Flush() == EBADF);

@@ -27,6 +27,7 @@ Status Index::Rebuild(Parents& parents, uint64_t next) {
           !ValidDirectory(id, config_.options.shard_count) || !ValidDirectory(parent, config_.options.shard_count))
         return Bad();
       if (!parents.Remote(id) && !edge(id, parent)) return Bad();
+      if (config_.inode_attributes) ++subdirectories_[parent];
     }
     if (rows.size() < kScanRows) break;
     begin = std::move(rows.back().key);

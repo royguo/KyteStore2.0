@@ -1,17 +1,14 @@
 """Optional CPU PyTorch workflows on two independent mounts of the same test volume."""
 
 import datetime
-import errno
-import fcntl
 import multiprocessing
 import os
 from pathlib import Path
-import socket
 import sys
 import tempfile
 import time
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 import numpy as np
 from PIL import Image
 from safetensors import safe_open
@@ -33,22 +30,15 @@ def locks(a, b):
             pass
         else:
             raise AssertionError("exclusive create on the second mount succeeded")
-    for root in (a, b):
-        for _ in range(2):
-            for lock in (fcntl.flock, fcntl.lockf, FileLock):
-                try:
-                    if lock is FileLock:
-                        with FileLock(str(root / "cache.lock"), timeout=0.5):
-                            pass
-                    else:
-                        with (root / "exclusive").open("r+b") as f:
-                            lock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as exc:
-                    if exc.errno != errno.EOPNOTSUPP:
-                        raise
-                else:
-                    raise AssertionError(f"{lock} silently acquired a local lock on {root}")
-    print("TEST lock rejection and exclusive create PASS", flush=True)
+    with FileLock(str(a / "cache.lock"), timeout=2):
+        try:
+            with FileLock(str(b / "cache.lock"), timeout=0.35):
+                raise AssertionError("conflicting FileLock acquired")
+        except Timeout:
+            pass
+    with FileLock(str(b / "cache.lock"), timeout=2):
+        pass
+    print("TEST cross-mount FileLock and exclusive create PASS", flush=True)
 
 
 def checkpoints(a, b, weight):
@@ -120,9 +110,10 @@ def images(a, b):
         print(f"TEST ImageFolder via symlinks, DataLoader workers={workers}, two epochs PASS", flush=True)
 
 
-def rank_main(rank, port, roots, weight):
-    # Use TCP rendezvous. FileStore needs lock semantics that NeoFS declines.
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2,
+def rank_main(rank, roots, weight):
+    # Force FileStore to coordinate through two separate mount processes.
+    rendezvous = (roots[rank] / "gloo-rendezvous").resolve().as_uri()
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2,
                             timeout=datetime.timedelta(seconds=60))
     try:
         for step in (1, 2):
@@ -140,11 +131,8 @@ def rank_main(rank, port, roots, weight):
 
 
 def distributed(a, b, weight):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     ctx = multiprocessing.get_context("fork")
-    workers = [ctx.Process(target=rank_main, args=(i, port, (a, b), weight)) for i in range(2)]
+    workers = [ctx.Process(target=rank_main, args=(i, (a, b), weight)) for i in range(2)]
     for worker in workers:
         worker.start()
     try:
@@ -160,7 +148,7 @@ def distributed(a, b, weight):
     for step in (1, 2):
         shards = list((b / f"step-{step}").glob("*.distcp"))
         assert sum(p.stat().st_size > 0 for p in shards) >= 2
-    print("TEST distributed checkpoint, two Gloo ranks, two steps PASS", flush=True)
+    print("TEST Gloo file rendezvous and distributed checkpoint, two ranks, two steps PASS", flush=True)
 
 
 if __name__ == "__main__":

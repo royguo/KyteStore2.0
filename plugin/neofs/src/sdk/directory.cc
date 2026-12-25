@@ -47,6 +47,7 @@ Status Client::OpenDir(const DirectoryHandle& directory, DirectoryStream& out, u
   out.limit_ = page_size;
   out.offset_ = 0;
   out.page_ = {};
+  out.headers_.clear();
   out.end_ = false;
   return {};
 }
@@ -58,17 +59,34 @@ Status Client::GetDirHandle(const DirectoryStream& stream, DirectoryHandle& out)
   });
 }
 Status Client::ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry) const {
+  return ReadNext(stream, entry, nullptr);
+}
+Status Client::ReadNext(DirectoryStream& stream, std::optional<FileInfo>& entry, InodeAttributes* fields) const {
   if (!stream.limit_) return Error(KYTESTORE_CLOSED);
   return impl_->At(stream.directory_, [&](Inode id) -> Status {
     if (stream.offset_ == stream.page_.entries.size() && !stream.end_) {
       // Walk publishes its page only after every contributing owner replies.
       // A failed fetch leaves even a cross-shard cursor retryable.
-      auto s = impl_->ops.ListFiles(id, stream.page_.next, stream.limit_, stream.page_);
+      auto s =
+          impl_->ops.ListFiles(id, stream.page_.next, stream.limit_, stream.page_, fields ? &stream.headers_ : nullptr);
       if (!s.ok()) return s;
+      if (!fields) stream.headers_.clear();
       stream.offset_ = 0;
       stream.end_ = stream.page_.next.empty();
     }
     if (stream.offset_ < stream.page_.entries.size()) {
+      // A mixed stream can ask for attributes in the middle of a plain
+      // page. Resolve a missing header before advancing the cursor.
+      if (fields) {
+        if (stream.headers_.empty() || !stream.headers_[stream.offset_]) {
+          InodeAttributes remote;
+          auto s = impl_->ops.GetAttributes(stream.page_.entries[stream.offset_].inode, remote);
+          if (!s.ok()) return s;
+          remote.extended.clear();
+          *fields = std::move(remote);
+        } else
+          *fields = *stream.headers_[stream.offset_];
+      }
       // Keep the last returned name available for an optional TellDir.
       entry = stream.page_.entries[stream.offset_];
       ++stream.offset_;
@@ -78,8 +96,9 @@ Status Client::ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry) 
     return {};
   });
 }
-Status Client::ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry, DirectoryHandle& child) const {
-  auto status = ReadDir(stream, entry);
+Status Client::ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry, DirectoryHandle& child,
+                       InodeAttributes* fields) const {
+  auto status = ReadNext(stream, entry, fields);
   if (status.ok()) {
     child = {};
     if (entry && entry->directory) BindDirectory(entry->inode, child);
@@ -104,6 +123,7 @@ Status Client::SeekDir(DirectoryStream& stream, const DirectoryPosition& positio
   if (position.stream_ != stream.identity_) return Error(KYTESTORE_INVALID_ARGUMENT);
   return impl_->At(stream.directory_, [&](Inode) {
     stream.page_ = {{}, position.next_};
+    stream.headers_.clear();
     stream.offset_ = 0;
     stream.end_ = position.end_;
     return Status{};
@@ -113,6 +133,7 @@ Status Client::RewindDir(DirectoryStream& stream) const {
   if (!stream.limit_) return Error(KYTESTORE_CLOSED);
   return impl_->At(stream.directory_, [&](Inode) {
     stream.page_ = {};
+    stream.headers_ = {};
     stream.offset_ = 0;
     stream.end_ = false;
     return Status{};
@@ -223,8 +244,9 @@ Status Client::Stat(std::string_view path, FileInfo& out) const {
   if (!leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return Stat(leaf.parent, leaf.name, out);
 }
-Status Client::Stat(DirectoryRef parent, std::string_view name, FileInfo& out, DirectoryHandle& child) const {
-  auto status = Stat(parent, name, out);
+Status Client::Stat(DirectoryRef parent, std::string_view name, FileInfo& out, DirectoryHandle& child,
+                    InodeAttributes* fields) const {
+  auto status = impl_->At(parent, [&](Inode id) { return impl_->ops.Lookup(id, name, out, fields); });
   if (status.ok()) {
     // A second path walk could open a replacement instead of this child.
     child = {};
@@ -317,8 +339,12 @@ Status Client::Link(std::string_view existing_path, std::string_view new_path) c
 }
 Status Client::Link(DirectoryRef parent, std::string_view name, DirectoryRef new_parent,
                     std::string_view new_name) const {
+  return Link(parent, name, new_parent, new_name, 0);
+}
+Status Client::Link(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name,
+                    Inode expected) const {
   return impl_->Parents(parent, new_parent,
-                        [&](Inode src, Inode dst) { return impl_->ops.Link(src, name, dst, new_name); });
+                        [&](Inode src, Inode dst) { return impl_->ops.Link(src, name, dst, new_name, expected); });
 }
 Status Client::Move(std::string_view path, std::string_view target) const {
   internal::Leaf from, to;

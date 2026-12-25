@@ -8,6 +8,8 @@
 #include <optional>
 #include <span>
 
+#include "neofs/sdk/advisory_lock.h"
+#include "neofs/sdk/attributes.h"
 #include "neofs/sdk/batch.h"
 #include "neofs/sdk/directory.h"
 #include "neofs/sdk/file.h"
@@ -54,6 +56,12 @@ class Client {
   Status GetStatus(FilesystemStatus& out) const;
   Status GetContentSummary(std::string_view path, ContentSummary& out) const;
   Status GetFilesystemInfo(FilesystemInfo& out) const;  // Cached at Open.
+  // Explicit metadata operations use the inode home even for a remote hard link.
+  // A non-null conflict queries the first blocker without changing state.
+  // Otherwise try once. CONFLICT means another descriptor holds an incompatible lock.
+  Status FileLock(const FileHandle& file, const AdvisoryLock& request, AdvisoryLock* conflict = nullptr) const;
+  Status GetAttributes(Inode id, InodeAttributes& out) const;
+  Status SetAttributes(Inode id, const AttributeChange& change) const;
 
   // Query shard zero without the SDK cache. Return reachable Meta and Data Blob bytes
   // after confirmed discards. Missing or stale shard reports return UNAVAILABLE.
@@ -71,7 +79,9 @@ class Client {
   Status ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry) const;
   // Bind a listed child directory from this exact page without resolving the name again.
   // Files, symlinks and EOF clear child on success.
-  Status ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry, DirectoryHandle& child) const;
+  // Optional fields contain stat metadata, excluding extended attributes.
+  Status ReadDir(DirectoryStream& stream, std::optional<FileInfo>& entry, DirectoryHandle& child,
+                 InodeAttributes* fields = nullptr) const;
   // Bookmarks survive rewind and pagination but not close or another open.
   Status TellDir(const DirectoryStream& stream, DirectoryPosition& out) const;
   Status SeekDir(DirectoryStream& stream, const DirectoryPosition& position) const;
@@ -101,7 +111,8 @@ class Client {
   Status StatPaths(std::span<const std::string> paths, std::vector<PathInfo>& out) const;
   Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out) const;
   // Also return a directory handle bound to the same lookup, or an empty handle for a file.
-  Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out, DirectoryHandle& child) const;
+  Status Stat(DirectoryRef parent, std::string_view name, FileInfo& out, DirectoryHandle& child,
+              InodeAttributes* fields = nullptr) const;
   // Resolve the parent once. Duplicate names share one result. Inspect each status in input order.
   // Hash ordering improves page reuse across large random windows without changing result order.
   Status StatMany(DirectoryRef parent, const std::vector<std::string>& names, std::vector<StatResult>& out,
@@ -144,10 +155,14 @@ class Client {
 
   // Symbolic links. Stat and listings describe the link itself. Native paths
   // never follow links. The OS resolves them when accessing the FUSE mount.
+  // Create a metadata-only FIFO, Unix socket or device entry. Native data IO is unsupported.
+  Status MakeNode(DirectoryRef parent, std::string_view name, SpecialNode node, CreationAttributes owner,
+                  Entry& out) const;
   // Store the target verbatim (1..kMaxSymlinkBytes bytes, no NUL), even if
   // it does not exist. A nonzero expected inode rejects a replaced link.
   Status Symlink(std::string_view target, std::string_view path, FileInfo& out) const;
-  Status Symlink(std::string_view target, DirectoryRef parent, std::string_view name, FileInfo& out) const;
+  Status Symlink(std::string_view target, DirectoryRef parent, std::string_view name, FileInfo& out,
+                 CreationAttributes owner = {}) const;
   Status ReadLink(std::string_view path, std::string& target) const;
   Status ReadLink(DirectoryRef parent, std::string_view name, std::string& target, Inode expected = 0) const;
 
@@ -167,6 +182,9 @@ class Client {
   // All names share writes. After OUTCOME_UNKNOWN compare source and target identities before retrying.
   Status Link(std::string_view existing_path, std::string_view new_path) const;
   Status Link(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name) const;
+  // Refuse a link if the previously resolved source has been replaced.
+  Status Link(DirectoryRef parent, std::string_view name, DirectoryRef new_parent, std::string_view new_name,
+              Inode expected) const;
   Status Unlink(std::string_view path) const;
   Status Unlink(DirectoryRef parent, std::string_view name) const;
 
@@ -209,7 +227,7 @@ class Client {
   Status RenewFile(const FileHandle& handle) const;
   Status CloseFile(const FileHandle& handle) const;
   // The open inode may no longer have a name. FStat leaves name empty.
-  Status FStat(const FileHandle& handle, FileInfo& out) const;
+  Status FStat(const FileHandle& handle, FileInfo& out, InodeAttributes* fields = nullptr) const;
   // Set the mtime of the open file by its stable identity. The file must still have a name.
   Status SetModificationTime(const FileHandle& handle, int64_t mtime_ms) const;
   // Wait for pending metadata on this writable descriptor. May perform IO.
@@ -296,6 +314,8 @@ class Client {
   Status Truncate(std::string_view path, uint64_t size) const;
   Status Truncate(DirectoryRef parent, std::string_view name, uint64_t size) const;
   Status Truncate(const FileHandle& handle, uint64_t size) const;
+  // A single inode edit. Full zeroed blocks become holes, with no physical reservation.
+  Status AllocateRange(const FileHandle& handle, uint64_t offset, uint64_t length, RangeMode mode) const;
 
   // Namespace changes and bulk operations.
   // An existing directory receives the original basename. Resolve both paths against one cwd.
@@ -353,6 +373,7 @@ class Client {
   friend class FileStream;
   friend class posix::File;
   Status HasType(std::string_view path, std::optional<bool> directory, bool& found) const;
+  Status ReadNext(DirectoryStream& stream, std::optional<FileInfo>& entry, InodeAttributes* fields) const;
   void BindDirectory(Inode id, DirectoryHandle& out) const;
   enum class OpenMode { Standard, Replace, Append };
   Status OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode,

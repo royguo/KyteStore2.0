@@ -7,6 +7,7 @@
 
 #include "codec.h"
 #include "components/flat_map.h"
+#include "format/advisory_lock.h"
 #include "format/records.h"
 #include "protocol.h"
 #include "storage/segment.h"
@@ -59,14 +60,23 @@ enum Table : Inode {
   kOpenFiles,
   kRetiredFiles,
   kDirectoryTimes,
-  kWritingBlobs
+  kWritingBlobs,
+  // 11 and 12 belong to the tree's parent and occupancy indexes.
+  kAttributes = 13,
+  kFileLocks = 14,
+  kDirectoryActivity = 15
 };
 // The longest Linux link target needs room for EOF, type, two timestamps
-// and a link count. Preserve the existing ceiling for other metadata tables.
+// and a link count. A lock image has its own bound. Leave at least a
+// quarter of a page free for its key and the tree's framing.
+static_assert(locks::kMaxImageBytes <= 3 * kPageBytes / 4);
 inline constexpr size_t MetadataLimit(Inode table) {
+  if (table == kFileLocks) return locks::kMaxImageBytes;
   return table == kInodes ? sdk::kMaxSymlinkBytes + 32 : kMaxFileBytes;
 }
-inline bool Internal(Inode id) { return id >= kInodes && id <= kWritingBlobs; }
+inline bool Internal(Inode id) {
+  return (id >= kInodes && id <= kWritingBlobs) || (id >= kAttributes && id <= kDirectoryActivity);
+}
 inline bool NumericKey(std::string_view key) { return key.size() == 17 && !key.front(); }
 inline uint64_t NumberAt(std::string_view name, size_t start) {
   uint64_t n = 0;

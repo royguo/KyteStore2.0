@@ -50,19 +50,20 @@ int Errno(const Status& status) {
 File::~File() {
   if (handle_.inode) Close();
 }
-int File::Create(const DirectoryHandle& parent, std::string_view name, int flags) {
-  return Acquire(parent, name, 0, flags);
+int File::Create(const DirectoryHandle& parent, std::string_view name, int flags, CreationAttributes attributes) {
+  return Acquire(parent, name, 0, flags, nullptr, attributes);
 }
 int File::Open(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags) {
   return expected ? Acquire(parent, name, expected, flags) : EINVAL;
 }
 int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags,
-                  ReaderProof* revision) {
+                  ReaderProof* revision, CreationAttributes attributes) {
   if (handle_.inode) return EBADF;
   OpenOptions options;
   // Shared writers publish each successful append or positioned write before
   // returning. FUSE close must not depend on the later RELEASE callback to
   // make data visible to a different mount.
+  options.attributes = attributes;
   options.writer_mode = WriterMode::kShared;
   switch (flags & O_ACCMODE) {
     case O_RDONLY:
@@ -90,7 +91,9 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
 }
 
 bool File::ReadOnly() const { return handle_.inode && (flags_ & O_ACCMODE) == O_RDONLY; }
-int File::Stat(FileInfo& out) const { return handle_.inode ? Errno(client_.FStat(handle_, out)) : EBADF; }
+int File::Stat(FileInfo& out, InodeAttributes* fields) const {
+  return handle_.inode ? Errno(client_.FStat(handle_, out, fields)) : EBADF;
+}
 int File::Read(int64_t offset, size_t count, std::string& data) const {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_WRONLY) return EBADF;
   if (offset < 0) return EINVAL;
@@ -116,6 +119,12 @@ int File::Write(int64_t offset, std::string_view data) {
   if (flags_ & O_DSYNC) return Sync((flags_ & O_SYNC) != O_SYNC);
   return 0;
 }
+int File::Writeback(int64_t offset, std::string_view data) {
+  if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
+  if (offset < 0) return EINVAL;
+  if (data.size() > kMaxRangeBytes || data.size() > static_cast<uint64_t>(INT64_MAX - offset)) return EFBIG;
+  return data.empty() ? 0 : Errno(client_.PWrite(handle_, offset, data));
+}
 int File::CopyRangeTo(int64_t from, File& target, int64_t to, size_t count, size_t& copied) const {
   copied = 0;
   if (!Id() || !target.Id() || (flags_ & O_ACCMODE) == O_WRONLY || (target.flags_ & O_ACCMODE) == O_RDONLY ||
@@ -139,6 +148,12 @@ int File::CopyRangeTo(int64_t from, File& target, int64_t to, size_t count, size
 int File::Truncate(int64_t size) {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
   return size < 0 ? EINVAL : Errno(client_.Truncate(handle_, size));
+}
+int File::Allocate(int64_t offset, int64_t length, RangeMode mode) {
+  if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
+  if (offset < 0 || length <= 0) return EINVAL;
+  if (length > INT64_MAX - offset) return EFBIG;
+  return Errno(client_.AllocateRange(handle_, offset, length, mode));
 }
 int File::SetModificationTime(int64_t mtime_ms) {
   return handle_.inode ? Errno(client_.SetModificationTime(handle_, mtime_ms)) : EBADF;

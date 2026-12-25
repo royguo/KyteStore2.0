@@ -1,3 +1,4 @@
+#include "format/attributes.h"
 #include "owner.h"
 
 namespace neofs::test {
@@ -80,9 +81,46 @@ static void Lifecycle() {
   owner.Call({Op::Symlink, kRoot, "old", 0, "original"}, KYTESTORE_UNSUPPORTED);
   owner.Call({Op::Create, kRoot, "old"});
 }
+static void SpecialFiles() {
+  Owner owner;
+  for (auto kind : {NodeKind::kFifo, NodeKind::kSocket, NodeKind::kBlock, NodeKind::kCharacter}) {
+    const SpecialNode spec{kind, (kind == NodeKind::kBlock || kind == NodeKind::kCharacter) ? 0xabcde123u : 0u};
+    auto args = Request{
+        Op::MakeNode, kRoot, "node", spec.device, attributes::Creation({0644, 1, 2}), static_cast<uint32_t>(kind)};
+    auto created = owner.Call(args).entries.front();
+    CHECK(created.special == spec && !created.symlink && !created.directory && !created.size);
+    owner.Call(args, KYTESTORE_ALREADY_EXISTS);
+    owner.Call({Op::Read, kRoot, "node"}, KYTESTORE_UNSUPPORTED);
+    owner.Call({Op::OpenFile, kRoot, "node"}, KYTESTORE_UNSUPPORTED);
+    owner.Call({Op::Write, kRoot, "node", 0, "misplaced"}, KYTESTORE_UNSUPPORTED);
+    owner.Call({Op::Link, kRoot, "node", kRoot, "alias"});
+    owner.Call({Op::Unlink, kRoot, "node"});
+    owner.Restart();
+    auto after = owner.Stat("alias");
+    CHECK(after.special == spec && after.inode == created.inode && after.nlink == 1);
+    owner.Call({Op::Unlink, kRoot, "alias"});
+    auto invalid = args;
+    invalid.destination = UINT64_MAX;
+    owner.Call(invalid, KYTESTORE_INVALID_ARGUMENT);
+    invalid = args;
+    invalid.limit = 257;
+    owner.Call(invalid, KYTESTORE_INVALID_ARGUMENT);
+  }
+  File f;
+  f.times = {123, 234};
+  f.special = {NodeKind::kFifo, 0};
+  FileView v;
+  CHECK(v.Decode(f.Encode()) && v.special == f.special && v.NonData());
+  f.special.device = 1;
+  CHECK(!v.Decode(f.Encode()));
+  f.special = {NodeKind::kSocket, 0};
+  f.size = 1;
+  CHECK(!v.Decode(f.Encode()));
+}
 }  // namespace neofs::test
 
 int main() {
+  neofs::test::SpecialFiles();
   neofs::test::LinkImages();
   neofs::test::Lifecycle();
 }

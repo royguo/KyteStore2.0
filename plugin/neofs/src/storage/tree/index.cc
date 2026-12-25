@@ -7,6 +7,7 @@ namespace neofs::metadata {
 namespace kt = kytestore::tree;
 namespace {
 static_assert(kWritingBlobs < 11);
+static_assert(kAttributes > 12 && kDirectoryActivity < kName);
 Status Bad() { return Error(KYTESTORE_CORRUPTION); }
 void Big(std::string& key, uint64_t number) {
   for (int shift = 56; shift >= 0; shift -= 8) key.push_back(char(number >> shift));
@@ -184,8 +185,7 @@ Status Index::Scan(Inode table, const Position& begin, size_t limit, ScanRows& r
   return {};
 }
 
-Status Index::Stage(const Edits& edits, const std::set<RowKey>& directories, const std::map<Inode, int64_t>& names,
-                    bool preview) {
+Status Index::Stage(const Edits& edits, const Edges& directories, const std::map<Inode, int64_t>& names, bool preview) {
   size_t bytes = 0;
   for (auto& [key, row] : edits) {
     if (Internal(key.directory) != NumericKey(key.position.name) ||
@@ -197,7 +197,10 @@ Status Index::Stage(const Edits& edits, const std::set<RowKey>& directories, con
     // the table, parent, hash, inode and kind beside the original name.
     bytes += Internal(key.directory) ? 25 + (row ? row->Size() : 0) : 25 + key.position.name.size() + (row ? 9 : 0);
   }
-  for (auto& key : directories) bytes += 40 + key.position.name.size();
+  for (auto& [key, was_directory] : directories) {
+    if (config_.inode_attributes && was_directory && !Subdirectories(key.directory)) return Bad();
+    bytes += 40 + key.position.name.size();
+  }
   // Each non-home owner must be able to serve populated stripes after
   // restart even if the home is offline. Do not trust a stale positive
   // after the last name disappears. Commit counts alongside the names.
@@ -244,10 +247,19 @@ Status Index::Stage(const Edits& edits, const std::set<RowKey>& directories, con
   }
   // A narrow directory-only secondary index lets a restart rebuild Parents
   // without scanning file names, inode contents or extent mappings.
-  for (auto& key : directories) {
+  for (auto& [key, was_directory] : directories) {
     auto encoded = Encode(key.directory, key.position);
     encoded[0] = kEdge;
     auto& row = edits.at(key);
+    // Count the name on this stripe even when the directory inode lives
+    // elsewhere. A preview and a replacement of one directory by another
+    // must not change the count.
+    if (config_.inode_attributes && was_directory != bool(row && row->directory)) {
+      if (!was_directory)
+        ++subdirectories_[key.directory];
+      else if (!--subdirectories_.at(key.directory))
+        subdirectories_.erase(key.directory);
+    }
     if (row && row->directory)
       Save(group_, std::move(encoded), row);
     else

@@ -159,6 +159,7 @@ def check_remote(left, right, rewrite):
 def check_failover(left, right, transition):
     """Keep both clients and populated mappings alive across owner changes."""
     from contextlib import ExitStack
+    from locking import check_conflict, verify_conflict
     import errno
     import time
 
@@ -189,6 +190,23 @@ def check_failover(left, right, transition):
                 break
         assert sorted(by_shard) == [0, 1]
         size = 65536 + 17
+        # POSIX close of *any* fd on the same process/inode releases all
+        # record locks. Use a distinct sentinel per shard so the regular
+        # close-to-open workload cannot release its own lock before a kill.
+        sentinels = {}
+        for i in range(128):
+            path = left / f"sentinel-{i}"
+            path.touch()
+            sentinels[path.stat().st_ino & 0xffff] = path
+            if len(sentinels) == 2:
+                break
+        assert sorted(sentinels) == [0, 1]
+        probes = {}
+        for shard, path in sentinels.items():
+            os.setxattr(by_shard[shard], "user.shard", bytes([shard]))
+            holder = pins.enter_context(path.open("r+b", buffering=0))
+            probes[shard] = pins.enter_context((right / path.name).open("r+b", buffering=0))
+            check_conflict(holder, probes[shard])
         acknowledged = {}
         for step, phase in enumerate(("warm", "takeover", "return", "offline", "restart")):
             if step:
@@ -212,6 +230,9 @@ def check_failover(left, right, transition):
                     # Previous successful close must survive failover before
                     # any new writer is allowed to replace the bytes.
                     ready(check_reopen, peer, acknowledged[shard])
+                assert ready(os.getxattr, peer, "user.shard") == bytes([shard])
+                # Do not retry a grant. Any false success is a test failure.
+                verify_conflict(probes[shard])
                 data = bytes([2 * step + shard + 1]) * size
                 with ready(path.open, "r+b", 0) as writer:
                     assert writer.write(data) == size
@@ -225,4 +246,6 @@ def check_failover(left, right, transition):
                     acknowledged[shard] = bytes([0xa0 + 2 * step + shard]) * size
                     with path.open("r+b", buffering=0) as writer:
                         assert writer.write(acknowledged[shard]) == size
-            print(f"TEST {phase} both shards, acknowledged bytes and fresh mappings PASS retries={retries}", flush=True)
+                verify_conflict(probes[shard])
+            print(f"TEST {phase} both shards, committed data, xattrs, locks and new mappings PASS retries={retries}",
+                  flush=True)

@@ -11,7 +11,7 @@ std::string BasicFile<Bytes>::Encode() const {
   e.VarUInt(size);
   // Keep the common one-name image and the zero-name marker compact.
   // Only a multiply linked inode pays for an explicit count.
-  e.U8((times.created != times.modified ? 16 : 0) |
+  e.U8((special.kind != sdk::NodeKind::kNone ? 32 : 0) | (times.created != times.modified ? 16 : 0) |
        (!nlink      ? 4
         : nlink > 1 ? 8
                     : 0) |
@@ -21,7 +21,10 @@ std::string BasicFile<Bytes>::Encode() const {
                          : 0));
   times.Encode(e);
   if (nlink > 1) e.VarUInt(nlink);
-  if (first.length)
+  if (special.kind != sdk::NodeKind::kNone) {
+    e.U8(static_cast<uint8_t>(special.kind));
+    e.U32(special.device);
+  } else if (first.length)
     e.bytes += first.Encode();
   else
     e.bytes += small;
@@ -39,6 +42,11 @@ bool BasicFile<Bytes>::Decode(std::string_view bytes) {
     nlink = static_cast<uint32_t>(count);
   } else if (kind & 4) {
     nlink = 0;
+  }
+  if (kind & 32) {
+    special.kind = static_cast<sdk::NodeKind>(d.U8());
+    special.device = d.U32();
+    return special.Valid() && d.Done();
   }
   if ((kind & 3) == 2) {
     if (!first.Decode(0, d.Take(d.Left())) || first.length > size) return false;
@@ -289,6 +297,53 @@ Status Files::Resize(Inode id, File& f, uint64_t size) {
   f.times.modified = t_.EditTime();
   return Store(id, f);
 }
+Status Files::AllocateRange(Inode id, File& f, uint64_t offset, uint64_t length, sdk::RangeMode mode) {
+  using sdk::RangeMode;
+  if (!ValidAllocation(offset, length, mode)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  const auto end = offset + length;
+  if (mode == RangeMode::kKeepSize) return {};
+  if (mode == RangeMode::kExtend) return Resize(id, f, std::max(f.size, end));
+  const auto size = mode == RangeMode::kZeroRange ? std::max(f.size, end) : f.size;
+  if (offset >= f.size) return Resize(id, f, size);
+
+  const uint64_t stop = std::min(end, f.size);
+  if (!f.small.empty()) {
+    if (!offset && stop == f.size)
+      f.small.clear();
+    else
+      std::fill(f.small.begin() + offset, f.small.begin() + stop, 0);
+  } else {
+    // Capture at most two partial blocks before editing the index. Cutting
+    // the interior visits extent rows, not all blocks of a sparse file.
+    const auto first = offset / kMaxFileBytes, last = (stop - 1) / kMaxFileBytes;
+    std::array<std::string, 2> edges;
+    std::array<Payload, 2> addresses;
+    std::vector<DataLog::Pending> writes;
+    for (size_t i = 0; i < (first == last ? 1u : 2u); ++i) {
+      const auto block = i ? last : first, start = block * kMaxFileBytes;
+      const auto left = std::max(offset, start) - start;
+      const auto right = std::min(stop - start, uint64_t{kMaxFileBytes});
+      if (!left && (right == kMaxFileBytes || start + right == f.size)) continue;
+      Payload ref;
+      auto s = Block(id, f, block, ref);
+      if (!s.ok()) return s;
+      if (!ref.length || (!left && right >= ref.length)) continue;
+      auto& image = edges[i];
+      s = Read(id, f, start, ref.length, image);
+      if (!s.ok()) return s;
+      if (left < image.size())
+        std::fill(image.begin() + left, image.begin() + std::min<uint64_t>(right, image.size()), 0);
+      writes.push_back({id, block, image, &addresses[i]});
+    }
+    auto s = Discard(id, f, first, last + 1);
+    if (s.ok() && !writes.empty()) s = log_.AppendMany(t_, writes);
+    if (s.ok()) s = Place(f, writes);
+    if (!s.ok()) return s;
+  }
+  if (size > f.size) return Resize(id, f, size);
+  f.times.modified = t_.EditTime();
+  return Store(id, f);
+}
 Status Files::PrepareReplacement(Inode id, FileView& image) {
   const Record* row;
   auto s = t_.Fetch(kInodes, NumberKey(id), row);
@@ -296,7 +351,7 @@ Status Files::PrepareReplacement(Inode id, FileView& image) {
   if (!row) return Error(KYTESTORE_NOT_FOUND);
   if (!row->embedded || row->inode != kInodes || !image.Decode(row->data)) return Damage();
   if (!image.nlink) return Error(KYTESTORE_NOT_FOUND);
-  if (image.symlink) return Error(KYTESTORE_UNSUPPORTED);
+  if (image.NonData()) return Error(KYTESTORE_UNSUPPORTED);
   return {};
 }
 // Whole-file creates and overwrites share one append plan. Each source

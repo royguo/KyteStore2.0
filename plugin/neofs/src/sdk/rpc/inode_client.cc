@@ -16,6 +16,8 @@
 #include "components/peer_call.h"
 #include "components/runtime_call.h"
 #include "components/runtime_mutex.h"
+#include "format/advisory_lock.h"
+#include "format/attributes.h"
 #include "format/bootstrap.h"
 #include "peer_bootstrap.h"
 #include "protocol.h"
@@ -105,7 +107,8 @@ class InodeClient::Impl : public ReadTransport {
       if (batch && (req.op == Op::Lookup || req.op == Op::Read || req.op == Op::ReadRanges)) continue;
       if (req.op == Op::Lookup && req.limit == kLookupIdentity) continue;
       auto home = static_cast<uint16_t>(e.inode);
-      if (home != shard && (!e.directory || req.op == Op::Lookup || req.op == Op::List || req.op == Op::SetTimes))
+      if (home != shard && (!e.directory || req.op == Op::Lookup || req.op == Op::StatNode || req.op == Op::List ||
+                            req.op == Op::SetTimes))
         remote[home].push_back(i);
     }
     for (auto& [home, slots] : remote) {
@@ -143,7 +146,7 @@ class InodeClient::Impl : public ReadTransport {
           Reply reply;
           auto s = Call(home, direct, reply);
           if (!batch) {
-            if (s.ok() && req.op == Op::Lookup &&
+            if (s.ok() && (req.op == Op::Lookup || req.op == Op::StatNode) &&
                 (reply.entries.size() != 1 || reply.entries[0].inode != direct.parent))
               return Error(KYTESTORE_PROTOCOL_ERROR);
             result = std::move(reply);
@@ -256,6 +259,16 @@ class InodeClient::Impl : public ReadTransport {
       const bool defer = req.op == Op::PWrite && (!req.WriteBatch() || grouped) && (req.token & kSingleWriterToken) &&
                          tokens->Live({req.parent, req.token});
       s = writer->Write(shard, req, result, {}, defer, more);
+      // Several shared appenders can repeatedly plan the same partial tail.
+      // Only a definitive rejection leaves this record unpublished. Serialize
+      // one small append at its inode owner after the direct retries run out.
+      // Never replay an ambiguous result or send a large payload through NM.
+      if (s.code == KYTESTORE_CONFLICT && req.op == Op::Append && req.direct && req.token &&
+          !(req.token & kSingleWriterToken) && req.Bytes().size() <= kMaxFileBytes) {
+        result = {};
+        return Send(shard, req.op, false, EncodeForShard(shard, req), result, nullptr, nullptr,
+                    {.files = {&req.parent, 1}});
+      }
       // Fence replies issued before local acknowledgement. The publisher
       // repeats the invalidation after the NM installs the whole batch.
       if (defer) tokens->Edited(shard, req.op, {.files = {&req.parent, 1}}, s.ok());
@@ -278,9 +291,65 @@ class InodeClient::Impl : public ReadTransport {
           x.status = EditName({req.op, req.parent, req.batch[i].name, req.destination, req.batch[i].data});
       }
     }
-    if (req.op == Op::Create || req.op == Op::Symlink || req.op == Op::Mkdir || req.op == Op::MkdirStriped) return {};
+    if (req.op == Op::Create || req.op == Op::MakeNode || req.op == Op::Symlink || req.op == Op::Mkdir ||
+        req.op == Op::MkdirStriped)
+      return {};
     return Resolve(shard, req, result);
   }
+  // GETATTR on a path component can precede every open. When the inode
+  // is known, fetch permissions and stripe hints in one fanout. A named
+  // lookup already includes the owner image. The owner is mandatory even
+  // if its shard is outside the stripe set. Only a remote hint may be stale.
+  enum class AttributeSource { kFetchOwner, kFromLookup };
+  Status CollectAttributes(Inode id, sdk::InodeAttributes& a, AttributeSource source) const {
+    const auto home = id == kRoot ? uint16_t(0) : uint16_t(id);
+    auto owner = [&]() -> Status {
+      if (source == AttributeSource::kFromLookup) return {};
+      Request r{Op::GetAttributes, id, "_"};
+      r.direct = true;
+      Reply reply;
+      auto s = Call(home, r, reply);
+      if (!s.ok()) return s;
+      return attributes::DecodeReply(reply.data, a) ? Status{} : Error(KYTESTORE_PROTOCOL_ERROR);
+    };
+    if (!IsStriped(id)) return owner();
+    const auto stripes = Placement(id, options.shard_count);
+    if (stripes.Size() == 1 && stripes.Contains(home)) return owner();
+    struct Activity {
+      int64_t time = sdk::kTimeUnavailable;  // Newest name edit on one stripe, in Unix milliseconds.
+      uint64_t children = 0;                 // Subdirectory count on that stripe.
+    };
+    std::vector<Activity> stamps(stripes.Size());
+    const bool extra = source == AttributeSource::kFetchOwner && !stripes.Contains(home);
+    auto status = batches.Parallel(stamps.size() + extra, [&](size_t i) -> Status {
+      // The owner reply already includes its own activity. Exactly one
+      // task fills a, and all other tasks have private slots until join.
+      if (i == stamps.size() || stripes.At(i) == home) return owner();
+      const auto shard = stripes.At(i);
+      Request r{Op::DirectoryActivity, id, "_"};
+      r.direct = true;
+      Reply reply;
+      auto s = Call(shard, r, reply);
+      if (!s.ok()) {
+        if (s.code == KYTESTORE_UNAVAILABLE || s.code == KYTESTORE_BUSY || s.code == KYTESTORE_DEADLINE_EXCEEDED ||
+            s.code == KYTESTORE_IO_TIMEOUT || s.code == KYTESTORE_CLOSED)
+          return {};
+        return s;
+      }
+      Decoder d(reply.data);
+      stamps[i].time = d.U64();
+      stamps[i].children = d.U64();
+      return d.Done() && attributes::ValidTime(stamps[i].time) ? Status{} : Error(KYTESTORE_PROTOCOL_ERROR);
+    });
+    if (status.ok())
+      for (auto stamp : stamps) {
+        if (stamp.children > UINT64_MAX - a.subdirectories) return Error(KYTESTORE_PROTOCOL_ERROR);
+        attributes::Observe(a, stamp.time);
+        a.subdirectories += stamp.children;
+      }
+    return status;
+  }
+
   void Count(Op op, bool batch) const {
     if (op == Op::PRead || (batch && (op == Op::Read || op == Op::Lookup || op == Op::ReadRanges))) ++read_rpcs;
     if ((batch && op == Op::Create) || op == Op::Ingest) ++create_rpcs;
@@ -490,7 +559,7 @@ class InodeClient::Impl : public ReadTransport {
     if (s.ok() && request.op == Op::PRead && !ValidHandleRead(request, reply)) return Error(KYTESTORE_PROTOCOL_ERROR);
     if (s.ok() && stat) {
       if (reply.entries.size() != 1 || reply.entries.front().inode != h.inode || reply.entries.front().directory ||
-          reply.more || !reply.data.empty() || !reply.results.empty())
+          reply.more || (request.op != Op::StatNode && !reply.data.empty()) || !reply.results.empty())
         return Error(KYTESTORE_PROTOCOL_ERROR);
       // A file may have been renamed, replaced or unlinked since open.
       *stat = reply.entries.front();
@@ -637,8 +706,8 @@ class InodeClient::Impl : public ReadTransport {
     out = std::move(ordered);
     return status;
   }
-  Status Walk(Inode dir, std::optional<uint16_t> requested, std::string_view cursor, uint32_t limit,
-              Listing& out) const;
+  Status Walk(Inode dir, std::optional<uint16_t> requested, std::string_view cursor, uint32_t limit, Listing& out,
+              std::vector<std::optional<sdk::InodeAttributes>>* headers = nullptr) const;
   struct ComponentArgs {
     Op op;                      // Operation for a single directory component.
     Inode parent;               // Source directory.
@@ -669,7 +738,9 @@ class InodeClient::Impl : public ReadTransport {
     if (entry) {
       if (reply.entries.size() != 1 || reply.entries[0].name != r.name) return Error(KYTESTORE_PROTOCOL_ERROR);
       const auto& created = reply.entries.front();
-      if ((op != Op::Lookup && static_cast<uint16_t>(created.inode) != shard) ||
+      // A successful redirected lookup preserves the original inode owner
+      // after a move. Only new inodes must live with the name.
+      if ((op != Op::Lookup && op != Op::StatNode && static_cast<uint16_t>(created.inode) != shard) ||
           (op == Op::MkdirStriped &&
            (!created.directory || !IsStriped(created.inode) ||
             Placement(created.inode, options.shard_count).Size() != (width ? width : options.shard_count)))) {
@@ -875,6 +946,37 @@ Status InodeClient::GetDirectoryShards(Inode parent, std::vector<uint16_t>& out)
   for (uint16_t i = 0; i < range.Size(); ++i) out[i] = range.At(i);
   return {};
 }
+Status InodeClient::FileLock(OpenToken h, const sdk::AdvisoryLock& lock, sdk::AdvisoryLock* conflict) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (!impl_->filesystem.inode_attributes || (h.token & kSingleWriterToken)) return Error(KYTESTORE_UNSUPPORTED);
+  if (!locks::Valid(lock) || (conflict && lock.type == sdk::LockType::kUnlock))
+    return Error(KYTESTORE_INVALID_ARGUMENT);
+  std::string reply;
+  auto op = conflict ? Op::GetLock : Op::SetLock;
+  auto s = impl_->Handle(h, {op, h.inode, "_", 0, locks::Encode(lock)}, &reply);
+  if (s.ok() && conflict && !locks::Decode(reply, *conflict)) return Error(KYTESTORE_PROTOCOL_ERROR);
+  return s;
+}
+Status InodeClient::GetAttributes(Inode id, sdk::InodeAttributes& out) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (!ValidDirectory(id, impl_->options.shard_count)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (!impl_->filesystem.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
+  auto ticket = impl_->admission.Try(Impl::kCallBytes);
+  if (!ticket) return impl_->Reject();
+  return impl_->CollectAttributes(id, out, Impl::AttributeSource::kFetchOwner);
+}
+Status InodeClient::SetAttributes(Inode id, const sdk::AttributeChange& change) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (!ValidDirectory(id, impl_->options.shard_count)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (!impl_->filesystem.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
+  if (!attributes::Valid(change)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  auto ticket = impl_->admission.Try(Impl::kCallBytes);
+  if (!ticket) return impl_->Reject();
+  Request r{Op::SetAttributes, id, "_", 0, attributes::Encode(change)};
+  r.direct = true;
+  Reply reply;
+  return impl_->Call(id == kRoot ? 0 : uint16_t(id), r, reply);
+}
 Status InodeClient::Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryOptions options) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (!options.Valid(impl_->options.shard_count)) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -884,10 +986,11 @@ Status InodeClient::Mkdir(Inode parent, std::string_view name, Entry& out, Direc
     if (!s.ok()) return s;
     options.stripe_count = width;
   }
-  if (options.stripe_count == DirectoryOptions::kAllShards) return Mkdir(parent, name, out, DirectoryLayout::kStriped);
-  if (options.stripe_count == 1) return impl_->Component({Op::Mkdir, parent, name}, &out);
-  const auto width = static_cast<uint16_t>(options.stripe_count);
-  return impl_->Component({Op::MkdirStriped, parent, name, 0, {}, width}, &out);
+  if (!options.attributes.Empty() && !impl_->filesystem.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
+  const auto op = options.stripe_count == 1 ? Op::Mkdir : Op::MkdirStriped;
+  const uint16_t width =
+      op == Op::Mkdir || options.stripe_count == DirectoryOptions::kAllShards ? 0 : options.stripe_count;
+  return impl_->Component({op, parent, name, 0, attributes::Creation(options.attributes), width}, &out);
 }
 Status InodeClient::Mkdir(Inode parent, std::string_view name, Entry& out, DirectoryLayout layout) const {
   if (layout != DirectoryLayout::kLocal && layout != DirectoryLayout::kStriped)
@@ -895,12 +998,27 @@ Status InodeClient::Mkdir(Inode parent, std::string_view name, Entry& out, Direc
   auto op = layout == DirectoryLayout::kStriped ? Op::MkdirStriped : Op::Mkdir;
   return impl_ ? impl_->Component({op, parent, name}, &out) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::Symlink(Inode parent, std::string_view name, std::string_view target, Entry& out) const {
+Status InodeClient::MakeNode(Inode parent, std::string_view name, sdk::SpecialNode node, sdk::CreationAttributes owner,
+                             Entry& out) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (!impl_->filesystem.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
+  if (!node.Valid() || !owner.Complete()) return Error(KYTESTORE_INVALID_ARGUMENT);
+  auto s = impl_->Component(
+      {Op::MakeNode, parent, name, node.device, attributes::Creation(owner), 0, static_cast<uint32_t>(node.kind)},
+      &out);
+  if (s.ok() && out.special != node) return Error(KYTESTORE_OUTCOME_UNKNOWN);
+  return s;
+}
+Status InodeClient::Symlink(Inode parent, std::string_view name, std::string_view target, Entry& out,
+                            sdk::CreationAttributes owner) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (!ValidLinkTarget(target)) return Error(KYTESTORE_INVALID_ARGUMENT);
   if (!impl_->filesystem.symbolic_links) return Error(KYTESTORE_UNSUPPORTED);
   Entry created;
-  auto s = impl_->Component({Op::Symlink, parent, name, 0, target}, &created);
+  if (!owner.Empty() && (!owner.Complete() || owner.mode != 0777)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  if (!owner.Empty() && !impl_->filesystem.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
+  const uint64_t ids = owner.Empty() ? 0 : (uint64_t(owner.uid) << 32) | owner.gid;
+  auto s = impl_->Component({Op::Symlink, parent, name, ids, target, 0, owner.Empty() ? 0u : kSymlinkOwner}, &created);
   if (!s.ok()) return s;
   if (!created.symlink || created.size != target.size()) return Error(KYTESTORE_OUTCOME_UNKNOWN);
   out = std::move(created);
@@ -929,7 +1047,16 @@ Status InodeClient::ResolveName(Inode parent, std::string_view name, Entry& out)
   return impl_ ? impl_->Component({Op::Lookup, parent, name, 0, {}, 0, kLookupIdentity}, &out)
                : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::Lookup(Inode parent, std::string_view name, Entry& out) const {
+Status InodeClient::Lookup(Inode parent, std::string_view name, Entry& out, sdk::InodeAttributes* fields) const {
+  if (fields) {
+    if (!impl_) return Error(KYTESTORE_CLOSED);
+    if (!impl_->filesystem.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
+    std::string bytes;
+    auto s = impl_->Component({Op::StatNode, parent, name}, &out, &bytes);
+    if (s.ok() && !attributes::DecodeReply(bytes, *fields)) return Error(KYTESTORE_PROTOCOL_ERROR);
+    return s.ok() && out.directory ? impl_->CollectAttributes(out.inode, *fields, Impl::AttributeSource::kFromLookup)
+                                   : s;
+  }
   return impl_ ? impl_->Component({Op::Lookup, parent, name}, &out) : Error(KYTESTORE_CLOSED);
 }
 Status InodeClient::ReadFile(Inode parent, std::string_view name, std::string& data) const {
@@ -996,7 +1123,9 @@ Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out
   std::string data;
   auto flags =
       OpenFlags(options) | (replace ? kOpenReplace : 0) | (eof ? kOpenAtEnd : 0) | (revision ? kOpenRevision : 0);
-  auto s = impl_->Component({Op::OpenFile, parent, name, 0, {}, 0, flags}, nullptr, &data);
+  if (!options.attributes.Empty() && !impl_->filesystem.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
+  auto s = impl_->Component({Op::OpenFile, parent, name, 0, attributes::Creation(options.attributes), 0, flags},
+                            nullptr, &data);
   if (replace && s.code == KYTESTORE_UNSUPPORTED) {
     // A moved name or hard link can point to another owner. Stage an empty
     // file with a writer grant, then publish it using the existing atomic
@@ -1038,7 +1167,15 @@ Status InodeClient::SeekExtent(OpenToken h, uint64_t offset, SeekWhence whence, 
   if (!s.ok()) return s;
   return DecodeSeekResult(bytes, offset, whence, result);
 }
-Status InodeClient::FStat(OpenToken h, FileInfo& out) const {
+Status InodeClient::FStat(OpenToken h, FileInfo& out, sdk::InodeAttributes* fields) const {
+  if (fields) {
+    if (!impl_) return Error(KYTESTORE_CLOSED);
+    if (!impl_->filesystem.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
+    std::string bytes;
+    auto s = impl_->Handle(h, {Op::StatNode}, &bytes, &out);
+    if (s.ok() && !attributes::DecodeReply(bytes, *fields)) return Error(KYTESTORE_PROTOCOL_ERROR);
+    return s;
+  }
   return impl_ ? impl_->Handle(h, {Op::Lookup}, nullptr, &out) : Error(KYTESTORE_CLOSED);
 }
 std::shared_ptr<void> InodeClient::Track(OpenToken key, std::chrono::steady_clock::time_point sent) const {
@@ -1135,6 +1272,13 @@ Status InodeClient::Append(OpenToken h, std::string_view bytes, uint64_t& offset
 Status InodeClient::Truncate(OpenToken h, uint64_t size) const {
   return impl_ ? impl_->Handle(h, {Op::Truncate, h.inode, "", size}) : Error(KYTESTORE_CLOSED);
 }
+Status InodeClient::AllocateRange(OpenToken h, uint64_t offset, uint64_t length, sdk::RangeMode mode) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  if (!ValidAllocation(offset, length, mode)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  Encoder e;
+  e.U64(length);
+  return impl_->Handle(h, {Op::AllocateRange, h.inode, "", offset, std::move(e.bytes), static_cast<uint32_t>(mode)});
+}
 Status InodeClient::FreezeDirectory(Inode parent, const Entry& child) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (!child.directory || !Sequence(child.inode)) return Error(KYTESTORE_INVALID_ARGUMENT);
@@ -1176,8 +1320,17 @@ Status InodeClient::Unlink(Inode parent, std::string_view name) const {
 Status InodeClient::Rmdir(Inode parent, std::string_view name) const {
   return impl_ ? impl_->Component({Op::Rmdir, parent, name}) : Error(KYTESTORE_CLOSED);
 }
-Status InodeClient::Link(Inode parent, std::string_view name, Inode dest, std::string_view target) const {
-  return impl_ ? impl_->Component({Op::Link, parent, name, dest, target}) : Error(KYTESTORE_CLOSED);
+Status InodeClient::Link(Inode parent, std::string_view name, Inode dest, std::string_view target,
+                         Inode expected) const {
+  if (!impl_) return Error(KYTESTORE_CLOSED);
+  // The FUSE source is an inode. Validate the cached name under Prepare
+  // even if both names currently route to the same owner.
+  if (expected) {
+    auto ticket = impl_->admission.Try(Impl::kCallBytes);
+    if (!ticket) return impl_->Reject();
+    return impl_->EditName({Op::Link, parent, std::string(name), dest, std::string(target)}, expected);
+  }
+  return impl_->Component({Op::Link, parent, name, dest, target});
 }
 Status InodeClient::Rename(Inode parent, std::string_view name, Inode dest, std::string_view target,
                            RenameMode mode) const {
@@ -1186,8 +1339,9 @@ Status InodeClient::Rename(Inode parent, std::string_view name, Inode dest, std:
   return impl_ ? impl_->Component({op, parent, name, dest, target}) : Error(KYTESTORE_CLOSED);
 }
 
-Status InodeClient::ListFiles(Inode dir, std::string_view cursor, uint32_t limit, Listing& out) const {
-  return impl_ ? impl_->Walk(dir, {}, cursor, limit, out) : Error(KYTESTORE_CLOSED);
+Status InodeClient::ListFiles(Inode dir, std::string_view cursor, uint32_t limit, Listing& out,
+                              std::vector<std::optional<sdk::InodeAttributes>>* headers) const {
+  return impl_ ? impl_->Walk(dir, {}, cursor, limit, out, headers) : Error(KYTESTORE_CLOSED);
 }
 Status InodeClient::ListShard(Inode dir, uint16_t shard, std::string_view cursor, uint32_t limit, Listing& out) const {
   return impl_ ? impl_->Walk(dir, shard, cursor, limit, out) : Error(KYTESTORE_CLOSED);
@@ -1210,7 +1364,7 @@ std::string InodeClient::CursorAfter(Inode dir, std::string_view name) const {
   return EncodeCursor(o, dir, Route(dir, name, o.shard_count), false, name);
 }
 Status InodeClient::Impl::Walk(Inode dir, std::optional<uint16_t> requested, std::string_view cursor, uint32_t limit,
-                               Listing& out) const {
+                               Listing& out, std::vector<std::optional<sdk::InodeAttributes>>* headers) const {
   auto ticket = admission.Try(kCallBytes);
   if (!ticket) return Reject();
   const auto& o = options;
@@ -1235,13 +1389,27 @@ Status InodeClient::Impl::Walk(Inode dir, std::optional<uint16_t> requested, std
       return Error(KYTESTORE_INVALID_ARGUMENT);
   }
   Listing result;
+  std::vector<std::optional<sdk::InodeAttributes>> attributes_page;
+  if (headers) attributes_page.reserve(limit);
   // Walk one shard at a time. A partial response must never advance the caller's cursor on a later shard error.
   for (;;) {
     uint32_t budget = limit - result.entries.size();
     Reply r;
-    auto s = Call(shard, {Op::List, dir, after, 0, {}, budget}, r);
+    auto s = Call(shard, {Op::List, dir, after, 0, {}, budget | (headers ? kListWithAttributes : 0)}, r);
     if (!s.ok()) return s;
     if (r.entries.size() > budget || (r.more && r.entries.size() != budget)) return Error(KYTESTORE_PROTOCOL_ERROR);
+    if (headers) {
+      Decoder d(r.data);
+      for (const auto& entry : r.entries) {
+        auto image = d.String(kMaxFileBytes);
+        auto& row = attributes_page.emplace_back();
+        if (entry.directory || uint16_t(entry.inode) != shard) {
+          if (!image.empty()) return Error(KYTESTORE_PROTOCOL_ERROR);
+        } else if (!attributes::DecodeReply(image, row.emplace()) || !row->extended.empty() || row->subdirectories)
+          return Error(KYTESTORE_PROTOCOL_ERROR);
+      }
+      if (!d.Done()) return Error(KYTESTORE_PROTOCOL_ERROR);
+    }
     for (auto& e : r.entries) result.entries.emplace_back(std::move(e));
     if (!r.more) {
       if (requested || slot + 1 == range.Size()) break;
@@ -1254,6 +1422,7 @@ Status InodeClient::Impl::Walk(Inode dir, std::optional<uint16_t> requested, std
       break;
     }
   }
+  if (headers) *headers = std::move(attributes_page);
   out = std::move(result);
   return {};
 }

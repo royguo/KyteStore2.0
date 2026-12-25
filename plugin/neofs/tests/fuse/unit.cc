@@ -10,6 +10,7 @@
 #include "callbacks.h"
 #include "lookup_batch.h"
 
+extern "C" void* __wrap_fuse_req_userdata(fuse_req_t req) { return req; }
 static int last_reply = 0;
 extern "C" int __wrap_fuse_reply_err(fuse_req_t, int error) {
   CHECK(!last_reply);
@@ -20,7 +21,8 @@ extern "C" int __wrap_fuse_reply_err(fuse_req_t, int error) {
 namespace neofs::mount {
 static void Locks() {
   auto ops = Mount::Operations();
-  CHECK(ops.flock && ops.setlk && ops.getlk && ops.symlink && ops.readlink && ops.readdir && ops.readdirplus);
+  CHECK(ops.flock && ops.setlk && ops.getlk && ops.link && ops.fallocate && ops.symlink && ops.readlink &&
+        ops.readdir && ops.readdirplus);
   fuse_conn_info conn{};
   conn.want = FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_AUTO_INVAL_DATA;
   conn.capable = FUSE_CAP_FLOCK_LOCKS | FUSE_CAP_POSIX_LOCKS;
@@ -37,18 +39,20 @@ static void Locks() {
   CHECK(dataset.MetadataTTL() > 0 && (conn.want & FUSE_CAP_READDIRPLUS) && !(conn.want & FUSE_CAP_READDIRPLUS_AUTO));
   conn.capable = FUSE_CAP_FLOCK_LOCKS | FUSE_CAP_POSIX_LOCKS;
   CHECK((conn.want & conn.capable) == conn.capable && !(conn.want & FUSE_CAP_WRITEBACK_CACHE));
+  // Old volumes cannot persist grants. Never allow a local-only fallback.
+  auto req = reinterpret_cast<fuse_req_t>(&mount);
   for (auto type : {F_RDLCK, F_WRLCK, F_UNLCK}) {
     struct flock lock {};
     lock.l_type = type;
-    ops.getlk(nullptr, 1, nullptr, &lock);
+    ops.getlk(req, 1, nullptr, &lock);
     CHECK(std::exchange(last_reply, 0) == EOPNOTSUPP);
     for (int wait : {0, 1}) {
-      ops.setlk(nullptr, 1, nullptr, &lock, wait);
+      ops.setlk(req, 1, nullptr, &lock, wait);
       CHECK(std::exchange(last_reply, 0) == EOPNOTSUPP);
     }
   }
   for (auto op : {LOCK_SH, LOCK_EX, LOCK_EX | LOCK_NB, LOCK_UN}) {
-    ops.flock(nullptr, 1, nullptr, op);
+    ops.flock(req, 1, nullptr, op);
     CHECK(std::exchange(last_reply, 0) == EOPNOTSUPP);
   }
 }
@@ -67,8 +71,13 @@ static void PageCache() {
   }
   fuse_file_info file{};
   file.writepage = 1;
-  Mount::Operations().write(nullptr, 1, "x", 1, 0, &file);
-  CHECK(std::exchange(last_reply, 0) == EOPNOTSUPP);
+  auto request = reinterpret_cast<fuse_req_t>(&mount);
+  Mount::Operations().write(request, 1, "x", 1, 0, &file);
+  CHECK(std::exchange(last_reply, 0) == EBADF);
+  mount.files.try_emplace(file.fh, client);
+  Mount::Operations().write(request, 1, "x", 1, 0, &file);
+  CHECK(std::exchange(last_reply, 0) == EBADF);
+  CHECK(mount.files.at(file.fh).Barrier(0) == EBADF);
 
   CachedPages pages;
   ReaderProof a{1, 2, 3, 4}, update{1, 2, 3, 6}, restart{1, 2, 5, 6};

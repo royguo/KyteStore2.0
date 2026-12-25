@@ -85,7 +85,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 add_library(neofs_metadata_core OBJECT src/inspection/page.cc src/index/directory.cc
   src/index/direct.cc src/index/aligned.cc src/index/recover_data.cc src/index/batch.cc src/index/tables.cc src/index/extent_index.cc src/index/files.cc src/index/filesystem.cc src/index/rename.cc src/index/ranges.cc
-  src/index/write_ranges.cc
+  src/index/write_ranges.cc src/index/attributes.cc src/index/advisory_locks.cc
   src/index/link.cc src/index/namespace_edit.cc src/index/directory_transaction/intents.cc src/index/namespace_plan.cc
   src/index/namespace_executor.cc src/transaction/manager.cc src/transaction/participant.cc src/index/handles.cc src/index/ingest.cc src/index/unlink.cc
   src/gc/cleaner.cc src/gc/audit.cc src/storage/data.cc src/storage/data_blob_manager.cc src/storage/content.cc

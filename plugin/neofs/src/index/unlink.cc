@@ -15,6 +15,7 @@ Status FileSystem::DropLink(Tables& t, Inode id, uint64_t transaction) {
   auto s = files.Load(id, f);
   if (!s.ok()) return s;
   if (!f.nlink) return InvalidRetirement();
+  if (auto status = TouchLinks(t, id); !status.ok()) return status;
   if (--f.nlink) return files.Store(id, f);
   // The last link revokes only exclusive writers. Reader and shared pins
   // keep their original inode. A failed preview cannot change the live hint.

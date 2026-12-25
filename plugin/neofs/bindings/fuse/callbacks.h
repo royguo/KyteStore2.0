@@ -26,5 +26,9 @@ struct Request<Fn> {
 
 struct stat Attributes(const FileInfo& info);
 fuse_entry_param Entry(const FileInfo& info, double ttl);
+sdk::CreationAttributes Creation(fuse_req_t req, mode_t mode);
+int CompleteStat(Mount& mount, struct stat& attr, const sdk::InodeAttributes* fields = nullptr);
+int SetFields(fuse_req_t req, Inode id, const struct stat& attr, int mask);
+void InstallAttributes(fuse_lowlevel_ops& ops);
 void InstallDirectoryOps(fuse_lowlevel_ops& ops);
 }  // namespace neofs::mount
