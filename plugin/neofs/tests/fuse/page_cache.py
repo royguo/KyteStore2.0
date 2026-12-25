@@ -247,11 +247,20 @@ def check_failover(left, right, transition):
                 assert os.pread(new.fileno(), 4096, tail) == b"b" * 4096
 
         small = [SmallReopen(left, right, size) for size in (1024, 4096)]
+        # Use distinct names. Linux can serialize repeated lookups of a
+        # single dentry before those requests reach the FUSE window.
+        samples = []
+        for index in range(24):
+            path = right / f"queued-{index}"
+            data = bytes([index + 1]) * 4096
+            path.write_bytes(data)
+            samples.append((left / path.name, path.stat().st_ino, data))
+
         acknowledged = {}
         readers = {}
         for step, phase in enumerate(("warm", "takeover", "return", "offline", "restart")):
             if phase in ("takeover", "return", "offline"):
-                check_transition(phase, transition, readers, transient)
+                check_transition(phase, transition, readers, transient, samples)
             elif step:
                 transition(phase)
             if phase == "offline":
@@ -323,6 +332,13 @@ def check_failover(left, right, transition):
                 verify_conflict(probes[shard])
             print(f"TEST {phase} both shards, committed data, xattrs, locks and new mappings PASS retries={retries}",
                   flush=True)
+        # All requests that failed during a transition must be retryable
+        # on fresh descriptors once both owners have restarted.
+        for path, inode, data in samples:
+            with path.open("rb", buffering=0) as fresh:
+                assert fresh.read() == data and os.fstat(fresh.fileno()).st_ino == inode
+            path.unlink()
+        print("TEST 24 independent names reopened after owner restart PASS", flush=True)
         held.close()
         after_release(rival.fileno(), b"b" * 4096)
         rival.close()

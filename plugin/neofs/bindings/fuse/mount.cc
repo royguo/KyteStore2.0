@@ -95,11 +95,13 @@ int Mount::Run(const char* path) {
           std::fprintf(stderr,
                        "NeoFS mount metadata_peak=%zu metadata_limit=%zu metadata_submitted=%llu "
                        "metadata_rejected=%llu sdk_rejected=%llu metadata_merged=%llu metadata_wakeups=%llu "
-                       "metadata_bypassed=%llu\n",
+                       "metadata_bypassed=%llu metadata_deferred=%llu deferred_peak=%zu deferred_limit=%zu "
+                       "metadata_retained_peak=%zu\n",
                        metadata.Peak(), metadata.Limit(), (unsigned long long)metadata.Submitted(),
                        (unsigned long long)metadata.Rejected(), (unsigned long long)stats.rejected,
                        (unsigned long long)metadata.Merged(), (unsigned long long)metadata.Wakeups(),
-                       (unsigned long long)metadata.Bypassed());
+                       (unsigned long long)metadata.Bypassed(), (unsigned long long)metadata.Deferred(),
+                       metadata.DeferredPeak(), metadata.DeferredLimit(), metadata.RetainedPeak());
           std::fprintf(stderr,
                        "NeoFS mount read_peak=%u read_limit=%u grouped_reads=%llu read_groups=%llu "
                        "queue_rejected=%llu\n",

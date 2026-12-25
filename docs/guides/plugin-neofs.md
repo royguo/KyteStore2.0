@@ -839,7 +839,19 @@ The mount thread owns the handle tables and validates cached pages. When the fir
 
 The mount can combine queued directory `GETATTR` requests for the same inode, parent and name before dispatch. Later requests cannot join an in-flight group. File attributes, descriptor queries, `LOOKUP` and `OPEN` keep their own checks.
 
-The [metadata queue](../../plugin/neofs/bindings/fuse/metadata_window.cc) takes up to half the SDK call budget, rounded down, with a minimum of one slot and a cap at the asynchronous read depth. On unmount, compare `metadata_peak` with `metadata_limit`. The peak includes requests waiting for an earlier reply. `metadata_submitted` counts submissions and `metadata_rejected` counts requests affected by a refused runtime post. `metadata_merged` counts directory requests that shared an earlier unsent query. Each still consumes one queue slot. `metadata_wakeups` counts completion notifications. Several completions can share a notification. `metadata_bypassed` counts replies that passed a blocked head. Check `sdk_rejected` for admission failures across the SDK.
+The [metadata queue](../../plugin/neofs/bindings/fuse/metadata_window.cc) reserves at most half the SDK call budget for execution, rounded down, with a minimum of one slot and a cap at the asynchronous read depth. When these slots fill, the dispatcher can still accept metadata and serve unrelated reads and closes. A deferred request uses no coroutine or SDK call slot. Once the dispatcher observes SDK completion it can post the oldest deferred request on the same runtime, even if the completed reply must wait for an earlier one.
+
+The mount reserves extra storage for half the execution slot count, rounded up. This allowance is capped at 1/64 of the SDK work memory budget at an estimated 2 KiB per entry. Deferred jobs and completed results awaiting publication share the available space. For example, eight execution slots and four extra entries allow at most 12 outstanding metadata requests. When storage fills, the mount polls for completions and lock deadlines before receiving more work. Inode waits, namespace changes and unmount also cover deferred requests.
+
+Compare these counters on clean unmount.
+
+| Counter | Interpretation |
+| --- | --- |
+| `metadata_peak`, `metadata_limit` | Peak and limit for execution slots, including staged queries and each directory follower. |
+| `metadata_deferred`, `deferred_peak`, `deferred_limit` | Cumulative requests deferred before posting, peak still awaiting dispatch and extra storage allowance. |
+| `metadata_retained_peak` | Peak outstanding metadata requests across all stages. Bounded by `metadata_limit + deferred_limit`. |
+| `metadata_submitted`, `metadata_rejected`, `sdk_rejected` | Metadata requests accepted by the window, requests affected by a refused runtime post and SDK-wide admission failures. |
+| `metadata_merged`, `metadata_wakeups`, `metadata_bypassed` | Extra directory requests sharing an unsent query, completion notifications and independent replies that passed a blocked head. Several completions may share a notification. |
 
 After draining reads and metadata operations, `RELEASE` can hand an ordinary read-only token to the [SDK queue](../../plugin/neofs/src/sdk/lease/reader_releases.h). Linux can receive success before the NM acknowledges the release. One batch of up to 64 tokens can wait behind the sending batch. The SDK groups these tokens by inode shard, drains accepted work before shutdown and logs failures. A lost reply leaves any outstanding pin to expire. Queue refusal, a lock attempt or a writable descriptor keeps the acknowledged close path. Explicit native `CloseFile` still waits for its result.
 
@@ -1125,7 +1137,7 @@ For 1 TiB of dense external file payload, three replicas alone require about 3 T
 
 ### FUSE dispatch timing
 
-With `--profile-dispatch=true`, a clean unmount prints [`NeoFS dispatch`](../../plugin/neofs/bindings/fuse/dispatch_profile.cc) to stderr. The `phase` rows split dispatcher wall time across receive, processing, waits and replies, charging nested intervals once. `poll` includes idle time. `capacity` measures time waiting for completion notifications at a full [metadata queue](#ch10).
+With `--profile-dispatch=true`, a clean unmount prints [`NeoFS dispatch`](../../plugin/neofs/bindings/fuse/dispatch_profile.cc) to stderr. The `phase` rows split dispatcher wall time across receive, processing, waits and replies, charging nested intervals once. `poll` includes idle time. `capacity` measures dispatcher waits when all [metadata storage](#ch10) is in use. Compare it with `submit_ns`, which includes time spent waiting for an execution slot while the dispatcher can handle other requests.
 
 The `op` rows accumulate nanoseconds per asynchronous operation. Divide a stage total by nonzero `jobs` for the mean. `execute_ns` includes SDK and RPC work. `ordered_min_ns` is the portion of `ready_ns` known to depend on reply order. Reads separate time to callback entry (`callback_ns`) from the kernel reply (`reply_ns`). Jobs can overlap. Keep their times separate from dispatcher intervals. See the [counter definitions](../../plugin/neofs/bench/README.md#profile-fuse-dispatch).
 

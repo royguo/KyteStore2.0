@@ -75,7 +75,14 @@ def exercise_mounts(binary, address, work, env, transition):
         assert window, f"{side} did not drain its metadata queue"
         peak, limit, submitted, rejected = map(int, window.groups())
         assert 0 < peak <= min(limit, submitted) and rejected == 0, window.group()
-        print("TEST", side, window.group(), flush=True)
+        queue = re.search(r"metadata_deferred=(\d+) deferred_peak=(\d+) "
+                          r"deferred_limit=(\d+) metadata_retained_peak=(\d+)", report)
+        assert queue, f"{side} did not report deferred admission"
+        deferred, deferred_peak, deferred_limit, retained = map(int, queue.groups())
+        assert deferred_peak <= deferred <= submitted, queue.group()
+        assert deferred_peak <= deferred_limit <= (limit + 1) // 2, queue.group()
+        assert max(peak, deferred_peak) <= retained <= limit + deferred_limit, queue.group()
+        print("TEST", side, window.group(), queue.group(), flush=True)
     counters = re.search(r"cache_reuse=(\d+) cache_cold=(\d+)", (work / "mount-right.log").read_text())
     assert counters and min(map(int, counters.groups())) > 0, "test must exercise retention and invalidation"
     print("TEST reader", counters.group(), flush=True)
