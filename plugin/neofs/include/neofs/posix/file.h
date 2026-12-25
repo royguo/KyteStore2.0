@@ -45,6 +45,9 @@ class File {
   int Close();
 
  protected:
+  // The mount retains this description and serializes its operations
+  // until done. A rejected post returns errno without invoking done.
+  int SubmitWrite(int64_t offset, std::string_view data, bool writeback, std::function<void(int)> done);
   // Only the mount requests an inode revision with a read-only open.
   int Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags,
               ReaderProof* revision = nullptr, CreationAttributes attributes = {});

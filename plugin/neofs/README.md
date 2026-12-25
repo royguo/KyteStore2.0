@@ -27,6 +27,7 @@ output/neofs/
 ├── bin/neofs_metaserver
 ├── bin/neofs_doctor
 ├── bin/neofs_fsck
+├── bin/neofs_fio            # Linux SDK, FUSE and mmap comparison
 ├── bin/neofs_mount          # --with-fuse
 ├── share/licenses/neofs/folly/LICENSE
 ├── include/neofs/
@@ -572,7 +573,9 @@ The SDK uses the current local routing snapshot. It discards a late reply if the
 
 The optional [FUSE client](bindings/fuse) mounts an existing namespace in the foreground. Pass [`--mount-target=~/neofs`](../../docs/guides/plugin-neofs.md#mount-neofs-on-linux) to select an empty directory. The default read/write mount supports [shared and private mappings and close-to-open visibility](../../docs/guides/plugin-neofs.md#page-cache-and-visibility). Use the native C++ API or Linux calls on the mount. Native paths never follow links.
 
-The dispatcher submits reads on read-only descriptions to the native [read queue](src/sdk/io/read_queue.cc). Its read window uses the lower of the resolved SDK read depth and the number of pairs of maximum-size ranges that fit in the work budget, with a minimum of one. No time is reserved for batching. Handle release waits for its own replies. Directory enumeration streams pages of up to 512 entries. When the kernel requests attributes with a page, local files carry their mode and timestamps in the same reply. Directories and moved files can require additional owner lookups. For training on fixed data, `--immutable-dataset=true` enables a read-only mount with 60-second name and attribute caching and requests `readdirplus` when available.
+Use [neofs_fio](../../docs/guides/plugin-neofs.md#compare-native-and-mounted-io) to compare equivalent native, mounted and mapped operations. Independent writable inodes use bounded concurrency on SDK workers. An open, sync or release waits for pending writes on its inode. After a mutable reopen the mount invalidates the SDK extent maps for that inode, including hard-link aliases.
+
+The dispatcher submits reads on read-only and read/write descriptions to the native [read queue](src/sdk/io/read_queue.cc). Its read window uses the lower of the resolved SDK read depth and the number of pairs of maximum-size ranges that fit in the work budget, with a minimum of one. No time is reserved for batching. Handle release waits for its own replies. Directory enumeration streams pages of up to 512 entries. When the kernel requests attributes with a page, local files carry their mode and timestamps in the same reply. Directories and moved files can require additional owner lookups. For training on fixed data, `--immutable-dataset=true` enables a read-only mount with 60-second name and attribute caching and requests `readdirplus` when available.
 
 C++ `Symlink(target, path, out)` stores the target verbatim in the link inode. `ReadLink(path, target)` retrieves it. Native `Stat` and listings expose `FileInfo::symlink`. Native paths never follow links. The target can be 1 to 4095 bytes without a NUL. The NM commits the new name and inode together. Only Linux resolves the target on a mounted path. New volumes carry a superblock feature bit. Earlier binaries refuse such volumes, and the new binaries keep earlier volumes usable with symbolic link creation disabled.
 

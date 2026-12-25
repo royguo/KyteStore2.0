@@ -149,6 +149,42 @@ static void CloseErrors() {
   CHECK(second.Barrier(0) == EIO);
 }
 
+static void PositionedWrites() {
+  sdk::ClientStats stats;
+  stats.max_calls = 16;
+  stats.settings.async_write_depth = 4;
+  stats.work_bytes = 8 * sdk::kMaxRangeBytes;
+  CHECK(WriteWindow({}).Limit() == 1);
+  WriteWindow window(stats);
+  CHECK(window.Limit() == 2);
+  window.Start(17);
+  window.Start(22);
+  CHECK(window.Peak() == 2);
+  std::latch start(1);
+  auto next = std::async(std::launch::async, [&] {
+    start.count_down();
+    // A completion on another inode cannot let a second writer to 17
+    // pass an in-flight operation, even via another name or descriptor.
+    window.Start(17);
+    window.Finish(17);
+  });
+  start.wait();
+  window.Finish(22);
+  CHECK(next.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout);
+  window.Finish(17);
+  next.get();
+  window.Start(30);
+  window.Wait(17);
+  std::thread completion([&] { window.Finish(30); });
+  window.Drain();
+  completion.join();
+  sdk::Client client;
+  OpenFile closed(client);
+  bool called = false;
+  CHECK(closed.SubmitWrite(0, "x", false, [&](int) { called = true; }) == EBADF);
+  CHECK(!called);
+}
+
 static void BoundedReplies() {
   sdk::ClientStats stats;
   stats.settings.async_read_depth = 10;
@@ -158,14 +194,14 @@ static void BoundedReplies() {
   stats.settings.async_read_depth = 1;
   CHECK(ReadWindow(stats).Limit() == 1);
   CHECK(ReadWindow({}).Limit() == 1);
-  ReadWindow::Count first = 0, second = 0;
-  window.Start(first);
-  window.Start(second);
+  ReadWindow::Count first{}, second{};
+  window.Start(first, 17);
+  window.Start(second, 22);
   CHECK(window.Peak() == 2);
   std::latch started(1);
   auto waiter = std::async(std::launch::async, [&] {
     started.count_down();
-    window.Start(first);
+    window.Start(first, 17);
     window.Finish(first);
     window.Wait(second);
   });
@@ -173,13 +209,21 @@ static void BoundedReplies() {
   CHECK(waiter.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
   window.Finish(second);
   waiter.get();
-  CHECK(first == 1 && !second);
+  CHECK(first.pending == 1 && !second.pending);
   // Waiting for a released description must not wait for a different file.
   window.Wait(second);
   std::thread completion([&] { window.Finish(first); });
   window.Drain();
   completion.join();
-  CHECK(!first && window.Peak() == 2);
+  window.Start(first, 17);
+  window.Start(second, 17);
+  window.WaitInode(19);
+  auto reopen = std::async(std::launch::async, [&] { window.WaitInode(17); });
+  window.Finish(first);
+  CHECK(reopen.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout);
+  window.Finish(second);
+  reopen.get();
+  CHECK(!first.pending && window.Peak() == 2);
 }
 }  // namespace neofs::mount
 
@@ -188,5 +232,6 @@ int main() {
   neofs::mount::PageCache();
   neofs::mount::CloseErrors();
   neofs::mount::DirectoryReferences();
+  neofs::mount::PositionedWrites();
   neofs::mount::BoundedReplies();
 }

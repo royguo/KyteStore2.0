@@ -10,7 +10,6 @@ namespace cfg = kytestore::config;
 
 static int Main(std::vector<std::string_view> args) {
   Options options;
-  options.cache_extents = false;  // Always resolve current mappings for this mutable mount.
   Resources plan{};
   cfg::Registry registry;
   registration::Common(registry, options, plan);
@@ -18,6 +17,8 @@ static int Main(std::vector<std::string_view> args) {
   bool allow_other = false;
   registry.Bind("allow-other", allow_other, "filesystem",
                 "Allow local users past the mount-owner check. Linux enforces numeric UID, GID and mode bits.");
+  registry.Bind("cache-extents", options.cache_extents, "reads",
+                "Reuse validated SDK extent maps between reads. Disable to ask the owner on every SDK read.");
   bool immutable_dataset = false;
   registry.Bind("immutable-dataset", immutable_dataset, "filesystem",
                 "Mount a published, unchanging dataset read-only and reuse names and attributes for 60 seconds.");

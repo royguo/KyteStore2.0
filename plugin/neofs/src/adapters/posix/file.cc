@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <cstdio>
 
+#include "sdk/client_impl.h"
+
 namespace neofs::sdk::posix {
 int Errno(const Status& status) {
   switch (status.code) {
@@ -83,6 +85,10 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
   // otherwise truncate an unrelated replacement between lookup and open.
   auto status = client_.OpenAt(parent, name, handle_, options, Client::OpenMode::Standard, revision);
   if (!status.ok()) return Errno(status);
+  // A hard-link alias or an older descriptor may fault the newly
+  // invalidated Linux pages. Drop mappings on all handles for this inode
+  // before returning OPEN, without waiting for the next token heartbeat.
+  if (expected) client_.impl_->ops.Reopen(handle_.inode);
   flags_ = flags;
   if (!expected) return 0;
   int error = handle_.inode != expected ? ESTALE : (flags & O_TRUNC) ? Truncate(0) : 0;
@@ -106,6 +112,27 @@ int File::ReadAsync(int64_t offset, size_t count, Client::ReadCallback done) con
   if (offset < 0) return EINVAL;
   if (count > kMaxRangeBytes) return EFBIG;
   return Errno(client_.PReadAsync(handle_, offset, count, std::move(done)));
+}
+int File::SubmitWrite(int64_t offset, std::string_view data, bool writeback, std::function<void(int)> done) {
+  if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;
+  if (offset < 0 || !done) return EINVAL;
+  if (data.size() > kMaxRangeBytes) return EFBIG;
+  // libfuse borrows the input only through the callback. Detach once and
+  // let concurrent files reach the existing shared-writer batch queue.
+  // The kernel reply still waits for the NM publication and any O_SYNC.
+  auto result = client_.impl_->ops.Runtime().Post([this, offset, bytes = std::string(data), writeback,
+                                                   done = std::move(done)](kytestore_status_t code) noexcept {
+    int error = EIO;
+    try {
+      error = code != KYTESTORE_OK ? Errno({code, {}}) : writeback ? Writeback(offset, bytes) : Write(offset, bytes);
+    } catch (const std::bad_alloc&) {
+      error = ENOMEM;
+    } catch (...) {
+      error = EIO;
+    }
+    done(error);
+  });
+  return result.ok() ? 0 : Errno(result);
 }
 int File::Write(int64_t offset, std::string_view data) {
   if (!handle_.inode || (flags_ & O_ACCMODE) == O_RDONLY) return EBADF;

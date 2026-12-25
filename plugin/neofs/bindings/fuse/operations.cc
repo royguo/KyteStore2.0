@@ -114,6 +114,7 @@ static void SetAttr(fuse_req_t req, fuse_ino_t id, struct stat* attr, int mask, 
     return (void)fuse_reply_err(req, EOPNOTSUPP);
   auto& mount = State(req);
   int error;
+  mount.reads.WaitInode(id);
   if (fi) {
     error = ChangeFile(mount.files.at(fi->fh), *attr, mask);
   } else {
@@ -145,6 +146,7 @@ static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
   fi->fh = mount.next_handle++;
   auto file = mount.files.try_emplace(fi->fh, mount.client).first;
+  if (!mount.immutable) mount.reads.WaitInode(id);
   const bool validate = !mount.immutable && (fi->flags & O_ACCMODE) == O_RDONLY;
   ReaderProof revision;
   auto error = validate ? file->second.Reopen(node->second, id, fi->flags, revision)
@@ -201,16 +203,10 @@ static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_
     auto node = mount.nodes.find(id);
     if (node != mount.nodes.end()) node->second.pages.Read(fi->fh);
   }
-  // Keep reads on writable descriptions ordered with writes and truncate.
-  // For read-only opens submit to the existing SDK queue without waiting
-  // for a batch. The kernel owns req until the terminal reply.
-  if (!file.ReadOnly() || !size) {
-    std::string bytes;
-    int error = file.Read(offset, size, bytes);
-    if (error) return (void)fuse_reply_err(req, error);
-    return (void)fuse_reply_buf(req, bytes.data(), bytes.size());
-  }
-  mount.reads.Start(file.pending);
+  // The dispatcher waits for writes to this inode. A later write on
+  // this description waits for outstanding reads before changing bytes.
+  if (!size) return (void)fuse_reply_buf(req, nullptr, 0);
+  mount.reads.Start(file.pending, id);
   int error;
   try {
     error = file.ReadAsync(offset, size, [req, &file](sdk::ReadResult result) noexcept {
@@ -230,18 +226,37 @@ static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_
     fuse_reply_err(req, error);
   }
 }
-static void Write(fuse_req_t req, fuse_ino_t, const char* data, size_t size, off_t offset, fuse_file_info* fi) {
-  // Only MAP_SHARED pages take this path. WRITEBACK_CACHE remains off
-  // for ordinary writes. Linux supplies the dirty interval including any
-  // partial EOF page and pins the writable file until the callback returns.
-  auto& files = State(req).files;
-  auto it = files.find(fi->fh);
-  if (it == files.end()) return (void)fuse_reply_err(req, EBADF);
+static void Write(fuse_req_t req, fuse_ino_t id, const char* data, size_t size, off_t offset, fuse_file_info* fi) {
+  auto& mount = State(req);
+  auto it = mount.files.find(fi->fh);
+  if (it == mount.files.end()) return (void)fuse_reply_err(req, EBADF);
+  if (it->second.Id() != id) {
+    mount.writes.Wait(it->second.Id());
+    return (void)fuse_reply_err(req, it->second.WriteResult(EBADF));
+  }
   auto& file = it->second;
-  auto error =
-      file.WriteResult(fi->writepage ? file.Writeback(offset, {data, size}) : file.Write(offset, {data, size}));
-  if (error) return (void)fuse_reply_err(req, error);
-  fuse_reply_write(req, size);
+  mount.reads.WaitInode(id);
+  mount.writes.Start(id);
+  int error;
+  try {
+    // MAP_SHARED dirty pages are always positioned writes, even on an
+    // O_APPEND pin. Hand off the borrowed bytes before the next receive.
+    error = file.SubmitWrite(offset, {data, size}, fi->writepage, [req, id, size, &file, &mount](int result) noexcept {
+      if (result)
+        fuse_reply_err(req, file.WriteResult(result));
+      else
+        fuse_reply_write(req, size);
+      mount.writes.Finish(id);
+    });
+  } catch (const std::bad_alloc&) {
+    error = ENOMEM;
+  } catch (...) {
+    error = EIO;
+  }
+  if (error) {
+    mount.writes.Finish(id);
+    fuse_reply_err(req, file.WriteResult(error));
+  }
 }
 static void Allocate(fuse_req_t req, fuse_ino_t, int mode, off_t offset, off_t length, fuse_file_info* fi) {
   sdk::RangeMode action;
@@ -264,6 +279,7 @@ static void Allocate(fuse_req_t req, fuse_ino_t, int mode, off_t offset, off_t l
     default:
       return (void)fuse_reply_err(req, mode & FALLOC_FL_PUNCH_HOLE ? EINVAL : EOPNOTSUPP);
   }
+  State(req).reads.WaitInode(State(req).files.at(fi->fh).Id());
   fuse_reply_err(req, State(req).files.at(fi->fh).Allocate(offset, length, action));
 }
 static void CopyRange(fuse_req_t req, fuse_ino_t, off_t from, fuse_file_info* input, fuse_ino_t, off_t to,
@@ -272,6 +288,8 @@ static void CopyRange(fuse_req_t req, fuse_ino_t, off_t from, fuse_file_info* in
   auto& files = State(req).files;
   size_t copied;
   auto& target = files.at(output->fh);
+  State(req).writes.Wait(target.Id());
+  State(req).reads.WaitInode(target.Id());
   int error = files.at(input->fh).CopyRangeTo(from, target, to, size, copied);
   // Argument rejection can cause a normal userspace copy fallback.
   if (error && error != EINVAL && error != EBADF && error != EOPNOTSUPP) target.WriteResult(error);

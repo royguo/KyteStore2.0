@@ -112,6 +112,14 @@ def check_remote(left, right, rewrite):
         rewrite(a)
         expected = expected[:4093] + b"UPDATE" + expected[4099:]
         assert before.st_mtime_ns == b.stat().st_mtime_ns
+        # The kernel may refill the same inode through a previous open
+        # description. After a new open, neither a hard-link alias nor
+        # a fault on the old mapping may reinsert the preceding bytes.
+        with b.open("rb", buffering=0) as fresh:
+            old.madvise(mmap.MADV_DONTNEED)
+            os.posix_fadvise(pinned.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            assert os.pread(pinned.fileno(), 8192, 0) == expected[:8192]
+            assert os.pread(fresh.fileno(), 8192, 0) == expected[:8192]
         # Race cold and warm opens immediately after a remote update. The
         # kernel processes each OPEN reply in a different calling task.
         start = threading.Barrier(8, timeout=20)

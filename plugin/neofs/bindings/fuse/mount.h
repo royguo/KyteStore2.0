@@ -8,6 +8,7 @@
 #include "locks.h"
 #include "neofs/posix/file.h"
 #include "read_window.h"
+#include "write_window.h"
 
 namespace neofs::mount {
 using sdk::DirectoryHandle;
@@ -29,11 +30,12 @@ struct Node {
 
 struct OpenFile final : File {
   using File::File;
+  using File::SubmitWrite;
   int Reopen(const Node& node, Inode id, int flags, ReaderProof& revision) {
     return Acquire(node.parent, node.name, id, flags, &revision);
   }
-  bool first_read = true;         // Only the first READ can confirm a cold open.
-  ReadWindow::Count pending = 0;  // Stable until RELEASE drains the replies for this file.
+  bool first_read = true;       // Only the first READ can confirm a cold open.
+  ReadWindow::Count pending{};  // Stable until RELEASE drains the replies for this file.
   // RELEASE may run after close(2) returned, and Linux ignores its status.
   // Keep the first failed submission visible at all barriers, including a
   // second FLUSH from dup/fork. Still drain later submissions on error.
@@ -65,7 +67,11 @@ struct Directory {
 class Mount {
  public:
   explicit Mount(sdk::Client& client, bool immutable = false, bool other_users = false)
-      : client(client), other_users(other_users), immutable(immutable), reads(client.GetClientStats()) {}
+      : client(client),
+        other_users(other_users),
+        immutable(immutable),
+        writes(client.GetClientStats()),
+        reads(client.GetClientStats()) {}
   double MetadataTTL() const { return immutable ? 60.0 : 0.0; }
   void ConfigureFile(fuse_file_info& fi, bool reuse = false) const {
     // A cold open discards older pages. Both CREATE and OPEN must allow
@@ -86,6 +92,7 @@ class Mount {
   const bool other_users;         // Explicit Linux allow_other. Kernel mode checks remain mandatory.
   const bool immutable;  // Caller guarantees all publishers leave this dataset unchanged. Forces a read-only mount.
   Locks locks;           // POSIX close tracking and deferred blocking syscalls.
+  WriteWindow writes;    // Distinct inodes can publish concurrently on the shared runtime.
   ReadWindow reads;      // Admission and shutdown barrier shared by all open files.
   std::unordered_map<uint64_t, OpenFile> files;
   std::unordered_map<uint64_t, Directory> directories;

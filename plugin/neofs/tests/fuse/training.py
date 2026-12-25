@@ -1,6 +1,8 @@
 """Optional CPU PyTorch workflows on two independent mounts of the same test volume."""
 
+from concurrent.futures import ThreadPoolExecutor
 import datetime
+import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -12,7 +14,7 @@ from filelock import FileLock, Timeout
 import numpy as np
 from PIL import Image
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load, save_file
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
@@ -65,6 +67,37 @@ def checkpoints(a, b, weight):
     with safe_open(b / "model.safetensors", framework="pt", device="cpu") as f:
         assert torch.equal(f.get_slice("w")[221:456], weight[221:456])
     print("TEST checkpoint replace, reload, torch.load mmap and safetensors slice PASS", flush=True)
+
+
+def model_shards(a, b, tensor):
+    # Exercise the storage calls of an indexed model loader without a GPU
+    # or a dependency on a specific vLLM release. Publish the index last.
+    weights = {}
+    for i in range(4):
+        name = f"layers.{i}.weight"
+        shard = f"model-{i + 1:05d}-of-00004.safetensors"
+        save_file({name: tensor + i}, str(a / shard))
+        weights[name] = shard
+    index = "model.safetensors.index.json"
+    (a / (index + ".tmp")).write_text(json.dumps({"weight_map": weights}))
+    os.replace(a / (index + ".tmp"), a / index)
+    remote = json.loads((b / index).read_text())["weight_map"]
+    assert remote == weights
+
+    def load_one(item):
+        name, shard = item
+        expected = tensor + int(name.split(".")[1])
+        path = b / shard
+        with safe_open(path, framework="pt", device="cpu") as reader:
+            assert reader.keys() == [name]
+            assert torch.equal(reader.get_slice(name)[123:397], expected[123:397])
+            mapped = reader.get_tensor(name)
+        assert torch.equal(mapped, expected)
+        assert torch.equal(load(path.read_bytes())[name], expected)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        list(workers.map(load_one, remote.items()))
+    print("TEST indexed safetensors, four concurrent mapped and eager shard reads PASS", flush=True)
 
 
 def mapped_dataset(a, b):
@@ -163,6 +196,7 @@ if __name__ == "__main__":
         tensor = torch.arange(131072, dtype=torch.float32).reshape(512, 256)
         locks(producer, consumer)
         checkpoints(producer, consumer, tensor)
+        model_shards(producer, consumer, tensor)
         mapped_dataset(producer, consumer)
         images(producer, consumer)
         distributed(producer, consumer, tensor)
