@@ -244,6 +244,10 @@ inline bool ValidHandle(OpenToken handle, uint16_t shards) {
 // Only kOpenAtEnd appends the size. All queued reads and renewals use the original token.
 std::string EncodeHandle(OpenToken handle, std::optional<uint64_t> eof = std::nullopt);
 bool DecodeHandle(std::string_view bytes, OpenToken& handle, uint64_t* eof = nullptr);
+// Validate the exact grant requested by OpenFile before publishing any of
+// its fields. A page-cache revision is scoped to the inode owner.
+bool DecodeOpenReply(std::string_view bytes, uint16_t shards, uint32_t flags, OpenToken& out, uint64_t* eof = nullptr,
+                     ReaderProof* revision = nullptr);
 std::string WriteOffset(uint64_t offset);
 uint64_t WriteOffset(const BatchItem& item);  // After Validate has checked the encoded key.
 std::string RangeSpec(uint64_t offset, uint32_t length);

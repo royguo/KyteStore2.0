@@ -14,7 +14,13 @@
 #include "neofs/sdk/options.h"
 #include "neofs/sdk/statistics.h"
 
+namespace neofs {
+struct ReaderProof;
+}
 namespace neofs::sdk {
+namespace posix {
+class File;
+}
 // Open once, then share among threads. Stop callers before destruction.
 // Paths can be absolute, relative to this SDK, or qualified with GetUri().
 // Parent/name overloads always require one raw name, 1..255 bytes without NUL or slash.
@@ -345,10 +351,12 @@ class Client {
 
  private:
   friend class FileStream;
+  friend class posix::File;
   Status HasType(std::string_view path, std::optional<bool> directory, bool& found) const;
   void BindDirectory(Inode id, DirectoryHandle& out) const;
   enum class OpenMode { Standard, Replace, Append };
-  Status OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode) const;
+  Status OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode,
+                ReaderProof* revision = nullptr) const;
   Status Walk(std::string_view path, bool recursive, bool files_only, const Visitor& visit,
               ContentSummary* counts) const;
   class Impl;

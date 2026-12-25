@@ -22,7 +22,7 @@ static void Locks() {
   auto ops = Mount::Operations();
   CHECK(ops.flock && ops.setlk && ops.getlk && ops.symlink && ops.readlink && ops.readdir && ops.readdirplus);
   fuse_conn_info conn{};
-  conn.want = FUSE_CAP_WRITEBACK_CACHE;
+  conn.want = FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_AUTO_INVAL_DATA;
   conn.capable = FUSE_CAP_FLOCK_LOCKS | FUSE_CAP_POSIX_LOCKS;
   sdk::Client client;
   Mount mount(client);
@@ -30,6 +30,7 @@ static void Locks() {
   conn.want |= FUSE_CAP_READDIRPLUS | FUSE_CAP_READDIRPLUS_AUTO;
   ops.init(&mount, &conn);
   CHECK(!mount.MetadataTTL() && !(conn.want & (FUSE_CAP_READDIRPLUS | FUSE_CAP_READDIRPLUS_AUTO)));
+  CHECK(!(conn.want & (FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_AUTO_INVAL_DATA)));
   Mount dataset(client, true);
   conn.want |= FUSE_CAP_READDIRPLUS | FUSE_CAP_READDIRPLUS_AUTO;
   ops.init(&dataset, &conn);
@@ -52,6 +53,42 @@ static void Locks() {
   }
 }
 
+static void PageCache() {
+  sdk::Client client;
+  Mount mount(client), dataset(client, true);
+  for (int flags : {O_RDONLY, O_WRONLY, O_RDWR, O_RDWR | O_CREAT}) {
+    fuse_file_info file{};
+    file.flags = flags;
+    file.direct_io = file.keep_cache = 1;
+    mount.ConfigureFile(file);
+    CHECK(!file.direct_io && !file.keep_cache && file.flags == flags);
+    dataset.ConfigureFile(file);
+    CHECK(!file.direct_io && file.keep_cache);
+  }
+  fuse_file_info file{};
+  file.writepage = 1;
+  Mount::Operations().write(nullptr, 1, "x", 1, 0, &file);
+  CHECK(std::exchange(last_reply, 0) == EOPNOTSUPP);
+
+  CachedPages pages;
+  ReaderProof a{1, 2, 3, 4}, update{1, 2, 3, 6}, restart{1, 2, 5, 6};
+  CHECK(!pages.Open(1, a));
+  CHECK(!pages.Open(2, a));  // The first kernel task hasn't consumed OPEN.
+  pages.Read(1);
+  CHECK(!pages.Open(3, a));  // The delayed read cannot validate a newer open.
+  pages.Read(3);
+  CHECK(pages.Open(4, a));
+  CHECK(!pages.Open(5, update));
+  pages.Read(5);
+  CHECK(pages.Open(6, update));
+  CHECK(!pages.Open(7, restart));
+  pages.Read(7);
+  CHECK(pages.Open(8, restart));
+  CHECK(!pages.Open(9, {}));
+  pages.Read(9);
+  CHECK(!pages.Open(10, {}));
+}
+
 static void DirectoryReferences() {
   sdk::Client client;
   Mount mount(client);
@@ -63,6 +100,9 @@ static void DirectoryReferences() {
   CHECK(S_ISLNK(Attributes(link).st_mode));
   CHECK(S_ISREG(Entry(a, mount.MetadataTTL()).attr.st_mode) && Entry(a, mount.MetadataTTL()).entry_timeout == 0);
   mount.Remember(a, 1, {}, dir.identity);
+  const ReaderProof proof{0, 1, 2, 3};
+  CHECK(!mount.nodes.at(a.inode).pages.Open(11, proof));
+  mount.nodes.at(a.inode).pages.Read(11);
   {
     LookupBatch rejected(mount);
     rejected.Remember(a, 1, dir);
@@ -71,6 +111,7 @@ static void DirectoryReferences() {
     CHECK(mount.nodes.at(a.inode).lookups == 3);
   }
   CHECK(mount.nodes.size() == 1 && mount.nodes.at(a.inode).lookups == 1 && !mount.plus_entries);
+  CHECK(mount.nodes.at(a.inode).pages.Open(12, proof));
   {
     LookupBatch sent(mount);
     sent.Remember(a, 1, dir);
@@ -84,6 +125,19 @@ static void DirectoryReferences() {
   mount.Forget(a.inode, 1);
   mount.Forget(link.inode, 1);
   CHECK(mount.nodes.empty());
+}
+
+static void CloseErrors() {
+  sdk::Client client;
+  OpenFile first(client), second(client);
+  CHECK(!first.Barrier(0));
+  CHECK(first.WriteResult(ETIMEDOUT) == ETIMEDOUT);
+  CHECK(!first.WriteResult(0));
+  CHECK(first.Barrier(EIO) == ETIMEDOUT);
+  CHECK(first.Barrier(0) == ETIMEDOUT);
+  CHECK(!second.Barrier(0));
+  CHECK(second.Barrier(EIO) == EIO);
+  CHECK(second.Barrier(0) == EIO);
 }
 
 static void BoundedReplies() {
@@ -122,6 +176,8 @@ static void BoundedReplies() {
 
 int main() {
   neofs::mount::Locks();
+  neofs::mount::PageCache();
+  neofs::mount::CloseErrors();
   neofs::mount::DirectoryReferences();
   neofs::mount::BoundedReplies();
 }

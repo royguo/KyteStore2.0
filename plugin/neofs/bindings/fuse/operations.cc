@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <ctime>
+#include <utility>
 
 #include "callbacks.h"
 
@@ -15,7 +16,10 @@ static void Init(void* userdata, fuse_conn_info* conn) {
   // silently grant a separate exclusive lock on each mount. Libfuse fails
   // the handshake if the kernel cannot negotiate a required capability.
   conn->want |= FUSE_CAP_POSIX_LOCKS | FUSE_CAP_FLOCK_LOCKS;
-  conn->want &= ~FUSE_CAP_WRITEBACK_CACHE;
+  // Use the inode's shared page cache, but acknowledge ordinary writes only
+  // after the SDK write. Validate on open. With zero attribute TTL, AUTO_INVAL
+  // would fetch attributes from the owner even for every hot in-range read.
+  conn->want &= ~(FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_AUTO_INVAL_DATA);
   // Mutable mounts must revalidate names on every lookup. Sending PLUS
   // attributes there only creates references the kernel cannot reuse.
   if (static_cast<Mount*>(userdata)->immutable)
@@ -118,10 +122,23 @@ static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   auto& mount = State(req);
   auto node = mount.nodes.find(id);
   if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
-  fi->direct_io = 1;
   fi->fh = mount.next_handle++;
   auto file = mount.files.try_emplace(fi->fh, mount.client).first;
-  auto error = file->second.Open(node->second.parent, node->second.name, id, fi->flags);
+  const bool validate = !mount.immutable && (fi->flags & O_ACCMODE) == O_RDONLY;
+  ReaderProof revision;
+  auto error = validate ? file->second.Reopen(node->second, id, fi->flags, revision)
+                        : file->second.Open(node->second.parent, node->second.name, id, fi->flags);
+  bool reuse = false;
+  if (validate && !error) {
+    reuse = node->second.pages.Open(fi->fh, revision);
+    if (reuse)
+      ++mount.reuse;
+    else
+      ++mount.cold;
+  } else {
+    node->second.pages = {};
+  }
+  mount.ConfigureFile(*fi, reuse);
   // The kernel sends no RELEASE if the opening task was interrupted.
   if (error || fuse_reply_open(req, fi) != 0) mount.files.erase(file);
   if (error) fuse_reply_err(req, error);
@@ -130,7 +147,7 @@ static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t, 
   auto& mount = State(req);
   auto node = mount.nodes.find(parent);
   if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
-  fi->direct_io = 1;
+  mount.ConfigureFile(*fi);
   fi->fh = mount.next_handle++;
   auto file = mount.files.try_emplace(fi->fh, mount.client).first;
   auto error = file->second.Create(node->second.directory, name, fi->flags);
@@ -148,9 +165,15 @@ static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t, 
     mount.files.erase(file);
   }
 }
-static void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t offset, fuse_file_info* fi) {
+static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_file_info* fi) {
   auto& mount = State(req);
   auto& file = mount.files.at(fi->fh);
+  ++mount.read_calls;
+  mount.read_bytes += size;
+  if (std::exchange(file.first_read, false)) {
+    auto node = mount.nodes.find(id);
+    if (node != mount.nodes.end()) node->second.pages.Read(fi->fh);
+  }
   // Keep reads on writable descriptions ordered with writes and truncate.
   // For read-only opens submit to the existing SDK queue without waiting
   // for a batch. The kernel owns req until the terminal reply.
@@ -181,7 +204,11 @@ static void Read(fuse_req_t req, fuse_ino_t, size_t size, off_t offset, fuse_fil
   }
 }
 static void Write(fuse_req_t req, fuse_ino_t, const char* data, size_t size, off_t offset, fuse_file_info* fi) {
-  auto error = State(req).files.at(fi->fh).Write(offset, {data, size});
+  // Writable shared mappings are outside the mount contract. Never turn
+  // kernel writeback on an arbitrary handle into a user append.
+  if (fi->writepage) return (void)fuse_reply_err(req, EOPNOTSUPP);
+  auto& file = State(req).files.at(fi->fh);
+  auto error = file.WriteResult(file.Write(offset, {data, size}));
   if (error) return (void)fuse_reply_err(req, error);
   fuse_reply_write(req, size);
 }
@@ -190,16 +217,20 @@ static void CopyRange(fuse_req_t req, fuse_ino_t, off_t from, fuse_file_info* in
   if (flags) return (void)fuse_reply_err(req, EINVAL);
   auto& files = State(req).files;
   size_t copied;
-  int error = files.at(input->fh).CopyRangeTo(from, files.at(output->fh), to, size, copied);
+  auto& target = files.at(output->fh);
+  int error = files.at(input->fh).CopyRangeTo(from, target, to, size, copied);
+  // Argument rejection can cause a normal userspace copy fallback.
+  if (error && error != EINVAL && error != EBADF && error != EOPNOTSUPP) target.WriteResult(error);
   if (error) return (void)fuse_reply_err(req, error);
   fuse_reply_write(req, copied);
 }
 static void Flush(fuse_req_t req, fuse_ino_t, fuse_file_info* fi) {
-  // A dup or fork can produce several flushes before the final release.
-  fuse_reply_err(req, State(req).files.at(fi->fh).Flush());
+  auto& file = State(req).files.at(fi->fh);
+  fuse_reply_err(req, file.Barrier(file.Flush()));
 }
 static void Sync(fuse_req_t req, fuse_ino_t, int data_only, fuse_file_info* fi) {
-  fuse_reply_err(req, State(req).files.at(fi->fh).Sync(data_only != 0));
+  auto& file = State(req).files.at(fi->fh);
+  fuse_reply_err(req, file.Barrier(file.Sync(data_only != 0)));
 }
 static void Release(fuse_req_t req, fuse_ino_t, fuse_file_info* fi) {
   auto& mount = State(req);

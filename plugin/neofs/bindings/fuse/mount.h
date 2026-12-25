@@ -4,6 +4,7 @@
 
 #include <unordered_map>
 
+#include "cached_pages.h"
 #include "neofs/posix/file.h"
 #include "read_window.h"
 
@@ -22,11 +23,30 @@ struct Node {
   Inode parent_id;            // Value reported for "..".
   std::string name;           // Last observed binding under parent.
   uint64_t lookups;           // Successful entry/create replies minus FORGET counts.
+  CachedPages pages{};        // Lives until the kernel forgets this inode.
 };
 
 struct OpenFile final : File {
   using File::File;
+  int Reopen(const Node& node, Inode id, int flags, ReaderProof& revision) {
+    return Acquire(node.parent, node.name, id, flags, &revision);
+  }
+  bool first_read = true;         // Only the first READ can confirm a cold open.
   ReadWindow::Count pending = 0;  // Stable until RELEASE drains the replies for this file.
+  // RELEASE may run after close(2) returned, and Linux ignores its status.
+  // Keep the first failed submission visible at all barriers, including a
+  // second FLUSH from dup/fork. Still drain later submissions on error.
+  int WriteResult(int error) {
+    if (error && !write_error) write_error = error;
+    return error;
+  }
+  int Barrier(int error) {
+    WriteResult(error);
+    return write_error;
+  }
+
+ private:
+  int write_error = 0;  // First write or publication error on this open description.
 };
 
 struct Directory {
@@ -45,6 +65,12 @@ class Mount {
   explicit Mount(sdk::Client& client, bool immutable = false)
       : client(client), immutable(immutable), reads(client.GetClientStats()) {}
   double MetadataTTL() const { return immutable ? 60.0 : 0.0; }
+  void ConfigureFile(fuse_file_info& fi, bool reuse = false) const {
+    // A cold open discards older pages. Both CREATE and OPEN must allow
+    // shared read-only mappings, including on an O_RDWR description.
+    fi.direct_io = 0;
+    fi.keep_cache = immutable || reuse;
+  }
   int Run(const char* path);
   static fuse_lowlevel_ops Operations();
   void Remember(const FileInfo& info, Inode parent, const DirectoryHandle& directory = {});
@@ -62,5 +88,9 @@ class Mount {
   uint64_t plus_entries = 0;  // Non-dot entries successfully returned with attributes.
   uint64_t lookups = 0;       // Kernel LOOKUP requests, excluding directory enumeration.
   uint64_t getattr = 0;       // Kernel GETATTR requests, including opened descriptions.
+  uint64_t reuse = 0;         // Read-only reopens allowed to retain pages after a matching revision.
+  uint64_t cold = 0;          // Read-only opens requiring fresh pages, including first opens.
+  uint64_t read_calls = 0;    // Kernel READ requests, including readahead and mmap faults.
+  uint64_t read_bytes = 0;    // Total bytes requested by the kernel, before EOF clipping.
 };
 }  // namespace neofs::mount

@@ -570,7 +570,7 @@ The SDK uses the current local routing snapshot. It discards a late reply if the
 
 ### POSIX compatibility
 
-The optional [FUSE client](bindings/fuse) mounts an existing namespace in the foreground. Use [`--mount-target=~/neofs`](../../docs/guides/plugin-neofs.md#mount-neofs-on-linux) to select an empty directory. The mount supports directory traversal, symbolic links, creation and removal, atomic rename, unlink, concurrent reads on read-only file descriptors, append, truncate, `copy_file_range`, sparse seeks, mtime, file and directory sync, and `statfs`. The table below describes the broader **native SDK**, including operations outside the mount's first release.
+The optional [FUSE client](bindings/fuse) mounts an existing namespace in the foreground. Use [`--mount-target=~/neofs`](../../docs/guides/plugin-neofs.md#mount-neofs-on-linux) to select an empty directory. The mount supports directory traversal, symbolic links, creation and removal, atomic rename, unlink, concurrent reads on read-only file descriptors, [read-only mmap and close-to-open consistency](../../docs/guides/plugin-neofs.md#page-cache-and-visibility), append, truncate, `copy_file_range`, sparse seeks, mtime, file and directory sync, and `statfs`. The table below describes the broader **native SDK**, including operations outside the mount's first release.
 
 The dispatcher submits reads on read-only descriptions to the native [read queue](src/sdk/io/read_queue.cc). Its read window uses the lower of the resolved SDK read depth and the number of pairs of maximum-size ranges that fit in the work budget, with a minimum of one. No time is reserved for batching. Handle release waits for its own replies. Directory enumeration streams pages of up to 512 entries. For training on fixed data, `--immutable-dataset=true` enables a read-only mount with 60-second name and attribute caching and requests `readdirplus` when available.
 
@@ -588,7 +588,7 @@ The [POSIX file adapter](src/adapters/posix/file.cc) uses shared file handles. I
 | Permissions, ownership and [ACLs](https://docs.weka.io/weka-filesystems-and-object-stores/posix-acls-on-the-weka-client) | The SDK checks handle access modes. `Exists` only checks presence. | `access`, `chmod`, `chown` and `umask` require trusted caller identities, persistent mode bits and checks by the owner on every access path. |
 | `flock` and `fcntl` locks | The mount explicitly returns `EOPNOTSUPP`. Native shared opens pin the inode. An exclusive writer blocks writable opens and allows readers. | Whole-file and byte-range locks need an owner identity, conflict rules, blocking and cancellation, expiration and failover behavior. |
 | Space accounting and allocation | Namespace usage estimates, sparse extension and data or hole discovery. | A guaranteed `posix_fallocate` requires capacity reservations that survive GC. Sparse extension alone reserves no space. |
-| `mmap` and `msync` | Explicit SDK reads and writes. | A mount or VM integration must handle page faults, dirty pages, invalidation across clients and concurrent truncation. |
+| `mmap` and `msync` | Linux FUSE supports shared read-only mappings and private mappings. Reopen and remap to follow a remote publisher. | Shared writable mappings and their writeback are unsupported. Coordinate truncation with readers. |
 
 ### Temporary objects
 
@@ -1254,13 +1254,19 @@ plugin/neofs/tests/sanitize.sh --thread
 
 With `--with-fuse`, run `./plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --fuse-only --limited` on a Linux host that allows FUSE mounts. Add `--installed` to use the installed mount and NM. The [mount test](tests/fuse/smoke.py) creates an isolated filesystem, seeds it through the SDK, checks directory edits, open files across replacement and unlink, space reporting and sparse IO across unmount and remount, reads the result through a fresh SDK and runs offline fsck. The test also checks unsupported locks, links across owners, pagination, concurrent positioned reads and the read-only dataset mount. Mount failures fail this test. The regular build runs its unit tests without mounting.
 
+The [page-cache checks](tests/fuse/page_cache.py) compare actual bytes across independent mounts, including same-length writes with a restored mtime, cross-shard hard links, truncation and atomic replacement. The [fault scenario](tests/chaos/fuse_coherence.py) keeps both mounts and old mappings alive through takeover, return, loss of both NMs and recovery. Check that both shards advance their fences, fresh opens fail during the outage and the final offline check reports `clean`.
+
+```sh
+./plugin/neofs/test-chaos.sh build-release-libcxx-ut --build plugin/neofs/build --fuse-coherence --disk-mib 512
+```
+
 To include [CPU training workflows](tests/fuse/training.py) on two independent mounts, install matching PyTorch and torchvision packages with Gloo, Pillow, NumPy, safetensors and filelock in your test Python environment. Run the same test with `--fuse-pytorch` in place of `--fuse-only`.
 
 ```sh
 ./plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --fuse-pytorch --limited
 ```
 
-Expected results include lock rejection on both mounts, checkpoint replacement and reload, a safetensors slice, two epochs of ImageFolder reads through relative links with 0, 2 and 4 workers, two distributed checkpoint rounds with two Gloo ranks and a clean offline check. The optional test uses TCP rendezvous. Neither the standard build nor `--fuse-only` imports PyTorch.
+Expected results include lock rejection on both mounts, checkpoint replacement and reload, mapped PyTorch checkpoints, a safetensors slice, three generations of NumPy memory-mapped samples, two epochs of ImageFolder reads through relative links with 0, 2 and 4 workers, two distributed checkpoint rounds with two Gloo ranks and a clean offline check. The optional test uses TCP rendezvous. Neither the standard build nor `--fuse-only` imports PyTorch.
 
 The [six-shard takeover test](tests/integration/takeover.py) measures the same surviving NM while its assignment changes from two shards to three, back to two and finally to six. It limits this process to one Blob IO worker. Each round checks direct SDK reads, requests file contents from the NM across multiple Data Blobs and removes striped directories. The test compares Linux thread counts and checks that the shared runtime completed more work in each round without rejecting a task.
 

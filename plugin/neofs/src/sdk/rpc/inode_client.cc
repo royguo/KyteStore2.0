@@ -139,7 +139,7 @@ class InodeClient::Impl : public ReadTransport {
           if (!batch) direct.frame = req.frame;
           // The name already exists. Keep the lease mode and size options
           // when forwarding to the inode owner. Creation belongs to the name.
-          if (req.op == Op::OpenFile) direct.limit &= kOpenTruncate | kOpenAtEnd | kOpenLeaseMask;
+          if (req.op == Op::OpenFile) direct.limit &= kOpenTruncate | kOpenAtEnd | kOpenLeaseMask | kOpenRevision;
           Reply reply;
           auto s = Call(home, direct, reply);
           if (!batch) {
@@ -162,9 +162,7 @@ class InodeClient::Impl : public ReadTransport {
     auto s = Call(shard, {Op::OpenFile, req.parent, req.name}, opened);
     if (!s.ok()) return s;
     OpenToken h;
-    if (!DecodeHandle(opened.data, h) || !ValidHandle(h, options.shard_count) ||
-        (h.token & (kReadOnlyPin | kSingleWriterToken)))
-      return Error(KYTESTORE_OUTCOME_UNKNOWN);
+    if (!DecodeOpenReply(opened.data, options.shard_count, 0, h)) return Error(KYTESTORE_OUTCOME_UNKNOWN);
     auto home = static_cast<uint16_t>(h.inode);
     Request pinned{req.op, h.inode, "_", req.destination};
     pinned.direct = true;
@@ -992,11 +990,12 @@ Status InodeClient::RecoverLease(Inode parent, std::string_view name, Inode inod
                : Error(KYTESTORE_CLOSED);
 }
 Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options, bool replace,
-                             uint64_t* eof) const {
+                             uint64_t* eof, ReaderProof* revision) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
   std::string data;
-  auto flags = OpenFlags(options) | (replace ? kOpenReplace : 0) | (eof ? kOpenAtEnd : 0);
+  auto flags =
+      OpenFlags(options) | (replace ? kOpenReplace : 0) | (eof ? kOpenAtEnd : 0) | (revision ? kOpenRevision : 0);
   auto s = impl_->Component({Op::OpenFile, parent, name, 0, {}, 0, flags}, nullptr, &data);
   if (replace && s.code == KYTESTORE_UNSUPPORTED) {
     // A moved name or hard link can point to another owner. Stage an empty
@@ -1026,11 +1025,8 @@ Status InodeClient::OpenFile(Inode parent, std::string_view name, OpenToken& out
     return {};
   }
   if (!s.ok()) return s;
-  OpenToken h;
-  if (!DecodeHandle(data, h, eof) || !ValidHandle(h, impl_->options.shard_count) ||
-      (h.token & (kReadOnlyPin | kSingleWriterToken)) != LeaseTag(flags))
+  if (!DecodeOpenReply(data, impl_->options.shard_count, flags, out, eof, revision))
     return Error(KYTESTORE_OUTCOME_UNKNOWN);
-  out = h;
   return {};
 }
 Status InodeClient::SeekExtent(OpenToken h, uint64_t offset, SeekWhence whence, uint64_t& result) const {

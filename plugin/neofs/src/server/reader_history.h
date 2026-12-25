@@ -34,6 +34,21 @@ class ReaderHistory {
     }
     current_ = next;
   }
+  // Equality is useful only for the same inode. Every edit either raises
+  // its last position or raises the floor for all untracked files. Eviction
+  // cannot move either backwards. A new owner activates a distinct head.
+  // This is a page-cache key, never a renewal cursor for the entire shard.
+  ReaderProof FileRevision(Inode id) const {
+    auto stamp = current_;
+    stamp.end = floor_;
+    for (size_t i = 0; i < count_; ++i) {
+      if (records_->at(i).inode == id) {
+        stamp.end = std::max(stamp.end, records_->at(i).end);
+        break;
+      }
+    }
+    return stamp;
+  }
   std::string Reply(std::string_view previous) const {
     ReaderProof base;
     return Reply(base.Decode(previous) && base.SameHead(current_) ? base.end : 0);

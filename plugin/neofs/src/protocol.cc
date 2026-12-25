@@ -110,6 +110,27 @@ bool DecodeHandle(std::string_view bytes, OpenToken& handle, uint64_t* eof) {
   if (eof) *eof = size;
   return true;
 }
+bool DecodeOpenReply(std::string_view bytes, uint16_t shards, uint32_t flags, OpenToken& out, uint64_t* eof,
+                     ReaderProof* revision) {
+  if (bool(flags & kOpenAtEnd) != bool(eof) || bool(flags & kOpenRevision) != bool(revision)) return false;
+  ReaderProof stamp;
+  if (revision) {
+    if (flags != (kOpenReader | kOpenRevision) || bytes.size() < kReaderProofBytes ||
+        !stamp.Decode(bytes.substr(bytes.size() - kReaderProofBytes)))
+      return false;
+    bytes.remove_suffix(kReaderProofBytes);
+  }
+  OpenToken h;
+  uint64_t size;
+  if (!DecodeHandle(bytes, h, eof ? &size : nullptr) || !ValidHandle(h, shards) ||
+      (h.token & (kReadOnlyPin | kSingleWriterToken)) != LeaseTag(flags) ||
+      (revision && static_cast<uint16_t>(h.inode) != stamp.shard))
+    return false;
+  if (revision) *revision = stamp;
+  if (eof) *eof = size;
+  out = h;
+  return true;
+}
 std::string RangeSpec(uint64_t offset, uint32_t length) {
   Encoder e;
   e.U64(offset);

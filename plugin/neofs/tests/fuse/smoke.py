@@ -40,6 +40,8 @@ def mounted(binary, address, work, env, phase, name, immutable=False):
 
 
 def check_mount(binary, probe, address, work, env):
+    from page_cache import check_local, check_remote
+
     def check(phase, target):
         subprocess.run([probe, phase, target], check=True, timeout=90, env=env)
 
@@ -47,6 +49,10 @@ def check_mount(binary, probe, address, work, env):
     for phase in ("write", "remount", "immutable"):
         with mounted(binary, address, work, env, phase, "mnt", phase == "immutable") as directory:
             check(phase, directory)
+            if phase == "write":
+                check_local(directory)
+                with mounted(binary, address, work, env, "other", "other") as peer:
+                    check_remote(directory, peer, lambda path: check("rewrite", path))
     check("verify", address)
 
 

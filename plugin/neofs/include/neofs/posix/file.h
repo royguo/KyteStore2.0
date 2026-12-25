@@ -37,8 +37,12 @@ class File {
   int Sync(bool data_only) const;
   int Close();
 
+ protected:
+  // Only the mount requests an inode revision with a read-only open.
+  int Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags,
+              ReaderProof* revision = nullptr);
+
  private:
-  int Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags);
   Client& client_;
   FileHandle handle_;
   int flags_ = 0;
