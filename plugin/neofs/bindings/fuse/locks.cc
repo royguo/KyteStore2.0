@@ -165,8 +165,13 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
     // Its completion must wake the dispatcher even without another request.
     const int timeout = pending_.empty() ? -1 : Wait(mount);
     if (exhausted || mount.metadata.Pending() || !pending_.empty()) {
-      auto ready = poll(fds, 2, timeout);
-      if (!ready || (ready < 0 && errno == EINTR)) continue;
+      // Reuse a directory stat only for requests already waiting in the
+      // kernel. Never sleep to form a group or join an RPC in flight.
+      auto ready = poll(fds, 2, mount.metadata.Staged() ? 0 : timeout);
+      if (!ready || (ready < 0 && errno == EINTR)) {
+        mount.metadata.Flush();
+        continue;
+      }
       if (ready < 0) {
         status = -errno;
         break;
@@ -176,12 +181,17 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
     }
     auto n = fuse_session_receive_buf(session, &buf);
     exhausted = n == -EAGAIN;
-    if (exhausted || n == -EINTR) continue;
+    if (exhausted || n == -EINTR) {
+      mount.metadata.Flush();
+      continue;
+    }
     if (n <= 0) {
       status = n;
       break;
     }
+    const auto before = mount.metadata.Submitted();
     fuse_session_process_buf(session, &buf);
+    mount.metadata.EndDispatch(before);
     // INIT can change the negotiated receive buffer size. The public
     // libfuse receive API allocates external buffers with malloc.
     if (init) {

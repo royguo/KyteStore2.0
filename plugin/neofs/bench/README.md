@@ -31,6 +31,20 @@ throughout the reads. The local script checks the options before starting the cl
 then requires a clean two-shard offline check after removing the dataset. It passes
 `--cache-extents=false` to both clients when specified. The Linux page cache remains active.
 
+To measure a read-only SDK open that also returns file attributes, run the following command.
+
+```bash
+python3 bench/training/local.py --engine=sdk --stat-on-open=true --lookup=false \
+  --files=4096 --file-bytes=4096 --workers=4 --batch-size=8 --epochs=2
+```
+
+Compare with `--engine=sdk --lookup=true` for separate Stat and OpenFile calls, or
+`--engine=sdk --lookup=false` for OpenFile alone. With `--stat-on-open=true` the
+open timer includes the metadata query and the lookup timer is absent. An extent
+cache hit can still read a Data Blob. Use the NM operation counts, SDK Blob reads
+and mount page reuse counters to distinguish these paths. The mount logs
+`metadata_merged` for directory attribute queries combined before dispatch.
+
 For an existing, **isolated test filesystem**, use [run.py](training/run.py) with
 the metrics address of every NM and a mount of the same root. Reserve room for
 replication, metadata and delayed GC. Run from the source tree. The binary can also

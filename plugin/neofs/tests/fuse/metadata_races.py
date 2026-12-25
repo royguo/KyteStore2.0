@@ -39,6 +39,73 @@ def check_fd(file, versions, links=None):
     assert data == expected, (info.st_ino, len(data), data[:16], expected[:16])
 
 
+def migrating_file(root, prefix):
+    for i in range(128):
+        path = root / f"{prefix}-{i}"
+        path.touch(exist_ok=False)
+        if not path.stat().st_ino & 0xffff:
+            return path
+        path.unlink()
+    raise AssertionError(f"no {prefix} on the migrating shard")
+
+
+class SmallReopen:
+    """Keep an inline file or a single extent warm across each owner change."""
+
+    stamp = 1700000000456000000
+
+    def __init__(self, left, right, size):
+        self.path = migrating_file(left, f"small-{size}")
+        self.peer = right / self.path.name
+        self.inode = self.path.stat().st_ino
+        self.alias = left / f"alias-{size}"
+        os.link(self.path, self.alias)
+        self.size = size
+        self.overwrite(1)
+        # Leave the first OPEN unused until another mount has overwritten
+        # the same inode and this mount has reopened it via a hard link.
+        # Linux can refill the invalidated page through either description.
+        with self.peer.open("rb", buffering=0) as pending:
+            self.overwrite(2)
+            with (right / self.alias.name).open("rb", buffering=0) as fresh:
+                self.check(pending, self.inode, self.expected)
+                self.check(fresh, self.inode, self.expected)
+
+    def overwrite(self, version):
+        data = bytes((self.size // 1024, version)) * (self.size // 2)
+        with self.alias.open("r+b", buffering=0) as writer:
+            assert writer.write(data) == self.size
+        os.utime(self.alias, ns=(self.stamp, self.stamp))
+        self.expected = data
+
+    def check(self, file, inode, expected):
+        # Read before fstat or any other operation can refresh metadata.
+        data = os.pread(file.fileno(), self.size + 1, 0)
+        assert data == expected, (file.name, len(data), data[:16], expected[:16])
+        info = os.fstat(file.fileno())
+        assert (info.st_ino, info.st_size, info.st_mtime_ns) == (inode, self.size, self.stamp), info
+
+    def reopen(self, pins):
+        # Keep the reader open with a warm page while the other mount
+        # publishes the next version. Only fresh opens must work after owner loss.
+        file = pins.enter_context(self.peer.open("rb", buffering=0))
+        self.check(file, self.inode, self.expected)
+
+    def recreate(self):
+        # The hard link retains the previous inode, size and mtime.
+        self.path.unlink()
+        data = b"R" * self.size
+        with self.path.open("xb", buffering=0) as new:
+            assert new.write(data) == self.size
+        os.utime(self.path, ns=(self.stamp, self.stamp))
+        replacement = self.path.stat().st_ino
+        assert replacement != self.inode
+        with self.peer.open("rb", buffering=0) as fresh:
+            self.check(fresh, replacement, data)
+        with self.peer.with_name(self.alias.name).open("rb", buffering=0) as original:
+            self.check(original, self.inode, self.expected)
+
+
 def check_writer_eof(root):
     # An alias lookup can race a different callback publishing the same
     # writer. Every successful observation must see the acknowledged EOF,

@@ -65,7 +65,7 @@ Status Client::GlobStatus(std::string_view pattern, const Visitor& visit) const 
       };
       if (!part.Pattern()) {
         Entry entry;
-        auto s = last ? impl_->ops.Lookup(dir.inode, part.Name(), entry)
+        auto s = last ? impl_->ops.ResolveFile(dir.inode, part.Name(), {&entry})
                       : impl_->ops.ResolveName(dir.inode, part.Name(), entry);
         if (s.code == KYTESTORE_NOT_FOUND && wildcard) continue;
         if (!s.ok()) return s;

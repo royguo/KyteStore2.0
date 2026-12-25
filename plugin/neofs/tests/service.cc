@@ -9,7 +9,9 @@
 #include <thread>
 
 #include "codec.h"
+#include "format/attributes.h"
 #include "format/direct.h"
+#include "format/open_layout.h"
 #include "inspection/page.h"
 #include "memory.h"
 #include "sdk/io/batch.h"
@@ -2420,6 +2422,198 @@ static void ReopenRevision() {
   CHECK(Call(successor, {Op::Read, kRoot, "a"}).data == "new");
 }
 
+static void OpenInfoWire(const std::string& data, uint32_t flags, const Entry& expected, std::string_view header,
+                         OpenToken& h, ReaderProof& revision) {
+  CHECK(data.size() == 16 + 1 + 37 + (header.empty() ? 0 : 4 + header.size()) + kReaderProofBytes);
+  Entry info;
+  info.name = "untouched";
+  sdk::InodeAttributes fields;
+  auto* attributes_out = header.empty() ? nullptr : &fields;
+  auto decode = [&](std::string_view raw) { return DecodeOpenInfo(raw, 2, flags, h, revision, info, attributes_out); };
+  constexpr uint32_t legacy = kOpenReader | kOpenRevision;
+  CHECK(!DecodeOpenReply(data, 2, legacy, h, nullptr, &revision));
+  CHECK(!DecodeOpenInfo(data, 2, flags, h, revision, info, attributes_out ? nullptr : &fields));
+  for (size_t i = 0; i < data.size(); ++i) CHECK(!decode(std::string_view(data).substr(0, i)));
+  CHECK(!decode(data + "x"));
+  OpenToken key;
+  CHECK(DecodeHandle(std::string_view(data).substr(0, 16), key));
+  CHECK(!decode(EncodeHandle({key.inode, 1}) + data.substr(16)));
+  CHECK(!decode(EncodeHandle({key.inode + (1ull << 16), key.token}) + data.substr(16)));
+  const auto token = data.substr(0, 16);
+  const auto proof = data.substr(data.size() - kReaderProofBytes);
+  CHECK(!decode(data.substr(0, data.size() - kReaderProofBytes) + std::string(kReaderProofBytes, 0)));
+  CHECK(!decode(token + proof));
+  auto damaged = data;
+  damaged[16] = 2;
+  CHECK(!decode(damaged));
+  damaged = data;
+  damaged[damaged.size() - kReaderProofBytes] ^= 1;
+  CHECK(!decode(damaged));
+  auto bad = expected;
+  bad.symlink = true;
+  CHECK(!decode(token + EncodeOpenInfo(bad, header) + proof));
+  bad = expected;
+  bad.nlink = 0;
+  CHECK(!decode(token + EncodeOpenInfo(bad, header) + proof));
+  if (attributes_out) {
+    CHECK(!decode(token + EncodeOpenInfo(expected, {}) + proof));
+    CHECK(!decode(token + EncodeOpenInfo(expected, attributes::EncodeReply({}, 1)) + proof));
+    sdk::InodeAttributes full;
+    full.extended.emplace("user.private", "secret");
+    CHECK(!decode(token + EncodeOpenInfo(expected, attributes::EncodeReply(full, 0)) + proof));
+  }
+  // Even a malformed trailing proof must leave all caller outputs untouched.
+  CHECK(!h.inode && !h.token && !revision.end && info.name == "untouched" && fields == sdk::InodeAttributes{});
+  CHECK(decode(data));
+  CHECK(h.inode == expected.inode && h.token == key.token && revision.shard == static_cast<uint16_t>(h.inode));
+  CHECK(info.name.empty() && info.inode == h.inode && !info.directory && !info.symlink &&
+        info.special.kind == sdk::NodeKind::kNone && info.size == expected.size && info.nlink == expected.nlink);
+  CHECK(info.creation_time_ms == expected.creation_time_ms &&
+        info.modification_time_ms == expected.modification_time_ms);
+  if (attributes_out) CHECK(fields.extended.empty() && attributes::EncodeReply(fields, 0) == header);
+}
+
+static void OpenInfo() {
+  constexpr uint32_t legacy = kOpenReader | kOpenRevision, flags = legacy | kOpenInfo;
+  for (bool direct : {false, true}) {
+    CHECK(ValidOpenFlags(flags, direct) && ValidOpenFlags(flags | kOpenAttributes, direct));
+    for (auto bad : {legacy | kOpenAttributes, kOpenInfo | kOpenReader, kOpenInfo | kOpenRevision, flags | kOpenCreate,
+                     flags | kOpenTruncate, flags | kOpenSingleWriter, flags | kOpenWritePin, flags | kOpenAtEnd})
+      CHECK(!ValidOpenFlags(bad, direct));
+  }
+  // The FIFO can share successive grants, but cannot stamp a pre-edit
+  // projection with a later edit's revision or cross an earlier edit.
+  Job named, by_inode, other;
+  named.request = {Op::OpenFile, kRoot, "sample", 0, {}, flags};
+  by_inode.request = {Op::OpenFile, 1ull << 16, "_", 0, {}, flags | kOpenAttributes};
+  by_inode.request.direct = true;
+  GroupPolicy policy;
+  for (const auto& barrier :
+       {File(Op::PWrite, "new"), File(Op::Unlink), Request{Op::OpenFile, kRoot, "sample", 0, {}, legacy},
+        Request{Op::OpenFile, kRoot, "sample", 0, {}, kOpenTruncate}}) {
+    other.request = barrier;
+    CHECK(policy.Count({&other, &named, &by_inode}) == 1);
+    CHECK(policy.Count({&named, &by_inode, &other}) == 2);
+  }
+  for (bool enabled : {false, true}) {
+    Config config;
+    config.inode_attributes = enabled;
+    Memory disk;
+    Service owner(config, disk);
+    OK(owner.Start(1, {}));
+    Call(owner, named.request, KYTESTORE_NOT_FOUND);
+    const auto id = Call(owner, File(Op::Create, "old")).entries.at(0).inode;
+    Call(owner, {Op::Link, kRoot, "sample", kRoot, "alias"});
+    auto direct = by_inode.request;
+    direct.parent = id;
+    if (enabled) {
+      sdk::AttributeChange patch;
+      patch.owner = {0640, 1000, 1001};
+      patch.access_time_ms = 123;
+      patch.modification_time_ms = 456;
+      Request edit{Op::SetAttributes, id, "_", 0, attributes::Encode(patch)};
+      edit.direct = true;
+      Call(owner, edit);
+      sdk::AttributeChange tag;
+      tag.op = sdk::AttributeOp::kCreate;
+      tag.name = "user.private";
+      tag.value = "secret";
+      edit.data = attributes::Encode(tag);
+      Call(owner, edit);
+    } else {
+      Call(owner, direct, KYTESTORE_UNSUPPORTED);
+      direct.limit = flags;
+    }
+    auto open = [&](const Request& request) {
+      auto stat = Call(owner, File((request.limit & kOpenAttributes) ? Op::StatNode : Op::Lookup));
+      auto grant = Call(owner, request);
+      CHECK(grant.entries.empty() && stat.entries.at(0).nlink == 2);
+      OpenToken h, old;
+      ReaderProof stamp, reference;
+      OpenInfoWire(grant.data, request.limit, stat.entries.at(0), stat.data, h, stamp);
+      auto plain = Call(owner, {Op::OpenFile, kRoot, "alias", 0, {}, legacy});
+      CHECK(DecodeOpenReply(plain.data, 1, legacy, old, nullptr, &reference));
+      CHECK(old.inode == id && h.inode == id && old.token != h.token && stamp == reference);
+      Call(owner, ReaderRequest(h, Op::CloseFile));
+      Call(owner, ReaderRequest(old, Op::CloseFile));
+      return stamp;
+    };
+    const auto before = open(named.request);
+    CHECK(open(direct) == before);
+    Call(owner, {Op::PWrite, kRoot, "alias", 0, "new"});
+    CHECK(open(direct) != before);
+  }
+
+  // A foreign hard link only redirects. Its owner cannot supply a token or revision for the target.
+  Pair p;
+  const auto id = Call(*p.owners[1], {Op::Create, kRoot, p.b, 0, "abc"}).entries.at(0).inode;
+  p.EditName({Op::Link, kRoot, p.b, kRoot, p.a});
+  auto redirect = Call(*p.owners[0], {Op::OpenFile, kRoot, p.a, 0, {}, flags | kOpenAttributes});
+  CHECK(redirect.data.empty() && redirect.entries.size() == 1 && redirect.entries.front().inode == id);
+  by_inode.request.parent = id;
+  auto stat = Call(*p.owners[1], {Op::StatNode, kRoot, p.b});
+  OpenToken h;
+  ReaderProof stamp;
+  OpenInfoWire(Call(*p.owners[1], by_inode.request).data, by_inode.request.limit, stat.entries.at(0), stat.data, h,
+               stamp);
+  CHECK(stamp.shard == 1 && Call(*p.owners[1], ReaderRequest(h, Op::PRead)).data == "abc");
+  Call(*p.owners[1], ReaderRequest(h, Op::CloseFile));
+}
+
+static void ProjectedLayout() {
+  Memory disk;
+  Service owner({}, disk);
+  OK(owner.Start(1, {}));
+  constexpr uint32_t flags = kOpenReader | kOpenInfo | kOpenRevision | kOpenLayout;
+  CHECK(!ValidOpenFlags(flags ^ kOpenInfo, false));
+  for (auto size : {0u, 1u, 1024u, 1025u, 4095u, 4096u}) {
+    auto name = "hint-" + std::to_string(size);
+    const std::string value(size, 'k');
+    auto id = Call(owner, {Op::Create, kRoot, name, 0, value}).entries.at(0).inode;
+    auto bytes = Call(owner, {Op::OpenFile, kRoot, name, 0, {}, flags}).data;
+    OpenToken token;
+    Entry info;
+    ReaderProof revision;
+    OpenLayout hint;
+    auto decode = [&](std::string_view v) {
+      return DecodeOpenInfo(v, 1, flags, token, revision, info, nullptr, &hint);
+    };
+    for (size_t i = 0; i < bytes.size(); ++i) CHECK(!decode(std::string_view(bytes).substr(0, i)));
+    CHECK(!decode(bytes + "x"));
+    auto damaged = bytes;
+    damaged[damaged.size() - kReaderProofBytes + 2] ^= 1;
+    CHECK(!decode(damaged));
+    damaged = bytes;
+    damaged[damaged.size() - 1] = 0;
+    damaged.replace(damaged.size() - 8, 8, std::string(8, 0));
+    CHECK(!decode(damaged));
+    CHECK(!token.token && !info.inode && hint.small.empty());
+    CHECK(decode(bytes));
+    CHECK(info.inode == id && info.size == size && token.inode == id);
+    CHECK(revision.SameHead(hint.proof) && revision.end <= hint.proof.end);
+    if (size <= kMaxInlinedFileSize) {
+      CHECK(hint.small == value && !hint.first.length);
+    } else {
+      CHECK(hint.small.empty() && hint.first.length == size && !hint.first.block);
+      FilesystemInfo fs;
+      auto& run = hint.first;
+      fs.cluster_id = run.segment.high;
+      fs.namespace_id = kytestore_blob_namespace_id({run.segment.high, run.segment.low});
+      fs.segment_bytes = run.offset + size;
+      CHECK(hint.Fits(fs));
+      --fs.segment_bytes;
+      CHECK(!hint.Fits(fs));
+      ++fs.segment_bytes;
+      ++fs.namespace_id;
+      CHECK(!hint.Fits(fs));
+      --fs.namespace_id;
+      fs.filesystem_id = run.segment.low;
+      CHECK(!hint.Fits(fs));
+    }
+    Call(owner, ReaderRequest(token, Op::CloseFile));
+  }
+}
+
 static Config CleanerConfig() {
   Config config;
   config.capacity = 256 * (kMaxFileBytes + kDataHeader);
@@ -2641,6 +2835,8 @@ int main() {
   using namespace neofs::test;
   ReaderWindow();
   ReopenRevision();
+  OpenInfo();
+  ProjectedLayout();
   CleanerReaderProof();
   CleanerWalNoSpace();
   TokenHeartbeat();

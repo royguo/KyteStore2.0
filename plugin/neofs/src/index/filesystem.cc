@@ -3,6 +3,7 @@
 #include <folly/container/F14Map.h>
 
 #include "format/attributes.h"
+#include "format/open_layout.h"
 #include "index/extent_index.h"
 #include "index/probe.h"
 
@@ -330,6 +331,22 @@ Status FileSystem::Single(const Request& r, Reply& out) {
     if (r.limit & kOpenTruncate) {
       s = files.Resize(id, file, 0);
       if (!s.ok()) return s;
+    }
+    if (r.limit & kOpenInfo) {
+      // No second name walk. Resolve all fallible metadata before pinning
+      // this inode. A remote name only redirects to this owner.
+      Entry info{{}, id, false, file.size, file.nlink};
+      file.times.Describe(info);
+      std::string header;
+      if (r.limit & kOpenAttributes) {
+        s = AttributeHeader(t, id, false, header);
+        if (!s.ok()) return s;
+      }
+      auto image = EncodeOpenInfo(info, header);
+      if (r.limit & kOpenLayout) image += OpenLayout::Encode(file.small, file.first);
+      s = Grant(t, id, journal_.Next(), r.limit, out, r.sender);
+      if (s.ok()) out.data += image;
+      return s;
     }
     // This edit already loaded the inode. Return its EOF without a second
     // descriptor lookup or a race with another appender after lease creation.

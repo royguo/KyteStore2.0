@@ -332,6 +332,22 @@ void Workload::Paths(const std::string& prefix) {
     Verify(s.Stat(paths[i], info), "stat by path");
     Require(info.name == "item" && info.size == value_.size() && !info.directory, "stat attributes");
   });
+  std::vector<FileHandle> handles(n);
+  auto check = [&](const FileHandle& h, const FileInfo& info) {
+    Require(h.token && h.inode == info.inode && info.name == "item" && info.size == value_.size(), "open attributes");
+  };
+  Phase("OpenRead.path", n, [&](Client& s, size_t i) {
+    FileInfo info;
+    Verify(s.OpenRead(paths[i], handles[i], info), "read-only open by path");
+    check(handles[i], info);
+  });
+  for (auto& h : handles) Verify(clients_.front()->CloseFile(h), "release path reader");
+  Phase("OpenRead.handle", n, [&](Client& s, size_t i) {
+    FileInfo info;
+    Verify(s.OpenRead(resolved[i], "item", handles[i], info), "read-only open by directory");
+    check(handles[i], info);
+  });
+  for (auto& h : handles) Verify(clients_.front()->CloseFile(h), "release directory reader");
   Phase("ReadFile.path", n, [&](Client& s, size_t i) {
     std::string data;
     Verify(s.ReadFile(paths[i], data), "read by path");
@@ -361,7 +377,6 @@ void Workload::Paths(const std::string& prefix) {
     Require(offset == value_.size(), "path append offset");
   });
   Phase("Truncate.path", n, [&](Client& s, size_t i) { Verify(s.Truncate(paths[i], 0), "truncate by path"); });
-  std::vector<FileHandle> handles(n);
   Phase("OpenFile.path", n, [&](Client& s, size_t i) { Verify(s.OpenFile(paths[i], handles[i]), "open by path"); });
   for (auto h : handles) Verify(clients_.front()->CloseFile(h), "release file");
   FilesystemInfo format;

@@ -29,6 +29,14 @@ inline constexpr uint32_t kOpenRevision = 1u << 7;
 // A writable mount description pins the inode without excluding a writer.
 // Only its original peer may use it to request a separate data lease.
 inline constexpr uint32_t kOpenWritePin = 1u << 8;
+// Read-only projection. The versioned reply includes the stable inode
+// and a revision. POSIX headers are opt-in even on volumes with xattrs.
+inline constexpr uint32_t kOpenInfo = 1u << 9;
+inline constexpr uint32_t kOpenAttributes = 1u << 10;
+// Obtain only the resident inode payload or its first run and a separate
+// short-lived mapping proof. Never make Open walk the extent tree.
+inline constexpr uint32_t kOpenLayout = 1u << 11;
+inline constexpr uint32_t kOpenProjection = kOpenInfo | kOpenAttributes | kOpenLayout;
 inline constexpr uint32_t kOpenLeaseMask = kOpenReader | kOpenSingleWriter | kOpenWritePin;
 inline constexpr uint32_t kOpenMask =
     kOpenCreate | kOpenExclusive | kOpenTruncate | kOpenReplace | kOpenAtEnd | kOpenLeaseMask | kOpenRevision;
@@ -52,6 +60,8 @@ inline uint64_t LeaseTag(uint32_t flags) {
 }
 inline bool ValidOpenFlags(uint32_t flags, bool direct) {
   if ((flags & kOpenWritePin) && !(flags & kOpenReader)) return false;
+  if (flags & kOpenProjection)
+    return (flags & ~(kOpenAttributes | kOpenLayout)) == (kOpenReader | kOpenRevision | kOpenInfo);
   if (flags & kOpenRevision) return flags == (kOpenRevision | kOpenReader);
   if ((flags & kOpenReader) && (flags & (kOpenSingleWriter | kOpenTruncate | kOpenAtEnd | kOpenReplace))) return false;
   flags &= ~kOpenLeaseMask;

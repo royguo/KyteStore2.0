@@ -66,9 +66,10 @@ int Mount::Run(const char* path) {
           const auto stats = client.GetClientStats();
           std::fprintf(stderr,
                        "NeoFS mount metadata_peak=%zu metadata_limit=%zu metadata_submitted=%llu "
-                       "metadata_rejected=%llu sdk_rejected=%llu\n",
+                       "metadata_rejected=%llu sdk_rejected=%llu metadata_merged=%llu\n",
                        metadata.Peak(), metadata.Limit(), (unsigned long long)metadata.Submitted(),
-                       (unsigned long long)metadata.Rejected(), (unsigned long long)stats.rejected);
+                       (unsigned long long)metadata.Rejected(), (unsigned long long)stats.rejected,
+                       (unsigned long long)metadata.Merged());
           std::fprintf(stderr,
                        "NeoFS mount read_peak=%u read_limit=%u grouped_reads=%llu read_groups=%llu "
                        "queue_rejected=%llu\n",

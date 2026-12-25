@@ -104,8 +104,13 @@ Status FileSystem::StatNode(const Request& r, Reply& out) {
   if (!Local(id)) return {};
   const bool directory = out.entries.front().directory;
   Tables t(journal_, Tables::Access::Point);
+  return AttributeHeader(t, id, directory, out.data);
+}
+
+Status FileSystem::AttributeHeader(Tables& t, Inode id, bool directory, std::string& header) {
+  if (!config_.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
   std::string image;
-  s = t.Get(kAttributes, id, 0, image);
+  auto s = t.Get(kAttributes, id, 0, image);
   sdk::InodeAttributes a;
   if (s.ok()) {
     if (!attributes::Decode(image, a)) return Error(KYTESTORE_CORRUPTION);
@@ -113,7 +118,7 @@ Status FileSystem::StatNode(const Request& r, Reply& out) {
   } else if (s.code != KYTESTORE_NOT_FOUND)
     return s;
   if (auto stamp = Activity(t, id, a); !stamp.ok()) return stamp;
-  out.data = attributes::EncodeReply(a, directory ? journal_.Rows().Subdirectories(id) : 0);
+  header = attributes::EncodeReply(a, directory ? journal_.Rows().Subdirectories(id) : 0);
   return {};
 }
 

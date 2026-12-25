@@ -236,7 +236,7 @@ typedef struct {
 
 typedef struct {
   uint64_t capacity_bytes;  // Resolved byte limit for mappings on this client, zero when disabled.
-  uint64_t used_bytes;      // Retained index allocations, excluding file data.
+  uint64_t used_bytes;      // Retained mappings and inline bytes from OPEN.
   uint64_t hits;            // Ranges satisfied from the mapping cache.
   uint64_t misses;          // Ranges in batches requiring an owner lookup.
   uint64_t invalidations;   // Shard grants discarded since this client opened.

@@ -92,6 +92,7 @@ def exercise_fuse(args, stack, work, env, cluster, budget, stop):
     def start(slot, turn):
         logs[slot] = work / f"coherence-{slot}-{turn}.log"
         command = [*base, f"--nm-id={slot}", "--nm-count=2", "--lease-ms=4000", "--verify-on-open=on",
+                   "--inlined-filesize-upper-limit=1024",
                    f"--cache-pages={args.cache_pages}"]
         with logs[slot].open("w") as log:
             nodes[slot] = subprocess.Popen(command, env=env, stdout=log, stderr=log)

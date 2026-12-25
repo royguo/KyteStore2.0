@@ -39,6 +39,7 @@ inline constexpr uint8_t kLargeUpload = 1u << 1;
 inline constexpr uint8_t kReadExtentsV1 = 1u << 2;    // Owner may return immutable Data Blob ranges.
 inline constexpr uint8_t kReaderTokensV1 = 1u << 3;   // Pull-only grants and reusable extent runs.
 inline constexpr uint8_t kReaderChangesV1 = 1u << 6;  // Accept a previous proof on the existing heartbeat.
+inline constexpr uint8_t kOpenInfoV1 = 1u << 7;       // Read-only Open can project attributes at the grant.
 enum class Op : uint8_t {
   Lookup = 1,
   List,
@@ -267,6 +268,12 @@ bool DecodeHandle(std::string_view bytes, OpenToken& handle, uint64_t* eof = nul
 // its fields. A page-cache revision is scoped to the inode owner.
 bool DecodeOpenReply(std::string_view bytes, uint16_t shards, uint32_t flags, OpenToken& out, uint64_t* eof = nullptr,
                      ReaderProof* revision = nullptr);
+// Inode metadata follows the opaque token and precedes the committed revision.
+// The name is already known to the caller and is never trusted as identity.
+struct OpenLayout;
+std::string EncodeOpenInfo(const Entry& info, std::string_view header);
+bool DecodeOpenInfo(std::string_view bytes, uint16_t shards, uint32_t flags, OpenToken& out, ReaderProof& revision,
+                    Entry& info, sdk::InodeAttributes* attributes, OpenLayout* layout = nullptr);
 std::string WriteOffset(uint64_t offset);
 uint64_t WriteOffset(const BatchItem& item);  // After Validate has checked the encoded key.
 std::string RangeSpec(uint64_t offset, uint32_t length);

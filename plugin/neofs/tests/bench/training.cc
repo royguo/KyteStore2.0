@@ -39,6 +39,37 @@ static void Engines() {
   w.engine = "other";
   CHECK(!w.Validate().empty());
 }
+static void StatOnOpen() {
+  Workload w;
+  CHECK(!w.stat_on_open);
+  w.stat_on_open = true;
+  CHECK(!w.Validate().empty());
+  w.lookup = false;
+  CHECK(w.Validate().empty());
+  w.mount = "/mnt/data";
+  for (auto engine : {"fuse", "named", "both", "sdk-pair", "all"}) {
+    w.engine = engine;
+    CHECK(!w.Validate().empty());
+  }
+
+  sdk::FileInfo info;
+  info.size = w.bytes;
+  CHECK(!w.MatchesOpen(0, info));
+  info.inode = 42;
+  CHECK(w.MatchesOpen(42, info));
+  CHECK(!w.MatchesOpen(43, info));
+  --info.size;
+  CHECK(!w.MatchesOpen(42, info));
+  info.size = w.bytes;
+  info.directory = true;
+  CHECK(!w.MatchesOpen(42, info));
+  info.directory = false;
+  info.symlink = true;
+  CHECK(!w.MatchesOpen(42, info));
+  info.symlink = false;
+  info.special.kind = sdk::NodeKind::kFifo;
+  CHECK(!w.MatchesOpen(42, info));
+}
 static void Latency() {
   Sample a, b;
   a.calls = a.hist[0] = 1;
@@ -58,5 +89,6 @@ static void Latency() {
 int main() {
   neofs::training::Schedule();
   neofs::training::Engines();
+  neofs::training::StatOnOpen();
   neofs::training::Latency();
 }

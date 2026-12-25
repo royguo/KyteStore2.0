@@ -129,19 +129,34 @@ Status Client::OpenAppend(std::string_view path, FileHandle& out, WriterMode mod
   return OpenAt(leaf.parent, leaf.name, out, {.access = FileAccess::kWriteOnly, .append = true, .writer_mode = mode},
                 OpenMode::Append);
 }
+Status Client::OpenRead(std::string_view path, FileHandle& out, FileInfo& info, InodeAttributes* fields) const {
+  internal::Leaf leaf;
+  std::string storage;
+  if (!impl_->paths.Normalize(path, storage) || !leaf.Split(path)) return Error(KYTESTORE_INVALID_ARGUMENT);
+  return OpenRead(leaf.parent, leaf.name, out, info, fields);
+}
+Status Client::OpenRead(DirectoryRef parent, std::string_view name, FileHandle& out, FileInfo& info,
+                        InodeAttributes* fields) const {
+  return OpenAt(parent, name, out, {.access = FileAccess::kReadOnly}, OpenMode::Standard, nullptr, &info, fields);
+}
 Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode,
-                      ReaderProof* revision) const {
+                      ReaderProof* revision, FileInfo* info, InodeAttributes* fields) const {
   if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return impl_->At(parent, [&](Inode id) {
     // Allocate the cursor before the mutation. Publish it to the caller
     // only after the owner has granted a valid token.
     auto state = std::make_shared<FileHandle::State>(impl_->info, options);
     const auto sent = std::chrono::steady_clock::now();
-    auto s = impl_->ops.OpenFile(id, name, state->file->key, options, mode == OpenMode::Replace,
-                                 mode == OpenMode::Append ? &state->file->position : nullptr, revision,
-                                 mode == OpenMode::WritePin);
+    const bool reader = (mode == OpenMode::Standard || mode == OpenMode::MountRead) &&
+                        OpenFlags(options) == kOpenReader && options.attributes.Empty();
+    auto s = reader ? impl_->ops.ResolveFile(id, name,
+                                             {info, fields, &state->file->key, revision, &state->file->renewal,
+                                              mode == OpenMode::MountRead})
+                    : impl_->ops.OpenFile(id, name, state->file->key, options, mode == OpenMode::Replace,
+                                          mode == OpenMode::Append ? &state->file->position : nullptr, revision,
+                                          mode == OpenMode::WritePin);
     if (!s.ok()) return s;
-    state->file->renewal = impl_->ops.Track(state->file->key, sent);
+    if (!reader) state->file->renewal = impl_->ops.Track(state->file->key, sent);
     out.inode = state->file->key.inode;
     out.token = state->file->key.token;
     out.state_ = std::move(state);

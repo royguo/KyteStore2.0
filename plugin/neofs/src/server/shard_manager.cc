@@ -41,7 +41,8 @@ Status ShardManager::Open(kytestore::PeerOptions options) {
   if (auto s = sdk_.GetRuntime(runtime_); !s.ok()) return s;
   reporter_.emplace(1, runtime_);
   helpers_ = components::Fanout(runtime_);
-  uint8_t flags = kHandleRangesV1 | kLargeUpload | kReadExtentsV1 | kReaderTokensV1 | kSpaceReports | kReaderChangesV1;
+  uint8_t flags = kHandleRangesV1 | kLargeUpload | kReadExtentsV1 | kReaderTokensV1 | kSpaceReports | kReaderChangesV1 |
+                  kOpenInfoV1;
   if (node_.takeover) flags |= kTakeover;
   // CO reserves all preferred slots atomically. The endpoint can be
   // discovered during recovery but a missing local service refuses admission.

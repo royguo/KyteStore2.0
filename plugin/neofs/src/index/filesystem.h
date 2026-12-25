@@ -59,6 +59,7 @@ class FileSystem final : public Directory {
   Status Single(const Request&, Reply&);
   Status TouchLinks(Tables&, Inode);
   Status StatNode(const Request&, Reply&);
+  Status AttributeHeader(Tables&, Inode, bool directory, std::string&);
   Status ListAttributes(Reply&);
   Status Attributes(const Request&, Reply&);
   Status InitialAttributes(Tables& t, Inode id, std::string_view bytes);

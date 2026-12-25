@@ -304,13 +304,18 @@ void Service::Run(Job** jobs, size_t n) noexcept {
         // stamps the granted handle with its own committed history.
         if (r.op == Op::OpenFile && (r.limit & kOpenRevision) && job.reply.entries.empty()) {
           OpenToken key;
-          if (!DecodeHandle(job.reply.data, key) || static_cast<uint16_t>(key.inode) != shard_) {
+          std::string_view token = job.reply.data;
+          if (r.limit & kOpenInfo) token = token.substr(0, 16);
+          if (!DecodeHandle(token, key) || static_cast<uint16_t>(key.inode) != shard_) {
             job.code = KYTESTORE_OUTCOME_UNKNOWN;
             continue;
           }
           Encoder e;
           e.bytes = std::move(job.reply.data);
           readers_.FileRevision(key.inode).Encode(e);
+          // The inode stamp validates Linux pages only. A mapping must
+          // instead expire or advance with the entire shard read grant.
+          if (r.limit & kOpenLayout) e.bytes += readers_.Reply();
           job.reply.data = std::move(e.bytes);
         } else if (r.reusable && !job.reply.extents.empty())
           job.reply.mapping_proof = readers_.Reply(r.reader_base);

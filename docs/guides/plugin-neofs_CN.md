@@ -56,6 +56,7 @@ NeoFS 是构建在 KyteStore 上的分布式文件系统。文件可以追加、
 | 功能 | 原生 C++ | 原生 C | HDFS C++ | HDFS C | Java | FUSE |
 | --- | --- | --- | --- | --- | --- | --- |
 | 创建、打开、读取、追加和同步 | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 |
+| 只读打开时一并返回文件属性（`OpenRead`） | 支持 | 不支持 | 不支持 | 不支持 | 不支持 | 不支持 |
 | 移动文件位置和定位读取 | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 |
 | 定位写入 | 支持 | 支持 | 不支持 | 不支持 | 不支持 | 支持 |
 | 通过截断操作缩短或扩展文件 | 支持 | 支持 | 部分支持 | 部分支持 | 部分支持 | 支持 |
@@ -132,7 +133,9 @@ Data Blob 写入授权的上限按分片计算，不能据此推算客户端能�
 
 ### 一致性与发布
 
-有效的打开文件句柄固定指向一个 inode。读取与写入或截断并发时，可能读取失败、读到旧数据或混合版本。路径遍历、分页列目录和跨元数据属主的批量操作不共享快照。[extent 映射缓存](../../plugin/neofs/src/sdk/io/extent_cache.h)通常每秒轮询一次活跃分片。映射在三秒内未得到确认就会失效。刷新前，其他 SDK 可能仍使用旧映射。关闭 `cache_extents` 后，每次定位读取都要查询分片属主。内核缓存和流缓冲区仍可能保留数据。
+有效句柄固定指向一个 inode。`OpenRead` 返回打开时的属性，后续读取仍可能看到变更。读取与写入或截断并发时，可能读取失败、读到旧数据或混合版本。路径遍历、分页列目录和跨元数据属主的批量操作不共享快照。
+
+[SDK 缓存](../../plugin/neofs/src/sdk/io/extent_cache.h)通常每秒轮询一次活跃分片。缓存的内联数据和映射在三秒内未得到确认就会失效。刷新前，已打开的读句柄仍可能读到旧版本。关闭 `cache_extents` 后，SDK 每次定位读取都要查询分片属主。内核缓存和流缓冲区仍可能保留数据。
 
 通过自动续租的独占句柄执行对齐写入时，调用可能在元数据发布前返回。请逐个检查异步结果，再检查 `FSync` 和 `CloseFile` 的结果。临时文件关闭后通过重命名发布。对于多文件版本，最后发布清单，读取方只读一次清单来确定版本。同步目录不会刷新仍在打开的子文件。
 
@@ -176,6 +179,7 @@ NeoFS 通过 `neofs://` 提供 Hadoop 风格的 API。依赖 HDFS 网络协议�
 | 同一挂载点增加写入方后延迟上升 | 同一 inode 上的写入串行执行，通过硬链接写入也一样 | 每个工作进程写入独立文件，最后发布清单。 |
 | 小块随机写入缓慢 | 部分块写入可能要读取原数据并等待发布 | 尽量将相邻修改合并为对齐的 4 KiB 块。保留必要的同步操作。 |
 | 单个目录的请求集中在一个 NM | 创建目录时的宽度仍限制其分布 | 新建更宽的目录并向其中导入新文件。复用列目录返回的属性以减少查询。 |
+| 每个样本都要查属性再只读打开 | 分开调用会增加一次往返，遇到重命名时还可能解析到不同的 inode | 用 C++ [`OpenRead`](#ch08) 合并操作，并确认[属主支持](#ch17)。用相同的文件大小和缓存配置比较[训练 IO](#ch16)。 |
 | 突发请求返回 `BUSY` | [准入限制](../../plugin/neofs/src/resources.cc)分别约束任务数和字节数 | 同时限制未完成任务数和数据量。增大深度前先检查队列拒绝计数。 |
 | 删除后空间占用仍然很高 | 打开的句柄、废弃记录和待处理的 GC 延迟了空间回收 | 关闭闲置句柄，连续观察多次最新的[空间与 GC 报告](#ch13)。 |
 
@@ -226,11 +230,13 @@ Cluster ID 标识物理集群。Namespace ID 选择该集群中的命名空间�
 
 打开已有文件时，[inode 属主](../../plugin/neofs/src/index/handles.cc)在内存中管理普通只读句柄的打开、续租和关闭。属主每批最多预留 65,536 个读句柄序列号，在确认本批首次授权前将序列号上界写入 WAL，防止恢复后重复发放令牌。创建文件、授予锁或删除最后一个链接仍可能需要提交日志。
 
+对于同时返回属性的只读打开，[分片队列](../../plugin/neofs/src/server/group.h)把连续的这类请求单独成组，与修改操作隔开。属主从同一 inode 取得属性和可选的[起始数据布局](../../plugin/neofs/src/format/open_layout.h)，提交后返回文件版本。独立的分片短期授权决定 SDK 能否复用数据布局，文件版本决定 Linux 能否复用缓存页。
+
 ### 从系统调用到存储
 
 ![冷查找返回映射和读 Token。SDK 直接向 CS 读取外部数据。](images/neofs/read_CN.svg)
 
-* **读取。** Linux 页缓存命中时，挂载读取或映射访问可以直接在本机完成。未命中时，挂载进程调用 SDK。有效的 [Extent 缓存](../../plugin/neofs/src/sdk/io/extent_cache.cc)可省掉一次映射 RPC，外部数据仍然要读取。内联内容可以由 NM 直接返回。首次缺页和预读可能取回超出请求范围的数据。
+* **读取。** Linux 可从页缓存直接满足挂载读取或映射访问。未命中时，挂载进程调用 SDK。若 [SDK 缓存](../../plugin/neofs/src/sdk/io/extent_cache.cc)命中且有效，可直接返回内联数据，或提供地址供 SDK 读取 Data Blob。否则 SDK 会查询 NM。首次缺页和预读可能取回超出请求范围的数据。
 * **写入。** 覆盖写会追加新数据并修改映射。[SDK](../../plugin/neofs/src/sdk/io/data_writer.cc)可对符合条件的独占写延迟发布元数据。Data Blob 的追加回执与文件发布屏障含义不同，具体交接步骤见[一致性](#ch12)。
 * **事务。** 需要跨分片协调的操作通过[事务管理器](../../plugin/neofs/src/transaction/manager.cc)和各分片已有的 WAL 完成。移动操作修改名字与父子关系，数据内容留在原处。
 
@@ -432,6 +438,8 @@ neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --cpus=2 --memory-m
 
 客户端可用 `GetClientStats().settings`、`GetConfigJson(text)` 或 Java 的 `getConnectionSettings()` 查看配置。有效预算为 4 核、128 MiB 时，[SDK 默认配置](../../plugin/neofs/include/neofs/sdk/options.h)允许 32 个前台调用，每次 RPC 读取 128 项或查询 256 个名称，读写各容纳 256 个排队或运行中的异步请求，Extent 缓存为 16 MiB。内存不足时可能提前拒绝请求。扩大映射缓存时须为其他分配保留 56 MiB。
 
+[缓存预算](../../plugin/neofs/src/resources.cc)同时涵盖 extent 映射和缓存的内联数据。`extent_cache_capacity_bytes = 0` 表示自动计算容量。默认情况下，SDK 在符合条件的只读打开中预取起始数据布局。设置 `auto_renew_files = false` 或 `cache_extents = false` 都会跳过此次预取。前者要求应用手动[续租文件句柄](#ch08)，后者会关闭 SDK 的 extent 缓存。
+
 ### 按负载选择起始配置
 
 以下是试验起点。保持硬件、数据和持久化时机一致，在[独立测试文件系统](#ch16)上比较变更前后相同时间段的表现。若有效吞吐量未提高，尾延迟或恢复耗时却上升，则回退变更。
@@ -548,7 +556,7 @@ neofs::sdk::Status PrepareStaging(neofs::sdk::Client& client, std::vector<uint16
 
 打开一个客户端供应用的多个线程共享。为每个 SDK 单独设置 [CPU 和内存预算](../../plugin/neofs/include/neofs/sdk/options.h)。连接自己的集群时，替换 CO 地址，并将 `options.ipv4` 设为其他节点可达的本机 IPv4 地址，使用主机字节序。`shard_count` 保持为零即可自动发现分片数。生产作业开始前，用 `GetUri` 和 `GetFilesystemInfo` 核对目标文件系统。
 
-下面的函数连接[五机集群](#ch05)的命名空间 10，在 `/train` 下新建文件，检查写入和发布结果，关闭写入句柄后再以只读方式打开文件。预期调用成功，读到 4,096 字节的 `x`。使用同名文件再次运行应返回 `ALREADY_EXISTS`。
+下面的函数连接[五机集群](#ch05)的命名空间 10，在 `/train` 下新建文件，检查写入和发布结果，关闭写入句柄后调用 `OpenRead` 核对 inode 和大小，再读取文件。预期调用成功，读到 4,096 字节的 `x`。使用同名文件再次运行应返回 `ALREADY_EXISTS`。
 
 ```cpp
 #include <neofs/sdk.h>
@@ -572,6 +580,7 @@ neofs::sdk::Status VerifySample() {
   s = sdk.OpenFile(dir, "sample-01", file,
                    {.create = true, .exclusive = true, .writer_mode = WriterMode::kExclusive});
   if (!s.ok()) return s;
+  const auto written_inode = file.inode;
   const std::string expected(4096, 'x');
   auto pending = sdk.PWriteAsync(file, 0, expected);
   s = pending.get();
@@ -580,10 +589,14 @@ neofs::sdk::Status VerifySample() {
   if (!s.ok()) return s;
   if (!closed.ok()) return closed;
   FileHandle reader;
-  s = sdk.OpenFile(dir, "sample-01", reader, {.access = FileAccess::kReadOnly});
+  FileInfo info;
+  s = sdk.OpenRead(dir, "sample-01", reader, info);
   if (!s.ok()) return s;
   std::string actual;
-  s = sdk.ReadFully(reader, 0, expected.size(), actual);
+  if (info.inode != written_inode || info.size != expected.size())
+    s = {KYTESTORE_IO_ERROR, "sample identity or size changed"};
+  else
+    s = sdk.ReadFully(reader, 0, expected.size(), actual);
   closed = sdk.CloseFile(reader);
   if (!s.ok()) return s;
   if (!closed.ok()) return closed;
@@ -603,8 +616,11 @@ neofs::sdk::Status VerifySample() {
 | 管理名称 | `Mkdir(path)` 接受已存在的目录，返回条目的重载要求名称不存在。`MkdirAll` 失败后可能保留已经创建的祖先目录。`Link` 增加别名，`Rename` 默认不覆盖，`Unlink` 删除名称。递归删除前请参阅[目录操作](#ch07)。 |
 | 读取或替换小文件 | `CreateFile` 要求名称未被占用，`ReadFile` 读取整个文件，`WriteFile` 更新已有文件。这些调用的上限为 4 KiB。`CreateOrReplace` 在该名称下打开新 inode。旧读者和原有硬链接仍指向原来的 inode。 |
 | 保持文件打开 | `OpenFile` 默认以读写方式打开已有文件，消费者应选 `FileAccess::kReadOnly`。`FStat` 查询打开的 inode。普通 C++ 副本一起关闭。`Dup` 创建可独立关闭的描述符，共享租约、偏移量和追加标志。分别打开的描述符有独立偏移量。 |
+| 打开普通文件并查询属性 | C++ `OpenRead(path, reader, info)` 或 `OpenRead(dir, name, reader, info)` 在同一次授权中返回只读句柄和 `FileInfo`。SDK 填入路径的末级名称。用 `CloseFile` 关闭句柄。 |
 | 顺序或定位读写 | `Read` 和 `Write` 推进游标，`Seek` 和 `Tell` 管理游标。`PRead`、`PWrite`、显式 `Append` 和 `Truncate` 保持游标不变。`Append` 返回属主分配的偏移量。追加标志只影响顺序写。稀疏空洞读出为零。 |
 | 传输区间 | 单次定位 IO 上限为 256 KiB。遇到 EOF 时短读也算成功。`ReadFully` 可跨请求读取，字节不足返回 `READ_PAST_END`。`ReadRanges` 接受 1–4,096 个非空且互不重叠的区间，总量不超过 16 MiB。`MultiPWrite` 对单个打开的文件执行一次原子修改，最多 64 个区间、共 256 KiB，重叠部分以后面的区间为准。 |
+
+在 [`OpenRead`](../../plugin/neofs/include/neofs/sdk/client.h) 的最后一个参数传入 `&fields`，可同时取得包含权限模式、属主和时间戳的 [`InodeAttributes`](../../plugin/neofs/include/neofs/sdk/attributes.h) 属性头。此项要求卷启用 `inode_attributes`。返回的 `extended` 为空。要读取 `user.*` 的值，请另行调用 `GetAttributes(info.inode, fields)`。[属主不支持打开时返回属性](#ch17)，或卷不支持所请求的属性头时，调用会返回 `UNSUPPORTED`。
 
 ### 选择写入模式和完成条件
 
@@ -638,15 +654,17 @@ neofs::sdk::Status VerifySample() {
 
 批量加载可使用 [IngestFiles](../../plugin/neofs/README.md#ingesting-files)，随机抽样可使用[定位读取](../../plugin/neofs/README.md#asynchronous-data-reads)。反复访问深层路径时，复用已打开的目录或文件句柄。通过 `Options::resources` 分别设置各 SDK 的 CPU 和内存预算。
 
-参见[读取路径](#ch04)和[直读实现](../../plugin/neofs/src/sdk/io/data_reader.cc)。映射的数据源消失或区间短读时，SDK 丢弃所有片段，回到属主重新解析一次原始读请求。
+打开已有普通文件时，[`OpenRead` 和普通只读 `OpenFile`](../../plugin/neofs/src/sdk/file.cc) 都可预取完整内联数据或从偏移量零开始的首段连续 extent 映射。[inode 属主](../../plugin/neofs/src/index/filesystem.cc)已持有这些信息。打开时无需额外遍历 extent 树或读取 Data Blob。[跨分片硬链接](../../plugin/neofs/tests/integration/sdk_cluster.cc)仍可能需要重定向到 inode 属主。
 
-SDK 缓存 extent 映射，文件数据仍在存储端。命中后可跳过该区间的 NM 查询，仍可能需要读取 Blob。校验或协议错误会直接返回给调用方。数据源退出使用后，打开时可能返回 `NOT_FOUND`，打开后可能返回 `CHUNK_DELETED`。两种情况都允许由属主重放一次读取。
+`PRead` 或 `PReadAsync` 请求的范围若已被缓存覆盖，可以跳过 NM 查询。内联数据可在本地直接返回，外部数据仍需读取 Blob。文件开头有空洞、请求超出已缓存的 extent、授权过期或缓存空间不足时，可能仍需查询属主。无法缓存布局时，SDK 不会重复已经成功的打开操作。
 
-SDK 约每秒刷新一次活跃分片，空闲十秒后停止轮询。通过打开的句柄写入后，SDK 丢弃该文件所有句柄的缓存映射，包括硬链接。其他 SDK 可在下一次刷新或查询映射时获得变更的 inode 列表，保留无关文件的映射。属主或元数据头变化、变更历史不全、刷新失败或三秒未获确认，都会使该分片的映射失效。刷新前并发读者可能读到上一版本。发布训练数据集前，应用应协调读写双方。设为 `cache_extents = false` 时，每次定位读取都查询属主。不同调用仍可能看到不同版本。参见 [extent 缓存](../../plugin/neofs/src/sdk/io/extent_cache.cc)和[客户端隔离测试](../../plugin/neofs/tests/integration/tokens.cc)。
+参见[读取路径](#ch04)和[直读实现](../../plugin/neofs/src/sdk/io/data_reader.cc)。映射的数据源消失或区间短读时，SDK 丢弃所有片段，回到属主重新解析一次原始读请求。数据源退出使用后，打开时可能返回 `NOT_FOUND`，打开后可能返回 `CHUNK_DELETED`。两种情况都允许由属主重放一次读取。校验或协议错误会直接返回给调用方。
 
-应用读完后关闭每个文件。`Dup` 共享原令牌和缓存映射。最后一个重复描述符关闭后立即释放该令牌下的缓存映射。同一 inode 的其他独立打开句柄保留自己的映射。`GetClientStats().extent_cache_bytes` 包含句柄和路径条目，因此关闭所有句柄后仍可能大于零。
+SDK 约每秒刷新一次活跃分片，空闲十秒后停止轮询。通过句柄写入后，SDK 丢弃自身指向同一 inode 的所有句柄缓存的内联数据和映射，包括硬链接。刷新前，其他 SDK 仍可能读到旧版本。完整的变更 inode 列表可让它们保留无关条目。属主或元数据头变化、变更历史不全、刷新失败或三秒未获确认，都会使分片授权失效。打开其他文件不会延长该期限。参见 [extent 缓存](../../plugin/neofs/src/sdk/io/extent_cache.cc)和[客户端隔离测试](../../plugin/neofs/tests/integration/tokens.cc)。
 
-映射预算默认为 SDK 有效内存上限的八分之一。需要调整时，在打开客户端前设置 `extent_cache_capacity_bytes`，为前台缓冲区留出空间。详见[资源限制](../../plugin/neofs/README.md#resource-limits)和[缓存规则](../../plugin/neofs/README.md#reader-tokens-and-cached-extents)。
+读完后关闭每个文件。`Dup` 共享原令牌及其缓存条目。最后一个重复描述符关闭后释放该条目。分别打开的原生句柄可保留各自的缓存。`GetClientStats().extent_cache_bytes` 包含句柄和路径条目，因此关闭所有句柄后仍可能大于零。
+
+缓存预算默认为 SDK 有效内存上限的八分之一。需要调整时，在打开客户端前设置 `extent_cache_capacity_bytes`，为前台缓冲区留出空间。详见[缓存选项](#ch06)、[资源限制](../../plugin/neofs/README.md#resource-limits)和[缓存规则](../../plugin/neofs/README.md#reader-tokens-and-cached-extents)。
 
 [返回目录](#contents) · [English](plugin-neofs.md#ch08)
 
@@ -805,7 +823,9 @@ fusermount3 -u "$HOME/neofs"
 
 只有挂载线程负责管理句柄表、验证缓存页并按顺序回复这些请求。较慢的请求可能延迟后续回复。变更命名空间前，挂载程序会等待未完成的元数据请求结束。返回文件属性前仍需发布待处理的写入，重新打开文件并使缓存页失效前仍需等待同一 inode 上的读取完成。
 
-[元数据队列](../../plugin/neofs/bindings/fuse/metadata_window.cc) 使用 SDK 并发调用预算的一半，向下取整，至少保留一个槽位，上限为异步读队列深度。卸载时对比 `metadata_peak` 和 `metadata_limit`。峰值包括已完成但仍在等待前序回复的请求。`metadata_submitted` 统计提交次数，`metadata_rejected` 统计运行时拒绝调度的次数。通过 `sdk_rejected` 检查整个 SDK 的请求准入失败次数。
+内核已经排队的连续目录 `GETATTR` 请求，如果 inode、父目录和名称都相同，可以共用一次查询。挂载程序不会为凑批等待。请求发出后，后续请求不能复用正在执行或已经完成的结果。文件属性查询、文件描述符查询、`LOOKUP` 和 `OPEN` 仍分别校验和回复。
+
+[元数据队列](../../plugin/neofs/bindings/fuse/metadata_window.cc) 使用 SDK 并发调用预算的一半，向下取整，至少保留一个槽位，上限为异步读队列深度。卸载时对比 `metadata_peak` 和 `metadata_limit`。峰值包括已完成但仍在等待前序回复的请求。`metadata_submitted` 统计提交次数，`metadata_rejected` 统计因运行时拒绝调度而失败的请求数。`metadata_merged` 统计共享同一笔待发查询的额外目录请求数，每个请求仍占用一个队列槽位。通过 `sdk_rejected` 检查整个 SDK 的请求准入失败次数。
 
 ### 可写挂载点上的写者
 
@@ -835,7 +855,7 @@ BSD 锁属于打开文件描述，直到最后一个重复描述符关闭。进�
 
 默认挂载支持共享只读、共享可写和私有映射。Linux 管理文件页面，占用的内存独立于 SDK 预算。缺页时，只读和读写描述符都使用 SDK 的有界异步读队列。内核关闭 FUSE 回写缓存，将普通写入发送给挂载程序。SDK 仍可[在后台发布对齐写入](#ch12)。不同 inode 可在已有的 SDK 工作线程上并发发布。
 
-SDK 默认缓存 extent 映射。在可变数据挂载点重新打开文件时，挂载程序会等该 inode 的待处理读取完成，并使所有打开句柄的 SDK 映射失效，包括硬链接。这样，其他句柄无法再用旧映射填充已失效的 Linux 页面。诊断时可用 `--cache-extents=false` 让每次 SDK 读取都查询属主。该标志保留 Linux 页缓存。
+为保证关闭后重新打开的一致性，可变数据挂载点会等待该 inode 的未完成读取结束，并使所有打开句柄的旧 SDK 缓存条目失效，包括通过硬链接打开的句柄。这样，重新打开后旧描述符就无法用过期的内联数据或 extent 映射重新填充 Linux 页面。新句柄可使用自己[预取的数据或映射](#ch08)。诊断时可用 `--cache-extents=false` 关闭这一 SDK 缓存，Linux 页缓存仍然启用。
 
 | 操作 | 应用可以依赖的行为 |
 | --- | --- |
@@ -846,9 +866,9 @@ SDK 默认缓存 extent 映射。在可变数据挂载点重新打开文件时�
 | 通过重命名替换 | 已有的打开文件描述和映射保留旧 inode。替换后按名称打开会解析到新 inode。发生竞争的查找可能返回 `ESTALE`。 |
 | NM 不可用或更换属主 | 新的打开操作可能失败，已有只读描述符可能返回 `ESTALE`。关闭旧描述符，[核对重新打开的文件](#ch12)，必要时重新映射。已有缓存页和 `mmap` 区域仍可能可读。不要把 IO 错误当成 EOF，也不要盲目重放结果不确定的写入。 |
 
-默认挂载对名称和属性逐次重新验证，不设置缓存有效期。只读打开时，NM 随句柄返回修订信息。挂载程序仅在 inode 相同且修订匹配时允许复用页面。元数据头变化、变更历史无法覆盖或文件修订不同，都会要求冷打开。缓存命中且未超出文件范围的读取无需额外的版本 RPC。部署新挂载程序前先升级 NM，旧 NM 可能拒绝修订请求。打开时返回的修订信息仅临时使用，无需增加持久化修订字段。
+默认挂载点重新验证名称和属性，不设 TTL。每次只读打开都获取临时文件版本。只有 inode 和版本均相同，才允许 Linux 复用页面。仅大小和修改时间相同不足以复用。元数据头变化或变更历史不完整时，可能需要冷打开。SDK 的缓存命中由独立的[分片授权](../../plugin/neofs/src/sdk/io/extent_cache.cc)控制。Linux 页缓存命中时，两项检查都无需额外的 RPC。请[先升级 NM 再升级挂载程序](#ch17)。旧版 NM 可能拒绝版本请求。
 
-卸载时，`cache_reuse` 统计允许保留页面的打开次数，`cache_cold` 统计需要重新获取页面的打开次数。两者记录打开决策，与页面是否驻留无关。`fuse_reads` 和 `fuse_read_bytes` 分别统计内核读请求及请求的字节数，包括预读和缺页。将 `owner_reads` 和 `extent_hits` 与 `fuse_reads` 对比，可区分属主查询和 SDK 映射命中。`read_peak` 和 `write_peak` 是对应于 `read_limit` 和 `write_limit` 的峰值。还应同时检查队列拒绝、分组读取、发布和同步次数。
+卸载时，`cache_reuse` 统计允许保留页面的打开次数，`cache_cold` 统计需要重新获取页面的打开次数。两者记录打开决策，与页面是否驻留无关。`fuse_reads` 和 `fuse_read_bytes` 分别统计内核读请求及请求的字节数，包括预读和缺页。将 `owner_reads` 和 `extent_hits` 与 `fuse_reads` 对比，可区分属主查询和 SDK 内联数据或映射命中。`read_peak` 和 `write_peak` 是对应于 `read_limit` 和 `write_limit` 的峰值。还应同时检查队列拒绝、分组读取、发布和同步次数。
 
 ### 训练数据集和检查点
 
@@ -864,6 +884,8 @@ SDK 默认缓存 extent 映射。在可变数据挂载点重新打开文件时�
 ./plugin/neofs/test-cluster.sh build-release-libcxx-ut plugin/neofs/build --fuse-only --limited
 ./plugin/neofs/test-chaos.sh build-release-libcxx-ut --build plugin/neofs/build --fuse-coherence --disk-mib 512
 ```
+
+[小文件用例](../../plugin/neofs/tests/fuse/metadata_races.py)通过硬链接等长覆写 1,024 字节的内联文件和 4,096 字节的单 extent 文件，并恢复原修改时间。检查跨挂载点重新打开后的首次读取，包括接管、回切和重启后的情况。同名重建后，原硬链接仍应指向原来的内容。
 
 检查[写者竞争](../../plugin/neofs/tests/fuse/writers.py)、[锁归属](../../plugin/neofs/tests/fuse/locking.py)、[映射写入](../../plugin/neofs/tests/fuse/mapped_write.py)和[页面复用](../../plugin/neofs/tests/fuse/page_cache.py)。[一致性测试](../../plugin/neofs/tests/chaos/fuse_coherence.py)在接管和恢复期间保持映射打开。预期完全中断期间新打开失败，两个分片的隔离令牌均推进，离线检查通过。实现细节见[挂载选项](../../plugin/neofs/bindings/fuse/main.cc)、[内核回调](../../plugin/neofs/bindings/fuse/operations.cc)、[写者表](../../plugin/neofs/src/adapters/posix/writers.h)、[POSIX 兼容性](../../plugin/neofs/README.md#posix-compatibility)和[插件测试脚本](../../plugin/neofs/README.md)。
 
@@ -987,7 +1009,7 @@ Spark 联合测试对每张表只安排一个写者。并发部署时，在重�
 | 写入者成功同步或关闭 | 该屏障覆盖的、此前已确认的写入已经发布。 | 跨挂载交接时，等屏障成功后再打开。旧句柄需要重开，旧映射需要重建。 |
 | 单次重命名提交成功 | 目标名解析到移入的 Inode。已打开的被替换文件仍指向原 Inode。 | 多文件检查点应在所有文件成功后才发布清单。 |
 
-已打开的原生读者持有缓存的 Extent 时，可能要等 Token 刷新才看到新映射。另一个挂载的已有映射既不保证实时更新，也不提供快照隔离。交接映射文件时，先结束写入并检查 `msync(MS_SYNC)` 和 `fsync` 的结果，再由使用方重开文件并重新映射。追加、加锁和不可变数据集的要求见[挂载规则](#ch10)。
+已有的原生读句柄若缓存了内联数据或 extent 映射，可能要等令牌刷新才看到变更。另一个挂载点的已有映射既不保证实时更新，也不提供快照隔离。交接映射文件时，先结束写入并检查 `msync(MS_SYNC)` 和 `fsync` 的结果，再由使用方重开文件并重新映射。追加、加锁和不可变数据集的要求见[挂载规则](#ch10)。
 
 ### 发布写入与恢复未发布的尾部
 
@@ -1021,7 +1043,7 @@ Spark 联合测试对每张表只安排一个写者。并发部署时，在重�
 | `UNAVAILABLE` 或 `IO_TIMEOUT` | 对无副作用的读取，在限定时间内加入随机抖动并退避，使用同一句柄从原偏移重试。收到 `BUSY` 时降低并发度。填充缓冲区失败不能视为 EOF。 |
 | `CLOSED` 或 FUSE `ESTALE` | 丢弃失效的句柄及其输入缓冲区，显式获取新句柄。SDK 无法安全地按原名称自动重新绑定旧句柄。 |
 
-处理文件时保存文件系统 ID、inode、预期版本和下一个未读字节的偏移量。对新句柄调用 `FStat`，或对挂载点上的新描述符调用 `fstat`，与保存的身份比对。同一 inode 的内容也可能被原地修改，还需根据可信清单或校验和核实版本。两项检查都通过后，才能从保存的偏移量继续读取。如果最后一个链接已删除，或原名称已指向其他文件，停止读取并确认应使用的输入。参见 [NM 重启测试](../../plugin/neofs/tests/integration/tokens.cc)和[流切换测试](../../plugin/neofs/tests/chaos/handoff_client.cc)。
+处理文件时保存文件系统 ID、inode、预期版本和下一个未读字节的偏移量。使用 `OpenRead` 或 `FStat` 返回的 `FileInfo`，或对挂载点上的新描述符调用 `fstat`，与保存的身份比对。同一 inode 的内容也可能被原地修改，还需根据可信清单或校验和核实版本。两项检查都通过后，才能从保存的偏移量继续读取。如果最后一个链接已删除，或原名称已指向其他文件，停止读取并确认应使用的输入。参见 [NM 重启测试](../../plugin/neofs/tests/integration/tokens.cc)和[流切换测试](../../plugin/neofs/tests/chaos/handoff_client.cc)。
 
 ### 恢复写入者
 
@@ -1091,6 +1113,8 @@ curl -fsS http://10.0.0.11:9109/metrics | tail -n 1
 ```
 
 等待两个 15 秒周期以完成发现和采集。Prometheus 任务 `kytestore-neofs` 监视 `admin-data/plugin-targets/neofs.json`。外部 Prometheus 可直接采集这些 HTTP 端点的 `/metrics`。SDK 不自行监听。应用可在该路径以 OpenMetrics 1.0 格式暴露 `Client::GetMetricsText`、`neofs_get_metrics_text` 或 `NeoFileSystem.getMetricsText()` 的结果，并将端点加入目标列表。
+
+对比同一时段内 [`GetClientStats()`](../../plugin/neofs/include/neofs/sdk/statistics.h) 的计数增量。`extent_cache_hits` 统计命中的读取区间，包括内联数据命中。`data_blob_reads` 统计 SDK 读取外部数据的调用次数。`peer_rpcs` 包含重定向和重试。缓存命中可省去映射查询，读取 Blob 仍可能耗时。
 
 ### 检查文件或目录
 
@@ -1434,6 +1458,22 @@ python3 plugin/neofs/bench/training/local.py --with-fuse --files=4096 --file-byt
 
 省略 `--with-fuse` 可对比原生客户端使用和不使用文件句柄的开销。使用挂载点时，可加上 `--immutable-dataset` 评估固定只读数据集。请分别观察首次读取和重复读取。使用 `--lookup=false` 可跳过每次打开前的显式属性查询。输出中的 `latency_us` 记录各阶段耗时，`nm.rpc_requests_by_op` 记录各类已完成的 NM 请求，`wal.appends` 和 `wal.syncs` 记录合并提交后的日志追加和同步次数。Linux 页缓存命中后可以免去数据读取，句柄操作仍可能访问 NM。普通只读句柄操作不会逐次追加 WAL。解读计数时，要考虑[序列号预留](#ch04)和后台维护的影响。
 
+要对比 C++ 先调用 `Stat` 再调用 `OpenFile` 与直接调用 `OpenRead` 的开销，请针对每种大小分别运行两次[本地 SDK 基准](../../plugin/neofs/bench/training/local.py)。`--stat-on-open=true` 要求同时设置 `--engine=sdk` 和 `--lookup=false`。每条命令都会新建集群。保持种子、缓存设置和并发度一致。默认 NM 会内联较小的一组文件。
+
+```bash
+set -e
+for size in 1024 4096; do
+  common=(--engine=sdk --files=4096 --file-bytes="$size" --workers=4 --batch-size=8
+          --epochs=2 --seed=42 --cache-extents=true)
+  python3 plugin/neofs/bench/training/local.py "${common[@]}" \
+    --lookup=true --stat-on-open=false >"separate-$size.jsonl"
+  python3 plugin/neofs/bench/training/local.py "${common[@]}" \
+    --lookup=false --stat-on-open=true >"combined-$size.jsonl"
+done
+```
+
+用 `files_s` 和 `latency_us.file` 对比相同轮次。启用 `stat_on_open` 时，`latency_us.open` 包含检查 inode、类型和大小的耗时，`latency_us.lookup` 为 `null`。两种方式都可预取。对比 `sdk_peer_rpcs`、`extent_hits` 和 `data_blob_reads`。要评估 SDK 缓存的影响，可将两组都改为 `--cache-extents=false` 后重跑，结果另存。
+
 ### 测量小文件导入性能
 
 在仓库根目录使用 [`bench.sh`](../../plugin/neofs/bench/README.md#small-file-ingest)。请安装匹配版本的 SDK 和 NM，准备本地 PostgreSQL 和 `build-release-libcxx-ut` 中的核心测试程序（也可通过 `--core PATH` 指定目录）。每次运行都会在本机回环网络上创建临时集群，包含四个 AIO ChunkServer。本地文件测试还需额外的 64 MiB 空间和 16,384 个本地 inode。
@@ -1476,6 +1516,8 @@ done
 
 存储版本、产品版本与 C++ ABI 解决不同的兼容性问题。变更前保存 Git 版本、安装包清单、编译器和 C++ 运行库、有效配置、文件系统标识与分片分配。[格式化测试](../../plugin/neofs/tests/format_contract.cc)覆盖发布失败和并发创建，不能据此推断支持混合版本滚动升级。
 
+**只读打开的能力协商。** [SDK](../../plugin/neofs/src/sdk/rpc/inode_client.cc) 在发送请求前检查[属主能力](../../plugin/neofs/src/protocol.h)，重定向后也会检查。缺少 `kOpenInfoV1` 时，`OpenRead` 返回 `UNSUPPORTED`。普通只读 `OpenFile` 可使用原有请求格式。可变数据挂载点仍要求返回文件版本。缺少 `kReadExtentsV1` 或 `kReaderTokensV1` 任一能力时，SDK 跳过布局预取。有效布局未能存入缓存只影响缓存使用。授权响应格式错误时可能返回 `OUTCOME_UNKNOWN`。这些变更仅涉及通信协议，无需转换卷格式。
+
 **读句柄兼容性。** 旧版本已持久化的读句柄可保持有效，直至关闭或租约到期。新版本的普通读句柄会在属主重启时失效。切换版本前，应关闭所有读写句柄。零链接 inode 上可能保留[孤儿标记](../../plugin/neofs/src/index/lease_record.h)。即使超级块版本相同，旧版 NM 或[离线检查工具](../../plugin/neofs/src/fsck/namespace.cc)也可能拒绝该记录。启动旧版软件前，应先在副本上验证降级兼容性。
 
 ### 维护窗口
@@ -1508,7 +1550,7 @@ done
 | Meta Blob / Data Blob | 前者保存元数据和内联的小文件内容。后者保存外部记录及其恢复头。 |
 | KyteTree / WAL | 每个分片的元数据索引及其预写日志。检查点记录可恢复状态，重启后从该状态继续重放后续提交。 |
 | Grant / Fence | 租约授予所有者操作权。租约序号区分先后授权，旧消息无法借用新所有者的授权。 |
-| 读令牌 / 打开文件的保留记录 / 写租约 | 读令牌验证缓存映射。打开文件的保留记录维持 inode 的生命周期。普通读者的记录只保存在属主内存中。写租约授权变更。 |
+| 文件版本 / 分片读授权 / 打开文件的保留记录 | 文件版本用于验证同一 inode 的 Linux 缓存页。分片短期授权用于验证 SDK 缓存的映射和内联数据。打开文件的保留记录维持 inode 的生命周期。普通读者的记录只保存在属主内存中。写租约授权变更。 |
 | ACK 位置 | Data Blob 中已提交映射的连续前缀末尾。实际追加数据可能超过此位置。 |
 
 ### 状态码与重试决策
@@ -1532,6 +1574,7 @@ done
 | --- | --- | --- |
 | 格式化或启动 NM | [命令](#ch07) · [注册参数](../../plugin/neofs/src/server/registration.h) | [配置](../../plugin/neofs/tests/config_contract.py) · [格式](../../plugin/neofs/tests/format_contract.cc) |
 | 原生文件与批量 API | [C++](../../plugin/neofs/include/neofs/sdk/client.h) · [C](../../plugin/neofs/include/neofs/c/sdk.h) · [选项](../../plugin/neofs/include/neofs/sdk/options.h) | [契约](../../plugin/neofs/tests/sdk/filesystem_contract.cc) · [异步写入](../../plugin/neofs/tests/sdk/async_write.cc) |
+| 只读打开与首次读取 | [`OpenRead`](../../plugin/neofs/include/neofs/sdk/client.h) · [属性](../../plugin/neofs/include/neofs/sdk/attributes.h) · [布局](../../plugin/neofs/src/format/open_layout.h) | [属主协议](../../plugin/neofs/tests/service.cc) · [缓存有效性](../../plugin/neofs/tests/sdk/tokens.cc) · [首次读取检查](../../plugin/neofs/tests/integration/tokens.cc) |
 | HDFS 流与应用 | [C++](../../plugin/neofs/include/neofs/hdfs/filesystem.h) · [C](../../plugin/neofs/include/neofs/c/hdfs.h) · [Java](../../plugin/neofs/bindings/java/README.md) | [HDFS](../../plugin/neofs/tests/hdfs) · [生态测试](../../plugin/neofs/tests/ecosystem) |
 | 挂载与恢复 | [Linux 挂载](#ch10) · [写入策略](../../plugin/neofs/src/adapters/posix/writers.h) | [写入测试](../../plugin/neofs/tests/fuse/writers.py) · [接管](../../plugin/neofs/tests/chaos/fuse_coherence.py) |
 | 指标和检查 | [NM](../../plugin/neofs/src/server/telemetry.cc) · [SDK](../../plugin/neofs/src/sdk/metrics.cc) · [诊断与离线检查](#ch15) | [指标](../../plugin/neofs/tests/telemetry.cc) · [一致性](../../plugin/neofs/tests/fsck.cc) |

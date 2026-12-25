@@ -3,6 +3,7 @@
 
 #include "../owner.h"
 #include "codec.h"
+#include "format/open_layout.h"
 #include "format/records.h"
 #include "runtime.h"
 #include "sdk/io/extent_cache.h"
@@ -434,6 +435,170 @@ static std::string Delta(uint64_t base, uint64_t end, std::initializer_list<Inod
   e.bytes = Proof(0, end);
   ReaderProof::AppendChanges(e, base, files);
   return std::move(e.bytes);
+}
+
+static Request HandleRead(OpenToken key, uint64_t offset = 0, uint32_t size = kMaxFileBytes) {
+  Request r{Op::PRead, key.inode, "_", offset, {}, size};
+  r.direct = true;
+  r.token = key.token;
+  return r;
+}
+static void OpenContents() {
+  ExtentCache cache(8192);
+  TokenRenewal leases({}, 1s, {}, 1s, [&](OpenToken key) { cache.Release(key); });
+  const auto now = Clock::now();
+  const auto generation = cache.BeginOpen(0, 11);
+  const OpenToken small{1ULL << 16, kReadOnlyPin | 1}, empty{2ULL << 16, kReadOnlyPin | 2},
+      mapped{3ULL << 16, kReadOnlyPin | 3};
+  auto a = leases.Track(small), b = leases.Track(empty), c = leases.Track(mapped);
+  auto install = [&](OpenToken key, uint64_t size, const OpenLayout& layout) {
+    return cache.InstallOpen(11, generation, key, {{}, key.inode, false, size, 1}, layout, leases, now, true, now);
+  };
+  // Concurrent mutable opens on different inodes can share a cold start.
+  const ReaderProof proof{0, 1, 2, 10};
+  CHECK(install(small, 4, {proof, std::string("a\0bc", 4), {}}));
+  CHECK(install(empty, 0, {proof, {}, {}}));
+  CHECK(install(mapped, 4097, {proof, {}, {0, {1, 70}, kDataHeader, 4097}}));
+  Reply hit;
+  auto probe = [&](const Request& r) { return cache.Probe(0, 11, r, leases, hit, now); };
+  CHECK(probe(HandleRead(small, 1)).hit && hit.data == std::string("\0bc", 3));
+  CHECK(probe(HandleRead(empty)).hit && hit.data.empty() && hit.extents.empty());
+  CHECK(probe(HandleRead(mapped, 4097)).hit && hit.data.empty() && hit.extents.empty());
+  CHECK(probe(HandleRead(mapped, 4094)).hit && hit.extents.size() == 2);
+  CHECK(hit.extents[0].size == 3 && hit.extents[0].offset == kDataHeader + 4094 && hit.extents[0].length == 2);
+  CHECK(hit.extents[1].size == 3 && hit.extents[1].offset == 2 * kDataHeader + 4096 && hit.extents[1].target == 2 &&
+        hit.extents[1].length == 1);
+
+  Request group{Op::ReadRanges};
+  group.direct = group.handle_ranges = true;
+  group.batch = {{EncodeHandle(small), RangeSpec(2, 4)},
+                 {EncodeHandle(mapped), RangeSpec(4096, 4096)},
+                 {EncodeHandle(empty), RangeSpec(0, 4)},
+                 {EncodeHandle(small), RangeSpec(5, 4)}};
+  CHECK(probe(group).hit && hit.results.size() == 4 && hit.extents.size() == 1 && hit.data.empty());
+  CHECK(hit.results[0].entry.inode == small.inode && hit.results[0].data == "bc");
+  CHECK(hit.results[1].entry.size == 4097 && hit.results[1].data.empty() && hit.extents[0].row == 1 &&
+        hit.extents[0].length == 1 && hit.extents[0].size == 1);
+  CHECK(hit.results[2].entry.inode == empty.inode && hit.results[2].data.empty() && hit.results[3].data.empty());
+  cache.FailedRead(0, group, hit.extents);
+  sdk::internal::MissingRanges missing;
+  Reply local;
+  CHECK(!cache.Probe(0, 11, group, leases, local, now, &missing).hit);
+  CHECK(missing.rows == std::vector<uint16_t>{1} && local.extents.empty());
+  Reply remote;
+  remote.results.push_back(hit.results[1]);
+  remote.extents = {{0, 1, 0, 1, 71, kDataHeader, 1}};
+  CHECK(missing.Join(local, remote).code == KYTESTORE_CONFLICT);
+  remote.mapping_proof = Proof(0, 10);
+  OK(missing.Join(local, remote));
+  CHECK(remote.results[0].data == "bc" && remote.extents[0].row == 1);
+  leases.Fail(small, KYTESTORE_CLOSED);
+  CHECK(!probe(HandleRead(small)).hit && probe(HandleRead(empty)).hit);
+  b.reset();
+  CHECK(!probe(HandleRead(empty)).hit);
+}
+
+static void OpenPrefix() {
+  ExtentCache cache(4096);
+  TokenRenewal leases({});
+  const auto now = Clock::now();
+  OpenToken key{1ULL << 16, kReadOnlyPin | 1};
+  Entry info{{}, key.inode, false, 3 * kMaxFileBytes, 1};
+  OpenLayout layout{{0, 1, 2, 10}, {}, {}};
+  auto pin = leases.Track(key);
+  auto install = [&] { return cache.InstallOpen(11, cache.BeginOpen(0, 11), key, info, layout, leases, now, true); };
+  CHECK(!install());  // A leading hole is not an empty file.
+  layout.first = {0, {1, 70}, kDataHeader, 1025};
+  CHECK(install());
+  Reply hit;
+  auto get = [&](uint64_t offset, uint32_t size) {
+    return cache.Probe(0, 11, HandleRead(key, offset, size), leases, hit);
+  };
+  CHECK(get(1, 1024).hit && hit.extents[0].offset == kDataHeader + 1 && hit.extents[0].length == 1024);
+  CHECK(!get(1024, 2).hit && !get(1025, 1).hit);
+  // A normal miss can populate a later full block without filling the hole.
+  const auto later = HandleRead(key, 4096);
+  Reply reply;
+  reply.mapping_proof = Proof(0, 10);
+  reply.extents = {{0, 4096, 0, 1, 71, kDataHeader, 4096}};
+  cache.Learn(0, get(4096, 4096), later, reply, 65536, leases);
+  CHECK(get(4096, 4096).hit && hit.extents[0].blob == 71);
+  CHECK(get(0, 1025).hit && !get(0, 4097).hit && !get(4095, 2).hit);
+  layout.first.length = 4096;
+  CHECK(install() && get(0, 4096).hit && !get(0, 4097).hit);
+}
+
+static void OpenFences() {
+  ExtentCache cache(4096);
+  TokenRenewal leases({});
+  const auto sent = Clock::now();
+  const auto expiry = sent + ExtentCache::kLifetime;
+  const OpenToken first{1ULL << 16, kReadOnlyPin | 1}, alias{first.inode, kReadOnlyPin | 2},
+      other{2ULL << 16, kReadOnlyPin | 3}, old{first.inode, kReadOnlyPin | 4};
+  auto a = leases.Track(first), b = leases.Track(alias), d = leases.Track(old);
+  OpenLayout layout{{0, 1, 2, 10}, "abcd", {}};
+  auto generation = cache.BeginOpen(0, 11);
+  auto install = [&](OpenToken key, Clock::time_point start, Clock::time_point now, bool reopen = false) {
+    return cache.InstallOpen(11, generation, key, {{}, key.inode, false, 4, 1}, layout, leases, start, reopen, now);
+  };
+  Reply hit;
+  auto get = [&](OpenToken key, Clock::time_point now) {
+    return cache.Probe(0, 11, HandleRead(key), leases, hit, now);
+  };
+  CHECK(!install(other, sent, sent));  // Unregistered token.
+  auto c = leases.Track(other, sent, false);
+  CHECK(!install(other, sent, sent));  // Manual renewal.
+  c.reset();
+  c = leases.Track(other);
+  CHECK(!install(first, sent, expiry));
+  CHECK(install(first, sent, sent + 1s) && install(alias, sent, sent + 1s));
+  CHECK(install(other, sent + 1s, sent + 1s, true));
+  CHECK(get(first, sent + 2s).hit && get(alias, sent + 2s).hit);
+  // A rejected hint still fences fills and retires all aliases before OPEN returns.
+  auto pending = get(old, sent + 2s);
+  CHECK(!pending.hit && pending.generation);
+  layout.proof.shard = 1;
+  CHECK(!install(first, sent, sent + 2s, true));
+  layout.proof.shard = 0;
+  CHECK(!get(first, sent + 2s).hit && !get(alias, sent + 2s).hit && get(other, sent + 2s).hit);
+  Reply late;
+  late.mapping_proof = Proof(0, 10);
+  late.extents = {{0, 4096, 0, 1, 70, kDataHeader, 4096}};
+  cache.Learn(0, pending, HandleRead(old), late, 65536, leases);
+  CHECK(!get(old, sent + 2s).hit);
+
+  // A later OPEN cannot extend the old grant. Cold admission after expiry
+  // may establish a fresh grant but cannot resurrect the old handles.
+  layout.proof.end = 9;
+  CHECK(!install(alias, sent + 1s, expiry));  // Delayed OPEN predates the last observed commit.
+  layout.proof.end = 10;
+  CHECK(install(first, expiry, expiry));
+  CHECK(!get(other, expiry).hit && get(first, expiry).hit);
+  cache.Edited(0, {&first.inode, 1});
+  CHECK(!install(first, expiry, expiry) && !get(first, expiry).hit);
+  generation = cache.BeginOpen(0, 11);
+  CHECK(install(first, expiry, expiry));
+  layout.proof.end++;
+  CHECK(!install(alias, expiry, expiry) && !get(first, expiry).hit);
+  std::string base;
+  CHECK(cache.Confirm(0, 11, cache.Begin(0, 11, &base), Delta(10, 11, {other.inode}), expiry, expiry));
+  CHECK(get(first, expiry).hit && !install(alias, expiry, expiry));
+  generation = cache.BeginOpen(0, 11);
+  layout.proof.low++;
+  CHECK(!install(alias, expiry, expiry) && !get(first, expiry).hit);
+  generation = cache.BeginOpen(0, 11);
+  CHECK(install(first, expiry, expiry));
+  cache.BeginOpen(0, 12);
+  CHECK(!install(alias, expiry, expiry));
+  cache.BeginOpen(0, 11);
+  CHECK(!install(alias, expiry, expiry) && !get(first, expiry).hit);
+  ExtentCache tiny(512);
+  layout.small.assign(1024, 'x');
+  CHECK(!tiny.InstallOpen(11, tiny.BeginOpen(0, 11), first, {{}, first.inode, false, 1024, 1}, layout, leases, sent,
+                          false));
+  ClientStats stats;
+  tiny.Statistics(stats);
+  CHECK(stats.extent_cache_bytes == 0);
 }
 // Cached fragments are usable only as whole rows. A caller whose second
 // block is missing must retain neither the first fragment nor its old EOF.
@@ -913,6 +1078,9 @@ int main() {
   neofs::test::ManyLeaves();
   neofs::test::OpenPins();
   neofs::test::HandleChurn();
+  neofs::test::OpenContents();
+  neofs::test::OpenPrefix();
+  neofs::test::OpenFences();
   neofs::test::PartialHandleRanges();
   neofs::test::SelectiveInvalidation();
   neofs::test::RefreshOnDemand();

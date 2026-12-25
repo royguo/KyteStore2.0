@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <poll.h>
 
+#include <atomic>
 #include <functional>
 #include <stdexcept>
 #include <thread>
@@ -24,7 +25,7 @@ class RequestProbe final : public MetadataRequest {
   RequestProbe(Inode id, std::function<int()> work, std::function<void(int)> reply)
       : MetadataRequest(nullptr, id), work_(std::move(work)), reply_(std::move(reply)) {}
   int Execute() override { return work_(); }
-  void Reply(int error) override { reply_(error); }
+  void Reply(fuse_req_t, int error) override { reply_(error); }
 
  private:
   std::function<int()> work_;       // Can suspend or throw on the runtime.
@@ -110,6 +111,78 @@ static void FailureAndDrain(const kytestore::BlobSdkRuntime& runtime) {
   CHECK(closed.Rejected() == 1 && replies.size() == 4 && replies.back() == ESTALE);
 }
 
+class DirectoryProbe final : public MetadataRequest {
+ public:
+  DirectoryProbe(fuse_req_t req, Inode id, std::string name, std::atomic<unsigned>& calls,
+                 std::vector<fuse_req_t>& replies)
+      : MetadataRequest(req, id), name_(std::move(name)), calls_(calls), replies_(replies) {}
+  std::optional<DirectoryBinding> Directory() const override { return DirectoryBinding{{}, 1, name_}; }
+  int Execute() override {
+    ++calls_;
+    return ESTALE;
+  }
+  void Reply(fuse_req_t target, int error) override {
+    CHECK(error == ESTALE);
+    replies_.push_back(target);
+    if (fail) throw std::bad_alloc();
+  }
+  bool fail = false;  // A broken reply must not strand later requests.
+
+ private:
+  std::string name_;                  // Snapshot, including a possible rename.
+  std::atomic<unsigned>& calls_;      // Actual runtime operations.
+  std::vector<fuse_req_t>& replies_;  // Per-request completion order.
+};
+
+static void DirectoryGetattr(const kytestore::BlobSdkRuntime& runtime) {
+  sdk::ClientStats limits;
+  limits.max_calls = 6;
+  limits.settings.async_read_depth = 8;
+  std::atomic<unsigned> calls = 0;
+  std::vector<fuse_req_t> replies;
+  int slots[4]{};
+  auto make = [&](int slot, Inode id = 11, std::string name = "dir") {
+    return std::make_unique<DirectoryProbe>(reinterpret_cast<fuse_req_t>(&slots[slot]), id, std::move(name), calls,
+                                            replies);
+  };
+  MetadataWindow window(runtime, limits);
+  auto first = make(0);
+  first->fail = true;
+  window.Submit(std::move(first));
+  window.Submit(make(1));
+  CHECK(window.Staged() && !calls && window.Merged() == 1);
+  // Full admission seals the group. A late request cannot share its result.
+  window.Submit(make(2));
+  CHECK(!window.Staged() && window.Peak() == 3);
+  window.Submit(make(3));
+  window.Wait(11);
+  CHECK(calls == 2 && window.Merged() == 2 && replies.size() == 4);
+  for (int i = 0; i < 4; ++i) CHECK(replies[i] == reinterpret_cast<fuse_req_t>(&slots[i]));
+  CHECK((errors == std::vector<int>{ENOMEM, ENOMEM, ENOMEM}));
+  errors.clear();
+  // Different binding, different inode, and an explicit dispatch barrier.
+  window.Submit(make(0));
+  window.Submit(make(1, 11, "renamed"));
+  window.Submit(make(2, 12, "renamed"));
+  window.Drain();
+  const auto before = window.Submitted();
+  window.Submit(make(0));
+  window.EndDispatch(before);
+  CHECK(window.Staged());
+  // An intervening read-only FLUSH submitted no metadata. Even if
+  // /dev/fuse stays readable, it must seal the outstanding directory stat.
+  window.EndDispatch(window.Submitted());
+  CHECK(!window.Staged());
+  window.Submit(make(1));
+  window.Drain();
+  CHECK(calls == 7 && window.Merged() == 2 && replies.size() == 9);
+  MetadataWindow closed({}, limits);
+  closed.Submit(make(0));
+  closed.Submit(make(1));
+  closed.Drain();
+  CHECK(closed.Rejected() == 2 && closed.Merged() == 1 && calls == 7 && replies.size() == 11);
+}
+
 static void RejectedOpen() {
   sdk::Client client;
   Mount mount(client);
@@ -137,5 +210,6 @@ int main() {
   auto runtime = neofs::test::OneWorker();
   neofs::mount::CompletionOrder(runtime);
   neofs::mount::FailureAndDrain(runtime);
+  neofs::mount::DirectoryGetattr(runtime);
   neofs::mount::RejectedOpen();
 }
