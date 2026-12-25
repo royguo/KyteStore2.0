@@ -168,6 +168,7 @@ def check_failover(left, right, transition):
     """Keep both clients and populated mappings alive across owner changes."""
     from contextlib import ExitStack
     from locking import check_conflict, verify_conflict
+    from metadata_races import check_replacements, check_transition, check_writer_eof
     from writers import after_release, expect_busy
     import errno
     import time
@@ -189,6 +190,8 @@ def check_failover(left, right, transition):
                 retries += 1
                 time.sleep(0.1)
 
+    check_writer_eof(left)
+    check_replacements(left, right)
     with ExitStack() as pins:
         by_shard = {}
         for i in range(128):
@@ -248,8 +251,11 @@ def check_failover(left, right, transition):
                 assert os.pread(new.fileno(), 4096, tail) == b"b" * 4096
 
         acknowledged = {}
+        readers = {}
         for step, phase in enumerate(("warm", "takeover", "return", "offline", "restart")):
-            if step:
+            if phase in ("takeover", "return", "offline"):
+                check_transition(phase, transition, readers, transient)
+            elif step:
                 transition(phase)
             if phase == "offline":
                 for path in by_shard.values():
@@ -302,6 +308,9 @@ def check_failover(left, right, transition):
                     # The other mount keeps the old pages. A new successful
                     # close is the last edit before we kill or move its owner.
                     acknowledged[shard] = bytes([0xa0 + 2 * step + shard]) * size
+                    # Race fresh opens on the writer mount. Only fstat the
+                    # peer's pin so its cached old pages survive the change.
+                    readers[shard] = path, reader, path.stat().st_ino, acknowledged[shard]
                     with path.open("r+b", buffering=0) as writer:
                         assert writer.write(acknowledged[shard]) == size
                 verify_conflict(probes[shard])

@@ -7,6 +7,7 @@
 #include "adapters/posix/writers.h"
 #include "cached_pages.h"
 #include "locks.h"
+#include "metadata_window.h"
 #include "neofs/posix/file.h"
 #include "read_window.h"
 #include "write_window.h"
@@ -30,11 +31,10 @@ struct Node {
 };
 
 struct OpenFile final : File {
+  using File::Acquire;
   using File::File;
+  using File::Runtime;
   using File::SubmitWrite;
-  int Reopen(const Node& node, Inode id, int flags, ReaderProof& revision) {
-    return Acquire(node.parent, node.name, id, flags, &revision);
-  }
   bool first_read = true;       // Only the first READ can confirm a cold open.
   ReadWindow::Count pending{};  // Stable until RELEASE drains the replies for this file.
   // RELEASE may run after close(2) returned, and Linux ignores its status.
@@ -76,7 +76,8 @@ class Mount {
         immutable(immutable),
         writers(client),
         writes(client.GetClientStats()),
-        reads(client.GetClientStats()) {}
+        reads(client.GetClientStats()),
+        metadata(OpenFile::Runtime(client), client.GetClientStats()) {}
   double MetadataTTL() const { return immutable ? 60.0 : 0.0; }
   void ConfigureFile(fuse_file_info& fi, bool reuse = false) const {
     // A cold open discards older pages. Both CREATE and OPEN must allow
@@ -90,7 +91,6 @@ class Mount {
   void Remember(const FileInfo& info, Inode parent, const DirectoryHandle& directory,
                 const DirectoryHandle& containing);
   void Forget(Inode id, uint64_t count);
-  int Attributes(Inode id, FileInfo& out, sdk::InodeAttributes* fields);
   sdk::Client& client;
   std::unordered_map<Inode, Node> nodes;
   bool inode_attributes = false;  // Volume understands the optional per-inode attributes.
@@ -110,5 +110,6 @@ class Mount {
   uint64_t cold = 0;          // Read-only opens requiring fresh pages, including first opens.
   uint64_t read_calls = 0;    // Kernel READ requests, including readahead and mmap faults.
   uint64_t read_bytes = 0;    // Total bytes requested by the kernel, before EOF clipping.
+  MetadataWindow metadata;    // Drain before destroying any table used by a callback.
 };
 }  // namespace neofs::mount

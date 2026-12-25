@@ -801,6 +801,14 @@ By default only the mounting user can access the mount. Linux applies `default_p
 
 Upgrade the NM, SDK, mount and offline tools together. New volumes record symbolic links and inode attributes as separate superblock features. Older software rejects unknown features. Existing volumes keep their original format. Volumes without inode attributes retain the original owner-only behavior and reject the new attribute edits, special files and advisory locks. No mount or restart rewrites a superblock.
 
+### Concurrent metadata requests
+
+The mount can run `LOOKUP` and `GETATTR` RPCs concurrently with `OPEN` and `RELEASE` RPCs for read-only handles. It limits the number of outstanding RPCs and uses the existing `BlobSdkRuntime` workers. This adds no threads and leaves cache TTLs unchanged.
+
+Only the mount thread manages the handle tables, validates cached pages and replies to these requests in order. A slow request can delay later replies. Namespace changes wait for outstanding metadata requests to finish. The mount still publishes pending writes before returning file attributes and waits for reads on the same inode before invalidating pages on reopen.
+
+The [metadata queue](../../plugin/neofs/bindings/fuse/metadata_window.cc) takes up to half the SDK call budget, rounded down, with a minimum of one slot and a cap at the asynchronous read depth. On unmount, compare `metadata_peak` with `metadata_limit`. The peak includes requests waiting for an earlier reply. `metadata_submitted` counts submissions and `metadata_rejected` counts refused runtime posts. Check `sdk_rejected` for admission failures across the SDK.
+
 ### Writers on a mutable mount
 
 Use the normal mount command. An ordinary writable open pins the inode. It acquires an exclusive SDK writer on the first positioned write or size change. Opening with `O_TRUNC` can therefore fail during open. No writer-mode option is required.

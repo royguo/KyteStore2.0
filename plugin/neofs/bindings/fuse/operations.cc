@@ -69,26 +69,16 @@ fuse_entry_param Entry(const FileInfo& info, double ttl) {
   return e;
 }
 static void ForgetOne(fuse_req_t req, fuse_ino_t id, uint64_t count) {
+  State(req).metadata.Wait(id);
   State(req).Forget(id, count);
   fuse_reply_none(req);
 }
 static void ForgetMany(fuse_req_t req, size_t count, fuse_forget_data* rows) {
-  for (size_t i = 0; i < count; ++i) State(req).Forget(rows[i].ino, rows[i].nlookup);
+  for (size_t i = 0; i < count; ++i) {
+    State(req).metadata.Wait(rows[i].ino);
+    State(req).Forget(rows[i].ino, rows[i].nlookup);
+  }
   fuse_reply_none(req);
-}
-static void GetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
-  auto& mount = State(req);
-  if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
-  ++mount.getattr;
-  FileInfo info;
-  const auto file = fi ? mount.files.find(fi->fh) : mount.files.end();
-  sdk::InodeAttributes fields;
-  auto* extra = mount.inode_attributes ? &fields : nullptr;
-  auto error = file != mount.files.end() ? file->second.Stat(info, extra) : mount.Attributes(id, info, extra);
-  if (error) return (void)fuse_reply_err(req, error);
-  auto attr = Attributes(info);
-  if (int e = CompleteStat(mount, attr, extra)) return (void)fuse_reply_err(req, e);
-  fuse_reply_attr(req, &attr, mount.MetadataTTL());
 }
 static int ChangeFile(File& file, const struct stat& attr, int mask) {
   if (mask & FUSE_SET_ATTR_SIZE) return file.Truncate(attr.st_size);
@@ -143,35 +133,6 @@ static void Seek(fuse_req_t req, fuse_ino_t id, off_t offset, int whence, fuse_f
   fuse_reply_lseek(req, found);
 }
 
-static void Open(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
-  auto& mount = State(req);
-  auto node = mount.nodes.find(id);
-  if (node == mount.nodes.end()) return (void)fuse_reply_err(req, ESTALE);
-  // Reopen can invalidate all Linux pages. Publish the local writer before
-  // obtaining the revision, even when this open refers to a hard link.
-  if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
-  fi->fh = mount.next_handle++;
-  auto file = mount.files.try_emplace(fi->fh, mount.client, &mount.writers).first;
-  if (!mount.immutable) mount.reads.WaitInode(id);
-  const bool validate = !mount.immutable && (fi->flags & O_ACCMODE) == O_RDONLY;
-  ReaderProof revision;
-  auto error = validate ? file->second.Reopen(node->second, id, fi->flags, revision)
-                        : file->second.Open(node->second.parent, node->second.name, id, fi->flags);
-  bool reuse = false;
-  if (validate && !error) {
-    reuse = node->second.pages.Open(fi->fh, revision);
-    if (reuse)
-      ++mount.reuse;
-    else
-      ++mount.cold;
-  } else {
-    node->second.pages = {};
-  }
-  mount.ConfigureFile(*fi, reuse);
-  // The kernel sends no RELEASE if the opening task was interrupted.
-  if (error || fuse_reply_open(req, fi) != 0) mount.files.erase(file);
-  if (error) fuse_reply_err(req, error);
-}
 static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi) {
   auto& mount = State(req);
   auto node = mount.nodes.find(parent);
@@ -202,6 +163,8 @@ static void Create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t m
 }
 static void Read(fuse_req_t req, fuse_ino_t id, size_t size, off_t offset, fuse_file_info* fi) {
   auto& mount = State(req);
+  // A preceding reopen can invalidate pages shared by every alias.
+  mount.metadata.Wait(id);
   if (int error = mount.writers.Publish(id)) return (void)fuse_reply_err(req, error);
   auto& file = mount.files.at(fi->fh);
   ++mount.read_calls;
@@ -308,6 +271,7 @@ static void CopyRange(fuse_req_t req, fuse_ino_t id, off_t from, fuse_file_info*
 static void Flush(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   auto& mount = State(req);
   auto& file = mount.files.at(fi->fh);
+  if (!file.ReadOnly()) mount.metadata.Drain();
   const int error = file.Barrier(file.Flush());
   const int unlock = mount.locks.Flush(mount, id, *fi);
   fuse_reply_err(req, error ? error : unlock);
@@ -319,32 +283,21 @@ static void Sync(fuse_req_t req, fuse_ino_t id, int data_only, fuse_file_info* f
   }
   fuse_reply_err(req, file.Barrier(file.Sync(data_only != 0)));
 }
-static void Release(fuse_req_t req, fuse_ino_t, fuse_file_info* fi) {
-  auto& mount = State(req);
-  auto it = mount.files.find(fi->fh);
-  if (it == mount.files.end()) return (void)fuse_reply_err(req, EBADF);
-  mount.reads.Wait(it->second.pending);
-  auto file = mount.files.extract(it);
-  fuse_reply_err(req, file.mapped().Close());
-}
-
 fuse_lowlevel_ops Mount::Operations() {
   fuse_lowlevel_ops ops{};
   ops.init = Init;
   InstallLocks(ops);
   ops.forget = ForgetOne;
   ops.forget_multi = ForgetMany;
-  ops.getattr = Request<GetAttr>::Run;
+  InstallMetadata(ops);
   ops.setattr = Request<SetAttr>::Run;
-  ops.open = Request<Open>::Run;
   ops.create = Request<Create>::Run;
-  ops.read = Request<Read>::Run;
+  ops.read = Request<Read>::Concurrent;
   ops.write = Request<Write>::Run;
   ops.fallocate = Request<Allocate>::Run;
   ops.copy_file_range = Request<CopyRange>::Run;
-  ops.flush = Request<Flush>::Run;
+  ops.flush = Request<Flush>::Concurrent;
   ops.fsync = Request<Sync>::Run;
-  ops.release = Request<Release>::Run;
   ops.lseek = Request<Seek>::Run;
   InstallAttributes(ops);
   InstallDirectoryOps(ops);

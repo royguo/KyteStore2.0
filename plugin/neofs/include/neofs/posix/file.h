@@ -2,6 +2,10 @@
 
 #include "neofs/sdk/client.h"
 
+namespace kytestore {
+class BlobSdkRuntime;
+}
+
 namespace neofs::sdk::posix {
 // POSIX adapters return a positive errno, zero on success. Never replay an
 // uncertain mutation. Keep the original SDK status for diagnostics at this boundary.
@@ -45,6 +49,8 @@ class File {
   int Close();
 
  protected:
+  // The mount schedules independent metadata RPCs on the same client workers as data IO.
+  static kytestore::BlobSdkRuntime Runtime(Client& client);
   // The mount retains this description and serializes its operations
   // until done. A rejected post returns errno without invoking done.
   int SubmitWrite(int64_t offset, std::string_view data, bool writeback, int request_flags,

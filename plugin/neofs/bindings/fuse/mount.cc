@@ -4,8 +4,6 @@
 #include <csignal>
 #include <cstdio>
 
-#include "adapters/posix/attributes.h"
-
 namespace neofs::mount {
 void Mount::Remember(const FileInfo& info, Inode parent, const DirectoryHandle& directory) {
   Remember(info, parent, directory, nodes.at(parent).directory);
@@ -29,25 +27,11 @@ void Mount::Forget(Inode id, uint64_t count) {
   else
     it->second.lookups -= count;
 }
-int Mount::Attributes(Inode id, FileInfo& out, sdk::InodeAttributes* fields) {
-  using sdk::posix::Errno;
-  if (id == FUSE_ROOT_ID) {
-    auto status = client.Stat("/", out);
-    if (status.ok() && fields) status = client.GetAttributes(id, *fields);
-    return Errno(status);
-  }
-  auto it = nodes.find(id);
-  DirectoryHandle directory;
-  int error =
-      it == nodes.end() ? ESTALE : Errno(client.Stat(it->second.parent, it->second.name, out, directory, fields));
-  if (!error && out.inode == id) return 0;
-  // A cached name may designate a replacement. If a surviving handle
-  // resolved the old inode, discard all attributes from the replacement.
-  error = sdk::posix::ResolveAttributes(id, error, out, files);
-  return error || !fields ? error : Errno(client.GetAttributes(id, *fields));
-}
-
 int Mount::Run(const char* path) {
+  if (metadata.Fd() < 0) {
+    std::fputs("Cannot create NeoFS metadata completion event.\n", stderr);
+    return 1;
+  }
   sdk::FilesystemInfo info;
   if (!client.GetFilesystemInfo(info).ok()) return 1;
   inode_attributes = info.inode_attributes;
@@ -80,6 +64,11 @@ int Mount::Run(const char* path) {
           writes.Drain();
           reads.Drain();
           const auto stats = client.GetClientStats();
+          std::fprintf(stderr,
+                       "NeoFS mount metadata_peak=%zu metadata_limit=%zu metadata_submitted=%llu "
+                       "metadata_rejected=%llu sdk_rejected=%llu\n",
+                       metadata.Peak(), metadata.Limit(), (unsigned long long)metadata.Submitted(),
+                       (unsigned long long)metadata.Rejected(), (unsigned long long)stats.rejected);
           std::fprintf(stderr,
                        "NeoFS mount read_peak=%u read_limit=%u grouped_reads=%llu read_groups=%llu "
                        "queue_rejected=%llu\n",
