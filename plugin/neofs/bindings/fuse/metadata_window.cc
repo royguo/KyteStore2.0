@@ -15,6 +15,9 @@ MetadataWindow::MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::Cli
       // Metadata shares SDK admission with existing async data reads and
       // foreground publication. Leave half the slots for those operations.
       limit_(std::max<size_t>(1, std::min<size_t>(stats.max_calls / 2, stats.settings.async_read_depth))),
+      // At most half a window and at most 1/64 of work memory. A tiny
+      // budget naturally falls back to synchronous admission.
+      deferred_limit_(std::min<uint64_t>((limit_ + 1) / 2, stats.work_bytes / 64 / kDeferredBytes)),
       profile_(profile ? std::make_unique<DispatchProfile>() : nullptr),
       wake_(eventfd(0, EFD_CLOEXEC)) {}
 
@@ -25,23 +28,45 @@ MetadataWindow::~MetadataWindow() {
 
 void MetadataWindow::Submit(std::unique_ptr<MetadataRequest> request) {
   if (profile_) request->timing_ = std::make_unique<DispatchProfile::Job>();
-  while (retained_ >= limit_) Collect(DispatchProfile::kCapacity);
-  auto binding = request->Directory();
-  if (binding && staged_ && request->inode == staged_->inode && binding == staged_->Directory()) {
-    staged_->followers_.push_back(request->req);
-    ++merged_;
-  } else {
-    Flush();
-    auto* job = request.get();
+  // The dispatcher polls completions before the next receive at the
+  // storage bound. Also enforce it for direct or multi-submit callbacks.
+  while (Full()) Collect(DispatchProfile::kCapacity);
+  if (active_ == limit_) {
+    // Reaching limit_ already sealed the last directory observation.
     queue_.push_back(std::move(request));
-    if (binding)
-      staged_ = job;
-    else
-      Post(job);
+    deferred_peak_ = std::max(deferred_peak_, ++deferred_);
+    ++deferred_total_;
+  } else {
+    auto binding = request->Directory();
+    if (binding && staged_ && request->inode == staged_->inode && binding == staged_->Directory()) {
+      staged_->followers_.push_back(request->req);
+      ++merged_;
+    } else {
+      Flush();
+      auto* job = request.get();
+      queue_.push_back(std::move(request));
+      if (binding)
+        staged_ = job;
+      else
+        Post(job);
+    }
+    peak_ = std::max(peak_, ++active_);
+    if (active_ == limit_) Flush();
   }
   ++submitted_;
-  peak_ = std::max(peak_, ++retained_);
-  if (retained_ == limit_) Flush();
+  retained_peak_ = std::max(retained_peak_, ++retained_);
+}
+
+void MetadataWindow::Refill() {
+  // A completed job needs no SDK slot while awaiting a prior reply. Its
+  // storage and order remain charged until publication. Refill only on the
+  // dispatcher and outside mutex_ since the Runtime can reject inline.
+  while (deferred_ && active_ < limit_) {
+    auto* job = queue_[queue_.size() - deferred_].get();
+    --deferred_;
+    ++active_;
+    Post(job);
+  }
 }
 
 void MetadataWindow::Flush() {
@@ -74,6 +99,7 @@ void MetadataWindow::Complete(MetadataRequest* request, kytestore_status_t statu
   request->result_ = error;
   if (request->timing_) request->timing_->ready = DispatchProfile::Now();
   request->ready_ = true;
+  completed_ += 1 + request->followers_.size();
   if (notified_) return;
   while (eventfd_write(wake_, 1) < 0 && errno == EINTR) {
   }
@@ -86,7 +112,7 @@ void MetadataWindow::Complete(MetadataRequest* request, kytestore_status_t statu
 size_t MetadataWindow::NextReply() const {
   if (queue_.front()->ready_) return 0;
   constexpr size_t kLookahead = 8;
-  const size_t end = std::min(queue_.size(), kLookahead);
+  const size_t end = std::min(queue_.size() - deferred_, kLookahead);
   for (size_t i = 1; i < end; ++i) {
     if (!queue_[i - 1]->inode) break;  // An unresolved name could be a hard link to any inode.
     const auto& job = queue_[i];
@@ -116,8 +142,14 @@ void MetadataWindow::Collect(DispatchProfile::Phase reason) {
     size_t index;
     {
       std::lock_guard lock(mutex_);
+      // Completions can race the previous reply. Account for them before
+      // removing the corresponding jobs, even if this empties the window.
+      active_ -= std::exchange(completed_, 0);
       index = NextReply();
     }
+    // Posting never moves a queue entry. A new completion after selection
+    // wakes the dispatcher even when no reply was eligible this time.
+    if (deferred_) Refill();
     if (index == queue_.size()) break;
     auto job = std::move(queue_[index]);
     if (job->timing_) job->timing_->retire = DispatchProfile::Now();

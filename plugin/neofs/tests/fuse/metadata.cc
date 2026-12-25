@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <poll.h>
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <stdexcept>
@@ -112,6 +113,161 @@ static void IndependentReplies(const kytestore::BlobSdkRuntime& runtime) {
     else
       CHECK((replies == std::vector<int>{ESTALE, ENOENT}));
   }
+}
+
+static void DeferredOrdering(const kytestore::BlobSdkRuntime& runtime) {
+  sdk::ClientStats limits;
+  limits.max_calls = 4;
+  limits.settings.async_read_depth = 8;
+  limits.work_bytes = 2 * 64 * MetadataWindow::kDeferredBytes;
+  // A suspended LOOKUP may be a hard link. A known OPEN for the same
+  // inode also prevents bypass. Only distinct known inodes can pass.
+  for (Inode first : {0, 11, 22}) {
+    MetadataWindow window(runtime, limits, true);
+    CHECK(window.Limit() == 2 && window.DeferredLimit() == 1);
+    kytestore::BlobSdkEvent gate;
+    std::atomic<unsigned> started{0};
+    std::vector<int> replies;
+    auto submit = [&](Inode id, int tag) {
+      auto job = std::make_unique<RequestProbe>(
+          id,
+          [&, tag] {
+            CHECK(runtime.CurrentWorker() == 0);
+            ++started;
+            if (tag == 1) OK(gate.WaitFor(5s));
+            return tag;
+          },
+          [&](int result) { replies.push_back(result); });
+      job->independent = true;
+      window.Submit(std::move(job));
+    };
+    submit(first, 1);
+    submit(22, 2);
+    CHECK(!window.Full());
+    submit(22, 3);
+    CHECK(window.Full() && window.RetainedPeak() == 3);
+    // A READ or RELEASE with no conflict still reaches its fd, even with
+    // both budgets full. Only the first two jobs can have started.
+    window.Wait(44);
+    CHECK(window.Deferred() == 1 && window.DeferredPeak() == 1 && window.Peak() == 2);
+    CHECK(started <= 2 && replies.empty() && !window.Profile()->phases[DispatchProfile::kCapacity].count);
+    pollfd fd{window.Fd(), POLLIN, 0};
+    CHECK(poll(&fd, 1, 3000) == 1);
+    window.Collect();
+    if (first == 11) {
+      window.Wait(22);
+      CHECK((replies == std::vector<int>{2, 3}));
+      CHECK(window.Pending() && window.Bypassed() == 2);
+    } else {
+      // The second completion returns an SDK slot despite its blocked
+      // reply. The deferred job can start while the first is suspended.
+      while (started < 3) {
+        CHECK(poll(&fd, 1, 3000) == 1);
+        window.Collect();
+      }
+      CHECK(replies.empty());
+    }
+    gate.Signal();
+    // Waiting on the last deferred fd must advance the entire prefix,
+    // even if no other FUSE request ever arrives.
+    window.Wait(first == 11 ? first : 22);
+    CHECK(!window.Pending() && started == 3 && window.Submitted() == 3);
+    if (first == 11)
+      CHECK((replies == std::vector<int>{2, 3, 1}));
+    else
+      CHECK((replies == std::vector<int>{1, 2, 3}));
+  }
+}
+
+static void SharedWorkers() {
+  kytestore::Sdk client;
+  kytestore::SdkOptions options{"127.0.0.1:1"};
+  options.cpu_budget = 2;
+  options.max_memory_bytes = 256ull << 20;
+  kytestore::BlobSdkRuntime runtime;
+  CHECK(client.Initialize(options).ok() && client.GetRuntime(runtime).ok());
+  sdk::ClientStats limits;
+  limits.max_calls = 16;
+  limits.settings.async_read_depth = 32;
+  limits.work_bytes = 8 << 20;
+  MetadataWindow window(runtime, limits);
+  const auto dispatcher = std::this_thread::get_id();
+  std::array<std::thread::id, 2> workers{};
+  std::array<int, 3> next{0, 1, 2};
+  kytestore::BlobSdkEvent gate;
+  for (int i = 0; i < 384; ++i) {
+    // Alternate aliases across both workers. Each worker owns just its
+    // own thread ID. Only the dispatcher advances the three reply streams.
+    auto request = std::make_unique<RequestProbe>(
+        1 + i % 3,
+        [&, i] {
+          const auto index = runtime.CurrentWorker();
+          CHECK(index < workers.size());
+          auto& id = workers[index];
+          if (id == std::thread::id{}) id = std::this_thread::get_id();
+          CHECK(id == std::this_thread::get_id() && id != dispatcher);
+          if (i < 8) OK(gate.WaitFor(5s));
+          return i;
+        },
+        [&, i](int result) {
+          CHECK(dispatcher == std::this_thread::get_id() && result == i && next[i % 3] == i);
+          next[i % 3] += 3;
+        });
+    request->independent = true;
+    window.Submit(std::move(request));
+    if (i == 11) {
+      kytestore::BlobSdkRuntime::Stats stats;
+      OK(runtime.GetStats(stats));
+      CHECK(window.Full() && stats.io_threads == 2 && stats.plugin_tasks == 8);
+      gate.Signal();
+    }
+  }
+  window.Drain();
+  CHECK(workers[0] != std::thread::id{} && workers[1] != std::thread::id{} && workers[0] != workers[1]);
+  CHECK((next == std::array<int, 3>{384, 385, 386}));
+  CHECK(window.Peak() == 8 && window.DeferredPeak() == 4 && window.RetainedPeak() == 12);
+  CHECK(!window.Rejected() && !window.Pending());
+}
+
+static void DeferredFailure() {
+  sdk::ClientStats limits;
+  limits.max_calls = 4;
+  limits.settings.async_read_depth = 2;
+  limits.work_bytes = 64 * MetadataWindow::kDeferredBytes;
+  {
+    auto tight = limits;
+    tight.max_calls = 16;
+    tight.settings.async_read_depth = 8;
+    MetadataWindow constrained({}, tight);
+    CHECK(constrained.Limit() == 8 && constrained.DeferredLimit() == 1);
+  }
+  std::vector<int> replies;
+  {
+    // With only one slot worth of deferred memory, the fourth submission
+    // has to collect. Refill must handle inline rejection without recursion.
+    MetadataWindow window({}, limits, true);
+    CHECK(window.Limit() == 2 && window.DeferredLimit() == 1);
+    auto submit = [&](int tag) {
+      window.Submit(std::make_unique<RequestProbe>(
+          88, [] { return 0; },
+          [&, tag](int error) {
+            CHECK(error == ESTALE);
+            replies.push_back(tag);
+          }));
+    };
+    submit(1);
+    submit(2);
+    submit(3);
+    CHECK(window.Rejected() == 2 && window.Deferred() == 1 && replies.empty());
+    submit(4);
+    CHECK((replies == std::vector<int>{1, 2, 3}));
+    CHECK(window.Profile()->phases[DispatchProfile::kCapacity].count == 1);
+    submit(5);
+    submit(6);
+    CHECK(window.Rejected() == 5 && window.DeferredPeak() == 1 && window.Deferred() == 2);
+    // Teardown must reply exactly once to all three remaining requests.
+  }
+  CHECK((replies == std::vector<int>{1, 2, 3, 4, 5, 6}));
 }
 
 static void CoalescedWakeups() {
@@ -248,6 +404,24 @@ static void DirectoryGetattr(const kytestore::BlobSdkRuntime& runtime) {
   closed.Submit(make(1));
   closed.Drain();
   CHECK(closed.Rejected() == 2 && closed.Merged() == 1 && calls == 7 && replies.size() == 11);
+
+  // All three tickets return together. Wait must find the *unposted*
+  // fourth request on another inode, then promote and retire it without
+  // help from the polling loop. Repeat to detect leaked follower credits.
+  limits.work_bytes = 1 << 20;
+  MetadataWindow queued(runtime, limits, true);
+  for (unsigned round = 1; round <= 8; ++round) {
+    replies.clear();
+    for (int i = 0; i < 3; ++i) queued.Submit(make(i));
+    queued.Submit(make(3, 12));
+    CHECK(queued.Deferred() == round && queued.RetainedPeak() == 4);
+    queued.Wait(12);
+    CHECK(!queued.Pending() && queued.Peak() == 3 && queued.DeferredPeak() == 1);
+    CHECK(queued.Merged() == 2 * round && replies.size() == 4);
+    for (int i = 0; i < 4; ++i) CHECK(replies[i] == reinterpret_cast<fuse_req_t>(&slots[i]));
+  }
+  CHECK(calls == 23 && queued.Profile()->metadata[DispatchProfile::kGetattr].replies == 32);
+  CHECK(!queued.Profile()->phases[DispatchProfile::kCapacity].count);
 }
 
 static void DispatchTimings() {
@@ -344,6 +518,9 @@ int main() {
   auto runtime = neofs::test::OneWorker();
   neofs::mount::CompletionOrder(runtime);
   neofs::mount::IndependentReplies(runtime);
+  neofs::mount::DeferredOrdering(runtime);
+  neofs::mount::SharedWorkers();
+  neofs::mount::DeferredFailure();
   neofs::mount::CoalescedWakeups();
   neofs::mount::FailureAndDrain(runtime);
   neofs::mount::DirectoryGetattr(runtime);

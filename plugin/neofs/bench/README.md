@@ -131,12 +131,19 @@ test path. Linux must allow the runner to read its `/proc` counters.
   walk and shutdown. The `phase` lines give exclusive dispatcher wall time.
   `poll` includes idle time. `receive` includes empty nonblocking attempts.
   `process` includes synchronous callbacks. `collect` is completion bookkeeping.
-  `notification`, `capacity`, `inode` and `drain` time the eventfd read on a
-  poll wakeup, a full metadata window, an inode wait or a full barrier.
-  A read can return immediately. `reply` covers metadata installation and replies.
+  `notification`, `inode` and `drain` time the eventfd read on a poll wakeup,
+  an inode wait or a full barrier. A read can return immediately. `capacity`
+  covers polling or waiting for completions at the total metadata storage
+  limit. `reply` covers metadata installation and replies.
+* **Admission** uses the existing Runtime workers. Compare `metadata_peak`
+  against `metadata_limit` for execution, and `deferred_peak` against
+  `deferred_limit` for requests still awaiting dispatch. `metadata_deferred`
+  is cumulative. The combined peak `metadata_retained_peak` includes ordered
+  replies and cannot exceed the sum of the limits. An execution slot can
+  return before the dispatcher publishes the result.
 * **Per operation**, divide cumulative nanoseconds by `jobs` for a mean when
   the count is nonzero. One directory job can serve several `replies`. For
-  asynchronous metadata the stages are admission and staging (`submit_ns`),
+  asynchronous metadata the stages are admission, deferral and staging (`submit_ns`),
   Runtime scheduling (`queue_ns`), SDK work through publication (`execute_ns`),
   waiting for selection (`ready_ns`) and reply handling (`reply_ns`).
   `ordered_min_ns` is a lower bound **within** `ready_ns`. It counts overlap

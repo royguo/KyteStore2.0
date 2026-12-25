@@ -837,7 +837,19 @@ Linux 支持 `FUSE_CAP_PARALLEL_DIROPS` 时，挂载程序会启用同一目录�
 
 挂载程序可以在发送前合并 inode、父目录和名称都相同的排队目录 `GETATTR` 请求。后续请求不能加入已经发出的批次。文件属性查询、文件描述符查询、`LOOKUP` 和 `OPEN` 各自独立校验。
 
-[元数据队列](../../plugin/neofs/bindings/fuse/metadata_window.cc) 使用 SDK 并发调用预算的一半，向下取整，至少保留一个槽位，上限为异步读队列深度。卸载时对比 `metadata_peak` 和 `metadata_limit`。峰值包括已完成但仍在等待前序回复的请求。`metadata_submitted` 统计提交次数，`metadata_rejected` 统计因运行时拒绝调度而失败的请求数。`metadata_merged` 统计共享同一笔待发查询的额外目录请求数，每个请求仍占用一个队列槽位。`metadata_wakeups` 统计完成通知次数，多个请求可共用一次通知。`metadata_bypassed` 统计队首阻塞时提前发出的回复次数。通过 `sdk_rejected` 检查整个 SDK 的请求准入失败次数。
+[元数据队列](../../plugin/neofs/bindings/fuse/metadata_window.cc) 使用 SDK 并发调用预算的一半作为执行槽，向下取整，至少保留一个槽位，上限为异步读队列深度。执行槽用完后，挂载线程仍能接收元数据请求，处理无关文件的读取和关闭。待发请求不创建协程，也不占 SDK 调用额度。挂载线程收到 SDK 完成通知，就能把最早的待发请求投递给原有运行时，即使刚完成的结果还要等待前序回复。
+
+额外保留的请求数为执行槽数的一半，向上取整。按每项 2 KiB 估算，预算上限为 SDK 工作内存的 1/64。待发请求与已完成但尚未回复的结果共享可用空间。例如，8 个执行槽加 4 个额外位置，最多可保留 12 个未回复的元数据请求。空间用完时，挂载线程先处理完成通知和锁重试，再接收新请求。同一 inode 的等待、命名空间修改和卸载都会覆盖尚未投递的请求。
+
+正常卸载时可对照以下计数。
+
+| 计数器 | 含义 |
+| --- | --- |
+| `metadata_peak`、`metadata_limit` | 执行槽峰值和上限。已暂存的目录查询和参与合并的每个请求均占一个槽位。 |
+| `metadata_deferred`、`deferred_peak`、`deferred_limit` | 累计进入待发队列的请求数、待发峰值和额外保留的请求数上限。 |
+| `metadata_retained_peak` | 所有阶段未回复的元数据请求总数峰值，最多为 `metadata_limit + deferred_limit`。 |
+| `metadata_submitted`、`metadata_rejected`、`sdk_rejected` | 队列接收的请求数、因运行时拒绝投递而失败的请求数、整个 SDK 的准入失败次数。 |
+| `metadata_merged`、`metadata_wakeups`、`metadata_bypassed` | 合并到待发查询的额外目录请求数、完成通知次数、越过阻塞队首的独立回复数。多个完成结果可以共用一次通知。 |
 
 在读取和元数据操作完成后，`RELEASE` 可以把普通只读令牌交给 [SDK 队列](../../plugin/neofs/src/sdk/lease/reader_releases.h)。Linux 收到成功回复时，NM 可能尚未确认释放。发送中的批次后面最多再排一批，每批最多 64 个令牌。SDK 按 inode 分片分组，在关闭前处理完已接收的任务并记录失败。若回复丢失，未释放的令牌会到期失效。队列拒绝接收、尝试过加锁或文件描述符可写时，仍走等待确认的关闭流程。原生显式调用 `CloseFile` 仍等待操作结果。
 
@@ -1123,7 +1135,7 @@ SDK 最多缓存完整报告 30 秒。`GetSpaceUsage(usage, 0)` 和 `StatFS` 绕
 
 ### FUSE 请求调度耗时
 
-打开 `--profile-dispatch=true` 后，正常卸载时标准错误流会输出 [`NeoFS dispatch`](../../plugin/neofs/bindings/fuse/dispatch_profile.cc)。`phase` 按接收、处理、等待和回复统计调度线程各阶段的墙钟时间，嵌套操作只计一次。`poll` 包含空闲时间。`capacity` 记录[元数据队列](#ch10)已满时等待完成通知的时间。
+打开 `--profile-dispatch=true` 后，正常卸载时标准错误流会输出 [`NeoFS dispatch`](../../plugin/neofs/bindings/fuse/dispatch_profile.cc)。`phase` 按接收、处理、等待和回复统计调度线程各阶段的墙钟时间，嵌套操作只计一次。`poll` 包含空闲时间。`capacity` 记录[元数据队列](#ch10)存储空间耗尽时调度线程的等待时间。可与 `submit_ns` 对照。后者包含请求等待执行槽的时间，此时调度线程仍可处理其他请求。
 
 `op` 按异步操作累计纳秒数。用各阶段的总时间除以非零的 `jobs` 可得均值。`execute_ns` 包括 SDK 和 RPC，`ordered_min_ns` 是 `ready_ns` 中能确定由回复顺序造成的等待下限。读请求单独统计到回调入口的 `callback_ns` 和回复内核的 `reply_ns`。任务之间可以重叠，不能与调度线程耗时相加。详见[指标定义](../../plugin/neofs/bench/README.md#profile-fuse-dispatch)。
 

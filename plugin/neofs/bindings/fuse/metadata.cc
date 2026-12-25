@@ -324,6 +324,14 @@ static void Release(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi) {
   }
 }
 
+// Deferred jobs own a copy of the name (at most NAME_MAX), optional
+// profiling data and, for OPEN, an extracted file table node.
+static_assert(sizeof(StatRequest) + 256 + sizeof(DispatchProfile::Job) <= MetadataWindow::kDeferredBytes);
+static_assert(sizeof(OpenRequest) + sizeof(OpenFile) + 256 + sizeof(DispatchProfile::Job) <=
+              MetadataWindow::kDeferredBytes);
+static_assert(sizeof(ReleaseRequest) + sizeof(OpenFile) + sizeof(DispatchProfile::Job) <=
+              MetadataWindow::kDeferredBytes);
+
 void InstallMetadata(fuse_lowlevel_ops& ops) {
   ops.lookup = Request<Lookup>::Concurrent;
   ops.getattr = Request<GetAttr>::Concurrent;

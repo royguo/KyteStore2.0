@@ -225,7 +225,7 @@ def check_parallel_directory(left, right):
     directory.mkdir()
     # Matching size and mtime rule out using either to choose a reader grant.
     versions = {}
-    for i in range(8):
+    for i in range(32):
         path = directory / f"sample-{i}"
         data = bytes([i + 1]) * 4096
         path.write_bytes(data)
@@ -261,10 +261,31 @@ def check_parallel_directory(left, right):
             if name is not None or error.errno != errno.EBUSY:
                 raise
 
-    # Leave six siblings cold until the same barrier starts two READDIRs.
+    # Keep the old inode pinned across two 32-way bursts and a replacement.
     siblings = tuple(k for k in versions if k not in (target, staged, alias))
     with (peer / target).open("rb", buffering=0) as pin:
         check_fd(pin, old, 2)
+        # A second mount closes a same-size overwrite through a hard link.
+        # Both names must see the new bytes on the very first read, even
+        # under more concurrent opens than active and deferred slots combined.
+        changed = b"Z" * 4096
+        with (directory / alias).open("r+b", buffering=0) as writer:
+            assert writer.write(changed) == len(changed)
+        os.utime(directory / target, ns=(SmallReopen.stamp, SmallReopen.stamp))
+        pin_inode, = old
+        old[pin_inode] = changed
+        versions[target][pin_inode] = changed
+
+        def reopen(name):
+            with (peer / name).open("rb", buffering=0) as file:
+                data = os.pread(file.fileno(), 4096, 0)
+                info = os.fstat(file.fileno())
+                assert data == check_stat(info, versions[name]), (name, info.st_ino, data[:16])
+                if name in (target, alias):
+                    assert info.st_ino == pin_inode and data == changed
+
+        burst((*siblings, target, alias), reopen)
+        print("TEST 32 concurrent opens after remote close through a hard link PASS", flush=True)
         burst((*siblings, None, None), race_probe, lambda: os.replace(directory / staged, directory / target))
         del versions[staged]
         versions[target] = new
@@ -357,7 +378,7 @@ def check_replacements(left, right):
     print("TEST concurrent stat/fstat/open, rename, unlink, directory reuse and remote close PASS", flush=True)
 
 
-def check_transition(phase, transition, readers, transient):
+def check_transition(phase, transition, readers, transient, samples):
     # During takeover and return, race the existing owner change. During a
     # total outage, start after both owners have stopped to force errors.
     offline = phase == "offline"
@@ -365,10 +386,17 @@ def check_transition(phase, transition, readers, transient):
         transition(phase)
 
     def probe(task):
-        shard, op = task
-        path, pin, inode, data = readers[shard]
-        expected = {inode: data}
+        index, op = task
         try:
+            if op == "sample":
+                path, inode, data = samples[index]
+                with path.open("rb", buffering=0) as file:
+                    assert not offline, ("offline OPEN succeeded", path)
+                    assert os.pread(file.fileno(), len(data) + 1, 0) == data, path
+                    assert os.fstat(file.fileno()).st_ino == inode, path
+                return "OK"
+            path, pin, inode, data = readers[index]
+            expected = {inode: data}
             if op == "scan":
                 with os.scandir(path.parent) as scan:
                     matches = [entry.inode() for entry in scan if entry.name == path.name]
@@ -390,6 +418,10 @@ def check_transition(phase, transition, readers, transient):
         return "OK"
 
     tasks = [(shard, op) for shard in sorted(readers) for op in ("stat", "fstat", "open", "scan")]
-    results = burst(tasks, probe, None if offline else lambda: transition(phase))
+    load = [(i, "sample") for i in range(len(samples))]
+    results = burst(tasks + load, probe, None if offline else lambda: transition(phase))
+    extra = results[len(tasks):]
+    summary = {code: extra.count(code) for code in sorted(set(extra))}
+    print(f"TEST {phase} independent opens {summary} PASS", flush=True)
     summary = " ".join(f"{shard}.{op}={result}" for (shard, op), result in zip(tasks, results))
     print(f"TEST {phase} concurrent metadata {summary} PASS", flush=True)

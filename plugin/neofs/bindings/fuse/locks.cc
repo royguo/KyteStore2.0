@@ -169,14 +169,19 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
     // A single process may be asleep on the only outstanding LOOKUP.
     // Its completion must wake the dispatcher even without another request.
     const int timeout = pending_.empty() ? -1 : Wait(mount);
-    if (exhausted || !remaining || !pending_.empty()) {
+    // A full SDK window still leaves room for unrelated READ and RELEASE.
+    // At the storage bound keep polling completions and the lock retry
+    // deadline, without taking another request out of the kernel queue.
+    const bool full = mount.metadata.Full();
+    if (full || exhausted || !remaining || !pending_.empty()) {
+      fds[0].events = full ? 0 : POLLIN;
       remaining = kBurst;
       // Seal any accumulated observations before sleeping. O_NONBLOCK
       // below also ends a short burst immediately on EAGAIN.
       mount.metadata.Flush();
       int ready;
       {
-        DispatchProfile::Scope wait(profile, DispatchProfile::kPoll);
+        DispatchProfile::Scope wait(profile, full ? DispatchProfile::kCapacity : DispatchProfile::kPoll);
         ready = poll(fds, 2, timeout);
       }
       if (!ready || (ready < 0 && errno == EINTR)) continue;
