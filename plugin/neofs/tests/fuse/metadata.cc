@@ -39,7 +39,7 @@ static void CompletionOrder(const kytestore::BlobSdkRuntime& runtime) {
   limits.max_calls = 4;
   limits.settings.async_read_depth = 10;
   MetadataWindow window(runtime, limits);
-  CHECK(window.Limit() == 2);
+  CHECK(window.Limit() == 2 && !window.Profile());
   auto dispatcher = std::this_thread::get_id();
   std::vector<int> replies;
   auto reply = [&](int error) {
@@ -208,7 +208,7 @@ static void DirectoryGetattr(const kytestore::BlobSdkRuntime& runtime) {
     return std::make_unique<DirectoryProbe>(reinterpret_cast<fuse_req_t>(&slots[slot]), id, std::move(name), calls,
                                             replies);
   };
-  MetadataWindow window(runtime, limits);
+  MetadataWindow window(runtime, limits, true);
   auto first = make(0);
   first->fail = true;
   window.Submit(std::move(first));
@@ -220,6 +220,10 @@ static void DirectoryGetattr(const kytestore::BlobSdkRuntime& runtime) {
   window.Submit(make(3));
   window.Wait(11);
   CHECK(calls == 2 && window.Merged() == 2 && replies.size() == 4);
+  auto* profile = window.Profile();
+  CHECK(profile && profile->phases[DispatchProfile::kCapacity].count == 1);
+  CHECK(profile->metadata[DispatchProfile::kGetattr].jobs == 2);
+  CHECK(profile->metadata[DispatchProfile::kGetattr].replies == 4);
   for (int i = 0; i < 4; ++i) CHECK(replies[i] == reinterpret_cast<fuse_req_t>(&slots[i]));
   CHECK((errors == std::vector<int>{ENOMEM, ENOMEM, ENOMEM}));
   errors.clear();
@@ -244,6 +248,40 @@ static void DirectoryGetattr(const kytestore::BlobSdkRuntime& runtime) {
   closed.Submit(make(1));
   closed.Drain();
   CHECK(closed.Rejected() == 2 && closed.Merged() == 1 && calls == 7 && replies.size() == 11);
+}
+
+static void DispatchTimings() {
+  using P = DispatchProfile;
+  P p;
+  // Known independent replies can bypass an older OPEN. Both are blocked
+  // by the first unbound name. Charge just the provable overlap.
+  p.Record(P::kLookup, {1, 2, 3, 40, 45}, false, 1, 50);
+  p.Record(P::kOpen, {2, 4, 8, 60, 61}, true, 1, 62);
+  p.Record(P::kOpen, {3, 5, 6, 20, 64}, true, 1, 67);
+  p.Record(P::kGetattr, {4, 6, 7, 30, 68}, false, 2, 70);
+  const auto& opened = p.metadata[P::kOpen];
+  CHECK(opened.jobs == 2 && opened.replies == 2);
+  CHECK(opened.submit == 4 && opened.queue == 5 && opened.execute == 66);
+  CHECK(opened.ready == 45 && opened.ordered == 20 && opened.reply == 4);
+  CHECK(p.metadata[P::kGetattr].ordered == 30 && p.metadata[P::kGetattr].replies == 2);
+  // Concurrent data completions cannot alter dispatcher or metadata totals.
+  std::vector<std::thread> readers;
+  for (int i = 0; i < 4; ++i)
+    readers.emplace_back([&] {
+      for (int j = 0; j < 128; ++j) p.Read(10, 14, 21);
+    });
+  for (auto& reader : readers) reader.join();
+  auto* file = std::tmpfile();
+  CHECK(file != nullptr);
+  p.Report(file);
+  std::rewind(file);
+  char buf[4096];
+  const auto n = std::fread(buf, 1, sizeof(buf), file);
+  std::fclose(file);
+  std::string_view report(buf, n);
+  CHECK(report.find("op=read jobs=512 callback_ns=2048 reply_ns=3584") != report.npos);
+  CHECK(report.find("op=open jobs=2 replies=2 submit_ns=4 queue_ns=5 execute_ns=66 ready_ns=45 ordered_min_ns=20 "
+                    "reply_ns=4") != report.npos);
 }
 
 static void RebindBarrier() {
@@ -276,7 +314,7 @@ static void RebindBarrier() {
 
 static void RejectedOpen() {
   sdk::Client client;
-  Mount mount(client);
+  Mount mount(client, false, false, 0, true);
   auto ops = Mount::Operations();
   auto req = reinterpret_cast<fuse_req_t>(&mount);
   FileInfo info{"name", 65536, false, 1, 2};
@@ -290,10 +328,15 @@ static void RejectedOpen() {
   ops.write(req, info.inode, "x", 1, 0, &fi);
   CHECK((errors == std::vector<int>{ESTALE, EBADF}));
   CHECK(!mount.metadata.Pending() && mount.files.empty() && mount.nodes.at(info.inode).lookups == 1);
+  const auto* profile = mount.metadata.Profile();
+  CHECK(profile->metadata[DispatchProfile::kOpen].jobs == 1);
+  CHECK(profile->phases[DispatchProfile::kDrain].count == 1);
   errors.clear();
   ops.lookup(req, info.inode, "short-lived");
   mount.metadata.Drain();
   CHECK((errors == std::vector<int>{ESTALE}));
+  CHECK(profile->metadata[DispatchProfile::kLookup].jobs == 1);
+  CHECK(profile->phases[DispatchProfile::kDrain].count == 2);
 }
 }  // namespace neofs::mount
 
@@ -304,6 +347,7 @@ int main() {
   neofs::mount::CoalescedWakeups();
   neofs::mount::FailureAndDrain(runtime);
   neofs::mount::DirectoryGetattr(runtime);
+  neofs::mount::DispatchTimings();
   neofs::mount::RebindBarrier();
   neofs::mount::RejectedOpen();
 }

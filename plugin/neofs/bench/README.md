@@ -102,6 +102,55 @@ Each JSON line describes one engine and epoch.
   resets, RPC errors and unexpected open or close counts. Configure an external
   mount separately from the benchmark SDK.
 
+### Profile FUSE dispatch
+
+For one cold pass on a private mount, use a fresh local cluster and redirect the
+diagnostics separately. Compare the same command without `--profile-dispatch`
+to check the cost of instrumentation.
+
+```bash
+python3 bench/training/local.py --with-fuse --profile-dispatch --epochs=1 \
+  --lookup=false --files=4096 --file-bytes=4096 --workers=8 --batch-size=8 \
+  >training.jsonl 2>training.log
+```
+
+For an existing mount, enable `neofs_mount --profile-dispatch=true` at startup
+and give `run.py` the foreground mount process ID with `--mount-pid=PID`.
+The runner also supports CPU sampling alone with an uninstrumented mount.
+Use a dedicated mount and ensure the PID refers to the process serving the
+test path. Linux must allow the runner to read its `/proc` counters.
+
+* **Per FUSE pass**, `mount_cpu` measures the interval between the two metrics
+  barriers. This includes worker setup and excludes the wait for late close
+  acknowledgements. Divide `dispatcher_ticks` by `ticks_per_second` and by
+  `window_ns / 1e9` to get cores used by the main dispatch thread. Repeat
+  with `process_ticks` for the whole mount, which includes that thread.
+  Use runs lasting several seconds to reduce tick rounding.
+* **Per mount**, clean unmount writes `NeoFS dispatch` totals to stderr. Use
+  one pass per mount for attribution. The totals include setup, the directory
+  walk and shutdown. The `phase` lines give exclusive dispatcher wall time.
+  `poll` includes idle time. `receive` includes empty nonblocking attempts.
+  `process` includes synchronous callbacks. `collect` is completion bookkeeping.
+  `notification`, `capacity`, `inode` and `drain` time the eventfd read on a
+  poll wakeup, a full metadata window, an inode wait or a full barrier.
+  A read can return immediately. `reply` covers metadata installation and replies.
+* **Per operation**, divide cumulative nanoseconds by `jobs` for a mean when
+  the count is nonzero. One directory job can serve several `replies`. For
+  asynchronous metadata the stages are admission and staging (`submit_ns`),
+  Runtime scheduling (`queue_ns`), SDK work through publication (`execute_ns`),
+  waiting for selection (`ready_ns`) and reply handling (`reply_ns`).
+  `ordered_min_ns` is a lower bound **within** `ready_ns`. It counts overlap
+  with an unfinished predecessor required by FIFO, or an unresolved name for
+  an independent job. `op=read` splits `ReadAsync` through callback entry
+  (`callback_ns`) from the kernel reply (`reply_ns`). An ordinary queued
+  reader close bypasses the metadata window. Its time stays in the caller
+  and dispatcher totals.
+
+Jobs and dispatcher phases overlap. Do not add them together or treat SDK wall
+time as NM service time. The NM counters above measure the server handlers.
+The mount does not timestamp the interval a request spends in the kernel
+before delivery. Watch both throughput and P99 as concurrency increases.
+
 ## Compare shared and exclusive SDK writers
 
 On a disposable Linux test filesystem, run the [writer comparison](fio/compare_writers.py)

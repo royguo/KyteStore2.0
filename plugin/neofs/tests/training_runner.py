@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -50,9 +51,11 @@ def sample(opened=0, closed=0, errors=0, faults=0, tokens=None):
 
 
 class Controller(unittest.TestCase):
-    def invoke(self, script, *snapshots):
+    def invoke(self, script, *snapshots, pid=None):
         args = ["--binary=" + sys.executable, *("--nm=" + ep for ep in ENDPOINTS),
                 "-c", CHILD + script, "--mount-target=/a path/$HOME"]
+        if pid is not None:
+            args.append(f"--mount-pid={pid}")
         output = StringIO()
         with patch.object(runner.nm_metrics, "snapshot", side_effect=snapshots) as snapshot, redirect_stdout(output):
             try:
@@ -70,6 +73,33 @@ class Controller(unittest.TestCase):
         self.assertEqual(rows[1]["nm"]["rpc_requests_by_op"], dict(open=3, close=3, sync_tokens=3))
         self.assertEqual(rows[1]["wal"], {"syncs": 2})
         self.assertEqual(rows[2]["nm"]["rpc_requests_by_op"], {})
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux FUSE dispatcher")
+    def test_cpu_sampling_only_for_fuse(self):
+        rows = self.invoke('measure(); measure("fuse")', sample(), sample(3, 3), sample(3, 3), sample(6, 6),
+                           pid=os.getpid())
+        self.assertNotIn("mount_cpu", rows[0])
+        usage = rows[1]["mount_cpu"]
+        self.assertGreater(usage["window_ns"], 0)
+        self.assertEqual(usage["ticks_per_second"], os.sysconf("SC_CLK_TCK"))
+        self.assertGreaterEqual(usage["dispatcher_ticks"], 0)
+        self.assertGreaterEqual(usage["process_ticks"], 0)
+
+    def test_cpu_counter_reset_or_pid_reuse(self):
+        before = (1, 4, 2, 100)
+        for after in ((2, 5, 3, 120), (1, 3, 2, 120), (1, 5, 1, 120), (1, 4, 2, 100)):
+            with self.subTest(after=after), patch.object(runner, "mount_cpu", side_effect=[before, after]):
+                with self.assertRaisesRegex(ValueError, "CPU counters"):
+                    self.invoke('measure("fuse")', sample(), pid=42)
+
+    def test_proc_stat_with_space_and_closing_parenthesis(self):
+        # Comm is parenthesized, but can itself contain ')' and spaces.
+        record = b"9 (a) b) R " + b"0 " * 10 + b"7 17 " + b"0 " * 6 + b"88 0"
+        with patch.object(Path, "read_bytes", return_value=record):
+            self.assertEqual(runner.mount_cpu(9)[:3], (88, 24, 24))
+        with patch.object(Path, "read_bytes", return_value=b"9 (x) R 0"):
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                runner.mount_cpu(9)
 
     def test_reader_release_batches(self):
         rows = self.invoke('measure("fuse")', sample(tokens=0), sample(3, 1, tokens=1), sample(3, 2, tokens=3))

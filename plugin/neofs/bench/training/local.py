@@ -19,7 +19,7 @@ ROOT = PLUGIN.parents[1]
 sys.path[:0] = [str(ROOT / "tests/chaos"), str(ROOT / "tests/ut/integration"), str(PLUGIN / "tests/fuse")]
 from cluster_chaos import Cluster
 from postgres_fixture import private_database
-from smoke import mounted
+from smoke import mounted_process
 from temporary_postgres import TemporaryPostgres
 
 
@@ -82,10 +82,12 @@ def execute(args, flags, work):
             endpoints = owners(stack, cluster.address, build, work, env)
             if args.with_fuse:
                 cache = next((opt.split("=", 1)[1] for opt in flags if opt.startswith("--cache-extents=")), None)
-                mount = stack.enter_context(mounted(build / "neofs_mount", cluster.address, work, env,
-                                                    "training", "mnt", immutable=args.immutable_dataset,
-                                                    cache_extents=cache))
+                mount, pid = stack.enter_context(mounted_process(
+                    build / "neofs_mount", cluster.address, work, env, "training", "mnt",
+                    immutable=args.immutable_dataset, cache_extents=cache, profile_dispatch=args.profile_dispatch))
                 client.append(f"--mount-target={mount}")
+                if args.profile_dispatch:
+                    client.append(f"--mount-pid={pid}")
             cmd = [sys.executable, HERE / "run.py", f"--binary={client[0]}", *("--nm=" + x for x in endpoints),
                    address, *client[1:], *flags]
             result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, check=True)
@@ -97,6 +99,11 @@ def execute(args, flags, work):
                 report["names"] or report["transactions"] or report["unpublished_records"]):
             raise RuntimeError(f"unexpected offline check {report}")
         print("Offline check", report, file=sys.stderr)
+        if args.profile_dispatch:
+            with (work / "mount-training.log").open(errors="replace") as log:
+                for line in log:
+                    if line.startswith(("NeoFS dispatch ", "NeoFS mount ")):
+                        sys.stderr.write(line)
         sys.stdout.buffer.write(result.stdout)
 
 
@@ -109,8 +116,11 @@ def main():
     engines.add_argument("--engine", choices=("sdk", "sdk-pair"), default="sdk-pair",
                          help="use sdk with --stat-on-open=true --lookup=false")
     parser.add_argument("--immutable-dataset", action="store_true", help="mount the prepared dataset read-only")
+    parser.add_argument("--profile-dispatch", action="store_true", help="time FUSE dispatch and sample mount CPU")
     parser.add_argument("--disk-mib", type=int, default=512, help="MiB per temporary AIO image")
     args, flags = parser.parse_known_args()
+    if args.profile_dispatch and not args.with_fuse:
+        parser.error("--profile-dispatch requires --with-fuse")
     if args.immutable_dataset and not args.with_fuse:
         parser.error("--immutable-dataset requires --with-fuse")
     allowed = {"--workers", "--files", "--file-bytes", "--batch-size", "--epochs", "--seed", "--lookup", "--striped",

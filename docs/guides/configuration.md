@@ -169,6 +169,8 @@ The default read/write mount supports [shared and private mmap and close-to-open
 
 For the [small-file training benchmark](../../plugin/neofs/bench/README.md#measure-small-file-training-io), run `output/neofs/bin/neofs_training --check-config --coordinator=127.0.0.1:9000 --cpus=2 --memory-mib=256 --files=4096 --workers=4 --batch-size=8` to check the SDK budget and workload offline. Each worker needs at least one batch. The optional `--stat-on-open=true` uses the C++ `OpenRead` API and requires `--engine=sdk --lookup=false`. The default is `false`. The combined call is timed under Open. The mount automatically combines compatible directory attribute queries before dispatch. Check `metadata_merged` in its shutdown log.
 
+The mount flag `--profile-dispatch=true` enables [FUSE stage timing](plugin-neofs.md#ch14) until unmount. The default is `false`. Use [the local training runner](../../plugin/neofs/bench/README.md#profile-fuse-dispatch) with `--with-fuse --profile-dispatch` to sample dispatcher and process CPU as well.
+
 Use [neofs_fio](plugin-neofs.md#compare-native-and-mounted-io) to compare SDK, mounted and mapped access. For example, validate the benchmark offline with `output/neofs/bin/neofs_fio --check-config --coordinator=127.0.0.1:9000 --cpus=2 --memory-mib=256 --engine=all --mount-target="$HOME/neofs"`. The benchmark and mount have independent SDK budgets and cache settings.
 
 ## Size KiteCache

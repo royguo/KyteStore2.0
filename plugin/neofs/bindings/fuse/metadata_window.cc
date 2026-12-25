@@ -10,11 +10,12 @@
 #include "neofs/posix/file.h"
 
 namespace neofs::mount {
-MetadataWindow::MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::ClientStats& stats)
+MetadataWindow::MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::ClientStats& stats, bool profile)
     : runtime_(std::move(runtime)),
       // Metadata shares SDK admission with existing async data reads and
       // foreground publication. Leave half the slots for those operations.
       limit_(std::max<size_t>(1, std::min<size_t>(stats.max_calls / 2, stats.settings.async_read_depth))),
+      profile_(profile ? std::make_unique<DispatchProfile>() : nullptr),
       wake_(eventfd(0, EFD_CLOEXEC)) {}
 
 MetadataWindow::~MetadataWindow() {
@@ -23,7 +24,8 @@ MetadataWindow::~MetadataWindow() {
 }
 
 void MetadataWindow::Submit(std::unique_ptr<MetadataRequest> request) {
-  while (retained_ >= limit_) Collect();
+  if (profile_) request->timing_ = std::make_unique<DispatchProfile::Job>();
+  while (retained_ >= limit_) Collect(DispatchProfile::kCapacity);
   auto binding = request->Directory();
   if (binding && staged_ && request->inode == staged_->inode && binding == staged_->Directory()) {
     staged_->followers_.push_back(request->req);
@@ -47,6 +49,7 @@ void MetadataWindow::Flush() {
 }
 
 void MetadataWindow::Post(MetadataRequest* job) {
+  if (job->timing_) job->timing_->post = DispatchProfile::Now();
   auto status = runtime_.Post([this, job](kytestore_status_t code) noexcept { Complete(job, code); });
   // Post rejection never invokes its callback. Retire the error in order too.
   if (!status.ok()) {
@@ -56,6 +59,7 @@ void MetadataWindow::Post(MetadataRequest* job) {
 }
 
 void MetadataWindow::Complete(MetadataRequest* request, kytestore_status_t status) noexcept {
+  if (request->timing_) request->timing_->start = DispatchProfile::Now();
   int error = EIO;
   try {
     error = status == KYTESTORE_OK ? request->Execute() : sdk::posix::Errno({status, {}});
@@ -68,6 +72,7 @@ void MetadataWindow::Complete(MetadataRequest* request, kytestore_status_t statu
   // destroy both the job and the last reference to this window.
   std::lock_guard lock(mutex_);
   request->result_ = error;
+  if (request->timing_) request->timing_->ready = DispatchProfile::Now();
   request->ready_ = true;
   if (notified_) return;
   while (eventfd_write(wake_, 1) < 0 && errno == EINTR) {
@@ -92,10 +97,14 @@ size_t MetadataWindow::NextReply() const {
   return queue_.size();
 }
 
-void MetadataWindow::Collect() {
+void MetadataWindow::Collect(DispatchProfile::Phase reason) {
+  DispatchProfile::Scope collect(Profile(), DispatchProfile::kCollect);
   Flush();
-  eventfd_t count;
-  while (eventfd_read(wake_, &count) < 0 && errno == EINTR) {
+  {
+    DispatchProfile::Scope wait(Profile(), reason);
+    eventfd_t count;
+    while (eventfd_read(wake_, &count) < 0 && errno == EINTR) {
+    }
   }
   // Clear before inspecting the queue. A completion between read and
   // rearming is already visible here. Later completions must signal again.
@@ -111,6 +120,7 @@ void MetadataWindow::Collect() {
     }
     if (index == queue_.size()) break;
     auto job = std::move(queue_[index]);
+    if (job->timing_) job->timing_->retire = DispatchProfile::Now();
     if (index == 0) {
       queue_.pop_front();
     } else {
@@ -127,17 +137,22 @@ void MetadataWindow::Collect() {
         fuse_reply_err(target, EIO);
       }
     };
+    DispatchProfile::Scope replies(Profile(), DispatchProfile::kReply);
     reply(job->req);
     for (auto target : job->followers_) reply(target);
+    if (job->timing_)
+      profile_->Record(job->Operation(), *job->timing_, job->IndependentReply(), 1 + job->followers_.size(),
+                       DispatchProfile::Now());
   }
 }
 
 void MetadataWindow::Wait(fuse_ino_t inode) {
   Flush();
-  while (std::any_of(queue_.begin(), queue_.end(), [inode](const auto& job) { return job->inode == inode; })) Collect();
+  while (std::any_of(queue_.begin(), queue_.end(), [inode](const auto& job) { return job->inode == inode; }))
+    Collect(DispatchProfile::kInode);
 }
 
 void MetadataWindow::Drain() {
-  while (Pending()) Collect();
+  while (Pending()) Collect(DispatchProfile::kDrain);
 }
 }  // namespace neofs::mount

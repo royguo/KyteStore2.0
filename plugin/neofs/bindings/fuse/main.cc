@@ -25,6 +25,9 @@ static int Main(std::vector<std::string_view> args) {
             "Maximum lifetime of positive file lookups and attributes on private writable mounts. Zero disables.")
       .Range(0, LookupCache::kDefaultMs)
       .Unit("ms");
+  bool profile_dispatch = false;
+  registry.Bind("profile-dispatch", profile_dispatch, "diagnostics",
+                "Measure FUSE dispatch, metadata jobs and async reads. Print cumulative timings at unmount.");
   bool immutable_dataset = false;
   registry.Bind("immutable-dataset", immutable_dataset, "filesystem",
                 "Mount a published, unchanging dataset read-only and reuse names and attributes for 60 seconds.");
@@ -53,7 +56,8 @@ static int Main(std::vector<std::string_view> args) {
     if (mode == cfg::Action::Help)
       std::puts(
           "Usage: neofs_mount --coordinator=IP:PORT --cpus=N --memory-mib=N [--namespace=1] --mount-target=PATH\n"
-          "            [--immutable-dataset=true] [--allow-other=true] [--metadata-ttl-ms=1000]\n"
+          "            [--immutable-dataset=true] [--allow-other=true] [--metadata-ttl-ms=1000] "
+          "[--profile-dispatch=true]\n"
           "Mount an existing filesystem in the foreground. Unmount with fusermount3 -u MOUNTPOINT.");
     std::fputs(cfg::Report(mode, registry.Rows()).c_str(), stdout);
     return 0;
@@ -94,7 +98,7 @@ static int Main(std::vector<std::string_view> args) {
                  kytestore_status_label(status.code), status.message.c_str());
     return 1;
   }
-  return Mount(client, immutable_dataset, allow_other, metadata_ms).Run(path.c_str());
+  return Mount(client, immutable_dataset, allow_other, metadata_ms, profile_dispatch).Run(path.c_str());
 }
 }  // namespace neofs::mount
 
