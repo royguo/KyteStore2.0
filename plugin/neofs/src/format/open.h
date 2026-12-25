@@ -52,6 +52,9 @@ inline constexpr uint64_t kOrphanPin = kReadOnlyPin;
 // Keep descriptor pins above the complete writer scan. Like plain readers,
 // these keys never authorize a range mutation or a deferred publication.
 inline constexpr uint64_t kWritePin = kReadOnlyPin | (uint64_t{1} << 61);
+inline bool IsReaderToken(uint64_t token) {
+  return (token & ~(kSequenceLimit - 1)) == kReadOnlyPin && token != kOrphanPin;
+}
 inline bool IsWritePin(uint64_t token) { return (token & ~(kSequenceLimit - 1)) == kWritePin; }
 inline uint64_t LeaseTag(uint32_t flags) {
   if (flags & kOpenWritePin) return kWritePin;

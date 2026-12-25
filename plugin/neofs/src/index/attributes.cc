@@ -97,6 +97,24 @@ Status FileSystem::StatNode(const Request& r, Reply& out) {
   if (!config_.inode_attributes) return Error(KYTESTORE_UNSUPPORTED);
   auto lookup = r;
   lookup.op = Op::Lookup;
+  if (!lookup.batch.empty()) {
+    // Reuse the ordinary name and inode probes, including per-name intent
+    // checks. Only the inode owner can report a POSIX header.
+    const Request* request = &lookup;
+    if (auto s = ReadGroup({&request, 1}, out); !s.ok()) return s;
+    Tables t(journal_, Tables::Access::Point);
+    std::vector<Position> keys;
+    keys.reserve(out.results.size());
+    for (const auto& row : out.results)
+      if (row.status.ok() && Local(row.entry.inode)) keys.push_back(NumberKey(row.entry.inode));
+    if (auto s = t.Prefetch(kAttributes, keys); !s.ok()) return s;
+    for (auto& item : out.results) {
+      const auto id = item.entry.inode;
+      if (!item.status.ok() || !Local(id)) continue;
+      if (auto s = AttributeHeader(t, id, item.entry.directory, item.data); !s.ok()) return s;
+    }
+    return {};
+  }
   auto s = Single(lookup, out);
   if (!s.ok()) return s;
   if (out.entries.size() != 1) return Error(KYTESTORE_CORRUPTION);

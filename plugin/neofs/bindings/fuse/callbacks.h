@@ -21,6 +21,12 @@ struct Request<Fn> {
     State(req).metadata.Drain();
     Concurrent(req, args...);
   }
+  static void Change(fuse_req_t req, Args... args) noexcept {
+    // Drain first, so an older observation cannot refill an invalidated slot.
+    State(req).metadata.Drain();
+    State(req).names.Clear();
+    Concurrent(req, args...);
+  }
   static void Concurrent(fuse_req_t req, Args... args) noexcept {
     try {
       // Metadata, barriers and RELEASE must not race an outstanding
@@ -39,6 +45,7 @@ struct Request<Fn> {
 struct stat Attributes(const FileInfo& info);
 fuse_entry_param Entry(const FileInfo& info, double ttl);
 sdk::CreationAttributes Creation(fuse_req_t req, mode_t mode);
+void ApplyFields(struct stat& attr, const sdk::InodeAttributes& fields);
 int CompleteStat(Mount& mount, struct stat& attr, const sdk::InodeAttributes* fields = nullptr);
 int SetFields(fuse_req_t req, Inode id, const struct stat& attr, int mask);
 void ReplySetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi);

@@ -132,6 +132,9 @@ def check_concurrent_append(left: Path, right: Path):
     """No application locks. Every acknowledged record must appear exactly once."""
     path = left / "parallel-append"
     path.touch()
+    # Start both groups with a cached entry. A forced ESTALE for every
+    # writable open can exhaust the kernel's retry under concurrent LOOKUP.
+    assert path.stat().st_ino == (right / path.name).stat().st_ino
     threads = 6
     iterations = 16
     start = threading.Barrier(threads)

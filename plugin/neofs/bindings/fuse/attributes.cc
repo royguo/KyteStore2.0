@@ -27,7 +27,11 @@ int CompleteStat(Mount& mount, struct stat& attr, const sdk::InodeAttributes* fi
     if (!s.ok()) return Errno(s);
     fields = &loaded;
   }
-  const auto& a = *fields;
+  ApplyFields(attr, *fields);
+  return 0;
+}
+
+void ApplyFields(struct stat& attr, const sdk::InodeAttributes& a) {
   if (attr.st_ino == FUSE_ROOT_ID) attr.st_mode = S_IFDIR | 0755;
   // FUSE serializes nlink as a uint32_t, including . and the parent edge.
   if (S_ISDIR(attr.st_mode)) attr.st_nlink = 2 + std::min<uint64_t>(a.subdirectories, UINT32_MAX - 2);
@@ -42,7 +46,6 @@ int CompleteStat(Mount& mount, struct stat& attr, const sdk::InodeAttributes* fi
         (changed.tv_sec == attr.st_ctim.tv_sec && changed.tv_nsec > attr.st_ctim.tv_nsec))
       attr.st_ctim = changed;
   }
-  return 0;
 }
 
 static int Millis(timespec ts, int64_t& out) {
@@ -99,6 +102,7 @@ static void GetXattr(fuse_req_t req, fuse_ino_t id, const char* name, size_t siz
 static void EditXattr(fuse_req_t req, Inode id, const char* name, std::string_view value, sdk::AttributeOp op) {
   if (!attributes::ValidName(name)) return (void)fuse_reply_err(req, EOPNOTSUPP);
   if (value.size() > attributes::kMaxBytes) return (void)fuse_reply_err(req, E2BIG);
+  if (int error = State(req).CheckEdit(id)) return (void)fuse_reply_err(req, error);
   sdk::AttributeChange change;
   change.op = op;
   change.name = name;
@@ -119,8 +123,8 @@ static void RemoveXattr(fuse_req_t req, fuse_ino_t id, const char* name) {
 }
 void InstallAttributes(fuse_lowlevel_ops& ops) {
   ops.getxattr = Request<GetXattr>::Run;
-  ops.setxattr = Request<SetXattr>::Run;
-  ops.removexattr = Request<RemoveXattr>::Run;
+  ops.setxattr = Request<SetXattr>::Change;
+  ops.removexattr = Request<RemoveXattr>::Change;
   ops.listxattr = Request<ListXattr>::Run;
 }
 }  // namespace neofs::mount

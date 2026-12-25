@@ -52,6 +52,8 @@ struct Telemetry {
     std::atomic<uint64_t> slow{0};    // Handlers taking at least 100 ms.
   };
   std::array<Counter, static_cast<size_t>(kLastOperation) + 1> rpc{};  // Zero is malformed or unknown.
+  std::atomic<uint64_t> stat_nodes{0};            // Rows in successful StatNode RPCs, including per-name errors.
+  std::atomic<uint64_t> closed_tokens{0};         // Acknowledged pins, counted individually for a batched close.
   std::atomic<int64_t> topology_ms{0};            // Last usable CO snapshot check, zero until checked, -1 on loss.
   std::atomic<uint64_t> topology_losses{0};       // Transitions into an unavailable CO view.
   std::atomic<uint64_t> maintenance_failures{0};  // Unsuccessful scheduled shard maintenance attempts.

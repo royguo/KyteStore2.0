@@ -19,6 +19,12 @@ static int Main(std::vector<std::string_view> args) {
                 "Allow local users past the mount-owner check. Linux enforces numeric UID, GID and mode bits.");
   registry.Bind("cache-extents", options.cache_extents, "reads",
                 "Reuse validated SDK extent maps between reads. Disable to ask the owner on every SDK read.");
+  uint32_t metadata_ms = LookupCache::kDefaultMs;
+  registry
+      .Bind("metadata-ttl-ms", metadata_ms, "filesystem",
+            "Maximum lifetime of positive file lookups and attributes on private writable mounts. Zero disables.")
+      .Range(0, LookupCache::kDefaultMs)
+      .Unit("ms");
   bool immutable_dataset = false;
   registry.Bind("immutable-dataset", immutable_dataset, "filesystem",
                 "Mount a published, unchanging dataset read-only and reuse names and attributes for 60 seconds.");
@@ -47,7 +53,7 @@ static int Main(std::vector<std::string_view> args) {
     if (mode == cfg::Action::Help)
       std::puts(
           "Usage: neofs_mount --coordinator=IP:PORT --cpus=N --memory-mib=N [--namespace=1] --mount-target=PATH\n"
-          "            [--immutable-dataset=true] [--allow-other=true]\n"
+          "            [--immutable-dataset=true] [--allow-other=true] [--metadata-ttl-ms=1000]\n"
           "Mount an existing filesystem in the foreground. Unmount with fusermount3 -u MOUNTPOINT.");
     std::fputs(cfg::Report(mode, registry.Rows()).c_str(), stdout);
     return 0;
@@ -88,7 +94,7 @@ static int Main(std::vector<std::string_view> args) {
                  kytestore_status_label(status.code), status.message.c_str());
     return 1;
   }
-  return Mount(client, immutable_dataset, allow_other).Run(path.c_str());
+  return Mount(client, immutable_dataset, allow_other, metadata_ms).Run(path.c_str());
 }
 }  // namespace neofs::mount
 

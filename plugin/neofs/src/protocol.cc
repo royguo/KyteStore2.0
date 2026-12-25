@@ -215,7 +215,10 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
     return {};
   }
   if (r.op == Op::StatNode) {
-    if (!r.batch.empty() || !r.Bytes().empty() || r.limit > kLookupDirectory || r.destination)
+    // Only path lookups can share a projection. A descriptor or a redirected
+    // inode has its own token, identity and failure boundary.
+    if ((!r.batch.empty() && (r.direct || r.batch.size() > BatchLimit(r.op))) || !r.Bytes().empty() ||
+        r.limit > kLookupDirectory || r.destination)
       return Error(KYTESTORE_INVALID_ARGUMENT);
     auto lookup = r;
     lookup.op = Op::Lookup;
@@ -343,14 +346,16 @@ Status Validate(const Request& r, uint16_t shard, uint16_t count) {
       return Error(KYTESTORE_INVALID_ARGUMENT);
     return {};
   }
-  if (r.op == Op::RenewFile && !r.batch.empty()) {
-    if (!r.direct || r.batch.size() > kMaxBatch || r.token || !r.name.empty() || r.destination || !heartbeat() ||
-        r.stripe_count)
+  if ((r.op == Op::RenewFile || r.op == Op::CloseFile) && !r.batch.empty()) {
+    const bool close = r.op == Op::CloseFile;
+    if (!r.direct || r.batch.size() > kMaxBatch || r.token || !r.name.empty() || r.destination || r.stripe_count ||
+        (close ? (r.limit || !r.Bytes().empty()) : !heartbeat()))
       return Error(KYTESTORE_INVALID_ARGUMENT);
     for (const auto& item : r.batch) {
       OpenToken key;
       if (!DecodeHandle(item.name, key) || !ValidHandle(key, count) || static_cast<uint16_t>(key.inode) != shard ||
-          (&item == &r.batch.front() && r.parent != key.inode) || !item.Bytes().empty())
+          (&item == &r.batch.front() && r.parent != key.inode) || !item.Bytes().empty() ||
+          (close && !IsReaderToken(key.token)))
         return Error(KYTESTORE_INVALID_ARGUMENT);
     }
     return {};
@@ -740,8 +745,34 @@ std::string EncodeReply(const Reply& r, kytestore_status_t status, bool reusable
   }
   return std::move(e.bytes);
 }
+size_t StatNodes(std::string_view stat_reply) {
+  // A scalar reply has one named entry. A batch has no entries or
+  // top-level payload, so the number of rows is at a fixed offset.
+  Decoder d(stat_reply);
+  if (d.U32() != kWire || d.U32() || d.U8()) return 0;
+  const auto entries = d.U32();
+  if (entries) return entries == 1 && d.Left() >= kResultHeaderBytes ? 1 : 0;
+  if (d.U32()) return 0;
+  const auto count = d.U16();
+  return count <= BatchLimit(Op::StatNode) && d.Left() >= count * kResultHeaderBytes ? count : 0;
+}
+size_t ClosedTokens(std::string_view close_reply) {
+  // The owner's CloseFile reply has no entries, top-level payload or
+  // per-token payload. A scalar close omits the entire row array.
+  Decoder d(close_reply);
+  if (d.U32() != kWire || d.U32() || d.U8() || d.U32() || d.U32()) return 0;
+  const auto count = d.U16();
+  if (!count) return d.Done() ? 1 : 0;
+  if (count > kMaxBatch || d.Left() != count * kResultHeaderBytes) return 0;
+  size_t closed = 0;
+  for (uint16_t i = 0; i < count; ++i) {
+    if (!d.U32()) ++closed;
+    d.Take(kResultHeaderBytes - sizeof(uint32_t));
+  }
+  return closed;
+}
 Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool ranges, bool allow_extents,
-                   uint32_t reader_proof) {
+                   uint32_t reader_proof, bool stat_nodes) {
   Decoder d(bytes);
   const auto wire = d.U32();
   const bool changes = wire == kChangeWire;
@@ -779,8 +810,12 @@ Status DecodeReply(std::string_view bytes, Reply& r, size_t max_items, bool rang
                           entry.modification_time_ms != -1)))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     auto contents = d.String(ranges ? kMaxRangeBytes : kMaxFileBytes);
-    if (!contents.empty() &&
-        (!entry.inode || entry.directory || (ranges ? entry.size < contents.size() : entry.size != contents.size())))
+    // A named StatNode batch carries one fixed header per local inode.
+    // Keep the ordinary file-size checks for every other operation.
+    if (stat_nodes) {
+      if ((!code && !entry.inode) || (code && !contents.empty())) return Error(KYTESTORE_PROTOCOL_ERROR);
+    } else if (!contents.empty() && (!entry.inode || entry.directory ||
+                                     (ranges ? entry.size < contents.size() : entry.size != contents.size())))
       return Error(KYTESTORE_PROTOCOL_ERROR);
     if (ranges && (returned += contents.size()) > kRangeReplyBytes) return Error(KYTESTORE_PROTOCOL_ERROR);
     r.results.push_back({code ? Error(code) : Status{}, std::move(entry), std::string(contents)});

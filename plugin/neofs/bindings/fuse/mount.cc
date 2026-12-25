@@ -16,8 +16,23 @@ void Mount::Remember(const FileInfo& info, Inode parent, const DirectoryHandle& 
   if (!inserted) {
     next.lookups += it->second.lookups;
     next.pages = it->second.pages;
+    next.readers = it->second.readers;
     it->second = std::move(next);
   }
+}
+// SETATTR and SETXATTR can operate by inode alone, without passing
+// through OPEN. A name hint cannot authorize changes to a moved file.
+// Live descriptions keep their own identity even after the last unlink.
+int Mount::CheckEdit(Inode id) {
+  auto it = nodes.find(id);
+  if (it == nodes.end() || !it->second.cached_lookup || it->second.readers || writers.Contains(id)) return 0;
+  auto& node = it->second;
+  FileInfo current;
+  auto status = client.Stat(node.parent, node.name, current);
+  if (!status.ok()) return sdk::posix::Errno(status);
+  if (current.inode != id) return ESTALE;
+  node.cached_lookup = false;
+  return 0;
 }
 void Mount::Forget(Inode id, uint64_t count) {
   auto it = nodes.find(id);
@@ -87,6 +102,8 @@ int Mount::Run(const char* path) {
           std::fprintf(stderr, "NeoFS mount cache_reuse=%llu cache_cold=%llu fuse_reads=%llu fuse_read_bytes=%llu\n",
                        (unsigned long long)reuse, (unsigned long long)cold, (unsigned long long)read_calls,
                        (unsigned long long)read_bytes);
+          std::fprintf(stderr, "NeoFS mount name_hits=%llu attr_hits=%llu open_revalidations=%llu\n",
+                       (unsigned long long)name_hits, (unsigned long long)attr_hits, (unsigned long long)revalidations);
           fuse_session_unmount(session);
           if (rc == 0 || rc == SIGINT || rc == SIGTERM) result = 0;
         }

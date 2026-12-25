@@ -13,6 +13,7 @@
 #include "codec.h"
 #include "components/admission.h"
 #include "components/batch_index.h"
+#include "components/overlap.h"
 #include "components/peer_call.h"
 #include "components/runtime_call.h"
 #include "components/runtime_mutex.h"
@@ -33,6 +34,7 @@
 #include "sdk/lease/client_tokens.h"
 #include "sdk/rpc/dispatch.h"
 #include "sdk/rpc/space_query.h"
+#include "sdk/rpc/stat_window.h"
 
 namespace neofs::sdk::internal {
 class InodeClient::Impl : public ReadTransport {
@@ -63,8 +65,10 @@ class InodeClient::Impl : public ReadTransport {
   ShardRoutes routes{peer};                         // Same placement policy as the NM, including temporary owners.
   mutable DataReader data;                          // Releases cached readers before the Blob SDK.
 
-  std::unique_ptr<DataWriter> writer;    // Drained before peer and Blob shutdown.
-  mutable internal::Dispatcher batches;  // Drains before peer teardown.
+  std::unique_ptr<DataWriter> writer;            // Drained before peer and Blob shutdown.
+  mutable components::Overlap<64> stat_readers;  // Only contended StatNode calls need scheduling.
+  mutable StatWindow stat_window;                // Unsent projections, never handles or mutations.
+  mutable internal::Dispatcher batches;          // Drains before peer teardown.
 
   std::unique_ptr<ClientTokens> tokens;         // Stop renewal before draining the shared dispatcher.
   static constexpr uint64_t kCallBytes = kMiB;  // Wire buffers and bookkeeping for one active caller.
@@ -577,7 +581,7 @@ class InodeClient::Impl : public ReadTransport {
                       op == Op::PublishData ? kCreateItems
                       : batch               ? BatchLimit(op)
                                             : 0,
-                      op == Op::ReadRanges, locate);
+                      op == Op::ReadRanges, locate, 0, op == Op::StatNode);
     if (request && !ticket.hit) tokens->Opens().ObserveReply(*request, s.code, result);
     if (!read) tokens->Edited(shard, op, edit, s.ok());
     response = {};
@@ -762,6 +766,22 @@ class InodeClient::Impl : public ReadTransport {
   }
   Status Walk(Inode dir, std::optional<uint16_t> requested, std::string_view cursor, uint32_t limit, Listing& out,
               std::vector<std::optional<sdk::InodeAttributes>>* headers = nullptr) const;
+  Status Stat(uint16_t shard, const Request& point, Reply& reply) const {
+    const auto limit = std::min(RpcItems(Op::Lookup), BatchLimit(Op::StatNode));
+    auto active = stat_readers.Track(shard);
+    if (active.Shared() && limit > 1) {
+      auto slot = stat_window.Start(shard, point, limit, runtime, [this](uint16_t owner, const Request& r, Reply& out) {
+        return Send(owner, Op::StatNode, true, EncodeForShard(owner, r), out, &r);
+      });
+      if (auto status = slot.Finish(reply)) {
+        // Each caller follows its own foreign binding. A slow, failed or
+        // redirected inode owner cannot delay unrelated successful rows.
+        return status->ok() ? Resolve(shard, point, reply) : std::move(*status);
+      }
+    }
+    return Call(shard, point, reply);
+  }
+
   struct ComponentArgs {
     Op op;                      // Operation for a single directory component.
     Inode parent;               // Source directory.
@@ -788,7 +808,7 @@ class InodeClient::Impl : public ReadTransport {
     r.limit = length;
     Reply reply;
     const auto shard = Route(r.parent, r.name, options.shard_count);
-    auto s = Call(shard, r, reply, false, false, opening);
+    auto s = op == Op::StatNode ? Stat(shard, r, reply) : Call(shard, r, reply, false, false, opening);
     if (!s.ok()) return s;
     if (opening && (!reply.entries.empty() || reply.more || !reply.results.empty()))
       return Error(KYTESTORE_OUTCOME_UNKNOWN);
@@ -1310,6 +1330,9 @@ Status InodeClient::RenewFile(OpenToken h) const {
 Status InodeClient::Flush(OpenToken h) const {
   if (!impl_) return Error(KYTESTORE_CLOSED);
   return h.token & kSingleWriterToken ? impl_->writer->Flush(static_cast<uint16_t>(h.inode), h) : Status{};
+}
+bool InodeClient::ReleaseReader(OpenToken h) const {
+  return impl_ && ValidHandle(h, impl_->options.shard_count) && impl_->tokens->ReleaseReader(h);
 }
 Status InodeClient::CloseFile(OpenToken h) const {
   return impl_ ? impl_->Handle(h, {Op::CloseFile}) : Error(KYTESTORE_CLOSED);

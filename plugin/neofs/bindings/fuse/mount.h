@@ -7,6 +7,7 @@
 #include "adapters/posix/writers.h"
 #include "cached_pages.h"
 #include "locks.h"
+#include "lookup_cache.h"
 #include "metadata_window.h"
 #include "neofs/posix/file.h"
 #include "read_window.h"
@@ -22,12 +23,14 @@ using sdk::posix::File;
 // directory handles are stable across parent renames. Recheck the inode
 // before using a name. Never reconstruct a path from kernel dentries.
 struct Node {
-  DirectoryHandle parent;     // Containing directory, unused for the root.
-  DirectoryHandle directory;  // Child directory for relative operations, empty for regular files.
-  Inode parent_id;            // Value reported for "..".
-  std::string name;           // Last observed binding under parent.
-  uint64_t lookups;           // Successful entry/create replies minus FORGET counts.
-  CachedPages pages{};        // Lives until the kernel forgets this inode.
+  DirectoryHandle parent;      // Containing directory, unused for the root.
+  DirectoryHandle directory;   // Child directory for relative operations, empty for regular files.
+  Inode parent_id;             // Value reported for "..".
+  std::string name;            // Last observed binding under parent.
+  uint64_t lookups;            // Successful entry/create replies minus FORGET counts.
+  uint64_t readers = 0;        // Linux GETATTR can omit fh for fstat. Do not reuse a name while a reader is pinned.
+  bool cached_lookup = false;  // Last LOOKUP used a positive name hint. Validate before accepting OPEN.
+  CachedPages pages{};         // Lives until the kernel forgets this inode.
 };
 
 struct OpenFile final : File {
@@ -35,6 +38,7 @@ struct OpenFile final : File {
   using File::File;
   using File::Runtime;
   using File::SubmitWrite;
+  using File::TryReleaseReader;
   bool first_read = true;       // Only the first READ can confirm a cold open.
   ReadWindow::Count pending{};  // Stable until RELEASE drains the replies for this file.
   // RELEASE may run after close(2) returned, and Linux ignores its status.
@@ -70,10 +74,12 @@ struct Directory {
 // SDK network IO and lease renewal run on the SDK's existing runtime.
 class Mount {
  public:
-  explicit Mount(sdk::Client& client, bool immutable = false, bool other_users = false)
+  explicit Mount(sdk::Client& client, bool immutable = false, bool other_users = false,
+                 uint32_t ttl_ms = LookupCache::kDefaultMs)
       : client(client),
         other_users(other_users),
         immutable(immutable),
+        names(immutable || other_users ? 0 : ttl_ms),
         writers(client),
         writes(client.GetClientStats()),
         reads(client.GetClientStats()),
@@ -91,12 +97,17 @@ class Mount {
   void Remember(const FileInfo& info, Inode parent, const DirectoryHandle& directory,
                 const DirectoryHandle& containing);
   void Forget(Inode id, uint64_t count);
+  int CheckEdit(Inode id);
   sdk::Client& client;
   std::unordered_map<Inode, Node> nodes;
   bool inode_attributes = false;  // Volume understands the optional per-inode attributes.
   const bool other_users;         // Explicit Linux allow_other. Kernel mode checks remain mandatory.
-  const bool immutable;  // Caller guarantees all publishers leave this dataset unchanged. Forces a read-only mount.
-  Locks locks;           // POSIX close tracking and deferred blocking syscalls.
+  const bool immutable;    // Caller guarantees all publishers leave this dataset unchanged. Forces a read-only mount.
+  LookupCache names;       // No mutable name hints on multi-user mounts.
+  uint64_t attr_hits = 0;  // Duplicate GETATTRs answered from the same name observation.
+  uint64_t name_hits = 0;  // Successful positive LOOKUPs answered on the dispatcher.
+  uint64_t revalidations = 0;       // OPENs requiring a fresh Linux path walk.
+  Locks locks;                      // POSIX close tracking and deferred blocking syscalls.
   sdk::posix::WriterTable writers;  // One data lease per writable inode, outlives all open descriptions.
   WriteWindow writes;               // Distinct inodes can publish concurrently on the shared runtime.
   ReadWindow reads;                 // Admission and shutdown barrier shared by all open files.

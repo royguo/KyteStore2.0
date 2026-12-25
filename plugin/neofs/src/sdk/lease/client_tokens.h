@@ -5,6 +5,7 @@
 #include "format/open_layout.h"
 #include "kytestore/cpp/runtime.h"
 #include "sdk/io/extent_cache.h"
+#include "sdk/lease/reader_releases.h"
 #include "shard_routes.h"
 
 namespace neofs::sdk::internal {
@@ -23,7 +24,9 @@ class ClientTokens {
                  TokenRenewal::Milliseconds(kFileLeaseMs / 3), std::move(dispatch), TokenRenewal::kPoll,
                  [cache = enabled_ ? cache_ : nullptr](OpenToken key) {
                    if (cache) cache->Release(key);
-                 }) {}
+                 }),
+        releases_(runtime, [this](uint16_t shard, auto handles) { return CloseReaders(shard, handles); }) {}
+  bool ReleaseReader(OpenToken key) { return releases_.Submit(key); }
   TokenRenewal& Opens() { return renewal_; }
   bool Live(OpenToken key) const { return renewal_.Live(key); }
   Status Start() { return renewal_.Start(runtime_); }
@@ -57,6 +60,7 @@ class ClientTokens {
   void Statistics(ClientStats& out) const;
 
  private:
+  Status CloseReaders(uint16_t shard, std::span<const OpenToken>);
   Status Sync(uint16_t shard, std::span<const OpenToken>, std::span<kytestore_status_t>);
   const kytestore::BlobSdkRuntime& runtime_;  // Renewal slices can execute on the shared pool.
   kytestore::PeerConnection& peer_;           // Borrowed from the enclosing SDK.
@@ -67,5 +71,6 @@ class ClientTokens {
   std::atomic<uint64_t> renewal_batches_{0};  // Attempts carrying descriptor tokens.
   std::atomic<uint64_t> failures_{0};         // Failed exchanges, excluding per-file results.
   TokenRenewal renewal_;                      // Joined before the grants, counters and peer disappear.
+  ReaderReleases releases_;                   // Drain background closes before releasing the peer.
 };
 }  // namespace neofs::sdk::internal
