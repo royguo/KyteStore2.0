@@ -41,6 +41,9 @@ def exercise(args, work):
         stack.callback(cluster.close)
         cluster.bootstrap()
         budget = ["--cpus=2" if args.limited else "--cpus=4", "--memory-mib=1024"]
+        if args.fuse_coherence:
+            from fuse_coherence import exercise_fuse
+            return exercise_fuse(args, stack, work, env, cluster, budget, stop)
         if args.transactions:
             from transaction_recovery import exercise_transactions
             return exercise_transactions(args, stack, work, env, cluster, budget, stop)
@@ -409,6 +412,8 @@ def main():
                         help="retry transient reads in the test application for up to 15 seconds")
     parser.add_argument("--transactions", choices=("slot", "handoff", "visibility", "acknowledged"),
                         help="isolate an edit participant or crash the coordinator during cross-shard edits")
+    parser.add_argument("--fuse-coherence", action="store_true",
+                        help="two live Linux mounts across failover and a cold NM restart")
     parser.add_argument("--shard-handoff", action="store_true",
                         help="withdraw one position on two live NMs, verify cold takeover and preferred handback")
     parser.add_argument("--shard-isolation", action="store_true",
@@ -434,7 +439,7 @@ def main():
     if args.discard_gc:
         args.segment_bytes = 64 << 20
     dedicated = (args.discard_gc, args.transactions, args.read_failover, args.shard_handoff, args.shard_isolation,
-                 args.writer_rounds, args.stream_rounds)
+                 args.writer_rounds, args.stream_rounds, args.fuse_coherence)
     if sum(map(bool, dedicated)) > 1:
         parser.error("choose one dedicated fault scenario")
     if not 0 <= args.writer_rounds <= 16 or (args.writer_rounds and

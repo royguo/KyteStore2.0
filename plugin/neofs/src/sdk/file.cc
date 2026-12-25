@@ -116,8 +116,8 @@ Status Client::OpenAppend(std::string_view path, FileHandle& out, WriterMode mod
   return OpenAt(leaf.parent, leaf.name, out, {.access = FileAccess::kWriteOnly, .append = true, .writer_mode = mode},
                 OpenMode::Append);
 }
-Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options,
-                      OpenMode mode) const {
+Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& out, OpenOptions options, OpenMode mode,
+                      ReaderProof* revision) const {
   if (!ValidOpenOptions(options)) return Error(KYTESTORE_INVALID_ARGUMENT);
   return impl_->At(parent, [&](Inode id) {
     // Allocate the cursor before the mutation. Publish it to the caller
@@ -125,7 +125,7 @@ Status Client::OpenAt(DirectoryRef parent, std::string_view name, FileHandle& ou
     auto state = std::make_shared<FileHandle::State>(impl_->info, options);
     const auto sent = std::chrono::steady_clock::now();
     auto s = impl_->ops.OpenFile(id, name, state->file->key, options, mode == OpenMode::Replace,
-                                 mode == OpenMode::Append ? &state->file->position : nullptr);
+                                 mode == OpenMode::Append ? &state->file->position : nullptr, revision);
     if (!s.ok()) return s;
     state->file->renewal = impl_->ops.Track(state->file->key, sent);
     out.inode = state->file->key.inode;

@@ -2249,7 +2249,9 @@ static void ReaderWindow() {
   for (size_t i = 0; i < 1500; ++i) {
     auto id = Inode(1 + rng() % 220) << 16;
     log.push_back(id);
+    auto prior_file = history.FileRevision(id);
     commit({&id, 1});
+    CHECK(history.FileRevision(id) != prior_file);
     auto length = 1 + rng() % std::min<size_t>(log.size(), 300);
     std::set<Inode> expected(log.end() - length, log.end());
     auto frame = history.Reply(start + log.size() - length);
@@ -2262,6 +2264,90 @@ static void ReaderWindow() {
       CHECK(std::set<Inode>(actual.Files().begin(), actual.Files().end()) == expected);
     }
   }
+}
+
+static void ReopenRevision() {
+  const uint32_t flags = kOpenReader | kOpenRevision;
+  for (bool direct : {false, true}) {
+    CHECK(ValidOpenFlags(flags, direct));
+    for (auto bad : {kOpenRevision, flags | kOpenReplace, flags | kOpenCreate, flags | kOpenSingleWriter,
+                     flags | kOpenAtEnd, flags | kOpenTruncate})
+      CHECK(!ValidOpenFlags(bad, direct));
+  }
+  // No missed invalidation over a partially evicted group, a history
+  // overflow, or a new owner whose confirmed byte offset happens to match.
+  ReaderHistory history;
+  const Inode a = 1ull << 16, b = 2ull << 16;
+  history.Reset({0, 1, 2, 1});
+  auto first = history.FileRevision(a);
+  history.Commit({0, 1, 2, 2}, {&b, 1});
+  CHECK(first == history.FileRevision(a));
+  for (uint64_t j = 1; j < ChangedInodes::kLimit + 4; ++j) {
+    Inode id = j << 16;
+    history.Commit({0, 1, 2, 2 + j}, {&id, 1});
+    CHECK(first != history.FileRevision(a));
+  }
+  auto before = history.FileRevision(a);
+  history.Commit({0, 1, 2, 500}, {});
+  CHECK(before != history.FileRevision(a));
+  before = history.FileRevision(a);
+  history.Reset({0, 1, 3, 500});
+  CHECK(before != history.FileRevision(a));
+
+  Memory disk;
+  Service owner({}, disk);
+  OK(owner.Start(1, {}));
+  Call(owner, {Op::Create, kRoot, "a", 0, "old"});
+  Call(owner, {Op::Create, kRoot, "b", 0, "old"});
+  auto open = [&](Service& service) {
+    auto data = Call(service, {Op::OpenFile, kRoot, "a", 0, {}, flags}).data;
+    ReaderProof proof;
+    OpenToken h;
+    CHECK(data.size() == 16 + kReaderProofBytes);
+    CHECK(proof.Decode(std::string_view(data).substr(16)));
+    CHECK(DecodeHandle(std::string_view(data).substr(0, 16), h));
+    CHECK((h.token & kReadOnlyPin) && proof.shard == static_cast<uint16_t>(h.inode));
+    OpenToken result;
+    ReaderProof stamp;
+    auto decode = [&](std::string_view raw) { return DecodeOpenReply(raw, 2, flags, result, nullptr, &stamp); };
+    for (size_t i = 0; i < data.size(); ++i) CHECK(!decode(std::string_view(data).substr(0, i)));
+    CHECK(!decode(data + "x"));
+    CHECK(!decode(EncodeHandle({h.inode, 1}) + data.substr(16)));
+    CHECK(!decode(EncodeHandle({h.inode ^ 1, h.token}) + data.substr(16)));
+    CHECK(!decode(data.substr(0, 16) + std::string(kReaderProofBytes, 0)));
+    CHECK(!DecodeOpenReply(data, 2, kOpenReader, result));
+    CHECK(!result.inode && !stamp.end);
+    CHECK(decode(data) && stamp == proof && result.inode == h.inode && result.token == h.token);
+    Request close{Op::CloseFile, h.inode, "_"};
+    close.direct = true;
+    close.token = h.token;
+    Call(service, close);
+    return proof;
+  };
+  auto write = [&](std::string name) {
+    OpenToken writer;
+    CHECK(DecodeHandle(Call(owner, {Op::OpenFile, kRoot, name}).data, writer));
+    Request edit{Op::PWrite, writer.inode, "_", 0, "new"};
+    edit.direct = true;
+    edit.token = writer.token;
+    Call(owner, edit);
+  };
+  auto old = open(owner);
+  CHECK(open(owner) == old);
+  write("b");
+  CHECK(open(owner) == old);
+  write("a");
+  auto updated = open(owner);
+  CHECK(updated != old && updated == open(owner));
+  disk.faults.append_error = Error(KYTESTORE_CLOSED);
+  Call(owner, {Op::OpenFile, kRoot, "a", 0, {}, flags}, KYTESTORE_OUTCOME_UNKNOWN);
+  auto recovered = open(owner);
+  CHECK(!recovered.SameHead(updated));
+  owner.Stop();
+  Service successor({}, disk);
+  OK(successor.Start(2, {}));
+  CHECK(!open(successor).SameHead(recovered));
+  CHECK(Call(successor, {Op::Read, kRoot, "a"}).data == "new");
 }
 
 static Config CleanerConfig() {
@@ -2484,6 +2570,7 @@ static void TokenHeartbeat() {
 int main() {
   using namespace neofs::test;
   ReaderWindow();
+  ReopenRevision();
   CleanerReaderProof();
   CleanerWalNoSpace();
   TokenHeartbeat();

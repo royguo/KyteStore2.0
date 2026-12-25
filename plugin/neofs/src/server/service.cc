@@ -298,7 +298,19 @@ void Service::Run(Job** jobs, size_t n) noexcept {
         auto& job = *jobs[i];
         if (job.code) continue;
         const auto& r = job.request;
-        if (r.reusable && !job.reply.extents.empty())
+        // A redirected name returns an entry only. The remote inode owner
+        // stamps the granted handle with its own committed history.
+        if (r.op == Op::OpenFile && (r.limit & kOpenRevision) && job.reply.entries.empty()) {
+          OpenToken key;
+          if (!DecodeHandle(job.reply.data, key) || static_cast<uint16_t>(key.inode) != shard_) {
+            job.code = KYTESTORE_OUTCOME_UNKNOWN;
+            continue;
+          }
+          Encoder e;
+          e.bytes = std::move(job.reply.data);
+          readers_.FileRevision(key.inode).Encode(e);
+          job.reply.data = std::move(e.bytes);
+        } else if (r.reusable && !job.reply.extents.empty())
           job.reply.mapping_proof = readers_.Reply(r.reader_base);
         else if (r.op == Op::SyncTokens || (r.op == Op::RenewFile && !r.batch.empty() && r.limit))
           job.reply.data = readers_.Reply(r.limit == kRenewChanges ? r.Bytes() : std::string_view{});

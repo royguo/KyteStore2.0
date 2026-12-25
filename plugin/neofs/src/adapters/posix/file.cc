@@ -56,9 +56,14 @@ int File::Create(const DirectoryHandle& parent, std::string_view name, int flags
 int File::Open(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags) {
   return expected ? Acquire(parent, name, expected, flags) : EINVAL;
 }
-int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags) {
+int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode expected, int flags,
+                  ReaderProof* revision) {
   if (handle_.inode) return EBADF;
   OpenOptions options;
+  // Shared writers publish each successful append or positioned write before
+  // returning. FUSE close must not depend on the later RELEASE callback to
+  // make data visible to a different mount.
+  options.writer_mode = WriterMode::kShared;
   switch (flags & O_ACCMODE) {
     case O_RDONLY:
       options.access = FileAccess::kReadOnly;
@@ -75,7 +80,7 @@ int File::Acquire(const DirectoryHandle& parent, std::string_view name, Inode ex
   options.create = options.exclusive = !expected;
   // Never send O_TRUNC with a name-based open. A concurrent rename could
   // otherwise truncate an unrelated replacement between lookup and open.
-  auto status = client_.OpenFile(parent, name, handle_, options);
+  auto status = client_.OpenAt(parent, name, handle_, options, Client::OpenMode::Standard, revision);
   if (!status.ok()) return Errno(status);
   flags_ = flags;
   if (!expected) return 0;

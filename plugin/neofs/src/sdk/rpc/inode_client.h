@@ -15,6 +15,7 @@ class Admission;
 namespace neofs {
 struct Reply;
 struct Request;
+struct ReaderProof;
 struct WriterLease;
 }  // namespace neofs
 namespace neofs::sdk::internal {
@@ -59,7 +60,7 @@ class InodeClient {
   Status GetWriterLease(Inode parent, std::string_view name, WriterLease& out) const;
   Status RecoverLease(Inode parent, std::string_view name, Inode inode, uint64_t grant) const;
   Status OpenFile(Inode parent, std::string_view name, OpenToken& out, OpenOptions options = {}, bool replace = false,
-                  uint64_t* eof = nullptr) const;
+                  uint64_t* eof = nullptr, ReaderProof* revision = nullptr) const;
   Status SeekExtent(OpenToken handle, uint64_t offset, SeekWhence whence, uint64_t& result) const;
   Status FStat(OpenToken handle, FileInfo& out) const;
   Status RenewFile(OpenToken handle) const;

@@ -183,15 +183,29 @@ Expect two lines, `NeoFS` and `append`. On volumes formatted before symbolic lin
 
 Use a trusted namespace. An absolute link can point outside the mount. Prefer relative links for datasets mounted in different locations. New filesystems record support for symbolic links in the superblock. Upgrade the NM, SDK and offline tools together. Older binaries reject this feature flag. Existing volumes keep their format and reject link creation with `EOPNOTSUPP`.
 
+### Page cache and visibility
+
+The ordinary read/write mount supports read-only shared `mmap`, private mappings and normal file IO without a mode switch. Linux manages file pages outside the SDK memory budget. Ordinary writes go through to the SDK before acknowledgement. Kernel writeback and the SDK extent cache stay off. Reads on read-only descriptors use the SDK's bounded asynchronous queue on a page miss.
+
+| Operation | What the application can rely on |
+| --- | --- |
+| Write, then read on the same mount | After a successful write, a later read of the same inode sees the update, including through a shared read-only mapping. Coordinate overlapping IO. A large write can span several 256 KiB requests. |
+| Publish to a different mount | Check the results of writes and of `close`, `fsync` or `fdatasync`. After a successful barrier, open the file on the other mount to see the published bytes and length. Check every result, including close after a failed write. |
+| Existing FD or mapping on a different mount | Reopen and remap before consuming a new version. An old mapping has neither a live-update guarantee nor snapshot isolation. Concurrent truncate can raise `SIGBUS` on a later page fault beyond EOF. |
+| Replace by rename | Existing descriptions and mappings keep the old inode. An open by name after replacement resolves the new inode. A racing lookup can fail with `ESTALE`. |
+| NM unavailable or changing owners | A new open must reach the owner and can fail. Retry the open after recovery. Never treat an IO error as EOF or replay an uncertain write blindly. |
+
+The default mount revalidates names and attributes without a TTL. On a read-only open, the NM returns a revision with the handle. The mount permits page reuse only for the same inode with a matching revision. A change of metadata head, an uncovered change history or a different file revision forces a cold open. A hot in-range read needs no extra version RPC. Upgrade NM processes before deploying the new mount. Older NMs can reject the revision request. The persistent filesystem format is unchanged.
+
+On unmount, `cache_reuse` counts opens allowed to keep pages and `cache_cold` counts opens requiring fresh pages. These are open decisions, independent of page residency. `fuse_reads` and `fuse_read_bytes` count kernel read requests and requested bytes including readahead and page faults. Check these alongside read concurrency, grouped reads, queue rejections, lookups and attribute requests.
+
 ### Training datasets and checkpoints
 
-For changing files, keep the default mount. The kernel revalidates names and attributes on access. A single dispatcher owns the file and directory handles. Reads on read-only descriptors can run concurrently in the SDK and complete out of order, including reads on the same open file. IO on writable descriptors stays ordered. The client drains outstanding reads before closing their handles or destroying the mount.
+For example, read an existing NumPy dataset with `np.load(path, mmap_mode="r")` or use `torch.load(path, mmap=True, weights_only=True)` on a PyTorch checkpoint. For distributed checkpoints use TCP rendezvous. To publish a checkpoint, sync and close a temporary file, check both results, rename it and sync the parent directory. Reopen the published name on each consumer.
 
-For a published dataset with no concurrent modifications, add `--immutable-dataset=true` to the mount command. Linux enforces read-only access through this mount. On kernels supporting `readdirplus`, directory scans supply names, types and attributes together. Linux can reuse these entries for up to 60 seconds. Changes from other clients may be hidden for that interval. Use a separate default mount for checkpoint writes. On unmount, check the reported read concurrency, grouped reads, queue rejections, `readdirplus` entries, lookups and attribute requests.
+For a dataset that all publishers leave unchanged, `--immutable-dataset=true` optionally forces a read-only mount, allows unconditional page reuse and lets Linux reuse names and attributes for up to 60 seconds. On kernels supporting `readdirplus`, directory scans supply names, types and attributes together. This optimization opts out of close-to-open revalidation. Keep the default for changing files.
 
-For PyTorch distributed checkpoints use TCP rendezvous. A lock-based `file://` rendezvous cannot rely on this mount. To publish a checkpoint, sync and close a temporary file, check both results, rename it and sync the parent directory. Coordinate writers with readers. A large write can span multiple 256 KiB requests.
-
-The mount uses direct IO without kernel writeback or SDK extent caching. This single-user client exposes owner-only access to regular files and directories. Hard-link creation through FUSE, permission changes, extended attributes and shared writable mappings remain unsupported. See [POSIX compatibility](../../plugin/neofs/README.md#posix-compatibility).
+This single-user client exposes owner-only access. Hard-link creation through FUSE, permission changes, extended attributes, file locks and shared writable mappings remain unsupported. A writable shared mapping may initially succeed on an `O_RDWR` descriptor. The mount can reject a later writeback and the dirty bytes can be visible locally. Use `write` or `pwrite` for changes. See [POSIX compatibility](../../plugin/neofs/README.md#posix-compatibility).
 
 ## Use the HDFS adapter
 

@@ -77,6 +77,10 @@ static void Seed(Client& client) {
   OK(client.PRead(root, same, 0, data.size(), target));
   CHECK(target == data);
   OK(client.Unlink(root, same));
+  // FUSE can use hard links created by the native SDK. Make the alternate
+  // name route to a different shard from the inode for close-to-open tests.
+  OK(client.CreateFile(root, "old-link", info, "hard-linked"));
+  OK(client.Link(root, "old-link", root, dest));
   OK(client.MkdirAll("/input"));
   OK(client.Stat(root, "input", info, dir));
   CHECK(info.directory);
@@ -124,6 +128,17 @@ static void Seed(Client& client) {
   CHECK(file.Write(0, "") == 0);
   CHECK(file.Sync(true) == 0);
   CHECK(file.Close() == 0);
+}
+
+// Equal mtime and equal length must never authorize reuse after an overwrite.
+static void Rewrite(const std::string& path) {
+  int fd = open(path.c_str(), O_RDWR);
+  CHECK(fd >= 0);
+  struct stat attr {};
+  CHECK(fstat(fd, &attr) == 0);
+  const timespec times[] = {{0, UTIME_OMIT}, attr.st_mtim};
+  CHECK(pwrite(fd, "UPDATE", 6, 4093) == 6);
+  CHECK(futimens(fd, times) == 0 && close(fd) == 0);
 }
 
 // Exercise both an open directory and two live open inodes across name changes.
@@ -365,6 +380,10 @@ int main(int argc, char** argv) {
   using namespace neofs::test;
   CHECK(argc == 3);
   std::string_view action(argv[1]);
+  if (action == "rewrite") {
+    Rewrite(argv[2]);
+    return 0;
+  }
   if (action == "immutable") {
     Immutable(argv[2]);
     return 0;

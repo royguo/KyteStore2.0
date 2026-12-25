@@ -17,6 +17,7 @@ void Mount::Remember(const FileInfo& info, Inode parent, const DirectoryHandle& 
   auto [it, inserted] = nodes.try_emplace(info.inode, std::move(next));
   if (!inserted) {
     next.lookups += it->second.lookups;
+    next.pages = it->second.pages;
     it->second = std::move(next);
   }
 }
@@ -50,7 +51,8 @@ int Mount::Run(const char* path) {
     if (auto* session = fuse_session_new(&args, &ops, sizeof(ops), this)) {
       if (fuse_set_signal_handlers(session) == 0) {
         if (fuse_session_mount(session, path) == 0) {
-          std::fprintf(stderr, "NeoFS mounted at %s (foreground, direct IO)\n", path);
+          std::fprintf(stderr, "NeoFS mounted at %s (foreground, page cache, %s)\n", path,
+                       immutable ? "read-only" : "write-through");
           const int rc = fuse_session_loop(session);
           // SDK completions still own fuse_req_t and issue exactly one reply,
           // even when the connection closes before the read finishes.
@@ -63,6 +65,9 @@ int Mount::Run(const char* path) {
                        (unsigned long long)stats.read_groups, (unsigned long long)stats.queue_rejected);
           std::fprintf(stderr, "NeoFS mount readdirplus_entries=%llu lookup=%llu getattr=%llu\n",
                        (unsigned long long)plus_entries, (unsigned long long)lookups, (unsigned long long)getattr);
+          std::fprintf(stderr, "NeoFS mount cache_reuse=%llu cache_cold=%llu fuse_reads=%llu fuse_read_bytes=%llu\n",
+                       (unsigned long long)reuse, (unsigned long long)cold, (unsigned long long)read_calls,
+                       (unsigned long long)read_bytes);
           fuse_session_unmount(session);
           if (rc == 0 || rc == SIGINT || rc == SIGTERM) result = 0;
         }

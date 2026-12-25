@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from filelock import FileLock
+import numpy as np
 from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -51,6 +52,7 @@ def locks(a, b):
 
 
 def checkpoints(a, b, weight):
+    prior = None
     for step in (1, 2):
         with (a / "checkpoint.partial").open("wb") as f:
             torch.save({"step": step, "w": weight + step}, f)
@@ -64,10 +66,35 @@ def checkpoints(a, b, weight):
             os.close(directory)
         saved = torch.load(b / "current.pt", map_location="cpu", weights_only=True)
         assert saved["step"] == step and torch.equal(saved["w"], weight + step)
+        mapped = torch.load(b / "current.pt", map_location="cpu", weights_only=True, mmap=True)
+        assert torch.equal(mapped["w"], saved["w"])
+        if prior is not None:
+            assert torch.equal(prior["w"], weight + step - 1)
+        prior = mapped
     save_file({"w": weight}, str(a / "model.safetensors"))
     with safe_open(b / "model.safetensors", framework="pt", device="cpu") as f:
         assert torch.equal(f.get_slice("w")[221:456], weight[221:456])
-    print("TEST checkpoint replace, reload and safetensors slice PASS", flush=True)
+    print("TEST checkpoint replace, reload, torch.load mmap and safetensors slice PASS", flush=True)
+
+
+def mapped_dataset(a, b):
+    # NumPy uses MAP_SHARED on a read-only descriptor. Keep the previous
+    # mapping live while the producer publishes a new equal-sized dataset.
+    pinned = None
+    for generation in range(3):
+        expected = np.arange(65536, dtype=np.int64).reshape(256, 256) + generation
+        np.save(a / "samples.npy", expected)
+        current = np.load(b / "samples.npy", mmap_mode="r")
+        assert isinstance(current, np.memmap) and not current.flags.writeable
+        if pinned is not None:
+            assert pinned.shape == current.shape
+        assert np.array_equal(current, expected)
+        pinned = current
+        # Only copy each minibatch. Workers fault the source mapping independently.
+        loader = DataLoader(current, batch_size=32, num_workers=2, multiprocessing_context="fork",
+                            collate_fn=np.stack, timeout=60)
+        assert np.array_equal(np.concatenate(list(loader)), expected)
+    print("TEST NumPy read-only mmap and DataLoader, three generations PASS", flush=True)
 
 
 def images(a, b):
@@ -148,5 +175,6 @@ if __name__ == "__main__":
         tensor = torch.arange(131072, dtype=torch.float32).reshape(512, 256)
         locks(producer, consumer)
         checkpoints(producer, consumer, tensor)
+        mapped_dataset(producer, consumer)
         images(producer, consumer)
         distributed(producer, consumer, tensor)

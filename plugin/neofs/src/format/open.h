@@ -22,9 +22,12 @@ inline constexpr uint32_t kOpenAtEnd = 1u << 4;
 // The name owner must preserve the lease mode across inode redirects.
 inline constexpr uint32_t kOpenReader = 1u << 5;
 inline constexpr uint32_t kOpenSingleWriter = 1u << 6;
+// Read-only reopen. The inode owner appends a fixed-size page-cache
+// revision to the handle only after the FIFO group has committed.
+inline constexpr uint32_t kOpenRevision = 1u << 7;
 inline constexpr uint32_t kOpenLeaseMask = kOpenReader | kOpenSingleWriter;
 inline constexpr uint32_t kOpenMask =
-    kOpenCreate | kOpenExclusive | kOpenTruncate | kOpenReplace | kOpenAtEnd | kOpenLeaseMask;
+    kOpenCreate | kOpenExclusive | kOpenTruncate | kOpenReplace | kOpenAtEnd | kOpenLeaseMask | kOpenRevision;
 
 // The existing 64-bit opaque token reserves zero for uploads. Sequences use
 // only 47 bits. Untagged tokens, including older opens, are shared writers.
@@ -38,6 +41,7 @@ inline uint64_t LeaseTag(uint32_t flags) {
   return flags & kOpenSingleWriter ? kSingleWriterToken : 0;
 }
 inline bool ValidOpenFlags(uint32_t flags, bool direct) {
+  if (flags & kOpenRevision) return flags == (kOpenRevision | kOpenReader);
   if ((flags & kOpenReader) && (flags & (kOpenSingleWriter | kOpenTruncate | kOpenAtEnd | kOpenReplace))) return false;
   flags &= ~kOpenLeaseMask;
   if (flags & kOpenAtEnd) return flags == kOpenAtEnd;
