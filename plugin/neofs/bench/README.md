@@ -155,8 +155,71 @@ test path. Linux must allow the runner to read its `/proc` counters.
 
 Jobs and dispatcher phases overlap. Do not add them together or treat SDK wall
 time as NM service time. The NM counters above measure the server handlers.
-The mount does not timestamp the interval a request spends in the kernel
-before delivery. Watch both throughput and P99 as concurrency increases.
+The aggregate profile starts after delivery for each operation. Use the
+kernel trace below to measure time before delivery. Watch both throughput
+and P99 as concurrency increases.
+
+### Trace one cold FUSE read pass
+
+Use a dedicated Linux client, a fresh foreground mount and one shuffled pass
+over **independent** files. One reader thread issues `openat`, `pread64` and
+`close` serially for each sample. Select `--lookup=false` to leave implicit
+lookups in `openat`. Repeated reads, page-cache hits, multi-request reads,
+mounts shared with other processes and explicit stat calls fall outside this
+analyzer's contract.
+
+1. Start `neofs_mount` with the usual options and `--trace-requests=16384`.
+   Save stderr to a new private file, here `mount.log`. Set `MOUNT_PID` to the
+   foreground PID. A nonzero count enables dispatch profiling and preallocates
+   space for requests and full-window waits until unmount. At the limit of
+   65,536 slots this uses about 7.5 MiB on x86-64. Zero disables capture.
+2. Run the benchmark below on the same host and PID namespace. Supply your
+   NM metrics addresses, Coordinator and namespace. The runner needs access
+   to Linux tracefs at `/sys/kernel/tracing`, including function tracing, fork
+   filters, syscall and scheduler events. It creates and removes its own
+   instance with a 4 MiB buffer per logical CPU. Use the same account for the
+   runner and mount. If tracefs is unavailable, use the aggregate profile above.
+3. Unmount normally, wait for the mount process to exit, then analyze the two
+   logs. Use separate files for a second run at 32 workers. Keep trace output
+   outside the mount and compare against a pass with both options off.
+
+```bash
+python3 bench/training/run.py --binary=build/neofs_training \
+  --nm=127.0.0.1:9109 --nm=127.0.0.1:9110 \
+  --coordinator=127.0.0.1:9000 --namespace=10 --cpus=2 --memory-mib=256 \
+  --engine=fuse --mount-target="$HOME/neofs" --mount-pid="$MOUNT_PID" \
+  --files=2048 --file-bytes=4096 --workers=16 --batch-size=8 --epochs=1 \
+  --lookup=false --striped=true --kernel-trace=kernel.txt >training.jsonl
+```
+
+```bash
+python3 bench/training/trace_report.py --kernel=kernel.txt --mount-log=mount.log \
+  --files=2048 --csv=files.csv >stages.json
+```
+
+The [collector](training/kernel_trace.py) uses the monotonic clock and exports
+times, thread IDs and event types without syscall arguments. The mount adds
+FUSE request IDs, opcodes and inode numbers. The [analyzer](training/trace_report.py)
+matches each caller's syscall interval with its ordered requests, checks
+the OPEN and READ inode, and reports unmatched samples in `excluded`.
+Accept a complete pass only when `matched` equals the file count and
+`excluded` is empty. Lost events, truncated reports and repeated inodes
+invalidate a run. Use a smaller dataset on tracefs overflow.
+
+| Output | How to read it |
+| --- | --- |
+| `open_first_receive`, `open_lookup_receive` | Time from syscall entry to the first completed `fuse_session_receive_buf` or to the LOOKUP specifically. A preceding GETATTR can make them different. |
+| `*_before_queue`, `*_handoff` | Time to the first kernel marker, then the sum of marker-to-receive intervals for that call. `fuse_dev_wake_and_unlock` marks the queued request before wakeup. `fuse_dev_queue_req` starts queue insertion and includes lock acquisition. The interval includes delivery by the daemon. |
+| `*_prepare`, `*_admission`, `*_runtime`, `*_execute` | User-space setup, time before posting, runtime queue and SDK work through result publication. READ execution spans asynchronous submission through callback entry. |
+| `*_completed`, `*_reply`, `open_attr`, `open_between`, `*_to_return` | Completed metadata awaiting installation, reply, GETATTR handling, gaps between FUSE requests and final return. A reply is clipped at the next kernel marker or syscall exit if the caller already resumed. |
+| `*_capacity`, `*_dispatcher_cpu`, `*_dispatcher_runnable` | Overlap with full-window polling, scheduled dispatcher time and runnable delay. Subtract `*_capacity_cpu` and `*_capacity_runnable` for time outside full-window polls. These are subsets of handoff. `*_processing_cpu` and `*_reply_cpu` are potentially overlapping subsets of scheduled time. |
+| `*_first_*`, `*_preceding_mean_count` | The same diagnostics for the first handoff, and the mean number of other captured requests received before it during that interval. The latter excludes untraced opcodes such as RELEASE. |
+
+CSV durations are nanoseconds. JSON timing arrays give mean, P99 and the
+mean within the slowest 1% of whole files in microseconds. Add only the
+disjoint means in [PARTS](training/trace_report.py). Percentiles, runnable
+delays and `open_ordered_min` overlap other intervals. Scheduler intervals
+require observed edges. Scheduled time can include kernel work or VM pauses.
 
 ## Compare shared and exclusive SDK writers
 

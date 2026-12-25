@@ -448,6 +448,8 @@ neofs_metaserver --coordinator=10.0.0.10:9000 --namespace=10 --cpus=2 --memory-m
 
 挂载参数 `--profile-dispatch` 默认关闭。诊断[小文件读取](#ch16)时可以设为 `true`，正常卸载后查看[分阶段耗时](#ch14)。计时需要额外的时钟采样，请用关闭计时的相同负载验证吞吐。
 
+若要短时[联查内核与挂载进程](#ch14)，请在专用挂载上设置 `--trace-requests=N`。默认值为 0。正数最大为 65,536，会同时开启分阶段计时并预分配固定缓冲区，在 x86-64 上最多约 7.5 MiB。日志请保存在挂载点外。
+
 ### 按负载选择起始配置
 
 以下是试验起点。保持硬件、数据和持久化时机一致，在[独立测试文件系统](#ch16)上比较变更前后相同时间段的表现。若有效吞吐量未提高，尾延迟或恢复耗时却上升，则回退变更。
@@ -1139,6 +1141,8 @@ SDK 最多缓存完整报告 30 秒。`GetSpaceUsage(usage, 0)` 和 `StatFS` 绕
 
 `op` 按异步操作累计纳秒数。用各阶段的总时间除以非零的 `jobs` 可得均值。`execute_ns` 包括 SDK 和 RPC，`ordered_min_ns` 是 `ready_ns` 中能确定由回复顺序造成的等待下限。读请求单独统计到回调入口的 `callback_ns` 和回复内核的 `reply_ns`。任务之间可以重叠，不能与调度线程耗时相加。详见[指标定义](../../plugin/neofs/bench/README.md#profile-fuse-dispatch)。
 
+首次读取时可在同一台 Linux 客户端[联查内核与挂载进程](../../plugin/neofs/bench/README.md#trace-one-cold-fuse-read-pass)。`open_first_receive` 从系统调用入口计到挂载进程首次收到请求。`open_handoff` 累加该次打开中文件查找、属性查询和打开等请求的交付时间。`read_execute` 从提交异步读取计到进入回调。元数据窗口满时可能同时延迟 OPEN 和 READ 的接收。`*_capacity` 记录与暂停接收重叠的时间，已包含在 `*_handoff` 中。请将采样结果与关闭采样的性能基线分开。
+
 ### 接入 Prometheus 和 Grafana
 
 1. 在每个 NM 上启用可达的回环或内网 IPv4 监听地址。[三台 NM](#ch07) 中第一台使用 `--metrics-ip=10.0.0.11 --metrics-port=9109`。默认端口 0 表示关闭。仅需只读浏览和热力图时才加 `--inspect=on`。限制为管理网络访问。此端口**不提供身份验证**。检查接口会显示名称、路径和存储位置，不返回文件内容或内联字节。也要保护 HTTP 日志。
@@ -1503,6 +1507,8 @@ python3 plugin/neofs/bench/training/local.py --with-fuse --files=4096 --file-byt
 
 在上面的命令中增加 `--profile-dispatch` 并改用 `--epochs=1`，即可同时取得每轮 FUSE 的 `mount_cpu` 和覆盖整个挂载周期的[计时日志](#ch14)。调度线程平均使用的核数为 `dispatcher_ticks / ticks_per_second / (window_ns / 1e9)`，进程总量 `process_ticks` 已包含该线程。已有挂载可将前台进程的 `--mount-pid=PID` 传给 [run.py](../../plugin/neofs/bench/training/run.py)。
 
+要逐文件测量，请用 `--trace-requests=16384` 新建专用挂载，单轮读取 2,048 个不同的 4 KiB 文件。按[采集步骤](../../plugin/neofs/bench/README.md#trace-one-cold-fuse-read-pass)准备 tracefs 权限、传入 `--kernel-trace` 并离线分析。确认 `matched` 等于文件数、`excluded` 为空且挂载日志显示 `lost=0`。每轮都用新的挂载和输出文件。
+
 省略 `--with-fuse` 可对比原生客户端使用和不使用文件句柄的开销。使用挂载点时，可加上 `--immutable-dataset` 评估固定只读数据集。请分别观察首次读取和重复读取。使用 `--lookup=false` 可跳过每次打开前的显式属性查询。输出中的 `latency_us` 记录各阶段耗时，`nm.rpc_requests_by_op` 记录各类已完成的 NM 请求，`wal.appends` 和 `wal.syncs` 记录合并提交后的日志追加和同步次数。Linux 页缓存命中后可以免去数据读取，句柄操作仍可能访问 NM。普通只读句柄操作不会逐次追加 WAL。解读计数时，要考虑[序列号预留](#ch04)和后台维护的影响。
 
 [测试程序](../../plugin/neofs/bench/training/run.py)计算完整一轮的 NM 计数器增量，等待逐个令牌的关闭确认后再接受样本，包括后台释放的令牌。请将 `nm.nm_stat_nodes` 与 `nm.rpc_requests_by_op.stat_node` 对照，将 `nm.nm_closed_tokens` 与 `nm.rpc_requests_by_op.close` 对照。缺少某个操作键表示该操作次数为零。`nm.rpc_requests` 可能包含后台操作、重定向和续租。报告中请注明挂载模式和 TTL，将这些计数与前台 `latency_us.close` 分开解读。重新打开时，若名称缓存命中且预取布局覆盖读取范围，路径最后一级可能只需一次前台 NM 调用。inode 重定向、缓存未命中或属性变更都可能增加调用。
@@ -1604,6 +1610,7 @@ done
 | 文件版本 / 分片读授权 / 打开文件的保留记录 | 文件版本用于验证同一 inode 的 Linux 缓存页。分片短期授权用于验证 SDK 缓存的映射和内联数据。打开文件的保留记录维持 inode 的生命周期。普通读者的记录只保存在属主内存中。写租约授权变更。 |
 | [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) | 仅适用于私有可写挂载点。取值 0–1,000 ms，默认 1,000。零关闭[名称和属性的短时复用](#ch10)，不关闭 Linux 页缓存。 |
 | [`--profile-dispatch`](../../plugin/neofs/bindings/fuse/main.cc) | 默认 `false`。设为 `true` 后在正常卸载时报告 [FUSE 各阶段耗时](#ch14)。 |
+| [`--trace-requests`](../../plugin/neofs/bindings/fuse/main.cc) | 默认 0。每次挂载最多采集 65,536 条请求，用于[内核与挂载进程分段计时](#ch14)。 |
 | ACK 位置 | Data Blob 中已提交映射的连续前缀末尾。实际追加数据可能超过此位置。 |
 
 ### 状态码与重试决策

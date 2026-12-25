@@ -450,6 +450,8 @@ For `neofs_mount`, [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.c
 
 The mount option `--profile-dispatch` defaults to `false`. Set it to `true` for a [small-file read test](#ch16) and inspect the [stage timings](#ch14) after clean unmount. Repeat with profiling disabled to check throughput without the extra clock samples.
 
+For a short [kernel and mount trace](#ch14), set `--trace-requests=N` on a dedicated mount. Zero is the default. Nonzero values up to 65,536 enable profiling and preallocate a fixed buffer of up to 7.5 MiB on x86-64. Keep the log outside the mount.
+
 ### Starting points by workload
 
 These are trial settings. Keep hardware, data and durability boundaries fixed. Compare the same interval before and after each change on a [disposable filesystem](#ch16). Revert changes that increase tail latency or recovery time without improving useful throughput.
@@ -1141,6 +1143,8 @@ With `--profile-dispatch=true`, a clean unmount prints [`NeoFS dispatch`](../../
 
 The `op` rows accumulate nanoseconds per asynchronous operation. Divide a stage total by nonzero `jobs` for the mean. `execute_ns` includes SDK and RPC work. `ordered_min_ns` is the portion of `ready_ns` known to depend on reply order. Reads separate time to callback entry (`callback_ns`) from the kernel reply (`reply_ns`). Jobs can overlap. Keep their times separate from dispatcher intervals. See the [counter definitions](../../plugin/neofs/bench/README.md#profile-fuse-dispatch).
 
+For a cold read, [trace the kernel and mount](../../plugin/neofs/bench/README.md#trace-one-cold-fuse-read-pass) on the same Linux client. `open_first_receive` measures syscall entry to the first FUSE receive. `open_handoff` adds the delivery times for all requests in the open, including any GETATTR. `read_execute` spans asynchronous submission to callback entry. A full metadata window can delay delivery of both OPEN and READ. `*_capacity` measures the overlap with paused reception and is already part of `*_handoff`. Keep trace runs separate from performance baselines.
+
 ### Connect Prometheus and Grafana
 
 1. On every NM, enable a reachable loopback or private IPv4 listener. Add `--metrics-ip=10.0.0.11 --metrics-port=9109` on the first of the [three NMs](#ch07). The default port 0 disables it. Add `--inspect=on` only for read-only browsing and the heatmap. Restrict access to the management network. The listener has **no authentication**. Inspection exposes names, paths and storage locations but omits file contents, including inline bytes. Protect HTTP logs as well.
@@ -1505,6 +1509,8 @@ python3 plugin/neofs/bench/training/local.py --with-fuse --files=4096 --file-byt
 
 Add `--profile-dispatch` to the example and change to `--epochs=1` for `mount_cpu` per FUSE pass and [timing logs](#ch14) covering the entire mount. Average dispatcher cores equal `dispatcher_ticks / ticks_per_second / (window_ns / 1e9)`. The process total `process_ticks` includes the dispatcher. For an existing mount, pass its foreground `--mount-pid=PID` to [run.py](../../plugin/neofs/bench/training/run.py).
 
+For per-file measurements, use a fresh mount with `--trace-requests=16384` and run one FUSE epoch over 2,048 different 4 KiB files. Follow the [trace procedure](../../plugin/neofs/bench/README.md#trace-one-cold-fuse-read-pass) for `--kernel-trace`, tracefs permissions and offline analysis. Check that `matched` equals the file count, `excluded` is empty and the mount reports `lost=0`. Use a new mount and new output files for each pass.
+
 Omit `--with-fuse` for a native comparison with and without file handles. With a mount, add `--immutable-dataset` to evaluate a stable read-only dataset. Compare the first pass with repeated passes separately. Use `--lookup=false` to remove the explicit attribute query before each open. The output includes stage latency in `latency_us`, completed NM handlers in `nm.rpc_requests_by_op` and grouped journal writes in `wal.appends` and `wal.syncs`. A hot Linux page cache can eliminate data reads while handle operations still reach the NM. Ordinary reader operations do not each append to the WAL. Include [sequence reservations](#ch04) and background maintenance when interpreting the counts.
 
 The [runner](../../plugin/neofs/bench/training/run.py) measures the change in NM counters over a complete pass. It waits for individual close acknowledgements, including background releases, before accepting the sample. Read `nm.nm_stat_nodes` alongside `nm.rpc_requests_by_op.stat_node` and `nm.nm_closed_tokens` alongside `nm.rpc_requests_by_op.close`. Missing operation keys indicate zero. `nm.rpc_requests` can include background work, redirects and renewals. Report the mount mode and TTL and keep these counts separate from foreground `latency_us.close`. A cached reopen may need just one foreground NM call for the final component when the layout is covered. A redirected inode, a cache miss or stale attributes can cost more.
@@ -1606,6 +1612,7 @@ If verification fails, stop the rollout and keep both copies. Restart the previo
 | File revision / shard read grant / open pin | A revision validates Linux pages for one inode. A short-lived grant validates SDK mappings and inline bytes for a shard. An open pin keeps the inode alive. Ordinary reader pins live in the owner’s memory. A writer lease authorizes mutation. |
 | [`--metadata-ttl-ms`](../../plugin/neofs/bindings/fuse/main.cc) | Private writable mount only. 0–1,000 ms, default 1,000. Zero disables [temporary name and attribute reuse](#ch10). It does not disable the Linux page cache. |
 | [`--profile-dispatch`](../../plugin/neofs/bindings/fuse/main.cc) | Default `false`. Set `true` to report [FUSE stage timings](#ch14) at clean unmount. |
+| [`--trace-requests`](../../plugin/neofs/bindings/fuse/main.cc) | Default 0. Capture up to 65,536 requests per mount for [kernel and mount timing](#ch14). |
 | ACK position | End of the contiguous Data Blob prefix whose mappings are committed. A physical append may already extend beyond it. |
 
 ### Status codes and retry decisions

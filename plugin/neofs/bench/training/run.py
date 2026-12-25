@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 
+import kernel_trace
 import nm_metrics
 
 
@@ -79,7 +80,7 @@ def cpu_delta(before, after):
                 process_ticks=after[1] - before[1], dispatcher_ticks=after[2] - before[2])
 
 
-def collect(child, endpoints, mount_pid=None):
+def collect(child, endpoints, mount_pid=None, kernel=None):
     messages = records(child.stdout)
     rows = []
     epochs = {}
@@ -98,12 +99,16 @@ def collect(child, endpoints, mount_pid=None):
         if dataset is not None and current != dataset:
             raise ValueError("filesystem or file count changed between passes")
         dataset = current
-        cpu = mount_cpu(mount_pid) if mount_pid is not None and engine == "fuse" else None
-        child.stdin.write(b"go\n")
-        if next(messages, None) != {"event": "stop"}:
-            raise ValueError("expected benchmark stop")
-        usage = cpu_delta(cpu, mount_cpu(mount_pid)) if cpu is not None else None
-        diff = finish(endpoints, before, 0 if engine == "named" else files)
+        if kernel and (engine != "fuse" or rows):
+            raise ValueError("kernel tracing requires one FUSE epoch")
+        with kernel_trace.capture(kernel, child.pid, mount_pid) as stop_trace:
+            cpu = mount_cpu(mount_pid) if mount_pid is not None and engine == "fuse" else None
+            child.stdin.write(b"go\n")
+            if next(messages, None) != {"event": "stop"}:
+                raise ValueError("expected benchmark stop")
+            usage = cpu_delta(cpu, mount_cpu(mount_pid)) if cpu is not None else None
+            stop_trace()
+            diff = finish(endpoints, before, 0 if engine == "named" else files)
         child.stdin.write(b"go\n")
         result = next(messages, None)
         if (not result or "event" in result or "nm" in result or "mount_cpu" in result
@@ -126,7 +131,18 @@ def main(argv=None):
     parser.add_argument("--binary", required=True, help="neofs_training executable")
     parser.add_argument("--nm", action="append", required=True, help="NM metrics endpoint (repeat for all NMs)")
     parser.add_argument("--mount-pid", type=int, help="Linux neofs_mount PID for per-pass CPU accounting")
+    parser.add_argument("--kernel-trace", help="New private file for one Linux FUSE epoch. Requires tracefs access.")
     args, flags = parser.parse_known_args(argv)
+    if args.kernel_trace is not None:
+        if not args.kernel_trace or not args.mount_pid:
+            parser.error("--kernel-trace requires a new output path and --mount-pid")
+        # Reject unsupported combinations before the child creates a dataset.
+        workload = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        for key in ("engine", "epochs", "lookup"):
+            workload.add_argument("--" + key)
+        case, _ = workload.parse_known_args(flags)
+        if case.engine != "fuse" or case.epochs != "1" or case.lookup not in ("false", "0"):
+            parser.error("--kernel-trace requires --engine=fuse --epochs=1 --lookup=false")
     if args.mount_pid is not None and args.mount_pid <= 0:
         parser.error("--mount-pid requires a positive PID")
     if any(flag.split("=", 1)[0] == "--metrics-barrier" for flag in flags):
@@ -134,7 +150,7 @@ def main(argv=None):
     command = [args.binary, *flags, "--metrics-barrier=true"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
         try:
-            rows = collect(child, args.nm, args.mount_pid)
+            rows = collect(child, args.nm, args.mount_pid, args.kernel_trace)
         finally:
             # EOF cancels a barrier and lets the benchmark remove its private dataset.
             try:

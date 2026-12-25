@@ -10,7 +10,8 @@
 #include "neofs/posix/file.h"
 
 namespace neofs::mount {
-MetadataWindow::MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::ClientStats& stats, bool profile)
+MetadataWindow::MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::ClientStats& stats, bool profile,
+                               uint32_t trace_requests)
     : runtime_(std::move(runtime)),
       // Metadata shares SDK admission with existing async data reads and
       // foreground publication. Leave half the slots for those operations.
@@ -18,7 +19,7 @@ MetadataWindow::MetadataWindow(kytestore::BlobSdkRuntime runtime, const sdk::Cli
       // At most half a window and at most 1/64 of work memory. A tiny
       // budget naturally falls back to synchronous admission.
       deferred_limit_(std::min<uint64_t>((limit_ + 1) / 2, stats.work_bytes / 64 / kDeferredBytes)),
-      profile_(profile ? std::make_unique<DispatchProfile>() : nullptr),
+      profile_(profile || trace_requests ? std::make_unique<DispatchProfile>(trace_requests) : nullptr),
       wake_(eventfd(0, EFD_CLOEXEC)) {}
 
 MetadataWindow::~MetadataWindow() {
@@ -27,7 +28,10 @@ MetadataWindow::~MetadataWindow() {
 }
 
 void MetadataWindow::Submit(std::unique_ptr<MetadataRequest> request) {
-  if (profile_) request->timing_ = std::make_unique<DispatchProfile::Job>();
+  if (profile_) {
+    request->timing_ = std::make_unique<DispatchProfile::Job>();
+    if (profile_->trace) request->timing_->row = profile_->trace->Current();
+  }
   // The dispatcher polls completions before the next receive at the
   // storage bound. Also enforce it for direct or multi-submit callbacks.
   while (Full()) Collect(DispatchProfile::kCapacity);
@@ -84,7 +88,10 @@ void MetadataWindow::Post(MetadataRequest* job) {
 }
 
 void MetadataWindow::Complete(MetadataRequest* request, kytestore_status_t status) noexcept {
-  if (request->timing_) request->timing_->start = DispatchProfile::Now();
+  if (request->timing_) {
+    request->timing_->start = DispatchProfile::Now();
+    if (auto* row = request->timing_->row) row->worker = runtime_.CurrentWorker();
+  }
   int error = EIO;
   try {
     error = status == KYTESTORE_OK ? request->Execute() : sdk::posix::Errno({status, {}});
