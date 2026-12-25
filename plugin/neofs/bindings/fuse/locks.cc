@@ -151,23 +151,32 @@ int Locks::Wait(Mount& mount) {
 
 int Locks::Dispatch(Mount& mount, fuse_session* session) {
   fuse_buf buf{};
-  pollfd fd{fuse_session_fd(session), POLLIN, 0};
+  pollfd fds[] = {{fuse_session_fd(session), POLLIN, 0}, {mount.metadata.Fd(), POLLIN, 0}};
+  // An INTERRUPT can disappear from the kernel queue between poll and
+  // receive when its request gets a reply. Never strand a completed RPC
+  // on eventfd behind a blocking /dev/fuse read.
+  int flags = fcntl(fds[0].fd, F_GETFL);
+  if (flags < 0 || fcntl(fds[0].fd, F_SETFL, flags | O_NONBLOCK) < 0) return -errno;
   int status = 0;
+  bool exhausted = false;
   bool init = true;
   while (!fuse_session_exited(session)) {
-    if (!pending_.empty()) {
-      int timeout = Wait(mount);
-      if (!pending_.empty()) {
-        auto ready = poll(&fd, 1, timeout);
-        if (!ready || (ready < 0 && errno == EINTR)) continue;
-        if (ready < 0) {
-          status = -errno;
-          break;
-        }
+    // A single process may be asleep on the only outstanding LOOKUP.
+    // Its completion must wake the dispatcher even without another request.
+    const int timeout = pending_.empty() ? -1 : Wait(mount);
+    if (exhausted || mount.metadata.Pending() || !pending_.empty()) {
+      auto ready = poll(fds, 2, timeout);
+      if (!ready || (ready < 0 && errno == EINTR)) continue;
+      if (ready < 0) {
+        status = -errno;
+        break;
       }
+      if (fds[1].revents & POLLIN) mount.metadata.Collect();
+      if (!fds[0].revents) continue;
     }
     auto n = fuse_session_receive_buf(session, &buf);
-    if (n == -EINTR) continue;
+    exhausted = n == -EAGAIN;
+    if (exhausted || n == -EINTR) continue;
     if (n <= 0) {
       status = n;
       break;
@@ -184,6 +193,7 @@ int Locks::Dispatch(Mount& mount, fuse_session* session) {
   std::free(buf.mem);
   for (auto& p : pending_) fuse_reply_err(p.req, EINTR);
   pending_.clear();
+  mount.metadata.Drain();
   fuse_session_reset(session);
   return status;
 }

@@ -11,7 +11,7 @@ using sdk::posix::Errno;
 
 // All entry operations return one lookup reference. Bind a directory from
 // the same reply, without looking its name up again after creation.
-enum class EntryOp { Lookup, MakeDir, MakeFile, Symlink };
+enum class EntryOp { MakeDir, MakeFile, Symlink };
 static void ResolveEntry(fuse_req_t req, fuse_ino_t parent, const char* name, EntryOp op, std::string_view target = {},
                          mode_t mode = 0, sdk::SpecialNode special = {}) {
   if (std::string_view(name).size() > 255) return (void)fuse_reply_err(req, ENAMETOOLONG);
@@ -21,21 +21,10 @@ static void ResolveEntry(fuse_req_t req, fuse_ino_t parent, const char* name, En
   const auto& directory = it->second.directory;
   FileInfo info;
   DirectoryHandle child;
-  sdk::InodeAttributes fields;
-  auto* extra = op == EntryOp::Lookup && mount.inode_attributes ? &fields : nullptr;
   sdk::Status status;
   switch (op) {
     case EntryOp::Symlink:
       status = mount.client.Symlink(target, directory, name, info, Creation(req, 0777));
-      break;
-    case EntryOp::Lookup:
-      status = mount.client.Stat(directory, name, info, child, extra);
-      if (status.ok() && !info.directory) {
-        mount.writes.Wait(info.inode);
-        bool changed = false;
-        if (int error = mount.writers.Publish(info.inode, &changed)) return (void)fuse_reply_err(req, error);
-        if (changed) status = mount.client.Stat(directory, name, info, child, extra);
-      }
       break;
     case EntryOp::MakeDir: {
       sdk::DirectoryOptions options;
@@ -59,13 +48,9 @@ static void ResolveEntry(fuse_req_t req, fuse_ino_t parent, const char* name, En
   }
   if (!status.ok()) return (void)fuse_reply_err(req, Errno(status));
   auto entry = Entry(info, mount.MetadataTTL());
-  if (int e = CompleteStat(mount, entry.attr, extra)) return (void)fuse_reply_err(req, e);
+  if (int e = CompleteStat(mount, entry.attr)) return (void)fuse_reply_err(req, e);
   mount.Remember(info, parent, child);
   if (fuse_reply_entry(req, &entry) != 0) mount.Forget(info.inode, 1);
-}
-static void Lookup(fuse_req_t req, fuse_ino_t parent, const char* name) {
-  ++State(req).lookups;
-  ResolveEntry(req, parent, name, EntryOp::Lookup);
 }
 static void Link(fuse_req_t req, fuse_ino_t id, fuse_ino_t parent, const char* name) {
   auto& mount = State(req);
@@ -285,7 +270,6 @@ static void SyncDir(fuse_req_t req, fuse_ino_t, int, fuse_file_info* fi) {
 void InstallDirectoryOps(fuse_lowlevel_ops& ops) {
   ops.symlink = Request<Symlink>::Run;
   ops.readlink = Request<ReadLink>::Run;
-  ops.lookup = Request<Lookup>::Run;
   ops.link = Request<Link>::Run;
   ops.mknod = Request<MakeNode>::Run;
   ops.mkdir = Request<MakeDir>::Run;

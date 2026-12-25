@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <utility>
 
 #include "adapters/posix/writers.h"
 #include "sdk/client_impl.h"
@@ -50,8 +51,15 @@ int Errno(const Status& status) {
   }
 }
 
+kytestore::BlobSdkRuntime File::Runtime(Client& client) { return client.impl_->ops.Runtime(); }
+
 File::~File() {
-  if (handle_.inode) Close();
+  if (!handle_.inode) return;
+  try {
+    Close();
+  } catch (...) {
+    std::fputs("NeoFS could not retire a file description during cleanup.\n", stderr);
+  }
 }
 int File::Create(const DirectoryHandle& parent, std::string_view name, int flags, CreationAttributes attributes) {
   return Acquire(parent, name, 0, flags, nullptr, attributes);
@@ -255,10 +263,11 @@ int File::Close() {
   if (!handle_.inode) return EBADF;
   // Release the data grant before the last descriptor pin. Unlink must
   // see the pin until the writer has published its entire prefix.
-  int error = writer_ ? writers_->Detach(handle_.inode) : 0;
-  writer_ = nullptr;
-  auto status = client_.CloseFile(handle_);
-  handle_ = {};
+  // Clear local ownership first. The destructor must not retry a detach
+  // or close if the SDK throws after sending the operation.
+  auto handle = std::exchange(handle_, {});
+  int error = std::exchange(writer_, nullptr) ? writers_->Detach(handle.inode) : 0;
+  auto status = client_.CloseFile(handle);
   return error ? error : Errno(status);
 }
 }  // namespace neofs::sdk::posix

@@ -69,6 +69,13 @@ def exercise_mounts(binary, address, work, env, transition):
         with mounted(binary, address, work, env, "right", "right") as right:
             check_failover(left, right, transition)
             expire_mount(binary, address, work, env, right)
+    for side in ("left", "right"):
+        report = (work / f"mount-{side}.log").read_text()
+        window = re.search(r"metadata_peak=(\d+) metadata_limit=(\d+) metadata_submitted=(\d+) metadata_rejected=(\d+)", report)
+        assert window, f"{side} did not drain its metadata queue"
+        peak, limit, submitted, rejected = map(int, window.groups())
+        assert 0 < peak <= min(limit, submitted) and rejected == 0, window.group()
+        print("TEST", side, window.group(), flush=True)
     counters = re.search(r"cache_reuse=(\d+) cache_cold=(\d+)", (work / "mount-right.log").read_text())
     assert counters and min(map(int, counters.groups())) > 0, "test must exercise retention and invalidation"
     print("TEST reader", counters.group(), flush=True)

@@ -16,6 +16,12 @@ struct Request;
 template <typename... Args, void (*Fn)(fuse_req_t, Args...)>
 struct Request<Fn> {
   static void Run(fuse_req_t req, Args... args) noexcept {
+    // Default to a barrier. Mutations and less frequent operations see
+    // all prior namespace observations and fully installed handles.
+    State(req).metadata.Drain();
+    Concurrent(req, args...);
+  }
+  static void Concurrent(fuse_req_t req, Args... args) noexcept {
     try {
       // Metadata, barriers and RELEASE must not race an outstanding
       // write to this inode. Unrelated inodes can continue immediately.
@@ -35,6 +41,8 @@ fuse_entry_param Entry(const FileInfo& info, double ttl);
 sdk::CreationAttributes Creation(fuse_req_t req, mode_t mode);
 int CompleteStat(Mount& mount, struct stat& attr, const sdk::InodeAttributes* fields = nullptr);
 int SetFields(fuse_req_t req, Inode id, const struct stat& attr, int mask);
+void GetAttr(fuse_req_t req, fuse_ino_t id, fuse_file_info* fi);
+void InstallMetadata(fuse_lowlevel_ops& ops);
 void InstallAttributes(fuse_lowlevel_ops& ops);
 void InstallDirectoryOps(fuse_lowlevel_ops& ops);
 }  // namespace neofs::mount

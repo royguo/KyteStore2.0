@@ -77,6 +77,7 @@ struct Writer {
 class WriterTable {
  public:
   explicit WriterTable(Client& client) : client_(client) {}
+  bool Contains(Inode id) const { return writers_.contains(id); }
   Writer& Attach(Inode id) {
     auto& writer = writers_[id];
     ++writer.references;
@@ -91,10 +92,9 @@ class WriterTable {
   }
   // An independent reader has a different token. The SDK cannot infer
   // this dependency from its handle, so publish before a cold page fault.
-  int Publish(Inode id, bool* changed = nullptr) {
+  int Publish(Inode id) {
     auto it = writers_.find(id);
     if (it == writers_.end()) return 0;
-    if (changed) *changed = it->second.pending;
     return it->second.Publish(client_);
   }
 
